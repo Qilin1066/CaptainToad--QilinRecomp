@@ -119,7 +119,7 @@ uint8_t tiled_value(uint32_t x, uint32_t y, int c) {
 
 // Programs as the shader pack would give them, with the test's own SPIR-V (tests/shaders) and the bindings it uses.
 const nx::gpu::UniformBuffer kTint[] = {{0, 22, 3, 0}};  // fragment c[3]: 18 * 1 + 1 + 3
-const nx::gpu::TextureBinding kTex[] = {{2, 256, nx::gpu::kSampler2D, 0, 2, 8, 1, 0}};
+const nx::gpu::TextureBinding kTex[] = {{2, 256, nx::gpu::kSampler2D, 0, 0xFFFFFFFFu, 8, 1, 0}};  // bound (-1): c[2]
 const nx::gpu::StorageBuffer kColour[] = {{1, 0, 0, 0, 0x310, 0}};  // compute storage binding 0: c[0] 0x310
 const nx::gpu::TextureBinding kImg[] = {{3, 0, nx::gpu::kSampler2D, 0, 2, 8, 1, 0}};
 const nx::gpu::TextureBinding kTexelImage[] = {{3, 32, nx::gpu::kSamplerBuffer, 0, 2, 8, 1, 1u << 10}};

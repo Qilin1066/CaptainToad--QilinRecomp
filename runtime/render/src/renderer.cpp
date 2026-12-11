@@ -716,6 +716,12 @@ void Replayer::present(TextureId id, uint64_t ticket) {
         note(failed, 10, "present of texture %llx: no colour image", static_cast<unsigned long long>(id));
         return;
     }
+    if (trace_on_ && (traced_ < 8 || (presents_seen_ & (presents_seen_ + 1)) == 0))
+        std::fprintf(stderr, "render trace: present %llu of texture %llu: %llu draws into it since its last present\n",
+                     static_cast<unsigned long long>(presents_seen_ + 1), static_cast<unsigned long long>(id),
+                     static_cast<unsigned long long>(t->draws));
+    ++presents_seen_;
+    t->draws = 0;
     GpuImage& src = t->gpu;
     GpuImage& dst = shown_[shown_next_];
     const VkFormat format = shown_format(src.format);
