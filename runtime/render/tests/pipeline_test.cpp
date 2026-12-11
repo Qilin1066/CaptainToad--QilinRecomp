@@ -12,6 +12,7 @@
 // Exit 77 (skipped) without a Vulkan 1.3 device for parts 3 and 4.
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -22,6 +23,16 @@
 #include <random>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#elif __has_include(<execinfo.h>)
+#include <csignal>
+#include <execinfo.h>
+#include <unistd.h>
+#endif
 
 #include "dynamic_state.hpp"
 #include "nx/render/pipelines.hpp"
@@ -235,7 +246,9 @@ void test_queue() {
         for (int k = 0; k < 10; ++k) q.push([&] { ++ran; }, CompileQueue::Priority::later);
         while (!started) std::this_thread::yield();
         std::thread stopper([&] { q.stop(); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        // Released once stop() has begun (a push refused), however late a loaded machine runs the stopper.
+        while (q.push([] {}, CompileQueue::Priority::later))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         release = true;
         stopper.join();
         expect(ran == 1, "queue: stop lets the running job end and drops the rest");
@@ -501,7 +514,10 @@ void test_store(const std::filesystem::path& folder) {
         c.blend[0] = {0, 0, 0, 0, 0, 0, 0, 0xF};
         const VkPipeline pa = cs.graphics(*ct, a, waiting, retired);
         expect(pa && !waiting && cs.stats().gameplay_waits == 1, "closest: nothing of the program built: drawn, waiting");
-        expect(cs.graphics(*ct, b, waiting, retired) == pa && !waiting && cs.stats().substituted == 1,
+        // (Unless a worker built its own first, as a loaded machine can: then that one, with no stand-in.)
+        const VkPipeline pb0 = cs.graphics(*ct, b, waiting, retired);
+        const uint64_t stood_in = cs.stats().substituted;
+        expect(pb0 && !waiting && (pb0 == pa ? stood_in == 1 : stood_in == 0),
                "closest: other blend factors drawn with one built meanwhile");
         const VkPipeline pc = cs.graphics(*ct, c, waiting, retired);
         expect(pc && pc != pa && !waiting && cs.stats().gameplay_waits == 2,
@@ -514,7 +530,7 @@ void test_store(const std::filesystem::path& folder) {
         PipelineKey m = a;
         m.blend[0] = {1, 1, 2, 1, 2, 1, 1, 0xF};
         const VkPipeline pm = cs.graphics(*ct, m, waiting, retired, true);
-        expect(pm && !waiting && pm != pa && pm != pb && cs.stats().skipped == 0 && cs.stats().substituted == 1,
+        expect(pm && !waiting && pm != pa && pm != pb && cs.stats().skipped == 0 && cs.stats().substituted == stood_in,
                "must: built and waited for, not skipped nor stood in for");
         if (dev.library) {
             PipelineOptions lo = co;
@@ -1061,7 +1077,8 @@ void test_renderer(const std::filesystem::path& folder) {
             const Run other = run(display, unseen, pre, true);
             expect(other.stats.skipped == 0 && other.stats.gameplay_waits == 0,
                    "manifest: a program no run drew, built ahead: nothing skipped, no wait in play");
-            // Without building every program ahead: the one no run drew is built as the game creates it (its load).
+            // Without building every program ahead: the one no run drew is built at its first draw, which comes while
+            // the game is still loading (it just created the program) and so waits for it.
             PipelineOptions at_load = pre;
             at_load.unseen = false;
             const Run loaded = run(display, unseen, at_load, true);
@@ -1077,27 +1094,129 @@ void test_renderer(const std::filesystem::path& folder) {
                        "programs: made again with the same stages, not a new load");
                 detach();
             }
-            report((std::string("built at its load, ") + c.name).c_str(), loaded);
-            // The first draw can come before its build job runs: it then waits for the pipeline (a loading frame).
-            expect((loaded.stats.built_at_load == 1 || loaded.stats.waited > 0) && loaded.stats.programs_new == 1 &&
+            report((std::string("built at its first draw, ") + c.name).c_str(), loaded);
+            expect(loaded.stats.waited > 0 && loaded.stats.built_at_load == 0 && loaded.stats.programs_new == 1 &&
                        loaded.stats.unseen_built == 0,
-                   "manifest: a program no run drew built as it loads, nothing else ahead of it");
+                   "manifest: a program no run drew waits at its first draw while loading, nothing else ahead of it");
             expect(loaded.stats.skipped == 0 && loaded.stats.gameplay_waits == 0 && loaded.frames == 1 &&
                        loaded.pixels == loaded_ref.pixels,
-                   "manifest: built as it loads, nothing skipped, no wait in play, the reference picture");
+                   "manifest: built at its first draw, nothing skipped, no wait in play, the reference picture");
         }
         use_shader_pack(nullptr);
     }
 }
 
+// A crash prints where it happened (the test runs in parallel with others in CI, and a rare crash needs a stack).
+#if defined(_WIN32)
+LONG WINAPI print_crash(EXCEPTION_POINTERS* e) {
+    const EXCEPTION_RECORD& r = *e->ExceptionRecord;
+    std::fprintf(stderr, "pipeline_test: crashed, exception %08lx at %p (thread %lu)\n", r.ExceptionCode,
+                 r.ExceptionAddress, GetCurrentThreadId());
+    if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2)
+        std::fprintf(stderr, "pipeline_test:   %s %p\n", r.ExceptionInformation[0] ? "writing" : "reading",
+                     reinterpret_cast<void*>(r.ExceptionInformation[1]));
+    // Symbols from the program's PDB where there is one (dbghelp, loaded only now).
+    struct Symbol {
+        ULONG SizeOfStruct, TypeIndex;
+        ULONG64 Reserved[2];
+        ULONG Index, Size;
+        ULONG64 ModBase;
+        ULONG Flags;
+        ULONG64 Value, Address;
+        ULONG Register, Scope, Tag, NameLen, MaxNameLen;
+        CHAR Name[256];
+    };
+    using SymInit = BOOL(WINAPI*)(HANDLE, PCSTR, BOOL);
+    using SymFrom = BOOL(WINAPI*)(HANDLE, DWORD64, DWORD64*, Symbol*);
+    const HMODULE help = LoadLibraryA("dbghelp.dll");
+    SymInit init = nullptr;
+    SymFrom from = nullptr;
+    if (help) {
+        const FARPROC i = GetProcAddress(help, "SymInitialize"), f = GetProcAddress(help, "SymFromAddr");
+        static_assert(sizeof init == sizeof i && sizeof from == sizeof f);
+        std::memcpy(&init, &i, sizeof init);  // (no cast between unrelated function types)
+        std::memcpy(&from, &f, sizeof from);
+        char folder[MAX_PATH] = "";  // the program's own folder, where its PDB is
+        if (const DWORD len = GetModuleFileNameA(nullptr, folder, MAX_PATH); len && len < MAX_PATH)
+            if (char* slash = std::strrchr(folder, '\\')) *slash = 0;
+        if (!init || !init(GetCurrentProcess(), folder[0] ? folder : nullptr, TRUE)) from = nullptr;
+    }
+    const auto print = [&](const char* tag, unsigned k, void* at) {
+        HMODULE mod = nullptr;
+        char path[MAX_PATH] = "?";
+        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                static_cast<LPCSTR>(at), &mod))
+            return false;
+        GetModuleFileNameA(mod, path, MAX_PATH);
+        const char* name = std::strrchr(path, '\\') ? std::strrchr(path, '\\') + 1 : path;
+        Symbol sym{};
+        sym.SizeOfStruct = (offsetof(Symbol, Name) + 1 + 7) / 8 * 8;  // sizeof(SYMBOL_INFO): Name[1], padded
+        sym.MaxNameLen = sizeof sym.Name;
+        DWORD64 off = 0;
+        if (from && from(GetCurrentProcess(), reinterpret_cast<DWORD64>(at), &off, &sym))
+            std::fprintf(stderr, "pipeline_test:   %s%u %s!%s+%#llx\n", tag, k, name, sym.Name,
+                         static_cast<unsigned long long>(off));
+        else
+            std::fprintf(stderr, "pipeline_test:   %s%u %s+%#llx\n", tag, k, name,
+                         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(at) -
+                                                         reinterpret_cast<uintptr_t>(mod)));
+        return true;
+    };
+    void* frames[48];
+    const USHORT n = RtlCaptureStackBackTrace(0, 48, frames, nullptr);
+    for (USHORT k = 0; k < n; ++k) print("#", k, frames[k]);
+#if defined(_M_X64) || defined(__x86_64__)
+    // A jump to nowhere (a null function) leaves nothing to unwind from: the code addresses on its stack instead,
+    // the caller's return address first.
+    const auto* stack = reinterpret_cast<void* const*>(e->ContextRecord->Rsp);
+    for (unsigned k = 0, shown = 0; k < 256 && shown < 24; ++k)
+        if (print("stack ", k, stack[k])) ++shown;
+#endif
+    std::fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+void catch_crashes() { SetUnhandledExceptionFilter(print_crash); }
+#elif __has_include(<execinfo.h>)
+void print_crash(int sig) {
+    static const char msg[] = "pipeline_test: crashed\n";
+    [[maybe_unused]] const auto w = write(2, msg, sizeof msg - 1);
+    void* frames[48];
+    backtrace_symbols_fd(frames, backtrace(frames, 48), 2);
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+void catch_crashes() {
+    std::signal(SIGSEGV, print_crash);
+    std::signal(SIGBUS, print_crash);
+    std::signal(SIGABRT, print_crash);
+}
+#else
+void catch_crashes() {}
+#endif
+
 }  // namespace
 
 int main() {
+    catch_crashes();
     test_files();
     test_queue();
     if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) {
         std::puts(failures ? "pipeline_test: failed" : "pipeline_test: no Vulkan 1.3: GPU parts skipped");
         return failures ? 1 : 77;
+    }
+    // One instance held for the whole run. The test makes and ends several of its own (a device of its own, another
+    // with the dynamic states, then the display's), and the loader unloads the driver whenever the last one ends: a
+    // driver's worker thread still winding down from the instance before can then run into the unloaded driver
+    // (a crash or a hang in the driver, seen with many tests running at once).
+    VkInstance keep = VK_NULL_HANDLE;
+    PFN_vkDestroyInstance destroy_keep = nullptr;
+    {
+        auto app = toad_test::make<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
+        app.apiVersion = VK_API_VERSION_1_3;
+        auto ici = toad_test::make<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
+        ici.pApplicationInfo = &app;
+        if (vkCreateInstance(&ici, nullptr, &keep) == VK_SUCCESS)
+            destroy_keep = reinterpret_cast<PFN_vkDestroyInstance>(vkGetInstanceProcAddr(keep, "vkDestroyInstance"));
     }
     const auto folder = std::filesystem::temp_directory_path() /
                         ("toad_pipeline_test_" + std::to_string(std::random_device{}()));
@@ -1106,6 +1225,7 @@ int main() {
     test_renderer(folder);
     std::error_code ec;
     std::filesystem::remove_all(folder, ec);
+    if (keep && destroy_keep) destroy_keep(keep, nullptr);
     if (failures) {
         std::printf("pipeline_test: %d failure(s)\n", failures);
         return 1;

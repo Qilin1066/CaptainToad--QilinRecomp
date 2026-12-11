@@ -1,6 +1,6 @@
 #pragma once
 // The renderer's pipelines (runtime/render/src/pipeline_store.hpp): built before the game needs them (the pipeline
-// manifest's states and this machine's record at start; each program the game creates, as it loads it), a disk
+// manifest's states and this machine's record at start; with `unseen`, every program the manifest names), a disk
 // pipeline cache, compiles on worker threads, state set per draw where the device can, and draws that are never
 // skipped and never wait for a compile in play; and the cost of all of it.
 //
@@ -39,7 +39,7 @@ struct PipelineOptions {
     bool manifest = true;           // the built-in pipeline manifest (with prewarm)
     std::string manifest_file;      // another manifest to build ahead from instead (empty: the built-in one)
     bool unseen = false;            // with it: every program the manifest names but no replay drew, in its likeliest
-                                    // state, at start (else each when the game creates it)
+                                    // state, at start (else a state no replay drew is built at its first draw)
     uint32_t load_frames = 60;      // frames after the game last created a program that are still its load
     bool prewarm_modules = false;   // a shader module for every program of the shader pack, in the background
     bool progress_bar = true;       // a bar along the bottom of the picture while building ahead
@@ -74,8 +74,8 @@ struct PipelineStats {
     // The same in play (not while the game loads): waits, frames with one, the most a frame waited; the longest frame.
     uint64_t gameplay_waits = 0, gameplay_waited_frames = 0;
     double gameplay_waits_ms = 0, worst_gameplay_stall_ms = 0, worst_gameplay_frame_ms = 0;
-    // Programs the game created, those with stages not seen before (a load), and the pipelines (or library stages)
-    // built for them as it loaded them.
+    // Programs the game created (the game makes all of its programs as it boots, many of them more than once), those
+    // with stages not seen before, and this machine's recorded states of them built as they were created.
     uint64_t programs_created = 0, programs_new = 0, built_at_load = 0;
     // Building ahead: jobs and time (to the end of the last); the manifest's states, those whose programs the shader
     // pack has; the programs built in their likeliest state.

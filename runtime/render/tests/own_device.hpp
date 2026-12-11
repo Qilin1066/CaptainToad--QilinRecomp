@@ -140,7 +140,7 @@ struct OwnDevice {
     }
 
     void destroy() {
-        if (gpu.device) vkDestroyDevice(gpu.device, nullptr);
+        if (gpu.device) vkDeviceWaitIdle(gpu.device), vkDestroyDevice(gpu.device, nullptr);
         if (gpu.instance) vkDestroyInstance(gpu.instance, nullptr);
         gpu.device = VK_NULL_HANDLE, gpu.instance = VK_NULL_HANDLE;
     }

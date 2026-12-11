@@ -494,18 +494,24 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
 void PipelineStore::announce(std::span<const ShaderStage> stages) {
     if (shut_) return;
     programs_created_.fetch_add(1, std::memory_order_relaxed);
-    // The game makes the same programs again and again (thousands a minute, in play too, each with its own copies of
-    // the stages): only one whose content wasn't made before is a load (and has anything to build).
+    // The game makes all of its programs as it boots (some 9,300, many of them the same stages again): only one whose
+    // content wasn't made before is new, and only one this machine recorded states of has anything to build now. (Its
+    // other states are built at their first draw, behind a loading screen: loading().)
     KeyRecord r;
     for (const ShaderStage& st : stages)
         if (st.info && size_t(st.info->stage) < 6) {
             r.stage_mask |= 1u << size_t(st.info->stage);
             r.stages[size_t(st.info->stage)] = stage_hash(*st.info);
         }
-    if (!seen_programs_.insert(program_hash(r)).second) return;
+    const Hash128 content = program_hash(r);
+    if (!seen_programs_.insert(content).second) return;
     programs_new_.fetch_add(1, std::memory_order_relaxed);
     last_created_frame_ = frames_, created_any_ = true;
     if (!options_.prewarm) return;
+    {
+        std::lock_guard lock(mutex_);
+        if (!recorded_.contains(content)) return;
+    }
     // Built at once on a worker while the game loads (its draws come after the load, which waits for them: loading()).
     std::vector<ShaderStage> owned(stages.begin(), stages.end());
     load_pending_.fetch_add(1, std::memory_order_acq_rel);
@@ -578,8 +584,12 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
                 e->queued = true;
                 queue_build(*e, CompileQueue::Priority::now);
             }
+            if (e->state.load(std::memory_order_acquire) == 2) {  // a worker built it meanwhile: its own after all
+                optimize_later(*e);
+                return e->pipeline;
+            }
             if (options_.missing == MissingPipeline::closest)
-                if (VkPipeline c = closest(t, key)) {
+                if (VkPipeline c = closest(t, key, e)) {
                     substituted_.fetch_add(1, std::memory_order_relaxed);
                     return c;
                 }
@@ -623,14 +633,14 @@ void PipelineStore::optimize_later(GraphicsEntry& e) {
 // A built pipeline of the same program that draws the same way but for its blend factors and equations, logic op or
 // alpha to coverage (whatever the device sets per draw is the same already: canonical keys); the one with fewest of
 // those different. Null: none.
-VkPipeline PipelineStore::closest(const ProgramTemplate& t, const PipelineKey& key) {
+VkPipeline PipelineStore::closest(const ProgramTemplate& t, const PipelineKey& key, const GraphicsEntry* self) {
     std::lock_guard lock(mutex_);
     auto it = by_program_.find(t.content);
     if (it == by_program_.end()) return VK_NULL_HANDLE;
     VkPipeline best = VK_NULL_HANDLE;
     int best_score = 1 << 30;
     for (const GraphicsEntry* e : it->second) {
-        if (e->state.load(std::memory_order_acquire) != 2 || !e->pipeline) continue;
+        if (e == self || e->state.load(std::memory_order_acquire) != 2 || !e->pipeline) continue;
         const PipelineKey& k = e->key;
         if (std::memcmp(k.color_formats, key.color_formats, sizeof k.color_formats) ||
             k.depth_format != key.depth_format || k.samples != key.samples ||
@@ -901,8 +911,7 @@ VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
 
 // ---- building ahead ---------------------------------------------------------------------------------------------
 
-// A program the game just created, on a worker: this machine's recorded states of it, then the state it's likeliest
-// drawn in (with the library only its shader stages, which any state then links from at once).
+// A program the game just created, on a worker: this machine's recorded states of it.
 void PipelineStore::build_for_load(const ProgramTemplate& t) {
     std::vector<KeyRecord> records;
     {
@@ -921,26 +930,11 @@ void PipelineStore::build_for_load(const ProgramTemplate& t) {
         }
         bool created = false;
         GraphicsEntry* e = entry(t, r.key, created);
-        if (claim_and_build(*e)) prewarmed_.fetch_add(1, std::memory_order_relaxed);
+        if (claim_and_build(*e)) {
+            prewarmed_.fetch_add(1, std::memory_order_relaxed);
+            built_at_load_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
-    if (t.compute || !drawable(t) || shut_) return;
-    PipelineDesc d;
-    {
-        std::lock_guard lock(mutex_);
-        if (!likeliest(t, d)) return;
-    }
-    const PipelineKey key = key_for(t, d);
-    if (library_) {
-        // Its shader stages, and the likeliest state's vertex input and output parts: a link at the draw is then
-        // only the link.
-        bool all = true;
-        for (int part : {1, 2, 0, 3}) all = library_part(part, t, key) && all;
-        if (all) built_at_load_.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    bool created = false;
-    GraphicsEntry* e = entry(t, key, created);
-    if (claim_and_build(*e)) built_at_load_.fetch_add(1, std::memory_order_relaxed);
 }
 
 PipelineStore::ObjectCounts PipelineStore::object_counts() const {
