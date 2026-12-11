@@ -96,18 +96,24 @@ TextureLayout texture_layout(CPU& c, uint64_t builder) {
     }
     // A texture packaged offline (the game's BNTX textures) is tiled with the block height its packaged layout
     // names, which for some heights is smaller than the driver's rule: its texels are read with that one.
-    uint64_t packaged = 0;
-    if (const uint64_t get = real_proc(c, "nvnTextureBuilderGetPackagedTextureLayout"))
-        if (const uint64_t p = guest_call(c, get, {builder})) packaged = ld<uint64_t>(p);
+    bool packaged = false;
+    uint64_t packaged_layout = 0;
+    if (const uint64_t get = real_proc(c, "nvnTextureBuilderGetPackagedTextureLayout")) {
+        // NVNboolean (const NVNtextureBuilder*, NVNpackagedTextureLayout* out): whether the builder has one.
+        const uint64_t out = scratch(8);
+        std::memset(reinterpret_cast<void*>(out), 0, 8);
+        packaged = (guest_call(c, get, {builder, out}) & 0xFF) != 0;
+        packaged_layout = ld<uint64_t>(out);
+    }
     bool too_tall = false;
     const uint32_t rows0 = div_up(l.height, f.height);
-    const uint32_t bh0 = 1u << nx::gpu::level0_block_height_log2(rows0, packaged, &too_tall);
+    const uint32_t bh0 = 1u << nx::gpu::level0_block_height_log2(rows0, packaged, packaged_layout, &too_tall);
     if (too_tall) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true))
             log("nvn: a packaged texture layout names a block height of %u GOBs for %u rows, above the %u allowed: "
                 "the rule's used",
-                1u << (uint32_t(packaged) & 7), rows0, block_height_gobs(rows0));
+                1u << (uint32_t(packaged_layout) & 7), rows0, block_height_gobs(rows0));
     }
     uint64_t layer = 0;
     for (uint32_t level = 0; level < l.levels; level++) {

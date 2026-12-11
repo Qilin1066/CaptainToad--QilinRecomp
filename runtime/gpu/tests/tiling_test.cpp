@@ -139,18 +139,18 @@ void check_layouts() {
 // A packaged texture (BNTX) names its level 0 block height, and its texels are read with that one: the course
 // book's photo mask, 400x316 BC4 (100x79 elements of 8 bytes), was tiled at 8 GOBs, where the default is 16.
 void check_packaged() {
-    CHECK(level0_block_height_log2(79, 0) == 4);  // none: the default
-    CHECK(level0_block_height_log2(79, 0x0001000700000003ull) == 3);
-    CHECK(level0_block_height_log2(18, 0x0001000700000001ull) == 1);  // a 72x72 BC4 icon
-    CHECK(level0_block_height_log2(8, 0x0001000700000000ull) == 0);   // block height 1: named, not "none"
+    CHECK(level0_block_height_log2(79, false, 3) == 4);  // none: the default
+    CHECK(level0_block_height_log2(79, true, 3) == 3);
+    CHECK(level0_block_height_log2(18, true, 1) == 1);  // a 72x72 BC4 icon
+    CHECK(level0_block_height_log2(10, true, 0) == 0);  // block height 1, where the default is 2
     bool too_tall = false;
-    CHECK(level0_block_height_log2(9, 0x0001000700000004ull, &too_tall) == 1 && too_tall);  // above the default
-    CHECK(level0_block_height_log2(79, 0x0001000700000003ull, &too_tall) == 3 && !too_tall);
+    CHECK(level0_block_height_log2(9, true, 4, &too_tall) == 1 && too_tall);  // above the default
+    CHECK(level0_block_height_log2(79, true, 3, &too_tall) == 3 && !too_tall);
 
     // One shape tiled at 8 GOBs comes back whole with the packaged block height, not with the default.
     TextureDesc t;
     t.width = 400, t.height = 316, t.block_width = 4, t.block_height = 4, t.bytes_per_element = 8;
-    t.block_height_log2 = level0_block_height_log2(79, 0x0001000700000003ull);
+    t.block_height_log2 = level0_block_height_log2(79, true, 3);
     const TextureLayout l = describe_texture(t);
     CHECK(l.levels[0].surface.block_height_log2 == 3);
     const Surface& s = l.levels[0].surface;
