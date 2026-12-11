@@ -24,8 +24,27 @@ The design follows the family's deterministic replays (the Wii QilinRecomps' `*_
 | `TOAD_HEADLESS=1` | No window: the Display draws to an image of its own (`qilin::host::Display::Options::headless`). Hashes and shots imply it, because a picture is read back only when headless. |
 | `TOAD_SAVE_DIR=<dir>` | The data folder (saves, settings, log). The checker gives each scene a fresh one. |
 | `TOAD_AUDIO_CAPTURE=<file.wav>` | The final mix, as the audio renderer hands it to the output, is also written to this WAV file (PCM16, 48 kHz stereo), headless too. Under `TOAD_REPLAY` the renderer is paced by the frames (60 a second of guest time), so the file is as long as the frames it covers. The log gets an `audio:` line a second (the mixer's time, voices, peak, aux underruns, pacing). |
+| `TOAD_START_STAGE=<course>` | Boot straight into one course, past the title and the menus: a stage name (`PullUpStage`, the first course of that name), a course id (`3`), or season and stage (`2-60`, for names that repeat such as `GameOverStage`). `list` logs and prints the game's course list and exits. Works on a new data folder or a saved one; after that course the game goes on as usual (a clear leads to the course select). See "Starting a course" below. |
 
 A frame is one present (`nvnQueuePresentTexture`), counted from 1. Frame 0 is everything before the first present.
+
+## Starting a course
+
+`tools/stage_list.py <romfs>` lists the courses from the player's own `SystemData/StageList.szs`, read in place:
+course id, season-stage, name, type (normal, bonus, picture, ...) and how many of the stage's archives are in
+`StageData` (pictures are book pages with no stage; season 5 is the add-on content). `TOAD_START_STAGE=list` gives the
+same list as the running game loaded it.
+
+`TOAD_START_STAGE` takes over two engine sites, both reached only through vtables (`runtime/game/src/start_stage.cpp`):
+the `ProductSequence` Boot nerve's execute, which, once the boot is done, closes the screen with the course's start wipe
+and goes to the Stage nerve; and `ProductStateStage::appear`, which starts the requested course (season made current,
+player 1 entered, `GameDataFunction::startStage`). The log says `start-stage: course N (S-T) Name`. With a replay a
+course's start demo is over by about frame 250:
+
+```
+TOAD_SAVE_DIR=<fresh dir> TOAD_START_STAGE=PullUpStage TOAD_REPLAY=1 TOAD_REPLAY_FRAMES=600 \
+TOAD_SHOTS=<dir> TOAD_SHOT_FRAMES=300,600 TOAD_HEADLESS=1 build/captaintoad --game <game folder>
+```
 
 ## Input scripts
 

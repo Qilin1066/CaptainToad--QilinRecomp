@@ -17,6 +17,7 @@
 #include "nx/game/hooks.h"
 #include "nx/game/overrides.h"
 #include "nx/game/pacing.h"
+#include "nx/game/start_stage.h"
 #include "nx/game/view.h"
 
 using namespace nx::game;
@@ -54,6 +55,8 @@ uint64_t find_symbol(const char* name) {
     return 0;
 }
 const LoadedModule* module_at(uint64_t addr) { return addr == kModuleBase ? &g_main : nullptr; }
+void flush_log() {}
+void call(CPU&, uint64_t) {}  // the start-stage sites call the game; not installed here (no TOAD_START_STAGE)
 }  // namespace nx
 
 // ---- a game in miniature ----------------------------------------------------------------------------------------
@@ -416,8 +419,30 @@ static void test_overrides() {
     check(near(stick_seen, 0.25f), "and is used up");
 }
 
+static void test_start_stage_request() {
+    using R = StageRequest;
+    check(parse_stage_request("").kind == R::None && parse_stage_request("  ").kind == R::None, "empty: no request");
+    check(parse_stage_request("LIST").kind == R::List, "list, any case");
+    const R c = parse_stage_request(" 42 ");
+    check(c.kind == R::Course && c.course == 42, "a course id");
+    const R ss = parse_stage_request("2-15");
+    check(ss.kind == R::SeasonStage && ss.season == 2 && ss.stage == 15, "season-stage");
+    const R n = parse_stage_request("PullUpStage");
+    check(n.kind == R::Name && n.name == "PullUpStage", "a name");
+    check(parse_stage_request("2-x").kind == R::Name, "not two numbers: a name");
+
+    const CourseRow rows[] = {
+        {1, 3, 3, 0, "PullUpStage"}, {1, 60, 26, 0, "GameOverStage"}, {2, 60, 53, 0, "GameOverStage"}};
+    check(match_course(parse_stage_request("GameOverStage"), rows, 3) == &rows[1], "a repeated name: the first");
+    check(match_course(parse_stage_request("2-60"), rows, 3) == &rows[2], "season-stage picks the other");
+    check(match_course(parse_stage_request("53"), rows, 3) == &rows[2], "by course id");
+    check(match_course(parse_stage_request("pullupstage"), rows, 3) == &rows[0], "a name in another case");
+    check(match_course(parse_stage_request("Nowhere"), rows, 3) == nullptr, "unknown: none");
+}
+
 int main() {
     test_table();
+    test_start_stage_request();
     test_dispatched_list();
     test_fixed_step();
     test_camera_math();
