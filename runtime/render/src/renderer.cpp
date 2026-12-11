@@ -1,0 +1,854 @@
+// The renderer (render.hpp). Game threads hand their work (texture lifetimes, submitted command lists, presents) to
+// an inbox in order; the main thread's pump() takes it all and replays it into command buffers on the display's
+// queue, one submission per present and one at the end of each pump. Every Vulkan call is made on the main thread.
+//
+// Textures get their Vulkan image on first use (a render target set, a copy, a present), not when the game creates
+// them: most of a game's textures are never touched by the commands replayed so far. Their guest texels are
+// uploaded then, and again after texture_written.
+//
+// Replay keeps the GPU state the game set (render targets, viewport, scissor) across command lists, as the
+// hardware does. Clears are scissored and run inside a render pass on the current targets
+// (vkCmdClearAttachments); the pass stays open across clears, which is where draws will go too. Copies are a
+// vkCmdCopyImage when the formats and sizes match, else a blit (or a resolve from a multisampled texture); copies
+// within one image are made in GENERAL layout, and overlapping ones are dropped.
+//
+// A present copies the window texture into one of two images of the renderer's own (the UNORM form of an sRGB
+// format: the display shows the stored values) and hands that to Display::present_image, which keeps it until the
+// next present: the game may draw into its window texture again at once.
+#include "nx/render/render.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+
+#include "qilin/host/display.hpp"
+#include "qilin/host/vulkan.hpp"
+#include "render_internal.hpp"
+#include "texture_data.hpp"
+
+namespace nx::render {
+
+namespace {
+
+using qilin::host::Buffer;
+using qilin::host::check;
+
+template <class T>
+T vk(VkStructureType type) {
+    T v{};
+    v.sType = type;
+    return v;
+}
+
+// At most `limit` lines from one place: what the replay can't do yet, without flooding the log.
+void note(int& count, int limit, const char* format, ...) {
+    if (count++ >= limit) return;
+    va_list args;
+    va_start(args, format);
+    std::fputs("render: ", stderr);
+    std::vfprintf(stderr, format, args);
+    std::fputc('\n', stderr);
+    va_end(args);
+}
+
+// ---- the inbox: game threads to the main thread -----------------------------------------------------------------
+
+struct CreateWork {
+    TextureId id;
+    TextureDesc desc;
+};
+struct DestroyWork {
+    TextureId id;
+};
+struct WrittenWork {
+    TextureId id;
+};
+struct SubmitWork {
+    std::vector<std::shared_ptr<const CommandList>> lists;
+};
+struct PresentWork {
+    TextureId id;
+};
+using Work = std::variant<CreateWork, DestroyWork, WrittenWork, SubmitWork, PresentWork>;
+
+struct Inbox {
+    std::mutex mutex;
+    std::condition_variable done;
+    std::deque<Work> work;
+    uint64_t queued = 0;     // work items handed over so far (each item's number is its place in this count)
+    uint64_t completed = 0;  // the items up to this one are replayed and done on the GPU
+    uint32_t waiting = 0;    // threads in finish()
+    bool attached = false;
+    std::thread::id main_thread;
+    std::atomic<uint64_t> presents{0};  // shown
+    uint64_t presents_posted = 0;       // present() calls
+    uint64_t presents_replayed = 0;     // of those, replayed (shown or not)
+};
+// Never destroyed: game threads can still call in while statics are torn down.
+Inbox& inbox() {
+    static Inbox* in = new Inbox;
+    return *in;
+}
+
+void post(Work w) {
+    Inbox& in = inbox();
+    std::lock_guard lock(in.mutex);
+    in.work.push_back(std::move(w));
+    ++in.queued;
+}
+
+// ---- the main thread's side -------------------------------------------------------------------------------------
+
+// A Vulkan image with its memory and one view (level 0, layer 0: for attachments and presents).
+struct GpuImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageUsageFlags usage = 0;
+    uint32_t width = 1, height = 1, depth = 1, layers = 1, levels = 1;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    explicit operator bool() const { return image != VK_NULL_HANDLE; }
+};
+
+struct Texture {
+    TextureDesc desc;
+    detail::HostFormat format;
+    GpuImage gpu;
+    bool dirty = false;      // guest texels newer than the image's
+    bool uploadable = false;  // the image is in the format the guest data is in
+};
+
+struct Frame {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool pending = false;  // submitted, fence not yet seen
+    uint64_t ticket = 0;   // the inbox items done once it completes
+    std::vector<Buffer> staging;
+    std::vector<GpuImage> retired;
+};
+
+// Texture descriptions outlive an attachment (detach, attach again): main thread only.
+std::unordered_map<TextureId, Texture>& textures() {
+    static auto* t = new std::unordered_map<TextureId, Texture>;
+    return *t;
+}
+
+class Replayer {
+public:
+    explicit Replayer(qilin::host::Display& display);
+    ~Replayer();
+    void pump();
+    void wait_all();
+
+private:
+    // Frames
+    void begin_frame();
+    void submit_frame(uint64_t ticket);
+    void reap(Frame& f);
+    void reap_finished(bool wait);
+
+    // Images
+    GpuImage make_image(VkFormat format, VkImageAspectFlags aspect, Dim dim, uint32_t width, uint32_t height,
+                        uint32_t depth, uint32_t levels, uint32_t samples, bool want_attachment);
+    void destroy_image(GpuImage& img);
+    void retire(GpuImage& img);
+    void barrier(GpuImage& img, VkImageLayout to);
+    Texture* use(TextureId id);  // made and uploaded: outside a pass only
+    void upload(Texture& t);
+
+    // Replay
+    void run(const Work& w, uint64_t ticket);
+    void replay(const Command& c);
+    bool begin_pass();
+    void end_pass();
+    VkRect2D clear_rect() const;
+    void clear_color(const ClearColor& c);
+    void clear_depth_stencil(const ClearDepthStencil& c);
+    void copy(const CopyTexture& c);
+    void present(TextureId id, uint64_t ticket);
+
+    qilin::host::Display& display_;
+    qilin::host::Gpu& gpu_;
+    VkCommandPool pool_ = VK_NULL_HANDLE;
+    std::array<Frame, 3> frames_{};
+    uint32_t next_frame_ = 0;
+    Frame* cur_ = nullptr;
+
+    SetRenderTargets targets_;
+    bool pass_open_ = false;
+    VkRect2D pass_area_{};
+    std::array<bool, 9> pass_has_{};  // colour slots 0..7 and depth in the open pass
+    Rect scissor_{0, 0, UINT32_MAX, UINT32_MAX};
+    SetViewport viewport_{0, 0, 0, 0};
+
+    std::array<GpuImage, 2> shown_{};
+    uint32_t shown_next_ = 0;
+};
+
+Replayer* g_replayer = nullptr;  // main thread only
+
+Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(display.gpu()) {
+    detail::configure(gpu_.physical, gpu_.bc, gpu_.astc_ldr);
+    auto pci = vk<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = gpu_.family;
+    check(vkCreateCommandPool(gpu_.device, &pci, nullptr, &pool_), "vkCreateCommandPool");
+    for (Frame& f : frames_) {
+        auto cai = vk<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+        cai.commandPool = pool_;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        check(vkAllocateCommandBuffers(gpu_.device, &cai, &f.cmd), "vkAllocateCommandBuffers");
+        auto fci = vk<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
+        check(vkCreateFence(gpu_.device, &fci, nullptr, &f.fence), "vkCreateFence");
+    }
+}
+
+Replayer::~Replayer() {
+    wait_all();
+    for (auto& [id, t] : textures()) {
+        destroy_image(t.gpu);
+        t.dirty = t.uploadable;  // made again, from guest memory, after the next attach
+    }
+    for (GpuImage& img : shown_) destroy_image(img);
+    for (Frame& f : frames_) vkDestroyFence(gpu_.device, f.fence, nullptr);
+    vkDestroyCommandPool(gpu_.device, pool_, nullptr);
+}
+
+void Replayer::begin_frame() {
+    Frame& f = frames_[next_frame_];
+    if (f.pending) {
+        check(vkWaitForFences(gpu_.device, 1, &f.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        reap(f);
+    }
+    check(vkResetCommandBuffer(f.cmd, 0), "vkResetCommandBuffer");
+    auto bi = vk<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(vkBeginCommandBuffer(f.cmd, &bi), "vkBeginCommandBuffer");
+    cur_ = &f;
+}
+
+void Replayer::submit_frame(uint64_t ticket) {
+    end_pass();
+    Frame& f = *cur_;
+    check(vkEndCommandBuffer(f.cmd), "vkEndCommandBuffer");
+    check(vkResetFences(gpu_.device, 1, &f.fence), "vkResetFences");
+    auto cbi = vk<VkCommandBufferSubmitInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
+    cbi.commandBuffer = f.cmd;
+    auto si = vk<VkSubmitInfo2>(VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
+    si.commandBufferInfoCount = 1;
+    si.pCommandBufferInfos = &cbi;
+    check(vkQueueSubmit2(gpu_.queue, 1, &si, f.fence), "vkQueueSubmit2");
+    f.pending = true;
+    f.ticket = ticket;
+    next_frame_ = (next_frame_ + 1) % frames_.size();
+    cur_ = nullptr;
+}
+
+void Replayer::reap(Frame& f) {
+    for (Buffer& b : f.staging) b.destroy(gpu_);
+    f.staging.clear();
+    for (GpuImage& img : f.retired) destroy_image(img);
+    f.retired.clear();
+    f.pending = false;
+    Inbox& in = inbox();
+    {
+        std::lock_guard lock(in.mutex);
+        in.completed = std::max(in.completed, f.ticket);
+    }
+    in.done.notify_all();
+}
+
+// Frames complete in the order they were submitted (one queue): oldest first.
+void Replayer::reap_finished(bool wait) {
+    for (size_t k = 0; k < frames_.size(); ++k) {
+        Frame& f = frames_[(next_frame_ + k) % frames_.size()];
+        if (!f.pending) continue;
+        if (wait) check(vkWaitForFences(gpu_.device, 1, &f.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        else if (vkGetFenceStatus(gpu_.device, f.fence) != VK_SUCCESS) return;
+        reap(f);
+    }
+}
+
+void Replayer::wait_all() { reap_finished(true); }
+
+void Replayer::pump() {
+    reap_finished(false);
+    Inbox& in = inbox();
+    std::deque<Work> work;
+    uint64_t last = 0;
+    {
+        std::lock_guard lock(in.mutex);
+        work.swap(in.work);
+        last = in.queued;
+    }
+    if (!work.empty()) {
+        const uint64_t first = last - work.size() + 1;
+        begin_frame();
+        for (size_t k = 0; k < work.size(); ++k) run(work[k], first + k);
+        submit_frame(last);
+    }
+    bool waiting = false;
+    {
+        std::lock_guard lock(in.mutex);
+        waiting = in.waiting > 0;
+    }
+    if (waiting) reap_finished(true);
+}
+
+// ---- images -----------------------------------------------------------------------------------------------------
+
+VkSampleCountFlagBits sample_bits(uint32_t samples) {
+    switch (samples) {
+        case 2: return VK_SAMPLE_COUNT_2_BIT;
+        case 4: return VK_SAMPLE_COUNT_4_BIT;
+        case 8: return VK_SAMPLE_COUNT_8_BIT;
+        case 16: return VK_SAMPLE_COUNT_16_BIT;
+        default: return VK_SAMPLE_COUNT_1_BIT;
+    }
+}
+
+VkFormatFeatureFlags optimal_features(const qilin::host::Gpu& gpu, VkFormat format) {
+    VkFormatProperties p{};
+    vkGetPhysicalDeviceFormatProperties(gpu.physical, format, &p);
+    return p.optimalTilingFeatures;
+}
+
+GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim dim, uint32_t width, uint32_t height,
+                              uint32_t depth, uint32_t levels, uint32_t samples, bool want_attachment) {
+    GpuImage img;
+    img.format = format;
+    img.aspect = aspect;
+    img.width = std::max(width, 1u), img.height = std::max(height, 1u);
+    const bool is3d = dim == Dim::D3;
+    const bool is1d = dim == Dim::D1 || dim == Dim::D1Array;
+    const bool arrayed = dim == Dim::D1Array || dim == Dim::D2Array || dim == Dim::Cube || dim == Dim::CubeArray ||
+                         dim == Dim::D2MultisampleArray;
+    img.depth = is3d ? std::max(depth, 1u) : 1;
+    img.layers = arrayed ? std::max(depth, 1u) : 1;
+    if (is1d) img.height = 1;
+    img.samples = sample_bits(samples);
+    uint32_t max_levels = 1;
+    for (uint32_t m = std::max({img.width, img.height, img.depth}); m > 1; m >>= 1) ++max_levels;
+    img.levels = img.samples == VK_SAMPLE_COUNT_1_BIT ? std::clamp(levels, 1u, max_levels) : 1;
+
+    const VkFormatFeatureFlags features = optimal_features(gpu_, format);
+    img.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) img.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (want_attachment && !is3d) {
+        if ((aspect & VK_IMAGE_ASPECT_COLOR_BIT) && (features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
+            img.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (!(aspect & VK_IMAGE_ASPECT_COLOR_BIT) && (features & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
+            img.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    }
+    auto ici = vk<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+    ici.imageType = is3d ? VK_IMAGE_TYPE_3D : is1d ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D;
+    if ((dim == Dim::Cube || dim == Dim::CubeArray) && img.width == img.height && img.layers >= 6)
+        ici.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    ici.format = format;
+    ici.extent = {img.width, img.height, img.depth};
+    ici.mipLevels = img.levels;
+    ici.arrayLayers = img.layers;
+    ici.samples = img.samples;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = img.usage;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageFormatProperties limits{};
+    if (vkGetPhysicalDeviceImageFormatProperties(gpu_.physical, format, ici.imageType, ici.tiling, ici.usage,
+                                                 ici.flags, &limits) != VK_SUCCESS)
+        return {};
+    if (!(limits.sampleCounts & img.samples)) ici.samples = img.samples = VK_SAMPLE_COUNT_1_BIT;
+    img.layers = ici.arrayLayers = std::min(img.layers, limits.maxArrayLayers);
+    img.levels = ici.mipLevels = std::min(img.levels, limits.maxMipLevels);
+    check(vkCreateImage(gpu_.device, &ici, nullptr, &img.image), "vkCreateImage");
+
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(gpu_.device, img.image, &req);
+    auto mai = vk<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = gpu_.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    check(vkAllocateMemory(gpu_.device, &mai, nullptr, &img.memory), "vkAllocateMemory");
+    check(vkBindImageMemory(gpu_.device, img.image, img.memory, 0), "vkBindImageMemory");
+
+    auto vci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+    vci.image = img.image;
+    vci.viewType = is3d ? VK_IMAGE_VIEW_TYPE_3D : is1d ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = format;
+    vci.subresourceRange = {aspect, 0, 1, 0, 1};
+    check(vkCreateImageView(gpu_.device, &vci, nullptr, &img.view), "vkCreateImageView");
+    return img;
+}
+
+void Replayer::destroy_image(GpuImage& img) {
+    if (img.view) vkDestroyImageView(gpu_.device, img.view, nullptr);
+    if (img.image) vkDestroyImage(gpu_.device, img.image, nullptr);
+    if (img.memory) vkFreeMemory(gpu_.device, img.memory, nullptr);
+    img = {};
+}
+
+// Destroyed once the GPU is done with the work recorded so far.
+void Replayer::retire(GpuImage& img) {
+    if (img) cur_->retired.push_back(img);
+    img = {};
+}
+
+// Every level and layer to `to`, after all earlier work (and before all later work) on the queue.
+void Replayer::barrier(GpuImage& img, VkImageLayout to) {
+    auto b = vk<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+    b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    b.oldLayout = img.layout;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img.image;
+    b.subresourceRange = {img.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+    auto d = vk<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+    d.imageMemoryBarrierCount = 1;
+    d.pImageMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cur_->cmd, &d);
+    img.layout = to;
+}
+
+Texture* Replayer::use(TextureId id) {
+    if (!id) return nullptr;
+    auto it = textures().find(id);
+    if (it == textures().end()) {
+        static int unknown = 0;
+        note(unknown, 10, "texture %llx used but never created", static_cast<unsigned long long>(id));
+        return nullptr;
+    }
+    Texture& t = it->second;
+    if (!t.gpu) {
+        const TextureDesc& d = t.desc;
+        if (d.dim == Dim::Buffer) {
+            static int buffers = 0;
+            note(buffers, 5, "buffer texture %llx: not replayed", static_cast<unsigned long long>(id));
+            return nullptr;
+        }
+        const bool attachment = true;  // the game can draw into any texture it has a view of
+        VkFormat format = t.format.vk;
+        t.gpu = make_image(format, t.format.aspect, d.dim, d.width, d.height, d.depth, d.levels, d.samples, attachment);
+        if (!t.gpu && (format = detail::fallback_format(t.format.vk)) != VK_FORMAT_UNDEFINED)
+            t.gpu = make_image(format, t.format.aspect, d.dim, d.width, d.height, d.depth, d.levels, d.samples, attachment);
+        t.uploadable = t.gpu && format == t.format.vk && t.format.upload;
+        if (!t.gpu) {
+            static int failed = 0;
+            note(failed, 10, "texture %llx: the device has no image of NVN format 0x%x (%ux%u): RGBA8 instead",
+                 static_cast<unsigned long long>(id), d.nvn_format, d.width, d.height);
+            t.gpu = make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, d.dim, d.width, d.height, d.depth,
+                               d.levels, 1, attachment);
+            if (!t.gpu) return nullptr;
+        }
+    }
+    if (t.dirty) upload(t);
+    return &t;
+}
+
+void Replayer::upload(Texture& t) {
+    t.dirty = false;
+    if (!t.uploadable) return;
+    detail::LinearData data;
+    if (!detail::linear_data(t.desc, t.format, data)) {
+        static int short_storage = 0;
+        note(short_storage, 10, "texture of NVN format 0x%x (%ux%u): its storage is missing or too small",
+             t.desc.nvn_format, t.desc.width, t.desc.height);
+        return;
+    }
+    std::erase_if(data.regions, [&](const VkBufferImageCopy& r) {
+        return r.imageSubresource.mipLevel >= t.gpu.levels || r.imageSubresource.layerCount > t.gpu.layers;
+    });
+    if (data.regions.empty()) return;
+    Buffer staging = Buffer::host_visible(gpu_, data.bytes.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    std::memcpy(staging.mapped, data.bytes.data(), data.bytes.size());
+    barrier(t.gpu, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyBufferToImage(cur_->cmd, staging.buffer, t.gpu.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           static_cast<uint32_t>(data.regions.size()), data.regions.data());
+    cur_->staging.push_back(staging);
+}
+
+// ---- replay -----------------------------------------------------------------------------------------------------
+
+template <class... F>
+struct Overloaded : F... {
+    using F::operator()...;
+};
+
+void Replayer::run(const Work& w, uint64_t ticket) {
+    std::visit(Overloaded{
+                   [&](const CreateWork& c) {
+                       Texture& t = textures()[c.id];
+                       if (t.gpu) {  // the guest made a new texture at the same address without destroying the old
+                           end_pass();
+                           retire(t.gpu);
+                       }
+                       t = {};
+                       t.desc = c.desc;
+                       t.format = detail::host_format(c.desc.nvn_format);
+                       // Render targets start without guest data; others have theirs in memory already.
+                       t.dirty = c.desc.memory && !c.desc.render_target && !c.desc.window;
+                   },
+                   [&](const DestroyWork& d) {
+                       auto it = textures().find(d.id);
+                       if (it == textures().end()) return;
+                       if (it->second.gpu) {
+                           end_pass();
+                           retire(it->second.gpu);
+                       }
+                       textures().erase(it);
+                   },
+                   [&](const WrittenWork& wr) {
+                       auto it = textures().find(wr.id);
+                       if (it != textures().end()) it->second.dirty = true;
+                   },
+                   [&](const SubmitWork& s) {
+                       for (const auto& list : s.lists)
+                           if (list)
+                               for (const Command& c : list->commands) replay(c);
+                   },
+                   [&](const PresentWork& p) {
+                       present(p.id, ticket);
+                       Inbox& in = inbox();
+                       {
+                           std::lock_guard lock(in.mutex);
+                           ++in.presents_replayed;
+                       }
+                       in.done.notify_all();
+                   },
+               },
+               w);
+}
+
+void Replayer::replay(const Command& c) {
+    std::visit(Overloaded{
+                   [&](const SetRenderTargets& t) {
+                       if (t.colors != targets_.colors || t.depth != targets_.depth) end_pass();
+                       targets_ = t;
+                   },
+                   [&](const ClearColor& cc) { clear_color(cc); },
+                   [&](const ClearDepthStencil& cd) { clear_depth_stencil(cd); },
+                   [&](const SetViewport& v) { viewport_ = v; },
+                   [&](const SetScissor& s) { scissor_ = s.rect; },
+                   [&](const CopyTexture& cp) { copy(cp); },
+               },
+               c);
+}
+
+// A pass on the current render targets, every attachment loaded and stored, over the area they all cover.
+bool Replayer::begin_pass() {
+    if (pass_open_) return true;
+    const size_t count = std::min<size_t>(targets_.colors.size(), 8);
+    Texture* colors[8] = {};
+    for (size_t k = 0; k < count; ++k) colors[k] = use(targets_.colors[k]);
+    Texture* depth = use(targets_.depth);
+    std::array<VkRenderingAttachmentInfo, 8> ca{};
+    uint32_t width = UINT32_MAX, height = UINT32_MAX, used = 0;
+    pass_has_ = {};
+    for (size_t k = 0; k < count; ++k) {
+        ca[k] = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+        Texture* t = colors[k];
+        if (!t) continue;
+        if (!(t->gpu.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+            static int not_target = 0;
+            note(not_target, 10, "colour target %zu (NVN format 0x%x) can't be drawn into here", k,
+                 t->desc.nvn_format);
+            continue;
+        }
+        barrier(t->gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
+        ca[k].imageView = t->gpu.view;
+        ca[k].imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+        ca[k].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        ca[k].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        width = std::min(width, t->gpu.width), height = std::min(height, t->gpu.height);
+        used = static_cast<uint32_t>(k + 1);
+        pass_has_[k] = true;
+    }
+    auto da = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    if (depth && (depth->gpu.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+        barrier(depth->gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
+        da.imageView = depth->gpu.view;
+        da.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        width = std::min(width, depth->gpu.width), height = std::min(height, depth->gpu.height);
+        pass_has_[8] = true;
+    }
+    if (!used && !pass_has_[8]) return false;
+    auto ri = vk<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+    pass_area_ = {{0, 0}, {width, height}};
+    ri.renderArea = pass_area_;
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = used;
+    ri.pColorAttachments = ca.data();
+    if (pass_has_[8]) {
+        if (depth->gpu.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &da;
+        if (depth->gpu.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &da;
+    }
+    vkCmdBeginRendering(cur_->cmd, &ri);
+    pass_open_ = true;
+    return true;
+}
+
+void Replayer::end_pass() {
+    if (!pass_open_) return;
+    vkCmdEndRendering(cur_->cmd);
+    pass_open_ = false;
+}
+
+// The pass's area within the scissor (clears are scissored, as on the console's GPU).
+VkRect2D Replayer::clear_rect() const {
+    const int64_t x0 = std::max<int64_t>(scissor_.x, 0), y0 = std::max<int64_t>(scissor_.y, 0);
+    const int64_t x1 = std::min<int64_t>(int64_t(scissor_.x) + scissor_.w, pass_area_.extent.width);
+    const int64_t y1 = std::min<int64_t>(int64_t(scissor_.y) + scissor_.h, pass_area_.extent.height);
+    if (x1 <= x0 || y1 <= y0) return {};
+    return {{int32_t(x0), int32_t(y0)}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
+}
+
+void Replayer::clear_color(const ClearColor& c) {
+    if ((c.mask & 0xF) == 0 || c.index >= targets_.colors.size() || c.index >= 8 || !targets_.colors[c.index]) return;
+    if ((c.mask & 0xF) != 0xF) {
+        static int masked = 0;
+        note(masked, 5, "colour clear with channel mask 0x%x: not replayed (needs a draw)", c.mask);
+        return;
+    }
+    if (!begin_pass() || !pass_has_[c.index]) return;
+    const VkRect2D rect = clear_rect();
+    if (rect.extent.width == 0) return;
+    const Texture& t = textures().at(targets_.colors[c.index]);
+    VkClearAttachment a{};
+    a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    a.colorAttachment = c.index;
+    for (int k = 0; k < 4; ++k) {
+        switch (t.gpu.format == t.format.vk ? t.format.numeric : detail::Numeric::float_) {
+            case detail::Numeric::uint: a.clearValue.color.uint32[k] = uint32_t(std::max(c.rgba[k], 0.0f)); break;
+            case detail::Numeric::sint: a.clearValue.color.int32[k] = int32_t(c.rgba[k]); break;
+            default: a.clearValue.color.float32[k] = c.rgba[k]; break;
+        }
+    }
+    const VkClearRect r{rect, 0, 1};
+    vkCmdClearAttachments(cur_->cmd, 1, &a, 1, &r);
+}
+
+void Replayer::clear_depth_stencil(const ClearDepthStencil& c) {
+    if (!targets_.depth || !begin_pass() || !pass_has_[8]) return;
+    const Texture& t = textures().at(targets_.depth);
+    VkImageAspectFlags aspect = 0;
+    if (c.clear_depth) aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (c.stencil_mask & 0xFF) aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    aspect &= t.gpu.aspect;
+    const VkRect2D rect = clear_rect();
+    if (!aspect || rect.extent.width == 0) return;
+    VkClearAttachment a{};
+    a.aspectMask = aspect;
+    a.clearValue.depthStencil = {std::clamp(c.depth, 0.0f, 1.0f), c.stencil & 0xFF};
+    const VkClearRect r{rect, 0, 1};
+    vkCmdClearAttachments(cur_->cmd, 1, &a, 1, &r);
+}
+
+namespace {
+// A copy rectangle within a level of `w` x `h`: clipped, false if nothing is left.
+bool clip(int32_t& x, int32_t& y, int64_t& w, int64_t& h, uint32_t lw, uint32_t lh) {
+    if (x < 0) w += x, x = 0;
+    if (y < 0) h += y, y = 0;
+    w = std::min<int64_t>(w, int64_t(lw) - x);
+    h = std::min<int64_t>(h, int64_t(lh) - y);
+    return w > 0 && h > 0;
+}
+bool ranges_meet(int64_t a, int64_t an, int64_t b, int64_t bn) { return a < b + bn && b < a + an; }
+}  // namespace
+
+void Replayer::copy(const CopyTexture& c) {
+    static int failed = 0;
+    end_pass();
+    Texture* s = use(c.src);
+    Texture* d = use(c.dst);
+    if (!s || !d) return;
+    GpuImage& si = s->gpu;
+    GpuImage& di = d->gpu;
+    const uint32_t sl = std::min(c.src_level, si.levels - 1), dl = std::min(c.dst_level, di.levels - 1);
+    int32_t sx = c.src_rect.x, sy = c.src_rect.y, dx = c.dst_rect.x, dy = c.dst_rect.y;
+    int64_t sw = c.src_rect.w, sh = c.src_rect.h, dw = c.dst_rect.w, dh = c.dst_rect.h;
+    const bool same_size = sw == dw && sh == dh;
+    if (!clip(sx, sy, sw, sh, std::max(si.width >> sl, 1u), std::max(si.height >> sl, 1u)) ||
+        !clip(dx, dy, dw, dh, std::max(di.width >> dl, 1u), std::max(di.height >> dl, 1u)))
+        return;
+    const bool same = &si == &di;
+    if (same && sl == dl && ranges_meet(sx, sw, dx, dw) && ranges_meet(sy, sh, dy, dh)) {
+        note(failed, 10, "an overlapping copy within one texture: dropped");
+        return;
+    }
+    const VkImageLayout slay = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    const VkImageLayout dlay = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier(si, slay);
+    if (!same) barrier(di, dlay);
+    const VkImageSubresourceLayers ss{si.aspect, sl, 0, 1}, ds{di.aspect, dl, 0, 1};
+    if (si.samples != VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT && si.format == di.format &&
+        same_size) {
+        VkImageResolve r{};
+        r.srcSubresource = ss, r.dstSubresource = ds;
+        r.srcOffset = {sx, sy, 0}, r.dstOffset = {dx, dy, 0};
+        r.extent = {uint32_t(std::min(sw, dw)), uint32_t(std::min(sh, dh)), 1};
+        vkCmdResolveImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &r);
+    } else if (si.format == di.format && si.samples == di.samples && same_size) {
+        VkImageCopy r{};
+        r.srcSubresource = ss, r.dstSubresource = ds;
+        r.srcOffset = {sx, sy, 0}, r.dstOffset = {dx, dy, 0};
+        r.extent = {uint32_t(std::min(sw, dw)), uint32_t(std::min(sh, dh)), 1};
+        vkCmdCopyImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &r);
+    } else if (si.samples == VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT && si.aspect == di.aspect &&
+               (si.aspect == VK_IMAGE_ASPECT_COLOR_BIT || si.format == di.format) &&
+               (optimal_features(gpu_, si.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+               (optimal_features(gpu_, di.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+        VkImageBlit b{};
+        b.srcSubresource = ss, b.dstSubresource = ds;
+        b.srcOffsets[0] = {sx, sy, 0}, b.srcOffsets[1] = {sx + int32_t(sw), sy + int32_t(sh), 1};
+        b.dstOffsets[0] = {dx, dy, 0}, b.dstOffsets[1] = {dx + int32_t(dw), dy + int32_t(dh), 1};
+        vkCmdBlitImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &b, VK_FILTER_NEAREST);
+    } else {
+        note(failed, 10, "copy NVN format 0x%x -> 0x%x (%lldx%lld -> %lldx%lld): not replayed", s->desc.nvn_format,
+             d->desc.nvn_format, static_cast<long long>(sw), static_cast<long long>(sh), static_cast<long long>(dw),
+             static_cast<long long>(dh));
+    }
+}
+
+// What a window texture is shown as: its stored values (an sRGB format's UNORM twin, which the display samples
+// without decoding).
+VkFormat shown_format(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
+        case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+        default: return f;
+    }
+}
+
+void Replayer::present(TextureId id, uint64_t ticket) {
+    static int failed = 0;
+    end_pass();
+    Texture* t = use(id);
+    if (!t || !(t->gpu.aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
+        note(failed, 10, "present of texture %llx: no colour image", static_cast<unsigned long long>(id));
+        return;
+    }
+    GpuImage& src = t->gpu;
+    GpuImage& dst = shown_[shown_next_];
+    const VkFormat format = shown_format(src.format);
+    if (!dst || dst.width != src.width || dst.height != src.height || dst.format != format) {
+        retire(dst);  // (not the one shown now: that's the other)
+        dst = make_image(format, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, src.width, src.height, 1, 1, 1, false);
+        if (!dst || !(dst.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+            note(failed, 10, "present: the display can't sample VkFormat %d", int(format));
+            retire(dst);
+            return;
+        }
+    }
+    barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy r{};
+    r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.extent = {src.width, src.height, 1};
+    if (src.samples == VK_SAMPLE_COUNT_1_BIT) {
+        vkCmdCopyImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    } else {
+        VkImageResolve rr{};
+        rr.srcSubresource = rr.dstSubresource = r.srcSubresource;
+        rr.extent = r.extent;
+        vkCmdResolveImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rr);
+    }
+    barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    submit_frame(ticket);
+    display_.present_image(dst.image, dst.view, dst.width, dst.height, float(dst.width) / float(dst.height),
+                           dst.height);
+    inbox().presents.fetch_add(1, std::memory_order_release);
+    shown_next_ ^= 1;
+    begin_frame();
+}
+
+}  // namespace
+
+// ---- the interface ----------------------------------------------------------------------------------------------
+
+void create_texture(TextureId id, const TextureDesc& desc) { post(CreateWork{id, desc}); }
+void destroy_texture(TextureId id) { post(DestroyWork{id}); }
+void texture_written(TextureId id) { post(WrittenWork{id}); }
+
+void submit(std::span<const std::shared_ptr<const CommandList>> lists) {
+    post(SubmitWork{std::vector<std::shared_ptr<const CommandList>>(lists.begin(), lists.end())});
+}
+
+void present(TextureId texture) {
+    Inbox& in = inbox();
+    std::unique_lock lock(in.mutex);
+    in.work.push_back(PresentWork{texture});
+    ++in.queued;
+    const uint64_t mine = ++in.presents_posted;
+    if (!in.attached || std::this_thread::get_id() == in.main_thread || mine <= kFramesAhead) return;
+    in.done.wait(lock, [&] { return in.presents_replayed + kFramesAhead >= mine || !in.attached; });
+}
+
+void finish() {
+    Inbox& in = inbox();
+    std::unique_lock lock(in.mutex);
+    if (!in.attached) return;  // nothing can be replayed yet
+    if (std::this_thread::get_id() == in.main_thread) {
+        lock.unlock();
+        g_replayer->pump();
+        g_replayer->wait_all();
+        return;
+    }
+    const uint64_t target = in.queued;
+    ++in.waiting;
+    in.done.wait(lock, [&] { return in.completed >= target || !in.attached; });
+    --in.waiting;
+}
+
+uint64_t presented() { return inbox().presents.load(std::memory_order_acquire); }
+
+void attach(qilin::host::Display& display) {
+    if (g_replayer) detach();
+    g_replayer = new Replayer(display);
+    Inbox& in = inbox();
+    std::lock_guard lock(in.mutex);
+    in.main_thread = std::this_thread::get_id();
+    in.attached = true;
+}
+
+void pump() {
+    if (g_replayer) g_replayer->pump();
+}
+
+void detach() {
+    if (!g_replayer) return;
+    delete g_replayer;
+    g_replayer = nullptr;
+    Inbox& in = inbox();
+    {
+        std::lock_guard lock(in.mutex);
+        in.attached = false;
+    }
+    in.done.notify_all();
+}
+
+uint64_t live_images() {
+    uint64_t n = 0;
+    for (const auto& [id, t] : textures()) n += t.gpu ? 1 : 0;
+    return n;
+}
+
+}  // namespace nx::render

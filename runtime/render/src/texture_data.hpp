@@ -1,0 +1,46 @@
+#pragma once
+// A texture's guest data for the host: its Vulkan format, and its texels from guest memory (block linear or pitch)
+// as tightly packed rows with one buffer-to-image copy per level. The only place the renderer looks at NVN formats
+// and Maxwell tiling, through the gpu library (nx::gpu: vk_format, describe_texture, deswizzle_texture, decode_bc,
+// decode_astc).
+#include <volk.h>
+
+#include <cstdint>
+#include <vector>
+
+#include "nx/render/render.hpp"
+
+namespace nx::render::detail {
+
+// How a colour format's clear values are given: as floats, or as integers.
+enum class Numeric : uint8_t { float_, uint, sint };
+
+struct HostFormat {
+    VkFormat vk = VK_FORMAT_UNDEFINED;
+    uint32_t block_width = 1, block_height = 1;  // texels per element of the guest data
+    uint32_t bytes = 0;                          // per element of the guest data
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    Numeric numeric = Numeric::float_;
+    uint32_t nvn = 0;     // the NVN format
+    uint8_t decode = 0;   // how the guest data becomes the image's texels (0: as it is)
+    bool srgb = false;
+    // The guest data can become the image's texels (deswizzled, decoded where `decode` says). False: unknown or
+    // vertex-only formats, and depth and stencil ones; the image gets no texels from guest memory.
+    bool upload = false;
+};
+// What the device can sample or draw into, asked once (attach) before host_format.
+void configure(VkPhysicalDevice physical, bool bc, bool astc);  // bc, astc: the device samples them
+HostFormat host_format(uint32_t nvn_format);
+
+// Depth formats the device may lack, and what stands in for them (VK_FORMAT_UNDEFINED: none).
+VkFormat fallback_format(VkFormat format);
+
+struct LinearData {
+    std::vector<uint8_t> bytes;
+    std::vector<VkBufferImageCopy> regions;  // into the image, bufferOffset into bytes
+};
+// Every level and layer of the texture's storage, deswizzled and decoded. False (and nothing) if the storage is missing or too
+// small for what the description says.
+bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& out);
+
+}  // namespace nx::render::detail

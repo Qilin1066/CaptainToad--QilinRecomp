@@ -37,6 +37,7 @@ struct TextureDesc {
     bool window = false;              // one of a window's textures (presented)
 };
 
+// Again for an id that exists: replaces that texture (a texture initialized again, a window's announced again).
 void create_texture(TextureId id, const TextureDesc& desc);
 void destroy_texture(TextureId id);
 // The game wrote texels into the texture's memory (nvnTextureWriteTexels, a copy into its pool): upload them before
@@ -82,7 +83,9 @@ struct CommandList {
 
 // nvnQueueSubmitCommands: the lists in order. A list may be submitted many times; the caller passes it each time.
 void submit(std::span<const std::shared_ptr<const CommandList>> lists);
-// nvnQueuePresentTexture: show that texture (one of a window's) after everything submitted before.
+// nvnQueuePresentTexture: show that texture (one of a window's) after everything submitted before. A game thread
+// waits here while it is more than kFramesAhead presents ahead of the main thread's replay.
+inline constexpr uint64_t kFramesAhead = 2;
 void present(TextureId texture);
 // nvnQueueFinish / sync waits: returns once everything submitted so far has been replayed on the GPU.
 void finish();
@@ -94,5 +97,9 @@ uint64_t presented();
 void attach(qilin::host::Display& display);
 // Replays what was submitted and presents; returns at once when there is nothing to do. Main thread only.
 void pump();
+// At shutdown, before the display is destroyed (main thread): waits for the GPU and destroys every Vulkan object the
+// renderer made. Textures keep their descriptions and are made again after another attach. Threads waiting in
+// finish() or present() return.
+void detach();
 
 }  // namespace nx::render
