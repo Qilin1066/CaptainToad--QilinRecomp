@@ -57,6 +57,7 @@ void trace_stub(CPU& c) {
         }
     }
     if (n == 1) log("nvn: first call of %s (lr %s)", name, describe(c.x[30]).c_str());
+    stub_hit("nvn", name);
     c.x[0] = std::strstr(name, "Initialize") ? 1 : 0;
 }
 

@@ -330,6 +330,7 @@ void host_loop(const HostOptions& options) {
     // The renderer let go of the GPU first: it saves the pipeline cache and waits for its work. Then out, with the
     // game's threads still running: no destructors.
     render::detach();
+    stub_report();
     std::_Exit(0);
 }
 

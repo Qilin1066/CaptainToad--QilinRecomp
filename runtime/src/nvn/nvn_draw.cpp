@@ -350,7 +350,7 @@ void Barrier(CPU& c) { record(c.x[0], render::Barrier{uint32_t(c.x[1])}); }
 
 // Calls with nothing to do here: counters and timings, debug groups, memory callbacks, tiled caching and the state
 // the renderer does not model (depth bounds and clamp, rasterizer discard, conditional rendering).
-void nothing(CPU&) {}
+void nothing(CPU&) { stub_hit("nvn-noop", hle_current_name()); }
 
 // ---- device modes -----------------------------------------------------------------------------------------------
 

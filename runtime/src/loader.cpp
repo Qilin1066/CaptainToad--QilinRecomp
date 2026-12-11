@@ -1,7 +1,10 @@
 // Module loader and dynamic linker (what rtld does on Horizon), the log, the HLE registry, and the dispatch of
 // indirect calls.
+#include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <iterator>
+#include <map>
 #include <span>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <nx/runtime.h>
@@ -110,7 +114,54 @@ HleFn hle_lookup(const char* name) {
 
 static void missing_stub(CPU& c) {
     log("missing import called: %s (lr %s) -> 0", t_hle_name, describe(c.x[30]).c_str());
+    stub_hit("import", t_hle_name ? t_hle_name : "?");
     c.x[0] = 0;
+}
+
+// ---- stub report ----------------------------------------------------------------------------------------------------
+
+namespace {
+struct StubCounts {
+    std::mutex lock;
+    std::map<std::pair<std::string, std::string>, uint64_t, std::less<>> counts;
+    std::atomic<bool> reported{false};
+};
+StubCounts& stub_counts() {
+    static StubCounts* s = new StubCounts;  // never destroyed: hit from threads still running at the end
+    return *s;
+}
+}  // namespace
+
+bool stub_report_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("TOAD_STUB_REPORT");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+
+void stub_hit(const char* kind, std::string_view name) {
+    if (!stub_report_enabled()) return;
+    StubCounts& s = stub_counts();
+    std::lock_guard lk(s.lock);
+    auto key = std::make_pair(std::string(kind), std::string(name));
+    s.counts[std::move(key)]++;
+}
+
+void stub_report() {
+    if (!stub_report_enabled()) return;
+    StubCounts& s = stub_counts();
+    if (s.reported.exchange(true)) return;
+    std::vector<std::pair<uint64_t, const std::pair<std::string, std::string>*>> rows;
+    {
+        std::lock_guard lk(s.lock);
+        for (const auto& [key, n] : s.counts) rows.emplace_back(n, &key);
+        std::stable_sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        log("stub report: %zu names reached a stub", rows.size());
+        for (const auto& [n, key] : rows)
+            log("stub %-8s %10llu %s", key->first.c_str(), static_cast<unsigned long long>(n), key->second.c_str());
+    }
+    flush_log();
 }
 
 uint64_t hle_address_or(const char* name, HleFn fallback) {

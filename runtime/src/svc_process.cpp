@@ -2,6 +2,7 @@
 // mappings, and the initial static TLS every thread starts with. kernel.cpp dispatches to these.
 #include <algorithm>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "process.hpp"
@@ -46,6 +47,7 @@ uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
         case 0xF0000002: return 0;  // ThreadTickCount
         default:
             log("svcGetInfo: unknown type %u sub %llu", type, (unsigned long long)sub);
+            if (stub_report_enabled()) stub_hit("svc", "GetInfo type " + std::to_string(type));
             rc = 0xF001;
             return 0;
     }

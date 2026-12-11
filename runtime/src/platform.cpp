@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <thread>
 
+#include <nx/runtime.h>
 #include <qilin/path.hpp>
 
 #if defined(_WIN32)
@@ -79,6 +80,7 @@ void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
 void exit_thread() { ExitThread(0); }
 
 void exit_process(int code) {
+    nx::stub_report();
     std::fflush(nullptr);
     ExitProcess(UINT(code));
 }
@@ -197,6 +199,7 @@ void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
 void exit_thread() { pthread_exit(nullptr); }
 
 void exit_process(int code) {
+    nx::stub_report();
     std::fflush(nullptr);
     std::_Exit(code);
 }

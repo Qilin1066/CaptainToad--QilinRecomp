@@ -251,13 +251,22 @@ NX_HLE("_ZN2nn3aoc16ListAddOnContentEPiii", list_aoc);
 
 // ---- applets the PC has no counterpart for -----------------------------------------------------------------------
 
-void show_error(CPU& c) { log("nn::err::ShowError(%#x)", uint32_t(c.x[0])); }
+void show_error(CPU& c) {
+    log("nn::err::ShowError(%#x)", uint32_t(c.x[0]));
+    stub_hit("applet", hle_current_name());
+}
 NX_HLE("_ZN2nn3err9ShowErrorENS_6ResultE", show_error);
 
-void show_aoc_version_error(CPU&) { log("nn::err::ShowUnacceptableAddOnContentVersionError"); }
+void show_aoc_version_error(CPU&) {
+    log("nn::err::ShowUnacceptableAddOnContentVersionError");
+    stub_hit("applet", hle_current_name());
+}
 NX_HLE("_ZN2nn3err40ShowUnacceptableAddOnContentVersionErrorEv", show_aoc_version_error);
 
-void show_shop(CPU&) { log("nn::ec::ShowShopAddOnContentList: no shop on the PC"); }
+void show_shop(CPU&) {
+    log("nn::ec::ShowShopAddOnContentList: no shop on the PC");
+    stub_hit("applet", hle_current_name());
+}
 NX_HLE("_ZN2nn2ec24ShowShopAddOnContentListENS_13ApplicationIdE", show_shop);
 NX_HLE("_ZN2nn2ec24ShowShopAddOnContentListENS_13ApplicationIdERKNS_7account10UserHandleE", show_shop);
 
