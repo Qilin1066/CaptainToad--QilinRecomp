@@ -1,0 +1,5 @@
+#version 450
+// Test compute shader: storage buffer 0 (set 1, binding 0) read and written, its colour's red and blue swapped.
+layout(local_size_x = 1) in;
+layout(set = 1, binding = 0, std430) buffer Colour { vec4 colour; };
+void main() { colour = colour.bgra; }

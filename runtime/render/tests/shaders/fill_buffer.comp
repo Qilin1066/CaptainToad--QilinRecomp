@@ -1,0 +1,9 @@
+#version 450
+// Test compute shader: image buffer 0 (set 3, binding 32 + 0) written, texel i a colour of its own.
+layout(local_size_x = 4) in;
+layout(set = 3, binding = 32, rgba8) uniform writeonly imageBuffer texels;
+const vec4 colours[4] = vec4[4](vec4(1, 0, 0, 1), vec4(1, 1, 0, 1), vec4(0, 1, 1, 1), vec4(1, 0, 1, 1));
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    imageStore(texels, i, colours[i]);
+}

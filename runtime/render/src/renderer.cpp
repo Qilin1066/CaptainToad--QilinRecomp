@@ -16,6 +16,7 @@
 // format: the display shows the stored values) and hands that to Display::present_image, which keeps it until the
 // next present: the game may draw into its window texture again at once.
 #include <algorithm>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -50,6 +51,7 @@ void post(Work w) {
     std::lock_guard lock(in.mutex);
     in.work.push_back(std::move(w));
     ++in.queued;
+    in.work_ready.notify_one();
 }
 
 std::unordered_map<TextureId, Texture>& textures() {
@@ -131,6 +133,17 @@ void Replayer::begin_frame() {
 void Replayer::submit_frame(uint64_t ticket) {
     end_pass();
     Frame& f = *cur_;
+    if (!f.write_backs.empty()) {  // shader writes visible to the host once the fence is signalled
+        auto mb = vk<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        auto d = vk<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+        d.memoryBarrierCount = 1;
+        d.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(f.cmd, &d);
+    }
     check(vkEndCommandBuffer(f.cmd), "vkEndCommandBuffer");
     check(vkResetFences(gpu_.device, 1, &f.fence), "vkResetFences");
     auto cbi = vk<VkCommandBufferSubmitInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
@@ -146,6 +159,11 @@ void Replayer::submit_frame(uint64_t ticket) {
 }
 
 void Replayer::reap(Frame& f) {
+    // What the shaders wrote, into guest memory before anyone waiting on the frame goes on (in recorded order).
+    for (const Frame::WriteBack& w : f.write_backs) std::memcpy(w.guest, w.data, w.size);
+    f.write_backs.clear();
+    for (VkBufferView v : f.buffer_views) vkDestroyBufferView(gpu_.device, v, nullptr);
+    f.buffer_views.clear();
     for (Buffer& b : f.staging) b.destroy(gpu_);
     f.staging.clear();
     for (GpuImage& img : f.retired) destroy_image(img);
@@ -181,6 +199,12 @@ void Replayer::reap_finished(bool wait) {
 }
 
 void Replayer::wait_all() { reap_finished(true); }
+
+bool Replayer::busy() const {
+    for (const Frame& f : frames_)
+        if (f.pending) return true;
+    return false;
+}
 
 void Replayer::pump() {
     reap_finished(false);
@@ -714,9 +738,17 @@ void present(TextureId texture) {
     std::unique_lock lock(in.mutex);
     in.work.push_back(PresentWork{texture});
     ++in.queued;
+    in.work_ready.notify_one();
     const uint64_t mine = ++in.presents_posted;
-    if (!in.attached || std::this_thread::get_id() == in.main_thread || mine <= kFramesAhead) return;
-    in.done.wait(lock, [&] { return in.presents_replayed + kFramesAhead >= mine || !in.attached; });
+    const uint64_t ahead = in.frames_ahead.load(std::memory_order_relaxed);
+    if (!in.attached || std::this_thread::get_id() == in.main_thread || mine <= ahead) return;
+    in.done.wait(lock, [&] { return in.presents_replayed + ahead >= mine || !in.attached; });
+}
+
+void set_frames_ahead(uint32_t frames) {
+    Inbox& in = inbox();
+    in.frames_ahead = std::clamp<uint32_t>(frames, 1, 3);
+    in.done.notify_all();  // (fewer: nobody waits longer than before; more: waiters may go on)
 }
 
 void finish() {
@@ -764,6 +796,18 @@ void attach(qilin::host::Display& display) {
 
 void pump() {
     if (g_replayer) g_replayer->pump();
+}
+
+void pump_wait(uint32_t max_wait_us) {
+    if (!g_replayer) return;
+    Inbox& in = inbox();
+    {
+        // With GPU work in flight, wake often enough to see it done (finish() callers wait on that).
+        const uint32_t wait = g_replayer->busy() ? std::min<uint32_t>(max_wait_us, 500) : max_wait_us;
+        std::unique_lock lock(in.mutex);
+        in.work_ready.wait_for(lock, std::chrono::microseconds(wait), [&] { return !in.work.empty(); });
+    }
+    g_replayer->pump();
 }
 
 void detach() {

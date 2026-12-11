@@ -22,9 +22,9 @@ using namespace nx::render;
 constexpr uint32_t kW = 64, kH = 32;
 constexpr uint32_t kRgba8 = 0x25, kDepth32f = 0x34;
 constexpr TextureId kWindow = 0x1000, kTarget = 0x2000, kTiled = 0x3000, kPitch = 0x4000, kDepth = 0x5000;
-constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000;
+constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000;
 constexpr uint32_t kRgba32f = 0x2e;  // vertex attributes
-constexpr ProgramId kFlat = 1, kTextured = 2, kFill = 3;
+constexpr ProgramId kFlat = 1, kTextured = 2, kFill = 3, kInst = 4, kFillBuffer = 5, kBuffer = 6, kSwap = 7;
 
 int failures = 0;
 
@@ -117,6 +117,9 @@ const nx::gpu::UniformBuffer kTint[] = {{0, 22, 3, 0}};  // fragment c[3]: 18 * 
 const nx::gpu::TextureBinding kTex[] = {{2, 256, nx::gpu::kSampler2D, 0, 2, 8, 1, 0}};
 const nx::gpu::StorageBuffer kColour[] = {{1, 0, 0, 0, 0x310, 0}};  // compute storage binding 0: c[0] 0x310
 const nx::gpu::TextureBinding kImg[] = {{3, 0, nx::gpu::kSampler2D, 0, 2, 8, 1, 0}};
+const nx::gpu::TextureBinding kTexelImage[] = {{3, 32, nx::gpu::kSamplerBuffer, 0, 2, 8, 1, 1u << 10}};
+const nx::gpu::TextureBinding kTexelTexture[] = {{2, 384, nx::gpu::kSamplerBuffer, 0, 2, 8, 1, 0}};
+const nx::gpu::StorageBuffer kWritten[] = {{1, 0, 0, 0, 0x310, 1}};  // flags bit 0: the shader writes it
 
 nx::gpu::ShaderInfo info(nx::gpu::Stage stage, std::span<const uint32_t> spirv) {
     nx::gpu::ShaderInfo i;
@@ -268,9 +271,11 @@ int main() {
     }
 
     // 5. The window texture announced again (replaced: its image is made anew at first use), then a game thread
-    //    submits and presents ten frames and waits for them (finish) while the main thread pumps.
+    //    submits and presents ten frames, one ahead at most, and waits for them (finish) while the main thread pumps,
+    //    sleeping in pump_wait while there's nothing to do.
     create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
     const uint64_t before = presented();
+    set_frames_ahead(1);  // low latency: a present waits until the one before it is replayed
     std::atomic<bool> game_done{false};
     std::thread game([&] {
         for (int k = 1; k <= 10; ++k) {
@@ -280,8 +285,9 @@ int main() {
         finish();
         game_done = true;
     });
-    while (!game_done) pump();
+    while (!game_done) pump_wait(2000);  // (a main loop that sleeps while there's nothing to do)
     game.join();
+    set_frames_ahead(2);
     expect(presented() == before + 10, "thread: ten presents counted by the time finish returned");
     {
         const auto img = display.read_back();
@@ -468,6 +474,145 @@ int main() {
     destroy_program(kFill);
     destroy_texture(kQuadrants);
     destroy_texture(kImage);
+    pump();
+    finish();
+
+    // 11. Instancing: one 16-pixel-wide quad drawn four times, its offset per instance (stream 2) and its colour per
+    //     two instances (stream 1, divisor 2): red, red, blue, blue across the window.
+    static const nx::gpu::ShaderInfo inst_vs = [] {
+        auto i = info(nx::gpu::Stage::vertex, kInstVert);
+        i.input_mask = 7;
+        return i;
+    }();
+    const ShaderStage inst[] = {{&inst_vs, nullptr}, {&flat_fs, nullptr}};
+    create_program(kInst, inst);
+    Vertices column;
+    column.quad(-1, -1, -0.5f, 1, 0, 1, 1, 1, 1);
+    const float offsets[4][4] = {{0, 0, 0, 0}, {0.5f, 0, 0, 0}, {1, 0, 0, 0}, {1.5f, 0, 0, 0}};
+    const float colours[2][4] = {{1, 0, 0, 1}, {0, 0, 1, 1}};
+    alignas(16) float white[4] = {1, 1, 1, 1};
+    run({
+        SetRenderTargets{{kWindow}, 0},
+        SetViewport{0, 0, float(kW), float(kH)},
+        SetScissor{whole()},
+        ClearColor{0, {0, 0, 0, 1}, 0xF},
+        BindProgram{kInst},
+        BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(white), sizeof white},
+        BindVertexBuffer{0, column.bytes(), column.size()},
+        BindVertexBuffer{1, reinterpret_cast<const uint8_t*>(colours), sizeof colours},
+        BindVertexBuffer{2, reinterpret_cast<const uint8_t*>(offsets), sizeof offsets},
+        SetVertexAttribs{{{kRgba32f, 0, 0}, {kRgba32f, 1, 0}, {kRgba32f, 2, 0}}},
+        SetVertexStreams{{{32, 0}, {16, 2}, {16, 1}}},
+        Draw{7, 0, 4, 0, 4},
+    });
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 0, 5, 255, 0, 0) && is(img, 31, 25, 255, 0, 0), "divisor: instances 0 and 1 red");
+        expect(is(img, 32, 5, 0, 0, 255) && is(img, 63, 25, 0, 0, 255), "divisor: instances 2 and 3 blue");
+    }
+
+    // 12. Buffer textures: a dispatch writes four texels into an image buffer (written back to its memory once the
+    //     GPU is done), then a draw samples them as a buffer texture, a texel per 16 columns.
+    std::vector<uint8_t> texel_memory(16, 0);
+    TextureDesc bd;
+    bd.nvn_format = kRgba8;
+    bd.dim = Dim::Buffer;
+    bd.width = 4;
+    bd.memory = texel_memory.data();
+    bd.storage_size = texel_memory.size();
+    create_texture(kTexels, bd);
+    register_texture(1, 9, kTexels, view);
+    static const nx::gpu::ShaderInfo fill_buffer_cs = [] {
+        auto i = info(nx::gpu::Stage::compute, kFillBufferComp);
+        i.local_size = {4, 1, 1};
+        i.images = kTexelImage;
+        return i;
+    }();
+    static const nx::gpu::ShaderInfo buffer_fs = [] {
+        auto i = info(nx::gpu::Stage::fragment, kBufferFrag);
+        i.textures = kTexelTexture;
+        return i;
+    }();
+    const ShaderStage fill_buffer[] = {{&fill_buffer_cs, nullptr}};
+    const ShaderStage buffer[] = {{&flat_vs, nullptr}, {&buffer_fs, nullptr}};
+    create_program(kFillBuffer, fill_buffer);
+    create_program(kBuffer, buffer);
+    run({
+        BindProgram{kFillBuffer},
+        SetTexturePool{1},
+        BindImage{nx::gpu::Stage::compute, 0, 9},
+        Dispatch{1, 1, 1},
+    });
+    pump();
+    finish();
+    {
+        const uint8_t want[16] = {255, 0, 0, 255, 255, 255, 0, 255, 0, 255, 255, 255, 255, 0, 255, 255};
+        expect(std::memcmp(texel_memory.data(), want, 16) == 0, "write-back: the image buffer's texels in memory");
+    }
+    run({
+        SetRenderTargets{{kWindow}, 0},
+        SetScissor{whole()},
+        BindProgram{kBuffer},
+        SetTexturePool{1},
+        BindTexture{nx::gpu::Stage::fragment, 0, 9},
+        BindVertexBuffer{0, v.bytes(), v.size()},
+        SetVertexAttribs{{{kRgba32f, 0, 0}, {kRgba32f, 0, 16}}},
+        SetVertexStreams{{{32, 0}}},
+        Draw{7, 12, 4, 0, 1},
+    });
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 0, 5, 255, 0, 0) && is(img, 15, 25, 255, 0, 0) && is(img, 16, 5, 255, 255, 0) &&
+                   is(img, 32, 5, 0, 255, 255) && is(img, 63, 25, 255, 0, 255),
+               "buffer texture: four texels across");
+    }
+
+    // 13. A storage buffer the shader writes: red and blue swapped by a dispatch, in memory once finish() returns,
+    //     then used as the flat program's tint over a white quad.
+    alignas(16) float swapped[4] = {1, 0.5f, 0, 1};
+    static const nx::gpu::ShaderInfo swap_cs = [] {
+        auto i = info(nx::gpu::Stage::compute, kSwapComp);
+        i.local_size = {1, 1, 1};
+        i.storage_buffers = kWritten;
+        return i;
+    }();
+    const ShaderStage swap[] = {{&swap_cs, nullptr}};
+    create_program(kSwap, swap);
+    run({
+        BindProgram{kSwap},
+        BindStorageBuffer{nx::gpu::Stage::compute, 0, reinterpret_cast<uint8_t*>(swapped), sizeof swapped},
+        Dispatch{1, 1, 1},
+    });
+    pump();
+    finish();
+    expect(swapped[0] == 0 && swapped[1] == 0.5f && swapped[2] == 1 && swapped[3] == 1,
+           "write-back: the storage buffer in memory");
+    create_program(kFlat, flat);
+    run({
+        SetRenderTargets{{kWindow}, 0},
+        SetScissor{whole()},
+        BindProgram{kFlat},
+        BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(swapped), sizeof swapped},
+        BindVertexBuffer{0, v.bytes(), v.size()},
+        SetVertexAttribs{{{kRgba32f, 0, 0}, {kRgba32f, 0, 16}}},
+        SetVertexStreams{{{32, 0}}},
+        Draw{7, 24, 4, 0, 1},
+    });
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 0, 128, 255) && is(img, 60, 30, 0, 128, 255), "write-back: the swapped colour drawn");
+    }
+    for (ProgramId p : {kFlat, kInst, kFillBuffer, kBuffer, kSwap}) destroy_program(p);
+    destroy_texture(kTexels);
     pump();
     finish();
 

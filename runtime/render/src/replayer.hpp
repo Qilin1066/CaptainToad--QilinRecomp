@@ -97,6 +97,8 @@ struct Inbox {
     uint64_t presents_replayed = 0;     // of those, replayed (shown or not)
     // Device-wide modes and the address resolver (set before draws; read on the main thread).
     std::atomic<uint32_t> window_origin{0}, depth_mode{0};
+    std::atomic<uint64_t> frames_ahead{kFramesAhead};
+    std::condition_variable work_ready;  // work queued (pump_wait)
     std::atomic<const uint8_t* (*)(uint64_t)> resolve{nullptr};
 };
 Inbox& inbox();
@@ -186,7 +188,7 @@ struct Slice {
 
 // A texture or image a draw binds: where, and what it resolved to.
 struct TexUse {
-    uint32_t set = 0, binding = 0, element = 0, sampler_type = 0;
+    uint32_t set = 0, binding = 0, element = 0, sampler_type = 0, flags = 0;
     bool storage = false, buffer = false;
     TextureId id = 0;
     TextureView view;
@@ -212,6 +214,14 @@ struct Frame {
     std::vector<VkDescriptorPool> pools;
     size_t pool = 0;
     std::unordered_map<uint64_t, Slice> copied;  // guest range -> its copy this frame
+    // Copies the shaders write (storage buffers, image buffers): back into guest memory once the GPU is done.
+    struct WriteBack {
+        uint8_t* guest;
+        const uint8_t* data;
+        uint64_t size;
+    };
+    std::vector<WriteBack> write_backs;
+    std::vector<VkBufferView> buffer_views;  // buffer textures' views, destroyed with the frame
 };
 
 // Texture descriptions outlive an attachment (detach, attach again): main thread only.
@@ -252,6 +262,7 @@ public:
     ~Replayer();
     void pump();
     void wait_all();
+    bool busy() const;  // GPU work submitted and not yet seen done
 
 private:
     // Frames (renderer.cpp)
@@ -289,6 +300,8 @@ private:
     void memory_barrier();
     Slice upload_memory(VkDeviceSize size, VkDeviceSize align);
     Slice copy_guest(const uint8_t* memory, uint64_t size);
+    void write_back(const Slice& copy);  // the copy goes back to its guest memory when the frame completes
+    VkBufferView texel_view(const TexUse& u);  // a buffer texture's view of its copy (or a stand-in)
     Slice zeros() const;
     Slice support_buffer(float w, float h);
     Slice uniform_slice(const Program& p, const ShaderStage& st, uint32_t slot);

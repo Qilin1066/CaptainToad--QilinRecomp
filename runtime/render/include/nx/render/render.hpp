@@ -308,9 +308,13 @@ struct CommandList {
 // nvnQueueSubmitCommands: the lists in order. A list may be submitted many times; the caller passes it each time.
 void submit(std::span<const std::shared_ptr<const CommandList>> lists);
 // nvnQueuePresentTexture: show that texture (one of a window's) after everything submitted before. A game thread
-// waits here while it is more than kFramesAhead presents ahead of the main thread's replay.
+// waits here while it is more than frames ahead (set_frames_ahead; kFramesAhead until set) presents ahead of the
+// main thread's replay.
 inline constexpr uint64_t kFramesAhead = 2;
 void present(TextureId texture);
+// How many presents a game thread may run ahead of the replay: 1 for low latency (or without vsync), 2 with FIFO
+// vsync. Clamped to 1..3; takes effect at the next present.
+void set_frames_ahead(uint32_t frames);
 // nvnQueueFinish / sync waits: returns once everything submitted so far has been replayed on the GPU.
 void finish();
 // How many presents have been shown (for frame pacing and the vsync event).
@@ -321,6 +325,9 @@ uint64_t presented();
 void attach(qilin::host::Display& display);
 // Replays what was submitted and presents; returns at once when there is nothing to do. Main thread only.
 void pump();
+// pump(), after waiting up to `max_wait_us` microseconds for something to do (work submitted, or GPU work finishing
+// that a finish() is waiting on): for a main loop that would otherwise spin. Main thread only.
+void pump_wait(uint32_t max_wait_us);
 // At shutdown, before the display is destroyed (main thread): waits for the GPU and destroys every Vulkan object the
 // renderer made. Textures keep their descriptions and are made again after another attach. Threads waiting in
 // finish() or present() return.
