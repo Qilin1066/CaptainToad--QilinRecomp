@@ -51,6 +51,14 @@ struct Gpu {
     // in (no pipeline to build when the game uses a new one). dynamic_logic:
     // the logic op too (with VK_EXT_extended_dynamic_state2's). QILIN_NO_DYNAMIC_BLEND=1: off.
     bool dynamic_blend = false, dynamic_logic = false;
+    // VK_EXT_extended_dynamic_state3's other states set per draw: the polygon mode (with fill_mode_non_solid), alpha
+    // to coverage, clip space depth -1..1 (with depth_clip_control); and dynamicPrimitiveTopologyUnrestricted, any
+    // topology with a pipeline made for another class. QILIN_NO_DYNAMIC_STATE3=1: all of them off, the blend too.
+    bool dynamic_polygon_mode = false, dynamic_alpha_to_coverage = false, dynamic_clip_negative_one = false,
+         dynamic_topology_unrestricted = false;
+    // VK_EXT_vertex_input_dynamic_state: the vertex attributes and bindings set per draw.
+    // QILIN_NO_VERTEX_INPUT_DYNAMIC=1: off.
+    bool dynamic_vertex_input = false;
     // Compressed texture formats the device samples (textureCompressionBC, textureCompressionASTC_LDR), enabled
     // where it has them.
     bool bc = false, astc_ldr = false;

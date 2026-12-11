@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "nx/render/pipelines.hpp"
 #include "nx/render/present.hpp"
 #include "nx/render/render.hpp"
 #include "qilin/host/display.hpp"
@@ -161,6 +162,11 @@ int main() {
     options.picture.scaling = qilin::host::Scaling::stretch;
     options.picture.smooth = false;
     qilin::host::Display display(options);
+    // Each check reads the picture of one frame: every draw waits for its pipeline (pipeline_test covers the others).
+    nx::render::PipelineOptions pipelines;
+    pipelines.missing = nx::render::MissingPipeline::wait;
+    pipelines.progress_bar = false;
+    set_pipeline_options(pipelines);
     attach(display);
     set_window_origin(1);  // NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT, as the game sets it
     set_anisotropy(16);    // (the samplers below are made with it: none is mipmapped, so none changes)

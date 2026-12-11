@@ -1,0 +1,3 @@
+toad-pipelines 1
+# The renderer's pipeline states, built ahead at start (runtime/render/src/pipeline_store.hpp): programs by
+# their stages' shader keys, states in NVN's terms, and the draws that pair them in the order first drawn.

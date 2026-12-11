@@ -314,41 +314,6 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     if (want_swapchain) dext.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     // Optional: waiting for a frame to reach the screen (see Gpu::present_wait).
     // QILIN_NO_PRESENT_WAIT=1 leaves it off (a driver that misbehaves with it).
-    // Optional: blend state set per draw (see Gpu::dynamic_blend).
-    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT feds3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
-    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT feds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
-    {
-        const char* off = std::getenv("QILIN_NO_DYNAMIC_BLEND");
-        if (!(off && *off && *off != '0') && has_extension(g.physical, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
-            const bool has2 = has_extension(g.physical, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
-            feds3.pNext = has2 ? &feds2 : nullptr;
-            VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &feds3};
-            vkGetPhysicalDeviceFeatures2(g.physical, &q);
-            if (feds3.extendedDynamicState3ColorBlendEnable && feds3.extendedDynamicState3ColorBlendEquation &&
-                feds3.extendedDynamicState3ColorWriteMask) {
-                g.dynamic_blend = true;
-                g.dynamic_logic = g.logic_op && has2 && feds2.extendedDynamicState2LogicOp && feds3.extendedDynamicState3LogicOpEnable;
-                // Enable only what's used.
-                VkPhysicalDeviceExtendedDynamicState3FeaturesEXT on3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
-                on3.extendedDynamicState3ColorBlendEnable = on3.extendedDynamicState3ColorBlendEquation =
-                    on3.extendedDynamicState3ColorWriteMask = VK_TRUE;
-                on3.extendedDynamicState3LogicOpEnable = g.dynamic_logic;
-                feds3 = on3;
-                dext.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
-                if (g.dynamic_logic) {
-                    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT on2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
-                    on2.extendedDynamicState2LogicOp = VK_TRUE;
-                    feds2 = on2;
-                    feds2.pNext = f13.pNext;
-                    feds3.pNext = &feds2;
-                    dext.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
-                } else {
-                    feds3.pNext = f13.pNext;
-                }
-                f13.pNext = &feds3;
-            }
-        }
-    }
     VkPhysicalDevicePresentIdFeaturesKHR fid{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
     VkPhysicalDevicePresentWaitFeaturesKHR fwait{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
     {
@@ -391,11 +356,75 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             f13.pNext = &fdcc;
         }
     }
+    // QILIN_NO_<name>=1 (anything but 0) leaves an optional feature off (a driver that misbehaves with it).
+    const auto turned_off = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v && *v && *v != '0';
+    };
+    // Optional: state set per draw instead of compiled into each pipeline (see Gpu::dynamic_blend and the ones after
+    // it). QILIN_NO_DYNAMIC_STATE3=1 leaves VK_EXT_extended_dynamic_state3 off, QILIN_NO_DYNAMIC_BLEND=1 its blend and
+    // logic op states only.
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT feds3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT feds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
+    if (!turned_off("QILIN_NO_DYNAMIC_STATE3") && has_extension(g.physical, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+        const bool has2 = has_extension(g.physical, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+        VkPhysicalDeviceExtendedDynamicState3FeaturesEXT have3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+        VkPhysicalDeviceExtendedDynamicState2FeaturesEXT have2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
+        have3.pNext = has2 ? &have2 : nullptr;
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have3};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        VkPhysicalDeviceExtendedDynamicState3PropertiesEXT props3{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &props3};
+        vkGetPhysicalDeviceProperties2(g.physical, &p2);
+        // Enable only what's used.
+        if (!turned_off("QILIN_NO_DYNAMIC_BLEND") && have3.extendedDynamicState3ColorBlendEnable &&
+            have3.extendedDynamicState3ColorBlendEquation && have3.extendedDynamicState3ColorWriteMask) {
+            g.dynamic_blend = true;
+            feds3.extendedDynamicState3ColorBlendEnable = feds3.extendedDynamicState3ColorBlendEquation =
+                feds3.extendedDynamicState3ColorWriteMask = VK_TRUE;
+            if (g.logic_op && has2 && have2.extendedDynamicState2LogicOp && have3.extendedDynamicState3LogicOpEnable) {
+                g.dynamic_logic = true;
+                feds3.extendedDynamicState3LogicOpEnable = VK_TRUE;
+                feds2.extendedDynamicState2LogicOp = VK_TRUE;
+            }
+        }
+        if (g.fill_mode_non_solid && have3.extendedDynamicState3PolygonMode)
+            g.dynamic_polygon_mode = feds3.extendedDynamicState3PolygonMode = VK_TRUE;
+        if (have3.extendedDynamicState3AlphaToCoverageEnable)
+            g.dynamic_alpha_to_coverage = feds3.extendedDynamicState3AlphaToCoverageEnable = VK_TRUE;
+        if (g.depth_clip_control && have3.extendedDynamicState3DepthClipNegativeOneToOne)
+            g.dynamic_clip_negative_one = feds3.extendedDynamicState3DepthClipNegativeOneToOne = VK_TRUE;
+        if (g.dynamic_blend || g.dynamic_polygon_mode || g.dynamic_alpha_to_coverage || g.dynamic_clip_negative_one) {
+            g.dynamic_topology_unrestricted = props3.dynamicPrimitiveTopologyUnrestricted;
+            dext.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+            if (g.dynamic_logic) {
+                dext.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+                feds2.pNext = f13.pNext;
+                feds3.pNext = &feds2;
+            } else {
+                feds3.pNext = f13.pNext;
+            }
+            f13.pNext = &feds3;
+        }
+    }
+    // Optional: the vertex layout set per draw (see Gpu::dynamic_vertex_input).
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT fvid{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    if (!turned_off("QILIN_NO_VERTEX_INPUT_DYNAMIC") &&
+        has_extension(g.physical, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fvid};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        if (fvid.vertexInputDynamicState) {
+            g.dynamic_vertex_input = true;
+            dext.push_back(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+            fvid.pNext = f13.pNext;
+            f13.pNext = &fvid;
+        }
+    }
     // Optional: pipelines linked from parts (see Gpu::graphics_pipeline_library).
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT fgpl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     {
-        const char* off = std::getenv("QILIN_NO_GPL");
-        if (!(off && *off && *off != '0') && has_extension(g.physical, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+        if (!turned_off("QILIN_NO_GPL") && has_extension(g.physical, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
             has_extension(g.physical, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
             VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fgpl};
             vkGetPhysicalDeviceFeatures2(g.physical, &q);

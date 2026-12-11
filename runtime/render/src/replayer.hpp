@@ -15,6 +15,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <variant>
+#include <type_traits>
 #include <vector>
 
 #include "nx/gpu/texture.hpp"
@@ -339,6 +340,7 @@ private:
     void clear_depth_stencil(const ClearDepthStencil& c);
     void copy(const CopyTexture& c);
     void present(TextureId id, uint64_t ticket);
+    void draw_progress(GpuImage& img);  // the prebuild's bar over a picture (in TRANSFER_DST)
 
     // Draws (draw.cpp)
     void state(const Command& c);
@@ -381,7 +383,8 @@ private:
     Program* program(ProgramId id);  // made: outside nothing (no commands recorded)
     void make_program(Program& p);
     void destroy_program_objects(Program& p);
-    VkPipeline graphics_pipeline(Program& p, const PipelineKey& key, bool& building);  // building: skipped meanwhile
+    // `key`: canonical (pipeline_key.hpp). building: none to draw with yet (the draw is skipped).
+    VkPipeline graphics_pipeline(Program& p, const PipelineKey& key, bool& building);
     VkPipeline compute_pipeline(Program& p);
     VkSampler sampler(const SamplerDesc& d);
     VkImageView sample_view(Texture& t, const TextureView& view, uint32_t sampler_type, bool storage);
@@ -405,6 +408,7 @@ private:
     VkRect2D pass_area_{};
     std::array<bool, 9> pass_has_{};  // colour slots 0..7 and depth in the open pass
     std::array<VkFormat, 9> pass_formats_{};
+    std::array<uint32_t, 9> pass_nvn_{};  // the targets' NVN formats (the pipeline manifest's)
     VkSampleCountFlagBits pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
     Rect scissor_{0, 0, UINT32_MAX, UINT32_MAX};
     SetViewport viewport_{0, 0, 0, 0};

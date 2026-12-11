@@ -1,0 +1,190 @@
+// Pipeline keys from draw state (pipeline_key.hpp).
+#include "pipeline_key.hpp"
+
+#include <cstring>
+
+namespace nx::render::detail {
+
+namespace {
+
+constexpr uint32_t kDummyBinding = 16;  // vertex binding of the zero buffer: inputs no attribute feeds (draw.cpp)
+
+}  // namespace
+
+VkPrimitiveTopology topology_class(VkPrimitiveTopology t) {
+    switch (t) {
+        case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+        case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST: return VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+        default: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    }
+}
+
+VkBlendFactor blend_factor(uint32_t f) {
+    switch (f) {
+        case 1: return VK_BLEND_FACTOR_ZERO;
+        case 3: return VK_BLEND_FACTOR_SRC_COLOR;
+        case 4: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+        case 5: return VK_BLEND_FACTOR_SRC_ALPHA;
+        case 6: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        case 7: return VK_BLEND_FACTOR_DST_ALPHA;
+        case 8: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+        case 9: return VK_BLEND_FACTOR_DST_COLOR;
+        case 10: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+        case 11: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+        case 0x10: return VK_BLEND_FACTOR_SRC1_COLOR;
+        case 0x11: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+        case 0x12: return VK_BLEND_FACTOR_SRC1_ALPHA;
+        case 0x13: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+        case 0x61: return VK_BLEND_FACTOR_CONSTANT_COLOR;
+        case 0x62: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+        case 0x63: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        case 0x64: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+        default: return VK_BLEND_FACTOR_ONE;
+    }
+}
+
+VkBlendOp blend_op(uint32_t e) {
+    switch (e) {
+        case 2: return VK_BLEND_OP_SUBTRACT;
+        case 3: return VK_BLEND_OP_REVERSE_SUBTRACT;
+        case 4: return VK_BLEND_OP_MIN;
+        case 5: return VK_BLEND_OP_MAX;
+        default: return VK_BLEND_OP_ADD;
+    }
+}
+
+TargetFormats predict_targets(const PipelineDesc& d, const qilin::host::Gpu& g) {
+    // As Replayer::use() makes a texture (its format, else the fallback, else RGBA8 for colour) and begin_pass() takes
+    // it (only with the attachment usage make_image() could give it).
+    TargetFormats t;
+    auto pick = [&](uint32_t nvn, bool depth_slot, size_t slot) {
+        if (!nvn) return;
+        const HostFormat hf = host_format(nvn);
+        VkFormat f = hf.vk;
+        if (!optimal_features(g, f)) {
+            const VkFormat fb = fallback_format(f);
+            if (fb != VK_FORMAT_UNDEFINED && optimal_features(g, fb)) f = fb;
+            else if (hf.aspect == VK_IMAGE_ASPECT_COLOR_BIT) f = VK_FORMAT_R8G8B8A8_UNORM;
+        }
+        const bool color = hf.aspect == VK_IMAGE_ASPECT_COLOR_BIT || f == VK_FORMAT_R8G8B8A8_UNORM;
+        const VkFormatFeatureFlags need =
+            color ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        if (color == depth_slot || !(optimal_features(g, f) & need)) return;
+        t.formats[slot] = f;
+        t.has[slot] = true;
+    };
+    for (size_t k = 0; k < 8; ++k) pick(d.color_nvn[k], false, k);
+    pick(d.depth_nvn, true, 8);
+    t.samples = sample_bits(d.samples);
+    return t;
+}
+
+KeyResult make_key(const PipelineDesc& d, const TargetFormats& t, uint64_t program_lo, uint64_t program_hi,
+                   uint32_t vs_input_mask, const qilin::host::Gpu& g) {
+    KeyResult r;
+    PipelineKey& key = r.key;
+    std::memset(static_cast<void*>(&key), 0, sizeof key);
+    key.program = program_lo, key.program_hi = program_hi;
+    // Without independentBlend every target takes the first one's blend state and mask (Vulkan's rule).
+    int first_target = -1;
+    for (uint32_t k = 0; k < 8; ++k) {
+        if (!t.has[k]) continue;
+        const VkFormat f = t.formats[k];
+        key.color_formats[k] = uint32_t(f);
+        if (!g.independent_blend && first_target >= 0) {
+            key.blend[k] = key.blend[first_target];
+            continue;
+        }
+        // A target that doesn't blend has no factors or equations (whatever the game left set: no pipeline of its own).
+        const PipelineDesc::Blend& b = d.blend[k];
+        const bool blendable = optimal_features(g, f) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+        const uint32_t mask = d.masks >> (4 * k) & 0xF;
+        if ((d.blend_enable >> k & 1) && blendable)
+            key.blend[k] = {1, b.src_rgb, b.dst_rgb, b.src_a, b.dst_a, b.eq_rgb, b.eq_a, mask};
+        else
+            key.blend[k] = {0, 0, 0, 0, 0, 0, 0, mask};
+        if (first_target < 0) first_target = int(k);
+    }
+    key.depth_format = t.has[8] ? uint32_t(t.formats[8]) : 0;
+    key.samples = uint32_t(t.samples);
+    key.topology_class = uint32_t(topology_class(VkPrimitiveTopology(d.topology)));
+    VkPolygonMode mode = d.polygon_mode == 0   ? VK_POLYGON_MODE_POINT
+                         : d.polygon_mode == 1 ? VK_POLYGON_MODE_LINE
+                                               : VK_POLYGON_MODE_FILL;
+    if (mode != VK_POLYGON_MODE_FILL && !g.fill_mode_non_solid) r.filled = true, mode = VK_POLYGON_MODE_FILL;
+    key.polygon_mode = uint32_t(mode);
+    key.alpha_to_coverage = d.alpha_to_coverage;
+    key.depth_clamp = d.depth_clamp && g.depth_clamp;
+    key.negative_one_to_one = d.minus_w && g.depth_clip_control;
+    key.depth_remap = d.minus_w && !g.depth_clip_control;
+    if (g.logic_op && d.logic_op_enable) key.logic_op_enable = 1, key.logic_op = d.logic_op & 15;
+    for (uint32_t l = 0; l < 32; ++l) {
+        if (!(vs_input_mask >> l & 1)) continue;
+        const PipelineDesc::Attrib& a = d.attribs[l];
+        if (a.nvn_format && a.stream < 16) {
+            const VkFormat f = vertex_format(a.nvn_format);
+            if (f && (format_properties(g.physical, f).bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) {
+                key.attribs[l] = {uint32_t(f), a.stream, a.offset};
+                r.streams |= 1u << a.stream;
+                if (d.instanced >> a.stream & 1) key.binding_rates |= 1u << a.stream;
+                continue;
+            }
+            r.bad_format = a.nvn_format;
+        }
+        key.attribs[l] = {uint32_t(VK_FORMAT_R32G32B32A32_SFLOAT), kDummyBinding, 0};
+        r.dummy = true;
+    }
+    return r;
+}
+
+PipelineKey canonical(const PipelineKey& full, const DynamicCaps& c) {
+    PipelineKey k = full;
+    if (c.blend)
+        for (PipelineKey::Blend& b : k.blend) b = {};
+    if (c.logic) k.logic_op_enable = 0, k.logic_op = 0;
+    if (c.polygon) k.polygon_mode = uint32_t(VK_POLYGON_MODE_FILL);
+    if (c.alpha_to_coverage) k.alpha_to_coverage = 0;
+    if (c.clip) k.negative_one_to_one = 0;
+    if (c.topology && k.topology_class != uint32_t(VK_PRIMITIVE_TOPOLOGY_PATCH_LIST))
+        k.topology_class = uint32_t(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    if (c.vertex_input) {
+        for (PipelineKey::Attrib& a : k.attribs) a = {};
+        k.binding_rates = 0;
+    }
+    return k;
+}
+
+void dynamic_from_key(const PipelineKey& full, DynamicValues& v) {
+    uint32_t count = 0;
+    for (uint32_t k = 0; k < 8; ++k)
+        if (full.color_formats[k]) count = k + 1;
+    v.color_count = count;
+    for (uint32_t k = 0; k < count; ++k) {
+        const PipelineKey::Blend& b = full.blend[k];
+        v.blend[k] = {b.enable,
+                      uint32_t(blend_factor(b.src_rgb)),
+                      uint32_t(blend_factor(b.dst_rgb)),
+                      uint32_t(blend_op(b.eq_rgb)),
+                      uint32_t(blend_factor(b.src_a)),
+                      uint32_t(blend_factor(b.dst_a)),
+                      uint32_t(blend_op(b.eq_a)),
+                      b.mask};
+    }
+    v.logic_enable = full.logic_op_enable, v.logic_op = full.logic_op;
+    v.polygon_mode = full.polygon_mode;
+    v.alpha_to_coverage = full.alpha_to_coverage;
+    v.negative_one_to_one = full.negative_one_to_one;
+    v.bindings = 0;
+    for (uint32_t l = 0; l < 32; ++l) {
+        const PipelineKey::Attrib& a = full.attribs[l];
+        v.attribs[l] = {a.format, a.binding, a.offset};
+        if (a.format && a.binding < 17) v.bindings |= 1u << a.binding;
+    }
+    v.instanced = full.binding_rates;
+}
+
+}  // namespace nx::render::detail

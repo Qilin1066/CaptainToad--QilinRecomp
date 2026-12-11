@@ -5,7 +5,9 @@
 //     has seen it): one at a time on this thread, then N others on the worker threads;
 //  3. the cache saved (time, size), read back by a new store (time), and the same N built from it;
 //  4. with VK_EXT_graphics_pipeline_library: a program's first pipeline (its libraries and a link), another state of
-//     it (a link), the optimized links.
+//     it (a link), the optimized links;
+//  5. a first start: a manifest naming N programs (two states each) built ahead on all cores but one, with the
+//     device's dynamic states: the time, the cache it leaves, and the draws after it (none may wait).
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -98,7 +100,7 @@ int main(int argc, char** argv) {
     }
     std::printf("bench: pack opened (%zu programs) in %.1f ms\n", pack->size(), ms_since(t0));
     toad_test::OwnDevice dev;
-    if (!dev.create(true)) {
+    if (!dev.create(true, true)) {
         std::puts("bench: no Vulkan 1.3 device");
         return 77;
     }
@@ -148,6 +150,7 @@ int main(int argc, char** argv) {
     PipelineOptions disk;
     disk.folder = folder.string();
     disk.prewarm = false;
+    disk.missing = MissingPipeline::wait;  // a compile measured where the draw waits for it
     Times cold, warm, parallel_each;
     double parallel_ms = 0, save_ms = 0, load_ms = 0;
     uint64_t cache_bytes = 0;
@@ -213,7 +216,7 @@ int main(int argc, char** argv) {
     // 4. The library.
     if (dev.library) {
         PipelineOptions lo;
-        lo.disk_cache = false, lo.prewarm = false;
+        lo.disk_cache = false, lo.prewarm = false, lo.missing = MissingPipeline::wait;
         // Fresh modules (another nonce) for a cold library build.
         const uint32_t nonce2 = nonce + 1;
         std::vector<std::unique_ptr<Owned>> owned2;
@@ -249,6 +252,56 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(s.libraries), s.libraries ? s.libraries_ms / double(s.libraries) : 0,
                     static_cast<unsigned long long>(s.links), s.links ? s.links_ms / double(s.links) : 0,
                     static_cast<unsigned long long>(s.optimized), s.optimized ? s.optimized_ms / double(s.optimized) : 0);
+    }
+    // 5. A first start with a manifest of the N programs (another nonce: cold).
+    {
+        const uint32_t nonce3 = nonce + 2;
+        std::vector<std::unique_ptr<Owned>> owned3;
+        std::vector<PipelineStore::KeyedStage> keyed;
+        Manifest m;
+        for (size_t k = 0; k < n; ++k) {
+            Manifest::Program p{};
+            for (int s2 = 0; s2 < 2; ++s2) {
+                auto o = std::make_unique<Owned>();
+                o->spirv = toad_test::with_nonce(programs[k][s2].info->spirv.data(), programs[k][s2].info->spirv.size(),
+                                                 nonce3);
+                o->info = *programs[k][s2].info;
+                o->info.spirv = o->spirv;
+                nx::gpu::ShaderKey key{};
+                std::memcpy(key.data(), &k, sizeof k);
+                key[15] = uint8_t(s2 + 1);
+                p[s2 ? 4 : 0] = key;
+                keyed.emplace_back(key, &o->info);
+                owned3.push_back(std::move(o));
+            }
+            m.programs.push_back(p);
+        }
+        PipelineDesc a, b;
+        a.color_nvn[0] = 0x25, a.depth_nvn = 0x3c, a.topology = 4, a.masks = 0xF;
+        a.attribs[0] = {0x2e, 0, 0};
+        b = a;
+        b.blend_enable = 1, b.blend[0] = {5, 6, 5, 6, 1, 1};
+        m.states = {a, b};
+        for (uint32_t k = 0; k < m.programs.size(); ++k) m.draws.insert(m.draws.end(), {{k, 0}, {k, 1}});
+        const size_t manifest_bytes = encode_manifest(m).size();
+        // (the nonce'd stages handed over as a pack's would be)
+        PipelineOptions po;
+        po.folder = (folder / "first-start").string();
+        PipelineStore store(dev.gpu, po, dev.library);
+        store.use_manifest(std::move(m));
+        const auto t5 = Clock::now();
+        store.prebuild_now(keyed);
+        store.wait_idle();
+        const double ms = ms_since(t5);
+        store.save_now();
+        const PipelineStats s = store.stats();
+        std::printf("bench: first start: %llu programs x 2 states built ahead in %.1f ms on %u threads (%.2f ms per "
+                    "pipeline), %llu pipelines, dynamic states %#x; cache %llu bytes (%.1f KB per pipeline); manifest "
+                    "%zu bytes\n",
+                    static_cast<unsigned long long>(n), ms, s.prebuild_threads,
+                    s.graphics ? ms / double(s.graphics) : 0.0, static_cast<unsigned long long>(s.graphics),
+                    s.dynamic_caps, static_cast<unsigned long long>(s.cache_saved_bytes),
+                    s.graphics ? double(s.cache_saved_bytes) / 1024.0 / double(s.graphics) : 0.0, manifest_bytes);
     }
     dev.destroy();
     std::error_code ec;

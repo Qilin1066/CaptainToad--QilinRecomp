@@ -93,28 +93,73 @@ the API is the same. A build-time .NET tool is acceptable if CI provides .NET; t
 
 ### 4a. The renderer's pipelines (`runtime/render/include/nx/render/pipelines.hpp`)
 
-The renderer (target `toad_render`) builds every pipeline the game's draws need. It keeps two files in
-`<data folder>/pipelines`, named by the device's UUID:
+The renderer (target `toad_render`) builds every pipeline the game's draws need. The draw thread never waits for
+a compile, on any device. Four things make that so:
 
-- `.cache`: the VkPipelineCache. A header names the device and the driver, and gives the file version and a
-  checksum.
-- `.keys`: a record of every pipeline state used.
+- **Fewer pipelines.** Whatever the device can set per draw is left out of the pipeline:
+  - Vulkan 1.3's dynamic states;
+  - with VK_EXT_extended_dynamic_state3, blending, logic op, polygon mode, alpha to coverage, clip depth and
+    topology;
+  - with VK_EXT_vertex_input_dynamic_state, the vertex layout.
 
-At the next start the recorded states are built on worker threads before the game draws them. A damaged file, or
-another driver's, is set aside and written whole again. Whoever owns these calls them:
+  On such a device there is about one pipeline per program and target format.
+- **Built ahead.**
+  - `runtime/render/data/pipelines.manifest` is built into the renderer. It is a list of the game's programs
+    (named by their shader keys) and the states they are drawn with, recorded from replays. It holds no shader
+    code and no game data.
+  - At start, the manifest, this machine's own record and every compute program are built on all cores but one,
+    with a progress bar along the bottom of the picture.
+  - A program the manifest names but no replay drew is built in the state most often drawn by programs like it.
+    With VK_EXT_graphics_pipeline_library, only its shader stages are built, and any state then links at once.
+- **Kept.** Two files in `<data folder>/pipelines`, named by the device's UUID, carry the work to the next start:
+  - `.cache`: the VkPipelineCache. A header names the device and the driver, and gives the file version and a
+    checksum.
+  - `.keys`: a record of every pipeline state used, under these dynamic states.
+
+  A damaged file, another driver's, or one made under other dynamic states is set aside and written whole again.
+- **Never waiting.** A draw whose pipeline isn't built yet is handled in this order:
+  1. With the library and the program's stages built, it is linked on the spot.
+  2. Otherwise its pipeline is compiled first in line on a worker, and the draw uses the built pipeline of the
+     same program that is closest. That one may differ in blend factors, logic op and alpha to coverage only,
+     never in which targets blend or which channels are written.
+  3. If there is none, the draw is skipped for the frame or two until its pipeline is in.
+
+Whoever owns these calls them:
 
 | Call | Who | When |
 |---|---|---|
-| `set_pipeline_options` | settings | before `attach`. `missing`: `wait` (the default: every draw is drawn) or `skip` (a draw waits a frame or two for its pipeline, without a stutter); `disk_cache`; `threads` |
-| `use_shader_pack(&pack)` | the NVN layer, once it has opened `shaders.pack` (the pack must outlive `detach`) | any time; the recorded states are then built from the pack before the game creates their programs. `prewarm_modules` makes a module for every program of the pack too |
-| `pipeline_stats()` | overlay, logs | counts and times: pipelines built, waited for, skipped and built ahead; the cache's load and save |
+| `set_pipeline_options` | settings | before `attach`. `missing`: `closest` (the default), `skip` or `wait` (every draw waits for its pipeline: for tests that compare a single frame's pixels); `dynamic_state`; `manifest`, `manifest_file`, `manifest_out`; `unseen`; `progress_bar`; `disk_cache`; `threads`, `prebuild_threads` |
+| `use_shader_pack(&pack)` | the NVN layer, once it has opened `shaders.pack` (the pack must outlive `detach`) | any time; starts the build ahead. `prewarm_modules` makes a module for every program of the pack too |
+| `pipeline_prebuild()` | overlay, loading screen | the build ahead's progress: done, total, running |
+| `pipeline_stats()` | overlay, logs | counts and times: pipelines built, waited for, skipped, stood in, linked at the draw, built ahead; frames that waited and the worst frame; the manifest's states resolved; the cache's load and save |
 
-These environment variables override the options: `TOAD_PIPELINES=wait|skip`, `TOAD_PIPELINE_CACHE=0`,
-`TOAD_PIPELINE_LIBRARY=0`, `TOAD_PIPELINE_PREWARM=0`, `TOAD_PIPELINE_MODULES=1` and `TOAD_PIPELINE_THREADS=n`.
+These environment variables override the options:
 
-VK_EXT_graphics_pipeline_library (stage libraries compiled once per program, then fast links) is used when
-`qilin::host::Gpu` reports `graphics_pipeline_library` and `gpl_fast_linking`. The host doesn't enable it yet, so
-until it does, pipelines are built whole.
+| Variable | Values |
+|---|---|
+| `TOAD_PIPELINES` | `closest`, `skip` or `wait` |
+| `TOAD_PIPELINE_CACHE` | `0` |
+| `TOAD_PIPELINE_LIBRARY` | `0` |
+| `TOAD_PIPELINE_DYNAMIC` | `0` |
+| `TOAD_PIPELINE_PREWARM` | `0` |
+| `TOAD_PIPELINE_MANIFEST` | `0` or a file |
+| `TOAD_PIPELINE_MANIFEST_OUT` | a file: record this run's states into it, merged with what it holds |
+| `TOAD_PIPELINE_UNSEEN` | `0` |
+| `TOAD_PIPELINE_THREADS` | `n` |
+| `TOAD_PIPELINE_PREBUILD_THREADS` | `n` |
+| `TOAD_PIPELINE_MODULES` | `1` |
+| `TOAD_PIPELINE_PROGRESS` | `0` (needed for pixel-hash comparisons while the build ahead runs) |
+
+The host enables each optional extension only where the device has it, and an environment variable turns each one
+off, to stand in for a device that lacks it:
+
+| Extension | Turned off by |
+|---|---|
+| VK_EXT_graphics_pipeline_library | `QILIN_NO_GPL=1` |
+| VK_EXT_extended_dynamic_state3 | `QILIN_NO_DYNAMIC_STATE3=1` (all of it); `QILIN_NO_DYNAMIC_BLEND=1` (its blending only) |
+| VK_EXT_vertex_input_dynamic_state | `QILIN_NO_VERTEX_INPUT_DYNAMIC=1` |
+
+Turning all of them off leaves a Vulkan 1.3 core device.
 
 ## 5. Audio library: `runtime/audio/` (target `toad_audio`, namespace `nx::audio`)
 

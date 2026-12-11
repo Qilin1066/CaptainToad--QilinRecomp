@@ -1,6 +1,9 @@
 // The dynamic state delta (dynamic_state.hpp).
 #include "dynamic_state.hpp"
 
+#include <algorithm>
+#include <array>
+
 namespace nx::render::detail {
 
 namespace {
@@ -11,6 +14,29 @@ bool differs(const T& a, const T& b) {
 }
 
 }  // namespace
+
+uint32_t DynamicCaps::bits() const {
+    return uint32_t(blend) | uint32_t(logic) << 1 | uint32_t(polygon) << 2 | uint32_t(alpha_to_coverage) << 3 |
+           uint32_t(clip) << 4 | uint32_t(topology) << 5 | uint32_t(vertex_input) << 6;
+}
+
+uint32_t DynamicCaps::commands() const {
+    return DynamicStates::kCommands + (blend ? 3 : 0) + (logic ? 2 : 0) + uint32_t(polygon) +
+           uint32_t(alpha_to_coverage) + uint32_t(clip) + uint32_t(vertex_input);
+}
+
+DynamicCaps dynamic_caps(const qilin::host::Gpu& g, bool allowed) {
+    DynamicCaps c;
+    if (!allowed) return c;
+    c.blend = g.dynamic_blend;
+    c.logic = g.dynamic_logic;
+    c.polygon = g.dynamic_polygon_mode;
+    c.alpha_to_coverage = g.dynamic_alpha_to_coverage;
+    c.clip = g.dynamic_clip_negative_one;
+    c.topology = g.dynamic_topology_unrestricted;
+    c.vertex_input = g.dynamic_vertex_input;
+    return c;
+}
 
 uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v) {
     const bool all = !valid_;
@@ -48,10 +74,70 @@ uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v) {
     if (changed(v.bias_enable, o.bias_enable)) vkCmdSetDepthBiasEnable(cmd, v.bias_enable);
     if (changed(v.discard, o.discard)) vkCmdSetRasterizerDiscardEnable(cmd, v.discard);
     if (changed(v.restart, o.restart)) vkCmdSetPrimitiveRestartEnable(cmd, v.restart);
+
+    // The device's further dynamic states.
+    const uint32_t count = std::min(v.color_count, 8u);
+    if (caps_.blend && count) {
+        std::array<VkBool32, 8> enables{};
+        std::array<VkColorBlendEquationEXT, 8> equations{};
+        std::array<VkColorComponentFlags, 8> masks{};
+        const bool count_changed = all || v.color_count != o.color_count;
+        bool enable_changed = count_changed, equation_changed = count_changed, mask_changed = count_changed;
+        for (uint32_t k = 0; k < count; ++k) {
+            const DynamicValues::Blend& b = v.blend[k];
+            const DynamicValues::Blend& p = o.blend[k];
+            enables[k] = b.enable;
+            equations[k] = {VkBlendFactor(b.src_rgb), VkBlendFactor(b.dst_rgb), VkBlendOp(b.op_rgb),
+                            VkBlendFactor(b.src_a),   VkBlendFactor(b.dst_a),   VkBlendOp(b.op_a)};
+            masks[k] = b.mask;
+            enable_changed = enable_changed || b.enable != p.enable;
+            equation_changed = equation_changed || b.src_rgb != p.src_rgb || b.dst_rgb != p.dst_rgb ||
+                               b.op_rgb != p.op_rgb || b.src_a != p.src_a || b.dst_a != p.dst_a || b.op_a != p.op_a;
+            mask_changed = mask_changed || b.mask != p.mask;
+        }
+        if (enable_changed) ++n, vkCmdSetColorBlendEnableEXT(cmd, 0, count, enables.data());
+        if (equation_changed) ++n, vkCmdSetColorBlendEquationEXT(cmd, 0, count, equations.data());
+        if (mask_changed) ++n, vkCmdSetColorWriteMaskEXT(cmd, 0, count, masks.data());
+    }
+    if (caps_.logic) {
+        if (changed(v.logic_enable, o.logic_enable)) vkCmdSetLogicOpEnableEXT(cmd, v.logic_enable);
+        if (changed(v.logic_op, o.logic_op)) vkCmdSetLogicOpEXT(cmd, VkLogicOp(v.logic_op));
+    }
+    if (caps_.polygon && changed(v.polygon_mode, o.polygon_mode))
+        vkCmdSetPolygonModeEXT(cmd, VkPolygonMode(v.polygon_mode));
+    if (caps_.alpha_to_coverage && changed(v.alpha_to_coverage, o.alpha_to_coverage))
+        vkCmdSetAlphaToCoverageEnableEXT(cmd, v.alpha_to_coverage);
+    if (caps_.clip && changed(v.negative_one_to_one, o.negative_one_to_one))
+        vkCmdSetDepthClipNegativeOneToOneEXT(cmd, v.negative_one_to_one);
+    if (caps_.vertex_input && (all || differs(v.attribs, o.attribs) || differs(v.strides, o.strides) ||
+                               v.bindings != o.bindings || v.instanced != o.instanced)) {
+        ++n;
+        std::array<VkVertexInputBindingDescription2EXT, 17> bindings{};
+        std::array<VkVertexInputAttributeDescription2EXT, 32> attribs{};
+        uint32_t nb = 0, na = 0;
+        for (uint32_t b = 0; b < 17; ++b) {
+            if (!(v.bindings >> b & 1)) continue;
+            VkVertexInputBindingDescription2EXT& d = bindings[nb++];
+            d.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
+            d.binding = b;
+            d.stride = v.strides[b];
+            d.inputRate = (v.instanced >> b & 1) ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
+            d.divisor = 1;
+        }
+        for (uint32_t l = 0; l < 32; ++l) {
+            const DynamicValues::Attrib& a = v.attribs[l];
+            if (!a.format) continue;
+            VkVertexInputAttributeDescription2EXT& d = attribs[na++];
+            d.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+            d.location = l;
+            d.binding = a.binding;
+            d.format = VkFormat(a.format);
+            d.offset = a.offset;
+        }
+        vkCmdSetVertexInputEXT(cmd, nb, bindings.data(), na, attribs.data());
+    }
     last_ = v;
     valid_ = true;
-    recorded_ += n;
-    skipped_ += kCommands - n;
     return n;
 }
 

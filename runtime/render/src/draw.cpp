@@ -17,6 +17,7 @@
 #include <deque>
 #include <string>
 
+#include "pipeline_key.hpp"
 #include "pipeline_store.hpp"
 #include "replayer.hpp"
 
@@ -79,17 +80,6 @@ bool topology(uint32_t nvn, VkPrimitiveTopology& t, Convert& convert) {
         case 12: t = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY; return true;
         case 13: t = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY; return true;
         default: return false;
-    }
-}
-
-VkPrimitiveTopology topology_class(VkPrimitiveTopology t) {
-    switch (t) {
-        case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
-        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
-        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
-        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
-        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
-        default: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     }
 }
 
@@ -886,66 +876,44 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     const VkRect2D scissor = target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
     if (!scissor.extent.width || !scissor.extent.height) return (++stats_[kEmptyScissor], "EmptyScissor");
 
-    // The pipeline.
-    PipelineKey key;
-    std::memset(static_cast<void*>(&key), 0, sizeof key);
-    key.program = p->shared->content.lo, key.program_hi = p->shared->content.hi;
-    // Without independentBlend every target takes the first one's blend state and mask (Vulkan's rule).
-    int first_target = -1;
+    // The pipeline: the draw's state as the game set it (pipeline_key.hpp), as this device builds it, less what it
+    // sets per draw.
+    PipelineDesc desc;
+    for (uint32_t k = 0; k < 8; ++k) desc.color_nvn[k] = pass_has_[k] ? pass_nvn_[k] : 0;
+    desc.depth_nvn = pass_has_[8] ? pass_nvn_[8] : 0;
+    desc.samples = uint32_t(pass_samples_);
+    desc.topology = uint32_t(vt);
+    desc.polygon_mode = draw_.polygon.mode;
+    desc.alpha_to_coverage = draw_.multisample.alpha_to_coverage;
+    desc.minus_w = minus_w;
+    desc.logic_op_enable = draw_.color.logic_op_enable, desc.logic_op = draw_.color.logic_op;
+    desc.blend_enable = draw_.color.blend_enable;
+    desc.masks = draw_.masks.masks;
     for (uint32_t k = 0; k < 8; ++k) {
-        if (!pass_has_[k]) continue;
-        const VkFormat f = pass_formats_[k];
-        key.color_formats[k] = uint32_t(f);
-        if (!gpu_.independent_blend && first_target >= 0) {
-            key.blend[k] = key.blend[first_target];
-            continue;
-        }
         const SetBlend& b = draw_.blend[k];
-        const bool blendable = optimal_features(gpu_, f) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
-        key.blend[k] = {uint32_t((draw_.color.blend_enable >> k & 1) && blendable), b.src_rgb, b.dst_rgb, b.src_alpha,
-                        b.dst_alpha, b.eq_rgb, b.eq_alpha, draw_.masks.masks >> (4 * k) & 0xF};
-        if (first_target < 0) first_target = int(k);
+        desc.blend[k] = {b.src_rgb, b.dst_rgb, b.src_alpha, b.dst_alpha, b.eq_rgb, b.eq_alpha};
     }
-    key.depth_format = pass_has_[8] ? uint32_t(pass_formats_[8]) : 0;
-    key.samples = uint32_t(pass_samples_);
-    key.topology_class = uint32_t(topology_class(vt));
-    VkPolygonMode mode = draw_.polygon.mode == 0 ? VK_POLYGON_MODE_POINT
-                         : draw_.polygon.mode == 1 ? VK_POLYGON_MODE_LINE
-                                                   : VK_POLYGON_MODE_FILL;
-    if (mode != VK_POLYGON_MODE_FILL && !gpu_.fill_mode_non_solid) {
-        note(modes, 3, "point and line polygon modes on a device without them: drawn filled");
-        mode = VK_POLYGON_MODE_FILL;
+    desc.depth_clamp = draw_.depth_clamp;
+    for (uint32_t l = 0; l < 32 && l < draw_.attribs.size(); ++l) {
+        const VertexAttrib& a = draw_.attribs[l];
+        desc.attribs[l] = {a.nvn_format, a.stream, a.offset};
+        if (a.stream < 16 && a.stream < draw_.streams.size() && draw_.streams[a.stream].divisor)
+            desc.instanced |= 1u << a.stream;
     }
-    key.polygon_mode = uint32_t(mode);
-    key.alpha_to_coverage = draw_.multisample.alpha_to_coverage;
-    key.depth_clamp = draw_.depth_clamp && gpu_.depth_clamp;
+    TargetFormats targets;
+    for (size_t k = 0; k < 9; ++k) targets.formats[k] = pass_formats_[k], targets.has[k] = pass_has_[k];
+    targets.samples = pass_samples_;
+    const KeyResult made = make_key(desc, targets, p->shared->content.lo, p->shared->content.hi, vs->input_mask, gpu_);
+    if (made.filled) note(modes, 3, "point and line polygon modes on a device without them: drawn filled");
     if (draw_.depth_clamp && !gpu_.depth_clamp) {
         static int no_clamp = 0;
         note(no_clamp, 1, "depth clamp: the device has none; those draws clip at near and far");
     }
-    key.negative_one_to_one = minus_w && gpu_.depth_clip_control;
-    key.depth_remap = minus_w && !gpu_.depth_clip_control;
-    if (gpu_.logic_op && draw_.color.logic_op_enable) key.logic_op_enable = 1, key.logic_op = draw_.color.logic_op & 15;
-    uint32_t streams = 0;
-    bool dummy = false;
-    for (uint32_t l = 0; l < 32; ++l) {
-        if (!(vs->input_mask >> l & 1)) continue;
-        if (l < draw_.attribs.size() && draw_.attribs[l].nvn_format && draw_.attribs[l].stream < 16) {
-            const VertexAttrib& a = draw_.attribs[l];
-            const VkFormat f = vertex_format(a.nvn_format);
-            const VkFormatProperties& fp = format_properties(gpu_.physical, f);
-            if (f && (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) {
-                key.attribs[l] = {uint32_t(f), a.stream, a.offset};
-                streams |= 1u << a.stream;
-                if (a.stream < draw_.streams.size() && draw_.streams[a.stream].divisor)
-                    key.binding_rates |= 1u << a.stream;
-                continue;
-            }
-            note(attribs_missing, 10, "vertex attribute format 0x%x: the device can't read it", a.nvn_format);
-        }
-        key.attribs[l] = {uint32_t(VK_FORMAT_R32G32B32A32_SFLOAT), kDummyBinding, 0};
-        dummy = true;
-    }
+    if (made.bad_format) note(attribs_missing, 10, "vertex attribute format 0x%x: the device can't read it", made.bad_format);
+    const uint32_t streams = made.streams;
+    const bool dummy = made.dummy;
+    const PipelineKey key = canonical(made.key, dyn_.caps());
+    if (store_->recording()) store_->note_draw(*p->shared, desc);
     bool building = false;
     const VkPipeline pipeline = graphics_pipeline(*p, key, building);
     if (!pipeline && building) return (++stats_[kPipelineBuilding], "PipelineBuilding");
@@ -989,8 +957,11 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     dv.discard = draw_.rasterizer_discard;
     const bool restart = draw_.restart.enable && is_strip(vt);
     dv.restart = restart;
+    dynamic_from_key(made.key, dv);
+    for (uint32_t s = 0; s < 16; ++s)
+        if (streams >> s & 1) dv.strides[s] = s < draw_.streams.size() ? draw_.streams[s].stride : 0;
     const uint32_t recorded = dyn_.apply(cmd, dv);
-    store_->count_dynamic(recorded, DynamicStates::kCommands - recorded);
+    store_->count_dynamic(recorded, dyn_.commands() - recorded);
 
     // Vertex buffers.
     for (uint32_t s = 0; s < 16; ++s) {

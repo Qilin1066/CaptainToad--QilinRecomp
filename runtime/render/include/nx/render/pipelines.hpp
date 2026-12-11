@@ -1,10 +1,13 @@
 #pragma once
-// The renderer's pipelines (runtime/render/src/pipeline_store.hpp): a disk pipeline cache, a record of every pipeline
-// state the game used (built again in the background at the next start), compiles on worker threads, and the cost
-// of all of it.
+// The renderer's pipelines (runtime/render/src/pipeline_store.hpp): built before the game needs them (the pipeline
+// manifest's states and this machine's record, on all cores at start), a disk pipeline cache, compiles on worker
+// threads, state set per draw where the device can, and draws that never wait for a compile; and the cost of all of
+// it.
 //
-// Settings are read when the renderer attaches (set_pipeline_options before attach); TOAD_PIPELINES=wait|skip,
-// TOAD_PIPELINE_CACHE=0, TOAD_PIPELINE_LIBRARY=0, TOAD_PIPELINE_THREADS=n and TOAD_PIPELINE_MODULES=1 override them.
+// Settings are read when the renderer attaches (set_pipeline_options before attach); the environment overrides them:
+// TOAD_PIPELINES=closest|skip|wait, TOAD_PIPELINE_CACHE=0, TOAD_PIPELINE_LIBRARY=0, TOAD_PIPELINE_DYNAMIC=0,
+// TOAD_PIPELINE_PREWARM=0, TOAD_PIPELINE_MANIFEST=0|<file>, TOAD_PIPELINE_MANIFEST_OUT=<file>, TOAD_PIPELINE_UNSEEN=0,
+// TOAD_PIPELINE_THREADS=n, TOAD_PIPELINE_PREBUILD_THREADS=n, TOAD_PIPELINE_MODULES=1 and TOAD_PIPELINE_PROGRESS=0.
 #include <cstdint>
 #include <string>
 
@@ -14,28 +17,38 @@ class ShaderPack;
 
 namespace nx::render {
 
-// What a draw does when its pipeline is not built yet.
+// What a draw does when its pipeline is not built yet. In all three, a device with the graphics pipeline library links
+// it at once if the program's shader stages are built (no compile).
 enum class MissingPipeline : uint8_t {
-    wait,  // build it now (or wait for the worker building it): every draw is drawn, a first use may stutter
-    skip,  // hand it to a worker and skip the draw until it's ready (usually a frame or two): no stutter
+    closest,  // a worker builds it first; meanwhile the draw takes one built for the same program and targets that
+              // differs only in blend state (where the device can't set that per draw), else it's skipped: no stutter
+    skip,     // a worker builds it first; the draw is skipped until it's ready (usually a frame or two): no stutter
+    wait,     // build it now (or wait for the worker building it): every draw is drawn, a first use may stutter
 };
 
 struct PipelineOptions {
-    MissingPipeline missing = MissingPipeline::wait;
+    MissingPipeline missing = MissingPipeline::closest;
     bool disk_cache = true;         // the VkPipelineCache and the record of states, in `folder`
     std::string folder;             // empty: <data folder>/pipelines
     bool pipeline_library = true;   // VK_EXT_graphics_pipeline_library where the device has it
     bool optimize_linked = true;    // with it: a link-time optimized pipeline replaces the fast-linked one later
-    bool prewarm = true;            // the recorded states built in the background at start
+    bool dynamic_state = true;      // the device's optional dynamic states (fewer pipelines; pipeline_key.hpp)
+    bool prewarm = true;            // build ahead at start: the manifest's states and the recorded ones
+    bool manifest = true;           // the built-in pipeline manifest (with prewarm)
+    std::string manifest_file;      // another manifest to build ahead from instead (empty: the built-in one)
+    bool unseen = true;             // with it: programs the manifest names but no replay drew, in their likeliest state
     bool prewarm_modules = false;   // a shader module for every program of the shader pack, in the background
-    uint32_t threads = 0;           // compile threads; 0: half the cores, 1..6
+    bool progress_bar = true;       // a bar along the bottom of the picture while building ahead
+    std::string manifest_out;       // record this run's states into this manifest file (merged with what's in it)
+    uint32_t threads = 0;           // compile threads for draws; 0: half the cores, 1..6
+    uint32_t prebuild_threads = 0;  // threads building ahead at start; 0: all cores but one
 };
 // Before attach (the next attach takes them).
 void set_pipeline_options(const PipelineOptions& options);
 PipelineOptions pipeline_options();
 
-// The game's shader pack (it must outlive detach): recorded states are built from it at start, before the game
-// creates their programs; prewarm_modules makes the shader modules of all its programs. Any thread.
+// The game's shader pack (it must outlive detach): the manifest's and recorded states are built from it at start,
+// before the game creates their programs; prewarm_modules makes the shader modules of all its programs. Any thread.
 void use_shader_pack(const nx::gpu::ShaderPack* pack);
 
 struct PipelineStats {
@@ -45,9 +58,20 @@ struct PipelineStats {
     // VK_EXT_graphics_pipeline_library: stage libraries, fast links, optimized pipelines swapped in.
     uint64_t libraries = 0, links = 0, optimized = 0;
     double libraries_ms = 0, links_ms = 0, optimized_ms = 0;
-    // Draws: that found their pipeline missing and waited for it (and how long), or were skipped.
-    uint64_t waited = 0, skipped = 0;
-    double waited_ms = 0;
+    // Draws that found their pipeline missing: waited for it (and how long), were skipped, or drew with the closest
+    // one built; and the links made at once for them (library: no compile).
+    uint64_t waited = 0, skipped = 0, substituted = 0, inline_links = 0;
+    double waited_ms = 0, inline_links_ms = 0;
+    // Frames presented, those with a draw that waited, those with a draw skipped or stood in for; the longest
+    // (present to present, after the first), and the most time one frame's draws spent getting pipelines (waits and
+    // links made at once).
+    uint64_t frames = 0, waited_frames = 0, incomplete_frames = 0;
+    double worst_frame_ms = 0, worst_stall_ms = 0;
+    // Building ahead: jobs and time (to the end of the last); the manifest's states, those whose programs the shader
+    // pack has; the programs built in their likeliest state.
+    uint64_t prebuild_jobs = 0, prebuild_done = 0, manifest_states = 0, manifest_resolved = 0, unseen_built = 0;
+    double prebuild_ms = 0;
+    uint32_t prebuild_threads = 0;
     // Built ahead of use from the record, and the record itself.
     uint64_t prewarmed = 0, recorded = 0, record_loaded = 0, record_dropped = 0;
     // The disk cache: loaded at start, saved since.
@@ -59,12 +83,20 @@ struct PipelineStats {
     double modules_ms = 0, pack_index_ms = 0;
     // Dynamic state: commands recorded, and those left out because the value was already set.
     uint64_t dynamic_recorded = 0, dynamic_skipped = 0;
-    bool library = false;  // VK_EXT_graphics_pipeline_library in use
+    bool library = false;      // VK_EXT_graphics_pipeline_library in use
+    uint32_t dynamic_caps = 0; // the device's dynamic states in use (DynamicCaps::bits)
     uint32_t threads = 0;
 };
 // The attached renderer's counts (zero when detached). Main thread.
 PipelineStats pipeline_stats();
-// Waits until no pipeline is queued or building (tests and benchmarks). Main thread.
+// Waits until no pipeline is queued or building, the prebuild included (tests and benchmarks). Main thread.
 void wait_pipelines();
+
+// Building ahead at start: done of total jobs, while running. Any thread.
+struct PipelinePrebuild {
+    uint64_t done = 0, total = 0;
+    bool running = false;
+};
+PipelinePrebuild pipeline_prebuild();
 
 }  // namespace nx::render
