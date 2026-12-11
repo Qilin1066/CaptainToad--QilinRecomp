@@ -2,25 +2,9 @@
 
 A native PC port of *Captain Toad: Treasure Tracker* for Nintendo Switch, by static recompilation: the game's AArch64 code is lifted to C++ ahead of time and built for the host, the Switch's operating system services are provided by the runtime, and its NVN graphics run on Vulkan 1.3. It is one of the Qilin family of recomps and shares their front end: the window, Vulkan presentation, controllers, sound output, data folders, the player kit and the release tooling.
 
-**Status: early.** The game's code lifts completely; the runtime that boots it is being built. The game does not run yet. See [`docs/switch-analysis.md`](docs/switch-analysis.md) for what the game is made of and [`CHANGELOG.md`](CHANGELOG.md) for what each version adds.
+**Status: early.** The game's code lifts completely, and the game starts and draws its opening on PC; the runtime is still being completed, and much of the game is untested. See [`docs/switch-analysis.md`](docs/switch-analysis.md) for what the game is made of and [`CHANGELOG.md`](CHANGELOG.md) for what each version adds.
 
-## Game files
-
-Nothing from the game is in this repository, and nothing built from it may be shared. You need:
-
-- your own dump of the game, version **1.3.0** (the base game and its 1.3.0 update, as NSP files). The base game's own code is the 32-bit build; 1.3.0 is the 64-bit one this port is built from;
-- optionally the *Special Episode* add-on content;
-- the keys of **your own** console (`prod.keys`, and `title.keys` for eShop titles), which the extraction tool reads from where you keep them. It never copies them, and nothing it writes contains them.
-
-Extract once, outside the repository:
-
-```sh
-python tools/switch/nsp.py --keys <your prod.keys> --title-keys <your title.keys> exefs "<base>.nsp" game/v0/exefs
-python tools/switch/nsp.py --keys ... --title-keys ... exefs "<1.3.0 update>.nsp" game/v196608/exefs
-python tools/switch/nsp.py --keys ... --title-keys ... romfs "<1.3.0 update>.nsp" game/v196608/romfs --base "<base>.nsp"
-```
-
-The update's RomFS is a patch over the base game's, so its extraction reads both. The tool needs `pycryptodome` (and `lz4` for speed).
+From source, playing takes five steps, each once: [build](#building), [extract your game files](#game-files), [lift and build the game](#the-game-program), [make the shader pack](#shader-pack), [play](#playing). The player downloads (`tools/player-kit`) do the same behind one window; their `README.txt` says how.
 
 ## Building
 
@@ -31,7 +15,7 @@ The update's RomFS is a patch over the base game's, so its extraction reads both
 | Xcode (AppleClang) | 16 |
 | MSVC | Visual Studio 2022 17.10 (the front end and its tests only) |
 
-CMake fetches SDL3, the Vulkan headers, volk and Dear ImGui at pinned versions. The runtime core and what the lifted code calls (`runtime/include/nx/cpu.h`) use GNU extensions: they need GCC or Clang (on Windows, MinGW's Clang, as the downloads use). MSVC's own compiler builds the rest.
+CMake fetches SDL3, the Vulkan headers, volk and Dear ImGui at pinned versions. The runtime core and what the lifted code calls (`runtime/include/nx/cpu.h`) use GNU extensions: they need GCC or Clang. MSVC's own compiler builds the rest, but not the game.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -39,15 +23,106 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-That builds the front end and the tests, which need no game files. Lifting the game's code to C++ (Python 3.12 with `capstone` and `lz4`):
+That builds the front end, the tools (`qilin`, below) and the tests, which need no game files.
+
+On Windows, the game needs MinGW's Clang, as the downloads use: [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw) (its `bin` folder on `PATH`), with Ninja:
 
 ```sh
-python -m recomp game/v196608/exefs/main generated/v196608/main --name main --base 0x4000000000 \
-    --dispatched runtime/game/data/v130_dispatched.txt
-python -m recomp game/v196608/exefs/sdk  generated/v196608/sdk  --name sdk  --base 0x4010000000
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
 ```
 
-The generated C++ is the game's code in another form: it stays on your machine, outside the repository.
+The icon and file details (`.rc`) need a resource compiler: LLVM-MinGW has one (if CMake doesn't find it, add `-DCMAKE_RC_COMPILER=llvm-windres`). With a compiler that has none (Zig's, for example), add `-DQILIN_WINDOWS_RESOURCES=OFF`: the programs are then built without their icon.
+
+## Game files
+
+Nothing from the game is in this repository, and nothing built from it may be shared. You need:
+
+- your own dump of the game, version **1.3.0**: the game and its 1.3.0 update (v196608), as NSP files. The game's own code is the 32-bit build; the update's is the 64-bit one this port is built from, and its RomFS is a patch over the game's, so both are needed;
+- optionally the *Special Episode* add-on content;
+- the keys of **your own** console (`prod.keys`, and `title.keys` for eShop titles). They are read where you keep them; nothing copies them, and nothing written contains them.
+
+Put the NSP files in one folder and extract them into a game folder **outside the repository** (the shader step refuses one inside it). About 2 GB, under a minute:
+
+```sh
+build/qilin extract "<folder with your NSP files>" --out <game folder> --keys <your prod.keys, or its folder>
+```
+
+It checks the files first and says what is wrong: the update missing, the game missing, another version, keys that don't fit. Without `--keys` it looks for `prod.keys` in the NSP folder, its `keys` subfolder, `~/.switch` and the Switch emulators' keys folders. It writes the ExeFS (`exefs/`), the RomFS with the update applied (`romfs/`), the add-on content (`aoc/<title ID>/`) and `layout.txt`, which names them for the game. Run again, it does nothing unless the NSP files changed.
+
+Or with Python alone (3.12 with `pycryptodome`), before building:
+
+```sh
+python tools/switch/nsp.py --keys <your prod.keys> --title-keys <your title.keys> exefs "<1.3.0 update>.nsp" <game folder>/exefs
+python tools/switch/nsp.py --keys <your prod.keys> --title-keys <your title.keys> romfs "<1.3.0 update>.nsp" <game folder>/romfs --base "<game>.nsp"
+```
+
+then write `<game folder>/layout.txt` yourself:
+
+```
+exefs = exefs
+romfs = romfs
+```
+
+(Add-on content: `nsp.py ... romfs "<add-on>.nsp" <game folder>/aoc/<title ID>` and a line `aoc.<title ID> = aoc/<title ID>` for each.) `--title-keys` can be left out when the NSP holds its ticket.
+
+## The game program
+
+Lifting the game's code to C++ (Python 3.12 with `capstone` and `lz4`) takes about a minute and a half; the generated C++ (about 280 MB) is the game's code in another form, so it too stays outside the repository:
+
+```sh
+python -m recomp <game folder>/exefs/main <generated>/main --name main --base 0x4000000000 \
+    --dispatched runtime/game/data/v130_dispatched.txt
+python -m recomp <game folder>/exefs/sdk  <generated>/sdk  --name sdk  --base 0x4010000000
+```
+
+Then configure the build with it and build the program `captaintoad` (half an hour or more: the lifted code is large):
+
+```sh
+cmake -S . -B build -DTOAD_GENERATED=<generated>
+cmake --build build --parallel --target captaintoad
+```
+
+## Shader pack
+
+The game's shaders are translated to SPIR-V ahead of time, into `shaders.pack` in the game folder, beside `exefs` (it is your game's data too). Without it the game runs but draws nothing, and says so when it starts.
+
+```sh
+python tools/gpu/build_shader_cache.py --romfs <game folder>/romfs --exefs <game folder>/exefs \
+    --work <game folder>/shader-work --out <game folder>/shaders.pack --threads 4 --clean \
+    --translator <shader_xlate>
+```
+
+About a minute and a half with 4 threads (`--threads`: up to half your processors; each takes a few hundred MB). Run again, it does nothing unless the game files or the translator changed.
+
+The translator is a program of its own, built on .NET, but running it needs no .NET:
+
+- `--translator`: a published `shader_xlate` (`shader_xlate.exe` on Windows). A player download holds one for its platform in `kit/bin`; or publish one with `python tools/gpu/publish_translator.py --out <folder> --rid win-x64` (or `linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`) on any machine with the .NET 10 SDK.
+- Without `--translator`, with the .NET 10 SDK installed, the script downloads the translator's source at a pinned, checked commit and builds it in the work folder.
+
+## Playing
+
+```sh
+build/captaintoad --game <game folder>
+```
+
+`--game` is the folder with `layout.txt`. F1 or Esc (a controller's Back + Start) opens the settings menu, F11 or Alt+Enter switches full screen, F3 shows the frame times. The first start builds the graphics pipelines as the game first draws them, with some stutter; later starts build the ones recorded before the game draws.
+
+Saves, settings and the log are kept in the data folder:
+
+| System | Data folder |
+|---|---|
+| Windows | `%LOCALAPPDATA%\qilin\captaintoad` |
+| macOS | `~/Library/Application Support/qilin/captaintoad` |
+| Linux | `$XDG_DATA_HOME/qilin/captaintoad`, else `~/.local/share/qilin/captaintoad` |
+
+`TOAD_SAVE_DIR` names another one. In it:
+
+- `captaintoad.ini`: the settings, written with their defaults and a comment on each at the first start. The menu saves to it; any text editor works too, and deleting it brings back the defaults.
+- `save/GameData.bin`: the save. At the first start, a save of this game found in a Switch emulator's folders is offered to bring in (copied; the emulator's is only read). Details: [`docs/dlc.md`](docs/dlc.md).
+- `captaintoad.log`: what the last run did. Send it when reporting a problem.
+- `pipelines/`: the graphics pipelines' cache, for this graphics card and driver.
+
+For one run, without changing the file, the command line can say `--fullscreen` or `--windowed`, `--docked` or `--handheld`, `--fps <30, 60, 120, 144, 240 or unlocked>`, `--interpolate` or `--no-interpolate`, `--aspect <16:9, 16:10, 21:9, 32:9 or auto>`, `--scale <percent>`, `--volume <0 to 100>`, `--stereo` or `--surround`, `--language <code>`; and the environment `TOAD_HANDHELD` (1 or 0), `TOAD_FPS`, `TOAD_INTERPOLATE`, `TOAD_ASPECT`, `TOAD_SCALE`, `TOAD_VOLUME`, `TOAD_CHANNELS` and `TOAD_LANGUAGE`, the same values. The command line's win. Testing without a player: [`docs/testing.md`](docs/testing.md).
 
 ## Layout
 
