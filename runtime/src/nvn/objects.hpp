@@ -19,14 +19,37 @@
 
 namespace nx::nvn {
 
+// The object types derive from Object directly and are final in use, so an object's type is known exactly: make
+// records it, and as<T> checks it with one compare. (dynamic_cast compares type names with strcmp in this build's C++
+// library: walking every object with it took 60-80 ms of the game thread when a pool went.)
 struct Object {
     virtual ~Object() = default;
+    const void* type = nullptr;  // type_tag<T>() of what make made
 };
+
+template <class T>
+const void* type_tag() {
+    static char tag;  // (written never; not const, so the linker cannot fold the tags together)
+    return &tag;
+}
+template <class T>
+T* as(Object* o) {
+    return o && o->type == type_tag<T>() ? static_cast<T*>(o) : nullptr;
+}
+template <class T>
+const T* as(const Object* o) {
+    return o && o->type == type_tag<T>() ? static_cast<const T*>(o) : nullptr;
+}
 
 std::shared_mutex& objects_lock();
 std::map<uint64_t, std::unique_ptr<Object>>& objects();  // under objects_lock
 // Moves on (under objects_lock, held exclusively) whenever an object is made or destroyed.
 std::atomic<uint64_t>& objects_generation();
+// The textures in each memory pool (under objects_lock), kept by make and destroy: what a pool's finalize and its
+// flushes look at.
+const std::vector<uint64_t>* pool_textures(uint64_t pool);
+// make and destroy (objects_lock held exclusively): `old` leaves the map at `guest`, `now` (or nothing) takes its place.
+void objects_replaced(uint64_t guest, const Object* old, const Object* now);
 
 // Each thread remembers its last lookup of each type: the game calls in with the same command buffer or buffer many
 // times in a row, and a hit costs no lock, map walk or cast. Any make or destroy since makes it look again.
@@ -41,7 +64,7 @@ T* get(uint64_t guest) {
     if (last.guest == guest && last.generation == generation) return last.object;
     std::shared_lock lk(objects_lock());
     const auto it = objects().find(guest);
-    T* const object = it == objects().end() ? nullptr : dynamic_cast<T*>(it->second.get());
+    T* const object = it == objects().end() ? nullptr : as<T>(it->second.get());
     last = {guest, objects_generation().load(std::memory_order_relaxed), object};  // (stable under the lock)
     return object;
 }
@@ -52,9 +75,14 @@ T* get(uint64_t guest) {
 template <class T, class... Init>
 T& make(uint64_t guest, Init&&... init) {
     auto object = std::make_unique<T>(std::forward<Init>(init)...);
+    object->type = type_tag<T>();
     T& ref = *object;
+    std::unique_ptr<Object> old;  // destroyed outside the lock
     std::unique_lock lk(objects_lock());
-    objects()[guest] = std::move(object);
+    std::unique_ptr<Object>& slot = objects()[guest];
+    objects_replaced(guest, slot.get(), &ref);
+    old = std::move(slot);
+    slot = std::move(object);
     objects_generation().fetch_add(1, std::memory_order_release);
     return ref;
 }

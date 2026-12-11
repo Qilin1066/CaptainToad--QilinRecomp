@@ -221,6 +221,7 @@ NX_HLE("__rtld_fini", rtld_fini);
 NX_HLE("__process_return", process_return);
 
 void boot(void*) {
+    plat::set_thread_name("game");  // the guest's main thread (its other threads are g<id>): named for profilers
     kernel_init();
     const ModuleInfo* mods[] = {&main_module(), &sdk_module()};
     load_modules(mods, std::size(mods), process().exefs);

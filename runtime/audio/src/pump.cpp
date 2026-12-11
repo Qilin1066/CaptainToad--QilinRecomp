@@ -90,6 +90,34 @@ FramePump::Stats FramePump::take_stats() {
     return s;
 }
 
+void FramePump::hurry_begin() {
+    hurry_waiters_.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard rl(run_lock_);  // (the pump's wait checks hurried() under it: the wake is not lost)
+    run_cv_.notify_all();
+}
+
+void FramePump::hurry_end() { hurry_waiters_.fetch_sub(1, std::memory_order_relaxed); }
+
+void FramePump::hurry_pulse() {
+    const int64_t until = (std::chrono::steady_clock::now() + kHurryPulse).time_since_epoch().count();
+    if (hurry_until_.exchange(until, std::memory_order_relaxed) > std::chrono::steady_clock::now().time_since_epoch().count())
+        return;  // already hurried: the pump is not waiting on run_cv_ for long
+    std::lock_guard rl(run_lock_);
+    run_cv_.notify_all();
+}
+
+bool FramePump::hurried() const {
+    return hurry_waiters_.load(std::memory_order_relaxed) > 0 ||
+           hurry_until_.load(std::memory_order_relaxed) > std::chrono::steady_clock::now().time_since_epoch().count();
+}
+
+bool FramePump::clients_answered() const {
+    for (const Entry& e : entries_)
+        if (!e.manual && e.renderer->started() && e.rendered_after != kNoUpdate && e.renderer->updates() == e.rendered_after)
+            return false;
+    return true;
+}
+
 bool FramePump::stopping() {
     std::lock_guard rl(run_lock_);
     return !running_ && thread_.joinable();
@@ -112,9 +140,13 @@ void FramePump::wait_paced(std::unique_lock<std::mutex>& lk, unsigned rate, unsi
         const double guest = pace_();
         const auto now = clock::now();
         if (guest != pace_seen_ || pace_moved_ == clock::time_point{}) pace_seen_ = guest, pace_moved_ = now;
-        if (double(pace_samples_) + double(samples) <= guest * double(rate) + 0.5) {
+        const double ahead = hurried() && clients_answered()
+                                 ? double(rate) * std::chrono::duration<double>(kHurryAhead).count()
+                                 : 0.0;
+        if (double(pace_samples_) + double(samples) <= guest * double(rate) + 0.5 + ahead) {
             pace_samples_ += samples;
             stats_.paced++;
+            if (ahead > 0 && double(pace_samples_) > guest * double(rate) + 0.5) stats_.hurried++;
             next_ = {};
             return;
         }
@@ -179,12 +211,30 @@ int FramePump::tick(bool wait) {
         }
         const auto until = next_;
         next_ += period;
-        if (until > now) {
+        // Until the frame's time; hurried (a game thread waits for the sound), as soon as the clients have answered
+        // the frame before, if no more than kHurryAhead early.
+        const auto waiting_since = clock::now();
+        while (clock::now() < until) {
+            const bool hurry = hurried();
+            if (hurry && until - clock::now() <= kHurryAhead) {
+                if (clients_answered()) {
+                    stats_.hurried++;
+                    break;
+                }
+                nap(lk, waiting_since);  // the sound thread is at work
+                continue;
+            }
+            // Hurried but too early: until kHurryAhead before the time. Else until the time or a hurry.
+            const auto wake = hurry ? until - std::chrono::duration_cast<clock::duration>(kHurryAhead) : until;
+            bool woken = false;  // by a hurry, not the time
             lk.unlock();
-            std::unique_lock rl(run_lock_);
-            run_cv_.wait_until(rl, until, [&] { return !running_ && thread_.joinable(); });
-            rl.unlock();
+            {
+                std::unique_lock rl(run_lock_);
+                woken = run_cv_.wait_until(rl, wake, [&] { return (!running_ && thread_.joinable()) || (!hurry && hurried()); });
+            }
             lk.lock();
+            if (stopping()) break;
+            if (!hurry && !woken) break;  // the time came (a timer waking a little early counts, as it always has)
         }
     }
     if (!entries_.empty()) {  // the list may have changed while waiting

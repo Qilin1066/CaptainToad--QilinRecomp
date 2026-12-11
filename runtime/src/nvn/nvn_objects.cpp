@@ -8,6 +8,7 @@
 #include <array>
 #include <mutex>
 #include <span>
+#include <unordered_map>
 
 #include <nx/render/render.hpp>
 #if TOAD_GPU
@@ -31,6 +32,29 @@ std::map<uint64_t, std::unique_ptr<Object>>& objects() {
 std::atomic<uint64_t>& objects_generation() {
     static std::atomic<uint64_t> generation{0};
     return generation;
+}
+
+namespace {
+std::unordered_map<uint64_t, std::vector<uint64_t>>& textures_by_pool() {
+    static std::unordered_map<uint64_t, std::vector<uint64_t>> map;
+    return map;
+}
+}  // namespace
+
+const std::vector<uint64_t>* pool_textures(uint64_t pool) {
+    const auto it = textures_by_pool().find(pool);
+    return it == textures_by_pool().end() ? nullptr : &it->second;
+}
+
+void objects_replaced(uint64_t guest, const Object* old, const Object* now) {
+    if (const auto* t = as<Texture>(old)) {
+        const auto it = textures_by_pool().find(t->pool);
+        if (it != textures_by_pool().end()) {
+            std::erase(it->second, guest);
+            if (it->second.empty()) textures_by_pool().erase(it);
+        }
+    }
+    if (const auto* t = as<Texture>(now)) textures_by_pool()[t->pool].push_back(guest);
 }
 
 namespace {
@@ -85,6 +109,7 @@ void destroy(uint64_t guest) {
     std::unique_ptr<Object> gone;  // destroyed outside the lock
     std::unique_lock lk(objects_lock());
     if (const auto it = objects().find(guest); it != objects().end()) {
+        objects_replaced(guest, it->second.get(), nullptr);
         gone = std::move(it->second);
         objects().erase(it);
         objects_generation().fetch_add(1, std::memory_order_release);
@@ -122,7 +147,7 @@ namespace {
 
 const MemoryPool* find_pool(uint64_t guest) {  // objects_lock held
     const auto it = objects().find(guest);
-    return it == objects().end() ? nullptr : dynamic_cast<const MemoryPool*>(it->second.get());
+    return it == objects().end() ? nullptr : as<MemoryPool>(it->second.get());
 }
 
 // objects_lock held. `available`: the bytes from there to the end of the pool or mapping.
@@ -198,9 +223,9 @@ void MemoryPoolFinalize(CPU& c) {
     std::vector<uint64_t> textures;  // the pool's textures go with it
     {
         std::shared_lock lk(objects_lock());
-        for (const auto& [id, object] : objects())
-            if (const auto* t = dynamic_cast<const Texture*>(object.get()); t && t->pool == c.x[0]) textures.push_back(id);
+        if (const auto* in_pool = pool_textures(c.x[0])) textures = *in_pool;
     }
+    std::sort(textures.begin(), textures.end());  // (in the map's order, as a walk of every object had them)
     {
         std::lock_guard lk(g_texture_keys_lock);
         std::erase_if(g_texture_keys, [&](const auto& entry) { return entry.first[0] == c.x[0]; });
@@ -262,11 +287,14 @@ void MemoryPoolFlushMappedRange(CPU& c) {  // (NVNmemoryPool*, ptrdiff_t offset,
     std::vector<uint64_t> written;
     {
         std::shared_lock lk(objects_lock());
-        for (const auto& [guest, object] : objects())
-            if (const auto* t = dynamic_cast<const Texture*>(object.get()))
-                if (t->pool == pool && t->offset < off + size && off < t->offset + t->layout.size)
-                    written.push_back(guest);
+        if (const auto* in_pool = pool_textures(pool))
+            for (uint64_t guest : *in_pool) {
+                const auto it = objects().find(guest);
+                const auto* t = it == objects().end() ? nullptr : as<Texture>(it->second.get());
+                if (t && t->offset < off + size && off < t->offset + t->layout.size) written.push_back(guest);
+            }
     }
+    std::sort(written.begin(), written.end());
     for (uint64_t guest : written) render::texture_written(guest);
 }
 

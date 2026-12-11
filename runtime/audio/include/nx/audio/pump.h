@@ -9,10 +9,17 @@
 // the console's sound thread always has the DSP's 5 ms for it. Sound then follows the game's frames sample for sample
 // whatever the host's speed (a capture of a replay is the same length as the frames it covers).
 //
+// A game thread that waits for its sound thread (a command's reply, a memory pool's attach) waits on the console for
+// the DSP's next frame or two, 5 ms each, and some do it several times in one frame. hurry_begin/hurry_end around such
+// a wait, or hurry_pulse at each poll, let the frames come as soon as the client has answered the one before rather
+// than at their time, up to kHurryAhead early: the wait is then the sound thread's work, not the frame clock. The
+// clock keeps its count (each frame still moves the next one's time on a period), so a hurry only renders early.
+//
 // The loop runs either on a thread of the pump's own (start()) or on a thread the caller drives (tick()), for a core
 // that wants it on a guest thread so the event can be signalled through the guest's own nn::os.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -46,6 +53,10 @@ public:
     // ... and then this much is rendered at once, so the output, run dry by then, plays again at once (set_lead: the
     // output's own fill).
     static constexpr std::chrono::milliseconds kDefaultLead{40};
+    // How far ahead of their time (or under a pace, of the guest's time) hurried frames may go.
+    static constexpr std::chrono::milliseconds kHurryAhead{20};
+    // How long a hurry_pulse lasts.
+    static constexpr std::chrono::milliseconds kHurryPulse{2};
 
     // Since the last take: frames, the time rendering them took (all renderers, on the pump's thread), voices
     // played, aux returns missing, the loudest sample, and under a pace the frames that waited for the guest's time,
@@ -53,6 +64,7 @@ public:
     struct Stats {
         uint64_t frames = 0, voices = 0, aux_underruns = 0, buffers = 0, starved = 0;
         uint64_t paced = 0, stalled = 0, late_updates = 0;
+        uint64_t hurried = 0;  // frames rendered before their time for a waiting game thread
         double render_us = 0, render_us_max = 0;
         // By the host's clock: the latest a frame began against its time (the thread held up), and the times it was
         // so late that the frames missed were given up.
@@ -81,6 +93,10 @@ public:
     void set_pace(Pace pace, std::chrono::milliseconds stall = kPaceStall);
     // How much is rendered at once after falling too far behind (kResync), at most kResync.
     void set_lead(std::chrono::milliseconds lead);
+    // See above: any thread, any time.
+    void hurry_begin();
+    void hurry_end();
+    void hurry_pulse();
     Stats take_stats();
 
     // RendererListener
@@ -96,6 +112,8 @@ private:
         uint64_t rendered_after = kNoUpdate;  // the renderer's update count when the pump last rendered it
     };
     bool stopping();
+    bool hurried() const;
+    bool clients_answered() const;  // lock_ held: each started renderer updated since its last frame
     void nap(std::unique_lock<std::mutex>& lk, std::chrono::steady_clock::time_point since);
     void wait_paced(std::unique_lock<std::mutex>& lk, unsigned rate, unsigned samples,
                     std::chrono::steady_clock::duration period);
@@ -119,6 +137,8 @@ private:
     std::chrono::steady_clock::time_point pace_moved_{};
     uint64_t pace_samples_ = 0;
     Stats stats_;
+    std::atomic<int> hurry_waiters_{0};
+    std::atomic<int64_t> hurry_until_{0};  // steady_clock ticks
     std::vector<int16_t> frame_, sum_;
     std::vector<int32_t> acc_;
 };

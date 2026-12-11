@@ -13,9 +13,15 @@
 // Build (zig, from the repository):
 //   zig c++ -std=c++23 -O2 -target x86_64-windows-gnu tools/perf/toad_sampler.cpp -o toad_sampler.exe -ldbghelp -lpsapi -lwinmm
 // Use:
-//   toad_sampler [--hz 1000] [--stack 32] [--start TEXT] [--stop TEXT] [--out report.txt] [--log run.log]
+//   toad_sampler [--hz 1000] [--stack 32] [--blocked NAME] [--only NAME] [--seconds N] [--start TEXT] [--stop TEXT]
+//                [--out report.txt] [--log run.log]
 //                [--raw samples.txt] -- program args...
-// --hz 0 takes no samples (CPU times only: the run undisturbed). --raw writes every sample's frames, for scripts.
+// --seconds N ends the program after N seconds (for one that runs until closed).
+// --only NAME samples only the thread named NAME (CPU times are still every thread's).
+// --blocked NAME samples the thread named NAME also while it waits, so its waits show where they are.
+// --hz 0 takes no samples (CPU times only: the run undisturbed). --raw writes every sample's frames, for scripts:
+// first a "#mark <ms> <line>" line for each line of output with "present #" (the program's own milestones, to line
+// samples up with its frames), then a line per sample: the time (ms since launch), the thread, its frames.
 #if !defined(_WIN32)
 #include <cstdio>
 int main() {
@@ -54,6 +60,9 @@ struct Options {
     unsigned hz = 1000;
     unsigned stack = 32;
     std::string start, stop, out, log, raw;
+    std::string blocked;  // --blocked NAME: the thread so named is sampled while it waits too
+    std::string only;     // --only NAME: only the thread so named is sampled (more often, the walks being fewer)
+    double seconds = 0;   // --seconds: the program is ended after this long (0: it ends by itself)
     std::vector<std::string> command;
 };
 
@@ -148,6 +157,8 @@ struct Module {
 // The window's state, shared with the output reader.
 std::atomic<int> g_window{0};  // 0 before, 1 open, 2 closed
 std::atomic<int64_t> g_window_start{0}, g_window_stop{0};
+std::mutex g_marks_lock;
+std::vector<std::pair<int64_t, std::string>> g_marks;  // lines of output with "present #", and when
 
 void read_output(HANDLE pipe, const Options& o, FILE* log) {
     std::string line;
@@ -155,6 +166,10 @@ void read_output(HANDLE pipe, const Options& o, FILE* log) {
     DWORD got = 0;
     auto take = [&](const std::string& l) {
         if (log) std::fprintf(log, "%s\n", l.c_str());
+        if (l.find("present #") != std::string::npos) {
+            std::lock_guard lk(g_marks_lock);
+            g_marks.emplace_back(qpc(), l);
+        }
         if (g_window.load() == 0 && !o.start.empty() && l.find(o.start) != std::string::npos) {
             g_window_start = qpc();
             g_window = 1;
@@ -201,6 +216,7 @@ BOOL CALLBACK read_memory(HANDLE process, DWORD64 address, PVOID out, DWORD size
 }
 
 struct Sample {
+    int64_t t = 0;        // when it was taken (QueryPerformanceCounter)
     uint32_t thread = 0;  // index into threads
     uint32_t first = 0, count = 0;  // frames in the frame pool
 };
@@ -278,6 +294,9 @@ int main(int argc, char** argv) {
         }
         if (a == "--hz") o.hz = unsigned(std::stoul(value()));
         else if (a == "--stack") o.stack = unsigned(std::stoul(value()));
+        else if (a == "--blocked") o.blocked = value();
+        else if (a == "--only") o.only = value();
+        else if (a == "--seconds") o.seconds = std::atof(value().c_str());
         else if (a == "--start") o.start = value();
         else if (a == "--stop") o.stop = value();
         else if (a == "--out") o.out = value();
@@ -396,6 +415,10 @@ int main(int argc, char** argv) {
     const uint64_t busy_cycles = o.hz ? 300'000'000ull / o.hz : 0;
     for (;;) {
         if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) break;
+        if (o.seconds > 0 && qpc_ms(qpc() - launched) > o.seconds * 1000.0) {
+            TerminateProcess(pi.hProcess, 1);
+            break;
+        }
         const int64_t now = qpc();
         if (now >= next_refresh) {
             const int64_t r0 = qpc();
@@ -425,7 +448,8 @@ int main(int argc, char** argv) {
             }
             const bool ran = cycles - t.last_cycles >= busy_cycles;
             t.last_cycles = cycles;
-            if (window != 1 || !o.hz || !ran) continue;
+            if (window != 1 || !o.hz || (!ran && !(!o.blocked.empty() && t.name == o.blocked))) continue;
+            if (!o.only.empty() && t.name != o.only) continue;
             const int64_t s0 = qpc();
             if (SuspendThread(t.handle) == DWORD(-1)) {
                 t.gone = true;
@@ -457,6 +481,7 @@ int main(int argc, char** argv) {
             if (!got) continue;
             ++t.samples;
             Sample s;
+            s.t = s1;
             s.thread = uint32_t(ti);
             s.first = uint32_t(frames.size());
             frames.push_back(ctx.Rip);
@@ -585,6 +610,10 @@ int main(int argc, char** argv) {
     std::vector<std::unordered_map<std::string, uint64_t>> self_by_thread(threads.size()), incl_by_thread(threads.size());
     std::map<std::pair<std::string, std::string>, uint64_t> foreign_by_caller;  // (callee module fn, caller fn)
     FILE* raw = o.raw.empty() ? nullptr : std::fopen(o.raw.c_str(), "w");
+    if (raw) {
+        std::lock_guard lk(g_marks_lock);
+        for (const auto& [t, line] : g_marks) std::fprintf(raw, "#mark\t%.3f\t%s\n", qpc_ms(t - launched), line.c_str());
+    }
     for (const Sample& s : samples) {
         Tally& t = per_thread[s.thread];
         const Named& leaf = name_of(frames[s.first]);
@@ -613,7 +642,8 @@ int main(int argc, char** argv) {
             if (seen.insert(key).second) incl_fn[key]++, incl_by_thread[s.thread][key]++;
         }
         if (raw) {
-            std::fprintf(raw, "%s", threads[s.thread].name.c_str());
+            std::fprintf(raw, "%.3f\t%lu:%s", qpc_ms(s.t - launched), static_cast<unsigned long>(threads[s.thread].tid),
+                         threads[s.thread].name.c_str());
             for (uint32_t f = 0; f < s.count; ++f) std::fprintf(raw, "\t%s", name_of(frames[s.first + f]).name.c_str());
             std::fputc('\n', raw);
         }
