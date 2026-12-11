@@ -1,7 +1,8 @@
 # The player's save from a Switch emulator (import.hpp): found, checked and brought into the data folder, at the
-# first start or from the settings menu. Pure filesystem code (toad_save); the first start's message box when the
-# program has SDL3 (toad_save_ask).
-add_library(toad_save STATIC src/import.cpp)
+# first start or from the settings menu; and the save data's commit (commit.hpp), which nn::fs::CommitSaveData
+# (runtime/src/hle_fs.cpp) runs. Pure filesystem code (toad_save); the first start's message box when the program
+# has SDL3 (toad_save_ask).
+add_library(toad_save STATIC src/import.cpp src/commit.cpp)
 target_include_directories(toad_save PUBLIC include)
 target_link_libraries(toad_save PRIVATE qilin_warnings)
 
@@ -16,6 +17,12 @@ add_executable(toad_save_test tests/save_test.cpp)
 target_link_libraries(toad_save_test PRIVATE toad_save qilin_warnings)
 add_test(NAME toad_save_test COMMAND toad_save_test)
 
+# The commit: working copy and committed save, and crashes at every step of a commit (stopped there, then the next
+# start's recovery).
+add_executable(toad_commit_test tests/commit_test.cpp)
+target_link_libraries(toad_commit_test PRIVATE toad_save qilin_warnings)
+add_test(NAME toad_commit_test COMMAND toad_commit_test)
+
 # Add-on content: nn::aoc and nn::fs::MountAddOnContent (runtime/src/hle_system.cpp, hle_fs.cpp) on made-up
 # layouts, called as the game calls them (docs/dlc.md). Needs the core's GNU extensions (nx/cpu.h): not MSVC.
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
@@ -23,7 +30,7 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
         ${PROJECT_SOURCE_DIR}/runtime/src/hle_fs.cpp ${PROJECT_SOURCE_DIR}/runtime/src/hle_system.cpp
         ${PROJECT_SOURCE_DIR}/runtime/src/platform.cpp)
     target_include_directories(toad_aoc_test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/src ${PROJECT_SOURCE_DIR}/runtime/include)
-    target_link_libraries(toad_aoc_test PRIVATE qilin_paths qilin_warnings)
+    target_link_libraries(toad_aoc_test PRIVATE toad_save qilin_paths qilin_warnings)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT APPLE)
         target_compile_options(toad_aoc_test PRIVATE -mcx16)
     endif()
