@@ -12,6 +12,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <variant>
 #include <vector>
@@ -198,7 +199,10 @@ struct PipelineKey {
     } attribs[32]{};
     uint32_t binding_rates = 0;  // bit per stream: per instance
     uint32_t depth_clamp = 0;    // where the device can (Gpu::depth_clamp)
+    uint32_t reserved = 0;       // (the 8-byte alignment's tail, so it isn't padding)
 };
+// A member that leaves padding (whose bytes {} doesn't zero) makes equal keys hash apart, so no record matches a draw.
+static_assert(std::has_unique_object_representations_v<PipelineKey>, "PipelineKey: no padding");
 
 // ---- frames -----------------------------------------------------------------------------------------------------
 
