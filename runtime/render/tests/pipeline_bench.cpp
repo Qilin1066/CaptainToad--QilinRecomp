@@ -9,6 +9,7 @@
 //  5. a first start: a manifest naming N programs (two states each) built ahead on all cores but one, with the
 //     device's dynamic states: the time, the cache it leaves, and the draws after it (none may wait).
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -289,10 +290,30 @@ int main(int argc, char** argv) {
         po.folder = (folder / "first-start").string();
         PipelineStore store(dev.gpu, po, dev.library);
         store.use_manifest(std::move(m));
+        // A stand-in for the game's draw thread meanwhile: 2 ms of work a frame; its worst frame shows what the build
+        // ahead takes from it.
+        std::atomic<bool> building{true};
+        double worst = 0, sum = 0;
+        int frames = 0;
+        std::thread draw([&] {
+            volatile uint64_t x = 0;
+            while (building.load()) {
+                const auto f0 = Clock::now();
+                while (ms_since(f0) < 2.0) x = x + 1;
+                const double f = ms_since(f0);
+                worst = std::max(worst, f), sum += f, ++frames;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
         const auto t5 = Clock::now();
-        store.prebuild_now(keyed);
+        std::thread prebuild([&] { store.prebuild_now(keyed); });
+        prebuild.join();
         store.wait_idle();
         const double ms = ms_since(t5);
+        building = false;
+        draw.join();
+        std::printf("bench: first start: a 2 ms frame on another thread meanwhile: %d frames, avg %.2f ms, worst %.2f ms\n",
+                    frames, frames ? sum / frames : 0.0, worst);
         store.save_now();
         const PipelineStats s = store.stats();
         std::printf("bench: first start: %llu programs x 2 states built ahead in %.1f ms on %u threads (%.2f ms per "

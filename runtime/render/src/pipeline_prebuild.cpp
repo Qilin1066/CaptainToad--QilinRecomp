@@ -7,6 +7,23 @@
 #include <cstring>
 #include <unordered_set>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#else
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 #include "pipeline_store.hpp"
 #include "qilin/host/cache_file.hpp"
 
@@ -18,6 +35,18 @@ using Clock = std::chrono::steady_clock;
 
 uint64_t ns_since(Clock::time_point t) {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count());
+}
+
+// The building ahead's threads below the game's: they take only the time the game's threads leave (on all cores but
+// one at normal priority they starved the draw thread through a level load, frames of 100 ms and more).
+void lower_this_thread() {
+#if defined(_WIN32)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#elif defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#else
+    setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);  // (Linux: a thread's own nice value)
+#endif
 }
 
 constexpr std::string_view kManifestHeader = "toad-pipelines 1";
@@ -481,6 +510,7 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
     prebuild_threads_used_ = n;
     std::atomic<size_t> next{0};
     auto work = [&] {
+        lower_this_thread();
         for (;;) {
             if (shut_) return;
             const size_t i = next.fetch_add(1, std::memory_order_relaxed);
