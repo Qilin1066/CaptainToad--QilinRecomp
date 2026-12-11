@@ -79,12 +79,15 @@ HostFormat host_format(uint32_t nvn_format) {
         default: f.aspect = VK_IMAGE_ASPECT_COLOR_BIT; break;
     }
     f.numeric = numeric_of(f.vk);
+    for (int k = 0; k < 4; ++k) f.swizzle[k] = i.swizzle[k];
     f.nvn = nvn_format;
     f.decode = uint8_t(i.decode);
     f.srgb = i.srgb;
     f.upload = f.aspect == VK_IMAGE_ASPECT_COLOR_BIT;
     return f;
 }
+
+VkFormat vertex_format(uint32_t nvn_format) { return VkFormat(nx::gpu::vk_format(nvn_format, g_caps).vk_format); }
 
 VkFormat fallback_format(VkFormat format) {
     switch (format) {

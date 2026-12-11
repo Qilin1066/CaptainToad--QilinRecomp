@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -14,11 +15,16 @@
 
 namespace {
 
+#include "test_spv.inc"
+
 using namespace nx::render;
 
 constexpr uint32_t kW = 64, kH = 32;
 constexpr uint32_t kRgba8 = 0x25, kDepth32f = 0x34;
 constexpr TextureId kWindow = 0x1000, kTarget = 0x2000, kTiled = 0x3000, kPitch = 0x4000, kDepth = 0x5000;
+constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000;
+constexpr uint32_t kRgba32f = 0x2e;  // vertex attributes
+constexpr ProgramId kFlat = 1, kTextured = 2, kFill = 3;
 
 int failures = 0;
 
@@ -106,6 +112,30 @@ uint8_t tiled_value(uint32_t x, uint32_t y, int c) {
     return v[c];
 }
 
+// Programs as the shader pack would give them, with the test's own SPIR-V (tests/shaders) and the bindings it uses.
+const nx::gpu::UniformBuffer kTint[] = {{0, 22, 3, 0}};  // fragment c[3]: 18 * 1 + 1 + 3
+const nx::gpu::TextureBinding kTex[] = {{2, 256, nx::gpu::kSampler2D, 0, 2, 8, 1, 0}};
+const nx::gpu::StorageBuffer kColour[] = {{1, 0, 0, 0, 0x310, 0}};  // compute storage binding 0: c[0] 0x310
+const nx::gpu::TextureBinding kImg[] = {{3, 0, nx::gpu::kSampler2D, 0, 2, 8, 1, 0}};
+
+nx::gpu::ShaderInfo info(nx::gpu::Stage stage, std::span<const uint32_t> spirv) {
+    nx::gpu::ShaderInfo i;
+    i.stage = stage;
+    i.spirv = spirv;
+    return i;
+}
+
+// Vertices: position (x, y, z, 1) and colour, 32 bytes each; a quad's four corners in order.
+struct Vertices {
+    std::vector<float> data;
+    void quad(float x0, float y0, float x1, float y1, float z, float r, float g, float b, float a) {
+        const float xs[4] = {x0, x1, x1, x0}, ys[4] = {y0, y0, y1, y1};
+        for (int k = 0; k < 4; ++k) data.insert(data.end(), {xs[k], ys[k], z, 1, r, g, b, a});
+    }
+    const uint8_t* bytes() const { return reinterpret_cast<const uint8_t*>(data.data()); }
+    uint64_t size() const { return data.size() * sizeof(float); }
+};
+
 }  // namespace
 
 int main() {
@@ -120,6 +150,7 @@ int main() {
     options.picture.smooth = false;
     qilin::host::Display display(options);
     attach(display);
+    set_window_origin(1);  // NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT, as the game sets it
 
     // 1. Clears: the whole window texture red, then a scissored green rectangle; a depth target alongside.
     create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
@@ -256,6 +287,189 @@ int main() {
         const auto img = display.read_back();
         expect(is(img, 5, 5, 0, 255, 0) && is(img, 60, 30, 0, 255, 0), "thread: the last frame shown");
     }
+
+    // 7. Draws. The flat program (vertex colour times a tint in the fragment stage's uniform buffer 0) on the window
+    //    texture over a dark green clear: a red quad (QUADS, converted), green triangles from 8-bit indices
+    //    (converted), and a half-transparent blue quad blended.
+    set_depth_mode(1);  // NVN_DEPTH_MODE_NEAR_IS_ZERO: clip depth 0..1 as Vulkan's
+    static const nx::gpu::ShaderInfo flat_vs = [] {
+        auto i = info(nx::gpu::Stage::vertex, kFlatVert);
+        i.input_mask = 3;
+        return i;
+    }();
+    static const nx::gpu::ShaderInfo flat_fs = [] {
+        auto i = info(nx::gpu::Stage::fragment, kFlatFrag);
+        i.uniform_buffers = kTint;
+        return i;
+    }();
+    static const nx::gpu::ShaderInfo textured_fs = [] {
+        auto i = info(nx::gpu::Stage::fragment, kTexturedFrag);
+        i.textures = kTex;
+        return i;
+    }();
+    static const nx::gpu::ShaderInfo fill_cs = [] {
+        auto i = info(nx::gpu::Stage::compute, kFillComp);
+        i.local_size = {8, 8, 1};
+        i.storage_buffers = kColour;
+        i.images = kImg;
+        return i;
+    }();
+    const ShaderStage flat[] = {{&flat_vs, nullptr}, {&flat_fs, nullptr}};
+    const ShaderStage textured[] = {{&flat_vs, nullptr}, {&textured_fs, nullptr}};
+    const ShaderStage fill[] = {{&fill_cs, nullptr}};
+    create_program(kFlat, flat);
+    create_program(kTextured, textured);
+    create_program(kFill, fill);
+
+    Vertices v;
+    v.quad(-1, -1, 0, 1, 0.5f, 1, 0, 0, 1);       // 0-3: left half, red
+    v.quad(0, -1, 1, 0, 0.5f, 0, 1, 0, 1);        // 4-7: top right, green (drawn as indexed triangles)
+    v.quad(0, 0, 1, 1, 0.5f, 0, 0, 1, 0.5f);      // 8-11: bottom right, blue, alpha 0.5
+    v.quad(-1, -1, 1, 1, 0.5f, 1, 0, 0, 1);       // 12-15: everything, red, z 0.5
+    v.quad(-1, -1, 1, 1, 0.7f, 0, 1, 0, 1);       // 16-19: everything, green, z 0.7
+    v.quad(-1, -1, 0, 1, 0.3f, 0, 0, 1, 1);       // 20-23: left half, blue, z 0.3
+    v.quad(-1, -1, 1, 1, 0.0f, 1, 1, 1, 1);       // 24-27: everything, white
+    v.quad(-1, 0.5f, -0.5f, 1, 0.0f, 0, 1, 1, 1); // 28-31: bottom left 16x8, cyan
+    const uint8_t indices[] = {4, 5, 6, 4, 6, 7};
+    alignas(16) float tint[4] = {1, 1, 1, 1};
+    const float yellow[4] = {1, 1, 0, 1};
+    std::vector<uint8_t> yellow_bytes(sizeof yellow);
+    std::memcpy(yellow_bytes.data(), yellow, sizeof yellow);
+    const uint32_t indirect[4] = {4, 1, 28, 0};
+    SetDepthStencil depth_less;
+    depth_less.depth_test = true, depth_less.depth_func = 2;  // LESS  // count, instances, first vertex, first instance
+    const std::vector<Command> setup = {
+        SetRenderTargets{{kWindow}, 0},
+        SetViewport{0, 0, float(kW), float(kH)},
+        SetScissor{whole()},
+        BindProgram{kFlat},
+        BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(tint), sizeof tint},
+        BindVertexBuffer{0, v.bytes(), v.size()},
+        SetVertexAttribs{{{kRgba32f, 0, 0}, {kRgba32f, 0, 16}}},
+        SetVertexStreams{{{32, 0}}},
+    };
+    auto with_setup = [&](std::vector<Command> commands) {
+        std::vector<Command> all = setup;
+        all.insert(all.end(), commands.begin(), commands.end());
+        return all;
+    };
+    run(with_setup({
+        ClearColor{0, {0, 0.4f, 0, 1}, 0xF},
+        Draw{7, 0, 4, 0, 1},
+        DrawIndexed{4, 0, indices, sizeof indices, 0, 6, 0, 1},
+        SetColorState{1},
+        SetBlend{0, 5, 6, 5, 6, 1, 1},
+        Draw{7, 8, 4, 0, 1},
+        SetColorState{0},
+    }));
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 255, 0, 0) && is(img, 31, 31, 255, 0, 0), "draw: red quad on the left half");
+        expect(is(img, 32, 0, 0, 255, 0) && is(img, 63, 15, 0, 255, 0), "draw: indexed 8-bit triangles, top right");
+        expect(is(img, 32, 16, 0, 51, 128) && is(img, 63, 31, 0, 51, 128), "draw: blended blue over dark green");
+    }
+
+    // 8. A depth test (less, against 1.0): red at z 0.5 everywhere, green at 0.7 rejected, blue at 0.3 on the left.
+    //    Then the tint changed inline (UpdateUniformBuffer) and a white quad drawn through a scissor: yellow there
+    //    only, the earlier draws keeping the old tint. Then an indirect draw of a cyan corner (yellow-tinted: green).
+    run(with_setup({
+        SetRenderTargets{{kWindow}, kDepth},
+        ClearColor{0, {0, 0, 0, 1}, 0xF},
+        ClearDepthStencil{1.0f, true, 0, 0},
+        depth_less,
+        Draw{7, 12, 4, 0, 1},
+        Draw{7, 16, 4, 0, 1},
+        Draw{7, 20, 4, 0, 1},
+        SetDepthStencil{},
+        UpdateUniformBuffer{reinterpret_cast<uint8_t*>(tint), yellow_bytes},
+        SetScissor{{40, 4, 8, 8}},
+        Draw{7, 24, 4, 0, 1},
+        SetScissor{whole()},
+        DrawIndirect{7, reinterpret_cast<const uint8_t*>(indirect), 1, 16},
+    }));
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 0, 0, 255) && is(img, 31, 20, 0, 0, 255), "depth: the nearer blue quad on the left");
+        expect(is(img, 36, 20, 255, 0, 0) && is(img, 63, 31, 255, 0, 0), "depth: red kept, green rejected");
+        expect(is(img, 40, 4, 255, 255, 0) && is(img, 47, 11, 255, 255, 0), "update: the new tint, scissored");
+        expect(is(img, 39, 4, 255, 0, 0) && is(img, 48, 11, 255, 0, 0), "scissor: nothing outside");
+        expect(is(img, 0, 24, 0, 255, 0) && is(img, 15, 31, 0, 255, 0) && is(img, 16, 31, 0, 0, 255),
+               "indirect: the corner");
+    }
+
+    // 9. A texture through the pools: a 2x2 pitch texture (red, green / blue, white) at texture pool index 5, a
+    //    nearest sampler at sampler pool index 3, bound by handle (5 | 3 << 20) and sampled over the window.
+    std::vector<uint8_t> quadrants(64, 0);
+    const uint8_t texels[4][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 255, 255}};
+    for (int k = 0; k < 4; ++k) std::memcpy(quadrants.data() + (k / 2) * 32 + (k % 2) * 4, texels[k], 4);
+    TextureDesc qd;
+    qd.nvn_format = kRgba8;
+    qd.width = qd.height = 2;
+    qd.memory = quadrants.data();
+    qd.storage_size = quadrants.size();
+    qd.stride = 32;
+    create_texture(kQuadrants, qd);
+    TextureView view;
+    view.nvn_format = kRgba8;
+    register_texture(1, 5, kQuadrants, view);
+    register_sampler(2, 3, SamplerDesc{});
+    run(with_setup({
+        BindProgram{kTextured},
+        SetTexturePool{1},
+        SetSamplerPool{2},
+        BindTexture{nx::gpu::Stage::fragment, 0, 5 | 3u << 20},
+        Draw{7, 12, 4, 0, 1},
+    }));
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 255, 0, 0) && is(img, 40, 5, 0, 255, 0) && is(img, 5, 20, 0, 0, 255) &&
+                   is(img, 40, 20, 255, 255, 255),
+               "texture: the four quadrants");
+    }
+
+    // 10. A masked clear (green only over blue: cyan), then a dispatch filling a 16x16 image (its left half the
+    //     colour in a storage buffer, magenta; its right half cyan) copied into the corner.
+    TextureDesc id = target_desc(kRgba8, 16, 16, false);
+    create_texture(kImage, id);
+    register_texture(1, 7, kImage, view);
+    alignas(16) float magenta[4] = {1, 0, 1, 1};
+    run({
+        SetRenderTargets{{kWindow}, 0},
+        SetScissor{whole()},
+        ClearColor{0, {0, 0, 1, 1}, 0xF},
+        ClearColor{0, {1, 1, 1, 1}, 0x2},
+        BindProgram{kFill},
+        SetTexturePool{1},
+        BindImage{nx::gpu::Stage::compute, 0, 7},
+        BindStorageBuffer{nx::gpu::Stage::compute, 0, reinterpret_cast<uint8_t*>(magenta), sizeof magenta},
+        Dispatch{2, 2, 1},
+        CopyTexture{kImage, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}},
+    });
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 20, 20, 0, 255, 255) && is(img, 63, 0, 0, 255, 255), "masked clear: green only");
+        expect(is(img, 0, 0, 255, 0, 255) && is(img, 7, 15, 255, 0, 255), "dispatch: storage buffer colour");
+        expect(is(img, 8, 0, 0, 255, 255) && is(img, 15, 15, 0, 255, 255), "dispatch: right half");
+    }
+    destroy_program(kFlat);
+    destroy_program(kTextured);
+    destroy_program(kFill);
+    destroy_texture(kQuadrants);
+    destroy_texture(kImage);
+    pump();
+    finish();
 
     // 6. Textures destroyed: their images go once the GPU is done.
     const uint64_t live = live_images();
