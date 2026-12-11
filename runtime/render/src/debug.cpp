@@ -1,4 +1,4 @@
-// Texture dumps: a texture's level 0, layer 0 as a PNG in TOAD_RENDER_TRACE_DIR, and its channels' ranges in the log.
+// Texture dumps: a texture's level and layer (0 and 0 unless asked) as a PNG in TOAD_RENDER_TRACE_DIR, and its channels' ranges in the log.
 // TOAD_RENDER_DUMP=<id>@<present>,...: at that present (render_<id>_<present>.png).
 // TOAD_RENDER_DUMP_INPUTS=<target id or "window">@<present>,...: during that present, after each draw into the target,
 // the textures it sampled (once a present each) and the target (render_<present>_d<draw>_...png).
@@ -111,7 +111,7 @@ std::string hex(uint64_t v) {
 
 }  // namespace
 
-bool Replayer::record_dump(TextureId id, const std::string& name) {
+bool Replayer::record_dump(TextureId id, const std::string& name, uint32_t level, uint32_t layer) {
     if (pending_dumps_.size() >= 48) {  // host memory: a present's dumps wait for its end
         std::fprintf(stderr, "render dump: %s: over 48 in one present: not dumped\n", name.c_str());
         return false;
@@ -131,7 +131,11 @@ bool Replayer::record_dump(TextureId id, const std::string& name) {
         std::fprintf(stderr, "render dump: %s: multisampled: not dumped\n", name.c_str());
         return false;
     }
-    const uint32_t w = src.width, h = src.height;
+    if (level >= src.levels || layer >= src.layers) {
+        std::fprintf(stderr, "render dump: %s: no level %u layer %u\n", name.c_str(), level, layer);
+        return false;
+    }
+    const uint32_t w = std::max(src.width >> level, 1u), h = std::max(src.height >> level, 1u);
     PendingDump d{name, id, w, h, PendingDump::rgba8, {}};
     const VkCommandBuffer cmd = cur_->cmd;
     VkBufferImageCopy region{};
@@ -144,7 +148,7 @@ bool Replayer::record_dump(TextureId id, const std::string& name) {
         d.kind = PendingDump::depth;
         d.buffer = Buffer::host_visible(gpu_, VkDeviceSize{w} * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, level, layer, 1};
         vkCmdCopyImageToBuffer(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.buffer.buffer, 1, &region);
     } else {
         const bool blit = optimal_features(gpu_, src.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT;
@@ -162,7 +166,8 @@ bool Replayer::record_dump(TextureId id, const std::string& name) {
         barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         barrier(tmp, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkImageBlit b{};
-        b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
+        b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         b.srcOffsets[1] = b.dstOffsets[1] = {int32_t(w), int32_t(h), 1};
         vkCmdBlitImage(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tmp.image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
@@ -177,8 +182,20 @@ bool Replayer::record_dump(TextureId id, const std::string& name) {
 }
 
 void Replayer::record_dumps(uint64_t present) {
-    for (const DumpRequest& r : dumps_)
-        if (r.present == present) record_dump(r.id, "render_" + hex(r.id) + "_" + std::to_string(present));
+    for (const DumpRequest& r : dumps_) {
+        if (r.present != present) continue;
+        const std::string name = "render_" + hex(r.id) + "_" + std::to_string(present);
+        if (!r.layers) {
+            record_dump(r.id, name);
+            continue;
+        }
+        const Texture* t = use(r.id);
+        const uint32_t layers = t && t->gpu ? t->gpu.layers : 1;
+        for (uint32_t layer = 0; layer < layers; ++layer)
+            if (!record_dump(r.id, name + "_level" + std::to_string(r.level) + "_layer" + std::to_string(layer),
+                             r.level, layer))
+                break;
+    }
 }
 
 void Replayer::dump_inputs(const char* outcome) {

@@ -122,8 +122,12 @@ Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(disp
             char* end = nullptr;
             const uint64_t id = std::strtoull(p, &end, 16);
             if (end == p || *end != '@') break;
-            const uint64_t at = std::strtoull(end + 1, &end, 10);
-            dumps_.push_back({id, at});
+            DumpRequest r{id, std::strtoull(end + 1, &end, 10)};
+            if (*end == ':') {
+                r.level = uint32_t(std::strtoul(end + 1, &end, 10));
+                r.layers = true;
+            }
+            dumps_.push_back(r);
             p = *end == ',' ? end + 1 : end;
         }
     if (const char* d = std::getenv("TOAD_RENDER_DUMP_INPUTS"))
