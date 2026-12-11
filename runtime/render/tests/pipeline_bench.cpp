@@ -1,0 +1,257 @@
+// The pipeline store against the game's own shaders: pipeline_bench <shaders.pack> [pipelines] (or TOAD_SHADER_PACK).
+// Not a test (it needs the installed game's shader pack, which is never in the repository). On a device of its own:
+//  1. the pack indexed by stage hash, and a shader module made for every program (prewarm_modules);
+//  2. N pipelines from the pack's vertex and fragment programs, cold (each module given a nonce, so no driver cache
+//     has seen it): one at a time on this thread, then N others on the worker threads;
+//  3. the cache saved (time, size), read back by a new store (time), and the same N built from it;
+//  4. with VK_EXT_graphics_pipeline_library: a program's first pipeline (its libraries and a link), another state of
+//     it (a link), the optimized links.
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <thread>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <random>
+#include <vector>
+
+#include "nx/gpu/shader.hpp"
+#include "own_device.hpp"
+#include "pipeline_store.hpp"
+
+namespace {
+
+using namespace nx::render;
+using namespace nx::render::detail;
+using Clock = std::chrono::steady_clock;
+
+double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+// A ShaderInfo of the pack with its SPIR-V given a nonce (the copy owns it).
+struct Owned {
+    std::vector<uint32_t> spirv;
+    nx::gpu::ShaderInfo info;
+};
+
+VkFormat numeric_format(nx::gpu::NumericType t, VkFormat f) {
+    switch (t) {
+        case nx::gpu::NumericType::sint: return VK_FORMAT_R32G32B32A32_SINT;
+        case nx::gpu::NumericType::uint: return VK_FORMAT_R32G32B32A32_UINT;
+        default: return f;
+    }
+}
+
+PipelineKey key_for(const ProgramTemplate& t, uint32_t blend_variant) {
+    PipelineKey key;
+    std::memset(static_cast<void*>(&key), 0, sizeof key);
+    key.program = t.content.lo, key.program_hi = t.content.hi;
+    const nx::gpu::ShaderInfo* vs = t.infos[size_t(nx::gpu::Stage::vertex)];
+    const nx::gpu::ShaderInfo* fs = t.infos[size_t(nx::gpu::Stage::fragment)];
+    for (uint32_t l = 0; l < 32; ++l)
+        if (vs->input_mask >> l & 1)
+            key.attribs[l] = {uint32_t(numeric_format(vs->input_type(l), VK_FORMAT_R32G32B32A32_SFLOAT)), 0, 16 * l};
+    const uint32_t outputs = fs->fragment_output_map ? fs->fragment_output_map : 0xF;
+    for (uint32_t k = 0; k < 8; ++k)
+        if (outputs >> (4 * k) & 0xF) {
+            key.color_formats[k] = uint32_t(numeric_format(fs->output_type(k), VK_FORMAT_R8G8B8A8_UNORM));
+            key.blend[k] = {blend_variant ? 1u : 0u, 5, 6, 5, 6, 1, 1, 0xF};
+            if (key.color_formats[k] != VK_FORMAT_R8G8B8A8_UNORM) key.blend[k].enable = 0;
+        }
+    key.depth_format = VK_FORMAT_D32_SFLOAT;
+    key.samples = 1;
+    key.topology_class = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    key.polygon_mode = VK_POLYGON_MODE_FILL;
+    key.depth_remap = 1;  // (a stage without the remap ignores it)
+    return key;
+}
+
+struct Times {
+    std::vector<double> ms;
+    void print(const char* what) {
+        if (ms.empty()) return;
+        std::vector<double> s = ms;
+        std::sort(s.begin(), s.end());
+        double total = 0;
+        for (double m : s) total += m;
+        std::printf("bench: %-44s n=%zu total %8.1f ms  avg %6.2f  median %6.2f  p95 %6.2f  max %6.2f\n", what,
+                    s.size(), total, total / double(s.size()), s[s.size() / 2], s[s.size() * 95 / 100], s.back());
+    }
+};
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const char* path = argc > 1 ? argv[1] : std::getenv("TOAD_SHADER_PACK");
+    if (!path) {
+        std::puts("usage: pipeline_bench <shaders.pack> [pipelines]");
+        return 2;
+    }
+    const size_t want = argc > 2 ? size_t(std::atoi(argv[2])) : 300;
+    auto t0 = Clock::now();
+    auto pack = nx::gpu::ShaderPack::open(path);
+    if (!pack) {
+        std::printf("bench: %s\n", pack.error().c_str());
+        return 1;
+    }
+    std::printf("bench: pack opened (%zu programs) in %.1f ms\n", pack->size(), ms_since(t0));
+    toad_test::OwnDevice dev;
+    if (!dev.create(true)) {
+        std::puts("bench: no Vulkan 1.3 device");
+        return 77;
+    }
+    std::printf("bench: %s, graphics pipeline library %s, %u cores\n", dev.gpu.name.c_str(), dev.library ? "yes" : "no",
+                std::thread::hardware_concurrency());
+    const auto folder = std::filesystem::temp_directory_path() / ("toad_pipeline_bench_" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(folder);
+
+    // 1. Index and modules.
+    {
+        PipelineOptions o;
+        o.disk_cache = false, o.prewarm = false, o.prewarm_modules = true;
+        PipelineStore store(dev.gpu, o, 0);
+        store.use_pack(&*pack);
+        store.wait_idle();
+        const PipelineStats s = store.stats();
+        std::printf("bench: pack indexed: %llu programs in %.1f ms (reading every record); shader modules for all: "
+                    "%llu in %.1f ms (%.3f ms each), on one worker\n",
+                    static_cast<unsigned long long>(s.pack_indexed), s.pack_index_ms,
+                    static_cast<unsigned long long>(s.modules_prewarmed), s.modules_ms,
+                    s.modules_prewarmed ? s.modules_ms / double(s.modules_prewarmed) : 0.0);
+    }
+
+    // The programs: vertex and fragment ones of the pack, paired, each module with a nonce.
+    std::vector<const nx::gpu::ShaderInfo*> vertex, fragment;
+    for (const auto& k : pack->keys())
+        if (auto i = pack->find(k); i && *i) {
+            if ((*i)->stage == nx::gpu::Stage::vertex) vertex.push_back(*i);
+            if ((*i)->stage == nx::gpu::Stage::fragment) fragment.push_back(*i);
+        }
+    const uint32_t nonce = uint32_t(std::random_device{}());
+    std::vector<std::unique_ptr<Owned>> owned;
+    auto own = [&](const nx::gpu::ShaderInfo* i) {
+        auto o = std::make_unique<Owned>();
+        o->spirv = toad_test::with_nonce(i->spirv.data(), i->spirv.size(), nonce);
+        o->info = *i;
+        o->info.spirv = o->spirv;
+        owned.push_back(std::move(o));
+        return &owned.back()->info;
+    };
+    const size_t n = std::min({want, vertex.size(), fragment.size()});
+    std::vector<std::array<ShaderStage, 2>> programs;
+    for (size_t k = 0; k < 2 * n; ++k)
+        programs.push_back({ShaderStage{own(vertex[k % vertex.size()]), nullptr},
+                            ShaderStage{own(fragment[(k * 7) % fragment.size()]), nullptr}});
+
+    PipelineOptions disk;
+    disk.folder = folder.string();
+    disk.prewarm = false;
+    Times cold, warm, parallel_each;
+    double parallel_ms = 0, save_ms = 0, load_ms = 0;
+    uint64_t cache_bytes = 0;
+    // 2. Cold.
+    {
+        PipelineStore store(dev.gpu, disk, 0);
+        for (size_t k = 0; k < n; ++k) {
+            const ProgramTemplate* t = store.program(programs[k]);
+            if (!t->valid) continue;
+            bool waiting = false;
+            VkPipeline retired = VK_NULL_HANDLE;
+            const auto t1 = Clock::now();
+            store.graphics(*t, key_for(*t, 0), waiting, retired);
+            cold.ms.push_back(ms_since(t1));
+        }
+        // N more on the workers (skip mode: handed over, then waited for).
+        PipelineOptions skip = disk;
+        skip.missing = MissingPipeline::skip;
+        skip.disk_cache = false;
+        PipelineStore workers(dev.gpu, skip, 0);
+        const auto t1 = Clock::now();
+        for (size_t k = n; k < 2 * n; ++k) {
+            const ProgramTemplate* t = workers.program(programs[k]);
+            if (!t->valid) continue;
+            bool waiting = false;
+            VkPipeline retired = VK_NULL_HANDLE;
+            workers.graphics(*t, key_for(*t, 0), waiting, retired);
+        }
+        workers.wait_idle();
+        parallel_ms = ms_since(t1);
+        const PipelineStats ws = workers.stats();
+        std::printf("bench: %llu cold pipelines on %u worker threads: %.1f ms wall (%.2f ms each on a worker)\n",
+                    static_cast<unsigned long long>(ws.graphics), ws.threads, parallel_ms,
+                    ws.graphics ? ws.graphics_ms / double(ws.graphics) : 0.0);
+        const auto t2 = Clock::now();
+        store.save_now();
+        save_ms = ms_since(t2);
+        cache_bytes = store.stats().cache_saved_bytes;
+    }
+    cold.print("cold, one at a time (draw thread)");
+    std::printf("bench: cache saved: %llu bytes in %.1f ms (%zu pipelines)\n",
+                static_cast<unsigned long long>(cache_bytes), save_ms, cold.ms.size());
+    // 3. Warm, from the file.
+    {
+        PipelineStore store(dev.gpu, disk, 0);
+        const PipelineStats s = store.stats();
+        load_ms = s.cache_load_ms;
+        std::printf("bench: cache read: %llu bytes, %llu records in %.1f ms (with the VkPipelineCache made from it)\n",
+                    static_cast<unsigned long long>(s.cache_loaded_bytes),
+                    static_cast<unsigned long long>(s.record_loaded), load_ms);
+        for (size_t k = 0; k < n; ++k) {
+            const ProgramTemplate* t = store.program(programs[k]);
+            if (!t->valid) continue;
+            bool waiting = false;
+            VkPipeline retired = VK_NULL_HANDLE;
+            const auto t1 = Clock::now();
+            store.graphics(*t, key_for(*t, 0), waiting, retired);
+            warm.ms.push_back(ms_since(t1));
+        }
+    }
+    warm.print("from the disk cache, one at a time");
+
+    // 4. The library.
+    if (dev.library) {
+        PipelineOptions lo;
+        lo.disk_cache = false, lo.prewarm = false;
+        // Fresh modules (another nonce) for a cold library build.
+        const uint32_t nonce2 = nonce + 1;
+        std::vector<std::unique_ptr<Owned>> owned2;
+        auto own2 = [&](const nx::gpu::ShaderInfo* i) {
+            auto o = std::make_unique<Owned>();
+            o->spirv = toad_test::with_nonce(i->spirv.data(), i->spirv.size(), nonce2);
+            o->info = *i;
+            o->info.spirv = o->spirv;
+            owned2.push_back(std::move(o));
+            return &owned2.back()->info;
+        };
+        PipelineStore store(dev.gpu, lo, 1);
+        Times first, second;
+        for (size_t k = 0; k < n; ++k) {
+            const ShaderStage stages[] = {{own2(programs[k][0].info), nullptr}, {own2(programs[k][1].info), nullptr}};
+            const ProgramTemplate* t = store.program(stages);
+            if (!t->valid) continue;
+            bool waiting = false;
+            VkPipeline retired = VK_NULL_HANDLE;
+            auto t1 = Clock::now();
+            store.graphics(*t, key_for(*t, 0), waiting, retired);
+            first.ms.push_back(ms_since(t1));
+            t1 = Clock::now();
+            store.graphics(*t, key_for(*t, 1), waiting, retired);  // another blend state
+            second.ms.push_back(ms_since(t1));
+        }
+        first.print("library: a program's first (libraries + link)");
+        second.print("library: another state of it (link)");
+        store.wait_idle();
+        const PipelineStats s = store.stats();
+        std::printf("bench: library: %llu libraries (%.2f ms avg), %llu fast links (%.3f ms avg), %llu optimized "
+                    "links on the workers (%.2f ms avg)\n",
+                    static_cast<unsigned long long>(s.libraries), s.libraries ? s.libraries_ms / double(s.libraries) : 0,
+                    static_cast<unsigned long long>(s.links), s.links ? s.links_ms / double(s.links) : 0,
+                    static_cast<unsigned long long>(s.optimized), s.optimized ? s.optimized_ms / double(s.optimized) : 0);
+    }
+    dev.destroy();
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    return 0;
+}

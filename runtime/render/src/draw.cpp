@@ -17,6 +17,7 @@
 #include <deque>
 #include <string>
 
+#include "pipeline_store.hpp"
 #include "replayer.hpp"
 
 namespace nx::render::detail {
@@ -721,7 +722,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     // The pipeline.
     PipelineKey key;
     std::memset(static_cast<void*>(&key), 0, sizeof key);
-    key.program = p->generation;
+    key.program = p->shared->content.lo, key.program_hi = p->shared->content.hi;
     // Without independentBlend every target takes the first one's blend state and mask (Vulkan's rule).
     int first_target = -1;
     for (uint32_t k = 0; k < 8; ++k) {
@@ -774,43 +775,49 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         key.attribs[l] = {uint32_t(VK_FORMAT_R32G32B32A32_SFLOAT), kDummyBinding, 0};
         dummy = true;
     }
-    const VkPipeline pipeline = graphics_pipeline(*p, key);
+    bool building = false;
+    const VkPipeline pipeline = graphics_pipeline(*p, key, building);
+    if (!pipeline && building) return (++stats_[kPipelineBuilding], "PipelineBuilding");
     if (!pipeline) return (++stats_[kNoPipeline], "NoPipeline");
     ++stats_[kDrawn];
     const VkCommandBuffer cmd = cur_->cmd;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     bind_resources(*p, VK_PIPELINE_BIND_POINT_GRAPHICS, uses, support_buffer(v.w, v.h));
 
-    // Dynamic state.
-    vkCmdSetViewport(cmd, 0, 1, &vp);
-    vkCmdSetScissor(cmd, 0, 1, &scissor);
-    vkCmdSetLineWidth(cmd, gpu_.wide_lines ? std::clamp(draw_.line_width, 1.0f, gpu_.max_line_width) : 1.0f);
-    vkCmdSetDepthBias(cmd, draw_.depth_bias.units, draw_.depth_bias.clamp, draw_.depth_bias.factor);
-    vkCmdSetBlendConstants(cmd, draw_.blend_color.rgba);
+    // Dynamic state: only what changed since the last draw in this command buffer (dynamic_state.hpp).
     const StencilValues& sf = draw_.stencil.front;
     const StencilValues& sb = draw_.stencil.back;
-    vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, sf.value_mask);
-    vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, sb.value_mask);
-    vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, sf.write_mask);
-    vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, sb.write_mask);
-    vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, sf.ref);
-    vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, sb.ref);
-    vkCmdSetCullMode(cmd, cull_mode(draw_.polygon.cull));
-    vkCmdSetFrontFace(cmd, draw_.polygon.front_face == 1 ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
-    vkCmdSetPrimitiveTopology(cmd, vt);
     const SetDepthStencil& ds = draw_.depth_stencil;
     const bool depth = pass_has_[8];
-    vkCmdSetDepthTestEnable(cmd, depth && ds.depth_test);
-    vkCmdSetDepthWriteEnable(cmd, depth && ds.depth_test && ds.depth_write);
-    vkCmdSetDepthCompareOp(cmd, compare(ds.depth_func));
-    vkCmdSetDepthBoundsTestEnable(cmd, VK_FALSE);
-    vkCmdSetStencilTestEnable(cmd, depth && ds.stencil_test);
-    vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil_op(ds.front.fail), stencil_op(ds.front.pass),
-                      stencil_op(ds.front.depth_fail), compare(ds.front.func));
-    vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_BACK_BIT, stencil_op(ds.back.fail), stencil_op(ds.back.pass),
-                      stencil_op(ds.back.depth_fail), compare(ds.back.func));
-    vkCmdSetDepthBiasEnable(cmd, (draw_.polygon.offset_enables >> 2 & 1) != 0);
-    vkCmdSetRasterizerDiscardEnable(cmd, VK_FALSE);
+    DynamicValues dv;
+    dv.viewport = vp;
+    dv.scissor = scissor;
+    dv.line_width = gpu_.wide_lines ? std::clamp(draw_.line_width, 1.0f, gpu_.max_line_width) : 1.0f;
+    dv.bias_constant = draw_.depth_bias.units, dv.bias_clamp = draw_.depth_bias.clamp;
+    dv.bias_slope = draw_.depth_bias.factor;
+    std::memcpy(dv.blend_constants, draw_.blend_color.rgba, sizeof dv.blend_constants);
+    dv.compare_mask[0] = sf.value_mask, dv.compare_mask[1] = sb.value_mask;
+    dv.write_mask[0] = sf.write_mask, dv.write_mask[1] = sb.write_mask;
+    dv.reference[0] = sf.ref, dv.reference[1] = sb.ref;
+    dv.cull = cull_mode(draw_.polygon.cull);
+    dv.front_face = draw_.polygon.front_face == 1 ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+    dv.topology = vt;
+    dv.depth_test = depth && ds.depth_test;
+    dv.depth_write = depth && ds.depth_test && ds.depth_write;
+    dv.depth_compare = compare(ds.depth_func);
+    dv.bounds_test = VK_FALSE;
+    dv.stencil_test = depth && ds.stencil_test;
+    for (int f = 0; f < 2; ++f) {
+        const StencilFace& face = f ? ds.back : ds.front;
+        dv.stencil_op[f][0] = stencil_op(face.fail), dv.stencil_op[f][1] = stencil_op(face.pass);
+        dv.stencil_op[f][2] = stencil_op(face.depth_fail), dv.stencil_op[f][3] = compare(face.func);
+    }
+    dv.bias_enable = (draw_.polygon.offset_enables >> 2 & 1) != 0;
+    dv.discard = VK_FALSE;
+    const bool restart = draw_.restart.enable && is_strip(vt);
+    dv.restart = restart;
+    const uint32_t recorded = dyn_.apply(cmd, dv);
+    store_->count_dynamic(recorded, DynamicStates::kCommands - recorded);
 
     // Vertex buffers.
     for (uint32_t s = 0; s < 16; ++s) {
@@ -842,8 +849,6 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     // Indices: the game's as they are where Vulkan takes them, else rewritten as 32-bit ones.
     const uint32_t isize = index_type == 0 ? 1 : index_type == 1 ? 2 : 4;
     const uint32_t all_ones = isize == 2 ? 0xFFFF : 0xFFFFFFFF;
-    const bool restart = draw_.restart.enable && is_strip(vt);
-    vkCmdSetPrimitiveRestartEnable(cmd, restart);
     if (!indices && convert == Convert::none) {
         vkCmdDraw(cmd, count, instances, first, first_instance);
         return "drawn";
@@ -920,7 +925,7 @@ void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBi
     VkPipeline& pipeline = clear_pipelines_[key];
     if (!pipeline)
         pipeline = clear_pipeline_for(gpu_, clear_layout_, clear_vs_, clear_fs_[size_t(numeric)], format, mask,
-                                      samples, cache_);
+                                      samples, store_->cache());
     if (!pipeline) return;
     auto ca = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
     ca.imageView = view;
@@ -935,6 +940,7 @@ void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBi
     const VkCommandBuffer cmd = cur_->cmd;
     vkCmdBeginRendering(cmd, &ri);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    dyn_.invalidate();  // a pipeline with its own (fewer) dynamic states: the next draw sets them all
     const VkViewport vp{0, 0, float(extent.width), float(extent.height), 0, 1};
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &rect);

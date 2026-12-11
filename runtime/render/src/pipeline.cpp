@@ -1,12 +1,10 @@
-// Programs as Vulkan shader modules and layouts, graphics and compute pipelines, samplers, the views textures are
-// sampled through, and the renderer's own objects (stand-ins for unbound resources, the masked clear's pipeline).
-//
-// A program's layout follows the translated SPIR-V's (runtime/gpu/README.md): set 0 uniform buffers, 1 storage
-// buffers, 2 textures, 3 images; each stage has its own binding range, and set 0 binding 0 (outside them all) is the
-// support buffer every stage shares.
+// Programs (their Vulkan objects come from the pipeline store, pipeline_store.hpp), graphics and compute pipelines (the
+// store builds them), samplers, the views textures are sampled through, and the renderer's own objects (stand-ins for
+// unbound resources, the masked clear's pipeline).
 #include <algorithm>
 #include <cstring>
 
+#include "pipeline_store.hpp"
 #include "replayer.hpp"
 
 namespace nx::render::detail {
@@ -18,17 +16,6 @@ namespace {
 
 #include "builtin_spv.inc"
 
-VkShaderStageFlagBits stage_bit(Stage s) {
-    switch (s) {
-        case Stage::vertex: return VK_SHADER_STAGE_VERTEX_BIT;
-        case Stage::tess_control: return VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
-        case Stage::tess_eval: return VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
-        case Stage::geometry: return VK_SHADER_STAGE_GEOMETRY_BIT;
-        case Stage::fragment: return VK_SHADER_STAGE_FRAGMENT_BIT;
-        default: return VK_SHADER_STAGE_COMPUTE_BIT;
-    }
-}
-
 VkShaderModule module(const qilin::host::Gpu& gpu, std::span<const uint32_t> words) {
     auto ci = vk<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
     ci.codeSize = words.size() * 4;
@@ -36,58 +23,6 @@ VkShaderModule module(const qilin::host::Gpu& gpu, std::span<const uint32_t> wor
     VkShaderModule m = VK_NULL_HANDLE;
     if (vkCreateShaderModule(gpu.device, &ci, nullptr, &m) != VK_SUCCESS) return VK_NULL_HANDLE;
     return m;
-}
-
-void add(std::vector<SetBinding>& set, uint32_t binding, VkDescriptorType type, uint32_t count, VkShaderStageFlags st) {
-    for (SetBinding& b : set)
-        if (b.binding == binding) {
-            b.stages |= st;
-            return;
-        }
-    set.push_back({binding, type, std::max(count, 1u), st});
-}
-
-// The gpu library's depth remap (nx::gpu::kDepthRemapSpecId): a bool specialization constant in every stage that
-// writes gl_Position; true makes the stage end with z = (z + w) / 2, NVN's -1..1 clip depth as Vulkan's 0..1.
-constexpr uint32_t kDepthRemapSpecId = 1;
-
-bool is_buffer_texture(uint32_t sampler_type) {
-    return (sampler_type & nx::gpu::kSamplerDimMask) == nx::gpu::kSamplerBuffer;
-}
-
-// ---- NVN enums ----
-VkBlendFactor blend_factor(uint32_t f) {
-    switch (f) {
-        case 1: return VK_BLEND_FACTOR_ZERO;
-        case 3: return VK_BLEND_FACTOR_SRC_COLOR;
-        case 4: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
-        case 5: return VK_BLEND_FACTOR_SRC_ALPHA;
-        case 6: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        case 7: return VK_BLEND_FACTOR_DST_ALPHA;
-        case 8: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
-        case 9: return VK_BLEND_FACTOR_DST_COLOR;
-        case 10: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
-        case 11: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
-        case 0x10: return VK_BLEND_FACTOR_SRC1_COLOR;
-        case 0x11: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
-        case 0x12: return VK_BLEND_FACTOR_SRC1_ALPHA;
-        case 0x13: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
-        case 0x61: return VK_BLEND_FACTOR_CONSTANT_COLOR;
-        case 0x62: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
-        case 0x63: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
-        case 0x64: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
-        default: return VK_BLEND_FACTOR_ONE;
-    }
-}
-
-VkBlendOp blend_op(uint32_t e) {
-    switch (e) {
-        case 2: return VK_BLEND_OP_SUBTRACT;
-        case 3: return VK_BLEND_OP_REVERSE_SUBTRACT;
-        case 4: return VK_BLEND_OP_MIN;
-        case 5: return VK_BLEND_OP_MAX;
-        default: return VK_BLEND_OP_ADD;
-    }
 }
 
 VkSamplerAddressMode wrap(uint32_t w) {
@@ -119,15 +54,6 @@ VkComponentSwizzle nvn_swizzle(uint8_t s, VkComponentSwizzle identity, const uin
     }
 }
 
-bool has_depth(VkFormat f) {
-    return f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_X8_D24_UNORM_PACK32 || f == VK_FORMAT_D32_SFLOAT ||
-           f == VK_FORMAT_D16_UNORM_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT;
-}
-bool has_stencil(VkFormat f) {
-    return f == VK_FORMAT_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT ||
-           f == VK_FORMAT_D32_SFLOAT_S8_UINT;
-}
-
 uint64_t hash_bytes(const void* p, size_t n) {
     uint64_t h = 0xcbf29ce484222325ull;
     const auto* b = static_cast<const uint8_t*>(p);
@@ -156,215 +82,44 @@ Program* Replayer::program(ProgramId id) {
 void Replayer::make_program(Program& p) {
     static int missing = 0;
     p.made = true;
-    p.valid = !p.stages.empty();
-    for (const ShaderStage& st : p.stages) p.valid = p.valid && st.info;
-    if (!p.valid) {
+    const ProgramTemplate* t = store_->program(p.stages);
+    p.shared = t;
+    p.valid = t->valid;
+    if (!t->stage_mask) {
         note(missing, 20, "a program with a stage the shader pack doesn't have: its draws are skipped");
         return;
     }
-    for (const ShaderStage& st : p.stages) {
-        const nx::gpu::ShaderInfo& info = *st.info;
-        const auto k = size_t(info.stage);
-        p.compute = p.compute || info.stage == Stage::compute;
-        p.modules[k] = module(gpu_, info.spirv);
-        if (!p.modules[k]) {
-            note(missing, 20, "a translated program the device refused (vkCreateShaderModule)");
-            p.valid = false;
-        }
-        const VkShaderStageFlags bit = stage_bit(info.stage);
-        add(p.sets[0], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, bit);  // the support buffer: one for every stage
-        for (const auto& u : info.uniform_buffers)
-            if (u.set < 4) add(p.sets[u.set], u.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, bit);
-        for (const auto& b : info.storage_buffers)
-            if (b.set < 4) add(p.sets[b.set], b.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, bit);
-        for (const auto& t : info.textures)
-            if (t.set < 4)
-                add(p.sets[t.set], t.binding,
-                    is_buffer_texture(t.sampler_type) ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
-                                                      : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                    t.array_length, bit);
-        for (const auto& t : info.images)
-            if (t.set < 4)
-                add(p.sets[t.set], t.binding,
-                    is_buffer_texture(t.sampler_type) ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
-                                                      : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                    t.array_length, bit);
-    }
-    for (size_t s = 0; s < 4; ++s) {
-        std::vector<VkDescriptorSetLayoutBinding> b;
-        for (const SetBinding& sb : p.sets[s]) b.push_back({sb.binding, sb.type, sb.count, sb.stages, nullptr});
-        auto ci = vk<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
-        ci.bindingCount = uint32_t(b.size());
-        ci.pBindings = b.data();
-        check(vkCreateDescriptorSetLayout(gpu_.device, &ci, nullptr, &p.set_layouts[s]), "vkCreateDescriptorSetLayout");
-    }
-    auto li = vk<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
-    li.setLayoutCount = 4;
-    li.pSetLayouts = p.set_layouts.data();
-    check(vkCreatePipelineLayout(gpu_.device, &li, nullptr, &p.layout), "vkCreatePipelineLayout");
+    if (!t->valid) note(missing, 20, "a translated program the device refused (vkCreateShaderModule)");
+    p.compute = t->compute;
+    p.modules = t->modules;
+    p.set_layouts = t->set_layouts;
+    p.sets = t->sets;
+    p.layout = t->layout;
 }
 
+// The objects are the store's (shared by every program with the same code): only forgotten here.
 void Replayer::destroy_program_objects(Program& p) {
-    for (VkShaderModule& m : p.modules)
-        if (m) vkDestroyShaderModule(gpu_.device, m, nullptr), m = VK_NULL_HANDLE;
-    for (VkDescriptorSetLayout& l : p.set_layouts)
-        if (l) vkDestroyDescriptorSetLayout(gpu_.device, l, nullptr), l = VK_NULL_HANDLE;
-    if (p.layout) vkDestroyPipelineLayout(gpu_.device, p.layout, nullptr), p.layout = VK_NULL_HANDLE;
+    p.modules = {};
+    p.set_layouts = {};
+    p.layout = VK_NULL_HANDLE;
+    p.shared = nullptr;
     p.made = false;
 }
 
 // ---- pipelines --------------------------------------------------------------------------------------------------
 
-VkPipeline Replayer::graphics_pipeline(Program& p, const PipelineKey& key) {
-    const uint64_t hash = hash_bytes(&key, sizeof key);
-    auto& list = pipelines_[hash];
-    for (const auto& [k, pl] : list)
-        if (std::memcmp(&k, &key, sizeof key) == 0) return pl;
-
-    // The depth remap goes in the last stage before the rasterizer only.
-    size_t last = size_t(Stage::vertex);
-    for (Stage s : {Stage::tess_eval, Stage::geometry})
-        if (p.modules[size_t(s)]) last = size_t(s);
-    const VkBool32 remap = VK_TRUE;
-    const VkSpecializationMapEntry entry{kDepthRemapSpecId, 0, sizeof remap};
-    const VkSpecializationInfo spec{1, &entry, sizeof remap, &remap};
-    std::vector<VkPipelineShaderStageCreateInfo> stages;
-    for (size_t s = 0; s < 5; ++s)
-        if (p.modules[s]) {
-            auto st = vk<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
-            st.stage = stage_bit(Stage(s));
-            st.module = p.modules[s];
-            st.pName = "main";
-            if (key.depth_remap && s == last) st.pSpecializationInfo = &spec;
-            stages.push_back(st);
-        }
-
-    std::vector<VkVertexInputAttributeDescription> attribs;
-    std::vector<VkVertexInputBindingDescription> bindings;
-    uint32_t bound = 0;
-    for (uint32_t l = 0; l < 32; ++l) {
-        const PipelineKey::Attrib& a = key.attribs[l];
-        if (!a.format) continue;
-        attribs.push_back({l, a.binding, VkFormat(a.format), a.offset});
-        if (!(bound >> a.binding & 1)) {
-            bound |= 1u << a.binding;
-            bindings.push_back({a.binding, 0,
-                                (key.binding_rates >> a.binding & 1) ? VK_VERTEX_INPUT_RATE_INSTANCE
-                                                                      : VK_VERTEX_INPUT_RATE_VERTEX});
-        }
-    }
-    auto vi = vk<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
-    vi.vertexBindingDescriptionCount = uint32_t(bindings.size());
-    vi.pVertexBindingDescriptions = bindings.data();
-    vi.vertexAttributeDescriptionCount = uint32_t(attribs.size());
-    vi.pVertexAttributeDescriptions = attribs.data();
-
-    auto ia = vk<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
-    ia.topology = VkPrimitiveTopology(key.topology_class);
-
-    auto vp = vk<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
-    vp.viewportCount = vp.scissorCount = 1;
-    auto clip = vk<VkPipelineViewportDepthClipControlCreateInfoEXT>(
-        VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT);
-    clip.negativeOneToOne = VK_TRUE;
-    if (key.negative_one_to_one) vp.pNext = &clip;
-
-    auto rs = vk<VkPipelineRasterizationStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
-    rs.polygonMode = VkPolygonMode(key.polygon_mode);
-    rs.lineWidth = 1;
-
-    auto ms = vk<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
-    ms.rasterizationSamples = VkSampleCountFlagBits(key.samples);
-    ms.alphaToCoverageEnable = key.alpha_to_coverage;
-
-    auto ds = vk<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
-
-    uint32_t color_count = 0;
-    for (uint32_t k = 0; k < 8; ++k)
-        if (key.color_formats[k]) color_count = k + 1;
-    std::array<VkPipelineColorBlendAttachmentState, 8> blends{};
-    std::array<VkFormat, 8> formats{};
-    for (uint32_t k = 0; k < color_count; ++k) {
-        const PipelineKey::Blend& b = key.blend[k];
-        formats[k] = VkFormat(key.color_formats[k]);
-        blends[k].blendEnable = b.enable;
-        blends[k].srcColorBlendFactor = blend_factor(b.src_rgb);
-        blends[k].dstColorBlendFactor = blend_factor(b.dst_rgb);
-        blends[k].colorBlendOp = blend_op(b.eq_rgb);
-        blends[k].srcAlphaBlendFactor = blend_factor(b.src_a);
-        blends[k].dstAlphaBlendFactor = blend_factor(b.dst_a);
-        blends[k].alphaBlendOp = blend_op(b.eq_a);
-        blends[k].colorWriteMask = b.mask;
-    }
-    auto cb = vk<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
-    cb.logicOpEnable = key.logic_op_enable;
-    cb.logicOp = VkLogicOp(key.logic_op);
-    cb.attachmentCount = color_count;
-    cb.pAttachments = blends.data();
-
-    static constexpr VkDynamicState kDynamic[] = {
-        VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_LINE_WIDTH, VK_DYNAMIC_STATE_DEPTH_BIAS,
-        VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-        VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
-        VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,
-        VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
-        VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
-        VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
-        VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE};
-    auto dyn = vk<VkPipelineDynamicStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
-    dyn.dynamicStateCount = uint32_t(std::size(kDynamic));
-    dyn.pDynamicStates = kDynamic;
-
-    auto ri = vk<VkPipelineRenderingCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
-    ri.colorAttachmentCount = color_count;
-    ri.pColorAttachmentFormats = formats.data();
-    const auto depth = VkFormat(key.depth_format);
-    ri.depthAttachmentFormat = has_depth(depth) ? depth : VK_FORMAT_UNDEFINED;
-    ri.stencilAttachmentFormat = has_stencil(depth) ? depth : VK_FORMAT_UNDEFINED;
-
-    auto gi = vk<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
-    gi.pNext = &ri;
-    gi.stageCount = uint32_t(stages.size());
-    gi.pStages = stages.data();
-    gi.pVertexInputState = &vi;
-    gi.pInputAssemblyState = &ia;
-    gi.pViewportState = &vp;
-    gi.pRasterizationState = &rs;
-    gi.pMultisampleState = &ms;
-    gi.pDepthStencilState = &ds;
-    gi.pColorBlendState = &cb;
-    gi.pDynamicState = &dyn;
-    gi.layout = p.layout;
-    VkPipeline pl = VK_NULL_HANDLE;
-    const VkResult r = vkCreateGraphicsPipelines(gpu_.device, cache_, 1, &gi, nullptr, &pl);
-    if (r != VK_SUCCESS) {
-        static int failed = 0;
-        note(failed, 10, "a graphics pipeline failed: %s", qilin::host::result_name(r));
-        pl = VK_NULL_HANDLE;
-    }
-    list.emplace_back(key, pl);  // (a failure is kept too: not tried again)
+// The store's (built now, or skipped while a worker builds it: MissingPipeline). An optimized pipeline that replaces
+// a fast-linked one retires that one with the frame.
+VkPipeline Replayer::graphics_pipeline(Program& p, const PipelineKey& key, bool& waiting) {
+    waiting = false;
+    if (!p.shared) return VK_NULL_HANDLE;
+    VkPipeline retired = VK_NULL_HANDLE;
+    const VkPipeline pl = store_->graphics(*p.shared, key, waiting, retired);
+    if (retired) cur_->retired_pipelines.push_back(retired);
     return pl;
 }
 
-VkPipeline Replayer::compute_pipeline(Program& p) {
-    auto it = compute_pipelines_.find(p.generation);
-    if (it != compute_pipelines_.end()) return it->second;
-    auto st = vk<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
-    st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    st.module = p.modules[size_t(Stage::compute)];
-    st.pName = "main";
-    auto ci = vk<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
-    ci.stage = st;
-    ci.layout = p.layout;
-    VkPipeline pl = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(gpu_.device, cache_, 1, &ci, nullptr, &pl) != VK_SUCCESS) {
-        static int failed = 0;
-        note(failed, 10, "a compute pipeline failed");
-        pl = VK_NULL_HANDLE;
-    }
-    compute_pipelines_[p.generation] = pl;
-    return pl;
-}
+VkPipeline Replayer::compute_pipeline(Program& p) { return p.shared ? store_->compute(*p.shared) : VK_NULL_HANDLE; }
 
 // ---- samplers and views -----------------------------------------------------------------------------------------
 
@@ -572,13 +327,6 @@ void Replayer::destroy_pipeline_objects() {
     const VkDevice dev = gpu_.device;
     for (auto& [id, p] : programs_) destroy_program_objects(p);
     programs_.clear();
-    for (auto& [h, list] : pipelines_)
-        for (auto& [k, pl] : list)
-            if (pl) vkDestroyPipeline(dev, pl, nullptr);
-    pipelines_.clear();
-    for (auto& [g, pl] : compute_pipelines_)
-        if (pl) vkDestroyPipeline(dev, pl, nullptr);
-    compute_pipelines_.clear();
     for (auto& [k, pl] : clear_pipelines_)
         if (pl) vkDestroyPipeline(dev, pl, nullptr);
     clear_pipelines_.clear();
@@ -594,7 +342,7 @@ void Replayer::destroy_pipeline_objects() {
     for (VkShaderModule m : clear_fs_)
         if (m) vkDestroyShaderModule(dev, m, nullptr);
     if (clear_layout_) vkDestroyPipelineLayout(dev, clear_layout_, nullptr);
-    if (cache_) vkDestroyPipelineCache(dev, cache_, nullptr);
+    store_->shutdown();  // its pipelines, modules, layouts and cache (saved first)
     texture_pools_.clear();
     sampler_pools_.clear();
 }

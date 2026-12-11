@@ -75,6 +75,31 @@ Shader translation may run ahead of time (a build step over the extracted RomFS'
 the API is the same. A build-time .NET tool is acceptable if CI provides .NET; the runtime itself does not depend on
 .NET.
 
+### 4a. The renderer's pipelines (`runtime/render/include/nx/render/pipelines.hpp`)
+
+The renderer (target `toad_render`) builds every pipeline the game's draws need. It keeps two files in
+`<data folder>/pipelines`, named by the device's UUID:
+
+- `.cache`: the VkPipelineCache. A header names the device and the driver, and gives the file version and a
+  checksum.
+- `.keys`: a record of every pipeline state used.
+
+At the next start the recorded states are built on worker threads before the game draws them. A damaged file, or
+another driver's, is set aside and written whole again. Whoever owns these calls them:
+
+| Call | Who | When |
+|---|---|---|
+| `set_pipeline_options` | settings | before `attach`. `missing`: `wait` (the default: every draw is drawn) or `skip` (a draw waits a frame or two for its pipeline, without a stutter); `disk_cache`; `threads` |
+| `use_shader_pack(&pack)` | the NVN layer, once it has opened `shaders.pack` (the pack must outlive `detach`) | any time; the recorded states are then built from the pack before the game creates their programs. `prewarm_modules` makes a module for every program of the pack too |
+| `pipeline_stats()` | overlay, logs | counts and times: pipelines built, waited for, skipped and built ahead; the cache's load and save |
+
+These environment variables override the options: `TOAD_PIPELINES=wait|skip`, `TOAD_PIPELINE_CACHE=0`,
+`TOAD_PIPELINE_LIBRARY=0`, `TOAD_PIPELINE_PREWARM=0`, `TOAD_PIPELINE_MODULES=1` and `TOAD_PIPELINE_THREADS=n`.
+
+VK_EXT_graphics_pipeline_library (stage libraries compiled once per program, then fast links) is used when
+`qilin::host::Gpu` reports `graphics_pipeline_library` and `gpl_fast_linking`. The host doesn't enable it yet, so
+until it does, pipelines are built whole.
+
 ## 5. Audio library: `runtime/audio/` (target `toad_audio`, namespace `nx::audio`)
 
 The audio renderer's server side: what `nn::audio` asks `audren:u` for. The runtime core registers the `nn::audio`

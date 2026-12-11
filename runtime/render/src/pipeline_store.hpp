@@ -1,0 +1,305 @@
+#pragma once
+// The renderer's pipelines and what they are made from: shader modules, program layouts, graphics and compute
+// pipelines, and (with VK_EXT_graphics_pipeline_library) their stage libraries. One store per attached renderer; it
+// owns all of them until detach, so a program created again with the same code finds its pipelines built.
+//
+// - Content keys. A stage is known by a 128-bit hash of its SPIR-V and bindings, a program by the hash of its stages'
+//   (PipelineKey::program, program_hi). Unlike the program's address they are the same from run to run.
+// - The disk cache (pipeline_cache.cpp): the VkPipelineCache in <folder>/<device UUID>.cache under a header that names
+//   the device, the driver and the file's version; and the record of every pipeline state used,
+//   <folder>/<device UUID>.keys, a journal of checksummed records. A file that is another driver's, another version
+//   or damaged is set aside (the cache) or kept up to the first bad record (the journal) and written whole again.
+// - Building (pipeline_async.cpp): a draw asks for its pipeline on the main thread. A built one is returned at once.
+//   A missing one is built there and then (MissingPipeline::wait), or handed to a worker thread while the draw is
+//   skipped (skip). The record's states are built by the workers at start, as soon as their program is known (from
+//   the shader pack, or when the game creates it), at the lowest priority. A build is claimed by one thread only.
+// - With the graphics pipeline library: a program's pre-rasterization and fragment shader stages are compiled once
+//   each as libraries, the vertex input and the fragment output as small libraries per state; a pipeline is a fast
+//   link of the four (well under a millisecond), and an optimized link replaces it later from a worker.
+//
+// Threads: everything public here is the main thread's except where said. Workers make Vulkan objects (modules,
+// layouts, pipelines) and never destroy any that a command buffer could use; the store destroys everything on the
+// main thread, after the workers have stopped.
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "nx/render/pipelines.hpp"
+#include "replayer.hpp"
+
+namespace nx::render::detail {
+
+// ---- content hashes ---------------------------------------------------------------------------------------------
+
+struct Hash128 {
+    uint64_t lo = 0, hi = 0;
+    bool operator==(const Hash128&) const = default;
+    explicit operator bool() const { return lo || hi; }
+};
+struct Hash128Hasher {
+    size_t operator()(const Hash128& h) const { return size_t(h.lo ^ (h.hi * 0x9e3779b97f4a7c15ull)); }
+};
+
+// Two independent 64-bit lanes over the bytes, 8 at a time.
+class Hasher {
+public:
+    void bytes(const void* p, size_t n);
+    template <class T>
+    void value(const T& v) {
+        bytes(&v, sizeof v);
+    }
+    template <class T>
+    void span(std::span<const T> s) {
+        value(uint64_t(s.size()));
+        bytes(s.data(), s.size_bytes());
+    }
+    Hash128 done() const;
+
+private:
+    uint64_t a_ = 0x243f6a8885a308d3ull, b_ = 0x13198a2e03707344ull, n_ = 0;
+};
+uint64_t hash64(const void* p, size_t n);
+
+// A stage: its kind, SPIR-V and bindings (everything a module and a layout are made from).
+Hash128 stage_hash(const nx::gpu::ShaderInfo& info);
+
+// ---- the files (pipeline_cache.cpp; no Vulkan, for the tests) ---------------------------------------------------
+
+// What the cache file's data must have been made by.
+struct DeviceIds {
+    uint32_t vendor = 0, device = 0, driver_version = 0;
+    std::array<uint8_t, 16> device_uuid{}, driver_uuid{}, cache_uuid{};
+    bool operator==(const DeviceIds&) const = default;
+};
+enum class CacheRead : uint8_t { ok, missing, other_device, old_version, damaged };
+const char* to_string(CacheRead r);
+// The file's bytes: a header naming the device, driver and version, the size and a checksum, then the driver's data.
+std::string encode_cache(const DeviceIds& ids, std::span<const uint8_t> data);
+CacheRead decode_cache(std::span<const uint8_t> file, const DeviceIds& ids, std::vector<uint8_t>& data);
+
+// One state the game used: its program's stages and the pipeline key (graphics), or the program alone (compute).
+struct KeyRecord {
+    uint32_t compute = 0;
+    uint32_t stage_mask = 0;            // bit per Stage
+    std::array<Hash128, 6> stages{};    // by Stage
+    PipelineKey key{};                  // program/program_hi: the program's content hash
+};
+// The journal: a header, then records each with its own checksum.
+std::string encode_journal_header();
+std::string encode_record(const KeyRecord& r);
+struct JournalRead {
+    bool header_ok = false;   // false: a missing, foreign or older file (start again)
+    size_t good = 0;          // bytes up to the end of the last good record
+    size_t dropped = 0;       // records after it (damaged, or cut short)
+};
+JournalRead decode_journal(std::span<const uint8_t> file, std::vector<KeyRecord>& out);
+Hash128 program_hash(const KeyRecord& r);  // from the stages, as ProgramTemplate::content
+
+bool read_file(const std::filesystem::path& path, std::vector<uint8_t>& out);
+
+// ---- the worker queue (pipeline_async.cpp; no Vulkan, for the tests) --------------------------------------------
+
+// Jobs on worker threads: `now` ones (a draw is waiting or skipped) before `later` ones (prewarming). Any thread may
+// push. stop() lets running jobs finish, drops the queued ones and joins the threads.
+class CompileQueue {
+public:
+    enum class Priority : uint8_t { now, later };
+    explicit CompileQueue(unsigned threads);
+    ~CompileQueue();
+    CompileQueue(const CompileQueue&) = delete;
+    CompileQueue& operator=(const CompileQueue&) = delete;
+
+    bool push(std::function<void()> job, Priority priority);  // false once stopped (the job is dropped)
+    void wait_idle();                                          // nothing queued and nothing running
+    void stop();
+    unsigned threads() const { return unsigned(threads_.size()); }
+    uint64_t done() const { return done_.load(std::memory_order_relaxed); }
+    size_t queued() const;
+
+private:
+    void work();
+    mutable std::mutex mutex_;
+    std::condition_variable wake_, idle_;
+    std::deque<std::function<void()>> now_, later_;
+    unsigned running_ = 0;
+    bool stopping_ = false;
+    std::atomic<uint64_t> done_{0};
+    std::vector<std::thread> threads_;
+};
+
+// ---- programs and pipelines -------------------------------------------------------------------------------------
+
+// What a program's draws need from Vulkan: modules and layouts, shared by every program with the same code.
+struct ProgramTemplate {
+    Hash128 content;
+    uint32_t stage_mask = 0;
+    std::array<Hash128, 6> stage_hashes{};
+    std::array<const nx::gpu::ShaderInfo*, 6> infos{};
+    bool valid = false, compute = false;
+    std::array<VkShaderModule, 6> modules{};  // the store's (shared with other templates by stage)
+    std::array<std::vector<SetBinding>, 4> sets;
+    std::array<VkDescriptorSetLayout, 4> set_layouts{};
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+};
+
+class PipelineStore {
+public:
+    // force_library: -1 as the device and options say, 0 never, 1 always (a test's own device that enabled it).
+    PipelineStore(qilin::host::Gpu& gpu, const PipelineOptions& options, int force_library = -1);
+    ~PipelineStore();  // shutdown() if not yet
+    PipelineStore(const PipelineStore&) = delete;
+    PipelineStore& operator=(const PipelineStore&) = delete;
+
+    VkPipelineCache cache() const { return cache_; }
+    const PipelineOptions& options() const { return options_; }
+    bool library() const { return library_; }
+
+    // A program's objects for these stages (made once per content; null stages give an invalid one). Any thread.
+    const ProgramTemplate* program(std::span<const ShaderStage> stages);
+    // The game created a program: the recorded states of its code are queued for building (prewarm).
+    void announce(std::span<const ShaderStage> stages);
+
+    // The pipeline for a draw (main thread). VK_NULL_HANDLE: failed, or (skip) not built yet; `waiting` tells which.
+    // `retired`: a pipeline this call replaced (an optimized link), to be destroyed once the GPU is done with it.
+    VkPipeline graphics(const ProgramTemplate& t, const PipelineKey& key, bool& waiting, VkPipeline& retired);
+    VkPipeline compute(const ProgramTemplate& t);
+
+    // Once a frame (main thread): the shader pack's prewarm when it is set, the periodic save.
+    void tick();
+    // Waits for every queued build (tests, benchmarks).
+    void wait_idle();
+    // Stops the workers, saves, destroys everything (main thread, the GPU idle).
+    void shutdown();
+    // Writes the cache and the new records now (the saver's work; tests and benchmarks).
+    bool save_now();
+
+    PipelineStats stats() const;
+    void count_dynamic(uint64_t recorded, uint64_t skipped) {
+        dynamic_recorded_ += recorded, dynamic_skipped_ += skipped;
+    }
+    // Index a shader pack's programs by stage hash, optionally making every module (on a worker); and build the
+    // recorded states it resolves. Any thread.
+    void use_pack(const nx::gpu::ShaderPack* pack);
+
+private:
+    struct GraphicsEntry {
+        PipelineKey key{};
+        const ProgramTemplate* program = nullptr;
+        std::atomic<int> state{0};                  // 0 not claimed, 1 building, 2 done
+        VkPipeline pipeline = VK_NULL_HANDLE;       // when done (null: failed); main thread after
+        std::atomic<VkPipeline> optimized{VK_NULL_HANDLE};  // an optimized link waiting to replace it
+        bool linked = false;                        // a fast link (an optimized one is to come)
+        bool queued = false;                        // a `now` job was pushed (main thread)
+    };
+    struct ComputeEntry {
+        const ProgramTemplate* program = nullptr;
+        std::atomic<int> state{0};
+        VkPipeline pipeline = VK_NULL_HANDLE;
+    };
+    struct KeyBytesHash {
+        size_t operator()(const PipelineKey& k) const { return size_t(hash64(&k, sizeof k)); }
+    };
+    struct KeyBytesEqual {
+        bool operator()(const PipelineKey& a, const PipelineKey& b) const;
+    };
+
+    // pipeline_cache.cpp
+    void open_files();
+    void record(const ProgramTemplate& t, const PipelineKey* key);
+    void saver();
+    bool write_files(bool final_save);
+
+    // pipeline_async.cpp
+    VkShaderModule module(const nx::gpu::ShaderInfo& info, const Hash128& hash);
+    const ProgramTemplate* program_from(const std::array<const nx::gpu::ShaderInfo*, 6>& infos);
+    GraphicsEntry* entry(const ProgramTemplate& t, const PipelineKey& key, bool& created);
+    bool claim_and_build(GraphicsEntry& e);
+    void build(GraphicsEntry& e);
+    VkPipeline build_plain(const ProgramTemplate& t, const PipelineKey& key);
+    VkPipeline build_linked(const ProgramTemplate& t, const PipelineKey& key, bool optimize);
+    VkPipeline library_part(int part, const ProgramTemplate& t, const PipelineKey& key);
+    void queue_build(GraphicsEntry& e, CompileQueue::Priority priority);
+    void prewarm_records(const ProgramTemplate& t);
+
+    qilin::host::Gpu& gpu_;
+    PipelineOptions options_;
+    bool library_ = false;
+    VkPipelineCache cache_ = VK_NULL_HANDLE;
+    std::unique_ptr<CompileQueue> queue_;
+    std::atomic<bool> shut_{false};
+
+    // Objects, under mutex_ (built outside it; a lost race destroys its own copy).
+    mutable std::mutex mutex_;
+    std::condition_variable built_;  // a graphics or compute entry finished (under mutex_)
+    std::unordered_map<Hash128, VkShaderModule, Hash128Hasher> modules_;
+    std::unordered_map<Hash128, std::unique_ptr<ProgramTemplate>, Hash128Hasher> templates_;
+    std::unordered_map<PipelineKey, std::unique_ptr<GraphicsEntry>, KeyBytesHash, KeyBytesEqual> graphics_;
+    std::unordered_map<Hash128, std::unique_ptr<ComputeEntry>, Hash128Hasher> compute_;
+    std::unordered_map<std::string, VkPipeline> libraries_;  // by part and the bytes of what it's made from
+    // The main thread's view of graphics_ (no lock).
+    std::unordered_map<PipelineKey, GraphicsEntry*, KeyBytesHash, KeyBytesEqual> hot_;
+
+    // The record, under mutex_: the states of the journal by program (to prewarm) and the ones known; new records.
+    std::unordered_map<Hash128, std::vector<KeyRecord>, Hash128Hasher> recorded_;
+    std::unordered_map<PipelineKey, bool, KeyBytesHash, KeyBytesEqual> known_;
+    std::unordered_map<Hash128, bool, Hash128Hasher> known_compute_;
+    std::string journal_new_;
+    std::string journal_base_;  // the journal's good bytes on disk (the saver's)
+    bool journal_rewrite_ = false;  // write it whole (it was damaged, or new)
+    std::filesystem::path cache_path_, journal_path_;
+    DeviceIds ids_;
+    std::atomic<bool> cache_dirty_{false};
+
+    // The saver: a thread that writes the files when tick() asks, at most every kSaveSeconds.
+    std::thread saver_;
+    std::mutex save_mutex_;            // one write at a time
+    std::condition_variable save_wake_;
+    bool save_asked_ = false, save_stop_ = false;  // under mutex_
+    std::chrono::steady_clock::time_point last_save_ask_{};
+    qilin::host::SaveFailures save_failures_;
+
+    // The shader pack (use_pack), indexed by stage hash on a worker.
+    std::atomic<const nx::gpu::ShaderPack*> pack_{nullptr};
+    bool pack_started_ = false;
+    std::unordered_map<Hash128, const nx::gpu::ShaderInfo*, Hash128Hasher> pack_index_;  // under mutex_
+
+    // Counts (any thread).
+    struct Counter {
+        std::atomic<uint64_t> n{0}, ns{0};
+        void add(uint64_t ns_) {
+            n.fetch_add(1, std::memory_order_relaxed);
+            ns.fetch_add(ns_, std::memory_order_relaxed);
+        }
+        double ms() const { return double(ns.load(std::memory_order_relaxed)) / 1e6; }
+    };
+    Counter graphics_built_, compute_built_, libraries_built_, links_, optimized_, waited_, modules_prewarmed_,
+        pack_indexed_;
+    std::atomic<uint64_t> failed_{0}, skipped_{0}, prewarmed_{0}, recorded_count_{0}, slowest_ns_{0};
+    uint64_t record_loaded_ = 0, record_dropped_ = 0, cache_loaded_bytes_ = 0;
+    std::atomic<uint64_t> cache_saved_bytes_{0}, saves_{0}, save_ns_{0};
+    double cache_load_ms_ = 0;
+    bool cache_rejected_ = false;
+    uint64_t dynamic_recorded_ = 0, dynamic_skipped_ = 0;
+};
+
+// The attached renderer's store, for pipeline_stats() and wait_pipelines() (main thread).
+void attach_store(PipelineStore* store);
+
+// The options the next attach takes (set_pipeline_options, then the environment).
+PipelineOptions effective_pipeline_options();
+// The shader pack use_shader_pack was given.
+const nx::gpu::ShaderPack* shader_pack();
+
+}  // namespace nx::render::detail

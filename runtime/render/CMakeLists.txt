@@ -4,7 +4,8 @@ if(NOT TARGET qilin_host OR NOT TARGET toad_gpu)
     return()
 endif()
 
-add_library(toad_render STATIC src/renderer.cpp src/draw.cpp src/pipeline.cpp src/texture_data.cpp)
+add_library(toad_render STATIC src/renderer.cpp src/draw.cpp src/pipeline.cpp src/texture_data.cpp src/pipeline_cache.cpp
+            src/pipeline_async.cpp src/dynamic_state.cpp)
 target_include_directories(toad_render PUBLIC include PRIVATE src)
 target_link_libraries(toad_render PUBLIC qilin_host toad_gpu PRIVATE qilin_warnings)
 
@@ -16,3 +17,18 @@ target_include_directories(toad_render_test PRIVATE src tests)
 target_link_libraries(toad_render_test PRIVATE toad_render qilin_host SDL3::SDL3-static qilin_warnings)
 add_test(NAME toad_render_test COMMAND toad_render_test)
 set_tests_properties(toad_render_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# The pipelines (src/pipeline_store.hpp): the cache file and the record round trip and survive damage, the worker
+# queue under many threads, whole and linked pipelines drawing the same pixels, the dynamic state delta, and the
+# renderer drawing a scene of 64 states the same without the cache, with it, built ahead and skipping draws while
+# they build. Skips (exit 77) without a Vulkan 1.3 device.
+add_executable(toad_pipeline_test tests/pipeline_test.cpp)
+target_include_directories(toad_pipeline_test PRIVATE src tests)
+target_link_libraries(toad_pipeline_test PRIVATE toad_render qilin_host SDL3::SDL3-static qilin_warnings)
+add_test(NAME toad_pipeline_test COMMAND toad_pipeline_test)
+set_tests_properties(toad_pipeline_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# The pipelines against the game's shader pack (a path given at run time; not a test).
+add_executable(toad_pipeline_bench tests/pipeline_bench.cpp)
+target_include_directories(toad_pipeline_bench PRIVATE src tests)
+target_link_libraries(toad_pipeline_bench PRIVATE toad_render qilin_host qilin_warnings)
