@@ -327,6 +327,10 @@ if(TOAD_CORE)
     target_link_libraries(toad_core PUBLIC qilin_paths PRIVATE qilin_warnings)
     find_package(Threads REQUIRED)
     target_link_libraries(toad_core PUBLIC Threads::Threads)
+    # The guest's 128-bit exclusive pairs (nx/cpu.h) are 16-byte atomics: cmpxchg16b on x86-64, inline.
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT APPLE)
+        target_compile_options(toad_core PUBLIC -mcx16)
+    endif()
 
     # The LZ4 and NSO reader on data made here.
     add_executable(toad_nso_test runtime/tests/nso_test.cpp)
@@ -372,6 +376,7 @@ if(TOAD_CORE)
             file(GLOB src CONFIGURE_DEPENDS "${TOAD_GENERATED}/${mod}/*.cpp")
             add_library(toad_${mod} STATIC ${src})
             target_include_directories(toad_${mod} PRIVATE runtime/include "${TOAD_GENERATED}/${mod}")
+            target_link_libraries(toad_${mod} PRIVATE toad_core)  # (its compile options: -mcx16)
             # Generated code: optimized even in Debug builds (unoptimized it is too slow to play), no warnings, and
             # no contraction: the guest's fused operations are std::fma, its others must round as they do.
             target_compile_options(toad_${mod} PRIVATE -O2 -w -fno-strict-aliasing -ffp-contract=off)
