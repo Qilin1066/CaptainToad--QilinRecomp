@@ -243,7 +243,9 @@ static void dump_registers(const CPU& c) {
 namespace {
 
 // TOAD_CALL_TRACE=<part>,<part>...: each indirect call (virtual calls, callbacks) into a function whose symbol has
-// one of the parts in its name is logged with the frame, x0 to x2 and s0 to s2: "call @<frame> <symbol> ...", from
+// one of the parts in its name is logged with the frame, x0 to x2 and s0 to s2: "call @<frame> <symbol> ...", and its
+// return with x0, s0 and, when x0 points to readable memory, the three floats there (a getTrans gives the position):
+// "ret @<frame> <symbol> ...". From
 // frame TOAD_CALL_TRACE_FROM (default 0), at most TOAD_CALL_TRACE_MAX lines (default 4000). A debugging aid for
 // what the game's objects do frame by frame (which state a nerve or an action is in, say).
 struct CallTrace {
@@ -276,11 +278,12 @@ const bool g_call_trace = [] {
     return t.on;
 }();
 
-void trace_call(const CPU& c, uint64_t target, const LoadedModule& m) {
+// The symbol of a call that is traced (and logged here), or null.
+const std::string* trace_call(const CPU& c, uint64_t target, const LoadedModule& m) {
     CallTrace& t = call_trace();
     const uint64_t frame = g_frame.load(std::memory_order_relaxed);
-    if (frame < t.from || t.left.load(std::memory_order_relaxed) <= 0) return;
-    std::string name;
+    if (frame < t.from || t.left.load(std::memory_order_relaxed) <= 0) return nullptr;
+    const std::string* name = nullptr;
     {
         std::lock_guard lk(t.lock);
         auto it = t.names.find(target);
@@ -297,20 +300,46 @@ void trace_call(const CPU& c, uint64_t target, const LoadedModule& m) {
             for (const std::string& p : t.parts) match = match || sym.find(p) != std::string::npos;
             it = t.names.emplace(target, match ? sym : std::string()).first;
         }
-        name = it->second;
+        name = &it->second;  // the map's nodes stay put
     }
-    if (name.empty() || t.left.fetch_sub(1, std::memory_order_relaxed) <= 0) return;
-    log("call @%llu %s x0 %llx x1 %llx x2 %llx s0 %g s1 %g s2 %g", static_cast<unsigned long long>(frame), name.c_str(),
+    if (name->empty() || t.left.fetch_sub(1, std::memory_order_relaxed) <= 0) return nullptr;
+    log("call @%llu %s x0 %llx x1 %llx x2 %llx s0 %g s1 %g s2 %g", static_cast<unsigned long long>(frame), name->c_str(),
         static_cast<unsigned long long>(c.x[0]), static_cast<unsigned long long>(c.x[1]),
         static_cast<unsigned long long>(c.x[2]), double(c.v[0].f32[0]), double(c.v[1].f32[0]),
         double(c.v[2].f32[0]));
+    return name;
 }
+
+void trace_return(const CPU& c, const std::string& name) {
+    const uint64_t x0 = c.x[0];
+    float at[3] = {};
+    const bool readable = (x0 & 3) == 0 && x0 >= 0x1000 && vm_query(x0).perm && vm_query(x0 + 11).perm;
+    if (readable)
+        for (int k = 0; k < 3; k++) at[k] = ld<float>(x0 + 4 * uint64_t(k));
+    log("ret @%llu %s x0 %llx s0 %g%s %g %g %g", static_cast<unsigned long long>(g_frame.load(std::memory_order_relaxed)),
+        name.c_str(), static_cast<unsigned long long>(x0), double(c.v[0].f32[0]), readable ? " at" : " -",
+        double(at[0]), double(at[1]), double(at[2]));
+}
+
+void dispatch(CPU& c, uint64_t t);
 
 }  // namespace
 
 void call(CPU& c, uint64_t t) {
-    if (g_call_trace) [[unlikely]]
-        if (const LoadedModule* m = module_at(t); m && m->info) trace_call(c, t, *m);
+    if (g_call_trace) [[unlikely]] {
+        const LoadedModule* m = module_at(t);
+        if (const std::string* name = m && m->info ? trace_call(c, t, *m) : nullptr) {
+            dispatch(c, t);
+            trace_return(c, *name);
+            return;
+        }
+    }
+    dispatch(c, t);
+}
+
+namespace {
+
+void dispatch(CPU& c, uint64_t t) {
     for (size_t k = 0; k < g_fast_count; k++) {
         const FastModule& m = g_fast[k];
         const uint64_t off = t - m.base;
@@ -340,6 +369,8 @@ void call(CPU& c, uint64_t t) {
     backtrace(c);
     fatal("call to %llx (%s), lr %s", (unsigned long long)t, describe(t).c_str(), describe(c.x[30]).c_str());
 }
+
+}  // namespace
 
 void trace_sp(CPU& c, uint64_t pc) {
     log("sp %llx at %s", (unsigned long long)c.x[31], describe(pc).c_str());
