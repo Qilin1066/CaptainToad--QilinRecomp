@@ -13,6 +13,10 @@
 #include <unordered_map>
 #include <vector>
 
+#if TOAD_REPLAY
+#include <nx/replay/replay.hpp>
+#endif
+
 #include "kernel_state.h"
 #include "platform.hpp"
 
@@ -99,6 +103,9 @@ uint64_t heap_size() { return g_heap_size.load(std::memory_order_relaxed); }
 CPU& current_cpu() { return t_self->ctx; }
 
 uint64_t system_tick() {  // 19.2 MHz
+#if TOAD_REPLAY
+    if (replay::active()) return replay::system_tick();  // a replay's fixed clock
+#endif
     static const uint64_t start = plat::monotonic_ns();
     const uint64_t ns = plat::monotonic_ns() - start;
     return ns / 1000 * 192 / 10 + (ns % 1000) * 192 / 10000;

@@ -12,6 +12,10 @@
 
 #include <nx/runtime.h>
 
+#if TOAD_REPLAY
+#include <nx/replay/replay.hpp>
+#endif
+
 #include "kernel.h"
 #include "process.hpp"
 
@@ -155,6 +159,9 @@ int64_t from_utc(const Calendar& cal) {
 }
 
 int64_t now_seconds() {
+#if TOAD_REPLAY
+    if (replay::active()) return replay::posix_seconds();
+#endif
     using namespace std::chrono;
     return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
 }
@@ -174,7 +181,12 @@ NX_HLE("_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE", 
 // ToCalendarTime(CalendarTime*, CalendarAdditionalInfo*, const PosixTime&): in the player's time zone.
 void to_calendar_time(CPU& c) {
     const int64_t t = ld<int64_t>(c.x[2]);
-    const std::tm tm = broken_down(t, true);
+#if TOAD_REPLAY
+    const bool local = !replay::active();  // a replay's calendar is the same everywhere: UTC
+#else
+    const bool local = true;
+#endif
+    const std::tm tm = broken_down(t, local);
     st<Calendar>(c.x[0], calendar(tm));
     if (c.x[1]) {
         const uint64_t info = c.x[1];

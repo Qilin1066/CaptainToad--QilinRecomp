@@ -306,7 +306,7 @@ target_link_libraries(qilin_wii_ir_test PRIVATE qilin_warnings)
 add_test(NAME qilin_wii_ir_test COMMAND qilin_wii_ir_test)
 
 # ---- The runtime's libraries (docs/runtime-interfaces.md): graphics translation, audio, input, engine hooks, fonts ----
-foreach(lib gpu render audio hid game font)
+foreach(lib gpu render audio hid game font replay)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/${lib}/CMakeLists.txt)
         add_subdirectory(runtime/${lib})
     endif()
@@ -326,6 +326,10 @@ if(TOAD_CORE)
         runtime/src/nvn/nvn_texture_layout.cpp runtime/src/nvn/nvn_objects.cpp runtime/src/nvn/nvn_queue.cpp
         runtime/src/nvn/nvn_program.cpp)
     target_include_directories(toad_core PUBLIC runtime/include runtime/render/include PRIVATE runtime/src)
+    if(TARGET toad_replay)  # replays (runtime/replay): the core's clocks and presents defer to them
+        target_compile_definitions(toad_core PRIVATE TOAD_REPLAY=1)
+        target_include_directories(toad_core PRIVATE $<TARGET_PROPERTY:toad_replay,INTERFACE_INCLUDE_DIRECTORIES>)
+    endif()
     if(NOT TARGET toad_render)  # no renderer in this build: the NVN layer's calls go nowhere
         target_sources(toad_core PRIVATE runtime/src/nvn/render_null.cpp)
     endif()
@@ -348,7 +352,7 @@ if(TOAD_CORE)
     target_include_directories(toad_program PRIVATE runtime/src)
     target_link_libraries(toad_program PUBLIC toad_core PRIVATE qilin_warnings)
     set(TOAD_RUNTIME_LIBRARIES toad_program toad_core)
-    foreach(lib toad_gpu toad_render toad_audio toad_hid toad_game toad_font)
+    foreach(lib toad_gpu toad_render toad_audio toad_hid toad_game toad_font toad_replay)
         if(TARGET ${lib})
             string(TOUPPER ${lib} lib_upper)
             target_compile_definitions(toad_program PRIVATE ${lib_upper}=1)

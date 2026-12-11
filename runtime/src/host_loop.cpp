@@ -16,6 +16,9 @@
 #if TOAD_HID
 #include <nx/hid/hid.hpp>
 #endif
+#if TOAD_REPLAY
+#include <nx/replay/replay.hpp>
+#endif
 
 namespace nx {
 
@@ -97,22 +100,49 @@ private:
 }  // namespace
 
 void host_loop(const HostOptions& options) {
+#if TOAD_REPLAY
+    replay::set_log([](const char* line) { log("%s", line); });
+    if (!replay::start_from_env()) std::_Exit(2);
+    const bool replaying = replay::active();
+#else
+    const bool replaying = false;
+#endif
     qilin::host::Display::Options o;
     o.headless = options.headless;
+#if TOAD_REPLAY
+    o.headless = o.headless || replay::headless();
+#endif
     if (options.width && options.height) o.width = options.width, o.height = options.height;
     qilin::host::Display display(o);
     render::attach(display);
 #if TOAD_HID
     static DisplayPads pads;
-    hid::set_pad_source(&pads);
+    hid::PadSource* source = &pads;
+#if TOAD_REPLAY
+    if (replaying) {  // the script's controllers, and nothing of the host's mapped on top
+        source = replay::pad_source();
+        hid::Config config = hid::config();
+        config.stick_pointer = false, config.mouse_gyro = false;
+        hid::set_config(config);
+    }
+#endif
+    hid::set_pad_source(source);
+#endif
+#if TOAD_REPLAY
+    replay::attach_display();
 #endif
     if (options.start) options.start();
     while (display.poll()) {
 #if TOAD_HID
-        pads.sample(display);
+        if (!replaying) pads.sample(display);
 #endif
         render::pump();
+#if TOAD_REPLAY
+        replay::shown(render::presented(), [&] { return display.read_back(); }, o.width, o.height);
+        if (replay::finished()) std::_Exit(0);
+#endif
     }
+    (void)replaying;
     log("host: the window was closed");
     std::_Exit(0);  // the game's threads are still running: no destructors
 }

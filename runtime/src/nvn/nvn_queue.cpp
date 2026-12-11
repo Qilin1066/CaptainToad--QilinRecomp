@@ -8,6 +8,10 @@
 
 #include <nx/render/render.hpp>
 
+#if TOAD_REPLAY
+#include <nx/replay/replay.hpp>
+#endif
+
 #include "objects.hpp"
 
 namespace nx::nvn {
@@ -327,6 +331,9 @@ std::atomic<uint64_t> g_presents{0};
 void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
     if (const auto* w = get<Window>(c.x[1]); w && int(c.x[2]) >= 0 && size_t(c.x[2]) < w->textures.size())
         render::present(w->textures[size_t(c.x[2])]);
+#if TOAD_REPLAY
+    replay::on_present();  // a capture waits here until the main thread has the picture
+#endif
     const uint64_t n = ++g_presents;
     if ((n & (n - 1)) == 0) log("nvn: present #%llu", static_cast<unsigned long long>(n));
 }
