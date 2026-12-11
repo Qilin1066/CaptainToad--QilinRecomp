@@ -306,6 +306,11 @@ private:
                           uint32_t first_instance, const uint8_t* indices, uint32_t index_type, int32_t base_vertex);
     void dispatch(uint32_t x, uint32_t y, uint32_t z);
     void masked_clear(uint32_t index, const float rgba[4], uint32_t mask);
+    void clear_texture(const ClearTexture& c);
+    VkImageView level_view(GpuImage& img, uint32_t level, uint32_t layer);  // a 2D view of one level and layer
+    // The clear triangle over `rect` of one attachment view, only `mask`'s channels written.
+    void draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBits samples, Numeric numeric,
+                    VkExtent2D extent, VkRect2D rect, const float rgba[4], uint32_t mask);
     void memory_barrier();
     Slice upload_memory(VkDeviceSize size, VkDeviceSize align);
     Slice copy_guest(const uint8_t* memory, uint64_t size);

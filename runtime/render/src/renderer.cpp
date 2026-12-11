@@ -508,6 +508,7 @@ void Replayer::replay(const Command& c) {
                    [&](const SetViewport& v) { viewport_ = v, viewport_set_ = true; },
                    [&](const SetScissor& s) { scissor_ = s.rect; },
                    [&](const CopyTexture& cp) { copy(cp); },
+                   [&](const ClearTexture& ct) { clear_texture(ct); },
                    [&](const auto&) { state(c); },  // draw state, bindings, draws (draw.cpp)
                },
                c);

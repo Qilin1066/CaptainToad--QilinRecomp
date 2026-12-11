@@ -854,32 +854,97 @@ void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) 
     const VkRect2D rect = target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
     if (!rect.extent.width || !rect.extent.height) return;
     const Numeric numeric = img.format == t->format.vk ? t->format.numeric : Numeric::float_;
-    const std::array<uint32_t, 4> key{uint32_t(img.format), mask, uint32_t(img.samples), uint32_t(numeric)};
+    barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
+    t->drawn = true;
+    draw_clear(img.view, img.format, img.samples, numeric, {img.width, img.height}, rect, rgba, mask);
+}
+
+void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBits samples, Numeric numeric,
+                          VkExtent2D extent, VkRect2D rect, const float rgba[4], uint32_t mask) {
+    const std::array<uint32_t, 4> key{uint32_t(format), mask, uint32_t(samples), uint32_t(numeric)};
     VkPipeline& pipeline = clear_pipelines_[key];
     if (!pipeline)
-        pipeline = clear_pipeline_for(gpu_, clear_layout_, clear_vs_, clear_fs_[size_t(numeric)], img.format, mask,
-                                      img.samples, cache_);
+        pipeline = clear_pipeline_for(gpu_, clear_layout_, clear_vs_, clear_fs_[size_t(numeric)], format, mask,
+                                      samples, cache_);
     if (!pipeline) return;
-    barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
     auto ca = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
-    ca.imageView = img.view;
+    ca.imageView = view;
     ca.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
     ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     auto ri = vk<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
-    ri.renderArea = pass_area_;
+    ri.renderArea = {{0, 0}, extent};
     ri.layerCount = 1;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &ca;
     const VkCommandBuffer cmd = cur_->cmd;
     vkCmdBeginRendering(cmd, &ri);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    const VkViewport vp{0, 0, float(img.width), float(img.height), 0, 1};
+    const VkViewport vp{0, 0, float(extent.width), float(extent.height), 0, 1};
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &rect);
     vkCmdPushConstants(cmd, clear_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, rgba);
     vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRendering(cmd);
+}
+
+VkImageView Replayer::level_view(GpuImage& img, uint32_t level, uint32_t layer) {
+    const uint64_t key = (uint64_t{1} << 63) | uint64_t(level) << 32 | layer;  // (apart from sample_view's hashes)
+    if (auto it = img.views.find(key); it != img.views.end()) return it->second;
+    auto ci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+    ci.image = img.image;
+    ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ci.format = img.format;
+    ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, layer, 1};
+    VkImageView v = VK_NULL_HANDLE;
+    if (vkCreateImageView(gpu_.device, &ci, nullptr, &v) != VK_SUCCESS) v = VK_NULL_HANDLE;
+    img.views[key] = v;
+    return v;
+}
+
+// A region of a texture level cleared: the whole of each layer's level by a transfer clear, a part (or some
+// channels) by the clear triangle on a view of that level and layer.
+void Replayer::clear_texture(const ClearTexture& c) {
+    static int odd = 0;
+    if (!(c.mask & 0xF) || !c.layers) return;
+    end_pass();
+    Texture* t = use(c.texture);
+    if (!t || !(t->gpu.aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return;
+    GpuImage& img = t->gpu;
+    if (c.level >= img.levels || c.layer >= img.layers) return;
+    const uint32_t lw = std::max(img.width >> c.level, 1u), lh = std::max(img.height >> c.level, 1u);
+    const int64_t x0 = std::max<int64_t>(c.rect.x, 0), y0 = std::max<int64_t>(c.rect.y, 0);
+    const int64_t x1 = std::min<int64_t>(int64_t(c.rect.x) + c.rect.w, lw);
+    const int64_t y1 = std::min<int64_t>(int64_t(c.rect.y) + c.rect.h, lh);
+    if (x1 <= x0 || y1 <= y0) return;
+    const uint32_t layers = std::min(c.layers, img.layers - c.layer);
+    const bool whole = x0 == 0 && y0 == 0 && x1 == lw && y1 == lh && (c.mask & 0xF) == 0xF;
+    ++stats_[kClears];
+    t->drawn = true;
+    if (whole) {
+        VkClearColorValue v;
+        std::memcpy(v.uint32, c.value, sizeof c.value);  // (the image's numeric type reads the words)
+        barrier(img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, c.level, 1, c.layer, layers};
+        vkCmdClearColorImage(cur_->cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &range);
+        return;
+    }
+    if (!(img.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || img.type != VK_IMAGE_TYPE_2D) {
+        note(odd, 5, "a partial texture clear of NVN format 0x%x: not drawable here", t->desc.nvn_format);
+        return;
+    }
+    float rgba[4];
+    for (int k = 0; k < 4; ++k) {
+        if (c.kind == 1) rgba[k] = float(int32_t(c.value[k]));
+        else if (c.kind == 2) rgba[k] = float(c.value[k]);
+        else std::memcpy(&rgba[k], &c.value[k], 4);
+    }
+    const Numeric numeric = img.format == t->format.vk ? t->format.numeric : Numeric::float_;
+    const VkRect2D rect{{int32_t(x0), int32_t(y0)}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
+    barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
+    for (uint32_t l = 0; l < layers; ++l)
+        if (const VkImageView view = level_view(img, c.level, c.layer + l))
+            draw_clear(view, img.format, img.samples, numeric, {lw, lh}, rect, rgba, c.mask & 0xF);
 }
 
 }  // namespace nx::render::detail
