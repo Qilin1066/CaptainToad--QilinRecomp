@@ -1,6 +1,8 @@
 // The renderer on a headless display: synthetic command lists replayed, the window texture presented and read back
 // from the display, pixel by pixel. Exit 77 (skipped) where there's no Vulkan 1.3 device.
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -22,7 +24,8 @@ using namespace nx::render;
 constexpr uint32_t kW = 64, kH = 32;
 constexpr uint32_t kRgba8 = 0x25, kDepth32f = 0x34;
 constexpr TextureId kWindow = 0x1000, kTarget = 0x2000, kTiled = 0x3000, kPitch = 0x4000, kDepth = 0x5000;
-constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000, kBacked = 0x9000;
+constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000, kBacked = 0x9000,
+                    kCleared = 0xA000;
 constexpr uint32_t kRgba32f = 0x2e;  // vertex attributes
 constexpr ProgramId kFlat = 1, kTextured = 2, kFill = 3, kInst = 4, kFillBuffer = 5, kBuffer = 6, kSwap = 7,
                     kCopies = 8;
@@ -688,6 +691,42 @@ int main() {
                "drawn texture: a flush over its memory leaves what was drawn");
     }
     destroy_texture(kBacked);
+
+    // 16. ClearTexture: a whole level blue (a transfer clear), a region red, and a corner's green channel only
+    //     (both drawn), then copied into the window's corner.
+    create_texture(kCleared, target_desc(kRgba8, 16, 16, false));
+    auto words = [](float r, float g, float b, float a) {
+        return std::array<uint32_t, 4>{std::bit_cast<uint32_t>(r), std::bit_cast<uint32_t>(g),
+                                       std::bit_cast<uint32_t>(b), std::bit_cast<uint32_t>(a)};
+    };
+    auto clear_texture = [&](Rect rect, std::array<uint32_t, 4> value, uint32_t mask) {
+        ClearTexture c;
+        c.texture = kCleared;
+        c.rect = rect;
+        std::memcpy(c.value, value.data(), sizeof c.value);
+        c.mask = mask;
+        return c;
+    };
+    run({
+        clear_texture({0, 0, 16, 16}, words(0, 0, 1, 1), 0xF),
+        clear_texture({4, 4, 8, 8}, words(1, 0, 0, 1), 0xF),
+        clear_texture({-2, -2, 6, 6}, words(1, 1, 1, 1), 0x2),
+        SetRenderTargets{{kWindow}, 0},
+        ClearColor{0, {0, 0, 0, 1}, 0xF},
+        CopyTexture{kCleared, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}},
+    });
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 12, 12, 0, 0, 255) && is(img, 4, 0, 0, 0, 255) && is(img, 15, 15, 0, 0, 255),
+               "clear texture: the whole level blue");
+        expect(is(img, 4, 4, 255, 0, 0) && is(img, 11, 11, 255, 0, 0), "clear texture: the region red");
+        expect(is(img, 0, 0, 0, 255, 255) && is(img, 3, 3, 0, 255, 255), "clear texture: green only, clipped");
+        expect(is(img, 16, 0, 0, 0, 0), "clear texture: nothing outside");
+    }
+    destroy_texture(kCleared);
 
     for (ProgramId p : {kFlat, kInst, kFillBuffer, kBuffer, kSwap, kCopies}) destroy_program(p);
     destroy_texture(kTexels);

@@ -292,6 +292,18 @@ struct DispatchIndirect {
 struct Barrier {
     uint32_t flags = 0;
 };
+// nvnCommandBufferClearTexture / ClearTexturei / ClearTextureui (cmd, const NVNtexture*, const NVNtextureView*,
+// const NVNcopyRegion*, color, mask): a region of one level of a colour texture, outside any pass. The rect is in
+// the level's texels, y down (no window origin), clipped to the level.
+struct ClearTexture {
+    TextureId texture = 0;
+    uint32_t level = 0;              // the view's base level (0 without a view)
+    uint32_t layer = 0, layers = 1;  // the region's z and depth (array layers)
+    Rect rect{0, 0, 0, 0};           // the region's x, y, width, height
+    uint32_t kind = 0;               // 0 float (ClearTexture), 1 int (ClearTexturei), 2 uint (ClearTextureui)
+    uint32_t value[4]{};             // the colour's words as given (float bits for kind 0)
+    uint32_t mask = 0xF;             // NVNclearColorMask: r 1, g 2, b 4, a 8
+};
 
 using Command = std::variant<SetRenderTargets, ClearColor, ClearDepthStencil, SetViewport, SetScissor, CopyTexture,
                              BindProgram, BindUniformBuffer, BindStorageBuffer, UpdateUniformBuffer, SetTexturePool,
@@ -299,7 +311,7 @@ using Command = std::variant<SetRenderTargets, ClearColor, ClearDepthStencil, Se
                              SetVertexStreams, SetBlend, SetColorState, SetChannelMasks, SetDepthStencil, SetPolygon,
                              SetMultisample, SetBlendColor, SetDepthBias, SetStencilValues, SetLineWidth, SetPointSize,
                              SetDepthRange, SetPrimitiveRestart, Draw, DrawIndexed, DrawIndirect, DrawIndexedIndirect,
-                             Dispatch, DispatchIndirect, Barrier>;
+                             Dispatch, DispatchIndirect, Barrier, ClearTexture>;
 
 struct CommandList {
     std::vector<Command> commands;
