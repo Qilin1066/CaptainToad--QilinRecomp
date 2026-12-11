@@ -373,6 +373,9 @@ private:
     bool trace_on_ = false;  // TOAD_RENDER_TRACE
     uint64_t traced_ = 0, traced_present_ = 0, presents_seen_ = 0;
     std::vector<TextureId> watch_;  // TOAD_RENDER_WATCH
+    std::vector<TextureId> mark_, marked_;  // TOAD_RENDER_MARK; those marked since the last present
+    bool no_cull_ = false;                  // TOAD_RENDER_NO_CULL=1: every draw unculled (an experiment)
+    void mark_targets();
     uint64_t watch_present_ = 0, watch_lines_ = 0;
     std::set<ProgramId> dumped_programs_;  // TOAD_RENDER_TRACE_DIR: SPIR-V saved once a program
     bool watched_targets() const;

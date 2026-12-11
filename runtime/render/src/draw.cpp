@@ -551,6 +551,25 @@ Slice Replayer::support_buffer(float w, float h) {
 // TOAD_RENDER_TRACE=1: the state of draws into a window texture (the composite the player sees), and what became
 // of them, for the first few and those at power-of-two presents. TOAD_RENDER_WATCH=<id>,<id> (hex): the same for
 // draws into those textures (up to 64 a present, at the first presents and power-of-two ones).
+// TOAD_RENDER_MARK=<id>,...: those textures cleared to magenta before the first draw into them after each present,
+// to tell a draw that writes nothing (magenta stays) from one that writes zeros.
+void Replayer::mark_targets() {
+    for (TextureId id : targets_.colors) {
+        if (!id || std::find(mark_.begin(), mark_.end(), id) == mark_.end()) continue;
+        if (std::find(marked_.begin(), marked_.end(), id) != marked_.end()) continue;
+        marked_.push_back(id);
+        const auto t = textures().find(id);
+        if (t == textures().end()) continue;
+        ClearTexture c;
+        c.texture = id;
+        c.rect = {0, 0, t->second.desc.width, t->second.desc.height};
+        const float magenta[4] = {1, 0, 1, 1};
+        std::memcpy(c.value, magenta, sizeof c.value);
+        clear_texture(c);
+        std::fprintf(stderr, "render mark: %llx cleared to magenta before a draw\n", static_cast<unsigned long long>(id));
+    }
+}
+
 bool Replayer::watched_targets() const {
     if (watch_.empty()) return false;
     for (TextureId id : targets_.colors)
@@ -595,6 +614,7 @@ void Replayer::trace_event(const char* what, TextureId target) {
 }
 void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance,
                     const uint8_t* indices, uint32_t index_type, int32_t base_vertex) {
+    if (!mark_.empty()) mark_targets();
     const char* outcome =
         draw_body(nvn_topology, count, instances, first, first_instance, indices, index_type, base_vertex);
     if (!trace_on_ || targets_.colors.empty() || !targets_.colors[0]) return;
@@ -653,16 +673,34 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
                         pool != texture_pools_.end() && ti < pool->second.size())
                         id = pool->second[ti].texture;
                     const auto tex = id ? textures().find(id) : textures().end();
-                    std::snprintf(buf, sizeof buf, " [texture c%u word %u type %x: handle %llx -> %llx %s]",
+                    const uint32_t sampler_index = uint32_t(h >> 20 & 0xFFF);
+                    const auto spool = sampler_pools_.find(draw_.sampler_pool);
+                    const bool sampler_found = spool != sampler_pools_.end() && sampler_index < spool->second.size();
+                    std::snprintf(buf, sizeof buf,
+                                  " [texture c%u word %u type %x: handle %llx -> %llx %s, vk %d layout %d; sampler %x %s",
                                   tb.handle_bank, tb.handle_word, tb.sampler_type, static_cast<unsigned long long>(h),
                                   static_cast<unsigned long long>(id),
                                   tex == textures().end() ? "unknown"
                                   : tex->second.drawn     ? "drawn"
                                   : tex->second.gpu       ? "made"
-                                                          : "not made");
+                                                          : "not made",
+                                  tex == textures().end() ? -1 : int(tex->second.gpu.format),
+                                  tex == textures().end() ? -1 : int(tex->second.gpu.layout), sampler_index,
+                                  sampler_found ? "found" : "missing (the dummy)");
                     line += buf;
+                    if (sampler_found) {
+                        const SamplerDesc& sd = spool->second[sampler_index];
+                        std::snprintf(buf, sizeof buf,
+                                      " (filters %u/%u wrap %u %u %u compare %u/%u reduction %u lod %g..%g bias %g aniso %g)",
+                                      sd.min_filter, sd.mag_filter, sd.wrap_s, sd.wrap_t, sd.wrap_r, sd.compare_mode,
+                                      sd.compare_func, sd.reduction, double(sd.min_lod), double(sd.max_lod),
+                                      double(sd.lod_bias), double(sd.max_anisotropy));
+                        line += buf;
+                    }
+                    line += "]";
                 }
-                if (const char* dir = std::getenv("TOAD_RENDER_TRACE_DIR"); dir && *dir && dumped_programs_.insert(draw_.program).second) {
+                if (const char* dir = std::getenv("TOAD_RENDER_TRACE_DIR");
+                    dir && *dir && dumped_programs_.insert(draw_.program ^ (uint64_t(in.stage) << 60)).second) {
                     char path[512];
                     std::snprintf(path, sizeof path, "%s/%llx_stage%u.spv", dir,
                                   static_cast<unsigned long long>(draw_.program), uint32_t(in.stage));
@@ -676,6 +714,13 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
             }
         line += ")";
     }
+    std::snprintf(buf, sizeof buf,
+                  "; cull %u front %u mode %u offsets %x; depth test %d write %d func %u stencil %d; samples %u a2c %d%s",
+                  draw_.polygon.cull, draw_.polygon.front_face, draw_.polygon.mode, draw_.polygon.offset_enables,
+                  int(draw_.depth_stencil.depth_test), int(draw_.depth_stencil.depth_write),
+                  draw_.depth_stencil.depth_func, int(draw_.depth_stencil.stencil_test), draw_.multisample.samples,
+                  int(draw_.multisample.alpha_to_coverage), no_cull_ ? " (TOAD_RENDER_NO_CULL)" : "");
+    line += buf;
     std::snprintf(buf, sizeof buf, "; masks %x blend %x targets", draw_.masks.masks, draw_.color.blend_enable);
     line += buf;
     for (uint32_t k = 0; k < 9; ++k)
@@ -762,7 +807,12 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     if (v.w <= 0 || v.h <= 0) return (++stats_[kEmptyViewport], "EmptyViewport");
     VkViewport vp{v.x, v.y, v.w, v.h, std::clamp(draw_.depth_range.near_z, 0.0f, 1.0f),
                   std::clamp(draw_.depth_range.far_z, 0.0f, 1.0f)};
+    // NVN's clip space has +y up in both window origins: y = +1 is the top of the picture, which is row 0 of the
+    // texture (the display shows row 0 at the top). Vulkan's +y is down, so the viewport is flipped in both; a lower-
+    // left origin also measures the viewport's y from the bottom. (The flip keeps the facing as NVN's: front_face maps
+    // directly.)
     if (inbox().window_origin.load(std::memory_order_relaxed) == 0) vp.y = th - v.y, vp.height = -v.h;
+    else vp.y = v.y + v.h, vp.height = -v.h;
     const VkRect2D scissor = target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
     if (!scissor.extent.width || !scissor.extent.height) return (++stats_[kEmptyScissor], "EmptyScissor");
 
@@ -846,7 +896,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     dv.compare_mask[0] = sf.value_mask, dv.compare_mask[1] = sb.value_mask;
     dv.write_mask[0] = sf.write_mask, dv.write_mask[1] = sb.write_mask;
     dv.reference[0] = sf.ref, dv.reference[1] = sb.ref;
-    dv.cull = cull_mode(draw_.polygon.cull);
+    dv.cull = no_cull_ ? VK_CULL_MODE_NONE : cull_mode(draw_.polygon.cull);
     dv.front_face = draw_.polygon.front_face == 1 ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     dv.topology = vt;
     dv.depth_test = depth && ds.depth_test;
