@@ -78,7 +78,12 @@ void dump_window_draw(std::span<const std::shared_ptr<const render::CommandList>
             else if (auto* h = std::get_if<render::SetMultisample>(&cmd)) ms = *h;
             else if (auto* i = std::get_if<render::SetRenderTargets>(&cmd)) rt = *i, textures = 0;
             else if (auto* j = std::get_if<render::BindProgram>(&cmd)) program = j->program;
-            else if (std::holds_alternative<render::BindTexture>(cmd)) textures++;
+            else if (auto* bt = std::get_if<render::BindTexture>(&cmd)) {
+                textures++;
+                if (std::any_of(rt.colors.begin(), rt.colors.end(), is_window_texture))
+                    log("nvn window draw: BindTexture stage %u index %u handle %llx", unsigned(bt->stage), bt->index,
+                        static_cast<unsigned long long>(bt->handle));
+            }
             if (auto* u = std::get_if<render::BindUniformBuffer>(&cmd); u && u->memory && u->size >= 64 &&
                                                                        std::any_of(rt.colors.begin(), rt.colors.end(), is_window_texture)) {
                 const float* f = reinterpret_cast<const float*>(u->memory);

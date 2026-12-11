@@ -4,6 +4,7 @@
 #include "host_loop.hpp"
 
 #include <array>
+#include <cmath>
 #include <functional>
 #include <cstdlib>
 #include <mutex>
@@ -181,6 +182,11 @@ void host_loop(const HostOptions& options) {
         display.set_picture(settings::picture_of(s));
         if (display.fullscreen() != s.fullscreen) display.set_fullscreen(s.fullscreen);
 #endif
+        // The display's refresh for the frame caps' grid, and how far ahead the game may run of it.
+        const float hz = display.refresh_rate();
+        pacing::set_display(pacing::Rate{uint32_t(std::lround(double(hz) * 1000.0)), 1000}, s.vsync, s.variable_refresh);
+        render::set_frames_ahead(pacing::frames_ahead(s.vsync, s.low_latency));
+        render::set_anisotropy(float(s.anisotropic_filtering ? s.anisotropic_filtering : 1));
     };
     settings::set_hooks(std::move(hooks));
     const auto window_size = [&display](unsigned& w, unsigned& h) {

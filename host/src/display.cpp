@@ -1112,6 +1112,12 @@ bool Display::focused() const { return impl_->window && !impl_->background; }
 bool Display::focused() const { return impl_->window && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_INPUT_FOCUS); }
 #endif
 bool Display::in_background() const { return impl_->background; }
+VkExtent2D Display::shown_extent(float aspect, uint32_t lines) const {
+    const Impl& d = *impl_;
+    const VkExtent2D size = d.window ? d.extent : VkExtent2D{d.target.width, d.target.height};
+    return d.place(size, aspect, lines).extent;
+}
+
 float Display::refresh_rate() const {
     if (!impl_->window) return 0.0f;
     const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(impl_->window));

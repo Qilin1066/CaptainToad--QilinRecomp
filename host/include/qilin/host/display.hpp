@@ -68,6 +68,9 @@ public:
     bool in_background() const;
     // The refresh rate (Hz) of the monitor the window is on, as the system reports it; 0 when unknown or headless.
     float refresh_rate() const;
+    // The size a picture of this shape (and height in lines, for integer scaling) is shown at in the window (or the
+    // headless target) as it is now, by the picture's scaling: what a pass before the present scales to.
+    VkExtent2D shown_extent(float aspect, uint32_t lines) const;
     void set_input_thresholds(unsigned stick, unsigned trigger, unsigned pointer);
     void set_rumble_strength(unsigned percent);
     uint32_t pad_buttons(int place) const;
