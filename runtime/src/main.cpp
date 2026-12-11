@@ -318,8 +318,8 @@ int main(int argc, char** argv) {
         std::filesystem::path exefs = qilin::native_path(p.exefs);
         if (!exefs.has_filename()) exefs = exefs.parent_path();
         const std::filesystem::path pack = exefs.parent_path() / "shaders.pack";
-        std::error_code ec;
-        if (!std::filesystem::is_regular_file(pack, ec)) {
+        std::error_code pack_ec;
+        if (!std::filesystem::is_regular_file(pack, pack_ec)) {
             std::fprintf(stderr,
                          "captaintoad: no shader pack at %s: the game runs but draws nothing. Make it with "
                          "tools/gpu/build_shader_cache.py (README, \"Shader pack\").\n",
