@@ -106,10 +106,9 @@ NX_HLE("_ZN2nn2oe18GetPerformanceModeEv", get_performance_mode);
 void get_focus_state(CPU& c) { c.x[0] = 1; }  // in focus
 NX_HLE("_ZN2nn2oe20GetCurrentFocusStateEv", get_focus_state);
 
-// GetDesiredLanguage() -> LanguageCode (8 characters, in x0). TOAD_LANGUAGE picks another (e.g. "ja", "fr").
+// GetDesiredLanguage() -> LanguageCode (8 characters, in x0): the console's language (svc_settings.cpp).
 void get_desired_language(CPU& c) {
-    const char* e = std::getenv("TOAD_LANGUAGE");
-    const std::string lang = e && *e ? e : "en-US";
+    const std::string lang = language();
     uint64_t code = 0;
     std::memcpy(&code, lang.data(), std::min<size_t>(lang.size(), 8));
     c.x[0] = code;

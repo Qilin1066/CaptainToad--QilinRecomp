@@ -12,6 +12,12 @@ namespace nx {
 void set_handheld(bool handheld);
 bool handheld();
 
+// The console's language, a Switch language code ("en-US", "en-GB", "fr", ...), as nn::settings and nn::oe answer it
+// (svc_settings.cpp): set_language's (a locale name, mapped to the closest; "auto" or empty: none), else
+// TOAD_LANGUAGE, else the host's locale. The region follows from it.
+void set_language(const std::string& code);
+std::string language();
+
 struct Process {
     uint64_t program_id = 0x01009BF0072D4000ull;
     uint64_t system_resource_size = 0;  // main.npdm +0x14 (0 for this game)
