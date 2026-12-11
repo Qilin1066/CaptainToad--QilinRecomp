@@ -52,6 +52,7 @@
 #include <nx/render/present.hpp>
 #endif
 
+#include "nvn/nvn.hpp"
 #include "process.hpp"
 
 namespace nx {
@@ -294,6 +295,7 @@ void host_loop(const HostOptions& options) {
         if (!r.message.empty()) log("save: %s", r.message.c_str());
     }
 #endif
+    nvn::preload_shaders();
     if (options.start) options.start();
     while (display.poll()) {
         bool menu_open = false;
@@ -319,12 +321,15 @@ void host_loop(const HostOptions& options) {
         render::pump_wait(1000);  // up to 1 ms for the game's next work, then poll the window again
 #if TOAD_REPLAY
         replay::shown(render::presented(), [&] { return display.read_back(); }, o.width, o.height);
-        if (replay::finished()) std::_Exit(0);
+        if (replay::finished()) break;
 #endif
     }
     (void)replaying;
-    log("host: the window was closed");
-    std::_Exit(0);  // the game's threads are still running: no destructors
+    log("host: the end (the window closed, the menu's quit or the replay's end)");
+    // The renderer let go of the GPU first: it saves the pipeline cache and waits for its work. Then out, with the
+    // game's threads still running: no destructors.
+    render::detach();
+    std::_Exit(0);
 }
 
 }  // namespace nx

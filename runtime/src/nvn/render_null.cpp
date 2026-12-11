@@ -2,6 +2,7 @@
 // dropped, presents counted.
 #include <atomic>
 
+#include <nx/render/pipelines.hpp>
 #include <nx/render/render.hpp>
 
 namespace nx::render {
@@ -29,5 +30,7 @@ void pump() {}
 void set_frames_ahead(uint32_t) {}
 void pump_wait(uint32_t) {}
 void set_anisotropy(float) {}
+void use_shader_pack(const nx::gpu::ShaderPack*) {}
+void set_pipeline_options(const PipelineOptions&) {}
 
 }  // namespace nx::render

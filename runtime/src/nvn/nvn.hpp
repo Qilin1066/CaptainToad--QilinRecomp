@@ -45,6 +45,9 @@ struct TextureLayout {
 };
 TextureLayout texture_layout(CPU& c, uint64_t builder);
 
+// The shader pack opened now (before the game boots), so the renderer can build last run's pipelines early.
+void preload_shaders();
+
 // One line in the NVN trace (<data>/nvn_trace.txt).
 void trace_line(const char* line);
 

@@ -7,6 +7,7 @@
 #include <set>
 #include <string>
 
+#include <nx/render/pipelines.hpp>
 #include <qilin/path.hpp>
 
 #include "../process.hpp"
@@ -30,6 +31,7 @@ const gpu::ShaderPack* shader_pack() {
         if (auto opened = gpu::ShaderPack::open(path)) {
             pack = std::move(*opened);
             log("nvn: shader pack %s: %zu programs", qilin::utf8_path(path).c_str(), pack->size());
+            render::use_shader_pack(&*pack);  // the pipelines recorded last time, built from it ahead of the game
         } else {
             log("nvn: no shader pack at %s (%s): draws draw nothing", qilin::utf8_path(path).c_str(),
                 opened.error().c_str());
@@ -102,5 +104,11 @@ NX_HLE("nvnProgramFinalize", ProgramFinalize);
 NX_HLE("nvnProgramSetShaders", ProgramSetShaders);
 NX_HLE("nvnProgramSetShadersExt", ProgramSetShadersExt);
 NX_HLE("nvnProgramSetDebugLabel", ProgramSetDebugLabel);
+
+void preload_shaders() {
+#if TOAD_GPU
+    shader_pack();
+#endif
+}
 
 }  // namespace nx::nvn
