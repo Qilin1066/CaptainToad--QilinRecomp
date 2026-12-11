@@ -148,17 +148,45 @@ class NeonOps:
         clear = "" if bits * lanes == 128 else " r.u64[1] = 0;"
         return f"{{ nx::V128 r = c.v[{d.n}]; for (int k = 0; k < {lanes}; k++) r.u{bits}[k] = {e};{clear} c.v[{d.n}] = r; }}"
 
+    # ---- --simd: whole-vector helpers of nx/simd.h --------------------------------------------------------
+
+    def simd_lanes(self, o, bits=32):
+        """Lane count of a single-precision (or `bits`) vector operand the helpers take (.4s, .2s), else None."""
+        if not self.opts.simd or not o.vas:
+            return None
+        b, n = VAS[o.vas]
+        return n if b == bits and b * n in (64, 128) else None
+
+    def simd_src(self, i, o):
+        r = self.regop(i, o)
+        return f"nx::vdup32(c.v[{r.n}], {o.vector_index})" if o.vector_index != -1 else f"c.v[{r.n}]"
+
+    def simd_bin(self, i, ops, fn, acc=False):
+        n = self.simd_lanes(ops[0])
+        if n is None or ops[1].vector_index != -1:
+            return None
+        d = self.regop(i, ops[0])
+        args = ([f"c.v[{d.n}]"] if acc else []) + [self.simd_src(i, ops[1]), self.simd_src(i, ops[2])]
+        return f"c.v[{d.n}] = nx::{fn}<{n}>({', '.join(args)});"
+
+    def simd_un(self, i, ops, fn):
+        n = self.simd_lanes(ops[0])
+        if n is None or ops[1].vector_index != -1:
+            return None
+        d = self.regop(i, ops[0])
+        return f"c.v[{d.n}] = nx::{fn}<{n}>({self.simd_src(i, ops[1])});"
+
     def i_fmla(self, f, i, ops):
         if not ops[0].vas:  # scalar by element: fmla s0, s1, v2.s[1]
             d, n = self.regop(i, ops[0]), self.regop(i, ops[1])
             return self.fw(d, f"{self.fma_fn()}({self.fr(n)}, {self.velem(i, ops[2], 'f')}, {self.fr(d)})")
-        return self.v_bin(i, ops, f"{self.fma_fn()}(a, b, o)", fp=True)
+        return self.simd_bin(i, ops, "vfmla", acc=True) or self.v_bin(i, ops, f"{self.fma_fn()}(a, b, o)", fp=True)
 
     def i_fmls(self, f, i, ops):
         if not ops[0].vas:
             d, n = self.regop(i, ops[0]), self.regop(i, ops[1])
             return self.fw(d, f"{self.fma_fn()}(-({self.fr(n)}), {self.velem(i, ops[2], 'f')}, {self.fr(d)})")
-        return self.v_bin(i, ops, f"{self.fma_fn()}(-a, b, o)", fp=True)
+        return self.simd_bin(i, ops, "vfmls", acc=True) or self.v_bin(i, ops, f"{self.fma_fn()}(-a, b, o)", fp=True)
 
     def i_mla(self, f, i, ops):
         return self.v_bin(i, ops, "o + a * b")

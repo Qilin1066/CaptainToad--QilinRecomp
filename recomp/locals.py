@@ -21,15 +21,18 @@ CALLER_SAVED_X = frozenset(list(range(0, 19)) + [30])
 CALLEE_SAVED_X = frozenset(range(19, 30))  # with the frame pointer; SP is handled apart
 CALLEE_SAVED_V = frozenset(range(8, 16))
 
-_X = re.compile(r"\bc\.x\[(\d+)\]")
-_V = re.compile(r"\bc\.v\[(\d+)\]")
-_F = re.compile(r"\bc\.(nf|zf|cf|vf)\b")
-_FH = re.compile(r"\bnx::(adds64|adds32|subs64|subs32|logic64|logic32|set_nzcv|get_nzcv|fcmp<\w+>)\(c\b")
-_FH_SET = re.compile(r"\bnx::(adds64|adds32|subs64|subs32|logic64|logic32|set_nzcv|fcmp<\w+>)\(fl_\b|\bfl_\.\w+ =(?!=)")
-_WX = re.compile(r"\brx(\d+) (?:=|\+=|-=)(?!=)")
-_WV = re.compile(r"\brv(\d+)(?:\.\w+\[[^\]]*\])? =(?!=)|&rv(\d+)\b")
-_UX = re.compile(r"\brx(\d+)\b")
-_UV = re.compile(r"\brv(\d+)\b")
+# Literal prefixes (no leading \b): Python's re scans for them quickly, and the generated statements hold these
+# names only as the registers they stand for.
+_X = re.compile(r"c\.x\[(\d+)\]")
+_V = re.compile(r"c\.v\[(\d+)\]")
+_F = re.compile(r"c\.(nf|zf|cf|vf)\b")
+_FH = re.compile(r"nx::(adds64|adds32|subs64|subs32|logic64|logic32|set_nzcv|get_nzcv|fcmp<\w+>)\(c\b")
+_FH_SET = re.compile(r"nx::(adds64|adds32|subs64|subs32|logic64|logic32|set_nzcv|fcmp<\w+>)\(fl_\b|fl_\.\w+ =(?!=)")
+_WX = re.compile(r"rx(\d+) (?:=|\+=|-=)(?!=)")
+_WV = re.compile(r"rv(\d+)(?:\.\w+\[[^\]]*\])? =(?!=)|&rv(\d+)\b")
+_W_ANY = re.compile(_WX.pattern + "|" + _WV.pattern + "|(" + _FH_SET.pattern + ")")
+_UX = re.compile(r"rx(\d+)")
+_UV = re.compile(r"rv(\d+)")
 
 
 class Localizer:
@@ -55,14 +58,19 @@ class Localizer:
         return text
 
     def run(self):
-        body = [(lab, t if lab else self.rewrite(t), falls) for lab, t, falls in self.lines]
-        text = "\n".join(t for _, t, _ in body)
+        # One rewrite of the whole function (labels hold no register names; no line holds a newline).
+        texts = self.rewrite("\n".join(t for _, t, _ in self.lines)).split("\n")
+        if len(texts) != len(self.lines):  # a statement with a newline of its own
+            texts = [self.rewrite(t) for _, t, _ in self.lines]
+        body = [(lab, t, falls) for (lab, _, falls), t in zip(self.lines, texts)]
+        text = "\n".join(texts)
         self.ux = sorted({int(n) for n in _UX.findall(text)})
         self.uv = sorted({int(n) for n in _UV.findall(text)})
         self.wx = {int(n) for n in _WX.findall(text)}
         self.wv = {int(a or b) for a, b in _WV.findall(text)}
         self.uf = "fl_" in text
         self.wf = bool(_FH_SET.search(text))
+        self.call_cache = {}
         events = [self.events(t) if not lab else None for lab, t, _ in body]
         dirty = self.flow(body, events)
         out = []
@@ -84,18 +92,23 @@ class Localizer:
     # ones: a forward "may be dirty" flow over the function's lines (gotos and fall-through).
 
     def writes(self, text):
+        if "rx" not in text and "rv" not in text and "fl_" not in text:
+            return 0
         m = 0
-        for n in _WX.findall(text):
-            m |= 1 << int(n)
-        for a, b in _WV.findall(text):
-            m |= 1 << (32 + int(a or b))
-        if _FH_SET.search(text):
-            m |= FLAGS
+        for x, v, va, _, _ in _W_ANY.findall(text):
+            if x:
+                m |= 1 << int(x)
+            elif v or va:
+                m |= 1 << (32 + int(v or va))
+            else:
+                m |= FLAGS
         return m
 
     def events(self, text):
         """[(start, end, kind, match, writes before it)]: the calls and returns of one line in order, and the
         writes after the last of them."""
+        if "return;" not in text and "(c" not in text:
+            return [], self.writes(text)  # no call, no return: the common line
         evs, pos = [], 0
         for m in _EVENT(self.call_re).finditer(text):
             w = self.writes(text[pos:m.start()])
@@ -110,6 +123,13 @@ class Localizer:
 
     def call_sets(self, m):
         """(registers stored before the call as a mask, registers read back after it, flags handed over)."""
+        key = (m.group(1), m.group(2))
+        r = self.call_cache.get(key)
+        if r is None:
+            r = self.call_cache[key] = self._call_sets(m)
+        return r
+
+    def _call_sets(self, m):
         call = m.group(1)
         t = self.target(m)
         abi = self.e.abi
@@ -129,15 +149,18 @@ class Localizer:
         back = sum(1 << n for n in rx) | sum(1 << (32 + n) for n in rv)
         return mask, back, rx, rv
 
-    def transfer(self, d, ev):
+    def transfer(self, ev):
+        """A line as (kill, gen): dirty after it = (dirty before & ~kill) | gen."""
         evs, tail_w = ev
+        kill = gen = 0
         for _, _, kind, m, w in evs:
-            d |= w
+            gen |= w
             if kind == "call":
                 mask, back, _, _ = self.call_sets(m)
-                d &= ~(mask | back)
+                kill |= mask | back
+                gen &= ~(mask | back)
             # a return or tail call ends that path; the line goes on only where it was not taken
-        return d | tail_w
+        return kill, gen | tail_w
 
     def flow(self, body, events):
         """Dirty set on entry to each line."""
@@ -148,15 +171,16 @@ class Localizer:
             if falls and k + 1 < len(body):
                 s_.append(k + 1)
             succ.append(s_)
+        tf = [None if lab else self.transfer(events[k]) for k, (lab, _, _) in enumerate(body)]
         din = [0] * len(body)
         dout = [None] * len(body)
-        work = list(range(len(body)))
+        work = list(range(len(body) - 1, -1, -1))  # popped from the end: the first line first
         on = set(work)
         while work:
             k = work.pop()
             on.discard(k)
-            lab, t, _ = body[k]
-            d = din[k] if lab else self.transfer(din[k], events[k])
+            t_ = tf[k]
+            d = din[k] if t_ is None else (din[k] & ~t_[0]) | t_[1]
             if d == dout[k]:
                 continue
             dout[k] = d

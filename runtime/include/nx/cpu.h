@@ -494,15 +494,15 @@ inline F frsqrts(F a, F b) {
     // Fused on hardware, (3 - a * b) / 2 rounded once. Halving a normal operand is exact, so fold the / 2 into it
     // and the fma rounds once without overflowing in between.
     const F lim = std::numeric_limits<F>::min() * 2;
-    if (std::fabs(a) >= lim) return std::fma(-(a * F(0.5)), b, F(1.5));
-    if (std::fabs(b) >= lim) return std::fma(-a, b * F(0.5), F(1.5));
-    return std::fma(-a, b, F(3)) / F(2);
+    if (std::fabs(a) >= lim) return nx::fma(-(a * F(0.5)), b, F(1.5));
+    if (std::fabs(b) >= lim) return nx::fma(-a, b * F(0.5), F(1.5));
+    return nx::fma(-a, b, F(3)) / F(2);
 }
 
 template <typename F>
 inline F frecps(F a, F b) {
     if ((std::isinf(a) && b == 0) || (a == 0 && std::isinf(b))) return F(2);
-    return std::fma(-a, b, F(2));  // fused on hardware
+    return nx::fma(-a, b, F(2));  // fused on hardware
 }
 
 // ---- vector helpers -----------------------------------------------------------------------------------------
@@ -728,3 +728,5 @@ inline V128 clmul64(uint64_t a, uint64_t b) {
 }
 
 }  // namespace nx
+
+#include "nx/simd.h"  // NOLINT(misc-header-include-cycle): the vector forms of the helpers above

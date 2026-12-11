@@ -7,7 +7,8 @@
 //   bench <out dir> diff [runs]     each function, plain and optimised, from the same random state `runs` times:
 //                                   registers, NZCV (unless the variant drops it at returns), the module's data, the
 //                                   arena and the stack must come out the same. Exit 1 on a difference.
-//   bench <out dir> time [ms]       the functions with a recipe: nanoseconds a call, plain against optimised.
+//   bench <out dir> time [ms] [i] [n]  the functions with a recipe (n of them from the i-th): nanoseconds a call,
+//                                   plain against optimised (tools/bench/sample.py --time runs each in a process)
 //   bench <out dir> sample [ms] [i] the random sample from the differential test's state, from its i-th function
 //                                   (tools/bench/sample.py runs this and sums up)
 //
@@ -32,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <thread>
 #include <vector>
@@ -52,6 +54,9 @@ constexpr uint64_t kArena = 0x5000000000ull;
 constexpr uint64_t kArenaSize = 1ull << 20;
 constexpr uint64_t kStack = 0x5100000000ull;
 constexpr uint64_t kStackSize = 256ull << 10;
+// Where the timed calls' nx::CPU lives: the same address in every process and build, so its distance to the guest
+// stack and arena (and with it any 4K aliasing between them) does not change from one measurement to the next.
+constexpr uint64_t kTimedCpu = 0x5200000000ull;
 
 std::vector<const bench::Module*>& modules() {
     static std::vector<const bench::Module*> m;
@@ -121,9 +126,9 @@ void after_fault() {
 LONG WINAPI on_fault(EXCEPTION_POINTERS* e) {
     const DWORD code = e->ExceptionRecord->ExceptionCode;
     if (!g_in_run) {
-        if (code == EXCEPTION_ACCESS_VIOLATION)
-            std::fprintf(stderr, "fault outside a run at %p (address %p, thread %lu, sp %p)\n",
-                         e->ExceptionRecord->ExceptionAddress,
+        if (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_STACK_OVERFLOW)
+            std::fprintf(stderr, "fault %08lx outside a run at %p (address %p, thread %lu, sp %p)\n",
+                         e->ExceptionRecord->ExceptionCode, e->ExceptionRecord->ExceptionAddress,
                          reinterpret_cast<void*>(e->ExceptionRecord->ExceptionInformation[1]), GetCurrentThreadId(),
                          reinterpret_cast<void*>(e->ContextRecord->Rsp));
         return EXCEPTION_CONTINUE_SEARCH;
@@ -473,19 +478,43 @@ int diff(int runs) {
 
 __attribute__((noinline)) void empty_fn(nx::CPU& c) { c.x[0] ^= 1; }
 
-// Nanoseconds a call, the median of five batches; the CPU state is copied in before each call.
+// Time this thread has run, in nanoseconds. Windows counts the thread's own cycles (QueryThreadCycleTime), so time
+// the scheduler gives other processes is left out on a busy machine; the rate is measured once against the clock.
+double thread_ns() {
+#if defined(_WIN32)
+    static const double ns_per_cycle = [] {
+        ULONG64 c0 = 0, c1 = 0;
+        QueryThreadCycleTime(GetCurrentThread(), &c0);
+        const auto t0 = std::chrono::steady_clock::now();
+        volatile uint64_t spin = 0;
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(100)) spin = spin + 1;
+        QueryThreadCycleTime(GetCurrentThread(), &c1);
+        const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+        return ns / double(c1 - c0);
+    }();
+    ULONG64 cyc = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &cyc);
+    return double(cyc) * ns_per_cycle;
+#else
+    timespec ts{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return double(ts.tv_sec) * 1e9 + double(ts.tv_nsec);
+#endif
+}
+
+// Nanoseconds a call, the fastest of seven batches; the CPU state is copied in before each call.
 __attribute__((noinline)) double time_loop(nx::Fn fn_in, const nx::CPU& init, double ms) {
     nx::Fn volatile fn = fn_in;  // a real call, as the game makes it
-    nx::CPU c = init;
-    using clock = std::chrono::steady_clock;
+    nx::CPU& c = *reinterpret_cast<nx::CPU*>(kTimedCpu);
+    c = init;
     uint64_t iters = 16;
     for (;;) {  // calibrate
-        const auto t0 = clock::now();
+        const double t0 = thread_ns();
         for (uint64_t k = 0; k < iters; k++) {
             c = init;
             fn(c);
         }
-        const double el = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+        const double el = (thread_ns() - t0) / 1e6;
         if (el > ms / 10) {
             iters = uint64_t(double(iters) * (ms / 5) / el) + 1;
             break;
@@ -493,16 +522,16 @@ __attribute__((noinline)) double time_loop(nx::Fn fn_in, const nx::CPU& init, do
         iters *= 4;
     }
     std::vector<double> best;
-    for (int rep = 0; rep < 5; rep++) {
-        const auto t0 = clock::now();
+    for (int rep = 0; rep < 7; rep++) {
+        const double t0 = thread_ns();
         for (uint64_t k = 0; k < iters; k++) {
             c = init;
             fn(c);
         }
-        best.push_back(std::chrono::duration<double, std::nano>(clock::now() - t0).count() / double(iters));
+        best.push_back((thread_ns() - t0) / double(iters));
     }
     std::sort(best.begin(), best.end());
-    return best[2];
+    return best[0];  // the fastest batch: the least disturbed by other work on the machine
 }
 
 // time_loop, or NaN when a later call faults (the state it leaves in memory can lead a function astray).
@@ -520,16 +549,22 @@ __attribute__((noinline)) double time_one(nx::Fn fn, const nx::CPU& init, double
     return t;
 }
 
-int time_all(double ms) {
+int time_all(double ms, size_t first, size_t count) {
     nx::CPU c{};
     const double base = time_one(empty_fn, c, ms);
     std::printf("%-72s %10s %10s %8s\n", "function (recipe)", "plain ns", "opt ns", "speedup");
     double sum_p = 0, sum_o = 0;
     int n_timed = 0;
+    size_t index = 0;
     for (const Image& im : g_images) {
         for (size_t n = 0; n < im.mod->count; n++) {
             const bench::Fn& fn = im.mod->fns[n];
             if (!std::strcmp(fn.recipe, "random")) continue;
+            if (index++ < first) continue;
+            if (index > first + count) {
+                std::printf("more\n");
+                return 0;
+            }
             g_current = fn.name;
             Rng r{mix(fn.off)};
             recipe_state(c, fn.recipe, r);
@@ -540,11 +575,15 @@ int time_all(double ms) {
                 std::printf("%-72s faults with its recipe\n", fn.name);
                 continue;
             }
-            init.restore(c);
-            const double tp = time_one(fn.plain, init.cpu, ms) - base;
-            init.restore(c);
-            select_variant(1);
-            const double to = time_one(fn.opt, init.cpu, ms) - base;
+            double tp = 1e300, to = 1e300;
+            for (int round = 0; round < 3; round++) {  // alternated, so both see the same machine
+                init.restore(c);
+                select_variant(0);
+                tp = std::min(tp, time_one(fn.plain, init.cpu, ms) - base);
+                init.restore(c);
+                select_variant(1);
+                to = std::min(to, time_one(fn.opt, init.cpu, ms) - base);
+            }
             init.restore(c);
             char label[96];
             std::snprintf(label, sizeof label, "%.60s (%s)", fn.name, fn.recipe);
@@ -653,7 +692,8 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     install_fault_handler();
     remember_main_thread();
-    if (!map_fixed(kArena, kArenaSize) || !map_fixed(kStack, kStackSize)) {
+    if (!map_fixed(kArena, kArenaSize) || !map_fixed(kStack, kStackSize) ||
+        !map_fixed(kTimedCpu, (sizeof(nx::CPU) + 0xFFFF) & ~uint64_t(0xFFFF))) {
         std::fprintf(stderr, "cannot map the arena and stack\n");
         return 2;
     }
@@ -688,7 +728,12 @@ int main(int argc, char** argv) {
     select_variant(0);
     std::thread(watchdog).detach();
     if (mode == "diff") return diff(argc > 3 ? std::atoi(argv[3]) : 16);
-    if (mode == "time") return time_all(argc > 3 ? std::atof(argv[3]) : 200.0);
+#if defined(_WIN32)
+    if (mode == "time" || mode == "sample") SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+#endif
+    if (mode == "time")
+        return time_all(argc > 3 ? std::atof(argv[3]) : 200.0, argc > 4 ? size_t(std::atoll(argv[4])) : 0,
+                        argc > 5 ? size_t(std::atoll(argv[5])) : SIZE_MAX);
     if (mode == "sample") return time_sample(argc > 3 ? std::atof(argv[3]) : 20.0, argc > 4 ? size_t(std::atoll(argv[4])) : 0);
     std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
     return 2;

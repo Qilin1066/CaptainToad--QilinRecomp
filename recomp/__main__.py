@@ -2,11 +2,11 @@
 
 Usage: python -m recomp <module.nso> <out dir> --name main --base 0x4000000000 [--only 0xADDR ...]
        [--plain] [--no-locals] [--no-vlocals] [--no-flags-locals] [--no-lazy-flags] [--no-trust-abi] [--no-fast-fp]
-       [--inline-dispatch]
+       [--no-call-heavy-plain] [--no-simd] [--inline-dispatch]
 
 The optimisations (emit.Options) are on by default; --plain turns them all off (every register in nx::CPU, the
-form to compare against when one is suspected), and each --no-<name> turns one off. --inline-dispatch (indirect calls through
-nx::dispatch_modules, which the runtime fills) is off unless asked for.
+form to compare against when one is suspected), and each --no-<name> turns one off. --inline-dispatch (indirect
+calls through nx::dispatch_modules, which the runtime fills) is off unless asked for.
 
 Writes (all symbols are prefixed with the module name, so several modules link into one program):
   funcs.h         NXB (the module's load address) and declarations of every recompiled function

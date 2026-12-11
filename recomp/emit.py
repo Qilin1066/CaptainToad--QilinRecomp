@@ -5,6 +5,7 @@ branches are gotos, jump tables are switches over the computed target, calls are
 known and go through nx::call otherwise. Instructions we do not handle become nx::unimpl traps and are counted.
 """
 import collections
+import os
 import re
 import struct
 
@@ -39,6 +40,9 @@ SYSREG_FPCR = 0xDA20
 SYSREG_FPSR = 0xDA21
 SYSREG_NZCV = 0xDA10
 
+# --call-heavy-plain: fewer instructions than this per call and the function keeps its registers in nx::CPU.
+CALL_HEAVY = int(os.environ.get("NX_CALL_HEAVY", "12"))
+
 FLAG_WRITERS = frozenset({
     "adds", "subs", "cmp", "cmn", "tst", "ands", "bics", "adcs", "sbcs", "negs", "ngcs", "ccmp", "ccmn", "fcmp",
     "fcmpe", "fccmp", "fccmpe"})
@@ -59,6 +63,9 @@ class Options:
         "lazy_flags": "conditions straight from the compare's operands when the compare is in the same block",
         "trust_abi": "callees keep x19-x29, SP and d8-d15 (recomp/abi.py finds the ones that do not)",
         "fast_fp": "cheaper FP helpers: nx::fma for fused multiply-adds, float to integer without std::trunc",
+        "call_heavy_plain": "functions that are mostly calls keep the registers in nx::CPU (locals there cost more "
+                            "in host register saves around the calls than they gain)",
+        "simd": "NEON vector forms on the host's vector unit (nx/simd.h: SSE2..AVX2, native NEON on arm64)",
         "inline_dispatch": "indirect calls look the main module's function table up in place (nx::call_inline)",
     }
 
@@ -376,7 +383,10 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
                                           f"nx::call(c, {B} + {f.end:#x}ull);") + " return; }", False))
         sj = self.setjmp_sites
         decl = []
-        if self.opts.localizing and not sj:
+        calls = sum(1 for a in range(f.start, f.end, 4) if insns[a] is not None and insns[a].mnemonic in ("bl", "blr"))
+        n_insns = (f.end - f.start) // 4
+        call_heavy = self.opts.call_heavy_plain and calls and n_insns < CALL_HEAVY * calls
+        if self.opts.localizing and not sj and not call_heavy:
             from .locals import localize
             lines.append((False, "return;", False))  # what reaches the closing brace leaves through a flush too
             decl, lines = localize(self, f, lines)
