@@ -327,6 +327,10 @@ void present(TextureId texture);
 // How many presents a game thread may run ahead of the replay: 1 for low latency (or without vsync), 2 with FIFO
 // vsync. Clamped to 1..3; takes effect at the next present.
 void set_frames_ahead(uint32_t frames);
+// Anisotropic filtering for the game's mipmapped textures (the settings' anisotropic_filtering): 1 keeps each
+// sampler's own; 2..16 raises theirs to it (never lowers; clamped to the device's limit; depth-compare samplers keep
+// theirs). Samplers made from then on; any thread. The present path's hooks are in present.hpp.
+void set_anisotropy(float max_anisotropy);
 // nvnQueueFinish / sync waits: returns once everything submitted so far has been replayed on the GPU.
 void finish();
 // How many presents have been shown (for frame pacing and the vsync event).

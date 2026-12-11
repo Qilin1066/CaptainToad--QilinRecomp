@@ -369,8 +369,11 @@ VkPipeline Replayer::compute_pipeline(Program& p) {
 // ---- samplers and views -----------------------------------------------------------------------------------------
 
 VkSampler Replayer::sampler(const SamplerDesc& d) {
-    std::vector<uint8_t> key(sizeof d);
+    // The anisotropy override is part of the key: a change makes new samplers, the old ones stay until detach.
+    const float forced = inbox().anisotropy.load(std::memory_order_relaxed);
+    std::vector<uint8_t> key(sizeof d + sizeof forced);
     std::memcpy(key.data(), &d, sizeof d);
+    std::memcpy(key.data() + sizeof d, &forced, sizeof forced);
     auto it = samplers_.find(key);
     if (it != samplers_.end()) return it->second;
     auto ci = vk<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
@@ -381,9 +384,12 @@ VkSampler Replayer::sampler(const SamplerDesc& d) {
     ci.addressModeU = wrap(d.wrap_s), ci.addressModeV = wrap(d.wrap_t), ci.addressModeW = wrap(d.wrap_r);
     const float max_bias = gpu_.properties.limits.maxSamplerLodBias;
     ci.mipLodBias = std::clamp(d.lod_bias, -max_bias, max_bias);
-    if (d.max_anisotropy > 1 && gpu_.max_anisotropy > 1) {
+    // The override raises mipmapped samplers' anisotropy (not depth-compare ones: shadow maps keep their own).
+    const bool mipmapped = m >= 2;
+    const float aniso = mipmapped && d.compare_mode != 1 ? std::max(d.max_anisotropy, forced) : d.max_anisotropy;
+    if (aniso > 1 && gpu_.max_anisotropy > 1) {
         ci.anisotropyEnable = VK_TRUE;
-        ci.maxAnisotropy = std::min(d.max_anisotropy, gpu_.max_anisotropy);
+        ci.maxAnisotropy = std::min(aniso, gpu_.max_anisotropy);
     }
     ci.compareEnable = d.compare_mode == 1;
     ci.compareOp = d.compare_func >= 1 && d.compare_func <= 8 ? VkCompareOp(d.compare_func - 1) : VK_COMPARE_OP_ALWAYS;
