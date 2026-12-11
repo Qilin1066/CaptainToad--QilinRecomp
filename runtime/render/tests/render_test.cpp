@@ -134,10 +134,11 @@ nx::gpu::ShaderInfo info(nx::gpu::Stage stage, std::span<const uint32_t> spirv) 
 }
 
 // Vertices: position (x, y, z, 1) and colour, 32 bytes each; a quad's four corners in order.
+// Quads given with y down (-1 the top row, as the expected pixels are written), stored in NVN's clip space (+y up).
 struct Vertices {
     std::vector<float> data;
     void quad(float x0, float y0, float x1, float y1, float z, float r, float g, float b, float a) {
-        const float xs[4] = {x0, x1, x1, x0}, ys[4] = {y0, y0, y1, y1};
+        const float xs[4] = {x0, x1, x1, x0}, ys[4] = {-y0, -y0, -y1, -y1};
         for (int k = 0; k < 4; ++k) data.insert(data.end(), {xs[k], ys[k], z, 1, r, g, b, a});
     }
     const uint8_t* bytes() const { return reinterpret_cast<const uint8_t*>(data.data()); }

@@ -807,7 +807,12 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     if (v.w <= 0 || v.h <= 0) return (++stats_[kEmptyViewport], "EmptyViewport");
     VkViewport vp{v.x, v.y, v.w, v.h, std::clamp(draw_.depth_range.near_z, 0.0f, 1.0f),
                   std::clamp(draw_.depth_range.far_z, 0.0f, 1.0f)};
+    // NVN's clip space has +y up in both window origins: y = +1 is the top of the picture, which is row 0 of the
+    // texture (the display shows row 0 at the top). Vulkan's +y is down, so the viewport is flipped in both; a lower-
+    // left origin also measures the viewport's y from the bottom. (The flip keeps the facing as NVN's: front_face maps
+    // directly.)
     if (inbox().window_origin.load(std::memory_order_relaxed) == 0) vp.y = th - v.y, vp.height = -v.h;
+    else vp.y = v.y + v.h, vp.height = -v.h;
     const VkRect2D scissor = target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
     if (!scissor.extent.width || !scissor.extent.height) return (++stats_[kEmptyScissor], "EmptyScissor");
 

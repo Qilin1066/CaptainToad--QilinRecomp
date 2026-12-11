@@ -466,9 +466,10 @@ struct Scene {
                                                      pass ? 0.9f : 0.2f, pass ? 0.4f + float(k % 5) * 0.1f : 1});
         }
         // After them a texture cleared through its own pipeline (a masked clear), then an orange strip over the
-        // top right: drawn with all its dynamic state again (the clear's viewport and scissor not left behind).
+        // top right (clip space y up): drawn with all its dynamic state again (the clear's viewport and scissor not
+        // left behind).
         for (int c = 0; c < 4; ++c)
-            vertices.insert(vertices.end(), {c == 1 || c == 2 ? 1.0f : 0.5f, c < 2 ? -1.0f : -0.75f, 0, 1, 1, 0.5f, 0, 1});
+            vertices.insert(vertices.end(), {c == 1 || c == 2 ? 1.0f : 0.5f, c < 2 ? 1.0f : 0.75f, 0, 1, 1, 0.5f, 0, 1});
         commands = {
             SetRenderTargets{{kWindow}, 0},
             SetViewport{0, 0, 64, 32},
