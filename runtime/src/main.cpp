@@ -24,6 +24,10 @@
 #if TOAD_FONT
 #include <nx/font/hle.h>
 #endif
+#if TOAD_AUDIO && TOAD_HAS_HOST
+#include <nx/audio/hle.h>
+#include <qilin/host/audio.hpp>
+#endif
 
 #include "kernel.h"
 #include "platform.hpp"
@@ -286,6 +290,13 @@ int main(int argc, char** argv) {
 #if TOAD_FONT
     // The system fonts nn::pl shares: the player's own, put in the data folder (runtime/font).
     nx::font::set_font_dirs({qilin::native_path(p.data) / "fonts"});
+#endif
+#if TOAD_AUDIO && TOAD_HAS_HOST
+    // The game's audio renderer (runtime/audio) into the family's output, stereo.
+    static qilin::host::AudioOut audio_out;
+    nx::audio::hle::set_output([](const int16_t* pcm, size_t frames, int, unsigned rate) {
+        audio_out.push(pcm, frames, rate);
+    });
 #endif
     nx::log("game: exefs %s, romfs %s, %zu add-on content, data %s", p.exefs.c_str(), p.romfs.c_str(), p.aoc.size(),
             p.data.c_str());

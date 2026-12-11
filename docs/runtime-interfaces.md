@@ -89,7 +89,7 @@ public:
     explicit Renderer(const RendererParams&);
     // The game's update block in, the renderer's out (the RequestUpdate format, revision-checked).
     // Wave buffers, ADPCM contexts and mix buffers are referenced by guest address = host address.
-    int request_update(std::span<const uint8_t> in, std::span<uint8_t> out, std::span<uint8_t> performance);
+    uint32_t request_update(std::span<const uint8_t> in, std::span<uint8_t> out, std::span<uint8_t> performance);  // nn::Result
     // One audio frame (sample_count frames) of the final mix, interleaved, for the device sink.
     void render(std::span<int16_t> out, int channels);
 };
