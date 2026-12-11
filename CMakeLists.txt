@@ -274,6 +274,9 @@ if(QILIN_HOST)
     set_tests_properties(qilin_audio_callback_test PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_AUDIO_DEVICE_SAMPLE_FRAMES=128" TIMEOUT 90)
 endif()
 
+# ---- The player kit (tools/player-kit): the NSP extractor, the launcher, the downloads ----
+include(tools/player-kit/toad-kit.cmake)
+
 # ---- Tests that need neither the game nor a host layer ----
 # A capture's files, the PNG and tar writers (capture.cpp), read back by an independent reading of
 add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp)
@@ -331,46 +334,67 @@ if(TOAD_CORE)
     target_link_libraries(toad_nso_test PRIVATE toad_core qilin_warnings)
     add_test(NAME toad_nso_test COMMAND toad_nso_test)
 
-    # The program: the core, the libraries and the game's recompiled code, from TOAD_GENERATED (the folder
-    # `python -m recomp` wrote main/ and sdk/ to). Without it, only the libraries and their tests are built.
+    # The program's own code (boot, wiring), as a library: the player kit ships it without the game's code.
+    add_library(toad_program STATIC runtime/src/main.cpp)
+    target_include_directories(toad_program PRIVATE runtime/src)
+    target_link_libraries(toad_program PUBLIC toad_core PRIVATE qilin_warnings)
+    set(TOAD_RUNTIME_LIBRARIES toad_program toad_core)
+    foreach(lib toad_gpu toad_audio toad_hid toad_game toad_font)
+        if(TARGET ${lib})
+            target_link_libraries(toad_program PRIVATE ${lib})
+            string(TOUPPER ${lib} lib_upper)
+            target_compile_definitions(toad_program PRIVATE ${lib_upper}=1)
+            list(APPEND TOAD_RUNTIME_LIBRARIES ${lib})
+        endif()
+    endforeach()
+    # The libraries' NX_HLE registrations (object libraries), gathered in one archive the program takes whole.
+    set(hle_objects "")
+    foreach(hle toad_audio_hle toad_hid_hle toad_font_hle)
+        if(TARGET ${hle})
+            list(APPEND hle_objects $<TARGET_OBJECTS:${hle}>)
+            target_include_directories(toad_program PRIVATE $<TARGET_PROPERTY:${hle},INTERFACE_INCLUDE_DIRECTORIES>)
+        endif()
+    endforeach()
+    if(hle_objects)
+        add_library(toad_hle STATIC ${hle_objects})
+        list(APPEND TOAD_RUNTIME_LIBRARIES toad_hle)
+    endif()
+    if(QILIN_HOST)
+        target_link_libraries(toad_program PRIVATE qilin_host)
+        target_compile_definitions(toad_program PRIVATE TOAD_HAS_HOST=1)
+    endif()
+
+    # The program: the runtime and the game's recompiled code, from TOAD_GENERATED (the folder `python -m recomp`
+    # wrote main/ and sdk/ to). Without it, only the libraries and their tests are built.
     set(TOAD_GENERATED "" CACHE PATH "Recompiled code: the folder holding main/ and sdk/")
     if(TOAD_GENERATED AND EXISTS "${TOAD_GENERATED}/main/table.cpp")
         foreach(mod main sdk)
             file(GLOB src CONFIGURE_DEPENDS "${TOAD_GENERATED}/${mod}/*.cpp")
             add_library(toad_${mod} STATIC ${src})
             target_include_directories(toad_${mod} PRIVATE runtime/include "${TOAD_GENERATED}/${mod}")
-            # Generated code: optimized even in Debug builds (unoptimized it is too slow to play), no warnings.
-            target_compile_options(toad_${mod} PRIVATE -O2 -w -fno-strict-aliasing)
+            # Generated code: optimized even in Debug builds (unoptimized it is too slow to play), no warnings, and
+            # no contraction: the guest's fused operations are std::fma, its others must round as they do.
+            target_compile_options(toad_${mod} PRIVATE -O2 -w -fno-strict-aliasing -ffp-contract=off)
             if(NOT WIN32)
                 target_compile_options(toad_${mod} PRIVATE -fvisibility=hidden)
             endif()
         endforeach()
-        add_executable(captaintoad runtime/src/main.cpp)
-        target_include_directories(captaintoad PRIVATE runtime/src)
+        add_executable(captaintoad runtime/tests/empty.cpp)
         # Whole archives: host functions and services register themselves (NX_HLE, ServiceRegistrar) from objects
         # nothing else refers to.
-        target_link_libraries(captaintoad PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,toad_core>" toad_main toad_sdk
-                              qilin_warnings)
-        foreach(lib toad_gpu toad_audio toad_hid toad_game toad_font)
-            if(TARGET ${lib})
-                target_link_libraries(captaintoad PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${lib}>")
-                string(TOUPPER ${lib} lib_upper)
-                target_compile_definitions(captaintoad PRIVATE ${lib_upper}=1)
-            endif()
+        foreach(lib ${TOAD_RUNTIME_LIBRARIES})
+            target_link_libraries(captaintoad PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${lib}>")
         endforeach()
-        # A library's NX_HLE registrations, as an object library: every object linked.
-        foreach(hle toad_audio_hle toad_hid_hle toad_font_hle)
-            if(TARGET ${hle})
-                target_link_libraries(captaintoad PRIVATE ${hle})
-            endif()
-        endforeach()
-        if(QILIN_HOST)
-            target_link_libraries(captaintoad PRIVATE qilin_host)
-            target_compile_definitions(captaintoad PRIVATE TOAD_HAS_HOST=1)
+        target_link_libraries(captaintoad PRIVATE toad_main toad_sdk qilin_warnings)
+        if(WIN32 AND NOT MSVC)
+            target_link_options(captaintoad PRIVATE -Wl,--stack,16777216)
         endif()
     endif()
 endif()
 
+if(TOAD_CORE AND QILIN_HOST)
+    toad_player_kit(LIBRARIES ${TOAD_RUNTIME_LIBRARIES} qilin_host qilin_rt qilin_imgui qilin_volk SDL3-static)
+endif()
 
 # ---- Switch tools and the lifter (Python): checked without game files ----
 if(Python3_FOUND)

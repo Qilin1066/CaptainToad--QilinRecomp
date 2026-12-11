@@ -269,7 +269,7 @@ int main(int argc, char** argv) {
     }
     if (const char* t = std::getenv("TOAD_TRACE"); t && *t == '1') nx::g_trace = true;
     if (game.empty()) {
-        std::fprintf(stderr, "Usage: captaintoad --game <folder with layout.txt> [--trace]\n");
+        std::fprintf(stderr, "usage: captaintoad --game <folder with layout.txt> [--trace]\n");
         return 2;
     }
     nx::Process& p = nx::process();
