@@ -110,7 +110,10 @@ constexpr uint64_t kStageNerve = 0x10056f0, kStageNerveExecute = 0x256ae0;
 // ProductStateStage's load nerve: what appear sets last (main+0x258674).
 constexpr uint64_t kStageLoadNerve = 0x1005da8;
 // ProductSequence: +0xb0 its IUseSequenceMsg, +0xc0 GameDataHolder*, +0xc8 the sequence-message director.
-constexpr uint64_t kSeqMsg = 0xb0, kSeqHolder = 0xc0, kSeqMsgDirector = 0xc8;
+// +0x130 ProductAsyncResourceLoader*.
+constexpr uint64_t kSeqMsg = 0xb0, kSeqHolder = 0xc0, kSeqMsgDirector = 0xc8, kSeqLoader = 0x130;
+// ProductAsyncResourceLoader: +0x18 a load is running, +0x1b the title's load is done (tryStartTitleLoad).
+constexpr uint64_t kLoaderBusy = 0x18, kLoaderTitleDone = 0x1b;
 // ProductStateStage: +0x10 and +0x60 two flags appear clears, +0x18 ProductSequence*, +0x28 ProductStageStartParam*
 // (course id at +0).
 constexpr uint64_t kStateFlagA = 0x10, kStateFlagB = 0x60, kStateSequence = 0x18, kStateStartParam = 0x28;
@@ -125,10 +128,11 @@ StageRequest g_req;
 std::string g_text;
 bool g_pending = false;
 bool g_redirected = false;
+bool g_boot_done = false;
 uint64_t g_base = 0;
 Fn g_boot_execute = nullptr, g_stage_appear = nullptr;
 uint64_t g_set_nerve = 0, g_update_nerve_state = 0, g_start_wipe_close = 0, g_picture_wipe_close = 0;
-uint64_t g_set_season = 0, g_entry_player = 0, g_start_stage = 0;
+uint64_t g_set_season = 0, g_entry_player = 0, g_start_stage = 0, g_title_load = 0;
 
 bool plausible(uint64_t p) { return p >= 0x1000 && !(p & 7); }
 
@@ -209,9 +213,12 @@ void close_screen_for(CPU& c, uint64_t seq, const CourseRow& row) {
 }
 
 // The Boot nerve's execute(NerveKeeper* in x1; the sequence is its host, at +0), in place of ProductSequence::exeBoot:
-// the boot state runs as before, and when it is done the sequence goes to the Stage nerve behind the course's start
-// wipe, for a new file and a saved one alike. (exeBoot would close a new file's screen with the prologue's white
-// circle wipe, and the wipe keeper takes no other close after it, so the stage's start wipe would never open.)
+// the boot state runs as before. When it is done the resources the title loads in the background are loaded and
+// waited for (the "Stationed(2nd And CourseSelect)" and "PreloadProduct" categories: the stage HUD's layouts, common
+// objects, the bosses), as every course the player reaches has them. Then the sequence goes to the Stage nerve behind
+// the course's start wipe, for a new file and a saved one alike. (exeBoot would close a new file's screen with the
+// prologue's white circle wipe, and the wipe keeper takes no other close after it, so the start wipe would never
+// open.)
 void hook_boot_execute(CPU& c) {
     if (!g_pending) return g_boot_execute(c);
     const uint64_t seq = ld<uint64_t>(c.x[1]);
@@ -222,8 +229,17 @@ void hook_boot_execute(CPU& c) {
         g_pending = false;
         return g_boot_execute(c);
     }
-    call_guest(c, g_update_nerve_state, seq);
-    if (!(c.x[0] & 1)) return;  // the boot state is still running
+    if (!g_boot_done) {
+        call_guest(c, g_update_nerve_state, seq);
+        if (!(c.x[0] & 1)) return;  // the boot state is still running
+        g_boot_done = true;
+        log("start-stage: boot done; loading what the title loads");
+    }
+    const uint64_t loader = ld<uint64_t>(seq + kSeqLoader);
+    if (plausible(loader) && !ld<uint8_t>(loader + kLoaderTitleDone)) {
+        if (!ld<uint8_t>(loader + kLoaderBusy)) call_guest(c, g_title_load, loader);  // once the boot's own load ends
+        return;
+    }
     g_redirected = true;
     log("start-stage: past the title and the menus for %s", g_text.c_str());
     close_screen_for(c, seq, row);
@@ -285,6 +301,7 @@ int install_start_stage(const LoadedModule& m) {
         {&g_set_season, "_ZN16GameDataFunction18setCurrentSeasonIdE20GameDataHolderWriteri"},
         {&g_entry_player, "_ZN19PlayerEntryFunction11entryPlayerE20GameDataHolderWriterii"},
         {&g_start_stage, "_ZN16GameDataFunction10startStageE20GameDataHolderWriterii"},
+        {&g_title_load, "_ZN26ProductAsyncResourceLoader17tryStartTitleLoadEv"},
     };
     for (const Sym& s : syms) {
         *s.out = find_symbol(s.name);

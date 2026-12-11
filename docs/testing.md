@@ -36,8 +36,10 @@ course id, season-stage, name, type (normal, bonus, picture, ...) and how many o
 same list as the running game loaded it.
 
 `TOAD_START_STAGE` takes over two engine sites, both reached only through vtables (`runtime/game/src/start_stage.cpp`):
-the `ProductSequence` Boot nerve's execute, which, once the boot is done, closes the screen with the course's start wipe
-and goes to the Stage nerve; and `ProductStateStage::appear`, which starts the requested course (season made current,
+the `ProductSequence` Boot nerve's execute, which, once the boot is done, loads what the title would load in the
+background (the `Stationed(2nd And CourseSelect)` and `PreloadProduct` resource categories: without them a course
+using a preloaded object, such as `BossFire2Stage` or `TruckTempleStage`, never finishes loading), then closes the
+screen with the course's start wipe and goes to the Stage nerve; and `ProductStateStage::appear`, which starts the requested course (season made current,
 player 1 entered, `GameDataFunction::startStage`). The log says `start-stage: course N (S-T) Name`. With a replay a
 course's start demo is over by about frame 250:
 
