@@ -491,7 +491,7 @@ PipelineStore::GraphicsEntry* PipelineStore::entry(const ProgramTemplate& t, con
 }
 
 VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& key, bool& waiting,
-                                   VkPipeline& retired) {
+                                   VkPipeline& retired, bool must) {
     waiting = false;
     retired = VK_NULL_HANDLE;
     GraphicsEntry* e = nullptr;
@@ -508,7 +508,7 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
         optimize_later(*e);
         return e->pipeline;
     }
-    if (options_.missing != MissingPipeline::wait) {
+    if (options_.missing != MissingPipeline::wait && !must) {
         // With the library and the program's shader stages built, a link costs no compile: made here and now.
         if (library_ && e->state.load(std::memory_order_acquire) == 0 && shader_parts_built(t, key)) {
             const auto t0 = Clock::now();

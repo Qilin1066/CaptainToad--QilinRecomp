@@ -29,7 +29,8 @@ constexpr uint32_t kW = 64, kH = 32;
 constexpr uint32_t kRgba8 = 0x25, kDepth32f = 0x34;
 constexpr TextureId kWindow = 0x1000, kTarget = 0x2000, kTiled = 0x3000, kPitch = 0x4000, kDepth = 0x5000;
 constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000, kBacked = 0x9000,
-                    kCleared = 0xA000, kVisiblePitch = 0xB000, kVisibleTiled = 0xC000, kCubeArray = 0xD000;
+                    kCleared = 0xA000, kVisiblePitch = 0xB000, kVisibleTiled = 0xC000, kCubeArray = 0xD000,
+                    kVolume = 0xD100, kLayers = 0xD200;
 constexpr uint32_t kRgba32f = 0x2e;  // vertex attributes
 constexpr ProgramId kFlat = 1, kTextured = 2, kFill = 3, kInst = 4, kFillBuffer = 5, kBuffer = 6, kSwap = 7,
                     kCopies = 8, kCube = 9, kAlpha = 10;
@@ -527,6 +528,33 @@ int main() {
     }
     destroy_program(kCube);
     destroy_texture(kCubeArray);
+
+    // 9c'. One pass into eight targets, each a view of one layer (the game's volumes, drawn a slice a target): a 3D
+    //      texture of eight slices and a square 2D array of eight layers. Slice or layer 0 is copied out (green),
+    //      so every target drew into its own and none into 0 but target 0.
+    for (const bool volume : {true, false}) {
+        const TextureId id = volume ? kVolume : kLayers;
+        TextureDesc vd = target_desc(kRgba8, 16, 16, false);
+        vd.dim = volume ? Dim::D3 : Dim::D2Array;
+        vd.depth = 8;
+        create_texture(id, vd);
+        SetRenderTargets targets{std::vector<TextureId>(8, id), 0, {}};
+        for (uint32_t k = 0; k < 8; ++k) targets.views[k] = TargetView{0, k};
+        std::vector<Command> commands{targets, ClearColor{0, {0, 1, 0, 1}, 0xF}};
+        for (uint32_t k = 1; k < 8; ++k) commands.push_back(ClearColor{k, {0, 0, 1, 1}, 0xF});
+        commands.push_back(SetRenderTargets{{kWindow}, 0, {}});
+        commands.push_back(ClearColor{0, {1, 0, 0, 1}, 0xF});
+        commands.push_back(CopyTexture{id, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}});
+        run(commands);
+        present(kWindow);
+        pump();
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 0, 0, 0, 255, 0) && is(img, 15, 15, 0, 255, 0) && is(img, 16, 0, 255, 0, 0),
+               volume ? "targets: eight slices of a 3D texture, slice 0 its own"
+                      : "targets: eight layers of a 2D array, layer 0 its own");
+        destroy_texture(id);
+    }
 
     // 9d. The alpha test: a fragment program with the translator's pass (alpha x / 8 at pixel column x). GREATER
     //     than 0.5 keeps columns 5 and up; then ALWAYS (the colour state's default) keeps them all.

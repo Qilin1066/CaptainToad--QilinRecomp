@@ -918,7 +918,9 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     const PipelineKey key = canonical(made.key, dyn_.caps());
     if (store_->recording()) store_->note_draw(*p->shared, desc);
     bool building = false;
-    const VkPipeline pipeline = graphics_pipeline(*p, key, building);
+    // A draw into a 3D texture's slices (a colour grading volume, made once as a course starts) waits for its
+    // pipeline: skipped, or drawn with a stand-in's blending, it would leave the volume black for the whole course.
+    const VkPipeline pipeline = graphics_pipeline(*p, key, building, pass_volume_);
     if (!pipeline && building) return (++stats_[kPipelineBuilding], "PipelineBuilding");
     if (!pipeline) return (++stats_[kNoPipeline], "NoPipeline");
     ++stats_[kDrawn];

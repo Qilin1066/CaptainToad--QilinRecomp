@@ -468,10 +468,13 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
     // Shaders may write any texture with a format that allows it (NVN's image flag isn't known here).
     if ((features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && img.samples == VK_SAMPLE_COUNT_1_BIT)
         img.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-    if (want_attachment && !is3d) {
-        if ((aspect & VK_IMAGE_ASPECT_COLOR_BIT) && (features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
+    // A 3D texture is drawn into a slice at a time (NVN's view of one layer; the game's volumes, eight slices drawn
+    // by one pass): a 2D view of a slice, which the image allows only when made 2D-array compatible.
+    if (want_attachment) {
+        const bool color = aspect & VK_IMAGE_ASPECT_COLOR_BIT;
+        if (color && (features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
             img.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        if (!(aspect & VK_IMAGE_ASPECT_COLOR_BIT) && (features & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
+        if (!color && !is3d && (features & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
             img.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     }
     auto ici = vk<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
@@ -481,23 +484,45 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
     if ((dim == Dim::Cube || dim == Dim::CubeArray || dim == Dim::D2Array) && img.width == img.height &&
         img.layers >= 6)
         ici.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    if (is3d && (img.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+        ici.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
     // Texture views may read a colour texture in another format of its size (sRGB and UNORM, say).
     if (aspect == VK_IMAGE_ASPECT_COLOR_BIT) ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-    img.flags = ici.flags;
-    img.type = ici.imageType;
     ici.format = format;
     ici.extent = {img.width, img.height, img.depth};
     ici.mipLevels = img.levels;
     ici.arrayLayers = img.layers;
     ici.samples = img.samples;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ici.usage = img.usage;
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    // An image the device can't make with every flag and usage is made without them, dropped one at a time until it
+    // can: the cube and slice views first (rarely used), then drawing into it, then shaders writing it.
     VkImageFormatProperties limits{};
-    if (vkGetPhysicalDeviceImageFormatProperties(gpu_.physical, format, ici.imageType, ici.tiling, ici.usage,
-                                                 ici.flags, &limits) != VK_SUCCESS)
-        return {};
+    const VkImageCreateFlags optional_flags[] = {VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
+                                                 VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT};
+    const VkImageUsageFlags optional_usage[] = {VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                                VK_IMAGE_USAGE_STORAGE_BIT};
+    auto supported = [&] {
+        return vkGetPhysicalDeviceImageFormatProperties(gpu_.physical, format, ici.imageType, ici.tiling, img.usage,
+                                                        ici.flags, &limits) == VK_SUCCESS;
+    };
+    bool ok = supported();
+    for (const VkImageCreateFlags f : optional_flags)
+        if (!ok && (ici.flags & f)) ici.flags &= ~f, ok = supported();
+    for (const VkImageUsageFlags u : optional_usage) {
+        if (!ok && (img.usage & u)) {
+            img.usage &= ~u;
+            if (!(img.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+                ici.flags &= ~VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+            ok = supported();
+        }
+    }
+    if (!ok) return {};
+    img.flags = ici.flags;
+    img.type = ici.imageType;
+    ici.usage = img.usage;
     if (!(limits.sampleCounts & img.samples)) ici.samples = img.samples = VK_SAMPLE_COUNT_1_BIT;
     img.layers = ici.arrayLayers = std::min(img.layers, limits.maxArrayLayers);
     img.levels = ici.mipLevels = std::min(img.levels, limits.maxMipLevels);
@@ -715,6 +740,11 @@ void Replayer::replay(const Command& c) {
 // The view a pass draws into for a target and its size: the image's own view for level 0, layer 0, else a 2D view of
 // that level and layer (a cube face, an array layer, a smaller level). A level or layer the image hasn't: its own.
 Replayer::TargetExtent Replayer::target_view(GpuImage& img, TargetView where) {
+    if (img.type == VK_IMAGE_TYPE_3D) {  // a slice (level 0, slice 0 too: the image's own view is 3D)
+        if (where.level >= img.levels || where.layer >= std::max(img.depth >> where.level, 1u)) return {};
+        return {level_view(img, where.level, where.layer), std::max(img.width >> where.level, 1u),
+                std::max(img.height >> where.level, 1u)};
+    }
     if ((where.level == 0 && where.layer == 0) || img.type != VK_IMAGE_TYPE_2D || where.level >= img.levels ||
         where.layer >= img.layers)
         return {img.view, img.width, img.height};
@@ -735,6 +765,7 @@ bool Replayer::begin_pass() {
     pass_formats_ = {};
     pass_nvn_ = {};
     pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
+    pass_volume_ = false;
     for (size_t k = 0; k < count; ++k) {
         ca[k] = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
         Texture* t = colors[k];
@@ -760,6 +791,7 @@ bool Replayer::begin_pass() {
         pass_formats_[k] = t->gpu.format;
         pass_nvn_[k] = t->desc.nvn_format;
         pass_samples_ = t->gpu.samples;
+        pass_volume_ |= t->gpu.type == VK_IMAGE_TYPE_3D;
     }
     auto da = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
     const TargetExtent dat = depth ? target_view(depth->gpu, targets_.views[8]) : TargetExtent{};

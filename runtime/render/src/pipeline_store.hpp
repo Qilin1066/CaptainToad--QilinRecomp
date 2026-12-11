@@ -212,8 +212,9 @@ public:
 
     // The pipeline for a draw (main thread; `key` canonical). VK_NULL_HANDLE: failed, or none to draw with yet
     // (`waiting`). `retired`: a pipeline this call replaced (an optimized link), to be destroyed once the GPU is done
-    // with it.
-    VkPipeline graphics(const ProgramTemplate& t, const PipelineKey& key, bool& waiting, VkPipeline& retired);
+    // with it. `must`: built (or waited for) whatever MissingPipeline says, for a draw that won't come again.
+    VkPipeline graphics(const ProgramTemplate& t, const PipelineKey& key, bool& waiting, VkPipeline& retired,
+                        bool must = false);
     // `draw`: for a dispatch (the draw thread), which counts as a wait when it isn't built yet.
     VkPipeline compute(const ProgramTemplate& t, bool draw = false);
 
