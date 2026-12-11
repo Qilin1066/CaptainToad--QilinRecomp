@@ -60,7 +60,7 @@ bool is_buffer_texture(uint32_t sampler_type) {
 
 // The gpu library's depth remap (nx::gpu::kDepthRemapSpecId): a bool specialization constant in every stage that
 // writes gl_Position; true makes the stage end with z = (z + w) / 2, NVN's -1..1 clip depth as Vulkan's 0..1.
-constexpr uint32_t kDepthRemapSpecId = 1;
+using nx::gpu::kDepthRemapSpecId;
 
 // ---- NVN enums ----
 VkBlendFactor blend_factor(uint32_t f) {
