@@ -19,7 +19,9 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <utility>
 
 #include "render_internal.hpp"
@@ -83,6 +85,10 @@ Replayer* g_replayer = nullptr;  // main thread only
 
 Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(display.gpu()) {
     configure(gpu_.physical, gpu_.bc, gpu_.astc_ldr);
+    const char* stats = std::getenv("TOAD_RENDER_STATS");
+    stats_on_ = stats && *stats && *stats != '0';
+    const char* trace = std::getenv("TOAD_RENDER_TRACE");
+    trace_on_ = trace && *trace && *trace != '0';
     auto pci = vk<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = gpu_.family;
@@ -199,6 +205,18 @@ void Replayer::reap_finished(bool wait) {
 }
 
 void Replayer::wait_all() { reap_finished(true); }
+
+void Replayer::log_stats(uint64_t presents) {
+    static constexpr const char* kNames[kStatCount] = {
+        "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
+        "empty-viewport", "empty-scissor", "no-pipeline", "passes", "clears", "copies", "dispatches", "uploads",
+        "guest-writes-ignored"};
+    std::string line;
+    for (uint32_t k = 0; k < kStatCount; ++k)
+        if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
+    std::fprintf(stderr, "render stats @%llu:%s\n", static_cast<unsigned long long>(presents), line.c_str());
+    stats_ = {};
+}
 
 bool Replayer::busy() const {
     for (const Frame& f : frames_)
@@ -376,6 +394,7 @@ Texture* Replayer::use(TextureId id) {
 void Replayer::upload(Texture& t) {
     t.dirty = false;
     if (!t.uploadable) return;
+    ++stats_[kUploads];
     LinearData data;
     if (!linear_data(t.desc, t.format, data)) {
         static int short_storage = 0;
@@ -421,8 +440,12 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                        textures().erase(it);
                    },
                    [&](const WrittenWork& wr) {
+                       // A flush over memory the GPU drew into isn't new texels (pools flushed whole): the
+                       // image keeps what was drawn rather than the guest's stale copy.
                        auto it = textures().find(wr.id);
-                       if (it != textures().end()) it->second.dirty = true;
+                       if (it == textures().end()) return;
+                       if (it->second.drawn) return void(++stats_[kGuestWritesIgnored]);
+                       it->second.dirty = true;
                    },
                    [&](const SubmitWork& s) {
                        for (const auto& list : s.lists)
@@ -513,6 +536,7 @@ bool Replayer::begin_pass() {
             continue;
         }
         barrier(t->gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
+        t->drawn = true;
         ca[k].imageView = t->gpu.view;
         ca[k].imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
         ca[k].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -526,6 +550,7 @@ bool Replayer::begin_pass() {
     auto da = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
     if (depth && (depth->gpu.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
         barrier(depth->gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
+        depth->drawn = true;
         da.imageView = depth->gpu.view;
         da.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
         da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -547,6 +572,7 @@ bool Replayer::begin_pass() {
         if (depth->gpu.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &da;
     }
     vkCmdBeginRendering(cur_->cmd, &ri);
+    ++stats_[kPasses];
     pass_open_ = true;
     return true;
 }
@@ -564,6 +590,7 @@ void Replayer::clear_color(const ClearColor& c) {
     if ((c.mask & 0xF) == 0 || c.index >= targets_.colors.size() || c.index >= 8 || !targets_.colors[c.index]) return;
     if ((c.mask & 0xF) != 0xF) return masked_clear(c.index, c.rgba, c.mask & 0xF);
     if (!begin_pass() || !pass_has_[c.index]) return;
+    ++stats_[kClears];
     const VkRect2D rect = clear_rect();
     if (rect.extent.width == 0) return;
     const Texture& t = textures().at(targets_.colors[c.index]);
@@ -583,6 +610,7 @@ void Replayer::clear_color(const ClearColor& c) {
 
 void Replayer::clear_depth_stencil(const ClearDepthStencil& c) {
     if (!targets_.depth || !begin_pass() || !pass_has_[8]) return;
+    ++stats_[kClears];
     const Texture& t = textures().at(targets_.depth);
     VkImageAspectFlags aspect = 0;
     if (c.clear_depth) aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -614,6 +642,8 @@ void Replayer::copy(const CopyTexture& c) {
     end_pass();
     Texture* s = use(c.src);
     Texture* d = use(c.dst);
+    if (d) d->drawn = true;
+    ++stats_[kCopies];
     if (!s || !d) return;
     GpuImage& si = s->gpu;
     GpuImage& di = d->gpu;
@@ -712,7 +742,8 @@ void Replayer::present(TextureId id, uint64_t ticket) {
     submit_frame(ticket);
     display_.present_image(dst.image, dst.view, dst.width, dst.height, float(dst.width) / float(dst.height),
                            dst.height);
-    inbox().presents.fetch_add(1, std::memory_order_release);
+    const uint64_t shown = inbox().presents.fetch_add(1, std::memory_order_release) + 1;
+    if (stats_on_ && (shown & (shown - 1)) == 0) log_stats(shown);
     shown_next_ ^= 1;
     begin_frame();
 }

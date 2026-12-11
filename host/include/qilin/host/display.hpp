@@ -66,6 +66,8 @@ public:
     // Nothing is presented meanwhile (the system allows no GPU work there);
     // the caller should stop its own drawing too. Always false elsewhere.
     bool in_background() const;
+    // The refresh rate (Hz) of the monitor the window is on, as the system reports it; 0 when unknown or headless.
+    float refresh_rate() const;
     void set_input_thresholds(unsigned stick, unsigned trigger, unsigned pointer);
     void set_rumble_strength(unsigned percent);
     uint32_t pad_buttons(int place) const;

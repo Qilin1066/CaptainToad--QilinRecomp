@@ -22,9 +22,10 @@ using namespace nx::render;
 constexpr uint32_t kW = 64, kH = 32;
 constexpr uint32_t kRgba8 = 0x25, kDepth32f = 0x34;
 constexpr TextureId kWindow = 0x1000, kTarget = 0x2000, kTiled = 0x3000, kPitch = 0x4000, kDepth = 0x5000;
-constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000;
+constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000, kBacked = 0x9000;
 constexpr uint32_t kRgba32f = 0x2e;  // vertex attributes
-constexpr ProgramId kFlat = 1, kTextured = 2, kFill = 3, kInst = 4, kFillBuffer = 5, kBuffer = 6, kSwap = 7;
+constexpr ProgramId kFlat = 1, kTextured = 2, kFill = 3, kInst = 4, kFillBuffer = 5, kBuffer = 6, kSwap = 7,
+                    kCopies = 8;
 
 int failures = 0;
 
@@ -611,7 +612,84 @@ int main() {
         const auto img = display.read_back();
         expect(is(img, 5, 5, 0, 128, 255) && is(img, 60, 30, 0, 128, 255), "write-back: the swapped colour drawn");
     }
-    for (ProgramId p : {kFlat, kInst, kFillBuffer, kBuffer, kSwap}) destroy_program(p);
+    // 14. A geometry shader (each triangle twice, the copy moved right by half the target, red and blue swapped): the
+    //     red left-half quad comes out blue on both halves. Then polygon modes: a quad's outline (LINE) and its
+    //     corners (POINT), the corners at pixel centres. Each only where the device has the feature.
+    const qilin::host::Gpu& gpu = display.gpu();
+    static const nx::gpu::ShaderInfo copies_gs = info(nx::gpu::Stage::geometry, kCopiesGeom);
+    const ShaderStage copies[] = {{&flat_vs, nullptr}, {&copies_gs, nullptr}, {&flat_fs, nullptr}};
+    create_program(kCopies, copies);
+    auto px = [](float x) { return x / 32.0f - 1.0f; };   // pixel x (64 wide) to clip x
+    auto py = [](float y) { return y / 16.0f - 1.0f; };   // pixel y (32 high) to clip y
+    Vertices outline;
+    outline.quad(px(8.5f), py(8.5f), px(24.5f), py(16.5f), 0, 1, 1, 1, 1);   // 0-3
+    outline.quad(px(40.5f), py(8.5f), px(56.5f), py(16.5f), 0, 1, 1, 1, 1);  // 4-7
+    const std::vector<Command> flat_setup = {
+        SetRenderTargets{{kWindow}, 0},
+        SetViewport{0, 0, float(kW), float(kH)},
+        SetScissor{whole()},
+        ClearColor{0, {0, 0, 0, 1}, 0xF},
+        BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(white), sizeof white},
+        SetVertexAttribs{{{kRgba32f, 0, 0}, {kRgba32f, 0, 16}}},
+        SetVertexStreams{{{32, 0}}},
+    };
+    if (gpu.geometry_shader) {
+        std::vector<Command> c = flat_setup;
+        c.insert(c.end(), {BindProgram{kCopies}, BindVertexBuffer{0, v.bytes(), v.size()}, Draw{7, 0, 4, 0, 1}});
+        run(std::move(c));
+        present(kWindow);
+        pump();
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 0, 0, 255) && is(img, 31, 31, 0, 0, 255) && is(img, 32, 5, 0, 0, 255) &&
+                   is(img, 63, 31, 0, 0, 255),
+               "geometry: the triangles twice, blue");
+    } else {
+        std::puts("render_test: no geometry shaders on this device, section 14a skipped");
+    }
+    if (gpu.fill_mode_non_solid) {
+        std::vector<Command> c = flat_setup;
+        c.insert(c.end(), {BindProgram{kFlat}, BindVertexBuffer{0, outline.bytes(), outline.size()},
+                           SetPolygon{0, 1, 1, 0}, Draw{7, 0, 4, 0, 1}, SetPolygon{0, 1, 0, 0}, Draw{7, 4, 4, 0, 1},
+                           SetPolygon{0, 1, 2, 0}});
+        run(std::move(c));
+        present(kWindow);
+        pump();
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 16, 8, 255, 255, 255) && is(img, 8, 12, 255, 255, 255), "line mode: the outline");
+        expect(is(img, 20, 10, 0, 0, 0), "line mode: nothing inside");
+        expect(is(img, 40, 8, 255, 255, 255) && is(img, 56, 16, 255, 255, 255), "point mode: the corners");
+        expect(is(img, 48, 8, 0, 0, 0) && is(img, 48, 12, 0, 0, 0), "point mode: no edges, nothing inside");
+    } else {
+        std::puts("render_test: no point and line polygon modes on this device, section 14b skipped");
+    }
+
+    // 15. A texture with guest memory (zeros) cleared green on the GPU, then its memory announced written (a pool
+    //     flushed whole): what was drawn stays, the stale guest copy isn't uploaded over it.
+    std::vector<uint8_t> backing(16 * 64, 0);
+    TextureDesc kd;
+    kd.nvn_format = kRgba8;
+    kd.width = kd.height = 16;
+    kd.memory = backing.data();
+    kd.storage_size = backing.size();
+    kd.stride = 64;
+    create_texture(kBacked, kd);
+    run({SetRenderTargets{{kBacked}, 0}, SetScissor{whole()}, ClearColor{0, {0, 1, 0, 1}, 0xF}});
+    texture_written(kBacked);
+    run({SetRenderTargets{{kWindow}, 0}, ClearColor{0, {0, 0, 0, 1}, 0xF},
+         CopyTexture{kBacked, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}}});
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 0, 0, 0, 255, 0) && is(img, 15, 15, 0, 255, 0) && is(img, 16, 0, 0, 0, 0),
+               "drawn texture: a flush over its memory leaves what was drawn");
+    }
+    destroy_texture(kBacked);
+
+    for (ProgramId p : {kFlat, kInst, kFillBuffer, kBuffer, kSwap, kCopies}) destroy_program(p);
     destroy_texture(kTexels);
     pump();
     finish();

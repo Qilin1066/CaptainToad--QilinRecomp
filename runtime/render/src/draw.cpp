@@ -12,7 +12,9 @@
 // 12 above). What a draw binds that the game didn't is a stand-in of zeros.
 #include <algorithm>
 #include <cstring>
+#include <cstdio>
 #include <deque>
+#include <string>
 
 #include "replayer.hpp"
 
@@ -363,6 +365,7 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses) {
             continue;
         }
         u.view_handle = sample_view(*t, u.view, u.sampler_type, u.storage);
+        if (u.storage) t->drawn = true;
         u.layout = want;
     }
 }
@@ -542,60 +545,155 @@ Slice Replayer::support_buffer(float w, float h) {
 
 // ---- draws --------------------------------------------------------------------------------------------------------
 
+// TOAD_RENDER_TRACE=1: the state of draws into a window texture (the composite the player sees), and what became
+// of them, for the first few and those at power-of-two presents.
 void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance,
                     const uint8_t* indices, uint32_t index_type, int32_t base_vertex) {
+    const char* outcome =
+        draw_body(nvn_topology, count, instances, first, first_instance, indices, index_type, base_vertex);
+    if (!trace_on_ || targets_.colors.empty() || !targets_.colors[0]) return;
+    auto t = textures().find(targets_.colors[0]);
+    if (t == textures().end() || !t->second.desc.window) return;
+    const uint64_t presents = inbox().presents.load(std::memory_order_relaxed);
+    if (traced_ >= 8 && (presents & (presents - 1)) != 0) return;
+    if (traced_ >= 8 && presents == traced_present_) return;
+    ++traced_, traced_present_ = presents;
+    std::string line = "render trace @" + std::to_string(presents) + ": window draw " + outcome;
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "; program %llx topology %u count %u instances %u first %u index type %u base %d",
+                  static_cast<unsigned long long>(draw_.program), nvn_topology, count, instances, first,
+                  indices ? index_type : 99u, base_vertex);
+    line += buf;
+    if (const auto pr = programs_.find(draw_.program); pr != programs_.end()) {
+        std::snprintf(buf, sizeof buf, " (stages %zu valid %d", pr->second.stages.size(), int(pr->second.valid));
+        line += buf;
+        for (const ShaderStage& st : pr->second.stages)
+            if (st.info) {
+                std::snprintf(buf, sizeof buf, " stage%u inputs %x ubos %zu tex %zu", uint32_t(st.info->stage),
+                              st.info->input_mask, st.info->uniform_buffers.size(), st.info->textures.size());
+                line += buf;
+            } else {
+                line += " (missing stage)";
+            }
+        line += ")";
+    }
+    std::snprintf(buf, sizeof buf, "; viewport %s%g,%g %gx%g scissor %d,%d %ux%u area %ux%u origin %u depth mode %u clip %d",
+                  viewport_set_ ? "" : "(unset) ", double(viewport_.x), double(viewport_.y), double(viewport_.w),
+                  double(viewport_.h), scissor_.x, scissor_.y, scissor_.w, scissor_.h, pass_area_.extent.width,
+                  pass_area_.extent.height, inbox().window_origin.load(), inbox().depth_mode.load(),
+                  int(gpu_.depth_clip_control));
+    line += buf;
+    for (size_t l = 0; l < draw_.attribs.size(); ++l) {
+        const VertexAttrib& a = draw_.attribs[l];
+        if (!a.nvn_format) continue;
+        const VertexStream s = a.stream < draw_.streams.size() ? draw_.streams[a.stream] : VertexStream{};
+        const DrawState::Buffer& b = a.stream < 16 ? draw_.vertex_buffers[a.stream] : DrawState::Buffer{};
+        std::snprintf(buf, sizeof buf, "; attrib %zu format %x stream %u offset %u stride %u divisor %u buffer %s size %llu",
+                      l, a.nvn_format, a.stream, a.offset, s.stride, s.divisor, b.memory ? "set" : "null",
+                      static_cast<unsigned long long>(b.size));
+        line += buf;
+        if (b.memory && b.size >= uint64_t(a.offset) + 16) {  // the first vertices' first words, as floats
+            line += " [";
+            for (uint32_t v = 0; v < 4 && uint64_t(v) * s.stride + a.offset + 8 <= b.size; ++v) {
+                const uint8_t* e = b.memory + uint64_t(v) * s.stride + a.offset;
+                std::snprintf(buf, sizeof buf, "%s(%g %g)", v ? " " : "", double(ld<float>(e)), double(ld<float>(e + 4)));
+                line += buf;
+                if (!s.stride) break;
+            }
+            line += "]";
+        }
+    }
+    if (indices && index_type == 1) {
+        line += "; indices";
+        for (uint32_t k = 0; k < std::min(count, 6u); ++k) line += " " + std::to_string(ld<uint16_t>(indices + 2 * k));
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+}
+
+const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance,
+                    const uint8_t* indices, uint32_t index_type, int32_t base_vertex) {
     static int skipped = 0, attribs_missing = 0, modes = 0;
-    if (!count || !instances) return;
+    if (!count || !instances) return "nothing";
+    ++stats_[kDraws];
     Program* p = program(draw_.program);
-    if (!p || !p->valid || p->compute) return;
-    if (p->modules[size_t(Stage::geometry)] || p->modules[size_t(Stage::tess_control)] ||
-        p->modules[size_t(Stage::tess_eval)]) {
-        note(skipped, 10, "a draw with geometry or tessellation shaders: skipped");
-        return;
+    if (!p) return (++stats_[kNoProgram], "NoProgram");
+    if (!p->valid || p->compute) return (++stats_[kInvalidProgram], "InvalidProgram");
+    if (p->modules[size_t(Stage::tess_control)] || p->modules[size_t(Stage::tess_eval)]) {
+        note(skipped, 10, "a draw with tessellation shaders: skipped");
+        return (++stats_[kUnsupportedStage], "UnsupportedStage");
+    }
+    if (p->modules[size_t(Stage::geometry)] && !gpu_.geometry_shader) {
+        note(skipped, 10, "a draw with a geometry shader on a device without them: skipped");
+        return (++stats_[kUnsupportedStage], "UnsupportedStage");
+    }
+    // Shader stores outside compute need device features (pipelines with them are invalid otherwise).
+    for (const ShaderStage& st : p->stages) {
+        const bool fragment = st.info->stage == Stage::fragment;
+        if (fragment ? gpu_.fragment_stores : gpu_.vertex_stores) continue;
+        bool stores = false;
+        for (const auto& sb : st.info->storage_buffers) stores = stores || (sb.flags & 1);
+        for (const auto& im : st.info->images) stores = stores || (im.flags & (1u << 10));
+        if (stores) {
+            note(skipped, 10, "a draw whose shaders store to memory, on a device that can't outside compute: skipped");
+            return (++stats_[kUnsupportedStage], "UnsupportedStage");
+        }
     }
     const nx::gpu::ShaderInfo* vs = p->stage(Stage::vertex);
-    if (!vs) return;
+    if (!vs) return (++stats_[kNoVertexStage], "NoVertexStage");
     VkPrimitiveTopology vt;
     Convert convert;
     if (!topology(nvn_topology, vt, convert)) {
         note(skipped, 10, "a draw of NVN primitive %u: skipped", nvn_topology);
-        return;
+        return (++stats_[kUnsupportedStage], "UnsupportedStage");
     }
     const bool minus_w = inbox().depth_mode.load(std::memory_order_relaxed) == 0;
 
     std::vector<TexUse> uses;
     resolve_textures(*p, uses);
     prepare_textures(uses);
-    if (!begin_pass()) return;
+    if (!begin_pass()) return (++stats_[kNoTargets], "NoTargets");
 
     // The viewport (whole targets when the game set none) and the scissor.
     const float tw = float(pass_area_.extent.width), th = float(pass_area_.extent.height);
     SetViewport v = viewport_set_ ? viewport_ : SetViewport{0, 0, tw, th};
-    if (v.w <= 0 || v.h <= 0) return;
+    if (v.w <= 0 || v.h <= 0) return (++stats_[kEmptyViewport], "EmptyViewport");
     VkViewport vp{v.x, v.y, v.w, v.h, std::clamp(draw_.depth_range.near_z, 0.0f, 1.0f),
                   std::clamp(draw_.depth_range.far_z, 0.0f, 1.0f)};
     if (inbox().window_origin.load(std::memory_order_relaxed) == 0) vp.y = th - v.y, vp.height = -v.h;
     const VkRect2D scissor = target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
-    if (!scissor.extent.width || !scissor.extent.height) return;
+    if (!scissor.extent.width || !scissor.extent.height) return (++stats_[kEmptyScissor], "EmptyScissor");
 
     // The pipeline.
     PipelineKey key;
     std::memset(static_cast<void*>(&key), 0, sizeof key);
     key.program = p->generation;
+    // Without independentBlend every target takes the first one's blend state and mask (Vulkan's rule).
+    int first_target = -1;
     for (uint32_t k = 0; k < 8; ++k) {
         if (!pass_has_[k]) continue;
         const VkFormat f = pass_formats_[k];
         key.color_formats[k] = uint32_t(f);
+        if (!gpu_.independent_blend && first_target >= 0) {
+            key.blend[k] = key.blend[first_target];
+            continue;
+        }
         const SetBlend& b = draw_.blend[k];
         const bool blendable = optimal_features(gpu_, f) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
         key.blend[k] = {uint32_t((draw_.color.blend_enable >> k & 1) && blendable), b.src_rgb, b.dst_rgb, b.src_alpha,
                         b.dst_alpha, b.eq_rgb, b.eq_alpha, draw_.masks.masks >> (4 * k) & 0xF};
+        if (first_target < 0) first_target = int(k);
     }
     key.depth_format = pass_has_[8] ? uint32_t(pass_formats_[8]) : 0;
     key.samples = uint32_t(pass_samples_);
     key.topology_class = uint32_t(topology_class(vt));
-    if (draw_.polygon.mode != 2) note(modes, 3, "point and line polygon modes are drawn filled");
-    key.polygon_mode = uint32_t(VK_POLYGON_MODE_FILL);
+    VkPolygonMode mode = draw_.polygon.mode == 0 ? VK_POLYGON_MODE_POINT
+                         : draw_.polygon.mode == 1 ? VK_POLYGON_MODE_LINE
+                                                   : VK_POLYGON_MODE_FILL;
+    if (mode != VK_POLYGON_MODE_FILL && !gpu_.fill_mode_non_solid) {
+        note(modes, 3, "point and line polygon modes on a device without them: drawn filled");
+        mode = VK_POLYGON_MODE_FILL;
+    }
+    key.polygon_mode = uint32_t(mode);
     key.alpha_to_coverage = draw_.multisample.alpha_to_coverage;
     key.negative_one_to_one = minus_w && gpu_.depth_clip_control;
     key.depth_remap = minus_w && !gpu_.depth_clip_control;
@@ -622,7 +720,8 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
         dummy = true;
     }
     const VkPipeline pipeline = graphics_pipeline(*p, key);
-    if (!pipeline) return;
+    if (!pipeline) return (++stats_[kNoPipeline], "NoPipeline");
+    ++stats_[kDrawn];
     const VkCommandBuffer cmd = cur_->cmd;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     bind_resources(*p, VK_PIPELINE_BIND_POINT_GRAPHICS, uses, support_buffer(v.w, v.h));
@@ -692,13 +791,13 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
     vkCmdSetPrimitiveRestartEnable(cmd, restart);
     if (!indices && convert == Convert::none) {
         vkCmdDraw(cmd, count, instances, first, first_instance);
-        return;
+        return "drawn";
     }
     if (indices && convert == Convert::none && isize != 1 && (!restart || draw_.restart.index == all_ones)) {
         const Slice sl = copy_guest(indices, uint64_t(count) * isize);
         vkCmdBindIndexBuffer(cmd, sl.buffer, sl.offset, isize == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(cmd, count, instances, 0, base_vertex, first_instance);
-        return;
+        return "drawn";
     }
     std::vector<uint32_t> in(count);
     for (uint32_t k = 0; k < count; ++k) {
@@ -719,11 +818,12 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
     } else {
         out = std::move(in);
     }
-    if (out.empty()) return;
+    if (out.empty()) return "nothing";
     Slice sl = upload_memory(out.size() * 4, 4);
     std::memcpy(sl.data, out.data(), out.size() * 4);
     vkCmdBindIndexBuffer(cmd, sl.buffer, sl.offset, VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexed(cmd, uint32_t(out.size()), instances, 0, indices ? base_vertex : 0, first_instance);
+    return "drawn";
 }
 
 void Replayer::dispatch(uint32_t x, uint32_t y, uint32_t z) {
@@ -739,6 +839,7 @@ void Replayer::dispatch(uint32_t x, uint32_t y, uint32_t z) {
     vkCmdBindPipeline(cur_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     bind_resources(*p, VK_PIPELINE_BIND_POINT_COMPUTE, uses, support_buffer(1, 1));
     vkCmdDispatch(cur_->cmd, x, y, z);
+    ++stats_[kDispatches];
     memory_barrier();
 }
 

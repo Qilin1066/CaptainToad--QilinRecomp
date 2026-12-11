@@ -130,6 +130,13 @@ struct Texture {
     GpuImage gpu;
     bool dirty = false;       // guest texels newer than the image's
     bool uploadable = false;  // the image is in the format the guest data is in
+    bool drawn = false;       // the GPU wrote it (target, copy destination, storage image): newer than guest memory
+};
+
+// TOAD_RENDER_STATS=1: what the replay did with the draws, logged at power-of-two presents (since the last log).
+enum Stat : uint32_t {
+    kDraws, kDrawn, kNoProgram, kInvalidProgram, kUnsupportedStage, kNoVertexStage, kNoTargets, kEmptyViewport,
+    kEmptyScissor, kNoPipeline, kPasses, kClears, kCopies, kDispatches, kUploads, kGuestWritesIgnored, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -295,6 +302,8 @@ private:
     void state(const Command& c);
     void draw(uint32_t topology, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance,
               const uint8_t* indices, uint32_t index_type, int32_t base_vertex);
+    const char* draw_body(uint32_t topology, uint32_t count, uint32_t instances, uint32_t first,
+                          uint32_t first_instance, const uint8_t* indices, uint32_t index_type, int32_t base_vertex);
     void dispatch(uint32_t x, uint32_t y, uint32_t z);
     void masked_clear(uint32_t index, const float rgba[4], uint32_t mask);
     void memory_barrier();
@@ -343,6 +352,11 @@ private:
     SetViewport viewport_{0, 0, 0, 0};
     bool viewport_set_ = false;
     DrawState draw_;
+    std::array<uint64_t, kStatCount> stats_{};
+    bool stats_on_ = false;
+    bool trace_on_ = false;  // TOAD_RENDER_TRACE
+    uint64_t traced_ = 0, traced_present_ = 0;
+    void log_stats(uint64_t presents);
 
     std::array<GpuImage, 2> shown_{};
     uint32_t shown_next_ = 0;

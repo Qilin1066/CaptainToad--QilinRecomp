@@ -1112,6 +1112,11 @@ bool Display::focused() const { return impl_->window && !impl_->background; }
 bool Display::focused() const { return impl_->window && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_INPUT_FOCUS); }
 #endif
 bool Display::in_background() const { return impl_->background; }
+float Display::refresh_rate() const {
+    if (!impl_->window) return 0.0f;
+    const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(impl_->window));
+    return mode ? mode->refresh_rate : 0.0f;
+}
 std::vector<Display::Controller> Display::controllers() const {
     std::vector<Controller> out;
     for (const Impl::Pad& pad : impl_->pads) {
