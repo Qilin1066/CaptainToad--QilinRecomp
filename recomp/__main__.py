@@ -51,6 +51,9 @@ def main():
     ap.add_argument("--name", default="main")
     ap.add_argument("--base", default="0x4000000000")
     ap.add_argument("--only", nargs="*", default=None, help="only these function addresses (debug)")
+    ap.add_argument("--dispatched", default=None,
+                    help="file of module offsets (first word of each line; # comments) whose direct calls go "
+                         "through the dispatch table, so the runtime can take them over")
     args = ap.parse_args()
     base = int(args.base, 0)
     name = args.name
@@ -62,6 +65,13 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
     e = emit.Emitter(an, prefix=name)
+    if args.dispatched:
+        with open(args.dispatched) as f:
+            for line in f:
+                word = line.split("#", 1)[0].split()
+                if word:
+                    e.dispatched.add(int(word[0], 0))
+        print(f"dispatched: {len(e.dispatched)} functions called through the table")
     funcs = an.functions
     if args.only:
         want = {int(x, 16) for x in args.only}

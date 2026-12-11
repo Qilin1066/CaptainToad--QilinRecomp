@@ -21,7 +21,9 @@
 #else
 #include <pthread.h>
 #include <signal.h>
-#include <ucontext.h>
+#if !defined(__APPLE__)
+#include <ucontext.h>  // (Darwin: ucontext_t comes with signal.h)
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>

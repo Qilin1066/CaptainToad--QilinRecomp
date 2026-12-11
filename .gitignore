@@ -47,3 +47,10 @@ compile_commands.json
 .DS_Store
 Thumbs.db
 __pycache__/
+
+# Compiler caches and scratch output left at the root by ad hoc compiles
+/a.out
+/h/
+/o/
+/z/
+/tmp/

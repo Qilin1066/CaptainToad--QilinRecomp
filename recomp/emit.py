@@ -127,6 +127,9 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
         self.cs.detail = True
         self.entries = {f.start for f in an.functions}
         self.prefix = prefix
+        # Functions the runtime may take over (its dispatch table): direct calls and tail calls to these go through
+        # nx::call too, so whatever the table holds runs.
+        self.dispatched = set()
         # Debug: NX_TRACE_SP=0xADDR,... logs SP after every instruction that changes it in those functions.
         import os
         self.trace_sp = {int(x, 16) for x in os.environ.get("NX_TRACE_SP", "").split(",") if x}
@@ -180,6 +183,8 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
         return o.imm
 
     def goto_or_tail(self, f, t):
+        if t in self.dispatched and t != f.start:
+            return f"{{ nx::call(c, {B} + {t:#x}ull); return; }}"
         if f.start <= t < f.end:
             self.labels.add(t)
             return f"goto L_{t:X};"
@@ -304,7 +309,8 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             self.setjmp_sites.append(i.address + 4)
             self.labels.add(i.address + 4)
             return f"js_[{k}].save(c); c.x[0] = 0;"
-        call = f"{self.fn(t)}(c);" if t in self.entries else f"nx::call(c, {B} + {t:#x}ull);"
+        direct = t in self.entries and t not in self.dispatched
+        call = f"{self.fn(t)}(c);" if direct else f"nx::call(c, {B} + {t:#x}ull);"
         return f"c.x[30] = {B} + {i.address + 4:#x}ull; {call}"
 
     def i_blr(self, f, i, ops):

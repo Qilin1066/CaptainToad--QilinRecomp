@@ -1,0 +1,141 @@
+// NVN entry points: nvnBootstrapLoader, nvnDeviceGetProcAddress, the driver's own procs and the call trace.
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <string_view>
+
+#include "../kernel.h"
+#include "../platform.hpp"
+#include "../process.hpp"
+#include "nvn.hpp"
+
+namespace nx::nvn {
+
+namespace {
+
+constexpr uint32_t kFullCalls = 16;  // calls of one proc traced with their arguments
+
+std::mutex g_lock;
+FILE* g_file = nullptr;
+std::map<std::string, uint64_t> g_calls;  // proc -> calls
+std::atomic<uint64_t> g_seq{0};
+
+std::string guest_str(uint64_t addr) {
+    if (!addr) return "(null)";
+    const char* s = reinterpret_cast<const char*>(addr);
+    return std::string(s, strnlen(s, 256));
+}
+
+void write_line(const char* line) {  // g_lock held
+    if (!g_file) {
+        g_file = plat::fopen_utf8(process().data + "/nvn_trace.txt", "w");
+        if (!g_file) return;
+    }
+    std::fputs(line, g_file);
+    std::fputc('\n', g_file);
+    std::fflush(g_file);
+}
+
+// A proc not implemented yet: recorded, and a neutral result. Initialize functions return NVNboolean, and false
+// would make the engine give up at its first object.
+void trace_stub(CPU& c) {
+    const char* name = hle_current_name();
+    const uint64_t seq = g_seq++;
+    uint64_t n;
+    {
+        std::lock_guard lk(g_lock);
+        n = ++g_calls[name];
+        if (n <= kFullCalls) {
+            char line[512];
+            std::snprintf(line, sizeof line, "%8llu %s(%llx, %llx, %llx, %llx, %llx) lr %s", (unsigned long long)seq,
+                          name, (unsigned long long)c.x[0], (unsigned long long)c.x[1], (unsigned long long)c.x[2],
+                          (unsigned long long)c.x[3], (unsigned long long)c.x[4], describe(c.x[30]).c_str());
+            write_line(line);
+        }
+    }
+    if (n == 1) log("nvn: first call of %s (lr %s)", name, describe(c.x[30]).c_str());
+    c.x[0] = std::strstr(name, "Initialize") ? 1 : 0;
+}
+
+// Builders, state objects and texture views only store and return fields: the driver's own code serves them.
+bool driver_serves(std::string_view name) {
+    if (!name.starts_with("nvn")) return false;
+    name.remove_prefix(3);
+    for (std::string_view state : {"BlendState", "ColorState", "DepthStencilState", "MultisampleState",
+                                   "PolygonState", "VertexAttribState", "VertexStreamState", "ChannelMaskState",
+                                   "TextureView"})
+        if (name.starts_with(state) && name.size() > state.size()) return true;
+    const size_t builder = name.find("Builder");
+    return builder != std::string_view::npos && builder > 0 && name.size() > builder + 7;
+}
+
+uint64_t proc_address(CPU& c, const std::string& name) {
+    if (name.empty()) return 0;
+    if (hle_lookup(name.c_str())) return hle_address(name.c_str());
+    if (driver_serves(name))
+        if (const uint64_t real = real_proc(c, name.c_str())) return real;
+    return hle_address_or(name.c_str(), trace_stub);
+}
+
+// PFNNVNGENERICFUNCPROC nvnBootstrapLoader(const char* name)
+void bootstrap_loader(CPU& c) {
+    const std::string name = guest_str(c.x[0]);
+    log("nvnBootstrapLoader(%s)", name.c_str());
+    c.x[0] = proc_address(c, name);
+}
+NX_HLE("nvnBootstrapLoader", bootstrap_loader);
+
+// PFNNVNGENERICFUNCPROC nvnDeviceGetProcAddress(const NVNdevice*, const char* name)
+void device_get_proc_address(CPU& c) {
+    const std::string name = guest_str(c.x[1]);
+    if (g_trace) log("nvnDeviceGetProcAddress(%s)", name.c_str());
+    c.x[0] = proc_address(c, name);
+}
+NX_HLE("nvnDeviceGetProcAddress", device_get_proc_address);
+
+}  // namespace
+
+void trace_line(const char* line) {
+    std::lock_guard lk(g_lock);
+    write_line(line);
+}
+
+uint64_t guest_call(CPU& c, uint64_t fn, std::initializer_list<uint64_t> args) {
+    uint64_t saved[31];
+    std::memcpy(saved, c.x, sizeof saved);
+    size_t k = 0;
+    for (uint64_t a : args) c.x[k++] = a;
+    call(c, fn);
+    const uint64_t r = c.x[0];
+    std::memcpy(c.x, saved, sizeof saved);
+    return r;
+}
+
+uint64_t scratch(size_t size) {
+    thread_local uint64_t page = 0;
+    if (!page) page = kernel_alloc(0x1000);
+    if (size > 0x1000) fatal("nvn scratch: %zu bytes asked", size);
+    return page;
+}
+
+uint64_t real_proc(CPU& c, const char* name) {
+    static std::mutex lock;
+    static std::map<std::string, uint64_t, std::less<>> cache;
+    static const uint64_t loader = find_symbol("nvnBootstrapLoader");  // the sdk's own export
+    std::lock_guard lk(lock);
+    if (auto it = cache.find(name); it != cache.end()) return it->second;
+    const size_t len = std::strlen(name);
+    uint64_t real = 0;
+    if (loader && len < 0x1000) {
+        const uint64_t s = scratch(len + 1);
+        std::memcpy(reinterpret_cast<void*>(s), name, len + 1);
+        real = guest_call(c, loader, {s});
+    }
+    cache.emplace(name, real);
+    return real;
+}
+
+}  // namespace nx::nvn

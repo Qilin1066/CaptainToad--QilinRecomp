@@ -311,7 +311,8 @@ if(TOAD_CORE)
     add_library(toad_core STATIC
         runtime/src/platform.cpp runtime/src/nso_image.cpp runtime/src/loader.cpp runtime/src/memory.cpp
         runtime/src/kernel.cpp runtime/src/svc_process.cpp runtime/src/ipc.cpp runtime/src/svc_misc.cpp
-        runtime/src/hle_fs.cpp runtime/src/hle_system.cpp runtime/src/hle_vi.cpp)
+        runtime/src/hle_fs.cpp runtime/src/hle_system.cpp runtime/src/hle_vi.cpp
+        runtime/src/nvn/nvn_entry.cpp runtime/src/nvn/nvn_device.cpp)
     target_include_directories(toad_core PUBLIC runtime/include PRIVATE runtime/src)
     target_link_libraries(toad_core PUBLIC qilin_paths PRIVATE qilin_warnings)
     find_package(Threads REQUIRED)
