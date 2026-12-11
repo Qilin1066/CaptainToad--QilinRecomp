@@ -4,6 +4,8 @@
 // the staging are this port's.
 #include "nx/save/import.hpp"
 
+#include "nx/save/commit.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -486,6 +488,8 @@ Result at_startup(const fs::path& data, const Environment& env, const Chooser& c
     Result r;
     r.ok = true;
     std::error_code ec;
+    // A commit cut short by a crash: finished or dropped (commit.hpp) before anything looks for the save.
+    if (std::string error; !recover(data, error)) r.message = error;
     if (import_staged(data)) {
         Found staged;
         staged.emulator = "the settings menu's import";

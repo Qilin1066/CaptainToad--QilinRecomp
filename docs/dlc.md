@@ -75,6 +75,14 @@ read, the version, and the CRC when `size` is all that was read.
 The runtime keeps the save data in `<data folder>/save` (so the file is `<data folder>/save/GameData.bin`), the data
 folder being `qilin/captaintoad` in the user's application data, or `TOAD_SAVE_DIR`.
 
+The save is committed as on the console (`runtime/save/include/nx/save/commit.hpp`, test `toad_commit_test`). The
+game's "save" mount is a working copy, `<data folder>/save.work`, made fresh from the committed save at each
+`MountSaveData` and removed at the last `Unmount`, so writes that were never committed are gone at the next mount or
+start. `CommitSaveData` copies the working copy to `save.tmp`, flushes each file and folder to the disk, renames it
+`save.new` (the commit point), then moves `save` to `save.old`, `save.new` to `save` and removes `save.old`. At the
+next start or mount, a `save.tmp` left by a crash is dropped (the save before stays) and a `save.new` is swapped in
+(the save after), so a crash leaves one save or the other, whole.
+
 ## Save import (runtime/save, `toad_save`)
 
 At the first start, before the game runs, the program looks for this game's save in the Switch emulators' folders

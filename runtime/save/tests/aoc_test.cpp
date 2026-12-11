@@ -1,6 +1,7 @@
-// Add-on content as the game asks for it (docs/dlc.md): al::FileLoader::listupAocCountent counts and lists the
+// Add-on content and the save data as the game asks for them (docs/dlc.md): al::FileLoader::listupAocCountent counts and lists the
 // installed indexes (nn::aoc), mountAOCFileDevice(1) mounts index 1 as "aoc_v1" (nn::fs::MountAddOnContent),
-// and Application::init checks for ObjectData/RisingDangerStep.szs there (the content version it accepts). Run on
+// and Application::init checks for ObjectData/RisingDangerStep.szs there (the content version it accepts); the save
+// is mounted as "save", GameData.bin written, closed and committed (nn::fs::CommitSaveData). Run on
 // made-up layouts; `toad_aoc_test --real <folder>` runs the same calls on extracted add-on content (<folder>/<title
 // id>/...) and prints what it found, file names only.
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <string>
@@ -68,6 +70,11 @@ const char* const kClose = "_ZN2nn2fs9CloseFileENS0_10FileHandleE";
 const char* const kOpenDir = "_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci";
 const char* const kReadDir = "_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl";
 const char* const kCloseDir = "_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE";
+const char* const kEnsureSave = "_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE";
+const char* const kMountSave = "_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE";
+const char* const kCommit = "_ZN2nn2fs14CommitSaveDataEPKc";
+const char* const kCreate = "_ZN2nn2fs10CreateFileEPKcl";
+const char* const kWrite = "_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE";
 
 // listupAocCountent: CountAddOnContent, then ListAddOnContent(list, 0, count).
 std::vector<int32_t> listup() {
@@ -203,6 +210,57 @@ void synthetic(const fs::path& root) {
     check(hle(kCount, {}) == 0, "another game's packs, the base id itself and beyond 0xFFF: none counted");
 }
 
+// The game's save (al::SaveDataSequence*): EnsureSaveData, MountSaveData("save"), then GameData.bin written in
+// place, closed and committed. Only a commit reaches <data>/save; what wasn't committed is gone at the next mount.
+std::string host_save(const fs::path& data) {
+    std::ifstream f(data / "save" / "GameData.bin", std::ios::binary);
+    return f ? std::string(std::istreambuf_iterator<char>(f), {}) : "(none)";
+}
+
+bool write_save(const std::string& text) {
+    uint64_t handle = 0;
+    const char* path = "save:/GameData.bin";
+    if (!exists(path) && hle(kCreate, {addr(path), text.size()}) != 0) return false;
+    if (hle(kOpen, {addr(&handle), addr(path), 2 | 4}) != 0) return false;
+    const uint32_t option = 0;
+    const bool ok = hle(kWrite, {handle, 0, addr(text.data()), text.size(), addr(&option)}) == 0;
+    hle(kClose, {handle});
+    return ok;
+}
+
+void saves(const fs::path& root) {
+    const fs::path data = root / "data";
+    nx::process().data = qilin::utf8_path(data);
+    const uint64_t uid[2] = {1, 2};
+    check(hle(kEnsureSave, {addr(uid)}) == 0, "save: EnsureSaveData");
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0, "save: MountSaveData");
+    check(uint32_t(hle(kMountSave, {addr("save"), addr(uid)})) == kMountNameAlreadyExists, "save: mounted twice");
+    check(!exists("save:/GameData.bin"), "save: none at first");
+
+    check(write_save("first"), "save: GameData.bin written");
+    check(read_file("save:/GameData.bin") == "first", "save: the game reads back what it wrote");
+    check(host_save(data) == "(none)", "save: nothing committed before the commit");
+    check(hle(kCommit, {addr("save")}) == 0, "save: CommitSaveData");
+    check(host_save(data) == "first", "save: committed");
+    check(uint32_t(hle(kCommit, {addr("rom")})) == kTargetNotFound, "save: commit on a name not mounted");
+
+    // Written, not committed, unmounted: the next mount has the committed save.
+    check(write_save("second"), "save: written again");
+    hle(kUnmount, {addr("save")});
+    check(host_save(data) == "first", "save: unmounted without a commit, the save as committed");
+    check(!fs::exists(data / "save.work"), "save: the working copy gone with the mount");
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0, "save: mounted again");
+    check(read_file("save:/GameData.bin") == "first", "save: the uncommitted write is gone");
+
+    // Written and committed: kept across a remount.
+    check(write_save("third!") && hle(kCommit, {addr("save")}) == 0, "save: written and committed");
+    hle(kUnmount, {addr("save")});
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0 && read_file("save:/GameData.bin") == "third!",
+          "save: the commit kept");
+    hle(kUnmount, {addr("save")});
+    check(host_save(data) == "third!", "save: on disk");
+}
+
 int real(const fs::path& folder) {
     std::printf("add-on content in %s:\n", qilin::utf8_path(folder).c_str());
     nx::process().aoc.clear();
@@ -246,6 +304,7 @@ int main(int argc, char** argv) {
     const fs::path root = fs::temp_directory_path() / ("toad_aoc_test_" + std::to_string(std::random_device{}()));
     fs::remove_all(root, ec);
     synthetic(root);
+    saves(root);
     fs::remove_all(root, ec);
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

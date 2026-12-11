@@ -1,0 +1,213 @@
+// The save data's commit (commit.hpp) on made-up saves: the working copy and what a mount sees, a commit, a crash
+// between writing and committing, and a crash at every step of a commit (the commit stopped there, then the next
+// start's recovery): the save is always the one before or the one after, whole.
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <optional>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "nx/save/commit.hpp"
+#include "nx/save/import.hpp"
+
+namespace fs = std::filesystem;
+using namespace nx::save;
+
+namespace {
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+        failures++;
+    }
+}
+
+// A save: each file's path (from the save's root, '/'-separated) and contents.
+using Tree = std::map<std::string, std::string>;
+
+Tree read_tree(const fs::path& root) {
+    Tree t;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file()) continue;
+        std::ifstream f(it->path(), std::ios::binary);
+        t[it->path().lexically_relative(root).generic_string()] =
+            std::string(std::istreambuf_iterator<char>(f), {});
+    }
+    return t;
+}
+
+void write_tree(const fs::path& root, const Tree& t) {
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    for (const auto& [name, text] : t) {
+        const fs::path p = root / fs::path(name);
+        fs::create_directories(p.parent_path());
+        std::ofstream(p, std::ios::binary) << text;
+    }
+}
+
+bool leftovers(const fs::path& data) {
+    return fs::exists(data / "save.tmp") || fs::exists(data / "save.new") || fs::exists(data / "save.old");
+}
+
+std::string describe(const Tree& t) {
+    std::string s = "{";
+    for (const auto& [name, text] : t) s += " " + name + "=" + text.substr(0, 12);
+    return s + " }";
+}
+
+// The save before and after: a file changed, one dropped, one added, one in a folder.
+const Tree kBefore = {{"GameData.bin", std::string(0x8000, 'a')}, {"Old.bin", "old"}, {"Sub/Inner.bin", "inner 1"}};
+const Tree kAfter = {{"GameData.bin", std::string(0x8000, 'b')}, {"New.bin", "new"}, {"Sub/Inner.bin", "inner 2"}};
+
+// The game running on `data`: a mount (open_working), then its writes.
+void play(const fs::path& data, const Tree& writes) {
+    std::string error;
+    check(open_working(data, error), "mount: " + error);
+    write_tree(working_folder(data), writes);
+}
+
+// A start of the program after a crash, then the save it finds.
+Tree restart(const fs::path& data) {
+    std::string error;
+    check(recover(data, error), "recover: " + error);
+    check(!leftovers(data), "recover: nothing left but the save");
+    return read_tree(save_folder(data));
+}
+
+void basics(const fs::path& root) {
+    const fs::path data = root / "basics";
+    std::string error;
+
+    // The first mount: an empty save and an empty working copy.
+    check(open_working(data, error), "first mount: " + error);
+    check(fs::is_directory(save_folder(data)) && read_tree(save_folder(data)).empty(), "first mount: an empty save");
+    check(fs::is_directory(working_folder(data)) && read_tree(working_folder(data)).empty(), "first mount: an empty copy");
+
+    // Written, not committed: the save is untouched, and the next mount doesn't see it.
+    write_tree(working_folder(data), kBefore);
+    check(read_tree(save_folder(data)).empty(), "written: the save untouched until the commit");
+    check(open_working(data, error) && read_tree(working_folder(data)).empty(), "remount: the uncommitted writes are gone");
+
+    // Committed: the save is the working copy; the working copy stays as it was.
+    write_tree(working_folder(data), kBefore);
+    check(commit(data, error) && error.empty(), "commit: " + error);
+    check(read_tree(save_folder(data)) == kBefore, "commit: the save is what was written");
+    check(read_tree(working_folder(data)) == kBefore, "commit: the working copy as it was");
+    check(!leftovers(data), "commit: nothing left but the save and the copy");
+
+    // A second commit over the first (files changed, dropped and added).
+    write_tree(working_folder(data), kAfter);
+    check(commit(data, error) && error.empty(), "second commit: " + error);
+    check(read_tree(save_folder(data)) == kAfter, "second commit: the save is the second one, nothing of the first");
+    check(!leftovers(data), "second commit: nothing left");
+
+    // The next mount: the committed save.
+    check(open_working(data, error) && read_tree(working_folder(data)) == kAfter, "mount: the committed save");
+
+    // No working copy: no commit, the save untouched.
+    fs::remove_all(working_folder(data));
+    check(!commit(data, error) && !error.empty(), "commit without a working copy: refused, with a reason");
+    check(read_tree(save_folder(data)) == kAfter, "commit without a working copy: the save untouched");
+}
+
+// The program dies after the game wrote its save and before it committed: the next start has the save before.
+void crash_before_commit(const fs::path& root) {
+    const fs::path data = root / "before-commit";
+    std::string error;
+    play(data, kBefore);
+    check(commit(data, error), "crash before commit: the first save: " + error);
+    play(data, kAfter);  // and the program dies here
+    check(restart(data) == kBefore, "crash before commit: the save before");
+    check(open_working(data, error) && read_tree(working_folder(data)) == kBefore,
+          "crash before commit: the next mount sees the save before");
+}
+
+// The program dies at the n-th step of a commit, for every n: the next start has the save before (stopped before
+// save.new was complete) or the save after (from there on), whole either way. `first`: no save before it.
+void crash_in_commit(const fs::path& root, bool first) {
+    const Tree before = first ? Tree{} : kBefore;
+    for (int at = 0;; at++) {
+        const fs::path data = root / ((first ? "first-" : "in-commit-") + std::to_string(at));
+        std::string error;
+        if (!first) {
+            play(data, kBefore);
+            check(commit(data, error), "crash in commit: the first save: " + error);
+        }
+        play(data, kAfter);
+        int steps = 0;
+        std::optional<Step> died;
+        const bool done = commit(data, error, [&](Step s) {
+            if (steps++ != at) return true;
+            died = s;  // the program dies here
+            return false;
+        });
+        const std::string where = (first ? "first commit, crash at step " : "crash at step ") + std::to_string(at);
+        if (done) {  // ran past the last step: every step has had its crash
+            // 3 files copied, copied, complete, old_aside, new_in_place
+            check(at == 7 && read_tree(save_folder(data)) == kAfter && !leftovers(data), where + ": commit finished");
+            break;
+        }
+        check(error.empty(), where + ": a crash, not an error: " + error);
+        const Tree found = restart(data);
+        // From `complete` on (save.new is there), the commit happened.
+        const bool after = died && (*died == Step::complete || *died == Step::old_aside || *died == Step::new_in_place);
+        check(found == (after ? kAfter : before), where + ": the save is " + describe(found));
+        check(open_working(data, error) && read_tree(working_folder(data)) == found,
+              where + ": the next mount sees the same save");
+        if (at > 64) {
+            check(false, where + ": a commit that never ends");
+            break;
+        }
+    }
+}
+
+// Folders a commit cut short can leave, by hand: each put right by the next start.
+void leftover_states(const fs::path& root) {
+    const auto setup = [&](const std::string& name, const Tree* save, const Tree* tmp, const Tree* next, const Tree* old) {
+        const fs::path data = root / name;
+        if (save) write_tree(save_folder(data), *save);
+        if (tmp) write_tree(data / "save.tmp", *tmp);
+        if (next) write_tree(data / "save.new", *next);
+        if (old) write_tree(data / "save.old", *old);
+        return data;
+    };
+    const Tree torn = {{"GameData.bin", "torn"}};
+    check(restart(setup("torn-tmp", &kBefore, &torn, nullptr, nullptr)) == kBefore, "a half-copied save.tmp: dropped");
+    check(restart(setup("new-ready", &kBefore, nullptr, &kAfter, nullptr)) == kAfter, "save.new complete: swapped in");
+    check(restart(setup("old-aside", nullptr, nullptr, &kAfter, &kBefore)) == kAfter, "save moved aside: save.new put in");
+    check(restart(setup("old-left", &kAfter, nullptr, nullptr, &kBefore)) == kAfter, "save.old left behind: removed");
+    check(restart(setup("only-old", nullptr, nullptr, nullptr, &kBefore)) == kBefore, "only save.old: it's the save");
+    check(restart(setup("tmp-and-new", &kBefore, &torn, &kAfter, nullptr)) == kAfter,
+          "save.tmp and a complete save.new: the new one");
+    check(restart(setup("nothing", nullptr, nullptr, nullptr, nullptr)).empty(), "nothing: no save");
+}
+
+}  // namespace
+
+int main() {
+    std::error_code ec;
+    const fs::path root = fs::temp_directory_path() / ("toad_commit_test_" + std::to_string(std::random_device{}()));
+    fs::remove_all(root, ec);
+    basics(root);
+    crash_before_commit(root);
+    crash_in_commit(root, false);
+    crash_in_commit(root, true);
+    leftover_states(root);
+    fs::remove_all(root, ec);
+    if (failures) {
+        std::fprintf(stderr, "%d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("toad_commit_test: ok\n");
+    return 0;
+}

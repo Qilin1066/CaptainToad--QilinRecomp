@@ -1,5 +1,7 @@
 // nn::fs for the game: its RomFS, its save data and its add-on content as host folders (process.hpp). The game
-// mounts each under a name of its choosing ("rom:/...", "save:/...") and every path it opens starts with one.
+// mounts each under a name of its choosing ("rom:/...", "save:/...") and every path it opens starts with one. The
+// save data is committed as on the console (runtime/save, commit.hpp): the mount is a working copy, and
+// CommitSaveData makes it the save in one step.
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -12,6 +14,8 @@
 #include <vector>
 
 #include <nx/runtime.h>
+#include <nx/save/commit.hpp>
+#include <nx/save/import.hpp>
 
 #include <qilin/path.hpp>
 
@@ -37,6 +41,7 @@ constexpr uint64_t kAocBase = 0x01009BF0072D5000ull;  // add-on content title id
 struct Mount {
     stdfs::path root;
     bool writable = false;
+    bool save = false;  // the save data's working copy (CommitSaveData)
 };
 
 struct File {
@@ -83,15 +88,25 @@ std::optional<std::pair<stdfs::path, bool>> resolve(const char* guest) {
     return std::pair{out, it->second.writable};
 }
 
-uint32_t mount(const char* name, stdfs::path root, bool writable) {
-    std::lock_guard lk(g_lock);
+uint32_t mount_locked(const char* name, stdfs::path root, bool writable, bool save = false) {
     if (g_mounts.contains(name)) return kMountNameAlreadyExists;
     log("fs: mount %s: -> %s%s", name, qilin::utf8_path(root).c_str(), writable ? " (writable)" : "");
-    g_mounts[name] = {std::move(root), writable};
+    g_mounts[name] = {std::move(root), writable, save};
     return 0;
 }
 
-stdfs::path save_root() { return qilin::native_path(process().data) / "save"; }
+uint32_t mount(const char* name, stdfs::path root, bool writable) {
+    std::lock_guard lk(g_lock);
+    return mount_locked(name, std::move(root), writable);
+}
+
+stdfs::path data_root() { return qilin::native_path(process().data); }
+
+bool save_mounted() {
+    for (const auto& [name, m] : g_mounts)
+        if (m.save) return true;
+    return false;
+}
 
 // ---- mounts ---------------------------------------------------------------------------------------------------
 
@@ -104,25 +119,58 @@ NX_HLE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", query_mount_rom_cache_size);
 void mount_rom(CPU& c) { c.x[0] = mount(str(c.x[0]), qilin::native_path(process().romfs), false); }
 NX_HLE("_ZN2nn2fs8MountRomEPKcPvm", mount_rom);
 
+// Makes the (empty) save data if there's none, after finishing or dropping a commit a crash cut short.
 void ensure_save_data(CPU& c) {
+    std::lock_guard lk(g_lock);
     std::error_code ec;
-    stdfs::create_directories(save_root(), ec);
+    stdfs::create_directories(data_root(), ec);
+    std::string error;
+    if (!save_mounted() && !save::recover(data_root(), error)) log("fs: EnsureSaveData: %s", error.c_str());
+    stdfs::create_directories(save::save_folder(data_root()), ec);
     c.x[0] = ec ? kTargetLocked : 0;
 }
 NX_HLE("_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE", ensure_save_data);
 
+// The mount is a fresh working copy of the committed save: what was written and never committed, before this
+// mount, is gone (as on the console, where it's dropped at unmount or a restart).
 void mount_save_data(CPU& c) {
-    std::error_code ec;
-    stdfs::create_directories(save_root(), ec);
-    c.x[0] = mount(str(c.x[0]), save_root(), true);
+    std::lock_guard lk(g_lock);
+    if (g_mounts.contains(str(c.x[0]))) {
+        c.x[0] = kMountNameAlreadyExists;
+        return;
+    }
+    if (!save_mounted()) {
+        std::error_code ec;
+        stdfs::create_directories(data_root(), ec);
+        std::string error;
+        if (!save::open_working(data_root(), error)) {
+            log("fs: MountSaveData(%s): %s", str(c.x[0]), error.c_str());
+            c.x[0] = kTargetLocked;
+            return;
+        }
+    }
+    c.x[0] = mount_locked(str(c.x[0]), save::working_folder(data_root()), true, true);
 }
 NX_HLE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", mount_save_data);
 
-// Writes go straight to the files; committing only makes sure they reached the disk.
+// The working copy becomes the committed save, in one step (commit.hpp). Files still open for writing are taken
+// as they are now (the console refuses the commit; the game closes its file first).
 void commit_save_data(CPU& c) {
     std::lock_guard lk(g_lock);
+    auto it = g_mounts.find(str(c.x[0]));
+    if (it == g_mounts.end()) {
+        c.x[0] = kTargetNotFound;
+        return;
+    }
+    if (!it->second.save) {
+        c.x[0] = kUnsupportedOperation;
+        return;
+    }
     for (auto& [handle, file] : g_files) std::fflush(file.f);
-    c.x[0] = 0;
+    std::string error;
+    const bool ok = save::commit(data_root(), error);
+    if (!error.empty()) log("fs: CommitSaveData(%s): %s", str(c.x[0]), error.c_str());
+    c.x[0] = ok ? 0 : kTargetLocked;
 }
 NX_HLE("_ZN2nn2fs14CommitSaveDataEPKc", commit_save_data);
 
@@ -144,9 +192,17 @@ void mount_aoc(CPU& c) {
 }
 NX_HLE("_ZN2nn2fs17MountAddOnContentEPKciPvm", mount_aoc);
 
+// The save's working copy goes with its last mount: what wasn't committed is dropped.
 void unmount(CPU& c) {
     std::lock_guard lk(g_lock);
-    g_mounts.erase(str(c.x[0]));
+    auto it = g_mounts.find(str(c.x[0]));
+    if (it == g_mounts.end()) return;
+    const bool was_save = it->second.save;
+    g_mounts.erase(it);
+    if (was_save && !save_mounted()) {
+        std::error_code ec;
+        stdfs::remove_all(save::working_folder(data_root()), ec);
+    }
 }
 NX_HLE("_ZN2nn2fs7UnmountEPKc", unmount);
 
