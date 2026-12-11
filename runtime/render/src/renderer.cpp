@@ -138,7 +138,12 @@ Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(disp
             }
             if (*end != '@') break;
             const uint64_t at = std::strtoull(end + 1, &end, 10);
-            input_dumps_.push_back({id, at});
+            DumpRequest r{id, at};
+            if (*end == '/') {
+                r.from = uint32_t(std::strtoul(end + 1, &end, 10));
+                r.to = *end == '-' ? uint32_t(std::strtoul(end + 1, &end, 10)) : UINT32_MAX;
+            }
+            input_dumps_.push_back(r);
             p = *end == ',' ? end + 1 : end;
         }
     auto pci = vk<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);

@@ -183,17 +183,19 @@ void Replayer::record_dumps(uint64_t present) {
 
 void Replayer::dump_inputs(const char* outcome) {
     const uint64_t present = presents_seen_ + 1;  // the present this draw goes to
-    bool wanted = false;
+    const DumpRequest* wanted = nullptr;
+    TextureId target = 0;
     for (const DumpRequest& r : input_dumps_) {
         if (r.present != present) continue;
         for (TextureId c : targets_.colors) {
             if (!c) continue;
             const auto t = textures().find(c);
-            if (r.id ? c == r.id : t != textures().end() && t->second.desc.window) wanted = true;
+            if (r.id ? c == r.id : t != textures().end() && t->second.desc.window) wanted = &r, target = c;
         }
     }
-    if (!wanted || input_draws_ >= 64) return;
+    if (!wanted || input_draws_ >= 1024) return;
     const uint32_t n = input_draws_++;
+    const bool dump = n >= wanted->from && n <= wanted->to;
     Program* p = program(draw_.program);
     if (!p) return;
     std::vector<TexUse> uses;
@@ -203,14 +205,16 @@ void Replayer::dump_inputs(const char* outcome) {
     for (const TexUse& u : uses) {
         if (!u.id) continue;
         const auto t = textures().find(u.id);
-        char buf[160];
-        std::snprintf(buf, sizeof buf, " %s%llx (set %u binding %u, vk %d %ux%u)", u.storage ? "image " : "",
-                      static_cast<unsigned long long>(u.id), u.set, u.binding,
-                      t == textures().end() ? -1 : int(t->second.gpu.format),
-                      t == textures().end() ? 0 : t->second.desc.width, t == textures().end() ? 0 : t->second.desc.height);
+        char buf[224];
+        std::snprintf(buf, sizeof buf, " %s%llx (set %u binding %u type %x, vk %d %ux%u layers %u levels %u)",
+                      u.storage ? "image " : "", static_cast<unsigned long long>(u.id), u.set, u.binding,
+                      u.sampler_type, t == textures().end() ? -1 : int(t->second.gpu.format),
+                      t == textures().end() ? 0 : t->second.desc.width, t == textures().end() ? 0 : t->second.desc.height,
+                      t == textures().end() ? 0 : t->second.gpu.layers, t == textures().end() ? 0 : t->second.gpu.levels);
         line += buf;
     }
     std::fprintf(stderr, "%s\n", line.c_str());
+    if (!dump) return;
     end_pass();
     const std::string prefix = "render_" + std::to_string(present) + "_d" + (n < 10 ? "0" : "") + std::to_string(n);
     for (const TexUse& u : uses) {
@@ -219,8 +223,7 @@ void Replayer::dump_inputs(const char* outcome) {
         inputs_dumped_.push_back(u.id);
         record_dump(u.id, prefix + "_in_" + hex(u.id));
     }
-    for (TextureId c : targets_.colors)
-        if (c) record_dump(c, prefix + "_out_" + hex(c));
+    record_dump(target, prefix + "_out_" + hex(target));  // (the other targets of a multiple-target pass: not)
 }
 
 void Replayer::write_dumps() {
