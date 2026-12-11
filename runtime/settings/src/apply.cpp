@@ -9,6 +9,8 @@
 
 namespace nx::settings {
 
+static_assert(kRecentreBit == nx::hid::kPadRecentre, "the recentre control's bit is runtime/hid's");
+
 namespace {
 
 // (Recursive: a hook may ask for applied().)
@@ -43,6 +45,9 @@ nx::hid::Config hid_config_of(const Settings& s, bool handheld) {
     c.mouse_gyro = s.mouse_gyro;
     c.mouse_gyro_turns = float(s.gyro_sensitivity) / 100.0f;
     c.rumble = s.rumble_strength > 0;
+    c.motion = s.motion_controls;
+    c.stick_motion = s.stick_motion;
+    c.keyboard_player = s.keyboard_player;
     return c;
 }
 

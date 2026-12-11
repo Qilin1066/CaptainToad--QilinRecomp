@@ -70,7 +70,7 @@ void vibrate(uint32_t handle, const VibrationValue& v) {
     auto& told = g_graph.told[size_t(player)];
     if (told[0] == lo && told[1] == hi) return;
     told = {lo, hi};
-    if (cfg().rumble && source()) source()->rumble(player, lo, hi);
+    if (const int host = host_of(player); cfg().rumble && source() && host >= 0) source()->rumble(host, lo, hi);
 }
 
 // ---- Objects -------------------------------------------------------------------------------------------------

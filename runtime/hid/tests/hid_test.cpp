@@ -37,6 +37,8 @@ struct Fake : PadSource {
     float mx = 0, my = 0;
     int rumbles = 0, rumble_player = -1;
     float lo = -1, hi = -1;
+    bool can_split = false;
+    PadState keyboard{}, controller{};
 
     PadState pad(int player) const override { return player >= 0 && player < 4 ? pads[player] : PadState{}; }
     bool touch(float& x, float& y) const override {
@@ -52,6 +54,11 @@ struct Fake : PadSource {
         return out;
     }
     bool connected(int player) const override { return player >= 0 && player < 4 && present[player]; }
+    bool split(PadState& k, PadState& c) const override {
+        if (!can_split) return false;
+        k = keyboard, c = controller;
+        return true;
+    }
     bool mouse(float& x, float& y, bool& l, bool& r) const override {
         if (!has_mouse) return false;
         x = mx, y = my, l = left, r = right;
@@ -174,6 +181,36 @@ void motion_tests() {
     for (int k = 0; k < 2000; ++k) f.update(up, 0.01f, false);
     f.direction(d);
     check(near3(d[1], 0, 1, 0), "without correction the accelerometer is ignored");
+
+    // Recentre: turned a fifth of a turn about the vertical and tipped up an eighth about x, then recentred.
+    {
+    MotionFusion rc;
+    MotionSample turn;
+    turn.angular_velocity = {0, 0, 0.2f};
+    for (int k = 0; k < 1000; ++k) rc.update(turn, 0.001f, false);
+    MotionSample pitch;
+    pitch.angular_velocity = {0.125f, 0, 0};
+    for (int k = 0; k < 1000; ++k) rc.update(pitch, 0.001f, false);
+    const Float3 g0 = rc.gravity();
+    rc.direction(d);
+    check(std::fabs(d[1].x) > 0.5f, "recentre: turned away first");
+    rc.recentre(false);
+    rc.direction(d);
+    check(near(d[1].x, 0, 1e-3f) && d[1].y > 0.6f && near(d[1].z, std::sin(0.785398f), 2e-3f), "recentre: facing ahead, still tipped up");
+    check(near3(rc.gravity(), g0.x, g0.y, g0.z), "recentre: the tilt (gravity) as it was");
+    check(near(rc.angle().z, 0) && near(rc.angle().x, 0.125f), "recentre: the angle's turn about z taken out");
+    MotionFusion upright;  // its top straight up: the right side says the heading
+    MotionSample stand;
+    stand.angular_velocity = {0.25f, 0, 0};
+    for (int k = 0; k < 1000; ++k) upright.update(turn, 0.001f, false);
+    for (int k = 0; k < 1000; ++k) upright.update(stand, 0.001f, false);
+    upright.recentre(false);
+    upright.direction(d);
+    check(near(d[0].y, 0, 1e-3f) && d[0].x > 0.99f, "recentre: pointing up, the right side faces right again");
+    rc.recentre(true);
+    rc.direction(d);
+    check(near3(d[0], 1, 0, 0) && near3(d[1], 0, 1, 0), "recentre level: everything taken out");
+    }
 }
 
 std::vector<uint8_t> bnvib(const std::vector<std::array<uint8_t, 4>>& samples, int loop_start = -1, int loop_end = 0,
@@ -289,7 +326,7 @@ void npad_tests(Fake& fake) {
     hle("_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", kStyleJoyDual | kStyleJoyLeft | kStyleJoyRight);
     check(hle(kGetStyleSet, addr(&no1)) == kStyleJoyDual, "without Pro Controllers: Joy-Con, as a pair");
     hle("_ZN2nn3hid30SetNpadJoyAssignmentModeSingleERKj", addr(&no1));
-    check(hle(kGetStyleSet, addr(&no1)) == kStyleJoyRight, "single assignment: one Joy-Con");
+    check(hle(kGetStyleSet, addr(&no1)) == kStyleJoyLeft, "single assignment: No1 keeps a pair's left Joy-Con");
     check(hle("_ZN2nn3hid20GetNpadJoyAssignmentERKj", addr(&no1)) == 1, "assignment read back");
     const uint32_t no2 = 1;
     check(hle(kGetStyleSet, addr(&no2)) == 0, "a player without a controller");
@@ -585,6 +622,94 @@ void coverage_test() {
 
 }  // namespace
 
+// The game's two-player mode (SharedPlayDirector::setEnableSharedPlay): single Joy-Con only, held sideways, No1
+// and No2 assigned single; then the controller applet for exactly two.
+void coop_tests(Fake& fake) {
+    Config cfg;  // handheld
+    set_config(cfg);
+    reset();
+    const uint32_t handheld = kNpadHandheld, no1 = kNpadNo1, no2 = 1;
+    constexpr const char* kSetStyles = "_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE";
+    constexpr const char* kSingle = "_ZN2nn3hid30SetNpadJoyAssignmentModeSingleERKj";
+    constexpr const char* kApplet = "_ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE";
+    hle("_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE", 1);
+    hle(kSetStyles, kStyleJoyLeft | kStyleJoyRight);
+    hle(kSingle, addr(&no1));
+    hle(kSingle, addr(&no2));
+    check(hle(kGetStyleSet, addr(&handheld)) == 0 && hle(kGetStyleSet, addr(&no1)) == kStyleJoyLeft,
+          "two players, handheld: off the console, the first player a left Joy-Con on No1");
+    check(seating().wanted == 2 && !seating().keyboard_split, "two players wanted");
+    check(hle(kGetStyleSet, addr(&no2)) == 0, "no second controller yet");
+
+    uint8_t arg[kControllerSupportArgSize]{};
+    arg[0] = 2, arg[1] = 2, arg[5] = 0;  // min, max (as ControllerConnectChecker asks)
+    ControllerSupportResultInfo res{};
+    // The game adds the Handheld style for the applet's time, then puts its own back.
+    hle(kSetStyles, kStyleJoyLeft | kStyleJoyRight | kStyleHandheld);
+    check(hle(kApplet, addr(&res), addr(arg)) == kResultControllerSupportCanceled, "applet: one player of two is cancelled");
+    hle(kSetStyles, kStyleJoyLeft | kStyleJoyRight);
+
+    // One controller and the keyboard: split.
+    fake.can_split = true;
+    fake.keyboard = {}, fake.controller = {};
+    fake.keyboard.buttons = qilin::host::kPadB;     // the keyboard's A
+    fake.controller.buttons = qilin::host::kPadA;   // the controller's bottom button
+    fake.controller.right_x = 1.0f;
+    hle(kSetStyles, kStyleJoyLeft | kStyleJoyRight | kStyleHandheld);
+    check(hle(kApplet, addr(&res), addr(arg)) == 0 && res.player_count == 2, "applet: the keyboard and a controller are two");
+    hle(kSetStyles, kStyleJoyLeft | kStyleJoyRight);
+    check(seating().keyboard_split, "the keyboard is player one");
+    check(hle(kGetStyleSet, addr(&no2)) == kStyleJoyRight, "the controller is a right Joy-Con on No2");
+    NpadState st[2]{};
+    hle("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", addr(st), 1, addr(&no1));
+    check(st[0].buttons == kNpadDown, "player one: the keyboard's A, on a sideways left Joy-Con, is its right button");
+    hle("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", addr(st), 1, addr(&no2));
+    check(st[0].buttons == kNpadA && st[0].right.x == 0, "player two: the controller's bottom button is A; its right stick isn't the Joy-Con's");
+
+    // Player two's right stick turns its sensor (the controller has no gyro).
+    uint32_t h[2]{};
+    check(hle("_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",
+              addr(h), 2, addr(&no2), kStyleJoyRight) == 1 && unpack(h[0]).device == 1, "a right Joy-Con: one sensor");
+    constexpr const char* get = "_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxisSensorHandleE";
+    SixAxisSensorState s[2]{};
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    check(hle(get, addr(s), 1, addr(&h[0])) == 1 && near3(s[0].angular_velocity, 0, 0, -0.5f), "right stick right: turning about -z");
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    hle(get, addr(s), 1, addr(&h[0]));
+    check(s[0].angle.z < -0.005f, "the angle follows");
+    // Recentred by its press.
+    fake.controller.right_x = 0;
+    fake.controller.buttons = kPadRecentre;
+    hle("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", addr(st), 1, addr(&no2));
+    check(st[0].buttons == 0, "the recentre press isn't the game's");
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    hle(get, addr(s), 1, addr(&h[0]));
+    check(near(s[0].angle.z, 0) && near3(s[0].direction[1], 0, 1, 0), "recentred: level and ahead");
+    fake.controller.buttons = 0;
+
+    // Rumble on player two goes to the controller (the host's first).
+    uint32_t vh[2]{};
+    hle("_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",
+        addr(vh), 2, addr(&no2), kStyleJoyRight);
+    const VibrationValue strong{0.8f, 160.0f, 0.5f, 320.0f};
+    fake.rumble_player = -1;
+    hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&vh[0]), addr(&strong));
+    check(fake.rumble_player == 0, "player two's rumble on the controller");
+
+    // A second controller arrives: no split, the controllers are the players again.
+    fake.can_split = false;
+    fake.present[1] = true;
+    check(!seating().keyboard_split && hle(kGetStyleSet, addr(&no2)) == kStyleJoyRight, "two controllers: no split");
+    fake.present[1] = false;
+
+    // Back to one player: the console's npad again.
+    hle(kSetStyles, kStyleFullKey | kStyleHandheld | kStyleJoyDual);
+    hle("_ZN2nn3hid28SetNpadJoyAssignmentModeDualERKj", addr(&no1));
+    hle("_ZN2nn3hid28SetNpadJoyAssignmentModeDualERKj", addr(&no2));
+    check(seating().wanted == 1 && hle(kGetStyleSet, addr(&handheld)) == kStyleHandheld, "one player: on the console again");
+    fake.keyboard = {}, fake.controller = {};
+}
+
 int main() {
     Fake fake;
     set_pad_source(&fake);
@@ -595,6 +720,7 @@ int main() {
     touch_tests(fake);
     sixaxis_tests(fake);
     vibration_tests(fake);
+    coop_tests(fake);
     nfp_tests();
     coverage_test();
     set_pad_source(nullptr);

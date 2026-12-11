@@ -103,6 +103,8 @@ static void test_round_trip() {
     s.controller1 = "usb:045e:028e#1", s.controller2 = "bt:054c:0ce6";
     s.stick_threshold = 30, s.trigger_threshold = 70, s.rumble_strength = 0;
     s.motion_controls = false, s.stick_pointer = false;
+    s.stick_motion = false, s.keyboard_player = false;
+    s.controls[kCtlRecentre] = {{Binding::kPad, host::kPadBack, {}}};
     s.pointer_toggle = kCtlMinus, s.pointer_touch = kCtlZR, s.pointer_speed = 250;
     s.mouse_gyro = false, s.gyro_sensitivity = 60, s.mouse_camera = true, s.mouse_sensitivity = 300;
     s.controls[kCtlA] = {{Binding::kKey, 0, ","}, {Binding::kPad, host::kPadGuide, {}}, {Binding::kKey, 0, "Keypad #"}};
@@ -118,6 +120,8 @@ static void test_round_trip() {
     check(back.monitor == s.monitor && back.gpu == s.gpu, "quoted values round-trip");
     check(back.controls[kCtlA].size() == 3 && back.controls[kCtlA][0].key == ",", "the comma key round-trips");
     check(back.controls[kCtlB].empty(), "an unused control round-trips");
+    check(has_line(text, "recentre = pad:Back") && default_settings().controls[kCtlRecentre].size() == 1,
+          "the recentre control is written; T by default");
     check(has_line(text, "b ="), "an unused control is written empty");
     check(settings_text(back) == text, "the text is stable");
 }

@@ -76,6 +76,11 @@ struct Settings {
     unsigned stick_threshold = 50, trigger_threshold = 50;  // percent, 5-95: past this a stick or trigger presses
     unsigned rumble_strength = 100;  // percent; 0 is off
     bool motion_controls = true;     // a controller's own gyro and accelerometer are the six-axis sensor
+    // A controller without motion sensors turns the six-axis sensor with its right stick while the game reads it as
+    // one Joy-Con held sideways (the two-player mode: that has one stick, the host's left one).
+    bool stick_motion = true;
+    // The two-player mode with one controller: the keyboard is player one and the controller player two.
+    bool keyboard_player = true;
     // The touch screen from the right stick (handheld): pointer_toggle's control turns it on and off, the stick moves
     // it at pointer_speed percent of the picture's width a second, pointer_touch's control touches. Docked the stick
     // turns the six-axis sensor instead while it's on.

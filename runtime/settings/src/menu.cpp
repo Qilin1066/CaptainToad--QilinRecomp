@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "nx/hid/hid.hpp"
 #include "nx/settings/apply.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/path.hpp"
@@ -361,18 +362,41 @@ void Menu::tick() {
     }
     if (hint_ && SDL_GetTicks() >= hint_until_) hint_ = false;
     const bool banner = SDL_GetTicks() < banner_until_;
-    if (hint_ || banner || s_.performance_overlay) {
+    float pointer_x = 0, pointer_y = 0;
+    const bool pointer = nx::hid::stick_pointer(pointer_x, pointer_y);
+    if (hint_ || banner || s_.performance_overlay || pointer) {
         follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
         if (hint_ || banner) draw_hint();
         if (s_.performance_overlay) draw_frame_times();
+        if (pointer) draw_pointer(pointer_x, pointer_y);
         ImGui::Render();
         drawn_ = true;
         return;
     }
     drawn_ = false;
+}
+
+void Menu::draw_pointer(float x, float y) {
+    // The picture's place in the window: its shown size, centred (as the display places it), in ImGui's units.
+    auto* window = static_cast<SDL_Window*>(display_.sdl_window());
+    int w = 0, h = 0;
+    if (!window || !SDL_GetWindowSizeInPixels(window, &w, &h) || w <= 0 || h <= 0) return;
+    float aspect = display_aspect_of(s_, float(w) / float(h));
+    if (!(aspect > 0.0f)) aspect = 16.0f / 9.0f;
+    const VkExtent2D e = display_.shown_extent(aspect, s_.mode == Mode::handheld ? 720u : 1080u);
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float to_ui = vp->Size.x / float(w);
+    const float left = (float(w) - float(e.width)) * 0.5f, top = (float(h) - float(e.height)) * 0.5f;
+    const ImVec2 at(vp->Pos.x + (left + (x + 1.0f) * 0.5f * float(e.width)) * to_ui,
+                    vp->Pos.y + (top + (1.0f - y) * 0.5f * float(e.height)) * to_ui);
+    const float r = std::max(6.0f, float(e.height) * 0.012f * to_ui);
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    dl->AddCircleFilled(at, r, IM_COL32(255, 255, 255, 170));
+    dl->AddCircle(at, r, IM_COL32(20, 20, 20, 230), 0, 2.0f);
+    dl->AddCircleFilled(at, r * 0.3f, IM_COL32(230, 40, 40, 230));
 }
 
 void Menu::draw_frame_times() {
@@ -493,7 +517,13 @@ void Menu::controls_page() {
     percent("Trigger press threshold", s_.trigger_threshold, 5, 95);
     percent("Rumble strength", s_.rumble_strength, 0, 100);
     ImGui::Checkbox("Motion controls", &s_.motion_controls);
-    tooltip("A controller with motion sensors (DualSense, DualShock 4, Switch Pro, Joy-Con) is the Switch's motion sensor.");
+    tooltip("A controller with motion sensors (DualSense, DualShock 4, Switch Pro, Joy-Con) is the Switch's motion sensor. "
+            "The Recentre control (below) faces it ahead again.");
+    ImGui::Checkbox("Right stick turns the motion sensor (two players)", &s_.stick_motion);
+    tooltip("A controller without motion sensors aims with its right stick while the game reads it as one Joy-Con held "
+            "sideways, as in the two-player mode.");
+    ImGui::Checkbox("Keyboard is player one when there's one controller", &s_.keyboard_player);
+    tooltip("The two-player mode with a single controller: the keyboard plays the first player, the controller the second.");
 
     ImGui::SeparatorText("Touch screen and motion");
     ImGui::TextDisabled("The mouse is the touch screen: its left button touches.");
