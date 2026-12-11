@@ -1,0 +1,39 @@
+Ryubing shader translator, SPIR-V back end: Maxwell's float saturate, FMNMX and the unsigned F2I clamp drop NaN
+(.SAT maps NaN to 0, FMNMX returns the non-NaN operand), but GLSL.std.450 FClamp/FMin/FMax leave NaN undefined.
+Float Clamp/Minimum/Maximum now use NClamp/NMin/NMax.
+Adapted from a patch of the same purpose (MIT, see THIRD-PARTY-NOTICES.md). Applied by tools/gpu/build_shader_cache.py
+to a copy of the source; the context lines are Ryubing's (MIT).
+
+--- a/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
++++ b/src/Ryujinx.Graphics.Shader/CodeGen/Spirv/Instructions.cs
+@@ -333,7 +333,9 @@
+ 
+         private static OperationResult GenerateClamp(CodeGenContext context, AstOperation operation)
+         {
+-            return GenerateTernary(context, operation, context.Delegates.GlslFClamp, context.Delegates.GlslSClamp);
++            // Maxwell .SAT maps NaN to the low bound: NClamp (NMin/NMax semantics) does; FClamp leaves NaN
++            // undefined, and SPIRV-Cross turns it into Metal fast::clamp.
++            return GenerateTernary(context, operation, context.GlslNClamp, context.Delegates.GlslSClamp);
+         }
+ 
+         private static OperationResult GenerateClampU32(CodeGenContext context, AstOperation operation)
+@@ -953,7 +955,8 @@
+ 
+         private static OperationResult GenerateMaximum(CodeGenContext context, AstOperation operation)
+         {
+-            return GenerateBinary(context, operation, context.Delegates.GlslFMax, context.Delegates.GlslSMax);
++            // FMNMX returns the non-NaN operand: NMax (FMax is undefined for NaN; Metal fast::max).
++            return GenerateBinary(context, operation, context.GlslNMax, context.Delegates.GlslSMax);
+         }
+ 
+         private static OperationResult GenerateMaximumU32(CodeGenContext context, AstOperation operation)
+@@ -969,7 +972,8 @@
+ 
+         private static OperationResult GenerateMinimum(CodeGenContext context, AstOperation operation)
+         {
+-            return GenerateBinary(context, operation, context.Delegates.GlslFMin, context.Delegates.GlslSMin);
++            // FMNMX returns the non-NaN operand: NMin (FMin is undefined for NaN; Metal fast::min).
++            return GenerateBinary(context, operation, context.GlslNMin, context.Delegates.GlslSMin);
+         }
+ 
+         private static OperationResult GenerateMinimumU32(CodeGenContext context, AstOperation operation)

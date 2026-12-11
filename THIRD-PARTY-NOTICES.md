@@ -7,9 +7,16 @@ Libraries the build fetches (pinned, never committed) carry their own licences i
 | AArch64 to C++ recompiler: NSO loader, function bounds from .eh_frame, analysis and jump tables, the instruction emitters | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` | Copyright (c) 2026 vfjoo888 | MIT | `recomp/__init__.py`, `recomp/__main__.py`, `recomp/analysis.py`, `recomp/ehframe.py`, `recomp/emit.py`, `recomp/emit_ext.py`, `recomp/emit_fp.py`, `recomp/emit_int.py`, `recomp/emit_neon.py`, `recomp/emit_neon_wide.py`, `recomp/emit_vldst.py`, `recomp/nso.py`, `recomp/stats.py` |
 | Guest CPU context and helpers of recompiled code, the recompiler's module tables | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` | Copyright (c) 2026 vfjoo888 | MIT | `runtime/include/nx/cpu.h`, `runtime/include/nx/module.h` |
 | The recompiler and CPU context of the rows above, in their earlier form | https://github.com/vfjoo888/SuperWonders @ `4c30f26817fa4cb175e78297437fe5f01c89995e` | Copyright (c) 2026 BelmanteGu | MIT | the files of the two rows above |
+| Maxwell block-linear tiling, the ASTC LDR decoder (CPU), the NVN format mapping choices, the shader container and BNTX parsers, the offline shader translator harness and its three translator patches | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` (`runtime/src/nvn/nvn_tiling.cpp`, `nvn_astc.cpp`, `nvn_format.cpp`; `tools/maxwell/containers.py`, `exefs_shaders.py`, `bntx.py`, `spirv_harness/Program.cs`, `spirv_harness/StaticGpuAccessor.cs`, the translator patches), first published in https://github.com/vfjoo888/SuperWonders (commit `15c49f8826`) | Copyright (c) 2026 vfjoo888; Copyright (c) 2026 BelmanteGu | MIT | `runtime/gpu/src/tiling.cpp`, `runtime/gpu/src/astc.cpp`, `runtime/gpu/src/format.cpp`, `tools/gpu/shader_archives.py`, `tools/gpu/game_textures.py`, `tools/gpu/shader_xlate/Program.cs`, `tools/gpu/shader_xlate/GpuAccessor.cs`, `tools/gpu/shader_xlate/patches/*.patch` |
+| ASTC decoding compute shader | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` (`runtime/shaders/astc_decode.comp`), first published in https://github.com/vfjoo888/SuperWonders (commit `a155ae8693`) | Copyright (c) 2026 vfjoo888; Copyright (c) 2026 BelmanteGu | MIT | `runtime/gpu/shaders/astc_decode.comp`, `runtime/gpu/src/astc_decode_spv.inc` (compiled from it) |
+| Ryubing shader translator (`Ryujinx.Graphics.Shader`, `Spv.Generator`, `Ryujinx.Common`): fetched and patched by the installer, not committed; the patches carry its context lines and the harness calls its API | https://git.ryujinx.app/projects/Ryubing @ `c2c26dee1a1af592e254baecc0bb7322b2f31ca8` | Copyright (c) Ryujinx Team and Contributors | MIT | `tools/gpu/build_shader_cache.py` (fetches it), `tools/gpu/shader_xlate/` |
+| bcdec, BC1-BC7 decoder | https://github.com/iOrange/bcdec @ `80859ed3b7afb1c527a2a99d70c61457bea72d0c` (v0.985) | Copyright (c) 2022 Sergii Kudlai | MIT or Unlicense (MIT chosen) | `runtime/gpu/third_party/bcdec/bcdec.h` (unmodified), `runtime/gpu/third_party/bcdec/LICENSE` |
+| NVN format enum values (reconstructed NVN header) | h1k421, as carried in https://github.com/captainj-sparrow/astral-chain-pc-recomp @ `3ed463db9feab4695c5b4cd99a5cffced3282d4b` (`runtime/nvn.h`) | Copyright (c) 2020 h1k421 | MIT | `runtime/gpu/src/format.cpp` (the order of its table), `runtime/gpu/include/nx/gpu/format.hpp` |
 | Content check of commits: game files, keys, generated code | https://github.com/captainj-sparrow/astral-chain-pc-recomp @ `3ed463db9feab4695c5b4cd99a5cffced3282d4b` | Copyright (c) 2026 Valiantsin Dzerakh | MIT | `tools/check_content.py` |
 
 Changes made here: the other games' code patches and the comments about them are removed, and the content check lists this game's file types and this project's generated-code marker.
+
+Changes made in `runtime/gpu` and `tools/gpu`: the tiling converts both ways from one walk and handles 3D levels and array layouts; the ASTC decoder works on spans in the caller's thread; the shader container parser reads this game's archives (FSHA, VFXB, raw NVN binaries, headerless compute code); the harness writes a shader pack keyed by SHA-256 and binds every stage; the patches are rebased on the pinned Ryubing commit. Each adapted file says so in its header.
 
 ## Licence texts
 
@@ -71,6 +78,103 @@ SOFTWARE.
 MIT License
 
 Copyright (c) 2026 Valiantsin Dzerakh
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Ryubing (MIT)
+
+```
+MIT License
+
+Copyright (c) Ryujinx Team and Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+### bcdec (MIT or Unlicense)
+
+```
+This software is available under 2 licenses -- choose whichever you prefer.
+
+------------------------------------------------------------------------------
+ALTERNATIVE A - MIT License
+
+Copyright (c) 2022 Sergii Kudlai
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+ALTERNATIVE B - The Unlicense
+
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or
+distribute this software, either in source code form or as a compiled
+binary, for any purpose, commercial or non-commercial, and by any
+means.
+
+In jurisdictions that recognize copyright laws, the author or authors
+of this software dedicate any and all copyright interest in the
+software to the public domain. We make this dedication for the benefit
+of the public at large and to the detriment of our heirs and
+successors. We intend this dedication to be an overt act of
+relinquishment in perpetuity of all present and future rights to this
+software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <https://unlicense.org>
+```
+
+### h1k421 NVN header (MIT)
+
+```
+MIT License
+
+Copyright (c) 2020 h1k421
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

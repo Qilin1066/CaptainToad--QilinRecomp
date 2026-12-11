@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+# Adapted from containers.py and exefs_shaders.py (MIT, see THIRD-PARTY-NOTICES.md); changes: the formats of
+# Captain Toad: Treasure Tracker 1.3.0 (FSHA 7, raw NVN program files, BNSH inside effect and layout archives,
+# shaders built into the executable), a magic sweep that proves every control section was claimed, and one job
+# directory for the whole game.
+"""Find every Maxwell shader stage in the game's files and write the translator's job directory.
+
+Usage:
+  python tools/gpu/shader_archives.py census <romfs> [--exefs <dir>]
+  python tools/gpu/shader_archives.py extract <romfs> <jobs dir> [--exefs <dir>]
+
+<romfs> is an extracted RomFS (or any folder of the game's files); <exefs> holds the NSOs (main, sdk), whose
+built-in shaders are found by their magics. The job directory gets code_<key>.bin (the code block as NVN reads
+it: 0x30-byte header, SPH for graphics stages, Maxwell instructions, constant data), ctrl_<key>.bin (the NVN
+control section of the first stage that used it) and jobs.tsv (one line per distinct code block). <key> is the
+first 16 bytes of SHA-256 over the code block, in hex: what runtime/gpu computes at run time from the code
+pointer NVN is given.
+
+Containers understood (all nesting followed; .szs Yaz0 and .zs zstd decompressed):
+  SARC   archive (little endian; the big-endian Wii U leftovers are skipped)
+  FSHA   G3d2 shader archive: its BNSH files are found by magic inside it
+  BNSH   nn::gfx shader file: variations -> program -> per-stage code descriptor (control + code)
+  BAHS   agl shader archive binary (.sharcb), version 9: records -> code area
+  VFXB   Vfx2 effect binary (.ptcl): its BNSH files, found by magic
+  NVN raw program file (*_nvn_shader.bin): u32 control offsets x2, u32 code offsets x2
+Anything else is swept: code blocks (0x12345678/9 + 0x2c zero bytes) are paired with a control section
+(0x98761234) whose fields describe them exactly. Executables are only swept.
+
+Game data never enters the repository: the job directory must be outside it.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import os
+import re
+import struct
+import sys
+
+REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+
+STAGES = ("vertex", "hull", "domain", "geometry", "pixel", "compute")  # nn::gfx ShaderStage order
+SPH_TYPE = {1: "vertex", 2: "hull", 3: "domain", 4: "geometry", 5: "pixel"}  # SPH word 0 bits 10..13
+CODE_MAGIC_GRAPHICS = 0x12345678
+CODE_MAGIC_COMPUTE = 0x12345679
+CONTROL_MAGIC = 0x98761234
+CONTROL_MIN = 0x760  # every field the translator reads lies below this
+EXIT = struct.pack("<Q", 0xE30000000007000F)
+
+
+def u16(d, o):
+    return struct.unpack_from("<H", d, o)[0]
+
+
+def u32(d, o):
+    return struct.unpack_from("<I", d, o)[0]
+
+
+def s32(d, o):
+    return struct.unpack_from("<i", d, o)[0]
+
+
+def u64(d, o):
+    return struct.unpack_from("<Q", d, o)[0]
+
+
+def up(x, a=0x100):
+    return (x + a - 1) & ~(a - 1)
+
+
+def code_key(code: bytes) -> str:
+    return hashlib.sha256(code).hexdigest()[:32]
+
+
+class Stage:
+    """One stage: its code block and control section, as offsets into the top-level file's bytes."""
+
+    def __init__(self, sid, kind, code_off, ctrl_off, ctrl_size, data):
+        self.id = sid
+        self.kind = kind
+        self.code_off = code_off
+        self.ctrl_off = ctrl_off
+        self.ctrl_size = ctrl_size
+        self.code_size = u32(data, ctrl_off + 0x704) if ctrl_off + 0x708 <= len(data) else 0
+        self.problems = check_stage(self, data)
+        code = bytes(data[code_off:code_off + self.code_size])
+        self.key = code_key(code)
+
+
+def check_stage(st, d):
+    """What does not match the layout NVN uses. Empty = the stage looks right."""
+    if st.ctrl_off + CONTROL_MIN > len(d) or st.code_off + st.code_size > len(d) or not st.code_size:
+        return ["out of file"]
+    bad = []
+    if u32(d, st.ctrl_off) != CONTROL_MAGIC:
+        bad.append("control magic")
+    start, length = u32(d, st.ctrl_off + 0x708), u32(d, st.ctrl_off + 0x6F8)
+    const_size, const_off = u32(d, st.ctrl_off + 0x6FC), u32(d, st.ctrl_off + 0x700)
+    # Graphics code starts with the 0x30-byte NVN header (then the SPH). Compute code has the header and starts at
+    # 0x100 in newer SDKs; this game's compiler puts compute instructions at 0 with no header.
+    magic = u32(d, st.code_off)
+    if start and magic != (CODE_MAGIC_COMPUTE if st.kind == "compute" else CODE_MAGIC_GRAPHICS):
+        bad.append(f"code magic {magic:#x}")
+    if start not in ((0, 0x100) if st.kind == "compute" else (0x30,)) or start + length > st.code_size:
+        bad.append("program start / length")
+    elif const_size and (const_off != up(start + length) or st.code_size != up(const_off + const_size)):
+        bad.append("constant data / size")
+    if st.kind != "compute" and SPH_TYPE.get((u32(d, st.code_off + 0x30) >> 10) & 0xF) != st.kind:
+        bad.append("SPH type")
+    return bad
+
+
+class Container:
+    def __init__(self, kind, path, off, size):
+        self.kind, self.path, self.off, self.size = kind, path, off, size
+        self.stages: list[Stage] = []
+        self.children: list[Container] = []
+
+
+# ---- BNSH: nn::gfx ResShaderFile ----------------------------------------------------------------------------
+
+def parse_bnsh(d, base, path):
+    if bytes(d[base:base + 8]) != b"BNSH\0\0\0\0":
+        raise ValueError(f"no BNSH at {base:#x}")
+    c = Container("BNSH", path, base, u32(d, base + 0x1C))
+    g = base + u16(d, base + 0x16)  # "grsc": ResShaderContainerData
+    if bytes(d[g:g + 4]) != b"grsc":
+        raise ValueError(f"no grsc block at {g:#x}")
+    nvar, var_array = u32(d, g + 0x1C), u64(d, g + 0x20)
+    for k in range(nvar):
+        binary = u64(d, base + var_array + k * 0x40 + 0x10)  # ResShaderVariationData: source, IL, binary, ...
+        if not binary:
+            continue
+        p = base + binary  # ResShaderProgramData: per-stage code descriptor pointers at +8
+        for s, kind in enumerate(STAGES):
+            sc = u64(d, p + 8 + s * 8)
+            if not sc:
+                continue
+            sc += base  # ResShaderCodeData: +8 control, +0x10 code, +0x18 code size, +0x1c control size
+            c.stages.append(Stage(f"{path}/v{k:05d}/{kind}", kind, base + u64(d, sc + 0x10), base + u64(d, sc + 8),
+                                  u32(d, sc + 0x1C), d))
+    return c
+
+
+def bnsh_inside(d, base, size, path, kind):
+    """Every BNSH file inside an outer container that holds them as members (FSHA, VFXB)."""
+    c = Container(kind, path, base, size)
+    for m in re.finditer(re.escape(b"BNSH\0\0\0\0"), bytes(d[base:base + size])):
+        c.children.append(parse_bnsh(d, base + m.start(), f"{path}/BNSH@{m.start():#x}"))
+    return c
+
+
+# ---- BAHS: agl ShaderArchive binary, version 9 ----------------------------------------------------------------
+
+BAHS_STAGES = {0: "vertex", 1: "pixel", 2: "geometry", 3: "compute"}
+
+
+def parse_bahs(d, base, path):
+    """Header: "BAHS", u32 version, u32 size, u32, u32, u32 records offset, u32 code area size, u32 code area
+    offset. Records area: zeros, then u32 area size, u32 count and `count` records of u32 size, u32 stage, u32 0,
+    u32 size - 0x10, u32 code offset (in the code area), u32 0, u32 control size, s32 control offset from the
+    record + 0x10 (negative: shared with an earlier record). The program table that follows names them."""
+    if bytes(d[base:base + 4]) != b"BAHS":
+        raise ValueError(f"no BAHS at {base:#x}")
+    c = Container("BAHS", path, base, u32(d, base + 8))
+    rec_area, code_area = u32(d, base + 0x14), u32(d, base + 0x1C)
+    o = base + rec_area
+    while not u32(d, o):
+        o += 4
+    area_size, count = u32(d, o), u32(d, o + 4)
+    r = o + 8
+    for k in range(count):
+        rsize, stage, code, ctrl_size, ctrl_rel = u32(d, r), u32(d, r + 4), u32(d, r + 0x10), u32(d, r + 0x18), s32(d, r + 0x1C)
+        kind = BAHS_STAGES.get(stage, f"stage{stage}")
+        c.stages.append(Stage(f"{path}/r{k:04d}/{kind}", kind, base + code_area + code, r + 0x10 + ctrl_rel, ctrl_size, d))
+        r += rsize
+    if r != o + area_size:
+        raise ValueError(f"BAHS records end at {r:#x}, expected {o + area_size:#x}")
+    return c
+
+
+# ---- NVN raw program file -------------------------------------------------------------------------------------
+
+def parse_nvn_raw(d, base, size, path):
+    """u32 control offset of stage 0 and 1, u32 code offset of stage 0 and 1 (vertex, pixel)."""
+    c = Container("NVNRAW", path, base, size)
+    ctrl0, ctrl1, code0, code1 = struct.unpack_from("<4I", d, base)
+    for n, (ctrl, code) in enumerate(((ctrl0, code0), (ctrl1, code1))):
+        kind = SPH_TYPE.get((u32(d, base + code + 0x30) >> 10) & 0xF, "pixel")
+        c.stages.append(Stage(f"{path}/{n}/{kind}", kind, base + code, base + ctrl, CONTROL_MIN, d))
+    return c
+
+
+def is_nvn_raw(d, base, size):
+    if size < 0x40:
+        return False
+    ctrl0, ctrl1, code0, code1 = struct.unpack_from("<4I", d, base)
+    return (ctrl0 == 0x10 and max(ctrl1, code0, code1) < size and u32(d, base + ctrl0) == CONTROL_MAGIC
+            and u32(d, base + ctrl1) == CONTROL_MAGIC and u32(d, base + code0) == CODE_MAGIC_GRAPHICS
+            and u32(d, base + code1) == CODE_MAGIC_GRAPHICS)
+
+
+# ---- The sweep: code blocks paired with control sections by their fields ---------------------------------------
+
+def control_sections(d, base, size):
+    out = []
+    for m in re.finditer(re.escape(struct.pack("<I", CONTROL_MAGIC)), bytes(d[base:base + size])):
+        o = base + m.start()
+        if m.start() % 4 == 0 and o + CONTROL_MIN <= len(d) and 0 < u32(d, o + 0x704) < 1 << 24:
+            out.append(o)
+    return out
+
+
+def code_blocks(d, base, size):
+    pat = b"(?:\x78|\x79)\x56\x34\x12" + b"\0" * 0x2C
+    return [base + m.start() for m in re.finditer(pat, bytes(d[base:base + size])) if m.start() % 4 == 0]
+
+
+def fits(d, p, c, end):
+    s, start, plen, csize, coff = (u32(d, c + o) for o in (0x704, 0x708, 0x6F8, 0x6FC, 0x700))
+    compute = u32(d, p) == CODE_MAGIC_COMPUTE
+    if p + s > end or start != (0x100 if compute else 0x30) or start + plen > s:
+        return False
+    if EXIT not in d[p + start:p + start + plen] or d[p + start + plen - 8:p + start + plen] == bytes(8):
+        return False
+    if csize:
+        if coff != up(start + plen) or s != up(coff + csize) or d[p + coff + csize:p + s].strip(b"\0"):
+            return False
+    elif s != up(start + plen):
+        return False
+    if d[p + start + plen:p + up(start + plen)].strip(b"\0"):
+        return False
+    return compute or (u32(d, p + start) >> 10) & 0xF in (1, 5)
+
+
+def sweep(d, base, size, path, claimed_code, claimed_ctrl):
+    """Stages that no structure claimed. Each unclaimed code block gets the control section that describes it;
+    several may fit (a shorter size fits when constant data ends in zeros): the longest wins, and the fields the
+    translator reads must agree, else the block is reported."""
+    c = Container("SWEEP", path, base, size)
+    ctrls = control_sections(d, base, size)
+    codes = code_blocks(d, base, size)
+    unclaimed = [p for p in codes if p not in claimed_code]
+    c.ambiguous = []
+    for i, p in enumerate(codes):
+        if p in claimed_code:
+            continue
+        room = (codes[i + 1] if i + 1 < len(codes) else base + size)
+        cands = [x for x in ctrls if fits(d, p, x, room)]
+        if not cands:
+            continue
+        longest = max(u32(d, x + 0x704) for x in cands)
+        cands = [x for x in cands if u32(d, x + 0x704) == longest]
+        keys = {(bytes(d[x + 0x6F8:x + 0x70C]), bytes(d[x + 0x748:x + 0x758])) for x in cands}
+        if len(keys) > 1:
+            c.ambiguous.append(p)
+            continue
+        x = cands[0]
+        kind = "compute" if u32(d, p) == CODE_MAGIC_COMPUTE else SPH_TYPE[(u32(d, p + 0x30) >> 10) & 0xF]
+        c.stages.append(Stage(f"{path}/@{p - base:#x}/{kind}", kind, p, x, CONTROL_MIN, d))
+    c.unclaimed_codes = len(unclaimed)
+    c.unclaimed_ctrls = len([x for x in ctrls if x not in claimed_ctrl])
+    return c
+
+
+# ---- Files -----------------------------------------------------------------------------------------------------
+
+def sarc_files(d, base):
+    """SARC (little endian): header 0x14 (u32 data offset at +0xc), SFAT (u16 node count at +0x1a; nodes of u32
+    hash, u32 attributes (name offset / 4 in the low 16 bits when bit 24 is set), u32 start, u32 end), SFNT."""
+    if base + 0x20 > len(d) or u16(d, base + 6) != 0xFEFF:
+        return []
+    data = base + u32(d, base + 0xC)
+    n = u16(d, base + 0x1A)
+    names = base + 0x20 + n * 0x10 + 8
+    out = []
+    for k in range(n):
+        _, attr, start, end = struct.unpack_from("<IIII", d, base + 0x20 + k * 0x10)
+        name = cstr(d, names + (attr & 0xFFFF) * 4) if attr >> 24 else f"{k:04d}.bin"
+        out.append((name, data + start, end - start))
+    return out
+
+
+def cstr(d, o):
+    chunk = bytes(d[o:o + 256])
+    i = chunk.find(b"\0")
+    return (chunk[:i] if i >= 0 else chunk).decode("utf-8", "replace")
+
+
+def open_blob(d, base, size, path):
+    """A Container tree for what is at `base`, or None when it holds no shaders."""
+    magic = bytes(d[base:base + 8])
+    c = None
+    if magic[:4] == b"SARC":
+        c = Container("SARC", path, base, size)
+        for name, off, n in sarc_files(d, base):
+            sub = open_blob(d, off, n, f"{path}/{name}")
+            if sub:
+                c.children.append(sub)
+    elif magic == b"FSHA    ":
+        c = bnsh_inside(d, base, size, path, "FSHA")
+    elif magic == b"VFXB    ":
+        c = bnsh_inside(d, base, size, path, "VFXB")
+    elif magic == b"BNSH\0\0\0\0":
+        c = parse_bnsh(d, base, path)
+    elif magic[:4] == b"BAHS":
+        c = parse_bahs(d, base, path)
+    elif is_nvn_raw(d, base, size):
+        c = parse_nvn_raw(d, base, size, path)
+    elif size and struct.pack("<I", CONTROL_MAGIC) in bytes(d[base:base + size]):
+        c = Container("BLOB", path, base, size)  # unknown member with control sections: swept below
+    if c is None or not (c.stages or c.children or c.kind == "BLOB"):
+        return None
+    return c
+
+
+def yaz0(data):
+    """Yaz0 (.szs): u32 "Yaz0", u32 BE size, 8 reserved; groups of 8 chunks led by a flag byte (1 = literal byte,
+    0 = back reference: 4-bit length + 12-bit distance, length 0 meaning an extra byte + 0x12)."""
+    size = struct.unpack_from(">I", data, 4)[0]
+    out = bytearray(size)
+    src, dst, end = 16, 0, len(data)
+    while dst < size and src < end:
+        flags = data[src]
+        src += 1
+        for _ in range(8):
+            if dst >= size or src >= end:
+                break
+            if flags & 0x80:
+                out[dst] = data[src]
+                src += 1
+                dst += 1
+            else:
+                b1, b2 = data[src], data[src + 1]
+                src += 2
+                back = dst - (((b1 & 0x0F) << 8) | b2) - 1
+                n = b1 >> 4
+                if n == 0:
+                    n = data[src] + 0x12
+                    src += 1
+                else:
+                    n += 2
+                n = min(n, size - dst)
+                if back + n <= dst:  # no overlap: one slice copy
+                    out[dst:dst + n] = out[back:back + n]
+                    dst += n
+                else:
+                    for _ in range(n):
+                        out[dst] = out[back]
+                        back += 1
+                        dst += 1
+            flags <<= 1
+    return bytes(out)
+
+
+def read_file(path):
+    raw = open(path, "rb").read()
+    if raw[:4] == b"Yaz0":
+        return yaz0(raw)
+    if path.endswith(".zs"):
+        import zstandard  # only for games that ship .zs; this one does not
+        return zstandard.ZstdDecompressor().decompress(raw, max_output_size=1 << 31)
+    return raw
+
+
+def walk(c):
+    yield c
+    for sub in c.children:
+        yield from walk(sub)
+
+
+def exefs_image(path):
+    """An NSO's flat image (text, rodata, data at their offsets), through tools/switch/nso_info.py."""
+    sys.path.insert(0, os.path.join(REPO, "tools", "switch"))
+    import nso_info  # noqa: E402
+    return bytes(nso_info.load_nso(path).image)
+
+
+def scan_file(data, name):
+    """The container tree of one file, with a sweep over what the structures did not claim."""
+    try:
+        root = open_blob(data, 0, len(data), name)
+    except (ValueError, struct.error, IndexError) as e:
+        print(f"{name}: {e}", file=sys.stderr)
+        root = None
+    claimed_code = {s.code_off for x in walk(root) for s in x.stages} if root else set()
+    claimed_ctrl = {s.ctrl_off for x in walk(root) for s in x.stages} if root else set()
+    if struct.pack("<I", CONTROL_MAGIC) in data:
+        sw = sweep(data, 0, len(data), name, claimed_code, claimed_ctrl)
+        if sw.stages or sw.unclaimed_ctrls or sw.ambiguous:
+            root = root or Container("FILE", name, 0, len(data))
+            root.children.append(sw)
+    return root
+
+
+def game_files(romfs, exefs):
+    for dirpath, _, files in os.walk(romfs):
+        for f in sorted(files):
+            p = os.path.join(dirpath, f)
+            yield os.path.relpath(p, romfs).replace(os.sep, "/"), (lambda p=p: read_file(p))
+    if exefs:
+        for f in ("main", "sdk"):
+            p = os.path.join(exefs, f)
+            if os.path.isfile(p):
+                yield f"exefs/{f}", (lambda p=p: exefs_image(p))
+
+
+def collect(romfs, exefs):
+    """{key: (stage, code bytes, ctrl bytes, first id, uses)} and per-group statistics."""
+    blocks = {}
+    groups = collections.OrderedDict()
+    issues = []
+    for name, load in game_files(romfs, exefs):
+        data = load()
+        if struct.pack("<I", CONTROL_MAGIC) not in data and b"Yaz0" != data[:4]:
+            continue
+        root = scan_file(data, name)
+        if not root:
+            continue
+        group = name.split("/")[0] if "/" in name else name
+        g = groups.setdefault(group, collections.Counter())
+        g["files"] += 1
+        for x in walk(root):
+            if x.kind == "SWEEP":
+                g["swept stages"] += len(x.stages)
+                if x.unclaimed_ctrls - len(x.stages) > 0:
+                    issues.append(f"{x.path}: {x.unclaimed_ctrls} control sections unclaimed, {len(x.stages)} paired")
+                for p in x.ambiguous:
+                    issues.append(f"{x.path}: code block at {p:#x} fits control sections that disagree")
+            for s in x.stages:
+                g["stages"] += 1
+                g["stages " + s.kind] += 1
+                if s.problems:
+                    issues.append(f"{s.id}: {', '.join(s.problems)}")
+                    g["layout failures"] += 1
+                    continue
+                code = bytes(data[s.code_off:s.code_off + s.code_size])
+                ctrl = bytes(data[s.ctrl_off:s.ctrl_off + max(s.ctrl_size, CONTROL_MIN)])
+                have = blocks.get(s.key)
+                if have is None:
+                    blocks[s.key] = [s.kind, code, ctrl, s.id, 1, group]
+                    g["distinct blocks"] += 1
+                else:
+                    have[4] += 1
+                    # The translator reads +0x6f8..+0x70c (program) and +0x748..+0x758 (work group, shared memory)
+                    if have[2][0x6F8:0x70C] != ctrl[0x6F8:0x70C] or have[2][0x748:0x758] != ctrl[0x748:0x758]:
+                        issues.append(f"{s.id}: same code as {have[3]}, control fields differ")
+    return blocks, groups, issues
+
+
+def report(blocks, groups, issues):
+    print(f"{'group':28} {'files':>6} {'stages':>8} {'vertex':>7} {'pixel':>7} {'compute':>8} {'distinct':>9} {'swept':>6}")
+    for name, g in groups.items():
+        print(f"{name:28} {g['files']:6} {g['stages']:8} {g['stages vertex']:7} {g['stages pixel']:7} "
+              f"{g['stages compute']:8} {g['distinct blocks']:9} {g['swept stages']:6}")
+    kinds = collections.Counter(b[0] for b in blocks.values())
+    print(f"\n{sum(g['stages'] for g in groups.values())} stages, {len(blocks)} distinct code blocks "
+          f"({', '.join(f'{n} {k}' for k, n in kinds.most_common())}), "
+          f"{sum(len(b[1]) for b in blocks.values())} bytes of code")
+    print(f"{len(issues)} issues")
+    for line in issues[:40]:
+        print("  " + line)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=("census", "extract"))
+    ap.add_argument("romfs")
+    ap.add_argument("out", nargs="?")
+    ap.add_argument("--exefs")
+    a = ap.parse_args()
+    blocks, groups, issues = collect(a.romfs, a.exefs)
+    report(blocks, groups, issues)
+    if a.command == "extract":
+        if not a.out:
+            sys.exit("extract needs a job directory")
+        out = os.path.realpath(a.out)
+        if os.path.commonpath((out, REPO)) == REPO:
+            sys.exit(f"refusing to write game data inside the repository: {out}")
+        os.makedirs(out, exist_ok=True)
+        with open(os.path.join(out, "jobs.tsv"), "w", newline="\n") as m:
+            m.write("key\tstage\tgroup\tuses\tfirst_id\n")
+            for key in sorted(blocks):
+                kind, code, ctrl, sid, uses, group = blocks[key]
+                for name, blob in ((f"code_{key}.bin", code), (f"ctrl_{key}.bin", ctrl)):
+                    path = os.path.join(out, name)
+                    if not os.path.exists(path):
+                        with open(path, "wb") as f:
+                            f.write(blob)
+                m.write(f"{key}\t{kind}\t{group}\t{uses}\t{sid}\n")
+        print(f"wrote {len(blocks)} jobs to {out}")
+
+
+if __name__ == "__main__":
+    main()

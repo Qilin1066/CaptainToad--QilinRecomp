@@ -1,0 +1,228 @@
+# runtime/gpu: shaders, textures and formats for the NVN layer
+
+`toad_gpu` is the part of the graphics port that needs no GPU: it turns the game's Maxwell shader programs into
+SPIR-V, block-linear texture data into linear rows, ASTC and BCn blocks into texels, and NVN formats into Vulkan
+formats. Pure functions over host pointers and sizes: no Vulkan device, no window, no threads, no `nx::CPU`
+(`docs/runtime-interfaces.md`, section 4). The NVN layer owns the device and calls in here.
+
+```cmake
+add_subdirectory(runtime/gpu)                  # the top level does this
+target_link_libraries(<nvn layer> PRIVATE toad_gpu)
+```
+
+Headers are under `include/nx/gpu/`, namespace `nx::gpu`.
+
+## Shaders: translated ahead of time, at install
+
+The game's programs are Maxwell (GM20B) machine code. `tools/gpu/build_shader_cache.py` turns all of them into
+SPIR-V once, when the player installs the game, with the Ryubing shader translator (MIT). The output is one file,
+`shaders.pack`, that the runtime opens at start.
+
+**Why at install, not at build time or at run time:**
+
+- *Not at build time.* The shaders are game data: they come from the player's own dump, so they cannot be in the
+  repository or in a release. The installer already reads the RomFS to set the game up, so it translates there.
+- *Not at run time.* The translator is C# and needs .NET 10. Ahead of time, the runtime has no .NET, no translator
+  and no hitch at a program's first draw. It costs nothing in coverage, because the game builds no shaders at run
+  time: every program is in a RomFS archive or in `main` (the census below finds them all).
+- *What a miss means.* A program the installer did not see comes back as `ShaderError::not_in_pack`, and its key
+  names it. That is a bug in the census and should be reported, not translated on the spot.
+
+```
+python tools/gpu/build_shader_cache.py --romfs <romfs> --exefs <exefs> --work <dir outside the repo>
+    [--threads 2] [--dotnet <dotnet>] [--ryubing <source dir>] [--spirv-val <spirv-val>]
+```
+
+What it does, in order:
+
+1. Fetches Ryubing at the pinned commit and checks its SHA-256 (or uses `--ryubing`).
+2. Copies the three projects it needs and applies the patches in `tools/gpu/shader_xlate/patches/`.
+3. Builds `tools/gpu/shader_xlate` with `dotnet build`.
+4. Runs `tools/gpu/shader_archives.py extract` to collect every distinct code block with its control section.
+5. Translates every block, with two threads by default. A program the translator throws on is retried once in its
+   debug mode, which avoids a call-argument bug. A `--spirv-val` that fails drops the program.
+6. Writes `shaders.pack`, plus `results.tsv` and `summary.txt` (one line per program, and the counts).
+
+`tools/gpu/shader_archives.py census <romfs> --exefs <exefs>` prints the counts without translating anything.
+
+### Census (v1.3.0, RomFS + ExeFS)
+
+| Source | Files | Stages | Distinct programs |
+|---|---|---|---|
+| `ShaderData` (BNSH in FSHA/SARC) | 31 | 11811 | 2636 |
+| `SystemData` (agl, BAHS, raw NVN) | 3 | 6950 | 2625 |
+| `EffectData` (VFXB `.ptcl`) | 2 | 5660 | 1911 |
+| `LayoutData`, `common` | 6 | 28 | 11 |
+| ExeFS `main` (built in, found by a sweep) | 1 | 40 | 40 |
+| **Total** | | **24489** | **7223** (5010 pixel, 2189 vertex, 23 compute, 1 geometry) |
+
+`ObjectData` and `StageData` hold no programs. The Gfx2 `.gsh` files and the big-endian `LayoutShader.szs` are Wii
+U leftovers. In this SDK (8.2) compute code blocks have no 0x30-byte header and start at 0.
+
+Translation (Ryubing `c2c26dee`, the three patches, spirv-val from SPIRV-Tools vulkan-sdk-1.4.363.0):
+
+- **All 7223 programs translate and pass `spirv-val --target-env vulkan1.2`.** That covers all 24489 stages.
+- 7184 programs translate on the first attempt. The other 39 (20 of the 23 compute programs, 14 pixel, 5 vertex)
+  need the debug-mode retry, because of `GenerateCall` argument bugs in the translator.
+- The whole run takes 119 s on 2 threads; extracting the programs from the RomFS takes a few minutes before that.
+- The pack is 164 MiB.
+- Draw-time questions the programs ask: graphics state (7200 programs), normalized coordinates (6181), draw
+  parameters (2189), sampler type (9), unaligned storage (6). The answers are in the table below.
+
+### Looking a program up
+
+```cpp
+auto pack = nx::gpu::ShaderPack::open(path);                 // std::expected<ShaderPack, std::string>
+auto r = nx::gpu::translate_shader(*pack, control, code);    // std::expected<const ShaderInfo*, ShaderError>
+```
+
+`control` is the NVN control section, which is host memory. `code` is the program's code block: the caller turns
+its GPU address into a host pointer. The block's size is control +0x704. The key is the first 16 bytes of the
+SHA-256 of the code block. `shader_key()` and `ShaderPack::find()` are the same lookup, split in two.
+
+A record is read from the pack on first use and kept until the pack is destroyed. `find` can be called from several
+threads at once. `ShaderInfo` holds:
+
+- the stage, the SPIR-V, and the compute work group and shared memory size;
+- the bindings, each with where Maxwell gets it from:
+  - uniform buffers: constant bank `c[slot]`;
+  - storage buffers: the bank and offset holding the buffer's address;
+  - textures and images: the bank and word holding the handle, the sampler type, and the image format;
+- the vertex input and fragment output locations and their numeric types;
+- `c[1]` (the program's constant data, inside its code block);
+- the `kUses*` flags.
+
+### Binding the translated SPIR-V
+
+It follows the translator's Vulkan layout:
+
+- **Descriptor sets:** 0 uniform buffers, 1 storage buffers, 2 textures, 3 images.
+- **Binding ranges per stage:** 18 uniform, 16 storage, 128 texture and 32 image bindings. The upper half of the
+  texture and image ranges is for buffer textures.
+- **Which range a stage uses:** `binding_slot()`. Vertex and compute use slot 0, fragment 1, geometry 2,
+  tessellation control 3, tessellation evaluation 4.
+
+What the NVN layer binds:
+
+- **Uniform binding 0 of each stage** is the translator's support buffer, 0x570 bytes.
+  - Start from `support_buffer_defaults()`: render scale 1, alpha test off.
+  - Write `viewport_inverse` (0x90) and `viewport_size` (0xa0) per draw.
+- **`c[1]`** is `constant_size` bytes at `constant_offset` in the code block.
+- **`c[3 + n]`** is the game's uniform buffer binding n.
+- **`c[0]`** is the driver constant bank. The layer fills it with the storage buffer addresses at the offsets in
+  `StorageBuffer`, and with the bound sampler handles of `c[2]` (word `8 + 2n` is sampler binding n).
+
+### Draw-time state fixed at translation
+
+The translator asks about draw-time state. Ahead of time, each question gets one fixed answer, listed below. Each
+`results.tsv` line says which of these the program asked about. If the game breaks one of them, the fix is a
+variant: a second record under a derived key. No program has needed one yet.
+
+| Question | Answer |
+|---|---|
+| Topology | triangles |
+| Alpha test | off |
+| Vertex attribute and render target types | float |
+| Viewport | origin upper left, depth 0..1, no y negate |
+| Point size | 1 |
+| Texture type for a handle | 2D, normalized coordinates (sampled textures declare their own type) |
+| Image format | RGBA8 when the shader declares none |
+| Texture pool size | 4096 |
+| Draw parameters in a constant buffer | no |
+
+The host is answered as a Vulkan 1.2 desktop GPU: geometry shaders, non-uniform indexing, subgroups of 32, no
+float64 and no transform feedback. The one geometry program (`RenderFinFur`, fin fur) needs geometry shaders, which
+MoltenVK lacks: on macOS the layer must skip that pass or emulate it.
+
+## Textures
+
+```cpp
+nx::gpu::TextureLayout l = nx::gpu::describe_texture(desc);  // levels, layers, offsets, sizes
+nx::gpu::deswizzle_texture(l, tiled, linear);                 // every level and layer
+nx::gpu::deswizzle(src, dst, surface);                        // one surface; swizzle() is the reverse
+```
+
+`Surface` and `TextureDesc` take the block height and depth as log2 GOBs, the form NVN's texture builder and BNTX
+use. Each mip level's block size shrinks with the level, as the hardware does it. Array layers are one level-0
+block apart.
+
+In the linear copy, the levels are packed one after another, and each level holds all its layers. Each level starts
+at a multiple of 16 bytes and of the element size, which is what `vkCmdCopyBufferToImage` needs for its offsets.
+
+### Compressed formats
+
+| Function | Input | Output |
+|---|---|---|
+| `decode_astc()` | ASTC LDR blocks | RGBA8 (UNORM or sRGB) |
+| `decode_bc()` | BC1–BC7 blocks | RGBA8, or RGBA16F for BC6H |
+
+`decode_astc()` returns the number of bad blocks; each one decodes to magenta. `decode_bc()` uses bcdec (MIT).
+
+`astc_decode_spirv()` is the same ASTC decoder as a compute shader, for the upload path on hosts without ASTC.
+`astc_gpu.hpp` gives its bindings and push constants. The shader source is `shaders/astc_decode.comp`. After editing
+it, rerun `tools/gpu/gen_spirv.py`, which writes `src/astc_decode_spv.inc`; that file is committed, so the build
+needs no shader compiler.
+
+## Formats
+
+```cpp
+nx::gpu::FormatInfo f = nx::gpu::vk_format(nvn_format, caps);
+```
+
+It covers every `NVNformat` value, 0x01 to 0x9c. Each result gives:
+
+- the VkFormat number;
+- the size of the data the game supplies: texels per element and bytes per element;
+- the aspect, and whether the format is sRGB or vertex-only;
+- the component swizzle (RGBX formats read alpha as one);
+- whether the data must be decoded first.
+
+`HostCaps` says what the host lacks. When it lacks something, the result is a format the host can use instead:
+
+| Missing on the host | Becomes |
+|---|---|
+| ASTC | RGBA8 (UNORM or sRGB), `decode = astc` |
+| BC | RGBA8, with BC6H to RGBA16F |
+| D24 formats | their 32-bit float relatives |
+| A4B4G4R4 | R4G4B4A4 with a swizzle |
+
+The vertex formats `*_UI2F` and `*_I2F` map to Vulkan's SCALED formats. Vulkan has no 32-bit SCALED format, so
+those map to UINT and SINT.
+
+## Tests
+
+`ctest` runs on synthetic data and needs nothing from the game:
+
+| Test | What it checks |
+|---|---|
+| `tiling` | Every byte against the GOB address formula: odd sizes, block heights 1–32, 3D, both directions, mip and layer layouts |
+| `astc` | Hand-encoded void-extent and direct blocks against the specification's arithmetic; reserved encodings; clipped images |
+| `bc` | Hand-built BC1–BC7 blocks |
+| `format` | All 156 NVN values, the substitutions, and the Vulkan numbers against `vulkan_core.h` when `TOAD_GPU_VULKAN_INCLUDE` or `Vulkan::Headers` is available |
+| `shader_pack` | SHA-256 against the FIPS 180-4 examples; packs built in the test; lookups through a control section; damaged packs |
+
+`toad_gpu_game_check` is local only. It runs over the real game when these are set, and skips itself (exit 77)
+otherwise:
+
+- `TOAD_SHADER_WORK`: the installer's work folder. Every extracted program is looked up exactly as the NVN layer
+  would look it up.
+- `TOAD_TEXTURES`: the output of `tools/gpu/game_textures.py <romfs> <dir>`. Every block-linear texture's layout is
+  checked against the mip offsets in its file. The textures with data are deswizzled, and the compressed ones are
+  decoded.
+
+Last run (v1.3.0), all passing:
+
+- **Shaders:** all 7223 programs (24489 stages) found in the pack with the right stage; the lookups take 2.3 s in
+  all.
+- **Textures:** 11087 textures, all block linear.
+  - Every layout matches its file's mip offsets and size.
+  - 5493 distinct ones (825 MiB) were deswizzled, and 5251 compressed ones decoded with no bad ASTC block.
+  - The game mostly uses BC1, BC3, BC4, BC5 and BC7, plus a few ASTC 4x4 sRGB textures and some RGBA8.
+
+Build the library on its own:
+
+```
+cmake -S runtime/gpu -B build-gpu
+cmake --build build-gpu -j2
+ctest --test-dir build-gpu
+```
