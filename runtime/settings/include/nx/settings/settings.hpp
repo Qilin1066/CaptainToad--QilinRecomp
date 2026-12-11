@@ -68,6 +68,9 @@ struct Settings {
     bool performance_overlay = false;  // frame rate and frame times in a corner (F3 switches it)
     // [console]: what the game is told about the console
     Mode mode = Mode::handheld;
+    // The console's language, as nn::settings answers it (the region follows): "auto" (the computer's), or one of
+    // kLanguages' codes. From the next start.
+    std::string language = "auto";
     // [controls]
     std::string controller1, controller2;  // device identities (Display::controllers); empty: automatic
     unsigned stick_threshold = 50, trigger_threshold = 50;  // percent, 5-95: past this a stick or trigger presses
@@ -100,6 +103,21 @@ struct Settings {
 
 // The internal resolutions the menu offers, in percent (the file takes any of them, or auto).
 inline constexpr unsigned kScales[] = {50, 75, 100, 150, 200, 300, 400};
+
+// The languages the console offers this game, by their Switch codes (the file's and nx::set_language's), with the
+// menu's names. "auto": the computer's own.
+struct Language {
+    const char* code;
+    const char* name;
+};
+inline constexpr Language kLanguages[] = {
+    {"auto", "The computer's language"}, {"en-US", "English (US)"}, {"en-GB", "English (UK)"},
+    {"fr", "French"}, {"fr-CA", "French (Canada)"}, {"de", "German"}, {"it", "Italian"}, {"es", "Spanish"},
+    {"es-419", "Spanish (Latin America)"}, {"nl", "Dutch"}, {"pt", "Portuguese"}, {"pt-BR", "Portuguese (Brazil)"},
+    {"ru", "Russian"}, {"ko", "Korean"}, {"zh-Hans", "Chinese (Simplified)"}, {"zh-Hant", "Chinese (Traditional)"},
+    {"ja", "Japanese"}};
+// A language code as kLanguages spells it ("EN-us" -> "en-US"), or empty if it isn't one.
+std::string language_code(const std::string& text);
 
 Settings default_settings();
 // The bindings alone at their defaults; `by_label`: the face buttons as their labels say (the pad's A is the
@@ -163,6 +181,7 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s);
 //   --scale <percent|auto>              TOAD_SCALE
 //   --volume <0-100>                    TOAD_VOLUME
 //   --surround, --stereo                TOAD_CHANNELS=2|6
+//   --language <code|auto>              TOAD_LANGUAGE
 struct Overrides {
     std::vector<std::string> said;  // what was overridden, "--fps 144" / "TOAD_FPS=144", for the log and the menu
     bool has_fullscreen = false, fullscreen = false;
@@ -179,6 +198,8 @@ struct Overrides {
     unsigned volume = 100;
     bool has_channels = false;
     Channels channels = Channels::stereo;
+    bool has_language = false;
+    std::string language;
 };
 // `args`: the program's arguments (without its name); options it doesn't know are left for others (--game).
 // `getenv`: the environment (std::getenv; a test gives its own). Mistakes are said in `errors` and skipped.

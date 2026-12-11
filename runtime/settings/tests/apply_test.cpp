@@ -60,10 +60,12 @@ int main() {
     bool handheld = false;
     std::vector<std::pair<unsigned, bool>> volumes;
     int host_calls = 0;
+    std::vector<std::string> languages;
     Settings host_seen;
     Hooks hooks;
     hooks.operation_mode = [&](bool h) { handheld = h, ++modes; };
     hooks.volume = [&](unsigned percent, bool muted) { volumes.push_back({percent, muted}); };
+    hooks.language = [&](const std::string& code) { languages.push_back(code); };
     hooks.host = [&](const Settings& s) {
         host_seen = s, ++host_calls;
         check(applied() == s, "a hook may ask for applied() (no deadlock), and sees the new settings");
@@ -87,7 +89,9 @@ int main() {
     s.rumble_strength = 0;
     s.channels = Channels::surround;
     s.volume = 70;
+    s.language = "de";
     apply_settings(s, Apply::startup);
+    check(languages.size() == 1 && languages[0] == "de", "the language goes out at the start");
 
     check(g_game_sets == 1, "the engine is told once");
     check(g_game.frame_rate == 144 && !g_game.interpolate, "frame rate and interpolation");
@@ -118,7 +122,9 @@ int main() {
     c.channels = Channels::stereo;
     c.volume = 20;
     c.mute_unfocused = true;
+    c.language = "ja";
     apply_settings(c, Apply::change);
+    check(languages.size() == 1 && applied().language == "de", "a change of language waits for the next start");
     check(g_game.frame_rate == kUnlockedFps, "a change of frame rate goes out");
     check(!g_hid.handheld, "a change of mode waits for the next start (the input library stays docked)");
     check(modes == 1, "the core isn't told of a mode change");
@@ -126,7 +132,8 @@ int main() {
     check(applied().mode == Mode::docked && applied().channels == Channels::surround, "applied() says what is in effect");
     check(volumes.back() == std::make_pair(20u, false), "the new volume, focused");
     const std::vector<std::string> later = restart_needed(s, c);
-    check(later.size() == 2 && later[0] == "Console mode" && later[1] == "Speakers", "the menu is told what waits");
+    check(later.size() == 3 && later[0] == "Console mode" && later[1] == "Language" && later[2] == "Speakers",
+          "the menu is told what waits");
     check(restart_needed(s, s).empty(), "nothing waits when nothing changed");
 
     // ---- the focus: muted while away, with mute_unfocused
@@ -162,6 +169,7 @@ int main() {
     apply_settings(c, Apply::startup);
     check(modes == 2 && handheld && g_hid.handheld, "at a start the mode goes out");
     check(g_channels == 2, "at a start the channels go out");
+    check(languages.size() == 2 && languages[1] == "ja", "at a start the language goes out");
 
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

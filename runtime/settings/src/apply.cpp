@@ -65,6 +65,7 @@ void apply_settings(const Settings& s, Apply when) {
     if (!startup) {
         now.mode = g_applied.mode;
         now.channels = g_applied.channels;
+        now.language = g_applied.language;
     }
     g_applied = now;
     g_started = true;
@@ -74,6 +75,7 @@ void apply_settings(const Settings& s, Apply when) {
     if (startup) {
         nx::audio::api::set_output_channels(output_channels_of(now));
         if (g_hooks.operation_mode) g_hooks.operation_mode(handheld);
+        if (g_hooks.language) g_hooks.language(now.language);
     }
     send_volume_locked();
     if (g_hooks.host) g_hooks.host(now);
@@ -103,6 +105,7 @@ Settings applied() {
 std::vector<std::string> restart_needed(const Settings& started, const Settings& edited) {
     std::vector<std::string> r;
     if (started.mode != edited.mode) r.push_back("Console mode");
+    if (started.language != edited.language) r.push_back("Language");
     if (started.aspect != edited.aspect) r.push_back("Aspect ratio");
     if (started.internal_scale != edited.internal_scale) r.push_back("Internal resolution");
     if (started.gpu != edited.gpu) r.push_back("Graphics device");
