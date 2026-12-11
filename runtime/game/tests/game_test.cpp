@@ -2,6 +2,7 @@
 // arithmetic, and the overrides installed into a made-up main module whose "game functions" are this test's.
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -782,6 +783,37 @@ static void test_sampler_order() {
         if (v != ref) ++bad;
     }
     check(bad == 0, "sampler list: the same order as the shaker sort");
+
+    // registerSampler_'s case: a list in order, then one entry appended or given another key, placed by bisection.
+    using nx::game::samplers::place_entry;
+    int bad_place = 0, misses = 0;
+    for (int t = 0; t < 20000; ++t) {
+        const size_t n = 1 + rng() % 200;
+        const uint16_t range = uint16_t(t % 3 == 0 ? 3 : t % 3 == 1 ? 50 : 65535);
+        std::vector<uint16_t> key(n);
+        for (uint16_t& k : key) k = uint16_t(rng() % range);
+        std::vector<uint64_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = i;
+        const bool appended = t % 2 == 0;
+        const uint64_t e = appended ? n - 1 : rng() % n;
+        if (appended) {
+            std::stable_sort(v.begin(), v.end() - 1, [&](uint64_t a, uint64_t b) { return key[a] < key[b]; });
+        } else {
+            std::stable_sort(v.begin(), v.end(), [&](uint64_t a, uint64_t b) { return key[a] < key[b]; });
+        }
+        const uint16_t old_key = key[e];
+        key[e] = uint16_t(rng() % range);
+        std::vector<uint64_t> ref = v;
+        shaker_sort(ref, key);
+        const size_t moved = place_entry(v.data(), n, e, appended, old_key, [&](uint64_t q) { return key[q]; });
+        if (moved == SIZE_MAX) ++misses;
+        else if (v != ref) ++bad_place;
+    }
+    check(misses == 0 && bad_place == 0, "sampler list: one entry placed by bisection, as the shaker sort leaves it");
+    std::vector<uint64_t> w = {0, 1, 2};
+    const std::vector<uint16_t> wk = {5, 1, 9};  // entry 0, old key 7, would be at the end
+    check(place_entry(w.data(), 3, 0, false, 7, [&](uint64_t q) { return wk[q]; }) == SIZE_MAX,
+          "sampler list: an entry not where its old key says is reported");
 
     const char* path = std::getenv("TOAD_SAMPLER_CASES");
     if (!path || !*path) return;

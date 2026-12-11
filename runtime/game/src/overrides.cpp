@@ -570,8 +570,10 @@ void hook_get_right_stick(CPU& c) {
 // agl::driver::NVNMgr::registerSampler_(int slot, const NVNsampler*, unsigned key): the sampler's pool id, or -1 when
 // the slot has users. It copies the sampler into the slot's entry, registers it with the sampler pool through NVN's
 // procedure under the device's lock, appends the entry to the list (nx/game/samplers.h) and sorts the whole list
-// with a shaker sort, in lifted code: a tenth of the game thread in the first level. The override takes the same
-// steps natively and sorts by insertion into the same stable order. TOAD_SAMPLER_HOOK=off runs the game's own,
+// with a shaker sort, in lifted code: a pass over the whole list (some 3,800 entries in the first level, 110
+// registrations a frame). The override takes the same steps natively and puts the one entry it wrote in its place in
+// the same stable order by bisection (samplers::place_entry), sorting the whole list only if that entry is not where
+// its old key says. TOAD_SAMPLER_HOOK=off runs the game's own,
 // =verify runs the game's own and checks each call against what the override would have done (and with
 // TOAD_SAMPLER_CASES=<file> writes the lists sorted, for game_test); TOAD_SAMPLER_STATS=1 logs calls, list lengths
 // and time per frame.
@@ -604,7 +606,7 @@ bool sampler_stats() {
 
 // Per-frame counts (the game registers from its loading threads too: atomics), summed over 1024 frames.
 struct SamplerStats {
-    std::atomic<uint64_t> calls{0}, busy{0}, list{0}, list_max{0}, moved{0}, ns{0};
+    std::atomic<uint64_t> calls{0}, busy{0}, list{0}, list_max{0}, moved{0}, ns{0}, whole{0};
     std::atomic<uint64_t> checked{0}, mismatches{0};
     uint64_t frames = 0, calls_max = 0, last_calls = 0;
 };
@@ -625,6 +627,9 @@ void samplers_frame() {
         static_cast<unsigned long long>(s.list_max.load()), double(s.moved.load()) / n,
         double(s.ns.load()) / f / 1000.0, double(s.ns.load()) / n / 1000.0,
         sampler_mode() == SamplerMode::Native ? " (override)" : sampler_mode() == SamplerMode::Game ? " (the game's)" : "");
+    if (s.whole.load() != 0)
+        log("samplers: %llu lists sorted whole (the entry written was not where its old key says)",
+            static_cast<unsigned long long>(s.whole.load()));
     if (sampler_mode() == SamplerMode::Verify)
         log("samplers: %llu registrations checked against the game's own, %llu different",
             static_cast<unsigned long long>(s.checked.load()), static_cast<unsigned long long>(s.mismatches.load()));
@@ -636,6 +641,15 @@ void note_max(std::atomic<uint64_t>& m, uint64_t v) {
 }
 
 uint16_t entry_key(uint64_t e) { return ld<uint16_t>(e + samplers::kKey); }
+
+// The list in registerSampler_'s order after it wrote entry e: e placed by bisection, or the whole list sorted.
+template <class Key>
+size_t order_list(uint64_t* list, size_t n, uint64_t e, bool appended, uint16_t old_key, Key key) {
+    const size_t moved = samplers::place_entry(list, n, e, appended, old_key, key);
+    if (moved != SIZE_MAX) return moved;
+    g_sampler_stats.whole.fetch_add(1, std::memory_order_relaxed);
+    return samplers::sort_stable_by_key(list, n, key);
+}
 
 // The entry registerSampler_ writes for `slot` (the first when the slot is past the end, as the game's does).
 uint64_t sampler_entry(uint64_t mgr, uint32_t slot) {
@@ -659,6 +673,7 @@ uint32_t register_sampler(CPU& c, size_t& moved) {
     const uint16_t key = uint16_t(c.x[3]);
     const uint64_t e = sampler_entry(mgr, slot);
     if (ld<uint16_t>(e + kUsers) != 0) return UINT32_MAX;
+    const uint16_t old_key = entry_key(e);
     std::memcpy(reinterpret_cast<void*>(e), reinterpret_cast<const void*>(sampler), kSamplerSize);
     st<uint16_t>(e + kKey, key);
     const uint32_t id = uint32_t(ld<uint16_t>(mgr + kFirstId)) + slot;
@@ -672,17 +687,19 @@ uint32_t register_sampler(CPU& c, size_t& moved) {
     st<uint16_t>(mgr + kInUse, uint16_t(ld<uint16_t>(mgr + kInUse) + 1));
     st<uint16_t>(e + kUsers, uint16_t(ld<uint16_t>(e + kUsers) + 1));
     uint8_t flags = ld<uint8_t>(e + kFlags);
+    bool appended = false;
     if (!(flags & 1)) {
         const int32_t n = ld<int32_t>(mgr + kListLen);
         if (n < ld<int32_t>(mgr + kListCap)) {
             st<uint64_t>(ld<uint64_t>(mgr + kList) + uint64_t(int64_t(n)) * 8, e);
             st<int32_t>(mgr + kListLen, n + 1);
             flags = ld<uint8_t>(e + kFlags);
+            appended = true;
         }
         st<uint8_t>(e + kFlags, uint8_t(flags | 1));  // (marked even when the list is full, as the game does)
     }
     const int32_t n = ld<int32_t>(mgr + kListLen);
-    if (n >= 2) moved = sort_stable_by_key(reinterpret_cast<uint64_t*>(ld<uint64_t>(mgr + kList)), size_t(n), entry_key);
+    if (n >= 2) moved = order_list(reinterpret_cast<uint64_t*>(ld<uint64_t>(mgr + kList)), size_t(n), e, appended, old_key, entry_key);
     guest_call(c, kModuleBase + kUnlock, lock, kReturnUnlock);
     return id;
 }
@@ -704,13 +721,16 @@ void verify_register_sampler(CPU& c) {
     const uint64_t* list = reinterpret_cast<const uint64_t*>(ld<uint64_t>(mgr + kList));
     std::vector<uint64_t> want(list, list + std::max(n0, 0));
     uint32_t want_id = UINT32_MAX;
+    bool appended = false;
     if (!taken) {
         want_id = uint32_t(ld<uint16_t>(mgr + kFirstId)) + slot;
-        if (!(ld<uint8_t>(e + kFlags) & 1) && n0 < ld<int32_t>(mgr + kListCap)) want.push_back(e);
+        appended = !(ld<uint8_t>(e + kFlags) & 1) && n0 < ld<int32_t>(mgr + kListCap);
+        if (appended) want.push_back(e);
     }
+    const uint16_t old_key = entry_key(e);
     const std::vector<uint64_t> before = want;  // what the sort is given
     auto key_of = [&](uint64_t p) { return p == e && !taken ? key : entry_key(p); };
-    if (!taken) sort_stable_by_key(want.data(), want.size(), key_of);
+    if (!taken && want.size() >= 2) order_list(want.data(), want.size(), e, appended, old_key, key_of);
 
     g_orig[kRegisterSampler](c);
 
@@ -724,7 +744,13 @@ void verify_register_sampler(CPU& c) {
             key, unsigned(c.x[0]), want_id, n1, want.size());
 
     static const char* path = std::getenv("TOAD_SAMPLER_CASES");
-    if (!path || !*path || taken || before.size() < 2) return;
+    static std::atomic<uint64_t> seen{0};
+    // (Every 64th list: the file fills over the whole run, not during the loading alone.)
+    if (!path || !*path || taken || before.size() < 2 || seen.fetch_add(1, std::memory_order_relaxed) % 64) return;
+    {
+        std::lock_guard lk(g_cases_lock);
+        if (g_cases_bytes > (64u << 20)) return;
+    }
     // A case: the keys given to the sort, then where each element of the game's result came from.
     std::string line = std::to_string(before.size());
     for (uint64_t p : before) line += ' ' + std::to_string(key_of(p));
