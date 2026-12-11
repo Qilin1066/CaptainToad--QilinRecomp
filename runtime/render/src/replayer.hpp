@@ -19,9 +19,13 @@
 #include "nx/render/render.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "dynamic_state.hpp"
 #include "texture_data.hpp"
 
 namespace nx::render::detail {
+
+class PipelineStore;  // pipeline_store.hpp
+struct ProgramTemplate;
 
 template <class T>
 T vk(VkStructureType type) {
@@ -141,7 +145,7 @@ struct Texture {
 // TOAD_RENDER_STATS=1: what the replay did with the draws, logged at power-of-two presents (since the last log).
 enum Stat : uint32_t {
     kDraws, kDrawn, kNoProgram, kInvalidProgram, kUnsupportedStage, kNoVertexStage, kNoTargets, kEmptyViewport,
-    kEmptyScissor, kNoPipeline, kPasses, kClears, kCopies, kDispatches, kUploads, kGuestWritesIgnored, kStatCount
+    kEmptyScissor, kNoPipeline, kPipelineBuilding, kPasses, kClears, kCopies, kDispatches, kUploads, kGuestWritesIgnored, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -157,8 +161,10 @@ struct Program {
     std::vector<ShaderStage> stages;  // as given
     bool valid = false;               // every stage found and turned into a module
     bool compute = false;
-    uint64_t generation = 0;          // unique per create: the pipeline cache's key
+    uint64_t generation = 0;          // unique per create
     bool made = false;                // the Vulkan objects below exist (made at first use)
+    // The store's objects for its code (shared by programs with the same code; the store destroys them).
+    const ProgramTemplate* shared = nullptr;
     std::array<VkShaderModule, 6> modules{};
     std::array<VkDescriptorSetLayout, 4> set_layouts{};
     std::array<std::vector<SetBinding>, 4> sets;
@@ -169,7 +175,7 @@ struct Program {
 // Everything a graphics pipeline is compiled from (dynamic state left out). Compared and hashed as bytes: no padding
 // with garbage (value-initialized before filling).
 struct PipelineKey {
-    uint64_t program = 0;  // generation
+    uint64_t program = 0, program_hi = 0;  // the program's content hash (pipeline_store.hpp)
     uint32_t color_formats[8]{};
     uint32_t depth_format = 0;
     uint32_t samples = 1;
@@ -337,7 +343,7 @@ private:
     Program* program(ProgramId id);  // made: outside nothing (no commands recorded)
     void make_program(Program& p);
     void destroy_program_objects(Program& p);
-    VkPipeline graphics_pipeline(Program& p, const PipelineKey& key);
+    VkPipeline graphics_pipeline(Program& p, const PipelineKey& key, bool& building);  // building: skipped meanwhile
     VkPipeline compute_pipeline(Program& p);
     VkSampler sampler(const SamplerDesc& d);
     VkImageView sample_view(Texture& t, const TextureView& view, uint32_t sampler_type, bool storage);
@@ -398,8 +404,9 @@ private:
     // pipeline.cpp's objects
     std::unordered_map<ProgramId, Program> programs_;
     uint64_t program_generation_ = 0;
-    std::unordered_map<uint64_t, std::vector<std::pair<PipelineKey, VkPipeline>>> pipelines_;  // by key hash
-    std::unordered_map<uint64_t, VkPipeline> compute_pipelines_;                                // by generation
+    // Modules, layouts, pipelines and the disk cache (pipeline_store.hpp); the dynamic state the command buffer holds.
+    std::unique_ptr<PipelineStore> store_;
+    DynamicStates dyn_;
     std::map<std::vector<uint8_t>, VkSampler> samplers_;
     struct PoolEntry {
         TextureId texture = 0;
@@ -407,7 +414,6 @@ private:
     };
     std::unordered_map<uint64_t, std::vector<PoolEntry>> texture_pools_;
     std::unordered_map<uint64_t, std::vector<SamplerDesc>> sampler_pools_;
-    VkPipelineCache cache_ = VK_NULL_HANDLE;
     GpuImage dummy_1d_, dummy_2d_, dummy_3d_;
     std::map<uint32_t, VkImageView> dummy_views_;  // by sampler type and storage
     VkSampler dummy_sampler_ = VK_NULL_HANDLE;

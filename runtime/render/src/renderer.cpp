@@ -25,6 +25,7 @@
 #include <utility>
 
 #include "nx/render/present.hpp"
+#include "pipeline_store.hpp"
 #include "render_internal.hpp"
 #include "replayer.hpp"
 
@@ -123,8 +124,8 @@ Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(disp
         auto fci = vk<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
         check(vkCreateFence(gpu_.device, &fci, nullptr, &f.fence), "vkCreateFence");
     }
-    auto cci = vk<VkPipelineCacheCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO);
-    check(vkCreatePipelineCache(gpu_.device, &cci, nullptr, &cache_), "vkCreatePipelineCache");
+    store_ = std::make_unique<PipelineStore>(gpu_, effective_pipeline_options());
+    attach_store(store_.get());
 }
 
 Replayer::~Replayer() {
@@ -154,6 +155,7 @@ void Replayer::begin_frame() {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(f.cmd, &bi), "vkBeginCommandBuffer");
     cur_ = &f;
+    dyn_.invalidate();  // a new command buffer holds no dynamic state
     if (!builtins_made_) make_builtins();
 }
 
@@ -230,7 +232,7 @@ void Replayer::wait_all() { reap_finished(true); }
 void Replayer::log_stats(uint64_t presents) {
     static constexpr const char* kNames[kStatCount] = {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
-        "empty-viewport", "empty-scissor", "no-pipeline", "passes", "clears", "copies", "dispatches", "uploads",
+        "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
         "guest-writes-ignored"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
@@ -247,6 +249,7 @@ bool Replayer::busy() const {
 
 void Replayer::pump() {
     reap_finished(false);
+    store_->tick();
     Inbox& in = inbox();
     std::deque<Work> work;
     uint64_t last = 0;
@@ -477,16 +480,6 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                    [&](const ProgramWork& p) {
                        auto it = programs_.find(p.id);
                        if (it != programs_.end()) {
-                           for (auto& [hash, list] : pipelines_)
-                               std::erase_if(list, [&](const auto& kp) {
-                                   if (kp.first.program != it->second.generation) return false;
-                                   cur_->retired_pipelines.push_back(kp.second);
-                                   return true;
-                               });
-                           if (auto c = compute_pipelines_.find(it->second.generation); c != compute_pipelines_.end()) {
-                               cur_->retired_pipelines.push_back(c->second);
-                               compute_pipelines_.erase(c);
-                           }
                            cur_->retired_programs.push_back(std::move(it->second));
                            programs_.erase(it);
                        }
@@ -494,6 +487,7 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                        Program& prog = programs_[p.id];
                        prog.stages = p.stages;
                        prog.generation = ++program_generation_;
+                       store_->announce(prog.stages);  // its recorded pipelines built ahead (pipeline_store.hpp)
                    },
                    [&](const DestroyProgramWork& d) { run(ProgramWork{d.id, {}}, ticket); },
                    [&](const TextureEntryWork& e) {
