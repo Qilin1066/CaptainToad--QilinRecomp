@@ -1,0 +1,81 @@
+name: Android checks
+
+# Android (arm64-v8a) is a target of the runtime and of the kit's own tool,
+# not yet a download: the family's launcher has no Android port, and an
+# Android player would have to lift and compile the game on the device (a
+# Python and a compiler in the app), which is still to be designed. What this
+# checks on every push:
+#   - qilin (identify, extract, the NSP reader) and its tests, built with the
+#     Android NDK's clang for arm64-v8a (API 28), statically, then run on an
+#     ARM64 Linux runner (a static Android program runs there: no bionic
+#     linker needed);
+#   - the headers the lifted code includes (nx/cpu.h, nx/module.h) and the
+#     kit's link-check module, compiled for Android with the flags the kit
+#     gives the lifted code (-ffp-contract=off).
+# No game data and no keys: the tests make their own containers and keys.
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.run_id || 'latest' }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_API: "28"   # posix_spawn (bionic 28); Android 9 and newer
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04   # has the NDK (ANDROID_NDK_LATEST_HOME)
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Annotate compiler messages
+        run: echo "::add-matcher::.github/matchers/compilers.json"
+      - name: Build qilin and its tests (NDK, arm64-v8a, static)
+        run: |
+          set -eu
+          ndk="${ANDROID_NDK_LATEST_HOME:?no NDK on this runner}"
+          cxx="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          "$cxx" --version
+          flags="--target=aarch64-linux-android$ANDROID_API -std=c++23 -O2 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iruntime/include -Itools/player-kit/qilin"
+          src=tools/player-kit/qilin
+          lib="$src/aes.cpp $src/switch_keys.cpp $src/switch_fs.cpp $src/game.cpp $src/run.cpp"
+          mkdir -p out
+          # shellcheck disable=SC2086
+          "$cxx" $flags -DTOAD_VERSION='"android-check"' $lib "$src/main.cpp" -static -static-libstdc++ -o out/qilin
+          # shellcheck disable=SC2086
+          "$cxx" $flags $lib "$src/qilin_test.cpp" -static -static-libstdc++ -o out/qilin_tests
+          # The lifted code's headers, as the kit compiles the game's code.
+          # shellcheck disable=SC2086
+          "$cxx" --target=aarch64-linux-android$ANDROID_API -std=c++23 -O2 -ffp-contract=off -Wall -Wextra -Werror \
+            -Iruntime/include -c tools/player-kit/link_check.cpp -o out/link_check.o
+          file out/qilin out/qilin_tests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-checks
+          path: |
+            out/qilin
+            out/qilin_tests
+          retention-days: 3
+          if-no-files-found: error
+
+  run:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-arm64-checks
+      - name: Run the tests (static Android arm64 programs)
+        run: |
+          chmod +x qilin qilin_tests
+          # (Android's temporary folder, /data/local/tmp, isn't here: TMPDIR names one.)
+          export TMPDIR="$RUNNER_TEMP"
+          ./qilin --version
+          ./qilin_tests
