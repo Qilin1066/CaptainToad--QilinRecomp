@@ -28,5 +28,6 @@ void attach(qilin::host::Display&) {}
 void pump() {}
 void set_frames_ahead(uint32_t) {}
 void pump_wait(uint32_t) {}
+void set_anisotropy(float) {}
 
 }  // namespace nx::render
