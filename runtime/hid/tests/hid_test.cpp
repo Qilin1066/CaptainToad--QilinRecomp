@@ -226,7 +226,8 @@ void vibration_file_tests() {
     check(cur == kVibrationNeutral, "player: neutral at the end");
 
     VibrationFilePlayer loop;
-    loop.load(bnvib({{10, 0, 0, 0}, {20, 0, 0, 0}, {30, 0, 0, 0}}, 0, 2, 2));
+    const auto looped = bnvib({{10, 0, 0, 0}, {20, 0, 0, 0}, {30, 0, 0, 0}}, 0, 2, 2);  // the player reads it in place
+    loop.load(looped);
     loop.play();
     std::vector<int> seq;
     cur = kVibrationNeutral;
