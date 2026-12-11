@@ -445,6 +445,8 @@ static void test_start_stage_request() {
     check(match_course(parse_stage_request("53"), rows, 3) == &rows[2], "by course id");
     check(match_course(parse_stage_request("pullupstage"), rows, 3) == &rows[0], "a name in another case");
     check(match_course(parse_stage_request("Nowhere"), rows, 3) == nullptr, "unknown: none");
+}
+
 // The sampler list's order: what a shaker sort that swaps neighbours with the greater key first leaves (the game's
 // registerSampler_), on made-up lists and, with TOAD_SAMPLER_CASES (written by TOAD_SAMPLER_HOOK=verify), on the
 // lists the game sorted and the order it left them in.
