@@ -6,14 +6,43 @@
 namespace nx::render::detail {
 
 namespace {
-// A 32-bit float vertex format's integer twin (the same bits); others as they are.
-VkFormat integer_twin(VkFormat f) {
+// A vertex format's numeric type as the shader reads it: 1 unsigned integer, 2 signed integer, 0 float (the
+// normalized and scaled formats included).
+int integer_class(VkFormat f) {
     switch (f) {
-        case VK_FORMAT_R32_SFLOAT: return VK_FORMAT_R32_UINT;
-        case VK_FORMAT_R32G32_SFLOAT: return VK_FORMAT_R32G32_UINT;
-        case VK_FORMAT_R32G32B32_SFLOAT: return VK_FORMAT_R32G32B32_UINT;
-        case VK_FORMAT_R32G32B32A32_SFLOAT: return VK_FORMAT_R32G32B32A32_UINT;
-        default: return f;
+        case VK_FORMAT_R8_UINT:
+        case VK_FORMAT_R8G8_UINT:
+        case VK_FORMAT_R8G8B8_UINT:
+        case VK_FORMAT_R8G8B8A8_UINT:
+        case VK_FORMAT_B8G8R8A8_UINT:
+        case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+        case VK_FORMAT_A2R10G10B10_UINT_PACK32:
+        case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+        case VK_FORMAT_R16_UINT:
+        case VK_FORMAT_R16G16_UINT:
+        case VK_FORMAT_R16G16B16_UINT:
+        case VK_FORMAT_R16G16B16A16_UINT:
+        case VK_FORMAT_R32_UINT:
+        case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32B32_UINT:
+        case VK_FORMAT_R32G32B32A32_UINT: return 1;
+        case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8B8_SINT:
+        case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_B8G8R8A8_SINT:
+        case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+        case VK_FORMAT_A2R10G10B10_SINT_PACK32:
+        case VK_FORMAT_A2B10G10R10_SINT_PACK32:
+        case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16B16_SINT:
+        case VK_FORMAT_R16G16B16A16_SINT:
+        case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32B32_SINT:
+        case VK_FORMAT_R32G32B32A32_SINT: return 2;
+        default: return 0;
     }
 }
 
@@ -94,7 +123,7 @@ TargetFormats predict_targets(const PipelineDesc& d, const qilin::host::Gpu& g) 
 }
 
 KeyResult make_key(const PipelineDesc& d, const TargetFormats& t, uint64_t program_lo, uint64_t program_hi,
-                   uint32_t vs_input_mask, uint32_t vs_integer_inputs, const qilin::host::Gpu& g) {
+                   uint32_t vs_input_mask, const qilin::host::Gpu& g) {
     KeyResult r;
     PipelineKey& key = r.key;
     std::memset(static_cast<void*>(&key), 0, sizeof key);
@@ -135,19 +164,19 @@ KeyResult make_key(const PipelineDesc& d, const TargetFormats& t, uint64_t progr
     for (uint32_t l = 0; l < 32; ++l) {
         if (!(vs_input_mask >> l & 1)) continue;
         const PipelineDesc::Attrib& a = d.attribs[l];
-        // An input the shader takes as an integer (spirv_patch.hpp) reads 32-bit floats as their bits.
-        const bool integer = vs_integer_inputs >> l & 1;
         if (a.nvn_format && a.stream < 16) {
-            const VkFormat f = integer ? integer_twin(vertex_format(a.nvn_format)) : vertex_format(a.nvn_format);
+            const VkFormat f = vertex_format(a.nvn_format);
             if (f && (format_properties(g.physical, f).bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) {
                 key.attribs[l] = {uint32_t(f), a.stream, a.offset};
+                // An integer format: the shader's variant with this input an integer (PipelineKey::vs_uint_inputs).
+                if (const int c = integer_class(f)) (c == 1 ? key.vs_uint_inputs : key.vs_sint_inputs) |= 1u << l;
                 r.streams |= 1u << a.stream;
                 if (d.instanced >> a.stream & 1) key.binding_rates |= 1u << a.stream;
                 continue;
             }
             r.bad_format = a.nvn_format;
         }
-        key.attribs[l] = {uint32_t(integer ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SFLOAT), kDummyBinding, 0};
+        key.attribs[l] = {uint32_t(VK_FORMAT_R32G32B32A32_SFLOAT), kDummyBinding, 0};
         r.dummy = true;
     }
     return r;

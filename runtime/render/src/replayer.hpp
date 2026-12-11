@@ -208,6 +208,9 @@ struct PipelineKey {
     } attribs[32]{};
     uint32_t binding_rates = 0;  // bit per stream: per instance
     uint32_t depth_clamp = 0;    // where the device can (Gpu::depth_clamp)
+    // The vertex inputs an integer format feeds (bit per location): the vertex shader's variant declares them uint /
+    // int (spirv_patch.hpp). Part of the key with dynamic vertex input too: it picks the shader, not the input state.
+    uint32_t vs_uint_inputs = 0, vs_sint_inputs = 0;
     uint32_t reserved = 0;       // (the 8-byte alignment's tail, so it isn't padding)
 };
 // A member that leaves padding (whose bytes {} doesn't zero) makes equal keys hash apart, so no record matches a draw.

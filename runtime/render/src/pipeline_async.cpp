@@ -127,7 +127,7 @@ struct GraphicsBuild {
     VkPipelineDynamicStateCreateInfo dyn = vk<VkPipelineDynamicStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
 
-    GraphicsBuild(const ProgramTemplate& p, const PipelineKey& key) {
+    GraphicsBuild(const ProgramTemplate& p, const PipelineKey& key, VkShaderModule vertex) {
         // The depth remap goes in the last stage before the rasterizer only.
         size_t last = size_t(Stage::vertex);
         for (Stage s : {Stage::tess_eval, Stage::geometry})
@@ -136,7 +136,7 @@ struct GraphicsBuild {
             if (p.modules[s]) {
                 auto st = vk<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
                 st.stage = stage_bit(Stage(s));
-                st.module = p.modules[s];
+                st.module = s == size_t(Stage::vertex) ? vertex : p.modules[s];
                 st.pName = "main";
                 if (key.depth_remap && s == last) st.pSpecializationInfo = &spec;
                 (s == size_t(Stage::fragment) ? fragment : pre_raster).push_back(st);
@@ -375,15 +375,25 @@ void PipelineStore::wait_idle() {
 
 // ---- modules and programs ---------------------------------------------------------------------------------------
 
-VkShaderModule PipelineStore::module(const nx::gpu::ShaderInfo& info, const Hash128& hash) {
+VkShaderModule PipelineStore::module(const nx::gpu::ShaderInfo& info, const Hash128& stage_hash, uint32_t uint_inputs,
+                                     uint32_t sint_inputs) {
+    // A variant goes in by its stage hash mixed with its masks (none: the stage hash itself).
+    Hash128 hash = stage_hash;
+    if (uint_inputs | sint_inputs) {
+        uint64_t x = (uint64_t(sint_inputs) << 32 | uint_inputs) + 0x9e3779b97f4a7c15ull;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+        hash.lo ^= x ^ (x >> 31), hash.hi ^= 0x5bd1e9955bd1e995ull;
+    }
     {
         std::lock_guard lock(mutex_);
         if (auto it = modules_.find(hash); it != modules_.end()) return it->second;
     }
     // The pack's code made valid for this device (spirv_patch.hpp).
     const VkPhysicalDeviceLimits& l = gpu_.properties.limits;
-    const SpirvPatch fixed = patch_spirv(info.spirv, info.stage == Stage::vertex,
-                                         {l.maxClipDistances, l.maxCullDistances, l.maxCombinedClipAndCullDistances});
+    const SpirvPatch fixed =
+        patch_spirv(info.spirv, info.stage == Stage::vertex,
+                    {l.maxClipDistances, l.maxCullDistances, l.maxCombinedClipAndCullDistances}, uint_inputs, sint_inputs);
     const std::span<const uint32_t> code = fixed.words.empty() ? info.spirv : std::span<const uint32_t>(fixed.words);
     auto ci = vk<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
     ci.codeSize = code.size() * 4;
@@ -391,7 +401,6 @@ VkShaderModule PipelineStore::module(const nx::gpu::ShaderInfo& info, const Hash
     VkShaderModule m = VK_NULL_HANDLE;
     if (vkCreateShaderModule(gpu_.device, &ci, nullptr, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
     std::lock_guard lock(mutex_);
-    if (fixed.integer_inputs) integer_inputs_[hash] = fixed.integer_inputs;
     const auto [it, fresh] = modules_.emplace(hash, m);
     if (!fresh && m) vkDestroyShaderModule(gpu_.device, m, nullptr);  // another thread made it meanwhile
     return it->second;
@@ -436,11 +445,6 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
         const nx::gpu::ShaderInfo& info = *infos[s];
         t->compute = t->compute || info.stage == Stage::compute;
         t->modules[s] = module(info, t->stage_hashes[s]);
-        if (info.stage == Stage::vertex) {
-            std::lock_guard lock(mutex_);
-            if (auto it = integer_inputs_.find(t->stage_hashes[s]); it != integer_inputs_.end())
-                t->vs_integer_inputs = it->second;
-        }
         t->valid = t->valid && t->modules[s];
         const VkShaderStageFlags bit = stage_bit(info.stage);
         add(t->sets[0], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, bit);  // the support buffer: one for every stage
@@ -727,8 +731,14 @@ void PipelineStore::build(GraphicsEntry& e) {
     built_.notify_all();
 }
 
+VkShaderModule PipelineStore::vertex_module(const ProgramTemplate& t, const PipelineKey& key) {
+    const size_t v = size_t(Stage::vertex);
+    if (!(key.vs_uint_inputs | key.vs_sint_inputs) || !t.infos[v]) return t.modules[v];
+    return module(*t.infos[v], t.stage_hashes[v], key.vs_uint_inputs, key.vs_sint_inputs);
+}
+
 VkPipeline PipelineStore::build_plain(const ProgramTemplate& t, const PipelineKey& key) {
-    GraphicsBuild b(t, key);
+    GraphicsBuild b(t, key, vertex_module(t, key));
     for (const auto& d : dynamic_) b.dynamic_states(d);
     std::vector<VkPipelineShaderStageCreateInfo> stages = b.pre_raster;
     stages.insert(stages.end(), b.fragment.begin(), b.fragment.end());
@@ -759,7 +769,7 @@ std::string PipelineStore::library_id(int part, const ProgramTemplate& t, const 
         case 0: take(key.attribs), take(key.binding_rates), take(key.topology_class); break;
         case 1:
             take(t.content), take(key.depth_remap), take(key.negative_one_to_one), take(key.polygon_mode);
-            take(key.depth_clamp);
+            take(key.depth_clamp), take(key.vs_uint_inputs), take(key.vs_sint_inputs);
             break;
         case 2: take(t.content), take(key.samples), take(key.alpha_to_coverage); break;
         default:
@@ -785,7 +795,7 @@ VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const
         if (auto it = libraries_.find(id); it != libraries_.end()) return it->second;
     }
     const auto t0 = Clock::now();
-    GraphicsBuild b(t, key);
+    GraphicsBuild b(t, key, part == 1 ? vertex_module(t, key) : t.modules[size_t(Stage::vertex)]);
     static constexpr VkGraphicsPipelineLibraryFlagsEXT kPart[4] = {
         VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT,
         VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,

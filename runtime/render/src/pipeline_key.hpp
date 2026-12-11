@@ -51,7 +51,7 @@ struct KeyResult {
     uint32_t bad_format = 0;    // a vertex format the device can't read (NVN's), fed zeros
 };
 KeyResult make_key(const PipelineDesc& d, const TargetFormats& targets, uint64_t program_lo, uint64_t program_hi,
-                   uint32_t vs_input_mask, uint32_t vs_integer_inputs, const qilin::host::Gpu& gpu);
+                   uint32_t vs_input_mask, const qilin::host::Gpu& gpu);
 
 // The key with what the device sets per draw taken out (left as in a default state).
 PipelineKey canonical(const PipelineKey& full, const DynamicCaps& caps);
