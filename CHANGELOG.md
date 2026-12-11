@@ -18,3 +18,35 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - **The AArch64 lifter** (`recomp/`, `python -m recomp`): Captain Toad's `main` and `sdk` lift completely to C++ against `nx::CPU` (`runtime/include/nx/cpu.h`): 77,850 functions, 282 MB of C++, 0 unhandled instructions, 93 seconds. The contracts between the lifter, the runtime and its libraries: [docs/runtime-interfaces.md](docs/runtime-interfaces.md).
 - **The family's front end** (`host/`): window, Vulkan 1.3, controllers, audio output, data folders (`qilin/<game>`, `TOAD_SAVE_DIR`), capture and post-processing, with their tests; CI on GCC 14, Clang 19, macOS, Windows and the sanitizers.
 - **Checks without game files** (`tools/tests/switch_formats_test.py`): the container readers on containers made by the test, and the lifter's emitter on every instruction form the game uses (292). `tools/check_content.py` refuses game files, keys and generated code in a commit.
+
+### Playing
+
+- **The first course plays through to course clear**, from the title screen, on Windows. Most other courses load and render when started directly with `TOAD_START_STAGE` (`tools/stage_list.py` lists them). Known gaps: seven courses draw a black 3D world (the HUD shows), and two freeze on the start wipe.
+- **The console's language and region** (`runtime/src/svc_settings.cpp`): the `set` service answers with the host's language by default, and the language is a setting.
+- **NVN on Vulkan, correctness:**
+  - textures keyed by a stable id carried in the game's structs, and living as long as their memory pool;
+  - the upper-left window origin drawn the right way up;
+  - a draw that samples its own render target reads a copy of it;
+  - cube views of six-layer arrays (the ambient light);
+  - render-target views (mip levels and layers);
+  - storage buffers bound at the right offset (the font's glyphs, so menus and tutorials show text);
+  - the alpha test (cut-outs);
+  - depth clamp (shadow casters near the light) and rasterizer discard;
+  - texel writes and reads through the tiling;
+  - GPU timestamps;
+  - small render targets in CPU-visible memory written back for the game to read (occlusion).
+- **Pipelines:** built ahead on worker threads from a manifest, from an on-disk cache, and as graphics pipeline libraries, with dynamic state where the device has it. No draw waits for a pipeline to compile (`TOAD_PIPELINES`).
+- **Performance:** about 4.7 ms a frame in the first course, unpaced, on a desktop GPU, from about 41.5 ms at the first frame. Contributors:
+  - only small targets copied back;
+  - each sync waits for its own fence;
+  - one submit a frame;
+  - staging buffers reused;
+  - read-backs from cached memory.
+- **Sound:** streamed music plays across its block boundaries without gaps.
+- **Input:** two-player seating, the keyboard split between players, stick and recentre motion, and the mouse's right button.
+- **Saves:** written so that a crash during a save leaves the previous one intact.
+- **Player kit:** lifts `main` with its dispatched list. Messages for a fresh install now say what to do. The README goes from source to playing.
+- **Tools for testing and debugging:**
+  - `TOAD_START_STAGE`, `TOAD_STUB_REPORT`, `TOAD_CALL_TRACE`, `TOAD_RENDER_DUMP_INPUTS`, `TOAD_GPU_TIMING`, `TOAD_PACING=off` and `TOAD_AUDIO_CAPTURE`/`TOAD_AUDIO_TRACE`;
+  - the lifter's optimisations behind options, with a differential test.
+- **Builds:** the Windows executable is linked at a fixed base, so the guest's memory reservations succeed every start.
