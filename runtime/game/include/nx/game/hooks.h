@@ -21,6 +21,7 @@ enum class Mechanism : uint8_t {
     Layout,         // HUD and menus (NintendoWare layouts on agl layers)
     CameraInput,    // the stick that turns the camera (mouse camera)
     Fonts,          // the shared system fonts
+    Performance,    // game code the runtime does the same work as, faster
 };
 std::string_view mechanism_name(Mechanism m);
 
