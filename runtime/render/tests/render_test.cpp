@@ -22,7 +22,7 @@ using namespace nx::render;
 constexpr uint32_t kW = 64, kH = 32;
 constexpr uint32_t kRgba8 = 0x25, kDepth32f = 0x34;
 constexpr TextureId kWindow = 0x1000, kTarget = 0x2000, kTiled = 0x3000, kPitch = 0x4000, kDepth = 0x5000;
-constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000;
+constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000, kBacked = 0x9000;
 constexpr uint32_t kRgba32f = 0x2e;  // vertex attributes
 constexpr ProgramId kFlat = 1, kTextured = 2, kFill = 3, kInst = 4, kFillBuffer = 5, kBuffer = 6, kSwap = 7,
                     kCopies = 8;
@@ -664,6 +664,30 @@ int main() {
     } else {
         std::puts("render_test: no point and line polygon modes on this device, section 14b skipped");
     }
+
+    // 15. A texture with guest memory (zeros) cleared green on the GPU, then its memory announced written (a pool
+    //     flushed whole): what was drawn stays, the stale guest copy isn't uploaded over it.
+    std::vector<uint8_t> backing(16 * 64, 0);
+    TextureDesc kd;
+    kd.nvn_format = kRgba8;
+    kd.width = kd.height = 16;
+    kd.memory = backing.data();
+    kd.storage_size = backing.size();
+    kd.stride = 64;
+    create_texture(kBacked, kd);
+    run({SetRenderTargets{{kBacked}, 0}, SetScissor{whole()}, ClearColor{0, {0, 1, 0, 1}, 0xF}});
+    texture_written(kBacked);
+    run({SetRenderTargets{{kWindow}, 0}, ClearColor{0, {0, 0, 0, 1}, 0xF},
+         CopyTexture{kBacked, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}}});
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 0, 0, 0, 255, 0) && is(img, 15, 15, 0, 255, 0) && is(img, 16, 0, 0, 0, 0),
+               "drawn texture: a flush over its memory leaves what was drawn");
+    }
+    destroy_texture(kBacked);
 
     for (ProgramId p : {kFlat, kInst, kFillBuffer, kBuffer, kSwap, kCopies}) destroy_program(p);
     destroy_texture(kTexels);
