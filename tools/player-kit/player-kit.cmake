@@ -98,6 +98,11 @@ function(qilin_player_kit game)
         message(FATAL_ERROR "no player kit for ${CMAKE_SYSTEM_NAME} yet")
     endif()
     string(JOIN " " kit_system_text ${kit_system_libraries})
+    # The archive is linked whole: the runtime's libraries register their host
+    # functions and services from static constructors (NX_HLE,
+    # ServiceRegistrar) that nothing else references, which a plain archive
+    # link would drop.
+    set(kit_whole_text "-Wl,--whole-archive $kit/lib/lib${game}_kit.a -Wl,--no-whole-archive")
     # Read by the launcher (tools/player-kit/launcher/build.cpp): `name = value`
     # lines, $kit the kit's folder.
     file(WRITE "${kit_dir}/build-flags.txt"
@@ -105,13 +110,13 @@ function(qilin_player_kit game)
         "cxxflags = -O2 -DNDEBUG -std=c++23 -w ${lifted_text} -I$kit/include\n"
         "${kit_native}"
         "ldflags = ${kit_ldflags}\n"
-        "libs = $kit/lib/lib${game}_kit.a${kit_icon} ${kit_system_text}\n")
+        "libs = ${kit_whole_text}${kit_icon} ${kit_system_text}\n")
     # The kit's archive linked with stand-ins for the lifted code, as the
     # launcher links it: it's complete.
     add_executable(${game}_kit_link_check ${CMAKE_SOURCE_DIR}/tools/player-kit/link_check.cpp)
     target_include_directories(${game}_kit_link_check PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include)
     target_compile_options(${game}_kit_link_check PRIVATE ${kit_CXXFLAGS})
-    target_link_libraries(${game}_kit_link_check PRIVATE "${kit_archive}" ${kit_system_libraries})
+    target_link_libraries(${game}_kit_link_check PRIVATE -Wl,--whole-archive "${kit_archive}" -Wl,--no-whole-archive ${kit_system_libraries})
     separate_arguments(kit_ldflags_list UNIX_COMMAND "${kit_ldflags}")  # as the launcher splits them
     target_link_options(${game}_kit_link_check PRIVATE ${kit_ldflags_list})
     add_dependencies(${game}_kit_link_check ${game}_kit)

@@ -55,13 +55,15 @@ function(qilin_player_kit_macos game kit_libraries kit_cxxflags)
         "ldflags = -O2\n"
         "ldflags.arm64 = -arch arm64\n"
         "ldflags.x86_64 = -arch x86_64\n"
-        "libs = $kit/lib/lib${game}_kit.a ${kit_system_text}\n")
+        "libs = -Wl,-force_load,$kit/lib/lib${game}_kit.a ${kit_system_text}\n")
     # The kit's archive linked with stand-ins for the lifted code, for both
     # processors (CMAKE_OSX_ARCHITECTURES): it's complete.
     add_executable(${game}_kit_link_check ${CMAKE_SOURCE_DIR}/tools/player-kit/link_check.cpp)
     target_include_directories(${game}_kit_link_check PRIVATE ${CMAKE_SOURCE_DIR}/runtime/include)
     target_compile_options(${game}_kit_link_check PRIVATE ${kit_cxxflags})
-    target_link_libraries(${game}_kit_link_check PRIVATE "${kit_archive}" ${kit_system_libraries})
+    # Linked whole, as the launcher does (build-flags.txt's libs): the runtime
+    # registers its host functions from static constructors.
+    target_link_libraries(${game}_kit_link_check PRIVATE "-Wl,-force_load,${kit_archive}" ${kit_system_libraries})
     add_dependencies(${game}_kit_link_check ${game}_kit)
     install(TARGETS qilin RUNTIME DESTINATION kit COMPONENT ${game})
     install(FILES "${kit_archive}" DESTINATION kit/lib COMPONENT ${game})

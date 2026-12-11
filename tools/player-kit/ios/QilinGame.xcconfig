@@ -39,7 +39,9 @@ CODE_SIGN_IDENTITY[sdk=iphonesimulator*] = -
 QILIN_IOS_KIT = $(PROJECT_DIR)/..
 QILIN_LIFTED_LIB =
 QILIN_KIT_LIB = $(QILIN_IOS_KIT)/lib/lib$(QILIN_GAME)_ios_kit.a
-OTHER_LDFLAGS = -ObjC "$(QILIN_LIFTED_LIB)" "$(QILIN_KIT_LIB)" -lc++ -liconv -framework UIKit -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework CoreVideo -framework CoreMedia -framework CoreAudio -framework AudioToolbox -framework AVFoundation -framework CoreMotion -framework GameController -weak_framework CoreHaptics
+// The kit's library is loaded whole (-force_load): the runtime registers its
+// host functions from static constructors that nothing else references.
+OTHER_LDFLAGS = -ObjC "$(QILIN_LIFTED_LIB)" -force_load "$(QILIN_KIT_LIB)" -lc++ -liconv -framework UIKit -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework CoreVideo -framework CoreMedia -framework CoreAudio -framework AudioToolbox -framework AVFoundation -framework CoreMotion -framework GameController -weak_framework CoreHaptics
 
 // The entitlements: Extended Virtual Addressing (the guest's fixed address
 // space) and the increased memory limit (QilinGame.entitlements). Apple likely
