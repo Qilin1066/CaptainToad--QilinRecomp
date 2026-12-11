@@ -3,6 +3,7 @@
 #include <cstring>
 #include <memory>
 #include "ipc.h"
+#include "process.hpp"
 
 namespace nx {
 
@@ -40,8 +41,8 @@ ServiceRegistrar r_lm("lm", [] {
 ServiceRegistrar r_apm("apm", [] {
     return make("apm", [](Service& s) {
         s.cmds[0] = [](IpcCtx& c) { c.push_object(make("ISession")); return 0u; };  // OpenSession
-        s.cmds[1] = [](IpcCtx& c) {  // GetPerformanceMode: boost (docked); normal (handheld) with TOAD_HANDHELD
-            c.push<uint32_t>(std::getenv("TOAD_HANDHELD") ? 0 : 1);
+        s.cmds[1] = [](IpcCtx& c) {  // GetPerformanceMode: boost (docked); normal (handheld)
+            c.push<uint32_t>(handheld() ? 0 : 1);
             return 0u;
         };
     });

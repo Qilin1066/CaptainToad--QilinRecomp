@@ -4,12 +4,16 @@
 // pumps the renderer until the player closes it, and ends the process.
 #include <cstdint>
 #include <functional>
+#include <string>
+#include <vector>
 
 namespace nx {
 
 struct HostOptions {
     bool headless = false;            // no window (a picture of the given size, for tests)
     uint32_t width = 0, height = 0;   // 0: the Display's default
+    std::string data;                 // the data folder (UTF-8): captaintoad.ini
+    std::vector<std::string> args;    // the command line after the program's name: the settings' overrides
     std::function<void()> start;
 };
 

@@ -296,19 +296,14 @@ int main(int argc, char** argv) {
     // The system fonts nn::pl shares: the player's own, put in the data folder (runtime/font).
     nx::font::set_font_dirs({qilin::native_path(p.data) / "fonts"});
 #endif
-#if TOAD_AUDIO && TOAD_HAS_HOST
-    // The game's audio renderer (runtime/audio) into the family's output, stereo.
-    static qilin::host::AudioOut audio_out;
-    nx::audio::hle::set_output([](const int16_t* pcm, size_t frames, int, unsigned rate) {
-        audio_out.push(pcm, frames, rate);
-    });
-#endif
     nx::log("game: exefs %s, romfs %s, %zu add-on content, data %s", p.exefs.c_str(), p.romfs.c_str(), p.aoc.size(),
             p.data.c_str());
     // The guest runs on a thread of its own with a large stack: recompiled calls nest as deeply as the game's.
     const auto start = [] { nx::plat::start_thread(nx::boot, nullptr, 256ull << 20); };
 #if TOAD_HAS_HOST
-    nx::host_loop({.headless = headless, .width = 0, .height = 0, .start = start});
+    std::vector<std::string> host_args;
+    for (int k = 1; k < args.count(); k++) host_args.emplace_back(args.values()[k]);
+    nx::host_loop({.headless = headless, .width = 0, .height = 0, .data = p.data, .args = host_args, .start = start});
 #else
     start();
     for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));

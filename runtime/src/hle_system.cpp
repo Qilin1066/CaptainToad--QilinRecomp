@@ -76,10 +76,18 @@ NX_HLE("_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE", get_user_id);
 
 // ---- nn::oe ---------------------------------------------------------------------------------------------------
 
+std::atomic<int> g_handheld{-1};  // -1: not set (TOAD_HANDHELD decides)
+}  // namespace
+
+void set_handheld(bool handheld) { g_handheld.store(handheld ? 1 : 0); }
+
 bool handheld() {
+    if (const int h = g_handheld.load(); h >= 0) return h == 1;
     const char* e = std::getenv("TOAD_HANDHELD");
     return e && *e == '1';
 }
+
+namespace {
 
 void oe_nothing(CPU&) {}
 NX_HLE("_ZN2nn2oe10InitializeEv", oe_nothing);

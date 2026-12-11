@@ -7,6 +7,11 @@
 
 namespace nx {
 
+// The console's mode, as nn::oe and apm answer it: the settings' (set_handheld, before the game boots), else
+// TOAD_HANDHELD=1 for handheld, docked without it.
+void set_handheld(bool handheld);
+bool handheld();
+
 struct Process {
     uint64_t program_id = 0x01009BF0072D4000ull;
     uint64_t system_resource_size = 0;  // main.npdm +0x14 (0 for this game)
