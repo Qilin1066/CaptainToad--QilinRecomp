@@ -455,6 +455,25 @@ int main() {
                    is(img, 40, 20, 255, 255, 255),
                "texture: the four quadrants");
     }
+    // 9b. A draw sampling its own target (the window at pool index 6): it reads the window as it was (a copy), so
+    //     the quadrants stay, rather than a stand-in's zeros.
+    register_texture(1, 6, kWindow, view);
+    run(with_setup({
+        BindProgram{kTextured},
+        SetTexturePool{1},
+        SetSamplerPool{2},
+        BindTexture{nx::gpu::Stage::fragment, 0, 6 | 3u << 20},
+        Draw{7, 12, 4, 0, 1},
+    }));
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 255, 0, 0) && is(img, 40, 5, 0, 255, 0) && is(img, 5, 20, 0, 0, 255) &&
+                   is(img, 40, 20, 255, 255, 255),
+               "feedback: a draw sampling its own target reads it as it was");
+    }
 
     // 10. A masked clear (green only over blue: cyan), then a dispatch filling a 16x16 image (its left half the
     //     colour in a storage buffer, magenta; its right half cyan) copied into the corner.

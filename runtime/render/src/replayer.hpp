@@ -372,6 +372,8 @@ private:
     bool stats_on_ = false;
     bool trace_on_ = false;  // TOAD_RENDER_TRACE
     uint64_t traced_ = 0, traced_present_ = 0, presents_seen_ = 0;
+    std::unordered_map<TextureId, Texture> feedback_copies_;  // by target: what draws sampling their target read
+    Texture* feedback_copy(TextureId id);
     std::vector<TextureId> watch_;  // TOAD_RENDER_WATCH
     std::vector<TextureId> mark_, marked_;  // TOAD_RENDER_MARK; those marked since the last present
     bool no_cull_ = false;                  // TOAD_RENDER_NO_CULL=1: every draw unculled (an experiment)
