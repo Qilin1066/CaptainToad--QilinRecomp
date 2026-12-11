@@ -385,6 +385,7 @@ void dispatch(CPU& c, uint64_t t) {
         if (g_trace) log("hle %s", th.name.c_str());
         const char* prev = t_hle_name;
         t_hle_name = th.name.c_str();
+        if (KThread* const self = self_thread()) self->host_fn.store(t_hle_name, std::memory_order_relaxed);
         th.fn(c);
         t_hle_name = prev;
         return;

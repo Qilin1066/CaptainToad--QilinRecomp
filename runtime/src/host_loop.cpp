@@ -45,6 +45,9 @@
 #endif
 #endif
 
+#if TOAD_REPLAY && TOAD_RENDER
+#include <nx/render/pipelines.hpp>
+#endif
 #if TOAD_POST && TOAD_RENDER
 #include <memory>
 
@@ -54,6 +57,7 @@
 
 #include "nvn/nvn.hpp"
 #include "process.hpp"
+#include "guest_sched.h"
 
 namespace nx {
 
@@ -193,6 +197,14 @@ void host_loop(const HostOptions& options) {
     });
     render::set_view_retired([](VkImageView v) { post_passes->forget(v); });
 #endif
+#if TOAD_REPLAY && TOAD_RENDER
+    if (replaying) {  // every draw drawn, whatever the compile threads have built yet: the same picture every run
+        render::PipelineOptions po = render::pipeline_options();
+        po.missing = render::MissingPipeline::wait;
+        po.progress_bar = false;
+        render::set_pipeline_options(po);
+    }
+#endif
     render::attach(display);
 #if TOAD_SETTINGS_APPLY
     // The settings: <data>/captaintoad.ini, with this run's command line and environment over it. A replay takes
@@ -240,7 +252,9 @@ void host_loop(const HostOptions& options) {
     audio::hle::set_lead(std::chrono::milliseconds(static_cast<long long>(audio_out->target_ms())));
 #if TOAD_REPLAY
     // A replay's sound follows its frames (60 a second of guest time), not the host's clock.
-    if (replay::active()) audio::hle::set_pace([] { return double(replay::frame()) / 60.0; });
+    // With its guest threads taking turns (guest_sched.h), the pump sleeps on the guest's clock instead.
+    if (replay::active() && sched::on()) audio::hle::set_guest_timed(true);
+    else if (replay::active()) audio::hle::set_pace([] { return double(replay::frame()) / 60.0; });
 #endif
 #endif
 #if TOAD_SETTINGS_APPLY

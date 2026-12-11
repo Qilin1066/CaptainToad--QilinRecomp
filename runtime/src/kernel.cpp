@@ -22,6 +22,7 @@
 #include "kernel_state.h"
 #include "kernel_tls.hpp"
 #include "platform.hpp"
+#include "guest_sched.h"
 
 namespace nx {
 
@@ -76,8 +77,10 @@ std::vector<const SyncWait*> g_sync_waiters;
 void notify_thread_exit(const KThread& thread) {
     for (const SyncWait* wait : g_sync_waiters) {
         if (std::any_of(wait->objects.begin(), wait->objects.end(),
-                        [&](const auto& object) { return object.get() == &thread; }))
+                        [&](const auto& object) { return object.get() == &thread; })) {
             wait->thread.cv.notify_one();
+            sched::ready(wait->thread);
+        }
     }
 }
 }  // namespace
@@ -90,6 +93,7 @@ void signal_event(EventState& event) {
         if (std::any_of(wait->objects.begin(), wait->objects.end(),
                         [&](const auto& object) { return object->event_state() == &event; })) {
             wait->thread.cv.notify_one();
+            sched::ready(wait->thread);
         }
     }
 }
@@ -129,13 +133,20 @@ uint64_t system_tick() {  // 19.2 MHz
     return ns / 1000 * 192 / 10 + (ns % 1000) * 192 / 10000;
 }
 
-static void hle_get_system_tick(CPU& c) { c.x[0] = system_tick(); }
+static void hle_get_system_tick(CPU& c) {
+    c.x[0] = system_tick();
+    if (t_self) sched::tick_read(*t_self);
+}
 NX_HLE("_ZN2nn2os13GetSystemTickEv", hle_get_system_tick);
 
 // ---- waiting --------------------------------------------------------------------------------------------------
 
 // Wait (with g_k held) until `self->wake` or timeout (ns, <0 = forever). Returns false on timeout.
 static bool block(std::unique_lock<std::recursive_mutex>& lk, KThread* self, int64_t timeout_ns) {
+    if (sched::on()) {
+        if (!self->wake) sched::park(lk, *self, sched::deadline_after(timeout_ns));
+        return self->wake;
+    }
     if (timeout_ns < 0) {
         self->cv.wait(lk, [&] { return self->wake; });
         return true;
@@ -149,6 +160,7 @@ static void wake(KThread* t) {
     t->wake = true;
     t->wait_result = 0;
     t->cv.notify_one();
+    sched::ready(*t);
 }
 
 static void remove(std::vector<KThread*>& v, KThread* t) { v.erase(std::remove(v.begin(), v.end(), t), v.end()); }
@@ -361,6 +373,7 @@ static uint32_t svc_wait_synchronization(CPU& c, uint64_t handles, int32_t count
         return -1;
     };
     auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout < 0 ? 0 : timeout);
+    const uint64_t deadline = sched::deadline_after(timeout);
     KThread* self = t_self;
     self->wait_handles.clear();
     for (int i = 0; i < count; i++) self->wait_handles.push_back(ld<uint32_t>(handles + 4 * i));
@@ -385,7 +398,9 @@ static uint32_t svc_wait_synchronization(CPU& c, uint64_t handles, int32_t count
             return 0xEC01;
         }
         if (timeout == 0) return 0xEA01;
-        if (timeout < 0)
+        if (sched::on()) {
+            if (!sched::park(lk, *self, deadline) && ready() < 0 && !self->cancel) return 0xEA01;
+        } else if (timeout < 0)
             self->cv.wait(lk);
         else if (self->cv.wait_until(lk, until) == std::cv_status::timeout && ready() < 0)
             return 0xEA01;
@@ -413,11 +428,13 @@ static void thread_main(void* p) {
     char name[16];
     std::snprintf(name, sizeof name, "g%llx", (unsigned long long)t->id);
     plat::set_thread_name(name);
+    sched::enter(*t);
     call(t->ctx, t->entry);
     // Returning from the entry point is like svcExitThread.
     std::lock_guard lk(g_k);
     t->exited = true;
     notify_thread_exit(*t);
+    sched::leave(*t);
 }
 
 static std::shared_ptr<KThread> new_thread(uint64_t entry, uint64_t arg, uint64_t sp, int prio, int core) {
@@ -456,6 +473,7 @@ uint32_t create_main_thread(uint64_t stack_size) {
     t->started = true;
     t_self = t.get();
     t->host_tid = plat::current_thread_id();
+    sched::start_main(*t);
     return t->handle;
 }
 
@@ -541,6 +559,7 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
                 break;
             }
             t->started = true;
+            sched::start(*t);  // (a replay: its turn comes after the threads already waiting for one)
             plat::start_thread(thread_main, t.get(), 64ull << 20);  // host stack: recompiled calls nest deeply
             break;
         }
@@ -551,11 +570,16 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
                 std::lock_guard lk(g_k);
                 t_self->exited = true;
                 notify_thread_exit(*t_self);
+                sched::leave(*t_self);
             }
             plat::exit_thread();
         }
         case 0x0B: {  // SleepThread(ns)
             int64_t ns = int64_t(c.x[0]);
+            if (sched::on()) {  // a replay: the guest's time, and a turn for the others
+                sched::sleep(*t_self, ns);
+                return;
+            }
             if (ns > 0) {
                 plat::sleep_ns(ns);
                 return;
@@ -636,6 +660,7 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             if (t) {
                 t->cancel = true;
                 t->cv.notify_one();
+                sched::ready(*t);
             }
             break;
         }
@@ -653,6 +678,7 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             break;
         case 0x1E:  // GetSystemTick
             c.x[0] = system_tick();
+            if (t_self) sched::tick_read(*t_self);
             return;
         case 0x1F: {  // ConnectToNamedPort(name x1) -> handle
             rc = ipc_connect(reinterpret_cast<const char*>(c.x[1]), c.x[1] ? &c.x[1] : nullptr);

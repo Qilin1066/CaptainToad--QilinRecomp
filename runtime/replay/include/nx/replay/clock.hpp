@@ -2,7 +2,8 @@
 //
 // The system tick (nn::os::GetSystemTick, CNTPCT_EL0, 19.2 MHz) starts at 0 and moves on kReadTicks at each
 // reading (a loop timing itself by it ends), and at each present at least to the frame's own time, a 60th of a
-// second a frame. Wall-clock time (nn::time) is a fixed date, 1 January 2026 00:00 UTC, plus the tick.
+// second a frame. Wall-clock time (nn::time) is a fixed date, 1 January 2026 00:00 UTC, plus the tick. While every
+// guest thread waits on time (a sleep, a timeout, the vsync), the core's scheduler moves it on to the first of them.
 #pragma once
 
 #include <atomic>
@@ -21,6 +22,12 @@ public:
     uint64_t peek() const { return ticks_.load(std::memory_order_relaxed); }
     // The game presented: the clock is at least at the new frame's time.
     void next_frame();
+    // On to `tick` if the clock is behind it.
+    void advance_to(uint64_t tick) {
+        uint64_t now = ticks_.load(std::memory_order_relaxed);
+        while (now < tick && !ticks_.compare_exchange_weak(now, tick, std::memory_order_relaxed)) {
+        }
+    }
     uint64_t frame() const { return frame_.load(std::memory_order_relaxed); }
     int64_t posix_seconds() const { return kEpoch + int64_t(peek() / kHz); }
     void reset() { ticks_ = 0, frame_ = 0; }

@@ -31,6 +31,7 @@
 #include <qilin/host/audio.hpp>
 #endif
 
+#include "guest_sched.h"
 #include "kernel.h"
 #include "platform.hpp"
 #include "process.hpp"
@@ -101,8 +102,11 @@ std::string read_layout(const std::string& game_dir, Process& out) {
 uint64_t mrs(CPU& c, uint32_t sysreg) {
     switch (sysreg) {
         case 0xDF02:  // CNTVCT_EL0
-        case 0xDF01:  // CNTPCT_EL0
-            return system_tick();
+        case 0xDF01: {  // CNTPCT_EL0
+            const uint64_t tick = system_tick();
+            if (KThread* t = self_thread()) sched::tick_read(*t);  // a replay: a loop reading it lets others run
+            return tick;
+        }
         case 0xDF00:  // CNTFRQ_EL0
             return 19200000;
         case 0xD807:  // DCZID_EL0: DC ZVA allowed, 64-byte blocks
