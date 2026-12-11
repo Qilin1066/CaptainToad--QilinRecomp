@@ -292,6 +292,7 @@ struct DrawState {
     SetDepthRange depth_range;
     SetPrimitiveRestart restart;
     bool depth_clamp = false, rasterizer_discard = false;
+    float alpha_ref = 0;  // SetAlphaRef (the test itself: color.alpha_func)
 };
 
 class Replayer {
@@ -355,7 +356,7 @@ private:
     void write_back(const Slice& copy);  // the copy goes back to its guest memory when the frame completes
     VkBufferView texel_view(const TexUse& u);  // a buffer texture's view of its copy (or a stand-in)
     Slice zeros() const;
-    Slice support_buffer(float w, float h);
+    Slice support_buffer(float w, float h, uint32_t alpha_test = 0);  // alpha_test: nx::gpu::alpha_test_word
     Slice uniform_slice(const Program& p, const ShaderStage& st, uint32_t slot);
     Slice storage_slice(const Program& p, const nx::gpu::ShaderInfo& info, const nx::gpu::StorageBuffer& sb);
     uint64_t handle(Stage s, uint32_t bank, uint32_t word, uint32_t element, bool image) const;

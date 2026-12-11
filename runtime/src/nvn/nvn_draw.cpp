@@ -206,9 +206,9 @@ void BindColorState(CPU& c) {
             if (getter(c, "nvnColorStateGetBlendEnable", {state, k}) & 1) s.blend_enable |= 1u << k;
         s.logic_op = uint32_t(getter(c, "nvnColorStateGetLogicOp", {state}, kLogicOpCopy));
         s.logic_op_enable = s.logic_op != kLogicOpCopy;
-        // NVNalphaFunc (ALWAYS 8): the translated shaders have no alpha test (runtime/gpu/README.md).
-        if (stub_report_enabled() && uint32_t(getter(c, "nvnColorStateGetAlphaTest", {state}, 8)) != 8)
-            stub_hit("nvn-state", "ColorState alpha test (not emulated)");
+        // NVNalphaFunc (ALWAYS 8): the translated fragment shaders test target 0's alpha against SetAlphaRef's value
+        // through the support buffer (runtime/gpu/README.md).
+        s.alpha_func = uint32_t(getter(c, "nvnColorStateGetAlphaTest", {state}, 8));
         return s;
     }));
 }
@@ -353,13 +353,14 @@ void Barrier(CPU& c) { record(c.x[0], render::Barrier{uint32_t(c.x[1])}); }
 
 void SetDepthClamp(CPU& c) { record(c.x[0], render::SetDepthClamp{(c.x[1] & 1) != 0}); }  // (cmd, NVNboolean)
 void SetRasterizerDiscard(CPU& c) { record(c.x[0], render::SetRasterizerDiscard{(c.x[1] & 1) != 0}); }
+void SetAlphaRef(CPU& c) { record(c.x[0], render::SetAlphaRef{sreg(c, 0)}); }  // (cmd, float)
 
 // Calls with nothing to do here by design: debug groups and markers, memory callbacks (command memory never runs
 // out), tiled caching, discards, Z-cull save/restore, shader scratch memory (the host's shaders need none).
 void harmless(CPU&) {}
 
 // Calls dropped that the console would act on: counters (timestamps and queries; only sead's and agl's frame meters
-// report them, and sead throws the result away), the alpha reference (alpha test is not emulated) and the state the
+// report them, and sead throws the result away) and the state the
 // renderer does not model (depth bounds, sample mask, conditional rendering). Counted
 // by the stub report.
 void nothing(CPU&) { stub_hit("nvn-noop", hle_current_name()); }
@@ -448,7 +449,7 @@ NX_HLE("nvnCommandBufferSetShaderScratchMemory", harmless);
 NX_HLE("nvnCommandBufferSetMemoryCallback", harmless);
 NX_HLE("nvnCommandBufferSetMemoryCallbackData", harmless);
 NX_HLE("nvnCommandBufferSetCommandMemoryCallbackEnabled", harmless);
-NX_HLE("nvnCommandBufferSetAlphaRef", nothing);
+NX_HLE("nvnCommandBufferSetAlphaRef", SetAlphaRef);
 NX_HLE("nvnCommandBufferSetSampleMask", dropped<not_all_samples>);
 NX_HLE("nvnCommandBufferSetTiledCacheAction", harmless);
 NX_HLE("nvnCommandBufferSetTiledCacheTileSize", harmless);
