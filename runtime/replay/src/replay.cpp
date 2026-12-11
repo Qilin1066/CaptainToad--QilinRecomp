@@ -163,6 +163,8 @@ nx::hid::PadSource* pad_source() { return state().player.get(); }
 
 uint64_t system_tick() { return state().clock.tick(); }
 int64_t posix_seconds() { return state().clock.posix_seconds(); }
+uint64_t clock_now() { return state().clock.peek(); }
+void clock_advance_to(uint64_t tick) { state().clock.advance_to(tick); }
 
 void on_present() {
     State& s = state();

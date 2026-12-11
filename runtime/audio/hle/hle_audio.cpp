@@ -64,6 +64,7 @@ constexpr const char* kStartThread = "_ZN2nn2os11StartThreadEPNS0_10ThreadTypeE"
 constexpr const char* kPumpEntry = "__toad_audio_pump";
 constexpr uint64_t kEventClearAuto = 1;
 constexpr uint64_t kPumpStack = 0x10000, kPumpThreadObject = 0x1000;
+constexpr uint64_t kGuestFrameNs = 5'000'000;  // a renderer frame: 240 samples at 48 kHz
 constexpr uint64_t kPumpPriority = 16;  // high, as the console's audio threads
 
 std::mutex g_lock;
@@ -206,13 +207,22 @@ void stats_thread() {
     }
 }
 
+std::atomic<bool> g_guest_timed{false};
+
 void pump_thread(CPU& c) {
     t_cpu = &c;
     const char* raised = raise_audio_thread();
     std::thread(stats_thread).detach();
     nx::log("audio: frame pump running (thread priority: %s)", raised ? raised : "the host's default, raising refused");
+    const bool guest_timed = g_guest_timed.load();
     for (uint64_t n = 1;; n++) {
-        pump().tick(true);
+        if (guest_timed) {
+            const uint64_t saved = c.x[0];
+            c.x[0] = kGuestFrameNs;
+            nx::svc(c, 0x0B, 0);  // svcSleepThread
+            c.x[0] = saved;
+        }
+        pump().tick(!guest_timed);
         if (n % 200 == 0) {
             g_stats_due.fetch_add(1, std::memory_order_relaxed);
             g_stats_cv.notify_one();
@@ -278,8 +288,32 @@ void hAcquireMemoryPool(CPU& c) { ret_bool(c, AcquireMemoryPool(p<AudioRendererC
 void hReleaseMemoryPool(CPU& c) { ReleaseMemoryPool(p<AudioRendererConfig>(c.x[0]), p<MemoryPoolType>(c.x[1])); }
 void hRequestAttachMemoryPool(CPU& c) { ret_bool(c, RequestAttachMemoryPool(p<MemoryPoolType>(c.x[0]))); }
 void hRequestDetachMemoryPool(CPU& c) { ret_bool(c, RequestDetachMemoryPool(p<MemoryPoolType>(c.x[0]))); }
-void hIsMemoryPoolAttached(CPU& c) { ret_bool(c, IsMemoryPoolAttached(p<MemoryPoolType>(c.x[0]))); }
-void hGetMemoryPoolState(CPU& c) { ret(c, uint64_t(uint32_t(GetMemoryPoolState(p<MemoryPoolType>(c.x[0]))))); }
+// The game polls a pool's state until the renderer settles it on another thread. When a replay's threads take turns
+// (set_guest_timed), each pending poll sleeps 1 ms of the guest's time, so the others run and the guest's clock
+// moves on to the pump's next frame.
+void yield_turn(CPU& c) {
+    if (!g_guest_timed.load(std::memory_order_relaxed)) return;
+    const uint64_t saved = c.x[0];
+    c.x[0] = 1'000'000;
+    nx::svc(c, 0x0B, 0);  // svcSleepThread
+    c.x[0] = saved;
+}
+bool pending(const MemoryPoolType* pool) {
+    const MemoryPoolState state = GetMemoryPoolState(pool);
+    return state == MemoryPoolState_RequestAttach || state == MemoryPoolState_RequestDetach;
+}
+void hIsMemoryPoolAttached(CPU& c) {  // (polled for an attach, and for a detach)
+    const auto* pool = p<MemoryPoolType>(c.x[0]);
+    const bool attached = IsMemoryPoolAttached(pool);
+    if (pending(pool)) yield_turn(c);
+    ret_bool(c, attached);
+}
+void hGetMemoryPoolState(CPU& c) {
+    const auto* pool = p<MemoryPoolType>(c.x[0]);
+    const MemoryPoolState state = GetMemoryPoolState(pool);
+    if (pending(pool)) yield_turn(c);
+    ret(c, uint64_t(uint32_t(state)));
+}
 
 // ---- mixes ----
 void hAcquireFinalMix(CPU& c) { ret_bool(c, AcquireFinalMix(p<AudioRendererConfig>(c.x[0]), p<FinalMixType>(c.x[1]), int(c.x[2]))); }
@@ -440,6 +474,7 @@ void set_output(FramePump::Output output) {
 }
 
 void set_pace(FramePump::Pace pace) { pump().set_pace(std::move(pace)); }
+void set_guest_timed(bool on) { g_guest_timed.store(on); }
 
 void set_lead(std::chrono::milliseconds lead) { pump().set_lead(lead); }
 

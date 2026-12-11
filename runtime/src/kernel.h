@@ -1,7 +1,9 @@
 // Kernel objects shared by kernel.cpp and ipc.cpp.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <memory>
 #include <vector>
 #include <string>
@@ -42,6 +44,13 @@ struct KThread : KObject {
     uint32_t wait_tag = 0;
     std::vector<uint32_t> wait_handles;
     std::condition_variable_any cv;  // this thread's own wake-up (with the kernel lock)
+    // A replay's scheduler (guest_sched.cpp; its lock): waiting for a turn, in the line for one, its deadline (ticks), and
+    // whether the deadline ended the wait; tick readings in this turn.
+    // Loose: it ran too long without a wait (a spin the kernel doesn't see) and the turn went on without it.
+    bool sched_parked = false, sched_queued = false, sched_timed_out = false, sched_loose = false;
+    uint64_t sched_deadline = UINT64_MAX;
+    uint32_t sched_reads = 0;
+    std::atomic<const char*> host_fn{nullptr};  // the last host function (HLE) it called (a replay watchdog's report)
     bool signaled() const override { return exited; }
 };
 

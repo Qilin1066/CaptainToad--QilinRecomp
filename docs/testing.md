@@ -24,7 +24,8 @@ The design follows the family's deterministic replays (the Wii QilinRecomps' `*_
 | `TOAD_HEADLESS=1` | No window: the Display draws to an image of its own (`qilin::host::Display::Options::headless`). Hashes and shots imply it, because a picture is read back only when headless. |
 | `TOAD_WINDOW=<w>x<h>` | The window's size in pixels (headless: the image's, so the pictures are this size; 2520x1080 shows a 21:9 picture whole). |
 | `TOAD_SAVE_DIR=<dir>` | The data folder (saves, settings, log). The checker gives each scene a fresh one. |
-| `TOAD_AUDIO_CAPTURE=<file.wav>` | The final mix, as the audio renderer hands it to the output, is also written to this WAV file (PCM16, 48 kHz stereo), headless too. Under `TOAD_REPLAY` the renderer is paced by the frames (60 a second of guest time), so the file is as long as the frames it covers. The log gets an `audio:` line a second (the mixer's time, voices, peak, aux underruns, pacing). |
+| `TOAD_AUDIO_CAPTURE=<file.wav>` | The final mix, as the audio renderer hands it to the output, is also written to this WAV file (PCM16, 48 kHz stereo), headless too. Under `TOAD_REPLAY` the renderer is paced by the guest's clock (60 frames a second), so the file is as long as the frames it covers. The log gets an `audio:` line a second (the mixer's time, voices, peak, aux underruns, pacing). |
+| `TOAD_REPLAY_THREADS=free` | The guest's threads run together under a replay instead of taking turns (see "Determinism"). `trace` logs each turn. |
 | `TOAD_START_STAGE=<course>` | Boot straight into one course, past the title and the menus: a stage name (`PullUpStage`, the first course of that name), a course id (`3`), or season and stage (`2-60`, for names that repeat such as `GameOverStage`). `list` logs and prints the game's course list and exits. Works on a new data folder or a saved one; after that course the game goes on as usual (a clear leads to the course select). See "Starting a course" below. |
 
 A frame is one present (`nvnQueuePresentTexture`), counted from 1. Frame 0 is everything before the first present.
@@ -42,7 +43,10 @@ background (the `Stationed(2nd And CourseSelect)` and `PreloadProduct` resource 
 using a preloaded object, such as `BossFire2Stage` or `TruckTempleStage`, never finishes loading), then closes the
 screen with the course's start wipe and goes to the Stage nerve; and `ProductStateStage::appear`, which starts the requested course (season made current,
 player 1 entered, `GameDataFunction::startStage`). The log says `start-stage: course N (S-T) Name`. With a replay a
-course's start demo is over by about frame 250:
+course's start demo is over by about frame 250 when the threads run free (`TOAD_REPLAY_THREADS=free`). When the
+threads take turns (a replay's default, see "Determinism"), the course is playable only from about frame 450. A sweep
+that starts input at frame 300 then presses during the wipe. Start input at about 500 and run about 800 frames, or set
+`TOAD_REPLAY_THREADS=free`:
 
 ```
 TOAD_SAVE_DIR=<fresh dir> TOAD_START_STAGE=PullUpStage TOAD_REPLAY=1 TOAD_REPLAY_FRAMES=600 \
@@ -109,9 +113,40 @@ Under `TOAD_REPLAY`, the core takes its clocks from `nx::replay` (`clock.hpp`):
 - **Input:** it is a function of the frame. A poll between presents `N` and `N+1` sees what the script holds at
   frame `N`.
 
-This leaves one limit. The guest's threads are host threads, so work the game spreads over its own threads can
-still interleave differently from run to run. `replay_check.py run --times 2` checks that a scene repeats, and
-names the first frame where two runs part.
+- **Threads take turns** (`runtime/src/guest_sched.cpp`):
+  - The guest's threads are host threads, but under a replay only one of them runs at a time. It runs until it waits
+    in the kernel: a mutex, a condition variable, an address, an event, a sleep, or a yield. It also stops after 4096
+    readings of the tick, so a loop that polls the clock lets the others run.
+  - Each present also ends the presenting thread's turn, and the thread sleeps to the next frame's tick. The game's
+    main loop may wait for the GPU on the host and never in the kernel; this way its other threads, such as a course
+    loading, have the frame's time as they would on the console's other cores. Before it does, the present waits for all GPU work
+    so far, so what the shaders wrote back to guest memory (a luminance the game reads for its exposure) appears on
+    the same frame every run.
+  - The turn then goes to the first thread readied before it. Only the thread holding the turn readies others, so
+    the order is the same every run. A course loading on a worker while the main thread draws the wipe therefore
+    ends on the same frame every time.
+  - While every thread waits, the tick moves on to the first thing waiting on time: a sleep, a timeout, or the
+    vsync, which the scheduler signals every 320,000 ticks.
+  - The audio pump sleeps a renderer frame (5 ms) on the guest's clock before each frame it renders. A poll of a
+    memory pool still waiting to attach or detach sleeps 1 ms, so the thread that settles it gets a turn.
+  - A loop that waits on memory without a kernel call (`wfe` and `yield` do nothing here) would keep the turn for
+    good. If a turn lasts 30 s of host time, the log names the thread, its call stack and the host function it
+    called last. The turn then goes on, and that thread runs beside the others until it next waits. From there the
+    run may part from others, and the log says so. If no frame comes for 10 s, the log lists every guest thread and
+    what it waits for.
+  - A wait on the host, such as the GPU or a picture being read back, keeps the turn.
+  - Draws wait for their pipeline (`TOAD_PIPELINES=wait`), and the build-ahead bar is off, so the pictures don't
+    depend on how far the compile threads have got.
+  - `TOAD_REPLAY_THREADS=free` lets the threads run together as outside a replay. Audio is then paced by the frames,
+    and runs can interleave differently.
+
+What still differs: with threads taking turns, the game itself repeats (the same screens on the same frames, and the
+player at the same place every frame), but the 3D pictures do not always match. A run's lighting may differ slightly
+over the whole scene (by up to about 26 of 255) for a few hundred frames before it settles. Now and then a lit area
+differs by more. The cause is on the renderer's side and not yet found. Menus, the title's 2D frames and the book
+repeat exactly, so compare 3D scenes by eye or with a tolerance.
+
+`replay_check.py run --times 2` checks that a scene repeats, and names the first frame where two runs part.
 
 ## Picture hashes
 

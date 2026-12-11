@@ -25,6 +25,7 @@
 #include <nx/replay/replay.hpp>
 #endif
 
+#include "../guest_sched.h"
 #include "../kernel.h"
 #include "command_handles.hpp"
 #include "objects.hpp"
@@ -596,6 +597,14 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
     // The display's flip: the game goes on once its frame would be shown (on the console, it waits for the next
     // texture or the vsync event), at 60 Hz over the present interval, or at the player's frame cap.
     pacing::pace_present();
+    // A replay whose threads take turns: all the GPU work so far is done first, so what its shaders wrote back to
+    // guest memory (a luminance the game reads for its exposure) is there from the next frame on, never sooner or
+    // later. Then the frame is shown, and the others have the rest of the frame's time (the game's own loop may wait
+    // for the GPU on the host and never in the kernel).
+    if (KThread* self = self_thread(); self && sched::on()) {
+        render::finish();
+        sched::presented(*self);
+    }
     const uint64_t n = ++g_presents;
     g_frame.store(n, std::memory_order_relaxed);
     if ((n & (n - 1)) == 0) {

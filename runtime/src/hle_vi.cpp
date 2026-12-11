@@ -1,7 +1,8 @@
 // nn::vi (the display and the game's layer) and nv:: (graphics driver setup), answered on the host. The layer's
 // "native window" is what the game hands to NVN's window builder; the NVN layer turns it into the host's window.
 // The display's vsync is a kernel event a host thread signals at the guest's rate (nx::pacing: the console's 60 Hz,
-// or the player's frame cap), on a drift-free schedule.
+// or the player's frame cap), on a drift-free schedule; under a replay whose threads take turns (guest_sched.h), the
+// scheduler signals it on the guest's clock.
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -11,6 +12,7 @@
 
 #include "kernel.h"
 #include "platform.hpp"
+#include "guest_sched.h"
 
 namespace nx {
 
@@ -69,7 +71,12 @@ void get_display_vsync_event(CPU& c) {
     call(c, attach);
     for (int k = 0; k < 31; k++) c.x[k] = saved[k];
     static std::once_flag once;
-    std::call_once(once, [] { plat::start_thread(vsync_thread, nullptr, 1u << 20); });
+    std::call_once(once, [] {
+        if (sched::on())  // a replay: each 60th of a second of the guest's time
+            sched::set_vsync([] { signal_event(*g_vsync); });
+        else
+            plat::start_thread(vsync_thread, nullptr, 1u << 20);
+    });
     c.x[0] = 0;
 }
 NX_HLE("_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7DisplayE", get_display_vsync_event);

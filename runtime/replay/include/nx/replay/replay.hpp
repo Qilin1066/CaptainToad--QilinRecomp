@@ -63,6 +63,10 @@ nx::hid::PadSource* pad_source();  // the script's controllers (null unless acti
 // ---- the guest's clocks (active only) ----
 uint64_t system_tick();  // 19.2 MHz
 int64_t posix_seconds();
+// The core's thread scheduler under a replay (runtime/src/guest_sched.cpp): the tick without a reading, and time moved on
+// to `tick` while every guest thread waits for it (a sleep, a timeout, the next vsync). Never backwards.
+uint64_t clock_now();
+void clock_advance_to(uint64_t tick);
 
 // ---- the frames ----
 void on_present();                // the guest's thread, after each present

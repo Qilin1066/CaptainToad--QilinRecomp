@@ -18,6 +18,11 @@ void set_pace(FramePump::Pace pace);
 // rendered at once, so the sound starts again at once (FramePump::set_lead).
 void set_lead(std::chrono::milliseconds lead);
 
+// A replay whose guest threads take turns (the core's scheduler): the pump renders a frame each time it has slept the
+// frame's length (svcSleepThread) on the guest's clock, so its frames fall at the same points of the game every run.
+// Before the pump starts.
+void set_guest_timed(bool on);
+
 // TOAD_AUDIO_CAPTURE=<file.wav>: the final mix is also written to that file, PCM16 at the renderer's rate, every
 // frame the pump renders (also headless). The log gets an "audio:" line a second: frames, the mixer's time, voices,
 // peak, aux underruns, under a pace how the frames were paced, and how late the pump's thread was held at most.
