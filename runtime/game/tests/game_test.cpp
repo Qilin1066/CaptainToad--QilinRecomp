@@ -90,7 +90,7 @@ uint64_t g_kit_obj = 0x1234560;
 int n_frames = 0, n_calc = 0, n_move = 0, n_predraw = 0, n_agl = 0, n_proj = 0;
 float drawn_x = 0.0f;          // the camera's x when the frame was drawn
 float true_x = 0.0f;           // the camera's x as the game last stepped it
-uint32_t agl_w = 0, agl_h = 0;  // what initAgl was given
+uint32_t agl_w = 0, agl_h = 0, agl_hw = 0, agl_hh = 0;  // what initAgl was given: docked, handheld
 float proj_aspect = 0.0f, proj_fovy = 0.0f;
 float stick_seen = 0.0f;
 
@@ -126,6 +126,8 @@ void game_init_agl(nx::CPU& c) {
     ++n_agl;
     agl_w = uint32_t(c.x[4]);
     agl_h = uint32_t(c.x[5]);
+    agl_hw = uint32_t(c.x[6]);
+    agl_hh = uint32_t(c.x[7]);
 }
 void game_proj_set(nx::CPU& c) {
     ++n_proj;
@@ -283,6 +285,14 @@ static void test_display() {
     check(p.width == 1920 && p.height == 1080 && !p.wide, "narrower than 16:9 keeps 16:9");
     p = plan_display(0.0f, 2.0f);
     check(p.width == 3840 && p.height == 2160, "scale 2: 3840x2160");
+    p = plan_display(0.0f, 1.0f, kHandheldHeight);
+    check(p.width == 1280 && p.height == 720 && !p.wide, "handheld: the game's 1280x720");
+    p = plan_display(0.0f, 2.0f, kHandheldHeight);
+    check(p.width == 2560 && p.height == 1440, "handheld scale 2: 2560x1440");
+    p = plan_display(0.0f, 1.5f, kHandheldHeight);
+    check(p.width == 1920 && p.height == 1080, "handheld scale 1.5: 1920x1080");
+    p = plan_display(21.0f / 9.0f, 1.0f, kHandheldHeight);
+    check(p.width == 1680 && p.height == 720 && p.wide, "handheld 21:9: 1680x720");
     const DisplayPlan uw = plan_display(21.0f / 9.0f);
     Perspective q = adjust_perspective({1, 10000, 0.785f, kAspect169}, uw);
     check(near(q.aspect, 21.0f / 9.0f) && near(q.fovy, 0.785f), "Hor+: aspect widened, vertical fov kept");
@@ -361,9 +371,33 @@ static void test_overrides() {
     s = Settings{};
     s.display_aspect = 21.0f / 9.0f;
     set_settings(s);
-    c->x[4] = 1920, c->x[5] = 1080;
+    c->x[4] = 1920, c->x[5] = 1080, c->x[6] = 1280, c->x[7] = 720;
     call("initAgl", *c);
     check(n_agl == 1 && agl_w == 2520 && agl_h == 1080, "initAgl: a 21:9 frame buffer");
+    check(agl_hw == 1680 && agl_hh == 720, "initAgl: a 21:9 handheld frame buffer");
+    // The internal resolution scales both frame buffers, each from its own size.
+    s.display_aspect = 0.0f;
+    s.render_scale = 2.0f;
+    set_settings(s);
+    c->x[4] = 1920, c->x[5] = 1080, c->x[6] = 1280, c->x[7] = 720;
+    call("initAgl", *c);
+    check(n_agl == 2 && agl_w == 3840 && agl_h == 2160, "initAgl: docked at scale 2");
+    check(agl_hw == 2560 && agl_hh == 1440, "initAgl: handheld at scale 2");
+    // At the game's own scale and shape nothing is rewritten; sizes other than the game's own are left alone.
+    set_settings(Settings{});
+    c->x[4] = 1920, c->x[5] = 1080, c->x[6] = 1280, c->x[7] = 720;
+    call("initAgl", *c);
+    check(agl_w == 1920 && agl_h == 1080 && agl_hw == 1280 && agl_hh == 720, "initAgl: the game's own at scale 1");
+    s.render_scale = 2.0f;
+    set_settings(s);
+    c->x[4] = 1600, c->x[5] = 900, c->x[6] = 1024, c->x[7] = 576;
+    call("initAgl", *c);
+    check(agl_w == 1600 && agl_h == 900 && agl_hw == 1024 && agl_hh == 576, "initAgl: other sizes left alone");
+    s = Settings{};
+    s.display_aspect = 21.0f / 9.0f;
+    set_settings(s);
+    c->x[4] = 1920, c->x[5] = 1080, c->x[6] = 1280, c->x[7] = 720;
+    call("initAgl", *c);  // (the 21:9 plan again, for the projection below)
     c->v[0].f32[0] = 10.0f, c->v[1].f32[0] = 50000.0f, c->v[2].f32[0] = 0.7f, c->v[3].f32[0] = kAspect169;
     g_now += 16'666'667;
     call("procFrame", *c);  // takes the settings

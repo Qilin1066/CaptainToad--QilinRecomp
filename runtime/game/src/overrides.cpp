@@ -250,8 +250,9 @@ void hook_kit_pre_draw(CPU& c) {
     g_orig[kKitPreDrawGraphics](c);
 }
 
-// al::GameFrameworkNx::initAgl(heap, virtual w, h, docked w, h, handheld w, h): the docked frame buffer sized for the
-// display. The 1920x1080 virtual screen the layouts are made for stays.
+// al::GameFrameworkNx::initAgl(heap, virtual w, h, docked w, h, handheld w, h): the docked and handheld frame buffers
+// sized for the display, each by the same scale of its own height (render_scale: 2 is 3840x2160 docked, 2560x1440
+// handheld) and the same shape. The 1920x1080 virtual screen the layouts are made for stays.
 void hook_init_agl(CPU& c) {
     Settings s;
     {
@@ -265,6 +266,14 @@ void hook_init_agl(CPU& c) {
         c.x[5] = g_display.height;
         log("game: frame buffer %ux%u for the display (game's own %ux%u), aspect %.4f", g_display.width,
             g_display.height, w, h, double(g_display.aspect));
+    }
+    const DisplayPlan handheld = plan_display(s.display_aspect, s.render_scale, kHandheldHeight);
+    const uint32_t hw = uint32_t(c.x[6]), hh = uint32_t(c.x[7]);
+    if (hw == 1280 && hh == 720 && (handheld.width != hw || handheld.height != hh)) {
+        c.x[6] = handheld.width;
+        c.x[7] = handheld.height;
+        log("game: handheld frame buffer %ux%u for the display (game's own %ux%u)", handheld.width, handheld.height, hw,
+            hh);
     }
     g_orig[kInitAgl](c);
 }
