@@ -339,7 +339,7 @@ if(TOAD_CORE)
     if(NOT TARGET toad_render)  # no renderer in this build: the NVN layer's calls go nowhere
         target_sources(toad_core PRIVATE runtime/src/nvn/render_null.cpp)
     endif()
-    target_link_libraries(toad_core PUBLIC qilin_paths toad_pacing PRIVATE qilin_warnings)
+    target_link_libraries(toad_core PUBLIC qilin_paths PRIVATE toad_pacing qilin_warnings)
     find_package(Threads REQUIRED)
     target_link_libraries(toad_core PUBLIC Threads::Threads)
     # The guest's 128-bit exclusive pairs (nx/cpu.h) are 16-byte atomics: cmpxchg16b on x86-64, inline.
