@@ -1,134 +1,181 @@
-# Adapted from LAS Recomp tools/nso.py @ da35b83 (MIT, Copyright (c) 2026 Peiikai).
-"""NSO loader: decompress segments, build the memory image, parse MOD0/dynamic info."""
+"""Switch NSO loader: segments, MOD0, .dynamic, symbols and relocations.
+
+Addresses are module-relative (the module is linked at 0 and relocated by rtld).
+"""
 import struct
-import sys
-from collections import Counter
+from dataclasses import dataclass, field
 
 import lz4.block
 
-DT_NULL, DT_NEEDED, DT_PLTRELSZ, DT_HASH, DT_STRTAB, DT_SYMTAB, DT_RELA, DT_RELASZ = 0, 1, 2, 4, 5, 6, 7, 8
-DT_STRSZ, DT_JMPREL, DT_RELACOUNT = 10, 23, 0x6FFFFFF9
-DT_RELRSZ, DT_RELR, DT_GNU_HASH = 0x23, 0x24, 0x6FFFFEF5
-R_AARCH64_ABS64, R_AARCH64_GLOB_DAT, R_AARCH64_JUMP_SLOT, R_AARCH64_RELATIVE = 257, 1025, 1026, 1027
+DT_NULL, DT_NEEDED, DT_PLTRELSZ, DT_PLTGOT, DT_HASH, DT_STRTAB, DT_SYMTAB = 0, 1, 2, 3, 4, 5, 6
+DT_RELA, DT_RELASZ, DT_RELAENT, DT_STRSZ, DT_SYMENT = 7, 8, 9, 10, 11
+DT_INIT, DT_FINI, DT_REL, DT_JMPREL = 12, 13, 17, 23
+DT_INIT_ARRAY, DT_FINI_ARRAY, DT_INIT_ARRAYSZ, DT_FINI_ARRAYSZ = 25, 26, 27, 28
+DT_GNU_HASH = 0x6FFFFEF5
+
+R_AARCH64_ABS64 = 257
+R_AARCH64_GLOB_DAT = 1025
+R_AARCH64_JUMP_SLOT = 1026
+R_AARCH64_RELATIVE = 1027
+
+STT_FUNC = 2
+SHN_UNDEF = 0
 
 
-class Nso:
-    def __init__(self, path):
-        raw = open(path, 'rb').read()
-        assert raw[:4] == b'NSO0', path
-        flags = struct.unpack_from('<I', raw, 0xC)[0]
-        self.build_id = raw[0x40:0x60].rstrip(b'\0').hex()
-        segs = []
-        for i in range(3):
-            file_off, mem_off, dec_size = struct.unpack_from('<III', raw, 0x10 + i * 0x10)
-            comp_size = struct.unpack_from('<I', raw, 0x60 + i * 4)[0]
-            data = raw[file_off:file_off + comp_size]
-            if flags & (1 << i):
-                data = lz4.block.decompress(data, uncompressed_size=dec_size)
-            segs.append((mem_off, data))
-        self.bss_size = struct.unpack_from('<I', raw, 0x3C)[0]
-        self.text = (segs[0][0], len(segs[0][1]))
-        self.rodata = (segs[1][0], len(segs[1][1]))
-        self.data = (segs[2][0], len(segs[2][1]))
-        end = segs[2][0] + len(segs[2][1]) + self.bss_size
-        self.size = (end + 0xFFF) & ~0xFFF
-        img = bytearray(self.size)
-        for off, d in segs:
-            img[off:off + len(d)] = d
-        self.image = img
-        self._parse_mod0()
+@dataclass
+class Symbol:
+    name: str
+    value: int
+    size: int
+    type: int
+    bind: int
+    shndx: int
 
-    def u32(self, off): return struct.unpack_from('<I', self.image, off)[0]
-    def u64(self, off): return struct.unpack_from('<Q', self.image, off)[0]
-
-    def _parse_mod0(self):
-        mod0 = self.u32(4)
-        assert self.image[mod0:mod0 + 4] == b'MOD0'
-        rel = lambda i: mod0 + struct.unpack_from('<i', self.image, mod0 + 4 + i * 4)[0]
-        self.dynamic, self.bss_start, self.bss_end = rel(0), rel(1), rel(2)
-        self.eh_start, self.eh_end, self.module_obj = rel(3), rel(4), rel(5)
-        dyn = {}
-        needed = []
-        off = self.dynamic
-        while True:
-            tag, val = self.u64(off), self.u64(off + 8)
-            off += 16
-            if tag == DT_NULL:
-                break
-            if tag == DT_NEEDED:
-                needed.append(val)
-            dyn.setdefault(tag, val)
-        self.dyn = dyn
-        strtab = dyn.get(DT_STRTAB, 0)
-        self.strtab = strtab
-        self.needed = [self.cstr(strtab + n) for n in needed]
-        # dynsym count from DT_HASH nchain, or from DT_GNU_HASH (some sdk and subsdk modules have no DT_HASH)
-        self.syms = []
-        nsyms = self.symbol_count()
-        if nsyms and DT_SYMTAB in dyn:
-            st = dyn[DT_SYMTAB]
-            for i in range(nsyms):
-                o = st + i * 24
-                name, info, other, shndx = struct.unpack_from('<IBBH', self.image, o)
-                value, size = struct.unpack_from('<QQ', self.image, o + 8)
-                self.syms.append((self.cstr(strtab + name), info, shndx, value, size))
-        self.relocs = []
-        for base_tag, size_tag in ((DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)):
-            if base_tag in dyn:
-                b, n = dyn[base_tag], dyn[size_tag] // 24
-                for i in range(n):
-                    r_off, r_info, r_add = struct.unpack_from('<QQq', self.image, b + i * 24)
-                    self.relocs.append((r_off, r_info & 0xFFFFFFFF, r_info >> 32, r_add))
-        # DT_RELR (newer SDKs): packed RELATIVE relocations whose addend is the word in place. An even entry is an address
-        # (relocate it, continue after it); an odd entry is a bitmap of the next 63 words.
-        if DT_RELR in dyn:
-            where = 0
-            for i in range(dyn[DT_RELRSZ] // 8):
-                e = self.u64(dyn[DT_RELR] + i * 8)
-                if e & 1 == 0:
-                    self.relocs.append((e, R_AARCH64_RELATIVE, 0, self.u64(e)))
-                    where = e + 8
-                    continue
-                for k in range(63):
-                    if e >> (k + 1) & 1:
-                        a = where + k * 8
-                        self.relocs.append((a, R_AARCH64_RELATIVE, 0, self.u64(a)))
-                where += 63 * 8
-
-    def symbol_count(self):
-        """Number of .dynsym entries: DT_HASH nchain, else one past the last symbol a DT_GNU_HASH chain reaches."""
-        dyn = self.dyn
-        if DT_HASH in dyn:
-            return self.u32(dyn[DT_HASH] + 4)
-        if DT_GNU_HASH not in dyn:
-            return 0
-        h = dyn[DT_GNU_HASH]
-        nbuckets, symoffset, bloom_size = self.u32(h), self.u32(h + 4), self.u32(h + 8)
-        buckets = h + 16 + bloom_size * 8
-        last = max([self.u32(buckets + 4 * i) for i in range(nbuckets)] + [0])
-        if last < symoffset:
-            return symoffset
-        chains = buckets + 4 * nbuckets
-        while not self.u32(chains + 4 * (last - symoffset)) & 1:
-            last += 1
-        return last + 1
-
-    def cstr(self, off):
-        end = self.image.index(b'\0', off)
-        return self.image[off:end].decode('utf-8', 'replace')
-
-    def imports(self):
-        return [s for s in self.syms if s[0] and s[2] == 0]
-
-    def exports(self):
-        return [s for s in self.syms if s[0] and s[2] != 0]
+    @property
+    def imported(self):
+        return self.shndx == SHN_UNDEF
 
 
-if __name__ == '__main__':
-    for p in sys.argv[1:]:
-        n = Nso(p)
-        print(f'== {p}  build {n.build_id[:16]}  image 0x{n.size:x}')
-        print(f'  text 0x{n.text[0]:x}+0x{n.text[1]:x}  ro 0x{n.rodata[0]:x}+0x{n.rodata[1]:x}  '
-              f'data 0x{n.data[0]:x}+0x{n.data[1]:x}  bss 0x{n.bss_size:x}')
-        print(f'  needed {n.needed}  syms {len(n.syms)}  imports {len(n.imports())}  exports {len(n.exports())}')
-        print(f'  relocs {dict(Counter(r[1] for r in n.relocs))}')
+@dataclass
+class Reloc:
+    offset: int
+    type: int
+    sym: int
+    addend: int
+
+
+@dataclass
+class Module:
+    name: str
+    image: bytearray
+    text: tuple  # (start, size)
+    ro: tuple
+    data: tuple
+    bss: tuple
+    symbols: list = field(default_factory=list)
+    relocs: list = field(default_factory=list)
+    dynamic: dict = field(default_factory=dict)
+    init_array: list = field(default_factory=list)
+    fini_array: list = field(default_factory=list)
+    eh_frame_hdr: tuple = (0, 0)
+    frame_step_offset: int = 0  # optional runtime-owned page reserved by game-specific patches
+
+    def u32(self, addr):
+        return struct.unpack_from("<I", self.image, addr)[0]
+
+    def u64(self, addr):
+        return struct.unpack_from("<Q", self.image, addr)[0]
+
+    def in_text(self, addr):
+        return self.text[0] <= addr < self.text[0] + self.text[1]
+
+    def in_image(self, addr):
+        return 0 <= addr < len(self.image)
+
+    def cstr(self, addr):
+        end = self.image.index(b"\0", addr)
+        return self.image[addr:end].decode("utf-8", "replace")
+
+
+def load(path, name=None):
+    raw = open(path, "rb").read()
+    if raw[:4] != b"NSO0":
+        raise ValueError(f"{path}: not an NSO")
+    flags = struct.unpack_from("<I", raw, 0x0C)[0]
+    segs = []
+    for i in range(3):
+        file_off, mem_off, size = struct.unpack_from("<III", raw, 0x10 + i * 0x10)
+        comp = struct.unpack_from("<I", raw, 0x60 + i * 4)[0]
+        blob = raw[file_off:file_off + comp]
+        if flags & (1 << i):
+            blob = lz4.block.decompress(blob, uncompressed_size=size)
+        segs.append((mem_off, blob))
+    bss_size = struct.unpack_from("<I", raw, 0x3C)[0]
+    data_end = segs[2][0] + len(segs[2][1])
+    image = bytearray(data_end)
+    for off, blob in segs:
+        image[off:off + len(blob)] = blob
+    m = Module(
+        name=name or path,
+        image=image,
+        text=(segs[0][0], len(segs[0][1])),
+        ro=(segs[1][0], len(segs[1][1])),
+        data=(segs[2][0], len(segs[2][1])),
+        bss=(data_end, bss_size),
+    )
+    _parse_mod0(m)
+    return m
+
+
+def _parse_mod0(m):
+    mod0 = m.u32(4)
+    if m.image[mod0:mod0 + 4] != b"MOD0":
+        raise ValueError("MOD0 not found")
+    dyn_off, bss_start, bss_end, eh_start, eh_end = (
+        struct.unpack_from("<i", m.image, mod0 + 4 + i * 4)[0] + mod0 for i in range(5)
+    )
+    m.bss = (bss_start, bss_end - bss_start)
+    m.eh_frame_hdr = (eh_start, eh_end - eh_start)
+
+    dyn = {}
+    addr = dyn_off
+    while True:
+        tag, val = struct.unpack_from("<qQ", m.image, addr)
+        addr += 16
+        if tag == DT_NULL:
+            break
+        dyn.setdefault(tag, val)
+    m.dynamic = dyn
+
+    strtab, symtab = dyn[DT_STRTAB], dyn[DT_SYMTAB]
+    syment = dyn.get(DT_SYMENT, 24)
+    # nsyms: symtab normally sits right before strtab.
+    nsyms = (strtab - symtab) // syment
+    for i in range(nsyms):
+        st_name, st_info, _, st_shndx, st_value, st_size = struct.unpack_from(
+            "<IBBHQQ", m.image, symtab + i * syment)
+        m.symbols.append(Symbol(m.cstr(strtab + st_name), st_value, st_size,
+                                st_info & 0xF, st_info >> 4, st_shndx))
+
+    def relocs(start, size):
+        for a in range(start, start + size, 24):
+            off, info, addend = struct.unpack_from("<QQq", m.image, a)
+            m.relocs.append(Reloc(off, info & 0xFFFFFFFF, info >> 32, addend))
+
+    if DT_RELA in dyn:
+        relocs(dyn[DT_RELA], dyn[DT_RELASZ])
+    if DT_JMPREL in dyn:
+        relocs(dyn[DT_JMPREL], dyn[DT_PLTRELSZ])
+
+    # init/fini arrays hold RELATIVE-relocated pointers: read the addends.
+    rel_at = {r.offset: r for r in m.relocs}
+
+    def ptr_array(start, size):
+        out = []
+        for a in range(start, start + size, 8):
+            r = rel_at.get(a)
+            out.append(r.addend if r and r.type == R_AARCH64_RELATIVE else m.u64(a))
+        return out
+
+    if DT_INIT_ARRAY in dyn:
+        m.init_array = ptr_array(dyn[DT_INIT_ARRAY], dyn[DT_INIT_ARRAYSZ])
+    if DT_FINI_ARRAY in dyn:
+        m.fini_array = ptr_array(dyn[DT_FINI_ARRAY], dyn[DT_FINI_ARRAYSZ])
+
+
+def apply_relative(m):
+    """Write RELATIVE addends into the image (module base 0) so data pointers are readable statically."""
+    for r in m.relocs:
+        if r.type == R_AARCH64_RELATIVE:
+            struct.pack_into("<Q", m.image, r.offset, r.addend & 0xFFFFFFFFFFFFFFFF) if r.offset + 8 <= len(m.image) else None
+
+
+def plt_imports(m):
+    """GOT slot address -> imported symbol name (JUMP_SLOT and GLOB_DAT)."""
+    out = {}
+    for r in m.relocs:
+        if r.type in (R_AARCH64_JUMP_SLOT, R_AARCH64_GLOB_DAT, R_AARCH64_ABS64) and r.sym:
+            s = m.symbols[r.sym]
+            if s.imported:
+                out[r.offset] = s.name
+    return out

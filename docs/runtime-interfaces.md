@@ -1,0 +1,125 @@
+# Runtime interfaces
+
+The contracts between the parts of the port: the lifter's output, the runtime core, and the libraries the core
+calls (graphics translation, audio, the player kit). Each part codes against what is written here; a change to a
+contract changes this file first.
+
+C++23 everywhere outside the generated code, in the family's style. Runtime code (anything the game's process
+runs) uses no `std::format`, `std::print` or `std::jthread` (macOS 10.15). Warnings: `qilin_warnings`
+(`-Wall -Wextra -Wpedantic -Wshadow`, `-Werror` in CI; `/W4 /WX` with MSVC).
+
+## 1. The lifter and the generated code
+
+`python -m recomp <module> <out dir> --name <main|sdk> --base <address>` (Python 3.12, `capstone`, `lz4`) writes,
+per module:
+
+| File | What |
+|---|---|
+| `funcs.h` | `NXB`, the module's load address, and a declaration of every function |
+| `code_NNN.cpp` | the functions, `void <module>_XXXXXXXX(nx::CPU& c)`, about 12,000 instructions per file |
+| `table.cpp` | `nx::ModuleInfo` (`runtime/include/nx/module.h`): functions by offset, relocations, symbols, init arrays, segments |
+| `report.txt` | coverage: unhandled instructions (0 for Captain Toad 1.3.0), unresolved indirect branches |
+
+Bases: `main` at `0x4000000000`, `sdk` at `0x4010000000` (the reference layout; `NX_BASE`, below, moves both
+together per host). The generated code is C++ and is compiled as C++23 with `-O2` (MSVC: Clang only; it uses GNU
+extensions). It is derived from the game: it never enters the repository and only the runtime owner's build links
+all of it (about 280 MB of source for `main` and `sdk`).
+
+## 2. Guest CPU and memory (`runtime/include/nx/cpu.h`)
+
+- `nx::CPU`: `x[32]` (`x[31]` is SP), `v[32]` (`nx::V128`), the flags `nf zf cf vf`, `fpcr`, `fpsr`, `tpidr`,
+  `tpidrro`, the exclusive monitor. One per guest thread.
+- **Guest addresses are host addresses.** Modules, heap, stacks and TLS live in reserved ranges at fixed host
+  addresses (`NX_BASE`: `0x40_0000_0000`, on Apple hosts `0x3_0000_0000`). A guest pointer is cast to a host pointer
+  as it is; both sides are little endian, so nothing is swapped.
+- Calling convention for host code that the guest calls: arguments in `c.x[0..7]` (integers, pointers) and
+  `c.v[0..7]` (floats: `c.v[n].f32[0]`, `c.v[n].f64[0]`); results in `c.x[0]` / `c.v[0]`. A struct returned by
+  value larger than 16 bytes is written through `c.x[8]`.
+- `nx::call(CPU&, uint64_t target)`: runs guest code at `target` (or the host function bound there) on `c`.
+
+**Libraries other than the runtime core (graphics, audio) do not take `nx::CPU&`.** They take host pointers, sizes and
+plain structs; the core turns guest arguments into those. That keeps them testable without the game and without
+generated code.
+
+## 3. HLE: host functions for the game's imports (`runtime/include/nx/runtime.h`)
+
+`main` imports 455 symbols (docs/switch-analysis.md). The loader binds each import to a host function when one is
+registered under its exact (mangled) name, else to the `sdk` module's lifted definition.
+
+```cpp
+void nn_os_LockMutex(nx::CPU& c) { lock(reinterpret_cast<MutexType*>(c.x[0])); }  // nn::os::LockMutex(MutexType*)
+NX_HLE("_ZN2nn2os9LockMutexEPNS0_9MutexTypeE", nn_os_LockMutex);
+```
+
+- `NX_HLE(symbol, fn)` registers at static-initialisation time; `nx::hle_lookup(name)`, `nx::hle_address(name)` (an
+  address the guest can call; unknown names get a logging stub) are what the loader and the NVN proc table use.
+- Registrations live with the subsystem they belong to (`runtime/src/hle_<area>.cpp`); the runtime owner keeps the
+  registry, the loader and the dispatch.
+- NVN: `nvnBootstrapLoader` and `nvnDeviceGetProcAddress` answer proc names from the same registry, so an NVN
+  function is registered like any other: `NX_HLE("nvnQueueSubmitCommands", ...)`.
+
+## 4. Graphics translation library: `runtime/gpu/` (target `toad_gpu`, namespace `nx::gpu`)
+
+Pure functions with tests; it owns no Vulkan device, no window and no threads. The NVN layer (runtime core) owns
+Vulkan and calls:
+
+| Function | In | Out |
+|---|---|---|
+| `translate_shader` | Maxwell (GM20B) program bytes as NVN gives them (control header + code), the stage, the constant-buffer and texture-handle conventions | SPIR-V words and a reflection record: inputs, outputs, uniform/storage buffers, textures, images and their bindings |
+| `deswizzle` / `swizzle` | block-linear source, width, height, depth, bytes per texel or block, block height/depth (log2), GOB layout | linear rows (and back) |
+| `decode_astc`, `decode_bc` | compressed blocks, block size, dimensions | RGBA8 (or RGBA16F for BC6H), for hosts that cannot sample them |
+| `vk_format` | an NVN format (`NVNformat`) | the Vulkan format, its block size and bytes, its swizzle, whether the host must decode it |
+
+Shader translation may run ahead of time (a build step over the extracted RomFS's shader archives) or at run time;
+the API is the same. A build-time .NET tool is acceptable if CI provides .NET; the runtime itself does not depend on
+.NET.
+
+## 5. Audio library: `runtime/audio/` (target `toad_audio`, namespace `nx::audio`)
+
+The audio renderer's server side: what `nn::audio` asks `audren:u` for. The runtime core registers the `nn::audio`
+imports (or the service) and calls:
+
+```cpp
+struct RendererParams { /* sample rate, sample count, mix buffers, sub mixes, voices, sinks, effects,
+                           splitters, performance frames, revision: nn::audio::AudioRendererParameter */ };
+size_t work_buffer_size(const RendererParams&);
+class Renderer {
+public:
+    explicit Renderer(const RendererParams&);
+    // The game's update block in, the renderer's out (the RequestUpdate format, revision-checked).
+    // Wave buffers, ADPCM contexts and mix buffers are referenced by guest address = host address.
+    int request_update(std::span<const uint8_t> in, std::span<uint8_t> out, std::span<uint8_t> performance);
+    // One audio frame (sample_count frames) of the final mix, interleaved, for the device sink.
+    void render(std::span<int16_t> out, int channels);
+};
+```
+
+PCM goes to the family's audio output (`host/include/qilin/host/audio.hpp`); the core connects the two. No `nx::CPU`
+in the library.
+
+## 6. Player kit and the runtime's command line
+
+- The kit extracts the player's NSPs (base, 1.3.0 update, add-on content) with the player's keys, or points at an
+  already-extracted folder, and writes `<game>/layout.txt`:
+  ```
+  exefs = <dir>
+  romfs = <dir>
+  aoc.<title id, hex> = <dir>
+  ```
+- It lifts `main` and `sdk` as in section 1 and builds the program `captaintoad` from the runtime libraries and the
+  generated code.
+- The program is started with `--game <dir>` and reads `layout.txt` there. Saves, settings and logs go to the data
+  folder `qilin/captaintoad` (`host/include/qilin/host/paths.hpp`), or `TOAD_SAVE_DIR` when set.
+- Keys are only ever read from where the player keeps them, at extraction; nothing derived from them is written.
+
+## 7. Ownership
+
+| Path | Owner |
+|---|---|
+| `CMakeLists.txt`, `runtime/include/nx/`, `runtime/src/` (loader, memory, kernel, HLE registry, services, NVN front end), integration | runtime core |
+| `runtime/gpu/` with its own `CMakeLists.txt` and tests | graphics translation |
+| `runtime/audio/` with its own `CMakeLists.txt` and tests | audio |
+| `tools/player-kit/`, `.github/workflows/player-kit*.yml`, arm64 host paths | player kit |
+
+`CMakeLists.txt` adds `runtime/gpu` and `runtime/audio` with `add_subdirectory` when they exist; each library's
+own file declares its target and its tests (`add_test`).

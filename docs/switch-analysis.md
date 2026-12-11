@@ -80,4 +80,4 @@ This import list is the boundary the runtime stands at: what `main` asks the SDK
 
 ## Lifting
 
-`recomp/gen.py --modules main,sdk` (4 workers, 2026-12-11): 42,855 + 34,981 functions, 75 chunks, 132 + 98 MB of C, 825 jump tables, **0 unsupported instructions**, in 2 minutes. All 77 files compile with Clang (zig 0.x, `-O1 -march=x86-64-v3`) in 208 seconds on 4 jobs, without an error.
+`python -m recomp` (2026-12-11): `main` 42,860 functions, 1,702,611 instructions, 296 jump tables, 141 files, 161 MB of C++ in 53 s; `sdk` 34,990 functions, 1,337,839 instructions, 540 jump tables, 110 files, 121 MB in 40 s. **0 unhandled instructions** in either. (An earlier C-emitting lifter gave the same function and jump-table counts for `main`, and its C compiled with Clang without an error.)

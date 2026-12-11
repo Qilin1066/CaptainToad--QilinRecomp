@@ -302,6 +302,13 @@ target_include_directories(qilin_wii_ir_test PRIVATE host/include)
 target_link_libraries(qilin_wii_ir_test PRIVATE qilin_warnings)
 add_test(NAME qilin_wii_ir_test COMMAND qilin_wii_ir_test)
 
+# ---- The runtime's libraries (docs/runtime-interfaces.md): graphics translation and audio ----
+foreach(lib gpu audio)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/${lib}/CMakeLists.txt)
+        add_subdirectory(runtime/${lib})
+    endif()
+endforeach()
+
 # ---- Switch tools and the lifter (Python): checked without game files ----
 if(Python3_FOUND)
     add_test(NAME toad_switch_formats_test

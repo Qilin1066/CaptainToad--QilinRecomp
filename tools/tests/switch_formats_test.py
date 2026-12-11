@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Checks without game files: the Switch container readers (tools/switch/nsp.py, nso_info.py) on containers made here,
-and the lifter (recomp/lifter.py) on one encoding of every instruction form the game's main and sdk use.
+and the lifter (recomp/emit.py) on one encoding of every instruction form the game's main and sdk use.
 
-Exit 0 when every check passes. Needs the lifter's Python packages only for the lifter part (numpy is not needed)."""
+Exit 0 when every check passes. The lifter part needs capstone."""
 import os
 import struct
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, 'tools', 'switch'))
-sys.path.insert(0, os.path.join(ROOT, 'recomp'))
+sys.path.insert(0, ROOT)
 
 failures = []
 
@@ -396,22 +396,22 @@ FORMS = [
 
 
 def test_lifter():
+    """Every form through the emitter (recomp/emit.py) as one function of a module made here: none unhandled."""
     try:
-        from lifter import Lifter, Unsupported
+        import capstone  # noqa: F401
+        from recomp import emit
     except ImportError as e:
         print(f'skip: lifter ({e})')
         return
-    lf = Lifter(0x7000000000, 'c')
-    bad = []
-    for w, text in FORMS:
-        try:
-            ins = lf.lift(w, 0x7000001000)
-            if ins.kind == 'trap' and 'rt_udf' in ins.code:
-                bad.append(text)
-        except Unsupported as e:
-            bad.append(f'{text}: {e}')
-    check(not bad, f'lifter: {len(bad)} of {len(FORMS)} forms unsupported: {bad[:10]}')
-    print(f'lifter: {len(FORMS) - len(bad)} of {len(FORMS)} instruction forms lift')
+    from types import SimpleNamespace
+    image = b''.join(struct.pack('<I', w) for w, _ in FORMS)
+    f = SimpleNamespace(start=0, end=len(image), name='forms')
+    an = SimpleNamespace(module=SimpleNamespace(image=image), functions=[f], jump_tables={}, plt={})
+    e = emit.Emitter(an, prefix='test')
+    code = e.function(f)
+    bad = sorted(e.unhandled)
+    check(not bad and 'undecodable' not in code, f'lifter: {len(bad)} forms unhandled: {bad[:10]}')
+    print(f'lifter: {e.handled} of {len(FORMS)} instruction forms emitted')
 
 
 for t in (test_pfs0, test_romfs, test_lz4, test_xts_roundtrip, test_lifter):
