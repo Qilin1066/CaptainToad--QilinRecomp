@@ -34,6 +34,18 @@ uint64_t linear_size(const Surface& s);
 bool deswizzle(std::span<const uint8_t> src, std::span<uint8_t> dst, const Surface& s);
 bool swizzle(std::span<const uint8_t> src, std::span<uint8_t> dst, const Surface& s);
 
+// Part of a surface, in elements (z: slices of a 3D surface), against linear rows `row_pitch` bytes apart and
+// slices `slice_pitch` apart (nvnTextureWriteTexels / ReadTexels on a block-linear texture). The box must lie inside
+// the surface and `tiled` hold it (block_linear_size); false, with nothing copied, otherwise.
+struct Box {
+    uint32_t x = 0, y = 0, z = 0;
+    uint32_t width = 0, height = 0, depth = 1;
+};
+bool swizzle_box(std::span<uint8_t> tiled, const Surface& s, const Box& box, const uint8_t* src, uint64_t row_pitch,
+                 uint64_t slice_pitch);
+bool deswizzle_box(std::span<const uint8_t> tiled, const Surface& s, const Box& box, uint8_t* dst, uint64_t row_pitch,
+                   uint64_t slice_pitch);
+
 // Block height (log2 GOBs) the hardware uses for a level `rows` elements tall when level 0 has `level0_log2`:
 // halved while the level fits in half a block. Same for depth.
 uint32_t mip_block_log2(uint32_t rows_or_slices, uint32_t gob_extent, uint32_t level0_log2);

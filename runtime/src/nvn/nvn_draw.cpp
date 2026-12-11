@@ -206,6 +206,9 @@ void BindColorState(CPU& c) {
             if (getter(c, "nvnColorStateGetBlendEnable", {state, k}) & 1) s.blend_enable |= 1u << k;
         s.logic_op = uint32_t(getter(c, "nvnColorStateGetLogicOp", {state}, kLogicOpCopy));
         s.logic_op_enable = s.logic_op != kLogicOpCopy;
+        // NVNalphaFunc (ALWAYS 8): the translated shaders have no alpha test (runtime/gpu/README.md).
+        if (stub_report_enabled() && uint32_t(getter(c, "nvnColorStateGetAlphaTest", {state}, 8)) != 8)
+            stub_hit("nvn-state", "ColorState alpha test (not emulated)");
         return s;
     }));
 }
@@ -348,9 +351,27 @@ void DispatchComputeIndirect(CPU& c) {
 
 void Barrier(CPU& c) { record(c.x[0], render::Barrier{uint32_t(c.x[1])}); }
 
-// Calls with nothing to do here: counters and timings, debug groups, memory callbacks, tiled caching and the state
-// the renderer does not model (depth bounds and clamp, rasterizer discard, conditional rendering).
+void SetDepthClamp(CPU& c) { record(c.x[0], render::SetDepthClamp{(c.x[1] & 1) != 0}); }  // (cmd, NVNboolean)
+void SetRasterizerDiscard(CPU& c) { record(c.x[0], render::SetRasterizerDiscard{(c.x[1] & 1) != 0}); }
+
+// Calls with nothing to do here by design: debug groups and markers, memory callbacks (command memory never runs
+// out), tiled caching, discards, Z-cull save/restore, shader scratch memory (the host's shaders need none).
+void harmless(CPU&) {}
+
+// Calls dropped that the console would act on: counters (timestamps and queries; only sead's and agl's frame meters
+// report them, and sead throws the result away), the alpha reference (alpha test is not emulated) and the state the
+// renderer does not model (depth bounds, sample mask, conditional rendering). Counted
+// by the stub report.
 void nothing(CPU&) { stub_hit("nvn-noop", hle_current_name()); }
+
+// The same, counted only when the value asks for what is dropped (the defaults are what the renderer does anyway).
+template <bool (*Matters)(const CPU&)>
+void dropped(CPU& c) {
+    if (Matters(c)) stub_hit("nvn-noop", hle_current_name());
+}
+bool enabled(const CPU& c) { return (c.x[1] & 1) != 0; }
+bool disabled(const CPU& c) { return (c.x[1] & 1) == 0; }       // (cmd, NVNboolean enable, ...)
+bool not_all_samples(const CPU& c) { return uint32_t(c.x[1]) != 0xFFFFFFFFu; }  // SetSampleMask(cmd, int mask)
 
 // ---- device modes -----------------------------------------------------------------------------------------------
 
@@ -417,32 +438,32 @@ NX_HLE("nvnCommandBufferDispatchCompute", DispatchCompute);
 NX_HLE("nvnCommandBufferDispatchComputeIndirect", DispatchComputeIndirect);
 NX_HLE("nvnCommandBufferBarrier", Barrier);
 NX_HLE("nvnCommandBufferReportCounter", nothing);
-NX_HLE("nvnCommandBufferResetCounter", nothing);
-NX_HLE("nvnCommandBufferSetDepthBounds", nothing);
-NX_HLE("nvnCommandBufferSetDepthClamp", nothing);
-NX_HLE("nvnCommandBufferSetRasterizerDiscard", nothing);
-NX_HLE("nvnCommandBufferSetRenderEnable", nothing);
+NX_HLE("nvnCommandBufferResetCounter", harmless);
+NX_HLE("nvnCommandBufferSetDepthBounds", dropped<enabled>);
+NX_HLE("nvnCommandBufferSetDepthClamp", SetDepthClamp);
+NX_HLE("nvnCommandBufferSetRasterizerDiscard", SetRasterizerDiscard);
+NX_HLE("nvnCommandBufferSetRenderEnable", dropped<disabled>);
 NX_HLE("nvnCommandBufferSetRenderEnableConditional", nothing);
-NX_HLE("nvnCommandBufferSetShaderScratchMemory", nothing);
-NX_HLE("nvnCommandBufferSetMemoryCallback", nothing);
-NX_HLE("nvnCommandBufferSetMemoryCallbackData", nothing);
-NX_HLE("nvnCommandBufferSetCommandMemoryCallbackEnabled", nothing);
+NX_HLE("nvnCommandBufferSetShaderScratchMemory", harmless);
+NX_HLE("nvnCommandBufferSetMemoryCallback", harmless);
+NX_HLE("nvnCommandBufferSetMemoryCallbackData", harmless);
+NX_HLE("nvnCommandBufferSetCommandMemoryCallbackEnabled", harmless);
 NX_HLE("nvnCommandBufferSetAlphaRef", nothing);
-NX_HLE("nvnCommandBufferSetSampleMask", nothing);
-NX_HLE("nvnCommandBufferSetTiledCacheAction", nothing);
-NX_HLE("nvnCommandBufferSetTiledCacheTileSize", nothing);
-NX_HLE("nvnCommandBufferSaveZCullData", nothing);
-NX_HLE("nvnCommandBufferRestoreZCullData", nothing);
-NX_HLE("nvnCommandBufferDiscardColor", nothing);
-NX_HLE("nvnCommandBufferDiscardDepthStencil", nothing);
-NX_HLE("nvnCommandBufferInsertDebugMarker", nothing);
-NX_HLE("nvnCommandBufferInsertDebugMarkerStatic", nothing);
-NX_HLE("nvnCommandBufferInsertDebugMarkerDynamic", nothing);
-NX_HLE("nvnCommandBufferPushDebugGroup", nothing);
-NX_HLE("nvnCommandBufferPushDebugGroupStatic", nothing);
-NX_HLE("nvnCommandBufferPushDebugGroupDynamic", nothing);
-NX_HLE("nvnCommandBufferPopDebugGroup", nothing);
-NX_HLE("nvnCommandBufferPopDebugGroupId", nothing);
+NX_HLE("nvnCommandBufferSetSampleMask", dropped<not_all_samples>);
+NX_HLE("nvnCommandBufferSetTiledCacheAction", harmless);
+NX_HLE("nvnCommandBufferSetTiledCacheTileSize", harmless);
+NX_HLE("nvnCommandBufferSaveZCullData", harmless);
+NX_HLE("nvnCommandBufferRestoreZCullData", harmless);
+NX_HLE("nvnCommandBufferDiscardColor", harmless);
+NX_HLE("nvnCommandBufferDiscardDepthStencil", harmless);
+NX_HLE("nvnCommandBufferInsertDebugMarker", harmless);
+NX_HLE("nvnCommandBufferInsertDebugMarkerStatic", harmless);
+NX_HLE("nvnCommandBufferInsertDebugMarkerDynamic", harmless);
+NX_HLE("nvnCommandBufferPushDebugGroup", harmless);
+NX_HLE("nvnCommandBufferPushDebugGroupStatic", harmless);
+NX_HLE("nvnCommandBufferPushDebugGroupDynamic", harmless);
+NX_HLE("nvnCommandBufferPopDebugGroup", harmless);
+NX_HLE("nvnCommandBufferPopDebugGroupId", harmless);
 NX_HLE("nvnDeviceSetWindowOriginMode", DeviceSetWindowOriginMode);
 NX_HLE("nvnDeviceGetWindowOriginMode", DeviceGetWindowOriginMode);
 NX_HLE("nvnDeviceSetDepthMode", DeviceSetDepthMode);

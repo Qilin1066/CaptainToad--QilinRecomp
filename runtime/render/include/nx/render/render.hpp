@@ -251,6 +251,15 @@ struct SetPrimitiveRestart {
     bool enable = false;
     uint32_t index = 0xFFFFFFFF;
 };
+// nvnCommandBufferSetDepthClamp: depth clamped to the depth range instead of primitives clipped at near and far.
+// agl's shadow maps turn it on so casters in front of the light's near plane still cast.
+struct SetDepthClamp {
+    bool enable = false;
+};
+// nvnCommandBufferSetRasterizerDiscard: primitives go no further than the vertex stages.
+struct SetRasterizerDiscard {
+    bool enable = false;
+};
 
 // -- draws and compute --
 // NVNdrawPrimitive: POINTS 0, LINES 1, LINE_LOOP 2, LINE_STRIP 3, TRIANGLES 4, TRIANGLE_STRIP 5, TRIANGLE_FAN 6,
@@ -311,7 +320,7 @@ using Command = std::variant<SetRenderTargets, ClearColor, ClearDepthStencil, Se
                              SetVertexStreams, SetBlend, SetColorState, SetChannelMasks, SetDepthStencil, SetPolygon,
                              SetMultisample, SetBlendColor, SetDepthBias, SetStencilValues, SetLineWidth, SetPointSize,
                              SetDepthRange, SetPrimitiveRestart, Draw, DrawIndexed, DrawIndirect, DrawIndexedIndirect,
-                             Dispatch, DispatchIndirect, Barrier, ClearTexture>;
+                             Dispatch, DispatchIndirect, Barrier, ClearTexture, SetDepthClamp, SetRasterizerDiscard>;
 
 struct CommandList {
     std::vector<Command> commands;

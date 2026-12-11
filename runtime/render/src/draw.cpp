@@ -154,6 +154,8 @@ void Replayer::state(const Command& c) {
             [&](const SetPointSize& s) { d.point_size = s.size; },
             [&](const SetDepthRange& s) { d.depth_range = s; },
             [&](const SetPrimitiveRestart& s) { d.restart = s; },
+            [&](const SetDepthClamp& s) { d.depth_clamp = s.enable; },
+            [&](const SetRasterizerDiscard& s) { d.rasterizer_discard = s.enable; },
             [&](const Draw& dr) {
                 draw(dr.topology, dr.count, dr.instances, dr.first, dr.first_instance, nullptr, 0, 0);
             },
@@ -905,6 +907,11 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     }
     key.polygon_mode = uint32_t(mode);
     key.alpha_to_coverage = draw_.multisample.alpha_to_coverage;
+    key.depth_clamp = draw_.depth_clamp && gpu_.depth_clamp;
+    if (draw_.depth_clamp && !gpu_.depth_clamp) {
+        static int no_clamp = 0;
+        note(no_clamp, 1, "depth clamp: the device has none; those draws clip at near and far");
+    }
     key.negative_one_to_one = minus_w && gpu_.depth_clip_control;
     key.depth_remap = minus_w && !gpu_.depth_clip_control;
     if (gpu_.logic_op && draw_.color.logic_op_enable) key.logic_op_enable = 1, key.logic_op = draw_.color.logic_op & 15;
@@ -967,7 +974,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         dv.stencil_op[f][2] = stencil_op(face.depth_fail), dv.stencil_op[f][3] = compare(face.func);
     }
     dv.bias_enable = (draw_.polygon.offset_enables >> 2 & 1) != 0;
-    dv.discard = VK_FALSE;
+    dv.discard = draw_.rasterizer_discard;
     const bool restart = draw_.restart.enable && is_strip(vt);
     dv.restart = restart;
     const uint32_t recorded = dyn_.apply(cmd, dv);

@@ -56,6 +56,38 @@ void check_surface(const Surface& s, std::mt19937& rng) {
     CHECK(!deswizzle(small, lin, s));
 }
 
+// A box written into a surface lands at the reference addresses and nothing else changes; read back it is the same,
+// through padded rows and slices.
+void check_box(const Surface& s, const Box& b, std::mt19937& rng) {
+    std::vector<uint8_t> tiled(block_linear_size(s));
+    for (auto& v : tiled) v = uint8_t(rng());
+    const std::vector<uint8_t> before = tiled;
+    const uint64_t row = uint64_t(b.width) * s.bytes_per_element, row_pitch = row + 3, slice_pitch = row_pitch * b.height + 5;
+    std::vector<uint8_t> src(slice_pitch * b.depth);
+    for (auto& v : src) v = uint8_t(rng());
+    CHECK(swizzle_box(tiled, s, b, src.data(), row_pitch, slice_pitch));
+    std::vector<uint8_t> want = before;
+    for (uint32_t k = 0; k < b.depth; k++)
+        for (uint32_t r = 0; r < b.height; r++)
+            for (uint64_t i = 0; i < row; i++)
+                want[address(s, uint64_t(b.x) * s.bytes_per_element + i, b.y + r, b.z + k)] =
+                    src[k * slice_pitch + r * row_pitch + i];
+    CHECK(tiled == want);
+    std::vector<uint8_t> back(src.size(), 0);
+    CHECK(deswizzle_box(tiled, s, b, back.data(), row_pitch, slice_pitch));
+    bool same = true;
+    for (uint32_t k = 0; k < b.depth; k++)
+        for (uint32_t r = 0; r < b.height; r++)
+            same &= std::memcmp(&back[k * slice_pitch + r * row_pitch], &src[k * slice_pitch + r * row_pitch], row) == 0;
+    CHECK(same);
+    // Outside the surface, or a pitch shorter than a row: refused, nothing written.
+    Box over = b;
+    over.x = s.width - b.width + 1;
+    CHECK(!swizzle_box(tiled, s, over, src.data(), row_pitch, slice_pitch));
+    CHECK(!swizzle_box(tiled, s, b, src.data(), row - 1, slice_pitch));
+    CHECK(tiled == want);
+}
+
 void check_layouts() {
     // 256x256 RGBA8, 16 GOBs high: exactly 256 KiB, a whole number of blocks.
     Surface s{256, 256, 1, 4, 4, 0};
@@ -116,6 +148,12 @@ int main() {
         }
     for (uint32_t bd = 0; bd <= 3; bd++) check_surface(Surface{19, 13, 9, 4, 1, bd}, rng);
     check_surface(Surface{1, 1, 1, 16, 0, 0}, rng);
+    for (uint32_t b : bpe) {
+        check_box(Surface{37, 21, 1, b, 2, 0}, Box{3, 5, 0, 20, 11, 1}, rng);
+        check_box(Surface{37, 21, 1, b, 0, 0}, Box{0, 0, 0, 37, 21, 1}, rng);  // the whole surface
+        check_box(Surface{70, 40, 1, b, 5, 0}, Box{17, 9, 0, 1, 1, 1}, rng);    // one element
+    }
+    check_box(Surface{19, 13, 9, 4, 1, 2}, Box{2, 3, 4, 10, 7, 5}, rng);  // 3D slices
     check_layouts();
     return test::check_result();
 }

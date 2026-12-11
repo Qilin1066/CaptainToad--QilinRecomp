@@ -10,6 +10,9 @@
 #include <span>
 
 #include <nx/render/render.hpp>
+#if TOAD_GPU
+#include <nx/gpu/texture.hpp>
+#endif
 
 #include "objects.hpp"
 
@@ -367,10 +370,102 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
 // its memory pool is finalized.
 void TextureFinalize(CPU&) {}
 
-// (const NVNtexture*, const NVNtextureView*, const NVNcopyRegion*, const void* data[, rowStride, imageStride]):
-// the driver tiles the texels into the texture's memory. Not done yet: the texture is only marked written.
-void TextureWriteTexels(CPU& c) { render::texture_written(object_id(c.x[0])); }
+// nvnTextureWriteTexels / ReadTexels (const NVNtexture*, const NVNtextureView*, const NVNcopyRegion*, data) and
+// the Strided forms (+ ptrdiff_t rowStride, ptrdiff_t imageStride; 0: tightly packed). The CPU copies texels between
+// linear rows and the texture's own memory, tiling them for a block-linear texture, as the driver does: the renderer
+// reads textures from that memory. NVNcopyRegion {x, y, z, width, height, depth} is in texels of the view's base
+// level; z is the slice of a 3D texture, or the layer (from the view's base layer) of an array or cube.
+bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride) {
+    const auto* t = get<Texture>(object_id(c.x[0]));
+    const uint64_t region = c.x[2], data = c.x[3];
+    if (!t || !t->memory || !region || !data) return false;
+    const render::TextureView view = read_view(c, c.x[1]);
+    const FormatBlock fb = format_block(t->layout.format);
+    const int32_t r[6] = {ld<int32_t>(region),      ld<int32_t>(region + 4),  ld<int32_t>(region + 8),
+                          ld<int32_t>(region + 12), ld<int32_t>(region + 16), ld<int32_t>(region + 20)};
+    if (r[0] < 0 || r[1] < 0 || r[2] < 0 || r[3] <= 0 || r[4] <= 0 || r[5] <= 0) return false;
+    if (uint32_t(r[0]) % fb.width || uint32_t(r[1]) % fb.height) return false;  // compressed: whole blocks only
+    const uint32_t level = view.base_level;
+    if (level >= t->layout.levels) return false;
+    const uint32_t ew = (uint32_t(r[3]) + fb.width - 1) / fb.width, eh = (uint32_t(r[4]) + fb.height - 1) / fb.height;
+    const uint64_t row = uint64_t(ew) * fb.bytes;
+    const uint64_t row_pitch = row_stride ? row_stride : row;
+    const uint64_t slice_pitch = image_stride ? image_stride : row_pitch * eh;
+    auto* mem = reinterpret_cast<uint8_t*>(t->memory);
+    auto* lin = reinterpret_cast<uint8_t*>(data);
+    if (t->layout.stride) {  // pitch linear: one level, rows `stride` apart
+        const uint32_t rows = (t->layout.height + fb.height - 1) / fb.height;
+        const uint32_t cols = (t->layout.width + fb.width - 1) / fb.width;
+        const uint32_t ex = uint32_t(r[0]) / fb.width, ey = uint32_t(r[1]) / fb.height;
+        if (level || ex + ew > cols || ey + eh > rows || uint32_t(r[2]) + uint32_t(r[5]) > t->layout.depth) return false;
+        for (uint32_t z = 0; z < uint32_t(r[5]); z++)
+            for (uint32_t y = 0; y < eh; y++) {
+                const uint64_t at = (uint64_t(uint32_t(r[2]) + z) * rows + ey + y) * t->layout.stride + uint64_t(ex) * fb.bytes;
+                if (at + row > t->layout.size) return false;
+                uint8_t* l = lin + z * slice_pitch + y * row_pitch;
+                if (write) std::memcpy(mem + at, l, row);
+                else std::memcpy(l, mem + at, row);
+            }
+        return true;
+    }
+#if TOAD_GPU
+    // The texture's layout as the renderer reads it (render/src/texture_data.cpp).
+    const uint32_t target = t->layout.target;
+    const bool is3d = target == 2;
+    const bool arrayed = target == 3 || target == 4 || target == 8 || target == 9;
+    gpu::TextureDesc d;
+    d.width = t->layout.width, d.height = t->layout.height;
+    d.depth = is3d ? t->layout.depth : 1;
+    d.layers = arrayed ? t->layout.depth : 1;
+    d.levels = t->layout.levels;
+    d.block_width = fb.width, d.block_height = fb.height, d.bytes_per_element = fb.bytes;
+    d.block_height_log2 = t->layout.block_height_log2;
+    const gpu::TextureLayout layout = gpu::describe_texture(d);
+    if (level >= layout.levels.size() || layout.tiled_size > t->layout.size) return false;
+    const gpu::LevelLayout& l = layout.levels[level];
+    const gpu::Box box{uint32_t(r[0]) / fb.width, uint32_t(r[1]) / fb.height, is3d ? uint32_t(r[2]) : 0, ew, eh,
+                       is3d ? uint32_t(r[5]) : 1};
+    const uint32_t first_layer = is3d ? 0 : view.base_layer + uint32_t(r[2]);
+    const uint32_t layers = is3d ? 1 : uint32_t(r[5]);
+    if (uint64_t(first_layer) + layers > layout.layers) return false;
+    for (uint32_t k = 0; k < layers; k++) {
+        const uint64_t at = (first_layer + k) * layout.tiled_layer_stride + l.tiled_offset;
+        uint8_t* linear = lin + k * slice_pitch;
+        const bool ok = write ? gpu::swizzle_box({mem + at, size_t(l.tiled_size)}, l.surface, box, linear, row_pitch, slice_pitch)
+                              : gpu::deswizzle_box({mem + at, size_t(l.tiled_size)}, l.surface, box, linear, row_pitch, slice_pitch);
+        if (!ok) return false;
+    }
+    return true;
+#else
+    (void)write, (void)mem, (void)lin, (void)row_pitch, (void)slice_pitch;
+    return false;
+#endif
+}
+
+template <bool Strided>
+void TextureWriteTexels(CPU& c) {
+    if (!copy_texels(c, true, Strided ? c.x[4] : 0, Strided ? c.x[5] : 0)) {
+        static std::atomic<uint32_t> logged{0};
+        if (logged++ < 8)
+            log("nvn: WriteTexels into %llx not done (format, region or layout not handled)",
+                static_cast<unsigned long long>(c.x[0]));
+    }
+    render::texture_written(object_id(c.x[0]));
+}
+
+template <bool Strided>
+void TextureReadTexels(CPU& c) {
+    render::finish();  // what the GPU wrote before, as the driver's caller waits for it
+    if (!copy_texels(c, false, Strided ? c.x[4] : 0, Strided ? c.x[5] : 0)) {
+        static std::atomic<uint32_t> logged{0};
+        if (logged++ < 8)
+            log("nvn: ReadTexels from %llx not done (format, region or layout not handled)",
+                static_cast<unsigned long long>(c.x[0]));
+    }
+}
+
 void TextureFlushTexels(CPU&) {}
+void TextureInvalidateTexels(CPU&) {}
 
 template <auto Field>
 void texture_get(CPU& c) {
@@ -585,9 +680,12 @@ NX_HLE("nvnBufferFlushMappedRange", BufferFlushMappedRange);
 NX_HLE("nvnBufferInvalidateMappedRange", BufferInvalidateMappedRange);
 NX_HLE("nvnTextureInitialize", TextureInitialize);
 NX_HLE("nvnTextureFinalize", TextureFinalize);
-NX_HLE("nvnTextureWriteTexels", TextureWriteTexels);
-NX_HLE("nvnTextureWriteTexelsStrided", TextureWriteTexels);
+NX_HLE("nvnTextureWriteTexels", TextureWriteTexels<false>);
+NX_HLE("nvnTextureWriteTexelsStrided", TextureWriteTexels<true>);
+NX_HLE("nvnTextureReadTexels", TextureReadTexels<false>);
+NX_HLE("nvnTextureReadTexelsStrided", TextureReadTexels<true>);
 NX_HLE("nvnTextureFlushTexels", TextureFlushTexels);
+NX_HLE("nvnTextureInvalidateTexels", TextureInvalidateTexels);
 NX_HLE("nvnTextureCompare", TextureCompare);
 NX_HLE("nvnTextureGetWidth", texture_get<[](const Texture& t) { return t.layout.width; }>);
 NX_HLE("nvnTextureGetHeight", texture_get<[](const Texture& t) { return t.layout.height; }>);

@@ -191,6 +191,7 @@ struct GraphicsBuild {
         clip.negativeOneToOne = VK_TRUE;
         if (key.negative_one_to_one) vp.pNext = &clip;
         rs.polygonMode = VkPolygonMode(key.polygon_mode);
+        rs.depthClampEnable = key.depth_clamp ? VK_TRUE : VK_FALSE;
         rs.lineWidth = 1;
         ms.rasterizationSamples = VkSampleCountFlagBits(key.samples);
         ms.alphaToCoverageEnable = key.alpha_to_coverage;
@@ -602,7 +603,10 @@ VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const
     auto take = [&](const auto& v) { id.append(reinterpret_cast<const char*>(&v), sizeof v); };
     switch (part) {
         case 0: take(key.attribs), take(key.binding_rates), take(key.topology_class); break;
-        case 1: take(t.content), take(key.depth_remap), take(key.negative_one_to_one), take(key.polygon_mode); break;
+        case 1:
+            take(t.content), take(key.depth_remap), take(key.negative_one_to_one), take(key.polygon_mode);
+            take(key.depth_clamp);
+            break;
         case 2: take(t.content), take(key.samples), take(key.alpha_to_coverage); break;
         default:
             take(key.color_formats), take(key.depth_format), take(key.samples), take(key.alpha_to_coverage);
