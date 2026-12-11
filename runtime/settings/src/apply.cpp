@@ -1,0 +1,115 @@
+// The settings put to work (apply.hpp).
+#include "nx/settings/apply.hpp"
+
+#include <mutex>
+
+#include "nx/audio/client.h"
+#include "nx/game/overrides.h"
+#include "nx/hid/hid.hpp"
+
+namespace nx::settings {
+
+namespace {
+
+// (Recursive: a hook may ask for applied().)
+std::recursive_mutex g_lock;
+Hooks g_hooks;
+Settings g_applied = default_settings();
+bool g_started = false;           // apply_settings(startup) has run
+float g_window_aspect = 0.0f, g_window_height = 0.0f;  // 0: not known yet
+bool g_focused = true;
+
+// The engine's settings: what it has now (fast forward is the program's, not the file's) with ours over it.
+nx::game::Settings game_settings_of(const Settings& s, nx::game::Settings g) {
+    g.frame_rate = frame_rate_of(s);
+    g.interpolate = s.interpolate;
+    g.display_aspect = display_aspect_of(s, g_window_aspect);
+    g.render_scale = internal_scale_of(s, g_window_height);
+    g.fov_scale = float(s.field_of_view) / 100.0f;
+    g.mouse_camera = s.mouse_camera;
+    g.mouse_counts_full = mouse_counts_of(s);
+    return g;
+}
+
+nx::hid::Config hid_config_of(const Settings& s, bool handheld) {
+    nx::hid::Config c;
+    c.handheld = handheld;
+    // The remapping (controls.hpp) gives the game's pad in the by-position layout whatever the bindings are.
+    c.by_position = true;
+    c.stick_pointer = s.stick_pointer;
+    c.pointer_toggle = hid_bit(s.pointer_toggle);
+    c.pointer_touch = hid_bit(s.pointer_touch);
+    c.stick_pointer_speed = float(s.pointer_speed) / 100.0f;
+    c.mouse_gyro = s.mouse_gyro;
+    c.mouse_gyro_turns = float(s.gyro_sensitivity) / 100.0f;
+    c.rumble = s.rumble_strength > 0;
+    return c;
+}
+
+void send_volume_locked() {
+    if (g_hooks.volume) g_hooks.volume(g_applied.volume, g_applied.mute_unfocused && !g_focused);
+}
+
+}  // namespace
+
+void set_hooks(Hooks hooks) {
+    std::lock_guard lock(g_lock);
+    g_hooks = std::move(hooks);
+}
+
+void apply_settings(const Settings& s, Apply when) {
+    std::lock_guard lock(g_lock);
+    const bool startup = when == Apply::startup || !g_started;
+    // The console's mode and the channel count are the game's from its start: a change waits for the next one.
+    Settings now = s;
+    if (!startup) {
+        now.mode = g_applied.mode;
+        now.channels = g_applied.channels;
+    }
+    g_applied = now;
+    g_started = true;
+    const bool handheld = now.mode == Mode::handheld;
+    nx::game::set_settings(game_settings_of(now, nx::game::settings()));
+    nx::hid::set_config(hid_config_of(now, handheld));
+    if (startup) {
+        nx::audio::api::set_output_channels(output_channels_of(now));
+        if (g_hooks.operation_mode) g_hooks.operation_mode(handheld);
+    }
+    send_volume_locked();
+    if (g_hooks.host) g_hooks.host(now);
+}
+
+void set_window(unsigned width, unsigned height) {
+    std::lock_guard lock(g_lock);
+    if (!width || !height) return;  // minimised: as it was
+    g_window_aspect = float(width) / float(height);
+    g_window_height = float(height);
+    if (g_started && (g_applied.aspect == Aspect::window || g_applied.internal_scale == 0))
+        nx::game::set_settings(game_settings_of(g_applied, nx::game::settings()));
+}
+
+void set_focused(bool focused) {
+    std::lock_guard lock(g_lock);
+    if (focused == g_focused) return;
+    g_focused = focused;
+    send_volume_locked();
+}
+
+Settings applied() {
+    std::lock_guard lock(g_lock);
+    return g_applied;
+}
+
+std::vector<std::string> restart_needed(const Settings& started, const Settings& edited) {
+    std::vector<std::string> r;
+    if (started.mode != edited.mode) r.push_back("Console mode");
+    if (started.aspect != edited.aspect) r.push_back("Aspect ratio");
+    if (started.internal_scale != edited.internal_scale) r.push_back("Internal resolution");
+    if (started.gpu != edited.gpu) r.push_back("Graphics device");
+    if (started.channels != edited.channels) r.push_back("Speakers");
+    if (started.sound_device != edited.sound_device) r.push_back("Sound device");
+    if (started.sound_latency_ms != edited.sound_latency_ms) r.push_back("Sound latency");
+    return r;
+}
+
+}  // namespace nx::settings
