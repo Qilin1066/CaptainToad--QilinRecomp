@@ -5,11 +5,11 @@ Libraries the build fetches (pinned, never committed) carry their own licences i
 | Component | Source and commit | Copyright | Licence | Files |
 |---|---|---|---|---|
 | AArch64 to C++ recompiler: NSO loader, function bounds from .eh_frame, analysis and jump tables, the instruction emitters | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` | Copyright (c) 2026 vfjoo888 | MIT | `recomp/__init__.py`, `recomp/__main__.py`, `recomp/analysis.py`, `recomp/ehframe.py`, `recomp/emit.py`, `recomp/emit_ext.py`, `recomp/emit_fp.py`, `recomp/emit_int.py`, `recomp/emit_neon.py`, `recomp/emit_neon_wide.py`, `recomp/emit_vldst.py`, `recomp/nso.py`, `recomp/stats.py` |
-| Guest CPU context and helpers of recompiled code, the recompiler's module tables | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` | Copyright (c) 2026 vfjoo888 | MIT | `runtime/include/nx/cpu.h`, `runtime/include/nx/module.h` |
+| Guest CPU context and helpers of recompiled code, the recompiler's module tables | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` | Copyright (c) 2026 vfjoo888 | MIT | `runtime/include/nx/cpu.h`, `runtime/include/nx/module.h`, `runtime/include/nx/runtime.h` |
 | The recompiler and CPU context of the rows above, in their earlier form | https://github.com/vfjoo888/SuperWonders @ `4c30f26817fa4cb175e78297437fe5f01c89995e` | Copyright (c) 2026 BelmanteGu | MIT | the files of the two rows above |
 | Content check of commits: game files, keys, generated code | https://github.com/captainj-sparrow/astral-chain-pc-recomp @ `3ed463db9feab4695c5b4cd99a5cffced3282d4b` | Copyright (c) 2026 Valiantsin Dzerakh | MIT | `tools/check_content.py` |
 
-Changes made here: the other games' code patches and the comments about them are removed, and the content check lists this game's file types and this project's generated-code marker.
+Changes made here: the other games' code patches, their helpers and the comments about them are removed, and the content check lists this game's file types and this project's generated-code marker.
 
 ## Licence texts
 

@@ -104,10 +104,22 @@ in the library.
 family's pad layer (`host/include/qilin/host/pad.hpp`, `display.hpp`) through a plain interface the core sets once:
 
 ```cpp
-struct PadSource { virtual ~PadSource() = default; virtual qilin::host::PadState pad(int player) const = 0;
-                   virtual bool touch(float& x, float& y) const = 0; virtual void rumble(int player, float lo, float hi) = 0; };
+struct PadSource {
+    virtual ~PadSource() = default;
+    virtual qilin::host::PadState pad(int player) const = 0;
+    virtual bool touch(float& x, float& y) const = 0;
+    virtual void rumble(int player, float lo, float hi) = 0;  // amplitudes 0..1
+    // With defaults (none / not available):
+    virtual std::vector<qilin::host::MotionReading> take_motion(int player);
+    virtual bool connected(int player) const;
+    virtual bool mouse(float& x, float& y, bool& left, bool& right) const;
+    virtual bool focused() const;
+};
 void set_pad_source(PadSource*);
 ```
+
+Events and other `nn::os` objects the library needs are created through the guest's own functions:
+`nx::call(c, nx::hle_address("<mangled nn::os symbol>"))`.
 
 Unit tests drive it with a fake `PadSource` and a `nx::CPU` made in the test.
 
