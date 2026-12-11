@@ -25,9 +25,9 @@ namespace nx {
 
 namespace {
 
+#if TOAD_HID
 constexpr int kPlayers = 4;
 
-#if TOAD_HID
 class DisplayPads final : public hid::PadSource {
 public:
     // Main thread, after Display::poll.

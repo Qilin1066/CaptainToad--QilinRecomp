@@ -3,6 +3,11 @@
 // or calls from other lists. Submits and presents go to the renderer in order; fences pass once the renderer has
 // replayed the work before them.
 #include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <variant>
 #include <atomic>
 #include <unordered_map>
 
@@ -18,6 +23,37 @@
 namespace nx::nvn {
 
 namespace {
+
+const bool g_stats = [] {
+    const char* v = std::getenv("TOAD_NVN_STATS");
+    return v && *v && *v != '0';
+}();
+std::array<std::atomic<uint64_t>, std::variant_size_v<render::Command>> g_recorded{};
+std::atomic<uint64_t> g_program_stages{0}, g_program_translated{0}, g_programs{0};
+
+constexpr const char* kCommandNames[] = {
+    "SetRenderTargets", "ClearColor", "ClearDepthStencil", "SetViewport", "SetScissor", "CopyTexture",
+    "BindProgram", "BindUniformBuffer", "BindStorageBuffer", "UpdateUniformBuffer", "SetTexturePool",
+    "SetSamplerPool", "BindTexture", "BindImage", "BindVertexBuffer", "SetVertexAttribs", "SetVertexStreams",
+    "SetBlend", "SetColorState", "SetChannelMasks", "SetDepthStencil", "SetPolygon", "SetMultisample",
+    "SetBlendColor", "SetDepthBias", "SetStencilValues", "SetLineWidth", "SetPointSize", "SetDepthRange",
+    "SetPrimitiveRestart", "Draw", "DrawIndexed", "DrawIndirect", "DrawIndexedIndirect", "Dispatch",
+    "DispatchIndirect", "Barrier"};
+static_assert(std::size(kCommandNames) == std::variant_size_v<render::Command>);
+
+void log_stats(uint64_t present) {
+    std::string line;
+    for (size_t k = 0; k < g_recorded.size(); k++)
+        if (const uint64_t n = g_recorded[k].exchange(0)) {
+            char item[64];
+            std::snprintf(item, sizeof item, " %s=%llu", kCommandNames[k], static_cast<unsigned long long>(n));
+            line += item;
+        }
+    log("nvn stats @%llu: programs %llu, stages %llu translated of %llu;%s", static_cast<unsigned long long>(present),
+        static_cast<unsigned long long>(g_programs.load()), static_cast<unsigned long long>(g_program_translated.load()),
+        static_cast<unsigned long long>(g_program_stages.load()), line.c_str());
+}
+
 
 // ---- command buffers --------------------------------------------------------------------------------------------
 
@@ -339,12 +375,24 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
     // texture or the vsync event), at 60 Hz over the present interval, or at the player's frame cap.
     pacing::pace_present();
     const uint64_t n = ++g_presents;
-    if ((n & (n - 1)) == 0) log("nvn: present #%llu", static_cast<unsigned long long>(n));
+    if ((n & (n - 1)) == 0) {
+        log("nvn: present #%llu", static_cast<unsigned long long>(n));
+        if (g_stats) log_stats(n);
+    }
 }
 
 }  // namespace
 
+
+void stat_program(uint32_t stages, uint32_t translated) {
+    if (!g_stats) return;
+    g_programs++;
+    g_program_stages += stages;
+    g_program_translated += translated;
+}
+
 void record(uint64_t command_buffer, render::Command command) {
+    if (g_stats) g_recorded[command.index()]++;
     if (auto* cb = get<CommandBuffer>(command_buffer)) {
         std::lock_guard lk(cb->lock);
         cb->recording->commands.push_back(std::move(command));

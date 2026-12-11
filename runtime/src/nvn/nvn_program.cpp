@@ -83,6 +83,9 @@ void set_shaders(CPU& c, uint64_t stride) {
 #endif
         stages.push_back(stage);
     }
+    uint32_t translated = 0;
+    for (const render::ShaderStage& s : stages) translated += s.info != nullptr;
+    stat_program(uint32_t(stages.size()), translated);
     if (get<Program>(program)) render::create_program(program, stages);
     c.x[0] = 1;
 }
