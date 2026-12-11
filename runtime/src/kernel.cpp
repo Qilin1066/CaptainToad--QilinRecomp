@@ -102,6 +102,21 @@ KThread* self_thread() { return t_self; }
 
 uint64_t heap_size() { return g_heap_size.load(std::memory_order_relaxed); }
 
+KernelCounts kernel_counts() {
+    KernelCounts k;
+    {
+        std::lock_guard lk(g_k);
+        k.handles = g_handles.size();
+    }
+    {
+        std::lock_guard al(g_all_lock);
+        for (const std::weak_ptr<KThread>& w : g_all) k.threads_live += w.expired() ? 0 : 1;
+    }
+    k.threads_made = g_next_thread_id.load(std::memory_order_relaxed) - 0x50;
+    k.region_bytes = kernel_region_used();
+    return k;
+}
+
 CPU& current_cpu() { return t_self->ctx; }
 
 uint64_t system_tick() {  // 19.2 MHz
@@ -411,6 +426,9 @@ static std::shared_ptr<KThread> new_thread(uint64_t entry, uint64_t arg, uint64_
     t->ctx.tpidrro = t->tls;
     t->handle = handle_add(t);
     std::lock_guard al(g_all_lock);
+    // A thread gone (exited, its handle closed) leaves only its weak pointer here, which keeps the object's memory
+    // (made with make_shared: one block): the game's threads that come and go would add up over a long session.
+    std::erase_if(g_all, [](const std::weak_ptr<KThread>& w) { return w.expired(); });
     g_all.push_back(t);
     return t;
 }

@@ -136,6 +136,8 @@ struct GpuImage {
     uint32_t width = 1, height = 1, depth = 1, layers = 1, levels = 1;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     bool presented = false;  // a present copy: its view goes to the view-retired hook when destroyed
+    VkDeviceSize bytes = 0;  // its memory (TOAD_VK_MEMSTATS)
+    uint32_t heap = 0;       // the memory heap that memory is in
     std::map<uint64_t, VkImageView> views;  // by view_key()
     explicit operator bool() const { return image != VK_NULL_HANDLE; }
 };
@@ -320,6 +322,7 @@ private:
     void copy_back_targets();
     void reap(Frame& f);
     void reap_finished(bool wait);
+    void wait_fence(Frame& f);  // dies once the GPU has stopped (a hang the driver didn't report)
 
     // Images (renderer.cpp)
     GpuImage make_image(VkFormat format, VkImageAspectFlags aspect, Dim dim, uint32_t width, uint32_t height,
@@ -462,6 +465,11 @@ private:
     void record_dumps(uint64_t present);  // before the present's frame is submitted
     void write_dumps();                    // after: waits for the GPU
     void log_stats(uint64_t presents);
+    // TOAD_VK_MEMSTATS=<n> (1: 600): the Vulkan objects and memory the renderer holds, and the device's heaps, logged
+    // every n presents (memstats.cpp). Leaks show as numbers that only grow.
+    uint64_t memstats_every_ = 0;
+    int memory_budget_ = -1;  // VK_EXT_memory_budget: -1 not yet asked
+    void log_memstats(uint64_t presents);
 
     std::array<GpuImage, 2> shown_{};
     uint32_t shown_next_ = 0;

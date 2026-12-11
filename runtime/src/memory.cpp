@@ -57,6 +57,11 @@ uint64_t kernel_alloc(uint64_t size, uint64_t align) {
     return a;
 }
 
+uint64_t kernel_region_used() {
+    std::lock_guard lk(g_vm_lock);
+    return g_kernel_next - kKernelBase;
+}
+
 void vm_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm) {
     std::lock_guard lk(g_vm_lock);
     uint64_t end = addr + size;

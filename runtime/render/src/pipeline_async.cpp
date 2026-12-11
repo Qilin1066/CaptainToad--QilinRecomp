@@ -491,6 +491,7 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
     }
     if (e->state.load(std::memory_order_acquire) == 2) {
         if (VkPipeline o = e->optimized.exchange(VK_NULL_HANDLE)) retired = e->pipeline, e->pipeline = o;
+        optimize_later(*e);
         return e->pipeline;
     }
     if (options_.missing != MissingPipeline::wait) {
@@ -499,6 +500,7 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
             const auto t0 = Clock::now();
             if (claim_and_build(*e)) {
                 inline_links_.add(ns_since(t0));
+                optimize_later(*e);
                 return e->pipeline;
             }
         }
@@ -521,7 +523,25 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
         built_.wait(lock, [&] { return e->state.load(std::memory_order_acquire) == 2; });
     }
     waited_.add(ns_since(t0));
+    optimize_later(*e);
     return e->pipeline;
+}
+
+// A fast link's optimized replacement, asked for once a draw uses the state (main thread), not when it is built:
+// states built ahead that no draw uses keep one pipeline, not two, all session.
+void PipelineStore::optimize_later(GraphicsEntry& e) {
+    if (!e.linked || e.optimize_queued || !options_.optimize_linked) return;
+    e.optimize_queued = true;
+    queue_->push(
+        [this, &e] {
+            const auto t1 = Clock::now();
+            if (VkPipeline o = build_linked(*e.program, e.key, true)) {
+                optimized_.add(ns_since(t1));
+                e.optimized.store(o, std::memory_order_release);
+                cache_dirty_.store(true, std::memory_order_relaxed);
+            }
+        },
+        CompileQueue::Priority::later);
 }
 
 // A built pipeline of the same program that draws the same way but for its blend factors and equations, logic op or
@@ -600,17 +620,6 @@ void PipelineStore::build(GraphicsEntry& e) {
         e.state.store(2, std::memory_order_release);
     }
     built_.notify_all();
-    if (e.linked && options_.optimize_linked)
-        queue_->push(
-            [this, &e] {
-                const auto t1 = Clock::now();
-                if (VkPipeline o = build_linked(*e.program, e.key, true)) {
-                    optimized_.add(ns_since(t1));
-                    e.optimized.store(o, std::memory_order_release);
-                    cache_dirty_.store(true, std::memory_order_relaxed);
-                }
-            },
-            CompileQueue::Priority::later);
 }
 
 VkPipeline PipelineStore::build_plain(const ProgramTemplate& t, const PipelineKey& key) {
@@ -778,6 +787,11 @@ VkPipeline PipelineStore::compute(const ProgramTemplate& t) {
             e->state.store(2, std::memory_order_release);
         }
         built_.notify_all();
+    } else if (options_.missing != MissingPipeline::wait) {
+        // Another thread builds it (the build ahead, at start): the dispatch is skipped meanwhile, as a draw is,
+        // rather than the main thread waiting out a whole compile.
+        skipped_.fetch_add(1, std::memory_order_relaxed);
+        return VK_NULL_HANDLE;
     } else {
         std::unique_lock lock(mutex_);
         built_.wait(lock, [&] { return e->state.load(std::memory_order_acquire) == 2; });
@@ -811,6 +825,19 @@ void PipelineStore::prewarm_records(const ProgramTemplate& t) {
         GraphicsEntry* e = entry(t, r.key, created);
         if (created) queue_build(*e, CompileQueue::Priority::later);
     }
+}
+
+PipelineStore::ObjectCounts PipelineStore::object_counts() const {
+    ObjectCounts c;
+    {
+        std::lock_guard lock(mutex_);
+        c.modules = modules_.size(), c.layouts = templates_.size(), c.compute = compute_.size();
+        c.libraries = libraries_.size();
+        for (const auto& [key, e] : graphics_)
+            c.graphics += (e->pipeline ? 1 : 0) + (e->optimized.load(std::memory_order_relaxed) ? 1 : 0);
+    }
+    c.queued = queue_ ? queue_->queued() : 0;
+    return c;
 }
 
 void attach_store(PipelineStore* store) { g_attached.store(store, std::memory_order_release); }

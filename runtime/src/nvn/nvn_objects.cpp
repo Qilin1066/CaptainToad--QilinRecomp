@@ -47,6 +47,11 @@ static void write_tag(uint64_t guest, uint64_t id) {
     st<uint64_t>(guest + 8, id);
 }
 
+size_t texture_key_count() {
+    std::lock_guard lk(g_texture_keys_lock);
+    return g_texture_keys.size();
+}
+
 uint64_t tag_object(uint64_t guest) {
     const uint64_t id = kIdBase + g_next_id++;
     write_tag(guest, id);
@@ -172,11 +177,12 @@ void MemoryPoolInitialize(CPU& c) {  // NVNboolean (NVNmemoryPool*, const NVNmem
     static std::once_flag resolver;
     std::call_once(resolver, [] { render::set_address_resolver(resolve_gpu); });
     const uint64_t guest = c.x[0], builder = c.x[1];
-    auto& p = make<MemoryPool>(guest);
-    p.memory = driver(c, "nvnMemoryPoolBuilderGetMemory", {builder});
-    p.size = driver(c, "nvnMemoryPoolBuilderGetSize", {builder});
-    p.flags = uint32_t(driver(c, "nvnMemoryPoolBuilderGetFlags", {builder}));
-    p.gpu = gpu_alloc(p.size);
+    MemoryPool made;
+    made.memory = driver(c, "nvnMemoryPoolBuilderGetMemory", {builder});
+    made.size = driver(c, "nvnMemoryPoolBuilderGetSize", {builder});
+    made.flags = uint32_t(driver(c, "nvnMemoryPoolBuilderGetFlags", {builder}));
+    made.gpu = gpu_alloc(made.size);
+    auto& p = make<MemoryPool>(guest, std::move(made));
     {
         std::lock_guard lk(g_gpu_lock);
         g_pools_by_gpu[p.gpu] = &p;
@@ -281,7 +287,7 @@ void BufferInitialize(CPU& c) {  // NVNboolean (NVNbuffer*, const NVNbufferBuild
     b.size = driver(c, "nvnBufferBuilderGetSize", {builder});
     b.memory = pool_host(b.pool, b.offset);
     if (const auto* p = get<MemoryPool>(b.pool)) b.gpu = p->gpu + b.offset;
-    make<Buffer>(guest) = b;
+    make<Buffer>(guest, b);
     c.x[0] = 1;
 }
 
@@ -347,29 +353,27 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
     // (the game re-initializes them often, in stack temporaries), so the objects stay bounded.
     const TextureKey key{t.pool, t.offset, t.layout.format, t.layout.target, t.layout.width, t.layout.height,
                          t.layout.depth, t.layout.levels, t.layout.samples, t.flags};
-    uint64_t existing = 0;
+    // Looked up and made under one lock: two threads initializing the same texture for the first time would each
+    // make it, and the second object would replace the first while the other thread still used it.
+    uint64_t guest = 0;
     {
         std::lock_guard lk(g_texture_keys_lock);
-        if (const auto it = g_texture_keys.find(key); it != g_texture_keys.end()) existing = it->second;
-    }
-    if (existing && get<Texture>(existing)) {
-        write_tag(object, existing);
-        c.x[0] = 1;
-        return;
-    }
-    const uint64_t guest = texture_id(key);
-    write_tag(object, guest);
-    {
-        std::lock_guard lk(g_texture_keys_lock);
+        if (const auto it = g_texture_keys.find(key); it != g_texture_keys.end() && get<Texture>(it->second)) {
+            write_tag(object, it->second);
+            c.x[0] = 1;
+            return;
+        }
+        guest = texture_id(key);
+        make<Texture>(guest, t);
         g_texture_keys[key] = guest;
+        announce(guest, t, false);  // (before another thread can find it and record commands that use it)
     }
+    write_tag(object, guest);
     if (g_trace)
         log("nvn: texture %llx (id %llx): target %u format %#x %ux%ux%u levels %u flags %x memory %llx size %llx",
             static_cast<unsigned long long>(object), static_cast<unsigned long long>(guest), t.layout.target,
             t.layout.format, t.layout.width, t.layout.height, t.layout.depth, t.layout.levels, t.flags,
             static_cast<unsigned long long>(t.memory), static_cast<unsigned long long>(t.layout.size));
-    make<Texture>(guest) = t;
-    announce(guest, t, false);
     c.x[0] = 1;
 }
 
@@ -502,8 +506,9 @@ struct DescriptorPool : Object {
 
 // NVNboolean nvn{Texture,Sampler}PoolInitialize(pool, const NVNmemoryPool*, ptrdiff_t offset, int numDescriptors)
 void DescriptorPoolInitialize(CPU& c) {
-    auto& d = make<DescriptorPool>(c.x[0]);
+    DescriptorPool d;
     d.pool = c.x[1], d.offset = c.x[2], d.count = uint32_t(c.x[3]);
+    make<DescriptorPool>(c.x[0], std::move(d));
     c.x[0] = 1;
 }
 
@@ -574,7 +579,9 @@ struct Sampler : Object {
 void SamplerInitialize(CPU& c) {  // NVNboolean (NVNsampler*, const NVNsamplerBuilder*)
     const uint64_t object = c.x[0];
     const render::SamplerDesc desc = read_sampler_builder(c, c.x[1]);
-    make<Sampler>(tag_object(object)).desc = desc;
+    Sampler s;
+    s.desc = desc;
+    make<Sampler>(tag_object(object), std::move(s));
     c.x[0] = 1;
 }
 

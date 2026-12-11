@@ -6,10 +6,13 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <map>
 #include <string>
+#include <typeinfo>
 #include <variant>
 #include <atomic>
 #include <unordered_map>
@@ -22,6 +25,7 @@
 #include <nx/replay/replay.hpp>
 #endif
 
+#include "../kernel.h"
 #include "objects.hpp"
 
 namespace nx::nvn {
@@ -454,6 +458,62 @@ void QueueFenceSync(CPU& c) {  // (NVNqueue*, NVNsync*, NVNsyncCondition, int fl
 }
 void QueueWaitSync(CPU& c) { c.x[0] = 1; }  // NVNboolean (NVNqueue*, const NVNsync*): one queue, in order
 
+// ---- TOAD_VK_MEMSTATS -------------------------------------------------------------------------------------------
+
+// The renderer's line has the device's side; this one the objects the NVN layer and the kernel keep for the game,
+// every n presents too. A count that only grows over a long run is a leak.
+const uint64_t g_memstats_every = [] {
+    const char* v = std::getenv("TOAD_VK_MEMSTATS");
+    if (!v || !*v || *v == '0') return uint64_t{0};
+    const uint64_t n = std::strtoull(v, nullptr, 10);
+    return n <= 1 ? uint64_t{600} : n;
+}();
+
+// An object's kind from its type's name: the last name of a mangled nested name (N2nx3nvn...7TextureE -> Texture).
+std::string kind_of(const Object& o) {
+    const char* p = typeid(o).name();
+    std::string last;
+    while (*p) {
+        if (*p >= '0' && *p <= '9') {
+            const unsigned long n = std::strtoul(p, const_cast<char**>(&p), 10);
+            last.assign(p, std::min<size_t>(n, std::strlen(p)));
+            p += last.size();
+        } else {
+            ++p;
+        }
+    }
+    return last.empty() ? typeid(o).name() : last;
+}
+
+void log_memstats(uint64_t present) {
+    std::map<std::string, uint64_t> kinds;
+    size_t objects_total = 0;
+    {
+        std::shared_lock lk(objects_lock());
+        objects_total = objects().size();
+        for (const auto& [guest, object] : objects()) kinds[kind_of(*object)]++;
+    }
+    std::string line;
+    for (const auto& [kind, n] : kinds) line += " " + kind + " " + std::to_string(n);
+    size_t handles = 0, regions = 0, list_commands = 0, syncs = 0;
+    {
+        std::lock_guard lk(g_handles_lock);
+        handles = g_handles.size(), regions = g_regions.size();
+        for (const auto& [h, entry] : g_handles) list_commands += entry.list ? entry.list->commands.size() : 0;
+    }
+    {
+        std::lock_guard lk(g_syncs_lock);
+        syncs = g_syncs.size();
+    }
+    const KernelCounts k = kernel_counts();
+    log("nvn memstats @%llu: objects %zu:%s | command handles %zu regions %zu commands %zu | syncs %zu | texture keys "
+        "%zu | guest heap %.2f GiB | kernel region %.1f MiB, threads %llu live of %llu made, handles %llu",
+        static_cast<unsigned long long>(present), objects_total, line.c_str(), handles, regions, list_commands, syncs,
+        texture_key_count(), double(heap_size()) / double(1ull << 30), double(k.region_bytes) / (1024.0 * 1024.0),
+        static_cast<unsigned long long>(k.threads_live), static_cast<unsigned long long>(k.threads_made),
+        static_cast<unsigned long long>(k.handles));
+}
+
 // ---- windows ----------------------------------------------------------------------------------------------------
 
 struct Window : Object {
@@ -568,6 +628,7 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
         log("nvn: present #%llu", static_cast<unsigned long long>(n));
         if (g_stats) log_stats(n);
     }
+    if (g_memstats_every && n % g_memstats_every == 0) log_memstats(n);
 }
 
 }  // namespace

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -31,6 +32,19 @@ namespace {
 std::mutex g_log_lock;
 FILE* g_log_file = nullptr;
 std::string g_log_path;
+// A long session's log stays bounded: past this size the file moves to <log>.1 (the one there before goes) and a
+// new one starts, so the newest lines, a crash's, are always kept.
+constexpr uint64_t kLogRotateBytes = 32ull << 20;
+std::string g_log_open;  // the open file's path
+uint64_t g_log_bytes = 0;
+
+// `from` to `to`, the file there before gone. The paths are UTF-8 (a save folder under a user's name).
+void move_log(const std::string& from, const std::string& to) {
+    const auto path = [](const std::string& s) { return std::filesystem::path(std::u8string(s.begin(), s.end())); };
+    std::error_code ec;
+    std::filesystem::remove(path(to), ec);
+    std::filesystem::rename(path(from), path(to), ec);
+}
 
 std::vector<LoadedModule> g_modules;
 std::unordered_map<std::string, uint64_t> g_exports;
@@ -75,15 +89,25 @@ void log(const char* fmt, ...) {
     std::lock_guard lk(g_log_lock);
     if (!g_log_file && !g_log_path.empty()) {
         // The previous session's log is kept next to it: a problem report survives starting the game again.
-        std::remove((g_log_path + ".prev").c_str());
-        std::rename(g_log_path.c_str(), (g_log_path + ".prev").c_str());
+        move_log(g_log_path, g_log_path + ".prev");
         g_log_file = plat::fopen_utf8(g_log_path, "w");
+        g_log_open = std::move(g_log_path);
         g_log_path.clear();
+        g_log_bytes = 0;
     }
     plat::log_line(buf);
     if (g_log_file) {
-        std::fprintf(g_log_file, "%s\n", buf);
+        const int n = std::fprintf(g_log_file, "%s\n", buf);
         std::fflush(g_log_file);
+        if (n > 0) g_log_bytes += uint64_t(n);
+        if (g_log_bytes >= kLogRotateBytes) {
+            std::fclose(g_log_file);
+            const std::string older = g_log_open + ".1";
+            move_log(g_log_open, older);
+            g_log_file = plat::fopen_utf8(g_log_open, "w");
+            g_log_bytes = 0;
+            if (g_log_file) std::fprintf(g_log_file, "(the log goes on from %s)\n", older.c_str());
+        }
     }
 }
 

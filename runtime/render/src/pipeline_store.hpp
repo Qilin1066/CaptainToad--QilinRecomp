@@ -229,10 +229,15 @@ public:
 
     PipelineStats stats() const;
     PipelinePrebuild prebuild_progress() const;  // any thread
+    // The Vulkan objects held now (TOAD_VK_MEMSTATS). Main thread (it swaps in optimized pipelines).
+    struct ObjectCounts {
+        size_t modules = 0, layouts = 0, graphics = 0, compute = 0, libraries = 0, queued = 0;
+    };
+    ObjectCounts object_counts() const;
     void count_dynamic(uint64_t recorded, uint64_t skipped) {
         dynamic_recorded_ += recorded, dynamic_skipped_ += skipped;
     }
-    // Index a shader pack's programs, and build everything known ahead (pipeline_prebuild.cpp). Any thread.
+    // Index a shader pack's programs, and build everything known ahead (pipeline_prebuild.cpp). Main thread (tick).
     void use_pack(const nx::gpu::ShaderPack* pack);
     // Building ahead from this manifest instead of the built-in one (tests; before use_pack).
     void use_manifest(Manifest m) { manifest_override_ = std::move(m), manifest_overridden_ = true; }
@@ -255,6 +260,7 @@ private:
         std::atomic<VkPipeline> optimized{VK_NULL_HANDLE};  // an optimized link waiting to replace it
         bool linked = false;                        // a fast link (an optimized one is to come)
         bool queued = false;                        // a `now` job was pushed (main thread)
+        bool optimize_queued = false;               // its optimized link was asked for (main thread)
     };
     struct ComputeEntry {
         const ProgramTemplate* program = nullptr;
@@ -287,13 +293,14 @@ private:
     bool shader_parts_built(const ProgramTemplate& t, const PipelineKey& key);
     VkPipeline closest(const ProgramTemplate& t, const PipelineKey& key);
     void queue_build(GraphicsEntry& e, CompileQueue::Priority priority);
+    void optimize_later(GraphicsEntry& e);
     void prewarm_records(const ProgramTemplate& t);
     void dynamic_lists();
 
     // pipeline_prebuild.cpp
     void prebuild(const nx::gpu::ShaderPack* pack);
     void prebuild_stages(std::span<const KeyedStage> stages);
-    unsigned prebuild_threads_used_ = 0;
+    std::atomic<unsigned> prebuild_threads_used_{0};  // (the prebuild thread's; stats() reads it any time)
     bool drawable(const ProgramTemplate& t) const;  // as the draws take it (draw.cpp): else not built ahead
 
     qilin::host::Gpu& gpu_;
