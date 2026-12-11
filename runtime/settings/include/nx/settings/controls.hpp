@@ -1,4 +1,4 @@
-// The player's controls, remapped, as the other Qilin recomps have them: each of the Switch controller's buttons
+// The player's controls, remapped: each of the Switch controller's buttons
 // (and the sticks' directions, for the keyboard) takes a list of inputs, pad buttons by an Xbox pad's names and
 // keys by SDL's names. The settings file keeps them ([controls], settings.hpp) and the menu sets them by pressing
 // them.

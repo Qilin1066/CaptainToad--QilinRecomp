@@ -1,4 +1,4 @@
-// The settings menu over the game, as the other Qilin recomps have it: F1 or Escape (a controller: Back and Start
+// The settings menu over the game: F1 or Escape (a controller: Back and Start
 // together, which alone are the Switch's - and +) open and close it. It has Controls, Display, Sound and Console
 // pages; while it's open the game is paused (when the program gives it a way to), and closing it saves the
 // settings. A hint says how to open it for the first seconds of a run.
