@@ -44,7 +44,9 @@ struct TextureDesc {
     // guest stores them, up to kCpuVisibleMaxBytes; others stay on the GPU.
     bool cpu_visible = false;
 };
-inline constexpr uint64_t kCpuVisibleMaxBytes = 4u << 20;
+// The targets the game reads back are tiny (1x1, 2x1, 128x1); its full-screen targets (1280x720, 1920x1080) sit in
+// CPU-visible pools too but aren't read, and copying them would cost megabytes a frame.
+inline constexpr uint64_t kCpuVisibleMaxBytes = 64u << 10;
 
 // Again for an id that exists: replaces that texture (a texture initialized again, a window's announced again).
 void create_texture(TextureId id, const TextureDesc& desc);
