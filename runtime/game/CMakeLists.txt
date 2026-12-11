@@ -3,7 +3,7 @@
 # (nx/runtime.h: module_at, find_symbol, log) and so link into the program.
 add_library(toad_game STATIC src/hooks.cpp src/sites_v130.cpp src/overrides.cpp)
 target_include_directories(toad_game PUBLIC include ${PROJECT_SOURCE_DIR}/runtime/include)
-target_link_libraries(toad_game PRIVATE qilin_warnings)
+target_link_libraries(toad_game PUBLIC toad_pacing PRIVATE qilin_warnings)
 
 # The tables, the arithmetic and the overrides against a made-up main module (the test has its own loader).
 add_executable(toad_game_test tests/game_test.cpp)

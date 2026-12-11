@@ -306,7 +306,7 @@ target_link_libraries(qilin_wii_ir_test PRIVATE qilin_warnings)
 add_test(NAME qilin_wii_ir_test COMMAND qilin_wii_ir_test)
 
 # ---- The runtime's libraries (docs/runtime-interfaces.md): graphics translation, audio, input, engine hooks, fonts ----
-foreach(lib gpu render audio hid game font replay)
+foreach(lib pacing gpu render audio hid game font replay)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/${lib}/CMakeLists.txt)
         add_subdirectory(runtime/${lib})
     endif()

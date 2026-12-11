@@ -17,6 +17,7 @@
 #include <nx/runtime.h>
 
 #include "nx/game/view.h"
+#include "nx/pacing/pacing.hpp"
 
 namespace nx::game {
 
@@ -49,11 +50,12 @@ enum Hook : int {
 std::array<Fn, kHookCount> g_orig{};
 
 Settings g_frame_settings;  // the settings of the frame being made (procFrame_ takes them)
-FixedStep g_step;
+pacing::Stepper g_step;
 StepPlan g_plan;
 std::atomic<int> g_last_ticks{1};
 std::atomic<float> g_last_alpha{1.0f};
-bool g_stepping = false;  // the fixed step is in use (frame_rate > 60 or fast forward)
+bool g_stepping = false;  // the fixed step is in use (any frame rate but 60, or fast forward)
+uint64_t g_controller_mgr = 0;  // the sead::ControllerMgr the frame's calc phase sampled
 
 DisplayPlan g_display;  // decided at initAgl
 std::atomic<float> g_mouse_dx{0.0f}, g_mouse_dy{0.0f};
@@ -165,7 +167,10 @@ void redo_pre_draw(CPU& c) {
     c.x[0] = x0;
 }
 
-bool interpolating() { return g_stepping && g_frame_settings.interpolate; }
+// Only above 60: at 30 every frame lands on a step (alpha 0), and drawing the step before would only add latency.
+bool interpolating() {
+    return g_stepping && g_frame_settings.interpolate && g_frame_settings.frame_rate > pacing::kGuestHz;
+}
 
 // ---- the overrides ---------------------------------------------------------------------------------------------
 
@@ -176,9 +181,12 @@ void hook_proc_frame(CPU& c) {
         g_frame_settings = g_settings;
     }
     const bool was_interpolating = interpolating();
-    g_stepping = g_frame_settings.frame_rate > 60 || g_frame_settings.fast_forward;
+    // Every rate but the console's own steps by the clock: 30 is two steps a frame, 144 is 60 steps in 144 frames
+    // (nx::pacing paces the frames at the rate and gives the steps; under a replay by the frame grid alone).
+    g_stepping = g_frame_settings.frame_rate != pacing::kGuestHz || g_frame_settings.fast_forward;
     if (g_stepping) {
-        g_plan = g_step.advance(now_ns(), g_frame_settings.fast_forward);
+        const pacing::Step s = g_step.advance(now_ns(), pacing::step_config());
+        g_plan = {s.ticks, s.alpha};
     } else {
         g_step.reset();
         g_plan = {};
@@ -190,8 +198,10 @@ void hook_proc_frame(CPU& c) {
 }
 
 // sead::ControllerMgr::calc(): the controllers are sampled only on frames that step, so a press is not taken and
-// cleared again on a frame the game does not see.
+// cleared again on a frame the game does not see. On a frame of several steps (30 fps, catching up) movement samples
+// them again before each step after the first: a press triggers once, and held-button repeats count 60 a second.
 void hook_controller_calc(CPU& c) {
+    g_controller_mgr = c.x[0];
     if (g_plan.ticks > 0) g_orig[kControllerMgrCalc](c);
 }
 
@@ -211,6 +221,10 @@ void hook_game_system_movement(CPU& c) {
         const float dy = g_mouse_dy.exchange(0.0f, std::memory_order_relaxed);
         g_stick_x = g_stick_y = 0.0f;
         if (g_frame_settings.mouse_camera) mouse_to_stick(dx, dy, g_frame_settings.mouse_counts_full, g_stick_x, g_stick_y);
+        if (t > 0 && g_controller_mgr) {
+            c.x[0] = g_controller_mgr;
+            g_orig[kControllerMgrCalc](c);
+        }
         c.x[0] = self;
         g_orig[kGameSystemMovement](c);
     }
@@ -297,6 +311,7 @@ constexpr OverrideSpec kOverrides[] = {
 void set_settings(const Settings& s) {
     std::lock_guard lk(g_settings_lock);
     g_settings = s;
+    pacing::set_frame_rate(s.frame_rate, s.fast_forward);  // the vsync event and the presents follow the cap
 }
 
 Settings settings() {

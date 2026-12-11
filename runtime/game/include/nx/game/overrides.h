@@ -13,8 +13,9 @@
 namespace nx::game {
 
 struct Settings {
-    // Host frames a second the presenter aims for. Above 60, the game's logic still steps at 60 Hz (FixedStep) and
-    // the frames between steps only draw.
+    // Host frames a second the presenter aims for (30, 60, 120, 144, 240, or nx::pacing::kUnlockedFps). At any rate
+    // but 60 the game's logic still steps at 60 Hz (nx::pacing::Stepper): above 60 the frames between steps only
+    // draw, at 30 each frame runs two steps. nx::pacing paces the vsync event and the presents at this rate.
     int frame_rate = 60;
     bool interpolate = true;  // with frame_rate > 60: cameras drawn between the last two steps
     bool fast_forward = false;
