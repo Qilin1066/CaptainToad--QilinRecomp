@@ -39,9 +39,48 @@ SYSREG_FPCR = 0xDA20
 SYSREG_FPSR = 0xDA21
 SYSREG_NZCV = 0xDA10
 
+FLAG_WRITERS = frozenset({
+    "adds", "subs", "cmp", "cmn", "tst", "ands", "bics", "adcs", "sbcs", "negs", "ngcs", "ccmp", "ccmn", "fcmp",
+    "fcmpe", "fccmp", "fccmpe"})
+
 
 class Unhandled(Exception):
     pass
+
+
+class Options:
+    """Code generation switches (python -m recomp --help lists them). All off is the plain form: every register and
+    flag lives in nx::CPU and each instruction reads and writes it there."""
+
+    NAMES = {
+        "locals": "general registers in C++ locals (recomp/locals.py)",
+        "vlocals": "SIMD and FP registers in C++ locals",
+        "flags_locals": "NZCV in a local, not kept across calls and returns (the calling convention's rule)",
+        "lazy_flags": "conditions straight from the compare's operands when the compare is in the same block",
+        "trust_abi": "callees keep x19-x29, SP and d8-d15 (recomp/abi.py finds the ones that do not)",
+        "fast_fp": "cheaper FP helpers: nx::fma for fused multiply-adds, float to integer without std::trunc",
+        "inline_dispatch": "indirect calls look the main module's function table up in place (nx::call_inline)",
+    }
+
+    def __init__(self, **kw):
+        for k in self.NAMES:
+            setattr(self, k, bool(kw.pop(k, False)))
+        if kw:
+            raise TypeError(f"unknown options {sorted(kw)}")
+
+    # Off unless asked for: needs the runtime to fill nx::dispatch_modules (without it every call takes the slow path).
+    OPT_IN = frozenset({"inline_dispatch"})
+
+    @classmethod
+    def optimized(cls):
+        return cls(**{k: True for k in cls.NAMES})
+
+    @property
+    def localizing(self):
+        return self.locals or self.vlocals or self.flags_locals
+
+    def __repr__(self):
+        return "Options(" + ", ".join(k for k in self.NAMES if getattr(self, k)) + ")"
 
 
 def subst(expr, **vals):
@@ -120,8 +159,11 @@ from .emit_neon_wide import NeonWideOps  # noqa: E402
 
 
 class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
-    def __init__(self, an, prefix="sub"):
+    def __init__(self, an, prefix="sub", opts=None, abi=None):
         self.an = an
+        self.opts = opts or Options()
+        self.abi = abi  # recomp.abi.AbiSummary, for trust_abi and flags_locals
+        self.lazy = None  # (address, kind, bits or type) of the last flag setter, for lazy_flags
         self.m = an.module
         self.cs = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
         self.cs.detail = True
@@ -177,7 +219,60 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
         return f"{u(bits)}({v})"
 
     def cond(self, i):
-        return CC[i.cc]
+        plain = CC[i.cc]
+        if not (self.opts.lazy_flags and self.lazy) or i.cc in (A.ARM64_CC_AL, A.ARM64_CC_NV):
+            return plain
+        lz = self.lazy_cond(i.cc)
+        if lz is None:
+            return plain
+        k = len(self.lazy_uses)
+        self.lazy_uses.append((self.lazy[0], i.address, lz, plain))
+        return f"\x01{k}\x01"
+
+    # Lazy flags: a flag setter saves its operands in fa_ / fb_ (fx_ / fy_ for FP compares); a condition later in
+    # the same block is computed from them, the way the compare's own instruction would on the host. Uses that a
+    # label separates from their setter fall back to the NZCV bits.
+    def set_lazy(self, i, kind, width, a, b="0"):
+        if not self.opts.lazy_flags:
+            return ""
+        self.lazy = (i.address, kind, width)
+        if kind == "fcmp":
+            self.lazy_decl.add(width)
+            return f"fx{width[0]}_ = {a}; fy{width[0]}_ = {b}; "
+        self.lazy_decl.add("int")
+        return f"fa_ = uint64_t({a}); fb_ = uint64_t({b}); "
+
+    def lazy_cond(self, cc):
+        _, kind, w = self.lazy
+        C = A
+        if kind == "fcmp":
+            x, y = f"fx{w[0]}_", f"fy{w[0]}_"
+            unordered = f"({x} != {x} || {y} != {y})"
+            return {C.ARM64_CC_EQ: f"{x} == {y}", C.ARM64_CC_NE: f"!({x} == {y})", C.ARM64_CC_MI: f"{x} < {y}",
+                    C.ARM64_CC_LO: f"{x} < {y}", C.ARM64_CC_PL: f"!({x} < {y})", C.ARM64_CC_HS: f"!({x} < {y})",
+                    C.ARM64_CC_VS: unordered, C.ARM64_CC_VC: f"!{unordered}", C.ARM64_CC_HI: f"!({x} <= {y})",
+                    C.ARM64_CC_LS: f"{x} <= {y}", C.ARM64_CC_GE: f"{x} >= {y}", C.ARM64_CC_LT: f"!({x} >= {y})",
+                    C.ARM64_CC_GT: f"{x} > {y}", C.ARM64_CC_LE: f"!({x} > {y})"}.get(cc)
+        ut, st = u(w), s(w)
+        a, b = f"{ut}(fa_)", f"{ut}(fb_)"
+        sa, sb = f"{st}(fa_)", f"{st}(fb_)"
+        if kind == "sub":
+            return {C.ARM64_CC_EQ: f"{a} == {b}", C.ARM64_CC_NE: f"{a} != {b}", C.ARM64_CC_HS: f"{a} >= {b}",
+                    C.ARM64_CC_LO: f"{a} < {b}", C.ARM64_CC_HI: f"{a} > {b}", C.ARM64_CC_LS: f"{a} <= {b}",
+                    C.ARM64_CC_GE: f"{sa} >= {sb}", C.ARM64_CC_LT: f"{sa} < {sb}", C.ARM64_CC_GT: f"{sa} > {sb}",
+                    C.ARM64_CC_LE: f"{sa} <= {sb}", C.ARM64_CC_MI: f"{st}({ut}({a} - {b})) < 0",
+                    C.ARM64_CC_PL: f"{st}({ut}({a} - {b})) >= 0"}.get(cc)
+        if kind == "add":
+            r = f"{ut}({a} + {b})"
+            return {C.ARM64_CC_EQ: f"{r} == 0", C.ARM64_CC_NE: f"{r} != 0", C.ARM64_CC_MI: f"{st}({r}) < 0",
+                    C.ARM64_CC_PL: f"{st}({r}) >= 0"}.get(cc)
+        if kind == "logic":  # fa_ holds the result; C and V are clear
+            return {C.ARM64_CC_EQ: f"{a} == 0", C.ARM64_CC_NE: f"{a} != 0", C.ARM64_CC_MI: f"{sa} < 0",
+                    C.ARM64_CC_PL: f"{sa} >= 0", C.ARM64_CC_GE: f"{sa} >= 0", C.ARM64_CC_LT: f"{sa} < 0",
+                    C.ARM64_CC_GT: f"{sa} > 0", C.ARM64_CC_LE: f"{sa} <= 0", C.ARM64_CC_HS: "false",
+                    C.ARM64_CC_HI: "false", C.ARM64_CC_VS: "false", C.ARM64_CC_LO: "true", C.ARM64_CC_LS: "true",
+                    C.ARM64_CC_VC: "true"}.get(cc)
+        return None
 
     def target(self, o):
         return o.imm
@@ -230,6 +325,9 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
     def function(self, f):
         self.labels = set()
         self.setjmp_sites = []
+        self.lazy = None
+        self.lazy_uses = []
+        self.lazy_decl = set()
         body = []
         code = bytes(self.m.image[f.start:f.end])
         insns = {}
@@ -238,13 +336,17 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             insns[a] = got[0] if got else None
         jt = self.an.jump_tables
         last_term = False
+        ends = set()  # statements control never passes on from (for the localizer's flow)
         for a in range(f.start, f.end, 4):
             i = insns[a]
             if i is None:
                 word = struct.unpack_from("<I", code, a - f.start)[0]
                 body.append((a, f"nx::unimpl(c, {B} + {a:#x}ull, \"undecodable {word:#010x}\");"))
+                ends.add(a)
                 last_term = True
+                self.lazy = None
                 continue
+            before = self.lazy
             try:
                 stmt = self.insn(f, i, jt)
                 self.handled += 1
@@ -252,26 +354,45 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
                 self.unhandled[i.mnemonic] += 1
                 txt = f"{i.mnemonic} {i.op_str}".replace('"', "'")
                 stmt = f"nx::unimpl(c, {B} + {a:#x}ull, \"{txt}\"); // {e}"
+            if self.lazy is before and (i.mnemonic in FLAG_WRITERS or i.mnemonic in ("bl", "blr", "svc") or
+                                        (i.mnemonic == "msr" and "nzcv" in i.op_str)):
+                self.lazy = None  # flags set in a way the lazy form does not follow
             if f.start in self.trace_sp and ("sp" in i.op_str.split(",")[0] or "[sp" in i.op_str and i.writeback):
                 stmt += f" nx::trace_sp(c, {B} + {a:#x}ull);"
             body.append((a, f"{stmt} // {i.mnemonic} {i.op_str}"))
             last_term = i.mnemonic in ("b", "br", "ret", "udf", "brk") or stmt.endswith("return; }")
-        out = [f"void {self.fn(f.start)}(nx::CPU& NX_RESTRICT c) {{"]
+            if i.mnemonic in ("b", "br", "ret", "udf", "brk"):
+                ends.add(a)
+        if self.lazy_uses:
+            body = self.resolve_lazy(body)
+        lines = []  # (is a label, text, control can go on to the next line)
+        for a, stmt in body:
+            if a in self.labels:
+                lines.append((True, f"L_{a:X}:;", True))
+            lines.append((False, stmt, a not in ends))
+        if not last_term:
+            # Falls off the end: continue into whatever follows.
+            lines.append((False, "{ " + (f"{self.fn(f.end)}(c);" if f.end in self.entries else
+                                          f"nx::call(c, {B} + {f.end:#x}ull);") + " return; }", False))
         sj = self.setjmp_sites
+        decl = []
+        if self.opts.localizing and not sj:
+            from .locals import localize
+            lines.append((False, "return;", False))  # what reaches the closing brace leaves through a flush too
+            decl, lines = localize(self, f, lines)
+        for t in sorted(self.lazy_decl, key=str):
+            decl.append({"int": "uint64_t fa_ = 0, fb_ = 0;", "float": "float fxf_ = 0, fyf_ = 0;",
+                         "double": "double fxd_ = 0, fyd_ = 0;"}[t])
+        out = [f"void {self.fn(f.start)}(nx::CPU& NX_RESTRICT c) {{"]
+        out += ["    " + d for d in decl]
         if sj:
             # Functions that call setjmp run inside a try: a longjmp on one of their buffers resumes after the call.
             out.append(f"    nx::JmpState js_[{len(sj)}]; int jr_ = -1;")
             out.append("    for (;;) { try {")
             cases = " ".join(f"case {k}: goto L_{a:X};" for k, a in enumerate(sj))
             out.append(f"    switch (jr_) {{ {cases} default: break; }}")
-        for a, stmt in body:
-            if a in self.labels:
-                out.append(f"L_{a:X}:;")
-            out.append("    " + stmt)
-        if not last_term:
-            # Falls off the end: continue into whatever follows.
-            out.append("    " + (f"{self.fn(f.end)}(c);" if f.end in self.entries else
-                                 f"nx::call(c, {B} + {f.end:#x}ull);"))
+        for lab, stmt, *_ in lines:
+            out.append(stmt if lab else "    " + stmt)
         if sj:
             out.append("    return;")
             out.append("    } catch (const nx::LongJmp& e_) {")
@@ -282,6 +403,16 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             out.append("    } }")
         out.append("}")
         return "\n".join(out)
+
+    def resolve_lazy(self, body):
+        """Lazy conditions whose setter reaches them without a label in between take the direct form."""
+        labels = self.labels
+        pick = []
+        for setter, use, lz, plain in self.lazy_uses:
+            ok = not any(a in labels for a in range(setter + 4, use + 4, 4))
+            pick.append(f"({lz})" if ok else plain)
+        rx = re.compile("\x01(\\d+)\x01")
+        return [(a, rx.sub(lambda m: pick[int(m.group(1))], stmt)) for a, stmt in body]
 
     # ---- instruction dispatch -----------------------------------------------------------------------------
 
@@ -313,9 +444,12 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
         call = f"{self.fn(t)}(c);" if direct else f"nx::call(c, {B} + {t:#x}ull);"
         return f"c.x[30] = {B} + {i.address + 4:#x}ull; {call}"
 
+    def icall(self):
+        return "nx::call_inline" if self.opts.inline_dispatch else "nx::call"
+
     def i_blr(self, f, i, ops):
         r = self.regop(i, ops[0])
-        return f"{{ uint64_t t = {r.r()}; c.x[30] = {B} + {i.address + 4:#x}ull; nx::call(c, t); }}"
+        return f"{{ uint64_t t = {r.r()}; c.x[30] = {B} + {i.address + 4:#x}ull; {self.icall()}(c, t); }}"
 
     def i_br(self, f, i, ops, jt):
         r = self.regop(i, ops[0])
@@ -324,7 +458,7 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             for t in jt[i.address]:
                 self.labels.add(t)
             return f"switch ({r.r()}) {{ {cases} default: nx::call(c, {r.r()}); return; }}"
-        return f"{{ nx::call(c, {r.r()}); return; }}"
+        return f"{{ {self.icall()}(c, {r.r()}); return; }}"
 
     def i_ret(self, f, i, ops):
         if ops and self.regop(i, ops[0]).n != 30:

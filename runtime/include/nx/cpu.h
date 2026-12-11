@@ -62,6 +62,15 @@ uint64_t mrs(CPU& c, uint32_t sysreg);
 void msr(CPU& c, uint32_t sysreg, uint64_t value);
 void trace_sp(CPU& c, uint64_t pc);  // debug (NX_TRACE_SP at recompile time)
 
+// The function table of a loaded module, by text offset / 4 (null between functions). The runtime fills
+// dispatch_modules as it loads modules, the first one the module most indirect calls go to; empty entries make
+// call_inline fall back to nx::call.
+struct DispatchModule {
+    uint64_t base, text_size;
+    const Fn* table;
+};
+inline DispatchModule dispatch_modules[4] = {};
+
 // ---- setjmp / longjmp -----------------------------------------------------------------------------------------
 // A guest longjmp throws LongJmp; the recompiled function that called setjmp on that buffer catches it, restores
 // the callee-saved registers it saved at setjmp time and resumes right after the setjmp call.
@@ -100,6 +109,20 @@ struct JmpState {
 // compiler may keep guest registers in host registers across guest loads and stores instead of reloading them.
 #define NX_RESTRICT __restrict
 #endif
+
+// An indirect call (blr, br, vtable calls) as the generated code makes it with --inline-dispatch: the first
+// module's table looked up in place, the runtime's nx::call for everything else (other modules, host functions).
+NX_INLINE void call_inline(CPU& c, uint64_t target) {
+    const DispatchModule& m = dispatch_modules[0];
+    const uint64_t off = target - m.base;
+    if (off < m.text_size) [[likely]] {
+        if (const Fn fn = m.table[off >> 2]) [[likely]] {
+            fn(c);
+            return;
+        }
+    }
+    call(c, target);
+}
 
 // ---- memory -------------------------------------------------------------------------------------------------
 
@@ -191,9 +214,16 @@ NX_INLINE T amo_minmax(T* p, T v) {
 
 NX_INLINE void barrier() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
-// ---- flags --------------------------------------------------------------------------------------------------
+// ---- flags ----------------------------------------------------------------------------------------------------
+// The flag helpers take the CPU, or a function's own nx::Flags when the lifter keeps NZCV in a local (--flags-locals):
+// any type with the members nf, zf, cf, vf.
 
-NX_INLINE uint64_t adds64(CPU& c, uint64_t a, uint64_t b, uint64_t carry) {
+struct Flags {
+    uint8_t nf, zf, cf, vf;
+};
+
+template <typename F>
+NX_INLINE uint64_t adds64(F& c, uint64_t a, uint64_t b, uint64_t carry) {
     uint64_t r = a + b + carry;
     c.nf = r >> 63;
     c.zf = r == 0;
@@ -202,7 +232,8 @@ NX_INLINE uint64_t adds64(CPU& c, uint64_t a, uint64_t b, uint64_t carry) {
     return r;
 }
 
-NX_INLINE uint32_t adds32(CPU& c, uint32_t a, uint32_t b, uint32_t carry) {
+template <typename F>
+NX_INLINE uint32_t adds32(F& c, uint32_t a, uint32_t b, uint32_t carry) {
     uint64_t wide = uint64_t(a) + b + carry;
     uint32_t r = uint32_t(wide);
     c.nf = r >> 31;
@@ -212,51 +243,55 @@ NX_INLINE uint32_t adds32(CPU& c, uint32_t a, uint32_t b, uint32_t carry) {
     return r;
 }
 
-NX_INLINE uint64_t subs64(CPU& c, uint64_t a, uint64_t b) { return adds64(c, a, ~b, 1); }
-NX_INLINE uint32_t subs32(CPU& c, uint32_t a, uint32_t b) { return adds32(c, a, ~b, 1); }
+template <typename F>
+NX_INLINE uint64_t subs64(F& c, uint64_t a, uint64_t b) { return adds64(c, a, ~b, 1); }
+template <typename F>
+NX_INLINE uint32_t subs32(F& c, uint32_t a, uint32_t b) { return adds32(c, a, ~b, 1); }
 
-NX_INLINE void logic64(CPU& c, uint64_t r) {
+template <typename F>
+NX_INLINE void logic64(F& c, uint64_t r) {
     c.nf = r >> 63;
     c.zf = r == 0;
     c.cf = 0;
     c.vf = 0;
 }
 
-NX_INLINE void logic32(CPU& c, uint32_t r) {
+template <typename F>
+NX_INLINE void logic32(F& c, uint32_t r) {
     c.nf = r >> 31;
     c.zf = r == 0;
     c.cf = 0;
     c.vf = 0;
 }
 
-NX_INLINE void set_nzcv(CPU& c, uint32_t nzcv) {
+template <typename F>
+NX_INLINE void set_nzcv(F& c, uint32_t nzcv) {
     c.nf = (nzcv >> 3) & 1;
     c.zf = (nzcv >> 2) & 1;
     c.cf = (nzcv >> 1) & 1;
     c.vf = nzcv & 1;
 }
 
-NX_INLINE uint64_t get_nzcv(const CPU& c) {
+template <typename F>
+NX_INLINE uint64_t get_nzcv(const F& c) {
     return (uint64_t(c.nf) << 31) | (uint64_t(c.zf) << 30) | (uint64_t(c.cf) << 29) | (uint64_t(c.vf) << 28);
 }
 
-template <typename F>
-NX_INLINE void fcmp(CPU& c, F a, F b) {
-    if (std::isnan(a) || std::isnan(b))
-        set_nzcv(c, 0b0011);
-    else if (a == b)
-        set_nzcv(c, 0b0110);
-    else if (a < b)
-        set_nzcv(c, 0b1000);
-    else
-        set_nzcv(c, 0b0010);
+// FCMP without branches: less 1000, equal 0110, greater 0010, unordered 0011.
+template <typename T, typename F>
+NX_INLINE void fcmp(F& c, T a, T b) {
+    const bool lt = a < b, unordered = a != a || b != b;
+    c.nf = lt;
+    c.zf = a == b;
+    c.cf = !lt;
+    c.vf = unordered;
 }
 
 // ---- integer helpers ----------------------------------------------------------------------------------------
 
-inline uint16_t bswap(uint16_t v) { return __builtin_bswap16(v); }
-inline uint32_t bswap(uint32_t v) { return __builtin_bswap32(v); }
-inline uint64_t bswap(uint64_t v) { return __builtin_bswap64(v); }
+NX_INLINE uint16_t bswap(uint16_t v) { return __builtin_bswap16(v); }
+NX_INLINE uint32_t bswap(uint32_t v) { return __builtin_bswap32(v); }
+NX_INLINE uint64_t bswap(uint64_t v) { return __builtin_bswap64(v); }
 
 // CRC32 / CRC32C (reflected polynomials), `size` bytes of `data` into `acc`.
 template <int size>
@@ -268,32 +303,32 @@ inline uint32_t crc32(uint32_t acc, uint64_t data, uint32_t poly) {
     return acc;
 }
 
-inline uint64_t ror64(uint64_t v, unsigned s) { return std::rotr(v, int(s & 63)); }
-inline uint32_t ror32(uint32_t v, unsigned s) { return std::rotr(v, int(s & 31)); }
-inline uint64_t asr64(uint64_t v, unsigned s) { return uint64_t(int64_t(v) >> (s & 63)); }
-inline uint32_t asr32(uint32_t v, unsigned s) { return uint32_t(int32_t(v) >> (s & 31)); }
+NX_INLINE uint64_t ror64(uint64_t v, unsigned s) { return std::rotr(v, int(s & 63)); }
+NX_INLINE uint32_t ror32(uint32_t v, unsigned s) { return std::rotr(v, int(s & 31)); }
+NX_INLINE uint64_t asr64(uint64_t v, unsigned s) { return uint64_t(int64_t(v) >> (s & 63)); }
+NX_INLINE uint32_t asr32(uint32_t v, unsigned s) { return uint32_t(int32_t(v) >> (s & 31)); }
 
-inline uint64_t udiv64(uint64_t a, uint64_t b) { return b ? a / b : 0; }
-inline uint32_t udiv32(uint32_t a, uint32_t b) { return b ? a / b : 0; }
-inline int64_t sdiv64(int64_t a, int64_t b) {
+NX_INLINE uint64_t udiv64(uint64_t a, uint64_t b) { return b ? a / b : 0; }
+NX_INLINE uint32_t udiv32(uint32_t a, uint32_t b) { return b ? a / b : 0; }
+NX_INLINE int64_t sdiv64(int64_t a, int64_t b) {
     if (!b) return 0;
     if (a == std::numeric_limits<int64_t>::min() && b == -1) return a;
     return a / b;
 }
-inline int32_t sdiv32(int32_t a, int32_t b) {
+NX_INLINE int32_t sdiv32(int32_t a, int32_t b) {
     if (!b) return 0;
     if (a == std::numeric_limits<int32_t>::min() && b == -1) return a;
     return a / b;
 }
 
-inline uint64_t umulh(uint64_t a, uint64_t b) {
+NX_INLINE uint64_t umulh(uint64_t a, uint64_t b) {
 #if defined(_MSC_VER)
     return __umulh(a, b);
 #else
     return uint64_t((unsigned __int128)a * b >> 64);
 #endif
 }
-inline int64_t smulh(int64_t a, int64_t b) {
+NX_INLINE int64_t smulh(int64_t a, int64_t b) {
 #if defined(_MSC_VER)
     return __mulh(a, b);
 #else
@@ -301,16 +336,16 @@ inline int64_t smulh(int64_t a, int64_t b) {
 #endif
 }
 
-inline uint64_t rbit64(uint64_t v) {
+NX_INLINE uint64_t rbit64(uint64_t v) {
     v = ((v >> 1) & 0x5555555555555555ull) | ((v & 0x5555555555555555ull) << 1);
     v = ((v >> 2) & 0x3333333333333333ull) | ((v & 0x3333333333333333ull) << 2);
     v = ((v >> 4) & 0x0F0F0F0F0F0F0F0Full) | ((v & 0x0F0F0F0F0F0F0F0Full) << 4);
     return nx::bswap(v);
 }
-inline uint32_t rbit32(uint32_t v) { return uint32_t(rbit64(v) >> 32); }
-inline uint64_t rev16_64(uint64_t v) { return ((v >> 8) & 0x00FF00FF00FF00FFull) | ((v & 0x00FF00FF00FF00FFull) << 8); }
-inline uint32_t rev16_32(uint32_t v) { return ((v >> 8) & 0x00FF00FFu) | ((v & 0x00FF00FFu) << 8); }
-inline uint64_t rev32_64(uint64_t v) {
+NX_INLINE uint32_t rbit32(uint32_t v) { return uint32_t(rbit64(v) >> 32); }
+NX_INLINE uint64_t rev16_64(uint64_t v) { return ((v >> 8) & 0x00FF00FF00FF00FFull) | ((v & 0x00FF00FF00FF00FFull) << 8); }
+NX_INLINE uint32_t rev16_32(uint32_t v) { return ((v >> 8) & 0x00FF00FFu) | ((v & 0x00FF00FFu) << 8); }
+NX_INLINE uint64_t rev32_64(uint64_t v) {
     return uint64_t(nx::bswap(uint32_t(v))) | (uint64_t(nx::bswap(uint32_t(v >> 32))) << 32);
 }
 
@@ -359,7 +394,7 @@ inline uint16_t f32_to_f16(float f) {
 
 // Float -> integer with AArch64 saturation (NaN -> 0). Rounding already applied by the caller.
 template <typename I, typename F>
-inline I fcvt_sat(F v) {
+NX_INLINE I fcvt_sat(F v) {
     if (std::isnan(v)) return 0;
     if (v <= F(std::numeric_limits<I>::min())) return std::numeric_limits<I>::min();
     if (v >= F(std::numeric_limits<I>::max())) return std::numeric_limits<I>::max();
@@ -367,12 +402,12 @@ inline I fcvt_sat(F v) {
 }
 
 template <typename F>
-inline F round_away(F v) { return std::round(v); }
+NX_INLINE F round_away(F v) { return std::round(v); }
 template <typename F>
-inline F round_even(F v) { return std::nearbyint(v); }  // host default rounding: nearest-even
+NX_INLINE F round_even(F v) { return std::nearbyint(v); }  // host default rounding: nearest-even
 
 template <typename F>
-inline bool is_snan(F v) {
+NX_INLINE bool is_snan(F v) {
     if constexpr (sizeof(F) == 4)
         return std::isnan(v) && !(std::bit_cast<uint32_t>(v) & 0x00400000u);
     else
@@ -380,7 +415,7 @@ inline bool is_snan(F v) {
 }
 
 template <typename F>
-inline F quiet(F v) {
+NX_INLINE F quiet(F v) {
     if constexpr (sizeof(F) == 4)
         return std::bit_cast<F>(std::bit_cast<uint32_t>(v) | 0x00400000u);
     else
@@ -389,7 +424,7 @@ inline F quiet(F v) {
 
 // FMAXNM/FMINNM: a quiet NaN is a missing value, a signaling NaN propagates (quieted); +0 > -0.
 template <typename F>
-inline F fmaxnm(F a, F b) {
+NX_INLINE F fmaxnm(F a, F b) {
     if (is_snan(a)) return quiet(a);
     if (is_snan(b)) return quiet(b);
     if (std::isnan(a)) return std::isnan(b) ? a : b;
@@ -398,7 +433,7 @@ inline F fmaxnm(F a, F b) {
     return a > b ? a : b;
 }
 template <typename F>
-inline F fminnm(F a, F b) {
+NX_INLINE F fminnm(F a, F b) {
     if (is_snan(a)) return quiet(a);
     if (is_snan(b)) return quiet(b);
     if (std::isnan(a)) return std::isnan(b) ? a : b;
@@ -407,16 +442,49 @@ inline F fminnm(F a, F b) {
     return a < b ? a : b;
 }
 template <typename F>
-inline F fmax_(F a, F b) {
+NX_INLINE F fmax_(F a, F b) {
     if (std::isnan(a) || std::isnan(b)) return a + b;
     if (a == 0 && b == 0) return std::signbit(a) ? b : a;
     return a > b ? a : b;
 }
 template <typename F>
-inline F fmin_(F a, F b) {
+NX_INLINE F fmin_(F a, F b) {
     if (std::isnan(a) || std::isnan(b)) return a + b;
     if (a == 0 && b == 0) return std::signbit(a) ? a : b;
     return a < b ? a : b;
+}
+
+// Fused multiply-add as the generated code calls it (--fast-fp). Hosts with the instruction (arm64, x86 built with
+// FMA) use it. Elsewhere std::fma is a library call that is slow in software; the single-precision form is computed
+// in double instead (the product is exact there) and only the rare halfway or tiny sums take the round-to-odd
+// correction, the method of musl's fmaf (MIT, see THIRD-PARTY-NOTICES.md). NaN results take std::fma, so their
+// payloads are the same either way.
+NX_INLINE double fma(double x, double y, double z) { return std::fma(x, y, z); }
+
+NX_INLINE float fma(float x, float y, float z) {
+#if defined(__FMA__) || defined(__aarch64__) || defined(_M_ARM64)
+    return std::fma(x, y, z);
+#else
+    const double xy = double(x) * y;
+    const double r = xy + z;
+    uint64_t i = std::bit_cast<uint64_t>(r);
+    const int e = int(i >> 52 & 0x7FF);
+    const bool halfway = (i & 0x1FFFFFFF) == 0x10000000;  // |r| > 0x1p-126 halfway cases (may round incorrectly)
+    const bool tiny = e <= 0x3FF - 126 && e >= 0x3FF - 149;  // tiny inexact and tiny halfway cases
+    if (!halfway && !tiny) [[likely]] {
+        if (e == 0x7FF && (i & 0xFFFFFFFFFFFFFull)) return std::fma(x, y, z);
+        return float(r);
+    }
+    if (e == 0x7FF) return std::fma(x, y, z);
+    // r + t == x * y + z exactly in nearest rounding; move r toward r + t when r is even (round to odd).
+    const uint64_t s = i >> 63;
+    const double t = s == uint64_t(xy < z) ? xy - r + z : z - r + xy;
+    if (t != 0) {
+        i -= s ^ uint64_t(t < 0);
+        i |= 1;
+    }
+    return float(std::bit_cast<double>(i));
+#endif
 }
 
 // FRSQRTS/FRECPS: (0 * inf) gives the exact step result instead of NaN.
@@ -439,14 +507,14 @@ inline F frecps(F a, F b) {
 
 // ---- vector helpers -----------------------------------------------------------------------------------------
 
-inline V128 vzero() {
+NX_INLINE V128 vzero() {
     V128 r;
     r.u64[0] = r.u64[1] = 0;
     return r;
 }
 
 template <typename T>
-inline T sat(int64_t v) {
+NX_INLINE T sat(int64_t v) {
     if (v < int64_t(std::numeric_limits<T>::min())) return std::numeric_limits<T>::min();
     if (v > int64_t(std::numeric_limits<T>::max())) return std::numeric_limits<T>::max();
     return T(v);

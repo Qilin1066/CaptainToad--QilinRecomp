@@ -254,7 +254,7 @@ class NeonWideOps:
         v = f"S.f{bits}[k]"
         if len(ops) > 2:
             v = f"({v}) * {float(2 ** ops[2].imm)!r}"
-        v = {"z": f"std::trunc({v})", "m": f"std::floor({v})", "p": f"std::ceil({v})",
+        v = {"z": v if self.opts.fast_fp else f"std::trunc({v})", "m": f"std::floor({v})", "p": f"std::ceil({v})",
              "a": f"nx::round_away({v})", "n": f"nx::round_even({v})"}[rnd]
         t = f"{'int' if signed else 'uint'}{bits}_t"
         return (f"{{ nx::V128 S = c.v[{a.n}]; nx::V128 r = nx::vzero(); for (int k = 0; k < {n}; k++) "

@@ -23,6 +23,8 @@ Libraries the build fetches (pinned, never committed) carry their own licences i
 | Ryujinx.Audio voice state (VoiceInfo, DataSourceHelper) and biquad filter form, the origin of the voice lifetime in the rows above | https://github.com/Ryujinx/Ryujinx, via MacNativeGames @ `b75be8cfa704df3701e86130c8ced268e79d6b11` | Copyright (c) Ryujinx Team and Contributors | MIT | `runtime/audio/src/renderer.cpp`, `runtime/audio/include/nx/audio/dsp.h` |
 | The audio frame thread run as a guest thread of the runtime's own (nn::os::CreateThread on an HLE entry point) that signals the renderer's event each 5 ms frame, the output device's name and channel-count answers | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` (`runtime/src/hle_audio.cpp`) | Copyright (c) 2026 vfjoo888 | MIT | `runtime/audio/hle/hle_audio.cpp`, `runtime/audio/src/client.cpp` |
 | NVN replay semantics, adapted (rewritten here on the host's Vulkan device): clears scissored and kept inside the pass on the current targets, copies between textures as an image copy when formats and sizes match and a blit otherwise, rectangles clipped to the level, copies within one image in GENERAL layout with overlapping ones dropped; the 32-bit float stand-ins for D24 depth formats | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` (`runtime/src/nvn/nvn_clears.cpp`, `nvn_copy.cpp`, `nvn_format.cpp`) | Copyright (c) 2026 vfjoo888 | MIT | `runtime/render/src/renderer.cpp`, `runtime/render/src/texture_data.cpp` |
+| Guest registers in C++ locals, adapted (written here for this lifter's C++ output, and extended to the general registers and NZCV): the per-function rewrite with loads at entry, stores of the changed registers before calls and returns and reloads after calls, an option that trusts the calling convention's callee-saved registers, and the per-function differential test of the plain and the rewritten form | https://github.com/valentderah/totk-pc-recomp @ `eb8c7ea88897e387947a6925fd386d78e461b6a6` and `44bc5887f08780209497e51343a5107ad8cb8a32` (`recomp/vlocals.py`, `recomp/gen.py`, `tests/diff/func.py`), `520e80eb18b4817752fe83ae5ccab748a322eaf1` (`runtime/simd.h`) | Copyright (c) 2026 Valiantsin Dzerakh | MIT | `recomp/locals.py`, `recomp/abi.py`, `tools/bench/`, `tools/tests/lifter_opt_test.py` |
+| Single-precision fused multiply-add from one double product and sum, with the correction of halfway and inexact-underflow cases (adapted: the correction falls back to `std::fma`) | musl `src/math/fmaf.c`, https://git.musl-libc.org/cgit/musl, as mirrored at https://github.com/kraj/musl @ `48a619cad667c26e868dbaa5e556c4f0280b86a2` | Copyright © 2005-2020 Rich Felker, et al. | MIT | `runtime/include/nx/cpu.h` (`nx::fma`) |
 
 Changes made here: the other games' code patches, their helpers and the comments about them are removed; the runtime files take the platform layer, process information and module loading written here, and portable atomics; and the content check lists this game's file types and this project's generated-code marker.
 
@@ -106,6 +108,57 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+### totk-pc-recomp (MIT)
+
+```
+MIT License
+
+Copyright (c) 2026 Valiantsin Dzerakh
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### musl (MIT)
+
+```
+Copyright © 2005-2020 Rich Felker, et al.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
 ### MacNativeGames (MIT)

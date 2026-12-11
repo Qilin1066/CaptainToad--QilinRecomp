@@ -1,0 +1,11 @@
+# libc functions of the sdk module that the game calls every frame, timed by bench_main.cpp: symbol, recipe.
+memcpy memmove
+memmove memmove
+memset memset
+strlen str
+strcmp str
+sinf f32
+cosf f32
+atan2f f32
+acosf f32
+powf f32
