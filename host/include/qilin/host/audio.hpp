@@ -15,8 +15,13 @@
 //   much once both run again, and at 0.5% that takes minutes to play off: heard
 //   as sound that lags the picture. Past the cap, the oldest sound is dropped
 //   down to the target: the time is already lost, and the lag isn't kept.
-// - Run dry, it plays nothing until the target's worth has gathered again,
-//   one gap rather than many small ones.
+// - Run dry, it plays nothing until half the target's worth has gathered
+//   again (at the start, the whole target), one gap rather than many small
+//   ones, and no longer than it needs.
+// - Each time it runs dry the target grows by 20 ms, to 200 ms at most
+//   (AudioBufferAhead): a machine busy with other programs gets the cushion it
+//   needs; 30 s without running dry takes 10 ms off again, down to the
+//   latency asked for.
 #pragma once
 
 #include <algorithm>
@@ -65,30 +70,63 @@ public:
         return dropped;
     }
 
-    // Take up to `frames` for the device: none until the target's worth is there (at the start, and
-    // after running dry). Returns how many were written to `out`; `ran_dry` is set when the device
-    // wanted more than there was while playing.
+    // Take up to `frames` for the device: none until the target's worth is there at the start, or
+    // half of it after running dry (the sound was already late: a gap no longer than it needs).
+    // Returns how many were written to `out`; `ran_dry` is set when the device wanted more than
+    // there was while playing.
     size_t pull(int16_t* out, size_t frames, bool& ran_dry) {
         ran_dry = false;
         if (!frames) return 0;
         if (!playing_) {
-            if (size() < target_) return 0;
+            if (size() < (resumed_ ? std::max(size_t{1}, target_ / 2) : target_)) return 0;
             playing_ = true;
         }
         const size_t n = std::min(frames, size());
         if (n) std::memcpy(out, data_.data() + head_, n * 2 * sizeof(int16_t));
         head_ += n * 2;
-        if (n < frames) playing_ = false, ran_dry = true;
+        if (n < frames) playing_ = false, resumed_ = true, ran_dry = true;
         return n;
     }
 
-    void clear() { data_.clear(), head_ = 0, playing_ = false; }
+    void clear() { data_.clear(), head_ = 0, playing_ = false, resumed_ = false; }
 
 private:
     std::vector<int16_t> data_;
     size_t head_ = 0;  // index of the oldest sample
     size_t target_, cap_;
     bool playing_ = false;
+    bool resumed_ = false;  // has run dry: the next start needs half the target
+};
+
+// The sound queued ahead of the device, beyond the latency asked for: grown when the queue runs dry
+// (a busy machine: other programs, a slow disk), given back slowly while it doesn't. Pure, for the
+// tests: AudioOut feeds it the dry runs and the time.
+class AudioBufferAhead {
+public:
+    static constexpr double kGrowMs = 20, kShrinkMs = 10, kMostMs = 200;
+    static constexpr std::chrono::seconds kCalm{30};
+    // The extra on top of `base_ms` (the latency asked for), never past kMostMs in all.
+    double extra_ms() const { return extra_ms_; }
+    // A dry run seen at `now`: true if the extra grew.
+    bool ran_dry(double base_ms, std::chrono::steady_clock::time_point now) {
+        changed_at_ = now;
+        const double grown = std::min(extra_ms_ + kGrowMs, std::max(0.0, kMostMs - base_ms));
+        if (grown <= extra_ms_) return false;
+        extra_ms_ = grown;
+        return true;
+    }
+    // Time going by without a dry run: true if the extra shrank (each kCalm, kShrinkMs).
+    bool calm(std::chrono::steady_clock::time_point now) {
+        if (extra_ms_ <= 0) return false;
+        if (changed_at_ == std::chrono::steady_clock::time_point{}) changed_at_ = now;
+        if (now - changed_at_ < kCalm) return false;
+        changed_at_ = now;
+        extra_ms_ = std::max(0.0, extra_ms_ - kShrinkMs);
+        return true;
+    }
+private:
+    double extra_ms_ = 0;
+    std::chrono::steady_clock::time_point changed_at_{};
 };
 
 // (From Mario Kart: Double Dash!! and Billy Hatcher.) A gap or a queue trim changes the sample stream discontinuously. Bridge
@@ -182,6 +220,8 @@ public:
     void set_device_period_for_test(double period_ms);
 
     double target_ms() const { const std::lock_guard lock(device_mutex_); return target_ms_; }
+    // Of target_ms(), what running dry has added (AudioBufferAhead).
+    double buffer_ahead_ms() const { const std::lock_guard lock(device_mutex_); return ahead_.extra_ms(); }
     // The device's own buffer, played after the queue: a period, the sound it takes at a time (0: not known).
     double device_period_ms() const { const std::lock_guard lock(device_mutex_); return device_period_ms_; }
     // Asked for below what the device can be kept fed with: raised to target_ms() (for the log).
@@ -205,6 +245,7 @@ private:
     void unavailable(const char* reason);
     void mark_failed(const char* reason);
     void set_device_period(double period_ms);
+    void apply_limits();  // target and cap from the latency, the buffer-ahead and the period
     mutable std::mutex device_mutex_;  // pointer/lifecycle, then SDL stream lock
     std::string device_;                // asked for by name (empty: the default)
     unsigned latency_ms_ = kDefaultLatencyMs;  // asked for (kLeastLatencyMs to kMostLatencyMs)
@@ -233,6 +274,9 @@ private:
     std::vector<int16_t> feeding_;  // the device thread's own
     std::atomic<uint64_t> sum_us_{0}, dropped_us_{0};
     std::atomic<uint32_t> max_us_{0}, pushes_{0}, empty_{0}, dropped_{0}, ratio_ppm_{1000000}, callbacks_{0};
+    std::atomic<uint64_t> dry_runs_{0};  // all time (empty_ is since the last stats)
+    uint64_t dry_seen_ = 0;              // push's
+    AudioBufferAhead ahead_;             // device_mutex_
 };
 
 // The queue's target and cap for the latency asked for and the device's period

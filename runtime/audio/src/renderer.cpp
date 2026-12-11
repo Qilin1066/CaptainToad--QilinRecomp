@@ -2,6 +2,7 @@
 // flushes, end of stream) follows Ryujinx.Audio's VoiceInfo and DataSourceHelper (MIT, see THIRD-PARTY-NOTICES.md);
 // the update parsing, mixing, resampling and aux rings are this project's.
 #include "nx/audio/renderer.h"
+#include "nx/audio/thread_priority.h"
 
 #include <algorithm>
 #include <atomic>
@@ -11,6 +12,18 @@
 namespace nx::audio {
 
 namespace {
+
+// A stable sort in place: std::stable_sort asks for a buffer each call, and these run on the pump's thread every frame
+// over a few entries.
+template <class Less>
+void insertion_sort(std::vector<int>& v, Less less) {
+    for (size_t i = 1; i < v.size(); i++) {
+        const int x = v[i];
+        size_t j = i;
+        for (; j > 0 && less(x, v[j - 1]); j--) v[j] = v[j - 1];
+        v[j] = x;
+    }
+}
 
 constexpr uint32_t kMaxSampleCount = 4800;
 constexpr uint64_t kMaxStep = uint64_t{8} << 32;  // source samples per output sample (pitch and rate together)
@@ -64,7 +77,9 @@ Renderer::Renderer(const RendererParams& p) : params_(p) {
     channels_.resize(channel_resource_count(p));
     previous_channel_mix_.resize(channels_.size());
     mixes_.resize(size_t(std::max(p.submix_count, 0)) + 1);
+    mix_order_.reserve(mixes_.size());
     effects_.resize(size_t(std::max(p.effect_count, 0)));
+    effect_order_.reserve(effects_.size());
     sinks_.resize(size_t(std::max(p.sink_count, 0)));
     pools_.resize(memory_pool_count(p));
     mix_buffers_.resize(size_t(std::max(p.mix_buffer_count, 0)) * sample_count());
@@ -183,6 +198,8 @@ uint32_t Renderer::request_update(std::span<const uint8_t> in, std::span<uint8_t
     if (need != h.total) return kResultInvalidArgument;
     if (out.size() < update_out_size(p)) return kResultInvalidArgument;
 
+    // The pump renders under the same lock: while the game's thread holds it, it runs at the pump's priority.
+    const AudioPriorityScope boost;
     std::lock_guard lk(mutex_);
     const uint8_t* at = in.data() + sizeof h;
     behavior_flags_ = read<wire::BehaviorIn>(at).flags;
@@ -530,10 +547,11 @@ void Renderer::apply_aux(Mix& m, const wire::EffectIn& e) {
 }
 
 void Renderer::apply_effects(int mix) {
-    std::vector<int> order;
+    std::vector<int>& order = effect_order_;  // kept: no allocation on the pump's thread
+    order.clear();
     for (size_t i = 0; i < effects_.size(); i++)
         if (effects_[i].type != wire::EffectType::Invalid && effects_[i].mix_id == mix) order.push_back(int(i));
-    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return effects_[a].order < effects_[b].order; });
+    insertion_sort(order, [&](int a, int b) { return effects_[a].order < effects_[b].order; });
     for (int i : order)
         if (effects_[i].type == wire::EffectType::Aux) apply_aux(mixes_[mix], effects_[i]);
 }
@@ -592,7 +610,7 @@ void Renderer::render_locked(std::span<int16_t> out, int channels) {
     mix_order_.clear();
     for (int i = 1; i < static_cast<int>(mixes_.size()); i++)
         if (mixes_[i].in.in_use) mix_order_.push_back(i);
-    std::stable_sort(mix_order_.begin(), mix_order_.end(), [&](int a, int b) { return depth(a) > depth(b); });
+    insertion_sort(mix_order_, [&](int a, int b) { return depth(a) > depth(b); });
     for (int id : mix_order_) {
         Mix& m = mixes_[id];
         apply_effects(id);

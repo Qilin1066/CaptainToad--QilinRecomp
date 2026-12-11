@@ -14,8 +14,13 @@ void set_output(FramePump::Output output);
 // (FramePump::set_pace), so the sound follows the frames whatever the host's speed.
 void set_pace(FramePump::Pace pace);
 
+// The output's fill (its queue's target): after the pump fell too far behind to make the frames up, this much is
+// rendered at once, so the sound starts again at once (FramePump::set_lead).
+void set_lead(std::chrono::milliseconds lead);
+
 // TOAD_AUDIO_CAPTURE=<file.wav>: the final mix is also written to that file, PCM16 at the renderer's rate, every
 // frame the pump renders (also headless). The log gets an "audio:" line a second: frames, the mixer's time, voices,
-// peak, aux underruns, and under a pace how the frames were paced.
+// peak, aux underruns, under a pace how the frames were paced, and how late the pump's thread was held at most.
+// The pump's thread runs at the host's priority for sound (thread_priority.h).
 
 }  // namespace nx::audio::hle

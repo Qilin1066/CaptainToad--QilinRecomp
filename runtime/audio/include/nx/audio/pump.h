@@ -41,6 +41,11 @@ public:
     static constexpr std::chrono::milliseconds kPaceStall{20};
     // How long a paced frame waits for the client's update of the one before it.
     static constexpr std::chrono::milliseconds kUpdateWait{20};
+    // By the host's clock: further behind than this, the missed frames are not made up (start counting again).
+    static constexpr std::chrono::milliseconds kResync{100};
+    // ... and then this much is rendered at once, so the output, run dry by then, plays again at once (set_lead: the
+    // output's own fill).
+    static constexpr std::chrono::milliseconds kDefaultLead{40};
 
     // Since the last take: frames, the time rendering them took (all renderers, on the pump's thread), voices
     // played, aux returns missing, the loudest sample, and under a pace the frames that waited for the guest's time,
@@ -49,6 +54,10 @@ public:
         uint64_t frames = 0, voices = 0, aux_underruns = 0, buffers = 0, starved = 0;
         uint64_t paced = 0, stalled = 0, late_updates = 0;
         double render_us = 0, render_us_max = 0;
+        // By the host's clock: the latest a frame began against its time (the thread held up), and the times it was
+        // so late that the frames missed were given up.
+        double late_us_max = 0;
+        uint64_t resyncs = 0;
         float peak = 0;
     };
 
@@ -70,6 +79,8 @@ public:
 
     // `stall`: how long the guest's time may stand still before the host's clock takes over (tests lengthen it).
     void set_pace(Pace pace, std::chrono::milliseconds stall = kPaceStall);
+    // How much is rendered at once after falling too far behind (kResync), at most kResync.
+    void set_lead(std::chrono::milliseconds lead);
     Stats take_stats();
 
     // RendererListener
@@ -99,6 +110,8 @@ private:
     bool running_ = false;
     bool attached_ = false;
     std::chrono::steady_clock::time_point next_{};
+    std::chrono::milliseconds lead_ = kDefaultLead;
+    std::vector<Renderer*> done_;
     // Paced: samples rendered against the guest's time, and those rendered while it stood still (not counted).
     Pace pace_;
     std::chrono::milliseconds pace_stall_ = kPaceStall;

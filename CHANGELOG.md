@@ -43,6 +43,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
   - staging buffers reused;
   - read-backs from cached memory.
 - **Sound:** streamed music plays across its block boundaries without gaps.
+- **Sound under load:** the audio frame pump runs at the host's priority for sound (Windows time critical, Linux SCHED_FIFO or nice where allowed, macOS user-interactive), and the game's thread holding the renderer's lock runs at that priority while it holds it. The pump no longer logs or allocates on its own thread. After a hold-up too long to make up it refills the output at once rather than leaving a second gap, and the `audio:` lines say how late the pump was held at most. The output queue adapts its buffer-ahead: 20 ms more each time it runs dry (200 ms at most), 10 ms back after each calm 30 s, never under the latency setting; after running dry it plays again once half its target has gathered.
+- **Auto exposure at every frame rate:** `agl::pfx::AutoExposure` adapts once per 60 Hz step at 30, 120 and the other caps, as at 60 (it had adapted once per frame drawn, so 30 fps under-exposed and 120 over-exposed against 60).
 - **Input:** two-player seating, the keyboard split between players, stick and recentre motion, and the mouse's right button.
 - **Saves:** written so that a crash during a save leaves the previous one intact.
 - **Player kit:** lifts `main` with its dispatched list. Messages for a fresh install now say what to do. The README goes from source to playing.

@@ -13,9 +13,10 @@ coefficients and contexts, aux and circular-sink buffers) are host addresses and
 | `include/nx/audio/renderer.h`, `src/renderer.cpp` | `Renderer`: the server side. `request_update(in, out, performance)` parses the client's block and writes the answer; `render(out, channels)` makes one frame of the first device sink, interleaved, 1, 2 or 6 channels. |
 | `include/nx/audio/client.h`, `src/client.cpp` | `nx::audio::api`: the 80 `nn::audio` functions `main` imports, one host function each, same names and argument order. The client keeps host records behind the game's opaque objects and talks to the renderer only through update blocks. |
 | `include/nx/audio/pump.h`, `src/pump.cpp` | `FramePump`: renders every started renderer once per frame period (5 ms at 48 kHz), sums the device sinks, hands the PCM to an output callback and reports each frame (for the renderer's SystemEvent). On its own thread (`start()`) or driven by the caller (`tick()`). |
+| `include/nx/audio/thread_priority.h`, `src/thread_priority.cpp` | The host's priority for sound: `raise_audio_thread()` for the pump's thread (Windows time critical, Linux SCHED_FIFO or nice -10 where allowed, macOS user-interactive), and `AudioPriorityScope`, which runs a thread at it while it holds a lock the pump needs (the renderer's in `request_update`, the pump's own), so the pump never waits behind a thread the host has put aside. |
 | `include/nx/audio/wav.h`, `src/wav.cpp` | `WavWriter`: PCM16 WAV, header kept current, for `TOAD_AUDIO_CAPTURE`. |
 | `hle/hle_audio.cpp`, `include/nx/audio/hle.h` | Object library `toad_audio_hle`: the 80 `NX_HLE` registrations (thunks from `nx::CPU` registers to `api`), the renderer and device events made with the guest's own `nn::os::CreateSystemEvent`, and the pump run on a guest thread of ours (`nn::os::CreateThread` on the HLE function `__toad_audio_pump`), which signals each renderer's event with `nn::os::SignalSystemEvent`. |
-| `tests/audio_test.cpp` | `toad_audio_test <name>`: 19 ctest cases, below. |
+| `tests/audio_test.cpp` | `toad_audio_test <name>`: 20 ctest cases, below. |
 
 ## What the game uses
 
@@ -42,7 +43,8 @@ coefficients and contexts, aux and circular-sink buffers) are host addresses and
    });
    ```
    `AudioOut` keeps its own queue and steers the playback speed by at most 0.5% against the pump's clock; the pump
-   renders on the host clock (5 ms frames) and resynchronises when it falls more than 100 ms behind.
+   renders on the host clock (5 ms frames), makes up a hold-up of up to 100 ms, and past that gives the missed frames
+   up and renders the output's fill at once (`hle::set_lead`, the queue's target), so the output plays again at once.
 3. The pump runs on a guest thread created on the game's first `OpenAudioRenderer` (priority 16, 64 KiB stack from
    `nx::kernel_alloc`); it needs `nn::os::CreateThread`/`StartThread` to work for an entry point that is an HLE
    thunk address. Its events are local `SystemEvent`s (`interProcess = false`), so no kernel event is involved.
@@ -66,7 +68,7 @@ given back in order, end of stream, loops, pause, stop, four slots), `mix_levels
 device volume, sums, clipping, pitch), `submix` (a two-level chain, mix-buffer accounting), `downmix` (5.1 through,
 default and game coefficients, mono), `biquad`, `aux_rings` (send data, return next frame, underrun silence, bounded
 ring, bypass, removal), `circular_sink`, `memory_pools`, `performance`, `pump` (pacing, stopped and closed renderers,
-its thread, manual execution), `starved` (a queue run dry mid-stream is counted, an end of stream is not), `stream_blocks` (buffers each marked end of stream play on without a gap), `wav` (the capture file's header and samples), `paced_pump` (frames up to the
+its thread, manual execution), `pump_resync` (a short hold-up made up, a long one refilled by the lead), `starved` (a queue run dry mid-stream is counted, an end of stream is not), `stream_blocks` (buffers each marked end of stream play on without a gap), `wav` (the capture file's header and samples), `paced_pump` (frames up to the
 guest's time, the wait for the client's update, the host's clock while the guest stands still, the stats).
 
 ## Capture, pacing and the log
@@ -78,7 +80,8 @@ guest's time, the wait for the client's update, the host's clock while the guest
   sound thread always has the DSP's 5 ms). While the guest's time stands still for 20 ms the host's clock takes over.
 - Each second of frames the log gets `audio: ... render avg/max (the pump's time for all renderers), voices/frame,
   peak dBFS, aux underruns, buffers, starved voices (a voice's queue ran dry mid-stream: a gap); paced/stalled/late
-  updates`, and every 10 s a running total; the core adds an
+  updates; late by (how far behind its time the pump's thread began a frame at most) and resyncs` (written by a
+  thread of its own: the pump's thread never waits for the log), and every 10 s a running total; the core adds an
   `audio out:` line every 10 s of sound (queue length, the device's period, speed, gaps, drops).
 - `TOAD_AUDIO_TRACE=1`: the voices' slots, play states, pitch changes and every wave buffer appended and given back
   (address, size, sample range, loop, end of stream, ADPCM context), with the pump's frame count, up to 4000 lines.

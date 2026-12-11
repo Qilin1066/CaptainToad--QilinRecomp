@@ -182,4 +182,12 @@ inline void mouse_to_stick(float dx, float dy, float counts_for_full, float& sx,
     sy = std::clamp(sy - dy / counts_for_full, -1.0f, 1.0f);  // mouse down = stick down
 }
 
+// A blend towards a target by `rate` each step, made `steps` times with the same target in one: the rate that
+// does it at once (agl::pfx::AutoExposure's BlendRateUp/Down on a frame of several steps). Rates outside 0..1 are
+// the game's own and are left.
+inline float blend_for_steps(float rate, int steps) {
+    if (steps <= 1 || !(rate > 0.0f) || !(rate < 1.0f)) return rate;
+    return 1.0f - std::pow(1.0f - rate, float(steps));
+}
+
 }  // namespace nx::game

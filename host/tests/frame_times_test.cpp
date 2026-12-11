@@ -89,7 +89,7 @@ int main() {
         dries = 0;
         for (int i = 0; i < 20; ++i) got += q.pull(out.data(), 5, dry), dries += dry;
         check(dries == 1 && !q.playing() && q.size() == 0, "the sound queue runs dry once");
-        check(q.push(in.data(), 20) == 0 && q.pull(out.data(), 5, dry) == 0 && !dry, "after a gap, the cushion first");
+        check(q.push(in.data(), 19) == 0 && q.pull(out.data(), 5, dry) == 0 && !dry && q.push(in.data(), 1) == 0 && q.pull(out.data(), 5, dry) == 5 && !dry, "after a gap, half the cushion first");
         dropped = 0;
         for (int i = 0; i < 20; ++i) dropped += q.push(in.data(), 5);
         check(q.size() <= 80 && dropped > 0 && q.pull(out.data(), 5, dry) == 5, "a catching-up burst is cut to the target");
