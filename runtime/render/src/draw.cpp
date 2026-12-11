@@ -2,7 +2,8 @@
 //
 // Buffers the draws read (uniform, storage, vertex, index) are guest memory: each is copied, as the replay reaches the
 // draw, into the frame's upload memory, once per frame for the same range (an inline uniform update writes guest
-// memory and starts the copies afresh). Storage buffers the shaders write are written into the copy only.
+// memory and starts the copies afresh). What the shaders write (storage buffers, image buffers) goes back into guest
+// memory once the frame's GPU work is done, before finish() returns for it.
 //
 // Bindings follow the translated programs' layout (runtime/gpu/README.md): per stage, c[0] is the driver's bank
 // (storage buffer addresses, built here), c[1] the program's constant data, c[2] the bound texture handles (word
@@ -25,7 +26,8 @@ namespace {
 constexpr VkDeviceSize kChunk = VkDeviceSize{8} << 20;
 constexpr VkBufferUsageFlags kUploadUsage =
     VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-    VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+    VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
 constexpr uint32_t kDummyBinding = 16;  // vertex binding of the zero buffer: inputs no attribute feeds
 
 VkCompareOp compare(uint32_t f) { return f >= 1 && f <= 8 ? VkCompareOp(f - 1) : VK_COMPARE_OP_ALWAYS; }
@@ -240,13 +242,21 @@ Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size) {
                                           it->second.size >= size)
         return it->second;
     const VkDeviceSize align = std::max<VkDeviceSize>({gpu_.properties.limits.minUniformBufferOffsetAlignment,
-                                                       gpu_.properties.limits.minStorageBufferOffsetAlignment, 16});
+                                                       gpu_.properties.limits.minStorageBufferOffsetAlignment,
+                                                       gpu_.properties.limits.minTexelBufferOffsetAlignment, 16});
     Slice s = upload_memory(size, align);
     std::memcpy(s.data, memory, size);
     s.size = size;
     s.source = memory;
     cur_->copied[key] = s;
     return s;
+}
+
+void Replayer::write_back(const Slice& copy) {
+    if (!copy.source || !copy.data) return;
+    for (const Frame::WriteBack& w : cur_->write_backs)
+        if (w.data == copy.data) return;
+    cur_->write_backs.push_back({const_cast<uint8_t*>(copy.source), copy.data, copy.size});  // (guest memory)
 }
 
 Slice Replayer::zeros() const { return {dummy_buffer_.buffer, 0, 0x10000, nullptr, nullptr}; }
@@ -309,7 +319,7 @@ void Replayer::resolve_textures(const Program& p, std::vector<TexUse>& uses) {
                 for (uint32_t e = 0; e < std::max(tb.array_length, 1u); ++e) {
                     TexUse u;
                     u.set = tb.set, u.binding = tb.binding, u.element = e;
-                    u.sampler_type = tb.sampler_type, u.storage = storage;
+                    u.sampler_type = tb.sampler_type, u.storage = storage, u.flags = tb.flags;
                     u.buffer = (tb.sampler_type & nx::gpu::kSamplerDimMask) == nx::gpu::kSamplerBuffer;
                     const uint64_t h = handle(info.stage, tb.handle_bank, tb.handle_word, e, storage);
                     const uint32_t ti = uint32_t(h & 0xFFFFF), si = uint32_t(h >> 20 & 0xFFF);
@@ -395,7 +405,7 @@ Slice Replayer::uniform_slice(const Program& p, const ShaderStage& st, uint32_t 
 }
 
 Slice Replayer::storage_slice(const Program& p, const nx::gpu::ShaderInfo& info, const nx::gpu::StorageBuffer& sb) {
-    static int written = 0, unresolved = 0;
+    static int unresolved = 0;
     const size_t s = std::min<size_t>(size_t(info.stage), 5);
     const uint8_t* memory = nullptr;
     uint64_t size = 0;
@@ -417,8 +427,9 @@ Slice Replayer::storage_slice(const Program& p, const nx::gpu::ShaderInfo& info,
         }
     }
     if (!memory || !size) return zeros();
-    if (sb.flags & 1) note(written, 3, "a shader writes a storage buffer: the guest's memory doesn't see it");
-    return copy_guest(memory, size);
+    const Slice copy = copy_guest(memory, size);
+    if (sb.flags & 1) write_back(copy);
+    return copy;
 }
 
 void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::vector<TexUse>& uses,
@@ -460,9 +471,7 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
         w.dstArrayElement = u.element;
         w.descriptorCount = 1;
         if (u.buffer) {
-            static int buffer_textures = 0;
-            note(buffer_textures, 3, "a buffer texture: zeros bound");
-            texels.push_back(u.storage ? dummy_storage_texel_ : dummy_texel_);
+            texels.push_back(texel_view(u));
             w.descriptorType = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
             w.pTexelBufferView = &texels.back();
         } else {
@@ -481,6 +490,44 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
         if (sets[s]) vkCmdBindDescriptorSets(cur_->cmd, point, p.layout, s, 1, &sets[s], 0, nullptr);
 }
 
+// A buffer texture (Dim::Buffer: its texels at `memory`, `width` of them) as a view of its copy in the format the
+// pool entry gives (else its own). An image buffer is written back.
+VkBufferView Replayer::texel_view(const TexUse& u) {
+    static int odd = 0;
+    const VkBufferView stand_in = u.storage ? dummy_storage_texel_ : dummy_texel_;
+    auto it = u.id ? textures().find(u.id) : textures().end();
+    if (it == textures().end()) return stand_in;
+    const TextureDesc& d = it->second.desc;
+    if (d.dim != Dim::Buffer || !d.memory) {
+        note(odd, 5, "a buffer texture binding with a texture that isn't a buffer one: zeros bound");
+        return stand_in;
+    }
+    const HostFormat f = host_format(u.view.nvn_format ? u.view.nvn_format : d.nvn_format);
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(gpu_.physical, f.vk, &fp);
+    const VkFormatFeatureFlags need =
+        u.storage ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+    if (!f.vk || !f.bytes || f.block_width != 1 || !(fp.bufferFeatures & need)) {
+        note(odd, 5, "buffer texture format 0x%x: the device can't read it as one", d.nvn_format);
+        return stand_in;
+    }
+    uint64_t size = std::min<uint64_t>(uint64_t(d.width) * f.bytes, d.storage_size ? d.storage_size : UINT64_MAX);
+    size = std::min<uint64_t>(size, uint64_t(gpu_.properties.limits.maxTexelBufferElements) * f.bytes);
+    size -= size % f.bytes;
+    if (!size) return stand_in;
+    const Slice s = copy_guest(d.memory, size);
+    if (u.storage) write_back(s);
+    auto ci = vk<VkBufferViewCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO);
+    ci.buffer = s.buffer;
+    ci.format = f.vk;
+    ci.offset = s.offset;
+    ci.range = size;
+    VkBufferView v = VK_NULL_HANDLE;
+    check(vkCreateBufferView(gpu_.device, &ci, nullptr, &v), "vkCreateBufferView");
+    cur_->buffer_views.push_back(v);
+    return v;
+}
+
 // The translator's support buffer for a viewport of w x h.
 Slice Replayer::support_buffer(float w, float h) {
     static const auto defaults = nx::gpu::support_buffer_defaults();
@@ -497,7 +544,7 @@ Slice Replayer::support_buffer(float w, float h) {
 
 void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance,
                     const uint8_t* indices, uint32_t index_type, int32_t base_vertex) {
-    static int skipped = 0, attribs_missing = 0, divisors = 0, modes = 0;
+    static int skipped = 0, attribs_missing = 0, modes = 0;
     if (!count || !instances) return;
     Program* p = program(draw_.program);
     if (!p || !p->valid || p->compute) return;
@@ -565,10 +612,8 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
             if (f && (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) {
                 key.attribs[l] = {uint32_t(f), a.stream, a.offset};
                 streams |= 1u << a.stream;
-                if (a.stream < draw_.streams.size() && draw_.streams[a.stream].divisor) {
+                if (a.stream < draw_.streams.size() && draw_.streams[a.stream].divisor)
                     key.binding_rates |= 1u << a.stream;
-                    if (draw_.streams[a.stream].divisor > 1) note(divisors, 3, "instance divisors above 1 read as 1");
-                }
                 continue;
             }
             note(attribs_missing, 10, "vertex attribute format 0x%x: the device can't read it", a.nvn_format);
@@ -617,8 +662,21 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
     for (uint32_t s = 0; s < 16; ++s) {
         if (!(streams >> s & 1)) continue;
         const DrawState::Buffer& b = draw_.vertex_buffers[s];
-        const Slice sl = b.memory && b.size ? copy_guest(b.memory, b.size) : zeros();
         const VkDeviceSize stride = s < draw_.streams.size() ? draw_.streams[s].stride : 0;
+        const uint32_t divisor = s < draw_.streams.size() ? draw_.streams[s].divisor : 0;
+        Slice sl = zeros();
+        if (b.memory && b.size && divisor > 1 && stride) {
+            // Per n instances: the stream repeated, element first_instance + i / n at first_instance + i.
+            const uint64_t have = b.size / stride, total = uint64_t(first_instance) + instances;
+            sl = upload_memory(total * stride, 16);
+            for (uint64_t i = 0; i < total; ++i) {
+                const uint64_t from = i < first_instance ? i : first_instance + (i - first_instance) / divisor;
+                if (from < have) std::memcpy(sl.data + i * stride, b.memory + from * stride, stride);
+                else std::memset(sl.data + i * stride, 0, stride);
+            }
+        } else if (b.memory && b.size) {
+            sl = copy_guest(b.memory, b.size);
+        }
         vkCmdBindVertexBuffers2(cmd, s, 1, &sl.buffer, &sl.offset, nullptr, &stride);
     }
     if (dummy) {
