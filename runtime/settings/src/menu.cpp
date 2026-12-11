@@ -704,6 +704,16 @@ void Menu::console_page() {
     tooltip("1280x720 and the touch screen: the mouse touches it.");
     s_.mode = Mode(mode);
     overridden_note("mode");
+    const char* shown = s_.language.c_str();
+    for (const Language& l : kLanguages)
+        if (s_.language == l.code) shown = l.name;
+    if (ImGui::BeginCombo("Language", shown)) {
+        for (const Language& l : kLanguages)
+            if (ImGui::Selectable(l.name, s_.language == l.code)) s_.language = l.code;
+        ImGui::EndCombo();
+    }
+    overridden_note("language");
+    tooltip("The console's language, and the region that goes with it. From the next start.");
 }
 
 }  // namespace nx::settings

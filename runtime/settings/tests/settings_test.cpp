@@ -49,6 +49,7 @@ static void test_defaults() {
     check(s.aspect == Aspect::r16_9 && s.internal_scale == 100, "default picture: the game's 16:9 at 100%");
     check(s.mode == Mode::handheld, "default mode: handheld (the mouse is the touch screen)");
     check(s.volume == 100 && s.channels == Channels::stereo, "default sound: full volume, stereo");
+    check(s.language == "auto", "default language: the computer's");
     check(s.pointer_toggle == kCtlRStick && s.pointer_touch == kCtlR, "default stick pointer: R-stick press toggles, R touches");
     // Every Switch button has a pad button and a key; the stick directions have keys.
     for (unsigned c = 0; c < kControlCount; ++c) {
@@ -98,6 +99,7 @@ static void test_round_trip() {
     s.gpu = " Spaced GPU ";  // white space at the ends: quoted
     s.performance_overlay = true;
     s.mode = Mode::docked;
+    s.language = "zh-Hant";
     s.controller1 = "usb:045e:028e#1", s.controller2 = "bt:054c:0ce6";
     s.stick_threshold = 30, s.trigger_threshold = 70, s.rumble_strength = 0;
     s.motion_controls = false, s.stick_pointer = false;
@@ -141,6 +143,12 @@ static void test_mistakes() {
     check(!parse_settings("[display]\nmonitor = \"open\n", s, error), "an unclosed quote");
     check(!parse_settings("[sound]\nvolume = 101\n", s, error), "volume past 100");
     check(!parse_settings("version = 0\n", s, error), "version 0");
+    check(!parse_settings("[console]\nlanguage = klingon\n", s, error) && error.find("en-US") != std::string::npos,
+          "an unknown language, with the list");
+    check(parse_settings("[console]\nlanguage = EN-gb\n", s, error) && s.language == "en-GB", "language codes are case-blind");
+    check(parse_settings("[console]\nlanguage =\n", s, error) && s.language == "auto", "an empty language is auto");
+    check(language_code("es-419") == "es-419" && language_code("zh-hans") == "zh-Hans" && language_code("xx").empty(),
+          "language_code");
     check(parse_settings("\xEF\xBB\xBF[display]\r\nvsync = false\r\n", s, error) && !s.vsync, "a BOM and CRLF lines read");
     check(parse_settings("[DISPLAY]\nFrame_Rate = 144 # comment\n", s, error) && s.frame_rate == FrameCap::fps144,
           "names are case-blind, comments after values");
@@ -249,7 +257,7 @@ static void test_files() {
 
 static const char* fake_env(const char* name) {
     static const std::map<std::string, std::string> env = {
-        {"TOAD_HANDHELD", "0"}, {"TOAD_FPS", "120"}, {"TOAD_ASPECT", "21:9"}, {"TOAD_SCALE", "nope"}, {"TOAD_VOLUME", "50"}};
+        {"TOAD_HANDHELD", "0"}, {"TOAD_FPS", "120"}, {"TOAD_LANGUAGE", "fr-ca"}, {"TOAD_ASPECT", "21:9"}, {"TOAD_SCALE", "nope"}, {"TOAD_VOLUME", "50"}};
     const auto it = env.find(name);
     return it == env.end() ? nullptr : it->second.c_str();
 }
@@ -267,6 +275,13 @@ static void test_overrides() {
     check(o.has_channels && o.channels == Channels::surround, "--surround");
     check(o.has_interpolate && !o.interpolate, "--no-interpolate");
     check(o.has_volume && o.volume == 50, "TOAD_VOLUME");
+    check(o.has_language && o.language == "fr-CA", "TOAD_LANGUAGE, spelled as the codes are");
+    std::vector<std::string> errs2;
+    const Overrides lang = parse_overrides({"--language", "ja"}, fake_env, errs2);
+    check(lang.language == "ja" && overridden(lang, "language"), "--language wins over TOAD_LANGUAGE");
+    check(effective(default_settings(), lang).language == "ja", "effective takes the language");
+    parse_overrides({"--language", "xx"}, nullptr, errs2);
+    check(!errs2.empty(), "a bad --language is said");
     check(errors.size() == 2, "a bad TOAD_SCALE and a --volume without a value are said");
     check(overridden(o, "frame_rate") && !overridden(o, "vsync"), "overridden() by key");
 

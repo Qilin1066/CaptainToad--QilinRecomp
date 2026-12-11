@@ -166,6 +166,14 @@ host::Picture picture_of(const Settings& s) {
     return p;
 }
 
+std::string language_code(const std::string& text) {
+    const std::string l = lower(trim(text));
+    if (l.empty()) return "auto";
+    for (const Language& lang : kLanguages)
+        if (l == lower(lang.code)) return lang.code;
+    return {};
+}
+
 const char* frame_cap_text(FrameCap c) { return kFrameCaps[unsigned(c)]; }
 const char* aspect_text(Aspect a) { return kAspects[unsigned(a)]; }
 const char* anti_aliasing_text(AntiAliasing a) { return kAntiAliasing[unsigned(a)]; }
@@ -340,7 +348,17 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                     else return fail("mode is docked or handheld");
                     return true;
                 }
-                return unknown("mode");
+                if (name == "language") {
+                    const std::string code = language_code(value);
+                    if (code.empty()) {
+                        std::string list;
+                        for (const Language& l : kLanguages) list += std::string(list.empty() ? "" : " ") + l.code;
+                        return fail("language is one of: " + list);
+                    }
+                    s.language = code;
+                    return true;
+                }
+                return unknown("mode language");
             }
             if (section == "sound") {
                 if (name == "volume") return number(s.volume, 0, 100);
@@ -505,6 +523,9 @@ std::string settings_text(const Settings& s) {
         "# docked (a 1920x1080 picture, a Pro Controller: the game aims with its motion sensor) or handheld\n"
         "# (1280x720, the touch screen: the mouse touches it). From the next start.\n"
         "mode = " + (s.mode == Mode::docked ? "docked" : "handheld") + "\n"
+        "# The console's language (the region follows it): auto (the computer's), en-US, en-GB, fr, fr-CA, de, it,\n"
+        "# es, es-419, nl, pt, pt-BR, ru, ko, zh-Hans, zh-Hant or ja. From the next start.\n"
+        "language = " + s.language + "\n"
         "\n"
         "[controls]\n"
         "# The controllers players one and two use (the menu picks them; empty: by the order each first has a\n"
@@ -668,6 +689,10 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
             else if (v == "0" || v == "docked") o.mode = Mode::docked;
             else return bad("1 (handheld) or 0 (docked)");
             o.has_mode = true;
+        } else if (what == "language") {
+            const std::string code = language_code(v);
+            if (code.empty()) return bad("auto, or a language code: en-US, en-GB, fr, fr-CA, de, it, es, es-419, nl, pt, pt-BR, ru, ko, zh-Hans, zh-Hant, ja");
+            o.language = code, o.has_language = true;
         } else if (what == "fps") {
             if (!frame_cap_from(v, o.frame_rate)) return bad("30, 60, 120, 144, 240 or unlocked");
             o.has_frame_rate = true;
@@ -702,7 +727,7 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
         static constexpr const char* kVars[][2] = {{"TOAD_HANDHELD", "mode"},   {"TOAD_FPS", "fps"},
                                                    {"TOAD_INTERPOLATE", "interpolate"}, {"TOAD_ASPECT", "aspect"},
                                                    {"TOAD_SCALE", "scale"},     {"TOAD_VOLUME", "volume"},
-                                                   {"TOAD_CHANNELS", "channels"}};
+                                                   {"TOAD_CHANNELS", "channels"}, {"TOAD_LANGUAGE", "language"}};
         for (const auto& var : kVars)
             if (const char* e = getenv(var[0]); e && *e) take(var[1], e, std::string(var[0]) + "=" + e);
     }
@@ -730,6 +755,7 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
         else if (a == "--aspect") with_value("aspect");
         else if (a == "--scale") with_value("scale");
         else if (a == "--volume") with_value("volume");
+        else if (a == "--language") with_value("language");
     }
     return o;
 }
@@ -738,6 +764,7 @@ Settings effective(const Settings& base, const Overrides& o) {
     Settings s = base;
     if (o.has_fullscreen) s.fullscreen = o.fullscreen;
     if (o.has_mode) s.mode = o.mode;
+    if (o.has_language) s.language = o.language;
     if (o.has_frame_rate) s.frame_rate = o.frame_rate;
     if (o.has_interpolate) s.interpolate = o.interpolate;
     if (o.has_aspect) s.aspect = o.aspect;
@@ -749,7 +776,7 @@ Settings effective(const Settings& base, const Overrides& o) {
 
 bool overridden(const Overrides& o, const char* key) {
     const std::string k = key;
-    return (k == "fullscreen" && o.has_fullscreen) || (k == "mode" && o.has_mode) ||
+    return (k == "fullscreen" && o.has_fullscreen) || (k == "mode" && o.has_mode) || (k == "language" && o.has_language) ||
            (k == "frame_rate" && o.has_frame_rate) || (k == "interpolate" && o.has_interpolate) ||
            (k == "aspect" && o.has_aspect) || (k == "internal_scale" && o.has_scale) ||
            (k == "volume" && o.has_volume) || (k == "channels" && o.has_channels);
