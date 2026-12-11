@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace nx::game::samplers {
 
@@ -47,6 +48,46 @@ size_t sort_stable_by_key(uint64_t* list, size_t n, Key key) {
         list[j] = p;  // (list[i] now holds the element with key `last`)
     }
     return moved;
+}
+
+// The same order without reading the whole list, when it held it before the call: in 1.3.0 registerSampler_ is the
+// only code that adds to the list or sets a key (NVNMgr's initialize makes it empty), and it sorts every time, so
+// only `e`, the entry it wrote, can be out of place. `e` is at the end when `appended`, otherwise somewhere in the
+// run of `old_key`, its key before. In the stable order e goes after the entries with its new key when that is
+// smaller than the old one (they are all before it) or when it was appended, and before them when it is greater.
+// Returns the places e moved, or SIZE_MAX (nothing changed) when e is not where its old key says.
+template <class Key>
+size_t place_entry(uint64_t* list, size_t n, uint64_t e, bool appended, uint16_t old_key, Key key) {
+    if (n == 0) return SIZE_MAX;
+    size_t p = n - 1;
+    if (appended) {
+        if (list[p] != e) return SIZE_MAX;
+    } else {
+        auto old_of = [&](uint64_t q) { return q == e ? old_key : uint16_t(key(q)); };
+        size_t lo = 0, hi = n;
+        while (lo < hi) {  // the first with old_key or more
+            const size_t mid = lo + (hi - lo) / 2;
+            if (old_of(list[mid]) < old_key) lo = mid + 1;
+            else hi = mid;
+        }
+        for (p = lo; p < n && list[p] != e && old_of(list[p]) == old_key; ++p) {}
+        if (p == n || list[p] != e) return SIZE_MAX;
+    }
+    const uint16_t k = uint16_t(key(e));
+    if (!appended && k == old_key) return 0;
+    const bool after = appended || k < old_key;  // after the entries with key k, or before them
+    // Bisect the list without e (n - 1 entries; index i is list[i < p ? i : i + 1]).
+    size_t lo = 0, hi = n - 1;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const uint16_t km = uint16_t(key(list[mid < p ? mid : mid + 1]));
+        if (after ? !(k < km) : km < k) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < p) std::memmove(list + lo + 1, list + lo, (p - lo) * sizeof *list);
+    else std::memmove(list + p, list + p + 1, (lo - p) * sizeof *list);
+    list[lo] = e;
+    return lo < p ? p - lo : lo - p;
 }
 
 }  // namespace nx::game::samplers
