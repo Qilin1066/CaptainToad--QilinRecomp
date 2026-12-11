@@ -1,11 +1,15 @@
 // The audio renderer without the game: synthetic voices, updates and frames, checked against values worked out by
 // hand. `toad_audio_test <name>` runs one test (ctest runs each).
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -14,6 +18,7 @@
 #include "nx/audio/dsp.h"
 #include "nx/audio/pump.h"
 #include "nx/audio/renderer.h"
+#include "nx/audio/wav.h"
 
 using namespace nx::audio;
 using namespace nx::audio::api;
@@ -676,6 +681,80 @@ void test_pump() {
     }
 }
 
+// TOAD_AUDIO_CAPTURE's writer: the header and the samples, little-endian.
+void test_wav() {
+    const std::string path = (std::filesystem::temp_directory_path() / "toad_audio_test.wav").string();
+    {
+        WavWriter w;
+        CHECK(w.open(path, 48000, 2), "open %s", path.c_str());
+        const int16_t pcm[] = {1, -2, 300, -32768, 32767, 0};
+        w.write(pcm, 3);
+        CHECK(w.frames() == 3, "frames %llu", static_cast<unsigned long long>(w.frames()));
+    }
+    std::ifstream f(path, std::ios::binary);
+    std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    f.close();
+    std::filesystem::remove(path);
+    auto u32 = [&](size_t at) { return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24; };
+    auto u16 = [&](size_t at) { return uint16_t(b[at] | b[at + 1] << 8); };
+    CHECK(b.size() == 44 + 12, "size %zu", b.size());
+    CHECK(std::memcmp(b.data(), "RIFF", 4) == 0 && std::memcmp(b.data() + 8, "WAVEfmt ", 8) == 0, "magic");
+    CHECK(u32(4) == 36 + 12 && u32(16) == 16 && u16(20) == 1 && u16(22) == 2, "riff/fmt");
+    CHECK(u32(24) == 48000 && u32(28) == 48000 * 4 && u16(32) == 4 && u16(34) == 16, "rate/block");
+    CHECK(std::memcmp(b.data() + 36, "data", 4) == 0 && u32(40) == 12, "data size %u", u32(40));
+    CHECK(int16_t(u16(44)) == 1 && int16_t(u16(46)) == -2 && int16_t(u16(50)) == -32768 && int16_t(u16(52)) == 32767,
+          "samples");
+}
+
+// A paced pump (a replay): frames up to the guest's time only, each after the client's update of the one before,
+// and the host's clock while the guest's time stands still.
+void test_paced_pump() {
+    int done = 0;
+    FramePump pump([](const int16_t*, size_t, int, unsigned) {}, [&](Renderer&) { done++; });
+    pump.attach();
+    Fixture f;
+    std::atomic<double> guest{0.0};
+    pump.set_pace([&] { return guest.load(); });
+    f.update();
+    // 1/60 s of guest time is 800 samples: three whole 240-sample frames.
+    guest = 1.0 / 60.0;
+    for (int i = 0; i < 3; i++) {
+        CHECK(pump.tick(true) == 1, "paced frame %d", i);
+        f.update();  // the client answers each frame
+    }
+    FramePump::Stats s = pump.take_stats();
+    CHECK(s.paced == 3 && s.stalled == 0 && s.late_updates == 0 && s.frames == 3, "paced %llu stalled %llu late %llu",
+          static_cast<unsigned long long>(s.paced), static_cast<unsigned long long>(s.stalled),
+          static_cast<unsigned long long>(s.late_updates));
+    // The fourth needs more guest time: it waits for it; the guest moves on from another thread.
+    std::thread mover([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        guest = 2.0 / 60.0;
+    });
+    CHECK(pump.tick(true) == 1, "frame after the guest moved");
+    mover.join();
+    s = pump.take_stats();
+    CHECK(s.paced == 1 && s.stalled == 0 && s.late_updates == 0, "waited for the guest");
+    // No update since: the next frame waits kUpdateWait and goes on (late).
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(pump.tick(true) == 1, "late frame");
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    s = pump.take_stats();
+    CHECK(s.late_updates == 1 && ms >= 15, "late %llu after %.1f ms", static_cast<unsigned long long>(s.late_updates), ms);
+    // The guest's time stands still: past kPaceStall, the host's clock paces the frames (not counted as guest time).
+    f.update();
+    const int before = done;
+    for (int i = 0; i < 6; i++) {
+        pump.tick(true);
+        f.update();
+    }
+    s = pump.take_stats();
+    CHECK(done - before == 6 && s.stalled + s.paced == 6 && s.stalled >= 4, "stalled %llu paced %llu",
+          static_cast<unsigned long long>(s.stalled), static_cast<unsigned long long>(s.paced));
+    CHECK(s.render_us >= 0 && s.render_us_max >= 0 && s.frames == 6, "render time");
+    pump.set_pace(nullptr);
+}
+
 struct Test {
     const char* name;
     void (*fn)();
@@ -696,6 +775,8 @@ const Test kTests[] = {
     {"memory_pools", test_memory_pools},
     {"performance", test_performance},
     {"pump", test_pump},
+    {"wav", test_wav},
+    {"paced_pump", test_paced_pump},
 };
 
 }  // namespace

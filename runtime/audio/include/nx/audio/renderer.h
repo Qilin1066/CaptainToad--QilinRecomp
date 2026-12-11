@@ -57,6 +57,8 @@ public:
     void stop();
     bool started() const;
     uint64_t elapsed_frames() const;
+    // Updates the client has made (successful request_update calls): the pump's lockstep under a paced run.
+    uint64_t updates() const;
     // The output device's volume (nn::audio::SetAudioDeviceOutputVolume), applied at the device sink.
     void set_device_volume(float volume);
     void set_rendering_time_limit(int percent);
@@ -137,6 +139,7 @@ private:
     std::vector<float> voice_out_[wire::kMaxChannels];
     std::vector<int> mix_order_;
     Stats stats_;
+    uint64_t updates_ = 0;
 };
 
 }  // namespace nx::audio

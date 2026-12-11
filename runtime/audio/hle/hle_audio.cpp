@@ -6,6 +6,9 @@
 //   nx::audio::hle::set_output([&](const int16_t* pcm, size_t frames, int channels, unsigned rate) {...});
 #include "nx/audio/hle.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -16,6 +19,7 @@
 #include "nx/audio/client.h"
 #include "nx/audio/pump.h"
 #include "nx/audio/renderer.h"
+#include "nx/audio/wav.h"
 
 namespace nx::audio::hle {
 
@@ -62,6 +66,67 @@ std::map<Renderer*, uint64_t> g_events;  // renderer -> the game's SystemEventTy
 FramePump::Output g_output;
 thread_local CPU* t_cpu = nullptr;  // the pump thread's context, for the event signals
 
+// TOAD_AUDIO_CAPTURE=<file.wav>: the final mix as the pump hands it to the output, every frame, also when no device
+// plays it (a headless replay). Opened at the first frame (its rate and channels), closed at exit.
+std::mutex g_capture_lock;
+WavWriter* g_capture = nullptr;
+bool g_capture_tried = false;
+
+void close_capture() {
+    std::lock_guard lk(g_capture_lock);
+    if (g_capture) g_capture->close();
+}
+
+void capture(const int16_t* pcm, size_t frames, int channels, unsigned rate) {
+    std::lock_guard lk(g_capture_lock);
+    if (!g_capture_tried) {
+        g_capture_tried = true;
+        const char* path = std::getenv("TOAD_AUDIO_CAPTURE");
+        if (path && *path) {
+            static WavWriter writer;  // never destroyed before close_capture runs
+            if (writer.open(path, rate, channels)) {
+                g_capture = &writer;
+                std::atexit(close_capture);
+                nx::log("audio: capturing the final mix to %s (%u Hz, %d channels)", path, rate, channels);
+            } else {
+                nx::log("audio: TOAD_AUDIO_CAPTURE: can't write %s", path);
+            }
+        }
+    }
+    if (g_capture && g_capture->is_open() && g_capture->rate() == rate && g_capture->channels() == channels)
+        g_capture->write(pcm, frames);
+}
+
+FramePump& pump();
+
+// Once a second of frames: what the mixer did and cost (the log's "audio:" lines).
+void log_stats(FramePump::Stats& total, uint64_t& logged) {
+    const FramePump::Stats s = pump().take_stats();
+    if (!s.frames) return;
+    total.frames += s.frames;
+    total.render_us += s.render_us;
+    total.render_us_max = std::max(total.render_us_max, s.render_us_max);
+    total.aux_underruns += s.aux_underruns;
+    total.late_updates += s.late_updates;
+    total.stalled += s.stalled;
+    const double frame_us = 5000.0;  // 240 samples at 48 kHz, the game's frame
+    const double avg = s.render_us / double(s.frames);
+    const double peak_db = s.peak > 0 ? 20.0 * std::log10(double(s.peak) / 32768.0) : -999.0;
+    nx::log("audio: %llu frames: render avg %.0f us max %.0f us (%.1f%% of a frame), voices/frame %.1f, peak %.1f dBFS, "
+            "aux underruns %llu, buffers %llu; paced %llu stalled %llu late updates %llu",
+            static_cast<unsigned long long>(s.frames), avg, s.render_us_max, 100.0 * avg / frame_us,
+            double(s.voices) / double(s.frames), peak_db, static_cast<unsigned long long>(s.aux_underruns),
+            static_cast<unsigned long long>(s.buffers), static_cast<unsigned long long>(s.paced),
+            static_cast<unsigned long long>(s.stalled), static_cast<unsigned long long>(s.late_updates));
+    if (++logged % 10 == 0)
+        nx::log("audio: so far %llu frames (%.1f s): render avg %.0f us max %.0f us, aux underruns %llu, stalled %llu, "
+                "late updates %llu",
+                static_cast<unsigned long long>(total.frames), double(total.frames) * frame_us / 1e6,
+                total.render_us / double(total.frames), total.render_us_max,
+                static_cast<unsigned long long>(total.aux_underruns), static_cast<unsigned long long>(total.stalled),
+                static_cast<unsigned long long>(total.late_updates));
+}
+
 FramePump& pump() {
     static FramePump instance(
         [](const int16_t* pcm, size_t frames, int channels, unsigned rate) {
@@ -70,6 +135,7 @@ FramePump& pump() {
                 std::lock_guard lk(g_lock);
                 out = g_output;
             }
+            capture(pcm, frames, channels, rate);
             if (out) out(pcm, frames, channels, rate);
         },
         [](Renderer& r) {
@@ -88,7 +154,12 @@ FramePump& pump() {
 void pump_thread(CPU& c) {
     t_cpu = &c;
     nx::log("audio: frame pump running");
-    for (;;) pump().tick(true);
+    FramePump::Stats total;
+    uint64_t logged = 0;
+    for (uint64_t n = 1;; n++) {
+        pump().tick(true);
+        if (n % 200 == 0) log_stats(total, logged);
+    }
 }
 
 void start_pump(CPU& c) {
@@ -258,6 +329,8 @@ void set_output(FramePump::Output output) {
     std::lock_guard lk(g_lock);
     g_output = std::move(output);
 }
+
+void set_pace(FramePump::Pace pace) { pump().set_pace(std::move(pace)); }
 
 // The 80 imports, by their mangled names in main's import table.
 NX_HLE("__toad_audio_pump", pump_thread);
