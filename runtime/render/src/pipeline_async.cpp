@@ -456,9 +456,9 @@ void PipelineStore::announce(std::span<const ShaderStage> stages) {
         std::lock_guard lock(mutex_);
         if (recorded_.empty()) return;
     }
-    std::vector<ShaderStage> copy(stages.begin(), stages.end());
+    std::vector<ShaderStage> owned(stages.begin(), stages.end());
     queue_->push(
-        [this, copy = std::move(copy)] {
+        [this, copy = std::move(owned)] {
             const ProgramTemplate* t = program(copy);
             if (t->valid) prewarm_records(*t);
         },

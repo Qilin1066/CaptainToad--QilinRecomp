@@ -128,8 +128,8 @@ void Replayer::state(const Command& c) {
                 // Later draws copy again what overlaps the update (the rest stays as copied).
                 const uint8_t *lo = u.memory, *hi = u.memory + u.data.size();
                 std::erase_if(cur_->copied, [&](const auto& e) {
-                    const Slice& c = e.second;
-                    return c.source < hi && lo < c.source + c.size;
+                    const Slice& slice = e.second;
+                    return slice.source < hi && lo < slice.source + slice.size;
                 });
             },
             [&](const SetTexturePool& p) { d.texture_pool = p.pool; },
