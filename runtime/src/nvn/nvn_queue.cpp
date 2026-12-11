@@ -273,9 +273,21 @@ void record(CPU& c, render::Command command) { nvn::record(c.x[0], std::move(com
 // const NVNtextureView* depthView)
 void SetRenderTargets(CPU& c) {
     render::SetRenderTargets t;
-    for (uint32_t k = 0; k < std::min<uint32_t>(uint32_t(c.x[1]), 8); k++)
+    // A view picks the level and layer drawn: a cube face, an array layer (shadow cascades) or a smaller level.
+    auto where = [&](uint64_t view) {
+        const render::TextureView v = read_view(c, view);
+        return render::TargetView{v.base_level, v.base_layer};
+    };
+    for (uint32_t k = 0; k < std::min<uint32_t>(uint32_t(c.x[1]), 8); k++) {
         t.colors.push_back(c.x[2] ? object_id(ld<uint64_t>(c.x[2] + 8 * k)) : 0);
+        if (c.x[3]) t.views[k] = where(ld<uint64_t>(c.x[3] + 8 * k));
+    }
     t.depth = object_id(c.x[4]);
+    t.views[8] = where(c.x[5]);
+    static std::atomic<int> logged{0};
+    for (size_t k = 0; k < t.views.size(); k++)
+        if ((t.views[k].level || t.views[k].layer) && logged.fetch_add(1) < 8)
+            log("nvn: render target %zu drawn at level %u layer %u (a view)", k, t.views[k].level, t.views[k].layer);
     record(c, std::move(t));
 }
 
@@ -492,7 +504,7 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
         if (red) {  // after the present: the game's next frames draw over it
             auto list = std::make_shared<render::CommandList>();
             for (uint64_t t : w->textures) {
-                list->commands.push_back(render::SetRenderTargets{{t}, 0});
+                list->commands.push_back(render::SetRenderTargets{{t}, 0, {}});
                 list->commands.push_back(render::ClearColor{0, {1, 0, 0, 1}, 0xF});
             }
             const std::shared_ptr<const render::CommandList> lists[] = {list};

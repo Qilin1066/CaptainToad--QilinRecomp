@@ -546,7 +546,8 @@ void Replayer::run(const Work& w, uint64_t ticket) {
 void Replayer::replay(const Command& c) {
     std::visit(Overloaded{
                    [&](const SetRenderTargets& t) {
-                       if (t.colors != targets_.colors || t.depth != targets_.depth) end_pass();
+                       if (t.colors != targets_.colors || t.depth != targets_.depth || t.views != targets_.views)
+                           end_pass();
                        targets_ = t;
                    },
                    [&](const ClearColor& cc) { clear_color(cc); },
@@ -558,6 +559,16 @@ void Replayer::replay(const Command& c) {
                    [&](const auto&) { state(c); },  // draw state, bindings, draws (draw.cpp)
                },
                c);
+}
+
+// The view a pass draws into for a target and its size: the image's own view for level 0, layer 0, else a 2D view of
+// that level and layer (a cube face, an array layer, a smaller level). A level or layer the image hasn't: its own.
+Replayer::TargetExtent Replayer::target_view(GpuImage& img, TargetView where) {
+    if ((where.level == 0 && where.layer == 0) || img.type != VK_IMAGE_TYPE_2D || where.level >= img.levels ||
+        where.layer >= img.layers)
+        return {img.view, img.width, img.height};
+    return {level_view(img, where.level, where.layer), std::max(img.width >> where.level, 1u),
+            std::max(img.height >> where.level, 1u)};
 }
 
 // A pass on the current render targets, every attachment loaded and stored, over the area they all cover.
@@ -582,27 +593,30 @@ bool Replayer::begin_pass() {
                  t->desc.nvn_format);
             continue;
         }
+        const TargetExtent at = target_view(t->gpu, targets_.views[k]);
+        if (!at.view) continue;
         barrier(t->gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
         t->drawn = true;
-        ca[k].imageView = t->gpu.view;
+        ca[k].imageView = at.view;
         ca[k].imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
         ca[k].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         ca[k].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        width = std::min(width, t->gpu.width), height = std::min(height, t->gpu.height);
+        width = std::min(width, at.width), height = std::min(height, at.height);
         used = static_cast<uint32_t>(k + 1);
         pass_has_[k] = true;
         pass_formats_[k] = t->gpu.format;
         pass_samples_ = t->gpu.samples;
     }
     auto da = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
-    if (depth && (depth->gpu.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+    const TargetExtent dat = depth ? target_view(depth->gpu, targets_.views[8]) : TargetExtent{};
+    if (depth && dat.view && (depth->gpu.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
         barrier(depth->gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
         depth->drawn = true;
-        da.imageView = depth->gpu.view;
+        da.imageView = dat.view;
         da.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
         da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        width = std::min(width, depth->gpu.width), height = std::min(height, depth->gpu.height);
+        width = std::min(width, dat.width), height = std::min(height, dat.height);
         pass_has_[8] = true;
         pass_formats_[8] = depth->gpu.format;
         pass_samples_ = depth->gpu.samples;

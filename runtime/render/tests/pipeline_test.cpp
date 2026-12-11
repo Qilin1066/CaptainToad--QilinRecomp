@@ -471,7 +471,7 @@ struct Scene {
         for (int c = 0; c < 4; ++c)
             vertices.insert(vertices.end(), {c == 1 || c == 2 ? 1.0f : 0.5f, c < 2 ? 1.0f : 0.75f, 0, 1, 1, 0.5f, 0, 1});
         commands = {
-            SetRenderTargets{{kWindow}, 0},
+            SetRenderTargets{{kWindow}, 0, {}},
             SetViewport{0, 0, 64, 32},
             SetScissor{{0, 0, 1u << 16, 1u << 16}},
             BindProgram{kFlat},

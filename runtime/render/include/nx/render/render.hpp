@@ -5,6 +5,7 @@
 //
 // Threads: the game's threads call the Recorder side (any thread, the renderer locks); the program's main thread
 // owns the Display and calls Renderer::pump() in its loop, which replays what was submitted, in order, and presents.
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -99,9 +100,16 @@ struct Rect {
     int32_t x = 0, y = 0;
     uint32_t w = 0, h = 0;
 };
+// Where in a target a pass draws: one level and layer (NVNtextureView's base level and layer; a cube face is a
+// layer). The default is level 0, layer 0.
+struct TargetView {
+    uint32_t level = 0, layer = 0;
+    bool operator==(const TargetView&) const = default;
+};
 struct SetRenderTargets {
     std::vector<TextureId> colors;  // 0 for an unused slot
     TextureId depth = 0;
+    std::array<TargetView, 9> views{};  // colour slots 0..7, then the depth target
 };
 struct ClearColor {
     uint32_t index = 0;   // colour target slot
