@@ -108,8 +108,8 @@ void Replayer::destroy_program_objects(Program& p) {
 
 // ---- pipelines --------------------------------------------------------------------------------------------------
 
-// The store's (built now, or skipped while a worker builds it: MissingPipeline). An optimized pipeline that replaces
-// a fast-linked one retires that one with the frame.
+// The store's (built, or a stand-in while a worker builds it, or none: MissingPipeline). An optimized pipeline that
+// replaces a fast-linked one retires that one with the frame.
 VkPipeline Replayer::graphics_pipeline(Program& p, const PipelineKey& key, bool& waiting) {
     waiting = false;
     if (!p.shared) return VK_NULL_HANDLE;
@@ -120,6 +120,30 @@ VkPipeline Replayer::graphics_pipeline(Program& p, const PipelineKey& key, bool&
 }
 
 VkPipeline Replayer::compute_pipeline(Program& p) { return p.shared ? store_->compute(*p.shared) : VK_NULL_HANDLE; }
+
+// While pipelines are built ahead: a bar along the bottom of the picture, white for what's done over dark grey (a
+// copy of pixels into the image, so no pipeline of its own). 8-bit RGBA and BGRA pictures only.
+void Replayer::draw_progress(GpuImage& img) {
+    if (!store_->options().progress_bar) return;
+    const PipelinePrebuild p = store_->prebuild_progress();
+    if (!p.running || !p.total) return;
+    if (img.format != VK_FORMAT_R8G8B8A8_UNORM && img.format != VK_FORMAT_B8G8R8A8_UNORM) return;
+    const uint32_t h = std::clamp(img.height / 90, 2u, 12u), w = img.width;
+    if (img.height <= h) return;
+    const uint32_t lit = uint32_t(uint64_t(w) * std::min(p.done, p.total) / p.total);
+    const Slice sl = upload_memory(VkDeviceSize(w) * h * 4, 16);
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint32_t px = x < lit ? 0xFFFFFFFFu : 0xFF404040u;
+            std::memcpy(sl.data + (VkDeviceSize(y) * w + x) * 4, &px, 4);
+        }
+    VkBufferImageCopy r{};
+    r.bufferOffset = sl.offset;
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageOffset = {0, int32_t(img.height - h), 0};
+    r.imageExtent = {w, h, 1};
+    vkCmdCopyBufferToImage(cur_->cmd, sl.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+}
 
 // ---- samplers and views -----------------------------------------------------------------------------------------
 

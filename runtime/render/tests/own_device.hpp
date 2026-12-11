@@ -1,7 +1,7 @@
 #pragma once
-// A Vulkan 1.3 device of the test's own (no window, no display), with VK_EXT_graphics_pipeline_library where the
-// device has it: for the pipeline store on its own (the host's device doesn't enable the library). Loads volk's
-// device functions for it: create the host's Display only after destroy().
+// A Vulkan 1.3 device of the test's own (no window, no display), with VK_EXT_graphics_pipeline_library and the
+// extended dynamic states where asked for and the device has them: for the pipeline store on its own, with exactly
+// the features a test wants. Loads volk's device functions for it: create the host's Display only after destroy().
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -22,8 +22,9 @@ T make(VkStructureType type, void* next = nullptr) {
 struct OwnDevice {
     qilin::host::Gpu gpu;
     bool library = false;  // VK_EXT_graphics_pipeline_library with fast linking, enabled
+    bool dynamic = false;  // VK_EXT_extended_dynamic_state3's blend states and VK_EXT_vertex_input_dynamic_state
 
-    bool create(bool want_library) {
+    bool create(bool want_library, bool want_dynamic = false) {
         if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) return false;
         auto app = toad_test::make<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
         app.apiVersion = VK_API_VERSION_1_3;
@@ -73,6 +74,25 @@ struct OwnDevice {
             vkGetPhysicalDeviceProperties2(gpu.physical, &p);
             library = gplf.graphicsPipelineLibrary && gplp.graphicsPipelineLibraryFastLinking;
         }
+        auto eds3 = toad_test::make<VkPhysicalDeviceExtendedDynamicState3FeaturesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT);
+        auto vids = toad_test::make<VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT);
+        if (want_dynamic && has(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) &&
+            has(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME)) {
+            eds3.pNext = &vids;
+            auto f = toad_test::make<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &eds3);
+            vkGetPhysicalDeviceFeatures2(gpu.physical, &f);
+            dynamic = eds3.extendedDynamicState3ColorBlendEnable && eds3.extendedDynamicState3ColorBlendEquation &&
+                      eds3.extendedDynamicState3ColorWriteMask && eds3.extendedDynamicState3AlphaToCoverageEnable &&
+                      vids.vertexInputDynamicState;
+            if (dynamic) {
+                auto on3 = toad_test::make<VkPhysicalDeviceExtendedDynamicState3FeaturesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, &vids);
+                on3.extendedDynamicState3ColorBlendEnable = on3.extendedDynamicState3ColorBlendEquation =
+                    on3.extendedDynamicState3ColorWriteMask = on3.extendedDynamicState3AlphaToCoverageEnable = VK_TRUE;
+                eds3 = on3;
+                vids.pNext = nullptr;
+                gpu.dynamic_blend = gpu.dynamic_alpha_to_coverage = gpu.dynamic_vertex_input = true;
+            }
+        }
         const float priority = 1;
         auto qci = toad_test::make<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
         qci.queueFamilyIndex = gpu.family;
@@ -91,11 +111,22 @@ struct OwnDevice {
         f2.features.fragmentStoresAndAtomics = have.fragmentStoresAndAtomics;
         f2.features.shaderStorageImageWriteWithoutFormat = have.shaderStorageImageWriteWithoutFormat;
         f2.features.shaderStorageImageReadWithoutFormat = have.shaderStorageImageReadWithoutFormat;
+        gpu.independent_blend = have.independentBlend;
+        gpu.geometry_shader = have.geometryShader;
+        gpu.fill_mode_non_solid = have.fillModeNonSolid;
+        gpu.vertex_stores = have.vertexPipelineStoresAndAtomics;
+        gpu.fragment_stores = have.fragmentStoresAndAtomics;
         std::vector<const char*> dext;
         if (library) {
             dext = {VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME};
-            gplf.pNext = nullptr;
+            gplf.pNext = f13.pNext;
             f13.pNext = &gplf;
+        }
+        if (dynamic) {
+            dext.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+            dext.push_back(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+            vids.pNext = f13.pNext;
+            f13.pNext = &eds3;
         }
         auto dci = toad_test::make<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2);
         dci.queueCreateInfoCount = 1;

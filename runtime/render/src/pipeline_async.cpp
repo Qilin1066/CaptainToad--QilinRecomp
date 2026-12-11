@@ -23,7 +23,7 @@ uint64_t ns_since(Clock::time_point t) {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count());
 }
 
-PipelineStore* g_attached = nullptr;  // the attached renderer's (main thread)
+std::atomic<PipelineStore*> g_attached{nullptr};  // the attached renderer's
 
 // The device's VK_EXT_graphics_pipeline_library with fast linking, as the host enabled it (where its Gpu says so).
 template <class G>
@@ -62,41 +62,6 @@ bool is_buffer_texture(uint32_t sampler_type) {
 // writes gl_Position; true makes the stage end with z = (z + w) / 2, NVN's -1..1 clip depth as Vulkan's 0..1.
 using nx::gpu::kDepthRemapSpecId;
 
-// ---- NVN enums ----
-VkBlendFactor blend_factor(uint32_t f) {
-    switch (f) {
-        case 1: return VK_BLEND_FACTOR_ZERO;
-        case 3: return VK_BLEND_FACTOR_SRC_COLOR;
-        case 4: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
-        case 5: return VK_BLEND_FACTOR_SRC_ALPHA;
-        case 6: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        case 7: return VK_BLEND_FACTOR_DST_ALPHA;
-        case 8: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
-        case 9: return VK_BLEND_FACTOR_DST_COLOR;
-        case 10: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
-        case 11: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
-        case 0x10: return VK_BLEND_FACTOR_SRC1_COLOR;
-        case 0x11: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
-        case 0x12: return VK_BLEND_FACTOR_SRC1_ALPHA;
-        case 0x13: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
-        case 0x61: return VK_BLEND_FACTOR_CONSTANT_COLOR;
-        case 0x62: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
-        case 0x63: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
-        case 0x64: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
-        default: return VK_BLEND_FACTOR_ONE;
-    }
-}
-
-VkBlendOp blend_op(uint32_t e) {
-    switch (e) {
-        case 2: return VK_BLEND_OP_SUBTRACT;
-        case 3: return VK_BLEND_OP_REVERSE_SUBTRACT;
-        case 4: return VK_BLEND_OP_MIN;
-        case 5: return VK_BLEND_OP_MAX;
-        default: return VK_BLEND_OP_ADD;
-    }
-}
-
 bool has_depth(VkFormat f) {
     return f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_X8_D24_UNORM_PACK32 || f == VK_FORMAT_D32_SFLOAT ||
            f == VK_FORMAT_D16_UNORM_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT;
@@ -107,7 +72,7 @@ bool has_stencil(VkFormat f) {
 }
 
 // The dynamic states of every draw pipeline, by the library part they belong to (vertex input, pre-rasterization,
-// fragment shader, fragment output). A whole pipeline takes them all.
+// fragment shader, fragment output); a whole pipeline takes them all. Vulkan 1.3's, then the device's (DynamicCaps).
 constexpr VkDynamicState kVertexInputDynamic[] = {VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
                                                   VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
                                                   VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE};
@@ -301,10 +266,34 @@ bool PipelineStore::KeyBytesEqual::operator()(const PipelineKey& a, const Pipeli
 PipelineStore::PipelineStore(qilin::host::Gpu& gpu, const PipelineOptions& options, int force_library)
     : gpu_(gpu), options_(options) {
     library_ = options_.pipeline_library && (force_library >= 0 ? force_library == 1 : device_has_library(gpu));
+    caps_ = dynamic_caps(gpu, options_.dynamic_state);
+    dynamic_lists();
+    recording_ = !options_.manifest_out.empty();
     unsigned threads = options_.threads;
     if (!threads) threads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 6u);
     queue_ = std::make_unique<CompileQueue>(threads);
     open_files();
+}
+
+void PipelineStore::dynamic_lists() {
+    dynamic_[0].assign(std::begin(kVertexInputDynamic), std::end(kVertexInputDynamic));
+    dynamic_[1].assign(std::begin(kPreRasterDynamic), std::end(kPreRasterDynamic));
+    dynamic_[2].assign(std::begin(kFragmentDynamic), std::end(kFragmentDynamic));
+    dynamic_[3].assign(std::begin(kOutputDynamic), std::end(kOutputDynamic));
+    if (caps_.vertex_input) dynamic_[0].push_back(VK_DYNAMIC_STATE_VERTEX_INPUT_EXT);
+    if (caps_.polygon) dynamic_[1].push_back(VK_DYNAMIC_STATE_POLYGON_MODE_EXT);
+    if (caps_.clip) dynamic_[1].push_back(VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT);
+    // The multisample state is in both the fragment shader's part and the output's: dynamic in both, so they match.
+    if (caps_.alpha_to_coverage) {
+        dynamic_[2].push_back(VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT);
+        dynamic_[3].push_back(VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT);
+    }
+    if (caps_.blend)
+        dynamic_[3].insert(dynamic_[3].end(), {VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT,
+                                               VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
+                                               VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT});
+    if (caps_.logic)
+        dynamic_[3].insert(dynamic_[3].end(), {VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT, VK_DYNAMIC_STATE_LOGIC_OP_EXT});
 }
 
 PipelineStore::~PipelineStore() { shutdown(); }
@@ -312,7 +301,9 @@ PipelineStore::~PipelineStore() { shutdown(); }
 void PipelineStore::shutdown() {
     if (shut_) return;
     shut_ = true;
+    if (prebuild_.joinable()) prebuild_.join();  // (it stops between jobs)
     queue_->stop();  // (builds running finish; the queued ones are dropped)
+    if (recording_) write_manifest();
     {
         std::lock_guard lock(mutex_);
         save_stop_ = true;
@@ -320,7 +311,8 @@ void PipelineStore::shutdown() {
     save_wake_.notify_all();
     if (saver_.joinable()) saver_.join();
     write_files(true);
-    if (g_attached == this) g_attached = nullptr;
+    PipelineStore* self = this;
+    g_attached.compare_exchange_strong(self, nullptr);
 
     const VkDevice dev = gpu_.device;
     for (auto& [k, e] : graphics_) {
@@ -328,6 +320,7 @@ void PipelineStore::shutdown() {
         if (VkPipeline o = e->optimized.load()) vkDestroyPipeline(dev, o, nullptr);
     }
     graphics_.clear();
+    by_program_.clear();
     hot_.clear();
     for (auto& [k, e] : compute_)
         if (e->pipeline) vkDestroyPipeline(dev, e->pipeline, nullptr);
@@ -348,7 +341,10 @@ void PipelineStore::shutdown() {
     cache_ = VK_NULL_HANDLE;
 }
 
-void PipelineStore::wait_idle() { queue_->wait_idle(); }
+void PipelineStore::wait_idle() {
+    if (prebuild_.joinable()) prebuild_.join();
+    queue_->wait_idle();
+}
 
 // ---- modules and programs ---------------------------------------------------------------------------------------
 
@@ -475,6 +471,7 @@ PipelineStore::GraphicsEntry* PipelineStore::entry(const ProgramTemplate& t, con
         e = std::make_unique<GraphicsEntry>();
         e->key = key;
         e->program = &t;
+        by_program_[t.content].push_back(e.get());
     }
     return e.get();
 }
@@ -496,11 +493,24 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
         if (VkPipeline o = e->optimized.exchange(VK_NULL_HANDLE)) retired = e->pipeline, e->pipeline = o;
         return e->pipeline;
     }
-    if (options_.missing == MissingPipeline::skip) {
+    if (options_.missing != MissingPipeline::wait) {
+        // With the library and the program's shader stages built, a link costs no compile: made here and now.
+        if (library_ && e->state.load(std::memory_order_acquire) == 0 && shader_parts_built(t, key)) {
+            const auto t0 = Clock::now();
+            if (claim_and_build(*e)) {
+                inline_links_.add(ns_since(t0));
+                return e->pipeline;
+            }
+        }
         if (!e->queued) {
             e->queued = true;
             queue_build(*e, CompileQueue::Priority::now);
         }
+        if (options_.missing == MissingPipeline::closest)
+            if (VkPipeline c = closest(t, key)) {
+                substituted_.fetch_add(1, std::memory_order_relaxed);
+                return c;
+            }
         skipped_.fetch_add(1, std::memory_order_relaxed);
         waiting = true;
         return VK_NULL_HANDLE;
@@ -512,6 +522,39 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
     }
     waited_.add(ns_since(t0));
     return e->pipeline;
+}
+
+// A built pipeline of the same program that draws the same way but for its blend factors and equations, logic op or
+// alpha to coverage (whatever the device sets per draw is the same already: canonical keys); the one with fewest of
+// those different. Null: none.
+VkPipeline PipelineStore::closest(const ProgramTemplate& t, const PipelineKey& key) {
+    std::lock_guard lock(mutex_);
+    auto it = by_program_.find(t.content);
+    if (it == by_program_.end()) return VK_NULL_HANDLE;
+    VkPipeline best = VK_NULL_HANDLE;
+    int best_score = 1 << 30;
+    for (const GraphicsEntry* e : it->second) {
+        if (e->state.load(std::memory_order_acquire) != 2 || !e->pipeline) continue;
+        const PipelineKey& k = e->key;
+        if (std::memcmp(k.color_formats, key.color_formats, sizeof k.color_formats) ||
+            k.depth_format != key.depth_format || k.samples != key.samples ||
+            k.topology_class != key.topology_class || k.polygon_mode != key.polygon_mode ||
+            k.negative_one_to_one != key.negative_one_to_one || k.depth_remap != key.depth_remap ||
+            k.depth_clamp != key.depth_clamp ||
+            std::memcmp(k.attribs, key.attribs, sizeof k.attribs) || k.binding_rates != key.binding_rates)
+            continue;
+        int score = int(k.logic_op_enable != key.logic_op_enable || k.logic_op != key.logic_op) +
+                    int(k.alpha_to_coverage != key.alpha_to_coverage);
+        bool same_coverage = true;  // which targets blend and which channels are written: never stood in for
+        for (int b = 0; b < 8; ++b) {
+            const PipelineKey::Blend& x = k.blend[b];
+            const PipelineKey::Blend& y = key.blend[b];
+            same_coverage = same_coverage && x.enable == y.enable && x.mask == y.mask;
+            score += int(std::memcmp(&x, &y, sizeof x) != 0);
+        }
+        if (same_coverage && score < best_score) best = e->pipeline, best_score = score;
+    }
+    return best;
 }
 
 bool PipelineStore::claim_and_build(GraphicsEntry& e) {
@@ -572,10 +615,7 @@ void PipelineStore::build(GraphicsEntry& e) {
 
 VkPipeline PipelineStore::build_plain(const ProgramTemplate& t, const PipelineKey& key) {
     GraphicsBuild b(t, key);
-    b.dynamic_states(kVertexInputDynamic);
-    b.dynamic_states(kPreRasterDynamic);
-    b.dynamic_states(kFragmentDynamic);
-    b.dynamic_states(kOutputDynamic);
+    for (const auto& d : dynamic_) b.dynamic_states(d);
     std::vector<VkPipelineShaderStageCreateInfo> stages = b.pre_raster;
     stages.insert(stages.end(), b.fragment.begin(), b.fragment.end());
     auto gi = vk<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
@@ -598,7 +638,7 @@ VkPipeline PipelineStore::build_plain(const ProgramTemplate& t, const PipelineKe
 
 // One of a pipeline's four library parts: 0 vertex input, 1 pre-rasterization shaders, 2 fragment shader, 3 fragment
 // output. Each is made once for what it depends on (the shader parts: the program and little else).
-VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const PipelineKey& key) {
+std::string PipelineStore::library_id(int part, const ProgramTemplate& t, const PipelineKey& key) const {
     std::string id(1, char(part));
     auto take = [&](const auto& v) { id.append(reinterpret_cast<const char*>(&v), sizeof v); };
     switch (part) {
@@ -613,6 +653,19 @@ VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const
             take(key.logic_op_enable), take(key.logic_op), take(key.blend);
             break;
     }
+    return id;
+}
+
+// The parts with shaders in them (the ones that compile) are built for this key.
+bool PipelineStore::shader_parts_built(const ProgramTemplate& t, const PipelineKey& key) {
+    const std::string pre = library_id(1, t, key), frag = library_id(2, t, key);
+    std::lock_guard lock(mutex_);
+    auto a = libraries_.find(pre), b = libraries_.find(frag);
+    return a != libraries_.end() && a->second && b != libraries_.end() && b->second;
+}
+
+VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const PipelineKey& key) {
+    const std::string id = library_id(part, t, key);
     {
         std::lock_guard lock(mutex_);
         if (auto it = libraries_.find(id); it != libraries_.end()) return it->second;
@@ -632,12 +685,12 @@ VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const
     if (options_.optimize_linked) gi.flags |= VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
     switch (part) {
         case 0:
-            b.dynamic_states(kVertexInputDynamic);
+            b.dynamic_states(dynamic_[0]);
             gi.pVertexInputState = &b.vi;
             gi.pInputAssemblyState = &b.ia;
             break;
         case 1:
-            b.dynamic_states(kPreRasterDynamic);
+            b.dynamic_states(dynamic_[1]);
             gi.stageCount = uint32_t(b.pre_raster.size());
             gi.pStages = b.pre_raster.data();
             gi.pViewportState = &b.vp;
@@ -645,7 +698,7 @@ VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const
             gi.layout = t.layout;
             break;
         case 2:
-            b.dynamic_states(kFragmentDynamic);
+            b.dynamic_states(dynamic_[2]);
             gi.stageCount = uint32_t(b.fragment.size());
             gi.pStages = b.fragment.data();
             gi.pMultisampleState = &b.ms;
@@ -653,7 +706,7 @@ VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const
             gi.layout = t.layout;
             break;
         default:
-            b.dynamic_states(kOutputDynamic);
+            b.dynamic_states(dynamic_[3]);
             li.pNext = &b.ri;
             gi.pMultisampleState = &b.ms;
             gi.pColorBlendState = &b.cb;
@@ -760,68 +813,24 @@ void PipelineStore::prewarm_records(const ProgramTemplate& t) {
     }
 }
 
-void PipelineStore::use_pack(const nx::gpu::ShaderPack* pack) {
-    pack_started_ = true;
-    if (!pack || (!options_.prewarm && !options_.prewarm_modules)) return;
-    queue_->push(
-        [this, pack] {
-            // Every program of the pack by its stage hash (reading the pack's records).
-            auto t0 = Clock::now();
-            std::vector<std::pair<Hash128, const nx::gpu::ShaderInfo*>> found;
-            for (const nx::gpu::ShaderKey& k : pack->keys())
-                if (auto info = pack->find(k); info && *info) found.emplace_back(stage_hash(**info), *info);
-            {
-                std::lock_guard lock(mutex_);
-                for (const auto& [h, info] : found) pack_index_.emplace(h, info);
-            }
-            pack_indexed_.n += found.size();
-            pack_indexed_.ns += ns_since(t0);
-            if (options_.prewarm_modules) {
-                t0 = Clock::now();
-                for (const auto& [h, info] : found) {
-                    if (shut_) return;
-                    module(*info, h);
-                }
-                modules_prewarmed_.n += found.size();
-                modules_prewarmed_.ns += ns_since(t0);
-            }
-            if (!options_.prewarm) return;
-            // The recorded states whose every stage the pack has.
-            std::vector<std::array<const nx::gpu::ShaderInfo*, 6>> programs;
-            {
-                std::lock_guard lock(mutex_);
-                for (const auto& [content, records] : recorded_) {
-                    if (records.empty()) continue;
-                    const KeyRecord& r = records.front();
-                    std::array<const nx::gpu::ShaderInfo*, 6> infos{};
-                    bool all = true;
-                    for (uint32_t s = 0; s < 6 && all; ++s) {
-                        if (!(r.stage_mask >> s & 1)) continue;
-                        auto it = pack_index_.find(r.stages[s]);
-                        all = it != pack_index_.end();
-                        if (all) infos[s] = it->second;
-                    }
-                    if (all) programs.push_back(infos);
-                }
-            }
-            for (const auto& infos : programs) {
-                const ProgramTemplate* t = program_from(infos);
-                if (t->valid) prewarm_records(*t);
-            }
-        },
-        CompileQueue::Priority::later);
-}
-
-void attach_store(PipelineStore* store) { g_attached = store; }
+void attach_store(PipelineStore* store) { g_attached.store(store, std::memory_order_release); }
 
 }  // namespace nx::render::detail
 
 namespace nx::render {
 
-PipelineStats pipeline_stats() { return detail::g_attached ? detail::g_attached->stats() : PipelineStats{}; }
+PipelineStats pipeline_stats() {
+    detail::PipelineStore* s = detail::g_attached.load(std::memory_order_acquire);
+    return s ? s->stats() : PipelineStats{};
+}
 
 void wait_pipelines() {
-    if (detail::g_attached) detail::g_attached->wait_idle();
+    if (detail::PipelineStore* s = detail::g_attached.load(std::memory_order_acquire)) s->wait_idle();
+}
+
+PipelinePrebuild pipeline_prebuild() {
+    detail::PipelineStore* s = detail::g_attached.load(std::memory_order_acquire);
+    return s ? s->prebuild_progress() : PipelinePrebuild{};
 }
 
 }  // namespace nx::render

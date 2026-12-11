@@ -31,7 +31,7 @@ uint64_t fmix(uint64_t k) {
 
 // Bumped when what a hash covers or the files' layout changes: older files are then started again.
 constexpr uint32_t kHashVersion = 1;
-constexpr uint32_t kCacheVersion = 1, kJournalVersion = 1;
+constexpr uint32_t kCacheVersion = 1, kJournalVersion = 2;
 constexpr char kCacheMagic[8] = {'T', 'O', 'A', 'D', 'P', 'L', 'C', 0};
 constexpr char kJournalMagic[8] = {'T', 'O', 'A', 'D', 'P', 'L', 'K', 0};
 constexpr auto kSaveInterval = std::chrono::seconds(20);
@@ -48,8 +48,9 @@ static_assert(sizeof(CacheHeader) == 96);
 struct JournalHeader {
     char magic[8];
     uint32_t version, record_size, key_size, hash_version;
+    uint32_t caps, reserved;  // the DynamicCaps the keys were made under
 };
-static_assert(sizeof(JournalHeader) == 24);
+static_assert(sizeof(JournalHeader) == 32);
 static_assert(sizeof(KeyRecord) == 8 + 6 * sizeof(Hash128) + sizeof(PipelineKey), "KeyRecord has padding");
 constexpr size_t kRecordBytes = sizeof(KeyRecord) + 8;  // and its checksum
 
@@ -190,8 +191,9 @@ CacheRead decode_cache(std::span<const uint8_t> file, const DeviceIds& ids, std:
     return CacheRead::ok;
 }
 
-std::string encode_journal_header() {
+std::string encode_journal_header(uint32_t caps) {
     JournalHeader h{};
+    h.caps = caps;
     std::memcpy(h.magic, kJournalMagic, 8);
     h.version = kJournalVersion;
     h.record_size = uint32_t(kRecordBytes);
@@ -210,13 +212,14 @@ std::string encode_record(const KeyRecord& r) {
     return s;
 }
 
-JournalRead decode_journal(std::span<const uint8_t> file, std::vector<KeyRecord>& out) {
+JournalRead decode_journal(std::span<const uint8_t> file, uint32_t caps, std::vector<KeyRecord>& out) {
     JournalRead r;
     JournalHeader h{};
     if (file.size() < sizeof h) return r;
     std::memcpy(&h, file.data(), sizeof h);
     if (std::memcmp(h.magic, kJournalMagic, 8) != 0 || h.version != kJournalVersion ||
-        h.record_size != kRecordBytes || h.key_size != sizeof(PipelineKey) || h.hash_version != kHashVersion)
+        h.record_size != kRecordBytes || h.key_size != sizeof(PipelineKey) || h.hash_version != kHashVersion ||
+        h.caps != caps)
         return r;
     r.header_ok = true;
     size_t at = sizeof h;
@@ -297,12 +300,12 @@ void PipelineStore::open_files() {
 
         std::vector<KeyRecord> records;
         read_file(journal_path_, file);
-        const JournalRead j = decode_journal(file, records);
+        const JournalRead j = decode_journal(file, caps_.bits(), records);
         record_loaded_ = records.size();
         record_dropped_ = j.dropped;
         journal_rewrite_ = !j.header_ok || j.dropped;
         if (j.header_ok) journal_base_.assign(reinterpret_cast<const char*>(file.data()), j.good);
-        else journal_base_ = encode_journal_header();
+        else journal_base_ = encode_journal_header(caps_.bits());
         for (const KeyRecord& rec : records) {
             const Hash128 h = program_hash(rec);
             if (rec.compute) {
@@ -352,6 +355,7 @@ void PipelineStore::record(const ProgramTemplate& t, const PipelineKey* key) {
 
 void PipelineStore::tick() {
     if (const nx::gpu::ShaderPack* pack = shader_pack(); pack && !pack_started_) use_pack(pack);
+    if (prebuild_.joinable() && !prebuilding_.load(std::memory_order_acquire)) prebuild_.join();
     if (!options_.disk_cache) return;
     const auto now = std::chrono::steady_clock::now();
     if (now - last_save_ask_ < kSaveInterval) return;
@@ -446,7 +450,15 @@ PipelineStats PipelineStore::stats() const {
     s.links = links_.n, s.links_ms = links_.ms();
     s.optimized = optimized_.n, s.optimized_ms = optimized_.ms();
     s.waited = waited_.n, s.waited_ms = waited_.ms();
-    s.skipped = skipped_;
+    s.skipped = skipped_, s.substituted = substituted_;
+    s.inline_links = inline_links_.n, s.inline_links_ms = inline_links_.ms();
+    s.frames = frames_, s.waited_frames = waited_frames_, s.incomplete_frames = incomplete_frames_;
+    s.worst_frame_ms = worst_frame_ms_, s.worst_stall_ms = worst_stall_ms_;
+    s.prebuild_jobs = prebuild_total_, s.prebuild_done = prebuild_done_;
+    s.prebuild_ms = double(prebuild_ns_.load()) / 1e6;
+    s.prebuild_threads = prebuild_threads_used_;
+    if (!prebuilding_.load(std::memory_order_acquire))
+        s.manifest_states = manifest_states_, s.manifest_resolved = manifest_resolved_, s.unseen_built = unseen_built_;
     s.prewarmed = prewarmed_;
     s.recorded = recorded_count_;
     s.record_loaded = record_loaded_, s.record_dropped = record_dropped_;
@@ -457,6 +469,7 @@ PipelineStats PipelineStore::stats() const {
     s.pack_indexed = pack_indexed_.n, s.pack_index_ms = pack_indexed_.ms();
     s.dynamic_recorded = dynamic_recorded_, s.dynamic_skipped = dynamic_skipped_;
     s.library = library_;
+    s.dynamic_caps = caps_.bits();
     s.threads = queue_ ? queue_->threads() : 0;
     return s;
 }
@@ -465,13 +478,25 @@ PipelineStats PipelineStore::stats() const {
 
 PipelineOptions effective_pipeline_options() {
     PipelineOptions o = pipeline_options();
-    if (const char* v = std::getenv("TOAD_PIPELINES"); v && *v)
-        o.missing = std::string_view(v) == "skip" ? MissingPipeline::skip : MissingPipeline::wait;
+    if (const char* v = std::getenv("TOAD_PIPELINES"); v && *v) {
+        const std::string_view m(v);
+        o.missing = m == "skip" ? MissingPipeline::skip : m == "wait" ? MissingPipeline::wait : MissingPipeline::closest;
+    }
     if (env_off("TOAD_PIPELINE_CACHE")) o.disk_cache = false;
     if (env_off("TOAD_PIPELINE_LIBRARY")) o.pipeline_library = false;
+    if (env_off("TOAD_PIPELINE_DYNAMIC")) o.dynamic_state = false;
     if (env_off("TOAD_PIPELINE_PREWARM")) o.prewarm = false;
+    if (const char* v = std::getenv("TOAD_PIPELINE_MANIFEST"); v && *v) {
+        if (std::string_view(v) == "0") o.manifest = false;
+        else o.manifest_file = v;
+    }
+    if (const char* v = std::getenv("TOAD_PIPELINE_MANIFEST_OUT"); v && *v) o.manifest_out = v;
+    if (env_off("TOAD_PIPELINE_UNSEEN")) o.unseen = false;
+    if (env_off("TOAD_PIPELINE_PROGRESS")) o.progress_bar = false;
     if (const char* v = std::getenv("TOAD_PIPELINE_MODULES"); v && *v) o.prewarm_modules = *v != '0';
     if (const char* v = std::getenv("TOAD_PIPELINE_THREADS"); v && *v) o.threads = uint32_t(std::atoi(v));
+    if (const char* v = std::getenv("TOAD_PIPELINE_PREBUILD_THREADS"); v && *v)
+        o.prebuild_threads = uint32_t(std::atoi(v));
     return o;
 }
 

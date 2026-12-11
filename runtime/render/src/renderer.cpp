@@ -170,6 +170,7 @@ Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(disp
         check(vkCreateFence(gpu_.device, &fci, nullptr, &f.fence), "vkCreateFence");
     }
     store_ = std::make_unique<PipelineStore>(gpu_, effective_pipeline_options());
+    dyn_.set_caps(store_->caps());
     attach_store(store_.get());
     timing_ = std::make_unique<FrameTiming>(gpu_, frames_.size());
 }
@@ -707,6 +708,7 @@ bool Replayer::begin_pass() {
     uint32_t width = UINT32_MAX, height = UINT32_MAX, used = 0;
     pass_has_ = {};
     pass_formats_ = {};
+    pass_nvn_ = {};
     pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
     for (size_t k = 0; k < count; ++k) {
         ca[k] = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
@@ -731,6 +733,7 @@ bool Replayer::begin_pass() {
         used = static_cast<uint32_t>(k + 1);
         pass_has_[k] = true;
         pass_formats_[k] = t->gpu.format;
+        pass_nvn_[k] = t->desc.nvn_format;
         pass_samples_ = t->gpu.samples;
     }
     auto da = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
@@ -745,6 +748,7 @@ bool Replayer::begin_pass() {
         width = std::min(width, dat.width), height = std::min(height, dat.height);
         pass_has_[8] = true;
         pass_formats_[8] = depth->gpu.format;
+        pass_nvn_[8] = depth->desc.nvn_format;
         pass_samples_ = depth->gpu.samples;
     }
     if (!used && !pass_has_[8]) return false;
@@ -935,6 +939,7 @@ void Replayer::present(TextureId id, uint64_t ticket) {
         vkCmdResolveImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rr);
     }
+    draw_progress(dst);  // while pipelines are being built ahead (pipeline.cpp)
     barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     record_dumps(presents_seen_);  // (this present's number)
     PresentFrame shown{dst.image, dst.view, dst.width, dst.height, format};
@@ -943,6 +948,7 @@ void Replayer::present(TextureId id, uint64_t ticket) {
     // The frame's shape stays the game's (a filter may shrink each axis on its own: stretch).
     display_.present_image(shown.image, shown.view, shown.width, shown.height, float(dst.width) / float(dst.height),
                            shown.height);
+    store_->end_frame();
     const uint64_t count = inbox().presents.fetch_add(1, std::memory_order_release) + 1;
     if (stats_on_ && (count & (count - 1)) == 0) log_stats(count);
     shown_next_ ^= 1;

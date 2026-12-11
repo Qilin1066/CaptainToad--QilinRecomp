@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <random>
 #include <thread>
@@ -94,7 +95,8 @@ void test_files() {
     expect(decode_cache(bytes_of(old), ids, back) == CacheRead::old_version, "cache file: another version");
 
     // The journal.
-    std::string journal = encode_journal_header();
+    constexpr uint32_t kCaps = 0x41;
+    std::string journal = encode_journal_header(kCaps);
     std::vector<KeyRecord> records(5);
     for (size_t k = 0; k < records.size(); ++k) {
         records[k].stage_mask = 0x11;
@@ -103,25 +105,73 @@ void test_files() {
         journal += encode_record(records[k]);
     }
     std::vector<KeyRecord> got;
-    JournalRead j = decode_journal(bytes_of(journal), got);
+    JournalRead j = decode_journal(bytes_of(journal), kCaps, got);
     expect(j.header_ok && j.dropped == 0 && j.good == journal.size() && got.size() == 5, "journal: round trip");
     expect(got.size() == 5 && std::memcmp(&got[3], &records[3], sizeof(KeyRecord)) == 0, "journal: records intact");
     expect(program_hash(got[0]) == program_hash(records[0]) && !(program_hash(got[0]) == program_hash(got[1])),
            "journal: program hashes");
-    const size_t record = (journal.size() - encode_journal_header().size()) / 5;
+    const size_t record = (journal.size() - encode_journal_header(kCaps).size()) / 5;
     got.clear();
-    j = decode_journal(bytes_of(journal).first(journal.size() - 3), got);
+    j = decode_journal(bytes_of(journal).first(journal.size() - 3), kCaps, got);
     expect(j.header_ok && got.size() == 4 && j.dropped == 1, "journal: the last record cut short is dropped");
     std::string bad = journal;
-    bad[encode_journal_header().size() + 2 * record + 40] ^= 1;
+    bad[encode_journal_header(kCaps).size() + 2 * record + 40] ^= 1;
     got.clear();
-    j = decode_journal(bytes_of(bad), got);
-    expect(j.header_ok && got.size() == 2 && j.dropped == 3 && j.good == encode_journal_header().size() + 2 * record,
+    j = decode_journal(bytes_of(bad), kCaps, got);
+    expect(j.header_ok && got.size() == 2 && j.dropped == 3 && j.good == encode_journal_header(kCaps).size() + 2 * record,
            "journal: kept up to a damaged record");
     bad = journal;
     bad[9] ^= 1;  // version
     got.clear();
-    expect(!decode_journal(bytes_of(bad), got).header_ok && got.empty(), "journal: another version started again");
+    expect(!decode_journal(bytes_of(bad), kCaps, got).header_ok && got.empty(), "journal: another version started again");
+    got.clear();
+    expect(!decode_journal(bytes_of(journal), kCaps ^ 1, got).header_ok && got.empty(),
+           "journal: keys made under other dynamic states started again");
+
+    // The pipeline manifest: a round trip, merging, and damage refused.
+    Manifest m;
+    for (uint8_t k = 0; k < 3; ++k) {
+        Manifest::Program p{};
+        p[0][0] = uint8_t(k + 1), p[0][15] = 0xab;  // vertex
+        p[4][3] = uint8_t(k + 7);                   // fragment
+        if (k == 2) p[3][1] = 0x55;                 // geometry
+        m.programs.push_back(p);
+    }
+    PipelineDesc d1;
+    d1.color_nvn[0] = 0x25, d1.depth_nvn = 0x3c, d1.topology = 3, d1.minus_w = 1, d1.blend_enable = 1, d1.masks = 0xF;
+    d1.blend[0] = {5, 6, 5, 6, 1, 1};
+    d1.attribs[0] = {0x2e, 0, 0}, d1.attribs[1] = {0x25, 1, 16}, d1.attribs[31] = {0x2e, 15, 0x40}, d1.instanced = 2;
+    PipelineDesc d2 = d1;
+    d2.polygon_mode = 1, d2.samples = 4, d2.logic_op_enable = 1, d2.logic_op = 6, d2.alpha_to_coverage = 1;
+    d2.color_nvn[7] = 0x38;
+    m.states = {d1, d2, PipelineDesc{}};
+    m.draws = {{0, 0}, {1, 1}, {0, 1}, {1, 2}};  // program 2: named, never drawn
+    const std::string text = encode_manifest(m);
+    Manifest back_m;
+    std::string error;
+    expect(parse_manifest(text, back_m, error) && back_m.programs == m.programs && back_m.draws == m.draws &&
+               back_m.states.size() == 3 && !std::memcmp(back_m.states.data(), m.states.data(), 3 * sizeof(PipelineDesc)),
+           "manifest: round trip");
+    expect(encode_manifest(back_m) == text, "manifest: written the same again");
+    Manifest merged = back_m;
+    Manifest more;
+    more.programs = {m.programs[1], m.programs[0]};
+    more.states = {d2, d1};
+    more.draws = {{0, 0}, {1, 1}, {0, 1}};  // as (1,1), (0,0) and (1,0) there: only the last is new
+    merge_manifest(merged, more);
+    expect(merged.programs.size() == 3 && merged.states.size() == 3 && merged.draws.size() == 5 &&
+               merged.draws.back() == std::make_pair(1u, 0u),
+           "manifest: merging adds only what's new, after what was there");
+    expect(parse_manifest("", back_m, error) && back_m.empty(), "manifest: an empty one");
+    for (const char* bad_text :
+         {"toad-pipelines 2\n", "p - - - - -\n", "toad-pipelines 1\np 12 - - - -\n", "toad-pipelines 1\ns x=1\n",
+          "toad-pipelines 1\ns c8=1\n", "toad-pipelines 1\nd 0 0\n", "toad-pipelines 1\ns b0=1,2\n",
+          "toad-pipelines 1\nq\n"}) {
+        expect(!parse_manifest(bad_text, back_m, error) && back_m.empty() && !error.empty(),
+               "manifest: a damaged one refused");
+    }
+    std::string cut = text.substr(0, text.size() - 4);  // the last draw's state index cut off
+    expect(!parse_manifest(cut, back_m, error), "manifest: cut short refused");
 }
 
 // ---- 2. the queue -------------------------------------------------------------------------------------------------
@@ -274,8 +324,9 @@ struct Offscreen {
     }
 
     // The three quads with `pipeline` over grey; the pixels. `dyn`: the delta's record of commands (checked).
+    // `full`: the key's states the device sets per draw (dyn's caps), for a pipeline made from its canonical key.
     std::vector<uint8_t> draw(const ProgramTemplate& t, VkPipeline pipeline, DynamicStates& dyn,
-                              std::vector<uint32_t>& commands) {
+                              std::vector<uint32_t>& commands, const PipelineKey* full = nullptr) {
         VkDescriptorSet set = VK_NULL_HANDLE;
         auto dai = toad_test::make<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
         dai.descriptorPool = dpool;
@@ -322,6 +373,10 @@ struct Offscreen {
         v.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         v.depth_compare = VK_COMPARE_OP_ALWAYS;
         for (auto& op : v.stencil_op) op[0] = op[1] = op[2] = VK_STENCIL_OP_KEEP, op[3] = VK_COMPARE_OP_ALWAYS;
+        if (full) {
+            dynamic_from_key(*full, v);
+            v.strides[0] = 32;
+        }
         commands.push_back(dyn.apply(cmd, v));
         vkCmdDraw(cmd, 6, 1, 0, 0);
         commands.push_back(dyn.apply(cmd, v));  // the same: nothing
@@ -378,6 +433,7 @@ void test_store(const std::filesystem::path& folder) {
     PipelineOptions o;
     o.folder = (folder / "store").string();
     o.prewarm = false;
+    o.missing = MissingPipeline::wait;
     {
         Offscreen off(dev.gpu);
         DynamicStates dyn;
@@ -426,8 +482,103 @@ void test_store(const std::filesystem::path& folder) {
                         fast_ms, second_ms, s.links ? s.links_ms / double(s.links) : 0.0,
                         s.optimized ? s.optimized_ms / double(s.optimized) : 0.0);
         }
+
+        // Never waiting: a missing pipeline is queued first and the draw skipped, or drawn with the closest one built
+        // (blend factors may differ; which targets blend and which channels are written may not).
+        PipelineOptions co = o;
+        co.missing = MissingPipeline::closest;
+        co.folder = (folder / "store-closest").string();
+        PipelineStore cs(dev.gpu, co, 0);
+        const ProgramTemplate* ct = cs.program(stages);
+        const PipelineKey a = blended_key(*ct);
+        PipelineKey b = a, c = a;
+        b.blend[0] = {1, 2, 2, 2, 2, 1, 1, 0xF};
+        c.blend[0] = {0, 0, 0, 0, 0, 0, 0, 0xF};
+        expect(!cs.graphics(*ct, a, waiting, retired) && waiting, "closest: nothing of the program built yet: skipped");
+        cs.wait_idle();
+        const VkPipeline pa = cs.graphics(*ct, a, waiting, retired);
+        expect(pa && !waiting, "closest: built by a worker, there at the next draw");
+        expect(cs.graphics(*ct, b, waiting, retired) == pa && !waiting && cs.stats().substituted == 1,
+               "closest: other blend factors drawn with the one built meanwhile");
+        expect(!cs.graphics(*ct, c, waiting, retired) && waiting, "closest: no stand-in that blends where it shouldn't");
+        cs.wait_idle();
+        const VkPipeline pb = cs.graphics(*ct, b, waiting, retired);
+        const PipelineStats cst = cs.stats();
+        expect(pb && pb != pa && cst.waited == 0 && cst.skipped == 2, "closest: its own once built, and no draw waited");
+        if (dev.library) {
+            PipelineOptions lo = co;
+            lo.folder = (folder / "store-inline").string();
+            PipelineStore ls(dev.gpu, lo, 1);
+            const ProgramTemplate* lt = ls.program(stages);
+            expect(!ls.graphics(*lt, blended_key(*lt), waiting, retired) && waiting,
+                   "library: a program's first state is compiled by a worker");
+            ls.wait_idle();
+            PipelineKey lb = blended_key(*lt);
+            lb.blend[0] = {1, 2, 2, 2, 2, 1, 1, 0xF};
+            const VkPipeline linked_now = ls.graphics(*lt, lb, waiting, retired);
+            const PipelineStats lst = ls.stats();
+            expect(linked_now && !waiting && lst.inline_links == 1 && lst.waited == 0,
+                   "library: another state of a built program linked at once, no compile, no wait");
+            std::printf("pipeline_test: library: a link made at the draw %.3f ms\n",
+                        lst.inline_links ? lst.inline_links_ms / double(lst.inline_links) : 0.0);
+        }
     }
     dev.destroy();
+
+    // A device that sets blend state and vertex input per draw: one pipeline for every blend state, drawing what a
+    // pipeline with the state compiled in draws.
+    toad_test::OwnDevice dd;
+    if (!dd.create(true, true) || !dd.dynamic) {
+        std::puts("pipeline_test: no device with the extended dynamic states: those tests skipped");
+        dd.destroy();
+        return;
+    }
+    {
+        Offscreen off(dd.gpu);
+        std::vector<uint32_t> commands;
+        PipelineOptions so = o;
+        so.dynamic_state = false;
+        so.folder = (folder / "store-static").string();
+        PipelineStore fixed(dd.gpu, so, 0);
+        PipelineOptions dop = o;
+        dop.folder = (folder / "store-dynamic").string();
+        PipelineStore dyn_store(dd.gpu, dop, 0);
+        const DynamicCaps caps = dyn_store.caps();
+        expect(caps.blend && caps.vertex_input && caps.alpha_to_coverage && !fixed.caps().blend,
+               "dynamic: the device's dynamic states in use (and not when turned off)");
+        const ProgramTemplate* ft = fixed.program(stages);
+        const ProgramTemplate* dt = dyn_store.program(stages);
+        bool waiting = false;
+        VkPipeline retired = VK_NULL_HANDLE;
+        PipelineKey full_a = blended_key(*dt), full_b = full_a;
+        full_b.blend[0] = {1, 2, 2, 2, 2, 1, 1, 0x7};
+        full_b.attribs[1].offset = 16;  // (the same layout, set per draw)
+        DynamicStates plain_dyn, dyn(caps);
+        const auto ref_a = off.draw(*ft, fixed.graphics(*ft, full_a, waiting, retired), plain_dyn, commands);
+        const auto ref_b = off.draw(*ft, fixed.graphics(*ft, full_b, waiting, retired), plain_dyn, commands);
+        commands.clear();
+        const VkPipeline one = dyn_store.graphics(*dt, canonical(full_a, caps), waiting, retired);
+        const auto px_a = off.draw(*dt, one, dyn, commands, &full_a);
+        expect(commands == std::vector<uint32_t>({caps.commands(), 0, 1}),
+               "dynamic delta: the full set with the device's states, then nothing, then the one change");
+        const auto px_b = off.draw(*dt, dyn_store.graphics(*dt, canonical(full_b, caps), waiting, retired), dyn,
+                                   commands, &full_b);
+        expect(px_a == ref_a && px_b == ref_b && ref_a != ref_b,
+               "dynamic: blend state set per draw draws what it does compiled in");
+        expect(dyn_store.stats().graphics == 1 && fixed.stats().graphics == 2,
+               "dynamic: one pipeline for both blend states");
+        if (dd.library) {
+            PipelineOptions lo = dop;
+            lo.folder = (folder / "store-dynamic-library").string();
+            PipelineStore linked(dd.gpu, lo, 1);
+            const ProgramTemplate* lt = linked.program(stages);
+            const auto lpx = off.draw(*lt, linked.graphics(*lt, canonical(full_b, caps), waiting, retired), dyn,
+                                      commands, &full_b);
+            expect(lpx == ref_b, "dynamic: linked from libraries, the same pixels");
+            linked.wait_idle();
+        }
+    }
+    dd.destroy();
 }
 
 // ---- 4. the renderer --------------------------------------------------------------------------------------------
@@ -436,7 +587,45 @@ constexpr uint32_t kRgba8 = 0x25, kRgba32f = 0x2e;
 constexpr TextureId kWindow = 0x1000, kSide = 0x2000;
 constexpr ProgramId kFlat = 1;
 constexpr int kStates = 64;
-constexpr uint64_t kPipelines = kStates * 2;  // each state opaque and blended (the strip reuses one)
+// Without dynamic blend state: one pipeline per blended state, and one for all the opaque draws (a target that doesn't
+// blend has no blend factors in the key).
+constexpr uint64_t kPipelines = kStates + 1;
+
+// A shader pack's record (the layout tools/gpu/shader_xlate writes) and the pack.
+std::vector<uint32_t> pack_record(nx::gpu::Stage stage, uint32_t input_mask, uint32_t outputs,
+                                  std::span<const nx::gpu::UniformBuffer> ubs, const std::vector<uint32_t>& spirv) {
+    std::vector<uint32_t> w = {uint32_t(stage), 0, 0, 0, 0, 0, outputs, 0, input_mask, 0, 0, 0, 0, 0, 0, 0,
+                               uint32_t(ubs.size()), 0, 0, 0, uint32_t(spirv.size())};
+    for (const nx::gpu::UniformBuffer& u : ubs) w.insert(w.end(), {u.set, u.binding, u.slot, u.flags});
+    w.insert(w.end(), spirv.begin(), spirv.end());
+    return w;
+}
+
+std::vector<uint8_t> make_pack(const std::map<nx::gpu::ShaderKey, std::vector<uint32_t>>& records) {
+    std::vector<uint8_t> out = {'T', 'O', 'A', 'D', 'S', 'P', 'V', '1'};
+    auto put = [&](const auto& v) {
+        const auto* b = reinterpret_cast<const uint8_t*>(&v);
+        out.insert(out.end(), b, b + sizeof v);
+    };
+    put(uint32_t(1)), put(uint32_t(records.size())), put(uint64_t(0));
+    std::vector<std::pair<uint64_t, uint32_t>> where;
+    for (const auto& [key, words] : records) {
+        while (out.size() % 8) out.push_back(0);
+        where.emplace_back(out.size(), uint32_t(words.size() * 4));
+        const auto* b = reinterpret_cast<const uint8_t*>(words.data());
+        out.insert(out.end(), b, b + words.size() * 4);
+    }
+    while (out.size() % 8) out.push_back(0);
+    const uint64_t index = out.size();
+    std::memcpy(out.data() + 16, &index, 8);
+    size_t k = 0;
+    for (const auto& [key, words] : records) {
+        out.insert(out.end(), key.begin(), key.end());
+        put(where[k].first), put(where[k].second), put(uint32_t(0));
+        ++k;
+    }
+    return out;
+}
 
 std::shared_ptr<const CommandList> list(std::vector<Command> commands) {
     auto l = std::make_shared<CommandList>();
@@ -450,6 +639,8 @@ std::shared_ptr<const CommandList> list(std::vector<Command> commands) {
 struct Scene {
     std::vector<uint32_t> vert, frag;  // the test's shaders, each run's own (a nonce)
     nx::gpu::ShaderInfo vs, fs;
+    const nx::gpu::ShaderInfo* pack_vs = nullptr;  // the same stages from a shader pack, when set
+    const nx::gpu::ShaderInfo* pack_fs = nullptr;
     std::vector<float> vertices;
     alignas(16) float tint[4] = {1, 1, 1, 1};
     std::vector<Command> commands;
@@ -499,7 +690,7 @@ struct Scene {
     }
 
     void create() const {
-        const ShaderStage stages[] = {{&vs, nullptr}, {&fs, nullptr}};
+        const ShaderStage stages[] = {{pack_vs ? pack_vs : &vs, nullptr}, {pack_fs ? pack_fs : &fs, nullptr}};
         create_program(kFlat, stages);
     }
     void submit_frame() const {
@@ -537,12 +728,16 @@ Run run(qilin::host::Display& display, const Scene& scene, const PipelineOptions
     Run r;
     r.first_ms = scene.frame();
     r.frames = 1;
-    for (uint64_t skipped = pipeline_stats().skipped; r.frames < 100; ++r.frames) {
-        if (o.missing == MissingPipeline::skip) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    auto incomplete = [] {
+        const PipelineStats s = pipeline_stats();
+        return s.skipped + s.substituted;
+    };
+    for (uint64_t before = incomplete(); r.frames < 100; ++r.frames) {
+        if (o.missing != MissingPipeline::wait) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         r.steady_ms = scene.frame();
-        const uint64_t now = pipeline_stats().skipped;
-        if (now == skipped) break;  // a frame with nothing skipped
-        skipped = now;
+        const uint64_t now = incomplete();
+        if (now == before) break;  // a frame with every draw drawn with its own pipeline
+        before = now;
     }
     r.steady_ms = scene.frame();
     r.pixels = display.read_back();
@@ -554,16 +749,18 @@ Run run(qilin::host::Display& display, const Scene& scene, const PipelineOptions
 void report(const char* what, const Run& r) {
     const PipelineStats& s = r.stats;
     std::printf("pipeline_test: %-34s first frame %7.2f ms (steady %.2f), %d frame(s); built %llu (%.1f ms, slowest "
-                "%.2f), waited %llu, skipped %llu, prewarmed %llu, cache in %llu bytes (%.2f ms), records %llu+%llu, "
-                "dynamic %llu recorded / %llu left out; %s (libraries %llu, links %llu, optimized %llu), pixels %016llx\n",
+                "%.2f), waited %llu, skipped %llu, stood in %llu, linked at once %llu, prewarmed %llu, cache in %llu "
+                "bytes (%.2f ms), records %llu+%llu, dynamic %llu recorded / %llu left out; %s (libraries %llu, links "
+                "%llu, optimized %llu), dynamic states %#x, pixels %016llx\n",
                 what, r.first_ms, r.steady_ms, r.frames, static_cast<unsigned long long>(s.graphics), s.graphics_ms,
                 s.slowest_ms, static_cast<unsigned long long>(s.waited), static_cast<unsigned long long>(s.skipped),
+                static_cast<unsigned long long>(s.substituted), static_cast<unsigned long long>(s.inline_links),
                 static_cast<unsigned long long>(s.prewarmed), static_cast<unsigned long long>(s.cache_loaded_bytes),
                 s.cache_load_ms, static_cast<unsigned long long>(s.record_loaded),
                 static_cast<unsigned long long>(s.recorded), static_cast<unsigned long long>(s.dynamic_recorded),
                 static_cast<unsigned long long>(s.dynamic_skipped), s.library ? "library" : "whole pipelines",
                 static_cast<unsigned long long>(s.libraries), static_cast<unsigned long long>(s.links),
-                static_cast<unsigned long long>(s.optimized),
+                static_cast<unsigned long long>(s.optimized), s.dynamic_caps,
                 static_cast<unsigned long long>(hash64(r.pixels.data(), r.pixels.size())));
 }
 
@@ -599,9 +796,15 @@ void test_renderer(const std::filesystem::path& folder) {
 
     const uint32_t nonce = uint32_t(std::random_device{}());
     const Scene scene(nonce);
+    // The path before the store learned not to wait (the reference): every draw waits for its pipeline, no state
+    // set per draw beyond Vulkan 1.3's.
     PipelineOptions none;
     none.disk_cache = false;
-    PipelineOptions disk;
+    none.missing = MissingPipeline::wait;
+    none.dynamic_state = false;
+    none.progress_bar = false;
+    PipelineOptions disk = none;
+    disk.disk_cache = true;
     disk.folder = (folder / "renderer").string();
     PipelineOptions no_prewarm = disk;
     no_prewarm.prewarm = false;
@@ -695,12 +898,105 @@ void test_renderer(const std::filesystem::path& folder) {
         std::vector<uint8_t> k;
         std::vector<KeyRecord> recs;
         read_file(keys, k);
-        const JournalRead j = decode_journal(k, recs);
+        const JournalRead j = decode_journal(k, 0, recs);
         expect(j.header_ok && j.dropped == 0 && recs.size() == kPipelines,
                "renderer: the record written whole again");
         const Run healed = run(display, scene, disk, true);
         expect(!healed.stats.cache_rejected && healed.stats.cache_loaded_bytes > 0 && healed.pixels == cold.pixels,
                "renderer: the cache written whole again");
+    }
+
+    // Each kind of device, cold (no cache, shaders the driver hasn't seen): never a wait, and the picture the
+    // reference path draws once every pipeline is in.
+    struct Class {
+        const char* name;
+        bool dynamic, library;
+    };
+    static constexpr Class kClasses[] = {{"dynamic states and library", true, true},
+                                         {"dynamic states, no library", true, false},
+                                         {"library, Vulkan 1.3's dynamic states", false, true},
+                                         {"Vulkan 1.3 only", false, false}};
+    uint32_t n = 20;
+    for (const Class& c : kClasses) {
+        const Scene cold_scene(nonce + n++);
+        PipelineOptions co = none;
+        co.missing = MissingPipeline::closest;
+        co.dynamic_state = c.dynamic, co.pipeline_library = c.library;
+        const Run got = run(display, cold_scene, co, false);
+        const Run ref = run(display, cold_scene, none, false);
+        const std::string what = std::string("cold, ") + c.name;
+        report(what.c_str(), got);
+        expect(got.stats.waited == 0 && got.stats.waited_frames == 0, "renderer: no device class ever waits");
+        expect(got.pixels == ref.pixels, "renderer: every device class ends with the reference picture");
+    }
+
+    // A cold install with the pipeline manifest: a run recording it (the shader pack names the stages), then each kind
+    // of device building it ahead: every draw of the first frame drawn, none waiting, the reference picture.
+    {
+        Scene recorded(nonce + 40), unseen(nonce + 41);
+        nx::gpu::ShaderKey skeys[4]{};
+        for (uint8_t k = 0; k < 4; ++k) skeys[k][0] = uint8_t(0x10 + k), skeys[k][15] = uint8_t(nonce);
+        std::map<nx::gpu::ShaderKey, std::vector<uint32_t>> records;
+        records[skeys[0]] = pack_record(nx::gpu::Stage::vertex, 3, 0, {}, recorded.vert);
+        records[skeys[1]] = pack_record(nx::gpu::Stage::fragment, 0, 0xF, kTint, recorded.frag);
+        records[skeys[2]] = pack_record(nx::gpu::Stage::vertex, 3, 0, {}, unseen.vert);
+        records[skeys[3]] = pack_record(nx::gpu::Stage::fragment, 0, 0xF, kTint, unseen.frag);
+        auto pack = nx::gpu::ShaderPack::from_bytes(make_pack(records));
+        expect(pack.has_value(), "manifest: the test's shader pack");
+        if (!pack) return;
+        recorded.pack_vs = *pack->find(skeys[0]), recorded.pack_fs = *pack->find(skeys[1]);
+        unseen.pack_vs = *pack->find(skeys[2]), unseen.pack_fs = *pack->find(skeys[3]);
+        use_shader_pack(&*pack);
+
+        const auto file = folder / "game.manifest";
+        PipelineOptions rec = none;
+        rec.manifest_out = file.string();
+        const Run reference = run(display, recorded, rec, false);
+        Manifest m;
+        std::vector<uint8_t> bytes;
+        std::string error;
+        expect(read_file(file, bytes) &&
+                   parse_manifest({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, m, error) &&
+                   m.programs.size() == 1 && m.draws.size() >= kPipelines,
+               "manifest: recorded by a run (one program, its states)");
+        const Run rerun = run(display, recorded, rec, false);  // the same states again: nothing new
+        Manifest m2;
+        read_file(file, bytes);
+        parse_manifest({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, m2, error);
+        expect(m2.draws.size() == m.draws.size() && rerun.pixels == reference.pixels, "manifest: merged, not repeated");
+        // A program the game's archives pair but no run drew.
+        std::string text(bytes.begin(), bytes.end());
+        text += "p " + nx::gpu::to_hex(skeys[2]) + " - - - " + nx::gpu::to_hex(skeys[3]) + "\n";
+        std::ofstream(file, std::ios::binary) << text;
+        std::printf("pipeline_test: manifest: %zu states of %zu draws, %llu bytes\n", m.states.size(),
+                    m.draws.size(), static_cast<unsigned long long>(text.size()));
+
+        for (const Class& c : kClasses) {
+            PipelineOptions pre = none;
+            pre.missing = MissingPipeline::closest;
+            pre.dynamic_state = c.dynamic, pre.pipeline_library = c.library;
+            pre.manifest_file = file.string();
+            pre.progress_bar = false;
+            const Run got = run(display, recorded, pre, true);
+            const std::string what = std::string("built ahead, ") + c.name;
+            report(what.c_str(), got);
+            std::printf("pipeline_test:   prebuild %llu jobs in %.1f ms; manifest %llu of %llu resolved, %llu unseen\n",
+                        static_cast<unsigned long long>(got.stats.prebuild_jobs), got.stats.prebuild_ms,
+                        static_cast<unsigned long long>(got.stats.manifest_resolved),
+                        static_cast<unsigned long long>(got.stats.manifest_states),
+                        static_cast<unsigned long long>(got.stats.unseen_built));
+            expect(got.stats.manifest_resolved == m.draws.size() && got.stats.unseen_built == 1,
+                   "manifest: every state resolved, the unseen program built in its likeliest state");
+            expect(got.frames == 1 && got.stats.waited == 0 && got.stats.skipped == 0 && got.stats.substituted == 0,
+                   "manifest: built ahead, the first frame draws everything, nothing waits");
+            expect(got.pixels == reference.pixels, "manifest: built ahead, the reference picture");
+            const Run other = run(display, unseen, pre, true);
+            expect(other.stats.waited == 0, "manifest: a program no run drew never waits either");
+            if (c.library)
+                expect(other.stats.skipped == 0 && other.stats.substituted == 0 && other.frames == 1,
+                       "manifest: with the library, a program no run drew links any state at once");
+        }
+        use_shader_pack(nullptr);
     }
 }
 

@@ -6,12 +6,31 @@
 // as they were. So the values recorded last are still in force unless something else set them: a new command buffer
 // (begin_frame), or a pipeline of the renderer's own with fewer dynamic states (the masked clear). Both call
 // invalidate(), and the next draw records the whole set again.
+//
+// Beyond Vulkan 1.3's dynamic states, a device may set more per draw (the host's optional dynamic states,
+// DynamicCaps): those values then stay out of the pipeline key (canonical() in pipeline_key.hpp), so one pipeline
+// serves all of them, and are recorded here with the rest.
 #include <cstdint>
 #include <cstring>
 
 #include "qilin/host/vulkan.hpp"
 
 namespace nx::render::detail {
+
+// What the renderer sets per draw beyond Vulkan 1.3's dynamic states, as the device allows.
+struct DynamicCaps {
+    bool blend = false;              // blend enable, equation and write mask (VK_EXT_extended_dynamic_state3)
+    bool logic = false;              // the logic op and its enable
+    bool polygon = false;            // the polygon mode
+    bool alpha_to_coverage = false;  //
+    bool clip = false;               // clip space depth -1..1 (VK_EXT_depth_clip_control's negativeOneToOne)
+    bool topology = false;           // any topology with any pipeline (dynamicPrimitiveTopologyUnrestricted)
+    bool vertex_input = false;       // the vertex attributes and bindings (VK_EXT_vertex_input_dynamic_state)
+    uint32_t bits() const;           // one bit each, in this order (the journal's header keeps them)
+    uint32_t commands() const;       // the commands of a full set
+};
+// The device's (the host enabled them), unless `allowed` is false.
+DynamicCaps dynamic_caps(const qilin::host::Gpu& gpu, bool allowed);
 
 // The values, as Vulkan takes them. Value-initialized and compared as bytes (no padding: 4-byte members only).
 struct DynamicValues {
@@ -25,21 +44,41 @@ struct DynamicValues {
     uint32_t depth_test = 0, depth_write = 0, depth_compare = 0, bounds_test = 0, stencil_test = 0;
     uint32_t stencil_op[2][4]{};  // fail, pass, depth fail, compare; front, back
     uint32_t bias_enable = 0, discard = 0, restart = 0;
+
+    // DynamicCaps' (recorded only with them).
+    struct Blend {
+        uint32_t enable = 0;
+        uint32_t src_rgb = 0, dst_rgb = 0, op_rgb = 0, src_a = 0, dst_a = 0, op_a = 0;  // VkColorBlendEquationEXT's
+        uint32_t mask = 0;
+    };
+    uint32_t color_count = 0;  // the pipeline's colour attachments (the blend states set)
+    Blend blend[8]{};
+    uint32_t logic_enable = 0, logic_op = 0;
+    uint32_t polygon_mode = 0, alpha_to_coverage = 0, negative_one_to_one = 0;
+    struct Attrib {
+        uint32_t format = 0, binding = 0, offset = 0;  // format 0: location unused
+    };
+    Attrib attribs[32]{};
+    uint32_t strides[17]{};    // by binding (16: the zero buffer's)
+    uint32_t bindings = 0;     // bit per binding used
+    uint32_t instanced = 0;    // bit per binding read per instance
 };
 
 class DynamicStates {
 public:
+    explicit DynamicStates(DynamicCaps caps = {}) : caps_(caps) {}
+    void set_caps(DynamicCaps caps) { caps_ = caps, valid_ = false; }
+    const DynamicCaps& caps() const { return caps_; }
     void invalidate() { valid_ = false; }
     // Records what differs from the last call's values (all of it after invalidate()). Returns the commands recorded.
     uint32_t apply(VkCommandBuffer cmd, const DynamicValues& v);
-    uint64_t recorded() const { return recorded_; }
-    uint64_t skipped() const { return skipped_; }
-    static constexpr uint32_t kCommands = 24;  // a full set
+    uint32_t commands() const { return caps_.commands(); }  // a full set
+    static constexpr uint32_t kCommands = 24;               // a full set of Vulkan 1.3's
 
 private:
+    DynamicCaps caps_;
     bool valid_ = false;
     DynamicValues last_{};
-    uint64_t recorded_ = 0, skipped_ = 0;
 };
 
 }  // namespace nx::render::detail

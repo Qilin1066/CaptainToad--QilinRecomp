@@ -4,8 +4,18 @@ if(NOT TARGET qilin_host OR NOT TARGET toad_gpu)
     return()
 endif()
 
+# The pipeline manifest (src/pipeline_store.hpp) is built into the library as text.
+set(TOAD_PIPELINE_MANIFEST ${CMAKE_CURRENT_SOURCE_DIR}/data/pipelines.manifest)
+set(TOAD_PIPELINE_MANIFEST_CPP ${CMAKE_CURRENT_BINARY_DIR}/pipeline_manifest_data.cpp)
+add_custom_command(OUTPUT ${TOAD_PIPELINE_MANIFEST_CPP}
+                   COMMAND ${CMAKE_COMMAND} -DIN=${TOAD_PIPELINE_MANIFEST} -DOUT=${TOAD_PIPELINE_MANIFEST_CPP}
+                           -P ${CMAKE_CURRENT_SOURCE_DIR}/embed_manifest.cmake
+                   DEPENDS ${TOAD_PIPELINE_MANIFEST} ${CMAKE_CURRENT_SOURCE_DIR}/embed_manifest.cmake
+                   COMMENT "Embedding the pipeline manifest" VERBATIM)
+
 add_library(toad_render STATIC src/renderer.cpp src/draw.cpp src/debug.cpp src/pipeline.cpp src/texture_data.cpp
-            src/pipeline_cache.cpp src/pipeline_async.cpp src/dynamic_state.cpp src/timing.cpp)
+            src/pipeline_cache.cpp src/pipeline_async.cpp src/pipeline_key.cpp src/pipeline_prebuild.cpp
+            src/dynamic_state.cpp src/timing.cpp ${TOAD_PIPELINE_MANIFEST_CPP})
 target_include_directories(toad_render PUBLIC include PRIVATE src)
 target_link_libraries(toad_render PUBLIC qilin_host toad_gpu PRIVATE qilin_warnings)
 
