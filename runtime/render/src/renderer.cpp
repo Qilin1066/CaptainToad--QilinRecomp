@@ -31,7 +31,6 @@
 
 namespace nx::render::detail {
 
-using qilin::host::Buffer;
 using qilin::host::check;
 
 namespace {
@@ -101,6 +100,7 @@ ViewRetired g_view_retired;       // set_view_retired (main thread only)
 
 Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(display.gpu()) {
     configure(gpu_.physical, gpu_.bc, gpu_.astc_ldr);
+    memory_ = std::make_unique<MemoryPool>(gpu_);
     const char* stats = std::getenv("TOAD_RENDER_STATS");
     stats_on_ = stats && *stats && *stats != '0';
     const char* trace = std::getenv("TOAD_RENDER_TRACE");
@@ -191,20 +191,28 @@ Replayer::~Replayer() {
     feedback_copies_.clear();
     destroy_pipeline_objects();
     for (Frame& f : frames_) {
-        for (std::vector<Buffer>* v : {&f.chunks, &f.staging, &f.staging_spare, &f.big, &f.big_spare})
-            for (Buffer& b : *v) b.destroy(gpu_);
+        for (std::vector<PoolBuffer>* v : {&f.chunks, &f.staging, &f.staging_spare, &f.big, &f.big_spare})
+            for (PoolBuffer& b : *v) memory_->destroy(b);
+        for (VkSampler sm : f.retired_samplers) vkDestroySampler(gpu_.device, sm, nullptr);
         for (VkDescriptorPool dp : f.pools) vkDestroyDescriptorPool(gpu_.device, dp, nullptr);
         vkDestroyFence(gpu_.device, f.fence, nullptr);
     }
     vkDestroyCommandPool(gpu_.device, pool_, nullptr);
 }
 
-Buffer Replayer::spare_buffer(std::vector<Buffer>& spare, VkDeviceSize size, VkBufferUsageFlags usage, bool readable) {
+PoolBuffer Replayer::host_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readable) {
+    PoolBuffer b;
+    check(memory_->host_buffer(size, usage, readable, b), "vkAllocateMemory (a buffer)");
+    return b;
+}
+
+PoolBuffer Replayer::spare_buffer(std::vector<PoolBuffer>& spare, VkDeviceSize size, VkBufferUsageFlags usage,
+                                  bool readable) {
     auto best = spare.end();
     for (auto it = spare.begin(); it != spare.end(); ++it)
         if (it->size >= size && it->size / 2 <= size && (best == spare.end() || it->size < best->size)) best = it;
-    if (best == spare.end()) return readable ? Buffer::host_readable(gpu_, size, usage) : Buffer::host_visible(gpu_, size, usage);
-    const Buffer b = *best;
+    if (best == spare.end()) return host_buffer(size, usage, readable);
+    const PoolBuffer b = *best;
     spare.erase(best);
     return b;
 }
@@ -255,7 +263,7 @@ void Replayer::copy_back_targets() {
                                nx::gpu::Surface{d.width, d.height, 1, t.format.bytes, d.block_height_log2, 0}, d.stride};
         const uint64_t need = d.stride ? uint64_t(d.stride) * (d.height - 1) + row : nx::gpu::block_linear_size(back.surface);
         if (need > d.storage_size || (d.stride && d.stride < row)) continue;
-        Buffer staging = spare_buffer(f.staging_spare, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+        PoolBuffer staging = spare_buffer(f.staging_spare, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
         if (!staging.mapped) continue;
         barrier(t.gpu, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy region{};
@@ -319,7 +327,7 @@ void Replayer::reap(Frame& f) {
     for (VkBufferView v : f.buffer_views) vkDestroyBufferView(gpu_.device, v, nullptr);
     f.buffer_views.clear();
     // Kept for the slot's next use; what that use did not take goes.
-    for (Buffer& b : f.staging_spare) b.destroy(gpu_);
+    for (PoolBuffer& b : f.staging_spare) memory_->destroy(b);
     f.staging_spare = std::move(f.staging);
     f.staging.clear();
     for (GpuImage& img : f.retired) destroy_image(img);
@@ -328,9 +336,17 @@ void Replayer::reap(Frame& f) {
     f.retired_pipelines.clear();
     for (Program& p : f.retired_programs) destroy_program_objects(p);
     f.retired_programs.clear();
-    for (Buffer& b : f.big_spare) b.destroy(gpu_);
+    for (PoolBuffer& b : f.big_spare) memory_->destroy(b);
     f.big_spare = std::move(f.big);
     f.big.clear();
+    for (VkSampler sm : f.retired_samplers) vkDestroySampler(gpu_.device, sm, nullptr);
+    f.retired_samplers.clear();
+    // The upload chunks a spike made go once the slot's recent uses have needed fewer (bounded.hpp).
+    const size_t used_chunks = std::min(f.chunks.size(), f.chunk + (f.chunk_used ? 1 : 0));
+    for (const size_t keep = f.chunk_trim.keep(used_chunks, f.chunks.size()); f.chunks.size() > keep;) {
+        memory_->destroy(f.chunks.back());
+        f.chunks.pop_back();
+    }
     f.chunk = 0, f.chunk_used = 0;
     for (VkDescriptorPool dp : f.pools) vkResetDescriptorPool(gpu_.device, dp, 0);
     f.pool = 0;
@@ -528,15 +544,9 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
     img.levels = ici.mipLevels = std::min(img.levels, limits.maxMipLevels);
     check(vkCreateImage(gpu_.device, &ici, nullptr, &img.image), "vkCreateImage");
 
-    VkMemoryRequirements req{};
-    vkGetImageMemoryRequirements(gpu_.device, img.image, &req);
-    auto mai = vk<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = gpu_.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    check(vkAllocateMemory(gpu_.device, &mai, nullptr, &img.memory), "vkAllocateMemory");
-    check(vkBindImageMemory(gpu_.device, img.image, img.memory, 0), "vkBindImageMemory");
-    img.bytes = req.size;
-    img.heap = gpu_.memory.memoryTypes[mai.memoryTypeIndex].heapIndex;
+    check(memory_->bind_image(img.image, img.memory), "vkAllocateMemory (an image)");
+    img.bytes = img.memory.size;
+    img.heap = gpu_.memory.memoryTypes[img.memory.type].heapIndex;
 
     auto vci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
     vci.image = img.image;
@@ -552,7 +562,7 @@ void Replayer::destroy_image(GpuImage& img) {
     for (auto& [key, v] : img.views) vkDestroyImageView(gpu_.device, v, nullptr);
     if (img.view) vkDestroyImageView(gpu_.device, img.view, nullptr);
     if (img.image) vkDestroyImage(gpu_.device, img.image, nullptr);
-    if (img.memory) vkFreeMemory(gpu_.device, img.memory, nullptr);
+    memory_->free(img.memory);
     img = {};
 }
 

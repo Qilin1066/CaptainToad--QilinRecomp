@@ -9,7 +9,6 @@
 
 namespace nx::render::detail {
 
-using qilin::host::Buffer;
 using qilin::host::check;
 
 namespace {
@@ -148,13 +147,13 @@ void Replayer::draw_progress(GpuImage& img) {
 // ---- samplers and views -----------------------------------------------------------------------------------------
 
 VkSampler Replayer::sampler(const SamplerDesc& d) {
-    // The anisotropy override is part of the key: a change makes new samplers, the old ones stay until detach.
+    // The anisotropy override is part of the key: a change makes new samplers (the cache is bounded, bounded.hpp).
     const float forced = inbox().anisotropy.load(std::memory_order_relaxed);
-    std::array<uint8_t, sizeof d + sizeof forced> key;
+    SamplerCache::Key key;
+    static_assert(sizeof key == sizeof d + sizeof forced);
     std::memcpy(key.data(), &d, sizeof d);
     std::memcpy(key.data() + sizeof d, &forced, sizeof forced);
-    auto it = samplers_.find(key);
-    if (it != samplers_.end()) return it->second;
+    if (const VkSampler found = samplers_.find(key)) return found;
     auto ci = vk<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
     const uint32_t m = d.min_filter;
     ci.magFilter = d.mag_filter == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
@@ -179,7 +178,14 @@ VkSampler Replayer::sampler(const SamplerDesc& d) {
                            : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
     VkSampler s = VK_NULL_HANDLE;
     check(vkCreateSampler(gpu_.device, &ci, nullptr, &s), "vkCreateSampler");
-    samplers_[key] = s;
+    // What the cache evicts may be in this frame's descriptor sets (and those of frames before it): destroyed with
+    // the frame. Without a frame (the first samplers, before any work) there is nothing to evict.
+    std::vector<VkSampler> evicted;
+    samplers_.add(key, s, dummy_sampler_, evicted);
+    for (VkSampler e : evicted) {
+        if (cur_) cur_->retired_samplers.push_back(e);
+        else vkDestroySampler(gpu_.device, e, nullptr);
+    }
     return s;
 }
 
@@ -321,8 +327,7 @@ void Replayer::make_builtins() {
         barrier(*img, VK_IMAGE_LAYOUT_GENERAL);
     }
     dummy_sampler_ = sampler(SamplerDesc{});
-    dummy_buffer_ = Buffer::host_visible(gpu_, 0x10000,
-                                         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+    dummy_buffer_ = host_buffer(0x10000, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                                              VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
                                              VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT);
@@ -354,14 +359,15 @@ void Replayer::destroy_pipeline_objects() {
     for (auto& [k, pl] : clear_pipelines_)
         if (pl) vkDestroyPipeline(dev, pl, nullptr);
     clear_pipelines_.clear();
-    for (auto& [k, s] : samplers_) vkDestroySampler(dev, s, nullptr);
+    samplers_.each([&](VkSampler s) { vkDestroySampler(dev, s, nullptr); });
     samplers_.clear();
+    dummy_sampler_ = VK_NULL_HANDLE;
     for (auto& [k, v] : dummy_views_) vkDestroyImageView(dev, v, nullptr);
     dummy_views_.clear();
     for (GpuImage* img : {&dummy_1d_, &dummy_2d_, &dummy_3d_}) destroy_image(*img);
     if (dummy_texel_) vkDestroyBufferView(dev, dummy_texel_, nullptr);
     if (dummy_storage_texel_) vkDestroyBufferView(dev, dummy_storage_texel_, nullptr);
-    if (dummy_buffer_.buffer) dummy_buffer_.destroy(gpu_);
+    memory_->destroy(dummy_buffer_);
     if (clear_vs_) vkDestroyShaderModule(dev, clear_vs_, nullptr);
     for (VkShaderModule m : clear_fs_)
         if (m) vkDestroyShaderModule(dev, m, nullptr);

@@ -23,7 +23,6 @@
 
 namespace nx::render::detail {
 
-using qilin::host::Buffer;
 using qilin::host::check;
 
 namespace {
@@ -224,15 +223,15 @@ Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align) {
     size = std::max<VkDeviceSize>(size, 16);
     if (size > kChunk / 2) {
         f.big.push_back(spare_buffer(f.big_spare, size, kUploadUsage));
-        const Buffer& b = f.big.back();
+        const PoolBuffer& b = f.big.back();
         return {b.buffer, 0, size, static_cast<uint8_t*>(b.mapped), nullptr};
     }
     for (;;) {
-        if (f.chunk == f.chunks.size()) f.chunks.push_back(Buffer::host_visible(gpu_, kChunk, kUploadUsage));
+        if (f.chunk == f.chunks.size()) f.chunks.push_back(host_buffer(kChunk, kUploadUsage));
         const VkDeviceSize at = (f.chunk_used + align - 1) / align * align;
         if (at + size <= kChunk) {
             f.chunk_used = at + size;
-            const Buffer& b = f.chunks[f.chunk];
+            const PoolBuffer& b = f.chunks[f.chunk];
             return {b.buffer, at, size, static_cast<uint8_t*>(b.mapped) + at, nullptr};
         }
         ++f.chunk, f.chunk_used = 0;

@@ -22,7 +22,9 @@
 #include "nx/render/render.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "bounded.hpp"
 #include "dynamic_state.hpp"
+#include "memory_pool.hpp"
 #include "texture_data.hpp"
 #include "timing.hpp"
 
@@ -125,7 +127,7 @@ void post(Work w);
 // for sampling it.
 struct GpuImage {
     VkImage image = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
+    Allocation memory;  // the renderer's MemoryPool's
     VkImageView view = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -236,15 +238,17 @@ struct Frame {
     uint64_t ticket = 0;   // the inbox items done once it completes
     // Readback buffers, and those of the slot's last use kept for reuse (making and freeing memory costs the driver
     // far more than the copies; the sizes repeat from frame to frame).
-    std::vector<qilin::host::Buffer> staging, staging_spare;
+    std::vector<PoolBuffer> staging, staging_spare;
     std::vector<GpuImage> retired;
     std::vector<VkPipeline> retired_pipelines;
     std::vector<Program> retired_programs;
+    std::vector<VkSampler> retired_samplers;  // SamplerCache's evicted, while this frame's sets may use them
     // Upload memory for buffers the draws read (chunks kept from frame to frame), and descriptor pools.
-    std::vector<qilin::host::Buffer> chunks;
+    std::vector<PoolBuffer> chunks;
     size_t chunk = 0;
     VkDeviceSize chunk_used = 0;
-    std::vector<qilin::host::Buffer> big, big_spare;  // chunks for large data, one each (reused like staging)
+    UploadTrim chunk_trim;  // chunks a spike made, freed once the slot's uses no longer need them
+    std::vector<PoolBuffer> big, big_spare;  // chunks for large data, one each (reused like staging)
     std::vector<VkDescriptorPool> pools;
     size_t pool = 0;
     std::unordered_map<uint64_t, Slice> copied;  // guest range -> its copy this frame
@@ -367,8 +371,10 @@ private:
     Slice upload_memory(VkDeviceSize size, VkDeviceSize align);
     // A host-visible buffer of at least `size` from `spare` (no more than twice as large), or a new one (host-cached
     // if `readable`: for what the CPU reads back).
-    qilin::host::Buffer spare_buffer(std::vector<qilin::host::Buffer>& spare, VkDeviceSize size, VkBufferUsageFlags usage,
-                                     bool readable = false);
+    PoolBuffer spare_buffer(std::vector<PoolBuffer>& spare, VkDeviceSize size, VkBufferUsageFlags usage,
+                            bool readable = false);
+    PoolBuffer host_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readable = false);  // or the process dies
+    std::unique_ptr<MemoryPool> memory_;  // images' and buffers' memory (memory_pool.hpp)
     Slice copy_guest(const uint8_t* memory, uint64_t size);
     void write_back(const Slice& copy);  // the copy goes back to its guest memory when the frame completes
     VkBufferView texel_view(const TexUse& u);  // a buffer texture's view of its copy (or a stand-in)
@@ -482,7 +488,7 @@ private:
     // Modules, layouts, pipelines and the disk cache (pipeline_store.hpp); the dynamic state the command buffer holds.
     std::unique_ptr<PipelineStore> store_;
     DynamicStates dyn_;
-    std::map<std::array<uint8_t, sizeof(SamplerDesc) + sizeof(float)>, VkSampler> samplers_;  // desc, anisotropy
+    SamplerCache samplers_;  // by desc and anisotropy override
     struct PoolEntry {
         TextureId texture = 0;
         TextureView view;
@@ -492,7 +498,7 @@ private:
     GpuImage dummy_1d_, dummy_2d_, dummy_3d_;
     std::map<uint32_t, VkImageView> dummy_views_;  // by sampler type and storage
     VkSampler dummy_sampler_ = VK_NULL_HANDLE;
-    qilin::host::Buffer dummy_buffer_;  // zeros: unbound buffers, missing vertex attributes
+    PoolBuffer dummy_buffer_;  // zeros: unbound buffers, missing vertex attributes
     VkBufferView dummy_texel_ = VK_NULL_HANDLE, dummy_storage_texel_ = VK_NULL_HANDLE;
     // The masked clear: a full-target triangle with the colour as a push constant, one pipeline per format and mask.
     VkShaderModule clear_vs_ = VK_NULL_HANDLE, clear_fs_[3]{};  // float, uint, sint outputs
