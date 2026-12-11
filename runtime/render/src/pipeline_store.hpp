@@ -42,12 +42,12 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "nx/render/pipelines.hpp"
@@ -380,7 +380,7 @@ private:
     std::atomic<int64_t> load_pending_{0};  // build_for_load jobs not done
     uint64_t last_created_frame_ = 0;       // main thread: the last program created with new stages
     bool created_any_ = false;
-    std::set<std::array<const nx::gpu::ShaderInfo*, 6>> seen_programs_;  // main thread
+    std::unordered_set<Hash128, Hash128Hasher> seen_programs_;  // main thread: programs' content
     std::atomic<uint64_t> programs_created_{0}, programs_new_{0}, built_at_load_{0};
     uint64_t manifest_states_ = 0, manifest_resolved_ = 0, unseen_built_ = 0;  // set before prebuilding_ goes false
 
