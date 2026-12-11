@@ -1,0 +1,46 @@
+// The host functions that take over engine sites of the game (hooks.h), and what the runtime tells them.
+//
+// The runtime calls install_hooks() once main and sdk are loaded and linked (nx::load_modules), before the game's
+// static constructors run; each Override site of the version's table then calls into here first. With the default
+// Settings every override calls the game's own function once with its own arguments: the game runs as on the console.
+#pragma once
+
+#include <cstdint>
+
+#include "nx/game/hooks.h"
+#include "nx/game/pacing.h"
+
+namespace nx::game {
+
+struct Settings {
+    // Host frames a second the presenter aims for. Above 60, the game's logic still steps at 60 Hz (FixedStep) and
+    // the frames between steps only draw.
+    int frame_rate = 60;
+    bool interpolate = true;  // with frame_rate > 60: cameras drawn between the last two steps
+    bool fast_forward = false;
+    // Read once, when the game sets up its frame buffers (al::GameFrameworkNx::initAgl).
+    float display_aspect = 0.0f;  // the window's width / height; 0: the game's 16:9
+    float render_scale = 1.0f;    // the docked frame buffer's height / 1080
+    float fov_scale = 1.0f;       // the 3D cameras' vertical field of view
+    bool mouse_camera = false;    // mouse motion turns the camera, as the right stick
+    float mouse_counts_full = 40.0f;  // counts in one logic step that make a full stick deflection
+};
+void set_settings(const Settings& s);  // any thread, any time
+Settings settings();
+
+struct InstallReport {
+    const GameVersion* version = nullptr;  // nullptr: not a build with a table; nothing installed
+    int installed = 0;                     // overrides in place
+    int missing = 0;                       // symbol not found
+    int moved = 0;                         // symbol somewhere other than the table says: left alone
+};
+// Monotonic nanoseconds; steady_clock unless a test gives its own.
+using Clock = uint64_t (*)();
+InstallReport install_hooks(Clock clock = nullptr);
+
+// Mouse motion in counts (the platform layer's relative motion), taken by the next logic step.
+void add_mouse_motion(float dx, float dy);
+// What the last frame was given (for an overlay or a log).
+StepPlan last_step();
+
+}  // namespace nx::game
