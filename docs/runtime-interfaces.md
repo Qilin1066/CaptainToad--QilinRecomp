@@ -10,8 +10,9 @@ runs) uses no `std::format`, `std::print` or `std::jthread` (macOS 10.15). Warni
 
 ## 1. The lifter and the generated code
 
-`python -m recomp <module> <out dir> --name <main|sdk> --base <address>` (Python 3.12, `capstone`, `lz4`) writes,
-per module:
+`python -m recomp <module> <out dir> --name <main|sdk> --base <address> [--dispatched <file>]` (Python 3.12,
+`capstone`, `lz4`) writes, per module (for `main`, `--dispatched runtime/game/data/v130_dispatched.txt`: direct calls
+to the functions the engine hooks take over go through the dispatch table):
 
 | File | What |
 |---|---|

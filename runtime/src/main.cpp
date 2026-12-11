@@ -18,6 +18,13 @@
 #include <qilin/host/paths.hpp>
 #endif
 
+#if TOAD_GAME
+#include <nx/game/overrides.h>
+#endif
+#if TOAD_FONT
+#include <nx/font/hle.h>
+#endif
+
 #include "kernel.h"
 #include "platform.hpp"
 #include "process.hpp"
@@ -202,6 +209,10 @@ void boot(void*) {
     kernel_init();
     const ModuleInfo* mods[] = {&main_module(), &sdk_module()};
     load_modules(mods, std::size(mods), process().exefs);
+#if TOAD_GAME
+    // The engine's sites (runtime/game): in the dispatch table before any of the game's code runs.
+    game::install_hooks();
+#endif
 
     uint64_t tdata = 0, tdata_end = 0;
     if (tdata_range(main_module(), tdata, tdata_end) && tdata_end > tdata) {
@@ -272,6 +283,10 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories(qilin::native_path(p.data), ec);
 #endif
     nx::set_log_file(p.data + "/captaintoad.log");
+#if TOAD_FONT
+    // The system fonts nn::pl shares: the player's own, put in the data folder (runtime/font).
+    nx::font::set_font_dirs({qilin::native_path(p.data) / "fonts"});
+#endif
     nx::log("game: exefs %s, romfs %s, %zu add-on content, data %s", p.exefs.c_str(), p.romfs.c_str(), p.aoc.size(),
             p.data.c_str());
     // The guest runs on a thread of its own with a large stack: recompiled calls nest as deeply as the game's.

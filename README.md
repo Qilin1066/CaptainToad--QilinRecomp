@@ -42,7 +42,8 @@ ctest --test-dir build --output-on-failure
 That builds the front end and the tests, which need no game files. Lifting the game's code to C++ (Python 3.12 with `capstone` and `lz4`):
 
 ```sh
-python -m recomp game/v196608/exefs/main generated/v196608/main --name main --base 0x4000000000
+python -m recomp game/v196608/exefs/main generated/v196608/main --name main --base 0x4000000000 \
+    --dispatched runtime/game/data/v130_dispatched.txt
 python -m recomp game/v196608/exefs/sdk  generated/v196608/sdk  --name sdk  --base 0x4010000000
 ```
 

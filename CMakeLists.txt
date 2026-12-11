@@ -302,6 +302,13 @@ target_include_directories(qilin_wii_ir_test PRIVATE host/include)
 target_link_libraries(qilin_wii_ir_test PRIVATE qilin_warnings)
 add_test(NAME qilin_wii_ir_test COMMAND qilin_wii_ir_test)
 
+# ---- The runtime's libraries (docs/runtime-interfaces.md): graphics translation, audio, input, engine hooks, fonts ----
+foreach(lib gpu audio hid game font)
+    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/${lib}/CMakeLists.txt)
+        add_subdirectory(runtime/${lib})
+    endif()
+endforeach()
+
 # ---- The runtime core (docs/runtime-interfaces.md): loader, memory, kernel, services ----
 # The guest CPU helpers (nx/cpu.h) use GNU extensions: GCC or Clang (clang-cl on Windows), not MSVC's own compiler.
 if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
@@ -347,8 +354,13 @@ if(TOAD_CORE)
         foreach(lib toad_gpu toad_audio toad_hid toad_game toad_font)
             if(TARGET ${lib})
                 target_link_libraries(captaintoad PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${lib}>")
+                string(TOUPPER ${lib} lib_upper)
+                target_compile_definitions(captaintoad PRIVATE ${lib_upper}=1)
             endif()
         endforeach()
+        if(TARGET toad_font_hle)  # an object library: every object linked (NX_HLE registrations)
+            target_link_libraries(captaintoad PRIVATE toad_font_hle)
+        endif()
         if(QILIN_HOST)
             target_link_libraries(captaintoad PRIVATE qilin_host)
             target_compile_definitions(captaintoad PRIVATE TOAD_HAS_HOST=1)
@@ -356,12 +368,6 @@ if(TOAD_CORE)
     endif()
 endif()
 
-# ---- The runtime's libraries (docs/runtime-interfaces.md): graphics translation, audio, input, engine hooks, fonts ----
-foreach(lib gpu audio hid game font)
-    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/${lib}/CMakeLists.txt)
-        add_subdirectory(runtime/${lib})
-    endif()
-endforeach()
 
 # ---- Switch tools and the lifter (Python): checked without game files ----
 if(Python3_FOUND)
