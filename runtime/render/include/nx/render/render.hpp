@@ -216,6 +216,9 @@ struct SetColorState {
     uint32_t blend_enable = 0;  // bit per target
     bool logic_op_enable = false;
     uint32_t logic_op = 3;      // COPY
+    // NVNalphaFunc (NEVER 1 .. ALWAYS 8): target 0's alpha against the SetAlphaRef value; a failing fragment is
+    // discarded (by the translated fragment shaders, through the support buffer).
+    uint32_t alpha_func = 8;
 };
 // NVNchannelMaskState: 4 bits (r, g, b, a) per target, target n at bits 4n.
 struct SetChannelMasks {
@@ -275,6 +278,10 @@ struct SetDepthClamp {
 // nvnCommandBufferSetRasterizerDiscard: primitives go no further than the vertex stages.
 struct SetRasterizerDiscard {
     bool enable = false;
+};
+// nvnCommandBufferSetAlphaRef: the alpha test's reference (SetColorState::alpha_func).
+struct SetAlphaRef {
+    float ref = 0;
 };
 
 // -- draws and compute --
@@ -336,7 +343,8 @@ using Command = std::variant<SetRenderTargets, ClearColor, ClearDepthStencil, Se
                              SetVertexStreams, SetBlend, SetColorState, SetChannelMasks, SetDepthStencil, SetPolygon,
                              SetMultisample, SetBlendColor, SetDepthBias, SetStencilValues, SetLineWidth, SetPointSize,
                              SetDepthRange, SetPrimitiveRestart, Draw, DrawIndexed, DrawIndirect, DrawIndexedIndirect,
-                             Dispatch, DispatchIndirect, Barrier, ClearTexture, SetDepthClamp, SetRasterizerDiscard>;
+                             Dispatch, DispatchIndirect, Barrier, ClearTexture, SetDepthClamp, SetRasterizerDiscard,
+                             SetAlphaRef>;
 
 struct CommandList {
     std::vector<Command> commands;

@@ -43,7 +43,7 @@ constexpr const char* kCommandNames[] = {
     "SetBlend", "SetColorState", "SetChannelMasks", "SetDepthStencil", "SetPolygon", "SetMultisample",
     "SetBlendColor", "SetDepthBias", "SetStencilValues", "SetLineWidth", "SetPointSize", "SetDepthRange",
     "SetPrimitiveRestart", "Draw", "DrawIndexed", "DrawIndirect", "DrawIndexedIndirect", "Dispatch",
-    "DispatchIndirect", "Barrier", "ClearTexture", "SetDepthClamp", "SetRasterizerDiscard"};
+    "DispatchIndirect", "Barrier", "ClearTexture", "SetDepthClamp", "SetRasterizerDiscard", "SetAlphaRef"};
 static_assert(std::size(kCommandNames) == std::variant_size_v<render::Command>);
 
 std::atomic<uint64_t> g_submitted_draws{0}, g_window_draws{0}, g_window_copies{0}, g_window_targets{0};

@@ -162,6 +162,7 @@ void Replayer::state(const Command& c) {
             [&](const SetPrimitiveRestart& s) { d.restart = s; },
             [&](const SetDepthClamp& s) { d.depth_clamp = s.enable; },
             [&](const SetRasterizerDiscard& s) { d.rasterizer_discard = s.enable; },
+            [&](const SetAlphaRef& s) { d.alpha_ref = s.ref; },
             [&](const Draw& dr) {
                 draw(dr.topology, dr.count, dr.instances, dr.first, dr.first_instance, nullptr, 0, 0);
             },
@@ -602,10 +603,11 @@ VkBufferView Replayer::texel_view(const TexUse& u) {
 }
 
 // The translator's support buffer for a viewport of w x h.
-Slice Replayer::support_buffer(float w, float h) {
+Slice Replayer::support_buffer(float w, float h, uint32_t alpha_test) {
     static const auto defaults = nx::gpu::support_buffer_defaults();
     Slice s = upload_memory(nx::gpu::kSupportBufferSize, gpu_.properties.limits.minUniformBufferOffsetAlignment);
     std::memcpy(s.data, defaults.data(), defaults.size());
+    std::memcpy(s.data + nx::gpu::kSupportAlphaTest, &alpha_test, sizeof alpha_test);
     const float inverse[4] = {2.0f / w, 2.0f / h, 1.0f, 0.0f}, size[4] = {w, h, 1.0f, 0.0f};
     std::memcpy(s.data + nx::gpu::kSupportViewportInverse, inverse, sizeof inverse);
     std::memcpy(s.data + nx::gpu::kSupportViewportSize, size, sizeof size);
@@ -951,7 +953,9 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     ++stats_[kDrawn];
     const VkCommandBuffer cmd = cur_->cmd;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    bind_resources(*p, VK_PIPELINE_BIND_POINT_GRAPHICS, uses, support_buffer(v.w, v.h));
+    // The alpha test (the fragment programs that have it read the word; 0 is ALWAYS, no test).
+    const uint32_t alpha_test = nx::gpu::alpha_test_word(draw_.color.alpha_func, draw_.alpha_ref);
+    bind_resources(*p, VK_PIPELINE_BIND_POINT_GRAPHICS, uses, support_buffer(v.w, v.h, alpha_test));
 
     // Dynamic state: only what changed since the last draw in this command buffer (dynamic_state.hpp).
     const StencilValues& sf = draw_.stencil.front;
