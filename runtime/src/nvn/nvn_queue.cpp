@@ -535,6 +535,7 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
     // texture or the vsync event), at 60 Hz over the present interval, or at the player's frame cap.
     pacing::pace_present();
     const uint64_t n = ++g_presents;
+    g_frame.store(n, std::memory_order_relaxed);
     if ((n & (n - 1)) == 0) {
         log("nvn: present #%llu", static_cast<unsigned long long>(n));
         if (g_stats) log_stats(n);

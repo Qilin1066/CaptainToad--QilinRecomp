@@ -240,7 +240,77 @@ static void dump_registers(const CPU& c) {
 
 // ---- dispatch -----------------------------------------------------------------------------------------------------
 
+namespace {
+
+// TOAD_CALL_TRACE=<part>,<part>...: each indirect call (virtual calls, callbacks) into a function whose symbol has
+// one of the parts in its name is logged with the frame, x0 to x2 and s0 to s2: "call @<frame> <symbol> ...", from
+// frame TOAD_CALL_TRACE_FROM (default 0), at most TOAD_CALL_TRACE_MAX lines (default 4000). A debugging aid for
+// what the game's objects do frame by frame (which state a nerve or an action is in, say).
+struct CallTrace {
+    bool on = false;
+    std::vector<std::string> parts;
+    uint64_t from = 0;
+    std::atomic<int64_t> left{0};
+    std::mutex lock;
+    std::unordered_map<uint64_t, std::string> names;  // by target: the symbol, or empty if it doesn't match
+};
+CallTrace& call_trace() {
+    static CallTrace t;
+    return t;
+}
+const bool g_call_trace = [] {
+    const char* v = std::getenv("TOAD_CALL_TRACE");
+    if (!v || !*v) return false;
+    CallTrace& t = call_trace();
+    for (const char* p = v; *p;) {
+        const char* end = std::strchr(p, ',');
+        const size_t n = end ? size_t(end - p) : std::strlen(p);
+        if (n) t.parts.emplace_back(p, n);
+        p += n + (end ? 1 : 0);
+    }
+    const char* from = std::getenv("TOAD_CALL_TRACE_FROM");
+    const char* max = std::getenv("TOAD_CALL_TRACE_MAX");
+    t.from = from ? std::strtoull(from, nullptr, 10) : 0;
+    t.left = max ? std::strtoll(max, nullptr, 10) : 4000;
+    t.on = !t.parts.empty();
+    return t.on;
+}();
+
+void trace_call(const CPU& c, uint64_t target, const LoadedModule& m) {
+    CallTrace& t = call_trace();
+    const uint64_t frame = g_frame.load(std::memory_order_relaxed);
+    if (frame < t.from || t.left.load(std::memory_order_relaxed) <= 0) return;
+    std::string name;
+    {
+        std::lock_guard lk(t.lock);
+        auto it = t.names.find(target);
+        if (it == t.names.end()) {
+            std::string sym;
+            for (size_t k = 0; k < m.info->symbol_count; k++) {
+                const Symbol& s = m.info->symbols[k];
+                if (!s.imported && s.type == 2 && m.base + s.value == target) {
+                    sym = s.name;
+                    break;
+                }
+            }
+            bool match = false;
+            for (const std::string& p : t.parts) match = match || sym.find(p) != std::string::npos;
+            it = t.names.emplace(target, match ? sym : std::string()).first;
+        }
+        name = it->second;
+    }
+    if (name.empty() || t.left.fetch_sub(1, std::memory_order_relaxed) <= 0) return;
+    log("call @%llu %s x0 %llx x1 %llx x2 %llx s0 %g s1 %g s2 %g", static_cast<unsigned long long>(frame), name.c_str(),
+        static_cast<unsigned long long>(c.x[0]), static_cast<unsigned long long>(c.x[1]),
+        static_cast<unsigned long long>(c.x[2]), double(c.v[0].f32[0]), double(c.v[1].f32[0]),
+        double(c.v[2].f32[0]));
+}
+
+}  // namespace
+
 void call(CPU& c, uint64_t t) {
+    if (g_call_trace) [[unlikely]]
+        if (const LoadedModule* m = module_at(t); m && m->info) trace_call(c, t, *m);
     for (size_t k = 0; k < g_fast_count; k++) {
         const FastModule& m = g_fast[k];
         const uint64_t off = t - m.base;
