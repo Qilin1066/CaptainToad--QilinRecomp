@@ -352,9 +352,12 @@ void hook_kit_pre_draw(CPU& c) {
     g_orig[kKitPreDrawGraphics](c);
 }
 
-// sead::GameFrameworkNx::initializeGraphicsSystem(heap, display size): the display buffers (the NVN window's
-// textures, which the frame buffer is copied into and the host shows) as wide as the display, so a wide frame buffer
-// is not squeezed back into 16:9.
+// sead::GameFrameworkNx::initializeGraphicsSystem(heap, virtual size): makes the display buffers (the NVN window's
+// textures, which the frame buffer is copied into and the host shows) at the display size of the framework's
+// CreateArg (copied to the framework at +0xa0; width and height at +0xb4, +0xb8, 1920x1080 from Application::init).
+// They are widened to the display's shape first, so a wide frame buffer is not squeezed back into 16:9. The virtual
+// size (the layouts' 1920x1080 canvas) stays.
+constexpr uint64_t kFrameworkDisplaySize = 0xb4;
 void hook_init_graphics(CPU& c) {
     Settings s;
     {
@@ -362,13 +365,16 @@ void hook_init_graphics(CPU& c) {
         s = g_settings;
     }
     g_display = plan_display(s.display_aspect, s.render_scale);
-    float size[2];
-    std::memcpy(size, reinterpret_cast<const void*>(c.x[2]), sizeof size);
-    const float game_w = size[0];
-    if (!widen_display(size[0], size[1], g_display)) return g_orig[kInitGraphics](c);
-    log("game: display buffers %gx%g for the display (game's own %gx%g)", double(size[0]), double(size[1]),
-        double(game_w), double(size[1]));
-    call_with_copy(c, kInitGraphics, 2, size);
+    const uint64_t fw = c.x[0];
+    if (guest_ptr(fw)) {
+        const uint32_t w = ld<uint32_t>(fw + kFrameworkDisplaySize), h = ld<uint32_t>(fw + kFrameworkDisplaySize + 4);
+        float wide = float(w);
+        if (w == 1920 && h == 1080 && widen_display(wide, float(h), g_display)) {
+            st<uint32_t>(fw + kFrameworkDisplaySize, uint32_t(wide));
+            log("game: display buffers %ux%u for the display (game's own %ux%u)", uint32_t(wide), h, w, h);
+        }
+    }
+    g_orig[kInitGraphics](c);
 }
 
 // al::initDrawInfo(draw info, resource, rectangle): a layout's perspective projection, from its extent on screen.

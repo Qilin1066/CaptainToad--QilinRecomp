@@ -146,12 +146,21 @@ LayoutRect drawn_rect{};
 float ortho_w = 0, ortho_h = 0;
 int32_t shadow_w = 0, shadow_h = 0;
 uint64_t sp_seen = 0;
+// sead::GameFrameworkNx with its CreateArg's display size (ints at +0xb4, +0xb8).
+struct alignas(16) GuestFramework {
+    uint8_t b[0x200] = {};
+};
+GuestFramework g_framework;
 void game_init_graphics(nx::CPU& c) {
-    std::memcpy(&gfx_w, reinterpret_cast<const void*>(c.x[2]), 4);
-    std::memcpy(&gfx_h, reinterpret_cast<const void*>(c.x[2] + 4), 4);
-    sp_seen = c.x[31];
+    uint32_t wh[2];
+    std::memcpy(wh, reinterpret_cast<const void*>(c.x[0] + 0xb4), sizeof wh);
+    gfx_w = float(wh[0]), gfx_h = float(wh[1]);
 }
-void game_init_draw_info(nx::CPU& c) { std::memcpy(&drawn_rect, reinterpret_cast<const void*>(c.x[2]), sizeof drawn_rect); }
+void game_init_draw_info_sp(nx::CPU& c) { sp_seen = c.x[31]; }
+void game_init_draw_info(nx::CPU& c) {
+    std::memcpy(&drawn_rect, reinterpret_cast<const void*>(c.x[2]), sizeof drawn_rect);
+    game_init_draw_info_sp(c);
+}
 void game_setup_ortho(nx::CPU& c) {
     std::memcpy(&ortho_w, reinterpret_cast<const void*>(c.x[1]), 4);
     std::memcpy(&ortho_h, reinterpret_cast<const void*>(c.x[1] + 4), 4);
@@ -544,9 +553,11 @@ static void test_overrides() {
 
     // 16:9: the display buffers, layouts and shadow maps are the game's own.
     const float game_size[2] = {1920.0f, 1080.0f};
+    const uint32_t display_size[2] = {1920, 1080};
     c->x[31] = reinterpret_cast<uint64_t>(g_guest_stack + sizeof g_guest_stack);
     set_settings(Settings{});
-    c->x[2] = reinterpret_cast<uint64_t>(game_size);
+    std::memcpy(g_framework.b + 0xb4, display_size, sizeof display_size);
+    c->x[0] = reinterpret_cast<uint64_t>(g_framework.b);
     call("initializeGraphicsSystem", *c);
     check(near(gfx_w, 1920) && near(gfx_h, 1080), "16:9: the game's display buffers");
     set_up_layout();
@@ -560,14 +571,15 @@ static void test_overrides() {
     s = Settings{};
     s.display_aspect = 21.0f / 9.0f;
     set_settings(s);
-    c->x[2] = reinterpret_cast<uint64_t>(game_size);
+    std::memcpy(g_framework.b + 0xb4, display_size, sizeof display_size);
+    c->x[0] = reinterpret_cast<uint64_t>(g_framework.b);
     call("initializeGraphicsSystem", *c);
     check(near(gfx_w, 2520) && near(gfx_h, 1080), "21:9: display buffers 2520x1080");
-    check(sp_seen < c->x[31] && sp_seen % 16 == 0, "the copy is on the guest's stack, aligned");
-    check(near(game_size[0], 1920), "the game's own vector is untouched");
     const LayoutRect screen{-960, 540, 960, -540};
     c->x[2] = reinterpret_cast<uint64_t>(&screen);
     call("alInitDrawInfo", *c);
+    check(sp_seen < c->x[31] && sp_seen % 16 == 0, "the copy is on the guest's stack, aligned");
+    check(near(screen.left, -960), "the game's own rectangle is untouched");
     check(near(drawn_rect.left, -1260) && near(drawn_rect.right, 1260) && near(drawn_rect.top, 540),
           "al layouts: a 21:9 projection");
     c->x[1] = reinterpret_cast<uint64_t>(game_size);
