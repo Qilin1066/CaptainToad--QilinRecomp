@@ -434,6 +434,24 @@ private:
     Texture* feedback_copy(TextureId id);
     std::vector<TextureId> watch_;  // TOAD_RENDER_WATCH
     std::vector<TextureId> mark_, marked_;  // TOAD_RENDER_MARK; those marked since the last present
+    // TOAD_RENDER_PROFILE=<ms>: where the replay's time goes in a frame that takes longer than that, by kind of work
+    // (each scope's own time: a nested scope's isn't its caller's), logged at its present.
+    enum Cost : uint32_t { kCostUpload, kCostImage, kCostProgram, kCostPipeline, kCostBind, kCostGuest, kCostCount };
+    struct CostScope {
+        Replayer& r;
+        uint32_t outer;
+        CostScope(Replayer& rep, Cost k);
+        ~CostScope();
+        CostScope(const CostScope&) = delete;
+        CostScope& operator=(const CostScope&) = delete;
+    };
+    uint64_t profile_ns_ = 0;                         // the threshold (0: off)
+    uint32_t cost_now_ = kCostCount;                  // the scope running (kCostCount: none)
+    uint64_t cost_since_ = 0;
+    std::array<uint64_t, kCostCount + 1> cost_ns_{};  // + the frame's whole replay time
+    std::array<uint32_t, kCostCount> cost_n_{};
+    void charge(uint64_t now);
+    void log_profile();
     bool no_cull_ = false;                  // TOAD_RENDER_NO_CULL=1: every draw unculled (an experiment)
     void mark_targets();
     uint64_t watch_present_ = 0, watch_lines_ = 0;
