@@ -9,6 +9,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <variant>
@@ -364,6 +366,30 @@ private:
     bool stats_on_ = false;
     bool trace_on_ = false;  // TOAD_RENDER_TRACE
     uint64_t traced_ = 0, traced_present_ = 0, presents_seen_ = 0;
+    std::vector<TextureId> watch_;  // TOAD_RENDER_WATCH
+    uint64_t watch_present_ = 0, watch_lines_ = 0;
+    std::set<ProgramId> dumped_programs_;  // TOAD_RENDER_TRACE_DIR: SPIR-V saved once a program
+    bool watched_targets() const;
+    bool watch_budget();
+    std::string describe_targets() const;
+    void trace_event(const char* what, TextureId target);
+    // TOAD_RENDER_DUMP=<id>@<present>,...: the texture's level 0, layer 0 as a PNG in TOAD_RENDER_TRACE_DIR at that
+    // present (debug.cpp).
+    struct DumpRequest {
+        TextureId id;
+        uint64_t present;
+    };
+    std::vector<DumpRequest> dumps_;
+    struct PendingDump {
+        TextureId id;
+        uint64_t present;
+        uint32_t width, height;
+        bool depth;
+        qilin::host::Buffer buffer;
+    };
+    std::vector<PendingDump> pending_dumps_;
+    void record_dumps(uint64_t present);  // before the present's frame is submitted
+    void write_dumps();                    // after: waits for the GPU
     void log_stats(uint64_t presents);
 
     std::array<GpuImage, 2> shown_{};

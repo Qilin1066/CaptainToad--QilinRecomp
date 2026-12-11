@@ -548,7 +548,50 @@ Slice Replayer::support_buffer(float w, float h) {
 // ---- draws --------------------------------------------------------------------------------------------------------
 
 // TOAD_RENDER_TRACE=1: the state of draws into a window texture (the composite the player sees), and what became
-// of them, for the first few and those at power-of-two presents.
+// of them, for the first few and those at power-of-two presents. TOAD_RENDER_WATCH=<id>,<id> (hex): the same for
+// draws into those textures (up to 64 a present, at the first presents and power-of-two ones).
+bool Replayer::watched_targets() const {
+    if (watch_.empty()) return false;
+    for (TextureId id : targets_.colors)
+        if (id && std::find(watch_.begin(), watch_.end(), id) != watch_.end()) return true;
+    return targets_.depth && std::find(watch_.begin(), watch_.end(), targets_.depth) != watch_.end();
+}
+
+bool Replayer::watch_budget() {
+    const uint64_t presents = inbox().presents.load(std::memory_order_relaxed);
+    if (presents != watch_present_) watch_present_ = presents, watch_lines_ = 0;
+    if (presents > 2 && (presents & (presents - 1)) != 0) return false;
+    return watch_lines_++ < 64;
+}
+
+std::string Replayer::describe_targets() const {
+    std::string s;
+    char buf[160];
+    auto one = [&](const char* what, TextureId id) {
+        const auto t = textures().find(id);
+        if (t == textures().end()) {
+            std::snprintf(buf, sizeof buf, " %s %llx (unknown)", what, static_cast<unsigned long long>(id));
+        } else {
+            const Texture& x = t->second;
+            std::snprintf(buf, sizeof buf, " %s %llx nvn %#x %ux%u vk %d samples %u", what,
+                          static_cast<unsigned long long>(id), x.desc.nvn_format, x.desc.width, x.desc.height,
+                          int(x.gpu.format), uint32_t(x.gpu.samples));
+        }
+        s += buf;
+    };
+    for (size_t k = 0; k < targets_.colors.size(); ++k)
+        if (targets_.colors[k]) one(("colour" + std::to_string(k)).c_str(), targets_.colors[k]);
+    if (targets_.depth) one("depth", targets_.depth);
+    return s;
+}
+
+void Replayer::trace_event(const char* what, TextureId target) {
+    if (!trace_on_ || watch_.empty() || std::find(watch_.begin(), watch_.end(), target) == watch_.end()) return;
+    if (!watch_budget()) return;
+    std::fprintf(stderr, "render trace @%llu: %s into %llx\n",
+                 static_cast<unsigned long long>(inbox().presents.load(std::memory_order_relaxed)), what,
+                 static_cast<unsigned long long>(target));
+}
 void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance,
                     const uint8_t* indices, uint32_t index_type, int32_t base_vertex) {
     const char* outcome =
@@ -558,13 +601,17 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
         for (TextureId id : targets_.colors)
             if (auto t = textures().find(id); id && t != textures().end()) ++t->second.draws;
     auto t = textures().find(targets_.colors[0]);
-    if (t == textures().end() || !t->second.desc.window) return;
+    const bool window = t != textures().end() && t->second.desc.window;
     const uint64_t presents = inbox().presents.load(std::memory_order_relaxed);
-    if (traced_ >= 8 && (presents & (presents - 1)) != 0) return;
-    if (traced_ >= 8 && presents == traced_present_) return;
-    ++traced_, traced_present_ = presents;
-    std::string line = "render trace @" + std::to_string(presents) + ": window draw " + outcome + " into " +
-                       std::to_string(targets_.colors[0]);
+    if (window) {
+        if (traced_ >= 8 && (presents & (presents - 1)) != 0) return;
+        if (traced_ >= 8 && presents == traced_present_) return;
+        ++traced_, traced_present_ = presents;
+    } else if (!watched_targets() || !watch_budget()) {
+        return;
+    }
+    std::string line = "render trace @" + std::to_string(presents) + ": " + (window ? "window draw " : "draw ") +
+                       outcome + ";" + describe_targets();
     char buf[256];
     std::snprintf(buf, sizeof buf, "; program %llx topology %u count %u instances %u first %u index type %u base %d",
                   static_cast<unsigned long long>(draw_.program), nvn_topology, count, instances, first,
@@ -614,7 +661,7 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
                                                           : "not made");
                     line += buf;
                 }
-                if (const char* dir = std::getenv("TOAD_RENDER_TRACE_DIR"); dir && *dir && traced_ <= 8) {
+                if (const char* dir = std::getenv("TOAD_RENDER_TRACE_DIR"); dir && *dir && dumped_programs_.insert(draw_.program).second) {
                     char path[512];
                     std::snprintf(path, sizeof path, "%s/%llx_stage%u.spv", dir,
                                   static_cast<unsigned long long>(draw_.program), uint32_t(in.stage));
@@ -911,6 +958,7 @@ void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) 
     const Numeric numeric = img.format == t->format.vk ? t->format.numeric : Numeric::float_;
     barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
     t->drawn = true;
+    trace_event("masked clear", targets_.colors[index]);
     draw_clear(img.view, img.format, img.samples, numeric, {img.width, img.height}, rect, rgba, mask);
 }
 
@@ -976,6 +1024,7 @@ void Replayer::clear_texture(const ClearTexture& c) {
     const bool whole = x0 == 0 && y0 == 0 && x1 == lw && y1 == lh && (c.mask & 0xF) == 0xF;
     ++stats_[kClears];
     t->drawn = true;
+    trace_event("clear texture", c.texture);
     if (whole) {
         VkClearColorValue v;
         std::memcpy(v.uint32, c.value, sizeof c.value);  // (the image's numeric type reads the words)

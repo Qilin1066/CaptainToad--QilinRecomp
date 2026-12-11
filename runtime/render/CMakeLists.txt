@@ -4,7 +4,7 @@ if(NOT TARGET qilin_host OR NOT TARGET toad_gpu)
     return()
 endif()
 
-add_library(toad_render STATIC src/renderer.cpp src/draw.cpp src/pipeline.cpp src/texture_data.cpp)
+add_library(toad_render STATIC src/renderer.cpp src/draw.cpp src/debug.cpp src/pipeline.cpp src/texture_data.cpp)
 target_include_directories(toad_render PUBLIC include PRIVATE src)
 target_link_libraries(toad_render PUBLIC qilin_host toad_gpu PRIVATE qilin_warnings)
 
