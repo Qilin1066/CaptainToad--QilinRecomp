@@ -1,0 +1,80 @@
+// Replays and frame capture for the program (docs/testing.md): what the runtime core calls. One per process.
+//
+//   TOAD_REPLAY=1 | <script>   deterministic run: the guest's clocks fixed (clock.hpp), input from the script
+//                              (script.hpp) or none, nothing from the host's controllers
+//   TOAD_REPLAY_FRAMES=n       the run ends at frame n (presents), once its picture is captured
+//   TOAD_PICTURE_HASHES=<file> each picture shown, hashed (capture.hpp); "1": into the log
+//   TOAD_HASH_FRAMES=<frames>  only those (script.hpp's FrameSet: "1,60,100-200,every:60"); default all
+//   TOAD_SHOTS=<dir>           PNG files: the script's shot lines, and TOAD_SHOT_FRAMES=<frames>
+//   TOAD_HEADLESS=1            no window (implied by hashes and pictures: read_back is headless only)
+//
+// The core's side:
+//   main:             start_from_env(); a headless Display when headless(); hid::set_pad_source(pad_source())
+//                     when active(), with hid::Config's stick_pointer and mouse_gyro off; attach_display() once
+//                     the main loop runs, before the game starts
+//   nn::os / nn::time: system_tick() and posix_seconds() when active(); calendar time in UTC
+//   present (guest):  on_present() after nx::render::present(); waits, while pictures are captured, until the
+//                     main thread has captured it (lockstep: every frame's picture is the frame's)
+//   main loop:        after nx::render::pump(): shown(nx::render::presented(), read_back, width, height);
+//                     exit(0) once finished()
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "nx/hid/hid.hpp"
+
+namespace nx::replay {
+
+struct Settings {
+    bool active = false;      // TOAD_REPLAY
+    std::string script;       // its file; empty: no input
+    uint64_t end_frame = 0;   // TOAD_REPLAY_FRAMES
+    std::string hashes;       // TOAD_PICTURE_HASHES
+    std::string hash_frames;  // TOAD_HASH_FRAMES
+    std::string shot_dir;     // TOAD_SHOTS
+    std::string shot_frames;  // TOAD_SHOT_FRAMES
+    bool headless = false;    // TOAD_HEADLESS
+    bool by_position = true;  // hid::Config::by_position (the script names the Switch's buttons)
+};
+using Getenv = const char* (*)(const char*);
+// The settings from the environment (`get`: std::getenv; tests pass their own). False with `error` if a value
+// isn't one.
+bool settings_from(Getenv get, Settings& out, std::string& error);
+
+// Where messages go (default: stderr, "replay: ..."). The core passes its log.
+void set_log(void (*log)(const char* line));
+
+// Takes the settings: the script loaded, the hash file opened. False (`error`) if they can't be.
+bool start(const Settings& settings, std::string& error);
+// The same from the environment; logs and returns false on a bad setting (the core stops then).
+bool start_from_env();
+// Back to nothing (tests).
+void stop();
+
+bool active();     // a replay: fixed clocks, scripted input
+bool capturing();  // pictures wanted (hashes, PNGs, or a script waiting for a hash)
+bool headless();   // no window wanted
+nx::hid::PadSource* pad_source();  // the script's controllers (null unless active)
+
+// ---- the guest's clocks (active only) ----
+uint64_t system_tick();  // 19.2 MHz
+int64_t posix_seconds();
+
+// ---- the frames ----
+void on_present();                // the guest's thread, after each present
+void mark(std::string_view name);  // the game reached a named point (scripts' mark:name)
+uint64_t frame();                 // presents so far
+
+// The main thread draws (shown() will be called): on_present then waits for each frame's capture.
+void attach_display();
+// The main thread, after each pump: `presented` presents shown so far; `read_back` gives the last one's picture
+// (RGBA8, width x height), called only when it's wanted.
+void shown(uint64_t presented, const std::function<std::vector<uint8_t>()>& read_back, uint32_t width, uint32_t height);
+// The end frame reached and captured: the core exits (0).
+bool finished();
+
+}  // namespace nx::replay

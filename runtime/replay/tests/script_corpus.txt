@@ -1,0 +1,46 @@
+# Script lines both parsers must agree on: runtime/replay's (C++) and tools/check/replay_check.py's (its check of
+# the scenes' scripts). "ok <line>" parses, "bad <line>" doesn't.
+ok 120 A
+ok 0 b
+ok +30 A B for 20
+ok 5s lstick 0,1 for 1s
+ok 2.5s rstick -0.5,0.25
+ok mark:level_start+10 touch 640,360 for 4
+ok mark:title A
+ok hash:0123456789ABCDEF ZR
+ok hash:0123456789abcdef+1s ZL L R
+ok +0 p2 connect
+ok 10 p8 disconnect
+ok 2000 shot title
+ok 2000 shot
+ok 3600 end
+ok 60 gyro 0,0.25,-1
+ok 60 accel 0,0,-1 for 120
+ok 1 Plus Minus Up Down Left Right LStick RStick
+ok 1 X Y for 1
+ok 120 A   # a comment
+bad A
+bad 120
+bad 120 Q
+bad 120 A for 0
+bad 120 A for
+bad +x A
+bad -5 A
+bad 1.5 A
+bad mark: A
+bad mark:a b+1 A
+bad hash:0123 A
+bad hash:0123456789ABCDEG A
+bad 10 lstick 1.5,0
+bad 10 lstick 0
+bad 10 touch 1280,0
+bad 10 touch 10,-1
+bad 10 touch 1.5,2
+bad 10 gyro 0,0
+bad 10 shot a b
+bad 10 shot for 3
+bad 10 end now
+bad 10 end for 2
+bad 10 p9 A
+bad 10 p0 A
+bad -1s A
