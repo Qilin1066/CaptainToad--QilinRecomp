@@ -127,6 +127,31 @@ size_t first_function(const Module& m) {
     return m.insts.size();
 }
 
+// Whether operand `j` of `i` is one through which a pointer is passed on (anything but a load from it or an access
+// chain into it): the operand positions that can hold a pointer id, literals left out.
+bool pointer_operand(const Inst& i, size_t j) {
+    switch (op(i)) {
+        case 62:   // OpStore: pointer, object
+        case 63:   // OpCopyMemory: target, source
+            return j <= 2;
+        case 64: return j <= 3;   // OpCopyMemorySized
+        case 57: return j >= 4;   // OpFunctionCall: arguments
+        case 12: return j >= 5;   // OpExtInst (InterpolateAt*): operands
+        case 67:                  // OpPtrAccessChain
+        case 70:                  // OpInBoundsPtrAccessChain
+        case 68:                  // OpArrayLength
+        case 83:                  // OpCopyObject
+        case 124:                 // OpBitcast
+        case 117:                 // OpConvertPtrToU
+        case 245:                 // OpPhi
+        case 169:                 // OpSelect
+        case 401: case 402: case 403:  // OpPtrEqual, OpPtrNotEqual, OpPtrDiff
+            return j >= 3;
+        default:
+            return op(i) >= 227 && op(i) <= 242 && j == 3;  // atomics: the pointer
+    }
+}
+
 // ---- 1. integer vertex inputs ------------------------------------------------------------------------------------
 
 // The inputs at `uint_mask` and `sint_mask` locations declared uint / int vectors, each load of one (whole, or a
@@ -160,20 +185,15 @@ uint32_t integer_inputs(Module& m, uint32_t uint_mask, uint32_t sint_mask) {
             chain_var[i[2]] = i[3];
         }
     }
-    // Each variable and chain only addressed, loaded from (or named): anything else leaves the input as it is.
-    for (const Inst& i : m.insts) {
-        const uint32_t o = op(i);
-        const bool chain = o == kOpAccessChain || o == kOpInBoundsAccessChain;
-        for (size_t j = 1; j < i.size(); ++j) {
-            if (vars.count(i[j]) && !((o == kOpVariable && j == 2) || o == kOpEntryPoint ||
-                                      ((o == kOpName || o == kOpDecorate) && j == 1) || (chain && j == 3) ||
-                                      (o == kOpLoad && j == 3)))
+    // Each variable and chain only addressed and loaded from: one passed on as a pointer (stored, copied, given to a
+    // function...) leaves the input as it is. Only the operands that can hold a pointer are looked at, since a
+    // literal (a constant's value, say) can equal a variable's id.
+    for (const Inst& i : m.insts)
+        for (size_t j = 1; j < i.size(); ++j)
+            if (pointer_operand(i, j)) {
                 vars.erase(i[j]);
-            if (auto c = chain_var.find(i[j]);
-                c != chain_var.end() && !((chain && j == 2) || (o == kOpName && j == 1) || (o == kOpLoad && j == 3)))
-                vars.erase(c->second);
-        }
-    }
+                if (auto c = chain_var.find(i[j]); c != chain_var.end()) vars.erase(c->second);
+            }
     if (vars.empty()) return 0;
 
     auto fresh = [&] { return m.bound++; };
