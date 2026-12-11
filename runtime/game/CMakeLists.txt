@@ -5,7 +5,7 @@
 if(NOT TOAD_CORE)
     return()
 endif()
-add_library(toad_game STATIC src/hooks.cpp src/sites_v130.cpp src/overrides.cpp)
+add_library(toad_game STATIC src/hooks.cpp src/sites_v130.cpp src/overrides.cpp src/start_stage.cpp)
 target_include_directories(toad_game PUBLIC include ${PROJECT_SOURCE_DIR}/runtime/include)
 target_link_libraries(toad_game PUBLIC toad_pacing PRIVATE qilin_warnings)
 

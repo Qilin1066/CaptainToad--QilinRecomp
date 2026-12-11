@@ -16,6 +16,7 @@
 #include <nx/module.h>
 #include <nx/runtime.h>
 
+#include "nx/game/start_stage.h"
 #include "nx/game/view.h"
 #include "nx/pacing/pacing.hpp"
 
@@ -383,6 +384,7 @@ InstallReport install_hooks(Clock clock) {
     }
     log("game: engine hooks for %s: %d installed, %d missing, %d moved", r.version->name, r.installed, r.missing,
         r.moved);
+    install_start_stage(*main_mod);  // TOAD_START_STAGE only
     return r;
 }
 
