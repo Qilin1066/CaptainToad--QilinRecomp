@@ -28,7 +28,7 @@ suspected):
 | Option | What |
 |---|---|
 | `--locals`, `--vlocals`, `--flags-locals` | X, V registers and NZCV in C++ locals (`recomp/locals.py`); `nx::CPU` is brought up to date before calls and returns with the registers changed since, and read back after calls |
-| `--trust-abi` | callees keep x19-x29, SP and d8-d15 and do not read what they do not take as arguments, except the functions `recomp/abi.py` finds that do not |
+| `--trust-abi` | callees keep x19-x29, SP and d8-d15 and do not read what they do not take as arguments, except the functions `recomp/abi.py` finds that do not. With `--vlocals`, v8-v15 stay in locals across a call with all 128 bits, where AAPCS64 only promises the low 64 (d8-d15): the caller keeps its own upper halves, and a callee's changes to them are not seen after its return. Code that follows the calling convention cannot tell, since it may not rely on the upper halves after a call; nothing saves or restores them |
 | `--lazy-flags` | a compare or flag-setting instruction whose flags only feed the next condition keeps its operands; the condition is computed from them (`a < b`) |
 | `--fast-fp` | `nx::fma` for fused multiply-adds (no library call on x86 without FMA), float to integer conversion without `std::trunc` |
 | `--call-heavy-plain` | functions with fewer than 12 instructions per call keep the registers in `nx::CPU`: there the locals cost more in host register saves around the calls than they gain |
