@@ -18,10 +18,13 @@ std::array<int, kIdSlots> slots_for(bool handheld) {
 
 PadSource* g_source = nullptr;
 Config g_config;
+bool g_console_allowed = true;  // the game allows the Handheld style
+int g_wanted = 1;
 std::array<int, kIdSlots> g_slot_player = slots_for(Config{}.handheld);
 Pointer g_pointer;
+std::array<bool, kPlayers> g_recentre_held{};
 
-void reset_slots() { g_slot_player = slots_for(g_config.handheld); }
+void reset_slots() { g_slot_player = slots_for(g_config.handheld && g_console_allowed); }
 }  // namespace
 
 std::mutex& lock() {
@@ -56,16 +59,62 @@ void swap_slots(int a, int b) {
     std::swap(g_slot_player[size_t(a)], g_slot_player[size_t(b)]);
 }
 
+int slot_of_player(int player) {
+    if (player < 0) return -1;
+    for (int s = 0; s < kIdSlots; ++s)
+        if (g_slot_player[size_t(s)] == player) return s;
+    return -1;
+}
+
+void set_console_allowed(bool allowed) {
+    if (allowed == g_console_allowed) return;
+    g_console_allowed = allowed;
+    reset_slots();
+}
+void set_wanted(int players) { g_wanted = std::clamp(players, 1, kPlayers); }
+int wanted() { return g_wanted; }
+
+namespace {
+bool split_pads(qilin::host::PadState& keyboard, qilin::host::PadState& controller) {
+    return g_source && g_config.keyboard_player && g_wanted >= 2 && g_source->split(keyboard, controller);
+}
+}  // namespace
+
+bool split_on() {
+    qilin::host::PadState k, c;
+    return split_pads(k, c);
+}
+
+int host_of(int player) {
+    if (player < 0) return -1;
+    if (split_on()) return player == 1 ? 0 : -1;
+    return player;
+}
+
 bool connected(int player) {
     if (player < 0) return false;
+    if (split_on()) return player <= 1;
     return g_source ? g_source->connected(player) : player == 0;
 }
 
 qilin::host::PadState poll_pad(int player) {
     using namespace qilin::host;
     PadState pad;
-    if (g_source && player >= 0) pad = g_source->pad(player);
+    if (g_source && player >= 0) {
+        PadState keyboard, controller;
+        if (split_pads(keyboard, controller)) pad = player == 0 ? keyboard : player == 1 ? controller : PadState{};
+        else pad = g_source->pad(player);
+    }
     pad.buttons &= ~uint32_t(kPadClick | kPadMouseRight | kPadMouseMiddle);  // the mouse is the touch screen
+    if (player >= 0 && player < kPlayers) {
+        const bool press = (pad.buttons & kPadRecentre) != 0;
+        if (press && !g_recentre_held[size_t(player)]) {
+            recentre(player);
+            if (player == 0) g_pointer.x = g_pointer.y = 0;
+        }
+        g_recentre_held[size_t(player)] = press;
+    }
+    pad.buttons &= ~kPadRecentre;
     if (player != 0 || !g_config.stick_pointer) return pad;
 
     Pointer& p = g_pointer;
@@ -124,8 +173,23 @@ bool stick_pointer(float& x, float& y) {
     return true;
 }
 
+void recentre_motion(int player) {
+    std::lock_guard lk(detail::lock());
+    for (int p = 0; p < detail::kPlayers; ++p)
+        if (player < 0 || p == player) detail::recentre(p);
+    if (player <= 0) detail::g_pointer.x = detail::g_pointer.y = 0;
+}
+
+Seating seating() {
+    std::lock_guard lk(detail::lock());
+    return {detail::g_wanted, detail::split_on()};
+}
+
 void reset() {
     std::lock_guard lk(detail::lock());
+    detail::g_console_allowed = true;
+    detail::g_wanted = 1;
+    detail::g_recentre_held = {};
     detail::reset_slots();
     detail::g_pointer = {};
     detail::reset_npad();

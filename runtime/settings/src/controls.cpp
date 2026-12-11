@@ -13,17 +13,18 @@ constexpr const char* kControlNames[kControlCount] = {
     "a", "b", "x", "y", "l", "r", "zl", "zr", "plus", "minus",
     "up", "down", "left", "right", "lstick", "rstick",
     "move_up", "move_down", "move_left", "move_right",
-    "camera_up", "camera_down", "camera_left", "camera_right"};
+    "camera_up", "camera_down", "camera_left", "camera_right", "recentre"};
 constexpr const char* kControlLabels[kControlCount] = {
     "A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "-",
     "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Left stick press", "Right stick press",
     "Move up (left stick)", "Move down (left stick)", "Move left (left stick)", "Move right (left stick)",
-    "Camera up (right stick)", "Camera down (right stick)", "Camera left (right stick)", "Camera right (right stick)"};
+    "Camera up (right stick)", "Camera down (right stick)", "Camera left (right stick)", "Camera right (right stick)",
+    "Recentre the motion sensor"};
 // What runtime/hid takes (by position) as each Switch button.
 constexpr uint32_t kHidBits[kControlCount] = {
     host::kPadB, host::kPadA, host::kPadY, host::kPadX, host::kPadLB, host::kPadRB, host::kPadLT, host::kPadRT,
     host::kPadStart, host::kPadBack, host::kPadUp, host::kPadDown, host::kPadLeft, host::kPadRight, host::kPadL3,
-    host::kPadR3, 0, 0, 0, 0, 0, 0, 0, 0};
+    host::kPadR3, 0, 0, 0, 0, 0, 0, 0, 0, kRecentreBit};
 
 struct PadName {
     const char* name;   // in the file
@@ -171,6 +172,7 @@ host::PadState Remapper::apply(const host::PadState& pad, const bool* keys, int 
     out.right_x = pad.right_x, out.right_y = pad.right_y;
     for (unsigned c = 0; c <= kCtlRStick; ++c)
         if (held(Control(c), pad, keys, key_count)) out.buttons |= kHidBits[c];
+    if (held(kCtlRecentre, pad, keys, key_count)) out.buttons |= kRecentreBit;
     // The mouse's buttons go on as they are (runtime/hid takes them off: the mouse is the touch screen).
     out.buttons |= pad.buttons & (host::kPadClick | host::kPadMouseRight | host::kPadMouseMiddle);
     const auto axis = [&](Control neg, Control pos, float& v) {

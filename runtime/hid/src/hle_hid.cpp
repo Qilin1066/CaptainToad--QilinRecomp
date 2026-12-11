@@ -137,9 +137,24 @@ void GetNpadStates(CPU& c) {
 
 void nothing(CPU& c) { c.x[0] = 0; }
 
+// The players the game wants: its two-player mode takes single Joy-Con only (no Pro Controller, no pair, not on
+// the console) with each player's npad assigned single; otherwise one.
+int players_wanted() {
+    if (g_npad.supported_styles & (kStyleFullKey | kStyleHandheld | kStyleJoyDual)) return 1;
+    int n = 0;
+    for (int s = 0; s < 8; ++s)
+        if (g_npad.npads[size_t(s)].assignment == NpadJoyAssignmentMode::Single) ++n;
+    return std::max(n, 1);
+}
+void styles_or_assignment_changed() {
+    set_console_allowed((g_npad.supported_styles & kStyleHandheld) != 0);
+    set_wanted(players_wanted());
+}
+
 void SetSupportedNpadStyleSet(CPU& c) {
     std::lock_guard lk(lock());
     g_npad.supported_styles = uint32_t(c.x[0]);
+    styles_or_assignment_changed();
 }
 void GetSupportedNpadStyleSet(CPU& c) {
     std::lock_guard lk(lock());
@@ -170,14 +185,18 @@ void set_assignment(uint64_t id_ref, NpadJoyAssignmentMode mode, NpadJoyDeviceTy
     if (slot < 0) return;
     g_npad.npads[size_t(slot)].assignment = mode;
     g_npad.npads[size_t(slot)].single_device = device;
+    styles_or_assignment_changed();
 }
 void SetNpadJoyAssignmentModeDual(CPU& c) {
     std::lock_guard lk(lock());
     set_assignment(c.x[0], NpadJoyAssignmentMode::Dual, NpadJoyDeviceType::Right);
 }
 void SetNpadJoyAssignmentModeSingle(CPU& c) {
+    // A pair split: its left Joy-Con stays and its right one moves on, so the first npad holds a left one and the
+    // next a right one (the way the game's two-player mode expects them, kp::assignControllerPorts).
     std::lock_guard lk(lock());
-    set_assignment(c.x[0], NpadJoyAssignmentMode::Single, NpadJoyDeviceType::Right);
+    const bool first = id_at(c.x[0]) == kNpadNo1;
+    set_assignment(c.x[0], NpadJoyAssignmentMode::Single, first ? NpadJoyDeviceType::Left : NpadJoyDeviceType::Right);
 }
 void SetNpadJoyAssignmentModeSingleDevice(CPU& c) {  // (const NpadIdType&, NpadJoyDeviceType)
     std::lock_guard lk(lock());
@@ -189,6 +208,7 @@ void MergeSingleJoyAsDualJoy(CPU& c) {  // (const NpadIdType& a, const NpadIdTyp
     const int a = id_slot(id_at(c.x[0])), b = id_slot(id_at(c.x[1]));
     if (a >= 0) g_npad.npads[size_t(a)].assignment = NpadJoyAssignmentMode::Dual;
     if (b >= 0 && b != a) g_npad.npads[size_t(b)].disconnected = true;
+    styles_or_assignment_changed();
     c.x[0] = kResultSuccess;
 }
 void SwapNpadAssignment(CPU& c) {  // (const NpadIdType&, const NpadIdType&)
@@ -236,20 +256,31 @@ void ControllerSupportArgSetDefault(CPU& c) {  // ControllerSupportArg::SetDefau
     std::memcpy(guest<void>(arg), head, sizeof head);
 }
 
-// The controller applet: the players' controllers are already there, so it returns at once with them.
+// The controller applet: the players' controllers are already there, so it returns at once with them. Fewer than
+// the game's least (its two-player mode asks for exactly 2) and it's as if the player cancelled it: the game goes
+// back to one player. (ControllerSupportArg: players min, max, take over, left justify, permit pair, single mode.)
 void ShowControllerSupport(CPU& c) {  // (ControllerSupportResultInfo*, const ControllerSupportArg&) -> Result
     std::lock_guard lk(lock());
+    int min = c.x[1] ? int(ld<int8_t>(c.x[1])) : 0;
     int max = c.x[1] ? int(ld<int8_t>(c.x[1] + 1)) : 4;
     max = std::clamp(max, 1, 4);
+    min = std::clamp(min, 0, max);
+    set_wanted(std::max(players_wanted(), min));  // (the keyboard split counts)
     int count = 1;
     while (count < max && connected(count)) ++count;
+    if (count < min) {
+        nx::log("hid: controller support: %d player(s) wanted, %d there: cancelled", min, count);
+        set_wanted(players_wanted());
+        c.x[0] = kResultControllerSupportCanceled;
+        return;
+    }
     if (c.x[0]) {
         ControllerSupportResultInfo r{};
         r.player_count = int8_t(count);
         r.selected_id = first_player_id();
         std::memcpy(guest<void>(c.x[0]), &r, sizeof r);
     }
-    nx::log("hid: controller support: %d player(s)", count);
+    nx::log("hid: controller support: %d player(s)%s", count, split_on() ? " (the keyboard is player one)" : "");
     c.x[0] = kResultSuccess;
 }
 
@@ -322,6 +353,7 @@ struct Motion {
     uint64_t last_push_ns = 0;     // ours
     bool mouse_held = false;
     float mouse_x = 0, mouse_y = 0;
+    bool real = false;  // the last samples were a controller's own readings
     GyroscopeZeroDriftMode drift = GyroscopeZeroDriftMode::Standard;
 };
 std::array<Motion, kPlayers> g_motion;
@@ -347,9 +379,12 @@ void update_motion(int player) {
     Motion& m = g_motion[size_t(player)];
     PadSource* src = source();
     const uint64_t now = now_ns();
+    const int host = host_of(player);
     std::vector<qilin::host::MotionReading> readings;
-    if (src) readings = src->take_motion(player);
+    if (src && host >= 0) readings = src->take_motion(host);
+    if (!cfg().motion) readings.clear();
     if (!readings.empty()) {
+        m.real = true;
         for (const auto& r : readings) {
             float dt = m.last_reading_ns && r.ns > m.last_reading_ns ? float(double(r.ns - m.last_reading_ns) * 1e-9) : 0.005f;
             dt = std::clamp(dt, 0.0005f, 0.1f);
@@ -359,15 +394,23 @@ void update_motion(int player) {
         m.last_push_ns = now;
         return;
     }
-    const bool sensors = src && player >= 0 && poll_pad(player).motion;
+    const qilin::host::PadState pad = poll_pad(player);
+    const bool sensors = src && cfg().motion && host >= 0 && pad.motion;
     const uint64_t since = m.last_push_ns ? now - m.last_push_ns : 5'000'000;
     if (sensors && since < 50'000'000) return;  // the controller's next readings are on their way
     if (since < 4'000'000) return;              // already sampled this frame (both Joy-Con's handles)
     const float dt = std::clamp(float(double(since) * 1e-9), 0.001f, 0.1f);
     m.last_push_ns = now;
+    m.real = sensors;  // (a controller's readings late: still its own orientation)
 
     MotionSample s;
-    if (player == 0) {
+    const uint32_t style = style_of_slot(slot_of_player(player));
+    if (!sensors && cfg().stick_motion && (style == kStyleJoyLeft || style == kStyleJoyRight)) {
+        // One Joy-Con sideways has one stick (the host's left): the right one turns the sensor, as if pointing.
+        const float k = cfg().stick_motion_turns;
+        s.angular_velocity = {pad.right_y * k, 0.0f, -pad.right_x * k};
+    }
+    if (player == 0 && s.angular_velocity.x == 0 && s.angular_velocity.z == 0) {
         const Pointer& p = pointer();
         if (p.on && !cfg().handheld) {
             s.angular_velocity = {p.turn_x, 0.0f, p.turn_z};
@@ -475,6 +518,17 @@ void GetSevenSixAxisSensorStates(CPU& c) {  // (SevenSixAxisSensorState* out, in
 void one(CPU& c) { c.x[0] = 1; }
 
 }  // namespace
+
+void recentre(int player) {
+    if (player < 0 || player >= kPlayers) return;
+    Motion& m = g_motion[size_t(player)];
+    m.fusion.recentre(!m.real);
+    if (!m.history.empty()) {  // the newest sample says so at once
+        SixAxisSensorState& st = m.history.front();
+        st.angle = m.fusion.angle();
+        m.fusion.direction(st.direction);
+    }
+}
 
 void reset_npad() {
     g_npad = NpadGlobals{};

@@ -61,7 +61,8 @@ namespace {
 
 #if TOAD_HID
 constexpr int kPlayers = 4;
-using RemapFn = std::function<qilin::host::PadState(qilin::host::Display&)>;
+// The settings' bindings: a controller's state and the keyboard (null: none held) to the game's pad.
+using RemapFn = std::function<qilin::host::PadState(const qilin::host::PadState& pad, const bool* keys, int key_count)>;
 
 class DisplayPads final : public hid::PadSource {
 public:
@@ -71,23 +72,32 @@ public:
         std::array<qilin::host::PadState, kPlayers> pads;
         std::array<bool, kPlayers> connected{};
         std::array<std::vector<qilin::host::MotionReading>, kPlayers> motion;
+        int key_count = 0;
+        const bool* keys = d.keys_down(key_count);
         for (int k = 0; k < kPlayers; k++) {
-            pads[k] = idle ? qilin::host::PadState{} : k == 0 && remap ? remap(d) : d.pad_state(k);
+            pads[k] = idle ? qilin::host::PadState{} : k == 0 && remap ? remap(d.pad_state(0), keys, key_count) : d.pad_state(k);
             connected[k] = k == 0 || d.pad_connected(k);
             motion[k] = d.take_motion(k);
         }
+        // For two players with one controller: the keyboard alone and that controller alone (hid::Config::
+        // keyboard_player; the bindings need the settings).
+        qilin::host::PadState keyboard, controller;
+        const bool can_split = remap && d.pad_connected(0) && !d.pad_connected(1);
+        if (can_split && !idle) keyboard = remap(qilin::host::PadState{}, keys, key_count), controller = remap(d.pad_state(0), nullptr, 0);
         float mx = 0, my = 0;
         const bool has_mouse = d.mouse_moved(mx, my);
-        const bool left = (d.buttons() & qilin::host::kPadClick) != 0;
+        const uint32_t held = d.buttons();
+        const bool left = (held & qilin::host::kPadClick) != 0, right = (held & qilin::host::kPadMouseRight) != 0;
         const bool focused = d.focused();
         std::array<bool, kPlayers> rumble;
         {
             std::lock_guard lk(lock_);
             pads_ = pads, connected_ = connected;
+            can_split_ = can_split, keyboard_ = keyboard, controller_ = controller;
             for (int k = 0; k < kPlayers; k++)
                 motion_[k].insert(motion_[k].end(), motion[k].begin(), motion[k].end());
             if (has_mouse) mouse_x_ = mx, mouse_y_ = my, has_mouse_ = true;
-            left_ = left, focused_ = focused;
+            left_ = left, right_ = right, focused_ = focused;
             rumble = rumble_;
         }
         for (int k = 0; k < kPlayers; k++)
@@ -114,8 +124,14 @@ public:
     }
     bool mouse(float& x, float& y, bool& left, bool& right) const override {
         std::lock_guard lk(lock_);
-        x = mouse_x_, y = mouse_y_, left = left_, right = false;
+        x = mouse_x_, y = mouse_y_, left = left_, right = right_;
         return has_mouse_;
+    }
+    bool split(qilin::host::PadState& keyboard, qilin::host::PadState& controller) const override {
+        std::lock_guard lk(lock_);
+        if (!can_split_) return false;
+        keyboard = keyboard_, controller = controller_;
+        return true;
     }
     bool focused() const override {
         std::lock_guard lk(lock_);
@@ -128,7 +144,9 @@ private:
     std::array<bool, kPlayers> connected_{true};
     std::array<std::vector<qilin::host::MotionReading>, kPlayers> motion_;
     float mouse_x_ = 0, mouse_y_ = 0;
-    bool has_mouse_ = false, left_ = false, focused_ = true;
+    bool has_mouse_ = false, left_ = false, right_ = false, focused_ = true;
+    bool can_split_ = false;
+    qilin::host::PadState keyboard_{}, controller_{};
     std::array<bool, kPlayers> rumble_{};
     std::array<bool, kPlayers> rumbling_{};  // main thread only
 };
@@ -289,10 +307,8 @@ void host_loop(const HostOptions& options) {
                          &display);
     };
     look_up();
-    remap = [](qilin::host::Display& d) {
-        int count = 0;
-        const bool* keys = d.keys_down(count);
-        return remapper.apply(d.pad_state(0), keys, count);
+    remap = [](const qilin::host::PadState& pad, const bool* keys, int key_count) {
+        return remapper.apply(pad, keys, key_count);
     };
 #endif
 #endif

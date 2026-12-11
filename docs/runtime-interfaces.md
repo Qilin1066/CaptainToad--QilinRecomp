@@ -201,9 +201,33 @@ struct PadSource {
     virtual bool connected(int player) const;
     virtual bool mouse(float& x, float& y, bool& left, bool& right) const;
     virtual bool focused() const;
+    virtual bool split(qilin::host::PadState& keyboard, qilin::host::PadState& controller) const;
 };
 void set_pad_source(PadSource*);
 ```
+
+What the game reads, and how it's answered:
+
+- **Npad.** `sead::NinJoyNpadDevice::calc` polls No1..No8 and Handheld each frame: `GetNpadStyleSet`, then the
+  style's `GetNpadStates` (16 deep), the six-axis handles and states (16 deep, both Joy-Con of a pair). One player
+  (`al::NpadController` "any controller" mode) takes styles FullKey, Handheld and JoyDual (0x7).
+- **Touch.** `al::PadTouchDevice::calc` reads `GetTouchScreenState<1>`. The mouse's left button over the picture
+  (letterbox-aware: the display's picture placement) is a finger at 1280x720; a real touch screen's finger first;
+  the right-stick pointer (handheld) with a button touches, and the settings menu's overlay draws it.
+- **Six-axis.** `al::PadGyroAddon::tryUpdateGyroStatus` reads the newest state's `direction` matrix and angular
+  velocity (the gyro pointer and the gyro cameras: `kp::getPadGyroPose`, the Truck/minecart camera). A controller's
+  SDL sensors are converted to the Switch's frame (x right, y away from the player, z out of the face; G and turns
+  per second; the accelerometer reports gravity's direction, -1 G on z lying face up) and fused (gyro integrated,
+  drift pulled to gravity). Without sensors: the mouse with its right button held, the right-stick pointer docked,
+  or (single Joy-Con styles) the right stick. The recentre control (`kPadRecentre`) faces the sensor ahead again.
+  The console's own seven-six-axis sensor (Labo VR, `vr::sixaxis`) is level and still.
+- **Two players.** `SharedPlayDirector::setEnableSharedPlay` sets hold Horizontal, styles JoyLeft|JoyRight (0x18)
+  and single assignment on No1 and No2; `ControllerConnectChecker::showControllerSupportApplet` then asks the applet
+  for exactly two (permit pair off, single mode off). With Handheld not allowed the players sit on No1 on (the
+  applet's "take them off the console"); No1 single is a left Joy-Con and No2 a right one (as a pair split, which
+  `kp::assignControllerPorts` expects). Two host controllers are the two players; one controller and the keyboard
+  split (`Config::keyboard_player`: the keyboard is player one); fewer and the applet is cancelled
+  (`kResultControllerSupportCanceled`), which `SharedPlayDirector::reportAppletFailure` turns back to one player.
 
 Events and other `nn::os` objects the library needs are created through the guest's own functions:
 `nx::call(c, nx::hle_address("<mangled nn::os symbol>"))`.

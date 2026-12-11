@@ -125,6 +125,7 @@ void default_controls(Settings& s, bool by_label) {
     s.controls[kCtlCameraDown] = {key("Down")};
     s.controls[kCtlCameraLeft] = {key("Left")};
     s.controls[kCtlCameraRight] = {key("Right")};
+    s.controls[kCtlRecentre] = {key("T")};
 }
 
 Settings default_settings() {
@@ -380,6 +381,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             if (name == "trigger_threshold") return number(s.trigger_threshold, 5, 95);
             if (name == "rumble_strength") return number(s.rumble_strength, 0, 100);
             if (name == "motion_controls") return boolean(s.motion_controls);
+            if (name == "stick_motion") return boolean(s.stick_motion);
+            if (name == "keyboard_player") return boolean(s.keyboard_player);
             if (name == "stick_pointer") return boolean(s.stick_pointer);
             if (name == "pointer_toggle" || name == "pointer_touch") {
                 const Control c = control_by_name(v);
@@ -395,8 +398,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             if (name == "mouse_sensitivity") return number(s.mouse_sensitivity, 10, 400);
             const Control c = control_by_name(name);
             if (c == kControlCount)
-                return unknown("a b x y l r zl zr plus minus up down left right lstick rstick, move_..., camera_..., or a "
-                               "setting of [controls]");
+                return unknown("a b x y l r zl zr plus minus up down left right lstick rstick, move_..., camera_..., "
+                               "recentre, or a setting of [controls]");
             std::vector<Binding> list;  // (built aside and moved in whole: a bad item leaves the control as it was)
             for (const std::string& item : input_items(value)) {
                 if (trim(item).empty()) continue;
@@ -538,6 +541,11 @@ std::string settings_text(const Settings& s) {
         "rumble_strength = " + u(s.rumble_strength) + "\n"
         "# A controller with motion sensors (DualSense, DualShock 4, Switch Pro, Joy-Con) is the motion sensor.\n"
         "motion_controls = " + b(s.motion_controls) + "\n"
+        "# A controller without them turns the motion sensor with its right stick while the game reads it as one\n"
+        "# Joy-Con held sideways (the two-player mode).\n"
+        "stick_motion = " + b(s.stick_motion) + "\n"
+        "# The two-player mode with one controller: the keyboard is player one, the controller player two.\n"
+        "keyboard_player = " + b(s.keyboard_player) + "\n"
         "# The touch screen from the right stick: pointer_toggle's button turns the pointer on and off, the stick\n"
         "# moves it (pointer_speed: percent of the picture's width a second, 10 to 300) and pointer_touch's button\n"
         "# touches. Buttons by the names below (a b x y l r zl zr plus minus up down left right lstick rstick).\n"

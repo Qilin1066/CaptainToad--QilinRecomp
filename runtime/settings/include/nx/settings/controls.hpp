@@ -23,6 +23,7 @@ enum Control : unsigned {
     kCtlUp, kCtlDown, kCtlLeft, kCtlRight, kCtlLStick, kCtlRStick,
     kCtlMoveUp, kCtlMoveDown, kCtlMoveLeft, kCtlMoveRight,          // the left stick, all the way
     kCtlCameraUp, kCtlCameraDown, kCtlCameraLeft, kCtlCameraRight,  // the right stick, all the way
+    kCtlRecentre,  // the motion sensor faces ahead again (not a Switch button: runtime/hid's)
     kControlCount
 };
 const char* control_name(Control c);   // as the file names it: "zl", "camera_left"
@@ -31,8 +32,10 @@ const char* control_label(Control c);  // as the menu shows it: "ZL", "Camera le
 Control control_by_name(const std::string& name);
 // Whether a control is one of the controller's buttons (the stick pointer's toggle and touch can be one).
 inline bool is_button(Control c) { return c <= kCtlRStick; }
-// The PadButton bit runtime/hid reads (by position) as that Switch button; 0 for a stick direction.
+// The PadButton bit runtime/hid reads (by position) as that Switch button; 0 for a stick direction. The recentre
+// control's is kRecentreBit (nx::hid::kPadRecentre), beyond the host's buttons.
 uint32_t hid_bit(Control c);
+inline constexpr uint32_t kRecentreBit = 1u << 24;
 
 // One input that presses a control.
 struct Binding {

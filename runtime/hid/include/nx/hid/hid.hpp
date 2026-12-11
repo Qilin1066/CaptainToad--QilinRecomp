@@ -32,7 +32,14 @@ struct PadSource {
     virtual bool mouse(float& x, float& y, bool& left, bool& right) const;
     // Whether the window has the keyboard and mouse (the mouse is left alone otherwise).
     virtual bool focused() const;
+    // The first player's input in two, for a second player when there's no second controller: the keyboard alone
+    // and the first controller alone. False when that can't be (no controller, or a second one is there).
+    virtual bool split(qilin::host::PadState& keyboard, qilin::host::PadState& controller) const;
 };
+
+// A PadState bit beyond the host's PadButton ones: the player's motion sensor is recentred (the settings' recentre
+// control). The game never sees it.
+constexpr uint32_t kPadRecentre = 1u << 24;
 // Null: no source; the first player is then connected with nothing pressed.
 void set_pad_source(PadSource* source);
 
@@ -55,12 +62,33 @@ struct Config {
     float mouse_gyro_turns = 0.25f;
     // Rumble on the host's controllers.
     bool rumble = true;
+    // A controller's own gyro and accelerometer are its player's six-axis sensor (off: as if it had none).
+    bool motion = true;
+    // A controller without motion sensors turns its player's six-axis sensor with its right stick while the game
+    // reads it as one Joy-Con held sideways (two players: that style has one stick, the host's left one), at
+    // stick_motion_turns turns a second at full tilt.
+    bool stick_motion = true;
+    float stick_motion_turns = 0.5f;
+    // Two players wanted with one controller: the keyboard plays the first and the controller the second.
+    bool keyboard_player = true;
 };
 void set_config(const Config& config);
 Config config();
 
 // The stick pointer, while it's on: where (for the core to draw a cursor).
 bool stick_pointer(float& x, float& y);
+
+// A player's six-axis sensor recentred (-1: everyone's): a real sensor keeps its tilt (gravity says it) and faces
+// ahead again; an emulated one is level and ahead.
+void recentre_motion(int player = -1);
+
+// How the players sit now, for the log and the menu: how many the game wants (2 in its two-player mode), and
+// whether the keyboard is the first player and the controller the second (Config::keyboard_player).
+struct Seating {
+    int wanted = 1;
+    bool keyboard_split = false;
+};
+Seating seating();
 
 // Back to the state at start (tests; and the core, if the game is restarted).
 void reset();
@@ -98,6 +126,9 @@ public:
     void direction(Float3 out[3]) const;
     Float3 gravity() const;  // gravity's direction in the sensor's frame, as its accelerometer would report it
     const float* quaternion() const { return q_; }  // w x y z
+    // Facing ahead again: the turn about the world's vertical taken out (and the angle's z), the tilt kept. `level`:
+    // everything taken out (a sensor without a real accelerometer, whose tilt nothing corrects).
+    void recentre(bool level);
 private:
     float q_[4] = {1, 0, 0, 0};
     Float3 angle_{0, 0, 0};

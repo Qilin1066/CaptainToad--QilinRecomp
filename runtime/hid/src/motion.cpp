@@ -29,6 +29,27 @@ void MotionFusion::direction(Float3 out[3]) const {
     out[2] = {2.0f * (x * z + w * y), 2.0f * (y * z - w * x), 1.0f - 2.0f * (x * x + y * y)};
 }
 
+void MotionFusion::recentre(bool level) {
+    if (level) {
+        reset();
+        return;
+    }
+    // Where the controller's top (its y) points, seen from above; its right side (x) when the top points up or down.
+    Float3 d[3];
+    direction(d);
+    float heading;
+    if (d[1].x * d[1].x + d[1].y * d[1].y > 0.1f) heading = std::atan2(-d[1].x, d[1].y);  // y to +y
+    else heading = std::atan2(d[0].y, d[0].x);                                           // x to +x
+    // Turned back by that about the world's z: q' = (cos(-h/2), 0, 0, sin(-h/2)) (x) q.
+    const float c = std::cos(-heading * 0.5f), s = std::sin(-heading * 0.5f);
+    const float w = q_[0], x = q_[1], y = q_[2], z = q_[3];
+    q_[0] = c * w - s * z;
+    q_[1] = c * x - s * y;
+    q_[2] = c * y + s * x;
+    q_[3] = c * z + s * w;
+    angle_.z = 0;
+}
+
 void MotionFusion::update(const MotionSample& s, float dt, bool correct) {
     if (!(dt > 0)) return;
     angle_.x += s.angular_velocity.x * dt;

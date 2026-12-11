@@ -11,6 +11,7 @@ std::vector<MotionReading> PadSource::take_motion(int) { return {}; }
 bool PadSource::connected(int player) const { return player == 0; }
 bool PadSource::mouse(float&, float&, bool&, bool&) const { return false; }
 bool PadSource::focused() const { return true; }
+bool PadSource::split(PadState&, PadState&) const { return false; }
 
 int32_t stick_axis(float v) {
     return int32_t(std::lround(std::clamp(v, -1.0f, 1.0f) * float(kStickMax)));

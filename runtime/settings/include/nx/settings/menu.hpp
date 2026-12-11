@@ -69,6 +69,8 @@ private:
     void console_page();
     void draw_hint();
     void draw_frame_times();
+    // The right stick's touch pointer, while it's on (handheld: the game draws none of its own).
+    void draw_pointer(float x, float y);
     void bind(const Binding& b);
     void overridden_note(const char* key);
 
