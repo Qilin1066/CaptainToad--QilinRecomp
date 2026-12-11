@@ -1,0 +1,395 @@
+// The post passes on a headless display: test patterns uploaded, processed, presented at 1:1 (or scaled by the
+// display) and read back pixel by pixel. Exit 77 (skipped) where there's no Vulkan 1.3 device.
+//   - the area downscale: a 1-pixel checkerboard halves to the linear-light grey (188, not gamma's 128), 4x4 blocks
+//     shrink to their colours exactly, a 1.5x ratio weighs the partly covered pixels;
+//   - upscaling: whole multiples with nearest pixels repeat each pixel exactly;
+//   - FXAA changes edge pixels only, leaves a flat image as it is, and in place gives the same as at present;
+//   - FSR 1 (EASU, RCAS at full sharpening): RCAS's lobe limit keeps it from clipping, flat areas are kept.
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <vector>
+
+#include "nx/post/post.hpp"
+#include "qilin/host/display.hpp"
+#include "qilin/host/vulkan.hpp"
+
+namespace {
+
+using namespace nx::post;
+using qilin::host::check;
+
+// A Vulkan structure with its type set and the rest zero.
+template <class T>
+T vk(VkStructureType type) {
+    T v{};
+    v.sType = type;
+    return v;
+}
+
+constexpr uint32_t kOut = 16;  // the display's size: every picture checked is shown at 1:1 (or scaled to it)
+int failures = 0;
+
+void expect(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("post_test: FAILED %s\n", what);
+        ++failures;
+    }
+}
+
+bool vulkan_13_device() {
+    if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) return false;
+    auto app = vk<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
+    app.apiVersion = VK_API_VERSION_1_3;
+    auto ici = vk<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
+    ici.pApplicationInfo = &app;
+    VkInstance inst = VK_NULL_HANDLE;
+    if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
+    volkLoadInstance(inst);
+    uint32_t n = 0;
+    vkEnumeratePhysicalDevices(inst, &n, nullptr);
+    std::vector<VkPhysicalDevice> devs(n);
+    vkEnumeratePhysicalDevices(inst, &n, devs.data());
+    bool ok = false;
+    for (VkPhysicalDevice d : devs) {
+        VkPhysicalDeviceProperties p{};
+        vkGetPhysicalDeviceProperties(d, &p);
+        ok |= p.apiVersion >= VK_API_VERSION_1_3;
+    }
+    vkDestroyInstance(inst, nullptr);
+    return ok;
+}
+
+// RGBA8 pictures, row by row.
+struct Picture {
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> px;
+    Picture(uint32_t width, uint32_t height) : w(width), h(height), px(size_t(width) * height * 4, 255) {}
+    uint8_t* at(uint32_t x, uint32_t y) { return px.data() + (size_t(y) * w + x) * 4; }
+    const uint8_t* at(uint32_t x, uint32_t y) const { return px.data() + (size_t(y) * w + x) * 4; }
+    void set(uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b) {
+        uint8_t* p = at(x, y);
+        p[0] = r, p[1] = g, p[2] = b, p[3] = 255;
+    }
+    void grey(uint32_t x, uint32_t y, uint8_t v) { set(x, y, v, v, v); }
+};
+
+uint8_t encoded(double linear) {
+    const double s = linear <= 0.0031308 ? linear * 12.92 : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
+    return uint8_t(std::lround(std::clamp(s, 0.0, 1.0) * 255.0));
+}
+
+bool near(int a, int b, int tolerance = 1) { return std::abs(a - b) <= tolerance; }
+
+// One-shot GPU work on the display's queue.
+struct Gpu {
+    qilin::host::Gpu& gpu;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    std::vector<qilin::host::Image> images;
+    explicit Gpu(qilin::host::Gpu& g) : gpu(g) {
+        auto pci = vk<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = gpu.family;
+        check(vkCreateCommandPool(gpu.device, &pci, nullptr, &pool), "vkCreateCommandPool");
+        auto ai = vk<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        check(vkAllocateCommandBuffers(gpu.device, &ai, &cmd), "vkAllocateCommandBuffers");
+        auto fci = vk<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
+        check(vkCreateFence(gpu.device, &fci, nullptr, &fence), "vkCreateFence");
+    }
+    ~Gpu() {
+        vkDeviceWaitIdle(gpu.device);
+        for (auto& i : images) i.destroy(gpu);
+        vkDestroyFence(gpu.device, fence, nullptr);
+        vkDestroyCommandPool(gpu.device, pool, nullptr);
+    }
+    void run(const std::function<void(VkCommandBuffer)>& record) {
+        check(vkResetCommandBuffer(cmd, 0), "vkResetCommandBuffer");
+        auto bi = vk<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer");
+        record(cmd);
+        check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
+        auto si = vk<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        check(vkResetFences(gpu.device, 1, &fence), "vkResetFences");
+        check(vkQueueSubmit(gpu.queue, 1, &si, fence), "vkQueueSubmit");
+        check(vkWaitForFences(gpu.device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    }
+    // A picture as the renderer hands its frame over: RGBA8 UNORM in TRANSFER_SRC_OPTIMAL (drawable into too, for
+    // fxaa_in_place).
+    Frame upload(const Picture& p) {
+        images.push_back(qilin::host::Image::create(
+            gpu, p.w, p.h, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+        const qilin::host::Image& im = images.back();
+        qilin::host::Buffer staging = qilin::host::Buffer::host_visible(gpu, p.px.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        std::memcpy(staging.mapped, p.px.data(), p.px.size());
+        run([&](VkCommandBuffer c) {
+            qilin::host::transition(c, im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkBufferImageCopy r{};
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {p.w, p.h, 1};
+            vkCmdCopyBufferToImage(c, staging.buffer, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+            qilin::host::transition(c, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        });
+        staging.destroy(gpu);
+        return {im.image, im.view, im.width, im.height, im.format};
+    }
+};
+
+// Presented on the display and read back (kOut x kOut).
+Picture shown(qilin::host::Display& display, const Frame& f, uint32_t lines = 0) {
+    display.present_image(f.image, f.view, f.width, f.height, float(f.width) / float(f.height), lines ? lines : f.height);
+    Picture out(kOut, kOut);
+    out.px = display.read_back();
+    return out;
+}
+
+bool same(const Picture& a, const Picture& b) { return a.w == b.w && a.h == b.h && a.px == b.px; }
+
+// FXAA's test picture: a shallow edge (white below a line that climbs one pixel every three), aliased.
+Picture staircase() {
+    Picture p(kOut, kOut);
+    for (uint32_t y = 0; y < kOut; ++y)
+        for (uint32_t x = 0; x < kOut; ++x) p.grey(x, y, 3 * y + 2 > x + 10 ? 255 : 0);
+    return p;
+}
+
+// Whether a source pixel's four neighbours (inside the picture) all match it.
+bool flat_around(const Picture& p, uint32_t x, uint32_t y) {
+    const uint8_t v = p.at(x, y)[0];
+    const int dx[] = {-1, 1, 0, 0}, dy[] = {0, 0, -1, 1};
+    for (int i = 0; i < 4; ++i) {
+        const int nx = std::clamp(int(x) + dx[i], 0, int(p.w) - 1), ny = std::clamp(int(y) + dy[i], 0, int(p.h) - 1);
+        if (p.at(uint32_t(nx), uint32_t(ny))[0] != v) return false;
+    }
+    return true;
+}
+
+void pure_checks() {
+    expect(area_size({3840, 2160}, {1920, 1080}).width == 1920 && area_size({3840, 2160}, {1920, 1080}).height == 1080,
+           "area_size: 4K to 1080p");
+    expect(area_size({1920, 1080}, {2560, 1440}).width == 1920, "area_size: never enlarges");
+    expect(area_size({1920, 1080}, {0, 0}).height == 1080, "area_size: unknown shown size: unchanged");
+    expect(area_size({7680, 4320}, {100, 50}).width == 480 && area_size({7680, 4320}, {100, 50}).height == 270,
+           "area_size: at most 16 pixels to one");
+    expect(area_size({1920, 1080}, {960, 2000}).width == 960 && area_size({1920, 1080}, {960, 2000}).height == 1080,
+           "area_size: each way on its own (stretch)");
+    Options o;
+    expect(fxaa_at(o, false) == FxaaAt::none, "fxaa_at: off");
+    o.anti_aliasing = AntiAliasing::smaa;
+    expect(fxaa_at(o, false) == FxaaAt::none, "fxaa_at: smaa is the display's");
+    o.anti_aliasing = AntiAliasing::fxaa;
+    expect(fxaa_at(o, false) == FxaaAt::present, "fxaa_at: 3D only without a marker: the whole frame");
+    expect(fxaa_at(o, true) == FxaaAt::marker, "fxaa_at: 3D only at the marker");
+    o.aa_ui = true;
+    expect(fxaa_at(o, true) == FxaaAt::present, "fxaa_at: with the interface: the whole frame");
+    expect(anisotropy_of(o) == 1.0f, "anisotropy: the game's own");
+    o.anisotropic_filtering = 8;
+    expect(anisotropy_of(o) == 8.0f, "anisotropy: 8x");
+    o.anisotropic_filtering = 64;
+    expect(anisotropy_of(o) == 16.0f, "anisotropy: at most 16x");
+}
+
+}  // namespace
+
+int main() {
+    pure_checks();
+    if (!vulkan_13_device()) {
+        std::printf("post_test: no Vulkan 1.3 device: skipped (%d pure failures)\n", failures);
+        return failures ? 1 : 77;
+    }
+    qilin::host::Display::Options options;
+    options.headless = true;
+    options.width = options.height = kOut;
+    qilin::host::Display display(options);
+    qilin::host::Picture look;
+    look.scaling = qilin::host::Scaling::stretch;
+    look.smooth = false;  // 1:1 shows the pixels as they are
+    display.set_picture(look);
+    Gpu g(display.gpu());
+    Post post(display.gpu());
+    const Size shown_size{kOut, kOut};
+
+    // Nothing to do: the frame itself.
+    {
+        Picture p(kOut, kOut);
+        const Frame f = g.upload(p);
+        Frame out{};
+        g.run([&](VkCommandBuffer c) { out = post.process(c, f, shown_size, false, true); });
+        expect(out.image == f.image, "nothing to do: the source is presented");
+    }
+
+    // Area downscale, 2x: a 1-pixel black and white checkerboard is half the light: sRGB 188 (a gamma-space average
+    // would be 128).
+    {
+        Picture p(kOut * 2, kOut * 2);
+        for (uint32_t y = 0; y < p.h; ++y)
+            for (uint32_t x = 0; x < p.w; ++x) p.grey(x, y, (x + y) & 1 ? 255 : 0);
+        const Frame f = g.upload(p);
+        Frame out{};
+        g.run([&](VkCommandBuffer c) { out = post.process(c, f, shown_size, false, true); });
+        expect(out.width == kOut && out.height == kOut, "area 2x: the shown size");
+        const Picture r = shown(display, out);
+        const uint8_t want = encoded(0.5);
+        bool ok = true;
+        for (uint32_t y = 0; y < kOut; ++y)
+            for (uint32_t x = 0; x < kOut; ++x) ok &= near(r.at(x, y)[0], want) && near(r.at(x, y)[2], want);
+        std::printf("post_test: area 2x checkerboard -> %u %u %u (linear light: %u)\n", r.at(5, 5)[0], r.at(5, 5)[1],
+                    r.at(5, 5)[2], want);
+        expect(ok, "area 2x: a checkerboard averages in linear light");
+    }
+
+    // Area downscale, 4x: 4x4 blocks of one colour each shrink to exactly that colour.
+    {
+        Picture p(kOut * 4, kOut * 4);
+        const auto colour = [](uint32_t bx, uint32_t by, int c) { return uint8_t((bx * 37 + by * 91 + uint32_t(c) * 53) & 0xFF); };
+        for (uint32_t y = 0; y < p.h; ++y)
+            for (uint32_t x = 0; x < p.w; ++x) p.set(x, y, colour(x / 4, y / 4, 0), colour(x / 4, y / 4, 1), colour(x / 4, y / 4, 2));
+        const Frame f = g.upload(p);
+        Frame out{};
+        g.run([&](VkCommandBuffer c) { out = post.process(c, f, shown_size, false, true); });
+        const Picture r = shown(display, out);
+        bool ok = true;
+        for (uint32_t y = 0; y < kOut; ++y)
+            for (uint32_t x = 0; x < kOut; ++x)
+                for (int c = 0; c < 3; ++c) ok &= near(r.at(x, y)[c], colour(x, y, c));
+        expect(ok, "area 4x: solid blocks keep their colours");
+    }
+
+    // Area downscale, 1.5x: columns 0, 255, 0 repeating; each output pixel covers one dark column whole and half the
+    // bright one: a third of the light (sRGB 156).
+    {
+        Picture p(kOut * 3 / 2, kOut * 3 / 2);
+        for (uint32_t y = 0; y < p.h; ++y)
+            for (uint32_t x = 0; x < p.w; ++x) p.grey(x, y, x % 3 == 1 ? 255 : 0);
+        const Frame f = g.upload(p);
+        Frame out{};
+        g.run([&](VkCommandBuffer c) { out = post.process(c, f, shown_size, false, true); });
+        const Picture r = shown(display, out);
+        const uint8_t want = encoded(1.0 / 3.0);
+        bool ok = true;
+        for (uint32_t y = 0; y < kOut; ++y)
+            for (uint32_t x = 0; x < kOut; ++x) ok &= near(r.at(x, y)[0], want);
+        std::printf("post_test: area 1.5x -> %u (want %u)\n", r.at(3, 3)[0], want);
+        expect(ok, "area 1.5x: partly covered pixels weighed by their part");
+    }
+
+    // Upscale, whole multiples with nearest pixels (the display's): each pixel becomes an exact 2x2 block.
+    {
+        Picture p(kOut / 2, kOut / 2);
+        for (uint32_t y = 0; y < p.h; ++y)
+            for (uint32_t x = 0; x < p.w; ++x) p.set(x, y, uint8_t(x * 30), uint8_t(y * 30), uint8_t((x ^ y) * 17));
+        const Frame f = g.upload(p);
+        qilin::host::Picture integer = look;
+        integer.scaling = qilin::host::Scaling::integer;
+        display.set_picture(integer);
+        const Picture r = shown(display, f, p.h);
+        display.set_picture(look);
+        bool ok = true;
+        for (uint32_t y = 0; y < kOut; ++y)
+            for (uint32_t x = 0; x < kOut; ++x) ok &= std::memcmp(r.at(x, y), p.at(x / 2, y / 2), 3) == 0;
+        expect(ok, "integer 2x: every pixel repeated exactly");
+    }
+
+    // FXAA: a flat picture stays exactly as it is.
+    {
+        Picture p(kOut, kOut);
+        for (uint32_t y = 0; y < kOut; ++y)
+            for (uint32_t x = 0; x < kOut; ++x) p.set(x, y, 90, 140, 200);
+        const Frame f = g.upload(p);
+        Frame out{};
+        g.run([&](VkCommandBuffer c) { out = post.process(c, f, shown_size, true, true); });
+        expect(out.image != f.image && same(shown(display, out), p), "fxaa: a flat picture is unchanged");
+    }
+
+    // FXAA on an aliased edge: only pixels on it change (a pixel whose four neighbours match it is kept exactly),
+    // and the edge's steps are smoothed (several edge pixels become greys).
+    Picture fxaa_result(kOut, kOut);
+    {
+        const Picture p = staircase();
+        const Frame f = g.upload(p);
+        Frame out{};
+        g.run([&](VkCommandBuffer c) { out = post.process(c, f, shown_size, true, false); });
+        fxaa_result = shown(display, out);
+        bool only_edges = true;
+        int changed = 0, greys = 0;
+        for (uint32_t y = 0; y < kOut; ++y)
+            for (uint32_t x = 0; x < kOut; ++x) {
+                const bool diff = std::memcmp(fxaa_result.at(x, y), p.at(x, y), 3) != 0;
+                if (diff && flat_around(p, x, y)) only_edges = false;
+                changed += diff;
+                const uint8_t v = fxaa_result.at(x, y)[0];
+                greys += v > 8 && v < 247;
+            }
+        std::printf("post_test: fxaa changed %d pixels, %d of them grey, all on the edge: %s\n", changed, greys,
+                    only_edges ? "yes" : "no");
+        expect(only_edges, "fxaa: pixels away from edges are unchanged");
+        expect(greys >= 8, "fxaa: the edge is smoothed");
+    }
+
+    // FXAA in place on a render target gives the same picture as at present.
+    {
+        const Frame f = g.upload(staircase());
+        g.run([&](VkCommandBuffer c) { post.fxaa_in_place(c, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); });
+        expect(same(shown(display, f), fxaa_result), "fxaa in place: as at present");
+    }
+
+    // FSR 1 (the display's EASU and RCAS at full sharpening), 2x up.
+    if (display.fsr_available()) {
+        Picture p(kOut / 2, kOut / 2);
+        for (uint32_t y = 0; y < p.h; ++y)
+            for (uint32_t x = 0; x < p.w; ++x) p.grey(x, y, (x >= 4) != (y >= 5) || x == y ? 200 : 50);
+        const Frame f = g.upload(p);
+        qilin::host::Picture fsr = look;
+        fsr.smooth = true;
+        fsr.fsr = true;
+        fsr.sharpness = 1.0f;
+        display.set_picture(fsr);
+        const Picture r = shown(display, f);
+        display.set_picture(look);
+        // RCAS limits its sharpening so the result never clips (AMD's lobe limit: nothing driven to 0 or 255), and
+        // where the source is flat around a pixel (EASU's 4x4 taps and RCAS's cross) nothing changes.
+        int lo = 255, hi = 0;
+        bool flat_kept = true;
+        for (uint32_t y = 0; y < kOut; ++y)
+            for (uint32_t x = 0; x < kOut; ++x) {
+                for (int c = 0; c < 3; ++c) lo = std::min(lo, int(r.at(x, y)[c])), hi = std::max(hi, int(r.at(x, y)[c]));
+                const int sx = int(x / 2), sy = int(y / 2);
+                const uint8_t v = p.at(uint32_t(sx), uint32_t(sy))[0];
+                bool flat = true;
+                for (int j = sy - 2; j <= sy + 2; ++j)
+                    for (int i = sx - 2; i <= sx + 2; ++i)
+                        flat &= p.at(uint32_t(std::clamp(i, 0, int(p.w) - 1)), uint32_t(std::clamp(j, 0, int(p.h) - 1)))[0] == v;
+                if (flat) flat_kept &= near(r.at(x, y)[0], v);
+            }
+        std::printf("post_test: fsr 2x of a 50/200 picture spans %d..%d\n", lo, hi);
+        if (lo == 0 || hi == 255 || !flat_kept)
+            for (uint32_t y = 0; y < kOut; ++y) {
+                for (uint32_t x = 0; x < kOut; ++x) std::printf(" %3u", r.at(x, y)[0]);
+                std::printf("\n");
+            }
+        expect(lo > 0 && hi < 255, "fsr: RCAS's sharpening never clips");
+        expect(flat_kept, "fsr: flat areas kept");
+        expect(lo < 100 && hi > 150, "fsr: the edges kept");
+    } else {
+        std::printf("post_test: FSR needs compute on the display's queue: not checked\n");
+    }
+
+    if (failures) {
+        std::printf("post_test: %d failures\n", failures);
+        return 1;
+    }
+    std::printf("post_test: all passed on %s\n", display.device_name().c_str());
+    return 0;
+}

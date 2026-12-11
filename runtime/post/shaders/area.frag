@@ -1,0 +1,36 @@
+#version 450
+// A downscale in linear light with a box (area) filter: each output pixel is the average of the source pixels its
+// footprint covers, each weighted by the part of it covered (exact at whole ratios, and at any other ratio). The
+// source holds sRGB-encoded values (a UNORM view of the game's frame buffer): decoded, averaged, encoded again.
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(push_constant) uniform Push {
+    vec2 scale;     // source pixels per output pixel, each way (1 to 16)
+    ivec2 size;     // the source's size
+} pc;
+layout(location = 0) out vec4 colour;
+
+vec3 to_linear(vec3 c) {
+    return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
+}
+vec3 to_srgb(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));
+}
+
+void main() {
+    const vec2 lo = floor(gl_FragCoord.xy) * pc.scale, hi = lo + pc.scale;
+    const ivec2 first = ivec2(floor(lo)), last = min(ivec2(ceil(hi)), pc.size);  // (last: one past)
+    vec4 sum = vec4(0.0);
+    float total = 0.0;
+    for (int y = first.y; y < last.y; ++y) {
+        const float wy = min(hi.y, float(y + 1)) - max(lo.y, float(y));
+        for (int x = first.x; x < last.x; ++x) {
+            const float w = wy * (min(hi.x, float(x + 1)) - max(lo.x, float(x)));
+            const vec4 t = texelFetch(src, ivec2(x, y), 0);
+            sum += vec4(to_linear(t.rgb), t.a) * w;
+            total += w;
+        }
+    }
+    sum /= max(total, 1e-6);
+    colour = vec4(to_srgb(sum.rgb), sum.a);
+}
