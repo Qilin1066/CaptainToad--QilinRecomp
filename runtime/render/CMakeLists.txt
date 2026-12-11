@@ -6,7 +6,7 @@ endif()
 
 add_library(toad_render STATIC src/renderer.cpp src/texture_data.cpp)
 target_include_directories(toad_render PUBLIC include PRIVATE src)
-target_link_libraries(toad_render PUBLIC qilin_host PRIVATE toad_gpu qilin_warnings)
+target_link_libraries(toad_render PUBLIC qilin_host toad_gpu PRIVATE qilin_warnings)
 
 # Synthetic command lists on a headless display: clears (scissored), copies and blits, block-linear and pitch
 # uploads, presents from another thread, read back from the display. Skips (exit 77) without a Vulkan 1.3 device.

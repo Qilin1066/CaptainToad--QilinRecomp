@@ -11,6 +11,8 @@
 #include <variant>
 #include <vector>
 
+#include "nx/gpu/shader.hpp"
+
 namespace qilin::host {
 class Display;
 }
@@ -44,6 +46,54 @@ void destroy_texture(TextureId id);
 // the next replayed use.
 void texture_written(TextureId id);
 
+// ---- programs, texture and sampler pools -------------------------------------------------------------------------
+// NVN state crosses as NVN's own enum numbers (uint32_t, named in the comments); the renderer maps them to Vulkan.
+using ProgramId = uint64_t;  // NVNprogram*
+using Stage = nx::gpu::Stage;
+
+struct ShaderStage {
+    const nx::gpu::ShaderInfo* info = nullptr;  // from the shader pack (translate_shader); null: not found
+    const uint8_t* code = nullptr;              // the stage's code block (c[1] is inside it, at info->constant_offset)
+};
+// Again for an id that exists: replaces that program (SetShaders again). Draws with a program any of whose stages has
+// no info draw nothing.
+void create_program(ProgramId id, std::span<const ShaderStage> stages);
+void destroy_program(ProgramId id);
+
+// NVNtextureView, resolved: what a pool entry shows of its texture.
+struct TextureView {
+    uint32_t nvn_format = 0;  // 0: the texture's own
+    uint32_t base_level = 0, levels = 0;  // levels 0: all from base_level
+    uint32_t base_layer = 0, layers = 0;  // layers 0: all from base_layer
+    uint8_t swizzle[4]{2, 3, 4, 5};       // NVNtextureSwizzle: ZERO 0, ONE 1, R 2, G 3, B 4, A 5
+};
+// NVNsamplerBuilder's state, NVN values.
+struct SamplerDesc {
+    uint32_t min_filter = 0;   // NEAREST 0, LINEAR 1, NEAREST_MIPMAP_NEAREST 2, LINEAR_MIPMAP_NEAREST 3,
+                               // NEAREST_MIPMAP_LINEAR 4, LINEAR_MIPMAP_LINEAR 5
+    uint32_t mag_filter = 0;   // NEAREST 0, LINEAR 1
+    uint32_t wrap_s = 0, wrap_t = 0, wrap_r = 0;  // CLAMP 0, REPEAT 1, MIRROR_CLAMP 2, MIRROR_CLAMP_TO_EDGE 3,
+                                                   // MIRROR_CLAMP_TO_BORDER 4, CLAMP_TO_BORDER 5, MIRRORED_REPEAT 6,
+                                                   // CLAMP_TO_EDGE 7
+    uint32_t compare_mode = 0;  // NONE 0, COMPARE_R_TO_TEXTURE 1
+    uint32_t compare_func = 8;  // NEVER 1, LESS 2, EQUAL 3, LEQUAL 4, GREATER 5, NOTEQUAL 6, GEQUAL 7, ALWAYS 8
+    uint32_t reduction = 0;     // AVERAGE 0, MIN 1, MAX 2
+    float min_lod = 0, max_lod = 1000, lod_bias = 0, max_anisotropy = 1;
+    float border[4]{};
+};
+// nvnTexturePoolRegisterTexture / nvnSamplerPoolRegisterSampler(Builder): entry `index` of the pool (the
+// NVNtexturePool* / NVNsamplerPool*), in order with what is submitted.
+void register_texture(uint64_t pool, uint32_t index, TextureId texture, const TextureView& view);
+void register_sampler(uint64_t pool, uint32_t index, const SamplerDesc& sampler);
+// GPU addresses the renderer finds in memory (storage buffer addresses in uniform buffers): to host pointers, null when
+// unmapped. Set once by the NVN layer; called on the main thread.
+void set_address_resolver(const uint8_t* (*resolve)(uint64_t gpu_address));
+
+// Device-wide modes (nvnDeviceSetWindowOriginMode, nvnDeviceSetDepthMode): LOWER_LEFT 0 / UPPER_LEFT 1;
+// NEAR_IS_MINUS_W 0 (clip depth -1..1, the default) / NEAR_IS_ZERO 1.
+void set_window_origin(uint32_t nvn_mode);
+void set_depth_mode(uint32_t nvn_mode);
+
 // ---- commands ---------------------------------------------------------------------------------------------------
 struct Rect {
     int32_t x = 0, y = 0;
@@ -64,7 +114,7 @@ struct ClearDepthStencil {
     uint32_t stencil = 0, stencil_mask = 0;
 };
 struct SetViewport {
-    float x, y, w, h;
+    float x = 0, y = 0, w = 0, h = 0;
 };
 struct SetScissor {
     Rect rect;
@@ -74,8 +124,182 @@ struct CopyTexture {
     uint32_t src_level, dst_level;
     Rect src_rect, dst_rect;  // x/y and w/h; z ranges come later
 };
-// Draws arrive in step 3 (pipelines from the gpu library); until then the NVN layer records none.
-using Command = std::variant<SetRenderTargets, ClearColor, ClearDepthStencil, SetViewport, SetScissor, CopyTexture>;
+
+// -- programs and resources --
+struct BindProgram {
+    ProgramId program = 0;
+};
+// Constant bank c[3 + index] of a stage.
+struct BindUniformBuffer {
+    Stage stage = Stage::vertex;
+    uint32_t index = 0;
+    const uint8_t* memory = nullptr;
+    uint64_t size = 0;
+};
+struct BindStorageBuffer {
+    Stage stage = Stage::vertex;
+    uint32_t index = 0;
+    uint8_t* memory = nullptr;
+    uint64_t size = 0;
+};
+// nvnCommandBufferUpdateUniformBuffer: written into guest memory at its place in the replay, as the GPU would.
+struct UpdateUniformBuffer {
+    uint8_t* memory = nullptr;
+    std::vector<uint8_t> data;
+};
+struct SetTexturePool {
+    uint64_t pool = 0;
+};
+struct SetSamplerPool {
+    uint64_t pool = 0;
+};
+// NVNtextureHandle / NVNimageHandle: texture index | sampler index << 20, in the current pools.
+struct BindTexture {
+    Stage stage = Stage::vertex;
+    uint32_t index = 0;
+    uint64_t handle = 0;
+};
+struct BindImage {
+    Stage stage = Stage::vertex;
+    uint32_t index = 0;
+    uint64_t handle = 0;
+};
+
+// -- vertex input --
+struct BindVertexBuffer {
+    uint32_t index = 0;  // stream
+    const uint8_t* memory = nullptr;
+    uint64_t size = 0;
+};
+struct VertexAttrib {
+    uint32_t nvn_format = 0;  // NVNformat (the vertex ones included); 0: the location is unused
+    uint32_t stream = 0, offset = 0;
+};
+struct SetVertexAttribs {
+    std::vector<VertexAttrib> attribs;  // by location
+};
+struct VertexStream {
+    uint32_t stride = 0, divisor = 0;  // divisor 0: per vertex; n: per n instances
+};
+struct SetVertexStreams {
+    std::vector<VertexStream> streams;
+};
+
+// -- fixed-function state (NVN state objects as values) --
+// NVNblendState for one target. Factors: ZERO 1, ONE 2, SRC_COLOR 3, ONE_MINUS_SRC_COLOR 4, SRC_ALPHA 5,
+// ONE_MINUS_SRC_ALPHA 6, DST_ALPHA 7, ONE_MINUS_DST_ALPHA 8, DST_COLOR 9, ONE_MINUS_DST_COLOR 10,
+// SRC_ALPHA_SATURATE 11, SRC1_COLOR 0x10 .. ONE_MINUS_SRC1_ALPHA 0x13, CONSTANT_COLOR 0x61 .. ONE_MINUS_CONSTANT_ALPHA
+// 0x64. Equations: ADD 1, SUBTRACT 2, REVERSE_SUBTRACT 3, MIN 4, MAX 5.
+struct SetBlend {
+    uint32_t target = 0;
+    uint32_t src_rgb = 2, dst_rgb = 1, src_alpha = 2, dst_alpha = 1;
+    uint32_t eq_rgb = 1, eq_alpha = 1;
+};
+// NVNcolorState. Logic ops: CLEAR 0 .. SET 15 (GL order less 0x1500).
+struct SetColorState {
+    uint32_t blend_enable = 0;  // bit per target
+    bool logic_op_enable = false;
+    uint32_t logic_op = 3;      // COPY
+};
+// NVNchannelMaskState: 4 bits (r, g, b, a) per target, target n at bits 4n.
+struct SetChannelMasks {
+    uint32_t masks = 0xFFFFFFFF;
+};
+// NVNdepthStencilState. Functions: NEVER 1, LESS 2, EQUAL 3, LEQUAL 4, GREATER 5, NOTEQUAL 6, GEQUAL 7, ALWAYS 8.
+// Stencil ops: KEEP 1, ZERO 2, REPLACE 3, INCR 4, DECR 5, INVERT 6, INCR_WRAP 7, DECR_WRAP 8.
+struct StencilFace {
+    uint32_t fail = 1, depth_fail = 1, pass = 1, func = 8;
+};
+struct SetDepthStencil {
+    bool depth_test = false, depth_write = true;
+    uint32_t depth_func = 2;
+    bool stencil_test = false;
+    StencilFace front, back;
+};
+// NVNpolygonState. Cull: NONE 0, FRONT 1, BACK 2, FRONT_AND_BACK 3. Front face: CW 0, CCW 1. Polygon mode: POINT 0,
+// LINE 1, FILL 2. Offset enables: bit 0 point, 1 line, 2 fill.
+struct SetPolygon {
+    uint32_t cull = 0, front_face = 1, mode = 2, offset_enables = 0;
+};
+// NVNmultisampleState.
+struct SetMultisample {
+    uint32_t samples = 1;
+    bool alpha_to_coverage = false;
+};
+struct SetBlendColor {
+    float rgba[4]{};
+};
+struct SetDepthBias {
+    float factor = 0, units = 0, clamp = 0;
+};
+struct StencilValues {
+    uint32_t ref = 0, value_mask = 0xFF, write_mask = 0xFF;
+};
+struct SetStencilValues {
+    StencilValues front, back;
+};
+struct SetLineWidth {
+    float width = 1;
+};
+struct SetPointSize {
+    float size = 1;
+};
+struct SetDepthRange {
+    float near_z = 0, far_z = 1;
+};
+struct SetPrimitiveRestart {
+    bool enable = false;
+    uint32_t index = 0xFFFFFFFF;
+};
+
+// -- draws and compute --
+// NVNdrawPrimitive: POINTS 0, LINES 1, LINE_LOOP 2, LINE_STRIP 3, TRIANGLES 4, TRIANGLE_STRIP 5, TRIANGLE_FAN 6,
+// QUADS 7, ... NVNindexType: UNSIGNED_BYTE 0, UNSIGNED_SHORT 1, UNSIGNED_INT 2.
+struct Draw {
+    uint32_t topology = 4;
+    uint32_t first = 0, count = 0;
+    uint32_t first_instance = 0, instances = 1;
+};
+struct DrawIndexed {
+    uint32_t topology = 4, index_type = 1;
+    const uint8_t* indices = nullptr;  // the index buffer at its first index used
+    uint64_t size = 0;                 // bytes there
+    int32_t base_vertex = 0;
+    uint32_t count = 0;
+    uint32_t first_instance = 0, instances = 1;
+};
+// Arguments read on the CPU as the replay reaches them: {count, instances, first, first_instance} (u32 each), and for
+// DrawIndexedIndirect {count, instances, first index, base vertex, first_instance}.
+struct DrawIndirect {
+    uint32_t topology = 4;
+    const uint8_t* args = nullptr;
+    uint32_t draws = 1, stride = 16;
+};
+struct DrawIndexedIndirect {
+    uint32_t topology = 4, index_type = 1;
+    const uint8_t* indices = nullptr;  // the index buffer's start
+    uint64_t size = 0;
+    const uint8_t* args = nullptr;
+    uint32_t draws = 1, stride = 20;
+};
+struct Dispatch {
+    uint32_t x = 1, y = 1, z = 1;
+};
+struct DispatchIndirect {
+    const uint8_t* args = nullptr;  // {x, y, z} u32
+};
+// nvnCommandBufferBarrier: the renderer orders everything anyway; kept for the record.
+struct Barrier {
+    uint32_t flags = 0;
+};
+
+using Command = std::variant<SetRenderTargets, ClearColor, ClearDepthStencil, SetViewport, SetScissor, CopyTexture,
+                             BindProgram, BindUniformBuffer, BindStorageBuffer, UpdateUniformBuffer, SetTexturePool,
+                             SetSamplerPool, BindTexture, BindImage, BindVertexBuffer, SetVertexAttribs,
+                             SetVertexStreams, SetBlend, SetColorState, SetChannelMasks, SetDepthStencil, SetPolygon,
+                             SetMultisample, SetBlendColor, SetDepthBias, SetStencilValues, SetLineWidth, SetPointSize,
+                             SetDepthRange, SetPrimitiveRestart, Draw, DrawIndexed, DrawIndirect, DrawIndexedIndirect,
+                             Dispatch, DispatchIndirect, Barrier>;
 
 struct CommandList {
     std::vector<Command> commands;
