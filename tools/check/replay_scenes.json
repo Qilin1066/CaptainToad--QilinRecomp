@@ -1,0 +1,50 @@
+{
+  "_comment": "Scenes for replay_check.py (docs/testing.md), one per milestone of PROGRESS.md. frames: the frame (present) the run ends at; script: the input script (runtime/replay/include/nx/replay/script.hpp); check: the frames compared with expected hashes (all if none); require: what a run must show without expected hashes. Each starts from an empty data folder (a console's first run) unless it names a scene it comes \"after\". The timings are first guesses, to be tuned as each milestone is reached: then a mark (nx::replay::mark, from the engine hooks) or a picture's hash can replace a frame count.",
+  "boot_first_frame": {
+    "milestone": "M4: first frame",
+    "frames": 30,
+    "script": [],
+    "check": "1",
+    "require": {"frames": 1}
+  },
+  "title_screen": {
+    "milestone": "M6: title screen",
+    "frames": 1800,
+    "script": ["1800 shot title"],
+    "check": "1800",
+    "require": {"frames": 1800, "varied": [1800], "changes": true}
+  },
+  "file_select": {
+    "milestone": "M6/M7: past the title to the first menu",
+    "frames": 3000,
+    "script": [
+      "1800 A",
+      "+120 A",
+      "+120 A",
+      "+300 shot file_select"
+    ],
+    "check": "2340",
+    "require": {"frames": 3000, "varied": [2340], "changes": true}
+  },
+  "first_level_start": {
+    "milestone": "M7: a level playable",
+    "after": "file_select",
+    "frames": 4200,
+    "script": [
+      "1800 A",
+      "+180 A",
+      "+180 A",
+      "+180 A",
+      "+180 A",
+      "+180 A",
+      "+180 A",
+      "+180 A",
+      "+180 A",
+      "+180 A",
+      "+600 lstick 0,1 for 1s",
+      "+60 shot level_start"
+    ],
+    "check": "4080",
+    "require": {"frames": 4200, "varied": [4080], "changes": true}
+  }
+}
