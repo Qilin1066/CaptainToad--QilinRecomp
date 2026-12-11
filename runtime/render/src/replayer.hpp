@@ -192,6 +192,7 @@ struct PipelineKey {
         uint32_t format = 0, binding = 0, offset = 0;  // format 0: unused
     } attribs[32]{};
     uint32_t binding_rates = 0;  // bit per stream: per instance
+    uint32_t depth_clamp = 0;    // where the device can (Gpu::depth_clamp)
 };
 
 // ---- frames -----------------------------------------------------------------------------------------------------
@@ -272,6 +273,7 @@ struct DrawState {
     float line_width = 1, point_size = 1;
     SetDepthRange depth_range;
     SetPrimitiveRestart restart;
+    bool depth_clamp = false, rasterizer_discard = false;
 };
 
 class Replayer {

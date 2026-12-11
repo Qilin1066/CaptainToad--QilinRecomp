@@ -351,13 +351,16 @@ void DispatchComputeIndirect(CPU& c) {
 
 void Barrier(CPU& c) { record(c.x[0], render::Barrier{uint32_t(c.x[1])}); }
 
+void SetDepthClamp(CPU& c) { record(c.x[0], render::SetDepthClamp{(c.x[1] & 1) != 0}); }  // (cmd, NVNboolean)
+void SetRasterizerDiscard(CPU& c) { record(c.x[0], render::SetRasterizerDiscard{(c.x[1] & 1) != 0}); }
+
 // Calls with nothing to do here by design: debug groups and markers, memory callbacks (command memory never runs
 // out), tiled caching, discards, Z-cull save/restore, shader scratch memory (the host's shaders need none).
 void harmless(CPU&) {}
 
 // Calls dropped that the console would act on: counters (timestamps and queries; only sead's and agl's frame meters
 // report them, and sead throws the result away), the alpha reference (alpha test is not emulated) and the state the
-// renderer does not model (depth bounds and clamp, rasterizer discard, sample mask, conditional rendering). Counted
+// renderer does not model (depth bounds, sample mask, conditional rendering). Counted
 // by the stub report.
 void nothing(CPU&) { stub_hit("nvn-noop", hle_current_name()); }
 
@@ -437,8 +440,8 @@ NX_HLE("nvnCommandBufferBarrier", Barrier);
 NX_HLE("nvnCommandBufferReportCounter", nothing);
 NX_HLE("nvnCommandBufferResetCounter", harmless);
 NX_HLE("nvnCommandBufferSetDepthBounds", dropped<enabled>);
-NX_HLE("nvnCommandBufferSetDepthClamp", dropped<enabled>);
-NX_HLE("nvnCommandBufferSetRasterizerDiscard", dropped<enabled>);
+NX_HLE("nvnCommandBufferSetDepthClamp", SetDepthClamp);
+NX_HLE("nvnCommandBufferSetRasterizerDiscard", SetRasterizerDiscard);
 NX_HLE("nvnCommandBufferSetRenderEnable", dropped<disabled>);
 NX_HLE("nvnCommandBufferSetRenderEnableConditional", nothing);
 NX_HLE("nvnCommandBufferSetShaderScratchMemory", harmless);

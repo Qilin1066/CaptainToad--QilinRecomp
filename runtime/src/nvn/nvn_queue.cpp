@@ -41,7 +41,7 @@ constexpr const char* kCommandNames[] = {
     "SetBlend", "SetColorState", "SetChannelMasks", "SetDepthStencil", "SetPolygon", "SetMultisample",
     "SetBlendColor", "SetDepthBias", "SetStencilValues", "SetLineWidth", "SetPointSize", "SetDepthRange",
     "SetPrimitiveRestart", "Draw", "DrawIndexed", "DrawIndirect", "DrawIndexedIndirect", "Dispatch",
-    "DispatchIndirect", "Barrier", "ClearTexture"};
+    "DispatchIndirect", "Barrier", "ClearTexture", "SetDepthClamp", "SetRasterizerDiscard"};
 static_assert(std::size(kCommandNames) == std::variant_size_v<render::Command>);
 
 std::atomic<uint64_t> g_submitted_draws{0}, g_window_draws{0}, g_window_copies{0}, g_window_targets{0};
@@ -271,11 +271,28 @@ void record(CPU& c, render::Command command) { nvn::record(c.x[0], std::move(com
 
 // (cmd, int count, const NVNtexture* const* colors, const NVNtextureView* const* views, const NVNtexture* depth,
 // const NVNtextureView* depthView)
+// A target in a memory pool the CPU can read (NVNmemoryPoolFlags CPU_UNCACHED 2, CPU_CACHED 4): the game may read
+// what the GPU drew there (agl's occlusion renderer reads its visibility that way), which the renderer keeps on the
+// GPU. Counted by the stub report, by format and size.
+void note_cpu_visible_target(uint64_t texture) {
+    const auto* t = get<Texture>(texture);
+    const auto* pool = t ? get<MemoryPool>(t->pool) : nullptr;
+    if (!pool || !(pool->flags & 6)) return;
+    char name[96];
+    std::snprintf(name, sizeof name, "render target in a CPU-visible pool: format %#x %ux%u%s", t->layout.format,
+                  t->layout.width, t->layout.height, t->layout.stride ? " linear" : "");
+    stub_hit("nvn-state", name);
+}
+
 void SetRenderTargets(CPU& c) {
     render::SetRenderTargets t;
     for (uint32_t k = 0; k < std::min<uint32_t>(uint32_t(c.x[1]), 8); k++)
         t.colors.push_back(c.x[2] ? object_id(ld<uint64_t>(c.x[2] + 8 * k)) : 0);
     t.depth = object_id(c.x[4]);
+    if (stub_report_enabled()) {
+        for (const uint64_t color : t.colors) note_cpu_visible_target(color);
+        note_cpu_visible_target(t.depth);
+    }
     record(c, std::move(t));
 }
 
