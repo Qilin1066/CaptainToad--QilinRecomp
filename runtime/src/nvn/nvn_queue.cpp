@@ -573,13 +573,17 @@ void WindowGetCrop(CPU& c) {  // (const NVNwindow*, NVNrectangle* crop)
 
 
 void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
+    // The display's flip: the game goes on once its frame would be shown (on the console, it waits for the next
+    // texture or the vsync event), at 60 Hz over the present interval, or at the player's frame cap. The renderer
+    // gets the flip's time with the frame, to show it then.
+    const uint64_t flip = pacing::schedule_present();
     if (const auto* w = get<Window>(c.x[1]); w && int(c.x[2]) >= 0 && size_t(c.x[2]) < w->textures.size()) {
         const uint64_t texture = w->textures[size_t(c.x[2])];
         static const bool red = [] {  // TOAD_DEBUG_PRESENT_RED=1: a red window texture, to test the present path
             const char* v = std::getenv("TOAD_DEBUG_PRESENT_RED");
             return v && *v == '1';
         }();
-        render::present(texture);
+        render::present(texture, flip);
         if (red) {  // after the present: the game's next frames draw over it
             auto list = std::make_shared<render::CommandList>();
             for (uint64_t t : w->textures) {
@@ -593,9 +597,8 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
 #if TOAD_REPLAY
     replay::on_present();  // a capture waits here until the main thread has the picture
 #endif
-    // The display's flip: the game goes on once its frame would be shown (on the console, it waits for the next
-    // texture or the vsync event), at 60 Hz over the present interval, or at the player's frame cap.
-    pacing::pace_present();
+    if (flip) pacing::sleep_until(flip);
+    render::flipped(pacing::now_ns());
     const uint64_t n = ++g_presents;
     g_frame.store(n, std::memory_order_relaxed);
     if ((n & (n - 1)) == 0) {

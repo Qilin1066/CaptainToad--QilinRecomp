@@ -90,6 +90,12 @@ FramePump::Stats FramePump::take_stats() {
     return s;
 }
 
+void FramePump::set_clock(Clock* clock) { clock_ = clock; }
+
+std::chrono::steady_clock::time_point FramePump::time_now() const {
+    return clock_ ? clock_->now() : std::chrono::steady_clock::now();
+}
+
 void FramePump::hurry_begin() {
     hurry_waiters_.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard rl(run_lock_);  // (the pump's wait checks hurried() under it: the wake is not lost)
@@ -99,8 +105,8 @@ void FramePump::hurry_begin() {
 void FramePump::hurry_end() { hurry_waiters_.fetch_sub(1, std::memory_order_relaxed); }
 
 void FramePump::hurry_pulse() {
-    const int64_t until = (std::chrono::steady_clock::now() + kHurryPulse).time_since_epoch().count();
-    if (hurry_until_.exchange(until, std::memory_order_relaxed) > std::chrono::steady_clock::now().time_since_epoch().count())
+    const int64_t until = (time_now() + kHurryPulse).time_since_epoch().count();
+    if (hurry_until_.exchange(until, std::memory_order_relaxed) > time_now().time_since_epoch().count())
         return;  // already hurried: the pump is not waiting on run_cv_ for long
     std::lock_guard rl(run_lock_);
     run_cv_.notify_all();
@@ -108,7 +114,7 @@ void FramePump::hurry_pulse() {
 
 bool FramePump::hurried() const {
     return hurry_waiters_.load(std::memory_order_relaxed) > 0 ||
-           hurry_until_.load(std::memory_order_relaxed) > std::chrono::steady_clock::now().time_since_epoch().count();
+           hurry_until_.load(std::memory_order_relaxed) > time_now().time_since_epoch().count();
 }
 
 bool FramePump::clients_answered() const {
@@ -126,7 +132,8 @@ bool FramePump::stopping() {
 // A short wait with lock_ let go: the host's timers can be coarse (15 ms), so the first 2 ms of a wait yield.
 void FramePump::nap(std::unique_lock<std::mutex>& lk, std::chrono::steady_clock::time_point since) {
     lk.unlock();
-    if (std::chrono::steady_clock::now() - since < std::chrono::milliseconds(2)) std::this_thread::yield();
+    if (clock_) clock_->sleep_until(clock_->now() + std::chrono::milliseconds(1));
+    else if (std::chrono::steady_clock::now() - since < std::chrono::milliseconds(2)) std::this_thread::yield();
     else std::this_thread::sleep_for(std::chrono::milliseconds(1));
     lk.lock();
 }
@@ -135,10 +142,10 @@ void FramePump::nap(std::unique_lock<std::mutex>& lk, std::chrono::steady_clock:
 void FramePump::wait_paced(std::unique_lock<std::mutex>& lk, unsigned rate, unsigned samples,
                            std::chrono::steady_clock::duration period) {
     using clock = std::chrono::steady_clock;
-    const auto since = clock::now();
+    const auto since = time_now();
     while (pace_ && !stopping()) {
         const double guest = pace_();
-        const auto now = clock::now();
+        const auto now = time_now();
         if (guest != pace_seen_ || pace_moved_ == clock::time_point{}) pace_seen_ = guest, pace_moved_ = now;
         const double ahead = hurried() && clients_answered()
                                  ? double(rate) * std::chrono::duration<double>(kHurryAhead).count()
@@ -164,8 +171,7 @@ void FramePump::wait_paced(std::unique_lock<std::mutex>& lk, unsigned rate, unsi
 
 // Paced: each renderer's client has answered the frame before (made an update since), or kUpdateWait went by.
 void FramePump::wait_updates(std::unique_lock<std::mutex>& lk) {
-    using clock = std::chrono::steady_clock;
-    const auto since = clock::now();
+    const auto since = time_now();
     for (;;) {
         bool behind = false;
         for (const Entry& e : entries_)
@@ -173,7 +179,7 @@ void FramePump::wait_updates(std::unique_lock<std::mutex>& lk) {
                 e.renderer->updates() == e.rendered_after)
                 behind = true;
         if (!behind) return;
-        if (clock::now() - since > kUpdateWait || stopping()) {
+        if (time_now() - since > kUpdateWait || stopping()) {
             stats_.late_updates++;
             return;
         }
@@ -196,7 +202,7 @@ int FramePump::tick(bool wait) {
         wait_paced(lk, rate, samples, period);
         wait_updates(lk);
     } else if (wait) {
-        const auto now = clock::now();
+        const auto now = time_now();
         if (next_ == clock::time_point{}) {
             next_ = now;
         } else if (now - next_ > kResync) {
@@ -213,10 +219,10 @@ int FramePump::tick(bool wait) {
         next_ += period;
         // Until the frame's time; hurried (a game thread waits for the sound), as soon as the clients have answered
         // the frame before, if no more than kHurryAhead early.
-        const auto waiting_since = clock::now();
-        while (clock::now() < until) {
+        const auto waiting_since = time_now();
+        while (time_now() < until) {
             const bool hurry = hurried();
-            if (hurry && until - clock::now() <= kHurryAhead) {
+            if (hurry && until - time_now() <= kHurryAhead) {
                 if (clients_answered()) {
                     stats_.hurried++;
                     break;
@@ -228,7 +234,9 @@ int FramePump::tick(bool wait) {
             const auto wake = hurry ? until - std::chrono::duration_cast<clock::duration>(kHurryAhead) : until;
             bool woken = false;  // by a hurry, not the time
             lk.unlock();
-            {
+            if (clock_) {
+                clock_->sleep_until(wake);
+            } else {
                 std::unique_lock rl(run_lock_);
                 woken = run_cv_.wait_until(rl, wake, [&] { return (!running_ && thread_.joinable()) || (!hurry && hurried()); });
             }
@@ -241,7 +249,7 @@ int FramePump::tick(bool wait) {
         rate = entries_.front().renderer->sample_rate();
         samples = entries_.front().renderer->sample_count();
     }
-    const auto began = clock::now();
+    const auto began = std::chrono::steady_clock::now();
     const int channels = api::output_channels();
     const float volume = api::device_volume();
     acc_.assign(size_t{samples} * size_t(channels), 0);
@@ -268,7 +276,7 @@ int FramePump::tick(bool wait) {
     if (count) {
         sum_.resize(acc_.size());
         for (size_t k = 0; k < acc_.size(); k++) sum_[k] = static_cast<int16_t>(std::clamp(acc_[k], -32768, 32767));
-        const double us = std::chrono::duration<double, std::micro>(clock::now() - began).count();
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - began).count();
         stats_.frames++;
         stats_.render_us += us;
         stats_.render_us_max = std::max(stats_.render_us_max, us);

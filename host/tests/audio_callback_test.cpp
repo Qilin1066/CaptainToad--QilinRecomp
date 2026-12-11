@@ -11,6 +11,22 @@
 #include <vector>
 int main() {
     using qilin::host::AudioOut;
+    // Until the device has called back, at most 5 s: silence pushed every 10 ms, the stats of the whole wait added up.
+    // (A fixed wait failed under load: the device's thread can get no time for 100 ms.)
+    const auto until_called_back = [](AudioOut& out) {
+        AudioOut::Stats total{};
+        std::vector<int16_t> silence(160 * 2, 0);
+        for (int i = 0; i < 500 && total.callbacks == 0; ++i) {
+            out.push(silence.data(), 160, 32000);
+            SDL_Delay(10);
+            const auto s = out.take_stats();
+            total.callbacks += s.callbacks;
+            total.open_failures += s.open_failures;
+            total.recoveries += s.recoveries;
+            total.outage_ms += s.outage_ms;
+        }
+        return total;
+    };
     // A missing backend must not terminate the game. Real SDL initialisation
     // fails, samples are dropped, then the same object recovers on a retry.
     SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "qilin-invalid-audio-driver", SDL_HINT_OVERRIDE);
@@ -22,8 +38,7 @@ int main() {
         SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
         SDL_Delay(1100);
         out.push(silence.data(), 4096, 32000);
-        SDL_Delay(100);
-        const auto stats = out.take_stats();
+        const auto stats = until_called_back(out);
         if (stats.open_failures == 0 || stats.recoveries != 1 || stats.outage_ms < 49 || stats.callbacks == 0) {
             std::printf("FAIL outage failures=%u recoveries=%u lost_ms=%.1f callbacks=%u\n",
                         stats.open_failures, stats.recoveries, stats.outage_ms, stats.callbacks);
@@ -45,8 +60,7 @@ int main() {
             AudioOut out(name);
             std::vector<int16_t> silence(4096 * 2, 0);
             out.push(silence.data(), 4096, 32000);
-            SDL_Delay(60);
-            const auto stats = out.take_stats();
+            const auto stats = until_called_back(out);
             if (stats.open_failures != 0 || stats.callbacks == 0) {
                 std::printf("FAIL device \"%s\": failures=%u callbacks=%u\n", name.c_str(), stats.open_failures, stats.callbacks);
                 return 1;

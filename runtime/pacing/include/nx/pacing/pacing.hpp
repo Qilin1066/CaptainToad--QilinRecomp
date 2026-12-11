@@ -209,8 +209,10 @@ uint64_t now_ns();
 void sleep_until(uint64_t deadline);
 
 // The guest's present: waits until its flip (PresentPacer at guest_rate, when paced_presents). Any thread; the
-// game presents from one.
+// game presents from one. schedule_present then sleep_until is the same in two halves, for a present that hands its
+// flip on first (the renderer shows the frame at it): the flip's time, or 0 when the present doesn't wait.
 void pace_present();
+uint64_t schedule_present();
 // TOAD_PACING=off (for measuring: frame times, profiles): nothing waits for the guest's display. A present returns
 // at once and signals the vsync event itself, so a game that waits for each vsync goes on as soon as it presented;
 // the vsync thread keeps its ticks too. The logic still steps once a frame at 60 (the frame grid), so a frame does

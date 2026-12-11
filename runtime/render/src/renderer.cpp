@@ -24,6 +24,7 @@
 #include <string>
 #include <utility>
 
+#include "nx/pacing/pacing.hpp"
 #include "nx/render/present.hpp"
 #include "pipeline_store.hpp"
 #include "render_internal.hpp"
@@ -431,7 +432,7 @@ void Replayer::pump() {
                 run(work[k], first + k);
                 const uint64_t t1 = steady_ns();
                 if (const auto* p = std::get_if<PresentWork>(&work[k])) {
-                    timing_->add_present(frame, t1 - t0);
+                    timing_->add_present(frame, t1 - t0 - std::min(t1 - t0, flip_wait_ns_));
                     if (presents_seen_ + 1 != frame) timing_->presented(frame, t1, p->game);
                 } else {
                     timing_->add_replay(frame, t1 - t0);
@@ -766,7 +767,7 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                        pool[e.index] = e.sampler;
                    },
                    [&](const PresentWork& p) {
-                       present(p.id, ticket);
+                       present(p.id, ticket, p.flip);
                        Inbox& in = inbox();
                        {
                            std::lock_guard lock(in.mutex);
@@ -1013,7 +1014,8 @@ static VkFormat shown_format(VkFormat f) {
     }
 }
 
-void Replayer::present(TextureId id, uint64_t ticket) {
+void Replayer::present(TextureId id, uint64_t ticket, uint64_t flip) {
+    flip_wait_ns_ = 0;
     static int failed = 0;
     end_pass();
     Texture* t = use(id);
@@ -1062,6 +1064,14 @@ void Replayer::present(TextureId id, uint64_t ticket) {
     PresentFrame shown{dst.image, dst.view, dst.width, dst.height, format};
     if (g_present_filter) shown = g_present_filter(cur_->cmd, shown);  // (FXAA, the area downscale: runtime/post)
     submit_frame(ticket);
+    // Without a display that paces the frames (set_present_at_flip), each goes to it at its flip.
+    if (flip && inbox().present_at_flip.load(std::memory_order_relaxed)) {
+        const uint64_t t0 = steady_ns();
+        if (t0 < flip) {
+            pacing::sleep_until(flip);
+            flip_wait_ns_ = steady_ns() - t0;
+        }
+    }
     // The frame's shape stays the game's (a filter may shrink each axis on its own: stretch).
     display_.present_image(shown.image, shown.view, shown.width, shown.height, float(dst.width) / float(dst.height),
                            shown.height);
@@ -1092,15 +1102,19 @@ void submit(std::span<const std::shared_ptr<const CommandList>> lists) {
     post(SubmitWork{std::vector<std::shared_ptr<const CommandList>>(lists.begin(), lists.end())});
 }
 
-void present(TextureId texture) {
+void set_present_at_flip(bool on) { inbox().present_at_flip.store(on, std::memory_order_relaxed); }
+void flipped(uint64_t ns) { inbox().flipped_ns.store(ns, std::memory_order_relaxed); }
+
+void present(TextureId texture, uint64_t flip) {
     Inbox& in = inbox();
     GameTimes game;
     game.posted_ns = steady_ns();
+    game.flipped_ns = in.flipped_ns.load(std::memory_order_relaxed);
     game.ahead_ns = in.ahead_ns.exchange(0, std::memory_order_relaxed);
     game.sync_ns = in.sync_ns.exchange(0, std::memory_order_relaxed);
     game.syncs = in.syncs.exchange(0, std::memory_order_relaxed);
     std::unique_lock lock(in.mutex);
-    in.work.push_back(PresentWork{texture, game});
+    in.work.push_back(PresentWork{texture, game, flip});
     ++in.queued;
     in.work_ready.notify_one();
     const uint64_t mine = ++in.presents_posted;

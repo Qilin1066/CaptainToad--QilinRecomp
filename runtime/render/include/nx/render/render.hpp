@@ -355,8 +355,14 @@ void submit(std::span<const std::shared_ptr<const CommandList>> lists);
 // nvnQueuePresentTexture: show that texture (one of a window's) after everything submitted before. A game thread
 // waits here while it is more than frames ahead (set_frames_ahead; kFramesAhead until set) presents ahead of the
 // main thread's replay.
+// `flip`: when the frame is to be shown (nx::pacing's steady-clock nanoseconds, its flip), 0 for as soon as it is drawn.
 inline constexpr uint64_t kFramesAhead = 2;
-void present(TextureId texture);
+void present(TextureId texture, uint64_t flip = 0);
+// The host's display doesn't pace the frames itself (vsync off, or a variable refresh): each goes to it at its flip,
+// not as soon as it is drawn, so the frames are evenly spaced whatever each took to make. Off until set.
+void set_present_at_flip(bool on);
+// The game went on from its present at `ns` (after its flip): TOAD_GPU_TIMING's flip_ms is the time between two.
+void flipped(uint64_t ns);
 // How many presents a game thread may run ahead of the replay: 1 for low latency (or without vsync), 2 with FIFO
 // vsync. Clamped to 1..3; takes effect at the next present.
 void set_frames_ahead(uint32_t frames);

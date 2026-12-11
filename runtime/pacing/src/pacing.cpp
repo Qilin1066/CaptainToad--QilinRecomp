@@ -294,7 +294,7 @@ WaitTimer& wait_timer() {
     thread_local WaitTimer t;
     return t;
 }
-uint64_t coarse_slack_ns() { return wait_timer().high_resolution ? 300'000 : 2'000'000; }
+uint64_t coarse_slack_ns() { return wait_timer().high_resolution ? 500'000 : 2'000'000; }
 void coarse_sleep(uint64_t ns) {
     WaitTimer& t = wait_timer();
     if (t.handle) {
@@ -308,17 +308,49 @@ void coarse_sleep(uint64_t ns) {
     Sleep(DWORD(ns / 1'000'000));
 }
 #else
-uint64_t coarse_slack_ns() { return 150'000; }
+uint64_t coarse_slack_ns() { return 500'000; }
 void coarse_sleep(uint64_t ns) { std::this_thread::sleep_for(std::chrono::nanoseconds(ns)); }
+#endif
+
+// For the end of a precise sleep the thread's priority goes up (a waiting thread is handed the processor first when
+// its timer fires, then keeps it against the host's other busy threads), and the last stretch spins without yielding:
+// a yield hands the processor to any ready thread, and on a busy host it came back 10-20 ms late.
+#if defined(_WIN32)
+struct Urgent {
+    HANDLE thread = GetCurrentThread();
+    int was = GetThreadPriority(GetCurrentThread());
+    bool raised = was != THREAD_PRIORITY_ERROR_RETURN && was < THREAD_PRIORITY_TIME_CRITICAL &&
+                  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    Urgent() = default;
+    ~Urgent() {
+        if (raised) SetThreadPriority(thread, was);
+    }
+    Urgent(const Urgent&) = delete;
+    Urgent& operator=(const Urgent&) = delete;
+};
+inline void spin_pause() { YieldProcessor(); }
+#else
+struct Urgent {};  // (raising needs privileges elsewhere; the spin alone)
+inline void spin_pause() {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#endif
+}
 #endif
 
 void sleep_until_impl(uint64_t deadline, bool precise) {
     uint64_t now = now_ns();
     if (now >= deadline) return;
-    const uint64_t slack = precise ? coarse_slack_ns() : 0;
+    if (!precise) {
+        coarse_sleep(deadline - now);
+        return;
+    }
+    [[maybe_unused]] const Urgent urgent;
+    const uint64_t slack = coarse_slack_ns();
     if (deadline - now > slack) coarse_sleep(deadline - now - slack);
-    if (!precise) return;
-    while (now_ns() < deadline) std::this_thread::yield();
+    while (now_ns() < deadline) spin_pause();
 }
 
 }  // namespace
@@ -339,22 +371,22 @@ bool unpaced() {
     return off;
 }
 
-void pace_present() {
+uint64_t schedule_present() {
     if (unpaced()) {
         if (const auto signal = g_vsync_signal.load(std::memory_order_acquire)) signal(g_vsync_arg.load(std::memory_order_relaxed));
-        return;
+        return 0;
     }
     const Inputs in = inputs();
-    uint64_t flip = 0;
-    {
-        std::lock_guard lk(g_present_lock);
-        if (!paced_presents(in)) {
-            g_present.reset();
-            return;
-        }
-        flip = g_present.present(now_ns(), guest_rate(in), stepping(in) ? 1 : in.present_interval);
+    std::lock_guard lk(g_present_lock);
+    if (!paced_presents(in)) {
+        g_present.reset();
+        return 0;
     }
-    sleep_until(flip);
+    return g_present.present(now_ns(), guest_rate(in), stepping(in) ? 1 : in.present_interval);
+}
+
+void pace_present() {
+    if (const uint64_t flip = schedule_present()) sleep_until(flip);
 }
 
 void run_vsync(void (*signal)(void*), void* arg) {

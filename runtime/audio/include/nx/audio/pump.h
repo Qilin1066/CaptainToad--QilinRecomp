@@ -99,6 +99,17 @@ public:
     void hurry_pulse();
     Stats take_stats();
 
+    // The pump's time: the steady clock, or a test's own (whose time moves only when the test moves it or a wait ends,
+    // so a test's timings are exact under any load). Set before the pump runs.
+    class Clock {
+    public:
+        virtual ~Clock() = default;
+        virtual std::chrono::steady_clock::time_point now() = 0;
+        // Returns at `t` (a wait the steady clock's pump would make, by sleeping or by its condition variable).
+        virtual void sleep_until(std::chrono::steady_clock::time_point t) = 0;
+    };
+    void set_clock(Clock* clock);
+
     // RendererListener
     void opened(Renderer&, bool manual) override;
     void closing(Renderer&) override;
@@ -113,6 +124,7 @@ private:
     };
     bool stopping();
     bool hurried() const;
+    std::chrono::steady_clock::time_point time_now() const;
     bool clients_answered() const;  // lock_ held: each started renderer updated since its last frame
     void nap(std::unique_lock<std::mutex>& lk, std::chrono::steady_clock::time_point since);
     void wait_paced(std::unique_lock<std::mutex>& lk, unsigned rate, unsigned samples,
@@ -137,6 +149,7 @@ private:
     std::chrono::steady_clock::time_point pace_moved_{};
     uint64_t pace_samples_ = 0;
     Stats stats_;
+    Clock* clock_ = nullptr;
     std::atomic<int> hurry_waiters_{0};
     std::atomic<int64_t> hurry_until_{0};  // steady_clock ticks
     std::vector<int16_t> frame_, sum_;
