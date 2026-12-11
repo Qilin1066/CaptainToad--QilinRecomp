@@ -363,6 +363,18 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             f13.pNext = &fsm1;
         }
     }
+    // Optional: clip space depth -1..1 (see Gpu::depth_clip_control).
+    VkPhysicalDeviceDepthClipControlFeaturesEXT fdcc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
+    if (has_extension(g.physical, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fdcc};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        if (fdcc.depthClipControl) {
+            g.depth_clip_control = true;
+            dext.push_back(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
+            fdcc.pNext = f13.pNext;
+            f13.pNext = &fdcc;
+        }
+    }
 #if defined(__APPLE__)
     if (has_extension(g.physical, "VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
 #endif

@@ -1,0 +1,362 @@
+#pragma once
+// The renderer's main-thread side (renderer.cpp: frames, images, textures, clears, copies, presents; draw.cpp: draw
+// state, bindings, draws and dispatches; pipeline.cpp: programs, pipelines, samplers, texture views).
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <variant>
+#include <vector>
+
+#include "nx/render/render.hpp"
+#include "qilin/host/display.hpp"
+#include "qilin/host/vulkan.hpp"
+#include "texture_data.hpp"
+
+namespace nx::render::detail {
+
+template <class T>
+T vk(VkStructureType type) {
+    T v{};
+    v.sType = type;
+    return v;
+}
+
+template <class... F>
+struct Overloaded : F... {
+    using F::operator()...;
+};
+
+VkSampleCountFlagBits sample_bits(uint32_t samples);
+VkFormatFeatureFlags optimal_features(const qilin::host::Gpu& gpu, VkFormat format);
+
+// The masked clear's pipeline (pipeline.cpp): `fs` writing the colour into one attachment, only `mask`'s channels.
+VkPipeline clear_pipeline_for(const qilin::host::Gpu& gpu, VkPipelineLayout layout, VkShaderModule vs,
+                              VkShaderModule fs, VkFormat format, uint32_t mask, VkSampleCountFlagBits samples,
+                              VkPipelineCache cache);
+
+// At most `limit` lines from one place: what the replay can't do yet, without flooding the log.
+void note(int& count, int limit, const char* format, ...);
+
+// ---- the inbox: game threads to the main thread -----------------------------------------------------------------
+
+struct CreateWork {
+    TextureId id;
+    TextureDesc desc;
+};
+struct DestroyWork {
+    TextureId id;
+};
+struct WrittenWork {
+    TextureId id;
+};
+struct SubmitWork {
+    std::vector<std::shared_ptr<const CommandList>> lists;
+};
+struct PresentWork {
+    TextureId id;
+};
+struct ProgramWork {
+    ProgramId id;
+    std::vector<ShaderStage> stages;
+};
+struct DestroyProgramWork {
+    ProgramId id;
+};
+struct TextureEntryWork {
+    uint64_t pool;
+    uint32_t index;
+    TextureId texture;
+    TextureView view;
+};
+struct SamplerEntryWork {
+    uint64_t pool;
+    uint32_t index;
+    SamplerDesc sampler;
+};
+using Work = std::variant<CreateWork, DestroyWork, WrittenWork, SubmitWork, PresentWork, ProgramWork,
+                          DestroyProgramWork, TextureEntryWork, SamplerEntryWork>;
+
+struct Inbox {
+    std::mutex mutex;
+    std::condition_variable done;
+    std::deque<Work> work;
+    uint64_t queued = 0;     // work items handed over so far (each item's number is its place in this count)
+    uint64_t completed = 0;  // the items up to this one are replayed and done on the GPU
+    uint32_t waiting = 0;    // threads in finish()
+    bool attached = false;
+    std::thread::id main_thread;
+    std::atomic<uint64_t> presents{0};  // shown
+    uint64_t presents_posted = 0;       // present() calls
+    uint64_t presents_replayed = 0;     // of those, replayed (shown or not)
+    // Device-wide modes and the address resolver (set before draws; read on the main thread).
+    std::atomic<uint32_t> window_origin{0}, depth_mode{0};
+    std::atomic<const uint8_t* (*)(uint64_t)> resolve{nullptr};
+};
+Inbox& inbox();
+void post(Work w);
+
+// ---- images and textures ----------------------------------------------------------------------------------------
+
+// A Vulkan image with its memory and one view (level 0, layer 0: for attachments and presents), and the views made
+// for sampling it.
+struct GpuImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageUsageFlags usage = 0;
+    VkImageCreateFlags flags = 0;
+    VkImageType type = VK_IMAGE_TYPE_2D;
+    uint32_t width = 1, height = 1, depth = 1, layers = 1, levels = 1;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    std::map<uint64_t, VkImageView> views;  // by view_key()
+    explicit operator bool() const { return image != VK_NULL_HANDLE; }
+};
+
+struct Texture {
+    TextureDesc desc;
+    HostFormat format;
+    GpuImage gpu;
+    bool dirty = false;       // guest texels newer than the image's
+    bool uploadable = false;  // the image is in the format the guest data is in
+};
+
+// ---- programs and pipelines -------------------------------------------------------------------------------------
+
+struct SetBinding {
+    uint32_t binding = 0;
+    VkDescriptorType type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    uint32_t count = 1;
+    VkShaderStageFlags stages = 0;
+};
+
+struct Program {
+    std::vector<ShaderStage> stages;  // as given
+    bool valid = false;               // every stage found and turned into a module
+    bool compute = false;
+    uint64_t generation = 0;          // unique per create: the pipeline cache's key
+    bool made = false;                // the Vulkan objects below exist (made at first use)
+    std::array<VkShaderModule, 6> modules{};
+    std::array<VkDescriptorSetLayout, 4> set_layouts{};
+    std::array<std::vector<SetBinding>, 4> sets;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    const nx::gpu::ShaderInfo* stage(Stage s) const;
+};
+
+// Everything a graphics pipeline is compiled from (dynamic state left out). Compared and hashed as bytes: no padding
+// with garbage (value-initialized before filling).
+struct PipelineKey {
+    uint64_t program = 0;  // generation
+    uint32_t color_formats[8]{};
+    uint32_t depth_format = 0;
+    uint32_t samples = 1;
+    uint32_t topology_class = 0;  // VkPrimitiveTopology of the class
+    uint32_t polygon_mode = 0;
+    uint32_t alpha_to_coverage = 0;
+    uint32_t negative_one_to_one = 0;  // clip depth -1..1 by VK_EXT_depth_clip_control
+    uint32_t depth_remap = 0;          // or by the shaders' depth remap (without the extension)
+    uint32_t logic_op_enable = 0, logic_op = 0;
+    struct Blend {
+        uint32_t enable = 0, src_rgb = 0, dst_rgb = 0, src_a = 0, dst_a = 0, eq_rgb = 0, eq_a = 0, mask = 0;
+    } blend[8]{};
+    struct Attrib {
+        uint32_t format = 0, binding = 0, offset = 0;  // format 0: unused
+    } attribs[32]{};
+    uint32_t binding_rates = 0;  // bit per stream: per instance
+};
+
+// ---- frames -----------------------------------------------------------------------------------------------------
+
+// A slice of the frame's upload memory, host visible.
+struct Slice {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0, size = 0;
+    uint8_t* data = nullptr;
+    const uint8_t* source = nullptr;  // the guest memory copied (copy_guest's)
+};
+
+// A texture or image a draw binds: where, and what it resolved to.
+struct TexUse {
+    uint32_t set = 0, binding = 0, element = 0, sampler_type = 0;
+    bool storage = false, buffer = false;
+    TextureId id = 0;
+    TextureView view;
+    const SamplerDesc* sampler = nullptr;
+    VkImageView view_handle = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
+};
+
+struct Frame {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool pending = false;  // submitted, fence not yet seen
+    uint64_t ticket = 0;   // the inbox items done once it completes
+    std::vector<qilin::host::Buffer> staging;
+    std::vector<GpuImage> retired;
+    std::vector<VkPipeline> retired_pipelines;
+    std::vector<Program> retired_programs;
+    // Upload memory for buffers the draws read (chunks kept from frame to frame), and descriptor pools.
+    std::vector<qilin::host::Buffer> chunks;
+    size_t chunk = 0;
+    VkDeviceSize chunk_used = 0;
+    std::vector<qilin::host::Buffer> big;  // single-use chunks for large data
+    std::vector<VkDescriptorPool> pools;
+    size_t pool = 0;
+    std::unordered_map<uint64_t, Slice> copied;  // guest range -> its copy this frame
+};
+
+// Texture descriptions outlive an attachment (detach, attach again): main thread only.
+std::unordered_map<TextureId, Texture>& textures();
+
+// The draw state the replay keeps (as the hardware does, across command lists).
+struct DrawState {
+    ProgramId program = 0;
+    struct Buffer {
+        const uint8_t* memory = nullptr;
+        uint64_t size = 0;
+    };
+    std::array<std::array<Buffer, 18>, 6> uniforms{};  // c[3 + n] per stage
+    std::array<std::array<Buffer, 16>, 6> storage{};
+    std::array<std::array<uint64_t, 32>, 6> textures{};  // handles, by binding n (c[2] word 8 + 2n)
+    std::array<std::array<uint64_t, 8>, 6> images{};
+    uint64_t texture_pool = 0, sampler_pool = 0;
+    std::array<Buffer, 16> vertex_buffers{};
+    std::vector<VertexAttrib> attribs;
+    std::vector<VertexStream> streams;
+    std::array<SetBlend, 8> blend{};
+    SetColorState color;
+    SetChannelMasks masks;
+    SetDepthStencil depth_stencil;
+    SetPolygon polygon;
+    SetMultisample multisample;
+    SetBlendColor blend_color;
+    SetDepthBias depth_bias;
+    SetStencilValues stencil;
+    float line_width = 1, point_size = 1;
+    SetDepthRange depth_range;
+    SetPrimitiveRestart restart;
+};
+
+class Replayer {
+public:
+    explicit Replayer(qilin::host::Display& display);
+    ~Replayer();
+    void pump();
+    void wait_all();
+
+private:
+    // Frames (renderer.cpp)
+    void begin_frame();
+    void submit_frame(uint64_t ticket);
+    void reap(Frame& f);
+    void reap_finished(bool wait);
+
+    // Images (renderer.cpp)
+    GpuImage make_image(VkFormat format, VkImageAspectFlags aspect, Dim dim, uint32_t width, uint32_t height,
+                        uint32_t depth, uint32_t levels, uint32_t samples, bool want_attachment);
+    void destroy_image(GpuImage& img);
+    void retire(GpuImage& img);
+    void barrier(GpuImage& img, VkImageLayout to);
+    Texture* use(TextureId id);  // made and uploaded: outside a pass only
+    void upload(Texture& t);
+
+    // Replay (renderer.cpp)
+    void run(const Work& w, uint64_t ticket);
+    void replay(const Command& c);
+    bool begin_pass();
+    void end_pass();
+    VkRect2D clear_rect() const;
+    void clear_color(const ClearColor& c);
+    void clear_depth_stencil(const ClearDepthStencil& c);
+    void copy(const CopyTexture& c);
+    void present(TextureId id, uint64_t ticket);
+
+    // Draws (draw.cpp)
+    void state(const Command& c);
+    void draw(uint32_t topology, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance,
+              const uint8_t* indices, uint32_t index_type, int32_t base_vertex);
+    void dispatch(uint32_t x, uint32_t y, uint32_t z);
+    void masked_clear(uint32_t index, const float rgba[4], uint32_t mask);
+    void memory_barrier();
+    Slice upload_memory(VkDeviceSize size, VkDeviceSize align);
+    Slice copy_guest(const uint8_t* memory, uint64_t size);
+    Slice zeros() const;
+    Slice support_buffer(float w, float h);
+    Slice uniform_slice(const Program& p, const ShaderStage& st, uint32_t slot);
+    Slice storage_slice(const Program& p, const nx::gpu::ShaderInfo& info, const nx::gpu::StorageBuffer& sb);
+    uint64_t handle(Stage s, uint32_t bank, uint32_t word, uint32_t element, bool image) const;
+    void resolve_textures(const Program& p, std::vector<TexUse>& uses);
+    bool is_target(TextureId id) const;
+    void prepare_textures(std::vector<TexUse>& uses);
+    void bind_resources(Program& p, VkPipelineBindPoint point, const std::vector<TexUse>& uses, const Slice& support);
+    VkDescriptorSet allocate_set(VkDescriptorSetLayout layout);
+    VkRect2D target_rect(int32_t x, int32_t y, uint32_t w, uint32_t h) const;  // window origin applied
+
+    // Programs, pipelines, samplers, views (pipeline.cpp)
+    Program* program(ProgramId id);  // made: outside nothing (no commands recorded)
+    void make_program(Program& p);
+    void destroy_program_objects(Program& p);
+    VkPipeline graphics_pipeline(Program& p, const PipelineKey& key);
+    VkPipeline compute_pipeline(Program& p);
+    VkSampler sampler(const SamplerDesc& d);
+    VkImageView sample_view(Texture& t, const TextureView& view, uint32_t sampler_type, bool storage);
+    VkImageView dummy_view(uint32_t sampler_type, bool storage);
+    void make_builtins();
+    void destroy_pipeline_objects();
+
+    qilin::host::Display& display_;
+    qilin::host::Gpu& gpu_;
+    VkCommandPool pool_ = VK_NULL_HANDLE;
+    std::array<Frame, 3> frames_{};
+    uint32_t next_frame_ = 0;
+    Frame* cur_ = nullptr;
+
+    SetRenderTargets targets_;
+    bool pass_open_ = false;
+    VkRect2D pass_area_{};
+    std::array<bool, 9> pass_has_{};  // colour slots 0..7 and depth in the open pass
+    std::array<VkFormat, 9> pass_formats_{};
+    VkSampleCountFlagBits pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
+    Rect scissor_{0, 0, UINT32_MAX, UINT32_MAX};
+    SetViewport viewport_{0, 0, 0, 0};
+    bool viewport_set_ = false;
+    DrawState draw_;
+
+    std::array<GpuImage, 2> shown_{};
+    uint32_t shown_next_ = 0;
+
+    // pipeline.cpp's objects
+    std::unordered_map<ProgramId, Program> programs_;
+    uint64_t program_generation_ = 0;
+    std::unordered_map<uint64_t, std::vector<std::pair<PipelineKey, VkPipeline>>> pipelines_;  // by key hash
+    std::unordered_map<uint64_t, VkPipeline> compute_pipelines_;                                // by generation
+    std::map<std::vector<uint8_t>, VkSampler> samplers_;
+    struct PoolEntry {
+        TextureId texture = 0;
+        TextureView view;
+    };
+    std::unordered_map<uint64_t, std::vector<PoolEntry>> texture_pools_;
+    std::unordered_map<uint64_t, std::vector<SamplerDesc>> sampler_pools_;
+    VkPipelineCache cache_ = VK_NULL_HANDLE;
+    GpuImage dummy_1d_, dummy_2d_, dummy_3d_;
+    std::map<uint32_t, VkImageView> dummy_views_;  // by sampler type and storage
+    VkSampler dummy_sampler_ = VK_NULL_HANDLE;
+    qilin::host::Buffer dummy_buffer_;  // zeros: unbound buffers, missing vertex attributes
+    VkBufferView dummy_texel_ = VK_NULL_HANDLE, dummy_storage_texel_ = VK_NULL_HANDLE;
+    // The masked clear: a full-target triangle with the colour as a push constant, one pipeline per format and mask.
+    VkShaderModule clear_vs_ = VK_NULL_HANDLE, clear_fs_[3]{};  // float, uint, sint outputs
+    VkPipelineLayout clear_layout_ = VK_NULL_HANDLE;
+    std::map<std::array<uint32_t, 4>, VkPipeline> clear_pipelines_;  // format, mask, samples, numeric
+    bool builtins_made_ = false;
+};
+
+}  // namespace nx::render::detail

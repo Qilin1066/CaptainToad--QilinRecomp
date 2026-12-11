@@ -21,6 +21,7 @@ struct HostFormat {
     uint32_t bytes = 0;                          // per element of the guest data
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     Numeric numeric = Numeric::float_;
+    uint8_t swizzle[4]{};  // VkComponentSwizzle per component (RGBX formats read alpha as one)
     uint32_t nvn = 0;     // the NVN format
     uint8_t decode = 0;   // how the guest data becomes the image's texels (0: as it is)
     bool srgb = false;
@@ -31,6 +32,9 @@ struct HostFormat {
 // What the device can sample or draw into, asked once (attach) before host_format.
 void configure(VkPhysicalDevice physical, bool bc, bool astc);  // bc, astc: the device samples them
 HostFormat host_format(uint32_t nvn_format);
+
+// An NVN format as a vertex attribute's (the vertex-only formats included); VK_FORMAT_UNDEFINED if unknown.
+VkFormat vertex_format(uint32_t nvn_format);
 
 // Depth formats the device may lack, and what stands in for them (VK_FORMAT_UNDEFINED: none).
 VkFormat fallback_format(VkFormat format);

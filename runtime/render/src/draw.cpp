@@ -1,0 +1,726 @@
+// Draw state, resource bindings, draws and dispatches (render.hpp's draw commands).
+//
+// Buffers the draws read (uniform, storage, vertex, index) are guest memory: each is copied, as the replay reaches the
+// draw, into the frame's upload memory, once per frame for the same range (an inline uniform update writes guest
+// memory and starts the copies afresh). Storage buffers the shaders write are written into the copy only.
+//
+// Bindings follow the translated programs' layout (runtime/gpu/README.md): per stage, c[0] is the driver's bank
+// (storage buffer addresses, built here), c[1] the program's constant data, c[2] the bound texture handles (word
+// 8 + 2n for binding n), c[3 + n] the game's uniform buffer n; set 0 binding 0, shared by every stage, is the
+// translator's support buffer. A texture handle is a texture pool index (low 20 bits) and a sampler pool index (the
+// 12 above). What a draw binds that the game didn't is a stand-in of zeros.
+#include <algorithm>
+#include <cstring>
+#include <deque>
+
+#include "replayer.hpp"
+
+namespace nx::render::detail {
+
+using qilin::host::Buffer;
+using qilin::host::check;
+
+namespace {
+
+constexpr VkDeviceSize kChunk = VkDeviceSize{8} << 20;
+constexpr VkBufferUsageFlags kUploadUsage =
+    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+    VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+constexpr uint32_t kDummyBinding = 16;  // vertex binding of the zero buffer: inputs no attribute feeds
+
+VkCompareOp compare(uint32_t f) { return f >= 1 && f <= 8 ? VkCompareOp(f - 1) : VK_COMPARE_OP_ALWAYS; }
+
+VkStencilOp stencil_op(uint32_t op) {
+    switch (op) {
+        case 2: return VK_STENCIL_OP_ZERO;
+        case 3: return VK_STENCIL_OP_REPLACE;
+        case 4: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+        case 5: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+        case 6: return VK_STENCIL_OP_INVERT;
+        case 7: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+        case 8: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+        default: return VK_STENCIL_OP_KEEP;
+    }
+}
+
+VkCullModeFlags cull_mode(uint32_t c) {
+    switch (c) {
+        case 1: return VK_CULL_MODE_FRONT_BIT;
+        case 2: return VK_CULL_MODE_BACK_BIT;
+        case 3: return VK_CULL_MODE_FRONT_AND_BACK;
+        default: return VK_CULL_MODE_NONE;
+    }
+}
+
+enum class Convert { none, quads, line_loop };
+
+// NVNdrawPrimitive as Vulkan's, and what the indices need for it. False: not drawn (patches).
+bool topology(uint32_t nvn, VkPrimitiveTopology& t, Convert& convert) {
+    convert = Convert::none;
+    switch (nvn) {
+        case 0: t = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; return true;
+        case 1: t = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; return true;
+        case 2: t = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, convert = Convert::line_loop; return true;
+        case 3: t = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; return true;
+        case 4: t = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; return true;
+        case 5: t = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; return true;
+        case 6: t = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; return true;
+        case 7: t = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, convert = Convert::quads; return true;
+        case 8: t = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; return true;  // a quad strip's vertices in strip order
+        case 9: t = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; return true;    // a convex polygon
+        case 10: t = VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY; return true;
+        case 11: t = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY; return true;
+        case 12: t = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY; return true;
+        case 13: t = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY; return true;
+        default: return false;
+    }
+}
+
+VkPrimitiveTopology topology_class(VkPrimitiveTopology t) {
+    switch (t) {
+        case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+        default: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    }
+}
+
+bool is_strip(VkPrimitiveTopology t) {
+    return t == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+           t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN || t == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
+           t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
+}
+
+template <class T>
+T ld(const uint8_t* p) {
+    T v;
+    std::memcpy(&v, p, sizeof v);
+    return v;
+}
+
+}  // namespace
+
+// ---- state --------------------------------------------------------------------------------------------------------
+
+void Replayer::state(const Command& c) {
+    DrawState& d = draw_;
+    auto stage = [](Stage s) { return std::min<size_t>(size_t(s), 5); };
+    std::visit(
+        Overloaded{
+            [&](const BindProgram& b) { d.program = b.program; },
+            [&](const BindUniformBuffer& b) {
+                if (b.index < 18) d.uniforms[stage(b.stage)][b.index] = {b.memory, b.size};
+            },
+            [&](const BindStorageBuffer& b) {
+                if (b.index < 16) d.storage[stage(b.stage)][b.index] = {b.memory, b.size};
+            },
+            [&](const UpdateUniformBuffer& u) {
+                if (u.memory && !u.data.empty()) std::memcpy(u.memory, u.data.data(), u.data.size());
+                cur_->copied.clear();  // later draws copy again
+            },
+            [&](const SetTexturePool& p) { d.texture_pool = p.pool; },
+            [&](const SetSamplerPool& p) { d.sampler_pool = p.pool; },
+            [&](const BindTexture& b) {
+                if (b.index < 32) d.textures[stage(b.stage)][b.index] = b.handle;
+            },
+            [&](const BindImage& b) {
+                if (b.index < 8) d.images[stage(b.stage)][b.index] = b.handle;
+            },
+            [&](const BindVertexBuffer& b) {
+                if (b.index < 16) d.vertex_buffers[b.index] = {b.memory, b.size};
+            },
+            [&](const SetVertexAttribs& a) { d.attribs = a.attribs; },
+            [&](const SetVertexStreams& s) { d.streams = s.streams; },
+            [&](const SetBlend& b) {
+                if (b.target < 8) d.blend[b.target] = b;
+            },
+            [&](const SetColorState& s) { d.color = s; },
+            [&](const SetChannelMasks& m) { d.masks = m; },
+            [&](const SetDepthStencil& s) { d.depth_stencil = s; },
+            [&](const SetPolygon& s) { d.polygon = s; },
+            [&](const SetMultisample& s) { d.multisample = s; },
+            [&](const SetBlendColor& s) { d.blend_color = s; },
+            [&](const SetDepthBias& s) { d.depth_bias = s; },
+            [&](const SetStencilValues& s) { d.stencil = s; },
+            [&](const SetLineWidth& s) { d.line_width = s.width; },
+            [&](const SetPointSize& s) { d.point_size = s.size; },
+            [&](const SetDepthRange& s) { d.depth_range = s; },
+            [&](const SetPrimitiveRestart& s) { d.restart = s; },
+            [&](const Draw& dr) {
+                draw(dr.topology, dr.count, dr.instances, dr.first, dr.first_instance, nullptr, 0, 0);
+            },
+            [&](const DrawIndexed& dr) {
+                const uint32_t size = dr.index_type == 0 ? 1 : dr.index_type == 1 ? 2 : 4;
+                const uint32_t count = uint32_t(std::min<uint64_t>(dr.count, dr.size / size));
+                if (dr.indices)
+                    draw(dr.topology, count, dr.instances, 0, dr.first_instance, dr.indices, dr.index_type,
+                         dr.base_vertex);
+            },
+            [&](const DrawIndirect& dr) {
+                for (uint32_t k = 0; dr.args && k < dr.draws; ++k) {
+                    const uint8_t* a = dr.args + uint64_t(k) * dr.stride;
+                    draw(dr.topology, ld<uint32_t>(a), ld<uint32_t>(a + 4), ld<uint32_t>(a + 8), ld<uint32_t>(a + 12),
+                         nullptr, 0, 0);
+                }
+            },
+            [&](const DrawIndexedIndirect& dr) {
+                const uint32_t size = dr.index_type == 0 ? 1 : dr.index_type == 1 ? 2 : 4;
+                for (uint32_t k = 0; dr.args && dr.indices && k < dr.draws; ++k) {
+                    const uint8_t* a = dr.args + uint64_t(k) * dr.stride;
+                    const uint64_t first = ld<uint32_t>(a + 8);
+                    if (first * size >= dr.size) continue;
+                    const uint32_t count = uint32_t(std::min<uint64_t>(ld<uint32_t>(a), (dr.size - first * size) / size));
+                    draw(dr.topology, count, ld<uint32_t>(a + 4), 0, ld<uint32_t>(a + 16), dr.indices + first * size,
+                         dr.index_type, ld<int32_t>(a + 12));
+                }
+            },
+            [&](const Dispatch& dp) { dispatch(dp.x, dp.y, dp.z); },
+            [&](const DispatchIndirect& dp) {
+                if (dp.args) dispatch(ld<uint32_t>(dp.args), ld<uint32_t>(dp.args + 4), ld<uint32_t>(dp.args + 8));
+            },
+            [&](const Barrier&) {
+                end_pass();
+                memory_barrier();
+            },
+            [](const auto&) {},  // (the commands renderer.cpp replays)
+        },
+        c);
+}
+
+void Replayer::memory_barrier() {
+    auto mb = vk<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+    mb.srcStageMask = mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    auto d = vk<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+    d.memoryBarrierCount = 1;
+    d.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(cur_->cmd, &d);
+}
+
+// A rectangle of the current targets in the game's coordinates, as Vulkan's (flipped for a lower-left window origin),
+// within the targets.
+VkRect2D Replayer::target_rect(int32_t x, int32_t y, uint32_t w, uint32_t h) const {
+    const int64_t width = pass_area_.extent.width, height = pass_area_.extent.height;
+    int64_t y0 = y;
+    if (inbox().window_origin.load(std::memory_order_relaxed) == 0) y0 = height - (int64_t(y) + h);
+    const int64_t x0c = std::max<int64_t>(x, 0), y0c = std::max<int64_t>(y0, 0);
+    const int64_t x1 = std::min<int64_t>(int64_t(x) + w, width), y1 = std::min<int64_t>(y0 + h, height);
+    if (x1 <= x0c || y1 <= y0c) return {};
+    return {{int32_t(x0c), int32_t(y0c)}, {uint32_t(x1 - x0c), uint32_t(y1 - y0c)}};
+}
+
+// ---- upload memory and descriptor sets ----------------------------------------------------------------------------
+
+Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align) {
+    Frame& f = *cur_;
+    size = std::max<VkDeviceSize>(size, 16);
+    if (size > kChunk / 2) {
+        f.big.push_back(Buffer::host_visible(gpu_, size, kUploadUsage));
+        const Buffer& b = f.big.back();
+        return {b.buffer, 0, size, static_cast<uint8_t*>(b.mapped), nullptr};
+    }
+    for (;;) {
+        if (f.chunk == f.chunks.size()) f.chunks.push_back(Buffer::host_visible(gpu_, kChunk, kUploadUsage));
+        const VkDeviceSize at = (f.chunk_used + align - 1) / align * align;
+        if (at + size <= kChunk) {
+            f.chunk_used = at + size;
+            const Buffer& b = f.chunks[f.chunk];
+            return {b.buffer, at, size, static_cast<uint8_t*>(b.mapped) + at, nullptr};
+        }
+        ++f.chunk, f.chunk_used = 0;
+    }
+}
+
+Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size) {
+    const uint64_t key = uint64_t(reinterpret_cast<uintptr_t>(memory)) * 31 ^ size;
+    if (auto it = cur_->copied.find(key); it != cur_->copied.end() && it->second.source == memory &&
+                                          it->second.size >= size)
+        return it->second;
+    const VkDeviceSize align = std::max<VkDeviceSize>({gpu_.properties.limits.minUniformBufferOffsetAlignment,
+                                                       gpu_.properties.limits.minStorageBufferOffsetAlignment, 16});
+    Slice s = upload_memory(size, align);
+    std::memcpy(s.data, memory, size);
+    s.size = size;
+    s.source = memory;
+    cur_->copied[key] = s;
+    return s;
+}
+
+Slice Replayer::zeros() const { return {dummy_buffer_.buffer, 0, 0x10000, nullptr, nullptr}; }
+
+VkDescriptorSet Replayer::allocate_set(VkDescriptorSetLayout layout) {
+    Frame& f = *cur_;
+    for (;;) {
+        if (f.pool == f.pools.size()) {
+            const VkDescriptorPoolSize sizes[] = {
+                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8192},       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048},
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
+                {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 512},  {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 512}};
+            auto ci = vk<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+            ci.maxSets = 2048;
+            ci.poolSizeCount = uint32_t(std::size(sizes));
+            ci.pPoolSizes = sizes;
+            VkDescriptorPool pool = VK_NULL_HANDLE;
+            check(vkCreateDescriptorPool(gpu_.device, &ci, nullptr, &pool), "vkCreateDescriptorPool");
+            f.pools.push_back(pool);
+        }
+        auto ai = vk<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+        ai.descriptorPool = f.pools[f.pool];
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &layout;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        const VkResult r = vkAllocateDescriptorSets(gpu_.device, &ai, &set);
+        if (r == VK_SUCCESS) return set;
+        if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) check(r, "vkAllocateDescriptorSets");
+        ++f.pool;
+    }
+}
+
+// ---- resources ----------------------------------------------------------------------------------------------------
+
+// The handle a texture or image binding reads: from the bound handles (c[2]) or the game's uniform buffer.
+uint64_t Replayer::handle(Stage s, uint32_t bank, uint32_t word, uint32_t element, bool image) const {
+    const size_t st = std::min<size_t>(size_t(s), 5);
+    if (bank == 2) {
+        const uint32_t n = (word >= 8 ? (word - 8) / 2 : 0) + element;
+        if (image) return n < 8 ? draw_.images[st][n] : 0;
+        return n < 32 ? draw_.textures[st][n] : 0;
+    }
+    if (bank >= 3 && bank - 3 < 18) {
+        const DrawState::Buffer& b = draw_.uniforms[st][bank - 3];
+        const uint64_t at = (uint64_t(word) + element) * 4;
+        if (b.memory && at + 4 <= b.size) return ld<uint32_t>(b.memory + at);
+    }
+    return 0;
+}
+
+void Replayer::resolve_textures(const Program& p, std::vector<TexUse>& uses) {
+    uses.clear();
+    const auto pool = texture_pools_.find(draw_.texture_pool);
+    const auto spool = sampler_pools_.find(draw_.sampler_pool);
+    for (const ShaderStage& st : p.stages) {
+        const nx::gpu::ShaderInfo& info = *st.info;
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool storage = pass == 1;
+            for (const nx::gpu::TextureBinding& tb : storage ? info.images : info.textures)
+                for (uint32_t e = 0; e < std::max(tb.array_length, 1u); ++e) {
+                    TexUse u;
+                    u.set = tb.set, u.binding = tb.binding, u.element = e;
+                    u.sampler_type = tb.sampler_type, u.storage = storage;
+                    u.buffer = (tb.sampler_type & nx::gpu::kSamplerDimMask) == nx::gpu::kSamplerBuffer;
+                    const uint64_t h = handle(info.stage, tb.handle_bank, tb.handle_word, e, storage);
+                    const uint32_t ti = uint32_t(h & 0xFFFFF), si = uint32_t(h >> 20 & 0xFFF);
+                    if (pool != texture_pools_.end() && ti < pool->second.size()) {
+                        u.id = pool->second[ti].texture;
+                        u.view = pool->second[ti].view;
+                    }
+                    if (spool != sampler_pools_.end() && si < spool->second.size()) u.sampler = &spool->second[si];
+                    uses.push_back(u);
+                }
+        }
+    }
+}
+
+bool Replayer::is_target(TextureId id) const {
+    if (!id) return false;
+    if (id == targets_.depth) return true;
+    return std::find(targets_.colors.begin(), targets_.colors.end(), id) != targets_.colors.end();
+}
+
+// Textures made, uploaded and in the layout the draw reads them in: outside a pass, so this may end the open one.
+void Replayer::prepare_textures(std::vector<TexUse>& uses) {
+    static int feedback = 0;
+    for (TexUse& u : uses) {
+        if (!u.id || u.buffer) continue;
+        if (is_target(u.id)) {
+            note(feedback, 5, "a draw samples one of its own render targets: a stand-in instead");
+            u.id = 0;
+            continue;
+        }
+        const VkImageLayout want = u.storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        auto it = textures().find(u.id);
+        Texture* t = it == textures().end() ? nullptr : &it->second;
+        if (!t || !t->gpu || t->dirty || t->gpu.layout != want) {
+            end_pass();
+            t = use(u.id);
+            if (t) barrier(t->gpu, want);
+        }
+        if (!t) {
+            u.id = 0;
+            continue;
+        }
+        u.view_handle = sample_view(*t, u.view, u.sampler_type, u.storage);
+        u.layout = want;
+    }
+}
+
+Slice Replayer::uniform_slice(const Program& p, const ShaderStage& st, uint32_t slot) {
+    const nx::gpu::ShaderInfo& info = *st.info;
+    const size_t s = std::min<size_t>(size_t(info.stage), 5);
+    switch (slot) {
+        case 0: {  // the driver's bank: where the storage buffers' addresses would be
+            Slice b = upload_memory(0x800, gpu_.properties.limits.minUniformBufferOffsetAlignment);
+            std::memset(b.data, 0, 0x800);
+            for (uint32_t n = 0; n < 16; ++n) {
+                const uint32_t at = (p.compute ? 0x310 : 0x110 + 0x100 * uint32_t(info.stage)) + 0x10 * n;
+                if (at + 12 > 0x800) break;
+                const auto addr = uint64_t(reinterpret_cast<uintptr_t>(draw_.storage[s][n].memory));
+                const auto size = uint32_t(draw_.storage[s][n].size);
+                std::memcpy(b.data + at, &addr, 8);
+                std::memcpy(b.data + at + 8, &size, 4);
+            }
+            return b;
+        }
+        case 1:  // the program's constant data
+            if (st.code && info.constant_size) return copy_guest(st.code + info.constant_offset, info.constant_size);
+            return zeros();
+        case 2: {  // the bound texture handles
+            Slice b = upload_memory(0x200, gpu_.properties.limits.minUniformBufferOffsetAlignment);
+            std::memset(b.data, 0, 0x200);
+            for (uint32_t n = 0; n < 32; ++n) {
+                const uint64_t h = draw_.textures[s][n];
+                std::memcpy(b.data + (8 + 2 * n) * 4, &h, 8);
+            }
+            return b;
+        }
+        default: {
+            const DrawState::Buffer& u = draw_.uniforms[s][std::min<uint32_t>(slot - 3, 17)];
+            if (!u.memory || !u.size || slot - 3 >= 18) return zeros();
+            return copy_guest(u.memory, std::min<uint64_t>(u.size, gpu_.properties.limits.maxUniformBufferRange));
+        }
+    }
+}
+
+Slice Replayer::storage_slice(const Program& p, const nx::gpu::ShaderInfo& info, const nx::gpu::StorageBuffer& sb) {
+    static int written = 0, unresolved = 0;
+    const size_t s = std::min<size_t>(size_t(info.stage), 5);
+    const uint8_t* memory = nullptr;
+    uint64_t size = 0;
+    if (sb.address_bank == 0) {
+        const uint32_t base = p.compute ? 0x310 : 0x110 + 0x100 * uint32_t(info.stage);
+        if (sb.address_offset >= base && (sb.address_offset - base) / 0x10 < 16) {
+            const DrawState::Buffer& b = draw_.storage[s][(sb.address_offset - base) / 0x10];
+            memory = b.memory, size = b.size;
+        }
+    } else if (sb.address_bank >= 3 && sb.address_bank - 3 < 18) {
+        const DrawState::Buffer& u = draw_.uniforms[s][sb.address_bank - 3];
+        if (u.memory && sb.address_offset + 12 <= u.size) {
+            const auto gpu_address = ld<uint64_t>(u.memory + sb.address_offset);
+            size = ld<uint32_t>(u.memory + sb.address_offset + 8);
+            const auto resolve = inbox().resolve.load();
+            memory = resolve ? resolve(gpu_address) : nullptr;
+            if (!memory) note(unresolved, 5, "a storage buffer at GPU address %llx: not resolved",
+                              static_cast<unsigned long long>(gpu_address));
+        }
+    }
+    if (!memory || !size) return zeros();
+    if (sb.flags & 1) note(written, 3, "a shader writes a storage buffer: the guest's memory doesn't see it");
+    return copy_guest(memory, size);
+}
+
+void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::vector<TexUse>& uses,
+                              const Slice& support) {
+    std::array<VkDescriptorSet, 4> sets{};
+    for (size_t s = 0; s < 4; ++s)
+        if (!p.sets[s].empty()) sets[s] = allocate_set(p.set_layouts[s]);
+    std::vector<VkWriteDescriptorSet> writes;
+    std::deque<VkDescriptorBufferInfo> buffers;  // (stable addresses for the writes)
+    std::deque<VkDescriptorImageInfo> images;
+    std::deque<VkBufferView> texels;
+    auto write_buffer = [&](uint32_t set, uint32_t binding, VkDescriptorType type, const Slice& sl, VkDeviceSize max) {
+        if (set >= 4 || !sets[set]) return;
+        const VkDeviceSize range = std::max<VkDeviceSize>(std::min<VkDeviceSize>((sl.size + 15) / 16 * 16, max), 16);
+        buffers.push_back({sl.buffer, sl.offset, range});
+        auto w = vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        w.dstSet = sets[set];
+        w.dstBinding = binding;
+        w.descriptorCount = 1;
+        w.descriptorType = type;
+        w.pBufferInfo = &buffers.back();
+        writes.push_back(w);
+    };
+    const VkDeviceSize max_ubo = gpu_.properties.limits.maxUniformBufferRange;
+    write_buffer(0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, support, max_ubo);  // the support buffer, every stage's
+    for (const ShaderStage& st : p.stages) {
+        const nx::gpu::ShaderInfo& info = *st.info;
+        for (const auto& u : info.uniform_buffers)
+            write_buffer(u.set, u.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniform_slice(p, st, u.slot), max_ubo);
+        for (const auto& b : info.storage_buffers)
+            write_buffer(b.set, b.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storage_slice(p, info, b),
+                         gpu_.properties.limits.maxStorageBufferRange);
+    }
+    for (const TexUse& u : uses) {
+        if (u.set >= 4 || !sets[u.set]) continue;
+        auto w = vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        w.dstSet = sets[u.set];
+        w.dstBinding = u.binding;
+        w.dstArrayElement = u.element;
+        w.descriptorCount = 1;
+        if (u.buffer) {
+            static int buffer_textures = 0;
+            note(buffer_textures, 3, "a buffer texture: zeros bound");
+            texels.push_back(u.storage ? dummy_storage_texel_ : dummy_texel_);
+            w.descriptorType = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            w.pTexelBufferView = &texels.back();
+        } else {
+            VkImageView view = u.id ? u.view_handle : VK_NULL_HANDLE;
+            VkImageLayout layout = u.layout;
+            if (!view) view = dummy_view(u.sampler_type, u.storage), layout = VK_IMAGE_LAYOUT_GENERAL;
+            images.push_back({u.storage ? VK_NULL_HANDLE : (u.sampler ? sampler(*u.sampler) : dummy_sampler_), view,
+                              layout});
+            w.descriptorType = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w.pImageInfo = &images.back();
+        }
+        writes.push_back(w);
+    }
+    vkUpdateDescriptorSets(gpu_.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+    for (uint32_t s = 0; s < 4; ++s)
+        if (sets[s]) vkCmdBindDescriptorSets(cur_->cmd, point, p.layout, s, 1, &sets[s], 0, nullptr);
+}
+
+// The translator's support buffer for a viewport of w x h.
+Slice Replayer::support_buffer(float w, float h) {
+    static const auto defaults = nx::gpu::support_buffer_defaults();
+    Slice s = upload_memory(nx::gpu::kSupportBufferSize, gpu_.properties.limits.minUniformBufferOffsetAlignment);
+    std::memcpy(s.data, defaults.data(), defaults.size());
+    const float inverse[4] = {2.0f / w, 2.0f / h, 1.0f, 0.0f}, size[4] = {w, h, 1.0f, 0.0f};
+    std::memcpy(s.data + nx::gpu::kSupportViewportInverse, inverse, sizeof inverse);
+    std::memcpy(s.data + nx::gpu::kSupportViewportSize, size, sizeof size);
+    s.size = nx::gpu::kSupportBufferSize;
+    return s;
+}
+
+// ---- draws --------------------------------------------------------------------------------------------------------
+
+void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance,
+                    const uint8_t* indices, uint32_t index_type, int32_t base_vertex) {
+    static int skipped = 0, attribs_missing = 0, divisors = 0, modes = 0;
+    if (!count || !instances) return;
+    Program* p = program(draw_.program);
+    if (!p || !p->valid || p->compute) return;
+    if (p->modules[size_t(Stage::geometry)] || p->modules[size_t(Stage::tess_control)] ||
+        p->modules[size_t(Stage::tess_eval)]) {
+        note(skipped, 10, "a draw with geometry or tessellation shaders: skipped");
+        return;
+    }
+    const nx::gpu::ShaderInfo* vs = p->stage(Stage::vertex);
+    if (!vs) return;
+    VkPrimitiveTopology vt;
+    Convert convert;
+    if (!topology(nvn_topology, vt, convert)) {
+        note(skipped, 10, "a draw of NVN primitive %u: skipped", nvn_topology);
+        return;
+    }
+    const bool minus_w = inbox().depth_mode.load(std::memory_order_relaxed) == 0;
+
+    std::vector<TexUse> uses;
+    resolve_textures(*p, uses);
+    prepare_textures(uses);
+    if (!begin_pass()) return;
+
+    // The viewport (whole targets when the game set none) and the scissor.
+    const float tw = float(pass_area_.extent.width), th = float(pass_area_.extent.height);
+    SetViewport v = viewport_set_ ? viewport_ : SetViewport{0, 0, tw, th};
+    if (v.w <= 0 || v.h <= 0) return;
+    VkViewport vp{v.x, v.y, v.w, v.h, std::clamp(draw_.depth_range.near_z, 0.0f, 1.0f),
+                  std::clamp(draw_.depth_range.far_z, 0.0f, 1.0f)};
+    if (inbox().window_origin.load(std::memory_order_relaxed) == 0) vp.y = th - v.y, vp.height = -v.h;
+    const VkRect2D scissor = target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
+    if (!scissor.extent.width || !scissor.extent.height) return;
+
+    // The pipeline.
+    PipelineKey key;
+    std::memset(static_cast<void*>(&key), 0, sizeof key);
+    key.program = p->generation;
+    for (uint32_t k = 0; k < 8; ++k) {
+        if (!pass_has_[k]) continue;
+        const VkFormat f = pass_formats_[k];
+        key.color_formats[k] = uint32_t(f);
+        const SetBlend& b = draw_.blend[k];
+        const bool blendable = optimal_features(gpu_, f) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+        key.blend[k] = {uint32_t((draw_.color.blend_enable >> k & 1) && blendable), b.src_rgb, b.dst_rgb, b.src_alpha,
+                        b.dst_alpha, b.eq_rgb, b.eq_alpha, draw_.masks.masks >> (4 * k) & 0xF};
+    }
+    key.depth_format = pass_has_[8] ? uint32_t(pass_formats_[8]) : 0;
+    key.samples = uint32_t(pass_samples_);
+    key.topology_class = uint32_t(topology_class(vt));
+    if (draw_.polygon.mode != 2) note(modes, 3, "point and line polygon modes are drawn filled");
+    key.polygon_mode = uint32_t(VK_POLYGON_MODE_FILL);
+    key.alpha_to_coverage = draw_.multisample.alpha_to_coverage;
+    key.negative_one_to_one = minus_w && gpu_.depth_clip_control;
+    key.depth_remap = minus_w && !gpu_.depth_clip_control;
+    if (gpu_.logic_op && draw_.color.logic_op_enable) key.logic_op_enable = 1, key.logic_op = draw_.color.logic_op & 15;
+    uint32_t streams = 0;
+    bool dummy = false;
+    for (uint32_t l = 0; l < 32; ++l) {
+        if (!(vs->input_mask >> l & 1)) continue;
+        if (l < draw_.attribs.size() && draw_.attribs[l].nvn_format && draw_.attribs[l].stream < 16) {
+            const VertexAttrib& a = draw_.attribs[l];
+            const VkFormat f = vertex_format(a.nvn_format);
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(gpu_.physical, f, &fp);
+            if (f && (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) {
+                key.attribs[l] = {uint32_t(f), a.stream, a.offset};
+                streams |= 1u << a.stream;
+                if (a.stream < draw_.streams.size() && draw_.streams[a.stream].divisor) {
+                    key.binding_rates |= 1u << a.stream;
+                    if (draw_.streams[a.stream].divisor > 1) note(divisors, 3, "instance divisors above 1 read as 1");
+                }
+                continue;
+            }
+            note(attribs_missing, 10, "vertex attribute format 0x%x: the device can't read it", a.nvn_format);
+        }
+        key.attribs[l] = {uint32_t(VK_FORMAT_R32G32B32A32_SFLOAT), kDummyBinding, 0};
+        dummy = true;
+    }
+    const VkPipeline pipeline = graphics_pipeline(*p, key);
+    if (!pipeline) return;
+    const VkCommandBuffer cmd = cur_->cmd;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    bind_resources(*p, VK_PIPELINE_BIND_POINT_GRAPHICS, uses, support_buffer(v.w, v.h));
+
+    // Dynamic state.
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    vkCmdSetLineWidth(cmd, gpu_.wide_lines ? std::clamp(draw_.line_width, 1.0f, gpu_.max_line_width) : 1.0f);
+    vkCmdSetDepthBias(cmd, draw_.depth_bias.units, draw_.depth_bias.clamp, draw_.depth_bias.factor);
+    vkCmdSetBlendConstants(cmd, draw_.blend_color.rgba);
+    const StencilValues& sf = draw_.stencil.front;
+    const StencilValues& sb = draw_.stencil.back;
+    vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, sf.value_mask);
+    vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, sb.value_mask);
+    vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, sf.write_mask);
+    vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, sb.write_mask);
+    vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, sf.ref);
+    vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, sb.ref);
+    vkCmdSetCullMode(cmd, cull_mode(draw_.polygon.cull));
+    vkCmdSetFrontFace(cmd, draw_.polygon.front_face == 1 ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
+    vkCmdSetPrimitiveTopology(cmd, vt);
+    const SetDepthStencil& ds = draw_.depth_stencil;
+    const bool depth = pass_has_[8];
+    vkCmdSetDepthTestEnable(cmd, depth && ds.depth_test);
+    vkCmdSetDepthWriteEnable(cmd, depth && ds.depth_test && ds.depth_write);
+    vkCmdSetDepthCompareOp(cmd, compare(ds.depth_func));
+    vkCmdSetDepthBoundsTestEnable(cmd, VK_FALSE);
+    vkCmdSetStencilTestEnable(cmd, depth && ds.stencil_test);
+    vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_FRONT_BIT, stencil_op(ds.front.fail), stencil_op(ds.front.pass),
+                      stencil_op(ds.front.depth_fail), compare(ds.front.func));
+    vkCmdSetStencilOp(cmd, VK_STENCIL_FACE_BACK_BIT, stencil_op(ds.back.fail), stencil_op(ds.back.pass),
+                      stencil_op(ds.back.depth_fail), compare(ds.back.func));
+    vkCmdSetDepthBiasEnable(cmd, (draw_.polygon.offset_enables >> 2 & 1) != 0);
+    vkCmdSetRasterizerDiscardEnable(cmd, VK_FALSE);
+
+    // Vertex buffers.
+    for (uint32_t s = 0; s < 16; ++s) {
+        if (!(streams >> s & 1)) continue;
+        const DrawState::Buffer& b = draw_.vertex_buffers[s];
+        const Slice sl = b.memory && b.size ? copy_guest(b.memory, b.size) : zeros();
+        const VkDeviceSize stride = s < draw_.streams.size() ? draw_.streams[s].stride : 0;
+        vkCmdBindVertexBuffers2(cmd, s, 1, &sl.buffer, &sl.offset, nullptr, &stride);
+    }
+    if (dummy) {
+        const Slice z = zeros();
+        const VkDeviceSize stride = 0;
+        vkCmdBindVertexBuffers2(cmd, kDummyBinding, 1, &z.buffer, &z.offset, nullptr, &stride);
+    }
+
+    // Indices: the game's as they are where Vulkan takes them, else rewritten as 32-bit ones.
+    const uint32_t isize = index_type == 0 ? 1 : index_type == 1 ? 2 : 4;
+    const uint32_t all_ones = isize == 2 ? 0xFFFF : 0xFFFFFFFF;
+    const bool restart = draw_.restart.enable && is_strip(vt);
+    vkCmdSetPrimitiveRestartEnable(cmd, restart);
+    if (!indices && convert == Convert::none) {
+        vkCmdDraw(cmd, count, instances, first, first_instance);
+        return;
+    }
+    if (indices && convert == Convert::none && isize != 1 && (!restart || draw_.restart.index == all_ones)) {
+        const Slice sl = copy_guest(indices, uint64_t(count) * isize);
+        vkCmdBindIndexBuffer(cmd, sl.buffer, sl.offset, isize == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, count, instances, 0, base_vertex, first_instance);
+        return;
+    }
+    std::vector<uint32_t> in(count);
+    for (uint32_t k = 0; k < count; ++k) {
+        uint32_t i = first + k;
+        if (indices) {
+            i = isize == 1 ? indices[k] : isize == 2 ? ld<uint16_t>(indices + 2 * k) : ld<uint32_t>(indices + 4 * k);
+            if (restart && i == draw_.restart.index) i = 0xFFFFFFFF;
+        }
+        in[k] = i;
+    }
+    std::vector<uint32_t> out;
+    if (convert == Convert::quads) {
+        for (uint32_t q = 0; q + 3 < count; q += 4)
+            out.insert(out.end(), {in[q], in[q + 1], in[q + 2], in[q], in[q + 2], in[q + 3]});
+    } else if (convert == Convert::line_loop) {
+        out = in;
+        out.push_back(in[0]);
+    } else {
+        out = std::move(in);
+    }
+    if (out.empty()) return;
+    Slice sl = upload_memory(out.size() * 4, 4);
+    std::memcpy(sl.data, out.data(), out.size() * 4);
+    vkCmdBindIndexBuffer(cmd, sl.buffer, sl.offset, VK_INDEX_TYPE_UINT32);
+    vkCmdDrawIndexed(cmd, uint32_t(out.size()), instances, 0, indices ? base_vertex : 0, first_instance);
+}
+
+void Replayer::dispatch(uint32_t x, uint32_t y, uint32_t z) {
+    if (!x || !y || !z) return;
+    Program* p = program(draw_.program);
+    if (!p || !p->valid || !p->compute) return;
+    end_pass();
+    std::vector<TexUse> uses;
+    resolve_textures(*p, uses);
+    prepare_textures(uses);
+    const VkPipeline pipeline = compute_pipeline(*p);
+    if (!pipeline) return;
+    vkCmdBindPipeline(cur_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    bind_resources(*p, VK_PIPELINE_BIND_POINT_COMPUTE, uses, support_buffer(1, 1));
+    vkCmdDispatch(cur_->cmd, x, y, z);
+    memory_barrier();
+}
+
+// A colour clear of some channels only: a triangle over the target with that write mask, in a pass of its own.
+void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) {
+    if (index >= targets_.colors.size() || index >= 8 || !targets_.colors[index]) return;
+    end_pass();
+    Texture* t = use(targets_.colors[index]);
+    if (!t || !(t->gpu.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return;
+    GpuImage& img = t->gpu;
+    pass_area_ = {{0, 0}, {img.width, img.height}};
+    const VkRect2D rect = target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
+    if (!rect.extent.width || !rect.extent.height) return;
+    const Numeric numeric = img.format == t->format.vk ? t->format.numeric : Numeric::float_;
+    const std::array<uint32_t, 4> key{uint32_t(img.format), mask, uint32_t(img.samples), uint32_t(numeric)};
+    VkPipeline& pipeline = clear_pipelines_[key];
+    if (!pipeline)
+        pipeline = clear_pipeline_for(gpu_, clear_layout_, clear_vs_, clear_fs_[size_t(numeric)], img.format, mask,
+                                      img.samples, cache_);
+    if (!pipeline) return;
+    barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
+    auto ca = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    ca.imageView = img.view;
+    ca.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+    ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    auto ri = vk<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+    ri.renderArea = pass_area_;
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &ca;
+    const VkCommandBuffer cmd = cur_->cmd;
+    vkCmdBeginRendering(cmd, &ri);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    const VkViewport vp{0, 0, float(img.width), float(img.height), 0, 1};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &rect);
+    vkCmdPushConstants(cmd, clear_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, rgba);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+}
+
+}  // namespace nx::render::detail

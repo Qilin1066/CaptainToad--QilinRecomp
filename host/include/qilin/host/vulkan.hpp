@@ -52,6 +52,8 @@ struct Gpu {
     // Compressed texture formats the device samples (textureCompressionBC, textureCompressionASTC_LDR), enabled
     // where it has them.
     bool bc = false, astc_ldr = false;
+    // VK_EXT_depth_clip_control: pipelines can take clip space depth as -1..1 (OpenGL's), mapped to 0..1.
+    bool depth_clip_control = false;
     // Anisotropic texture filtering: the most the device allows, or 1 without it.
     float max_anisotropy = 1.0f;
     // Every device here that could draw (the settings menu offers them).
