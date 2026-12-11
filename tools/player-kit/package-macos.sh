@@ -12,7 +12,10 @@
 #                       Resources/kit/  qilin, lib/lib<game>_kit.a, include/,
 #                                       build-flags.txt, game.txt, files.txt,
 #                                       VERSION, python-arm64/, python-x86_64/
-#                                       and lift/ (the lifter: kit-python.sh)
+#                                       and lift/ (the lifter: kit-python.sh),
+#                                       bin/shader_xlate-arm64, -x86_64, gpu/,
+#                                       switch/ (the shader translator:
+#                                       kit-shaders.sh)
 #                       Resources/ios-kit/  the iOS kit, for "Play on iPad"
 #                                       (package-ios-kit.sh, README-ios.txt)
 # No compiler is bundled: Apple's SDK may not be redistributed, so the
@@ -37,6 +40,8 @@
 #   IOS_KIT           the iOS kit, built already (package-ios-kit.sh ... device);
 #                     if unset, it's built here, with MOLTENVK_IOS_LIB
 #   MOLTENVK_IOS_SHA256  MoltenVK-ios.tar's SHA-256 (the iOS kit's MoltenVK)
+#   SHADER_XLATE      tools/gpu/publish_translator.py's output folder (its
+#                     osx-arm64 and osx-x64: kit-shaders.sh)
 #   BUILD_DIR         where to build (default build-player-kit-macos)
 #   CMAKE_EXTRA       more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
@@ -67,6 +72,7 @@ mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component "$game" --prefix "$contents/Resources"
 "$here/kit-python.sh" "${PYTHON_ARCHIVE_ARM64:?set PYTHON_ARCHIVE_ARM64}" "$kit" python-arm64 "$build"
 "$here/kit-python.sh" "${PYTHON_ARCHIVE_X86_64:?set PYTHON_ARCHIVE_X86_64}" "$kit" python-x86_64 "$build" macosx_11_0_x86_64
+"$here/kit-shaders.sh" "${SHADER_XLATE:?set SHADER_XLATE}" "$kit" "$build" osx-arm64 osx-x64
 # The iOS kit: built for iPadOS and iOS (a CMake build of its own), as it is.
 ios_kit=${IOS_KIT:-}
 if [ -z "$ios_kit" ]; then
@@ -171,6 +177,8 @@ EOF
 # every file in it). Not notarised: that needs a paid Apple developer account.
 codesign --force --sign - "$contents/Frameworks/libMoltenVK.dylib"
 codesign --force --sign - "$kit/qilin"
+codesign --force --sign - "$kit/bin/shader_xlate-arm64"
+codesign --force --sign - "$kit/bin/shader_xlate-x86_64"
 # The kit's Pythons: their programs and native modules, inner ones first.
 find "$kit/python-arm64" "$kit/python-x86_64" -type f \( -name '*.so' -o -name '*.dylib' -o -perm -u+x \) -print |
 while IFS= read -r f; do

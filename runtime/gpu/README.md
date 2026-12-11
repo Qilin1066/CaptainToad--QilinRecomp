@@ -15,22 +15,48 @@ Headers are under `include/nx/gpu/`, namespace `nx::gpu`.
 ## Shaders: translated ahead of time, at install
 
 The game's programs are Maxwell (GM20B) machine code. `tools/gpu/build_shader_cache.py` turns all of them into
-SPIR-V once, when the player installs the game, with the Ryubing shader translator (MIT). The output is one file,
-`shaders.pack`, that the runtime opens at start.
+SPIR-V once, on the player's computer, with the Ryubing shader translator (MIT). The output is one file,
+`<game folder>/shaders.pack` (next to `layout.txt`), which the runtime opens at start.
 
 **Why at install, not at build time or at run time:**
 
 - *Not at build time.* The shaders are game data: they come from the player's own dump, so they cannot be in the
-  repository or in a release. The installer already reads the RomFS to set the game up, so it translates there.
-- *Not at run time.* The translator is C# and needs .NET 10. Ahead of time, the runtime has no .NET, no translator
-  and no hitch at a program's first draw. It costs nothing in coverage, because the game builds no shaders at run
-  time: every program is in a RomFS archive or in `main` (the census below finds them all).
-- *What a miss means.* A program the installer did not see comes back as `ShaderError::not_in_pack`, and its key
+  repository or in a release. The player kit already extracts the game, so it translates right after.
+- *Not at run time.* Translating ahead of time means the runtime carries no translator and no hitch at a
+  program's first draw. It costs nothing in coverage, because the game builds no shaders at run time: every
+  program is in a RomFS archive or in `main` (the census below finds them all).
+- *What a miss means.* A program the step did not see comes back as `ShaderError::not_in_pack`, and its key
   names it. That is a bug in the census and should be reported, not translated on the spot.
+
+### In the player kit: no .NET on the player's computer
+
+The translator is C#, but players never install .NET:
+
+- The kit carries it as one self-contained, trimmed executable per platform: `kit/bin/shader_xlate.exe` on
+  Windows, `kit/bin/shader_xlate` on Linux, and `kit/bin/shader_xlate-arm64` / `-x86_64` on macOS. Each is about
+  11 MiB.
+- `tools/gpu/publish_translator.py` builds them, from the pinned Ryubing source with the patches. The kit
+  workflows run it before packaging, with the .NET 10 SDK from `actions/setup-dotnet`.
+- `tools/player-kit/kit-shaders.sh` puts them in the kit, with the scripts below and the licences.
+- The trimmed executable writes a pack byte-identical to the SDK build's (checked over the whole game).
+
+The kit's step 3, `qilin shaders {work}/game --kit {kit}`, runs this on the kit's Python:
+
+```
+build_shader_cache.py --translator <kit translator> --romfs <romfs> --exefs <exefs>
+    --work <game>/shader-work --out <game>/shaders.pack --threads <half the cores, 1..4> --clean
+```
+
+- It takes about 2 minutes on this 4-core PC (2 threads), and the pack is 164 MiB.
+- It is skipped when `shaders.pack.stamp` shows the pack was already made from the same files with the same
+  translator. A rebuild therefore costs a fraction of a second.
+
+### From source (development)
 
 ```
 python tools/gpu/build_shader_cache.py --romfs <romfs> --exefs <exefs> --work <dir outside the repo>
-    [--threads 2] [--dotnet <dotnet>] [--ryubing <source dir>] [--spirv-val <spirv-val>]
+    [--threads 2] [--translator <exe> | --dotnet <dotnet> [--ryubing <source dir>]]
+    [--spirv-val <spirv-val>] [--all-romfs] [--clean]
 ```
 
 What it does, in order:
@@ -38,7 +64,10 @@ What it does, in order:
 1. Fetches Ryubing at the pinned commit and checks its SHA-256 (or uses `--ryubing`).
 2. Copies the three projects it needs and applies the patches in `tools/gpu/shader_xlate/patches/`.
 3. Builds `tools/gpu/shader_xlate` with `dotnet build`.
+   - Steps 1–3 are skipped when `--translator` names a published executable.
 4. Runs `tools/gpu/shader_archives.py extract` to collect every distinct code block with its control section.
+   - It reads only the RomFS shader folders: `ShaderData`, `SystemData`, `EffectData`, `LayoutData` and `common`.
+   - `--all-romfs` reads every file instead. That takes minutes longer and finds the same programs.
 5. Translates every block, with two threads by default. A program the translator throws on is retried once in its
    debug mode, which avoids a call-argument bug. A `--spirv-val` that fails drops the program.
 6. Writes `shaders.pack`, plus `results.tsv` and `summary.txt` (one line per program, and the counts).
@@ -64,7 +93,7 @@ Translation (Ryubing `c2c26dee`, the three patches, spirv-val from SPIRV-Tools v
 - **All 7223 programs translate and pass `spirv-val --target-env vulkan1.2`.** That covers all 24489 stages.
 - 7184 programs translate on the first attempt. The other 39 (20 of the 23 compute programs, 14 pixel, 5 vertex)
   need the debug-mode retry, because of `GenerateCall` argument bugs in the translator.
-- The whole run takes 119 s on 2 threads; extracting the programs from the RomFS takes a few minutes before that.
+- Translating takes 119 s on 2 threads. Finding the programs in the shader folders and ExeFS takes 19 s before that.
 - The pack is 164 MiB.
 - Draw-time questions the programs ask: graphics state (7200 programs), normalized coordinates (6181), draw
   parameters (2189), sampler type (9), unaligned storage (6). The answers are in the table below.

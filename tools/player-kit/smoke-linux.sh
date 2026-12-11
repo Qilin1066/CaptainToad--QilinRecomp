@@ -40,10 +40,11 @@ game=$(setting game)
 case $exe in *.exe) fail "game.txt's exe is $exe: no .exe on Linux" ;; esac
 grep -qx 'compiler=toolchain/zig/zig' "$kit/game.txt" && grep -qx 'compiler_args=c++' "$kit/game.txt" || fail "game.txt doesn't name zig as the compiler"
 for f in "Play $title" README.txt kit/qilin kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png kit/toolchain/zig/zig \
-         kit/python/bin/python3 kit/lift/recomp/__main__.py; do
+         kit/python/bin/python3 kit/lift/recomp/__main__.py \
+         kit/bin/shader_xlate kit/gpu/build_shader_cache.py kit/gpu/shader_archives.py kit/switch/nso_info.py; do
     [ -f "$top/$f" ] || fail "no $f"
 done
-for f in "Play $title" kit/qilin kit/toolchain/zig/zig; do [ -x "$top/$f" ] || fail "$f isn't executable"; done
+for f in "Play $title" kit/qilin kit/toolchain/zig/zig kit/bin/shader_xlate; do [ -x "$top/$f" ] || fail "$f isn't executable"; done
 [ -f "$kit/lib/lib${game}_kit.a" ] || fail "no kit/lib/lib${game}_kit.a"
 for h in $KIT_HEADERS; do [ -f "$kit/include/$h" ] || fail "kit/include lacks the runtime's $h"; done
 [ -n "$(ls "$kit/include")" ] || fail "kit/include is empty"
@@ -161,6 +162,16 @@ fi
 printf '\011\000' > standin.bin
 "$kit/python/bin/python3" -I -c "import sys; sys.path.insert(0, sys.argv[1]); import capstone, lz4.block, recomp.nso; print('python', sys.version.split()[0], 'capstone', capstone.__version__)" "$kit/lift" ||
     fail "the kit's Python can't load the lifter"
+# The shader translator starts on its own (self-contained: no .NET on the
+# player's computer) and the kit's Python loads the scripts that run it.
+set +e
+DOTNET_ROOT=/nonexistent "$kit/bin/shader_xlate" > xlate.log 2>&1
+code=$?
+set -e
+[ "$code" -eq 2 ] && grep -q '^usage: shader_xlate' xlate.log || { cat xlate.log; fail "the kit's shader translator didn't start (exit $code)"; }
+"$kit/python/bin/python3" -I "$kit/gpu/build_shader_cache.py" --help > /dev/null || fail "the kit's Python can't run the shader scripts"
+"$kit/python/bin/python3" -I -c "import sys; sys.path[:0] = sys.argv[1:]; import shader_archives, nso_info" "$kit/gpu" "$kit/switch" ||
+    fail "the kit's Python can't load the shader scripts"
 # The launcher's identify contract: JSON on standard output, and
 # game.conf's IDENTIFY_STANDIN_EXIT (not the game).
 set +e

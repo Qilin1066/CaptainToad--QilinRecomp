@@ -104,6 +104,18 @@ jobs:
           echo "PYTHON_ARCHIVE=$PWD/python.tar.gz" >> "$GITHUB_ENV"
           "$PWD/$name/zig" version
           ldd --version | head -1
+      # The shader translator, self-contained (the player needs no .NET): built
+      # from the pinned Ryubing source with this project's patches.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.405'
+      - name: The shader translator (tools/gpu/publish_translator.py)
+        env:
+          XLATE_ARCH: ${{ matrix.target.arch == 'arm64' && 'arm64' || 'x64' }}
+        run: |
+          python3 tools/gpu/publish_translator.py --out "$RUNNER_TEMP/shader_xlate" --rid "linux-$XLATE_ARCH"
+          cat "$RUNNER_TEMP/shader_xlate/SHA256SUMS"
+          echo "SHADER_XLATE=$RUNNER_TEMP/shader_xlate" >> "$GITHUB_ENV"
       - name: Package
         env:
           ARCH: ${{ matrix.target.arch }}

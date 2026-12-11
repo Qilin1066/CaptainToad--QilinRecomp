@@ -8,6 +8,8 @@
 #   <Package>/kit/  qilin.exe, lib/lib<game>_kit.a, lib/icon.o, include/,
 #                   build-flags.txt, game.txt, files.txt, VERSION,
 #                   python/ and lift/ (the lifter on its Python: kit-python.sh),
+#                   bin/shader_xlate.exe, gpu/, switch/ (the shader translator:
+#                   kit-shaders.sh),
 #                   toolchain/ (llvm-mingw, trimmed)
 # Nothing in it is made from the game: the player's PC extracts the game
 # from their own NSP files with their own keys, lifts its code and compiles
@@ -19,6 +21,8 @@
 #   LLVM_MINGW_WINDOWS  the x86_64 Windows-hosted release of the same version, unpacked
 #   PYTHON_ARCHIVE      python-build-standalone's x86_64-pc-windows-msvc
 #                       install_only_stripped archive (pinned by the workflow)
+#   SHADER_XLATE        tools/gpu/publish_translator.py's output folder (its
+#                       win-x64: the shader translator, kit-shaders.sh)
 #   BUILD_DIR           where to build (default build-player-kit)
 #   CMAKE_EXTRA         more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
@@ -41,6 +45,7 @@ cmake --build "$build" --target qilin qilin_launcher "${game}_kit" "${game}_kit_
 cmake --install "$build" --component "$game" --prefix "$pkg"
 # (Windows' Python can't run here: its wheels are fetched for win_amd64.)
 "$here/kit-python.sh" "${PYTHON_ARCHIVE:?set PYTHON_ARCHIVE}" "$pkg/kit" python "$build" win_amd64
+"$here/kit-shaders.sh" "${SHADER_XLATE:?set SHADER_XLATE}" "$pkg/kit" "$build" win-x64
 
 "$here/trim-toolchain.sh" "$LLVM_MINGW_WINDOWS" "$pkg/kit/toolchain"
 cp "$build/qilin_launcher.exe" "$pkg/Play $TITLE.exe"

@@ -168,6 +168,16 @@ jobs:
         with:
           name: ${{ env.PACKAGE }}-ios-kit
           path: ${{ runner.temp }}/ios-kit
+      # The shader translator, self-contained (the player needs no .NET): built
+      # from the pinned Ryubing source with this project's patches.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.405'
+      - name: The shader translator (tools/gpu/publish_translator.py)
+        run: |
+          python3 tools/gpu/publish_translator.py --out "$RUNNER_TEMP/shader_xlate" --rid osx-arm64 --rid osx-x64
+          cat "$RUNNER_TEMP/shader_xlate/SHA256SUMS"
+          echo "SHADER_XLATE=$RUNNER_TEMP/shader_xlate" >> "$GITHUB_ENV"
       - name: Package
         run: |
           export IOS_KIT="$RUNNER_TEMP/ios-kit"

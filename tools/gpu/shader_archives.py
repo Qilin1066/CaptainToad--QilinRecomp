@@ -38,7 +38,14 @@ import re
 import struct
 import sys
 
-REPO = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.realpath(os.path.join(HERE, "..", ".."))
+
+
+def inside_repository(path):
+    """True if `path` is in this source tree (game data must never be written there). A player kit holds these
+    tools as <kit>/gpu, under no repository: nothing to guard there."""
+    return os.path.exists(os.path.join(REPO, ".git")) and os.path.commonpath((os.path.realpath(path), REPO)) == REPO
 
 STAGES = ("vertex", "hull", "domain", "geometry", "pixel", "compute")  # nn::gfx ShaderStage order
 SPH_TYPE = {1: "vertex", 2: "hull", 3: "domain", 4: "geometry", 5: "pixel"}  # SPH word 0 bits 10..13
@@ -372,7 +379,7 @@ def walk(c):
 
 def exefs_image(path):
     """An NSO's flat image (text, rodata, data at their offsets), through tools/switch/nso_info.py."""
-    sys.path.insert(0, os.path.join(REPO, "tools", "switch"))
+    sys.path.insert(0, os.path.join(HERE, "..", "switch"))  # tools/switch here; <kit>/switch in a player kit
     import nso_info  # noqa: E402
     return bytes(nso_info.load_nso(path).image)
 
@@ -394,8 +401,18 @@ def scan_file(data, name):
     return root
 
 
-def game_files(romfs, exefs):
-    for dirpath, _, files in os.walk(romfs):
+# The RomFS folders that hold programs (the census over every file finds none elsewhere: ObjectData and StageData
+# are models, textures and levels). census/extract --all scans everything, to check that this still holds.
+SHADER_DIRS = ("ShaderData", "SystemData", "EffectData", "LayoutData", "common")
+
+
+def game_files(romfs, exefs, everything=False):
+    # (In the order a walk of the whole RomFS meets them: the same first sighting of each program either way.)
+    roots = [romfs] if everything else [os.path.join(romfs, d) for d in os.listdir(romfs) if d in SHADER_DIRS]
+    if not roots:
+        sys.exit(f"{romfs}: none of the shader folders ({', '.join(SHADER_DIRS)}); is this the game's RomFS?")
+    walk_all = ((dirpath, files) for root in roots for dirpath, _, files in os.walk(root))
+    for dirpath, files in walk_all:
         for f in sorted(files):
             p = os.path.join(dirpath, f)
             yield os.path.relpath(p, romfs).replace(os.sep, "/"), (lambda p=p: read_file(p))
@@ -406,12 +423,12 @@ def game_files(romfs, exefs):
                 yield f"exefs/{f}", (lambda p=p: exefs_image(p))
 
 
-def collect(romfs, exefs):
+def collect(romfs, exefs, everything=False):
     """{key: (stage, code bytes, ctrl bytes, first id, uses)} and per-group statistics."""
     blocks = {}
     groups = collections.OrderedDict()
     issues = []
-    for name, load in game_files(romfs, exefs):
+    for name, load in game_files(romfs, exefs, everything):
         data = load()
         if struct.pack("<I", CONTROL_MAGIC) not in data and b"Yaz0" != data[:4]:
             continue
@@ -469,14 +486,15 @@ def main():
     ap.add_argument("romfs")
     ap.add_argument("out", nargs="?")
     ap.add_argument("--exefs")
+    ap.add_argument("--all", action="store_true", help="every RomFS file, not just the shader folders")
     a = ap.parse_args()
-    blocks, groups, issues = collect(a.romfs, a.exefs)
+    blocks, groups, issues = collect(a.romfs, a.exefs, a.all)
     report(blocks, groups, issues)
     if a.command == "extract":
         if not a.out:
             sys.exit("extract needs a job directory")
         out = os.path.realpath(a.out)
-        if os.path.commonpath((out, REPO)) == REPO:
+        if inside_repository(out):
             sys.exit(f"refusing to write game data inside the repository: {out}")
         os.makedirs(out, exist_ok=True)
         with open(os.path.join(out, "jobs.tsv"), "w", newline="\n") as m:

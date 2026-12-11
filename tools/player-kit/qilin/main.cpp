@@ -8,6 +8,10 @@
 //       extracted folder only <game folder>/layout.txt naming it
 //   qilin lift <game folder> <gen folder> --kit <kit folder>
 //       the lifter (the kit's Python, kit/lift/recomp) on main and sdk
+//   qilin shaders <game folder> --kit <kit folder>
+//       the game's shader programs as SPIR-V, <game folder>/shaders.pack: the kit's
+//       Python runs kit/gpu/build_shader_cache.py with the kit's own translator
+//       (kit/bin/shader_xlate), so no .NET is needed; skipped when up to date
 //   qilin list <nsp> [--keys ...]
 //       an NSP's contents (for the player's own questions)
 //   qilin --version
@@ -17,8 +21,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <algorithm>
 #include <optional>
 #include <string>
+#include <thread>
 #include <system_error>
 #include <vector>
 
@@ -50,6 +56,7 @@ int usage() {
         "  qilin identify <folder> --json [--build <name>] [--keys <prod.keys or its folder>]\n"
         "  qilin extract <folder> --out <game folder> [--keys ...]\n"
         "  qilin lift <game folder> <gen folder> --kit <kit folder>\n"
+        "  qilin shaders <game folder> --kit <kit folder>\n"
         "  qilin list <file.nsp> [--keys ...]\n"
         "  qilin --version\n");
     return 2;
@@ -170,6 +177,56 @@ int cmd_lift(const Args& a) {
     return 0;
 }
 
+// The kit's shader translator for this processor (tools/gpu/publish_translator.py's, one per platform).
+std::optional<fs::path> find_translator(const fs::path& kit) {
+#if defined(_WIN32)
+    const fs::path p = kit / "bin" / "shader_xlate.exe";
+#elif defined(__APPLE__) && defined(__aarch64__)
+    const fs::path p = kit / "bin" / "shader_xlate-arm64";
+#elif defined(__APPLE__)
+    const fs::path p = kit / "bin" / "shader_xlate-x86_64";
+#else
+    const fs::path p = kit / "bin" / "shader_xlate";
+#endif
+    std::error_code ec;
+    if (fs::is_regular_file(p, ec)) return p;
+    return std::nullopt;
+}
+
+int cmd_shaders(const Args& a) {
+    if (a.positional.size() != 1 || !a.kit) return usage();
+    const fs::path game = qilin::native_path(a.positional[0]);
+    const fs::path kit = qilin::native_path(*a.kit);
+    std::string error;
+    const auto layout = toad::read_layout(game, error);
+    if (!layout) {
+        err(error + "\n");
+        return 2;
+    }
+    const auto python = find_python(kit);
+    const auto translator = find_translator(kit);
+    if (!python || !translator) {
+        err(std::string("The kit's ") + (python ? "shader translator (kit/bin)" : "Python (kit/python)") +
+            " isn't there: the download is incomplete. Download it again.\n");
+        return 2;
+    }
+    // Half the processors (the translator's peak is a few hundred MB a thread), 1 to 4.
+    const unsigned threads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
+    out("Translating the game's shaders\n");
+    const int code = toad::run_program(*python,
+                                       {"-I", qilin::utf8_path(kit / "gpu" / "build_shader_cache.py"), "--translator",
+                                        qilin::utf8_path(*translator), "--romfs", qilin::utf8_path(layout->romfs), "--exefs",
+                                        qilin::utf8_path(layout->exefs), "--work", qilin::utf8_path(game / "shader-work"),
+                                        "--out", qilin::utf8_path(game / "shaders.pack"), "--threads", std::to_string(threads),
+                                        "--clean"},
+                                       error);
+    if (code != 0) {
+        err(code < 0 ? error + "\n" : "The shader translator stopped (exit " + std::to_string(code) + ").\n");
+        return 2;
+    }
+    return 0;
+}
+
 int cmd_list(const Args& a) {
     if (a.positional.size() != 1) return usage();
     const fs::path file = qilin::native_path(a.positional[0]);
@@ -218,6 +275,7 @@ int main(int argc, char** argv) {
         if (command == "identify") return cmd_identify(a);
         if (command == "extract") return cmd_extract(a);
         if (command == "lift") return cmd_lift(a);
+        if (command == "shaders") return cmd_shaders(a);
         if (command == "list") return cmd_list(a);
         return usage();
     } catch (const toad::nsp::Error& e) {
