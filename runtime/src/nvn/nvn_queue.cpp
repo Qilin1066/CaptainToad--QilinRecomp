@@ -13,6 +13,7 @@
 #include <variant>
 #include <atomic>
 #include <unordered_map>
+#include <utility>
 
 #include <nx/pacing/pacing.hpp>
 #include <nx/render/render.hpp>

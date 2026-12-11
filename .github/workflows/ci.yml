@@ -49,9 +49,10 @@ jobs:
         with:
           python-version: '3.12'
       # The extraction tool's test decrypts what it builds (pycryptodome) and decompresses LZ4 (lz4); the lifter's
-      # disassembles (capstone).
+      # disassembles (capstone) and compiles its differential test with zig (ziglang: the same zig on every runner,
+      # the version the Linux downloads bundle, instead of whatever clang++ or g++ the image has).
       - name: Python test dependencies
-        run: python -m pip install pycryptodome lz4 capstone
+        run: python -m pip install pycryptodome lz4 capstone ziglang==0.17.1
       # Game files, keys and generated game code never reach the repository.
       - name: Check for game content and keys
         run: python tools/check_content.py
@@ -105,7 +106,7 @@ jobs:
           python-version: '3.12'
       - name: Install
         run: |
-          python -m pip install pycryptodome lz4 capstone
+          python -m pip install pycryptodome lz4 capstone ziglang==0.17.1
           sudo apt-get update -qq
           sudo apt-get install -y -qq g++-14 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \

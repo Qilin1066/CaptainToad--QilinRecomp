@@ -1,6 +1,10 @@
 # Engine hooks (docs/engine-map.md, docs/runtime-interfaces.md section 5b). toad_game: the per-version site tables,
 # the pure arithmetic (pacing, cameras, display) and the overrides, which use the runtime core's loader functions
-# (nx/runtime.h: module_at, find_symbol, log) and so link into the program.
+# (nx/runtime.h: module_at, find_symbol, log) and so link into the program. Its overrides use the core's nx/cpu.h
+# (GNU extensions): built with the core (TOAD_CORE), not with MSVC's compiler.
+if(NOT TOAD_CORE)
+    return()
+endif()
 add_library(toad_game STATIC src/hooks.cpp src/sites_v130.cpp src/overrides.cpp)
 target_include_directories(toad_game PUBLIC include ${PROJECT_SOURCE_DIR}/runtime/include)
 target_link_libraries(toad_game PUBLIC toad_pacing PRIVATE qilin_warnings)

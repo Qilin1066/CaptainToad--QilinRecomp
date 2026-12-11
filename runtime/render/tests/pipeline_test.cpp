@@ -206,7 +206,7 @@ struct Offscreen {
     VkFence fence = VK_NULL_HANDLE;
     VkDescriptorPool dpool = VK_NULL_HANDLE;
 
-    explicit Offscreen(qilin::host::Gpu& g) : gpu(g) {
+    explicit Offscreen(qilin::host::Gpu& device) : gpu(device) {
         auto ici = toad_test::make<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
         ici.imageType = VK_IMAGE_TYPE_2D;
         ici.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -444,6 +444,9 @@ std::shared_ptr<const CommandList> list(std::vector<Command> commands) {
     return l;
 }
 
+#ifdef _MSC_VER
+#pragma warning(disable : 4324)  // Scene is padded for tint's alignment: that's what alignas asks for
+#endif
 struct Scene {
     std::vector<uint32_t> vert, frag;  // the test's shaders, each run's own (a nonce)
     nx::gpu::ShaderInfo vs, fs;

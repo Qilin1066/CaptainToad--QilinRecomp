@@ -1,6 +1,6 @@
 # Captain Toad: Treasure Tracker — QilinRecomp
 
-A native PC port of *Captain Toad: Treasure Tracker* for Nintendo Switch, by static recompilation: the game's AArch64 code is lifted to C ahead of time and built for the host, the Switch's operating system services are provided by the runtime, and its NVN graphics run on Vulkan 1.3. It is one of the Qilin family of recomps and shares their front end: the window, Vulkan presentation, controllers, sound output, data folders, the player kit and the release tooling.
+A native PC port of *Captain Toad: Treasure Tracker* for Nintendo Switch, by static recompilation: the game's AArch64 code is lifted to C++ ahead of time and built for the host, the Switch's operating system services are provided by the runtime, and its NVN graphics run on Vulkan 1.3. It is one of the Qilin family of recomps and shares their front end: the window, Vulkan presentation, controllers, sound output, data folders, the player kit and the release tooling.
 
 **Status: early.** The game's code lifts completely; the runtime that boots it is being built. The game does not run yet. See [`docs/switch-analysis.md`](docs/switch-analysis.md) for what the game is made of and [`CHANGELOG.md`](CHANGELOG.md) for what each version adds.
 
@@ -29,9 +29,9 @@ The update's RomFS is a patch over the base game's, so its extraction reads both
 | GCC | 14 |
 | Clang | 19 |
 | Xcode (AppleClang) | 16 |
-| MSVC | Visual Studio 2022 17.10 |
+| MSVC | Visual Studio 2022 17.10 (the front end and its tests only) |
 
-CMake fetches SDL3, the Vulkan headers, volk and Dear ImGui at pinned versions.
+CMake fetches SDL3, the Vulkan headers, volk and Dear ImGui at pinned versions. The runtime core and what the lifted code calls (`runtime/include/nx/cpu.h`) use GNU extensions: they need GCC or Clang (on Windows, MinGW's Clang, as the downloads use). MSVC's own compiler builds the rest.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
