@@ -1,12 +1,16 @@
 // The engine hooks without the game: the 1.3.0 table's shape, the fixed step, camera interpolation, the display
 // arithmetic, and the overrides installed into a made-up main module whose "game functions" are this test's.
+#include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <random>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -17,6 +21,7 @@
 #include "nx/game/hooks.h"
 #include "nx/game/overrides.h"
 #include "nx/game/pacing.h"
+#include "nx/game/samplers.h"
 #include "nx/game/view.h"
 
 using namespace nx::game;
@@ -54,6 +59,9 @@ uint64_t find_symbol(const char* name) {
     return 0;
 }
 const LoadedModule* module_at(uint64_t addr) { return addr == kModuleBase ? &g_main : nullptr; }
+// Only the registerSampler_ override calls game code by address, and nothing here runs it (it needs the game's
+// memory; TOAD_SAMPLER_HOOK=verify checks it against the game's own).
+void call(CPU&, uint64_t target) { std::fprintf(stderr, "FAIL: nx::call(%#llx)\n", static_cast<unsigned long long>(target)); std::abort(); }
 }  // namespace nx
 
 // ---- a game in miniature ----------------------------------------------------------------------------------------
@@ -184,7 +192,7 @@ static void test_table() {
         check(s.size > 0, "sites have a size");
         if (s.use == Use::Override) ++overrides;
     }
-    check(overrides == 8, "eight overrides");
+    check(overrides == 9, "nine overrides");
     for (const char* id : {"procFrame", "gameSystemMovement", "controllerMgrCalc", "initAgl", "perspectiveSet"})
         check(find_site(*v, id) && find_site(*v, id)->use == Use::Override, "the pacing, resolution and aspect sites");
     const Resolved r = resolve(*find_site(*v, "procFrame"), 0x4000000000ull,
@@ -215,7 +223,7 @@ static void test_dispatched_list() {
         check(found, "dispatched: an override of the table");
         ++rows;
     }
-    check(rows == 5, "dispatched: the five directly called overrides");
+    check(rows == 6, "dispatched: the six directly called overrides");
 #endif
 }
 
@@ -311,7 +319,7 @@ static void test_overrides() {
     set_up_module();
     const nx::Fn before = entry("procFrame");
     const InstallReport r = install_hooks(&fake_clock);
-    check(r.version == g_v130 && r.installed == 8 && r.missing == 0 && r.moved == 0, "all eight overrides installed");
+    check(r.version == g_v130 && r.installed == 9 && r.missing == 0 && r.moved == 0, "all nine overrides installed");
     check(entry("procFrame") != before, "procFrame_ taken over");
     auto c = std::make_unique<nx::CPU>();
 
@@ -416,8 +424,73 @@ static void test_overrides() {
     check(near(stick_seen, 0.25f), "and is used up");
 }
 
+// The sampler list's order: what a shaker sort that swaps neighbours with the greater key first leaves (the game's
+// registerSampler_), on made-up lists and, with TOAD_SAMPLER_CASES (written by TOAD_SAMPLER_HOOK=verify), on the
+// lists the game sorted and the order it left them in.
+static void shaker_sort(std::vector<uint64_t>& v, const std::vector<uint16_t>& key) {
+    size_t lo = 0, hi = v.size();
+    bool swapped = true;
+    while (swapped && lo + 1 < hi) {
+        swapped = false;
+        for (size_t i = lo; i + 1 < hi; ++i)
+            if (key[v[i]] > key[v[i + 1]]) std::swap(v[i], v[i + 1]), swapped = true;
+        --hi;
+        for (size_t i = hi; i > lo + 1; --i)
+            if (key[v[i - 2]] > key[v[i - 1]]) std::swap(v[i - 2], v[i - 1]), swapped = true;
+        ++lo;
+    }
+}
+
+static void test_sampler_order() {
+    using nx::game::samplers::sort_stable_by_key;
+    std::mt19937 rng(1066);
+    int bad = 0;
+    for (int t = 0; t < 3000; ++t) {
+        const size_t n = rng() % 300;
+        const uint16_t range = uint16_t(t % 3 == 0 ? 4 : t % 3 == 1 ? 64 : 65535);
+        std::vector<uint16_t> key(n);
+        for (uint16_t& k : key) k = uint16_t(rng() % range);
+        std::vector<uint64_t> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = i;
+        if (t % 2 && n > 1) {  // as the game has it: in order, then one appended or one key changed
+            std::stable_sort(v.begin(), v.end(), [&](uint64_t a, uint64_t b) { return key[a] < key[b]; });
+            key[v[rng() % n]] = uint16_t(rng() % range);
+        }
+        std::vector<uint64_t> ref = v;
+        shaker_sort(ref, key);
+        sort_stable_by_key(v.data(), n, [&](uint64_t p) { return key[p]; });
+        if (v != ref) ++bad;
+    }
+    check(bad == 0, "sampler list: the same order as the shaker sort");
+
+    const char* path = std::getenv("TOAD_SAMPLER_CASES");
+    if (!path || !*path) return;
+    std::ifstream f(path);
+    check(bool(f), "TOAD_SAMPLER_CASES readable");
+    std::string line;
+    int cases = 0, differ = 0;
+    while (std::getline(f, line)) {
+        std::istringstream in(line);
+        size_t n = 0;
+        in >> n;
+        std::vector<uint16_t> key(n);
+        for (uint16_t& k : key) in >> k;
+        std::string colon;
+        in >> colon;
+        std::vector<uint64_t> game(n), v(n);
+        for (uint64_t& g : game) in >> g;
+        for (size_t i = 0; i < n; ++i) v[i] = i;
+        sort_stable_by_key(v.data(), n, [&](uint64_t p) { return key[p]; });
+        ++cases;
+        if (!in || colon != ":" || v != game) ++differ;
+    }
+    std::printf("game_test: %d recorded sampler lists, %d in another order\n", cases, differ);
+    check(cases > 0 && differ == 0, "sampler list: the game's order on every recorded list");
+}
+
 int main() {
     test_table();
+    test_sampler_order();
     test_dispatched_list();
     test_fixed_step();
     test_camera_math();

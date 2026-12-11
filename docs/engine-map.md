@@ -89,14 +89,16 @@ Where it differs from the family's later games, as found:
 | Depth of field | `al::DepthOfFieldDrawer::draw` composes through `agl::pfx::DepthOfField::draw`/`drawCompose_`; turning it off is best done where the composite pass is recognised in the NVN layer (skipping the drawer may leave its target unwritten). | reference `dofDrawerDraw`, `pfxDofDraw`, `pfxDofDrawCompose` |
 | HUD / layout system | `al::LayoutSystem::initEui` sets up `eui` and the fonts (section 3); `al::LayoutKit::draw` draws the HUD. | reference `layoutSystemInitEui`, `layoutKitDraw` |
 | Mouse camera | The camera turns with `kp::getRightStick`; mouse motion is added to it as a stick deflection, taken once per logic step. A direct angle drive would go through `CameraPoserKinopioBrigade::calcBaseAngle` / `updateTouchRotate` (sites listed). | override `getRightStick`; `mouse_to_stick` |
+| Sampler registration | `agl::driver::NVNMgr::registerSampler_` copies a sampler into a free slot of agl's table, registers it with the sampler pool and then sorts the table's whole list of entries by key (a hash of the sampler) with a shaker sort, under the device lock: in lifted code a tenth of the game thread in the first level. The runtime does the same steps natively, the sort by insertion into the same stable order by key (the game's sort swaps only neighbours out of order, so its result is that order). `TOAD_SAMPLER_HOOK=off` runs the game's own; `=verify` runs the game's own and checks every call against the override (`TOAD_SAMPLER_CASES` writes the sorted lists for `toad_game_test`); `TOAD_SAMPLER_STATS=1` logs calls, list lengths and time. | override `registerSampler`; `nx/game/samplers.h` |
 
 ### Calls the generated code makes directly
 
 The lifter turns a `bl` to a known function into a direct C++ call, which does not pass through the dispatch table
-where an override sits. Of the eight overrides, three are only ever reached through vtables (`procFrame_`,
-`GameSystem::movement`, `ControllerMgr::calc`) and work by replacing their table entry. The other five are called
+where an override sits. Of the nine overrides, three are only ever reached through vtables (`procFrame_`,
+`GameSystem::movement`, `ControllerMgr::calc`) and work by replacing their table entry. The other six are called
 directly: `kp::getRightStick` (5 call sites), `al::CameraDirector::update` (7), `al::LiveActorKit::preDrawGraphics`
-(4), `sead::PerspectiveProjection::set` (2), `al::GameFrameworkNx::initAgl` (1). For those the lifter has to emit
+(4), `sead::PerspectiveProjection::set` (2), `agl::driver::NVNMgr::registerSampler_` (2, both in `registerSampler`),
+`al::GameFrameworkNx::initAgl` (1). For those the lifter has to emit
 calls to these addresses through `nx::call` (the table), listed in `runtime/game/data/v130_dispatched.txt`.
 
 ## 3. Fonts
@@ -181,6 +183,7 @@ symbol table of the player's own `main`.
 | `brigadeCalcBaseAngle` | CameraInput | reference | `main+0x1ec10` | 1840 | `CameraPoserKinopioBrigade::calcBaseAngle()` |
 | `brigadeUpdateTouchRotate` | CameraInput | reference | `main+0x21fa0` | 696 | `CameraPoserKinopioBrigade::updateTouchRotate()` |
 | `layoutSystemInitEui` | Fonts | reference | `main+0x418750` | 3228 | `al::LayoutSystem::initEui()` |
+| `registerSampler` | Performance | override | `main+0x5accf0` | 792 | `agl::driver::NVNMgr::registerSampler_(int, NVNsampler const*, unsigned int)` |
 
 ## 5. For the runtime
 

@@ -9,13 +9,19 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include <nx/cpu.h>
 #include <nx/module.h>
 #include <nx/runtime.h>
 
+#include "nx/game/samplers.h"
 #include "nx/game/view.h"
 #include "nx/pacing/pacing.hpp"
 
@@ -45,9 +51,11 @@ enum Hook : int {
     kInitAgl,
     kPerspectiveSet,
     kGetRightStick,
+    kRegisterSampler,
     kHookCount,
 };
 std::array<Fn, kHookCount> g_orig{};
+void samplers_frame();  // (the samplers section)
 
 Settings g_frame_settings;  // the settings of the frame being made (procFrame_ takes them)
 pacing::Stepper g_step;
@@ -192,6 +200,7 @@ void hook_proc_frame(CPU& c) {
         g_plan = {};
     }
     if (was_interpolating && !interpolating()) cameras_reset();
+    samplers_frame();
     g_last_ticks.store(g_plan.ticks, std::memory_order_relaxed);
     g_last_alpha.store(g_plan.alpha, std::memory_order_relaxed);
     g_orig[kProcFrame](c);
@@ -299,6 +308,214 @@ void hook_get_right_stick(CPU& c) {
     c.v[1].f32[0] = y;
 }
 
+// ---- samplers ----------------------------------------------------------------------------------------------------
+// agl::driver::NVNMgr::registerSampler_(int slot, const NVNsampler*, unsigned key): the sampler's pool id, or -1 when
+// the slot has users. It copies the sampler into the slot's entry, registers it with the sampler pool through NVN's
+// procedure under the device's lock, appends the entry to the list (nx/game/samplers.h) and sorts the whole list
+// with a shaker sort, in lifted code: a tenth of the game thread in the first level. The override takes the same
+// steps natively and sorts by insertion into the same stable order. TOAD_SAMPLER_HOOK=off runs the game's own,
+// =verify runs the game's own and checks each call against what the override would have done (and with
+// TOAD_SAMPLER_CASES=<file> writes the lists sorted, for game_test); TOAD_SAMPLER_STATS=1 logs calls, list lengths
+// and time per frame.
+
+constexpr uint64_t kDeviceRef = 0x1068718;         // -> the pointer to the device (agl::driver::NVNDevice)
+constexpr uint64_t kDeviceSamplerPool = 0x78;      // its NVNsamplerPool
+constexpr uint64_t kDeviceLock = 0x198;            // its lock
+constexpr uint64_t kRegisterSamplerProc = 0x106c798;  // -> nvnSamplerPoolRegisterSampler
+constexpr uint64_t kLock = 0x568c20, kUnlock = 0x568c40;  // sead::CriticalSection::lock / unlock
+constexpr uint64_t kReturnLock = 0x5acd84, kReturnRegister = 0x5acda4, kReturnUnlock = 0x5acff0;
+
+enum class SamplerMode { Native, Game, Verify };
+SamplerMode sampler_mode() {
+    static const SamplerMode m = [] {
+        const char* e = std::getenv("TOAD_SAMPLER_HOOK");
+        const std::string_view v = e ? e : "";
+        if (v == "off" || v == "0") return SamplerMode::Game;
+        if (v == "verify") return SamplerMode::Verify;
+        return SamplerMode::Native;
+    }();
+    return m;
+}
+bool sampler_stats() {
+    static const bool on = [] {
+        const char* e = std::getenv("TOAD_SAMPLER_STATS");
+        return (e && *e && *e != '0') || sampler_mode() == SamplerMode::Verify;
+    }();
+    return on;
+}
+
+// Per-frame counts (the game registers from its loading threads too: atomics), summed over 1024 frames.
+struct SamplerStats {
+    std::atomic<uint64_t> calls{0}, busy{0}, list{0}, list_max{0}, moved{0}, ns{0};
+    std::atomic<uint64_t> checked{0}, mismatches{0};
+    uint64_t frames = 0, calls_max = 0, last_calls = 0;
+};
+SamplerStats g_sampler_stats;
+
+void samplers_frame() {
+    if (!sampler_stats()) return;
+    SamplerStats& s = g_sampler_stats;
+    const uint64_t calls = s.calls.load(std::memory_order_relaxed);
+    s.calls_max = std::max(s.calls_max, calls - s.last_calls);
+    s.last_calls = calls;
+    if (++s.frames % 1024) return;
+    const double f = double(s.frames), n = double(std::max<uint64_t>(calls, 1));
+    log("samplers: %llu frames: %.1f registrations a frame (max %llu), %.1f%% of slots taken, list %.0f long (max "
+        "%llu), %.2f places moved a sort, %.1f us a frame (%.2f us a call)%s",
+        static_cast<unsigned long long>(s.frames), double(calls) / f, static_cast<unsigned long long>(s.calls_max),
+        100.0 * double(s.busy.load()) / n, double(s.list.load()) / n,
+        static_cast<unsigned long long>(s.list_max.load()), double(s.moved.load()) / n,
+        double(s.ns.load()) / f / 1000.0, double(s.ns.load()) / n / 1000.0,
+        sampler_mode() == SamplerMode::Native ? " (override)" : sampler_mode() == SamplerMode::Game ? " (the game's)" : "");
+    if (sampler_mode() == SamplerMode::Verify)
+        log("samplers: %llu registrations checked against the game's own, %llu different",
+            static_cast<unsigned long long>(s.checked.load()), static_cast<unsigned long long>(s.mismatches.load()));
+}
+
+void note_max(std::atomic<uint64_t>& m, uint64_t v) {
+    uint64_t cur = m.load(std::memory_order_relaxed);
+    while (v > cur && !m.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
+}
+
+uint16_t entry_key(uint64_t e) { return ld<uint16_t>(e + samplers::kKey); }
+
+// The entry registerSampler_ writes for `slot` (the first when the slot is past the end, as the game's does).
+uint64_t sampler_entry(uint64_t mgr, uint32_t slot) {
+    const uint64_t entries = ld<uint64_t>(mgr + samplers::kEntries);
+    return ld<uint32_t>(mgr + samplers::kSlots) > slot
+               ? entries + uint64_t(int64_t(int32_t(slot)) * int64_t(samplers::kEntrySize))
+               : entries;
+}
+
+void guest_call(CPU& c, uint64_t target, uint64_t x0, uint64_t ret) {
+    c.x[0] = x0;
+    c.x[30] = kModuleBase + ret;
+    nx::call(c, target);
+}
+
+// registerSampler_, natively. `moved`: places the sort moved entries.
+uint32_t register_sampler(CPU& c, size_t& moved) {
+    using namespace samplers;
+    const uint64_t mgr = c.x[0], sampler = c.x[2];
+    const uint32_t slot = uint32_t(c.x[1]);
+    const uint16_t key = uint16_t(c.x[3]);
+    const uint64_t e = sampler_entry(mgr, slot);
+    if (ld<uint16_t>(e + kUsers) != 0) return UINT32_MAX;
+    std::memcpy(reinterpret_cast<void*>(e), reinterpret_cast<const void*>(sampler), kSamplerSize);
+    st<uint16_t>(e + kKey, key);
+    const uint32_t id = uint32_t(ld<uint16_t>(mgr + kFirstId)) + slot;
+    const uint64_t device = kModuleBase + kDeviceRef;
+    const uint64_t lock = ld<uint64_t>(ld<uint64_t>(device)) + kDeviceLock;
+    guest_call(c, kModuleBase + kLock, lock, kReturnLock);
+    c.x[1] = id;
+    c.x[2] = e;
+    guest_call(c, ld<uint64_t>(ld<uint64_t>(kModuleBase + kRegisterSamplerProc)),
+               ld<uint64_t>(ld<uint64_t>(device)) + kDeviceSamplerPool, kReturnRegister);
+    st<uint16_t>(mgr + kInUse, uint16_t(ld<uint16_t>(mgr + kInUse) + 1));
+    st<uint16_t>(e + kUsers, uint16_t(ld<uint16_t>(e + kUsers) + 1));
+    uint8_t flags = ld<uint8_t>(e + kFlags);
+    if (!(flags & 1)) {
+        const int32_t n = ld<int32_t>(mgr + kListLen);
+        if (n < ld<int32_t>(mgr + kListCap)) {
+            st<uint64_t>(ld<uint64_t>(mgr + kList) + uint64_t(int64_t(n)) * 8, e);
+            st<int32_t>(mgr + kListLen, n + 1);
+            flags = ld<uint8_t>(e + kFlags);
+        }
+        st<uint8_t>(e + kFlags, uint8_t(flags | 1));  // (marked even when the list is full, as the game does)
+    }
+    const int32_t n = ld<int32_t>(mgr + kListLen);
+    if (n >= 2) moved = sort_stable_by_key(reinterpret_cast<uint64_t*>(ld<uint64_t>(mgr + kList)), size_t(n), entry_key);
+    guest_call(c, kModuleBase + kUnlock, lock, kReturnUnlock);
+    return id;
+}
+
+std::mutex g_cases_lock;
+FILE* g_cases = nullptr;
+uint64_t g_cases_bytes = 0;
+
+// The game's own registerSampler_, checked against what register_sampler would leave: the id, the list's length and
+// its order. (The list is the caller's to change: registerSampler holds the NVNMgr's lock around the call.)
+void verify_register_sampler(CPU& c) {
+    using namespace samplers;
+    const uint64_t mgr = c.x[0];
+    const uint32_t slot = uint32_t(c.x[1]);
+    const uint16_t key = uint16_t(c.x[3]);
+    const uint64_t e = sampler_entry(mgr, slot);
+    const bool taken = ld<uint16_t>(e + kUsers) != 0;
+    const int32_t n0 = ld<int32_t>(mgr + kListLen);
+    const uint64_t* list = reinterpret_cast<const uint64_t*>(ld<uint64_t>(mgr + kList));
+    std::vector<uint64_t> want(list, list + std::max(n0, 0));
+    uint32_t want_id = UINT32_MAX;
+    if (!taken) {
+        want_id = uint32_t(ld<uint16_t>(mgr + kFirstId)) + slot;
+        if (!(ld<uint8_t>(e + kFlags) & 1) && n0 < ld<int32_t>(mgr + kListCap)) want.push_back(e);
+    }
+    const std::vector<uint64_t> before = want;  // what the sort is given
+    auto key_of = [&](uint64_t p) { return p == e && !taken ? key : entry_key(p); };
+    if (!taken) sort_stable_by_key(want.data(), want.size(), key_of);
+
+    g_orig[kRegisterSampler](c);
+
+    const int32_t n1 = ld<int32_t>(mgr + kListLen);
+    list = reinterpret_cast<const uint64_t*>(ld<uint64_t>(mgr + kList));
+    const bool same = uint32_t(c.x[0]) == want_id && n1 == int32_t(want.size()) &&
+                      std::equal(want.begin(), want.end(), list) && (taken || entry_key(e) == key);
+    g_sampler_stats.checked.fetch_add(1, std::memory_order_relaxed);
+    if (!same && g_sampler_stats.mismatches.fetch_add(1, std::memory_order_relaxed) < 8)
+        log("samplers: registerSampler_(slot %u, key %#x) differs: id %#x (want %#x), list of %d (want %zu)", slot,
+            key, unsigned(c.x[0]), want_id, n1, want.size());
+
+    static const char* path = std::getenv("TOAD_SAMPLER_CASES");
+    if (!path || !*path || taken || before.size() < 2) return;
+    // A case: the keys given to the sort, then where each element of the game's result came from.
+    std::string line = std::to_string(before.size());
+    for (uint64_t p : before) line += ' ' + std::to_string(key_of(p));
+    line += " :";
+    for (int32_t i = 0; i < n1; ++i) {
+        const auto at = std::find(before.begin(), before.end(), list[i]);
+        line += ' ' + std::to_string(at - before.begin());
+    }
+    line += '\n';
+    std::lock_guard lk(g_cases_lock);
+    if (!g_cases) g_cases = std::fopen(path, "w");
+    if (!g_cases || g_cases_bytes + line.size() > (64u << 20)) return;
+    std::fwrite(line.data(), 1, line.size(), g_cases);
+    std::fflush(g_cases);
+    g_cases_bytes += line.size();
+}
+
+void hook_register_sampler(CPU& c) {
+    if (!sampler_stats()) {
+        if (sampler_mode() == SamplerMode::Game) return g_orig[kRegisterSampler](c);
+        const uint64_t ret = c.x[30];
+        size_t moved = 0;
+        c.x[0] = register_sampler(c, moved);
+        c.x[30] = ret;
+        return;
+    }
+    SamplerStats& s = g_sampler_stats;
+    const uint64_t t0 = steady_ns();
+    const uint64_t mgr = c.x[0];
+    const bool taken = ld<uint16_t>(sampler_entry(mgr, uint32_t(c.x[1])) + samplers::kUsers) != 0;
+    size_t moved = 0;
+    if (sampler_mode() == SamplerMode::Native) {
+        const uint64_t ret = c.x[30];
+        c.x[0] = register_sampler(c, moved);
+        c.x[30] = ret;
+    } else if (sampler_mode() == SamplerMode::Game) {
+        g_orig[kRegisterSampler](c);
+    } else {
+        verify_register_sampler(c);
+    }
+    s.ns.fetch_add(steady_ns() - t0, std::memory_order_relaxed);
+    s.calls.fetch_add(1, std::memory_order_relaxed);
+    if (taken) s.busy.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t len = uint64_t(std::max(ld<int32_t>(mgr + samplers::kListLen), 0));
+    s.list.fetch_add(len, std::memory_order_relaxed);
+    note_max(s.list_max, len);
+    s.moved.fetch_add(moved, std::memory_order_relaxed);
+}
+
 struct OverrideSpec {
     const char* id;
     Hook slot;
@@ -313,6 +530,7 @@ constexpr OverrideSpec kOverrides[] = {
     {"initAgl", kInitAgl, &hook_init_agl},
     {"perspectiveSet", kPerspectiveSet, &hook_perspective_set},
     {"getRightStick", kGetRightStick, &hook_get_right_stick},
+    {"registerSampler", kRegisterSampler, &hook_register_sampler},
 };
 
 }  // namespace

@@ -13,6 +13,7 @@ std::string_view mechanism_name(Mechanism m) {
     case Mechanism::Layout: return "layout";
     case Mechanism::CameraInput: return "camera input";
     case Mechanism::Fonts: return "fonts";
+    case Mechanism::Performance: return "performance";
     }
     return "?";
 }

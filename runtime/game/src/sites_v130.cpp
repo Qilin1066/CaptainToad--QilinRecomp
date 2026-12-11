@@ -163,6 +163,9 @@ constexpr HookSite kSites130[] = {
     {"layoutSystemInitEui", "_ZN2al12LayoutSystem7initEuiEv",
      "al::LayoutSystem::initEui()",
      Mechanism::Fonts, Use::Reference, 0x418750, 3228},
+    {"registerSampler", "_ZN3agl6driver6NVNMgr16registerSampler_EiPK10NVNsamplerj",
+     "agl::driver::NVNMgr::registerSampler_(int, NVNsampler const*, unsigned int)",
+     Mechanism::Performance, Use::Override, 0x5accf0, 792},
 };
 
 constexpr GameVersion kVersions[] = {
