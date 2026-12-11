@@ -152,9 +152,9 @@ int main() {
         for (int i = 0; i < 40; ++i) out.push(silence.data(), 160, 32000), SDL_Delay(5);
         const double own = out.device_period_ms(), own_target = out.target_ms();
         out.set_device_period_for_test(21.3);
-        const bool followed = out.device_period_ms() == 21.3 && out.target_ms() == qilin::host::audio_limits(10, 21.3).target_ms;
+        const bool followed = out.device_period_ms() == 21.3 && out.target_ms() == qilin::host::audio_limits(10 + out.buffer_ahead_ms(), 21.3).target_ms;
         for (int i = 0; i < 150 && out.device_period_ms() != own; ++i) out.push(silence.data(), 160, 32000), SDL_Delay(5);
-        if (own <= 0 || own > 10 || !followed || out.device_period_ms() != own || out.target_ms() != own_target) {
+        if (own <= 0 || own > 10 || !followed || out.device_period_ms() != own || out.target_ms() != qilin::host::audio_limits(10 + out.buffer_ahead_ms(), own).target_ms) {
             std::printf("FAIL the device's period isn't followed: %.1f ms (target %.1f), then %s, %.1f ms (target %.1f)\n", own, own_target,
                         followed ? "followed" : "not followed", out.device_period_ms(), out.target_ms());
             return 1;
