@@ -16,7 +16,8 @@
 //   texture/image   handle_bank/word = the 32-bit word of c[handle_bank] holding the texture handle: c[2] word
 //                                     8 + 2n is sampler binding n; other banks are handles the game wrote into its
 //                                     own uniform buffer (bank 3 + n), to be read from that buffer at draw time
-// Binding 0 of each stage's uniform range is the translator's support buffer (support_buffer_defaults()).
+// The translator's support buffer (support_buffer_defaults()) is set 0, binding 0, the same one for every stage;
+// stage s's constant bank c[k] is set 0, binding 18 * binding_slot(s) + 1 + k (UniformBuffer says so per program).
 #pragma once
 
 #include <array>
@@ -93,7 +94,15 @@ struct ShaderInfo {
     NumericType output_type(uint32_t location) const { return NumericType((output_types >> (2 * location)) & 3); }
 };
 inline constexpr uint32_t kUsesFragCoord = 1, kUsesInstanceId = 2, kUsesDrawParameters = 4, kUsesRtLayer = 8,
-                          kTranslatedInDebugMode = 16;
+                          kTranslatedInDebugMode = 16, kHasDepthRemap = 32;
+
+// NVN's default depth mode is NEAR_IS_MINUS_W (clip z in -w..w); the SPIR-V is for Vulkan's 0..w. Where the device
+// has VK_EXT_depth_clip_control, set negativeOneToOne and leave this alone. Otherwise, set this boolean
+// specialization constant to true (VkSpecializationInfo, 4-byte VkBool32) in the last stage before the rasterizer
+// only: it then ends with z = (z + w) / 2 at each return (vertex, tessellation evaluation) and before each
+// EmitVertex (geometry). Present in every vertex, tessellation evaluation and geometry program that writes
+// gl_Position (flags & kHasDepthRemap); default false.
+inline constexpr uint32_t kDepthRemapSpecId = 1;
 
 // A program's key: the first 16 bytes of SHA-256 over its code block (the size comes from its control section).
 using ShaderKey = std::array<uint8_t, 16>;
@@ -133,7 +142,7 @@ private:
 std::expected<const ShaderInfo*, ShaderError> translate_shader(const ShaderPack& pack, const void* control,
                                                                const void* code);
 
-// The translator's support buffer (std140, set 0 binding 0 of each stage range), with neutral values: alpha test
+// The translator's support buffer (std140, set 0 binding 0, shared by all stages), with neutral values: alpha test
 // off, no BGRA targets, render scale 1 everywhere. viewport_inverse / viewport_size are filled per draw.
 inline constexpr size_t kSupportBufferSize = 0x570;
 inline constexpr size_t kSupportViewportInverse = 0x090, kSupportViewportSize = 0x0a0, kSupportRenderScale = 0x0c0;
