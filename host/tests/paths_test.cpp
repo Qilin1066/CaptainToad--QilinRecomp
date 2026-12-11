@@ -1,0 +1,145 @@
+// The data folder when its name has characters outside the system's code
+// page, as %LOCALAPPDATA% has for a Japanese or accented Windows user name:
+// TOAD_SAVE_DIR set to such a folder is the one used, created, and a file
+// in it is written and read back. (On Windows a narrow getenv would give the
+// name in the ANSI code page, with '?' for what it lacks.)
+#include "qilin/host/paths.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <random>
+#include <string>
+#include <vector>
+#if defined(_WIN32)
+#include <share.h>
+#endif
+
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
+
+namespace {
+// "move": v0.17.0's folder, shared by the three games, copied to each game's new place once
+// (move_old_folder), on folders of its own.
+int move_test() {
+    namespace fs = std::filesystem;
+    fs::path base = fs::temp_directory_path() / u8"qilin-move-ãƒ‡ãƒ¼ã‚¿-";
+    base += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}());
+    // (SDL's folder is in the roaming AppData on Windows, the new ones in the local.)
+    const fs::path before = base / "Roaming" / "Qilin" / "WiiSports-WiiPlay-QilinComp", qilin = base / "Local" / "qilin";
+    const std::vector<std::string> games = {"wiisports", "wiiplay", "wiisportsresort"};
+    const char* const titles[] = {"52535045", "52484145", "525a5445"};  // (each game's NAND home, nand.cpp)
+    const auto save = [&](const fs::path& folder, size_t game) { return folder / "nand" / "title" / "00010000" / titles[game] / "data" / "save.bin"; };
+    const fs::path now = qilin / "wiiplay";
+    int failures = 0;
+    const auto check = [&](bool ok, const std::string& what) {
+        std::printf("%s %s\n", ok ? "ok" : "FAIL", what.c_str());
+        if (!ok) ++failures;
+    };
+    const auto put = [](const fs::path& file, const char* text) {
+        fs::create_directories(file.parent_path());
+        std::ofstream(file, std::ios::binary) << text;
+    };
+    const auto read = [](const fs::path& file) {
+        std::ifstream in(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    std::error_code ec;
+    // Every order the three games can first start in: each finds its own save (before, the first
+    // took the whole folder and the other two started with none), and the old folder goes with the
+    // last copy.
+    size_t order[] = {0, 1, 2};
+    do {
+        fs::remove_all(base, ec);
+        for (size_t g = 0; g < games.size(); ++g) put(save(before, g), games[g].c_str());
+        put(before / "settings.ini", "[display]\n");
+        put(before / "wiiplay.lock", "");
+        std::string said = "start order";
+        for (const size_t g : order) said += " " + games[g];
+        bool all = true;
+        for (size_t i = 0; i < 3; ++i) {
+            const size_t g = order[i];
+            const fs::path mine = qilin / games[g];
+            all = all && qilin::host::move_old_folder(before, mine, games) == mine && read(save(mine, g)) == games[g] &&
+                  read(mine / "settings.ini") == "[display]\n" && !fs::exists(mine / "wiiplay.lock", ec) &&
+                  !fs::exists(mine / "copied-to-wiisports", ec) && fs::exists(before, ec) == (i < 2);
+            all = all && qilin::host::move_old_folder(before, mine, games) == mine;  // (the next start: nothing more)
+        }
+        check(all && !fs::exists(before.parent_path(), ec) && std::distance(fs::directory_iterator(qilin), {}) == 3,
+              said + ": each game has its saves, and the old folder goes with the last copy");
+    } while (std::next_permutation(std::begin(order), std::end(order)));
+
+    fs::remove_all(base, ec);
+    put(save(before, 1), "old");
+    put(save(now, 1), "saved");
+    check(qilin::host::move_old_folder(before, now, games) == now && read(save(before, 1)) == "old" && read(save(now, 1)) == "saved",
+          "nothing is copied onto a new folder that is there already");
+    fs::remove_all(base, ec);
+    fs::create_directories(before);
+    check(qilin::host::move_old_folder(before, now, games) == now && !fs::exists(before.parent_path(), ec), "an empty old folder (SDL's making) is removed");
+    // A copy cut short (a crash, a power cut) left its staging folder: it goes, and the copy is made.
+    fs::remove_all(base, ec);
+    put(save(before, 1), "saved");
+    put(qilin / "wiiplay.copying-1" / "nand" / "half.bin", "half");
+    check(qilin::host::move_old_folder(before, now, games) == now && read(save(now, 1)) == "saved" && !fs::exists(qilin / "wiiplay.copying-1", ec) &&
+              !fs::exists(now / "nand" / "half.bin", ec) && fs::exists(before / "copied-to-wiiplay", ec),
+          "a copy cut short before is removed, and the copy is made");
+#if defined(_WIN32)
+    // A file in the old folder held open, unshared, stops the copy (elsewhere nothing does).
+    fs::remove_all(base, ec);
+    put(save(before, 1), "held");
+    {
+        FILE* held = _wfsopen(save(before, 1).c_str(), L"rb", _SH_DENYRW);
+        check(held && qilin::host::move_old_folder(before, now, games) == before, "a copy refused plays from the old place");
+        if (held) std::fclose(held);
+    }
+    check(read(save(before, 1)) == "held" && !fs::exists(now, ec) && std::distance(fs::directory_iterator(qilin), {}) == 0,
+          "with the saves there, and nothing in the new place");
+    check(qilin::host::move_old_folder(before, now, games) == now && read(save(now, 1)) == "held", "the next start copies it");
+#endif
+    fs::remove_all(base, ec);
+    return failures ? 1 : 0;
+}
+}  // namespace
+
+// With "move", move_test.
+int main(int argc, char** argv) {
+    namespace fs = std::filesystem;
+    if (argc > 1 && std::string(argv[1]) == "move") return move_test();
+    fs::path want = fs::temp_directory_path() / u8"qilin-paths-データ-Ærøskøbing-";
+    want += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}());
+#if defined(_WIN32)
+    if (_wputenv_s(L"TOAD_SAVE_DIR", want.c_str()) != 0) return 2;
+#else
+    if (setenv("TOAD_SAVE_DIR", want.c_str(), 1) != 0) return 2;
+#endif
+    int failures = 0;
+    const auto check = [&](bool ok, const char* what) {
+        std::printf("%s %s\n", ok ? "ok" : "FAIL", what);
+        if (!ok) ++failures;
+    };
+    const fs::path got = qilin::host::user_folder();
+    check(got == want, "the data folder is the one TOAD_SAVE_DIR names");
+    std::error_code ec;
+    check(fs::is_directory(want, ec), "and it is created");
+    const fs::path file = got / u8"セーブ.bin";
+    if (FILE* f = qilin::rt::open_file(file, "wb")) {
+#if !defined(_WIN32)
+        check((fcntl(fileno(f), F_GETFD) & FD_CLOEXEC) != 0, "a file opened isn't kept across an exec (a reset)");
+#endif
+        std::fputs("saved", f);
+        check(std::fclose(f) == 0, "a file in it is written");
+    } else {
+        check(false, "a file in it is written");
+    }
+    std::ifstream in(want / u8"セーブ.bin", std::ios::binary);
+    check(std::string(std::istreambuf_iterator<char>(in), {}) == "saved", "and read back");
+    in.close();
+    std::printf("data folder: %s\n", qilin::utf8_path(got).c_str());
+    fs::remove_all(want, ec);
+    return failures ? 1 : 0;
+}

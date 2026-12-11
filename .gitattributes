@@ -1,0 +1,8 @@
+# Line endings are the repository's, not each machine's: text is stored with LF, shell scripts are
+# checked out with LF everywhere (they run from a Windows checkout under Git Bash or WSL too),
+# and batch files with CR LF (as cmd.exe wants them, in a source archive from GitHub as well).
+* text=auto
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sh text eol=lf
+*.ico binary

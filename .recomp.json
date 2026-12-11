@@ -1,0 +1,40 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Captain Toad: Treasure Tracker",
+  "system": "Switch",
+  "type": "recomp",
+  "original": {
+    "region": "USA",
+    "revision": "1.3.0",
+    "serial": "01009BF0072D4000"
+  },
+  "project": "CaptainToad--QilinRecomp",
+  "status": "in-progress",
+  "targets": [
+    "Windows",
+    "Linux"
+  ],
+  "maintainers": [
+    {
+      "name": "Qilin1066",
+      "link": "https://github.com/Qilin1066"
+    }
+  ],
+  "links": [
+    {
+      "label": "Repository",
+      "url": "https://github.com/Qilin1066/CaptainToad--QilinRecomp"
+    }
+  ],
+  "launchers": [],
+  "help": [
+    "Horizon OS services",
+    "NVN and Maxwell shaders on Vulkan"
+  ],
+  "tags": [
+    "in-progress",
+    "switch",
+    "shared-runtime"
+  ],
+  "notes": "Captain Toad: Treasure Tracker (Nintendo Switch, 1.3.0 update) on the Qilin family's front end. The game's main and sdk modules lift to C completely; the Horizon runtime and the renderer are under way: the game does not boot yet."
+}

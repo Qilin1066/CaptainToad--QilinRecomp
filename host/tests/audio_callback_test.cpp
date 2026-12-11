@@ -1,0 +1,164 @@
+// Actual SDL callbacks run concurrently with producers; ctest bounds hangs.
+#include "qilin/host/audio.hpp"
+#include <SDL3/SDL.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <thread>
+#include <vector>
+int main() {
+    using qilin::host::AudioOut;
+    // A missing backend must not terminate the game. Real SDL initialisation
+    // fails, samples are dropped, then the same object recovers on a retry.
+    SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "qilin-invalid-audio-driver", SDL_HINT_OVERRIDE);
+    {
+        AudioOut out;
+        std::vector<int16_t> silence(4096 * 2, 0);
+        out.set_volume(25, true);  // retained during the outage
+        out.push(silence.data(), 1600, 32000);
+        SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
+        SDL_Delay(1100);
+        out.push(silence.data(), 4096, 32000);
+        SDL_Delay(100);
+        const auto stats = out.take_stats();
+        if (stats.open_failures == 0 || stats.recoveries != 1 || stats.outage_ms < 49 || stats.callbacks == 0) {
+            std::printf("FAIL outage failures=%u recoveries=%u lost_ms=%.1f callbacks=%u\n",
+                        stats.open_failures, stats.recoveries, stats.outage_ms, stats.callbacks);
+            return 1;
+        }
+    }
+    if (SDL_WasInit(SDL_INIT_AUDIO)) { std::puts("FAIL leaked audio subsystem after recovery"); return 1; }
+    // Do not release another owner's reference when this AudioOut closes.
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return 1;
+    { AudioOut out; }
+    if (!SDL_WasInit(SDL_INIT_AUDIO)) { std::puts("FAIL lost another owner's audio subsystem"); return 1; }
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    // A sound device by name (the settings' sound_device): one the system lists plays; one that
+    // isn't connected plays on the default. Neither leaves the subsystem running.
+    {
+        const auto devices = AudioOut::playback_devices();
+        if (devices.empty() || SDL_WasInit(SDL_INIT_AUDIO)) { std::puts("FAIL no playback devices listed (dummy driver)"); return 1; }
+        for (const std::string& name : {devices.front(), std::string("qilin: no such device")}) {
+            AudioOut out(name);
+            std::vector<int16_t> silence(4096 * 2, 0);
+            out.push(silence.data(), 4096, 32000);
+            SDL_Delay(60);
+            const auto stats = out.take_stats();
+            if (stats.open_failures != 0 || stats.callbacks == 0) {
+                std::printf("FAIL device \"%s\": failures=%u callbacks=%u\n", name.c_str(), stats.open_failures, stats.callbacks);
+                return 1;
+            }
+        }
+        if (SDL_WasInit(SDL_INIT_AUDIO)) { std::puts("FAIL leaked audio subsystem after a named device"); return 1; }
+        // A device by name that stops asking for sound (unplugged): after a second of it, the
+        // system's default, while the game keeps pushing.
+        AudioOut out(devices.front());
+        std::vector<int16_t> silence(160 * 2, 0);
+        for (int i = 0; i < 20; ++i) out.push(silence.data(), 160, 32000), SDL_Delay(5);
+        out.stop_device_for_test();
+        (void)out.take_stats();
+        for (int i = 0; i < 700; ++i) out.push(silence.data(), 160, 32000), SDL_Delay(5);
+        const auto stats = out.take_stats();
+        if (stats.recoveries != 1 || stats.callbacks == 0) {
+            std::printf("FAIL unplugged device: recoveries=%u callbacks=%u\n", stats.recoveries, stats.callbacks);
+            return 1;
+        }
+    }
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        AudioOut out;
+        std::vector<int16_t> samples(8192 * 2, 1000);
+        std::thread producer([&] {
+            for (int i = 0; i < 300; ++i) {
+                const unsigned rate = i % 2 ? 48000u : 32000u;
+                out.push(samples.data(), 4096, rate);
+                SDL_Delay(1);
+            }
+        });
+        std::thread second([&] { for (int i = 0; i < 100; ++i) { out.push(samples.data(), 160, 32000); SDL_Delay(2); } });
+        for (unsigned i = 0; i < 200; ++i) { out.set_volume(i % 101, i % 3 == 0); SDL_Delay(1); }
+        producer.join(); second.join();
+        out.push(samples.data(), 8192, 32000);
+        SDL_Delay(60);
+        const auto stats = out.take_stats();
+        if (stats.callbacks == 0 || stats.dropped == 0 || stats.pushes != 401 || stats.ratio < .995 || stats.ratio > 1.005) {
+            std::printf("FAIL callbacks=%u drops=%u pushes=%u ratio=%f\n", stats.callbacks, stats.dropped, stats.pushes, stats.ratio);
+            return 1;
+        }
+        out.push(nullptr, 0, 0);
+    }
+    std::puts("outage recovery, subsystem ownership, concurrent callbacks, formats, volume, a device by name and shutdown: passed");
+    // The queue's limits for a latency and a device's period (sound_latency, Billy Hatcher's [sound] latency).
+    {
+        using qilin::host::audio_limits;
+        const auto a = audio_limits(40, 10), b = audio_limits(10, 2.7), c = audio_limits(15, 0), d = audio_limits(40, 21.3);
+        if (a.target_ms != 40 || a.cap_ms != 80 || std::fabs(b.target_ms - 15.4) > 1e-9 || c.target_ms != 15 || c.cap_ms != 35 ||
+            std::fabs(d.target_ms - 52.6) > 1e-9) {
+            std::printf("FAIL audio_limits: %f/%f %f %f/%f %f\n", a.target_ms, a.cap_ms, b.target_ms, c.target_ms, c.cap_ms, d.target_ms);
+            return 1;
+        }
+    }
+    // The latency setting: what is queued at each push, with the game's cadence (5 ms of sound every
+    // 5 ms), over 2 s once settled. (Without the environment's period, set for the tests above: a
+    // latency under the default asks for its own.)
+    SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "SDL_AUDIO_DEVICE_SAMPLE_FRAMES");
+    for (const unsigned latency : {AudioOut::kDefaultLatencyMs, 30u, 20u, 16u, AudioOut::kLeastLatencyMs}) {
+        AudioOut out({}, latency);
+        std::atomic<bool> stop{false};
+        std::thread producer([&] {
+            std::vector<int16_t> samples(160 * 2, 0);
+            uint64_t next = SDL_GetTicksNS();
+            while (!stop.load()) {
+                out.push(samples.data(), 160, 32000);
+                next += 5'000'000;
+                // (SDL_DelayPrecise: to the tenth of a millisecond; a plain sleep on Windows can come 15 ms late.)
+                if (const uint64_t now = SDL_GetTicksNS(); next > now) SDL_DelayPrecise(next - now);
+            }
+        });
+        SDL_Delay(1000);
+        out.take_stats();
+        SDL_Delay(2000);
+        const auto s = out.take_stats();
+        stop.store(true);
+        producer.join();
+        std::printf("latency %u: aiming for %.1f ms, %.1f ms queued on average, %.1f at most, a %.1f ms device period; "
+                    "ran dry %u times, dropped %u times, played at %.4fx\n",
+                    latency, out.target_ms(), s.average_ms, s.max_ms, out.device_period_ms(), s.empty, s.dropped, s.ratio);
+        // (The dummy device sleeps whole milliseconds a period, at 44.1 kHz: a period under 10 ms isn't
+        // a whole number of them, and it plays up to 25% fast, running dry whatever is queued. The
+        // queue is only held to account where the device keeps time.)
+        const bool keeps_time = out.device_period_ms() >= 10.0;
+        if (s.pushes < 300 || s.callbacks == 0 || out.target_ms() < double(latency) ||
+            (keeps_time && std::fabs(s.average_ms - out.target_ms()) > out.target_ms() * 0.5)) {
+            std::printf("FAIL latency %u: %u pushes, %u callbacks, %.1f ms queued against %.1f\n", latency, s.pushes, s.callbacks,
+                        s.average_ms, out.target_ms());
+            return 1;
+        }
+        if (latency < AudioOut::kDefaultLatencyMs && out.device_period_ms() > std::clamp((double(latency) - 10.0) / 2.0, 2.0, 10.0) + 0.5) {
+            std::printf("FAIL latency %u: the device wasn't asked for a shorter period (%.1f ms)\n", latency, out.device_period_ms());
+            return 1;
+        }
+    }
+    std::puts("the latency setting: passed");
+    // SDL moves a stream on the default device to the new default when the system's changes, and
+    // that device takes its sound in pieces of its own size: the queue's target follows the period
+    // push reads again. Here the limits are set as for a device of 1024 frames at 48 kHz, and within
+    // half a second push reads the dummy device's own short one (the latency's) and goes back to it.
+    {
+        AudioOut out({}, AudioOut::kLeastLatencyMs);
+        std::vector<int16_t> silence(160 * 2, 0);
+        for (int i = 0; i < 40; ++i) out.push(silence.data(), 160, 32000), SDL_Delay(5);
+        const double own = out.device_period_ms(), own_target = out.target_ms();
+        out.set_device_period_for_test(21.3);
+        const bool followed = out.device_period_ms() == 21.3 && out.target_ms() == qilin::host::audio_limits(10, 21.3).target_ms;
+        for (int i = 0; i < 150 && out.device_period_ms() != own; ++i) out.push(silence.data(), 160, 32000), SDL_Delay(5);
+        if (own <= 0 || own > 10 || !followed || out.device_period_ms() != own || out.target_ms() != own_target) {
+            std::printf("FAIL the device's period isn't followed: %.1f ms (target %.1f), then %s, %.1f ms (target %.1f)\n", own, own_target,
+                        followed ? "followed" : "not followed", out.device_period_ms(), out.target_ms());
+            return 1;
+        }
+        std::puts("a device's period read again: followed");
+    }
+    return 0;
+}

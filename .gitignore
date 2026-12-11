@@ -1,0 +1,49 @@
+# ---- Game data and keys: never commit (copyright Nintendo; the keys are the player's console's) ----
+*.nsp
+*.nsz
+*.xci
+*.xcz
+*.nca
+*.ncz
+*.tik
+*.cert
+*.nso
+*.npdm
+*.keys
+prod.keys
+title.keys
+*.szs
+*.sarc
+*.bfres
+*.bntx
+*.bfsha
+*.bnsh
+*.bfstm
+*.bfsar
+*.byml
+*.msbt
+/game/
+/extracted/
+/romfs/
+/exefs/
+
+# Anything derived from the game binary: listings, generated C.
+/generated/
+/analysis-out/
+*.insns.txt
+
+# ---- Build output ----
+/build*/
+/out/
+CMakeUserPresets.json
+compile_commands.json
+.cache/
+
+# ---- Editors / OS ----
+.vs/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+__pycache__/

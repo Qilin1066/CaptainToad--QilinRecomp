@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to this project are recorded here, newest first. Past entries are never rewritten.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
+
+- **0.x.y** while the recompilation is being built. A **minor** bump (0.**x**) is a milestone, for example the game starting. A **patch** bump (0.x.**y**) is a fix.
+- **1.0.0** will be the first build that plays Captain Toad: Treasure Tracker end to end.
+
+Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version is set once, in `project(... VERSION ...)` in `CMakeLists.txt`.
+
+## [Unreleased]
+
+### Start
+
+- **The game files, read from your own dumps** (`tools/switch/nsp.py`): PFS0 containers, NCA headers (AES-XTS) and key areas, title keys, AES-CTR sections, BKTR update patches over the base game's RomFS, RomFS listing and extraction, ExeFS extraction. Keys are read from the files you name, each time, and never written anywhere.
+- **The modules inspected** (`tools/switch/nso_info.py`): NSO segments (LZ4), MOD0, the dynamic section, symbols and relocations, SDK version strings, and the instruction mix. What the game is made of: [docs/switch-analysis.md](docs/switch-analysis.md). The port is built from the 1.3.0 update, whose `main` is 64-bit with a full symbol table (the base game's is 32-bit).
+- **The AArch64 lifter** (`recomp/`): Captain Toad's `main` and `sdk` lift completely (77,836 functions, 230 MB of C, 0 unsupported instructions, 2 minutes on 4 workers), and the C compiles. The guest layout needs no fixed RomFS address for this game.
+- **The family's front end** (`host/`): window, Vulkan 1.3, controllers, audio output, data folders (`qilin/<game>`, `TOAD_SAVE_DIR`), capture and post-processing, with their tests; CI on GCC 14, Clang 19, macOS, Windows and the sanitizers.
+- **Checks without game files** (`tools/tests/switch_formats_test.py`): the container readers on containers made by the test, and the lifter on every instruction form the game uses (292). `tools/check_content.py` refuses game files, keys and generated code in a commit.

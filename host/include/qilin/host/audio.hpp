@@ -1,0 +1,260 @@
+// Sound out: interleaved 16-bit stereo through an SDL audio stream on the
+// default playback device. push() may be called from any thread.
+//
+// The sound waits in a queue of our own (AudioQueue), which the device's
+// thread empties as it plays (SDL asks for what it needs: the stream itself
+// holds next to nothing), so what is queued is known exactly, and it stays
+// bounded whatever happens on either side:
+// - The guest makes sound by the host's clock and the sound card plays it by
+//   its own crystal; the two differ by up to a few hundred parts per million,
+//   so a plain queue slowly fills (latency creeps up) or drains (gaps).
+//   push() keeps it near the target by playing up to 0.5% faster or slower (a
+//   pitch change far below hearing), steered by the queue's smoothed length.
+// - Whenever one side stops for a moment (the game for a long disc read, the
+//   sound device for a dropout under load) the queue is left longer by that
+//   much once both run again, and at 0.5% that takes minutes to play off: heard
+//   as sound that lags the picture. Past the cap, the oldest sound is dropped
+//   down to the target: the time is already lost, and the lag isn't kept.
+// - Run dry, it plays nothing until the target's worth has gathered again,
+//   one gap rather than many small ones.
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <chrono>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+struct SDL_AudioStream;
+
+namespace qilin::host {
+
+// The queue's rules, on their own (no device): frames are left/right pairs.
+class AudioQueue {
+public:
+    AudioQueue(size_t target_frames, size_t cap_frames) { set_limits(target_frames, cap_frames); }
+
+    size_t size() const { return (data_.size() - head_) / 2; }
+    bool playing() const { return playing_; }
+    void set_limits(size_t target_frames, size_t cap_frames) { target_ = std::max(size_t{1}, target_frames), cap_ = std::max(cap_frames, target_); }
+
+    // Add sound. Over the cap, the oldest goes, down to the target: returns how many frames that was.
+    size_t push(const int16_t* lr, size_t frames) {
+        if (!frames) return 0;
+        const size_t before = size();
+        size_t dropped = 0;
+        if (frames > cap_ || before > cap_ - frames) {
+            dropped = before + frames - target_;
+            if (frames >= target_) {
+                // A large batch never allocates more than the retained target.
+                data_.assign(lr + (frames - target_) * 2, lr + frames * 2);
+                head_ = 0;
+                return dropped;
+            }
+            head_ += dropped * 2;
+        }
+        if (head_ > 0 && (head_ * 2 >= data_.size() || data_.size() + frames * 2 > cap_ * 2)) {
+            data_.erase(data_.begin(), data_.begin() + static_cast<std::ptrdiff_t>(head_));
+            head_ = 0;
+        }
+        data_.insert(data_.end(), lr, lr + frames * 2);
+        return dropped;
+    }
+
+    // Take up to `frames` for the device: none until the target's worth is there (at the start, and
+    // after running dry). Returns how many were written to `out`; `ran_dry` is set when the device
+    // wanted more than there was while playing.
+    size_t pull(int16_t* out, size_t frames, bool& ran_dry) {
+        ran_dry = false;
+        if (!frames) return 0;
+        if (!playing_) {
+            if (size() < target_) return 0;
+            playing_ = true;
+        }
+        const size_t n = std::min(frames, size());
+        if (n) std::memcpy(out, data_.data() + head_, n * 2 * sizeof(int16_t));
+        head_ += n * 2;
+        if (n < frames) playing_ = false, ran_dry = true;
+        return n;
+    }
+
+    void clear() { data_.clear(), head_ = 0, playing_ = false; }
+
+private:
+    std::vector<int16_t> data_;
+    size_t head_ = 0;  // index of the oldest sample
+    size_t target_, cap_;
+    bool playing_ = false;
+};
+
+// (From Mario Kart: Double Dash!! and Billy Hatcher.) A gap or a queue trim changes the sample stream discontinuously. Bridge
+// just that boundary over 2 ms; continuous sound passes through unchanged.
+// Silence is explicit input too, so SDL's resampler
+// advance through a gap instead of retaining old sound until playback resumes.
+class AudioTransitions {
+public:
+    void set_rate(unsigned rate) {
+        ramp_ = std::max(1u, rate / 500);
+        remaining_ = 0;
+        last_[0] = last_[1] = 0;
+        sounding_ = false;
+    }
+    // `data` has room for frames stereo pairs; only the first `valid` pairs
+    // need initialising. The rest become silence, with a short outgoing ramp.
+    void process(int16_t* data, size_t valid, size_t frames, bool discontinuity = false) {
+        for (size_t i = 0; i < frames; ++i) {
+            const bool sounding = i < valid;
+            const int16_t raw[2] = {sounding ? data[2 * i] : int16_t{0}, sounding ? data[2 * i + 1] : int16_t{0}};
+            if ((i == 0 && discontinuity) || sounding != sounding_) {
+                for (unsigned c = 0; c < 2; ++c) offset_[c] = float(last_[c]) - raw[c];
+                remaining_ = ramp_;
+            }
+            sounding_ = sounding;
+            for (unsigned c = 0; c < 2; ++c) {
+                const float v = raw[c] + (remaining_ ? offset_[c] * float(remaining_) / float(ramp_) : 0);
+                data[2 * i + c] = last_[c] = static_cast<int16_t>(std::clamp(v, -32768.0f, 32767.0f));
+            }
+            if (remaining_) --remaining_;
+        }
+    }
+private:
+    unsigned ramp_ = 64, remaining_ = 0;
+    int16_t last_[2] = {};
+    float offset_[2] = {};
+    bool sounding_ = false;
+};
+
+// The volume, and the mute while another window has the focus (settings), on the samples
+// themselves, changed over 10 ms: SDL's stream gain jumps at once, and a jump in the middle of a
+// waveform clicks as a gap's edge would (AudioTransitions). At full volume the samples pass as
+// they are.
+class AudioGain {
+public:
+    void set_rate(unsigned rate) { step_ = 1.0f / float(std::max(1u, rate / 100)); }
+    void set(float gain) { target_ = std::clamp(gain, 0.0f, 1.0f); }  // reached over 10 ms
+    void jump(float gain) { now_ = target_ = std::clamp(gain, 0.0f, 1.0f); }  // at once: nothing sounding yet
+    float now() const { return now_; }
+    // `frames` left/right pairs.
+    void process(int16_t* data, size_t frames) {
+        if (now_ == 1.0f && target_ == 1.0f) return;
+        for (size_t i = 0; i < frames; ++i) {
+            if (now_ != target_) now_ = now_ < target_ ? std::min(target_, now_ + step_) : std::max(target_, now_ - step_);
+            for (unsigned c = 0; c < 2; ++c) data[2 * i + c] = static_cast<int16_t>(float(data[2 * i + c]) * now_);
+        }
+    }
+private:
+    float now_ = 1.0f, target_ = 1.0f, step_ = 1.0f / 480;
+};
+
+class AudioOut {
+public:
+    // The sound queued ahead of the device, the latency it adds (settings: sound_latency): 40 ms
+    // unless asked otherwise, never under what the device can be kept fed with (audio_limits).
+    // (Billy Hatcher's [sound] latency.)
+    static constexpr unsigned kDefaultLatencyMs = 40, kLeastLatencyMs = 10, kMostLatencyMs = 200;
+
+    // Playback outages are reported and retried; the game keeps running. `device`: a playback
+    // device by its name (Billy Hatcher's [sound] device); empty, one that isn't connected or
+    // one that won't open: the system's default, which SDL follows when the system's changes.
+    explicit AudioOut(std::string device = {}, unsigned latency_ms = kDefaultLatencyMs);
+    // The playback devices' names, for the settings.
+    static std::vector<std::string> playback_devices();
+    ~AudioOut();
+    AudioOut(const AudioOut&) = delete;
+    AudioOut& operator=(const AudioOut&) = delete;
+
+    // Queue `frames` left/right pairs at `rate` Hz.
+    void push(const int16_t* left_right, size_t frames, unsigned rate);
+
+    void set_volume(unsigned percent, bool muted = false);
+
+    // The device stopped (true) or playing again (iPadOS: an app sent to the
+    // background). A device opened again meanwhile stays as asked.
+    void set_paused(bool paused);
+    // Tests: the device stops asking for sound, as an unplugged one does (the object isn't told).
+    void stop_device_for_test();
+    // Tests: the queue's limits set for a device that takes `period_ms` at a time, as after SDL moved
+    // the stream to another device (push reads the device's own period again within half a second).
+    void set_device_period_for_test(double period_ms);
+
+    double target_ms() const { const std::lock_guard lock(device_mutex_); return target_ms_; }
+    // The device's own buffer, played after the queue: a period, the sound it takes at a time (0: not known).
+    double device_period_ms() const { const std::lock_guard lock(device_mutex_); return device_period_ms_; }
+    // Asked for below what the device can be kept fed with: raised to target_ms() (for the log).
+    bool latency_raised() const { const std::lock_guard lock(device_mutex_); return target_ms_ > double(latency_ms_); }
+
+    // Since the last call (any thread): how much was queued on average and at
+    // most, the playback speed, how often the queue ran dry, and how often and
+    // how much of it was dropped for being over the cap.
+    struct Stats {
+        double average_ms = 0, max_ms = 0, ratio = 1, dropped_ms = 0;
+        uint32_t pushes = 0, empty = 0, dropped = 0, callbacks = 0;
+        uint32_t open_failures = 0, recoveries = 0;
+        double outage_ms = 0;  // submitted sound discarded while no stream was available
+    };
+    Stats take_stats();
+
+private:
+    void feed(SDL_AudioStream* stream, int bytes);
+    bool try_open();  // construction or device_mutex_ held; no callback until resume
+    void close();     // device_mutex_ held; destroy waits for the callback
+    void unavailable(const char* reason);
+    void mark_failed(const char* reason);
+    void set_device_period(double period_ms);
+    mutable std::mutex device_mutex_;  // pointer/lifecycle, then SDL stream lock
+    std::string device_;                // asked for by name (empty: the default)
+    unsigned latency_ms_ = kDefaultLatencyMs;  // asked for (kLeastLatencyMs to kMostLatencyMs)
+    bool device_failed_ = false;        // ... and it wouldn't open: the default from then on
+    bool audio_initialized_ = false, warned_ = false, paused_ = false;
+    std::chrono::steady_clock::time_point retry_at_{};
+    // push's look for a device gone quiet: the callbacks seen, when they last moved, the last push.
+    std::atomic<uint64_t> feeds_{0};
+    uint64_t feeds_seen_ = 0;
+    std::chrono::steady_clock::time_point fed_at_{}, pushed_at_{};
+    std::chrono::steady_clock::time_point period_read_at_{};  // push's last look at the device's period
+    std::atomic<bool> failed_{false};
+    std::atomic<uint32_t> open_failures_{0}, recoveries_{0};
+    std::atomic<uint64_t> outage_us_{0};
+
+    SDL_AudioStream* stream_ = nullptr;
+    unsigned rate_ = 0;
+    double target_ms_ = kDefaultLatencyMs, cap_ms_ = 2.0 * kDefaultLatencyMs, device_period_ms_ = 0;
+    double smoothed_ms_ = kDefaultLatencyMs, ratio_ = 1.0;  // the pushing thread's own
+    // SDL stream lock protects the queue, format and resampler state, including callbacks.
+    float gain_ = 1.0f;
+    AudioQueue queue_{0, 0};
+    AudioTransitions transitions_;  // the gaps' edges ramped (feed)
+    AudioGain gain_ramp_;           // gain_ on the samples (feed)
+    bool discontinuity_ = false;    // the queue was trimmed: the next feed bridges it
+    std::vector<int16_t> feeding_;  // the device thread's own
+    std::atomic<uint64_t> sum_us_{0}, dropped_us_{0};
+    std::atomic<uint32_t> max_us_{0}, pushes_{0}, empty_{0}, dropped_{0}, ratio_ppm_{1000000}, callbacks_{0};
+};
+
+// The queue's target and cap for the latency asked for and the device's period
+// (0: not known). The device takes a period at a time, and the game's sound
+// comes 5 ms at a time with the game thread's jitter on top, so the target is
+// at least twice a period and 10 ms: less, and the queue runs dry before each
+// read. The cap leaves room for a burst: twice the target, at least 20 ms over.
+// (Billy Hatcher's.)
+struct AudioLimits {
+    double target_ms, cap_ms;
+};
+inline AudioLimits audio_limits(double latency_ms, double period_ms) {
+    const double target = std::max(latency_ms, 2.0 * period_ms + 10.0);
+    return {target, std::max(2.0 * target, target + 20.0)};
+}
+
+// The playback speed for a queue of `smoothed_ms` against `target_ms`: up to
+// 0.5% faster when over, slower when under; 0.4% per target's worth of error,
+// so 40 ms too much drains in about 10 s.
+inline double audio_rate_ratio(double smoothed_ms, double target_ms) {
+    const double err = (smoothed_ms - target_ms) / target_ms;
+    return 1.0 + std::clamp(0.004 * err, -0.005, 0.005);
+}
+
+}  // namespace qilin::host
