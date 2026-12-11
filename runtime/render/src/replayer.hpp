@@ -100,6 +100,7 @@ struct Inbox {
     std::atomic<uint64_t> frames_ahead{kFramesAhead};
     std::condition_variable work_ready;  // work queued (pump_wait)
     std::atomic<const uint8_t* (*)(uint64_t)> resolve{nullptr};
+    std::atomic<float> anisotropy{1.0f};  // set_anisotropy
 };
 Inbox& inbox();
 void post(Work w);
@@ -120,6 +121,7 @@ struct GpuImage {
     VkImageType type = VK_IMAGE_TYPE_2D;
     uint32_t width = 1, height = 1, depth = 1, layers = 1, levels = 1;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    bool presented = false;  // a present copy: its view goes to the view-retired hook when destroyed
     std::map<uint64_t, VkImageView> views;  // by view_key()
     explicit operator bool() const { return image != VK_NULL_HANDLE; }
 };

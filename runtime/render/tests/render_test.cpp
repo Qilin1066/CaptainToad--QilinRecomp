@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "nx/render/present.hpp"
 #include "nx/render/render.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
@@ -158,6 +159,14 @@ int main() {
     qilin::host::Display display(options);
     attach(display);
     set_window_origin(1);  // NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT, as the game sets it
+    set_anisotropy(16);    // (the samplers below are made with it: none is mipmapped, so none changes)
+    // The post hooks: a present filter that passes the frame through, counting, and the view-retired hook.
+    uint64_t filtered = 0, retired_views = 0;
+    set_present_filter([&](VkCommandBuffer cmd, const PresentFrame& f) {
+        filtered += cmd && f.image && f.view && f.width == kW && f.height == kH ? 1 : 0;
+        return f;
+    });
+    set_view_retired([&](VkImageView view) { retired_views += view ? 1 : 0; });
 
     // 1. Clears: the whole window texture red, then a scissored green rectangle; a depth target alongside.
     create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
@@ -741,7 +750,11 @@ int main() {
     finish();
     expect(live_images() == live - 2, "destroy: two images fewer");
 
+    expect(filtered == presented(), "present filter: given every frame");
     detach();
+    expect(retired_views >= 2, "view-retired hook: the present copies' views, at detach");
+    set_present_filter({});
+    set_view_retired({});
     finish();  // detached: returns at once
     if (failures) {
         std::printf("render_test: %d failed\n", failures);

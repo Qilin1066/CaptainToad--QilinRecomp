@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <string>
 
@@ -569,14 +570,63 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
         line += buf;
         for (const ShaderStage& st : pr->second.stages)
             if (st.info) {
-                std::snprintf(buf, sizeof buf, " stage%u inputs %x ubos %zu tex %zu", uint32_t(st.info->stage),
-                              st.info->input_mask, st.info->uniform_buffers.size(), st.info->textures.size());
+                const nx::gpu::ShaderInfo& in = *st.info;
+                const size_t si = std::min<size_t>(size_t(in.stage), 5);
+                std::snprintf(buf, sizeof buf, " stage%u inputs %x outputs %x fragment map %x ubos %zu tex %zu",
+                              uint32_t(in.stage), in.input_mask, in.output_mask, in.fragment_output_map,
+                              in.uniform_buffers.size(), in.textures.size());
                 line += buf;
+                for (const auto& u : in.uniform_buffers) {  // what the bank holds: its first words, as floats
+                    const uint8_t* data = nullptr;
+                    uint64_t size = 0;
+                    if (u.slot == 1 && st.code) data = st.code + in.constant_offset, size = in.constant_size;
+                    if (u.slot >= 3 && u.slot - 3 < 18)
+                        data = draw_.uniforms[si][u.slot - 3].memory, size = draw_.uniforms[si][u.slot - 3].size;
+                    std::snprintf(buf, sizeof buf, " [c%u at %u: %s size %llu", u.slot, u.binding,
+                                  u.slot == 0 || u.slot == 2 ? "made here" : data ? "bound" : "UNBOUND",
+                                  static_cast<unsigned long long>(size));
+                    line += buf;
+                    for (uint64_t w = 0; data && w < 16 && (w + 1) * 4 <= size; ++w) {
+                        std::snprintf(buf, sizeof buf, " %g", double(ld<float>(data + 4 * w)));
+                        line += buf;
+                    }
+                    line += "]";
+                }
+                for (const auto& tb : in.textures) {
+                    const uint64_t h = handle(in.stage, tb.handle_bank, tb.handle_word, 0, false);
+                    const uint32_t ti = uint32_t(h & 0xFFFFF);
+                    TextureId id = 0;
+                    if (auto pool = texture_pools_.find(draw_.texture_pool);
+                        pool != texture_pools_.end() && ti < pool->second.size())
+                        id = pool->second[ti].texture;
+                    const auto tex = id ? textures().find(id) : textures().end();
+                    std::snprintf(buf, sizeof buf, " [texture c%u word %u type %x: handle %llx -> %llx %s]",
+                                  tb.handle_bank, tb.handle_word, tb.sampler_type, static_cast<unsigned long long>(h),
+                                  static_cast<unsigned long long>(id),
+                                  tex == textures().end() ? "unknown"
+                                  : tex->second.drawn     ? "drawn"
+                                  : tex->second.gpu       ? "made"
+                                                          : "not made");
+                    line += buf;
+                }
+                if (const char* dir = std::getenv("TOAD_RENDER_TRACE_DIR"); dir && *dir && traced_ <= 8) {
+                    char path[512];
+                    std::snprintf(path, sizeof path, "%s/%llx_stage%u.spv", dir,
+                                  static_cast<unsigned long long>(draw_.program), uint32_t(in.stage));
+                    if (FILE* f = std::fopen(path, "wb")) {
+                        std::fwrite(in.spirv.data(), 4, in.spirv.size(), f);
+                        std::fclose(f);
+                    }
+                }
             } else {
                 line += " (missing stage)";
             }
         line += ")";
     }
+    std::snprintf(buf, sizeof buf, "; masks %x blend %x targets", draw_.masks.masks, draw_.color.blend_enable);
+    line += buf;
+    for (uint32_t k = 0; k < 9; ++k)
+        if (pass_has_[k]) line += " " + std::to_string(k) + ":" + std::to_string(int(pass_formats_[k]));
     std::snprintf(buf, sizeof buf, "; viewport %s%g,%g %gx%g scissor %d,%d %ux%u area %ux%u origin %u depth mode %u clip %d",
                   viewport_set_ ? "" : "(unset) ", double(viewport_.x), double(viewport_.y), double(viewport_.w),
                   double(viewport_.h), scissor_.x, scissor_.y, scissor_.w, scissor_.h, pass_area_.extent.width,

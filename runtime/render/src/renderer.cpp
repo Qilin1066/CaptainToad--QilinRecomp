@@ -24,6 +24,7 @@
 #include <string>
 #include <utility>
 
+#include "nx/render/present.hpp"
 #include "render_internal.hpp"
 #include "replayer.hpp"
 
@@ -80,6 +81,8 @@ VkFormatFeatureFlags optimal_features(const qilin::host::Gpu& gpu, VkFormat form
 namespace {
 
 Replayer* g_replayer = nullptr;  // main thread only
+PresentFilter g_present_filter;   // set_present_filter (main thread only)
+ViewRetired g_view_retired;       // set_view_retired (main thread only)
 
 }  // namespace
 
@@ -324,6 +327,7 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
 }
 
 void Replayer::destroy_image(GpuImage& img) {
+    if (img.presented && img.view && g_view_retired) g_view_retired(img.view);
     for (auto& [key, v] : img.views) vkDestroyImageView(gpu_.device, v, nullptr);
     if (img.view) vkDestroyImageView(gpu_.device, img.view, nullptr);
     if (img.image) vkDestroyImage(gpu_.device, img.image, nullptr);
@@ -718,6 +722,7 @@ void Replayer::present(TextureId id, uint64_t ticket) {
     if (!dst || dst.width != src.width || dst.height != src.height || dst.format != format) {
         retire(dst);  // (not the one shown now: that's the other)
         dst = make_image(format, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, src.width, src.height, 1, 1, 1, false);
+        dst.presented = true;
         if (!dst || !(dst.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
             note(failed, 10, "present: the display can't sample VkFormat %d", int(format));
             retire(dst);
@@ -740,11 +745,14 @@ void Replayer::present(TextureId id, uint64_t ticket) {
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rr);
     }
     barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    PresentFrame shown{dst.image, dst.view, dst.width, dst.height, format};
+    if (g_present_filter) shown = g_present_filter(cur_->cmd, shown);  // (FXAA, the area downscale: runtime/post)
     submit_frame(ticket);
-    display_.present_image(dst.image, dst.view, dst.width, dst.height, float(dst.width) / float(dst.height),
-                           dst.height);
-    const uint64_t shown = inbox().presents.fetch_add(1, std::memory_order_release) + 1;
-    if (stats_on_ && (shown & (shown - 1)) == 0) log_stats(shown);
+    // The frame's shape stays the game's (a filter may shrink each axis on its own: stretch).
+    display_.present_image(shown.image, shown.view, shown.width, shown.height, float(dst.width) / float(dst.height),
+                           shown.height);
+    const uint64_t count = inbox().presents.fetch_add(1, std::memory_order_release) + 1;
+    if (stats_on_ && (count & (count - 1)) == 0) log_stats(count);
     shown_next_ ^= 1;
     begin_frame();
 }
@@ -776,6 +784,13 @@ void present(TextureId texture) {
     if (!in.attached || std::this_thread::get_id() == in.main_thread || mine <= ahead) return;
     in.done.wait(lock, [&] { return in.presents_replayed + ahead >= mine || !in.attached; });
 }
+
+void set_anisotropy(float max_anisotropy) {
+    inbox().anisotropy.store(std::clamp(max_anisotropy, 1.0f, 16.0f), std::memory_order_relaxed);
+}
+
+void set_present_filter(PresentFilter filter) { g_present_filter = std::move(filter); }
+void set_view_retired(ViewRetired hook) { g_view_retired = std::move(hook); }
 
 void set_frames_ahead(uint32_t frames) {
     Inbox& in = inbox();
