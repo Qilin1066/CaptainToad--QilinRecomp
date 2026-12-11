@@ -415,7 +415,9 @@ void load_modules(const ModuleInfo* const* mods, size_t count, const std::string
         nso::Header h;
         if (!nso::parse_header(file, h) || h.text.memory_offset != mi->text || h.ro.memory_offset != mi->ro ||
             h.data.memory_offset != mi->data || h.data.size != mi->data_size)
-            fatal("%s is not the module the code was generated from (another version of the game?)", path.c_str());
+            fatal("%s is not the module the code was generated from: another version of the game? This build runs "
+                  "the 1.3.0 update's exefs, extracted from its NSP (README, \"Game files\")",
+                  path.c_str());
         const std::string err = nso::load(file, std::span(reinterpret_cast<uint8_t*>(mi->base), image));
         if (!err.empty()) fatal("%s: %s", path.c_str(), err.c_str());
 
