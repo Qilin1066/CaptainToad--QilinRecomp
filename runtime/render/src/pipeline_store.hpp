@@ -228,6 +228,9 @@ public:
     void shutdown();
     // Writes the cache and the new records now (the saver's work; tests and benchmarks).
     bool save_now();
+    // Tests: the nth layout made from now (descriptor set or pipeline layout, counted from 1) fails as if the driver
+    // were out of memory, on whichever thread makes it.
+    void fail_layout(int nth) { fail_at_.store(nth, std::memory_order_relaxed); }
 
     PipelineStats stats() const;
     PipelinePrebuild prebuild_progress() const;  // any thread
@@ -298,6 +301,7 @@ private:
     void optimize_later(GraphicsEntry& e);
     void prewarm_records(const ProgramTemplate& t);
     void dynamic_lists();
+    bool injected_failure();  // fail_layout()
 
     // pipeline_prebuild.cpp
     void prebuild(const nx::gpu::ShaderPack* pack);
@@ -314,6 +318,7 @@ private:
     VkPipelineCache cache_ = VK_NULL_HANDLE;
     std::unique_ptr<CompileQueue> queue_;
     std::atomic<bool> shut_{false};
+    std::atomic<int> fail_at_{0};  // fail_layout()
 
     // Objects, under mutex_ (built outside it; a lost race destroys its own copy).
     mutable std::mutex mutex_;
