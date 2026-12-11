@@ -26,6 +26,7 @@
 #endif
 
 #include "../kernel.h"
+#include "command_handles.hpp"
 #include "objects.hpp"
 
 namespace nx::nvn {
@@ -179,22 +180,10 @@ uint64_t used(uint64_t size, uint64_t base, size_t commands, uint64_t per) {
     return std::min(base + commands * per, size > 64 ? size - 64 : 0);
 }
 
-// A handle stays good as long as its command memory: a list recorded over the same bytes drops the older ones (on
-// the GPU they would be overwritten). Engines record some lists once and call them for a long time.
-struct Handle {
-    std::shared_ptr<const render::CommandList> list;
-    uint64_t start = 0, end = 0;  // command memory used: GPU address range
-};
-std::mutex g_handles_lock;
-std::unordered_map<uint64_t, Handle> g_handles;
-std::map<uint64_t, std::pair<uint64_t, uint64_t>> g_regions;  // start -> (end, handle)
-uint64_t g_next_handle = 1;
+// The command handles and the lists they name (command_handles.hpp).
+CommandHandles<render::CommandList> g_handles;
 
-std::shared_ptr<const render::CommandList> command_list(uint64_t handle) {
-    std::lock_guard lk(g_handles_lock);
-    const auto it = g_handles.find(handle);
-    return it == g_handles.end() ? nullptr : it->second.list;
-}
+std::shared_ptr<const render::CommandList> command_list(uint64_t handle) { return g_handles.get(handle); }
 
 void CommandBufferInitialize(CPU& c) {  // NVNboolean (NVNcommandBuffer*, NVNdevice*)
     make<CommandBuffer>(c.x[0]);
@@ -228,19 +217,7 @@ void CommandBufferEndRecording(CPU& c) {
         cb->command_base = command_used;
         cb->control_base = used(cb->control_size, cb->control_base, list->commands.size(), kControlBytes);
     }
-    std::lock_guard lk(g_handles_lock);
-    const uint64_t handle = g_next_handle++;
-    if (end > start) {  // drop the lists this one was recorded over
-        auto it = g_regions.upper_bound(start);
-        if (it != g_regions.begin() && std::prev(it)->second.first > start) --it;
-        while (it != g_regions.end() && it->first < end) {
-            g_handles.erase(it->second.second);
-            it = g_regions.erase(it);
-        }
-        g_regions[start] = {end, handle};
-    }
-    g_handles[handle] = {std::move(list), start, end};
-    c.x[0] = handle;
+    c.x[0] = g_handles.add(std::move(list), start, end);
 }
 
 void AddCommandMemory(CPU& c) {  // (NVNcommandBuffer*, const NVNmemoryPool*, ptrdiff_t offset, size_t size)
@@ -495,12 +472,9 @@ void log_memstats(uint64_t present) {
     }
     std::string line;
     for (const auto& [kind, n] : kinds) line += " " + kind + " " + std::to_string(n);
-    size_t handles = 0, regions = 0, list_commands = 0, syncs = 0;
-    {
-        std::lock_guard lk(g_handles_lock);
-        handles = g_handles.size(), regions = g_regions.size();
-        for (const auto& [h, entry] : g_handles) list_commands += entry.list ? entry.list->commands.size() : 0;
-    }
+    size_t syncs = 0;
+    const auto hc = g_handles.counts();
+    const size_t handles = hc.handles, regions = hc.regions, list_commands = hc.commands;
     {
         std::lock_guard lk(g_syncs_lock);
         syncs = g_syncs.size();
