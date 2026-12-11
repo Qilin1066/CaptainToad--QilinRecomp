@@ -110,8 +110,8 @@ int Renderer::rendering_time_limit() const {
 }
 Renderer::Stats Renderer::take_stats() {
     std::lock_guard lk(mutex_);
-    Stats s = stats_;
-    stats_.peak = 0;
+    const Stats s = stats_;
+    stats_ = {};  // counts since the last take (the pump sums them per second)
     return s;
 }
 
@@ -377,6 +377,8 @@ uint64_t Renderer::decode(Voice& v, uint64_t count, float* const* dst) {
     const unsigned channels = v.in.channel_count;
     const wire::SampleFormat fmt = v.in.sample_format;
     uint64_t produced = 0;
+    bool ended = false;  // an end of stream stopped it (not a queue run dry)
+    const bool was_playing = v.played > 0;
     while (produced < count) {
         skip_empty(v);
         if (!v.valid[v.index]) break;
@@ -422,8 +424,13 @@ uint64_t Renderer::decode(Voice& v, uint64_t count, float* const* dst) {
         }
         const bool eos = b.end_of_stream;
         finish_buffer(v);
-        if (eos) break;  // the rest of this frame is silence
+        if (eos) {  // the rest of this frame is silence
+            ended = true;
+            break;
+        }
     }
+    // The client's queue ran dry mid-stream: a gap in the sound (the game was late with its next buffer).
+    if (produced < count && !ended && was_playing) stats_.starved++;
     return produced;
 }
 

@@ -7,6 +7,7 @@
 #include "nx/audio/hle.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -97,6 +98,25 @@ void capture(const int16_t* pcm, size_t frames, int channels, unsigned rate) {
         g_capture->write(pcm, frames);
 }
 
+// TOAD_AUDIO_TRACE=1: the voices' setup and wave buffers in the log ("audio trace:"), up to kTraceLines lines,
+// each with the pump's frame count, to see what the game queues and when.
+constexpr int kTraceLines = 4000;
+std::atomic<uint64_t> g_frames{0};
+std::atomic<int> g_trace_left{-1};
+
+bool tracing() {
+    int left = g_trace_left.load(std::memory_order_relaxed);
+    if (left < 0) {
+        const char* t = std::getenv("TOAD_AUDIO_TRACE");
+        left = t && *t && *t != '0' ? kTraceLines : 0;
+        g_trace_left.store(left, std::memory_order_relaxed);
+    }
+    if (left == 0) return false;
+    g_trace_left.fetch_sub(1, std::memory_order_relaxed);
+    return true;
+}
+unsigned long long frames_now() { return static_cast<unsigned long long>(g_frames.load(std::memory_order_relaxed)); }
+
 FramePump& pump();
 
 // Once a second of frames: what the mixer did and cost (the log's "audio:" lines).
@@ -109,21 +129,24 @@ void log_stats(FramePump::Stats& total, uint64_t& logged) {
     total.aux_underruns += s.aux_underruns;
     total.late_updates += s.late_updates;
     total.stalled += s.stalled;
+    total.starved += s.starved;
     const double frame_us = 5000.0;  // 240 samples at 48 kHz, the game's frame
     const double avg = s.render_us / double(s.frames);
     const double peak_db = s.peak > 0 ? 20.0 * std::log10(double(s.peak) / 32768.0) : -999.0;
     nx::log("audio: %llu frames: render avg %.0f us max %.0f us (%.1f%% of a frame), voices/frame %.1f, peak %.1f dBFS, "
-            "aux underruns %llu, buffers %llu; paced %llu stalled %llu late updates %llu",
+            "aux underruns %llu, buffers %llu, starved voices %llu; paced %llu stalled %llu late updates %llu",
             static_cast<unsigned long long>(s.frames), avg, s.render_us_max, 100.0 * avg / frame_us,
             double(s.voices) / double(s.frames), peak_db, static_cast<unsigned long long>(s.aux_underruns),
-            static_cast<unsigned long long>(s.buffers), static_cast<unsigned long long>(s.paced),
+            static_cast<unsigned long long>(s.buffers), static_cast<unsigned long long>(s.starved),
+            static_cast<unsigned long long>(s.paced),
             static_cast<unsigned long long>(s.stalled), static_cast<unsigned long long>(s.late_updates));
     if (++logged % 10 == 0)
-        nx::log("audio: so far %llu frames (%.1f s): render avg %.0f us max %.0f us, aux underruns %llu, stalled %llu, "
-                "late updates %llu",
+        nx::log("audio: so far %llu frames (%.1f s): render avg %.0f us max %.0f us, aux underruns %llu, starved voices "
+                "%llu, stalled %llu, late updates %llu",
                 static_cast<unsigned long long>(total.frames), double(total.frames) * frame_us / 1e6,
                 total.render_us / double(total.frames), total.render_us_max,
-                static_cast<unsigned long long>(total.aux_underruns), static_cast<unsigned long long>(total.stalled),
+                static_cast<unsigned long long>(total.aux_underruns), static_cast<unsigned long long>(total.starved),
+                static_cast<unsigned long long>(total.stalled),
                 static_cast<unsigned long long>(total.late_updates));
 }
 
@@ -135,6 +158,7 @@ FramePump& pump() {
                 std::lock_guard lk(g_lock);
                 out = g_output;
             }
+            g_frames.fetch_add(1, std::memory_order_relaxed);
             capture(pcm, frames, channels, rate);
             if (out) out(pcm, frames, channels, rate);
         },
@@ -237,21 +261,61 @@ void hGetSubMixNodeId(CPU& c) { ret(c, GetSubMixNodeId(p<SubMixType>(c.x[0]))); 
 
 // ---- voices ----
 void hAcquireVoiceSlot(CPU& c) {  // (config, voice, int rate, int channels, SampleFormat, int priority, const void*, size_t)
-    ret_bool(c, AcquireVoiceSlot(p<AudioRendererConfig>(c.x[0]), p<VoiceType>(c.x[1]), int(c.x[2]), int(c.x[3]), int(c.x[4]),
-                                 int(c.x[5]), p<const void>(c.x[6]), c.x[7]));
+    const bool ok = AcquireVoiceSlot(p<AudioRendererConfig>(c.x[0]), p<VoiceType>(c.x[1]), int(c.x[2]), int(c.x[3]),
+                                     int(c.x[4]), int(c.x[5]), p<const void>(c.x[6]), c.x[7]);
+    if (tracing())
+        nx::log("audio trace: f=%llu acquire voice %llx rate %d channels %d format %d priority %d extra %llx/%llu -> %d",
+                frames_now(), static_cast<unsigned long long>(c.x[1]), int(c.x[2]), int(c.x[3]), int(c.x[4]), int(c.x[5]),
+                static_cast<unsigned long long>(c.x[6]), static_cast<unsigned long long>(c.x[7]), ok ? 1 : 0);
+    ret_bool(c, ok);
 }
 void hReleaseVoiceSlot(CPU& c) { ReleaseVoiceSlot(p<AudioRendererConfig>(c.x[0]), p<VoiceType>(c.x[1])); }
 void hIsVoiceValid(CPU& c) { ret_bool(c, IsVoiceValid(p<VoiceType>(c.x[0]))); }
-void hAppendWaveBuffer(CPU& c) { ret_bool(c, AppendWaveBuffer(p<VoiceType>(c.x[0]), p<const WaveBuffer>(c.x[1]))); }
-void hGetReleasedWaveBuffer(CPU& c) { ret(c, reinterpret_cast<uintptr_t>(GetReleasedWaveBuffer(p<VoiceType>(c.x[0])))); }
+void hAppendWaveBuffer(CPU& c) {
+    const auto* b = p<const WaveBuffer>(c.x[1]);
+    const bool ok = AppendWaveBuffer(p<VoiceType>(c.x[0]), b);
+    if (b && tracing()) {
+        int16_t ctx[3] = {};
+        if (b->context && b->context_size >= sizeof ctx) std::memcpy(ctx, p<const void>(b->context), sizeof ctx);
+        nx::log("audio trace: f=%llu append voice %llx buffer %llx size %llu samples %d..%d loop %d eos %d context "
+                "%llx/%llu (%04x %d %d) -> %d",
+                frames_now(), static_cast<unsigned long long>(c.x[0]), static_cast<unsigned long long>(b->buffer),
+                static_cast<unsigned long long>(b->size), b->start_sample_offset, b->end_sample_offset, b->loop ? 1 : 0,
+                b->is_end_of_stream ? 1 : 0, static_cast<unsigned long long>(b->context),
+                static_cast<unsigned long long>(b->context_size), uint16_t(ctx[0]), ctx[1], ctx[2], ok ? 1 : 0);
+    }
+    ret_bool(c, ok);
+}
+void hGetReleasedWaveBuffer(CPU& c) {
+    const WaveBuffer* b = GetReleasedWaveBuffer(p<VoiceType>(c.x[0]));
+    if (b && tracing())
+        nx::log("audio trace: f=%llu released voice %llx buffer %llx", frames_now(), static_cast<unsigned long long>(c.x[0]),
+                static_cast<unsigned long long>(b->buffer));
+    ret(c, reinterpret_cast<uintptr_t>(b));
+}
 void hSetVoiceDestinationFinal(CPU& c) { SetVoiceDestination(p<AudioRendererConfig>(c.x[0]), p<VoiceType>(c.x[1]), p<FinalMixType>(c.x[2])); }
 void hSetVoiceDestinationSub(CPU& c) { SetVoiceDestination(p<AudioRendererConfig>(c.x[0]), p<VoiceType>(c.x[1]), p<SubMixType>(c.x[2])); }
 void hSetVoiceMixVolumeFinal(CPU& c) { SetVoiceMixVolume(p<VoiceType>(c.x[0]), p<FinalMixType>(c.x[1]), f(c, 0), int(c.x[2]), int(c.x[3])); }
 void hSetVoiceMixVolumeSub(CPU& c) { SetVoiceMixVolume(p<VoiceType>(c.x[0]), p<SubMixType>(c.x[1]), f(c, 0), int(c.x[2]), int(c.x[3])); }
 void hSetVoiceVolume(CPU& c) { SetVoiceVolume(p<VoiceType>(c.x[0]), f(c, 0)); }
-void hSetVoicePitch(CPU& c) { SetVoicePitch(p<VoiceType>(c.x[0]), f(c, 0)); }
+void hSetVoicePitch(CPU& c) {
+    static thread_local std::map<uint64_t, float> last;  // the trace: changes only
+    if (g_trace_left.load(std::memory_order_relaxed) != 0) {
+        auto [it, fresh] = last.try_emplace(c.x[0], f(c, 0));
+        if ((fresh || std::fabs(it->second - f(c, 0)) > 1e-4f) && tracing())
+            nx::log("audio trace: f=%llu pitch voice %llx %.6f", frames_now(), static_cast<unsigned long long>(c.x[0]),
+                    double(f(c, 0)));
+        it->second = f(c, 0);
+    }
+    SetVoicePitch(p<VoiceType>(c.x[0]), f(c, 0));
+}
 void hSetVoicePriority(CPU& c) { SetVoicePriority(p<VoiceType>(c.x[0]), int(c.x[1])); }
-void hSetVoicePlayState(CPU& c) { SetVoicePlayState(p<VoiceType>(c.x[0]), PlayState(int32_t(c.x[1]))); }
+void hSetVoicePlayState(CPU& c) {
+    if (tracing())
+        nx::log("audio trace: f=%llu play voice %llx state %d", frames_now(), static_cast<unsigned long long>(c.x[0]),
+                int(int32_t(c.x[1])));
+    SetVoicePlayState(p<VoiceType>(c.x[0]), PlayState(int32_t(c.x[1])));
+}
 void hGetVoicePlayState(CPU& c) { ret(c, uint64_t(uint32_t(GetVoicePlayState(p<VoiceType>(c.x[0]))))); }
 void hSetVoiceBiquadFilterParameter(CPU& c) {
     SetVoiceBiquadFilterParameter(p<VoiceType>(c.x[0]), int(c.x[1]), *p<BiquadFilterParameter>(c.x[2]));

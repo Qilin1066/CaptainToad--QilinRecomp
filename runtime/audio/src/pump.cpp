@@ -64,12 +64,15 @@ void FramePump::rendered(Renderer& r, const int16_t* pcm, size_t frames, int cha
     if (output_) output_(pcm, frames, channels, r.sample_rate());
 }
 
-void FramePump::set_pace(Pace pace) {
+void FramePump::set_pace(Pace pace, std::chrono::milliseconds stall) {
     std::lock_guard lk(lock_);
+    if (!pace_) {  // a new pace counts from 0; a replaced one keeps its count
+        pace_seen_ = -1;
+        pace_moved_ = {};
+        pace_samples_ = 0;
+    }
     pace_ = std::move(pace);
-    pace_seen_ = -1;
-    pace_moved_ = {};
-    pace_samples_ = 0;
+    pace_stall_ = stall;
 }
 
 FramePump::Stats FramePump::take_stats() {
@@ -107,7 +110,7 @@ void FramePump::wait_paced(std::unique_lock<std::mutex>& lk, unsigned rate, unsi
             next_ = {};
             return;
         }
-        if (now - pace_moved_ > kPaceStall) {
+        if (now - pace_moved_ > pace_stall_) {
             if (next_ == clock::time_point{} || now - next_ > kResync) next_ = now;
             if (next_ <= now) {
                 next_ += period;
@@ -187,6 +190,7 @@ int FramePump::tick(bool wait) {
         stats_.voices += rs.voices_played;
         stats_.aux_underruns += rs.aux_underruns;
         stats_.buffers += rs.buffers_released;
+        stats_.starved += rs.starved;
         stats_.peak = std::max(stats_.peak, rs.peak);
         done.push_back(&r);
         count++;

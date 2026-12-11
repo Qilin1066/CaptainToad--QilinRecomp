@@ -681,6 +681,33 @@ void test_pump() {
     }
 }
 
+// A voice whose queue runs dry mid-stream counts as starved; one that reaches its end of stream does not.
+void test_starved() {
+    Fixture f;
+    auto pcm = constant_pcm(300, {1000});
+    VoiceType v{};
+    CHECK(AcquireVoiceSlot(&f.config, &v, 48000, 1, int(wire::SampleFormat::PcmInt16), 0, nullptr, 0), "voice");
+    SetVoiceDestination(&f.config, &v, &f.final_mix);
+    SetVoiceMixVolume(&v, &f.final_mix, 1.0f, 0, 0);
+    WaveBuffer b = wave(pcm.data(), pcm.size() * 2, 300);
+    AppendWaveBuffer(&v, &b);
+    SetVoicePlayState(&v, PlayState_Start);
+    f.update();
+    f.renderer().take_stats();
+    f.frame();  // 240 of 300
+    CHECK(f.renderer().take_stats().starved == 0, "a full frame");
+    f.frame();  // 60, then nothing queued
+    CHECK(f.renderer().take_stats().starved == 1, "ran dry");
+    // The end of a stream is no gap.
+    f.update();
+    while (GetReleasedWaveBuffer(&v)) {}
+    WaveBuffer e = wave(pcm.data(), pcm.size() * 2, 100, true);
+    AppendWaveBuffer(&v, &e);
+    f.update();
+    f.frame();
+    CHECK(f.renderer().take_stats().starved == 0, "end of stream");
+}
+
 // TOAD_AUDIO_CAPTURE's writer: the header and the samples, little-endian.
 void test_wav() {
     const std::string path = (std::filesystem::temp_directory_path() / "toad_audio_test.wav").string();
@@ -714,7 +741,8 @@ void test_paced_pump() {
     pump.attach();
     Fixture f;
     std::atomic<double> guest{0.0};
-    pump.set_pace([&] { return guest.load(); });
+    // A long stall limit first: the host's timers can be coarse, and the guest must be waited for here.
+    pump.set_pace([&] { return guest.load(); }, std::chrono::milliseconds(2000));
     f.update();
     // 1/60 s of guest time is 800 samples: three whole 240-sample frames.
     guest = 1.0 / 60.0;
@@ -741,7 +769,8 @@ void test_paced_pump() {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     s = pump.take_stats();
     CHECK(s.late_updates == 1 && ms >= 15, "late %llu after %.1f ms", static_cast<unsigned long long>(s.late_updates), ms);
-    // The guest's time stands still: past kPaceStall, the host's clock paces the frames (not counted as guest time).
+    // The guest's time stands still: past the stall limit, the host's clock paces the frames (not guest time).
+    pump.set_pace([&] { return guest.load(); }, FramePump::kPaceStall);
     f.update();
     const int before = done;
     for (int i = 0; i < 6; i++) {
@@ -775,6 +804,7 @@ const Test kTests[] = {
     {"memory_pools", test_memory_pools},
     {"performance", test_performance},
     {"pump", test_pump},
+    {"starved", test_starved},
     {"wav", test_wav},
     {"paced_pump", test_paced_pump},
 };
