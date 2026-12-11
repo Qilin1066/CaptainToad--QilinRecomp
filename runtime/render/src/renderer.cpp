@@ -34,6 +34,12 @@ namespace nx::render::detail {
 using qilin::host::Buffer;
 using qilin::host::check;
 
+namespace {
+uint64_t steady_ns() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}  // namespace
+
 void note(int& count, int limit, const char* format, ...) {
     if (count++ >= limit) return;
     va_list args;
@@ -150,6 +156,7 @@ Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(disp
     }
     store_ = std::make_unique<PipelineStore>(gpu_, effective_pipeline_options());
     attach_store(store_.get());
+    timing_ = std::make_unique<FrameTiming>(gpu_, frames_.size());
 }
 
 Replayer::~Replayer() {
@@ -173,13 +180,16 @@ Replayer::~Replayer() {
 void Replayer::begin_frame() {
     Frame& f = frames_[next_frame_];
     if (f.pending) {
+        const uint64_t t0 = timing_->on() ? steady_ns() : 0;
         check(vkWaitForFences(gpu_.device, 1, &f.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        if (timing_->on()) timing_->add_fence(presents_seen_ + 1, steady_ns() - t0);
         reap(f);
     }
     check(vkResetCommandBuffer(f.cmd, 0), "vkResetCommandBuffer");
     auto bi = vk<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(f.cmd, &bi), "vkBeginCommandBuffer");
+    timing_->begin(f.cmd, size_t(&f - frames_.data()), presents_seen_ + 1);
     cur_ = &f;
     dyn_.invalidate();  // a new command buffer holds no dynamic state
     if (!builtins_made_) make_builtins();
@@ -242,6 +252,7 @@ void Replayer::submit_frame(uint64_t ticket) {
         d.pMemoryBarriers = &mb;
         vkCmdPipelineBarrier2(f.cmd, &d);
     }
+    timing_->end(f.cmd, size_t(&f - frames_.data()));
     check(vkEndCommandBuffer(f.cmd), "vkEndCommandBuffer");
     check(vkResetFences(gpu_.device, 1, &f.fence), "vkResetFences");
     auto cbi = vk<VkCommandBufferSubmitInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
@@ -257,6 +268,7 @@ void Replayer::submit_frame(uint64_t ticket) {
 }
 
 void Replayer::reap(Frame& f) {
+    timing_->reaped(size_t(&f - frames_.data()));
     // What the shaders wrote, into guest memory before anyone waiting on the frame goes on (in recorded order).
     for (const Frame::WriteBack& w : f.write_backs) std::memcpy(w.guest, w.data, w.size);
     f.write_backs.clear();
@@ -341,7 +353,21 @@ void Replayer::pump() {
     if (!work.empty()) {
         const uint64_t first = last - work.size() + 1;
         begin_frame();
-        for (size_t k = 0; k < work.size(); ++k) run(work[k], first + k);
+        if (timing_->on()) {
+            for (size_t k = 0; k < work.size(); ++k) {
+                const uint64_t frame = presents_seen_ + 1, t0 = steady_ns();
+                run(work[k], first + k);
+                const uint64_t t1 = steady_ns();
+                if (const auto* p = std::get_if<PresentWork>(&work[k])) {
+                    timing_->add_present(frame, t1 - t0);
+                    if (presents_seen_ + 1 != frame) timing_->presented(frame, t1, p->game);
+                } else {
+                    timing_->add_replay(frame, t1 - t0);
+                }
+            }
+        } else {
+            for (size_t k = 0; k < work.size(); ++k) run(work[k], first + k);
+        }
         submit_frame(last);
     }
     bool waiting = false;
@@ -885,14 +911,22 @@ void submit(std::span<const std::shared_ptr<const CommandList>> lists) {
 
 void present(TextureId texture) {
     Inbox& in = inbox();
+    GameTimes game;
+    game.posted_ns = steady_ns();
+    game.ahead_ns = in.ahead_ns.exchange(0, std::memory_order_relaxed);
+    game.sync_ns = in.sync_ns.exchange(0, std::memory_order_relaxed);
+    game.syncs = in.syncs.exchange(0, std::memory_order_relaxed);
     std::unique_lock lock(in.mutex);
-    in.work.push_back(PresentWork{texture});
+    in.work.push_back(PresentWork{texture, game});
     ++in.queued;
     in.work_ready.notify_one();
     const uint64_t mine = ++in.presents_posted;
     const uint64_t ahead = in.frames_ahead.load(std::memory_order_relaxed);
     if (!in.attached || std::this_thread::get_id() == in.main_thread || mine <= ahead) return;
+    if (in.presents_replayed + ahead >= mine) return;
+    const uint64_t t0 = steady_ns();
     in.done.wait(lock, [&] { return in.presents_replayed + ahead >= mine || !in.attached; });
+    in.ahead_ns.fetch_add(steady_ns() - t0, std::memory_order_relaxed);
 }
 
 void set_anisotropy(float max_anisotropy) {
@@ -919,9 +953,13 @@ void finish() {
         return;
     }
     const uint64_t target = in.queued;
+    in.syncs.fetch_add(1, std::memory_order_relaxed);
+    if (in.completed >= target) return;
+    const uint64_t t0 = steady_ns();
     ++in.waiting;
     in.done.wait(lock, [&] { return in.completed >= target || !in.attached; });
     --in.waiting;
+    in.sync_ns.fetch_add(steady_ns() - t0, std::memory_order_relaxed);
 }
 
 void create_program(ProgramId id, std::span<const ShaderStage> stages) {

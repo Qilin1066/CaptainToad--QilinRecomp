@@ -22,6 +22,7 @@
 #include "qilin/host/vulkan.hpp"
 #include "dynamic_state.hpp"
 #include "texture_data.hpp"
+#include "timing.hpp"
 
 namespace nx::render::detail {
 
@@ -68,6 +69,7 @@ struct SubmitWork {
 };
 struct PresentWork {
     TextureId id;
+    GameTimes game;  // TOAD_GPU_TIMING (timing.hpp)
 };
 struct ProgramWork {
     ProgramId id;
@@ -108,6 +110,8 @@ struct Inbox {
     std::condition_variable work_ready;  // work queued (pump_wait)
     std::atomic<const uint8_t* (*)(uint64_t)> resolve{nullptr};
     std::atomic<float> anisotropy{1.0f};  // set_anisotropy
+    // The game's blocked time since its last present (timing.hpp's GameTimes).
+    std::atomic<uint64_t> ahead_ns{0}, sync_ns{0}, syncs{0};
 };
 Inbox& inbox();
 void post(Work w);
@@ -430,6 +434,7 @@ private:
 
     std::array<GpuImage, 2> shown_{};
     uint32_t shown_next_ = 0;
+    std::unique_ptr<FrameTiming> timing_;  // TOAD_GPU_TIMING
 
     // pipeline.cpp's objects
     std::unordered_map<ProgramId, Program> programs_;

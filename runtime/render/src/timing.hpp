@@ -1,0 +1,76 @@
+#pragma once
+// TOAD_GPU_TIMING: what each frame cost, for measuring (the renderer's main-thread side; renderer.cpp feeds it).
+//
+//   TOAD_GPU_TIMING=1       a summary every 256 presents on stderr
+//   TOAD_GPU_TIMING=<file>  that, and one CSV line a frame in the file
+//
+// A frame is the work between two presents. Per frame:
+// - wall: the main thread's present to present (what the display shows: its jitter is the pacing's);
+// - game: the game's present to present (its thread, posted with the present);
+// - gpu: the GPU's time on the frame's command buffers (timestamps at each one's start and end, summed);
+// - replay: the main thread replaying the frame's work (command lists, textures, programs), present excluded;
+// - present: the main thread's present (copy, the display's blit, the fence waits there);
+// - fence: the main thread waiting for an older command buffer before reusing it;
+// - ahead: the game blocked in its present (more frames ahead of the replay than allowed);
+// - sync: game threads blocked in finish() (nvnSyncWait, nvnQueueFinish), and how many times.
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <vector>
+
+#include "qilin/host/vulkan.hpp"
+
+namespace nx::render::detail {
+
+// The game side's measures, handed over with each present (render.cpp's present()).
+struct GameTimes {
+    uint64_t posted_ns = 0;        // when the game presented (steady clock)
+    uint64_t ahead_ns = 0;         // since its last present: blocked in present()
+    uint64_t sync_ns = 0;          // since its last present: all threads blocked in finish()
+    uint64_t syncs = 0;            // finish() calls
+};
+
+class FrameTiming {
+public:
+    FrameTiming(const qilin::host::Gpu& gpu, size_t slots);
+    ~FrameTiming();
+    FrameTiming(const FrameTiming&) = delete;
+    FrameTiming& operator=(const FrameTiming&) = delete;
+    bool on() const { return on_; }
+
+    // A command buffer in slot `slot` begins (outside any pass) and ends, for frame `frame`.
+    void begin(VkCommandBuffer cmd, size_t slot, uint64_t frame);
+    void end(VkCommandBuffer cmd, size_t slot);
+    void reaped(size_t slot);  // its fence signalled: the timestamps are there
+    void add_replay(uint64_t frame, uint64_t ns) { rec(frame).replay_ns += ns; }
+    void add_present(uint64_t frame, uint64_t ns) { rec(frame).present_ns += ns; }
+    void add_fence(uint64_t frame, uint64_t ns) { rec(frame).fence_ns += ns; }
+    // Frame `frame` presented at `now_ns` (main thread), with the game's measures.
+    void presented(uint64_t frame, uint64_t now_ns, const GameTimes& game);
+
+private:
+    struct Rec {
+        uint64_t wall_ns = 0, game_ns = 0, gpu_ns = 0, replay_ns = 0, present_ns = 0, fence_ns = 0;
+        uint64_t ahead_ns = 0, sync_ns = 0, syncs = 0;
+        uint32_t submits = 0, pending = 0;
+        bool presented = false;
+    };
+    Rec& rec(uint64_t frame) { return recs_[frame]; }
+    void finish(uint64_t frame, const Rec& r);
+    void summary();
+
+    bool on_ = false;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkQueryPool pool_ = VK_NULL_HANDLE;
+    double period_ns_ = 1.0;
+    uint64_t mask_ = ~uint64_t{0};
+    std::vector<uint64_t> slot_frame_;  // the frame each slot's command buffer belongs to
+    std::vector<bool> slot_timed_;
+    std::map<uint64_t, Rec> recs_;
+    uint64_t last_wall_ = 0, last_game_ = 0;
+    FILE* csv_ = nullptr;
+    std::vector<Rec> window_;  // finished frames since the last summary
+    uint64_t window_first_ = 0, window_last_ = 0;
+};
+
+}  // namespace nx::render::detail
