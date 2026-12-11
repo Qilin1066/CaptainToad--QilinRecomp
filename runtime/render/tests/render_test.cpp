@@ -26,10 +26,10 @@ constexpr uint32_t kW = 64, kH = 32;
 constexpr uint32_t kRgba8 = 0x25, kDepth32f = 0x34;
 constexpr TextureId kWindow = 0x1000, kTarget = 0x2000, kTiled = 0x3000, kPitch = 0x4000, kDepth = 0x5000;
 constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000, kBacked = 0x9000,
-                    kCleared = 0xA000, kVisiblePitch = 0xB000, kVisibleTiled = 0xC000;
+                    kCleared = 0xA000, kVisiblePitch = 0xB000, kVisibleTiled = 0xC000, kCubeArray = 0xD000;
 constexpr uint32_t kRgba32f = 0x2e;  // vertex attributes
 constexpr ProgramId kFlat = 1, kTextured = 2, kFill = 3, kInst = 4, kFillBuffer = 5, kBuffer = 6, kSwap = 7,
-                    kCopies = 8;
+                    kCopies = 8, kCube = 9;
 
 int failures = 0;
 
@@ -120,6 +120,7 @@ uint8_t tiled_value(uint32_t x, uint32_t y, int c) {
 // Programs as the shader pack would give them, with the test's own SPIR-V (tests/shaders) and the bindings it uses.
 const nx::gpu::UniformBuffer kTint[] = {{0, 22, 3, 0}};  // fragment c[3]: 18 * 1 + 1 + 3
 const nx::gpu::TextureBinding kTex[] = {{2, 256, nx::gpu::kSampler2D, 0, 0xFFFFFFFFu, 8, 1, 0}};  // bound (-1): c[2]
+const nx::gpu::TextureBinding kCubeTex[] = {{2, 256, nx::gpu::kSamplerCube, 0, 0xFFFFFFFFu, 8, 1, 0}};
 const nx::gpu::StorageBuffer kColour[] = {{1, 0, 0, 0, 0x310, 0}};  // compute storage binding 0: c[0] 0x310
 const nx::gpu::TextureBinding kImg[] = {{3, 0, nx::gpu::kSampler2D, 0, 2, 8, 1, 0}};
 const nx::gpu::TextureBinding kTexelImage[] = {{3, 32, nx::gpu::kSamplerBuffer, 0, 2, 8, 1, 1u << 10}};
@@ -474,6 +475,50 @@ int main() {
                    is(img, 40, 20, 255, 255, 255),
                "feedback: a draw sampling its own target reads it as it was");
     }
+
+    // 9c. A 2D array of six layers sampled as a cube (NVN's texture views allow it; the game's ambient cubes are
+    //     such arrays): its texels, not a stand-in's zeros.
+    {
+        static const nx::gpu::ShaderInfo cube_fs = [] {
+            auto i = info(nx::gpu::Stage::fragment, kCubeFrag);
+            i.textures = kCubeTex;
+            return i;
+        }();
+        static const nx::gpu::ShaderInfo cube_vs = [] {
+            auto i = info(nx::gpu::Stage::vertex, kFlatVert);
+            i.input_mask = 3;
+            return i;
+        }();
+        const ShaderStage cube[] = {{&cube_vs, nullptr}, {&cube_fs, nullptr}};
+        create_program(kCube, cube);
+    }
+    std::vector<uint8_t> faces(8192);  // 4x4 texels a layer, one GOB each (and room to spare): all green
+    for (size_t k = 0; k < faces.size(); k += 4) faces[k] = 0, faces[k + 1] = 255, faces[k + 2] = 0, faces[k + 3] = 255;
+    TextureDesc cd;
+    cd.nvn_format = kRgba8;
+    cd.dim = Dim::D2Array;
+    cd.width = cd.height = 4;
+    cd.depth = 6;
+    cd.memory = faces.data();
+    cd.storage_size = faces.size();
+    create_texture(kCubeArray, cd);
+    register_texture(1, 7, kCubeArray, view);
+    run(with_setup({
+        BindProgram{kCube},
+        SetTexturePool{1},
+        SetSamplerPool{2},
+        BindTexture{nx::gpu::Stage::fragment, 0, 7 | 3u << 20},
+        Draw{7, 12, 4, 0, 1},
+    }));
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 0, 255, 0) && is(img, 40, 20, 0, 255, 0), "cube: a 2D array of six layers sampled as one");
+    }
+    destroy_program(kCube);
+    destroy_texture(kCubeArray);
 
     // 10. A masked clear (green only over blue: cyan), then a dispatch filling a 16x16 image (its left half the
     //     colour in a storage buffer, magenta; its right half cyan) copied into the corner.
