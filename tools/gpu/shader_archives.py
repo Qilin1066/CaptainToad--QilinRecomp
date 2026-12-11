@@ -8,6 +8,7 @@
 Usage:
   python tools/gpu/shader_archives.py census <romfs> [--exefs <dir>]
   python tools/gpu/shader_archives.py extract <romfs> <jobs dir> [--exefs <dir>]
+  python tools/gpu/shader_archives.py programs <romfs> <manifest> [--exefs <dir>]
 
 <romfs> is an extracted RomFS (or any folder of the game's files); <exefs> holds the NSOs (main, sdk), whose
 built-in shaders are found by their magics. The job directory gets code_<key>.bin (the code block as NVN reads
@@ -25,6 +26,10 @@ Containers understood (all nesting followed; .szs Yaz0 and .zs zstd decompressed
   NVN raw program file (*_nvn_shader.bin): u32 control offsets x2, u32 code offsets x2
 Anything else is swept: code blocks (0x12345678/9 + 0x2c zero bytes) are paired with a control section
 (0x98761234) whose fields describe them exactly. Executables are only swept.
+
+`programs` adds to a pipeline manifest (runtime/render/data/pipelines.manifest) a line for every program the
+files pair stages into (a BNSH variation, a raw NVN program file) that the manifest doesn't name yet: its stages'
+keys only, so the renderer builds programs no replay drew ahead too.
 
 Game data never enters the repository: the job directory must be outside it.
 """
@@ -433,6 +438,7 @@ def collect(romfs, exefs, everything=False):
     blocks = {}
     groups = collections.OrderedDict()
     issues = []
+    programs = {}  # the stages' keys in nn::gfx order (vertex, hull, domain, geometry, pixel): first id
     for name, load in game_files(romfs, exefs, everything):
         data = load()
         if struct.pack("<I", CONTROL_MAGIC) not in data and b"Yaz0" != data[:4]:
@@ -444,6 +450,19 @@ def collect(romfs, exefs, everything=False):
         g = groups.setdefault(group, collections.Counter())
         g["files"] += 1
         for x in walk(root):
+            if x.kind in ("BNSH", "NVNRAW"):
+                by_program = collections.OrderedDict()
+                for st in x.stages:
+                    by_program.setdefault(st.id.rsplit("/", 1)[0], []).append(st)
+                for pid, stages in by_program.items():
+                    if any(st.problems for st in stages):
+                        continue
+                    keys = [None] * 5
+                    for st in stages:
+                        if st.kind in STAGES[:5]:
+                            keys[STAGES.index(st.kind)] = st.key
+                    if keys[0] and keys[4]:
+                        programs.setdefault(tuple(keys), pid)
             if x.kind == "SWEEP":
                 g["swept stages"] += len(x.stages)
                 if x.unclaimed_ctrls - len(x.stages) > 0:
@@ -468,7 +487,23 @@ def collect(romfs, exefs, everything=False):
                     # The translator reads +0x6f8..+0x70c (program) and +0x748..+0x758 (work group, shared memory)
                     if have[2][0x6F8:0x70C] != ctrl[0x6F8:0x70C] or have[2][0x748:0x758] != ctrl[0x748:0x758]:
                         issues.append(f"{s.id}: same code as {have[3]}, control fields differ")
-    return blocks, groups, issues
+    return blocks, groups, issues, programs
+
+
+def add_programs(manifest, programs):
+    """Append the programs the manifest doesn't name (after its draws: indices of named programs are kept)."""
+    with open(manifest, encoding="utf-8", newline="") as f:
+        text = f.read()
+    if not text.startswith("toad-pipelines 1"):
+        sys.exit(f"{manifest}: not a pipeline manifest")
+    have = {tuple(None if k == "-" else k for k in line.split()[1:6]) for line in text.splitlines() if line.startswith("p ")}
+    new = [p for p in programs if p not in have]
+    if not text.endswith("\n"):
+        text += "\n"
+    text += "".join("p " + " ".join(k or "-" for k in p) + "\n" for p in new)
+    with open(manifest, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    print(f"{manifest}: {len(programs)} programs in the files, {len(new)} added ({len(have)} named before)")
 
 
 def report(blocks, groups, issues):
@@ -487,14 +522,19 @@ def report(blocks, groups, issues):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=("census", "extract"))
+    ap.add_argument("command", choices=("census", "extract", "programs"))
     ap.add_argument("romfs")
     ap.add_argument("out", nargs="?")
     ap.add_argument("--exefs")
     ap.add_argument("--all", action="store_true", help="every RomFS file, not just the shader folders")
     a = ap.parse_args()
-    blocks, groups, issues = collect(a.romfs, a.exefs, a.all)
+    blocks, groups, issues, programs = collect(a.romfs, a.exefs, a.all)
     report(blocks, groups, issues)
+    if a.command == "programs":
+        if not a.out:
+            sys.exit("programs needs a manifest")
+        add_programs(a.out, programs)
+        return
     if a.command == "extract":
         if not a.out:
             sys.exit("extract needs a job directory")

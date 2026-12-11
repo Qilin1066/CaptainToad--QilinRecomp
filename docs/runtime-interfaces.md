@@ -105,8 +105,9 @@ a compile, on any device. Four things make that so:
   On such a device there is about one pipeline per program and target format.
 - **Built ahead.**
   - `runtime/render/data/pipelines.manifest` is built into the renderer. It is a list of the game's programs
-    (named by their shader keys) and the states they are drawn with, recorded from replays. It holds no shader
-    code and no game data.
+    (named by their shader keys) and the states they are drawn with. It holds no shader code and no game data.
+    The states are recorded from replays (`TOAD_PIPELINE_MANIFEST_OUT`). The programs are those, plus every
+    program the game's shader archives pair stages into (`tools/gpu/shader_archives.py programs`).
   - At start, the manifest, this machine's own record and every compute program are built on all cores but one,
     with a progress bar along the bottom of the picture.
   - A program the manifest names but no replay drew is built in the state most often drawn by programs like it.
