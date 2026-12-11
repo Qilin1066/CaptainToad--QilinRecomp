@@ -552,13 +552,16 @@ void report(const char* what, const Run& r) {
     const PipelineStats& s = r.stats;
     std::printf("pipeline_test: %-34s first frame %7.2f ms (steady %.2f), %d frame(s); built %llu (%.1f ms, slowest "
                 "%.2f), waited %llu, skipped %llu, prewarmed %llu, cache in %llu bytes (%.2f ms), records %llu+%llu, "
-                "dynamic %llu recorded / %llu left out\n",
+                "dynamic %llu recorded / %llu left out; %s (libraries %llu, links %llu, optimized %llu), pixels %016llx\n",
                 what, r.first_ms, r.steady_ms, r.frames, static_cast<unsigned long long>(s.graphics), s.graphics_ms,
                 s.slowest_ms, static_cast<unsigned long long>(s.waited), static_cast<unsigned long long>(s.skipped),
                 static_cast<unsigned long long>(s.prewarmed), static_cast<unsigned long long>(s.cache_loaded_bytes),
                 s.cache_load_ms, static_cast<unsigned long long>(s.record_loaded),
                 static_cast<unsigned long long>(s.recorded), static_cast<unsigned long long>(s.dynamic_recorded),
-                static_cast<unsigned long long>(s.dynamic_skipped));
+                static_cast<unsigned long long>(s.dynamic_skipped), s.library ? "library" : "whole pipelines",
+                static_cast<unsigned long long>(s.libraries), static_cast<unsigned long long>(s.links),
+                static_cast<unsigned long long>(s.optimized),
+                static_cast<unsigned long long>(hash64(r.pixels.data(), r.pixels.size())));
 }
 
 uintmax_t size_of_file(const std::filesystem::path& p) {
