@@ -274,7 +274,18 @@ void hIsVoiceValid(CPU& c) { ret_bool(c, IsVoiceValid(p<VoiceType>(c.x[0]))); }
 void hAppendWaveBuffer(CPU& c) {
     const auto* b = p<const WaveBuffer>(c.x[1]);
     const bool ok = AppendWaveBuffer(p<VoiceType>(c.x[0]), b);
-    if (b && tracing()) {
+    // A full queue: the game tries the same buffer again each frame; the trace shows the first try only.
+    static thread_local std::map<uint64_t, uint64_t> refused;  // voice -> the buffer last refused
+    bool again = false;
+    const bool watching = b && g_trace_left.load(std::memory_order_relaxed) != 0;
+    if (watching && !ok) {
+        auto [it, fresh] = refused.try_emplace(c.x[0], b->buffer);
+        again = !fresh && it->second == b->buffer;
+        it->second = b->buffer;
+    } else if (watching) {
+        refused.erase(c.x[0]);
+    }
+    if (b && !again && tracing()) {
         int16_t ctx[3] = {};
         if (b->context && b->context_size >= sizeof ctx) std::memcpy(ctx, p<const void>(b->context), sizeof ctx);
         nx::log("audio trace: f=%llu append voice %llx buffer %llx size %llu samples %d..%d loop %d eos %d context "
