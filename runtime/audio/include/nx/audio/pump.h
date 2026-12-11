@@ -46,7 +46,7 @@ public:
     // played, aux returns missing, the loudest sample, and under a pace the frames that waited for the guest's time,
     // went by the host's clock (guest stalled), or found the client's update late.
     struct Stats {
-        uint64_t frames = 0, voices = 0, aux_underruns = 0, buffers = 0;
+        uint64_t frames = 0, voices = 0, aux_underruns = 0, buffers = 0, starved = 0;
         uint64_t paced = 0, stalled = 0, late_updates = 0;
         double render_us = 0, render_us_max = 0;
         float peak = 0;
@@ -68,7 +68,8 @@ public:
     // renderers were rendered.
     int tick(bool wait = true);
 
-    void set_pace(Pace pace);
+    // `stall`: how long the guest's time may stand still before the host's clock takes over (tests lengthen it).
+    void set_pace(Pace pace, std::chrono::milliseconds stall = kPaceStall);
     Stats take_stats();
 
     // RendererListener
@@ -100,6 +101,7 @@ private:
     std::chrono::steady_clock::time_point next_{};
     // Paced: samples rendered against the guest's time, and those rendered while it stood still (not counted).
     Pace pace_;
+    std::chrono::milliseconds pace_stall_ = kPaceStall;
     double pace_seen_ = -1;
     std::chrono::steady_clock::time_point pace_moved_{};
     uint64_t pace_samples_ = 0;
