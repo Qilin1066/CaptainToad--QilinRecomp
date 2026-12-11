@@ -296,6 +296,10 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     f2.features.independentBlend = have.independentBlend;
     f2.features.shaderStorageImageWriteWithoutFormat = have.shaderStorageImageWriteWithoutFormat;
     f2.features.shaderStorageImageReadWithoutFormat = have.shaderStorageImageReadWithoutFormat;
+    // Texture gathers with an offset (textureGatherOffset), which translated shaders declare.
+    f2.features.shaderImageGatherExtended = have.shaderImageGatherExtended;
+    if (!have.shaderImageGatherExtended)
+        std::fprintf(stderr, "the graphics device has no shaderImageGatherExtended: gathers with offsets may draw wrongly\n");
     g.geometry_shader = have.geometryShader;
     g.fill_mode_non_solid = have.fillModeNonSolid;
     g.vertex_stores = have.vertexPipelineStoresAndAtomics;

@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "pipeline_store.hpp"
+#include "spirv_patch.hpp"
 
 namespace nx::render::detail {
 
@@ -379,12 +380,18 @@ VkShaderModule PipelineStore::module(const nx::gpu::ShaderInfo& info, const Hash
         std::lock_guard lock(mutex_);
         if (auto it = modules_.find(hash); it != modules_.end()) return it->second;
     }
+    // The pack's code made valid for this device (spirv_patch.hpp).
+    const VkPhysicalDeviceLimits& l = gpu_.properties.limits;
+    const SpirvPatch fixed = patch_spirv(info.spirv, info.stage == Stage::vertex,
+                                         {l.maxClipDistances, l.maxCullDistances, l.maxCombinedClipAndCullDistances});
+    const std::span<const uint32_t> code = fixed.words.empty() ? info.spirv : std::span<const uint32_t>(fixed.words);
     auto ci = vk<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
-    ci.codeSize = info.spirv.size() * 4;
-    ci.pCode = info.spirv.data();
+    ci.codeSize = code.size() * 4;
+    ci.pCode = code.data();
     VkShaderModule m = VK_NULL_HANDLE;
     if (vkCreateShaderModule(gpu_.device, &ci, nullptr, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
     std::lock_guard lock(mutex_);
+    if (fixed.integer_inputs) integer_inputs_[hash] = fixed.integer_inputs;
     const auto [it, fresh] = modules_.emplace(hash, m);
     if (!fresh && m) vkDestroyShaderModule(gpu_.device, m, nullptr);  // another thread made it meanwhile
     return it->second;
@@ -429,6 +436,11 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
         const nx::gpu::ShaderInfo& info = *infos[s];
         t->compute = t->compute || info.stage == Stage::compute;
         t->modules[s] = module(info, t->stage_hashes[s]);
+        if (info.stage == Stage::vertex) {
+            std::lock_guard lock(mutex_);
+            if (auto it = integer_inputs_.find(t->stage_hashes[s]); it != integer_inputs_.end())
+                t->vs_integer_inputs = it->second;
+        }
         t->valid = t->valid && t->modules[s];
         const VkShaderStageFlags bit = stage_bit(info.stage);
         add(t->sets[0], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, bit);  // the support buffer: one for every stage

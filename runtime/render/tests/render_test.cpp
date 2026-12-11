@@ -886,6 +886,27 @@ int main() {
         expect(is(img, 16, 0, 0, 0, 0), "clear texture: nothing outside");
     }
     destroy_texture(kCleared);
+    pump();
+    finish();
+
+    //     A new target of the same size, in the memory the old one's image likely leaves (its frame is done):
+    //     read before anything is drawn into it, it is zeros, not the old one's texels.
+    create_texture(kCleared, target_desc(kRgba8, 16, 16, false));
+    run({
+        SetRenderTargets{{kWindow}, 0, {}},
+        ClearColor{0, {1, 1, 1, 1}, 0xF},
+        CopyTexture{kCleared, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}},
+    });
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 0, 0, 0, 0, 0) && is(img, 8, 8, 0, 0, 0) && is(img, 15, 15, 0, 0, 0),
+               "new texture: zeros until drawn into");
+        expect(is(img, 16, 0, 255, 255, 255), "new texture: nothing outside");
+    }
+    destroy_texture(kCleared);
 
     // 17. Textures in a CPU-visible pool: what the GPU drew goes back into their memory once the frame is done, in
     //     rows `stride` apart for a pitch texture and tiled for a block-linear one (a byte's GOB address).

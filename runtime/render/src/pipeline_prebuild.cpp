@@ -325,7 +325,8 @@ bool PipelineStore::likeliest(const ProgramTemplate& t, PipelineDesc& out) const
 
 PipelineKey PipelineStore::key_for(const ProgramTemplate& t, const PipelineDesc& d) const {
     const nx::gpu::ShaderInfo* vs = t.infos[size_t(nx::gpu::Stage::vertex)];
-    const KeyResult r = make_key(d, predict_targets(d, gpu_), t.content.lo, t.content.hi, vs ? vs->input_mask : 0, gpu_);
+    const KeyResult r = make_key(d, predict_targets(d, gpu_), t.content.lo, t.content.hi, vs ? vs->input_mask : 0,
+                                 t.vs_integer_inputs, gpu_);
     return canonical(r.key, caps_);
 }
 

@@ -337,6 +337,7 @@ private:
     void destroy_image(GpuImage& img);
     void retire(GpuImage& img);
     void barrier(GpuImage& img, VkImageLayout to);
+    void zero_image(GpuImage& img);
     Texture* use(TextureId id);  // made and uploaded: outside a pass only
     void upload(Texture& t);
 

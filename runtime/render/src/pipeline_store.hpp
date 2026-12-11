@@ -189,6 +189,7 @@ struct ProgramTemplate {
     std::array<const nx::gpu::ShaderInfo*, 6> infos{};
     bool valid = false, compute = false;
     std::array<VkShaderModule, 6> modules{};  // the store's (shared with other templates by stage)
+    uint32_t vs_integer_inputs = 0;           // vertex input locations its module declares uint (spirv_patch.hpp)
     std::array<std::vector<SetBinding>, 4> sets;
     std::array<VkDescriptorSetLayout, 4> set_layouts{};
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -339,6 +340,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable built_;  // a graphics or compute entry finished (under mutex_)
     std::unordered_map<Hash128, VkShaderModule, Hash128Hasher> modules_;
+    std::unordered_map<Hash128, uint32_t, Hash128Hasher> integer_inputs_;  // by stage hash, where not 0
     std::unordered_map<Hash128, std::unique_ptr<ProgramTemplate>, Hash128Hasher> templates_;
     std::unordered_map<PipelineKey, std::unique_ptr<GraphicsEntry>, KeyBytesHash, KeyBytesEqual> graphics_;
     std::unordered_map<Hash128, std::vector<GraphicsEntry*>, Hash128Hasher> by_program_;  // graphics_ by program
