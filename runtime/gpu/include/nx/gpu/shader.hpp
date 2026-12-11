@@ -10,9 +10,10 @@
 //   uniform buffer  slot k          = constant bank c[k]: c[0] driver constants, c[1] the program's constant data
 //                                     (ShaderInfo::constant_offset/size in the code block), c[3 + n] the game's
 //                                     uniform buffer binding n (graphics stages)
-//   storage buffer  address_bank/offset = where in c[...] the shader loads the buffer's address: c[0] at
-//                                     0x110 + 0x100 * stage + 0x10 * n is storage binding n (graphics); compute reads
-//                                     uniform blocks at 0x210 + 0x10 * n and storage blocks at 0x310 + 0x10 * n
+//   storage buffer  address_bank/offset = where in c[...] the shader loads the buffer's address, in bytes (the
+//                                     pack holds the translator's word offset; ShaderPack turns it into bytes): c[0]
+//                                     at 0x110 + 0x100 * stage + 0x10 * n is storage binding n (graphics); compute
+//                                     reads uniform blocks at 0x210 + 0x10 * n and storage blocks at 0x310 + 0x10 * n
 //   texture/image   handle_bank/word = the 32-bit word of c[handle_bank] holding the texture handle: c[2] word
 //                                     8 + 2n is sampler binding n; other banks are handles the game wrote into its
 //                                     own uniform buffer (bank 3 + n), to be read from that buffer at draw time
@@ -62,7 +63,7 @@ struct UniformBuffer {
     uint32_t set, binding, slot, flags;  // slot: the constant bank c[slot]
 };
 struct StorageBuffer {
-    uint32_t set, binding, slot, address_bank, address_offset, flags;  // flags bit 0: written
+    uint32_t set, binding, slot, address_bank, address_offset, flags;  // address_offset in bytes; flags bit 0: written
 };
 struct TextureBinding {
     uint32_t set, binding;

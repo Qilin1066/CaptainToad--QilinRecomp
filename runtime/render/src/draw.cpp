@@ -478,6 +478,10 @@ Slice Replayer::storage_slice(const Program& p, const nx::gpu::ShaderInfo& info,
         if (sb.address_offset >= base && (sb.address_offset - base) / 0x10 < 16) {
             const DrawState::Buffer& b = draw_.storage[s][(sb.address_offset - base) / 0x10];
             memory = b.memory, size = b.size;
+        } else if (p.compute && sb.address_offset >= 0x210 && sb.address_offset < 0x310) {
+            // A compute program reading memory through a uniform block's address: that block, as storage.
+            const uint32_t n = (sb.address_offset - 0x210) / 0x10;
+            if (n < 18) memory = draw_.uniforms[s][n].memory, size = draw_.uniforms[s][n].size;
         }
     } else if (sb.address_bank >= 3 && sb.address_bank - 3 < 18) {
         const DrawState::Buffer& u = draw_.uniforms[s][sb.address_bank - 3];
@@ -1071,7 +1075,9 @@ void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) 
     Texture* t = use(targets_.colors[index]);
     if (!t || !(t->gpu.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return;
     GpuImage& img = t->gpu;
-    pass_area_ = {{0, 0}, {img.width, img.height}};
+    const TargetExtent at = target_view(img, targets_.views[index]);
+    if (!at.view) return;
+    pass_area_ = {{0, 0}, {at.width, at.height}};
     const VkRect2D rect = target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
     if (!rect.extent.width || !rect.extent.height) return;
     const Numeric numeric = img.format == t->format.vk ? t->format.numeric : Numeric::float_;
@@ -1079,7 +1085,7 @@ void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) 
     t->drawn = true;
     mark_written(targets_.colors[index], *t);
     trace_event("masked clear", targets_.colors[index]);
-    draw_clear(img.view, img.format, img.samples, numeric, {img.width, img.height}, rect, rgba, mask);
+    draw_clear(at.view, img.format, img.samples, numeric, {at.width, at.height}, rect, rgba, mask);
 }
 
 void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBits samples, Numeric numeric,
@@ -1119,7 +1125,7 @@ VkImageView Replayer::level_view(GpuImage& img, uint32_t level, uint32_t layer) 
     ci.image = img.image;
     ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
     ci.format = img.format;
-    ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, layer, 1};
+    ci.subresourceRange = {img.aspect, level, 1, layer, 1};  // (a depth target's: depth and stencil)
     VkImageView v = VK_NULL_HANDLE;
     if (vkCreateImageView(gpu_.device, &ci, nullptr, &v) != VK_SUCCESS) v = VK_NULL_HANDLE;
     img.views[key] = v;

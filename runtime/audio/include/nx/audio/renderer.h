@@ -69,6 +69,7 @@ public:
         uint64_t frames = 0, voices_played = 0, buffers_released = 0, aux_underruns = 0;
         float peak = 0;  // largest device sink sample since the last take, PCM16 scale
     };
+    // The counts since the last take (each take starts them again from zero).
     Stats take_stats();
 
 private:

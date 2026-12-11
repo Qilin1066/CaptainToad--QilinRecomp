@@ -173,7 +173,7 @@ int main() {
     create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
     create_texture(kDepth, target_desc(kDepth32f, kW, kH, false));
     run({
-        SetRenderTargets{{kWindow}, kDepth},
+        SetRenderTargets{{kWindow}, kDepth, {}},
         SetViewport{0, 0, float(kW), float(kH)},
         SetScissor{whole()},
         ClearColor{0, {1, 0, 0, 1}, 0xF},
@@ -198,12 +198,12 @@ int main() {
     // 2. Copies: a render target cleared blue with a yellow corner, copied at the same size and scaled (a blit).
     create_texture(kTarget, target_desc(kRgba8, 32, 16, false));
     run({
-        SetRenderTargets{{kTarget}, 0},
+        SetRenderTargets{{kTarget}, 0, {}},
         ClearColor{0, {0, 0, 1, 1}, 0xF},
         SetScissor{{0, 0, 4, 4}},
         ClearColor{0, {1, 1, 0, 1}, 0xF},
         SetScissor{whole()},
-        SetRenderTargets{{kWindow}, 0},
+        SetRenderTargets{{kWindow}, 0, {}},
         ClearColor{0, {0, 0, 0, 1}, 0xF},
         CopyTexture{kTarget, kWindow, 0, 0, {0, 0, 32, 16}, {32, 16, 32, 16}},
         CopyTexture{kTarget, kWindow, 0, 0, {0, 0, 8, 8}, {0, 0, 16, 16}},  // 2x: the corner 8x8
@@ -293,7 +293,7 @@ int main() {
     std::atomic<bool> game_done{false};
     std::thread game([&] {
         for (int k = 1; k <= 10; ++k) {
-            run({SetRenderTargets{{kWindow}, 0}, ClearColor{0, {0, float(k) / 10.0f, 0, 1}, 0xF}});
+            run({SetRenderTargets{{kWindow}, 0, {}}, ClearColor{0, {0, float(k) / 10.0f, 0, 1}, 0xF}});
             present(kWindow);
         }
         finish();
@@ -359,7 +359,7 @@ int main() {
     SetDepthStencil depth_less;
     depth_less.depth_test = true, depth_less.depth_func = 2;  // LESS  // count, instances, first vertex, first instance
     const std::vector<Command> setup = {
-        SetRenderTargets{{kWindow}, 0},
+        SetRenderTargets{{kWindow}, 0, {}},
         SetViewport{0, 0, float(kW), float(kH)},
         SetScissor{whole()},
         BindProgram{kFlat},
@@ -396,7 +396,7 @@ int main() {
     //    Then the tint changed inline (UpdateUniformBuffer) and a white quad drawn through a scissor: yellow there
     //    only, the earlier draws keeping the old tint. Then an indirect draw of a cyan corner (yellow-tinted: green).
     run(with_setup({
-        SetRenderTargets{{kWindow}, kDepth},
+        SetRenderTargets{{kWindow}, kDepth, {}},
         ClearColor{0, {0, 0, 0, 1}, 0xF},
         ClearDepthStencil{1.0f, true, 0, 0},
         depth_less,
@@ -482,7 +482,7 @@ int main() {
     register_texture(1, 7, kImage, view);
     alignas(16) float magenta[4] = {1, 0, 1, 1};
     run({
-        SetRenderTargets{{kWindow}, 0},
+        SetRenderTargets{{kWindow}, 0, {}},
         SetScissor{whole()},
         ClearColor{0, {0, 0, 1, 1}, 0xF},
         ClearColor{0, {1, 1, 1, 1}, 0x2},
@@ -525,7 +525,7 @@ int main() {
     const float colours[2][4] = {{1, 0, 0, 1}, {0, 0, 1, 1}};
     alignas(16) float white[4] = {1, 1, 1, 1};
     run({
-        SetRenderTargets{{kWindow}, 0},
+        SetRenderTargets{{kWindow}, 0, {}},
         SetViewport{0, 0, float(kW), float(kH)},
         SetScissor{whole()},
         ClearColor{0, {0, 0, 0, 1}, 0xF},
@@ -586,7 +586,7 @@ int main() {
         expect(std::memcmp(texel_memory.data(), want, 16) == 0, "write-back: the image buffer's texels in memory");
     }
     run({
-        SetRenderTargets{{kWindow}, 0},
+        SetRenderTargets{{kWindow}, 0, {}},
         SetScissor{whole()},
         BindProgram{kBuffer},
         SetTexturePool{1},
@@ -628,7 +628,7 @@ int main() {
            "write-back: the storage buffer in memory");
     create_program(kFlat, flat);
     run({
-        SetRenderTargets{{kWindow}, 0},
+        SetRenderTargets{{kWindow}, 0, {}},
         SetScissor{whole()},
         BindProgram{kFlat},
         BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(swapped), sizeof swapped},
@@ -657,7 +657,7 @@ int main() {
     outline.quad(px(8.5f), py(8.5f), px(24.5f), py(16.5f), 0, 1, 1, 1, 1);   // 0-3
     outline.quad(px(40.5f), py(8.5f), px(56.5f), py(16.5f), 0, 1, 1, 1, 1);  // 4-7
     const std::vector<Command> flat_setup = {
-        SetRenderTargets{{kWindow}, 0},
+        SetRenderTargets{{kWindow}, 0, {}},
         SetViewport{0, 0, float(kW), float(kH)},
         SetScissor{whole()},
         ClearColor{0, {0, 0, 0, 1}, 0xF},
@@ -707,9 +707,9 @@ int main() {
     kd.storage_size = backing.size();
     kd.stride = 64;
     create_texture(kBacked, kd);
-    run({SetRenderTargets{{kBacked}, 0}, SetScissor{whole()}, ClearColor{0, {0, 1, 0, 1}, 0xF}});
+    run({SetRenderTargets{{kBacked}, 0, {}}, SetScissor{whole()}, ClearColor{0, {0, 1, 0, 1}, 0xF}});
     texture_written(kBacked);
-    run({SetRenderTargets{{kWindow}, 0}, ClearColor{0, {0, 0, 0, 1}, 0xF},
+    run({SetRenderTargets{{kWindow}, 0, {}}, ClearColor{0, {0, 0, 0, 1}, 0xF},
          CopyTexture{kBacked, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}}});
     present(kWindow);
     pump();
@@ -740,7 +740,7 @@ int main() {
         clear_texture({0, 0, 16, 16}, words(0, 0, 1, 1), 0xF),
         clear_texture({4, 4, 8, 8}, words(1, 0, 0, 1), 0xF),
         clear_texture({-2, -2, 6, 6}, words(1, 1, 1, 1), 0x2),
-        SetRenderTargets{{kWindow}, 0},
+        SetRenderTargets{{kWindow}, 0, {}},
         ClearColor{0, {0, 0, 0, 1}, 0xF},
         CopyTexture{kCleared, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}},
     });
