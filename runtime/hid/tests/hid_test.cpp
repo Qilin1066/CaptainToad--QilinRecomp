@@ -1,0 +1,602 @@
+// The hid library without the game: the pad, mouse and motion mapping, the vibration file player and graph, and
+// the game's hid and nfp functions called as the game calls them, on a fake pad source.
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+#include "nx/hid/hid.hpp"
+#include "nx/hid/vibration.hpp"
+#include "runtime_stub.hpp"
+
+using namespace nx::hid;
+using qilin::host::MotionReading;
+using qilin::host::PadState;
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const char* what) {
+    std::printf("%s %s\n", ok ? "ok" : "FAIL", what);
+    if (!ok) ++failures;
+}
+bool near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) <= eps; }
+bool near3(Float3 v, float x, float y, float z, float eps = 1e-3f) {
+    return near(v.x, x, eps) && near(v.y, y, eps) && near(v.z, z, eps);
+}
+
+struct Fake : PadSource {
+    PadState pads[4]{};
+    bool present[4] = {true, false, false, false};
+    bool finger = false;
+    float fx = 0, fy = 0;
+    std::vector<MotionReading> motion;
+    bool has_mouse = false, left = false, right = false;
+    float mx = 0, my = 0;
+    int rumbles = 0, rumble_player = -1;
+    float lo = -1, hi = -1;
+
+    PadState pad(int player) const override { return player >= 0 && player < 4 ? pads[player] : PadState{}; }
+    bool touch(float& x, float& y) const override {
+        if (!finger) return false;
+        x = fx, y = fy;
+        return true;
+    }
+    void rumble(int player, float l, float h) override { ++rumbles, rumble_player = player, lo = l, hi = h; }
+    std::vector<MotionReading> take_motion(int player) override {
+        if (player != 0) return {};
+        auto out = motion;
+        motion.clear();
+        return out;
+    }
+    bool connected(int player) const override { return player >= 0 && player < 4 && present[player]; }
+    bool mouse(float& x, float& y, bool& l, bool& r) const override {
+        if (!has_mouse) return false;
+        x = mx, y = my, l = left, r = right;
+        return true;
+    }
+};
+
+nx::CPU cpu{};
+uint64_t hle(const char* name, uint64_t x0 = 0, uint64_t x1 = 0, uint64_t x2 = 0, uint64_t x3 = 0) {
+    nx::HleFn fn = nx::hle_lookup(name);
+    if (!fn) {
+        std::printf("FAIL not registered: %s\n", name);
+        ++failures;
+        return ~0ull;
+    }
+    cpu.x[0] = x0, cpu.x[1] = x1, cpu.x[2] = x2, cpu.x[3] = x3;
+    fn(cpu);
+    return cpu.x[0];
+}
+template <typename T>
+uint64_t addr(T* p) { return reinterpret_cast<uint64_t>(p); }
+
+constexpr const char* kGetHandheld = "_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj";
+constexpr const char* kGetFullKey = "_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj";
+constexpr const char* kGetStyleSet = "_ZN2nn3hid15GetNpadStyleSetERKj";
+constexpr const char* kTouch = "_ZN2nn3hid19GetTouchScreenStateILm1EEEvPNS0_16TouchScreenStateIXT_EEE";
+
+void mapping_tests() {
+    PadState p;
+    p.buttons = qilin::host::kPadA | qilin::host::kPadY | qilin::host::kPadStart;
+    NpadInput in = map_pad(p, kStyleFullKey, NpadJoyHoldType::Vertical, true);
+    check(in.buttons == (kNpadB | kNpadX | kNpadPlus), "face buttons by position: bottom is B, top is X");
+    in = map_pad(p, kStyleFullKey, NpadJoyHoldType::Vertical, false);
+    check(in.buttons == (kNpadA | kNpadY | kNpadPlus), "face buttons by label");
+
+    p = {};
+    p.buttons = qilin::host::kPadUp | qilin::host::kPadLeft | qilin::host::kPadLB | qilin::host::kPadRT;
+    p.stick_buttons = qilin::host::kPadUp;  // the stick pressed Up, the D-pad Left
+    p.left_y = 0.8f;
+    in = map_pad(p, kStyleJoyDual, NpadJoyHoldType::Vertical, true);
+    check(in.buttons == (kNpadLeft | kNpadL | kNpadZR | kNpadStickLUp), "the stick's D-pad bits are its own, not the D-pad's");
+    check(in.left.y == nx::hid::stick_axis(0.8f) && in.left.x == 0, "left stick");
+
+    check(stick_axis(1.0f) == kStickMax && stick_axis(-1.0f) == -kStickMax && stick_axis(2.0f) == kStickMax,
+          "stick range is +-32767, clamped");
+    check(stick_axis(0.5f) == 16384 && stick_axis(0.0f) == 0, "stick scale");
+
+    p = {};
+    p.right_x = -1.0f;
+    in = map_pad(p, kStyleFullKey, NpadJoyHoldType::Vertical, true);
+    check(in.right.x == -kStickMax && (in.buttons & kNpadStickRLeft), "right stick and its direction bit");
+
+    // One Joy-Con held sideways.
+    p = {};
+    p.buttons = qilin::host::kPadA | qilin::host::kPadLB;
+    p.left_x = 1.0f;  // pushed right
+    in = map_pad(p, kStyleJoyRight, NpadJoyHoldType::Horizontal, true);
+    check(in.buttons == (kNpadA | kNpadRightSL | kNpadStickRUp), "sideways Joy-Con (R): bottom button A, LB is SL");
+    check(in.right.x == 0 && in.right.y == kStickMax, "sideways Joy-Con (R): right is its stick's up");
+    p.left_x = 0, p.left_y = 1.0f;  // pushed up
+    in = map_pad(p, kStyleJoyRight, NpadJoyHoldType::Horizontal, true);
+    check(in.right.x == -kStickMax && in.right.y == 0, "sideways Joy-Con (R): up is its stick's left");
+    p.left_x = 1.0f, p.left_y = 0;
+    in = map_pad(p, kStyleJoyLeft, NpadJoyHoldType::Horizontal, true);
+    check(in.buttons == (kNpadLeft | kNpadLeftSL | kNpadStickLDown), "sideways Joy-Con (L): bottom button is Left");
+    check(in.left.x == 0 && in.left.y == -kStickMax, "sideways Joy-Con (L): right is its stick's down");
+    in = map_pad(p, kStyleJoyLeft, NpadJoyHoldType::Vertical, true);
+    check((in.buttons & (kNpadA | kNpadB)) == 0 && in.right.x == 0, "upright Joy-Con (L) has only the left half");
+
+    int32_t x, y;
+    check(touch_point(-1, 1, x, y) && x == 0 && y == 0, "touch: top left is (0, 0)");
+    check(touch_point(1, -1, x, y) && x == 1279 && y == 719, "touch: bottom right is (1279, 719)");
+    check(touch_point(0, 0, x, y) && x == 640 && y == 360, "touch: the middle");
+    check(touch_point(0.5f, 0.5f, x, y) && x == 960 && y == 180, "touch: y goes down");
+    check(!touch_point(1.2f, 0, x, y) && x == 1279, "touch: off the picture, clamped");
+}
+
+void motion_tests() {
+    constexpr float g = 9.80665f, two_pi = 6.2831853f;
+    MotionReading r;
+    r.accel[1] = g;  // lying face up: the push against gravity is out of the face
+    MotionSample s = from_host(r);
+    check(near3(s.acceleration, 0, 0, -1), "accelerometer: face up reads -1 G on z");
+    r = {};
+    r.gyro[1] = two_pi;  // a turn a second about the face's axis, anticlockwise seen from above
+    s = from_host(r);
+    check(near3(s.angular_velocity, 0, 0, 1), "gyro: rad/s about the face's axis to turns/s about z");
+    r = {};
+    r.gyro[2] = two_pi;  // about the axis towards the player
+    s = from_host(r);
+    check(near3(s.angular_velocity, 0, -1, 0), "gyro: the player's axis is -y");
+    r = {};
+    r.gyro[0] = -two_pi / 2;
+    r.accel[2] = g;  // standing on its bottom edge, face to the player
+    s = from_host(r);
+    check(near3(s.angular_velocity, -0.5f, 0, 0) && near3(s.acceleration, 0, 1, 0), "x is shared; upright reads +1 G on y");
+
+    s = from_mouse(0.5f, 0, 0.1f, 0.25f);  // a quarter of the picture's width in 0.1 s
+    check(near3(s.angular_velocity, 0, 0, -0.625f), "mouse right turns about -z (0.0625 turns in 0.1 s)");
+    s = from_mouse(0, 0.5f, 0.1f, 0.25f);
+    check(near(s.angular_velocity.x, 0.625f), "mouse up turns about +x");
+
+    MotionFusion f;
+    MotionSample yaw;
+    yaw.angular_velocity = {0, 0, 0.25f};
+    for (int k = 0; k < 100; ++k) f.update(yaw, 0.01f, false);
+    Float3 d[3];
+    f.direction(d);
+    check(near3(d[0], 0, 1, 0, 1e-2f) && near3(d[2], 0, 0, 1, 1e-2f), "a quarter turn about z: x points along y");
+    check(near(f.angle().z, 0.25f), "angle: turns integrated");
+    check(near3(f.gravity(), 0, 0, -1, 1e-2f), "yaw leaves gravity alone");
+
+    f.reset();
+    MotionSample up;
+    up.acceleration = {0, -1, 0};  // gravity towards its bottom: standing up
+    for (int k = 0; k < 2000; ++k) f.update(up, 0.01f, true);
+    f.direction(d);
+    check(d[1].z > 0.95f, "the accelerometer pulls the orientation to standing up");
+    f.reset();
+    for (int k = 0; k < 2000; ++k) f.update(up, 0.01f, false);
+    f.direction(d);
+    check(near3(d[1], 0, 1, 0), "without correction the accelerometer is ignored");
+}
+
+std::vector<uint8_t> bnvib(const std::vector<std::array<uint8_t, 4>>& samples, int loop_start = -1, int loop_end = 0,
+                           int interval = -1) {
+    std::vector<uint8_t> f;
+    const auto put32 = [&](uint32_t v) { for (int k = 0; k < 4; ++k) f.push_back(uint8_t(v >> (8 * k))); };
+    const uint32_t meta = loop_start < 0 ? 4 : interval < 0 ? 0xc : 0x10;
+    put32(meta);
+    f.push_back(3), f.push_back(0), f.push_back(200), f.push_back(0);
+    if (loop_start >= 0) put32(uint32_t(loop_start)), put32(uint32_t(loop_end));
+    if (interval >= 0) put32(uint32_t(interval));
+    put32(uint32_t(samples.size() * 4));
+    for (const auto& s : samples) f.insert(f.end(), s.begin(), s.end());
+    return f;
+}
+
+void vibration_file_tests() {
+    const uint8_t s0[4] = {255, 0x20, 0, 0x3f};
+    VibrationValue v = decode_vibration_sample(s0);
+    check(near(v.amplitude_low, 1) && near(v.frequency_low, 20) && near(v.amplitude_high, 0) &&
+              near(v.frequency_high, 20 * std::exp2(31.0f / 32), 1e-3f),
+          "sample: amplitude /255, frequency (10 << top 3 bits) * 2^(low 5 bits / 32)");
+    const uint8_t s1[4] = {51, 0x60, 102, 0xa0};
+    v = decode_vibration_sample(s1);
+    check(near(v.amplitude_low, 0.2f) && near(v.frequency_low, 80) && near(v.amplitude_high, 0.4f) && near(v.frequency_high, 320),
+          "sample: the 80 and 320 Hz codes");
+
+    auto file = bnvib({{10, 0, 0, 0}, {20, 0, 0, 0}, {30, 0, 0, 0}});
+    VibrationFile parsed;
+    check(parse_vibration_file(file, parsed) && parsed.info.sample_length == 3 && !parsed.info.is_loop &&
+              parsed.info.loop_end == 3, "file: three samples, no loop");
+    auto bad = file;
+    bad[4] = 2;
+    check(!parse_vibration_file(bad, parsed), "file: another format is refused");
+    bad = file;
+    bad.pop_back();
+    check(!parse_vibration_file(bad, parsed), "file: short data is refused");
+    check(!parse_vibration_file(bnvib({{1, 0, 0, 0}}, 0, 2), parsed), "file: a loop past the end is refused");
+
+    VibrationFilePlayer p;
+    check(p.load(file) && !p.playing(), "player: loaded, stopped");
+    VibrationValue cur = kVibrationNeutral;
+    cur = p.next(cur);
+    check(cur == kVibrationNeutral, "player: nothing until played");
+    p.play();
+    float amps[5];
+    for (float& a : amps) a = (cur = p.next(cur)).amplitude_low * 255.0f;
+    check(near(amps[0], 10) && near(amps[1], 20) && near(amps[2], 30) && near(amps[3], 0) && !p.playing(),
+          "player: the samples in order, then neutral and stopped");
+    check(cur == kVibrationNeutral, "player: neutral at the end");
+
+    VibrationFilePlayer loop;
+    loop.load(bnvib({{10, 0, 0, 0}, {20, 0, 0, 0}, {30, 0, 0, 0}}, 0, 2, 2));
+    loop.play();
+    std::vector<int> seq;
+    cur = kVibrationNeutral;
+    for (int k = 0; k < 9; ++k) seq.push_back(int(std::lround((cur = loop.next(cur)).amplitude_low * 255.0f)));
+    check(seq == std::vector<int>{10, 20, 0, 0, 10, 20, 0, 0, 10}, "player: loop 0..2 with a pause of 2");
+    loop.stop();
+    check(!loop.playing() && loop.next(cur) == cur, "player: stopped keeps its value");
+    loop.set_position(1);
+    loop.play();
+    check(int(std::lround(loop.next(cur).amplitude_low * 255.0f)) == 20, "player: from the position set");
+
+    const VibrationValue a{0.2f, 100, 0.1f, 300}, b{0.6f, 200, 0.05f, 400};
+    const VibrationValue ab[2] = {a, b};
+    v = mix(VibrationMixMode::AmplitudeSum, ab);
+    check(near(v.amplitude_low, 0.8f) && near(v.frequency_low, 175) && near(v.amplitude_high, 0.15f) &&
+              near(v.frequency_high, 1000.0f / 3, 1e-2f), "mix: sum, frequency weighted by amplitude");
+    v = mix(VibrationMixMode::MaxAmplitudePerSubband, ab);
+    check(v == VibrationValue{0.6f, 200, 0.1f, 300}, "mix: the stronger per band");
+    v = mix(VibrationMixMode::MaxAmplitude, ab);
+    check(v == b, "mix: the stronger value whole");
+    check(mix(VibrationMixMode::None, ab) == kVibrationNeutral, "mix: none is neutral");
+    v = modulate(a, {0.5f, 2, 0, 1});
+    check(v == VibrationValue{0.1f, 200, 0, 300}, "modulation scales amplitude and frequency");
+}
+
+void npad_tests(Fake& fake) {
+    Config cfg;
+    cfg.handheld = true;
+    set_config(cfg);
+    reset();
+    const uint32_t handheld = kNpadHandheld, no1 = kNpadNo1;
+    check(hle(kGetStyleSet, addr(&handheld)) == kStyleHandheld, "handheld: the console's npad is the first player");
+    check(hle(kGetStyleSet, addr(&no1)) == 0, "handheld: No1 is a second player, not there");
+
+    fake.pads[0] = {};
+    fake.pads[0].buttons = qilin::host::kPadB | qilin::host::kPadClick;
+    fake.pads[0].left_x = 1.0f;
+    NpadState st[16]{};
+    check(hle(kGetHandheld, addr(st), 16, addr(&handheld)) == 1, "one sample at first");
+    check(st[0].buttons == (kNpadA | kNpadStickLRight) && st[0].left.x == kStickMax, "B (right) is A; the mouse's click isn't a button");
+    check(st[0].attributes == (kNpadConnected | kNpadWired | kNpadLeftConnected | kNpadLeftWired | kNpadRightConnected | kNpadRightWired),
+          "handheld attributes");
+    check(nx::hid_buttons() == st[0].buttons, "hid_buttons is what the game read");
+    hle(kGetHandheld, addr(st), 16, addr(&handheld));
+    fake.pads[0].buttons = 0;
+    check(hle(kGetHandheld, addr(st), 16, addr(&handheld)) == 3, "a sample per read, kept");
+    check(st[0].sampling_number == 3 && st[1].sampling_number == 2 && st[2].sampling_number == 1 && st[0].buttons == kNpadStickLRight &&
+              (st[1].buttons & kNpadA), "newest first");
+    check(hle(kGetHandheld, addr(st), 2, addr(&handheld)) == 2, "no more than asked for");
+    for (int k = 0; k < 20; ++k) hle(kGetHandheld, addr(st), 16, addr(&handheld));
+    check(hle(kGetHandheld, addr(st), 16, addr(&handheld)) == 16, "sixteen kept");
+    check(hle(kGetFullKey, addr(st), 1, addr(&handheld)) == 1 && st[0].attributes == 0 && st[0].buttons == 0,
+          "another style's states read as not connected");
+
+    cfg.handheld = false;
+    set_config(cfg);
+    reset();
+    check(hle(kGetStyleSet, addr(&handheld)) == 0 && hle(kGetStyleSet, addr(&no1)) == kStyleFullKey, "docked: a Pro Controller on No1");
+    hle("_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", kStyleJoyDual | kStyleJoyLeft | kStyleJoyRight);
+    check(hle(kGetStyleSet, addr(&no1)) == kStyleJoyDual, "without Pro Controllers: Joy-Con, as a pair");
+    hle("_ZN2nn3hid30SetNpadJoyAssignmentModeSingleERKj", addr(&no1));
+    check(hle(kGetStyleSet, addr(&no1)) == kStyleJoyRight, "single assignment: one Joy-Con");
+    check(hle("_ZN2nn3hid20GetNpadJoyAssignmentERKj", addr(&no1)) == 1, "assignment read back");
+    const uint32_t no2 = 1;
+    check(hle(kGetStyleSet, addr(&no2)) == 0, "a player without a controller");
+    fake.present[1] = true;
+    check(hle(kGetStyleSet, addr(&no2)) == kStyleJoyDual, "a second controller");
+    hle("_ZN2nn3hid18SwapNpadAssignmentERKjS2_", addr(&no1), addr(&no2));
+    fake.present[1] = false;
+    check(hle(kGetStyleSet, addr(&no2)) == kStyleJoyDual && hle(kGetStyleSet, addr(&no1)) == 0, "swapped: the first player is on No2");
+    reset();
+    const uint32_t ids[] = {kNpadNo1};
+    hle("_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm", addr(ids), 1);
+    check(hle(kGetStyleSet, addr(&no1)) == kStyleFullKey && hle(kGetStyleSet, addr(&handheld)) == 0, "supported ids");
+    hle("_ZN2nn3hid14DisconnectNpadERKj", addr(&no1));
+    check(hle(kGetStyleSet, addr(&no1)) == 0, "disconnected by the game");
+    fake.pads[0].buttons = qilin::host::kPadA;
+    hle(kGetFullKey, addr(st), 1, addr(&no1));
+    check(hle(kGetStyleSet, addr(&no1)) == kStyleFullKey, "a button connects it again");
+    fake.pads[0] = {};
+
+    NpadControllerColor l{}, r{};
+    check(hle("_ZN2nn3hid22GetNpadControllerColorEPNS0_19NpadControllerColorES2_RKj", addr(&l), addr(&r), addr(&no1)) == 0 &&
+              l.main == 0xff2d2d2du, "controller colours");
+
+    uint8_t arg[kControllerSupportArgSize];
+    std::memset(arg, 0xcc, sizeof arg);
+    hle("_ZN2nn3hid20ControllerSupportArg10SetDefaultEv", addr(arg));
+    check(arg[0] == 0 && arg[1] == 4 && arg[2] == 1 && arg[3] == 1 && arg[4] == 1 && arg[5] == 0 && arg[sizeof arg - 1] == 0,
+          "ControllerSupportArg defaults");
+    ControllerSupportResultInfo res{};
+    check(hle("_ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE", addr(&res), addr(arg)) == 0 &&
+              res.player_count == 1 && res.selected_id == kNpadNo1, "controller applet: one player, No1");
+
+    DebugPadState dbg{};
+    hle("_ZN2nn3hid16GetDebugPadStateEPNS0_13DebugPadStateE", addr(&dbg));
+    check(dbg.attributes == 0 && dbg.sampling_number == 1, "no debug pad");
+}
+
+void touch_tests(Fake& fake) {
+    Config cfg;
+    set_config(cfg);
+    reset();
+    TouchScreenState<1> t{};
+    fake.has_mouse = true;
+    fake.mx = 0, fake.my = 0, fake.left = true;
+    hle(kTouch, addr(&t));
+    check(t.count == 1 && t.touches[0].x == 640 && t.touches[0].y == 360 && t.touches[0].attributes == kTouchStart,
+          "mouse press: a touch at the middle, starting");
+    fake.mx = 2.0f;  // dragged off the picture
+    hle(kTouch, addr(&t));
+    check(t.count == 1 && t.touches[0].x == 1279 && t.touches[0].attributes == 0 && t.sampling_number == 2, "dragged off: held at the edge");
+    fake.left = false;
+    hle(kTouch, addr(&t));
+    check(t.count == 0, "released");
+    fake.left = true;
+    hle(kTouch, addr(&t));
+    check(t.count == 0, "a press off the picture isn't a touch");
+    fake.left = false;
+    fake.finger = true, fake.fx = -1, fake.fy = 1;
+    hle(kTouch, addr(&t));
+    check(t.count == 1 && t.touches[0].x == 0 && t.touches[0].y == 0, "a real finger");
+    fake.finger = false;
+    fake.has_mouse = false;
+
+    // The stick pointer: R3 turns it on, the right stick moves it, RB touches.
+    const uint32_t handheld = kNpadHandheld;
+    NpadState st{};
+    float px = 0, py = 0;
+    fake.pads[0].buttons = qilin::host::kPadR3;
+    hle(kGetHandheld, addr(&st), 1, addr(&handheld));
+    check(stick_pointer(px, py) && (st.buttons & kNpadStickR) == 0, "R3 turns the pointer on (and isn't the game's)");
+    fake.pads[0].buttons = 0;
+    fake.pads[0].right_x = 1.0f;
+    hle(kGetHandheld, addr(&st), 1, addr(&handheld));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    hle(kGetHandheld, addr(&st), 1, addr(&handheld));
+    stick_pointer(px, py);
+    check(px > 0.03f && py == 0 && st.right.x == 0, "the right stick moves it (and isn't the game's)");
+    fake.pads[0].right_x = 0;
+    fake.pads[0].buttons = qilin::host::kPadRB;
+    hle(kTouch, addr(&t));
+    int32_t ex, ey;
+    touch_point(px, py, ex, ey);
+    check(t.count == 1 && std::abs(t.touches[0].x - ex) <= 2 && t.touches[0].y == 360, "RB touches where it points");
+    hle(kGetHandheld, addr(&st), 1, addr(&handheld));
+    check((st.buttons & kNpadR) == 0, "RB isn't the game's meanwhile");
+    fake.pads[0].buttons = qilin::host::kPadR3;
+    hle(kGetHandheld, addr(&st), 1, addr(&handheld));
+    fake.pads[0].buttons = qilin::host::kPadRB;
+    hle(kGetHandheld, addr(&st), 1, addr(&handheld));
+    check(!stick_pointer(px, py) && (st.buttons & kNpadR), "R3 again: off, RB is R");
+    fake.pads[0] = {};
+}
+
+void sixaxis_tests(Fake& fake) {
+    Config cfg;
+    set_config(cfg);
+    reset();
+    const uint32_t handheld = kNpadHandheld;
+    uint32_t handles[4]{};
+    check(hle("_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",
+              addr(handles), 4, addr(&handheld), kStyleHandheld) == 2, "handheld: two sensors");
+    check(unpack(handles[0]).style_index == kIndexHandheld && unpack(handles[0]).device == 0 && unpack(handles[1]).device == 1,
+          "handles: style and side");
+    constexpr const char* get = "_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxisSensorHandleE";
+    MotionReading a, b;
+    a.ns = 1'000'000'000, b.ns = 1'005'000'000;
+    a.accel[1] = b.accel[1] = 9.80665f;
+    b.gyro[1] = 6.2831853f;
+    fake.motion = {a, b};
+    SixAxisSensorState s[32]{};
+    check(hle(get, addr(s), 32, addr(&handles[0])) == 2, "two readings, two samples");
+    check(s[0].sampling_number == 2 && s[1].sampling_number == 1, "newest first");
+    check(near3(s[0].angular_velocity, 0, 0, 1) && near3(s[0].acceleration, 0, 0, -1) && s[0].delta_time_ns == 5'000'000,
+          "in the Switch's units, with the readings' interval");
+    check(near(s[0].angle.z, 0.005f) && s[0].attributes == 1, "angle integrated; connected");
+    check(hle(get, addr(s), 32, addr(&handles[1])) == 2, "the other Joy-Con's handle reads the same controller");
+    check(hle("_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", addr(&handles[0])) == 0, "turning isn't at rest");
+
+    // Mouse fallback: right button held, dragged left.
+    reset();
+    fake.pads[0].motion = false;
+    fake.has_mouse = true, fake.right = true, fake.mx = 0, fake.my = 0;
+    hle(get, addr(s), 1, addr(&handles[0]));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    fake.mx = -0.2f;
+    check(hle(get, addr(s), 1, addr(&handles[0])) == 1 && s[0].angular_velocity.z > 0 && s[0].angular_velocity.x == 0,
+          "mouse dragged left turns about +z");
+    check(near(s[0].angle.z, 0.2f * 0.5f * 0.25f, 2e-3f), "by a quarter turn per picture width");
+    check(near3(s[0].acceleration, 0, 0, -1), "acceleration from the orientation: level");
+    fake.has_mouse = false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    check(hle(get, addr(s), 1, addr(&handles[0])) == 1 && near3(s[0].angular_velocity, 0, 0, 0), "released: still");
+
+    uint32_t mode = 2;
+    hle("_ZN2nn3hid25SetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleERKNS0_22GyroscopeZeroDriftModeE", addr(&handles[0]), addr(&mode));
+    check(hle("_ZN2nn3hid25GetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleE", addr(&handles[0])) == 2, "zero drift mode kept");
+    SevenSixAxisSensorState seven{};
+    check(hle("_ZN2nn3hid27GetSevenSixAxisSensorStatesEPNS0_23SevenSixAxisSensorStateEi", addr(&seven), 1) == 1 &&
+              seven.quaternion[3] == 1.0f, "the console's sensor: level");
+}
+
+void vibration_tests(Fake& fake) {
+    Config cfg;
+    set_config(cfg);
+    reset();
+    const uint32_t handheld = kNpadHandheld;
+    uint32_t h[2]{};
+    check(hle("_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",
+              addr(h), 2, addr(&handheld), kStyleHandheld) == 2, "two motors");
+    const VibrationValue v{0.5f, 160, 0.25f, 320};
+    fake.rumbles = 0;
+    hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&h[1]), addr(&v));
+    check(fake.rumbles == 1 && fake.rumble_player == 0 && near(fake.lo, 0.5f) && near(fake.hi, 0.25f), "a value reaches the host's motors");
+    hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&h[1]), addr(&v));
+    check(fake.rumbles == 1, "the same again isn't sent again");
+
+    // writer -> (gain 0.5) -> target, and a player -> target, mixed per band.
+    alignas(16) uint8_t writer[0x40], target[0x48], player[0x80], c1[0x38], c2[0x38];
+    hle("_ZN2nn3hid15VibrationWriterC1Ev", addr(writer));
+    hle("_ZN2nn3hid15VibrationTargetC1Ev", addr(target));
+    hle("_ZN2nn3hid15VibrationPlayerC1Ev", addr(player));
+    hle("_ZN2nn3hid23VibrationNodeConnectionC1EPNS0_13VibrationNodeES3_", addr(c1), addr(writer), addr(target));
+    hle("_ZN2nn3hid23VibrationNodeConnectionC1Ev", addr(c2));
+    hle("_ZN2nn3hid23VibrationNodeConnection7ConnectEPNS0_13VibrationNodeES3_", addr(c2), addr(player), addr(target));
+    check(hle("_ZNK2nn3hid23VibrationNodeConnection14GetDestinationEv", addr(c1)) == addr(target), "connection's destination");
+    const VibrationModulation half{0.5f, 1, 0.5f, 1};
+    hle("_ZN2nn3hid13VibrationNode15SetModulationToEPKS1_RKNS0_19VibrationModulationE", addr(writer), addr(target), addr(&half));
+    hle("_ZNK2nn3hid23VibrationNodeConnection13GetModulationEv", addr(c1));
+    check(cpu.v[0].f32[0] == 0.5f && cpu.v[1].f32[0] == 1.0f, "modulation read back in s0..s3");
+    hle("_ZN2nn3hid15VibrationTarget24SetVibrationDeviceHandleERKNS0_21VibrationDeviceHandleE", addr(target), addr(&h[0]));
+    check(hle("_ZNK2nn3hid15VibrationTarget26IsVibrationDeviceHandleSetEv", addr(target)) == 1, "target has a device");
+    const VibrationValue w{0.8f, 100, 0.2f, 300};
+    hle("_ZN2nn3hid15VibrationWriter5WriteERKNS0_14VibrationValueE", addr(writer), addr(&w));
+    auto file = bnvib({{51, 0x60, 255, 0xa0}, {0, 0x60, 0, 0xa0}});
+    check(hle("_ZN2nn3hid15VibrationPlayer4LoadEPKvm", addr(player), addr(file.data()), file.size()) == 0, "player loads a file");
+    hle("_ZN2nn3hid15VibrationPlayer4PlayEv", addr(player));
+    check(hle("_ZNK2nn3hid15VibrationPlayer9IsPlayingEv", addr(player)) == 1 && player[0x3a] == 1, "playing (and where the SDK keeps it)");
+    VibrationFileInfo info{};
+    cpu.x[8] = addr(&info);
+    hle("_ZNK2nn3hid15VibrationPlayer11GetFileInfoEv", addr(player));
+    check(info.sample_length == 2 && info.sampling_rate == 200, "file info through x8");
+
+    // Both sides were 0.5/0.25 from the value sent before: clear the right one so only the target counts.
+    const VibrationValue zero = kVibrationNeutral;
+    hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&h[1]), addr(&zero));
+    hle("_ZN2nn3hid13VibrationNode6UpdateEv");
+    VibrationValue cur;
+    std::memcpy(&cur, target + 0x18, sizeof cur);
+    check(near(cur.amplitude_low, 0.4f) && near(cur.frequency_low, 100) && near(cur.amplitude_high, 1.0f) && near(cur.frequency_high, 320),
+          "update: writer at half gain and the player's first sample, the stronger per band");
+    check(near(fake.lo, 0.4f) && near(fake.hi, 1.0f), "the target's value reaches the motors");
+    hle("_ZN2nn3hid13VibrationNode6UpdateEv");
+    check(near(fake.lo, 0.4f) && near(fake.hi, 0.1f), "next update: the player's second sample");
+    hle("_ZN2nn3hid14VibrationMixerC1Ev", addr(c2));  // (memory reused: the old connection is gone)
+    hle("_ZN2nn3hid13VibrationNode6UpdateEv");
+    check(near(fake.hi, 0.1f), "a node made over a connection's memory doesn't break the graph");
+    hle("_ZN2nn3hid23VibrationNodeConnection10DisconnectEv", addr(c1));
+    hle("_ZN2nn3hid13VibrationNode6UpdateEv");
+    check(near(fake.lo, 0) && near(fake.hi, 0), "disconnected: nothing reaches the target");
+    hle("_ZN2nn3hid15VibrationTarget26UnsetVibrationDeviceHandleEv", addr(target));
+    check(hle("_ZNK2nn3hid15VibrationTarget26IsVibrationDeviceHandleSetEv", addr(target)) == 0, "target without a device");
+    check(*reinterpret_cast<uint64_t*>(writer) != 0, "objects get a virtual table");
+}
+
+void nfp_tests() {
+    Config cfg;
+    set_config(cfg);
+    reset();
+    check(hle("_ZN2nn3nfp10InitializeEv") == 0, "nfp: initialised");
+    uint32_t dev[2]{};
+    int count = 0;
+    check(hle("_ZN2nn3nfp11ListDevicesEPNS0_12DeviceHandleEPii", addr(dev), addr(&count), 4) == 0 && count == 1 &&
+              dev[0] == kNpadHandheld, "nfp: one reader, the first player's");
+    alignas(8) uint8_t event[0x30]{};
+    stub::calls().clear();
+    check(hle("_ZN2nn3nfp19AttachActivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE", addr(event), addr(dev)) == 0 &&
+              stub::calls().size() == 1 && stub::calls()[0].name == "_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb" &&
+              stub::calls()[0].x0 == addr(event), "nfp: the activate event is made by nn::os (and never signalled)");
+    const uint32_t other[2] = {5, 0};
+    check(hle("_ZN2nn3nfp19AttachActivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE", addr(event), addr(other)) ==
+              kResultNfpDeviceNotFound, "nfp: no other reader");
+    check(hle("_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE", addr(dev)) == 0 &&
+              hle("_ZN2nn3nfp14GetDeviceStateERKNS0_12DeviceHandleE", addr(dev)) == uint32_t(NfpDeviceState::SearchingForTag),
+          "nfp: searching");
+    alignas(8) uint8_t tag[0x58]{};
+    check(hle("_ZN2nn3nfp10GetTagInfoEPNS0_7TagInfoERKNS0_12DeviceHandleE", addr(tag), addr(dev)) == kResultNfpWrongDeviceState &&
+              hle("_ZN2nn3nfp5MountERKNS0_12DeviceHandleENS0_9ModelTypeENS0_11MountTargetE", addr(dev), 0, 3) == kResultNfpWrongDeviceState,
+          "nfp: never a tag");
+    uint32_t npad = 99;
+    check(hle("_ZN2nn3nfp9GetNpadIdEPjRKNS0_12DeviceHandleE", addr(&npad), addr(dev)) == 0 && npad == kNpadHandheld, "nfp: the reader's npad");
+    check(hle("_ZN2nn3nfp13StopDetectionERKNS0_12DeviceHandleE", addr(dev)) == 0 &&
+              hle("_ZN2nn3nfp14GetDeviceStateERKNS0_12DeviceHandleE", addr(dev)) == 0 && hle("_ZN2nn3nfp8FinalizeEv") == 0,
+          "nfp: stopped, finalised");
+}
+
+// Every hid and nfp function the game imports has a host function.
+void coverage_test() {
+    const char* imports[] = {
+        "_ZN2nn3hid26IsSevenSixAxisSensorAtRestEv", "_ZN2nn3hid20ControllerSupportArg10SetDefaultEv",
+        "_ZN2nn3hid24GetSupportedNpadStyleSetEv", "_ZN2nn3hid18SwapNpadAssignmentERKjS2_",
+        "_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj", "_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj",
+        "_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", "_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj",
+        "_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", "_ZN2nn3hid14DisconnectNpadERKj",
+        "_ZN2nn3hid14InitializeNpadEv", "_ZN2nn3hid15GetNpadStyleSetERKj",
+        "_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE",
+        "_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE", "_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE",
+        "_ZN2nn3hid20GetNpadJoyAssignmentERKj",
+        "_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxisSensorHandleE",
+        "_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm",
+        "_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",
+        "_ZN2nn3hid23MergeSingleJoyAsDualJoyERKjS2_",
+        "_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",
+        "_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",
+        "_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE", "_ZN2nn3hid28SetNpadJoyAssignmentModeDualERKj",
+        "_ZN2nn3hid30SetNpadJoyAssignmentModeSingleERKj", "_ZN2nn3hid30SetNpadJoyAssignmentModeSingleERKjNS0_17NpadJoyDeviceTypeE",
+        "_ZN2nn3nfp10InitializeEv", "_ZN2nn3nfp11ListDevicesEPNS0_12DeviceHandleEPii",
+        "_ZN2nn3nfp29AttachAvailabilityChangeEventEPNS_2os15SystemEventTypeE", "_ZN2nn3nfp8FinalizeEv",
+        "_ZN2nn3nfp9GetNpadIdEPjRKNS0_12DeviceHandleE",
+        "_ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE",
+        "_ZN2nn3hid22GetNpadControllerColorEPNS0_19NpadControllerColorES2_RKj", "_ZN2nn3hid17StopSixAxisSensorERKNS0_19SixAxisSensorHandleE",
+        "_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", "_ZN2nn3hid25GetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleE",
+        "_ZN2nn3hid25SetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleERKNS0_22GyroscopeZeroDriftModeE",
+        "_ZN2nn3hid13VibrationNode15SetModulationToEPKS1_RKNS0_19VibrationModulationE", "_ZN2nn3hid13VibrationNode6UpdateEv",
+        "_ZN2nn3hid14VibrationMixer10SetMixModeENS0_16VibrationMixModeE", "_ZN2nn3hid14VibrationMixerC1Ev",
+        "_ZN2nn3hid15VibrationTarget24SetVibrationDeviceHandleERKNS0_21VibrationDeviceHandleE",
+        "_ZN2nn3hid15VibrationTarget26UnsetVibrationDeviceHandleEv", "_ZN2nn3hid15VibrationTargetC1Ev",
+        "_ZN2nn3hid15VibrationWriter5WriteERKNS0_14VibrationValueE", "_ZN2nn3hid15VibrationWriterC1Ev",
+        "_ZN2nn3hid23VibrationNodeConnection10DisconnectEv", "_ZN2nn3hid23VibrationNodeConnection7ConnectEPNS0_13VibrationNodeES3_",
+        "_ZN2nn3hid23VibrationNodeConnectionC1EPNS0_13VibrationNodeES3_", "_ZN2nn3hid23VibrationNodeConnectionC1Ev",
+        "_ZNK2nn3hid15VibrationTarget26IsVibrationDeviceHandleSetEv", "_ZNK2nn3hid23VibrationNodeConnection14GetDestinationEv",
+        "_ZN2nn3hid15VibrationPlayer18SetCurrentPositionEi", "_ZN2nn3hid15VibrationPlayer4LoadEPKvm",
+        "_ZN2nn3hid15VibrationPlayer4PlayEv", "_ZN2nn3hid15VibrationPlayer4StopEv", "_ZN2nn3hid15VibrationPlayer7SetLoopEb",
+        "_ZN2nn3hid15VibrationPlayerC1Ev", "_ZNK2nn3hid15VibrationPlayer11GetFileInfoEv", "_ZNK2nn3hid15VibrationPlayer9IsPlayingEv",
+        "_ZNK2nn3hid23VibrationNodeConnection13GetModulationEv",
+        "_ZN2nn3hid19GetTouchScreenStateILm1EEEvPNS0_16TouchScreenStateIXT_EEE", "_ZN2nn3hid21InitializeTouchScreenEv",
+        "_ZN2nn3hid16GetDebugPadStateEPNS0_13DebugPadStateE", "_ZN2nn3hid18InitializeDebugPadEv",
+        "_ZN2nn3nfp10GetTagInfoEPNS0_7TagInfoERKNS0_12DeviceHandleE", "_ZN2nn3nfp12GetModelInfoEPNS0_9ModelInfoERKNS0_12DeviceHandleE",
+        "_ZN2nn3nfp13StopDetectionERKNS0_12DeviceHandleE", "_ZN2nn3nfp14GetDeviceStateERKNS0_12DeviceHandleE",
+        "_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE",
+        "_ZN2nn3nfp19AttachActivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE",
+        "_ZN2nn3nfp21AttachDeactivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE",
+        "_ZN2nn3nfp5MountERKNS0_12DeviceHandleENS0_9ModelTypeENS0_11MountTargetE", "_ZN2nn3nfp7UnmountERKNS0_12DeviceHandleE",
+        "_ZN2nn3hid32ResetSevenSixAxisSensorTimestampEv", "_ZN2nn3hid22StopSevenSixAxisSensorEv",
+        "_ZN2nn3hid23StartSevenSixAxisSensorEv", "_ZN2nn3hid27GetSevenSixAxisSensorStatesEPNS0_23SevenSixAxisSensorStateEi",
+        "_ZN2nn3hid28InitializeSevenSixAxisSensorEPvm",
+    };
+    int missing = 0;
+    for (const char* name : imports)
+        if (!nx::hle_lookup(name)) std::printf("missing %s\n", name), ++missing;
+    std::printf("%zu imports\n", sizeof imports / sizeof *imports);
+    check(missing == 0 && sizeof imports / sizeof *imports == 79, "all 79 hid and nfp imports registered");
+}
+
+}  // namespace
+
+int main() {
+    Fake fake;
+    set_pad_source(&fake);
+    mapping_tests();
+    motion_tests();
+    vibration_file_tests();
+    npad_tests(fake);
+    touch_tests(fake);
+    sixaxis_tests(fake);
+    vibration_tests(fake);
+    nfp_tests();
+    coverage_test();
+    set_pad_source(nullptr);
+    std::printf("%s\n", failures ? "FAILED" : "all passed");
+    return failures ? 1 : 0;
+}

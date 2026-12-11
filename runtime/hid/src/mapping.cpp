@@ -1,0 +1,134 @@
+#include "nx/hid/hid.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace nx::hid {
+
+using namespace qilin::host;
+
+std::vector<MotionReading> PadSource::take_motion(int) { return {}; }
+bool PadSource::connected(int player) const { return player == 0; }
+bool PadSource::mouse(float&, float&, bool&, bool&) const { return false; }
+bool PadSource::focused() const { return true; }
+
+int32_t stick_axis(float v) {
+    return int32_t(std::lround(std::clamp(v, -1.0f, 1.0f) * float(kStickMax)));
+}
+
+namespace {
+
+// The stick's directions as buttons, past half way (as the console reports them).
+uint64_t stick_directions(AnalogStickState s, uint64_t left, uint64_t up, uint64_t right, uint64_t down) {
+    constexpr int32_t half = kStickMax / 2;
+    uint64_t b = 0;
+    if (s.x < -half) b |= left;
+    if (s.x > half) b |= right;
+    if (s.y > half) b |= up;
+    if (s.y < -half) b |= down;
+    return b;
+}
+
+bool held(const PadState& p, uint32_t bit) { return (p.buttons & bit) != 0; }
+
+}  // namespace
+
+NpadInput map_pad(const PadState& pad, uint32_t style, NpadJoyHoldType hold, bool by_position) {
+    NpadInput in;
+    const uint32_t dpad = pad.buttons & ~pad.stick_buttons;
+    const AnalogStickState ls{stick_axis(pad.left_x), stick_axis(pad.left_y)};
+    const AnalogStickState rs{stick_axis(pad.right_x), stick_axis(pad.right_y)};
+    // The pad's face buttons by where they are (an Xbox pad's names: A bottom, B right, X left, Y top).
+    const bool bottom = held(pad, kPadA), right = held(pad, kPadB), left = held(pad, kPadX), top = held(pad, kPadY);
+    uint64_t& b = in.buttons;
+    const bool single = style == kStyleJoyLeft || style == kStyleJoyRight;
+
+    if (single && hold == NpadJoyHoldType::Horizontal) {
+        // One Joy-Con held sideways: its own buttons and stick turned a quarter, the rail's SL and SR on top.
+        if (style == kStyleJoyLeft) {  // stick on the left, the arrow buttons to its right
+            if (bottom) b |= kNpadLeft;
+            if (right) b |= kNpadDown;
+            if (left) b |= kNpadUp;
+            if (top) b |= kNpadRight;
+            if (held(pad, kPadLB)) b |= kNpadLeftSL;
+            if (held(pad, kPadRB)) b |= kNpadLeftSR;
+            if (held(pad, kPadLT)) b |= kNpadL;
+            if (held(pad, kPadRT)) b |= kNpadZL;
+            if (held(pad, kPadStart) || held(pad, kPadBack)) b |= kNpadMinus;
+            if (held(pad, kPadL3) || held(pad, kPadR3)) b |= kNpadStickL;
+            in.left = {ls.y, -ls.x};
+        } else {  // the buttons on the right, the stick to their left
+            if (bottom) b |= kNpadA;
+            if (right) b |= kNpadX;
+            if (left) b |= kNpadB;
+            if (top) b |= kNpadY;
+            if (held(pad, kPadLB)) b |= kNpadRightSL;
+            if (held(pad, kPadRB)) b |= kNpadRightSR;
+            if (held(pad, kPadLT)) b |= kNpadR;
+            if (held(pad, kPadRT)) b |= kNpadZR;
+            if (held(pad, kPadStart) || held(pad, kPadBack)) b |= kNpadPlus;
+            if (held(pad, kPadL3) || held(pad, kPadR3)) b |= kNpadStickR;
+            in.right = {-ls.y, ls.x};
+        }
+    } else {
+        const bool want_left = style != kStyleJoyRight, want_right = style != kStyleJoyLeft;
+        if (want_right) {
+            if (by_position ? right : bottom) b |= kNpadA;
+            if (by_position ? bottom : right) b |= kNpadB;
+            if (by_position ? top : left) b |= kNpadX;
+            if (by_position ? left : top) b |= kNpadY;
+            if (held(pad, kPadRB)) b |= kNpadR;
+            if (held(pad, kPadRT)) b |= kNpadZR;
+            if (held(pad, kPadStart)) b |= kNpadPlus;
+            if (held(pad, kPadR3)) b |= kNpadStickR;
+            in.right = rs;
+        }
+        if (want_left) {
+            if (dpad & kPadUp) b |= kNpadUp;
+            if (dpad & kPadDown) b |= kNpadDown;
+            if (dpad & kPadLeft) b |= kNpadLeft;
+            if (dpad & kPadRight) b |= kNpadRight;
+            if (held(pad, kPadLB)) b |= kNpadL;
+            if (held(pad, kPadLT)) b |= kNpadZL;
+            if (held(pad, kPadBack)) b |= kNpadMinus;
+            if (held(pad, kPadL3)) b |= kNpadStickL;
+            in.left = ls;
+        }
+    }
+    b |= stick_directions(in.left, kNpadStickLLeft, kNpadStickLUp, kNpadStickLRight, kNpadStickLDown);
+    b |= stick_directions(in.right, kNpadStickRLeft, kNpadStickRUp, kNpadStickRRight, kNpadStickRDown);
+    return in;
+}
+
+bool touch_point(float x, float y, int32_t& px, int32_t& py) {
+    const bool on = std::abs(x) <= 1.0f && std::abs(y) <= 1.0f;
+    x = std::clamp(x, -1.0f, 1.0f);
+    y = std::clamp(y, -1.0f, 1.0f);
+    px = std::clamp(int32_t((x + 1.0f) * 0.5f * float(kTouchWidth)), 0, kTouchWidth - 1);
+    py = std::clamp(int32_t((1.0f - y) * 0.5f * float(kTouchHeight)), 0, kTouchHeight - 1);
+    return on;
+}
+
+namespace {
+constexpr float kGravity = 9.80665f;
+constexpr float kTwoPi = 6.28318530717958647692f;
+}  // namespace
+
+MotionSample from_host(const MotionReading& r) {
+    // The host's axes (x right, y out of the face, z towards the player) to the Switch's (x right, y away from the
+    // player, z out of the face); its accelerometer reports gravity's direction, the host's the push against it.
+    MotionSample s;
+    s.acceleration = {-r.accel[0] / kGravity, r.accel[2] / kGravity, -r.accel[1] / kGravity};
+    s.angular_velocity = {r.gyro[0] / kTwoPi, -r.gyro[2] / kTwoPi, r.gyro[1] / kTwoPi};
+    return s;
+}
+
+MotionSample from_mouse(float dx, float dy, float dt, float turns_per_width) {
+    MotionSample s;
+    if (dt <= 0) return s;
+    const float k = turns_per_width * 0.5f / dt;  // the picture is 2 units wide
+    s.angular_velocity = {dy * k, 0.0f, -dx * k};
+    return s;
+}
+
+}  // namespace nx::hid

@@ -1,0 +1,535 @@
+// The game's vibration imports: device handles and values, and the SDK's node graph (mixers, file players,
+// writers, targets and the connections between them), kept here and run by VibrationNode::Update. The game's
+// objects get the SDK's layout so what it may read inline is right; their virtual functions (destructors and the
+// sample callback) point back here.
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <vector>
+
+#include <nx/runtime.h>
+
+#include "nx/hid/vibration.hpp"
+#include "state.hpp"
+
+namespace nx::hid::detail {
+
+namespace {
+
+namespace L = layout;
+
+enum class Kind { Mixer, Target, Writer, Player, Other };
+
+struct Node {
+    Kind kind = Kind::Other;
+    VibrationMixMode mode = VibrationMixMode::MaxAmplitudePerSubband;
+    VibrationValue current = kVibrationNeutral;
+    std::vector<uint64_t> inputs;  // connections into it
+    bool has_handle = false;
+    uint32_t handle = 0;
+    std::unique_ptr<VibrationFilePlayer> player;
+    uint64_t tick = 0;
+};
+
+struct Connection {
+    uint64_t source = 0, destination = 0;
+    VibrationModulation modulation = kModulationIdentity;
+};
+
+struct Graph {
+    std::map<uint64_t, Node> nodes;
+    std::vector<uint64_t> order;  // as they were made: the order an update visits them
+    std::map<uint64_t, Connection> connections;
+    uint64_t tick = 0;
+    // Each player's two sides' last value (low and high amplitude), and what the host was last told.
+    std::array<std::array<VibrationValue, 2>, kPlayers> sides{};
+    std::array<std::array<float, 2>, kPlayers> told{};
+    std::array<uint64_t, 6> vtables{};
+};
+Graph g_graph;
+
+void put_value(uint64_t a, const VibrationValue& v) { std::memcpy(reinterpret_cast<void*>(a), &v, sizeof v); }
+VibrationValue get_value(uint64_t a) {
+    VibrationValue v;
+    std::memcpy(&v, reinterpret_cast<const void*>(a), sizeof v);
+    return v;
+}
+
+// ---- The host's motors ---------------------------------------------------------------------------------------
+
+void vibrate(uint32_t handle, const VibrationValue& v) {
+    const DeviceHandle h = unpack(handle);
+    const int player = player_of_slot(h.player);
+    if (player < 0 || player >= kPlayers) return;
+    auto& sides = g_graph.sides[size_t(player)];
+    sides[h.device & 1] = v;
+    const float lo = std::clamp(std::max(sides[0].amplitude_low, sides[1].amplitude_low), 0.0f, 1.0f);
+    const float hi = std::clamp(std::max(sides[0].amplitude_high, sides[1].amplitude_high), 0.0f, 1.0f);
+    auto& told = g_graph.told[size_t(player)];
+    if (told[0] == lo && told[1] == hi) return;
+    told = {lo, hi};
+    if (cfg().rumble && source()) source()->rumble(player, lo, hi);
+}
+
+// ---- Objects -------------------------------------------------------------------------------------------------
+
+enum VtableIndex { kVtMixer, kVtTarget, kVtWriter, kVtPlayer, kVtConnection, kVtOther };
+struct VtableNames { const char* d1; const char* d0; const char* sample; };
+constexpr VtableNames kVtableNames[] = {
+    {"_ZN2nn3hid14VibrationMixerD1Ev", "_ZN2nn3hid14VibrationMixerD0Ev",
+     "_ZN2nn3hid14VibrationMixer20OnNextSampleRequiredEPNS0_14VibrationValueEPNS_4util13IntrusiveListINS0_23VibrationNodeConnectionENS4_27IntrusiveListBaseNodeTraitsIS6_S6_EEEE"},
+    {"_ZN2nn3hid15VibrationTargetD1Ev", "_ZN2nn3hid15VibrationTargetD0Ev",
+     "_ZN2nn3hid15VibrationTarget20OnNextSampleRequiredEPNS0_14VibrationValueEPNS_4util13IntrusiveListINS0_23VibrationNodeConnectionENS4_27IntrusiveListBaseNodeTraitsIS6_S6_EEEE"},
+    {"_ZN2nn3hid15VibrationWriterD1Ev", "_ZN2nn3hid15VibrationWriterD0Ev",
+     "_ZN2nn3hid15VibrationWriter20OnNextSampleRequiredEPNS0_14VibrationValueEPNS_4util13IntrusiveListINS0_23VibrationNodeConnectionENS4_27IntrusiveListBaseNodeTraitsIS6_S6_EEEE"},
+    {"_ZN2nn3hid15VibrationPlayerD1Ev", "_ZN2nn3hid15VibrationPlayerD0Ev",
+     "_ZN2nn3hid15VibrationPlayer20OnNextSampleRequiredEPNS0_14VibrationValueEPNS_4util13IntrusiveListINS0_23VibrationNodeConnectionENS4_27IntrusiveListBaseNodeTraitsIS6_S6_EEEE"},
+    {"_ZN2nn3hid23VibrationNodeConnectionD1Ev", "_ZN2nn3hid23VibrationNodeConnectionD0Ev", nullptr},
+    {"_ZN2nn3hid13VibrationNodeD1Ev", "_ZN2nn3hid13VibrationNodeD0Ev", nullptr},
+};
+
+// A class's virtual table in guest memory, its entries this library's functions: {0, 0, D1, D0, sample}.
+uint64_t vtable(VtableIndex index) {
+    uint64_t& vt = g_graph.vtables[size_t(index)];
+    if (!vt) {
+        const VtableNames& n = kVtableNames[index];
+        const uint64_t at = kernel_alloc(0x28, 0x10);
+        if (!at) return 0;
+        st<uint64_t>(at, 0);
+        st<uint64_t>(at + 8, 0);
+        st<uint64_t>(at + 0x10, hle_address(n.d1));
+        st<uint64_t>(at + 0x18, hle_address(n.d0));
+        st<uint64_t>(at + 0x20, n.sample ? hle_address(n.sample) : 0);
+        vt = at + 0x10;
+    }
+    return vt;
+}
+
+void disconnect(uint64_t conn_addr);
+
+void forget_node(uint64_t a) {
+    std::vector<uint64_t> gone;
+    for (const auto& [addr, conn] : g_graph.connections)
+        if (conn.source == a || conn.destination == a) gone.push_back(addr);
+    for (uint64_t conn : gone) disconnect(conn);
+    g_graph.nodes.erase(a);
+    std::erase(g_graph.order, a);
+}
+
+void forget_connection(uint64_t a) {
+    disconnect(a);
+    g_graph.connections.erase(a);
+}
+
+Node& make_node(uint64_t a, Kind kind, VtableIndex vt) {
+    forget_node(a);  // made again where an old one (or a connection) was
+    forget_connection(a);
+    st<uint64_t>(a + L::kVtable, vtable(vt));
+    st<uint64_t>(a + L::kNodeLink, a + L::kNodeLink);
+    st<uint64_t>(a + L::kNodeLink + 8, a + L::kNodeLink);
+    put_value(a + L::kNodeCurrent, kVibrationNeutral);
+    st<uint64_t>(a + L::kNodeInputs, a + L::kNodeInputs);
+    st<uint64_t>(a + L::kNodeInputs + 8, a + L::kNodeInputs);
+    st<uint8_t>(a + L::kNodeSample, 0);
+    Node& n = g_graph.nodes[a];
+    n = Node{};
+    n.kind = kind;
+    g_graph.order.push_back(a);
+    return n;
+}
+
+// A node the game made some other way (or before this library knew it): taken as it is.
+Node& node_at(uint64_t a) {
+    auto it = g_graph.nodes.find(a);
+    if (it != g_graph.nodes.end()) return it->second;
+    Node& n = g_graph.nodes[a];
+    n.current = get_value(a + L::kNodeCurrent);
+    g_graph.order.push_back(a);
+    return n;
+}
+
+void set_current(uint64_t a, Node& n, const VibrationValue& v) {
+    n.current = v;
+    put_value(a + L::kNodeCurrent, v);
+}
+
+void disconnect(uint64_t conn_addr) {
+    auto it = g_graph.connections.find(conn_addr);
+    if (it == g_graph.connections.end()) return;
+    Connection& conn = it->second;
+    if (auto dst = g_graph.nodes.find(conn.destination); dst != g_graph.nodes.end()) std::erase(dst->second.inputs, conn_addr);
+    conn.source = conn.destination = 0;
+    st<uint64_t>(conn_addr + L::kConnectionSource, 0);
+    st<uint64_t>(conn_addr + L::kConnectionDestination, 0);
+}
+
+void connect(uint64_t conn_addr, uint64_t src, uint64_t dst) {
+    disconnect(conn_addr);
+    if (!src || !dst) return;
+    node_at(src);
+    Node& d = node_at(dst);
+    Connection& conn = g_graph.connections[conn_addr];
+    conn.source = src;
+    conn.destination = dst;
+    d.inputs.push_back(conn_addr);
+    st<uint64_t>(conn_addr + L::kConnectionSource, src);
+    st<uint64_t>(conn_addr + L::kConnectionDestination, dst);
+}
+
+void make_connection(uint64_t a) {
+    forget_node(a);
+    disconnect(a);
+    st<uint64_t>(a + L::kVtable, vtable(kVtConnection));
+    st<uint64_t>(a + L::kConnectionLink, a + L::kConnectionLink);
+    st<uint64_t>(a + L::kConnectionLink + 8, a + L::kConnectionLink);
+    st<uint64_t>(a + L::kConnectionSource, 0);
+    st<uint64_t>(a + L::kConnectionDestination, 0);
+    std::memcpy(reinterpret_cast<void*>(a + L::kConnectionModulation), &kModulationIdentity, sizeof kModulationIdentity);
+    g_graph.connections[a] = Connection{};
+}
+
+// ---- Running the graph -----------------------------------------------------------------------------------------
+
+// A node's next value from its inputs' current ones (`v` holds its own current value).
+void compute(Node& n, VibrationValue& v) {
+    std::vector<VibrationValue> inputs;
+    if (n.kind == Kind::Mixer || n.kind == Kind::Target) {
+        for (uint64_t c : n.inputs) {
+            const Connection& conn = g_graph.connections[c];
+            auto src = g_graph.nodes.find(conn.source);
+            if (src != g_graph.nodes.end()) inputs.push_back(modulate(src->second.current, conn.modulation));
+        }
+    }
+    switch (n.kind) {
+    case Kind::Mixer: v = mix(n.mode, inputs); break;
+    case Kind::Target: if (n.has_handle) v = mix(n.mode, inputs); break;
+    case Kind::Player: if (n.player) v = n.player->next(v); break;
+    case Kind::Writer:
+    case Kind::Other: break;
+    }
+}
+
+// Once per update, inputs first (as VibrationNode::SyncSampleNumber).
+void sync(uint64_t a, std::vector<std::pair<uint32_t, VibrationValue>>& sends) {
+    auto it = g_graph.nodes.find(a);
+    if (it == g_graph.nodes.end() || it->second.tick == g_graph.tick) return;
+    it->second.tick = g_graph.tick;
+    const std::vector<uint64_t> inputs = it->second.inputs;
+    for (uint64_t c : inputs) sync(g_graph.connections[c].source, sends);
+    Node& n = g_graph.nodes[a];
+    VibrationValue v = n.current;
+    compute(n, v);
+    set_current(a, n, v);
+    if (n.kind == Kind::Target && n.has_handle) sends.emplace_back(n.handle, v);
+}
+
+// ---- The functions -----------------------------------------------------------------------------------------------
+
+void Update(CPU& c) {  // static VibrationNode::Update()
+    std::lock_guard lk(lock());
+    ++g_graph.tick;
+    std::vector<std::pair<uint32_t, VibrationValue>> sends;
+    const std::vector<uint64_t> order = g_graph.order;
+    for (uint64_t a : order) sync(a, sends);
+    for (const auto& [handle, v] : sends) vibrate(handle, v);
+    c.x[0] = 0;
+}
+
+void MixerC1(CPU& c) {
+    std::lock_guard lk(lock());
+    make_node(c.x[0], Kind::Mixer, kVtMixer);
+    st<uint32_t>(c.x[0] + L::kMixerMode, uint32_t(VibrationMixMode::MaxAmplitudePerSubband));
+}
+void TargetC1(CPU& c) {
+    std::lock_guard lk(lock());
+    make_node(c.x[0], Kind::Target, kVtTarget);
+    st<uint32_t>(c.x[0] + L::kMixerMode, uint32_t(VibrationMixMode::MaxAmplitudePerSubband));
+    st<uint8_t>(c.x[0] + L::kTargetHasHandle, 0);
+    st<uint32_t>(c.x[0] + L::kTargetHandle, 0);
+}
+void TargetC1Handle(CPU& c) {  // VibrationTarget(const VibrationDeviceHandle&)
+    const uint64_t handle_ref = c.x[1];
+    TargetC1(c);
+    std::lock_guard lk(lock());
+    if (!handle_ref) return;
+    Node& n = g_graph.nodes[c.x[0]];
+    n.has_handle = true;
+    n.handle = ld<uint32_t>(handle_ref);
+    st<uint8_t>(c.x[0] + L::kTargetHasHandle, 1);
+    st<uint32_t>(c.x[0] + L::kTargetHandle, n.handle);
+}
+void WriterC1(CPU& c) {
+    std::lock_guard lk(lock());
+    make_node(c.x[0], Kind::Writer, kVtWriter);
+}
+void PlayerC1(CPU& c) {
+    std::lock_guard lk(lock());
+    Node& n = make_node(c.x[0], Kind::Player, kVtPlayer);
+    n.player = std::make_unique<VibrationFilePlayer>();
+    std::memset(reinterpret_cast<void*>(c.x[0] + L::kNodeSample + 1), 0, L::kPlayerSize - L::kNodeSample - 1);
+}
+void ConnectionC1(CPU& c) {
+    std::lock_guard lk(lock());
+    make_connection(c.x[0]);
+}
+void ConnectionC1Nodes(CPU& c) {  // VibrationNodeConnection(VibrationNode* source, VibrationNode* destination)
+    std::lock_guard lk(lock());
+    make_connection(c.x[0]);
+    connect(c.x[0], c.x[1], c.x[2]);
+}
+
+// Destructors (through the virtual tables above): D0 also frees the object, as the guest's operator delete.
+void NodeD1(CPU& c) {
+    std::lock_guard lk(lock());
+    forget_node(c.x[0]);
+}
+void ConnectionD1(CPU& c) {
+    std::lock_guard lk(lock());
+    forget_connection(c.x[0]);
+}
+void free_object(CPU& c, uint64_t a) {
+    static const uint64_t del = find_symbol("_ZdlPv");
+    if (!del) return;
+    c.x[0] = a;
+    call(c, del);
+}
+void NodeD0(CPU& c) {
+    const uint64_t a = c.x[0];
+    NodeD1(c);
+    free_object(c, a);
+}
+void ConnectionD0(CPU& c) {
+    const uint64_t a = c.x[0];
+    ConnectionD1(c);
+    free_object(c, a);
+}
+// OnNextSampleRequired(VibrationValue* value, ConnectionList*): this node's next value from its inputs as they are.
+void OnNextSampleRequired(CPU& c) {
+    std::lock_guard lk(lock());
+    if (!c.x[1]) return;
+    VibrationValue v = get_value(c.x[1]);
+    compute(node_at(c.x[0]), v);
+    put_value(c.x[1], v);
+}
+
+void SetModulationTo(CPU& c) {  // VibrationNode::SetModulationTo(const VibrationNode* destination, const VibrationModulation&)
+    std::lock_guard lk(lock());
+    if (!c.x[2]) return;
+    VibrationModulation m;
+    std::memcpy(&m, reinterpret_cast<const void*>(c.x[2]), sizeof m);
+    for (auto& [addr, conn] : g_graph.connections) {
+        if (conn.source != c.x[0] || conn.destination != c.x[1]) continue;
+        conn.modulation = m;
+        std::memcpy(reinterpret_cast<void*>(addr + L::kConnectionModulation), &m, sizeof m);
+    }
+}
+void SetMixMode(CPU& c) {
+    std::lock_guard lk(lock());
+    const uint32_t mode = uint32_t(c.x[1]);
+    node_at(c.x[0]).mode = mode <= 3 ? VibrationMixMode(mode) : VibrationMixMode::MaxAmplitudePerSubband;
+    st<uint32_t>(c.x[0] + L::kMixerMode, mode);
+}
+
+void Connect(CPU& c) {
+    std::lock_guard lk(lock());
+    if (!g_graph.connections.contains(c.x[0])) g_graph.connections[c.x[0]] = Connection{};
+    connect(c.x[0], c.x[1], c.x[2]);
+}
+void Disconnect(CPU& c) {
+    std::lock_guard lk(lock());
+    disconnect(c.x[0]);
+}
+void GetDestination(CPU& c) {
+    std::lock_guard lk(lock());
+    auto it = g_graph.connections.find(c.x[0]);
+    c.x[0] = it == g_graph.connections.end() ? 0 : it->second.destination;
+}
+void GetModulation(CPU& c) {  // returned in s0..s3
+    std::lock_guard lk(lock());
+    auto it = g_graph.connections.find(c.x[0]);
+    const VibrationModulation m = it == g_graph.connections.end() ? kModulationIdentity : it->second.modulation;
+    const float f[4] = {m.gain_low, m.frequency_ratio_low, m.gain_high, m.frequency_ratio_high};
+    for (int k = 0; k < 4; ++k) {
+        c.v[k] = V128{};
+        c.v[k].f32[0] = f[k];
+    }
+}
+
+void WriterWrite(CPU& c) {  // VibrationWriter::Write(const VibrationValue&)
+    std::lock_guard lk(lock());
+    if (c.x[1]) set_current(c.x[0], node_at(c.x[0]), get_value(c.x[1]));
+}
+
+// The player's state where the SDK keeps it, for whatever reads it inline.
+void mirror_player(uint64_t a, const VibrationFilePlayer& p) {
+    st<uint8_t>(a + L::kPlayerPlaying - 1, p.loaded());
+    st<uint8_t>(a + L::kPlayerPlaying, p.playing());
+    std::memcpy(reinterpret_cast<void*>(a + L::kPlayerFileInfo), &p.info(), sizeof(VibrationFileInfo));
+}
+VibrationFilePlayer* player_at(uint64_t a) {
+    Node& n = node_at(a);
+    if (!n.player) {
+        n.kind = Kind::Player;
+        n.player = std::make_unique<VibrationFilePlayer>();
+    }
+    return n.player.get();
+}
+constexpr uint32_t kResultBadVibrationFile = result(kHidModule, 141);
+
+void PlayerLoad(CPU& c) {  // Load(const void* file, size_t size) -> Result
+    std::lock_guard lk(lock());
+    const uint64_t a = c.x[0];
+    VibrationFilePlayer* p = player_at(a);
+    const bool ok = c.x[1] && p->load({reinterpret_cast<const uint8_t*>(c.x[1]), size_t(c.x[2])});
+    if (ok) set_current(a, node_at(a), kVibrationNeutral);
+    mirror_player(a, *p);
+    c.x[0] = ok ? kResultSuccess : kResultBadVibrationFile;
+}
+void PlayerPlay(CPU& c) {
+    std::lock_guard lk(lock());
+    VibrationFilePlayer* p = player_at(c.x[0]);
+    p->play();
+    mirror_player(c.x[0], *p);
+}
+void PlayerStop(CPU& c) {
+    std::lock_guard lk(lock());
+    VibrationFilePlayer* p = player_at(c.x[0]);
+    if (!p->loaded()) return;
+    p->stop();
+    set_current(c.x[0], node_at(c.x[0]), kVibrationNeutral);
+    mirror_player(c.x[0], *p);
+}
+void PlayerSetLoop(CPU& c) {
+    std::lock_guard lk(lock());
+    player_at(c.x[0])->set_loop((c.x[1] & 1) != 0);
+}
+void PlayerSetCurrentPosition(CPU& c) {
+    std::lock_guard lk(lock());
+    VibrationFilePlayer* p = player_at(c.x[0]);
+    const int position = int(int32_t(uint32_t(c.x[1])));
+    p->set_position(position);
+    if (p->loaded() && p->playing()) set_current(c.x[0], node_at(c.x[0]), p->at(position));
+}
+void PlayerIsPlaying(CPU& c) {
+    std::lock_guard lk(lock());
+    c.x[0] = player_at(c.x[0])->playing();
+}
+void PlayerGetFileInfo(CPU& c) {  // VibrationFileInfo by value, through x8
+    std::lock_guard lk(lock());
+    const VibrationFileInfo info = player_at(c.x[0])->info();
+    if (c.x[8]) std::memcpy(reinterpret_cast<void*>(c.x[8]), &info, sizeof info);
+    c.x[0] = c.x[8];
+}
+
+void TargetSetHandle(CPU& c) {  // SetVibrationDeviceHandle(const VibrationDeviceHandle&)
+    std::lock_guard lk(lock());
+    if (!c.x[1]) return;
+    Node& n = node_at(c.x[0]);
+    n.kind = Kind::Target;
+    n.has_handle = true;
+    n.handle = ld<uint32_t>(c.x[1]);
+    st<uint8_t>(c.x[0] + L::kTargetHasHandle, 1);
+    st<uint32_t>(c.x[0] + L::kTargetHandle, n.handle);
+}
+void TargetUnsetHandle(CPU& c) {
+    std::lock_guard lk(lock());
+    Node& n = node_at(c.x[0]);
+    if (n.has_handle) vibrate(n.handle, kVibrationNeutral);
+    n.has_handle = false;
+    st<uint8_t>(c.x[0] + L::kTargetHasHandle, 0);
+}
+void TargetIsHandleSet(CPU& c) {
+    std::lock_guard lk(lock());
+    c.x[0] = node_at(c.x[0]).has_handle;
+}
+
+// (VibrationDeviceHandle* out, int count, const NpadIdType&, NpadStyleSet) -> int: a left and a right motor, or
+// a single Joy-Con's one.
+void GetVibrationDeviceHandles(CPU& c) {
+    const uint64_t out = c.x[0];
+    const int count = int(c.x[1]);
+    const int slot = id_slot(c.x[2] ? ld<uint32_t>(c.x[2]) : ~0u);
+    const uint32_t style = uint32_t(c.x[3]);
+    if (!out || count < 1 || slot < 0) {
+        c.x[0] = 0;
+        return;
+    }
+    uint8_t dev[2] = {0, 1};
+    int n = 2;
+    if (style == kStyleJoyLeft || style == kStyleJoyRight) {
+        dev[0] = style == kStyleJoyRight ? 1 : 0;
+        n = 1;
+    }
+    n = std::min(n, count);
+    for (int k = 0; k < n; ++k) st<uint32_t>(out + 4 * uint64_t(k), pack({style_index(style), uint8_t(slot), dev[k], 0}));
+    c.x[0] = uint64_t(n);
+}
+void SendVibrationValue(CPU& c) {  // (const VibrationDeviceHandle&, const VibrationValue&)
+    std::lock_guard lk(lock());
+    if (c.x[0] && c.x[1]) vibrate(ld<uint32_t>(c.x[0]), get_value(c.x[1]));
+}
+void InitializeVibrationDevice(CPU& c) { c.x[0] = 0; }
+
+}  // namespace
+
+void reset_vibration() {
+    const auto vtables = g_graph.vtables;  // guest memory, kept
+    g_graph = Graph{};
+    g_graph.vtables = vtables;
+}
+
+}  // namespace nx::hid::detail
+
+namespace nx {
+
+using namespace hid::detail;
+
+NX_HLE("_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", GetVibrationDeviceHandles);
+NX_HLE("_ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE", InitializeVibrationDevice);
+NX_HLE("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", SendVibrationValue);
+NX_HLE("_ZN2nn3hid13VibrationNode6UpdateEv", Update);
+NX_HLE("_ZN2nn3hid13VibrationNode15SetModulationToEPKS1_RKNS0_19VibrationModulationE", SetModulationTo);
+NX_HLE("_ZN2nn3hid14VibrationMixerC1Ev", MixerC1);
+NX_HLE("_ZN2nn3hid14VibrationMixer10SetMixModeENS0_16VibrationMixModeE", SetMixMode);
+NX_HLE("_ZN2nn3hid15VibrationTargetC1Ev", TargetC1);
+NX_HLE("_ZN2nn3hid15VibrationTargetC1ERKNS0_21VibrationDeviceHandleE", TargetC1Handle);
+NX_HLE("_ZN2nn3hid15VibrationTarget24SetVibrationDeviceHandleERKNS0_21VibrationDeviceHandleE", TargetSetHandle);
+NX_HLE("_ZN2nn3hid15VibrationTarget26UnsetVibrationDeviceHandleEv", TargetUnsetHandle);
+NX_HLE("_ZNK2nn3hid15VibrationTarget26IsVibrationDeviceHandleSetEv", TargetIsHandleSet);
+NX_HLE("_ZN2nn3hid15VibrationWriterC1Ev", WriterC1);
+NX_HLE("_ZN2nn3hid15VibrationWriter5WriteERKNS0_14VibrationValueE", WriterWrite);
+NX_HLE("_ZN2nn3hid15VibrationPlayerC1Ev", PlayerC1);
+NX_HLE("_ZN2nn3hid15VibrationPlayer4LoadEPKvm", PlayerLoad);
+NX_HLE("_ZN2nn3hid15VibrationPlayer4PlayEv", PlayerPlay);
+NX_HLE("_ZN2nn3hid15VibrationPlayer4StopEv", PlayerStop);
+NX_HLE("_ZN2nn3hid15VibrationPlayer7SetLoopEb", PlayerSetLoop);
+NX_HLE("_ZN2nn3hid15VibrationPlayer18SetCurrentPositionEi", PlayerSetCurrentPosition);
+NX_HLE("_ZNK2nn3hid15VibrationPlayer9IsPlayingEv", PlayerIsPlaying);
+NX_HLE("_ZNK2nn3hid15VibrationPlayer11GetFileInfoEv", PlayerGetFileInfo);
+NX_HLE("_ZN2nn3hid23VibrationNodeConnectionC1Ev", ConnectionC1);
+NX_HLE("_ZN2nn3hid23VibrationNodeConnectionC1EPNS0_13VibrationNodeES3_", ConnectionC1Nodes);
+NX_HLE("_ZN2nn3hid23VibrationNodeConnection7ConnectEPNS0_13VibrationNodeES3_", Connect);
+NX_HLE("_ZN2nn3hid23VibrationNodeConnection10DisconnectEv", Disconnect);
+NX_HLE("_ZNK2nn3hid23VibrationNodeConnection14GetDestinationEv", GetDestination);
+NX_HLE("_ZNK2nn3hid23VibrationNodeConnection13GetModulationEv", GetModulation);
+// The virtual functions of the objects above (their virtual tables point here).
+NX_HLE("_ZN2nn3hid14VibrationMixerD1Ev", NodeD1);
+NX_HLE("_ZN2nn3hid14VibrationMixerD0Ev", NodeD0);
+NX_HLE("_ZN2nn3hid15VibrationTargetD1Ev", NodeD1);
+NX_HLE("_ZN2nn3hid15VibrationTargetD0Ev", NodeD0);
+NX_HLE("_ZN2nn3hid15VibrationWriterD1Ev", NodeD1);
+NX_HLE("_ZN2nn3hid15VibrationWriterD0Ev", NodeD0);
+NX_HLE("_ZN2nn3hid15VibrationPlayerD1Ev", NodeD1);
+NX_HLE("_ZN2nn3hid15VibrationPlayerD0Ev", NodeD0);
+NX_HLE("_ZN2nn3hid13VibrationNodeD1Ev", NodeD1);
+NX_HLE("_ZN2nn3hid13VibrationNodeD0Ev", NodeD0);
+NX_HLE("_ZN2nn3hid23VibrationNodeConnectionD1Ev", ConnectionD1);
+NX_HLE("_ZN2nn3hid23VibrationNodeConnectionD0Ev", ConnectionD0);
+NX_HLE("_ZN2nn3hid14VibrationMixer20OnNextSampleRequiredEPNS0_14VibrationValueEPNS_4util13IntrusiveListINS0_23VibrationNodeConnectionENS4_27IntrusiveListBaseNodeTraitsIS6_S6_EEEE", OnNextSampleRequired);
+NX_HLE("_ZN2nn3hid15VibrationTarget20OnNextSampleRequiredEPNS0_14VibrationValueEPNS_4util13IntrusiveListINS0_23VibrationNodeConnectionENS4_27IntrusiveListBaseNodeTraitsIS6_S6_EEEE", OnNextSampleRequired);
+NX_HLE("_ZN2nn3hid15VibrationWriter20OnNextSampleRequiredEPNS0_14VibrationValueEPNS_4util13IntrusiveListINS0_23VibrationNodeConnectionENS4_27IntrusiveListBaseNodeTraitsIS6_S6_EEEE", OnNextSampleRequired);
+NX_HLE("_ZN2nn3hid15VibrationPlayer20OnNextSampleRequiredEPNS0_14VibrationValueEPNS_4util13IntrusiveListINS0_23VibrationNodeConnectionENS4_27IntrusiveListBaseNodeTraitsIS6_S6_EEEE", OnNextSampleRequired);
+
+}  // namespace nx
