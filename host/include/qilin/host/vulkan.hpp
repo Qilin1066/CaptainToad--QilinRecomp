@@ -108,6 +108,10 @@ struct Buffer {
     void* mapped = nullptr;
     VkDeviceSize size = 0;
     static Buffer host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
+    // For what the CPU reads back (copies of images and of what shaders wrote): host-cached memory where the device
+    // has it. Plain host-visible memory is often write-combined, and reading it runs at uncached speed (a 1280x720
+    // picture took some 20 ms).
+    static Buffer host_readable(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
     void destroy(const Gpu& gpu);
 };
 struct Image {

@@ -146,7 +146,7 @@ bool Replayer::record_dump(TextureId id, const std::string& name, uint32_t level
             return false;
         }
         d.kind = PendingDump::depth;
-        d.buffer = Buffer::host_visible(gpu_, VkDeviceSize{w} * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        d.buffer = Buffer::host_readable(gpu_, VkDeviceSize{w} * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, level, layer, 1};
         vkCmdCopyImageToBuffer(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.buffer.buffer, 1, &region);
@@ -172,7 +172,7 @@ bool Replayer::record_dump(TextureId id, const std::string& name, uint32_t level
         vkCmdBlitImage(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tmp.image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
         barrier(tmp, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        d.buffer = Buffer::host_visible(gpu_, VkDeviceSize{w} * h * (half ? 8 : 4), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        d.buffer = Buffer::host_readable(gpu_, VkDeviceSize{w} * h * (half ? 8 : 4), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         vkCmdCopyImageToBuffer(cmd, tmp.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.buffer.buffer, 1, &region);
         retire(tmp);

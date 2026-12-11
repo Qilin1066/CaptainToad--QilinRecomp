@@ -360,8 +360,10 @@ private:
                     VkExtent2D extent, VkRect2D rect, const float rgba[4], uint32_t mask);
     void memory_barrier();
     Slice upload_memory(VkDeviceSize size, VkDeviceSize align);
-    // A host-visible buffer of at least `size` from `spare` (no more than twice as large), or a new one.
-    qilin::host::Buffer spare_buffer(std::vector<qilin::host::Buffer>& spare, VkDeviceSize size, VkBufferUsageFlags usage);
+    // A host-visible buffer of at least `size` from `spare` (no more than twice as large), or a new one (host-cached
+    // if `readable`: for what the CPU reads back).
+    qilin::host::Buffer spare_buffer(std::vector<qilin::host::Buffer>& spare, VkDeviceSize size, VkBufferUsageFlags usage,
+                                     bool readable = false);
     Slice copy_guest(const uint8_t* memory, uint64_t size);
     void write_back(const Slice& copy);  // the copy goes back to its guest memory when the frame completes
     VkBufferView texel_view(const TexUse& u);  // a buffer texture's view of its copy (or a stand-in)
