@@ -24,12 +24,13 @@
 #include <thread>
 #include <vector>
 
+#include <csignal>
+#include <exception>
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #elif __has_include(<execinfo.h>)
-#include <csignal>
 #include <execinfo.h>
 #include <unistd.h>
 #endif
@@ -1108,13 +1109,9 @@ void test_renderer(const std::filesystem::path& folder) {
 
 // A crash prints where it happened (the test runs in parallel with others in CI, and a rare crash needs a stack).
 #if defined(_WIN32)
-LONG WINAPI print_crash(EXCEPTION_POINTERS* e) {
-    const EXCEPTION_RECORD& r = *e->ExceptionRecord;
-    std::fprintf(stderr, "pipeline_test: crashed, exception %08lx at %p (thread %lu)\n", r.ExceptionCode,
-                 r.ExceptionAddress, GetCurrentThreadId());
-    if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2)
-        std::fprintf(stderr, "pipeline_test:   %s %p\n", r.ExceptionInformation[0] ? "writing" : "reading",
-                     reinterpret_cast<void*>(r.ExceptionInformation[1]));
+// The calling thread's stack, symbolized; with `stack_top` (a crash's stack pointer), also the code addresses on
+// the stack from there.
+void print_stack(uintptr_t stack_top) {
     // Symbols from the program's PDB where there is one (dbghelp, loaded only now).
     struct Symbol {
         ULONG SizeOfStruct, TypeIndex;
@@ -1165,17 +1162,56 @@ LONG WINAPI print_crash(EXCEPTION_POINTERS* e) {
     void* frames[48];
     const USHORT n = RtlCaptureStackBackTrace(0, 48, frames, nullptr);
     for (USHORT k = 0; k < n; ++k) print("#", k, frames[k]);
-#if defined(_M_X64) || defined(__x86_64__)
     // A jump to nowhere (a null function) leaves nothing to unwind from: the code addresses on its stack instead,
     // the caller's return address first.
-    const auto* stack = reinterpret_cast<void* const*>(e->ContextRecord->Rsp);
-    for (unsigned k = 0, shown = 0; k < 256 && shown < 24; ++k)
+    const auto* stack = reinterpret_cast<void* const*>(stack_top);
+    for (unsigned k = 0, shown = 0; stack && k < 256 && shown < 24; ++k)
         if (print("stack ", k, stack[k])) ++shown;
-#endif
     std::fflush(stderr);
+}
+
+LONG WINAPI print_crash(EXCEPTION_POINTERS* e) {
+    const EXCEPTION_RECORD& r = *e->ExceptionRecord;
+    std::fprintf(stderr, "pipeline_test: crashed, exception %08lx at %p (thread %lu)\n", r.ExceptionCode,
+                 r.ExceptionAddress, GetCurrentThreadId());
+    if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2)
+        std::fprintf(stderr, "pipeline_test:   %s %p\n", r.ExceptionInformation[0] ? "writing" : "reading",
+                     reinterpret_cast<void*>(r.ExceptionInformation[1]));
+#if defined(_M_X64) || defined(__x86_64__)
+    print_stack(uintptr_t(e->ContextRecord->Rsp));
+#else
+    print_stack(0);
+#endif
     return EXCEPTION_CONTINUE_SEARCH;
 }
-void catch_crashes() { SetUnhandledExceptionFilter(print_crash); }
+
+// std::terminate and abort() end the program without an exception the filter sees: their stack too.
+[[noreturn]] void print_terminate() {
+    std::fprintf(stderr, "pipeline_test: std::terminate (thread %lu)", GetCurrentThreadId());
+    if (const std::exception_ptr ex = std::current_exception()) try {
+            std::rethrow_exception(ex);
+        } catch (const std::exception& x) {
+            std::fprintf(stderr, ": %s", x.what());
+        } catch (...) {
+            std::fprintf(stderr, ": an exception");
+        }
+    std::fputc('\n', stderr);
+    print_stack(0);
+    std::_Exit(3);
+}
+
+void print_abort(int) {
+    std::fprintf(stderr, "pipeline_test: abort() (thread %lu)\n", GetCurrentThreadId());
+    print_stack(0);
+    std::_Exit(3);
+}
+
+void catch_crashes() {
+    SetUnhandledExceptionFilter(print_crash);
+    std::set_terminate(print_terminate);
+    std::signal(SIGABRT, print_abort);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // what ran last is in the log, however the run ends
+}
 #elif __has_include(<execinfo.h>)
 void print_crash(int sig) {
     static const char msg[] = "pipeline_test: crashed\n";
