@@ -11,6 +11,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-11
+
+The first release: a Windows download.
+
 ### Start
 
 - **The game files, read from your own dumps** (`tools/switch/nsp.py`): PFS0 containers, NCA headers (AES-XTS) and key areas, title keys, AES-CTR sections, BKTR update patches over the base game's RomFS, RomFS listing and extraction, ExeFS extraction. Keys are read from the files you name, each time, and never written anywhere.
@@ -21,7 +25,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ### Playing
 
-- **The first course plays through to course clear**, from the title screen, on Windows. Most other courses load and render when started directly with `TOAD_START_STAGE` (`tools/stage_list.py` lists them). Known gaps: seven courses draw a black 3D world (the HUD shows), and two freeze on the start wipe.
+- **The first course plays through to course clear**, from the title screen, on Windows. Every course (128, and the 20 picture pages) loads and plays when started directly with `TOAD_START_STAGE` (`tools/stage_list.py` lists them), with no crash or hang. The courses that drew a black 3D world (the colour-grading volume) and the two that froze on the start wipe are fixed.
 - **The console's language and region** (`runtime/src/svc_settings.cpp`): the `set` service answers with the host's language by default, and the language is a setting.
 - **NVN on Vulkan, correctness:**
   - textures keyed by a stable id carried in the game's structs, and living as long as their memory pool;
@@ -36,6 +40,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
   - GPU timestamps;
   - small render targets in CPU-visible memory written back for the game to read (occlusion).
 - **Pipelines:** built ahead on worker threads from a manifest, from an on-disk cache, and as graphics pipeline libraries, with dynamic state where the device has it. No draw waits for a pipeline to compile (`TOAD_PIPELINES`).
+- **A first start without stutter, on every class of device** (with and without pipeline libraries and dynamic state): no draw skipped and no wait for a pipeline in play, from an empty cache. About 155 pipelines are built at boot in 2-4 s; the rest wait only behind a loading screen. The cache is 4-6 MB.
+- **Shaders valid on every device:** under the Vulkan validation layers the attract replay shows no errors. Clip distances within the device's limit; integer vertex formats read through integer inputs (a vertex shader variant per integer-input mask, part of the pipeline key, so the saved pipeline keys are rebuilt once); `shaderImageGatherExtended` and `shaderDrawParameters` enabled where the device has them; new render targets start as zeros; a barrier before the pipeline progress bar's copy.
+- **The lifter's NEON forms on the host's vectors** (`runtime/include/nx/simd.h`): FMLA, FMLS, FRECPS, FRSQRTS, FSQRT and TBL on SSE2 (FMA and SSSE3 where the compiler has them) and on NEON, bit-identical to the lane form; short call-heavy functions keep the plain form. The lift takes half the time.
 - **Performance:** about 4.7 ms a frame in the first course, unpaced, on a desktop GPU, from about 41.5 ms at the first frame. Contributors:
   - only small targets copied back;
   - each sync waits for its own fence;
@@ -54,4 +61,5 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
   - `TOAD_START_STAGE`, `TOAD_STUB_REPORT`, `TOAD_CALL_TRACE`, `TOAD_RENDER_DUMP_INPUTS`, `TOAD_GPU_TIMING`, `TOAD_PACING=off` and `TOAD_AUDIO_CAPTURE`/`TOAD_AUDIO_TRACE`;
   - the lifter's optimisations behind options, with a differential test.
 - **Builds:** the Windows executable is linked at a fixed base, so the guest's memory reservations succeed every start.
+- **Replays that play the same every run:** under `TOAD_REPLAY` the game's threads take turns on the replay clock (`TOAD_REPLAY_THREADS=free` turns this off, for timing).
 - **The lifter held to the architecture** (`tools/tests/cpu_semantics_test.py`): a reference model written from the Arm ARM pseudocode (`tools/tests/cpu_ref.cpp`, decoding the instruction word itself) runs against the lifted code for every floating-point, AdvSIMD and flag-setting operand shape the game uses (505), from random and edge-case inputs. It found and fixed: FRECPE / FRSQRTE returned 1 / x and 1 / sqrt(x) instead of the architecture's 8-bit estimates (`nx::frecpe`, `nx::frsqrte`), so the FRECPS / FRSQRTS refinements the game runs on them came out different from the console; SQRSHRN / SQRSHRUN from 64-bit lanes wrapped instead of saturating near the top of the range; FMAX / FMIN returned the wrong operand's NaN. Neither module changes FPCR's rounding, flush-to-zero or default-NaN modes, so nearest-even without flushing is the whole model.
