@@ -51,6 +51,11 @@ bool deswizzle_box(std::span<const uint8_t> tiled, const Surface& s, const Box& 
 uint32_t mip_block_log2(uint32_t rows_or_slices, uint32_t gob_extent, uint32_t level0_log2);
 // Block height NVN picks for a new texture of `rows` element rows: the smallest that holds it, at most 16 GOBs.
 uint32_t default_block_height_log2(uint32_t rows);
+// Level 0's block height for a texture of `rows` element rows whose builder carries a packaged layout (NVN's
+// NVNpackagedTextureLayout, 8 bytes; 0: none): the offline tiler's choice, bits 0-2 of its first word, which for
+// some heights is below the default (79 rows: 8 GOBs, not 16). Never above the default: one that is sets
+// *too_tall and the default is used.
+uint32_t level0_block_height_log2(uint32_t rows, uint64_t packaged_layout, bool* too_tall = nullptr);
 
 // A whole texture: its mip chain, array layers or 3D depth, where each level sits in the block-linear storage and
 // where it goes in a linear copy (level-major: all layers of level 0, then of level 1, ...; each level starts at a

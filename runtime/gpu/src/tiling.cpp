@@ -176,6 +176,14 @@ uint32_t mip_block_log2(uint32_t rows_or_slices, uint32_t gob_extent, uint32_t l
 
 uint32_t default_block_height_log2(uint32_t rows) { return mip_block_log2(rows, kGobHeight, 4); }
 
+uint32_t level0_block_height_log2(uint32_t rows, uint64_t packaged_layout, bool* too_tall) {
+    const uint32_t rule = default_block_height_log2(rows);
+    const uint32_t named = uint32_t(packaged_layout) & 7;
+    const bool over = packaged_layout && named > rule;
+    if (too_tall) *too_tall = over;
+    return packaged_layout && !over ? named : rule;
+}
+
 TextureLayout describe_texture(const TextureDesc& t) {
     TextureLayout out;
     if (!t.width || !t.height || !t.block_width || !t.block_height || !t.bytes_per_element) return out;

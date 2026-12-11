@@ -676,15 +676,17 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
     if (!mark_.empty()) mark_targets();
     const char* outcome =
         draw_body(nvn_topology, count, instances, first, first_instance, indices, index_type, base_vertex);
-    if (!input_dumps_.empty() && outcome[0] == 'd') dump_inputs(outcome);
-    if (!trace_on_ || targets_.colors.empty() || !targets_.colors[0]) return;
+    const bool dumped = !input_dumps_.empty() && outcome[0] == 'd' && dump_inputs(outcome);
+    if ((!trace_on_ && !dumped) || targets_.colors.empty() || !targets_.colors[0]) return;
     if (outcome[0] == 'd')  // drawn: counted against its targets, for the present trace
         for (TextureId id : targets_.colors)
             if (auto t = textures().find(id); id && t != textures().end()) ++t->second.draws;
     auto t = textures().find(targets_.colors[0]);
     const bool window = t != textures().end() && t->second.desc.window;
     const uint64_t presents = inbox().presents.load(std::memory_order_relaxed);
-    if (window) {
+    if (dumped) {
+        // (traced whatever the budget)
+    } else if (window) {
         if (traced_ >= 8 && (presents & (presents - 1)) != 0) return;
         if (traced_ >= 8 && presents == traced_present_) return;
         ++traced_, traced_present_ = presents;
@@ -719,7 +721,7 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
                                   u.slot == 0 || u.slot == 2 ? "made here" : data ? "bound" : "UNBOUND",
                                   static_cast<unsigned long long>(size));
                     line += buf;
-                    for (uint64_t w = 0; data && w < 20 && (w + 1) * 4 <= size; ++w) {
+                    for (uint64_t w = 0; data && w < (dumped ? 256u : 20u) && (w + 1) * 4 <= size; ++w) {
                         std::snprintf(buf, sizeof buf, " %g", double(ld<float>(data + 4 * w)));
                         line += buf;
                     }
@@ -802,7 +804,7 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
         line += buf;
         if (b.memory && b.size >= uint64_t(a.offset) + 16) {  // the first vertices' first words, as floats
             line += " [";
-            for (uint32_t v = 0; v < 4 && uint64_t(v) * s.stride + a.offset + 8 <= b.size; ++v) {
+            for (uint32_t v = 0; v < (dumped ? 16u : 4u) && uint64_t(v) * s.stride + a.offset + 8 <= b.size; ++v) {
                 const uint8_t* e = b.memory + uint64_t(v) * s.stride + a.offset;
                 std::snprintf(buf, sizeof buf, "%s(%g %g)", v ? " " : "", double(ld<float>(e)), double(ld<float>(e + 4)));
                 line += buf;
@@ -813,7 +815,8 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
     }
     if (indices && index_type == 1) {
         line += "; indices";
-        for (uint32_t k = 0; k < std::min(count, 6u); ++k) line += " " + std::to_string(ld<uint16_t>(indices + 2 * k));
+        for (uint32_t k = 0; k < std::min(count, dumped ? 48u : 6u); ++k)
+            line += " " + std::to_string(ld<uint16_t>(indices + 2 * k));
     }
     std::fprintf(stderr, "%s\n", line.c_str());
 }
