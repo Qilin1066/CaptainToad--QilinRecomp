@@ -27,6 +27,7 @@ target_include_directories(toad_pipeline_test PRIVATE src tests)
 target_link_libraries(toad_pipeline_test PRIVATE toad_render qilin_host SDL3::SDL3-static qilin_warnings)
 add_test(NAME toad_pipeline_test COMMAND toad_pipeline_test)
 set_tests_properties(toad_pipeline_test PROPERTIES SKIP_RETURN_CODE 77)
+qilin_graphics_test_env(toad_render_test toad_pipeline_test)
 
 # The pipelines against the game's shader pack (a path given at run time; not a test).
 add_executable(toad_pipeline_bench tests/pipeline_bench.cpp)

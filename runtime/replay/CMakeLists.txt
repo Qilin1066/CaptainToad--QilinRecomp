@@ -12,14 +12,17 @@ endif()
 
 # Scripts (with the corpus tools/tests/replay_check_test.py reads too), the controllers they make as nn::hid maps
 # them, the clocks, the hash and the PNG, and the program's side (lockstep, the end) on synthetic pictures.
-add_executable(toad_replay_test tests/replay_test.cpp ${PROJECT_SOURCE_DIR}/runtime/hid/tests/runtime_stub.cpp)
-if(TARGET qilin_host)
-    target_sources(toad_replay_test PRIVATE ${TOAD_REPLAY_PNG})
+# (Needs toad_hid, built with the core: not with MSVC's compiler.)
+if(TARGET toad_hid)
+    add_executable(toad_replay_test tests/replay_test.cpp ${PROJECT_SOURCE_DIR}/runtime/hid/tests/runtime_stub.cpp)
+    if(TARGET qilin_host)
+        target_sources(toad_replay_test PRIVATE ${TOAD_REPLAY_PNG})
+    endif()
+    target_include_directories(toad_replay_test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/hid/tests)
+    target_link_libraries(toad_replay_test PRIVATE toad_replay toad_hid qilin_warnings)
+    target_compile_definitions(toad_replay_test PRIVATE TOAD_REPLAY_CORPUS="${CMAKE_CURRENT_SOURCE_DIR}/tests/script_corpus.txt")
+    add_test(NAME toad_replay_test COMMAND toad_replay_test)
 endif()
-target_include_directories(toad_replay_test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/hid/tests)
-target_link_libraries(toad_replay_test PRIVATE toad_replay toad_hid qilin_warnings)
-target_compile_definitions(toad_replay_test PRIVATE TOAD_REPLAY_CORPUS="${CMAKE_CURRENT_SOURCE_DIR}/tests/script_corpus.txt")
-add_test(NAME toad_replay_test COMMAND toad_replay_test)
 
 # tools/check/replay_check.py on a fake game: the scenes, the script check against the same corpus, comparisons.
 if(Python3_FOUND)

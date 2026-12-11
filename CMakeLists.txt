@@ -47,8 +47,8 @@ endif()
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
 # iPadOS and iOS: the game's runtime only (the iOS kit), for a device or the
 # Simulator, as Toy Commander's. QILIN_IOS is defined for every compile: the
-# host layer's iOS side (host/src/ios.cpp), the game's data from the app's
-# Documents (party/src/main.cpp).
+# host layer's iOS side (host/src/ios.cpp), the game's data folder in the
+# app's Documents (host/src/paths.cpp).
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     set(QILIN_IOS ON)
     add_compile_definitions(QILIN_IOS=1)
@@ -57,8 +57,8 @@ else()
 endif()
 
 # Floating point is bit-exact with the guest: the host compiler must not fuse
-# a multiply and an add on its own (Broadway's fmadd family is fused, and is
-# written as std::fma; nothing else is).
+# a multiply and an add on its own (AArch64's FMADD family is fused, and is
+# written as fused, nx/cpu.h's fma; nothing else is).
 if(NOT MSVC)
     add_compile_options(-ffp-contract=off)
 endif()
@@ -77,8 +77,8 @@ if(QILIN_SANITIZE)
     add_link_options(-fsanitize=${QILIN_SANITIZE})
 endif()
 
-# For this machine's own CPU (a build that runs only here, as
-# tools/build-party.sh makes): the Raspberry Pi 4's Cortex-A72, say,
+# For this machine's own CPU (a build that runs only here): the Raspberry
+# Pi 4's Cortex-A72, say,
 # instead of the baseline ARMv8.0 or x86-64. Off by default (CI, downloads).
 option(QILIN_NATIVE "Optimise for the CPU of the machine building (not portable)" OFF)
 if(QILIN_NATIVE AND NOT MSVC)
@@ -247,12 +247,13 @@ if(QILIN_HOST)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
 
-    # The data folder from PARTY_SAVE_DIR named in Japanese and with accents:
+    # The data folder from TOAD_SAVE_DIR named in Japanese and with accents:
     # created where it says, and a file written and read back there.
     add_executable(qilin_paths_test host/tests/paths_test.cpp)
     target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_rt qilin_warnings)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
-    # v0.17.0's folder moved to the new place, or played from while the move fails.
+    # The family's shared folder of an earlier release (the Wii games' v0.17.0) moved to the new place, or
+    # played from while the move fails (host/src/paths.cpp's move_old_folder, on folders of the test's own).
     add_test(NAME qilin_paths_move_test COMMAND qilin_paths_test move)
 
     # One copy of the game to a data folder (paths.hpp's lock).
@@ -266,7 +267,7 @@ if(QILIN_HOST)
     target_link_libraries(qilin_padtest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_padtest COMMAND qilin_padtest)
     set_tests_properties(qilin_padtest PROPERTIES SKIP_RETURN_CODE 77)
-    # The game's renderer end to end, without the game: GX register writes through
+    # The sound output's callback and queue on SDL's dummy driver.
     add_executable(qilin_audio_callback_test host/tests/audio_callback_test.cpp)
     target_link_libraries(qilin_audio_callback_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     qilin_tool(qilin_audio_callback_test)
@@ -305,6 +306,25 @@ target_include_directories(qilin_wii_ir_test PRIVATE host/include)
 target_link_libraries(qilin_wii_ir_test PRIVATE qilin_warnings)
 add_test(NAME qilin_wii_ir_test COMMAND qilin_wii_ir_test)
 
+# More environment for the tests that open a Vulkan device (VAR=value;...): CI's LeakSanitizer run preloads the
+# driver, so the loader's dlclose at vkDestroyInstance doesn't unmap it before the leak check, which then can't
+# name (or suppress) what the driver keeps. Each list that adds such a test appends it (qilin_graphics_test_env).
+set(QILIN_GRAPHICS_TEST_ENV "" CACHE STRING "Extra environment for the tests that draw (VAR=value;...)")
+function(qilin_graphics_test_env)
+    if(QILIN_GRAPHICS_TEST_ENV)
+        set_property(TEST ${ARGN} APPEND PROPERTY ENVIRONMENT ${QILIN_GRAPHICS_TEST_ENV})
+    endif()
+endfunction()
+if(QILIN_HOST)
+    qilin_graphics_test_env(qilin_vktest qilin_padtest)
+endif()
+
+# The guest CPU helpers (nx/cpu.h) use GNU extensions: GCC or Clang (clang-cl on Windows), not MSVC's own compiler.
+# What includes them (the core, and the libraries' host functions) is built only with those.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    set(TOAD_CORE ON)
+endif()
+
 # ---- The runtime's libraries (docs/runtime-interfaces.md): graphics translation, audio, input, engine hooks, fonts ----
 foreach(lib pacing gpu render post audio hid game font replay save settings)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/${lib}/CMakeLists.txt)
@@ -312,11 +332,7 @@ foreach(lib pacing gpu render post audio hid game font replay save settings)
     endif()
 endforeach()
 
-# ---- The runtime core (docs/runtime-interfaces.md): loader, memory, kernel, services ----
-# The guest CPU helpers (nx/cpu.h) use GNU extensions: GCC or Clang (clang-cl on Windows), not MSVC's own compiler.
-if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-    set(TOAD_CORE ON)
-endif()
+# ---- The runtime core (docs/runtime-interfaces.md): loader, memory, kernel, services (TOAD_CORE, above) ----
 if(TOAD_CORE)
     add_library(toad_core STATIC
         runtime/src/platform.cpp runtime/src/nso_image.cpp runtime/src/loader.cpp runtime/src/memory.cpp
