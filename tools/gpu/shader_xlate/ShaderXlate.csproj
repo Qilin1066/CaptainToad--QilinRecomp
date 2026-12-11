@@ -32,7 +32,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="Program.cs;GpuAccessor.cs;Pack.cs;DepthRemap.cs" />
+    <Compile Include="Program.cs;GpuAccessor.cs;Pack.cs;DepthRemap.cs;AlphaTest.cs" />
     <ProjectReference Include="$(RyubingSrc)/src/Ryujinx.Graphics.Shader/Ryujinx.Graphics.Shader.csproj" />
   </ItemGroup>
 

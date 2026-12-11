@@ -22,6 +22,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -95,7 +96,7 @@ struct ShaderInfo {
     NumericType output_type(uint32_t location) const { return NumericType((output_types >> (2 * location)) & 3); }
 };
 inline constexpr uint32_t kUsesFragCoord = 1, kUsesInstanceId = 2, kUsesDrawParameters = 4, kUsesRtLayer = 8,
-                          kTranslatedInDebugMode = 16, kHasDepthRemap = 32;
+                          kTranslatedInDebugMode = 16, kHasDepthRemap = 32, kHasAlphaTest = 64;
 
 // NVN's default depth mode is NEAR_IS_MINUS_W (clip z in -w..w); the SPIR-V is for Vulkan's 0..w. Where the device
 // has VK_EXT_depth_clip_control, set negativeOneToOne and leave this alone. Otherwise, set this boolean
@@ -144,9 +145,20 @@ std::expected<const ShaderInfo*, ShaderError> translate_shader(const ShaderPack&
                                                                const void* code);
 
 // The translator's support buffer (std140, set 0 binding 0, shared by all stages), with neutral values: alpha test
-// off, no BGRA targets, render scale 1 everywhere. viewport_inverse / viewport_size are filled per draw.
+// off, no BGRA targets, render scale 1 everywhere. viewport_inverse / viewport_size and the alpha test word are
+// filled per draw.
 inline constexpr size_t kSupportBufferSize = 0x570;
-inline constexpr size_t kSupportViewportInverse = 0x090, kSupportViewportSize = 0x0a0, kSupportRenderScale = 0x0c0;
+inline constexpr size_t kSupportAlphaTest = 0x000, kSupportViewportInverse = 0x090, kSupportViewportSize = 0x0a0, kSupportRenderScale = 0x0c0;
 std::array<uint8_t, kSupportBufferSize> support_buffer_defaults();
+
+// NVN's alpha test, as the u32 at kSupportAlphaTest. Every fragment program with a float colour target 0
+// (flags & kHasAlphaTest) discards the fragment, after its outputs, unless out0.a <func> reference passes; the
+// pipeline does not depend on it. nvn_alpha_func is the colour state's NVNalphaFunc (NEVER 1 .. ALWAYS 8; anything
+// else is ALWAYS), reference the command buffer's SetAlphaRef value (its low 3 mantissa bits are dropped). The
+// word is (func - 1) ^ 7 in bits 0-2 (a VkCompareOp, inverted so that 0 is ALWAYS) and the reference's bits above.
+constexpr uint32_t alpha_test_word(uint32_t nvn_alpha_func, float reference) {
+    const uint32_t op = nvn_alpha_func >= 1 && nvn_alpha_func <= 8 ? nvn_alpha_func - 1 : 7;
+    return (std::bit_cast<uint32_t>(reference) & ~7u) | (op ^ 7);
+}
 
 }  // namespace nx::gpu

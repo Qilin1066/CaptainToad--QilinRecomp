@@ -71,3 +71,22 @@ target_link_libraries(toad_gpu_game_check PRIVATE toad_gpu qilin_warnings)
 target_compile_definitions(toad_gpu_game_check PRIVATE $<$<CXX_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>)
 add_test(NAME toad_gpu_game_check COMMAND toad_gpu_game_check)
 set_tests_properties(toad_gpu_game_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+# NVN's alpha test as the translated fragment programs carry it, drawn on a Vulkan device of the test's own: needs
+# volk (the top-level build's qilin_volk, or TOAD_GPU_VOLK_SOURCE with TOAD_GPU_VULKAN_INCLUDE in a build of this
+# folder alone). Skipped (77) without a Vulkan 1.3 device. Its shaders: tools/gpu/gen_alpha_test_spv.py.
+if(TARGET qilin_volk)
+    set(_toad_gpu_volk qilin_volk)
+elseif(TOAD_GPU_VOLK_SOURCE AND TOAD_GPU_VULKAN_INCLUDE)
+    add_library(toad_gpu_volk STATIC ${TOAD_GPU_VOLK_SOURCE}/volk.c)
+    target_include_directories(toad_gpu_volk SYSTEM PUBLIC ${TOAD_GPU_VOLK_SOURCE} ${TOAD_GPU_VULKAN_INCLUDE})
+    target_compile_definitions(toad_gpu_volk PUBLIC VK_NO_PROTOTYPES)
+    target_link_libraries(toad_gpu_volk PUBLIC ${CMAKE_DL_LIBS})
+    set(_toad_gpu_volk toad_gpu_volk)
+endif()
+if(_toad_gpu_volk)
+    add_executable(toad_gpu_alpha_test tests/alpha_test.cpp)
+    target_link_libraries(toad_gpu_alpha_test PRIVATE toad_gpu ${_toad_gpu_volk} qilin_warnings)
+    add_test(NAME toad_gpu_alpha_test COMMAND toad_gpu_alpha_test)
+    set_tests_properties(toad_gpu_alpha_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
