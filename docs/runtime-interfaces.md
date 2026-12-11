@@ -113,9 +113,9 @@ behind its loading screens. Four things make that so:
     program the game's shader archives pair stages into (`tools/gpu/shader_archives.py programs`).
   - At start, the manifest's states, this machine's own record and every compute program are built on all cores
     but one, while the game boots, with a progress bar along the bottom of the picture.
-  - Each program the game creates as it loads a level is built at once on a worker, in this machine's recorded
-    states and the state most often drawn by programs like it. With VK_EXT_graphics_pipeline_library only its
-    shader stages are built, and any state then links at once. So the cache grows only with what is played.
+  - The game creates all of its programs as it boots (about 5,350 distinct ones). Nothing is built for them then
+    beyond the manifest and this machine's record. A state neither holds is built at its first draw, which comes
+    behind a loading screen and waits for it there. So the cache grows only with what is played.
   - `unseen` (`TOAD_PIPELINE_UNSEEN=1`) builds every program the manifest names at start instead, in the
     background (about 3,300 programs: tens of seconds and some 70 MB of cache).
 - **Kept.** Two files in `<data folder>/pipelines`, named by the device's UUID, carry the work to the next start:

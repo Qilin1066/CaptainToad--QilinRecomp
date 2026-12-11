@@ -10,8 +10,9 @@
 // - Everything built before it is needed (pipeline_prebuild.cpp). At start, on all cores but one: every compute
 //   program of the shader pack; the states of the pipeline manifest (runtime/render/data/pipelines.manifest: the
 //   states the game draws with, from replays across the game, as NVN state and shader keys: the same on every device);
-//   the states this machine recorded before (the journal); and for each program the manifest names but never saw
-//   drawn, its likeliest state. The disk cache keeps the result, so a second start takes a fraction of the time.
+//   the states this machine recorded before (the journal); and with `unseen`, for each program the manifest names
+//   but never saw drawn, its likeliest state. The disk cache keeps the result, so a second start takes a fraction of
+//   the time.
 // - Never blocking on what's still missing (MissingPipeline::closest, the default). With the library, a program whose
 //   shader stages are built links any state at once (no compile). Otherwise a draw takes a pipeline built for the
 //   same program and targets that differs only in blend state (closest()), or is skipped; either way the exact one is
@@ -297,11 +298,11 @@ private:
     VkPipeline library_part(int part, const ProgramTemplate& t, const PipelineKey& key);
     std::string library_id(int part, const ProgramTemplate& t, const PipelineKey& key) const;
     bool shader_parts_built(const ProgramTemplate& t, const PipelineKey& key);
-    VkPipeline closest(const ProgramTemplate& t, const PipelineKey& key);
+    // The built pipeline of the program nearest `key` (not `self`'s: that one is the draw's own, finished meanwhile).
+    VkPipeline closest(const ProgramTemplate& t, const PipelineKey& key, const GraphicsEntry* self);
     void queue_build(GraphicsEntry& e, CompileQueue::Priority priority);
     void optimize_later(GraphicsEntry& e);
-    // A program the game just created (announce): its recorded states and its likeliest one built (with the library,
-    // its shader stages), at once, as the game loads.
+    // A program the game just created (announce) that this machine recorded states of: those built at once.
     void build_for_load(const ProgramTemplate& t);
     // The game is loading (main thread): the build at start, or a program created lately or still being built for.
     bool loading() const;

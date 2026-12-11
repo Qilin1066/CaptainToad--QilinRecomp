@@ -341,7 +341,7 @@ void PipelineStore::use_pack(const nx::gpu::ShaderPack* pack) {
 void PipelineStore::prebuild(const nx::gpu::ShaderPack* pack) {
     std::vector<KeyedStage> stages;
     for (const nx::gpu::ShaderKey& k : pack->keys()) {
-        if (shut_) break;
+        if (shut_ && !recording_) break;  // (a manifest being recorded needs every key, however short the run)
         if (auto info = pack->find(k); info && *info) stages.emplace_back(k, *info);
     }
     prebuild_stages(stages);
@@ -372,7 +372,7 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
     std::vector<std::pair<Hash128, const nx::gpu::ShaderInfo*>> found;
     std::unordered_map<nx::gpu::ShaderKey, const nx::gpu::ShaderInfo*, KeyHasher> by_key;
     for (const auto& [k, info] : stages) {
-        if (shut_) return;
+        if (shut_ && !recording_) return;
         found.emplace_back(stage_hash(*info), info);
         by_key.emplace(k, info);
     }
@@ -487,8 +487,8 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
         }
     }
 
-    // The state each kind of program is likeliest drawn in (shape()), for programs no replay drew: those the game
-    // creates (build_for_load), and with `unseen` every one the manifest names, now (after the rest, at a low priority).
+    // The state each kind of program is likeliest drawn in (shape()), for programs no replay drew: with `unseen` every
+    // one the manifest names, now (after the rest, at a low priority).
     {
         std::unordered_map<uint64_t, std::unordered_map<uint32_t, uint32_t>> counts[2];  // shape: state: draws
         std::unordered_map<uint32_t, uint32_t> all;
