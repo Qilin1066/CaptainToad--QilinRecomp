@@ -608,7 +608,8 @@ void Menu::display_page() {
         names[0] = "Auto (the window's height)";
         for (size_t i = 0; i < std::size(kScales); ++i) {
             char text[48];
-            std::snprintf(text, sizeof text, "%u%% (%ux%u)", kScales[i], 1920 * kScales[i] / 100, 1080 * kScales[i] / 100);
+            const unsigned w = s_.mode == Mode::handheld ? 1280 : 1920, h = s_.mode == Mode::handheld ? 720 : 1080;
+            std::snprintf(text, sizeof text, "%u%% (%ux%u)", kScales[i], w * kScales[i] / 100, h * kScales[i] / 100);
             names[i + 1] = text;
         }
         if (ImGui::BeginCombo("Internal resolution", names[size_t(pick)].c_str())) {
@@ -617,7 +618,8 @@ void Menu::display_page() {
             ImGui::EndCombo();
         }
         overridden_note("internal_scale");
-        tooltip("The game's resolution docked (handheld draws 1280x720). Higher is sharper and needs a faster GPU.");
+        tooltip("The game's resolution, from its own 1920x1080 docked or 1280x720 handheld. Higher is sharper and needs "
+                "a faster GPU.");
     }
     percent("Field of view", s_.field_of_view, 70, 130);
     static constexpr std::array<const char*, 6> kCaps = {"30", "60 (the game's own)", "120", "144", "240", "Unlocked"};

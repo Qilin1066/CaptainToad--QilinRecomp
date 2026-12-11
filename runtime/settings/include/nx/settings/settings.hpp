@@ -44,7 +44,7 @@ struct Settings {
     bool fullscreen = false;   // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
     std::string monitor;       // the display's name (empty: the main one)
     Aspect aspect = Aspect::r16_9;
-    // The frame buffer's height in percent of the game's own (docked: 1080); 0: auto, the window's height.
+    // The frame buffers' height in percent of the game's own (docked 1080, handheld 720); 0: auto, the window's height.
     // One of kScales (or 0).
     unsigned internal_scale = 100;
     unsigned field_of_view = 100;  // the 3D cameras' vertical field of view, percent of the game's (70-130)
@@ -115,8 +115,8 @@ int frame_rate_of(const Settings& s);
 // 16:10, which the game draws at 16:9), the ratio otherwise; Aspect::window takes `window_aspect` (0 if unknown).
 float display_aspect_of(const Settings& s, float window_aspect);
 // The frame buffer's height in units of the game's own (nx::game::Settings::render_scale), 0.25-4: auto is the
-// window's height over 1080, rounded to a quarter; 1 when the window's height is unknown. (The game sizes only its
-// docked frame buffer by it: handheld keeps 1280x720.)
+// window's height over the mode's own (1080 docked, 720 handheld), rounded to a quarter; 1 when the window's height
+// is unknown. The engine sizes both frame buffers by it, each from its own size.
 float internal_scale_of(const Settings& s, float window_height);
 // The mouse camera's counts for a full stick deflection (nx::game::Settings::mouse_counts_full).
 float mouse_counts_of(const Settings& s);

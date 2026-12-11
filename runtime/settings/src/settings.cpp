@@ -144,7 +144,8 @@ float display_aspect_of(const Settings& s, float window_aspect) {
 float internal_scale_of(const Settings& s, float window_height) {
     if (s.internal_scale) return float(s.internal_scale) / 100.0f;
     if (!(window_height > 0.0f)) return 1.0f;
-    return std::clamp(std::round(window_height / 1080.0f * 4.0f) / 4.0f, 0.25f, 4.0f);
+    const float own = s.mode == Mode::handheld ? 720.0f : 1080.0f;
+    return std::clamp(std::round(window_height / own * 4.0f) / 4.0f, 0.25f, 4.0f);
 }
 
 float mouse_counts_of(const Settings& s) { return 40.0f * 100.0f / float(std::max(s.mouse_sensitivity, 1u)); }
@@ -463,9 +464,9 @@ std::string settings_text(const Settings& s) {
         "# The picture's shape: 16:9 (the game's own), 16:10 (16:9 with bars), 21:9, 32:9, or auto (the window's).\n"
         "# Wider than 16:9 shows more at the sides; the HUD stays in its 16:9 place. From the next start.\n"
         "aspect = " + aspect_text(s.aspect) + "\n"
-        "# The game's resolution in percent of the console's docked 1920x1080: 50, 75, 100, 150, 200, 300 or 400,\n"
-        "# or auto (the window's height). Higher is sharper and needs a faster GPU. Docked only (handheld draws\n"
-        "# 1280x720). From the next start.\n"
+        "# The game's resolution in percent of the console's (1920x1080 docked, 1280x720 handheld): 50, 75, 100,\n"
+        "# 150, 200, 300 or 400, or auto (the window's height). Higher is sharper and needs a faster GPU. From the\n"
+        "# next start.\n"
         "internal_scale = " + (s.internal_scale ? u(s.internal_scale) : std::string("auto")) + "\n"
         "# The 3D cameras' field of view, percent of the game's (70 to 130).\n"
         "field_of_view = " + u(s.field_of_view) + "\n"
