@@ -545,6 +545,7 @@ void Replayer::replay(const Command& c) {
                    [&](const SetViewport& v) { viewport_ = v; },
                    [&](const SetScissor& s) { scissor_ = s.rect; },
                    [&](const CopyTexture& cp) { copy(cp); },
+                   [](const auto&) {},  // draws: being written
                },
                c);
 }
@@ -817,6 +818,14 @@ void finish() {
     in.done.wait(lock, [&] { return in.completed >= target || !in.attached; });
     --in.waiting;
 }
+
+void create_program(ProgramId, std::span<const ShaderStage>) {}
+void destroy_program(ProgramId) {}
+void register_texture(uint64_t, uint32_t, TextureId, const TextureView&) {}
+void register_sampler(uint64_t, uint32_t, const SamplerDesc&) {}
+void set_address_resolver(const uint8_t* (*)(uint64_t)) {}
+void set_window_origin(uint32_t) {}
+void set_depth_mode(uint32_t) {}
 
 uint64_t presented() { return inbox().presents.load(std::memory_order_acquire); }
 
