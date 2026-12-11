@@ -19,6 +19,8 @@
 namespace {
 
 #include "test_spv.inc"
+// The gpu library's alpha test shaders (alpha x / 8 at pixel column x, through its alpha test pass).
+#include "../../gpu/tests/alpha_test_spv.inc"
 
 using namespace nx::render;
 
@@ -29,7 +31,7 @@ constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000, kBac
                     kCleared = 0xA000, kVisiblePitch = 0xB000, kVisibleTiled = 0xC000, kCubeArray = 0xD000;
 constexpr uint32_t kRgba32f = 0x2e;  // vertex attributes
 constexpr ProgramId kFlat = 1, kTextured = 2, kFill = 3, kInst = 4, kFillBuffer = 5, kBuffer = 6, kSwap = 7,
-                    kCopies = 8, kCube = 9;
+                    kCopies = 8, kCube = 9, kAlpha = 10;
 
 int failures = 0;
 
@@ -519,6 +521,55 @@ int main() {
     }
     destroy_program(kCube);
     destroy_texture(kCubeArray);
+
+    // 9d. The alpha test: a fragment program with the translator's pass (alpha x / 8 at pixel column x). GREATER
+    //     than 0.5 keeps columns 5 and up; then ALWAYS (the colour state's default) keeps them all.
+    {
+        static const nx::gpu::ShaderInfo alpha_fs = [] {
+            auto i = info(nx::gpu::Stage::fragment, kAlphaTestFrag);
+            i.flags = nx::gpu::kHasAlphaTest;
+            return i;
+        }();
+        static const nx::gpu::ShaderInfo alpha_vs = [] {
+            auto i = info(nx::gpu::Stage::vertex, kFlatVert);
+            i.input_mask = 3;
+            return i;
+        }();
+        const ShaderStage alpha[] = {{&alpha_vs, nullptr}, {&alpha_fs, nullptr}};
+        create_program(kAlpha, alpha);
+    }
+    SetColorState greater;
+    greater.alpha_func = 5;  // GREATER
+    run(with_setup({
+        ClearColor{0, {0, 0, 0, 1}, 0xF},
+        BindProgram{kAlpha},
+        greater,
+        SetAlphaRef{0.5f},
+        Draw{7, 12, 4, 0, 1},
+        SetColorState{},
+    }));
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 0, 5, 0, 0, 0) && is(img, 4, 5, 0, 0, 0), "alpha test: alpha 0.5 and under discarded");
+        expect(is(img, 5, 5, 255, 255, 255) && is(img, 40, 20, 255, 255, 255), "alpha test: greater than 0.5 kept");
+    }
+    run(with_setup({
+        ClearColor{0, {0, 0, 0, 1}, 0xF},
+        BindProgram{kAlpha},
+        SetAlphaRef{0.5f},
+        Draw{7, 12, 4, 0, 1},
+    }));
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 0, 5, 255, 255, 255) && is(img, 40, 20, 255, 255, 255), "alpha test: ALWAYS keeps alpha 0");
+    }
+    destroy_program(kAlpha);
 
     // 10. A masked clear (green only over blue: cyan), then a dispatch filling a 16x16 image (its left half the
     //     colour in a storage buffer, magenta; its right half cyan) copied into the corner.
