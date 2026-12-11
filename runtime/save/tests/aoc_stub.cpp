@@ -55,4 +55,6 @@ void fatal(const char* fmt, ...) {
 
 void backtrace(CPU&) {}
 
+std::string language() { return "en-US"; }  // (svc_settings.cpp, not in this test)
+
 }  // namespace nx
