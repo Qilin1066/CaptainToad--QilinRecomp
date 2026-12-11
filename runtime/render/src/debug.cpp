@@ -1,7 +1,8 @@
 // Texture dumps: a texture's level and layer (0 and 0 unless asked) as a PNG in TOAD_RENDER_TRACE_DIR, and its channels' ranges in the log.
 // TOAD_RENDER_DUMP=<id>@<present>,...: at that present (render_<id>_<present>.png).
 // TOAD_RENDER_DUMP_INPUTS=<target id or "window">@<present>,...: during that present, after each draw into the target,
-// the textures it sampled (once a present each) and the target (render_<present>_d<draw>_...png).
+// the textures it sampled (once a present each) and the target (render_<present>_d<draw>_...png). Each of those
+// draws is traced too (as TOAD_RENDER_TRACE does), in full: every word of its uniform buffers, 16 vertices, 48 indices.
 // Colour textures go through a blit to RGBA16F where the device can (the log then gives the real range, NaNs and
 // infinities; the PNG clamps to 0..1), else to RGBA8; 32-bit float depth is written as grey.
 #include <algorithm>
@@ -198,7 +199,7 @@ void Replayer::record_dumps(uint64_t present) {
     }
 }
 
-void Replayer::dump_inputs(const char* outcome) {
+bool Replayer::dump_inputs(const char* outcome) {
     const uint64_t present = presents_seen_ + 1;  // the present this draw goes to
     const DumpRequest* wanted = nullptr;
     TextureId target = 0;
@@ -210,11 +211,11 @@ void Replayer::dump_inputs(const char* outcome) {
             if (r.id ? c == r.id : t != textures().end() && t->second.desc.window) wanted = &r, target = c;
         }
     }
-    if (!wanted || input_draws_ >= 1024) return;
+    if (!wanted || input_draws_ >= 1024) return false;
     const uint32_t n = input_draws_++;
     const bool dump = n >= wanted->from && n <= wanted->to;
     Program* p = program(draw_.program);
-    if (!p) return;
+    if (!p) return false;
     std::vector<TexUse> uses;
     resolve_textures(*p, uses);
     std::string line = "render dump inputs @" + std::to_string(present) + " draw " + std::to_string(n) + " (" +
@@ -231,7 +232,7 @@ void Replayer::dump_inputs(const char* outcome) {
         line += buf;
     }
     std::fprintf(stderr, "%s\n", line.c_str());
-    if (!dump) return;
+    if (!dump) return false;
     end_pass();
     const std::string prefix = "render_" + std::to_string(present) + "_d" + (n < 10 ? "0" : "") + std::to_string(n);
     for (const TexUse& u : uses) {
@@ -241,6 +242,7 @@ void Replayer::dump_inputs(const char* outcome) {
         record_dump(u.id, prefix + "_in_" + hex(u.id));
     }
     record_dump(target, prefix + "_out_" + hex(target));  // (the other targets of a multiple-target pass: not)
+    return true;
 }
 
 void Replayer::write_dumps() {

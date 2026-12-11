@@ -1,6 +1,7 @@
 // Block-linear <-> linear against a reference that computes every byte's address from the GOB formula (Tegra X1
 // TRM, "Block Linear"; the same formula deko3d and the emulators use), on surfaces with edge cases: rows that are
 // not a multiple of 64 bytes, heights that are not a multiple of 8, block heights and depths 1..32, 3D.
+#include <algorithm>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -135,6 +136,38 @@ void check_layouts() {
     CHECK(vl.levels[1].surface.depth == 8 && vl.levels[1].surface.block_depth_log2 == 3);
 }
 
+// A packaged texture (BNTX) names its level 0 block height, and its texels are read with that one: the course
+// book's photo mask, 400x316 BC4 (100x79 elements of 8 bytes), was tiled at 8 GOBs, where the default is 16.
+void check_packaged() {
+    CHECK(level0_block_height_log2(79, 0) == 4);  // none: the default
+    CHECK(level0_block_height_log2(79, 0x0001000700000003ull) == 3);
+    CHECK(level0_block_height_log2(18, 0x0001000700000001ull) == 1);  // a 72x72 BC4 icon
+    CHECK(level0_block_height_log2(8, 0x0001000700000000ull) == 0);   // block height 1: named, not "none"
+    bool too_tall = false;
+    CHECK(level0_block_height_log2(9, 0x0001000700000004ull, &too_tall) == 1 && too_tall);  // above the default
+    CHECK(level0_block_height_log2(79, 0x0001000700000003ull, &too_tall) == 3 && !too_tall);
+
+    // One shape tiled at 8 GOBs comes back whole with the packaged block height, not with the default.
+    TextureDesc t;
+    t.width = 400, t.height = 316, t.block_width = 4, t.block_height = 4, t.bytes_per_element = 8;
+    t.block_height_log2 = level0_block_height_log2(79, 0x0001000700000003ull);
+    const TextureLayout l = describe_texture(t);
+    CHECK(l.levels[0].surface.block_height_log2 == 3);
+    const Surface& s = l.levels[0].surface;
+    std::vector<uint8_t> lin(linear_size(s)), tiled(l.tiled_size), back(l.linear_size);
+    for (uint32_t y = 0; y < s.height; y++)
+        for (uint32_t x = 0; x < s.width; x++)
+            for (uint32_t k = 0; k < 8; k++)
+                lin[(uint64_t(y) * s.width + x) * 8 + k] = x > 3 && x < 97 && y > 0 ? 0xff : 0;
+    CHECK(swizzle(lin, tiled, s));
+    CHECK(deswizzle_texture(l, tiled, back) && back == lin);
+    t.block_height_log2 = default_block_height_log2(79);
+    const TextureLayout wrong = describe_texture(t);
+    std::vector<uint8_t> scrambled(wrong.linear_size);
+    tiled.resize(std::max<uint64_t>(tiled.size(), wrong.tiled_size));
+    CHECK(deswizzle_texture(wrong, tiled, scrambled) && scrambled != lin);
+}
+
 }  // namespace
 
 int main() {
@@ -155,5 +188,6 @@ int main() {
     }
     check_box(Surface{19, 13, 9, 4, 1, 2}, Box{2, 3, 4, 10, 7, 5}, rng);  // 3D slices
     check_layouts();
+    check_packaged();
     return test::check_result();
 }

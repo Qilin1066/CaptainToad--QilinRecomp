@@ -451,7 +451,7 @@ private:
     std::vector<DumpRequest> input_dumps_;  // id 0: any window texture
     std::vector<TextureId> inputs_dumped_;  // this present's
     uint32_t input_draws_ = 0;              // this present's draws dumped
-    void dump_inputs(const char* outcome);  // after a draw
+    bool dump_inputs(const char* outcome);  // after a draw: whether it dumped this one (then traced in full too)
     struct PendingDump {
         std::string name;
         TextureId id;

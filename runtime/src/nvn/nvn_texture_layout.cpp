@@ -5,8 +5,11 @@
 // Format facts come from the driver's own format table (0x30 bytes per NVNformat): word 2 holds the block width
 // (byte 0) and height (byte 1), word 4 the bytes per block (byte 0). The table is found by its known entries.
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstring>
+
+#include <nx/gpu/texture.hpp>
 
 #include "nvn.hpp"
 
@@ -91,7 +94,21 @@ TextureLayout texture_layout(CPU& c, uint64_t builder) {
         l.alignment = 0x100;
         return l;
     }
-    const uint32_t bh0 = block_height_gobs(div_up(l.height, f.height));
+    // A texture packaged offline (the game's BNTX textures) is tiled with the block height its packaged layout
+    // names, which for some heights is smaller than the driver's rule: its texels are read with that one.
+    uint64_t packaged = 0;
+    if (const uint64_t get = real_proc(c, "nvnTextureBuilderGetPackagedTextureLayout"))
+        if (const uint64_t p = guest_call(c, get, {builder})) packaged = ld<uint64_t>(p);
+    bool too_tall = false;
+    const uint32_t rows0 = div_up(l.height, f.height);
+    const uint32_t bh0 = 1u << nx::gpu::level0_block_height_log2(rows0, packaged, &too_tall);
+    if (too_tall) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true))
+            log("nvn: a packaged texture layout names a block height of %u GOBs for %u rows, above the %u allowed: "
+                "the rule's used",
+                1u << (uint32_t(packaged) & 7), rows0, block_height_gobs(rows0));
+    }
     uint64_t layer = 0;
     for (uint32_t level = 0; level < l.levels; level++) {
         const uint32_t cols = div_up(std::max(1u, l.width >> level), f.width);
