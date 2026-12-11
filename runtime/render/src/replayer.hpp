@@ -391,10 +391,12 @@ private:
     struct DumpRequest {
         TextureId id;
         uint64_t present;
+        uint32_t from = 0, to = UINT32_MAX;  // TOAD_RENDER_DUMP_INPUTS: the draws dumped (all logged)
     };
     std::vector<DumpRequest> dumps_;
-    // TOAD_RENDER_DUMP_INPUTS=<target id or "window">@<present>,...: in that present, after each draw into the
-    // target, every texture the draw sampled (once a present each) and the target itself.
+    // TOAD_RENDER_DUMP_INPUTS=<target id or "window">@<present>[/<from>[-<to>]],...: in that present, each draw into
+    // the target logged with what it samples (up to 1024), and for the draws from..to (counted from 0 among those)
+    // every texture sampled (once a present each) and the target itself after the draw.
     std::vector<DumpRequest> input_dumps_;  // id 0: any window texture
     std::vector<TextureId> inputs_dumped_;  // this present's
     uint32_t input_draws_ = 0;              // this present's draws dumped
