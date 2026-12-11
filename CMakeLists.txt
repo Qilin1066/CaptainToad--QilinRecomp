@@ -306,7 +306,7 @@ target_link_libraries(qilin_wii_ir_test PRIVATE qilin_warnings)
 add_test(NAME qilin_wii_ir_test COMMAND qilin_wii_ir_test)
 
 # ---- The runtime's libraries (docs/runtime-interfaces.md): graphics translation, audio, input, engine hooks, fonts ----
-foreach(lib gpu render audio hid game font replay save settings)
+foreach(lib pacing gpu render audio hid game font replay save settings)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/${lib}/CMakeLists.txt)
         add_subdirectory(runtime/${lib})
     endif()
@@ -339,7 +339,7 @@ if(TOAD_CORE)
     if(NOT TARGET toad_render)  # no renderer in this build: the NVN layer's calls go nowhere
         target_sources(toad_core PRIVATE runtime/src/nvn/render_null.cpp)
     endif()
-    target_link_libraries(toad_core PUBLIC qilin_paths PRIVATE qilin_warnings)
+    target_link_libraries(toad_core PUBLIC qilin_paths toad_pacing PRIVATE qilin_warnings)
     find_package(Threads REQUIRED)
     target_link_libraries(toad_core PUBLIC Threads::Threads)
     # The guest's 128-bit exclusive pairs (nx/cpu.h) are 16-byte atomics: cmpxchg16b on x86-64, inline.

@@ -333,6 +333,21 @@ static void test_overrides() {
     const ViewMatrix m = look_at_matrix({g_updater.cam.pos, g_updater.cam.at, g_updater.cam.up});
     check(near(m.m[0][3], g_updater.cam.matrix[0][3], 1e-2), "the written view matrix is the camera's");
 
+    // 30 fps: two steps every frame (not one: the game would run at half speed), the controllers sampled before
+    // each, and no interpolation (every frame lands on a step).
+    s.frame_rate = 30;
+    set_settings(s);
+    n_frames = n_move = n_calc = 0;
+    bool own_camera = true;
+    for (int i = 0; i < 30; ++i) {
+        g_now += 33'333'333 + (i % 2 ? 400'000 : -400'000);  // a little jitter either way
+        call("procFrame", *c);
+        own_camera = own_camera && near(drawn_x, true_x);
+    }
+    check(n_frames == 30 && n_move == 60, "30 fps: two steps a frame, 60 a second");
+    check(n_calc == n_move, "30 fps: the controllers sampled before each step");
+    check(own_camera, "30 fps: the camera is the game's own");
+
     // Back to 60: the cameras are the game's again.
     set_settings(Settings{});
     g_now += 16'666'667;

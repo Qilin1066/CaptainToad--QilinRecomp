@@ -132,6 +132,38 @@ Unit tests drive it with a fake `PadSource` and a `nx::CPU` made in the test.
 - `runtime/font/`: `nn::pl` shared fonts (`GetSharedFontAddress/Size/LoadState`, from a font file the player
   provides or a free fallback) and, if the lifted `nn::fontll` is not kept, its host replacement.
 
+## 5c. Frame pacing: `runtime/pacing/` (target `toad_pacing`, namespace `nx::pacing`)
+
+When the game's frames happen and how much game time each covers (`nx/pacing/pacing.hpp`; pure arithmetic tested on
+a simulated clock, plus a little shared state). No `nx::CPU`, nothing of the host's.
+
+- **The guest's 60 Hz.** The console's display refreshes at 60 Hz and the game waits each frame for either the
+  vsync event (`sead::GameFrameworkNx::waitVsyncEvent_`) or its NVN window's next texture
+  (`sead::DisplayBufferNvn::waitAcquireDone`), which the display hands back as it flips. The core emulates both:
+  `hle_vi.cpp`'s vsync thread runs `run_vsync` (a drift-free `VsyncClock`; ticks missed while held up are skipped,
+  never signalled in a burst), and `nvnQueuePresentTexture` calls `pace_present` after `render::present`, which
+  waits for the frame's flip (`PresentPacer`: 60 Hz over the window's present interval, as
+  `nvnWindowSetPresentInterval` and the window builder set it through `set_present_interval`). A present later than
+  its flip goes at once and the flips go on from it, so a host just short of the rate is not halved. The game sees
+  60 Hz whatever the host's display does; nothing depends on the host's refresh.
+- **The frame cap** (`nx::game::Settings::frame_rate`; `set_settings` passes it on with `set_frame_rate`). At 60 the
+  game runs untouched, one step a frame. At any other rate (30, 120, 144, 240, `kUnlockedFps` = 1000) the vsync
+  event and the flips run at the cap, and the engine hooks give each frame the 60 Hz steps its time covers
+  (`Stepper`): a frame's time is snapped to the cap's grid, so 30 is exactly two steps a frame, 144 exactly 60 steps
+  in 144 frames, with no drift against the wall clock. Unlocked: no flip wait and no grid (the host's vsync and the
+  renderer's frames-ahead limit hold it; the steps follow each frame's measured time). With a known fixed-refresh
+  display (`set_display`) and host vsync, a stepping cap above the refresh becomes the refresh, and one within half a
+  percent of a whole multiple of it (cap 144, display 143.86 Hz) follows the display's own rate. The untouched 60
+  is never bent to the display.
+- **Hitches.** A pause over 100 ms is one step; a slow frame catches up three steps at most (fast forward: eight)
+  and lets the rest go; vsyncs are never bunched up after a stall.
+- **Replays.** `host_loop` calls `set_fixed_time(replay::active())`: each frame is then exactly one grid period of
+  game time and the clock isn't read, so the steps are the same on any host. (Wall-clock pacing of the vsync and the
+  flips stays, and changes nothing the guest can see: its clocks are the replay's.)
+- **Presentation policy.** `frames_ahead(vsync, low_latency)`: how many presents the game may be ahead of the host's
+  replay (render's `kFramesAhead`): 1 with low latency or with vsync off, 2 with plain FIFO vsync. The host's
+  present mode is its own (`qilin::host::Picture`: FIFO with vsync, else mailbox, else immediate).
+
 ## 6. Player kit and the runtime's command line
 
 - The kit extracts the player's NSPs (base, 1.3.0 update, add-on content) with the player's keys, or points at an
@@ -156,6 +188,7 @@ Unit tests drive it with a fake `PadSource` and a `nx::CPU` made in the test.
 | `runtime/audio/` with its own `CMakeLists.txt` and tests | audio |
 | `runtime/hid/` | input |
 | `runtime/game/`, `runtime/font/` | engine |
+| `runtime/pacing/` | frame pacing |
 | `tools/player-kit/`, `.github/workflows/player-kit*.yml`, arm64 host paths | player kit |
 
 `CMakeLists.txt` adds `runtime/gpu`, `runtime/audio`, `runtime/hid`, `runtime/game` and `runtime/font` with

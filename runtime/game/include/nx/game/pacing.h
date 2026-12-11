@@ -1,13 +1,17 @@
-// The game's logic step at a fixed 60 Hz while the host draws at its own rate: pure arithmetic, tested in
-// runtime/game/tests/game_test.cpp.
+// The game's logic step at a fixed 60 Hz while the host draws at its own rate: the engine's side of nx::pacing
+// (runtime/pacing), tested in runtime/game/tests/game_test.cpp.
 //
 // The game is built for one logic step per drawn frame at 60 Hz (sead::GameFrameworkNx's CreateArg asks for a vsync
-// wait interval of 1, docs/engine-map.md), and everything it simulates counts frames. To draw faster without
+// wait interval of 1, docs/engine-map.md), and everything it simulates counts frames. To draw at another rate without
 // changing the speed of play, each host frame is given the number of 60 Hz steps that elapsed since the last one
-// (0 on a frame that only draws) and the fraction of a step left over, by which cameras are interpolated.
+// (0 on a frame that only draws, 2 a frame at 30) and the fraction of a step left over, by which cameras are
+// interpolated. The overrides use nx::pacing::Stepper with the frame grid of the cap; FixedStep is the same
+// arithmetic on each frame's measured time alone.
 #pragma once
 
 #include <cstdint>
+
+#include "nx/pacing/pacing.hpp"
 
 namespace nx::game {
 
@@ -18,41 +22,24 @@ struct StepPlan {
 
 class FixedStep {
 public:
-    static constexpr uint64_t kTickNs = 16'666'667;   // 60 Hz
-    static constexpr uint64_t kHitchNs = 100'000'000;  // a pause longer than this is not caught up
-    static constexpr int kMaxTicks = 3;                // steps one frame may catch up at most
+    static constexpr uint64_t kTickNs = pacing::Stepper::kTickNs;    // 60 Hz
+    static constexpr uint64_t kHitchNs = pacing::Stepper::kHitchNs;  // a pause longer than this is not caught up
+    static constexpr int kMaxTicks = pacing::Stepper::kMaxTicks;     // steps one frame may catch up at most
 
     // `fast_forward`: four times the elapsed time, up to eight steps a frame.
     StepPlan advance(uint64_t now_ns, bool fast_forward = false) {
-        StepPlan p;
-        if (!started_) {
-            started_ = true;
-            last_ns_ = now_ns;
-            accum_ns_ = 0;
-            return p;  // the first frame steps once
-        }
-        uint64_t dt = now_ns > last_ns_ ? now_ns - last_ns_ : 0;
-        last_ns_ = now_ns;
-        if (dt > kHitchNs) dt = kTickNs;  // a hitch (loading, a breakpoint): one step, then on
-        if (fast_forward) dt *= 4;
-        accum_ns_ += dt;
-        const int max_ticks = fast_forward ? 8 : kMaxTicks;
-        p.ticks = 0;
-        while (accum_ns_ >= kTickNs && p.ticks < max_ticks) {
-            accum_ns_ -= kTickNs;
-            ++p.ticks;
-        }
-        if (accum_ns_ >= kTickNs) accum_ns_ = kTickNs - 1;  // behind by more than the cap: let it go
-        p.alpha = float(double(accum_ns_) / double(kTickNs));
-        return p;
+        pacing::StepConfig c;
+        c.grid = {0, 0};
+        c.fast_forward = fast_forward;
+        const pacing::Step s = step_.advance(now_ns, c);
+        return {s.ticks, s.alpha};
     }
     // Forget the clock (a new scene, interpolation switched off): the next frame steps once.
-    void reset() { started_ = false; }
-    uint64_t accumulated_ns() const { return accum_ns_; }
+    void reset() { step_.reset(); }
+    uint64_t accumulated_ns() const { return step_.remainder_ns(); }
 
 private:
-    bool started_ = false;
-    uint64_t last_ns_ = 0, accum_ns_ = 0;
+    pacing::Stepper step_;
 };
 
 }  // namespace nx::game
