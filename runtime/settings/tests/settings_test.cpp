@@ -47,6 +47,7 @@ static void test_defaults() {
     const Settings s = default_settings();
     check(s.frame_rate == FrameCap::fps60 && s.interpolate, "default frame rate: the game's 60, interpolation on");
     check(s.aspect == Aspect::r16_9 && s.internal_scale == 100, "default picture: the game's 16:9 at 100%");
+    check(s.hud == Hud::edges && s.shadow_resolution == 100, "default HUD at the edges, the game's own shadows");
     check(s.mode == Mode::handheld, "default mode: handheld (the mouse is the touch screen)");
     check(s.volume == 100 && s.channels == Channels::stereo, "default sound: full volume, stereo");
     check(s.language == "auto", "default language: the computer's");
@@ -90,6 +91,7 @@ static void test_round_trip() {
     s.aspect = Aspect::r32_9;
     s.internal_scale = 0;
     s.field_of_view = 115;
+    s.hud = Hud::centre, s.shadow_resolution = 400;
     s.frame_rate = FrameCap::unlocked;
     s.interpolate = false;
     s.scaling = host::Scaling::integer;
@@ -195,6 +197,13 @@ static void test_versions() {
     check(!parse_settings("[display]\nanisotropic_filtering = 32\n", s, error) && error.find("2, 4, 8 or 16") != std::string::npos,
           "anisotropy past 16");
     check(parse_settings("[display]\nanisotropic_filtering = 16\n", s, error) && s.anisotropic_filtering == 16, "16x");
+    check(parse_settings("[display]\nhud = center\nshadow_resolution = 200%\n", s, error) && s.hud == Hud::centre &&
+              s.shadow_resolution == 200,
+          "hud center (either spelling), shadows 200%");
+    check(!parse_settings("[display]\nhud = stretched\n", s, error) && error.find("edges or centre") != std::string::npos,
+          "hud is edges or centre");
+    check(!parse_settings("[display]\nshadow_resolution = 300\n", s, error) && error.find("200 or 400") != std::string::npos,
+          "shadow resolution 300 isn't offered");
     int version = 0;
     std::vector<std::string> e2;
     parse_settings_keeping_going("[display]\nvsync = true\n", e2, nullptr, &version);

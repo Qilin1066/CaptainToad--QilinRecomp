@@ -94,6 +94,87 @@ inline Perspective adjust_perspective(Perspective p, const DisplayPlan& plan, fl
     return p;
 }
 
+// The display buffer (the NVN window textures sead::GameFrameworkNx::initializeGraphicsSystem makes, which the
+// frame buffer is copied into and the host shows): the game's own 1920x1080, as wide as the plan. Other sizes and a
+// 16:9 plan are left as they are. Returns false when nothing changes.
+inline bool widen_display(float& width, float height, const DisplayPlan& plan) {
+    if (!plan.wide || height <= 0.0f || std::fabs(width / height - kAspect169) > 0.01f) return false;
+    const float w = float(uint32_t(std::lround(height * plan.aspect)) & ~1u);
+    if (w <= width) return false;
+    width = w;
+    return true;
+}
+
+// ---- the HUD on a wider screen ----------------------------------------------------------------------------------
+// The layouts are made for a 1920x1080 virtual screen. Their projections (al::initDrawInfo's perspective, the eui
+// screens' ortho) are widened by hud_widen so a 16:9 layout keeps its shape in the middle of a wider picture; then,
+// with HudPlace::edges, the parts of the HUD at the sides move out to the screen's edges (layout_plan).
+enum class HudPlace : uint8_t { edges, centre };
+
+// How much wider than 16:9 the picture is (1: not).
+inline float hud_widen(const DisplayPlan& plan) { return plan.wide ? plan.aspect / kAspect169 : 1.0f; }
+
+// A layout's extent on screen, widened about its centre when it is the 16:9 screen's shape (layouts drawn into a
+// texture of another shape keep theirs). nn::font::Rectangle: left, top, right, bottom.
+struct LayoutRect {
+    float left, top, right, bottom;
+};
+inline bool widen_layout_rect(LayoutRect& r, float widen) {
+    const float w = r.right - r.left, h = r.bottom - r.top;
+    if (widen <= 1.0f || h == 0.0f || std::fabs(std::fabs(w / h) - kAspect169) > 0.01f) return false;
+    const float cx = (r.left + r.right) * 0.5f;
+    r.left = cx + (r.left - cx) * widen;
+    r.right = cx + (r.right - cx) * widen;
+    return true;
+}
+// The same for a layout size (width, height), centred on the origin (eui::SetupDrawInfoOrtho).
+inline bool widen_layout_size(float& width, float height, float widen) {
+    if (widen <= 1.0f || height <= 0.0f || std::fabs(width / height - kAspect169) > 0.01f) return false;
+    width *= widen;
+    return true;
+}
+
+// A pane under a screen-sized layout, as layout_pane sees it. `origin_h`: where in its parent its position is
+// measured from (nn::ui2d's parent-relative origin: 0 centre, 1 left, 2 right).
+struct PaneView {
+    float x = 0.0f;              // its translation
+    float width = 0.0f, height = 0.0f;  // its size times its scale
+    int origin_h = 0;
+    bool has_children = false;
+};
+// What to do with it on a screen `widen` times as wide as the layout (`layout_w` x `layout_h`).
+struct PaneAction {
+    bool widen = false;    // a screen-sized pane: as wide as the screen (an overlay covers it all; a container's
+                           // panes anchored left or right reach its edges)
+    bool descend = false;  // a screen-sized container: the same for its own panes
+    float shift = 0.0f;    // edges: a pane at a side moved out by the extra width on that side
+};
+inline PaneAction layout_pane(const PaneView& p, float layout_w, float layout_h, float widen, HudPlace place) {
+    PaneAction a;
+    if (widen <= 1.0f || layout_w <= 0.0f) return a;
+    const bool screen_sized = p.width >= layout_w * 0.99f && p.height >= layout_h * 0.99f;
+    if (screen_sized) {
+        // Centred, only what covers the screen (a fade, a dim) widens: a container would carry its anchored panes
+        // out of the 16:9 middle.
+        a.widen = place == HudPlace::edges || !p.has_children;
+        a.descend = place == HudPlace::edges && p.has_children;
+        return a;
+    }
+    // Edges: what sits in a side quarter of the screen (and is narrower than half of it: not a bar across the
+    // middle), measured from the centre, moves out with that side. Panes anchored to a side already follow the
+    // widened parent.
+    if (place == HudPlace::edges && p.origin_h == 0 && std::fabs(p.x) >= layout_w * 0.25f && p.width < layout_w * 0.5f)
+        a.shift = (p.x > 0.0f ? 0.5f : -0.5f) * layout_w * (widen - 1.0f);
+    return a;
+}
+
+// agl::sdw::ShadowMap::setSize's square: the game's own times `scale` (1, 2 or 4), at most 8192 a side, a multiple
+// of 8 as setSize rounds it.
+inline int shadow_size(int game, int scale) {
+    if (game <= 0 || scale <= 1) return game;
+    return std::min(game * std::min(scale, 4), 8192) & ~7;
+}
+
 // The right stick from mouse motion: counts since the last read, as a deflection (-1..1 each way).
 inline void mouse_to_stick(float dx, float dy, float counts_for_full, float& sx, float& sy) {
     if (counts_for_full <= 0.0f) counts_for_full = 1.0f;

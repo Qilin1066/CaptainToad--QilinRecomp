@@ -1,6 +1,7 @@
 // The settings put to work (apply.hpp).
 #include "nx/settings/apply.hpp"
 
+#include <algorithm>
 #include <mutex>
 
 #include "nx/audio/client.h"
@@ -26,6 +27,8 @@ nx::game::Settings game_settings_of(const Settings& s, nx::game::Settings g) {
     g.display_aspect = display_aspect_of(s, g_window_aspect);
     g.render_scale = internal_scale_of(s, g_window_height);
     g.fov_scale = float(s.field_of_view) / 100.0f;
+    g.hud = s.hud == Hud::centre ? nx::game::HudPlace::centre : nx::game::HudPlace::edges;
+    g.shadow_scale = int(std::max(s.shadow_resolution, 100u) / 100u);
     g.mouse_camera = s.mouse_camera;
     g.mouse_counts_full = mouse_counts_of(s);
     return g;
@@ -107,6 +110,7 @@ std::vector<std::string> restart_needed(const Settings& started, const Settings&
     if (started.mode != edited.mode) r.push_back("Console mode");
     if (started.language != edited.language) r.push_back("Language");
     if (started.aspect != edited.aspect) r.push_back("Aspect ratio");
+    if (started.hud != edited.hud) r.push_back("HUD");
     if (started.internal_scale != edited.internal_scale) r.push_back("Internal resolution");
     if (started.gpu != edited.gpu) r.push_back("Graphics device");
     if (started.channels != edited.channels) r.push_back("Speakers");

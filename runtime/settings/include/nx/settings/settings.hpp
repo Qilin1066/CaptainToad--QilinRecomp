@@ -32,6 +32,8 @@ enum class FrameCap : uint8_t { fps30, fps60, fps120, fps144, fps240, unlocked }
 // The picture's shape: the game's 16:9, a wider one (more at the sides, Hor+), or the window's. 16:10 is narrower
 // than the game's own: the game keeps 16:9 and the presenter letterboxes it.
 enum class Aspect : uint8_t { r16_9, r16_10, r21_9, r32_9, window };
+// The HUD on a picture wider than 16:9: its sides at the screen's edges, or all of it in the 16:9 middle.
+enum class Hud : uint8_t { edges, centre };
 // The console's mode: docked (a 1920x1080 frame buffer, a Pro Controller; the game aims with its six-axis sensor)
 // or handheld (1280x720, the touch screen: the mouse touches it).
 enum class Mode : uint8_t { docked, handheld };
@@ -48,6 +50,9 @@ struct Settings {
     // One of kScales (or 0).
     unsigned internal_scale = 100;
     unsigned field_of_view = 100;  // the 3D cameras' vertical field of view, percent of the game's (70-130)
+    Hud hud = Hud::edges;          // wider than 16:9 only; at 16:9 both are the game's own
+    // The shadow maps' resolution in percent of the game's own: 100, 200 or 400.
+    unsigned shadow_resolution = 100;
     FrameCap frame_rate = FrameCap::fps60;
     bool interpolate = true;   // above 60: cameras drawn between the game's steps
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
@@ -143,6 +148,7 @@ qilin::host::Picture picture_of(const Settings& s);
 
 const char* frame_cap_text(FrameCap c);  // "60", "unlocked"
 const char* aspect_text(Aspect a);       // "16:9", "auto"
+const char* hud_text(Hud h);             // "edges", "centre"
 const char* anti_aliasing_text(AntiAliasing a);  // "off", "fxaa", "smaa"
 
 // ---- The file ---------------------------------------------------------------------------------------------------

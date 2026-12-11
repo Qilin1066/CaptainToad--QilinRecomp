@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 #include <nx/cpu.h>
 #include <nx/module.h>
@@ -45,6 +46,12 @@ enum Hook : int {
     kInitAgl,
     kPerspectiveSet,
     kGetRightStick,
+    kInitGraphics,
+    kShadowSetSize,
+    kAlInitDrawInfo,
+    kEuiSetupOrtho,
+    kLayoutCalc,
+    kEuiLayoutCalc,
     kHookCount,
 };
 std::array<Fn, kHookCount> g_orig{};
@@ -172,6 +179,101 @@ bool interpolating() {
     return g_stepping && g_frame_settings.interpolate && g_frame_settings.frame_rate > pacing::kGuestHz;
 }
 
+// Calls the game's function with `value` in place of what argument register `reg` points to: a copy on the guest's
+// stack, below what the caller uses, gone when the function returns.
+template <class T>
+void call_with_copy(CPU& c, Hook h, int reg, const T& value) {
+    const uint64_t sp = c.x[31];
+    const uint64_t at = (sp - sizeof(T)) & ~uint64_t(15);
+    std::memcpy(reinterpret_cast<void*>(at), &value, sizeof value);
+    c.x[31] = at;
+    c.x[reg] = at;
+    g_orig[h](c);
+    c.x[31] = sp;
+}
+
+// ---- the HUD on a wider screen: nn::ui2d's panes (1.3.0) -------------------------------------------------------
+// nn::ui2d::Layout: the root pane at +0x18, the layout's size (width, height) at +0x28. nn::ui2d::Pane: its link in
+// its parent's list at +0x08 (the next at +0x10), the parent at +0x18, its children's list at +0x20 (the first at
+// +0x28), translation +0x30, scale +0x48, size +0x50, and at +0x5b the parent-relative origin (bits 4-5: 0 centre,
+// 1 left, 2 right; Pane::CalculateGlobalMatrixSelf adds half the parent's width for them).
+constexpr uint64_t kLayoutRoot = 0x18, kLayoutSize = 0x28;
+constexpr uint64_t kPaneNext = 0x10, kPaneChildren = 0x20, kPaneFirst = 0x28, kPaneTrans = 0x30, kPaneScale = 0x48,
+                   kPaneSize = 0x50, kPaneBasePos = 0x5b;
+constexpr int kMaxPaneDepth = 4, kMaxPanes = 4096;
+
+struct Moved {
+    uint64_t addr;
+    float was;
+};
+std::vector<Moved> g_moved;  // the translations moved for this calculation, put back after it
+std::vector<uint64_t> g_logged_layouts;
+
+struct LayoutWalk {
+    float layout_w, layout_h, widen;
+    HudPlace place;
+    int panes = 0, widened = 0, shifted = 0;
+};
+
+void widen_width(uint64_t pane, float layout_w, float widen, int& count) {
+    // Only a width that is still the layout's own (times the pane's scale): the next calculation finds it widened
+    // and leaves it.
+    const float w = ld<float>(pane + kPaneSize);
+    if (std::fabs(w * std::fabs(ld<float>(pane + kPaneScale)) - layout_w) <= layout_w * 0.01f) {
+        st<float>(pane + kPaneSize, w * widen);
+        ++count;
+    }
+}
+
+void walk_panes(uint64_t pane, int depth, LayoutWalk& lw) {
+    const uint64_t head = pane + kPaneChildren;
+    uint64_t node = ld<uint64_t>(pane + kPaneFirst);
+    while (node != head && guest_ptr(node) && lw.panes++ < kMaxPanes) {
+        const uint64_t child = node - 8;
+        PaneView v;
+        v.x = ld<float>(child + kPaneTrans);
+        v.width = ld<float>(child + kPaneSize) * std::fabs(ld<float>(child + kPaneScale));
+        v.height = ld<float>(child + kPaneSize + 4) * std::fabs(ld<float>(child + kPaneScale + 4));
+        v.origin_h = (ld<uint8_t>(child + kPaneBasePos) >> 4) & 3;
+        v.has_children = ld<uint64_t>(child + kPaneFirst) != child + kPaneChildren;
+        const PaneAction a = layout_pane(v, lw.layout_w, lw.layout_h, lw.widen, lw.place);
+        if (a.widen) widen_width(child, lw.layout_w, lw.widen, lw.widened);
+        if (a.descend && depth < kMaxPaneDepth) walk_panes(child, depth + 1, lw);
+        if (a.shift != 0.0f) {
+            g_moved.push_back({child + kPaneTrans, v.x});
+            st<float>(child + kPaneTrans, v.x + a.shift);
+            ++lw.shifted;
+        }
+        node = ld<uint64_t>(child + kPaneNext);
+    }
+}
+
+// nn::ui2d::Layout::CalculateImpl and eui::LayoutEx's (only ever called through the vtable): the panes' global
+// matrices for the frame. On a wider screen the screen-sized ones widen and, at the edges, the sides move out, for
+// this calculation only (the translations go back after it, so the game and its animations never see them).
+void layout_calc(CPU& c, Hook h) {
+    const float widen = hud_widen(g_display);
+    const uint64_t layout = c.x[0];
+    if (widen <= 1.0f || !guest_ptr(layout)) return g_orig[h](c);
+    const uint64_t root = ld<uint64_t>(layout + kLayoutRoot);
+    LayoutWalk lw{ld<float>(layout + kLayoutSize), ld<float>(layout + kLayoutSize + 4), widen, g_frame_settings.hud};
+    if (!guest_ptr(root) || lw.layout_h <= 0.0f || std::fabs(lw.layout_w / lw.layout_h - kAspect169) > 0.01f)
+        return g_orig[h](c);
+    g_moved.clear();
+    if (lw.place == HudPlace::edges) widen_width(root, lw.layout_w, widen, lw.widened);
+    walk_panes(root, 0, lw);
+    g_orig[h](c);
+    for (auto it = g_moved.rbegin(); it != g_moved.rend(); ++it) st<float>(it->addr, it->was);
+    // Each layout said once (the first 64): what its first calculation on the wide screen changed.
+    if ((lw.widened || lw.shifted) && g_logged_layouts.size() < 64 &&
+        std::find(g_logged_layouts.begin(), g_logged_layouts.end(), layout) == g_logged_layouts.end()) {
+        g_logged_layouts.push_back(layout);
+        log("game: layout %#llx (%gx%g) on a %.3fx wider screen: %d panes, %d widened, %d moved to the edges",
+            static_cast<unsigned long long>(layout), double(lw.layout_w), double(lw.layout_h), double(widen), lw.panes,
+            lw.widened, lw.shifted);
+    }
+}
+
 // ---- the overrides ---------------------------------------------------------------------------------------------
 
 // al::GameFrameworkNx::procFrame_(): one host frame (the task manager's calc, then the draw, then present).
@@ -250,6 +352,61 @@ void hook_kit_pre_draw(CPU& c) {
     g_orig[kKitPreDrawGraphics](c);
 }
 
+// sead::GameFrameworkNx::initializeGraphicsSystem(heap, display size): the display buffers (the NVN window's
+// textures, which the frame buffer is copied into and the host shows) as wide as the display, so a wide frame buffer
+// is not squeezed back into 16:9.
+void hook_init_graphics(CPU& c) {
+    Settings s;
+    {
+        std::lock_guard lk(g_settings_lock);
+        s = g_settings;
+    }
+    g_display = plan_display(s.display_aspect, s.render_scale);
+    float size[2];
+    std::memcpy(size, reinterpret_cast<const void*>(c.x[2]), sizeof size);
+    const float game_w = size[0];
+    if (!widen_display(size[0], size[1], g_display)) return g_orig[kInitGraphics](c);
+    log("game: display buffers %gx%g for the display (game's own %gx%g)", double(size[0]), double(size[1]),
+        double(game_w), double(size[1]));
+    call_with_copy(c, kInitGraphics, 2, size);
+}
+
+// al::initDrawInfo(draw info, resource, rectangle): a layout's perspective projection, from its extent on screen.
+void hook_al_init_draw_info(CPU& c) {
+    LayoutRect r;
+    std::memcpy(&r, reinterpret_cast<const void*>(c.x[2]), sizeof r);
+    if (!widen_layout_rect(r, hud_widen(g_display))) return g_orig[kAlInitDrawInfo](c);
+    call_with_copy(c, kAlInitDrawInfo, 2, r);
+}
+
+// eui::SetupDrawInfoOrtho(draw info, size): an eui screen's ortho projection, centred on the origin.
+void hook_eui_setup_ortho(CPU& c) {
+    float size[2];
+    std::memcpy(size, reinterpret_cast<const void*>(c.x[1]), sizeof size);
+    if (!widen_layout_size(size[0], size[1], hud_widen(g_display))) return g_orig[kEuiSetupOrtho](c);
+    call_with_copy(c, kEuiSetupOrtho, 1, size);
+}
+
+void hook_layout_calc(CPU& c) { layout_calc(c, kLayoutCalc); }
+void hook_eui_layout_calc(CPU& c) { layout_calc(c, kEuiLayoutCalc); }
+
+// agl::sdw::ShadowMap::setSize(size): the shadow map's square for the frame (al::ShadowDirector::movement gives the
+// stage's own every step); its depth buffers come from agl's dynamic texture allocator at this size each frame.
+void hook_shadow_set_size(CPU& c) {
+    int32_t size[2];
+    std::memcpy(size, reinterpret_cast<const void*>(c.x[1]), sizeof size);
+    static int32_t logged = 0;
+    if (size[0] != logged) {
+        logged = size[0];
+        log("game: shadow map %dx%d (x%d: %dx%d)", size[0], size[1], g_frame_settings.shadow_scale,
+            shadow_size(size[0], g_frame_settings.shadow_scale), shadow_size(size[1], g_frame_settings.shadow_scale));
+    }
+    if (g_frame_settings.shadow_scale <= 1) return g_orig[kShadowSetSize](c);
+    size[0] = shadow_size(size[0], g_frame_settings.shadow_scale);
+    size[1] = shadow_size(size[1], g_frame_settings.shadow_scale);
+    call_with_copy(c, kShadowSetSize, 1, size);
+}
+
 // al::GameFrameworkNx::initAgl(heap, virtual w, h, docked w, h, handheld w, h): the docked and handheld frame buffers
 // sized for the display, each by the same scale of its own height (render_scale: 2 is 3840x2160 docked, 2560x1440
 // handheld) and the same shape. The 1920x1080 virtual screen the layouts are made for stays.
@@ -259,7 +416,7 @@ void hook_init_agl(CPU& c) {
         std::lock_guard lk(g_settings_lock);
         s = g_settings;
     }
-    g_display = plan_display(s.display_aspect, s.render_scale);
+    g_display = plan_display(s.display_aspect, s.render_scale);  // (as initializeGraphicsSystem had it)
     const uint32_t w = uint32_t(c.x[4]), h = uint32_t(c.x[5]);
     if (w == 1920 && h == 1080 && (g_display.width != w || g_display.height != h)) {
         c.x[4] = g_display.width;
@@ -313,6 +470,12 @@ constexpr OverrideSpec kOverrides[] = {
     {"initAgl", kInitAgl, &hook_init_agl},
     {"perspectiveSet", kPerspectiveSet, &hook_perspective_set},
     {"getRightStick", kGetRightStick, &hook_get_right_stick},
+    {"initializeGraphicsSystem", kInitGraphics, &hook_init_graphics},
+    {"shadowMapSetSize", kShadowSetSize, &hook_shadow_set_size},
+    {"alInitDrawInfo", kAlInitDrawInfo, &hook_al_init_draw_info},
+    {"euiSetupDrawInfoOrtho", kEuiSetupOrtho, &hook_eui_setup_ortho},
+    {"ui2dLayoutCalculateImpl", kLayoutCalc, &hook_layout_calc},
+    {"euiLayoutCalculateImpl", kEuiLayoutCalc, &hook_eui_layout_calc},
 };
 
 }  // namespace
