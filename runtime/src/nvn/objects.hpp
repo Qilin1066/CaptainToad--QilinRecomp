@@ -46,7 +46,8 @@ void destroy(uint64_t guest);
 // an object's address is not its identity. Textures and samplers carry an id in their struct's first two words
 // (a magic word, then the id; the struct is opaque to the game and ours to fill), and the objects map and the
 // renderer key them by that id. tag_object: a new id, written into the struct. object_id: the id a struct carries
-// (a copy's too), or its address without one.
+// (a copy's too), or its address without one. Textures take ids derived from their memory and shape instead
+// (nvn_objects.cpp), so they are the same from run to run.
 uint64_t tag_object(uint64_t guest);
 uint64_t object_id(uint64_t guest);
 

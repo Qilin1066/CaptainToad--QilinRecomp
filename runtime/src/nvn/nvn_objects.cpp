@@ -34,12 +34,34 @@ std::mutex g_texture_keys_lock;
 std::map<TextureKey, uint64_t> g_texture_keys;  // -> the texture's id
 }  // namespace
 
-uint64_t tag_object(uint64_t guest) {
-    const uint64_t id = kIdBase + g_next_id++;
+static void write_tag(uint64_t guest, uint64_t id) {
     st<uint64_t>(guest, kTagMagic);
     st<uint64_t>(guest + 8, id);
+}
+
+uint64_t tag_object(uint64_t guest) {
+    const uint64_t id = kIdBase + g_next_id++;
+    write_tag(guest, id);
     return id;
 }
+
+namespace {
+// A texture's id from what it is (its memory and shape), not from when it was made: the game initializes textures
+// on several threads, so a counter numbers them differently each run and an id seen in one run's trace misses in
+// the next. These ids sit above the counter's (bit 59), so samplers' counted ids never meet them; a clash between
+// two textures (another live texture already has the id) takes the next free one.
+uint64_t texture_id(const std::array<uint64_t, 10>& key) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint64_t word : key) {
+        h ^= word;
+        h *= 0x100000001b3ull;
+        h ^= h >> 29;
+    }
+    uint64_t id = kIdBase | (1ull << 59) | (h & ((1ull << 59) - 1));
+    while (get<Texture>(id) || id == (kIdBase | (1ull << 59))) id = kIdBase | (1ull << 59) | ((id + 1) & ((1ull << 59) - 1));
+    return id;
+}
+}  // namespace
 
 uint64_t object_id(uint64_t guest) {
     if (guest && ld<uint64_t>(guest) == kTagMagic) return ld<uint64_t>(guest + 8);
@@ -320,12 +342,12 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
         if (const auto it = g_texture_keys.find(key); it != g_texture_keys.end()) existing = it->second;
     }
     if (existing && get<Texture>(existing)) {
-        st<uint64_t>(object, kTagMagic);
-        st<uint64_t>(object + 8, existing);
+        write_tag(object, existing);
         c.x[0] = 1;
         return;
     }
-    const uint64_t guest = tag_object(object);
+    const uint64_t guest = texture_id(key);
+    write_tag(object, guest);
     {
         std::lock_guard lk(g_texture_keys_lock);
         g_texture_keys[key] = guest;
