@@ -617,6 +617,7 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
     if (!mark_.empty()) mark_targets();
     const char* outcome =
         draw_body(nvn_topology, count, instances, first, first_instance, indices, index_type, base_vertex);
+    if (!input_dumps_.empty() && outcome[0] == 'd') dump_inputs(outcome);
     if (!trace_on_ || targets_.colors.empty() || !targets_.colors[0]) return;
     if (outcome[0] == 'd')  // drawn: counted against its targets, for the present trace
         for (TextureId id : targets_.colors)

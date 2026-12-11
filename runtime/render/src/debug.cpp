@@ -1,6 +1,9 @@
-// TOAD_RENDER_DUMP=<id>@<present>,...: a texture's level 0, layer 0 at a present, as a PNG in TOAD_RENDER_TRACE_DIR
-// (render_<id>_<present>.png), and its channels' largest values in the log. Colour textures go through a blit to
-// RGBA8 (float formats clamp to 0..1); 32-bit float depth is written as grey.
+// Texture dumps: a texture's level 0, layer 0 as a PNG in TOAD_RENDER_TRACE_DIR, and its channels' ranges in the log.
+// TOAD_RENDER_DUMP=<id>@<present>,...: at that present (render_<id>_<present>.png).
+// TOAD_RENDER_DUMP_INPUTS=<target id or "window">@<present>,...: during that present, after each draw into the target,
+// the textures it sampled (once a present each) and the target (render_<present>_d<draw>_...png).
+// Colour textures go through a blit to RGBA16F where the device can (the log then gives the real range, NaNs and
+// infinities; the PNG clamps to 0..1), else to RGBA8; 32-bit float depth is written as grey.
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -79,69 +82,145 @@ bool write_png(const std::string& path, const uint8_t* rgba, uint32_t width, uin
     return ok;
 }
 
+float half_to_float(uint16_t h) {
+    const uint32_t sign = uint32_t(h >> 15) << 31, e = h >> 10 & 0x1F, m = h & 0x3FF;
+    uint32_t bits;
+    if (e == 0) {
+        if (m == 0) {
+            bits = sign;
+        } else {  // subnormal
+            float f = float(m) / 1024.0f / 16384.0f;
+            std::memcpy(&bits, &f, 4);
+            bits |= sign;
+        }
+    } else if (e == 31) {
+        bits = sign | 0x7F800000u | (m << 13);
+    } else {
+        bits = sign | ((e + 112) << 23) | (m << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+std::string hex(uint64_t v) {
+    char b[24];
+    std::snprintf(b, sizeof b, "%llx", static_cast<unsigned long long>(v));
+    return b;
+}
+
 }  // namespace
 
-void Replayer::record_dumps(uint64_t present) {
-    for (const DumpRequest& r : dumps_) {
-        if (r.present != present) continue;
-        Texture* t = use(r.id);
-        if (!t || !t->gpu) {
-            std::fprintf(stderr, "render dump: texture %llx at present %llu: no such texture (or no image)\n",
-                         static_cast<unsigned long long>(r.id), static_cast<unsigned long long>(present));
-            continue;
-        }
-        GpuImage& src = t->gpu;
-        std::fprintf(stderr, "render dump: texture %llx at present %llu: nvn format %#x vk %d %ux%u levels %u layers %u "
-                     "samples %u drawn %d\n",
-                     static_cast<unsigned long long>(r.id), static_cast<unsigned long long>(present),
-                     t->desc.nvn_format, int(src.format), src.width, src.height, src.levels, src.layers,
-                     uint32_t(src.samples), int(t->drawn));
-        if (src.samples != VK_SAMPLE_COUNT_1_BIT) {
-            std::fprintf(stderr, "render dump: multisampled: not dumped\n");
-            continue;
-        }
-        const uint32_t w = src.width, h = src.height;
-        PendingDump d{r.id, present, w, h, false, {}};
-        const VkCommandBuffer cmd = cur_->cmd;
-        if (src.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) {
-            if (src.format != VK_FORMAT_D32_SFLOAT && src.format != VK_FORMAT_D32_SFLOAT_S8_UINT) {
-                std::fprintf(stderr, "render dump: depth format %d: not dumped\n", int(src.format));
-                continue;
-            }
-            d.depth = true;
-            d.buffer = Buffer::host_visible(gpu_, VkDeviceSize{w} * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-            barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            VkBufferImageCopy region{};
-            region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
-            region.imageExtent = {w, h, 1};
-            vkCmdCopyImageToBuffer(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.buffer.buffer, 1, &region);
-        } else {
-            const bool blit = optimal_features(gpu_, src.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT;
-            const bool integer = src.format == t->format.vk && t->format.numeric != Numeric::float_;
-            if (!blit || integer) {
-                std::fprintf(stderr, "render dump: format %d can't be blitted to RGBA8: not dumped\n", int(src.format));
-                continue;
-            }
-            GpuImage tmp =
-                make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, w, h, 1, 1, 1, false);
-            if (!tmp) continue;
-            barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            barrier(tmp, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            VkImageBlit b{};
-            b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            b.srcOffsets[1] = b.dstOffsets[1] = {int32_t(w), int32_t(h), 1};
-            vkCmdBlitImage(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tmp.image,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
-            barrier(tmp, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            d.buffer = Buffer::host_visible(gpu_, VkDeviceSize{w} * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-            VkBufferImageCopy region{};
-            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.imageExtent = {w, h, 1};
-            vkCmdCopyImageToBuffer(cmd, tmp.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.buffer.buffer, 1, &region);
-            retire(tmp);
-        }
-        pending_dumps_.push_back(std::move(d));
+bool Replayer::record_dump(TextureId id, const std::string& name) {
+    if (pending_dumps_.size() >= 48) {  // host memory: a present's dumps wait for its end
+        std::fprintf(stderr, "render dump: %s: over 48 in one present: not dumped\n", name.c_str());
+        return false;
     }
+    Texture* t = use(id);
+    if (!t || !t->gpu) {
+        std::fprintf(stderr, "render dump: %s: texture %llx: no such texture (or no image)\n", name.c_str(),
+                     static_cast<unsigned long long>(id));
+        return false;
+    }
+    GpuImage& src = t->gpu;
+    std::fprintf(stderr, "render dump: %s: texture %llx nvn format %#x vk %d %ux%u levels %u layers %u samples %u "
+                 "drawn %d\n",
+                 name.c_str(), static_cast<unsigned long long>(id), t->desc.nvn_format, int(src.format), src.width,
+                 src.height, src.levels, src.layers, uint32_t(src.samples), int(t->drawn));
+    if (src.samples != VK_SAMPLE_COUNT_1_BIT) {
+        std::fprintf(stderr, "render dump: %s: multisampled: not dumped\n", name.c_str());
+        return false;
+    }
+    const uint32_t w = src.width, h = src.height;
+    PendingDump d{name, id, w, h, PendingDump::rgba8, {}};
+    const VkCommandBuffer cmd = cur_->cmd;
+    VkBufferImageCopy region{};
+    region.imageExtent = {w, h, 1};
+    if (src.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) {
+        if (src.format != VK_FORMAT_D32_SFLOAT && src.format != VK_FORMAT_D32_SFLOAT_S8_UINT) {
+            std::fprintf(stderr, "render dump: %s: depth format %d: not dumped\n", name.c_str(), int(src.format));
+            return false;
+        }
+        d.kind = PendingDump::depth;
+        d.buffer = Buffer::host_visible(gpu_, VkDeviceSize{w} * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        region.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
+        vkCmdCopyImageToBuffer(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.buffer.buffer, 1, &region);
+    } else {
+        const bool blit = optimal_features(gpu_, src.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+        const bool integer = src.format == t->format.vk && t->format.numeric != Numeric::float_;
+        if (!blit || integer) {
+            std::fprintf(stderr, "render dump: %s: format %d can't be blitted: not dumped\n", name.c_str(),
+                         int(src.format));
+            return false;
+        }
+        const bool half = optimal_features(gpu_, VK_FORMAT_R16G16B16A16_SFLOAT) & VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        d.kind = half ? PendingDump::half : PendingDump::rgba8;
+        const VkFormat to = half ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+        GpuImage tmp = make_image(to, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, w, h, 1, 1, 1, false);
+        if (!tmp) return false;
+        barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        barrier(tmp, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageBlit b{};
+        b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcOffsets[1] = b.dstOffsets[1] = {int32_t(w), int32_t(h), 1};
+        vkCmdBlitImage(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tmp.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+        barrier(tmp, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        d.buffer = Buffer::host_visible(gpu_, VkDeviceSize{w} * h * (half ? 8 : 4), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        vkCmdCopyImageToBuffer(cmd, tmp.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.buffer.buffer, 1, &region);
+        retire(tmp);
+    }
+    pending_dumps_.push_back(std::move(d));
+    return true;
+}
+
+void Replayer::record_dumps(uint64_t present) {
+    for (const DumpRequest& r : dumps_)
+        if (r.present == present) record_dump(r.id, "render_" + hex(r.id) + "_" + std::to_string(present));
+}
+
+void Replayer::dump_inputs(const char* outcome) {
+    const uint64_t present = presents_seen_ + 1;  // the present this draw goes to
+    bool wanted = false;
+    for (const DumpRequest& r : input_dumps_) {
+        if (r.present != present) continue;
+        for (TextureId c : targets_.colors) {
+            if (!c) continue;
+            const auto t = textures().find(c);
+            if (r.id ? c == r.id : t != textures().end() && t->second.desc.window) wanted = true;
+        }
+    }
+    if (!wanted || input_draws_ >= 64) return;
+    const uint32_t n = input_draws_++;
+    Program* p = program(draw_.program);
+    if (!p) return;
+    std::vector<TexUse> uses;
+    resolve_textures(*p, uses);
+    std::string line = "render dump inputs @" + std::to_string(present) + " draw " + std::to_string(n) + " (" +
+                       outcome + "): program " + hex(draw_.program) + ";" + describe_targets() + "; sampled";
+    for (const TexUse& u : uses) {
+        if (!u.id) continue;
+        const auto t = textures().find(u.id);
+        char buf[160];
+        std::snprintf(buf, sizeof buf, " %s%llx (set %u binding %u, vk %d %ux%u)", u.storage ? "image " : "",
+                      static_cast<unsigned long long>(u.id), u.set, u.binding,
+                      t == textures().end() ? -1 : int(t->second.gpu.format),
+                      t == textures().end() ? 0 : t->second.desc.width, t == textures().end() ? 0 : t->second.desc.height);
+        line += buf;
+    }
+    std::fprintf(stderr, "%s\n", line.c_str());
+    end_pass();
+    const std::string prefix = "render_" + std::to_string(present) + "_d" + (n < 10 ? "0" : "") + std::to_string(n);
+    for (const TexUse& u : uses) {
+        if (!u.id || u.buffer || std::find(inputs_dumped_.begin(), inputs_dumped_.end(), u.id) != inputs_dumped_.end())
+            continue;
+        inputs_dumped_.push_back(u.id);
+        record_dump(u.id, prefix + "_in_" + hex(u.id));
+    }
+    for (TextureId c : targets_.colors)
+        if (c) record_dump(c, prefix + "_out_" + hex(c));
 }
 
 void Replayer::write_dumps() {
@@ -149,40 +228,64 @@ void Replayer::write_dumps() {
     const char* dir = std::getenv("TOAD_RENDER_TRACE_DIR");
     for (PendingDump& d : pending_dumps_) {
         const auto* p = static_cast<const uint8_t*>(d.buffer.mapped);
-        std::vector<uint8_t> rgba(size_t(d.width) * d.height * 4);
-        if (d.depth) {
+        const size_t texels = size_t(d.width) * d.height;
+        std::vector<uint8_t> rgba(texels * 4);
+        if (d.kind == PendingDump::depth) {
             float lo = 1e30f, hi = -1e30f;
-            for (size_t k = 0; k < size_t(d.width) * d.height; ++k) {
+            for (size_t k = 0; k < texels; ++k) {
                 float z;
                 std::memcpy(&z, p + 4 * k, 4);
                 lo = std::min(lo, z), hi = std::max(hi, z);
                 const auto g = uint8_t(std::clamp(z, 0.0f, 1.0f) * 255.0f + 0.5f);
                 rgba[4 * k] = rgba[4 * k + 1] = rgba[4 * k + 2] = g, rgba[4 * k + 3] = 255;
             }
-            std::fprintf(stderr, "render dump: texture %llx at present %llu: depth from %g to %g\n",
-                         static_cast<unsigned long long>(d.id), static_cast<unsigned long long>(d.present),
-                         double(lo), double(hi));
+            std::fprintf(stderr, "render dump: %s: depth from %g to %g\n", d.name.c_str(), double(lo), double(hi));
+        } else if (d.kind == PendingDump::half) {
+            float lo[4], hi[4];
+            std::fill(lo, lo + 4, 1e30f), std::fill(hi, hi + 4, -1e30f);
+            uint64_t nonzero = 0, nans = 0, infs = 0;
+            for (size_t k = 0; k < texels; ++k) {
+                bool any = false;
+                for (int c = 0; c < 4; ++c) {
+                    uint16_t hv;
+                    std::memcpy(&hv, p + 8 * k + 2 * c, 2);
+                    const float f = half_to_float(hv);
+                    if (f != f) {
+                        ++nans;
+                        rgba[4 * k + c] = 255;
+                        any = true;
+                        continue;
+                    }
+                    if (f > 65504.0f || f < -65504.0f) ++infs;
+                    lo[c] = std::min(lo[c], f), hi[c] = std::max(hi[c], f);
+                    any = any || f != 0;
+                    rgba[4 * k + c] = uint8_t(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f);
+                }
+                nonzero += any;
+            }
+            std::fprintf(stderr, "render dump: %s: r %g..%g g %g..%g b %g..%g a %g..%g, %llu of %llu texels not zero, "
+                         "%llu NaN and %llu infinite values\n",
+                         d.name.c_str(), double(lo[0]), double(hi[0]), double(lo[1]), double(hi[1]), double(lo[2]),
+                         double(hi[2]), double(lo[3]), double(hi[3]), static_cast<unsigned long long>(nonzero),
+                         static_cast<unsigned long long>(texels), static_cast<unsigned long long>(nans),
+                         static_cast<unsigned long long>(infs));
         } else {
             std::memcpy(rgba.data(), p, rgba.size());
             uint8_t hi[4]{};
             uint64_t nonzero = 0;
-            for (size_t k = 0; k < size_t(d.width) * d.height; ++k) {
+            for (size_t k = 0; k < texels; ++k) {
                 bool any = false;
                 for (int c = 0; c < 4; ++c) hi[c] = std::max(hi[c], rgba[4 * k + c]), any = any || rgba[4 * k + c];
                 nonzero += any;
             }
-            std::fprintf(stderr, "render dump: texture %llx at present %llu: largest r %u g %u b %u a %u, %llu of %llu "
-                         "texels not zero\n",
-                         static_cast<unsigned long long>(d.id), static_cast<unsigned long long>(d.present), hi[0],
-                         hi[1], hi[2], hi[3], static_cast<unsigned long long>(nonzero),
-                         static_cast<unsigned long long>(uint64_t(d.width) * d.height));
+            std::fprintf(stderr, "render dump: %s: largest r %u g %u b %u a %u, %llu of %llu texels not zero\n",
+                         d.name.c_str(), hi[0], hi[1], hi[2], hi[3], static_cast<unsigned long long>(nonzero),
+                         static_cast<unsigned long long>(texels));
         }
         if (dir && *dir) {
-            char name[96];
-            std::snprintf(name, sizeof name, "/render_%llx_%llu.png", static_cast<unsigned long long>(d.id),
-                          static_cast<unsigned long long>(d.present));
-            if (!write_png(std::string(dir) + name, rgba.data(), d.width, d.height))
-                std::fprintf(stderr, "render dump: can't write %s%s\n", dir, name);
+            const std::string path = std::string(dir) + "/" + d.name + ".png";
+            if (!write_png(path, rgba.data(), d.width, d.height))
+                std::fprintf(stderr, "render dump: can't write %s\n", path.c_str());
         }
         d.buffer.destroy(gpu_);
     }

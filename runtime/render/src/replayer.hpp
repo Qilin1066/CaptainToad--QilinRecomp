@@ -389,14 +389,21 @@ private:
         uint64_t present;
     };
     std::vector<DumpRequest> dumps_;
+    // TOAD_RENDER_DUMP_INPUTS=<target id or "window">@<present>,...: in that present, after each draw into the
+    // target, every texture the draw sampled (once a present each) and the target itself.
+    std::vector<DumpRequest> input_dumps_;  // id 0: any window texture
+    std::vector<TextureId> inputs_dumped_;  // this present's
+    uint32_t input_draws_ = 0;              // this present's draws dumped
+    void dump_inputs(const char* outcome);  // after a draw
     struct PendingDump {
+        std::string name;
         TextureId id;
-        uint64_t present;
         uint32_t width, height;
-        bool depth;
+        enum Kind { rgba8, half, depth } kind;
         qilin::host::Buffer buffer;
     };
     std::vector<PendingDump> pending_dumps_;
+    bool record_dump(TextureId id, const std::string& name);  // the copy recorded (outside a pass)
     void record_dumps(uint64_t present);  // before the present's frame is submitted
     void write_dumps();                    // after: waits for the GPU
     void log_stats(uint64_t presents);

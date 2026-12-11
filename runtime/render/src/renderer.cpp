@@ -120,6 +120,21 @@ Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(disp
             dumps_.push_back({id, at});
             p = *end == ',' ? end + 1 : end;
         }
+    if (const char* d = std::getenv("TOAD_RENDER_DUMP_INPUTS"))
+        for (const char* p = d; *p;) {
+            char* end = nullptr;
+            uint64_t id = 0;
+            if (std::strncmp(p, "window", 6) == 0) {
+                end = const_cast<char*>(p + 6);
+            } else {
+                id = std::strtoull(p, &end, 16);
+                if (end == p) break;
+            }
+            if (*end != '@') break;
+            const uint64_t at = std::strtoull(end + 1, &end, 10);
+            input_dumps_.push_back({id, at});
+            p = *end == ',' ? end + 1 : end;
+        }
     auto pci = vk<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = gpu_.family;
@@ -786,6 +801,7 @@ void Replayer::present(TextureId id, uint64_t ticket) {
     if (stats_on_ && (count & (count - 1)) == 0) log_stats(count);
     shown_next_ ^= 1;
     marked_.clear();
+    inputs_dumped_.clear(), input_draws_ = 0;
     if (!pending_dumps_.empty()) write_dumps();
     begin_frame();
 }
