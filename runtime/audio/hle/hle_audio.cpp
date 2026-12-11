@@ -8,18 +8,22 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 #include <nx/runtime.h>
 
 #include "nx/audio/client.h"
 #include "nx/audio/pump.h"
 #include "nx/audio/renderer.h"
+#include "nx/audio/thread_priority.h"
 #include "nx/audio/wav.h"
 
 namespace nx::audio::hle {
@@ -130,24 +134,29 @@ void log_stats(FramePump::Stats& total, uint64_t& logged) {
     total.late_updates += s.late_updates;
     total.stalled += s.stalled;
     total.starved += s.starved;
+    total.resyncs += s.resyncs;
+    total.late_us_max = std::max(total.late_us_max, s.late_us_max);
     const double frame_us = 5000.0;  // 240 samples at 48 kHz, the game's frame
     const double avg = s.render_us / double(s.frames);
     const double peak_db = s.peak > 0 ? 20.0 * std::log10(double(s.peak) / 32768.0) : -999.0;
     nx::log("audio: %llu frames: render avg %.0f us max %.0f us (%.1f%% of a frame), voices/frame %.1f, peak %.1f dBFS, "
-            "aux underruns %llu, buffers %llu, starved voices %llu; paced %llu stalled %llu late updates %llu",
+            "aux underruns %llu, buffers %llu, starved voices %llu; paced %llu stalled %llu late updates %llu; "
+            "late by %.0f us at most, resyncs %llu",
             static_cast<unsigned long long>(s.frames), avg, s.render_us_max, 100.0 * avg / frame_us,
             double(s.voices) / double(s.frames), peak_db, static_cast<unsigned long long>(s.aux_underruns),
             static_cast<unsigned long long>(s.buffers), static_cast<unsigned long long>(s.starved),
             static_cast<unsigned long long>(s.paced),
-            static_cast<unsigned long long>(s.stalled), static_cast<unsigned long long>(s.late_updates));
+            static_cast<unsigned long long>(s.stalled), static_cast<unsigned long long>(s.late_updates), s.late_us_max,
+            static_cast<unsigned long long>(s.resyncs));
     if (++logged % 10 == 0)
         nx::log("audio: so far %llu frames (%.1f s): render avg %.0f us max %.0f us, aux underruns %llu, starved voices "
-                "%llu, stalled %llu, late updates %llu",
+                "%llu, stalled %llu, late updates %llu, late by %.0f us at most, resyncs %llu",
                 static_cast<unsigned long long>(total.frames), double(total.frames) * frame_us / 1e6,
                 total.render_us / double(total.frames), total.render_us_max,
                 static_cast<unsigned long long>(total.aux_underruns), static_cast<unsigned long long>(total.starved),
                 static_cast<unsigned long long>(total.stalled),
-                static_cast<unsigned long long>(total.late_updates));
+                static_cast<unsigned long long>(total.late_updates), total.late_us_max,
+                static_cast<unsigned long long>(total.resyncs));
 }
 
 FramePump& pump() {
@@ -175,14 +184,39 @@ FramePump& pump() {
     return instance;
 }
 
+// The "audio:" lines are written by a thread of their own: the log takes a lock every thread shares and writes the
+// file, and the pump's thread must not wait for either (a busy disk, a thread holding the log's lock put aside).
+std::mutex g_stats_lock;
+std::condition_variable g_stats_cv;
+std::atomic<uint64_t> g_stats_due{0};  // seconds of frames rendered (200 frames each)
+
+void stats_thread() {
+    FramePump::Stats total;
+    uint64_t logged = 0, done = 0;
+    for (;;) {
+        {
+            std::unique_lock lk(g_stats_lock);
+            g_stats_cv.wait_for(lk, std::chrono::seconds(1),
+                                [&] { return g_stats_due.load(std::memory_order_relaxed) != done; });
+        }
+        const uint64_t due = g_stats_due.load(std::memory_order_relaxed);
+        if (due == done) continue;
+        done = due;
+        log_stats(total, logged);
+    }
+}
+
 void pump_thread(CPU& c) {
     t_cpu = &c;
-    nx::log("audio: frame pump running");
-    FramePump::Stats total;
-    uint64_t logged = 0;
+    const char* raised = raise_audio_thread();
+    std::thread(stats_thread).detach();
+    nx::log("audio: frame pump running (thread priority: %s)", raised ? raised : "the host's default, raising refused");
     for (uint64_t n = 1;; n++) {
         pump().tick(true);
-        if (n % 200 == 0) log_stats(total, logged);
+        if (n % 200 == 0) {
+            g_stats_due.fetch_add(1, std::memory_order_relaxed);
+            g_stats_cv.notify_one();
+        }
     }
 }
 
@@ -406,6 +440,8 @@ void set_output(FramePump::Output output) {
 }
 
 void set_pace(FramePump::Pace pace) { pump().set_pace(std::move(pace)); }
+
+void set_lead(std::chrono::milliseconds lead) { pump().set_lead(lead); }
 
 // The 80 imports, by their mangled names in main's import table.
 NX_HLE("__toad_audio_pump", pump_thread);

@@ -235,6 +235,9 @@ void host_loop(const HostOptions& options) {
                 unsigned(st.empty), unsigned(st.dropped), st.dropped_ms, st.outage_ms);
         }
     });
+    // After a hold-up too long to make up, the pump refills the output's queue at once, its target's worth. (Set
+    // here, once: the output callback runs under the pump's lock.)
+    audio::hle::set_lead(std::chrono::milliseconds(static_cast<long long>(audio_out->target_ms())));
 #if TOAD_REPLAY
     // A replay's sound follows its frames (60 a second of guest time), not the host's clock.
     if (replay::active()) audio::hle::set_pace([] { return double(replay::frame()) / 60.0; });

@@ -18,6 +18,7 @@
 #include "nx/audio/dsp.h"
 #include "nx/audio/pump.h"
 #include "nx/audio/renderer.h"
+#include "nx/audio/thread_priority.h"
 #include "nx/audio/wav.h"
 
 using namespace nx::audio;
@@ -681,6 +682,45 @@ void test_pump() {
     }
 }
 
+// Held up past kResync, the pump gives the missed frames up, renders the lead at once (the output has run dry), then
+// goes on at the frame rate; a shorter hold-up is made up in full. A priority scope is harmless where refused.
+void test_pump_resync() {
+    int calls = 0;
+    FramePump pump([&](const int16_t*, size_t, int, unsigned) { calls++; }, nullptr);
+    pump.attach();
+    Fixture f;
+    f.update();
+    using clock = std::chrono::steady_clock;
+    // How many frames come straight away (each well under a frame's 5 ms) after the thread was held for `ms`.
+    auto burst_after = [&](int ms) {
+        pump.tick(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        int quick = 0;
+        for (int i = 0; i < 60; i++) {
+            const auto t0 = clock::now();
+            pump.tick(true);
+            if (clock::now() - t0 > std::chrono::milliseconds(2)) break;
+            quick++;
+        }
+        return quick;
+    };
+    const int short_hold = burst_after(60);
+    CHECK(short_hold >= 9 && short_hold <= 17, "a 60 ms hold-up made up: %d frames at once", short_hold);
+    pump.take_stats();
+    const int long_hold = burst_after(250);
+    CHECK(long_hold >= 7 && long_hold <= 10, "past kResync: the 40 ms lead at once, %d frames", long_hold);
+    const FramePump::Stats st = pump.take_stats();
+    CHECK(st.resyncs == 1 && st.late_us_max >= 200000.0, "resyncs %llu, late by %.0f us",
+          static_cast<unsigned long long>(st.resyncs), st.late_us_max);
+    pump.set_lead(std::chrono::milliseconds(0));
+    const int no_lead = burst_after(250);
+    CHECK(no_lead <= 2, "no lead: %d frames at once", no_lead);
+    CHECK(calls > 0, "rendered");
+    {
+        const AudioPriorityScope boost;  // raised (or refused) and put back without harm
+    }
+}
+
 // A voice whose queue runs dry mid-stream counts as starved; one that reaches its end of stream does not.
 void test_starved() {
     Fixture f;
@@ -831,6 +871,7 @@ const Test kTests[] = {
     {"memory_pools", test_memory_pools},
     {"performance", test_performance},
     {"pump", test_pump},
+    {"pump_resync", test_pump_resync},
     {"starved", test_starved},
     {"stream_blocks", test_stream_blocks},
     {"wav", test_wav},

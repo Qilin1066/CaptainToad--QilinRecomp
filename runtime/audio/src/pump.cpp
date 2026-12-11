@@ -4,12 +4,12 @@
 #include <thread>
 
 #include "nx/audio/renderer.h"
+#include "nx/audio/thread_priority.h"
 
 namespace nx::audio {
 
 namespace {
 constexpr auto kIdleFrame = std::chrono::microseconds(5000);
-constexpr auto kResync = std::chrono::milliseconds(100);  // further behind than this: start counting again
 }  // namespace
 
 FramePump::FramePump(Output output, FrameDone frame_done)
@@ -51,11 +51,13 @@ void FramePump::stop() {
 }
 
 void FramePump::opened(Renderer& r, bool manual) {
+    const AudioPriorityScope boost;  // the pump waits for lock_: not behind a thread the host put aside
     std::lock_guard lk(lock_);
     entries_.push_back({&r, manual, kNoUpdate});
 }
 
 void FramePump::closing(Renderer& r) {
+    const AudioPriorityScope boost;
     std::lock_guard lk(lock_);
     std::erase_if(entries_, [&](const Entry& e) { return e.renderer == &r; });
 }
@@ -75,7 +77,13 @@ void FramePump::set_pace(Pace pace, std::chrono::milliseconds stall) {
     pace_stall_ = stall;
 }
 
+void FramePump::set_lead(std::chrono::milliseconds lead) {
+    std::lock_guard lk(lock_);
+    lead_ = std::clamp(lead, std::chrono::milliseconds(0), kResync);
+}
+
 FramePump::Stats FramePump::take_stats() {
+    const AudioPriorityScope boost;
     std::lock_guard lk(lock_);
     const Stats s = stats_;
     stats_ = {};
@@ -157,7 +165,18 @@ int FramePump::tick(bool wait) {
         wait_updates(lk);
     } else if (wait) {
         const auto now = clock::now();
-        if (next_ == clock::time_point{} || now - next_ > kResync) next_ = now;
+        if (next_ == clock::time_point{}) {
+            next_ = now;
+        } else if (now - next_ > kResync) {
+            // Too far behind to make it all up (the host gave the thread no time, or the computer slept): the time
+            // is lost, but the output has run dry, so a lead's worth goes at once and the sound starts again now
+            // rather than once the output has gathered its fill at the frame rate.
+            stats_.resyncs++;
+            stats_.late_us_max = std::max(stats_.late_us_max, std::chrono::duration<double, std::micro>(now - next_).count());
+            next_ = now - std::chrono::duration_cast<clock::duration>(lead_);
+        } else if (now > next_) {
+            stats_.late_us_max = std::max(stats_.late_us_max, std::chrono::duration<double, std::micro>(now - next_).count());
+        }
         const auto until = next_;
         next_ += period;
         if (until > now) {
@@ -177,7 +196,8 @@ int FramePump::tick(bool wait) {
     const float volume = api::device_volume();
     acc_.assign(size_t{samples} * size_t(channels), 0);
     int count = 0;
-    std::vector<Renderer*> done;
+    std::vector<Renderer*>& done = done_;  // kept: no allocation on the pump's thread
+    done.clear();
     for (Entry& e : entries_) {
         Renderer& r = *e.renderer;
         if (e.manual || !r.started() || r.sample_rate() != rate || r.sample_count() != samples) continue;

@@ -140,6 +140,7 @@ private:
     std::vector<float> source_[wire::kMaxChannels];
     std::vector<float> voice_out_[wire::kMaxChannels];
     std::vector<int> mix_order_;
+    std::vector<int> effect_order_;
     Stats stats_;
     uint64_t updates_ = 0;
 };

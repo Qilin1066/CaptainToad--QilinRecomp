@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -159,6 +160,28 @@ int main() {
             return 1;
         }
         std::puts("a device's period read again: followed");
+    }
+    // The buffer-ahead: 20 ms more each dry run, 200 ms in all at most, 10 ms back after each calm
+    // 30 s, never under the latency asked for.
+    {
+        using qilin::host::AudioBufferAhead;
+        using namespace std::chrono_literals;
+        AudioBufferAhead a;
+        const auto t0 = std::chrono::steady_clock::now();
+        bool ok = a.ran_dry(40, t0) && a.extra_ms() == 20 && a.ran_dry(40, t0 + 1s) && a.extra_ms() == 40;
+        for (int i = 0; i < 10; ++i) a.ran_dry(40, t0 + 2s);
+        ok = ok && a.extra_ms() == 160 && !a.ran_dry(40, t0 + 2s);  // 40 + 160: the most
+        ok = ok && !a.calm(t0 + 31s) && a.calm(t0 + 32s) && a.extra_ms() == 150;  // 30 s from the last dry run
+        ok = ok && !a.calm(t0 + 50s) && a.calm(t0 + 62s) && a.extra_ms() == 140;
+        for (int i = 3; i < 20; ++i) a.calm(t0 + std::chrono::seconds(32 + 30 * i));
+        ok = ok && a.extra_ms() == 0 && !a.calm(t0 + 3000s);
+        AudioBufferAhead high;
+        ok = ok && !high.ran_dry(200, t0) && high.extra_ms() == 0;  // asked for the most already
+        if (!ok) {
+            std::printf("FAIL the buffer-ahead: %.1f ms extra\n", a.extra_ms());
+            return 1;
+        }
+        std::puts("the buffer-ahead: passed");
     }
     return 0;
 }

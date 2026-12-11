@@ -123,12 +123,10 @@ bool AudioOut::try_open() {
     device_period_ms_ = 0;
     if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) && device.freq > 0 && piece > 0)
         device_period_ms_ = double(piece) * 1000.0 / double(device.freq);
-    const AudioLimits limits = audio_limits(double(latency_ms_), device_period_ms_);
-    target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
+    apply_limits();
     smoothed_ms_ = target_ms_;
     ratio_ = 1;
     ratio_ppm_.store(1000000, std::memory_order_relaxed);
-    queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
     transitions_.set_rate(rate_);
     gain_ramp_.set_rate(rate_);
     gain_ramp_.jump(gain_);  // (no callback yet: nothing sounding)
@@ -157,7 +155,7 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     callbacks_.fetch_add(1, std::memory_order_relaxed);
     bool ran_dry;
     const size_t n = queue_.pull(feeding_.data(), frames, ran_dry);
-    if (ran_dry) empty_.fetch_add(1, std::memory_order_relaxed);
+    if (ran_dry) empty_.fetch_add(1, std::memory_order_relaxed), dry_runs_.fetch_add(1, std::memory_order_relaxed);
     // Everything asked for is given, what the queue lacks as silence: a gap's edges and a trim of
     // the queue are ramped over 2 ms (AudioTransitions) instead of clicking, and SDL's resampler
     // runs on through the gap rather than keeping old sound for when it ends.
@@ -217,6 +215,17 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
         set_device_period(period);
         std::fprintf(stderr, "%s: sound: the device's period is now %.1f ms (was %.1f): aiming for %.1f ms queued\n", g_program_name, period, was,
                      target_ms_);
+    }
+    // The buffer-ahead: more after each dry run (the next hold-up of that length is covered), less
+    // after a calm half minute. What is queued stays; the speed steering moves it to the new target.
+    const uint64_t dries = dry_runs_.load(std::memory_order_relaxed);
+    bool resized = false;
+    for (; dry_seen_ < dries; ++dry_seen_) resized |= ahead_.ran_dry(double(latency_ms_), now);
+    resized |= ahead_.calm(now);
+    if (resized) {
+        apply_limits();
+        std::fprintf(stderr, "%s: sound: aiming for %.1f ms queued (%.0f ms more for the dry runs)\n", g_program_name, target_ms_,
+                     ahead_.extra_ms());
     }
     size_t before, dropped;
     {
@@ -280,7 +289,10 @@ void AudioOut::set_paused(bool paused) {
 // stream's lock held, or no stream).
 void AudioOut::set_device_period(double period_ms) {
     device_period_ms_ = period_ms;
-    const AudioLimits limits = audio_limits(double(latency_ms_), period_ms);
+    apply_limits();
+}
+void AudioOut::apply_limits() {
+    const AudioLimits limits = audio_limits(double(latency_ms_) + ahead_.extra_ms(), device_period_ms_);
     target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
     queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
 }
