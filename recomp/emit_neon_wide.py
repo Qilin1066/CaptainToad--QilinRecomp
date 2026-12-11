@@ -160,7 +160,8 @@ class NeonWideOps:
     i_sqshrn2 = i_sqshrn
 
     def i_sqrshrn(self, f, i, ops):
-        return self.narrow(i, ops, "nx::sat<int{dbits}_t>(({a} + (int64_t(1) << ({n} - 1))) >> {n})",
+        # (a + 2^(n-1)) >> n without the add overflowing 64-bit lanes (INT64_MAX must saturate, not wrap)
+        return self.narrow(i, ops, "nx::sat<int{dbits}_t>(({a} >> {n}) + (({a} >> ({n} - 1)) & 1))",
                            src_kind="s", dst_kind="s")
 
     i_sqrshrn2 = i_sqrshrn
@@ -219,7 +220,7 @@ class NeonWideOps:
     i_sqshrun2 = i_sqshrun
 
     def i_sqrshrun(self, f, i, ops):
-        return self.narrow(i, ops, "nx::sat<uint{dbits}_t>(({a} + (int64_t(1) << ({n} - 1))) >> {n})", src_kind="s")
+        return self.narrow(i, ops, "nx::sat<uint{dbits}_t>(({a} >> {n}) + (({a} >> ({n} - 1)) & 1))", src_kind="s")
 
     i_sqrshrun2 = i_sqrshrun
 
@@ -362,8 +363,9 @@ class NeonWideOps:
     def i_abs(self, f, i, ops):
         return self.v_un(i, ops, "a < 0 ? -a : a", signed=True)
 
+    # The architecture's 8-bit estimates (nx/cpu.h), not 1 / x: FRECPS / FRSQRTS steps refine what these return.
     def i_frecpe(self, f, i, ops):
-        return self.fun(i, ops, "1.0f / a")
+        return self.fun(i, ops, "nx::frecpe(a)")
 
     def i_frsqrte(self, f, i, ops):
-        return self.fun(i, ops, "1.0f / std::sqrt(a)")
+        return self.fun(i, ops, "nx::frsqrte(a)")
