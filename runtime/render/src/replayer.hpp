@@ -386,12 +386,14 @@ private:
     bool watch_budget();
     std::string describe_targets() const;
     void trace_event(const char* what, TextureId target);
-    // TOAD_RENDER_DUMP=<id>@<present>,...: the texture's level 0, layer 0 as a PNG in TOAD_RENDER_TRACE_DIR at that
-    // present (debug.cpp).
+    // TOAD_RENDER_DUMP=<id>@<present>[:<level>],...: the texture's level 0, layer 0 as a PNG in TOAD_RENDER_TRACE_DIR
+    // at that present (debug.cpp); with a level, that level's every layer (a cube's six faces, say).
     struct DumpRequest {
         TextureId id;
         uint64_t present;
         uint32_t from = 0, to = UINT32_MAX;  // TOAD_RENDER_DUMP_INPUTS: the draws dumped (all logged)
+        uint32_t level = 0;
+        bool layers = false;  // TOAD_RENDER_DUMP: the level's every layer
     };
     std::vector<DumpRequest> dumps_;
     // TOAD_RENDER_DUMP_INPUTS=<target id or "window">@<present>[/<from>[-<to>]],...: in that present, each draw into
@@ -409,7 +411,8 @@ private:
         qilin::host::Buffer buffer;
     };
     std::vector<PendingDump> pending_dumps_;
-    bool record_dump(TextureId id, const std::string& name);  // the copy recorded (outside a pass)
+    // The copy of one level and layer recorded (outside a pass).
+    bool record_dump(TextureId id, const std::string& name, uint32_t level = 0, uint32_t layer = 0);
     void record_dumps(uint64_t present);  // before the present's frame is submitted
     void write_dumps();                    // after: waits for the GPU
     void log_stats(uint64_t presents);
