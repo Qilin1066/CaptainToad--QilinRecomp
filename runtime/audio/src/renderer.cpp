@@ -110,8 +110,9 @@ int Renderer::rendering_time_limit() const {
 }
 Renderer::Stats Renderer::take_stats() {
     std::lock_guard lk(mutex_);
-    Stats s = stats_;
-    stats_.peak = 0;
+    // Everything since the last take: the pump adds each frame's take to its own totals.
+    const Stats s = stats_;
+    stats_ = {};
     return s;
 }
 
