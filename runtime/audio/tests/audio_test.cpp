@@ -708,6 +708,33 @@ void test_starved() {
     CHECK(f.renderer().take_stats().starved == 0, "end of stream");
 }
 
+// A stream marked block by block (every buffer an end of stream, as the game's streams are) plays without a gap: the
+// next buffer starts in the same frame, the played count starts again at each, and only the last one ends the sound.
+void test_stream_blocks() {
+    Fixture f;
+    auto pcm = constant_pcm(300, {1000});
+    VoiceType v{};
+    CHECK(AcquireVoiceSlot(&f.config, &v, 48000, 1, int(wire::SampleFormat::PcmInt16), 0, nullptr, 0), "voice");
+    SetVoiceDestination(&f.config, &v, &f.final_mix);
+    SetVoiceMixVolume(&v, &f.final_mix, 1.0f, 0, 0);
+    WaveBuffer b1 = wave(pcm.data(), pcm.size() * 2, 300, true), b2 = wave(pcm.data(), pcm.size() * 2, 300, true);
+    AppendWaveBuffer(&v, &b1);
+    AppendWaveBuffer(&v, &b2);
+    SetVoicePlayState(&v, PlayState_Start);
+    f.update();
+    f.frame();  // ramps in; samples 0..239 of the first block
+    f.frame();  // 60 of the first, 180 of the second
+    int low = 32767;
+    for (int k = 0; k < 240; k++) low = std::min(low, int(f.at(k, 0)));
+    CHECK(low == 1000, "no gap between the blocks: lowest %d", low);
+    CHECK(f.renderer().take_stats().starved == 0, "not starved");
+    f.update();
+    CHECK(GetReleasedWaveBuffer(&v) == &b1 && GetVoicePlayedSampleCount(&v) == 180, "first block back, count %lld",
+          static_cast<long long>(GetVoicePlayedSampleCount(&v)));
+    f.frame();  // the last 120 samples, then silence
+    CHECK(f.at(100, 0) == 1000 && f.at(239, 0) == 0, "the last block ends the sound: %d %d", f.at(100, 0), f.at(239, 0));
+}
+
 // TOAD_AUDIO_CAPTURE's writer: the header and the samples, little-endian.
 void test_wav() {
     const std::string path = (std::filesystem::temp_directory_path() / "toad_audio_test.wav").string();
@@ -805,6 +832,7 @@ const Test kTests[] = {
     {"performance", test_performance},
     {"pump", test_pump},
     {"starved", test_starved},
+    {"stream_blocks", test_stream_blocks},
     {"wav", test_wav},
     {"paced_pump", test_paced_pump},
 };

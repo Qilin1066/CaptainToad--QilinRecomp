@@ -15,7 +15,7 @@ coefficients and contexts, aux and circular-sink buffers) are host addresses and
 | `include/nx/audio/pump.h`, `src/pump.cpp` | `FramePump`: renders every started renderer once per frame period (5 ms at 48 kHz), sums the device sinks, hands the PCM to an output callback and reports each frame (for the renderer's SystemEvent). On its own thread (`start()`) or driven by the caller (`tick()`). |
 | `include/nx/audio/wav.h`, `src/wav.cpp` | `WavWriter`: PCM16 WAV, header kept current, for `TOAD_AUDIO_CAPTURE`. |
 | `hle/hle_audio.cpp`, `include/nx/audio/hle.h` | Object library `toad_audio_hle`: the 80 `NX_HLE` registrations (thunks from `nx::CPU` registers to `api`), the renderer and device events made with the guest's own `nn::os::CreateSystemEvent`, and the pump run on a guest thread of ours (`nn::os::CreateThread` on the HLE function `__toad_audio_pump`), which signals each renderer's event with `nn::os::SignalSystemEvent`. |
-| `tests/audio_test.cpp` | `toad_audio_test <name>`: 18 ctest cases, below. |
+| `tests/audio_test.cpp` | `toad_audio_test <name>`: 19 ctest cases, below. |
 
 ## What the game uses
 
@@ -66,7 +66,7 @@ given back in order, end of stream, loops, pause, stop, four slots), `mix_levels
 device volume, sums, clipping, pitch), `submix` (a two-level chain, mix-buffer accounting), `downmix` (5.1 through,
 default and game coefficients, mono), `biquad`, `aux_rings` (send data, return next frame, underrun silence, bounded
 ring, bypass, removal), `circular_sink`, `memory_pools`, `performance`, `pump` (pacing, stopped and closed renderers,
-its thread, manual execution), `starved` (a queue run dry mid-stream is counted, an end of stream is not), `wav` (the capture file's header and samples), `paced_pump` (frames up to the
+its thread, manual execution), `starved` (a queue run dry mid-stream is counted, an end of stream is not), `stream_blocks` (buffers each marked end of stream play on without a gap), `wav` (the capture file's header and samples), `paced_pump` (frames up to the
 guest's time, the wait for the client's update, the host's clock while the guest stands still, the stats).
 
 ## Capture, pacing and the log
