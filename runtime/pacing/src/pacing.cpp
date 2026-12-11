@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <numeric>
+#include <string_view>
 #include <thread>
 
 #if defined(_WIN32)
@@ -324,7 +325,25 @@ void sleep_until_impl(uint64_t deadline, bool precise) {
 
 void sleep_until(uint64_t deadline) { sleep_until_impl(deadline, true); }
 
+namespace {
+// run_vsync's signal, for unpaced presents to give.
+std::atomic<void (*)(void*)> g_vsync_signal{nullptr};
+std::atomic<void*> g_vsync_arg{nullptr};
+}  // namespace
+
+bool unpaced() {
+    static const bool off = [] {
+        const char* v = std::getenv("TOAD_PACING");
+        return v && (std::string_view(v) == "off" || std::string_view(v) == "0");
+    }();
+    return off;
+}
+
 void pace_present() {
+    if (unpaced()) {
+        if (const auto signal = g_vsync_signal.load(std::memory_order_acquire)) signal(g_vsync_arg.load(std::memory_order_relaxed));
+        return;
+    }
     const Inputs in = inputs();
     uint64_t flip = 0;
     {
@@ -339,6 +358,8 @@ void pace_present() {
 }
 
 void run_vsync(void (*signal)(void*), void* arg) {
+    g_vsync_arg.store(arg, std::memory_order_relaxed);
+    g_vsync_signal.store(signal, std::memory_order_release);
     VsyncClock clock;
     clock.start(now_ns(), guest_rate(inputs()));
     for (;;) {

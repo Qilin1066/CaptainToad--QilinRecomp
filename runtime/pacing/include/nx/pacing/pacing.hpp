@@ -211,6 +211,11 @@ void sleep_until(uint64_t deadline);
 // The guest's present: waits until its flip (PresentPacer at guest_rate, when paced_presents). Any thread; the
 // game presents from one.
 void pace_present();
+// TOAD_PACING=off (for measuring: frame times, profiles): nothing waits for the guest's display. A present returns
+// at once and signals the vsync event itself, so a game that waits for each vsync goes on as soon as it presented;
+// the vsync thread keeps its ticks too. The logic still steps once a frame at 60 (the frame grid), so a frame does
+// the same work as a paced one, only sooner.
+bool unpaced();
 // The vsync thread's loop: calls `signal(arg)` at each tick of guest_rate(), following changes of rate; a tick
 // missed while the thread was held up is skipped, not signalled late in a burst. Never returns.
 [[noreturn]] void run_vsync(void (*signal)(void*), void* arg);
