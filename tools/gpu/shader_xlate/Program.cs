@@ -111,9 +111,16 @@ namespace ShaderXlate
                     ShaderProgram program = Translator.CreateContext((ulong)start, gpu, options).Translate();
                     spv = glsl ? Encoding.UTF8.GetBytes(program.Code) : program.BinaryCode;
                     if (!glsl && spv != null && program.Info.Images.Count > 0) spv = AddImageWithoutFormatCapabilities(spv);
+                    // The stages before the rasterizer: depth remap behind a specialization constant (DepthRemap.cs).
+                    bool depthRemap = false;
+                    if (!glsl && spv != null && stage is ShaderStage.Vertex or ShaderStage.TessellationEvaluation or ShaderStage.Geometry)
+                    {
+                        byte[] remapped = DepthRemap.Add(spv);
+                        if (remapped != null) (spv, depthRemap) = (remapped, true);
+                    }
                     r.SpvBytes = spv?.Length ?? 0;
                     r.Status = spv == null ? "no-output" : attempt == 1 ? "ok" : "ok-retry";
-                    if (!glsl && spv != null) r.Record = Pack.Record(program.Info, spv, ctrl, attempt == 2);
+                    if (!glsl && spv != null) r.Record = Pack.Record(program.Info, spv, ctrl, attempt == 2, depthRemap);
                 }
                 catch (Exception e)
                 {

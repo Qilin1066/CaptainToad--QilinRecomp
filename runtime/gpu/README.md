@@ -133,7 +133,10 @@ It follows the translator's Vulkan layout:
 
 What the NVN layer binds:
 
-- **Uniform binding 0 of each stage** is the translator's support buffer, 0x570 bytes.
+- **Set 0, binding 0** is the translator's support buffer, 0x570 bytes. It is one binding, shared by every stage,
+  not one per stage range: a stage's constant banks start at binding `18 * binding_slot(stage) + 1`, so the
+  first binding of every other stage range (18, 36, ...) is never used. Each `UniformBuffer` gives its exact
+  binding.
   - Start from `support_buffer_defaults()`: render scale 1, alpha test off.
   - Write `viewport_inverse` (0x90) and `viewport_size` (0xa0) per draw.
 - **`c[1]`** is `constant_size` bytes at `constant_offset` in the code block.
@@ -152,12 +155,23 @@ variant: a second record under a derived key. No program has needed one yet.
 | Topology | triangles |
 | Alpha test | off |
 | Vertex attribute and render target types | float |
-| Viewport | origin upper left, depth 0..1, no y negate |
+| Viewport | origin upper left, depth 0..1 (see depth mode below), no y negate |
 | Point size | 1 |
 | Texture type for a handle | 2D, normalized coordinates (sampled textures declare their own type) |
 | Image format | RGBA8 when the shader declares none |
 | Texture pool size | 4096 |
 | Draw parameters in a constant buffer | no |
+
+**Depth mode.** NVN's default depth mode is NEAR_IS_MINUS_W (clip z from -w to w), but the SPIR-V is for Vulkan's
+0..w. Where the device has `VK_EXT_depth_clip_control`, set `negativeOneToOne` and nothing else is needed.
+Otherwise, use the specialization constant `kDepthRemapSpecId`:
+
+- Every vertex, tessellation evaluation and geometry program that writes `gl_Position` has it (`kHasDepthRemap` in
+  its flags). It is a boolean and defaults to false.
+- Set it to true in the last stage before the rasterizer only. That stage then ends with `z = (z + w) / 2`, at
+  each return and before each `EmitVertex`, where the translator itself would put it.
+- `tools/gpu/shader_xlate/DepthRemap.cs` adds it to the translated module, so the pack keeps one SPIR-V per
+  program.
 
 The host is answered as a Vulkan 1.2 desktop GPU: geometry shaders, non-uniform indexing, subgroups of 32, no
 float64 and no transform feedback. The one geometry program (`RenderFinFur`, fin fur) needs geometry shaders, which

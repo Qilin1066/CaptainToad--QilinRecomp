@@ -59,7 +59,7 @@ int check_shaders(const fs::path& work) {
     const std::map<std::string, Stage> stages = {{"vertex", Stage::vertex}, {"hull", Stage::tess_control},
                                                  {"domain", Stage::tess_eval}, {"geometry", Stage::geometry},
                                                  {"pixel", Stage::fragment}, {"compute", Stage::compute}};
-    size_t jobs = 0, found = 0, missing = 0, bad = 0, uses = 0, uses_found = 0;
+    size_t jobs = 0, found = 0, missing = 0, bad = 0, uses = 0, uses_found = 0, pre_raster = 0, remap = 0;
     const auto start = std::chrono::steady_clock::now();
     for (const auto& job : read_tsv(work / "jobs" / "jobs.tsv")) {
         if (job.size() < 4) continue;
@@ -88,6 +88,18 @@ int check_shaders(const fs::path& work) {
         found++;
         uses_found += n;
         const ShaderInfo& i = **r;
+        // The stages before the rasterizer carry the depth remap specialization constant (kDepthRemapSpecId).
+        if (i.stage == Stage::vertex || i.stage == Stage::tess_eval || i.stage == Stage::geometry) {
+            pre_raster++;
+            bool decorated = false;
+            for (size_t w = 5; w + 3 < i.spirv.size() && (i.spirv[w] >> 16);) {
+                const uint32_t op = i.spirv[w] & 0xffff, words = i.spirv[w] >> 16;
+                decorated |= op == 71 && words == 4 && i.spirv[w + 2] == 1 && i.spirv[w + 3] == kDepthRemapSpecId;  // SpecId
+                w += words;
+            }
+            if ((i.flags & kHasDepthRemap) && decorated) remap++;
+            else std::fprintf(stderr, "%s: no depth remap\n", key.c_str());
+        }
         const auto want = stages.find(job[1]);
         if (!expected || to_hex(shader_key({code.data(), code_block_size(ctrl.data())})) != key ||
             want == stages.end() || i.stage != want->second || i.spirv.size() < 5 || i.spirv[0] != 0x07230203) {
@@ -96,9 +108,10 @@ int check_shaders(const fs::path& work) {
         }
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    std::printf("shaders: %zu programs (%zu stages), %zu in the pack (%zu stages), %zu not, %zu problems; %.0f ms\n",
-                jobs, uses, found, uses_found, missing, bad, ms);
-    return jobs == 0 || bad ? 1 : 0;
+    std::printf("shaders: %zu programs (%zu stages), %zu in the pack (%zu stages), %zu not, %zu problems; "
+                "depth remap in %zu of %zu pre-rasterization programs; %.0f ms\n",
+                jobs, uses, found, uses_found, missing, bad, remap, pre_raster, ms);
+    return jobs == 0 || bad || remap != pre_raster ? 1 : 0;
 }
 
 // nn::gfx (channel format, type) -> the decoder that applies, if any.
