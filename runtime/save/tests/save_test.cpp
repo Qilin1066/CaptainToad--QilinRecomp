@@ -1,0 +1,405 @@
+// The save import (import.hpp) on made-up emulator folders: each emulator on each system's layout, a moved NAND
+// folder, Ryujinx's save index (and without it), the save file check, the import with its backup, the staged
+// import, and the first start's question. `toad_save_test --local` searches this machine's real emulator folders
+// and prints only where saves are and their files' names.
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "nx/save/import.hpp"
+
+namespace fs = std::filesystem;
+using namespace nx::save;
+
+namespace {
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+        failures++;
+    }
+}
+
+using Bytes = std::vector<uint8_t>;
+
+void put32(Bytes& b, size_t at, uint32_t v) {
+    for (int k = 0; k < 4; k++) b[at + size_t(k)] = uint8_t(v >> (8 * k));
+}
+void put64(Bytes& b, size_t at, uint64_t v) {
+    put32(b, at, uint32_t(v));
+    put32(b, at + 4, uint32_t(v >> 32));
+}
+
+// GameData.bin as the game writes it: CRC-32 of [4, size), version, size, then the data; the file 32 KiB.
+Bytes game_data(uint8_t fill, uint32_t version = 7, uint32_t size = 0x6000) {
+    Bytes b(kMaxSaveSize, 0);
+    for (size_t k = 12; k < size; k++) b[k] = uint8_t(fill + k);
+    put32(b, 4, version);
+    put32(b, 8, size);
+    put32(b, 0, crc32(b.data() + 4, size - 4));
+    return b;
+}
+
+void write(const fs::path& p, const Bytes& b) {
+    fs::create_directories(p.parent_path());
+    std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size()));
+}
+void write_text(const fs::path& p, const std::string& s) {
+    fs::create_directories(p.parent_path());
+    std::ofstream(p, std::ios::binary) << s;
+}
+Bytes read(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(f), {});
+}
+
+// When a file was last written: `minutes` ago.
+void age(const fs::path& p, int minutes) { fs::last_write_time(p, fs::file_time_type::clock::now() - std::chrono::minutes(minutes)); }
+
+// Ryujinx's save index: (program id, save id) for account saves.
+Bytes imkvdb(const std::vector<std::pair<uint64_t, uint64_t>>& saves) {
+    Bytes b(12, 0);
+    std::memcpy(b.data(), "IMKV", 4);
+    put32(b, 8, uint32_t(saves.size()));
+    for (const auto& [program, save] : saves) {
+        Bytes e(12 + 0x40 + 0x40, 0);
+        std::memcpy(e.data(), "IMEN", 4);
+        put32(e, 4, 0x40);
+        put32(e, 8, 0x40);
+        put64(e, 12, program);
+        put64(e, 12 + 8, 0x1122334455667788ull);  // user id
+        put64(e, 12 + 0x10, 0x99AABBCCDDEEFF00ull);
+        e[12 + 0x20] = 1;  // account save
+        put64(e, 12 + 0x40, save);
+        b.insert(b.end(), e.begin(), e.end());
+    }
+    return b;
+}
+
+const char* const kUser = "8C1866163EE467269A9EBC747A23C5E0";
+const char* const kOther = "0100152000022000";
+
+fs::path yuzu_save(const fs::path& nand, const std::string& title = "01009BF0072D4000") {
+    return nand / "user" / "save" / "0000000000000000" / kUser / title;
+}
+
+bool has(const std::vector<Found>& found, const std::string& emulator, const fs::path& folder) {
+    for (const Found& f : found)
+        if (f.emulator == emulator && f.folder == folder.lexically_normal()) return true;
+    return false;
+}
+
+void test_check() {
+    check(crc32("123456789", 9) == 0xCBF43926u, "crc32: the check value");
+    const fs::path dir = fs::temp_directory_path() / ("toad_save_check_" + std::to_string(std::random_device{}()));
+    write(dir / "good.bin", game_data(1));
+    check(valid_save_file(dir / "good.bin"), "check: a good save");
+    Bytes bad = game_data(1);
+    bad[100] ^= 0x40;
+    write(dir / "bad.bin", bad);
+    check(!valid_save_file(dir / "bad.bin"), "check: a changed byte");
+    Bytes long_size = game_data(1);
+    put32(long_size, 8, 0x9000);
+    write(dir / "long.bin", long_size);
+    check(!valid_save_file(dir / "long.bin"), "check: size beyond the file");
+    write(dir / "short.bin", Bytes(8, 0));
+    check(!valid_save_file(dir / "short.bin"), "check: shorter than the header");
+    check(!valid_save_file(dir / "none.bin"), "check: no file");
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+void test_windows(const fs::path& root) {
+    Environment env;
+    env.system = Environment::System::windows;
+    env.appdata = root / "AppData" / "Roaming";
+    env.home = root / "User";
+    const fs::path& a = env.appdata;
+
+    const fs::path citron = yuzu_save(a / "citron" / "nand");
+    write(citron / kSaveFile, game_data(1));
+    age(citron / kSaveFile, 10);
+    write(yuzu_save(a / "citron" / "nand", kOther) / kSaveFile, game_data(9));  // another game's
+    const fs::path eden = yuzu_save(a / "eden" / "nand", "01009bf0072d4000");    // lower case
+    write(eden / kSaveFile, game_data(2));
+    age(eden / kSaveFile, 5);
+    fs::create_directories(yuzu_save(a / "suyu" / "nand"));                     // the folder, no save in it
+    // Sudachi's NAND moved elsewhere (qt-config.ini), and Yuzu's configured to where it is anyway.
+    const fs::path moved = root / "Games" / "sudachi-nand";
+    write_text(a / "sudachi" / "config" / "qt-config.ini",
+               "[Data%20Storage]\r\nnand_directory\\default=false\r\nnand_directory=" +
+                   std::string(reinterpret_cast<const char*>(moved.generic_u8string().c_str())) + "\r\n");
+    const fs::path sudachi = yuzu_save(moved);
+    write(sudachi / kSaveFile, game_data(3));
+    age(sudachi / kSaveFile, 20);
+    const fs::path yuzu = yuzu_save(a / "yuzu" / "nand");
+    write(yuzu / kSaveFile, game_data(4));
+    age(yuzu / kSaveFile, 30);
+    write_text(a / "yuzu" / "config" / "qt-config.ini",
+               "nand_directory=\"" + std::string(reinterpret_cast<const char*>((a / "yuzu" / "nand").generic_u8string().c_str())) + "\"\n");
+
+    // Ryujinx: its index names save 0xa as this game's, 0xb as another's (with a GameData.bin of its own).
+    const fs::path ryu = a / "Ryujinx";
+    write(ryu / "bis" / "system" / "save" / "8000000000000000" / "0" / "imkvdb.arc",
+          imkvdb({{0x0100152000022000ull, 0xb}, {kTitleId, 0xa}}));
+    const fs::path ryu_ours = ryu / "bis" / "user" / "save" / "000000000000000a" / "0";
+    write(ryu_ours / kSaveFile, game_data(5));
+    age(ryu_ours / kSaveFile, 1);
+    write(ryu / "bis" / "user" / "save" / "000000000000000b" / "0" / kSaveFile, game_data(6));
+    // Ryubing: no index; one valid save (found, not confirmed), one damaged (left out), one in the working slot.
+    const fs::path ryb = a / "Ryubing" / "bis" / "user" / "save";
+    write(ryb / "0000000000000001" / "0" / kSaveFile, game_data(7));
+    Bytes damaged = game_data(8);
+    damaged[50] ^= 1;
+    write(ryb / "0000000000000002" / "0" / kSaveFile, damaged);
+    write(ryb / "0000000000000003" / "1" / kSaveFile, game_data(9));
+
+    const std::vector<Found> found = find_emulator_saves(env);
+    check(found.size() == 7, "windows: seven saves found (" + std::to_string(found.size()) + ")");
+    check(has(found, "Citron", citron), "windows: Citron");
+    check(has(found, "Eden", eden), "windows: Eden, title folder in lower case");
+    check(has(found, "Sudachi", sudachi), "windows: Sudachi's moved NAND");
+    check(has(found, "Yuzu", yuzu), "windows: Yuzu once, though its config names the default NAND");
+    check(has(found, "Ryujinx", ryu_ours), "windows: Ryujinx by its index");
+    check(!has(found, "Ryujinx", ryu / "bis" / "user" / "save" / "000000000000000b" / "0"), "windows: not Ryujinx's other game");
+    check(has(found, "Ryubing", ryb / "0000000000000001" / "0"), "windows: Ryubing without an index");
+    check(has(found, "Ryubing", ryb / "0000000000000003" / "1"), "windows: Ryubing's working slot");
+    check(!has(found, "Ryubing", ryb / "0000000000000002" / "0"), "windows: a damaged save without an index is left out");
+    if (found.size() == 7) {
+        // Confirmed ones first, newest first; then the unconfirmed.
+        check(found[0].emulator == "Ryujinx" && found[1].emulator == "Eden" && found[2].emulator == "Citron" &&
+                  found[3].emulator == "Sudachi" && found[4].emulator == "Yuzu",
+              "windows: order, newest first");
+        check(!found[5].title_known && !found[6].title_known, "windows: unconfirmed last");
+        check(found[2].valid && found[2].size == kMaxSaveSize && found[2].user == kUser, "windows: Citron's details");
+        check(found[2].label().starts_with("Citron, user 8C18...C5E0, "), "windows: label: " + found[2].label());
+        check(found[0].label().starts_with("Ryujinx, save a, "), "windows: Ryujinx label: " + found[0].label());
+        check(found[5].label().ends_with("(not confirmed to be this game's)"), "windows: unconfirmed label");
+    }
+}
+
+void test_linux(const fs::path& root) {
+    Environment env;
+    env.system = Environment::System::linux_like;
+    env.home = root / "home";
+    env.xdg_data = env.home / ".local" / "share";
+    env.xdg_config = env.home / ".config";
+    const fs::path citron = yuzu_save(env.xdg_data / "citron" / "nand");
+    write(citron / kSaveFile, game_data(1));
+    const fs::path flatpak = yuzu_save(env.home / ".var" / "app" / "org.yuzu_emu.yuzu" / "data" / "yuzu" / "nand");
+    write(flatpak / kSaveFile, game_data(2));
+    const fs::path ryu = env.xdg_config / "Ryujinx";
+    write(ryu / "bis" / "system" / "save" / "8000000000000000" / "0" / "imkvdb.arc", imkvdb({{kTitleId, 0x12}}));
+    write(ryu / "bis" / "user" / "save" / "0000000000000012" / "0" / kSaveFile, game_data(3));
+    const fs::path ryb = env.home / ".var" / "app" / "io.github.ryubing.Ryujinx" / "config" / "Ryujinx";
+    write(ryb / "bis" / "system" / "save" / "8000000000000000" / "0" / "imkvdb.arc", imkvdb({{kTitleId, 0x3}}));
+    write(ryb / "bis" / "user" / "save" / "0000000000000003" / "0" / kSaveFile, game_data(4));
+    // Windows' folders mean nothing here.
+    write(yuzu_save(root / "AppData" / "eden" / "nand") / kSaveFile, game_data(5));
+
+    const std::vector<Found> found = find_emulator_saves(env);
+    check(found.size() == 4, "linux: four saves (" + std::to_string(found.size()) + ")");
+    check(has(found, "Citron", citron), "linux: Citron in XDG data");
+    check(has(found, "Yuzu", flatpak), "linux: Yuzu's flatpak");
+    check(has(found, "Ryujinx", ryu / "bis" / "user" / "save" / "0000000000000012" / "0"), "linux: Ryujinx in XDG config");
+    check(has(found, "Ryubing", ryb / "bis" / "user" / "save" / "0000000000000003" / "0"), "linux: Ryubing's flatpak");
+}
+
+void test_macos(const fs::path& root) {
+    Environment env;
+    env.system = Environment::System::macos;
+    env.home = root / "Users" / "player";
+    const fs::path support = env.home / "Library" / "Application Support";
+    const fs::path eden = yuzu_save(support / "eden" / "nand");
+    write(eden / kSaveFile, game_data(1));
+    const fs::path ryu = support / "Ryujinx";
+    write(ryu / "bis" / "system" / "save" / "8000000000000000" / "0" / "imkvdb.arc", imkvdb({{kTitleId, 0xFF}}));
+    write(ryu / "bis" / "user" / "save" / "00000000000000ff" / "0" / kSaveFile, game_data(2));
+    // An index that is not one: the save is still found, by its file, unconfirmed.
+    write(support / "Ryubing" / "bis" / "system" / "save" / "8000000000000000" / "0" / "imkvdb.arc", Bytes(40, 0xEE));
+    write(support / "Ryubing" / "bis" / "user" / "save" / "0000000000000004" / "0" / kSaveFile, game_data(3));
+
+    const std::vector<Found> found = find_emulator_saves(env);
+    check(found.size() == 3, "macos: three saves (" + std::to_string(found.size()) + ")");
+    check(has(found, "Eden", eden), "macos: Eden in Application Support");
+    check(has(found, "Ryujinx", ryu / "bis" / "user" / "save" / "00000000000000ff" / "0"), "macos: Ryujinx");
+    check(found.size() == 3 && !found[2].title_known && found[2].emulator == "Ryubing", "macos: Ryubing with a broken index");
+    check(find_emulator_saves(Environment{}).empty(), "no folders: nothing");
+}
+
+Found one_save(const fs::path& root, const std::string& name, uint8_t fill) {
+    Found f;
+    f.emulator = name;
+    f.user = kUser;
+    f.folder = root / name;
+    write(f.folder / kSaveFile, game_data(fill));
+    write_text(f.folder / "sub" / "extra.txt", "extra");
+    return f;
+}
+
+void test_import(const fs::path& root) {
+    const fs::path data = root / "data";
+    const Found a = one_save(root, "Citron", 1), b = one_save(root, "Eden", 2);
+    check(!has_save(data), "import: none yet");
+    Result r = import_save(a, data);
+    check(r.ok && r.backup.empty(), "import: into an empty data folder: " + r.message);
+    check(read(save_folder(data) / kSaveFile) == game_data(1), "import: the file");
+    check(fs::exists(save_folder(data) / "sub" / "extra.txt"), "import: the folders under it");
+    check(has_save(data), "import: has_save");
+    check(fs::exists(a.folder / kSaveFile), "import: the emulator's save stays");
+
+    r = import_save(b, data);
+    check(r.ok && !r.backup.empty(), "import: over a save: " + r.message);
+    check(read(save_folder(data) / kSaveFile) == game_data(2), "import: the new file");
+    check(read(r.backup / kSaveFile) == game_data(1), "import: the backup holds the one before");
+    const Result again = import_save(a, data);
+    check(again.ok && again.backup != r.backup && fs::exists(r.backup), "import: a second backup beside the first");
+
+    Found missing = a;
+    missing.folder = root / "nothing";
+    r = import_save(missing, data);
+    check(!r.ok && read(save_folder(data) / kSaveFile) == game_data(1), "import: from a folder without a save changes nothing");
+    check(!fs::exists(data / "save.incoming"), "import: nothing left half done");
+
+    // An empty save folder (the game made it, wrote nothing): no backup.
+    const fs::path data2 = root / "data2";
+    fs::create_directories(save_folder(data2));
+    r = import_save(a, data2);
+    check(r.ok && r.backup.empty(), "import: over an empty save folder, no backup");
+
+    // The menu stages; the next start puts it in place.
+    r = stage_import(b, data);
+    check(r.ok && import_staged(data), "stage: kept for the next start: " + r.message);
+    check(read(save_folder(data) / kSaveFile) == game_data(1), "stage: the running game's save untouched");
+    int asked = 0;
+    const Chooser never = [&](const std::vector<Found>&) -> std::optional<size_t> {
+        asked++;
+        return std::nullopt;
+    };
+    r = at_startup(data, Environment{}, never);
+    check(r.ok && !r.backup.empty() && read(save_folder(data) / kSaveFile) == game_data(2), "stage: put in place at start");
+    check(!import_staged(data) && asked == 0, "stage: done once, nothing asked");
+    stage_import(a, data);
+    cancel_staged(data);
+    check(!import_staged(data), "stage: cancelled");
+}
+
+void set_env(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+void test_first_start(const fs::path& root) {
+    Environment env;
+    env.system = Environment::System::windows;
+    env.appdata = root / "Roaming";
+    const fs::path citron = yuzu_save(env.appdata / "citron" / "nand");
+    write(citron / kSaveFile, game_data(3));
+    // Only an unconfirmed Ryubing save beside it: not offered at the first start.
+    write(env.appdata / "Ryubing" / "bis" / "user" / "save" / "0000000000000001" / "0" / kSaveFile, game_data(4));
+
+    std::vector<std::string> seen;
+    int asked = 0;
+    const auto chooser = [&](std::optional<size_t> answer) {
+        return Chooser([&, answer](const std::vector<Found>& found) {
+            asked++;
+            seen.clear();
+            for (const Found& f : found) seen.push_back(f.emulator);
+            return answer;
+        });
+    };
+    set_env("TOAD_IMPORT_SAVE", nullptr);
+
+    const fs::path yes = root / "yes";
+    Result r = at_startup(yes, env, chooser(0));
+    check(asked == 1 && seen == std::vector<std::string>{"Citron"}, "first start: asked, the confirmed save only");
+    check(r.ok && has_save(yes) && read(save_folder(yes) / kSaveFile) == game_data(3), "first start: brought in");
+    check(fs::exists(yes / "save-import.txt"), "first start: recorded");
+    at_startup(yes, env, chooser(0));
+    check(asked == 1, "first start: not asked again");
+
+    const fs::path no = root / "no";
+    r = at_startup(no, env, chooser(std::nullopt));
+    check(asked == 2 && r.ok && !has_save(no) && fs::exists(no / "save-import.txt"), "first start: declined, recorded");
+    at_startup(no, env, chooser(0));
+    check(asked == 2 && !has_save(no), "first start: declined once is enough");
+
+    const fs::path played = root / "played";
+    write(save_folder(played) / kSaveFile, game_data(9));
+    at_startup(played, env, chooser(0));
+    check(asked == 2 && read(save_folder(played) / kSaveFile) == game_data(9), "first start: a save there already, not asked");
+
+    const fs::path nothing = root / "nothing";
+    at_startup(nothing, Environment{}, chooser(0));
+    check(asked == 2 && !fs::exists(nothing / "save-import.txt"), "first start: nothing found, not asked, asked later");
+
+    const fs::path off = root / "off";
+    set_env("TOAD_IMPORT_SAVE", "0");
+    at_startup(off, env, chooser(0));
+    check(asked == 2 && !has_save(off), "first start: TOAD_IMPORT_SAVE=0 skips it");
+
+    const std::vector<Found> found = find_emulator_saves(env);
+    set_env("TOAD_IMPORT_SAVE", "yes");
+    check(choose_from_environment(found) == size_t(0), "environment: yes");
+    set_env("TOAD_IMPORT_SAVE", "2");
+    check(choose_from_environment(found) == size_t(1), "environment: the second");
+    set_env("TOAD_IMPORT_SAVE", "3");
+    check(!choose_from_environment(found), "environment: beyond the list");
+    set_env("TOAD_IMPORT_SAVE", "x");
+    check(!choose_from_environment(found), "environment: not a number");
+    set_env("TOAD_IMPORT_SAVE", "1");
+    const fs::path by_env = root / "by-env";
+    r = at_startup(by_env, env, choose_from_environment);
+    check(r.ok && has_save(by_env), "environment: at the first start");
+    set_env("TOAD_IMPORT_SAVE", nullptr);
+}
+
+// This machine's emulators: where saves are, their files' names; nothing read out of them.
+int local() {
+    const Environment env = Environment::current();
+    const std::vector<Found> found = find_emulator_saves(env);
+    std::printf("%zu Captain Toad save(s) found in this machine's emulator folders\n", found.size());
+    for (const Found& f : found) {
+        std::printf("  %s: %s\n", f.emulator.c_str(), reinterpret_cast<const char*>(f.folder.u8string().c_str()));
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(f.folder, ec))
+            std::printf("    %s\n", reinterpret_cast<const char*>(e.path().filename().u8string().c_str()));
+    }
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--local") == 0) return local();
+    std::error_code ec;
+    const fs::path root = fs::temp_directory_path() / ("toad_save_test_" + std::to_string(std::random_device{}()));
+    fs::remove_all(root, ec);
+    test_check();
+    test_windows(root / "windows");
+    test_linux(root / "linux");
+    test_macos(root / "macos");
+    test_import(root / "import");
+    test_first_start(root / "first");
+    fs::remove_all(root, ec);
+    if (failures) {
+        std::fprintf(stderr, "%d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("toad_save_test: ok\n");
+    return 0;
+}
