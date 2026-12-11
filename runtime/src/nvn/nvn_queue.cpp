@@ -30,6 +30,7 @@ struct CommandBuffer : Object {
     uint64_t command_size = 0, control_size = 0;
     uint64_t command_base = 0, control_base = 0;  // usage before this recording
     uint64_t command_memory = 0;                  // GPU address of the memory added last
+    render::SetStencilValues stencil;             // SetStencilRef / ValueMask / Mask, both faces
 };
 
 constexpr uint64_t kCommandBytes = 16, kControlBytes = 4;  // per recorded command
@@ -132,12 +133,7 @@ void memory_query(CPU& c) {
     c.x[0] = What == 0 ? u : What == 1 ? size : size - u;
 }
 
-void record(CPU& c, render::Command command) {
-    if (auto* cb = get<CommandBuffer>(c.x[0])) {
-        std::lock_guard lk(cb->lock);
-        cb->recording->commands.push_back(std::move(command));
-    }
-}
+void record(CPU& c, render::Command command) { nvn::record(c.x[0], std::move(command)); }
 
 // (cmd, int count, const NVNtexture* const* colors, const NVNtextureView* const* views, const NVNtexture* depth,
 // const NVNtextureView* depthView)
@@ -339,6 +335,22 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
 }
 
 }  // namespace
+
+void record(uint64_t command_buffer, render::Command command) {
+    if (auto* cb = get<CommandBuffer>(command_buffer)) {
+        std::lock_guard lk(cb->lock);
+        cb->recording->commands.push_back(std::move(command));
+    }
+}
+
+void record_stencil(uint64_t command_buffer, uint32_t faces, uint32_t render::StencilValues::* field, uint32_t value) {
+    if (auto* cb = get<CommandBuffer>(command_buffer)) {
+        std::lock_guard lk(cb->lock);
+        if (faces & 1) cb->stencil.front.*field = value;
+        if (faces & 2) cb->stencil.back.*field = value;
+        cb->recording->commands.push_back(cb->stencil);
+    }
+}
 
 NX_HLE("nvnCommandBufferInitialize", CommandBufferInitialize);
 NX_HLE("nvnCommandBufferFinalize", CommandBufferFinalize);

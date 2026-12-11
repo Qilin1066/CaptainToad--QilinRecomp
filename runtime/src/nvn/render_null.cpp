@@ -1,4 +1,5 @@
-// The renderer when the build has none (no host layer): textures and command lists are dropped, presents counted.
+// The renderer when the build has none (no host layer): textures, programs, pool entries and command lists are
+// dropped, presents counted.
 #include <atomic>
 
 #include <nx/render/render.hpp>
@@ -12,6 +13,13 @@ std::atomic<uint64_t> g_presented{0};
 void create_texture(TextureId, const TextureDesc&) {}
 void destroy_texture(TextureId) {}
 void texture_written(TextureId) {}
+void create_program(ProgramId, std::span<const ShaderStage>) {}
+void destroy_program(ProgramId) {}
+void register_texture(uint64_t, uint32_t, TextureId, const TextureView&) {}
+void register_sampler(uint64_t, uint32_t, const SamplerDesc&) {}
+void set_address_resolver(const uint8_t* (*)(uint64_t)) {}
+void set_window_origin(uint32_t) {}
+void set_depth_mode(uint32_t) {}
 void submit(std::span<const std::shared_ptr<const CommandList>>) {}
 void present(TextureId) { ++g_presented; }
 void finish() {}

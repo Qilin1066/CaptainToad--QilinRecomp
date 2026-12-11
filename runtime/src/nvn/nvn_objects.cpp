@@ -1,8 +1,9 @@
-// NVN objects, CPU side: memory pools and their GPU addresses, buffers, textures, texture and sampler pools. Builder
-// fields are read back through the SDK driver's getters. Textures are announced to the renderer (nx::render), which
-// keeps their GPU copies.
+// NVN objects, CPU side: memory pools and their GPU addresses, buffers, textures, samplers, texture and sampler
+// pools. Builder fields are read back through the SDK driver's getters. Textures, pool entries and samplers are
+// announced to the renderer (nx::render), which keeps their GPU copies.
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <span>
 
 #include <nx/render/render.hpp>
@@ -57,28 +58,64 @@ MemoryPool* pool_at_gpu(uint64_t gpu, uint64_t* offset) {
     return p;
 }
 
+namespace {
+
+const MemoryPool* find_pool(uint64_t guest) {  // objects_lock held
+    const auto it = objects().find(guest);
+    return it == objects().end() ? nullptr : dynamic_cast<const MemoryPool*>(it->second.get());
+}
+
+// objects_lock held. `available`: the bytes from there to the end of the pool or mapping.
+uint64_t host_of(const MemoryPool& p, uint64_t offset, uint64_t* available) {
+    if (available) *available = 0;
+    if (p.memory) {
+        if (offset >= p.size) return 0;
+        if (available) *available = p.size - offset;
+        return p.memory + offset;
+    }
+    auto it = p.mappings.upper_bound(offset);
+    if (it == p.mappings.begin()) return 0;
+    --it;
+    const uint64_t in = offset - it->first;
+    if (in >= it->second.size) return 0;
+    const MemoryPool* physical = find_pool(it->second.physical);
+    if (!physical || !physical->memory) return 0;
+    const uint64_t at = it->second.physical_offset + in;
+    if (available) *available = std::min(it->second.size - in, at < physical->size ? physical->size - at : 0);
+    return physical->memory + at;
+}
+
+}  // namespace
+
 uint64_t pool_host(uint64_t pool, uint64_t offset) {
     std::shared_lock lk(objects_lock());
-    const auto find = [](uint64_t guest) -> MemoryPool* {
-        const auto it = objects().find(guest);
-        return it == objects().end() ? nullptr : dynamic_cast<MemoryPool*>(it->second.get());
-    };
-    const MemoryPool* p = find(pool);
+    const MemoryPool* p = find_pool(pool);
     if (!p) return 0;
     if (p->memory) return p->memory + offset;
-    auto it = p->mappings.upper_bound(offset);
-    if (it == p->mappings.begin()) return 0;
-    --it;
-    if (offset - it->first >= it->second.size) return 0;
-    const MemoryPool* physical = find(it->second.physical);
-    return physical && physical->memory ? physical->memory + it->second.physical_offset + (offset - it->first) : 0;
+    return host_of(*p, offset, nullptr);
+}
+
+// g_gpu_lock, then objects_lock: a pool leaves g_pools_by_gpu before it is destroyed.
+uint64_t gpu_host(uint64_t gpu, uint64_t* available) {
+    if (available) *available = 0;
+    std::lock_guard glk(g_gpu_lock);
+    auto it = g_pools_by_gpu.upper_bound(gpu);
+    if (it == g_pools_by_gpu.begin()) return 0;
+    const MemoryPool* p = (--it)->second;
+    if (gpu - p->gpu >= p->size) return 0;
+    std::shared_lock lk(objects_lock());
+    return host_of(*p, gpu - p->gpu, available);
 }
 
 namespace {
 
 // ---- memory pools -----------------------------------------------------------------------------------------------
 
+const uint8_t* resolve_gpu(uint64_t gpu) { return reinterpret_cast<const uint8_t*>(gpu_host(gpu)); }
+
 void MemoryPoolInitialize(CPU& c) {  // NVNboolean (NVNmemoryPool*, const NVNmemoryPoolBuilder*)
+    static std::once_flag resolver;
+    std::call_once(resolver, [] { render::set_address_resolver(resolve_gpu); });
     const uint64_t guest = c.x[0], builder = c.x[1];
     auto& p = make<MemoryPool>(guest);
     p.memory = driver(c, "nvnMemoryPoolBuilderGetMemory", {builder});
@@ -291,13 +328,15 @@ void DescriptorPoolFinalize(CPU& c) { destroy(c.x[0]); }
 
 // nvnTexturePoolRegisterTexture / RegisterImage(pool, int id, const NVNtexture*, const NVNtextureView*)
 void TexturePoolRegister(CPU& c) {
-    if (auto* d = get<DescriptorPool>(c.x[0])) {
+    const uint64_t pool = c.x[0], texture = c.x[2];
+    const uint32_t id = uint32_t(c.x[1]);
+    const render::TextureView view = read_view(c, c.x[3]);
+    if (auto* d = get<DescriptorPool>(pool)) {
         std::unique_lock lk(objects_lock());
-        d->textures[uint32_t(c.x[1])] = c.x[2];
+        d->textures[id] = texture;
     }
+    render::register_texture(pool, id, texture, view);
 }
-
-void SamplerPoolRegister(CPU&) {}  // samplers come with draws
 
 void DescriptorPoolGetMemoryPool(CPU& c) {
     const auto* d = get<DescriptorPool>(c.x[0]);
@@ -317,10 +356,125 @@ void DescriptorPoolGetSize(CPU& c) {
 void DeviceGetTextureHandle(CPU& c) { c.x[0] = (c.x[1] & 0xFFFFF) | ((c.x[2] & 0xFFF) << 20); }
 void DeviceGetTexelFetchHandle(CPU& c) { c.x[0] = c.x[1] & 0xFFFFF; }
 
-void SamplerInitialize(CPU& c) { c.x[0] = 1; }  // NVNboolean (NVNsampler*, const NVNsamplerBuilder*)
-void SamplerFinalize(CPU&) {}
+// ---- samplers ---------------------------------------------------------------------------------------------------
+
+float float_result(CPU& c, const char* name, uint64_t arg, float fallback) {
+    const uint64_t fn = real_proc(c, name);
+    if (!fn) return fallback;
+    guest_call(c, fn, {arg});
+    return c.v[0].f32[0];
+}
+
+render::SamplerDesc read_sampler_builder(CPU& c, uint64_t builder) {
+    render::SamplerDesc s;
+    const uint64_t tmp = scratch(16);
+    driver(c, "nvnSamplerBuilderGetMinMagFilter", {builder, tmp, tmp + 4});
+    s.min_filter = ld<uint32_t>(tmp), s.mag_filter = ld<uint32_t>(tmp + 4);
+    driver(c, "nvnSamplerBuilderGetWrapMode", {builder, tmp, tmp + 4, tmp + 8});
+    s.wrap_s = ld<uint32_t>(tmp), s.wrap_t = ld<uint32_t>(tmp + 4), s.wrap_r = ld<uint32_t>(tmp + 8);
+    driver(c, "nvnSamplerBuilderGetLodClamp", {builder, tmp, tmp + 4});
+    s.min_lod = ld<float>(tmp), s.max_lod = ld<float>(tmp + 4);
+    driver(c, "nvnSamplerBuilderGetCompare", {builder, tmp, tmp + 4});
+    s.compare_mode = ld<uint32_t>(tmp), s.compare_func = ld<uint32_t>(tmp + 4);
+    driver(c, "nvnSamplerBuilderGetBorderColor", {builder, tmp});
+    for (int k = 0; k < 4; k++) s.border[k] = ld<float>(tmp + 4 * k);
+    s.reduction = uint32_t(driver(c, "nvnSamplerBuilderGetReductionFilter", {builder}));
+    s.lod_bias = float_result(c, "nvnSamplerBuilderGetLodBias", builder, 0);
+    s.max_anisotropy = float_result(c, "nvnSamplerBuilderGetMaxAnisotropy", builder, 1);
+    return s;
+}
+
+struct Sampler : Object {
+    render::SamplerDesc desc;
+};
+
+void SamplerInitialize(CPU& c) {  // NVNboolean (NVNsampler*, const NVNsamplerBuilder*)
+    const uint64_t guest = c.x[0];
+    const render::SamplerDesc desc = read_sampler_builder(c, c.x[1]);
+    make<Sampler>(guest).desc = desc;
+    c.x[0] = 1;
+}
+
+void SamplerFinalize(CPU& c) { destroy(c.x[0]); }
+
+render::SamplerDesc sampler_desc(uint64_t guest) {
+    const auto* s = get<Sampler>(guest);
+    return s ? s->desc : render::SamplerDesc{};
+}
+
+bool same(const render::SamplerDesc& a, const render::SamplerDesc& b) {
+    return a.min_filter == b.min_filter && a.mag_filter == b.mag_filter && a.wrap_s == b.wrap_s &&
+           a.wrap_t == b.wrap_t && a.wrap_r == b.wrap_r && a.compare_mode == b.compare_mode &&
+           a.compare_func == b.compare_func && a.reduction == b.reduction && a.min_lod == b.min_lod &&
+           a.max_lod == b.max_lod && a.lod_bias == b.lod_bias && a.max_anisotropy == b.max_anisotropy &&
+           std::equal(a.border, a.border + 4, b.border);
+}
+
+void SamplerCompare(CPU& c) {  // NVNboolean (const NVNsampler*, const NVNsampler*)
+    const auto* a = get<Sampler>(c.x[0]);
+    const auto* b = get<Sampler>(c.x[1]);
+    c.x[0] = a && b ? same(a->desc, b->desc) : a == b;
+}
+
+// The sampler's own getters, from what it was made with.
+void SamplerGetMinMagFilter(CPU& c) {  // (const NVNsampler*, NVNminFilter*, NVNmagFilter*)
+    const auto s = sampler_desc(c.x[0]);
+    if (c.x[1]) st<uint32_t>(c.x[1], s.min_filter);
+    if (c.x[2]) st<uint32_t>(c.x[2], s.mag_filter);
+}
+void SamplerGetWrapMode(CPU& c) {  // (const NVNsampler*, NVNwrapMode* s, t, r)
+    const auto s = sampler_desc(c.x[0]);
+    const uint32_t wrap[3]{s.wrap_s, s.wrap_t, s.wrap_r};
+    for (int k = 0; k < 3; k++)
+        if (c.x[1 + k]) st<uint32_t>(c.x[1 + k], wrap[k]);
+}
+void SamplerGetLodClamp(CPU& c) {  // (const NVNsampler*, float* min, float* max)
+    const auto s = sampler_desc(c.x[0]);
+    if (c.x[1]) st<float>(c.x[1], s.min_lod);
+    if (c.x[2]) st<float>(c.x[2], s.max_lod);
+}
+void SamplerGetLodBias(CPU& c) { c.v[0].f32[0] = sampler_desc(c.x[0]).lod_bias; }
+void SamplerGetMaxAnisotropy(CPU& c) { c.v[0].f32[0] = sampler_desc(c.x[0]).max_anisotropy; }
+void SamplerGetReductionFilter(CPU& c) { c.x[0] = sampler_desc(c.x[0]).reduction; }
+void SamplerGetCompare(CPU& c) {  // (const NVNsampler*, NVNcompareMode*, NVNcompareFunc*)
+    const auto s = sampler_desc(c.x[0]);
+    if (c.x[1]) st<uint32_t>(c.x[1], s.compare_mode);
+    if (c.x[2]) st<uint32_t>(c.x[2], s.compare_func);
+}
+void SamplerGetBorderColor(CPU& c) {  // (const NVNsampler*, float* rgba)
+    const auto s = sampler_desc(c.x[0]);
+    if (c.x[1])
+        for (int k = 0; k < 4; k++) st<float>(c.x[1] + 4 * k, s.border[k]);
+}
+
+void SamplerPoolRegisterSampler(CPU& c) {  // (NVNsamplerPool*, int id, const NVNsampler*)
+    render::register_sampler(c.x[0], uint32_t(c.x[1]), sampler_desc(c.x[2]));
+}
+
+void SamplerPoolRegisterSamplerBuilder(CPU& c) {  // (NVNsamplerPool*, int id, const NVNsamplerBuilder*)
+    const uint64_t pool = c.x[0];
+    const uint32_t id = uint32_t(c.x[1]);
+    render::register_sampler(pool, id, read_sampler_builder(c, c.x[2]));
+}
+
+void SetDebugLabel(CPU&) {}
 
 }  // namespace
+
+render::TextureView read_view(CPU& c, uint64_t view) {
+    render::TextureView v;
+    if (!view) return v;
+    const uint64_t tmp = scratch(16);
+    // Each getter returns whether the view sets that property.
+    if (driver(c, "nvnTextureViewGetLevels", {view, tmp, tmp + 4}) & 1)
+        v.base_level = ld<uint32_t>(tmp), v.levels = ld<uint32_t>(tmp + 4);
+    if (driver(c, "nvnTextureViewGetLayers", {view, tmp, tmp + 4}) & 1)
+        v.base_layer = ld<uint32_t>(tmp), v.layers = ld<uint32_t>(tmp + 4);
+    if (driver(c, "nvnTextureViewGetSwizzle", {view, tmp, tmp + 4, tmp + 8, tmp + 12}) & 1)
+        for (int k = 0; k < 4; k++) v.swizzle[k] = uint8_t(std::min<uint32_t>(ld<uint32_t>(tmp + 4 * k), 5));
+    if (driver(c, "nvnTextureViewGetFormat", {view, tmp}) & 1) v.nvn_format = ld<uint32_t>(tmp);
+    return v;
+}
 
 void window_textures(std::span<const uint64_t> textures) {
     for (uint64_t guest : textures)
@@ -370,8 +524,8 @@ NX_HLE("nvnSamplerPoolFinalize", DescriptorPoolFinalize);
 NX_HLE("nvnTexturePoolFinalize", DescriptorPoolFinalize);
 NX_HLE("nvnTexturePoolRegisterTexture", TexturePoolRegister);
 NX_HLE("nvnTexturePoolRegisterImage", TexturePoolRegister);
-NX_HLE("nvnSamplerPoolRegisterSampler", SamplerPoolRegister);
-NX_HLE("nvnSamplerPoolRegisterSamplerBuilder", SamplerPoolRegister);
+NX_HLE("nvnSamplerPoolRegisterSampler", SamplerPoolRegisterSampler);
+NX_HLE("nvnSamplerPoolRegisterSamplerBuilder", SamplerPoolRegisterSamplerBuilder);
 NX_HLE("nvnSamplerPoolGetMemoryPool", DescriptorPoolGetMemoryPool);
 NX_HLE("nvnTexturePoolGetMemoryPool", DescriptorPoolGetMemoryPool);
 NX_HLE("nvnSamplerPoolGetMemoryOffset", DescriptorPoolGetMemoryOffset);
@@ -380,6 +534,18 @@ NX_HLE("nvnSamplerPoolGetSize", DescriptorPoolGetSize);
 NX_HLE("nvnTexturePoolGetSize", DescriptorPoolGetSize);
 NX_HLE("nvnSamplerInitialize", SamplerInitialize);
 NX_HLE("nvnSamplerFinalize", SamplerFinalize);
+NX_HLE("nvnSamplerCompare", SamplerCompare);
+NX_HLE("nvnSamplerGetMinMagFilter", SamplerGetMinMagFilter);
+NX_HLE("nvnSamplerGetWrapMode", SamplerGetWrapMode);
+NX_HLE("nvnSamplerGetLodClamp", SamplerGetLodClamp);
+NX_HLE("nvnSamplerGetLodBias", SamplerGetLodBias);
+NX_HLE("nvnSamplerGetMaxAnisotropy", SamplerGetMaxAnisotropy);
+NX_HLE("nvnSamplerGetReductionFilter", SamplerGetReductionFilter);
+NX_HLE("nvnSamplerGetCompare", SamplerGetCompare);
+NX_HLE("nvnSamplerGetBorderColor", SamplerGetBorderColor);
+NX_HLE("nvnSamplerSetDebugLabel", SetDebugLabel);
+NX_HLE("nvnMemoryPoolSetDebugLabel", SetDebugLabel);
+NX_HLE("nvnBufferSetDebugLabel", SetDebugLabel);
 NX_HLE("nvnDeviceGetTextureHandle", DeviceGetTextureHandle);
 NX_HLE("nvnDeviceGetTexelFetchHandle", DeviceGetTexelFetchHandle);
 NX_HLE("nvnDeviceGetImageHandle", DeviceGetTexelFetchHandle);

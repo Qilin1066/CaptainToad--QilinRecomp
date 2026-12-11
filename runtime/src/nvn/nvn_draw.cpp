@@ -1,0 +1,451 @@
+// NVN command buffers, the draw side: programs, resources, state objects, fixed-function state, draws and compute,
+// recorded as nx::render commands. GPU addresses become host pointers here; NVN values cross as they are.
+//
+// State objects are the SDK driver's structs: read through its getters while recording (the game reuses them right
+// after binding), and kept per thread by their raw bytes so a state seen before costs no driver calls.
+//
+// Signatures (x0 is the NVNcommandBuffer*; floats in s0, s1, s2):
+//   BindProgram(cmd, program, stageBits)                    BindUniformBuffer / BindStorageBuffer(cmd, stage, index,
+//   BindTexture / BindImage(cmd, stage, index, handle)        address, size)
+//   Bind{UniformBuffers,StorageBuffers}[Deferred](cmd, stage, first, count, const NVNbufferRange* {address, size})
+//   Bind{Textures,Images}[Deferred](cmd, stage, first, count, const handle*)
+//   BindVertexBuffer(cmd, index, address, size)             BindVertexBuffers(cmd, first, count, const NVNbufferRange*)
+//   BindVertexAttribState(cmd, count, const state*) (4 bytes each), BindVertexStreamState (8 bytes each)
+//   Bind{Blend,Color,ChannelMask,DepthStencil,Polygon,Multisample}State(cmd, const state*)
+//   UpdateUniformBuffer(cmd, address, size, offset, dataSize, const void* data)
+//   SetStencil{Ref,ValueMask,Mask}(cmd, NVNface faces (1 front, 2 back, 3 both), int value)
+//   SetPolygonOffsetClamp(cmd, factor, units, clamp)        SetDepthRange(cmd, near, far)
+//   SetDepthRanges(cmd, first, count, const float* {near, far})   SetPrimitiveRestart(cmd, enable, index)
+//   DrawArrays(cmd, mode, first, count)                     DrawArraysInstanced(..., baseInstance, instances)
+//   DrawElements(cmd, mode, indexType, count, indexAddress) DrawElementsBaseVertex(..., baseVertex)
+//   DrawElementsInstanced(..., baseVertex, baseInstance, instances)
+//   DrawArraysIndirect(cmd, mode, indirectAddress)          DrawElementsIndirect(cmd, mode, indexType, indexAddress,
+//   DispatchCompute(cmd, x, y, z)                             indirectAddress)
+//   DispatchComputeIndirect(cmd, address)                   Barrier(cmd, int bits)
+// The Deferred binds read their arrays when recorded, like the others.
+#include <algorithm>
+#include <atomic>
+#include <unordered_map>
+#include <vector>
+
+#include "objects.hpp"
+
+namespace nx::nvn {
+
+namespace {
+
+// ---- helpers ----------------------------------------------------------------------------------------------------
+
+// A driver getter, or `fallback` when the driver has none.
+uint64_t getter(CPU& c, const char* name, std::initializer_list<uint64_t> args, uint64_t fallback = 0) {
+    const uint64_t fn = real_proc(c, name);
+    return fn ? guest_call(c, fn, args) : fallback;
+}
+
+uint8_t* host(uint64_t gpu, uint64_t* available = nullptr) {
+    return gpu ? reinterpret_cast<uint8_t*>(gpu_host(gpu, available)) : nullptr;
+}
+
+// NVNshaderStage: VERTEX 0, FRAGMENT 1, GEOMETRY 2, TESS_CONTROL 3, TESS_EVALUATION 4, COMPUTE 5.
+render::Stage stage_of(uint64_t nvn) {
+    switch (uint32_t(nvn)) {
+    case 1: return render::Stage::fragment;
+    case 2: return render::Stage::geometry;
+    case 3: return render::Stage::tess_control;
+    case 4: return render::Stage::tess_eval;
+    case 5: return render::Stage::compute;
+    default: return render::Stage::vertex;
+    }
+}
+
+uint32_t index_bytes(uint64_t type) { return type == 0 ? 1 : type == 1 ? 2 : 4; }  // NVNindexType
+
+float sreg(CPU& c, int k) { return c.v[k].f32[0]; }
+
+// Decoded state objects by their raw bytes, per thread.
+template <class Raw, class T>
+struct StateCache {
+    std::unordered_map<Raw, T> map;
+    template <class Decode>
+    T get(uint64_t state, Decode&& decode) {
+        const Raw raw = ld<Raw>(state);
+        if (const auto it = map.find(raw); it != map.end()) return it->second;
+        if (map.size() > 4096) map.clear();
+        return map[raw] = decode();
+    }
+};
+
+// ---- programs and resources -------------------------------------------------------------------------------------
+
+void BindProgram(CPU& c) { record(c.x[0], render::BindProgram{c.x[1]}); }
+
+void bind_uniform(uint64_t cmd, uint64_t stage, uint32_t index, uint64_t address, uint64_t size) {
+    record(cmd, render::BindUniformBuffer{stage_of(stage), index, host(address), size});
+}
+
+void bind_storage(uint64_t cmd, uint64_t stage, uint32_t index, uint64_t address, uint64_t size) {
+    record(cmd, render::BindStorageBuffer{stage_of(stage), index, host(address), size});
+}
+
+void BindUniformBuffer(CPU& c) { bind_uniform(c.x[0], c.x[1], uint32_t(c.x[2]), c.x[3], c.x[4]); }
+void BindStorageBuffer(CPU& c) { bind_storage(c.x[0], c.x[1], uint32_t(c.x[2]), c.x[3], c.x[4]); }
+
+template <bool Storage>
+void BindBuffers(CPU& c) {
+    if (!c.x[4]) return;
+    for (uint32_t k = 0; k < uint32_t(c.x[3]); k++) {
+        const uint64_t range = c.x[4] + 16 * k;
+        (Storage ? bind_storage : bind_uniform)(c.x[0], c.x[1], uint32_t(c.x[2]) + k, ld<uint64_t>(range),
+                                                ld<uint64_t>(range + 8));
+    }
+}
+
+// The data is copied now (the game's is often on its stack) and written at its place in the replay.
+void UpdateUniformBuffer(CPU& c) {
+    const uint64_t buffer = c.x[1], buffer_size = c.x[2], offset = c.x[3], size = c.x[4], data = c.x[5];
+    if (!data || !size || offset >= buffer_size || size > buffer_size - offset) return;
+    render::UpdateUniformBuffer u;
+    u.memory = host(buffer + offset);
+    if (!u.memory) return;
+    const auto* p = reinterpret_cast<const uint8_t*>(data);
+    u.data.assign(p, p + size);
+    record(c.x[0], std::move(u));
+}
+
+void SetTexturePool(CPU& c) { record(c.x[0], render::SetTexturePool{c.x[1]}); }
+void SetSamplerPool(CPU& c) { record(c.x[0], render::SetSamplerPool{c.x[1]}); }
+
+void BindTexture(CPU& c) { record(c.x[0], render::BindTexture{stage_of(c.x[1]), uint32_t(c.x[2]), c.x[3]}); }
+void BindImage(CPU& c) { record(c.x[0], render::BindImage{stage_of(c.x[1]), uint32_t(c.x[2]), c.x[3]}); }
+
+template <class Bind>
+void BindHandles(CPU& c) {
+    if (!c.x[4]) return;
+    for (uint32_t k = 0; k < uint32_t(c.x[3]); k++)
+        record(c.x[0], Bind{stage_of(c.x[1]), uint32_t(c.x[2]) + k, ld<uint64_t>(c.x[4] + 8 * k)});
+}
+
+// ---- vertex input -----------------------------------------------------------------------------------------------
+
+void BindVertexBuffer(CPU& c) {
+    record(c.x[0], render::BindVertexBuffer{uint32_t(c.x[1]), host(c.x[2]), c.x[3]});
+}
+
+void BindVertexBuffers(CPU& c) {
+    if (!c.x[3]) return;
+    for (uint32_t k = 0; k < uint32_t(c.x[2]); k++) {
+        const uint64_t range = c.x[3] + 16 * k;
+        record(c.x[0], render::BindVertexBuffer{uint32_t(c.x[1]) + k, host(ld<uint64_t>(range)),
+                                                ld<uint64_t>(range + 8)});
+    }
+}
+
+constexpr uint32_t kMaxVertexStates = 32;
+
+void BindVertexAttribState(CPU& c) {
+    thread_local StateCache<uint32_t, render::VertexAttrib> cache;
+    render::SetVertexAttribs attribs;
+    for (uint32_t k = 0; k < std::min<uint32_t>(uint32_t(c.x[1]), kMaxVertexStates) && c.x[2]; k++) {
+        const uint64_t state = c.x[2] + 4 * k;
+        attribs.attribs.push_back(cache.get(state, [&] {
+            const uint64_t tmp = scratch(16);
+            st<uint32_t>(tmp, 0), st<uint64_t>(tmp + 8, 0);
+            getter(c, "nvnVertexAttribStateGetFormat", {state, tmp, tmp + 8});  // (state, NVNformat*, ptrdiff_t*)
+            return render::VertexAttrib{ld<uint32_t>(tmp),
+                                        uint32_t(getter(c, "nvnVertexAttribStateGetStreamIndex", {state})),
+                                        uint32_t(ld<uint64_t>(tmp + 8))};
+        }));
+    }
+    record(c.x[0], std::move(attribs));
+}
+
+void BindVertexStreamState(CPU& c) {
+    thread_local StateCache<uint64_t, render::VertexStream> cache;
+    render::SetVertexStreams streams;
+    for (uint32_t k = 0; k < std::min<uint32_t>(uint32_t(c.x[1]), kMaxVertexStates) && c.x[2]; k++) {
+        const uint64_t state = c.x[2] + 8 * k;
+        streams.streams.push_back(cache.get(state, [&] {
+            return render::VertexStream{uint32_t(getter(c, "nvnVertexStreamStateGetStride", {state})),
+                                        uint32_t(getter(c, "nvnVertexStreamStateGetDivisor", {state}))};
+        }));
+    }
+    record(c.x[0], std::move(streams));
+}
+
+// ---- state objects ----------------------------------------------------------------------------------------------
+
+void BindBlendState(CPU& c) {
+    const uint64_t state = c.x[1];
+    if (!state) return;
+    thread_local StateCache<uint64_t, render::SetBlend> cache;
+    record(c.x[0], cache.get(state, [&] {
+        render::SetBlend b;
+        const uint64_t tmp = scratch(16);
+        b.target = uint32_t(getter(c, "nvnBlendStateGetBlendTarget", {state}));
+        const uint32_t funcs[4]{b.src_rgb, b.dst_rgb, b.src_alpha, b.dst_alpha};
+        for (int k = 0; k < 4; k++) st<uint32_t>(tmp + 4 * k, funcs[k]);
+        getter(c, "nvnBlendStateGetBlendFunc", {state, tmp, tmp + 4, tmp + 8, tmp + 12});
+        b.src_rgb = ld<uint32_t>(tmp), b.dst_rgb = ld<uint32_t>(tmp + 4), b.src_alpha = ld<uint32_t>(tmp + 8),
+        b.dst_alpha = ld<uint32_t>(tmp + 12);
+        st<uint32_t>(tmp, b.eq_rgb), st<uint32_t>(tmp + 4, b.eq_alpha);
+        getter(c, "nvnBlendStateGetBlendEquation", {state, tmp, tmp + 4});
+        b.eq_rgb = ld<uint32_t>(tmp), b.eq_alpha = ld<uint32_t>(tmp + 4);
+        return b;
+    }));
+}
+
+constexpr uint32_t kTargets = 8, kLogicOpCopy = 3;
+
+void BindColorState(CPU& c) {
+    const uint64_t state = c.x[1];
+    if (!state) return;
+    thread_local StateCache<uint32_t, render::SetColorState> cache;
+    record(c.x[0], cache.get(state, [&] {
+        render::SetColorState s;
+        for (uint32_t k = 0; k < kTargets; k++)
+            if (getter(c, "nvnColorStateGetBlendEnable", {state, k}) & 1) s.blend_enable |= 1u << k;
+        s.logic_op = uint32_t(getter(c, "nvnColorStateGetLogicOp", {state}, kLogicOpCopy));
+        s.logic_op_enable = s.logic_op != kLogicOpCopy;
+        return s;
+    }));
+}
+
+void BindChannelMaskState(CPU& c) {
+    const uint64_t state = c.x[1];
+    if (!state) return;
+    thread_local StateCache<uint32_t, render::SetChannelMasks> cache;
+    record(c.x[0], cache.get(state, [&] {
+        render::SetChannelMasks m{0};
+        const uint64_t tmp = scratch(16);
+        for (uint32_t k = 0; k < kTargets; k++) {
+            for (int ch = 0; ch < 4; ch++) st<uint32_t>(tmp + 4 * ch, 1);
+            getter(c, "nvnChannelMaskStateGetChannelMask", {state, k, tmp, tmp + 4, tmp + 8, tmp + 12});
+            for (uint32_t ch = 0; ch < 4; ch++)
+                if (ld<uint8_t>(tmp + 4 * ch) & 1) m.masks |= 1u << (4 * k + ch);
+        }
+        return m;
+    }));
+}
+
+void BindDepthStencilState(CPU& c) {
+    const uint64_t state = c.x[1];
+    if (!state) return;
+    thread_local StateCache<uint64_t, render::SetDepthStencil> cache;
+    record(c.x[0], cache.get(state, [&] {
+        render::SetDepthStencil d;
+        const uint64_t tmp = scratch(16);
+        d.depth_test = getter(c, "nvnDepthStencilStateGetDepthTestEnable", {state}) & 1;
+        d.depth_write = getter(c, "nvnDepthStencilStateGetDepthWriteEnable", {state}, 1) & 1;
+        d.depth_func = uint32_t(getter(c, "nvnDepthStencilStateGetDepthFunc", {state}, d.depth_func));
+        d.stencil_test = getter(c, "nvnDepthStencilStateGetStencilTestEnable", {state}) & 1;
+        for (uint64_t face : {1, 2}) {  // NVNface FRONT 1, BACK 2
+            render::StencilFace& f = face == 1 ? d.front : d.back;
+            f.func = uint32_t(getter(c, "nvnDepthStencilStateGetStencilFunc", {state, face}, f.func));
+            for (int k = 0; k < 3; k++) st<uint32_t>(tmp + 4 * k, 1);
+            getter(c, "nvnDepthStencilStateGetStencilOp", {state, face, tmp, tmp + 4, tmp + 8});
+            f.fail = ld<uint32_t>(tmp), f.depth_fail = ld<uint32_t>(tmp + 4), f.pass = ld<uint32_t>(tmp + 8);
+        }
+        return d;
+    }));
+}
+
+void BindPolygonState(CPU& c) {
+    const uint64_t state = c.x[1];
+    if (!state) return;
+    thread_local StateCache<uint32_t, render::SetPolygon> cache;
+    record(c.x[0], cache.get(state, [&] {
+        render::SetPolygon p;
+        p.cull = uint32_t(getter(c, "nvnPolygonStateGetCullFace", {state}, p.cull));
+        p.front_face = uint32_t(getter(c, "nvnPolygonStateGetFrontFace", {state}, p.front_face));
+        p.mode = uint32_t(getter(c, "nvnPolygonStateGetPolygonMode", {state}, p.mode));
+        p.offset_enables = uint32_t(getter(c, "nvnPolygonStateGetPolygonOffsetEnables", {state}));
+        return p;
+    }));
+}
+
+// Larger than the others and bound rarely: read each time.
+void BindMultisampleState(CPU& c) {
+    const uint64_t state = c.x[1];
+    if (!state) return;
+    render::SetMultisample m;
+    m.samples = std::max<uint32_t>(1, uint32_t(getter(c, "nvnMultisampleStateGetSamples", {state}, 1)));
+    m.alpha_to_coverage = getter(c, "nvnMultisampleStateGetAlphaToCoverageEnable", {state}) & 1;
+    record(c.x[0], m);
+}
+
+// ---- fixed-function values --------------------------------------------------------------------------------------
+
+void SetBlendColor(CPU& c) {  // (cmd, const float* rgba)
+    render::SetBlendColor b;
+    if (c.x[1])
+        for (int k = 0; k < 4; k++) b.rgba[k] = ld<float>(c.x[1] + 4 * k);
+    record(c.x[0], b);
+}
+
+void SetPolygonOffsetClamp(CPU& c) { record(c.x[0], render::SetDepthBias{sreg(c, 0), sreg(c, 1), sreg(c, 2)}); }
+
+template <uint32_t render::StencilValues::* Field>
+void SetStencil(CPU& c) {
+    record_stencil(c.x[0], uint32_t(c.x[1]) & 3, Field, uint32_t(c.x[2]) & 0xFF);  // stencil buffers are 8 bits
+}
+
+void SetLineWidth(CPU& c) { record(c.x[0], render::SetLineWidth{sreg(c, 0)}); }
+void SetPointSize(CPU& c) { record(c.x[0], render::SetPointSize{sreg(c, 0)}); }
+void SetDepthRange(CPU& c) { record(c.x[0], render::SetDepthRange{sreg(c, 0), sreg(c, 1)}); }
+
+void SetDepthRanges(CPU& c) {  // range 0 only, like the viewports
+    if (c.x[1] == 0 && int32_t(c.x[2]) > 0 && c.x[3])
+        record(c.x[0], render::SetDepthRange{ld<float>(c.x[3]), ld<float>(c.x[3] + 4)});
+}
+
+void SetPrimitiveRestart(CPU& c) {
+    record(c.x[0], render::SetPrimitiveRestart{(c.x[1] & 1) != 0, uint32_t(c.x[2])});
+}
+
+// ---- draws and compute ------------------------------------------------------------------------------------------
+
+void DrawArrays(CPU& c) {
+    record(c.x[0], render::Draw{uint32_t(c.x[1]), uint32_t(c.x[2]), uint32_t(c.x[3]), 0, 1});
+}
+
+void DrawArraysInstanced(CPU& c) {
+    record(c.x[0], render::Draw{uint32_t(c.x[1]), uint32_t(c.x[2]), uint32_t(c.x[3]), uint32_t(c.x[4]),
+                                uint32_t(c.x[5])});
+}
+
+void draw_elements(CPU& c, int32_t base_vertex, uint32_t first_instance, uint32_t instances) {
+    render::DrawIndexed d;
+    d.topology = uint32_t(c.x[1]), d.index_type = uint32_t(c.x[2]), d.count = uint32_t(c.x[3]);
+    d.indices = host(c.x[4]);
+    d.size = uint64_t(d.count) * index_bytes(c.x[2]);
+    d.base_vertex = base_vertex, d.first_instance = first_instance, d.instances = instances;
+    if (d.indices) record(c.x[0], d);
+}
+
+void DrawElements(CPU& c) { draw_elements(c, 0, 0, 1); }
+void DrawElementsBaseVertex(CPU& c) { draw_elements(c, int32_t(c.x[5]), 0, 1); }
+void DrawElementsInstanced(CPU& c) { draw_elements(c, int32_t(c.x[5]), uint32_t(c.x[6]), uint32_t(c.x[7])); }
+
+void DrawArraysIndirect(CPU& c) {
+    if (const uint8_t* args = host(c.x[2])) record(c.x[0], render::DrawIndirect{uint32_t(c.x[1]), args, 1, 16});
+}
+
+void DrawElementsIndirect(CPU& c) {
+    render::DrawIndexedIndirect d;
+    d.topology = uint32_t(c.x[1]), d.index_type = uint32_t(c.x[2]);
+    d.indices = host(c.x[3], &d.size);
+    d.args = host(c.x[4]);
+    if (d.indices && d.args) record(c.x[0], d);
+}
+
+void DispatchCompute(CPU& c) {
+    record(c.x[0], render::Dispatch{uint32_t(c.x[1]), uint32_t(c.x[2]), uint32_t(c.x[3])});
+}
+
+void DispatchComputeIndirect(CPU& c) {
+    if (const uint8_t* args = host(c.x[1])) record(c.x[0], render::DispatchIndirect{args});
+}
+
+void Barrier(CPU& c) { record(c.x[0], render::Barrier{uint32_t(c.x[1])}); }
+
+// Calls with nothing to do here: counters and timings, debug groups, memory callbacks, tiled caching and the state
+// the renderer does not model (depth bounds and clamp, rasterizer discard, conditional rendering).
+void nothing(CPU&) {}
+
+// ---- device modes -----------------------------------------------------------------------------------------------
+
+std::atomic<uint32_t> g_window_origin{0}, g_depth_mode{0};
+
+void DeviceSetWindowOriginMode(CPU& c) {  // (NVNdevice*, NVNwindowOriginMode)
+    g_window_origin = uint32_t(c.x[1]);
+    render::set_window_origin(g_window_origin);
+}
+void DeviceGetWindowOriginMode(CPU& c) { c.x[0] = g_window_origin; }
+
+void DeviceSetDepthMode(CPU& c) {  // (NVNdevice*, NVNdepthMode)
+    g_depth_mode = uint32_t(c.x[1]);
+    render::set_depth_mode(g_depth_mode);
+}
+void DeviceGetDepthMode(CPU& c) { c.x[0] = g_depth_mode; }
+
+}  // namespace
+
+NX_HLE("nvnCommandBufferBindProgram", BindProgram);
+NX_HLE("nvnCommandBufferBindUniformBuffer", BindUniformBuffer);
+NX_HLE("nvnCommandBufferBindUniformBuffers", BindBuffers<false>);
+NX_HLE("nvnCommandBufferBindUniformBuffersDeferred", BindBuffers<false>);
+NX_HLE("nvnCommandBufferBindStorageBuffer", BindStorageBuffer);
+NX_HLE("nvnCommandBufferBindStorageBuffers", BindBuffers<true>);
+NX_HLE("nvnCommandBufferBindStorageBuffersDeferred", BindBuffers<true>);
+NX_HLE("nvnCommandBufferUpdateUniformBuffer", UpdateUniformBuffer);
+NX_HLE("nvnCommandBufferSetTexturePool", SetTexturePool);
+NX_HLE("nvnCommandBufferSetSamplerPool", SetSamplerPool);
+NX_HLE("nvnCommandBufferBindTexture", BindTexture);
+NX_HLE("nvnCommandBufferBindTextures", BindHandles<render::BindTexture>);
+NX_HLE("nvnCommandBufferBindTexturesDeferred", BindHandles<render::BindTexture>);
+NX_HLE("nvnCommandBufferBindImage", BindImage);
+NX_HLE("nvnCommandBufferBindImages", BindHandles<render::BindImage>);
+NX_HLE("nvnCommandBufferBindImagesDeferred", BindHandles<render::BindImage>);
+NX_HLE("nvnCommandBufferBindVertexBuffer", BindVertexBuffer);
+NX_HLE("nvnCommandBufferBindVertexBuffers", BindVertexBuffers);
+NX_HLE("nvnCommandBufferBindVertexAttribState", BindVertexAttribState);
+NX_HLE("nvnCommandBufferBindVertexStreamState", BindVertexStreamState);
+NX_HLE("nvnCommandBufferBindBlendState", BindBlendState);
+NX_HLE("nvnCommandBufferBindColorState", BindColorState);
+NX_HLE("nvnCommandBufferBindChannelMaskState", BindChannelMaskState);
+NX_HLE("nvnCommandBufferBindDepthStencilState", BindDepthStencilState);
+NX_HLE("nvnCommandBufferBindPolygonState", BindPolygonState);
+NX_HLE("nvnCommandBufferBindMultisampleState", BindMultisampleState);
+NX_HLE("nvnCommandBufferSetBlendColor", SetBlendColor);
+NX_HLE("nvnCommandBufferSetPolygonOffsetClamp", SetPolygonOffsetClamp);
+NX_HLE("nvnCommandBufferSetStencilRef", SetStencil<&render::StencilValues::ref>);
+NX_HLE("nvnCommandBufferSetStencilValueMask", SetStencil<&render::StencilValues::value_mask>);
+NX_HLE("nvnCommandBufferSetStencilMask", SetStencil<&render::StencilValues::write_mask>);
+NX_HLE("nvnCommandBufferSetLineWidth", SetLineWidth);
+NX_HLE("nvnCommandBufferSetPointSize", SetPointSize);
+NX_HLE("nvnCommandBufferSetDepthRange", SetDepthRange);
+NX_HLE("nvnCommandBufferSetDepthRanges", SetDepthRanges);
+NX_HLE("nvnCommandBufferSetPrimitiveRestart", SetPrimitiveRestart);
+NX_HLE("nvnCommandBufferDrawArrays", DrawArrays);
+NX_HLE("nvnCommandBufferDrawArraysInstanced", DrawArraysInstanced);
+NX_HLE("nvnCommandBufferDrawElements", DrawElements);
+NX_HLE("nvnCommandBufferDrawElementsBaseVertex", DrawElementsBaseVertex);
+NX_HLE("nvnCommandBufferDrawElementsInstanced", DrawElementsInstanced);
+NX_HLE("nvnCommandBufferDrawArraysIndirect", DrawArraysIndirect);
+NX_HLE("nvnCommandBufferDrawElementsIndirect", DrawElementsIndirect);
+NX_HLE("nvnCommandBufferDispatchCompute", DispatchCompute);
+NX_HLE("nvnCommandBufferDispatchComputeIndirect", DispatchComputeIndirect);
+NX_HLE("nvnCommandBufferBarrier", Barrier);
+NX_HLE("nvnCommandBufferReportCounter", nothing);
+NX_HLE("nvnCommandBufferResetCounter", nothing);
+NX_HLE("nvnCommandBufferSetDepthBounds", nothing);
+NX_HLE("nvnCommandBufferSetDepthClamp", nothing);
+NX_HLE("nvnCommandBufferSetRasterizerDiscard", nothing);
+NX_HLE("nvnCommandBufferSetRenderEnable", nothing);
+NX_HLE("nvnCommandBufferSetRenderEnableConditional", nothing);
+NX_HLE("nvnCommandBufferSetShaderScratchMemory", nothing);
+NX_HLE("nvnCommandBufferSetMemoryCallback", nothing);
+NX_HLE("nvnCommandBufferSetMemoryCallbackData", nothing);
+NX_HLE("nvnCommandBufferSetCommandMemoryCallbackEnabled", nothing);
+NX_HLE("nvnCommandBufferSetAlphaRef", nothing);
+NX_HLE("nvnCommandBufferSetSampleMask", nothing);
+NX_HLE("nvnCommandBufferSetTiledCacheAction", nothing);
+NX_HLE("nvnCommandBufferSetTiledCacheTileSize", nothing);
+NX_HLE("nvnCommandBufferSaveZCullData", nothing);
+NX_HLE("nvnCommandBufferRestoreZCullData", nothing);
+NX_HLE("nvnCommandBufferDiscardColor", nothing);
+NX_HLE("nvnCommandBufferDiscardDepthStencil", nothing);
+NX_HLE("nvnCommandBufferInsertDebugMarker", nothing);
+NX_HLE("nvnCommandBufferInsertDebugMarkerStatic", nothing);
+NX_HLE("nvnCommandBufferInsertDebugMarkerDynamic", nothing);
+NX_HLE("nvnCommandBufferPushDebugGroup", nothing);
+NX_HLE("nvnCommandBufferPushDebugGroupStatic", nothing);
+NX_HLE("nvnCommandBufferPushDebugGroupDynamic", nothing);
+NX_HLE("nvnCommandBufferPopDebugGroup", nothing);
+NX_HLE("nvnCommandBufferPopDebugGroupId", nothing);
+NX_HLE("nvnDeviceSetWindowOriginMode", DeviceSetWindowOriginMode);
+NX_HLE("nvnDeviceGetWindowOriginMode", DeviceGetWindowOriginMode);
+NX_HLE("nvnDeviceSetDepthMode", DeviceSetDepthMode);
+NX_HLE("nvnDeviceGetDepthMode", DeviceGetDepthMode);
+
+}  // namespace nx::nvn

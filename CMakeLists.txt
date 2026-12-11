@@ -324,8 +324,14 @@ if(TOAD_CORE)
         runtime/src/hle_fs.cpp runtime/src/hle_system.cpp runtime/src/hle_vi.cpp
         runtime/src/nvn/nvn_entry.cpp runtime/src/nvn/nvn_device.cpp
         runtime/src/nvn/nvn_texture_layout.cpp runtime/src/nvn/nvn_objects.cpp runtime/src/nvn/nvn_queue.cpp
-        runtime/src/nvn/nvn_program.cpp)
-    target_include_directories(toad_core PUBLIC runtime/include runtime/render/include PRIVATE runtime/src)
+        runtime/src/nvn/nvn_program.cpp runtime/src/nvn/nvn_draw.cpp)
+    # render.hpp includes the gpu library's shader.hpp
+    target_include_directories(toad_core PUBLIC runtime/include runtime/render/include runtime/gpu/include
+        PRIVATE runtime/src)
+    if(TARGET toad_gpu)  # programs: their SPIR-V from the shader pack
+        target_compile_definitions(toad_core PRIVATE TOAD_GPU=1)
+        target_link_libraries(toad_core PRIVATE toad_gpu)
+    endif()
     if(TARGET toad_replay)  # replays (runtime/replay): the core's clocks and presents defer to them
         target_compile_definitions(toad_core PRIVATE TOAD_REPLAY=1)
         target_include_directories(toad_core PRIVATE $<TARGET_PROPERTY:toad_replay,INTERFACE_INCLUDE_DIRECTORIES>)

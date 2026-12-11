@@ -11,6 +11,8 @@
 #include <span>
 #include <vector>
 
+#include <nx/render/render.hpp>
+
 #include "nvn.hpp"
 
 namespace nx::nvn {
@@ -65,6 +67,8 @@ struct MemoryPool : Object {
 uint64_t pool_host(uint64_t pool, uint64_t offset);
 // The pool holding GPU address `gpu`, and the offset in it.
 MemoryPool* pool_at_gpu(uint64_t gpu, uint64_t* offset);
+// The host address of GPU address `gpu` (0 when unmapped), and the bytes from there that are contiguous in host memory.
+uint64_t gpu_host(uint64_t gpu, uint64_t* available = nullptr);
 
 struct Texture : Object {
     TextureLayout layout;
@@ -75,5 +79,14 @@ struct Texture : Object {
 
 // A window's textures: announced to the renderer again as window textures.
 void window_textures(std::span<const uint64_t> textures);
+
+// An NVNtextureView, read through the driver's getters; a null view gives the defaults.
+render::TextureView read_view(CPU& c, uint64_t view);
+
+// Command buffers (nvn_queue.cpp): appends a command to the list being recorded.
+void record(uint64_t command_buffer, render::Command command);
+// SetStencilRef / ValueMask / Mask: the command buffer keeps both faces' values (faces: bit 0 front, bit 1 back),
+// sets `field` of the faces given and records both.
+void record_stencil(uint64_t command_buffer, uint32_t faces, uint32_t render::StencilValues::* field, uint32_t value);
 
 }  // namespace nx::nvn

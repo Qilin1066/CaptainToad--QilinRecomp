@@ -1,49 +1,94 @@
-// NVN programs: the shader stages a program is made of, kept for draws. A stage is NVNshaderData {NVNbufferAddress
-// data (the code's GPU address); const void* control (the compiler's control section, host memory)}.
+// NVN programs: the shader stages a program is made of, handed to the renderer. A stage is NVNshaderData
+// {NVNbufferAddress data (the code's GPU address); const void* control (the compiler's control section, host
+// memory)}, 16 bytes; SetShadersExt's NVNshaderDataExt starts the same and is 0x18 bytes. Each stage's SPIR-V is
+// looked up in the shader pack the installer made (<game>/shaders.pack) by the key of its code block.
+#include <filesystem>
+#include <optional>
+#include <set>
+#include <string>
+
+#include <qilin/path.hpp>
+
+#include "../process.hpp"
 #include "objects.hpp"
 
 namespace nx::nvn {
 
 namespace {
 
-struct Program : Object {
-    struct Stage {
-        uint64_t data = 0, control = 0;
-    };
-    std::vector<Stage> stages;
-    uint64_t ext = 0;  // SetShadersExt: the game's NVNshaderDataExt array, and its count
-    uint32_t ext_count = 0;
-};
+struct Program : Object {};
+
+#if TOAD_GPU
+// Opened at the first program; null when the pack is missing (logged once).
+const gpu::ShaderPack* shader_pack() {
+    static std::once_flag once;
+    static std::optional<gpu::ShaderPack> pack;
+    std::call_once(once, [] {
+        std::filesystem::path exefs = qilin::native_path(process().exefs);
+        if (!exefs.has_filename()) exefs = exefs.parent_path();  // a trailing separator
+        const std::filesystem::path path = exefs.parent_path() / "shaders.pack";
+        if (auto opened = gpu::ShaderPack::open(path)) {
+            pack = std::move(*opened);
+            log("nvn: shader pack %s: %zu programs", qilin::utf8_path(path).c_str(), pack->size());
+        } else {
+            log("nvn: no shader pack at %s (%s): draws draw nothing", qilin::utf8_path(path).c_str(),
+                opened.error().c_str());
+        }
+    });
+    return pack ? &*pack : nullptr;
+}
+
+// A stage the pack does not have: logged once per key.
+void missing(uint64_t program, const void* control, const uint8_t* code, gpu::ShaderError error) {
+    static std::mutex lock;
+    static std::set<std::string> seen;
+    const size_t size = gpu::code_block_size(control);
+    const std::string key = size ? gpu::to_hex(gpu::shader_key({code, size})) : std::string("(no code size)");
+    {
+        std::lock_guard lk(lock);
+        if (!seen.insert(key).second) return;
+    }
+    log("nvn: program %llx: shader %s: %s", static_cast<unsigned long long>(program), key.c_str(),
+        gpu::to_string(error));
+}
+#endif
 
 void ProgramInitialize(CPU& c) {  // NVNboolean (NVNprogram*, NVNdevice*)
     make<Program>(c.x[0]);
     c.x[0] = 1;
 }
 
-void ProgramFinalize(CPU& c) { destroy(c.x[0]); }
+void ProgramFinalize(CPU& c) {
+    if (get<Program>(c.x[0])) render::destroy_program(c.x[0]);
+    destroy(c.x[0]);
+}
 
-// NVNboolean (NVNprogram*, int count, const NVNshaderData* stages)
-void ProgramSetShaders(CPU& c) {
-    if (auto* p = get<Program>(c.x[0])) {
-        std::vector<Program::Stage> stages;
-        for (uint32_t k = 0; k < uint32_t(c.x[1]); k++)
-            stages.push_back({ld<uint64_t>(c.x[2] + 16 * k), ld<uint64_t>(c.x[2] + 16 * k + 8)});
-        std::unique_lock lk(objects_lock());
-        p->stages = std::move(stages);
+// NVNboolean (NVNprogram*, int count, const NVNshaderData* / const NVNshaderDataExt* stages)
+void set_shaders(CPU& c, uint64_t stride) {
+    const uint64_t program = c.x[0];
+    std::vector<render::ShaderStage> stages;
+    for (uint32_t k = 0; k < uint32_t(c.x[1]) && c.x[2]; k++) {
+        const uint64_t entry = c.x[2] + stride * k;
+        const auto* code = reinterpret_cast<const uint8_t*>(gpu_host(ld<uint64_t>(entry)));
+        [[maybe_unused]] const auto* control = reinterpret_cast<const void*>(ld<uint64_t>(entry + 8));
+        render::ShaderStage stage{nullptr, code};
+#if TOAD_GPU
+        if (code && control)
+            if (const gpu::ShaderPack* pack = shader_pack()) {
+                if (auto info = gpu::translate_shader(*pack, control, code))
+                    stage.info = *info;
+                else
+                    missing(program, control, code, info.error());
+            }
+#endif
+        stages.push_back(stage);
     }
+    if (get<Program>(program)) render::create_program(program, stages);
     c.x[0] = 1;
 }
 
-// NVNboolean (NVNprogram*, int count, const NVNshaderDataExt* stages): the stages with more per stage (its layout
-// is read when draws need it; the stages and their count are kept as given).
-void ProgramSetShadersExt(CPU& c) {
-    if (auto* p = get<Program>(c.x[0])) {
-        std::unique_lock lk(objects_lock());
-        p->stages.clear();
-        p->ext = c.x[2], p->ext_count = uint32_t(c.x[1]);
-    }
-    c.x[0] = 1;
-}
+void ProgramSetShaders(CPU& c) { set_shaders(c, 16); }
+void ProgramSetShadersExt(CPU& c) { set_shaders(c, 0x18); }
 
 void ProgramSetDebugLabel(CPU&) {}
 
