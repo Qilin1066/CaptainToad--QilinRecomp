@@ -3,6 +3,9 @@
 // announced to the renderer (nx::render), which keeps their GPU copies.
 #include <algorithm>
 #include <atomic>
+#include <vector>
+#include <map>
+#include <array>
 #include <mutex>
 #include <span>
 
@@ -26,6 +29,9 @@ namespace {
 constexpr uint64_t kTagMagic = 0x6a626f2d6e766e54ull;   // "Tnvn-obj"
 constexpr uint64_t kIdBase = 0x7000000000000000ull;     // above any guest address
 std::atomic<uint64_t> g_next_id{1};
+using TextureKey = std::array<uint64_t, 10>;  // pool, offset, format, target, width, height, depth, levels, samples, flags
+std::mutex g_texture_keys_lock;
+std::map<TextureKey, uint64_t> g_texture_keys;  // -> the texture's id
 }  // namespace
 
 uint64_t tag_object(uint64_t guest) {
@@ -152,6 +158,20 @@ void MemoryPoolInitialize(CPU& c) {  // NVNboolean (NVNmemoryPool*, const NVNmem
 }
 
 void MemoryPoolFinalize(CPU& c) {
+    std::vector<uint64_t> textures;  // the pool's textures go with it
+    {
+        std::shared_lock lk(objects_lock());
+        for (const auto& [id, object] : objects())
+            if (const auto* t = dynamic_cast<const Texture*>(object.get()); t && t->pool == c.x[0]) textures.push_back(id);
+    }
+    {
+        std::lock_guard lk(g_texture_keys_lock);
+        std::erase_if(g_texture_keys, [&](const auto& entry) { return entry.first[0] == c.x[0]; });
+    }
+    for (uint64_t id : textures) {
+        render::destroy_texture(id);
+        destroy(id);
+    }
     if (auto* p = get<MemoryPool>(c.x[0])) {
         std::lock_guard lk(g_gpu_lock);
         g_pools_by_gpu.erase(p->gpu);
@@ -290,7 +310,26 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
     t.offset = driver(c, "nvnTextureBuilderGetMemoryOffset", {builder});
     t.memory = pool_host(t.pool, t.offset);
     if (const auto* p = get<MemoryPool>(t.pool)) t.gpu = p->gpu + t.offset;
-    const uint64_t guest = tag_object(object);  // its id, which copies of the struct carry too
+    // Its id, which copies of the struct carry too: the same memory with the same shape is the same texture again
+    // (the game re-initializes them often, in stack temporaries), so the objects stay bounded.
+    const TextureKey key{t.pool, t.offset, t.layout.format, t.layout.target, t.layout.width, t.layout.height,
+                         t.layout.depth, t.layout.levels, t.layout.samples, t.flags};
+    uint64_t existing = 0;
+    {
+        std::lock_guard lk(g_texture_keys_lock);
+        if (const auto it = g_texture_keys.find(key); it != g_texture_keys.end()) existing = it->second;
+    }
+    if (existing && get<Texture>(existing)) {
+        st<uint64_t>(object, kTagMagic);
+        st<uint64_t>(object + 8, existing);
+        c.x[0] = 1;
+        return;
+    }
+    const uint64_t guest = tag_object(object);
+    {
+        std::lock_guard lk(g_texture_keys_lock);
+        g_texture_keys[key] = guest;
+    }
     if (g_trace)
         log("nvn: texture %llx (id %llx): target %u format %#x %ux%ux%u levels %u flags %x memory %llx size %llx",
             static_cast<unsigned long long>(object), static_cast<unsigned long long>(guest), t.layout.target,
@@ -301,11 +340,10 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
     c.x[0] = 1;
 }
 
-void TextureFinalize(CPU& c) {
-    const uint64_t id = object_id(c.x[0]);
-    render::destroy_texture(id);
-    destroy(id);
-}
+// A texture is a view of its pool's memory, and the game finalizes copies of one while others stay in use (agl's
+// texture data is copied by value). Finalizing frees nothing on the console, so here too: the texture lives until
+// its memory pool is finalized.
+void TextureFinalize(CPU&) {}
 
 // (const NVNtexture*, const NVNtextureView*, const NVNcopyRegion*, const void* data[, rowStride, imageStride]):
 // the driver tiles the texels into the texture's memory. Not done yet: the texture is only marked written.

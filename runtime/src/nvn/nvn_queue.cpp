@@ -41,7 +41,7 @@ constexpr const char* kCommandNames[] = {
     "SetBlend", "SetColorState", "SetChannelMasks", "SetDepthStencil", "SetPolygon", "SetMultisample",
     "SetBlendColor", "SetDepthBias", "SetStencilValues", "SetLineWidth", "SetPointSize", "SetDepthRange",
     "SetPrimitiveRestart", "Draw", "DrawIndexed", "DrawIndirect", "DrawIndexedIndirect", "Dispatch",
-    "DispatchIndirect", "Barrier"};
+    "DispatchIndirect", "Barrier", "ClearTexture"};
 static_assert(std::size(kCommandNames) == std::variant_size_v<render::Command>);
 
 std::atomic<uint64_t> g_submitted_draws{0}, g_window_draws{0}, g_window_copies{0}, g_window_targets{0};
@@ -79,6 +79,15 @@ void dump_window_draw(std::span<const std::shared_ptr<const render::CommandList>
             else if (auto* i = std::get_if<render::SetRenderTargets>(&cmd)) rt = *i, textures = 0;
             else if (auto* j = std::get_if<render::BindProgram>(&cmd)) program = j->program;
             else if (std::holds_alternative<render::BindTexture>(cmd)) textures++;
+            if (auto* u = std::get_if<render::BindUniformBuffer>(&cmd); u && u->memory && u->size >= 64 &&
+                                                                       std::any_of(rt.colors.begin(), rt.colors.end(), is_window_texture)) {
+                const float* f = reinterpret_cast<const float*>(u->memory);
+                log("nvn window draw: ubo stage %u index %u size %llu: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g",
+                    unsigned(u->stage), u->index, static_cast<unsigned long long>(u->size), double(f[0]), double(f[1]),
+                    double(f[2]), double(f[3]), double(f[4]), double(f[5]), double(f[6]), double(f[7]), double(f[8]),
+                    double(f[9]), double(f[10]), double(f[11]), double(f[12]), double(f[13]), double(f[14]),
+                    double(f[15]));
+            }
             const bool window = std::any_of(rt.colors.begin(), rt.colors.end(), is_window_texture);
             const auto* dr = std::get_if<render::Draw>(&cmd);
             const auto* di = std::get_if<render::DrawIndexed>(&cmd);
@@ -321,6 +330,24 @@ void CopyTextureToTexture(CPU& c) {
                                   region(c.x[6])});
 }
 
+// nvnCommandBufferClearTexture / ClearTexturei / ClearTextureui (cmd, const NVNtexture*, const NVNtextureView*,
+// const NVNcopyRegion*, const float/int/uint* color, int clearColorMask): a region of one level, outside any pass.
+template <uint32_t Kind>
+void ClearTexture(CPU& c) {
+    if (!c.x[1] || !c.x[3] || !c.x[4]) return;
+    render::ClearTexture clear;
+    clear.texture = object_id(c.x[1]);
+    clear.level = view_level(c, c.x[2]);
+    const uint64_t r = c.x[3];
+    clear.rect = render::Rect{ld<int32_t>(r), ld<int32_t>(r + 4), ld<uint32_t>(r + 12), ld<uint32_t>(r + 16)};
+    clear.layer = ld<uint32_t>(r + 8);
+    clear.layers = std::max<uint32_t>(ld<uint32_t>(r + 20), 1);
+    clear.kind = Kind;
+    for (int k = 0; k < 4; k++) clear.value[k] = ld<uint32_t>(c.x[4] + 4 * k);
+    clear.mask = uint32_t(c.x[5]) & 0xF;
+    record(c, clear);
+}
+
 void CallCommands(CPU& c) {  // (cmd, int count, const NVNcommandHandle*): the lists' commands, in place
     std::vector<std::shared_ptr<const render::CommandList>> lists;
     for (uint32_t k = 0; k < uint32_t(c.x[1]); k++)
@@ -538,6 +565,9 @@ NX_HLE("nvnQueueFlush", QueueFlush);
 NX_HLE("nvnQueueFinish", QueueFinish);
 NX_HLE("nvnQueueFenceSync", QueueFenceSync);
 NX_HLE("nvnQueueWaitSync", QueueWaitSync);
+NX_HLE("nvnCommandBufferClearTexture", ClearTexture<0>);
+NX_HLE("nvnCommandBufferClearTexturei", ClearTexture<1>);
+NX_HLE("nvnCommandBufferClearTextureui", ClearTexture<2>);
 NX_HLE("nvnQueuePresentTexture", QueuePresentTexture);
 NX_HLE("nvnQueueAcquireTexture", QueueAcquireTexture);
 NX_HLE("nvnWindowInitialize", WindowInitialize);
