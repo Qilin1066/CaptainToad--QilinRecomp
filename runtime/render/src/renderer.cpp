@@ -99,6 +99,19 @@ ViewRetired g_view_retired;       // set_view_retired (main thread only)
 
 }  // namespace
 
+// (diagnostic) A texture's guest bytes, eight at a time.
+static uint64_t guest_hash(const uint8_t* p, uint64_t n) {
+    uint64_t h = 0x9e3779b97f4a7c15ull, w = 0;
+    uint64_t k = 0;
+    for (; k + 8 <= n; k += 8) {
+        std::memcpy(&w, p + k, 8);
+        h = (h ^ w) * 0x100000001b3ull;
+        h ^= h >> 29;
+    }
+    for (; k < n; ++k) h = (h ^ p[k]) * 0x100000001b3ull;
+    return h;
+}
+
 Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(display.gpu()) {
     configure(gpu_.physical, gpu_.bc, gpu_.astc_ldr);
     const char* stats = std::getenv("TOAD_RENDER_STATS");
@@ -123,6 +136,7 @@ Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(disp
             p = *end == ',' ? end + 1 : end;
         }
     if (const char* n = std::getenv("TOAD_RENDER_NO_CULL")) no_cull_ = *n && *n != '0';
+    if (const char* n = std::getenv("TOAD_RENDER_GUEST_CHECK")) guest_check_ = *n && *n != '0';
     if (const char* d = std::getenv("TOAD_RENDER_DUMP"))
         for (const char* p = d; *p;) {
             char* end = nullptr;
@@ -562,6 +576,16 @@ Texture* Replayer::use(TextureId id) {
             if (!t.gpu) return nullptr;
         }
     }
+    if (guest_check_ && !t.dirty && !t.drawn && t.uploadable && t.desc.memory && t.desc.storage_size &&
+        t.guest_checked != presents_seen_ + 1) {
+        t.guest_checked = presents_seen_ + 1;
+        if (guest_hash(t.desc.memory, t.desc.storage_size) != t.guest_hash) {
+            static int changed = 0;
+            note(changed, 200, "texture %llx (NVN format 0x%x, %ux%u) changed in guest memory without a write notice",
+                 static_cast<unsigned long long>(id), t.desc.nvn_format, t.desc.width, t.desc.height);
+            t.dirty = true;
+        }
+    }
     if (t.dirty) upload(t);
     return &t;
 }
@@ -570,6 +594,7 @@ void Replayer::upload(Texture& t) {
     t.dirty = false;
     if (!t.uploadable) return;
     ++stats_[kUploads];
+    if (guest_check_ && t.desc.memory) t.guest_hash = guest_hash(t.desc.memory, t.desc.storage_size);
     LinearData data;
     if (!linear_data(t.desc, t.format, data)) {
         static int short_storage = 0;

@@ -148,6 +148,7 @@ struct Texture {
     bool uploadable = false;  // the image is in the format the guest data is in
     bool drawn = false;       // the GPU wrote it (target, copy destination, storage image): newer than guest memory
     uint64_t draws = 0;       // TOAD_RENDER_TRACE: draws into it since it was last presented
+    uint64_t guest_hash = 0, guest_checked = 0;  // (diagnostic) TOAD_RENDER_GUEST_CHECK
 };
 
 // TOAD_RENDER_STATS=1: what the replay did with the draws, logged at power-of-two presents (since the last log).
@@ -424,6 +425,7 @@ private:
     Texture* feedback_copy(TextureId id);
     std::vector<TextureId> watch_;  // TOAD_RENDER_WATCH
     std::vector<TextureId> mark_, marked_;  // TOAD_RENDER_MARK; those marked since the last present
+    bool guest_check_ = false;
     bool no_cull_ = false;                  // TOAD_RENDER_NO_CULL=1: every draw unculled (an experiment)
     void mark_targets();
     uint64_t watch_present_ = 0, watch_lines_ = 0;
@@ -448,7 +450,7 @@ private:
     std::vector<DumpRequest> input_dumps_;  // id 0: any window texture
     std::vector<TextureId> inputs_dumped_;  // this present's
     uint32_t input_draws_ = 0;              // this present's draws dumped
-    void dump_inputs(const char* outcome);  // after a draw
+    bool dump_inputs(const char* outcome);  // after a draw: whether its inputs were dumped (it's traced too)
     struct PendingDump {
         std::string name;
         TextureId id;
