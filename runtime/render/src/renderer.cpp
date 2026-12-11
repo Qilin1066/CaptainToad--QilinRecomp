@@ -765,6 +765,7 @@ bool Replayer::begin_pass() {
     pass_formats_ = {};
     pass_nvn_ = {};
     pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
+    pass_volume_ = false;
     for (size_t k = 0; k < count; ++k) {
         ca[k] = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
         Texture* t = colors[k];
@@ -790,6 +791,7 @@ bool Replayer::begin_pass() {
         pass_formats_[k] = t->gpu.format;
         pass_nvn_[k] = t->desc.nvn_format;
         pass_samples_ = t->gpu.samples;
+        pass_volume_ |= t->gpu.type == VK_IMAGE_TYPE_3D;
     }
     auto da = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
     const TargetExtent dat = depth ? target_view(depth->gpu, targets_.views[8]) : TargetExtent{};

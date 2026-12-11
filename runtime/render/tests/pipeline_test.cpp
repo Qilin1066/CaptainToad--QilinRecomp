@@ -505,6 +505,12 @@ void test_store(const std::filesystem::path& folder) {
         const VkPipeline pb = cs.graphics(*ct, b, waiting, retired);
         const PipelineStats cst = cs.stats();
         expect(pb && pb != pa && cst.waited == 0 && cst.skipped == 2, "closest: its own once built, and no draw waited");
+        // A draw that won't come again (into a 3D texture's slices) waits for its own pipeline, stand-in or not.
+        PipelineKey m = a;
+        m.blend[0] = {1, 1, 2, 1, 2, 1, 1, 0xF};
+        const VkPipeline pm = cs.graphics(*ct, m, waiting, retired, true);
+        expect(pm && !waiting && pm != pa && pm != pb && cs.stats().skipped == 2 && cs.stats().substituted == 1,
+               "must: built and waited for, not skipped nor stood in for");
         if (dev.library) {
             PipelineOptions lo = co;
             lo.folder = (folder / "store-inline").string();

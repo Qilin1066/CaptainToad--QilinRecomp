@@ -108,13 +108,13 @@ void Replayer::destroy_program_objects(Program& p) {
 
 // ---- pipelines --------------------------------------------------------------------------------------------------
 
-// The store's (built, or a stand-in while a worker builds it, or none: MissingPipeline). An optimized pipeline that
-// replaces a fast-linked one retires that one with the frame.
-VkPipeline Replayer::graphics_pipeline(Program& p, const PipelineKey& key, bool& waiting) {
+// The store's (built, or a stand-in while a worker builds it, or none: MissingPipeline; `must`: built, waited for).
+// An optimized pipeline that replaces a fast-linked one retires that one with the frame.
+VkPipeline Replayer::graphics_pipeline(Program& p, const PipelineKey& key, bool& waiting, bool must) {
     waiting = false;
     if (!p.shared) return VK_NULL_HANDLE;
     VkPipeline retired = VK_NULL_HANDLE;
-    const VkPipeline pl = store_->graphics(*p.shared, key, waiting, retired);
+    const VkPipeline pl = store_->graphics(*p.shared, key, waiting, retired, must);
     if (retired) cur_->retired_pipelines.push_back(retired);
     return pl;
 }

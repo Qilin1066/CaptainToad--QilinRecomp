@@ -389,7 +389,7 @@ private:
     void make_program(Program& p);
     void destroy_program_objects(Program& p);
     // `key`: canonical (pipeline_key.hpp). building: none to draw with yet (the draw is skipped).
-    VkPipeline graphics_pipeline(Program& p, const PipelineKey& key, bool& building);
+    VkPipeline graphics_pipeline(Program& p, const PipelineKey& key, bool& building, bool must = false);
     VkPipeline compute_pipeline(Program& p);
     VkSampler sampler(const SamplerDesc& d);
     VkImageView sample_view(Texture& t, const TextureView& view, uint32_t sampler_type, bool storage);
@@ -415,6 +415,7 @@ private:
     std::array<VkFormat, 9> pass_formats_{};
     std::array<uint32_t, 9> pass_nvn_{};  // the targets' NVN formats (the pipeline manifest's)
     VkSampleCountFlagBits pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
+    bool pass_volume_ = false;  // the open pass draws into a 3D texture's slices (drawn once: its draws wait)
     Rect scissor_{0, 0, UINT32_MAX, UINT32_MAX};
     SetViewport viewport_{0, 0, 0, 0};
     bool viewport_set_ = false;

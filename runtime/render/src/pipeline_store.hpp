@@ -212,8 +212,9 @@ public:
 
     // The pipeline for a draw (main thread; `key` canonical). VK_NULL_HANDLE: failed, or none to draw with yet
     // (`waiting`). `retired`: a pipeline this call replaced (an optimized link), to be destroyed once the GPU is done
-    // with it.
-    VkPipeline graphics(const ProgramTemplate& t, const PipelineKey& key, bool& waiting, VkPipeline& retired);
+    // with it. `must`: built (or waited for) whatever MissingPipeline says, for a draw that won't come again.
+    VkPipeline graphics(const ProgramTemplate& t, const PipelineKey& key, bool& waiting, VkPipeline& retired,
+                        bool must = false);
     VkPipeline compute(const ProgramTemplate& t);
 
     // Once a frame (main thread): the shader pack's prebuild when it is set, the periodic save.
