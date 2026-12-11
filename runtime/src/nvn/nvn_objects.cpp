@@ -22,6 +22,24 @@ std::map<uint64_t, std::unique_ptr<Object>>& objects() {
     return map;
 }
 
+namespace {
+constexpr uint64_t kTagMagic = 0x6a626f2d6e766e54ull;   // "Tnvn-obj"
+constexpr uint64_t kIdBase = 0x7000000000000000ull;     // above any guest address
+std::atomic<uint64_t> g_next_id{1};
+}  // namespace
+
+uint64_t tag_object(uint64_t guest) {
+    const uint64_t id = kIdBase + g_next_id++;
+    st<uint64_t>(guest, kTagMagic);
+    st<uint64_t>(guest + 8, id);
+    return id;
+}
+
+uint64_t object_id(uint64_t guest) {
+    if (guest && ld<uint64_t>(guest) == kTagMagic) return ld<uint64_t>(guest + 8);
+    return guest;
+}
+
 void destroy(uint64_t guest) {
     std::unique_ptr<Object> gone;  // destroyed outside the lock
     std::unique_lock lk(objects_lock());
@@ -264,7 +282,7 @@ void announce(uint64_t guest, const Texture& t, bool window) {
 }
 
 void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBuilder*)
-    const uint64_t guest = c.x[0], builder = c.x[1];
+    const uint64_t object = c.x[0], builder = c.x[1];
     Texture t;
     t.layout = texture_layout(c, builder);
     t.flags = uint32_t(driver(c, "nvnTextureBuilderGetFlags", {builder}));
@@ -272,36 +290,38 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
     t.offset = driver(c, "nvnTextureBuilderGetMemoryOffset", {builder});
     t.memory = pool_host(t.pool, t.offset);
     if (const auto* p = get<MemoryPool>(t.pool)) t.gpu = p->gpu + t.offset;
+    const uint64_t guest = tag_object(object);  // its id, which copies of the struct carry too
     if (g_trace)
-        log("nvn: texture %llx: target %u format %#x %ux%ux%u levels %u flags %x memory %llx size %llx",
-            static_cast<unsigned long long>(guest), t.layout.target, t.layout.format, t.layout.width,
-            t.layout.height, t.layout.depth, t.layout.levels, t.flags, static_cast<unsigned long long>(t.memory),
-            static_cast<unsigned long long>(t.layout.size));
+        log("nvn: texture %llx (id %llx): target %u format %#x %ux%ux%u levels %u flags %x memory %llx size %llx",
+            static_cast<unsigned long long>(object), static_cast<unsigned long long>(guest), t.layout.target,
+            t.layout.format, t.layout.width, t.layout.height, t.layout.depth, t.layout.levels, t.flags,
+            static_cast<unsigned long long>(t.memory), static_cast<unsigned long long>(t.layout.size));
     make<Texture>(guest) = t;
     announce(guest, t, false);
     c.x[0] = 1;
 }
 
 void TextureFinalize(CPU& c) {
-    render::destroy_texture(c.x[0]);
-    destroy(c.x[0]);
+    const uint64_t id = object_id(c.x[0]);
+    render::destroy_texture(id);
+    destroy(id);
 }
 
 // (const NVNtexture*, const NVNtextureView*, const NVNcopyRegion*, const void* data[, rowStride, imageStride]):
 // the driver tiles the texels into the texture's memory. Not done yet: the texture is only marked written.
-void TextureWriteTexels(CPU& c) { render::texture_written(c.x[0]); }
+void TextureWriteTexels(CPU& c) { render::texture_written(object_id(c.x[0])); }
 void TextureFlushTexels(CPU&) {}
 
 template <auto Field>
 void texture_get(CPU& c) {
-    const auto* t = get<Texture>(c.x[0]);
+    const auto* t = get<Texture>(object_id(c.x[0]));
     c.x[0] = t ? uint64_t(Field(*t)) : 0;
 }
 
 // NVNboolean (const NVNtexture*, const NVNtexture*)
 void TextureCompare(CPU& c) {
-    const auto* a = get<Texture>(c.x[0]);
-    const auto* b = get<Texture>(c.x[1]);
+    const auto* a = get<Texture>(object_id(c.x[0]));
+    const auto* b = get<Texture>(object_id(c.x[1]));
     c.x[0] = a && b ? a->memory == b->memory && a->layout.format == b->layout.format &&
                           a->layout.target == b->layout.target && a->layout.width == b->layout.width &&
                           a->layout.height == b->layout.height && a->layout.depth == b->layout.depth &&
@@ -328,7 +348,7 @@ void DescriptorPoolFinalize(CPU& c) { destroy(c.x[0]); }
 
 // nvnTexturePoolRegisterTexture / RegisterImage(pool, int id, const NVNtexture*, const NVNtextureView*)
 void TexturePoolRegister(CPU& c) {
-    const uint64_t pool = c.x[0], texture = c.x[2];
+    const uint64_t pool = c.x[0], texture = object_id(c.x[2]);
     const uint32_t id = uint32_t(c.x[1]);
     const render::TextureView view = read_view(c, c.x[3]);
     if (auto* d = get<DescriptorPool>(pool)) {
@@ -389,16 +409,16 @@ struct Sampler : Object {
 };
 
 void SamplerInitialize(CPU& c) {  // NVNboolean (NVNsampler*, const NVNsamplerBuilder*)
-    const uint64_t guest = c.x[0];
+    const uint64_t object = c.x[0];
     const render::SamplerDesc desc = read_sampler_builder(c, c.x[1]);
-    make<Sampler>(guest).desc = desc;
+    make<Sampler>(tag_object(object)).desc = desc;
     c.x[0] = 1;
 }
 
-void SamplerFinalize(CPU& c) { destroy(c.x[0]); }
+void SamplerFinalize(CPU& c) { destroy(object_id(c.x[0])); }
 
 render::SamplerDesc sampler_desc(uint64_t guest) {
-    const auto* s = get<Sampler>(guest);
+    const auto* s = get<Sampler>(object_id(guest));
     return s ? s->desc : render::SamplerDesc{};
 }
 
@@ -411,8 +431,8 @@ bool same(const render::SamplerDesc& a, const render::SamplerDesc& b) {
 }
 
 void SamplerCompare(CPU& c) {  // NVNboolean (const NVNsampler*, const NVNsampler*)
-    const auto* a = get<Sampler>(c.x[0]);
-    const auto* b = get<Sampler>(c.x[1]);
+    const auto* a = get<Sampler>(object_id(c.x[0]));
+    const auto* b = get<Sampler>(object_id(c.x[1]));
     c.x[0] = a && b ? same(a->desc, b->desc) : a == b;
 }
 

@@ -260,8 +260,8 @@ void record(CPU& c, render::Command command) { nvn::record(c.x[0], std::move(com
 void SetRenderTargets(CPU& c) {
     render::SetRenderTargets t;
     for (uint32_t k = 0; k < std::min<uint32_t>(uint32_t(c.x[1]), 8); k++)
-        t.colors.push_back(c.x[2] ? ld<uint64_t>(c.x[2] + 8 * k) : 0);
-    t.depth = c.x[4];
+        t.colors.push_back(c.x[2] ? object_id(ld<uint64_t>(c.x[2] + 8 * k)) : 0);
+    t.depth = object_id(c.x[4]);
     record(c, std::move(t));
 }
 
@@ -317,7 +317,7 @@ void CopyTextureToTexture(CPU& c) {
         return render::Rect{ld<int32_t>(r), ld<int32_t>(r + 4), ld<uint32_t>(r + 12), ld<uint32_t>(r + 16)};
     };
     if (!c.x[3] || !c.x[6]) return;
-    record(c, render::CopyTexture{c.x[1], c.x[4], view_level(c, c.x[2]), view_level(c, c.x[5]), region(c.x[3]),
+    record(c, render::CopyTexture{object_id(c.x[1]), object_id(c.x[4]), view_level(c, c.x[2]), view_level(c, c.x[5]), region(c.x[3]),
                                   region(c.x[6])});
 }
 
@@ -377,7 +377,7 @@ void WindowInitialize(CPU& c) {  // NVNboolean (NVNwindow*, const NVNwindowBuild
     const uint64_t guest = c.x[0], builder = c.x[1];
     auto& w = make<Window>(guest);
     const int n = int(driver(c, "nvnWindowBuilderGetNumTextures", {builder}));
-    for (int k = 0; k < n; k++) w.textures.push_back(driver(c, "nvnWindowBuilderGetTexture", {builder, uint64_t(k)}));
+    for (int k = 0; k < n; k++) w.textures.push_back(object_id(driver(c, "nvnWindowBuilderGetTexture", {builder, uint64_t(k)})));
     w.active = int(driver(c, "nvnWindowBuilderGetNumActiveTextures", {builder}));
     if (w.active <= 0 || w.active > n) w.active = n;
     w.interval = int(driver(c, "nvnWindowBuilderGetPresentInterval", {builder}));
