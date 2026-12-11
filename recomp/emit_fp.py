@@ -88,9 +88,13 @@ class FpOps:
     def fma(self, i, ops, kind):
         d, n, m, a = (self.regop(i, o) for o in ops[:4])
         N, M, Aa = self.fr(n), self.fr(m), self.fr(a)
-        e = {"fmadd": f"std::fma({N}, {M}, {Aa})", "fmsub": f"std::fma(-({N}), {M}, {Aa})",
-             "fnmadd": f"std::fma(-({N}), {M}, -({Aa}))", "fnmsub": f"std::fma({N}, {M}, -({Aa}))"}[kind]
+        fma = self.fma_fn()
+        e = {"fmadd": f"{fma}({N}, {M}, {Aa})", "fmsub": f"{fma}(-({N}), {M}, {Aa})",
+             "fnmadd": f"{fma}(-({N}), {M}, -({Aa}))", "fnmsub": f"{fma}({N}, {M}, -({Aa}))"}[kind]
         return self.fw(d, e)
+
+    def fma_fn(self):
+        return "nx::fma" if self.opts.fast_fp else "std::fma"
 
     def i_fmadd(self, f, i, ops):
         return self.fma(i, ops, "fmadd")
@@ -141,7 +145,8 @@ class FpOps:
         n = self.regop(i, ops[0])
         b = "0.0" if ops[1].type == A.ARM64_OP_FP or (ops[1].type == A.ARM64_OP_IMM) else self.fr(self.regop(i, ops[1]))
         ty = "float" if n.kind in ("s", "h") else "double"
-        return f"nx::fcmp<{ty}>(c, {self.fr(n)}, {ty}({b}));"
+        lz = self.set_lazy(i, "fcmp", ty, self.fr(n), f"{ty}({b})")
+        return lz + f"nx::fcmp<{ty}>(c, {self.fr(n)}, {ty}({b}));"
 
     i_fcmpe = i_fcmp
 
@@ -193,7 +198,8 @@ class FpOps:
         v = self.fr(n)
         if len(ops) > 2:  # fixed point
             v = f"({v}) * {float(2 ** ops[2].imm)!r}"
-        v = {"z": f"std::trunc({v})", "m": f"std::floor({v})", "p": f"std::ceil({v})",
+        # fcvtz*: the conversion itself truncates, and fcvt_sat saturates the same with or without std::trunc.
+        v = {"z": v if self.opts.fast_fp else f"std::trunc({v})", "m": f"std::floor({v})", "p": f"std::ceil({v})",
              "a": f"nx::round_away({v})", "n": f"nx::round_even({v})"}[rnd]
         t = f"{s(d.bits) if signed else u(d.bits)}"
         if not d.gp:  # fcvtzs s0, s1: the integer stays in the SIMD register

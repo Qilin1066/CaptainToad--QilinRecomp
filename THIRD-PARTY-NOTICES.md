@@ -29,6 +29,8 @@ Libraries the build fetches (pinned, never committed) carry their own licences i
 | FXAA, the algorithm only (written here from its published description; no code taken): luma edge detection against the neighbourhood's contrast, the edge's direction from second differences, the search for both ends of the edge, the resample across it by the distance to the nearer end, the sub-pixel blend | FXAA 3.11, Timothy Lottes, NVIDIA (2011), as published in `Fxaa3_11.h` | Copyright (c) 2010, 2011 NVIDIA Corporation (the reference source) | none: no code or text of it is copied (its header reserves all rights and grants no licence, so nothing is taken from it) | `runtime/post/shaders/fxaa.frag`, `runtime/post/src/post_spv.inc` (compiled from it) |
 | Pipelines built ahead and on worker threads, adapted (rewritten here): a worker pool with a queue for draws waiting before one for building ahead, a draw skipped while its pipeline builds, a VkPipelineCache kept on disk under the device's name and saved off the drawing thread when it grew | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` (`runtime/src/nvn/nvn_pipeline_async.cpp`, `nvn_pipeline_async.h`, `nvn_pipeline_cache.cpp`) | Copyright (c) 2026 vfjoo888 | MIT | `runtime/render/src/pipeline_async.cpp`, `runtime/render/src/pipeline_cache.cpp`, `runtime/render/src/pipeline_store.hpp` |
 | Dynamic state delta, adapted (rewritten here): the values of the dynamic states the command buffer holds after a draw, kept until a new command buffer or a pipeline with other dynamic states, and only the changed ones recorded | https://github.com/captainj-sparrow/astral-chain-pc-recomp @ `3ed463db9feab4695c5b4cd99a5cffced3282d4b` (`runtime/vk_pipeline.c` vk_pipeline_set_dynamic_delta), after https://github.com/valentderah/totk-pc-recomp @ `752e15bcc7236f1fdefa3b3436a6b80842b29d26` (`runtime/vk_pipeline.c` vk_pipeline_set_dynamic_delta, dyn_vals) | Copyright (c) 2026 Valiantsin Dzerakh | MIT | `runtime/render/src/dynamic_state.hpp`, `runtime/render/src/dynamic_state.cpp`, `runtime/render/src/draw.cpp` (its use) |
+| Guest registers in C++ locals, adapted (written here for this lifter's C++ output, and extended to the general registers and NZCV): the per-function rewrite with loads at entry, stores of the changed registers before calls and returns and reloads after calls, an option that trusts the calling convention's callee-saved registers, and the per-function differential test of the plain and the rewritten form | https://github.com/valentderah/totk-pc-recomp @ `eb8c7ea88897e387947a6925fd386d78e461b6a6` and `44bc5887f08780209497e51343a5107ad8cb8a32` (`recomp/vlocals.py`, `recomp/gen.py`, `tests/diff/func.py`), `520e80eb18b4817752fe83ae5ccab748a322eaf1` (`runtime/simd.h`) | Copyright (c) 2026 Valiantsin Dzerakh | MIT | `recomp/locals.py`, `recomp/abi.py`, `tools/bench/`, `tools/tests/lifter_opt_test.py` |
+| Single-precision fused multiply-add from one double product and sum, with the correction of halfway and inexact-underflow cases (adapted: the correction falls back to `std::fma`) | musl `src/math/fmaf.c`, https://git.musl-libc.org/cgit/musl, as mirrored at https://github.com/kraj/musl @ `48a619cad667c26e868dbaa5e556c4f0280b86a2` | Copyright © 2005-2020 Rich Felker, et al. | MIT | `runtime/include/nx/cpu.h` (`nx::fma`) |
 
 Changes made here: the other games' code patches, their helpers and the comments about them are removed; the runtime files take the platform layer, process information and module loading written here, and portable atomics; and the content check lists this game's file types and this project's generated-code marker.
 
@@ -138,6 +140,31 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+### musl (MIT)
+
+```
+Copyright © 2005-2020 Rich Felker, et al.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
 ### MacNativeGames (MIT)

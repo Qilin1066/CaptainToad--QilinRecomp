@@ -21,6 +21,22 @@ to the functions the engine hooks take over go through the dispatch table):
 | `table.cpp` | `nx::ModuleInfo` (`runtime/include/nx/module.h`): functions by offset, relocations, symbols, init arrays, segments |
 | `report.txt` | coverage: unhandled instructions (0 for Captain Toad 1.3.0), unresolved indirect branches |
 
+Optimisations of the generated code (`recomp.emit.Options`), on by default, each one turned off with
+`--no-<name>` and all of them with `--plain` (every register in `nx::CPU`, the form to compare against when one is
+suspected):
+
+| Option | What |
+|---|---|
+| `--locals`, `--vlocals`, `--flags-locals` | X, V registers and NZCV in C++ locals (`recomp/locals.py`); `nx::CPU` is brought up to date before calls and returns with the registers changed since, and read back after calls |
+| `--trust-abi` | callees keep x19-x29, SP and d8-d15 and do not read what they do not take as arguments, except the functions `recomp/abi.py` finds that do not |
+| `--lazy-flags` | a compare or flag-setting instruction whose flags only feed the next condition keeps its operands; the condition is computed from them (`a < b`) |
+| `--fast-fp` | `nx::fma` for fused multiply-adds (no library call on x86 without FMA), float to integer conversion without `std::trunc` |
+| `--inline-dispatch` (off unless asked) | `blr`/`br` through `nx::call_inline`: the table of `nx::dispatch_modules[0]` looked up in place, `nx::call` for everything else; the runtime fills `nx::dispatch_modules` when it loads the modules |
+
+The generated code is the same machine behaviour either way: `tools/tests/lifter_opt_test.py` runs every instruction
+form and flag sequence both ways on random states and compares, and `tools/bench/` (`lift_bench.py`, `bench_main.cpp`,
+`sample.py`) does the same for chosen and random functions of the game, and times them.
+
 Bases: `main` at `0x4000000000`, `sdk` at `0x4010000000` (the reference layout; `NX_BASE`, below, moves both
 together per host). The generated code is C++ and is compiled as C++23 with `-O2` (MSVC: Clang only; it uses GNU
 extensions). It is derived from the game: it never enters the repository and only the runtime owner's build links

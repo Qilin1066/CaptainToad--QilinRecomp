@@ -432,4 +432,6 @@ endif()
 if(Python3_FOUND)
     add_test(NAME toad_switch_formats_test
              COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/switch_formats_test.py)
+    add_test(NAME toad_lifter_opt_test
+             COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/lifter_opt_test.py)
 endif()

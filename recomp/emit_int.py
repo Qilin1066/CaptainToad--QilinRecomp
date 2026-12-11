@@ -46,7 +46,8 @@ class IntOps:
         b = self.shifted(i, ops[2], bits)
         if setflags:
             fn = "adds" if op == "+" else "subs"
-            return d.w(f"nx::{fn}{bits}(c, {a}, {b})" if op == "-" else f"nx::adds{bits}(c, {a}, {b}, 0)")
+            lz = self.set_lazy(i, "add" if op == "+" else "sub", bits, a, b)
+            return lz + d.w(f"nx::{fn}{bits}(c, {a}, {b})" if op == "-" else f"nx::adds{bits}(c, {a}, {b}, 0)")
         return d.w(f"{u(bits)}({a}) {op} {b}")
 
     def i_add(self, f, i, ops):
@@ -68,12 +69,14 @@ class IntOps:
     def i_cmp(self, f, i, ops):
         n = self.regop(i, ops[0])
         bits = 64 if n.bits == 64 else 32
-        return f"nx::subs{bits}(c, {n.r()}, {self.shifted(i, ops[1], bits)});"
+        b = self.shifted(i, ops[1], bits)
+        return self.set_lazy(i, "sub", bits, n.r(), b) + f"nx::subs{bits}(c, {n.r()}, {b});"
 
     def i_cmn(self, f, i, ops):
         n = self.regop(i, ops[0])
         bits = 64 if n.bits == 64 else 32
-        return f"nx::adds{bits}(c, {n.r()}, {self.shifted(i, ops[1], bits)}, 0);"
+        b = self.shifted(i, ops[1], bits)
+        return self.set_lazy(i, "add", bits, n.r(), b) + f"nx::adds{bits}(c, {n.r()}, {b}, 0);"
 
     def i_neg(self, f, i, ops):
         d = self.regop(i, ops[0])
@@ -84,7 +87,8 @@ class IntOps:
 
     def i_negs(self, f, i, ops):
         d = self.regop(i, ops[0])
-        return d.w(f"nx::subs{d.bits}(c, 0, {self.shifted(i, ops[1], d.bits)})")
+        b = self.shifted(i, ops[1], d.bits)
+        return self.set_lazy(i, "sub", d.bits, "0", b) + d.w(f"nx::subs{d.bits}(c, 0, {b})")
 
     def i_adc(self, f, i, ops):
         d = self.regop(i, ops[0])
@@ -113,7 +117,7 @@ class IntOps:
             b = f"{u(bits)}(~{b})"
         v = f"{u(bits)}({expr.format(a=a, b=b)})"
         if setflags:
-            return f"{{ {u(bits)} r = {v}; nx::logic{bits}(c, r); {d.w('r')} }}"
+            return f"{{ {u(bits)} r = {v}; {self.set_lazy(i, 'logic', bits, 'r')}nx::logic{bits}(c, r); {d.w('r')} }}"
         return d.w(v)
 
     def i_and(self, f, i, ops):
@@ -157,7 +161,10 @@ class IntOps:
     def i_tst(self, f, i, ops):
         n = self.regop(i, ops[0])
         bits = n.bits
-        return f"nx::logic{bits}(c, {u(bits)}({n.r()} & {self.shifted(i, ops[1], bits)}));"
+        v = f"{u(bits)}({n.r()} & {self.shifted(i, ops[1], bits)})"
+        if self.opts.lazy_flags:
+            return f"{{ {u(bits)} r = {v}; {self.set_lazy(i, 'logic', bits, 'r')}nx::logic{bits}(c, r); }}"
+        return f"nx::logic{bits}(c, {v});"
 
     def i_mvn(self, f, i, ops):
         d = self.regop(i, ops[0])

@@ -1,6 +1,12 @@
 """Recompile an NSO module to C++.
 
 Usage: python -m recomp <module.nso> <out dir> --name main --base 0x4000000000 [--only 0xADDR ...]
+       [--plain] [--no-locals] [--no-vlocals] [--no-flags-locals] [--no-lazy-flags] [--no-trust-abi] [--no-fast-fp]
+       [--inline-dispatch]
+
+The optimisations (emit.Options) are on by default; --plain turns them all off (every register in nx::CPU, the
+form to compare against when one is suspected), and each --no-<name> turns one off. --inline-dispatch (indirect calls through
+nx::dispatch_modules, which the runtime fills) is off unless asked for.
 
 Writes (all symbols are prefixed with the module name, so several modules link into one program):
   funcs.h         NXB (the module's load address) and declarations of every recompiled function
@@ -14,7 +20,7 @@ import io
 import os
 import time
 
-from . import analysis, emit, nso
+from . import abi, analysis, emit, nso
 
 INSNS_PER_FILE = 12000
 
@@ -54,6 +60,10 @@ def main():
     ap.add_argument("--dispatched", default=None,
                     help="file of module offsets (first word of each line; # comments) whose direct calls go "
                          "through the dispatch table, so the runtime can take them over")
+    ap.add_argument("--plain", action="store_true", help="no optimisations: every register in nx::CPU")
+    for k, what in emit.Options.NAMES.items():
+        ap.add_argument(f"--{k.replace('_', '-')}", dest=k, action=argparse.BooleanOptionalAction, default=None,
+                        help=f"{what} (default on)")
     args = ap.parse_args()
     base = int(args.base, 0)
     name = args.name
@@ -64,7 +74,17 @@ def main():
     print(f"analysis: {len(an.functions)} functions, {len(an.jump_tables)} jump tables ({time.time() - t:.1f}s)")
 
     os.makedirs(args.out, exist_ok=True)
-    e = emit.Emitter(an, prefix=name)
+    opts = emit.Options(**{k: (getattr(args, k) if getattr(args, k) is not None else
+                               not args.plain and k not in emit.Options.OPT_IN)
+                           for k in emit.Options.NAMES})
+    summary = None
+    if opts.trust_abi or opts.flags_locals:
+        summary = abi.summarize(an)
+        print(f"abi: {sum(1 for f in summary.info.values() if f.livein_x or f.np_x or f.livein_v or f.np_v)} "
+              f"functions outside the calling convention, {sum(1 for f in summary.info.values() if f.flags_in)} "
+              f"read NZCV on entry ({time.time() - t:.1f}s)")
+    print(f"options: {opts}")
+    e = emit.Emitter(an, prefix=name, opts=opts, abi=summary)
     if args.dispatched:
         with open(args.dispatched) as f:
             for line in f:
