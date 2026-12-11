@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #include <nx/runtime.h>
 
@@ -132,6 +133,7 @@ void log_stats(FramePump::Stats& total, uint64_t& logged) {
     total.render_us_max = std::max(total.render_us_max, s.render_us_max);
     total.aux_underruns += s.aux_underruns;
     total.late_updates += s.late_updates;
+    total.hurried += s.hurried;
     total.stalled += s.stalled;
     total.starved += s.starved;
     total.resyncs += s.resyncs;
@@ -141,13 +143,13 @@ void log_stats(FramePump::Stats& total, uint64_t& logged) {
     const double peak_db = s.peak > 0 ? 20.0 * std::log10(double(s.peak) / 32768.0) : -999.0;
     nx::log("audio: %llu frames: render avg %.0f us max %.0f us (%.1f%% of a frame), voices/frame %.1f, peak %.1f dBFS, "
             "aux underruns %llu, buffers %llu, starved voices %llu; paced %llu stalled %llu late updates %llu; "
-            "late by %.0f us at most, resyncs %llu",
+            "late by %.0f us at most, resyncs %llu, hurried %llu",
             static_cast<unsigned long long>(s.frames), avg, s.render_us_max, 100.0 * avg / frame_us,
             double(s.voices) / double(s.frames), peak_db, static_cast<unsigned long long>(s.aux_underruns),
             static_cast<unsigned long long>(s.buffers), static_cast<unsigned long long>(s.starved),
             static_cast<unsigned long long>(s.paced),
             static_cast<unsigned long long>(s.stalled), static_cast<unsigned long long>(s.late_updates), s.late_us_max,
-            static_cast<unsigned long long>(s.resyncs));
+            static_cast<unsigned long long>(s.resyncs), static_cast<unsigned long long>(s.hurried));
     if (++logged % 10 == 0)
         nx::log("audio: so far %llu frames (%.1f s): render avg %.0f us max %.0f us, aux underruns %llu, starved voices "
                 "%llu, stalled %llu, late updates %llu, late by %.0f us at most, resyncs %llu",
@@ -278,7 +280,51 @@ void hAcquireMemoryPool(CPU& c) { ret_bool(c, AcquireMemoryPool(p<AudioRendererC
 void hReleaseMemoryPool(CPU& c) { ReleaseMemoryPool(p<AudioRendererConfig>(c.x[0]), p<MemoryPoolType>(c.x[1])); }
 void hRequestAttachMemoryPool(CPU& c) { ret_bool(c, RequestAttachMemoryPool(p<MemoryPoolType>(c.x[0]))); }
 void hRequestDetachMemoryPool(CPU& c) { ret_bool(c, RequestDetachMemoryPool(p<MemoryPoolType>(c.x[0]))); }
-void hIsMemoryPoolAttached(CPU& c) { ret_bool(c, IsMemoryPoolAttached(p<MemoryPoolType>(c.x[0]))); }
+// A game polls this after a RequestAttach (sead's effects spin on it): the attach comes with the sound thread's next
+// update, so the pump is hurried (FramePump::hurry_pulse) while it polls one not yet there.
+void hIsMemoryPoolAttached(CPU& c) {
+    const auto* pool = p<MemoryPoolType>(c.x[0]);
+    const MemoryPoolState state = GetMemoryPoolState(pool);
+    if (state == MemoryPoolState_RequestAttach || state == MemoryPoolState_RequestDetach) pump().hurry_pulse();
+    ret_bool(c, IsMemoryPoolAttached(pool));
+}
+
+// nn::os::ReceiveMessageQueue: the SDK's own, run as it is, hurrying the pump while it waits when called from nn::atk's
+// CommandManager::WaitCommandReply: a game thread waiting for the sound thread to answer a command (atk's effects
+// clear that way, one round trip each: 5-15 ms of a frame on a scene change without the hurry).
+constexpr const char* kReceiveMessageQueue = "_ZN2nn2os19ReceiveMessageQueueEPmPNS0_16MessageQueueTypeE";
+constexpr const char* kWaitCommandReply = "_ZN2nn3atk6detail14CommandManager16WaitCommandReplyEj";
+
+// [start, end) of the guest function `name` defines; {0, 0} when no module has it.
+std::pair<uint64_t, uint64_t> function_range(const char* name) {
+    const uint64_t a = nx::find_symbol(name);
+    const nx::LoadedModule* m = a ? nx::module_at(a) : nullptr;
+    if (!m) return {0, 0};
+    for (size_t k = 0; k < m->info->symbol_count; k++) {
+        const nx::Symbol& sym = m->info->symbols[k];
+        if (m->info->base + sym.value == a && std::strcmp(sym.name, name) == 0) return {a, a + sym.size};
+    }
+    return {0, 0};
+}
+
+void hReceiveMessageQueue(CPU& c) {
+    static const uint64_t real = nx::find_symbol(kReceiveMessageQueue);
+    static const std::pair<uint64_t, uint64_t> waiter = function_range(kWaitCommandReply);
+    if (!real) nx::fatal("audio: %s not found", kReceiveMessageQueue);
+    const uint64_t from = c.x[30];
+    struct Hurry {  // (ended however the call ends)
+        bool on;
+        explicit Hurry(bool h) : on(h) {
+            if (on) pump().hurry_begin();
+        }
+        ~Hurry() {
+            if (on) pump().hurry_end();
+        }
+        Hurry(const Hurry&) = delete;
+        Hurry& operator=(const Hurry&) = delete;
+    } hurry(from >= waiter.first && from < waiter.second);
+    nx::call(c, real);
+}
 void hGetMemoryPoolState(CPU& c) { ret(c, uint64_t(uint32_t(GetMemoryPoolState(p<MemoryPoolType>(c.x[0]))))); }
 
 // ---- mixes ----
@@ -466,6 +512,7 @@ NX_HLE("_ZN2nn5audio23RequestAttachMemoryPoolEPNS0_14MemoryPoolTypeE", hRequestA
 NX_HLE("_ZN2nn5audio23RequestDetachMemoryPoolEPNS0_14MemoryPoolTypeE", hRequestDetachMemoryPool);
 NX_HLE("_ZN2nn5audio20IsMemoryPoolAttachedEPKNS0_14MemoryPoolTypeE", hIsMemoryPoolAttached);
 NX_HLE("_ZN2nn5audio18GetMemoryPoolStateEPKNS0_14MemoryPoolTypeE", hGetMemoryPoolState);
+NX_HLE(kReceiveMessageQueue, hReceiveMessageQueue);
 NX_HLE("_ZN2nn5audio15AcquireFinalMixEPNS0_19AudioRendererConfigEPNS0_12FinalMixTypeEi", hAcquireFinalMix);
 NX_HLE("_ZN2nn5audio15ReleaseFinalMixEPNS0_19AudioRendererConfigEPNS0_12FinalMixTypeE", hReleaseFinalMix);
 NX_HLE("_ZN2nn5audio13AcquireSubMixEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeEii", hAcquireSubMix);

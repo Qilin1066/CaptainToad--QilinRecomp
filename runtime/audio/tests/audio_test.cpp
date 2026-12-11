@@ -851,6 +851,61 @@ void test_paced_pump() {
     pump.set_pace(nullptr);
 }
 
+// Hurried (a game thread waits for its sound thread): frames come as soon as the client has answered the one before,
+// up to kHurryAhead ahead of their time or of the guest's; unanswered, a frame keeps its time; the clock keeps its count.
+void test_pump_hurry() {
+    using clock = std::chrono::steady_clock;
+    using ms = std::chrono::duration<double, std::milli>;
+    FramePump pump([](const int16_t*, size_t, int, unsigned) {}, nullptr);
+    pump.attach();
+    Fixture f;
+    f.update();
+    // `n` frames, the client answering each when `answer`: the time the ticks took (the client's updates not counted).
+    auto frames = [&](int n, bool answer) {
+        double ticks = 0;
+        for (int i = 0; i < n; i++) {
+            const auto t0 = clock::now();
+            pump.tick(true);
+            ticks += ms(clock::now() - t0).count();
+            if (answer) f.update();
+        }
+        return ticks;
+    };
+    frames(1, true);  // the clock starts: frame k (from 1) is due k * 5 ms on
+    pump.take_stats();
+    pump.hurry_begin();
+    const auto start = clock::now();
+    auto since = [&] { return ms(clock::now() - start).count(); };
+    const double first = frames(4, true);  // due within kHurryAhead (20 ms): at once
+    FramePump::Stats s = pump.take_stats();
+    CHECK(first < 8.0 && s.hurried == 4, "four hurried frames took %.1f ms, hurried %llu", first,
+          static_cast<unsigned long long>(s.hurried));
+    frames(1, false);  // due at 25 ms: no more than kHurryAhead early
+    CHECK(since() >= 4.5, "the fifth frame came at %.1f ms", since());
+    frames(1, true);  // due at 30 ms and the client has not answered the fifth: it keeps its time
+    CHECK(since() >= 29.5, "an unanswered frame came at %.1f ms", since());
+    pump.hurry_end();
+    frames(4, true);  // back at the rate: due at 35 to 50 ms
+    CHECK(since() >= 49.5, "after the hurry, at %.1f ms", since());
+    pump.take_stats();
+    pump.hurry_pulse();
+    frames(1, true);  // a pulse hurries the next frame
+    s = pump.take_stats();
+    CHECK(s.hurried == 1 || since() >= 54.5, "a pulse: hurried %llu", static_cast<unsigned long long>(s.hurried));
+
+    // Paced (a replay): up to kHurryAhead past the guest's time, then the guest's time again.
+    pump.set_pace([] { return 1.0 / 60.0; }, std::chrono::milliseconds(2000));  // 800 samples: three frames
+    f.update();
+    pump.take_stats();
+    pump.hurry_begin();
+    const double paced = frames(7, true);  // three by the guest's time, four (960 samples) hurried
+    s = pump.take_stats();
+    CHECK(paced < 15.0 && s.hurried == 4 && s.paced == 7, "paced and hurried: %.1f ms, hurried %llu paced %llu", paced,
+          static_cast<unsigned long long>(s.hurried), static_cast<unsigned long long>(s.paced));
+    pump.hurry_end();
+    pump.set_pace(nullptr);
+}
+
 struct Test {
     const char* name;
     void (*fn)();
@@ -876,6 +931,7 @@ const Test kTests[] = {
     {"stream_blocks", test_stream_blocks},
     {"wav", test_wav},
     {"paced_pump", test_paced_pump},
+    {"pump_hurry", test_pump_hurry},
 };
 
 }  // namespace
