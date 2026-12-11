@@ -305,6 +305,20 @@ void PipelineStore::shutdown() {
     queue_->stop();  // (builds running finish; the queued ones are dropped)
     if (recording_) write_manifest();
     {
+        const PipelineStats s = stats();
+        std::fprintf(stderr,
+                     "render: pipelines: %llu frames, %llu waited for a compile (%llu waits, worst stall %.2f ms), %llu "
+                     "incomplete; worst frame %.1f ms; built %llu, skipped %llu draws, stood in %llu, linked at the "
+                     "draw %llu; built ahead %llu of %llu in %.2f s; dynamic states %#x\n",
+                     static_cast<unsigned long long>(s.frames), static_cast<unsigned long long>(s.waited_frames),
+                     static_cast<unsigned long long>(s.waited), s.worst_stall_ms,
+                     static_cast<unsigned long long>(s.incomplete_frames), s.worst_frame_ms,
+                     static_cast<unsigned long long>(s.graphics), static_cast<unsigned long long>(s.skipped),
+                     static_cast<unsigned long long>(s.substituted), static_cast<unsigned long long>(s.inline_links),
+                     static_cast<unsigned long long>(s.prebuild_done), static_cast<unsigned long long>(s.prebuild_jobs),
+                     s.prebuild_ms / 1000.0, s.dynamic_caps);
+    }
+    {
         std::lock_guard lock(mutex_);
         save_stop_ = true;
     }
@@ -751,7 +765,7 @@ VkPipeline PipelineStore::build_linked(const ProgramTemplate& t, const PipelineK
 
 // ---- compute pipelines ------------------------------------------------------------------------------------------
 
-VkPipeline PipelineStore::compute(const ProgramTemplate& t) {
+VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
     ComputeEntry* e = nullptr;
     bool created = false;
     {
@@ -763,6 +777,17 @@ VkPipeline PipelineStore::compute(const ProgramTemplate& t) {
     }
     if (created) record(t, nullptr);
     if (e->state.load(std::memory_order_acquire) == 2) return e->pipeline;
+    // A dispatch can't be skipped or drawn with a stand-in: its pipeline is built (or waited for) here. Building ahead
+    // does every compute program first, so this is only a dispatch in the first moments of a first start.
+    const auto t_wait = Clock::now();
+    struct Waited {
+        PipelineStore& s;
+        bool on;
+        Clock::time_point t0;
+        ~Waited() {
+            if (on) s.waited_.add(ns_since(t0));
+        }
+    } waited{*this, draw, t_wait};
     int free = 0;
     if (e->state.compare_exchange_strong(free, 1)) {
         const auto t0 = Clock::now();

@@ -214,7 +214,8 @@ public:
     // (`waiting`). `retired`: a pipeline this call replaced (an optimized link), to be destroyed once the GPU is done
     // with it.
     VkPipeline graphics(const ProgramTemplate& t, const PipelineKey& key, bool& waiting, VkPipeline& retired);
-    VkPipeline compute(const ProgramTemplate& t);
+    // `draw`: for a dispatch (the draw thread), which counts as a wait when it isn't built yet.
+    VkPipeline compute(const ProgramTemplate& t, bool draw = false);
 
     // Once a frame (main thread): the shader pack's prebuild when it is set, the periodic save.
     void tick();

@@ -119,7 +119,7 @@ VkPipeline Replayer::graphics_pipeline(Program& p, const PipelineKey& key, bool&
     return pl;
 }
 
-VkPipeline Replayer::compute_pipeline(Program& p) { return p.shared ? store_->compute(*p.shared) : VK_NULL_HANDLE; }
+VkPipeline Replayer::compute_pipeline(Program& p) { return p.shared ? store_->compute(*p.shared, true) : VK_NULL_HANDLE; }
 
 // While pipelines are built ahead: a bar along the bottom of the picture, white for what's done over dark grey (a
 // copy of pixels into the image, so no pipeline of its own). 8-bit RGBA and BGRA pictures only.
