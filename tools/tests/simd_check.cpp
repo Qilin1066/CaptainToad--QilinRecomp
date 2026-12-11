@@ -103,8 +103,6 @@ void one(const nx::V128& a, const nx::V128& b, const nx::V128& o) {
     check("vfrsqrts", nx::vfrsqrts<N>(a, b), lanes([&](int k) { return nx::frsqrts(a.f32[k], b.f32[k]); }), a, b, o);
     check("vfrecps", nx::vfrecps<N>(a, b), lanes([&](int k) { return nx::frecps(a.f32[k], b.f32[k]); }), a, b, o);
     check("vfsqrt", nx::vfsqrt<N>(a), lanes([&](int k) { return std::sqrt(a.f32[k]); }), a, b, o);
-    check("vfrsqrte", nx::vfrsqrte<N>(a), lanes([&](int k) { return 1.0f / std::sqrt(a.f32[k]); }), a, b, o);
-    check("vfrecpe", nx::vfrecpe<N>(a), lanes([&](int k) { return 1.0f / a.f32[k]; }), a, b, o);
     nx::V128 t;
     for (int k = 0; k < 4; k++) t.u32[k] = uint32_t(next());
     nx::V128 idx;

@@ -365,7 +365,7 @@ class NeonWideOps:
         return self.v_un(i, ops, "a < 0 ? -a : a", signed=True)
 
     def i_frecpe(self, f, i, ops):
-        return self.simd_un(i, ops, "vfrecpe") or self.fun(i, ops, "1.0f / a")
+        return self.fun(i, ops, "1.0f / a")
 
     def i_frsqrte(self, f, i, ops):
-        return self.simd_un(i, ops, "vfrsqrte") or self.fun(i, ops, "1.0f / std::sqrt(a)")
+        return self.fun(i, ops, "1.0f / std::sqrt(a)")

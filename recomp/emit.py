@@ -5,7 +5,6 @@ branches are gotos, jump tables are switches over the computed target, calls are
 known and go through nx::call otherwise. Instructions we do not handle become nx::unimpl traps and are counted.
 """
 import collections
-import os
 import re
 import struct
 
@@ -41,7 +40,8 @@ SYSREG_FPSR = 0xDA21
 SYSREG_NZCV = 0xDA10
 
 # --call-heavy-plain: fewer instructions than this per call and the function keeps its registers in nx::CPU.
-CALL_HEAVY = int(os.environ.get("NX_CALL_HEAVY", "12"))
+# Measured on the bench sample (tools/bench/sample.py): 12 left the fewest functions below 0.9x; 6 and 24 more.
+CALL_HEAVY = 12
 
 FLAG_WRITERS = frozenset({
     "adds", "subs", "cmp", "cmn", "tst", "ands", "bics", "adcs", "sbcs", "negs", "ngcs", "ccmp", "ccmn", "fcmp",

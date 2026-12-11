@@ -82,6 +82,38 @@ NX_INLINE V128 st(float32x4_t x) {
 }
 #endif
 
+// The lane forms through the scalar helpers. Out of line where they are the rare path, so the common one stays small
+// at each of the many call sites.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define NX_SIMD_COLD __declspec(noinline)
+#else
+#define NX_SIMD_COLD __attribute__((noinline, cold))
+#endif
+template <int N>
+NX_INLINE V128 fma_lanes(V128 o, V128 a, V128 b) {
+    V128 r = vzero();
+    for (int k = 0; k < N; k++) r.f32[k] = nx::fma(a.f32[k], b.f32[k], o.f32[k]);
+    return r;
+}
+template <int N>
+NX_INLINE V128 frsqrts_lanes(V128 a, V128 b) {
+    V128 r = vzero();
+    for (int k = 0; k < N; k++) r.f32[k] = nx::frsqrts(a.f32[k], b.f32[k]);
+    return r;
+}
+template <int N>
+NX_INLINE V128 frecps_lanes(V128 a, V128 b) {
+    V128 r = vzero();
+    for (int k = 0; k < N; k++) r.f32[k] = nx::frecps(a.f32[k], b.f32[k]);
+    return r;
+}
+template <int N>
+NX_SIMD_COLD V128 fma_lanes_cold(V128 o, V128 a, V128 b) { return fma_lanes<N>(o, a, b); }
+template <int N>
+NX_SIMD_COLD V128 frsqrts_lanes_cold(V128 a, V128 b) { return frsqrts_lanes<N>(a, b); }
+template <int N>
+NX_SIMD_COLD V128 frecps_lanes_cold(V128 a, V128 b) { return frecps_lanes<N>(a, b); }
+
 }  // namespace simd_detail
 
 // Lane `idx` of a, in every 32-bit lane (the by-element operand of FMLA, FMUL ...).
@@ -100,16 +132,14 @@ NX_INLINE V128 vfmla(V128 o, V128 a, V128 b) {
     return clear_upper<N>(st(vfmaq_f32(ld(o), ld(a), ld(b))));
 #elif defined(NX_SIMD_SSE) && defined(__FMA__)
     return clear_upper<N>(st(_mm_fmadd_ps(ld(a), ld(b), ld(o))));
-#else
-#if defined(NX_SIMD_SSE)
+#elif defined(NX_SIMD_SSE)
     const __m128 ov = ld(o);
     __m128 r;
     if (fused_in_double<N>(ld(a), ld(b), _mm_cvtps_pd(ov), _mm_cvtps_pd(_mm_movehl_ps(ov, ov)), 1.0, r)) [[likely]]
         return clear_upper<N>(st(r));
-#endif
-    V128 r2 = vzero();
-    for (int k = 0; k < N; k++) r2.f32[k] = nx::fma(a.f32[k], b.f32[k], o.f32[k]);
-    return r2;
+    return fma_lanes_cold<N>(o, a, b);
+#else
+    return fma_lanes<N>(o, a, b);
 #endif
 }
 
@@ -130,10 +160,10 @@ NX_INLINE V128 vfrsqrts(V128 a, V128 b) {
     const __m128d c3 = _mm_set1_pd(1.5);
     if (fused_in_double<N>(ld(a), ld(b), c3, c3, -0.5, r)) [[likely]]
         return clear_upper<N>(st(r));
+    return frsqrts_lanes_cold<N>(a, b);
+#else
+    return frsqrts_lanes<N>(a, b);
 #endif
-    V128 r2 = vzero();
-    for (int k = 0; k < N; k++) r2.f32[k] = nx::frsqrts(a.f32[k], b.f32[k]);
-    return r2;
 }
 
 template <int N>
@@ -144,13 +174,13 @@ NX_INLINE V128 vfrecps(V128 a, V128 b) {
     const __m128d c3 = _mm_set1_pd(2.0);
     if (fused_in_double<N>(ld(a), ld(b), c3, c3, -1.0, r)) [[likely]]
         return clear_upper<N>(st(r));
+    return frecps_lanes_cold<N>(a, b);
+#else
+    return frecps_lanes<N>(a, b);
 #endif
-    V128 r2 = vzero();
-    for (int k = 0; k < N; k++) r2.f32[k] = nx::frecps(a.f32[k], b.f32[k]);
-    return r2;
 }
 
-// FSQRT, and FRSQRTE / FRECPE as the lifter models them (1 / sqrt(a), 1 / a, correctly rounded): single precision.
+// FSQRT (vector, single precision).
 template <int N>
 NX_INLINE V128 vfsqrt(V128 a) {
     using namespace simd_detail;
@@ -161,34 +191,6 @@ NX_INLINE V128 vfsqrt(V128 a) {
 #else
     V128 r = vzero();
     for (int k = 0; k < N; k++) r.f32[k] = std::sqrt(a.f32[k]);
-    return r;
-#endif
-}
-
-template <int N>
-NX_INLINE V128 vfrsqrte(V128 a) {
-    using namespace simd_detail;
-#if defined(NX_SIMD_SSE)
-    return clear_upper<N>(st(_mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(ld(a)))));
-#elif defined(NX_SIMD_NEON)
-    return clear_upper<N>(st(vdivq_f32(vdupq_n_f32(1.0f), vsqrtq_f32(ld(a)))));
-#else
-    V128 r = vzero();
-    for (int k = 0; k < N; k++) r.f32[k] = 1.0f / std::sqrt(a.f32[k]);
-    return r;
-#endif
-}
-
-template <int N>
-NX_INLINE V128 vfrecpe(V128 a) {
-    using namespace simd_detail;
-#if defined(NX_SIMD_SSE)
-    return clear_upper<N>(st(_mm_div_ps(_mm_set1_ps(1.0f), ld(a))));
-#elif defined(NX_SIMD_NEON)
-    return clear_upper<N>(st(vdivq_f32(vdupq_n_f32(1.0f), ld(a))));
-#else
-    V128 r = vzero();
-    for (int k = 0; k < N; k++) r.f32[k] = 1.0f / a.f32[k];
     return r;
 #endif
 }
