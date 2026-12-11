@@ -121,6 +121,17 @@ void device_get_integer(CPU& c) {
 }
 NX_HLE("nvnDeviceGetInteger", device_get_integer);
 
+// GPU timestamps count at 614.4 MHz (the system tick's 19.2 MHz times 32): a nanosecond is 384/625 of a tick.
+constexpr uint64_t ticks_to_ns(uint64_t ticks) { return ticks / 384 * 625 + ticks % 384 * 625 / 384; }
+
+// uint64_t (const NVNdevice*): now, on the system tick's clock (a replay's fixed one under TOAD_REPLAY).
+void device_current_timestamp(CPU& c) { c.x[0] = ticks_to_ns(system_tick() * 32); }
+NX_HLE("nvnDeviceGetCurrentTimestampInNanoseconds", device_current_timestamp);
+
+// uint64_t (const NVNdevice*, const NVNcounterData*): a counter report's timestamp (its second word, GPU ticks).
+void device_timestamp(CPU& c) { c.x[0] = c.x[1] ? ticks_to_ns(ld<uint64_t>(c.x[1] + 8)) : 0; }
+NX_HLE("nvnDeviceGetTimestampInNanoseconds", device_timestamp);
+
 }  // namespace
 
 }  // namespace nx::nvn

@@ -10,6 +10,9 @@
 #include <span>
 
 #include <nx/render/render.hpp>
+#if TOAD_GPU
+#include <nx/gpu/texture.hpp>
+#endif
 
 #include "objects.hpp"
 
@@ -367,9 +370,97 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
 // its memory pool is finalized.
 void TextureFinalize(CPU&) {}
 
-// (const NVNtexture*, const NVNtextureView*, const NVNcopyRegion*, const void* data[, rowStride, imageStride]):
-// the driver tiles the texels into the texture's memory. Not done yet: the texture is only marked written.
-void TextureWriteTexels(CPU& c) { render::texture_written(object_id(c.x[0])); }
+// (const NVNtexture*, const NVNtextureView*, const NVNcopyRegion*, const void* data[, ptrdiff_t rowStride,
+// ptrdiff_t imageStride]): the driver writes the region's texels into the texture's memory, tiled as the texture is,
+// and the renderer uploads them again. The region (x, y, z, width, height, depth: ints) is in texels of the view's base
+// level; z is the layer from the view's base layer (array and cube textures) or the slice (3D). The data's rows are
+// tightly packed unless strides (bytes, 0: packed) are given.
+void write_texels(CPU& c, bool strided) {
+    static int odd = 0;
+    const uint64_t id = object_id(c.x[0]);
+    const auto* t = get<Texture>(id);
+    if (!t || !t->memory || !c.x[2] || !c.x[3]) return;
+    const TextureLayout& l = t->layout;
+    const FormatBlock f = format_block(l.format);
+    const int32_t rx = ld<int32_t>(c.x[2]), ry = ld<int32_t>(c.x[2] + 4), rz = ld<int32_t>(c.x[2] + 8);
+    const int32_t rw = ld<int32_t>(c.x[2] + 12), rh = ld<int32_t>(c.x[2] + 16), rd = ld<int32_t>(c.x[2] + 20);
+    const render::TextureView view = read_view(c, c.x[1]);
+    const render::Dim dim = dim_of(l.target);
+    const bool is3d = dim == render::Dim::D3;
+    const bool arrayed = dim == render::Dim::D1Array || dim == render::Dim::D2Array || dim == render::Dim::Cube ||
+                         dim == render::Dim::CubeArray;
+    if (rx < 0 || ry < 0 || rz < 0 || rw <= 0 || rh <= 0 || rd <= 0 || l.samples > 1 || dim == render::Dim::Buffer ||
+        rx % int32_t(f.width) || ry % int32_t(f.height) || view.base_level >= l.levels) {
+        if (odd++ < 5)
+            log("nvn: WriteTexels of texture %llx: region %d,%d,%d %dx%dx%d level %u not written",
+                static_cast<unsigned long long>(id), rx, ry, rz, rw, rh, rd, view.base_level);
+        render::texture_written(id);
+        return;
+    }
+    const uint32_t level = view.base_level;
+    const uint32_t ex = uint32_t(rx) / f.width, ey = uint32_t(ry) / f.height;
+    const uint32_t ew = (uint32_t(rw) + f.width - 1) / f.width, eh = (uint32_t(rh) + f.height - 1) / f.height;
+    const uint64_t row = uint64_t(ew) * f.bytes;
+    const uint64_t row_stride = strided && c.x[4] ? c.x[4] : row;
+    const uint64_t image_stride = strided && c.x[5] ? c.x[5] : row_stride * eh;
+    const auto* data = reinterpret_cast<const uint8_t*>(c.x[3]);
+    auto* memory = reinterpret_cast<uint8_t*>(t->memory);
+    // The level's size in elements.
+    const uint32_t lw = (std::max(1u, l.width >> level) + f.width - 1) / f.width;
+    const uint32_t lh = (std::max(1u, l.height >> level) + f.height - 1) / f.height;
+    const uint32_t ld3 = is3d ? std::max(1u, l.depth >> level) : 1;
+    const uint32_t slices = is3d ? ld3 : arrayed ? l.depth : 1;
+    const uint32_t z0 = uint32_t(rz) + (is3d ? 0 : view.base_layer);
+    if (ex + ew > lw || ey + eh > lh || z0 + uint32_t(rd) > slices) {
+        if (odd++ < 5)
+            log("nvn: WriteTexels of texture %llx: region %d,%d,%d %dx%dx%d outside level %u", static_cast<unsigned long long>(id),
+                rx, ry, rz, rw, rh, rd, level);
+        render::texture_written(id);
+        return;
+    }
+    if (l.stride) {  // pitch: one level, rows of `stride` bytes, slices one after the other
+        for (uint32_t z = 0; z < uint32_t(rd); ++z)
+            for (uint32_t y = 0; y < eh; ++y) {
+                const uint64_t at = (uint64_t(z0 + z) * lh + ey + y) * l.stride + uint64_t(ex) * f.bytes;
+                if (at + row > l.size) break;
+                std::memcpy(memory + at, data + z * image_stride + y * row_stride, row);
+            }
+        render::texture_written(id);
+        return;
+    }
+#if TOAD_GPU
+    gpu::TextureDesc td;
+    td.width = l.width, td.height = l.height;
+    td.depth = is3d ? l.depth : 1;
+    td.layers = arrayed ? l.depth : 1;
+    td.levels = l.levels;
+    td.block_width = f.width, td.block_height = f.height, td.bytes_per_element = f.bytes;
+    td.block_height_log2 = l.block_height_log2;
+    const gpu::TextureLayout layout = gpu::describe_texture(td);
+    if (level < layout.levels.size() && layout.tiled_size <= l.size) {
+        const gpu::LevelLayout& lv = layout.levels[level];
+        const uint64_t pitch = uint64_t(lv.surface.width) * f.bytes;
+        std::vector<uint8_t> linear(size_t(lv.linear_layer_size));
+        // A 3D level is one surface with every slice; an array level is one surface a layer.
+        for (uint32_t z = 0; z < (is3d ? 1u : uint32_t(rd)); ++z) {
+            const uint64_t base = lv.tiled_offset + (is3d ? 0 : uint64_t(z0 + z) * layout.tiled_layer_stride);
+            const std::span<uint8_t> tiled(memory + base, size_t(lv.tiled_size));
+            if (!gpu::deswizzle(tiled, linear, lv.surface)) break;
+            for (uint32_t s = 0; s < (is3d ? uint32_t(rd) : 1u); ++s) {
+                const uint64_t slice = is3d ? uint64_t(z0 + s) * lv.surface.height * pitch : 0;
+                const uint32_t from = is3d ? s : z;
+                for (uint32_t y = 0; y < eh; ++y)
+                    std::memcpy(linear.data() + slice + (ey + y) * pitch + uint64_t(ex) * f.bytes,
+                                data + from * image_stride + y * row_stride, row);
+            }
+            gpu::swizzle(linear, tiled, lv.surface);
+        }
+    }
+#endif
+    render::texture_written(id);
+}
+void TextureWriteTexels(CPU& c) { write_texels(c, false); }
+void TextureWriteTexelsStrided(CPU& c) { write_texels(c, true); }
 void TextureFlushTexels(CPU&) {}
 
 template <auto Field>
@@ -586,7 +677,7 @@ NX_HLE("nvnBufferInvalidateMappedRange", BufferInvalidateMappedRange);
 NX_HLE("nvnTextureInitialize", TextureInitialize);
 NX_HLE("nvnTextureFinalize", TextureFinalize);
 NX_HLE("nvnTextureWriteTexels", TextureWriteTexels);
-NX_HLE("nvnTextureWriteTexelsStrided", TextureWriteTexels);
+NX_HLE("nvnTextureWriteTexelsStrided", TextureWriteTexelsStrided);
 NX_HLE("nvnTextureFlushTexels", TextureFlushTexels);
 NX_HLE("nvnTextureCompare", TextureCompare);
 NX_HLE("nvnTextureGetWidth", texture_get<[](const Texture& t) { return t.layout.width; }>);
