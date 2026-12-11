@@ -266,7 +266,8 @@ static void test_files() {
 
 static const char* fake_env(const char* name) {
     static const std::map<std::string, std::string> env = {
-        {"TOAD_HANDHELD", "0"}, {"TOAD_FPS", "120"}, {"TOAD_LANGUAGE", "fr-ca"}, {"TOAD_ASPECT", "21:9"}, {"TOAD_SCALE", "nope"}, {"TOAD_VOLUME", "50"}};
+        {"TOAD_HANDHELD", "0"}, {"TOAD_FPS", "120"}, {"TOAD_LANGUAGE", "fr-ca"}, {"TOAD_ASPECT", "21:9"}, {"TOAD_SCALE", "nope"}, {"TOAD_VOLUME", "50"},
+        {"TOAD_HUD", "centre"}, {"TOAD_SHADOWS", "400"}};
     const auto it = env.find(name);
     return it == env.end() ? nullptr : it->second.c_str();
 }
@@ -285,6 +286,15 @@ static void test_overrides() {
     check(o.has_interpolate && !o.interpolate, "--no-interpolate");
     check(o.has_volume && o.volume == 50, "TOAD_VOLUME");
     check(o.has_language && o.language == "fr-CA", "TOAD_LANGUAGE, spelled as the codes are");
+    check(o.has_hud && o.hud == Hud::centre && overridden(o, "hud"), "TOAD_HUD");
+    check(o.has_shadows && o.shadow_resolution == 400 && overridden(o, "shadow_resolution"), "TOAD_SHADOWS");
+    std::vector<std::string> errs3;
+    const Overrides sh = parse_overrides({"--shadows", "200%", "--hud", "edges"}, fake_env, errs3);
+    check(errs3.size() == 1 && sh.shadow_resolution == 200 && sh.hud == Hud::edges, "--shadows and --hud win over the environment");
+    const Settings eh = effective(default_settings(), sh);
+    check(eh.shadow_resolution == 200 && eh.hud == Hud::edges, "effective takes the HUD and shadows");
+    parse_overrides({"--shadows", "300"}, nullptr, errs3);
+    check(errs3.size() == 2, "a bad --shadows is said");
     std::vector<std::string> errs2;
     const Overrides lang = parse_overrides({"--language", "ja"}, fake_env, errs2);
     check(lang.language == "ja" && overridden(lang, "language"), "--language wins over TOAD_LANGUAGE");

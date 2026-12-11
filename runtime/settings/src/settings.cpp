@@ -739,6 +739,16 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
             else if (v == "6" || v == "5.1" || v == "surround") o.channels = Channels::surround;
             else return bad("2 (stereo) or 6 (5.1)");
             o.has_channels = true;
+        } else if (what == "hud") {
+            if (v == "edges") o.hud = Hud::edges;
+            else if (v == "centre" || v == "center") o.hud = Hud::centre;
+            else return bad("edges or centre");
+            o.has_hud = true;
+        } else if (what == "shadows") {
+            std::string digits = v;
+            if (!digits.empty() && digits.back() == '%') digits.pop_back();
+            if (digits != "100" && digits != "200" && digits != "400") return bad("100 (the game's own), 200 or 400");
+            o.shadow_resolution = unsigned(std::stoul(digits)), o.has_shadows = true;
         }
         o.said.push_back(from);
         return true;
@@ -748,7 +758,8 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
         static constexpr const char* kVars[][2] = {{"TOAD_HANDHELD", "mode"},   {"TOAD_FPS", "fps"},
                                                    {"TOAD_INTERPOLATE", "interpolate"}, {"TOAD_ASPECT", "aspect"},
                                                    {"TOAD_SCALE", "scale"},     {"TOAD_VOLUME", "volume"},
-                                                   {"TOAD_CHANNELS", "channels"}, {"TOAD_LANGUAGE", "language"}};
+                                                   {"TOAD_CHANNELS", "channels"}, {"TOAD_LANGUAGE", "language"},
+                                                   {"TOAD_HUD", "hud"},         {"TOAD_SHADOWS", "shadows"}};
         for (const auto& var : kVars)
             if (const char* e = getenv(var[0]); e && *e) take(var[1], e, std::string(var[0]) + "=" + e);
     }
@@ -777,6 +788,8 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
         else if (a == "--scale") with_value("scale");
         else if (a == "--volume") with_value("volume");
         else if (a == "--language") with_value("language");
+        else if (a == "--hud") with_value("hud");
+        else if (a == "--shadows") with_value("shadows");
     }
     return o;
 }
@@ -792,6 +805,8 @@ Settings effective(const Settings& base, const Overrides& o) {
     if (o.has_scale) s.internal_scale = o.internal_scale;
     if (o.has_volume) s.volume = o.volume;
     if (o.has_channels) s.channels = o.channels;
+    if (o.has_hud) s.hud = o.hud;
+    if (o.has_shadows) s.shadow_resolution = o.shadow_resolution;
     return s;
 }
 
@@ -800,7 +815,8 @@ bool overridden(const Overrides& o, const char* key) {
     return (k == "fullscreen" && o.has_fullscreen) || (k == "mode" && o.has_mode) || (k == "language" && o.has_language) ||
            (k == "frame_rate" && o.has_frame_rate) || (k == "interpolate" && o.has_interpolate) ||
            (k == "aspect" && o.has_aspect) || (k == "internal_scale" && o.has_scale) ||
-           (k == "volume" && o.has_volume) || (k == "channels" && o.has_channels);
+           (k == "volume" && o.has_volume) || (k == "channels" && o.has_channels) || (k == "hud" && o.has_hud) ||
+           (k == "shadow_resolution" && o.has_shadows);
 }
 
 }  // namespace nx::settings

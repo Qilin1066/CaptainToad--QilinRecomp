@@ -188,6 +188,8 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s);
 //   --volume <0-100>                    TOAD_VOLUME
 //   --surround, --stereo                TOAD_CHANNELS=2|6
 //   --language <code|auto>              TOAD_LANGUAGE
+//   --hud <edges|centre>                TOAD_HUD
+//   --shadows <100|200|400>             TOAD_SHADOWS (the shadow map's size, percent of the game's)
 struct Overrides {
     std::vector<std::string> said;  // what was overridden, "--fps 144" / "TOAD_FPS=144", for the log and the menu
     bool has_fullscreen = false, fullscreen = false;
@@ -206,6 +208,10 @@ struct Overrides {
     Channels channels = Channels::stereo;
     bool has_language = false;
     std::string language;
+    bool has_hud = false;
+    Hud hud = Hud::edges;
+    bool has_shadows = false;
+    unsigned shadow_resolution = 100;
 };
 // `args`: the program's arguments (without its name); options it doesn't know are left for others (--game).
 // `getenv`: the environment (std::getenv; a test gives its own). Mistakes are said in `errors` and skipped.
