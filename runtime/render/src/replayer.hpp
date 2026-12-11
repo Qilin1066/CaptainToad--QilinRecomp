@@ -231,7 +231,9 @@ struct Frame {
     VkFence fence = VK_NULL_HANDLE;
     bool pending = false;  // submitted, fence not yet seen
     uint64_t ticket = 0;   // the inbox items done once it completes
-    std::vector<qilin::host::Buffer> staging;
+    // Readback buffers, and those of the slot's last use kept for reuse (making and freeing memory costs the driver
+    // far more than the copies; the sizes repeat from frame to frame).
+    std::vector<qilin::host::Buffer> staging, staging_spare;
     std::vector<GpuImage> retired;
     std::vector<VkPipeline> retired_pipelines;
     std::vector<Program> retired_programs;
@@ -239,7 +241,7 @@ struct Frame {
     std::vector<qilin::host::Buffer> chunks;
     size_t chunk = 0;
     VkDeviceSize chunk_used = 0;
-    std::vector<qilin::host::Buffer> big;  // single-use chunks for large data
+    std::vector<qilin::host::Buffer> big, big_spare;  // chunks for large data, one each (reused like staging)
     std::vector<VkDescriptorPool> pools;
     size_t pool = 0;
     std::unordered_map<uint64_t, Slice> copied;  // guest range -> its copy this frame
@@ -358,6 +360,8 @@ private:
                     VkExtent2D extent, VkRect2D rect, const float rgba[4], uint32_t mask);
     void memory_barrier();
     Slice upload_memory(VkDeviceSize size, VkDeviceSize align);
+    // A host-visible buffer of at least `size` from `spare` (no more than twice as large), or a new one.
+    qilin::host::Buffer spare_buffer(std::vector<qilin::host::Buffer>& spare, VkDeviceSize size, VkBufferUsageFlags usage);
     Slice copy_guest(const uint8_t* memory, uint64_t size);
     void write_back(const Slice& copy);  // the copy goes back to its guest memory when the frame completes
     VkBufferView texel_view(const TexUse& u);  // a buffer texture's view of its copy (or a stand-in)

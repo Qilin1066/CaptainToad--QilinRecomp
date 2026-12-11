@@ -233,7 +233,7 @@ Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align) {
     Frame& f = *cur_;
     size = std::max<VkDeviceSize>(size, 16);
     if (size > kChunk / 2) {
-        f.big.push_back(Buffer::host_visible(gpu_, size, kUploadUsage));
+        f.big.push_back(spare_buffer(f.big_spare, size, kUploadUsage));
         const Buffer& b = f.big.back();
         return {b.buffer, 0, size, static_cast<uint8_t*>(b.mapped), nullptr};
     }

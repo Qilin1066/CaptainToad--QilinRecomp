@@ -186,11 +186,22 @@ Replayer::~Replayer() {
     feedback_copies_.clear();
     destroy_pipeline_objects();
     for (Frame& f : frames_) {
-        for (Buffer& b : f.chunks) b.destroy(gpu_);
+        for (std::vector<Buffer>* v : {&f.chunks, &f.staging, &f.staging_spare, &f.big, &f.big_spare})
+            for (Buffer& b : *v) b.destroy(gpu_);
         for (VkDescriptorPool dp : f.pools) vkDestroyDescriptorPool(gpu_.device, dp, nullptr);
         vkDestroyFence(gpu_.device, f.fence, nullptr);
     }
     vkDestroyCommandPool(gpu_.device, pool_, nullptr);
+}
+
+Buffer Replayer::spare_buffer(std::vector<Buffer>& spare, VkDeviceSize size, VkBufferUsageFlags usage) {
+    auto best = spare.end();
+    for (auto it = spare.begin(); it != spare.end(); ++it)
+        if (it->size >= size && it->size / 2 <= size && (best == spare.end() || it->size < best->size)) best = it;
+    if (best == spare.end()) return Buffer::host_visible(gpu_, size, usage);
+    const Buffer b = *best;
+    spare.erase(best);
+    return b;
 }
 
 void Replayer::begin_frame() {
@@ -239,7 +250,7 @@ void Replayer::copy_back_targets() {
                                nx::gpu::Surface{d.width, d.height, 1, t.format.bytes, d.block_height_log2, 0}, d.stride};
         const uint64_t need = d.stride ? uint64_t(d.stride) * (d.height - 1) + row : nx::gpu::block_linear_size(back.surface);
         if (need > d.storage_size || (d.stride && d.stride < row)) continue;
-        Buffer staging = Buffer::host_visible(gpu_, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        Buffer staging = spare_buffer(f.staging_spare, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         if (!staging.mapped) continue;
         barrier(t.gpu, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy region{};
@@ -302,7 +313,9 @@ void Replayer::reap(Frame& f) {
     f.target_backs.clear();
     for (VkBufferView v : f.buffer_views) vkDestroyBufferView(gpu_.device, v, nullptr);
     f.buffer_views.clear();
-    for (Buffer& b : f.staging) b.destroy(gpu_);
+    // Kept for the slot's next use; what that use did not take goes.
+    for (Buffer& b : f.staging_spare) b.destroy(gpu_);
+    f.staging_spare = std::move(f.staging);
     f.staging.clear();
     for (GpuImage& img : f.retired) destroy_image(img);
     f.retired.clear();
@@ -310,7 +323,8 @@ void Replayer::reap(Frame& f) {
     f.retired_pipelines.clear();
     for (Program& p : f.retired_programs) destroy_program_objects(p);
     f.retired_programs.clear();
-    for (Buffer& b : f.big) b.destroy(gpu_);
+    for (Buffer& b : f.big_spare) b.destroy(gpu_);
+    f.big_spare = std::move(f.big);
     f.big.clear();
     f.chunk = 0, f.chunk_used = 0;
     for (VkDescriptorPool dp : f.pools) vkResetDescriptorPool(gpu_.device, dp, 0);
