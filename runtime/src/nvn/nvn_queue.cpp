@@ -6,6 +6,8 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <span>
 #include <string>
 #include <variant>
 #include <atomic>
@@ -23,6 +25,7 @@
 namespace nx::nvn {
 
 namespace {
+std::atomic<uint64_t> g_presents{0};
 
 const bool g_stats = [] {
     const char* v = std::getenv("TOAD_NVN_STATS");
@@ -41,7 +44,87 @@ constexpr const char* kCommandNames[] = {
     "DispatchIndirect", "Barrier"};
 static_assert(std::size(kCommandNames) == std::variant_size_v<render::Command>);
 
+std::atomic<uint64_t> g_submitted_draws{0}, g_window_draws{0}, g_window_copies{0}, g_window_targets{0};
+
+bool is_window_texture(uint64_t texture) {
+    const auto* t = get<Texture>(texture);
+    return t && (t->flags & 1);  // NVN_TEXTURE_FLAGS_DISPLAY
+}
+
+// The state a window draw sees, once (at the 300th present).
+void dump_window_draw(std::span<const std::shared_ptr<const render::CommandList>> lists) {
+    static std::atomic<bool> done{false};
+    if (g_presents.load() < 300 || done.exchange(true)) return;
+    render::SetViewport vp{};
+    render::SetScissor sc{};
+    render::SetChannelMasks cm{};
+    render::SetColorState cs{};
+    render::SetBlend bl{};
+    render::SetDepthStencil ds{};
+    render::SetPolygon po{};
+    render::SetMultisample ms{};
+    render::SetRenderTargets rt{};
+    uint64_t program = 0;
+    int textures = 0;
+    for (const auto& l : lists)
+        for (const render::Command& cmd : l->commands) {
+            if (auto* x = std::get_if<render::SetViewport>(&cmd)) vp = *x;
+            else if (auto* a = std::get_if<render::SetScissor>(&cmd)) sc = *a;
+            else if (auto* b = std::get_if<render::SetChannelMasks>(&cmd)) cm = *b;
+            else if (auto* d = std::get_if<render::SetColorState>(&cmd)) cs = *d;
+            else if (auto* e = std::get_if<render::SetBlend>(&cmd)) { if (e->target == 0) bl = *e; }
+            else if (auto* f = std::get_if<render::SetDepthStencil>(&cmd)) ds = *f;
+            else if (auto* g = std::get_if<render::SetPolygon>(&cmd)) po = *g;
+            else if (auto* h = std::get_if<render::SetMultisample>(&cmd)) ms = *h;
+            else if (auto* i = std::get_if<render::SetRenderTargets>(&cmd)) rt = *i, textures = 0;
+            else if (auto* j = std::get_if<render::BindProgram>(&cmd)) program = j->program;
+            else if (std::holds_alternative<render::BindTexture>(cmd)) textures++;
+            const bool window = std::any_of(rt.colors.begin(), rt.colors.end(), is_window_texture);
+            const auto* dr = std::get_if<render::Draw>(&cmd);
+            const auto* di = std::get_if<render::DrawIndexed>(&cmd);
+            if (!window || (!dr && !di)) continue;
+            log("nvn window draw: targets %zu (%llx) depth %llx; program %llx; textures bound since %d", rt.colors.size(),
+                static_cast<unsigned long long>(rt.colors.empty() ? 0 : rt.colors[0]),
+                static_cast<unsigned long long>(rt.depth), static_cast<unsigned long long>(program), textures);
+            log("nvn window draw: viewport %g,%g %gx%g scissor %d,%d %ux%u masks %x blend_enable %x logic %d/%u",
+                double(vp.x), double(vp.y), double(vp.w), double(vp.h), sc.rect.x, sc.rect.y, sc.rect.w, sc.rect.h,
+                cm.masks, cs.blend_enable, int(cs.logic_op_enable), cs.logic_op);
+            log("nvn window draw: blend %u/%u %u/%u eq %u/%u; depth test %d write %d func %u stencil %d; cull %u front %u "
+                "mode %u; samples %u",
+                bl.src_rgb, bl.dst_rgb, bl.src_alpha, bl.dst_alpha, bl.eq_rgb, bl.eq_alpha, int(ds.depth_test),
+                int(ds.depth_write), ds.depth_func, int(ds.stencil_test), po.cull, po.front_face, po.mode, ms.samples);
+            if (dr) log("nvn window draw: Draw topology %u first %u count %u instances %u", dr->topology, dr->first, dr->count,
+                        dr->instances);
+            if (di) log("nvn window draw: DrawIndexed topology %u type %u count %u base %d instances %u size %llu",
+                        di->topology, di->index_type, di->count, di->base_vertex, di->instances,
+                        static_cast<unsigned long long>(di->size));
+        }
+}
+
+void stat_submitted(std::span<const std::shared_ptr<const render::CommandList>> lists) {
+    dump_window_draw(lists);
+    for (const auto& l : lists) {
+        bool window = false;
+        for (const render::Command& cmd : l->commands) {
+            if (const auto* t = std::get_if<render::SetRenderTargets>(&cmd)) {
+                window = std::any_of(t->colors.begin(), t->colors.end(), is_window_texture);
+                g_window_targets += window;
+            } else if (const auto* cp = std::get_if<render::CopyTexture>(&cmd)) {
+                g_window_copies += is_window_texture(cp->dst);
+            } else if (std::holds_alternative<render::Draw>(cmd) || std::holds_alternative<render::DrawIndexed>(cmd)) {
+                g_submitted_draws++;
+                g_window_draws += window;
+            }
+        }
+    }
+}
+
 void log_stats(uint64_t present) {
+    log("nvn stats @%llu: submitted draws %llu, to a window %llu; window targets %llu, copies to a window %llu",
+        static_cast<unsigned long long>(present), static_cast<unsigned long long>(g_submitted_draws.exchange(0)),
+        static_cast<unsigned long long>(g_window_draws.exchange(0)),
+        static_cast<unsigned long long>(g_window_targets.exchange(0)),
+        static_cast<unsigned long long>(g_window_copies.exchange(0)));
     std::string line;
     for (size_t k = 0; k < g_recorded.size(); k++)
         if (const uint64_t n = g_recorded[k].exchange(0)) {
@@ -273,6 +356,7 @@ void QueueSubmitCommands(CPU& c) {  // (NVNqueue*, int count, const NVNcommandHa
         else if (unknown++ < 5)
             log("nvn: submitted handle %llx is unknown", static_cast<unsigned long long>(handle));
     }
+    if (g_stats) stat_submitted(lists);
     render::submit(lists);
 }
 
@@ -363,11 +447,26 @@ void WindowGetCrop(CPU& c) {  // (const NVNwindow*, NVNrectangle* crop)
         for (int k = 0; k < 4; k++) st<int32_t>(c.x[1] + 4 * k, w->crop[k]);
 }
 
-std::atomic<uint64_t> g_presents{0};
+
 
 void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
-    if (const auto* w = get<Window>(c.x[1]); w && int(c.x[2]) >= 0 && size_t(c.x[2]) < w->textures.size())
-        render::present(w->textures[size_t(c.x[2])]);
+    if (const auto* w = get<Window>(c.x[1]); w && int(c.x[2]) >= 0 && size_t(c.x[2]) < w->textures.size()) {
+        const uint64_t texture = w->textures[size_t(c.x[2])];
+        static const bool red = [] {  // TOAD_DEBUG_PRESENT_RED=1: a red window texture, to test the present path
+            const char* v = std::getenv("TOAD_DEBUG_PRESENT_RED");
+            return v && *v == '1';
+        }();
+        render::present(texture);
+        if (red) {  // after the present: the game's next frames draw over it
+            auto list = std::make_shared<render::CommandList>();
+            for (uint64_t t : w->textures) {
+                list->commands.push_back(render::SetRenderTargets{{t}, 0});
+                list->commands.push_back(render::ClearColor{0, {1, 0, 0, 1}, 0xF});
+            }
+            const std::shared_ptr<const render::CommandList> lists[] = {list};
+            render::submit(lists);
+        }
+    }
 #if TOAD_REPLAY
     replay::on_present();  // a capture waits here until the main thread has the picture
 #endif

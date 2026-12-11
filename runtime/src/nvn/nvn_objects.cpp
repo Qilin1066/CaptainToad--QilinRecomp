@@ -478,7 +478,11 @@ render::TextureView read_view(CPU& c, uint64_t view) {
 
 void window_textures(std::span<const uint64_t> textures) {
     for (uint64_t guest : textures)
-        if (const auto* t = get<Texture>(guest)) announce(guest, *t, true);
+        if (const auto* t = get<Texture>(guest)) {
+            log("nvn: window texture %llx: format %#x %ux%u flags %x", static_cast<unsigned long long>(guest),
+                t->layout.format, t->layout.width, t->layout.height, t->flags);
+            announce(guest, *t, true);
+        }
 }
 
 NX_HLE("nvnMemoryPoolInitialize", MemoryPoolInitialize);
