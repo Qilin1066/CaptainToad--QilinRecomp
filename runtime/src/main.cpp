@@ -16,6 +16,11 @@
 #include <qilin/path.hpp>
 #if TOAD_HAS_HOST
 #include <qilin/host/paths.hpp>
+#if defined(QILIN_IOS)
+#include <SDL3/SDL_main.h>  // (main becomes SDL's, which starts UIKit)
+
+#include <qilin/host/ios.hpp>
+#endif
 
 #include "host_loop.hpp"
 #endif
@@ -275,9 +280,25 @@ void kernel_init() { plat::set_fault_handler(on_fault); }
 
 }  // namespace nx
 
-int main(int argc, char** argv) {
-    // The guest's fixed address ranges first, before the host's libraries and threads take addresses of their own.
-    nx::memory_init();
+#if defined(QILIN_IOS) && TOAD_HAS_HOST
+namespace {
+// The game on iPadOS: the one folder in the app's Documents with an exefs (the player copies the extracted game
+// there). Empty, with `problem` saying why, when there is none or more than one.
+std::string find_ios_game(std::string& problem) {
+    std::vector<std::filesystem::path> found;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(qilin::host::ios::documents(), ec))
+        if (e.is_directory(ec) && e.path().filename() != "qilin" && std::filesystem::is_directory(e.path() / "exefs", ec))
+            found.push_back(e.path());
+    if (found.size() == 1) return qilin::utf8_path(found[0]);
+    problem = found.empty() ? "no game folder in Documents: copy the extracted game (exefs, romfs) there"
+                            : "more than one game folder in Documents: keep one";
+    return {};
+}
+}  // namespace
+#endif
+
+static int game_main(int argc, char** argv) {
     const qilin::CommandLine args(argc, argv);
     std::string game;
     [[maybe_unused]] bool headless = false;
@@ -288,6 +309,18 @@ int main(int argc, char** argv) {
         else if (a == "--headless") headless = true;
     }
     if (const char* t = std::getenv("TOAD_TRACE"); t && *t == '1') nx::g_trace = true;
+#if defined(QILIN_IOS) && TOAD_HAS_HOST
+    while (game.empty()) {  // (the player may copy the game in while the message waits)
+        std::string problem;
+        game = find_ios_game(problem);
+        if (!game.empty()) break;
+        if (qilin::host::ios::self_test()) {
+            std::fprintf(stderr, "QILIN_IOS_SELFTEST: no game: %s\n", problem.c_str());
+            qilin::host::ios::self_test_display();
+        }
+        if (!qilin::host::ios::ask("Captain Toad: Treasure Tracker", problem.c_str(), "Check again", "Quit")) return 1;
+    }
+#endif
     if (game.empty()) {
         std::fprintf(stderr, "usage: captaintoad --game <folder with layout.txt> [--trace] [--headless]\n");
         return 2;
@@ -340,5 +373,29 @@ int main(int argc, char** argv) {
 #else
     start();
     for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+#endif
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    // The guest's fixed address ranges first, before the host's libraries and threads take addresses of their own.
+    nx::memory_init();
+#if defined(QILIN_IOS) && TOAD_HAS_HOST
+    // The data folder (Documents/qilin/<game>) holds the log; the main thread's 1 MB stack is too small for the
+    // host's loop, so the rest runs on a stack of its own.
+    qilin::host::set_app("captaintoad", "Captain Toad: Treasure Tracker");
+    qilin::host::ios::start("log.txt", "log-old.txt");
+    struct Args {
+        int argc;
+        char** argv;
+    } a{argc, argv};
+    return qilin::host::ios::run_on_big_stack(
+        [](void* p) {
+            auto* x = static_cast<Args*>(p);
+            return game_main(x->argc, x->argv);
+        },
+        &a, 64u << 20);
+#else
+    return game_main(argc, argv);
 #endif
 }

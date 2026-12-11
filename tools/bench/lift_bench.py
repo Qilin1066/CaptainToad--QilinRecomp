@@ -28,7 +28,9 @@ sys.path.insert(0, ROOT)
 from recomp import abi, analysis, emit, nso  # noqa: E402
 from recomp.__main__ import MARKER, REF_BASE  # noqa: E402
 
-NX_BASE = 0x4000000000  # the reference layout; bench_main.cpp maps the image at NX_BASE + (base - REF_BASE)
+# The host build's NX_BASE (nx/cpu.h): macOS moves the guest range to 0x3_0000_0000. bench_main.cpp maps the image
+# at NX_BASE + (base - REF_BASE), and the image's pointers are relocated for that address.
+NX_BASE = 0x300000000 if sys.platform == "darwin" else 0x4000000000
 
 
 def parse_opts(text):

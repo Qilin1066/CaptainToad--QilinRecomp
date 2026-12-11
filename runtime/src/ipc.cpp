@@ -66,10 +66,10 @@ struct SmService : Service {
     SmService() : Service("sm:") {
         cmds[0] = [](IpcCtx&) { return 0u; };  // RegisterClient / Initialize
         cmds[1] = [](IpcCtx& c) {               // GetService(name)
-            char name[9] = {};
-            std::memcpy(name, c.in, std::min<size_t>(8, c.in_size));
-            log("sm: GetService(%s)", name);
-            c.push_object(make_service(name));
+            char wanted[9] = {};
+            std::memcpy(wanted, c.in, std::min<size_t>(8, c.in_size));
+            log("sm: GetService(%s)", wanted);
+            c.push_object(make_service(wanted));
             return 0u;
         };
     }

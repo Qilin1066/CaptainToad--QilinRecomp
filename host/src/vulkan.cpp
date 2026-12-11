@@ -405,12 +405,18 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
                 feds2.extendedDynamicState2LogicOp = VK_TRUE;
             }
         }
-        if (g.fill_mode_non_solid && have3.extendedDynamicState3PolygonMode)
-            g.dynamic_polygon_mode = feds3.extendedDynamicState3PolygonMode = VK_TRUE;
-        if (have3.extendedDynamicState3AlphaToCoverageEnable)
-            g.dynamic_alpha_to_coverage = feds3.extendedDynamicState3AlphaToCoverageEnable = VK_TRUE;
-        if (g.depth_clip_control && have3.extendedDynamicState3DepthClipNegativeOneToOne)
-            g.dynamic_clip_negative_one = feds3.extendedDynamicState3DepthClipNegativeOneToOne = VK_TRUE;
+        if (g.fill_mode_non_solid && have3.extendedDynamicState3PolygonMode) {
+            feds3.extendedDynamicState3PolygonMode = VK_TRUE;
+            g.dynamic_polygon_mode = true;
+        }
+        if (have3.extendedDynamicState3AlphaToCoverageEnable) {
+            feds3.extendedDynamicState3AlphaToCoverageEnable = VK_TRUE;
+            g.dynamic_alpha_to_coverage = true;
+        }
+        if (g.depth_clip_control && have3.extendedDynamicState3DepthClipNegativeOneToOne) {
+            feds3.extendedDynamicState3DepthClipNegativeOneToOne = VK_TRUE;
+            g.dynamic_clip_negative_one = true;
+        }
         if (g.dynamic_blend || g.dynamic_polygon_mode || g.dynamic_alpha_to_coverage || g.dynamic_clip_negative_one) {
             g.dynamic_topology_unrestricted = props3.dynamicPrimitiveTopologyUnrestricted;
             dext.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);

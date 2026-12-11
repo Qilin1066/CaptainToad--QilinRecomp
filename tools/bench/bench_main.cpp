@@ -12,8 +12,9 @@
 //   bench <out dir> sample [ms] [i] the random sample from the differential test's state, from its i-th function
 //                                   (tools/bench/sample.py runs this and sums up)
 //
-// Guest memory: the image at its base, an arena of data at 0x50_0000_0000 and a stack at 0x51_0000_0000. A function
-// that faults (random inputs make some follow bad pointers) is caught; both variants must then fault.
+// Guest memory: the image at its base, an arena of data at 0x50_0000_0000 (0xD_0000_0000 on macOS) and a stack
+// 4 GiB above it. A function that faults (random inputs make some follow bad pointers) is caught; both variants
+// must then fault.
 //
 // Recipes (lift_bench.py --funcs), the inputs of the timed functions:
 //   ptrs     x0-x7 point to separate blocks of floats in [-1, 1]; s0-s7 in [0, 1]
@@ -50,13 +51,20 @@
 
 namespace {
 
-constexpr uint64_t kArena = 0x5000000000ull;
+// The arena, stack and timed CPU sit above the modules. macOS on Apple silicon refuses fixed mappings in
+// 0x10_0000_0000..0x6F_FFFF_FFFF (nx/cpu.h), so there they go high in its guest range instead.
+#if defined(__APPLE__)
+constexpr uint64_t kHigh = 0x0D00000000ull;
+#else
+constexpr uint64_t kHigh = 0x5000000000ull;
+#endif
+constexpr uint64_t kArena = kHigh;
 constexpr uint64_t kArenaSize = 1ull << 20;
-constexpr uint64_t kStack = 0x5100000000ull;
+constexpr uint64_t kStack = kHigh + 0x100000000ull;
 constexpr uint64_t kStackSize = 256ull << 10;
 // Where the timed calls' nx::CPU lives: the same address in every process and build, so its distance to the guest
 // stack and arena (and with it any 4K aliasing between them) does not change from one measurement to the next.
-constexpr uint64_t kTimedCpu = 0x5200000000ull;
+constexpr uint64_t kTimedCpu = kHigh + 0x200000000ull;
 
 std::vector<const bench::Module*>& modules() {
     static std::vector<const bench::Module*> m;
