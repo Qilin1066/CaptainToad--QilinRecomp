@@ -102,6 +102,15 @@ Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(disp
             watch_.push_back(id);
             p = *end == ',' ? end + 1 : end;
         }
+    if (const char* m = std::getenv("TOAD_RENDER_MARK"))
+        for (const char* p = m; *p;) {
+            char* end = nullptr;
+            const uint64_t id = std::strtoull(p, &end, 16);
+            if (end == p) break;
+            mark_.push_back(id);
+            p = *end == ',' ? end + 1 : end;
+        }
+    if (const char* n = std::getenv("TOAD_RENDER_NO_CULL")) no_cull_ = *n && *n != '0';
     if (const char* d = std::getenv("TOAD_RENDER_DUMP"))
         for (const char* p = d; *p;) {
             char* end = nullptr;
@@ -776,6 +785,7 @@ void Replayer::present(TextureId id, uint64_t ticket) {
     const uint64_t count = inbox().presents.fetch_add(1, std::memory_order_release) + 1;
     if (stats_on_ && (count & (count - 1)) == 0) log_stats(count);
     shown_next_ ^= 1;
+    marked_.clear();
     if (!pending_dumps_.empty()) write_dumps();
     begin_frame();
 }
