@@ -457,7 +457,7 @@ PipelineStats PipelineStore::stats() const {
     s.gameplay_waits = gameplay_waited_.n, s.gameplay_waits_ms = gameplay_waited_.ms();
     s.gameplay_waited_frames = gameplay_waited_frames_, s.worst_gameplay_stall_ms = worst_gameplay_stall_ms_;
     s.worst_gameplay_frame_ms = worst_gameplay_frame_ms_;
-    s.programs_created = programs_created_, s.built_at_load = built_at_load_;
+    s.programs_created = programs_created_, s.programs_new = programs_new_, s.built_at_load = built_at_load_;
     s.prebuild_jobs = prebuild_total_, s.prebuild_done = prebuild_done_;
     s.prebuild_ms = double(prebuild_ns_.load()) / 1e6;
     s.prebuild_threads = prebuild_threads_used_;
