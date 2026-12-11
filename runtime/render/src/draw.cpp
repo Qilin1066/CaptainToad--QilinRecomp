@@ -476,6 +476,10 @@ Slice Replayer::storage_slice(const Program& p, const nx::gpu::ShaderInfo& info,
         if (sb.address_offset >= base && (sb.address_offset - base) / 0x10 < 16) {
             const DrawState::Buffer& b = draw_.storage[s][(sb.address_offset - base) / 0x10];
             memory = b.memory, size = b.size;
+        } else if (p.compute && sb.address_offset >= 0x210 && sb.address_offset < 0x310) {
+            // A compute program reading memory through a uniform block's address: that block, as storage.
+            const uint32_t n = (sb.address_offset - 0x210) / 0x10;
+            if (n < 18) memory = draw_.uniforms[s][n].memory, size = draw_.uniforms[s][n].size;
         }
     } else if (sb.address_bank >= 3 && sb.address_bank - 3 < 18) {
         const DrawState::Buffer& u = draw_.uniforms[s][sb.address_bank - 3];

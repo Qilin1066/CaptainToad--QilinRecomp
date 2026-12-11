@@ -2,6 +2,7 @@
 // records; the index, sorted by key: { u8 key[16], u64 offset, u32 bytes, u32 0 }. A record is u32 words: a
 // header of kHeaderWords, the bindings, then the SPIR-V (shader.hpp has the fields).
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -62,7 +63,12 @@ bool parse_record(std::vector<uint32_t> words, Loaded& out) {
     i.constant_size = w[15];
     const uint32_t* p = w + kHeaderWords;
     for (uint64_t k = 0; k < n_cb; k++, p += 4) out.uniforms.push_back({p[0], p[1], p[2], p[3]});
-    for (uint64_t k = 0; k < n_sb; k++, p += 6) out.storage.push_back({p[0], p[1], p[2], p[3], p[4], p[5]});
+    // The address's place in its bank is a word offset in the pack (the translator's constant buffer offsets count
+    // 32-bit words: 68 is c[0] 0x110, the vertex stage's first storage binding); the runtime works in bytes.
+    for (uint64_t k = 0; k < n_sb; k++, p += 6) {
+        if (p[4] > UINT32_MAX / 4) return false;
+        out.storage.push_back({p[0], p[1], p[2], p[3], p[4] * 4, p[5]});
+    }
     for (uint64_t k = 0; k < n_tex + n_img; k++, p += 8)
         (k < n_tex ? out.textures : out.images).push_back({p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]});
     if (p[0] != kSpirvMagic) return false;

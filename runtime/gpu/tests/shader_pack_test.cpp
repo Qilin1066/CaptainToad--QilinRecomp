@@ -33,7 +33,7 @@ std::vector<uint32_t> record(uint32_t tag, uint32_t spv_words) {
     std::vector<uint32_t> w = {4 /* fragment */, kUsesFragCoord, 0, 0, 0, 0, 0xF, 0, 0x3, 0x1,
                                0b0100, 0, 0b10, 0, 0x100, 0x40, 2, 1, 2, 0, spv_words};
     for (uint32_t k : {0u, 3u}) w.insert(w.end(), {kUniformSet, kUniformBindingsPerStage + k, k, 0});
-    w.insert(w.end(), {kStorageSet, kStorageBindingsPerStage, 0, 0, 0x210, 1});
+    w.insert(w.end(), {kStorageSet, kStorageBindingsPerStage, 0, 0, 0x210 / 4, 1});  // (in words, as the pack has it)
     w.insert(w.end(), {kTextureSet, 128, kSampler2D, 0, 2, 8, 1, 0});
     w.insert(w.end(), {kTextureSet, 129, kSampler2D | kSamplerArray | kSamplerShadow, 0, 2, 10, 1, 0});
     w.push_back(0x07230203);

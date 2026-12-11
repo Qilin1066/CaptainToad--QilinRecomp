@@ -115,7 +115,8 @@ threads at once. `ShaderInfo` holds:
 - the stage, the SPIR-V, and the compute work group and shared memory size;
 - the bindings, each with where Maxwell gets it from:
   - uniform buffers: constant bank `c[slot]`;
-  - storage buffers: the bank and offset holding the buffer's address;
+  - storage buffers: the bank and offset holding the buffer's address (a word offset in the pack, bytes in
+    `StorageBuffer`);
   - textures and images: the bank and word holding the handle, the sampler type, and the image format;
 - the vertex input and fragment output locations and their numeric types;
 - `c[1]` (the program's constant data, inside its code block);
