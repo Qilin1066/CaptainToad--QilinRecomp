@@ -94,7 +94,6 @@ jobs:
   # Every test with AddressSanitizer (and LeakSanitizer) and UndefinedBehaviorSanitizer: GCC 14,
   # the first report fails the run. Graphical tests draw with Mesa's lavapipe under Xvfb, as the
   # build job's do; what the graphics stack and SDL keep until exit is suppressed (tools/check/lsan.supp).
-  # (As Mario Kart: Double Dash's job; before, four tests ran under the sanitizers, without the leak check.)
   sanitize:
     name: linux-x64-asan-ubsan
     runs-on: ubuntu-24.04

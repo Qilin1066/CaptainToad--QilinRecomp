@@ -30,6 +30,13 @@
 
 namespace nx {
 
+#if !defined(_MSC_VER)
+// 128-bit integers (exclusive pairs, the high half of a product). __extension__: GCC's -Wpedantic reports a plain
+// __int128 in the code built with the project's warnings, Clang's doesn't.
+__extension__ typedef __int128 int128;
+__extension__ typedef unsigned __int128 uint128;
+#endif
+
 union alignas(16) V128 {
     uint8_t u8[16];
     int8_t s8[16];
@@ -179,7 +186,7 @@ NX_INLINE void ldxp(CPU& c, uint64_t a, T& lo, T& hi) {
         uint64_t v = ldxr<uint64_t>(c, a);
         lo = T(v), hi = T(v >> 32);
     } else {
-        unsigned __int128 v = __atomic_load_n(reinterpret_cast<unsigned __int128*>(a), __ATOMIC_ACQUIRE);
+        uint128 v = __atomic_load_n(reinterpret_cast<uint128*>(a), __ATOMIC_ACQUIRE);
         c.excl_addr = a;
         c.excl_val = uint64_t(v), c.excl_val_hi = uint64_t(v >> 64);
         lo = T(v), hi = T(v >> 64);
@@ -193,9 +200,9 @@ NX_INLINE uint32_t stxp(CPU& c, uint64_t a, T lo, T hi) {
     } else {
         if (c.excl_addr != a) return 1;
         c.excl_addr = ~0ull;
-        unsigned __int128 expected = (unsigned __int128)c.excl_val_hi << 64 | c.excl_val;
-        unsigned __int128 v = (unsigned __int128)hi << 64 | lo;
-        return __atomic_compare_exchange_n(reinterpret_cast<unsigned __int128*>(a), &expected, v, false,
+        uint128 expected = (uint128)c.excl_val_hi << 64 | c.excl_val;
+        uint128 v = (uint128)hi << 64 | lo;
+        return __atomic_compare_exchange_n(reinterpret_cast<uint128*>(a), &expected, v, false,
                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
                    ? 0
                    : 1;
@@ -326,14 +333,14 @@ NX_INLINE uint64_t umulh(uint64_t a, uint64_t b) {
 #if defined(_MSC_VER)
     return __umulh(a, b);
 #else
-    return uint64_t((unsigned __int128)a * b >> 64);
+    return uint64_t((uint128)a * b >> 64);
 #endif
 }
 NX_INLINE int64_t smulh(int64_t a, int64_t b) {
 #if defined(_MSC_VER)
     return __mulh(a, b);
 #else
-    return int64_t((__int128)a * b >> 64);
+    return int64_t((int128)a * b >> 64);
 #endif
 }
 

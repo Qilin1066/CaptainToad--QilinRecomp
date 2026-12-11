@@ -567,9 +567,9 @@ static void test_overrides() {
     // The auto exposure blends once a step at every rate: after 45 steps from the same start, the exposure drawn is
     // the 60 fps one (30: two blends in one draw; 120: the frames between steps blend that step again, no further).
     auto exposure_after = [&](int fps, int steps) {
-        Settings r;
-        r.frame_rate = fps;
-        set_settings(r);
+        Settings rate;
+        rate.frame_rate = fps;
+        set_settings(rate);
         g_now += 16'666'667;
         call("procFrame", *c);  // the rate taken
         g_ae_reset = true;
