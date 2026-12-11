@@ -121,6 +121,34 @@ void device_get_integer(CPU& c) {
 }
 NX_HLE("nvnDeviceGetInteger", device_get_integer);
 
+// NVNboolean nvnDeviceInitialize(NVNdevice*, const NVNdeviceBuilder*): the host is the device.
+void device_initialize(CPU& c) { c.x[0] = 1; }
+NX_HLE("nvnDeviceInitialize", device_initialize);
+
+// GPU timestamps (NVNcounterData's second word) count at 614.4 MHz: nanoseconds * 384 / 625. The system tick counts
+// at 19.2 MHz: nanoseconds * 12 / 625.
+uint64_t ticks_to_ns(uint64_t ticks, uint64_t per_625ns) {
+    return ticks / per_625ns * 625 + ticks % per_625ns * 625 / per_625ns;  // no overflow for any 64-bit count
+}
+
+// uint64_t (const NVNdevice*): the GPU's time now.
+void device_current_timestamp(CPU& c) { c.x[0] = ticks_to_ns(system_tick(), 12); }
+NX_HLE("nvnDeviceGetCurrentTimestampInNanoseconds", device_current_timestamp);
+
+// uint64_t (const NVNdevice*, const NVNcounterData*): a reported timestamp in nanoseconds.
+void device_timestamp(CPU& c) { c.x[0] = c.x[1] ? ticks_to_ns(ld<uint64_t>(c.x[1] + 8), 384) : 0; }
+NX_HLE("nvnDeviceGetTimestampInNanoseconds", device_timestamp);
+
+// Fast-clear values only speed clears up on the console; Z-cull storage only saves the GPU work: none here (agl
+// sizes its Z-cull buffers by this and saves into them with SaveZCullData, which does nothing).
+void device_nothing(CPU&) {}
+NX_HLE("nvnDeviceRegisterFastClearColor", device_nothing);
+NX_HLE("nvnDeviceRegisterFastClearColori", device_nothing);
+NX_HLE("nvnDeviceRegisterFastClearColorui", device_nothing);
+NX_HLE("nvnDeviceRegisterFastClearDepth", device_nothing);
+void zcull_storage_size(CPU& c) { c.x[0] = 0; }  // size_t (const NVNtexture*)
+NX_HLE("nvnTextureGetZCullStorageSize", zcull_storage_size);
+
 }  // namespace
 
 }  // namespace nx::nvn

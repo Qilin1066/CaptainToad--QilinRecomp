@@ -105,6 +105,68 @@ bool swizzle(std::span<const uint8_t> src, std::span<uint8_t> dst, const Surface
     return true;
 }
 
+namespace {
+
+// Where byte `xb` of row y, slice z sits in the block-linear surface (the walk above, for one byte).
+struct Addresser {
+    uint32_t bh, bd, bh_mask, bd_mask;
+    uint64_t block, block_row, slab;
+    explicit Addresser(const Surface& s)
+        : bh(clamp_log2(s.block_height_log2)), bd(clamp_log2(s.block_depth_log2)), bh_mask((1u << bh) - 1),
+          bd_mask((1u << bd) - 1), block(uint64_t(kGobSize) << (bh + bd)),
+          block_row(block * div_up(uint64_t(s.width) * s.bytes_per_element, kGobWidth)),
+          slab(block_row * div_up(s.height, uint64_t(kGobHeight) << bh)) {}
+    uint64_t operator()(uint64_t xb, uint32_t y, uint32_t z) const {
+        const uint32_t gy = y / kGobHeight;
+        const uint64_t x = xb % kGobWidth;
+        return (z >> bd) * slab + (uint64_t(z & bd_mask) << (9 + bh)) + (gy >> bh) * block_row +
+               (uint64_t(gy & bh_mask) << 9) + (xb / kGobWidth) * block + kPiece[x / 16] + row_start(y % kGobHeight) +
+               x % 16;
+    }
+};
+
+bool box_fits(const Surface& s, const Box& b, uint64_t tiled_size, uint64_t row_pitch, uint64_t slice_pitch) {
+    if (!valid(s) || !b.width || !b.height || !b.depth) return false;
+    if (uint64_t(b.x) + b.width > s.width || uint64_t(b.y) + b.height > s.height || uint64_t(b.z) + b.depth > s.depth)
+        return false;
+    const uint64_t row = uint64_t(b.width) * s.bytes_per_element;
+    return tiled_size >= block_linear_size(s) && row_pitch >= row && (b.depth == 1 || slice_pitch >= row_pitch * b.height);
+}
+
+// Each row of the box in runs that stay inside one 16-byte piece of a GOB row.
+template <bool kToLinear>
+void walk_box(uint8_t* tiled, const Surface& s, const Box& b, uint8_t* lin, uint64_t row_pitch, uint64_t slice_pitch) {
+    const Addresser at(s);
+    const uint64_t x0 = uint64_t(b.x) * s.bytes_per_element, x1 = x0 + uint64_t(b.width) * s.bytes_per_element;
+    for (uint32_t k = 0; k < b.depth; k++)
+        for (uint32_t r = 0; r < b.height; r++) {
+            uint8_t* l = lin + k * slice_pitch + r * row_pitch;
+            for (uint64_t xb = x0; xb < x1;) {
+                const uint64_t n = std::min<uint64_t>(16 - xb % 16, x1 - xb);
+                uint8_t* t = tiled + at(xb, b.y + r, b.z + k);
+                if constexpr (kToLinear) std::memcpy(l + (xb - x0), t, n);
+                else std::memcpy(t, l + (xb - x0), n);
+                xb += n;
+            }
+        }
+}
+
+}  // namespace
+
+bool swizzle_box(std::span<uint8_t> tiled, const Surface& s, const Box& box, const uint8_t* src, uint64_t row_pitch,
+                 uint64_t slice_pitch) {
+    if (!src || !box_fits(s, box, tiled.size(), row_pitch, slice_pitch)) return false;
+    walk_box<false>(tiled.data(), s, box, const_cast<uint8_t*>(src), row_pitch, slice_pitch);  // read only this way
+    return true;
+}
+
+bool deswizzle_box(std::span<const uint8_t> tiled, const Surface& s, const Box& box, uint8_t* dst, uint64_t row_pitch,
+                   uint64_t slice_pitch) {
+    if (!dst || !box_fits(s, box, tiled.size(), row_pitch, slice_pitch)) return false;
+    walk_box<true>(const_cast<uint8_t*>(tiled.data()), s, box, dst, row_pitch, slice_pitch);  // read only this way
+    return true;
+}
+
 uint32_t mip_block_log2(uint32_t rows_or_slices, uint32_t gob_extent, uint32_t level0_log2) {
     const uint64_t gobs = div_up(std::max(1u, rows_or_slices), std::max(1u, gob_extent));
     uint32_t log2 = 0;
