@@ -189,7 +189,6 @@ struct ProgramTemplate {
     std::array<const nx::gpu::ShaderInfo*, 6> infos{};
     bool valid = false, compute = false;
     std::array<VkShaderModule, 6> modules{};  // the store's (shared with other templates by stage)
-    uint32_t vs_integer_inputs = 0;           // vertex input locations its module declares uint (spirv_patch.hpp)
     std::array<std::vector<SetBinding>, 4> sets;
     std::array<VkDescriptorSetLayout, 4> set_layouts{};
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -289,7 +288,12 @@ private:
     bool write_files(bool final_save);
 
     // pipeline_async.cpp
-    VkShaderModule module(const nx::gpu::ShaderInfo& info, const Hash128& hash);
+    // The stage's module, made valid for this device (spirv_patch.hpp); for a vertex shader, the variant with the
+    // `uint_inputs` / `sint_inputs` locations integers (PipelineKey::vs_uint_inputs).
+    VkShaderModule module(const nx::gpu::ShaderInfo& info, const Hash128& hash, uint32_t uint_inputs = 0,
+                          uint32_t sint_inputs = 0);
+    // The vertex module a key's pipeline uses (the program's own, or its integer-input variant).
+    VkShaderModule vertex_module(const ProgramTemplate& t, const PipelineKey& key);
     const ProgramTemplate* program_from(const std::array<const nx::gpu::ShaderInfo*, 6>& infos);
     GraphicsEntry* entry(const ProgramTemplate& t, const PipelineKey& key, bool& created);
     bool claim_and_build(GraphicsEntry& e);
@@ -339,8 +343,7 @@ private:
     // Objects, under mutex_ (built outside it; a lost race destroys its own copy).
     mutable std::mutex mutex_;
     std::condition_variable built_;  // a graphics or compute entry finished (under mutex_)
-    std::unordered_map<Hash128, VkShaderModule, Hash128Hasher> modules_;
-    std::unordered_map<Hash128, uint32_t, Hash128Hasher> integer_inputs_;  // by stage hash, where not 0
+    std::unordered_map<Hash128, VkShaderModule, Hash128Hasher> modules_;  // by stage hash (variants: module())
     std::unordered_map<Hash128, std::unique_ptr<ProgramTemplate>, Hash128Hasher> templates_;
     std::unordered_map<PipelineKey, std::unique_ptr<GraphicsEntry>, KeyBytesHash, KeyBytesEqual> graphics_;
     std::unordered_map<Hash128, std::vector<GraphicsEntry*>, Hash128Hasher> by_program_;  // graphics_ by program

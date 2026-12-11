@@ -300,6 +300,18 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     f2.features.shaderImageGatherExtended = have.shaderImageGatherExtended;
     if (!have.shaderImageGatherExtended)
         std::fprintf(stderr, "the graphics device has no shaderImageGatherExtended: gathers with offsets may draw wrongly\n");
+    // The vertex shaders' draw parameters (gl_BaseVertex, gl_BaseInstance, gl_DrawID), which translated shaders declare.
+    VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    {
+        VkPhysicalDeviceVulkan11Features has11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &has11};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        f11.shaderDrawParameters = has11.shaderDrawParameters;
+        if (!has11.shaderDrawParameters)
+            std::fprintf(stderr, "the graphics device has no shaderDrawParameters: shaders that use draw parameters may draw wrongly\n");
+        f11.pNext = f13.pNext;
+        f13.pNext = &f11;  // into the device's feature chain
+    }
     g.geometry_shader = have.geometryShader;
     g.fill_mode_non_solid = have.fillModeNonSolid;
     g.vertex_stores = have.vertexPipelineStoresAndAtomics;

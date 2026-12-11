@@ -31,7 +31,7 @@ uint64_t fmix(uint64_t k) {
 
 // Bumped when what a hash covers or the files' layout changes: older files are then started again.
 constexpr uint32_t kHashVersion = 1;
-constexpr uint32_t kCacheVersion = 1, kJournalVersion = 2;
+constexpr uint32_t kCacheVersion = 1, kJournalVersion = 3;
 constexpr char kCacheMagic[8] = {'T', 'O', 'A', 'D', 'P', 'L', 'C', 0};
 constexpr char kJournalMagic[8] = {'T', 'O', 'A', 'D', 'P', 'L', 'K', 0};
 constexpr auto kSaveInterval = std::chrono::seconds(20);

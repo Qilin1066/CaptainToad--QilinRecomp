@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -126,125 +127,136 @@ size_t first_function(const Module& m) {
     return m.insts.size();
 }
 
+// Whether operand `j` of `i` is one through which a pointer is passed on (anything but a load from it or an access
+// chain into it): the operand positions that can hold a pointer id, literals left out.
+bool pointer_operand(const Inst& i, size_t j) {
+    switch (op(i)) {
+        case 62:   // OpStore: pointer, object
+        case 63:   // OpCopyMemory: target, source
+            return j <= 2;
+        case 64: return j <= 3;   // OpCopyMemorySized
+        case 57: return j >= 4;   // OpFunctionCall: arguments
+        case 12: return j >= 5;   // OpExtInst (InterpolateAt*): operands
+        case 67:                  // OpPtrAccessChain
+        case 70:                  // OpInBoundsPtrAccessChain
+        case 68:                  // OpArrayLength
+        case 83:                  // OpCopyObject
+        case 124:                 // OpBitcast
+        case 117:                 // OpConvertPtrToU
+        case 245:                 // OpPhi
+        case 169:                 // OpSelect
+        case 401: case 402: case 403:  // OpPtrEqual, OpPtrNotEqual, OpPtrDiff
+            return j >= 3;
+        default:
+            return op(i) >= 227 && op(i) <= 242 && j == 3;  // atomics: the pointer
+    }
+}
+
 // ---- 1. integer vertex inputs ------------------------------------------------------------------------------------
 
-uint32_t integer_inputs(Module& m) {
+// The inputs at `uint_mask` and `sint_mask` locations declared uint / int vectors, each load of one (whole, or a
+// component through an access chain) followed by a bitcast to the float type the rest of the shader reads: the
+// shader then sees the integer fetch's bits, as on the console. Returns the locations done.
+uint32_t integer_inputs(Module& m, uint32_t uint_mask, uint32_t sint_mask) {
     Types ty;
     ty.scan(m);
     if (!ty.f32) return 0;
     std::unordered_map<uint32_t, uint32_t> location;  // variable -> location
     for (const Inst& i : m.insts)
         if (op(i) == kOpDecorate && i.size() == 4 && i[2] == kDecorationLocation) location[i[1]] = i[3];
-    // Candidates: Input variables with a location, of a float scalar or vector.
-    std::unordered_map<uint32_t, uint32_t> width;  // variable -> component count
+    struct Var {
+        uint32_t width = 0;
+        bool sign = false;
+    };
+    std::unordered_map<uint32_t, Var> vars;  // the Input float variables at those locations
     for (const Inst& i : m.insts)
         if (op(i) == kOpVariable && i.size() >= 4 && i[3] == kInput && location.count(i[2])) {
+            const uint32_t l = location[i[2]];
+            if (l >= 32 || !((uint_mask | sint_mask) >> l & 1)) continue;
             const uint32_t n = ty.float_count(ty.pointee(i[1]));
-            if (n) width[i[2]] = n;
+            if (n) vars[i[2]] = {n, (sint_mask >> l & 1) != 0};
         }
-    if (width.empty()) return 0;
-    // Their access chains (to one component) and loads.
-    std::unordered_map<uint32_t, uint32_t> chain_var, load_var;  // chain/load result -> variable
-    std::unordered_set<uint32_t> bad;
+    if (vars.empty()) return 0;
+    std::unordered_map<uint32_t, uint32_t> chain_var;  // access chain -> variable
     for (const Inst& i : m.insts) {
         const uint32_t o = op(i);
-        if ((o == kOpAccessChain || o == kOpInBoundsAccessChain) && i.size() >= 4 && width.count(i[3])) {
-            if (i.size() != 5 || ty.pointee(i[1]) != ty.f32) bad.insert(i[3]);
+        if ((o == kOpAccessChain || o == kOpInBoundsAccessChain) && i.size() >= 4 && vars.count(i[3])) {
+            if (i.size() != 5 || ty.pointee(i[1]) != ty.f32) vars.erase(i[3]);  // (one component only)
             chain_var[i[2]] = i[3];
         }
     }
-    std::unordered_map<uint32_t, bool> load_whole;  // load -> of the whole variable (not a component)
+    // Each variable and chain only addressed and loaded from: one passed on as a pointer (stored, copied, given to a
+    // function...) leaves the input as it is. Only the operands that can hold a pointer are looked at, since a
+    // literal (a constant's value, say) can equal a variable's id.
     for (const Inst& i : m.insts)
-        if (op(i) == kOpLoad && i.size() >= 4) {
-            if (auto c = chain_var.find(i[3]); c != chain_var.end()) {
-                load_var[i[2]] = c->second, load_whole[i[2]] = false;
-            } else if (width.count(i[3])) {
-                load_var[i[2]] = i[3], load_whole[i[2]] = true;
+        for (size_t j = 1; j < i.size(); ++j)
+            if (pointer_operand(i, j)) {
+                vars.erase(i[j]);
+                if (auto c = chain_var.find(i[j]); c != chain_var.end()) vars.erase(c->second);
             }
-        }
-    // Every use of each must be one the edit keeps valid (a stray literal equal to an id only rules the input out).
-    for (const Inst& i : m.insts) {
-        const uint32_t o = op(i);
-        for (size_t j = 1; j < i.size(); ++j) {
-            const uint32_t id = i[j];
-            if (auto v = width.find(id); v != width.end()) {
-                const bool ok = (o == kOpVariable && j == 2) || o == kOpEntryPoint || (o == kOpName && j == 1) ||
-                                (o == kOpDecorate && j == 1) || ((o == kOpAccessChain || o == kOpInBoundsAccessChain) && j == 3) ||
-                                (o == kOpLoad && j == 3);
-                if (!ok) bad.insert(id);
-            }
-            if (auto c = chain_var.find(id); c != chain_var.end()) {
-                const bool ok = ((o == kOpAccessChain || o == kOpInBoundsAccessChain) && j == 2) || (o == kOpName && j == 1) ||
-                                (o == kOpLoad && j == 3);
-                if (!ok) bad.insert(c->second);
-            }
-            if (auto l = load_var.find(id); l != load_var.end()) {
-                // A load's only uses: bitcasts to as many 32-bit ints as it has components.
-                const uint32_t n = load_whole[id] ? width[l->second] : 1;
-                const bool ok = (o == kOpLoad && j == 2) || (o == kOpName && j == 1) ||
-                                (o == kOpBitcast && j == 3 && i.size() == 4 && ty.int_count(i[1]) == n);
-                if (!ok) bad.insert(l->second);
-            }
-        }
-    }
-    // Inputs never loaded stay as they are (nothing to gain).
-    std::set<uint32_t> chosen;
-    for (const auto& [load, var] : load_var)
-        if (!bad.count(var)) chosen.insert(var);
-    if (chosen.empty()) return 0;
+    if (vars.empty()) return 0;
 
-    // New types, before the first function along with the variables they now have.
-    std::vector<Inst> added;
     auto fresh = [&] { return m.bound++; };
-    uint32_t u32 = ty.u32;
-    if (!u32) added.push_back(make(kOpTypeInt, {u32 = fresh(), 32, 0}));
-    std::map<std::pair<uint32_t, uint32_t>, uint32_t> found;  // (component count, 0 value / 1 Input pointer) -> id
+    std::vector<Inst> added;  // new types, before the first function (with the variables they now have)
+    std::map<std::tuple<bool, uint32_t, bool>, uint32_t> types;  // (signed, components, Input pointer) -> id
+    for (const Inst& i : m.insts)
+        if (op(i) == kOpTypeInt && i.size() == 4 && i[2] == 32) types[{i[3] != 0, 1, false}] = i[1];
     for (const Inst& i : m.insts) {
-        if (op(i) == kOpTypeVector && i.size() == 4 && i[2] == u32) found[{i[3], 0}] = i[1];
-        if (op(i) == kOpTypePointer && i.size() == 4 && i[2] == kInput) {
-            if (i[3] == u32) found[{1, 1}] = i[1];
-            for (const auto& [key, id] : std::map(found))
-                if (key.second == 0 && i[3] == id) found[{key.first, 1}] = i[1];
-        }
+        if (op(i) == kOpTypeVector && i.size() == 4)
+            for (bool sg : {false, true})
+                if (auto t = types.find({sg, 1, false}); t != types.end() && t->second == i[2]) types[{sg, i[3], false}] = i[1];
+        if (op(i) == kOpTypePointer && i.size() == 4 && i[2] == kInput)
+            for (const auto& [k, id] : std::map(types))
+                if (!std::get<2>(k) && id == i[3]) types[{std::get<0>(k), std::get<1>(k), true}] = i[1];
     }
-    found[{1, 0}] = u32;
-    auto value_type = [&](uint32_t n) {
-        auto& id = found[{n, 0}];
-        if (!id) added.push_back(make(kOpTypeVector, {id = fresh(), u32, n}));
-        return id;
+    auto type = [&](this const auto& self, bool sg, uint32_t n, bool pointer) -> uint32_t {
+        if (auto t = types.find({sg, n, pointer}); t != types.end()) return t->second;
+        uint32_t id = 0;
+        if (pointer) {
+            const uint32_t v = self(sg, n, false);
+            added.push_back(make(kOpTypePointer, {id = fresh(), kInput, v}));
+        } else if (n == 1) {
+            added.push_back(make(kOpTypeInt, {id = fresh(), 32, sg ? 1u : 0u}));
+        } else {
+            const uint32_t c = self(sg, 1, false);
+            added.push_back(make(kOpTypeVector, {id = fresh(), c, n}));
+        }
+        return types[{sg, n, pointer}] = id;
     };
-    auto pointer_type = [&](uint32_t n) {
-        const uint32_t v = value_type(n);
-        auto& id = found[{n, 1}];
-        if (!id) added.push_back(make(kOpTypePointer, {id = fresh(), kInput, v}));
-        return id;
-    };
-    uint32_t mask = 0;
-    std::vector<Inst> moved;
+    uint32_t done = 0;
+    std::vector<Inst> moved, out;
+    out.reserve(m.insts.size() + 16);
     for (Inst& i : m.insts) {
         const uint32_t o = op(i);
-        if (o == kOpVariable && chosen.count(i[2])) {
-            i[1] = pointer_type(width[i[2]]);
+        if (o == kOpVariable && vars.count(i[2])) {
+            const Var& v = vars[i[2]];
+            i[1] = type(v.sign, v.width, true);
             moved.push_back(i);
-            i.clear();  // (removed below)
-            mask |= location[moved.back()[2]] < 32 ? 1u << location[moved.back()[2]] : 0;
-        } else if ((o == kOpAccessChain || o == kOpInBoundsAccessChain) && i.size() == 5 && chosen.count(i[3])) {
-            i[1] = pointer_type(1);
-        } else if (o == kOpLoad && i.size() >= 4 && load_var.count(i[2]) && chosen.count(load_var[i[2]])) {
-            i[1] = load_whole[i[2]] ? value_type(width[load_var[i[2]]]) : u32;
+            done |= 1u << location[i[2]];
+            continue;
         }
-    }
-    for (Inst& i : m.insts)  // the bitcasts now from uint: copies where the type is the same
-        if (op(i) == kOpBitcast && i.size() == 4)
-            if (auto l = load_var.find(i[3]); l != load_var.end() && chosen.count(l->second)) {
-                const uint32_t n = ty.int_count(i[1]);
-                if (i[1] == found[{n, 0}]) i[0] = 4u << 16 | kOpCopyObject;
+        if ((o == kOpAccessChain || o == kOpInBoundsAccessChain) && i.size() == 5 && vars.count(i[3])) {
+            i[1] = type(vars[i[3]].sign, 1, true);
+        } else if (o == kOpLoad && i.size() >= 4) {
+            const auto c = chain_var.find(i[3]);
+            const uint32_t var = c != chain_var.end() ? c->second : i[3];
+            if (auto v = vars.find(var); v != vars.end()) {
+                // %r = OpLoad %float %p  ->  %n = OpLoad %int %p; %r = OpBitcast %float %n
+                const uint32_t float_type = i[1], result = i[2], loaded = fresh();
+                i[1] = type(v->second.sign, c != chain_var.end() ? 1 : v->second.width, false);
+                i[2] = loaded;
+                out.push_back(i);
+                out.push_back(make(kOpBitcast, {float_type, result, loaded}));
+                continue;
             }
-    std::erase_if(m.insts, [](const Inst& i) { return i.empty(); });
+        }
+        out.push_back(std::move(i));
+    }
+    m.insts = std::move(out);
     const size_t at = first_function(m);
     added.insert(added.end(), moved.begin(), moved.end());
     m.insts.insert(m.insts.begin() + std::ptrdiff_t(at), added.begin(), added.end());
-    return mask;
+    return done;
 }
 
 // Vertex inputs nothing reads: gone, so no attribute format can mismatch them (an attribute for a location the
@@ -379,12 +391,13 @@ bool trim_clip(Module& m, const SpirvLimits& limits) {
 
 }  // namespace
 
-SpirvPatch patch_spirv(std::span<const uint32_t> spirv, bool vertex, const SpirvLimits& limits) {
+SpirvPatch patch_spirv(std::span<const uint32_t> spirv, bool vertex, const SpirvLimits& limits, uint32_t uint_inputs,
+                       uint32_t sint_inputs) {
     SpirvPatch out;
     Module m;
     if (!m.parse(spirv)) return out;
     const uint32_t dropped = vertex ? drop_unread_inputs(m) : 0;
-    if (vertex) out.integer_inputs = integer_inputs(m);
+    if (vertex && (uint_inputs | sint_inputs)) out.integer_inputs = integer_inputs(m, uint_inputs, sint_inputs);
     out.clip_trimmed = trim_clip(m, limits);
     if (dropped || out.integer_inputs || out.clip_trimmed) out.words = m.words();
     return out;
