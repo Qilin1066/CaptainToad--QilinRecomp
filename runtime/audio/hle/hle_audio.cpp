@@ -30,6 +30,8 @@ T* p(uint64_t a) {
 float f(const CPU& c, int n) { return c.v[n].f32[0]; }
 void ret(CPU& c, uint64_t v) { c.x[0] = v; }
 void ret_bool(CPU& c, bool v) { c.x[0] = v ? 1 : 0; }
+// nn::audio::AudioRendererHandle is 16 bytes in this SDK, passed by value in two registers (x0 and x1, the first is
+// ours): the arguments after it start at x2.
 AudioRendererHandle handle(uint64_t v) { return AudioRendererHandle{{p<void>(v)}}; }
 
 // A guest function on this thread, the caller's registers kept.
@@ -134,12 +136,12 @@ void hCloseAudioRenderer(CPU& c) {
 void hStartAudioRenderer(CPU& c) { ret(c, StartAudioRenderer(handle(c.x[0]))); }
 void hStopAudioRenderer(CPU& c) { StopAudioRenderer(handle(c.x[0])); }
 void hExecuteAudioRendererRendering(CPU& c) { ret(c, ExecuteAudioRendererRendering(handle(c.x[0]))); }
-void hSetAudioRendererRenderingTimeLimit(CPU& c) { ret(c, SetAudioRendererRenderingTimeLimit(handle(c.x[0]), int(c.x[1]))); }
+void hSetAudioRendererRenderingTimeLimit(CPU& c) { ret(c, SetAudioRendererRenderingTimeLimit(handle(c.x[0]), int(c.x[2]))); }
 void hGetAudioRendererRenderingTimeLimit(CPU& c) { ret(c, uint64_t(uint32_t(GetAudioRendererRenderingTimeLimit(handle(c.x[0]))))); }
 void hInitializeAudioRendererConfig(CPU& c) {
     ret(c, InitializeAudioRendererConfig(p<AudioRendererConfig>(c.x[0]), *p<AudioRendererParameter>(c.x[1]), p<void>(c.x[2]), c.x[3]));
 }
-void hRequestUpdateAudioRenderer(CPU& c) { ret(c, RequestUpdateAudioRenderer(handle(c.x[0]), p<AudioRendererConfig>(c.x[1]))); }
+void hRequestUpdateAudioRenderer(CPU& c) { ret(c, RequestUpdateAudioRenderer(handle(c.x[0]), p<AudioRendererConfig>(c.x[2]))); }
 void hSetPerformanceFrameBuffer(CPU& c) { ret(c, SetPerformanceFrameBuffer(p<AudioRendererConfig>(c.x[0]), p<void>(c.x[1]), c.x[2])); }
 
 // ---- memory pools ----

@@ -79,6 +79,25 @@ void get_display_vsync_event(CPU& c) {
 }
 NX_HLE("_ZN2nn2vi20GetDisplayVsyncEventEPNS_2os15SystemEventTypeEPNS0_7DisplayE", get_display_vsync_event);
 
+// nn::os::CreateSystemEvent(SystemEventType*, EventClearMode, bool interProcess): the sdk does not export it. A new
+// kernel event, attached as AttachSystemEvent would (both handles managed by the event).
+void create_system_event(CPU& c) {
+    auto state = std::make_shared<EventState>();
+    auto r = std::make_shared<KEvent>(), w = std::make_shared<KEvent>();
+    r->state = w->state = state;
+    const uint32_t hr = handle_add(r), hw = handle_add(w);
+    const uint64_t attach = find_symbol("_ZN2nn2os17AttachSystemEventEPNS0_15SystemEventTypeEjbjbNS0_14EventClearModeE");
+    if (!attach) fatal("nn::os::AttachSystemEvent not found");
+    uint64_t saved[31];
+    for (int k = 0; k < 31; k++) saved[k] = c.x[k];
+    const uint64_t clear_mode = c.x[1];
+    c.x[1] = hr, c.x[2] = 1, c.x[3] = hw, c.x[4] = 1, c.x[5] = clear_mode;
+    call(c, attach);
+    for (int k = 0; k < 31; k++) c.x[k] = saved[k];
+    c.x[0] = 0;
+}
+NX_HLE("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb", create_system_event);
+
 }  // namespace
 
 }  // namespace nx
