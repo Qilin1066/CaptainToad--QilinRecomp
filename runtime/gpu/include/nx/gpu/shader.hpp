@@ -1,0 +1,142 @@
+// Maxwell (GM20B) shader programs as SPIR-V, for the NVN layer.
+//
+// The game's programs are translated ahead of time, where the game is installed (tools/gpu/build_shader_cache.py
+// runs the Ryubing shader translator over every shader archive in the RomFS and the ones built into main). The
+// result is one file, the shader pack; at run time a program is found in it by the key of its code block, so the
+// runtime needs no translator and no .NET. runtime/gpu/README.md has the whole picture.
+//
+// Bindings follow the translator's Vulkan scheme (one descriptor set per resource kind, a fixed binding range per
+// stage); the constants below are those ranges. What each binding means in Maxwell terms comes with it:
+//   uniform buffer  slot k          = constant bank c[k]: c[0] driver constants, c[1] the program's constant data
+//                                     (ShaderInfo::constant_offset/size in the code block), c[3 + n] the game's
+//                                     uniform buffer binding n (graphics stages)
+//   storage buffer  address_bank/offset = where in c[...] the shader loads the buffer's address: c[0] at
+//                                     0x110 + 0x100 * stage + 0x10 * n is storage binding n (graphics); compute reads
+//                                     uniform blocks at 0x210 + 0x10 * n and storage blocks at 0x310 + 0x10 * n
+//   texture/image   handle_bank/word = the 32-bit word of c[handle_bank] holding the texture handle: c[2] word
+//                                     8 + 2n is sampler binding n; other banks are handles the game wrote into its
+//                                     own uniform buffer (bank 3 + n), to be read from that buffer at draw time
+// Binding 0 of each stage's uniform range is the translator's support buffer (support_buffer_defaults()).
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace nx::gpu {
+
+// nn::gfx / NVN stage order.
+enum class Stage : uint8_t { vertex, tess_control, tess_eval, geometry, fragment, compute };
+
+// Descriptor sets and per-stage binding ranges of the translated SPIR-V.
+inline constexpr uint32_t kUniformSet = 0, kStorageSet = 1, kTextureSet = 2, kImageSet = 3;
+inline constexpr uint32_t kUniformBindingsPerStage = 18, kStorageBindingsPerStage = 16;
+inline constexpr uint32_t kTextureBindingsPerStage = 128, kImageBindingsPerStage = 32;  // 2x: buffer ones in the upper half
+// Which range a stage uses: 0 vertex and compute, 1 fragment, 2 geometry, 3 tessellation control, 4 evaluation.
+constexpr uint32_t binding_slot(Stage s) {
+    switch (s) {
+        case Stage::fragment: return 1;
+        case Stage::geometry: return 2;
+        case Stage::tess_control: return 3;
+        case Stage::tess_eval: return 4;
+        default: return 0;
+    }
+}
+
+// Sampler types (the translator's SamplerType): the low byte is the dimension, the rest are flags.
+enum SamplerType : uint32_t {
+    kSampler1D = 1, kSamplerBuffer = 2, kSampler2D = 3, kSampler3D = 4, kSamplerCube = 5,
+    kSamplerDimMask = 0xff, kSamplerArray = 1u << 8, kSamplerMultisample = 1u << 9, kSamplerShadow = 1u << 10,
+};
+// Numeric type of a vertex input or fragment output location.
+enum class NumericType : uint8_t { float_, sint, uint };
+
+struct UniformBuffer {
+    uint32_t set, binding, slot, flags;  // slot: the constant bank c[slot]
+};
+struct StorageBuffer {
+    uint32_t set, binding, slot, address_bank, address_offset, flags;  // flags bit 0: written
+};
+struct TextureBinding {
+    uint32_t set, binding;
+    uint32_t sampler_type;   // SamplerType
+    uint32_t format;         // images: the translator's TextureFormat (0 = none declared)
+    uint32_t handle_bank;    // c[handle_bank] word handle_word holds the handle
+    uint32_t handle_word;
+    uint32_t array_length;   // 1 unless the shader indexes an array of textures
+    uint32_t flags;          // bit 0: separate sampler; bits 8..: usage (image store 1 << 10, coherent 1 << 11)
+};
+
+// One translated program and what it binds. Points into the pack's memory: valid while the pack lives.
+struct ShaderInfo {
+    Stage stage = Stage::vertex;
+    uint32_t flags = 0;  // kUses* below
+    std::array<uint32_t, 3> local_size{};  // compute work group
+    uint32_t shared_memory = 0;            // compute shared memory bytes
+    uint32_t fragment_output_map = 0;      // render target components written (4 bits per target)
+    uint32_t clip_distances = 0;
+    uint32_t input_mask = 0, output_mask = 0;  // user locations read / written
+    uint64_t input_types = 0, output_types = 0;
+    uint32_t constant_offset = 0, constant_size = 0;  // c[1]: the program's constant data in its code block
+    std::span<const UniformBuffer> uniform_buffers;
+    std::span<const StorageBuffer> storage_buffers;
+    std::span<const TextureBinding> textures, images;
+    std::span<const uint32_t> spirv;
+
+    NumericType input_type(uint32_t location) const { return NumericType((input_types >> (2 * location)) & 3); }
+    NumericType output_type(uint32_t location) const { return NumericType((output_types >> (2 * location)) & 3); }
+};
+inline constexpr uint32_t kUsesFragCoord = 1, kUsesInstanceId = 2, kUsesDrawParameters = 4, kUsesRtLayer = 8,
+                          kTranslatedInDebugMode = 16;
+
+// A program's key: the first 16 bytes of SHA-256 over its code block (the size comes from its control section).
+using ShaderKey = std::array<uint8_t, 16>;
+ShaderKey shader_key(std::span<const uint8_t> code_block);
+std::string to_hex(const ShaderKey& key);
+
+// What NVN hands a program: its control section (host memory) and its code block (from the GPU address of the
+// code, turned into a host pointer by the caller). The code block's size is control +0x704.
+inline constexpr size_t kControlSectionMin = 0x760;
+uint32_t code_block_size(const void* control);
+
+enum class ShaderError { bad_control, not_in_pack, bad_record };
+const char* to_string(ShaderError e);
+
+// The shader pack written by tools/gpu/build_shader_cache.py. Records are read on first use and kept; lookups are
+// safe from several threads.
+class ShaderPack {
+public:
+    static std::expected<ShaderPack, std::string> open(const std::filesystem::path& path);
+    static std::expected<ShaderPack, std::string> from_bytes(std::vector<uint8_t> bytes);
+    ShaderPack(ShaderPack&&) noexcept;
+    ShaderPack& operator=(ShaderPack&&) noexcept;
+    ~ShaderPack();
+
+    size_t size() const;
+    std::expected<const ShaderInfo*, ShaderError> find(const ShaderKey& key) const;
+    std::vector<ShaderKey> keys() const;
+
+private:
+    struct State;
+    explicit ShaderPack(std::unique_ptr<State> state);
+    std::unique_ptr<State> state_;
+};
+
+// The program NVN was given, as SPIR-V: its key, looked up in the pack. A miss is ShaderError::not_in_pack (a
+// program the installer did not see; log the key, which names it).
+std::expected<const ShaderInfo*, ShaderError> translate_shader(const ShaderPack& pack, const void* control,
+                                                               const void* code);
+
+// The translator's support buffer (std140, set 0 binding 0 of each stage range), with neutral values: alpha test
+// off, no BGRA targets, render scale 1 everywhere. viewport_inverse / viewport_size are filled per draw.
+inline constexpr size_t kSupportBufferSize = 0x570;
+inline constexpr size_t kSupportViewportInverse = 0x090, kSupportViewportSize = 0x0a0, kSupportRenderScale = 0x0c0;
+std::array<uint8_t, kSupportBufferSize> support_buffer_defaults();
+
+}  // namespace nx::gpu

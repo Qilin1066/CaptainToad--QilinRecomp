@@ -11,6 +11,11 @@ Libraries the build fetches (pinned, never committed) carry their own licences i
 | Fixed 60 Hz logic step under a faster frame rate (its limits: a 100 ms hitch counted as one step, three steps a frame at most, fast forward four times up to eight), controller sampling only on stepping frames, camera interpolation between steps (capture, restore before the next step, a cut at 1000 units or 30 degrees, the look-at matrix rebuilt), graphics prepared again after the cameras move; the shared-font search order and host font list (adapted, rewritten for this game's engine and objects) | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` | Copyright (c) 2026 vfjoo888 | MIT | `runtime/game/include/nx/game/pacing.h`, `runtime/game/include/nx/game/view.h`, `runtime/game/src/overrides.cpp`, `runtime/font/src/shared_font.cpp`, `runtime/font/src/hle_pl.cpp` |
 | nn::hid at the API level, adapted (rewritten here): the Npad, touch screen and six-axis state layouts, the history of Npad states, vibration device handles and the motors taking the stronger side, the right-stick pointer, the six-axis orientation from integrated gyro with an accelerometer pull | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` | Copyright (c) 2026 vfjoo888 | MIT | `runtime/hid/src/hle_hid.cpp`, `runtime/hid/src/hle_vibration.cpp`, `runtime/hid/src/motion.cpp`, `runtime/hid/src/state.cpp` |
 | The nn::hid row above, in its earlier form | https://github.com/vfjoo888/SuperWonders @ `4c30f26817fa4cb175e78297437fe5f01c89995e` | Copyright (c) 2026 BelmanteGu | MIT | the files of the row above |
+| Maxwell block-linear tiling, the ASTC LDR decoder (CPU), the NVN format mapping choices, the shader container and BNTX parsers, the offline shader translator harness and its three translator patches | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` (`runtime/src/nvn/nvn_tiling.cpp`, `nvn_astc.cpp`, `nvn_format.cpp`; `tools/maxwell/containers.py`, `exefs_shaders.py`, `bntx.py`, `spirv_harness/Program.cs`, `spirv_harness/StaticGpuAccessor.cs`, the translator patches), first published in https://github.com/vfjoo888/SuperWonders (commit `15c49f8826`) | Copyright (c) 2026 vfjoo888; Copyright (c) 2026 BelmanteGu | MIT | `runtime/gpu/src/tiling.cpp`, `runtime/gpu/src/astc.cpp`, `runtime/gpu/src/format.cpp`, `tools/gpu/shader_archives.py`, `tools/gpu/game_textures.py`, `tools/gpu/shader_xlate/Program.cs`, `tools/gpu/shader_xlate/GpuAccessor.cs`, `tools/gpu/shader_xlate/patches/*.patch` |
+| ASTC decoding compute shader | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` (`runtime/shaders/astc_decode.comp`), first published in https://github.com/vfjoo888/SuperWonders (commit `a155ae8693`) | Copyright (c) 2026 vfjoo888; Copyright (c) 2026 BelmanteGu | MIT | `runtime/gpu/shaders/astc_decode.comp`, `runtime/gpu/src/astc_decode_spv.inc` (compiled from it) |
+| Ryubing shader translator (`Ryujinx.Graphics.Shader`, `Spv.Generator`, `Ryujinx.Common`): fetched and patched by the installer, not committed; the patches carry its context lines and the harness calls its API | https://git.ryujinx.app/projects/Ryubing @ `c2c26dee1a1af592e254baecc0bb7322b2f31ca8` | Copyright (c) Ryujinx Team and Contributors | MIT | `tools/gpu/build_shader_cache.py` (fetches it), `tools/gpu/shader_xlate/` |
+| bcdec, BC1-BC7 decoder | https://github.com/iOrange/bcdec @ `80859ed3b7afb1c527a2a99d70c61457bea72d0c` (v0.985) | Copyright (c) 2022 Sergii Kudlai | MIT or Unlicense (MIT chosen) | `runtime/gpu/third_party/bcdec/bcdec.h` (unmodified), `runtime/gpu/third_party/bcdec/LICENSE` |
+| NVN format enum values (reconstructed NVN header) | h1k421, as carried in https://github.com/captainj-sparrow/astral-chain-pc-recomp @ `3ed463db9feab4695c5b4cd99a5cffced3282d4b` (`runtime/nvn.h`) | Copyright (c) 2020 h1k421 | MIT | `runtime/gpu/src/format.cpp` (the order of its table), `runtime/gpu/include/nx/gpu/format.hpp` |
 | Content check of commits: game files, keys, generated code | https://github.com/captainj-sparrow/astral-chain-pc-recomp @ `3ed463db9feab4695c5b4cd99a5cffced3282d4b` | Copyright (c) 2026 Valiantsin Dzerakh | MIT | `tools/check_content.py` |
 | Audio renderer voice lifetime (play state and Stopping, wave buffers taken only while playing, given back on finish, flush and stop, buffers without samples played on arrival, loops and end of stream), the RequestUpdate section order and sizes, aux rings with a 0x40-byte header per side before the samples, sub-mixes folded deepest first, the device sink's 5.1 fold (adapted and rewritten in C++23) | https://github.com/captainj-sparrow/astral-chain-pc-recomp @ `3ed463db9feab4695c5b4cd99a5cffced3282d4b` (`runtime/audren.c`, `runtime/audren.h`, `runtime/audio_mixer.c`) | Copyright (c) 2026 Valiantsin Dzerakh | MIT | `runtime/audio/src/renderer.cpp`, `runtime/audio/include/nx/audio/wire.h` |
 | The audio renderer of the row above, in its original form | https://github.com/ly05010419/MacNativeGames @ `b75be8cfa704df3701e86130c8ced268e79d6b11` (`games/totk/runtime/audio_renderer.c`, `audio_renderer.h`, `audio_mixer.c`) | Copyright (c) 2026 MacNativeGames contributors | MIT | `runtime/audio/src/renderer.cpp`, `runtime/audio/include/nx/audio/wire.h` |
@@ -18,6 +23,8 @@ Libraries the build fetches (pinned, never committed) carry their own licences i
 | The audio frame thread run as a guest thread of the runtime's own (nn::os::CreateThread on an HLE entry point) that signals the renderer's event each 5 ms frame, the output device's name and channel-count answers | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` (`runtime/src/hle_audio.cpp`) | Copyright (c) 2026 vfjoo888 | MIT | `runtime/audio/hle/hle_audio.cpp`, `runtime/audio/src/client.cpp` |
 
 Changes made here: the other games' code patches, their helpers and the comments about them are removed; the runtime files take the platform layer, process information and module loading written here, and portable atomics; and the content check lists this game's file types and this project's generated-code marker.
+
+Changes made in `runtime/gpu` and `tools/gpu`: the tiling converts both ways from one walk and handles 3D levels and array layouts; the ASTC decoder works on spans in the caller's thread; the shader container parser reads this game's archives (FSHA, VFXB, raw NVN binaries, headerless compute code); the harness writes a shader pack keyed by SHA-256 and binds every stage; the patches are rebased on the pinned Ryubing commit. Each adapted file says so in its header.
 
 ## Licence texts
 
@@ -137,4 +144,101 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+### Ryubing (MIT)
+
+```
+MIT License
+
+Copyright (c) Ryujinx Team and Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+### bcdec (MIT or Unlicense)
+
+```
+This software is available under 2 licenses -- choose whichever you prefer.
+
+------------------------------------------------------------------------------
+ALTERNATIVE A - MIT License
+
+Copyright (c) 2022 Sergii Kudlai
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+ALTERNATIVE B - The Unlicense
+
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or
+distribute this software, either in source code form or as a compiled
+binary, for any purpose, commercial or non-commercial, and by any
+means.
+
+In jurisdictions that recognize copyright laws, the author or authors
+of this software dedicate any and all copyright interest in the
+software to the public domain. We make this dedication for the benefit
+of the public at large and to the detriment of our heirs and
+successors. We intend this dedication to be an overt act of
+relinquishment in perpetuity of all present and future rights to this
+software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <https://unlicense.org>
+```
+
+### h1k421 NVN header (MIT)
+
+```
+MIT License
+
+Copyright (c) 2020 h1k421
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
