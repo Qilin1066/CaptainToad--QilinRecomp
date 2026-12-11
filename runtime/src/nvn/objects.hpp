@@ -68,6 +68,8 @@ void destroy(uint64_t guest);
 // (a copy's too), or its address without one. Textures take ids derived from their memory and shape instead
 // (nvn_objects.cpp), so they are the same from run to run.
 uint64_t tag_object(uint64_t guest);
+// Textures known by their memory and shape (TOAD_VK_MEMSTATS).
+size_t texture_key_count();
 uint64_t object_id(uint64_t guest);
 
 template <class T>

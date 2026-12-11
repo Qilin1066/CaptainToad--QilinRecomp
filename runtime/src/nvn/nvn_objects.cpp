@@ -47,6 +47,11 @@ static void write_tag(uint64_t guest, uint64_t id) {
     st<uint64_t>(guest + 8, id);
 }
 
+size_t texture_key_count() {
+    std::lock_guard lk(g_texture_keys_lock);
+    return g_texture_keys.size();
+}
+
 uint64_t tag_object(uint64_t guest) {
     const uint64_t id = kIdBase + g_next_id++;
     write_tag(guest, id);

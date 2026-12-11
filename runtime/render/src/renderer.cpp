@@ -105,6 +105,10 @@ Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(disp
     stats_on_ = stats && *stats && *stats != '0';
     const char* trace = std::getenv("TOAD_RENDER_TRACE");
     trace_on_ = trace && *trace && *trace != '0';
+    if (const char* m = std::getenv("TOAD_VK_MEMSTATS"); m && *m && *m != '0') {
+        memstats_every_ = std::strtoull(m, nullptr, 10);
+        if (memstats_every_ <= 1) memstats_every_ = 600;
+    }
     // Lists of hex ids (TOAD_RENDER_WATCH=7000000000000003,...) and id@present (TOAD_RENDER_DUMP=...@256,...).
     if (const char* w = std::getenv("TOAD_RENDER_WATCH"))
         for (const char* p = w; *p;) {
@@ -506,6 +510,8 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
     mai.memoryTypeIndex = gpu_.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     check(vkAllocateMemory(gpu_.device, &mai, nullptr, &img.memory), "vkAllocateMemory");
     check(vkBindImageMemory(gpu_.device, img.image, img.memory, 0), "vkBindImageMemory");
+    img.bytes = req.size;
+    img.heap = gpu_.memory.memoryTypes[mai.memoryTypeIndex].heapIndex;
 
     auto vci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
     vci.image = img.image;
@@ -970,6 +976,7 @@ void Replayer::present(TextureId id, uint64_t ticket) {
     store_->end_frame();
     const uint64_t count = inbox().presents.fetch_add(1, std::memory_order_release) + 1;
     if (stats_on_ && (count & (count - 1)) == 0) log_stats(count);
+    if (memstats_every_ && count % memstats_every_ == 0) log_memstats(count);
     shown_next_ ^= 1;
     marked_.clear();
     inputs_dumped_.clear(), input_draws_ = 0;
