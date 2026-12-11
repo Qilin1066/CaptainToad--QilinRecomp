@@ -1066,8 +1066,19 @@ void test_renderer(const std::filesystem::path& folder) {
             at_load.unseen = false;
             const Run loaded = run(display, unseen, at_load, true);
             const Run loaded_ref = run(display, unseen, none, false);
+            {  // the same program made again (the game does, constantly): not a load, nothing to build
+                set_pipeline_options(at_load);
+                attach(display);
+                unseen.create();
+                unseen.create();
+                pump();
+                const PipelineStats remade = pipeline_stats();
+                expect(remade.programs_created == 2 && remade.programs_new == 1,
+                       "programs: made again with the same stages, not a new load");
+                detach();
+            }
             report((std::string("built at its load, ") + c.name).c_str(), loaded);
-            expect(loaded.stats.built_at_load == 1 && loaded.stats.programs_created == 1 && loaded.stats.unseen_built == 0,
+            expect(loaded.stats.built_at_load == 1 && loaded.stats.programs_new == 1 && loaded.stats.unseen_built == 0,
                    "manifest: a program no run drew built as it loads, nothing else ahead of it");
             expect(loaded.stats.skipped == 0 && loaded.stats.gameplay_waits == 0 && loaded.frames == 1 &&
                        loaded.pixels == loaded_ref.pixels,

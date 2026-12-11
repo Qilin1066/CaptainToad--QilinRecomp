@@ -319,7 +319,7 @@ void PipelineStore::shutdown() {
         std::fprintf(stderr,
                      "render: pipelines: %llu frames; waits: %llu while loading, %llu in play (%llu frames, worst %.2f "
                      "ms); worst frame in play %.1f ms; skipped %llu draws, stood in %llu, linked at the draw %llu; "
-                     "built %llu; programs created %llu (%llu built as they loaded); built ahead %llu of %llu in %.2f "
+                     "built %llu; programs created %llu (%llu new, %llu built as they loaded); built ahead %llu of %llu in %.2f "
                      "s; dynamic states %#x\n",
                      static_cast<unsigned long long>(s.frames),
                      static_cast<unsigned long long>(s.waited - s.gameplay_waits),
@@ -328,7 +328,7 @@ void PipelineStore::shutdown() {
                      s.worst_gameplay_frame_ms, static_cast<unsigned long long>(s.skipped),
                      static_cast<unsigned long long>(s.substituted), static_cast<unsigned long long>(s.inline_links),
                      static_cast<unsigned long long>(s.graphics), static_cast<unsigned long long>(s.programs_created),
-                     static_cast<unsigned long long>(s.built_at_load),
+                     static_cast<unsigned long long>(s.programs_new), static_cast<unsigned long long>(s.built_at_load),
                      static_cast<unsigned long long>(s.prebuild_done), static_cast<unsigned long long>(s.prebuild_jobs),
                      s.prebuild_ms / 1000.0, s.dynamic_caps);
     }
@@ -494,6 +494,13 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
 void PipelineStore::announce(std::span<const ShaderStage> stages) {
     if (shut_) return;
     programs_created_.fetch_add(1, std::memory_order_relaxed);
+    // The game makes the same programs again and again (thousands a minute, in play too): only one with stages not
+    // seen before is a load (and has anything to build).
+    std::array<const nx::gpu::ShaderInfo*, 6> infos{};
+    for (const ShaderStage& st : stages)
+        if (st.info && size_t(st.info->stage) < 6) infos[size_t(st.info->stage)] = st.info;
+    if (!seen_programs_.insert(infos).second) return;
+    programs_new_.fetch_add(1, std::memory_order_relaxed);
     last_created_frame_ = frames_, created_any_ = true;
     if (!options_.prewarm) return;
     // Built at once on a worker while the game loads (its draws come after the load, which waits for them: loading()).

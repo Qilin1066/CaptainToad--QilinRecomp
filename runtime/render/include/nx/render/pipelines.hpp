@@ -74,8 +74,9 @@ struct PipelineStats {
     // The same in play (not while the game loads): waits, frames with one, the most a frame waited; the longest frame.
     uint64_t gameplay_waits = 0, gameplay_waited_frames = 0;
     double gameplay_waits_ms = 0, worst_gameplay_stall_ms = 0, worst_gameplay_frame_ms = 0;
-    // Programs the game created, and the pipelines (or library stages) built for them as it loaded them.
-    uint64_t programs_created = 0, built_at_load = 0;
+    // Programs the game created, those with stages not seen before (a load), and the pipelines (or library stages)
+    // built for them as it loaded them.
+    uint64_t programs_created = 0, programs_new = 0, built_at_load = 0;
     // Building ahead: jobs and time (to the end of the last); the manifest's states, those whose programs the shader
     // pack has; the programs built in their likeliest state.
     uint64_t prebuild_jobs = 0, prebuild_done = 0, manifest_states = 0, manifest_resolved = 0, unseen_built = 0;
