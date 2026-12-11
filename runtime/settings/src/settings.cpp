@@ -39,6 +39,7 @@ Binding key(const char* name) { return {Binding::kKey, 0, name}; }
 constexpr const char* kFrameCaps[] = {"30", "60", "120", "144", "240", "unlocked"};
 constexpr int kFrameRates[] = {30, 60, 120, 144, 240, kUnlockedFps};
 constexpr const char* kAspects[] = {"16:9", "16:10", "21:9", "32:9", "auto"};
+constexpr const char* kAntiAliasing[] = {"off", "fxaa", "smaa"};
 constexpr float kAspectRatios[] = {16.0f / 9.0f, 16.0f / 10.0f, 21.0f / 9.0f, 32.0f / 9.0f, 0.0f};
 
 bool frame_cap_from(const std::string& v, FrameCap& out) {
@@ -154,7 +155,7 @@ host::Picture picture_of(const Settings& s) {
     host::Picture p;
     p.scaling = s.scaling;
     p.smooth = s.smooth;
-    p.smaa = s.smaa;
+    p.smaa = s.anti_aliasing == AntiAliasing::smaa;  // (FXAA, aa_ui, anisotropy, area downscale: the post layer's)
     p.fsr = s.fsr;
     p.sharpness = float(s.sharpness) / 100.0f;
     p.vsync = s.vsync;
@@ -166,17 +167,20 @@ host::Picture picture_of(const Settings& s) {
 
 const char* frame_cap_text(FrameCap c) { return kFrameCaps[unsigned(c)]; }
 const char* aspect_text(Aspect a) { return kAspects[unsigned(a)]; }
+const char* anti_aliasing_text(AntiAliasing a) { return kAntiAliasing[unsigned(a)]; }
 
 namespace {
 
 // Every line; a bad one stops it, or with keep_going is said and skipped (the rest still read).
 bool parse_lines(const std::string& text, Settings& out, std::vector<std::string>& errors,
-                 std::vector<std::string>* notes, bool keep_going) {
+                 std::vector<std::string>* notes, bool keep_going, int* version_out = nullptr) {
     Settings s = default_settings();
     std::istringstream in(text);
     std::string line, section;
     std::set<std::string> seen;
-    int version = kFormatVersion;
+    int version = 1;  // without a version line: the first format
+    // Version 1's smaa (true: SMAA), taken where the file doesn't say anti_aliasing itself.
+    int legacy_smaa = -1;
     for (int n = 1; std::getline(in, line); ++n) {
         const auto one = [&]() -> bool {
             const auto fail = [&](const std::string& why) {
@@ -291,7 +295,31 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                     return true;
                 }
                 if (name == "smooth") return boolean(s.smooth);
-                if (name == "smaa") return boolean(s.smaa);
+                if (name == "anti_aliasing") {
+                    unsigned pick = 0;
+                    while (pick < 3 && v != kAntiAliasing[pick]) ++pick;
+                    if (pick == 3) return fail("anti_aliasing is off, fxaa or smaa");
+                    s.anti_aliasing = AntiAliasing(pick);
+                    return true;
+                }
+                if (name == "smaa" && version < 2) {  // version 1's
+                    bool on = false;
+                    if (!boolean(on)) return false;
+                    legacy_smaa = on;
+                    return true;
+                }
+                if (name == "aa_ui") return boolean(s.aa_ui);
+                if (name == "anisotropic_filtering") {
+                    unsigned level = 0;  // (number's own words replaced: this setting has its own)
+                    const size_t said = errors.size();
+                    const bool whole = number(level, 0, 16);
+                    errors.resize(said);
+                    if (!whole || level == 1 || (level & (level - 1)))
+                        return fail("anisotropic_filtering is 0 (the game's own), 2, 4, 8 or 16");
+                    s.anisotropic_filtering = level;
+                    return true;
+                }
+                if (name == "area_downscale") return boolean(s.area_downscale);
                 if (name == "fsr") return boolean(s.fsr);
                 if (name == "sharpness") return number(s.sharpness, 0, 100);
                 if (name == "vsync") return boolean(s.vsync);
@@ -301,7 +329,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (name == "gpu") return s.gpu = value, true;
                 if (name == "performance_overlay") return boolean(s.performance_overlay);
                 return unknown("fullscreen monitor aspect internal_scale field_of_view frame_rate interpolate scaling smooth "
-                               "smaa fsr sharpness vsync low_latency match_refresh variable_refresh gpu performance_overlay");
+                               "anti_aliasing aa_ui anisotropic_filtering area_downscale fsr sharpness vsync low_latency match_refresh "
+                               "variable_refresh gpu performance_overlay");
             }
             if (section == "console") {
                 if (name == "mode") {
@@ -366,6 +395,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             if (!line.empty() && line.front() == '[') section = "?";
         }
     }
+    if (legacy_smaa >= 0 && !seen.contains("display.anti_aliasing"))
+        s.anti_aliasing = legacy_smaa ? AntiAliasing::smaa : AntiAliasing::off;
+    if (version_out) *version_out = version;
     if (s.pointer_toggle == s.pointer_touch) {
         errors.push_back("pointer_toggle and pointer_touch can't be the same button");
         if (!keep_going) return false;
@@ -395,10 +427,10 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
 }
 
 Settings parse_settings_keeping_going(const std::string& text, std::vector<std::string>& errors,
-                                      std::vector<std::string>* notes) {
+                                      std::vector<std::string>* notes, int* version) {
     errors.clear();
     Settings s;
-    parse_lines(text, s, errors, notes, true);
+    parse_lines(text, s, errors, notes, true, version);
     return s;
 }
 
@@ -445,9 +477,15 @@ std::string settings_text(const Settings& s) {
         "# stretch (the whole window). smooth: filtered; false: nearest pixel.\n"
         "scaling = " + scaling_name(s.scaling) + "\n"
         "smooth = " + b(s.smooth) + "\n"
-        "# smaa: SMAA anti-aliasing. fsr: AMD FSR 1 upscaling where the picture is shown larger than it's drawn,\n"
-        "# with its sharpening, 0 to 100.\n"
-        "smaa = " + b(s.smaa) + "\n"
+        "# Anti-aliasing: off, fxaa (cheap, a little soft) or smaa (SMAA 1x, sharper). aa_ui: over the HUD and\n"
+        "# menus too (false: the 3D scene only).\n"
+        "anti_aliasing = " + anti_aliasing_text(s.anti_aliasing) + "\n"
+        "aa_ui = " + b(s.aa_ui) + "\n"
+        "# Texture filtering at an angle: 0 (the game's own), 2, 4, 8 or 16.\n"
+        "anisotropic_filtering = " + u(s.anisotropic_filtering) + "\n"
+        "# A picture drawn larger than the window, shrunk by averaging (true) or bilinear (false).\n"
+        "area_downscale = " + b(s.area_downscale) + "\n"
+        "# fsr: AMD FSR 1 upscaling where the picture is shown larger than it's drawn, with its sharpening, 0 to 100.\n"
         "fsr = " + b(s.fsr) + "\n"
         "sharpness = " + u(s.sharpness) + "\n"
         "# vsync: no tearing; false, the lowest latency. low_latency: with vsync, at most one frame waiting.\n"
@@ -559,10 +597,19 @@ Loaded load_settings(const std::filesystem::path& folder) {
     }
     if (read) {
         std::vector<std::string> errors, notes;
-        r.settings = parse_settings_keeping_going(text, errors, &notes);
+        int version = kFormatVersion;
+        r.settings = parse_settings_keeping_going(text, errors, &notes, &version);
         for (const std::string& note : notes) r.log.push_back("settings: " + where + ", " + note);
         if (errors.empty()) {
             r.log.push_back("settings: read " + where);
+            // An older format: written again in this one (what it said kept, as this version says it).
+            if (version < kFormatVersion) {
+                if (save_settings(folder, r.settings))
+                    r.log.push_back("settings: " + where + " moved from version " + std::to_string(version) + " to " +
+                                    std::to_string(kFormatVersion));
+                else
+                    r.log.push_back("settings: " + where + " can't be written in this version's format; it is read as it is");
+            }
             // A newer build's file is left as it is (its own keys kept for it); the menu's save writes this build's.
             if (!notes.empty()) r.problems.push_back(std::string(kFileName) + " is from a newer build: its new settings are left alone");
             return r;
