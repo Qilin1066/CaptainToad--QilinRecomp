@@ -345,14 +345,70 @@ bool Replayer::is_target(TextureId id) const {
     return std::find(targets_.colors.begin(), targets_.colors.end(), id) != targets_.colors.end();
 }
 
+// A draw sampling one of its own targets (the console reads the target's contents as they were before the draw):
+// a copy of the target made now, kept per target for the next such draw. Outside a pass.
+Texture* Replayer::feedback_copy(TextureId id) {
+    static int failed = 0;
+    Texture* t = use(id);
+    if (!t || !t->gpu) return nullptr;
+    GpuImage& src = t->gpu;
+    Texture& copy = feedback_copies_[id];
+    GpuImage& dst = copy.gpu;
+    if (!dst || dst.format != src.format || dst.width != src.width || dst.height != src.height ||
+        dst.depth != src.depth || dst.layers != src.layers || dst.levels != src.levels || dst.samples != src.samples) {
+        retire(dst);
+        const TextureDesc& d = t->desc;
+        dst = make_image(src.format, src.aspect, d.dim, d.width, d.height, d.depth, src.levels, uint32_t(src.samples),
+                         false);
+        if (!dst || dst.levels != src.levels || dst.layers != src.layers || dst.depth != src.depth) {
+            note(failed, 5, "texture %llx: no copy for a draw that samples it as a target: a stand-in instead",
+                 static_cast<unsigned long long>(id));
+            retire(dst);
+            return nullptr;
+        }
+    }
+    copy.desc = t->desc, copy.format = t->format, copy.drawn = true;
+    barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    std::vector<VkImageCopy> regions(src.levels);
+    for (uint32_t l = 0; l < src.levels; ++l) {
+        VkImageCopy& r = regions[l];
+        r.srcSubresource = r.dstSubresource = {src.aspect, l, 0, src.layers};
+        r.extent = {std::max(src.width >> l, 1u), std::max(src.height >> l, 1u), std::max(src.depth >> l, 1u)};
+    }
+    vkCmdCopyImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(regions.size()), regions.data());
+    ++stats_[kCopies];
+    return &copy;
+}
+
 // Textures made, uploaded and in the layout the draw reads them in: outside a pass, so this may end the open one.
 void Replayer::prepare_textures(std::vector<TexUse>& uses) {
-    static int feedback = 0;
+    TextureId copied[9]{};  // this draw's targets copied (each once a draw)
+    uint32_t ncopied = 0;
     for (TexUse& u : uses) {
         if (!u.id || u.buffer) continue;
-        if (is_target(u.id)) {
-            note(feedback, 5, "a draw samples one of its own render targets: a stand-in instead");
+        if (is_target(u.id) && u.storage) {  // written and read as a target in one draw: not replayed
+            static int feedback = 0;
+            note(feedback, 5, "a draw writes one of its own render targets as an image: a stand-in instead");
             u.id = 0;
+            continue;
+        }
+        if (is_target(u.id)) {
+            end_pass();
+            Texture* c = nullptr;
+            if (std::find(copied, copied + ncopied, u.id) != copied + ncopied) {
+                c = &feedback_copies_[u.id];
+            } else if ((c = feedback_copy(u.id)) && ncopied < 9) {
+                copied[ncopied++] = u.id;
+            }
+            if (!c || !c->gpu) {
+                u.id = 0;
+                continue;
+            }
+            barrier(c->gpu, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            u.view_handle = sample_view(*c, u.view, u.sampler_type, false);
+            u.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             continue;
         }
         const VkImageLayout want = u.storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;

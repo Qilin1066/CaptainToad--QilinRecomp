@@ -159,6 +159,8 @@ Replayer::~Replayer() {
         t.dirty = t.uploadable;  // made again, from guest memory, after the next attach
     }
     for (GpuImage& img : shown_) destroy_image(img);
+    for (auto& [id, t] : feedback_copies_) destroy_image(t.gpu);
+    feedback_copies_.clear();
     destroy_pipeline_objects();
     for (Frame& f : frames_) {
         for (Buffer& b : f.chunks) b.destroy(gpu_);
@@ -487,6 +489,10 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                            retire(it->second.gpu);
                        }
                        textures().erase(it);
+                       if (auto f = feedback_copies_.find(d.id); f != feedback_copies_.end()) {
+                           retire(f->second.gpu);
+                           feedback_copies_.erase(f);
+                       }
                    },
                    [&](const WrittenWork& wr) {
                        // A flush over memory the GPU drew into isn't new texels (pools flushed whole): the
