@@ -4,12 +4,14 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -692,6 +694,11 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
         default:
             log("unhandled svc %#x from %s (x0 %llx x1 %llx x2 %llx)", imm, describe(pc).c_str(),
                 (unsigned long long)c.x[0], (unsigned long long)c.x[1], (unsigned long long)c.x[2]);
+            if (stub_report_enabled()) {
+                char name[16];
+                std::snprintf(name, sizeof name, "svc %#x", imm);
+                stub_hit("svc", name);
+            }
             rc = 0;
     }
     c.x[0] = rc;

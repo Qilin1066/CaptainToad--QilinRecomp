@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include <nx/cpu.h>
 #include <nx/module.h>
@@ -104,6 +105,12 @@ struct HleRegistrar {
 #define NX_HLE(sym, fn) static ::nx::HleRegistrar NX_HLE_CAT(hle_reg_, __LINE__)(sym, fn)
 
 uint64_t hle_address(const char* name);  // thunk address; unknown names get a logging stub
+// TOAD_STUB_REPORT=1: every call that reaches something only stubbed (an unresolved import, an NVN proc not
+// implemented, a no-op NVN call, a service or command with no implementation, an unhandled SVC, a fake applet) is
+// counted under (kind, name); stub_report() logs one line per name, busiest first, once, as the program ends.
+bool stub_report_enabled();
+void stub_hit(const char* kind, std::string_view name);
+void stub_report();
 uint64_t hle_address_or(const char* name, HleFn fallback);  // unknown names get `fallback`
 const char* hle_current_name();  // inside an HLE function: the name its thunk was made for
 HleFn hle_lookup(const char* name);

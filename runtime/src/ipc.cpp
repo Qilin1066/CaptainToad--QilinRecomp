@@ -39,6 +39,7 @@ std::shared_ptr<Service> make_service(const std::string& name) {
     auto it = factories().find(name);
     if (it != factories().end()) return it->second();
     log("ipc: no implementation for service '%s', using a stub", name.c_str());
+    stub_hit("service", name);
     return std::make_shared<Service>(name);
 }
 
@@ -53,6 +54,7 @@ uint32_t Service::handle(IpcCtx& ctx) {
         first = logged.emplace(name, ctx.cmd).second;
     }
     if (first) log("ipc: %s cmd %u not implemented (stub ok)", name.c_str(), ctx.cmd);
+    if (stub_report_enabled()) stub_hit("ipc", name + " cmd " + std::to_string(ctx.cmd));
     return 0;
 }
 
@@ -234,6 +236,7 @@ uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t) {
                 break;
             default:
                 log("ipc: control cmd %u", ctx.cmd);
+                if (stub_report_enabled()) stub_hit("ipc", "control cmd " + std::to_string(ctx.cmd));
                 rc = 0;
         }
     } else {
