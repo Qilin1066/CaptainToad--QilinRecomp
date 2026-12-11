@@ -80,27 +80,32 @@ std::vector<uint8_t> read_all(const fs::path& p, size_t limit) {
 uint32_t get32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
 uint64_t get64(const uint8_t* p) { return uint64_t(get32(p)) | uint64_t(get32(p + 4)) << 32; }
 
-std::tm local_tm(std::time_t t) {
-    std::tm tm{};
+// False for a time the C library can't convert (before 1970 on Windows): strftime must not see the zeroed tm,
+// which the Windows C library refuses by ending the program.
+bool local_tm(std::time_t t, std::tm& tm) {
 #if defined(_WIN32)
-    localtime_s(&tm, &t);
+    return localtime_s(&tm, &t) == 0;
 #else
-    localtime_r(&t, &tm);
+    return localtime_r(&t, &tm) != nullptr;
 #endif
-    return tm;
 }
 
+// Empty for an unknown time (file_time_type{}, whose epoch differs by library: 1601 with Microsoft's) or one the C
+// library can't convert.
 std::string time_text(fs::file_time_type t, const char* format) {
+    if (t == fs::file_time_type{}) return {};
     // file_clock to system_clock through "now" on both (clock_cast is not everywhere yet).
     const auto sys = std::chrono::system_clock::now() +
                      std::chrono::duration_cast<std::chrono::system_clock::duration>(t - fs::file_time_type::clock::now());
-    const std::tm tm = local_tm(std::chrono::system_clock::to_time_t(sys));
+    std::tm tm{};
+    if (!local_tm(std::chrono::system_clock::to_time_t(sys), tm)) return {};
     char buf[64];
     return std::strftime(buf, sizeof buf, format, &tm) ? std::string(buf) : std::string();
 }
 
 std::string now_text() {
-    const std::tm tm = local_tm(std::time(nullptr));
+    std::tm tm{};
+    if (!local_tm(std::time(nullptr), tm)) return "0";
     char buf[32];
     return std::strftime(buf, sizeof buf, "%Y%m%d-%H%M%S", &tm) ? std::string(buf) : std::string("0");
 }
