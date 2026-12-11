@@ -417,7 +417,10 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
     }
     auto ici = vk<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
     ici.imageType = is3d ? VK_IMAGE_TYPE_3D : is1d ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D;
-    if ((dim == Dim::Cube || dim == Dim::CubeArray) && img.width == img.height && img.layers >= 6)
+    // NVN samples a 2D array as a cube through a texture view (the ambient cubes are arrays of six), so any square
+    // array of six layers or more can be one.
+    if ((dim == Dim::Cube || dim == Dim::CubeArray || dim == Dim::D2Array) && img.width == img.height &&
+        img.layers >= 6)
         ici.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     // Texture views may read a colour texture in another format of its size (sRGB and UNORM, say).
     if (aspect == VK_IMAGE_ASPECT_COLOR_BIT) ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
