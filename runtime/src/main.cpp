@@ -16,6 +16,8 @@
 #include <qilin/path.hpp>
 #if TOAD_HAS_HOST
 #include <qilin/host/paths.hpp>
+
+#include "host_loop.hpp"
 #endif
 
 #if TOAD_GAME
@@ -262,14 +264,16 @@ void kernel_init() { plat::set_fault_handler(on_fault); }
 int main(int argc, char** argv) {
     const qilin::CommandLine args(argc, argv);
     std::string game;
+    [[maybe_unused]] bool headless = false;
     for (int k = 1; k < args.count(); k++) {
         const std::string a(args.values()[k]);
         if (a == "--game" && k + 1 < args.count()) game = args.values()[++k];
         else if (a == "--trace") nx::g_trace = true;
+        else if (a == "--headless") headless = true;
     }
     if (const char* t = std::getenv("TOAD_TRACE"); t && *t == '1') nx::g_trace = true;
     if (game.empty()) {
-        std::fprintf(stderr, "usage: captaintoad --game <folder with layout.txt> [--trace]\n");
+        std::fprintf(stderr, "usage: captaintoad --game <folder with layout.txt> [--trace] [--headless]\n");
         return 2;
     }
     nx::Process& p = nx::process();
@@ -301,6 +305,11 @@ int main(int argc, char** argv) {
     nx::log("game: exefs %s, romfs %s, %zu add-on content, data %s", p.exefs.c_str(), p.romfs.c_str(), p.aoc.size(),
             p.data.c_str());
     // The guest runs on a thread of its own with a large stack: recompiled calls nest as deeply as the game's.
-    nx::plat::start_thread(nx::boot, nullptr, 256ull << 20);
+    const auto start = [] { nx::plat::start_thread(nx::boot, nullptr, 256ull << 20); };
+#if TOAD_HAS_HOST
+    nx::host_loop({.headless = headless, .width = 0, .height = 0, .start = start});
+#else
+    start();
     for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+#endif
 }

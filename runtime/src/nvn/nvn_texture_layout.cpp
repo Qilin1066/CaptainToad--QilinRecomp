@@ -1,0 +1,114 @@
+// Texture storage layout: how many bytes of a memory pool an NVN texture takes, and its alignment. The SDK driver
+// computes this through device state that only a real GPU device sets up, so it is computed here (Maxwell block
+// linear, the layout of the game's pre-tiled textures too, so sizes must not come out smaller than the driver's).
+//
+// Format facts come from the driver's own format table (0x30 bytes per NVNformat): word 2 holds the block width
+// (byte 0) and height (byte 1), word 4 the bytes per block (byte 0). The table is found by its known entries.
+#include <algorithm>
+#include <bit>
+#include <cstring>
+
+#include "nvn.hpp"
+
+namespace nx::nvn {
+
+namespace {
+
+constexpr uint32_t kFormatCount = 0xd0;
+constexpr uint64_t kFormatEntrySize = 0x30;
+
+const uint32_t* entry(uint64_t table, uint32_t format) {
+    return reinterpret_cast<const uint32_t*>(table + uint64_t(format) * kFormatEntrySize);
+}
+
+bool is_format_table(uint64_t base) {
+    const uint32_t* none = entry(base, 0x00);
+    const uint32_t* r8 = entry(base, 0x01);
+    const uint32_t* rgba8 = entry(base, 0x25);
+    const uint32_t* bc1 = entry(base, 0x49);
+    const uint32_t* astc4 = entry(base, 0x87);
+    return none[0] == 0 && none[1] == 0 && none[2] == 0x101u && none[4] == 0x1000000u &&  //
+           r8[2] == 0x80101u && r8[4] == 0x1000001u &&                                     //
+           rgba8[2] == 0x8080101u && rgba8[4] == 0x1000004u &&                             //
+           bc1[2] == 0x404u && bc1[4] == 0x1000008u &&                                     //
+           astc4[2] == 0x404u && astc4[4] == 0x1010010u;
+}
+
+uint64_t format_table() {
+    static const uint64_t table = [] -> uint64_t {
+        const LoadedModule* m = module_at(find_symbol("nvnBootstrapLoader"));
+        if (!m || !m->info) return 0;
+        const uint64_t bytes = uint64_t(kFormatCount) * kFormatEntrySize;
+        const uint64_t end = m->base + m->info->data + m->info->data_size;
+        for (uint64_t a = m->base + m->info->ro; a + bytes <= end; a += 8)
+            if (is_format_table(a)) {
+                log("nvn: format table at sdk+%llx", static_cast<unsigned long long>(a - m->base));
+                return a;
+            }
+        log("nvn: warning: the driver's format table was not found; textures take 4 bytes a texel");
+        return 0;
+    }();
+    return table;
+}
+
+constexpr uint32_t div_up(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+// Block height in GOBs for a level `rows` block rows tall: the smallest power of two >= rows / 8, at most 16.
+constexpr uint32_t block_height_gobs(uint32_t rows) {
+    const uint32_t gobs = div_up(rows, 8);
+    uint32_t h = 1;
+    while (h < gobs && h < 16) h <<= 1;
+    return h;
+}
+
+void storage_size(CPU& c) { c.x[0] = texture_layout(c, c.x[0]).size; }            // size_t (const NVNtextureBuilder*)
+void storage_alignment(CPU& c) { c.x[0] = texture_layout(c, c.x[0]).alignment; }  // size_t (const NVNtextureBuilder*)
+void storage_class(CPU& c) { c.x[0] = 0; }  // NVNstorageClass: only compression and sparse textures care
+
+}  // namespace
+
+FormatBlock format_block(uint32_t format) {
+    const uint64_t table = format_table();
+    if (!table || format >= kFormatCount) return {};
+    const uint32_t* e = entry(table, format);
+    const FormatBlock f{e[2] & 0xFF, (e[2] >> 8) & 0xFF, e[4] & 0xFF};
+    return f.width && f.height && f.bytes ? f : FormatBlock{};
+}
+
+TextureLayout texture_layout(CPU& c, uint64_t builder) {
+    TextureLayout l;
+    l.format = uint32_t(driver(c, "nvnTextureBuilderGetFormat", {builder}));
+    l.target = uint32_t(driver(c, "nvnTextureBuilderGetTarget", {builder}));
+    l.width = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetWidth", {builder})));
+    l.height = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetHeight", {builder})));
+    l.depth = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetDepth", {builder})));
+    l.levels = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetLevels", {builder})));
+    l.samples = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetSamples", {builder})));
+    l.stride = uint32_t(driver(c, "nvnTextureBuilderGetStride", {builder}));
+    const FormatBlock f = format_block(l.format);
+    if (l.stride) {  // linear (pitch)
+        l.size = uint64_t(l.stride) * div_up(l.height, f.height) * l.depth;
+        l.alignment = 0x100;
+        return l;
+    }
+    const uint32_t bh0 = block_height_gobs(div_up(l.height, f.height));
+    uint64_t layer = 0;
+    for (uint32_t level = 0; level < l.levels; level++) {
+        const uint32_t cols = div_up(std::max(1u, l.width >> level), f.width);
+        const uint32_t rows = div_up(std::max(1u, l.height >> level), f.height);
+        const uint64_t tall = 8ull * std::min(bh0, block_height_gobs(rows));
+        layer += ((uint64_t(cols) * f.bytes + 63) & ~63ull) * ((rows + tall - 1) / tall * tall);
+    }
+    const uint64_t block = 512ull * bh0;  // 64 bytes x 8 rows x the block height
+    l.block_height_log2 = uint32_t(std::countr_zero(bh0));
+    l.size = (layer + block - 1) / block * block * l.depth * l.samples;
+    l.alignment = block;
+    return l;
+}
+
+NX_HLE("nvnTextureBuilderGetStorageSize", storage_size);
+NX_HLE("nvnTextureBuilderGetStorageAlignment", storage_alignment);
+NX_HLE("nvnTextureBuilderGetStorageClass", storage_class);
+NX_HLE("nvnTextureBuilderGetRawStorageClass", storage_class);
+
+}  // namespace nx::nvn

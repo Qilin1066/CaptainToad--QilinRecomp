@@ -306,7 +306,7 @@ target_link_libraries(qilin_wii_ir_test PRIVATE qilin_warnings)
 add_test(NAME qilin_wii_ir_test COMMAND qilin_wii_ir_test)
 
 # ---- The runtime's libraries (docs/runtime-interfaces.md): graphics translation, audio, input, engine hooks, fonts ----
-foreach(lib gpu audio hid game font)
+foreach(lib gpu render audio hid game font)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/${lib}/CMakeLists.txt)
         add_subdirectory(runtime/${lib})
     endif()
@@ -322,8 +322,12 @@ if(TOAD_CORE)
         runtime/src/platform.cpp runtime/src/nso_image.cpp runtime/src/loader.cpp runtime/src/memory.cpp
         runtime/src/kernel.cpp runtime/src/svc_process.cpp runtime/src/ipc.cpp runtime/src/svc_misc.cpp
         runtime/src/hle_fs.cpp runtime/src/hle_system.cpp runtime/src/hle_vi.cpp
-        runtime/src/nvn/nvn_entry.cpp runtime/src/nvn/nvn_device.cpp)
-    target_include_directories(toad_core PUBLIC runtime/include PRIVATE runtime/src)
+        runtime/src/nvn/nvn_entry.cpp runtime/src/nvn/nvn_device.cpp
+        runtime/src/nvn/nvn_texture_layout.cpp runtime/src/nvn/nvn_objects.cpp runtime/src/nvn/nvn_queue.cpp)
+    target_include_directories(toad_core PUBLIC runtime/include runtime/render/include PRIVATE runtime/src)
+    if(NOT TARGET toad_render)  # no renderer in this build: the NVN layer's calls go nowhere
+        target_sources(toad_core PRIVATE runtime/src/nvn/render_null.cpp)
+    endif()
     target_link_libraries(toad_core PUBLIC qilin_paths PRIVATE qilin_warnings)
     find_package(Threads REQUIRED)
     target_link_libraries(toad_core PUBLIC Threads::Threads)
@@ -343,7 +347,7 @@ if(TOAD_CORE)
     target_include_directories(toad_program PRIVATE runtime/src)
     target_link_libraries(toad_program PUBLIC toad_core PRIVATE qilin_warnings)
     set(TOAD_RUNTIME_LIBRARIES toad_program toad_core)
-    foreach(lib toad_gpu toad_audio toad_hid toad_game toad_font)
+    foreach(lib toad_gpu toad_render toad_audio toad_hid toad_game toad_font)
         if(TARGET ${lib})
             string(TOUPPER ${lib} lib_upper)
             target_compile_definitions(toad_program PRIVATE ${lib_upper}=1)
@@ -372,6 +376,7 @@ if(TOAD_CORE)
     if(QILIN_HOST)
         target_link_libraries(toad_program PRIVATE qilin_host)
         target_compile_definitions(toad_program PRIVATE TOAD_HAS_HOST=1)
+        target_sources(toad_program PRIVATE runtime/src/host_loop.cpp)
     endif()
 
     # The program: the runtime and the game's recompiled code, from TOAD_GENERATED (the folder `python -m recomp`

@@ -30,6 +30,21 @@ inline uint64_t driver(CPU& c, const char* name, std::initializer_list<uint64_t>
 // Guest memory for out-parameters of driver calls: 0x1000 bytes private to the calling thread.
 uint64_t scratch(size_t size);
 
+// An NVNformat's block: texels across and down, and bytes (1x1x4 when the driver's format table is not found).
+struct FormatBlock {
+    uint32_t width = 1, height = 1, bytes = 4;
+};
+FormatBlock format_block(uint32_t format);
+
+// A texture builder's storage, as the real driver lays it out.
+struct TextureLayout {
+    uint32_t format = 0, target = 0, width = 1, height = 1, depth = 1, levels = 1, samples = 1;
+    uint32_t stride = 0;             // linear textures: bytes per row; 0: block linear
+    uint32_t block_height_log2 = 0;  // block linear, level 0: GOBs per block
+    uint64_t size = 0, alignment = 512;
+};
+TextureLayout texture_layout(CPU& c, uint64_t builder);
+
 // One line in the NVN trace (<data>/nvn_trace.txt).
 void trace_line(const char* line);
 

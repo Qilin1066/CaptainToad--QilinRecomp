@@ -1,0 +1,380 @@
+// NVN command buffers, queues, syncs and windows. Recording turns each command buffer call into an nx::render
+// command; nvnCommandBufferEndRecording makes the list an NVNcommandHandle, which the game submits (often many times)
+// or calls from other lists. Submits and presents go to the renderer in order; fences pass once the renderer has
+// replayed the work before them.
+#include <algorithm>
+#include <atomic>
+#include <unordered_map>
+
+#include <nx/render/render.hpp>
+
+#include "objects.hpp"
+
+namespace nx::nvn {
+
+namespace {
+
+// ---- command buffers --------------------------------------------------------------------------------------------
+
+struct CommandBuffer : Object {
+    std::mutex lock;
+    std::shared_ptr<render::CommandList> recording = std::make_shared<render::CommandList>();
+    // The memory the game hands over, and what recording "uses" of it. Engines read the used amount after
+    // EndRecording (a list that used nothing is not submitted) and the free amount (to add memory in time): usage
+    // grows with the commands recorded, survives recordings like real usage, and starts again when memory is added.
+    // It never reaches the total, so the out-of-memory callback is never needed.
+    uint64_t command_size = 0, control_size = 0;
+    uint64_t command_base = 0, control_base = 0;  // usage before this recording
+    uint64_t command_memory = 0;                  // GPU address of the memory added last
+};
+
+constexpr uint64_t kCommandBytes = 16, kControlBytes = 4;  // per recorded command
+
+uint64_t used(uint64_t size, uint64_t base, size_t commands, uint64_t per) {
+    return std::min(base + commands * per, size > 64 ? size - 64 : 0);
+}
+
+// A handle stays good as long as its command memory: a list recorded over the same bytes drops the older ones (on
+// the GPU they would be overwritten). Engines record some lists once and call them for a long time.
+struct Handle {
+    std::shared_ptr<const render::CommandList> list;
+    uint64_t start = 0, end = 0;  // command memory used: GPU address range
+};
+std::mutex g_handles_lock;
+std::unordered_map<uint64_t, Handle> g_handles;
+std::map<uint64_t, std::pair<uint64_t, uint64_t>> g_regions;  // start -> (end, handle)
+uint64_t g_next_handle = 1;
+
+std::shared_ptr<const render::CommandList> command_list(uint64_t handle) {
+    std::lock_guard lk(g_handles_lock);
+    const auto it = g_handles.find(handle);
+    return it == g_handles.end() ? nullptr : it->second.list;
+}
+
+void CommandBufferInitialize(CPU& c) {  // NVNboolean (NVNcommandBuffer*, NVNdevice*)
+    make<CommandBuffer>(c.x[0]);
+    c.x[0] = 1;
+}
+
+void CommandBufferFinalize(CPU& c) { destroy(c.x[0]); }
+
+void CommandBufferBeginRecording(CPU& c) {
+    if (auto* cb = get<CommandBuffer>(c.x[0])) {
+        std::lock_guard lk(cb->lock);
+        cb->recording = std::make_shared<render::CommandList>();
+    }
+}
+
+// NVNcommandHandle (NVNcommandBuffer*)
+void CommandBufferEndRecording(CPU& c) {
+    auto* cb = get<CommandBuffer>(c.x[0]);
+    if (!cb) {
+        c.x[0] = 0;
+        return;
+    }
+    std::shared_ptr<render::CommandList> list;
+    uint64_t start = 0, end = 0;
+    {
+        std::lock_guard lk(cb->lock);
+        list = std::exchange(cb->recording, std::make_shared<render::CommandList>());
+        const uint64_t command_used = used(cb->command_size, cb->command_base, list->commands.size(), kCommandBytes);
+        start = cb->command_memory + cb->command_base;
+        end = cb->command_memory + command_used;
+        cb->command_base = command_used;
+        cb->control_base = used(cb->control_size, cb->control_base, list->commands.size(), kControlBytes);
+    }
+    std::lock_guard lk(g_handles_lock);
+    const uint64_t handle = g_next_handle++;
+    if (end > start) {  // drop the lists this one was recorded over
+        auto it = g_regions.upper_bound(start);
+        if (it != g_regions.begin() && std::prev(it)->second.first > start) --it;
+        while (it != g_regions.end() && it->first < end) {
+            g_handles.erase(it->second.second);
+            it = g_regions.erase(it);
+        }
+        g_regions[start] = {end, handle};
+    }
+    g_handles[handle] = {std::move(list), start, end};
+    c.x[0] = handle;
+}
+
+void AddCommandMemory(CPU& c) {  // (NVNcommandBuffer*, const NVNmemoryPool*, ptrdiff_t offset, size_t size)
+    if (auto* cb = get<CommandBuffer>(c.x[0])) {
+        const auto* pool = get<MemoryPool>(c.x[1]);
+        std::lock_guard lk(cb->lock);
+        cb->command_size = c.x[3], cb->command_base = 0;
+        cb->command_memory = (pool ? pool->gpu : c.x[1]) + c.x[2];
+    }
+}
+
+void AddControlMemory(CPU& c) {  // (NVNcommandBuffer*, void* memory, size_t size)
+    if (auto* cb = get<CommandBuffer>(c.x[0])) {
+        std::lock_guard lk(cb->lock);
+        cb->control_size = c.x[2], cb->control_base = 0;
+    }
+}
+
+template <bool Command, int What>  // What: 0 used, 1 size, 2 free
+void memory_query(CPU& c) {
+    auto* cb = get<CommandBuffer>(c.x[0]);
+    if (!cb) {
+        c.x[0] = 0;
+        return;
+    }
+    std::lock_guard lk(cb->lock);
+    const uint64_t size = Command ? cb->command_size : cb->control_size;
+    const uint64_t u = used(size, Command ? cb->command_base : cb->control_base, cb->recording->commands.size(),
+                            Command ? kCommandBytes : kControlBytes);
+    c.x[0] = What == 0 ? u : What == 1 ? size : size - u;
+}
+
+void record(CPU& c, render::Command command) {
+    if (auto* cb = get<CommandBuffer>(c.x[0])) {
+        std::lock_guard lk(cb->lock);
+        cb->recording->commands.push_back(std::move(command));
+    }
+}
+
+// (cmd, int count, const NVNtexture* const* colors, const NVNtextureView* const* views, const NVNtexture* depth,
+// const NVNtextureView* depthView)
+void SetRenderTargets(CPU& c) {
+    render::SetRenderTargets t;
+    for (uint32_t k = 0; k < std::min<uint32_t>(uint32_t(c.x[1]), 8); k++)
+        t.colors.push_back(c.x[2] ? ld<uint64_t>(c.x[2] + 8 * k) : 0);
+    t.depth = c.x[4];
+    record(c, std::move(t));
+}
+
+void ClearColor(CPU& c) {  // (cmd, int index, const float* rgba, int channelMask)
+    render::ClearColor clear;
+    clear.index = uint32_t(c.x[1]);
+    if (c.x[2])
+        for (int k = 0; k < 4; k++) clear.rgba[k] = ld<float>(c.x[2] + 4 * k);
+    clear.mask = uint32_t(c.x[3]) & 0xF;
+    record(c, clear);
+}
+
+void ClearDepthStencil(CPU& c) {  // (cmd, float depth, NVNboolean depthMask, int stencil, int stencilMask)
+    render::ClearDepthStencil clear;
+    clear.depth = c.v[0].f32[0];
+    clear.clear_depth = (c.x[1] & 1) != 0;
+    clear.stencil = uint32_t(c.x[2]) & 0xFF;
+    clear.stencil_mask = uint32_t(c.x[3]) & 0xFF;
+    record(c, clear);
+}
+
+void SetViewport(CPU& c) {  // (cmd, int x, int y, int w, int h)
+    record(c, render::SetViewport{float(int32_t(c.x[1])), float(int32_t(c.x[2])), float(int32_t(c.x[3])),
+                                  float(int32_t(c.x[4]))});
+}
+
+void SetViewports(CPU& c) {  // (cmd, int first, int count, const float* xywh): viewport 0 only for now
+    if (c.x[1] == 0 && int32_t(c.x[2]) > 0 && c.x[3])
+        record(c, render::SetViewport{ld<float>(c.x[3]), ld<float>(c.x[3] + 4), ld<float>(c.x[3] + 8),
+                                      ld<float>(c.x[3] + 12)});
+}
+
+void SetScissor(CPU& c) {  // (cmd, int x, int y, int w, int h)
+    record(c, render::SetScissor{{int32_t(c.x[1]), int32_t(c.x[2]), uint32_t(c.x[3]), uint32_t(c.x[4])}});
+}
+
+void SetScissors(CPU& c) {  // (cmd, int first, int count, const int* xywh)
+    if (c.x[1] == 0 && int32_t(c.x[2]) > 0 && c.x[3])
+        record(c, render::SetScissor{{ld<int32_t>(c.x[3]), ld<int32_t>(c.x[3] + 4), ld<uint32_t>(c.x[3] + 8),
+                                      ld<uint32_t>(c.x[3] + 12)}});
+}
+
+uint32_t view_level(CPU& c, uint64_t view) {
+    if (!view) return 0;
+    const uint64_t tmp = scratch(8);
+    return driver(c, "nvnTextureViewGetLevels", {view, tmp, tmp + 4}) & 1 ? ld<uint32_t>(tmp) : 0;
+}
+
+// (cmd, const NVNtexture* src, const NVNtextureView* srcView, const NVNcopyRegion* srcRegion, const NVNtexture* dst,
+// const NVNtextureView* dstView, const NVNcopyRegion* dstRegion, int flags). NVNcopyRegion: {int x, y, z, w, h, d}.
+void CopyTextureToTexture(CPU& c) {
+    const auto region = [](uint64_t r) {
+        return render::Rect{ld<int32_t>(r), ld<int32_t>(r + 4), ld<uint32_t>(r + 12), ld<uint32_t>(r + 16)};
+    };
+    if (!c.x[3] || !c.x[6]) return;
+    record(c, render::CopyTexture{c.x[1], c.x[4], view_level(c, c.x[2]), view_level(c, c.x[5]), region(c.x[3]),
+                                  region(c.x[6])});
+}
+
+void CallCommands(CPU& c) {  // (cmd, int count, const NVNcommandHandle*): the lists' commands, in place
+    std::vector<std::shared_ptr<const render::CommandList>> lists;
+    for (uint32_t k = 0; k < uint32_t(c.x[1]); k++)
+        if (auto l = command_list(ld<uint64_t>(c.x[2] + 8 * k))) lists.push_back(std::move(l));
+    if (auto* cb = get<CommandBuffer>(c.x[0])) {
+        std::lock_guard lk(cb->lock);
+        for (const auto& l : lists)
+            cb->recording->commands.insert(cb->recording->commands.end(), l->commands.begin(), l->commands.end());
+    }
+}
+
+// ---- syncs and queues -------------------------------------------------------------------------------------------
+
+void SyncInitialize(CPU& c) { c.x[0] = 1; }  // NVNboolean (NVNsync*, NVNdevice*)
+void SyncFinalize(CPU&) {}
+
+// NVNsyncWaitResult (const NVNsync*, u64 timeout): 0, already signaled, once the work before every fence ran.
+void SyncWait(CPU& c) {
+    render::finish();
+    c.x[0] = 0;
+}
+
+void QueueInitialize(CPU& c) { c.x[0] = 1; }  // NVNboolean (NVNqueue*, const NVNqueueBuilder*)
+void QueueFinalize(CPU&) {}
+
+void QueueSubmitCommands(CPU& c) {  // (NVNqueue*, int count, const NVNcommandHandle*)
+    std::vector<std::shared_ptr<const render::CommandList>> lists;
+    static std::atomic<uint32_t> unknown{0};
+    for (uint32_t k = 0; k < uint32_t(c.x[1]); k++) {
+        const uint64_t handle = ld<uint64_t>(c.x[2] + 8 * k);
+        if (auto l = command_list(handle))
+            lists.push_back(std::move(l));
+        else if (unknown++ < 5)
+            log("nvn: submitted handle %llx is unknown", static_cast<unsigned long long>(handle));
+    }
+    render::submit(lists);
+}
+
+void QueueFlush(CPU&) {}
+void QueueFinish(CPU&) { render::finish(); }
+void QueueFenceSync(CPU&) {}                 // (NVNqueue*, NVNsync*, NVNsyncCondition, int flags)
+void QueueWaitSync(CPU& c) { c.x[0] = 1; }  // NVNboolean (NVNqueue*, const NVNsync*): one queue, in order
+
+// ---- windows ----------------------------------------------------------------------------------------------------
+
+struct Window : Object {
+    std::vector<uint64_t> textures;
+    int active = 0, next = 0, interval = 1;
+    int32_t crop[4]{};
+};
+
+void WindowInitialize(CPU& c) {  // NVNboolean (NVNwindow*, const NVNwindowBuilder*)
+    const uint64_t guest = c.x[0], builder = c.x[1];
+    auto& w = make<Window>(guest);
+    const int n = int(driver(c, "nvnWindowBuilderGetNumTextures", {builder}));
+    for (int k = 0; k < n; k++) w.textures.push_back(driver(c, "nvnWindowBuilderGetTexture", {builder, uint64_t(k)}));
+    w.active = int(driver(c, "nvnWindowBuilderGetNumActiveTextures", {builder}));
+    if (w.active <= 0 || w.active > n) w.active = n;
+    w.interval = int(driver(c, "nvnWindowBuilderGetPresentInterval", {builder}));
+    window_textures(w.textures);
+    log("nvn: window %llx: %d textures (%d active), present interval %d", static_cast<unsigned long long>(guest), n,
+        w.active, w.interval);
+    c.x[0] = 1;
+}
+
+void WindowFinalize(CPU& c) { destroy(c.x[0]); }
+
+int next_texture(Window* w) {
+    if (!w || w->active <= 0) return 0;
+    const int index = w->next;
+    w->next = (w->next + 1) % w->active;
+    return index;
+}
+
+// NVNwindowAcquireTextureResult (NVNwindow*, NVNsync* textureAvailableSync, int* textureIndex): 0, success
+void WindowAcquireTexture(CPU& c) {
+    const int index = next_texture(get<Window>(c.x[0]));
+    if (c.x[2]) st<int32_t>(c.x[2], index);
+    c.x[0] = 0;
+}
+
+// NVNqueueAcquireTextureResult (NVNqueue*, NVNwindow*, int* textureIndex): 0, success
+void QueueAcquireTexture(CPU& c) {
+    const int index = next_texture(get<Window>(c.x[1]));
+    if (c.x[2]) st<int32_t>(c.x[2], index);
+    c.x[0] = 0;
+}
+
+void WindowGetNumTextures(CPU& c) {
+    const auto* w = get<Window>(c.x[0]);
+    c.x[0] = w ? w->textures.size() : 0;
+}
+
+void WindowGetNumActiveTextures(CPU& c) {
+    const auto* w = get<Window>(c.x[0]);
+    c.x[0] = w ? uint64_t(w->active) : 0;
+}
+
+void WindowSetNumActiveTextures(CPU& c) {
+    if (auto* w = get<Window>(c.x[0])) w->active = std::clamp(int(c.x[1]), 1, std::max(1, int(w->textures.size())));
+}
+
+void WindowGetPresentInterval(CPU& c) {
+    const auto* w = get<Window>(c.x[0]);
+    c.x[0] = w ? uint64_t(w->interval) : 1;
+}
+
+void WindowSetPresentInterval(CPU& c) {
+    if (auto* w = get<Window>(c.x[0])) w->interval = int(c.x[1]);
+}
+
+void WindowSetCrop(CPU& c) {  // (NVNwindow*, int x, int y, int width, int height)
+    if (auto* w = get<Window>(c.x[0]))
+        for (int k = 0; k < 4; k++) w->crop[k] = int32_t(c.x[1 + k]);
+}
+
+void WindowGetCrop(CPU& c) {  // (const NVNwindow*, NVNrectangle* crop)
+    if (const auto* w = get<Window>(c.x[0]); w && c.x[1])
+        for (int k = 0; k < 4; k++) st<int32_t>(c.x[1] + 4 * k, w->crop[k]);
+}
+
+std::atomic<uint64_t> g_presents{0};
+
+void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
+    if (const auto* w = get<Window>(c.x[1]); w && int(c.x[2]) >= 0 && size_t(c.x[2]) < w->textures.size())
+        render::present(w->textures[size_t(c.x[2])]);
+    const uint64_t n = ++g_presents;
+    if ((n & (n - 1)) == 0) log("nvn: present #%llu", static_cast<unsigned long long>(n));
+}
+
+}  // namespace
+
+NX_HLE("nvnCommandBufferInitialize", CommandBufferInitialize);
+NX_HLE("nvnCommandBufferFinalize", CommandBufferFinalize);
+NX_HLE("nvnCommandBufferBeginRecording", CommandBufferBeginRecording);
+NX_HLE("nvnCommandBufferEndRecording", CommandBufferEndRecording);
+NX_HLE("nvnCommandBufferAddCommandMemory", AddCommandMemory);
+NX_HLE("nvnCommandBufferAddControlMemory", AddControlMemory);
+NX_HLE("nvnCommandBufferGetCommandMemoryUsed", (memory_query<true, 0>));
+NX_HLE("nvnCommandBufferGetCommandMemorySize", (memory_query<true, 1>));
+NX_HLE("nvnCommandBufferGetCommandMemoryFree", (memory_query<true, 2>));
+NX_HLE("nvnCommandBufferGetControlMemoryUsed", (memory_query<false, 0>));
+NX_HLE("nvnCommandBufferGetControlMemorySize", (memory_query<false, 1>));
+NX_HLE("nvnCommandBufferGetControlMemoryFree", (memory_query<false, 2>));
+NX_HLE("nvnCommandBufferSetRenderTargets", SetRenderTargets);
+NX_HLE("nvnCommandBufferClearColor", ClearColor);
+NX_HLE("nvnCommandBufferClearDepthStencil", ClearDepthStencil);
+NX_HLE("nvnCommandBufferSetViewport", SetViewport);
+NX_HLE("nvnCommandBufferSetViewports", SetViewports);
+NX_HLE("nvnCommandBufferSetScissor", SetScissor);
+NX_HLE("nvnCommandBufferSetScissors", SetScissors);
+NX_HLE("nvnCommandBufferCopyTextureToTexture", CopyTextureToTexture);
+NX_HLE("nvnCommandBufferCallCommands", CallCommands);
+NX_HLE("nvnSyncInitialize", SyncInitialize);
+NX_HLE("nvnSyncFinalize", SyncFinalize);
+NX_HLE("nvnSyncWait", SyncWait);
+NX_HLE("nvnQueueInitialize", QueueInitialize);
+NX_HLE("nvnQueueFinalize", QueueFinalize);
+NX_HLE("nvnQueueSubmitCommands", QueueSubmitCommands);
+NX_HLE("nvnQueueFlush", QueueFlush);
+NX_HLE("nvnQueueFinish", QueueFinish);
+NX_HLE("nvnQueueFenceSync", QueueFenceSync);
+NX_HLE("nvnQueueWaitSync", QueueWaitSync);
+NX_HLE("nvnQueuePresentTexture", QueuePresentTexture);
+NX_HLE("nvnQueueAcquireTexture", QueueAcquireTexture);
+NX_HLE("nvnWindowInitialize", WindowInitialize);
+NX_HLE("nvnWindowFinalize", WindowFinalize);
+NX_HLE("nvnWindowAcquireTexture", WindowAcquireTexture);
+NX_HLE("nvnWindowGetNumTextures", WindowGetNumTextures);
+NX_HLE("nvnWindowGetNumActiveTextures", WindowGetNumActiveTextures);
+NX_HLE("nvnWindowSetNumActiveTextures", WindowSetNumActiveTextures);
+NX_HLE("nvnWindowGetPresentInterval", WindowGetPresentInterval);
+NX_HLE("nvnWindowSetPresentInterval", WindowSetPresentInterval);
+NX_HLE("nvnWindowSetCrop", WindowSetCrop);
+NX_HLE("nvnWindowGetCrop", WindowGetCrop);
+
+}  // namespace nx::nvn
