@@ -1,0 +1,383 @@
+// The settings without the game or a window: the defaults, the file's round trip, its mistakes and versions,
+// loading and saving in a folder of the test's own, the command line's and the environment's overrides, what the
+// settings come to for the engine, and the remapping.
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "nx/settings/controls.hpp"
+#include "nx/settings/settings.hpp"
+
+using namespace nx::settings;
+namespace host = qilin::host;
+
+static int failures = 0;
+static void check(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what);
+        ++failures;
+    }
+}
+static bool near(double a, double b, double eps = 1e-4) { return std::fabs(a - b) < eps; }
+
+static std::string read_text(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    std::stringstream s;
+    s << in.rdbuf();
+    return s.str();
+}
+static void write_text(const std::filesystem::path& p, const std::string& text) {
+    std::ofstream out(p, std::ios::binary);
+    out << text;
+}
+static bool has_line(const std::string& text, const std::string& line) {
+    std::istringstream in(text);
+    for (std::string l; std::getline(in, l);)
+        if (l == line) return true;
+    return false;
+}
+
+static void test_defaults() {
+    const Settings s = default_settings();
+    check(s.frame_rate == FrameCap::fps60 && s.interpolate, "default frame rate: the game's 60, interpolation on");
+    check(s.aspect == Aspect::r16_9 && s.internal_scale == 100, "default picture: the game's 16:9 at 100%");
+    check(s.mode == Mode::handheld, "default mode: handheld (the mouse is the touch screen)");
+    check(s.volume == 100 && s.channels == Channels::stereo, "default sound: full volume, stereo");
+    check(s.pointer_toggle == kCtlRStick && s.pointer_touch == kCtlR, "default stick pointer: R-stick press toggles, R touches");
+    // Every Switch button has a pad button and a key; the stick directions have keys.
+    for (unsigned c = 0; c < kControlCount; ++c) {
+        bool pad = false, key = false;
+        for (const Binding& b : s.controls[c]) (b.kind == Binding::kPad ? pad : key) = true;
+        check(key, "every control has a key by default");
+        check(pad == is_button(Control(c)), "the buttons (only) have a pad button by default");
+    }
+    // By position: the pad's right face button is the Switch's A; by label, the pad's A is.
+    check(s.controls[kCtlA][0] == Binding{Binding::kPad, host::kPadB, {}}, "by position: pad B is A");
+    Settings l = s;
+    default_controls(l, true);
+    check(l.controls[kCtlA][0] == Binding{Binding::kPad, host::kPadA, {}}, "by label: pad A is A");
+    check(l.controls[kCtlY][0] == Binding{Binding::kPad, host::kPadY, {}}, "by label: pad Y is Y");
+    // An input presses one control at most.
+    std::map<std::string, int> seen;
+    for (unsigned c = 0; c < kControlCount; ++c)
+        for (const Binding& b : s.controls[c]) ++seen[binding_text(b)];
+    bool unique = true;
+    for (const auto& [text, count] : seen) unique = unique && count == 1;
+    check(unique, "no default input is on two controls");
+    // The defaults' text reads back as the defaults, with no mistakes.
+    Settings back;
+    std::string error;
+    check(parse_settings(settings_text(s), back, error), "the defaults' text reads");
+    check(back == s, "the defaults round-trip");
+    check(error.empty(), "no error for the defaults");
+    check(settings_text(s).starts_with("# Captain Toad"), "the file opens with its comment");
+    check(has_line(settings_text(s), "version = 1"), "the file says its version");
+}
+
+static void test_round_trip() {
+    Settings s = default_settings();
+    s.fullscreen = true;
+    s.monitor = "Monitor #2 \"left\"";  // a # and quotes: written in quotes
+    s.aspect = Aspect::r32_9;
+    s.internal_scale = 0;
+    s.field_of_view = 115;
+    s.frame_rate = FrameCap::unlocked;
+    s.interpolate = false;
+    s.scaling = host::Scaling::integer;
+    s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 33;
+    s.vsync = false, s.low_latency = false, s.match_refresh = false, s.variable_refresh = true;
+    s.gpu = " Spaced GPU ";  // white space at the ends: quoted
+    s.performance_overlay = true;
+    s.mode = Mode::docked;
+    s.controller1 = "usb:045e:028e#1", s.controller2 = "bt:054c:0ce6";
+    s.stick_threshold = 30, s.trigger_threshold = 70, s.rumble_strength = 0;
+    s.motion_controls = false, s.stick_pointer = false;
+    s.pointer_toggle = kCtlMinus, s.pointer_touch = kCtlZR, s.pointer_speed = 250;
+    s.mouse_gyro = false, s.gyro_sensitivity = 60, s.mouse_camera = true, s.mouse_sensitivity = 300;
+    s.controls[kCtlA] = {{Binding::kKey, 0, ","}, {Binding::kPad, host::kPadGuide, {}}, {Binding::kKey, 0, "Keypad #"}};
+    s.controls[kCtlB] = {};
+    s.volume = 35, s.mute_unfocused = true, s.channels = Channels::surround;
+    s.sound_device = "Speakers (Realtek)", s.sound_latency_ms = 120;
+    const std::string text = settings_text(s);
+    Settings back;
+    std::string error;
+    check(parse_settings(text, back, error), "a changed file reads");
+    if (!error.empty()) std::fprintf(stderr, "  %s\n", error.c_str());
+    check(back == s, "every setting round-trips");
+    check(back.monitor == s.monitor && back.gpu == s.gpu, "quoted values round-trip");
+    check(back.controls[kCtlA].size() == 3 && back.controls[kCtlA][0].key == ",", "the comma key round-trips");
+    check(back.controls[kCtlB].empty(), "an unused control round-trips");
+    check(has_line(text, "b ="), "an unused control is written empty");
+    check(settings_text(back) == text, "the text is stable");
+}
+
+static void test_mistakes() {
+    Settings s;
+    std::string error;
+    check(!parse_settings("[display]\nframe_rate = 90\n", s, error), "90 isn't a frame cap");
+    check(error.starts_with("line 2:"), "the error names its line");
+    check(!parse_settings("[display]\naspect = 4:3\n", s, error), "4:3 isn't an aspect");
+    check(!parse_settings("[display]\ninternal_scale = 125\n", s, error), "125 isn't an internal resolution");
+    check(!parse_settings("[display]\nfullscreen = yes\n", s, error), "booleans are true or false");
+    check(!parse_settings("[display]\nvsync = true\nvsync = false\n", s, error), "a key set twice");
+    check(!parse_settings("fullscreen = true\n", s, error), "a key before any section");
+    check(!parse_settings("[video]\n", s, error), "an unknown section");
+    check(!parse_settings("[display]\nbloom = true\n", s, error), "an unknown key");
+    check(!parse_settings("[controls]\na = key:Escape\n", s, error), "Escape is the program's");
+    check(!parse_settings("[controls]\na = mouse\n", s, error), "the mouse isn't bindable");
+    check(!parse_settings("[controls]\na = pad:Z\n", s, error), "no such pad button");
+    check(!parse_settings("[controls]\npointer_toggle = move_up\n", s, error), "the pointer's toggle is a button");
+    check(!parse_settings("[controls]\npointer_toggle = r\npointer_touch = r\n", s, error), "toggle and touch differ");
+    check(!parse_settings("[controls]\ncontroller1 = x\ncontroller2 = x\n", s, error), "two players, one controller");
+    check(!parse_settings("[display]\nmonitor = \"open\n", s, error), "an unclosed quote");
+    check(!parse_settings("[sound]\nvolume = 101\n", s, error), "volume past 100");
+    check(!parse_settings("version = 0\n", s, error), "version 0");
+    check(parse_settings("\xEF\xBB\xBF[display]\r\nvsync = false\r\n", s, error) && !s.vsync, "a BOM and CRLF lines read");
+    check(parse_settings("[DISPLAY]\nFrame_Rate = 144 # comment\n", s, error) && s.frame_rate == FrameCap::fps144,
+          "names are case-blind, comments after values");
+    check(parse_settings("[sound]\nchannels = surround\n", s, error) && s.channels == Channels::surround, "surround is 5.1");
+    check(parse_settings("[display]\naspect = window\ninternal_scale = 150%\n", s, error) && s.aspect == Aspect::window &&
+              s.internal_scale == 150,
+          "aspect window is auto; a scale may say %");
+    // Past its mistakes: the good lines kept, the bad ones at their defaults, the control left whole.
+    std::vector<std::string> errors;
+    s = parse_settings_keeping_going(
+        "[display]\nframe_rate = 120\naspect = 5:4\n[nonsense]\nx = 1\n[controls]\na = key:X, pad:Nope\nb = key:B\n", errors);
+    check(errors.size() == 3, "three mistakes said");
+    check(s.frame_rate == FrameCap::fps120, "a good line before a bad one is kept");
+    check(s.aspect == Aspect::r16_9, "the bad line is at its default");
+    check(s.controls[kCtlA] == default_settings().controls[kCtlA], "a control with a bad input is left as it was");
+    check(s.controls[kCtlB].size() == 1 && s.controls[kCtlB][0].key == "B", "the line after is read");
+    // A repeated input in one list is kept once.
+    check(parse_settings("[controls]\na = key:X, key:X\n", s, error) && s.controls[kCtlA].size() == 1, "duplicates dropped");
+}
+
+static void test_versions() {
+    Settings s;
+    std::string error;
+    // No version line: the current format.
+    check(parse_settings("[display]\nframe_rate = 30\n", s, error) && s.frame_rate == FrameCap::fps30, "no version: read");
+    // A newer build's file: what this build knows is read, the rest said and skipped (not mistakes).
+    std::vector<std::string> errors, notes;
+    s = parse_settings_keeping_going(
+        "version = 7\n[display]\nframe_rate = 240\nray_tracing = true\n[network]\nhost = x\n[sound]\nvolume = 20\n", errors, &notes);
+    check(errors.empty(), "a newer file's keys aren't mistakes");
+    check(notes.size() == 3, "the version, the unknown key and the unknown section are said");
+    check(s.frame_rate == FrameCap::fps240 && s.volume == 20, "a newer file's known keys are read");
+    // The same keys in a file of this version are mistakes.
+    check(!parse_settings("version = 1\n[display]\nray_tracing = true\n", s, error), "an unknown key in this version");
+}
+
+static void test_files() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "toad_settings_test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    const std::filesystem::path sub = dir / "qilin" / "captaintoad";  // made by load
+    const std::filesystem::path file = settings_file(sub);
+    check(file.filename() == "captaintoad.ini", "the file is captaintoad.ini");
+
+    Loaded l = load_settings(sub);
+    check(l.writable && l.problems.empty(), "a first start writes the defaults");
+    check(l.settings == default_settings(), "a first start plays with the defaults");
+    check(std::filesystem::exists(file), "the defaults are written");
+    check(read_text(file) == settings_text(default_settings()), "the written file is the defaults' text");
+
+    Settings s = default_settings();
+    s.frame_rate = FrameCap::fps144, s.volume = 10, s.mode = Mode::docked;
+    check(save_settings(sub, s), "save");
+    check(!std::filesystem::exists(std::filesystem::path(file).concat(".tmp")), "no temporary file left");
+    l = load_settings(sub);
+    check(l.settings == s && l.problems.empty(), "saved settings load back");
+
+    // A file with a mistake: the good lines kept, the old file kept beside it, a clean one written.
+    write_text(file, "[display]\nframe_rate = 120\nvsync = maybe\n");
+    l = load_settings(sub);
+    check(l.settings.frame_rate == FrameCap::fps120 && l.settings.vsync, "a mistaken file's good lines are kept");
+    check(!l.problems.empty() && l.problems[0].find("1 line") != std::string::npos, "the mistake is told");
+    check(read_text(std::filesystem::path(file).concat(".bad")) == "[display]\nframe_rate = 120\nvsync = maybe\n",
+          "the old file is kept as .bad");
+    Settings again;
+    std::string error;
+    check(parse_settings(read_text(file), again, error) && again == l.settings, "a clean file is written in its place");
+
+    // A newer build's file is read and left as it is.
+    const std::string newer = "version = 2\n[display]\nframe_rate = 30\nfuture = 1\n";
+    write_text(file, newer);
+    l = load_settings(sub);
+    check(l.settings.frame_rate == FrameCap::fps30, "a newer file's known keys load");
+    check(read_text(file) == newer, "a newer file isn't rewritten at load");
+    check(!l.problems.empty(), "a newer file is told");
+    std::filesystem::remove_all(dir, ec);
+}
+
+static const char* fake_env(const char* name) {
+    static const std::map<std::string, std::string> env = {
+        {"TOAD_HANDHELD", "0"}, {"TOAD_FPS", "120"}, {"TOAD_ASPECT", "21:9"}, {"TOAD_SCALE", "nope"}, {"TOAD_VOLUME", "50"}};
+    const auto it = env.find(name);
+    return it == env.end() ? nullptr : it->second.c_str();
+}
+
+static void test_overrides() {
+    std::vector<std::string> errors;
+    const Overrides o = parse_overrides({"--game", "x", "--fps", "240", "--windowed", "--surround", "--scale", "200",
+                                         "--no-interpolate", "--volume"},
+                                        fake_env, errors);
+    check(o.has_mode && o.mode == Mode::docked, "TOAD_HANDHELD=0: docked");
+    check(o.has_frame_rate && o.frame_rate == FrameCap::fps240, "the command line wins over the environment");
+    check(o.has_aspect && o.aspect == Aspect::r21_9, "TOAD_ASPECT");
+    check(o.has_scale && o.internal_scale == 200, "--scale");
+    check(o.has_fullscreen && !o.fullscreen, "--windowed");
+    check(o.has_channels && o.channels == Channels::surround, "--surround");
+    check(o.has_interpolate && !o.interpolate, "--no-interpolate");
+    check(o.has_volume && o.volume == 50, "TOAD_VOLUME");
+    check(errors.size() == 2, "a bad TOAD_SCALE and a --volume without a value are said");
+    check(overridden(o, "frame_rate") && !overridden(o, "vsync"), "overridden() by key");
+
+    Settings base = default_settings();
+    base.frame_rate = FrameCap::fps30;
+    const Settings e = effective(base, o);
+    check(e.frame_rate == FrameCap::fps240 && e.mode == Mode::docked && e.internal_scale == 200, "effective takes the overrides");
+    check(base.frame_rate == FrameCap::fps30, "the base (what is saved) is left alone");
+    const Overrides none = parse_overrides({"--game", "x"}, nullptr, errors);
+    check(effective(base, none) == base, "no overrides: the base");
+    check(none.said.empty(), "nothing said");
+}
+
+static void test_conversions() {
+    Settings s = default_settings();
+    check(frame_rate_of(s) == 60, "60");
+    s.frame_rate = FrameCap::fps144;
+    check(frame_rate_of(s) == 144, "144");
+    s.frame_rate = FrameCap::unlocked;
+    check(frame_rate_of(s) == kUnlockedFps, "unlocked");
+    check(display_aspect_of(s, 2.0f) == 0.0f, "16:9 is the game's own (0)");
+    s.aspect = Aspect::r16_10;
+    check(display_aspect_of(s, 2.0f) == 0.0f, "16:10 draws at 16:9");
+    s.aspect = Aspect::r21_9;
+    check(near(display_aspect_of(s, 0.0f), 21.0 / 9.0), "21:9");
+    s.aspect = Aspect::r32_9;
+    check(near(display_aspect_of(s, 0.0f), 32.0 / 9.0), "32:9");
+    s.aspect = Aspect::window;
+    check(near(display_aspect_of(s, 2.4f), 2.4) && display_aspect_of(s, 0.0f) == 0.0f, "auto: the window's");
+    check(near(internal_scale_of(s, 1440.0f), 1.0), "100%");
+    s.internal_scale = 150;
+    check(near(internal_scale_of(s, 0.0f), 1.5), "150%");
+    s.internal_scale = 0;
+    check(near(internal_scale_of(s, 1440.0f), 1.25) && near(internal_scale_of(s, 2160.0f), 2.0), "auto: the window's height");
+    check(near(internal_scale_of(s, 0.0f), 1.0), "auto without a window: 1");
+    check(near(mouse_counts_of(s), 40.0), "mouse sensitivity 100%: 40 counts");
+    s.mouse_sensitivity = 200;
+    check(near(mouse_counts_of(s), 20.0), "200%: 20 counts");
+    check(output_channels_of(s) == 2, "stereo: 2");
+    s.channels = Channels::surround;
+    check(output_channels_of(s) == 6, "5.1: 6");
+    s.fsr = true, s.sharpness = 40, s.vsync = false;
+    const host::Picture p = picture_of(s);
+    check(p.fsr && near(p.sharpness, 0.4) && !p.vsync, "the picture");
+}
+
+static int key_code(const char* name, void*) {
+    static const char* const kKeys[] = {"Space", "W", "Up", "E", "Left Shift"};
+    for (int i = 0; i < 5; ++i)
+        if (std::strcmp(kKeys[i], name) == 0) return i;
+    return -1;
+}
+
+static void test_remap() {
+    Settings s = default_settings();
+    Remapper r;
+    r.look_up(s.controls, key_code, nullptr);
+    bool keys[5] = {};
+    host::PadState pad;
+    // Nothing held: nothing out.
+    host::PadState out = r.apply(pad, keys, 5);
+    check(out.buttons == 0 && out.left_x == 0 && out.right_y == 0, "nothing in, nothing out");
+    // The pad by position: its B (right) is the Switch's A, which runtime/hid reads (by position) as kPadB.
+    pad.buttons = host::kPadB;
+    out = r.apply(pad, keys, 5);
+    check(out.buttons == hid_bit(kCtlA) && hid_bit(kCtlA) == host::kPadB, "pad B presses A");
+    pad.buttons = host::kPadA;
+    out = r.apply(pad, keys, 5);
+    check(out.buttons == hid_bit(kCtlB), "pad A presses B");
+    // Keys: Space is A, W pushes the left stick up all the way, Up the right one.
+    pad = {};
+    keys[0] = keys[1] = keys[2] = true;
+    out = r.apply(pad, keys, 5);
+    check((out.buttons & hid_bit(kCtlA)) != 0, "Space presses A");
+    check(out.left_y == 1.0f && out.right_y == 1.0f, "W and Up push the sticks all the way");
+    check((out.stick_buttons & host::kPadUp) && (out.buttons & host::kPadUp), "the stick past half way counts as the D-pad");
+    keys[0] = keys[1] = keys[2] = false;
+    // The left stick's own D-pad bits don't press the D-pad's bindings; the stick goes through as it is.
+    pad.buttons = host::kPadUp;
+    pad.stick_buttons = host::kPadUp;
+    pad.left_y = 0.9f;
+    out = r.apply(pad, keys, 5);
+    check(out.left_y == 0.9f && out.stick_buttons == host::kPadUp, "the stick stays a stick");
+    pad.stick_buttons = 0;  // the real D-pad
+    out = r.apply(pad, keys, 5);
+    check((out.buttons & host::kPadUp) && !(out.stick_buttons & host::kPadUp), "the D-pad presses up");
+    // ZR from the trigger: a button, pulled all the way.
+    pad = {};
+    pad.buttons = host::kPadRT;
+    pad.right_trigger = 0.6f;
+    out = r.apply(pad, keys, 5);
+    check((out.buttons & host::kPadRT) && out.right_trigger == 1.0f, "ZR all the way");
+    // The mouse's buttons go on for runtime/hid (it takes them as the touch screen).
+    pad = {};
+    pad.buttons = host::kPadClick;
+    out = r.apply(pad, keys, 5);
+    check(out.buttons == host::kPadClick, "the mouse passes through");
+    // Remapped: A on pad X and key E; pad B now presses nothing.
+    s.controls[kCtlA] = {{Binding::kPad, host::kPadX, {}}, {Binding::kKey, 0, "E"}};
+    s.controls[kCtlY].clear();
+    s.controls[kCtlX].clear();
+    r.look_up(s.controls, key_code, nullptr);
+    pad = {};
+    pad.buttons = host::kPadX;
+    check(r.apply(pad, keys, 5).buttons == hid_bit(kCtlA), "pad X presses A after a remap");
+    pad.buttons = host::kPadB;
+    check(r.apply(pad, keys, 5).buttons == 0, "pad B presses nothing after a remap");
+    pad = {};
+    keys[3] = true;
+    check(r.held(kCtlA, pad, keys, 5), "key E holds A");
+    check(!r.held(kCtlA, pad, nullptr, 0), "no keyboard: not held");
+    // Opposite keys cancel.
+    s.controls[kCtlMoveUp] = {{Binding::kKey, 0, "W"}};
+    s.controls[kCtlMoveDown] = {{Binding::kKey, 0, "Up"}};
+    r.look_up(s.controls, key_code, nullptr);
+    bool both[5] = {false, true, true, false, false};
+    pad = {};
+    pad.left_y = -0.3f;
+    check(r.apply(pad, both, 5).left_y == -0.3f, "opposite keys leave the stick as it is");
+    // Names.
+    check(control_by_name("ZL") == kCtlZL && control_by_name("nope") == kControlCount, "control names");
+    Binding b;
+    std::string why;
+    check(parse_binding(" Pad:rb ", b, why) && b.pad == host::kPadRB, "pad names are case-blind");
+    check(binding_text(b) == "pad:RB" && binding_label(b) == "Pad RB", "binding text and label");
+    const std::vector<std::string> items = input_items("key:,, pad:A");
+    check(items.size() == 2 && items[0] == "key:,", "the comma key splits right");
+}
+
+int main() {
+    test_defaults();
+    test_round_trip();
+    test_mistakes();
+    test_versions();
+    test_files();
+    test_overrides();
+    test_conversions();
+    test_remap();
+    if (failures) {
+        std::fprintf(stderr, "%d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("toad_settings_test: all passed\n");
+    return 0;
+}
