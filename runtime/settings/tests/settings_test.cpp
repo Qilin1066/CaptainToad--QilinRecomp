@@ -77,7 +77,9 @@ static void test_defaults() {
     check(back == s, "the defaults round-trip");
     check(error.empty(), "no error for the defaults");
     check(settings_text(s).starts_with("# Captain Toad"), "the file opens with its comment");
-    check(has_line(settings_text(s), "version = 1"), "the file says its version");
+    check(has_line(settings_text(s), "version = 2"), "the file says its version");
+    check(s.anti_aliasing == AntiAliasing::off && !s.aa_ui && s.anisotropic_filtering == 0 && s.area_downscale,
+          "default anti-aliasing off, the game's own filtering, area downscaling");
 }
 
 static void test_round_trip() {
@@ -90,7 +92,8 @@ static void test_round_trip() {
     s.frame_rate = FrameCap::unlocked;
     s.interpolate = false;
     s.scaling = host::Scaling::integer;
-    s.smooth = false, s.smaa = true, s.fsr = true, s.sharpness = 33;
+    s.smooth = false, s.anti_aliasing = AntiAliasing::fxaa, s.aa_ui = true, s.fsr = true, s.sharpness = 33;
+    s.anisotropic_filtering = 8, s.area_downscale = false;
     s.vsync = false, s.low_latency = false, s.match_refresh = false, s.variable_refresh = true;
     s.gpu = " Spaced GPU ";  // white space at the ends: quoted
     s.performance_overlay = true;
@@ -170,6 +173,26 @@ static void test_versions() {
     check(errors.empty(), "a newer file's keys aren't mistakes");
     check(notes.size() == 3, "the version, the unknown key and the unknown section are said");
     check(s.frame_rate == FrameCap::fps240 && s.volume == 20, "a newer file's known keys are read");
+    // Version 1's smaa becomes anti_aliasing; a file without a version line is version 1.
+    check(parse_settings("[display]\nsmaa = true\n", s, error) && s.anti_aliasing == AntiAliasing::smaa, "v1 smaa = true: smaa");
+    check(parse_settings("version = 1\n[display]\nsmaa = false\n", s, error) && s.anti_aliasing == AntiAliasing::off,
+          "v1 smaa = false: off");
+    check(parse_settings("[display]\nanti_aliasing = fxaa\nsmaa = true\n", s, error) && s.anti_aliasing == AntiAliasing::fxaa,
+          "anti_aliasing wins over a v1 smaa, in either order");
+    check(!parse_settings("version = 2\n[display]\nsmaa = true\n", s, error), "smaa isn't a version 2 key");
+    check(!parse_settings("[display]\nanti_aliasing = msaa\n", s, error), "msaa isn't an anti-aliasing");
+    check(!parse_settings("[display]\nanisotropic_filtering = 3\n", s, error) && error.find("2, 4, 8 or 16") != std::string::npos,
+          "anisotropy is a power of two");
+    check(!parse_settings("[display]\nanisotropic_filtering = 1\n", s, error), "anisotropy 1 isn't offered");
+    check(!parse_settings("[display]\nanisotropic_filtering = 32\n", s, error) && error.find("2, 4, 8 or 16") != std::string::npos,
+          "anisotropy past 16");
+    check(parse_settings("[display]\nanisotropic_filtering = 16\n", s, error) && s.anisotropic_filtering == 16, "16x");
+    int version = 0;
+    std::vector<std::string> e2;
+    parse_settings_keeping_going("[display]\nvsync = true\n", e2, nullptr, &version);
+    check(version == 1, "no version line: version 1");
+    parse_settings_keeping_going(settings_text(default_settings()), e2, nullptr, &version);
+    check(version == kFormatVersion, "this build's text: this version");
     // The same keys in a file of this version are mistakes.
     check(!parse_settings("version = 1\n[display]\nray_tracing = true\n", s, error), "an unknown key in this version");
 }
@@ -206,8 +229,16 @@ static void test_files() {
     std::string error;
     check(parse_settings(read_text(file), again, error) && again == l.settings, "a clean file is written in its place");
 
+    // A version 1 file is read as it was meant and written again in this version.
+    write_text(file, "version = 1\n[display]\nsmaa = true\nframe_rate = 120\n");
+    l = load_settings(sub);
+    check(l.problems.empty() && l.settings.anti_aliasing == AntiAliasing::smaa && l.settings.frame_rate == FrameCap::fps120,
+          "a version 1 file loads, smaa migrated");
+    check(read_text(file) == settings_text(l.settings), "a version 1 file is written again in this version");
+    check(has_line(read_text(file), "anti_aliasing = smaa") && !has_line(read_text(file), "smaa = true"), "smaa rewritten");
+
     // A newer build's file is read and left as it is.
-    const std::string newer = "version = 2\n[display]\nframe_rate = 30\nfuture = 1\n";
+    const std::string newer = "version = 9\n[display]\nframe_rate = 30\nfuture = 1\n";
     write_text(file, newer);
     l = load_settings(sub);
     check(l.settings.frame_rate == FrameCap::fps30, "a newer file's known keys load");

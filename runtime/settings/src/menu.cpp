@@ -632,8 +632,23 @@ void Menu::display_page() {
     choice("Scaling", s_.scaling, kScaling);
     ImGui::Checkbox("Smooth", &s_.smooth);
     ImGui::SameLine();
-    ImGui::Checkbox("SMAA", &s_.smaa);
+    ImGui::Checkbox("Area downscaling", &s_.area_downscale);
+    tooltip("A picture drawn larger than the window is shrunk by averaging (off: bilinear).");
+    // One anti-aliasing at most: a single choice.
+    static constexpr std::array<const char*, 3> kAntiAliasing = {"Off", "FXAA (cheap)", "SMAA 1x"};
+    choice("Anti-aliasing", s_.anti_aliasing, kAntiAliasing);
     ImGui::SameLine();
+    ImGui::BeginDisabled(s_.anti_aliasing == AntiAliasing::off);
+    ImGui::Checkbox("Over the HUD too", &s_.aa_ui);
+    ImGui::EndDisabled();
+    {
+        static constexpr unsigned kLevels[] = {0, 2, 4, 8, 16};
+        static constexpr std::array<const char*, 5> kNames = {"The game's own", "2x", "4x", "8x", "16x"};
+        int pick = 0;
+        for (int i = 0; i < 5; ++i)
+            if (kLevels[i] == s_.anisotropic_filtering) pick = i;
+        if (ImGui::Combo("Anisotropic filtering", &pick, kNames.data(), 5)) s_.anisotropic_filtering = kLevels[pick];
+    }
     ImGui::BeginDisabled(!display_.fsr_available());
     ImGui::Checkbox("FSR 1", &s_.fsr);
     ImGui::EndDisabled();

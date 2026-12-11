@@ -5,8 +5,11 @@
 // that can't be read doesn't stop the game: the lines that read are kept, the file as it was is copied to
 // captaintoad.ini.bad and written again clean, and the player is told.
 //
-// The file carries its format's version (version = 1, before the first section). A file without one is read as
-// version 1; one from a newer build is read for what this build knows, and its other keys are said and skipped.
+// The file carries its format's version (version = 2, before the first section). A file without one is read as
+// version 1, the first; one from a newer build is read for what this build knows, and its other keys are said and
+// skipped. An older file is read as it was meant and written again in this version (load_settings). Version 2:
+// [display] anti_aliasing (off, fxaa, smaa) replaces version 1's smaa (true: smaa), with aa_ui,
+// anisotropic_filtering and area_downscale.
 //
 // Pure: no window, no game. Runtime code: no std::format (macOS 10.15).
 #pragma once
@@ -21,7 +24,7 @@
 
 namespace nx::settings {
 
-inline constexpr int kFormatVersion = 1;
+inline constexpr int kFormatVersion = 2;
 
 // Frames a second the presenter aims for. The game's logic steps at 60 Hz whatever this is (nx/game/pacing.h);
 // above 60 the frames between steps are drawn with the cameras interpolated.
@@ -33,6 +36,8 @@ enum class Aspect : uint8_t { r16_9, r16_10, r21_9, r32_9, window };
 // or handheld (1280x720, the touch screen: the mouse touches it).
 enum class Mode : uint8_t { docked, handheld };
 enum class Channels : uint8_t { stereo, surround };  // surround: 5.1
+// Anti-aliasing of the picture, one at most: FXAA (cheap) or SMAA 1x.
+enum class AntiAliasing : uint8_t { off, fxaa, smaa };
 
 struct Settings {
     // [display]
@@ -47,7 +52,12 @@ struct Settings {
     bool interpolate = true;   // above 60: cameras drawn between the game's steps
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
     bool smooth = true;        // bilinear; off: nearest pixel
-    bool smaa = false;         // SMAA 1x anti-aliasing
+    AntiAliasing anti_aliasing = AntiAliasing::off;
+    bool aa_ui = false;        // the anti-aliasing over the HUD and menus too (off: the 3D scene only)
+    // Texture filtering at an angle: 0, the game's own; else 2, 4, 8 or 16 times.
+    unsigned anisotropic_filtering = 0;
+    // A frame buffer larger than the window shrunk by averaging each pixel's area (off: bilinear).
+    bool area_downscale = true;
     bool fsr = false;          // AMD FSR 1 where the picture is shown larger than it's drawn
     unsigned sharpness = 80;   // FSR's sharpening, 0-100
     bool vsync = true;
@@ -115,6 +125,7 @@ qilin::host::Picture picture_of(const Settings& s);
 
 const char* frame_cap_text(FrameCap c);  // "60", "unlocked"
 const char* aspect_text(Aspect a);       // "16:9", "auto"
+const char* anti_aliasing_text(AntiAliasing a);  // "off", "fxaa", "smaa"
 
 // ---- The file ---------------------------------------------------------------------------------------------------
 
@@ -122,8 +133,9 @@ const char* aspect_text(Aspect a);       // "16:9", "auto"
 bool parse_settings(const std::string& text, Settings& out, std::string& error);
 // The same, past its mistakes: every line that reads is taken, each that doesn't is said in `errors` and left at
 // its default. `notes`: what isn't a mistake but is worth saying (a newer build's keys, skipped).
+// `version`: the file's format version (1 without a version line).
 Settings parse_settings_keeping_going(const std::string& text, std::vector<std::string>& errors,
-                                      std::vector<std::string>* notes = nullptr);
+                                      std::vector<std::string>* notes = nullptr, int* version = nullptr);
 // The file's text, with comments explaining each part.
 std::string settings_text(const Settings& s);
 
