@@ -300,7 +300,10 @@ static void test_conversions() {
     s.internal_scale = 150;
     check(near(internal_scale_of(s, 0.0f), 1.5), "150%");
     s.internal_scale = 0;
-    check(near(internal_scale_of(s, 1440.0f), 1.25) && near(internal_scale_of(s, 2160.0f), 2.0), "auto: the window's height");
+    s.mode = Mode::docked;
+    check(near(internal_scale_of(s, 1440.0f), 1.25) && near(internal_scale_of(s, 2160.0f), 2.0), "auto docked: over 1080");
+    s.mode = Mode::handheld;
+    check(near(internal_scale_of(s, 1440.0f), 2.0) && near(internal_scale_of(s, 1080.0f), 1.5), "auto handheld: over 720");
     check(near(internal_scale_of(s, 0.0f), 1.0), "auto without a window: 1");
     check(near(mouse_counts_of(s), 40.0), "mouse sensitivity 100%: 40 counts");
     s.mouse_sensitivity = 200;
