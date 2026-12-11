@@ -2,7 +2,7 @@
 # game's own lists are its CMakeLists.txt's). Included from CMakeLists.txt after the
 # launcher's program (tools/player-kit/launcher/launcher.cmake), before the
 # games:
-#   qilin_player_kit(<game> LIBRARIES <targets...> [CXXFLAGS <flags...>] [STACK <bytes>])
+#   qilin_player_kit(<game> LIBRARIES <targets...> [CXXFLAGS <flags...>] [STACK <bytes>] [FIXED_BASE])
 # Everything but the lifted code in one archive, lib<game>_kit.a (target
 # <game>_kit: the LIBRARIES merged, SDL3-static among them), beside it the
 # runtime's headers, the recompiler and build-flags.txt: how the player's
@@ -37,9 +37,11 @@ if(TARGET qilin_launcher_stub)
 endif()
 
 function(qilin_player_kit game)
-    cmake_parse_arguments(PARSE_ARGV 1 kit "" "STACK" "LIBRARIES;CXXFLAGS")
+    # FIXED_BASE (Windows): no ASLR for the program, so nothing of the process's own lands in guest address ranges
+    # reserved at fixed places.
+    cmake_parse_arguments(PARSE_ARGV 1 kit "FIXED_BASE" "STACK" "LIBRARIES;CXXFLAGS")
     if(kit_UNPARSED_ARGUMENTS OR NOT kit_LIBRARIES)
-        message(FATAL_ERROR "qilin_player_kit(${game} LIBRARIES <targets...> [CXXFLAGS <flags...>] [STACK <bytes>])")
+        message(FATAL_ERROR "qilin_player_kit(${game} LIBRARIES <targets...> [CXXFLAGS <flags...>] [STACK <bytes>] [FIXED_BASE])")
     endif()
     if(NOT kit_STACK)
         set(kit_STACK 8388608)
@@ -75,6 +77,9 @@ function(qilin_player_kit game)
         set(kit_system_libraries -lm -lkernel32 -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32
             -lsetupapi -lshell32 -ldinput8 -lwinspool -lcomdlg32)
         set(kit_ldflags "-static -O2 -Wl,--stack,${kit_STACK}")  # lifted calls nest as deeply as the guest's
+        if(kit_FIXED_BASE)
+            string(APPEND kit_ldflags " -Wl,--no-dynamicbase")
+        endif()
         set(kit_icon " $kit/lib/icon.o")
         set(kit_native "")  # the launcher's default, -march=native
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")

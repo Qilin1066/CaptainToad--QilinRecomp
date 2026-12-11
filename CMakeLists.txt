@@ -414,8 +414,12 @@ if(TOAD_CORE)
             target_link_libraries(captaintoad PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${lib}>")
         endforeach()
         target_link_libraries(captaintoad PRIVATE toad_main toad_sdk qilin_warnings)
+        # The guest's address ranges are reserved at fixed places (runtime.h). With ASLR (high-entropy on 64-bit),
+        # one of the process's own early allocations now and then lands in them; without it they stay low.
         if(WIN32 AND NOT MSVC)
-            target_link_options(captaintoad PRIVATE -Wl,--stack,16777216)
+            target_link_options(captaintoad PRIVATE -Wl,--stack,16777216 -Wl,--no-dynamicbase)
+        elseif(MSVC)
+            target_link_options(captaintoad PRIVATE /DYNAMICBASE:NO)
         endif()
     endif()
 endif()
