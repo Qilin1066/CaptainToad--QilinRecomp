@@ -163,6 +163,10 @@ void test_files() {
                merged.draws.back() == std::make_pair(1u, 0u),
            "manifest: merging adds only what's new, after what was there");
     expect(parse_manifest("", back_m, error) && back_m.empty(), "manifest: an empty one");
+    Manifest builtin;
+    expect(parse_manifest(builtin_manifest(), builtin, error), "manifest: the built-in one reads");
+    std::printf("pipeline_test: the built-in manifest: %zu programs, %zu states, %zu draws%s%s\n", builtin.programs.size(),
+                builtin.states.size(), builtin.draws.size(), error.empty() ? "" : ": ", error.c_str());
     for (const char* bad_text :
          {"toad-pipelines 2\n", "p - - - - -\n", "toad-pipelines 1\np 12 - - - -\n", "toad-pipelines 1\ns x=1\n",
           "toad-pipelines 1\ns c8=1\n", "toad-pipelines 1\nd 0 0\n", "toad-pipelines 1\ns b0=1,2\n",
