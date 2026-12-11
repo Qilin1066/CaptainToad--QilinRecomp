@@ -323,7 +323,8 @@ if(TOAD_CORE)
         runtime/src/kernel.cpp runtime/src/svc_process.cpp runtime/src/ipc.cpp runtime/src/svc_misc.cpp
         runtime/src/hle_fs.cpp runtime/src/hle_system.cpp runtime/src/hle_vi.cpp
         runtime/src/nvn/nvn_entry.cpp runtime/src/nvn/nvn_device.cpp
-        runtime/src/nvn/nvn_texture_layout.cpp runtime/src/nvn/nvn_objects.cpp runtime/src/nvn/nvn_queue.cpp)
+        runtime/src/nvn/nvn_texture_layout.cpp runtime/src/nvn/nvn_objects.cpp runtime/src/nvn/nvn_queue.cpp
+        runtime/src/nvn/nvn_program.cpp)
     target_include_directories(toad_core PUBLIC runtime/include runtime/render/include PRIVATE runtime/src)
     if(NOT TARGET toad_render)  # no renderer in this build: the NVN layer's calls go nowhere
         target_sources(toad_core PRIVATE runtime/src/nvn/render_null.cpp)

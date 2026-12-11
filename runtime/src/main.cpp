@@ -211,7 +211,6 @@ NX_HLE("__rtld_fini", rtld_fini);
 NX_HLE("__process_return", process_return);
 
 void boot(void*) {
-    memory_init();
     kernel_init();
     const ModuleInfo* mods[] = {&main_module(), &sdk_module()};
     load_modules(mods, std::size(mods), process().exefs);
@@ -262,6 +261,8 @@ void kernel_init() { plat::set_fault_handler(on_fault); }
 }  // namespace nx
 
 int main(int argc, char** argv) {
+    // The guest's fixed address ranges first, before the host's libraries and threads take addresses of their own.
+    nx::memory_init();
     const qilin::CommandLine args(argc, argv);
     std::string game;
     [[maybe_unused]] bool headless = false;

@@ -56,10 +56,12 @@ const std::map<uint32_t, int32_t> kDeviceInfo = {
     {43, 0x40000},  // provisional: the driver reads [dev+0x20]<<10
     {44, 0xf},
     {45, 0x0},  // provisional: the driver reads [dev+0x3c]
+    // The GPU code versions shader binaries may have: major max, major min, minor max, minor min. Shaders are
+    // translated here, so every version this major has is taken.
     {46, 0x1},
     {47, 0x1},
-    {48, 0x10},
-    {49, 0x5},
+    {48, 0xff},
+    {49, 0x0},
     {50, 0x1},
     {51, 0x8},
     {52, 0x8},
