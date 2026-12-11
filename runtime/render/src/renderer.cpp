@@ -185,10 +185,53 @@ void Replayer::begin_frame() {
     if (!builtins_made_) make_builtins();
 }
 
+void Replayer::mark_written(TextureId id, const Texture& t) {
+    if (t.desc.cpu_visible && cur_) cur_->readback.push_back(id);
+}
+
+void Replayer::copy_back_targets() {
+    Frame& f = *cur_;
+    std::sort(f.readback.begin(), f.readback.end());
+    f.readback.erase(std::unique(f.readback.begin(), f.readback.end()), f.readback.end());
+    for (const TextureId id : f.readback) {
+        const auto it = textures().find(id);
+        if (it == textures().end()) continue;
+        Texture& t = it->second;
+        const TextureDesc& d = t.desc;
+        const bool plain = (d.dim == Dim::D2 || d.dim == Dim::Rectangle) && t.uploadable && t.gpu &&
+                           t.gpu.format == t.format.vk && t.gpu.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+                           t.gpu.samples == VK_SAMPLE_COUNT_1_BIT && t.format.block_width == 1 &&
+                           t.format.block_height == 1 && t.format.bytes && d.memory;
+        const uint64_t row = uint64_t(d.width) * t.format.bytes, bytes = row * d.height;
+        if (!plain || bytes > kCpuVisibleMaxBytes) {
+            static int skipped = 0;
+            note(skipped, 5, "texture %llx (NVN format 0x%x, %ux%u) in a CPU-visible pool: not copied back",
+                 static_cast<unsigned long long>(id), d.nvn_format, d.width, d.height);
+            continue;
+        }
+        Frame::TargetBack back{const_cast<uint8_t*>(d.memory), d.storage_size, nullptr,
+                               nx::gpu::Surface{d.width, d.height, 1, t.format.bytes, d.block_height_log2, 0}, d.stride};
+        const uint64_t need = d.stride ? uint64_t(d.stride) * (d.height - 1) + row : nx::gpu::block_linear_size(back.surface);
+        if (need > d.storage_size || (d.stride && d.stride < row)) continue;
+        Buffer staging = Buffer::host_visible(gpu_, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        if (!staging.mapped) continue;
+        barrier(t.gpu, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {d.width, d.height, 1};
+        vkCmdCopyImageToBuffer(f.cmd, t.gpu.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging.buffer, 1, &region);
+        back.data = static_cast<const uint8_t*>(staging.mapped);
+        f.staging.push_back(staging);
+        f.target_backs.push_back(back);
+    }
+    f.readback.clear();
+}
+
 void Replayer::submit_frame(uint64_t ticket) {
     end_pass();
     Frame& f = *cur_;
-    if (!f.write_backs.empty()) {  // shader writes visible to the host once the fence is signalled
+    copy_back_targets();
+    if (!f.write_backs.empty() || !f.target_backs.empty()) {  // shader writes visible to the host once the fence is signalled
         auto mb = vk<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
         mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -217,6 +260,14 @@ void Replayer::reap(Frame& f) {
     // What the shaders wrote, into guest memory before anyone waiting on the frame goes on (in recorded order).
     for (const Frame::WriteBack& w : f.write_backs) std::memcpy(w.guest, w.data, w.size);
     f.write_backs.clear();
+    for (const Frame::TargetBack& b : f.target_backs) {
+        const uint64_t row = uint64_t(b.surface.width) * b.surface.bytes_per_element;
+        if (b.stride)
+            for (uint32_t y = 0; y < b.surface.height; ++y) std::memcpy(b.guest + uint64_t(y) * b.stride, b.data + y * row, row);
+        else
+            nx::gpu::swizzle({b.data, size_t(row * b.surface.height)}, {b.guest, size_t(b.guest_size)}, b.surface);
+    }
+    f.target_backs.clear();
     for (VkBufferView v : f.buffer_views) vkDestroyBufferView(gpu_.device, v, nullptr);
     f.buffer_views.clear();
     for (Buffer& b : f.staging) b.destroy(gpu_);
@@ -584,6 +635,7 @@ bool Replayer::begin_pass() {
         }
         barrier(t->gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
         t->drawn = true;
+        mark_written(targets_.colors[k], *t);
         ca[k].imageView = t->gpu.view;
         ca[k].imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
         ca[k].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -691,7 +743,7 @@ void Replayer::copy(const CopyTexture& c) {
     end_pass();
     Texture* s = use(c.src);
     Texture* d = use(c.dst);
-    if (d) d->drawn = true;
+    if (d) d->drawn = true, mark_written(c.dst, *d);
     trace_event("copy", c.dst);
     ++stats_[kCopies];
     if (!s || !d) return;

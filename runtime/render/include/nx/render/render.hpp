@@ -37,7 +37,13 @@ struct TextureDesc {
     uint32_t block_height_log2 = 0;   // GOBs per block, for level 0
     bool render_target = false;       // the game draws into it (colour or depth)
     bool window = false;              // one of a window's textures (presented)
+    // Its memory is in a pool the CPU can read: what the GPU writes into it (level 0, layer 0) is copied back into
+    // that memory as the frame's work completes, as on the console, where the game reads it (agl's occlusion
+    // renderer draws its visibility into a 1x1 target and reads the texel). Colour formats the image holds as the
+    // guest stores them, up to kCpuVisibleMaxBytes; others stay on the GPU.
+    bool cpu_visible = false;
 };
+inline constexpr uint64_t kCpuVisibleMaxBytes = 4u << 20;
 
 // Again for an id that exists: replaces that texture (a texture initialized again, a window's announced again).
 void create_texture(TextureId id, const TextureDesc& desc);

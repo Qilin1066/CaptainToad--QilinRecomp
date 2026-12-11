@@ -323,6 +323,8 @@ void announce(uint64_t guest, const Texture& t, bool window) {
     d.block_height_log2 = t.layout.block_height_log2;
     d.render_target = (t.flags & (kTextureFlagDisplay | kTextureFlagCompressible)) != 0;
     d.window = window;
+    // NVNmemoryPoolFlags CPU_UNCACHED 2, CPU_CACHED 4: the game can read what the GPU writes there.
+    if (const auto* pool = get<MemoryPool>(t.pool)) d.cpu_visible = !window && (pool->flags & 6) != 0;
     render::create_texture(guest, d);
 }
 

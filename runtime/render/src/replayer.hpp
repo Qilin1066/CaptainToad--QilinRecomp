@@ -16,6 +16,7 @@
 #include <variant>
 #include <vector>
 
+#include "nx/gpu/texture.hpp"
 #include "nx/render/render.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
@@ -240,6 +241,17 @@ struct Frame {
         uint64_t size;
     };
     std::vector<WriteBack> write_backs;
+    // CPU-visible textures the GPU wrote in this frame (TextureDesc::cpu_visible), and their level 0 copied out at
+    // its end: into guest memory once the GPU is done, tiled again for a block-linear texture.
+    std::vector<TextureId> readback;
+    struct TargetBack {
+        uint8_t* guest;
+        uint64_t guest_size;
+        const uint8_t* data;       // tightly packed rows
+        nx::gpu::Surface surface;  // elements, bytes, block height (block linear)
+        uint32_t stride;           // pitch linear: bytes per row in guest memory; 0: block linear
+    };
+    std::vector<TargetBack> target_backs;
     std::vector<VkBufferView> buffer_views;  // buffer textures' views, destroyed with the frame
 };
 
@@ -288,6 +300,8 @@ private:
     // Frames (renderer.cpp)
     void begin_frame();
     void submit_frame(uint64_t ticket);
+    void mark_written(TextureId id, const Texture& t);  // a CPU-visible texture to copy back at the frame's end
+    void copy_back_targets();
     void reap(Frame& f);
     void reap_finished(bool wait);
 
