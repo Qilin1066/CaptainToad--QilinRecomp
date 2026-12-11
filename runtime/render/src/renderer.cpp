@@ -127,6 +127,7 @@ Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(disp
             p = *end == ',' ? end + 1 : end;
         }
     if (const char* n = std::getenv("TOAD_RENDER_NO_CULL")) no_cull_ = *n && *n != '0';
+    if (const char* n = std::getenv("TOAD_RENDER_PROFILE")) profile_ns_ = uint64_t(std::max(0.0, std::atof(n)) * 1e6);
     if (const char* d = std::getenv("TOAD_RENDER_DUMP"))
         for (const char* p = d; *p;) {
             char* end = nullptr;
@@ -434,7 +435,14 @@ void Replayer::pump() {
                     if (presents_seen_ + 1 != frame) timing_->presented(frame, t1, p->game);
                 } else {
                     timing_->add_replay(frame, t1 - t0);
+                    cost_ns_[kCostCount] += t1 - t0;
                 }
+            }
+        } else if (profile_ns_) {
+            for (size_t k = 0; k < work.size(); ++k) {
+                const uint64_t t0 = steady_ns();
+                run(work[k], first + k);
+                cost_ns_[kCostCount] += steady_ns() - t0;
             }
         } else {
             for (size_t k = 0; k < work.size(); ++k) run(work[k], first + k);
@@ -454,6 +462,45 @@ void Replayer::pump() {
     if (open_work_ && (waiting || steady_ns() - open_since_ > kOpenNs)) flush();
 }
 
+Replayer::CostScope::CostScope(Replayer& rep, Cost k) : r(rep), outer(kCostCount + 1) {
+    if (!r.profile_ns_) return;
+    r.charge(steady_ns());
+    outer = r.cost_now_;
+    r.cost_now_ = k;
+    ++r.cost_n_[k];
+}
+
+Replayer::CostScope::~CostScope() {
+    if (outer > kCostCount) return;
+    r.charge(steady_ns());
+    r.cost_now_ = outer;
+}
+
+void Replayer::charge(uint64_t now) {
+    if (cost_now_ < kCostCount) cost_ns_[cost_now_] += now - cost_since_;
+    cost_since_ = now;
+}
+
+void Replayer::log_profile() {
+    if (cost_ns_[kCostCount] > profile_ns_) {
+        static const char* const names[kCostCount] = {"uploads", "images", "programs", "pipelines", "bindings",
+                                                      "guest copies"};
+        uint64_t named = 0;
+        std::string line;
+        char buf[96];
+        for (uint32_t k = 0; k < kCostCount; ++k) {
+            named += cost_ns_[k];
+            std::snprintf(buf, sizeof buf, ", %s %.2f (%u)", names[k], double(cost_ns_[k]) / 1e6, cost_n_[k]);
+            line += buf;
+        }
+        std::fprintf(stderr, "render profile @%llu: replay %.2f ms%s, the rest %.2f\n",
+                     static_cast<unsigned long long>(presents_seen_), double(cost_ns_[kCostCount]) / 1e6, line.c_str(),
+                     double(cost_ns_[kCostCount] - std::min(named, cost_ns_[kCostCount])) / 1e6);
+    }
+    cost_ns_ = {};
+    cost_n_ = {};
+}
+
 void Replayer::flush() {
     if (cur_) submit_frame(std::max(open_work_, cur_ticket_));
 }
@@ -462,6 +509,7 @@ void Replayer::flush() {
 
 GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim dim, uint32_t width, uint32_t height,
                               uint32_t depth, uint32_t levels, uint32_t samples, bool want_attachment) {
+    const CostScope cost(*this, kCostImage);
     GpuImage img;
     img.format = format;
     img.aspect = aspect;
@@ -627,6 +675,7 @@ Texture* Replayer::use(TextureId id) {
 }
 
 void Replayer::upload(Texture& t) {
+    const CostScope cost(*this, kCostUpload);
     t.dirty = false;
     if (!t.uploadable) return;
     ++stats_[kUploads];
@@ -978,6 +1027,7 @@ void Replayer::present(TextureId id, uint64_t ticket) {
                      static_cast<unsigned long long>(t->draws));
     ++presents_seen_;
     t->draws = 0;
+    if (profile_ns_) log_profile();
     GpuImage& src = t->gpu;
     GpuImage& dst = shown_[shown_next_];
     const VkFormat format = shown_format(src.format);

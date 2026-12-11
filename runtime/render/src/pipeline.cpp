@@ -79,6 +79,7 @@ Program* Replayer::program(ProgramId id) {
 }
 
 void Replayer::make_program(Program& p) {
+    const CostScope cost(*this, kCostProgram);
     static int missing = 0;
     p.made = true;
     const ProgramTemplate* t = store_->program(p.stages);
@@ -110,6 +111,7 @@ void Replayer::destroy_program_objects(Program& p) {
 // The store's (built, or a stand-in while a worker builds it, or none: MissingPipeline; `must`: built, waited for).
 // An optimized pipeline that replaces a fast-linked one retires that one with the frame.
 VkPipeline Replayer::graphics_pipeline(Program& p, const PipelineKey& key, bool& waiting, bool must) {
+    const CostScope cost(*this, kCostPipeline);
     waiting = false;
     if (!p.shared) return VK_NULL_HANDLE;
     VkPipeline retired = VK_NULL_HANDLE;
@@ -118,7 +120,10 @@ VkPipeline Replayer::graphics_pipeline(Program& p, const PipelineKey& key, bool&
     return pl;
 }
 
-VkPipeline Replayer::compute_pipeline(Program& p) { return p.shared ? store_->compute(*p.shared, true) : VK_NULL_HANDLE; }
+VkPipeline Replayer::compute_pipeline(Program& p) {
+    const CostScope cost(*this, kCostPipeline);
+    return p.shared ? store_->compute(*p.shared, true) : VK_NULL_HANDLE;
+}
 
 // While pipelines are built ahead: a bar along the bottom of the picture, white for what's done over dark grey (a
 // copy of pixels into the image, so no pipeline of its own). 8-bit RGBA and BGRA pictures only.

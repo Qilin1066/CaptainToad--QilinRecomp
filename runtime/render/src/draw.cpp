@@ -239,6 +239,7 @@ Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align) {
 }
 
 Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size) {
+    const CostScope cost(*this, kCostGuest);
     const uint64_t key = uint64_t(reinterpret_cast<uintptr_t>(memory)) * 31 ^ size;
     if (auto it = cur_->copied.find(key); it != cur_->copied.end() && it->second.source == memory &&
                                           it->second.size >= size)
@@ -498,6 +499,7 @@ Slice Replayer::storage_slice(const Program& p, const nx::gpu::ShaderInfo& info,
 
 void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::vector<TexUse>& uses,
                               const Slice& support) {
+    const CostScope cost(*this, kCostBind);
     std::array<VkDescriptorSet, 4> sets{};
     for (size_t s = 0; s < 4; ++s)
         if (!p.sets[s].empty()) sets[s] = allocate_set(p.set_layouts[s]);
