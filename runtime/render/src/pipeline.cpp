@@ -126,7 +126,7 @@ VkPipeline Replayer::compute_pipeline(Program& p) { return p.shared ? store_->co
 VkSampler Replayer::sampler(const SamplerDesc& d) {
     // The anisotropy override is part of the key: a change makes new samplers, the old ones stay until detach.
     const float forced = inbox().anisotropy.load(std::memory_order_relaxed);
-    std::vector<uint8_t> key(sizeof d + sizeof forced);
+    std::array<uint8_t, sizeof d + sizeof forced> key;
     std::memcpy(key.data(), &d, sizeof d);
     std::memcpy(key.data() + sizeof d, &forced, sizeof forced);
     auto it = samplers_.find(key);

@@ -24,6 +24,8 @@ void set_depth_mode(uint32_t) {}
 void submit(std::span<const std::shared_ptr<const CommandList>>) {}
 void present(TextureId) { ++g_presented; }
 void finish() {}
+uint64_t fence() { return 0; }
+void finish_to(uint64_t) {}
 uint64_t presented() { return g_presented.load(); }
 void attach(qilin::host::Display&) {}
 void pump() {}

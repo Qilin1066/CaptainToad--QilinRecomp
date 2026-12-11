@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <variant>
@@ -395,12 +396,34 @@ void CallCommands(CPU& c) {  // (cmd, int count, const NVNcommandHandle*): the l
 
 // ---- syncs and queues -------------------------------------------------------------------------------------------
 
-void SyncInitialize(CPU& c) { c.x[0] = 1; }  // NVNboolean (NVNsync*, NVNdevice*)
-void SyncFinalize(CPU&) {}
+// A sync's fence: the point in the renderer's work (render::fence) where the queue fenced it last. A wait goes on
+// once the work before that point is done on the GPU, not everything submitted since (the game fences a frame and
+// waits for it a frame or two later: the GPU keeps the newer frames). A sync never fenced by its queue (a command
+// buffer's fence, not recorded here) waits for everything, as before.
+std::mutex g_syncs_lock;
+std::unordered_map<uint64_t, uint64_t> g_syncs;  // NVNsync* -> render::fence()
 
-// NVNsyncWaitResult (const NVNsync*, u64 timeout): 0, already signaled, once the work before every fence ran.
+void forget_sync(uint64_t sync) {
+    std::lock_guard lk(g_syncs_lock);
+    g_syncs.erase(sync);
+}
+
+void SyncInitialize(CPU& c) {  // NVNboolean (NVNsync*, NVNdevice*)
+    forget_sync(c.x[0]);
+    c.x[0] = 1;
+}
+void SyncFinalize(CPU& c) { forget_sync(c.x[0]); }
+
+// NVNsyncWaitResult (const NVNsync*, u64 timeout): 0, already signaled, once the work before its fence ran. (The
+// timeout is not taken: the wait's result doesn't hang on the host's speed, so replays repeat.)
 void SyncWait(CPU& c) {
-    render::finish();
+    uint64_t point = UINT64_MAX;
+    {
+        std::lock_guard lk(g_syncs_lock);
+        if (const auto it = g_syncs.find(c.x[0]); it != g_syncs.end()) point = it->second;
+    }
+    if (point == UINT64_MAX) render::finish();
+    else render::finish_to(point);
     c.x[0] = 0;
 }
 
@@ -423,7 +446,11 @@ void QueueSubmitCommands(CPU& c) {  // (NVNqueue*, int count, const NVNcommandHa
 
 void QueueFlush(CPU&) {}
 void QueueFinish(CPU&) { render::finish(); }
-void QueueFenceSync(CPU&) {}                 // (NVNqueue*, NVNsync*, NVNsyncCondition, int flags)
+void QueueFenceSync(CPU& c) {  // (NVNqueue*, NVNsync*, NVNsyncCondition, int flags)
+    const uint64_t point = render::fence();
+    std::lock_guard lk(g_syncs_lock);
+    g_syncs[c.x[1]] = point;
+}
 void QueueWaitSync(CPU& c) { c.x[0] = 1; }  // NVNboolean (NVNqueue*, const NVNsync*): one queue, in order
 
 // ---- windows ----------------------------------------------------------------------------------------------------

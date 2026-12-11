@@ -28,6 +28,11 @@ std::map<uint64_t, std::unique_ptr<Object>>& objects() {
     return map;
 }
 
+std::atomic<uint64_t>& objects_generation() {
+    static std::atomic<uint64_t> generation{0};
+    return generation;
+}
+
 namespace {
 constexpr uint64_t kTagMagic = 0x6a626f2d6e766e54ull;   // "Tnvn-obj"
 constexpr uint64_t kIdBase = 0x7000000000000000ull;     // above any guest address
@@ -77,6 +82,7 @@ void destroy(uint64_t guest) {
     if (const auto it = objects().find(guest); it != objects().end()) {
         gone = std::move(it->second);
         objects().erase(it);
+        objects_generation().fetch_add(1, std::memory_order_release);
     }
 }
 

@@ -123,8 +123,14 @@ void Replayer::state(const Command& c) {
                 if (b.index < 16) d.storage[stage(b.stage)][b.index] = {b.memory, b.size};
             },
             [&](const UpdateUniformBuffer& u) {
-                if (u.memory && !u.data.empty()) std::memcpy(u.memory, u.data.data(), u.data.size());
-                cur_->copied.clear();  // later draws copy again
+                if (!u.memory || u.data.empty()) return;
+                std::memcpy(u.memory, u.data.data(), u.data.size());
+                // Later draws copy again what overlaps the update (the rest stays as copied).
+                const uint8_t *lo = u.memory, *hi = u.memory + u.data.size();
+                std::erase_if(cur_->copied, [&](const auto& e) {
+                    const Slice& c = e.second;
+                    return c.source < hi && lo < c.source + c.size;
+                });
             },
             [&](const SetTexturePool& p) { d.texture_pool = p.pool; },
             [&](const SetSamplerPool& p) { d.sampler_pool = p.pool; },
@@ -571,8 +577,7 @@ VkBufferView Replayer::texel_view(const TexUse& u) {
         return stand_in;
     }
     const HostFormat f = host_format(u.view.nvn_format ? u.view.nvn_format : d.nvn_format);
-    VkFormatProperties fp{};
-    vkGetPhysicalDeviceFormatProperties(gpu_.physical, f.vk, &fp);
+    const VkFormatProperties& fp = format_properties(gpu_.physical, f.vk);
     const VkFormatFeatureFlags need =
         u.storage ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
     if (!f.vk || !f.bytes || f.block_width != 1 || !(fp.bufferFeatures & need)) {
@@ -926,8 +931,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         if (l < draw_.attribs.size() && draw_.attribs[l].nvn_format && draw_.attribs[l].stream < 16) {
             const VertexAttrib& a = draw_.attribs[l];
             const VkFormat f = vertex_format(a.nvn_format);
-            VkFormatProperties fp{};
-            vkGetPhysicalDeviceFormatProperties(gpu_.physical, f, &fp);
+            const VkFormatProperties& fp = format_properties(gpu_.physical, f);
             if (f && (fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) {
                 key.attribs[l] = {uint32_t(f), a.stream, a.offset};
                 streams |= 1u << a.stream;

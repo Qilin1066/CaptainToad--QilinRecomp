@@ -358,6 +358,10 @@ void set_frames_ahead(uint32_t frames);
 void set_anisotropy(float max_anisotropy);
 // nvnQueueFinish / sync waits: returns once everything submitted so far has been replayed on the GPU.
 void finish();
+// A point in the work handed over so far (nvnQueueFenceSync), and the wait for it (nvnSyncWait): returns once
+// everything submitted before fence() was called has been replayed on the GPU, not what came after.
+uint64_t fence();
+void finish_to(uint64_t point);
 // How many presents have been shown (for frame pacing and the vsync event).
 uint64_t presented();
 

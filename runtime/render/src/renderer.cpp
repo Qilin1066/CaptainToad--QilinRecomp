@@ -79,10 +79,16 @@ VkSampleCountFlagBits sample_bits(uint32_t samples) {
     }
 }
 
+// Asked of the driver once per device and format (the draws ask for their targets' and attributes' formats).
+const VkFormatProperties& format_properties(VkPhysicalDevice physical, VkFormat format) {
+    thread_local std::map<std::pair<VkPhysicalDevice, VkFormat>, VkFormatProperties> known;
+    const auto [it, added] = known.try_emplace({physical, format});
+    if (added) vkGetPhysicalDeviceFormatProperties(physical, format, &it->second);
+    return it->second;
+}
+
 VkFormatFeatureFlags optimal_features(const qilin::host::Gpu& gpu, VkFormat format) {
-    VkFormatProperties p{};
-    vkGetPhysicalDeviceFormatProperties(gpu.physical, format, &p);
-    return p.optimalTilingFeatures;
+    return format_properties(gpu.physical, format).optimalTilingFeatures;
 }
 
 namespace {
@@ -169,6 +175,7 @@ Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(disp
 }
 
 Replayer::~Replayer() {
+    flush();
     wait_all();
     for (auto& [id, t] : textures()) {
         destroy_image(t.gpu);
@@ -272,6 +279,7 @@ void Replayer::submit_frame(uint64_t ticket) {
     check(vkQueueSubmit2(gpu_.queue, 1, &si, f.fence), "vkQueueSubmit2");
     f.pending = true;
     f.ticket = ticket;
+    cur_ticket_ = ticket, open_work_ = 0;
     next_frame_ = (next_frame_ + 1) % frames_.size();
     cur_ = nullptr;
 }
@@ -361,7 +369,7 @@ void Replayer::pump() {
     }
     if (!work.empty()) {
         const uint64_t first = last - work.size() + 1;
-        begin_frame();
+        if (!cur_) begin_frame();
         if (timing_->on()) {
             for (size_t k = 0; k < work.size(); ++k) {
                 const uint64_t frame = presents_seen_ + 1, t0 = steady_ns();
@@ -377,14 +385,23 @@ void Replayer::pump() {
         } else {
             for (size_t k = 0; k < work.size(); ++k) run(work[k], first + k);
         }
-        submit_frame(last);
+        if (!open_work_) open_since_ = steady_ns();
+        open_work_ = last;  // (replayed into the open command buffer, not yet submitted)
     }
     bool waiting = false;
     {
         std::lock_guard lock(in.mutex);
         waiting = in.waiting > 0;
     }
-    if (waiting) reap_finished(true);
+    // The open command buffer goes to the GPU at the next present, or now if a thread waits for its work, or once it
+    // has been open a while (loading screens present seldom): one submission a frame, not one a pump.
+    // The waiting thread is let go when its work is seen done: the main thread polls the fences (pump_wait) and
+    // goes on replaying meanwhile, rather than stopping for the GPU.
+    if (open_work_ && (waiting || steady_ns() - open_since_ > kOpenNs)) flush();
+}
+
+void Replayer::flush() {
+    if (cur_) submit_frame(std::max(open_work_, cur_ticket_));
 }
 
 // ---- images -----------------------------------------------------------------------------------------------------
@@ -549,12 +566,14 @@ void Replayer::upload(Texture& t) {
         return r.imageSubresource.mipLevel >= t.gpu.levels || r.imageSubresource.layerCount > t.gpu.layers;
     });
     if (data.regions.empty()) return;
-    Buffer staging = Buffer::host_visible(gpu_, data.bytes.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-    std::memcpy(staging.mapped, data.bytes.data(), data.bytes.size());
+    // Staged in the frame's upload memory (no buffer and allocation of its own), at an offset that is a multiple of
+    // every texel and block size (1 to 16 bytes, 3, 6 and 12 included) and of 4, as copies need.
+    const Slice staging = upload_memory(data.bytes.size(), 192);
+    std::memcpy(staging.data, data.bytes.data(), data.bytes.size());
+    for (VkBufferImageCopy& r : data.regions) r.bufferOffset += staging.offset;
     barrier(t.gpu, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     vkCmdCopyBufferToImage(cur_->cmd, staging.buffer, t.gpu.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            static_cast<uint32_t>(data.regions.size()), data.regions.data());
-    cur_->staging.push_back(staging);
 }
 
 // ---- replay -----------------------------------------------------------------------------------------------------
@@ -968,17 +987,26 @@ void set_frames_ahead(uint32_t frames) {
     in.done.notify_all();  // (fewer: nobody waits longer than before; more: waiters may go on)
 }
 
-void finish() {
+void finish() { finish_to(UINT64_MAX); }
+
+uint64_t fence() {
+    Inbox& in = inbox();
+    std::lock_guard lock(in.mutex);
+    return in.queued;
+}
+
+void finish_to(uint64_t point) {
     Inbox& in = inbox();
     std::unique_lock lock(in.mutex);
     if (!in.attached) return;  // nothing can be replayed yet
     if (std::this_thread::get_id() == in.main_thread) {
         lock.unlock();
         g_replayer->pump();
+        g_replayer->flush();
         g_replayer->wait_all();
         return;
     }
-    const uint64_t target = in.queued;
+    const uint64_t target = std::min(point, in.queued);
     in.syncs.fetch_add(1, std::memory_order_relaxed);
     if (in.completed >= target) return;
     const uint64_t t0 = steady_ns();
@@ -1023,9 +1051,10 @@ void pump_wait(uint32_t max_wait_us) {
     if (!g_replayer) return;
     Inbox& in = inbox();
     {
-        // With GPU work in flight, wake often enough to see it done (finish() callers wait on that).
-        const uint32_t wait = g_replayer->busy() ? std::min<uint32_t>(max_wait_us, 500) : max_wait_us;
+        // With GPU work in flight, wake often enough to see it done (finish() callers wait on that), more often while
+        // one does.
         std::unique_lock lock(in.mutex);
+        const uint32_t wait = !g_replayer->busy() ? max_wait_us : std::min<uint32_t>(max_wait_us, in.waiting ? 100 : 500);
         in.work_ready.wait_for(lock, std::chrono::microseconds(wait), [&] { return !in.work.empty(); });
     }
     g_replayer->pump();
