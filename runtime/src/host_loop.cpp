@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include <nx/pacing/pacing.hpp>
 #include <nx/render/render.hpp>
 #include <nx/runtime.h>
 #include <qilin/host/display.hpp>
@@ -104,6 +105,7 @@ void host_loop(const HostOptions& options) {
     replay::set_log([](const char* line) { log("%s", line); });
     if (!replay::start_from_env()) std::_Exit(2);
     const bool replaying = replay::active();
+    pacing::set_fixed_time(replaying);  // the engine's steps by the frame grid, not the clock
 #else
     const bool replaying = false;
 #endif

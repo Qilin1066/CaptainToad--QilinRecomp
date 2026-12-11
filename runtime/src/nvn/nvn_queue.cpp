@@ -6,6 +6,7 @@
 #include <atomic>
 #include <unordered_map>
 
+#include <nx/pacing/pacing.hpp>
 #include <nx/render/render.hpp>
 
 #if TOAD_REPLAY
@@ -264,6 +265,7 @@ void WindowInitialize(CPU& c) {  // NVNboolean (NVNwindow*, const NVNwindowBuild
     w.active = int(driver(c, "nvnWindowBuilderGetNumActiveTextures", {builder}));
     if (w.active <= 0 || w.active > n) w.active = n;
     w.interval = int(driver(c, "nvnWindowBuilderGetPresentInterval", {builder}));
+    pacing::set_present_interval(w.interval);
     window_textures(w.textures);
     log("nvn: window %llx: %d textures (%d active), present interval %d", static_cast<unsigned long long>(guest), n,
         w.active, w.interval);
@@ -313,7 +315,10 @@ void WindowGetPresentInterval(CPU& c) {
 }
 
 void WindowSetPresentInterval(CPU& c) {
-    if (auto* w = get<Window>(c.x[0])) w->interval = int(c.x[1]);
+    if (auto* w = get<Window>(c.x[0])) {
+        w->interval = int(c.x[1]);
+        pacing::set_present_interval(w->interval);
+    }
 }
 
 void WindowSetCrop(CPU& c) {  // (NVNwindow*, int x, int y, int width, int height)
@@ -334,6 +339,9 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
 #if TOAD_REPLAY
     replay::on_present();  // a capture waits here until the main thread has the picture
 #endif
+    // The display's flip: the game goes on once its frame would be shown (on the console, it waits for the next
+    // texture or the vsync event), at 60 Hz over the present interval, or at the player's frame cap.
+    pacing::pace_present();
     const uint64_t n = ++g_presents;
     if ((n & (n - 1)) == 0) log("nvn: present #%llu", static_cast<unsigned long long>(n));
 }
