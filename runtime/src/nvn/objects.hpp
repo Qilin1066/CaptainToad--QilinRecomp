@@ -2,6 +2,7 @@
 // The NVN objects the host keeps, keyed by the guest object's address (the NVNtexture*, NVNwindow*, ...). An object
 // is made by its Initialize (a second Initialize replaces it) and goes at its Finalize. The game uses an object only
 // between the two, so a pointer from get<T> stays good while the game uses that object.
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -23,12 +24,25 @@ struct Object {
 
 std::shared_mutex& objects_lock();
 std::map<uint64_t, std::unique_ptr<Object>>& objects();  // under objects_lock
+// Moves on (under objects_lock, held exclusively) whenever an object is made or destroyed.
+std::atomic<uint64_t>& objects_generation();
 
+// Each thread remembers its last lookup of each type: the game calls in with the same command buffer or buffer many
+// times in a row, and a hit costs no lock, map walk or cast. Any make or destroy since makes it look again.
 template <class T>
 T* get(uint64_t guest) {
+    struct Last {
+        uint64_t guest = 0, generation = ~uint64_t{0};
+        T* object = nullptr;
+    };
+    thread_local Last last;
+    const uint64_t generation = objects_generation().load(std::memory_order_acquire);
+    if (last.guest == guest && last.generation == generation) return last.object;
     std::shared_lock lk(objects_lock());
     const auto it = objects().find(guest);
-    return it == objects().end() ? nullptr : dynamic_cast<T*>(it->second.get());
+    T* const object = it == objects().end() ? nullptr : dynamic_cast<T*>(it->second.get());
+    last = {guest, objects_generation().load(std::memory_order_relaxed), object};  // (stable under the lock)
+    return object;
 }
 
 template <class T>
@@ -37,6 +51,7 @@ T& make(uint64_t guest) {
     T& ref = *object;
     std::unique_lock lk(objects_lock());
     objects()[guest] = std::move(object);
+    objects_generation().fetch_add(1, std::memory_order_release);
     return ref;
 }
 

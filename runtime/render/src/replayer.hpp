@@ -44,6 +44,7 @@ struct Overloaded : F... {
 
 VkSampleCountFlagBits sample_bits(uint32_t samples);
 VkFormatFeatureFlags optimal_features(const qilin::host::Gpu& gpu, VkFormat format);
+const VkFormatProperties& format_properties(VkPhysicalDevice physical, VkFormat format);
 
 // The masked clear's pipeline (pipeline.cpp): `fs` writing the colour into one attachment, only `mask`'s channels.
 VkPipeline clear_pipeline_for(const qilin::host::Gpu& gpu, VkPipelineLayout layout, VkShaderModule vs,
@@ -303,6 +304,7 @@ public:
     explicit Replayer(qilin::host::Display& display);
     ~Replayer();
     void pump();
+    void flush();  // the open command buffer submitted
     void wait_all();
     bool busy() const;  // GPU work submitted and not yet seen done
 
@@ -388,6 +390,10 @@ private:
     std::array<Frame, 3> frames_{};
     uint32_t next_frame_ = 0;
     Frame* cur_ = nullptr;
+    // The open command buffer: the last work item replayed into it since it was submitted (0: none), since when, and
+    // the last item submitted.
+    uint64_t open_work_ = 0, open_since_ = 0, cur_ticket_ = 0;
+    static constexpr uint64_t kOpenNs = 4'000'000;
 
     SetRenderTargets targets_;
     bool pass_open_ = false;
@@ -456,7 +462,7 @@ private:
     // Modules, layouts, pipelines and the disk cache (pipeline_store.hpp); the dynamic state the command buffer holds.
     std::unique_ptr<PipelineStore> store_;
     DynamicStates dyn_;
-    std::map<std::vector<uint8_t>, VkSampler> samplers_;
+    std::map<std::array<uint8_t, sizeof(SamplerDesc) + sizeof(float)>, VkSampler> samplers_;  // desc, anisotropy
     struct PoolEntry {
         TextureId texture = 0;
         TextureView view;
