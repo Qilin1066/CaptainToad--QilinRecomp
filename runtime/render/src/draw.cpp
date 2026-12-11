@@ -426,7 +426,7 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses) {
             continue;
         }
         u.view_handle = sample_view(*t, u.view, u.sampler_type, u.storage);
-        if (u.storage) t->drawn = true;
+        if (u.storage) t->drawn = true, mark_written(u.id, *t);
         u.layout = want;
     }
 }
@@ -1077,6 +1077,7 @@ void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) 
     const Numeric numeric = img.format == t->format.vk ? t->format.numeric : Numeric::float_;
     barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
     t->drawn = true;
+    mark_written(targets_.colors[index], *t);
     trace_event("masked clear", targets_.colors[index]);
     draw_clear(img.view, img.format, img.samples, numeric, {img.width, img.height}, rect, rgba, mask);
 }
@@ -1144,6 +1145,7 @@ void Replayer::clear_texture(const ClearTexture& c) {
     const bool whole = x0 == 0 && y0 == 0 && x1 == lw && y1 == lh && (c.mask & 0xF) == 0xF;
     ++stats_[kClears];
     t->drawn = true;
+    mark_written(c.texture, *t);
     trace_event("clear texture", c.texture);
     if (whole) {
         VkClearColorValue v;

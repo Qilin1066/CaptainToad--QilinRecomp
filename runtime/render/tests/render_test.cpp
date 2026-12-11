@@ -26,7 +26,7 @@ constexpr uint32_t kW = 64, kH = 32;
 constexpr uint32_t kRgba8 = 0x25, kDepth32f = 0x34;
 constexpr TextureId kWindow = 0x1000, kTarget = 0x2000, kTiled = 0x3000, kPitch = 0x4000, kDepth = 0x5000;
 constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000, kBacked = 0x9000,
-                    kCleared = 0xA000;
+                    kCleared = 0xA000, kVisiblePitch = 0xB000, kVisibleTiled = 0xC000;
 constexpr uint32_t kRgba32f = 0x2e;  // vertex attributes
 constexpr ProgramId kFlat = 1, kTextured = 2, kFill = 3, kInst = 4, kFillBuffer = 5, kBuffer = 6, kSwap = 7,
                     kCopies = 8;
@@ -756,6 +756,36 @@ int main() {
         expect(is(img, 16, 0, 0, 0, 0), "clear texture: nothing outside");
     }
     destroy_texture(kCleared);
+
+    // 17. Textures in a CPU-visible pool: what the GPU drew goes back into their memory once the frame is done, in
+    //     rows `stride` apart for a pitch texture and tiled for a block-linear one (a byte's GOB address).
+    {
+        std::vector<uint8_t> vis_pitch(8 * 48, 0), vis_tiled(512 * 2, 0);
+        TextureDesc pv;
+        pv.nvn_format = kRgba8;
+        pv.width = 8, pv.height = 8;
+        pv.memory = vis_pitch.data(), pv.storage_size = vis_pitch.size(), pv.stride = 48;
+        pv.render_target = pv.cpu_visible = true;
+        TextureDesc tv = pv;
+        tv.width = 20, tv.height = 4;  // 80-byte rows: two GOBs across, one high
+        tv.memory = vis_tiled.data(), tv.storage_size = vis_tiled.size(), tv.stride = 0, tv.block_height_log2 = 0;
+        create_texture(kVisiblePitch, pv);
+        create_texture(kVisibleTiled, tv);
+        run({SetRenderTargets{{kVisiblePitch}, 0}, SetScissor{whole()}, ClearColor{0, {0, 1, 0, 1}, 0xF},
+             SetRenderTargets{{kVisibleTiled}, 0}, ClearColor{0, {1, 0, 1, 1}, 0xF}});
+        pump();
+        finish();
+        const auto texel = [](const std::vector<uint8_t>& m, uint64_t at, uint8_t r, uint8_t g, uint8_t b) {
+            return m[at] == r && m[at + 1] == g && m[at + 2] == b && m[at + 3] == 255;
+        };
+        expect(texel(vis_pitch, 0, 0, 255, 0) && texel(vis_pitch, 7 * 48 + 28, 0, 255, 0) && vis_pitch[32] == 0,
+               "CPU-visible vis_pitch target: drawn texels in its memory, row padding untouched");
+        // Texel (19, 3): byte 76 of row 3, in the second GOB (512 bytes on).
+        expect(texel(vis_tiled, 0, 255, 0, 255) && texel(vis_tiled, 512 + gob_bits(76 - 64, 3), 255, 0, 255),
+               "CPU-visible block-linear target: drawn texels vis_tiled into its memory");
+        destroy_texture(kVisiblePitch);
+        destroy_texture(kVisibleTiled);
+    }
 
     for (ProgramId p : {kFlat, kInst, kFillBuffer, kBuffer, kSwap, kCopies}) destroy_program(p);
     destroy_texture(kTexels);
