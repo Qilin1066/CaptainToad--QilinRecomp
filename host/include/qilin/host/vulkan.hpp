@@ -52,6 +52,11 @@ struct Gpu {
     // Compressed texture formats the device samples (textureCompressionBC, textureCompressionASTC_LDR), enabled
     // where it has them.
     bool bc = false, astc_ldr = false;
+    // Further optional features, enabled where the device has them: geometry shaders, point and line polygon
+    // modes (fillModeNonSolid), shader stores in the vertex stages and the fragment stage, a blend state per colour
+    // target (independentBlend). Storage images without a declared format are enabled too where offered.
+    bool geometry_shader = false, fill_mode_non_solid = false, vertex_stores = false, fragment_stores = false,
+         independent_blend = false;
     // VK_EXT_depth_clip_control: pipelines can take clip space depth as -1..1 (OpenGL's), mapped to 0..1.
     bool depth_clip_control = false;
     // Anisotropic texture filtering: the most the device allows, or 1 without it.

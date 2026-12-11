@@ -286,6 +286,20 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     // Compressed textures the device samples as they are (the rest are decoded at upload).
     f2.features.textureCompressionBC = have.textureCompressionBC;
     f2.features.textureCompressionASTC_LDR = have.textureCompressionASTC_LDR;
+    // What translated console shaders and their draws use: geometry shaders, point and line polygon modes, shader
+    // stores outside compute, per-target blend states, storage images without a declared format.
+    f2.features.geometryShader = have.geometryShader;
+    f2.features.fillModeNonSolid = have.fillModeNonSolid;
+    f2.features.vertexPipelineStoresAndAtomics = have.vertexPipelineStoresAndAtomics;
+    f2.features.fragmentStoresAndAtomics = have.fragmentStoresAndAtomics;
+    f2.features.independentBlend = have.independentBlend;
+    f2.features.shaderStorageImageWriteWithoutFormat = have.shaderStorageImageWriteWithoutFormat;
+    f2.features.shaderStorageImageReadWithoutFormat = have.shaderStorageImageReadWithoutFormat;
+    g.geometry_shader = have.geometryShader;
+    g.fill_mode_non_solid = have.fillModeNonSolid;
+    g.vertex_stores = have.vertexPipelineStoresAndAtomics;
+    g.fragment_stores = have.fragmentStoresAndAtomics;
+    g.independent_blend = have.independentBlend;
     g.bc = have.textureCompressionBC;
     g.astc_ldr = have.textureCompressionASTC_LDR;
     if (have.samplerAnisotropy) g.max_anisotropy = g.properties.limits.maxSamplerAnisotropy;

@@ -548,10 +548,25 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
     if (!count || !instances) return;
     Program* p = program(draw_.program);
     if (!p || !p->valid || p->compute) return;
-    if (p->modules[size_t(Stage::geometry)] || p->modules[size_t(Stage::tess_control)] ||
-        p->modules[size_t(Stage::tess_eval)]) {
-        note(skipped, 10, "a draw with geometry or tessellation shaders: skipped");
+    if (p->modules[size_t(Stage::tess_control)] || p->modules[size_t(Stage::tess_eval)]) {
+        note(skipped, 10, "a draw with tessellation shaders: skipped");
         return;
+    }
+    if (p->modules[size_t(Stage::geometry)] && !gpu_.geometry_shader) {
+        note(skipped, 10, "a draw with a geometry shader on a device without them: skipped");
+        return;
+    }
+    // Shader stores outside compute need device features (pipelines with them are invalid otherwise).
+    for (const ShaderStage& st : p->stages) {
+        const bool fragment = st.info->stage == Stage::fragment;
+        if (fragment ? gpu_.fragment_stores : gpu_.vertex_stores) continue;
+        bool stores = false;
+        for (const auto& sb : st.info->storage_buffers) stores = stores || (sb.flags & 1);
+        for (const auto& im : st.info->images) stores = stores || (im.flags & (1u << 10));
+        if (stores) {
+            note(skipped, 10, "a draw whose shaders store to memory, on a device that can't outside compute: skipped");
+            return;
+        }
     }
     const nx::gpu::ShaderInfo* vs = p->stage(Stage::vertex);
     if (!vs) return;
@@ -582,20 +597,33 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
     PipelineKey key;
     std::memset(static_cast<void*>(&key), 0, sizeof key);
     key.program = p->generation;
+    // Without independentBlend every target takes the first one's blend state and mask (Vulkan's rule).
+    int first_target = -1;
     for (uint32_t k = 0; k < 8; ++k) {
         if (!pass_has_[k]) continue;
         const VkFormat f = pass_formats_[k];
         key.color_formats[k] = uint32_t(f);
+        if (!gpu_.independent_blend && first_target >= 0) {
+            key.blend[k] = key.blend[first_target];
+            continue;
+        }
         const SetBlend& b = draw_.blend[k];
         const bool blendable = optimal_features(gpu_, f) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
         key.blend[k] = {uint32_t((draw_.color.blend_enable >> k & 1) && blendable), b.src_rgb, b.dst_rgb, b.src_alpha,
                         b.dst_alpha, b.eq_rgb, b.eq_alpha, draw_.masks.masks >> (4 * k) & 0xF};
+        if (first_target < 0) first_target = int(k);
     }
     key.depth_format = pass_has_[8] ? uint32_t(pass_formats_[8]) : 0;
     key.samples = uint32_t(pass_samples_);
     key.topology_class = uint32_t(topology_class(vt));
-    if (draw_.polygon.mode != 2) note(modes, 3, "point and line polygon modes are drawn filled");
-    key.polygon_mode = uint32_t(VK_POLYGON_MODE_FILL);
+    VkPolygonMode mode = draw_.polygon.mode == 0 ? VK_POLYGON_MODE_POINT
+                         : draw_.polygon.mode == 1 ? VK_POLYGON_MODE_LINE
+                                                   : VK_POLYGON_MODE_FILL;
+    if (mode != VK_POLYGON_MODE_FILL && !gpu_.fill_mode_non_solid) {
+        note(modes, 3, "point and line polygon modes on a device without them: drawn filled");
+        mode = VK_POLYGON_MODE_FILL;
+    }
+    key.polygon_mode = uint32_t(mode);
     key.alpha_to_coverage = draw_.multisample.alpha_to_coverage;
     key.negative_one_to_one = minus_w && gpu_.depth_clip_control;
     key.depth_remap = minus_w && !gpu_.depth_clip_control;
