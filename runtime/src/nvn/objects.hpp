@@ -10,6 +10,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <nx/render/render.hpp>
@@ -45,9 +46,12 @@ T* get(uint64_t guest) {
     return object;
 }
 
-template <class T>
-T& make(uint64_t guest) {
-    auto object = std::make_unique<T>();
+// `init` (a whole object, say) is what the new one is made from: it is complete before other threads can see it. A
+// field filled in after make returns is written while another thread may read the object (MemoryPoolFinalize and
+// MemoryPoolFlushMappedRange walk every texture's pool and offset from other threads).
+template <class T, class... Init>
+T& make(uint64_t guest, Init&&... init) {
+    auto object = std::make_unique<T>(std::forward<Init>(init)...);
     T& ref = *object;
     std::unique_lock lk(objects_lock());
     objects()[guest] = std::move(object);
