@@ -1,0 +1,261 @@
+// The renderer's memory and its bounds (src/memory_pool.hpp, src/bounded.hpp):
+// 1. without a GPU: placement within a block (alignment, padding, merging, no overlaps under random use), the upload
+//    chunks a spike made trimmed back, the sampler cache's limit;
+// 2. on a device of its own: images and buffers placed in shared blocks, never an image and a buffer in one block,
+//    each at its alignment and apart from the others; large ones on their own; mapped bytes; empty blocks freed.
+// Exit 77 (skipped) without a Vulkan 1.3 device for part 2.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+#include "bounded.hpp"
+#include "memory_pool.hpp"
+#include "own_device.hpp"
+
+namespace {
+
+using namespace nx::render::detail;
+
+int failures = 0;
+
+void expect(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("memory_test: FAILED %s\n", what);
+        ++failures;
+    }
+}
+
+// ---- 1. without a GPU -------------------------------------------------------------------------------------------
+
+void test_block_space() {
+    BlockSpace b(1024);
+    const auto a = b.take(100, 1), c = b.take(10, 64);
+    expect(a && *a == 0, "space: the first fit at 0");
+    expect(c && *c == 128, "space: aligned past the first (64)");
+    expect(b.used() == 110 && b.free_ranges() == 2, "space: the padding before it left free");
+    const auto d = b.take(20, 4);
+    expect(d && *d == 100, "space: the padding used by a later fit");
+    expect(!b.take(2000, 1), "space: more than there is: none");
+    b.give(*a, 100);
+    b.give(*d, 20);
+    b.give(*c, 10);
+    expect(b.empty() && b.free_ranges() == 1 && b.largest_free() == 1024, "space: all given back, one range again");
+    const auto whole = b.take(1024, 256);
+    expect(whole && *whole == 0 && !b.take(1, 1), "space: the whole block, then nothing");
+    b.give(*whole, 1024);
+    expect(!b.take(0, 1), "space: nothing asked for: none");
+
+    // Random takes and gives against a map of the bytes: never two at once on a byte, every offset aligned.
+    std::mt19937 rng(7);
+    constexpr VkDeviceSize kSize = 1 << 16;
+    BlockSpace r(kSize);
+    std::vector<uint8_t> owner(kSize);
+    struct Live {
+        VkDeviceSize offset, size;
+    };
+    std::vector<Live> live;
+    bool apart = true, aligned = true;
+    for (int step = 0; step < 20000; ++step) {
+        if (live.empty() || rng() % 3) {
+            const VkDeviceSize size = 1 + rng() % 2048, align = VkDeviceSize{1} << (rng() % 9);
+            if (const auto at = r.take(size, align)) {
+                aligned = aligned && *at % align == 0 && *at + size <= kSize;
+                for (VkDeviceSize k = *at; k < *at + size; ++k) apart = apart && !owner[k], owner[k] = 1;
+                live.push_back({*at, size});
+            }
+        } else {
+            const size_t k = rng() % live.size();
+            for (VkDeviceSize x = live[k].offset; x < live[k].offset + live[k].size; ++x) owner[x] = 0;
+            r.give(live[k].offset, live[k].size);
+            live[k] = live.back();
+            live.pop_back();
+        }
+    }
+    expect(apart && aligned, "space: random use: never overlapping, always aligned");
+    for (const Live& l : live) r.give(l.offset, l.size);
+    expect(r.empty() && r.free_ranges() == 1 && r.largest_free() == kSize, "space: random use: merged back whole");
+}
+
+void test_upload_trim() {
+    constexpr uint32_t kWindow = UploadTrim::kWindow;
+    {  // A spike (one use needing 12 chunks), then 2 a use: kept through its window, trimmed at the end of the next.
+        UploadTrim t;
+        size_t have = t.keep(12, 12);
+        uint32_t uses = 1;
+        while (have > UploadTrim::kReserve && uses < 3 * kWindow) have = t.keep(2, have), ++uses;
+        expect(have == UploadTrim::kReserve && uses == 2 * kWindow, "upload: a spike's chunks trimmed a window later");
+    }
+    {  // Steady use keeps what it uses.
+        UploadTrim t;
+        size_t have = 5;
+        for (uint32_t k = 0; k < 3 * kWindow; ++k) have = t.keep(5, have);
+        expect(have == 5, "upload: steady use keeps what it uses");
+    }
+    {  // A window's peak is kept through the next window, then what that one needed.
+        UploadTrim t;
+        size_t have = 7;
+        for (uint32_t k = 0; k < kWindow; ++k) have = t.keep(k == 10 ? 7 : 3, have);
+        expect(have == 7, "upload: the window's peak kept");
+        for (uint32_t k = 0; k < kWindow; ++k) have = t.keep(3, have);
+        expect(have == 3, "upload: then the next window's");
+    }
+    {  // Idle: the reserve.
+        UploadTrim t;
+        size_t have = 4;
+        for (uint32_t k = 0; k < kWindow; ++k) have = t.keep(0, have);
+        expect(have == UploadTrim::kReserve, "upload: idle: the reserve");
+    }
+}
+
+VkSampler fake(uintptr_t n) { return reinterpret_cast<VkSampler>(n); }
+
+void test_sampler_cache() {
+    SamplerCache c(4);
+    std::vector<VkSampler> evicted;
+    auto key = [](uint8_t n) {
+        SamplerCache::Key k{};
+        k[0] = n;
+        return k;
+    };
+    const VkSampler keep = fake(0x100);
+    c.add(key(0), keep, VK_NULL_HANDLE, evicted);
+    for (uint8_t n = 1; n < 4; ++n) c.add(key(n), fake(0x100 + n), keep, evicted);
+    expect(c.size() == 4 && evicted.empty() && c.find(key(2)) == fake(0x102), "samplers: under the limit, all kept");
+    c.add(key(9), fake(0x109), keep, evicted);
+    expect(evicted.size() == 3 && c.size() == 2 && c.flushes() == 1, "samplers: at the limit, the others handed back");
+    expect(c.find(key(0)) == keep && c.find(key(9)) == fake(0x109) && !c.find(key(1)),
+           "samplers: the stand-in and the new one stay");
+    expect(std::find(evicted.begin(), evicted.end(), keep) == evicted.end(), "samplers: the stand-in never evicted");
+    evicted.clear();
+    for (uint8_t n = 10; n < 200; ++n) c.add(key(n), fake(0x100 + n), keep, evicted);
+    expect(c.size() <= 4, "samplers: bounded however many come");
+}
+
+// ---- 2. on a device -----------------------------------------------------------------------------------------------
+
+struct Placed {
+    Allocation a;
+    VkDeviceSize alignment;
+    bool linear;
+};
+
+void test_pool(qilin::host::Gpu& gpu) {
+    constexpr VkDeviceSize kBlock = VkDeviceSize{4} << 20;
+    std::vector<Placed> placed;
+    std::vector<VkImage> images;
+    std::vector<PoolBuffer> buffers;
+    {
+        MemoryPool pool(gpu, kBlock);
+        auto image = [&](uint32_t w, uint32_t h) {
+            auto ici = toad_test::make<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+            ici.imageType = VK_IMAGE_TYPE_2D;
+            ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ici.extent = {w, h, 1};
+            ici.mipLevels = ici.arrayLayers = 1;
+            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            VkImage img = VK_NULL_HANDLE;
+            if (vkCreateImage(gpu.device, &ici, nullptr, &img) != VK_SUCCESS) return false;
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(gpu.device, img, &req);
+            Allocation a;
+            if (pool.bind_image(img, a) != VK_SUCCESS) {
+                vkDestroyImage(gpu.device, img, nullptr);
+                return false;
+            }
+            images.push_back(img);
+            placed.push_back({a, req.alignment, false});
+            return true;
+        };
+        bool made = true;
+        for (int k = 0; k < 24; ++k) made = made && image(64 + 16 * (k % 5), 64);
+        for (int k = 0; k < 24; ++k) {
+            PoolBuffer b;
+            made = made && pool.host_buffer(1000 + 4096 * VkDeviceSize(k % 7), VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                                                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                                             k % 2 == 1, b) == VK_SUCCESS;
+            if (!b) continue;
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
+            placed.push_back({b.memory, req.alignment, true});
+            buffers.push_back(b);
+        }
+        expect(made, "pool: 24 images and 24 buffers made");
+        const MemoryPool::Counts c = pool.counts();
+        std::printf("memory_test: 48 resources in %llu blocks and %llu dedicated allocations\n",
+                    static_cast<unsigned long long>(c.blocks), static_cast<unsigned long long>(c.dedicated));
+        expect(c.allocations == 48, "pool: every one counted");
+        expect(c.blocks + c.dedicated <= 8, "pool: far fewer allocations than resources");
+
+        // Never an image and a buffer in one block; within a block, every one at its alignment and apart.
+        bool kinds_apart = true, aligned = true, apart = true;
+        for (size_t i = 0; i < placed.size(); ++i) {
+            const Placed& p = placed[i];
+            aligned = aligned && p.a.offset % std::max<VkDeviceSize>(p.alignment, 1) == 0;
+            for (size_t j = i + 1; j < placed.size(); ++j) {
+                const Placed& q = placed[j];
+                if (p.a.memory != q.a.memory) continue;
+                kinds_apart = kinds_apart && p.linear == q.linear;
+                apart = apart && (p.a.offset + p.a.size <= q.a.offset || q.a.offset + q.a.size <= p.a.offset);
+            }
+        }
+        expect(kinds_apart, "pool: images and buffers never share a block (bufferImageGranularity never applies)");
+        expect(aligned && apart, "pool: each at its alignment, none overlapping");
+
+        // Mapped bytes are each buffer's own.
+        for (size_t k = 0; k < buffers.size(); ++k) std::memset(buffers[k].mapped, int(k + 1), size_t(buffers[k].size));
+        bool own_bytes = true;
+        for (size_t k = 0; k < buffers.size(); ++k) {
+            const auto* p = static_cast<const uint8_t*>(buffers[k].mapped);
+            own_bytes = own_bytes && p && p[0] == uint8_t(k + 1) && p[buffers[k].size - 1] == uint8_t(k + 1);
+        }
+        expect(own_bytes, "pool: each buffer's mapped bytes its own");
+
+        // Over half a block: memory of its own.
+        PoolBuffer large;
+        expect(pool.host_buffer(kBlock, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, large) == VK_SUCCESS &&
+                   large.memory.block == Allocation::kDedicated && large.memory.offset == 0 && large.mapped,
+               "pool: a large buffer on its own");
+        const uint64_t dedicated_before = pool.counts().dedicated;
+        pool.destroy(large);
+        expect(pool.counts().dedicated + 1 == dedicated_before, "pool: its memory freed with it");
+
+        // Everything freed: at most one block kept per memory type and kind.
+        for (VkImage img : images) vkDestroyImage(gpu.device, img, nullptr);
+        for (Placed& p : placed)
+            if (!p.linear) pool.free(p.a);
+        for (PoolBuffer& b : buffers) pool.destroy(b);
+        const MemoryPool::Counts after = pool.counts();
+        expect(after.allocations == 0 && after.used_bytes == 0 && after.dedicated == 0, "pool: all given back");
+        expect(after.blocks <= 3, "pool: empty blocks freed (one kept per type and kind)");
+
+        // A block kept is used again.
+        PoolBuffer again;
+        expect(pool.host_buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false, again) == VK_SUCCESS &&
+                   pool.counts().blocks == after.blocks,
+               "pool: the kept block used again");
+        pool.destroy(again);
+    }  // the pool frees its blocks
+}
+
+}  // namespace
+
+int main() {
+    test_block_space();
+    test_upload_trim();
+    test_sampler_cache();
+    toad_test::OwnDevice dev;
+    if (!dev.create(false)) {
+        std::printf("memory_test: no Vulkan 1.3 device: the pool's own tests skipped (%d failure(s) before)\n", failures);
+        return failures ? 1 : 77;
+    }
+    std::printf("memory_test: device %s\n", dev.gpu.name.c_str());
+    test_pool(dev.gpu);
+    dev.destroy();
+    std::printf(failures ? "memory_test: %d failure(s)\n" : "memory_test: all passed\n", failures);
+    return failures ? 1 : 0;
+}

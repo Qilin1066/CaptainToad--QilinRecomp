@@ -532,6 +532,52 @@ void test_store(const std::filesystem::path& folder) {
             std::printf("pipeline_test: library: a link made at the draw %.3f ms\n",
                         lst.inline_links ? lst.inline_links_ms / double(lst.inline_links) : 0.0);
         }
+
+        // A layout the driver refuses fails that program alone (its draws skipped), on a worker as on the main
+        // thread, and isn't kept: the next try for the same code makes it.
+        PipelineOptions fo = o;
+        fo.folder = (folder / "store-fail").string();
+        PipelineStore fail(dev.gpu, fo, 0);
+        fail.fail_layout(1);
+        const ProgramTemplate* refused = fail.program(stages);
+        expect(refused && !refused->valid && fail.stats().failed == 1, "layout failure: the program invalid, counted");
+        fail.fail_layout(5);  // the pipeline layout, after the four set layouts (which go again)
+        const ProgramTemplate* on_worker = nullptr;
+        std::thread worker([&] { on_worker = fail.program(stages); });
+        worker.join();
+        expect(on_worker && !on_worker->valid && fail.stats().failed == 2,
+               "layout failure: on another thread, that program only, and the process goes on");
+        const ProgramTemplate* again = fail.program(stages);
+        expect(again && again->valid && again != refused && fail.program(stages) == again,
+               "layout failure: not kept; made at the next try");
+        expect(fail.graphics(*again, blended_key(*again), waiting, retired) != VK_NULL_HANDLE,
+               "layout failure: the program draws once made");
+    }
+
+    // pipeline_stats() and pipeline_prebuild() from another thread while attached stores are destroyed: never into
+    // one being torn down (a use after free under ASan, a race under TSan, without the attach lock).
+    {
+        std::atomic<bool> stop{false};
+        std::atomic<uint64_t> calls{0};
+        std::thread reader([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                (void)pipeline_prebuild();
+                (void)pipeline_stats();
+                calls.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        PipelineOptions ao = o;
+        ao.disk_cache = false;
+        for (int k = 0; k < 16; ++k) {
+            auto store = std::make_unique<PipelineStore>(dev.gpu, ao, 0);
+            attach_store(store.get());
+            const uint64_t seen = calls.load();
+            while (calls.load() < seen + 2) std::this_thread::yield();  // the reader inside this one
+            store.reset();
+        }
+        stop = true;
+        reader.join();
+        expect(calls.load() > 0 && pipeline_stats().frames == 0, "attached store: gone with its store, safely");
     }
     dev.destroy();
 

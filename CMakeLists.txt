@@ -369,6 +369,13 @@ if(TOAD_CORE)
     target_link_libraries(toad_nso_test PRIVATE toad_core qilin_warnings)
     add_test(NAME toad_nso_test COMMAND toad_nso_test)
 
+    # What the kernel and the NVN layer keep for the session, bounded: threads' TLS memory used again, command
+    # handles of empty lists sharing one entry.
+    add_executable(toad_kernel_test runtime/tests/kernel_test.cpp)
+    target_include_directories(toad_kernel_test PRIVATE runtime/src)
+    target_link_libraries(toad_kernel_test PRIVATE Threads::Threads qilin_warnings)
+    add_test(NAME toad_kernel_test COMMAND toad_kernel_test)
+
     # The program's own code (boot, wiring), as a library: the player kit ships it without the game's code.
     add_library(toad_program STATIC runtime/src/main.cpp)
     target_include_directories(toad_program PRIVATE runtime/src)

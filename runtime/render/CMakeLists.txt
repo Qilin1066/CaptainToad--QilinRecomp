@@ -15,7 +15,7 @@ add_custom_command(OUTPUT ${TOAD_PIPELINE_MANIFEST_CPP}
 
 add_library(toad_render STATIC src/renderer.cpp src/draw.cpp src/debug.cpp src/pipeline.cpp src/texture_data.cpp
             src/pipeline_cache.cpp src/pipeline_async.cpp src/pipeline_key.cpp src/pipeline_prebuild.cpp
-            src/dynamic_state.cpp src/timing.cpp src/memstats.cpp ${TOAD_PIPELINE_MANIFEST_CPP})
+            src/dynamic_state.cpp src/timing.cpp src/memstats.cpp src/memory_pool.cpp ${TOAD_PIPELINE_MANIFEST_CPP})
 target_include_directories(toad_render PUBLIC include PRIVATE src)
 target_link_libraries(toad_render PUBLIC qilin_host toad_gpu PRIVATE qilin_warnings)
 
@@ -37,7 +37,17 @@ target_include_directories(toad_pipeline_test PRIVATE src tests)
 target_link_libraries(toad_pipeline_test PRIVATE toad_render qilin_host SDL3::SDL3-static qilin_warnings)
 add_test(NAME toad_pipeline_test COMMAND toad_pipeline_test)
 set_tests_properties(toad_pipeline_test PROPERTIES SKIP_RETURN_CODE 77)
-qilin_graphics_test_env(toad_render_test toad_pipeline_test)
+
+# The renderer's memory and its bounds (src/memory_pool.hpp, src/bounded.hpp): placement within a block, the upload
+# chunks trimmed after a spike, the sampler cache's limit; then on a device of its own, images and buffers placed in
+# shared blocks (never an image and a buffer in one), dedicated allocations where asked for or large, mapped bytes,
+# blocks freed when empty. Skips the device part (exit 77) without a Vulkan 1.3 device.
+add_executable(toad_memory_test tests/memory_test.cpp)
+target_include_directories(toad_memory_test PRIVATE src tests)
+target_link_libraries(toad_memory_test PRIVATE toad_render qilin_host SDL3::SDL3-static qilin_warnings)
+add_test(NAME toad_memory_test COMMAND toad_memory_test)
+set_tests_properties(toad_memory_test PROPERTIES SKIP_RETURN_CODE 77)
+qilin_graphics_test_env(toad_render_test toad_pipeline_test toad_memory_test)
 
 # The pipelines against the game's shader pack (a path given at run time; not a test).
 add_executable(toad_pipeline_bench tests/pipeline_bench.cpp)

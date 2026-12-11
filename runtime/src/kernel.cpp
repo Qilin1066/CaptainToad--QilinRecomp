@@ -20,6 +20,7 @@
 #endif
 
 #include "kernel_state.h"
+#include "kernel_tls.hpp"
 #include "platform.hpp"
 
 namespace nx {
@@ -393,6 +394,18 @@ static uint32_t svc_wait_synchronization(CPU& c, uint64_t handles, int32_t count
 
 // ---- threads --------------------------------------------------------------------------------------------------
 
+namespace {
+TlsPool& tls_pool() {
+    static TlsPool pool([](uint64_t size) { return kernel_alloc(size); });
+    return pool;
+}
+}  // namespace
+
+KThread::~KThread() {
+    // A thread started and not ended (its handle closed while it runs) may still use its TLS: that memory stays out.
+    if (!started || exited) tls_pool().release({tls, tls_block});
+}
+
 static void thread_main(void* p) {
     KThread* t = static_cast<KThread*>(p);
     t_self = t;
@@ -414,10 +427,13 @@ static std::shared_ptr<KThread> new_thread(uint64_t entry, uint64_t arg, uint64_
     t->entry = entry;
     t->prio = prio;
     t->core = core;
-    t->tls = kernel_alloc(0x1000);  // one TLS page per thread (0x200 used)
-    // Static TLS block for the thread (what rtld and the libc provide on Horizon): the thread pointer, stored at
-    // TLS region +0x1F0 where nn::os loads TPIDR_EL0 from. main's static TLS starts at tp+0x10.
-    uint64_t block = kernel_alloc(0x4000);
+    // One TLS page per thread (0x200 used), and its static TLS block (what rtld and the libc provide on Horizon): the
+    // thread pointer, stored at TLS region +0x1F0 where nn::os loads TPIDR_EL0 from. main's static TLS starts at
+    // tp+0x10. Both zeroed, from threads gone where there are any (kernel_tls.hpp).
+    const TlsPool::Pages pages = tls_pool().acquire();
+    t->tls = pages.region;
+    t->tls_block = pages.block;
+    const uint64_t block = pages.block;
     init_tls_block(block);  // main's .tdata initial values; the rest is .tbss, zero
     st<uint64_t>(t->tls + 0x1F0, block);
     t->ctx.tpidr = block;

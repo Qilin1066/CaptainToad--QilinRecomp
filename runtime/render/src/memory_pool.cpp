@@ -1,0 +1,236 @@
+// The renderer's device memory in blocks (memory_pool.hpp).
+#include "memory_pool.hpp"
+
+#include <algorithm>
+#include <iterator>
+
+namespace nx::render::detail {
+
+namespace {
+
+template <class T>
+T vk(VkStructureType type) {
+    T v{};
+    v.sType = type;
+    return v;
+}
+
+constexpr VkMemoryPropertyFlags kVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+}  // namespace
+
+// ---- one block's space ------------------------------------------------------------------------------------------
+
+std::optional<VkDeviceSize> BlockSpace::take(VkDeviceSize size, VkDeviceSize align) {
+    if (!size) return std::nullopt;
+    align = std::max<VkDeviceSize>(align, 1);
+    for (auto it = free_.begin(); it != free_.end(); ++it) {
+        const VkDeviceSize start = it->first, end = it->first + it->second;
+        const VkDeviceSize at = (start + align - 1) & ~(align - 1);
+        if (at < start || at > end || end - at < size) continue;
+        free_.erase(it);
+        if (at > start) free_.emplace(start, at - start);  // the padding stays free
+        if (at + size < end) free_.emplace(at + size, end - (at + size));
+        used_ += size;
+        return at;
+    }
+    return std::nullopt;
+}
+
+void BlockSpace::give(VkDeviceSize offset, VkDeviceSize size) {
+    if (!size) return;
+    used_ -= std::min(used_, size);
+    auto next = free_.lower_bound(offset);
+    VkDeviceSize start = offset, end = offset + size;
+    if (next != free_.begin()) {  // merged with the range before when they touch
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == start) start = prev->first, free_.erase(prev);
+    }
+    if (next != free_.end() && next->first == end) end += next->second, next = free_.erase(next);
+    free_.emplace_hint(next, start, end - start);
+}
+
+VkDeviceSize BlockSpace::largest_free() const {
+    VkDeviceSize best = 0;
+    for (const auto& [offset, size] : free_) best = std::max(best, size);
+    return best;
+}
+
+// ---- the pool ---------------------------------------------------------------------------------------------------
+
+MemoryPool::MemoryPool(const qilin::host::Gpu& gpu, VkDeviceSize block_size) : gpu_(gpu), block_size_(block_size) {}
+
+MemoryPool::~MemoryPool() {
+    for (const auto& b : blocks_)
+        if (b) vkFreeMemory(gpu_.device, b->memory, nullptr);
+}
+
+bool MemoryPool::host_visible(uint32_t type) const {
+    return type < gpu_.memory.memoryTypeCount &&
+           (gpu_.memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+}
+
+VkDeviceSize MemoryPool::block_size_for(uint32_t type) const {
+    if (type >= gpu_.memory.memoryTypeCount) return block_size_;
+    const VkDeviceSize heap = gpu_.memory.memoryHeaps[gpu_.memory.memoryTypes[type].heapIndex].size;
+    return std::max<VkDeviceSize>(std::min(block_size_, heap / 8), 1);
+}
+
+VkResult MemoryPool::raw_allocate(VkDeviceSize size, uint32_t type, VkImage image, VkBuffer buffer,
+                                  VkDeviceMemory& memory, void*& mapped) {
+    auto mai = vk<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+    mai.allocationSize = size;
+    mai.memoryTypeIndex = type;
+    auto ded = vk<VkMemoryDedicatedAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
+    ded.image = image, ded.buffer = buffer;
+    if (image || buffer) mai.pNext = &ded;
+    memory = VK_NULL_HANDLE, mapped = nullptr;
+    VkResult r = vkAllocateMemory(gpu_.device, &mai, nullptr, &memory);
+    if (r != VK_SUCCESS) return memory = VK_NULL_HANDLE, r;
+    if (host_visible(type)) {
+        r = vkMapMemory(gpu_.device, memory, 0, VK_WHOLE_SIZE, 0, &mapped);
+        if (r != VK_SUCCESS) {
+            vkFreeMemory(gpu_.device, memory, nullptr);
+            memory = VK_NULL_HANDLE, mapped = nullptr;
+        }
+    }
+    return r;
+}
+
+VkResult MemoryPool::allocate(const VkMemoryRequirements& req, uint32_t type, bool linear, bool dedicated,
+                              VkImage image, VkBuffer buffer, Allocation& out) {
+    out = {};
+    std::lock_guard lock(mutex_);
+    const VkDeviceSize block_size = block_size_for(type);
+    auto own = [&]() {
+        void* mapped = nullptr;
+        const VkResult r = raw_allocate(req.size, type, dedicated ? image : VK_NULL_HANDLE,
+                                        dedicated ? buffer : VK_NULL_HANDLE, out.memory, mapped);
+        if (r != VK_SUCCESS) return r;
+        out.size = req.size, out.mapped = mapped, out.type = type, out.block = Allocation::kDedicated;
+        ++dedicated_, dedicated_bytes_ += req.size;
+        return VK_SUCCESS;
+    };
+    if (dedicated || req.size > block_size / 2) return own();
+
+    auto place = [&](uint32_t index) {
+        Block& b = *blocks_[index];
+        const std::optional<VkDeviceSize> at = b.space.take(req.size, req.alignment);
+        if (!at) return false;
+        ++b.allocations;
+        out.memory = b.memory, out.offset = *at, out.size = req.size, out.type = type, out.block = index;
+        out.mapped = b.mapped ? b.mapped + *at : nullptr;
+        return true;
+    };
+    for (uint32_t k = 0; k < blocks_.size(); ++k)
+        if (blocks_[k] && blocks_[k]->type == type && blocks_[k]->linear == linear && place(k)) return VK_SUCCESS;
+
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    if (raw_allocate(block_size, type, VK_NULL_HANDLE, VK_NULL_HANDLE, memory, mapped) != VK_SUCCESS)
+        return own();  // no room for a whole block: just this one, if that
+    auto block = std::make_unique<Block>(memory, type, linear, mapped, block_size);
+    auto slot = std::find(blocks_.begin(), blocks_.end(), nullptr);
+    if (slot == blocks_.end()) slot = blocks_.insert(slot, nullptr);
+    *slot = std::move(block);
+    place(uint32_t(slot - blocks_.begin()));
+    return VK_SUCCESS;
+}
+
+void MemoryPool::free(Allocation& a) {
+    if (!a) return;
+    std::lock_guard lock(mutex_);
+    if (a.block == Allocation::kDedicated) {
+        vkFreeMemory(gpu_.device, a.memory, nullptr);
+        --dedicated_, dedicated_bytes_ -= a.size;
+    } else if (a.block < blocks_.size() && blocks_[a.block] && blocks_[a.block]->memory == a.memory) {
+        Block& b = *blocks_[a.block];
+        b.space.give(a.offset, a.size);
+        --b.allocations;
+        if (b.space.empty()) {  // freed unless it's the only one of its type and kind
+            const bool another = std::any_of(blocks_.begin(), blocks_.end(), [&](const auto& o) {
+                return o && o.get() != &b && o->type == b.type && o->linear == b.linear;
+            });
+            if (another) {
+                vkFreeMemory(gpu_.device, b.memory, nullptr);
+                blocks_[a.block].reset();
+            }
+        }
+    }
+    a = {};
+}
+
+VkResult MemoryPool::bind_image(VkImage image, Allocation& out) {
+    auto info = vk<VkImageMemoryRequirementsInfo2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2);
+    info.image = image;
+    auto ded = vk<VkMemoryDedicatedRequirements>(VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS);
+    auto req = vk<VkMemoryRequirements2>(VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2);
+    req.pNext = &ded;
+    vkGetImageMemoryRequirements2(gpu_.device, &info, &req);
+    const uint32_t type = gpu_.memory_type(req.memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    const bool dedicated = ded.prefersDedicatedAllocation || ded.requiresDedicatedAllocation;
+    VkResult r = allocate(req.memoryRequirements, type, false, dedicated, image, VK_NULL_HANDLE, out);
+    if (r != VK_SUCCESS) return r;
+    r = vkBindImageMemory(gpu_.device, image, out.memory, out.offset);
+    if (r != VK_SUCCESS) free(out);
+    return r;
+}
+
+VkResult MemoryPool::host_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readable, PoolBuffer& out) {
+    out = {};
+    auto bci = vk<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+    bci.size = size;
+    bci.usage = usage;
+    VkResult r = vkCreateBuffer(gpu_.device, &bci, nullptr, &out.buffer);
+    if (r != VK_SUCCESS) return out.buffer = VK_NULL_HANDLE, r;
+    auto info = vk<VkBufferMemoryRequirementsInfo2>(VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2);
+    info.buffer = out.buffer;
+    auto ded = vk<VkMemoryDedicatedRequirements>(VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS);
+    auto req = vk<VkMemoryRequirements2>(VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2);
+    req.pNext = &ded;
+    vkGetBufferMemoryRequirements2(gpu_.device, &info, &req);
+    const uint32_t bits = req.memoryRequirements.memoryTypeBits;
+    uint32_t type = UINT32_MAX;
+    if (readable)  // (the first such type: Vulkan lists the faster ones first)
+        for (uint32_t i = 0; i < gpu_.memory.memoryTypeCount && type == UINT32_MAX; ++i)
+            if ((bits & (1u << i)) && (gpu_.memory.memoryTypes[i].propertyFlags &
+                                       (kVisible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) ==
+                                          (kVisible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+                type = i;
+    if (type == UINT32_MAX) type = gpu_.memory_type(bits, kVisible);
+    const bool dedicated = ded.prefersDedicatedAllocation || ded.requiresDedicatedAllocation;
+    r = allocate(req.memoryRequirements, type, true, dedicated, VK_NULL_HANDLE, out.buffer, out.memory);
+    if (r == VK_SUCCESS) {
+        r = vkBindBufferMemory(gpu_.device, out.buffer, out.memory.memory, out.memory.offset);
+        if (r != VK_SUCCESS) free(out.memory);
+    }
+    if (r != VK_SUCCESS) {
+        vkDestroyBuffer(gpu_.device, out.buffer, nullptr);
+        out = {};
+        return r;
+    }
+    out.size = size;
+    out.mapped = out.memory.mapped;
+    return VK_SUCCESS;
+}
+
+void MemoryPool::destroy(PoolBuffer& b) {
+    if (b.buffer) vkDestroyBuffer(gpu_.device, b.buffer, nullptr);
+    free(b.memory);
+    b = {};
+}
+
+MemoryPool::Counts MemoryPool::counts() const {
+    std::lock_guard lock(mutex_);
+    Counts c;
+    c.dedicated = dedicated_, c.dedicated_bytes = dedicated_bytes_, c.allocations = dedicated_;
+    for (const auto& b : blocks_)
+        if (b) {
+            ++c.blocks;
+            c.block_bytes += b->space.size(), c.used_bytes += b->space.used();
+            c.allocations += b->allocations;
+        }
+    return c;
+}
+
+}  // namespace nx::render::detail

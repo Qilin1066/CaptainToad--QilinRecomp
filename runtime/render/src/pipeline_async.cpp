@@ -13,8 +13,6 @@
 
 namespace nx::render::detail {
 
-using qilin::host::check;
-
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -23,7 +21,16 @@ uint64_t ns_since(Clock::time_point t) {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count());
 }
 
-std::atomic<PipelineStore*> g_attached{nullptr};  // the attached renderer's
+// The attached renderer's store. pipeline_stats(), pipeline_prebuild() and wait_pipelines() call into it holding
+// the lock, and shutdown() detaches it under the lock before anything is torn down: a caller on another thread never
+// reaches a store being destroyed.
+std::mutex g_attached_lock;
+PipelineStore* g_attached = nullptr;  // under g_attached_lock
+
+void detach_store(PipelineStore* store) {
+    std::lock_guard lock(g_attached_lock);
+    if (g_attached == store) g_attached = nullptr;
+}
 
 // The device's VK_EXT_graphics_pipeline_library with fast linking, as the host enabled it (where its Gpu says so).
 template <class G>
@@ -269,10 +276,12 @@ PipelineStore::PipelineStore(qilin::host::Gpu& gpu, const PipelineOptions& optio
     caps_ = dynamic_caps(gpu, options_.dynamic_state);
     dynamic_lists();
     recording_ = !options_.manifest_out.empty();
+    // The files first: the pipeline cache object and the recorded states are there before any worker that builds
+    // with them starts.
+    open_files();
     unsigned threads = options_.threads;
     if (!threads) threads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 6u);
     queue_ = std::make_unique<CompileQueue>(threads);
-    open_files();
 }
 
 void PipelineStore::dynamic_lists() {
@@ -300,6 +309,7 @@ PipelineStore::~PipelineStore() { shutdown(); }
 
 void PipelineStore::shutdown() {
     if (shut_) return;
+    detach_store(this);  // first: no other thread comes in from now on (and none is still in)
     shut_ = true;
     if (prebuild_.joinable()) prebuild_.join();  // (it stops between jobs)
     queue_->stop();  // (builds running finish; the queued ones are dropped)
@@ -325,8 +335,6 @@ void PipelineStore::shutdown() {
     save_wake_.notify_all();
     if (saver_.joinable()) saver_.join();
     write_files(true);
-    PipelineStore* self = this;
-    g_attached.compare_exchange_strong(self, nullptr);
 
     const VkDevice dev = gpu_.device;
     for (auto& [k, e] : graphics_) {
@@ -437,18 +445,37 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
                                                       : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                     x.array_length, bit);
     }
-    for (size_t s = 0; s < 4; ++s) {
+    // A layout the driver refuses (out of memory, say) fails this program only, on whichever thread made it (often a
+    // worker building ahead): its draws are skipped, as a failed pipeline's are, and it is not kept, so the next
+    // program() for the same code tries again.
+    VkResult made = VK_SUCCESS;
+    for (size_t s = 0; s < 4 && made == VK_SUCCESS; ++s) {
         std::vector<VkDescriptorSetLayoutBinding> b;
         for (const SetBinding& sb : t->sets[s]) b.push_back({sb.binding, sb.type, sb.count, sb.stages, nullptr});
         auto ci = vk<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
         ci.bindingCount = uint32_t(b.size());
         ci.pBindings = b.data();
-        check(vkCreateDescriptorSetLayout(gpu_.device, &ci, nullptr, &t->set_layouts[s]), "vkCreateDescriptorSetLayout");
+        made = injected_failure() ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                                  : vkCreateDescriptorSetLayout(gpu_.device, &ci, nullptr, &t->set_layouts[s]);
+        if (made != VK_SUCCESS) t->set_layouts[s] = VK_NULL_HANDLE;
     }
-    auto li = vk<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
-    li.setLayoutCount = 4;
-    li.pSetLayouts = t->set_layouts.data();
-    check(vkCreatePipelineLayout(gpu_.device, &li, nullptr, &t->layout), "vkCreatePipelineLayout");
+    if (made == VK_SUCCESS) {
+        auto li = vk<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+        li.setLayoutCount = 4;
+        li.pSetLayouts = t->set_layouts.data();
+        made = injected_failure() ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                                  : vkCreatePipelineLayout(gpu_.device, &li, nullptr, &t->layout);
+        if (made != VK_SUCCESS) t->layout = VK_NULL_HANDLE;
+    }
+    if (made != VK_SUCCESS) {
+        for (VkDescriptorSetLayout l : t->set_layouts)
+            if (l) vkDestroyDescriptorSetLayout(gpu_.device, l, nullptr);
+        failed_.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1) < 10) std::fprintf(stderr, "render: a program's layout failed (%d)\n", int(made));
+        static const ProgramTemplate invalid;
+        return &invalid;
+    }
 
     std::lock_guard lock(mutex_);
     const Hash128 content = t->content;
@@ -589,6 +616,13 @@ VkPipeline PipelineStore::closest(const ProgramTemplate& t, const PipelineKey& k
         if (same_coverage && score < best_score) best = e->pipeline, best_score = score;
     }
     return best;
+}
+
+bool PipelineStore::injected_failure() {
+    int n = fail_at_.load(std::memory_order_relaxed);
+    while (n > 0 && !fail_at_.compare_exchange_weak(n, n - 1, std::memory_order_relaxed)) {
+    }
+    return n == 1;
 }
 
 bool PipelineStore::claim_and_build(GraphicsEntry& e) {
@@ -865,24 +899,28 @@ PipelineStore::ObjectCounts PipelineStore::object_counts() const {
     return c;
 }
 
-void attach_store(PipelineStore* store) { g_attached.store(store, std::memory_order_release); }
+void attach_store(PipelineStore* store) {
+    std::lock_guard lock(g_attached_lock);
+    g_attached = store;
+}
 
 }  // namespace nx::render::detail
 
 namespace nx::render {
 
 PipelineStats pipeline_stats() {
-    detail::PipelineStore* s = detail::g_attached.load(std::memory_order_acquire);
-    return s ? s->stats() : PipelineStats{};
+    std::lock_guard lock(detail::g_attached_lock);
+    return detail::g_attached ? detail::g_attached->stats() : PipelineStats{};
 }
 
 void wait_pipelines() {
-    if (detail::PipelineStore* s = detail::g_attached.load(std::memory_order_acquire)) s->wait_idle();
+    std::lock_guard lock(detail::g_attached_lock);
+    if (detail::g_attached) detail::g_attached->wait_idle();
 }
 
 PipelinePrebuild pipeline_prebuild() {
-    detail::PipelineStore* s = detail::g_attached.load(std::memory_order_acquire);
-    return s ? s->prebuild_progress() : PipelinePrebuild{};
+    std::lock_guard lock(detail::g_attached_lock);
+    return detail::g_attached ? detail::g_attached->prebuild_progress() : PipelinePrebuild{};
 }
 
 }  // namespace nx::render

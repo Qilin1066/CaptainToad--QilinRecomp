@@ -20,11 +20,13 @@ struct KObject {
 };
 
 struct KThread : KObject {
+    ~KThread() override;  // its TLS memory back to the kernel's pool, once nothing runs on it
     std::weak_ptr<KThread> self;
     uint32_t handle = 0;
     uint64_t id = 0;
     CPU ctx{};
-    uint64_t tls = 0;
+    uint64_t tls = 0;        // the TLS region (TPIDRRO_EL0)
+    uint64_t tls_block = 0;  // the static TLS block (TPIDR_EL0)
     uint64_t entry = 0;
     int64_t host_tid = 0;
     uint64_t last_yield = 0;  // svcSleepThread(0) back-off

@@ -1,13 +1,15 @@
 // TOAD_VK_MEMSTATS=<n>: what the renderer holds on the device, logged every n presents (1: every 600), one line:
 //
-//   vk memstats @<present>: heaps <heap>:<used>/<budget>MiB ... | allocs <n> | images <n> <MiB> views <n> |
+//   vk memstats @<present>: heaps <heap>:<used>/<budget>MiB ... | allocs <n> (blocks <n> <MiB> <used MiB> dedicated
+//   <n> <MiB>, <placed> placed) | images <n> <MiB> views <n> |
 //   textures <n> (<with an image>) feedback <n> | buffers upload <n> <MiB> big <n> <MiB> readback <n> <MiB> |
 //   descriptor pools <n> | samplers <n> | pipelines <graphics> compute <n> libraries <n> clear <n> |
 //   modules <n> layouts <n> | programs <n> | pool entries <textures> <samplers> | retired <n>
 //
 // The heaps' figures are the driver's (VK_EXT_memory_budget, the whole process's use of each heap) where the device
-// has it, else what the renderer allocated itself. "allocs" counts the renderer's own vkAllocateMemory blocks: drivers
-// allow as few as 4096 in all. Over a long run a number that only ever grows is a leak.
+// has it, else what the renderer allocated itself. "allocs" counts the renderer's own vkAllocateMemory's (its memory
+// pool's blocks and dedicated allocations, memory_pool.hpp): drivers allow as few as 4096 in all; "placed" is the
+// images and buffers in them. Over a long run a number that only ever grows is a leak.
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -49,7 +51,6 @@ void Replayer::log_memstats(uint64_t presents) {
         if (!img) return;
         images.add(img.bytes);
         if (img.heap < ours.size()) ours[img.heap] += img.bytes;
-        allocs += img.memory ? 1 : 0;
         views += img.views.size() + (img.view ? 1 : 0);
     };
     uint64_t with_image = 0;
@@ -65,17 +66,19 @@ void Replayer::log_memstats(uint64_t presents) {
     Tally upload, big, readback;
     uint64_t pools = 0, retired = 0, buffer_views = 0;
     for (const Frame& f : frames_) {
-        for (const qilin::host::Buffer& b : f.chunks) upload.add(b.size);
+        for (const PoolBuffer& b : f.chunks) upload.add(b.size);
         for (const auto* v : {&f.big, &f.big_spare})
-            for (const qilin::host::Buffer& b : *v) big.add(b.size);
+            for (const PoolBuffer& b : *v) big.add(b.size);
         for (const auto* v : {&f.staging, &f.staging_spare})
-            for (const qilin::host::Buffer& b : *v) readback.add(b.size);
+            for (const PoolBuffer& b : *v) readback.add(b.size);
         pools += f.pools.size();
-        retired += f.retired.size() + f.retired_pipelines.size() + f.retired_programs.size();
+        retired += f.retired.size() + f.retired_pipelines.size() + f.retired_programs.size() +
+                   f.retired_samplers.size();
         buffer_views += f.buffer_views.size();
         for (const GpuImage& img : f.retired) image(img);
     }
-    allocs += upload.count + big.count + readback.count + (dummy_buffer_.memory ? 1 : 0);
+    const MemoryPool::Counts mc = memory_->counts();
+    allocs = mc.blocks + mc.dedicated;
 
     uint64_t texture_entries = 0, sampler_entries = 0;
     for (const auto& [pool, entries] : texture_pools_) texture_entries += entries.size();
@@ -109,13 +112,17 @@ void Replayer::log_memstats(uint64_t presents) {
 
     const PipelineStore::ObjectCounts pc = store_->object_counts();
     std::fprintf(stderr,
-                 "vk memstats @%llu: heaps%s MiB | images by heap%s MiB | allocs %llu | images %llu %.1f MiB views %llu"
+                 "vk memstats @%llu: heaps%s MiB | images by heap%s MiB | allocs %llu (blocks %llu %.1f MiB %.1f used"
+                 " dedicated %llu %.1f MiB, %llu placed) | images %llu %.1f MiB views %llu"
                  " | textures %zu (%llu) feedback %zu | buffers upload %llu %.1f MiB big %llu %.1f MiB readback %llu"
                  " %.1f MiB texel views %llu | descriptor pools %llu | samplers %zu | pipelines %zu compute %zu"
                  " libraries %zu clear %zu | modules %zu layouts %zu queued %zu | programs %zu | pool entries %llu %llu"
                  " | retired %llu\n",
                  static_cast<unsigned long long>(presents), heaps.empty() ? " (no budget)" : heaps.c_str(),
-                 own.c_str(), static_cast<unsigned long long>(allocs), static_cast<unsigned long long>(images.count),
+                 own.c_str(), static_cast<unsigned long long>(allocs), static_cast<unsigned long long>(mc.blocks),
+                 double(mc.block_bytes) / kMiB, double(mc.used_bytes) / kMiB,
+                 static_cast<unsigned long long>(mc.dedicated), double(mc.dedicated_bytes) / kMiB,
+                 static_cast<unsigned long long>(mc.allocations), static_cast<unsigned long long>(images.count),
                  double(images.bytes) / kMiB, static_cast<unsigned long long>(views), textures().size(),
                  static_cast<unsigned long long>(with_image), feedback_copies_.size(),
                  static_cast<unsigned long long>(upload.count), double(upload.bytes) / kMiB,
