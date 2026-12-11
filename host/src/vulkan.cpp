@@ -454,7 +454,8 @@ bool Gpu::pipeline_cache_fits(const void* data, size_t size) const {
            std::memcmp(h.uuid, properties.pipelineCacheUUID, VK_UUID_SIZE) == 0;
 }
 
-Buffer Buffer::host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage) {
+namespace {
+Buffer host_buffer(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage, bool cached) {
     Buffer b;
     b.size = size;
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -465,11 +466,28 @@ Buffer Buffer::host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlag
     vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = req.size;
-    mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    constexpr VkMemoryPropertyFlags kVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t type = UINT32_MAX;
+    if (cached)  // (the first such type: Vulkan lists the faster ones first)
+        for (uint32_t i = 0; i < gpu.memory.memoryTypeCount && type == UINT32_MAX; ++i)
+            if ((req.memoryTypeBits & (1u << i)) &&
+                (gpu.memory.memoryTypes[i].propertyFlags & (kVisible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) ==
+                    (kVisible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+                type = i;
+    mai.memoryTypeIndex = type != UINT32_MAX ? type : gpu.memory_type(req.memoryTypeBits, kVisible);
     check(vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory), "vkAllocateMemory");
     check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
     check(vkMapMemory(gpu.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory");
     return b;
+}
+}  // namespace
+
+Buffer Buffer::host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage) {
+    return host_buffer(gpu, size, usage, false);
+}
+
+Buffer Buffer::host_readable(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage) {
+    return host_buffer(gpu, size, usage, true);
 }
 
 void Buffer::destroy(const Gpu& gpu) {
@@ -544,7 +562,7 @@ void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageL
 
 std::vector<uint8_t> read_image(const Gpu& gpu, const Image& image) {
     if (!image.image || image.width == 0 || image.height == 0) return {};
-    Buffer out = Buffer::host_visible(gpu, VkDeviceSize{image.width} * image.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    Buffer out = Buffer::host_readable(gpu, VkDeviceSize{image.width} * image.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
     pci.queueFamilyIndex = gpu.family;

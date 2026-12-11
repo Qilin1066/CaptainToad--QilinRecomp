@@ -194,11 +194,11 @@ Replayer::~Replayer() {
     vkDestroyCommandPool(gpu_.device, pool_, nullptr);
 }
 
-Buffer Replayer::spare_buffer(std::vector<Buffer>& spare, VkDeviceSize size, VkBufferUsageFlags usage) {
+Buffer Replayer::spare_buffer(std::vector<Buffer>& spare, VkDeviceSize size, VkBufferUsageFlags usage, bool readable) {
     auto best = spare.end();
     for (auto it = spare.begin(); it != spare.end(); ++it)
         if (it->size >= size && it->size / 2 <= size && (best == spare.end() || it->size < best->size)) best = it;
-    if (best == spare.end()) return Buffer::host_visible(gpu_, size, usage);
+    if (best == spare.end()) return readable ? Buffer::host_readable(gpu_, size, usage) : Buffer::host_visible(gpu_, size, usage);
     const Buffer b = *best;
     spare.erase(best);
     return b;
@@ -250,7 +250,7 @@ void Replayer::copy_back_targets() {
                                nx::gpu::Surface{d.width, d.height, 1, t.format.bytes, d.block_height_log2, 0}, d.stride};
         const uint64_t need = d.stride ? uint64_t(d.stride) * (d.height - 1) + row : nx::gpu::block_linear_size(back.surface);
         if (need > d.storage_size || (d.stride && d.stride < row)) continue;
-        Buffer staging = spare_buffer(f.staging_spare, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        Buffer staging = spare_buffer(f.staging_spare, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
         if (!staging.mapped) continue;
         barrier(t.gpu, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy region{};
