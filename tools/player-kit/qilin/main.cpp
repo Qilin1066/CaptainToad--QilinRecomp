@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <system_error>
 #include <vector>
@@ -153,6 +154,17 @@ int cmd_lift(const Args& a) {
     // from the player's own Python settings, with the kit's folder on its path.
     static constexpr const char* kBoot =
         "import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module('recomp', run_name='__main__', alter_sys=True)";
+    // main's functions the runtime takes over (runtime/game/data, kit-python.sh puts it beside the lifter): their
+    // direct callers must reach them through the dispatch table, or the game's own code runs instead.
+    const fs::path dispatched = lifter / "v130_dispatched.txt";
+    {
+        std::error_code ec;
+        if (!fs::is_regular_file(dispatched, ec)) {
+            err("The kit's lifter isn't all there (kit/lift/v130_dispatched.txt): the download is incomplete. "
+                "Download it again.\n");
+            return 2;
+        }
+    }
     struct Module {
         const char* name;
         const char* base;
@@ -165,10 +177,13 @@ int cmd_lift(const Args& a) {
             return 2;
         }
         out("Lifting " + std::string(m.name) + "\n");
-        const int code = toad::run_program(*python,
-                                           {"-I", "-c", kBoot, qilin::utf8_path(lifter), qilin::utf8_path(nso), qilin::utf8_path(gen / m.name),
-                                            "--name", m.name, "--base", m.base},
-                                           error);
+        std::vector<std::string> args{"-I", "-c", kBoot, qilin::utf8_path(lifter), qilin::utf8_path(nso), qilin::utf8_path(gen / m.name),
+                                      "--name", m.name, "--base", m.base};
+        if (std::string_view(m.name) == "main") {
+            args.push_back("--dispatched");
+            args.push_back(qilin::utf8_path(dispatched));
+        }
+        const int code = toad::run_program(*python, args, error);
         if (code != 0) {
             err(code < 0 ? error + "\n" : "The lifter stopped on " + std::string(m.name) + " (exit " + std::to_string(code) + ").\n");
             return 2;
@@ -272,6 +287,14 @@ int main(int argc, char** argv) {
         }
         const Args a = parse(argc, argv);
         if (a.bad) return usage();
+        if (a.keys && !a.json) {
+            // Named by hand: one that isn't there is a typo, not a reason to take keys found elsewhere.
+            std::error_code ec;
+            if (!fs::exists(qilin::native_path(*a.keys), ec)) {
+                err("No keys at " + *a.keys + ": give --keys your prod.keys, or the folder that holds it.\n");
+                return 2;
+            }
+        }
         if (command == "identify") return cmd_identify(a);
         if (command == "extract") return cmd_extract(a);
         if (command == "lift") return cmd_lift(a);

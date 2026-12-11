@@ -51,7 +51,10 @@ Process& process() {
 std::string read_layout(const std::string& game_dir, Process& out) {
     const std::filesystem::path dir = qilin::native_path(game_dir);
     std::ifstream f(dir / "layout.txt");
-    if (!f) return "no layout.txt in " + game_dir;
+    if (!f)
+        return "no layout.txt in " + game_dir +
+               ": give --game the folder qilin extract wrote, or one with a layout.txt naming the extracted exefs and "
+               "romfs (README, \"Playing\")";
     auto resolve = [&](const std::string& v) {
         std::filesystem::path p = qilin::native_path(v);
         return qilin::utf8_path(p.is_absolute() ? p : dir / p);
@@ -83,6 +86,13 @@ std::string read_layout(const std::string& game_dir, Process& out) {
     }
     if (out.exefs.empty()) return "layout.txt names no exefs";
     if (out.romfs.empty()) return "layout.txt names no romfs";
+    std::error_code ec;
+    for (const char* module : {"main", "sdk"})
+        if (!std::filesystem::is_regular_file(qilin::native_path(out.exefs) / module, ec))
+            return "no " + std::string(module) + " in " + out.exefs +
+                   " (layout.txt's exefs): extract the 1.3.0 update's exefs there (README, \"Game files\")";
+    if (!std::filesystem::is_directory(qilin::native_path(out.romfs), ec))
+        return "no folder " + out.romfs + " (layout.txt's romfs): extract the 1.3.0 update's RomFS there (README)";
     return "";
 }
 
@@ -298,6 +308,19 @@ int main(int argc, char** argv) {
 #endif
     nx::log("game: exefs %s, romfs %s, %zu add-on content, data %s", p.exefs.c_str(), p.romfs.c_str(), p.aoc.size(),
             p.data.c_str());
+    {
+        // The shader pack is made beside the exefs (nvn_program.cpp opens it there): without it nothing is drawn.
+        std::filesystem::path exefs = qilin::native_path(p.exefs);
+        if (!exefs.has_filename()) exefs = exefs.parent_path();
+        const std::filesystem::path pack = exefs.parent_path() / "shaders.pack";
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(pack, ec)) {
+            std::fprintf(stderr,
+                         "captaintoad: no shader pack at %s: the game runs but draws nothing. Make it with "
+                         "tools/gpu/build_shader_cache.py (README, \"Shader pack\").\n",
+                         qilin::utf8_path(pack).c_str());
+        }
+    }
     // The guest runs on a thread of its own with a large stack: recompiled calls nest as deeply as the game's.
     const auto start = [] { nx::plat::start_thread(nx::boot, nullptr, 256ull << 20); };
 #if TOAD_HAS_HOST

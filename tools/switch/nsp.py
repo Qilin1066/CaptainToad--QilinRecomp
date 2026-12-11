@@ -31,6 +31,14 @@ except ImportError:  # pragma: no cover
 MEDIA = 0x200
 CHUNK = 8 << 20
 
+# The version this port is built from: Captain Toad: Treasure Tracker's 1.3.0 update.
+GAME_TITLE = 0x01009BF0072D4000
+GAME_VERSION = 196608  # 1.3.0
+
+
+class UserError(Exception):
+    """A problem with the player's files or keys: printed as one line, without a traceback."""
+
 
 # ---------------------------------------------------------------------------------------------
 # Keys
@@ -39,6 +47,11 @@ class Keys:
     def __init__(self, prod_path: str, title_path: str | None):
         self._k: dict[str, bytes] = {}
         self._title: dict[bytes, bytes] = {}
+        if not os.path.isfile(prod_path):
+            raise UserError(f"no keys file at {prod_path}: give --keys the path of your console's prod.keys")
+        if title_path and not os.path.isfile(title_path):
+            raise UserError(f"no title keys file at {title_path}: give --title-keys the path of your title.keys, "
+                            "or leave it out to use the NSP's ticket")
         for name, value in self._read_kv(prod_path):
             self._k[name] = value
         if title_path and os.path.exists(title_path):
@@ -63,7 +76,8 @@ class Keys:
 
     def get(self, name: str) -> bytes:
         if name not in self._k:
-            raise KeyError(f"key '{name}' is not in the keys file")
+            raise UserError(f"your prod.keys has no {name}: dump the keys again from your console "
+                            "(a newer firmware's keys read older games too)")
         return self._k[name]
 
     def title_key(self, rights_id: bytes) -> bytes | None:
@@ -189,7 +203,8 @@ def open_nca(f, base: int, size: int, keys: Keys, tik_key: dict[bytes, bytes]) -
     enc = f.read(0xC00)
     hdr = xts_decrypt_nintendo(keys.get("header_key"), enc, 0)
     if hdr[0x200:0x204] not in (b"NCA3",):
-        raise ValueError(f"unsupported NCA magic {hdr[0x200:0x204]!r}")
+        raise UserError("an NCA header doesn't decrypt: the header_key in your prod.keys isn't right "
+                        "(keys from another console or a damaged keys file), or the NSP is damaged")
     content_type = hdr[0x205]
     keygen = max(hdr[0x206], hdr[0x220])
     mk = keygen - 1 if keygen > 0 else 0
@@ -198,7 +213,8 @@ def open_nca(f, base: int, size: int, keys: Keys, tik_key: dict[bytes, bytes]) -
     if any(rights_id):
         enc_tk = keys.title_key(rights_id) or tik_key.get(rights_id)
         if enc_tk is None:
-            raise KeyError(f"no title key for rights id {rights_id.hex()}")
+            raise UserError(f"no title key for rights ID {rights_id.hex()}: this NSP has no ticket, so give "
+                            "--title-keys with your title.keys")
         key = AES.new(keys.get(f"titlekek_{mk:02x}"), AES.MODE_ECB).decrypt(enc_tk)
     else:
         kaek_index = hdr[0x207]
@@ -292,7 +308,7 @@ class BktrStorage:
                 out += self._patch_read(src, n)
             else:
                 if self.base is None:
-                    raise ValueError("this RomFS is an update patch: give --base with the base game")
+                    raise UserError("this RomFS is an update's patch over the game's: give --base with the game's NSP")
                 out += self.base.read_plain(self.bsec, src, n)
             off += n
             size -= n
@@ -308,6 +324,8 @@ class RomFs:
         h = read(0, 0x50)
         (hsize, dh_off, dh_size, dm_off, dm_size, fh_off, fh_size, fm_off, fm_size,
          self.data_off) = struct.unpack_from("<10Q", h, 0)
+        if hsize != 0x50:
+            raise ValueError("not a RomFS")
         self.dirs = read(dm_off, dm_size)
         self.files = read(fm_off, fm_size)
 
@@ -362,10 +380,49 @@ class Nsp:
         for _, n in self.ncas:
             if n.content_type == 0:
                 return n
-        raise ValueError("no program NCA")
+        raise UserError(f"{self.path} holds no program: an add-on content NSP? Give the game's or the update's NSP")
+
+    def meta(self) -> tuple[int, int, int] | None:
+        """The content meta's (type, title ID, version): type 0x80 a game, 0x81 an update, 0x82 add-on content."""
+        for _, n in self.ncas:
+            if n.content_type != 1:
+                continue
+            sec = next((s for s in n.sections if s.fs_type == 1), None)
+            if sec is None:
+                continue
+            po, _ = pfs0_region(sec)
+            rd = lambda o, k, n=n, sec=sec: n.read_plain(sec, o, k)  # noqa: E731
+            for e in parse_pfs0(rd, po):
+                if e.name.endswith(".cnmt"):
+                    title, version, kind = struct.unpack_from("<QIB", rd(e.offset, 13))
+                    return kind, title, version
+        return None
 
     def data_ncas(self) -> list[Nca]:
         return [n for _, n in self.ncas if n.content_type in (4, 5)]
+
+
+META_KINDS = {0x80: "game", 0x81: "update", 0x82: "add-on content"}
+
+
+def describe(nsp: Nsp) -> str:
+    m = nsp.meta()
+    if m is None:
+        return "no content meta"
+    kind, title, version = m
+    return f"{META_KINDS.get(kind, hex(kind))} {title:016X} version {version}"
+
+
+def check_game_version(nsp: Nsp) -> None:
+    """A warning when the NSP isn't the 1.3.0 update this port is built from (other titles: nothing said)."""
+    m = nsp.meta()
+    if m is None or (m[1] & ~0xFFF) != GAME_TITLE or m[0] == 0x82:
+        return
+    kind, _title, version = m
+    if kind != 0x81 or version != GAME_VERSION:
+        print(f"warning: {os.path.basename(nsp.path)} is the {describe(nsp)}, not the 1.3.0 update "
+              f"(version {GAME_VERSION}) this port is built from: its exefs is the base game's 32-bit code, "
+              "and its RomFS isn't the one the game runs with", file=sys.stderr)
 
 
 def romfs_reader(nca: Nca, base_nsp: Nsp | None):
@@ -410,18 +467,34 @@ def _write_stream(out_path: str, read, off: int, size: int) -> None:
             done += n
 
 
+def _not_decrypting(ex: ValueError) -> UserError:
+    return UserError(f"a section doesn't decrypt ({ex}): the key_area_key or titlekek in your prod.keys, or the "
+                     "title key, isn't right (keys from another console?), or the NSP is damaged")
+
+
 def cmd_exefs(nsp: Nsp, args) -> None:
+    check_game_version(nsp)
     nca = nsp.program()
     sec = next(s for s in nca.sections if s.fs_type == 1 and s.index == 0)
     po, _ = pfs0_region(sec)
     rd = lambda o, k: nca.read_plain(sec, o, k)  # noqa: E731
-    for e in parse_pfs0(rd, po):
+    try:
+        entries = parse_pfs0(rd, po)
+    except ValueError as ex:
+        raise _not_decrypting(ex) from None
+    for e in entries:
         _write_stream(os.path.join(args.out, e.name), rd, e.offset, e.size)
         print(f"{e.name}: {e.size:,}")
 
 
 def _romfs_sources(nsp: Nsp, args):
     base = Nsp(args.base, nsp.keys_ref) if args.base else None
+    if base is not None:
+        bm, pm = base.meta(), nsp.meta()
+        if bm and bm[0] != 0x80:
+            raise UserError(f"--base {args.base} is the {describe(base)}: give the game's own NSP (version 0)")
+        if bm and pm and pm[0] == 0x81 and (bm[1] & ~0xFFF) != (pm[1] & ~0xFFF):
+            raise UserError(f"--base {args.base} is another game ({bm[1]:016X}) than the update ({pm[1]:016X})")
     progs = [n for _, n in nsp.ncas if n.content_type == 0 and any(s.fs_type == 0 for s in n.sections)]
     datas = [n for n in nsp.data_ncas() if any(s.fs_type == 0 for s in n.sections)]
     return [romfs_reader(n, base) for n in (progs or datas)]
@@ -437,8 +510,12 @@ def cmd_romfs_list(nsp: Nsp, args) -> None:
 
 
 def cmd_romfs(nsp: Nsp, args) -> None:
+    check_game_version(nsp)
     for rd in _romfs_sources(nsp, args):
-        fs = RomFs(rd)
+        try:
+            fs = RomFs(rd)
+        except ValueError as ex:
+            raise _not_decrypting(ex) from None
         for path, off, size in fs.walk():
             if args.only and not any(path.lstrip("/").startswith(p.lstrip("/")) for p in args.only):
                 continue
@@ -456,10 +533,17 @@ def main() -> int:
     p.add_argument("--base"); p.add_argument("--only", nargs="*")
     p = sub.add_parser("romfs-list"); p.add_argument("nsp"); p.add_argument("--base")
     args = ap.parse_args()
-    keys = Keys(args.keys, args.title_keys)
-    nsp = Nsp(args.nsp, keys)
-    nsp.keys_ref = keys  # type: ignore[attr-defined]
-    {"list": cmd_list, "exefs": cmd_exefs, "romfs": cmd_romfs, "romfs-list": cmd_romfs_list}[args.cmd](nsp, args)
+    try:
+        keys = Keys(args.keys, args.title_keys)
+        for path in (args.nsp, getattr(args, "base", None)):
+            if path and not os.path.isfile(path):
+                raise UserError(f"no NSP at {path}")
+        nsp = Nsp(args.nsp, keys)
+        nsp.keys_ref = keys  # type: ignore[attr-defined]
+        {"list": cmd_list, "exefs": cmd_exefs, "romfs": cmd_romfs, "romfs-list": cmd_romfs_list}[args.cmd](nsp, args)
+    except UserError as ex:
+        print(f"nsp.py: {ex}", file=sys.stderr)
+        return 1
     return 0
 
 

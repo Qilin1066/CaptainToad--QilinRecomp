@@ -82,6 +82,8 @@ find "$py" -name '__pycache__' -type d -prune -exec rm -rf {} +
 rm -rf "$kit/lift"
 mkdir -p "$kit/lift/recomp"
 cp "$root"/recomp/*.py "$kit/lift/recomp/"
+# main's functions the runtime takes over, reached through the dispatch table (qilin lift --dispatched).
+cp "$root/runtime/game/data/v130_dispatched.txt" "$kit/lift/"
 
 # The licences.
 lic="$build/kit-python-licences"
