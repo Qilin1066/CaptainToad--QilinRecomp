@@ -300,9 +300,7 @@ void Renderer::skip_empty(Voice& v) {
     while (v.valid[v.index] && buffer_empty(v.buffers[v.index])) {
         const wire::WaveBufferIn& b = v.buffers[v.index];
         if (b.loop && b.loop_count < 0) break;
-        const bool eos = b.end_of_stream;
         finish_buffer(v);
-        if (eos) break;
     }
 }
 
@@ -422,10 +420,11 @@ uint64_t Renderer::decode(Voice& v, uint64_t count, float* const* dst) {
             v.begun = v.offset != 0;  // a loop from the start takes the buffer's ADPCM context again
             continue;
         }
-        const bool eos = b.end_of_stream;
         finish_buffer(v);
-        if (eos) {  // the rest of this frame is silence
-            ended = true;
+        // An end of stream only starts the played count again: a buffer queued behind it plays on in the same frame
+        // (the game's streams mark every block so). With nothing behind it the rest of the frame is silence.
+        if (!v.valid[v.index]) {
+            ended = b.end_of_stream;
             break;
         }
     }
