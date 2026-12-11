@@ -1,0 +1,192 @@
+# Engine map: Captain Toad: Treasure Tracker 1.3.0
+
+What the game's engine is, measured from the 1.3.0 `main` (AArch64, build "PaperBag", SDK 8.2.0), and where the
+runtime takes hold of it for frame pacing, high frame rates, resolution, aspect ratio, depth of field, the HUD, the
+mouse camera and the system fonts. The hook table at the end is `runtime/game/src/sites_v130.cpp`; the code that uses
+it is `runtime/game/` and `runtime/font/`.
+
+Everything here was read from `main`'s own symbol table (49,260 dynamic symbols, 41,541 of them functions) and its
+code (disassembled from the extracted image, and the lifted C++). Addresses are `main`-relative.
+
+## 1. The engine
+
+EPD Tokyo's engine, in the same generation as the studio's other Switch games: `sead` (the base library), `agl`
+(graphics), `al` (the game framework: actors, scenes, cameras, layouts), NintendoWare (`nn::g3d` models, `nn::ui2d`
+layouts, `nn::font`, `nn::vfx`), and `eui` (the engine's UI kit). The game's own code is in the global namespace and
+`kp::` (Kinopio).
+
+| Namespace | Function symbols |
+|---|---|
+| `al::` | 10,483 |
+| `sead::` | 3,566 |
+| `agl::` | 3,506 |
+| `kp::` | 1,804 |
+| `eui::` | 1,150 |
+| `nn::ui2d::` | 888 |
+| `nn::font::` | 477 |
+| `nn::g3d::` | 356 |
+
+(Counted over every function symbol, aliases included: a constructor's C1 and C2 names count twice.)
+
+The family's frame structure is all here under the usual names, so the mechanisms other games of the engine use
+carry over by symbol:
+
+- **The frame**: `sead::GameFrameworkNx::mainLoop_` calls `procFrame_` through the vtable for ever. The game's
+  framework is `al::GameFrameworkNx` (`procFrame_` 0x40cc50, `procDraw_` 0x40cdb0, `present_`, `waitForGpuDone_`).
+  `procFrame_` runs the task manager's calc, `startCommandList`, then the draw and present through the vtable.
+- **The logic step**: `RootTask::calc` creates `GameSystem` and calls `GameSystem::movement` (0x26abc0) through its
+  vtable once per frame. `movement` is `al::GamePadSystem::update`, the nerve (whose `exePlay` updates the sequence:
+  `ProductSequence::update` -> `al::Sequence::update` -> the scene), `al::AudioSystem::update`, then
+  `GameDataFunction::addToTotalPlayTime(1)`. Play time counts frames: one logic step is one sixtieth of a second.
+- **Controllers**: `sead::ControllerMgr::calc` (0x56a3b0) runs as a task in the calc phase, through vtables only.
+- **60 Hz**: `Application::init` builds `sead::GameFrameworkNx::CreateArg` with a vsync wait interval of 1 (the first
+  field, copied to framework+0xa0 and read by `setVBlankWaitInterval` and `waitVsyncEvent_`): the game runs at 60
+  frames a second, one logic step each.
+- **Scenes**: `al::Scene` keeps its `al::LiveActorKit` at +0x90 (`Scene::getCameraDirector` reads +0x90, then the
+  kit's +0x28); the current scene of `ProductSequence` is at +0x78 and its "alive" byte at scene+0x80. The kit's
+  `clearGraphicsRequest`, `updateGraphics` and `preDrawGraphics` are the per-frame graphics bookkeeping; the scenes'
+  `control()` (StageScene, SimpleScene, DemoScene, EndingScene) call `preDrawGraphics`.
+- **Cameras**: `al::CameraDirector::update` runs each view's `al::CameraPoseUpdater::update`. The updater keeps a
+  `sead::LookAtCamera` at +0x28 (the poser fills it through `makeLookAtCamera`; matrix +0x08, pos +0x38, at +0x44,
+  up +0x50) and a `sead::PerspectiveProjection` at +0x88, which it sets every step with
+  `PerspectiveProjection::set(near, far, fovy, aspect)` from its own +0x148, +0x14c, +0x154 (degrees, times pi/180)
+  and +0x150. The projection keeps near +0x98, far +0x9c, fovy +0xa0, its sine, cosine and tangent of half fovy at
+  +0xa4..+0xac, aspect +0xb0 and a dirty byte at +0x8.
+- **Models**: an actor's `al::ModelKeeper` holds an `alModelCafe` (the engine's model wrapper from its Wii U days;
+  there is no `al::ModelCtrl` in this game). `alModelCafe::calc` plays the skeletal animation
+  (`al::AnimPlayerSkl::calcSklAnim`), then `al::SimpleModelG3D::updateWorldMatrix` and `updateGPUBuffer`; the
+  `nn::g3d::SkeletonObj` is at `[[cafe+0x18]+0x8]+0x38`, bone count at +0x50. Nine model drawers
+  (`al::ModelDrawer{CubeMap, Deferred, DeferredFootPrint, DeferredSilhouette, DeferredSky, DepthOnly, DepthShadow,
+  Forward, Invincible}::draw`) walk the keepers (+0x24 count, +0x28 items).
+- **Graphics setup**: `Application::init` calls `sead::GameFrameworkNx::initializeGraphicsSystem(heap, {1920, 1080})`
+  and `al::GameFrameworkNx::initAgl(heap, 1920, 1080, 1920, 1080, 1280, 720)`: a 1920x1080 virtual screen, a
+  1920x1080 frame buffer docked and 1280x720 handheld (RGBA8, `agl::TextureFormat` 0x22).
+- **Layouts**: NintendoWare `nn::ui2d` layouts drawn by `al::LayoutKit` on `agl::lyr` layers, against the 1920x1080
+  virtual screen; each layer sets its own projection in `agl::lyr::Layer::calc_`.
+- **Depth of field**: `al::DepthOfFieldDrawer` (update, draw) over `agl::pfx::DepthOfField` (draw, drawCompose_,
+  vignetting, mip maps of colour and depth).
+
+Where it differs from the family's later games, as found:
+
+| | This game | |
+|---|---|---|
+| Model wrapper | `alModelCafe` under `al::ModelKeeper` | no `al::ModelCtrl`; skeletons reached through `al::SimpleModelG3D` |
+| Model drawers | 9 kinds | the interpolation hooks per drawer are 9, not more |
+| Camera step | `al::CameraDirector::update` -> `CameraPoseUpdater::update` -> `sead::PerspectiveProjection::set` | the projection is `sead`'s own, set directly; no `al::Projection` wrapper is set per step |
+| The game's camera | `CameraPoserKinopioBrigade` (turned by the right stick, the cross key, touch and gyro) | the right stick is read through `kp::getRightStick(int)`, returning `sead::Vector2f` in s0, s1 |
+| Frame rate | 60 Hz, one step a frame | as the family |
+
+## 2. The mechanisms, mapped
+
+| Mechanism | How it carries over to this game | Where |
+|---|---|---|
+| Frame pacing / fixed timestep | The logic is a 60 Hz step per frame. The runtime takes `al::GameFrameworkNx::procFrame_` to give each host frame a number of 60 Hz steps from the clock (0 on frames that only draw, at most 3 catching up, a hitch counted as one) and runs `GameSystem::movement` that many times; `sead::ControllerMgr::calc` runs only on frames that step, so no press is taken and cleared unseen. At 60 the game runs untouched. | `runtime/game` overrides `procFrame`, `gameSystemMovement`, `controllerMgrCalc`; `FixedStep` |
+| High-fps camera interpolation | Each view's `sead::LookAtCamera` in its `CameraPoseUpdater` is captured after the steps and drawn between the last two steps (pos, at, up lerped, the matrix rebuilt as `doUpdateMatrix` does, a cut of more than 1000 units or 30 degrees snapped), then restored before the next step; `al::LiveActorKit::preDrawGraphics` is run again so the view constants follow. | overrides `cameraDirectorUpdate` (which director), `kitPreDrawGraphics` (which kit); `lerp_camera`, `look_at_matrix` |
+| High-fps skeletal interpolation | The same capture-lerp-restore over `nn::g3d::SkeletonObj` world matrices, at the nine model drawers' `draw`, with `alModelCafe` in place of the later model controller. Sites in the table; not installed yet (needs the game running to check the matrix layout per bone). | reference sites `modelCafeCalc`, `simpleModelUpdateWorldMatrix`, `skeletonCalculateWorldMtx`, `modelDrawer*` |
+| Resolution / render-target scaling | The docked frame buffer's size is `initAgl`'s fourth and fifth arguments; the runtime can change them (`render_scale`). The scene's own render targets (`al::RenderVariables`, `agl::RenderBuffer`) are sized from the graphics system info; scaling them by texture size belongs in the NVN layer (scale every screen-sized render target and the viewports and scissors with it), as the engine gives no single place for them. | override `initAgl`; reference `renderVariablesCtor`, `initializeGraphicsSystem` |
+| Aspect / ultrawide camera | Hor+: the frame buffer widened to the display's shape in `initAgl`, and every 16:9 `sead::PerspectiveProjection::set` given the display's aspect (its only callers are `CameraPoseUpdater::update` and the shooter camera; projections of other shapes, such as render-to-texture, are left). The vertical field of view is kept, so the sides show more. A field of view scale is the same hook. | override `perspectiveSet`; `plan_display`, `adjust_perspective` |
+| Ultrawide layout | Layouts stay on the 1920x1080 virtual screen; on a wider frame buffer the layers stretch them unless each layer's projection is widened (`agl::lyr::Layer::calc_`, `getRenderProjection`) or the layout drawn into a 16:9 viewport centred. Not installed: needs the game drawing to choose. | reference `layerCalc`, `layerGetRenderProjection`, `ui2dLayoutDraw`, `layoutKitDraw` |
+| Depth of field | `al::DepthOfFieldDrawer::draw` composes through `agl::pfx::DepthOfField::draw`/`drawCompose_`; turning it off is best done where the composite pass is recognised in the NVN layer (skipping the drawer may leave its target unwritten). | reference `dofDrawerDraw`, `pfxDofDraw`, `pfxDofDrawCompose` |
+| HUD / layout system | `al::LayoutSystem::initEui` sets up `eui` and the fonts (section 3); `al::LayoutKit::draw` draws the HUD. | reference `layoutSystemInitEui`, `layoutKitDraw` |
+| Mouse camera | The camera turns with `kp::getRightStick`; mouse motion is added to it as a stick deflection, taken once per logic step. A direct angle drive would go through `CameraPoserKinopioBrigade::calcBaseAngle` / `updateTouchRotate` (sites listed). | override `getRightStick`; `mouse_to_stick` |
+
+### Calls the generated code makes directly
+
+The lifter turns a `bl` to a known function into a direct C++ call, which does not pass through the dispatch table
+where an override sits. Of the eight overrides, three are only ever reached through vtables (`procFrame_`,
+`GameSystem::movement`, `ControllerMgr::calc`) and work by replacing their table entry. The other five are called
+directly: `kp::getRightStick` (5 call sites), `al::CameraDirector::update` (7), `al::LiveActorKit::preDrawGraphics`
+(4), `sead::PerspectiveProjection::set` (2), `al::GameFrameworkNx::initAgl` (1). For those the lifter has to emit
+calls to these addresses through `nx::call` (the table), listed in `runtime/game/data/v130_dispatched.txt`.
+
+## 3. Fonts
+
+- `al::LayoutSystem::initEui` (0x418750) asks `nn::pl` for shared fonts of types 0, 1, 3, 4 and 5 (standard,
+  simplified Chinese, traditional Chinese, Korean, Nintendo extension), in three orders by language (the table at
+  main+0xd4d7b0: {0,1,3,4,5}, {1,0,3,4,5}, {3,0,1,4,5}); type 2 is never asked for. For each it polls
+  `GetSharedFontLoadState` until it is 1 (loaded), sleeping between polls, then stores `GetSharedFontAddress` and
+  `GetSharedFontSize`.
+- Each is marked format 0 (TrueType), so `nn::font::TextureCache::Initialize` gives the address straight to
+  `nn::fontll::ScalableFontEngine::LoadFont`: `ScalableFontEngineHelper::Decode` (BFTTF) is only called for
+  formats 2 and 3. So the fonts must be plain TrueType at the address.
+- `nn::fontll` is the SDK's own (all 24 functions `main` imports are defined in `sdk`, lifted with it): a font
+  rasteriser with nothing of the system behind it. It stays lifted; no host replacement is needed.
+- The game's own text fonts are its RomFS `FontData.szs` archives (bffnt), per language; the shared fonts are for
+  what `eui` draws with scalable fonts.
+
+`runtime/font` answers the three `nn::pl` functions: every type loaded at once, its font from the player's fonts
+folder (`shared_N.ttf`, the console's own BFTTF file for the type as dumped by the player, `shared.ttf`),
+`TOAD_SHARED_FONT`, or a font of the host system, in guest memory behind a plain BFTTF header. BFTTF is decoded as
+the SDK's `Decode` does it (sdk+0x19da40: keys 0x49621806 and 0xA6018502). No font of Nintendo's is in the
+repository.
+
+## 4. The hook table (1.3.0)
+
+`main`'s segment sizes pick the table (text 0x6c09d0, ro 0x8a5c04). Every site is looked up by its mangled name;
+one found anywhere but its 1.3.0 offset is left alone. `override`: installed by `runtime/game`; `reference`: found
+and documented for the next steps, nothing installed. `toad_game_symbols_test` checks every row against the lifter's
+symbol table of the player's own `main`.
+
+| Id | Mechanism | Use | Address | Size | Function |
+|---|---|---|---|---|---|
+| `procFrame` | FramePacing | override | `main+0x40cc50` | 348 | `al::GameFrameworkNx::procFrame_()` |
+| `procDraw` | FramePacing | reference | `main+0x40cdb0` | 384 | `al::GameFrameworkNx::procDraw_()` |
+| `waitForGpuDone` | FramePacing | reference | `main+0x40cf30` | 332 | `al::GameFrameworkNx::waitForGpuDone_()` |
+| `present` | FramePacing | reference | `main+0x40d080` | 36 | `al::GameFrameworkNx::present_()` |
+| `setVBlankWaitInterval` | FramePacing | reference | `main+0x53a080` | 44 | `sead::GameFrameworkNx::setVBlankWaitInterval(unsigned int)` |
+| `waitVsyncEvent` | FramePacing | reference | `main+0x53a740` | 144 | `sead::GameFrameworkNx::waitVsyncEvent_()` |
+| `gameSystemMovement` | FramePacing | override | `main+0x26abc0` | 56 | `GameSystem::movement()` |
+| `gameSystemDrawMain` | FramePacing | reference | `main+0x26ac00` | 108 | `GameSystem::drawMain()` |
+| `controllerMgrCalc` | FramePacing | override | `main+0x56a3b0` | 164 | `sead::ControllerMgr::calc()` |
+| `kitPreDrawGraphics` | Interpolation | override | `main+0x309100` | 28 | `al::LiveActorKit::preDrawGraphics()` |
+| `kitUpdateGraphics` | Interpolation | reference | `main+0x3090b0` | 72 | `al::LiveActorKit::updateGraphics()` |
+| `kitClearGraphicsRequest` | Interpolation | reference | `main+0x3090a0` | 16 | `al::LiveActorKit::clearGraphicsRequest()` |
+| `sceneGetCameraDirector` | Interpolation | reference | `main+0x38cf90` | 12 | `al::Scene::getCameraDirector() const` |
+| `cameraDirectorUpdate` | Interpolation | override | `main+0x2af120` | 140 | `al::CameraDirector::update()` |
+| `cameraPoseUpdaterUpdate` | Interpolation | reference | `main+0x2b5c00` | 200 | `al::CameraPoseUpdater::update()` |
+| `lookAtUpdateMatrix` | Interpolation | reference | `main+0x56c000` | 456 | `sead::LookAtCamera::doUpdateMatrix(sead::Matrix34<float>*) const` |
+| `modelCafeCalc` | Interpolation | reference | `main+0x356260` | 348 | `alModelCafe::calc(sead::Matrix34<float> const&, sead::Vector3<float> const&)` |
+| `simpleModelUpdateWorldMatrix` | Interpolation | reference | `main+0x35f2d0` | 348 | `al::SimpleModelG3D::updateWorldMatrix(sead::Matrix34<float> const&, sead::Vector3<float> const&)` |
+| `skeletonCalculateWorldMtx` | Interpolation | reference | `main+0x4b7b30` | 76 | `nn::g3d::SkeletonObj::CalculateWorldMtx(nn::util::neon::MatrixRowMajor4x3fType const&)` |
+| `modelDrawerCubeMap` | Interpolation | reference | `main+0x356750` | 220 | `al::ModelDrawerCubeMap::draw() const` |
+| `modelDrawerDeferred` | Interpolation | reference | `main+0x358790` | 344 | `al::ModelDrawerDeferred::draw() const` |
+| `modelDrawerDeferredFootPrint` | Interpolation | reference | `main+0x3589d0` | 184 | `al::ModelDrawerDeferredFootPrint::draw() const` |
+| `modelDrawerDeferredSilhouette` | Interpolation | reference | `main+0x358c70` | 232 | `al::ModelDrawerDeferredSilhouette::draw() const` |
+| `modelDrawerDeferredSky` | Interpolation | reference | `main+0x358e10` | 196 | `al::ModelDrawerDeferredSky::draw() const` |
+| `modelDrawerDepthOnly` | Interpolation | reference | `main+0x359190` | 216 | `al::ModelDrawerDepthOnly::draw() const` |
+| `modelDrawerDepthShadow` | Interpolation | reference | `main+0x359460` | 268 | `al::ModelDrawerDepthShadow::draw() const` |
+| `modelDrawerForward` | Interpolation | reference | `main+0x359920` | 316 | `al::ModelDrawerForward::draw() const` |
+| `modelDrawerInvincible` | Interpolation | reference | `main+0x359c10` | 336 | `al::ModelDrawerInvincible::draw() const` |
+| `initAgl` | Resolution | override | `main+0x40c230` | 1608 | `al::GameFrameworkNx::initAgl(sead::Heap*, int, int, int, int, int, int)` |
+| `initializeGraphicsSystem` | Resolution | reference | `main+0x539680` | 2368 | `sead::GameFrameworkNx::initializeGraphicsSystem(sead::Heap*, sead::Vector2<float> const&)` |
+| `renderVariablesCtor` | Resolution | reference | `main+0x3fb7f0` | 412 | `al::RenderVariables::RenderVariables(al::GraphicsSystemInfo*, al::LiveActorKit*, al::SimpleModelEnv const*, int, int, int, bool, bool, bool)` |
+| `layerRendererSetDisplayInfo` | Resolution | reference | `main+0x652050` | 68 | `agl::lyr::Renderer::CreateArg::setDisplayInfo(int, sead::Vector2<int> const&, sead::Vector2<int> const&)` |
+| `renderDisplayInitialize` | Resolution | reference | `main+0x6543e0` | 852 | `agl::lyr::RenderDisplay::initialize(int, sead::SafeStringBase<char> const&, sead::Vector2<int> const&, sead::Vector2<int> const&, sead::LogicalFrameBuffer*, int, int, bool, sead::Heap*)` |
+| `perspectiveSet` | Aspect | override | `main+0x56fff0` | 112 | `sead::PerspectiveProjection::set(float, float, float, float)` |
+| `perspectiveSetFovy` | Aspect | reference | `main+0x56feb0` | 92 | `sead::PerspectiveProjection::setFovy_(float)` |
+| `perspectiveSetTBLR` | Aspect | reference | `main+0x570400` | 212 | `sead::PerspectiveProjection::setTBLR(float, float, float, float)` |
+| `orthoSetByViewport` | Aspect | reference | `main+0x5707e0` | 68 | `sead::OrthoProjection::setByViewport(sead::Viewport const&)` |
+| `dofDrawerDraw` | DepthOfField | reference | `main+0x372ca0` | 112 | `al::DepthOfFieldDrawer::draw(int, agl::RenderBuffer const&, agl::TextureData const&, sead::Projection const&, float, float, bool, agl::ShaderMode) const` |
+| `dofDrawerUpdate` | DepthOfField | reference | `main+0x372d10` | 892 | `al::DepthOfFieldDrawer::update()` |
+| `pfxDofDraw` | DepthOfField | reference | `main+0x660930` | 984 | `agl::pfx::DepthOfField::draw(agl::DrawContext*, int, agl::RenderBuffer const&, agl::TextureData const&, bool, float, float) const` |
+| `pfxDofDrawCompose` | DepthOfField | reference | `main+0x661840` | 1236 | `agl::pfx::DepthOfField::drawCompose_(agl::DrawContext*, agl::pfx::DepthOfField::DrawArg const&) const` |
+| `layoutKitDraw` | Layout | reference | `main+0x2f4ba0` | 16 | `al::LayoutKit::draw(char const*) const` |
+| `ui2dLayoutDraw` | Layout | reference | `main+0x4d7630` | 96 | `nn::ui2d::Layout::Draw(nn::ui2d::DrawInfo&, nn::gfx::CommandBuffer&)` |
+| `ui2dCalculateGlobalMatrix` | Layout | reference | `main+0x4d63b0` | 76 | `nn::ui2d::Layout::CalculateGlobalMatrix(nn::ui2d::DrawInfo&, bool)` |
+| `layerCalc` | Layout | reference | `main+0x657e60` | 3460 | `agl::lyr::Layer::calc_(sead::Controller const*, int, bool)` |
+| `layerGetRenderProjection` | Layout | reference | `main+0x657cc0` | 48 | `agl::lyr::Layer::getRenderProjection() const` |
+| `getRightStick` | CameraInput | override | `main+0x27bc00` | 560 | `kp::getRightStick(int)` |
+| `cameraInputStickDir` | CameraInput | reference | `main+0x27c620` | 2600 | `kp::tryGetKinopioCameraInputStickDir(GameDataHolder*, sead::Vector2<float>*, int, int, bool, bool, bool)` |
+| `brigadeCameraUpdate` | CameraInput | reference | `main+0x1de30` | 980 | `CameraPoserKinopioBrigade::update()` |
+| `brigadeCalcBaseAngle` | CameraInput | reference | `main+0x1ec10` | 1840 | `CameraPoserKinopioBrigade::calcBaseAngle()` |
+| `brigadeUpdateTouchRotate` | CameraInput | reference | `main+0x21fa0` | 696 | `CameraPoserKinopioBrigade::updateTouchRotate()` |
+| `layoutSystemInitEui` | Fonts | reference | `main+0x418750` | 3228 | `al::LayoutSystem::initEui()` |
+
+## 5. For the runtime
+
+- After `nx::load_modules`, before the static constructors: `nx::game::install_hooks()`; then `set_settings` from
+  the player's settings (frame rate the presenter aims for, interpolation, display aspect, render scale, field of
+  view, mouse camera) and `add_mouse_motion` from the platform's relative mouse motion.
+- Before the game starts: `nx::font::set_font_dirs({<data folder>/fonts})`; link `toad_font_hle`'s object so its
+  `NX_HLE` registrations are kept.
+- The lifter: calls to the addresses in `runtime/game/data/v130_dispatched.txt` go through `nx::call`.
