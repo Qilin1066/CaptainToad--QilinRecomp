@@ -95,7 +95,51 @@ int32_t g_view_count = 1;
 GuestUpdater g_updater{};
 GuestUpdater* g_updater_list[1] = {&g_updater};
 GuestDirector g_director{&g_view_count, g_updater_list};
-uint64_t g_kit_obj = 0x1234560;
+// The kit's graphics, as far as agl::pfx::AutoExposure: kit +0x20 GraphicsSystemInfo, its +0x100 HdrCompose, whose
+// +0xe20 is the AutoExposure (contexts: count +0x1d8, array +0x1e0, 0x1550 each; BlendRateUp +0x870). The context's
+// swap is at +0x1540 (read, write, drawn); its two results are this test's own (the GPU's, in the game).
+struct GuestAutoExposure {
+    alignas(16) uint8_t kit[0x30]{};
+    alignas(16) uint8_t info[0x110]{};
+    alignas(16) uint8_t hdr[0xe20 + 0x900]{};
+    alignas(16) uint8_t context[0x1550]{};
+    float result[2]{};
+    float target = 1.0f;
+    template <class T>
+    static T get(const uint8_t* b, size_t at) { T v; std::memcpy(&v, b + at, sizeof v); return v; }
+    template <class T>
+    static void put(uint8_t* b, size_t at, T v) { std::memcpy(b + at, &v, sizeof v); }
+    uint8_t* ae() { return hdr + 0xe20; }
+    void reset() {
+        put<uint64_t>(kit, 0x20, reinterpret_cast<uint64_t>(info));
+        put<uint64_t>(info, 0x100, reinterpret_cast<uint64_t>(hdr));
+        put<int32_t>(ae(), 0x1d8, 1);
+        put<uint64_t>(ae(), 0x1e0, reinterpret_cast<uint64_t>(context));
+        put<int32_t>(context, 0x1540, 0);
+        put<int32_t>(context, 0x1544, 1);
+        put<uint8_t>(context, 0x1548, 0);
+        result[0] = result[1] = 0.0f;
+    }
+    void movement() { put<float>(ae(), 0x870, 0.1f); }  // HdrCompose::movement, each step
+    void calc() {  // AutoExposure::calc, from preDrawGraphics
+        if (!get<uint8_t>(context, 0x1548)) return;
+        const int32_t w = get<int32_t>(context, 0x1544);
+        put<int32_t>(context, 0x1540, w);
+        put<int32_t>(context, 0x1544, 1 - w);
+        put<uint8_t>(context, 0x1548, 0);
+    }
+    float draw() {  // AutoExposure::draw: the GPU's blend, then marked drawn
+        const float prev = result[get<int32_t>(context, 0x1540)];
+        const float next = prev + (target - prev) * get<float>(ae(), 0x870);
+        result[get<int32_t>(context, 0x1544)] = next;
+        put<uint8_t>(context, 0x1548, 1);
+        return next;
+    }
+};
+GuestAutoExposure g_ae;
+bool g_ae_reset = false;  // made new at the next step (a scene's start)
+uint64_t g_kit_obj = reinterpret_cast<uint64_t>(g_ae.kit);
+float drawn_exposure = 0.0f;
 
 int n_frames = 0, n_calc = 0, n_move = 0, n_predraw = 0, n_agl = 0, n_proj = 0;
 float drawn_x = 0.0f;          // the camera's x when the frame was drawn
@@ -110,11 +154,14 @@ void game_proc_frame(nx::CPU& c) {
     c.x[0] = 0x5000;  // GameSystem*
     call("gameSystemMovement", c);
     drawn_x = g_updater.cam.pos.x;
+    drawn_exposure = g_ae.draw();
 }
 void game_controller_calc(nx::CPU&) { ++n_calc; }
 void game_movement(nx::CPU& c) {
     ++n_move;
     check(c.x[0] == 0x5000, "movement gets its GameSystem every step");
+    if (g_ae_reset) g_ae.reset(), g_ae_reset = false;
+    g_ae.movement();
     g_updater.cam.pos.x += 10.0f;
     g_updater.cam.at.x += 10.0f;
     true_x = g_updater.cam.pos.x;
@@ -131,6 +178,7 @@ void game_director_update(nx::CPU&) {}
 void game_pre_draw(nx::CPU& c) {
     ++n_predraw;
     check(c.x[0] == g_kit_obj, "preDrawGraphics gets the kit");
+    g_ae.calc();
 }
 void game_init_agl(nx::CPU& c) {
     ++n_agl;
@@ -514,6 +562,33 @@ static void test_overrides() {
     check(n_frames == 30 && n_move == 60, "30 fps: two steps a frame, 60 a second");
     check(n_calc == n_move, "30 fps: the controllers sampled before each step");
     check(own_camera, "30 fps: the camera is the game's own");
+
+    // The auto exposure blends once a step at every rate: after 45 steps from the same start, the exposure drawn is
+    // the 60 fps one (30: two blends in one draw; 120: the frames between steps blend that step again, no further).
+    auto exposure_after = [&](int fps, int steps) {
+        Settings r;
+        r.frame_rate = fps;
+        set_settings(r);
+        g_now += 16'666'667;
+        call("procFrame", *c);  // the rate taken
+        g_ae_reset = true;
+        n_move = 0;
+        for (int guard = 0; n_move < steps && guard < 1000; ++guard) {
+            g_now += 1'000'000'000 / uint64_t(fps);
+            call("procFrame", *c);
+        }
+        return n_move == steps ? drawn_exposure : -1.0f;
+    };
+    const float e60 = exposure_after(60, 45), e30 = exposure_after(30, 46), e120 = exposure_after(120, 45);
+    const float e60b = exposure_after(60, 46);
+    check(e60 > 0.9f && e60 < 1.0f, "exposure: 60 fps blends once a step");
+    check(near(e30, e60b, 1e-4), "exposure: 30 fps matches 60 at the same step");
+    check(near(e120, e60, 1e-4), "exposure: 120 fps matches 60 at the same step");
+    (void)exposure_after(30, 46);
+    set_settings(Settings{});
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    check(near(GuestAutoExposure::get<float>(g_ae.ae(), 0x870), 0.1f), "exposure: the game's blend rate put back");
 
     // Back to 60: the cameras are the game's again.
     set_settings(Settings{});

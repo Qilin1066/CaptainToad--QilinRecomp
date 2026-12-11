@@ -172,14 +172,101 @@ void cameras_apply(float alpha) {
     }
 }
 
+// ---- auto exposure (agl::pfx::AutoExposure, 1.3.0) --------------------------------------------------------------
+// The adaptation is a GPU pass in AutoExposure::draw (drawHistogramCalc): it reads the last result (the context's
+// buffer [+0x1540]) and writes the new one ([+0x1544]), moving towards the histogram's exposure by BlendRateUp or
+// BlendRateDown (+0x870, +0x890, which HdrCompose::movement sets every step). AutoExposure::calc swaps the two, when
+// a draw has been made since (the byte at +0x1548), and it runs in al::LiveActorKit::preDrawGraphics
+// (-> GraphicsSystemInfo::preDrawGraphics -> HdrCompose::preDrawGraphics), once per step. So the exposure moves one
+// blend a draw, at most one a step: on the console one a step. Other frame rates keep that:
+// - a frame of n steps (30 fps, catching up) draws once, so that draw blends as n steps would:
+//   1 - (1 - rate)^n (the same target each time, as the frame has one picture);
+// - preDrawGraphics done again for the interpolated cameras must not swap: a frame that only draws then makes the
+//   step's blend again from the same last result, with the newer picture.
+// The kit's GraphicsSystemInfo is at +0x20, its HdrCompose at +0x100, the AutoExposure at HdrCompose+0xe20.
+constexpr uint64_t kKitGraphicsInfo = 0x20, kInfoHdrCompose = 0x100, kHdrAutoExposure = 0xe20;
+constexpr uint64_t kAeContextCount = 0x1d8, kAeContexts = 0x1e0, kAeContextSize = 0x1550;
+constexpr uint64_t kAeCtxSwap = 0x1540;  // int read, int write, byte drawn (+0x1548)
+constexpr uint64_t kAeBlendUp = 0x870, kAeBlendDown = 0x890;
+constexpr int kAeMaxContexts = 4;
+
+uint64_t auto_exposure_of(uint64_t kit) {
+    if (!guest_ptr(kit)) return 0;
+    const uint64_t info = ld<uint64_t>(kit + kKitGraphicsInfo);
+    if (!guest_ptr(info)) return 0;
+    const uint64_t hdr = ld<uint64_t>(info + kInfoHdrCompose);
+    return guest_ptr(hdr) ? hdr + kHdrAutoExposure : 0;
+}
+
+// The swap state of each context, kept over a call that must not move it.
+struct AeSwapState {
+    uint64_t ae = 0;
+    int count = 0;
+    std::array<std::array<uint8_t, 12>, kAeMaxContexts> saved{};
+};
+AeSwapState ae_save_swap(uint64_t ae) {
+    AeSwapState s;
+    if (!ae) return s;
+    const uint64_t contexts = ld<uint64_t>(ae + kAeContexts);
+    const int n = ld<int32_t>(ae + kAeContextCount);
+    if (!guest_ptr(contexts) || n <= 0 || n > kAeMaxContexts) return s;
+    s.ae = ae;
+    s.count = n;
+    for (int i = 0; i < n; ++i)
+        std::memcpy(s.saved[size_t(i)].data(),
+                    reinterpret_cast<const void*>(contexts + uint64_t(i) * kAeContextSize + kAeCtxSwap), 12);
+    return s;
+}
+void ae_restore_swap(const AeSwapState& s) {
+    if (!s.ae) return;
+    const uint64_t contexts = ld<uint64_t>(s.ae + kAeContexts);
+    if (!guest_ptr(contexts) || ld<int32_t>(s.ae + kAeContextCount) != s.count) return;
+    for (int i = 0; i < s.count; ++i)
+        std::memcpy(reinterpret_cast<void*>(contexts + uint64_t(i) * kAeContextSize + kAeCtxSwap),
+                    s.saved[size_t(i)].data(), 12);
+}
+
+// The blend rates of the frame's draw, put back before the next step or draw.
+struct AeBlend {
+    uint64_t ae = 0;
+    float up = 0, down = 0;          // the game's
+    float drawn_up = 0, drawn_down = 0;  // written for the draw
+};
+std::vector<uint64_t> g_ae_stepped;  // the AutoExposures prepared by this frame's last step
+std::vector<AeBlend> g_ae_blend;
+
+void ae_blends_restore() {
+    for (const AeBlend& b : g_ae_blend) {
+        // Only if still what was written (the object is the game's, and a scene change may have replaced it).
+        if (ld<float>(b.ae + kAeBlendUp) == b.drawn_up) st<float>(b.ae + kAeBlendUp, b.up);
+        if (ld<float>(b.ae + kAeBlendDown) == b.drawn_down) st<float>(b.ae + kAeBlendDown, b.down);
+    }
+    g_ae_blend.clear();
+}
+
+void ae_blends_for_steps(int steps) {
+    if (steps <= 1) return;
+    for (const uint64_t ae : g_ae_stepped) {
+        AeBlend b{ae, ld<float>(ae + kAeBlendUp), ld<float>(ae + kAeBlendDown), 0, 0};
+        b.drawn_up = blend_for_steps(b.up, steps);
+        b.drawn_down = blend_for_steps(b.down, steps);
+        st<float>(ae + kAeBlendUp, b.drawn_up);
+        st<float>(ae + kAeBlendDown, b.drawn_down);
+        g_ae_blend.push_back(b);
+    }
+}
+
 // The view constants the GPU reads come from the cameras when the kit prepares its graphics; after moving the
-// cameras that is done again (al::LiveActorKit::preDrawGraphics, the scene's control does it once per step).
+// cameras that is done again (al::LiveActorKit::preDrawGraphics, the scene's control does it once per step). Not a
+// step: the auto exposure's swap is kept as it was.
 void redo_pre_draw(CPU& c) {
     if (!g_kit || !g_orig[kKitPreDrawGraphics]) return;
+    const AeSwapState swap = ae_save_swap(auto_exposure_of(g_kit));
     const uint64_t x0 = c.x[0];
     c.x[0] = g_kit;
     g_orig[kKitPreDrawGraphics](c);
     c.x[0] = x0;
+    ae_restore_swap(swap);
 }
 
 // Only above 60: at 30 every frame lands on a step (alpha 0), and drawing the step before would only add latency.
@@ -319,6 +406,7 @@ void hook_controller_calc(CPU& c) {
 // GameSystem::movement(): the game's whole logic step (pads, the sequence and its scene, audio, play time).
 void hook_game_system_movement(CPU& c) {
     cameras_restore();
+    ae_blends_restore();
     if (g_plan.ticks <= 0) {  // a frame that only draws
         if (interpolating()) {
             cameras_apply(g_plan.alpha);
@@ -337,8 +425,10 @@ void hook_game_system_movement(CPU& c) {
             g_orig[kControllerMgrCalc](c);
         }
         c.x[0] = self;
+        g_ae_stepped.clear();  // the draw's are the last step's (an earlier step's scene may be gone)
         g_orig[kGameSystemMovement](c);
     }
+    ae_blends_for_steps(g_plan.ticks);
     if (interpolating()) {
         cameras_capture();
         cameras_apply(g_plan.alpha);
@@ -355,9 +445,14 @@ void hook_camera_director_update(CPU& c) {
     g_orig[kCameraDirectorUpdate](c);
 }
 
-// al::LiveActorKit::preDrawGraphics(): remembered, to be done again after the cameras move.
+// al::LiveActorKit::preDrawGraphics(): remembered, to be done again after the cameras move; under the fixed step
+// its auto exposure too, whose draw blends for every step of the frame (ae_blends_for_steps).
 void hook_kit_pre_draw(CPU& c) {
     g_kit = c.x[0];
+    if (g_stepping)
+        if (const uint64_t ae = auto_exposure_of(g_kit);
+            ae && std::find(g_ae_stepped.begin(), g_ae_stepped.end(), ae) == g_ae_stepped.end())
+            g_ae_stepped.push_back(ae);
     g_orig[kKitPreDrawGraphics](c);
 }
 
