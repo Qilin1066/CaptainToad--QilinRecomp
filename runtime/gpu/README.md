@@ -138,7 +138,8 @@ What the NVN layer binds:
   first binding of every other stage range (18, 36, ...) is never used. Each `UniformBuffer` gives its exact
   binding.
   - Start from `support_buffer_defaults()`: render scale 1, alpha test off.
-  - Write `viewport_inverse` (0x90) and `viewport_size` (0xa0) per draw.
+  - Write `viewport_inverse` (0x90) and `viewport_size` (0xa0) per draw, and the alpha test word (0x00,
+    `kSupportAlphaTest`; see alpha test below).
 - **`c[1]`** is `constant_size` bytes at `constant_offset` in the code block.
 - **`c[3 + n]`** is the game's uniform buffer binding n.
 - **`c[0]`** is the driver constant bank. The layer fills it with the storage buffer addresses at the offsets in
@@ -153,7 +154,7 @@ variant: a second record under a derived key. No program has needed one yet.
 | Question | Answer |
 |---|---|
 | Topology | triangles |
-| Alpha test | off |
+| Alpha test | off (the pass below adds it, driven by the support buffer) |
 | Vertex attribute and render target types | float |
 | Viewport | origin upper left, depth 0..1 (see depth mode below), no y negate |
 | Point size | 1 |
@@ -172,6 +173,19 @@ Otherwise, use the specialization constant `kDepthRemapSpecId`:
   each return and before each `EmitVertex`, where the translator itself would put it.
 - `tools/gpu/shader_xlate/DepthRemap.cs` adds it to the translated module, so the pack keeps one SPIR-V per
   program.
+
+**Alpha test.** NVN's alpha test (the colour state's `NVNalphaFunc` with `nvnCommandBufferSetAlphaRef`) has no
+Vulkan counterpart, so the fragment program discards for it:
+
+- Every fragment program with a float vec4 colour target 0 has it (`kHasAlphaTest` in its flags). Before each
+  return, after its outputs, it discards the fragment unless `out0.a <func> reference` passes.
+- The function and reference are dynamic: the u32 at `kSupportAlphaTest` (0x00) of the support buffer, from
+  `alpha_test_word(func, reference)`. Zero, the default, is no test. Write it per draw from the bound colour state
+  and the command buffer's alpha reference; the pipeline does not depend on it. The reference loses its low 3
+  mantissa bits to the function's.
+- A NaN alpha or reference passes only `ALWAYS` and `NOTEQUAL`.
+- `tools/gpu/shader_xlate/AlphaTest.cs` adds it to the translated module. `tests/alpha_test.cpp` draws with it on a
+  Vulkan device, one alpha test word per row (its shaders come from `tools/gpu/gen_alpha_test_spv.py`).
 
 The host is answered as a Vulkan 1.2 desktop GPU: geometry shaders, non-uniform indexing, subgroups of 32, no
 float64 and no transform feedback. The one geometry program (`RenderFinFur`, fin fur) needs geometry shaders, which

@@ -5,6 +5,7 @@
 //
 //   shader_xlate --jobs <dir> --out <pack> [--threads 2] [--spirv-val <exe>] [--no-retry] [--report <dir>]
 //   shader_xlate --one <code.bin> <ctrl.bin> <stage> [-o out.spv] [--glsl]
+//   shader_xlate --alpha-test <in.spv> <out.spv>     (the alpha test pass alone, for runtime/gpu's test shaders)
 //
 // The control section gives the program start (+0x708), the constant data (+0x6fc size, +0x700 offset) that NVN
 // binds as c[1], and the compute work group (+0x748..+0x750) and shared memory size (+0x754).
@@ -47,6 +48,13 @@ namespace ShaderXlate
             try
             {
                 if (args.Length >= 4 && args[0] == "--one") return One(args);
+                if (args.Length == 3 && args[0] == "--alpha-test")
+                {
+                    byte[] tested = AlphaTest.Add(File.ReadAllBytes(args[1]));
+                    if (tested == null) { Console.Error.WriteLine("shader_xlate: no float colour target 0 or support buffer"); return 1; }
+                    File.WriteAllBytes(args[2], tested);
+                    return 0;
+                }
                 if (args.Contains("--jobs")) return Batch(args);
             }
             catch (ArgumentException e)
@@ -54,7 +62,8 @@ namespace ShaderXlate
                 Console.Error.WriteLine(e.Message);
             }
             Console.Error.WriteLine("usage: shader_xlate --jobs <dir> --out <pack> [--threads N] [--spirv-val <exe>] [--no-retry] [--report <dir>]\n" +
-                                    "       shader_xlate --one <code.bin> <ctrl.bin> <vertex|pixel|geometry|compute> [-o out.spv] [--glsl]");
+                                    "       shader_xlate --one <code.bin> <ctrl.bin> <vertex|pixel|geometry|compute> [-o out.spv] [--glsl]\n" +
+                                    "       shader_xlate --alpha-test <in.spv> <out.spv>");
             return 2;
         }
 
@@ -118,9 +127,16 @@ namespace ShaderXlate
                         byte[] remapped = DepthRemap.Add(spv);
                         if (remapped != null) (spv, depthRemap) = (remapped, true);
                     }
+                    // Fragment programs: NVN's alpha test, driven by the support buffer (AlphaTest.cs).
+                    bool alphaTest = false;
+                    if (!glsl && spv != null && stage == ShaderStage.Fragment)
+                    {
+                        byte[] tested = AlphaTest.Add(spv);
+                        if (tested != null) (spv, alphaTest) = (tested, true);
+                    }
                     r.SpvBytes = spv?.Length ?? 0;
                     r.Status = spv == null ? "no-output" : attempt == 1 ? "ok" : "ok-retry";
-                    if (!glsl && spv != null) r.Record = Pack.Record(program.Info, spv, ctrl, attempt == 2, depthRemap);
+                    if (!glsl && spv != null) r.Record = Pack.Record(program.Info, spv, ctrl, attempt == 2, depthRemap, alphaTest);
                 }
                 catch (Exception e)
                 {
