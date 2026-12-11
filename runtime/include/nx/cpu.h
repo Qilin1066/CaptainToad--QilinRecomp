@@ -4,6 +4,7 @@
 // Both sides are little endian, so loads and stores are plain (unaligned-safe) memory accesses.
 #pragma once
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -441,15 +442,24 @@ NX_INLINE F fminnm(F a, F b) {
     if (a == 0 && b == 0) return std::signbit(a) ? a : b;
     return a < b ? a : b;
 }
+// The NaN an operation on two operands returns (FPProcessNaNs, FPCR.DN = 0): the first signalling NaN quieted, else
+// the first quiet NaN. Only called when one of them is a NaN.
+template <typename F>
+NX_INLINE F nan2(F a, F b) {
+    if (is_snan(a)) return quiet(a);
+    if (is_snan(b)) return quiet(b);
+    return std::isnan(a) ? a : b;
+}
+
 template <typename F>
 NX_INLINE F fmax_(F a, F b) {
-    if (std::isnan(a) || std::isnan(b)) return a + b;
+    if (std::isnan(a) || std::isnan(b)) return nan2(a, b);
     if (a == 0 && b == 0) return std::signbit(a) ? b : a;
     return a > b ? a : b;
 }
 template <typename F>
 NX_INLINE F fmin_(F a, F b) {
-    if (std::isnan(a) || std::isnan(b)) return a + b;
+    if (std::isnan(a) || std::isnan(b)) return nan2(a, b);
     if (a == 0 && b == 0) return std::signbit(a) ? a : b;
     return a < b ? a : b;
 }
@@ -503,6 +513,85 @@ template <typename F>
 inline F frecps(F a, F b) {
     if ((std::isinf(a) && b == 0) || (a == 0 && std::isinf(b))) return F(2);
     return std::fma(-a, b, F(2));  // fused on hardware
+}
+
+// FRECPE / FRSQRTE: the architecture's 8-bit estimates (RecipEstimate, RecipSqrtEstimate; FPCR = 0), not 1 / x. The
+// game refines them with FRECPS / FRSQRTS steps, whose result depends on where they start.
+namespace estimate_detail {
+// 1 / x for x = 0.5 + i / 512 (i < 256), as the 8 fraction bits of a result in [1, 2).
+inline constexpr std::array<uint8_t, 256> recip = [] {
+    std::array<uint8_t, 256> t{};
+    for (int i = 0; i < 256; i++) {
+        const int a = (256 + i) * 2 + 1, b = (1 << 19) / a;
+        t[size_t(i)] = uint8_t((b + 1) / 2);
+    }
+    return t;
+}();
+// 1 / sqrt(x) for x = (128 + i) / 512 (i < 384: 0.25 <= x < 1), the same way.
+inline constexpr std::array<uint8_t, 384> rsqrt = [] {
+    std::array<uint8_t, 384> t{};
+    for (int i = 0; i < 384; i++) {
+        int a = 128 + i;
+        a = a < 256 ? a * 2 + 1 : ((a >> 1) << 1) * 2 + 2;
+        int lo = 512, hi = 1024;  // the smallest b >= 512 with a * (b + 1)^2 >= 2^28
+        while (lo < hi) {
+            const int mid = (lo + hi) / 2;
+            if (int64_t(a) * (mid + 1) * (mid + 1) >= (int64_t(1) << 28)) hi = mid;
+            else lo = mid + 1;
+        }
+        t[size_t(i)] = uint8_t((lo + 1) / 2);
+    }
+    return t;
+}();
+template <typename F>
+struct Bits {
+    using U = std::conditional_t<sizeof(F) == 4, uint32_t, uint64_t>;
+    static constexpr int M = sizeof(F) == 4 ? 23 : 52, BIAS = sizeof(F) == 4 ? 127 : 1023;
+    static constexpr U SIGN = U(1) << (sizeof(F) * 8 - 1), FRAC = (U(1) << M) - 1, INF = ~SIGN & ~FRAC;
+};
+}  // namespace estimate_detail
+
+template <typename F>
+inline F frecpe(F x) {
+    using B = estimate_detail::Bits<F>;
+    using U = typename B::U;
+    const U b = std::bit_cast<U>(x), sign = b & B::SIGN, ax = b & ~B::SIGN;
+    if (std::isnan(x)) return quiet(x);
+    if (ax == B::INF) return std::bit_cast<F>(sign);
+    // Below 2^-(bias + 1) (zero included) the estimate overflows: infinity when rounding to nearest.
+    if (ax < (U(1) << (B::M - 2))) return std::bit_cast<F>(sign | B::INF);
+    int exp = int(ax >> B::M);
+    U frac = ax & B::FRAC;
+    if (exp == 0) {  // a denormal, scaled up to 0.5 <= x < 1
+        if (!(frac >> (B::M - 1))) exp = -1, frac = (frac << 2) & B::FRAC;
+        else frac = (frac << 1) & B::FRAC;
+    }
+    int rexp = 2 * B::BIAS - 1 - exp;
+    U rfrac = U(estimate_detail::recip[size_t(frac >> (B::M - 8))]) << (B::M - 8);
+    if (rexp == 0) rfrac = (U(1) << (B::M - 1)) | (rfrac >> 1);
+    else if (rexp == -1) rfrac = (U(1) << (B::M - 2)) | (rfrac >> 2), rexp = 0;
+    return std::bit_cast<F>(sign | (U(rexp) << B::M) | rfrac);
+}
+
+template <typename F>
+inline F frsqrte(F x) {
+    using B = estimate_detail::Bits<F>;
+    using U = typename B::U;
+    const U b = std::bit_cast<U>(x), ax = b & ~B::SIGN;
+    if (std::isnan(x)) return quiet(x);
+    if (ax == 0) return std::bit_cast<F>(b | B::INF);
+    if (b & B::SIGN) return std::bit_cast<F>(B::INF | (U(1) << (B::M - 1)));  // the default NaN
+    if (ax == B::INF) return F(0);
+    int exp = int(ax >> B::M);
+    U frac = ax & B::FRAC;
+    if (exp == 0) {  // a denormal, normalised
+        while (!(frac >> (B::M - 1))) frac <<= 1, exp--;
+        frac = (frac << 1) & B::FRAC;
+    }
+    // Scaled to 0.25 <= x < 1 keeping the exponent's parity: an even exponent gives 0.5 <= x < 1.
+    const size_t idx = (exp & 1) ? size_t(frac >> (B::M - 7)) : size_t(128 + (frac >> (B::M - 8)));
+    const int rexp = (3 * B::BIAS - 1 - exp) / 2;
+    return std::bit_cast<F>((U(rexp) << B::M) | (U(estimate_detail::rsqrt[idx]) << (B::M - 8)));
 }
 
 // ---- vector helpers -----------------------------------------------------------------------------------------
