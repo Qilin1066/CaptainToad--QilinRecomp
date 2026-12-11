@@ -207,6 +207,7 @@ void host_loop(const HostOptions& options) {
 #if TOAD_SETTINGS_APPLY
     settings::Hooks hooks;
     hooks.operation_mode = [](bool on) { set_handheld(on); };
+    hooks.language = [](const std::string& code) { set_language(code); };
 #if TOAD_AUDIO
     hooks.volume = [](unsigned percent, bool muted) { audio_out->set_volume(percent, muted); };
 #endif
