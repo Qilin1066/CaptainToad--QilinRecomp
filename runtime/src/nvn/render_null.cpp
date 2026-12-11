@@ -26,5 +26,7 @@ void finish() {}
 uint64_t presented() { return g_presented.load(); }
 void attach(qilin::host::Display&) {}
 void pump() {}
+void set_frames_ahead(uint32_t) {}
+void pump_wait(uint32_t) {}
 
 }  // namespace nx::render

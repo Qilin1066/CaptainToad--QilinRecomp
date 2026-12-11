@@ -138,7 +138,7 @@ void host_loop(const HostOptions& options) {
 #if TOAD_HID
         if (!replaying) pads.sample(display);
 #endif
-        render::pump();
+        render::pump_wait(1000);  // up to 1 ms for the game's next work, then poll the window again
 #if TOAD_REPLAY
         replay::shown(render::presented(), [&] { return display.read_back(); }, o.width, o.height);
         if (replay::finished()) std::_Exit(0);
