@@ -1,0 +1,343 @@
+// The game's nn::audio imports, bound by symbol (docs/runtime-interfaces.md section 3). Each thunk moves the
+// registers into the host-pointer API of nx::audio::api (client.h). The renderers' frames come from a FramePump run
+// on a guest thread of ours, so each renderer's SystemEvent is signalled through the guest's own nn::os.
+//
+// The core links this as an object library (toad_audio_hle) and connects the output once:
+//   nx::audio::hle::set_output([&](const int16_t* pcm, size_t frames, int channels, unsigned rate) {...});
+#include "nx/audio/hle.h"
+
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+
+#include <nx/runtime.h>
+
+#include "nx/audio/client.h"
+#include "nx/audio/pump.h"
+#include "nx/audio/renderer.h"
+
+namespace nx::audio::hle {
+
+namespace {
+
+using namespace nx::audio::api;
+
+template <class T>
+T* p(uint64_t a) {
+    return reinterpret_cast<T*>(static_cast<uintptr_t>(a));
+}
+float f(const CPU& c, int n) { return c.v[n].f32[0]; }
+void ret(CPU& c, uint64_t v) { c.x[0] = v; }
+void ret_bool(CPU& c, bool v) { c.x[0] = v ? 1 : 0; }
+AudioRendererHandle handle(uint64_t v) { return AudioRendererHandle{{p<void>(v)}}; }
+
+// A guest function on this thread, the caller's registers kept.
+uint64_t guest(CPU& c, const char* symbol, std::initializer_list<uint64_t> args) {
+    const uint64_t target = nx::find_symbol(symbol);
+    if (!target) nx::fatal("audio: %s not found", symbol);
+    uint64_t saved[31];
+    std::memcpy(saved, c.x, sizeof saved);
+    int k = 0;
+    for (uint64_t a : args) c.x[k++] = a;
+    nx::call(c, target);
+    const uint64_t result = c.x[0];
+    std::memcpy(c.x, saved, sizeof saved);
+    return result;
+}
+
+constexpr const char* kCreateSystemEvent = "_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb";
+constexpr const char* kSignalSystemEvent = "_ZN2nn2os17SignalSystemEventEPNS0_15SystemEventTypeE";
+constexpr const char* kCreateThread = "_ZN2nn2os12CreateThreadEPNS0_10ThreadTypeEPFvPvES3_S3_mi";
+constexpr const char* kStartThread = "_ZN2nn2os11StartThreadEPNS0_10ThreadTypeE";
+constexpr const char* kPumpEntry = "__toad_audio_pump";
+constexpr uint64_t kEventClearAuto = 1;
+constexpr uint64_t kPumpStack = 0x10000, kPumpThreadObject = 0x1000;
+constexpr uint64_t kPumpPriority = 16;  // high, as the console's audio threads
+
+std::mutex g_lock;
+std::map<Renderer*, uint64_t> g_events;  // renderer -> the game's SystemEventType
+FramePump::Output g_output;
+thread_local CPU* t_cpu = nullptr;  // the pump thread's context, for the event signals
+
+FramePump& pump() {
+    static FramePump instance(
+        [](const int16_t* pcm, size_t frames, int channels, unsigned rate) {
+            FramePump::Output out;
+            {
+                std::lock_guard lk(g_lock);
+                out = g_output;
+            }
+            if (out) out(pcm, frames, channels, rate);
+        },
+        [](Renderer& r) {
+            uint64_t event = 0;
+            {
+                std::lock_guard lk(g_lock);
+                if (auto it = g_events.find(&r); it != g_events.end()) event = it->second;
+            }
+            if (event && t_cpu) guest(*t_cpu, kSignalSystemEvent, {event});
+        });
+    static const bool attached = (instance.attach(), true);
+    (void)attached;
+    return instance;
+}
+
+void pump_thread(CPU& c) {
+    t_cpu = &c;
+    nx::log("audio: frame pump running");
+    for (;;) pump().tick(true);
+}
+
+void start_pump(CPU& c) {
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        const uint64_t thread = nx::kernel_alloc(kPumpThreadObject), stack = nx::kernel_alloc(kPumpStack);
+        const uint64_t rc =
+            guest(c, kCreateThread, {thread, nx::hle_address(kPumpEntry), 0, stack, kPumpStack, kPumpPriority});
+        if (rc) {
+            nx::log("audio: CreateThread failed (%llx): no audio frames", static_cast<unsigned long long>(rc));
+            return;
+        }
+        guest(c, kStartThread, {thread});
+    });
+}
+
+// ---- renderer ----
+void hInitializeAudioRendererParameter(CPU& c) { InitializeAudioRendererParameter(p<AudioRendererParameter>(c.x[0])); }
+void hIsValidAudioRendererParameter(CPU& c) { ret_bool(c, IsValidAudioRendererParameter(*p<AudioRendererParameter>(c.x[0]))); }
+void hGetAudioRendererWorkBufferSize(CPU& c) { ret(c, GetAudioRendererWorkBufferSize(*p<AudioRendererParameter>(c.x[0]))); }
+void hGetAudioRendererConfigWorkBufferSize(CPU& c) { ret(c, GetAudioRendererConfigWorkBufferSize(*p<AudioRendererParameter>(c.x[0]))); }
+void hGetRequiredBufferSizeForPerformanceFrames(CPU& c) { ret(c, GetRequiredBufferSizeForPerformanceFrames(*p<AudioRendererParameter>(c.x[0]))); }
+void hOpenAudioRenderer(CPU& c) {  // (AudioRendererHandle*, os::SystemEvent*, const AudioRendererParameter&, void*, size_t)
+    pump();
+    auto* h = p<AudioRendererHandle>(c.x[0]);
+    const uint64_t event = c.x[1];
+    const Result rc = OpenAudioRenderer(h, *p<AudioRendererParameter>(c.x[2]), p<void>(c.x[3]), c.x[4]);
+    if (rc == 0) {
+        guest(c, kCreateSystemEvent, {event, kEventClearAuto, 0});
+        {
+            std::lock_guard lk(g_lock);
+            g_events[renderer_of(*h)] = event;
+        }
+        start_pump(c);
+    }
+    ret(c, rc);
+}
+void hCloseAudioRenderer(CPU& c) {
+    {
+        std::lock_guard lk(g_lock);
+        g_events.erase(renderer_of(handle(c.x[0])));
+    }
+    CloseAudioRenderer(handle(c.x[0]));
+}
+void hStartAudioRenderer(CPU& c) { ret(c, StartAudioRenderer(handle(c.x[0]))); }
+void hStopAudioRenderer(CPU& c) { StopAudioRenderer(handle(c.x[0])); }
+void hExecuteAudioRendererRendering(CPU& c) { ret(c, ExecuteAudioRendererRendering(handle(c.x[0]))); }
+void hSetAudioRendererRenderingTimeLimit(CPU& c) { ret(c, SetAudioRendererRenderingTimeLimit(handle(c.x[0]), int(c.x[1]))); }
+void hGetAudioRendererRenderingTimeLimit(CPU& c) { ret(c, uint64_t(uint32_t(GetAudioRendererRenderingTimeLimit(handle(c.x[0]))))); }
+void hInitializeAudioRendererConfig(CPU& c) {
+    ret(c, InitializeAudioRendererConfig(p<AudioRendererConfig>(c.x[0]), *p<AudioRendererParameter>(c.x[1]), p<void>(c.x[2]), c.x[3]));
+}
+void hRequestUpdateAudioRenderer(CPU& c) { ret(c, RequestUpdateAudioRenderer(handle(c.x[0]), p<AudioRendererConfig>(c.x[1]))); }
+void hSetPerformanceFrameBuffer(CPU& c) { ret(c, SetPerformanceFrameBuffer(p<AudioRendererConfig>(c.x[0]), p<void>(c.x[1]), c.x[2])); }
+
+// ---- memory pools ----
+void hAcquireMemoryPool(CPU& c) { ret_bool(c, AcquireMemoryPool(p<AudioRendererConfig>(c.x[0]), p<MemoryPoolType>(c.x[1]), p<void>(c.x[2]), c.x[3])); }
+void hReleaseMemoryPool(CPU& c) { ReleaseMemoryPool(p<AudioRendererConfig>(c.x[0]), p<MemoryPoolType>(c.x[1])); }
+void hRequestAttachMemoryPool(CPU& c) { ret_bool(c, RequestAttachMemoryPool(p<MemoryPoolType>(c.x[0]))); }
+void hRequestDetachMemoryPool(CPU& c) { ret_bool(c, RequestDetachMemoryPool(p<MemoryPoolType>(c.x[0]))); }
+void hIsMemoryPoolAttached(CPU& c) { ret_bool(c, IsMemoryPoolAttached(p<MemoryPoolType>(c.x[0]))); }
+void hGetMemoryPoolState(CPU& c) { ret(c, uint64_t(uint32_t(GetMemoryPoolState(p<MemoryPoolType>(c.x[0]))))); }
+
+// ---- mixes ----
+void hAcquireFinalMix(CPU& c) { ret_bool(c, AcquireFinalMix(p<AudioRendererConfig>(c.x[0]), p<FinalMixType>(c.x[1]), int(c.x[2]))); }
+void hReleaseFinalMix(CPU& c) { ReleaseFinalMix(p<AudioRendererConfig>(c.x[0]), p<FinalMixType>(c.x[1])); }
+void hAcquireSubMix(CPU& c) { ret_bool(c, AcquireSubMix(p<AudioRendererConfig>(c.x[0]), p<SubMixType>(c.x[1]), int(c.x[2]), int(c.x[3]))); }
+void hReleaseSubMix(CPU& c) { ReleaseSubMix(p<AudioRendererConfig>(c.x[0]), p<SubMixType>(c.x[1])); }
+void hSetSubMixDestinationFinal(CPU& c) { SetSubMixDestination(p<AudioRendererConfig>(c.x[0]), p<SubMixType>(c.x[1]), p<FinalMixType>(c.x[2])); }
+void hSetSubMixDestinationSub(CPU& c) { SetSubMixDestination(p<AudioRendererConfig>(c.x[0]), p<SubMixType>(c.x[1]), p<SubMixType>(c.x[2])); }
+void hSetSubMixMixVolumeFinal(CPU& c) { SetSubMixMixVolume(p<SubMixType>(c.x[0]), p<FinalMixType>(c.x[1]), f(c, 0), int(c.x[2]), int(c.x[3])); }
+void hSetSubMixMixVolumeSub(CPU& c) { SetSubMixMixVolume(p<SubMixType>(c.x[0]), p<SubMixType>(c.x[1]), f(c, 0), int(c.x[2]), int(c.x[3])); }
+void hSetSubMixVolume(CPU& c) { SetSubMixVolume(p<SubMixType>(c.x[0]), f(c, 0)); }
+void hGetSubMixNodeId(CPU& c) { ret(c, GetSubMixNodeId(p<SubMixType>(c.x[0]))); }
+
+// ---- voices ----
+void hAcquireVoiceSlot(CPU& c) {  // (config, voice, int rate, int channels, SampleFormat, int priority, const void*, size_t)
+    ret_bool(c, AcquireVoiceSlot(p<AudioRendererConfig>(c.x[0]), p<VoiceType>(c.x[1]), int(c.x[2]), int(c.x[3]), int(c.x[4]),
+                                 int(c.x[5]), p<const void>(c.x[6]), c.x[7]));
+}
+void hReleaseVoiceSlot(CPU& c) { ReleaseVoiceSlot(p<AudioRendererConfig>(c.x[0]), p<VoiceType>(c.x[1])); }
+void hIsVoiceValid(CPU& c) { ret_bool(c, IsVoiceValid(p<VoiceType>(c.x[0]))); }
+void hAppendWaveBuffer(CPU& c) { ret_bool(c, AppendWaveBuffer(p<VoiceType>(c.x[0]), p<const WaveBuffer>(c.x[1]))); }
+void hGetReleasedWaveBuffer(CPU& c) { ret(c, reinterpret_cast<uintptr_t>(GetReleasedWaveBuffer(p<VoiceType>(c.x[0])))); }
+void hSetVoiceDestinationFinal(CPU& c) { SetVoiceDestination(p<AudioRendererConfig>(c.x[0]), p<VoiceType>(c.x[1]), p<FinalMixType>(c.x[2])); }
+void hSetVoiceDestinationSub(CPU& c) { SetVoiceDestination(p<AudioRendererConfig>(c.x[0]), p<VoiceType>(c.x[1]), p<SubMixType>(c.x[2])); }
+void hSetVoiceMixVolumeFinal(CPU& c) { SetVoiceMixVolume(p<VoiceType>(c.x[0]), p<FinalMixType>(c.x[1]), f(c, 0), int(c.x[2]), int(c.x[3])); }
+void hSetVoiceMixVolumeSub(CPU& c) { SetVoiceMixVolume(p<VoiceType>(c.x[0]), p<SubMixType>(c.x[1]), f(c, 0), int(c.x[2]), int(c.x[3])); }
+void hSetVoiceVolume(CPU& c) { SetVoiceVolume(p<VoiceType>(c.x[0]), f(c, 0)); }
+void hSetVoicePitch(CPU& c) { SetVoicePitch(p<VoiceType>(c.x[0]), f(c, 0)); }
+void hSetVoicePriority(CPU& c) { SetVoicePriority(p<VoiceType>(c.x[0]), int(c.x[1])); }
+void hSetVoicePlayState(CPU& c) { SetVoicePlayState(p<VoiceType>(c.x[0]), PlayState(int32_t(c.x[1]))); }
+void hGetVoicePlayState(CPU& c) { ret(c, uint64_t(uint32_t(GetVoicePlayState(p<VoiceType>(c.x[0]))))); }
+void hSetVoiceBiquadFilterParameter(CPU& c) {
+    SetVoiceBiquadFilterParameter(p<VoiceType>(c.x[0]), int(c.x[1]), *p<BiquadFilterParameter>(c.x[2]));
+}
+void hGetVoicePlayedSampleCount(CPU& c) { ret(c, uint64_t(GetVoicePlayedSampleCount(p<VoiceType>(c.x[0])))); }
+void hIsVoiceDroppedFlagOn(CPU& c) { ret_bool(c, IsVoiceDroppedFlagOn(p<VoiceType>(c.x[0]))); }
+void hGetVoiceNodeId(CPU& c) { ret(c, GetVoiceNodeId(p<VoiceType>(c.x[0]))); }
+
+// ---- aux ----
+void hGetRequiredBufferSizeForAuxSendReturnBuffer(CPU& c) {
+    ret(c, GetRequiredBufferSizeForAuxSendReturnBuffer(p<AudioRendererParameter>(c.x[0]), int(c.x[1]), int(c.x[2])));
+}
+void hAddAuxFinal(CPU& c) {
+    ret(c, AddAux(p<AudioRendererConfig>(c.x[0]), p<AuxType>(c.x[1]), p<FinalMixType>(c.x[2]), p<void>(c.x[3]), p<void>(c.x[4]), c.x[5]));
+}
+void hAddAuxSub(CPU& c) {
+    ret(c, AddAux(p<AudioRendererConfig>(c.x[0]), p<AuxType>(c.x[1]), p<SubMixType>(c.x[2]), p<void>(c.x[3]), p<void>(c.x[4]), c.x[5]));
+}
+void hRemoveAuxFinal(CPU& c) { RemoveAux(p<AudioRendererConfig>(c.x[0]), p<AuxType>(c.x[1]), p<FinalMixType>(c.x[2])); }
+void hRemoveAuxSub(CPU& c) { RemoveAux(p<AudioRendererConfig>(c.x[0]), p<AuxType>(c.x[1]), p<SubMixType>(c.x[2])); }
+void hIsAuxRemovable(CPU& c) { ret_bool(c, IsAuxRemovable(p<AuxType>(c.x[0]))); }
+void hSetAuxEnabled(CPU& c) { SetAuxEnabled(p<AuxType>(c.x[0]), (c.x[1] & 0xFF) != 0); }
+void hSetAuxInputOutput(CPU& c) { SetAuxInputOutput(p<AuxType>(c.x[0]), p<const int8_t>(c.x[1]), p<const int8_t>(c.x[2]), int(c.x[3])); }
+void hGetAuxSampleCount(CPU& c) { ret(c, uint64_t(uint32_t(GetAuxSampleCount(p<AuxType>(c.x[0]))))); }
+void hGetAuxSampleRate(CPU& c) { ret(c, uint64_t(uint32_t(GetAuxSampleRate(p<AuxType>(c.x[0]))))); }
+void hReadAuxSendBuffer(CPU& c) { ret(c, uint64_t(uint32_t(ReadAuxSendBuffer(p<AuxType>(c.x[0]), p<int32_t>(c.x[1]), int(c.x[2]))))); }
+void hWriteAuxReturnBuffer(CPU& c) {
+    ret(c, uint64_t(uint32_t(WriteAuxReturnBuffer(p<AuxType>(c.x[0]), p<const int32_t>(c.x[1]), int(c.x[2])))));
+}
+
+// ---- sinks ----
+void hAddDeviceSink(CPU& c) {
+    ret(c, AddDeviceSink(p<AudioRendererConfig>(c.x[0]), p<DeviceSinkType>(c.x[1]), p<FinalMixType>(c.x[2]), p<const int8_t>(c.x[3]),
+                         int(c.x[4]), p<const char>(c.x[5])));
+}
+void hSetDownMixParameter(CPU& c) { SetDownMixParameter(p<DeviceSinkType>(c.x[0]), p<const DownMixParameter>(c.x[1])); }
+void hSetDownMixParameterEnabled(CPU& c) { SetDownMixParameterEnabled(p<DeviceSinkType>(c.x[0]), (c.x[1] & 0xFF) != 0); }
+void hGetSinkNodeIdDevice(CPU& c) { ret(c, GetSinkNodeId(p<DeviceSinkType>(c.x[0]))); }
+void hGetSinkNodeIdCircular(CPU& c) { ret(c, GetSinkNodeId(p<CircularBufferSinkType>(c.x[0]))); }
+void hGetRequiredBufferSizeForCircularBufferSink(CPU& c) {
+    ret(c, GetRequiredBufferSizeForCircularBufferSink(p<AudioRendererParameter>(c.x[0]), int(c.x[1]), int(c.x[2]), int(c.x[3])));
+}
+void hAddCircularBufferSink(CPU& c) {
+    ret(c, AddCircularBufferSink(p<AudioRendererConfig>(c.x[0]), p<CircularBufferSinkType>(c.x[1]), p<FinalMixType>(c.x[2]),
+                                 p<const int8_t>(c.x[3]), int(c.x[4]), p<void>(c.x[5]), c.x[6], int(c.x[7])));
+}
+void hRemoveCircularBufferSink(CPU& c) {
+    RemoveCircularBufferSink(p<AudioRendererConfig>(c.x[0]), p<CircularBufferSinkType>(c.x[1]), p<FinalMixType>(c.x[2]));
+}
+void hReadCircularBufferSink(CPU& c) { ret(c, ReadCircularBufferSink(p<CircularBufferSinkType>(c.x[0]), p<void>(c.x[1]), c.x[2])); }
+
+// ---- device ----
+void hAcquireAudioDeviceNotificationForOutput(CPU& c) {  // an event that is never signalled: the output never changes
+    guest(c, kCreateSystemEvent, {c.x[0], kEventClearAuto, 0});
+}
+void hListAudioDeviceName(CPU& c) { ret(c, uint64_t(uint32_t(ListAudioDeviceName(p<AudioDeviceName>(c.x[0]), int(c.x[1]))))); }
+void hSetAudioDeviceOutputVolume(CPU& c) { SetAudioDeviceOutputVolume(p<const AudioDeviceName>(c.x[0]), f(c, 0)); }
+void hGetActiveAudioDeviceChannelCountForOutput(CPU& c) { ret(c, uint64_t(uint32_t(GetActiveAudioDeviceChannelCountForOutput()))); }
+
+// ---- PerformanceInfo ----
+void hPerformanceInfoCtor(CPU& c) { PerformanceInfo_Construct(p<PerformanceInfo>(c.x[0])); }
+void hPerformanceInfoDtor(CPU& c) { PerformanceInfo_Destruct(p<PerformanceInfo>(c.x[0])); }
+void hPerformanceInfoSetBuffer(CPU& c) { ret_bool(c, PerformanceInfo_SetBuffer(p<PerformanceInfo>(c.x[0]), p<const void>(c.x[1]), c.x[2])); }
+void hPerformanceInfoMoveToNextFrame(CPU& c) { ret_bool(c, PerformanceInfo_MoveToNextFrame(p<PerformanceInfo>(c.x[0]))); }
+void hPerformanceInfoGetEntries(CPU& c) {
+    ret(c, reinterpret_cast<uintptr_t>(PerformanceInfo_GetEntries(p<const PerformanceInfo>(c.x[0]), p<int>(c.x[1]))));
+}
+void hPerformanceInfoGetTotalProcessingTime(CPU& c) {
+    ret(c, uint64_t(uint32_t(PerformanceInfo_GetTotalProcessingTime(p<const PerformanceInfo>(c.x[0])))));
+}
+
+}  // namespace
+
+void set_output(FramePump::Output output) {
+    std::lock_guard lk(g_lock);
+    g_output = std::move(output);
+}
+
+// The 80 imports, by their mangled names in main's import table.
+NX_HLE("__toad_audio_pump", pump_thread);
+NX_HLE("_ZN2nn5audio32InitializeAudioRendererParameterEPNS0_22AudioRendererParameterE", hInitializeAudioRendererParameter);
+NX_HLE("_ZN2nn5audio29IsValidAudioRendererParameterERKNS0_22AudioRendererParameterE", hIsValidAudioRendererParameter);
+NX_HLE("_ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE", hGetAudioRendererWorkBufferSize);
+NX_HLE("_ZN2nn5audio36GetAudioRendererConfigWorkBufferSizeERKNS0_22AudioRendererParameterE", hGetAudioRendererConfigWorkBufferSize);
+NX_HLE("_ZN2nn5audio41GetRequiredBufferSizeForPerformanceFramesERKNS0_22AudioRendererParameterE", hGetRequiredBufferSizeForPerformanceFrames);
+NX_HLE("_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm", hOpenAudioRenderer);
+NX_HLE("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", hCloseAudioRenderer);
+NX_HLE("_ZN2nn5audio18StartAudioRendererENS0_19AudioRendererHandleE", hStartAudioRenderer);
+NX_HLE("_ZN2nn5audio17StopAudioRendererENS0_19AudioRendererHandleE", hStopAudioRenderer);
+NX_HLE("_ZN2nn5audio29ExecuteAudioRendererRenderingENS0_19AudioRendererHandleE", hExecuteAudioRendererRendering);
+NX_HLE("_ZN2nn5audio34SetAudioRendererRenderingTimeLimitENS0_19AudioRendererHandleEi", hSetAudioRendererRenderingTimeLimit);
+NX_HLE("_ZN2nn5audio34GetAudioRendererRenderingTimeLimitENS0_19AudioRendererHandleE", hGetAudioRendererRenderingTimeLimit);
+NX_HLE("_ZN2nn5audio29InitializeAudioRendererConfigEPNS0_19AudioRendererConfigERKNS0_22AudioRendererParameterEPvm", hInitializeAudioRendererConfig);
+NX_HLE("_ZN2nn5audio26RequestUpdateAudioRendererENS0_19AudioRendererHandleEPKNS0_19AudioRendererConfigE", hRequestUpdateAudioRenderer);
+NX_HLE("_ZN2nn5audio25SetPerformanceFrameBufferEPNS0_19AudioRendererConfigEPvm", hSetPerformanceFrameBuffer);
+NX_HLE("_ZN2nn5audio17AcquireMemoryPoolEPNS0_19AudioRendererConfigEPNS0_14MemoryPoolTypeEPvm", hAcquireMemoryPool);
+NX_HLE("_ZN2nn5audio17ReleaseMemoryPoolEPNS0_19AudioRendererConfigEPNS0_14MemoryPoolTypeE", hReleaseMemoryPool);
+NX_HLE("_ZN2nn5audio23RequestAttachMemoryPoolEPNS0_14MemoryPoolTypeE", hRequestAttachMemoryPool);
+NX_HLE("_ZN2nn5audio23RequestDetachMemoryPoolEPNS0_14MemoryPoolTypeE", hRequestDetachMemoryPool);
+NX_HLE("_ZN2nn5audio20IsMemoryPoolAttachedEPKNS0_14MemoryPoolTypeE", hIsMemoryPoolAttached);
+NX_HLE("_ZN2nn5audio18GetMemoryPoolStateEPKNS0_14MemoryPoolTypeE", hGetMemoryPoolState);
+NX_HLE("_ZN2nn5audio15AcquireFinalMixEPNS0_19AudioRendererConfigEPNS0_12FinalMixTypeEi", hAcquireFinalMix);
+NX_HLE("_ZN2nn5audio15ReleaseFinalMixEPNS0_19AudioRendererConfigEPNS0_12FinalMixTypeE", hReleaseFinalMix);
+NX_HLE("_ZN2nn5audio13AcquireSubMixEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeEii", hAcquireSubMix);
+NX_HLE("_ZN2nn5audio13ReleaseSubMixEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeE", hReleaseSubMix);
+NX_HLE("_ZN2nn5audio20SetSubMixDestinationEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeEPNS0_12FinalMixTypeE", hSetSubMixDestinationFinal);
+NX_HLE("_ZN2nn5audio20SetSubMixDestinationEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeES4_", hSetSubMixDestinationSub);
+NX_HLE("_ZN2nn5audio18SetSubMixMixVolumeEPNS0_10SubMixTypeEPNS0_12FinalMixTypeEfii", hSetSubMixMixVolumeFinal);
+NX_HLE("_ZN2nn5audio18SetSubMixMixVolumeEPNS0_10SubMixTypeES2_fii", hSetSubMixMixVolumeSub);
+NX_HLE("_ZN2nn5audio15SetSubMixVolumeEPNS0_10SubMixTypeEf", hSetSubMixVolume);
+NX_HLE("_ZN2nn5audio15GetSubMixNodeIdEPKNS0_10SubMixTypeE", hGetSubMixNodeId);
+NX_HLE("_ZN2nn5audio16AcquireVoiceSlotEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEiiNS0_12SampleFormatEiPKvm", hAcquireVoiceSlot);
+NX_HLE("_ZN2nn5audio16ReleaseVoiceSlotEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeE", hReleaseVoiceSlot);
+NX_HLE("_ZN2nn5audio12IsVoiceValidEPKNS0_9VoiceTypeE", hIsVoiceValid);
+NX_HLE("_ZN2nn5audio16AppendWaveBufferEPNS0_9VoiceTypeEPKNS0_10WaveBufferE", hAppendWaveBuffer);
+NX_HLE("_ZN2nn5audio21GetReleasedWaveBufferEPNS0_9VoiceTypeE", hGetReleasedWaveBuffer);
+NX_HLE("_ZN2nn5audio19SetVoiceDestinationEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEPNS0_12FinalMixTypeE", hSetVoiceDestinationFinal);
+NX_HLE("_ZN2nn5audio19SetVoiceDestinationEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEPNS0_10SubMixTypeE", hSetVoiceDestinationSub);
+NX_HLE("_ZN2nn5audio17SetVoiceMixVolumeEPNS0_9VoiceTypeEPNS0_12FinalMixTypeEfii", hSetVoiceMixVolumeFinal);
+NX_HLE("_ZN2nn5audio17SetVoiceMixVolumeEPNS0_9VoiceTypeEPNS0_10SubMixTypeEfii", hSetVoiceMixVolumeSub);
+NX_HLE("_ZN2nn5audio14SetVoiceVolumeEPNS0_9VoiceTypeEf", hSetVoiceVolume);
+NX_HLE("_ZN2nn5audio13SetVoicePitchEPNS0_9VoiceTypeEf", hSetVoicePitch);
+NX_HLE("_ZN2nn5audio16SetVoicePriorityEPNS0_9VoiceTypeEi", hSetVoicePriority);
+NX_HLE("_ZN2nn5audio17SetVoicePlayStateEPNS0_9VoiceTypeENS1_9PlayStateE", hSetVoicePlayState);
+NX_HLE("_ZN2nn5audio17GetVoicePlayStateEPKNS0_9VoiceTypeE", hGetVoicePlayState);
+NX_HLE("_ZN2nn5audio29SetVoiceBiquadFilterParameterEPNS0_9VoiceTypeEiRKNS0_21BiquadFilterParameterE", hSetVoiceBiquadFilterParameter);
+NX_HLE("_ZN2nn5audio25GetVoicePlayedSampleCountEPKNS0_9VoiceTypeE", hGetVoicePlayedSampleCount);
+NX_HLE("_ZN2nn5audio20IsVoiceDroppedFlagOnEPKNS0_9VoiceTypeE", hIsVoiceDroppedFlagOn);
+NX_HLE("_ZN2nn5audio14GetVoiceNodeIdEPKNS0_9VoiceTypeE", hGetVoiceNodeId);
+NX_HLE("_ZN2nn5audio43GetRequiredBufferSizeForAuxSendReturnBufferEPKNS0_22AudioRendererParameterEii", hGetRequiredBufferSizeForAuxSendReturnBuffer);
+NX_HLE("_ZN2nn5audio6AddAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_12FinalMixTypeEPvS7_m", hAddAuxFinal);
+NX_HLE("_ZN2nn5audio6AddAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_10SubMixTypeEPvS7_m", hAddAuxSub);
+NX_HLE("_ZN2nn5audio9RemoveAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_12FinalMixTypeE", hRemoveAuxFinal);
+NX_HLE("_ZN2nn5audio9RemoveAuxEPNS0_19AudioRendererConfigEPNS0_7AuxTypeEPNS0_10SubMixTypeE", hRemoveAuxSub);
+NX_HLE("_ZN2nn5audio14IsAuxRemovableEPKNS0_7AuxTypeE", hIsAuxRemovable);
+NX_HLE("_ZN2nn5audio13SetAuxEnabledEPNS0_7AuxTypeEb", hSetAuxEnabled);
+NX_HLE("_ZN2nn5audio17SetAuxInputOutputEPNS0_7AuxTypeEPKaS4_i", hSetAuxInputOutput);
+NX_HLE("_ZN2nn5audio17GetAuxSampleCountEPKNS0_7AuxTypeE", hGetAuxSampleCount);
+NX_HLE("_ZN2nn5audio16GetAuxSampleRateEPKNS0_7AuxTypeE", hGetAuxSampleRate);
+NX_HLE("_ZN2nn5audio17ReadAuxSendBufferEPNS0_7AuxTypeEPii", hReadAuxSendBuffer);
+NX_HLE("_ZN2nn5audio20WriteAuxReturnBufferEPNS0_7AuxTypeEPKii", hWriteAuxReturnBuffer);
+NX_HLE("_ZN2nn5audio13AddDeviceSinkEPNS0_19AudioRendererConfigEPNS0_14DeviceSinkTypeEPNS0_12FinalMixTypeEPKaiPKc", hAddDeviceSink);
+NX_HLE("_ZN2nn5audio19SetDownMixParameterEPNS0_14DeviceSinkTypeEPKNS1_16DownMixParameterE", hSetDownMixParameter);
+NX_HLE("_ZN2nn5audio26SetDownMixParameterEnabledEPNS0_14DeviceSinkTypeEb", hSetDownMixParameterEnabled);
+NX_HLE("_ZN2nn5audio13GetSinkNodeIdEPKNS0_14DeviceSinkTypeE", hGetSinkNodeIdDevice);
+NX_HLE("_ZN2nn5audio13GetSinkNodeIdEPKNS0_22CircularBufferSinkTypeE", hGetSinkNodeIdCircular);
+NX_HLE("_ZN2nn5audio42GetRequiredBufferSizeForCircularBufferSinkEPKNS0_22AudioRendererParameterEiiNS0_12SampleFormatE", hGetRequiredBufferSizeForCircularBufferSink);
+NX_HLE("_ZN2nn5audio21AddCircularBufferSinkEPNS0_19AudioRendererConfigEPNS0_22CircularBufferSinkTypeEPNS0_12FinalMixTypeEPKaiPvmNS0_12SampleFormatE", hAddCircularBufferSink);
+NX_HLE("_ZN2nn5audio24RemoveCircularBufferSinkEPNS0_19AudioRendererConfigEPNS0_22CircularBufferSinkTypeEPNS0_12FinalMixTypeE", hRemoveCircularBufferSink);
+NX_HLE("_ZN2nn5audio22ReadCircularBufferSinkEPNS0_22CircularBufferSinkTypeEPvm", hReadCircularBufferSink);
+NX_HLE("_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE", hAcquireAudioDeviceNotificationForOutput);
+NX_HLE("_ZN2nn5audio19ListAudioDeviceNameEPNS0_15AudioDeviceNameEi", hListAudioDeviceName);
+NX_HLE("_ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf", hSetAudioDeviceOutputVolume);
+NX_HLE("_ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv", hGetActiveAudioDeviceChannelCountForOutput);
+NX_HLE("_ZN2nn5audio15PerformanceInfoC1Ev", hPerformanceInfoCtor);
+NX_HLE("_ZN2nn5audio15PerformanceInfoD1Ev", hPerformanceInfoDtor);
+NX_HLE("_ZN2nn5audio15PerformanceInfo9SetBufferEPKvm", hPerformanceInfoSetBuffer);
+NX_HLE("_ZN2nn5audio15PerformanceInfo15MoveToNextFrameEv", hPerformanceInfoMoveToNextFrame);
+NX_HLE("_ZNK2nn5audio15PerformanceInfo10GetEntriesEPi", hPerformanceInfoGetEntries);
+NX_HLE("_ZNK2nn5audio15PerformanceInfo22GetTotalProcessingTimeEv", hPerformanceInfoGetTotalProcessingTime);
+
+}  // namespace nx::audio::hle

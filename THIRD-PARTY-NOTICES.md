@@ -10,6 +10,10 @@ Libraries the build fetches (pinned, never committed) carry their own licences i
 | The recompiler and CPU context of the rows above, in their earlier form | https://github.com/vfjoo888/SuperWonders @ `4c30f26817fa4cb175e78297437fe5f01c89995e` | Copyright (c) 2026 BelmanteGu | MIT | the files of the two rows above |
 | Fixed 60 Hz logic step under a faster frame rate (its limits: a 100 ms hitch counted as one step, three steps a frame at most, fast forward four times up to eight), controller sampling only on stepping frames, camera interpolation between steps (capture, restore before the next step, a cut at 1000 units or 30 degrees, the look-at matrix rebuilt), graphics prepared again after the cameras move; the shared-font search order and host font list (adapted, rewritten for this game's engine and objects) | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` | Copyright (c) 2026 vfjoo888 | MIT | `runtime/game/include/nx/game/pacing.h`, `runtime/game/include/nx/game/view.h`, `runtime/game/src/overrides.cpp`, `runtime/font/src/shared_font.cpp`, `runtime/font/src/hle_pl.cpp` |
 | Content check of commits: game files, keys, generated code | https://github.com/captainj-sparrow/astral-chain-pc-recomp @ `3ed463db9feab4695c5b4cd99a5cffced3282d4b` | Copyright (c) 2026 Valiantsin Dzerakh | MIT | `tools/check_content.py` |
+| Audio renderer voice lifetime (play state and Stopping, wave buffers taken only while playing, given back on finish, flush and stop, buffers without samples played on arrival, loops and end of stream), the RequestUpdate section order and sizes, aux rings with a 0x40-byte header per side before the samples, sub-mixes folded deepest first, the device sink's 5.1 fold (adapted and rewritten in C++23) | https://github.com/captainj-sparrow/astral-chain-pc-recomp @ `3ed463db9feab4695c5b4cd99a5cffced3282d4b` (`runtime/audren.c`, `runtime/audren.h`, `runtime/audio_mixer.c`) | Copyright (c) 2026 Valiantsin Dzerakh | MIT | `runtime/audio/src/renderer.cpp`, `runtime/audio/include/nx/audio/wire.h` |
+| The audio renderer of the row above, in its original form | https://github.com/ly05010419/MacNativeGames @ `b75be8cfa704df3701e86130c8ced268e79d6b11` (`games/totk/runtime/audio_renderer.c`, `audio_renderer.h`, `audio_mixer.c`) | Copyright (c) 2026 MacNativeGames contributors | MIT | `runtime/audio/src/renderer.cpp`, `runtime/audio/include/nx/audio/wire.h` |
+| Ryujinx.Audio voice state (VoiceInfo, DataSourceHelper) and biquad filter form, the origin of the voice lifetime in the rows above | https://github.com/Ryujinx/Ryujinx, via MacNativeGames @ `b75be8cfa704df3701e86130c8ced268e79d6b11` | Copyright (c) Ryujinx Team and Contributors | MIT | `runtime/audio/src/renderer.cpp`, `runtime/audio/include/nx/audio/dsp.h` |
+| The audio frame thread run as a guest thread of the runtime's own (nn::os::CreateThread on an HLE entry point) that signals the renderer's event each 5 ms frame, the output device's name and channel-count answers | https://github.com/vfjoo888/Super3D @ `d692d8579c1818787a72ed1a391db01235bacba6` (`runtime/src/hle_audio.cpp`) | Copyright (c) 2026 vfjoo888 | MIT | `runtime/audio/hle/hle_audio.cpp`, `runtime/audio/src/client.cpp` |
 
 Changes made here: the other games' code patches, their helpers and the comments about them are removed; the runtime files take the platform layer, process information and module loading written here, and portable atomics; and the content check lists this game's file types and this project's generated-code marker.
 
@@ -91,4 +95,44 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+### MacNativeGames (MIT)
+
+```
+MIT License
+
+Copyright (c) 2026 MacNativeGames contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Ryujinx (MIT)
+
+```
+MIT License
+
+Copyright (c) Ryujinx Team and Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
