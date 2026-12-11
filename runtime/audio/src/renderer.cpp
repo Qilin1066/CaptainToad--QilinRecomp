@@ -460,7 +460,7 @@ void Renderer::render_voice(Voice& v) {
     const uint64_t step = std::clamp<uint64_t>(static_cast<uint64_t>(std::llround(ratio * 4294967296.0)), 1, kMaxStep);
     const uint64_t need = dsp::resample_need(v.fraction, step, frame);
 
-    float* src[wire::kMaxChannels];
+    float* src[wire::kMaxChannels]{};
     for (unsigned c = 0; c < channels; c++) {
         src[c] = source_[c].data();
         std::memcpy(src[c], v.history[c], sizeof v.history[c]);

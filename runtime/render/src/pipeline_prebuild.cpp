@@ -397,7 +397,7 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
     // The jobs, in the order they're wanted: compute programs, the manifest's draws (in the order the game first drew
     // them), this machine's recorded states, then the manifest's programs nobody drew.
     struct Job {
-        enum Kind : uint8_t { graphics, compute, shaders } kind = graphics;
+        enum Kind : uint8_t { graphics_job, compute_job, shaders_job } kind = graphics_job;
         const ProgramTemplate* t = nullptr;
         GraphicsEntry* e = nullptr;
         PipelineKey key{};
@@ -407,7 +407,7 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
     auto add_graphics = [&](const ProgramTemplate* t, const PipelineKey& key) {
         bool created = false;
         GraphicsEntry* e = entry(*t, key, created);
-        if (created) jobs.push_back({Job::graphics, t, e, key});
+        if (created) jobs.push_back({Job::graphics_job, t, e, key});
         return created;
     };
     std::unordered_set<const ProgramTemplate*> compute_seen;
@@ -416,7 +416,7 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
         std::array<const nx::gpu::ShaderInfo*, 6> infos{};
         infos[size_t(Stage::compute)] = info;
         const ProgramTemplate* t = program_from(infos);
-        if (t->valid && compute_seen.insert(t).second) jobs.push_back({Job::compute, t, nullptr, {}}), ++computes;
+        if (t->valid && compute_seen.insert(t).second) jobs.push_back({Job::compute_job, t, nullptr, {}}), ++computes;
     }
 
     Manifest m;
@@ -480,7 +480,7 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
         if (!t->valid) continue;
         for (const KeyRecord& r : recs) {
             if (r.compute) {
-                if (compute_seen.insert(t).second) jobs.push_back({Job::compute, t, nullptr, {}}), ++computes;
+                if (compute_seen.insert(t).second) jobs.push_back({Job::compute_job, t, nullptr, {}}), ++computes;
             } else if (drawable(*t)) {
                 from_record += add_graphics(t, r.key);
             }
@@ -518,7 +518,7 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
                 if (!likeliest(*programs[k], d)) continue;
             }
             const PipelineKey key = key_for(*programs[k], d);
-            if (library_) jobs.push_back({Job::shaders, programs[k], nullptr, key}), ++unseen;
+            if (library_) jobs.push_back({Job::shaders_job, programs[k], nullptr, key}), ++unseen;
             else unseen += add_graphics(programs[k], key);
         }
     }
@@ -546,14 +546,14 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
             if (i >= first_unseen && !lowered) lower_this_thread(), lowered = true;
             const Job& j = jobs[i];
             switch (j.kind) {
-                case Job::graphics:
+                case Job::graphics_job:
                     if (claim_and_build(*j.e)) prewarmed_.fetch_add(1, std::memory_order_relaxed);
                     break;
-                case Job::compute:
+                case Job::compute_job:
                     compute(*j.t);
                     prewarmed_.fetch_add(1, std::memory_order_relaxed);
                     break;
-                case Job::shaders:
+                case Job::shaders_job:
                     if (library_part(1, *j.t, j.key) && library_part(2, *j.t, j.key))
                         prewarmed_.fetch_add(1, std::memory_order_relaxed);
                     break;

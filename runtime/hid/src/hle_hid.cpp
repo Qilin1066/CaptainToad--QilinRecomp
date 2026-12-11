@@ -331,7 +331,7 @@ void GetTouchScreenState1(CPU& c) {  // GetTouchScreenState<1>(TouchScreenState<
         TouchState& t = s.touches[0];
         touch_point(x, y, t.x, t.y);
         t.delta_time = g_touch.last_ns ? int64_t(now - g_touch.last_ns) : 0;
-        t.attributes = g_touch.down ? 0 : kTouchStart;
+        t.attributes = g_touch.down ? 0u : uint32_t(kTouchStart);
         t.finger_id = 0;
         t.diameter_x = t.diameter_y = 15;
         s.count = 1;

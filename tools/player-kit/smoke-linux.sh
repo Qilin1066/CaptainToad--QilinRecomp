@@ -77,6 +77,9 @@ native=$(flag native)
 ldflags=$(flag ldflags)
 libs=$(flag libs)
 [ -n "$cxxflags" ] && [ -n "$libs" ] || fail "build-flags.txt has no cxxflags or libs"
+# The system libraries alone, for the small test programs: the kit's archive holds the game's own main(), so a
+# program with a main of its own links against the rest (the kit itself is linked below, with link_check.cpp).
+sys_libs=$(printf '%s\n' "$libs" | sed 's/-Wl,--whole-archive [^ ]* -Wl,--no-whole-archive//')
 [ -n "$native" ] || fail "build-flags.txt has no native line"
 echo "native: $native"
 
@@ -111,7 +114,7 @@ cd "$scratch"
 # shellcheck disable=SC2086
 "$zig" c++ $cxxflags $native -c hello.cpp -o hello.o
 # shellcheck disable=SC2086
-"$zig" c++ $ldflags -o hello hello.o $libs
+"$zig" c++ $ldflags -o hello hello.o $sys_libs
 said=$(./hello) || fail "the compiled program failed (exit $?): $said"
 [ "$said" = "hello 48 odd" ] || fail "the compiled program said: $said"
 echo "compile, link and run: ok"
@@ -141,7 +144,7 @@ EOF
     # shellcheck disable=SC2086
     "$zig" c++ $cxxflags -mcpu=cortex_x3 -c sve-control.cpp -o sve-control.o
     # shellcheck disable=SC2086
-    "$zig" c++ $ldflags -o sve-control sve-control.o $libs
+    "$zig" c++ $ldflags -o sve-control sve-control.o $sys_libs
     set +e
     (ulimit -c 0; qemu-aarch64 -cpu cortex-a53 ./sve-control) > sve-control.txt 2>&1
     code=$?

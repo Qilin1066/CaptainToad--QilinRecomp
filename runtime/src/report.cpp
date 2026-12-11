@@ -24,6 +24,13 @@
 
 namespace qilin::rt {
 
+// What happened, on stderr. (This game's runtime keeps no guest registers per host thread for the report, so the
+// rest of report.hpp's crash report has nothing to add; the program ends right after.)
+void report_crash(const char* what) {
+    std::fprintf(stderr, "crash: %s\n", what ? what : "(unknown)");
+    std::fflush(stderr);
+}
+
 namespace {
 [[noreturn]] void on_terminate() {
     const char* what = "an error nothing caught (std::terminate)";
