@@ -13,8 +13,9 @@ coefficients and contexts, aux and circular-sink buffers) are host addresses and
 | `include/nx/audio/renderer.h`, `src/renderer.cpp` | `Renderer`: the server side. `request_update(in, out, performance)` parses the client's block and writes the answer; `render(out, channels)` makes one frame of the first device sink, interleaved, 1, 2 or 6 channels. |
 | `include/nx/audio/client.h`, `src/client.cpp` | `nx::audio::api`: the 80 `nn::audio` functions `main` imports, one host function each, same names and argument order. The client keeps host records behind the game's opaque objects and talks to the renderer only through update blocks. |
 | `include/nx/audio/pump.h`, `src/pump.cpp` | `FramePump`: renders every started renderer once per frame period (5 ms at 48 kHz), sums the device sinks, hands the PCM to an output callback and reports each frame (for the renderer's SystemEvent). On its own thread (`start()`) or driven by the caller (`tick()`). |
+| `include/nx/audio/wav.h`, `src/wav.cpp` | `WavWriter`: PCM16 WAV, header kept current, for `TOAD_AUDIO_CAPTURE`. |
 | `hle/hle_audio.cpp`, `include/nx/audio/hle.h` | Object library `toad_audio_hle`: the 80 `NX_HLE` registrations (thunks from `nx::CPU` registers to `api`), the renderer and device events made with the guest's own `nn::os::CreateSystemEvent`, and the pump run on a guest thread of ours (`nn::os::CreateThread` on the HLE function `__toad_audio_pump`), which signals each renderer's event with `nn::os::SignalSystemEvent`. |
-| `tests/audio_test.cpp` | `toad_audio_test <name>`: 15 ctest cases, below. |
+| `tests/audio_test.cpp` | `toad_audio_test <name>`: 17 ctest cases, below. |
 
 ## What the game uses
 
@@ -65,6 +66,18 @@ given back in order, end of stream, loops, pause, stop, four slots), `mix_levels
 device volume, sums, clipping, pitch), `submix` (a two-level chain, mix-buffer accounting), `downmix` (5.1 through,
 default and game coefficients, mono), `biquad`, `aux_rings` (send data, return next frame, underrun silence, bounded
 ring, bypass, removal), `circular_sink`, `memory_pools`, `performance`, `pump` (pacing, stopped and closed renderers,
-its thread, manual execution).
+its thread, manual execution), `wav` (the capture file's header and samples), `paced_pump` (frames up to the
+guest's time, the wait for the client's update, the host's clock while the guest stands still, the stats).
+
+## Capture, pacing and the log
+
+- `TOAD_AUDIO_CAPTURE=<file.wav>`: the pump's summed final mix also goes to a WAV file, every frame, opened at the
+  first frame and closed at exit (`hle_audio.cpp`).
+- Under `TOAD_REPLAY` the core calls `hle::set_pace(frames shown / 60)`: the pump renders by the guest's time, not
+  the host's clock, and each frame waits up to 20 ms for the client's update of the one before (on the console the
+  sound thread always has the DSP's 5 ms). While the guest's time stands still for 20 ms the host's clock takes over.
+- Each second of frames the log gets `audio: ... render avg/max (the pump's time for all renderers), voices/frame,
+  peak dBFS, aux underruns, buffers; paced/stalled/late updates`, and every 10 s a running total; the core adds an
+  `audio out:` line every 10 s of sound (queue length, the device's period, speed, gaps, drops).
 
 Built alone: `cmake -S runtime/audio -B build-audio && cmake --build build-audio -j2 && ctest --test-dir build-audio`.

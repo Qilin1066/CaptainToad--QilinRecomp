@@ -1,6 +1,7 @@
 #include "nx/audio/pump.h"
 
 #include <algorithm>
+#include <thread>
 
 #include "nx/audio/renderer.h"
 
@@ -51,7 +52,7 @@ void FramePump::stop() {
 
 void FramePump::opened(Renderer& r, bool manual) {
     std::lock_guard lk(lock_);
-    entries_.push_back({&r, manual});
+    entries_.push_back({&r, manual, kNoUpdate});
 }
 
 void FramePump::closing(Renderer& r) {
@@ -61,6 +62,80 @@ void FramePump::closing(Renderer& r) {
 
 void FramePump::rendered(Renderer& r, const int16_t* pcm, size_t frames, int channels) {
     if (output_) output_(pcm, frames, channels, r.sample_rate());
+}
+
+void FramePump::set_pace(Pace pace) {
+    std::lock_guard lk(lock_);
+    pace_ = std::move(pace);
+    pace_seen_ = -1;
+    pace_moved_ = {};
+    pace_samples_ = 0;
+}
+
+FramePump::Stats FramePump::take_stats() {
+    std::lock_guard lk(lock_);
+    const Stats s = stats_;
+    stats_ = {};
+    return s;
+}
+
+bool FramePump::stopping() {
+    std::lock_guard rl(run_lock_);
+    return !running_ && thread_.joinable();
+}
+
+// A short wait with lock_ let go: the host's timers can be coarse (15 ms), so the first 2 ms of a wait yield.
+void FramePump::nap(std::unique_lock<std::mutex>& lk, std::chrono::steady_clock::time_point since) {
+    lk.unlock();
+    if (std::chrono::steady_clock::now() - since < std::chrono::milliseconds(2)) std::this_thread::yield();
+    else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    lk.lock();
+}
+
+// Paced: until the guest's time covers the frame, or by the host's clock while the guest's time stands still.
+void FramePump::wait_paced(std::unique_lock<std::mutex>& lk, unsigned rate, unsigned samples,
+                           std::chrono::steady_clock::duration period) {
+    using clock = std::chrono::steady_clock;
+    const auto since = clock::now();
+    while (pace_ && !stopping()) {
+        const double guest = pace_();
+        const auto now = clock::now();
+        if (guest != pace_seen_ || pace_moved_ == clock::time_point{}) pace_seen_ = guest, pace_moved_ = now;
+        if (double(pace_samples_) + double(samples) <= guest * double(rate) + 0.5) {
+            pace_samples_ += samples;
+            stats_.paced++;
+            next_ = {};
+            return;
+        }
+        if (now - pace_moved_ > kPaceStall) {
+            if (next_ == clock::time_point{} || now - next_ > kResync) next_ = now;
+            if (next_ <= now) {
+                next_ += period;
+                stats_.stalled++;
+                return;
+            }
+        }
+        nap(lk, since);
+    }
+}
+
+// Paced: each renderer's client has answered the frame before (made an update since), or kUpdateWait went by.
+void FramePump::wait_updates(std::unique_lock<std::mutex>& lk) {
+    using clock = std::chrono::steady_clock;
+    const auto since = clock::now();
+    for (;;) {
+        bool behind = false;
+        for (const Entry& e : entries_)
+            if (!e.manual && e.renderer->started() && e.rendered_after != kNoUpdate &&
+                e.renderer->updates() == e.rendered_after)
+                behind = true;
+        if (!behind) return;
+        if (clock::now() - since > kUpdateWait || stopping()) {
+            stats_.late_updates++;
+            return;
+        }
+        nap(lk, since);
+    }
 }
 
 int FramePump::tick(bool wait) {
@@ -74,7 +149,10 @@ int FramePump::tick(bool wait) {
         samples = entries_.front().renderer->sample_count();
         period = std::chrono::duration_cast<clock::duration>(std::chrono::nanoseconds(uint64_t{samples} * 1000000000u / rate));
     }
-    if (wait) {
+    if (wait && pace_) {
+        wait_paced(lk, rate, samples, period);
+        wait_updates(lk);
+    } else if (wait) {
         const auto now = clock::now();
         if (next_ == clock::time_point{} || now - next_ > kResync) next_ = now;
         const auto until = next_;
@@ -87,24 +165,39 @@ int FramePump::tick(bool wait) {
             lk.lock();
         }
     }
+    if (!entries_.empty()) {  // the list may have changed while waiting
+        rate = entries_.front().renderer->sample_rate();
+        samples = entries_.front().renderer->sample_count();
+    }
+    const auto began = clock::now();
     const int channels = api::output_channels();
     const float volume = api::device_volume();
     acc_.assign(size_t{samples} * size_t(channels), 0);
     int count = 0;
     std::vector<Renderer*> done;
-    for (const Entry& e : entries_) {
+    for (Entry& e : entries_) {
         Renderer& r = *e.renderer;
         if (e.manual || !r.started() || r.sample_rate() != rate || r.sample_count() != samples) continue;
         frame_.resize(acc_.size());
         r.set_device_volume(volume);
+        e.rendered_after = r.updates();
         r.render(frame_, channels);
         for (size_t k = 0; k < acc_.size(); k++) acc_[k] += frame_[k];
+        const Renderer::Stats rs = r.take_stats();
+        stats_.voices += rs.voices_played;
+        stats_.aux_underruns += rs.aux_underruns;
+        stats_.buffers += rs.buffers_released;
+        stats_.peak = std::max(stats_.peak, rs.peak);
         done.push_back(&r);
         count++;
     }
     if (count) {
         sum_.resize(acc_.size());
         for (size_t k = 0; k < acc_.size(); k++) sum_[k] = static_cast<int16_t>(std::clamp(acc_[k], -32768, 32767));
+        const double us = std::chrono::duration<double, std::micro>(clock::now() - began).count();
+        stats_.frames++;
+        stats_.render_us += us;
+        stats_.render_us_max = std::max(stats_.render_us_max, us);
         if (output_) output_(sum_.data(), samples, channels, rate);
     }
     // Reported with the list held, so a renderer is not closed under the callback.

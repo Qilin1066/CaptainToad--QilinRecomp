@@ -202,7 +202,22 @@ void host_loop(const HostOptions& options) {
 #endif
     audio::hle::set_output([](const int16_t* pcm, size_t frames, int, unsigned rate) {
         audio_out->push(pcm, frames, rate);
+        // Every 10 s of sound: how the device was kept fed (the latency it adds is target_ms + a device period).
+        static uint64_t pushed = 0;
+        pushed += frames;
+        if (pushed >= 10u * rate) {
+            pushed = 0;
+            const qilin::host::AudioOut::Stats st = audio_out->take_stats();
+            log("audio out: queued avg %.1f ms max %.1f ms (target %.1f ms, device period %.1f ms), speed %.4f, "
+                "ran dry %u, dropped %u (%.1f ms), outage %.1f ms",
+                st.average_ms, st.max_ms, audio_out->target_ms(), audio_out->device_period_ms(), st.ratio,
+                unsigned(st.empty), unsigned(st.dropped), st.dropped_ms, st.outage_ms);
+        }
     });
+#if TOAD_REPLAY
+    // A replay's sound follows its frames (60 a second of guest time), not the host's clock.
+    if (replay::active()) audio::hle::set_pace([] { return double(replay::frame()) / 60.0; });
+#endif
 #endif
 #if TOAD_SETTINGS_APPLY
     settings::Hooks hooks;

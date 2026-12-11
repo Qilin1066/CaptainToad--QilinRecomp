@@ -23,6 +23,7 @@ The design follows the family's deterministic replays (the Wii QilinRecomps' `*_
 | `TOAD_SHOTS=<dir>` | Write PNG files: the script's `shot` lines, and the frames in `TOAD_SHOT_FRAMES=<frames>` as `frame_NNNNNNNN.png`. |
 | `TOAD_HEADLESS=1` | No window: the Display draws to an image of its own (`qilin::host::Display::Options::headless`). Hashes and shots imply it, because a picture is read back only when headless. |
 | `TOAD_SAVE_DIR=<dir>` | The data folder (saves, settings, log). The checker gives each scene a fresh one. |
+| `TOAD_AUDIO_CAPTURE=<file.wav>` | The final mix, as the audio renderer hands it to the output, is also written to this WAV file (PCM16, 48 kHz stereo), headless too. Under `TOAD_REPLAY` the renderer is paced by the frames (60 a second of guest time), so the file is as long as the frames it covers. The log gets an `audio:` line a second (the mixer's time, voices, peak, aux underruns, pacing). |
 
 A frame is one present (`nvnQueuePresentTexture`), counted from 1. Frame 0 is everything before the first present.
 

@@ -92,6 +92,10 @@ uint64_t Renderer::elapsed_frames() const {
     std::lock_guard lk(mutex_);
     return elapsed_;
 }
+uint64_t Renderer::updates() const {
+    std::lock_guard lk(mutex_);
+    return updates_;
+}
 void Renderer::set_device_volume(float volume) {
     std::lock_guard lk(mutex_);
     device_volume_ = std::clamp(volume, 0.0f, 1.0f);
@@ -280,6 +284,7 @@ uint32_t Renderer::request_update(std::span<const uint8_t> in, std::span<uint8_t
         ph.frame_index = static_cast<uint32_t>(elapsed_);
         std::memcpy(performance.data(), &ph, sizeof ph);
     }
+    updates_++;
     return kResultSuccess;
 }
 

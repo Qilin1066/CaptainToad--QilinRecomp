@@ -10,4 +10,12 @@ namespace nx::audio::hle {
 // (qilin::host::AudioOut takes stereo; api::set_output_channels(2), the default, keeps the frames stereo.)
 void set_output(FramePump::Output output);
 
+// A replay's guest time in seconds (its frames shown / 60): the pump renders by it instead of the host's clock
+// (FramePump::set_pace), so the sound follows the frames whatever the host's speed.
+void set_pace(FramePump::Pace pace);
+
+// TOAD_AUDIO_CAPTURE=<file.wav>: the final mix is also written to that file, PCM16 at the renderer's rate, every
+// frame the pump renders (also headless). The log gets an "audio:" line a second: frames, the mixer's time, voices,
+// peak, aux underruns, and under a pace how the frames were paced.
+
 }  // namespace nx::audio::hle

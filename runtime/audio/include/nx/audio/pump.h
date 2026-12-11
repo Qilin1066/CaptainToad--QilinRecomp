@@ -4,6 +4,11 @@
 // device sinks and hands the PCM to the output (the family's qilin::host::AudioOut, connected by the core), then
 // reports each rendered renderer (the core signals its SystemEvent).
 //
+// Under a replay the guest's time is the frames it has shown, not the host's clock: set_pace() then gives the time
+// up to which the pump may render, and each frame also waits (a little) for the game's update of the one before, as
+// the console's sound thread always has the DSP's 5 ms for it. Sound then follows the game's frames sample for sample
+// whatever the host's speed (a capture of a replay is the same length as the frames it covers).
+//
 // The loop runs either on a thread of the pump's own (start()) or on a thread the caller drives (tick()), for a core
 // that wants it on a guest thread so the event can be signalled through the guest's own nn::os.
 #pragma once
@@ -29,6 +34,23 @@ public:
     using Output = std::function<void(const int16_t* pcm, size_t frames, int channels, unsigned rate)>;
     // After a renderer's frame: the core signals the SystemEvent it gave OpenAudioRenderer.
     using FrameDone = std::function<void(Renderer&)>;
+    // The guest's time in seconds: frames are rendered up to it (see above). Empty: the host's clock.
+    using Pace = std::function<double()>;
+    // While the guest's time stands still this long, the host's clock paces the frames (a game that waits for its
+    // sound without presenting is not held up).
+    static constexpr std::chrono::milliseconds kPaceStall{20};
+    // How long a paced frame waits for the client's update of the one before it.
+    static constexpr std::chrono::milliseconds kUpdateWait{20};
+
+    // Since the last take: frames, the time rendering them took (all renderers, on the pump's thread), voices
+    // played, aux returns missing, the loudest sample, and under a pace the frames that waited for the guest's time,
+    // went by the host's clock (guest stalled), or found the client's update late.
+    struct Stats {
+        uint64_t frames = 0, voices = 0, aux_underruns = 0, buffers = 0;
+        uint64_t paced = 0, stalled = 0, late_updates = 0;
+        double render_us = 0, render_us_max = 0;
+        float peak = 0;
+    };
 
     FramePump(Output output, FrameDone frame_done);
     ~FramePump() override;
@@ -46,16 +68,26 @@ public:
     // renderers were rendered.
     int tick(bool wait = true);
 
+    void set_pace(Pace pace);
+    Stats take_stats();
+
     // RendererListener
     void opened(Renderer&, bool manual) override;
     void closing(Renderer&) override;
     void rendered(Renderer&, const int16_t* pcm, size_t frames, int channels) override;
 
 private:
+    static constexpr uint64_t kNoUpdate = ~uint64_t{0};
     struct Entry {
         Renderer* renderer;
         bool manual;
+        uint64_t rendered_after = kNoUpdate;  // the renderer's update count when the pump last rendered it
     };
+    bool stopping();
+    void nap(std::unique_lock<std::mutex>& lk, std::chrono::steady_clock::time_point since);
+    void wait_paced(std::unique_lock<std::mutex>& lk, unsigned rate, unsigned samples,
+                    std::chrono::steady_clock::duration period);
+    void wait_updates(std::unique_lock<std::mutex>& lk);
     Output output_;
     FrameDone frame_done_;
     std::mutex lock_;  // entries_; a renderer is not destroyed while a tick holds it
@@ -66,6 +98,12 @@ private:
     bool running_ = false;
     bool attached_ = false;
     std::chrono::steady_clock::time_point next_{};
+    // Paced: samples rendered against the guest's time, and those rendered while it stood still (not counted).
+    Pace pace_;
+    double pace_seen_ = -1;
+    std::chrono::steady_clock::time_point pace_moved_{};
+    uint64_t pace_samples_ = 0;
+    Stats stats_;
     std::vector<int16_t> frame_, sum_;
     std::vector<int32_t> acc_;
 };
