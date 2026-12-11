@@ -209,7 +209,7 @@ void Replayer::copy_back_targets() {
                  static_cast<unsigned long long>(id), d.nvn_format, d.width, d.height);
             continue;
         }
-        Frame::TargetBack back{const_cast<uint8_t*>(d.memory), d.storage_size, nullptr,
+        Frame::TargetBack back{id, t.gpu.image, const_cast<uint8_t*>(d.memory), d.storage_size, nullptr,
                                nx::gpu::Surface{d.width, d.height, 1, t.format.bytes, d.block_height_log2, 0}, d.stride};
         const uint64_t need = d.stride ? uint64_t(d.stride) * (d.height - 1) + row : nx::gpu::block_linear_size(back.surface);
         if (need > d.storage_size || (d.stride && d.stride < row)) continue;
@@ -261,6 +261,9 @@ void Replayer::reap(Frame& f) {
     for (const Frame::WriteBack& w : f.write_backs) std::memcpy(w.guest, w.data, w.size);
     f.write_backs.clear();
     for (const Frame::TargetBack& b : f.target_backs) {
+        // Destroyed, made again or its memory moved since the copy: that memory may be something else's now.
+        const auto it = textures().find(b.id);
+        if (it == textures().end() || it->second.desc.memory != b.guest || it->second.gpu.image != b.image) continue;
         const uint64_t row = uint64_t(b.surface.width) * b.surface.bytes_per_element;
         if (b.stride)
             for (uint32_t y = 0; y < b.surface.height; ++y) std::memcpy(b.guest + uint64_t(y) * b.stride, b.data + y * row, row);

@@ -245,6 +245,8 @@ struct Frame {
     // its end: into guest memory once the GPU is done, tiled again for a block-linear texture.
     std::vector<TextureId> readback;
     struct TargetBack {
+        TextureId id;              // written only if the texture is still this one (same memory, same image)
+        VkImage image;
         uint8_t* guest;
         uint64_t guest_size;
         const uint8_t* data;       // tightly packed rows
