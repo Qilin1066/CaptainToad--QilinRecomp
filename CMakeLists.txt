@@ -46,7 +46,7 @@ endif()
 
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
 # iPadOS and iOS: the game's runtime only (the iOS kit), for a device or the
-# Simulator, as Toy Commander's. QILIN_IOS is defined for every compile: the
+# Simulator. QILIN_IOS is defined for every compile: the
 # host layer's iOS side (host/src/ios.cpp), the game's data folder in the
 # app's Documents (host/src/paths.cpp).
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
@@ -166,8 +166,11 @@ if(QILIN_HOST)
     FetchContent_MakeAvailable(SDL3 VulkanHeaders volk)
     include(cmake/wii-remote.cmake)
     target_include_directories(SDL3-static PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/host/include")
+    # SDL's precompiled header off: zig's compiler (the Linux download's) can't write one (-Xclang -emit-pch ends
+    # in a link of the header: "unknown file type"), and the other compilers lose a few seconds without it.
+    set_target_properties(SDL3-static PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
     # SDL's Wayland protocol headers, made from its own XML, before the
-    # system's (as Toy Commander's): SDL adds them as a system folder, and
+    # system's: SDL adds them as a system folder, and
     # zig's compiler (the Linux download's) searches the system's
     # /usr/include first, whose older wayland-client-protocol.h (Ubuntu
     # 22.04's) lacks what SDL uses (WL_KEYBOARD_KEY_STATE_REPEATED). SDL
@@ -192,8 +195,7 @@ if(QILIN_HOST)
         target_compile_definitions(qilin_volk PUBLIC VOLK_NAMESPACE VK_USE_PLATFORM_METAL_EXT)
     endif()
 
-    # Dear ImGui (MIT) for the settings menu, as the other Qilin recomps draw
-    # theirs: the same commit (v1.93.0), its core and its SDL3 and Vulkan
+    # Dear ImGui (MIT) for the settings menu: the commit (v1.93.0), its core and its SDL3 and Vulkan
     # backends, fetched and pinned. Its Vulkan backend loads its functions
     # through volk (no prototypes).
     FetchContent_Declare(imgui
@@ -214,7 +216,7 @@ if(QILIN_HOST)
     endif()
 
     # SMAA's tables and AMD FSR 1's constants (both MIT), pinned in host/shaders/post/third_party.txt
-    # (fetched, never committed: as Billy Hatcher's and Mario Kart's).
+    # (fetched, never committed).
     set(QILIN_POST_SOURCES ${CMAKE_BINARY_DIR}/_deps/qilin_post)
     file(STRINGS host/shaders/post/third_party.txt post_pins REGEX "^[0-9a-f]")
     foreach(pin IN LISTS post_pins)
@@ -448,7 +450,8 @@ if(TOAD_CORE)
 endif()
 
 if(TOAD_CORE AND QILIN_HOST)
-    toad_player_kit(LIBRARIES ${TOAD_RUNTIME_LIBRARIES} qilin_host qilin_rt qilin_imgui qilin_volk SDL3-static)
+    # (toad_pacing: the core's and the engine hooks' own library, linked to them, not one of the program's above.)
+    toad_player_kit(LIBRARIES ${TOAD_RUNTIME_LIBRARIES} toad_pacing qilin_host qilin_rt qilin_imgui qilin_volk SDL3-static)
 endif()
 
 # ---- Switch tools and the lifter (Python): checked without game files ----
