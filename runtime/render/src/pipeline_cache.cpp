@@ -454,6 +454,10 @@ PipelineStats PipelineStore::stats() const {
     s.inline_links = inline_links_.n, s.inline_links_ms = inline_links_.ms();
     s.frames = frames_, s.waited_frames = waited_frames_, s.incomplete_frames = incomplete_frames_;
     s.worst_frame_ms = worst_frame_ms_, s.worst_stall_ms = worst_stall_ms_;
+    s.gameplay_waits = gameplay_waited_.n, s.gameplay_waits_ms = gameplay_waited_.ms();
+    s.gameplay_waited_frames = gameplay_waited_frames_, s.worst_gameplay_stall_ms = worst_gameplay_stall_ms_;
+    s.worst_gameplay_frame_ms = worst_gameplay_frame_ms_;
+    s.programs_created = programs_created_, s.built_at_load = built_at_load_;
     s.prebuild_jobs = prebuild_total_, s.prebuild_done = prebuild_done_;
     s.prebuild_ms = double(prebuild_ns_.load()) / 1e6;
     s.prebuild_threads = prebuild_threads_used_;
@@ -491,7 +495,8 @@ PipelineOptions effective_pipeline_options() {
         else o.manifest_file = v;
     }
     if (const char* v = std::getenv("TOAD_PIPELINE_MANIFEST_OUT"); v && *v) o.manifest_out = v;
-    if (env_off("TOAD_PIPELINE_UNSEEN")) o.unseen = false;
+    if (const char* v = std::getenv("TOAD_PIPELINE_UNSEEN"); v && *v) o.unseen = *v != '0';
+    if (const char* v = std::getenv("TOAD_PIPELINE_LOAD_FRAMES"); v && *v) o.load_frames = uint32_t(std::atoi(v));
     if (env_off("TOAD_PIPELINE_PROGRESS")) o.progress_bar = false;
     if (const char* v = std::getenv("TOAD_PIPELINE_MODULES"); v && *v) o.prewarm_modules = *v != '0';
     if (const char* v = std::getenv("TOAD_PIPELINE_THREADS"); v && *v) o.threads = uint32_t(std::atoi(v));
