@@ -304,11 +304,37 @@ bool PipelineStore::drawable(const ProgramTemplate& t) const {
     return true;
 }
 
+uint64_t PipelineStore::shape(const ProgramTemplate& t, bool with_inputs) {
+    using nx::gpu::Stage;
+    const nx::gpu::ShaderInfo* fs = t.infos[size_t(Stage::fragment)];
+    const nx::gpu::ShaderInfo* vs = t.infos[size_t(Stage::vertex)];
+    const uint64_t outputs = fs ? fs->fragment_output_map : 0;
+    return with_inputs ? outputs << 32 | (vs ? vs->input_mask : 0) : outputs;
+}
+
+bool PipelineStore::likeliest(const ProgramTemplate& t, PipelineDesc& out) const {
+    for (int w = 0; w < 2; ++w)
+        if (auto it = likeliest_[w].find(shape(t, w == 0)); it != likeliest_[w].end()) {
+            out = it->second;
+            return true;
+        }
+    if (!have_likeliest_) return false;
+    out = likeliest_any_;
+    return true;
+}
+
+PipelineKey PipelineStore::key_for(const ProgramTemplate& t, const PipelineDesc& d) const {
+    const nx::gpu::ShaderInfo* vs = t.infos[size_t(nx::gpu::Stage::vertex)];
+    const KeyResult r = make_key(d, predict_targets(d, gpu_), t.content.lo, t.content.hi, vs ? vs->input_mask : 0, gpu_);
+    return canonical(r.key, caps_);
+}
+
 void PipelineStore::use_pack(const nx::gpu::ShaderPack* pack) {
     pack_started_ = true;
     if (!pack || shut_ || prebuild_.joinable()) return;
     if (!options_.prewarm && !options_.prewarm_modules && !recording_) return;
     prebuilding_.store(true, std::memory_order_release);
+    if (options_.prewarm) boot_.store(true, std::memory_order_release);
     prebuild_ = std::thread([this, pack] { prebuild(pack); });
 }
 
@@ -325,6 +351,7 @@ void PipelineStore::prebuild_now(std::span<const KeyedStage> stages) {
     if (shut_ || prebuild_.joinable()) return;
     pack_started_ = true;
     prebuilding_.store(true, std::memory_order_release);
+    if (options_.prewarm) boot_.store(true, std::memory_order_release);
     prebuild_stages(stages);
 }
 
@@ -336,6 +363,7 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
         Clock::time_point t0;
         ~Done() {
             s.prebuild_ns_ = ns_since(t0);
+            s.boot_.store(false, std::memory_order_release);
             s.prebuilding_.store(false, std::memory_order_release);
         }
     } done{*this, t0};
@@ -419,11 +447,6 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
         const ProgramTemplate* t = program_from(infos);
         if (drawable(*t)) programs[k] = t;
     }
-    auto key_for = [&](const ProgramTemplate& t, const PipelineDesc& d) {
-        const KeyResult r = make_key(d, predict_targets(d, gpu_), t.content.lo, t.content.hi,
-                                     t.infos[size_t(Stage::vertex)]->input_mask, gpu_);
-        return canonical(r.key, caps_);
-    };
     std::vector<bool> drawn(m.programs.size());
     uint64_t resolved = 0;
     for (const auto& [p, s] : m.draws) {
@@ -464,35 +487,37 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
         }
     }
 
-    // A program no replay drew: the state drawn most often by programs whose fragment shader writes the same targets
-    // and whose vertex shader reads the same inputs (else the same targets alone). With the library, only its shader
-    // stages are compiled (any state then links at once); else the whole pipeline in that state.
-    if (options_.unseen) {
-        auto shape = [&](const ProgramTemplate& t, bool with_inputs) {
-            const nx::gpu::ShaderInfo* fs = t.infos[size_t(Stage::fragment)];
-            const uint64_t outputs = fs ? fs->fragment_output_map : 0;
-            return with_inputs ? outputs << 32 | t.infos[size_t(Stage::vertex)]->input_mask : outputs;
-        };
+    // The state each kind of program is likeliest drawn in (shape()), for programs no replay drew: those the game
+    // creates (build_for_load), and with `unseen` every one the manifest names, now (after the rest, at a low priority).
+    {
         std::unordered_map<uint64_t, std::unordered_map<uint32_t, uint32_t>> counts[2];  // shape: state: draws
-        for (const auto& [p, s] : m.draws)
-            if (programs[p])
-                for (int w = 0; w < 2; ++w) ++counts[w][shape(*programs[p], w == 0)][s];
-        auto likeliest = [&](const ProgramTemplate& t) -> int64_t {
-            for (int w = 0; w < 2; ++w) {
-                auto it = counts[w].find(shape(t, w == 0));
-                if (it == counts[w].end()) continue;
-                uint32_t best = 0, n = 0;
-                for (const auto& [s, c] : it->second)
-                    if (c > n || (c == n && s < best)) best = s, n = c;
-                return best;
+        std::unordered_map<uint32_t, uint32_t> all;
+        for (const auto& [p, st] : m.draws)
+            if (programs[p]) {
+                for (int w = 0; w < 2; ++w) ++counts[w][shape(*programs[p], w == 0)][st];
+                ++all[st];
             }
-            return -1;
+        auto best = [](const std::unordered_map<uint32_t, uint32_t>& c) {
+            uint32_t b = 0, n = 0;
+            for (const auto& [st, k] : c)
+                if (k > n || (k == n && st < b)) b = st, n = k;
+            return b;
         };
+        std::lock_guard lock(mutex_);
+        for (int w = 0; w < 2; ++w)
+            for (const auto& [sh, c] : counts[w]) likeliest_[w][sh] = m.states[best(c)];
+        if (!all.empty()) likeliest_any_ = m.states[best(all)], have_likeliest_ = true;
+    }
+    const size_t first_unseen = jobs.size();
+    if (options_.unseen) {
         for (size_t k = 0; k < m.programs.size() && !shut_; ++k) {
             if (drawn[k] || !programs[k]) continue;
-            const int64_t s = likeliest(*programs[k]);
-            if (s < 0) continue;
-            const PipelineKey key = key_for(*programs[k], m.states[size_t(s)]);
+            PipelineDesc d;
+            {
+                std::lock_guard lock(mutex_);
+                if (!likeliest(*programs[k], d)) continue;
+            }
+            const PipelineKey key = key_for(*programs[k], d);
             if (library_) jobs.push_back({Job::shaders, programs[k], nullptr, key}), ++unseen;
             else unseen += add_graphics(programs[k], key);
         }
@@ -508,13 +533,17 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
     if (!n) n = std::max(std::thread::hardware_concurrency(), 2u) - 1;
     n = std::clamp<unsigned>(n, 1, 64);
     prebuild_threads_used_ = n;
-    std::atomic<size_t> next{0};
+    // The start's own states (what the game draws first) at the game's priority, while it boots: loading() holds its
+    // draws for them. The rest (unseen) below the game's threads, which they'd starve through a level load.
+    std::atomic<size_t> next{0}, boot_left{first_unseen};
+    if (!first_unseen) boot_.store(false, std::memory_order_release);
     auto work = [&] {
-        lower_this_thread();
+        bool lowered = false;
         for (;;) {
             if (shut_) return;
             const size_t i = next.fetch_add(1, std::memory_order_relaxed);
             if (i >= jobs.size()) return;
+            if (i >= first_unseen && !lowered) lower_this_thread(), lowered = true;
             const Job& j = jobs[i];
             switch (j.kind) {
                 case Job::graphics:
@@ -530,6 +559,8 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
                     break;
             }
             prebuild_done_.fetch_add(1, std::memory_order_relaxed);
+            if (i < first_unseen && boot_left.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                boot_.store(false, std::memory_order_release);
         }
     };
     std::vector<std::thread> threads;
@@ -607,11 +638,21 @@ bool PipelineStore::write_manifest() {
 
 void PipelineStore::end_frame() {
     const auto now = Clock::now();
-    if (frames_++ > 0)
-        worst_frame_ms_ = std::max(worst_frame_ms_, std::chrono::duration<double, std::milli>(now - last_frame_).count());
+    const bool loading_now = loading();
+    if (frames_++ > 0) {
+        const double ms = std::chrono::duration<double, std::milli>(now - last_frame_).count();
+        worst_frame_ms_ = std::max(worst_frame_ms_, ms);
+        if (!loading_now && !last_frame_loading_) worst_gameplay_frame_ms_ = std::max(worst_gameplay_frame_ms_, ms);
+    }
     last_frame_ = now;
+    last_frame_loading_ = loading_now;
     const uint64_t waited = waited_.n.load(std::memory_order_relaxed);
     if (waited != last_waited_) ++waited_frames_, last_waited_ = waited;
+    const uint64_t gameplay = gameplay_waited_.n.load(std::memory_order_relaxed);
+    if (gameplay != last_gameplay_waited_) ++gameplay_waited_frames_, last_gameplay_waited_ = gameplay;
+    const uint64_t gameplay_ns = gameplay_waited_.ns.load(std::memory_order_relaxed);
+    worst_gameplay_stall_ms_ = std::max(worst_gameplay_stall_ms_, double(gameplay_ns - last_gameplay_ns_) / 1e6);
+    last_gameplay_ns_ = gameplay_ns;
     const uint64_t incomplete = skipped_.load(std::memory_order_relaxed) + substituted_.load(std::memory_order_relaxed);
     if (incomplete != last_incomplete_) ++incomplete_frames_, last_incomplete_ = incomplete;
     const uint64_t stall = waited_.ns.load(std::memory_order_relaxed) + inline_links_.ns.load(std::memory_order_relaxed);

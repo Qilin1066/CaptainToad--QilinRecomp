@@ -487,8 +487,9 @@ void test_store(const std::filesystem::path& folder) {
                         s.optimized ? s.optimized_ms / double(s.optimized) : 0.0);
         }
 
-        // Never waiting: a missing pipeline is queued first and the draw skipped, or drawn with the closest one built
-        // (blend factors may differ; which targets blend and which channels are written may not).
+        // In play (no program created lately, nothing being built for a load), a missing pipeline is queued first and
+        // the closest one built draws meanwhile (blend factors may differ; which targets blend and which channels are
+        // written may not); with nothing to stand in, the draw waits: never skipped.
         PipelineOptions co = o;
         co.missing = MissingPipeline::closest;
         co.folder = (folder / "store-closest").string();
@@ -498,36 +499,36 @@ void test_store(const std::filesystem::path& folder) {
         PipelineKey b = a, c = a;
         b.blend[0] = {1, 2, 2, 2, 2, 1, 1, 0xF};
         c.blend[0] = {0, 0, 0, 0, 0, 0, 0, 0xF};
-        expect(!cs.graphics(*ct, a, waiting, retired) && waiting, "closest: nothing of the program built yet: skipped");
-        cs.wait_idle();
         const VkPipeline pa = cs.graphics(*ct, a, waiting, retired);
-        expect(pa && !waiting, "closest: built by a worker, there at the next draw");
+        expect(pa && !waiting && cs.stats().gameplay_waits == 1, "closest: nothing of the program built: drawn, waiting");
         expect(cs.graphics(*ct, b, waiting, retired) == pa && !waiting && cs.stats().substituted == 1,
-               "closest: other blend factors drawn with the one built meanwhile");
-        expect(!cs.graphics(*ct, c, waiting, retired) && waiting, "closest: no stand-in that blends where it shouldn't");
+               "closest: other blend factors drawn with one built meanwhile");
+        const VkPipeline pc = cs.graphics(*ct, c, waiting, retired);
+        expect(pc && pc != pa && !waiting && cs.stats().gameplay_waits == 2,
+               "closest: no stand-in that blends where it shouldn't: its own, waited for");
         cs.wait_idle();
         const VkPipeline pb = cs.graphics(*ct, b, waiting, retired);
         const PipelineStats cst = cs.stats();
-        expect(pb && pb != pa && cst.waited == 0 && cst.skipped == 2, "closest: its own once built, and no draw waited");
+        expect(pb && pb != pa && cst.waited == 2 && cst.skipped == 0, "closest: its own once built, and nothing skipped");
         // A draw that won't come again (into a 3D texture's slices) waits for its own pipeline, stand-in or not.
         PipelineKey m = a;
         m.blend[0] = {1, 1, 2, 1, 2, 1, 1, 0xF};
         const VkPipeline pm = cs.graphics(*ct, m, waiting, retired, true);
-        expect(pm && !waiting && pm != pa && pm != pb && cs.stats().skipped == 2 && cs.stats().substituted == 1,
+        expect(pm && !waiting && pm != pa && pm != pb && cs.stats().skipped == 0 && cs.stats().substituted == 1,
                "must: built and waited for, not skipped nor stood in for");
         if (dev.library) {
             PipelineOptions lo = co;
             lo.folder = (folder / "store-inline").string();
             PipelineStore ls(dev.gpu, lo, 1);
             const ProgramTemplate* lt = ls.program(stages);
-            expect(!ls.graphics(*lt, blended_key(*lt), waiting, retired) && waiting,
-                   "library: a program's first state is compiled by a worker");
+            expect(ls.graphics(*lt, blended_key(*lt), waiting, retired) && !waiting,
+                   "library: a program's first state is compiled (waited for: nothing to stand in)");
             ls.wait_idle();
             PipelineKey lb = blended_key(*lt);
             lb.blend[0] = {1, 2, 2, 2, 2, 1, 1, 0xF};
             const VkPipeline linked_now = ls.graphics(*lt, lb, waiting, retired);
             const PipelineStats lst = ls.stats();
-            expect(linked_now && !waiting && lst.inline_links == 1 && lst.waited == 0,
+            expect(linked_now && !waiting && lst.inline_links == 1 && lst.waited == 1,
                    "library: another state of a built program linked at once, no compile, no wait");
             std::printf("pipeline_test: library: a link made at the draw %.3f ms\n",
                         lst.inline_links ? lst.inline_links_ms / double(lst.inline_links) : 0.0);
@@ -982,8 +983,18 @@ void test_renderer(const std::filesystem::path& folder) {
         const Run ref = run(display, cold_scene, none, false);
         const std::string what = std::string("cold, ") + c.name;
         report(what.c_str(), got);
-        expect(got.stats.waited == 0 && got.stats.waited_frames == 0, "renderer: no device class ever waits");
-        expect(got.pixels == ref.pixels, "renderer: every device class ends with the reference picture");
+        expect(got.stats.skipped == 0 && got.stats.gameplay_waits == 0 && got.frames == 1,
+               "renderer: every device class: nothing skipped, the waits while the program loads, none in play");
+        expect(got.pixels == ref.pixels, "renderer: every device class draws the reference picture");
+        // The same draws in play (no load to wait behind): a stand-in or, with none, a wait; never a skipped draw.
+        const Scene play_scene(nonce + n++);
+        PipelineOptions po = co;
+        po.load_frames = 0;
+        const Run play = run(display, play_scene, po, false);
+        const Run play_ref = run(display, play_scene, none, false);
+        report((std::string("in play, ") + c.name).c_str(), play);
+        expect(play.stats.skipped == 0 && play.pixels == play_ref.pixels,
+               "renderer: in play, nothing skipped, the reference picture");
     }
 
     // A cold install with the pipeline manifest: a run recording it (the shader pack names the stages), then each kind
@@ -1033,6 +1044,7 @@ void test_renderer(const std::filesystem::path& folder) {
             pre.dynamic_state = c.dynamic, pre.pipeline_library = c.library;
             pre.manifest_file = file.string();
             pre.progress_bar = false;
+            pre.unseen = true;
             const Run got = run(display, recorded, pre, true);
             const std::string what = std::string("built ahead, ") + c.name;
             report(what.c_str(), got);
@@ -1047,10 +1059,19 @@ void test_renderer(const std::filesystem::path& folder) {
                    "manifest: built ahead, the first frame draws everything, nothing waits");
             expect(got.pixels == reference.pixels, "manifest: built ahead, the reference picture");
             const Run other = run(display, unseen, pre, true);
-            expect(other.stats.waited == 0, "manifest: a program no run drew never waits either");
-            if (c.library)
-                expect(other.stats.skipped == 0 && other.stats.substituted == 0 && other.frames == 1,
-                       "manifest: with the library, a program no run drew links any state at once");
+            expect(other.stats.skipped == 0 && other.stats.gameplay_waits == 0,
+                   "manifest: a program no run drew, built ahead: nothing skipped, no wait in play");
+            // Without building every program ahead: the one no run drew is built as the game creates it (its load).
+            PipelineOptions at_load = pre;
+            at_load.unseen = false;
+            const Run loaded = run(display, unseen, at_load, true);
+            const Run loaded_ref = run(display, unseen, none, false);
+            report((std::string("built at its load, ") + c.name).c_str(), loaded);
+            expect(loaded.stats.built_at_load == 1 && loaded.stats.programs_created == 1 && loaded.stats.unseen_built == 0,
+                   "manifest: a program no run drew built as it loads, nothing else ahead of it");
+            expect(loaded.stats.skipped == 0 && loaded.stats.gameplay_waits == 0 && loaded.frames == 1 &&
+                       loaded.pixels == loaded_ref.pixels,
+                   "manifest: built as it loads, nothing skipped, no wait in play, the reference picture");
         }
         use_shader_pack(nullptr);
     }

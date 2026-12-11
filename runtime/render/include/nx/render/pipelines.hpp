@@ -1,12 +1,12 @@
 #pragma once
 // The renderer's pipelines (runtime/render/src/pipeline_store.hpp): built before the game needs them (the pipeline
-// manifest's states and this machine's record, on all cores at start), a disk pipeline cache, compiles on worker
-// threads, state set per draw where the device can, and draws that never wait for a compile; and the cost of all of
-// it.
+// manifest's states and this machine's record at start; each program the game creates, as it loads it), a disk
+// pipeline cache, compiles on worker threads, state set per draw where the device can, and draws that are never
+// skipped and never wait for a compile in play; and the cost of all of it.
 //
 // Settings are read when the renderer attaches (set_pipeline_options before attach); the environment overrides them:
 // TOAD_PIPELINES=closest|skip|wait, TOAD_PIPELINE_CACHE=0, TOAD_PIPELINE_LIBRARY=0, TOAD_PIPELINE_DYNAMIC=0,
-// TOAD_PIPELINE_PREWARM=0, TOAD_PIPELINE_MANIFEST=0|<file>, TOAD_PIPELINE_MANIFEST_OUT=<file>, TOAD_PIPELINE_UNSEEN=0,
+// TOAD_PIPELINE_PREWARM=0, TOAD_PIPELINE_MANIFEST=0|<file>, TOAD_PIPELINE_MANIFEST_OUT=<file>, TOAD_PIPELINE_UNSEEN=1,
 // TOAD_PIPELINE_THREADS=n, TOAD_PIPELINE_PREBUILD_THREADS=n, TOAD_PIPELINE_MODULES=1 and TOAD_PIPELINE_PROGRESS=0.
 #include <cstdint>
 #include <string>
@@ -20,8 +20,10 @@ namespace nx::render {
 // What a draw does when its pipeline is not built yet. In all three, a device with the graphics pipeline library links
 // it at once if the program's shader stages are built (no compile).
 enum class MissingPipeline : uint8_t {
-    closest,  // a worker builds it first; meanwhile the draw takes one built for the same program and targets that
-              // differs only in blend state (where the device can't set that per draw), else it's skipped: no stutter
+    closest,  // while the game loads (the build at start; a program created in the last `load_frames` frames, or
+              // being built for): it waits, behind the loading screen. In play: one built for the same program and
+              // targets that differs only in blend state stands in while a worker builds it, else it waits (and the
+              // state is recorded, built ahead next time). Never skipped
     skip,     // a worker builds it first; the draw is skipped until it's ready (usually a frame or two): no stutter
     wait,     // build it now (or wait for the worker building it): every draw is drawn, a first use may stutter
 };
@@ -36,7 +38,9 @@ struct PipelineOptions {
     bool prewarm = true;            // build ahead at start: the manifest's states and the recorded ones
     bool manifest = true;           // the built-in pipeline manifest (with prewarm)
     std::string manifest_file;      // another manifest to build ahead from instead (empty: the built-in one)
-    bool unseen = true;             // with it: programs the manifest names but no replay drew, in their likeliest state
+    bool unseen = false;            // with it: every program the manifest names but no replay drew, in its likeliest
+                                    // state, at start (else each when the game creates it)
+    uint32_t load_frames = 60;      // frames after the game last created a program that are still its load
     bool prewarm_modules = false;   // a shader module for every program of the shader pack, in the background
     bool progress_bar = true;       // a bar along the bottom of the picture while building ahead
     std::string manifest_out;       // record this run's states into this manifest file (merged with what's in it)
@@ -67,6 +71,11 @@ struct PipelineStats {
     // links made at once).
     uint64_t frames = 0, waited_frames = 0, incomplete_frames = 0;
     double worst_frame_ms = 0, worst_stall_ms = 0;
+    // The same in play (not while the game loads): waits, frames with one, the most a frame waited; the longest frame.
+    uint64_t gameplay_waits = 0, gameplay_waited_frames = 0;
+    double gameplay_waits_ms = 0, worst_gameplay_stall_ms = 0, worst_gameplay_frame_ms = 0;
+    // Programs the game created, and the pipelines (or library stages) built for them as it loaded them.
+    uint64_t programs_created = 0, built_at_load = 0;
     // Building ahead: jobs and time (to the end of the last); the manifest's states, those whose programs the shader
     // pack has; the programs built in their likeliest state.
     uint64_t prebuild_jobs = 0, prebuild_done = 0, manifest_states = 0, manifest_resolved = 0, unseen_built = 0;

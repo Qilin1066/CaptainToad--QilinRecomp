@@ -299,7 +299,11 @@ private:
     VkPipeline closest(const ProgramTemplate& t, const PipelineKey& key);
     void queue_build(GraphicsEntry& e, CompileQueue::Priority priority);
     void optimize_later(GraphicsEntry& e);
-    void prewarm_records(const ProgramTemplate& t);
+    // A program the game just created (announce): its recorded states and its likeliest one built (with the library,
+    // its shader stages), at once, as the game loads.
+    void build_for_load(const ProgramTemplate& t);
+    // The game is loading (main thread): the build at start, or a program created lately or still being built for.
+    bool loading() const;
     void dynamic_lists();
     bool injected_failure();  // fail_layout()
 
@@ -308,6 +312,15 @@ private:
     void prebuild_stages(std::span<const KeyedStage> stages);
     std::atomic<unsigned> prebuild_threads_used_{0};  // (the prebuild thread's; stats() reads it any time)
     bool drawable(const ProgramTemplate& t) const;  // as the draws take it (draw.cpp): else not built ahead
+    // The state a program is likeliest drawn in: the one drawn most by the manifest's programs whose fragment stage
+    // writes the same targets and whose vertex stage reads the same inputs (else the same targets; else the one drawn
+    // most). Set by the prebuild (under mutex_).
+    static uint64_t shape(const ProgramTemplate& t, bool with_inputs);
+    bool likeliest(const ProgramTemplate& t, PipelineDesc& out) const;  // under mutex_
+    PipelineKey key_for(const ProgramTemplate& t, const PipelineDesc& d) const;
+    std::unordered_map<uint64_t, PipelineDesc> likeliest_[2];
+    PipelineDesc likeliest_any_;
+    bool have_likeliest_ = false;
 
     qilin::host::Gpu& gpu_;
     PipelineOptions options_;
@@ -362,6 +375,11 @@ private:
     std::thread prebuild_;
     std::atomic<uint64_t> prebuild_total_{0}, prebuild_done_{0}, prebuild_ns_{0};
     std::atomic<bool> prebuilding_{false};
+    std::atomic<bool> boot_{false};  // the start's own states (compute, the manifest's, the record's) not all built
+    std::atomic<int64_t> load_pending_{0};  // build_for_load jobs not done
+    uint64_t last_created_frame_ = 0;       // main thread
+    bool created_any_ = false;
+    std::atomic<uint64_t> programs_created_{0}, built_at_load_{0};
     uint64_t manifest_states_ = 0, manifest_resolved_ = 0, unseen_built_ = 0;  // set before prebuilding_ goes false
 
     // The manifest being recorded (main thread): each (program, state) once, in the order drawn.
@@ -383,7 +401,7 @@ private:
         double ms() const { return double(ns.load(std::memory_order_relaxed)) / 1e6; }
     };
     Counter graphics_built_, compute_built_, libraries_built_, links_, optimized_, waited_, modules_prewarmed_,
-        pack_indexed_, inline_links_;
+        pack_indexed_, inline_links_, gameplay_waited_;
     std::atomic<uint64_t> failed_{0}, skipped_{0}, substituted_{0}, prewarmed_{0}, recorded_count_{0}, slowest_ns_{0};
     uint64_t record_loaded_ = 0, record_dropped_ = 0, cache_loaded_bytes_ = 0;
     std::atomic<uint64_t> cache_saved_bytes_{0}, saves_{0}, save_ns_{0};
@@ -394,6 +412,9 @@ private:
     uint64_t frames_ = 0, waited_frames_ = 0, incomplete_frames_ = 0;
     uint64_t last_waited_ = 0, last_incomplete_ = 0, last_stall_ns_ = 0;
     double worst_frame_ms_ = 0, worst_stall_ms_ = 0;
+    uint64_t gameplay_waited_frames_ = 0, last_gameplay_waited_ = 0, last_gameplay_ns_ = 0;
+    double worst_gameplay_stall_ms_ = 0, worst_gameplay_frame_ms_ = 0;
+    bool last_frame_loading_ = true;
     std::chrono::steady_clock::time_point last_frame_{};
 };
 

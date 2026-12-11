@@ -93,8 +93,9 @@ the API is the same. A build-time .NET tool is acceptable if CI provides .NET; t
 
 ### 4a. The renderer's pipelines (`runtime/render/include/nx/render/pipelines.hpp`)
 
-The renderer (target `toad_render`) builds every pipeline the game's draws need. The draw thread never waits for
-a compile, on any device. Four things make that so:
+The renderer (target `toad_render`) builds every pipeline the game's draws need. On any device, no draw is
+skipped, and in play no draw waits for a compile: what can't be ready is built while the game boots or loads,
+behind its loading screens. Four things make that so:
 
 - **Fewer pipelines.** Whatever the device can set per draw is left out of the pipeline:
   - Vulkan 1.3's dynamic states;
@@ -108,28 +109,34 @@ a compile, on any device. Four things make that so:
     (named by their shader keys) and the states they are drawn with. It holds no shader code and no game data.
     The states are recorded from replays (`TOAD_PIPELINE_MANIFEST_OUT`). The programs are those, plus every
     program the game's shader archives pair stages into (`tools/gpu/shader_archives.py programs`).
-  - At start, the manifest, this machine's own record and every compute program are built on all cores but one,
-    with a progress bar along the bottom of the picture.
-  - A program the manifest names but no replay drew is built in the state most often drawn by programs like it.
-    With VK_EXT_graphics_pipeline_library, only its shader stages are built, and any state then links at once.
+  - At start, the manifest's states, this machine's own record and every compute program are built on all cores
+    but one, while the game boots, with a progress bar along the bottom of the picture.
+  - Each program the game creates as it loads a level is built at once on a worker, in this machine's recorded
+    states and the state most often drawn by programs like it. With VK_EXT_graphics_pipeline_library only its
+    shader stages are built, and any state then links at once. So the cache grows only with what is played.
+  - `unseen` (`TOAD_PIPELINE_UNSEEN=1`) builds every program the manifest names at start instead, in the
+    background (about 3,300 programs: tens of seconds and some 70 MB of cache).
 - **Kept.** Two files in `<data folder>/pipelines`, named by the device's UUID, carry the work to the next start:
   - `.cache`: the VkPipelineCache. A header names the device and the driver, and gives the file version and a
     checksum.
   - `.keys`: a record of every pipeline state used, under these dynamic states.
 
   A damaged file, another driver's, or one made under other dynamic states is set aside and written whole again.
-- **Never waiting.** A draw whose pipeline isn't built yet is handled in this order:
-  1. With the library and the program's stages built, it is linked on the spot.
-  2. Otherwise its pipeline is compiled first in line on a worker, and the draw uses the built pipeline of the
+- **Never skipped, no wait in play.** A draw whose pipeline isn't built yet is handled in this order:
+  1. With the library and the program's stages built, it is linked on the spot (no compile).
+  2. While the game loads (the build at start runs, a program was created in the last `load_frames` frames, or
+     one is still being built for), the draw waits for it: behind the loading screen, unseen.
+  3. In play, its pipeline is compiled first in line on a worker, and the draw uses the built pipeline of the
      same program that is closest. That one may differ in blend factors, logic op and alpha to coverage only,
      never in which targets blend or which channels are written.
-  3. If there is none, the draw is skipped for the frame or two until its pipeline is in.
+  4. If there is none, the draw waits for its own (counted as a wait in play), and the record has it built
+     ahead at the next start.
 
 Whoever owns these calls them:
 
 | Call | Who | When |
 |---|---|---|
-| `set_pipeline_options` | settings | before `attach`. `missing`: `closest` (the default), `skip` or `wait` (every draw waits for its pipeline: for tests that compare a single frame's pixels); `dynamic_state`; `manifest`, `manifest_file`, `manifest_out`; `unseen`; `progress_bar`; `disk_cache`; `threads`, `prebuild_threads` |
+| `set_pipeline_options` | settings | before `attach`. `missing`: `closest` (the default), `skip` or `wait` (every draw waits for its pipeline: for tests that compare a single frame's pixels); `dynamic_state`; `manifest`, `manifest_file`, `manifest_out`; `unseen`; `load_frames`; `progress_bar`; `disk_cache`; `threads`, `prebuild_threads` |
 | `use_shader_pack(&pack)` | the NVN layer, once it has opened `shaders.pack` (the pack must outlive `detach`) | any time; starts the build ahead. `prewarm_modules` makes a module for every program of the pack too |
 | `pipeline_prebuild()` | overlay, loading screen | the build ahead's progress: done, total, running |
 | `pipeline_stats()` | overlay, logs | counts and times: pipelines built, waited for, skipped, stood in, linked at the draw, built ahead; frames that waited and the worst frame; the manifest's states resolved; the cache's load and save |
@@ -145,7 +152,8 @@ These environment variables override the options:
 | `TOAD_PIPELINE_PREWARM` | `0` |
 | `TOAD_PIPELINE_MANIFEST` | `0` or a file |
 | `TOAD_PIPELINE_MANIFEST_OUT` | a file: record this run's states into it, merged with what it holds |
-| `TOAD_PIPELINE_UNSEEN` | `0` |
+| `TOAD_PIPELINE_UNSEEN` | `1`: build every program the manifest names at start |
+| `TOAD_PIPELINE_LOAD_FRAMES` | `n`: frames after the game last created a program that still count as its load |
 | `TOAD_PIPELINE_THREADS` | `n` |
 | `TOAD_PIPELINE_PREBUILD_THREADS` | `n` |
 | `TOAD_PIPELINE_MODULES` | `1` |

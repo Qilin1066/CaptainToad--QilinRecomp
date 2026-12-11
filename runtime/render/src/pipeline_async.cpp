@@ -317,14 +317,18 @@ void PipelineStore::shutdown() {
     {
         const PipelineStats s = stats();
         std::fprintf(stderr,
-                     "render: pipelines: %llu frames, %llu waited for a compile (%llu waits, worst stall %.2f ms), %llu "
-                     "incomplete; worst frame %.1f ms; built %llu, skipped %llu draws, stood in %llu, linked at the "
-                     "draw %llu; built ahead %llu of %llu in %.2f s; dynamic states %#x\n",
-                     static_cast<unsigned long long>(s.frames), static_cast<unsigned long long>(s.waited_frames),
-                     static_cast<unsigned long long>(s.waited), s.worst_stall_ms,
-                     static_cast<unsigned long long>(s.incomplete_frames), s.worst_frame_ms,
-                     static_cast<unsigned long long>(s.graphics), static_cast<unsigned long long>(s.skipped),
+                     "render: pipelines: %llu frames; waits: %llu while loading, %llu in play (%llu frames, worst %.2f "
+                     "ms); worst frame in play %.1f ms; skipped %llu draws, stood in %llu, linked at the draw %llu; "
+                     "built %llu; programs created %llu (%llu built as they loaded); built ahead %llu of %llu in %.2f "
+                     "s; dynamic states %#x\n",
+                     static_cast<unsigned long long>(s.frames),
+                     static_cast<unsigned long long>(s.waited - s.gameplay_waits),
+                     static_cast<unsigned long long>(s.gameplay_waits),
+                     static_cast<unsigned long long>(s.gameplay_waited_frames), s.worst_gameplay_stall_ms,
+                     s.worst_gameplay_frame_ms, static_cast<unsigned long long>(s.skipped),
                      static_cast<unsigned long long>(s.substituted), static_cast<unsigned long long>(s.inline_links),
+                     static_cast<unsigned long long>(s.graphics), static_cast<unsigned long long>(s.programs_created),
+                     static_cast<unsigned long long>(s.built_at_load),
                      static_cast<unsigned long long>(s.prebuild_done), static_cast<unsigned long long>(s.prebuild_jobs),
                      s.prebuild_ms / 1000.0, s.dynamic_caps);
     }
@@ -488,18 +492,29 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
 }
 
 void PipelineStore::announce(std::span<const ShaderStage> stages) {
-    if (!options_.prewarm || shut_) return;
-    {
-        std::lock_guard lock(mutex_);
-        if (recorded_.empty()) return;
-    }
+    if (shut_) return;
+    programs_created_.fetch_add(1, std::memory_order_relaxed);
+    last_created_frame_ = frames_, created_any_ = true;
+    if (!options_.prewarm) return;
+    // Built at once on a worker while the game loads (its draws come after the load, which waits for them: loading()).
     std::vector<ShaderStage> owned(stages.begin(), stages.end());
-    queue_->push(
+    load_pending_.fetch_add(1, std::memory_order_acq_rel);
+    const bool queued = queue_->push(
         [this, copy = std::move(owned)] {
+            struct Done {
+                std::atomic<int64_t>& n;
+                ~Done() { n.fetch_sub(1, std::memory_order_acq_rel); }
+            } done{load_pending_};
             const ProgramTemplate* t = program(copy);
-            if (t->valid) prewarm_records(*t);
+            if (t->valid) build_for_load(*t);
         },
-        CompileQueue::Priority::later);
+        CompileQueue::Priority::now);
+    if (!queued) load_pending_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+bool PipelineStore::loading() const {
+    if (boot_.load(std::memory_order_acquire) || load_pending_.load(std::memory_order_acquire) > 0) return true;
+    return created_any_ && frames_ - last_created_frame_ < options_.load_frames;
 }
 
 // ---- graphics pipelines -----------------------------------------------------------------------------------------
@@ -535,6 +550,7 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
         optimize_later(*e);
         return e->pipeline;
     }
+    const bool in_play = !loading();
     if (options_.missing != MissingPipeline::wait && !must) {
         // With the library and the program's shader stages built, a link costs no compile: made here and now.
         if (library_ && e->state.load(std::memory_order_acquire) == 0 && shader_parts_built(t, key)) {
@@ -545,25 +561,34 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
                 return e->pipeline;
             }
         }
-        if (!e->queued) {
-            e->queued = true;
-            queue_build(*e, CompileQueue::Priority::now);
-        }
-        if (options_.missing == MissingPipeline::closest)
-            if (VkPipeline c = closest(t, key)) {
-                substituted_.fetch_add(1, std::memory_order_relaxed);
-                return c;
+        // While the game loads, the draw waits (behind its loading screen) for the pipeline below. In play it's
+        // built first in line, and meanwhile the closest one built stands in, or (skip) the draw is skipped.
+        if (options_.missing == MissingPipeline::skip || in_play) {
+            if (!e->queued) {
+                e->queued = true;
+                queue_build(*e, CompileQueue::Priority::now);
             }
-        skipped_.fetch_add(1, std::memory_order_relaxed);
-        waiting = true;
-        return VK_NULL_HANDLE;
+            if (options_.missing == MissingPipeline::closest)
+                if (VkPipeline c = closest(t, key)) {
+                    substituted_.fetch_add(1, std::memory_order_relaxed);
+                    return c;
+                }
+            if (options_.missing == MissingPipeline::skip) {
+                skipped_.fetch_add(1, std::memory_order_relaxed);
+                waiting = true;
+                return VK_NULL_HANDLE;
+            }
+            // Nothing to stand in: drawn after all, waiting for it (the record has it built ahead next time).
+        }
     }
     const auto t0 = Clock::now();
     if (!claim_and_build(*e)) {  // a worker has it: wait for it
         std::unique_lock lock(mutex_);
         built_.wait(lock, [&] { return e->state.load(std::memory_order_acquire) == 2; });
     }
-    waited_.add(ns_since(t0));
+    const uint64_t ns = ns_since(t0);
+    waited_.add(ns);
+    if (in_play) gameplay_waited_.add(ns);
     optimize_later(*e);
     return e->pipeline;
 }
@@ -816,12 +841,15 @@ VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
     const auto t_wait = Clock::now();
     struct Waited {
         PipelineStore& s;
-        bool on;
+        bool on, in_play;
         Clock::time_point t0;
         ~Waited() {
-            if (on) s.waited_.add(ns_since(t0));
+            if (!on) return;
+            const uint64_t ns = ns_since(t0);
+            s.waited_.add(ns);
+            if (in_play) s.gameplay_waited_.add(ns);
         }
-    } waited{*this, draw, t_wait};
+    } waited{*this, draw, draw && !loading(), t_wait};
     int free = 0;
     if (e->state.compare_exchange_strong(free, 1)) {
         const auto t0 = Clock::now();
@@ -860,30 +888,42 @@ VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
 
 // ---- building ahead ---------------------------------------------------------------------------------------------
 
-// The recorded states of this program, queued once (at the lowest priority).
-void PipelineStore::prewarm_records(const ProgramTemplate& t) {
+// A program the game just created, on a worker: this machine's recorded states of it, then the state it's likeliest
+// drawn in (with the library only its shader stages, which any state then links from at once).
+void PipelineStore::build_for_load(const ProgramTemplate& t) {
     std::vector<KeyRecord> records;
     {
         std::lock_guard lock(mutex_);
-        auto it = recorded_.find(t.content);
-        if (it == recorded_.end()) return;
-        records = std::move(it->second);
-        recorded_.erase(it);
+        if (auto it = recorded_.find(t.content); it != recorded_.end()) {
+            records = std::move(it->second);
+            recorded_.erase(it);
+        }
     }
     for (const KeyRecord& r : records) {
+        if (shut_) return;
         if (r.compute) {
-            queue_->push(
-                [this, &t] {
-                    compute(t);
-                    prewarmed_.fetch_add(1, std::memory_order_relaxed);
-                },
-                CompileQueue::Priority::later);
+            compute(t);
+            prewarmed_.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
         bool created = false;
         GraphicsEntry* e = entry(t, r.key, created);
-        if (created) queue_build(*e, CompileQueue::Priority::later);
+        if (claim_and_build(*e)) prewarmed_.fetch_add(1, std::memory_order_relaxed);
     }
+    if (t.compute || !drawable(t) || shut_) return;
+    PipelineDesc d;
+    {
+        std::lock_guard lock(mutex_);
+        if (!likeliest(t, d)) return;
+    }
+    const PipelineKey key = key_for(t, d);
+    if (library_) {
+        if (library_part(1, t, key) && library_part(2, t, key)) built_at_load_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    bool created = false;
+    GraphicsEntry* e = entry(t, key, created);
+    if (claim_and_build(*e)) built_at_load_.fetch_add(1, std::memory_order_relaxed);
 }
 
 PipelineStore::ObjectCounts PipelineStore::object_counts() const {
