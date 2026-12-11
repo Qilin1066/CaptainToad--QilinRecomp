@@ -15,7 +15,8 @@ add_custom_command(OUTPUT ${TOAD_PIPELINE_MANIFEST_CPP}
 
 add_library(toad_render STATIC src/renderer.cpp src/draw.cpp src/debug.cpp src/pipeline.cpp src/texture_data.cpp
             src/pipeline_cache.cpp src/pipeline_async.cpp src/pipeline_key.cpp src/pipeline_prebuild.cpp
-            src/dynamic_state.cpp src/timing.cpp src/memstats.cpp src/memory_pool.cpp ${TOAD_PIPELINE_MANIFEST_CPP})
+            src/dynamic_state.cpp src/timing.cpp src/memstats.cpp src/memory_pool.cpp src/spirv_patch.cpp
+            ${TOAD_PIPELINE_MANIFEST_CPP})
 target_include_directories(toad_render PUBLIC include PRIVATE src)
 target_link_libraries(toad_render PUBLIC qilin_host toad_gpu PRIVATE toad_pacing qilin_warnings)
 

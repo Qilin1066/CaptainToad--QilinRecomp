@@ -670,9 +670,31 @@ Texture* Replayer::use(TextureId id) {
                                d.levels, 1, attachment);
             if (!t.gpu) return nullptr;
         }
+        if (!t.dirty || !t.uploadable) zero_image(t.gpu);
     }
     if (t.dirty) upload(t);
     return &t;
+}
+
+// A new image holds whatever its memory held before (another image's texels: images share MemoryPool blocks), so
+// a target the game reads before drawing all of it (one an effect accumulates into, say) would read that, and
+// differ from run to run. Zeros instead, as fresh guest memory reads. Images with guest texels get theirs by an
+// upload; those that can't be drawn into (compressed formats) are only ever uploaded.
+void Replayer::zero_image(GpuImage& img) {
+    const bool depth = (img.aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+    const VkImageUsageFlags attachment =
+        depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (!(img.usage & attachment) || !(img.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return;
+    end_pass();
+    barrier(img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    const VkImageSubresourceRange range{img.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+    if (depth) {
+        const VkClearDepthStencilValue zero{0.0f, 0};
+        vkCmdClearDepthStencilImage(cur_->cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+    } else {
+        const VkClearColorValue zero{};
+        vkCmdClearColorImage(cur_->cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+    }
 }
 
 void Replayer::upload(Texture& t) {

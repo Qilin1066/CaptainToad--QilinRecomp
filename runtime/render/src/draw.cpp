@@ -907,7 +907,8 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     TargetFormats targets;
     for (size_t k = 0; k < 9; ++k) targets.formats[k] = pass_formats_[k], targets.has[k] = pass_has_[k];
     targets.samples = pass_samples_;
-    const KeyResult made = make_key(desc, targets, p->shared->content.lo, p->shared->content.hi, vs->input_mask, gpu_);
+    const KeyResult made = make_key(desc, targets, p->shared->content.lo, p->shared->content.hi, vs->input_mask,
+                                    p->shared->vs_integer_inputs, gpu_);
     if (made.filled) note(modes, 3, "point and line polygon modes on a device without them: drawn filled");
     if (draw_.depth_clamp && !gpu_.depth_clamp) {
         static int no_clamp = 0;

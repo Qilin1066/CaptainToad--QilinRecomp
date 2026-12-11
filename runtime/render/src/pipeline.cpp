@@ -146,6 +146,7 @@ void Replayer::draw_progress(GpuImage& img) {
     r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     r.imageOffset = {0, int32_t(img.height - h), 0};
     r.imageExtent = {w, h, 1};
+    barrier(img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);  // after the picture's copy into it (a write after a write)
     vkCmdCopyBufferToImage(cur_->cmd, sl.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
 }
 
