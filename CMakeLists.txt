@@ -302,8 +302,8 @@ target_include_directories(qilin_wii_ir_test PRIVATE host/include)
 target_link_libraries(qilin_wii_ir_test PRIVATE qilin_warnings)
 add_test(NAME qilin_wii_ir_test COMMAND qilin_wii_ir_test)
 
-# ---- The runtime's libraries (docs/runtime-interfaces.md): graphics translation and audio ----
-foreach(lib gpu audio)
+# ---- The runtime's libraries (docs/runtime-interfaces.md): graphics translation, audio, input, engine hooks, fonts ----
+foreach(lib gpu audio hid game font)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/${lib}/CMakeLists.txt)
         add_subdirectory(runtime/${lib})
     endif()

@@ -97,6 +97,28 @@ public:
 PCM goes to the family's audio output (`host/include/qilin/host/audio.hpp`); the core connects the two. No `nx::CPU`
 in the library.
 
+## 5a. Input: `runtime/hid/` (target `toad_hid`, namespace `nx::hid`)
+
+`nn::hid` (Npad styles and states, touch screen, six-axis, vibration) and `nn::nfp` answered as "no amiibo". Its
+`NX_HLE` registrations live in the library (they take `nx::CPU&`, section 3); the state behind them comes from the
+family's pad layer (`host/include/qilin/host/pad.hpp`, `display.hpp`) through a plain interface the core sets once:
+
+```cpp
+struct PadSource { virtual ~PadSource() = default; virtual qilin::host::PadState pad(int player) const = 0;
+                   virtual bool touch(float& x, float& y) const = 0; virtual void rumble(int player, float lo, float hi) = 0; };
+void set_pad_source(PadSource*);
+```
+
+Unit tests drive it with a fake `PadSource` and a `nx::CPU` made in the test.
+
+## 5b. Engine hooks and fonts: `runtime/game/`, `runtime/font/` (targets `toad_game`, `toad_font`)
+
+- `runtime/game/`: per-version hook tables of the game's engine (frame pacing, resolution, aspect), **by symbol
+  name** (main has a full symbol table: `nx::find_symbol("_ZN2al15GameFrameworkNx10procFrame_Ev")`), resolved at
+  load; addresses only where a symbol does not reach.
+- `runtime/font/`: `nn::pl` shared fonts (`GetSharedFontAddress/Size/LoadState`, from a font file the player
+  provides or a free fallback) and, if the lifted `nn::fontll` is not kept, its host replacement.
+
 ## 6. Player kit and the runtime's command line
 
 - The kit extracts the player's NSPs (base, 1.3.0 update, add-on content) with the player's keys, or points at an
@@ -119,7 +141,10 @@ in the library.
 | `CMakeLists.txt`, `runtime/include/nx/`, `runtime/src/` (loader, memory, kernel, HLE registry, services, NVN front end), integration | runtime core |
 | `runtime/gpu/` with its own `CMakeLists.txt` and tests | graphics translation |
 | `runtime/audio/` with its own `CMakeLists.txt` and tests | audio |
+| `runtime/hid/` | input |
+| `runtime/game/`, `runtime/font/` | engine |
 | `tools/player-kit/`, `.github/workflows/player-kit*.yml`, arm64 host paths | player kit |
 
-`CMakeLists.txt` adds `runtime/gpu` and `runtime/audio` with `add_subdirectory` when they exist; each library's
+`CMakeLists.txt` adds `runtime/gpu`, `runtime/audio`, `runtime/hid`, `runtime/game` and `runtime/font` with
+`add_subdirectory` when they exist; each library's
 own file declares its target and its tests (`add_test`).
