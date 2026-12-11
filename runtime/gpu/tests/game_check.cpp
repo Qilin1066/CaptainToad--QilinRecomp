@@ -59,7 +59,8 @@ int check_shaders(const fs::path& work) {
     const std::map<std::string, Stage> stages = {{"vertex", Stage::vertex}, {"hull", Stage::tess_control},
                                                  {"domain", Stage::tess_eval}, {"geometry", Stage::geometry},
                                                  {"pixel", Stage::fragment}, {"compute", Stage::compute}};
-    size_t jobs = 0, found = 0, missing = 0, bad = 0, uses = 0, uses_found = 0, pre_raster = 0, remap = 0;
+    size_t jobs = 0, found = 0, missing = 0, bad = 0, uses = 0, uses_found = 0, pre_raster = 0, remap = 0,
+           fragment = 0, colour0 = 0, alpha_test = 0;
     const auto start = std::chrono::steady_clock::now();
     for (const auto& job : read_tsv(work / "jobs" / "jobs.tsv")) {
         if (job.size() < 4) continue;
@@ -100,6 +101,25 @@ int check_shaders(const fs::path& work) {
             if ((i.flags & kHasDepthRemap) && decorated) remap++;
             else std::fprintf(stderr, "%s: no depth remap\n", key.c_str());
         }
+        // Fragment programs with a float colour target 0 carry the alpha test (kHasAlphaTest), and none of them
+        // forces early fragment tests (a discard after an early depth write would keep the depth).
+        if (i.stage == Stage::fragment) {
+            fragment++;
+            const bool float0 = (i.output_mask & 1) && i.output_type(0) == NumericType::float_;
+            const bool tested = i.flags & kHasAlphaTest;
+            bool early = false;
+            for (size_t w = 5; w + 2 < i.spirv.size() && (i.spirv[w] >> 16);) {
+                const uint32_t op = i.spirv[w] & 0xffff, words = i.spirv[w] >> 16;
+                early |= op == 16 && words >= 3 && i.spirv[w + 2] == 9;  // OpExecutionMode EarlyFragmentTests
+                w += words;
+            }
+            colour0 += float0;
+            alpha_test += tested;
+            if (tested != float0 || (tested && early)) {
+                std::fprintf(stderr, "%s: alpha test %s\n", key.c_str(), early ? "with early fragment tests" : "missing");
+                bad++;
+            }
+        }
         const auto want = stages.find(job[1]);
         if (!expected || to_hex(shader_key({code.data(), code_block_size(ctrl.data())})) != key ||
             want == stages.end() || i.stage != want->second || i.spirv.size() < 5 || i.spirv[0] != 0x07230203) {
@@ -109,8 +129,9 @@ int check_shaders(const fs::path& work) {
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     std::printf("shaders: %zu programs (%zu stages), %zu in the pack (%zu stages), %zu not, %zu problems; "
-                "depth remap in %zu of %zu pre-rasterization programs; %.0f ms\n",
-                jobs, uses, found, uses_found, missing, bad, remap, pre_raster, ms);
+                "depth remap in %zu of %zu pre-rasterization programs; alpha test in %zu of %zu fragment programs (%zu with a "
+                "float colour 0); %.0f ms\n",
+                jobs, uses, found, uses_found, missing, bad, remap, pre_raster, alpha_test, fragment, colour0, ms);
     return jobs == 0 || bad || remap != pre_raster ? 1 : 0;
 }
 

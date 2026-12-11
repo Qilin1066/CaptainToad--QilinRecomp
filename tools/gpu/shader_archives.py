@@ -45,7 +45,12 @@ REPO = os.path.realpath(os.path.join(HERE, "..", ".."))
 def inside_repository(path):
     """True if `path` is in this source tree (game data must never be written there). A player kit holds these
     tools as <kit>/gpu, under no repository: nothing to guard there."""
-    return os.path.exists(os.path.join(REPO, ".git")) and os.path.commonpath((os.path.realpath(path), REPO)) == REPO
+    if not os.path.exists(os.path.join(REPO, ".git")):
+        return False
+    try:
+        return os.path.commonpath((os.path.realpath(path), REPO)) == REPO
+    except ValueError:  # another drive (Windows)
+        return False
 
 STAGES = ("vertex", "hull", "domain", "geometry", "pixel", "compute")  # nn::gfx ShaderStage order
 SPH_TYPE = {1: "vertex", 2: "hull", 3: "domain", 4: "geometry", 5: "pixel"}  # SPH word 0 bits 10..13

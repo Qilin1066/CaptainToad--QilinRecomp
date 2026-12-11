@@ -34,11 +34,12 @@ namespace ShaderXlate
             _ => 5,
         };
 
-        public static byte[] Record(ShaderProgramInfo info, byte[] spv, byte[] ctrl, bool debugMode, bool depthRemap = false)
+        public static byte[] Record(ShaderProgramInfo info, byte[] spv, byte[] ctrl, bool debugMode, bool depthRemap = false, bool alphaTest = false)
         {
             List<uint> w = new();
             uint flags = (info.UsesFragCoord ? 1u : 0) | (info.UsesInstanceId ? 2u : 0) | (info.UsesDrawParameters ? 4u : 0) |
-                         (info.UsesRtLayer ? 8u : 0) | (debugMode ? 16u : 0) | (depthRemap ? 32u : 0);
+                         (info.UsesRtLayer ? 8u : 0) | (debugMode ? 16u : 0) | (depthRemap ? 32u : 0) |
+                         (alphaTest ? 64u : 0);
             uint[] words = new uint[spv.Length / 4];
             Buffer.BlockCopy(spv, 0, words, 0, words.Length * 4);
             (uint inMask, ulong inTypes, uint outMask, ulong outTypes) = InterfaceOf(words);
