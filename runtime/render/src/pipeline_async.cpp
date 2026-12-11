@@ -494,12 +494,15 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
 void PipelineStore::announce(std::span<const ShaderStage> stages) {
     if (shut_) return;
     programs_created_.fetch_add(1, std::memory_order_relaxed);
-    // The game makes the same programs again and again (thousands a minute, in play too): only one with stages not
-    // seen before is a load (and has anything to build).
-    std::array<const nx::gpu::ShaderInfo*, 6> infos{};
+    // The game makes the same programs again and again (thousands a minute, in play too, each with its own copies of
+    // the stages): only one whose content wasn't made before is a load (and has anything to build).
+    KeyRecord r;
     for (const ShaderStage& st : stages)
-        if (st.info && size_t(st.info->stage) < 6) infos[size_t(st.info->stage)] = st.info;
-    if (!seen_programs_.insert(infos).second) return;
+        if (st.info && size_t(st.info->stage) < 6) {
+            r.stage_mask |= 1u << size_t(st.info->stage);
+            r.stages[size_t(st.info->stage)] = stage_hash(*st.info);
+        }
+    if (!seen_programs_.insert(program_hash(r)).second) return;
     programs_new_.fetch_add(1, std::memory_order_relaxed);
     last_created_frame_ = frames_, created_any_ = true;
     if (!options_.prewarm) return;
@@ -823,8 +826,11 @@ VkPipeline PipelineStore::build_linked(const ProgramTemplate& t, const PipelineK
     gi.pNext = &lib;
     gi.flags = optimize ? VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT : 0;
     gi.layout = t.layout;
+    // A fast link (often on the draw thread) takes no pipeline cache: it gains nothing from one, and a driver may
+    // hold the cache's lock through another thread's long compile with it.
     VkPipeline pl = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(gpu_.device, cache_, 1, &gi, nullptr, &pl) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(gpu_.device, optimize ? cache_ : VK_NULL_HANDLE, 1, &gi, nullptr, &pl) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
     if (!optimize) links_.add(ns_since(t0));
     return pl;
 }
@@ -925,7 +931,11 @@ void PipelineStore::build_for_load(const ProgramTemplate& t) {
     }
     const PipelineKey key = key_for(t, d);
     if (library_) {
-        if (library_part(1, t, key) && library_part(2, t, key)) built_at_load_.fetch_add(1, std::memory_order_relaxed);
+        // Its shader stages, and the likeliest state's vertex input and output parts: a link at the draw is then
+        // only the link.
+        bool all = true;
+        for (int part : {1, 2, 0, 3}) all = library_part(part, t, key) && all;
+        if (all) built_at_load_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     bool created = false;

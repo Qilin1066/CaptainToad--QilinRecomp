@@ -1078,7 +1078,9 @@ void test_renderer(const std::filesystem::path& folder) {
                 detach();
             }
             report((std::string("built at its load, ") + c.name).c_str(), loaded);
-            expect(loaded.stats.built_at_load == 1 && loaded.stats.programs_new == 1 && loaded.stats.unseen_built == 0,
+            // The first draw can come before its build job runs: it then waits for the pipeline (a loading frame).
+            expect((loaded.stats.built_at_load == 1 || loaded.stats.waited > 0) && loaded.stats.programs_new == 1 &&
+                       loaded.stats.unseen_built == 0,
                    "manifest: a program no run drew built as it loads, nothing else ahead of it");
             expect(loaded.stats.skipped == 0 && loaded.stats.gameplay_waits == 0 && loaded.frames == 1 &&
                        loaded.pixels == loaded_ref.pixels,
