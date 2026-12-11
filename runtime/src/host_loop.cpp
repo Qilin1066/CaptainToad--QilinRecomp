@@ -37,6 +37,13 @@
 #if TOAD_SETTINGS_MENU
 #include <nx/settings/menu.hpp>
 #endif
+#if TOAD_SAVE
+#include <nx/save/import.hpp>
+#include <qilin/path.hpp>
+#if TOAD_SAVE_ASK
+#include <nx/save/ask.hpp>
+#endif
+#endif
 
 #include "process.hpp"
 
@@ -241,6 +248,18 @@ void host_loop(const HostOptions& options) {
 #endif
 #if TOAD_REPLAY
     replay::attach_display();
+#endif
+#if TOAD_SAVE
+    // Before the game mounts its save: a staged import put in place, or on the first start, a save brought in from
+    // an emulator if the player wants it (a message box; without a window, TOAD_IMPORT_SAVE says).
+    if (!replaying) {
+        save::Chooser choose = save::choose_from_environment;
+#if TOAD_SAVE_ASK
+        if (!o.headless) choose = save::message_box_chooser();
+#endif
+        const save::Result r = save::at_startup(qilin::native_path(options.data), save::Environment::current(), choose);
+        if (!r.message.empty()) log("save: %s", r.message.c_str());
+    }
 #endif
     if (options.start) options.start();
     while (display.poll()) {

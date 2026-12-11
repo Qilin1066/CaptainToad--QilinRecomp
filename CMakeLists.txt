@@ -359,7 +359,7 @@ if(TOAD_CORE)
     target_link_libraries(toad_program PUBLIC toad_core PRIVATE qilin_warnings)
     set(TOAD_RUNTIME_LIBRARIES toad_program toad_core)
     foreach(lib toad_gpu toad_render toad_audio toad_hid toad_game toad_font toad_replay toad_settings toad_settings_apply
-                toad_settings_menu)
+                toad_settings_menu toad_save toad_save_ask)
         if(TARGET ${lib})
             string(TOUPPER ${lib} lib_upper)
             target_compile_definitions(toad_program PRIVATE ${lib_upper}=1)
