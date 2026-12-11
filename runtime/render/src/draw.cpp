@@ -297,6 +297,7 @@ VkDescriptorSet Replayer::allocate_set(VkDescriptorSetLayout layout) {
 // The handle a texture or image binding reads: from the bound handles (c[2]) or the game's uniform buffer.
 uint64_t Replayer::handle(Stage s, uint32_t bank, uint32_t word, uint32_t element, bool image) const {
     const size_t st = std::min<size_t>(size_t(s), 5);
+    if (bank == 0xFFFFFFFF) bank = 2;  // the translator's "bound texture" slot (-1): the bound handles, c[2]
     if (bank == 2) {
         const uint32_t n = (word >= 8 ? (word - 8) / 2 : 0) + element;
         if (image) return n < 8 ? draw_.images[st][n] : 0;
@@ -553,13 +554,17 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
     const char* outcome =
         draw_body(nvn_topology, count, instances, first, first_instance, indices, index_type, base_vertex);
     if (!trace_on_ || targets_.colors.empty() || !targets_.colors[0]) return;
+    if (outcome[0] == 'd')  // drawn: counted against its targets, for the present trace
+        for (TextureId id : targets_.colors)
+            if (auto t = textures().find(id); id && t != textures().end()) ++t->second.draws;
     auto t = textures().find(targets_.colors[0]);
     if (t == textures().end() || !t->second.desc.window) return;
     const uint64_t presents = inbox().presents.load(std::memory_order_relaxed);
     if (traced_ >= 8 && (presents & (presents - 1)) != 0) return;
     if (traced_ >= 8 && presents == traced_present_) return;
     ++traced_, traced_present_ = presents;
-    std::string line = "render trace @" + std::to_string(presents) + ": window draw " + outcome;
+    std::string line = "render trace @" + std::to_string(presents) + ": window draw " + outcome + " into " +
+                       std::to_string(targets_.colors[0]);
     char buf[256];
     std::snprintf(buf, sizeof buf, "; program %llx topology %u count %u instances %u first %u index type %u base %d",
                   static_cast<unsigned long long>(draw_.program), nvn_topology, count, instances, first,
@@ -586,7 +591,7 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
                                   u.slot == 0 || u.slot == 2 ? "made here" : data ? "bound" : "UNBOUND",
                                   static_cast<unsigned long long>(size));
                     line += buf;
-                    for (uint64_t w = 0; data && w < 16 && (w + 1) * 4 <= size; ++w) {
+                    for (uint64_t w = 0; data && w < 20 && (w + 1) * 4 <= size; ++w) {
                         std::snprintf(buf, sizeof buf, " %g", double(ld<float>(data + 4 * w)));
                         line += buf;
                     }

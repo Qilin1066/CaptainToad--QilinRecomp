@@ -133,6 +133,7 @@ struct Texture {
     bool dirty = false;       // guest texels newer than the image's
     bool uploadable = false;  // the image is in the format the guest data is in
     bool drawn = false;       // the GPU wrote it (target, copy destination, storage image): newer than guest memory
+    uint64_t draws = 0;       // TOAD_RENDER_TRACE: draws into it since it was last presented
 };
 
 // TOAD_RENDER_STATS=1: what the replay did with the draws, logged at power-of-two presents (since the last log).
@@ -362,7 +363,7 @@ private:
     std::array<uint64_t, kStatCount> stats_{};
     bool stats_on_ = false;
     bool trace_on_ = false;  // TOAD_RENDER_TRACE
-    uint64_t traced_ = 0, traced_present_ = 0;
+    uint64_t traced_ = 0, traced_present_ = 0, presents_seen_ = 0;
     void log_stats(uint64_t presents);
 
     std::array<GpuImage, 2> shown_{};
