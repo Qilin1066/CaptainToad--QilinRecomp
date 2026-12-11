@@ -92,6 +92,24 @@ Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(disp
     stats_on_ = stats && *stats && *stats != '0';
     const char* trace = std::getenv("TOAD_RENDER_TRACE");
     trace_on_ = trace && *trace && *trace != '0';
+    // Lists of hex ids (TOAD_RENDER_WATCH=7000000000000003,...) and id@present (TOAD_RENDER_DUMP=...@256,...).
+    if (const char* w = std::getenv("TOAD_RENDER_WATCH"))
+        for (const char* p = w; *p;) {
+            char* end = nullptr;
+            const uint64_t id = std::strtoull(p, &end, 16);
+            if (end == p) break;
+            watch_.push_back(id);
+            p = *end == ',' ? end + 1 : end;
+        }
+    if (const char* d = std::getenv("TOAD_RENDER_DUMP"))
+        for (const char* p = d; *p;) {
+            char* end = nullptr;
+            const uint64_t id = std::strtoull(p, &end, 16);
+            if (end == p || *end != '@') break;
+            const uint64_t at = std::strtoull(end + 1, &end, 10);
+            dumps_.push_back({id, at});
+            p = *end == ',' ? end + 1 : end;
+        }
     auto pci = vk<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = gpu_.family;
@@ -596,6 +614,7 @@ void Replayer::clear_color(const ClearColor& c) {
     if ((c.mask & 0xF) != 0xF) return masked_clear(c.index, c.rgba, c.mask & 0xF);
     if (!begin_pass() || !pass_has_[c.index]) return;
     ++stats_[kClears];
+    trace_event("clear colour", targets_.colors[c.index]);
     const VkRect2D rect = clear_rect();
     if (rect.extent.width == 0) return;
     const Texture& t = textures().at(targets_.colors[c.index]);
@@ -616,6 +635,7 @@ void Replayer::clear_color(const ClearColor& c) {
 void Replayer::clear_depth_stencil(const ClearDepthStencil& c) {
     if (!targets_.depth || !begin_pass() || !pass_has_[8]) return;
     ++stats_[kClears];
+    trace_event("clear depth", targets_.depth);
     const Texture& t = textures().at(targets_.depth);
     VkImageAspectFlags aspect = 0;
     if (c.clear_depth) aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -648,6 +668,7 @@ void Replayer::copy(const CopyTexture& c) {
     Texture* s = use(c.src);
     Texture* d = use(c.dst);
     if (d) d->drawn = true;
+    trace_event("copy", c.dst);
     ++stats_[kCopies];
     if (!s || !d) return;
     GpuImage& si = s->gpu;
@@ -717,7 +738,7 @@ void Replayer::present(TextureId id, uint64_t ticket) {
         return;
     }
     if (trace_on_ && (traced_ < 8 || (presents_seen_ & (presents_seen_ + 1)) == 0))
-        std::fprintf(stderr, "render trace: present %llu of texture %llu: %llu draws into it since its last present\n",
+        std::fprintf(stderr, "render trace: present %llu of texture %llx: %llu draws into it since its last present\n",
                      static_cast<unsigned long long>(presents_seen_ + 1), static_cast<unsigned long long>(id),
                      static_cast<unsigned long long>(t->draws));
     ++presents_seen_;
@@ -751,6 +772,7 @@ void Replayer::present(TextureId id, uint64_t ticket) {
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rr);
     }
     barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    record_dumps(presents_seen_);  // (this present's number)
     PresentFrame shown{dst.image, dst.view, dst.width, dst.height, format};
     if (g_present_filter) shown = g_present_filter(cur_->cmd, shown);  // (FXAA, the area downscale: runtime/post)
     submit_frame(ticket);
@@ -760,6 +782,7 @@ void Replayer::present(TextureId id, uint64_t ticket) {
     const uint64_t count = inbox().presents.fetch_add(1, std::memory_order_release) + 1;
     if (stats_on_ && (count & (count - 1)) == 0) log_stats(count);
     shown_next_ ^= 1;
+    if (!pending_dumps_.empty()) write_dumps();
     begin_frame();
 }
 
