@@ -62,19 +62,21 @@ inline constexpr float kAspect169 = 16.0f / 9.0f;
 
 // What the game is asked to draw for a display. The game's own numbers (al::GameFrameworkNx::initAgl from
 // Application::init): a 1920x1080 virtual screen for layouts, a 1920x1080 frame buffer docked, 1280x720 handheld.
+inline constexpr uint32_t kDockedHeight = 1080, kHandheldHeight = 720;
 struct DisplayPlan {
-    uint32_t width = 1920, height = 1080;  // the docked frame buffer
+    uint32_t width = 1920, height = 1080;  // the frame buffer (docked, or handheld for a handheld plan)
     float aspect = kAspect169;             // for the 3D projections (Hor+: the vertical field of view is kept)
     bool wide = false;                     // wider than 16:9
 };
 
 // `display_aspect`: the window's width / height (0 or near 16:9: the game's own); narrower than 16:9 keeps 16:9
-// (letterboxed by the presenter). `scale`: the frame buffer's height in units of 1080 (1 = the game's own).
-inline DisplayPlan plan_display(float display_aspect, float scale = 1.0f) {
+// (letterboxed by the presenter). `scale`: the frame buffer's height in units of the game's own (`base_height`:
+// 1080 docked, 720 handheld; 1 = the game's own size).
+inline DisplayPlan plan_display(float display_aspect, float scale = 1.0f, uint32_t base_height = kDockedHeight) {
     DisplayPlan p;
     scale = std::clamp(scale, 0.25f, 4.0f);
     const float aspect = display_aspect > kAspect169 * 1.01f ? std::min(display_aspect, 4.0f) : kAspect169;
-    p.height = uint32_t(std::lround(1080.0f * scale)) & ~1u;
+    p.height = uint32_t(std::lround(float(base_height) * scale)) & ~1u;
     p.width = uint32_t(std::lround(float(p.height) * aspect)) & ~1u;
     p.aspect = aspect;
     p.wide = aspect > kAspect169 * 1.01f;
