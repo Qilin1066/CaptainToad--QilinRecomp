@@ -1,0 +1,89 @@
+@TITLE@ QilinRecomp for Linux (x86-64 and ARM64)
+======================================================================
+
+@IF DEVELOPMENT@
+Development build. Identifying and extracting your game files, and building
+the game from them, are under test; the game itself is still in bring-up.
+@ELSE@
+@TITLE@ (@STUDIO@), recompiled to run natively: the game's own code
+translated into C++ and compiled for your computer, drawn with Vulkan.
+@END@
+
+No game data and no keys are included. You need:
+- your own copy of @RELEASE@,
+  as NSP files dumped from your Nintendo Switch (the game, the update and,
+  if you have it, the add-on content);
+- your own console's keys: prod.keys, and title.keys for eShop copies,
+  dumped from the same console.
+Put the NSP files in one folder, with prod.keys and title.keys in it or in a
+folder named keys inside it. (Keys already in ~/.switch or in an emulator's
+keys folder are found there too.) The keys are only read, where they are,
+while your game files are extracted; they are never copied, saved or sent
+anywhere, and nothing written from them holds them.
+
+Already extracted the game? Choose that folder instead: exefs (the 1.3.0
+update's main, sdk, ...) with romfs beside it (the update's RomFS applied
+over the game's), and any add-on content in aoc/<title ID>.
+
+
+@IF DEVELOPMENT@
+Development launcher
+--------------------
+@ELSE@
+Playing
+-------
+@END@
+1. Unpack the download anywhere (tar xzf, or your file manager). Building
+   the game needs about 12 GB free.
+2. Open the folder and double-click "Play @TITLE@" (or run it from a
+   terminal: ./"Play @TITLE@").
+3. Click "Choose your game files" and pick the folder described above, or
+   drag it onto the window. It tells you straight away if something is
+   missing: the update, the keys, or another version.
+4. Wait for the first build: the game is extracted, its code recompiled and
+   compiled with the zig compiler that comes with this download. It takes a
+   while (half an hour or more on a slower computer). Your game files never
+   leave your computer.
+5. Click Play. The window hides while the game runs. "Add to the
+   applications menu" adds Play @TITLE@ to your desktop's menu.
+
+After that, the launcher remembers your folder, and Play starts the game
+straight away. After an update it builds the game again first, recompiling
+only what changed.
+
+The game's output is in work/run.log and work/run-errors.log, and the
+build's in work/build.log. Send them when reporting a problem.
+
+Needs: 64-bit Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
+Fedora 36, SteamOS 3 and their like), x86-64 or ARM64, 8 GB of memory (16
+recommended), X11 or Wayland, and a Vulkan 1.3 driver (Mesa 23 or newer,
+or NVIDIA's).
+
+Settings and saves
+------------------
+Settings and saves are kept in ~/.local/share/qilin/@GAME@, with the folder you chose and the
+build's cache of compiled files (build-cache). The game's log is there too.
+TOAD_SAVE_DIR, if set, names another folder for them.
+
+
+What's in here
+--------------
+Play @TITLE@        chooses your game files, builds the game (once) and starts it
+kit/qilin          reads your NSP files with your keys (identify, extract)
+                    and runs the lifter
+kit/lift, python
+                    the lifter, which turns the game's code (main and sdk)
+                    into C++, and the Python it runs on
+kit/lib, include   the prebuilt rest of the game: its runtime, the renderer,
+                    sound, the window and controls (SDL3), the menu (Dear ImGui)
+kit/toolchain    zig, a C++ compiler (Clang) with its C++ library
+kit/files.txt      every file this release holds: the launcher removes from
+                    kit and LICENSES whatever it doesn't name (left by an
+                    older version unpacked over this one)
+LICENSES            the licences of everything included
+
+Nothing here is Nintendo's. @TITLE@ belongs to Nintendo; this is an
+unofficial fan project, not affiliated with or endorsed by Nintendo. Built
+from your own game files: keep what the build makes for yourself.
+
+Source: https://github.com/@REPO@

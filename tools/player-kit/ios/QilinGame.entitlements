@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The game's entitlements (QilinGame.xcconfig's CODE_SIGN_ENTITLEMENTS).
+     The Switch's address space is mapped at fixed addresses from NX_BASE
+     (runtime/include/nx/cpu.h: 0x3_0000_0000 on Apple systems), several GB of
+     it: iPadOS maps that far only with Extended Virtual Addressing. The
+     increased memory limit lets the game use more of the iPad's memory. Apple
+     likely offers neither to a free Apple ID (Personal Team), so the app needs
+     a paid Apple Developer Program team (the iOS kit's entitlements_required). -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
+	<true/>
+	<key>com.apple.developer.kernel.increased-memory-limit</key>
+	<true/>
+</dict>
+</plist>

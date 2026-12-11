@@ -1,0 +1,155 @@
+name: Linux downloads
+
+# Builds each game's Linux downloads (tools/player-kit/package-linux.sh),
+# x86-64 and ARM64 (the Raspberry Pi's), each on its own processor: on every
+# push, as artifacts to check; on a game's release tag (tools/game.conf's
+# TAG_PREFIX and X.Y.Z), attached to that tag's GitHub Release as
+# <Package>-X.Y.Z-linux-x86_64.tar.gz and -linux-arm64.tar.gz. Built on
+# Ubuntu 22.04, whose glibc (2.35) is the oldest the downloads run on. No
+# game data and no keys are used or included: players extract the game from
+# their own NSP files with their own keys, and lift and build it with the
+# bundled tools. The games are tools/game.conf's (tools/player-kit/game-info.sh).
+on:
+  push:
+    branches: ['**']
+    tags: ['v[0-9]*', '*-v[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: write   # to create the release and attach the downloads
+
+env:
+  ZIG_VERSION: "0.17.1"   # the compiler the downloads bundle (MIT), checked against ziglang.org's index
+  ZIG_X86_64_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+  ZIG_AARCH64_SHA256: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+  # The Python the lifter runs on (python-build-standalone, PSF licence),
+  # pinned and checked: CPython 3.12.16, release 20261210, install_only_stripped.
+  PBS_RELEASE: "20261210"
+  PBS_PYTHON: "3.12.16"
+  PBS_X86_64_SHA256: 05c0406598a6c779949accd76e08e45a324791d461a3770c6966c07030b5718d
+  PBS_AARCH64_SHA256: 7a359eb34907c3423a78367f0dd7f5f50c5ecc6d854a29647afc227ef50dd02c
+  GLIBC_FLOOR: "2.35"     # Ubuntu 22.04's: the smoke test fails anything that needs newer
+
+# A newer push to a branch replaces the run before it. A tag's run (a release) and main's are
+# never cancelled or dropped: each has a group of its own (in a shared group a waiting run is
+# dropped when a newer one arrives, even without cancel-in-progress).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
+  cancel-in-progress: true
+
+jobs:
+  # Which games this run builds: a tag, its own game's; otherwise every game.
+  games:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      games: ${{ steps.games.outputs.games }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: games
+        run: echo "games=$(sh tools/player-kit/game-info.sh games)" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: games
+    if: needs.games.outputs.games != '[]'
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        game: ${{ fromJSON(needs.games.outputs.games) }}
+        target:
+          - { arch: x86_64, zig: x86_64, runner: ubuntu-22.04 }
+          - { arch: arm64, zig: aarch64, runner: ubuntu-22.04-arm }
+    name: ${{ matrix.game }} linux-${{ matrix.target.arch }}
+    runs-on: ${{ matrix.target.runner }}
+    env:
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/../zig-cache
+      ZIG_LOCAL_CACHE_DIR: ${{ github.workspace }}/../zig-cache
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # the tags, for the version of an untagged build
+      - name: The game (tools/game.conf)
+        env:
+          GAME: ${{ matrix.game }}
+        run: sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
+      - name: Annotate compiler messages
+        run: echo "::add-matcher::.github/matchers/compilers.json"
+      - name: Build tools and SDL3's headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build python3-pip binutils
+          # What SDL3 builds against (it loads them at run time): without X11 or Wayland it refuses to configure.
+          sudo apt-get install -y -qq libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
+            libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+          # CMake 3.25 or later (22.04's own is 3.22), the same on both processors.
+          python3 -m pip install --user --quiet cmake==3.31.6
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Get zig (pinned, checked)
+        env:
+          ZIG_ARCH: ${{ matrix.target.zig }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          name="zig-$ZIG_ARCH-linux-$ZIG_VERSION"
+          curl -sSfL --retry 3 --retry-all-errors -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+          if [ "$ZIG_ARCH" = x86_64 ]; then sum=$ZIG_X86_64_SHA256; else sum=$ZIG_AARCH64_SHA256; fi
+          echo "$sum  zig.tar.xz" | sha256sum -c
+          tar xJf zig.tar.xz
+          echo "ZIG_DIR=$PWD/$name" >> "$GITHUB_ENV"
+          if [ "$ZIG_ARCH" = x86_64 ]; then sum=$PBS_X86_64_SHA256; else sum=$PBS_AARCH64_SHA256; fi
+          curl -sSfL --retry 3 --retry-all-errors -o python.tar.gz \
+            "https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_RELEASE/cpython-$PBS_PYTHON%2B$PBS_RELEASE-$ZIG_ARCH-unknown-linux-gnu-install_only_stripped.tar.gz"
+          echo "$sum  python.tar.gz" | sha256sum -c
+          echo "PYTHON_ARCHIVE=$PWD/python.tar.gz" >> "$GITHUB_ENV"
+          "$PWD/$name/zig" version
+          ldd --version | head -1
+      - name: Package
+        env:
+          ARCH: ${{ matrix.target.arch }}
+        run: |
+          # A release tag's version must be CMakeLists.txt's; an untagged build's is git describe's (X.Y.Z-N-gHASH).
+          version="$(sh tools/player-kit/game-info.sh version "$GAME")"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          tarball="$PACKAGE-$version-linux-$ARCH.tar.gz"
+          echo "TARBALL=$tarball" >> "$GITHUB_ENV"
+          BUILD_DIR="$PWD/build-player-kit-linux" tools/player-kit/package-linux.sh "$GAME" "$version" "$PWD/$tarball"
+      # The launcher's build test and its portable parts, built with the bundled
+      # zig; the launcher's rebuild when the kit's CPU flags change; and qilin's
+      # own tests (AES, the NSP reader, identify and extract) with it.
+      - name: Launcher and recompiler tests (zig)
+        run: |
+          cmake --build build-player-kit-linux --target qilin_launcher_cleanup_test qilin_launcher_test qilin_launcher_build_test qilin_launcher_stub qilin_arm64_upgrade_test qilin_tests --parallel
+          ctest --test-dir build-player-kit-linux -R 'qilin_launcher|qilin_arm64_upgrade|qilin_tests' --output-on-failure
+      # On ARM64, the compiled programs also run under QEMU's Cortex-A53 (no SVE or LSE).
+      - name: Smoke test (the unpacked download)
+        env:
+          QILIN_ARM64_BASELINE_TEST: ${{ matrix.target.arch == 'arm64' && '1' || '0' }}
+        run: |
+          if [ "$QILIN_ARM64_BASELINE_TEST" = 1 ]; then sudo apt-get install -y -qq qemu-user; fi
+          tools/player-kit/smoke-linux.sh "$TARBALL" "$GLIBC_FLOOR"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-${{ env.VERSION }}-linux-${{ matrix.target.arch }}
+          path: ${{ env.TARBALL }}
+          retention-days: 14
+          if-no-files-found: error   # a missing download fails the run, not a warning
+      # The release may already be there (the Windows or macOS download's
+      # workflow made it), or be made by one of them at the same moment:
+      # upload if it exists, else create it, and once more after a pause if
+      # that lost the race.
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          command -v gh > /dev/null || sudo apt-get install -y -qq gh
+          attach() {
+            if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+              gh release upload "$GITHUB_REF_NAME" "$TARBALL" --clobber
+            else
+              gh release create "$GITHUB_REF_NAME" "$TARBALL" --title "$TITLE QilinRecomp $VERSION" \
+                --notes "To play on Windows: download $PACKAGE-$VERSION-windows-x64.zip below, unzip it, open the folder and double-click Play $TITLE.exe. On Linux: $PACKAGE-$VERSION-linux-x86_64.tar.gz, or -linux-arm64.tar.gz for ARM computers such as a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS only); unpack it and double-click Play $TITLE. Choose your game files (or drag the folder onto the window); the first start extracts the game and builds it, which takes a while. You need your own copy of the game, $DISC, as NSP files (the game, its 1.3.0 update and any add-on content) in one folder with your own console's prod.keys and title.keys (in it or in a keys folder inside it); or the game already extracted. The keys are only read where they are, never copied. Changes: $CHANGELOG."
+            fi
+          }
+          attach || { sleep 20; attach; }

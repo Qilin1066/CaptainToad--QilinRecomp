@@ -1,0 +1,66 @@
+// Whether the player's data (a disc image, an extracted disc's folder, a ROM
+// set) is what this download builds from. The launcher checks only that it
+// is the right kind of thing (a file with one of game.txt's extensions, or a
+// folder, or either with input = either); what it is, the project's recompiler says: game.txt's `identify`
+// command (by default `qilin identify <path> --json`), whose contract is in
+// ADOPTING.md. It prints one JSON object
+//
+//   {"ok": true|false, "title": "...", "id": "...", "version": "...", "message": "..."}
+//
+// and exits 0 when it is the supported build, 3 when it can be read but
+// isn't (the message names what it is and what's needed), 2 when it can't
+// be read at all.
+#pragma once
+
+#include <expected>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "kit.hpp"
+
+namespace qilin::launcher {
+
+struct InputCheck {
+    bool ok = false;
+    std::string message;  // plain words for the player, either way
+    std::string title, id, version;  // what the recompiler says it is (may be empty)
+};
+
+// Whether `path` has one of game.txt's extensions (any, if it names none).
+bool input_name_ok(const Kit& kit, const std::filesystem::path& path);
+
+// Runs game.txt's `identify` on `input` (in work/, its answer kept in
+// work/logs/identify.json).
+InputCheck check_input(const Kit& kit, const std::filesystem::path& input);
+
+// Which of a download's games `input` is (several games, or one): each
+// game's identify in turn, `preferred` first (the game whose "Choose" the
+// player used; -1 for a disc dropped onto the window), until one says it is
+// its build. `game` is that one's index in `kits` and `check` its answer; or
+// -1, and `check` says why not: the preferred game's answer, a download of
+// one game's own answer as it was, or for a dropped disc what it is and
+// which of the download's games it would have to be (the one of the same
+// name, if one is: "Wii Sports (Europe)" for "Wii Sports (USA)").
+struct Routed {
+    int game = -1;
+    InputCheck check;
+};
+Routed identify_input(const std::vector<Kit>& kits, const std::filesystem::path& input, int preferred = -1);
+// The message for a dropped disc that none of `kits` builds from, given
+// what one game's identify said it is (title, id, version).
+std::string not_any_of(const std::vector<Kit>& kits, const InputCheck& what);
+
+// game.txt's library_scan: the discs in a folder (and its subfolders), found
+// by the recompiler in one run, `{qilin} library <folder> --json`, which
+// prints {"message": "...", "discs": [{"game": "<game>", "path": "<absolute
+// path>"}, ...]} and exits 0 (else its message says why). `game` is the
+// game whose data the disc is (a game of the download, or another the
+// recompiler knows, which the launcher ignores).
+struct LibraryDisc {
+    std::string game;
+    std::filesystem::path path;
+};
+std::expected<std::vector<LibraryDisc>, std::string> scan_library(const Kit& kit, const std::filesystem::path& folder);
+
+}  // namespace qilin::launcher
