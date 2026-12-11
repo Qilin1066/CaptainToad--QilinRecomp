@@ -15,6 +15,8 @@
 #   <Package>/kit/  qilin, lib/lib<game>_kit.a, include/, build-flags.txt,
 #                   game.txt, files.txt, VERSION, icon.png,
 #                   python/ and lift/ (the lifter on its Python: kit-python.sh),
+#                   bin/shader_xlate, gpu/, switch/ (the shader translator:
+#                   kit-shaders.sh),
 #                   toolchain/zig/ (the zig release, less other systems' C libraries)
 # Nothing in it is made from the game: the player's computer extracts the
 # game from their own NSP files with their own keys, lifts its code and
@@ -25,6 +27,8 @@
 #   ZIG_DIR          the unpacked zig release for this processor (pinned by the workflow)
 #   PYTHON_ARCHIVE   python-build-standalone's install_only_stripped archive
 #                    for this processor (pinned by the workflow)
+#   SHADER_XLATE     tools/gpu/publish_translator.py's output folder (its
+#                    linux-x64 or linux-arm64, by this processor: kit-shaders.sh)
 #   BUILD_DIR      where to build (default build-player-kit-linux)
 #   CMAKE_EXTRA    more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
@@ -63,6 +67,8 @@ cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$build" --target qilin qilin_launcher "${game}_kit" "${game}_kit_link_check" --parallel
 cmake --install "$build" --component "$game" --prefix "$pkg"
 "$here/kit-python.sh" "${PYTHON_ARCHIVE:?set PYTHON_ARCHIVE}" "$pkg/kit" python "$build"
+case "$(uname -m)" in aarch64 | arm64) xlate_rid=linux-arm64 ;; *) xlate_rid=linux-x64 ;; esac
+"$here/kit-shaders.sh" "${SHADER_XLATE:?set SHADER_XLATE}" "$pkg/kit" "$build" "$xlate_rid"
 
 cp "$build/qilin_launcher" "$pkg/Play $TITLE"
 chmod 755 "$pkg/Play $TITLE" "$pkg/kit/qilin"

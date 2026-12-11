@@ -2,15 +2,24 @@
 """Build the shader pack: every Maxwell program of the player's game translated to SPIR-V, ahead of time.
 
   python tools/gpu/build_shader_cache.py --romfs <dir> [--exefs <dir>] --work <dir> [--out <pack>]
-         [--threads 2] [--dotnet <exe>] [--ryubing <source dir>] [--spirv-val <exe>]
+         [--threads 2] [--translator <exe> | --dotnet <exe> [--ryubing <source dir>]] [--spirv-val <exe>]
+         [--all-romfs] [--clean]
+
+With --translator (the player kit's way): the self-contained executable tools/gpu/publish_translator.py makes,
+and only steps 4 and 5 below run, with no .NET on the machine. Without it, the translator is built from source:
 
 Steps, each skipped when its output is already there and newer than its inputs:
   1. the Ryubing source at the pinned commit (downloaded and checked against its SHA-256, or --ryubing);
   2. a copy of the three projects the translator needs, with tools/gpu/shader_xlate/patches/*.patch applied
      (git apply; the download itself is never modified);
   3. the translator tool (dotnet build, Release) from tools/gpu/shader_xlate;
-  4. the job directory: tools/gpu/shader_archives.py over the RomFS (and the ExeFS NSOs);
+  4. the job directory: tools/gpu/shader_archives.py over the RomFS's shader folders (--all-romfs: every file,
+     minutes longer, to check that no other folder holds programs) and the ExeFS NSOs;
   5. shader_xlate over the jobs: <work>/shaders.pack (or --out), results.tsv and summary.txt.
+
+The pack is not rebuilt when <out>.stamp says it was made from the same files by the same translator and tools
+(sizes and times of the shader folders' files and the ExeFS, the translator's SHA-256, these scripts), so the
+player kit's step costs nothing on a rebuild. --clean removes the job directory once the pack is written.
 
 This runs where the game is installed (the player kit's build step), because the shaders are the player's game
 data: neither the jobs nor the pack ever enter the repository. The runtime reads the pack and needs no .NET.
@@ -19,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -66,7 +76,10 @@ def fetch_ryubing(work):
             m.name = parts[1]
             if m.issym() or m.islnk() or ".." in m.name.split("/"):
                 continue
-            t.extract(m, dest, filter="data")
+            try:
+                t.extract(m, dest, filter="data")
+            except TypeError:  # Python before 3.11.4 / 3.10.12: no filters (the checks above still hold)
+                t.extract(m, dest)
     return dest
 
 
@@ -109,6 +122,24 @@ def build_tool(dotnet, ryubing, work):
     return dll
 
 
+def stamp_of(a, translator):
+    """What the pack depends on, as text: the inputs' sizes and times, the translator, these tools."""
+    sys.path.insert(0, HERE)
+    import shader_archives as sa  # noqa: E402
+    files = {}
+    roots = [a.romfs] if a.all_romfs else [os.path.join(a.romfs, d) for d in sa.SHADER_DIRS]
+    for root in roots + ([a.exefs] if a.exefs else []):
+        for dirpath, _, names in os.walk(root):
+            for n in names:
+                st = os.stat(os.path.join(dirpath, n))
+                files[os.path.relpath(os.path.join(dirpath, n), a.romfs).replace(os.sep, "/")] = [st.st_size, st.st_mtime_ns]
+    digest = hashlib.sha256()
+    for f in [translator[-1]] + [os.path.join(HERE, n) for n in ("build_shader_cache.py", "shader_archives.py")]:
+        digest.update(open(f, "rb").read())
+    return json.dumps({"tools": digest.hexdigest(), "spirv_val": bool(a.spirv_val), "retry": not a.no_retry,
+                       "files": files}, sort_keys=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--romfs", required=True)
@@ -116,31 +147,53 @@ def main():
     ap.add_argument("--work", required=True)
     ap.add_argument("--out")
     ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--translator", help="a published shader_xlate executable: no .NET SDK, no build")
+    ap.add_argument("--all-romfs", action="store_true", help="scan every RomFS file, not just the shader folders")
+    ap.add_argument("--clean", action="store_true", help="remove the job directory once the pack is written")
     ap.add_argument("--dotnet", default=shutil.which("dotnet") or "dotnet")
     ap.add_argument("--ryubing", help="an unpacked Ryubing source tree at the pinned commit, instead of downloading")
     ap.add_argument("--spirv-val")
     ap.add_argument("--no-retry", action="store_true")
     a = ap.parse_args()
     work = os.path.realpath(a.work)
-    if os.path.commonpath((work, REPO)) == REPO:
+    sys.path.insert(0, HERE)
+    import shader_archives as sa  # noqa: E402
+    if sa.inside_repository(work):
         sys.exit(f"the work folder holds game data and must be outside the repository: {work}")
     os.makedirs(work, exist_ok=True)
-    if os.path.exists(a.dotnet):
-        a.dotnet = os.path.abspath(a.dotnet)
-    src = os.path.realpath(a.ryubing) if a.ryubing else fetch_ryubing(work)
-    ryubing = patched_copy(src, work)
-    dll = build_tool(a.dotnet, ryubing, work)
+    if a.translator:
+        translator = [os.path.realpath(a.translator)]
+        if not os.path.isfile(translator[0]):
+            sys.exit(f"no translator at {translator[0]}")
+    else:
+        if os.path.exists(a.dotnet):
+            a.dotnet = os.path.abspath(a.dotnet)
+        src = os.path.realpath(a.ryubing) if a.ryubing else fetch_ryubing(work)
+        ryubing = patched_copy(src, work)
+        translator = [a.dotnet, build_tool(a.dotnet, ryubing, work)]
+    out = os.path.realpath(a.out) if a.out else os.path.join(work, "shaders.pack")
+    stamp = stamp_of(a, translator)
+    if os.path.isfile(out) and os.path.isfile(out + ".stamp") and open(out + ".stamp").read() == stamp:
+        print(f"{out} is up to date")
+        return
     jobs = os.path.join(work, "jobs")
+    if os.path.isfile(out):  # made from other files or tools: its jobs may be stale too
+        shutil.rmtree(jobs, ignore_errors=True)
     if not os.path.isfile(os.path.join(jobs, "jobs.tsv")):
         cmd = [sys.executable, os.path.join(HERE, "shader_archives.py"), "extract", a.romfs, jobs]
-        run(cmd + (["--exefs", a.exefs] if a.exefs else []))
-    out = os.path.realpath(a.out) if a.out else os.path.join(work, "shaders.pack")
-    cmd = [a.dotnet, dll, "--jobs", jobs, "--out", out, "--threads", str(a.threads), "--report", work]
+        run(cmd + (["--exefs", a.exefs] if a.exefs else []) + (["--all"] if a.all_romfs else []))
+    cmd = translator + ["--jobs", jobs, "--out", out, "--threads", str(a.threads), "--report", work]
     if a.spirv_val:
         cmd += ["--spirv-val", a.spirv_val]
     if a.no_retry:
         cmd.append("--no-retry")
+    if os.path.exists(out + ".stamp"):
+        os.remove(out + ".stamp")
     run(cmd)
+    with open(out + ".stamp", "w") as f:
+        f.write(stamp)
+    if a.clean:
+        shutil.rmtree(jobs, ignore_errors=True)
 
 
 if __name__ == "__main__":

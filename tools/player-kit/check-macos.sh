@@ -34,7 +34,8 @@ for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" 
          "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
          "$lic/$PACKAGE/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/MoltenVK/LICENSE.txt" "$lic/MoltenVK/SPIRV-Cross-LICENSE.txt" \
          "$lic/MoltenVK/cereal-LICENSE.txt" "$kit/python-arm64/bin/python3" "$kit/python-x86_64/bin/python3" \
-         "$kit/lift/recomp/__main__.py" \
+         "$kit/lift/recomp/__main__.py" "$kit/bin/shader_xlate-arm64" "$kit/bin/shader_xlate-x86_64" \
+         "$kit/gpu/build_shader_cache.py" "$kit/gpu/shader_archives.py" "$kit/switch/nso_info.py" \
          "$lic/AMD FidelityFX FSR 1/LICENSE.txt" "$lic/SMAA/LICENSE.txt" \
          "$ios_kit/lib/lib${game}_ios_kit.a" "$ios_kit/build-flags.txt" \
          "$ios_kit/README-ios.txt" "$ios_kit/VERSION" "$ios_kit/xcode/QilinGame.xcodeproj/project.pbxproj" "$ios_kit/xcode/Info.plist" \
@@ -80,6 +81,13 @@ grep -E '^Contents/Resources/(kit|ios-kit|LICENSES)/' "$kit/files.txt" > "$scrat
 diff "$scratch/listed.txt" "$scratch/found.txt" || fail "files.txt and the app disagree"
 
 "$kit/qilin" --version
+# This Mac's shader translator starts on its own (self-contained, signed with
+# the app: Apple silicon runs nothing unsigned).
+set +e
+DOTNET_ROOT=/nonexistent "$kit/bin/shader_xlate-$(uname -m)" > "$scratch/xlate.log" 2>&1
+code=$?
+set -e
+[ "$code" -eq 2 ] && grep -q '^usage: shader_xlate' "$scratch/xlate.log" || { cat "$scratch/xlate.log"; fail "the kit's shader translator didn't start (exit $code)"; }
 # The launcher's identify contract: JSON on standard output, and the exit
 # code for a stand-in that isn't the game (game.conf's IDENTIFY_STANDIN_EXIT).
 printf '\011\000' > "$scratch/standin.bin"

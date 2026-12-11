@@ -94,7 +94,7 @@ def main():
     ap.add_argument("--limit-mb", type=int, default=1024)
     a = ap.parse_args()
     out = os.path.realpath(a.out)
-    if os.path.commonpath((out, sa.REPO)) == sa.REPO:
+    if sa.inside_repository(out):
         sys.exit(f"refusing to write game data inside the repository: {out}")
     os.makedirs(out, exist_ok=True)
     limit, written, n, seen = a.limit_mb << 20, 0, 0, set()
