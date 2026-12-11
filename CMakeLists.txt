@@ -302,6 +302,59 @@ target_include_directories(qilin_wii_ir_test PRIVATE host/include)
 target_link_libraries(qilin_wii_ir_test PRIVATE qilin_warnings)
 add_test(NAME qilin_wii_ir_test COMMAND qilin_wii_ir_test)
 
+# ---- The runtime core (docs/runtime-interfaces.md): loader, memory, kernel, services ----
+# The guest CPU helpers (nx/cpu.h) use GNU extensions: GCC or Clang (clang-cl on Windows), not MSVC's own compiler.
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    set(TOAD_CORE ON)
+endif()
+if(TOAD_CORE)
+    add_library(toad_core STATIC
+        runtime/src/platform.cpp runtime/src/nso_image.cpp runtime/src/loader.cpp runtime/src/memory.cpp
+        runtime/src/kernel.cpp runtime/src/svc_process.cpp runtime/src/ipc.cpp runtime/src/svc_misc.cpp
+        runtime/src/hle_fs.cpp runtime/src/hle_system.cpp runtime/src/hle_vi.cpp)
+    target_include_directories(toad_core PUBLIC runtime/include PRIVATE runtime/src)
+    target_link_libraries(toad_core PUBLIC qilin_paths PRIVATE qilin_warnings)
+    find_package(Threads REQUIRED)
+    target_link_libraries(toad_core PUBLIC Threads::Threads)
+
+    # The LZ4 and NSO reader on data made here.
+    add_executable(toad_nso_test runtime/tests/nso_test.cpp)
+    target_include_directories(toad_nso_test PRIVATE runtime/src)
+    target_link_libraries(toad_nso_test PRIVATE toad_core qilin_warnings)
+    add_test(NAME toad_nso_test COMMAND toad_nso_test)
+
+    # The program: the core, the libraries and the game's recompiled code, from TOAD_GENERATED (the folder
+    # `python -m recomp` wrote main/ and sdk/ to). Without it, only the libraries and their tests are built.
+    set(TOAD_GENERATED "" CACHE PATH "Recompiled code: the folder holding main/ and sdk/")
+    if(TOAD_GENERATED AND EXISTS "${TOAD_GENERATED}/main/table.cpp")
+        foreach(mod main sdk)
+            file(GLOB src CONFIGURE_DEPENDS "${TOAD_GENERATED}/${mod}/*.cpp")
+            add_library(toad_${mod} STATIC ${src})
+            target_include_directories(toad_${mod} PRIVATE runtime/include "${TOAD_GENERATED}/${mod}")
+            # Generated code: optimized even in Debug builds (unoptimized it is too slow to play), no warnings.
+            target_compile_options(toad_${mod} PRIVATE -O2 -w -fno-strict-aliasing)
+            if(NOT WIN32)
+                target_compile_options(toad_${mod} PRIVATE -fvisibility=hidden)
+            endif()
+        endforeach()
+        add_executable(captaintoad runtime/src/main.cpp)
+        target_include_directories(captaintoad PRIVATE runtime/src)
+        # Whole archives: host functions and services register themselves (NX_HLE, ServiceRegistrar) from objects
+        # nothing else refers to.
+        target_link_libraries(captaintoad PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,toad_core>" toad_main toad_sdk
+                              qilin_warnings)
+        foreach(lib toad_gpu toad_audio toad_hid toad_game toad_font)
+            if(TARGET ${lib})
+                target_link_libraries(captaintoad PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${lib}>")
+            endif()
+        endforeach()
+        if(QILIN_HOST)
+            target_link_libraries(captaintoad PRIVATE qilin_host)
+            target_compile_definitions(captaintoad PRIVATE TOAD_HAS_HOST=1)
+        endif()
+    endif()
+endif()
+
 # ---- The runtime's libraries (docs/runtime-interfaces.md): graphics translation, audio, input, engine hooks, fonts ----
 foreach(lib gpu audio hid game font)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/runtime/${lib}/CMakeLists.txt)

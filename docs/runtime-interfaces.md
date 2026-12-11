@@ -159,4 +159,5 @@ Unit tests drive it with a fake `PadSource` and a `nx::CPU` made in the test.
 
 `CMakeLists.txt` adds `runtime/gpu`, `runtime/audio`, `runtime/hid`, `runtime/game` and `runtime/font` with
 `add_subdirectory` when they exist; each library's
-own file declares its target and its tests (`add_test`).
+own file declares its target and its tests (`add_test`). The program links each library as a whole archive, so `NX_HLE` and service registrations in
+objects nothing else refers to are kept.

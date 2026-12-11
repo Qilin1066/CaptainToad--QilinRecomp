@@ -1,0 +1,280 @@
+// Boot: read the game folder, map and link the recompiled modules (what rtld does), create the main thread and
+// enter nn::init::Start(main thread handle, main module base, init, fini) as rtld's _start does.
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <nx/runtime.h>
+
+#include <qilin/command_line.hpp>
+#include <qilin/path.hpp>
+#if TOAD_HAS_HOST
+#include <qilin/host/paths.hpp>
+#endif
+
+#include "kernel.h"
+#include "platform.hpp"
+#include "process.hpp"
+
+// The recompiled modules' tables (generated table.cpp).
+extern const nx::ModuleInfo nx_module_main;
+extern const nx::ModuleInfo nx_module_sdk;
+
+namespace nx {
+
+void set_log_file(const std::string& path);
+
+Process& process() {
+    static Process p;
+    return p;
+}
+
+std::string read_layout(const std::string& game_dir, Process& out) {
+    const std::filesystem::path dir = qilin::native_path(game_dir);
+    std::ifstream f(dir / "layout.txt");
+    if (!f) return "no layout.txt in " + game_dir;
+    auto resolve = [&](const std::string& v) {
+        std::filesystem::path p = qilin::native_path(v);
+        return qilin::utf8_path(p.is_absolute() ? p : dir / p);
+    };
+    std::string line;
+    int number = 0;
+    while (std::getline(f, line)) {
+        number++;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t start = line.find_first_not_of(" \t");
+        if (start == std::string::npos || line[start] == '#') continue;
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) return "layout.txt line " + std::to_string(number) + ": no '='";
+        auto trim = [](std::string s) {
+            const size_t a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t");
+            return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+        };
+        const std::string key = trim(line.substr(0, eq)), value = trim(line.substr(eq + 1));
+        if (key == "exefs") {
+            out.exefs = resolve(value);
+        } else if (key == "romfs") {
+            out.romfs = resolve(value);
+        } else if (key.starts_with("aoc.")) {
+            char* end = nullptr;
+            const uint64_t id = std::strtoull(key.c_str() + 4, &end, 16);
+            if (!id || *end) return "layout.txt line " + std::to_string(number) + ": bad title id";
+            out.aoc[id] = resolve(value);
+        }  // other keys are for other tools
+    }
+    if (out.exefs.empty()) return "layout.txt names no exefs";
+    if (out.romfs.empty()) return "layout.txt names no romfs";
+    return "";
+}
+
+// ---- system registers the recompiled code reads ---------------------------------------------------------------
+
+uint64_t mrs(CPU& c, uint32_t sysreg) {
+    switch (sysreg) {
+        case 0xDF02:  // CNTVCT_EL0
+        case 0xDF01:  // CNTPCT_EL0
+            return system_tick();
+        case 0xDF00:  // CNTFRQ_EL0
+            return 19200000;
+        case 0xD807:  // DCZID_EL0: DC ZVA allowed, 64-byte blocks
+            return 4;
+        case 0xC000:  // MIDR_EL1 (Cortex-A57)
+            return 0x411FD071;
+        case 0xD801:  // CTR_EL0 (Cortex-A57: 64-byte lines, PIPT instruction cache)
+            return 0x8444C004;
+        default:
+            log("mrs %#x at lr %s", sysreg, describe(c.x[30]).c_str());
+            return 0;
+    }
+}
+
+void msr(CPU& c, uint32_t sysreg, uint64_t value) {
+    log("msr %#x = %llx at lr %s", sysreg, (unsigned long long)value, describe(c.x[30]).c_str());
+}
+
+// ---- module initializers --------------------------------------------------------------------------------------
+// Each module's DT_INIT (at +0x30, see .dynamic) registers the module with the libc (__nnmusl_init_dso: TLS, unwind
+// info) and runs its init_array, unless the registration reports 1: then the constructors are left to the loader.
+// Registration needs the TLS allocator the program gives nn::os in nninitStartup, so rtld's initializer callback
+// does nothing and the modules are initialized right before nnMain, SDK first.
+constexpr uint64_t kDtInit = 0x30;
+
+namespace {
+
+const ModuleInfo& main_module() { return nx_module_main; }
+const ModuleInfo& sdk_module() { return nx_module_sdk; }
+
+void call_preserving(CPU& c, uint64_t target) {
+    uint64_t saved[13];
+    for (int r = 19; r <= 31; r++) saved[r - 19] = c.x[r];
+    call(c, target);
+    for (int r = 19; r <= 31; r++) c.x[r] = saved[r - 19];
+}
+
+int64_t adrp_offset(uint32_t w) {
+    const uint64_t imm = uint64_t(((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3));
+    return int64_t(imm << 43) >> 31;  // sign-extended, << 12
+}
+
+// DT_INIT loads the word where it keeps __nnmusl_init_dso's result with `adrp xN, page` ... `ldr w8, [xN, #off]`
+// in its first instructions. Follow the adrp targets until that load.
+uint64_t init_status_addr(const ModuleInfo& m) {
+    uint64_t page[32] = {};
+    for (uint64_t pc = m.base + kDtInit; pc < m.base + kDtInit + 0x40; pc += 4) {
+        const uint32_t w = ld<uint32_t>(pc);
+        if ((w & 0x9F000000) == 0x90000000)  // adrp
+            page[w & 31] = (pc & ~0xFFFull) + uint64_t(adrp_offset(w));
+        else if ((w & 0xFFC0001F) == 0xB9400008 && page[(w >> 5) & 31])  // ldr w8, [xN, #imm]
+            return page[(w >> 5) & 31] + ((w >> 10) & 0xFFF) * 4;
+    }
+    fatal("%s: DT_INIT does not load its init status as expected", m.name);
+}
+
+// DT_INIT hands __nnmusl_init_dso the module's layout: consecutive GOT slots it loads with adrp + ldr. Slots 13
+// and 14 are the start and end of the module's .tdata. False when the pattern is not there.
+bool tdata_range(const ModuleInfo& m, uint64_t& start, uint64_t& end) {
+    uint64_t page[32] = {}, lo = ~0ull, hi = 0;
+    for (uint64_t pc = m.base + kDtInit; pc < m.base + kDtInit + 0x100; pc += 4) {
+        const uint32_t w = ld<uint32_t>(pc);
+        if ((w & 0x9F000000) == 0x90000000) {  // adrp
+            page[w & 31] = (pc & ~0xFFFull) + uint64_t(adrp_offset(w));
+        } else if ((w & 0xFFC00000) == 0xF9400000 && page[(w >> 5) & 31]) {  // ldr xT, [xN, #imm]
+            const uint64_t slot = page[(w >> 5) & 31] + ((w >> 10) & 0xFFF) * 8;
+            lo = std::min(lo, slot), hi = std::max(hi, slot);
+        }
+    }
+    if (hi < lo || (hi - lo) / 8 + 1 < 15) return false;
+    start = ld<uint64_t>(lo + 13 * 8), end = ld<uint64_t>(lo + 14 * 8);
+    return start <= end && end - start <= 0x1000 && start >= m.base && end <= m.base + 0x10000000;
+}
+
+void init_module(CPU& c, const ModuleInfo& m) {
+    call_preserving(c, m.base + kDtInit);
+    const uint32_t status = ld<uint32_t>(init_status_addr(m));
+    if (status == 1)
+        for (size_t k = 0; k < m.init_count; k++)
+            if (m.init_array[k]) call_preserving(c, m.base + m.init_array[k]);
+    log("%s constructors: %zu", m.name, status == 1 ? m.init_count : size_t(0));
+}
+
+void rtld_init(CPU&) {}
+void rtld_fini(CPU&) {}
+
+// nnMain, as nn::init::Start calls it: the constructors need the program's allocator, which nninitStartup has set
+// up by now, so they run here, right before the game's own nnMain.
+void nn_main(CPU& c) {
+    init_module(c, sdk_module());
+    init_module(c, main_module());
+    uint64_t real = 0;
+    for (size_t k = 0; k < main_module().symbol_count; k++) {
+        const Symbol& s = main_module().symbols[k];
+        if (!s.imported && std::strcmp(s.name, "nnMain") == 0) real = main_module().base + s.value;
+    }
+    if (!real) fatal("main has no nnMain");
+    log("entering nnMain");
+    call(c, real);
+}
+
+// longjmp(buf, val): unwinds the host stack to the recompiled function that called setjmp on buf.
+void long_jmp(CPU& c) { throw LongJmp{c.x[0], uint32_t(c.x[1])}; }
+
+void process_return(CPU&) {
+    log("nn::init::Start returned");
+    flush_log();
+    plat::exit_process(0);
+}
+
+NX_HLE("nnMain", nn_main);
+NX_HLE("longjmp", long_jmp);
+NX_HLE("_longjmp", long_jmp);
+NX_HLE("__rtld_init", rtld_init);
+NX_HLE("__rtld_fini", rtld_fini);
+NX_HLE("__process_return", process_return);
+
+void boot(void*) {
+    memory_init();
+    kernel_init();
+    const ModuleInfo* mods[] = {&main_module(), &sdk_module()};
+    load_modules(mods, std::size(mods), process().exefs);
+
+    uint64_t tdata = 0, tdata_end = 0;
+    if (tdata_range(main_module(), tdata, tdata_end) && tdata_end > tdata) {
+        set_tls_template(tdata, tdata_end);
+        log("main .tdata: %llu bytes", (unsigned long long)(tdata_end - tdata));
+    }
+    const uint32_t main_thread = create_main_thread(process().main_stack_size);
+    CPU& c = current_cpu();
+    c.x[0] = main_thread;
+    c.x[1] = main_module().base;
+    const uint64_t start = find_symbol("_ZN2nn4init5StartEmmPFvvES2_");
+    if (!start) fatal("nn::init::Start not found");
+    c.x[2] = hle_address("__rtld_init");
+    c.x[3] = hle_address("__rtld_fini");
+    c.x[30] = hle_address("__process_return");
+    log("entering nn::init::Start at %s", describe(start).c_str());
+    call(c, start);
+    process_return(c);
+}
+
+// A host fault inside the guest's code: what the guest was doing, as far as its registers in memory tell.
+void on_fault(uint64_t address, uint64_t host_pc) {
+    log("FAULT: access to %llx at host pc %llx", (unsigned long long)address, (unsigned long long)host_pc);
+    if (KThread* t = self_thread()) {
+        const CPU& c = t->ctx;
+        log("  guest thread %llx, lr %s, sp %llx", (unsigned long long)t->id, describe(c.x[30]).c_str(),
+            (unsigned long long)c.x[31]);
+        for (int k = 0; k < 32; k += 4)
+            log("  x%-2d %016llx %016llx %016llx %016llx", k, (unsigned long long)c.x[k],
+                (unsigned long long)c.x[k + 1], (unsigned long long)c.x[k + 2], (unsigned long long)c.x[k + 3]);
+        backtrace(t->ctx);
+    }
+    flush_log();
+    plat::exit_process(3);
+}
+
+}  // namespace
+
+void kernel_init() { plat::set_fault_handler(on_fault); }
+
+}  // namespace nx
+
+int main(int argc, char** argv) {
+    const qilin::CommandLine args(argc, argv);
+    std::string game;
+    for (int k = 1; k < args.count(); k++) {
+        const std::string a(args.values()[k]);
+        if (a == "--game" && k + 1 < args.count()) game = args.values()[++k];
+        else if (a == "--trace") nx::g_trace = true;
+    }
+    if (const char* t = std::getenv("TOAD_TRACE"); t && *t == '1') nx::g_trace = true;
+    if (game.empty()) {
+        std::fprintf(stderr, "Usage: captaintoad --game <folder with layout.txt> [--trace]\n");
+        return 2;
+    }
+    nx::Process& p = nx::process();
+    if (std::string err = nx::read_layout(game, p); !err.empty()) {
+        std::fprintf(stderr, "captaintoad: %s\n", err.c_str());
+        return 2;
+    }
+#if TOAD_HAS_HOST
+    qilin::host::set_app("captaintoad", "Captain Toad: Treasure Tracker");
+    p.data = qilin::utf8_path(qilin::host::user_folder());
+#else
+    const char* env = std::getenv("TOAD_SAVE_DIR");
+    p.data = env && *env ? env : qilin::utf8_path(std::filesystem::current_path() / "captaintoad-data");
+    std::error_code ec;
+    std::filesystem::create_directories(qilin::native_path(p.data), ec);
+#endif
+    nx::set_log_file(p.data + "/captaintoad.log");
+    nx::log("game: exefs %s, romfs %s, %zu add-on content, data %s", p.exefs.c_str(), p.romfs.c_str(), p.aoc.size(),
+            p.data.c_str());
+    // The guest runs on a thread of its own with a large stack: recompiled calls nest as deeply as the game's.
+    nx::plat::start_thread(nx::boot, nullptr, 256ull << 20);
+    for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+}

@@ -1,0 +1,41 @@
+#pragma once
+// What the runtime core needs from the host operating system: fixed-address memory, threads, time, files and the
+// log. platform.cpp implements it for Windows and for POSIX systems (Linux, macOS, Android).
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+namespace nx::plat {
+
+// ---- memory: guest addresses are host addresses, so ranges are reserved at fixed addresses ----
+bool reserve(uint64_t addr, uint64_t size);  // exactly at addr, no access
+bool commit(uint64_t addr, uint64_t size);   // read/write (within a reservation)
+void decommit(uint64_t addr, uint64_t size);
+
+// ---- threads and time ----
+using ThreadFn = void (*)(void*);
+void start_thread(ThreadFn fn, void* arg, size_t stack_size);
+[[noreturn]] void exit_thread();
+[[noreturn]] void exit_process(int code);
+void sleep_ns(int64_t ns);
+void yield();
+void set_thread_name(const char* name);
+int64_t current_thread_id();
+uint64_t monotonic_ns();
+
+// ---- files (UTF-8 paths) ----
+FILE* fopen_utf8(const std::string& path, const char* mode);
+// Positional read, safe with other threads reading the same file. Bytes read.
+uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size);
+int64_t file_size(FILE* f);
+
+// ---- faults ----
+// Called on an access violation (or other fatal signal) in any thread, with the faulting data address (0 if
+// unknown) and the host instruction address. It should report and end the process.
+using FaultFn = void (*)(uint64_t address, uint64_t host_pc);
+void set_fault_handler(FaultFn fn);
+
+// ---- output ----
+void log_line(const char* line);  // stderr (and the debugger on Windows)
+
+}  // namespace nx::plat

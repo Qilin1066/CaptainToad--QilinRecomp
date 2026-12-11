@@ -13,7 +13,8 @@ namespace nx {
 // ---- logging --------------------------------------------------------------------------------------------------
 
 void log(const char* fmt, ...);
-void flush_log();  // drain asynchronous Windows logging before process shutdown
+void flush_log();
+void set_log_file(const std::string& path);  // where log() also writes, from the next line on
 [[noreturn]] void fatal(const char* fmt, ...);
 extern bool g_trace;  // verbose tracing (NX_TRACE=1)
 
@@ -86,7 +87,8 @@ struct LoadedModule {
     Fn* table;  // text offset / 4 -> function
 };
 
-void load_modules(const ModuleInfo* const* mods, size_t count, const std::string& data_dir);
+// Reads each module's NSO from `exefs_dir`, maps it at its base and links all of them.
+void load_modules(const ModuleInfo* const* mods, size_t count, const std::string& exefs_dir);
 uint64_t find_symbol(const char* name);  // 0 when not found
 const LoadedModule* module_at(uint64_t addr);
 std::string describe(uint64_t addr);  // "sdk+0x1234 (symbol+0x10)"
