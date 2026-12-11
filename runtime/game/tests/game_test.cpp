@@ -150,6 +150,92 @@ void game_right_stick(nx::CPU& c) {
 }
 void game_other(nx::CPU&) {}
 
+// The display, layout and shadow sites: what the game's function was given (through the pointer argument).
+float gfx_w = 0, gfx_h = 0;
+LayoutRect drawn_rect{};
+float ortho_w = 0, ortho_h = 0;
+int32_t shadow_w = 0, shadow_h = 0;
+uint64_t sp_seen = 0;
+// sead::GameFrameworkNx with its CreateArg's display size (ints at +0xb4, +0xb8).
+struct alignas(16) GuestFramework {
+    uint8_t b[0x200] = {};
+};
+GuestFramework g_framework;
+void game_init_graphics(nx::CPU& c) {
+    uint32_t wh[2];
+    std::memcpy(wh, reinterpret_cast<const void*>(c.x[0] + 0xb4), sizeof wh);
+    gfx_w = float(wh[0]), gfx_h = float(wh[1]);
+}
+void game_init_draw_info_sp(nx::CPU& c) { sp_seen = c.x[31]; }
+void game_init_draw_info(nx::CPU& c) {
+    std::memcpy(&drawn_rect, reinterpret_cast<const void*>(c.x[2]), sizeof drawn_rect);
+    game_init_draw_info_sp(c);
+}
+void game_setup_ortho(nx::CPU& c) {
+    std::memcpy(&ortho_w, reinterpret_cast<const void*>(c.x[1]), 4);
+    std::memcpy(&ortho_h, reinterpret_cast<const void*>(c.x[1] + 4), 4);
+}
+void game_shadow_set_size(nx::CPU& c) {
+    std::memcpy(&shadow_w, reinterpret_cast<const void*>(c.x[1]), 4);
+    std::memcpy(&shadow_h, reinterpret_cast<const void*>(c.x[1] + 4), 4);
+}
+
+// A made-up nn::ui2d layout (1.3.0's offsets): a root and its panes, linked as the game links them.
+struct alignas(16) GuestPane {
+    uint8_t b[0x100] = {};
+    uint64_t addr() const { return reinterpret_cast<uint64_t>(b); }
+    template <class T> T get(size_t o) const { T v; std::memcpy(&v, b + o, sizeof v); return v; }
+    template <class T> void set(size_t o, T v) { std::memcpy(b + o, &v, sizeof v); }
+    void init(float x, float w, float h, int origin_h = 0) {
+        set<float>(0x30, x);
+        set<float>(0x48, 1.0f), set<float>(0x4c, 1.0f);
+        set<float>(0x50, w), set<float>(0x54, h);
+        set<uint8_t>(0x5b, uint8_t(origin_h << 4));
+        set<uint64_t>(0x20, addr() + 0x20), set<uint64_t>(0x28, addr() + 0x20);  // no children
+    }
+};
+// Children in order: each one's link (+0x08: prev, +0x10: next) in the parent's list (+0x20: last, +0x28: first).
+void link_children(GuestPane& parent, std::initializer_list<GuestPane*> kids) {
+    const uint64_t head = parent.addr() + 0x20;
+    std::vector<GuestPane*> v(kids);
+    for (size_t i = 0; i < v.size(); ++i) {
+        v[i]->set<uint64_t>(0x08, i ? v[i - 1]->addr() + 8 : head);
+        v[i]->set<uint64_t>(0x10, i + 1 < v.size() ? v[i + 1]->addr() + 8 : head);
+    }
+    parent.set<uint64_t>(0x28, v.empty() ? head : v.front()->addr() + 8);
+    parent.set<uint64_t>(0x20, v.empty() ? head : v.back()->addr() + 8);
+}
+struct alignas(16) GuestLayout {
+    uint8_t b[0x40] = {};
+};
+GuestPane g_root, g_corner, g_middle, g_anchored, g_fade, g_frame, g_frame_corner;
+GuestLayout g_layout;
+float calc_corner_x = 0, calc_middle_x = 0, calc_frame_corner_x = 0;
+int n_layout_calc = 0;
+void game_layout_calc(nx::CPU& c) {
+    ++n_layout_calc;
+    check(c.x[0] == reinterpret_cast<uint64_t>(g_layout.b), "CalculateImpl gets its layout");
+    calc_corner_x = g_corner.get<float>(0x30);
+    calc_middle_x = g_middle.get<float>(0x30);
+    calc_frame_corner_x = g_frame_corner.get<float>(0x30);
+}
+void set_up_layout() {
+    g_root.init(0, 1920, 1080);
+    g_corner.init(-800, 200, 100);        // a counter in the top-left corner, measured from the centre
+    g_middle.init(100, 300, 100);         // a message near the middle
+    g_anchored.init(120, 200, 100, 2);    // anchored to the right edge by the layout itself
+    g_fade.init(0, 1920, 1080);           // a full-screen fade
+    g_frame.init(0, 1920, 1080);          // a full-screen container ...
+    g_frame_corner.init(700, 300, 100);   // ... with a pane at its right side
+    link_children(g_root, {&g_corner, &g_middle, &g_anchored, &g_fade, &g_frame});
+    link_children(g_frame, {&g_frame_corner});
+    const uint64_t root = g_root.addr();
+    const float size[2] = {1920.0f, 1080.0f};
+    std::memcpy(g_layout.b + 0x18, &root, 8);
+    std::memcpy(g_layout.b + 0x28, size, 8);
+}
+alignas(16) uint8_t g_guest_stack[4096];
+
 uint64_t g_now = 0;
 uint64_t fake_clock() { return g_now; }
 
@@ -171,6 +257,12 @@ void set_up_module() {
     entry("initAgl") = &game_init_agl;
     entry("perspectiveSet") = &game_proj_set;
     entry("getRightStick") = &game_right_stick;
+    entry("initializeGraphicsSystem") = &game_init_graphics;
+    entry("alInitDrawInfo") = &game_init_draw_info;
+    entry("euiSetupDrawInfoOrtho") = &game_setup_ortho;
+    entry("shadowMapSetSize") = &game_shadow_set_size;
+    entry("ui2dLayoutCalculateImpl") = &game_layout_calc;
+    entry("euiLayoutCalculateImpl") = &game_layout_calc;
     g_updater.cam.pos = {0, 100, 500};
     g_updater.cam.at = {0, 0, 0};
     g_updater.cam.up = {0, 1, 0};
@@ -194,8 +286,10 @@ static void test_table() {
         check(s.size > 0, "sites have a size");
         if (s.use == Use::Override) ++overrides;
     }
-    check(overrides == 9, "nine overrides");
-    for (const char* id : {"procFrame", "gameSystemMovement", "controllerMgrCalc", "initAgl", "perspectiveSet"})
+    check(overrides == 15, "fifteen overrides");
+    for (const char* id : {"procFrame", "gameSystemMovement", "controllerMgrCalc", "initAgl", "perspectiveSet",
+                           "initializeGraphicsSystem", "alInitDrawInfo", "euiSetupDrawInfoOrtho", "ui2dLayoutCalculateImpl",
+                           "euiLayoutCalculateImpl", "shadowMapSetSize"})
         check(find_site(*v, id) && find_site(*v, id)->use == Use::Override, "the pacing, resolution and aspect sites");
     const Resolved r = resolve(*find_site(*v, "procFrame"), 0x4000000000ull,
                                [](const char*) -> uint64_t { return 0x4000000000ull + 0x40cc50; });
@@ -225,7 +319,7 @@ static void test_dispatched_list() {
         check(found, "dispatched: an override of the table");
         ++rows;
     }
-    check(rows == 6, "dispatched: the six directly called overrides");
+    check(rows == 10, "dispatched: the ten directly called overrides");
 #endif
 }
 
@@ -311,6 +405,59 @@ static void test_display() {
     q = adjust_perspective({1, 10000, 0.785f, kAspect169}, plan_display(0.0f), 1.2f);
     check(near(q.fovy, 0.942f) && near(q.aspect, kAspect169), "fov scale");
     float sx = 0, sy = 0;
+    // The display buffers follow the plan's shape; 16:9 and other sizes are left.
+    float w = 1920.0f;
+    check(widen_display(w, 1080.0f, uw) && near(w, 2520.0f), "display buffer 2520x1080 at 21:9");
+    w = 1920.0f;
+    check(widen_display(w, 1080.0f, plan_display(32.0f / 9.0f)) && near(w, 3840.0f), "display buffer 3840 at 32:9");
+    w = 1920.0f;
+    check(!widen_display(w, 1080.0f, plan_display(0.0f)) && near(w, 1920.0f), "16:9: the display buffer is the game's");
+    w = 1024.0f;
+    check(!widen_display(w, 1024.0f, uw), "a square buffer is left");
+    w = 2560.0f;
+    check(widen_display(w, 1440.0f, plan_display(2560.0f / 1080.0f)) && near(w, 3412.0f), "any 16:9 height, even");
+    // The layouts' projections: 16:9 extents widen about their centre, others are left.
+    check(near(hud_widen(uw), (21.0f / 9.0f) / kAspect169) && near(hud_widen(plan_display(0.0f)), 1.0f), "hud widen");
+    LayoutRect r{-960, 540, 960, -540};
+    check(widen_layout_rect(r, 1.3125f) && near(r.left, -1260) && near(r.right, 1260) && near(r.top, 540),
+          "a layout's rectangle widened about its centre");
+    r = {0, 0, 1920, 1080};
+    check(widen_layout_rect(r, 1.3125f) && near(r.left, -300) && near(r.right, 2220), "an offset rectangle too");
+    r = {-512, 512, 512, -512};
+    check(!widen_layout_rect(r, 1.3125f) && near(r.left, -512), "a square layout (into a texture) is left");
+    r = {-960, 540, 960, -540};
+    check(!widen_layout_rect(r, 1.0f), "16:9 screen: left");
+    float lw = 1920.0f;
+    check(widen_layout_size(lw, 1080.0f, 2.0f) && near(lw, 3840.0f), "an eui screen's size widened");
+    lw = 800.0f;
+    check(!widen_layout_size(lw, 600.0f, 2.0f) && near(lw, 800.0f), "an eui size of another shape is left");
+    // The panes: on a screen 1.3125 times as wide (21:9) the extra is 600 units, 300 at each side.
+    const float k = 1.3125f;
+    PaneAction a = layout_pane({-800, 200, 100, 0, false}, 1920, 1080, k, HudPlace::edges);
+    check(near(a.shift, -300.0f) && !a.widen, "edges: a pane at the left moves 300 to the left");
+    a = layout_pane({700, 200, 100, 0, false}, 1920, 1080, k, HudPlace::edges);
+    check(near(a.shift, 300.0f), "edges: a pane at the right moves right");
+    a = layout_pane({100, 300, 100, 0, false}, 1920, 1080, k, HudPlace::edges);
+    check(a.shift == 0.0f, "edges: a pane near the middle stays");
+    a = layout_pane({-700, 1200, 100, 0, false}, 1920, 1080, k, HudPlace::edges);
+    check(a.shift == 0.0f, "edges: a bar wider than half the screen stays");
+    a = layout_pane({-800, 200, 100, 1, false}, 1920, 1080, k, HudPlace::edges);
+    check(a.shift == 0.0f, "edges: a pane anchored to a side follows its parent instead");
+    a = layout_pane({-800, 200, 100, 0, false}, 1920, 1080, k, HudPlace::centre);
+    check(a.shift == 0.0f, "centre: nothing moves");
+    a = layout_pane({0, 1920, 1080, 0, false}, 1920, 1080, k, HudPlace::centre);
+    check(a.widen && !a.descend, "centre: a full-screen overlay still covers the screen");
+    a = layout_pane({0, 1920, 1080, 0, true}, 1920, 1080, k, HudPlace::centre);
+    check(!a.widen && !a.descend, "centre: a full-screen container keeps its panes in the middle");
+    a = layout_pane({0, 1920, 1080, 0, true}, 1920, 1080, k, HudPlace::edges);
+    check(a.widen && a.descend, "edges: a full-screen container widens and its panes are looked at");
+    a = layout_pane({-800, 200, 100, 0, false}, 1920, 1080, 1.0f, HudPlace::edges);
+    check(a.shift == 0.0f && !a.widen, "16:9: nothing");
+    // Shadow maps.
+    check(shadow_size(1024, 1) == 1024 && shadow_size(1024, 2) == 2048 && shadow_size(1024, 4) == 4096,
+          "shadow map 1x, 2x, 4x");
+    check(shadow_size(4096, 4) == 8192 && shadow_size(1000, 2) == 2000 && shadow_size(0, 2) == 0,
+          "shadow map capped, a multiple of 8, none left none");
     mouse_to_stick(20, 0, 40, sx, sy);
     check(near(sx, 0.5f) && near(sy, 0.0f), "mouse to stick");
     mouse_to_stick(400, -400, 40, sx, sy);
@@ -321,7 +468,7 @@ static void test_overrides() {
     set_up_module();
     const nx::Fn before = entry("procFrame");
     const InstallReport r = install_hooks(&fake_clock);
-    check(r.version == g_v130 && r.installed == 9 && r.missing == 0 && r.moved == 0, "all nine overrides installed");
+    check(r.version == g_v130 && r.installed == 15 && r.missing == 0 && r.moved == 0, "all fifteen overrides installed");
     check(entry("procFrame") != before, "procFrame_ taken over");
     auto c = std::make_unique<nx::CPU>();
 
@@ -413,6 +560,81 @@ static void test_overrides() {
     call("procFrame", *c);  // takes the settings
     call("perspectiveSet", *c);
     check(n_proj == 1 && near(proj_aspect, 21.0f / 9.0f) && near(proj_fovy, 0.7f), "the projection is 21:9, Hor+");
+
+    // 16:9: the display buffers, layouts and shadow maps are the game's own.
+    const float game_size[2] = {1920.0f, 1080.0f};
+    const uint32_t display_size[2] = {1920, 1080};
+    c->x[31] = reinterpret_cast<uint64_t>(g_guest_stack + sizeof g_guest_stack);
+    set_settings(Settings{});
+    std::memcpy(g_framework.b + 0xb4, display_size, sizeof display_size);
+    c->x[0] = reinterpret_cast<uint64_t>(g_framework.b);
+    call("initializeGraphicsSystem", *c);
+    check(near(gfx_w, 1920) && near(gfx_h, 1080), "16:9: the game's display buffers");
+    set_up_layout();
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    c->x[0] = reinterpret_cast<uint64_t>(g_layout.b);
+    call("ui2dLayoutCalculateImpl", *c);
+    check(n_layout_calc == 1 && near(calc_corner_x, -800) && near(g_root.get<float>(0x50), 1920),
+          "16:9: the layout as it is");
+    // 21:9, the HUD at the edges.
+    s = Settings{};
+    s.display_aspect = 21.0f / 9.0f;
+    set_settings(s);
+    std::memcpy(g_framework.b + 0xb4, display_size, sizeof display_size);
+    c->x[0] = reinterpret_cast<uint64_t>(g_framework.b);
+    call("initializeGraphicsSystem", *c);
+    check(near(gfx_w, 2520) && near(gfx_h, 1080), "21:9: display buffers 2520x1080");
+    const LayoutRect screen{-960, 540, 960, -540};
+    c->x[2] = reinterpret_cast<uint64_t>(&screen);
+    call("alInitDrawInfo", *c);
+    check(sp_seen < c->x[31] && sp_seen % 16 == 0, "the copy is on the guest's stack, aligned");
+    check(near(screen.left, -960), "the game's own rectangle is untouched");
+    check(near(drawn_rect.left, -1260) && near(drawn_rect.right, 1260) && near(drawn_rect.top, 540),
+          "al layouts: a 21:9 projection");
+    c->x[1] = reinterpret_cast<uint64_t>(game_size);
+    call("euiSetupDrawInfoOrtho", *c);
+    check(near(ortho_w, 2520) && near(ortho_h, 1080), "eui screens: a 21:9 projection");
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    c->x[0] = reinterpret_cast<uint64_t>(g_layout.b);
+    call("euiLayoutCalculateImpl", *c);
+    check(near(calc_corner_x, -1100) && near(calc_middle_x, 100), "edges: the corner moved out, the middle stayed");
+    check(near(g_root.get<float>(0x50), 2520) && near(g_frame.get<float>(0x50), 2520) &&
+              near(g_fade.get<float>(0x50), 2520),
+          "edges: the root, the container and the fade as wide as the screen");
+    check(near(calc_frame_corner_x, 1000), "edges: a container's side pane moved out too");
+    check(near(g_corner.get<float>(0x30), -800) && near(g_frame_corner.get<float>(0x30), 700),
+          "the translations are the game's again after the calculation");
+    call("ui2dLayoutCalculateImpl", *c);
+    check(near(calc_corner_x, -1100) && near(g_root.get<float>(0x50), 2520), "the next frame the same, not twice");
+    // Centred: nothing moves; a fresh layout's fade still covers the screen, its container does not widen.
+    s.hud = HudPlace::centre;
+    set_settings(s);
+    set_up_layout();
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    c->x[0] = reinterpret_cast<uint64_t>(g_layout.b);
+    call("ui2dLayoutCalculateImpl", *c);
+    check(near(calc_corner_x, -800) && near(calc_frame_corner_x, 700), "centre: the HUD stays in the middle");
+    check(near(g_root.get<float>(0x50), 1920) && near(g_frame.get<float>(0x50), 1920) &&
+              near(g_fade.get<float>(0x50), 2520),
+          "centre: only the fade widens");
+    // Shadow maps: the game's own, or twice.
+    const int32_t game_shadow[2] = {1024, 1024};
+    c->x[1] = reinterpret_cast<uint64_t>(game_shadow);
+    call("shadowMapSetSize", *c);
+    check(shadow_w == 1024 && shadow_h == 1024, "shadow map: the game's own by default");
+    s.shadow_scale = 2;
+    set_settings(s);
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    c->x[1] = reinterpret_cast<uint64_t>(game_shadow);
+    call("shadowMapSetSize", *c);
+    check(shadow_w == 2048 && shadow_h == 2048 && game_shadow[0] == 1024, "shadow map: twice the size");
+    s.shadow_scale = 1;
+    s.hud = HudPlace::edges;
+    set_settings(s);
 
     // The mouse turns the camera through the right stick, in the next step only.
     s.mouse_camera = true;

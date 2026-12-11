@@ -326,7 +326,12 @@ int main(int argc, char** argv) {
 #if TOAD_HAS_HOST
     std::vector<std::string> host_args;
     for (int k = 1; k < args.count(); k++) host_args.emplace_back(args.values()[k]);
-    nx::host_loop({.headless = headless, .width = 0, .height = 0, .data = p.data, .args = host_args, .start = start});
+    // TOAD_WINDOW=<w>x<h>: the window's size in pixels (a headless run's pictures are this size too).
+    unsigned window_w = 0, window_h = 0;
+    if (const char* size = std::getenv("TOAD_WINDOW"); size && std::sscanf(size, "%ux%u", &window_w, &window_h) != 2)
+        window_w = window_h = 0;
+    nx::host_loop({.headless = headless, .width = window_w, .height = window_h, .data = p.data, .args = host_args,
+                   .start = start});
 #else
     start();
     for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));

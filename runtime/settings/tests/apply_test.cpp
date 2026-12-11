@@ -82,6 +82,7 @@ int main() {
     s.aspect = Aspect::r21_9;
     s.internal_scale = 200;
     s.field_of_view = 120;
+    s.hud = Hud::centre, s.shadow_resolution = 200;
     s.mouse_camera = true, s.mouse_sensitivity = 200;
     s.mode = Mode::docked;
     s.stick_pointer = false, s.pointer_toggle = kCtlMinus, s.pointer_touch = kCtlZR, s.pointer_speed = 150;
@@ -98,6 +99,7 @@ int main() {
     check(near(g_game.display_aspect, 21.0 / 9.0), "aspect 21:9");
     check(near(g_game.render_scale, 2.0), "internal resolution 200%");
     check(near(g_game.fov_scale, 1.2), "field of view 120%");
+    check(g_game.hud == nx::game::HudPlace::centre && g_game.shadow_scale == 2, "HUD centred, shadows twice");
     check(g_game.mouse_camera && near(g_game.mouse_counts_full, 20.0), "mouse camera at 200%");
     check(g_game.fast_forward, "fast forward left as the engine had it");
 

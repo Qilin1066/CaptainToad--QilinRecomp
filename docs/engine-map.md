@@ -85,7 +85,9 @@ Where it differs from the family's later games, as found:
 | High-fps skeletal interpolation | The same capture-lerp-restore over `nn::g3d::SkeletonObj` world matrices, at the nine model drawers' `draw`, with `alModelCafe` in place of the later model controller. Sites in the table; not installed yet (needs the game running to check the matrix layout per bone). | reference sites `modelCafeCalc`, `simpleModelUpdateWorldMatrix`, `skeletonCalculateWorldMtx`, `modelDrawer*` |
 | Resolution / render-target scaling | The docked frame buffer's size is `initAgl`'s fourth and fifth arguments; the runtime can change them (`render_scale`). The scene's own render targets (`al::RenderVariables`, `agl::RenderBuffer`) are sized from the graphics system info; scaling them by texture size belongs in the NVN layer (scale every screen-sized render target and the viewports and scissors with it), as the engine gives no single place for them. | override `initAgl`; reference `renderVariablesCtor`, `initializeGraphicsSystem` |
 | Aspect / ultrawide camera | Hor+: the frame buffer widened to the display's shape in `initAgl`, and every 16:9 `sead::PerspectiveProjection::set` given the display's aspect (its only callers are `CameraPoseUpdater::update` and the shooter camera; projections of other shapes, such as render-to-texture, are left). The vertical field of view is kept, so the sides show more. A field of view scale is the same hook. | override `perspectiveSet`; `plan_display`, `adjust_perspective` |
-| Ultrawide layout | Layouts stay on the 1920x1080 virtual screen; on a wider frame buffer the layers stretch them unless each layer's projection is widened (`agl::lyr::Layer::calc_`, `getRenderProjection`) or the layout drawn into a 16:9 viewport centred. Not installed: needs the game drawing to choose. | reference `layerCalc`, `layerGetRenderProjection`, `ui2dLayoutDraw`, `layoutKitDraw` |
+| Ultrawide display buffer | `Application::init` builds the framework's `CreateArg` with a 1920x1080 display size (ints, copied to the framework at +0xb4, +0xb8); `sead::GameFrameworkNx::initializeGraphicsSystem` makes the NVN window's textures at it (the frame buffer is copied into them and the host shows them). Left at 16:9, a wide frame buffer is squeezed back into 16:9 (the 3D looks narrow). The override widens that size to the display's shape before the textures are made; its `Vector2f` argument (the 1920x1080 virtual canvas, framework+0x110) stays. | override `initializeGraphicsSystem`; `widen_display` |
+| Ultrawide layout | The layouts are made for the 1920x1080 virtual screen and get their projection from it: `al::initDrawInfo` (the al layouts: a perspective from a rectangle, through `initDrawInfoDefault`, `LayoutKeeper::setupToUseLayoutDimensions`, `EuiScreen::doSetupDrawInfo_`) and `eui::SetupDrawInfoOrtho` (the eui screens: an ortho of the layout's size). A 16:9 rectangle or size is widened about its centre, so the HUD keeps its shape in the 16:9 middle (`hud = centre`). Then `nn::ui2d::Layout::CalculateImpl` and `eui::LayoutEx::CalculateImpl` (vtable only) place the panes: screen-sized panes widen (a fade covers the whole picture; with `edges`, the root and screen-sized containers too, so the panes the layouts anchor left or right (the parent-relative origin, pane+0x5b) reach the screen's edges), and with `edges` a pane measured from the centre that sits in a side quarter and is narrower than half the screen moves out by the extra width on its side, for that calculation only (its translation goes back after it). Layouts of other shapes (drawn into textures) are left. | overrides `alInitDrawInfo`, `euiSetupDrawInfoOrtho`, `ui2dLayoutCalculateImpl`, `euiLayoutCalculateImpl`; `widen_layout_rect`, `widen_layout_size`, `layout_pane` |
+| Shadow resolution | `al::ShadowDirector::movement` gives `agl::sdw::ShadowMap::setSize` the stage's square every step (rounded to 8); `allocDepthBuffer` takes the depth buffers from agl's dynamic texture allocator at that size each frame, and the shadow pass's viewport follows it. The override multiplies it (`shadow_resolution` 200, 400), capped at 8192. | override `shadowMapSetSize`; `shadow_size` |
 | Depth of field | `al::DepthOfFieldDrawer::draw` composes through `agl::pfx::DepthOfField::draw`/`drawCompose_`; turning it off is best done where the composite pass is recognised in the NVN layer (skipping the drawer may leave its target unwritten). | reference `dofDrawerDraw`, `pfxDofDraw`, `pfxDofDrawCompose` |
 | HUD / layout system | `al::LayoutSystem::initEui` sets up `eui` and the fonts (section 3); `al::LayoutKit::draw` draws the HUD. | reference `layoutSystemInitEui`, `layoutKitDraw` |
 | Mouse camera | The camera turns with `kp::getRightStick`; mouse motion is added to it as a stick deflection, taken once per logic step. A direct angle drive would go through `CameraPoserKinopioBrigade::calcBaseAngle` / `updateTouchRotate` (sites listed). | override `getRightStick`; `mouse_to_stick` |
@@ -94,11 +96,13 @@ Where it differs from the family's later games, as found:
 ### Calls the generated code makes directly
 
 The lifter turns a `bl` to a known function into a direct C++ call, which does not pass through the dispatch table
-where an override sits. Of the nine overrides, three are only ever reached through vtables (`procFrame_`,
-`GameSystem::movement`, `ControllerMgr::calc`) and work by replacing their table entry. The other six are called
-directly: `kp::getRightStick` (5 call sites), `al::CameraDirector::update` (7), `al::LiveActorKit::preDrawGraphics`
-(4), `sead::PerspectiveProjection::set` (2), `agl::driver::NVNMgr::registerSampler_` (2, both in `registerSampler`),
-`al::GameFrameworkNx::initAgl` (1). For those the lifter has to emit
+where an override sits. Of the fifteen overrides, five are only ever reached through vtables (`procFrame_`,
+`GameSystem::movement`, `ControllerMgr::calc`, and the two layouts' `CalculateImpl`) and work by replacing their table
+entry. The other ten are called directly: `kp::getRightStick` (5 call sites), `al::CameraDirector::update` (7),
+`al::LiveActorKit::preDrawGraphics` (4), `sead::PerspectiveProjection::set` (2),
+`agl::driver::NVNMgr::registerSampler_` (2, both in `registerSampler`), `al::GameFrameworkNx::initAgl` (1),
+`sead::GameFrameworkNx::initializeGraphicsSystem` (1), `al::initDrawInfo` (3), `eui::SetupDrawInfoOrtho` (1),
+`agl::sdw::ShadowMap::setSize` (1). For those the lifter has to emit
 calls to these addresses through `nx::call` (the table), listed in `runtime/game/data/v130_dispatched.txt`.
 
 ## 3. Fonts
@@ -160,10 +164,11 @@ symbol table of the player's own `main`.
 | `modelDrawerForward` | Interpolation | reference | `main+0x359920` | 316 | `al::ModelDrawerForward::draw() const` |
 | `modelDrawerInvincible` | Interpolation | reference | `main+0x359c10` | 336 | `al::ModelDrawerInvincible::draw() const` |
 | `initAgl` | Resolution | override | `main+0x40c230` | 1608 | `al::GameFrameworkNx::initAgl(sead::Heap*, int, int, int, int, int, int)` |
-| `initializeGraphicsSystem` | Resolution | reference | `main+0x539680` | 2368 | `sead::GameFrameworkNx::initializeGraphicsSystem(sead::Heap*, sead::Vector2<float> const&)` |
+| `initializeGraphicsSystem` | Resolution | override | `main+0x539680` | 2368 | `sead::GameFrameworkNx::initializeGraphicsSystem(sead::Heap*, sead::Vector2<float> const&)` |
 | `renderVariablesCtor` | Resolution | reference | `main+0x3fb7f0` | 412 | `al::RenderVariables::RenderVariables(al::GraphicsSystemInfo*, al::LiveActorKit*, al::SimpleModelEnv const*, int, int, int, bool, bool, bool)` |
 | `layerRendererSetDisplayInfo` | Resolution | reference | `main+0x652050` | 68 | `agl::lyr::Renderer::CreateArg::setDisplayInfo(int, sead::Vector2<int> const&, sead::Vector2<int> const&)` |
 | `renderDisplayInitialize` | Resolution | reference | `main+0x6543e0` | 852 | `agl::lyr::RenderDisplay::initialize(int, sead::SafeStringBase<char> const&, sead::Vector2<int> const&, sead::Vector2<int> const&, sead::LogicalFrameBuffer*, int, int, bool, sead::Heap*)` |
+| `shadowMapSetSize` | Resolution | override | `main+0x696830` | 36 | `agl::sdw::ShadowMap::setSize(sead::Vector2<int> const&)` |
 | `perspectiveSet` | Aspect | override | `main+0x56fff0` | 112 | `sead::PerspectiveProjection::set(float, float, float, float)` |
 | `perspectiveSetFovy` | Aspect | reference | `main+0x56feb0` | 92 | `sead::PerspectiveProjection::setFovy_(float)` |
 | `perspectiveSetTBLR` | Aspect | reference | `main+0x570400` | 212 | `sead::PerspectiveProjection::setTBLR(float, float, float, float)` |
@@ -177,6 +182,10 @@ symbol table of the player's own `main`.
 | `ui2dCalculateGlobalMatrix` | Layout | reference | `main+0x4d63b0` | 76 | `nn::ui2d::Layout::CalculateGlobalMatrix(nn::ui2d::DrawInfo&, bool)` |
 | `layerCalc` | Layout | reference | `main+0x657e60` | 3460 | `agl::lyr::Layer::calc_(sead::Controller const*, int, bool)` |
 | `layerGetRenderProjection` | Layout | reference | `main+0x657cc0` | 48 | `agl::lyr::Layer::getRenderProjection() const` |
+| `alInitDrawInfo` | Layout | override | `main+0x413b10` | 420 | `al::initDrawInfo(nn::ui2d::DrawInfo*, nn::ui2d::GraphicsResource*, nn::font::Rectangle const&)` |
+| `euiSetupDrawInfoOrtho` | Layout | override | `main+0x6a1e60` | 200 | `eui::SetupDrawInfoOrtho(nn::ui2d::DrawInfo*, nn::ui2d::Size const&)` |
+| `ui2dLayoutCalculateImpl` | Layout | override | `main+0x4d74e0` | 108 | `nn::ui2d::Layout::CalculateImpl(nn::ui2d::DrawInfo&, bool)` |
+| `euiLayoutCalculateImpl` | Layout | override | `main+0x6ab980` | 124 | `eui::LayoutEx::CalculateImpl(nn::ui2d::DrawInfo&, bool)` |
 | `getRightStick` | CameraInput | override | `main+0x27bc00` | 560 | `kp::getRightStick(int)` |
 | `cameraInputStickDir` | CameraInput | reference | `main+0x27c620` | 2600 | `kp::tryGetKinopioCameraInputStickDir(GameDataHolder*, sead::Vector2<float>*, int, int, bool, bool, bool)` |
 | `brigadeCameraUpdate` | CameraInput | reference | `main+0x1de30` | 980 | `CameraPoserKinopioBrigade::update()` |

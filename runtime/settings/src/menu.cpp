@@ -629,7 +629,12 @@ void Menu::display_page() {
                                                              "32:9", "The window's"};
     choice("Aspect ratio", s_.aspect, kAspects);
     overridden_note("aspect");
-    tooltip("Wider than 16:9 shows more of the level at the sides; the HUD keeps its place.");
+    tooltip("Wider than 16:9 shows more of the level at the sides.");
+    static constexpr std::array<const char*, 2> kHud = {"At the screen's edges", "In the 16:9 middle"};
+    ImGui::BeginDisabled(s_.aspect == Aspect::r16_9 || s_.aspect == Aspect::r16_10);
+    choice("HUD", s_.hud, kHud);
+    ImGui::EndDisabled();
+    tooltip("Wider than 16:9: the HUD's sides at the edges of the screen, or all of it in the middle. Never stretched.");
     {
         int pick = 0;  // auto, then kScales
         for (size_t i = 0; i < std::size(kScales); ++i)
@@ -652,6 +657,15 @@ void Menu::display_page() {
                 "a faster GPU.");
     }
     percent("Field of view", s_.field_of_view, 70, 130);
+    {
+        static constexpr unsigned kShadow[] = {100, 200, 400};
+        static constexpr std::array<const char*, 3> kShadowNames = {"The game's own", "Double", "Quadruple"};
+        int pick = 0;
+        for (int i = 0; i < 3; ++i)
+            if (kShadow[i] == s_.shadow_resolution) pick = i;
+        if (ImGui::Combo("Shadow resolution", &pick, kShadowNames.data(), 3)) s_.shadow_resolution = kShadow[pick];
+        tooltip("The shadow maps' size, from the game's own: sharper shadow edges, a little more GPU work.");
+    }
     static constexpr std::array<const char*, 6> kCaps = {"30", "60 (the game's own)", "120", "144", "240", "Unlocked"};
     choice("Frame rate", s_.frame_rate, kCaps);
     overridden_note("frame_rate");

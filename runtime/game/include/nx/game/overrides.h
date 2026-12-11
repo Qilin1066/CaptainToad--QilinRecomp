@@ -9,6 +9,7 @@
 
 #include "nx/game/hooks.h"
 #include "nx/game/pacing.h"
+#include "nx/game/view.h"
 
 namespace nx::game {
 
@@ -23,6 +24,9 @@ struct Settings {
     float display_aspect = 0.0f;  // the window's width / height; 0: the game's 16:9
     float render_scale = 1.0f;    // the docked frame buffer's height / 1080
     float fov_scale = 1.0f;       // the 3D cameras' vertical field of view
+    // Wider than 16:9: the HUD's sides at the screen's edges, or the whole HUD in the 16:9 middle. Any time.
+    HudPlace hud = HudPlace::edges;
+    int shadow_scale = 1;         // the shadow maps' size, times the game's own (1, 2 or 4). Any time.
     bool mouse_camera = false;    // mouse motion turns the camera, as the right stick
     float mouse_counts_full = 40.0f;  // counts in one logic step that make a full stick deflection
 };

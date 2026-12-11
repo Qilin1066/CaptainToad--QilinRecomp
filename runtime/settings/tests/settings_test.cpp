@@ -47,6 +47,7 @@ static void test_defaults() {
     const Settings s = default_settings();
     check(s.frame_rate == FrameCap::fps60 && s.interpolate, "default frame rate: the game's 60, interpolation on");
     check(s.aspect == Aspect::r16_9 && s.internal_scale == 100, "default picture: the game's 16:9 at 100%");
+    check(s.hud == Hud::edges && s.shadow_resolution == 100, "default HUD at the edges, the game's own shadows");
     check(s.mode == Mode::handheld, "default mode: handheld (the mouse is the touch screen)");
     check(s.volume == 100 && s.channels == Channels::stereo, "default sound: full volume, stereo");
     check(s.language == "auto", "default language: the computer's");
@@ -90,6 +91,7 @@ static void test_round_trip() {
     s.aspect = Aspect::r32_9;
     s.internal_scale = 0;
     s.field_of_view = 115;
+    s.hud = Hud::centre, s.shadow_resolution = 400;
     s.frame_rate = FrameCap::unlocked;
     s.interpolate = false;
     s.scaling = host::Scaling::integer;
@@ -199,6 +201,13 @@ static void test_versions() {
     check(!parse_settings("[display]\nanisotropic_filtering = 32\n", s, error) && error.find("2, 4, 8 or 16") != std::string::npos,
           "anisotropy past 16");
     check(parse_settings("[display]\nanisotropic_filtering = 16\n", s, error) && s.anisotropic_filtering == 16, "16x");
+    check(parse_settings("[display]\nhud = center\nshadow_resolution = 200%\n", s, error) && s.hud == Hud::centre &&
+              s.shadow_resolution == 200,
+          "hud center (either spelling), shadows 200%");
+    check(!parse_settings("[display]\nhud = stretched\n", s, error) && error.find("edges or centre") != std::string::npos,
+          "hud is edges or centre");
+    check(!parse_settings("[display]\nshadow_resolution = 300\n", s, error) && error.find("200 or 400") != std::string::npos,
+          "shadow resolution 300 isn't offered");
     int version = 0;
     std::vector<std::string> e2;
     parse_settings_keeping_going("[display]\nvsync = true\n", e2, nullptr, &version);
@@ -261,7 +270,8 @@ static void test_files() {
 
 static const char* fake_env(const char* name) {
     static const std::map<std::string, std::string> env = {
-        {"TOAD_HANDHELD", "0"}, {"TOAD_FPS", "120"}, {"TOAD_LANGUAGE", "fr-ca"}, {"TOAD_ASPECT", "21:9"}, {"TOAD_SCALE", "nope"}, {"TOAD_VOLUME", "50"}};
+        {"TOAD_HANDHELD", "0"}, {"TOAD_FPS", "120"}, {"TOAD_LANGUAGE", "fr-ca"}, {"TOAD_ASPECT", "21:9"}, {"TOAD_SCALE", "nope"}, {"TOAD_VOLUME", "50"},
+        {"TOAD_HUD", "centre"}, {"TOAD_SHADOWS", "400"}};
     const auto it = env.find(name);
     return it == env.end() ? nullptr : it->second.c_str();
 }
@@ -280,6 +290,15 @@ static void test_overrides() {
     check(o.has_interpolate && !o.interpolate, "--no-interpolate");
     check(o.has_volume && o.volume == 50, "TOAD_VOLUME");
     check(o.has_language && o.language == "fr-CA", "TOAD_LANGUAGE, spelled as the codes are");
+    check(o.has_hud && o.hud == Hud::centre && overridden(o, "hud"), "TOAD_HUD");
+    check(o.has_shadows && o.shadow_resolution == 400 && overridden(o, "shadow_resolution"), "TOAD_SHADOWS");
+    std::vector<std::string> errs3;
+    const Overrides sh = parse_overrides({"--shadows", "200%", "--hud", "edges"}, fake_env, errs3);
+    check(errs3.size() == 1 && sh.shadow_resolution == 200 && sh.hud == Hud::edges, "--shadows and --hud win over the environment");
+    const Settings eh = effective(default_settings(), sh);
+    check(eh.shadow_resolution == 200 && eh.hud == Hud::edges, "effective takes the HUD and shadows");
+    parse_overrides({"--shadows", "300"}, nullptr, errs3);
+    check(errs3.size() == 2, "a bad --shadows is said");
     std::vector<std::string> errs2;
     const Overrides lang = parse_overrides({"--language", "ja"}, fake_env, errs2);
     check(lang.language == "ja" && overridden(lang, "language"), "--language wins over TOAD_LANGUAGE");

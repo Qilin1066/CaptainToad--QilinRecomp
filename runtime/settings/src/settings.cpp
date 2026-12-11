@@ -177,6 +177,7 @@ std::string language_code(const std::string& text) {
 
 const char* frame_cap_text(FrameCap c) { return kFrameCaps[unsigned(c)]; }
 const char* aspect_text(Aspect a) { return kAspects[unsigned(a)]; }
+const char* hud_text(Hud h) { return h == Hud::centre ? "centre" : "edges"; }
 const char* anti_aliasing_text(AntiAliasing a) { return kAntiAliasing[unsigned(a)]; }
 
 namespace {
@@ -292,6 +293,20 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                     return true;
                 }
                 if (name == "field_of_view") return number(s.field_of_view, 70, 130);
+                if (name == "hud") {
+                    if (v == "edges") s.hud = Hud::edges;
+                    else if (v == "centre" || v == "center") s.hud = Hud::centre;
+                    else return fail("hud is edges or centre");
+                    return true;
+                }
+                if (name == "shadow_resolution") {
+                    std::string digits = v;
+                    if (!digits.empty() && digits.back() == '%') digits.pop_back();
+                    if (digits != "100" && digits != "200" && digits != "400")
+                        return fail("shadow_resolution is 100 (the game's own), 200 or 400");
+                    s.shadow_resolution = unsigned(std::stoul(digits));
+                    return true;
+                }
                 if (name == "frame_rate") {
                     if (!frame_cap_from(v, s.frame_rate)) return fail("frame_rate is 30, 60, 120, 144, 240 or unlocked");
                     return true;
@@ -338,7 +353,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (name == "variable_refresh") return boolean(s.variable_refresh);
                 if (name == "gpu") return s.gpu = value, true;
                 if (name == "performance_overlay") return boolean(s.performance_overlay);
-                return unknown("fullscreen monitor aspect internal_scale field_of_view frame_rate interpolate scaling smooth "
+                return unknown("fullscreen monitor aspect internal_scale field_of_view hud shadow_resolution frame_rate "
+                               "interpolate scaling smooth "
                                "anti_aliasing aa_ui anisotropic_filtering area_downscale fsr sharpness vsync low_latency match_refresh "
                                "variable_refresh gpu performance_overlay");
             }
@@ -483,7 +499,7 @@ std::string settings_text(const Settings& s) {
         "fullscreen = " + b(s.fullscreen) + "\n"
         "monitor = " + q(s.monitor) + "\n"
         "# The picture's shape: 16:9 (the game's own), 16:10 (16:9 with bars), 21:9, 32:9, or auto (the window's).\n"
-        "# Wider than 16:9 shows more at the sides; the HUD stays in its 16:9 place. From the next start.\n"
+        "# Wider than 16:9 shows more at the sides (hud says where the HUD goes). From the next start.\n"
         "aspect = " + aspect_text(s.aspect) + "\n"
         "# The game's resolution in percent of the console's (1920x1080 docked, 1280x720 handheld): 50, 75, 100,\n"
         "# 150, 200, 300 or 400, or auto (the window's height). Higher is sharper and needs a faster GPU. From the\n"
@@ -491,6 +507,11 @@ std::string settings_text(const Settings& s) {
         "internal_scale = " + (s.internal_scale ? u(s.internal_scale) : std::string("auto")) + "\n"
         "# The 3D cameras' field of view, percent of the game's (70 to 130).\n"
         "field_of_view = " + u(s.field_of_view) + "\n"
+        "# Wider than 16:9, the HUD: edges (its sides at the screen's edges) or centre (all of it in the 16:9\n"
+        "# middle). It is never stretched. From the next start.\n"
+        "hud = " + hud_text(s.hud) + "\n"
+        "# The shadows' resolution in percent of the game's own: 100, 200 (sharper) or 400.\n"
+        "shadow_resolution = " + u(s.shadow_resolution) + "\n"
         "# Frames a second: 30, 60 (the game's own), 120, 144, 240 or unlocked. The game still plays at its own\n"
         "# speed; above 60, interpolate draws the cameras between its steps (off: each step shown as it comes).\n"
         "frame_rate = " + frame_cap_text(s.frame_rate) + "\n"
@@ -726,6 +747,16 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
             else if (v == "6" || v == "5.1" || v == "surround") o.channels = Channels::surround;
             else return bad("2 (stereo) or 6 (5.1)");
             o.has_channels = true;
+        } else if (what == "hud") {
+            if (v == "edges") o.hud = Hud::edges;
+            else if (v == "centre" || v == "center") o.hud = Hud::centre;
+            else return bad("edges or centre");
+            o.has_hud = true;
+        } else if (what == "shadows") {
+            std::string digits = v;
+            if (!digits.empty() && digits.back() == '%') digits.pop_back();
+            if (digits != "100" && digits != "200" && digits != "400") return bad("100 (the game's own), 200 or 400");
+            o.shadow_resolution = unsigned(std::stoul(digits)), o.has_shadows = true;
         }
         o.said.push_back(from);
         return true;
@@ -735,7 +766,8 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
         static constexpr const char* kVars[][2] = {{"TOAD_HANDHELD", "mode"},   {"TOAD_FPS", "fps"},
                                                    {"TOAD_INTERPOLATE", "interpolate"}, {"TOAD_ASPECT", "aspect"},
                                                    {"TOAD_SCALE", "scale"},     {"TOAD_VOLUME", "volume"},
-                                                   {"TOAD_CHANNELS", "channels"}, {"TOAD_LANGUAGE", "language"}};
+                                                   {"TOAD_CHANNELS", "channels"}, {"TOAD_LANGUAGE", "language"},
+                                                   {"TOAD_HUD", "hud"},         {"TOAD_SHADOWS", "shadows"}};
         for (const auto& var : kVars)
             if (const char* e = getenv(var[0]); e && *e) take(var[1], e, std::string(var[0]) + "=" + e);
     }
@@ -764,6 +796,8 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
         else if (a == "--scale") with_value("scale");
         else if (a == "--volume") with_value("volume");
         else if (a == "--language") with_value("language");
+        else if (a == "--hud") with_value("hud");
+        else if (a == "--shadows") with_value("shadows");
     }
     return o;
 }
@@ -779,6 +813,8 @@ Settings effective(const Settings& base, const Overrides& o) {
     if (o.has_scale) s.internal_scale = o.internal_scale;
     if (o.has_volume) s.volume = o.volume;
     if (o.has_channels) s.channels = o.channels;
+    if (o.has_hud) s.hud = o.hud;
+    if (o.has_shadows) s.shadow_resolution = o.shadow_resolution;
     return s;
 }
 
@@ -787,7 +823,8 @@ bool overridden(const Overrides& o, const char* key) {
     return (k == "fullscreen" && o.has_fullscreen) || (k == "mode" && o.has_mode) || (k == "language" && o.has_language) ||
            (k == "frame_rate" && o.has_frame_rate) || (k == "interpolate" && o.has_interpolate) ||
            (k == "aspect" && o.has_aspect) || (k == "internal_scale" && o.has_scale) ||
-           (k == "volume" && o.has_volume) || (k == "channels" && o.has_channels);
+           (k == "volume" && o.has_volume) || (k == "channels" && o.has_channels) || (k == "hud" && o.has_hud) ||
+           (k == "shadow_resolution" && o.has_shadows);
 }
 
 }  // namespace nx::settings
