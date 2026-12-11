@@ -74,7 +74,8 @@ struct SubmitWork {
 };
 struct PresentWork {
     TextureId id;
-    GameTimes game;  // TOAD_GPU_TIMING (timing.hpp)
+    GameTimes game;     // TOAD_GPU_TIMING (timing.hpp)
+    uint64_t flip = 0;  // when it is to be shown (present's flip)
 };
 struct ProgramWork {
     ProgramId id;
@@ -117,6 +118,8 @@ struct Inbox {
     std::atomic<float> anisotropy{1.0f};  // set_anisotropy
     // The game's blocked time since its last present (timing.hpp's GameTimes).
     std::atomic<uint64_t> ahead_ns{0}, sync_ns{0}, syncs{0};
+    std::atomic<uint64_t> flipped_ns{0};       // render::flipped
+    std::atomic<bool> present_at_flip{false};  // set_present_at_flip
 };
 Inbox& inbox();
 void post(Work w);
@@ -346,7 +349,8 @@ private:
     void clear_color(const ClearColor& c);
     void clear_depth_stencil(const ClearDepthStencil& c);
     void copy(const CopyTexture& c);
-    void present(TextureId id, uint64_t ticket);
+    void present(TextureId id, uint64_t ticket, uint64_t flip);
+    uint64_t flip_wait_ns_ = 0;  // the last present's wait for its flip (not counted as its work)
     void draw_progress(GpuImage& img);  // the prebuild's bar over a picture (in TRANSFER_DST)
 
     // Draws (draw.cpp)

@@ -22,7 +22,9 @@ void set_address_resolver(const uint8_t* (*)(uint64_t)) {}
 void set_window_origin(uint32_t) {}
 void set_depth_mode(uint32_t) {}
 void submit(std::span<const std::shared_ptr<const CommandList>>) {}
-void present(TextureId) { ++g_presented; }
+void present(TextureId, uint64_t) { ++g_presented; }
+void set_present_at_flip(bool) {}
+void flipped(uint64_t) {}
 void finish() {}
 uint64_t fence() { return 0; }
 void finish_to(uint64_t) {}

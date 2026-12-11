@@ -42,7 +42,7 @@ FrameTiming::FrameTiming(const qilin::host::Gpu& gpu, size_t slots) {
     if (std::strcmp(e, "1") != 0) {
         csv_ = std::fopen(e, "w");
         if (csv_)
-            std::fprintf(csv_, "frame,wall_ms,game_ms,gpu_ms,submits,replay_ms,present_ms,fence_ms,ahead_ms,sync_ms,syncs\n");
+            std::fprintf(csv_, "frame,wall_ms,game_ms,gpu_ms,submits,replay_ms,present_ms,fence_ms,ahead_ms,sync_ms,syncs,flip_ms\n");
         else
             std::fprintf(stderr, "render timing: can't write %s\n", e);
     }
@@ -110,6 +110,9 @@ void FrameTiming::presented(uint64_t frame, uint64_t now_ns, const GameTimes& ga
     r.wall_ns = last_wall_ ? now_ns - last_wall_ : 0;
     r.game_ns = last_game_ && game.posted_ns > last_game_ ? game.posted_ns - last_game_ : 0;
     last_wall_ = now_ns, last_game_ = game.posted_ns;
+    // (the flip before this present's: the game went on from its last present then)
+    r.flip_ns = last_flip_ && game.flipped_ns > last_flip_ ? game.flipped_ns - last_flip_ : 0;
+    if (game.flipped_ns) last_flip_ = game.flipped_ns;
     r.ahead_ns = game.ahead_ns, r.sync_ns = game.sync_ns, r.syncs = game.syncs;
     // Frames whose command buffers are all done (a slot is reused at most every few frames).
     for (auto it = recs_.begin(); it != recs_.end() && it->first + 4 <= frame;) {
@@ -121,10 +124,11 @@ void FrameTiming::presented(uint64_t frame, uint64_t now_ns, const GameTimes& ga
 
 void FrameTiming::finish(uint64_t frame, const Rec& r) {
     if (csv_) {
-        std::fprintf(csv_, "%llu,%.3f,%.3f,%.3f,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%llu\n", static_cast<unsigned long long>(frame),
+        std::fprintf(csv_, "%llu,%.3f,%.3f,%.3f,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%llu,%.3f\n", static_cast<unsigned long long>(frame),
                      double(r.wall_ns) / 1e6, double(r.game_ns) / 1e6, double(r.gpu_ns) / 1e6, r.submits,
                      double(r.replay_ns) / 1e6, double(r.present_ns) / 1e6, double(r.fence_ns) / 1e6,
-                     double(r.ahead_ns) / 1e6, double(r.sync_ns) / 1e6, static_cast<unsigned long long>(r.syncs));
+                     double(r.ahead_ns) / 1e6, double(r.sync_ns) / 1e6, static_cast<unsigned long long>(r.syncs),
+                     double(r.flip_ns) / 1e6);
         if (frame % 64 == 0) std::fflush(csv_);  // (the program ends with _Exit)
     }
     if (window_.empty()) window_first_ = frame;

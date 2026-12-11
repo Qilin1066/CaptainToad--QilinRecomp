@@ -28,6 +28,7 @@ struct GameTimes {
     uint64_t ahead_ns = 0;         // since its last present: blocked in present()
     uint64_t sync_ns = 0;          // since its last present: all threads blocked in finish()
     uint64_t syncs = 0;            // finish() calls
+    uint64_t flipped_ns = 0;       // when the game went on from its present before (render::flipped; 0: unknown)
 };
 
 class FrameTiming {
@@ -51,7 +52,7 @@ public:
 private:
     struct Rec {
         uint64_t wall_ns = 0, game_ns = 0, gpu_ns = 0, replay_ns = 0, present_ns = 0, fence_ns = 0;
-        uint64_t ahead_ns = 0, sync_ns = 0, syncs = 0;
+        uint64_t ahead_ns = 0, sync_ns = 0, syncs = 0, flip_ns = 0;
         uint32_t submits = 0, pending = 0;
         bool presented = false;
     };
@@ -67,7 +68,7 @@ private:
     std::vector<uint64_t> slot_frame_;  // the frame each slot's command buffer belongs to
     std::vector<bool> slot_timed_;
     std::map<uint64_t, Rec> recs_;
-    uint64_t last_wall_ = 0, last_game_ = 0;
+    uint64_t last_wall_ = 0, last_game_ = 0, last_flip_ = 0;
     FILE* csv_ = nullptr;
     std::vector<Rec> window_;  // finished frames since the last summary
     uint64_t window_first_ = 0, window_last_ = 0;

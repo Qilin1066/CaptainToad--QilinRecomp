@@ -261,6 +261,7 @@ void host_loop(const HostOptions& options) {
         const float hz = display.refresh_rate();
         pacing::set_display(pacing::Rate{uint32_t(std::lround(double(hz) * 1000.0)), 1000}, s.vsync, s.variable_refresh);
         render::set_frames_ahead(pacing::frames_ahead(s.vsync, s.low_latency));
+        render::set_present_at_flip(!s.vsync || s.variable_refresh);  // (FIFO vsync paces the frames itself)
         render::set_anisotropy(float(s.anisotropic_filtering ? s.anisotropic_filtering : 1));
 #if TOAD_POST && TOAD_RENDER
         {
