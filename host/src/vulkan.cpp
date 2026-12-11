@@ -389,6 +389,28 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             f13.pNext = &fdcc;
         }
     }
+    // Optional: pipelines linked from parts (see Gpu::graphics_pipeline_library).
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT fgpl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    {
+        const char* off = std::getenv("QILIN_NO_GPL");
+        if (!(off && *off && *off != '0') && has_extension(g.physical, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+            has_extension(g.physical, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fgpl};
+            vkGetPhysicalDeviceFeatures2(g.physical, &q);
+            if (fgpl.graphicsPipelineLibrary) {
+                VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT props{
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
+                VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &props};
+                vkGetPhysicalDeviceProperties2(g.physical, &p2);
+                g.graphics_pipeline_library = true;
+                g.gpl_fast_linking = props.graphicsPipelineLibraryFastLinking;
+                dext.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+                dext.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+                fgpl.pNext = f13.pNext;
+                f13.pNext = &fgpl;
+            }
+        }
+    }
 #if defined(__APPLE__)
     if (has_extension(g.physical, "VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
 #endif

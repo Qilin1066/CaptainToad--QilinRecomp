@@ -59,6 +59,10 @@ struct Gpu {
          independent_blend = false;
     // VK_EXT_depth_clip_control: pipelines can take clip space depth as -1..1 (OpenGL's), mapped to 0..1.
     bool depth_clip_control = false;
+    // VK_EXT_graphics_pipeline_library (with VK_KHR_pipeline_library): pipelines linked from parts built ahead
+    // (vertex input, shaders, output), so a new state costs a link instead of a compile. gpl_fast_linking: the
+    // device links them quickly without optimizing. QILIN_NO_GPL=1: off.
+    bool graphics_pipeline_library = false, gpl_fast_linking = false;
     // Anisotropic texture filtering: the most the device allows, or 1 without it.
     float max_anisotropy = 1.0f;
     // Every device here that could draw (the settings menu offers them).
