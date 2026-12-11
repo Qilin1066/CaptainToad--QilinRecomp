@@ -45,6 +45,13 @@
 #endif
 #endif
 
+#if TOAD_POST && TOAD_RENDER
+#include <memory>
+
+#include <nx/post/post.hpp>
+#include <nx/render/present.hpp>
+#endif
+
 #include "process.hpp"
 
 namespace nx {
@@ -144,6 +151,26 @@ void host_loop(const HostOptions& options) {
 #endif
     if (options.width && options.height) o.width = options.width, o.height = options.height;
     qilin::host::Display display(o);
+#if TOAD_POST && TOAD_RENDER
+    // The passes between the renderer's present copy and the display: FXAA and the area downscale (runtime/post).
+    // The program ends with _Exit: the hooks and the passes are never torn down.
+    static std::unique_ptr<post::Post> post_passes = std::make_unique<post::Post>(display.gpu());
+    static std::mutex post_lock;
+    static post::Options post_options;
+    render::set_present_filter([&display](VkCommandBuffer cmd, const render::PresentFrame& f) {
+        post::Options opts;
+        {
+            std::lock_guard lk(post_lock);
+            opts = post_options;
+        }
+        const VkExtent2D e = display.shown_extent(float(f.width) / float(f.height), f.height);
+        const bool fxaa = post::fxaa_at(opts, false) == post::FxaaAt::present;
+        const post::Frame out = post_passes->process(cmd, {f.image, f.view, f.width, f.height, f.format},
+                                                     {e.width, e.height}, fxaa, opts.area_downscale);
+        return render::PresentFrame{out.image, out.view, out.width, out.height, out.format};
+    });
+    render::set_view_retired([](VkImageView v) { post_passes->forget(v); });
+#endif
     render::attach(display);
 #if TOAD_SETTINGS_APPLY
     // The settings: <data>/captaintoad.ini, with this run's command line and environment over it. A replay takes
@@ -194,6 +221,12 @@ void host_loop(const HostOptions& options) {
         pacing::set_display(pacing::Rate{uint32_t(std::lround(double(hz) * 1000.0)), 1000}, s.vsync, s.variable_refresh);
         render::set_frames_ahead(pacing::frames_ahead(s.vsync, s.low_latency));
         render::set_anisotropy(float(s.anisotropic_filtering ? s.anisotropic_filtering : 1));
+#if TOAD_POST && TOAD_RENDER
+        {
+            std::lock_guard lk(post_lock);
+            post_options = {post::AntiAliasing(s.anti_aliasing), s.aa_ui, s.anisotropic_filtering, s.area_downscale};
+        }
+#endif
     };
     settings::set_hooks(std::move(hooks));
     const auto window_size = [&display](unsigned& w, unsigned& h) {
