@@ -209,7 +209,7 @@ void Replayer::begin_frame() {
     Frame& f = frames_[next_frame_];
     if (f.pending) {
         const uint64_t t0 = timing_->on() ? steady_ns() : 0;
-        check(vkWaitForFences(gpu_.device, 1, &f.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        wait_fence(f);
         if (timing_->on()) timing_->add_fence(presents_seen_ + 1, steady_ns() - t0);
         reap(f);
     }
@@ -340,12 +340,31 @@ void Replayer::reap(Frame& f) {
     in.done.notify_all();
 }
 
+// A frame's fence, waited for a slice at a time: a GPU that stops without the driver noticing (no device loss) would
+// otherwise hold the main thread, and with it the game, for good and without a word. Past kGpuHangNs the program ends
+// with the reason in the log.
+void Replayer::wait_fence(Frame& f) {
+    constexpr uint64_t kSliceNs = 2'000'000'000, kGpuHangNs = 30'000'000'000;
+    for (uint64_t waited = 0;;) {
+        const VkResult r = vkWaitForFences(gpu_.device, 1, &f.fence, VK_TRUE, kSliceNs);
+        if (r == VK_SUCCESS) return;
+        if (r != VK_TIMEOUT) check(r, "vkWaitForFences");
+        waited += kSliceNs;
+        std::fprintf(stderr, "render: the GPU has not finished a frame in %llu s\n",
+                     static_cast<unsigned long long>(waited / 1'000'000'000));
+        if (waited >= kGpuHangNs)
+            qilin::host::die("the GPU has not finished a frame in %llu s: it stopped (a driver or GPU fault). Start the "
+                             "game again; if it happens again, update the graphics driver",
+                             static_cast<unsigned long long>(waited / 1'000'000'000));
+    }
+}
+
 // Frames complete in the order they were submitted (one queue): oldest first.
 void Replayer::reap_finished(bool wait) {
     for (size_t k = 0; k < frames_.size(); ++k) {
         Frame& f = frames_[(next_frame_ + k) % frames_.size()];
         if (!f.pending) continue;
-        if (wait) check(vkWaitForFences(gpu_.device, 1, &f.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        if (wait) wait_fence(f);
         else if (vkGetFenceStatus(gpu_.device, f.fence) != VK_SUCCESS) return;
         reap(f);
     }

@@ -137,6 +137,9 @@ private:
 }  // namespace
 
 void host_loop(const HostOptions& options) {
+    // The host's fatal errors (a lost GPU, out of device memory, a surface lost for good) into the game's log, as its
+    // own are: without this they went to stderr only, which a player's windowed program has nowhere to show.
+    qilin::host::set_fatal_handler([](const char* message) { fatal("%s", message); });
 #if TOAD_REPLAY
     replay::set_log([](const char* line) { log("%s", line); });
     if (!replay::start_from_env()) std::_Exit(2);

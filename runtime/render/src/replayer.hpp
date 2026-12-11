@@ -320,6 +320,7 @@ private:
     void copy_back_targets();
     void reap(Frame& f);
     void reap_finished(bool wait);
+    void wait_fence(Frame& f);  // dies once the GPU has stopped (a hang the driver didn't report)
 
     // Images (renderer.cpp)
     GpuImage make_image(VkFormat format, VkImageAspectFlags aspect, Dim dim, uint32_t width, uint32_t height,
