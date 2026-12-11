@@ -61,6 +61,10 @@ SEQUENCES = [
     [(0xF2400C01, "ands x1, x0, #0xf"), (0x9A8203E3, "csel x3, xzr, x2, eq")],
     [(0x1E602020, "fcmp d1, d0"), (0x1E22CC20, "fcsel s0, s1, s2, gt"), (0x1F020C20, "fmadd s0, s1, s2, s3"),
      (0x1E380000, "fcvtzs w0, s0")],
+    # the vector forms --simd maps to nx/simd.h
+    [(0x4E22CC20, "fmla v0.4s, v1.4s, v2.4s"), (0x0EA2CC20, "fmls v0.2s, v1.2s, v2.2s"),
+     (0x4E22FC20, "frecps v0.4s, v1.4s, v2.4s"), (0x6EA1D820, "frsqrte v0.4s, v1.4s"),
+     (0x0EA1D820, "frecpe v0.2s, v1.2s"), (0x4E020020, "tbl v0.16b, {v1.16b}, v2.16b")],
 ]
 
 
@@ -144,13 +148,23 @@ def test_differential(m, an):
         libs = [] if os.name == "nt" else ["-pthread"]
         cmd = cxx + flags + ["-w", os.path.join(ROOT, "tools", "bench", "bench_main.cpp"),
                              os.path.join(tmp, "gen_forms.cpp"), "-o", exe] + libs
-        r = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, ZIG_GLOBAL_CACHE_DIR=os.path.join(tmp, "zc"), ZIG_LOCAL_CACHE_DIR=os.path.join(tmp, "zc")))
+        env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=os.path.join(tmp, "zc"), ZIG_LOCAL_CACHE_DIR=os.path.join(tmp, "zc"))
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env)
         check(r.returncode == 0, f"differential: build failed: {r.stderr[-2000:]}")
         if r.returncode:
             return
         r = subprocess.run([exe, tmp, "diff", "64"], capture_output=True, text=True, timeout=600)
         print(r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr[-500:])
         check(r.returncode == 0, f"differential: {r.stdout[-3000:]}{r.stderr[-500:]}")
+        # The vector helpers (--simd) against their lane forms, on the cases their fast paths hand on.
+        sc = os.path.join(tmp, "simd_check.exe")
+        cmd = cxx + flags + ["-w", os.path.join(ROOT, "tools", "tests", "simd_check.cpp"), "-o", sc]
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        check(r.returncode == 0, f"simd_check: build failed: {r.stderr[-2000:]}")
+        if r.returncode == 0:
+            r = subprocess.run([sc, "1000000"], capture_output=True, text=True, timeout=600)
+            print(r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr[-500:])
+            check(r.returncode == 0, f"simd_check: {r.stdout[-3000:]}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

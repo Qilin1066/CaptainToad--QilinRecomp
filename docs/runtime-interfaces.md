@@ -31,6 +31,8 @@ suspected):
 | `--trust-abi` | callees keep x19-x29, SP and d8-d15 and do not read what they do not take as arguments, except the functions `recomp/abi.py` finds that do not |
 | `--lazy-flags` | a compare or flag-setting instruction whose flags only feed the next condition keeps its operands; the condition is computed from them (`a < b`) |
 | `--fast-fp` | `nx::fma` for fused multiply-adds (no library call on x86 without FMA), float to integer conversion without `std::trunc` |
+| `--call-heavy-plain` | functions with fewer than 12 instructions per call keep the registers in `nx::CPU`: there the locals cost more in host register saves around the calls than they gain |
+| `--simd` | the single-precision vector FMLA, FMLS, FRSQRTS, FRECPS, FSQRT and one-register TBL through `runtime/include/nx/simd.h`: native NEON on arm64, SSE2 on x86-64 (FMA, SSSE3 when the build enables them), the same bits as the lane form (`tools/tests/simd_check.cpp`) |
 | `--inline-dispatch` (off unless asked) | `blr`/`br` through `nx::call_inline`: the table of `nx::dispatch_modules[0]` looked up in place, `nx::call` for everything else; the runtime fills `nx::dispatch_modules` when it loads the modules |
 
 The generated code is the same machine behaviour either way: `tools/tests/lifter_opt_test.py` runs every instruction

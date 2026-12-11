@@ -21,6 +21,8 @@ CSR_V = frozenset(range(8, 16))  # d8-d15
 _REG = re.compile(r"\b(?:([xw])(\d+)|([bhsdqv])(\d+)(?:\.\w+)?|(fp))\b")
 _MEM = re.compile(r"\[([^\]]*)\](!?)")
 _IMM = re.compile(r"#(-?0x[0-9a-f]+|-?\d+)")
+_NONE = (frozenset(), frozenset(), frozenset())
+_CSR_NAMED = re.compile(r"\b(?:[xw](?:19|2\d)|fp|[bhsdqv](?:[89]|1[0-5]))\b")
 
 FLAG_READERS = frozenset({
     "csel", "csinc", "csinv", "csneg", "cset", "csetm", "cinc", "cinv", "cneg", "fcsel", "ccmp", "ccmn", "fccmp",
@@ -139,6 +141,7 @@ def summarize(an):
         return AbiSummary({})
     entries = {f.start for f in an.functions}
     info = {}
+    seen = {}  # (mnemonic, operands) -> _access: many instructions repeat
     for f in an.functions:
         fa = FunctionAbi()
         info[f.start] = fa
@@ -163,9 +166,12 @@ def summarize(an):
                     fa.edges.append((t, flag_written))
             if mn in FLAG_WRITERS or mn in ("bl", "blr") or (mn == "msr" and "nzcv" in op):
                 flag_written = True
-            if not any(ch.isdigit() for ch in op):
-                continue
-            reads, writes, saves = _access(mn, op)
+            key = (mn, op)
+            acc = seen.get(key)
+            if acc is None:
+                # only the callee-saved registers matter here
+                acc = seen[key] = _access(mn, op) if _CSR_NAMED.search(op) else _NONE
+            reads, writes, saves = acc
             for cls, n in reads:
                 csr = CSR_X if cls == "x" else CSR_V
                 if n in csr and (cls, n) not in fa.written:

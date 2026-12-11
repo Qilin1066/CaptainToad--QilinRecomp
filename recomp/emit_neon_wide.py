@@ -194,10 +194,10 @@ class NeonWideOps:
                 f"nx::V128 r = nx::vzero(); r.s{bits}[0] = s_; c.v[{d.n}] = r; }}")
 
     def i_frsqrts(self, f, i, ops):
-        return self.fbin(i, ops, "nx::frsqrts(a, b)")
+        return self.simd_bin(i, ops, "vfrsqrts") or self.fbin(i, ops, "nx::frsqrts(a, b)")
 
     def i_frecps(self, f, i, ops):
-        return self.fbin(i, ops, "nx::frecps(a, b)")
+        return self.simd_bin(i, ops, "vfrecps") or self.fbin(i, ops, "nx::frecps(a, b)")
 
     def i_sqxtun(self, f, i, ops):
         return self.narrow(i, ops, "nx::sat<uint{dbits}_t>({a})", src_kind="s")
@@ -306,6 +306,8 @@ class NeonWideOps:
         d = self.regop(i, ops[0])
         tables = [self.regop(i, o) for o in ops[1:-1]]
         idx = self.regop(i, ops[-1])
+        if self.opts.simd and len(tables) == 1 and n in (8, 16):
+            return f"c.v[{d.n}] = nx::vtbl1<{n}>(c.v[{tables[0].n}], c.v[{idx.n}]);"
         cp = " ".join(f"std::memcpy(t_ + {16 * k}, &c.v[{r.n}], 16);" for k, r in enumerate(tables))
         return (f"{{ uint8_t t_[64]; {cp} nx::V128 I_ = c.v[{idx.n}]; nx::V128 r = nx::vzero(); "
                 f"for (int k = 0; k < {n}; k++) r.u8[k] = I_.u8[k] < {16 * len(tables)} ? t_[I_.u8[k]] : 0; c.v[{d.n}] = r; }}")

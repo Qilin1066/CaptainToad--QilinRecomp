@@ -121,7 +121,7 @@ class FpOps:
         return self.fun(i, ops, "std::fabs(a)")
 
     def i_fsqrt(self, f, i, ops):
-        return self.fun(i, ops, "std::sqrt(a)")
+        return self.simd_un(i, ops, "vfsqrt") or self.fun(i, ops, "std::sqrt(a)")
 
     def i_frintm(self, f, i, ops):
         return self.fun(i, ops, "std::floor(a)")
