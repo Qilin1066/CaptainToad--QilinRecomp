@@ -130,11 +130,19 @@ file "$scratch/$EXE"
 lipo -archs "$scratch/$EXE" | grep -qx "$arch" || fail "the game isn't built for $arch only"
 otool -L "$scratch/$EXE"
 # Started without its game folder it stops at once with its usage (game.conf's
-# USAGE_EXIT), having loaded every library it links.
-set +e
-(cd "$scratch" && "./$EXE") > "$scratch/run.txt" 2>&1
-code=$?
-set -e
-cat "$scratch/run.txt"
-[ "$code" = "$USAGE_EXIT" ] && grep -q '^usage: ' "$scratch/run.txt" || fail "the stand-in game ended with $code, not its usage"
+# USAGE_EXIT), having loaded every library it links and reserved the guest's
+# memory. 10 starts: macOS 26's malloc reserves 12 GiB at a random place before
+# main, and the game starts itself again when that is in a guest range.
+restarts=0
+for run in 1 2 3 4 5 6 7 8 9 10; do
+    set +e
+    (cd "$scratch" && "./$EXE") > "$scratch/run.txt" 2>&1
+    code=$?
+    set -e
+    [ "$run" = 1 ] && cat "$scratch/run.txt"
+    again=$(grep -c '^memory: .*starting again' "$scratch/run.txt" || true)
+    if [ "$again" != 0 ]; then grep '^memory: ' "$scratch/run.txt"; restarts=$((restarts + again)); fi
+    [ "$code" = "$USAGE_EXIT" ] && grep -q '^usage: ' "$scratch/run.txt" || { cat "$scratch/run.txt"; fail "start $run of the stand-in game ended with $code, not its usage"; }
+done
+echo "check-macos: 10 starts, $restarts started again for memory"
 echo "check-macos: $dmg is good for $arch"

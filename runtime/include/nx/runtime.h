@@ -33,10 +33,10 @@ constexpr uint64_t kThunkSize = 0x100000ull;
 #include <TargetConditionals.h>
 #endif
 #if defined(__APPLE__) && TARGET_OS_OSX
-// macOS: the modules and heap in 0x3_0000_0000..0x5_8000_0000 (see NX_BASE); the rest in 0x70_0000_0000 and up,
-// still inside Horizon's 39 bits. macOS 26's malloc reserves several 12 GiB ranges (no access) at random places in
-// 0x6_0000_0000..0xF_FFFF_FFFF before main, where these were.
-constexpr uint64_t kHeapBase = 0x400000000ull;
+// macOS: the modules at 0x3_0000_0000 (NX_BASE); the rest in 0x70_0000_0000 and up, still inside Horizon's 39 bits.
+// macOS 26's malloc reserves a 12 GiB range (no access) at a random place in 0x4_0000_0000..0xF_FFFF_FFFF before
+// main, where these were; should it ever cover the modules, the game starts again (main.cpp).
+constexpr uint64_t kHeapBase = 0x7800000000ull;
 constexpr uint64_t kAliasBase = 0x7000000000ull;
 constexpr uint64_t kAliasSize = 0x400000000ull;
 constexpr uint64_t kStackBase = 0x7400000000ull;
@@ -70,6 +70,8 @@ constexpr uint64_t kThunkBase = 0x6F00000000ull;
 // kKernelBase: TLS pages, main thread stack (memory we hand out). kThunkBase: HLE function addresses (never mapped).
 
 void memory_init();
+// memory_init, reporting instead of stopping: false with the reason (memory_init's message) if a range is in use.
+bool memory_try_init(char* problem, size_t size);
 bool commit(uint64_t addr, uint64_t size);   // make [addr, addr+size) read/write
 void decommit(uint64_t addr, uint64_t size);
 uint64_t kernel_alloc(uint64_t size, uint64_t align = 0x1000);  // from the kernel region

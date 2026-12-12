@@ -1,5 +1,6 @@
 // Guest address space on the host: fixed reserved ranges, commit on demand, and a Horizon-style memory map
 // for svcQueryMemory.
+#include <cstdio>
 #include <map>
 #include <mutex>
 
@@ -15,21 +16,28 @@ std::mutex g_vm_lock;
 std::map<uint64_t, VmInfo> g_vm;  // start -> block (non-overlapping; gaps are free)
 uint64_t g_kernel_next = kKernelBase;
 
-void reserve(uint64_t addr, uint64_t size, const char* what) {
-    if (!plat::reserve(addr, size))
-        fatal("cannot reserve %s at %llx (+%llx): the range is in use", what, (unsigned long long)addr,
-              (unsigned long long)size);
+bool reserve(uint64_t addr, uint64_t size, const char* what, char* problem, size_t problem_size) {
+    if (plat::reserve(addr, size)) return true;
+    std::snprintf(problem, problem_size, "cannot reserve %s at %llx (+%llx): the range is in use", what,
+                  (unsigned long long)addr, (unsigned long long)size);
+    return false;
 }
 
 }  // namespace
 
 void memory_init() {
-    reserve(kModuleBase, 0x20000000, "modules");
-    reserve(kHeapBase, kHeapMax, "heap");
-    reserve(kAliasBase, kAliasSize, "alias");
-    reserve(kStackBase, kStackSize, "stack");
-    reserve(kKernelBase, kKernelSize, "kernel");
-    reserve(kThunkBase, kThunkSize, "thunks");
+    char problem[160];
+    if (!memory_try_init(problem, sizeof problem)) fatal("%s", problem);
+}
+
+bool memory_try_init(char* problem, size_t size) {
+    if (!reserve(kModuleBase, 0x20000000, "modules", problem, size) ||
+        !reserve(kHeapBase, kHeapMax, "heap", problem, size) ||
+        !reserve(kAliasBase, kAliasSize, "alias", problem, size) ||
+        !reserve(kStackBase, kStackSize, "stack", problem, size) ||
+        !reserve(kKernelBase, kKernelSize, "kernel", problem, size) ||
+        !reserve(kThunkBase, kThunkSize, "thunks", problem, size))
+        return false;
     // Only the alias and stack regions are free for the guest to pick addresses in (nn::os maps shared memory,
     // transfer memory and thread stacks at random free addresses); everything else is reported inaccessible.
     uint64_t end = kAddressSpaceBase + kAddressSpaceSize;
@@ -37,6 +45,7 @@ void memory_init() {
     if (kAliasBase + kAliasSize < kStackBase)  // Android: the alias sits below the modules (runtime.h)
         vm_set(kAliasBase + kAliasSize, kStackBase - (kAliasBase + kAliasSize), kMemInaccessible, 0);
     vm_set(kStackBase + kStackSize, end - (kStackBase + kStackSize), kMemInaccessible, 0);
+    return true;
 }
 
 bool commit(uint64_t addr, uint64_t size) {

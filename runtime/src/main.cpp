@@ -39,6 +39,10 @@
 #include "guest_sched.h"
 #include "kernel.h"
 #include "platform.hpp"
+#if defined(__APPLE__) && TARGET_OS_OSX
+#include <mach-o/dyld.h>  // _NSGetExecutablePath
+#include <unistd.h>       // execv
+#endif
 #include "process.hpp"
 
 // The recompiled modules' tables (generated table.cpp).
@@ -377,6 +381,32 @@ static int game_main(int argc, char** argv) {
     return 0;
 }
 
+#if defined(__APPLE__) && TARGET_OS_OSX
+// macOS 26's malloc reserves a 12 GiB range at a random place before main (nx/runtime.h): should it cover one of the
+// guest's ranges, the game starts again (exec: the same process, a fresh address space) up to kReserveAttempts times,
+// each start drawing a new place, and only then stops with memory_init's message. No documented setting turns that
+// reservation off.
+constexpr int kReserveAttempts = 5;
+
+static void reserve_or_restart(char** argv) {
+    char problem[160];
+    if (nx::memory_try_init(problem, sizeof problem)) return;
+    const char* env = std::getenv("TOAD_RESERVE_ATTEMPT");
+    const int attempt = env ? std::atoi(env) : 1;
+    if (attempt >= kReserveAttempts) nx::fatal("%s (after %d starts)", problem, attempt);
+    std::fprintf(stderr, "memory: %s; starting again (start %d of %d): the system's own memory was there\n", problem,
+                 attempt + 1, kReserveAttempts);
+    std::fflush(stderr);
+    char next[16];
+    std::snprintf(next, sizeof next, "%d", attempt + 1);
+    setenv("TOAD_RESERVE_ATTEMPT", next, 1);
+    char path[4096];
+    uint32_t size = sizeof path;
+    if (_NSGetExecutablePath(path, &size) == 0) execv(path, argv);
+    nx::fatal("%s (and starting again failed)", problem);
+}
+#endif
+
 int main(int argc, char** argv) {
 #if defined(QILIN_IOS) && TOAD_HAS_HOST
     // The self test logs what the system had mapped in the guest's 39 bits before the reservations (macOS 26's malloc
@@ -386,7 +416,11 @@ int main(int argc, char** argv) {
         self_test && *self_test == '1' ? nx::plat::mappings(0x100000000, 0x8000000000) : std::string();
 #endif
     // The guest's fixed address ranges first, before the host's libraries and threads take addresses of their own.
+#if defined(__APPLE__) && TARGET_OS_OSX
+    reserve_or_restart(argv);
+#else
     nx::memory_init();
+#endif
 #if defined(QILIN_IOS) && TOAD_HAS_HOST
     // The data folder (Documents/qilin/<game>) holds the log; the main thread's 1 MB stack is too small for the
     // host's loop, so the rest runs on a stack of its own.
