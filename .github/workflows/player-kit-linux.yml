@@ -40,7 +40,7 @@ concurrency:
 jobs:
   # Which games this run builds: a tag, its own game's; otherwise every game.
   games:
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       games: ${{ steps.games.outputs.games }}
@@ -58,8 +58,8 @@ jobs:
       matrix:
         game: ${{ fromJSON(needs.games.outputs.games) }}
         target:
-          # Avrea's x86_64 runner; its Arm ones have no 22.04 (the glibc floor), so arm64 stays on GitHub's.
-          - { arch: x86_64, zig: x86_64, runner: avrea-ubuntu-22.04-8-vcpu }
+          # Ubuntu 22.04 for both: its glibc is the floor the download supports.
+          - { arch: x86_64, zig: x86_64, runner: ubuntu-22.04 }
           - { arch: arm64, zig: aarch64, runner: ubuntu-22.04-arm }
     name: ${{ matrix.game }} linux-${{ matrix.target.arch }}
     runs-on: ${{ matrix.target.runner }}
