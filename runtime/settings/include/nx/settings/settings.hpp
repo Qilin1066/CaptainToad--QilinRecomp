@@ -94,7 +94,7 @@ struct Settings {
     // The touch screen from the right stick (handheld): pointer_toggle's control turns it on and off, the stick moves
     // it at pointer_speed percent of the picture's width a second, pointer_touch's control touches. Docked the stick
     // turns the six-axis sensor instead while it's on.
-    bool stick_pointer = true;
+    bool stick_pointer = false;
     Control pointer_toggle = kCtlRStick, pointer_touch = kCtlR;
     unsigned pointer_speed = 75;     // 10-300
     // Without a motion controller the mouse, its right button held, turns the six-axis sensor: gyro_sensitivity

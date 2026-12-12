@@ -11,6 +11,13 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-12
+
+### Fixed
+
+- Fixed sharp lighting seams in the opening ruins by zero-filling short vertex streams for non-indexed draws.
+- Mouse movement and clicks no longer activate the blue aiming ring. The right-stick pointer is off by default and can be enabled in Controls.
+
 ## [0.2.0] - 2026-12-12
 
 ### Added
