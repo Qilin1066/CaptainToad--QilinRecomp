@@ -161,6 +161,23 @@ bool reserve(uint64_t addr, uint64_t size) {
     if (kr != KERN_SUCCESS) {
         std::fprintf(stderr, "reserve %#llx (+%#llx): %s\n", static_cast<unsigned long long>(addr),
                      static_cast<unsigned long long>(size), mach_error_string(kr));
+        // What is in the way: the mappings from the range's start to its end (or the first one past it).
+        vm_address_t at_or_after = addr;
+        for (int i = 0; i < 8 && at_or_after < addr + size; ++i) {
+            vm_size_t region = 0;
+            vm_region_extended_info_data_t info{};
+            mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+            mach_port_t object = MACH_PORT_NULL;
+            if (vm_region_64(mach_task_self(), &at_or_after, &region, VM_REGION_EXTENDED_INFO,
+                             reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS) {
+                std::fprintf(stderr, "  nothing mapped from there on\n");
+                break;
+            }
+            std::fprintf(stderr, "  mapped: %#llx..%#llx tag %u protection %d\n",
+                         static_cast<unsigned long long>(at_or_after),
+                         static_cast<unsigned long long>(at_or_after + region), info.user_tag, info.protection);
+            at_or_after += region;
+        }
         return false;
     }
     if (mprotect(reinterpret_cast<void*>(addr), size, PROT_NONE) != 0) {  // reserved: no access until committed
