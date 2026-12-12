@@ -83,6 +83,21 @@ def fetch_ryubing(work):
     return dest
 
 
+def keep_sources_enabled(config):
+    """The copy's package sources used even where the machine's own NuGet settings disable them (a CI runner that
+    sends nuget.org to its own cache disables nuget.org by name, which would leave no source for the packages)."""
+    if not os.path.isfile(config):
+        return
+    with open(config, encoding="utf-8-sig") as f:
+        text = f.read()
+    if "<disabledPackageSources>" in text:
+        return
+    text = text.replace("</configuration>",
+                        "    <disabledPackageSources>\n        <clear />\n    </disabledPackageSources>\n</configuration>", 1)
+    with open(config, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
 def patched_copy(src, work):
     """The three projects and the root build files, copied, with our patches applied to the copy."""
     patches = sorted(os.path.join(HERE, "shader_xlate", "patches", p)
@@ -101,6 +116,7 @@ def patched_copy(src, work):
             shutil.copy2(os.path.join(src, f), os.path.join(dest, f))
     for p in patches:
         run(["git", "apply", "--ignore-whitespace", "-p1", p], cwd=dest)
+    keep_sources_enabled(os.path.join(dest, "nuget.config"))
     open(stamp, "w").close()
     return dest
 

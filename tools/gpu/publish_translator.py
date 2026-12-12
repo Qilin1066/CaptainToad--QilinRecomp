@@ -67,6 +67,8 @@ def main():
             shutil.copy2(os.path.join(bsc.HERE, "shader_xlate", f), tool)
     env = dict(os.environ, DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_NOLOGO="1")
     sums = []
+    # The sources restore will use (and any disabled): a failed restore on a new machine starts here.
+    subprocess.run([a.dotnet, "nuget", "list", "source"], env=env, cwd=ryubing, check=False)
     for rid in a.rid or RIDS:
         dest = os.path.join(out, rid)
         shutil.rmtree(dest, ignore_errors=True)
