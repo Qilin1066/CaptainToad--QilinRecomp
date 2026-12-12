@@ -371,6 +371,14 @@ if(TOAD_CORE)
     target_link_libraries(toad_nso_test PRIVATE toad_core qilin_warnings)
     add_test(NAME toad_nso_test COMMAND toad_nso_test)
 
+    # The guest's fixed ranges reserved at their addresses (exactly, and never over a mapping already there).
+    # (platform.cpp alone: the rest of the core would bring the whole runtime with it)
+    add_executable(toad_reserve_test runtime/tests/reserve_test.cpp runtime/src/platform.cpp)
+    target_include_directories(toad_reserve_test PRIVATE runtime/src runtime/include)
+    target_link_libraries(toad_reserve_test PRIVATE qilin_paths Threads::Threads qilin_warnings)
+    add_test(NAME toad_reserve_test COMMAND toad_reserve_test)
+    set_tests_properties(toad_reserve_test PROPERTIES SKIP_RETURN_CODE 77)
+
     # What the kernel and the NVN layer keep for the session, bounded: threads' TLS memory used again, command
     # handles of empty lists sharing one entry.
     add_executable(toad_kernel_test runtime/tests/kernel_test.cpp)

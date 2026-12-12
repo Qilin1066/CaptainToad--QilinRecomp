@@ -26,6 +26,9 @@
 #include <ucontext.h>  // (Darwin: ucontext_t comes with signal.h)
 #endif
 #include <sys/mman.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__) || defined(__ANDROID__)
@@ -149,6 +152,24 @@ void log_line(const char* line) {
 
 #else  // POSIX
 
+#if defined(__APPLE__)
+// mmap's address is only a hint on Darwin (no MAP_FIXED_NOREPLACE), and macOS 26 was found not to honour it where
+// macOS 15 did: vm_allocate's fixed flag maps there or fails, and never over a mapping already there.
+bool reserve(uint64_t addr, uint64_t size) {
+    vm_address_t at = addr;
+    const kern_return_t kr = vm_allocate(mach_task_self(), &at, size, VM_FLAGS_FIXED);
+    if (kr != KERN_SUCCESS) {
+        std::fprintf(stderr, "reserve %#llx (+%#llx): %s\n", static_cast<unsigned long long>(addr),
+                     static_cast<unsigned long long>(size), mach_error_string(kr));
+        return false;
+    }
+    if (mprotect(reinterpret_cast<void*>(addr), size, PROT_NONE) != 0) {  // reserved: no access until committed
+        vm_deallocate(mach_task_self(), at, size);
+        return false;
+    }
+    return true;
+}
+#else
 bool reserve(uint64_t addr, uint64_t size) {
     int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
 #if defined(MAP_FIXED_NOREPLACE)
@@ -163,6 +184,7 @@ bool reserve(uint64_t addr, uint64_t size) {
     }
     return true;
 }
+#endif
 
 bool commit(uint64_t addr, uint64_t size) {
     return mprotect(reinterpret_cast<void*>(addr), size, PROT_READ | PROT_WRITE) == 0;
