@@ -11,6 +11,9 @@ namespace nx::plat {
 bool reserve(uint64_t addr, uint64_t size);  // exactly at addr, no access
 bool commit(uint64_t addr, uint64_t size);   // read/write (within a reservation)
 void decommit(uint64_t addr, uint64_t size);
+// The process's own mappings in [lo, hi), one line each ("  mapped <start>..<end> tag <t> protection <p>"); Apple
+// systems only (vm_region), elsewhere empty.
+std::string mappings(uint64_t lo, uint64_t hi);
 
 // ---- threads and time ----
 using ThreadFn = void (*)(void*);

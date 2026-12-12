@@ -10,9 +10,6 @@
 
 #include "platform.hpp"
 
-#if defined(__APPLE__)
-#include <mach/mach.h>
-#endif
 
 #if defined(__SANITIZE_ADDRESS__)
 #define TOAD_ASAN 1
@@ -36,26 +33,8 @@ struct Range {
     const char* name;
 };
 
-#if defined(__APPLE__)
 // The process's mappings in the guest's 39 bits before anything is reserved: where the system put its own.
-void print_mappings() {
-    vm_address_t at = 0x100000000;
-    while (at < 0x8000000000) {
-        vm_size_t size = 0;
-        vm_region_extended_info_data_t info{};
-        mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
-        mach_port_t object = MACH_PORT_NULL;
-        if (vm_region_64(mach_task_self(), &at, &size, VM_REGION_EXTENDED_INFO, reinterpret_cast<vm_region_info_t>(&info),
-                         &count, &object) != KERN_SUCCESS || at >= 0x8000000000)
-            break;
-        std::printf("   mapped %#llx..%#llx tag %u protection %d\n", static_cast<unsigned long long>(at),
-                    static_cast<unsigned long long>(at + size), info.user_tag, info.protection);
-        at += size;
-    }
-}
-#else
-void print_mappings() {}
-#endif
+void print_mappings() { std::fputs(nx::plat::mappings(0x100000000, 0x8000000000).c_str(), stdout); }
 
 }  // namespace
 

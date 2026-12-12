@@ -378,6 +378,13 @@ static int game_main(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
+#if defined(QILIN_IOS) && TOAD_HAS_HOST
+    // The self test logs what the system had mapped in the guest's 39 bits before the reservations (macOS 26's malloc
+    // reserves large ranges at random places there: nx/runtime.h); the log opens only after memory_init.
+    const char* self_test = std::getenv("QILIN_IOS_SELFTEST");
+    const std::string before =
+        self_test && *self_test == '1' ? nx::plat::mappings(0x100000000, 0x8000000000) : std::string();
+#endif
     // The guest's fixed address ranges first, before the host's libraries and threads take addresses of their own.
     nx::memory_init();
 #if defined(QILIN_IOS) && TOAD_HAS_HOST
@@ -385,6 +392,8 @@ int main(int argc, char** argv) {
     // host's loop, so the rest runs on a stack of its own.
     qilin::host::set_app("captaintoad", "Captain Toad: Treasure Tracker");
     qilin::host::ios::start("log.txt", "log-old.txt");
+    if (self_test && *self_test == '1')
+        std::fprintf(stderr, "QILIN_IOS_SELFTEST: mapped before the guest's ranges:\n%s", before.c_str());
     struct Args {
         int argc;
         char** argv;

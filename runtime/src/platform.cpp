@@ -46,6 +46,8 @@ bool reserve(uint64_t addr, uint64_t size) {
     return p == reinterpret_cast<void*>(addr);
 }
 
+std::string mappings(uint64_t, uint64_t) { return {}; }
+
 bool commit(uint64_t addr, uint64_t size) {
     return VirtualAlloc(reinterpret_cast<void*>(addr), size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 }
@@ -202,6 +204,31 @@ bool reserve(uint64_t addr, uint64_t size) {
     return true;
 }
 #endif
+
+std::string mappings(uint64_t lo, uint64_t hi) {
+    std::string out;
+#if defined(__APPLE__)
+    vm_address_t at = lo;
+    while (at < hi) {
+        vm_size_t size = 0;
+        vm_region_extended_info_data_t info{};
+        mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+        mach_port_t object = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &at, &size, VM_REGION_EXTENDED_INFO, reinterpret_cast<vm_region_info_t>(&info),
+                         &count, &object) != KERN_SUCCESS || at >= hi)
+            break;
+        char line[128];
+        std::snprintf(line, sizeof line, "  mapped %#llx..%#llx tag %u protection %d\n",
+                      static_cast<unsigned long long>(at), static_cast<unsigned long long>(at + size), info.user_tag,
+                      info.protection);
+        out += line;
+        at += size;
+    }
+#else
+    (void)lo, (void)hi;
+#endif
+    return out;
+}
 
 bool commit(uint64_t addr, uint64_t size) {
     return mprotect(reinterpret_cast<void*>(addr), size, PROT_READ | PROT_WRITE) == 0;
