@@ -509,39 +509,42 @@ static void test_display() {
     check(a.widen && a.descend, "edges: a full-screen container widens and its panes are looked at");
     a = layout_pane({-800, 200, 100, 0, false}, 1920, 1080, 1.0f, HudPlace::edges);
     check(a.shift == 0.0f && !a.widen, "16:9: nothing");
-    // The effect textures' pool: the game's 100 MiB at its own area, more with the area, limited past the most.
+    // The effect textures' pool: the game's 100 MiB at its own area, its measured use (66 MiB) times the area above,
+    // limited past the most.
     check(texture_pool_for(1920, 1080) == kGameTexturePool && texture_pool_for(1280, 720) == kGameTexturePool,
           "pool: the game's own at its size or below");
-    check(texture_pool_for(3840, 2160) == 4 * kGameTexturePool, "pool: four times at 200%");
-    check(texture_pool_for(10080, 4320) == 2100ull << 20, "pool: 400% at 21:9 needs 2100 MiB");
+    check(texture_pool_for(2304, 1296) == kGameTexturePool, "pool: the game's own while the use fits in it (120%)");
+    check(texture_pool_for(3840, 2160) == 264ull << 20, "pool: four times the use at 200%");
+    check(texture_pool_for(10080, 4320) == 1386ull << 20, "pool: 400% at 21:9 needs 1386 MiB");
     check(near(scale_for_pool(16.0f / 9.0f, 4.0f, kMaxTexturePool), 4.0f), "pool: 400% at 16:9 fits");
-    {
-        const float s219 = scale_for_pool(21.0f / 9.0f, 4.0f, kMaxTexturePool);
-        check(s219 > 3.9f && s219 < 3.96f, "pool: 400% at 21:9 is limited to about 395%");
-    }
+    check(near(scale_for_pool(21.0f / 9.0f, 4.0f, kMaxTexturePool), 4.0f), "pool: 400% at 21:9 fits");
     const float s329 = scale_for_pool(32.0f / 9.0f, 4.0f, kMaxTexturePool);
-    check(s329 < 3.3f && s329 > 3.1f, "pool: 400% at 32:9 is limited (about 320%)");
+    check(s329 < 4.0f && s329 > 3.85f, "pool: 400% at 32:9 is limited (about 395%)");
     {
         const DisplayPlan limited = plan_display(32.0f / 9.0f, s329);
         check(texture_pool_for(limited.width, limited.height) <= kMaxTexturePool, "pool: the limited scale fits");
     }
-    check(near(scale_for_pool(0.0f, 2.0f, kGameTexturePool), 1.0f), "pool: the game's pool alone: the game's scale");
+    {
+        const float own = scale_for_pool(0.0f, 2.0f, kGameTexturePool);
+        check(own > 1.2f && own < 1.25f, "pool: the game's pool alone holds about 123%");
+    }
     check(near(scale_for_pool(0.0f, 0.5f, kGameTexturePool), 0.5f), "pool: below the game's scale, as asked");
     // The frame buffer from the picture's area: whole factors for integer scaling, the largest the pool allows.
     {
         const float ultra = 3440.0f / 1440.0f;
         ScalePick pk = pick_scale(ultra, 1440, 4.0f, true, kMaxTexturePool);
         DisplayPlan pp = plan_display(ultra, pk.scale);
-        check(near(pk.factor, 2.0f) && pk.limited && near(pk.asked, 4.0f), "pick: 3440x1440 x4 whole is limited to x2");
-        check(pp.width == 6880 && pp.height == 2880, "pick: x2 of 3440x1440 is 6880x2880");
+        check(near(pk.factor, 3.0f) && pk.limited && near(pk.asked, 4.0f), "pick: 3440x1440 x4 whole is limited to x3");
+        check(pp.width == 10320 && pp.height == 4320, "pick: x3 of 3440x1440 is 10320x4320");
+        check(texture_pool_for(pp.width, pp.height) == 1419ull << 20, "pick: x3 of 3440x1440 needs 1419 MiB");
         pk = pick_scale(ultra, 1440, 1.0f, true, kMaxTexturePool);
         pp = plan_display(ultra, pk.scale);
         check(near(pk.factor, 1.0f) && !pk.limited && pp.width == 3440 && pp.height == 1440, "pick: x1 is the display");
         pk = pick_scale(ultra, 1440, 0.5f, true, kMaxTexturePool);
         check(near(pk.factor, 1.0f), "pick: whole factors are at least 1");
-        pk = pick_scale(ultra, 1440, 3.0f, true, 4096ull << 20);
+        pk = pick_scale(ultra, 1440, 4.0f, true, 4096ull << 20);
         pp = plan_display(ultra, pk.scale);
-        check(near(pk.factor, 3.0f) && pp.width == 10320 && pp.height == 4320, "pick: x3 with a larger pool: 10320x4320");
+        check(near(pk.factor, 4.0f) && pp.width == 13760 && pp.height == 5760, "pick: x4 with a larger pool: 13760x5760");
         pk = pick_scale(ultra, 1440, 1.5f, false, kMaxTexturePool);
         pp = plan_display(ultra, pk.scale);
         check(near(pk.factor, 1.5f) && !pk.limited && pp.width == 5160 && pp.height == 2160, "pick: 150% of the picture");

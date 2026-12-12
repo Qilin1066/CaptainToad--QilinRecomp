@@ -91,17 +91,20 @@ inline DisplayPlan plan_display(float display_aspect, float scale = 1.0f, uint32
 // as much, or an allocation fails and the game faults (a null texture). The pool (and the guest heap it comes from)
 // is grown with the area; past kMaxTexturePool the internal resolution is limited instead.
 inline constexpr uint64_t kGameTexturePool = 0x6400000;   // 100 MiB
+// What the game takes of it at 1920x1080: the highest offset any of its textures reached, 52.74 MiB over 2500
+// frames of the first level docked, and a quarter more for passes that level doesn't use (66 MiB). The 100 MiB is
+// the game's allowance, not its use; scaling it would ask half as much again as the textures need.
+inline constexpr uint64_t kGameTextureUse = 66ull << 20;
 // 2047 MiB: agl takes the pool's size as a signed 32-bit int (DynamicTextureAllocator::initialize sign-extends it;
 // 2 GiB or more is a huge request and the game halts).
 inline constexpr uint64_t kMaxTexturePool = 0x7FF00000;
 inline constexpr double kGameArea = 1920.0 * 1080.0;
 
-// The pool a docked frame buffer of w x h needs: the game's scaled by the area (never less than the game's), in MiB.
+// The pool a docked frame buffer of w x h needs: the game's use scaled by the area, never less than the game's own
+// pool, in whole MiB.
 inline uint64_t texture_pool_for(uint32_t width, uint32_t height) {
-    const double area = double(width) * double(height);
-    if (area <= kGameArea) return kGameTexturePool;
-    const double bytes = double(kGameTexturePool) * area / kGameArea;
-    return (uint64_t(bytes) + 0xFFFFF) & ~uint64_t(0xFFFFF);
+    const double bytes = double(kGameTextureUse) * double(width) * double(height) / kGameArea;
+    return std::max(kGameTexturePool, (uint64_t(bytes) + 0xFFFFF) & ~uint64_t(0xFFFFF));
 }
 
 // The largest scale (at most `scale`, in steps of 1%) whose docked plan for `display_aspect` needs at most `pool`
@@ -118,7 +121,7 @@ inline float scale_for_pool(float display_aspect, float scale, uint64_t pool) {
 
 // The frame buffer for a picture of `picture_height` lines on the display (0: unknown, the game's 1080) at `factor`
 // times its size: whole factors (integer scaling) or any, the largest the effect textures' `pool` allows. Sized from
-// the picture, the frame buffer is the picture's size times the factor exactly (3440x1440 x2: 6880x2880), so a whole
+// the picture, the frame buffer is the picture's size times the factor exactly (3440x1440 x3: 10320x4320), so a whole
 // factor shrinks to the display by whole pixels and 1 is the display's own resolution.
 struct ScalePick {
     float scale = 1.0f;   // the frame buffer's height / 1080 (plan_display's scale)
