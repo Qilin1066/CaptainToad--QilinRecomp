@@ -276,10 +276,10 @@ void SetRenderTargets(CPU& c) {
         return render::TargetView{v.base_level, v.base_layer};
     };
     for (uint32_t k = 0; k < std::min<uint32_t>(uint32_t(c.x[1]), 8); k++) {
-        t.colors.push_back(c.x[2] ? object_id(ld<uint64_t>(c.x[2] + 8 * k)) : 0);
+        t.colors.push_back(c.x[2] ? render_texture(ld<uint64_t>(c.x[2] + 8 * k)) : 0);
         if (c.x[3]) t.views[k] = where(ld<uint64_t>(c.x[3] + 8 * k));
     }
-    t.depth = object_id(c.x[4]);
+    t.depth = render_texture(c.x[4]);
     t.views[8] = where(c.x[5]);
     static std::atomic<int> logged{0};
     for (size_t k = 0; k < t.views.size(); k++)
@@ -344,7 +344,7 @@ void CopyTextureToTexture(CPU& c) {
         return render::Rect{ld<int32_t>(r), ld<int32_t>(r + 4), ld<uint32_t>(r + 12), ld<uint32_t>(r + 16)};
     };
     if (!c.x[3] || !c.x[6]) return;
-    record(c, render::CopyTexture{object_id(c.x[1]), object_id(c.x[4]), view_level(c, c.x[2]), view_level(c, c.x[5]), region(c.x[3]),
+    record(c, render::CopyTexture{render_texture(c.x[1]), render_texture(c.x[4]), view_level(c, c.x[2]), view_level(c, c.x[5]), region(c.x[3]),
                                   region(c.x[6])});
 }
 
@@ -354,7 +354,7 @@ template <uint32_t Kind>
 void ClearTexture(CPU& c) {
     if (!c.x[1] || !c.x[3] || !c.x[4]) return;
     render::ClearTexture clear;
-    clear.texture = object_id(c.x[1]);
+    clear.texture = render_texture(c.x[1]);
     clear.level = view_level(c, c.x[2]);
     const uint64_t r = c.x[3];
     clear.rect = render::Rect{ld<int32_t>(r), ld<int32_t>(r + 4), ld<uint32_t>(r + 12), ld<uint32_t>(r + 16)};

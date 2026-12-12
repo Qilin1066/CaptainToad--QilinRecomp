@@ -6,6 +6,7 @@
 #include <vector>
 #include <map>
 #include <array>
+#include <bit>
 #include <mutex>
 #include <span>
 #include <unordered_map>
@@ -64,6 +65,9 @@ std::atomic<uint64_t> g_next_id{1};
 using TextureKey = std::array<uint64_t, 10>;  // pool, offset, format, target, width, height, depth, levels, samples, flags
 std::mutex g_texture_keys_lock;
 std::map<TextureKey, uint64_t> g_texture_keys;  // -> the texture's id
+// The same memory seen as one shape (a 2D texture and a 2D array of one layer over it, say): -> the texture the
+// renderer was told of first, whose image all of them share.
+std::map<TextureKey, uint64_t> g_texture_images;
 }  // namespace
 
 static void write_tag(uint64_t guest, uint64_t id) {
@@ -103,6 +107,12 @@ uint64_t texture_id(const std::array<uint64_t, 10>& key) {
 uint64_t object_id(uint64_t guest) {
     if (guest && ld<uint64_t>(guest) == kTagMagic) return ld<uint64_t>(guest + 8);
     return guest;
+}
+
+uint64_t render_texture(uint64_t guest) {
+    const uint64_t id = object_id(guest);
+    const auto* t = id ? get<Texture>(id) : nullptr;
+    return t && t->render ? t->render : id;
 }
 
 void destroy(uint64_t guest) {
@@ -229,6 +239,7 @@ void MemoryPoolFinalize(CPU& c) {
     {
         std::lock_guard lk(g_texture_keys_lock);
         std::erase_if(g_texture_keys, [&](const auto& entry) { return entry.first[0] == c.x[0]; });
+        std::erase_if(g_texture_images, [&](const auto& entry) { return entry.first[0] == c.x[0]; });
     }
     for (uint64_t id : textures) {
         render::destroy_texture(id);
@@ -351,6 +362,14 @@ render::Dim dim_of(uint32_t target) {
 
 constexpr uint32_t kTextureFlagDisplay = 0x1, kTextureFlagCompressible = 0x8;
 
+// NVNtextureTarget as the memory sees it: an array of one layer is laid out as the texture without layers
+// (1D_ARRAY 3 as 1D 0, 2D_ARRAY 4 as 2D 1).
+uint64_t image_target(uint32_t target, uint32_t depth) {
+    if (depth == 1 && target == 3) return 0;
+    if (depth == 1 && target == 4) return 1;
+    return target;
+}
+
 void announce(uint64_t guest, const Texture& t, bool window) {
     render::TextureDesc d;
     d.nvn_format = t.layout.format;
@@ -392,9 +411,20 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
             return;
         }
         guest = texture_id(key);
+        // The same memory as another texture of the same shape but another target (agl draws its scene colour
+        // into a 2D array of one layer and reads it back as a 2D texture): on the console those are the same
+        // texels, so here they are the same image; else what one is drawn into the other never sees.
+        TextureKey image = key;
+        image[3] = image_target(t.layout.target, t.layout.depth);
+        const auto shared = g_texture_images.find(image);
+        const auto* other = shared != g_texture_images.end() ? get<Texture>(shared->second) : nullptr;
+        t.render = other ? shared->second : guest;
         make<Texture>(guest, t);
         g_texture_keys[key] = guest;
-        announce(guest, t, false);  // (before another thread can find it and record commands that use it)
+        if (!other) {
+            g_texture_images[image] = guest;
+            announce(guest, t, false);  // (before another thread can find it and record commands that use it)
+        }
     }
     write_tag(object, guest);
     if (g_trace)
@@ -490,7 +520,7 @@ void TextureWriteTexels(CPU& c) {
             log("nvn: WriteTexels into %llx not done (format, region or layout not handled)",
                 static_cast<unsigned long long>(c.x[0]));
     }
-    render::texture_written(object_id(c.x[0]));
+    render::texture_written(render_texture(c.x[0]));
 }
 
 template <bool Strided>
@@ -551,7 +581,7 @@ void TexturePoolRegister(CPU& c) {
         std::unique_lock lk(objects_lock());
         d->textures[id] = texture;
     }
-    render::register_texture(pool, id, texture, view);
+    render::register_texture(pool, id, render_texture(c.x[2]), view);
 }
 
 void DescriptorPoolGetMemoryPool(CPU& c) {
@@ -604,16 +634,49 @@ struct Sampler : Object {
     render::SamplerDesc desc;
 };
 
+// An NVNsampler's bytes are what it samples with, as the driver's are: agl's sampler table finds a sampler it has
+// registered by a hash of bytes 8 to 0x60 and nvnSamplerCompare, and registers it again in a free slot when that
+// misses. So the same state is the same object (its id, in the tag's second word) and the same bytes after the tag
+// (the state's words, then zeros), whatever the struct held before; else every sampler made again (some 140 a
+// frame) took a new slot, the slots went round in a few frames, and a slot a material still drew with was given to
+// another sampler (the environment's mip-level sampler: the scene lost its ambient light for a while).
+constexpr uint64_t kSamplerBytes = 0x60, kSamplerTag = 16;
+using SamplerWords = std::array<uint32_t, 16>;
+SamplerWords sampler_words(const render::SamplerDesc& d) {
+    const auto bits = [](float f) { return std::bit_cast<uint32_t>(f); };
+    return {d.min_filter, d.mag_filter, d.wrap_s, d.wrap_t, d.wrap_r, d.compare_mode, d.compare_func, d.reduction,
+            bits(d.min_lod), bits(d.max_lod), bits(d.lod_bias), bits(d.max_anisotropy), bits(d.border[0]),
+            bits(d.border[1]), bits(d.border[2]), bits(d.border[3])};
+}
+std::mutex g_sampler_ids_lock;
+std::map<SamplerWords, uint64_t> g_sampler_ids;  // -> the object with that state
+
 void SamplerInitialize(CPU& c) {  // NVNboolean (NVNsampler*, const NVNsamplerBuilder*)
     const uint64_t object = c.x[0];
     const render::SamplerDesc desc = read_sampler_builder(c, c.x[1]);
-    Sampler s;
-    s.desc = desc;
-    make<Sampler>(tag_object(object), std::move(s));
+    const SamplerWords words = sampler_words(desc);
+    {
+        std::lock_guard lk(g_sampler_ids_lock);
+        const auto it = g_sampler_ids.find(words);
+        if (it != g_sampler_ids.end() && get<Sampler>(it->second)) {
+            write_tag(object, it->second);
+        } else {
+            Sampler s;
+            s.desc = desc;
+            const uint64_t id = tag_object(object);
+            make<Sampler>(id, std::move(s));
+            g_sampler_ids[words] = id;
+        }
+    }
+    static_assert(kSamplerTag + sizeof(SamplerWords) <= kSamplerBytes);
+    for (size_t k = 0; k < words.size(); ++k) st<uint32_t>(object + kSamplerTag + 4 * k, words[k]);
+    for (uint64_t at = kSamplerTag + sizeof(SamplerWords); at < kSamplerBytes; at += 4) st<uint32_t>(object + at, 0);
     c.x[0] = 1;
 }
 
-void SamplerFinalize(CPU& c) { destroy(object_id(c.x[0])); }
+// One object stands for every sampler with its state (copies of the struct carry its id too), so finalizing one of
+// them frees nothing; there are as many objects as states the game uses.
+void SamplerFinalize(CPU&) {}
 
 render::SamplerDesc sampler_desc(uint64_t guest) {
     const auto* s = get<Sampler>(object_id(guest));

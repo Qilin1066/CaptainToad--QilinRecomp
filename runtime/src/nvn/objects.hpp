@@ -133,7 +133,10 @@ struct Texture : Object {
     uint32_t flags = 0;
     uint64_t pool = 0, offset = 0;  // the NVNmemoryPool* and the offset in it
     uint64_t memory = 0, gpu = 0;
+    uint64_t render = 0;  // the renderer's texture: its own id, or another's over the same memory and shape
 };
+// The renderer's texture for an NVNtexture* (or a texture id): what commands name.
+uint64_t render_texture(uint64_t guest);
 
 // A window's textures: announced to the renderer again as window textures.
 void window_textures(std::span<const uint64_t> textures);
