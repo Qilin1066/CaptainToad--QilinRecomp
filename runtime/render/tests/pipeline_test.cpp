@@ -1254,6 +1254,18 @@ int main() {
         if (vkCreateInstance(&ici, nullptr, &keep) == VK_SUCCESS)
             destroy_keep = reinterpret_cast<PFN_vkDestroyInstance>(vkGetInstanceProcAddr(keep, "vkDestroyInstance"));
     }
+    // A loader without a driver (a CI runner): no instance, or one without a device.
+    uint32_t devices = 0;
+    if (keep) {
+        const auto enumerate =
+            reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(vkGetInstanceProcAddr(keep, "vkEnumeratePhysicalDevices"));
+        if (enumerate) enumerate(keep, &devices, nullptr);
+    }
+    if (devices == 0) {
+        if (keep && destroy_keep) destroy_keep(keep, nullptr);
+        std::puts(failures ? "pipeline_test: failed" : "pipeline_test: no Vulkan device: GPU parts skipped");
+        return failures ? 1 : 77;
+    }
     const auto folder = std::filesystem::temp_directory_path() /
                         ("toad_pipeline_test_" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(folder);

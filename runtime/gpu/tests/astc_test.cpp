@@ -14,7 +14,7 @@ namespace {
 
 using Block = std::array<uint8_t, 16>;
 
-void put(Block& b, int pos, int n, uint32_t v) {
+void put(Block& b, int pos, int n, uint64_t v) {  // (n up to 64)
     for (int i = 0; i < n; i++, pos++)
         if (v >> i & 1) b[pos / 8] |= uint8_t(1u << (pos % 8));
 }

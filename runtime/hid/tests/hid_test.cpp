@@ -484,7 +484,7 @@ void vibration_tests(Fake& fake) {
     check(fake.rumbles == 1, "the same again isn't sent again");
 
     // writer -> (gain 0.5) -> target, and a player -> target, mixed per band.
-    alignas(16) uint8_t writer[0x40], target[0x48], player[0x80], c1[0x38], c2[0x38];
+    alignas(16) uint8_t writer[0x40], target[0x48], player[0x80], c1[0x38], c2[0x40];  // (c2: a connection, later a mixer)
     hle("_ZN2nn3hid15VibrationWriterC1Ev", addr(writer));
     hle("_ZN2nn3hid15VibrationTargetC1Ev", addr(target));
     hle("_ZN2nn3hid15VibrationPlayerC1Ev", addr(player));
