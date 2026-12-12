@@ -270,10 +270,9 @@ void note_cpu_visible_target(uint64_t texture) {
 
 void SetRenderTargets(CPU& c) {
     render::SetRenderTargets t;
-    // A view picks the level and layer drawn: a cube face, an array layer (shadow cascades) or a smaller level.
     auto where = [&](uint64_t view) {
         const render::TextureView v = read_view(c, view);
-        return render::TargetView{v.base_level, v.base_layer};
+        return render::TargetView{v.base_level, v.base_layer, v.nvn_format};
     };
     for (uint32_t k = 0; k < std::min<uint32_t>(uint32_t(c.x[1]), 8); k++) {
         t.colors.push_back(c.x[2] ? render_texture(ld<uint64_t>(c.x[2] + 8 * k)) : 0);

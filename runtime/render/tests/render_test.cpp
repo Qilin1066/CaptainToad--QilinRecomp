@@ -938,6 +938,37 @@ int main() {
         destroy_texture(kVisibleTiled);
     }
 
+    // Draw through an sRGB view, then switch to the same image's base format and draw on the right half.
+    // The display reads stored values: 0.5 becomes 188 through sRGB and 128 through UNORM.
+    {
+        SetRenderTargets srgb{{kWindow}, 0, {}};
+        srgb.views[0].nvn_format = 0x38;  // NVN_FORMAT_RGBA8_SRGB
+        Vertices grey;
+        grey.quad(-1, -1, 1, 1, 0, 0.5f, 0.5f, 0.5f, 1);
+        run({srgb,
+             SetViewport{0, 0, float(kW), float(kH)},
+             SetScissor{whole()},
+             ClearColor{0, {0, 0, 0, 1}, 0xF},
+             BindProgram{kFlat},
+             BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(white), sizeof white},
+             BindVertexBuffer{0, grey.bytes(), grey.size()},
+             SetVertexAttribs{{{kRgba32f, 0, 0}, {kRgba32f, 0, 16}}},
+             SetVertexStreams{{{32, 0}}},
+             Draw{7, 0, 4},
+             SetScissor{{0, 0, 4, 4}},
+             ClearColor{0, {0.25f, 0, 0, 1}, 0x1},
+             SetRenderTargets{{kWindow}, 0, {}},
+             SetScissor{{kW / 2, 0, kW / 2, kH}},
+             Draw{7, 0, 4}});
+        present(kWindow);
+        pump();
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 8, 8, 188, 188, 188), "sRGB attachment view encodes the draw");
+        expect(is(img, 1, 1, 137, 188, 188), "masked clear encodes only the written channel");
+        expect(is(img, 48, 8, 128, 128, 128), "switching back to the UNORM attachment view");
+    }
+
     for (ProgramId p : {kFlat, kInst, kFillBuffer, kBuffer, kSwap, kCopies}) destroy_program(p);
     destroy_texture(kTexels);
     pump();

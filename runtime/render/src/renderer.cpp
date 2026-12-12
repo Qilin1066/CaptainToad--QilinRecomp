@@ -819,19 +819,33 @@ void Replayer::replay(const Command& c) {
                c);
 }
 
-// The view a pass draws into for a target and its size: the image's own view for level 0, layer 0, else a 2D view of
-// that level and layer (a cube face, an array layer, a smaller level). A level or layer the image hasn't: its own.
-Replayer::TargetExtent Replayer::target_view(GpuImage& img, TargetView where) {
-    if (img.type == VK_IMAGE_TYPE_3D) {  // a slice (level 0, slice 0 too: the image's own view is 3D)
+Replayer::TargetExtent Replayer::target_view(Texture& texture, TargetView where) {
+    GpuImage& img = texture.gpu;
+    const uint32_t base_nvn = texture.desc.nvn_format;
+    if (img.type == VK_IMAGE_TYPE_3D) {
         if (where.level >= img.levels || where.layer >= std::max(img.depth >> where.level, 1u)) return {};
-        return {level_view(img, where.level, where.layer), std::max(img.width >> where.level, 1u),
-                std::max(img.height >> where.level, 1u)};
+    } else if (img.type != VK_IMAGE_TYPE_2D || where.level >= img.levels || where.layer >= img.layers) {
+        return {img.view, img.width, img.height, img.format, base_nvn};
     }
-    if ((where.level == 0 && where.layer == 0) || img.type != VK_IMAGE_TYPE_2D || where.level >= img.levels ||
-        where.layer >= img.layers)
-        return {img.view, img.width, img.height};
-    return {level_view(img, where.level, where.layer), std::max(img.width >> where.level, 1u),
-            std::max(img.height >> where.level, 1u)};
+
+    const uint32_t width = std::max(img.width >> where.level, 1u);
+    const uint32_t height = std::max(img.height >> where.level, 1u);
+    // AGL can draw through an sRGB view of an RGBA8 target. The attachment format controls conversion and blending.
+    if (where.nvn_format && where.nvn_format != base_nvn && img.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+        img.format == texture.format.vk && (img.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
+        const HostFormat view_format = host_format(where.nvn_format);
+        if (view_format.aspect == img.aspect && view_format.bytes == texture.format.bytes &&
+            view_format.block_width == 1 && view_format.block_height == 1 && !view_format.decode &&
+            !texture.format.decode && (optimal_features(gpu_, view_format.vk) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+            if (const VkImageView view = level_view(img, where.level, where.layer, view_format.vk))
+                return {view, width, height, view_format.vk, where.nvn_format};
+        }
+    }
+
+    const VkImageView view = img.type != VK_IMAGE_TYPE_3D && !where.level && !where.layer
+                                 ? img.view
+                                 : level_view(img, where.level, where.layer);
+    return {view, width, height, img.format, base_nvn};
 }
 
 // A pass on the current render targets, every attachment loaded and stored, over the area they all cover.
@@ -858,7 +872,7 @@ bool Replayer::begin_pass() {
                  t->desc.nvn_format);
             continue;
         }
-        const TargetExtent at = target_view(t->gpu, targets_.views[k]);
+        const TargetExtent at = target_view(*t, targets_.views[k]);
         if (!at.view) continue;
         barrier(t->gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
         t->drawn = true;
@@ -870,13 +884,13 @@ bool Replayer::begin_pass() {
         width = std::min(width, at.width), height = std::min(height, at.height);
         used = static_cast<uint32_t>(k + 1);
         pass_has_[k] = true;
-        pass_formats_[k] = t->gpu.format;
-        pass_nvn_[k] = t->desc.nvn_format;
+        pass_formats_[k] = at.format;
+        pass_nvn_[k] = at.nvn_format;
         pass_samples_ = t->gpu.samples;
         pass_volume_ |= t->gpu.type == VK_IMAGE_TYPE_3D;
     }
     auto da = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
-    const TargetExtent dat = depth ? target_view(depth->gpu, targets_.views[8]) : TargetExtent{};
+    const TargetExtent dat = depth ? target_view(*depth, targets_.views[8]) : TargetExtent{};
     if (depth && dat.view && (depth->gpu.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
         barrier(depth->gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
         depth->drawn = true;
@@ -924,12 +938,12 @@ void Replayer::clear_color(const ClearColor& c) {
     trace_event("clear colour", targets_.colors[c.index]);
     const VkRect2D rect = clear_rect();
     if (rect.extent.width == 0) return;
-    const Texture& t = textures().at(targets_.colors[c.index]);
+    const HostFormat format = host_format(pass_nvn_[c.index]);
     VkClearAttachment a{};
     a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     a.colorAttachment = c.index;
     for (int k = 0; k < 4; ++k) {
-        switch (t.gpu.format == t.format.vk ? t.format.numeric : Numeric::float_) {
+        switch (pass_formats_[c.index] == format.vk ? format.numeric : Numeric::float_) {
             case Numeric::uint: a.clearValue.color.uint32[k] = uint32_t(std::max(c.rgba[k], 0.0f)); break;
             case Numeric::sint: a.clearValue.color.int32[k] = int32_t(c.rgba[k]); break;
             default: a.clearValue.color.float32[k] = c.rgba[k]; break;

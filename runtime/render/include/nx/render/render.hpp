@@ -108,10 +108,9 @@ struct Rect {
     int32_t x = 0, y = 0;
     uint32_t w = 0, h = 0;
 };
-// Where in a target a pass draws: one level and layer (NVNtextureView's base level and layer; a cube face is a
-// layer). The default is level 0, layer 0.
+// The subresource and format a pass draws through. Zero selects the texture's base level, layer or format.
 struct TargetView {
-    uint32_t level = 0, layer = 0;
+    uint32_t level = 0, layer = 0, nvn_format = 0;
     bool operator==(const TargetView&) const = default;
 };
 struct SetRenderTargets {

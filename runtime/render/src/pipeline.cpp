@@ -281,7 +281,7 @@ VkImageView Replayer::sample_view(Texture& t, const TextureView& view, uint32_t 
         uint32_t type, format, aspect, base_level, levels, base_layer, layers, r, g, b, a, storage;
     } k{uint32_t(type), uint32_t(format), aspect, base_level, levels, base_layer, layers, uint32_t(comps.r),
         uint32_t(comps.g), uint32_t(comps.b), uint32_t(comps.a), storage};
-    const uint64_t key = hash_bytes(&k, sizeof k);
+    const uint64_t key = hash_bytes(&k, sizeof k) & (UINT64_MAX >> 1);
     if (auto it = img.views.find(key); it != img.views.end()) return it->second;
     auto ci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
     auto usage = vk<VkImageViewUsageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);

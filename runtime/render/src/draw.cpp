@@ -1060,17 +1060,18 @@ void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) 
     Texture* t = use(targets_.colors[index]);
     if (!t || !(t->gpu.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return;
     GpuImage& img = t->gpu;
-    const TargetExtent at = target_view(img, targets_.views[index]);
+    const TargetExtent at = target_view(*t, targets_.views[index]);
     if (!at.view) return;
     pass_area_ = {{0, 0}, {at.width, at.height}};
     const VkRect2D rect = target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
     if (!rect.extent.width || !rect.extent.height) return;
-    const Numeric numeric = img.format == t->format.vk ? t->format.numeric : Numeric::float_;
+    const HostFormat format = host_format(at.nvn_format);
+    const Numeric numeric = at.format == format.vk ? format.numeric : Numeric::float_;
     barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
     t->drawn = true;
     mark_written(targets_.colors[index], *t);
     trace_event("masked clear", targets_.colors[index]);
-    draw_clear(at.view, img.format, img.samples, numeric, {at.width, at.height}, rect, rgba, mask);
+    draw_clear(at.view, at.format, img.samples, numeric, {at.width, at.height}, rect, rgba, mask);
 }
 
 void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBits samples, Numeric numeric,
@@ -1103,13 +1104,21 @@ void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBi
     vkCmdEndRendering(cmd);
 }
 
-VkImageView Replayer::level_view(GpuImage& img, uint32_t level, uint32_t layer) {
-    const uint64_t key = (uint64_t{1} << 63) | uint64_t(level) << 32 | layer;  // (apart from sample_view's hashes)
+VkImageView Replayer::level_view(GpuImage& img, uint32_t level, uint32_t layer, VkFormat format) {
+    if (format == VK_FORMAT_UNDEFINED) format = img.format;
+    // Texture levels fit in five bits. The highest bit distinguishes attachment views from sampled views.
+    const uint64_t key = (uint64_t{1} << 63) | uint64_t(format) << 37 | uint64_t(level) << 32 | layer;
     if (auto it = img.views.find(key); it != img.views.end()) return it->second;
     auto ci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+    auto usage = vk<VkImageViewUsageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);
+    if (format != img.format) {
+        // The underlying UNORM image may allow storage writes. An sRGB attachment view only needs attachment usage.
+        usage.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        ci.pNext = &usage;
+    }
     ci.image = img.image;
     ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ci.format = img.format;
+    ci.format = format;
     ci.subresourceRange = {img.aspect, level, 1, layer, 1};  // (a depth target's: depth and stencil)
     VkImageView v = VK_NULL_HANDLE;
     if (vkCreateImageView(gpu_.device, &ci, nullptr, &v) != VK_SUCCESS) v = VK_NULL_HANDLE;
