@@ -71,6 +71,7 @@ case "$(uname -m)" in aarch64 | arm64) xlate_rid=linux-arm64 ;; *) xlate_rid=lin
 "$here/kit-shaders.sh" "${SHADER_XLATE:?set SHADER_XLATE}" "$pkg/kit" "$build" "$xlate_rid"
 
 cp "$build/qilin_launcher" "$pkg/Play $TITLE"
+cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"
 chmod 755 "$pkg/Play $TITLE" "$pkg/kit/qilin"
 
 # zig, without the C libraries and headers of systems it won't compile for

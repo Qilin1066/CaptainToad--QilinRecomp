@@ -26,7 +26,13 @@
       "url": "https://github.com/Qilin1066/CaptainToad--QilinRecomp"
     }
   ],
-  "launchers": [],
+  "launchers": [
+    {
+      "path": "recomplauncher.json",
+      "in": "repo",
+      "format": "recomplauncher"
+    }
+  ],
   "help": [
     "Horizon OS services",
     "NVN and Maxwell shaders on Vulkan"

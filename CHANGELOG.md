@@ -11,6 +11,20 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
+### Added
+
+- **AMD FSR 3.1.6** with Native AA, Quality, Balanced, and Performance modes. Temporal upscaling runs before the game draws the HUD. Optional frame generation inserts one frame between game frames when the display refresh rate supports it.
+- **Original** in Display settings lets you compare the original presentation with your settings. Options that take effect at launch stay active during the comparison.
+- **RecompLauncher and recomp.board support** for the player kits.
+
+### Fixed
+
+- **Lighting and contrast** now use the game’s sRGB render-target views correctly.
+- **Internal resolutions and ultrawide rendering** now size the 3D scene to the frame buffer while preserving the game’s dynamic resolution. The effect texture pool is sized from the game’s measured use.
+- **Pointer visibility** now follows input, and the pointer stays hidden until used.
+
 ## [0.1.1] - 2026-12-12
 
 Fixes from the first playtest of 0.1.0.
