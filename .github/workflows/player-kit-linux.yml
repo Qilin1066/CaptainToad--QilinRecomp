@@ -58,7 +58,8 @@ jobs:
       matrix:
         game: ${{ fromJSON(needs.games.outputs.games) }}
         target:
-          - { arch: x86_64, zig: x86_64, runner: ubuntu-22.04 }
+          # Avrea's x86_64 runner; its Arm ones have no 22.04 (the glibc floor), so arm64 stays on GitHub's.
+          - { arch: x86_64, zig: x86_64, runner: avrea-ubuntu-22.04-8-vcpu }
           - { arch: arm64, zig: aarch64, runner: ubuntu-22.04-arm }
     name: ${{ matrix.game }} linux-${{ matrix.target.arch }}
     runs-on: ${{ matrix.target.runner }}

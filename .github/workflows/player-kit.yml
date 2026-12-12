@@ -53,7 +53,7 @@ jobs:
       matrix:
         game: ${{ fromJSON(needs.games.outputs.games) }}
     name: ${{ matrix.game }}
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-8-vcpu
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
