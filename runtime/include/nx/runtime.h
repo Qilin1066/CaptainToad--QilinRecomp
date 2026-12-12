@@ -30,7 +30,20 @@ constexpr uint64_t kStackSize = 0x100000000ull;
 constexpr uint64_t kKernelSize = 0x100000000ull;
 constexpr uint64_t kThunkSize = 0x100000ull;
 #if defined(__APPLE__)
-// macOS: only 0x3_0000_0000..0xF_FFFF_FFFF is free below 0x70_0000_0000 (see NX_BASE).
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_OSX
+// macOS: the modules and heap in 0x3_0000_0000..0x5_8000_0000 (see NX_BASE); the rest in 0x70_0000_0000 and up,
+// still inside Horizon's 39 bits. macOS 26's malloc reserves several 12 GiB ranges (no access) at random places in
+// 0x6_0000_0000..0xF_FFFF_FFFF before main, where these were.
+constexpr uint64_t kHeapBase = 0x400000000ull;
+constexpr uint64_t kAliasBase = 0x7000000000ull;
+constexpr uint64_t kAliasSize = 0x400000000ull;
+constexpr uint64_t kStackBase = 0x7400000000ull;
+constexpr uint64_t kKernelBase = 0x7500000000ull;
+constexpr uint64_t kThunkBase = 0x7700000000ull;
+#elif defined(__APPLE__)
+// iOS: only 0x3_0000_0000..0xF_FFFF_FFFF is free below 0x70_0000_0000 (see NX_BASE).
 constexpr uint64_t kHeapBase = 0x400000000ull;
 constexpr uint64_t kAliasBase = 0x600000000ull;
 constexpr uint64_t kAliasSize = 0x400000000ull;

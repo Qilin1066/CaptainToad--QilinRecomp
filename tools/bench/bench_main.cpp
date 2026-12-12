@@ -56,9 +56,10 @@
 namespace {
 
 // The arena, stack and timed CPU sit above the modules. macOS on Apple silicon refuses fixed mappings in
-// 0x10_0000_0000..0x6F_FFFF_FFFF (nx/cpu.h), so there they go high in its guest range instead.
+// 0x10_0000_0000..0x6F_FFFF_FFFF (nx/cpu.h), and macOS 26's malloc reserves ranges at random places below that,
+// so there they go above the guest's own regions (nx/runtime.h), still inside its 39 bits.
 #if defined(__APPLE__)
-constexpr uint64_t kHigh = 0x0D00000000ull;
+constexpr uint64_t kHigh = 0x7800000000ull;
 #else
 constexpr uint64_t kHigh = 0x5000000000ull;
 #endif
