@@ -527,6 +527,37 @@ static void test_display() {
     }
     check(near(scale_for_pool(0.0f, 2.0f, kGameTexturePool), 1.0f), "pool: the game's pool alone: the game's scale");
     check(near(scale_for_pool(0.0f, 0.5f, kGameTexturePool), 0.5f), "pool: below the game's scale, as asked");
+    // The frame buffer from the picture's area: whole factors for integer scaling, the largest the pool allows.
+    {
+        const float ultra = 3440.0f / 1440.0f;
+        ScalePick pk = pick_scale(ultra, 1440, 4.0f, true, kMaxTexturePool);
+        DisplayPlan pp = plan_display(ultra, pk.scale);
+        check(near(pk.factor, 2.0f) && pk.limited && near(pk.asked, 4.0f), "pick: 3440x1440 x4 whole is limited to x2");
+        check(pp.width == 6880 && pp.height == 2880, "pick: x2 of 3440x1440 is 6880x2880");
+        pk = pick_scale(ultra, 1440, 1.0f, true, kMaxTexturePool);
+        pp = plan_display(ultra, pk.scale);
+        check(near(pk.factor, 1.0f) && !pk.limited && pp.width == 3440 && pp.height == 1440, "pick: x1 is the display");
+        pk = pick_scale(ultra, 1440, 0.5f, true, kMaxTexturePool);
+        check(near(pk.factor, 1.0f), "pick: whole factors are at least 1");
+        pk = pick_scale(ultra, 1440, 3.0f, true, 4096ull << 20);
+        pp = plan_display(ultra, pk.scale);
+        check(near(pk.factor, 3.0f) && pp.width == 10320 && pp.height == 4320, "pick: x3 with a larger pool: 10320x4320");
+        pk = pick_scale(ultra, 1440, 1.5f, false, kMaxTexturePool);
+        pp = plan_display(ultra, pk.scale);
+        check(near(pk.factor, 1.5f) && !pk.limited && pp.width == 5160 && pp.height == 2160, "pick: 150% of the picture");
+        pk = pick_scale(0.0f, 1080, 4.0f, true, kMaxTexturePool);
+        pp = plan_display(0.0f, pk.scale);
+        check(near(pk.factor, 4.0f) && pp.width == 7680 && pp.height == 4320, "pick: 1920x1080 x4 fits");
+        pk = pick_scale(0.0f, 0, 2.0f, false, kMaxTexturePool);
+        check(near(pk.scale, 2.0f), "pick: no picture: the game's 1080 lines");
+    }
+    // The game's pointer: its flag found from kp::isGyroCursorAlwaysOn's code (adrp x8, #0x1006000 at main+0x27dd90;
+    // ldrb w0, [x8, #0xe68]), shown for a while after the player points.
+    check(gyro_cursor_flag_at(0x27dd90, 0xB0006C48u, 0x3979A100u) == 0x1006e68, "pointer: the flag's address");
+    check(gyro_cursor_flag_at(0x27dd90, 0xD503201Fu, 0x3979A100u) == 0, "pointer: other code: none");
+    check(!pointer_shown(5'000'000'000, 0), "pointer: hidden before any pointing");
+    check(pointer_shown(5'000'000'000, 4'000'000'000) && !pointer_shown(7'000'000'000, 4'000'000'000),
+          "pointer: shown for two seconds after pointing");
     // Shadow maps.
     check(shadow_size(1024, 1) == 1024 && shadow_size(1024, 2) == 2048 && shadow_size(1024, 4) == 4096,
           "shadow map 1x, 2x, 4x");

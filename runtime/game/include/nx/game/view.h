@@ -71,10 +71,11 @@ struct DisplayPlan {
 
 // `display_aspect`: the window's width / height (0 or near 16:9: the game's own); narrower than 16:9 keeps 16:9
 // (letterboxed by the presenter). `scale`: the frame buffer's height in units of the game's own (`base_height`:
-// 1080 docked, 720 handheld; 1 = the game's own size).
+// 1080 docked, 720 handheld; 1 = the game's own size), up to kMaxScale.
+inline constexpr float kMaxScale = 6.0f;
 inline DisplayPlan plan_display(float display_aspect, float scale = 1.0f, uint32_t base_height = kDockedHeight) {
     DisplayPlan p;
-    scale = std::clamp(scale, 0.25f, 4.0f);
+    scale = std::clamp(scale, 0.25f, kMaxScale);
     const float aspect = display_aspect > kAspect169 * 1.01f ? std::min(display_aspect, 4.0f) : kAspect169;
     p.height = uint32_t(std::lround(float(base_height) * scale)) & ~1u;
     p.width = uint32_t(std::lround(float(p.height) * aspect)) & ~1u;
@@ -106,13 +107,47 @@ inline uint64_t texture_pool_for(uint32_t width, uint32_t height) {
 // The largest scale (at most `scale`, in steps of 1%) whose docked plan for `display_aspect` needs at most `pool`
 // bytes of effect textures.
 inline float scale_for_pool(float display_aspect, float scale, uint64_t pool) {
-    scale = std::clamp(scale, 0.25f, 4.0f);
+    scale = std::clamp(scale, 0.25f, kMaxScale);
     for (int pct = int(std::lround(scale * 100.0f)); pct > 100; --pct) {
         const float s = std::min(scale, float(pct) / 100.0f);
         const DisplayPlan p = plan_display(display_aspect, s);
         if (texture_pool_for(p.width, p.height) <= pool) return s;
     }
     return std::min(scale, 1.0f);
+}
+
+// The frame buffer for a picture of `picture_height` lines on the display (0: unknown, the game's 1080) at `factor`
+// times its size: whole factors (integer scaling) or any, the largest the effect textures' `pool` allows. Sized from
+// the picture, the frame buffer is the picture's size times the factor exactly (3440x1440 x2: 6880x2880), so a whole
+// factor shrinks to the display by whole pixels and 1 is the display's own resolution.
+struct ScalePick {
+    float scale = 1.0f;   // the frame buffer's height / 1080 (plan_display's scale)
+    float factor = 1.0f;  // of the picture
+    float asked = 1.0f;   // the factor asked for (whole: rounded)
+    bool limited = false; // the pool allowed less than asked
+};
+inline ScalePick pick_scale(float display_aspect, uint32_t picture_height, float factor, bool whole, uint64_t pool) {
+    const float base = picture_height ? float(picture_height) / float(kDockedHeight) : 1.0f;
+    ScalePick r;
+    factor = std::clamp(factor, 0.25f, kMaxScale / base);
+    if (whole) {
+        const int asked = std::max(1, int(std::lround(factor)));
+        r.asked = float(asked);
+        int k = asked;
+        while (k > 1 && base * float(k) > kMaxScale) --k;
+        for (; k > 1; --k) {
+            const DisplayPlan p = plan_display(display_aspect, base * float(k));
+            if (texture_pool_for(p.width, p.height) <= pool) break;
+        }
+        r.factor = float(k);
+        r.scale = base * float(k);
+    } else {
+        r.asked = factor;
+        r.scale = scale_for_pool(display_aspect, base * factor, pool);
+        r.factor = r.scale / base;
+    }
+    r.limited = r.factor < r.asked - 0.005f;
+    return r;
 }
 
 // A projection the game sets: the aspect replaced when it is the game's 16:9 one and the display is wider, and the
@@ -128,7 +163,8 @@ inline Perspective adjust_perspective(Perspective p, const DisplayPlan& plan, fl
 
 // The display buffer (the NVN window textures sead::GameFrameworkNx::initializeGraphicsSystem makes, which the
 // frame buffer is copied into and the host shows): the game's own 1920x1080, as wide as the plan. Other sizes and a
-// 16:9 plan are left as they are. Returns false when nothing changes.
+// 16:9 plan are left as they are. Returns false when nothing changes. (The overrides make it the frame buffer's
+// size instead: display_buffer_size.)
 inline bool widen_display(float& width, float height, const DisplayPlan& plan) {
     if (!plan.wide || height <= 0.0f || std::fabs(width / height - kAspect169) > 0.01f) return false;
     const float w = float(uint32_t(std::lround(height * plan.aspect)) & ~1u);

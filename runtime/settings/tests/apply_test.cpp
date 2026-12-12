@@ -172,14 +172,24 @@ int main() {
     const int sets = g_game_sets;
     set_window(3440, 1440);
     check(g_game_sets == sets + 1, "a window change tells the engine again");
-    check(near(g_game.display_aspect, 3440.0 / 1440.0) && near(g_game.render_scale, 1.25), "the window's shape and height");
+    check(near(g_game.display_aspect, 3440.0 / 1440.0), "the window's shape");
+    // Known, the frame buffer is the picture's size times the factor: auto is the display's own (x1 of 1440 lines).
+    check(g_game.picture_height == 1440 && near(g_game.render_scale, 1.0), "the picture's lines, auto: x1");
+    check(g_game.whole_factor == (w.scaling == qilin::host::Scaling::integer), "whole factors for integer scaling");
     set_window(0, 0);
-    check(g_game_sets == sets + 1 && near(g_game.render_scale, 1.25), "a minimised window changes nothing");
+    check(g_game_sets == sets + 1 && g_game.picture_height == 1440, "a minimised window changes nothing");
     w.aspect = Aspect::r16_9;
     w.internal_scale = 100;
     apply_settings(w, Apply::change);
     set_window(1920, 1080);
-    check(g_game.display_aspect == 0.0f && near(g_game.render_scale, 1.0), "16:9 at 100%: the window doesn't matter");
+    check(g_game.display_aspect == 0.0f && near(g_game.render_scale, 1.0) && g_game.picture_height == 1080,
+          "16:9 at 100% on 1920x1080: the display's own");
+    w.internal_scale = 300;
+    apply_settings(w, Apply::change);
+    set_window(2560, 1440);
+    check(g_game.picture_height == 1440 && near(g_game.render_scale, 3.0), "300% of a 2560x1440 picture: x3");
+    w.internal_scale = 100;
+    apply_settings(w, Apply::change);
     // A wide preset takes the window's exact shape when it is within 3% of it (a 3440x1440 display at 21:9).
     w.aspect = Aspect::r21_9;
     apply_settings(w, Apply::change);

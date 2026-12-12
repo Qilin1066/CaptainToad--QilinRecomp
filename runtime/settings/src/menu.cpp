@@ -387,7 +387,8 @@ void Menu::draw_pointer(float x, float y) {
     if (!window || !SDL_GetWindowSizeInPixels(window, &w, &h) || w <= 0 || h <= 0) return;
     float aspect = display_aspect_of(s_, float(w) / float(h));
     if (!(aspect > 0.0f)) aspect = 16.0f / 9.0f;
-    const VkExtent2D e = display_.shown_extent(aspect, s_.mode == Mode::handheld ? 720u : 1080u);
+    // (The frame buffer is a multiple of the picture's area on the window, nx::game::pick_scale: placed as that.)
+    const VkExtent2D e = display_.shown_extent(aspect, std::max(picture_area_of(s_, unsigned(w), unsigned(h)).height, 1u));
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float to_ui = vp->Size.x / float(w);
     const float left = (float(w) - float(e.width)) * 0.5f, top = (float(h) - float(e.height)) * 0.5f;
@@ -656,20 +657,29 @@ void Menu::display_page() {
             ImGui::EndCombo();
         }
         overridden_note("internal_scale");
-        tooltip("The game's resolution, from its own 1920x1080 docked or 1280x720 handheld. Higher is sharper and needs "
-                "a faster GPU.");
-        // The effect textures' memory limits the largest resolutions at the widest shapes (nx::game::scale_for_pool).
+        tooltip("The game's resolution, in percent of the picture's size on the display (100%: the display's own; "
+                "auto is 100%). With integer scaling, a whole multiple of it, so the picture shrinks to the display by "
+                "whole pixels. Higher is sharper and needs a faster GPU.");
+        // What the frame buffer will be: the picture's size on the window times the factor, limited by the effect
+        // textures' memory at the widest shapes (nx::game::pick_scale, as the engine picks it at the start).
         int iw = 0, ih = 0;
         auto* window = static_cast<SDL_Window*>(display_.sdl_window());
         const bool sized = window && SDL_GetWindowSizeInPixels(window, &iw, &ih) && iw > 0 && ih > 0;
         const Settings e = effective(s_, overrides_);
-        const float scale = internal_scale_of(e, sized ? float(ih) : 0.0f);
-        const float aspect = display_aspect_of(e, sized ? float(iw) / float(ih) : 0.0f);
-        const float fit = nx::game::scale_for_pool(aspect, scale, nx::game::kMaxTexturePool);
-        if (fit < scale)
-            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f),
-                               "At this aspect ratio, limited to %.0f%%: the game's effect textures need more memory.",
-                               double(fit) * 100.0);
+        if (sized) {
+            const PictureArea a = picture_area_of(e, unsigned(iw), unsigned(ih));
+            const float aspect = float(a.width) / float(a.height);
+            const bool whole = e.scaling == host::Scaling::integer;
+            const nx::game::ScalePick k = nx::game::pick_scale(aspect, a.height, internal_factor_of(e), whole,
+                                                               nx::game::kMaxTexturePool);
+            const nx::game::DisplayPlan p = nx::game::plan_display(aspect, k.scale);
+            ImGui::Text("x%.*f of the picture's %ux%u: %ux%u", whole ? 0 : 2, double(k.factor), a.width, a.height,
+                        p.width, p.height);
+            if (k.limited)
+                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f),
+                                   "Limited from x%.*f: the game's effect textures need more memory than there is.",
+                                   whole ? 0 : 2, double(k.asked));
+        }
     }
     percent("Field of view", s_.field_of_view, 70, 130);
     {

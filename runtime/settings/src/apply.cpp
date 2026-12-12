@@ -20,6 +20,7 @@ Hooks g_hooks;
 Settings g_applied = default_settings();
 bool g_started = false;           // apply_settings(startup) has run
 float g_window_aspect = 0.0f, g_window_height = 0.0f;  // 0: not known yet
+unsigned g_window_w = 0, g_window_h = 0;
 bool g_focused = true;
 
 // The engine's settings: what it has now (fast forward is the program's, not the file's) with ours over it.
@@ -27,7 +28,17 @@ nx::game::Settings game_settings_of(const Settings& s, nx::game::Settings g) {
     g.frame_rate = frame_rate_of(s);
     g.interpolate = s.interpolate;
     g.display_aspect = display_aspect_of(s, g_window_aspect);
-    g.render_scale = internal_scale_of(s, g_window_height);
+    // With a window, the frame buffer from the picture's area on it (picture_area_of): 100% is the display's own
+    // resolution, and integer scaling takes whole factors. Without one (headless), the game's 1080 lines.
+    if (const PictureArea a = picture_area_of(s, g_window_w, g_window_h); a.height) {
+        g.picture_height = a.height;
+        g.render_scale = internal_factor_of(s);
+        g.whole_factor = s.scaling == qilin::host::Scaling::integer;
+    } else {
+        g.picture_height = 0;
+        g.render_scale = internal_scale_of(s, g_window_height);
+        g.whole_factor = false;
+    }
     g.fov_scale = float(s.field_of_view) / 100.0f;
     g.hud = s.hud == Hud::centre ? nx::game::HudPlace::centre : nx::game::HudPlace::edges;
     g.shadow_scale = int(std::max(s.shadow_resolution, 100u) / 100u);
@@ -98,6 +109,7 @@ void set_window(unsigned width, unsigned height) {
     if (!width || !height) return;  // minimised: as it was
     g_window_aspect = float(width) / float(height);
     g_window_height = float(height);
+    g_window_w = width, g_window_h = height;
     // (Any aspect: a preset close to the window's shape takes the window's exact one, settings.cpp.)
     if (g_started) nx::game::set_settings(game_settings_of(g_applied, nx::game::settings()));
 }
@@ -126,6 +138,9 @@ std::vector<std::string> restart_needed(const Settings& started, const Settings&
     if (started.language != edited.language) r.push_back("Language");
     if (started.aspect != edited.aspect) r.push_back("Aspect ratio");
     if (started.internal_scale != edited.internal_scale) r.push_back("Internal resolution");
+    // (Integer scaling sizes the frame buffers by whole factors of the picture: a change to or from it is theirs.)
+    if ((started.scaling == qilin::host::Scaling::integer) != (edited.scaling == qilin::host::Scaling::integer))
+        r.push_back("Scaling (the internal resolution's whole factor)");
     if (started.gpu != edited.gpu) r.push_back("Graphics device");
     if (started.channels != edited.channels) r.push_back("Speakers");
     return r;

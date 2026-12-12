@@ -69,6 +69,8 @@ void samplers_frame();  // (the samplers section)
 Settings g_frame_settings;  // the settings of the frame being made (procFrame_ takes them)
 pacing::Stepper g_step;
 StepPlan g_plan;
+std::atomic<uint64_t> g_pointer_ns{0};  // the last pointer activity (note_pointer_activity), 0: none yet
+uint64_t g_gyro_cursor_flag = 0;          // kp::isGyroCursorAlwaysOn's flag in guest memory (0: not found)
 std::atomic<int> g_last_ticks{1};
 std::atomic<float> g_last_alpha{1.0f};
 bool g_stepping = false;  // the fixed step is in use (any frame rate but 60, or fast forward)
@@ -427,6 +429,9 @@ void hook_proc_frame(CPU& c) {
     samplers_frame();
     g_last_ticks.store(g_plan.ticks, std::memory_order_relaxed);
     g_last_alpha.store(g_plan.alpha, std::memory_order_relaxed);
+    if (g_gyro_cursor_flag)
+        st<uint8_t>(g_gyro_cursor_flag,
+                    pointer_shown(now_ns(), g_pointer_ns.load(std::memory_order_relaxed)) ? uint8_t(1) : uint8_t(0));
     const uint64_t fw = c.x[0];
     g_orig[kProcFrame](c);
     // Which of its frame buffers the game draws to (ProductSequence::update sets it from the console's mode,
@@ -555,7 +560,8 @@ uint64_t g_exp_heap_create = 0, g_safe_string_vtable = 0;
 // come once the window is full screen, settings.cpp's display_aspect_of), and a scale the largest pool allows.
 uint64_t pool_wanted(const Settings& s) {
     const float aspect = s.display_aspect > kAspect169 * 1.01f ? s.display_aspect * 1.03f : s.display_aspect;
-    const DisplayPlan p = plan_display(aspect, scale_for_pool(aspect, s.render_scale, kMaxTexturePool));
+    const ScalePick k = pick_scale(aspect, s.picture_height, s.render_scale, s.whole_factor, kMaxTexturePool);
+    const DisplayPlan p = plan_display(aspect, k.scale);
     return texture_pool_for(p.width, p.height);
 }
 
@@ -642,21 +648,24 @@ void hook_dta_initialize(CPU& c) {
 // could not be grown, to kMaxTexturePool's: the game's own behaviour otherwise). Said once when it is limited.
 DisplayPlan display_plan(const Settings& s) {
     const uint64_t pool = g_pool_heap ? g_pool_bytes : kMaxTexturePool;
-    const float scale = std::clamp(s.render_scale, 0.25f, 4.0f);
-    const float fit = scale_for_pool(s.display_aspect, scale, pool);
+    const ScalePick k = pick_scale(s.display_aspect, s.picture_height, s.render_scale, s.whole_factor, pool);
+    const DisplayPlan plan = plan_display(s.display_aspect, k.scale);
     static bool said = false;
-    if (fit < scale && !said) {
+    if (!said) {
         said = true;
-        log("game: internal resolution %.0f%% limited to %.0f%% at this aspect (%.4f): the effect textures' memory "
-            "would need %llu MiB, %llu MiB there is",
-            double(scale) * 100.0, double(fit) * 100.0, double(s.display_aspect > 0.0f ? s.display_aspect : kAspect169),
-            static_cast<unsigned long long>([&] {
-                const DisplayPlan p = plan_display(s.display_aspect, scale);
-                return texture_pool_for(p.width, p.height) >> 20;
-            }()),
-            static_cast<unsigned long long>(pool >> 20));
+        const float base = s.picture_height ? float(s.picture_height) / float(kDockedHeight) : 1.0f;
+        const DisplayPlan want = plan_display(s.display_aspect, base * k.asked);
+        if (s.picture_height)
+            log("game: internal resolution x%.2f of the picture's %u lines%s: %ux%u", double(k.factor),
+                s.picture_height, s.whole_factor ? " (whole, for integer scaling)" : "", plan.width, plan.height);
+        if (k.limited)
+            log("game: internal resolution x%.2f limited to x%.2f at this aspect (%.4f): the effect textures' memory "
+                "would need %llu MiB, %llu MiB there is",
+                double(k.asked), double(k.factor), double(s.display_aspect > 0.0f ? s.display_aspect : kAspect169),
+                static_cast<unsigned long long>(texture_pool_for(want.width, want.height) >> 20),
+                static_cast<unsigned long long>(pool >> 20));
     }
-    return plan_display(s.display_aspect, fit);
+    return plan;
 }
 
 // sead::GameFrameworkNx::initializeGraphicsSystem(heap, virtual size): makes the display buffers (the NVN window's
@@ -677,7 +686,15 @@ void hook_init_graphics(CPU& c) {
         g_framework = fw;
         const uint32_t w = ld<uint32_t>(fw + kFrameworkDisplaySize), h = ld<uint32_t>(fw + kFrameworkDisplaySize + 4);
         float wide = float(w);
-        if (w == 1920 && h == 1080 && widen_display(wide, float(h), g_display)) {
+        if (w == 1920 && h == 1080 && s.picture_height && (g_display.width != w || g_display.height != h)) {
+            // Sized for the picture on the display: as large as the frame buffer, so the game's copy into them is
+            // one to one and the presenter shrinks the whole picture to the display (by whole pixels when the
+            // factor is whole), rather than the game's copy dropping three of every four pixels.
+            st<uint32_t>(fw + kFrameworkDisplaySize, g_display.width);
+            st<uint32_t>(fw + kFrameworkDisplaySize + 4, g_display.height);
+            log("game: display buffers %ux%u, the frame buffer's (game's own %ux%u)", g_display.width, g_display.height,
+                w, h);
+        } else if (w == 1920 && h == 1080 && widen_display(wide, float(h), g_display)) {
             st<uint32_t>(fw + kFrameworkDisplaySize, uint32_t(wide));
             log("game: display buffers %ux%u for the display (game's own %ux%u)", uint32_t(wide), h, w, h);
         }
@@ -738,8 +755,10 @@ void hook_init_agl(CPU& c) {
         log("game: frame buffer %ux%u for the display (game's own %ux%u), aspect %.4f", g_display.width,
             g_display.height, w, h, double(g_display.aspect));
     }
-    const DisplayPlan handheld = plan_display(s.display_aspect, float(g_display.height) / float(kDockedHeight),
-                                              kHandheldHeight);
+    // Sized for the picture on the display: the docked one's size, so the picture fills the display in either mode.
+    const DisplayPlan handheld =
+        s.picture_height ? g_display
+                         : plan_display(s.display_aspect, float(g_display.height) / float(kDockedHeight), kHandheldHeight);
     const uint32_t hw = uint32_t(c.x[6]), hh = uint32_t(c.x[7]);
     if (hw == 1280 && hh == 720 && (handheld.width != hw || handheld.height != hh)) {
         c.x[6] = handheld.width;
@@ -1005,6 +1024,22 @@ void hook_register_sampler(CPU& c) {
     s.moved.fetch_add(moved, std::memory_order_relaxed);
 }
 
+// kp::isGyroCursorAlwaysOn is `adrp x8, page; ldrb w0, [x8, #off]; ret`: its flag's address from those two
+// instructions (gyro_cursor_flag_at), where the table says it is.
+void install_gyro_cursor(const GameVersion& v, const LoadedModule& main_mod) {
+    const HookSite* site = find_site(v, "gyroCursorAlwaysOn");
+    if (!site) return;
+    const Resolved res = resolve(*site, main_mod.base, &find_symbol);
+    // (Read only where main is mapped: its code and the flag inside it.)
+    const auto mapped = [&](uint64_t at, uint64_t bytes) {
+        return at >= main_mod.base && at + bytes <= main_mod.base + main_mod.size;
+    };
+    if (!res.addr || !res.matches || !mapped(res.addr, 8)) return;
+    const uint64_t flag = gyro_cursor_flag_at(res.addr, ld<uint32_t>(res.addr), ld<uint32_t>(res.addr + 4));
+    g_gyro_cursor_flag = mapped(flag, 1) ? flag : 0;
+    if (!g_gyro_cursor_flag) log("game: kp::isGyroCursorAlwaysOn is not the expected code: the pointer stays the game's");
+}
+
 struct OverrideSpec {
     const char* id;
     Hook slot;
@@ -1050,6 +1085,8 @@ void add_mouse_motion(float dx, float dy) {
     cur = g_mouse_dy.load(std::memory_order_relaxed);
     while (!g_mouse_dy.compare_exchange_weak(cur, cur + dy, std::memory_order_relaxed)) {}
 }
+
+void note_pointer_activity() { g_pointer_ns.store(std::max<uint64_t>(now_ns(), 1), std::memory_order_relaxed); }
 
 StepPlan last_step() {
     return {g_last_ticks.load(std::memory_order_relaxed), g_last_alpha.load(std::memory_order_relaxed)};
@@ -1115,6 +1152,7 @@ InstallReport install_hooks(Clock clock) {
         }
         if (!g_set_memory_heap_size) log("game: nn::os::SetMemoryHeapSize not found: the effect textures' pool stays the game's");
     }
+    install_gyro_cursor(*r.version, *main_mod);
     install_start_stage(*main_mod);  // TOAD_START_STAGE only
     return r;
 }

@@ -22,7 +22,13 @@ struct Settings {
     bool fast_forward = false;
     // Read once, when the game sets up its frame buffers (al::GameFrameworkNx::initAgl).
     float display_aspect = 0.0f;  // the window's width / height; 0: the game's 16:9
-    float render_scale = 1.0f;    // the docked frame buffer's height / 1080
+    // The picture's lines on the display (its area: picture_height x display_aspect), 0 when unknown (no window).
+    // Known, the frame buffers are the picture's size times render_scale (1: the display's own resolution), the
+    // display buffers as large, and the handheld frame buffer the docked one's size; unknown, render_scale is in
+    // units of the game's 1080 lines and the game's own shapes are kept.
+    uint32_t picture_height = 0;
+    float render_scale = 1.0f;    // the docked frame buffer's height / picture_height (or / 1080)
+    bool whole_factor = false;    // integer scaling: render_scale rounded to a whole number
     float fov_scale = 1.0f;       // the 3D cameras' vertical field of view
     // Wider than 16:9: the HUD's sides at the screen's edges, or the whole HUD in the 16:9 middle. Any time.
     HudPlace hud = HudPlace::edges;
@@ -45,6 +51,24 @@ InstallReport install_hooks(Clock clock = nullptr);
 
 // Mouse motion in counts (the platform layer's relative motion), taken by the next logic step.
 void add_mouse_motion(float dx, float dy);
+
+// The game's own pointer when docked (DrcAssistDirector's gyro cursor; kp::isGyroCursorAlwaysOn, a flag the game
+// sets to 1 and never changes, has it on screen all the time): shown while the player points (the platform layer
+// calls this when the mouse moves or a mouse button is held, and while the stick pointer is on) and for
+// kPointerLingerNs after, hidden otherwise. The game still shows it while ZR (aiming) or a touch is held.
+inline constexpr uint64_t kPointerLingerNs = 2'000'000'000;
+void note_pointer_activity();
+// Whether the pointer is to be shown at `now` (ns), the last activity at `last` (0: never).
+inline bool pointer_shown(uint64_t now, uint64_t last) { return last != 0 && now - last < kPointerLingerNs; }
+// The byte a function at `pc` reads when it begins `adrp xN, page; ldrb w0, [xN, #off]` (`first`, `second`: its
+// first two instructions), or 0 for other code.
+inline uint64_t gyro_cursor_flag_at(uint64_t pc, uint32_t first, uint32_t second) {
+    if ((first & 0x9F000000u) != 0x90000000u || (second & 0xFFC00000u) != 0x39400000u) return 0;
+    if (((second >> 5) & 31u) != (first & 31u) || (second & 31u) != 0) return 0;
+    const uint64_t imm = (uint64_t((first >> 5) & 0x7FFFFu) << 2) | ((first >> 29) & 3u);
+    const int64_t pages = int64_t(imm << 43) >> 43;  // 21 bits, signed
+    return (pc & ~uint64_t(0xFFF)) + uint64_t(pages * 4096) + ((second >> 10) & 0xFFFu);
+}
 // What the last frame was given (for an overlay or a log).
 StepPlan last_step();
 

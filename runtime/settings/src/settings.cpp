@@ -153,6 +153,25 @@ float internal_scale_of(const Settings& s, float window_height) {
     return std::clamp(std::round(window_height / own * 4.0f) / 4.0f, 0.25f, 4.0f);
 }
 
+PictureArea picture_area_of(const Settings& s, unsigned width, unsigned height) {
+    PictureArea a;
+    if (!width || !height) return a;
+    const float window = float(width) / float(height);
+    float aspect = display_aspect_of(s, window);
+    if (!(aspect > 0.0f)) aspect = 16.0f / 9.0f;  // the game's own (16:10 draws 16:9 too)
+    if (std::fabs(aspect / window - 1.0f) < 0.001f) {
+        a.width = width, a.height = height;
+    } else if (aspect > window) {
+        a.width = width, a.height = unsigned(std::lround(float(width) / aspect));
+    } else {
+        a.height = height, a.width = unsigned(std::lround(float(height) * aspect));
+    }
+    a.width = std::max(a.width, 1u), a.height = std::max(a.height, 1u);
+    return a;
+}
+
+float internal_factor_of(const Settings& s) { return s.internal_scale ? float(s.internal_scale) / 100.0f : 1.0f; }
+
 float mouse_counts_of(const Settings& s) { return 40.0f * 100.0f / float(std::max(s.mouse_sensitivity, 1u)); }
 
 int output_channels_of(const Settings& s) { return s.channels == Channels::surround ? 6 : 2; }
@@ -506,10 +525,11 @@ std::string settings_text(const Settings& s) {
         "# Wider than 16:9 shows more at the sides (hud says where the HUD goes); 21:9 and 32:9 take the display's\n"
         "# exact shape when it is close (3440x1440, 2560x1080 ...). From the next start.\n"
         "aspect = " + aspect_text(s.aspect) + "\n"
-        "# The game's resolution in percent of the console's (1920x1080 docked, 1280x720 handheld): 50, 75, 100,\n"
-        "# 150, 200, 300 or 400, or auto (the window's height). Higher is sharper and needs a faster GPU and more\n"
-        "# memory (wider than 16:9 it is limited: to about 390% at 21:9, 320% at 32:9; the menu and the log say\n"
-        "# so). From the next start.\n"
+        "# The game's resolution in percent of the picture's size on the display: 50, 75, 100 (the display's own),\n"
+        "# 150, 200, 300 or 400, or auto (100). With integer scaling, a whole multiple (150 and up round to one), so\n"
+        "# the picture shrinks to the display by whole pixels. Higher is sharper and needs a faster GPU and more\n"
+        "# memory: the largest are limited by the game's effect textures (the menu and the log say so). From the\n"
+        "# next start.\n"
         "internal_scale = " + (s.internal_scale ? u(s.internal_scale) : std::string("auto")) + "\n"
         "# The 3D cameras' field of view, percent of the game's (70 to 130).\n"
         "field_of_view = " + u(s.field_of_view) + "\n"

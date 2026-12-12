@@ -23,6 +23,9 @@
 #if TOAD_REPLAY
 #include <nx/replay/replay.hpp>
 #endif
+#if TOAD_GAME
+#include <nx/game/overrides.h>
+#endif
 #if TOAD_AUDIO
 #include <memory>
 
@@ -94,6 +97,10 @@ public:
         const uint32_t held = d.buttons();
         const bool left = (held & qilin::host::kPadClick) != 0, right = (held & qilin::host::kPadMouseRight) != 0;
         const bool focused = d.focused();
+#if TOAD_GAME
+        // The game's pointer is shown while the player points (nx::game::note_pointer_activity).
+        if (!idle && focused && (has_mouse || left || right || hid::stick_pointer_on())) nx::game::note_pointer_activity();
+#endif
         std::array<bool, kPlayers> rumble;
         {
             std::lock_guard lk(lock_);

@@ -343,6 +343,24 @@ static void test_conversions() {
     s.mode = Mode::handheld;
     check(near(internal_scale_of(s, 1440.0f), 2.0) && near(internal_scale_of(s, 1080.0f), 1.5), "auto handheld: over 720");
     check(near(internal_scale_of(s, 0.0f), 1.0), "auto without a window: 1");
+    // The picture's area on the window: all of it at the window's shape, else the largest of the shape inside it.
+    {
+        Settings a = default_settings();
+        a.aspect = Aspect::r21_9;
+        PictureArea pa = picture_area_of(a, 3440, 1440);
+        check(pa.width == 3440 && pa.height == 1440, "area: 21:9 on 3440x1440 is the whole window");
+        a.aspect = Aspect::r16_9;
+        pa = picture_area_of(a, 3440, 1440);
+        check(pa.width == 2560 && pa.height == 1440, "area: 16:9 on 3440x1440 is 2560x1440");
+        pa = picture_area_of(a, 1920, 1200);
+        check(pa.width == 1920 && pa.height == 1080, "area: 16:9 on 1920x1200 is 1920x1080");
+        pa = picture_area_of(a, 0, 0);
+        check(pa.width == 0 && pa.height == 0, "area: no window: none");
+        a.internal_scale = 0;
+        check(near(internal_factor_of(a), 1.0), "factor: auto is the display's own");
+        a.internal_scale = 300;
+        check(near(internal_factor_of(a), 3.0), "factor: 300% is x3");
+    }
     check(near(mouse_counts_of(s), 40.0), "mouse sensitivity 100%: 40 counts");
     s.mouse_sensitivity = 200;
     check(near(mouse_counts_of(s), 20.0), "200%: 20 counts");

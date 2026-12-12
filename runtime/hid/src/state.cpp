@@ -173,6 +173,11 @@ bool stick_pointer(float& x, float& y) {
     return true;
 }
 
+bool stick_pointer_on() {
+    std::lock_guard lk(detail::lock());
+    return detail::g_pointer.on;
+}
+
 void recentre_motion(int player) {
     std::lock_guard lk(detail::lock());
     for (int p = 0; p < detail::kPlayers; ++p)

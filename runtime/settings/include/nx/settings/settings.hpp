@@ -148,6 +148,16 @@ float display_aspect_of(const Settings& s, float window_aspect);
 // window's height over the mode's own (1080 docked, 720 handheld), rounded to a quarter; 1 when the window's height
 // is unknown. The engine sizes both frame buffers by it, each from its own size.
 float internal_scale_of(const Settings& s, float window_height);
+// The picture's area on a window of `width` x `height` pixels: the whole window when the display's shape is the
+// window's (display_aspect_of), else the largest of that shape inside it (16:9 for the game's own). Both 0 when the
+// window's size is unknown.
+struct PictureArea {
+    unsigned width = 0, height = 0;
+};
+PictureArea picture_area_of(const Settings& s, unsigned width, unsigned height);
+// The internal resolution as a factor of the picture's area (nx::game::Settings::render_scale with a known picture):
+// internal_scale / 100, and 1 (the display's own) for auto.
+float internal_factor_of(const Settings& s);
 // The mouse camera's counts for a full stick deflection (nx::game::Settings::mouse_counts_full).
 float mouse_counts_of(const Settings& s);
 int output_channels_of(const Settings& s);  // 2 or 6
