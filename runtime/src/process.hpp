@@ -8,7 +8,8 @@
 namespace nx {
 
 // The console's mode, as nn::oe and apm answer it: the settings' (set_handheld, before the game boots), else
-// TOAD_HANDHELD=1 for handheld, docked without it.
+// TOAD_HANDHELD=1 for handheld, docked without it. set_handheld again while the game runs docks or undocks the
+// console: the game gets OperationModeChanged and PerformanceModeChanged (hle_system.cpp).
 void set_handheld(bool handheld);
 bool handheld();
 

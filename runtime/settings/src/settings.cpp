@@ -139,7 +139,11 @@ int frame_rate_of(const Settings& s) { return kFrameRates[unsigned(s.frame_rate)
 float display_aspect_of(const Settings& s, float window_aspect) {
     if (s.aspect == Aspect::window) return window_aspect > 0.0f ? window_aspect : 0.0f;
     if (s.aspect == Aspect::r16_9 || s.aspect == Aspect::r16_10) return 0.0f;  // the game's own
-    return kAspectRatios[unsigned(s.aspect)];
+    // "21:9" is a family of displays (2560x1080 is 2.370, 3440x1440 2.389, 3840x1600 2.4): within 3% of the
+    // window's shape, the window's exact one, so the picture fills it.
+    const float preset = kAspectRatios[unsigned(s.aspect)];
+    if (window_aspect > 0.0f && std::fabs(window_aspect / preset - 1.0f) <= kAspectMatch) return window_aspect;
+    return preset;
 }
 
 float internal_scale_of(const Settings& s, float window_height) {
@@ -499,16 +503,18 @@ std::string settings_text(const Settings& s) {
         "fullscreen = " + b(s.fullscreen) + "\n"
         "monitor = " + q(s.monitor) + "\n"
         "# The picture's shape: 16:9 (the game's own), 16:10 (16:9 with bars), 21:9, 32:9, or auto (the window's).\n"
-        "# Wider than 16:9 shows more at the sides (hud says where the HUD goes). From the next start.\n"
+        "# Wider than 16:9 shows more at the sides (hud says where the HUD goes); 21:9 and 32:9 take the display's\n"
+        "# exact shape when it is close (3440x1440, 2560x1080 ...). From the next start.\n"
         "aspect = " + aspect_text(s.aspect) + "\n"
         "# The game's resolution in percent of the console's (1920x1080 docked, 1280x720 handheld): 50, 75, 100,\n"
-        "# 150, 200, 300 or 400, or auto (the window's height). Higher is sharper and needs a faster GPU. From the\n"
-        "# next start.\n"
+        "# 150, 200, 300 or 400, or auto (the window's height). Higher is sharper and needs a faster GPU and more\n"
+        "# memory (wider than 16:9 it is limited: to about 390% at 21:9, 320% at 32:9; the menu and the log say\n"
+        "# so). From the next start.\n"
         "internal_scale = " + (s.internal_scale ? u(s.internal_scale) : std::string("auto")) + "\n"
         "# The 3D cameras' field of view, percent of the game's (70 to 130).\n"
         "field_of_view = " + u(s.field_of_view) + "\n"
         "# Wider than 16:9, the HUD: edges (its sides at the screen's edges) or centre (all of it in the 16:9\n"
-        "# middle). It is never stretched. From the next start.\n"
+        "# middle). It is never stretched.\n"
         "hud = " + hud_text(s.hud) + "\n"
         "# The shadows' resolution in percent of the game's own: 100, 200 (sharper) or 400.\n"
         "shadow_resolution = " + u(s.shadow_resolution) + "\n"
@@ -545,7 +551,7 @@ std::string settings_text(const Settings& s) {
         "\n"
         "[console]\n"
         "# docked (a 1920x1080 picture, a Pro Controller: the game aims with its motion sensor) or handheld\n"
-        "# (1280x720, the touch screen: the mouse touches it). From the next start.\n"
+        "# (1280x720, the touch screen: the mouse touches it). A change while playing docks or undocks the console.\n"
         "mode = " + (s.mode == Mode::docked ? "docked" : "handheld") + "\n"
         "# The console's language (the region follows it): auto (the computer's), en-US, en-GB, fr, fr-CA, de, it,\n"
         "# es, es-419, nl, pt, pt-BR, ru, ko, zh-Hans, zh-Hant or ja. From the next start.\n"
@@ -603,7 +609,7 @@ std::string settings_text(const Settings& s) {
          "# What the game mixes for: stereo or 5.1 (folded to the device's speakers). From the next start.\n"
          "channels = " + (s.channels == Channels::surround ? "5.1" : "stereo") + "\n"
          "# The sound device by its name (empty: the system's default), and the sound queued ahead of it in\n"
-         "# milliseconds, 10 to 200 (less: closer to the picture; too little: gaps). From the next start.\n"
+         "# milliseconds, 10 to 200 (less: closer to the picture; too little: gaps).\n"
          "sound_device = " + q(s.sound_device) + "\n"
          "sound_latency = " + u(s.sound_latency_ms) + "\n";
     return t;

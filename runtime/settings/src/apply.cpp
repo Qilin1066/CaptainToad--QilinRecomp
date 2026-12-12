@@ -68,13 +68,14 @@ void set_hooks(Hooks hooks) {
 void apply_settings(const Settings& s, Apply when) {
     std::lock_guard lock(g_lock);
     const bool startup = when == Apply::startup || !g_started;
-    // The console's mode and the channel count are the game's from its start: a change waits for the next one.
+    // The channel count and the language are the game's from its start: a change waits for the next one. The
+    // console's mode changes as the game runs (the game is told, as when a Switch is docked or undocked).
     Settings now = s;
     if (!startup) {
-        now.mode = g_applied.mode;
         now.channels = g_applied.channels;
         now.language = g_applied.language;
     }
+    const Settings before = g_applied;
     g_applied = now;
     g_started = true;
     const bool handheld = now.mode == Mode::handheld;
@@ -82,9 +83,12 @@ void apply_settings(const Settings& s, Apply when) {
     nx::hid::set_config(hid_config_of(now, handheld));
     if (startup) {
         nx::audio::api::set_output_channels(output_channels_of(now));
-        if (g_hooks.operation_mode) g_hooks.operation_mode(handheld);
         if (g_hooks.language) g_hooks.language(now.language);
     }
+    if ((startup || now.mode != before.mode) && g_hooks.operation_mode) g_hooks.operation_mode(handheld);
+    if (!startup && (now.sound_device != before.sound_device || now.sound_latency_ms != before.sound_latency_ms) &&
+        g_hooks.sound_output)
+        g_hooks.sound_output(now.sound_device, now.sound_latency_ms);
     send_volume_locked();
     if (g_hooks.host) g_hooks.host(now);
 }
@@ -94,8 +98,8 @@ void set_window(unsigned width, unsigned height) {
     if (!width || !height) return;  // minimised: as it was
     g_window_aspect = float(width) / float(height);
     g_window_height = float(height);
-    if (g_started && (g_applied.aspect == Aspect::window || g_applied.internal_scale == 0))
-        nx::game::set_settings(game_settings_of(g_applied, nx::game::settings()));
+    // (Any aspect: a preset close to the window's shape takes the window's exact one, settings.cpp.)
+    if (g_started) nx::game::set_settings(game_settings_of(g_applied, nx::game::settings()));
 }
 
 void set_focused(bool focused) {
@@ -112,15 +116,18 @@ Settings applied() {
 
 std::vector<std::string> restart_needed(const Settings& started, const Settings& edited) {
     std::vector<std::string> r;
-    if (started.mode != edited.mode) r.push_back("Console mode");
+    // The console's mode, the HUD and the sound device and latency change as the game runs. These stay:
+    // - the language: the game loads its text and voices once, at its start;
+    // - the aspect ratio and the internal resolution: the game makes its frame buffers and the effect textures'
+    //   pool once (al::GameFrameworkNx::initAgl). A mode change switches between its two ready-made buffers; it
+    //   never makes them again;
+    // - the graphics device: the window's Vulkan device is made once;
+    // - the speakers: the game asks for the channel count once and mixes for it.
     if (started.language != edited.language) r.push_back("Language");
     if (started.aspect != edited.aspect) r.push_back("Aspect ratio");
-    if (started.hud != edited.hud) r.push_back("HUD");
     if (started.internal_scale != edited.internal_scale) r.push_back("Internal resolution");
     if (started.gpu != edited.gpu) r.push_back("Graphics device");
     if (started.channels != edited.channels) r.push_back("Speakers");
-    if (started.sound_device != edited.sound_device) r.push_back("Sound device");
-    if (started.sound_latency_ms != edited.sound_latency_ms) r.push_back("Sound latency");
     return r;
 }
 

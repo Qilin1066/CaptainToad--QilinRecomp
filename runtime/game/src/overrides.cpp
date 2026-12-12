@@ -59,6 +59,8 @@ enum Hook : int {
     kEuiSetupOrtho,
     kLayoutCalc,
     kEuiLayoutCalc,
+    kFrameworkInit,
+    kDtaInit,
     kHookCount,
 };
 std::array<Fn, kHookCount> g_orig{};
@@ -94,6 +96,8 @@ struct CameraSlot {
 std::array<CameraSlot, kMaxViews> g_cams{};
 uint64_t g_director = 0;  // the director that updated during the last step
 uint64_t g_kit = 0;       // the actor kit whose graphics were last prepared
+bool g_defer_pre_draw = false;          // the steps' preparations wait for the frame's (hook_kit_pre_draw)
+std::vector<uint64_t> g_deferred_kits;  // the kits the last step prepared, prepared once after it
 
 // The director comes from the game's own call, and what it points to is the game's: a plain check is enough.
 bool guest_ptr(uint64_t p) { return p != 0 && !(p & 7); }
@@ -256,9 +260,9 @@ void ae_blends_for_steps(int steps) {
     }
 }
 
-// The view constants the GPU reads come from the cameras when the kit prepares its graphics; after moving the
-// cameras that is done again (al::LiveActorKit::preDrawGraphics, the scene's control does it once per step). Not a
-// step: the auto exposure's swap is kept as it was.
+// The view constants the GPU reads come from the cameras when the kit prepares its graphics
+// (al::LiveActorKit::preDrawGraphics, which the scene's control does once per step); a frame that only draws is
+// prepared too, with the cameras between steps when interpolating. Not a step: the auto exposure's swap is kept.
 void redo_pre_draw(CPU& c) {
     if (!g_kit || !g_orig[kKitPreDrawGraphics]) return;
     const AeSwapState swap = ae_save_swap(auto_exposure_of(g_kit));
@@ -310,14 +314,37 @@ struct LayoutWalk {
     int panes = 0, widened = 0, shifted = 0;
 };
 
-void widen_width(uint64_t pane, float layout_w, float widen, int& count) {
+// The panes widened for the edges alone (the root, and screen-sized panes with panes of their own): their widths
+// go back when the HUD moves to the middle. A pane is put back only if its width is still the one written (the
+// layout may be gone, its memory the game's again).
+struct Widened {
+    uint64_t pane;
+    float was, now;
+};
+std::vector<Widened> g_edges_widened;
+constexpr size_t kMaxWidened = 16384;
+HudPlace g_hud_laid = HudPlace::edges;  // the placement the layouts were last calculated for
+
+void widen_width(uint64_t pane, float layout_w, float widen, int& count, bool edges_only = false) {
     // Only a width that is still the layout's own (times the pane's scale): the next calculation finds it widened
     // and leaves it.
     const float w = ld<float>(pane + kPaneSize);
     if (std::fabs(w * std::fabs(ld<float>(pane + kPaneScale)) - layout_w) <= layout_w * 0.01f) {
         st<float>(pane + kPaneSize, w * widen);
         ++count;
+        if (edges_only) {
+            if (g_edges_widened.size() >= kMaxWidened)  // forget the panes no longer as written
+                std::erase_if(g_edges_widened, [](const Widened& e) { return ld<float>(e.pane + kPaneSize) != e.now; });
+            if (g_edges_widened.size() < kMaxWidened) g_edges_widened.push_back({pane, w, w * widen});
+        }
     }
+}
+
+// The HUD from the edges to the middle: the edges' widths back (the next calculations lay it out centred).
+void hud_to_centre() {
+    for (const Widened& e : g_edges_widened)
+        if (ld<float>(e.pane + kPaneSize) == e.now) st<float>(e.pane + kPaneSize, e.was);
+    g_edges_widened.clear();
 }
 
 void walk_panes(uint64_t pane, int depth, LayoutWalk& lw) {
@@ -332,7 +359,7 @@ void walk_panes(uint64_t pane, int depth, LayoutWalk& lw) {
         v.origin_h = (ld<uint8_t>(child + kPaneBasePos) >> 4) & 3;
         v.has_children = ld<uint64_t>(child + kPaneFirst) != child + kPaneChildren;
         const PaneAction a = layout_pane(v, lw.layout_w, lw.layout_h, lw.widen, lw.place);
-        if (a.widen) widen_width(child, lw.layout_w, lw.widen, lw.widened);
+        if (a.widen) widen_width(child, lw.layout_w, lw.widen, lw.widened, v.has_children || depth > 0);
         if (a.descend && depth < kMaxPaneDepth) walk_panes(child, depth + 1, lw);
         if (a.shift != 0.0f) {
             g_moved.push_back({child + kPaneTrans, v.x});
@@ -349,13 +376,18 @@ void walk_panes(uint64_t pane, int depth, LayoutWalk& lw) {
 void layout_calc(CPU& c, Hook h) {
     const float widen = hud_widen(g_display);
     const uint64_t layout = c.x[0];
+    if (g_frame_settings.hud != g_hud_laid) {  // the HUD's placement changed in the menu: from this calculation on
+        if (g_frame_settings.hud == HudPlace::centre) hud_to_centre();
+        g_hud_laid = g_frame_settings.hud;
+        g_logged_layouts.clear();
+    }
     if (widen <= 1.0f || !guest_ptr(layout)) return g_orig[h](c);
     const uint64_t root = ld<uint64_t>(layout + kLayoutRoot);
     LayoutWalk lw{ld<float>(layout + kLayoutSize), ld<float>(layout + kLayoutSize + 4), widen, g_frame_settings.hud};
     if (!guest_ptr(root) || lw.layout_h <= 0.0f || std::fabs(lw.layout_w / lw.layout_h - kAspect169) > 0.01f)
         return g_orig[h](c);
     g_moved.clear();
-    if (lw.place == HudPlace::edges) widen_width(root, lw.layout_w, widen, lw.widened);
+    if (lw.place == HudPlace::edges) widen_width(root, lw.layout_w, widen, lw.widened, true);
     walk_panes(root, 0, lw);
     g_orig[h](c);
     for (auto it = g_moved.rbegin(); it != g_moved.rend(); ++it) st<float>(it->addr, it->was);
@@ -370,6 +402,9 @@ void layout_calc(CPU& c, Hook h) {
 }
 
 // ---- the overrides ---------------------------------------------------------------------------------------------
+
+constexpr uint64_t kFrameworkDocked = 0x279;  // al::GameFrameworkNx: the docked frame buffer (+0x220), else +0x230
+uint64_t g_framework = 0;  // the framework (initializeGraphicsSystem's)
 
 // al::GameFrameworkNx::procFrame_(): one host frame (the task manager's calc, then the draw, then present).
 void hook_proc_frame(CPU& c) {
@@ -392,7 +427,16 @@ void hook_proc_frame(CPU& c) {
     samplers_frame();
     g_last_ticks.store(g_plan.ticks, std::memory_order_relaxed);
     g_last_alpha.store(g_plan.alpha, std::memory_order_relaxed);
+    const uint64_t fw = c.x[0];
     g_orig[kProcFrame](c);
+    // Which of its frame buffers the game draws to (ProductSequence::update sets it from the console's mode,
+    // al::ApplicationMessageReceiver): said when it changes.
+    static int drawn_to = -1;
+    if (fw && fw == g_framework)
+        if (const int docked = ld<uint8_t>(fw + kFrameworkDocked) ? 1 : 0; docked != drawn_to) {
+            drawn_to = docked;
+            log("game: drawing to the %s frame buffer", docked ? "docked" : "handheld");
+        }
 }
 
 // sead::ControllerMgr::calc(): the controllers are sampled only on frames that step, so a press is not taken and
@@ -408,13 +452,18 @@ void hook_game_system_movement(CPU& c) {
     cameras_restore();
     ae_blends_restore();
     if (g_plan.ticks <= 0) {  // a frame that only draws
-        if (interpolating()) {
-            cameras_apply(g_plan.alpha);
-            redo_pre_draw(c);
-        }
+        // Prepared for its draw all the same, with or without interpolation: a draw takes per-frame textures from
+        // agl's dynamic texture allocator, given back as the frames are prepared, so frames drawn unprepared use them
+        // up (at 144 fps without interpolation the pool ran out in the first course and the game faulted).
+        if (interpolating()) cameras_apply(g_plan.alpha);
+        redo_pre_draw(c);
         return;
     }
     const uint64_t self = c.x[0];
+    // One preparation per drawn frame, after its last step (and with the cameras between steps when interpolating),
+    // as on the console, where each step is drawn: see hook_kit_pre_draw.
+    const bool interpolate = interpolating() && g_plan.alpha < 0.999f;
+    g_defer_pre_draw = interpolate || g_plan.ticks > 1;
     for (int t = 0; t < g_plan.ticks; ++t) {
         const float dx = g_mouse_dx.exchange(0.0f, std::memory_order_relaxed);
         const float dy = g_mouse_dy.exchange(0.0f, std::memory_order_relaxed);
@@ -426,13 +475,24 @@ void hook_game_system_movement(CPU& c) {
         }
         c.x[0] = self;
         g_ae_stepped.clear();  // the draw's are the last step's (an earlier step's scene may be gone)
+        g_deferred_kits.clear();
         g_orig[kGameSystemMovement](c);
     }
+    const bool deferred = g_defer_pre_draw;
+    g_defer_pre_draw = false;
     ae_blends_for_steps(g_plan.ticks);
     if (interpolating()) {
         cameras_capture();
         cameras_apply(g_plan.alpha);
-        if (g_plan.alpha < 0.999f) redo_pre_draw(c);
+    }
+    if (deferred) {
+        const uint64_t x0 = c.x[0];
+        for (const uint64_t kit : g_deferred_kits) {
+            c.x[0] = kit;
+            g_orig[kKitPreDrawGraphics](c);
+        }
+        c.x[0] = x0;
+        g_deferred_kits.clear();
     }
 }
 
@@ -447,13 +507,156 @@ void hook_camera_director_update(CPU& c) {
 
 // al::LiveActorKit::preDrawGraphics(): remembered, to be done again after the cameras move; under the fixed step
 // its auto exposure too, whose draw blends for every step of the frame (ae_blends_for_steps).
+//
+// The preparation is the frame's: it swaps the double-buffered per-frame data the draw's GPU work reads
+// (al::SimpleModelEnv::swapBuffer, the auto exposure's results, the view constants), and the renderer reads those
+// buffers from guest memory when it replays the frame, a frame or two after the game made it (the game's syncs keep
+// it from writing the half in use). Prepared twice for one draw (a step, then again for the interpolated cameras; or
+// two steps in one frame), the swaps come back to the half the frame before is still being drawn from, and the game
+// writes over it: objects and lighting flicker, black for a frame. So on a frame that interpolates or makes several
+// steps, the steps' preparations wait and the last step's runs once, after the cameras are placed.
 void hook_kit_pre_draw(CPU& c) {
     g_kit = c.x[0];
     if (g_stepping)
         if (const uint64_t ae = auto_exposure_of(g_kit);
             ae && std::find(g_ae_stepped.begin(), g_ae_stepped.end(), ae) == g_ae_stepped.end())
             g_ae_stepped.push_back(ae);
+    if (g_defer_pre_draw) {
+        if (std::find(g_deferred_kits.begin(), g_deferred_kits.end(), g_kit) == g_deferred_kits.end())
+            g_deferred_kits.push_back(g_kit);
+        return;
+    }
     g_orig[kKitPreDrawGraphics](c);
+}
+
+// ---- the effect textures' pool (view.h: texture_pool_for) -------------------------------------------------------
+// A frame buffer larger than the game's needs agl::utl::DynamicTextureAllocator's pool larger by its area. The pool
+// comes from the game's heaps, which are all made to the console's measure, so three steps make room for it:
+// - nn::os::SetMemoryHeapSize (nninitStartup asks for 3 GiB): the memory heap larger by the pool;
+// - sead::GameFrameworkNx::initialize: the root heap (Application's InitializeArg) larger by as much, and the pool's
+//   own heap made at once at its end, before the game makes its heaps (so the game sees the free space it would);
+// - agl::utl::DynamicTextureAllocator::initialize (from agl::Initialize in initAgl): its pool from that heap, at the
+//   scaled size, in place of the game's 100 MiB from initAgl's own heap.
+// At the game's own size or below nothing changes. The scale the pool was made for limits the frame buffers
+// (display_plan); past kMaxTexturePool, the scale is limited at the start.
+constexpr uint64_t kGameMemoryHeap = 0xC0000000;  // nninitStartup's nn::os::SetMemoryHeapSize
+constexpr uint64_t kRootHeaps = 0x11c88f8;        // sead::HeapMgr::sRootHeaps: int count, int capacity, Heap** (+8)
+// Beside the pool, its heap holds the allocator's own tables and agl's management of the pool's memory
+// (agl::detail::MemoryPoolHeap: a sead::SeparateHeap of 32 bytes for every 512, a sixteenth of the pool).
+inline uint64_t pool_slack(uint64_t pool) { return pool / 16 + (32ull << 20); }
+
+Fn g_set_memory_heap_size = nullptr;  // the SDK's lifted nn::os::SetMemoryHeapSize
+uint64_t g_pool_bytes = 0;            // the pool the memory heap was grown for (0: the game's own)
+uint64_t g_pool_extra = 0;            // what the memory and root heaps were grown by
+uint64_t g_pool_heap = 0;             // the pool's sead::ExpHeap
+uint64_t g_exp_heap_create = 0, g_safe_string_vtable = 0;
+
+// The pool for the settings at the start: for the plan's aspect a little wider (3%: the display's exact shape may
+// come once the window is full screen, settings.cpp's display_aspect_of), and a scale the largest pool allows.
+uint64_t pool_wanted(const Settings& s) {
+    const float aspect = s.display_aspect > kAspect169 * 1.01f ? s.display_aspect * 1.03f : s.display_aspect;
+    const DisplayPlan p = plan_display(aspect, scale_for_pool(aspect, s.render_scale, kMaxTexturePool));
+    return texture_pool_for(p.width, p.height);
+}
+
+// nn::os::SetMemoryHeapSize(size) -> Result. The SDK's own, reached through main's import (the SDK's table).
+void hook_set_memory_heap_size(CPU& c) {
+    const uint64_t asked = c.x[0];
+    if (asked == kGameMemoryHeap && !g_pool_extra) {
+        const uint64_t pool = pool_wanted(settings());
+        if (pool > kGameTexturePool) {
+            g_pool_bytes = pool;
+            g_pool_extra = (pool + pool_slack(pool) + 0x1FFFFF) & ~uint64_t(0x1FFFFF);
+            c.x[0] = asked + g_pool_extra;
+            log("game: memory heap %llu MiB (the game's %llu MiB and %llu MiB for the effect textures' pool of %llu MiB)",
+                static_cast<unsigned long long>(c.x[0] >> 20), static_cast<unsigned long long>(asked >> 20),
+                static_cast<unsigned long long>(g_pool_extra >> 20), static_cast<unsigned long long>(pool >> 20));
+        }
+    }
+    g_set_memory_heap_size(c);
+    if (g_pool_extra && uint32_t(c.x[0]) != 0) {  // refused: the game's own size after all
+        log("game: the memory heap of %llu MiB was refused (%#x): the game's own, at the game's own scale",
+            static_cast<unsigned long long>((asked + g_pool_extra) >> 20), unsigned(c.x[0]));
+        g_pool_extra = g_pool_bytes = 0;
+        c.x[0] = asked;
+        g_set_memory_heap_size(c);
+    }
+}
+
+// A sead::SafeString for a heap's name (the heap copies it), on the guest's stack below `sp`; the new stack top.
+uint64_t guest_name(uint64_t sp, const char* text, uint64_t& name) {
+    const size_t n = std::strlen(text);
+    const uint64_t at = (sp - 0x10 - (n + 1)) & ~uint64_t(15);
+    std::memcpy(reinterpret_cast<void*>(at + 0x10), text, n + 1);
+    st<uint64_t>(at, g_safe_string_vtable + 0x10);
+    st<uint64_t>(at + 8, at + 0x10);
+    name = at;
+    return at;
+}
+
+// sead::GameFrameworkNx::initialize(InitializeArg): the root heap is InitializeArg's first word (Application's
+// 0x94b00000). Grown by the pool, then the pool's heap made from its end.
+void hook_framework_initialize(CPU& c) {
+    if (!g_pool_extra || !guest_ptr(c.x[0])) return g_orig[kFrameworkInit](c);
+    const uint64_t arg = c.x[0];
+    const uint64_t root_size = ld<uint64_t>(arg);
+    st<uint64_t>(arg, root_size + g_pool_extra);
+    g_orig[kFrameworkInit](c);
+    st<uint64_t>(arg, root_size);
+    const uint64_t roots = kModuleBase + kRootHeaps;
+    const uint64_t root = ld<int32_t>(roots) > 0 ? ld<uint64_t>(ld<uint64_t>(roots + 8)) : 0;
+    if (!guest_ptr(root) || !g_exp_heap_create || !g_safe_string_vtable) {
+        log("game: no root heap for the effect textures' pool; the game's own");
+        return;
+    }
+    // sead::ExpHeap::create(size, name, parent, alignment, direction, enable lock): from the root's end (reverse).
+    const CPU saved = c;
+    c.x[0] = g_pool_extra - (2ull << 20);  // (the heap's own block header within what was added)
+    c.x[31] = guest_name(c.x[31], "EffectTexturePool", c.x[1]);
+    c.x[2] = root;
+    c.x[3] = 0x1000;
+    c.x[4] = uint64_t(uint32_t(-1));
+    c.x[5] = 1;
+    guest_call(c, g_exp_heap_create);
+    g_pool_heap = c.x[0];
+    c = saved;
+    if (g_pool_heap)
+        log("game: effect textures' heap of %llu MiB at %#llx", static_cast<unsigned long long>((g_pool_extra >> 20) - 2),
+            static_cast<unsigned long long>(g_pool_heap));
+    else
+        log("game: the effect textures' heap could not be made; the game's own pool");
+}
+
+// agl::utl::DynamicTextureAllocator::initialize(contexts, size, debug size, heap, debug heap).
+void hook_dta_initialize(CPU& c) {
+    if (g_pool_heap && c.x[2] == kGameTexturePool) {
+        log("game: effect textures' pool %llu MiB (the game's %llu MiB)", static_cast<unsigned long long>(g_pool_bytes >> 20),
+            static_cast<unsigned long long>(c.x[2] >> 20));
+        c.x[2] = g_pool_bytes;
+        c.x[4] = g_pool_heap;
+    }
+    g_orig[kDtaInit](c);
+}
+
+// The plan for the frame buffers: the settings' scale, limited to what the pool was made for (or, when the pool
+// could not be grown, to kMaxTexturePool's: the game's own behaviour otherwise). Said once when it is limited.
+DisplayPlan display_plan(const Settings& s) {
+    const uint64_t pool = g_pool_heap ? g_pool_bytes : kMaxTexturePool;
+    const float scale = std::clamp(s.render_scale, 0.25f, 4.0f);
+    const float fit = scale_for_pool(s.display_aspect, scale, pool);
+    static bool said = false;
+    if (fit < scale && !said) {
+        said = true;
+        log("game: internal resolution %.0f%% limited to %.0f%% at this aspect (%.4f): the effect textures' memory "
+            "would need %llu MiB, %llu MiB there is",
+            double(scale) * 100.0, double(fit) * 100.0, double(s.display_aspect > 0.0f ? s.display_aspect : kAspect169),
+            static_cast<unsigned long long>([&] {
+                const DisplayPlan p = plan_display(s.display_aspect, scale);
+                return texture_pool_for(p.width, p.height) >> 20;
+            }()),
+            static_cast<unsigned long long>(pool >> 20));
+    }
+    return plan_display(s.display_aspect, fit);
 }
 
 // sead::GameFrameworkNx::initializeGraphicsSystem(heap, virtual size): makes the display buffers (the NVN window's
@@ -468,9 +671,10 @@ void hook_init_graphics(CPU& c) {
         std::lock_guard lk(g_settings_lock);
         s = g_settings;
     }
-    g_display = plan_display(s.display_aspect, s.render_scale);
+    g_display = display_plan(s);
     const uint64_t fw = c.x[0];
     if (guest_ptr(fw)) {
+        g_framework = fw;
         const uint32_t w = ld<uint32_t>(fw + kFrameworkDisplaySize), h = ld<uint32_t>(fw + kFrameworkDisplaySize + 4);
         float wide = float(w);
         if (w == 1920 && h == 1080 && widen_display(wide, float(h), g_display)) {
@@ -526,7 +730,7 @@ void hook_init_agl(CPU& c) {
         std::lock_guard lk(g_settings_lock);
         s = g_settings;
     }
-    g_display = plan_display(s.display_aspect, s.render_scale);  // (as initializeGraphicsSystem had it)
+    g_display = display_plan(s);  // (as initializeGraphicsSystem had it)
     const uint32_t w = uint32_t(c.x[4]), h = uint32_t(c.x[5]);
     if (w == 1920 && h == 1080 && (g_display.width != w || g_display.height != h)) {
         c.x[4] = g_display.width;
@@ -534,7 +738,8 @@ void hook_init_agl(CPU& c) {
         log("game: frame buffer %ux%u for the display (game's own %ux%u), aspect %.4f", g_display.width,
             g_display.height, w, h, double(g_display.aspect));
     }
-    const DisplayPlan handheld = plan_display(s.display_aspect, s.render_scale, kHandheldHeight);
+    const DisplayPlan handheld = plan_display(s.display_aspect, float(g_display.height) / float(kDockedHeight),
+                                              kHandheldHeight);
     const uint32_t hw = uint32_t(c.x[6]), hh = uint32_t(c.x[7]);
     if (hw == 1280 && hh == 720 && (handheld.width != hw || handheld.height != hh)) {
         c.x[6] = handheld.width;
@@ -821,6 +1026,8 @@ constexpr OverrideSpec kOverrides[] = {
     {"euiSetupDrawInfoOrtho", kEuiSetupOrtho, &hook_eui_setup_ortho},
     {"ui2dLayoutCalculateImpl", kLayoutCalc, &hook_layout_calc},
     {"euiLayoutCalculateImpl", kEuiLayoutCalc, &hook_eui_layout_calc},
+    {"frameworkInitialize", kFrameworkInit, &hook_framework_initialize},
+    {"dynamicTextureAllocatorInit", kDtaInit, &hook_dta_initialize},
 };
 
 }  // namespace
@@ -891,6 +1098,23 @@ InstallReport install_hooks(Clock clock) {
     }
     log("game: engine hooks for %s: %d installed, %d missing, %d moved", r.version->name, r.installed, r.missing,
         r.moved);
+    // The effect textures' pool (hook_set_memory_heap_size): main reaches the SDK's nn::os::SetMemoryHeapSize through
+    // its import, so through the SDK's table. Only with both of the pool's engine sites in place.
+    g_exp_heap_create = find_symbol("_ZN4sead7ExpHeap6createEmRKNS_14SafeStringBaseIcEEPNS_4HeapEiNS5_13HeapDirectionEb");
+    g_safe_string_vtable = find_symbol("_ZTVN4sead14SafeStringBaseIcEE");
+    if (g_orig[kFrameworkInit] && g_orig[kDtaInit] && g_exp_heap_create && g_safe_string_vtable) {
+        const uint64_t at = find_symbol("_ZN2nn2os17SetMemoryHeapSizeEm");
+        const LoadedModule* sdk = at ? module_at(at) : nullptr;
+        if (sdk && sdk->info && sdk->table && at >= sdk->base + sdk->info->text &&
+            at < sdk->base + sdk->info->text + sdk->info->text_size) {
+            Fn& entry = sdk->table[(at - sdk->base - sdk->info->text) / 4];
+            if (entry && entry != &hook_set_memory_heap_size) {
+                g_set_memory_heap_size = entry;
+                entry = &hook_set_memory_heap_size;
+            }
+        }
+        if (!g_set_memory_heap_size) log("game: nn::os::SetMemoryHeapSize not found: the effect textures' pool stays the game's");
+    }
     install_start_stage(*main_mod);  // TOAD_START_STAGE only
     return r;
 }

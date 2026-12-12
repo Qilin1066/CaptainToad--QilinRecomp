@@ -8,6 +8,7 @@
 #include <functional>
 #include <cstdlib>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -170,12 +171,37 @@ void host_loop(const HostOptions& options) {
 #else
     const bool replaying = false;
 #endif
+#if TOAD_SETTINGS_APPLY
+    // The settings: <data>/captaintoad.ini, with this run's command line and environment over it. A replay takes
+    // the defaults (and its overrides): the same run on every machine.
+    static settings::Settings base;
+    std::vector<std::string> errors;
+    const settings::Overrides overrides = settings::parse_overrides(options.args, [](const char* name) -> const char* { return std::getenv(name); }, errors);
+    bool writable = false;
+    if (replaying) {
+        base = settings::default_settings();
+    } else {
+        settings::Loaded loaded = settings::load_settings(qilin::native_path(options.data));
+        for (const std::string& line : loaded.log) log("settings: %s", line.c_str());
+        errors.insert(errors.end(), loaded.problems.begin(), loaded.problems.end());
+        base = std::move(loaded.settings);
+        writable = loaded.writable;
+    }
+    for (const std::string& e : errors) log("settings: %s", e.c_str());
+    for (const std::string& said : overrides.said) log("settings: this run: %s", said.c_str());
+    const settings::Settings started = settings::effective(base, overrides);
+#endif
     qilin::host::Display::Options o;
     o.headless = options.headless;
 #if TOAD_REPLAY
     o.headless = o.headless || replay::headless();
 #endif
     if (options.width && options.height) o.width = options.width, o.height = options.height;
+#if TOAD_SETTINGS_APPLY
+    // The window made full screen (and on its display) at once, as the settings say: its size, and so a wide
+    // preset's exact shape (settings.cpp), is known before the game sets up its frame buffers.
+    if (!o.headless) o.fullscreen = started.fullscreen, o.monitor = started.monitor;
+#endif
     qilin::host::Display display(o);
 #if TOAD_POST && TOAD_RENDER
     // The passes between the renderer's present copy and the display: FXAA and the area downscale (runtime/post).
@@ -206,34 +232,18 @@ void host_loop(const HostOptions& options) {
     }
 #endif
     render::attach(display);
-#if TOAD_SETTINGS_APPLY
-    // The settings: <data>/captaintoad.ini, with this run's command line and environment over it. A replay takes
-    // the defaults (and its overrides): the same run on every machine.
-    static settings::Settings base;
-    std::vector<std::string> errors;
-    const settings::Overrides overrides = settings::parse_overrides(options.args, [](const char* name) -> const char* { return std::getenv(name); }, errors);
-    bool writable = false;
-    if (replaying) {
-        base = settings::default_settings();
-    } else {
-        settings::Loaded loaded = settings::load_settings(qilin::native_path(options.data));
-        for (const std::string& line : loaded.log) log("settings: %s", line.c_str());
-        errors.insert(errors.end(), loaded.problems.begin(), loaded.problems.end());
-        base = std::move(loaded.settings);
-        writable = loaded.writable;
-    }
-    for (const std::string& e : errors) log("settings: %s", e.c_str());
-    for (const std::string& said : overrides.said) log("settings: this run: %s", said.c_str());
-    const settings::Settings started = settings::effective(base, overrides);
-#endif
 #if TOAD_AUDIO
     // The game's audio renderer (runtime/audio) into the family's output, stereo.
+    // The output can be opened again on another device or with another latency (the settings menu) while the pump
+    // pushes to it: under audio_lock, which the pump's push holds.
+    static std::mutex audio_lock;
 #if TOAD_SETTINGS_APPLY
     static auto audio_out = std::make_unique<qilin::host::AudioOut>(started.sound_device, started.sound_latency_ms);
 #else
     static auto audio_out = std::make_unique<qilin::host::AudioOut>();
 #endif
     audio::hle::set_output([](const int16_t* pcm, size_t frames, int, unsigned rate) {
+        std::lock_guard lk(audio_lock);
         audio_out->push(pcm, frames, rate);
         // Every 10 s of sound: how the device was kept fed (the latency it adds is target_ms + a device period).
         static uint64_t pushed = 0;
@@ -262,7 +272,25 @@ void host_loop(const HostOptions& options) {
     hooks.operation_mode = [](bool on) { set_handheld(on); };
     hooks.language = [](const std::string& code) { set_language(code); };
 #if TOAD_AUDIO
-    hooks.volume = [](unsigned percent, bool muted) { audio_out->set_volume(percent, muted); };
+    static unsigned volume_percent = 100;
+    static bool volume_muted = false;
+    hooks.volume = [](unsigned percent, bool muted) {
+        std::lock_guard lk(audio_lock);
+        volume_percent = percent, volume_muted = muted;
+        audio_out->set_volume(percent, muted);
+    };
+    hooks.sound_output = [](const std::string& device, unsigned latency_ms) {
+        // Opened first, then swapped: the pump waits only for the swap. (The renderer's lead stays the start's.)
+        auto next = std::make_unique<qilin::host::AudioOut>(device, latency_ms);
+        std::unique_ptr<qilin::host::AudioOut> old;
+        {
+            std::lock_guard lk(audio_lock);
+            next->set_volume(volume_percent, volume_muted);
+            old = std::exchange(audio_out, std::move(next));
+        }
+        log("audio out: now %s, %u ms ahead", device.empty() ? "the system's default device" : device.c_str(),
+            latency_ms);
+    };
 #endif
     hooks.host = [&display](const settings::Settings& s) {
 #if TOAD_SETTINGS_MENU
@@ -288,12 +316,26 @@ void host_loop(const HostOptions& options) {
     const auto window_size = [&display](unsigned& w, unsigned& h) {
         int iw = 0, ih = 0;
         auto* window = static_cast<SDL_Window*>(display.sdl_window());
-        if (!window || !SDL_GetWindowSizeInPixels(window, &iw, &ih) || iw <= 0 || ih <= 0) return false;
+        if (!window) return false;
+        // Full screen, the monitor's own mode (the window may still be at its windowed size while it changes over;
+        // a 21:9 preset then takes the monitor's exact shape from the first frame, settings.cpp).
+        if (display.fullscreen())
+            if (const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+                m && m->w > 0 && m->h > 0) {
+                const float density = m->pixel_density > 0.0f ? m->pixel_density : 1.0f;
+                w = unsigned(std::lround(float(m->w) * density)), h = unsigned(std::lround(float(m->h) * density));
+                return true;
+            }
+        if (!SDL_GetWindowSizeInPixels(window, &iw, &ih) || iw <= 0 || ih <= 0) return false;
         w = unsigned(iw), h = unsigned(ih);
         return true;
     };
     unsigned window_w = 0, window_h = 0;
-    if (window_size(window_w, window_h)) settings::set_window(window_w, window_h);
+    if (window_size(window_w, window_h)) {
+        settings::set_window(window_w, window_h);
+        log("host: the picture's area %ux%u (aspect %.4f)%s", window_w, window_h, double(window_w) / double(window_h),
+            display.fullscreen() ? ", full screen" : "");
+    }
     bool focused = display.focused();
     settings::apply_settings(started, settings::Apply::startup);  // before the game boots
 #endif

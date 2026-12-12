@@ -140,7 +140,9 @@ void default_controls(Settings& s, bool by_label = false);
 inline constexpr int kUnlockedFps = 1000;
 int frame_rate_of(const Settings& s);
 // The display's shape (width / height) for nx::game::Settings::display_aspect: 0 for the game's own 16:9 (and for
-// 16:10, which the game draws at 16:9), the ratio otherwise; Aspect::window takes `window_aspect` (0 if unknown).
+// 16:10, which the game draws at 16:9), the ratio otherwise; Aspect::window takes `window_aspect` (0 if unknown),
+// and so do 21:9 and 32:9 when the window's shape is within kAspectMatch of theirs.
+inline constexpr float kAspectMatch = 0.03f;
 float display_aspect_of(const Settings& s, float window_aspect);
 // The frame buffer's height in units of the game's own (nx::game::Settings::render_scale), 0.25-4: auto is the
 // window's height over the mode's own (1080 docked, 720 handheld), rounded to a quarter; 1 when the window's height

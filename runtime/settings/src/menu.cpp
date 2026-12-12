@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "nx/game/view.h"
 #include "nx/hid/hid.hpp"
 #include "nx/settings/apply.hpp"
 #include "qilin/host/audio.hpp"
@@ -629,12 +630,14 @@ void Menu::display_page() {
                                                              "32:9", "The window's"};
     choice("Aspect ratio", s_.aspect, kAspects);
     overridden_note("aspect");
-    tooltip("Wider than 16:9 shows more of the level at the sides.");
+    tooltip("Wider than 16:9 shows more of the level at the sides. 21:9 and 32:9 take the display's exact shape when "
+            "it is close (3440x1440, 2560x1080).");
     static constexpr std::array<const char*, 2> kHud = {"At the screen's edges", "In the 16:9 middle"};
     ImGui::BeginDisabled(s_.aspect == Aspect::r16_9 || s_.aspect == Aspect::r16_10);
     choice("HUD", s_.hud, kHud);
     ImGui::EndDisabled();
-    tooltip("Wider than 16:9: the HUD's sides at the edges of the screen, or all of it in the middle. Never stretched.");
+    tooltip("Wider than 16:9: the HUD's sides at the edges of the screen, or all of it in the middle. Never stretched. "
+            "Changes at once.");
     {
         int pick = 0;  // auto, then kScales
         for (size_t i = 0; i < std::size(kScales); ++i)
@@ -655,6 +658,18 @@ void Menu::display_page() {
         overridden_note("internal_scale");
         tooltip("The game's resolution, from its own 1920x1080 docked or 1280x720 handheld. Higher is sharper and needs "
                 "a faster GPU.");
+        // The effect textures' memory limits the largest resolutions at the widest shapes (nx::game::scale_for_pool).
+        int iw = 0, ih = 0;
+        auto* window = static_cast<SDL_Window*>(display_.sdl_window());
+        const bool sized = window && SDL_GetWindowSizeInPixels(window, &iw, &ih) && iw > 0 && ih > 0;
+        const Settings e = effective(s_, overrides_);
+        const float scale = internal_scale_of(e, sized ? float(ih) : 0.0f);
+        const float aspect = display_aspect_of(e, sized ? float(iw) / float(ih) : 0.0f);
+        const float fit = nx::game::scale_for_pool(aspect, scale, nx::game::kMaxTexturePool);
+        if (fit < scale)
+            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f),
+                               "At this aspect ratio, limited to %.0f%%: the game's effect textures need more memory.",
+                               double(fit) * 100.0);
     }
     percent("Field of view", s_.field_of_view, 70, 130);
     {
@@ -745,7 +760,8 @@ void Menu::console_page() {
     tooltip("A 1920x1080 picture (or the internal resolution's) and a Pro Controller: the game aims with the motion sensor.");
     ImGui::SameLine();
     ImGui::RadioButton("Handheld", &mode, int(Mode::handheld));
-    tooltip("1280x720 and the touch screen: the mouse touches it.");
+    tooltip("1280x720 and the touch screen: the mouse touches it. A change while playing docks or undocks the console, "
+            "as on a Switch.");
     s_.mode = Mode(mode);
     overridden_note("mode");
     const char* shown = s_.language.c_str();

@@ -207,7 +207,7 @@ int32_t shadow_w = 0, shadow_h = 0;
 uint64_t sp_seen = 0;
 // sead::GameFrameworkNx with its CreateArg's display size (ints at +0xb4, +0xb8).
 struct alignas(16) GuestFramework {
-    uint8_t b[0x200] = {};
+    uint8_t b[0x300] = {};
 };
 GuestFramework g_framework;
 void game_init_graphics(nx::CPU& c) {
@@ -285,6 +285,11 @@ void set_up_layout() {
 }
 alignas(16) uint8_t g_guest_stack[4096];
 
+// The root heap's size and the effect textures' pool, as the game's own functions were given them.
+uint64_t framework_root_size = 0, dta_size = 0, dta_heap = 0;
+void game_framework_initialize(nx::CPU& c) { framework_root_size = *reinterpret_cast<const uint64_t*>(c.x[0]); }
+void game_dta_initialize(nx::CPU& c) { dta_size = c.x[2], dta_heap = c.x[4]; }
+
 uint64_t g_now = 0;
 uint64_t fake_clock() { return g_now; }
 
@@ -312,6 +317,8 @@ void set_up_module() {
     entry("shadowMapSetSize") = &game_shadow_set_size;
     entry("ui2dLayoutCalculateImpl") = &game_layout_calc;
     entry("euiLayoutCalculateImpl") = &game_layout_calc;
+    entry("frameworkInitialize") = &game_framework_initialize;
+    entry("dynamicTextureAllocatorInit") = &game_dta_initialize;
     g_updater.cam.pos = {0, 100, 500};
     g_updater.cam.at = {0, 0, 0};
     g_updater.cam.up = {0, 1, 0};
@@ -335,7 +342,7 @@ static void test_table() {
         check(s.size > 0, "sites have a size");
         if (s.use == Use::Override) ++overrides;
     }
-    check(overrides == 15, "fifteen overrides");
+    check(overrides == 17, "seventeen overrides");
     for (const char* id : {"procFrame", "gameSystemMovement", "controllerMgrCalc", "initAgl", "perspectiveSet",
                            "initializeGraphicsSystem", "alInitDrawInfo", "euiSetupDrawInfoOrtho", "ui2dLayoutCalculateImpl",
                            "euiLayoutCalculateImpl", "shadowMapSetSize"})
@@ -368,7 +375,7 @@ static void test_dispatched_list() {
         check(found, "dispatched: an override of the table");
         ++rows;
     }
-    check(rows == 10, "dispatched: the ten directly called overrides");
+    check(rows == 12, "dispatched: the twelve directly called overrides");
 #endif
 }
 
@@ -502,6 +509,24 @@ static void test_display() {
     check(a.widen && a.descend, "edges: a full-screen container widens and its panes are looked at");
     a = layout_pane({-800, 200, 100, 0, false}, 1920, 1080, 1.0f, HudPlace::edges);
     check(a.shift == 0.0f && !a.widen, "16:9: nothing");
+    // The effect textures' pool: the game's 100 MiB at its own area, more with the area, limited past the most.
+    check(texture_pool_for(1920, 1080) == kGameTexturePool && texture_pool_for(1280, 720) == kGameTexturePool,
+          "pool: the game's own at its size or below");
+    check(texture_pool_for(3840, 2160) == 4 * kGameTexturePool, "pool: four times at 200%");
+    check(texture_pool_for(10080, 4320) == 2100ull << 20, "pool: 400% at 21:9 needs 2100 MiB");
+    check(near(scale_for_pool(16.0f / 9.0f, 4.0f, kMaxTexturePool), 4.0f), "pool: 400% at 16:9 fits");
+    {
+        const float s219 = scale_for_pool(21.0f / 9.0f, 4.0f, kMaxTexturePool);
+        check(s219 > 3.9f && s219 < 3.96f, "pool: 400% at 21:9 is limited to about 395%");
+    }
+    const float s329 = scale_for_pool(32.0f / 9.0f, 4.0f, kMaxTexturePool);
+    check(s329 < 3.3f && s329 > 3.1f, "pool: 400% at 32:9 is limited (about 320%)");
+    {
+        const DisplayPlan limited = plan_display(32.0f / 9.0f, s329);
+        check(texture_pool_for(limited.width, limited.height) <= kMaxTexturePool, "pool: the limited scale fits");
+    }
+    check(near(scale_for_pool(0.0f, 2.0f, kGameTexturePool), 1.0f), "pool: the game's pool alone: the game's scale");
+    check(near(scale_for_pool(0.0f, 0.5f, kGameTexturePool), 0.5f), "pool: below the game's scale, as asked");
     // Shadow maps.
     check(shadow_size(1024, 1) == 1024 && shadow_size(1024, 2) == 2048 && shadow_size(1024, 4) == 4096,
           "shadow map 1x, 2x, 4x");
@@ -514,10 +539,21 @@ static void test_display() {
 }
 
 static void test_overrides() {
+    nx::CPU c_pool{};
     set_up_module();
     const nx::Fn before = entry("procFrame");
     const InstallReport r = install_hooks(&fake_clock);
-    check(r.version == g_v130 && r.installed == 15 && r.missing == 0 && r.moved == 0, "all fifteen overrides installed");
+    check(r.version == g_v130 && r.installed == 17 && r.missing == 0 && r.moved == 0, "all seventeen overrides installed");
+    // Without the heaps' functions (nothing here has sead's ExpHeap::create) the pool is the game's own.
+    {
+        uint64_t arg[2] = {0x94b00000, 0};
+        c_pool.x[0] = reinterpret_cast<uint64_t>(arg);
+        call("frameworkInitialize", c_pool);
+        check(framework_root_size == 0x94b00000, "no pool: the root heap is the game's");
+        c_pool.x[2] = 0x6400000, c_pool.x[4] = 0x1234;
+        call("dynamicTextureAllocatorInit", c_pool);
+        check(dta_size == 0x6400000 && dta_heap == 0x1234, "no pool: the allocator's pool is the game's");
+    }
     check(entry("procFrame") != before, "procFrame_ taken over");
     auto c = std::make_unique<nx::CPU>();
 
@@ -545,15 +581,27 @@ static void test_overrides() {
     check(n_calc == n_move, "controllers sampled only on frames that step");
     check(halfway >= 55, "120 fps: draw-only frames see the camera between steps");
     check(n_predraw > n_move, "graphics prepared again after moving the camera");
+    check(n_predraw == n_frames, "120 fps: graphics prepared once a frame (a step's preparation waits for its cameras)");
     // The matrix written agrees with the interpolated position.
     const ViewMatrix m = look_at_matrix({g_updater.cam.pos, g_updater.cam.at, g_updater.cam.up});
     check(near(m.m[0][3], g_updater.cam.matrix[0][3], 1e-2), "the written view matrix is the camera's");
+
+    // 120 fps without interpolation: still prepared once a frame (the frames between steps draw too).
+    s.interpolate = false;
+    set_settings(s);
+    n_frames = n_move = n_predraw = 0;
+    for (int i = 0; i < 120; ++i) {
+        g_now += 8'333'334;
+        call("procFrame", *c);
+    }
+    check(n_move >= 59 && n_move <= 61 && n_predraw == n_frames, "120 fps, no interpolation: prepared every frame");
+    s.interpolate = true;
 
     // 30 fps: two steps every frame (not one: the game would run at half speed), the controllers sampled before
     // each, and no interpolation (every frame lands on a step).
     s.frame_rate = 30;
     set_settings(s);
-    n_frames = n_move = n_calc = 0;
+    n_frames = n_move = n_calc = n_predraw = 0;
     bool own_camera = true;
     for (int i = 0; i < 30; ++i) {
         g_now += 33'333'333 + (i % 2 ? 400'000 : -400'000);  // a little jitter either way
@@ -563,6 +611,7 @@ static void test_overrides() {
     check(n_frames == 30 && n_move == 60, "30 fps: two steps a frame, 60 a second");
     check(n_calc == n_move, "30 fps: the controllers sampled before each step");
     check(own_camera, "30 fps: the camera is the game's own");
+    check(n_predraw == 30, "30 fps: graphics prepared once a frame, after its second step");
 
     // The auto exposure blends once a step at every rate: after 45 steps from the same start, the exposure drawn is
     // the 60 fps one (30: two blends in one draw; 120: the frames between steps blend that step again, no further).
@@ -684,6 +733,24 @@ static void test_overrides() {
           "the translations are the game's again after the calculation");
     call("ui2dLayoutCalculateImpl", *c);
     check(near(calc_corner_x, -1100) && near(g_root.get<float>(0x50), 2520), "the next frame the same, not twice");
+    // The HUD moved to the middle in the menu, on the same layout: the edges' widths go back, the fade stays wide.
+    s.hud = HudPlace::centre;
+    set_settings(s);
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    c->x[0] = reinterpret_cast<uint64_t>(g_layout.b);
+    call("ui2dLayoutCalculateImpl", *c);
+    check(near(calc_corner_x, -800) && near(g_root.get<float>(0x50), 1920) && near(g_frame.get<float>(0x50), 1920) &&
+              near(g_fade.get<float>(0x50), 2520),
+          "edges to centre while playing: the layout as centred");
+    s.hud = HudPlace::edges;
+    set_settings(s);
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    c->x[0] = reinterpret_cast<uint64_t>(g_layout.b);
+    call("ui2dLayoutCalculateImpl", *c);
+    check(near(calc_corner_x, -1100) && near(g_root.get<float>(0x50), 2520) && near(g_frame.get<float>(0x50), 2520),
+          "and back to the edges");
     // Centred: nothing moves; a fresh layout's fade still covers the screen, its container does not widen.
     s.hud = HudPlace::centre;
     set_settings(s);

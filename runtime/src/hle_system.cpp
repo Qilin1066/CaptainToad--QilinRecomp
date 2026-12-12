@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -77,9 +79,32 @@ NX_HLE("_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE", get_user_id);
 // ---- nn::oe ---------------------------------------------------------------------------------------------------
 
 std::atomic<int> g_handheld{-1};  // -1: not set (TOAD_HANDHELD decides)
+
+// The application's notification messages (nn::oe::TryPopNotificationMessage; the game polls it each frame in
+// al::ApplicationMessageReceiver::update): what Horizon's applet manager sends the game.
+constexpr uint32_t kMessagePerformanceModeChanged = 0x1E, kMessageOperationModeChanged = 0x1F;
+std::mutex g_messages_lock;
+std::deque<uint32_t> g_messages;
+
+void post_message(uint32_t m) {
+    std::lock_guard lk(g_messages_lock);
+    if (g_messages.size() < 64) g_messages.push_back(m);
+}
 }  // namespace
 
-void set_handheld(bool handheld) { g_handheld.store(handheld ? 1 : 0); }
+// The first call (before the game boots) sets the mode the game starts in. A later change is a docking or an
+// undocking as Horizon makes it: the operation and performance modes change, then the game is told with
+// OperationModeChanged and PerformanceModeChanged, and asks for the new modes itself.
+void set_handheld(bool handheld) {
+    const int now = handheld ? 1 : 0;
+    const int was = g_handheld.exchange(now);
+    if (was < 0 || was == now) return;
+    post_message(kMessageOperationModeChanged);
+    post_message(kMessagePerformanceModeChanged);
+    log("nn::oe: the console %s (operation and performance mode changed: messages %#x and %#x posted)",
+        handheld ? "taken out of its dock: handheld" : "put in its dock: docked", kMessageOperationModeChanged,
+        kMessagePerformanceModeChanged);
+}
 
 bool handheld() {
     if (const int h = g_handheld.load(); h >= 0) return h == 1;
@@ -123,7 +148,24 @@ NX_HLE("_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE", get_display_versio
 
 void try_pop_false(CPU& c) { c.x[0] = 0; }
 NX_HLE("_ZN2nn2oe21TryPopLaunchParameterEPmPvm", try_pop_false);
-NX_HLE("_ZN2nn2oe25TryPopNotificationMessageEPj", try_pop_false);
+
+// TryPopNotificationMessage(Message* out) -> bool
+void try_pop_notification_message(CPU& c) {
+    uint32_t m = 0;
+    {
+        std::lock_guard lk(g_messages_lock);
+        if (g_messages.empty()) {
+            c.x[0] = 0;
+            return;
+        }
+        m = g_messages.front();
+        g_messages.pop_front();
+    }
+    if (c.x[0]) st<uint32_t>(c.x[0], m);
+    log("nn::oe: the game took message %#x (now %s)", m, handheld() ? "handheld" : "docked");
+    c.x[0] = 1;
+}
+NX_HLE("_ZN2nn2oe25TryPopNotificationMessageEPj", try_pop_notification_message);
 
 std::atomic<uint32_t> g_perf_config[2] = {0x00010000, 0x00020000};
 

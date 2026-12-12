@@ -83,6 +83,38 @@ inline DisplayPlan plan_display(float display_aspect, float scale = 1.0f, uint32
     return p;
 }
 
+// ---- the effect textures' memory --------------------------------------------------------------------------------
+// The game's render passes take their temporary textures (HDR, bloom, radial blur, depth of field reductions ...)
+// from agl::utl::DynamicTextureAllocator, whose pool agl::Initialize gives 100 MiB (initAgl's agl::InitArg) for the
+// game's 1920x1080. Those textures grow with the frame buffer's area, so a larger frame buffer needs a pool larger by
+// as much, or an allocation fails and the game faults (a null texture). The pool (and the guest heap it comes from)
+// is grown with the area; past kMaxTexturePool the internal resolution is limited instead.
+inline constexpr uint64_t kGameTexturePool = 0x6400000;   // 100 MiB
+// 2047 MiB: agl takes the pool's size as a signed 32-bit int (DynamicTextureAllocator::initialize sign-extends it;
+// 2 GiB or more is a huge request and the game halts).
+inline constexpr uint64_t kMaxTexturePool = 0x7FF00000;
+inline constexpr double kGameArea = 1920.0 * 1080.0;
+
+// The pool a docked frame buffer of w x h needs: the game's scaled by the area (never less than the game's), in MiB.
+inline uint64_t texture_pool_for(uint32_t width, uint32_t height) {
+    const double area = double(width) * double(height);
+    if (area <= kGameArea) return kGameTexturePool;
+    const double bytes = double(kGameTexturePool) * area / kGameArea;
+    return (uint64_t(bytes) + 0xFFFFF) & ~uint64_t(0xFFFFF);
+}
+
+// The largest scale (at most `scale`, in steps of 1%) whose docked plan for `display_aspect` needs at most `pool`
+// bytes of effect textures.
+inline float scale_for_pool(float display_aspect, float scale, uint64_t pool) {
+    scale = std::clamp(scale, 0.25f, 4.0f);
+    for (int pct = int(std::lround(scale * 100.0f)); pct > 100; --pct) {
+        const float s = std::min(scale, float(pct) / 100.0f);
+        const DisplayPlan p = plan_display(display_aspect, s);
+        if (texture_pool_for(p.width, p.height) <= pool) return s;
+    }
+    return std::min(scale, 1.0f);
+}
+
 // A projection the game sets: the aspect replaced when it is the game's 16:9 one and the display is wider, and the
 // vertical field of view scaled (1 = the game's own; kept within 10..160 degrees).
 struct Perspective {
