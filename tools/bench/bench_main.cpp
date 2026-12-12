@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cmath>
 #include <csetjmp>
+#include <cerrno>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +47,9 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -91,6 +95,14 @@ bool map_fixed(uint64_t addr, uint64_t size) {
 #if defined(_WIN32)
     return VirtualAlloc(reinterpret_cast<void*>(addr), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) ==
            reinterpret_cast<void*>(addr);
+#elif defined(__APPLE__)
+    // At that address or not at all, never over a mapping already there (mmap's address is only a hint on macOS).
+    vm_address_t a = addr;
+    const kern_return_t kr = vm_allocate(mach_task_self(), &a, size, VM_FLAGS_FIXED);
+    if (kr != KERN_SUCCESS)
+        std::fprintf(stderr, "cannot map %#llx (+%#llx): %s\n", static_cast<unsigned long long>(addr),
+                     static_cast<unsigned long long>(size), mach_error_string(kr));
+    return kr == KERN_SUCCESS;
 #else
 #if defined(MAP_FIXED_NOREPLACE)
     constexpr int kNoReplace = MAP_FIXED_NOREPLACE;
@@ -100,6 +112,9 @@ bool map_fixed(uint64_t addr, uint64_t size) {
     void* p = mmap(reinterpret_cast<void*>(addr), size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | kNoReplace,
                    -1, 0);
     if (p != MAP_FAILED && p != reinterpret_cast<void*>(addr)) munmap(p, size);
+    if (p != reinterpret_cast<void*>(addr))
+        std::fprintf(stderr, "cannot map %#llx (+%#llx): %s\n", static_cast<unsigned long long>(addr),
+                     static_cast<unsigned long long>(size), p == MAP_FAILED ? std::strerror(errno) : "in use");
     return p == reinterpret_cast<void*>(addr);
 #endif
 }
