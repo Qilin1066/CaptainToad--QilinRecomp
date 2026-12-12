@@ -495,7 +495,43 @@ Settings parse_settings_keeping_going(const std::string& text, std::vector<std::
     return s;
 }
 
+void set_original_display(Settings& s, bool original) {
+    if (original == bool(s.enhanced_display)) return;
+    if (original) {
+        s.enhanced_display = std::make_shared<Settings>(s);
+        s.aspect = Aspect::r16_9;
+        s.internal_scale = 100;
+        s.field_of_view = 100;
+        s.shadow_resolution = 100;
+        s.frame_rate = FrameCap::fps60;
+        s.interpolate = false;
+        s.smooth = false;
+        s.anti_aliasing = AntiAliasing::off;
+        s.aa_ui = false;
+        s.anisotropic_filtering = 0;
+        s.fsr = false;
+        return;
+    }
+    const auto enhanced = std::move(s.enhanced_display);
+    s.aspect = enhanced->aspect;
+    s.internal_scale = enhanced->internal_scale;
+    s.field_of_view = enhanced->field_of_view;
+    s.shadow_resolution = enhanced->shadow_resolution;
+    s.frame_rate = enhanced->frame_rate;
+    s.interpolate = enhanced->interpolate;
+    s.smooth = enhanced->smooth;
+    s.anti_aliasing = enhanced->anti_aliasing;
+    s.aa_ui = enhanced->aa_ui;
+    s.anisotropic_filtering = enhanced->anisotropic_filtering;
+    s.fsr = enhanced->fsr;
+}
+
 std::string settings_text(const Settings& s) {
+    if (s.enhanced_display) {
+        Settings saved = s;
+        set_original_display(saved, false);
+        return settings_text(saved);
+    }
     const auto b = [](bool v) { return v ? "true" : "false"; };
     const auto u = [](unsigned v) { return std::to_string(v); };
     // A value as the file holds it: in quotes where it has a # (else a comment), opens with a quote, or begins or ends
