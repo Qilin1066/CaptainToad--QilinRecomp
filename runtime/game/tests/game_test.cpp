@@ -342,7 +342,7 @@ static void test_table() {
         check(s.size > 0, "sites have a size");
         if (s.use == Use::Override) ++overrides;
     }
-    check(overrides == 17, "seventeen overrides");
+    check(overrides == 20, "twenty overrides");
     for (const char* id : {"procFrame", "gameSystemMovement", "controllerMgrCalc", "initAgl", "perspectiveSet",
                            "initializeGraphicsSystem", "alInitDrawInfo", "euiSetupDrawInfoOrtho", "ui2dLayoutCalculateImpl",
                            "euiLayoutCalculateImpl", "shadowMapSetSize"})
@@ -375,7 +375,7 @@ static void test_dispatched_list() {
         check(found, "dispatched: an override of the table");
         ++rows;
     }
-    check(rows == 12, "dispatched: the twelve directly called overrides");
+    check(rows == 15, "dispatched: the fifteen directly called overrides");
 #endif
 }
 
@@ -554,6 +554,15 @@ static void test_display() {
         pk = pick_scale(0.0f, 0, 2.0f, false, kMaxTexturePool);
         check(near(pk.scale, 2.0f), "pick: no picture: the game's 1080 lines");
     }
+    // The 3D scene's buffers follow the frame buffer, the game's dynamic resolution kept.
+    check(scene_buffer_size(1920, 1920, 1920) == 1920 && scene_buffer_size(1080, 1080, 720) == 1080,
+          "scene: the game's own at its frame buffer or below");
+    check(scene_buffer_size(1920, 1920, 10320) == 10320 && scene_buffer_size(1080, 1080, 4320) == 4320,
+          "scene: x3 at 21:9 is the frame buffer");
+    check(scene_buffer_size(1344, 1920, 5760) == 4032 && scene_buffer_size(752, 1080, 3240) == 2256,
+          "scene: the game's 70% stays 70%");
+    check(scene_buffer_size(1336, 1920, 3440) % 8 == 0 && scene_buffer_size(0, 1920, 3440) == 0,
+          "scene: whole 8-pixel blocks, nothing stays nothing");
     // The game's pointer: its flag found from kp::isGyroCursorAlwaysOn's code (adrp x8, #0x1006000 at main+0x27dd90;
     // ldrb w0, [x8, #0xe68]), shown for a while after the player points.
     check(gyro_cursor_flag_at(0x27dd90, 0xB0006C48u, 0x3979A100u) == 0x1006e68, "pointer: the flag's address");
@@ -577,7 +586,7 @@ static void test_overrides() {
     set_up_module();
     const nx::Fn before = entry("procFrame");
     const InstallReport r = install_hooks(&fake_clock);
-    check(r.version == g_v130 && r.installed == 17 && r.missing == 0 && r.moved == 0, "all seventeen overrides installed");
+    check(r.version == g_v130 && r.installed == 20 && r.missing == 0 && r.moved == 0, "all twenty overrides installed");
     // Without the heaps' functions (nothing here has sead's ExpHeap::create) the pool is the game's own.
     {
         uint64_t arg[2] = {0x94b00000, 0};

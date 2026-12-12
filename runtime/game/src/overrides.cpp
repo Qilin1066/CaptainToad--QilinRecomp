@@ -61,6 +61,9 @@ enum Hook : int {
     kEuiLayoutCalc,
     kFrameworkInit,
     kDtaInit,
+    kStressBufferX,
+    kStressBufferY,
+    kRenderVariables,
     kHookCount,
 };
 std::array<Fn, kHookCount> g_orig{};
@@ -77,6 +80,7 @@ bool g_stepping = false;  // the fixed step is in use (any frame rate but 60, or
 uint64_t g_controller_mgr = 0;  // the sead::ControllerMgr the frame's calc phase sampled
 
 DisplayPlan g_display;  // decided at initAgl
+DisplayPlan g_handheld;  // the handheld frame buffer, decided at initAgl
 std::atomic<float> g_mouse_dx{0.0f}, g_mouse_dy{0.0f};
 float g_stick_x = 0.0f, g_stick_y = 0.0f;  // the mouse's stick deflection for the current logic step
 
@@ -738,6 +742,45 @@ void hook_shadow_set_size(CPU& c) {
     call_with_copy(c, kShadowSetSize, 1, size);
 }
 
+// al::GraphicsStressDirector::getBufferSizeX / Y (const): the size of the 3D scene's buffers. Its only caller is
+// al::RenderVariables's constructor, which draws the scene at the smaller of the frame buffer and this. The game
+// gives a quality level (its dynamic resolution) times 8 pixels, at most 1920x1080 docked (the byte at +0x948 set)
+// and 1280x720 handheld, so a larger frame buffer only took the scene's 1080 lines and stretched them. The level is
+// kept and measured against the frame buffer instead: the scene is as much larger as the frame buffer.
+constexpr uint64_t kStressDocked = 0x948;
+void stress_buffer_size(CPU& c, Hook slot, bool x) {
+    const bool docked = guest_ptr(c.x[0]) && ld<uint8_t>(c.x[0] + kStressDocked) != 0;
+    g_orig[slot](c);
+    const DisplayPlan& fb = docked ? g_display : g_handheld;
+    const uint32_t native = x ? (docked ? 1920u : 1280u) : (docked ? 1080u : 720u);
+    const uint32_t frame = x ? fb.width : fb.height;
+    const int32_t game = int32_t(uint32_t(c.x[0]));
+    const int32_t size = scene_buffer_size(game, native, frame);
+    if (size != game) {
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 4)
+            log("game: 3D scene %s %d for the frame buffer's %u (game's %d of %u)", x ? "width" : "height", size, frame,
+                game, native);
+        c.x[0] = uint64_t(uint32_t(size));
+    }
+}
+void hook_stress_buffer_x(CPU& c) { stress_buffer_size(c, kStressBufferX, true); }
+void hook_stress_buffer_y(CPU& c) { stress_buffer_size(c, kStressBufferY, false); }
+
+// al::RenderVariables::RenderVariables(info, kit, env, view, width, height, ...): al::ViewRenderer::drawView makes one
+// for each view every frame, `width` x `height` its viewport, in the game's 1920x1080 screen (1280x720 handheld); the scene is drawn at
+// the smaller of that and the stress director's size. A viewport of the whole screen is the frame buffer's size
+// here, so the scene can follow the frame buffer (the mirror's views, of other sizes, stay).
+void hook_render_variables(CPU& c) {
+    const uint32_t w = uint32_t(c.x[5]), h = uint32_t(c.x[6]);
+    const DisplayPlan* fb = w == 1920 && h == 1080 ? &g_display : w == 1280 && h == 720 ? &g_handheld : nullptr;
+    if (fb && fb->width > w && fb->height > h) {
+        c.x[5] = fb->width;
+        c.x[6] = fb->height;
+    }
+    g_orig[kRenderVariables](c);
+}
+
 // al::GameFrameworkNx::initAgl(heap, virtual w, h, docked w, h, handheld w, h): the docked and handheld frame buffers
 // sized for the display, each by the same scale of its own height (render_scale: 2 is 3840x2160 docked, 2560x1440
 // handheld) and the same shape. The 1920x1080 virtual screen the layouts are made for stays.
@@ -759,6 +802,7 @@ void hook_init_agl(CPU& c) {
     const DisplayPlan handheld =
         s.picture_height ? g_display
                          : plan_display(s.display_aspect, float(g_display.height) / float(kDockedHeight), kHandheldHeight);
+    g_handheld = handheld;
     const uint32_t hw = uint32_t(c.x[6]), hh = uint32_t(c.x[7]);
     if (hw == 1280 && hh == 720 && (handheld.width != hw || handheld.height != hh)) {
         c.x[6] = handheld.width;
@@ -1063,6 +1107,9 @@ constexpr OverrideSpec kOverrides[] = {
     {"euiLayoutCalculateImpl", kEuiLayoutCalc, &hook_eui_layout_calc},
     {"frameworkInitialize", kFrameworkInit, &hook_framework_initialize},
     {"dynamicTextureAllocatorInit", kDtaInit, &hook_dta_initialize},
+    {"stressBufferSizeX", kStressBufferX, &hook_stress_buffer_x},
+    {"stressBufferSizeY", kStressBufferY, &hook_stress_buffer_y},
+    {"renderVariablesCtor", kRenderVariables, &hook_render_variables},
 };
 
 }  // namespace

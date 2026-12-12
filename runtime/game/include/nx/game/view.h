@@ -93,7 +93,8 @@ inline DisplayPlan plan_display(float display_aspect, float scale = 1.0f, uint32
 inline constexpr uint64_t kGameTexturePool = 0x6400000;   // 100 MiB
 // What the game takes of it at 1920x1080: the highest offset any of its textures reached, 52.74 MiB over 2500
 // frames of the first level docked, and a quarter more for passes that level doesn't use (66 MiB). The 100 MiB is
-// the game's allowance, not its use; scaling it would ask half as much again as the textures need.
+// the game's allowance, not its use; scaling it would ask half as much again as the textures need. With the 3D
+// scene at the frame buffer's size the use does follow the area: 440.87 MiB at 5760x3240 (x3), nine times 49 MiB.
 inline constexpr uint64_t kGameTextureUse = 66ull << 20;
 // 2047 MiB: agl takes the pool's size as a signed 32-bit int (DynamicTextureAllocator::initialize sign-extends it;
 // 2 GiB or more is a huge request and the game halts).
@@ -105,6 +106,14 @@ inline constexpr double kGameArea = 1920.0 * 1080.0;
 inline uint64_t texture_pool_for(uint32_t width, uint32_t height) {
     const double bytes = double(kGameTextureUse) * double(width) * double(height) / kGameArea;
     return std::max(kGameTexturePool, (uint64_t(bytes) + 0xFFFFF) & ~uint64_t(0xFFFFF));
+}
+
+// The 3D scene's buffer along one axis: the game's size (its dynamic resolution's level, at most `native`, the game's
+// own frame buffer) as much larger as the frame buffer is than `native`, in whole 8-pixel blocks as the game's.
+inline int32_t scene_buffer_size(int32_t game, uint32_t native, uint32_t frame) {
+    if (game <= 0 || !native || frame <= native) return game;
+    const int64_t size = int64_t(game) * frame / native / 8 * 8;
+    return int32_t(std::min<int64_t>(std::max<int64_t>(size, game), frame));
 }
 
 // The largest scale (at most `scale`, in steps of 1%) whose docked plan for `display_aspect` needs at most `pool`
