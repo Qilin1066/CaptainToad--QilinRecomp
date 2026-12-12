@@ -946,7 +946,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     dv.compare_mask[0] = sf.value_mask, dv.compare_mask[1] = sb.value_mask;
     dv.write_mask[0] = sf.write_mask, dv.write_mask[1] = sb.write_mask;
     dv.reference[0] = sf.ref, dv.reference[1] = sb.ref;
-    dv.cull = no_cull_ ? VK_CULL_MODE_NONE : cull_mode(draw_.polygon.cull);
+    dv.cull = no_cull_ ? VkCullModeFlags(VK_CULL_MODE_NONE) : cull_mode(draw_.polygon.cull);
     dv.front_face = draw_.polygon.front_face == 1 ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     dv.topology = vt;
     dv.depth_test = depth && ds.depth_test;

@@ -20,9 +20,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64-gcc14,   os: ubuntu-24.04,     cc: gcc-14,   cxx: g++-14, sweep: true }
+          # GCC builds with 2 jobs: at the runner's full count, its biggest units ran the 16 GB runner out of memory.
+          - { name: linux-x64-gcc14,   os: ubuntu-24.04,     cc: gcc-14,   cxx: g++-14, sweep: true, jobs: 2 }
           - { name: linux-x64-clang19, os: ubuntu-24.04,     cc: clang-19, cxx: clang++-19 }
-          - { name: linux-arm64-gcc14, os: ubuntu-24.04-arm, cc: gcc-14,   cxx: g++-14 }
+          - { name: linux-arm64-gcc14, os: ubuntu-24.04-arm, cc: gcc-14,   cxx: g++-14, jobs: 2 }
           # macOS: the runtime is built for 10.15 (CMakeLists.txt's default), the tools for 13.3, on Apple Silicon and Intel.
           - { name: macos-arm64,       os: macos-15 }
           - { name: macos-x64,         os: macos-15-intel }
@@ -76,7 +77,7 @@ jobs:
           fi
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
       - name: Build
-        run: cmake --build build --config Release --parallel
+        run: cmake --build build --config Release --parallel ${{ matrix.jobs }}
       - name: Test
         shell: bash
         run: |
@@ -122,7 +123,7 @@ jobs:
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             "-DQILIN_GRAPHICS_TEST_ENV=LD_PRELOAD=$(gcc-14 -print-file-name=libasan.so):$lvp"
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --parallel 2  # (ASan's units are larger still: 2 jobs, as GCC's)
       - name: Test
         env:
           # Whole stacks through code built without frame pointers (the driver's), symbolised by LLVM's.

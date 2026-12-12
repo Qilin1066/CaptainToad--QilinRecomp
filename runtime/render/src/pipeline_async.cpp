@@ -856,7 +856,7 @@ VkPipeline PipelineStore::build_linked(const ProgramTemplate& t, const PipelineK
     lib.pLibraries = parts.data();
     auto gi = vk<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
     gi.pNext = &lib;
-    gi.flags = optimize ? VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT : 0;
+    gi.flags = optimize ? VkPipelineCreateFlags(VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT) : 0u;
     gi.layout = t.layout;
     // A fast link (often on the draw thread) takes no pipeline cache: it gains nothing from one, and a driver may
     // hold the cache's lock through another thread's long compile with it.
