@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,7 @@ enum class Channels : uint8_t { stereo, surround };  // surround: 5.1
 enum class AntiAliasing : uint8_t { off, fxaa, smaa };
 
 struct Settings {
+    std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     // [display]
     bool fullscreen = false;   // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
     std::string monitor;       // the display's name (empty: the main one)
@@ -178,6 +180,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error);
 Settings parse_settings_keeping_going(const std::string& text, std::vector<std::string>& errors,
                                       std::vector<std::string>* notes = nullptr, int* version = nullptr);
 // The file's text, with comments explaining each part.
+void set_original_display(Settings& s, bool original);
 std::string settings_text(const Settings& s);
 
 std::filesystem::path settings_file(const std::filesystem::path& folder);  // <folder>/captaintoad.ini

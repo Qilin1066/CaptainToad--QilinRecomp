@@ -614,6 +614,12 @@ void Menu::controls_page() {
 }
 
 void Menu::display_page() {
+    bool original = bool(s_.enhanced_display);
+    if (ImGui::Checkbox("Original", &original)) set_original_display(s_, original);
+    if (original) {
+        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings.");
+        return;
+    }
     ImGui::Checkbox("Full screen", &s_.fullscreen);
     overridden_note("fullscreen");
     if (!lists_loaded_) {

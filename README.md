@@ -107,6 +107,8 @@ build/captaintoad --game <game folder>
 
 `--game` is the folder with `layout.txt`. F1 or Esc (a controller's Back + Start) opens the settings menu, F11 or Alt+Enter switches full screen, F3 shows the frame times. The first start builds the graphics pipelines as the game first draws them, with some stutter; later starts build the ones recorded before the game draws.
 
+In F1, tick **Original** to compare the original picture with your current display settings. Untick it to restore your settings.
+
 Saves, settings and the log are kept in the data folder:
 
 | System | Data folder |
