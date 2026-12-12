@@ -11,6 +11,23 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
+Fixes from the first playtest of 0.1.0.
+
+### Fixed
+
+- **Crash at high internal resolutions:** the game's 100 MiB pool for effect textures (blur, HDR) is now sized for the frame buffer. Before, 400% at 21:9 ran it dry and the game crashed. The pool stops just under 2 GiB, the most the game can address. Past that, the internal resolution is lowered at start, and the log and the settings menu say so.
+- **Black flicker with frame interpolation:** each drawn frame now prepares the scene exactly once. Before, preparing it twice swapped the game's double-buffered GPU data back onto the buffer the previous frame was still drawing from.
+- **Crash at a high frame rate without interpolation:** frames that only draw are now prepared too, so their per-frame effect textures are returned.
+- **Starting in handheld mode** when the settings say docked.
+- **21:9 not filling an ultrawide screen:** a 21:9 or 32:9 setting within 3% of the display's real shape uses the display's exact shape (3440x1440 is 2.39, not 2.33), and the HUD's widening follows it. Fullscreen opens at the monitor's own mode from the first frame.
+- **macOS 26:** the game starts. macOS 26 reserves address space at a random place before the game runs, so the guest's memory has moved above it, and the game starts itself again if the system's memory is still in the way.
+
+### Changed
+
+- **Settings that apply while playing:** console mode (docked and handheld switch live, as on the console), HUD placement, sound device and sound latency. Aspect ratio, internal resolution, language, graphics device and speakers still apply at the next start: the game reads them once, at boot.
+
 ## [0.1.0] - 2026-12-11
 
 The first release: a Windows download.
