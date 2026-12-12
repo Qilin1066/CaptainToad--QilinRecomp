@@ -34,6 +34,7 @@
 namespace qilin::host {
 namespace fsr3 {
 #include "fsr3_upscale_spirv.inc"
+#include "fsr3_upscale_resolve_spirv.inc"
 }  // namespace fsr3
 namespace {
 

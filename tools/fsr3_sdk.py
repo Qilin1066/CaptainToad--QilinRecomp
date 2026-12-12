@@ -495,8 +495,10 @@ def main():
                 sys.exit(f"spirv-val failed on {hlsl} {defines}:\n{r.stdout}{r.stderr}")
         return spv, *reflect(spv)
 
-    up = header("FSR 3.1.6 upscaler: render-resolution unjittered motion, depth not inverted, 32-bit math")
+    up_header = header("FSR 3.1.6 upscaler: render-resolution unjittered motion, depth not inverted, 32-bit math")
+    up, resolve = up_header.copy(), up_header.copy()
     for name, hlsl, extra in UP_PASSES:
+        output = resolve if name.startswith("accumulate") or name in ("rcas", "autogen_reactive") else up
         path = f"{UP}internal/shaders/{hlsl}.hlsl"
         variants = []
         for hdr in (0, 1):
@@ -505,17 +507,18 @@ def main():
         if variants[0][1][0] == variants[1][1][0]:
             d, (spv, local, binds) = variants[0]
             del d["FFX_FSR3UPSCALER_OPTION_HDR_COLOR_INPUT"]
-            emit(up, name, spv, local, binds, f"{hlsl}.hlsl, LDR and HDR: {defs(d)}")
+            emit(output, name, spv, local, binds, f"{hlsl}.hlsl, LDR and HDR: {defs(d)}")
         else:
             for (d, (spv, local, binds)), suffix in zip(variants, ("ldr", "hdr")):
-                emit(up, f"{name}_{suffix}", spv, local, binds, f"{hlsl}.hlsl: {defs(d)}")
+                emit(output, f"{name}_{suffix}", spv, local, binds, f"{hlsl}.hlsl: {defs(d)}")
     fg = header("FSR 3.1.6 frame generation: render-resolution unjittered motion, depth not inverted, 32-bit math")
     for name, hlsl in FG_PASSES:
         path = f"{FG}internal/shaders/{hlsl}.hlsl"
         d = FG_FIXED if name.startswith("fi_") else {}
         emit(fg, name, *build(path, d), f"{hlsl}.hlsl: {defs(d) or 'no options'}")
     OUT.mkdir(parents=True, exist_ok=True)
-    for fname, lines in (("fsr3_upscale_spirv.inc", up), ("fsr3_fg_spirv.inc", fg)):
+    outputs = (("fsr3_upscale_spirv.inc", up), ("fsr3_upscale_resolve_spirv.inc", resolve), ("fsr3_fg_spirv.inc", fg))
+    for fname, lines in outputs:
         (OUT / fname).write_text("\n".join(lines), encoding="utf-8", newline="\n")
         print(f"wrote {OUT / fname}")
 
