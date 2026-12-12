@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "nx/fsr3_config.hpp"
 #include "nx/settings/controls.hpp"
 #include "qilin/host/picture.hpp"
 
@@ -65,6 +66,8 @@ struct Settings {
     bool area_downscale = true;
     bool fsr = false;          // AMD FSR 1 where the picture is shown larger than it's drawn
     unsigned sharpness = 80;   // FSR's sharpening, 0-100
+    Fsr3Mode fsr3_mode = Fsr3Mode::off;
+    bool fsr3_frame_generation = false;
     bool vsync = true;
     bool low_latency = true;   // with vsync: at most one frame waiting for the display
     bool match_refresh = true; // fullscreen: a refresh that's a multiple of 60 Hz where the desktop's isn't

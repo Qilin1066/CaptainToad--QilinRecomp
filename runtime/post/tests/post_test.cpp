@@ -13,6 +13,8 @@
 #include <functional>
 #include <vector>
 
+#include "fsr3/fsr3_fg.hpp"
+#include "fsr3/fsr3_upscale.hpp"
 #include "nx/post/post.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
@@ -147,6 +149,82 @@ struct Gpu {
     }
 };
 
+void test_fsr3(Gpu& work, bool compute_available) {
+    using namespace qilin::host;
+    const auto& device = work.gpu;
+    fsr3_upscale_init({device.physical, device.device, VK_NULL_HANDLE, device.fsr3_storage_images});
+    if (!compute_available || !fsr3_upscale_available()) {
+        std::puts("post_test: FSR 3 upscaler not supported by this device");
+        fsr3_upscale_shutdown();
+        return;
+    }
+
+    constexpr uint32_t render_size = 64, display_size = 96;
+    constexpr VkFormat rgba = VK_FORMAT_R8G8B8A8_UNORM;
+    constexpr VkImageUsageFlags input_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    constexpr VkImageUsageFlags output_usage =
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    const Image color = Image::create(device, render_size, render_size, rgba, input_usage);
+    const Image depth = Image::create(device, render_size, render_size, VK_FORMAT_R32_SFLOAT, input_usage);
+    const Image motion = Image::create(device, render_size, render_size, VK_FORMAT_R16G16_SFLOAT, input_usage);
+    const Image upscale = Image::create(device, display_size, display_size, rgba, output_usage);
+    const Image generated = Image::create(device, display_size, display_size, rgba, output_usage);
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    work.run([&](VkCommandBuffer cmd) {
+        const auto clear = [&](const Image& image, VkClearColorValue value) {
+            transition(cmd, image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            vkCmdClearColorImage(cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
+            transition(cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        };
+        clear(color, {{0.25f, 0.5f, 0.75f, 1.0f}});
+        clear(depth, {{0.5f, 0, 0, 0}});
+        clear(motion, {});
+        transition(cmd, upscale.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        transition(cmd, generated.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    });
+
+    std::string fg_reason;
+    const bool fg = fsr3_fg_init(device.physical, device.device, VK_NULL_HANDLE, 1, &fg_reason);
+    if (!fg) std::printf("post_test: FSR 3 frame generation unavailable: %s\n", fg_reason.c_str());
+    bool upscaled = true, interpolated = fg;
+    const int32_t phases = fsr3_upscale_phase_count(render_size, display_size);
+    for (uint64_t frame = 0; frame < 3; ++frame) {
+        work.run([&](VkCommandBuffer cmd) {
+            float jx = 0, jy = 0;
+            fsr3_upscale_jitter(int32_t(frame), phases, &jx, &jy);
+            upscaled &= fsr3_upscale_record(cmd, {color.view, depth.view, motion.view, upscale.view,
+                                                render_size, render_size, display_size, display_size,
+                                                jx, jy, 1000.0f / 60, 0.1f, 100.0f, 1.0f, frame == 0, false});
+            if (fg && upscaled)
+                interpolated &= fsr3_fg_record(cmd, {upscale.image, upscale.image, generated.image,
+                                                    upscale.view, upscale.view, generated.view, rgba,
+                                                    display_size, display_size, depth.view, motion.view,
+                                                    render_size, render_size, jx, jy,
+                                                    0.1f, 100.0f, 1.0f, 1000.0f / 60, frame == 0, frame});
+        });
+    }
+    const auto check_color = [&](const Image& image, const char* message) {
+        work.run([&](VkCommandBuffer cmd) {
+            transition(cmd, image.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        });
+        const auto pixels = read_image(device, image);
+        const size_t center = (size_t(display_size / 2) * display_size + display_size / 2) * 4;
+        expect(pixels.size() > center + 2 && near(pixels[center], 64, 3) && near(pixels[center + 1], 128, 3) &&
+                   near(pixels[center + 2], 191, 3),
+               message);
+    };
+    expect(upscaled, "FSR 3 records the upscaler for three frames");
+    if (upscaled) check_color(upscale, "FSR 3 upscaler keeps flat colour");
+    if (fg) {
+        expect(interpolated, "FSR 3 records frame generation for three frames");
+        if (interpolated && upscaled) check_color(generated, "FSR 3 generated frame keeps flat colour");
+    }
+
+    if (upscaled && interpolated) std::puts("post_test: FSR 3 upscaling and frame generation completed on the GPU");
+    fsr3_fg_shutdown();
+    fsr3_upscale_shutdown();
+    for (auto image : {color, depth, motion, upscale, generated}) image.destroy(device);
+}
 // Presented on the display and read back (kOut x kOut).
 Picture shown(qilin::host::Display& display, const Frame& f, uint32_t lines = 0) {
     display.present_image(f.image, f.view, f.width, f.height, float(f.width) / float(f.height), lines ? lines : f.height);
@@ -385,6 +463,8 @@ int main() {
     } else {
         std::printf("post_test: FSR needs compute on the display's queue: not checked\n");
     }
+
+    test_fsr3(g, display.fsr_available());
 
     if (failures) {
         std::printf("post_test: %d failures\n", failures);

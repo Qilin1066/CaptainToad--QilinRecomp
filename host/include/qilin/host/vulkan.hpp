@@ -67,6 +67,8 @@ struct Gpu {
     // target (independentBlend). Storage images without a declared format are enabled too where offered.
     bool geometry_shader = false, fill_mode_non_solid = false, vertex_stores = false, fragment_stores = false,
          independent_blend = false;
+    // The storage-image features required by the FSR 3 compute passes.
+    bool fsr3_storage_images = false;
     // VK_EXT_depth_clip_control: pipelines can take clip space depth as -1..1 (OpenGL's), mapped to 0..1.
     bool depth_clip_control = false;
     // VK_EXT_graphics_pipeline_library (with VK_KHR_pipeline_library): pipelines linked from parts built ahead

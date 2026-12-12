@@ -370,6 +370,11 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (name == "area_downscale") return boolean(s.area_downscale);
                 if (name == "fsr") return boolean(s.fsr);
                 if (name == "sharpness") return number(s.sharpness, 0, 100);
+                if (name == "fsr3_mode") {
+                    if (!parse_fsr3_mode(v, s.fsr3_mode)) return fail("fsr3_mode is off, native, quality, balanced or performance");
+                    return true;
+                }
+                if (name == "fsr3_frame_generation") return boolean(s.fsr3_frame_generation);
                 if (name == "vsync") return boolean(s.vsync);
                 if (name == "low_latency") return boolean(s.low_latency);
                 if (name == "match_refresh") return boolean(s.match_refresh);
@@ -378,7 +383,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (name == "performance_overlay") return boolean(s.performance_overlay);
                 return unknown("fullscreen monitor aspect internal_scale field_of_view hud shadow_resolution frame_rate "
                                "interpolate scaling smooth "
-                               "anti_aliasing aa_ui anisotropic_filtering area_downscale fsr sharpness vsync low_latency match_refresh "
+                               "anti_aliasing aa_ui anisotropic_filtering area_downscale fsr sharpness fsr3_mode "
+                               "fsr3_frame_generation vsync low_latency match_refresh "
                                "variable_refresh gpu performance_overlay");
             }
             if (section == "console") {
@@ -557,6 +563,10 @@ std::string settings_text(const Settings& s) {
         "# fsr: AMD FSR 1 upscaling where the picture is shown larger than it's drawn, with its sharpening, 0 to 100.\n"
         "fsr = " + b(s.fsr) + "\n"
         "sharpness = " + u(s.sharpness) + "\n"
+        "# AMD FSR 3 temporal anti-aliasing (native) or upscaling (quality, balanced or performance). From the next start.\n"
+        "fsr3_mode = " + std::string(kFsr3Modes[unsigned(s.fsr3_mode)]) + "\n"
+        "# Insert one generated frame per game frame. Set a frame cap at most half your display's refresh rate.\n"
+        "fsr3_frame_generation = " + b(s.fsr3_frame_generation) + "\n"
         "# vsync: no tearing; false, the lowest latency. low_latency: with vsync, at most one frame waiting.\n"
         "vsync = " + b(s.vsync) + "\n"
         "low_latency = " + b(s.low_latency) + "\n"

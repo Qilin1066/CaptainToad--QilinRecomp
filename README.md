@@ -107,6 +107,10 @@ build/captaintoad --game <game folder>
 
 `--game` is the folder with `layout.txt`. F1 or Esc (a controller's Back + Start) opens the settings menu, F11 or Alt+Enter switches full screen, F3 shows the frame times. The first start builds the graphics pipelines as the game first draws them, with some stutter; later starts build the ones recorded before the game draws.
 
+The Display settings offer AMD FSR 3.1.6. **Native AA** keeps the 3D render resolution and applies temporal anti-aliasing. **Quality**, **Balanced** and **Performance** render the 3D scene at progressively lower resolutions and upscale it before the game draws the HUD. FSR 3 replaces FSR 1, FXAA and SMAA while active.
+
+Enable **FSR 3 frame generation** to insert one interpolated frame between game frames. Set the frame cap to half the display refresh rate, such as 30 FPS on a 60 Hz display or 60 FPS on a 120 Hz display. Restart after changing either FSR 3 setting. For a one-run override, use `TOAD_FSR3=off|native|quality|balanced|performance` and `TOAD_FSR3_FRAME_GENERATION=0|1`.
+
 Saves, settings and the log are kept in the data folder:
 
 | System | Data folder |

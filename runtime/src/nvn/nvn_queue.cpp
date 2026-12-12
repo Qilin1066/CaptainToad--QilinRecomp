@@ -29,6 +29,7 @@
 #include "../kernel.h"
 #include "command_handles.hpp"
 #include "objects.hpp"
+#include "scene_capture.hpp"
 
 namespace nx::nvn {
 
@@ -41,6 +42,9 @@ const bool g_stats = [] {
 }();
 std::array<std::atomic<uint64_t>, std::variant_size_v<render::Command>> g_recorded{};
 std::atomic<uint64_t> g_program_stages{0}, g_program_translated{0}, g_programs{0};
+thread_local render::TextureId g_scene_color = 0;
+thread_local render::TextureId g_pending_scene_depth = 0;
+thread_local uint64_t g_scene_command_buffer = 0;
 
 constexpr const char* kCommandNames[] = {
     "SetRenderTargets", "ClearColor", "ClearDepthStencil", "SetViewport", "SetScissor", "CopyTexture",
@@ -49,7 +53,8 @@ constexpr const char* kCommandNames[] = {
     "SetBlend", "SetColorState", "SetChannelMasks", "SetDepthStencil", "SetPolygon", "SetMultisample",
     "SetBlendColor", "SetDepthBias", "SetStencilValues", "SetLineWidth", "SetPointSize", "SetDepthRange",
     "SetPrimitiveRestart", "Draw", "DrawIndexed", "DrawIndirect", "DrawIndexedIndirect", "Dispatch",
-    "DispatchIndirect", "Barrier", "ClearTexture", "SetDepthClamp", "SetRasterizerDiscard", "SetAlphaRef"};
+    "DispatchIndirect", "Barrier", "ClearTexture", "SetDepthClamp", "SetRasterizerDiscard", "SetAlphaRef", "SceneCapture",
+    "SceneDepth"};
 static_assert(std::size(kCommandNames) == std::variant_size_v<render::Command>);
 
 std::atomic<uint64_t> g_submitted_draws{0}, g_window_draws{0}, g_window_copies{0}, g_window_targets{0};
@@ -280,6 +285,10 @@ void SetRenderTargets(CPU& c) {
     }
     t.depth = render_texture(c.x[4]);
     t.views[8] = where(c.x[5]);
+    if (g_pending_scene_depth && t.depth == g_pending_scene_depth)
+        record(c, render::SceneDepth{std::exchange(g_pending_scene_depth, 0)});
+    if (g_scene_color && !t.colors.empty() && t.colors[0] == g_scene_color)
+        g_scene_command_buffer = c.x[0];
     static std::atomic<int> logged{0};
     for (size_t k = 0; k < t.views.size(); k++)
         if ((t.views[k].level || t.views[k].layer) && logged.fetch_add(1) < 8)
@@ -618,6 +627,32 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
 
 }  // namespace
 
+
+void capture_scene(const SceneCapture& scene, ScenePhase phase) {
+    if (phase == ScenePhase::depth) {
+        g_pending_scene_depth = render_texture(scene.depth);
+        return;
+    }
+    if (phase == ScenePhase::begin_composite) {
+        g_scene_color = render_texture(scene.color);
+        g_scene_command_buffer = 0;
+        return;
+    }
+    const uint64_t command_buffer = std::exchange(g_scene_command_buffer, 0);
+    const auto color = std::exchange(g_scene_color, 0);
+    SceneCapture captured = scene;
+    captured.color = color;
+    captured.depth = render_texture(scene.depth);
+    if (command_buffer && get<Texture>(color) && get<Texture>(captured.depth)) {
+        record(command_buffer, std::move(captured));
+    } else {
+        static std::atomic<int> misses{0};
+        if (misses.fetch_add(1, std::memory_order_relaxed) < 4)
+            log("fsr3: scene capture missed view %u (command buffer %llx, colour %llx, depth %llx)", scene.view,
+                static_cast<unsigned long long>(command_buffer), static_cast<unsigned long long>(color),
+                static_cast<unsigned long long>(captured.depth));
+    }
+}
 
 void stat_program(uint32_t stages, uint32_t translated) {
     if (!g_stats) return;

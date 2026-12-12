@@ -112,6 +112,32 @@ std::string hex(uint64_t v) {
 
 }  // namespace
 
+void Replayer::report_camera_motion(Frame& frame) {
+    const auto* bytes = static_cast<const uint8_t*>(frame.camera_motion_probe.mapped);
+    uint16_t xy[2]{};
+    float depth = 0;
+    std::memcpy(xy, bytes, sizeof xy);
+    std::memcpy(&depth, bytes + sizeof xy, sizeof depth);
+    double expected_x = 0, expected_y = 0;
+    if (frame.camera_motion_has_history) {
+        const auto& matrix = frame.camera_motion_transform;
+        const double x = frame.camera_motion_x, y = frame.camera_motion_y;
+        const auto row = [&](int i) {
+            return matrix[i] * x + matrix[i + 1] * y + matrix[i + 2] * double(depth) + matrix[i + 3];
+        };
+        const double w = row(12);
+        if (w > 1e-6) {
+            expected_x = std::clamp(row(0) / w - x, -65504.0, 65504.0);
+            expected_y = std::clamp(row(4) / w - y, -65504.0, 65504.0);
+        }
+    }
+    std::fprintf(stderr,
+                 "fsr3: frame %llu motion at scene centre, depth %g: GPU %g, %g; CPU camera %g, %g render pixels\n",
+                 static_cast<unsigned long long>(frame.camera_motion_frame), depth, half_to_float(xy[0]),
+                 half_to_float(xy[1]), expected_x, expected_y);
+    memory_->destroy(frame.camera_motion_probe);
+}
+
 bool Replayer::record_dump(TextureId id, const std::string& name, uint32_t level, uint32_t layer) {
     if (pending_dumps_.size() >= 48) {  // host memory: a present's dumps wait for its end
         std::fprintf(stderr, "render dump: %s: over 48 in one present: not dumped\n", name.c_str());

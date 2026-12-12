@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include <nx/fsr3_config.hpp>
 #include <nx/pacing/pacing.hpp>
 #include <nx/render/render.hpp>
 #include <nx/runtime.h>
@@ -210,6 +211,11 @@ void host_loop(const HostOptions& options) {
     if (!o.headless) o.fullscreen = started.fullscreen, o.monitor = started.monitor;
 #endif
     qilin::host::Display display(o);
+#if TOAD_SETTINGS_APPLY && TOAD_RENDER
+    configure_fsr3(started.fsr3_mode, started.fsr3_frame_generation, display.gpu().fsr3_storage_images);
+#elif TOAD_RENDER
+    configure_fsr3(Fsr3Mode::off, false, display.gpu().fsr3_storage_images);
+#endif
 #if TOAD_POST && TOAD_RENDER
     // The passes between the renderer's present copy and the display: FXAA and the area downscale (runtime/post).
     // The program ends with _Exit: the hooks and the passes are never torn down.
@@ -299,7 +305,12 @@ void host_loop(const HostOptions& options) {
             latency_ms);
     };
 #endif
-    hooks.host = [&display](const settings::Settings& s) {
+    hooks.host = [&display](const settings::Settings& edited) {
+        settings::Settings s = edited;
+        if (fsr3_config().enabled()) {
+            s.fsr = false;
+            s.anti_aliasing = settings::AntiAliasing::off;
+        }
 #if TOAD_SETTINGS_MENU
         settings::apply_to_display(display, s);
 #else

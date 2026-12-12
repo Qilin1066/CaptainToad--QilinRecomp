@@ -99,17 +99,25 @@ Where it differs from the family's later games, as found:
 | Sampler identity | agl's `registerSampler` finds a sampler it has registered by a 16-bit hash of the NVNsampler's bytes 8 to 0x60 and `nvnSamplerCompare`, and on a miss takes the next free slot of its table (a cursor that goes round). The NVN layer gives every sampler state one object and writes the state's words after the tag, so equal samplers have equal bytes, as the driver's do. When each `nvnSamplerInitialize` made a new object, nothing matched: some 140 registrations a frame went round the table every ~18 frames and took slots materials still drew with (the environment cube's sampler got a sampler clamped to one mip level of the cube, and the scene lost its ambient light for a few dozen frames at a time). | `SamplerInitialize` (runtime/src/nvn) |
 | Textures over the same memory | agl draws the scene colour into a 2D array of one layer and also makes a 2D texture over the same memory. Textures of the same pool, offset, format and size whose targets differ only by a one-layer array share one renderer image (`render_texture`), as they share texels on the console. | `TextureInitialize` (runtime/src/nvn) |
 
+### FSR 3 scene inputs
+
+In docked captures of the opening and Pull-Up Stage, the RGB10A2 scene composite runs before UI draws into that same image. The later pass into the RGBA8 window image already sees the HUD.
+
+The runtime captures the view and projection at `al::GraphicsSystemInfo::updateViewGpu`, the main depth buffer allocated by `al::RenderVariables`, and the colour target of `al::HdrCompose::draw`. The NVN bridge records the scene marker after the composite on the command buffer that bound that colour target. With FSR 3 enabled, the renderer jitters the scene viewport before the marker. It builds RG16F camera motion from consecutive view-projection matrices and depth, then estimates residual object motion by matching patches in consecutive scene images.
+
+The temporal upscaler runs at the scene marker. The renderer puts its output back into the game's composite before the HUD and window pass. The optional frame generation pass uses the encoded HUD-free output, the finished game frame with its HUD, depth and motion. The presenter inserts the result between game frames when the frame cap and refresh rate permit. `TOAD_FSR3_TRACE=1` logs the capture dimensions, reads back the centre motion vector periodically, and records frame generation for headless replay when enabled.
+
 ### Calls the generated code makes directly
 
 The lifter turns a `bl` to a known function into a direct C++ call, which does not pass through the dispatch table
-where an override sits. Of the twenty overrides, five are only ever reached through vtables (`procFrame_`,
+where an override sits. Of the twenty-two overrides, five are only ever reached through vtables (`procFrame_`,
 `GameSystem::movement`, `ControllerMgr::calc`, and the two layouts' `CalculateImpl`) and work by replacing their table
-entry. The other fifteen are called directly: `kp::getRightStick` (5 call sites), `al::CameraDirector::update` (7),
+entry. The other seventeen are called directly: `kp::getRightStick` (5 call sites), `al::CameraDirector::update` (7),
 `al::LiveActorKit::preDrawGraphics` (4), `sead::PerspectiveProjection::set` (2),
 `agl::driver::NVNMgr::registerSampler_` (2, both in `registerSampler`), `al::GameFrameworkNx::initAgl` (1),
 `sead::GameFrameworkNx::initializeGraphicsSystem` (1), `al::initDrawInfo` (3), `eui::SetupDrawInfoOrtho` (1),
 `agl::sdw::ShadowMap::setSize` (1), `sead::GameFrameworkNx::initialize` (1),
-`agl::utl::DynamicTextureAllocator::initialize` (1), `al::GraphicsStressDirector::getBufferSizeX` and `getBufferSizeY` (1 each), `al::RenderVariables::RenderVariables` (2, both in `al::ViewRenderer`). For those the lifter has to emit
+`agl::utl::DynamicTextureAllocator::initialize` (1), `al::GraphicsStressDirector::getBufferSizeX` and `getBufferSizeY` (1 each), `al::RenderVariables::RenderVariables` (2), `al::GraphicsSystemInfo::updateViewGpu` (2), and `al::HdrCompose::draw` (1). For those the lifter has to emit
 calls to these addresses through `nx::call` (the table), listed in `runtime/game/data/v130_dispatched.txt`.
 
 ## 3. Fonts

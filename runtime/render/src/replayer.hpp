@@ -18,6 +18,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "nx/fsr3_config.hpp"
 #include "nx/gpu/texture.hpp"
 #include "nx/render/render.hpp"
 #include "qilin/host/display.hpp"
@@ -245,6 +246,11 @@ struct Frame {
     // Readback buffers, and those of the slot's last use kept for reuse (making and freeing memory costs the driver
     // far more than the copies; the sizes repeat from frame to frame).
     std::vector<PoolBuffer> staging, staging_spare;
+    PoolBuffer camera_motion_probe;
+    uint64_t camera_motion_frame = 0;
+    std::array<float, 16> camera_motion_transform{};
+    float camera_motion_x = 0, camera_motion_y = 0;
+    bool camera_motion_has_history = false;
     std::vector<GpuImage> retired;
     std::vector<VkPipeline> retired_pipelines;
     std::vector<Program> retired_programs;
@@ -347,6 +353,16 @@ private:
     // Replay (renderer.cpp)
     void run(const Work& w, uint64_t ticket);
     void replay(const Command& c);
+    void capture_scene(const SceneCapture& scene);
+    void set_scene_depth(TextureId depth);
+    void apply_fsr3(const SceneCapture& scene, Texture& color, Texture& depth, bool reset);
+    bool generate_fsr3_frame(GpuImage& with_hud);
+    void restore_fsr3_target();
+    bool init_camera_motion();
+    bool init_object_motion();
+    void refine_scene_motion(GpuImage& color, VkImageView color_view, bool reset);
+    bool record_camera_motion(Texture& depth, const float* reprojection);
+    void report_camera_motion(Frame& frame);
     bool begin_pass();
     void end_pass();
     VkRect2D clear_rect() const;
@@ -440,6 +456,35 @@ private:
     bool stats_on_ = false;
     bool trace_on_ = false;  // TOAD_RENDER_TRACE
     uint64_t traced_ = 0, traced_present_ = 0, presents_seen_ = 0;
+    struct CapturedView {
+        SceneCapture scene;
+        uint64_t frame = 0;
+        uint32_t width = 0, height = 0;
+        bool minus_w = false;
+    };
+    std::map<uint32_t, CapturedView> captured_views_;
+    Fsr3Config fsr3_ = fsr3_config();
+    bool fsr3_initialized_ = false, fsr3_ready_ = false;
+    TextureId jittered_depth_ = 0;
+    float jitter_x_ = 0, jitter_y_ = 0;
+    uint64_t fsr3_last_ns_ = 0, fsr3_frame_ = 0;
+    GpuImage fsr3_input_, fsr3_output_, fsr3_hudless_, fsr3_generated_;
+    GpuImage fsr3_original_, fsr3_composite_;
+    TextureId fsr3_redirect_ = 0;
+    SceneCapture fsr3_scene_;
+    float fsr3_dx_ = 0, fsr3_dy_ = 0, fsr3_dt_ms_ = 16.667f;
+    bool fsr3_reset_ = true, fsr3_fg_checked_ = false;
+    uint64_t fsr3_last_generated_ = 0;
+    GpuImage camera_motion_;
+    VkDescriptorSetLayout camera_motion_set_ = VK_NULL_HANDLE;
+    VkPipelineLayout camera_motion_layout_ = VK_NULL_HANDLE;
+    VkPipeline camera_motion_pipeline_ = VK_NULL_HANDLE;
+    bool camera_motion_checked_ = false;
+    GpuImage previous_scene_color_;
+    VkDescriptorSetLayout object_motion_set_ = VK_NULL_HANDLE;
+    VkPipelineLayout object_motion_layout_ = VK_NULL_HANDLE;
+    VkPipeline object_motion_pipeline_ = VK_NULL_HANDLE;
+    bool object_motion_checked_ = false;
     std::unordered_map<TextureId, Texture> feedback_copies_;  // by target: what draws sampling their target read
     Texture* feedback_copy(TextureId id);
     std::vector<TextureId> watch_;  // TOAD_RENDER_WATCH

@@ -10,6 +10,7 @@
 #include "nx/game/hooks.h"
 #include "nx/game/pacing.h"
 #include "nx/game/view.h"
+#include "nx/scene_capture.hpp"
 
 namespace nx::game {
 
@@ -48,6 +49,7 @@ struct InstallReport {
 // Monotonic nanoseconds; steady_clock unless a test gives its own.
 using Clock = uint64_t (*)();
 InstallReport install_hooks(Clock clock = nullptr);
+void set_scene_capture(SceneCaptureFn capture);  // set on the game thread before boot
 
 // Mouse motion in counts (the platform layer's relative motion), taken by the next logic step.
 void add_mouse_motion(float dx, float dy);

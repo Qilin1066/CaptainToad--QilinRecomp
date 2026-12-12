@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <nx/cpu.h>
+#include <nx/fsr3_config.hpp>
 #include <nx/module.h>
 #include <nx/runtime.h>
 
@@ -64,9 +65,17 @@ enum Hook : int {
     kStressBufferX,
     kStressBufferY,
     kRenderVariables,
+    kUpdateViewGpu,
+    kHdrComposeDraw,
     kHookCount,
 };
 std::array<Fn, kHookCount> g_orig{};
+SceneCaptureFn g_scene_capture = nullptr;
+struct SceneView {
+    SceneCapture capture;
+    uint64_t projection = 0;
+};
+std::array<SceneView, 32> g_scene_views;
 void samplers_frame();  // (the samplers section)
 
 Settings g_frame_settings;  // the settings of the frame being made (procFrame_ takes them)
@@ -414,6 +423,7 @@ uint64_t g_framework = 0;  // the framework (initializeGraphicsSystem's)
 
 // al::GameFrameworkNx::procFrame_(): one host frame (the task manager's calc, then the draw, then present).
 void hook_proc_frame(CPU& c) {
+    if (g_scene_capture) g_scene_views = {};
     {
         std::lock_guard lk(g_settings_lock);
         g_frame_settings = g_settings;
@@ -755,7 +765,10 @@ void stress_buffer_size(CPU& c, Hook slot, bool x) {
     const uint32_t native = x ? (docked ? 1920u : 1280u) : (docked ? 1080u : 720u);
     const uint32_t frame = x ? fb.width : fb.height;
     const int32_t game = int32_t(uint32_t(c.x[0]));
-    const int32_t size = scene_buffer_size(game, native, frame);
+    int32_t size = scene_buffer_size(game, native, frame);
+    static const float ratio = fsr3_config().ratio;
+    if (ratio > 1 && size > 0)
+        size = std::min(size, std::max(8, int32_t(float(frame) / ratio) & ~7));
     if (size != game) {
         static std::atomic<int> said{0};
         if (said.fetch_add(1, std::memory_order_relaxed) < 4)
@@ -772,13 +785,60 @@ void hook_stress_buffer_y(CPU& c) { stress_buffer_size(c, kStressBufferY, false)
 // the smaller of that and the stress director's size. A viewport of the whole screen is the frame buffer's size
 // here, so the scene can follow the frame buffer (the mirror's views, of other sizes, stay).
 void hook_render_variables(CPU& c) {
+    const uint64_t variables = c.x[0];
+    const uint32_t view = uint32_t(c.x[4]);
     const uint32_t w = uint32_t(c.x[5]), h = uint32_t(c.x[6]);
     const DisplayPlan* fb = w == 1920 && h == 1080 ? &g_display : w == 1280 && h == 720 ? &g_handheld : nullptr;
     if (fb && fb->width > w && fb->height > h) {
         c.x[5] = fb->width;
         c.x[6] = fb->height;
     }
+    const uint32_t output_width = uint32_t(c.x[5]), output_height = uint32_t(c.x[6]);
     g_orig[kRenderVariables](c);
+    if (g_scene_capture && fb && view < g_scene_views.size()) {
+        // allocDepthBuffer saves the allocator's TextureData at +0x3c0.
+        const uint64_t texture = ld<uint64_t>(variables + 0x3c0);
+        auto& scene = g_scene_views[view].capture;
+        scene.depth = guest_ptr(texture) ? texture + 0x58 : 0;
+        scene.output_width = output_width;
+        scene.output_height = output_height;
+        if (view == 0 && scene.depth) g_scene_capture(scene, ScenePhase::depth);
+    }
+}
+
+void hook_update_view_gpu(CPU& c) {
+    const uint32_t view = uint32_t(c.x[1]);
+    const uint64_t camera = c.x[2], projection = c.x[3];
+    g_orig[kUpdateViewGpu](c);
+    if (!g_scene_capture || view >= g_scene_views.size() || !guest_ptr(camera) || !guest_ptr(projection)) return;
+    SceneView& s = g_scene_views[view];
+    s = {};
+    s.capture.view = view;
+    std::memcpy(s.capture.camera.data(), reinterpret_cast<const void*>(camera + 8), sizeof s.capture.camera);
+    s.projection = projection;
+}
+
+void hook_hdr_compose_draw(CPU& c) {
+    const uint32_t view = uint32_t(c.x[1]);
+    const uint64_t target = c.x[2];
+    SceneCapture scene;
+    if (g_scene_capture && view < g_scene_views.size() && guest_ptr(target)) {
+        SceneView& s = g_scene_views[view];
+        const uint64_t color = ld<uint64_t>(target + 0x20);
+        if (s.projection && s.capture.depth && guest_ptr(color)) {
+            scene = s.capture;
+            scene.color = color + 0x58;  // the NVNtexture embedded in the first agl colour attachment
+            std::memcpy(scene.projection.data(), reinterpret_cast<const void*>(s.projection + 0x0c),
+                        sizeof scene.projection);
+            scene.near_plane = ld<float>(s.projection + 0x98);
+            scene.far_plane = ld<float>(s.projection + 0x9c);
+            scene.fov_y = ld<float>(s.projection + 0xa0);
+            s = {};
+            g_scene_capture(scene, ScenePhase::begin_composite);
+        }
+    }
+    g_orig[kHdrComposeDraw](c);
+    if (scene.color) g_scene_capture(scene, ScenePhase::end_composite);
 }
 
 // al::GameFrameworkNx::initAgl(heap, virtual w, h, docked w, h, handheld w, h): the docked and handheld frame buffers
@@ -1110,9 +1170,13 @@ constexpr OverrideSpec kOverrides[] = {
     {"stressBufferSizeX", kStressBufferX, &hook_stress_buffer_x},
     {"stressBufferSizeY", kStressBufferY, &hook_stress_buffer_y},
     {"renderVariablesCtor", kRenderVariables, &hook_render_variables},
+    {"updateViewGpu", kUpdateViewGpu, &hook_update_view_gpu},
+    {"hdrComposeDraw", kHdrComposeDraw, &hook_hdr_compose_draw},
 };
 
 }  // namespace
+
+void set_scene_capture(SceneCaptureFn capture) { g_scene_capture = capture; }
 
 void set_settings(const Settings& s) {
     std::lock_guard lk(g_settings_lock);

@@ -17,6 +17,7 @@
 // next present: the game may draw into its window texture again at once.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -25,10 +26,13 @@
 #include <utility>
 
 #include "nx/pacing/pacing.hpp"
+#include "fsr3/fsr3_upscale.hpp"
+#include "fsr3/fsr3_fg.hpp"
 #include "nx/render/present.hpp"
 #include "pipeline_store.hpp"
 #include "render_internal.hpp"
 #include "replayer.hpp"
+#include "scene_motion.hpp"
 
 namespace nx::render::detail {
 
@@ -189,6 +193,10 @@ Replayer::~Replayer() {
         t.dirty = t.uploadable;  // made again, from guest memory, after the next attach
     }
     for (GpuImage& img : shown_) destroy_image(img);
+    if (fsr3_fg_checked_) qilin::host::fsr3_fg_shutdown();
+    if (fsr3_initialized_) qilin::host::fsr3_upscale_shutdown();
+    for (GpuImage* img : {&fsr3_input_, &fsr3_output_, &fsr3_hudless_, &fsr3_generated_, &fsr3_original_, &fsr3_composite_})
+        destroy_image(*img);
     for (auto& [id, t] : feedback_copies_) destroy_image(t.gpu);
     feedback_copies_.clear();
     destroy_pipeline_objects();
@@ -283,7 +291,7 @@ void Replayer::submit_frame(uint64_t ticket) {
     end_pass();
     Frame& f = *cur_;
     copy_back_targets();
-    if (!f.write_backs.empty() || !f.target_backs.empty()) {  // shader writes visible to the host once the fence is signalled
+    if (!f.write_backs.empty() || !f.target_backs.empty() || f.camera_motion_probe) {
         auto mb = vk<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
         mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -312,6 +320,7 @@ void Replayer::submit_frame(uint64_t ticket) {
 
 void Replayer::reap(Frame& f) {
     timing_->reaped(size_t(&f - frames_.data()));
+    if (f.camera_motion_probe) report_camera_motion(f);
     // What the shaders wrote, into guest memory before anyone waiting on the frame goes on (in recorded order).
     for (const Frame::WriteBack& w : f.write_backs) std::memcpy(w.guest, w.data, w.size);
     f.write_backs.clear();
@@ -810,6 +819,8 @@ void Replayer::replay(const Command& c) {
                    },
                    [&](const ClearColor& cc) { clear_color(cc); },
                    [&](const ClearDepthStencil& cd) { clear_depth_stencil(cd); },
+                   [&](const SceneCapture& s) { capture_scene(s); },
+                   [&](const SceneDepth& s) { set_scene_depth(s.texture); },
                    [&](const SetViewport& v) { viewport_ = v, viewport_set_ = true; },
                    [&](const SetScissor& s) { scissor_ = s.rect; },
                    [&](const CopyTexture& cp) { copy(cp); },
@@ -817,6 +828,375 @@ void Replayer::replay(const Command& c) {
                    [&](const auto&) { state(c); },  // draw state, bindings, draws (draw.cpp)
                },
                c);
+}
+
+void Replayer::set_scene_depth(TextureId depth) {
+    if (!fsr3_.enabled()) return;
+    if (!camera_motion_checked_) init_camera_motion();
+    if (!camera_motion_pipeline_) return;
+    if (!fsr3_initialized_) {
+        qilin::host::fsr3_upscale_init({gpu_.physical, gpu_.device, store_->cache(), gpu_.fsr3_storage_images});
+        fsr3_initialized_ = true;
+        fsr3_ready_ = qilin::host::fsr3_upscale_available() &&
+                      (optimal_features(gpu_, VK_FORMAT_R16G16B16A16_SFLOAT) & VK_FORMAT_FEATURE_BLIT_SRC_BIT);
+        if (!fsr3_ready_) std::fprintf(stderr, "fsr3: required Vulkan formats or features are unavailable\n");
+    }
+    if (!fsr3_ready_) return;
+    jittered_depth_ = depth;
+    const int phases = int(8 * fsr3_.ratio * fsr3_.ratio);
+    qilin::host::fsr3_upscale_jitter(int32_t(presents_seen_ % 4096), phases, &jitter_x_, &jitter_y_);
+}
+
+void Replayer::capture_scene(const SceneCapture& scene) {
+    const auto color = textures().find(scene.color);
+    const auto depth = textures().find(scene.depth);
+    if (color == textures().end() || depth == textures().end()) return;
+    const GpuImage& c = color->second.gpu;
+    const GpuImage& d = depth->second.gpu;
+    if (!c || !d || c.samples != VK_SAMPLE_COUNT_1_BIT ||
+        d.samples != VK_SAMPLE_COUNT_1_BIT || !(d.aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
+    const bool minus_w = inbox().depth_mode.load(std::memory_order_relaxed) == 0;
+    const uint64_t frame = presents_seen_ + 1;
+    CapturedView& previous = captured_views_[scene.view];
+    const auto motion = previous.frame && previous.frame + 1 == frame && previous.width == d.width &&
+                                previous.height == d.height && previous.minus_w == minus_w
+                            ? scene_reprojection(scene, previous.scene, d.width, d.height, minus_w)
+                            : std::nullopt;
+    const bool first_capture = previous.frame != frame;
+    const bool reset = !motion || previous.scene.color != scene.color ||
+                       std::abs(previous.scene.fov_y - scene.fov_y) > 0.04f || fsr3_frame_ + 1 != frame;
+    previous = {scene, frame, d.width, d.height, minus_w};
+
+    // Restrict the work to the main view. Other views need their own motion image and history.
+    const bool have_motion = scene.view == 0 && first_capture &&
+                             record_camera_motion(depth->second, motion ? motion->data() : nullptr);
+    if (have_motion && fsr3_ready_ && scene.depth == jittered_depth_) {
+        apply_fsr3(scene, color->second, depth->second, reset);
+        jittered_depth_ = 0;
+    }
+    if (have_motion && fsr3_.trace && !(presents_seen_ % 120) &&
+        (d.format == VK_FORMAT_D32_SFLOAT || d.format == VK_FORMAT_D32_SFLOAT_S8_UINT)) {
+        barrier(camera_motion_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        cur_->camera_motion_probe = host_buffer(8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+        cur_->camera_motion_frame = frame;
+        cur_->camera_motion_x = float(d.width / 2) + 0.5f;
+        cur_->camera_motion_y = float(d.height / 2) + 0.5f;
+        cur_->camera_motion_has_history = motion.has_value();
+        if (motion) cur_->camera_motion_transform = *motion;
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageOffset = {int32_t(d.width / 2), int32_t(d.height / 2), 0};
+        region.imageExtent = {1, 1, 1};
+        vkCmdCopyImageToBuffer(cur_->cmd, camera_motion_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               cur_->camera_motion_probe.buffer, 1, &region);
+        barrier(camera_motion_, VK_IMAGE_LAYOUT_GENERAL);
+
+        GpuImage& depth_image = depth->second.gpu;
+        const VkImageLayout saved = depth_image.layout;
+        barrier(depth_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        region.bufferOffset = 4;
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        vkCmdCopyImageToBuffer(cur_->cmd, depth_image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               cur_->camera_motion_probe.buffer, 1, &region);
+        barrier(depth_image, saved);
+    }
+
+    if (fsr3_.trace && !(presents_seen_ % 120)) {
+        std::fprintf(stderr,
+                     "fsr3: frame %llu view %u scene %llx %ux%u vk %d, depth %llx vk %d, near %g far %g fov %g,"
+                     " clip %s, camera history %s\n",
+                     static_cast<unsigned long long>(frame), scene.view, static_cast<unsigned long long>(scene.color),
+                     c.width, c.height, int(c.format), static_cast<unsigned long long>(scene.depth), int(d.format),
+                     scene.near_plane, scene.far_plane, scene.fov_y, minus_w ? "-1..1" : "0..1",
+                     motion ? "paired" : "reset");
+
+    }
+}
+
+void Replayer::apply_fsr3(const SceneCapture& scene, Texture& color, Texture& depth, bool reset) {
+    GpuImage& src = color.gpu;
+    GpuImage& z = depth.gpu;
+    if (!(optimal_features(gpu_, src.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT) ||
+        !(std::isfinite(scene.near_plane) && std::isfinite(scene.far_plane) && std::isfinite(scene.fov_y)) ||
+        scene.near_plane <= 0 || scene.far_plane <= scene.near_plane || scene.fov_y <= 0) return;
+    const uint32_t w = std::max(src.width, scene.output_width), h = std::max(src.height, scene.output_height);
+    const VkImageView depth_view = sample_view(depth, {}, nx::gpu::kSampler2D, false);
+    if (!depth_view) return;
+    const bool resize = src.width != w || src.height != h;
+    if (resize && (!fsr3_composite_ || fsr3_composite_.width != w || fsr3_composite_.height != h ||
+                   fsr3_composite_.format != src.format)) {
+        retire(fsr3_composite_);
+        fsr3_composite_ = make_image(src.format, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, w, h, 1, 1, 1, true);
+    }
+    if (resize && !(fsr3_composite_.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return;
+    if (!fsr3_output_ || fsr3_output_.width != w || fsr3_output_.height != h) {
+        retire(fsr3_output_);
+        fsr3_output_ = make_image(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2,
+                                  w, h, 1, 1, 1, false);
+    }
+    if (!(fsr3_output_.usage & VK_IMAGE_USAGE_STORAGE_BIT)) return;
+    const VkImageLayout color_layout = src.layout, depth_layout = z.layout;
+    VkImageView color_view = VK_NULL_HANDLE;
+    if (src.width == z.width && src.height == z.height) {
+        color_view = sample_view(color, {}, nx::gpu::kSampler2D, false);
+        if (!color_view) return;
+        barrier(src, VK_IMAGE_LAYOUT_GENERAL);
+    } else {
+        if (!(optimal_features(gpu_, src.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT)) return;
+        if (!fsr3_input_ || fsr3_input_.width != z.width || fsr3_input_.height != z.height ||
+            fsr3_input_.format != src.format) {
+            retire(fsr3_input_);
+            fsr3_input_ = make_image(src.format, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, z.width, z.height, 1, 1, 1, false);
+        }
+        if (!(fsr3_input_.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return;
+        barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        barrier(fsr3_input_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageBlit blit{};
+        blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = {int32_t(src.width), int32_t(src.height), 1};
+        blit.dstOffsets[1] = {int32_t(z.width), int32_t(z.height), 1};
+        vkCmdBlitImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fsr3_input_.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        barrier(fsr3_input_, VK_IMAGE_LAYOUT_GENERAL);
+        color_view = fsr3_input_.view;
+    }
+    refine_scene_motion(src.width == z.width && src.height == z.height ? src : fsr3_input_, color_view, reset);
+    barrier(z, VK_IMAGE_LAYOUT_GENERAL);
+    barrier(fsr3_output_, VK_IMAGE_LAYOUT_GENERAL);
+    const uint64_t now = steady_ns();
+    const float dt = fsr3_last_ns_ ? std::clamp(float(double(now - fsr3_last_ns_) / 1e6), 1.0f, 100.0f) : 16.667f;
+    const qilin::host::Fsr3UpscaleInput input{color_view, depth_view, camera_motion_.view, fsr3_output_.view,
+                                             z.width, z.height, w, h, jitter_x_, jitter_y_,
+                                             dt, scene.near_plane, scene.far_plane, scene.fov_y, reset, true};
+    if (qilin::host::fsr3_upscale_record(cur_->cmd, input)) {
+        barrier(fsr3_output_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        GpuImage& dst = resize ? fsr3_composite_ : src;
+        barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageBlit blit{};
+        blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = blit.dstOffsets[1] = {int32_t(w), int32_t(h), 1};
+        vkCmdBlitImage(cur_->cmd, fsr3_output_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        fsr3_last_ns_ = now;
+        fsr3_frame_ = presents_seen_ + 1;
+        fsr3_scene_ = scene;
+        fsr3_dx_ = jitter_x_;
+        fsr3_dy_ = jitter_y_;
+        fsr3_dt_ms_ = dt;
+        fsr3_reset_ = reset;
+        if (fsr3_.trace && !(presents_seen_ % 120)) {
+            if (z.width == w && z.height == h)
+                std::fprintf(stderr, "fsr3: applied temporal AA at %ux%u\n", w, h);
+            else
+                std::fprintf(stderr, "fsr3: applied temporal upscaling %ux%u -> %ux%u\n", z.width, z.height, w, h);
+        }
+        if (resize) {
+            barrier(src, color_layout);
+            fsr3_original_ = std::exchange(src, std::exchange(fsr3_composite_, {}));
+            fsr3_redirect_ = scene.color;
+        }
+    }
+    barrier(src, color_layout);
+    barrier(z, depth_layout);
+}
+
+void Replayer::refine_scene_motion(GpuImage& color, VkImageView color_view, bool reset) {
+    if (!(optimal_features(gpu_, color.format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) return;
+    if (!object_motion_checked_ && !init_object_motion()) {
+        std::fprintf(stderr, "fsr3: object motion shader unavailable, using camera motion\n");
+        return;
+    }
+    if (!object_motion_pipeline_) return;
+
+    GpuImage& previous = previous_scene_color_;
+    if (!previous || previous.width != color.width || previous.height != color.height || previous.format != color.format) {
+        retire(previous);
+        previous = make_image(color.format, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, color.width, color.height, 1, 1, 1, false);
+        reset = true;
+    }
+    if (!(previous.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return;
+    const VkCommandBuffer cmd = cur_->cmd;
+    if (!reset) {
+        SamplerDesc linear;
+        linear.min_filter = linear.mag_filter = 1;
+        linear.wrap_s = linear.wrap_t = linear.wrap_r = 7;
+        const VkDescriptorImageInfo images[] = {
+            {sampler(SamplerDesc{}), color_view, VK_IMAGE_LAYOUT_GENERAL},
+            {sampler(linear), previous.view, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, camera_motion_.view, VK_IMAGE_LAYOUT_GENERAL},
+        };
+        const VkDescriptorSet set = allocate_set(object_motion_set_);
+        VkWriteDescriptorSet writes[3]{};
+        for (uint32_t i = 0; i < 3; ++i) {
+            writes[i] = vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+            writes[i].dstSet = set;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = i == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[i].pImageInfo = &images[i];
+        }
+        vkUpdateDescriptorSets(gpu_.device, uint32_t(std::size(writes)), writes, 0, nullptr);
+        const float jitter[] = {fsr3_dx_ - jitter_x_, fsr3_dy_ - jitter_y_};
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, object_motion_pipeline_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, object_motion_layout_, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, object_motion_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof jitter, jitter);
+        vkCmdDispatch(cmd, (color.width + 7) / 8, (color.height + 7) / 8, 1);
+        barrier(camera_motion_, VK_IMAGE_LAYOUT_GENERAL);
+        if (fsr3_.trace && !(presents_seen_ % 120))
+            std::fprintf(stderr, "fsr3: refined motion from consecutive scene images at %ux%u\n", color.width, color.height);
+    }
+    barrier(color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    barrier(previous, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy copy{};
+    copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.extent = {color.width, color.height, 1};
+    vkCmdCopyImage(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, previous.image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    barrier(color, VK_IMAGE_LAYOUT_GENERAL);
+    barrier(previous, VK_IMAGE_LAYOUT_GENERAL);
+}
+
+void Replayer::restore_fsr3_target() {
+    if (!fsr3_redirect_) return;
+    const auto target = textures().find(std::exchange(fsr3_redirect_, 0));
+    if (target == textures().end()) {
+        retire(fsr3_original_);
+        return;
+    }
+    fsr3_composite_ = std::exchange(target->second.gpu, std::exchange(fsr3_original_, {}));
+}
+
+bool Replayer::generate_fsr3_frame(GpuImage& with_hud) {
+    using namespace qilin::host;
+    if (!fsr3_.generation || fsr3_frame_ != presents_seen_ || with_hud.format != VK_FORMAT_R8G8B8A8_UNORM) return false;
+    const auto found = textures().find(fsr3_scene_.depth);
+    if (found == textures().end()) return false;
+    Texture& depth = found->second;
+    const VkImageView depth_view = sample_view(depth, {}, nx::gpu::kSampler2D, false);
+    if (!depth_view) return false;
+    if (!fsr3_fg_checked_) {
+        fsr3_fg_checked_ = true;
+        std::string why;
+        if (!fsr3_fg_init(gpu_.physical, gpu_.device, store_->cache(), uint32_t(frames_.size()), &why))
+            std::fprintf(stderr, "fsr3: frame generation unavailable: %s\n", why.c_str());
+    }
+    if (!fsr3_fg_supported()) return false;
+
+    constexpr VkFormat srgb = VK_FORMAT_R8G8B8A8_SRGB;
+    constexpr VkFormat encoded = VK_FORMAT_R8G8B8A8_UNORM;
+    const uint32_t w = with_hud.width, h = with_hud.height;
+    if (!fsr3_hudless_ || fsr3_hudless_.width != w || fsr3_hudless_.height != h) {
+        retire(fsr3_hudless_);
+        retire(fsr3_generated_);
+        fsr3_hudless_ = make_image(srgb, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, w, h, 1, 1, 1, false);
+        fsr3_generated_ = make_image(encoded, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, w, h, 1, 1, 1, false);
+        fsr3_last_generated_ = 0;
+    }
+    if (!(fsr3_hudless_.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(fsr3_generated_.usage & VK_IMAGE_USAGE_STORAGE_BIT))
+        return false;
+    // The scene was linear before the window pass. Encode it like that pass and sample its stored bytes,
+    // because the other input (the window image) already contains sRGB-encoded colour.
+    VkImageView& hudless_view = fsr3_hudless_.views[0];
+    if (!hudless_view) {
+        auto info = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+        info.image = fsr3_hudless_.image;
+        info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        info.format = encoded;
+        info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(gpu_.device, &info, nullptr, &hudless_view) != VK_SUCCESS) return false;
+    }
+
+    const bool reset = fsr3_reset_ || fsr3_last_generated_ + 1 != presents_seen_;
+    const Fsr3FgInput in{fsr3_hudless_.image, with_hud.image, fsr3_generated_.image,
+                         hudless_view, with_hud.view, fsr3_generated_.view, encoded, w, h, depth_view, camera_motion_.view,
+                         depth.gpu.width, depth.gpu.height, fsr3_dx_, fsr3_dy_, fsr3_scene_.near_plane,
+                         fsr3_scene_.far_plane, fsr3_scene_.fov_y, fsr3_dt_ms_, reset, presents_seen_,
+                         uint32_t(cur_ - frames_.data())};
+    if (fsr3_fg_needs_images(in)) wait_all();
+    barrier(fsr3_output_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    barrier(fsr3_hudless_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageBlit blit{};
+    blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {int32_t(fsr3_output_.width), int32_t(fsr3_output_.height), 1};
+    blit.dstOffsets[1] = {int32_t(w), int32_t(h), 1};
+    vkCmdBlitImage(cur_->cmd, fsr3_output_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, fsr3_hudless_.image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+
+    const VkImageLayout old_depth = depth.gpu.layout;
+    barrier(depth.gpu, VK_IMAGE_LAYOUT_GENERAL);
+    barrier(fsr3_hudless_, VK_IMAGE_LAYOUT_GENERAL);
+    barrier(with_hud, VK_IMAGE_LAYOUT_GENERAL);
+    barrier(fsr3_generated_, VK_IMAGE_LAYOUT_GENERAL);
+    const bool generated = fsr3_fg_record(cur_->cmd, in);
+    barrier(depth.gpu, old_depth);
+    barrier(with_hud, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    barrier(fsr3_generated_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    if (generated) {
+        fsr3_last_generated_ = presents_seen_;
+        if (fsr3_.trace && presents_seen_ % 120 == 1)
+            std::fprintf(stderr, "fsr3: frame generation recorded at %ux%u (%s)\n", w, h, reset ? "reset" : "interpolated");
+    }
+    return generated && !reset;
+}
+
+bool Replayer::record_camera_motion(Texture& depth, const float* reprojection) {
+    if (!camera_motion_checked_ && !init_camera_motion()) {
+        std::fprintf(stderr, "fsr3: camera motion compute unavailable on this device\n");
+        return false;
+    }
+    if (!camera_motion_pipeline_) return false;
+    const VkImageView depth_view = sample_view(depth, {}, nx::gpu::kSampler2D, false);
+    if (!depth_view || depth.gpu.layout == VK_IMAGE_LAYOUT_UNDEFINED) return false;
+    GpuImage& source = depth.gpu;
+    end_pass();
+    if (!camera_motion_ || camera_motion_.width != source.width || camera_motion_.height != source.height) {
+        retire(camera_motion_);
+        camera_motion_ = make_image(VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2,
+                                    source.width, source.height, 1, 1, 1, true);
+    }
+    if (!(camera_motion_.usage & VK_IMAGE_USAGE_STORAGE_BIT)) return false;
+
+    const VkImageLayout old_depth = source.layout;
+    barrier(source, VK_IMAGE_LAYOUT_GENERAL);
+    barrier(camera_motion_, VK_IMAGE_LAYOUT_GENERAL);
+    const VkDescriptorSet set = allocate_set(camera_motion_set_);
+    const VkDescriptorImageInfo images[] = {
+        {sampler(SamplerDesc{}), depth_view, VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, camera_motion_.view, VK_IMAGE_LAYOUT_GENERAL},
+    };
+    VkWriteDescriptorSet writes[2]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        writes[i] = vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[i].pImageInfo = &images[i];
+    }
+    vkUpdateDescriptorSets(gpu_.device, uint32_t(std::size(writes)), writes, 0, nullptr);
+    struct Push {
+        float rows[16];
+        uint32_t valid;
+        float unused;
+        float jitter[2];
+    } push{};
+    static_assert(sizeof(Push) == 80);
+    if (fsr3_ready_ && jittered_depth_) {
+        push.jitter[0] = jitter_x_;
+        push.jitter[1] = jitter_y_;
+    }
+    if (reprojection) {
+        std::memcpy(push.rows, reprojection, sizeof push.rows);
+        push.valid = 1;
+    }
+    const VkCommandBuffer cmd = cur_->cmd;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, camera_motion_pipeline_);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, camera_motion_layout_, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(cmd, camera_motion_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
+    vkCmdDispatch(cmd, (source.width + 7) / 8, (source.height + 7) / 8, 1);
+    barrier(camera_motion_, VK_IMAGE_LAYOUT_GENERAL);
+    barrier(source, old_depth);
+    return true;
 }
 
 Replayer::TargetExtent Replayer::target_view(Texture& texture, TargetView where) {
@@ -1064,6 +1444,7 @@ void Replayer::present(TextureId id, uint64_t ticket, uint64_t flip) {
                      static_cast<unsigned long long>(presents_seen_ + 1), static_cast<unsigned long long>(id),
                      static_cast<unsigned long long>(t->draws));
     ++presents_seen_;
+    jittered_depth_ = 0;
     t->draws = 0;
     if (profile_ns_) log_profile();
     GpuImage& src = t->gpu;
@@ -1098,10 +1479,31 @@ void Replayer::present(TextureId id, uint64_t ticket, uint64_t flip) {
     barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     record_dumps(presents_seen_);  // (this present's number)
     PresentFrame shown{dst.image, dst.view, dst.width, dst.height, format};
+    PresentFrame generated{};
+    const auto pace = pacing::inputs();
+    const float refresh = fsr3_.generation ? display_.refresh_rate() : 0;
+    const bool insert_frame = refresh > 0 && pace.frame_rate > 0 && refresh + 0.5f >= 2.0f * float(pace.frame_rate);
+    if ((insert_frame || (fsr3_.trace && !display_.sdl_window())) && generate_fsr3_frame(dst)) {
+        if (insert_frame) {
+            const auto& pic = fsr3_generated_;
+            generated = {pic.image, pic.view, pic.width, pic.height, pic.format};
+            if (g_present_filter) generated = g_present_filter(cur_->cmd, generated);
+        }
+    }
     if (g_present_filter) shown = g_present_filter(cur_->cmd, shown);  // (FXAA, the area downscale: runtime/post)
+    restore_fsr3_target();
     submit_frame(ticket);
-    // Without a display that paces the frames (set_present_at_flip), each goes to it at its flip.
-    if (flip && inbox().present_at_flip.load(std::memory_order_relaxed)) {
+    if (generated.image) {
+        const uint64_t half = uint64_t(0.5e9 / pace.frame_rate);
+        if (flip > half && steady_ns() < flip - half) pacing::sleep_until(flip - half);
+        display_.present_image(generated.image, generated.view, generated.width, generated.height,
+                               float(dst.width) / float(dst.height), generated.height);
+        if (fsr3_.trace && presents_seen_ % 120 == 1)
+            std::fprintf(stderr, "fsr3: presented interpolated frame at base %g FPS on a %g Hz display\n",
+                         double(pace.frame_rate), double(refresh));
+    }
+    // Keep generated and game frames half a period apart even on a faster FIFO swapchain.
+    if (flip && (generated.image || inbox().present_at_flip.load(std::memory_order_relaxed))) {
         const uint64_t t0 = steady_ns();
         if (t0 < flip) {
             pacing::sleep_until(flip);

@@ -94,7 +94,7 @@ fill() {
 add_licences() {
     lic=$1; build=$2; src=$3
     mkdir -p "$lic/$PACKAGE" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk" \
-             "$lic/AMD FidelityFX FSR 1" "$lic/SMAA"
+             "$lic/AMD FidelityFX FSR 1" "$lic/AMD FidelityFX FSR 3" "$lic/SMAA"
     cp "$src/LICENSE" "$lic/$PACKAGE/LICENSE.txt"
     cp "$build/_deps/sdl3-src/LICENSE.txt" "$lic/SDL3/"
     imgui=$(sed -n 's/^FETCHCONTENT_SOURCE_DIR_IMGUI:PATH=//p' "$build/CMakeCache.txt")
@@ -103,6 +103,7 @@ add_licences() {
     cp "$build/_deps/vulkanheaders-src/LICENSE.md" "$lic/Vulkan-Headers/" 2>/dev/null || cp "$build/_deps/vulkanheaders-src/LICENSE"* "$lic/Vulkan-Headers/"
     cp "$build/_deps/volk-src/LICENSE.md" "$lic/volk/"
     cp "$build/_deps/qilin_post/fsr1/license.txt" "$lic/AMD FidelityFX FSR 1/LICENSE.txt"
+    cp "$src/third_party/fsr3/LICENSE.txt" "$lic/AMD FidelityFX FSR 3/LICENSE.txt"
     cp "$build/_deps/qilin_post/smaa/LICENSE.txt" "$lic/SMAA/LICENSE.txt"
     game_licences "$lic" "$build" "$src"
     printf '%s\n' "$EXTRA_LICENCES" | while IFS= read -r f; do

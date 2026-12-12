@@ -705,12 +705,24 @@ void Menu::display_page() {
     ImGui::SameLine();
     ImGui::Checkbox("Area downscaling", &s_.area_downscale);
     tooltip("A picture drawn larger than the window is shrunk by averaging (off: bilinear).");
+    static constexpr std::array<const char*, 5> kFsr3 = {"Off", "Native AA", "Quality", "Balanced", "Performance"};
+    ImGui::BeginDisabled(!display_.gpu().fsr3_storage_images);
+    choice("FSR 3", s_.fsr3_mode, kFsr3);
+    tooltip("Temporal anti-aliasing or upscaling. Takes effect on restart.");
+    ImGui::BeginDisabled(s_.fsr3_mode == Fsr3Mode::off);
+    ImGui::Checkbox("FSR 3 frame generation", &s_.fsr3_frame_generation);
+    tooltip("Set the frame cap to half the display refresh rate, such as 30 FPS on a 60 Hz display. Takes effect on restart.");
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    const bool use_fsr3 = s_.fsr3_mode != Fsr3Mode::off && display_.gpu().fsr3_storage_images;
     // One anti-aliasing at most: a single choice.
     static constexpr std::array<const char*, 3> kAntiAliasing = {"Off", "FXAA (cheap)", "SMAA 1x"};
+    ImGui::BeginDisabled(use_fsr3);
     choice("Anti-aliasing", s_.anti_aliasing, kAntiAliasing);
     ImGui::SameLine();
     ImGui::BeginDisabled(s_.anti_aliasing == AntiAliasing::off);
     ImGui::Checkbox("Over the HUD too", &s_.aa_ui);
+    ImGui::EndDisabled();
     ImGui::EndDisabled();
     {
         static constexpr unsigned kLevels[] = {0, 2, 4, 8, 16};
@@ -720,10 +732,10 @@ void Menu::display_page() {
             if (kLevels[i] == s_.anisotropic_filtering) pick = i;
         if (ImGui::Combo("Anisotropic filtering", &pick, kNames.data(), 5)) s_.anisotropic_filtering = kLevels[pick];
     }
-    ImGui::BeginDisabled(!display_.fsr_available());
+    ImGui::BeginDisabled(use_fsr3 || !display_.fsr_available());
     ImGui::Checkbox("FSR 1", &s_.fsr);
     ImGui::EndDisabled();
-    ImGui::BeginDisabled(!s_.fsr);
+    ImGui::BeginDisabled(use_fsr3 || !s_.fsr);
     percent("FSR sharpness", s_.sharpness, 0, 100);
     ImGui::EndDisabled();
     ImGui::Checkbox("Vsync", &s_.vsync);

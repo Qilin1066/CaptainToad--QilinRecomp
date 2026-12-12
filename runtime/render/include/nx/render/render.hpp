@@ -7,6 +7,8 @@
 // owns the Display and calls Renderer::pump() in its loop, which replays what was submitted, in order, and presents.
 #include <array>
 #include <cstdint>
+
+#include <nx/scene_capture.hpp>
 #include <memory>
 #include <span>
 #include <variant>
@@ -336,6 +338,10 @@ struct ClearTexture {
     uint32_t mask = 0xF;             // NVNclearColorMask: r 1, g 2, b 4, a 8
 };
 
+struct SceneDepth {
+    TextureId texture = 0;
+};
+
 using Command = std::variant<SetRenderTargets, ClearColor, ClearDepthStencil, SetViewport, SetScissor, CopyTexture,
                              BindProgram, BindUniformBuffer, BindStorageBuffer, UpdateUniformBuffer, SetTexturePool,
                              SetSamplerPool, BindTexture, BindImage, BindVertexBuffer, SetVertexAttribs,
@@ -343,7 +349,7 @@ using Command = std::variant<SetRenderTargets, ClearColor, ClearDepthStencil, Se
                              SetMultisample, SetBlendColor, SetDepthBias, SetStencilValues, SetLineWidth, SetPointSize,
                              SetDepthRange, SetPrimitiveRestart, Draw, DrawIndexed, DrawIndirect, DrawIndexedIndirect,
                              Dispatch, DispatchIndirect, Barrier, ClearTexture, SetDepthClamp, SetRasterizerDiscard,
-                             SetAlphaRef>;
+                             SetAlphaRef, SceneCapture, SceneDepth>;
 
 struct CommandList {
     std::vector<Command> commands;

@@ -27,6 +27,8 @@
 
 #if TOAD_GAME
 #include <nx/game/overrides.h>
+#include <nx/fsr3_config.hpp>
+#include "nvn/scene_capture.hpp"
 #endif
 #if TOAD_FONT
 #include <nx/font/hle.h>
@@ -241,6 +243,8 @@ void boot(void*) {
 #if TOAD_GAME
     // The engine's sites (runtime/game): in the dispatch table before any of the game's code runs.
     game::install_hooks();
+    const Fsr3Config fsr = fsr3_config();
+    if (fsr.enabled() || fsr.trace) game::set_scene_capture(nvn::capture_scene);
 #endif
 
     uint64_t tdata = 0, tdata_end = 0;

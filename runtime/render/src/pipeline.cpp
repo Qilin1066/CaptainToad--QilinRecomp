@@ -358,8 +358,86 @@ void Replayer::make_builtins() {
     check(vkCreatePipelineLayout(gpu_.device, &li, nullptr, &clear_layout_), "vkCreatePipelineLayout");
 }
 
+bool Replayer::init_camera_motion() {
+    camera_motion_checked_ = true;
+    if (!gpu_.fsr3_storage_images ||
+        !(optimal_features(gpu_, VK_FORMAT_R16G16_SFLOAT) & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) return false;
+
+    uint32_t count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu_.physical, &count, nullptr);
+    std::vector<VkQueueFamilyProperties> families(count);
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu_.physical, &count, families.data());
+    if (gpu_.family >= count || !(families[gpu_.family].queueFlags & VK_QUEUE_COMPUTE_BIT)) return false;
+
+    const VkDescriptorSetLayoutBinding bindings[] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    auto set = vk<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+    set.bindingCount = uint32_t(std::size(bindings));
+    set.pBindings = bindings;
+    if (vkCreateDescriptorSetLayout(gpu_.device, &set, nullptr, &camera_motion_set_) != VK_SUCCESS) return false;
+    const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, 20 * sizeof(float)};
+    auto layout = vk<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+    layout.setLayoutCount = layout.pushConstantRangeCount = 1;
+    layout.pSetLayouts = &camera_motion_set_;
+    layout.pPushConstantRanges = &push;
+    if (vkCreatePipelineLayout(gpu_.device, &layout, nullptr, &camera_motion_layout_) != VK_SUCCESS) return false;
+    const VkShaderModule shader = module(gpu_, kSceneMotionComp);
+    if (!shader) return false;
+    auto pipeline = vk<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
+    pipeline.stage = vk<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+    pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pipeline.stage.module = shader;
+    pipeline.stage.pName = "main";
+    pipeline.layout = camera_motion_layout_;
+    const VkResult made = vkCreateComputePipelines(gpu_.device, store_->cache(), 1, &pipeline, nullptr,
+                                                   &camera_motion_pipeline_);
+    vkDestroyShaderModule(gpu_.device, shader, nullptr);
+    return made == VK_SUCCESS;
+}
+
+bool Replayer::init_object_motion() {
+    object_motion_checked_ = true;
+    const VkDescriptorSetLayoutBinding bindings[] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    };
+    auto set = vk<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+    set.bindingCount = uint32_t(std::size(bindings));
+    set.pBindings = bindings;
+    if (vkCreateDescriptorSetLayout(gpu_.device, &set, nullptr, &object_motion_set_) != VK_SUCCESS) return false;
+    const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, 2 * sizeof(float)};
+    auto layout = vk<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+    layout.setLayoutCount = layout.pushConstantRangeCount = 1;
+    layout.pSetLayouts = &object_motion_set_;
+    layout.pPushConstantRanges = &push;
+    if (vkCreatePipelineLayout(gpu_.device, &layout, nullptr, &object_motion_layout_) != VK_SUCCESS) return false;
+    const VkShaderModule shader = module(gpu_, kSceneObjectMotionComp);
+    if (!shader) return false;
+    auto pipeline = vk<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
+    pipeline.stage = vk<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+    pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    pipeline.stage.module = shader;
+    pipeline.stage.pName = "main";
+    pipeline.layout = object_motion_layout_;
+    const VkResult made = vkCreateComputePipelines(gpu_.device, store_->cache(), 1, &pipeline, nullptr,
+                                                   &object_motion_pipeline_);
+    vkDestroyShaderModule(gpu_.device, shader, nullptr);
+    return made == VK_SUCCESS;
+}
+
 void Replayer::destroy_pipeline_objects() {
     const VkDevice dev = gpu_.device;
+    if (object_motion_pipeline_) vkDestroyPipeline(dev, object_motion_pipeline_, nullptr);
+    if (object_motion_layout_) vkDestroyPipelineLayout(dev, object_motion_layout_, nullptr);
+    if (object_motion_set_) vkDestroyDescriptorSetLayout(dev, object_motion_set_, nullptr);
+    destroy_image(previous_scene_color_);
+    if (camera_motion_pipeline_) vkDestroyPipeline(dev, camera_motion_pipeline_, nullptr);
+    if (camera_motion_layout_) vkDestroyPipelineLayout(dev, camera_motion_layout_, nullptr);
+    if (camera_motion_set_) vkDestroyDescriptorSetLayout(dev, camera_motion_set_, nullptr);
+    destroy_image(camera_motion_);
     for (auto& [id, p] : programs_) destroy_program_objects(p);
     programs_.clear();
     for (auto& [k, pl] : clear_pipelines_)

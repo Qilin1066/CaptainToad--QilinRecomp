@@ -296,6 +296,9 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     f2.features.independentBlend = have.independentBlend;
     f2.features.shaderStorageImageWriteWithoutFormat = have.shaderStorageImageWriteWithoutFormat;
     f2.features.shaderStorageImageReadWithoutFormat = have.shaderStorageImageReadWithoutFormat;
+    f2.features.shaderStorageImageExtendedFormats = have.shaderStorageImageExtendedFormats;
+    g.fsr3_storage_images = have.shaderStorageImageReadWithoutFormat && have.shaderStorageImageWriteWithoutFormat &&
+                            have.shaderStorageImageExtendedFormats;
     // Texture gathers with an offset (textureGatherOffset), which translated shaders declare.
     f2.features.shaderImageGatherExtended = have.shaderImageGatherExtended;
     if (!have.shaderImageGatherExtended)

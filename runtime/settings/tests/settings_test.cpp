@@ -96,6 +96,8 @@ static void test_round_trip() {
     s.interpolate = false;
     s.scaling = host::Scaling::integer;
     s.smooth = false, s.anti_aliasing = AntiAliasing::fxaa, s.aa_ui = true, s.fsr = true, s.sharpness = 33;
+    s.fsr3_mode = nx::Fsr3Mode::balanced;
+    s.fsr3_frame_generation = true;
     s.anisotropic_filtering = 8, s.area_downscale = false;
     s.vsync = false, s.low_latency = false, s.match_refresh = false, s.variable_refresh = true;
     s.gpu = " Spaced GPU ";  // white space at the ends: quoted

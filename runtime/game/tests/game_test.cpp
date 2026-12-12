@@ -342,7 +342,7 @@ static void test_table() {
         check(s.size > 0, "sites have a size");
         if (s.use == Use::Override) ++overrides;
     }
-    check(overrides == 20, "twenty overrides");
+    check(overrides == 22, "twenty-two overrides");
     for (const char* id : {"procFrame", "gameSystemMovement", "controllerMgrCalc", "initAgl", "perspectiveSet",
                            "initializeGraphicsSystem", "alInitDrawInfo", "euiSetupDrawInfoOrtho", "ui2dLayoutCalculateImpl",
                            "euiLayoutCalculateImpl", "shadowMapSetSize"})
@@ -375,7 +375,7 @@ static void test_dispatched_list() {
         check(found, "dispatched: an override of the table");
         ++rows;
     }
-    check(rows == 15, "dispatched: the fifteen directly called overrides");
+    check(rows == 17, "dispatched: the seventeen directly called overrides");
 #endif
 }
 
@@ -586,7 +586,7 @@ static void test_overrides() {
     set_up_module();
     const nx::Fn before = entry("procFrame");
     const InstallReport r = install_hooks(&fake_clock);
-    check(r.version == g_v130 && r.installed == 20 && r.missing == 0 && r.moved == 0, "all twenty overrides installed");
+    check(r.version == g_v130 && r.installed == 22 && r.missing == 0 && r.moved == 0, "all overrides installed");
     // Without the heaps' functions (nothing here has sead's ExpHeap::create) the pool is the game's own.
     {
         uint64_t arg[2] = {0x94b00000, 0};

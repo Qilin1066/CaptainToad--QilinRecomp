@@ -208,6 +208,15 @@ void Replayer::memory_barrier() {
 // within the targets.
 VkRect2D Replayer::target_rect(int32_t x, int32_t y, uint32_t w, uint32_t h) const {
     const int64_t width = pass_area_.extent.width, height = pass_area_.extent.height;
+    if (fsr3_redirect_ && !targets_.colors.empty() && targets_.colors[0] == fsr3_redirect_ &&
+        w <= fsr3_original_.width && h <= fsr3_original_.height) {
+        const int64_t source_w = fsr3_original_.width, source_h = fsr3_original_.height;
+        const int64_t x1 = (int64_t(x) + w) * width / source_w, y1 = (int64_t(y) + h) * height / source_h;
+        x = int32_t(int64_t(x) * width / source_w);
+        y = int32_t(int64_t(y) * height / source_h);
+        w = uint32_t(x1 - x);
+        h = uint32_t(y1 - y);
+    }
     int64_t y0 = y;
     if (inbox().window_origin.load(std::memory_order_relaxed) == 0) y0 = height - (int64_t(y) + h);
     const int64_t x0c = std::max<int64_t>(x, 0), y0c = std::max<int64_t>(y0, 0);
@@ -868,6 +877,11 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     // The viewport (whole targets when the game set none) and the scissor.
     const float tw = float(pass_area_.extent.width), th = float(pass_area_.extent.height);
     SetViewport v = viewport_set_ ? viewport_ : SetViewport{0, 0, tw, th};
+    if (fsr3_redirect_ && !targets_.colors.empty() && targets_.colors[0] == fsr3_redirect_ &&
+        v.w <= float(fsr3_original_.width) && v.h <= float(fsr3_original_.height)) {
+        const float sx = tw / float(fsr3_original_.width), sy = th / float(fsr3_original_.height);
+        v = {v.x * sx, v.y * sy, v.w * sx, v.h * sy};
+    }
     if (v.w <= 0 || v.h <= 0) return (++stats_[kEmptyViewport], "EmptyViewport");
     VkViewport vp{v.x, v.y, v.w, v.h, std::clamp(draw_.depth_range.near_z, 0.0f, 1.0f),
                   std::clamp(draw_.depth_range.far_z, 0.0f, 1.0f)};
@@ -877,6 +891,10 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     // directly.)
     if (inbox().window_origin.load(std::memory_order_relaxed) == 0) vp.y = th - v.y, vp.height = -v.h;
     else vp.y = v.y + v.h, vp.height = -v.h;
+    if (jittered_depth_ && targets_.depth == jittered_depth_ && draw_.depth_stencil.depth_test) {
+        vp.x += jitter_x_;
+        vp.y += jitter_y_;
+    }
     const VkRect2D scissor = target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
     if (!scissor.extent.width || !scissor.extent.height) return (++stats_[kEmptyScissor], "EmptyScissor");
 

@@ -138,6 +138,8 @@ std::vector<std::string> restart_needed(const Settings& started, const Settings&
     if (started.language != edited.language) r.push_back("Language");
     if (started.aspect != edited.aspect) r.push_back("Aspect ratio");
     if (started.internal_scale != edited.internal_scale) r.push_back("Internal resolution");
+    if (started.fsr3_mode != edited.fsr3_mode || started.fsr3_frame_generation != edited.fsr3_frame_generation)
+        r.push_back("FSR 3");
     // (Integer scaling sizes the frame buffers by whole factors of the picture: a change to or from it is theirs.)
     if ((started.scaling == qilin::host::Scaling::integer) != (edited.scaling == qilin::host::Scaling::integer))
         r.push_back("Scaling (the internal resolution's whole factor)");
