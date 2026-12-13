@@ -5,6 +5,7 @@
 #include "qilin/host/pacing.hpp"
 
 #include <cmath>
+#include <array>
 #include <limits>
 #include <cstdio>
 #include <cstdlib>
@@ -58,6 +59,12 @@ int main() {
     const auto r = t.recent(3);
     check(r.size() == 3 && r[0] == 10.0f && r[2] == 40.0f, "recent, oldest first");
     check(t.recent(100).size() == 10, "recent clamps");
+    std::array<float, 3> graph;
+    const auto graph_samples = t.recent(graph);
+    check(graph_samples.data() == graph.data() && graph_samples.size() == 3 && graph[0] == 10.0f && graph[2] == 40.0f,
+          "the graph fills caller-owned storage, oldest first");
+    t.clear();
+    check(t.recent(graph).empty(), "an empty timing window leaves the graph empty");
 
     // The sound queue's steering: on target plays at 1x; over plays faster,
     // under slower; never beyond 0.5%.

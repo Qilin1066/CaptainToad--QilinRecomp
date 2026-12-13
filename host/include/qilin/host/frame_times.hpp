@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <span>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -41,11 +42,20 @@ public:
     void clear() { count_ = next_ = 0; }
     size_t size() const { return count_; }
 
-    // The most recent n frame times, oldest first (for a graph).
+    // Fill caller-owned storage with the most recent frame times, oldest first.
+    std::span<const float> recent(std::span<float> out) const {
+        const size_t n = std::min(out.size(), count_);
+        size_t first = (next_ + kWindow - n) % kWindow;
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = ring_[first];
+            first = (first + 1) % kWindow;
+        }
+        return out.first(n);
+    }
+
     std::vector<float> recent(size_t n) const {
-        n = std::min(n, count_);
-        std::vector<float> out(n);
-        for (size_t i = 0; i < n; ++i) out[i] = ring_[(next_ + kWindow - n + i) % kWindow];
+        std::vector<float> out(std::min(n, count_));
+        recent(std::span<float>(out));
         return out;
     }
 
