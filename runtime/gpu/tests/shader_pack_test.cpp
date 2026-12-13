@@ -218,7 +218,7 @@ int main(int argc, char** argv) {
         altered[word] = value;
         return ShaderPack::from_bytes(pack({{key, altered}}));
     };
-    for (const auto [word, value] : {std::pair{21u, kStorageSet},       // descriptor in the wrong set
+    for (const auto& [word, value] : {std::pair{21u, kStorageSet},       // descriptor in the wrong set
                                     std::pair{22u, 1u},               // binding belongs to a different stage
                                     std::pair{23u, UINT32_MAX},       // constant bank is outside the supported range
                                     std::pair{26u, 19u},              // duplicate binding in the same stage
