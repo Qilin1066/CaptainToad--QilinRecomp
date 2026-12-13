@@ -132,10 +132,9 @@ bool AudioOut::try_open() {
     gain_ramp_.jump(gain_);  // (no callback yet: nothing sounding)
     discontinuity_ = false;
     failed_.store(false, std::memory_order_release);
-    if (!SDL_ResumeAudioStreamDevice(stream_)) {
+    if (!paused_ && !SDL_ResumeAudioStreamDevice(stream_)) {
         unavailable("the playback device cannot start"); close(); return false;
     }
-    if (paused_) (void)SDL_PauseAudioStreamDevice(stream_);  // opened while paused: stays quiet
     if (warned_) {
         std::fprintf(stderr, "%s: sound output recovered\n", g_program_name);
         recoveries_.fetch_add(1, std::memory_order_relaxed);

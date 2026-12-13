@@ -77,6 +77,28 @@ int main() {
     // The sound queue itself (frames of left and right; 40 aimed for, 80 the cap).
     {
         using qilin::host::AudioQueue;
+        AudioQueue restart(40, 80);
+        std::vector<int16_t> block(140, 7), result(240, -1);
+        bool missed = false;
+        restart.push(block.data(), 45);
+        check(restart.pull(result.data(), 60, missed) == 0 && !missed && restart.size() == 45,
+              "audio restarts only once it can fill a normal device request");
+        restart.push(block.data(), 15);
+        check(restart.pull(result.data(), 60, missed) == 60 && !missed && result[119] == 7,
+              "the next complete request plays without underrunning");
+        restart.clear();
+        restart.push(block.data(), 45);
+        check(restart.pull(result.data(), 120, missed) == 45 && missed,
+              "a request larger than the cap still plays the available frames");
+
+        AudioQueue wrap(4, 8);
+        const int16_t distinct[] = {1,-1,2,-2,3,-3,4,-4,5,-5,6,-6,7,-7,8,-8,9,-9,10,-10,11,-11,12,-12};
+        wrap.push(distinct, 8);
+        wrap.pull(result.data(), 6, missed);
+        wrap.push(distinct + 16, 4);
+        check(wrap.pull(result.data(), 6, missed) == 6 &&
+              std::equal(result.begin(), result.begin() + 12, distinct + 12),
+              "wrapped audio keeps both channels and FIFO order");
         AudioQueue q(40, 80);
         std::vector<int16_t> in(400), out(400);
         for (size_t i = 0; i < in.size(); ++i) in[i] = static_cast<int16_t>(i);
