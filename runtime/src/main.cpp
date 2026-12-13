@@ -425,6 +425,10 @@ static void reserve_or_restart(char** argv) {
 }
 #endif
 
+#if defined(__ANDROID__)
+#include <SDL3/SDL_main.h>
+#endif
+
 int main(int argc, char** argv) {
 #if defined(QILIN_IOS) && TOAD_HAS_HOST
     // The self test logs what the system had mapped in the guest's 39 bits before the reservations (macOS 26's malloc

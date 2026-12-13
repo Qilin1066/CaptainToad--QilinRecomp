@@ -1,17 +1,9 @@
 name: Android checks
 
-# Android (arm64-v8a) is a target of the runtime and of the kit's own tool,
-# not yet a download: the family's launcher has no Android port, and an
-# Android player would have to lift and compile the game on the device (a
-# Python and a compiler in the app), which is still to be designed. What this
-# checks on every push:
-#   - qilin (identify, extract, the NSP reader) and its tests, built with the
-#     Android NDK's clang for arm64-v8a (API 28), statically, then run on an
-#     ARM64 Linux runner (a static Android program runs there: no bionic
-#     linker needed);
-#   - the headers the lifted code includes (nx/cpu.h, nx/module.h) and the
-#     kit's link-check module, compiled for Android with the flags the kit
-#     gives the lifted code (-ffp-contract=off).
+# Cross-build the game runtime and extraction tool for Android. The
+# runtime is linked against synthetic modules to check the SDL entry point
+# and runtime dependencies without game data. The extraction tests still
+# run as static ARM64 programs.
 # No game data and no keys: the tests make their own containers and keys.
 on:
   push:
@@ -55,6 +47,20 @@ jobs:
           "$cxx" --target=aarch64-linux-android$ANDROID_API -std=c++23 -O2 -ffp-contract=off -Wall -Wextra -Werror \
             -Iruntime/include -c tools/player-kit/link_check.cpp -o out/link_check.o
           file out/qilin out/qilin_tests
+      - name: Cross-build the SDL runtime and link check (NDK, arm64-v8a)
+        run: |
+          set -eu
+          ndk="$ANDROID_NDK_LATEST_HOME"
+          cmake -S . -B out/android-runtime -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_BUILD_TYPE=Release -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
+            -DQILIN_PLAYER_KIT=ON -DSDL_CAMERA=OFF -DSDL_OPENGLES=OFF
+          cmake --build out/android-runtime --target captaintoad_kit_link_check qilin
+          elf=out/android-runtime/libcaptaintoad_kit_link_check.so
+          readelf="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$readelf" --dyn-syms --wide "$elf" > out/android-runtime/symbols.txt
+          grep -q -E 'GLOBAL +DEFAULT +[[:digit:]]+ +SDL_main$' out/android-runtime/symbols.txt
       - uses: actions/upload-artifact@v4
         with:
           name: android-arm64-checks
