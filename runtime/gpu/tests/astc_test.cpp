@@ -24,7 +24,7 @@ Block void_extent(uint16_t r, uint16_t g, uint16_t bl, uint16_t a, bool hdr = fa
     put(b, 0, 9, 0x1FC);
     put(b, 9, 1, hdr);
     put(b, 10, 2, 3);
-    put(b, 12, 52, 0);  // extent coordinates: all ones would mean "whole texture"; ignored by the decoder
+    put(b, 12, 52, (uint64_t{1} << 52) - 1);  // constant color, without coordinate bounds
     put(b, 64, 16, r), put(b, 80, 16, g), put(b, 96, 16, bl), put(b, 112, 16, a);
     return b;
 }
@@ -56,6 +56,19 @@ uint8_t expect(int e0, int e1, int q, bool srgb) {
     return uint8_t(((c0 * uint32_t(64 - w) + c1 * uint32_t(w) + 32) >> 6) >> 8);
 }
 
+// Two partitions: an LDR luminance pair and an HDR luminance pair.
+Block mixed_luminance(unsigned seed) {
+    Block b{};
+    put(b, 0, 11, 66);
+    put(b, 11, 2, 1);
+    put(b, 13, 10, seed);
+    put(b, 23, 6, 1);
+    put(b, 94, 2, 2);
+    put(b, 29, 8, 0x44);
+    put(b, 37, 8, 0x44);
+    return b;
+}
+
 bool is_magenta(const uint8_t* p) { return p[0] == 255 && p[1] == 0 && p[2] == 255 && p[3] == 255; }
 
 }  // namespace
@@ -70,6 +83,31 @@ int main() {
     Block hdr = void_extent(0, 0, 0, 0, true);
     CHECK(!decode_astc_block(hdr.data(), 4, 4, false, px));
     CHECK(is_magenta(px));
+    Block reserved = ve;
+    reserved[1] &= 0xFBu;
+    CHECK(!decode_astc_block(reserved.data(), 4, 4, false, px) && is_magenta(px));
+    Block extent = ve;
+    extent[1] &= 0x0F;
+    for (size_t i = 2; i < 8; ++i) extent[i] = 0;
+    CHECK(!decode_astc_block(extent.data(), 4, 4, false, px) && is_magenta(px));
+    put(extent, 25, 13, 256);
+    put(extent, 51, 13, 256);
+    CHECK(decode_astc_block(extent.data(), 4, 4, false, px) && px[0] == 0xAB);
+    CHECK(!decode_astc_block(nullptr, 4, 4, false, px) && !decode_astc_block(ve.data(), 4, 4, false, nullptr));
+
+    bool found_mixed = false;
+    for (unsigned seed = 0; seed < 1024 && !found_mixed; ++seed) {
+        const auto mixed = mixed_luminance(seed);
+        const bool pure_ldr = decode_astc_block(mixed.data(), 4, 4, false, px);
+        size_t ordinary = 0, magenta = 0;
+        for (size_t i = 0; i < 16; ++i) {
+            const uint8_t* texel = px + 4 * i;
+            ordinary += texel[0] == 0x44 && texel[1] == 0x44 && texel[2] == 0x44 && texel[3] == 0xFF;
+            magenta += is_magenta(texel);
+        }
+        found_mixed = !pure_ldr && ordinary != 0 && magenta != 0 && ordinary + magenta == 16;
+    }
+    CHECK(found_mixed);
 
     // Direct RGB, linear and sRGB.
     const int e0[3] = {kV[0], kV[2], kV[4]}, e1[3] = {kV[1], kV[3], kV[5]};
@@ -114,6 +152,11 @@ int main() {
     CHECK(at(5, 4, 1)[1] == 100);
     // Too few blocks: nothing decoded, every block counted bad.
     CHECK(decode_astc(std::span(blocks).first(16), 10, 7, 2, 4, 4, false, rgba) == 12);
+    CHECK(decode_astc({}, UINT32_MAX, UINT32_MAX, UINT32_MAX, 4, 4, false, rgba) == UINT64_MAX);
+    std::vector<uint8_t> shared(64, 0x42);
+    const auto original = shared;
+    CHECK(decode_astc(std::span(shared).first(16), 4, 4, 1, 4, 4, false, shared) == 1);
+    CHECK(shared == original);
 
     // The GPU decoder's module is there and is SPIR-V.
     auto spv = astc_decode_spirv();

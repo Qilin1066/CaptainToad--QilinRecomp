@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <chrono>
@@ -45,7 +46,11 @@ public:
 
     size_t size() const { return (data_.size() - head_) / 2; }
     bool playing() const { return playing_; }
-    void set_limits(size_t target_frames, size_t cap_frames) { target_ = std::max(size_t{1}, target_frames), cap_ = std::max(cap_frames, target_); }
+    void set_limits(size_t target_frames, size_t cap_frames) {
+        target_ = std::max(size_t{1}, target_frames);
+        cap_ = std::max(cap_frames, target_);
+        if (const size_t queued = size(); queued > cap_) head_ += (queued - target_) * 2;
+    }
 
     // Add sound. Over the cap, the oldest goes, down to the target: returns how many frames that was.
     size_t push(const int16_t* lr, size_t frames) {
@@ -297,6 +302,7 @@ inline AudioLimits audio_limits(double latency_ms, double period_ms) {
 // 0.5% faster when over, slower when under; 0.4% per target's worth of error,
 // so 40 ms too much drains in about 10 s.
 inline double audio_rate_ratio(double smoothed_ms, double target_ms) {
+    if (!std::isfinite(smoothed_ms) || !std::isfinite(target_ms) || target_ms <= 0.0) return 1.0;
     const double err = (smoothed_ms - target_ms) / target_ms;
     return 1.0 + std::clamp(0.004 * err, -0.005, 0.005);
 }

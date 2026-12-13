@@ -5,10 +5,8 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
-#include <fstream>
 #include <iterator>
 #include <set>
-#include <sstream>
 #include <system_error>
 
 #include "qilin/path.hpp"
@@ -216,6 +214,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
     // Version 1's smaa (true: SMAA), taken where the file doesn't say anti_aliasing itself.
     int legacy_smaa = -1;
     for (int n = 1; std::getline(in, line); ++n) {
+        if (section == "?" && !trim(line).starts_with('[')) continue;
+        auto new_key = seen.end();
         const auto one = [&]() -> bool {
             const auto fail = [&](const std::string& why) {
                 errors.push_back("line " + std::to_string(n) + ": " + why);
@@ -267,19 +267,24 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             const std::string v = lower(value);
             if (section.empty()) {
                 if (name != "version") return fail("'" + name + "' comes before any [section]");
-                if (!seen.insert("version").second) return fail("'version' is set twice");
+                if (seen.contains("version")) return fail("'version' is set twice");
                 int x = 0;
                 bool ok = !v.empty() && v.size() <= 4;
-                for (char ch : v) ok = ok && std::isdigit(static_cast<unsigned char>(ch)), x = x * 10 + (ch - '0');
+                for (char ch : v) {
+                    if (!(ok = ok && std::isdigit(static_cast<unsigned char>(ch)))) break;
+                    x = x * 10 + (ch - '0');
+                }
                 if (!ok || x < 1) return fail("version is a whole number (this build writes " + std::to_string(kFormatVersion) + ")");
+                seen.insert("version");
                 version = x;
                 if (version > kFormatVersion && notes)
                     notes->push_back("the file is a newer build's (version " + std::to_string(version) + "; this build reads " +
                                      std::to_string(kFormatVersion) + "): what this build doesn't know is skipped");
                 return true;
             }
-            if (section == "?") return true;  // under a section that isn't one (said once, at its line)
-            if (!seen.insert(section + "." + name).second) return fail("'" + name + "' is set twice");
+            const auto [key, inserted] = seen.insert(section + "." + name);
+            if (!inserted) return fail("'" + name + "' is set twice");
+            new_key = key;
             bool ok = true;
             const auto boolean = [&](bool& to) {
                 if (v == "true") to = true;
@@ -458,8 +463,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         };
         if (!one()) {
             if (!keep_going) return false;
+            if (new_key != seen.end()) seen.erase(new_key);  // a failed value does not block a valid later line
             // (A section that isn't one: what follows it belongs to none, until the next.)
-            if (!line.empty() && line.front() == '[') section = "?";
+            if (trim(line).starts_with('[')) section = "?";
         }
     }
     if (legacy_smaa >= 0 && !seen.contains("display.anti_aliasing"))
@@ -505,6 +511,7 @@ void set_original_display(Settings& s, bool original) {
     if (original == bool(s.enhanced_display)) return;
     if (original) {
         s.enhanced_display = std::make_shared<Settings>(s);
+        if (s.scaling == host::Scaling::stretch) s.scaling = host::Scaling::fit;
         s.aspect = Aspect::r16_9;
         s.internal_scale = 100;
         s.field_of_view = 100;
@@ -519,6 +526,7 @@ void set_original_display(Settings& s, bool original) {
         return;
     }
     const auto enhanced = std::move(s.enhanced_display);
+    s.scaling = enhanced->scaling;
     s.aspect = enhanced->aspect;
     s.internal_scale = enhanced->internal_scale;
     s.field_of_view = enhanced->field_of_view;
@@ -684,23 +692,7 @@ std::string settings_text(const Settings& s) {
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / kFileName; }
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
-    const std::filesystem::path file = settings_file(folder);
-    std::filesystem::path tmp = file;
-    tmp += ".tmp";
-    // Flushed and closed before the rename; either failing leaves the old file as it was.
-    FILE* out = qilin::rt::open_file(tmp, "wb");
-    if (!out) return false;
-    const std::string text = settings_text(s);
-    bool ok = std::fwrite(text.data(), 1, text.size(), out) == text.size();
-    ok = qilin::rt::sync_file(out) && ok;
-    ok = std::fclose(out) == 0 && ok;
-    std::error_code ec;
-    if (ok) {
-        qilin::rt::rename_file(tmp, file, ec);
-        ok = !ec;
-    }
-    if (!ok) std::filesystem::remove(tmp, ec);
-    return ok;
+    return qilin::rt::write_file_atomically(settings_file(folder), settings_text(s));
 }
 
 Loaded load_settings(const std::filesystem::path& folder) {
@@ -708,17 +700,7 @@ Loaded load_settings(const std::filesystem::path& folder) {
     const std::filesystem::path file = settings_file(folder);
     const std::string where = qilin::utf8_path(file);
     std::string text;
-    bool read = false;
-    {
-        std::ifstream in(file, std::ios::binary);
-        if (in) {
-            std::stringstream buf;
-            buf << in.rdbuf();
-            text = buf.str();
-            read = !in.bad() && !buf.bad();
-        }
-    }
-    if (read) {
+    if (qilin::rt::read_file(file, text)) {
         std::vector<std::string> errors, notes;
         int version = kFormatVersion;
         r.settings = parse_settings_keeping_going(text, errors, &notes, &version);
@@ -741,13 +723,16 @@ Loaded load_settings(const std::filesystem::path& folder) {
         // the others go back to their defaults, the file as it was is kept beside it and a clean one written.
         std::filesystem::path bad = file;
         bad += ".bad";
-        std::error_code ec;
-        std::filesystem::copy_file(file, bad, std::filesystem::copy_options::overwrite_existing, ec);
-        const bool kept = !ec && save_settings(folder, r.settings);
+        const bool backed_up = qilin::rt::write_file_atomically(bad, text);
+        const bool kept = backed_up && save_settings(folder, r.settings);
         for (const std::string& e : errors) r.log.push_back("settings: " + where + ", " + e + ": left at its default");
         r.problems.push_back(std::string(kFileName) + ": " + std::to_string(errors.size()) +
                              (errors.size() == 1 ? " line" : " lines") + " didn't read and went back to the default" +
-                             (kept ? std::string(" (the old file is ") + kFileName + ".bad)" : std::string()) + ":");
+                             (backed_up ? std::string(" (the old file is ") + kFileName + ".bad)" : std::string()) + ":");
+        if (!kept) {
+            r.log.push_back("settings: could not repair " + where + " on disk");
+            r.problems.push_back("  The settings file could not be repaired on disk.");
+        }
         for (size_t i = 0; i < errors.size() && i < 3; ++i) r.problems.push_back("  " + errors[i]);
         if (errors.size() > 3) r.problems.push_back("  ... (the log has the rest)");
         return r;

@@ -48,26 +48,38 @@ FPS = 60
 
 BUTTONS = {b.lower() for b in ("A", "B", "X", "Y", "L", "R", "ZL", "ZR", "Plus", "Minus", "Up", "Down", "Left",
                                "Right", "LStick", "RStick")}
-_FRAMES = re.compile(r"\d+")
-_SECONDS = re.compile(r"(\d+\.?\d*|\.\d+)[sS]")
-_FLOAT = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)")
-_INT = re.compile(r"-?\d+")
+_FRAMES = re.compile(r"[0-9]+")
+_SECONDS = re.compile(r"([0-9]+\.?[0-9]*|\.[0-9]+)[sS]")
+_FLOAT = re.compile(r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)")
+_INT = re.compile(r"-?[0-9]+")
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _HEX16 = re.compile(r"[0-9A-Fa-f]{16}")
 
 
+def _frame_count(text: str) -> int | None:
+    if not _FRAMES.fullmatch(text):
+        return None
+    digits = text.lstrip("0") or "0"
+    if len(digits) > 20:
+        return None
+    value = int(digits)
+    return value if value <= (1 << 64) - 1 else None
+
+
 def parse_time(text: str) -> int | None:
     """Frames ("120") or seconds ("2.5s", 150 frames); None if it isn't one."""
-    if _FRAMES.fullmatch(text):
-        return int(text)
-    if _SECONDS.fullmatch(text):
-        return round(float(text[:-1]) * FPS)
-    return None
+    if len(text) <= 41 and _SECONDS.fullmatch(text):
+        seconds = float(text[:-1])
+        if seconds > 10_000_000:
+            return None
+        whole, fraction = divmod(seconds * FPS, 1.0)
+        return int(whole) + (fraction >= 0.5)
+    return _frame_count(text)
 
 
 def _floats(text: str, n: int) -> list[float] | None:
     parts = [p.strip() for p in text.split(",")]
-    if len(parts) != n or not all(_FLOAT.fullmatch(p) for p in parts):
+    if len(parts) != n or not all(len(p) <= 40 and _FLOAT.fullmatch(p) for p in parts):
         return None
     return [float(p) for p in parts]
 
@@ -109,14 +121,14 @@ def check_line(text: str) -> str | None:
     held = False
     if len(w) >= i + 2 and w[-2].lower() == "for":
         hold = parse_time(w[-1])
-        if not hold:
+        if not hold or hold > (1 << 32) - 1:
             return "bad time after for"
         held = True
         w = w[:-2]
     if i == len(w):
         return "no input"
     verb, args = w[i].lower(), w[i + 1:]
-    if verb in ("lstick", "rstick"):
+    if verb in ("lstick", "rstick") and args and "," in args[0]:
         v = _floats(args[0], 2) if len(args) == 1 else None
         if v is None:
             return "a stick takes x,y"
@@ -125,8 +137,10 @@ def check_line(text: str) -> str | None:
         xy = args[0].split(",") if len(args) == 1 else []
         if len(xy) != 2 or not all(_INT.fullmatch(p.strip()) for p in xy):
             return "touch takes x,y in pixels"
-        x, y = (int(p) for p in xy)
-        return None if 0 <= x < 1280 and 0 <= y < 720 else "touch is 0..1279, 0..719"
+        x, y = (_frame_count(p.strip().removeprefix("-")) for p in xy)
+        if x is not None and y is not None and x < 1280 and y < 720 and all(not p.startswith("-") or v == 0 for p, v in zip(xy, (x, y))):
+            return None
+        return "touch is 0..1279, 0..719"
     if verb in ("gyro", "accel"):
         v = _floats(args[0], 3) if len(args) == 1 else None
         if v is None:
@@ -147,29 +161,33 @@ def check_line(text: str) -> str | None:
 
 
 def check_script(lines: list[str]) -> list[str]:
-    return [f"line {n}: {why}" for n, line in enumerate(lines, 1) if (why := check_line(line))]
+    return [f"line {n}: {why}" for n, line in enumerate(lines, 1)
+            if (why := check_line(line.removeprefix("\ufeff") if n == 1 else line))]
 
 
 # ---- frame sets and hash files ----------------------------------------------------------------------------------
 
 def parse_frames(text: str | None):
     """A predicate for "all", "N", "A-B", "every:N" lists (runtime/replay's FrameSet); None for all frames."""
-    if not text or text.strip().lower() == "all":
+    if not text or text.strip().lower() in ("", "all"):
         return None
     ranges, every = [], []
     for part in (p.strip() for p in text.split(",")):
         if part.startswith("every:"):
-            n = int(part[6:])
-            if n <= 0:
+            n = _frame_count(part[6:])
+            if not n:
                 raise ValueError(f"bad every:N in {part}")
             every.append(n)
         elif "-" in part:
-            a, b = (int(x) for x in part.split("-", 1))
-            if b < a:
+            a, b = (_frame_count(x) for x in part.split("-", 1))
+            if a is None or b is None or b < a:
                 raise ValueError(f"bad range {part}")
             ranges.append((a, b))
         else:
-            ranges.append((int(part), int(part)))
+            frame = _frame_count(part)
+            if frame is None:
+                raise ValueError(f"bad frame {part}")
+            ranges.append((frame, frame))
     return lambda f: any(a <= f <= b for a, b in ranges) or any(f and f % n == 0 for n in every)
 
 

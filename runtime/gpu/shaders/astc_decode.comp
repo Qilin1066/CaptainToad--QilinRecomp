@@ -269,7 +269,10 @@ uint decode(uvec4 b, uint s, uint t) {
     const uint bw = pc.bw, bh = pc.bh;
     const uint mode = bits(b, 0, 11);
     if ((mode & 0x1FFu) == 0x1FCu) {  // void extent: one colour
-        if ((mode & 0x200u) != 0u) return kError;
+        if ((mode & 0x200u) != 0u || bits(b, 10, 2) != 3u) return kError;
+        const uint s0 = bits(b, 12, 13), s1 = bits(b, 25, 13), t0 = bits(b, 38, 13), t1 = bits(b, 51, 13);
+        const bool no_extent = (s0 & s1 & t0 & t1) == 0x1FFFu;
+        if (!no_extent && (s0 >= s1 || t0 >= t1)) return kError;
         return bits(b, 72, 8) | bits(b, 88, 8) << 8 | bits(b, 104, 8) << 16 | bits(b, 120, 8) << 24;
     }
     int wx, wy, wrange;
@@ -298,10 +301,8 @@ uint decode(uvec4 b, uint s, uint t) {
     uint ccs = 0u;
     if (dual) below -= 2, ccs = bits(b, below, 2);
     int ncolors = 0;
-    for (int p = 0; p < partitions; p++) {
+    for (int p = 0; p < partitions; p++)
         ncolors += int((cem[p] >> 2) + 1u) * 2;
-        if (hdr_cem(cem[p])) return kError;
-    }
     if (ncolors > 18 || below < color_start) return kError;
     int crange = -1;
     for (int r = 20; r >= 0 && crange < 0; r--)
@@ -310,6 +311,7 @@ uint decode(uvec4 b, uint s, uint t) {
 
     const bool small = bw * bh < 31u;
     const int part = partitions > 1 ? partition_of(seed, s, t, 0u, partitions, small) : 0;
+    if (hdr_cem(cem[part])) return kError;
     int at = 0;
     for (int p = 0; p < part; p++) at += int((cem[p] >> 2) + 1u) * 2;
     int v[8] = int[](0, 0, 0, 0, 0, 0, 0, 0);

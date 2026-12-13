@@ -27,13 +27,16 @@ data: neither the jobs nor the pack ever enter the repository. The runtime reads
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -138,22 +141,112 @@ def build_tool(dotnet, ryubing, work):
     return dll
 
 
-def stamp_of(a, translator):
-    """What the pack depends on, as text: the inputs' sizes and times, the translator, these tools."""
-    sys.path.insert(0, HERE)
-    import shader_archives as sa  # noqa: E402
-    files = {}
-    roots = [a.romfs] if a.all_romfs else [os.path.join(a.romfs, d) for d in sa.SHADER_DIRS]
-    for root in roots + ([a.exefs] if a.exefs else []):
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def source_stamp(a, shader_dirs):
+    """The extraction's inputs, independent of the downstream translator."""
+    romfs = os.path.realpath(a.romfs)
+    exefs = os.path.realpath(a.exefs) if a.exefs else None
+    trees = {"romfs": {}, "exefs": {}}
+    romfs_roots = [romfs] if a.all_romfs else [os.path.join(romfs, d) for d in shader_dirs]
+    for root, name, base in [(p, "romfs", romfs) for p in romfs_roots] + ([(exefs, "exefs", exefs)] if exefs else []):
         for dirpath, _, names in os.walk(root):
             for n in names:
-                st = os.stat(os.path.join(dirpath, n))
-                files[os.path.relpath(os.path.join(dirpath, n), a.romfs).replace(os.sep, "/")] = [st.st_size, st.st_mtime_ns]
-    digest = hashlib.sha256()
-    for f in [translator[-1]] + [os.path.join(HERE, n) for n in ("build_shader_cache.py", "shader_archives.py")]:
-        digest.update(open(f, "rb").read())
-    return json.dumps({"tools": digest.hexdigest(), "spirv_val": bool(a.spirv_val), "retry": not a.no_retry,
-                       "files": files}, sort_keys=True)
+                path = os.path.join(dirpath, n)
+                st = os.stat(path)
+                trees[name][os.path.relpath(path, base).replace(os.sep, "/")] = [st.st_size, st.st_mtime_ns]
+    return {"roots": [romfs, exefs], "all_romfs": a.all_romfs, "files": trees,
+            "extractor": sha256_of(os.path.join(HERE, "shader_archives.py"))}
+
+
+def pack_marker(path):
+    """Read the pack header and its file identity without scanning shader binaries."""
+    try:
+        with open(path, "rb") as f:
+            info = os.fstat(f.fileno())
+            magic, version, count, index = struct.unpack("<8sIIQ", f.read(24))
+    except (OSError, struct.error):
+        return None
+    if (magic != b"TOADSPV1" or version != 1 or not 24 <= index <= info.st_size or
+            count > (index - 24) // 104 or index + count * 32 != info.st_size):
+        return None
+    return [info.st_size, info.st_mtime_ns]
+
+
+def read_stamp(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def write_stamp(path, stamp):
+    with tempfile.TemporaryDirectory(prefix=".shader-stamp-", dir=os.path.dirname(path)) as folder:
+        staged = os.path.join(folder, "stamp")
+        with open(staged, "w", encoding="utf-8") as f:
+            json.dump(stamp, f, sort_keys=True)
+        os.replace(staged, path)
+
+
+@contextmanager
+def shader_jobs(a, work, source):
+    fingerprint = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+    cached = os.path.join(work, "jobs-" + fingerprint)
+    if not a.clean and os.path.isfile(os.path.join(cached, "jobs.tsv")):
+        yield cached
+        return
+    with tempfile.TemporaryDirectory(prefix=".shader-jobs-", dir=work) as folder:
+        staged = os.path.join(folder, "jobs")
+        cmd = [sys.executable, os.path.join(HERE, "shader_archives.py"), "extract", a.romfs, staged]
+        run(cmd + (["--exefs", a.exefs] if a.exefs else []) + (["--all"] if a.all_romfs else []))
+        if not os.path.isfile(os.path.join(staged, "jobs.tsv")):
+            raise ValueError("shader extraction completed without a job table")
+        if a.clean:
+            yield staged
+            return
+        try:
+            os.rename(staged, cached)
+        except OSError:
+            if not os.path.isfile(os.path.join(cached, "jobs.tsv")):
+                raise
+        yield cached
+
+
+def build_pack(a, work, out, translator, source):
+    validator = None
+    if a.spirv_val:
+        validator = shutil.which(a.spirv_val)
+        if not validator:
+            raise ValueError(f"no SPIR-V validator at {a.spirv_val}")
+    inputs = {"source": source, "translator": sha256_of(translator[-1]), "builder": sha256_of(__file__),
+              "validator": sha256_of(validator) if validator else None, "retry": not a.no_retry}
+    stamp_file = out + ".stamp"
+    marker = pack_marker(out)
+    if marker is not None and read_stamp(stamp_file) == {"inputs": inputs, "pack": marker}:
+        print(f"{out} is up to date")
+        return
+    parent = os.path.dirname(out)
+    os.makedirs(parent, exist_ok=True)
+    with shader_jobs(a, work, source) as jobs, tempfile.TemporaryDirectory(prefix=".shader-pack-", dir=parent) as folder:
+        staged = os.path.join(folder, "shaders.pack")
+        cmd = translator + ["--jobs", jobs, "--out", staged, "--threads", str(a.threads), "--report", work]
+        if validator:
+            cmd += ["--spirv-val", validator]
+        if a.no_retry:
+            cmd.append("--no-retry")
+        run(cmd)
+        marker = pack_marker(staged)
+        if marker is None:
+            raise ValueError("shader translator completed without producing a valid pack")
+        os.replace(staged, out)
+        write_stamp(stamp_file, {"inputs": inputs, "pack": marker})
 
 
 def main():
@@ -171,11 +264,18 @@ def main():
     ap.add_argument("--spirv-val")
     ap.add_argument("--no-retry", action="store_true")
     a = ap.parse_args()
+    if not os.path.isdir(a.romfs):
+        ap.error(f"no RomFS directory at {a.romfs}")
+    if a.exefs and not os.path.isdir(a.exefs):
+        ap.error(f"no ExeFS directory at {a.exefs}")
     work = os.path.realpath(a.work)
     sys.path.insert(0, HERE)
     import shader_archives as sa  # noqa: E402
     if sa.inside_repository(work):
         sys.exit(f"the work folder holds game data and must be outside the repository: {work}")
+    out = os.path.realpath(a.out) if a.out else os.path.join(work, "shaders.pack")
+    if sa.inside_repository(out):
+        sys.exit(f"the shader pack holds game data and must be outside the repository: {out}")
     os.makedirs(work, exist_ok=True)
     if a.translator:
         translator = [os.path.realpath(a.translator)]
@@ -187,29 +287,10 @@ def main():
         src = os.path.realpath(a.ryubing) if a.ryubing else fetch_ryubing(work)
         ryubing = patched_copy(src, work)
         translator = [a.dotnet, build_tool(a.dotnet, ryubing, work)]
-    out = os.path.realpath(a.out) if a.out else os.path.join(work, "shaders.pack")
-    stamp = stamp_of(a, translator)
-    if os.path.isfile(out) and os.path.isfile(out + ".stamp") and open(out + ".stamp").read() == stamp:
-        print(f"{out} is up to date")
-        return
-    jobs = os.path.join(work, "jobs")
-    if os.path.isfile(out):  # made from other files or tools: its jobs may be stale too
-        shutil.rmtree(jobs, ignore_errors=True)
-    if not os.path.isfile(os.path.join(jobs, "jobs.tsv")):
-        cmd = [sys.executable, os.path.join(HERE, "shader_archives.py"), "extract", a.romfs, jobs]
-        run(cmd + (["--exefs", a.exefs] if a.exefs else []) + (["--all"] if a.all_romfs else []))
-    cmd = translator + ["--jobs", jobs, "--out", out, "--threads", str(a.threads), "--report", work]
-    if a.spirv_val:
-        cmd += ["--spirv-val", a.spirv_val]
-    if a.no_retry:
-        cmd.append("--no-retry")
-    if os.path.exists(out + ".stamp"):
-        os.remove(out + ".stamp")
-    run(cmd)
-    with open(out + ".stamp", "w") as f:
-        f.write(stamp)
-    if a.clean:
-        shutil.rmtree(jobs, ignore_errors=True)
+    try:
+        build_pack(a, work, out, translator, source_stamp(a, sa.SHADER_DIRS))
+    except ValueError as e:
+        sys.exit(str(e))
 
 
 if __name__ == "__main__":

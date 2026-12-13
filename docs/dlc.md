@@ -100,8 +100,8 @@ Saves are listed with confirmed ones first, valid ones first, then the most rece
 once (a message box, `nx::save::message_box_chooser`, or `TOAD_IMPORT_SAVE=1|<n>` without one; `TOAD_IMPORT_SAVE=0`
 skips the search); `<data folder>/save-import.txt` records that it asked. It never asks when a save is already there.
 
-Bringing a save in copies its folder into `<data folder>/save`; a save already there is moved to
-`<data folder>/save-backup-<date>-<time>` first, and put back if the copy fails. The emulator's save is only read.
+An import backs up the existing save to `<data folder>/save-backup-<date>-<time>` before publishing the incoming copy.
+If the final swap is interrupted, the next launch finishes it. The emulator's save is only read.
 
 The settings menu's "Import save from emulator" lists `find_emulator_saves` (each `Found::label()`), and
 `stage_import` keeps the chosen one in `<data folder>/save-import`: the running game holds its save in memory and

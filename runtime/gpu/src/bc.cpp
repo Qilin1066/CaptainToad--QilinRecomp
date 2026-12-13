@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "nx/gpu/texture.hpp"
+#include "texture_math.hpp"
 
 #define BCDEC_BC4BC5_PRECISE
 #include "bcdec.h"
@@ -13,12 +14,15 @@ namespace nx::gpu {
 uint32_t bc_block_bytes(BcFormat f) {
     switch (f) {
         case BcFormat::bc1: case BcFormat::bc1_alpha: case BcFormat::bc4: case BcFormat::bc4_signed: return 8;
-        default: return 16;
+        case BcFormat::bc2: case BcFormat::bc3: case BcFormat::bc5: case BcFormat::bc5_signed:
+        case BcFormat::bc6h_unsigned: case BcFormat::bc6h_signed: case BcFormat::bc7: return 16;
     }
+    return 0;
 }
 
 uint32_t bc_decoded_bytes(BcFormat f) {
-    return f == BcFormat::bc6h_unsigned || f == BcFormat::bc6h_signed ? 8 : 4;
+    if (f == BcFormat::bc6h_unsigned || f == BcFormat::bc6h_signed) return 8;
+    return bc_block_bytes(f) ? 4 : 0;
 }
 
 namespace {
@@ -68,15 +72,24 @@ void decode_block(BcFormat f, const uint8_t* b, uint8_t* out) {
 
 bool decode_bc(BcFormat f, std::span<const uint8_t> blocks, uint32_t width, uint32_t height, uint32_t slices,
                std::span<uint8_t> out) {
-    const uint32_t bw = (width + 3) / 4, bh = (height + 3) / 4, in = bc_block_bytes(f), px = bc_decoded_bytes(f);
-    if (!width || !height || !slices || blocks.size() < uint64_t(bw) * bh * slices * in ||
-        out.size() < uint64_t(width) * height * slices * px)
+    const auto bw = static_cast<uint32_t>(detail::div_up(width, 4)), bh = static_cast<uint32_t>(detail::div_up(height, 4));
+    const uint32_t in = bc_block_bytes(f), px = bc_decoded_bytes(f);
+    const uint64_t compressed = detail::size_product({bw, bh, slices, in});
+    const uint64_t pixels = detail::size_product({width, height, slices, px});
+    if (!compressed || !pixels || blocks.size() < compressed || out.size() < pixels ||
+        detail::overlap(blocks.first(compressed), out.first(pixels)))
         return false;
-    uint8_t texels[16 * 8];
+    alignas(uint64_t) uint8_t texels[16 * 8], aligned[16];
+    const bool copy_blocks = reinterpret_cast<uintptr_t>(blocks.data()) % alignof(uint64_t) != 0;
     for (uint32_t s = 0; s < slices; s++)
         for (uint32_t by = 0; by < bh; by++)
             for (uint32_t bx = 0; bx < bw; bx++) {
-                decode_block(f, blocks.data() + ((uint64_t(s) * bh + by) * bw + bx) * in, texels);
+                const uint8_t* source = blocks.data() + ((uint64_t(s) * bh + by) * bw + bx) * in;
+                if (copy_blocks) {
+                    std::memcpy(aligned, source, in);
+                    source = aligned;
+                }
+                decode_block(f, source, texels);
                 const uint32_t w = std::min(4u, width - bx * 4), h = std::min(4u, height - by * 4);
                 for (uint32_t y = 0; y < h; y++)
                     std::memcpy(out.data() + ((uint64_t(s) * height + by * 4 + y) * width + bx * 4) * px,

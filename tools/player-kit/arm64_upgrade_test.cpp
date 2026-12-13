@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
         put(top / "kit/VERSION", "cpu-upgrade-test\n");
         put(top / "kit/game.txt", "game=fixturegame\ntitle=Fixture\nexe=Fixture" + suffix +
             "\nbuild=Fixture (World)\ncompiler=toolchain/compiler" + suffix + "\ncompiler_args=c++\n");
-        const fs::path disc = top / "synthetic.cue";
+        const fs::path disc = top / "synthetic.chd";
         put(disc, "right: synthetic fixture, no game data");
         const auto flags = [&](const std::string& cpu, const std::string& link) {
             put(top / "kit/build-flags.txt", "cxxflags = -O2 -I$kit/include\nnative = " + cpu +

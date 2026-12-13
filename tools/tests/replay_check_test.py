@@ -36,14 +36,16 @@ def corpus():
         cases += 1
     check(cases > 30, "the corpus has its cases")
     check(rc.check_script(["1 A", "", "# c", "2 nothing"]) == ["line 4: no input called nothing"], "errors name the line")
+    check(rc.check_script(["\ufeff1 LStick"]) == [], "a UTF-8 BOM at the start of a script is accepted")
 
 
 def frames_and_hashes():
     check(rc.parse_time("2.5s") == 150 and rc.parse_time("12") == 12 and rc.parse_time("x") is None, "times")
+    check(rc.parse_time("9999999.5s") == 599999970 and rc.parse_time("0.075s") == 5, "seconds retain precision and round half up")
     f = rc.parse_frames("1,60,100-200,every:7")
     check(f(1) and f(60) and f(150) and f(14) and not f(2) and not f(201) and not f(0), "a frame set")
     check(rc.parse_frames("all") is None and rc.parse_frames("") is None, "all frames")
-    for bad in ("5-2", "every:0", "x"):
+    for bad in ("5-2", "every:0", "x", "every:+2", "18446744073709551616", "every:18446744073709551616"):
         try:
             rc.parse_frames(bad)
             check(False, f"refused: {bad}")

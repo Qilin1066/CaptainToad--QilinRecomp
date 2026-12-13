@@ -92,8 +92,15 @@ struct ShaderInfo {
     std::span<const TextureBinding> textures, images;
     std::span<const uint32_t> spirv;
 
-    NumericType input_type(uint32_t location) const { return NumericType((input_types >> (2 * location)) & 3); }
-    NumericType output_type(uint32_t location) const { return NumericType((output_types >> (2 * location)) & 3); }
+    NumericType input_type(uint32_t location) const { return numeric_type(input_types, location); }
+    NumericType output_type(uint32_t location) const { return numeric_type(output_types, location); }
+
+private:
+    static NumericType numeric_type(uint64_t types, uint32_t location) {
+        if (location >= 32) return NumericType::float_;
+        const auto type = (types >> (2 * location)) & 3;
+        return type <= static_cast<uint32_t>(NumericType::uint) ? NumericType(type) : NumericType::float_;
+    }
 };
 inline constexpr uint32_t kUsesFragCoord = 1, kUsesInstanceId = 2, kUsesDrawParameters = 4, kUsesRtLayer = 8,
                           kTranslatedInDebugMode = 16, kHasDepthRemap = 32, kHasAlphaTest = 64;

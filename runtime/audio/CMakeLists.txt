@@ -21,7 +21,7 @@ endif()
 find_package(Threads REQUIRED)
 
 add_library(toad_audio STATIC src/renderer.cpp src/client.cpp src/pump.cpp src/wav.cpp src/thread_priority.cpp)
-target_include_directories(toad_audio PUBLIC include)
+target_include_directories(toad_audio PUBLIC include PRIVATE ../include)
 target_link_libraries(toad_audio PUBLIC Threads::Threads PRIVATE qilin_warnings)
 
 # The imports' NX_HLE registrations: an object library, so the static registrars are linked into the program.

@@ -4,7 +4,7 @@
 # has SDL3 (toad_save_ask).
 add_library(toad_save STATIC src/import.cpp src/commit.cpp)
 target_include_directories(toad_save PUBLIC include)
-target_link_libraries(toad_save PRIVATE qilin_warnings)
+target_link_libraries(toad_save PRIVATE qilin_rt qilin_warnings)
 
 if(TARGET SDL3::SDL3-static)
     add_library(toad_save_ask STATIC src/ask_sdl.cpp)

@@ -1,11 +1,17 @@
 #include "qilin/rt/file.hpp"
 
+#include <atomic>
+#include <cerrno>
+#include <cstdlib>
+#include <memory>
+
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX  // MinGW defines it already
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <process.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
@@ -43,6 +49,68 @@ void rename_file(const std::filesystem::path& from, const std::filesystem::path&
         close(fd);
     }
 #endif
+}
+
+std::filesystem::path environment_path(const char* name) {
+#if defined(_WIN32)
+    const std::wstring wide_name(name, name + std::char_traits<char>::length(name));
+    if (const wchar_t* value = _wgetenv(wide_name.c_str())) return std::filesystem::path(value);
+#else
+    if (const char* value = std::getenv(name)) return std::filesystem::path(value);
+#endif
+    return {};
+}
+
+bool read_file(const std::filesystem::path& path, std::string& bytes) {
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> in(open_file(path, "rb"), std::fclose);
+    if (!in) return false;
+    std::string text;
+    char buffer[4096];
+    std::size_t count = 0;
+    do {
+        count = std::fread(buffer, 1, sizeof buffer, in.get());
+        text.append(buffer, count);
+    } while (count == sizeof buffer);
+    if (std::ferror(in.get()) || !std::feof(in.get())) return false;
+    if (std::fclose(in.release()) != 0) return false;
+    bytes.swap(text);
+    return true;
+}
+
+bool write_file_atomically(const std::filesystem::path& path, std::string_view bytes,
+                           std::error_code* error) {
+    const auto finish = [error](std::error_code ec) {
+        if (error) *error = ec;
+        return !ec;
+    };
+    if (path.empty()) return finish(std::make_error_code(std::errc::invalid_argument));
+    static std::atomic<unsigned> serial{0};
+#if defined(_WIN32)
+    const auto pid = _getpid();
+#else
+    const auto pid = getpid();
+#endif
+    std::filesystem::path tmp;
+    std::FILE* out = nullptr;
+    for (int attempt = 0; attempt < 32 && !out; ++attempt) {
+        tmp = path;
+        tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1, std::memory_order_relaxed));
+        out = open_file(tmp, "wbx");
+        if (!out && errno != EEXIST) break;
+    }
+    std::error_code ec;
+    if (!out) return finish(std::error_code(errno ? errno : EIO, std::generic_category()));
+    errno = 0;
+    if ((!bytes.empty() && std::fwrite(bytes.data(), 1, bytes.size(), out) != bytes.size()) || !sync_file(out))
+        ec = std::error_code(errno ? errno : EIO, std::generic_category());
+    errno = 0;
+    if (std::fclose(out) != 0 && !ec) ec = std::error_code(errno ? errno : EIO, std::generic_category());
+    if (!ec) rename_file(tmp, path, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(tmp, ignored);
+    }
+    return finish(ec);
 }
 
 }  // namespace qilin::rt

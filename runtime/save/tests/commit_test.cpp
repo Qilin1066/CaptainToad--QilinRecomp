@@ -12,6 +12,13 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "nx/save/commit.hpp"
 #include "nx/save/import.hpp"
 
@@ -190,6 +197,27 @@ void leftover_states(const fs::path& root) {
     check(restart(setup("tmp-and-new", &kBefore, &torn, &kAfter, nullptr)) == kAfter,
           "save.tmp and a complete save.new: the new one");
     check(restart(setup("nothing", nullptr, nullptr, nullptr, nullptr)).empty(), "nothing: no save");
+
+    const fs::path obstructed = setup("obstructed", &kBefore, nullptr, nullptr, nullptr);
+    std::ofstream(obstructed / "save.new") << "a file is not a complete saved tree";
+    std::string error;
+    check(!recover(obstructed, error) && !error.empty() && read_tree(save_folder(obstructed)) == kBefore &&
+              fs::is_regular_file(obstructed / "save.new"),
+          "an invalid save.new does not replace the complete save");
+    fs::remove(obstructed / "save.new");
+    check(recover(obstructed, error) && error.empty(), "successful recovery clears the previous error");
+
+    const fs::path partial = setup("malformed-tmp", &kBefore, nullptr, nullptr, nullptr);
+    std::ofstream(partial / "save.tmp") << "keep me";
+    check(!recover(partial, error) && !error.empty() && fs::is_regular_file(partial / "save.tmp") &&
+              read_tree(save_folder(partial)) == kBefore,
+          "an unrelated file at the temporary path is preserved");
+
+    const fs::path missing = root / "malformed-old";
+    fs::create_directories(missing);
+    std::ofstream(missing / "save.old") << "not a save tree";
+    check(!recover(missing, error) && !fs::exists(save_folder(missing)) && fs::is_regular_file(missing / "save.old"),
+          "an invalid old save is preserved for inspection and not mounted");
 }
 
 }  // namespace
@@ -203,6 +231,26 @@ int main() {
     crash_in_commit(root, false);
     crash_in_commit(root, true);
     leftover_states(root);
+#if defined(_WIN32)
+    {
+        const fs::path data = root / "failed-remount";
+        write_tree(save_folder(data), kBefore);
+        write_tree(working_folder(data), kAfter);
+        const HANDLE held = CreateFileW((save_folder(data) / "GameData.bin").c_str(), GENERIC_READ,
+                                        FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "hold the committed file against reads");
+        if (held != INVALID_HANDLE_VALUE) {
+            std::string error;
+            check(!open_working(data, error) && !error.empty() && read_tree(working_folder(data)) == kAfter &&
+                      !leftovers(data),
+                  "a failed remount preserves the entire previous working copy");
+            CloseHandle(held);
+            check(open_working(data, error) && read_tree(working_folder(data)) == kBefore,
+                  "retrying the remount installs the whole committed save");
+        }
+    }
+#endif
     fs::remove_all(root, ec);
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

@@ -73,6 +73,8 @@ struct FontFile {
 // host's own fonts.
 FontFile find_font(SharedFontType t, std::span<const std::filesystem::path> dirs, const char* env_font,
                    bool system = true);
+FontFile find_font(SharedFontType t, std::span<const std::filesystem::path> dirs,
+                   const std::filesystem::path& env_font, bool system = true);
 // The host fonts tried last, per platform.
 std::span<const char* const> system_font_candidates();
 

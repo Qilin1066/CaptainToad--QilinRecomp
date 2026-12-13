@@ -14,6 +14,10 @@ constexpr float kTwoPi = 6.28318530717958647692f;
 constexpr float kStickButton = 0.5f;   // the host's left stick counts as the D-pad past half way
 constexpr uint64_t kKeepFrames = 600;  // inputs kept after they end (for take_motion's catching up)
 constexpr uint64_t kMaxReadings = 60;  // a take_motion at most
+
+uint64_t frame_offset(uint64_t base, uint64_t offset) {
+    return offset > UINT64_MAX - base ? UINT64_MAX : base + offset;
+}
 }  // namespace
 
 uint32_t host_buttons(uint32_t sw, bool by_position) {
@@ -59,8 +63,9 @@ MotionReading to_host(const float accel[3], const float gyro[3], uint64_t ns) {
 
 Player::Player(Script script, bool by_position) : script_(std::move(script)), by_position_(by_position) {
     for (const Line& l : script_.lines) {
-        if (l.action == Action::kGyro || l.action == Action::kAccel) motion_players_[l.player] = true;
-        if (l.when.kind == When::Kind::kHash) wants_hashes_ = true;
+        if ((l.action == Action::kGyro || l.action == Action::kAccel) && l.player >= 0 && l.player < kMaxPlayers)
+            motion_players_[l.player] = true;
+        if (l.when.kind == When::Kind::kHash) ++pending_hashes_;
     }
     const std::lock_guard l(lock_);
     resolve();
@@ -71,14 +76,14 @@ bool Player::start_next() {
     uint64_t start = 0;
     switch (line.when.kind) {
         case When::Kind::kFrame: start = std::max(line.when.frames, prev_start_); break;
-        case When::Kind::kAfter: start = prev_start_ + line.when.frames; break;
+        case When::Kind::kAfter: start = frame_offset(prev_start_, line.when.frames); break;
         case When::Kind::kMark: {
             if (prev_start_ > frame_) return false;  // looked for from the line before's start on
             auto it = std::find_if(marks_.begin(), marks_.end(), [&](const auto& m) {
                 return m.first >= prev_start_ && m.second == line.when.mark;
             });
             if (it == marks_.end()) return false;
-            start = it->first + line.when.frames;
+            start = frame_offset(it->first, line.when.frames);
             marks_.erase(it);  // (a mark starts one line)
             break;
         }
@@ -87,8 +92,9 @@ bool Player::start_next() {
             auto it = hashes_.lower_bound(prev_start_);
             while (it != hashes_.end() && it->second != line.when.hash) ++it;
             if (it == hashes_.end()) return false;
-            start = it->first + line.when.frames;
+            start = frame_offset(it->first, line.when.frames);
             hashes_.erase(it);  // (a picture starts one line; a still screen's next frame the next)
+            if (--pending_hashes_ == 0) hashes_.clear();
             break;
         }
     }
@@ -96,7 +102,7 @@ bool Player::start_next() {
     switch (line.action) {
         case Action::kShot: shots_.emplace(std::max(start, shot_floor_), line.name); break;  // (not a picture taken)
         case Action::kEnd:
-            if (!end_ || start < end_) end_ = start;
+            if (!end_ || start < *end_) end_ = start;
             break;
         case Action::kConnect:
         case Action::kDisconnect:
@@ -117,7 +123,7 @@ void Player::resolve() {
     std::erase_if(marks_, [&](const auto& m) { return m.first < prev_start_; });
 }
 
-bool Player::live(const Active& a, uint64_t frame) const { return a.start <= frame && frame < a.start + a.line->hold; }
+bool Player::live(const Active& a, uint64_t frame) const { return a.start <= frame && frame - a.start < a.line->hold; }
 
 PadState Player::pad_at(int player, uint64_t frame) const {
     using namespace qilin::host;
@@ -199,20 +205,21 @@ bool Player::connected(int player) const {
 void Player::on_present() {
     const std::lock_guard l(lock_);
     ++frame_;
-    std::erase_if(active_, [&](const Active& a) { return a.start + a.line->hold + kKeepFrames < frame_; });
+    std::erase_if(active_, [&](const Active& a) { return a.start <= frame_ && frame_ - a.start > a.line->hold + kKeepFrames; });
     resolve();
 }
 
 void Player::mark(std::string_view name) {
     const std::lock_guard l(lock_);
+    if (next_ == script_.lines.size()) return;
     marks_.emplace_back(frame_, std::string(name));
     shot_floor_ = std::max(shot_floor_, frame_ + 1);  // (this frame's picture was taken at its present)
     resolve();
 }
 
 void Player::picture_hash(uint64_t frame, uint64_t hash) {
-    if (!wants_hashes()) return;
     const std::lock_guard l(lock_);
+    if (!pending_hashes_) return;
     hashes_[frame] = hash;
     shot_floor_ = std::max(shot_floor_, frame + 1);
     resolve();
@@ -223,9 +230,12 @@ uint64_t Player::frame() const {
     return frame_;
 }
 
-bool Player::wants_hashes() const { return wants_hashes_; }
+bool Player::wants_hashes() const {
+    const std::lock_guard l(lock_);
+    return pending_hashes_ != 0;
+}
 
-uint64_t Player::end_frame() const {
+std::optional<uint64_t> Player::end_frame() const {
     const std::lock_guard l(lock_);
     return end_;
 }

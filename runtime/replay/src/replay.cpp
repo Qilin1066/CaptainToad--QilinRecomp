@@ -2,12 +2,14 @@
 #include "nx/replay/replay.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include "nx/replay/capture.hpp"
 #include "nx/replay/clock.hpp"
@@ -30,7 +32,7 @@ void log_stderr(const char* line) { std::fprintf(stderr, "replay: %s\n", line); 
 struct State {
     std::mutex lock;
     std::condition_variable cv;
-    void (*log)(const char*) = log_stderr;
+    std::atomic<void (*)(const char*)> log{log_stderr};
     Settings settings;
     bool started = false;
     std::unique_ptr<Player> player;
@@ -38,6 +40,7 @@ struct State {
     Clock clock;
     uint64_t frames = 0;     // presents (the guest's side)
     uint64_t shown = 0;      // presents the main thread has looked at
+    uint64_t generation = 0;
     bool attached = false;   // the main thread calls shown()
     bool skipped_logged = false;
     bool end_logged = false;
@@ -48,19 +51,43 @@ State& state() {
     return s;
 }
 
-void say(const std::string& line) { state().log(line.c_str()); }
+void say(const std::string& line) { state().log.load(std::memory_order_relaxed)(line.c_str()); }
 
 bool want_pictures(const State& s) {
     return (s.capture && (s.capture->hashing() || !s.settings.shot_dir.empty())) || (s.player && s.player->wants_hashes());
 }
 
-uint64_t end_frame(const State& s) {
-    uint64_t end = s.settings.end_frame;
+std::optional<uint64_t> end_frame(const State& s) {
+    std::optional<uint64_t> end;
+    if (s.settings.end_frame) end = s.settings.end_frame;
     if (s.player) {
-        const uint64_t script_end = s.player->end_frame();
-        if (script_end && (!end || script_end < end)) end = script_end;
+        const auto script_end = s.player->end_frame();
+        if (script_end && (!end || *script_end < *end)) end = script_end;
     }
     return end;
+}
+
+void reset(State& s) {
+    ++s.generation;
+    s.settings = {};
+    s.started = s.attached = s.skipped_logged = s.end_logged = false;
+    s.player.reset();
+    s.capture.reset();
+    s.clock.reset();
+    s.frames = s.shown = 0;
+    s.cv.notify_all();
+}
+
+bool parse_capture_frames(const Settings& settings, Capture::Options& options, std::string& error) {
+    if (!parse_frames(settings.hash_frames, options.hash_frames, error)) {
+        error = "TOAD_HASH_FRAMES: " + error;
+        return false;
+    }
+    if (!parse_frames(settings.shot_frames, options.shot_frames, error)) {
+        error = "TOAD_SHOT_FRAMES: " + error;
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -86,43 +113,40 @@ bool settings_from(Getenv get, Settings& out, std::string& error) {
     out.shot_frames = value("TOAD_SHOT_FRAMES");
     const std::string headless = value("TOAD_HEADLESS");
     out.headless = (!headless.empty() && headless != "0") || !out.hashes.empty() || !out.shot_dir.empty();
-    FrameSet check;
-    if (!parse_frames(out.hash_frames, check, error)) return error = "TOAD_HASH_FRAMES: " + error, false;
-    if (!parse_frames(out.shot_frames, check, error)) return error = "TOAD_SHOT_FRAMES: " + error, false;
-    return true;
+    Capture::Options check;
+    return parse_capture_frames(out, check, error);
 }
 
-void set_log(void (*log)(const char*)) { state().log = log ? log : log_stderr; }
+void set_log(void (*log)(const char*)) { state().log.store(log ? log : log_stderr, std::memory_order_relaxed); }
 
 bool start(const Settings& settings, std::string& error) {
-    State& s = state();
-    stop();
-    const std::lock_guard l(s.lock);
-    s.settings = settings;
+    Capture::Options options;
+    if (!parse_capture_frames(settings, options, error)) return false;
+    std::unique_ptr<Player> player;
     if (settings.active) {
         Script script;
         if (!settings.script.empty() && !load_script(qilin::native_path(settings.script), script, error)) {
             error = settings.script + ": " + error;
             return false;
         }
-        s.player = std::make_unique<Player>(std::move(script), settings.by_position);
-        if (s.player->wants_hashes()) s.settings.headless = true;  // (pictures are read back headless)
+        player = std::make_unique<Player>(std::move(script), settings.by_position);
     }
+    State& s = state();
+    const std::lock_guard l(s.lock);
+    reset(s);
     if (!settings.hashes.empty() || !settings.shot_dir.empty()) {
-        Capture::Options o;
-        o.hashes = settings.hashes;
-        parse_frames(settings.hash_frames, o.hash_frames, error);
-        parse_frames(settings.shot_frames, o.shot_frames, error);
-        error.clear();
-        o.shot_dir = qilin::native_path(settings.shot_dir);
-        s.capture = std::make_unique<Capture>(std::move(o), [](const std::string& line) { say(line); });
-        if (!s.capture->ok()) {
-            error = s.capture->error();
-            s.capture.reset();
-            s.player.reset();
+        options.hashes = settings.hashes;
+        options.shot_dir = qilin::native_path(settings.shot_dir);
+        auto capture = std::make_unique<Capture>(std::move(options), [](const std::string& line) { say(line); });
+        if (!capture->ok()) {
+            error = capture->error();
             return false;
         }
+        s.capture = std::move(capture);
     }
+    s.settings = settings;
+    s.player = std::move(player);
+    s.settings.headless |= s.capture != nullptr || (s.player && s.player->wants_hashes());
     s.started = true;
     return true;
 }
@@ -140,20 +164,14 @@ bool start_from_env() {
             (s.settings.script.empty() ? std::string("nobody") : s.settings.script));
     if (s.capture) say("pictures: hashes " + (s.settings.hashes.empty() ? std::string("off") : s.settings.hashes) +
                        ", PNGs " + (s.settings.shot_dir.empty() ? std::string("off") : s.settings.shot_dir));
-    if (end_frame(s)) say("the run ends at frame " + std::to_string(end_frame(s)));
+    if (const auto end = end_frame(s)) say("the run ends at frame " + std::to_string(*end));
     return true;
 }
 
 void stop() {
     State& s = state();
     const std::lock_guard l(s.lock);
-    s.settings = {};
-    s.started = s.attached = s.skipped_logged = s.end_logged = false;
-    s.player.reset();
-    s.capture.reset();
-    s.clock.reset();
-    s.frames = s.shown = 0;
-    s.cv.notify_all();
+    reset(s);
 }
 
 bool active() { return state().settings.active; }
@@ -175,7 +193,8 @@ void on_present() {
     if (s.player) s.player->on_present();
     if (!s.attached || !want_pictures(s)) return;
     // Lockstep: the game goes on once this frame's picture is taken, so each picture is the frame's own.
-    for (int waited = 0; s.started && s.attached && s.shown < f; ) {
+    const uint64_t generation = s.generation;
+    for (int waited = 0; s.generation == generation && s.started && s.attached && s.shown < f; ) {
         if (s.cv.wait_for(l, std::chrono::seconds(10)) == std::cv_status::timeout)
             say("frame " + std::to_string(f) + ": waiting " + std::to_string(waited += 10) + " s for its picture");
     }
@@ -213,18 +232,19 @@ void shown(uint64_t presented, const std::function<std::vector<uint8_t>()>& read
     if (wanted) {
         // (The guest waits for this frame in on_present, or has run on without lockstep: either way the lock isn't
         // needed for the read back.)
-        Capture* capture = s.capture.get();
-        Player* player = s.player.get();
+        const uint64_t generation = s.generation;
         l.unlock();
         const std::vector<uint8_t> rgba = read_back();
-        if (rgba.size() < size_t(width) * height * 4) {
+        l.lock();
+        if (s.generation != generation || presented <= s.shown) return;
+        const uint64_t pixels = uint64_t{width} * height;
+        if (!width || !height || pixels > rgba.size() / 4) {
             say("frame " + std::to_string(presented) + ": no picture to read back");
         } else {
-            const std::span<const uint8_t> picture(rgba.data(), size_t(width) * height * 4);
-            const uint64_t hash = capture ? capture->picture(presented, width, height, picture, shots) : picture_hash(picture);
-            if (player) player->picture_hash(presented, hash);
+            const std::span<const uint8_t> picture(rgba.data(), static_cast<size_t>(pixels) * 4);
+            const uint64_t hash = s.capture ? s.capture->picture(presented, width, height, picture, shots) : picture_hash(picture);
+            if (s.player) s.player->picture_hash(presented, hash);
         }
-        l.lock();
     }
     s.shown = std::max(s.shown, presented);
     s.cv.notify_all();
@@ -233,9 +253,9 @@ void shown(uint64_t presented, const std::function<std::vector<uint8_t>()>& read
 bool finished() {
     State& s = state();
     const std::lock_guard l(s.lock);
-    const uint64_t end = end_frame(s);
+    const auto end = end_frame(s);
     const uint64_t reached = s.attached ? s.shown : s.frames;
-    if (!s.started || !end || reached < end) return false;
+    if (!s.started || !end || reached < *end) return false;
     if (!s.end_logged) {
         s.end_logged = true;
         const size_t waiting = s.player ? s.player->waiting() : 0;

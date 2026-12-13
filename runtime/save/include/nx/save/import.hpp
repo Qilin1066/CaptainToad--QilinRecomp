@@ -71,8 +71,8 @@ struct Result {
     std::filesystem::path backup;       // where the save it replaced went (empty: there was none)
 };
 
-// Copies the save's files into <data>/save now. A save already there is moved to <data>/save-backup-<time> first,
-// and put back if the copy fails. Only while the game isn't running.
+// Imports a complete copy through the save recovery protocol. An existing save is backed up to
+// <data>/save-backup-<time> before publication. Only while the game isn't running.
 Result import_save(const Found& from, const std::filesystem::path& data);
 
 // For the settings menu ("Import save from emulator"): copies the save to <data>/save-import, which the next

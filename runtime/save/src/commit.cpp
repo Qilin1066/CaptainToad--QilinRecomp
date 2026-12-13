@@ -1,11 +1,16 @@
 // Save data committed in one step (commit.hpp): copy, flush to disk, rename, swap.
 #include "nx/save/commit.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
+#include <fstream>
+#include <set>
 #include <system_error>
 #include <vector>
 
 #include "nx/save/import.hpp"
+#include "save_tree.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -36,17 +41,12 @@ std::string utf8(const fs::path& p) {
     return {s.begin(), s.end()};
 }
 
-bool present(const fs::path& p) {
+bool directory_state(const fs::path& p, bool& present, std::string& error) {
     std::error_code ec;
-    return fs::exists(p, ec);
-}
-
-// Removes a folder and what's in it; false if it's still there.
-bool remove_folder(const fs::path& p, std::string& error) {
-    std::error_code ec;
-    fs::remove_all(p, ec);
-    if (!present(p)) return true;
-    error = "can't remove " + utf8(p) + (ec ? ": " + ec.message() : "");
+    const fs::file_status status = fs::symlink_status(p, ec);
+    present = status.type() != fs::file_type::not_found;
+    if (!present || fs::is_directory(status)) return true;
+    error = "can't use " + utf8(p) + (ec ? ": " + ec.message() : ": not a directory");
     return false;
 }
 
@@ -83,8 +83,37 @@ void sync_folder(const fs::path& p) {
 #endif
 }
 
-// Renames a folder (the target must not exist) and makes the change last.
-bool move(const fs::path& from, const fs::path& to, std::string& error) {
+bool equal_files(const fs::path& a, const fs::path& b) {
+    std::error_code ec;
+    const auto size = fs::file_size(a, ec);
+    if (ec || fs::file_size(b, ec) != size || ec) return false;
+    std::ifstream left(a, std::ios::binary), right(b, std::ios::binary);
+    if (!left || !right) return false;
+    std::array<char, 16384> left_bytes, right_bytes;
+    for (auto remaining = size; remaining;) {
+        const auto count = std::min<uintmax_t>(remaining, left_bytes.size());
+        if (!left.read(left_bytes.data(), std::streamsize(count)) ||
+            !right.read(right_bytes.data(), std::streamsize(count)) ||
+            !std::equal(left_bytes.data(), left_bytes.data() + count, right_bytes.data())) return false;
+        remaining -= count;
+    }
+    return left.peek() == std::char_traits<char>::eof() && !left.bad() &&
+           right.peek() == std::char_traits<char>::eof() && !right.bad();
+}
+
+}  // namespace
+
+namespace detail {
+
+bool remove_folder(const fs::path& p, std::string& error) {
+    std::error_code ec;
+    fs::remove_all(p, ec);
+    if (!ec) return true;
+    error = "can't remove " + utf8(p) + ": " + ec.message();
+    return false;
+}
+
+bool move_folder(const fs::path& from, const fs::path& to, std::string& error) {
 #ifdef _WIN32
     if (!MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) {
         error = "can't rename " + utf8(from) + " to " + utf8(to) + ": " +
@@ -126,8 +155,6 @@ bool copy_file(const fs::path& from, const fs::path& to, bool durable, std::stri
     return ok;
 }
 
-enum class Copied { ok, failed, stopped };
-
 // The regular files under `from` into `to` (made here), the folders between too. `durable`: each file and folder
 // flushed to the disk, and `stop` asked after each file.
 Copied copy_tree(const fs::path& from, const fs::path& to, bool durable, std::string& error, const StopAt& stop) {
@@ -141,15 +168,19 @@ Copied copy_tree(const fs::path& from, const fs::path& to, bool durable, std::st
     for (fs::recursive_directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code fec;
         const fs::path target = to / it->path().lexically_relative(from);
-        if (it->is_symlink(fec)) continue;
-        if (it->is_directory(fec)) {
+        const fs::file_status status = it->symlink_status(fec);
+        if (fec) {
+            error = "can't inspect " + utf8(it->path()) + ": " + fec.message();
+            return Copied::failed;
+        }
+        if (fs::is_directory(status)) {
             fs::create_directories(target, fec);
             if (fec) {
                 error = "can't make " + utf8(target) + ": " + fec.message();
                 return Copied::failed;
             }
             folders.push_back(target);
-        } else if (it->is_regular_file(fec)) {
+        } else if (fs::is_regular_file(status)) {
             if (!copy_file(it->path(), target, durable, error)) return Copied::failed;
             if (durable && stop && !stop(Step::copied_file)) return Copied::stopped;
         }
@@ -163,25 +194,71 @@ Copied copy_tree(const fs::path& from, const fs::path& to, bool durable, std::st
     return Copied::ok;
 }
 
-}  // namespace
+bool equal_trees(const fs::path& a, const fs::path& b) {
+    std::error_code ec;
+    if (!fs::is_directory(fs::symlink_status(b, ec))) return false;
+    std::set<fs::path> entries;
+    for (fs::recursive_directory_iterator it(a, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto type = it->symlink_status(ec).type();
+        if (ec) return false;
+        const fs::path relative = it->path().lexically_relative(a);
+        const fs::path matching = b / relative;
+        if (fs::symlink_status(matching, ec).type() != type || ec) return false;
+        if (type != fs::file_type::directory &&
+            (type != fs::file_type::regular || !equal_files(it->path(), matching))) return false;
+        entries.insert(relative);
+    }
+    if (ec) return false;
+    for (fs::recursive_directory_iterator it(b, ec), end; !ec && it != end; it.increment(ec)) {
+        if (entries.erase(it->path().lexically_relative(b)) == 0) return false;
+    }
+    return !ec && entries.empty();
+}
+
+bool publish_prepared(const fs::path& data, const fs::path& prepared, std::string& error, const StopAt& stop) {
+    if (!move_folder(prepared, new_folder(data), error)) {
+        std::string ignored;
+        remove_folder(prepared, ignored);
+        return false;
+    }
+    if (stop && !stop(Step::complete)) return false;
+    std::string late;
+    if (recover(data, late, stop)) return true;
+    if (late.empty()) return false;
+    error = "committed, but not yet in place (" + late + "); the next mount or start puts it there";
+    return true;
+}
+
+}  // namespace detail
+
+using detail::Copied;
+using detail::copy_tree;
+using detail::move_folder;
+using detail::remove_folder;
 
 fs::path working_folder(const fs::path& data) { return data / "save.work"; }
 
 bool recover(const fs::path& data, std::string& error, const StopAt& stop) {
+    error.clear();
     const fs::path committed = save_folder(data), next = new_folder(data), old = old_folder(data);
+    bool has_committed = false, has_next = false, has_old = false;
+    if (!directory_state(committed, has_committed, error) || !directory_state(next, has_next, error) ||
+        !directory_state(old, has_old, error)) return false;
     // A copy that never became save.new: the commit it belonged to didn't happen.
-    if (!remove_folder(tmp_folder(data), error)) return false;
-    if (present(next)) {
+    bool has_tmp = false;
+    if (!directory_state(tmp_folder(data), has_tmp, error) ||
+        (has_tmp && !remove_folder(tmp_folder(data), error))) return false;
+    if (has_next) {
         // Complete: finish the swap.
-        if (present(committed)) {
-            if (!remove_folder(old, error) || !move(committed, old, error)) return false;
+        if (has_committed) {
+            if (!remove_folder(old, error) || !move_folder(committed, old, error)) return false;
             if (stop && !stop(Step::old_aside)) return false;
         }
-        if (!move(next, committed, error)) return false;
+        if (!move_folder(next, committed, error)) return false;
         if (stop && !stop(Step::new_in_place)) return false;
-    } else if (!present(committed) && present(old)) {
+    } else if (!has_committed && has_old) {
         // Only the save before (a swap that lost save.new some other way): it's the committed one.
-        if (!move(old, committed, error)) return false;
+        if (!move_folder(old, committed, error)) return false;
     }
     std::string ignored;  // save.old left behind is harmless: the next recover removes it
     remove_folder(old, ignored);
@@ -197,16 +274,23 @@ bool open_working(const fs::path& data, std::string& error) {
         error = "can't make " + utf8(committed) + ": " + ec.message();
         return false;
     }
-    if (!remove_folder(work, error)) return false;
-    return copy_tree(committed, work, false, error, {}) == Copied::ok;
+    // Finish the fresh copy before discarding any working files. A failed
+    // copy must never become the next commit's source.
+    const fs::path tmp = tmp_folder(data);
+    if (copy_tree(committed, tmp, false, error, {}) == Copied::ok &&
+        remove_folder(work, error) && move_folder(tmp, work, error)) return true;
+    std::string ignored;
+    remove_folder(tmp, ignored);
+    return false;
 }
 
 bool commit(const fs::path& data, std::string& error, const StopAt& stop) {
     // A commit before this one cut short: finished (or dropped) first, so save.new is free.
     if (!recover(data, error)) return false;
     const fs::path work = working_folder(data), tmp = tmp_folder(data);
-    std::error_code ec;
-    if (!fs::is_directory(work, ec)) {
+    bool has_work = false;
+    if (!directory_state(work, has_work, error)) return false;
+    if (!has_work) {
         error = "no working copy in " + utf8(work);
         return false;
     }
@@ -220,18 +304,7 @@ bool commit(const fs::path& data, std::string& error, const StopAt& stop) {
     }
     }
     if (stop && !stop(Step::copied)) return false;
-    if (!move(tmp, new_folder(data), error)) {
-        std::string ignored;
-        remove_folder(tmp, ignored);
-        return false;
-    }
-    if (stop && !stop(Step::complete)) return false;
-    // Committed from here: a swap that fails now is finished by the next recover.
-    std::string late;
-    if (recover(data, late, stop)) return true;
-    if (late.empty()) return false;  // stopped
-    error = "committed, but not yet in place (" + late + "); the next mount or start puts it there";
-    return true;
+    return detail::publish_prepared(data, tmp, error, stop);
 }
 
 }  // namespace nx::save

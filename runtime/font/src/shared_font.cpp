@@ -5,7 +5,9 @@
 #include <bit>
 #include <cstdio>
 #include <fstream>
-#include <iterator>
+
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 
 namespace nx::font {
 
@@ -21,20 +23,31 @@ void put_be32(uint8_t* p, uint32_t v) {
     for (int i = 0; i < 4; ++i) p[i] = uint8_t(v >> (24 - 8 * i));
 }
 
-// Which key a header's first word was made with; 0 when it is plain; nullopt when it is not a BFTTF.
-std::optional<uint32_t> bfttf_key(std::span<const uint8_t> d) {
+struct FontHeader {
+    uint32_t key, size;
+    bool reversed = false;
+};
+
+std::optional<FontHeader> bfttf_header(std::span<const uint8_t> d) {
     if (d.size() < 8) return std::nullopt;
     const uint32_t w0 = le32(d.data());
-    if (w0 == kBfttfPlainMagic) return 0u;
+    if (w0 == kBfttfPlainMagic) return FontHeader{0, be32(d.data() + 4)};
     const uint32_t key = w0 == 0x1A879BD9u ? kBfttfKeyAlt : kBfttfKey;
-    if ((be32(d.data()) ^ key) != 0x7F9A0218u) return std::nullopt;
-    return key;
+    if ((be32(d.data()) ^ key) == 0x7F9A0218u) return FontHeader{key, be32(d.data() + 4) ^ key};
+    const uint32_t reversed_key = w0 ^ 0x7F9A0218u;
+    if (reversed_key == kBfttfKey || reversed_key == kBfttfKeyAlt)
+        return FontHeader{reversed_key, std::byteswap(le32(d.data() + 4) ^ reversed_key), true};
+    return std::nullopt;
 }
 
 std::vector<uint8_t> read_file(const std::filesystem::path& p) {
-    std::ifstream f(p, std::ios::binary);
+    std::ifstream f(p, std::ios::binary | std::ios::ate);
     if (!f) return {};
-    return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    const auto length = f.tellg();
+    if (length < 8 || uint64_t(length) > UINT32_MAX || !f.seekg(0)) return {};
+    std::vector<uint8_t> data(static_cast<size_t>(length));
+    if (!f.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()))) return {};
+    return data;
 }
 
 constexpr const char* kConsoleNames[kSharedFontTypes] = {
@@ -82,37 +95,39 @@ const char* console_file_name(SharedFontType t) {
     return i < kSharedFontTypes ? kConsoleNames[i] : "";
 }
 
-bool is_bfttf(std::span<const uint8_t> data) { return bfttf_key(data).has_value(); }
+bool is_bfttf(std::span<const uint8_t> data) { return bfttf_header(data).has_value(); }
 
 std::optional<std::vector<uint8_t>> decode_bfttf(std::span<const uint8_t> d) {
-    const std::optional<uint32_t> key = bfttf_key(d);
-    if (key) {  // the SDK's own reading
-        const uint32_t size = *key ? be32(d.data() + 4) ^ *key : be32(d.data() + 4);
-        if (size > d.size() - 8) return std::nullopt;
-        std::vector<uint8_t> out(d.begin() + 8, d.begin() + 8 + std::ptrdiff_t(size));
-        if (*key) {
+    const auto header = bfttf_header(d);
+    if (!header || header->size > d.size() - 8) return std::nullopt;
+    const uint32_t key = header->key;
+    if (!header->reversed) {
+        const auto payload = d.subspan(8, header->size);
+        std::vector<uint8_t> out(payload.begin(), payload.end());
+        if (key) {
             uint8_t k[4];
-            put_be32(k, *key);
+            put_be32(k, key);
             for (size_t i = 0; i < out.size(); ++i) out[i] ^= k[i & 3];
         }
         return out;
     }
     // The same words read little endian, each XORed and then byte-swapped (how dumps of the console's archives are
     // read elsewhere); find_font keeps the result only if it is a font.
-    if (d.size() < 8) return std::nullopt;
-    const uint32_t k = le32(d.data()) ^ 0x7F9A0218u;
-    if (k != kBfttfKey && k != kBfttfKeyAlt) return std::nullopt;
-    const uint32_t size = std::byteswap(le32(d.data() + 4) ^ k);
-    if (size > d.size() - 8) return std::nullopt;
-    std::vector<uint8_t> out(((size_t(size) + 3) & ~size_t(3)), 0);
-    for (size_t i = 0; i + 4 <= out.size() && 8 + i + 4 <= d.size(); i += 4)
-        put_le32(out.data() + i, std::byteswap(le32(d.data() + 8 + i) ^ k));
-    out.resize(size);
+    const uint64_t padded = (uint64_t{header->size} + 3) & ~uint64_t{3};
+    if (padded > d.size() - 8) return std::nullopt;
+    std::vector<uint8_t> out(static_cast<size_t>(padded));
+    for (size_t i = 0; i < out.size(); i += 4)
+        put_le32(out.data() + i, std::byteswap(le32(d.data() + 8 + i) ^ key));
+    out.resize(header->size);
     return out;
 }
 
 std::vector<uint8_t> encode_bfttf(std::span<const uint8_t> ttf, uint32_t key) {
-    std::vector<uint8_t> out(8 + ((ttf.size() + 3) & ~size_t(3)), 0);
+    if (ttf.size() > UINT32_MAX || (key != 0 && key != kBfttfKey && key != kBfttfKeyAlt)) return {};
+    const uint64_t padded = (uint64_t{ttf.size()} + 3) & ~uint64_t{3};
+    std::vector<uint8_t> out;
+    if (padded + 8 > out.max_size()) return {};
+    out.resize(static_cast<size_t>(padded + 8));
     const auto size = uint32_t(ttf.size());
     if (key == 0) {
         put_le32(out.data(), kBfttfPlainMagic);
@@ -135,11 +150,12 @@ bool is_sfnt(std::span<const uint8_t> d) {
     const uint32_t tag = be32(d.data());
     if (tag != 0x00010000u && tag != 0x74727565u /* true */ && tag != 0x4F54544Fu /* OTTO */) return false;
     const uint16_t tables = be16(d.data() + 4);
-    if (tables == 0 || tables > 64 || 12 + size_t(tables) * 16 > d.size()) return false;
+    const size_t directory_end = 12 + size_t(tables) * 16;
+    if (tables == 0 || directory_end > d.size()) return false;
     for (uint16_t i = 0; i < tables; ++i) {
         const uint8_t* rec = d.data() + 12 + size_t(i) * 16;
         const uint64_t off = be32(rec + 8), len = be32(rec + 12);
-        if (off + len > d.size()) return false;
+        if (off < directory_end || off % 4 != 0 || off + len > d.size()) return false;
     }
     return true;
 }
@@ -147,16 +163,21 @@ bool is_sfnt(std::span<const uint8_t> d) {
 std::span<const char* const> system_font_candidates() { return kSystemFonts; }
 
 FontFile find_font(SharedFontType t, std::span<const std::filesystem::path> dirs, const char* env_font, bool system) {
+    return find_font(t, dirs, env_font ? qilin::native_path(env_font) : std::filesystem::path{}, system);
+}
+
+FontFile find_font(SharedFontType t, std::span<const std::filesystem::path> dirs,
+                   const std::filesystem::path& env_font, bool system) {
     FontFile f;
     auto take = [&](const std::filesystem::path& p) {
         std::error_code ec;
         if (!std::filesystem::is_regular_file(p, ec)) return false;
         f.ttf = font_bytes(p);
         if (f.ttf.empty()) {
-            std::fprintf(stderr, "font: %s is not a TrueType, OpenType or BFTTF font\n", p.string().c_str());
+            std::fprintf(stderr, "font: %s is not a TrueType, OpenType or BFTTF font\n", qilin::utf8_path(p).c_str());
             return false;
         }
-        f.source = p.string();
+        f.source = qilin::utf8_path(p);
         return true;
     };
     const std::string n = std::to_string(uint32_t(t));
@@ -166,15 +187,24 @@ FontFile find_font(SharedFontType t, std::span<const std::filesystem::path> dirs
             return f;
     for (const std::filesystem::path& dir : dirs)
         if (take(dir / "shared.ttf") || take(dir / "shared.otf")) return f;
-    if (env_font && *env_font && take(std::filesystem::path(env_font))) return f;
-    if (system)
+    if (!env_font.empty() && take(env_font)) return f;
+    if (system) {
+#if defined(_WIN32)
+        if (const auto windows = qilin::rt::environment_path("WINDIR"); !windows.empty()) {
+            for (const char* p : system_font_candidates())
+                if (take(windows / "Fonts" / std::filesystem::path(p).filename())) return f;
+        }
+#endif
         for (const char* p : system_font_candidates())
             if (take(std::filesystem::path(p))) return f;
+    }
     return {};
 }
 
 std::vector<uint8_t> guest_image(std::span<const uint8_t> ttf) {
-    std::vector<uint8_t> out(kGuestHeader + ttf.size());
+    std::vector<uint8_t> out;
+    if (ttf.size() > UINT32_MAX || ttf.size() > out.max_size() - kGuestHeader) return out;
+    out.resize(kGuestHeader + ttf.size());
     put_le32(out.data(), kBfttfPlainMagic);
     put_be32(out.data() + 4, uint32_t(ttf.size()));
     std::copy(ttf.begin(), ttf.end(), out.begin() + kGuestHeader);

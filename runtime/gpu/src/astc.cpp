@@ -4,9 +4,11 @@
 // sizes outside 4..12 are rejected. HDR endpoint modes and HDR void extents decode to the error colour (magenta),
 // as do illegal encodings; the game's textures are LDR.
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 #include "nx/gpu/texture.hpp"
+#include "texture_math.hpp"
 
 namespace nx::gpu {
 
@@ -310,20 +312,28 @@ int partition_of(uint32_t seed, uint32_t x, uint32_t y, uint32_t z, int count, b
     return c >= d ? 2 : 3;
 }
 
+void error_texel(uint8_t* rgba) { rgba[0] = 0xFF, rgba[1] = 0, rgba[2] = 0xFF, rgba[3] = 0xFF; }
+
 bool error_block(uint32_t bw, uint32_t bh, uint8_t* rgba) {
-    for (uint32_t k = 0; k < bw * bh; k++) rgba[4 * k] = 0xFF, rgba[4 * k + 1] = 0, rgba[4 * k + 2] = 0xFF, rgba[4 * k + 3] = 0xFF;
+    for (uint32_t k = 0; k < bw * bh; k++) error_texel(rgba + 4 * k);
     return false;
 }
 
 }  // namespace
 
 bool decode_astc_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, uint8_t* rgba) {
+    if (!src || !rgba) return false;
     if (bw < 4 || bh < 4 || bw > 12 || bh > 12) return error_block(std::min(bw, 12u), std::min(bh, 12u), rgba);
     Block b;
     std::memcpy(b.w, src, 16);
+    if constexpr (std::endian::native == std::endian::big)
+        for (auto& word : b.w) word = std::byteswap(word);
     const uint32_t mode = b.get(0, 11);
     if ((mode & 0x1FF) == 0x1FC) {  // void extent: one colour (the extent coordinates are only a hint)
-        if (mode & 0x200) return error_block(bw, bh, rgba);  // HDR
+        if ((mode & 0x200) || b.get(10, 2) != 3) return error_block(bw, bh, rgba);
+        const uint32_t s0 = b.get(12, 13), s1 = b.get(25, 13), t0 = b.get(38, 13), t1 = b.get(51, 13);
+        const bool no_extent = (s0 & s1 & t0 & t1) == 0x1FFF;
+        if (!no_extent && (s0 >= s1 || t0 >= t1)) return error_block(bw, bh, rgba);
         uint8_t c[4];
         for (int k = 0; k < 4; k++) c[k] = uint8_t(b.get(64 + 16 * k, 16) >> 8);
         for (uint32_t k = 0; k < bw * bh; k++) std::memcpy(rgba + 4 * k, c, 4);
@@ -364,9 +374,13 @@ bool decode_astc_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, 
     IseValue cv[18];
     ise_decode(b, color_start, ncolors, crange, cv);
     uint8_t colors[18], ep[4][2][4];
+    bool endpoint_ok[4] = {};
+    bool whole_block_ok = true;
     for (int k = 0; k < ncolors; k++) colors[k] = unquantize_color(cv[k], crange);
-    for (int p = 0, at = 0; p < partitions; at += int((cem[p] >> 2) + 1) * 2, p++)
-        if (!endpoints(cem[p], colors + at, ep[p][0], ep[p][1])) return error_block(bw, bh, rgba);
+    for (int p = 0, at = 0; p < partitions; at += int((cem[p] >> 2) + 1) * 2, p++) {
+        endpoint_ok[p] = endpoints(cem[p], colors + at, ep[p][0], ep[p][1]);
+        whole_block_ok &= endpoint_ok[p];
+    }
 
     const Block rev{{reverse64(b.w[1]), reverse64(b.w[0])}};  // the weights are stored from bit 127 down
     IseValue wv[64];
@@ -389,6 +403,10 @@ bool decode_astc_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, 
             }
             const int part = partitions > 1 ? partition_of(seed, s, t, 0, partitions, small) : 0;
             uint8_t* o = rgba + 4 * (t * bw + s);
+            if (!endpoint_ok[part]) {
+                error_texel(o);
+                continue;
+            }
             for (int c = 0; c < 4; c++) {
                 const int wt = dual && uint32_t(c) == ccs ? pw[1] : pw[0];
                 const uint32_t e0 = ep[part][0][c], e1 = ep[part][1][c];
@@ -396,15 +414,20 @@ bool decode_astc_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, 
                 o[c] = uint8_t(((c0 * uint32_t(64 - wt) + c1 * uint32_t(wt) + 32) >> 6) >> 8);
             }
         }
-    return true;
+    return whole_block_ok;
 }
 
 uint64_t decode_astc(std::span<const uint8_t> blocks, uint32_t width, uint32_t height, uint32_t slices,
                      uint32_t bw, uint32_t bh, bool srgb, std::span<uint8_t> rgba) {
     if (!width || !height || !slices || bw < 4 || bh < 4 || bw > 12 || bh > 12) return 0;
-    const uint32_t bx = (width + bw - 1) / bw, by = (height + bh - 1) / bh;
+    const auto bx = static_cast<uint32_t>(detail::div_up(width, bw)), by = static_cast<uint32_t>(detail::div_up(height, bh));
     const uint64_t rows = uint64_t(slices) * by;  // block rows over all slices
-    if (blocks.size() < rows * bx * 16 || rgba.size() < uint64_t(width) * height * slices * 4) return rows * bx;
+    const uint64_t count = detail::size_product({rows, bx});
+    if (!count) return UINT64_MAX;
+    const uint64_t compressed = detail::size_product({count, 16});
+    const uint64_t pixels = detail::size_product({width, height, slices, 4});
+    if (!compressed || !pixels || blocks.size() < compressed || rgba.size() < pixels ||
+        detail::overlap(blocks.first(compressed), rgba.first(pixels))) return count;
     uint64_t bad = 0;
     uint8_t texels[12 * 12 * 4];
     for (uint64_t row = 0; row < rows; row++) {
