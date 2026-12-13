@@ -105,8 +105,9 @@ code=$?
 set -e
 [ "$code" -eq "$IDENTIFY_STANDIN_EXIT" ] && grep -q '"ok": false' "$scratch/identify.json" || { cat "$scratch/identify.json" "$scratch/identify.log"; fail "qilin identify said $code"; }
 
-arch=x86_64
-[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] && arch=arm64
+# The compiler follows this process architecture, including under Rosetta.
+arch=$(uname -m)
+case $arch in arm64|x86_64) ;; *) fail "unsupported macOS architecture: $arch" ;; esac
 # This Mac's Python (qilin takes the one for its processor) has what the lifter imports.
 py="$kit/python-$arch/bin/python3"
 "$py" -I -c "import sys; sys.path.insert(0, sys.argv[1]); import capstone, lz4.block, recomp.nso; print('python', sys.version.split()[0])" "$kit/lift" ||

@@ -31,13 +31,13 @@ set -- "$scratch"/unpacked/*
 top=$1
 kit="$top/kit"
 # game.txt as the launcher reads it (kit_text.hpp): spaces around '=', a later line wins.
-setting() { tr -d '\r' < "$kit/game.txt" | sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" | tail -n 1; }
+. "$here/smoke-flags.sh"
+setting() { smoke_flag_value "$1" "$kit/game.txt" || true; }
 title=$(setting title)
 exe=$(setting exe)
 [ -n "$title" ] && [ -n "$exe" ] || fail "kit/game.txt has no title or exe"
 game=$(setting game)
 . "$here/games.sh"
-. "$here/smoke-flags.sh"   # what tools/game.conf says of it
 case $exe in *.exe) fail "game.txt's exe is $exe: no .exe on Linux" ;; esac
 grep -qx 'compiler=toolchain/zig/zig' "$kit/game.txt" && grep -qx 'compiler_args=c++' "$kit/game.txt" || fail "game.txt doesn't name zig as the compiler"
 for f in "Play $title" README.txt kit/qilin kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png kit/toolchain/zig/zig \
