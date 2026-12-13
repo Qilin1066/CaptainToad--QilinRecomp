@@ -26,6 +26,7 @@
 
 #include "post.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/host/viewport.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/program_name.hpp"
@@ -356,7 +357,7 @@ struct Display::Impl {
         last_new = now, counting = true;
     }
 
-    void show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines);
+    bool show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines);
 
     void make_drawing() {
         vert = module(gpu, kPresentVert, sizeof kPresentVert);
@@ -605,19 +606,9 @@ struct Display::Impl {
 
     // The picture's place in a target this size: see Scaling.
     VkRect2D place(VkExtent2D size, float aspect, uint32_t lines) const {
-        const float W = float(size.width), H = float(size.height);
         if (picture.scaling == Scaling::stretch) return {{0, 0}, size};
-        if (picture.scaling == Scaling::integer && lines) {
-            const uint32_t bh = lines, bw = uint32_t(std::lround(lines * aspect));
-            const uint32_t k = bw ? std::min(size.width / bw, size.height / bh) : 0;  // (a picture too narrow to have a width: fit it)
-            if (k >= 1) return {{int32_t((size.width - bw * k) / 2), int32_t((size.height - bh * k) / 2)}, {bw * k, bh * k}};
-        }
-        float w = W, h = W / aspect;  // fit, and whole multiples where even 1x doesn't fit
-        if (h > H) h = H, w = H * aspect;
-        const int32_t x = int32_t((W - w) / 2), y = int32_t((H - h) / 2);
-        // (At least a pixel each way: a sliver of a window, or a wide picture in a narrow one, would
-        // round to nothing, and a viewport with no width or height isn't allowed.)
-        return {{x, y}, {uint32_t(std::max(1L, std::lround(w))), uint32_t(std::max(1L, std::lround(h)))}};
+        const auto r = picture_viewport(size.width, size.height, aspect, picture.scaling == Scaling::integer ? lines : 0);
+        return {{static_cast<int32_t>(r.x), static_cast<int32_t>(r.y)}, {r.w, r.h}};
     }
 
     // Before a frame's commands, with nothing in flight: the passes before the
@@ -673,7 +664,7 @@ struct Display::Impl {
         vkCmdSetScissor(cmd, 0, 1, &whole);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[picture.look == Look::crt ? 1 : 0]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
-        const Push p{{lines ? float(std::lround(lines * aspect)) : pic_w, lines ? float(lines) : pic_h}, picture.scanlines, picture.mask};
+        const Push p{{lines ? static_cast<float>(std::clamp(rounded_raster_width(lines, aspect), 1.0, double{UINT32_MAX})) : pic_w, lines ? float(lines) : pic_h}, picture.scanlines, picture.mask};
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         if (overlay) {
@@ -1257,19 +1248,23 @@ void Display::rumble_pad(int place, bool on) {
     }
 }
 
-void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines) {
+bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines) {
     Impl& d = *this;
+    aspect = picture_aspect(aspect, sw, sh);
     last_image = src, last_view = view, last_w = sw, last_h = sh, last_aspect = aspect, last_lines = lines, shown_any = true;
     VkImage dst;
     VkImageView dst_view;
     VkExtent2D dst_size;
     uint32_t index = 0;
     if (d.window) {
-        if (d.background) return;  // iPadOS: nothing drawn in the background
+        if (d.background || (SDL_GetWindowFlags(d.window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) {
+            if (!d.background) d.wait_hidden();
+            return false;
+        }
         if (d.need_rebuild || d.vsync_built != d.picture.vsync || !d.swapchain) d.build_swapchain();
         if (d.extent.width == 0 || d.extent.height == 0 || !d.swapchain) {  // minimised, or no height (build_swapchain stops at either)
             d.wait_hidden();
-            return;
+            return false;
         }
         const auto waited_from = std::chrono::steady_clock::now();
         if (d.gpu.present_wait && d.vsync_built && d.picture.low_latency && d.waitable_id && !d.acquire_stuck) {
@@ -1277,9 +1272,12 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             const VkResult w = vkWaitForPresentKHR(d.gpu.device, d.swapchain, d.waitable_id, 50'000'000);
             if (w == VK_ERROR_OUT_OF_DATE_KHR) {
                 d.need_rebuild = true;
-                return;
+                return false;
             }
-            if (w == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface();
+            if (w == VK_ERROR_SURFACE_LOST_KHR) {
+                d.recreate_surface();
+                return false;
+            }
             if (w != VK_TIMEOUT && w != VK_SUBOPTIMAL_KHR) check(w, "vkWaitForPresentKHR");
         }
         // Bounded too: a compositor that stops releasing images (a covered window on some
@@ -1292,18 +1290,20 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         const bool was_stuck = std::exchange(d.acquire_stuck, r == VK_TIMEOUT || r == VK_NOT_READY);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             d.need_rebuild = true;
-            return;
+            return false;
         }
-        if (r == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface();
+        if (r == VK_ERROR_SURFACE_LOST_KHR) {
+            d.recreate_surface();
+            return false;
+        }
         if (d.acquire_stuck) {  // (the semaphore wasn't signalled: nothing to undo)
             if (was_stuck) d.wait_hidden();
-            return;
+            return false;
         }
         if (r != VK_SUBOPTIMAL_KHR) check(r, "vkAcquireNextImageKHR");
         // This image's last present done with its semaphore, before it is signalled again (at once:
         // the image came back), and its fence ready for this one.
         if (d.wait_presented(&d.presented[index], 1)) check(vkResetFences(d.gpu.device, 1, &d.presented[index]), "vkResetFences");
-        ++d.present_stats.presents;
         d.present_stats.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited_from).count();
         dst = d.swap_images[index];
         dst_view = d.swap_views[index];
@@ -1367,12 +1367,17 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         else if (r == VK_SUBOPTIMAL_KHR) d.need_rebuild = d.suboptimal_rebuilds++ < 3;  // (see suboptimal_rebuilds)
         else if (r == VK_ERROR_SURFACE_LOST_KHR) d.recreate_surface();
         else check(r, "vkQueuePresentKHR");
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) d.waitable_id = id, d.surfaces_lost = 0;
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return false;
+        d.waitable_id = id;
+        d.surfaces_lost = 0;
+        ++d.present_stats.presents;
     }
+    return true;
 }
 
 void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines) {
     Impl& d = *impl_;
+    if (!rgba || !picture_size_fits(width, height, d.gpu.properties.limits.maxImageDimension2D)) return;
     if (d.background) return;  // iPadOS: no GPU work in the background (not even the upload)
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     const VkDeviceSize bytes = VkDeviceSize{width} * height * 4;
@@ -1385,15 +1390,16 @@ void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, floa
         d.frame = Image::create(d.gpu, width, height, kFrameFormat, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     }
     std::memcpy(d.staging.mapped, rgba, bytes);
-    d.show(VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines);
-    d.count_new();
+    if (d.show(VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines)) d.count_new();
+    else d.counting = false;
 }
 
 void Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines) {
     Impl& d = *impl_;
+    if (!image || !view || !picture_size_fits(width, height, d.gpu.properties.limits.maxImageDimension2D)) return;
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-    d.show(image, view, width, height, aspect, lines);
-    d.count_new();
+    if (d.show(image, view, width, height, aspect, lines)) d.count_new();
+    else d.counting = false;
 }
 
 Display::PresentStats Display::take_present_stats() {
