@@ -96,9 +96,10 @@ inline constexpr uint64_t kGameTexturePool = 0x6400000;   // 100 MiB
 // the game's allowance, not its use; scaling it would ask half as much again as the textures need. With the 3D
 // scene at the frame buffer's size the use does follow the area: 440.87 MiB at 5760x3240 (x3), nine times 49 MiB.
 inline constexpr uint64_t kGameTextureUse = 66ull << 20;
-// 2047 MiB: agl takes the pool's size as a signed 32-bit int (DynamicTextureAllocator::initialize sign-extends it;
-// 2 GiB or more is a huge request and the game halts).
-inline constexpr uint64_t kMaxTexturePool = 0x7FF00000;
+inline constexpr uint64_t kStockMaxTexturePool = 0x7FF00000;
+// The allocator's pool offsets are 32-bit. The initialization hook corrects the signed conversion.
+inline constexpr uint64_t kMaxTexturePool = 0xFFF00000;
+inline constexpr uint32_t kMaxFrameDimension = 16384;
 inline constexpr double kGameArea = 1920.0 * 1080.0;
 
 // The pool a docked frame buffer of w x h needs: the game's use scaled by the area, never less than the game's own
@@ -120,10 +121,13 @@ inline int32_t scene_buffer_size(int32_t game, uint32_t native, uint32_t frame) 
 // bytes of effect textures.
 inline float scale_for_pool(float display_aspect, float scale, uint64_t pool) {
     scale = std::clamp(scale, 0.25f, kMaxScale);
+    const DisplayPlan requested = plan_display(display_aspect, scale);
+    if (requested.width <= kMaxFrameDimension && texture_pool_for(requested.width, requested.height) <= pool)
+        return scale;
     for (int pct = int(std::lround(scale * 100.0f)); pct > 100; --pct) {
         const float s = std::min(scale, float(pct) / 100.0f);
         const DisplayPlan p = plan_display(display_aspect, s);
-        if (texture_pool_for(p.width, p.height) <= pool) return s;
+        if (p.width <= kMaxFrameDimension && texture_pool_for(p.width, p.height) <= pool) return s;
     }
     return std::min(scale, 1.0f);
 }
@@ -149,7 +153,7 @@ inline ScalePick pick_scale(float display_aspect, uint32_t picture_height, float
         while (k > 1 && base * float(k) > kMaxScale) --k;
         for (; k > 1; --k) {
             const DisplayPlan p = plan_display(display_aspect, base * float(k));
-            if (texture_pool_for(p.width, p.height) <= pool) break;
+            if (p.width <= kMaxFrameDimension && texture_pool_for(p.width, p.height) <= pool) break;
         }
         r.factor = float(k);
         r.scale = base * float(k);

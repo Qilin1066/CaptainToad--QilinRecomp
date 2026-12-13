@@ -143,6 +143,7 @@ SDL_DisplayID display_named(const std::string& name) {
 struct Display::Impl {
     Options options;
     Picture picture;
+    float aspect_match = 0.0f;
     SDL_Window* window = nullptr;
     Gpu gpu;
     Post post;  // SMAA and FSR 1 before the look
@@ -329,7 +330,8 @@ struct Display::Impl {
     uint32_t last_w = 0, last_h = 0, last_lines = 0;
     float last_aspect = 16.0f / 9.0f;
     bool shown_any = false;
-    FrameTimes times;
+    FrameTimes times, rendered_times;
+    std::chrono::steady_clock::time_point last_rendered{};
     std::string mode_note;  // what fullscreen chose, and why (even_mode)
     std::chrono::steady_clock::time_point last_new{};  // when the last new picture was presented
     bool counting = false;                            // last_new is set
@@ -339,7 +341,7 @@ struct Display::Impl {
         last_new = now, counting = true;
     }
 
-    void show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines);
+    bool show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines);
 
     void make_drawing() {
         vert = module(gpu, kPresentVert, sizeof kPresentVert);
@@ -590,6 +592,7 @@ struct Display::Impl {
     VkRect2D place(VkExtent2D size, float aspect, uint32_t lines) const {
         const float W = float(size.width), H = float(size.height);
         if (picture.scaling == Scaling::stretch) return {{0, 0}, size};
+        if (aspect_match > 0.0f && std::fabs(W / (H * aspect) - 1.0f) <= aspect_match) return {{0, 0}, size};
         if (picture.scaling == Scaling::integer && lines) {
             const uint32_t bh = lines, bw = uint32_t(std::lround(lines * aspect));
             const uint32_t k = bw ? std::min(size.width / bw, size.height / bh) : 0;  // (a picture too narrow to have a width: fit it)
@@ -1238,7 +1241,7 @@ void Display::rumble_pad(int place, bool on) {
     }
 }
 
-void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines) {
+bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines) {
     Impl& d = *this;
     last_image = src, last_view = view, last_w = sw, last_h = sh, last_aspect = aspect, last_lines = lines, shown_any = true;
     VkImage dst;
@@ -1246,11 +1249,11 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
     VkExtent2D dst_size;
     uint32_t index = 0;
     if (d.window) {
-        if (d.background) return;  // iPadOS: nothing drawn in the background
+        if (d.background) return false;  // iPadOS: nothing drawn in the background
         if (d.need_rebuild || d.vsync_built != d.picture.vsync || !d.swapchain) d.build_swapchain();
         if (d.extent.width == 0 || d.extent.height == 0 || !d.swapchain) {  // minimised, or no height (build_swapchain stops at either)
             d.wait_hidden();
-            return;
+            return false;
         }
         const auto waited_from = std::chrono::steady_clock::now();
         if (d.gpu.present_wait && d.vsync_built && d.picture.low_latency && d.waitable_id && !d.acquire_stuck) {
@@ -1258,9 +1261,12 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             const VkResult w = vkWaitForPresentKHR(d.gpu.device, d.swapchain, d.waitable_id, 50'000'000);
             if (w == VK_ERROR_OUT_OF_DATE_KHR) {
                 d.need_rebuild = true;
-                return;
+                return false;
             }
-            if (w == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface();
+            if (w == VK_ERROR_SURFACE_LOST_KHR) {
+                d.recreate_surface();
+                return false;
+            }
             if (w != VK_TIMEOUT && w != VK_SUBOPTIMAL_KHR) check(w, "vkWaitForPresentKHR");
         }
         // Bounded too: a compositor that stops releasing images (a covered window on some
@@ -1273,12 +1279,15 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         const bool was_stuck = std::exchange(d.acquire_stuck, r == VK_TIMEOUT || r == VK_NOT_READY);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             d.need_rebuild = true;
-            return;
+            return false;
         }
-        if (r == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface();
+        if (r == VK_ERROR_SURFACE_LOST_KHR) {
+            d.recreate_surface();
+            return false;
+        }
         if (d.acquire_stuck) {  // (the semaphore wasn't signalled: nothing to undo)
             if (was_stuck) d.wait_hidden();
-            return;
+            return false;
         }
         if (r != VK_SUBOPTIMAL_KHR) check(r, "vkAcquireNextImageKHR");
         // This image's last present done with its semaphore, before it is signalled again (at once:
@@ -1348,8 +1357,10 @@ void Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         else if (r == VK_SUBOPTIMAL_KHR) d.need_rebuild = d.suboptimal_rebuilds++ < 3;  // (see suboptimal_rebuilds)
         else if (r == VK_ERROR_SURFACE_LOST_KHR) d.recreate_surface();
         else check(r, "vkQueuePresentKHR");
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) d.waitable_id = id, d.surfaces_lost = 0;
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return false;
+        d.waitable_id = id, d.surfaces_lost = 0;
     }
+    return true;
 }
 
 void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines) {
@@ -1366,15 +1377,13 @@ void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, floa
         d.frame = Image::create(d.gpu, width, height, kFrameFormat, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     }
     std::memcpy(d.staging.mapped, rgba, bytes);
-    d.show(VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines);
-    d.count_new();
+    if (d.show(VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines)) d.count_new();
 }
 
 void Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines) {
     Impl& d = *impl_;
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-    d.show(image, view, width, height, aspect, lines);
-    d.count_new();
+    if (d.show(image, view, width, height, aspect, lines)) d.count_new();
 }
 
 Display::PresentStats Display::take_present_stats() {
@@ -1383,6 +1392,23 @@ Display::PresentStats Display::take_present_stats() {
     return s;
 }
 const FrameTimes& Display::frame_times() const { return impl_->times; }
+const FrameTimes& Display::rendered_frame_times() const { return impl_->rendered_times; }
+
+void Display::note_rendered_frame() {
+    Impl& d = *impl_;
+    const auto now = std::chrono::steady_clock::now();
+    if (d.last_rendered != std::chrono::steady_clock::time_point{})
+        d.rendered_times.add(std::chrono::duration<double, std::milli>(now - d.last_rendered).count());
+    d.last_rendered = now;
+}
+
+void Display::reset_frame_times() {
+    Impl& d = *impl_;
+    d.times.clear();
+    d.rendered_times.clear();
+    d.counting = false;
+    d.last_rendered = {};
+}
 
 void Display::present_again() {
     Impl& d = *impl_;
@@ -1429,6 +1455,7 @@ std::vector<uint8_t> Display::read_back() {
 const std::string& Display::device_name() const { return impl_->gpu.name; }
 
 void Display::set_picture(const Picture& p) { impl_->picture = p; }
+void Display::set_aspect_match(float tolerance) { impl_->aspect_match = tolerance; }
 const Picture& Display::picture() const { return impl_->picture; }
 
 #if defined(QILIN_IOS)

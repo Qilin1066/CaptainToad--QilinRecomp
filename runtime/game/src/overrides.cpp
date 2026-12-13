@@ -62,6 +62,8 @@ enum Hook : int {
     kEuiLayoutCalc,
     kFrameworkInit,
     kDtaInit,
+    kAllocGpuBuffer,
+    kBloomDraw,
     kStressBufferX,
     kStressBufferY,
     kRenderVariables,
@@ -85,7 +87,6 @@ std::atomic<uint64_t> g_pointer_ns{0};  // the last pointer activity (note_point
 uint64_t g_gyro_cursor_flag = 0;          // kp::isGyroCursorAlwaysOn's flag in guest memory (0: not found)
 std::atomic<int> g_last_ticks{1};
 std::atomic<float> g_last_alpha{1.0f};
-bool g_stepping = false;  // the fixed step is in use (any frame rate but 60, or fast forward)
 uint64_t g_controller_mgr = 0;  // the sead::ControllerMgr the frame's calc phase sampled
 
 DisplayPlan g_display;  // decided at initAgl
@@ -290,7 +291,7 @@ void redo_pre_draw(CPU& c) {
 
 // Only above 60: at 30 every frame lands on a step (alpha 0), and drawing the step before would only add latency.
 bool interpolating() {
-    return g_stepping && g_frame_settings.interpolate && g_frame_settings.frame_rate > pacing::kGuestHz;
+    return g_frame_settings.interpolate && g_frame_settings.frame_rate > pacing::kGuestHz;
 }
 
 // Calls the game's function with `value` in place of what argument register `reg` points to: a copy on the guest's
@@ -421,24 +422,38 @@ void layout_calc(CPU& c, Hook h) {
 constexpr uint64_t kFrameworkDocked = 0x279;  // al::GameFrameworkNx: the docked frame buffer (+0x220), else +0x230
 uint64_t g_framework = 0;  // the framework (initializeGraphicsSystem's)
 
+void hook_bloom_draw(CPU& c) {
+    const bool docked = !g_framework || ld<uint8_t>(g_framework + kFrameworkDocked);
+    const uint32_t native_height = docked ? kDockedHeight : kHandheldHeight;
+    const uint32_t render_height = (docked ? g_display : g_handheld).height;
+    const uint64_t bloom = c.x[0];
+    if (render_height <= native_height || !guest_ptr(bloom)) return g_orig[kBloomDraw](c);
+
+    const uint32_t view = uint32_t(c.x[2]);
+    const uint32_t count = ld<uint32_t>(bloom + 0x580);
+    const uint64_t contexts = ld<uint64_t>(bloom + 0x588);
+    if (!guest_ptr(contexts)) return g_orig[kBloomDraw](c);
+
+    // Both the mip chain and the Gaussian path size their working textures from
+    // this view's viewport scale. Keep the tap spacing stable in screen space.
+    const uint64_t viewport_scale = contexts + uint64_t(view < count ? view : 0) * 0xc98 + 0xc50;
+    const float scale = ld<float>(viewport_scale);
+    st<float>(viewport_scale, scale * float(native_height) / float(render_height));
+    g_orig[kBloomDraw](c);
+    st<float>(viewport_scale, scale);
+}
+
 // al::GameFrameworkNx::procFrame_(): one host frame (the task manager's calc, then the draw, then present).
 void hook_proc_frame(CPU& c) {
     if (g_scene_capture) g_scene_views = {};
+    const bool was_interpolating = interpolating();
     {
         std::lock_guard lk(g_settings_lock);
         g_frame_settings = g_settings;
     }
-    const bool was_interpolating = interpolating();
-    // Every rate but the console's own steps by the clock: 30 is two steps a frame, 144 is 60 steps in 144 frames
-    // (nx::pacing paces the frames at the rate and gives the steps; under a replay by the frame grid alone).
-    g_stepping = g_frame_settings.frame_rate != pacing::kGuestHz || g_frame_settings.fast_forward;
-    if (g_stepping) {
-        const pacing::Step s = g_step.advance(now_ns(), pacing::step_config());
-        g_plan = {s.ticks, s.alpha};
-    } else {
-        g_step.reset();
-        g_plan = {};
-    }
+    // Rendering below the cap still needs 60 simulation steps per second.
+    const pacing::Step s = g_step.advance(now_ns(), pacing::step_config());
+    g_plan = {s.ticks, s.alpha};
     if (was_interpolating && !interpolating()) cameras_reset();
     samplers_frame();
     g_last_ticks.store(g_plan.ticks, std::memory_order_relaxed);
@@ -536,10 +551,9 @@ void hook_camera_director_update(CPU& c) {
 // steps, the steps' preparations wait and the last step's runs once, after the cameras are placed.
 void hook_kit_pre_draw(CPU& c) {
     g_kit = c.x[0];
-    if (g_stepping)
-        if (const uint64_t ae = auto_exposure_of(g_kit);
-            ae && std::find(g_ae_stepped.begin(), g_ae_stepped.end(), ae) == g_ae_stepped.end())
-            g_ae_stepped.push_back(ae);
+    if (const uint64_t ae = auto_exposure_of(g_kit);
+        ae && std::find(g_ae_stepped.begin(), g_ae_stepped.end(), ae) == g_ae_stepped.end())
+        g_ae_stepped.push_back(ae);
     if (g_defer_pre_draw) {
         if (std::find(g_deferred_kits.begin(), g_deferred_kits.end(), g_kit) == g_deferred_kits.end())
             g_deferred_kits.push_back(g_kit);
@@ -568,36 +582,45 @@ Fn g_set_memory_heap_size = nullptr;  // the SDK's lifted nn::os::SetMemoryHeapS
 uint64_t g_pool_bytes = 0;            // the pool the memory heap was grown for (0: the game's own)
 uint64_t g_pool_extra = 0;            // what the memory and root heaps were grown by
 uint64_t g_pool_heap = 0;             // the pool's sead::ExpHeap
+uint64_t g_display_extra = 0;         // additional root-heap room for the three display buffers
+bool g_pool_refused = false;
 uint64_t g_exp_heap_create = 0, g_safe_string_vtable = 0;
 
 // The pool for the settings at the start: for the plan's aspect a little wider (3%: the display's exact shape may
 // come once the window is full screen, settings.cpp's display_aspect_of), and a scale the largest pool allows.
-uint64_t pool_wanted(const Settings& s) {
+DisplayPlan pool_plan(const Settings& s) {
     const float aspect = s.display_aspect > kAspect169 * 1.01f ? s.display_aspect * 1.03f : s.display_aspect;
-    const ScalePick k = pick_scale(aspect, s.picture_height, s.render_scale, s.whole_factor, kMaxTexturePool);
-    const DisplayPlan p = plan_display(aspect, k.scale);
-    return texture_pool_for(p.width, p.height);
+    const uint64_t limit = g_orig[kAllocGpuBuffer] ? kMaxTexturePool : kStockMaxTexturePool;
+    const ScalePick k = pick_scale(aspect, s.picture_height, s.render_scale, s.whole_factor, limit);
+    return plan_display(aspect, k.scale);
 }
 
 // nn::os::SetMemoryHeapSize(size) -> Result. The SDK's own, reached through main's import (the SDK's table).
 void hook_set_memory_heap_size(CPU& c) {
     const uint64_t asked = c.x[0];
     if (asked == kGameMemoryHeap && !g_pool_extra) {
-        const uint64_t pool = pool_wanted(settings());
+        const DisplayPlan plan = pool_plan(settings());
+        const uint64_t pool = texture_pool_for(plan.width, plan.height);
         if (pool > kGameTexturePool) {
             g_pool_bytes = pool;
-            g_pool_extra = (pool + pool_slack(pool) + 0x1FFFFF) & ~uint64_t(0x1FFFFF);
-            c.x[0] = asked + g_pool_extra;
-            log("game: memory heap %llu MiB (the game's %llu MiB and %llu MiB for the effect textures' pool of %llu MiB)",
+            // The two persistent screen captures also outgrow their original graphics heap at this size.
+            // Budget both RGBA8 textures, with room for tiling, alignment and the pool heap's metadata.
+            const uint64_t captures = pool > kStockMaxTexturePool ? uint64_t(plan.width) * plan.height * 9 : 0;
+            g_pool_extra = (pool + pool_slack(pool) + captures + 0x1FFFFF) & ~uint64_t(0x1FFFFF);
+            if (captures)
+                g_display_extra = (uint64_t(plan.width) * plan.height * 12 + 0x1FFFFF) & ~uint64_t(0x1FFFFF);
+            c.x[0] = asked + g_pool_extra + g_display_extra;
+            log("game: memory heap %llu MiB (the game's %llu MiB, %llu MiB for effects and captures, %llu MiB for display)",
                 static_cast<unsigned long long>(c.x[0] >> 20), static_cast<unsigned long long>(asked >> 20),
-                static_cast<unsigned long long>(g_pool_extra >> 20), static_cast<unsigned long long>(pool >> 20));
+                static_cast<unsigned long long>(g_pool_extra >> 20), static_cast<unsigned long long>(g_display_extra >> 20));
         }
     }
     g_set_memory_heap_size(c);
     if (g_pool_extra && uint32_t(c.x[0]) != 0) {  // refused: the game's own size after all
         log("game: the memory heap of %llu MiB was refused (%#x): the game's own, at the game's own scale",
-            static_cast<unsigned long long>((asked + g_pool_extra) >> 20), unsigned(c.x[0]));
-        g_pool_extra = g_pool_bytes = 0;
+            static_cast<unsigned long long>((asked + g_pool_extra + g_display_extra) >> 20), unsigned(c.x[0]));
+        g_pool_extra = g_pool_bytes = g_display_extra = 0;
+        g_pool_refused = true;
         c.x[0] = asked;
         g_set_memory_heap_size(c);
     }
@@ -620,7 +643,7 @@ void hook_framework_initialize(CPU& c) {
     if (!g_pool_extra || !guest_ptr(c.x[0])) return g_orig[kFrameworkInit](c);
     const uint64_t arg = c.x[0];
     const uint64_t root_size = ld<uint64_t>(arg);
-    st<uint64_t>(arg, root_size + g_pool_extra);
+    st<uint64_t>(arg, root_size + g_pool_extra + g_display_extra);
     g_orig[kFrameworkInit](c);
     st<uint64_t>(arg, root_size);
     const uint64_t roots = kModuleBase + kRootHeaps;
@@ -643,8 +666,10 @@ void hook_framework_initialize(CPU& c) {
     if (g_pool_heap)
         log("game: effect textures' heap of %llu MiB at %#llx", static_cast<unsigned long long>((g_pool_extra >> 20) - 2),
             static_cast<unsigned long long>(g_pool_heap));
-    else
+    else {
+        g_pool_refused = true;
         log("game: the effect textures' heap could not be made; the game's own pool");
+    }
 }
 
 // agl::utl::DynamicTextureAllocator::initialize(contexts, size, debug size, heap, debug heap).
@@ -658,10 +683,21 @@ void hook_dta_initialize(CPU& c) {
     g_orig[kDtaInit](c);
 }
 
+void hook_alloc_gpu_buffer(CPU& c) {
+    // DynamicTextureAllocator::initialize sign-extends the main effect pool's 32-bit size before passing it here.
+    // Restore that size only at its own allocation call. Other GPU allocations keep their original arguments.
+    if (c.x[30] == kModuleBase + 0x5c5138 && c.x[2] == g_pool_heap && g_pool_bytes > kStockMaxTexturePool &&
+        uint32_t(c.x[1]) == g_pool_bytes)
+        c.x[1] = g_pool_bytes;
+    if (c.x[30] == kModuleBase + 0x390e2c && g_pool_heap && g_pool_bytes > kStockMaxTexturePool)
+        c.x[2] = g_pool_heap;
+    g_orig[kAllocGpuBuffer](c);
+}
+
 // The plan for the frame buffers: the settings' scale, limited to what the pool was made for (or, when the pool
 // could not be grown, to kMaxTexturePool's: the game's own behaviour otherwise). Said once when it is limited.
 DisplayPlan display_plan(const Settings& s) {
-    const uint64_t pool = g_pool_heap ? g_pool_bytes : kMaxTexturePool;
+    const uint64_t pool = g_pool_refused ? kGameTexturePool : g_pool_heap ? g_pool_bytes : kStockMaxTexturePool;
     const ScalePick k = pick_scale(s.display_aspect, s.picture_height, s.render_scale, s.whole_factor, pool);
     const DisplayPlan plan = plan_display(s.display_aspect, k.scale);
     static bool said = false;
@@ -1167,6 +1203,8 @@ constexpr OverrideSpec kOverrides[] = {
     {"euiLayoutCalculateImpl", kEuiLayoutCalc, &hook_eui_layout_calc},
     {"frameworkInitialize", kFrameworkInit, &hook_framework_initialize},
     {"dynamicTextureAllocatorInit", kDtaInit, &hook_dta_initialize},
+    {"allocGpuBuffer", kAllocGpuBuffer, &hook_alloc_gpu_buffer},
+    {"bloomDraw", kBloomDraw, &hook_bloom_draw},
     {"stressBufferSizeX", kStressBufferX, &hook_stress_buffer_x},
     {"stressBufferSizeY", kStressBufferY, &hook_stress_buffer_y},
     {"renderVariablesCtor", kRenderVariables, &hook_render_variables},

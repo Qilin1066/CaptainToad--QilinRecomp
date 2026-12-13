@@ -402,7 +402,8 @@ void Menu::draw_pointer(float x, float y) {
 }
 
 void Menu::draw_frame_times() {
-    const host::FrameTimes::Summary s = display_.frame_times().summary();
+    const host::FrameTimes::Summary s = display_.rendered_frame_times().summary(60);
+    const host::FrameTimes::Summary shown = display_.frame_times().summary(60);
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + 8.0f, vp->WorkPos.y + 8.0f), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.55f);
@@ -412,10 +413,11 @@ void Menu::draw_frame_times() {
     if (s.frames == 0) {
         ImGui::TextUnformatted("frame times: waiting for frames");
     } else {
-        ImGui::Text("%.1f fps  %.2f ms", s.fps, s.average_ms);
+        ImGui::Text("Rendered %.1f FPS  %.2f ms", s.fps, s.average_ms);
+        ImGui::Text("Presented %.1f FPS", shown.fps);
         ImGui::Text("1%% low %.1f  0.1%% low %.1f", s.low1_fps, s.low01_fps);
         ImGui::Text("worst %.1f ms", s.worst_ms);
-        const std::vector<float> recent = display_.frame_times().recent(240);
+        const std::vector<float> recent = display_.rendered_frame_times().recent(240);
         ImGui::PlotLines("##ft", recent.data(), int(recent.size()), 0, nullptr, 0.0f, 50.0f, ImVec2(240.0f, 48.0f));
     }
     ImGui::End();

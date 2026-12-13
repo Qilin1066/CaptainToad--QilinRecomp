@@ -1513,9 +1513,15 @@ void Replayer::present(TextureId id, uint64_t ticket, uint64_t flip) {
     // The frame's shape stays the game's (a filter may shrink each axis on its own: stretch).
     display_.present_image(shown.image, shown.view, shown.width, shown.height, float(dst.width) / float(dst.height),
                            shown.height);
+    display_.note_rendered_frame();
     store_->end_frame();
     const uint64_t count = inbox().presents.fetch_add(1, std::memory_order_release) + 1;
-    if (stats_on_ && (count & (count - 1)) == 0) log_stats(count);
+    if (stats_on_ && (count & (count - 1)) == 0) {
+        log_stats(count);
+        std::fprintf(stderr, "render: frame rate at %llu: %.1f rendered FPS, %.1f presented FPS\n",
+                     static_cast<unsigned long long>(count), display_.rendered_frame_times().summary(60).fps,
+                     display_.frame_times().summary(60).fps);
+    }
     if (memstats_every_ && count % memstats_every_ == 0) log_memstats(count);
     shown_next_ ^= 1;
     marked_.clear();

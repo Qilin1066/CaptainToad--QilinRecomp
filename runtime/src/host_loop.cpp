@@ -209,6 +209,7 @@ void host_loop(const HostOptions& options) {
     // The window made full screen (and on its display) at once, as the settings say: its size, and so a wide
     // preset's exact shape (settings.cpp), is known before the game sets up its frame buffers.
     if (!o.headless) o.fullscreen = started.fullscreen, o.monitor = started.monitor;
+    o.picture = settings::picture_of(started);
 #endif
     qilin::host::Display display(o);
 #if TOAD_SETTINGS_APPLY && TOAD_RENDER
@@ -307,6 +308,16 @@ void host_loop(const HostOptions& options) {
 #endif
     hooks.host = [&display](const settings::Settings& edited) {
         settings::Settings s = edited;
+        static int last_cap = -1;
+        const int cap = settings::frame_rate_of(s);
+        if (cap != last_cap) {
+            display.reset_frame_times();
+            last_cap = cap;
+            if (cap == settings::kUnlockedFps) log("host: render frame cap unlocked");
+            else log("host: render frame cap %d FPS", cap);
+        }
+        const bool wide = s.aspect == settings::Aspect::r21_9 || s.aspect == settings::Aspect::r32_9;
+        display.set_aspect_match(wide ? settings::kAspectMatch : 0.0f);
         if (fsr3_config().enabled()) {
             s.fsr = false;
             s.anti_aliasing = settings::AntiAliasing::off;
@@ -349,7 +360,9 @@ void host_loop(const HostOptions& options) {
         return true;
     };
     unsigned window_w = 0, window_h = 0;
-    if (window_size(window_w, window_h)) {
+    if (o.headless && options.width && options.height) {
+        settings::set_window(options.width, options.height);
+    } else if (window_size(window_w, window_h)) {
         settings::set_window(window_w, window_h);
         log("host: the picture's area %ux%u (aspect %.4f)%s", window_w, window_h, double(window_w) / double(window_h),
             display.fullscreen() ? ", full screen" : "");

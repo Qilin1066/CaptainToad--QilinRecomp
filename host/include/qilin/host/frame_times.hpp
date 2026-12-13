@@ -44,19 +44,19 @@ public:
         return out;
     }
 
-    Summary summary() const {
+    Summary summary(size_t limit = kWindow) const {
         Summary s;
-        s.frames = count_;
-        if (count_ == 0) return s;
-        std::vector<float> t(ring_.begin(), ring_.begin() + count_);
+        s.frames = std::min(limit, count_);
+        if (s.frames == 0) return s;
+        std::vector<float> t = recent(s.frames);
         double sum = 0;
         for (float v : t) sum += v;
-        s.average_ms = sum / double(count_);
+        s.average_ms = sum / double(s.frames);
         s.fps = s.average_ms > 0 ? 1000.0 / s.average_ms : 0;
         std::sort(t.begin(), t.end(), std::greater<float>());
         s.worst_ms = t[0];
         const auto low = [&](size_t per_thousand) {
-            const size_t n = std::max<size_t>(1, count_ * per_thousand / 1000);
+            const size_t n = std::max<size_t>(1, s.frames * per_thousand / 1000);
             double w = 0;
             for (size_t i = 0; i < n; ++i) w += t[i];
             w /= double(n);

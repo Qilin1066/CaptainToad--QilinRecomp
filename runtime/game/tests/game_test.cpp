@@ -342,7 +342,7 @@ static void test_table() {
         check(s.size > 0, "sites have a size");
         if (s.use == Use::Override) ++overrides;
     }
-    check(overrides == 22, "twenty-two overrides");
+    check(overrides == 24, "twenty-four overrides");
     for (const char* id : {"procFrame", "gameSystemMovement", "controllerMgrCalc", "initAgl", "perspectiveSet",
                            "initializeGraphicsSystem", "alInitDrawInfo", "euiSetupDrawInfoOrtho", "ui2dLayoutCalculateImpl",
                            "euiLayoutCalculateImpl", "shadowMapSetSize"})
@@ -375,7 +375,7 @@ static void test_dispatched_list() {
         check(found, "dispatched: an override of the table");
         ++rows;
     }
-    check(rows == 17, "dispatched: the seventeen directly called overrides");
+    check(rows == 19, "dispatched: the nineteen directly called overrides");
 #endif
 }
 
@@ -518,11 +518,11 @@ static void test_display() {
     check(texture_pool_for(10080, 4320) == 1386ull << 20, "pool: 400% at 21:9 needs 1386 MiB");
     check(near(scale_for_pool(16.0f / 9.0f, 4.0f, kMaxTexturePool), 4.0f), "pool: 400% at 16:9 fits");
     check(near(scale_for_pool(21.0f / 9.0f, 4.0f, kMaxTexturePool), 4.0f), "pool: 400% at 21:9 fits");
-    const float s329 = scale_for_pool(32.0f / 9.0f, 4.0f, kMaxTexturePool);
+    const float s329 = scale_for_pool(32.0f / 9.0f, 4.0f, kStockMaxTexturePool);
     check(s329 < 4.0f && s329 > 3.85f, "pool: 400% at 32:9 is limited (about 395%)");
     {
         const DisplayPlan limited = plan_display(32.0f / 9.0f, s329);
-        check(texture_pool_for(limited.width, limited.height) <= kMaxTexturePool, "pool: the limited scale fits");
+        check(texture_pool_for(limited.width, limited.height) <= kStockMaxTexturePool, "pool: the limited scale fits");
     }
     {
         const float own = scale_for_pool(0.0f, 2.0f, kGameTexturePool);
@@ -532,7 +532,7 @@ static void test_display() {
     // The frame buffer from the picture's area: whole factors for integer scaling, the largest the pool allows.
     {
         const float ultra = 3440.0f / 1440.0f;
-        ScalePick pk = pick_scale(ultra, 1440, 4.0f, true, kMaxTexturePool);
+        ScalePick pk = pick_scale(ultra, 1440, 4.0f, true, kStockMaxTexturePool);
         DisplayPlan pp = plan_display(ultra, pk.scale);
         check(near(pk.factor, 3.0f) && pk.limited && near(pk.asked, 4.0f), "pick: 3440x1440 x4 whole is limited to x3");
         check(pp.width == 10320 && pp.height == 4320, "pick: x3 of 3440x1440 is 10320x4320");
@@ -542,9 +542,12 @@ static void test_display() {
         check(near(pk.factor, 1.0f) && !pk.limited && pp.width == 3440 && pp.height == 1440, "pick: x1 is the display");
         pk = pick_scale(ultra, 1440, 0.5f, true, kMaxTexturePool);
         check(near(pk.factor, 1.0f), "pick: whole factors are at least 1");
-        pk = pick_scale(ultra, 1440, 4.0f, true, 4096ull << 20);
+        pk = pick_scale(ultra, 1440, 4.0f, true, kMaxTexturePool);
         pp = plan_display(ultra, pk.scale);
         check(near(pk.factor, 4.0f) && pp.width == 13760 && pp.height == 5760, "pick: x4 with a larger pool: 13760x5760");
+        pk = pick_scale(ultra, 1440, 4.0f, false, kMaxTexturePool);
+        pp = plan_display(ultra, pk.scale);
+        check(!pk.limited && pp.width == 13760 && pp.height == 5760, "pick: fit scaling keeps the exact requested size");
         pk = pick_scale(ultra, 1440, 1.5f, false, kMaxTexturePool);
         pp = plan_display(ultra, pk.scale);
         check(near(pk.factor, 1.5f) && !pk.limited && pp.width == 5160 && pp.height == 2160, "pick: 150% of the picture");
@@ -586,7 +589,7 @@ static void test_overrides() {
     set_up_module();
     const nx::Fn before = entry("procFrame");
     const InstallReport r = install_hooks(&fake_clock);
-    check(r.version == g_v130 && r.installed == 22 && r.missing == 0 && r.moved == 0, "all overrides installed");
+    check(r.version == g_v130 && r.installed == 24 && r.missing == 0 && r.moved == 0, "all overrides installed");
     // Without the heaps' functions (nothing here has sead's ExpHeap::create) the pool is the game's own.
     {
         uint64_t arg[2] = {0x94b00000, 0};
@@ -600,13 +603,20 @@ static void test_overrides() {
     check(entry("procFrame") != before, "procFrame_ taken over");
     auto c = std::make_unique<nx::CPU>();
 
-    // Defaults: the game as it is, one step a frame whatever the clock says.
+    // Defaults: the game's own speed with one step per frame at 60 FPS.
     for (int i = 0; i < 10; ++i) {
-        g_now += 4'000'000;  // 250 fps of clock
+        g_now += 16'666'667;
         call("procFrame", *c);
     }
     check(n_frames == 10 && n_move == 10 && n_calc == 10 && n_predraw == 10, "defaults: one step per frame");
     check(near(drawn_x, 100.0f), "defaults: the camera is the game's own");
+    n_frames = n_move = n_calc = n_predraw = 0;
+    for (int i = 0; i < 30; ++i) {
+        g_now += 33'333'334;
+        call("procFrame", *c);
+    }
+    check(n_frames == 30 && n_move == 60 && n_calc == 60 && n_predraw == 30,
+          "60 FPS cap under load: simulation catches up and graphics are prepared once per frame");
 
     // 120 fps with interpolation: 60 steps a second, the camera halfway on the frames between.
     Settings s;

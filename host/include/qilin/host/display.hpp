@@ -71,6 +71,7 @@ public:
     // The size a picture of this shape (and height in lines, for integer scaling) is shown at in the window (or the
     // headless target) as it is now, by the picture's scaling: what a pass before the present scales to.
     VkExtent2D shown_extent(float aspect, uint32_t lines) const;
+    void set_aspect_match(float tolerance);
     void set_input_thresholds(unsigned stick, unsigned trigger, unsigned pointer);
     void set_rumble_strength(unsigned percent);
     uint32_t pad_buttons(int place) const;
@@ -122,6 +123,9 @@ public:
     // The intervals between new pictures presented (present and
     // present_image), over the last 20 s (frame_times.hpp).
     const FrameTimes& frame_times() const;
+    const FrameTimes& rendered_frame_times() const;
+    void note_rendered_frame();
+    void reset_frame_times();
     // Fullscreen's mode, when it isn't the desktop's (or why it couldn't be
     // even): for the log. Empty otherwise.
     const std::string& mode_note() const;
