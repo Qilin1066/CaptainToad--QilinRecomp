@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <unordered_set>
 
 #if defined(_WIN32)
@@ -335,7 +336,13 @@ void PipelineStore::use_pack(const nx::gpu::ShaderPack* pack) {
     if (!options_.prewarm && !options_.prewarm_modules && !recording_) return;
     prebuilding_.store(true, std::memory_order_release);
     if (options_.prewarm) boot_.store(true, std::memory_order_release);
-    prebuild_ = std::thread([this, pack] { prebuild(pack); });
+    try {
+        prebuild_ = std::thread([this, pack] { prebuild(pack); });
+    } catch (const std::exception& e) {
+        boot_.store(false, std::memory_order_release);
+        prebuilding_.store(false, std::memory_order_release);
+        std::fprintf(stderr, "render: pipeline prebuild could not start: %s\n", e.what());
+    }
 }
 
 void PipelineStore::prebuild(const nx::gpu::ShaderPack* pack) {
@@ -532,7 +539,6 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
     unsigned n = options_.prebuild_threads;
     if (!n) n = std::max(std::thread::hardware_concurrency(), 2u) - 1;
     n = std::clamp<unsigned>(n, 1, 64);
-    prebuild_threads_used_ = n;
     // The start's own states (what the game draws first) at the game's priority, while it boots: loading() holds its
     // draws for them. The rest (unseen) below the game's threads, which they'd starve through a level load.
     std::atomic<size_t> next{0}, boot_left{first_unseen};
@@ -564,7 +570,16 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
         }
     };
     std::vector<std::thread> threads;
-    for (unsigned k = 1; k < n; ++k) threads.emplace_back(work);
+    for (unsigned k = 1; k < n; ++k) {
+        try {
+            threads.emplace_back(work);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "render: using %u pipeline prebuild workers: %s\n", k, e.what());
+            n = k;
+            break;
+        }
+    }
+    prebuild_threads_used_ = n;
     work();
     for (std::thread& t : threads) t.join();
     cache_dirty_.store(true, std::memory_order_relaxed);

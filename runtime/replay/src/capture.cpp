@@ -7,6 +7,7 @@
 
 #include "qilin/host/capture.hpp"  // png_rgb (host/src/capture.cpp)
 #include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 
 namespace nx::replay {
 
@@ -22,6 +23,7 @@ uint64_t picture_hash(std::span<const uint8_t> bytes) {
 }
 
 uint32_t count_colors(std::span<const uint8_t> rgba, uint32_t cap) {
+    if (!cap) return 0;
     std::vector<uint32_t> seen;  // sorted
     seen.reserve(cap);
     for (size_t i = 0; i + 4 <= rgba.size(); i += 4) {
@@ -44,14 +46,17 @@ std::string hash_line(uint64_t frame, uint64_t hash, uint32_t width, uint32_t he
 
 Capture::Capture(Options options, Log log) : options_(std::move(options)), log_(std::move(log)) {
     if (!log_) log_ = [](const std::string& s) { std::fprintf(stderr, "replay: %s\n", s.c_str()); };
-    if (!options_.hashes.empty() && options_.hashes != "1") {
-        out_.open(qilin::native_path(options_.hashes), std::ios::trunc);
-        if (!out_) error_ = "cannot write the hash file " + options_.hashes;
-    }
     if (!options_.shot_dir.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(options_.shot_dir, ec);
-        if (ec) error_ = "cannot make the folder for pictures " + options_.shot_dir.string();
+        if (ec) {
+            error_ = "cannot make the folder for pictures " + qilin::utf8_path(options_.shot_dir);
+            return;
+        }
+    }
+    if (!options_.hashes.empty() && options_.hashes != "1") {
+        out_.open(qilin::native_path(options_.hashes), std::ios::trunc);
+        if (!out_) error_ = "cannot write the hash file " + options_.hashes;
     }
 }
 
@@ -69,6 +74,11 @@ uint64_t Capture::picture(uint64_t frame, uint32_t width, uint32_t height, std::
         if (out_.is_open()) {
             out_ << line << '\n';
             out_.flush();  // (a run that crashes keeps what it had)
+            if (!out_) {
+                log_("cannot continue writing the hash file " + options_.hashes);
+                out_.close();
+                log_("hash " + line);
+            }
         } else {
             log_("hash " + line);
         }
@@ -81,17 +91,16 @@ uint64_t Capture::picture(uint64_t frame, uint32_t width, uint32_t height, std::
 }
 
 void Capture::write_png(const std::string& name, uint64_t frame, uint32_t width, uint32_t height, std::span<const uint8_t> rgba) {
-    if (rgba.size() < size_t(width) * height * 4) {
-        log_("frame " + std::to_string(frame) + ": the picture is smaller than its size");
+    const std::vector<uint8_t> png = qilin::host::png_rgb(rgba, width, height);
+    if (png.empty()) {
+        log_("frame " + std::to_string(frame) + ": the picture does not match its size");
         return;
     }
     char by_frame[32];
     std::snprintf(by_frame, sizeof by_frame, "frame_%08llu", static_cast<unsigned long long>(frame));
     const std::filesystem::path file = options_.shot_dir / ((name.empty() ? std::string(by_frame) : name) + ".png");
-    const std::vector<uint8_t> png = qilin::host::png_rgb(rgba.data(), width, height);
-    std::ofstream f(file, std::ios::binary | std::ios::trunc);
-    f.write(reinterpret_cast<const char*>(png.data()), std::streamsize(png.size()));
-    if (!f) log_("cannot write " + file.string());
+    const std::string_view bytes(reinterpret_cast<const char*>(png.data()), png.size());
+    if (!qilin::rt::write_file_atomically(file, bytes)) log_("cannot write " + qilin::utf8_path(file));
 }
 
 }  // namespace nx::replay

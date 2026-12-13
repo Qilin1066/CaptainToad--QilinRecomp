@@ -5,12 +5,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <string_view>
 
 #include "pipeline_store.hpp"
 #include "qilin/host/cache_file.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace nx::render::detail {
 
@@ -332,7 +334,13 @@ void PipelineStore::open_files() {
         cache_rejected_ = true;
         qilin::host::check(vkCreatePipelineCache(gpu_.device, &ci, nullptr, &cache_), "vkCreatePipelineCache");
     }
-    if (options_.disk_cache) saver_ = std::thread([this] { saver(); });
+    if (options_.disk_cache) {
+        try {
+            saver_ = std::thread([this] { saver(); });
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "render: pipeline cache background saves disabled: %s\n", e.what());
+        }
+    }
 }
 
 void PipelineStore::record(const ProgramTemplate& t, const PipelineKey* key) {
@@ -496,12 +504,11 @@ PipelineOptions effective_pipeline_options() {
     }
     if (const char* v = std::getenv("TOAD_PIPELINE_MANIFEST_OUT"); v && *v) o.manifest_out = v;
     if (const char* v = std::getenv("TOAD_PIPELINE_UNSEEN"); v && *v) o.unseen = *v != '0';
-    if (const char* v = std::getenv("TOAD_PIPELINE_LOAD_FRAMES"); v && *v) o.load_frames = uint32_t(std::atoi(v));
+    o.load_frames = qilin::rt::env_integer<uint32_t>("TOAD_PIPELINE_LOAD_FRAMES").value_or(o.load_frames);
     if (env_off("TOAD_PIPELINE_PROGRESS")) o.progress_bar = false;
     if (const char* v = std::getenv("TOAD_PIPELINE_MODULES"); v && *v) o.prewarm_modules = *v != '0';
-    if (const char* v = std::getenv("TOAD_PIPELINE_THREADS"); v && *v) o.threads = uint32_t(std::atoi(v));
-    if (const char* v = std::getenv("TOAD_PIPELINE_PREBUILD_THREADS"); v && *v)
-        o.prebuild_threads = uint32_t(std::atoi(v));
+    o.threads = qilin::rt::env_integer<uint32_t>("TOAD_PIPELINE_THREADS").value_or(o.threads);
+    o.prebuild_threads = qilin::rt::env_integer<uint32_t>("TOAD_PIPELINE_PREBUILD_THREADS").value_or(o.prebuild_threads);
     return o;
 }
 

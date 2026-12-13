@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,8 +48,8 @@ public:
 
     // Whether a line waits for a picture's hash (so every frame's picture must be hashed).
     bool wants_hashes() const;
-    // The frame the script ends at (its "end" line, once reached), 0 if none yet.
-    uint64_t end_frame() const;
+    // The frame the script ends at, once its "end" line has been resolved.
+    std::optional<uint64_t> end_frame() const;
     // The script's shots at that frame (names; "" for one named by frame). A shot that a hash starts at +0 is the
     // next frame's: that frame's picture is taken by then.
     std::vector<std::string> shots(uint64_t frame) const;
@@ -68,7 +69,7 @@ private:
 
     Script script_;
     bool by_position_;
-    bool wants_hashes_ = false;
+    size_t pending_hashes_ = 0;
     mutable std::mutex lock_;
     uint64_t frame_ = 0;
     size_t next_ = 0;         // the first line not started
@@ -78,7 +79,7 @@ private:
     std::map<uint64_t, uint64_t> hashes_;                  // frame -> its picture's hash
     std::multimap<uint64_t, std::string> shots_;
     std::vector<std::pair<uint64_t, std::pair<int, bool>>> connections_;  // (frame, (player, on))
-    uint64_t end_ = 0;
+    std::optional<uint64_t> end_;
     uint64_t shot_floor_ = 0;  // the first frame whose picture isn't taken yet (as far as hashes tell)
     bool motion_players_[kMaxPlayers]{};
     bool motion_started_[kMaxPlayers]{};

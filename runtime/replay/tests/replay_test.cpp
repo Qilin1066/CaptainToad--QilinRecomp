@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -42,8 +43,7 @@ rp::Script parse(const char* text) {
 }
 
 std::filesystem::path scratch() {
-    const auto dir = std::filesystem::temp_directory_path() / "toad_replay_test";
-    std::filesystem::remove_all(dir);
+    const auto dir = std::filesystem::temp_directory_path() / ("toad_replay_test-" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(dir);
     return dir;
 }
@@ -108,10 +108,16 @@ void script_tests() {
 
     std::string error;
     check(!rp::parse_script("1 A\n2 B\n3 nothing\n", s, error) && error.starts_with("line 3:"), "errors name the line");
+    check(s.lines.size() == 9, "a failed parse preserves the previous complete script");
+    check(rp::parse_script("\xEF\xBB\xBF" "1 LStick RStick\n2 rstick 0.5,0", s, error) && error.empty() &&
+              s.lines.size() == 2 && s.lines[0].buttons == (rp::kSwLStick | rp::kSwRStick) &&
+              s.lines[1].action == rp::Action::kRightStick,
+          "a BOM is accepted and stick clicks can be distinguished from axis changes");
 
     uint64_t f = 0;
     check(rp::parse_time("2.5s", f) && f == 150, "2.5 s is 150 frames");
     check(rp::parse_time("0.01s", f) && f == 1, "seconds round to the nearest frame");
+    check(rp::parse_time("9999999.5s", f) && f == 599999970, "time conversion retains fractional seconds near the maximum");
 
     rp::FrameSet set;
     check(rp::parse_frames("1,60,100-200,every:7", set, error), "a frame set");
@@ -122,6 +128,10 @@ void script_tests() {
     check(rp::parse_frames("", set, error) && set.empty(), "none");
     check(!rp::parse_frames("5-2", set, error) && !rp::parse_frames("every:0", set, error) && !rp::parse_frames("x", set, error),
           "bad frame sets");
+    check(rp::parse_frames("7", set, error) && !rp::parse_frames("1-3,x", set, error) && set.contains(7) && !set.contains(1),
+          "a failed selector parse leaves the whole previous selector in place");
+    set.every = {0};
+    check(!set.contains(1), "a direct frame set with a zero interval does not match");
 }
 
 // ---- the controllers, through nn::hid's own mapping -----------------------------------------------------------
@@ -217,6 +227,10 @@ void player_tests() {
     check(p.pad(0).buttons == B, "B the frame after the picture");
     check(p.shots(25) == std::vector<std::string>{""}, "a shot by frame");
     check(p.end_frame() == 31 && p.waiting() == 0, "the rest timed from there: the end at 31");
+    check(!p.wants_hashes(), "resolved hashes no longer request frame readback");
+    rp::Player late(parse("4294967296 A\n+18446744073709551615 shot boundary"));
+    check(late.shots(4294967296ull).empty() && late.shots(UINT64_MAX) == std::vector<std::string>{"boundary"},
+          "an overflowing relative offset does not bring a shot forward");
     at(29);
     check(!p.connected(1) && p.connected(0), "players as they were at 29");
     at(30);
@@ -273,6 +287,7 @@ void capture_tests() {
     check(rp::picture_hash(nine) == ((((basis ^ word) * prime) ^ 9) * prime), "a word, then a byte");
     const auto pic = picture(4, 2, 10);
     check(rp::count_colors(pic) == 3, "three colours");
+    check(rp::count_colors(pic, 0) == 0, "a zero colour cap counts no colours");
     std::vector<uint8_t> many(4 * 1000);
     for (size_t i = 0; i < 1000; ++i) many[i * 4] = uint8_t(i), many[i * 4 + 1] = uint8_t(i >> 8);
     check(rp::count_colors(many) == 256, "colours counted up to 256");
@@ -301,10 +316,34 @@ void capture_tests() {
     char sig[8]{};
     png.read(sig, 8);
     check(std::memcmp(sig, "\x89PNG\r\n\x1a\n", 8) == 0, "frame 3 as a PNG");
+    png.close();
     check(std::filesystem::exists(dir / "shots" / "first.png"), "the script's named shot");
     rp::Capture::Options bad;
     bad.hashes = (dir / "no" / "such" / "folder" / "h.txt").string();
     check(!rp::Capture(bad, nullptr).ok(), "a hash file that can't be written");
+
+    bad.hashes = o.hashes;
+    bad.shot_dir = dir / "hashes.txt" / "unwritable";
+    check(!rp::Capture(bad, nullptr).ok() && read_lines(dir / "hashes.txt") == lines,
+          "an invalid screenshot folder preserves the previous hash log");
+    {
+        rp::Capture::Options only_pictures;
+        only_pictures.shot_dir = o.shot_dir;
+        std::vector<std::string> messages;
+        rp::Capture cap(only_pictures, [&](const std::string& message) { messages.push_back(message); });
+        const std::vector<std::string> named = {"first"};
+        const auto old_size = std::filesystem::file_size(o.shot_dir / "first.png");
+        cap.picture(4, 0, 0, {}, named);
+        check(messages.size() == 1 && std::filesystem::file_size(o.shot_dir / "first.png") == old_size,
+              "an invalid readback cannot replace a completed image");
+        std::filesystem::create_directories(o.shot_dir / "obstruction.png" / "inside");
+        const std::vector<std::string> blocked = {"obstruction"};
+        cap.picture(5, 4, 2, pic, blocked);
+        check(messages.size() == 2 && std::filesystem::is_directory(o.shot_dir / "obstruction.png" / "inside"),
+              "a failed screenshot publication preserves the destination and reports the failure");
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
 }
 
 // ---- the program's side ------------------------------------------------------------------------------------------
@@ -390,6 +429,39 @@ void program_tests() {
     check(reads == lines.size(), "each picture read back once");
     check(std::filesystem::exists(dir / "shots" / "three.png"), "the shot a hash started (the next frame's picture)");
     check(!rp::active() && !rp::pad_source(), "stopped");
+
+    rp::Settings invalid;
+    invalid.hashes = s.hashes;
+    invalid.hash_frames = "2-1";
+    check(!rp::start(invalid, error) && error.starts_with("TOAD_HASH_FRAMES") && read_lines(dir / "hashes.txt") == lines,
+          "programmatic setup refuses malformed selectors before it truncates outputs");
+
+    rp::Settings zero;
+    zero.active = true;
+    zero.script = s.script;
+    { std::ofstream script(dir / "script.txt"); script << "0 end\n"; }
+    check(rp::start(zero, error) && rp::frame() == 0 && rp::finished(), "a script can end before the first frame");
+    rp::stop();
+
+    rp::Settings old, replacement;
+    old.hashes = "1";
+    replacement.active = true;
+    replacement.end_frame = 1;
+    check(rp::start(old, error) && rp::headless(), "programmatic capture requests a headless display");
+    unsigned restarted = 0;
+    rp::shown(1, [&] {
+        rp::stop();
+        restarted += rp::start(replacement, error);
+        rp::attach_display();
+        return picture(w, h, 1);
+    }, w, h);
+    check(restarted == 1 && rp::frame() == 0 && !rp::finished(), "a late picture cannot advance a replacement session");
+    rp::on_present();
+    rp::shown(1, [] { return std::vector<uint8_t>{}; }, w, h);
+    check(rp::finished(), "the replacement session finishes on its own frame");
+    rp::stop();
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
 }
 
 }  // namespace

@@ -787,14 +787,21 @@ void test_stream_blocks() {
 
 // TOAD_AUDIO_CAPTURE's writer: the header and the samples, little-endian.
 void test_wav() {
-    const std::string path = (std::filesystem::temp_directory_path() / "toad_audio_test.wav").string();
+    const auto name = std::filesystem::path(u8"toad_audio_日本_");
+    auto path = std::filesystem::temp_directory_path() / name;
+    path += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".wav";
     {
         WavWriter w;
-        CHECK(w.open(path, 48000, 2), "open %s", path.c_str());
+        const bool opened = w.open(path, 48000, 2);
+        CHECK(opened, "open native WAV output");
+        if (!opened) return;
         const int16_t pcm[] = {1, -2, 300, -32768, 32767, 0};
         w.write(pcm, 3);
         CHECK(w.frames() == 3, "frames %llu", static_cast<unsigned long long>(w.frames()));
     }
+    WavWriter invalid;
+    CHECK(!invalid.open(path, 48000, 32768), "block width fits its 16-bit field");
+    CHECK(!invalid.open(path, UINT32_MAX, 2), "byte rate fits its 32-bit field");
     std::ifstream f(path, std::ios::binary);
     std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     f.close();
@@ -802,6 +809,7 @@ void test_wav() {
     auto u32 = [&](size_t at) { return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24; };
     auto u16 = [&](size_t at) { return uint16_t(b[at] | b[at + 1] << 8); };
     CHECK(b.size() == 44 + 12, "size %zu", b.size());
+    if (b.size() != 44 + 12) return;
     CHECK(std::memcmp(b.data(), "RIFF", 4) == 0 && std::memcmp(b.data() + 8, "WAVEfmt ", 8) == 0, "magic");
     CHECK(u32(4) == 36 + 12 && u32(16) == 16 && u16(20) == 1 && u16(22) == 2, "riff/fmt");
     CHECK(u32(24) == 48000 && u32(28) == 48000 * 4 && u16(32) == 4 && u16(34) == 16, "rate/block");

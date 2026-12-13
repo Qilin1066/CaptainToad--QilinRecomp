@@ -4,8 +4,9 @@
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
-#include <fstream>
-#include <sstream>
+#include <limits>
+
+#include "qilin/rt/file.hpp"
 
 namespace nx::replay {
 
@@ -61,7 +62,7 @@ bool parse_i32(std::string_view s, int32_t& v) {
 }
 
 // (strtod: from_chars for floating point isn't on every host this builds for; the program keeps the C locale.)
-bool parse_float(std::string_view s, float& v) {
+bool parse_decimal(std::string_view s, double& v) {
     if (s.empty() || s.size() > 40) return false;
     for (char c : s)
         if (!((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+')) return false;
@@ -69,15 +70,18 @@ bool parse_float(std::string_view s, float& v) {
     char* end = nullptr;
     const double d = std::strtod(text.c_str(), &end);
     if (end != text.c_str() + text.size() || !std::isfinite(d)) return false;
-    v = float(d);
+    v = d;
     return true;
 }
 
 bool parse_floats(std::string_view s, float* out, size_t n) {
     const auto parts = split(s, ',');
     if (parts.size() != n) return false;
-    for (size_t i = 0; i < n; ++i)
-        if (!parse_float(parts[i], out[i])) return false;
+    for (size_t i = 0; i < n; ++i) {
+        double value = 0;
+        if (!parse_decimal(parts[i], value) || std::abs(value) > std::numeric_limits<float>::max()) return false;
+        out[i] = static_cast<float>(value);
+    }
     return true;
 }
 
@@ -157,6 +161,8 @@ bool parse_line(std::string_view text, Line& line, std::string& why) {
     const size_t args = w.size() - i;
     for (const Keyword& k : kKeywords) {
         if (!same(verb, k.name)) continue;
+        if ((k.action == Action::kLeftStick || k.action == Action::kRightStick) &&
+            (args == 0 || w[i].find(',') == std::string_view::npos)) break;
         line.action = k.action;
         switch (k.action) {
             case Action::kLeftStick:
@@ -219,17 +225,18 @@ uint32_t button_by_name(std::string_view name) {
 bool parse_time(std::string_view text, uint64_t& frames) {
     if (text.empty()) return false;
     if (text.back() == 's' || text.back() == 'S') {
-        float seconds = 0;
-        if (!parse_float(text.substr(0, text.size() - 1), seconds) || seconds < 0 || seconds > 1e7f) return false;
+        double seconds = 0;
+        if (!parse_decimal(text.substr(0, text.size() - 1), seconds) || seconds < 0 || seconds > 1e7) return false;
         if (text.front() == '-' || text.front() == '+') return false;
-        frames = uint64_t(std::llround(double(seconds) * kFramesPerSecond));
+        frames = uint64_t(std::llround(seconds * kFramesPerSecond));
         return true;
     }
     return parse_u64(text, frames);
 }
 
 bool parse_script(std::string_view text, Script& out, std::string& error) {
-    out.lines.clear();
+    if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
+    Script parsed;
     int number = 0;
     for (std::string_view rest = text; !rest.empty() || number == 0;) {
         const size_t nl = rest.find('\n');
@@ -249,20 +256,20 @@ bool parse_script(std::string_view text, Script& out, std::string& error) {
             error = "line " + std::to_string(number) + ": " + why;
             return false;
         }
-        out.lines.push_back(std::move(line));
+        parsed.lines.push_back(std::move(line));
     }
+    out = std::move(parsed);
+    error.clear();
     return true;
 }
 
 bool load_script(const std::filesystem::path& file, Script& out, std::string& error) {
-    std::ifstream f(file, std::ios::binary);
-    if (!f) {
+    std::string text;
+    if (!qilin::rt::read_file(file, text)) {
         error = "cannot read the script";
         return false;
     }
-    std::ostringstream text;
-    text << f.rdbuf();
-    return parse_script(text.str(), out, error);
+    return parse_script(text, out, error);
 }
 
 bool FrameSet::contains(uint64_t frame) const {
@@ -270,32 +277,35 @@ bool FrameSet::contains(uint64_t frame) const {
     for (const auto& [a, b] : ranges)
         if (frame >= a && frame <= b) return true;
     for (uint64_t n : every)
-        if (frame && frame % n == 0) return true;
+        if (frame && n && frame % n == 0) return true;
     return false;
 }
 
 bool parse_frames(std::string_view text, FrameSet& out, std::string& error) {
-    out = {};
+    FrameSet parsed;
     text = trim(text);
-    if (text.empty()) return true;
-    if (same(text, "all")) {
-        out.all = true;
+    if (text.empty() || same(text, "all")) {
+        out = {};
+        out.all = !text.empty();
+        error.clear();
         return true;
     }
     for (std::string_view part : split(text, ',')) {
         uint64_t a = 0, b = 0;
         if (part.starts_with("every:")) {
             if (!parse_u64(part.substr(6), a) || a == 0) return error = "bad every:N in " + std::string(part), false;
-            out.every.push_back(a);
+            parsed.every.push_back(a);
         } else if (const size_t dash = part.find('-'); dash != std::string_view::npos) {
             if (!parse_u64(part.substr(0, dash), a) || !parse_u64(part.substr(dash + 1), b) || b < a)
                 return error = "bad range " + std::string(part), false;
-            out.ranges.emplace_back(a, b);
+            parsed.ranges.emplace_back(a, b);
         } else {
             if (!parse_u64(part, a)) return error = "bad frame " + std::string(part), false;
-            out.ranges.emplace_back(a, a);
+            parsed.ranges.emplace_back(a, a);
         }
     }
+    out = std::move(parsed);
+    error.clear();
     return true;
 }
 

@@ -1,6 +1,7 @@
 // The shader pack reader on packs built here in the layout tools/gpu/shader_xlate/Pack.cs writes, SHA-256 on the
 // FIPS 180-4 examples, lookup through a control section and a code block, and refusal of damaged packs.
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -32,7 +33,7 @@ void put64(std::vector<uint8_t>& out, uint64_t v) { out.insert(out.end(), reinte
 std::vector<uint32_t> record(uint32_t tag, uint32_t spv_words) {
     std::vector<uint32_t> w = {4 /* fragment */, kUsesFragCoord, 0, 0, 0, 0, 0xF, 0, 0x3, 0x1,
                                0b0100, 0, 0b10, 0, 0x100, 0x40, 2, 1, 2, 0, spv_words};
-    for (uint32_t k : {0u, 3u}) w.insert(w.end(), {kUniformSet, kUniformBindingsPerStage + k, k, 0});
+    for (uint32_t k : {0u, 3u}) w.insert(w.end(), {kUniformSet, kUniformBindingsPerStage + 1 + k, k, 0});
     w.insert(w.end(), {kStorageSet, kStorageBindingsPerStage, 0, 0, 0x210 / 4, 1});  // (in words, as the pack has it)
     w.insert(w.end(), {kTextureSet, 128, kSampler2D, 0, 2, 8, 1, 0});
     w.insert(w.end(), {kTextureSet, 129, kSampler2D | kSamplerArray | kSamplerShadow, 0, 2, 10, 1, 0});
@@ -69,7 +70,7 @@ std::vector<uint8_t> pack(const std::map<ShaderKey, std::vector<uint32_t>>& reco
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     // FIPS 180-4 / NIST examples: "", "abc", and the two-block 448-bit message; plus a 1 MiB run.
     CHECK(hex(sha256({})) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     const std::string abc = "abc", two = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
@@ -146,7 +147,12 @@ int main() {
     }
 
     // The same pack from a file.
-    const auto path = std::filesystem::temp_directory_path() / "toad_gpu_shader_pack_test.pack";
+    const auto directory = std::filesystem::temp_directory_path() / ("toad-shader-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    CHECK(std::filesystem::create_directory(directory));
+    const auto path = directory / std::filesystem::path(u8"シェーダー.pack");
+    auto not_file = ShaderPack::open(directory);
+    CHECK(!not_file && not_file.error().find("not a regular") != std::string::npos);
     {
         std::ofstream f(path, std::ios::binary);
         f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
@@ -162,7 +168,10 @@ int main() {
         }
     }
     std::filesystem::remove(path);
-    CHECK(!ShaderPack::open(path).has_value());
+    auto missing = ShaderPack::open(path);
+    const std::u8string name = path.filename().u8string();
+    CHECK(!missing && missing.error().find(std::string(name.begin(), name.end())) != std::string::npos);
+    std::filesystem::remove(directory);
 
     // Damage: magic, version, index out of the file, unsorted index, a record whose counts do not add up.
     auto damaged = [&](auto&& change) {
@@ -176,7 +185,18 @@ int main() {
     CHECK(!damaged([](auto& b) { b.resize(b.size() - 1); }));
     uint64_t index_at;
     std::memcpy(&index_at, bytes.data() + 16, 8);
+    const auto write = [](auto& b, size_t at, auto value) { std::memcpy(b.data() + at, &value, sizeof value); };
     CHECK(!damaged([&](auto& b) { std::swap_ranges(b.begin() + long(index_at), b.begin() + long(index_at) + 32, b.begin() + long(index_at) + 32); }));
+    auto reserved = damaged([&](auto& b) { b[index_at + 28] = 1; });
+    CHECK(!reserved && reserved.error().find("reserved field") != std::string::npos);
+    CHECK(!damaged([&](auto& b) { write(b, index_at + 16, uint64_t{0}); }));
+    CHECK(!damaged([&](auto& b) { write(b, index_at + 24, uint32_t{0}); }));
+    auto overlap = damaged([&](auto& b) { std::memcpy(b.data() + index_at + 48, b.data() + index_at + 16, 12); });
+    CHECK(!overlap && overlap.error().find("overlap") != std::string::npos);
+    auto impossible_count = damaged([&](auto& b) { write(b, 16, uint64_t{24}); });
+    CHECK(!impossible_count && impossible_count.error().find("more records") != std::string::npos);
+    auto empty = ShaderPack::from_bytes(pack({}));
+    CHECK(empty && empty->size() == 0 && empty->keys().empty());
     {
         // Record of `key` with a wrong SPIR-V count: the pack opens, the lookup reports a bad record.
         auto p2 = damaged([&](auto& b) {
@@ -193,6 +213,48 @@ int main() {
         if (p2) CHECK(!p2->find(key) && p2->find(key).error() == ShaderError::bad_record);
     }
     CHECK(!ShaderPack::from_bytes({}).has_value());
+    const auto bad_record = [&](size_t word, uint32_t value) {
+        auto altered = record(100, 40);
+        altered[word] = value;
+        return ShaderPack::from_bytes(pack({{key, altered}}));
+    };
+    for (const auto [word, value] : {std::pair{21u, kStorageSet},       // descriptor in the wrong set
+                                    std::pair{22u, 1u},               // binding belongs to a different stage
+                                    std::pair{23u, UINT32_MAX},       // constant bank is outside the supported range
+                                    std::pair{26u, 19u},              // duplicate binding in the same stage
+                                    std::pair{37u, 0u},               // invalid sampler dimension
+                                    std::pair{41u, UINT32_MAX},       // unreasonable array length
+                                    std::pair{41u, 128u}}) {         // aggregate array budget overflow
+        auto invalid = bad_record(word, value);
+        CHECK(invalid.has_value());
+        if (invalid) {
+            auto result = invalid->find(key);
+            CHECK(!result && result.error() == ShaderError::bad_record);
+        }
+    }
+    for (auto [word, value] : {std::pair{14u, UINT32_MAX}, std::pair{15u, 0x101u}}) {
+        auto invalid = bad_record(word, value);
+        CHECK(invalid && invalid->find(key).has_value());
+        if (invalid) {
+            auto result = translate_shader(*invalid, control.data(), code.data());
+            CHECK(!result && result.error() == ShaderError::bad_record);
+        }
+    }
+    std::vector<uint32_t> compute(26);
+    compute[0] = uint32_t(Stage::compute);
+    compute[2] = compute[3] = compute[4] = 1;
+    compute[20] = 5;
+    compute[21] = 0x07230203;
+    auto ok_compute = ShaderPack::from_bytes(pack({{key, compute}}));
+    CHECK(ok_compute && ok_compute->find(key));
+    compute[3] = 0;
+    auto bad_compute = ShaderPack::from_bytes(pack({{key, compute}}));
+    CHECK(bad_compute && !bad_compute->find(key));
+    ShaderInfo bad_types;
+    bad_types.input_types = UINT64_MAX;
+    bad_types.output_types = static_cast<uint64_t>(NumericType::uint) << 62;
+    CHECK(bad_types.input_type(0) == NumericType::float_ && bad_types.input_type(32) == NumericType::float_);
+    CHECK(bad_types.output_type(31) == NumericType::uint && bad_types.output_type(UINT32_MAX) == NumericType::float_);
 
     // The support buffer's defaults: render scale 1, the rest zero.
     const auto sb = support_buffer_defaults();
@@ -203,5 +265,18 @@ int main() {
     CHECK(scale == 1.0f);
     static_assert(kSupportRenderScale + 73 * 16 <= kSupportBufferSize);
     CHECK(sb[0] == 0 && sb[kSupportViewportInverse] == 0);
+    if (argc > 1) {
+        auto installed = ShaderPack::open(argv[1]);
+        CHECK(installed && installed->size() != 0);
+        if (installed) {
+            size_t loaded = 0;
+            for (const auto& k : installed->keys()) {
+                auto record = installed->find(k);
+                CHECK(record.has_value());
+                if (record) ++loaded;
+            }
+            std::printf("%zu installed shader pack records loaded\n", loaded);
+        }
+    }
     return test::check_result();
 }

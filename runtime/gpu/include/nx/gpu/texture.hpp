@@ -25,12 +25,13 @@ struct Surface {
 };
 
 // Bytes of block-linear data the surface occupies (GOB-aligned width, block-aligned height and depth).
+// The size queries return zero for an empty surface or a size that cannot be represented.
 uint64_t block_linear_size(const Surface& s);
 // Bytes of the linear copy: rows of width * bytes_per_element, slices of height rows.
 uint64_t linear_size(const Surface& s);
 
 // Block-linear `src` (at least block_linear_size bytes) to tightly packed linear rows in `dst` (at least
-// linear_size bytes), and back. False, with nothing written, if a span is too small or the surface is empty.
+// linear_size bytes), and back. False, with nothing written, for an invalid size, an insufficient span, or overlap.
 bool deswizzle(std::span<const uint8_t> src, std::span<uint8_t> dst, const Surface& s);
 bool swizzle(std::span<const uint8_t> src, std::span<uint8_t> dst, const Surface& s);
 
@@ -85,12 +86,12 @@ struct TextureLayout {
     uint64_t linear_size = 0;
 };
 TextureLayout describe_texture(const TextureDesc& t);
-// Every level of every layer of `tiled` into `linear` (sized by the layout). False if a span is too small.
+// Every level of every layer of `tiled` into `linear` (sized by the layout). Invalid layouts leave the output alone.
 bool deswizzle_texture(const TextureLayout& layout, std::span<const uint8_t> tiled, std::span<uint8_t> linear);
 
 // ASTC LDR, 2D blocks of 4x4..12x12 texels: 16-byte blocks, rows of ceil(width / block_w), `slices` images one
 // after the other, into tightly packed RGBA8 (width * height * slices texels). sRGB formats decode endpoints the
-// sRGB way. Invalid and HDR blocks become magenta. Returns the number of such blocks.
+// sRGB way. Invalid blocks and texels with HDR endpoints become magenta. Returns the number of affected blocks.
 uint64_t decode_astc(std::span<const uint8_t> blocks, uint32_t width, uint32_t height, uint32_t slices,
                      uint32_t block_w, uint32_t block_h, bool srgb, std::span<uint8_t> rgba);
 // One block into block_w * block_h RGBA8 texels. False for an invalid or HDR block (written magenta).

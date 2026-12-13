@@ -18,6 +18,10 @@ ok 60 gyro 0,0.25,-1
 ok 60 accel 0,0,-1 for 120
 ok 1 Plus Minus Up Down Left Right LStick RStick
 ok 1 X Y for 1
+ok 1 LStick RStick for 2
+ok 1 RStick
+ok 9999999.5s A
+ok 18446744073709551615 A
 ok 120 A   # a comment
 bad A
 bad 120
@@ -44,3 +48,6 @@ bad 10 end for 2
 bad 10 p9 A
 bad 10 p0 A
 bad -1s A
+bad 10000000.01s A
+bad 18446744073709551616 A
+bad 1 A for 4294967296

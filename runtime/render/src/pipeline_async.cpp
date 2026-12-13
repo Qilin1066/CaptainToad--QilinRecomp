@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 
 #include "pipeline_store.hpp"
 #include "spirv_patch.hpp"
@@ -207,7 +208,16 @@ struct GraphicsBuild {
 // ---- the worker queue -------------------------------------------------------------------------------------------
 
 CompileQueue::CompileQueue(unsigned threads) {
-    for (unsigned k = 0; k < std::max(threads, 1u); ++k) threads_.emplace_back([this] { work(); });
+    threads = std::clamp(threads, 1u, 64u);
+    for (unsigned k = 0; k < threads; ++k) {
+        try {
+            threads_.emplace_back([this] { work(); });
+        } catch (const std::exception& e) {
+            if (threads_.empty()) throw;
+            std::fprintf(stderr, "render: using %u pipeline workers: %s\n", k, e.what());
+            break;
+        }
+    }
 }
 
 CompileQueue::~CompileQueue() { stop(); }
@@ -277,12 +287,12 @@ PipelineStore::PipelineStore(qilin::host::Gpu& gpu, const PipelineOptions& optio
     caps_ = dynamic_caps(gpu, options_.dynamic_state);
     dynamic_lists();
     recording_ = !options_.manifest_out.empty();
-    // The files first: the pipeline cache object and the recorded states are there before any worker that builds
-    // with them starts.
-    open_files();
     unsigned threads = options_.threads;
     if (!threads) threads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 6u);
     queue_ = std::make_unique<CompileQueue>(threads);
+    // Workers wait for jobs, which only arrive after initialization. Start the queue before acquiring Vulkan
+    // resources or starting the disk saver, so a failed worker launch unwinds cleanly.
+    open_files();
 }
 
 void PipelineStore::dynamic_lists() {

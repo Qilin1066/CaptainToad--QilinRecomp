@@ -2,6 +2,7 @@
 #include "update.hpp"
 
 #include <chrono>
+#include <mutex>
 #include <cmath>
 #include <string>
 #include <system_error>
@@ -23,8 +24,27 @@ fs::path with_suffix(fs::path p, std::string_view suffix) {
     return p;
 }
 
-// A name only the launcher makes: it is emptied before each download.
-fs::path staging_folder(const Kit& kit) { return with_suffix(kit.top, ".qilin-update"); }
+// Keep each download separate; an earlier failed rollback may need its stage.
+std::expected<fs::path, std::string> staging_folder(const Kit& kit) {
+    static std::atomic<unsigned> serial{0};
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto name = ".qilin-update-" + std::to_string(now) + "-" + std::to_string(serial.fetch_add(1));
+        const auto path = with_suffix(kit.top, name);
+        std::error_code ec;
+        if (fs::create_directory(long_path(path), ec)) return path;
+        if (ec && ec != std::errc::file_exists) return std::unexpected(ec.message());
+    }
+    return std::unexpected("couldn't reserve a download directory");
+}
+
+// Startup cleanup and a new install may coincide within the launcher.
+std::mutex update_files;
+
+struct UnpackingStatus {
+    std::atomic<bool>& flag;
+    ~UnpackingStatus() { flag = false; }
+};
 
 // Moves `from` to `to`; on a failure, says so. A rename on Windows fails for
 // a moment while a virus scanner or the search indexer holds a file in the
@@ -33,7 +53,7 @@ std::expected<void, std::string> move(const fs::path& from, const fs::path& to) 
     std::error_code ec;
     for (const int wait_ms : {0, 50, 100, 200, 400, 600, 650}) {
         if (wait_ms) std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));
-        fs::rename(from, to, ec);
+        fs::rename(long_path(from), long_path(to), ec);
         if (!ec) return {};
     }
     return std::unexpected(ec.message());
@@ -55,6 +75,17 @@ bool plain_file(const fs::path& p) {
 void note_update(const Kit& kit, const Release& release, std::string_view what) {
     (void)write_file(kit.user / "update.log", "version " + to_string(release.version) + "\n" + "download " + release.asset_name + "\n" +
                                                   std::string(what) + "\n");
+}
+
+
+// An asset can have the right GitHub name and still contain a different build.
+std::expected<void, std::string> check_download_version(const fs::path& folder, const Release& release) {
+    const auto text = read_file(folder / "VERSION", 1024);
+    if (!text) return std::unexpected("The download has no readable kit/VERSION: " + text.error() + ".");
+    const auto version = parse_version(*text);
+    if (!version || *version != release.version)
+        return std::unexpected("The download's kit version doesn't match release " + release.tag + ".");
+    return {};
 }
 
 }  // namespace
@@ -96,17 +127,18 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     if (!portable_plain_name(kit.package)) return std::unexpected("This download has an invalid package name.");
 #endif
     std::error_code ec;
-    const fs::path staging = staging_folder(kit);
-    if (kit.top.parent_path() == kit.top) return std::unexpected(std::string("This folder is a drive's top folder: move it into a folder of its own to update."));
-    fs::remove_all(staging, ec);
-    if (ec) return std::unexpected("Can't clear the earlier download folder (" + ec.message() + "). Nothing was changed.");
-    fs::create_directories(staging / "unpacked", ec);
-    if (ec) return std::unexpected("Can't make a folder beside this one for the download (" + ec.message() + "). Nothing was changed.");
+    if (kit.top.empty() || kit.top.parent_path() == kit.top)
+        return std::unexpected(std::string("This download needs its own folder in order to update."));
+    const auto reserved = staging_folder(kit);
+    if (!reserved) return std::unexpected("Can't make a folder beside this one for the download (" + reserved.error() + ").");
+    const auto& staging = *reserved;
     const auto give_up = [&](std::string message) {
-        std::error_code ignore;
-        fs::remove_all(staging, ignore);
+        std::error_code ignored;
+        fs::remove_all(long_path(staging), ignored);
         return std::unexpected(std::move(message) + " Nothing was changed.");
     };
+    fs::create_directory(long_path(staging / "unpacked"), ec);
+    if (ec) return give_up("Can't prepare the download folder (" + ec.message() + ").");
 
     // Download.
     progress.total = release.asset_size > 0 ? static_cast<std::uint64_t>(release.asset_size) : 0;
@@ -131,6 +163,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     }
 
     // Unpack.
+    const UnpackingStatus unpacking{progress.unpacking};
     progress.unpacking = true;
     if (const auto unpacked = unpack(archive, staging / "unpacked", staging / "unpack.log"); !unpacked)
         return give_up("Unpacking the download failed (" + unpacked.error() + ").");
@@ -159,7 +192,9 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
             if (it->path().extension() == ".app") app = it->path(), ++apps;
         if (ec || apps != 1 || !plain_directory(app)) return give_up("The download doesn't hold one app.");
     }
-    const auto about_text = read_file(app / "Contents" / "Resources" / "kit" / "game.txt");
+    const fs::path downloaded_kit = app / "Contents" / "Resources" / "kit";
+    if (const auto ok = check_download_version(downloaded_kit, release); !ok) return give_up(ok.error());
+    const auto about_text = read_file(downloaded_kit / "game.txt", 1 << 20);
     if (!about_text) return give_up("The download's app has no game.txt.");
     const auto about = parse_settings(*about_text);
     const auto value = [&](std::string_view key) {
@@ -173,7 +208,15 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     const std::string exe = "Play " + title;
     if (!plain_file(app / "Contents" / "MacOS" / from_utf8(exe))) return give_up("The download's app has no " + exe + ".");
     const fs::path target = kit.top.parent_path() / app.filename();
-    if (target != kit.top && fs::exists(fs::symlink_status(target, ec))) return give_up("The new app's name is already in use (" + show(target.filename()) + ").");
+    const std::lock_guard lock(update_files);
+    if (target != kit.top) {
+        const auto status = fs::symlink_status(long_path(target), ec);
+        if (status.type() != fs::file_type::not_found) {
+            if (ec) return give_up("Can't check the new app's name (" + ec.message() + ").");
+            return give_up("The new app's name is already in use (" + show(target.filename()) + ").");
+        }
+    }
+    if (cancel) return give_up("The update was stopped.");
     // Named after the new app, so the new launcher's start-up (clean_after_update) removes it.
     const fs::path old_app = with_suffix(target, ".old");
     fs::remove_all(old_app, ec);
@@ -185,13 +228,14 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         if (!failures.empty()) return stuck("Can't move the new app into place (" + moved.error() + ").", failures);
         return give_up("Can't move the new app into place (" + moved.error() + ").");
     }
-    fs::remove_all(staging, ec);
+    fs::remove_all(long_path(staging), ec);
     return target / "Contents" / "MacOS" / from_utf8(exe);  // the old app goes at the next start
 #else
     fs::path root = staging / "unpacked" / from_utf8(kit.package);
     if (!plain_directory(root)) return give_up("The download doesn't hold the folder " + kit.package + ".");
     if (!plain_directory(root / "kit")) return give_up("The download has no kit folder.");
-    const auto about_text = read_file(root / "kit" / "game.txt");
+    if (const auto ok = check_download_version(root / "kit", release); !ok) return give_up(ok.error());
+    const auto about_text = read_file(root / "kit" / "game.txt", 1 << 20);
     if (!about_text) return give_up("The download has no kit/game.txt.");
     const auto about = parse_settings(*about_text);
     const auto value = [&](std::string_view key) {
@@ -205,9 +249,13 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     const fs::path new_launcher = root / from_utf8(new_name);
     if (!plain_file(new_launcher)) return give_up("The download has no " + new_name + ".");
     const fs::path target = kit.top / from_utf8(new_name);
-    if (fs::exists(target, ec) && !fs::equivalent(target, kit.launcher, ec))
-        return give_up("The new launcher name is already in use (" + new_name + ").");
-    if (ec) return give_up("Can't check the new launcher path (" + ec.message() + ").");
+    const std::lock_guard lock(update_files);
+    const auto status = fs::symlink_status(long_path(target), ec);
+    if (status.type() != fs::file_type::not_found) {
+        if (ec) return give_up("Can't check the new launcher path (" + ec.message() + ").");
+        if (!fs::is_regular_file(status) || !fs::equivalent(long_path(target), long_path(kit.launcher), ec))
+            return give_up("The new launcher name is already in use (" + new_name + ").");
+    }
     if (cancel) return give_up("The update was stopped.");
 
     // The new launcher first goes beside this one under a name of its own, so
@@ -278,31 +326,34 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         else fs::remove_all(licences_old, ignore);
     }
     fs::remove_all(kit_old, ignore);  // or at the next start
-    fs::remove_all(staging, ignore);
+    fs::remove_all(long_path(staging), ignore);
     return target;
 #endif
 }
 
 void clean_after_update(const Kit& kit) {
-    std::thread([top = kit.top, staging = staging_folder(kit)] {
+    std::thread([top = kit.top] {
         for (int attempt = 0; attempt < 20; ++attempt) {
             bool left = false;
-            std::error_code ec;
-            std::vector<fs::path> leftovers = {top / "kit.old", top / "LICENSES.old", staging};
+            {
+                const std::lock_guard lock(update_files);
+                std::error_code ec;
+                std::vector<fs::path> leftovers = {top / "kit.old", top / "LICENSES.old"};
 #if defined(__APPLE__)
-            leftovers.push_back(with_suffix(top, ".old"));  // the app before an update
+                leftovers.push_back(with_suffix(top, ".old"));  // the app before an update
 #endif
-            for (const fs::path& p : leftovers) {
-                if (!fs::exists(p, ec)) continue;
-                fs::remove_all(p, ec);
-                if (ec) left = true;
-            }
-            for (fs::directory_iterator it(top, ec), end; !ec && it != end; it.increment(ec)) {
-                const std::string name = show(it->path().filename());
-                if (name.starts_with("Play ") && (name.ends_with(".old") || name.ends_with(".qilin-new"))) {
-                    std::error_code rm;
-                    fs::remove(it->path(), rm);
-                    if (rm) left = true;
+                for (const fs::path& p : leftovers) {
+                    if (!fs::exists(p, ec)) continue;
+                    fs::remove_all(p, ec);
+                    if (ec) left = true;
+                }
+                for (fs::directory_iterator it(top, ec), end; !ec && it != end; it.increment(ec)) {
+                    const std::string name = show(it->path().filename());
+                    if (name.starts_with("Play ") && (name.ends_with(".old") || name.ends_with(".qilin-new"))) {
+                        std::error_code rm;
+                        fs::remove(it->path(), rm);
+                        if (rm) left = true;
+                    }
                 }
             }
             if (!left) return;

@@ -194,6 +194,14 @@ void test_files() {
 
 void test_queue() {
     {
+        CompileQueue q(UINT32_MAX);
+        expect(q.threads() >= 1 && q.threads() <= 64, "queue: worker requests are bounded");
+        std::atomic<bool> ran = false;
+        q.push([&ran] { ran = true; }, CompileQueue::Priority::now);
+        q.wait_idle();
+        expect(ran, "queue: a bounded worker pool still executes submitted work");
+    }
+    {
         CompileQueue q(4);
         constexpr int kProducers = 8, kJobs = 5000;
         std::vector<std::atomic<int>> ran(kProducers * kJobs);

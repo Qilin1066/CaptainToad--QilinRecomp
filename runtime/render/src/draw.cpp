@@ -986,7 +986,16 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
                 else std::memset(sl.data + i * stride, 0, stride);
             }
         } else if (b.memory && b.size) {
-            sl = copy_guest(b.memory, b.size);
+            const VkDeviceSize end = (VkDeviceSize(first) + count) * stride;
+            if (!indices && !divisor && end > b.size) {
+                // The lighting quad requests 18 vertices from a six-vertex stream.
+                // Zero-fill the excess fetches so they cannot read the next upload.
+                sl = upload_memory(end, 16);
+                std::memcpy(sl.data, b.memory, b.size);
+                std::memset(sl.data + b.size, 0, end - b.size);
+            } else {
+                sl = copy_guest(b.memory, b.size);
+            }
         }
         vkCmdBindVertexBuffers2(cmd, s, 1, &sl.buffer, &sl.offset, nullptr, &stride);
     }

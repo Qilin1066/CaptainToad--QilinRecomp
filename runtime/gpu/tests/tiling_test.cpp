@@ -168,6 +168,39 @@ void check_packaged() {
     CHECK(deswizzle_texture(wrong, tiled, scrambled) && scrambled != lin);
 }
 
+void check_invalid_geometry() {
+    const Surface enormous{UINT32_MAX, UINT32_MAX, 2, 16, 0, 0};
+    CHECK(!block_linear_size(enormous) && !linear_size(enormous));
+    TextureDesc unreasonable;
+    unreasonable.width = 1u << 20;
+    unreasonable.height = 1u << 20;
+    unreasonable.layers = UINT32_MAX;
+    CHECK(describe_texture(unreasonable).levels.empty());
+    TextureDesc small;
+    small.width = 8, small.height = 2, small.levels = 5;
+    CHECK(describe_texture(small).levels.empty());
+    small.levels = 4;
+    CHECK(describe_texture(small).levels.size() == 4);
+
+    const Surface simple{8, 2, 1, 4, 0, 0};
+    std::vector<uint8_t> shared(block_linear_size(simple), 0x5A);
+    const auto original = shared;
+    CHECK(!swizzle(std::span(shared).first(64), shared, simple));
+    CHECK(!deswizzle(shared, std::span(shared).first(64), simple));
+    CHECK(shared == original);
+    constexpr Box box{0, 0, 0, 8, 2, 1};
+    const std::vector<uint8_t> box_source(64);
+    CHECK(!swizzle_box(shared, simple, box, box_source.data(), UINT64_MAX, 0));
+    CHECK(shared == original);
+
+    TextureLayout broken = describe_texture(small);
+    std::vector<uint8_t> tiled(broken.tiled_size, 0xA5), linear(broken.linear_size, 0x5A);
+    const auto before = linear;
+    broken.levels[2].linear_offset = broken.linear_size;
+    CHECK(!deswizzle_texture(broken, tiled, linear));
+    CHECK(linear == before);
+}
+
 }  // namespace
 
 int main() {
@@ -189,5 +222,6 @@ int main() {
     check_box(Surface{19, 13, 9, 4, 1, 2}, Box{2, 3, 4, 10, 7, 5}, rng);  // 3D slices
     check_layouts();
     check_packaged();
+    check_invalid_geometry();
     return test::check_result();
 }

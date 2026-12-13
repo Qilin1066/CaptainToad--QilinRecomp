@@ -8,17 +8,25 @@
 // past the row's start ((y / 2) * 64 + (y % 2) * 16). The copies work on those pieces, GOB by GOB, so the tiled
 // side is walked in order 512 bytes at a time and nothing divides per element.
 #include <algorithm>
+#include <bit>
 #include <cstring>
+#include <numeric>
 
 #include "nx/gpu/texture.hpp"
+#include "texture_math.hpp"
 
 namespace nx::gpu {
+
+using detail::add;
+using detail::div_up;
+using detail::multiply;
+using detail::overlap;
+using detail::size_product;
 
 namespace {
 
 constexpr uint32_t kPiece[4] = {0, 32, 256, 288};
 
-constexpr uint64_t div_up(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
 constexpr uint32_t clamp_log2(uint32_t v) { return std::min(v, 5u); }
 constexpr uint32_t row_start(uint32_t y) { return (y >> 1) * 64 + (y & 1) * 16; }
 
@@ -27,12 +35,13 @@ bool valid(const Surface& s) { return s.width && s.height && s.depth && s.bytes_
 // One GOB (or its top-left `rows` x `bytes` part) between the tiled GOB and linear rows `pitch` apart.
 template <bool kToLinear>
 void copy_gob(uint8_t* gob, uint8_t* lin, uint64_t pitch, uint32_t rows, uint32_t bytes) {
-    for (uint32_t y = 0; y < rows; y++, lin += pitch) {
+    for (uint32_t y = 0; y < rows; y++) {
         uint8_t* g = gob + row_start(y);
+        uint8_t* l = lin + y * pitch;
         for (uint32_t p = 0; p < 4 && p * 16 < bytes; p++) {
             const uint32_t n = std::min<uint32_t>(16, bytes - p * 16);
-            if constexpr (kToLinear) std::memcpy(lin + p * 16, g + kPiece[p], n);
-            else std::memcpy(g + kPiece[p], lin + p * 16, n);
+            if constexpr (kToLinear) std::memcpy(l + p * 16, g + kPiece[p], n);
+            else std::memcpy(g + kPiece[p], l + p * 16, n);
         }
     }
 }
@@ -40,11 +49,12 @@ void copy_gob(uint8_t* gob, uint8_t* lin, uint64_t pitch, uint32_t rows, uint32_
 // The common case, a whole GOB: fixed sizes, unrolled by the compiler.
 template <bool kToLinear>
 void copy_full_gob(uint8_t* gob, uint8_t* lin, uint64_t pitch) {
-    for (uint32_t y = 0; y < kGobHeight; y++, lin += pitch) {
+    for (uint32_t y = 0; y < kGobHeight; y++) {
         uint8_t* g = gob + row_start(y);
+        uint8_t* l = lin + y * pitch;
         for (uint32_t p = 0; p < 4; p++) {
-            if constexpr (kToLinear) std::memcpy(lin + p * 16, g + kPiece[p], 16);
-            else std::memcpy(g + kPiece[p], lin + p * 16, 16);
+            if constexpr (kToLinear) std::memcpy(l + p * 16, g + kPiece[p], 16);
+            else std::memcpy(g + kPiece[p], l + p * 16, 16);
         }
     }
 }
@@ -65,11 +75,11 @@ void walk(uint8_t* tiled, uint8_t* lin, const Surface& s) {
         // GOB (gy, gz) inside a block is at (gz * 2^bh + gy) * 512.
         uint8_t* zt = tiled + (z >> bd) * slab + (uint64_t(z & bd_mask) << (9 + bh));
         uint8_t* zl = lin + z * slice;
-        for (uint32_t y = 0; y < s.height; y += kGobHeight) {
-            const uint32_t gy = y / kGobHeight;
+        for (uint64_t y = 0; y < s.height; y += kGobHeight) {
+            const uint32_t gy = static_cast<uint32_t>(y / kGobHeight);
             uint8_t* t = zt + (gy >> bh) * block_row + (uint64_t(gy & bh_mask) << 9);
             uint8_t* l = zl + y * pitch;
-            const uint32_t rows = std::min<uint32_t>(kGobHeight, s.height - y);
+            const uint32_t rows = static_cast<uint32_t>(std::min<uint64_t>(kGobHeight, s.height - y));
             for (uint64_t gx = 0; gx < full_gobs; gx++) {
                 if (rows == kGobHeight) copy_full_gob<kToLinear>(t + gx * block, l + gx * kGobWidth, pitch);
                 else copy_gob<kToLinear>(t + gx * block, l + gx * kGobWidth, pitch, rows, kGobWidth);
@@ -85,22 +95,24 @@ uint64_t block_linear_size(const Surface& s) {
     if (!valid(s)) return 0;
     const uint32_t bh = clamp_log2(s.block_height_log2), bd = clamp_log2(s.block_depth_log2);
     const uint64_t gobs_x = div_up(uint64_t(s.width) * s.bytes_per_element, kGobWidth);
-    return gobs_x * div_up(s.height, uint64_t(kGobHeight) << bh) * div_up(s.depth, uint64_t(1) << bd) *
-           (uint64_t(kGobSize) << (bh + bd));
+    return size_product({gobs_x, div_up(s.height, uint64_t(kGobHeight) << bh), div_up(s.depth, uint64_t(1) << bd),
+                         uint64_t(kGobSize) << (bh + bd)});
 }
 
 uint64_t linear_size(const Surface& s) {
-    return valid(s) ? uint64_t(s.width) * s.bytes_per_element * s.height * s.depth : 0;
+    return size_product({s.width, s.bytes_per_element, s.height, s.depth});
 }
 
 bool deswizzle(std::span<const uint8_t> src, std::span<uint8_t> dst, const Surface& s) {
-    if (!valid(s) || src.size() < block_linear_size(s) || dst.size() < linear_size(s)) return false;
+    const uint64_t tiled = block_linear_size(s), linear = linear_size(s);
+    if (!tiled || !linear || src.size() < tiled || dst.size() < linear || overlap(src.first(tiled), dst.first(linear))) return false;
     walk<true>(const_cast<uint8_t*>(src.data()), dst.data(), s);  // read only in this direction
     return true;
 }
 
 bool swizzle(std::span<const uint8_t> src, std::span<uint8_t> dst, const Surface& s) {
-    if (!valid(s) || src.size() < linear_size(s) || dst.size() < block_linear_size(s)) return false;
+    const uint64_t tiled = block_linear_size(s), linear = linear_size(s);
+    if (!tiled || !linear || src.size() < linear || dst.size() < tiled || overlap(src.first(linear), dst.first(tiled))) return false;
     walk<false>(dst.data(), const_cast<uint8_t*>(src.data()), s);  // read only in this direction
     return true;
 }
@@ -129,8 +141,16 @@ bool box_fits(const Surface& s, const Box& b, uint64_t tiled_size, uint64_t row_
     if (!valid(s) || !b.width || !b.height || !b.depth) return false;
     if (uint64_t(b.x) + b.width > s.width || uint64_t(b.y) + b.height > s.height || uint64_t(b.z) + b.depth > s.depth)
         return false;
-    const uint64_t row = uint64_t(b.width) * s.bytes_per_element;
-    return tiled_size >= block_linear_size(s) && row_pitch >= row && (b.depth == 1 || slice_pitch >= row_pitch * b.height);
+    const uint64_t required = block_linear_size(s), row = uint64_t(b.width) * s.bytes_per_element;
+    if (!required || tiled_size < required || row_pitch < row) return false;
+    uint64_t last_row = 0, last_slice = 0;
+    if (!multiply(row_pitch, b.height - 1, last_row) || !add(last_row, row, last_row)) return false;
+    if (b.depth > 1) {
+        uint64_t min_pitch = 0;
+        if (!multiply(row_pitch, b.height, min_pitch) || slice_pitch < min_pitch ||
+            !multiply(slice_pitch, b.depth - 1, last_slice)) return false;
+    }
+    return last_slice <= SIZE_MAX && last_row <= SIZE_MAX - last_slice;
 }
 
 // Each row of the box in runs that stay inside one 16-byte piece of a GOB row.
@@ -188,12 +208,13 @@ TextureLayout describe_texture(const TextureDesc& t) {
     TextureLayout out;
     if (!t.width || !t.height || !t.block_width || !t.block_height || !t.bytes_per_element) return out;
     const uint32_t levels = std::max(1u, t.levels);
+    const auto max_levels = static_cast<uint32_t>(std::bit_width(std::max({t.width, t.height, t.depth})));
+    if (levels > max_levels) return out;
     out.layers = std::max(1u, t.layers);
     const uint32_t bh0 = clamp_log2(t.block_height_log2), bd0 = clamp_log2(t.block_depth_log2);
     // A buffer-to-image copy wants its offset a multiple of the element size (and of 4 on some drivers): 16 and the
     // element size together (12 bytes for RGB32 makes 48) satisfy both.
-    uint64_t align = t.bytes_per_element;
-    while (align % 16) align += t.bytes_per_element;
+    const uint64_t align = std::lcm<uint64_t>(t.bytes_per_element, 16);
     uint64_t chain = 0, linear = 0;
     out.levels.reserve(levels);
     for (uint32_t level = 0; level < levels; level++) {
@@ -210,20 +231,34 @@ TextureLayout describe_texture(const TextureDesc& t) {
         l.tiled_offset = chain;
         l.tiled_size = block_linear_size(l.surface);
         l.linear_layer_size = linear_size(l.surface);
-        l.linear_offset = div_up(linear, align) * align;
-        linear = l.linear_offset + l.linear_layer_size * out.layers;
-        chain += l.tiled_size;
+        uint64_t linear_level = 0;
+        if (!l.tiled_size || !l.linear_layer_size ||
+            !multiply(div_up(linear, align), align, l.linear_offset) ||
+            !multiply(l.linear_layer_size, out.layers, linear_level) || !add(l.linear_offset, linear_level, linear) ||
+            !add(chain, l.tiled_size, chain)) return {};
         out.levels.push_back(l);
     }
     const uint64_t block = uint64_t(kGobSize) << (bh0 + bd0);
-    out.tiled_layer_stride = out.layers > 1 ? div_up(chain, block) * block : chain;
-    out.tiled_size = out.tiled_layer_stride * (out.layers - 1) + chain;
+    out.tiled_layer_stride = chain;
+    if ((out.layers > 1 && !multiply(div_up(chain, block), block, out.tiled_layer_stride)) ||
+        !multiply(out.tiled_layer_stride, out.layers - 1, out.tiled_size) || !add(out.tiled_size, chain, out.tiled_size)) return {};
     out.linear_size = linear;
     return out;
 }
 
 bool deswizzle_texture(const TextureLayout& layout, std::span<const uint8_t> tiled, std::span<uint8_t> linear) {
-    if (layout.levels.empty() || tiled.size() < layout.tiled_size || linear.size() < layout.linear_size) return false;
+    if (layout.levels.empty() || !layout.layers || tiled.size() < layout.tiled_size || linear.size() < layout.linear_size ||
+        overlap(tiled.first(layout.tiled_size), linear.first(layout.linear_size))) return false;
+    // Validate every subresource first so an invalid subrange cannot leave a partial result.
+    for (const LevelLayout& l : layout.levels) {
+        uint64_t input = 0, output = 0;
+        const uint64_t required_tiled = block_linear_size(l.surface), required_linear = linear_size(l.surface);
+        if (!required_tiled || !required_linear || l.tiled_size < required_tiled || l.linear_layer_size < required_linear ||
+            !multiply(layout.layers - 1, layout.tiled_layer_stride, input) || !add(input, l.tiled_offset, input) ||
+            !add(input, l.tiled_size, input) || input > layout.tiled_size ||
+            !multiply(layout.layers, l.linear_layer_size, output) || !add(output, l.linear_offset, output) ||
+            output > layout.linear_size) return false;
+    }
     for (const LevelLayout& l : layout.levels) {
         for (uint32_t layer = 0; layer < layout.layers; layer++) {
             const uint64_t from = layer * layout.tiled_layer_stride + l.tiled_offset;

@@ -236,6 +236,13 @@ static void test_files() {
     s.frame_rate = FrameCap::fps144, s.volume = 10, s.mode = Mode::docked;
     check(save_settings(sub, s), "save");
     check(!std::filesystem::exists(std::filesystem::path(file).concat(".tmp")), "no temporary file left");
+    {
+        const auto old_temporary = std::filesystem::path(file).concat(".tmp");
+        std::filesystem::create_directory(old_temporary);
+        check(save_settings(sub, s) && std::filesystem::is_directory(old_temporary),
+              "saving uses a fresh temporary without consuming an existing .tmp path");
+        std::filesystem::remove(old_temporary);
+    }
     l = load_settings(sub);
     check(l.settings == s && l.problems.empty(), "saved settings load back");
 
@@ -456,6 +463,25 @@ static void test_remap() {
 }
 
 int main() {
+    {
+        Settings display;
+        display.scaling = host::Scaling::stretch;
+        const auto saved = settings_text(display);
+        set_original_display(display, true);
+        check(display.scaling == host::Scaling::fit && settings_text(display) == saved,
+              "Original keeps the console picture's shape without changing saved display settings");
+        set_original_display(display, false);
+        check(display.scaling == host::Scaling::stretch, "leaving Original restores stretch scaling");
+
+        std::vector<std::string> errors;
+        int version = 0;
+        const auto recovered = parse_settings_keeping_going(
+            "version = 999999999999999999999999999999\nversion = 2\n[unknown]\nextra = \"unterminated\n"
+            "  [display]\nvsync = invalid\nvsync = false\nvsync = true\n", errors, nullptr, &version);
+        check(version == 2 && !recovered.vsync && errors.size() == 4 &&
+                  errors.back().find("set twice") != std::string::npos,
+              "recovery skips unknown section contents and keeps the first valid declarations");
+    }
     test_defaults();
     test_round_trip();
     test_mistakes();

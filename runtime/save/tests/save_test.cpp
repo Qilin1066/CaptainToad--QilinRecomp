@@ -10,10 +10,19 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+#include "nx/save/commit.hpp"
 #include "nx/save/import.hpp"
 
 namespace fs = std::filesystem;
@@ -162,7 +171,15 @@ void test_windows(const fs::path& root) {
     Bytes damaged = game_data(8);
     damaged[50] ^= 1;
     write(ryb / "0000000000000002" / "0" / kSaveFile, damaged);
+    const fs::path oversized_index = a / "Ryubing" / "bis" / "system" / "save" / "8000000000000000" / "0" / "imkvdb.arc";
+    write(oversized_index, imkvdb({}));
+    {
+        std::fstream index(oversized_index, std::ios::binary | std::ios::in | std::ios::out);
+        index.seekp(16u << 20);
+        index.put('\0');
+    }
     write(ryb / "0000000000000003" / "1" / kSaveFile, game_data(9));
+    write(ryb / "0000000000000003" / "0" / kSaveFile, damaged);
 
     const std::vector<Found> found = find_emulator_saves(env);
     check(found.size() == 7, "windows: seven saves found (" + std::to_string(found.size()) + ")");
@@ -172,8 +189,8 @@ void test_windows(const fs::path& root) {
     check(has(found, "Yuzu", yuzu), "windows: Yuzu once, though its config names the default NAND");
     check(has(found, "Ryujinx", ryu_ours), "windows: Ryujinx by its index");
     check(!has(found, "Ryujinx", ryu / "bis" / "user" / "save" / "000000000000000b" / "0"), "windows: not Ryujinx's other game");
-    check(has(found, "Ryubing", ryb / "0000000000000001" / "0"), "windows: Ryubing without an index");
-    check(has(found, "Ryubing", ryb / "0000000000000003" / "1"), "windows: Ryubing's working slot");
+    check(has(found, "Ryubing", ryb / "0000000000000001" / "0"), "windows: an oversized index falls back to file discovery");
+    check(has(found, "Ryubing", ryb / "0000000000000003" / "1"), "windows: Ryubing's valid working slot when the committed one is damaged");
     check(!has(found, "Ryubing", ryb / "0000000000000002" / "0"), "windows: a damaged save without an index is left out");
     if (found.size() == 7) {
         // Confirmed ones first, newest first; then the unconfirmed.
@@ -270,17 +287,74 @@ void test_import(const fs::path& root) {
     r = import_save(missing, data);
     check(!r.ok && read(save_folder(data) / kSaveFile) == game_data(1), "import: from a folder without a save changes nothing");
     check(!fs::exists(data / "save.incoming"), "import: nothing left half done");
+    const fs::path nested = a.folder / "local-port";
+    r = import_save(a, nested);
+    check(!r.ok && r.message.find("overlap") != std::string::npos && !fs::exists(nested) &&
+              read(a.folder / kSaveFile) == game_data(1),
+          "import refuses a destination inside the source before creating staging files");
 
     // An empty save folder (the game made it, wrote nothing): no backup.
     const fs::path data2 = root / "data2";
     fs::create_directories(save_folder(data2));
     r = import_save(a, data2);
     check(r.ok && r.backup.empty(), "import: over an empty save folder, no backup");
+#if defined(_WIN32)
+    {
+        const fs::path durable = root / "recoverable-import";
+        check(import_save(a, durable).ok, "import: a complete original save for the recovery test");
+        const HANDLE held = CreateFileW(save_folder(durable).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "import: hold the original folder against a move");
+        r = import_save(b, durable);
+        check(r.ok && r.message.find("next mount or start") != std::string::npos &&
+                  read(save_folder(durable) / kSaveFile) == game_data(1) && read(r.backup / kSaveFile) == game_data(1) &&
+                  read(durable / "save.new" / kSaveFile) == game_data(2),
+              "an import blocked at the final swap preserves both the old save and the complete pending one");
+        if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+        std::string error;
+        check(recover(durable, error) && read(save_folder(durable) / kSaveFile) == game_data(2) &&
+                  read(r.backup / kSaveFile) == game_data(1),
+              "startup completes the saved import and keeps the previous save backup");
+    }
+#endif
 
     // The menu stages; the next start puts it in place.
     r = stage_import(b, data);
     check(r.ok && import_staged(data), "stage: kept for the next start: " + r.message);
     check(read(save_folder(data) / kSaveFile) == game_data(1), "stage: the running game's save untouched");
+#if defined(_WIN32)
+    {
+        const fs::path incoming = data / "save-import.incoming";
+        const fs::path stale = incoming / "stale.txt";
+        write_text(stale, "interrupted copy");
+        std::ifstream hold(stale, std::ios::binary);
+        check(hold.is_open(), "stage: locked file fixture opened");
+        r = stage_import(a, data);
+        check(!r.ok && read(data / "save-import" / kSaveFile) == game_data(2),
+              "stage: a locked incomplete copy leaves the previous import queued");
+    }
+#endif
+    r = stage_import(a, data);
+    check(r.ok && read(data / "save-import" / kSaveFile) == game_data(1), "stage: a complete replacement is queued");
+    r = stage_import(b, data);
+    check(r.ok, "stage: another complete replacement is queued");
+#if defined(_WIN32)
+    {
+        const fs::path interrupted = data / "save.tmp" / "held";
+        write_text(interrupted, "interrupted game commit");
+        std::ifstream hold(interrupted);
+        check(hold.is_open(), "stage: blocked commit fixture opened");
+        r = at_startup(data, Environment{}, {});
+        check(!r.ok && import_staged(data) && read(save_folder(data) / kSaveFile) == game_data(1),
+              "stage: the pending import waits until the game's save can be recovered");
+    }
+#endif
+    fs::rename(data / "save-import", data / "save-import.previous");  // interrupted after moving the queued import aside
+    check(import_staged(data), "stage: the previous import remains visible after an interrupted replacement");
+    write_text(data / "save-import" / "incomplete", "not a complete queued save");
+    r = stage_import(a, data);
+    check(!r.ok && read(data / "save-import.previous" / kSaveFile) == game_data(2),
+          "stage: an incomplete queue cannot replace the recoverable previous import");
     int asked = 0;
     const Chooser never = [&](const std::vector<Found>&) -> std::optional<size_t> {
         asked++;
@@ -292,6 +366,17 @@ void test_import(const fs::path& root) {
     stage_import(a, data);
     cancel_staged(data);
     check(!import_staged(data), "stage: cancelled");
+    {
+        Found linked = one_save(root, "Linked", 3);
+        fs::remove(linked.folder / kSaveFile);
+        std::error_code ec;
+        fs::create_symlink(fs::absolute(a.folder / kSaveFile), linked.folder / kSaveFile, ec);
+        if (!ec) {
+            r = import_save(linked, data);
+            check(!r.ok && read(save_folder(data) / kSaveFile) == game_data(2),
+                  "import: a copied tree without its main save file cannot replace the current save");
+        }
+    }
 }
 
 void set_env(const char* name, const char* value) {
@@ -304,6 +389,20 @@ void set_env(const char* name, const char* value) {
 }
 
 void test_first_start(const fs::path& root) {
+#if defined(_WIN32)
+    {
+        const wchar_t* value = _wgetenv(L"APPDATA");
+        const std::wstring original = value ? value : L"";
+        const fs::path unicode_appdata = root / L"Roaming_\u65e5\u672c\u8a9e";
+        if (_wputenv_s(L"APPDATA", unicode_appdata.c_str()) == 0) {
+            check(Environment::current().appdata == unicode_appdata,
+                  "save discovery reads a native Unicode Windows profile path");
+        } else {
+            check(false, "save discovery can set the Unicode profile fixture");
+        }
+        _wputenv_s(L"APPDATA", original.c_str());
+    }
+#endif
     Environment env;
     env.system = Environment::System::windows;
     env.appdata = root / "Roaming";
@@ -361,11 +460,36 @@ void test_first_start(const fs::path& root) {
     check(!choose_from_environment(found), "environment: beyond the list");
     set_env("TOAD_IMPORT_SAVE", "x");
     check(!choose_from_environment(found), "environment: not a number");
+    const std::string wraps_to_first = "-" + std::to_string(std::numeric_limits<unsigned long>::max());
+    set_env("TOAD_IMPORT_SAVE", wraps_to_first.c_str());
+    check(!choose_from_environment(found), "environment: a negative index cannot wrap and select the first save");
     set_env("TOAD_IMPORT_SAVE", "1");
     const fs::path by_env = root / "by-env";
     r = at_startup(by_env, env, choose_from_environment);
     check(r.ok && has_save(by_env), "environment: at the first start");
     set_env("TOAD_IMPORT_SAVE", nullptr);
+    const fs::path refused_marker = root / "refused-marker";
+    fs::create_directories(refused_marker / "save-import.txt" / "keep");
+    r = at_startup(refused_marker, env, chooser(std::nullopt));
+    check(r.ok && r.message.find("can't record the import answer") != std::string::npos &&
+              fs::is_directory(refused_marker / "save-import.txt" / "keep"),
+          "a blocked answer marker is reported and its destination stays intact");
+#if defined(_WIN32)
+    const fs::path retry = root / "retry";
+    const fs::path held = retry / "save.incoming" / "held";
+    write_text(held, "a copy to be cleared before import");
+    const int before_retry = asked;
+    {
+        std::ifstream hold(held);
+        check(hold.is_open(), "first start: blocked import fixture opened");
+        r = at_startup(retry, env, chooser(0));
+        check(!r.ok && !has_save(retry) && !fs::exists(retry / "save-import.txt"),
+              "first start: an unsuccessful import doesn't mark the question answered");
+    }
+    r = at_startup(retry, env, chooser(0));
+    check(r.ok && asked == before_retry + 2 && has_save(retry) && fs::exists(retry / "save-import.txt"),
+          "first start: a later import is offered after the initial failure");
+#endif
 }
 
 // This machine's emulators: where saves are, their files' names; nothing read out of them.

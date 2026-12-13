@@ -5,6 +5,9 @@
 #include "nx/save/import.hpp"
 
 #include "nx/save/commit.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
+#include "save_tree.hpp"
 
 #include <algorithm>
 #include <array>
@@ -23,9 +26,9 @@ namespace fs = std::filesystem;
 namespace {
 
 std::optional<fs::path> env_path(const char* name) {
-    const char* v = std::getenv(name);
-    if (!v || !*v) return std::nullopt;
-    return fs::path(std::u8string(v, v + std::strlen(v)));
+    auto path = qilin::rt::environment_path(name);
+    if (path.empty()) return std::nullopt;
+    return path;
 }
 
 std::string utf8(const fs::path& p) {
@@ -75,6 +78,7 @@ std::vector<uint8_t> read_all(const fs::path& p, size_t limit) {
     if (!f) return out;
     out.resize(limit + 1);
     f.read(reinterpret_cast<char*>(out.data()), std::streamsize(out.size()));
+    if (f.bad() || (f.fail() && !f.eof())) return {};
     out.resize(size_t(f.gcount()));
     return out;
 }
@@ -214,6 +218,7 @@ Found make_found(std::string emulator, std::string user, const fs::path& folder,
     f.size = fs::file_size(file, ec);
     if (ec) f.size = 0;
     f.modified = fs::last_write_time(file, ec);
+    if (ec) f.modified = {};
     f.valid = valid_save_file(file);
     return f;
 }
@@ -234,8 +239,9 @@ void search_yuzu(const Root& nand, std::vector<Found>& out) {
 // (SaveDataIndexerValue: save id +0). The save ids of this game's account saves, or nothing if it can't be read.
 std::optional<std::vector<uint64_t>> ryujinx_save_ids(const fs::path& root) {
     const fs::path index = root / "bis" / "system" / "save" / "8000000000000000" / "0" / "imkvdb.arc";
-    const std::vector<uint8_t> b = read_all(index, 16u << 20);
-    if (b.size() < 12 || std::memcmp(b.data(), "IMKV", 4) != 0) return std::nullopt;
+    constexpr size_t limit = 16u << 20;
+    const std::vector<uint8_t> b = read_all(index, limit);
+    if (b.size() < 12 || b.size() > limit || std::memcmp(b.data(), "IMKV", 4) != 0) return std::nullopt;
     const uint32_t count = get32(b.data() + 8);
     std::vector<uint64_t> ids;
     size_t at = 12;
@@ -253,9 +259,11 @@ std::optional<std::vector<uint64_t>> ryujinx_save_ids(const fs::path& root) {
 }
 
 // A Ryujinx save folder: <save id>/0 holds what was committed, /1 the working copy.
-std::optional<fs::path> ryujinx_slot(const fs::path& save) {
-    for (const char* slot : {"0", "1"})
-        if (is_file(save / slot / kSaveFile)) return save / slot;
+std::optional<fs::path> ryujinx_slot(const fs::path& save, bool require_valid = false) {
+    for (const char* slot : {"0", "1"}) {
+        const fs::path file = save / slot / kSaveFile;
+        if (is_file(file) && (!require_valid || valid_save_file(file))) return save / slot;
+    }
     return std::nullopt;
 }
 
@@ -277,48 +285,61 @@ void search_ryujinx(const Root& root, std::vector<Found>& out) {
     }
     // No index: any save with a valid GameData.bin (other games on this engine use the same name).
     for (const fs::path& save : subfolders(saves)) {
-        auto slot = ryujinx_slot(save);
-        if (slot && valid_save_file(*slot / kSaveFile))
+        if (auto slot = ryujinx_slot(save, true))
             out.push_back(make_found(root.emulator, "save " + trimmed(utf8(save.filename())), *slot, false));
     }
 }
 
-// Copies the regular files under `from` into `to` (made here), keeping the folders between.
-bool copy_tree(const fs::path& from, const fs::path& to, std::string& error) {
-    std::error_code ec;
-    fs::create_directories(to, ec);
-    if (ec) {
-        error = "can't make " + utf8(to) + ": " + ec.message();
-        return false;
+bool contains_path(const fs::path& parent, fs::path child) {
+    for (;;) {
+        std::error_code ec;
+        if (child == parent || fs::equivalent(parent, child, ec)) return true;
+        const fs::path up = child.parent_path();
+        if (up.empty() || up == child) return false;
+        child = up;
     }
-    for (fs::recursive_directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec)) {
-        std::error_code fec;
-        const fs::path rel = it->path().lexically_relative(from);
-        if (it->is_symlink(fec)) continue;
-        if (it->is_directory(fec)) {
-            fs::create_directories(to / rel, fec);
-        } else if (it->is_regular_file(fec)) {
-            fs::copy_file(it->path(), to / rel, fs::copy_options::overwrite_existing, fec);
-        }
-        if (fec) {
-            error = "can't copy " + utf8(it->path()) + ": " + fec.message();
-            return false;
-        }
-    }
-    if (ec) {
-        error = "can't read " + utf8(from) + ": " + ec.message();
-        return false;
-    }
-    return true;
 }
 
 bool empty_dir(const fs::path& p) {
     std::error_code ec;
-    return fs::is_directory(p, ec) && fs::directory_iterator(p, ec) == fs::directory_iterator();
+    return fs::is_directory(p, ec) && fs::directory_iterator(p, ec) == fs::directory_iterator() && !ec;
+}
+
+bool prepare_incoming(const fs::path& from, const fs::path& incoming, std::string& error) {
+    std::error_code ec;
+    const auto source = fs::weakly_canonical(from, ec);
+    if (ec) {
+        error = "can't locate the import source " + utf8(from) + ": " + ec.message();
+        return false;
+    }
+    const auto staging = fs::weakly_canonical(incoming, ec);
+    if (ec) {
+        error = "can't locate the import destination " + utf8(incoming) + ": " + ec.message();
+        return false;
+    }
+    if (contains_path(source, staging) || contains_path(staging, source)) {
+        error = "the import source and staging folders overlap";
+        return false;
+    }
+    if (!detail::remove_folder(incoming, error)) return false;
+    if (detail::copy_tree(from, incoming, true, error) == detail::Copied::ok) {
+        if (is_file(incoming / kSaveFile)) return true;
+        error = "the copied save does not contain " + std::string(kSaveFile);
+    }
+    fs::remove_all(incoming, ec);
+    return false;
 }
 
 fs::path staged_folder(const fs::path& data) { return data / "save-import"; }
+fs::path previous_staged_folder(const fs::path& data) { return data / "save-import.previous"; }
 fs::path asked_file(const fs::path& data) { return data / "save-import.txt"; }
+
+fs::path pending_staged_folder(const fs::path& data) {
+    const auto staged = staged_folder(data);
+    if (is_file(staged / kSaveFile)) return staged;
+    const auto previous = previous_staged_folder(data);
+    return is_file(previous / kSaveFile) ? previous : fs::path{};
+}
 
 }  // namespace
 
@@ -412,36 +433,40 @@ Result import_save(const Found& from, const fs::path& data) {
     }
     std::error_code ec;
     const fs::path target = save_folder(data), incoming = data / "save.incoming";
-    fs::remove_all(incoming, ec);
-    if (!copy_tree(from.folder, incoming, r.message)) {
+    if (!prepare_incoming(from.folder, incoming, r.message)) return r;
+    if (!recover(data, r.message)) {
         fs::remove_all(incoming, ec);
         return r;
     }
-    if (empty_dir(target)) {
-        fs::remove(target, ec);
-    } else if (fs::exists(target, ec)) {
+    const bool target_exists = fs::exists(target, ec);
+    if (ec) {
+        r.message = "can't inspect the save there now: " + ec.message();
+        fs::remove_all(incoming, ec);
+        return r;
+    }
+    if (target_exists && !empty_dir(target)) {
         const std::string stamp = now_text();
         r.backup = data / ("save-backup-" + stamp);
         for (int n = 2; fs::exists(r.backup, ec); n++) r.backup = data / ("save-backup-" + stamp + "-" + std::to_string(n));
-        fs::rename(target, r.backup, ec);
         if (ec) {
-            r.message = "can't move the save there now aside (" + ec.message() + "); nothing changed";
+            r.message = "can't choose a name for the save backup: " + ec.message();
             r.backup.clear();
             fs::remove_all(incoming, ec);
             return r;
         }
+        const fs::path backup_tmp = data / "save-backup.incoming";
+        if (!detail::remove_folder(backup_tmp, r.message) ||
+            detail::copy_tree(target, backup_tmp, true, r.message) != detail::Copied::ok ||
+            !detail::move_folder(backup_tmp, r.backup, r.message)) {
+            r.backup.clear();
+            fs::remove_all(backup_tmp, ec);
+            fs::remove_all(incoming, ec);
+            return r;
+        }
     }
-    fs::rename(incoming, target, ec);
-    if (ec) {
-        r.message = "can't put the save in place: " + ec.message();
-        std::error_code rec;
-        if (!r.backup.empty()) fs::rename(r.backup, target, rec);
-        if (!rec) r.backup.clear();
-        fs::remove_all(incoming, rec);
-        return r;
-    }
-    r.ok = true;
-    r.message = "brought in the save from " + from.label();
+    r.ok = detail::publish_prepared(data, incoming, r.message);
+    if (!r.ok) return r;
+    if (r.message.empty()) r.message = "brought in the save from " + from.label();
     if (!r.backup.empty()) r.message += "; the one before is in " + utf8(r.backup);
     return r;
 }
@@ -454,39 +479,52 @@ Result stage_import(const Found& from, const fs::path& data) {
     }
     std::error_code ec;
     const fs::path staged = staged_folder(data), incoming = data / "save-import.incoming";
-    fs::remove_all(incoming, ec);
-    if (!copy_tree(from.folder, incoming, r.message)) {
-        fs::remove_all(incoming, ec);
-        return r;
-    }
-    fs::remove_all(staged, ec);
-    fs::rename(incoming, staged, ec);
+    if (!prepare_incoming(from.folder, incoming, r.message)) return r;
+    const fs::path previous = previous_staged_folder(data);
+    const bool had_staged = fs::exists(staged, ec);
     if (ec) {
-        r.message = "can't keep the save for the next start: " + ec.message();
+        r.message = "can't inspect the queued save import: " + ec.message();
         fs::remove_all(incoming, ec);
         return r;
     }
+    if (had_staged) {
+        if (!is_file(staged / kSaveFile)) {
+            r.message = "the queued save import folder has no " + std::string(kSaveFile);
+            fs::remove_all(incoming, ec);
+            return r;
+        }
+        if (!detail::remove_folder(previous, r.message) || !detail::move_folder(staged, previous, r.message)) {
+            fs::remove_all(incoming, ec);
+            return r;
+        }
+    }
+    if (!detail::move_folder(incoming, staged, r.message)) {
+        std::string ignored;
+        if (had_staged) detail::move_folder(previous, staged, ignored);
+        fs::remove_all(incoming, ec);
+        return r;
+    }
+    fs::remove_all(previous, ec);
     r.ok = true;
     r.message = "the save from " + from.label() + " takes the place of this one at the next start";
     return r;
 }
 
-bool import_staged(const fs::path& data) { return is_file(staged_folder(data) / kSaveFile); }
+bool import_staged(const fs::path& data) { return !pending_staged_folder(data).empty(); }
 
 void cancel_staged(const fs::path& data) {
     std::error_code ec;
-    fs::remove_all(staged_folder(data), ec);
+    fs::remove_all(previous_staged_folder(data), ec);
+    if (!ec) fs::remove_all(staged_folder(data), ec);
 }
 
 std::optional<size_t> choose_from_environment(const std::vector<Found>& found) {
     const char* v = std::getenv("TOAD_IMPORT_SAVE");
     if (!v || !*v || found.empty()) return std::nullopt;
-    const std::string s(v);
-    if (s == "1" || s == "yes") return 0;
-    char* end = nullptr;
-    const unsigned long n = std::strtoul(v, &end, 10);
-    if (*end || n == 0 || n > found.size()) return std::nullopt;
-    return size_t(n - 1);
+    if (std::string_view(v) == "yes") return 0;
+    const auto n = qilin::rt::parse_integer<size_t>(v);
+    if (!n || *n == 0 || *n > found.size()) return std::nullopt;
+    return *n - 1;
 }
 
 Result at_startup(const fs::path& data, const Environment& env, const Chooser& choose) {
@@ -494,12 +532,17 @@ Result at_startup(const fs::path& data, const Environment& env, const Chooser& c
     r.ok = true;
     std::error_code ec;
     // A commit cut short by a crash: finished or dropped (commit.hpp) before anything looks for the save.
-    if (std::string error; !recover(data, error)) r.message = error;
-    if (import_staged(data)) {
+    if (std::string error; !recover(data, error)) {
+        r.ok = false;
+        r.message = error;
+        return r;
+    }
+    if (const fs::path folder = pending_staged_folder(data); !folder.empty()) {
         Found staged;
         staged.emulator = "the settings menu's import";
-        staged.folder = staged_folder(data);
+        staged.folder = folder;
         staged.modified = fs::last_write_time(staged.folder / kSaveFile, ec);
+        if (ec) staged.modified = {};
         r = import_save(staged, data);
         if (r.ok) cancel_staged(data);
         return r;
@@ -510,17 +553,20 @@ Result at_startup(const fs::path& data, const Environment& env, const Chooser& c
     std::erase_if(found, [](const Found& f) { return !f.title_known; });
     if (found.empty() || !choose) return r;
     const std::optional<size_t> pick = choose(found);
-    fs::create_directories(data, ec);
-    if (std::ofstream f(asked_file(data)); f) {
-        f << "Asked at the first start whether to bring in a save from an emulator (" << now_text() << "): "
-          << (pick && *pick < found.size() ? "yes" : "no")
-          << ". The settings menu's \"Import save from emulator\" does it at any time.\n";
-    }
-    if (!pick || *pick >= found.size()) {
+    const bool accepted = pick && *pick < found.size();
+    if (accepted) {
+        r = import_save(found[*pick], data);
+        if (!r.ok) return r;
+    } else {
         r.message = std::to_string(found.size()) + " emulator save(s) found; none brought in";
-        return r;
     }
-    return import_save(found[*pick], data);
+    fs::create_directories(data, ec);
+    const std::string asked = "Asked at the first start whether to bring in a save from an emulator (" + now_text() + "): " +
+        (accepted ? "yes" : "no") + ". The settings menu's \"Import save from emulator\" does it at any time.\n";
+    if (ec || !qilin::rt::write_file_atomically(asked_file(data), asked, &ec)) {
+        r.message += "; can't record the import answer: " + ec.message();
+    }
+    return r;
 }
 
 }  // namespace nx::save

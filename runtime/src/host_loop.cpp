@@ -98,8 +98,8 @@ public:
         const bool left = (held & qilin::host::kPadClick) != 0, right = (held & qilin::host::kPadMouseRight) != 0;
         const bool focused = d.focused();
 #if TOAD_GAME
-        // The game's pointer is shown while the player points (nx::game::note_pointer_activity).
-        if (!idle && focused && (has_mouse || left || right || hid::stick_pointer_on())) nx::game::note_pointer_activity();
+        // The mouse already has a system cursor. Only the gamepad's stick pointer needs the game ring.
+        if (!idle && focused && d.pad_connected(0) && hid::stick_pointer_on()) nx::game::note_pointer_activity();
 #endif
         std::array<bool, kPlayers> rumble;
         {

@@ -26,6 +26,8 @@
 #include "nx/audio/renderer.h"
 #include "nx/audio/thread_priority.h"
 #include "nx/audio/wav.h"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 
 namespace nx::audio::hle {
 
@@ -88,15 +90,16 @@ void capture(const int16_t* pcm, size_t frames, int channels, unsigned rate) {
     std::lock_guard lk(g_capture_lock);
     if (!g_capture_tried) {
         g_capture_tried = true;
-        const char* path = std::getenv("TOAD_AUDIO_CAPTURE");
-        if (path && *path) {
+        const auto path = qilin::rt::environment_path("TOAD_AUDIO_CAPTURE");
+        if (!path.empty()) {
+            const std::string display = qilin::utf8_path(path);
             static WavWriter writer;  // never destroyed before close_capture runs
             if (writer.open(path, rate, channels)) {
                 g_capture = &writer;
                 std::atexit(close_capture);
-                nx::log("audio: capturing the final mix to %s (%u Hz, %d channels)", path, rate, channels);
+                nx::log("audio: capturing the final mix to %s (%u Hz, %d channels)", display.c_str(), rate, channels);
             } else {
-                nx::log("audio: TOAD_AUDIO_CAPTURE: can't write %s", path);
+                nx::log("audio: TOAD_AUDIO_CAPTURE: can't write %s", display.c_str());
             }
         }
     }

@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <string>
+#include <filesystem>
 
 namespace nx::audio {
 
@@ -18,7 +18,7 @@ public:
     WavWriter& operator=(const WavWriter&) = delete;
 
     // Creates (or empties) the file. False if it can't be.
-    bool open(const std::string& path, unsigned rate, int channels);
+    bool open(const std::filesystem::path& path, unsigned rate, int channels);
     bool is_open() const { return file_ != nullptr; }
     unsigned rate() const { return rate_; }
     int channels() const { return channels_; }
@@ -30,7 +30,7 @@ public:
     void close();
 
 private:
-    void header();
+    bool header();
 
     std::FILE* file_ = nullptr;
     unsigned rate_ = 0;

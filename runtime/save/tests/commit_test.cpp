@@ -190,6 +190,21 @@ void leftover_states(const fs::path& root) {
     check(restart(setup("tmp-and-new", &kBefore, &torn, &kAfter, nullptr)) == kAfter,
           "save.tmp and a complete save.new: the new one");
     check(restart(setup("nothing", nullptr, nullptr, nullptr, nullptr)).empty(), "nothing: no save");
+
+    const fs::path obstructed = setup("obstructed", &kBefore, nullptr, nullptr, nullptr);
+    std::ofstream(obstructed / "save.new") << "a file is not a complete saved tree";
+    std::string error;
+    check(!recover(obstructed, error) && !error.empty() && read_tree(save_folder(obstructed)) == kBefore &&
+              fs::is_regular_file(obstructed / "save.new"),
+          "an invalid save.new does not replace the complete save");
+    fs::remove(obstructed / "save.new");
+    check(recover(obstructed, error) && error.empty(), "successful recovery clears the previous error");
+
+    const fs::path missing = root / "malformed-old";
+    fs::create_directories(missing);
+    std::ofstream(missing / "save.old") << "not a save tree";
+    check(!recover(missing, error) && !fs::exists(save_folder(missing)) && fs::is_regular_file(missing / "save.old"),
+          "an invalid old save is preserved for inspection and not mounted");
 }
 
 }  // namespace

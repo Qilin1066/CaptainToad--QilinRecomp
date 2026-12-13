@@ -61,6 +61,10 @@ int main() {
     CHECK(r[0] == 200 && r[1] == 0 && r[2] == 0 && r[3] == 255);
     CHECK(r[4] == 100);
     CHECK(r[8] == 200);
+    alignas(uint64_t) uint8_t shifted[9] = {};
+    std::memcpy(shifted + 1, bc4.data(), bc4.size());
+    std::vector<uint8_t> aligned_result(64);
+    CHECK(decode_bc(BcFormat::bc4, std::span(shifted).subspan(1), 4, 4, 1, aligned_result) && aligned_result == r);
     // Signed BC4: -127..127 endpoints as SNORM bytes, alpha 127 (1.0).
     std::vector<uint8_t> bc4s = {uint8_t(-100), 50, 0b001'000, 0, 0, 0, 0, 0};
     auto rs = decode(BcFormat::bc4_signed, bc4s, 4, 4);
@@ -104,5 +108,12 @@ int main() {
     CHECK(!decode_bc(BcFormat::bc4, std::span(four).first(24), 6, 5, 1, img));
     CHECK(!decode_bc(BcFormat::bc4, four, 6, 5, 1, std::span(img).first(10)));
     CHECK(!decode_bc(BcFormat::bc4, four, 0, 5, 1, img));
+    const auto unknown = static_cast<BcFormat>(255);
+    CHECK(!bc_block_bytes(unknown) && !bc_decoded_bytes(unknown) && !decode_bc(unknown, four, 4, 4, 1, img));
+    CHECK(!decode_bc(BcFormat::bc1, {}, UINT32_MAX, UINT32_MAX, UINT32_MAX, img));
+    std::vector<uint8_t> shared(64, 0x42);
+    const auto original = shared;
+    CHECK(!decode_bc(BcFormat::bc4, std::span(shared).first(8), 4, 4, 1, shared));
+    CHECK(shared == original);
     return test::check_result();
 }

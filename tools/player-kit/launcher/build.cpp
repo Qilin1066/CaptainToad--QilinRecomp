@@ -7,6 +7,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <system_error>
 #include <thread>
@@ -58,18 +59,37 @@ std::string lower(std::string s) {
     return s;
 }
 
-// Every regular file under `root`, by path relative to it ('/' separators), sorted.
-std::vector<std::pair<std::string, fs::path>> files_under(const fs::path& root) {
-    std::vector<std::pair<std::string, fs::path>> out;
+// Every regular file under root, by portable relative name, sorted.
+using FileList = std::vector<std::pair<std::string, fs::path>>;
+std::expected<FileList, std::string> files_under(const fs::path& root, bool optional = false) {
+    if (optional && root.empty()) return FileList{};
+    const fs::path native = long_path(root);
+    FileList out;
     std::error_code ec;
-    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+    auto it = fs::recursive_directory_iterator(native, ec);
+    if (optional && ec == std::errc::no_such_file_or_directory) return out;
+    for (const fs::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
         if (!it->is_regular_file(ec)) continue;
-        std::string rel = show(it->path().lexically_relative(root));
-        std::replace(rel.begin(), rel.end(), '\\', '/');
-        out.emplace_back(std::move(rel), it->path());
+        const auto name = it->path().lexically_relative(native).generic_u8string();
+        out.emplace_back(std::string(name.begin(), name.end()), it->path());
     }
+    if (ec) return std::unexpected("Can't list " + show(root) + ": " + ec.message() + ".");
     std::sort(out.begin(), out.end());
     return out;
+}
+
+bool nonempty_file(const fs::path& path) {
+    const auto native = long_path(path);
+    std::error_code ec;
+    if (!fs::is_regular_file(native, ec)) return false;
+    const auto size = fs::file_size(native, ec);
+    return !ec && size > 0;
+}
+
+unsigned memory_job_limit(unsigned jobs, std::uint64_t available, std::uint64_t estimate_mb) {
+    constexpr auto maximum_mb = UINT64_MAX >> 20;
+    const auto each = std::clamp<std::uint64_t>(estimate_mb, 1, maximum_mb) << 20;
+    return static_cast<unsigned>(std::clamp<std::uint64_t>(available / each, 1, jobs));
 }
 
 std::uintmax_t size_under(const fs::path& root) {
@@ -147,10 +167,12 @@ void trim_cache(const fs::path& cache_folder, std::uintmax_t keep) {
     std::vector<Entry> entries;
     std::error_code ec;
     for (fs::directory_iterator it(cache, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_regular_file(ec)) continue;
+        std::error_code entry_error;
+        if (!it->is_regular_file(entry_error)) continue;
         const fs::path& p = it->path();
         if (p.extension() != ".o") {
-            // A temporary file from a build that stopped: a day old is surely abandoned.
+            // The compiler cache's temporary names are "<key>.o.<pid>-<thread>.tmp".
+            if (p.extension() != ".tmp" || p.stem().stem().extension() != ".o") continue;
             std::error_code age;
             const auto modified = it->last_write_time(age);
             if (!age && modified < fs::file_time_type::clock::now() - std::chrono::hours(24)) fs::remove(p, age);
@@ -162,11 +184,12 @@ void trim_cache(const fs::path& cache_folder, std::uintmax_t keep) {
         const auto bytes = it->file_size(metadata_error);
         if (!metadata_error) entries.push_back({p, modified, bytes});
     }
-    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.time > b.time; });
-    std::uintmax_t total = 0;
+    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+        return a.time != b.time ? a.time > b.time : a.path < b.path;
+    });
     for (const Entry& e : entries) {
-        total += e.size;
-        if (total > keep) fs::remove(e.path, ec);
+        if (e.size == 0 || e.size > keep) fs::remove(e.path, ec);
+        else keep -= e.size;
     }
 }
 
@@ -192,8 +215,11 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
     // A game's own runner archive (runner_lib): named apart, so a change to
     // another game's archive in lib/ still counts as the kit's.
     if (!kit.runner_lib.empty()) parts.emplace_back("runner_lib", kit.kit / from_utf8(kit.runner_lib));
-    for (auto& [rel, path] : files_under(kit.kit / "lib")) parts.emplace_back("lib/" + rel, path);
-    for (auto& [rel, path] : files_under(kit.kit / "include")) parts.emplace_back("include/" + rel, path);
+    for (const char* directory : {"lib", "include"}) {
+        auto files = files_under(kit.kit / directory, true);
+        if (!files) return std::unexpected(files.error());
+        for (auto& [rel, path] : *files) parts.emplace_back(std::string(directory) + "/" + rel, std::move(path));
+    }
     // The kit's other tools the steps run (game.txt's {tool:NAME}, or a
     // program named by its path in the kit): a new one means a new build.
     for (std::size_t i = 0; i < kit.steps.size(); ++i) {
@@ -263,12 +289,13 @@ std::optional<std::string> built_with(const Kit& kit) {
 }
 
 bool up_to_date(const Kit& kit, const std::string& identity) {
-    std::error_code ec;
-    return fs::is_regular_file(kit.game_exe(), ec) && built_with(kit) == identity;
+    return nonempty_file(kit.game_exe()) && built_with(kit) == identity;
 }
 
 std::expected<std::vector<std::string>, std::string> compile_lifted(const CompileJob& job, BuildLog& log, BuildProgress& progress,
                                                                    const std::atomic<bool>& cancel) {
+    const auto stopped = [] { return std::unexpected(std::string("The build was stopped.")); };
+    if (cancel) return stopped();
     std::error_code ec;
     const fs::path& work = job.cwd;
     const fs::path gen = work / from_utf8(job.gen);
@@ -292,7 +319,9 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         std::size_t index = 0;   // its compiler's own log: logs/compile-<index>.log
     };
     std::vector<Source> sources;
-    for (const auto& [rel, path] : files_under(gen)) {
+    const auto generated = files_under(gen);
+    if (!generated) return std::unexpected(generated.error() + job.see_log);
+    for (const auto& [rel, path] : *generated) {
         if (lower(show(path.extension())) != ".cpp") continue;
         std::error_code size_ec;
         const auto size = fs::file_size(path, size_ec);
@@ -300,6 +329,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         sources.push_back({rel, rel.substr(0, rel.size() - 4), size, {}, sources.size()});
     }
     if (sources.empty()) return std::unexpected("The recompiler wrote no C++ files." + job.see_log);
+    if (sources.size() > std::numeric_limits<int>::max()) return std::unexpected("Too many generated C++ files." + job.see_log);
     // The largest first, so the longest compiles don't start last.
     std::sort(sources.begin(), sources.end(), [](const Source& a, const Source& b) {
         return a.size != b.size ? a.size > b.size : a.name < b.name;
@@ -334,7 +364,8 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
             return std::unexpected("The compiler doesn't start (" + (code ? describe_exit(*code) : code.error()) + ")." + job.see_log);
         key_part(*text);
     }
-    for (const auto& [rel, path] : files_under(gen)) {
+    for (const auto& [rel, path] : *generated) {
+        if (cancel) return stopped();
         const std::string ext = lower(show(path.extension()));
         if (ext != ".hpp" && ext != ".h") continue;
         const auto h = sha256_file(path);
@@ -342,7 +373,10 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         key_part("gen/" + rel);
         key_part(*h);
     }
-    for (const auto& [rel, path] : files_under(job.include)) {
+    const auto headers = files_under(job.include, true);
+    if (!headers) return std::unexpected(headers.error() + job.see_log);
+    for (const auto& [rel, path] : *headers) {
+        if (cancel) return stopped();
         const auto h = sha256_file(path);
         if (!h) return std::unexpected("This download is incomplete: " + h.error() + ". Unpack it again.");
         key_part("include/" + rel);
@@ -361,8 +395,14 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                                                      std::to_string(static_cast<long long>(time.time_since_epoch().count()))) + "\n";
         };
         add("compiler", job.compiler);
-        if (!job.toolchain.empty())
-            for (const auto& [rel, path] : files_under(job.toolchain)) add(rel, path);
+        if (!job.toolchain.empty()) {
+            const auto tools = files_under(job.toolchain);
+            if (!tools) return std::unexpected(tools.error() + job.see_log);
+            for (const auto& [rel, path] : *tools) {
+                if (cancel) return stopped();
+                add(rel, path);
+            }
+        }
         key_part("toolchain");
         key_part(hash_text(listing));
     }
@@ -380,6 +420,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     if (ec) log.line("No object cache (" + show(job.cache) + ": " + ec.message() + "): every file is compiled.");
     std::vector<const Source*> misses;
     for (Source& s : sources) {
+        if (cancel) return stopped();
         const auto text = read_file(gen / from_utf8(s.name));
         if (!text) return std::unexpected("The recompiler's output " + show(gen / from_utf8(s.name)) + " can't be read (" + text.error() + ")." + job.see_log);
         const auto compiler_input = job.gen + "/" + s.name;
@@ -387,8 +428,9 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         const fs::path cached = cache / from_utf8(s.key + ".o");
         const fs::path object = obj / from_utf8(s.stem + ".o");
         std::error_code copy;
-        fs::create_directories(object.parent_path(), copy);
-        if (job.use_cache && fs::is_regular_file(cached, copy) && fs::copy_file(cached, object, fs::copy_options::overwrite_existing, copy) && !copy) {
+        fs::create_directories(long_path(object.parent_path()), copy);
+        if (copy) return std::unexpected("Can't create " + show(object.parent_path()) + ": " + copy.message() + "." + job.see_log);
+        if (job.use_cache && nonempty_file(cached) && fs::copy_file(cached, long_path(object), fs::copy_options::overwrite_existing, copy) && !copy) {
             fs::last_write_time(cached, fs::file_time_type::clock::now(), copy);  // the newest stay when the cache is trimmed
             log.line("From the cache: " + s.name);
             ++progress.cached;
@@ -406,8 +448,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         // compiles one file at a time).
         if (!job.jobs) {
             if (const std::uint64_t room = available_memory(); room > 0) {
-                const std::uint64_t each = std::max<std::uint64_t>(1, job.memory_mb) << 20;
-                const auto fit = static_cast<unsigned>(std::max<std::uint64_t>(1, room / each));
+                const auto fit = memory_job_limit(jobs, room, job.memory_mb);
                 if (fit < jobs) {
                     log.line("Compiling " + std::to_string(fit) + " at a time, not " + std::to_string(jobs) + ": " + show_bytes(room) +
                              " of memory free.");
@@ -434,11 +475,13 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                 cc.args.insert(cc.args.end(), {"-c", job.gen + "/" + s.name, "-o", job.obj + "/" + s.stem + ".o"});
                 const auto code = run(cc);
                 log.tool(cc, cc.out, code ? describe_exit(*code) : code.error());
-                if (!code || *code != 0) {
+                if (!code || *code != 0 || !nonempty_file(object)) {
                     if (cancel) return;
                     const std::lock_guard lock(error_mutex);
-                    if (!broken.exchange(true))
-                        error = "Compiling " + s.name + " failed (" + (code ? describe_exit(*code) : code.error()) + ")." + job.see_log;
+                    if (!broken.exchange(true)) {
+                        const std::string reason = !code ? code.error() : *code != 0 ? describe_exit(*code) : "the compiler produced no object";
+                        error = "Compiling " + s.name + " failed (" + reason + ")." + job.see_log;
+                    }
                     return;
                 }
                 // Into the cache: written beside, then renamed, so a half-written object is never taken.
@@ -463,8 +506,21 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         };
         // std::thread, joined here: the Intel Macs' Apple Clang has no std::jthread.
         std::vector<std::thread> pool;
-        for (unsigned j = 0; j < jobs; ++j) pool.emplace_back(worker);
+        pool.reserve(jobs);
+        std::error_code worker_error;
+        for (unsigned j = 0; j < jobs; ++j) {
+            try {
+                pool.emplace_back(worker);
+            } catch (const std::system_error& e) {
+                worker_error = e.code();
+                break;
+            }
+        }
+        if (pool.empty()) worker();
         for (std::thread& t : pool) t.join();
+        if (worker_error)
+            log.line("Could not start all compiler workers (" + worker_error.message() + "). Used " +
+                     std::to_string(std::max<std::size_t>(1, pool.size())) + " instead.");
         if (cancel) return std::unexpected(std::string("The build was stopped."));
         if (broken) return std::unexpected(error);
     }
@@ -486,11 +542,18 @@ std::expected<Command, std::string> game_command(const Kit& kit, const fs::path&
     c.out = kit.run_log();
     c.err = kit.run_errors();
     c.build_tool = false;
+    // Propagate the game's resolved directory, including the per-game name
+    // added by a multi-game launcher after reading a parent override.
+    bool save_override = !environment("QILIN_SAVE_DIR").empty();
 #if defined(_WIN32)
-    // data_folder = beside: the game runs from work/, while its saves,
-    // settings, log and caches belong to the same data folder as the launcher.
-    if (kit.data_beside) c.environment.emplace_back("QILIN_SAVE_DIR", show(fs::absolute(kit.user)));
+    save_override = save_override || kit.data_beside;
 #endif
+    if (save_override) {
+        std::error_code ec;
+        const auto directory = fs::absolute(kit.user, ec);
+        if (ec) return std::unexpected("Can't resolve " + show(kit.user) + ": " + ec.message());
+        c.environment.emplace_back("QILIN_SAVE_DIR", show(directory));
+    }
     return c;
 }
 
@@ -569,6 +632,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     progress.total = 0;
     progress.cached = 0;
     progress.shaders = ShaderPreparation::NotRequested;
+    if (cancel) return std::unexpected(std::string("The build was stopped."));
     std::error_code ec;
     const fs::path& work = kit.work;
     fs::create_directories(work / "logs", ec);
@@ -595,6 +659,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         if (!check.ok) return failed(check.message);
         log.line("Identified: " + check.message);
     }
+    if (cancel) return stopped();
     const auto identity = build_identity(kit);
     if (!identity) return failed(identity.error());
     log.line("Kit: " + *identity);
@@ -723,8 +788,10 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         const auto code = run(link);
         log.tool(link, link.out, code ? describe_exit(*code) : code.error());
         if (cancel) return stopped();
-        if (!code || *code != 0 || !fs::is_regular_file(linked, ec))
-            return failed("Linking the game failed (" + (code ? describe_exit(*code) : code.error()) + ")." + kSeeLog);
+        if (!code || *code != 0 || !nonempty_file(linked)) {
+            const std::string reason = !code ? code.error() : *code != 0 ? describe_exit(*code) : "the linker produced no executable";
+            return failed("Linking the game failed (" + reason + ")." + kSeeLog);
+        }
     }
 
     // Stage beside the old one and swap: a failure leaves the old game working.

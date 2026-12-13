@@ -230,6 +230,7 @@ What changes for a game of several:
 
 ## Changes that need the projects
 
+- Launcher 19 keeps the existing kit format and identify contract. It updates input validation, crash reporting, updater staging and Windows child process handling.
 - Launcher 18: **nothing for projects to do**; copy the folder again. A review of the build, process, update and window code:
   - Windows: a build tool that can't be put in the build's job object, or resumed, is ended at once with the reason (it would have outlived the launcher, or been waited for forever). Linux and macOS: a tool's standard input is always `/dev/null`, a failed `pipe` no longer leaks the tool's output files, and a signal during `running()` is no longer taken for the tool's end.
   - "Show build.log" and "Open the report's folder" say why when they can't (no file yet, no `xdg-open`, no program for it) instead of doing nothing; on Linux the `xdg-open` they start is waited for, not left as a zombie. The download can be stopped (Stop beside its bar), and one whose size GitHub didn't give moves instead of sitting at nothing.

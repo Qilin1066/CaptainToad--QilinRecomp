@@ -3,7 +3,7 @@
 # so an object library: the program links every object of it.
 add_library(toad_font STATIC src/shared_font.cpp)
 target_include_directories(toad_font PUBLIC include)
-target_link_libraries(toad_font PRIVATE qilin_warnings)
+target_link_libraries(toad_font PRIVATE qilin_rt qilin_warnings)
 
 if(TOAD_CORE)  # (the core's nx/cpu.h: GNU extensions, not MSVC's compiler)
     add_library(toad_font_hle OBJECT src/hle_pl.cpp)
@@ -12,5 +12,5 @@ if(TOAD_CORE)  # (the core's nx/cpu.h: GNU extensions, not MSVC's compiler)
 endif()
 
 add_executable(toad_font_test tests/font_test.cpp)
-target_link_libraries(toad_font_test PRIVATE toad_font qilin_warnings)
+target_link_libraries(toad_font_test PRIVATE toad_font qilin_rt qilin_warnings)
 add_test(NAME toad_font_test COMMAND toad_font_test)

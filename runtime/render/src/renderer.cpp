@@ -21,12 +21,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "nx/pacing/pacing.hpp"
 #include "nx/render/present.hpp"
 #include "pipeline_store.hpp"
+#include "qilin/rt/options.hpp"
 #include "render_internal.hpp"
 #include "replayer.hpp"
 
@@ -97,6 +100,33 @@ Replayer* g_replayer = nullptr;  // main thread only
 PresentFilter g_present_filter;   // set_present_filter (main thread only)
 ViewRetired g_view_retired;       // set_view_retired (main thread only)
 
+template <typename Fn>
+void diagnostic_entries(const char* name, Fn use) {
+    const char* raw = std::getenv(name);
+    if (!raw) return;
+    std::string_view list(raw);
+    while (!list.empty()) {
+        const auto comma = list.find(',');
+        const auto item = qilin::rt::trim_number(list.substr(0, comma));
+        if (!item.empty()) use(item);
+        if (comma == list.npos) break;
+        list.remove_prefix(comma + 1);
+    }
+}
+
+std::optional<uint64_t> diagnostic_texture(std::string_view id) {
+    id = qilin::rt::trim_number(id);
+    if (id.starts_with("0x") || id.starts_with("0X")) id.remove_prefix(2);
+    return qilin::rt::parse_integer<uint64_t>(id, 16);
+}
+
+uint64_t diagnostic_profile_ns(double ms) {
+    if (ms <= 0.0) return 0;
+    const double ns = ms * 1e6;
+    if (ns >= 0x1p64) return UINT64_MAX;
+    return static_cast<uint64_t>(ns);
+}
+
 }  // namespace
 
 Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(display.gpu()) {
@@ -106,62 +136,56 @@ Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(disp
     stats_on_ = stats && *stats && *stats != '0';
     const char* trace = std::getenv("TOAD_RENDER_TRACE");
     trace_on_ = trace && *trace && *trace != '0';
-    if (const char* m = std::getenv("TOAD_VK_MEMSTATS"); m && *m && *m != '0') {
-        memstats_every_ = std::strtoull(m, nullptr, 10);
-        if (memstats_every_ <= 1) memstats_every_ = 600;
-    }
-    // Lists of hex ids (TOAD_RENDER_WATCH=7000000000000003,...) and id@present (TOAD_RENDER_DUMP=...@256,...).
-    if (const char* w = std::getenv("TOAD_RENDER_WATCH"))
-        for (const char* p = w; *p;) {
-            char* end = nullptr;
-            const uint64_t id = std::strtoull(p, &end, 16);
-            if (end == p) break;
-            watch_.push_back(id);
-            p = *end == ',' ? end + 1 : end;
-        }
-    if (const char* m = std::getenv("TOAD_RENDER_MARK"))
-        for (const char* p = m; *p;) {
-            char* end = nullptr;
-            const uint64_t id = std::strtoull(p, &end, 16);
-            if (end == p) break;
-            mark_.push_back(id);
-            p = *end == ',' ? end + 1 : end;
-        }
+    namespace rt = qilin::rt;
+    memstats_every_ = rt::env_integer<uint64_t>("TOAD_VK_MEMSTATS").value_or(0);
+    if (memstats_every_ == 1) memstats_every_ = 600;
+    diagnostic_entries("TOAD_RENDER_WATCH", [&](std::string_view item) {
+        if (const auto id = diagnostic_texture(item)) watch_.push_back(*id);
+    });
+    diagnostic_entries("TOAD_RENDER_MARK", [&](std::string_view item) {
+        if (const auto id = diagnostic_texture(item)) mark_.push_back(*id);
+    });
     if (const char* n = std::getenv("TOAD_RENDER_NO_CULL")) no_cull_ = *n && *n != '0';
-    if (const char* n = std::getenv("TOAD_RENDER_PROFILE")) profile_ns_ = uint64_t(std::max(0.0, std::atof(n)) * 1e6);
-    if (const char* d = std::getenv("TOAD_RENDER_DUMP"))
-        for (const char* p = d; *p;) {
-            char* end = nullptr;
-            const uint64_t id = std::strtoull(p, &end, 16);
-            if (end == p || *end != '@') break;
-            DumpRequest r{id, std::strtoull(end + 1, &end, 10)};
-            if (*end == ':') {
-                r.level = uint32_t(std::strtoul(end + 1, &end, 10));
-                r.layers = true;
-            }
-            dumps_.push_back(r);
-            p = *end == ',' ? end + 1 : end;
+    profile_ns_ = diagnostic_profile_ns(rt::env_finite_real("TOAD_RENDER_PROFILE").value_or(0.0));
+    diagnostic_entries("TOAD_RENDER_DUMP", [&](std::string_view item) {
+        const auto at = item.find('@');
+        if (at == item.npos) return;
+        const auto id = diagnostic_texture(item.substr(0, at));
+        item.remove_prefix(at + 1);
+        const auto colon = item.find(':');
+        const auto present = rt::parse_integer<uint64_t>(item.substr(0, colon));
+        if (!id || !present) return;
+        DumpRequest r{*id, *present};
+        if (colon != item.npos) {
+            const auto level = rt::parse_integer<uint32_t>(item.substr(colon + 1));
+            if (!level) return;
+            r.level = *level;
+            r.layers = true;
         }
-    if (const char* d = std::getenv("TOAD_RENDER_DUMP_INPUTS"))
-        for (const char* p = d; *p;) {
-            char* end = nullptr;
-            uint64_t id = 0;
-            if (std::strncmp(p, "window", 6) == 0) {
-                end = const_cast<char*>(p + 6);
-            } else {
-                id = std::strtoull(p, &end, 16);
-                if (end == p) break;
-            }
-            if (*end != '@') break;
-            const uint64_t at = std::strtoull(end + 1, &end, 10);
-            DumpRequest r{id, at};
-            if (*end == '/') {
-                r.from = uint32_t(std::strtoul(end + 1, &end, 10));
-                r.to = *end == '-' ? uint32_t(std::strtoul(end + 1, &end, 10)) : UINT32_MAX;
-            }
-            input_dumps_.push_back(r);
-            p = *end == ',' ? end + 1 : end;
+        dumps_.push_back(r);
+    });
+    diagnostic_entries("TOAD_RENDER_DUMP_INPUTS", [&](std::string_view item) {
+        const auto at = item.find('@');
+        if (at == item.npos) return;
+        const auto target = rt::trim_number(item.substr(0, at));
+        const auto id = target == "window" ? std::optional<uint64_t>(0) : diagnostic_texture(target);
+        item.remove_prefix(at + 1);
+        const auto slash = item.find('/');
+        const auto present = rt::parse_integer<uint64_t>(item.substr(0, slash));
+        if (!id || !present) return;
+        DumpRequest r{*id, *present};
+        if (slash != item.npos) {
+            item.remove_prefix(slash + 1);
+            const auto dash = item.find('-');
+            const auto from = rt::parse_integer<uint32_t>(item.substr(0, dash));
+            const auto to = dash == item.npos ? std::optional<uint32_t>(UINT32_MAX)
+                                             : rt::parse_integer<uint32_t>(item.substr(dash + 1));
+            if (!from || !to || *from > *to) return;
+            r.from = *from;
+            r.to = *to;
         }
+        input_dumps_.push_back(r);
+    });
     auto pci = vk<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = gpu_.family;

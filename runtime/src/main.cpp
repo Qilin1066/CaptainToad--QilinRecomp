@@ -7,6 +7,8 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -14,6 +16,7 @@
 
 #include <qilin/command_line.hpp>
 #include <qilin/path.hpp>
+#include <qilin/rt/options.hpp>
 #if TOAD_HAS_HOST
 #include <qilin/host/paths.hpp>
 #if defined(QILIN_IOS)
@@ -73,27 +76,38 @@ std::string read_layout(const std::string& game_dir, Process& out) {
     int number = 0;
     while (std::getline(f, line)) {
         number++;
+        if (number == 1 && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
+        const std::string prefix = "layout.txt line " + std::to_string(number) + ": ";
+        if (line.find('\0') != std::string::npos) return prefix + "embedded NUL byte";
         if (!line.empty() && line.back() == '\r') line.pop_back();
         const size_t start = line.find_first_not_of(" \t");
         if (start == std::string::npos || line[start] == '#') continue;
         const size_t eq = line.find('=');
-        if (eq == std::string::npos) return "layout.txt line " + std::to_string(number) + ": no '='";
+        if (eq == std::string::npos) return prefix + "no '='";
         auto trim = [](std::string s) {
             const size_t a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t");
             return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
         };
         const std::string key = trim(line.substr(0, eq)), value = trim(line.substr(eq + 1));
-        if (key == "exefs") {
-            out.exefs = resolve(value);
-        } else if (key == "romfs") {
-            out.romfs = resolve(value);
-        } else if (key.starts_with("aoc.")) {
-            char* end = nullptr;
-            const uint64_t id = std::strtoull(key.c_str() + 4, &end, 16);
-            if (!id || *end) return "layout.txt line " + std::to_string(number) + ": bad title id";
-            out.aoc[id] = resolve(value);
-        }  // other keys are for other tools
+        if (key != "exefs" && key != "romfs" && !key.starts_with("aoc.")) continue;  // for other tools
+        if (value.empty()) return prefix + "missing path for " + key;
+        try {
+            if (key == "exefs") {
+                out.exefs = resolve(value);
+            } else if (key == "romfs") {
+                out.romfs = resolve(value);
+            } else {
+                std::string_view title = qilin::rt::trim_number(std::string_view(key).substr(4));
+                if (title.starts_with("0x") || title.starts_with("0X")) title.remove_prefix(2);
+                const auto id = qilin::rt::parse_integer<uint64_t>(title, 16);
+                if (!id || *id == 0) return prefix + "bad title id";
+                out.aoc[*id] = resolve(value);
+            }
+        } catch (const std::system_error& e) {
+            return prefix + "cannot read path for " + key + " (" + e.code().message() + ")";
+        }
     }
+    if (!f.eof() || f.bad()) return "couldn't finish reading layout.txt in " + game_dir;
     if (out.exefs.empty()) return "layout.txt names no exefs";
     if (out.romfs.empty()) return "layout.txt names no romfs";
     std::error_code ec;
@@ -391,15 +405,15 @@ constexpr int kReserveAttempts = 5;
 static void reserve_or_restart(char** argv) {
     char problem[160];
     if (nx::memory_try_init(problem, sizeof problem)) return;
-    const char* env = std::getenv("TOAD_RESERVE_ATTEMPT");
-    const int attempt = env ? std::atoi(env) : 1;
+    const int attempt = std::max(1, qilin::rt::env_integer<int>("TOAD_RESERVE_ATTEMPT").value_or(1));
     if (attempt >= kReserveAttempts) nx::fatal("%s (after %d starts)", problem, attempt);
     std::fprintf(stderr, "memory: %s; starting again (start %d of %d): the system's own memory was there\n", problem,
                  attempt + 1, kReserveAttempts);
     std::fflush(stderr);
     char next[16];
     std::snprintf(next, sizeof next, "%d", attempt + 1);
-    setenv("TOAD_RESERVE_ATTEMPT", next, 1);
+    if (setenv("TOAD_RESERVE_ATTEMPT", next, 1) != 0)
+        nx::fatal("%s (cannot record the next restart attempt)", problem);
     char path[4096];
     uint32_t size = sizeof path;
     if (_NSGetExecutablePath(path, &size) == 0) execv(path, argv);

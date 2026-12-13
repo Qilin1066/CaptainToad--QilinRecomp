@@ -18,7 +18,7 @@ add_library(toad_render STATIC src/renderer.cpp src/draw.cpp src/debug.cpp src/p
             src/dynamic_state.cpp src/timing.cpp src/memstats.cpp src/memory_pool.cpp src/spirv_patch.cpp
             ${TOAD_PIPELINE_MANIFEST_CPP})
 target_include_directories(toad_render PUBLIC include PRIVATE src)
-target_link_libraries(toad_render PUBLIC qilin_host toad_gpu PRIVATE toad_pacing qilin_warnings)
+target_link_libraries(toad_render PUBLIC qilin_host toad_gpu PRIVATE toad_pacing qilin_rt qilin_warnings)
 
 # Synthetic command lists on a headless display: clears (scissored), copies and blits, block-linear and pitch
 # uploads, presents from another thread, draws and a dispatch with the test's own shaders (tests/shaders), read back
