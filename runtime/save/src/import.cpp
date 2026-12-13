@@ -11,12 +11,14 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <limits>
 #include <system_error>
 
 namespace nx::save {
@@ -135,15 +137,36 @@ constexpr std::array<YuzuFamily, 6> kYuzuFamily = {{
 // The NAND folder a yuzu-family emulator's qt-config.ini names (`nand_directory=`), if it moved it.
 std::optional<fs::path> configured_nand(const fs::path& ini) {
     std::ifstream f(ini);
-    std::string line;
-    while (f && std::getline(f, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (!f) return std::nullopt;
+    std::string buffer(64u << 10, '\0');
+    bool first_line = true;
+    while (f) {
+        f.getline(buffer.data(), std::streamsize(buffer.size()));
+        if (f.bad() || (f.eof() && f.gcount() == 0)) break;
+        if (f.fail()) {
+            // Continue looking for the path after an oversized setting.
+            first_line = false;
+            f.clear();
+            f.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+            continue;
+        }
+        std::string_view line(buffer.data(), size_t(f.gcount()) - (f.eof() ? 0u : 1u));
+        if (first_line && line.starts_with("\xEF\xBB\xBF")) line.remove_prefix(3);
+        first_line = false;
+        if (line.ends_with('\r')) line.remove_suffix(1);
         static constexpr std::string_view key = "nand_directory=";
         if (!line.starts_with(key)) continue;
-        std::string value = line.substr(key.size());
-        if (value.size() >= 2 && value.front() == '"' && value.back() == '"') value = value.substr(1, value.size() - 2);
-        if (value.empty()) return std::nullopt;
-        return fs::path(std::u8string(value.begin(), value.end()));
+        line.remove_prefix(key.size());
+        if (line.size() >= 2 && line.front() == '"' && line.back() == '"') {
+            line.remove_prefix(1);
+            line.remove_suffix(1);
+        }
+        if (line.empty() || line.find('\0') != line.npos) return std::nullopt;
+        try {
+            return fs::path(std::u8string(line.begin(), line.end()));
+        } catch (const std::system_error&) {
+            return std::nullopt;
+        }
     }
     return std::nullopt;
 }
@@ -255,6 +278,7 @@ std::optional<std::vector<uint64_t>> ryujinx_save_ids(const fs::path& root) {
         if (key_size >= 0x21 && value_size >= 8 && get64(key) == kTitleId && key[0x20] == 1) ids.push_back(get64(value));
         at += key_size + value_size;
     }
+    std::sort(ids.begin(), ids.end());
     return ids;
 }
 
@@ -277,8 +301,11 @@ void search_ryujinx(const Root& root, std::vector<Found>& out) {
     if (const auto ids = ryujinx_save_ids(root.folder)) {
         for (const fs::path& save : subfolders(saves)) {
             const std::string name = utf8(save.filename());
-            const bool ours = std::any_of(ids->begin(), ids->end(), [&](uint64_t id) { return equal_nocase(name, hex16(id)); });
-            if (!ours) continue;
+            if (name.size() != 16) continue;
+            uint64_t id = 0;
+            const auto parsed = std::from_chars(name.data(), name.data() + name.size(), id, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != name.data() + name.size() ||
+                !std::binary_search(ids->begin(), ids->end(), id)) continue;
             if (auto slot = ryujinx_slot(save)) out.push_back(make_found(root.emulator, "save " + trimmed(name), *slot, true));
         }
         return;
@@ -442,6 +469,11 @@ Result import_save(const Found& from, const fs::path& data) {
     if (ec) {
         r.message = "can't inspect the save there now: " + ec.message();
         fs::remove_all(incoming, ec);
+        return r;
+    }
+    if (target_exists && detail::equal_trees(incoming, target)) {
+        r.ok = detail::remove_folder(incoming, r.message);
+        if (r.ok) r.message = "this save from " + from.label() + " is already in place";
         return r;
     }
     if (target_exists && !empty_dir(target)) {

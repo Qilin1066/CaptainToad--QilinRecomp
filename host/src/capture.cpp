@@ -118,9 +118,11 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
     return png;
 }
 
-TarWriter::TarWriter(const std::filesystem::path& file) : file_(file) {
+TarWriter::TarWriter(const std::filesystem::path& file) {
+    if (file.empty()) return;
     std::error_code ec;
-    if (file_.empty() || std::filesystem::exists(file_, ec) || ec) return;
+    file_ = std::filesystem::absolute(file, ec);
+    if (ec || std::filesystem::exists(file_, ec) || ec) return;
     out_ = open_staged_tar(file_, temporary_);
     ok_ = out_ != nullptr;
 }
@@ -180,11 +182,12 @@ bool TarWriter::pad(uint64_t size) {
 }
 
 void TarWriter::add(const std::string& name, const void* data, size_t size) {
+    if (!out_) return;
     ok_ = ok_ && (!size || data) && header(name, size) && (!size || std::fwrite(data, 1, size, out_) == size) && pad(size);
 }
 
 bool TarWriter::add_file(const std::string& name, const std::filesystem::path& file) {
-    if (!ok_) return false;
+    if (!out_ || !ok_) return false;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec)) return false;
     std::ifstream in(file, std::ios::binary | std::ios::ate);
@@ -202,7 +205,7 @@ bool TarWriter::add_file(const std::string& name, const std::filesystem::path& f
 }
 
 bool TarWriter::close() {
-    if (!out_) return false;
+    if (!out_) return ok_;
     static const char zeros[1024] = {};
     ok_ = ok_ && std::fwrite(zeros, 1, sizeof zeros, out_) == sizeof zeros;
     ok_ = std::fclose(out_) == 0 && ok_;

@@ -1,7 +1,11 @@
 // Save data committed in one step (commit.hpp): copy, flush to disk, rename, swap.
 #include "nx/save/commit.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
+#include <fstream>
+#include <set>
 #include <system_error>
 #include <vector>
 
@@ -79,7 +83,24 @@ void sync_folder(const fs::path& p) {
 #endif
 }
 
-// Renames a folder (the target must not exist) and makes the change last.
+bool equal_files(const fs::path& a, const fs::path& b) {
+    std::error_code ec;
+    const auto size = fs::file_size(a, ec);
+    if (ec || fs::file_size(b, ec) != size || ec) return false;
+    std::ifstream left(a, std::ios::binary), right(b, std::ios::binary);
+    if (!left || !right) return false;
+    std::array<char, 16384> left_bytes, right_bytes;
+    for (auto remaining = size; remaining;) {
+        const auto count = std::min<uintmax_t>(remaining, left_bytes.size());
+        if (!left.read(left_bytes.data(), std::streamsize(count)) ||
+            !right.read(right_bytes.data(), std::streamsize(count)) ||
+            !std::equal(left_bytes.data(), left_bytes.data() + count, right_bytes.data())) return false;
+        remaining -= count;
+    }
+    return left.peek() == std::char_traits<char>::eof() && !left.bad() &&
+           right.peek() == std::char_traits<char>::eof() && !right.bad();
+}
+
 }  // namespace
 
 namespace detail {
@@ -173,6 +194,27 @@ Copied copy_tree(const fs::path& from, const fs::path& to, bool durable, std::st
     return Copied::ok;
 }
 
+bool equal_trees(const fs::path& a, const fs::path& b) {
+    std::error_code ec;
+    if (!fs::is_directory(fs::symlink_status(b, ec))) return false;
+    std::set<fs::path> entries;
+    for (fs::recursive_directory_iterator it(a, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto type = it->symlink_status(ec).type();
+        if (ec) return false;
+        const fs::path relative = it->path().lexically_relative(a);
+        const fs::path matching = b / relative;
+        if (fs::symlink_status(matching, ec).type() != type || ec) return false;
+        if (type != fs::file_type::directory &&
+            (type != fs::file_type::regular || !equal_files(it->path(), matching))) return false;
+        entries.insert(relative);
+    }
+    if (ec) return false;
+    for (fs::recursive_directory_iterator it(b, ec), end; !ec && it != end; it.increment(ec)) {
+        if (entries.erase(it->path().lexically_relative(b)) == 0) return false;
+    }
+    return !ec && entries.empty();
+}
+
 bool publish_prepared(const fs::path& data, const fs::path& prepared, std::string& error, const StopAt& stop) {
     if (!move_folder(prepared, new_folder(data), error)) {
         std::string ignored;
@@ -203,7 +245,9 @@ bool recover(const fs::path& data, std::string& error, const StopAt& stop) {
     if (!directory_state(committed, has_committed, error) || !directory_state(next, has_next, error) ||
         !directory_state(old, has_old, error)) return false;
     // A copy that never became save.new: the commit it belonged to didn't happen.
-    if (!remove_folder(tmp_folder(data), error)) return false;
+    bool has_tmp = false;
+    if (!directory_state(tmp_folder(data), has_tmp, error) ||
+        (has_tmp && !remove_folder(tmp_folder(data), error))) return false;
     if (has_next) {
         // Complete: finish the swap.
         if (has_committed) {
@@ -230,8 +274,14 @@ bool open_working(const fs::path& data, std::string& error) {
         error = "can't make " + utf8(committed) + ": " + ec.message();
         return false;
     }
-    if (!remove_folder(work, error)) return false;
-    return copy_tree(committed, work, false, error, {}) == Copied::ok;
+    // Finish the fresh copy before discarding any working files. A failed
+    // copy must never become the next commit's source.
+    const fs::path tmp = tmp_folder(data);
+    if (copy_tree(committed, tmp, false, error, {}) == Copied::ok &&
+        remove_folder(work, error) && move_folder(tmp, work, error)) return true;
+    std::string ignored;
+    remove_folder(tmp, ignored);
+    return false;
 }
 
 bool commit(const fs::path& data, std::string& error, const StopAt& stop) {

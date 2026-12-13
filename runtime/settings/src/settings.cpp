@@ -713,13 +713,16 @@ Loaded load_settings(const std::filesystem::path& folder) {
         // the others go back to their defaults, the file as it was is kept beside it and a clean one written.
         std::filesystem::path bad = file;
         bad += ".bad";
-        std::error_code ec;
-        std::filesystem::copy_file(file, bad, std::filesystem::copy_options::overwrite_existing, ec);
-        const bool kept = !ec && save_settings(folder, r.settings);
+        const bool backed_up = qilin::rt::write_file_atomically(bad, text);
+        const bool kept = backed_up && save_settings(folder, r.settings);
         for (const std::string& e : errors) r.log.push_back("settings: " + where + ", " + e + ": left at its default");
         r.problems.push_back(std::string(kFileName) + ": " + std::to_string(errors.size()) +
                              (errors.size() == 1 ? " line" : " lines") + " didn't read and went back to the default" +
-                             (kept ? std::string(" (the old file is ") + kFileName + ".bad)" : std::string()) + ":");
+                             (backed_up ? std::string(" (the old file is ") + kFileName + ".bad)" : std::string()) + ":");
+        if (!kept) {
+            r.log.push_back("settings: could not repair " + where + " on disk");
+            r.problems.push_back("  The settings file could not be repaired on disk.");
+        }
         for (size_t i = 0; i < errors.size() && i < 3; ++i) r.problems.push_back("  " + errors[i]);
         if (errors.size() > 3) r.problems.push_back("  ... (the log has the rest)");
         return r;

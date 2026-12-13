@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <sstream>
 #include <string>
@@ -104,6 +105,13 @@ int main() {
         tar.add("capture/block.bin", block.data(), block.size());
         check(!std::filesystem::exists(file), "a capture is hidden until it is complete");
         check(tar.close(), "a tar is written");
+        const bool closed = tar.close();
+        check(closed, "closing a completed archive confirms the earlier result");
+        if (closed) {
+            tar.add("capture/late", "x", 1);
+            check(!tar.add_file("capture/late-file", file) && tar.ok() && tar.close(),
+                  "adding to a closed archive preserves the completed result");
+        }
     }
     std::string t;
     {
@@ -210,6 +218,30 @@ int main() {
         arch.add("frame", "x", 1);
         check(arch.close() && std::filesystem::is_regular_file(long_output), "a valid long basename leaves space for staging");
         std::filesystem::remove(long_output);
+    }
+    {
+        const auto original = std::filesystem::current_path();
+        auto directory = file;
+        directory += ".cwd";
+        const auto first = directory / "first";
+        const auto second = directory / "second";
+        std::filesystem::create_directories(first);
+        std::filesystem::create_directories(second);
+        std::filesystem::current_path(first);
+        TarWriter relative("capture.tar");
+        {
+            TarWriter unfinished("unfinished.tar");
+            check(relative.ok() && unfinished.ok(), "relative captures stage in the starting directory");
+            std::filesystem::current_path(second);
+        }
+        relative.add("frame", "x", 1);
+        check(relative.close() && std::filesystem::is_regular_file(first / "capture.tar") &&
+                  std::filesystem::is_empty(second),
+              "a working-directory change preserves the intended archive destination");
+        check(std::distance(std::filesystem::directory_iterator(first), std::filesystem::directory_iterator{}) == 1,
+              "a working-directory change leaves no abandoned staging files");
+        std::filesystem::current_path(original);
+        std::filesystem::remove_all(directory);
     }
     std::error_code ec;
     std::filesystem::remove(file, ec);

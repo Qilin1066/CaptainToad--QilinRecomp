@@ -128,6 +128,57 @@ void test_check() {
     fs::remove_all(dir, ec);
 }
 
+void test_configs(const fs::path& root) {
+    Environment env;
+    env.system = Environment::System::windows;
+    env.appdata = root / "config";
+    const fs::path ini = env.appdata / "yuzu" / "config" / "qt-config.ini";
+    const fs::path moved = root / "nondefault" / u8"保管";
+    const auto path = moved.generic_u8string();
+    const std::string setting = "nand_directory=\"" + std::string(path.begin(), path.end()) + "\"";
+    const fs::path expected = yuzu_save(moved);
+    write(expected / kSaveFile, game_data(1));
+    write_text(ini, "\xEF\xBB\xBF" + setting);
+    check(has(find_emulator_saves(env), "Yuzu", expected), "config: a BOM and final line without a newline");
+
+    write_text(ini, "nand_directory=" + std::string(100000, 'a') + "\n" + setting + "\r\n");
+    check(has(find_emulator_saves(env), "Yuzu", expected), "config: skip an oversized line and read the next setting");
+
+    write_text(ini, setting.substr(0, setting.size() - 1) + std::string(1, '\0') + "suffix\"");
+    check(find_emulator_saves(env).empty(), "config: an embedded NUL cannot truncate the configured path");
+#if defined(_WIN32)
+    write_text(ini, "nand_directory=\xC3\x28\n");
+    const auto fallback = yuzu_save(env.appdata / "yuzu" / "nand");
+    write(fallback / kSaveFile, game_data(2));
+    check(has(find_emulator_saves(env), "Yuzu", fallback), "config: an invalid UTF-8 path keeps default discovery working");
+#endif
+}
+
+void test_index_lookup(const fs::path& root) {
+    Environment env;
+    env.system = Environment::System::windows;
+    env.appdata = root;
+    const fs::path ryu = root / "Ryujinx" / "bis";
+    const fs::path indexed = ryu / "system/save/8000000000000000/0/imkvdb.arc";
+    const fs::path slots = ryu / "user/save";
+    const fs::path known = slots / "00000000000000AF" / "0";
+    std::vector<std::pair<uint64_t, uint64_t>> ids;
+    for (uint64_t i = 32768; i > 0; --i) ids.emplace_back(kTitleId, 0x100000 + i);
+    ids.emplace_back(kTitleId, 0xaf);
+    write(indexed, imkvdb(ids));
+    for (unsigned i = 1; i <= 160; ++i) {
+        char name[17];
+        std::snprintf(name, sizeof name, "%016x", i);
+        fs::create_directories(slots / name);
+    }
+    write(known / kSaveFile, game_data(1));
+    write(slots / "00000000000000A!" / "0" / kSaveFile, game_data(1));
+    write(slots / "AF" / "0" / kSaveFile, game_data(1));
+    const auto found = find_emulator_saves(env);
+    check(found.size() == 1 && has(found, "Ryujinx", known),
+          "index: only exact hexadecimal slot IDs match a large unsorted save index");
+}
+
 void test_windows(const fs::path& root) {
     Environment env;
     env.system = Environment::System::windows;
@@ -279,6 +330,27 @@ void test_import(const fs::path& root) {
     check(r.ok && !r.backup.empty(), "import: over a save: " + r.message);
     check(read(save_folder(data) / kSaveFile) == game_data(2), "import: the new file");
     check(read(r.backup / kSaveFile) == game_data(1), "import: the backup holds the one before");
+    const Result repeated = import_save(b, data);
+    check(repeated.ok && repeated.backup.empty() && repeated.message.find("already in place") != std::string::npos,
+          "import: applying an identical save does not make another backup");
+    fs::create_directories(b.folder / "Empty");
+    const Result with_dir = import_save(b, data);
+    check(with_dir.ok && !with_dir.backup.empty() && fs::is_directory(save_folder(data) / "Empty"),
+          "import: an empty directory makes the incoming tree different");
+    fs::remove(b.folder / "sub" / "extra.txt");
+    write_text(b.folder / "sub" / "Extra.txt", "extra");
+    const Result with_spelling = import_save(b, data);
+    check(with_spelling.ok && !with_spelling.backup.empty() &&
+              fs::directory_iterator(save_folder(data) / "sub")->path().filename() == "Extra.txt",
+          "import: equal bytes with a different file name still replace the save");
+    write_text(b.folder / "sub" / "Extra.txt", "edit!");
+    const Result with_content = import_save(b, data);
+    check(with_content.ok && !with_content.backup.empty() &&
+              read(save_folder(data) / "sub" / "Extra.txt") == Bytes({'e', 'd', 'i', 't', '!'}),
+          "import: changed same-size companion data replaces the save");
+    fs::remove(b.folder / "Empty");
+    fs::remove(b.folder / "sub" / "Extra.txt");
+    write_text(b.folder / "sub" / "extra.txt", "extra");
     const Result again = import_save(a, data);
     check(again.ok && again.backup != r.backup && fs::exists(r.backup), "import: a second backup beside the first");
 
@@ -514,6 +586,8 @@ int main(int argc, char** argv) {
     const fs::path root = fs::temp_directory_path() / ("toad_save_test_" + std::to_string(std::random_device{}()));
     fs::remove_all(root, ec);
     test_check();
+    test_configs(root / "configs");
+    test_index_lookup(root / "index");
     test_windows(root / "windows");
     test_linux(root / "linux");
     test_macos(root / "macos");

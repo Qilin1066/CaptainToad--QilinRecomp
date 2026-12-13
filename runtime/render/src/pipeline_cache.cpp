@@ -417,11 +417,12 @@ bool PipelineStore::write_files(bool final_save) {
     if (cache_dirty_.exchange(false)) {  // (a pipeline made from here on marks it again)
         size_t size = 0;
         std::vector<uint8_t> data;
-        cache_ok = vkGetPipelineCacheData(gpu_.device, cache_, &size, nullptr) == VK_SUCCESS;
+        cache_ok = vkGetPipelineCacheData(gpu_.device, cache_, &size, nullptr) == VK_SUCCESS && size != 0;
         if (cache_ok) {
             data.resize(size);
-            cache_ok = vkGetPipelineCacheData(gpu_.device, cache_, &size, data.data()) == VK_SUCCESS;
-            data.resize(size);
+            const VkResult result = vkGetPipelineCacheData(gpu_.device, cache_, &size, data.data());
+            cache_ok = (result == VK_SUCCESS || result == VK_INCOMPLETE) && size != 0 && size <= data.size();
+            if (cache_ok) data.resize(size);
         }
         if (cache_ok) {
             const std::string file = encode_cache(ids_, data);
