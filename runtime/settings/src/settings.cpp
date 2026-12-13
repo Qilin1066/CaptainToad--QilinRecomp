@@ -1,6 +1,7 @@
 // The settings file (settings.hpp). Runtime code: no std::format.
 #include "nx/settings/settings.hpp"
 
+#include <sstream>
 #include <algorithm>
 #include <cctype>
 #include <cmath>

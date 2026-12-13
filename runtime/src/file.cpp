@@ -62,7 +62,8 @@ std::filesystem::path environment_path(const char* name) {
 }
 
 bool read_file(const std::filesystem::path& path, std::string& bytes) {
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> in(open_file(path, "rb"), std::fclose);
+    const auto close_file = [](std::FILE* file) { std::fclose(file); };
+    std::unique_ptr<std::FILE, decltype(close_file)> in(open_file(path, "rb"), close_file);
     if (!in) return false;
     std::string text;
     char buffer[4096];
