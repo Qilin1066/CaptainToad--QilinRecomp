@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-13
+
 ## [0.2.1] - 2026-12-12
 
 ### Fixed
