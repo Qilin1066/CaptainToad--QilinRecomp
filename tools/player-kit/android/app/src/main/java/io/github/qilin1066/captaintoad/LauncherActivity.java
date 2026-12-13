@@ -1,0 +1,194 @@
+package io.github.qilin1066.captaintoad;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.FeatureInfo;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Bundle;
+import android.provider.DocumentsContract;
+import android.provider.DocumentsContract.Document;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+
+// Import the player's extracted game before building on the device.
+public final class LauncherActivity extends Activity {
+    private static final int IMPORT = 1, EXPORT_LOG = 2;
+    private Button play, choose, log;
+    private boolean copying, building;
+    private TextView status;
+    static File gameFolder(Context context) {
+        File directory = context.getExternalFilesDir(null);
+        return new File(directory != null ? directory : context.getFilesDir(), "disc");
+    }
+
+    private static boolean complete(File folder) {
+        return new File(folder, "exefs/main").isFile() && new File(folder, "exefs/sdk").isFile()
+            && new File(folder, "romfs").isDirectory();
+    }
+    private boolean hasVulkan13() {
+        for (FeatureInfo f : getPackageManager().getSystemAvailableFeatures())
+            if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(f.name) && f.version >= 0x00403000) return true;
+        return false;
+    }
+    private String title() { return getString(R.string.app_name); }
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        LinearLayout view = new LinearLayout(this);
+        view.setOrientation(LinearLayout.VERTICAL);
+        int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+        view.setPadding(pad, pad, pad, pad);
+        TextView name = new TextView(this);
+        name.setText(title()); name.setTextSize(28);
+        name.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(name);
+        TextView notice = new TextView(this);
+        notice.setText("Experimental Android build\nAndroid 13+ · ARM64 · Vulkan 1.3");
+        notice.setTextSize(14); notice.setPadding(0, 8, 0, pad); view.addView(notice);
+        status = new TextView(this); status.setTextSize(18);
+        status.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(status);
+        TextView instruction = new TextView(this);
+        instruction.setText("Choose your own extracted Nintendo Switch copy with the 1.3.0 update. "
+            + "The folder must contain exefs/main, exefs/sdk and romfs.");
+        instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
+        choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
+        choose.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT));
+        play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
+        play.setOnClickListener(v -> {
+            if (DeviceBuild.ready(this)) startActivity(new Intent(this, GameActivity.class));
+            else buildGame();
+        });
+        Button help = new Button(this);
+        help.setText("Setup help");
+        view.addView(help);
+        help.setOnClickListener(v -> message("Playing Captain Toad: Treasure Tracker",
+            "Prepare your game folder as described in the project's README. "
+            + "Allow 12 GB free for the build and connect a controller to play."));
+        log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
+        log.setOnClickListener(v -> {
+            if (!logFile().isFile()) { message("No log yet", "Start the game first."); return; }
+            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
+                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, logFile().getName()), EXPORT_LOG);
+        });
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(view); setContentView(scroll);
+        update();
+    }
+    private File logFile() {
+        File buildLog = DeviceBuild.log(this);
+        if (buildLog.isFile()) return buildLog;
+        String game = getString(R.string.qilin_game);
+        return new File(getFilesDir(), "qilin/" + game + "/" + game + ".log");
+    }
+    private void update() {
+        choose.setEnabled(!copying && !building);
+        log.setEnabled(!copying && !building);
+        if (copying || building) { play.setEnabled(false); return; }
+        boolean supported = hasVulkan13();
+        boolean imported = complete(gameFolder(this));
+        boolean ready = imported && DeviceBuild.ready(this);
+        status.setText(!supported ? "This device needs a Vulkan 1.3 driver to play."
+            : ready ? "Ready to play" : imported ? "Ready to build on this device" : "Choose your extracted game folder to get started");
+        choose.setText(imported ? "Change game folder" : "Choose game folder");
+        play.setText(ready ? "Play" : "Build game");
+        play.setEnabled(supported && imported);
+    }
+    private void buildGame() {
+        if (building || copying) return;
+        building = true;
+        update();
+        new Thread(() -> {
+            try {
+                DeviceBuild.build(this, value -> runOnUiThread(() -> status.setText(value)));
+                runOnUiThread(() -> { building = false; update(); });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    building = false;
+                    update();
+                    message("Could not build the game", e.getMessage());
+                });
+            }
+        }, "game-build").start();
+    }
+
+    private void message(String title, String text) {
+        new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
+    }
+    private static void delete(File file) {
+        File[] children = file.isDirectory() ? file.listFiles() : null;
+        if (children != null) for (File child : children) delete(child);
+        file.delete();
+    }
+    // One folder of the chosen tree, into `into`: its files and folders by their own names
+    // (none starting with a dot, as a Mac's "._" files, and none that could leave the folder).
+    private long copyTree(Uri tree, String id, File into, long copied) throws IOException {
+        if (!into.isDirectory() && !into.mkdirs()) throw new IOException("Cannot create " + into);
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id);
+        String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE };
+        try (Cursor c = getContentResolver().query(children, columns, null, null, null)) {
+            if (c == null) throw new IOException("Cannot read the chosen folder.");
+            while (c.moveToNext()) {
+                String child = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                if (name == null || name.isEmpty() || name.startsWith(".") || name.contains("/")) continue;
+                File target = new File(into, name);
+                if (Document.MIME_TYPE_DIR.equals(mime)) { copied = copyTree(tree, child, target, copied); continue; }
+                try (InputStream in = getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, child));
+                     OutputStream out = new FileOutputStream(target)) {
+                    if (in == null) throw new IOException("Cannot open " + name);
+                    byte[] buffer = new byte[1024 * 1024]; int n; long shown = copied / (64L << 20);
+                    while ((n = in.read(buffer)) != -1) {
+                        out.write(buffer, 0, n); copied += n;
+                        if (copied / (64L << 20) != shown) {
+                            shown = copied / (64L << 20);
+                            long mb = copied >> 20;
+                            runOnUiThread(() -> status.setText("Preparing your game… " + mb + " MB copied"));
+                        }
+                    }
+                }
+            }
+        }
+        return copied;
+    }
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (copying) return;
+        Uri uri = data.getData();
+        copying = true; update();
+        status.setText(request == IMPORT ? "Copying the game…" : "Exporting log…");
+        new Thread(() -> {
+            File temporary = new File(gameFolder(this).getParentFile(), "disc.importing");
+            try {
+                if (request == IMPORT) {
+                    delete(temporary);
+                    copyTree(uri, DocumentsContract.getTreeDocumentId(uri), temporary, 0);
+                    if (!complete(temporary))
+                        throw new IOException("Choose your extracted game folder containing exefs/main, exefs/sdk and romfs.");
+                    DeviceBuild.checkDisc(this, temporary);
+                    delete(gameFolder(this));
+                    if (!temporary.renameTo(gameFolder(this))) throw new IOException("Cannot keep the copied game.");
+                } else if (request == EXPORT_LOG) {
+                    try (InputStream in = new FileInputStream(logFile());
+                         OutputStream out = getContentResolver().openOutputStream(uri)) {
+                        if (out == null) throw new IOException("Cannot write the log.");
+                        byte[] buffer = new byte[65536]; int n;
+                        while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                    }
+                }
+                runOnUiThread(() -> { copying = false; update(); });
+            } catch (Exception e) {
+                if (request == IMPORT) delete(temporary);
+                runOnUiThread(() -> { copying = false; update(); message("Could not complete the copy", e.toString()); });
+            }
+        }, "disc-copy").start();
+    }
+}

@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build_shader_cache as bsc  # noqa: E402  (Ryubing download, patched copy)
 
 RIDS = ("win-x64", "linux-x64", "linux-arm64", "osx-arm64", "osx-x64")
+ANDROID_RID = "linux-bionic-arm64"
 
 
 def runtime_licences(tool, rid):
@@ -34,7 +35,7 @@ def runtime_licences(tool, rid):
     THIRD-PARTY-NOTICES.TXT, which go with every copy of the runtime's code."""
     assets = json.load(open(os.path.join(tool, "obj", "project.assets.json"), encoding="utf-8"))
     packages = assets["project"]["restore"]["packagesPath"]
-    name = f"Microsoft.NETCore.App.Runtime.{rid}"
+    name = f"Microsoft.NETCore.App.Runtime.NativeAOT.{rid}" if rid == ANDROID_RID else f"Microsoft.NETCore.App.Runtime.{rid}"
     for framework in assets["project"]["frameworks"].values():
         for dep in framework.get("downloadDependencies", []):
             if dep["name"] == name:
@@ -42,17 +43,37 @@ def runtime_licences(tool, rid):
                 files = [os.path.join(folder, f) for f in ("LICENSE.TXT", "THIRD-PARTY-NOTICES.TXT")]
                 if all(os.path.isfile(f) for f in files):
                     return files
+    for package in assets.get("libraries", {}):
+        package_name, _, version = package.partition("/")
+        if package_name.lower() == name.lower():
+            folder = os.path.join(packages, package_name.lower(), version)
+            files = [os.path.join(folder, f) for f in ("LICENSE.TXT", "THIRD-PARTY-NOTICES.TXT")]
+            if all(os.path.isfile(f) for f in files):
+                return files
     sys.exit(f"no licence files of {name} in the restore of {tool}")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--rid", action="append", choices=RIDS, help="default: all of them")
+    ap.add_argument("--rid", action="append", choices=RIDS + (ANDROID_RID,), help="default: all desktop targets")
     ap.add_argument("--dotnet", default=shutil.which("dotnet") or "dotnet")
     ap.add_argument("--ryubing", help="an unpacked Ryubing source tree at the pinned commit, instead of downloading")
     ap.add_argument("--work", help="download and build folder (default: <out>/.work)")
+    ap.add_argument("--android-ndk", help="NDK r29 root, required for the Android Bionic ARM64 target")
     a = ap.parse_args()
+    if ANDROID_RID in (a.rid or ()):
+        if not a.android_ndk:
+            ap.error("--android-ndk is required for the Bionic target")
+        root = os.path.realpath(a.android_ndk)
+        props = os.path.join(root, "source.properties")
+        if not os.path.isfile(props) or "Pkg.Revision = 29.0.14206865" not in open(props, encoding="utf-8").read():
+            ap.error("use Android NDK r29.0.14206865")
+        prebuilt = os.path.join(root, "toolchains", "llvm", "prebuilt")
+        ndk_bins = [os.path.join(prebuilt, n, "bin") for n in os.listdir(prebuilt)
+                    if os.path.isdir(os.path.join(prebuilt, n, "bin"))]
+        if len(ndk_bins) != 1:
+            ap.error("the NDK must contain exactly one host toolchain")
     out = os.path.realpath(a.out)
     work = os.path.realpath(a.work or os.path.join(out, ".work"))
     os.makedirs(work, exist_ok=True)
@@ -72,8 +93,15 @@ def main():
     for rid in a.rid or RIDS:
         dest = os.path.join(out, rid)
         shutil.rmtree(dest, ignore_errors=True)
-        bsc.run([a.dotnet, "publish", os.path.join(tool, "ShaderXlate.csproj"), "-c", "Release", "-r", rid,
-                 "-m:2", "-nologo", "-v:q", f"-p:RyubingSrc={ryubing}", "-o", dest], env=env, cwd=ryubing)
+        publish = [a.dotnet, "publish", os.path.join(tool, "ShaderXlate.csproj"), "-c", "Release", "-r", rid,
+                   "-m:2", "-nologo", "-v:q", f"-p:RyubingSrc={ryubing}", "-o", dest]
+        build_env = env
+        if rid == ANDROID_RID:
+            publish.extend(("-p:PublishAot=true", "-p:DisableUnsupportedError=true",
+                            "-p:PublishAotUsingRuntimePack=true", "-p:PublishSingleFile=false",
+                            "-p:EnableCompressionInSingleFile=false"))
+            build_env = dict(env, PATH=ndk_bins[0] + os.pathsep + env["PATH"])
+        bsc.run(publish, env=build_env, cwd=ryubing)
         exe = "shader_xlate.exe" if rid.startswith("win") else "shader_xlate"
         for f in os.listdir(dest):  # the single file and nothing else
             if f != exe:

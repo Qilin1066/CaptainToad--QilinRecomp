@@ -194,6 +194,9 @@ int cmd_lift(const Args& a) {
 
 // The kit's shader translator for this processor (tools/gpu/publish_translator.py's, one per platform).
 std::optional<fs::path> find_translator(const fs::path& kit) {
+#if defined(__ANDROID__)
+    if (const char* env = std::getenv("QILIN_SHADER_TRANSLATOR"); env && *env) return qilin::native_path(env);
+#endif
 #if defined(_WIN32)
     const fs::path p = kit / "bin" / "shader_xlate.exe";
 #elif defined(__APPLE__) && defined(__aarch64__)
