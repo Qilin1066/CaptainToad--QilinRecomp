@@ -20,6 +20,10 @@
 namespace qilin::rt {
 
 void rename_file(const std::filesystem::path& from, const std::filesystem::path& to, std::error_code& ec) {
+    if (!valid_file_path(from) || !valid_file_path(to)) {
+        ec = std::make_error_code(std::errc::invalid_argument);
+        return;
+    }
 #if defined(_WIN32)
     ec.clear();
     // A replacement fails for a moment with ACCESS_DENIED or SHARING_VIOLATION while the file it
@@ -84,7 +88,10 @@ bool write_file_atomically(const std::filesystem::path& path, std::string_view b
         if (error) *error = ec;
         return !ec;
     };
-    if (path.empty()) return finish(std::make_error_code(std::errc::invalid_argument));
+    if (!valid_file_path(path)) return finish(std::make_error_code(std::errc::invalid_argument));
+    std::error_code ec;
+    const auto destination = std::filesystem::absolute(path, ec);
+    if (ec) return finish(ec);
     static std::atomic<unsigned> serial{0};
 #if defined(_WIN32)
     const auto pid = _getpid();
@@ -94,19 +101,19 @@ bool write_file_atomically(const std::filesystem::path& path, std::string_view b
     std::filesystem::path tmp;
     std::FILE* out = nullptr;
     for (int attempt = 0; attempt < 32 && !out; ++attempt) {
-        tmp = path;
-        tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1, std::memory_order_relaxed));
+        tmp = destination.parent_path() /
+              (".qilin.tmp.write." + std::to_string(pid) + "." +
+               std::to_string(serial.fetch_add(1, std::memory_order_relaxed)));
         out = open_file(tmp, "wbx");
         if (!out && errno != EEXIST) break;
     }
-    std::error_code ec;
     if (!out) return finish(std::error_code(errno ? errno : EIO, std::generic_category()));
     errno = 0;
     if ((!bytes.empty() && std::fwrite(bytes.data(), 1, bytes.size(), out) != bytes.size()) || !sync_file(out))
         ec = std::error_code(errno ? errno : EIO, std::generic_category());
     errno = 0;
     if (std::fclose(out) != 0 && !ec) ec = std::error_code(errno ? errno : EIO, std::generic_category());
-    if (!ec) rename_file(tmp, path, ec);
+    if (!ec) rename_file(tmp, destination, ec);
     if (ec) {
         std::error_code ignored;
         std::filesystem::remove(tmp, ignored);

@@ -1,6 +1,7 @@
 // Flush a complete write to the backing file before replacing the previous copy.
 #pragma once
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -17,9 +18,18 @@
 #endif
 
 namespace qilin::rt {
+inline bool valid_file_path(const std::filesystem::path& path) {
+    return !path.empty() &&
+           path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+}
+
 // std::fopen on a path: through its UTF-16 name on Windows, where a narrow
 // name is read in the ANSI code page (a folder named in Japanese, say).
 inline FILE* open_file(const std::filesystem::path& path, const char* mode) {
+    if (!valid_file_path(path)) {
+        errno = EINVAL;
+        return nullptr;
+    }
 #if defined(_WIN32)
     const std::wstring wide_mode(mode, mode + std::char_traits<char>::length(mode));
     return _wfopen(path.c_str(), wide_mode.c_str());
