@@ -17,11 +17,22 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #endif
 
 namespace qilin::host {
 
 namespace {
+
+bool valid_path(const std::filesystem::path& path) {
+    return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+}
 uint32_t crc32(const uint8_t* p, size_t n) {
     static const std::array<uint32_t, 256> table = [] {
         std::array<uint32_t, 256> t{};
@@ -67,12 +78,51 @@ bool publish_tar(const std::filesystem::path& stage, const std::filesystem::path
 #if defined(_WIN32)
     return MoveFileExW(stage.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
 #else
-    std::error_code ec;
-    std::filesystem::create_hard_link(stage, destination, ec);
-    return !ec;
+#if defined(__linux__) && defined(SYS_renameat2)
+    constexpr unsigned dont_replace = 1;
+    if (syscall(SYS_renameat2, AT_FDCWD, stage.c_str(), AT_FDCWD, destination.c_str(), dont_replace) == 0)
+        return true;
+    if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) return false;
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    if (renamex_np(stage.c_str(), destination.c_str(), RENAME_EXCL) == 0) return true;
+    if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOTSUP) return false;
+#endif
+    // Older systems can publish a new name with a hard link. The caller
+    // removes the staging name after publication.
+    return link(stage.c_str(), destination.c_str()) == 0;
+#endif
+}
+bool sync_capture(std::FILE* file) {
+    if (std::fflush(file) != 0) return false;
+#if defined(_WIN32)
+    return _commit(_fileno(file)) == 0;
+#else
+    const int fd = fileno(file);
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
+#endif
+    return fsync(fd) == 0;
 #endif
 }
 }  // namespace
+
+std::string capture_archive_name() {
+    static std::atomic<uint64_t> serial{0};
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#if defined(_WIN32)
+    const bool converted = localtime_s(&local, &now) == 0;
+    const auto process = GetCurrentProcessId();
+#else
+    const bool converted = localtime_r(&now, &local) != nullptr;
+    const auto process = getpid();
+#endif
+    char date[32]{};
+    const char* stamp = converted && std::strftime(date, sizeof date, "%Y%m%d-%H%M%S", &local) ? date : "unknown";
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    return std::string("capture-") + stamp + "-" + std::to_string(process) + "-" +
+           std::to_string(tick) + "-" + std::to_string(serial.fetch_add(1, std::memory_order_relaxed));
+}
 
 std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint32_t height) {
     if (width == 0 || height == 0 || width > 16384 || height > 16384 || size_t{width} * height * 4 != rgba.size()) return {};
@@ -119,6 +169,7 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
 }
 
 TarWriter::TarWriter(const std::filesystem::path& file) {
+    if (!valid_path(file)) return;
     if (file.empty()) return;
     std::error_code ec;
     file_ = std::filesystem::absolute(file, ec);
@@ -187,6 +238,7 @@ void TarWriter::add(const std::string& name, const void* data, size_t size) {
 }
 
 bool TarWriter::add_file(const std::string& name, const std::filesystem::path& file) {
+    if (!valid_path(file)) return false;
     if (!out_ || !ok_) return false;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec)) return false;
@@ -208,11 +260,18 @@ bool TarWriter::close() {
     if (!out_) return ok_;
     static const char zeros[1024] = {};
     ok_ = ok_ && std::fwrite(zeros, 1, sizeof zeros, out_) == sizeof zeros;
+    ok_ = ok_ && sync_capture(out_);
     ok_ = std::fclose(out_) == 0 && ok_;
     out_ = nullptr;
     ok_ = ok_ && publish_tar(temporary_, file_);
     std::error_code ignored;
     std::filesystem::remove(temporary_, ignored);
+#if !defined(_WIN32)
+    if (ok_) {
+        const int dir = open(file_.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dir >= 0) { (void)fsync(dir); ::close(dir); }
+    }
+#endif
     return ok_;
 }
 

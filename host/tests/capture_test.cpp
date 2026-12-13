@@ -1,6 +1,9 @@
 // A capture's files (capture.hpp): the PNG's structure and checksums read
 // back, and the tar's headers, by an independent reading of each format.
+#include <array>
 #include <cstdio>
+#include <set>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -242,6 +245,52 @@ int main() {
               "a working-directory change leaves no abandoned staging files");
         std::filesystem::current_path(original);
         std::filesystem::remove_all(directory);
+    }
+    {
+        namespace fs = std::filesystem;
+        auto prefix = file;
+        prefix += ".nul-fixture";
+        auto bad_name = prefix.native();
+        bad_name.push_back(fs::path::value_type{});
+        bad_name += fs::path("ignored").native();
+        const fs::path bad_path(bad_name);
+        {
+            TarWriter archive(bad_path);
+            check(!archive.ok() && !archive.close(), "a destination path with an embedded NUL is refused");
+        }
+        check(!fs::exists(prefix), "an invalid archive destination cannot create the file before its NUL");
+        {
+            std::ofstream payload(prefix, std::ios::binary);
+            payload << "source bytes";
+        }
+        auto target = prefix;
+        target += ".tar";
+        TarWriter archive(target);
+        check(archive.ok() && !archive.add_file("source", bad_path) && archive.ok(),
+              "an invalid source path cannot read the file before its NUL");
+        fs::remove(prefix);
+    }
+    {
+        // Concurrent captures need different basenames without checking the
+        // destination first, since the check cannot reserve a name.
+        std::array<std::vector<std::string>, 4> generated;
+        std::array<std::thread, generated.size()> threads;
+        for (size_t i = 0; i < generated.size(); ++i) {
+            threads[i] = std::thread([&, i] {
+                for (int j = 0; j < 128; ++j) generated[i].push_back(capture_archive_name());
+            });
+        }
+        for (auto& t : threads) t.join();
+        std::set<std::string> names;
+        bool valid = true;
+        for (const auto& batch : generated) {
+            for (const auto& name : batch) {
+                valid = valid && name.starts_with("capture-") && name.size() < 80 &&
+                        name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string::npos;
+                names.insert(name);
+            }
+        }
+        check(valid && names.size() == 512, "concurrent captures get distinct portable names");
     }
     std::error_code ec;
     std::filesystem::remove(file, ec);

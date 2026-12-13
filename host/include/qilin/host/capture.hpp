@@ -17,6 +17,9 @@ namespace qilin::host {
 // Returns an empty result if the dimensions or source buffer are invalid.
 std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint32_t height);
 
+// A unique basename for a capture, including a human-readable local timestamp.
+std::string capture_archive_name();
+
 // A tar archive (ustar), written file by file. Only close() publishes a completed
 // archive, and it refuses to overwrite an existing archive. Closing ends all
 // additions and preserves the result for any subsequent calls to close().
