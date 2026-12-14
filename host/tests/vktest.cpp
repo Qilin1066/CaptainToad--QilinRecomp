@@ -135,6 +135,14 @@ int controller_key_test() {
     const auto expect = [&](const std::string& got, const char* want, const char* what) {
         if (got != want) std::printf("vktest: controller keys: %s is %s, not %s\n", what, got.c_str(), want), ++failures;
     };
+    {
+        const std::map<std::string, std::string> known{{"model:n:previous:2", "HID#A"}};
+        expect(controller_key("model:n:new", "HID#A", {}, known), "model:n:previous:2", "a renamed controller");
+        expect(controller_key("model:s:serial", "HID#A", {}, known), "model:n:previous:2", "a serial that appeared");
+#if defined(_WIN32)
+        expect(controller_key("model:n:previous", "hid#a", {}, known), "model:n:previous:2", "different case in a Windows HID path");
+#endif
+    }
     expect(plug("pad", "usb1"), "pad:0", "the first");
     expect(plug("pad", "usb2"), "pad:1", "the second");
     open.clear();
