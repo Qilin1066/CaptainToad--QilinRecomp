@@ -3,6 +3,7 @@
 // goes the other way.
 #include "host_loop.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <functional>
@@ -83,38 +84,60 @@ public:
         std::array<std::vector<qilin::host::MotionReading>, kPlayers> motion;
         int key_count = 0;
         const bool* keys = d.keys_down(key_count);
+        const bool focused = d.focused();
+        if (idle || !focused) wait_control_release_ = true;
+        const bool blocked = wait_control_release_;
+        const uint32_t held = d.buttons();
+        bool active = held || (blocked && keys && std::any_of(keys, keys + key_count, [](bool down) { return down; }));
+        const auto moved = [](float x, float y) { return x * x + y * y > 0.10f * 0.10f; };
         for (int k = 0; k < kPlayers; k++) {
-            pads[k] = idle ? qilin::host::PadState{} : k == 0 && remap ? remap(d.pad_state(0), keys, key_count) : d.pad_state(k);
+            const auto raw = d.pad_state(k);
+            pads[k] = blocked ? qilin::host::PadState{} : k == 0 && remap ? remap(raw, keys, key_count) : raw;
             connected[k] = k == 0 || d.pad_connected(k);
             motion[k] = d.take_motion(k);
+            if (blocked) {
+                active |= raw.buttons || moved(raw.left_x, raw.left_y) || moved(raw.right_x, raw.right_y) ||
+                          raw.left_trigger > 0.10f || raw.right_trigger > 0.10f;
+            }
         }
         // For two players with one controller: the keyboard alone and that controller alone (hid::Config::
         // keyboard_player; the bindings need the settings).
         qilin::host::PadState keyboard, controller;
+        if (!idle && focused && !active) wait_control_release_ = false;
         const bool can_split = remap && d.pad_connected(0) && !d.pad_connected(1);
-        if (can_split && !idle) keyboard = remap(qilin::host::PadState{}, keys, key_count), controller = remap(d.pad_state(0), nullptr, 0);
+        if (can_split && !blocked) keyboard = remap(qilin::host::PadState{}, keys, key_count), controller = remap(d.pad_state(0), nullptr, 0);
         float mx = 0, my = 0;
-        const bool has_mouse = d.mouse_moved(mx, my);
-        const uint32_t held = d.buttons();
-        const bool left = (held & qilin::host::kPadClick) != 0, right = (held & qilin::host::kPadMouseRight) != 0;
-        const bool focused = d.focused();
+        const bool has_mouse = !blocked && d.mouse_moved(mx, my);
+        const bool left = !blocked && (held & qilin::host::kPadClick) != 0;
+        const bool right = !blocked && (held & qilin::host::kPadMouseRight) != 0;
 #if TOAD_GAME
         // The mouse already has a system cursor. Only the gamepad's stick pointer needs the game ring.
-        if (!idle && focused && d.pad_connected(0) && hid::stick_pointer_on()) nx::game::note_pointer_activity();
+        if (!blocked && d.pad_connected(0) && hid::stick_pointer_on()) nx::game::note_pointer_activity();
 #endif
         std::array<bool, kPlayers> rumble;
         {
             std::lock_guard lk(lock_);
             pads_ = pads, connected_ = connected;
             can_split_ = can_split, keyboard_ = keyboard, controller_ = controller;
-            for (int k = 0; k < kPlayers; k++)
-                motion_[k].insert(motion_[k].end(), motion[k].begin(), motion[k].end());
+            constexpr size_t kMotionBacklog = 200;
+            for (int k = 0; k < kPlayers; k++) {
+                auto& queue = motion_[k];
+                if (blocked) {
+                    queue.clear();
+                    continue;
+                }
+                const size_t count = std::min(motion[k].size(), kMotionBacklog);
+                const size_t keep = std::min(queue.size(), kMotionBacklog - count);
+                queue.erase(queue.begin(), queue.end() - keep);
+                queue.insert(queue.end(), motion[k].end() - count, motion[k].end());
+            }
+            if (blocked) has_mouse_ = false;
             if (has_mouse) mouse_x_ = mx, mouse_y_ = my, has_mouse_ = true;
             left_ = left, right_ = right, focused_ = focused;
             rumble = rumble_;
         }
-        for (int k = 0; k < kPlayers; k++)
-            if (rumble[k] != rumbling_[k]) d.rumble_pad(k, rumbling_[k] = rumble[k]);
+        // The host renews short vibration commands and paces failed retries.
+        for (int k = 0; k < kPlayers; k++) d.rumble_pad(k, !blocked && rumble[k]);
     }
 
     qilin::host::PadState pad(int player) const override {
@@ -161,7 +184,7 @@ private:
     bool can_split_ = false;
     qilin::host::PadState keyboard_{}, controller_{};
     std::array<bool, kPlayers> rumble_{};
-    std::array<bool, kPlayers> rumbling_{};  // main thread only
+    bool wait_control_release_ = false;  // main thread only
 };
 #endif
 
