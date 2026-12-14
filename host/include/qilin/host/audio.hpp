@@ -290,7 +290,8 @@ private:
     mutable std::mutex device_mutex_;  // pointer/lifecycle, then SDL stream lock
     std::string device_;                // asked for by name (empty: the default)
     unsigned latency_ms_ = kDefaultLatencyMs;  // asked for (kLeastLatencyMs to kMostLatencyMs)
-    bool device_failed_ = false;        // ... and it wouldn't open: the default from then on
+    bool prefer_default_ = false;  // try the default once after a named device is lost
+    bool using_named_device_ = false;
     bool audio_initialized_ = false, warned_ = false, paused_ = false;
     std::chrono::steady_clock::time_point retry_at_{};
     // push's look for a device gone quiet: the callbacks seen, when they last moved, the last push.

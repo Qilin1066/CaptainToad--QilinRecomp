@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -79,16 +80,16 @@ bool AudioOut::try_open() {
     // The device asked for, if it's there (Billy Hatcher's); else the system's default, which SDL
     // moves to the new default device when the system's changes.
     SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
-    if (!device_.empty() && !device_failed_) {
+    const bool prefer_default = std::exchange(prefer_default_, false);
+    if (!device_.empty() && !prefer_default) {
         int n = 0;
         if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
             for (int i = 0; i < n; ++i)
                 if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && device_ == name) id = ids[i];
             SDL_free(ids);
         }
-        if (id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
+        if (id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK && !warned_) {
             std::fprintf(stderr, "%s: the settings' sound device \"%s\" isn't connected: using the system's default\n", g_program_name, device_.c_str());
-            device_failed_ = true;
         }
     }
     const auto feed_it = [](void* self, SDL_AudioStream* stream, int additional, int) { static_cast<AudioOut*>(self)->feed(stream, additional); };
@@ -114,10 +115,11 @@ bool AudioOut::try_open() {
     if (!stream_ && id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {  // connected but won't open: the default
         std::fprintf(stderr, "%s: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n", g_program_name,
                      device_.c_str(), SDL_GetError());
-        device_failed_ = true;
-        stream_ = open_stream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+        id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+        stream_ = open_stream(id);
     }
     if (!stream_) { unavailable("no playback device"); close(); return false; }
+    using_named_device_ = id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     SDL_AudioSpec device{};
     int piece = 0;
     device_period_ms_ = 0;
@@ -181,13 +183,16 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
                feeds != feeds_seen_ || now - pushed_at_ >= std::chrono::milliseconds(250)) {
         feeds_seen_ = feeds, fed_at_ = now;
     } else if (now - fed_at_ > std::chrono::seconds(1)) {
-        std::fprintf(stderr, "%s: sound: the device stopped asking for sound (unplugged?): opening the system's default\n", g_program_name);
-        device_failed_ = true;
+        std::fprintf(stderr, "%s: sound: the device stopped asking for sound (unplugged?): reopening playback\n", g_program_name);
         failed_.store(true, std::memory_order_release);
         fed_at_ = now;
     }
     pushed_at_ = now;
-    if (failed_.exchange(false, std::memory_order_acq_rel)) { unavailable("the audio stream failed"); close(); }
+    if (failed_.exchange(false, std::memory_order_acq_rel)) {
+        prefer_default_ = stream_ && using_named_device_;
+        unavailable("the audio stream failed");
+        close();
+    }
     if (!stream_) {
         rate_ = rate;
         if (!try_open()) {
