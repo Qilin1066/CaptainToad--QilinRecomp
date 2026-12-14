@@ -128,34 +128,36 @@ Menu::Menu(host::Display& display, Settings& base, const Overrides& overrides, s
     ii.Device = gpu.device;
     ii.QueueFamily = gpu.family;
     ii.Queue = gpu.queue;
-    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLER_POOL_SIZE;
+    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
     ii.MinImageCount = std::max(2u, display.swap_image_count());
     ii.ImageCount = ii.MinImageCount;
     ii.UseDynamicRendering = true;
-    static VkFormat format;  // the backend keeps a pointer to it
-    format = display.swap_format();
-    VkPipelineRenderingCreateInfoKHR& pr = ii.PipelineInfoMain.PipelineRenderingCreateInfo;
-    pr = {};
-    pr.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
-    pr.colorAttachmentCount = 1, pr.pColorAttachmentFormats = &format;
+    VkFormat format = display.swap_format();
+    if (format != VK_FORMAT_UNDEFINED) {
+        auto& rendering = ii.PipelineInfoMain.PipelineRenderingCreateInfo;
+        rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachmentFormats = &format;
+    }
     ii.CheckVkResultFn = check;
     vulkan_backend_ = ImGui_ImplVulkan_Init(&ii);
     if (!vulkan_backend_) {
         std::fprintf(stderr, "the settings menu can't start (its Vulkan side)\n");
         return;
     }
-    display.set_overlay([this](VkCommandBuffer cb) {
+    display.set_overlay([this, format](VkCommandBuffer cb) mutable {
         if (!drawn_) return;
-        // Its pipeline for the window's format as it is now (a window made again can have another).
-        if (const VkFormat now = display_.swap_format(); now != format && now != VK_FORMAT_UNDEFINED) {
-            format = now;
-            vkDeviceWaitIdle(display_.gpu().device);
-            ImGui_ImplVulkan_PipelineInfo pi{};
-            pi.PipelineRenderingCreateInfo = {};
-            pi.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
-            pi.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
-            pi.PipelineRenderingCreateInfo.pColorAttachmentFormats = &format;
-            ImGui_ImplVulkan_CreateMainPipeline(&pi);
+        const VkFormat current = display_.swap_format();
+        if (current == VK_FORMAT_UNDEFINED) return;
+        if (current != format) {
+            // The old swapchain's draws have finished. Match the new attachment before recording.
+            ImGui_ImplVulkan_PipelineInfo pipeline{};
+            auto& rendering = pipeline.PipelineRenderingCreateInfo;
+            rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+            rendering.colorAttachmentCount = 1;
+            rendering.pColorAttachmentFormats = &current;
+            ImGui_ImplVulkan_CreateMainPipeline(&pipeline);
+            format = current;
         }
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
     });
