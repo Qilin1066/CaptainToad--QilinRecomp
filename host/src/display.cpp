@@ -216,6 +216,9 @@ struct MotionClock {
 static bool motion_expired(uint64_t sample, uint64_t now);
 
 struct Display::Impl {
+    std::array<bool, SDL_SCANCODE_COUNT> tapped_keys{};
+    std::array<bool, SDL_SCANCODE_COUNT> game_keys{};
+
     Options options;
     Picture picture;
     SDL_Window* window = nullptr;
@@ -1202,6 +1205,9 @@ Display::~Display() {
 bool Display::poll() {
     Impl& d = *impl_;
     if (!d.window) return true;
+    d.tapped_keys.fill(false);
+    const SDL_WindowID keyboard_window = SDL_GetWindowID(d.window);
+    bool accepts_keys = focused();
     SDL_Event e;
     d.moved = false;
     d.polled = SDL_GetTicksNS();
@@ -1237,6 +1243,14 @@ bool Display::poll() {
     };
     bool refresh_pads = false;
     while (SDL_PollEvent(&e)) {
+        if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND ||
+            (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == keyboard_window)) {
+            d.tapped_keys.fill(false);
+            accepts_keys = false;
+        } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND ||
+                   (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && e.window.windowID == keyboard_window)) {
+            accepts_keys = focused();
+        }
         if (!accepts_event(e, window_id)) continue;
         // No present may have been attempted during the visibility gap.
         // Reset here even if hide and show are delivered in the same poll.
@@ -1354,6 +1368,10 @@ bool Display::poll() {
             continue;
         }
         if (d.hook && d.hook(&e)) continue;
+        // SDL's held state is already up for a press and release in this poll.
+        if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && accepts_keys &&
+            e.key.windowID == keyboard_window && e.key.scancode > SDL_SCANCODE_UNKNOWN && e.key.scancode < SDL_SCANCODE_COUNT)
+            d.tapped_keys[e.key.scancode] = true;
         const bool button_down = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
         const bool trigger_motion = e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
             (e.gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER || e.gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
@@ -1412,6 +1430,10 @@ bool Display::poll() {
             d.moved = true;
         }
     }
+    int key_count = 0;
+    const bool* held_keys = SDL_GetKeyboardState(&key_count);
+    for (int i = 0; i < SDL_SCANCODE_COUNT; ++i)
+        d.game_keys[i] = d.tapped_keys[i] || (held_keys && i < key_count && held_keys[i]);
     // (A leave as a click on another window took the focus would otherwise be lost: the pointer
     // stayed where it was until the mouse moved again.)
     if (d.pointer_reproject && focused()) {
@@ -1539,8 +1561,8 @@ bool Display::key_down(int code) const {
     return k && code >= 0 && code < n && k[code];
 }
 const bool* Display::keys_down(int& count) const {
-    count = 0;
-    return focused() ? SDL_GetKeyboardState(&count) : nullptr;
+    count = focused() ? SDL_SCANCODE_COUNT : 0;
+    return count ? impl_->game_keys.data() : nullptr;
 }
 void Display::right_stick(float& x, float& y) const {
     x = impl_->stick_x;
