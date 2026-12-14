@@ -228,7 +228,6 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         input = prepared.input;
         const auto check = check_input(kit, input);
         if (!check.ok) {
-            if (prepared.unpacked) forget_unpacked(input);
             std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), check.message.c_str());
             return 1;
         }
@@ -595,7 +594,6 @@ private:
                 routed.check.message = prepared.message;
             } else {
                 routed = identify_input(kits, input, preferred);
-                if (prepared.unpacked && routed.game < 0) forget_unpacked(input);  // no game here builds from it
             }
             std::expected<std::string, std::string> identity = std::string();
             bool ready = false;

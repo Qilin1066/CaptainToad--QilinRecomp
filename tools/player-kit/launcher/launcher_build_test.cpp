@@ -1405,7 +1405,7 @@ int main(int argc, char** argv) {
         copy_program(stub, tool_path);
         put(program, "not run");
         const fs::path image = top / fs::path(u8"Wii é game.WBFS");
-        put(image, "wiiimage");
+        put(image, "wiiimage first");
         CHECK(is_disc_image(ik, image) && !is_disc_image(kit, image) && !is_disc_image(ik, disc));
         // Dolphin shown by its tool, its program beside it, or their folder.
         CHECK(dolphin_at(tool_path) && dolphin_at(tool_path)->exe == tool_path);
@@ -1435,6 +1435,20 @@ int main(int argc, char** argv) {
         put(first.input / "kept.txt", "kept");
         const Prepared again = prepare_input(ik, image);
         CHECK(again.ok && again.input == first.input && fs::exists(first.input / "kept.txt", ec));
+        // Reuse the completed extraction even when DolphinTool is gone.
+        const fs::path moved_tool = tool_path.parent_path() / "missing-tool";
+        fs::rename(tool_path, moved_tool);
+        const Prepared no_tool = prepare_input(ik, image);
+        CHECK(no_tool.ok && no_tool.input == first.input);
+        fs::rename(moved_tool, tool_path);
+
+        // A kit extractor has its own output format. It must not reuse Dolphin's files.
+        auto other_backend = ik;
+        other_backend.extract_disc_images = true;
+        other_backend.input_extensions = {"wbfs"};
+        const Prepared wrong_backend = prepare_input(other_backend, image);
+        CHECK(!wrong_backend.ok && wrong_backend.input.empty());
+
         // A cached folder with the wrong disc ID must not be reused.
         put(first.input / "sys" / "boot.bin", "OTHER1 synthetic");
         const Prepared repaired = prepare_input(ik, image);
@@ -1442,7 +1456,9 @@ int main(int argc, char** argv) {
               show(repaired.input.filename()).starts_with("FXTE01-"));
         CHECK(fs::exists(first.input / "kept.txt", ec));
         // A changed image: unpacked again.
-        put(image, "wiiimage, changed");
+        const auto image_time = fs::last_write_time(image);
+        put(image, "wiiimage other");
+        fs::last_write_time(image, image_time);
         const Prepared changed = prepare_input(ik, image);
         CHECK(changed.ok && changed.input != first.input && fs::exists(first.input / "kept.txt", ec));
         const fs::path mutating_image = top / "mutating.iso";
@@ -1467,8 +1483,7 @@ int main(int argc, char** argv) {
         CHECK(!no_room.ok && no_room.message.starts_with("Unpacking short.iso needs about 0.3 GB free on "));
         // A folder, or a kit without images: the path as it is.
         CHECK(prepare_input(ik, top).input == top && prepare_input(kit, image).input == image);
-        forget_unpacked(changed.input);
-        CHECK(!fs::exists(changed.input, ec) && !fs::exists(ik.discs() / (show(changed.input.filename()) + ".source.txt"), ec));
+        CHECK(fs::exists(changed.input, ec));
     }
 
     // extract_disc_images (input = either): the kit's own extractor unpacks
@@ -1484,7 +1499,7 @@ int main(int argc, char** argv) {
         put(extensionless, "xboximage");
         CHECK(is_disc_image(any_extension, extensionless) && image_words(any_extension) == "a file");
         const fs::path image = top / fs::path(u8"Xbox \u00e9 game.ISO");
-        put(image, "xboximage");
+        put(image, "xboximage first");
         CHECK(is_disc_image(ek, image) && !is_disc_image(ek, disc) && !is_disc_image(ek, top));
         const Prepared first = prepare_input(ek, image);
         if (!first.ok) std::printf("%s\n", first.message.c_str());
@@ -1493,6 +1508,19 @@ int main(int argc, char** argv) {
         put(first.input / "kept.txt", "kept");
         const Prepared again = prepare_input(ek, image);
         CHECK(again.ok && again.input == first.input && fs::exists(first.input / "kept.txt", ec));
+
+        // Equal-size edits with the old write time must select a fresh cache entry.
+        const auto original_time = fs::last_write_time(image);
+        put(image, "xboximage other");
+        fs::last_write_time(image, original_time);
+        const Prepared modified = prepare_input(ek, image);
+        CHECK(modified.ok && modified.input != first.input && fs::exists(first.input / "kept.txt", ec));
+
+        // Separate games can ship different extraction formats in the kit.
+        auto other_game = ek;
+        other_game.game = "other-fixture";
+        const Prepared separate = prepare_input(other_game, image);
+        CHECK(separate.ok && separate.input != modified.input);
         const fs::path bad = top / "bad.xiso";
         put(bad, "not a disc");
         const Prepared failed = prepare_input(ek, bad);
@@ -1500,8 +1528,7 @@ int main(int argc, char** argv) {
         // A folder is taken as it is; input = either takes both kinds.
         CHECK(prepare_input(ek, first.input).input == first.input);
         CHECK(check_input(ek, disc).message.starts_with("That's not your disc."));
-        forget_unpacked(first.input);
-        CHECK(!fs::exists(first.input, ec));
+        CHECK(fs::exists(first.input, ec));
     }
 
     {
