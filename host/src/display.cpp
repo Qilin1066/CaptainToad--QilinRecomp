@@ -308,6 +308,9 @@ struct Display::Impl {
     Pad* pad_at(int place) {
         if (place < 0 || place >= static_cast<int>(selected.size())) return nullptr;
         const std::string* key = &selected[static_cast<size_t>(place)];  // (not a copy: a pass asks for each place twice)
+        // Saved bindings can contain duplicates. The first explicit port owns the pad.
+        if (!key->empty() && std::find(selected.begin(), selected.begin() + place, *key) != selected.begin() + place)
+            return nullptr;
         if (key->empty()) {
             // The automatic places take the controllers that joined, in order, past those chosen.
             int automatic = 0;
@@ -745,9 +748,22 @@ std::string controller_key(const std::string& family, const char* path, const st
     if (path && *path)
         for (const auto& [key, last] : last_paths)
             if (last == path && key.starts_with(numbered) && unused(key)) return key;
+    // A known anonymous device is identified by its transport path. Do not give
+    // its key to a controller arriving on an unknown path. A unique serial can
+    // follow the same controller to another port.
+    bool reserve_paths = family.find(":n:") != std::string::npos;
+    if (!reserve_paths) {
+        unsigned remembered = 0;
+        for (const auto& [key, last] : last_paths) {
+            if (key.starts_with(numbered) && ++remembered == 2) {
+                reserve_paths = true;
+                break;
+            }
+        }
+    }
     for (unsigned index = 0;; ++index) {
         std::string key = numbered + std::to_string(index);
-        if (unused(key)) return key;
+        if (unused(key) && (!reserve_paths || !last_paths.contains(key))) return key;
     }
 }
 
@@ -1039,8 +1055,10 @@ bool Display::poll() {
         const auto axis_button = [&](int value, unsigned threshold, uint32_t bit) {
             if (axis_pressed(value, threshold, (pad.analog_held & bit) != 0)) analog |= bit;
         };
-        axis_button(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER), d.trigger_threshold, kPadLT);
-        axis_button(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER), d.trigger_threshold, kPadRT);
+        const int trigger_l = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+        const int trigger_r = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+        axis_button(trigger_l, d.trigger_threshold, kPadLT);
+        axis_button(trigger_r, d.trigger_threshold, kPadRT);
         const int x = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTX), y = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTY);
         axis_button(-x, d.stick_threshold, kPadLeft); axis_button(x, d.stick_threshold, kPadRight);
         axis_button(-y, d.stick_threshold, kPadUp); axis_button(y, d.stick_threshold, kPadDown);
@@ -1049,8 +1067,8 @@ bool Display::poll() {
         held |= analog;
         pad.state.left_x = pointer_axis(x, d.pointer_deadzone);
         pad.state.left_y = -pointer_axis(y, d.pointer_deadzone);
-        pad.state.left_trigger = std::clamp(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) / 32767.0f, 0.0f, 1.0f);
-        pad.state.right_trigger = std::clamp(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) / 32767.0f, 0.0f, 1.0f);
+        pad.state.left_trigger = std::clamp(trigger_l / 32767.0f, 0.0f, 1.0f);
+        pad.state.right_trigger = std::clamp(trigger_r / 32767.0f, 0.0f, 1.0f);
         pad.stick_x = pointer_axis(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), d.pointer_deadzone);
         pad.stick_y = -pointer_axis(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY), d.pointer_deadzone);
         // The right stick is whichever controller's is pushed furthest.

@@ -119,8 +119,8 @@ int mouse_report_test() {
 }
 
 // Two identical controllers without serials (one family), at two USB ports: unplugged and plugged in
-// again in the other order, each takes its own number back. Without a path, or with its number in use,
-// the lowest free one; another family's number at the same path isn't taken.
+// again in the other order, each takes its own number back. An unknown or missing path does not
+// take a known device's number. Another family at the same path still has its own numbers.
 int controller_key_test() {
     using qilin::host::controller_key;
     std::map<std::string, std::string> last;
@@ -141,8 +141,9 @@ int controller_key_test() {
     expect(plug("pad", "usb2"), "pad:1", "the second, back first");
     expect(plug("pad", "usb1"), "pad:0", "the first, back second");
     open.clear();
-    expect(plug("pad", nullptr), "pad:0", "one without a path");
-    expect(plug("pad", "usb1"), "pad:1", "the first, its number in use");
+    expect(plug("pad", nullptr), "pad:2", "one without a path");
+    expect(plug("pad", "usb3"), "pad:3", "one with an unfamiliar path");
+    expect(plug("pad", "usb1"), "pad:0", "the first, with its number still available");
     expect(plug("other", "usb2"), "other:0", "another kind at the second's port");
     expect(plug("pa", "usb2"), "pa:0", "a kind whose name begins the other's");
     return failures;
