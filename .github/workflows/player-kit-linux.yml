@@ -30,10 +30,11 @@ env:
   PBS_AARCH64_SHA256: 7a359eb34907c3423a78367f0dd7f5f50c5ecc6d854a29647afc227ef50dd02c
   GLIBC_FLOOR: "2.35"     # Ubuntu 22.04's: the smoke test fails anything that needs newer
 
-# New runs supersede older automatic runs for the same ref. Tag and manual runs each have their own group.
+# A newer run replaces older work for the same branch or pull request.
+# Release tags and manually dispatched runs each keep their own group.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 jobs:
   # Which games this run builds: a tag, its own game's; otherwise every game.

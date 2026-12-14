@@ -12,7 +12,9 @@ public:
         const unsigned bit = start ? kStart : kBack;
         if (!down) {
             const auto at = held_.find(id);
-            if (at != held_.end()) {
+            // Focus loss can clear the chord before SDL delivers the release.
+            // Only a release paired with a tracked press can rearm it.
+            if (at != held_.end() && (at->second & bit)) {
                 at->second &= ~(bit | kHandled);
                 if (at->second == 0) held_.erase(at);
             }

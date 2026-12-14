@@ -238,6 +238,7 @@ fs::path scratch_file(std::string_view what) {
 // curl (or wget) fetching `url` to `to`; `received` follows the file's size.
 std::expected<void, std::string> transfer(const std::string& url, const std::vector<std::string>& headers, const fs::path& to,
                                           std::atomic<std::uint64_t>* received, const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) return std::unexpected("stopped");
     if (!url.starts_with("https://")) return std::unexpected("not an https address: " + url);
     const fs::path errors = scratch_file("errors.txt");
     if (errors.empty() || to.empty()) return std::unexpected(std::string("can't make a private temporary folder to download into"));
@@ -334,7 +335,7 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers) {
     const fs::path file = scratch_file("answer.txt");
     auto got = transfer(url, headers, file, nullptr, nullptr);
-    auto text = got ? read_file(file) : std::expected<std::string, std::string>(std::unexpected(got.error()));
+    auto text = got ? read_file(file, kMaxFetchedTextBytes) : std::expected<std::string, std::string>(std::unexpected(got.error()));
     std::error_code ec;
     fs::remove(file, ec);
     return text;
@@ -345,7 +346,9 @@ std::expected<void, std::string> download(const std::string& url, const fs::path
     return transfer(url, {}, to, &received, &cancel);
 }
 
-std::expected<void, std::string> unpack(const fs::path& archive, const fs::path& into, const fs::path& log) {
+std::expected<void, std::string> unpack(const fs::path& archive, const fs::path& into, const fs::path& log,
+                                        const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) return std::unexpected("stopped");
     const std::string name = archive.filename().string();
     std::error_code ec;
     fs::create_directories(into, ec);
@@ -356,7 +359,12 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
         fs::create_directories(mount, ec);
         auto attached = run(tool("/usr/bin/hdiutil", {"attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount.string(), archive.string()},
                                  into, log));
-        if (!attached || *attached != 0) return std::unexpected("the disk image can't be opened (" + (attached ? describe_exit(*attached) : attached.error()) + ")");
+        if (!attached || *attached != 0) {
+            // A partially successful attach may still occupy the mount point.
+            // Remove it only if it is an empty, unmounted directory.
+            fs::remove(mount, ec);
+            return std::unexpected("the disk image can't be opened (" + (attached ? describe_exit(*attached) : attached.error()) + ")");
+        }
         std::expected<void, std::string> result;
         int apps = 0;
         for (fs::directory_iterator it(mount, ec), end; !ec && it != end; it.increment(ec)) {
@@ -364,15 +372,22 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
             ++apps;
             Command copy = tool("/usr/bin/ditto", {it->path().string(), (into / it->path().filename()).string()}, into, log);
             copy.append = true;
-            const auto copied = run(copy);
-            if (!copied || *copied != 0) result = std::unexpected(std::string("copying from the disk image failed"));
+            const auto copied = run(copy, cancel);
+            if (!copied || *copied != 0) {
+                result = std::unexpected(copied ? std::string("copying from the disk image failed") : copied.error());
+                break;
+            }
         }
         if (ec) result = std::unexpected("the disk image can't be read (" + ec.message() + ")");
         else if (result && apps == 0) result = std::unexpected(std::string("the disk image holds no app"));
         Command detach = tool("/usr/bin/hdiutil", {"detach", mount.string(), "-force"}, into, log);
         detach.append = true;
-        (void)run(detach);
+        const auto detached = run(detach);
+        if (!detached || *detached != 0)
+            return std::unexpected("the disk image can't be detached (" + (detached ? describe_exit(*detached) : detached.error()) + ")");
         fs::remove(mount, ec);
+        if (ec) return std::unexpected("the disk image mount folder can't be removed (" + ec.message() + ")");
+        if (cancel && cancel->load()) return std::unexpected("stopped");
         return result;
 #else
         return std::unexpected(std::string("a .dmg is a macOS download"));
@@ -380,7 +395,7 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
     }
     const fs::path tar = find_program("tar");
     if (tar.empty()) return std::unexpected(std::string("this system has no tar to unpack it"));
-    const auto code = run(tool(tar, {"-xzf", archive.string(), "-C", into.string()}, into, log));
+    const auto code = run(tool(tar, {"-xzf", archive.string(), "-C", into.string()}, into, log), cancel);
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};

@@ -32,7 +32,7 @@ InputCheck check_input(const Kit& kit, const fs::path& input) {
         return out;
     };
     std::error_code ec;
-    const fs::file_status status = fs::status(input, ec);
+    const fs::file_status status = fs::status(long_path(input), ec);
     // Missing, or there but out of reach (no permission, a drive gone): each said as it is.
     if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory)
         return fail("Can't open " + show(input) + " (" + ec.message() + "). Choose your " + kit.input_noun + " again.");

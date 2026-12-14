@@ -95,23 +95,31 @@ std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
     if (kit.repo.empty()) return std::unexpected(std::string("This download doesn't say where its updates are published (game.txt has no repo)."));
     if (!github_repo(kit.repo))
         return std::unexpected("This download's game.txt says repo = " + kit.repo + ", which isn't a GitHub repository (owner/name).");
-    const auto body = fetch_text("https://api.github.com/repos/" + kit.repo + "/releases?per_page=100",
-                                 {"Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28"});
-    if (!body) return std::unexpected("Couldn't ask GitHub for updates: " + body.error() + ".");
-    const auto newest = newest_release(*body, kit.release_tag_prefix, kit.release_asset_prefix, release_asset_suffix());
-    if (!newest) return std::unexpected("GitHub's list of releases can't be read (" + newest.error() + ").");
+    constexpr size_t page_size = 100;
+    const std::string url = "https://api.github.com/repos/" + kit.repo + "/releases?per_page=" + std::to_string(page_size);
+    std::optional<Release> newest;
+    for (size_t page = 1;; ++page) {
+        const auto body = fetch_text(url + "&page=" + std::to_string(page),
+                                     {"Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28"});
+        if (!body) return std::unexpected("Couldn't ask GitHub for updates: " + body.error() + ".");
+        size_t release_count = 0;
+        auto candidate = newest_release(*body, kit.release_tag_prefix, kit.release_asset_prefix, release_asset_suffix(), &release_count);
+        if (!candidate) return std::unexpected("GitHub's list of releases can't be read (" + candidate.error() + ").");
+        if (*candidate && (!newest || (*candidate)->version > newest->version)) newest = std::move(**candidate);
+        if (release_count < page_size) break;
+    }
     UpdateCheck out;
-    if (!*newest) {
+    if (!newest) {
         out.message = "There's no " + kit.download_title + " release for this system on GitHub yet.";
         return out;
     }
     const auto here = parse_version(kit.version);
-    if (here && (*newest)->version <= *here) {
+    if (here && newest->version <= *here) {
         out.message = "This is the newest version (" + to_string(*here) + ").";
         return out;
     }
-    out.newer = **newest;
-    out.message = "Version " + to_string((*newest)->version) + " is out" + (here ? " (this is " + to_string(*here) + ")" : "") + ".";
+    out.newer = *newest;
+    out.message = "Version " + to_string(newest->version) + " is out" + (here ? " (this is " + to_string(*here) + ")" : "") + ".";
     return out;
 }
 
@@ -135,6 +143,13 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     if (!reserved) return std::unexpected("Can't make a folder beside this one for the download (" + reserved.error() + ").");
     const auto& staging = *reserved;
     const auto give_up = [&](std::string message) {
+#if defined(__APPLE__)
+        std::error_code mount_error;
+        if (fs::symlink_status(staging / "mounted", mount_error).type() != fs::file_type::not_found) {
+            return std::unexpected(std::move(message) + " The update files were kept at " + show(staging) +
+                                   " because the disk image may still be mounted. The installed app was kept.");
+        }
+#endif
         std::error_code ignored;
         fs::remove_all(long_path(staging), ignored);
         return std::unexpected(std::move(message) + " Nothing was changed.");
@@ -172,7 +187,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     const ProgressStage unpacking{progress.unpacking};
     if (cancel) return give_up("The update was stopped.");
     const fs::path unpack_log = staging / "unpack.log";
-    const auto unpacked = unpack(archive, staging / "unpacked", unpack_log);
+    const auto unpacked = unpack(archive, staging / "unpacked", unpack_log, &cancel);
     if (cancel) return give_up("The update was stopped.");
     if (!unpacked) {
         const std::string detail = tail(unpack_log, 20);
@@ -372,11 +387,15 @@ void clean_after_update(const Kit& kit) {
     }).detach();
 }
 
-bool start_detached(const fs::path& exe, const fs::path& cwd) {
+bool start_detached(const fs::path& exe) {
     Command c;
     c.exe = exe;
-    std::error_code ec;
-    c.cwd = fs::is_directory(long_path(cwd), ec) ? cwd : exe.parent_path();
+#if defined(__APPLE__)
+    // The executable is in <app>/Contents/MacOS, under the installed app's name.
+    c.cwd = exe.parent_path().parent_path().parent_path();
+#else
+    c.cwd = exe.parent_path();
+#endif
     c.build_tool = false;
     return Process::start(c).has_value();
 }

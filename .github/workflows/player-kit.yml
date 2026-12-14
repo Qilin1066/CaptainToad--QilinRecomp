@@ -26,10 +26,11 @@ env:
   PBS_PYTHON: "3.12.16"
   PBS_WINDOWS_SHA256: 5039be67784d9dbe0f4b91bca9a7031d1b0ad3b79cf36ce5798553fbdc3b41bb
 
-# New runs supersede older automatic runs for the same ref. Tag and manual runs each have their own group.
+# A newer run replaces older work for the same branch or pull request.
+# Release tags and manually dispatched runs each keep their own group.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 jobs:
   # Which games this run builds: a tag, its own game's; otherwise every game.
