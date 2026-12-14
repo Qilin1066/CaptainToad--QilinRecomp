@@ -224,7 +224,8 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         const auto status = fs::symlink_status(long_path(target), ec);
         if (status.type() != fs::file_type::not_found) {
             if (ec) return give_up("Can't check the new app's name (" + ec.message() + ").");
-            return give_up("The new app's name is already in use (" + show(target.filename()) + ").");
+            if (!fs::is_directory(status) || !fs::equivalent(long_path(target), long_path(kit.top), ec))
+                return give_up("The new app's name is already in use (" + show(target.filename()) + ").");
         }
     }
     if (cancel) return give_up("The update was stopped.");
@@ -274,33 +275,15 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     if (!plain_directory(kit.kit) || !plain_file(kit.launcher))
         return give_up("The current installation is incomplete. Its previous version was kept.");
 
-    // The new launcher first goes beside this one under a name of its own, so
-    // the moment with no launcher in the folder is one rename long; then kit/
-    // is swapped for the new one, then the launcher (a running program can be
-    // renamed, not always deleted: the old one goes at the next start).
-    const fs::path staged_launcher = with_suffix(target, ".qilin-new");
-    fs::remove(staged_launcher, ec);
-    if (const auto moved = move(new_launcher, staged_launcher); !moved)
-        return give_up("Can't put the new launcher beside this one (" + moved.error() + ").");
-    const auto drop_staged = [&] {
-        std::error_code ignore;
-        fs::remove(staged_launcher, ignore);
-    };
-    const fs::path kit_old = kit.top / "kit.old";
-    fs::remove_all(kit_old, ec);
-    if (ec) {
-        drop_staged();
-        return give_up("An earlier update's kit.old folder can't be removed (" + ec.message() + ").");
-    }
-    if (const auto moved = move(kit.kit, kit_old); !moved) {
-        drop_staged();
+    // Both versions of the kit stay on the same filesystem. Keep the old one
+    // in this update's private directory until the launcher swap commits.
+    const fs::path kit_old = staging / "previous-kit";
+    if (const auto moved = move(kit.kit, kit_old); !moved)
         return give_up("Can't move the kit folder aside (" + moved.error() + "; is a file in it open?).");
-    }
     if (const auto moved = move(root / "kit", kit.kit); !moved) {
         std::vector<std::string> failures;
         undo(failures, kit_old, kit.kit);
         if (!failures.empty()) return stuck("Can't move the new kit into place (" + moved.error() + ").", failures);
-        drop_staged();
         return give_up("Can't move the new kit into place (" + moved.error() + ").");
     }
     fs::path launcher_old = with_suffix(kit.launcher, ".old");
@@ -318,30 +301,42 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         std::vector<std::string> failures;
         restore_kit(failures);
         if (!failures.empty()) return stuck("Can't move this launcher aside (" + moved.error() + ").", failures);
-        drop_staged();
         return give_up("Can't move this launcher aside (" + moved.error() + ").");
     }
-    if (const auto moved = move(staged_launcher, target); !moved) {
+    if (const auto moved = move(new_launcher, target); !moved) {
         std::vector<std::string> failures;
         undo(failures, launcher_old, kit.launcher);
         restore_kit(failures);
         if (!failures.empty()) return stuck("Can't move the new launcher into place (" + moved.error() + ").", failures);
-        drop_staged();
         return give_up("Can't move the new launcher into place (" + moved.error() + ").");
     }
 
-    // The rest is only words: the readme and the licences.
-    std::error_code ignore;
-    fs::copy_file(root / "README.txt", kit.top / "README.txt", fs::copy_options::overwrite_existing, ignore);
-    if (plain_directory(root / "LICENSES")) {
-        const fs::path licences_old = kit.top / "LICENSES.old";
-        fs::remove_all(licences_old, ignore);
-        fs::rename(kit.top / "LICENSES", licences_old, ignore);
-        fs::rename(root / "LICENSES", kit.top / "LICENSES", ignore);
-        if (ignore) fs::rename(licences_old, kit.top / "LICENSES", ignore);
-        else fs::remove_all(licences_old, ignore);
+    // Documentation is optional. Replace the README through a temporary file
+    // so an existing hard link keeps its other name and contents.
+    const fs::path readme = kit.top / "README.txt";
+    const auto readme_status = fs::symlink_status(long_path(readme), ec);
+    if (plain_file(root / "README.txt") &&
+        (readme_status.type() == fs::file_type::not_found || (!ec && fs::is_regular_file(readme_status)))) {
+        if (const auto contents = read_file(root / "README.txt", 2 << 20); contents)
+            (void)write_file(readme, *contents);
     }
-    fs::remove_all(kit_old, ignore);  // or at the next start
+    if (plain_directory(root / "LICENSES")) {
+        const fs::path licences = kit.top / "LICENSES";
+        const auto status = fs::symlink_status(long_path(licences), ec);
+        const bool had_licences = !ec && fs::is_directory(status);
+        const fs::path previous = staging / "previous-licenses";
+        if (status.type() == fs::file_type::not_found || (had_licences && move(licences, previous))) {
+            const auto moved = move(root / "LICENSES", licences);
+            if (!moved && had_licences) {
+                if (const auto restored = move(previous, licences); !restored) {
+                    note_update(kit, release, "Couldn't restore the licence files (" + restored.error() +
+                                             "). They are kept at " + show(previous) + ".");
+                    return target;
+                }
+            }
+        }
+    }
+    std::error_code ignore;
     fs::remove_all(long_path(staging), ignore);
     return target;
 #endif
@@ -355,18 +350,16 @@ void clean_after_update(const Kit& kit) {
                 const std::lock_guard lock(update_files);
                 if (!plain_directory(live_kit) || !plain_file(live_launcher)) return;
                 std::error_code ec;
-                std::vector<fs::path> leftovers = {top / "kit.old", top / "LICENSES.old"};
 #if defined(__APPLE__)
-                leftovers.push_back(with_suffix(top, ".old"));  // the app before an update
-#endif
-                for (const fs::path& p : leftovers) {
-                    if (!fs::exists(p, ec)) continue;
-                    fs::remove_all(p, ec);
+                const fs::path previous_app = with_suffix(top, ".old");
+                if (fs::exists(long_path(previous_app), ec)) {
+                    fs::remove_all(long_path(previous_app), ec);
                     if (ec) left = true;
                 }
+#endif
                 for (fs::directory_iterator it(top, ec), end; !ec && it != end; it.increment(ec)) {
                     const std::string name = show(it->path().filename());
-                    if (name.starts_with("Play ") && (name.ends_with(".old") || name.ends_with(".qilin-new"))) {
+                    if (name.starts_with("Play ") && name.ends_with(".old")) {
                         std::error_code rm;
                         fs::remove(it->path(), rm);
                         if (rm) left = true;
