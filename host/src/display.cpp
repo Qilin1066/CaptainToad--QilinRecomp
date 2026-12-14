@@ -217,6 +217,7 @@ static bool motion_expired(uint64_t sample, uint64_t now);
 
 struct Display::Impl {
     std::array<bool, SDL_SCANCODE_COUNT> tapped_keys{};
+    std::array<bool, SDL_SCANCODE_COUNT> consumed_keys{};
     std::array<bool, SDL_SCANCODE_COUNT> game_keys{};
 
     Options options;
@@ -1313,9 +1314,16 @@ bool Display::poll() {
             d.open_pad(e.gdevice.which);
         }
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
+        const bool local_key = (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) &&
+            e.key.windowID == keyboard_window && e.key.scancode > SDL_SCANCODE_UNKNOWN && e.key.scancode < SDL_SCANCODE_COUNT;
+        // A non-repeating down starts a new press even if focus changes hid
+        // the preceding release. Repeats keep the original press's owner.
+        if (local_key && (e.type == SDL_EVENT_KEY_UP || !e.key.repeat))
+            d.consumed_keys[e.key.scancode] = false;
         // Full screen, whatever else is going on.
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat &&
             (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
+            if (local_key) d.consumed_keys[e.key.scancode] = true;
             set_fullscreen(!fullscreen());
             continue;
         }
@@ -1367,10 +1375,12 @@ bool Display::poll() {
             }
             continue;
         }
-        if (d.hook && d.hook(&e)) continue;
+        if (d.hook && d.hook(&e)) {
+            if (local_key && e.type == SDL_EVENT_KEY_DOWN) d.consumed_keys[e.key.scancode] = true;
+            continue;
+        }
         // SDL's held state is already up for a press and release in this poll.
-        if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && accepts_keys &&
-            e.key.windowID == keyboard_window && e.key.scancode > SDL_SCANCODE_UNKNOWN && e.key.scancode < SDL_SCANCODE_COUNT)
+        if (local_key && e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && accepts_keys)
             d.tapped_keys[e.key.scancode] = true;
         const bool button_down = e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
         const bool trigger_motion = e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION &&
@@ -1433,7 +1443,7 @@ bool Display::poll() {
     int key_count = 0;
     const bool* held_keys = SDL_GetKeyboardState(&key_count);
     for (int i = 0; i < SDL_SCANCODE_COUNT; ++i)
-        d.game_keys[i] = d.tapped_keys[i] || (held_keys && i < key_count && held_keys[i]);
+        d.game_keys[i] = d.tapped_keys[i] || (held_keys && i < key_count && held_keys[i] && !d.consumed_keys[i]);
     // (A leave as a click on another window took the focus would otherwise be lost: the pointer
     // stayed where it was until the mouse moved again.)
     if (d.pointer_reproject && focused()) {
