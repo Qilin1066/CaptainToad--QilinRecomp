@@ -201,11 +201,11 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
 
         const auto identity = build_identity(kit);
         if (!identity) return fail(identity.error());
-        const bool current = up_to_date(kit, *identity);
         if (!prepare) {
-            if (!current) return fail("Run RecompLauncher setup to build this version of the game.");
             if (!fs::exists(input, ec))
                 return fail("Your game input has moved. Choose it again in RecompLauncher setup.");
+            if (!up_to_date(kit, *identity, input))
+                return fail("Run RecompLauncher setup to build this version of the game from this input.");
             auto command = game_command(kit, input);
             if (!command) return fail(command.error());
 #if defined(__APPLE__)
@@ -236,7 +236,7 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         // A different copy can be a different supported region or revision.
         // Rebuild when the input changes even if the kit itself is unchanged.
         const std::string input_path = show(input);
-        const bool rebuild = !current || remembered != input_path;
+        const bool rebuild = !up_to_date(kit, *identity, input);
         if (rebuild) {
             BuildOptions options;
             options.check_input = false;  // checked above, with the launcher's input error protocol
@@ -246,11 +246,6 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
             options.game_environment = apple_game_environment(kit);
 #endif
             options.game_environment.emplace_back(save_env, show(kit.user));
-            // If setup is interrupted after the executable changes, retry even
-            // when the kit is still current and the old disc is still available.
-            fs::remove(kit.work / "built-with.txt", ec);
-            if (ec) return fail("Couldn't clear the earlier build stamp: " + ec.message());
-
             BuildProgress progress;
             const std::atomic<bool> cancel{false};
             auto build = std::async(std::launch::async, [&] { return build_game(kit, input, progress, cancel, options); });
@@ -265,10 +260,7 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
             if (const auto result = build.get(); !result) return fail(result.error());
         }
 
-        if (const auto saved = write_file(kit.disc_file(), input_path); !saved) {
-            fs::remove(kit.work / "built-with.txt", ec);
-            return fail(saved.error());
-        }
+        if (const auto saved = write_file(kit.disc_file(), input_path); !saved) return fail(saved.error());
         built_game |= rebuild;
         finished = true;
     }

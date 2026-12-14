@@ -58,7 +58,7 @@ std::optional<std::string> built_with(const Kit& kit);
 bool up_to_date(const Kit& kit, const std::string& identity, const std::filesystem::path& input = {});
 
 // Builds; the error is a plain message for the player (pointing to
-// build.log where there's more). `cancel` stops it between steps.
+// build.log where there's more). `cancel` stops it between steps and during input hashing.
 std::expected<void, std::string> build_game(const Kit& kit, const std::filesystem::path& input, BuildProgress& progress,
                                             const std::atomic<bool>& cancel, const BuildOptions& options = {});
 

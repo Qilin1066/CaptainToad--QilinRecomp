@@ -83,7 +83,7 @@ std::expected<FileList, std::string> files_under(const fs::path& root, bool opti
     return out;
 }
 
-std::expected<std::string, std::string> build_input_identity(const fs::path& input) {
+std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel = nullptr) {
     if (input.empty()) return std::unexpected("No build input was specified.");
     std::error_code ec;
     const auto root = fs::weakly_canonical(long_path(input), ec);
@@ -92,23 +92,24 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
     if (ec) return std::unexpected("Can't inspect " + show(input) + ": " + ec.message() + ".");
     Sha256 fingerprint;
     fingerprint.add(hash_text(show(root)));
-    const auto add = [&](std::string_view name, const fs::path& path) {
-        const auto size = fs::file_size(path, ec);
-        const auto time = ec ? fs::file_time_type{} : fs::last_write_time(path, ec);
-        if (ec) return false;
+    const auto add_digest = [&](std::string_view name, std::string_view digest) {
         fingerprint.add(hash_text(name));
-        fingerprint.add(std::to_string(size) + ":" + file_timestamp(time.time_since_epoch()) + "\n");
-        return true;
+        fingerprint.add(digest);
+    };
+    const auto add_file = [&](std::string_view name, const fs::path& path) -> std::expected<void, std::string> {
+        const auto digest = sha256_file(path, cancel);
+        if (!digest) return std::unexpected(digest.error());
+        add_digest(name, *digest);
+        return {};
     };
     if (fs::is_regular_file(status)) {
-        if (!add({}, root)) return std::unexpected("Can't inspect " + show(input) + ": " + ec.message() + ".");
         const auto extension = lower(show(input.extension()));
         if (extension == ".cue" || extension == ".gdi") {
             const auto descriptor = read_file(root, 1 << 20);
             if (!descriptor) return std::unexpected("Can't read " + show(input) + ": " + descriptor.error() + ".");
             const auto files = disc_files(show(input.filename()), *descriptor, DiscFileMode::local_paths);
             if (!files) return std::unexpected("Can't list tracks in " + show(input) + ": " + files.error() + ".");
-            fingerprint.add(hash_text(*descriptor));
+            add_digest({}, hash_text(*descriptor));
             // The disc reader resolves tracks beside the selected descriptor,
             // including when that descriptor is itself a symbolic link.
             const auto directory = fs::absolute(input, ec).parent_path();
@@ -116,14 +117,17 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
             for (std::size_t i = 1; i < files->size(); ++i) {
                 const auto track = directory / from_utf8((*files)[i]);
                 const auto resolved = fs::canonical(long_path(track), ec);
-                if (ec || !add(show(resolved), resolved)) return std::unexpected("Can't inspect track " + show(track) + ": " + ec.message() + ".");
+                if (ec) return std::unexpected("Can't resolve track " + show(track) + ": " + ec.message() + ".");
+                if (auto added = add_file(show(resolved), resolved); !added) return std::unexpected(added.error());
             }
+        } else if (auto added = add_file({}, root); !added) {
+            return std::unexpected(added.error());
         }
     } else if (fs::is_directory(status)) {
         const auto files = files_under(root);
         if (!files) return std::unexpected(files.error());
         for (const auto& [name, path] : *files)
-            if (!add(name, path)) return std::unexpected("Can't inspect " + show(path) + ": " + ec.message() + ".");
+            if (auto added = add_file(name, path); !added) return std::unexpected(added.error());
     } else {
         return std::unexpected(show(input) + " is not a file or folder.");
     }
@@ -407,12 +411,11 @@ bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& inp
     if (!recorded) return false;
     const auto stamp = parse_build_stamp(*recorded);
     if (stamp.kit != identity || stamp.executable.size() != 64) return false;
-    if (!input.empty()) {
-        const auto current = build_input_identity(input);
-        if (!current || *current != stamp.input) return false;
-    }
     const auto executable = sha256_file(kit.game_exe());
-    return executable && *executable == stamp.executable;
+    if (!executable || *executable != stamp.executable) return false;
+    if (input.empty()) return true;
+    const auto current = build_input_identity(input);
+    return current && *current == stamp.input;
 }
 
 std::expected<std::vector<std::string>, std::string> compile_lifted(const CompileJob& job, BuildLog& log, BuildProgress& progress,
@@ -787,7 +790,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     const auto identity = build_identity(kit);
     if (!identity) return failed(identity.error());
     log.line("Kit: " + *identity);
-    const auto input_identity = build_input_identity(input);
+    const auto input_identity = build_input_identity(input, &cancel);
+    if (cancel) return stopped();
     if (!input_identity) return failed(input_identity.error());
 
     // Room for gen/, obj/ and the game (less what an earlier build left there).
@@ -921,11 +925,13 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         }
     }
 
-    const auto final_input_identity = build_input_identity(input);
+    const auto final_input_identity = build_input_identity(input, &cancel);
+    if (cancel) return stopped();
     if (!final_input_identity) return failed(final_input_identity.error());
     if (*final_input_identity != *input_identity)
         return failed("The build input changed during the build. Choose it again and rebuild.");
-    const auto executable_identity = sha256_file(linked);
+    const auto executable_identity = sha256_file(linked, &cancel);
+    if (cancel) return stopped();
     if (!executable_identity) return failed(executable_identity.error());
 
     // Stage beside the old one and swap: a failure leaves the old game working.
