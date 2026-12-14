@@ -284,6 +284,7 @@ struct Display::Impl {
         if (entry.wii.nunchuk) SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL_L, true);
         if (entry.state.motion) say("controllers: its motion sensors are on");
         pads.push_back(std::move(entry));
+        update_player_lights();
         const char* name = SDL_GetGamepadName(pad);
         say("controllers: \"%s\" connected (press a button to check it)", name ? name : "a controller");
     }
@@ -296,6 +297,7 @@ struct Display::Impl {
                 SDL_CloseGamepad(pads[i].pad);
                 pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(i));
                 fill_automatic_places();
+                update_player_lights();
                 return;
             }
     }
@@ -306,6 +308,17 @@ struct Display::Impl {
             SDL_free(ids);
         }
     }
+    void update_player_lights() {
+        std::array<Pad*, 4> assigned{};
+        for (size_t place = 0; place < assigned.size(); ++place)
+            assigned[place] = pad_at(static_cast<int>(place));
+        for (const Pad& pad : pads)
+            if (std::find(assigned.begin(), assigned.end(), &pad) == assigned.end())
+                SDL_SetGamepadPlayerIndex(pad.pad, -1);
+        for (size_t place = 0; place < assigned.size(); ++place)
+            if (assigned[place]) SDL_SetGamepadPlayerIndex(assigned[place]->pad, static_cast<int>(place));
+    }
+
     void fill_automatic_places() {
         const auto automatic = [&](const std::string& key) {
             return std::find(selected.begin(), selected.end(), key) == selected.end();
@@ -326,16 +339,15 @@ struct Display::Impl {
                 return automatic(key) && find_pad(key) != pads.end();
             });
             if (waiting == joined.end()) break;
-            SDL_SetGamepadPlayerIndex(find_pad(*waiting)->pad, static_cast<int>(slot));
             joined[slot] = std::move(*waiting);
             joined.erase(waiting);
         }
     }
 
-    size_t join_pad(const Pad& pad) {
+    void join_pad(const Pad& pad) {
         if (std::find(joined.begin(), joined.end(), pad.key) == joined.end()) joined.push_back(pad.key);
         fill_automatic_places();
-        return static_cast<size_t>(std::find(joined.begin(), joined.end(), pad.key) - joined.begin());
+        update_player_lights();
     }
     Pad* pad_at(int place) {
         if (place < 0 || place >= static_cast<int>(selected.size())) return nullptr;
@@ -1162,9 +1174,7 @@ bool Display::poll() {
         b |= held;
         if (!pad.pressed && (held || pad.wii.buttons)) {
             pad.pressed = true;
-            const auto place = d.join_pad(pad);
-            // (Each time it's opened: one reconnected, or reopened as its extension changed, has lost its lamp.)
-            SDL_SetGamepadPlayerIndex(p, static_cast<int>(place));
+            d.join_pad(pad);
             say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(p) ? SDL_GetGamepadName(p) : "the controller", held);
         }
     }
@@ -1241,6 +1251,7 @@ void Display::set_player_controllers(const std::array<std::string, 4>& keys) {
     rumble(false);
     impl_->selected = keys;
     impl_->fill_automatic_places();
+    impl_->update_player_lights();
 }
 PadState Display::pad_state(int place) const {
     if (place >= 0) {
@@ -1290,7 +1301,12 @@ float Display::take_wheel() {
     impl_->wheel = 0;
     return w;
 }
-void Display::reset_player_order() { rumble(false); impl_->joined.clear(); for (auto& pad : impl_->pads) pad.pressed = false; }
+void Display::reset_player_order() {
+    rumble(false);
+    impl_->joined.clear();
+    for (auto& pad : impl_->pads) pad.pressed = false;
+    impl_->update_player_lights();
+}
 bool Display::pad_connected(int place) const { return impl_->pad_at(place) != nullptr; }
 std::string Display::player_controller_name(int place) const {
     const Impl::Pad* pad = impl_->pad_at(place);
