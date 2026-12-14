@@ -287,12 +287,14 @@ struct Display::Impl {
 
         RemoteRest nunchuk_rest;
         bool nunchuk_accel_enabled = false;
+        uint64_t motion_retry_at = 0;
+        uint64_t nunchuk_event_ns = 0;
 
         void reset_motion() {
             motion.clear();
             pending = {};
             motion_clock = {};
-            accel_event_ns = gyro_event_ns = 0;
+            accel_event_ns = gyro_event_ns = nunchuk_event_ns = 0;
             accel_ready = false;
             rest = nunchuk_rest = {};
             std::fill_n(wii.nunchuk_accel, 3, 0.0f);
@@ -318,6 +320,29 @@ struct Display::Impl {
     uint32_t logged = 0;
 
     // Every controller is played with: the first SDL lists can be a virtual pad or a wheel's base.
+    void refresh_motion_sensors(Pad& entry, uint64_t now, bool remapped = false) {
+        bool retry = false;
+        const auto enable = [&](SDL_SensorType sensor, bool wanted) {
+            if (!wanted || !SDL_GamepadHasSensor(entry.pad, sensor)) return false;
+            if (SDL_GamepadSensorEnabled(entry.pad, sensor) ||
+                SDL_SetGamepadSensorEnabled(entry.pad, sensor, true)) return true;
+            retry = true;
+            return false;
+        };
+        const bool gyro = enable(SDL_SENSOR_GYRO, true);
+        const bool motion = enable(SDL_SENSOR_ACCEL, entry.wii.present || gyro);
+        const bool nunchuk = entry.wii.present && SDL_GamepadHasSensor(entry.pad, SDL_SENSOR_ACCEL_L);
+        const bool nunchuk_accel = enable(SDL_SENSOR_ACCEL_L, nunchuk);
+        if (remapped || gyro != entry.gyro || motion != entry.state.motion ||
+            nunchuk_accel != entry.nunchuk_accel_enabled || nunchuk != entry.wii.nunchuk) entry.reset_motion();
+        if (motion && !entry.state.motion) say("controllers: its motion sensors are on");
+        entry.gyro = entry.wii.motion_plus = gyro;
+        entry.state.motion = motion;
+        entry.wii.nunchuk = nunchuk;
+        entry.nunchuk_accel_enabled = nunchuk_accel;
+        entry.motion_retry_at = retry ? now + 1000 : 0;
+    }
+
     void open_pad(SDL_JoystickID id) {
         for (const Pad& p : pads)
             if (p.id == id) return;
@@ -355,14 +380,7 @@ struct Display::Impl {
         // Motion sensors (a DualSense or DualShock 4, a Switch Pro Controller, Joy-Cons, the
         // iPad's game controllers that have them): on, for the Wii Remote's motion.
         entry.wii.present = native_wii;
-        entry.gyro = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) &&
-                     SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true);
-        entry.state.motion = SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL) && (entry.wii.present || entry.gyro) &&
-                             SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL, true);
-        entry.wii.motion_plus = entry.gyro;
-        entry.wii.nunchuk = entry.wii.present && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL_L);
-        entry.nunchuk_accel_enabled = entry.wii.nunchuk && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL_L, true);
-        if (entry.state.motion) say("controllers: its motion sensors are on");
+        refresh_motion_sensors(entry, SDL_GetTicks());
         entry.pressed = std::find(joined.begin(), joined.end(), key) != joined.end();
         pads.push_back(std::move(entry));
         pad_topology_changed = true;
@@ -1257,7 +1275,7 @@ bool Display::poll() {
                     // Buffered presses and hysteresis belong to the old mapping.
                     pad.tapped = pad.trigger_tap_l = pad.trigger_tap_r = 0;
                     pad.analog_held = 0;
-                    pad.reset_motion();
+                    d.refresh_motion_sensors(pad, SDL_GetTicks(), true);
                     break;
                 }
             }
@@ -1278,6 +1296,8 @@ bool Display::poll() {
             for (Impl::Pad& pad : d.pads) {
                 if (pad.id != sensor.which) continue;
                 if (sensor.sensor == SDL_SENSOR_ACCEL_L && pad.nunchuk_accel_enabled) {
+                    if (sensor.timestamp < pad.nunchuk_event_ns) break;
+                    pad.nunchuk_event_ns = sensor.timestamp;
                     std::copy_n(sensor.data, 3, pad.wii.nunchuk_accel);
                     MotionReading extension;
                     std::copy_n(sensor.data, 3, extension.accel);
@@ -1289,13 +1309,15 @@ bool Display::poll() {
                 const bool gyro = sensor.sensor == SDL_SENSOR_GYRO;
                 constexpr uint64_t kGyroTimeoutNs = 100'000'000;
                 if (sensor.sensor == SDL_SENSOR_ACCEL) {
+                    if (sensor.timestamp < pad.accel_event_ns) break;
                     if (!pad.accel_ready) pad.gyro_event_ns = sensor.timestamp;
                     std::copy_n(sensor.data, 3, r.accel);
                     pad.accel_ready = true;
                     pad.accel_event_ns = sensor.timestamp;
-                } else if (gyro && pad.gyro && pad.accel_ready && !motion_expired(pad.accel_event_ns, sensor.timestamp)) {
+                } else if (gyro && pad.gyro && pad.accel_ready && sensor.timestamp >= pad.accel_event_ns &&
+                           sensor.timestamp >= pad.gyro_event_ns && !motion_expired(pad.accel_event_ns, sensor.timestamp)) {
                     std::copy_n(sensor.data, 3, r.gyro);
-                    pad.gyro_event_ns = std::max(pad.gyro_event_ns, sensor.timestamp);
+                    pad.gyro_event_ns = sensor.timestamp;
                 } else {
                     break;
                 }
@@ -1387,9 +1409,11 @@ bool Display::poll() {
         clear_focus_input();
         return true;
     }
+    const uint64_t now = SDL_GetTicks();
     uint32_t b = 0;
     d.stick_x = d.stick_y = 0;
     for (Impl::Pad& pad : d.pads) {
+        if (pad.motion_retry_at && now >= pad.motion_retry_at) d.refresh_motion_sensors(pad, now);
         SDL_Gamepad* p = pad.pad;
         uint32_t held = pad.tapped;
         for (const auto& m : kGamepadButtons)
