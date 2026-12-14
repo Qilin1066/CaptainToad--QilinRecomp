@@ -41,7 +41,8 @@ std::vector<std::string> AudioOut::playback_devices() {
     int n = 0;
     if (SDL_AudioDeviceID* ids = started ? SDL_GetAudioPlaybackDevices(&n) : nullptr) {
         for (int i = 0; i < n; ++i)
-            if (const char* name = SDL_GetAudioDeviceName(ids[i])) out.push_back(name);
+            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && *name &&
+                std::ranges::find(out, name) == out.end()) out.push_back(name);
         SDL_free(ids);
     }
     if (started) SDL_QuitSubSystem(SDL_INIT_AUDIO);
@@ -73,15 +74,15 @@ void AudioOut::mark_failed(const char* reason) {
         std::fprintf(stderr, "%s: sound stream failure: %s: %s\n", g_program_name, reason, SDL_GetError());
 }
 
-static SDL_AudioDeviceID find_playback_device(const std::string& wanted) {
-    SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+static std::vector<SDL_AudioDeviceID> playback_candidates(const std::string& wanted) {
+    std::vector<SDL_AudioDeviceID> candidates;
     int n = 0;
     if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
-        for (int i = 0; i < n && id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK; ++i)
-            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && wanted == name) id = ids[i];
+        for (int i = 0; i < n; ++i)
+            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && wanted == name) candidates.push_back(ids[i]);
         SDL_free(ids);
     }
-    return id;
+    return candidates;
 }
 
 SDL_AudioStream* AudioOut::start_shared_stream(uint32_t on, unsigned channels, unsigned rate) {
@@ -144,13 +145,14 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream) {
 bool AudioOut::try_preferred_device(uint64_t now) {
     if (!stream_ || paused_ || device_.empty() || using_named_device_ || now < preferred_probe_ns_) return false;
     preferred_probe_ns_ = now + 1'000'000'000;
-    const auto id = find_playback_device(device_);
-    if (id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) return false;
-    SDL_AudioStream* candidate = start_shared_stream(id, 2, rate_);
-    if (!candidate) return false;
-    using_named_device_ = true;
-    adopt_shared_stream(candidate);
-    return true;
+    for (const auto id : playback_candidates(device_)) {
+        if (SDL_AudioStream* candidate = start_shared_stream(id, 2, rate_)) {
+            using_named_device_ = true;
+            adopt_shared_stream(candidate);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool AudioOut::try_open() {
@@ -165,16 +167,20 @@ bool AudioOut::try_open() {
     // still cannot start, the named output may already be usable again.
     SDL_AudioStream* stream = prefer_default_ ? start_shared_stream(id, 2, rate_) : nullptr;
     if (!stream && !device_.empty()) {
-        const auto named = find_playback_device(device_);
-        if (named != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
-            stream = start_shared_stream(named, 2, rate_);
-            if (stream) id = named;
-            else if (!prefer_default_) {
+        const auto choices = playback_candidates(device_);
+        for (const auto named : choices) {
+            if ((stream = start_shared_stream(named, 2, rate_))) {
+                id = named;
+                break;
+            }
+        }
+        if (!stream && !prefer_default_) {
+            if (!choices.empty()) {
                 std::fprintf(stderr, "%s: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n", g_program_name,
                              device_.c_str(), SDL_GetError());
+            } else if (!warned_) {
+                std::fprintf(stderr, "%s: the settings' sound device \"%s\" isn't connected: using the system's default\n", g_program_name, device_.c_str());
             }
-        } else if (!prefer_default_ && !warned_) {
-            std::fprintf(stderr, "%s: the settings' sound device \"%s\" isn't connected: using the system's default\n", g_program_name, device_.c_str());
         }
     }
     if (!stream && !prefer_default_) stream = start_shared_stream(id, 2, rate_);
