@@ -83,9 +83,28 @@ std::FILE* open_staged_tar(const std::filesystem::path& file, std::filesystem::p
     return nullptr;
 }
 
+#if defined(_WIN32)
+bool publish_capture_windows(const std::filesystem::path& stage, const std::filesystem::path& destination, bool replace) {
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+    for (int attempt = 0;; ++attempt) {
+        if (MoveFileExW(stage.c_str(), destination.c_str(), flags)) return true;
+        const DWORD error = GetLastError();
+        if (attempt == 50 ||
+            (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION))
+            return false;
+        const DWORD attributes = GetFileAttributesW(destination.c_str());
+        const bool can_retry = attributes == INVALID_FILE_ATTRIBUTES
+            ? GetLastError() == ERROR_FILE_NOT_FOUND
+            : replace && !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY));
+        if (!can_retry) return false;
+        Sleep(10);
+    }
+}
+#endif
+
 bool publish_tar(const std::filesystem::path& stage, const std::filesystem::path& destination) {
 #if defined(_WIN32)
-    return MoveFileExW(stage.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+    return publish_capture_windows(stage, destination, false);
 #else
 #if defined(__linux__) && defined(SYS_renameat2)
     constexpr unsigned dont_replace = 1;
@@ -207,7 +226,7 @@ static bool write_capture(const std::filesystem::path& file, const std::function
     ok = std::fclose(out) == 0 && ok;
     if (ok && replace) {
 #if defined(_WIN32)
-        ok = MoveFileExW(stage.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+        ok = publish_capture_windows(stage, destination, true);
 #else
         std::filesystem::rename(stage, destination, ec);
         ok = !ec;
