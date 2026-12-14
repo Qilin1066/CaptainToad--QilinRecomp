@@ -13,6 +13,8 @@
 // overlay). Everything here runs on the main thread. Runtime code: no std::format.
 #pragma once
 
+#include "qilin/host/menu_shortcut.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -57,6 +59,7 @@ public:
     void notify(const std::string& text, uint64_t ms = 20000);
 
 private:
+    qilin::MenuShortcut menu_shortcut_;
     bool handle(const void* sdl_event);
     void toggle();
     void close();
@@ -71,6 +74,7 @@ private:
     void draw_frame_times();
     // The right stick's touch pointer, while it's on (handheld: the game draws none of its own).
     void draw_pointer(float x, float y);
+    bool capture_ready();
     void bind(const Binding& b);
     void overridden_note(const char* key);
 
