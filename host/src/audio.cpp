@@ -95,21 +95,23 @@ SDL_AudioStream* AudioOut::start_shared_stream(uint32_t on, unsigned channels, u
     // mode grants down to its driver's least (IAudioClient3) and the other systems' drivers likewise.
     // One that refuses it is opened with its own. (SDL_AUDIO_DEVICE_SAMPLE_FRAMES set by hand wins.)
     // (Billy Hatcher's.)
-    SDL_AudioStream* candidate = nullptr;
+    const auto start = [this](SDL_AudioStream* candidate) -> SDL_AudioStream* {
+        if (!candidate || paused_ || SDL_ResumeAudioStreamDevice(candidate)) return candidate;
+        const std::string error = SDL_GetError();
+        SDL_DestroyAudioStream(candidate);
+        SDL_SetError("%s", error.c_str());
+        return nullptr;
+    };
     if (latency_ms_ < kDefaultLatencyMs && !SDL_GetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES)) {
         SDL_AudioSpec own{};
         const int freq = SDL_GetAudioDeviceFormat(on, &own, nullptr) && own.freq > 0 ? own.freq : 48000;
         const int ms = std::clamp((int(latency_ms_) - 10) / 2, 2, 10);
         SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(freq * ms / 1000).c_str());
-        candidate = SDL_OpenAudioDeviceStream(on, &spec, feed_it, this);
+        SDL_AudioStream* candidate = SDL_OpenAudioDeviceStream(on, &spec, feed_it, this);
         SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
+        if (auto* started = start(candidate)) return started;
     }
-    if (!candidate) candidate = SDL_OpenAudioDeviceStream(on, &spec, feed_it, this);
-    if (!candidate || paused_ || SDL_ResumeAudioStreamDevice(candidate)) return candidate;
-    const std::string error = SDL_GetError();
-    SDL_DestroyAudioStream(candidate);
-    SDL_SetError("%s", error.c_str());
-    return nullptr;
+    return start(SDL_OpenAudioDeviceStream(on, &spec, feed_it, this));
 }
 
 void AudioOut::adopt_shared_stream(SDL_AudioStream* stream) {
