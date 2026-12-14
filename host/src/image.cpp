@@ -1,5 +1,6 @@
 // PNG files of RGBA8 pictures (image.hpp).
 #include "qilin/host/image.hpp"
+#include "qilin/host/capture.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -25,14 +26,32 @@ constexpr uint32_t kLargest = 16384;
 
 }  // namespace
 
+static size_t SDLCALL write_staged_png(void* context, const void* data, size_t size, SDL_IOStatus* status) {
+    const auto written = std::fwrite(data, 1, size, static_cast<std::FILE*>(context));
+    if (written != size) {
+        *status = SDL_IO_STATUS_ERROR;
+        SDL_SetError("Could not write complete PNG data");
+    }
+    return written;
+}
+
 bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint8_t* rgba, std::string& error) {
     if (width == 0 || height == 0 || width > kLargest || height > kLargest) return error = "an empty or too large picture", false;
-    SDL_Surface* s = SDL_CreateSurfaceFrom(static_cast<int>(width), static_cast<int>(height), SDL_PIXELFORMAT_RGBA32,
-                                           const_cast<uint8_t*>(rgba), static_cast<int>(width * 4));
+    if (!rgba) return error = "missing picture pixels", false;
+    const std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> s(SDL_CreateSurfaceFrom(static_cast<int>(width), static_cast<int>(height), SDL_PIXELFORMAT_RGBA32,
+                                           const_cast<uint8_t*>(rgba), static_cast<int>(width * 4)), SDL_DestroySurface);
     if (!s) return error = SDL_GetError(), false;
-    const bool ok = SDL_SavePNG(s, utf8(file).c_str());
-    if (!ok) error = SDL_GetError();
-    SDL_DestroySurface(s);
+    error.clear();
+    const bool ok = replace_capture(file, [&](std::FILE* staged) {
+        SDL_IOStreamInterface writer;
+        SDL_INIT_INTERFACE(&writer);
+        writer.write = write_staged_png;
+        auto* stream = SDL_OpenIO(&writer, staged);
+        const bool encoded = stream && SDL_SavePNG_IO(s.get(), stream, true) && std::ferror(staged) == 0;
+        if (!encoded) error = SDL_GetError();
+        return encoded;
+    });
+    if (!ok && error.empty()) error = "Could not publish PNG: " + utf8(file);
     return ok;
 }
 

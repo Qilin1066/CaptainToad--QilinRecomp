@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -19,6 +20,9 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
 
 // A unique basename for a capture, including a human-readable local timestamp.
 std::string capture_archive_name();
+
+// Write and close a sibling temporary before replacing the destination file.
+bool replace_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit);
 
 // A tar archive (ustar), written file by file. Only close() publishes a completed
 // archive, and it refuses to overwrite an existing archive. Closing ends all
