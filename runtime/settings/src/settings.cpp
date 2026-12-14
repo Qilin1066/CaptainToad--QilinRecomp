@@ -695,7 +695,9 @@ std::filesystem::path settings_file(const std::filesystem::path& folder) { retur
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     if (!s.save_allowed) return false;
-    return qilin::rt::write_file_atomically(settings_file(folder), settings_text(s));
+    const auto text = settings_text(s);
+    if (text.size() > qilin::settings_io::max_settings_bytes) return false;
+    return qilin::rt::write_file_atomically(settings_file(folder), text);
 }
 
 Loaded load_settings(const std::filesystem::path& folder) {
