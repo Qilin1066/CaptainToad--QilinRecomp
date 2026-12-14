@@ -1080,7 +1080,9 @@ bool Display::poll() {
     d.moved = false;
     d.polled = SDL_GetTicksNS();
     const SDL_WindowID window_id = SDL_GetWindowID(d.window);
+    SDL_MouseButtonFlags mouse_pressed = 0;
     const auto clear_focus_input = [&] {
+        mouse_pressed = 0;
         d.buttons = 0; d.stick_x = d.stick_y = 0;
         for (Impl::Pad& pad : d.pads) {
             pad.buttons = pad.analog_held = 0; pad.stick_x = pad.stick_y = 0;
@@ -1181,12 +1183,28 @@ bool Display::poll() {
         if (e.type == SDL_EVENT_MOUSE_WHEEL) d.wheel += e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
         if (e.type == SDL_EVENT_MOUSE_MOTION) {
             update_mouse(e.motion.x, e.motion.y);
+        } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+            SDL_MouseButtonFlags button = 0;
+            switch (e.button.button) {
+            case SDL_BUTTON_LEFT: button = SDL_BUTTON_LMASK; break;
+            case SDL_BUTTON_RIGHT: button = SDL_BUTTON_RMASK; break;
+            case SDL_BUTTON_MIDDLE: button = SDL_BUTTON_MMASK; break;
+            default: break;
+            }
+            if (button) {
+                // A button event includes its own aim even without motion.
+                // Keep a press that is already released when we read the
+                // held buttons at the end of the event queue.
+                update_mouse(e.button.x, e.button.y);
+                mouse_pressed |= button;
+            }
         } else if (e.type == SDL_EVENT_WINDOW_MOUSE_ENTER && SDL_GetMouseFocus() == d.window) {
             float x = 0, y = 0;
             SDL_GetMouseState(&x, &y);
             update_mouse(x, y);
         }
-        if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {  // (its motion stopped at the edge: the pointer would stay on there)
+        if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
+            mouse_pressed = 0;  // (its motion stopped at the edge: the pointer would stay on there)
             int w = 0, h = 0;
             SDL_GetWindowSizeInPixels(d.window, &w, &h);
             mouse_off_window(d.mouse_x, d.mouse_y, float(w), float(h), d.pic_w, d.pic_h);
@@ -1312,7 +1330,7 @@ bool Display::poll() {
         }
     }
     if (SDL_GetMouseFocus() == d.window) {
-        const SDL_MouseButtonFlags mouse = SDL_GetMouseState(nullptr, nullptr);
+        const SDL_MouseButtonFlags mouse = SDL_GetMouseState(nullptr, nullptr) | mouse_pressed;
         if (mouse & SDL_BUTTON_LMASK) b |= kPadClick;
         if (mouse & SDL_BUTTON_RMASK) b |= kPadMouseRight;
         if (mouse & SDL_BUTTON_MMASK) b |= kPadMouseMiddle;
