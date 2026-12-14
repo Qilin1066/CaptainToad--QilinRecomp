@@ -998,6 +998,15 @@ bool Display::poll() {
         rumble(false);
         d.moved = false;
     };
+    const auto update_mouse = [&](float x, float y) {
+        const float density = SDL_GetWindowPixelDensity(d.window);
+        const float pixel_x = x * density, pixel_y = y * density;
+        if (!std::isfinite(pixel_x) || !std::isfinite(pixel_y)) return;
+        d.mouse_x = pixel_x;
+        d.mouse_y = pixel_y;
+        d.moved = true;
+        d.others_used = d.polled;
+    };
     while (SDL_PollEvent(&e)) {
         if (!accepts_event(e, window_id)) continue;
         // Clear input even when focus returns before this poll drains the queue.
@@ -1057,20 +1066,23 @@ bool Display::poll() {
             continue;
         }
         if (d.hook && d.hook(&e)) continue;
-        if ((e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) || e.type == SDL_EVENT_MOUSE_MOTION ||
+        if ((e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) ||
             e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_WHEEL)
             d.others_used = d.polled;
         if (e.type == SDL_EVENT_MOUSE_WHEEL) d.wheel += e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
         if (e.type == SDL_EVENT_MOUSE_MOTION) {
-            const float density = SDL_GetWindowPixelDensity(d.window);
-            d.mouse_x = e.motion.x * density;
-            d.mouse_y = e.motion.y * density;
-            d.moved = true;
+            update_mouse(e.motion.x, e.motion.y);
+        } else if (e.type == SDL_EVENT_WINDOW_MOUSE_ENTER && SDL_GetMouseFocus() == d.window) {
+            float x = 0, y = 0;
+            SDL_GetMouseState(&x, &y);
+            update_mouse(x, y);
         }
         if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {  // (its motion stopped at the edge: the pointer would stay on there)
             int w = 0, h = 0;
             SDL_GetWindowSizeInPixels(d.window, &w, &h);
             mouse_off_window(d.mouse_x, d.mouse_y, float(w), float(h), d.pic_w, d.pic_h);
+            // A queued focus-lost event can clear ordinary motion before the leave is reported.
+            d.moved_unfocused = true;
             d.moved = true;
         }
     }
@@ -1147,9 +1159,10 @@ bool Display::poll() {
                 float tx = 0, ty = 0, pressure = 0;
                 WiiRemoteState::Dot& dot = pad.wii.dots[size_t(finger)];
                 dot = {};
-                if (SDL_GetGamepadTouchpadFinger(p, 0, finger, &down, &tx, &ty, &pressure) && down) {
-                    dot.x = uint16_t(std::lround(tx * 1023));
-                    dot.y = uint16_t(std::lround(ty * 767));
+                if (SDL_GetGamepadTouchpadFinger(p, 0, finger, &down, &tx, &ty, &pressure) && down &&
+                    std::isfinite(tx) && std::isfinite(ty)) {
+                    dot.x = uint16_t(std::lround(std::clamp(tx, 0.0f, 1.0f) * 1023));
+                    dot.y = uint16_t(std::lround(std::clamp(ty, 0.0f, 1.0f) * 767));
                     dot.size = 1;
                 }
             }
