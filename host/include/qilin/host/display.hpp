@@ -49,6 +49,8 @@ public:
     // The buttons held on all of them together and the mouse's left button
     // (PadButton bits), as of the last poll.
     uint32_t buttons() const;
+    // Physical mouse input also remains available to the settings controls.
+    uint32_t buttons_for_menu() const;
     // For more than one player: the controllers in the order each first had a
     // button pressed (a controller nobody touches never joins; one unplugged
     // leaves its slot reserved, so the other player does not change places). How many have joined, and one's

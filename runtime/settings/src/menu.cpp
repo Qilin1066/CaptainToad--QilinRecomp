@@ -372,7 +372,7 @@ void Menu::tick() {
     ImGuiIO& io = ImGui::GetIO();
     if (open_ && capture_ >= 0 && capture_ready()) {
         // A pad button pressed since it began sets the control (the mouse is the touch screen: not bindable).
-        const uint32_t held = display_.buttons() & ~kMouseBits;
+        const uint32_t held = display_.buttons_for_menu() & ~kMouseBits;
         const uint32_t fresh = held & ~capture_held_;
         capture_held_ &= held;  // let go, a button counts again
         if (fresh && pad_button_name(lowest_bit(fresh))) {
@@ -380,7 +380,7 @@ void Menu::tick() {
         }
     }
     // The mouse and the pad's navigation come back once the press that set a control is let go.
-    if (wait_release_ && display_.buttons() == 0) {
+    if (wait_release_ && display_.buttons_for_menu() == 0) {
         io.ConfigFlags = (io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad) & ~ImGuiConfigFlags_NoMouse;
         wait_release_ = false;
     }
@@ -643,7 +643,7 @@ void Menu::controls_page() {
             if (ImGui::SmallButton("Add")) {
                 capture_ = int(c);
                 capture_until_ = SDL_GetTicks() + kCaptureMs;
-                capture_held_ = display_.buttons() & ~kMouseBits;
+                capture_held_ = display_.buttons_for_menu() & ~kMouseBits;
                 note_.clear();
                 // The mouse and the pad's navigation are the control's to take until it's set.
                 io.ConfigFlags = (io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad) | ImGuiConfigFlags_NoMouse;
