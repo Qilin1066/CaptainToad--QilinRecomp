@@ -1,5 +1,6 @@
 // The settings file (settings.hpp). Runtime code: no std::format.
 #include "nx/settings/settings.hpp"
+#include "qilin/host/settings_storage.hpp"
 
 #include <sstream>
 #include <algorithm>
@@ -701,7 +702,8 @@ Loaded load_settings(const std::filesystem::path& folder) {
     const std::filesystem::path file = settings_file(folder);
     const std::string where = qilin::utf8_path(file);
     std::string text;
-    if (qilin::rt::read_file(file, text)) {
+    bool missing = false;
+    if (qilin::settings_io::read_text(file, text, missing)) {
         std::vector<std::string> errors, notes;
         int version = kFormatVersion;
         r.settings = parse_settings_keeping_going(text, errors, &notes, &version);
@@ -722,14 +724,13 @@ Loaded load_settings(const std::filesystem::path& folder) {
         }
         // A mistake (an edit, a setting from another version) needn't stop the game: the lines that read are kept,
         // the others go back to their defaults, the file as it was is kept beside it and a clean one written.
-        std::filesystem::path bad = file;
-        bad += ".bad";
-        const bool backed_up = qilin::rt::write_file_atomically(bad, text);
+        const auto bad = qilin::settings_io::keep_bad_copy(file, text);
+        const bool backed_up = !bad.empty();
         const bool kept = backed_up && save_settings(folder, r.settings);
         for (const std::string& e : errors) r.log.push_back("settings: " + where + ", " + e + ": left at its default");
         r.problems.push_back(std::string(kFileName) + ": " + std::to_string(errors.size()) +
                              (errors.size() == 1 ? " line" : " lines") + " didn't read and went back to the default" +
-                             (backed_up ? std::string(" (the old file is ") + kFileName + ".bad)" : std::string()) + ":");
+                             (backed_up ? std::string(" (the old file is ") + qilin::utf8_path(bad.filename()) + ")" : std::string()) + ":");
         if (!kept) {
             r.log.push_back("settings: could not repair " + where + " on disk");
             r.problems.push_back("  The settings file could not be repaired on disk.");
@@ -738,8 +739,7 @@ Loaded load_settings(const std::filesystem::path& folder) {
         if (errors.size() > 3) r.problems.push_back("  ... (the log has the rest)");
         return r;
     }
-    std::error_code exists_ec;
-    if (std::filesystem::exists(file, exists_ec) || exists_ec) {
+    if (!missing) {
         // There but unreadable (locked, no permission): played with the defaults, and the file isn't overwritten.
         r.settings = default_settings();
         r.writable = false;
