@@ -85,14 +85,18 @@ void check(VkResult r, const char* what) {
 
 namespace {
 
-bool has_extension(VkPhysicalDevice pd, const char* name) {
-    uint32_t n = 0;
-    vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, nullptr);
-    std::vector<VkExtensionProperties> ext(n);
-    vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, ext.data());
-    for (const auto& e : ext)
+bool has_extension(std::span<const VkExtensionProperties> extensions, const char* name) {
+    for (const auto& e : extensions)
         if (std::strcmp(e.extensionName, name) == 0) return true;
     return false;
+}
+
+std::vector<VkExtensionProperties> device_extensions(VkPhysicalDevice device) {
+    std::vector<VkExtensionProperties> extensions;
+    check(detail::enumerate(extensions, [&](uint32_t* count, VkExtensionProperties* entries) {
+        return vkEnumerateDeviceExtensionProperties(device, nullptr, count, entries);
+    }), "vkEnumerateDeviceExtensionProperties");
+    return extensions;
 }
 
 // What the renderer requires beyond 1.3's mandatory features: each is in
@@ -129,53 +133,29 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     app.pApplicationName = "Wii Play (WiiSports-WiiPlay--QilinRecomp)";
     app.apiVersion = VK_API_VERSION_1_3;
     std::vector<const char*> ext(instance_extensions.begin(), instance_extensions.end());
+    // What the instance offers: a missing extension is named, not a bare
+    // VK_ERROR_EXTENSION_NOT_PRESENT.
+    std::vector<VkExtensionProperties> offered;
+    check(detail::enumerate(offered, [](uint32_t* count, VkExtensionProperties* entries) {
+        return vkEnumerateInstanceExtensionProperties(nullptr, count, entries);
+    }), "vkEnumerateInstanceExtensionProperties");
+    const auto offers = [&](const char* name) { return has_extension(offered, name); };
 #if defined(QILIN_IOS)
-    // MoltenVK on its own: a missing extension is named, not a bare
-    // VK_ERROR_EXTENSION_NOT_PRESENT (as Toy Commander's).
-    {
-        uint32_t count = 0;
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
-        std::vector<VkExtensionProperties> offered(count);
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, offered.data());
-        offered.resize(count);
-        for (const char* name : ext) {
-            bool found = false;
-            for (const VkExtensionProperties& e : offered) found = found || std::strcmp(e.extensionName, name) == 0;
-            if (!found) die("Vulkan: the instance has no %s, which the window needs", name);
-        }
-    }
+    for (const char* name : ext)
+        if (!offers(name)) die("Vulkan: the instance has no %s, which the window needs", name);
 #endif
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
-#if defined(__APPLE__)
-    // MoltenVK is a portability implementation: through the Vulkan loader
-    // it's only listed if asked for. MoltenVK on its own (the macOS
-    // download's app, which carries its dylib and no loader) may not offer
-    // the loader's extension: asked for only if offered (as Toy Commander's).
-    {
-        uint32_t count = 0;
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
-        std::vector<VkExtensionProperties> offered(count);
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, offered.data());
-        offered.resize(count);
-        for (const VkExtensionProperties& e : offered)
-            if (std::strcmp(e.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0) {
-                ext.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
-                ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
-            }
+#if defined(__APPLE__) || defined(QILIN_IOS)
+    // Discover portability devices when the loader exposes this extension.
+    if (offers(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+        ext.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+        ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
     }
 #endif
     // What VK_EXT_swapchain_maintenance1 (Gpu::present_fences) needs of the instance, where it's offered.
     // QILIN_NO_PRESENT_FENCES=1 leaves it off (a driver that misbehaves with it).
     bool surface_maintenance = false;
     if (const char* off = std::getenv("QILIN_NO_PRESENT_FENCES"); want_swapchain && !(off && *off && *off != '0')) {
-        uint32_t count = 0;
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
-        std::vector<VkExtensionProperties> offered(count);
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, offered.data());
-        offered.resize(count);
-        const auto offers = [&](const char* name) {
-            return std::any_of(offered.begin(), offered.end(), [&](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
-        };
         surface_maintenance = offers(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) && offers(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
         if (surface_maintenance)
             for (const char* name : {VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME})
@@ -193,12 +173,13 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         if (surface_out) *surface_out = surface;
     }
 
-    // The first device with 1.3, the features, a queue for graphics (and the
-    // surface), preferring a discrete GPU, then an integrated one.
-    uint32_t n = 0;
-    vkEnumeratePhysicalDevices(g.instance, &n, nullptr);
-    std::vector<VkPhysicalDevice> devices(n);
-    vkEnumeratePhysicalDevices(g.instance, &n, devices.data());
+    // The first device with Vulkan 1.3, the required features, and one queue
+    // for graphics, compute and window presentation. Prefer a discrete GPU.
+    std::vector<VkPhysicalDevice> devices;
+    check(detail::enumerate(devices, [&](uint32_t* count, VkPhysicalDevice* entries) {
+        return vkEnumeratePhysicalDevices(g.instance, count, entries);
+    }), "vkEnumeratePhysicalDevices");
+    std::vector<VkExtensionProperties> selected_extensions;
     std::string rejected;
     int best_score = -1;
     for (VkPhysicalDevice pd : devices) {
@@ -221,7 +202,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             reject((std::string("no ") + missing->name).c_str());
             continue;
         }
-        if (want_swapchain && !has_extension(pd, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+        auto candidate_extensions = want_swapchain ? device_extensions(pd) : std::vector<VkExtensionProperties>{};
+        if (want_swapchain && !has_extension(candidate_extensions, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
             reject("no swapchain");
             continue;
         }
@@ -229,15 +211,17 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, nullptr);
         std::vector<VkQueueFamilyProperties> qs(qn);
         vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, qs.data());
+        constexpr VkQueueFlags required_queue = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
         int family = -1;
         for (uint32_t i = 0; i < qn && family < 0; ++i) {
-            if (!(qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
-            VkBool32 present = VK_TRUE;
-            if (surface) vkGetPhysicalDeviceSurfaceSupportKHR(pd, i, surface, &present);
+            if ((qs[i].queueFlags & required_queue) != required_queue) continue;
+            // A family the query fails for (a lost surface, a driver's error) can't be shown to.
+            VkBool32 present = surface ? VK_FALSE : VK_TRUE;
+            if (surface && vkGetPhysicalDeviceSurfaceSupportKHR(pd, i, surface, &present) != VK_SUCCESS) present = VK_FALSE;
             if (present) family = static_cast<int>(i);
         }
         if (family < 0) {
-            reject("no queue that draws and presents");
+            reject(surface ? "no queue for graphics, compute and presentation" : "no queue for graphics and compute");
             continue;
         }
         g.usable.push_back(p.deviceName);
@@ -250,12 +234,14 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             g.physical = pd;
             g.family = static_cast<uint32_t>(family);
             g.properties = p;
+            selected_extensions.swap(candidate_extensions);
         }
     }
     if (!g.physical)
         die("no GPU here has what the renderer needs (Vulkan 1.3 with dynamic rendering and synchronization2)%s",
             rejected.empty() ? ": no Vulkan devices at all" : rejected.c_str());
     g.name = g.properties.deviceName;
+    if (!want_swapchain) selected_extensions = device_extensions(g.physical);
     if (!g_preferred.empty() && g.name != g_preferred)
         std::fprintf(stderr, "the settings' graphics device \"%s\" isn't here: using %s\n", g_preferred.c_str(), g.name.c_str());
     vkGetPhysicalDeviceMemoryProperties(g.physical, &g.memory);
@@ -337,8 +323,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     VkPhysicalDevicePresentWaitFeaturesKHR fwait{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
     {
         const char* off = std::getenv("QILIN_NO_PRESENT_WAIT");
-        if (want_swapchain && !(off && *off && *off != '0') && has_extension(g.physical, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
-            has_extension(g.physical, VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
+        if (want_swapchain && !(off && *off && *off != '0') && has_extension(selected_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
+            has_extension(selected_extensions, VK_KHR_PRESENT_WAIT_EXTENSION_NAME)) {
             fid.pNext = &fwait;
             VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fid};
             vkGetPhysicalDeviceFeatures2(g.physical, &q);
@@ -353,7 +339,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     }
     // Optional: a fence for each present (see Gpu::present_fences).
     VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT fsm1{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
-    if (surface_maintenance && has_extension(g.physical, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
+    if (surface_maintenance && has_extension(selected_extensions, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fsm1};
         vkGetPhysicalDeviceFeatures2(g.physical, &q);
         if (fsm1.swapchainMaintenance1) {
@@ -365,7 +351,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     }
     // Optional: clip space depth -1..1 (see Gpu::depth_clip_control).
     VkPhysicalDeviceDepthClipControlFeaturesEXT fdcc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
-    if (has_extension(g.physical, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) {
+    if (has_extension(selected_extensions, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fdcc};
         vkGetPhysicalDeviceFeatures2(g.physical, &q);
         if (fdcc.depthClipControl) {
@@ -385,8 +371,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     // logic op states only.
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT feds3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT feds2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
-    if (!turned_off("QILIN_NO_DYNAMIC_STATE3") && has_extension(g.physical, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
-        const bool has2 = has_extension(g.physical, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
+    if (!turned_off("QILIN_NO_DYNAMIC_STATE3") && has_extension(selected_extensions, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+        const bool has2 = has_extension(selected_extensions, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
         VkPhysicalDeviceExtendedDynamicState3FeaturesEXT have3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
         VkPhysicalDeviceExtendedDynamicState2FeaturesEXT have2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT};
         have3.pNext = has2 ? &have2 : nullptr;
@@ -436,7 +422,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     // Optional: the vertex layout set per draw (see Gpu::dynamic_vertex_input).
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT fvid{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
     if (!turned_off("QILIN_NO_VERTEX_INPUT_DYNAMIC") &&
-        has_extension(g.physical, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME)) {
+        has_extension(selected_extensions, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME)) {
         VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fvid};
         vkGetPhysicalDeviceFeatures2(g.physical, &q);
         if (fvid.vertexInputDynamicState) {
@@ -449,8 +435,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     // Optional: pipelines linked from parts (see Gpu::graphics_pipeline_library).
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT fgpl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     {
-        if (!turned_off("QILIN_NO_GPL") && has_extension(g.physical, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
-            has_extension(g.physical, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+        if (!turned_off("QILIN_NO_GPL") && has_extension(selected_extensions, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+            has_extension(selected_extensions, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
             VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fgpl};
             vkGetPhysicalDeviceFeatures2(g.physical, &q);
             if (fgpl.graphicsPipelineLibrary) {
@@ -468,7 +454,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         }
     }
 #if defined(__APPLE__)
-    if (has_extension(g.physical, "VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
+    if (has_extension(selected_extensions, "VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
 #endif
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2};
     dci.queueCreateInfoCount = 1;
