@@ -681,6 +681,9 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
     if (!installed.ok()) return finish(install_failure(installed.text, device.name) + kSeeLog, true, true);
     if (transfer) {
         step_ = Step::Copying;
+        const auto transfer_fingerprint = ios::transfer_contents(*transfer, &cancel_);
+        if (cancel_) return finish("The copy was stopped.", true, false);
+        if (!transfer_fingerprint) return finish(transfer_fingerprint.error(), true, false);
         const fs::path json = here / "documents.json";
         fs::remove(json, ec);
         const Ran there = run_tool("/usr/bin/xcrun", {"devicectl", "device", "info", "files", "--device", device.identifier, "--domain-type",
@@ -689,7 +692,7 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
                                    here, env, log);
         const std::vector<ios::RemoteFile> remote = there.ok() ? ios::parse_remote_files(read_file(json).value_or("")) : std::vector<ios::RemoteFile>{};
         fs::remove(json, ec);
-        const bool previously_copied = same_target && ios::matches_transfer(*before, transfer->fingerprint);
+        const bool previously_copied = same_target && ios::matches_transfer(*before, *transfer_fingerprint);
         if (!previously_copied && before && before->device == device.identifier && before->bundle_id == bundle &&
             !before->transfer_fingerprint.empty()) {
             // A failed transfer may already have replaced files from the old one.
@@ -729,8 +732,13 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
         const auto final_plan = ios::plan_transfer(disc_);
         if (!final_plan || final_plan->fingerprint != transfer->fingerprint)
             return finish("The game files changed during the transfer. Choose them again and retry.", true, false);
+        const auto final_fingerprint = ios::transfer_contents(*final_plan, &cancel_);
+        if (cancel_) return finish("The copy was stopped.", true, false);
+        if (!final_fingerprint) return finish(final_fingerprint.error(), true, false);
+        if (*final_fingerprint != *transfer_fingerprint)
+            return finish("The game files changed during the transfer. Choose them again and retry.", true, false);
         record.disc = selected_disc;
-        record.transfer_fingerprint = transfer->fingerprint;
+        record.transfer_fingerprint = *transfer_fingerprint;
     } else {
         record.disc = before->disc;
         record.transfer_fingerprint = before->transfer_fingerprint;

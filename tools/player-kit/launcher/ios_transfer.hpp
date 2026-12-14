@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -107,6 +108,20 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
     }
     plan.fingerprint = fingerprint.hex();
     return plan;
+}
+
+// Layout and timestamps alone cannot tell whether an existing device copy
+// is current. Stream the contents through the same hash used by desktop builds.
+inline std::expected<std::string, std::string> transfer_contents(
+    const TransferPlan& plan, const std::atomic<bool>* cancel = nullptr) {
+    Sha256 fingerprint;
+    fingerprint.add(plan.fingerprint);
+    for (const auto& file : plan.files) {
+        const auto contents = sha256_file(file.source, cancel);
+        if (!contents) return std::unexpected(contents.error());
+        fingerprint.add(*contents);
+    }
+    return fingerprint.hex();
 }
 
 }  // namespace qilin::launcher::ios

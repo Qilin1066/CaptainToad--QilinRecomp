@@ -163,7 +163,18 @@ void test_ios_transfer(const fs::path& top) {
           directory->files[0].destination == "iPad data/sub folder/game.bin");
     if (directory) {
         const auto before = fs::last_write_time(datafile);
+        const auto original_transfer = ios::transfer_contents(*directory);
+        CHECK(original_transfer && ios::transfer_contents(*directory) == original_transfer);
         put(datafile, "patch");
+        fs::last_write_time(datafile, before);
+        const auto same_metadata = ios::plan_transfer(folder);
+        CHECK(same_metadata && same_metadata->fingerprint == directory->fingerprint);
+        if (same_metadata && original_transfer) {
+            const auto changed_contents = ios::transfer_contents(*same_metadata);
+            CHECK(changed_contents && *changed_contents != *original_transfer);
+            std::atomic<bool> stopped{true};
+            CHECK(!ios::transfer_contents(*same_metadata, &stopped));
+        }
         fs::last_write_time(datafile, before + std::chrono::seconds(10));
         const auto changed = ios::plan_transfer(folder);
         CHECK(changed && changed->total == directory->total && changed->fingerprint != directory->fingerprint);
