@@ -166,16 +166,22 @@ public final class LauncherActivity extends Activity {
         copying = true; update();
         status.setText(request == IMPORT ? "Copying the game…" : "Exporting log…");
         new Thread(() -> {
-            File temporary = new File(gameFolder(this).getParentFile(), "disc.importing");
             try {
                 if (request == IMPORT) {
-                    delete(temporary);
-                    copyTree(uri, DocumentsContract.getTreeDocumentId(uri), temporary, 0);
-                    if (!complete(temporary))
-                        throw new IOException("Choose your extracted game folder containing exefs/main, exefs/sdk and romfs.");
-                    DeviceBuild.checkDisc(this, temporary);
-                    delete(gameFolder(this));
-                    if (!temporary.renameTo(gameFolder(this))) throw new IOException("Cannot keep the copied game.");
+                    DeviceBuild.importImage(this, () -> {
+                        File temporary = new File(gameFolder(this).getParentFile(), "disc.importing");
+                        try {
+                            delete(temporary);
+                            copyTree(uri, DocumentsContract.getTreeDocumentId(uri), temporary, 0);
+                            if (!complete(temporary))
+                                throw new IOException("Choose your extracted game folder containing exefs/main, exefs/sdk and romfs.");
+                            DeviceBuild.checkDisc(this, temporary);
+                            delete(gameFolder(this));
+                            if (!temporary.renameTo(gameFolder(this))) throw new IOException("Cannot keep the copied game.");
+                        } finally {
+                            delete(temporary);
+                        }
+                    });
                 } else if (request == EXPORT_LOG) {
                     try (InputStream in = new FileInputStream(logFile());
                          OutputStream out = getContentResolver().openOutputStream(uri)) {
@@ -186,7 +192,6 @@ public final class LauncherActivity extends Activity {
                 }
                 runOnUiThread(() -> { copying = false; update(); });
             } catch (Exception e) {
-                if (request == IMPORT) delete(temporary);
                 runOnUiThread(() -> { copying = false; update(); message("Could not complete the copy", e.toString()); });
             }
         }, "disc-copy").start();

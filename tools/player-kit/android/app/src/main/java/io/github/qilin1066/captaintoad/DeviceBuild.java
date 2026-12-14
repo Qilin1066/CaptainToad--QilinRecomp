@@ -9,9 +9,13 @@ import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.FileVisitResult;
+import java.nio.file.LinkOption;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
@@ -42,7 +46,8 @@ final class DeviceBuild {
     static File library(Context context) { return work(context).resolve("libmain.so").toFile(); }
 
     private static String kitId(Context context) {
-        return Long.toString(new File(context.getApplicationInfo().sourceDir).lastModified());
+        File apk = new File(context.getApplicationInfo().sourceDir);
+        return apk.getPath() + ":" + apk.length() + ":" + apk.lastModified();
     }
 
     private static String inputId(Context context) {
@@ -61,23 +66,38 @@ final class DeviceBuild {
     static boolean ready(Context context) {
         if (!installed(context)) return true;
         try {
-            return library(context).length() > 0 &&
+            File built = library(context);
+            return DeviceRecipe.identityFile(context).exists() && built.isFile() && built.length() > 0 &&
                    readText(work(context).resolve("complete")).equals(inputId(context));
         } catch (IOException e) {
             return false;
         }
     }
 
+    private static boolean kitComplete(Path kit) {
+        return presentFile(kit.resolve("runtime.a")) && presentFile(kit.resolve("builtins.a")) &&
+               presentFile(kit.resolve("sysroot/usr/lib").resolve(TRIPLE).resolve("33/crtbegin_so.o")) &&
+               Files.isDirectory(kit.resolve("sysroot/usr/include/c++/v1")) &&
+               Files.isDirectory(kit.resolve("clang/include")) && Files.isDirectory(kit.resolve("include"));
+    }
+
+    private static boolean presentFile(Path path) {
+        File file = path.toFile();
+        return file.isFile() && file.length() > 0;
+    }
+
     private static void unpack(Context context, Path kit) throws IOException {
         Path marker = kit.resolve("apk-version");
         String version = kitId(context);
-        if (Files.isRegularFile(marker) && readText(marker).equals(version)) return;
-        Files.deleteIfExists(marker);
+        if (presentFile(marker) && readText(marker).equals(version) && kitComplete(kit)) return;
+        // An interrupted extraction or an APK update can leave files the new kit no longer supplies.
+        clearTree(kit);
         try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(
                 context.getAssets().open("device-kit.zip")))) {
             for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
                 Path output = kit.resolve(entry.getName()).normalize();
-                if (!output.startsWith(kit)) throw new IOException("Invalid path in the compiler kit");
+                if (!output.startsWith(kit) || output.equals(marker) || output.equals(kit))
+                    throw new IOException("Invalid path in the compiler kit");
                 if (entry.isDirectory()) Files.createDirectories(output);
                 else {
                     Files.createDirectories(output.getParent());
@@ -85,6 +105,7 @@ final class DeviceBuild {
                 }
             }
         }
+        if (!kitComplete(kit)) throw new IOException("The compiler kit is incomplete. Reinstall the app.");
         writeText(marker, version);
     }
 
@@ -102,12 +123,29 @@ final class DeviceBuild {
         process.environment().put("QILIN_SHADER_TRANSLATOR", tool(context, "qilin_shader_xlate").getPath());
         process.redirectErrorStream(true);
         process.redirectOutput(ProcessBuilder.Redirect.appendTo(log(context)));
-        Process child = process.start();
+        Files.write(log(context).toPath(), ("\n" + stage + "\n").getBytes(StandardCharsets.UTF_8),
+            StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        Process child;
+        try {
+            child = process.start();
+        } catch (IOException e) {
+            throw new IOException(stage + " could not start: " + e.getMessage(), e);
+        }
         try {
             int code = child.waitFor();
             if (code != 0) throw new IOException(stage + " failed (" + code + "). See the build log.");
         } catch (InterruptedException e) {
             child.destroyForcibly();
+            // Keep the job directory and lock until the native process has actually stopped.
+            for (;;) {
+                try {
+                    child.waitFor();
+                    break;
+                } catch (InterruptedException repeated) {
+                    e.addSuppressed(repeated);
+                }
+            }
+            Thread.currentThread().interrupt();
             throw e;
         }
     }
@@ -116,23 +154,63 @@ final class DeviceBuild {
         DeviceRecipe.checkDisc(context, work(context), disc);
     }
 
-    static void build(Context context, Consumer<String> progress) throws IOException, InterruptedException {
-        Path root = work(context);
+    interface LockedOperation {
+        void run() throws IOException, InterruptedException;
+    }
+
+    private static void withBuildLock(Path root, LockedOperation operation) throws IOException, InterruptedException {
         try (FileChannel channel = FileChannel.open(root.resolve("build.lock"),
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE);
              FileLock lock = channel.tryLock()) {
-            if (lock == null) throw new IOException("A build is already running.");
-            buildLocked(context, root, progress);
+            if (lock == null) throw new IOException("A build or game import is already running.");
+            operation.run();
         } catch (OverlappingFileLockException e) {
-            throw new IOException("A build is already running.", e);
+            throw new IOException("A build or game import is already running.", e);
         }
     }
 
-    private static void clearJob(Path stage) throws IOException {
-        if (!Files.isDirectory(stage)) return;
-        try (Stream<Path> files = Files.walk(stage)) {
-            for (Path file : files.sorted(java.util.Comparator.reverseOrder()).collect(Collectors.toList()))
-                Files.deleteIfExists(file);
+    static void importImage(Context context, LockedOperation operation) throws IOException, InterruptedException {
+        Path root = work(context);
+        withBuildLock(root, () -> {
+            operation.run();
+            // A replacement can have the same length and file timestamps as the old image.
+            Files.deleteIfExists(root.resolve("complete"));
+        });
+    }
+
+    static void build(Context context, Consumer<String> progress) throws IOException, InterruptedException {
+        Path root = work(context);
+        withBuildLock(root, () -> {
+            if (!ready(context)) buildLocked(context, root, progress);
+        });
+    }
+
+    private static void clearTree(Path root) throws IOException {
+        if (Files.notExists(root, LinkOption.NOFOLLOW_LINKS)) return;
+        Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+            @Override public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                Files.delete(file);
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override public FileVisitResult postVisitDirectory(Path directory, IOException error) throws IOException {
+                if (error != null) throw error;
+                Files.delete(directory);
+                return FileVisitResult.CONTINUE;
+            }
+        });
+    }
+
+    private static final class BuildJob implements AutoCloseable {
+        private final Path stage;
+
+        BuildJob(Path stage) throws IOException {
+            clearTree(stage);
+            this.stage = Files.createDirectory(stage);
+        }
+
+        @Override public void close() throws IOException {
+            clearTree(stage);
         }
     }
 
@@ -141,16 +219,14 @@ final class DeviceBuild {
         Path kit = root.resolve("kit");
         Path done = root.resolve("complete");
         String input = inputId(context);
-        Files.deleteIfExists(done);
         writeText(log(context).toPath(), "Preparing the game on this device\n");
+        File disc = DeviceRecipe.input(context);
+        progress.accept("Checking your game image…");
+        checkDisc(context, disc);
         progress.accept("Preparing compiler files…");
         unpack(context, kit);
-        File disc = DeviceRecipe.input(context);
-        checkDisc(context, disc);
-        Path stage = root.resolve("job");
-        clearJob(stage);
-        Files.createDirectory(stage);
-        try {
+        try (BuildJob job = new BuildJob(root.resolve("job"))) {
+            Path stage = job.stage;
             Path generated = Files.createDirectory(stage.resolve("generated"));
             progress.accept("Recompiling your game image…");
             DeviceRecipe.generate(context, disc, kit, stage, generated);
@@ -196,11 +272,12 @@ final class DeviceBuild {
             if (!input.equals(inputId(context))) throw new IOException("The game image changed during compilation.");
             if (Files.size(output) == 0 || !output.toFile().setReadOnly())
                 throw new IOException("Could not make the game runtime read-only.");
+            Path receipt = stage.resolve("complete");
+            writeText(receipt, input);
+            Files.deleteIfExists(done);
             Files.move(output, library(context).toPath(), StandardCopyOption.REPLACE_EXISTING,
                 StandardCopyOption.ATOMIC_MOVE);
-            writeText(done, input);
-        } finally {
-            clearJob(stage);
+            Files.move(receipt, done, StandardCopyOption.ATOMIC_MOVE);
         }
     }
 }
