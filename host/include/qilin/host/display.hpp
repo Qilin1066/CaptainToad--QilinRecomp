@@ -211,7 +211,7 @@ MergedControllers merge_controllers(const std::vector<MergingPad>& pads, uint64_
 // acceleration over a quarter of gravity from where it last lay still (`rest`, which then follows it).
 // One at rest reads under both, with its sensors' noise.
 struct RemoteRest { bool known = false; float accel[3] = {0, 0, 0}; };
-bool remote_moving(RemoteRest& rest, const MotionReading& now);
+bool remote_moving(RemoteRest& rest, const MotionReading& now, bool gyro_sample = true);
 
 // The mouse left a w x h window (pixels) from (x, y): it's taken to point past the window's edge
 // nearest that, by a quarter of the picture's size (pic_w x pic_h) more, so off the picture
