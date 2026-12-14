@@ -912,11 +912,29 @@ bool use_controller_db(const char* folder) {
 std::string controller_key(const std::string& family, const char* path, const std::vector<std::string>& open,
                            const std::map<std::string, std::string>& last_paths) {
     const auto unused = [&](const std::string& key) { return std::find(open.begin(), open.end(), key) == open.end(); };
-    const std::string numbered = family + ":";
+    const auto key_family = [](std::string_view key) -> std::string_view {
+        const auto split = key.rfind(':');
+        if (split == key.npos) return {};
+        const auto index = key.substr(split + 1);
+        if (index.empty() || index.find_first_not_of("0123456789") != index.npos) return {};
+        return key.substr(0, split);
+    };
+    const auto model_end = family.find(':');
+    const auto model = std::string_view(family).substr(0, model_end == family.npos ? 0 : model_end + 1);
+    const auto identity = std::string_view(family).substr(model.size());
+    const auto anonymous = [&](std::string_view identifier) {
+        return identifier.starts_with("n:") || (model == "wii:" && identifier.starts_with("p:"));
+    };
+    const bool known_serial = identity.starts_with("s:");
+    const std::string* remembered = nullptr;
+    unsigned remembered_count = 0;
+    for (const auto& [key, last] : last_paths) {
+        if (key_family(key) == family) {
+            remembered = &key;
+            ++remembered_count;
+        }
+    }
     if (path && *path) {
-        // Keep exact family and path matches ahead of all compatibility lookups.
-        for (const auto& [key, last] : last_paths)
-            if (last == path && key.starts_with(numbered) && unused(key)) return key;
         const auto same_path = [path](std::string_view last) {
 #if defined(_WIN32)
             // SDL's Windows HID paths can vary in ASCII case. Preserve case on POSIX.
@@ -928,54 +946,46 @@ std::string controller_key(const std::string& family, const char* path, const st
             return last == path;
 #endif
         };
-        const auto unique_on_path = [&](const auto& compatible) -> const std::string* {
-            const std::string* match = nullptr;
-            for (const auto& [key, last] : last_paths) {
-                if (!compatible(key) || !same_path(last) || !unused(key)) continue;
-                if (match) return nullptr;
-                match = &key;
-            }
-            return match;
+        const auto other_serial = [&](const auto& entry) {
+            const auto saved = key_family(entry.first);
+            return saved != family && saved.starts_with(model) && saved.substr(model.size()).starts_with("s:") &&
+                   same_path(entry.second);
         };
-        if (const auto* key = unique_on_path([&](const std::string& key) { return key.starts_with(numbered); }))
-            return *key;
-        // A driver can change a display name or report a serial only on some
-        // opens. Reuse the transport's anonymous binding within the same model,
-        // but never equate two different known serial numbers.
-        const auto model_end = family.find(':');
-        if (model_end != std::string::npos) {
-            const std::string_view model(family.data(), model_end + 1);
-            const std::string_view identity = std::string_view(family).substr(model.size());
-            const auto compatible = [&](std::string_view key) {
-                if (!key.starts_with(model)) return false;
-                const auto saved = key.substr(model.size());
-                const bool anonymous = identity.starts_with("n:") || (model == "wii:" && identity.starts_with("p:"));
-                const bool saved_anonymous = saved.starts_with("n:") || (model == "wii:" && saved.starts_with("p:"));
-                return anonymous || saved_anonymous;
-            };
-            const bool other_serial = identity.starts_with("s:") &&
-                std::any_of(last_paths.begin(), last_paths.end(), [&](const auto& entry) {
-                    const std::string_view key(entry.first);
-                    return key.starts_with(model) && key.substr(model.size()).starts_with("s:") &&
-                           !key.starts_with(numbered) && same_path(entry.second);
-                });
-            if (!other_serial)
-                if (const auto* key = unique_on_path(compatible)) return *key;
-        }
-    }
-    // A known anonymous device is identified by its transport path. Do not give
-    // its key to a controller arriving on an unknown path. A unique serial can
-    // follow the same controller to another port.
-    bool reserve_paths = family.find(":n:") != std::string::npos;
-    if (!reserve_paths) {
-        unsigned remembered = 0;
+        const bool allow_compatible = !model.empty() &&
+            (!known_serial || !std::any_of(last_paths.begin(), last_paths.end(), other_serial));
+        const std::string* match = nullptr;
+        unsigned best_rank = 0;
+        unsigned matches = 0;
         for (const auto& [key, last] : last_paths) {
-            if (key.starts_with(numbered) && ++remembered == 2) {
-                reserve_paths = true;
-                break;
+            const auto saved = key_family(key);
+            if (saved.empty() || !same_path(last)) continue;
+            unsigned rank = 0;
+            if (saved == family) {
+                rank = last == path ? 3 : 2;
+            } else if (allow_compatible && saved.starts_with(model) &&
+                       (anonymous(identity) || anonymous(saved.substr(model.size())))) {
+                rank = 1;
             }
+            if (rank == 0 || rank < best_rank) continue;
+            if (rank > best_rank) {
+                best_rank = rank;
+                matches = 0;
+            }
+            match = &key;
+            ++matches;
         }
+        // Equal matches cannot identify a device. An occupied match also
+        // cannot be reassigned to a different controller on the same path.
+        if (matches == 1 && unused(*match)) return *match;
     }
+
+    // A single explicitly identified controller can move to a new port
+    // without changing its key, even if its saved slot number is not zero.
+    if (known_serial && remembered_count == 1 && unused(*remembered)) return *remembered;
+
+    // Unknown anonymous paths and duplicate serials get an unreserved key.
+    const bool reserve_paths = anonymous(identity) || remembered_count > 1;
+    const std::string numbered = family + ":";
     for (unsigned index = 0;; ++index) {
         std::string key = numbered + std::to_string(index);
         if (unused(key) && (!reserve_paths || !last_paths.contains(key))) return key;
