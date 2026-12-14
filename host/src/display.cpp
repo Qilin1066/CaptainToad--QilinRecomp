@@ -1146,8 +1146,6 @@ bool Display::poll() {
         // Clear input even when focus returns before this poll drains the queue.
         if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND)
             accepts_presses = false;
-        else if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_DID_ENTER_FOREGROUND)
-            accepts_presses = focused();
         if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) clear_focus_input();
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
         // A new size, or a display with another mode or scale (moved, or changed under it): a new swapchain.
@@ -1176,9 +1174,20 @@ bool Display::poll() {
         }
 #endif
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) list_controllers();  // say why it isn't used
-        if (e.type == SDL_EVENT_GAMEPAD_ADDED) {
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_DID_ENTER_FOREGROUND)
+            accepts_presses = focused();
+        if (e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMAPPED) {
             // Free stale identities before a reconnected controller gets its key.
             d.close_disconnected_pads();
+            if (e.type == SDL_EVENT_GAMEPAD_REMAPPED) {
+                for (Impl::Pad& pad : d.pads) {
+                    if (pad.id != e.gdevice.which) continue;
+                    // Buffered presses and hysteresis belong to the old mapping.
+                    pad.tapped = pad.trigger_tap_l = pad.trigger_tap_r = 0;
+                    pad.analog_held = 0;
+                    break;
+                }
+            }
             d.open_pad(e.gdevice.which);
         }
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
@@ -1224,13 +1233,19 @@ bool Display::poll() {
                 }
             }
         }
-        if ((e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) ||
-            e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_WHEEL)
+        if (accepts_presses && ((e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN))
             d.others_used = d.polled;
-        if (e.type == SDL_EVENT_MOUSE_WHEEL) d.wheel += e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+        if (e.type == SDL_EVENT_MOUSE_WHEEL && accepts_presses) {
+            const float delta = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+            const float scroll = d.wheel + delta;
+            if (std::isfinite(scroll)) {
+                d.wheel = scroll;
+                d.others_used = d.polled;
+            }
+        }
         if (e.type == SDL_EVENT_MOUSE_MOTION) {
-            update_mouse(e.motion.x, e.motion.y);
-        } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+            update_mouse(e.motion.x, e.motion.y, accepts_presses);
+        } else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && accepts_presses) {
             SDL_MouseButtonFlags button = 0;
             switch (e.button.button) {
             case SDL_BUTTON_LEFT: button = SDL_BUTTON_LMASK; break;
@@ -1248,7 +1263,7 @@ bool Display::poll() {
         } else if (e.type == SDL_EVENT_WINDOW_MOUSE_ENTER && SDL_GetMouseFocus() == d.window) {
             float x = 0, y = 0;
             SDL_GetMouseState(&x, &y);
-            update_mouse(x, y);
+            update_mouse(x, y, accepts_presses);
         }
         if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) {
             mouse_pressed = 0;  // (its motion stopped at the edge: the pointer would stay on there)
