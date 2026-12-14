@@ -217,6 +217,7 @@ struct Display::Impl {
         WiiRemoteState wii;
         bool gyro = false;
         bool rumbling = false;
+        bool awaiting_release = false;
         bool pressed = false;  // a button seen since it was opened (said once; it has joined)
         uint64_t used = 0;     // when last in use (SDL_GetTicksNS; 0: not yet)
         RemoteRest rest;       // a real Wii Remote: where it last lay still
@@ -224,6 +225,7 @@ struct Display::Impl {
     };
     std::vector<Pad> pads;                // every controller, as opened
     uint64_t next_pad_scan = 0;
+    bool pad_topology_changed = false;
     uint64_t others_used = 0;  // the keyboard and mouse: when last in use
     uint64_t polled = 0;       // the last poll (SDL_GetTicksNS)
     // Every controller together: which real Wii Remote is played, and whose motion is read (pad indices; -1: none).
@@ -284,12 +286,13 @@ struct Display::Impl {
         entry.wii.nunchuk = entry.wii.present && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL_L);
         if (entry.wii.nunchuk) SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_ACCEL_L, true);
         if (entry.state.motion) say("controllers: its motion sensors are on");
+        entry.pressed = std::find(joined.begin(), joined.end(), key) != joined.end();
         pads.push_back(std::move(entry));
-        update_player_lights();
+        pad_topology_changed = true;
         const char* name = SDL_GetGamepadName(pad);
         say("controllers: \"%s\" connected (press a button to check it)", name ? name : "a controller");
     }
-    void close_pad(SDL_JoystickID id, bool reassign = true) {
+    void close_pad(SDL_JoystickID id) {
         for (size_t i = 0; i < pads.size(); ++i)
             if (pads[i].id == id) {
                 const char* name = SDL_GetGamepadName(pads[i].pad);
@@ -297,29 +300,28 @@ struct Display::Impl {
                 SDL_RumbleGamepad(pads[i].pad, 0, 0, 0);
                 SDL_CloseGamepad(pads[i].pad);
                 pads.erase(pads.begin() + static_cast<std::ptrdiff_t>(i));
-                if (reassign) {
-                    fill_automatic_places();
-                    update_player_lights();
-                }
+                pad_topology_changed = true;
                 return;
             }
     }
     void close_disconnected_pads() {
-        bool removed = false;
         for (size_t i = pads.size(); i > 0;) {
             --i;
-            if (SDL_GamepadConnected(pads[i].pad)) continue;
-            close_pad(pads[i].id, false);
-            removed = true;
+            if (!SDL_GamepadConnected(pads[i].pad)) close_pad(pads[i].id);
         }
-        if (!removed) return;
-        fill_automatic_places();
-        update_player_lights();
     }
+
     void refresh_gamepads(bool force_scan) {
         close_disconnected_pads();
         if (force_scan || SDL_GetTicks() >= next_pad_scan) open_all_pads();
+        // A remove and add can describe the same controller changing modes.
+        // Give it a chance to reclaim its identity before filling vacancies.
+        if (!pad_topology_changed) return;
+        pad_topology_changed = false;
+        fill_automatic_places();
+        update_player_lights();
     }
+
     void open_all_pads() {
         next_pad_scan = SDL_GetTicks() + 1000;
         int n = 0;
@@ -1229,7 +1231,9 @@ bool Display::poll() {
             pad.used = d.polled;
         }
         b |= held;
-        if (!pad.pressed && (held || pad.wii.buttons)) {
+        const bool join_pressed = (held || pad.wii.buttons);
+        if (!join_pressed) pad.awaiting_release = false;
+        if (!pad.pressed && !pad.awaiting_release && join_pressed) {
             pad.pressed = true;
             d.join_pad(pad);
             say("controllers: \"%s\" works (buttons 0x%x)", SDL_GetGamepadName(p) ? SDL_GetGamepadName(p) : "the controller", held);
@@ -1361,7 +1365,10 @@ float Display::take_wheel() {
 void Display::reset_player_order() {
     rumble(false);
     impl_->joined.clear();
-    for (auto& pad : impl_->pads) pad.pressed = false;
+    for (auto& pad : impl_->pads) {
+        pad.pressed = false;
+        pad.awaiting_release = pad.buttons || pad.wii.buttons;
+    }
     impl_->update_player_lights();
 }
 bool Display::pad_connected(int place) const { return impl_->pad_at(place) != nullptr; }
