@@ -300,6 +300,16 @@ void AudioOut::set_paused(bool paused) {
     fed_at_ = pushed_at_ = std::chrono::steady_clock::now();
     feeds_seen_ = feeds_.load(std::memory_order_relaxed);
     if (!stream_ || (!paused && failed_.load(std::memory_order_acquire))) return;
+    if (!paused) {
+        SDL_AudioSpec device{};
+        int frames = 0;
+        if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &frames) && device.freq > 0 && frames > 0) {
+            const StreamLock stream_lock(stream_);
+            if (!stream_lock) { mark_failed("cannot lock the audio stream"); return; }
+            set_device_period(double(frames) * 1000.0 / double(device.freq));
+        }
+        if (failed_.load(std::memory_order_acquire)) return;
+    }
     if (!(paused ? SDL_PauseAudioStreamDevice(stream_) : SDL_ResumeAudioStreamDevice(stream_))) {
         if (paused) mark_failed("cannot pause the device");
         else mark_failed("cannot resume the device");

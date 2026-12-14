@@ -49,7 +49,7 @@ public:
     void set_limits(size_t target_frames, size_t cap_frames) {
         target_ = std::max(size_t{1}, target_frames);
         cap_ = std::max(cap_frames, target_);
-        if (queued_ > cap_) advance(queued_ - target_);
+        if (queued_ > cap_) advance(queued_ - retain_frames());
     }
 
     // Add sound. Over the cap, the oldest goes, down to the target.
@@ -57,10 +57,11 @@ public:
         if (!frames) return 0;
         size_t dropped = 0;
         if (frames > cap_ || queued_ > cap_ - frames) {
-            dropped = queued_ + frames - target_;
-            if (frames >= target_) {
-                lr += (frames - target_) * 2;
-                frames = target_;
+            const size_t retain = retain_frames();
+            dropped = queued_ + frames - retain;
+            if (frames >= retain) {
+                lr += (frames - retain) * 2;
+                frames = retain;
                 head_ = queued_ = 0;
             } else {
                 advance(dropped);
@@ -91,6 +92,7 @@ public:
     size_t drain(size_t frames, bool& ran_dry, Sink&& sink) {
         ran_dry = false;
         if (!frames) return 0;
+        last_request_ = frames;
         if (!playing_) {
             // An oversized callback can exceed the queue's capacity after
             // a device change. Start with available audio in that case.
@@ -113,12 +115,18 @@ public:
         });
     }
 
-    void clear() { head_ = queued_ = 0, playing_ = false, resumed_ = false; }
+    void clear() { last_request_ = head_ = queued_ = 0, playing_ = false, resumed_ = false; }
 
 private:
     std::vector<int16_t> data_;
     size_t head_ = 0, queued_ = 0;  // in stereo frames
     size_t target_, cap_;
+    size_t last_request_ = 0;
+
+    size_t retain_frames() const {
+        // A trim must leave enough to start the most recent callback.
+        return last_request_ <= cap_ ? std::max(target_, last_request_) : target_;
+    }
     bool playing_ = false;
     bool resumed_ = false;  // has run dry: the next start needs half the target
 
