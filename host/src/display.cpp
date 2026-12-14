@@ -852,7 +852,8 @@ struct Display::Impl {
     void prepare(VkImageView view, uint32_t sw, uint32_t sh, VkExtent2D dst_size, float aspect, uint32_t lines) {
         const VkRect2D r = place(dst_size, aspect, lines);
         // FSR where the picture is shown larger than it is: at whole multiples its pixels are the point.
-        const bool fsr = picture.fsr && picture.scaling != Scaling::integer && (r.extent.width > sw || r.extent.height > sh);
+        const bool fsr = picture.fsr && picture.scaling != Scaling::integer &&
+                         post.fsr_upscales(sw, sh, r.extent.width, r.extent.height);
         const Post::Result shown = post.prepare(view, sw, sh, picture.smaa, fsr, r.extent.width, r.extent.height, picture.sharpness);
         VkDescriptorImageInfo ii{picture.smooth || picture.look == Look::crt ? linear : nearest, shown.view,
                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
