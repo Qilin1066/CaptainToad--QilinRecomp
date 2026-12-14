@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
+#include <limits>
 #include <map>
 #include <string_view>
 #include <thread>
@@ -181,6 +183,32 @@ SDL_DisplayID display_named(const std::string& name) {
     }
     return found;
 }
+// Keep one monotonic timeline when a controller omits a sensor timestamp or
+// when accelerometer and gyroscope timestamps come from different clocks.
+struct MotionClock {
+    uint64_t time = 0;
+    uint64_t last_event = 0;
+    uint64_t last_sensor = 0;
+    bool last_gyro = false;
+
+    uint64_t advance(uint64_t event, uint64_t sensor, bool gyro) {
+        constexpr uint64_t kMaxSensorStep = 100'000'000;
+        if (!time) {
+            time = std::max(event, uint64_t{1});
+        } else {
+            const uint64_t host_step = event > last_event ? event - last_event : 0;
+            const bool hardware_step = last_gyro == gyro && last_sensor && sensor >= last_sensor &&
+                                       sensor - last_sensor <= kMaxSensorStep;
+            const uint64_t step = hardware_step ? sensor - last_sensor : host_step;
+            time += std::min(step, std::numeric_limits<uint64_t>::max() - time);
+        }
+        last_event = std::max(last_event, event);
+        last_sensor = sensor;
+        last_gyro = gyro;
+        return time;
+    }
+};
+
 }  // namespace
 
 struct Display::Impl {
@@ -239,9 +267,14 @@ struct Display::Impl {
         uint32_t buttons = 0;
         float stick_x = 0, stick_y = 0;
         PadState state;
-        std::vector<MotionReading> motion;  // since the last take_motion (the newest kept: a second's worth)
-        MotionReading pending;              // gathering: accelerometer and gyroscope come as separate events
-        uint64_t accel_event_ns = 0, motion_event_ns = 0;
+        struct BufferedMotion {
+            uint64_t event_ns;
+            MotionReading sample;
+        };
+        std::deque<BufferedMotion> motion;
+        MotionReading pending;              // accelerometer and gyroscope arrive as separate events
+        MotionClock motion_clock;
+        uint64_t accel_event_ns = 0, gyro_event_ns = 0;
         bool accel_ready = false;
         WiiRemoteState wii;
         bool gyro = false;
@@ -257,7 +290,8 @@ struct Display::Impl {
         void reset_motion() {
             motion.clear();
             pending = {};
-            accel_event_ns = motion_event_ns = 0;
+            motion_clock = {};
+            accel_event_ns = gyro_event_ns = 0;
             accel_ready = false;
             rest = nunchuk_rest = {};
             std::fill_n(wii.nunchuk_accel, 3, 0.0f);
@@ -1235,22 +1269,26 @@ bool Display::poll() {
                 if (!pad.state.motion) break;
                 MotionReading& r = pad.pending;
                 const bool gyro = sensor.sensor == SDL_SENSOR_GYRO;
+                constexpr uint64_t kGyroTimeoutNs = 100'000'000;
                 if (sensor.sensor == SDL_SENSOR_ACCEL) {
+                    if (!pad.accel_ready) pad.gyro_event_ns = sensor.timestamp;
                     std::copy_n(sensor.data, 3, r.accel);
                     pad.accel_ready = true;
                     pad.accel_event_ns = sensor.timestamp;
                 } else if (gyro && pad.gyro && pad.accel_ready && !motion_expired(pad.accel_event_ns, sensor.timestamp)) {
                     std::copy_n(sensor.data, 3, r.gyro);
+                    pad.gyro_event_ns = std::max(pad.gyro_event_ns, sensor.timestamp);
                 } else {
                     break;
                 }
                 if (pad.wii.present && remote_moving(pad.rest, r, gyro)) pad.used = d.polled;
-                if (gyro || !pad.gyro) {
-                    r.ns = sensor.sensor_timestamp ? sensor.sensor_timestamp : sensor.timestamp;
-                    if (motion_expired(pad.motion_event_ns, sensor.timestamp)) pad.motion.clear();
-                    pad.motion_event_ns = sensor.timestamp;
-                    if (pad.motion.size() >= 1000) pad.motion.erase(pad.motion.begin());
-                    pad.motion.push_back(r);
+                const bool gyro_timed_out = pad.gyro && !gyro && sensor.timestamp >= pad.gyro_event_ns &&
+                                            sensor.timestamp - pad.gyro_event_ns >= kGyroTimeoutNs;
+                if (gyro || !pad.gyro || gyro_timed_out) {
+                    if (gyro_timed_out) std::fill_n(r.gyro, 3, 0.0f);
+                    r.ns = pad.motion_clock.advance(sensor.timestamp, sensor.sensor_timestamp, gyro);
+                    if (pad.motion.size() >= 1000) pad.motion.pop_front();
+                    pad.motion.push_back({sensor.timestamp, r});
                 }
                 break;
             }
@@ -1523,8 +1561,11 @@ std::vector<MotionReading> Display::take_motion(int place) {
         if (const int motion = impl_->merged().motion; motion >= 0) p = &impl_->pads[size_t(motion)];
     std::vector<MotionReading> out;
     if (p) {
-        if (motion_expired(p->motion_event_ns, SDL_GetTicksNS())) p->motion.clear();
-        else out.swap(p->motion);
+        const uint64_t now = SDL_GetTicksNS();
+        out.reserve(p->motion.size());
+        for (const auto& reading : p->motion)
+            if (!motion_expired(reading.event_ns, now)) out.push_back(reading.sample);
+        p->motion.clear();
     }
     // (The others' are dropped: only one player reads each controller.)
     if (place < 0) for (Impl::Pad& pad : impl_->pads) pad.motion.clear();
