@@ -1,6 +1,7 @@
 package io.github.qilin1066.captaintoad;
 
 import android.content.Context;
+import android.util.Log;
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.IOException;
@@ -11,6 +12,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.FileVisitResult;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -18,6 +20,7 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -50,9 +53,12 @@ final class DeviceBuild {
         return apk.getPath() + ":" + apk.length() + ":" + apk.lastModified();
     }
 
-    private static String inputId(Context context) {
+    private static String inputId(Context context) throws IOException {
+        String selection = imageSelection(context);
+        String apk = kitId(context);
+        if (!selection.isEmpty()) apk += ":" + selection;
         File disc = DeviceRecipe.identityFile(context);
-        return kitId(context) + ":" + disc.length() + ":" + disc.lastModified();
+        return apk + ":" + disc.length() + ":" + disc.lastModified();
     }
 
     private static String readText(Path file) throws IOException {
@@ -169,13 +175,77 @@ final class DeviceBuild {
         }
     }
 
-    static void importImage(Context context, LockedOperation operation) throws IOException, InterruptedException {
+    private static String imageSelection(Context context) throws IOException {
+        try {
+            String selection = readText(work(context).resolve("image-selection"));
+            if (!selection.matches("[01]:[0-9a-f-]{36}")) throw new IOException("Invalid imported game selection.");
+            return selection;
+        } catch (NoSuchFileException e) {
+            return "";  // An image installed before imports used two destinations.
+        }
+    }
+
+    private static Path imagePath(File original, String selection) {
+        Path primary = original.toPath();
+        return selection.startsWith("1:") ? primary.resolveSibling(".qilin-alternate").resolve(primary.getFileName()) : primary;
+    }
+
+    static File importedImage(Context context, File original) {
+        try {
+            return imagePath(original, imageSelection(context)).toFile();
+        } catch (IOException e) {
+            Log.w("QilinImport", "Cannot read the imported game selection", e);
+            return work(context).resolve("unavailable-image").toFile();
+        }
+    }
+
+    interface ImportCopy {
+        void copy(File temporary) throws IOException, InterruptedException;
+    }
+
+    static void importImage(Context context, File original, String stagingName, ImportCopy copy)
+            throws IOException, InterruptedException {
         Path root = work(context);
         withBuildLock(root, () -> {
-            operation.run();
-            // A replacement can have the same length and file timestamps as the old image.
-            Files.deleteIfExists(root.resolve("complete"));
+            String selection = imageSelection(context);
+            Path active = imagePath(original, selection);
+            String nextSelection = (selection.startsWith("1:") ? "0:" : "1:") + UUID.randomUUID();
+            Path next = imagePath(original, nextSelection);
+            Path staged = next.resolveSibling(stagingName);
+            Path receipt = root.resolve("image-selection.pending");
+            Files.createDirectories(next.getParent());
+            clearTree(staged);
+            clearTree(next);
+
+            boolean copied = false;
+            try {
+                copy.copy(staged.toFile());
+                if (!Files.isDirectory(staged) && !presentFile(staged))
+                    throw new IOException("The game copy is empty or missing.");
+                Files.move(staged, next, StandardCopyOption.ATOMIC_MOVE);
+                copied = true;
+                writeText(receipt, nextSelection);
+                Files.move(receipt, root.resolve("image-selection"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException | InterruptedException | RuntimeException error) {
+                discardFailedImport(staged, error);
+                discardFailedImport(receipt, error);
+                if (copied) discardFailedImport(next, error);
+                throw error;
+            }
+            try {
+                clearTree(active);
+            } catch (IOException e) {
+                Log.w("QilinImport", "Cannot remove the previous game copy", e);
+            }
         });
+    }
+
+    private static void discardFailedImport(Path file, Exception failure) {
+        try {
+            clearTree(file);
+        } catch (IOException error) {
+            failure.addSuppressed(error);
+        }
     }
 
     static void build(Context context, Consumer<String> progress) throws IOException, InterruptedException {

@@ -6,11 +6,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.FeatureInfo;
 import android.content.pm.PackageManager;
-import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
-import android.provider.DocumentsContract.Document;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -28,6 +26,9 @@ public final class LauncherActivity extends Activity {
     private boolean copying, building;
     private TextView status;
     static File gameFolder(Context context) {
+        return DeviceBuild.importedImage(context, importDestination(context));
+    }
+    private static File importDestination(Context context) {
         File directory = context.getExternalFilesDir(null);
         return new File(directory != null ? directory : context.getFilesDir(), "disc");
     }
@@ -123,40 +124,9 @@ public final class LauncherActivity extends Activity {
     private void message(String title, String text) {
         new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
     }
-    private static void delete(File file) {
-        File[] children = file.isDirectory() ? file.listFiles() : null;
-        if (children != null) for (File child : children) delete(child);
-        file.delete();
-    }
-    // One folder of the chosen tree, into `into`: its files and folders by their own names
-    // (none starting with a dot, as a Mac's "._" files, and none that could leave the folder).
     private long copyTree(Uri tree, String id, File into, long copied) throws IOException {
-        if (!into.isDirectory() && !into.mkdirs()) throw new IOException("Cannot create " + into);
-        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id);
-        String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE };
-        try (Cursor c = getContentResolver().query(children, columns, null, null, null)) {
-            if (c == null) throw new IOException("Cannot read the chosen folder.");
-            while (c.moveToNext()) {
-                String child = c.getString(0), name = c.getString(1), mime = c.getString(2);
-                if (name == null || name.isEmpty() || name.startsWith(".") || name.contains("/")) continue;
-                File target = new File(into, name);
-                if (Document.MIME_TYPE_DIR.equals(mime)) { copied = copyTree(tree, child, target, copied); continue; }
-                try (InputStream in = getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, child));
-                     OutputStream out = new FileOutputStream(target)) {
-                    if (in == null) throw new IOException("Cannot open " + name);
-                    byte[] buffer = new byte[1024 * 1024]; int n; long shown = copied / (64L << 20);
-                    while ((n = in.read(buffer)) != -1) {
-                        out.write(buffer, 0, n); copied += n;
-                        if (copied / (64L << 20) != shown) {
-                            shown = copied / (64L << 20);
-                            long mb = copied >> 20;
-                            runOnUiThread(() -> status.setText("Preparing your game… " + mb + " MB copied"));
-                        }
-                    }
-                }
-            }
-        }
-        return copied;
+        return DocumentTree.copy(getContentResolver(), tree, id, into, copied, true, 64L << 20,
+            total -> runOnUiThread(() -> status.setText("Preparing your game… " + (total >> 20) + " MB copied")));
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
@@ -168,19 +138,11 @@ public final class LauncherActivity extends Activity {
         new Thread(() -> {
             try {
                 if (request == IMPORT) {
-                    DeviceBuild.importImage(this, () -> {
-                        File temporary = new File(gameFolder(this).getParentFile(), "disc.importing");
-                        try {
-                            delete(temporary);
-                            copyTree(uri, DocumentsContract.getTreeDocumentId(uri), temporary, 0);
-                            if (!complete(temporary))
-                                throw new IOException("Choose your extracted game folder containing exefs/main, exefs/sdk and romfs.");
-                            DeviceBuild.checkDisc(this, temporary);
-                            delete(gameFolder(this));
-                            if (!temporary.renameTo(gameFolder(this))) throw new IOException("Cannot keep the copied game.");
-                        } finally {
-                            delete(temporary);
-                        }
+                    DeviceBuild.importImage(this, importDestination(this), "disc.importing", temporary -> {
+                        copyTree(uri, DocumentsContract.getTreeDocumentId(uri), temporary, 0);
+                        if (!complete(temporary))
+                            throw new IOException("Choose your extracted game folder containing exefs/main, exefs/sdk and romfs.");
+                        DeviceBuild.checkDisc(this, temporary);
                     });
                 } else if (request == EXPORT_LOG) {
                     try (InputStream in = new FileInputStream(logFile());
