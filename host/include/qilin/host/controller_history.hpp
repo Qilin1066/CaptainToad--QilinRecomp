@@ -100,9 +100,9 @@ inline ControllerPaths load_controller_paths(const std::filesystem::path& direct
     ControllerPaths paths;
     if (directory.empty()) return paths;
     std::error_code ec;
-    unsigned scanned = 0;
-    for (std::filesystem::directory_iterator it(directory, ec), end; !ec && it != end && scanned < 1024; it.increment(ec)) {
-        ++scanned;
+    // Leftover staging files and invalid records do not occupy history slots.
+    for (std::filesystem::directory_iterator it(directory, ec), end;
+         !ec && it != end && paths.size() < 1024; it.increment(ec)) {
         if (it->path().extension() != ".txt") continue;
         if (auto entry = controller_history_detail::read_entry(it->path()))
             paths.insert(std::move(*entry));
