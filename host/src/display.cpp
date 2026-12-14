@@ -7,6 +7,7 @@
 // a time (the fence is waited for before the next is recorded), so the one
 // descriptor set is rewritten for each.
 #include "qilin/host/display.hpp"
+#include "qilin/host/refresh_rate.hpp"
 #include "qilin/host/rumble.hpp"
 #include "qilin/host/controller_history.hpp"
 #include "qilin/host/analog.hpp"
@@ -679,8 +680,8 @@ struct Display::Impl {
     void wait_hidden() {
         constexpr auto kPeriod = std::chrono::nanoseconds(16'683'350);
         const auto now = std::chrono::steady_clock::now();
-        if (hidden_next < now - kPeriod * 4) hidden_next = now;  // the start, or after a stall
         hidden_next += kPeriod;
+        if (hidden_next <= now) hidden_next = now + kPeriod;  // do not burst through missed ticks
         std::this_thread::sleep_until(hidden_next);
     }
 
@@ -1196,8 +1197,10 @@ bool Display::poll() {
         // Reset here even if hide and show are delivered in the same poll.
         if (e.type == SDL_EVENT_WINDOW_HIDDEN || e.type == SDL_EVENT_WINDOW_SHOWN ||
             e.type == SDL_EVENT_WINDOW_MINIMIZED || e.type == SDL_EVENT_WINDOW_RESTORED ||
-            e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_FOREGROUND)
+            e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
             d.counting = false;
+            d.hidden_next = {};
+        }
         if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_DID_ENTER_FOREGROUND)
             refresh_pads = true;
         // Clear input even when focus returns before this poll drains the queue.
@@ -1781,6 +1784,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return false;
         d.waitable_id = id;
         d.surfaces_lost = 0;
+        d.hidden_next = {};
         ++d.present_stats.presents;
         d.set_pointer_picture(picture_rect);
     }
@@ -1789,8 +1793,14 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
 
 void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines) {
     Impl& d = *impl_;
-    if (!rgba || !picture_size_fits(width, height, d.gpu.properties.limits.maxImageDimension2D)) return;
-    if (d.background) return;  // iPadOS: no GPU work in the background (not even the upload)
+    if (!rgba || !picture_size_fits(width, height, d.gpu.properties.limits.maxImageDimension2D)) {
+        d.counting = false;
+        return;
+    }
+    if (d.background) {  // no uploads or GPU waits while the app is suspended
+        d.counting = false;
+        return;
+    }
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     const VkDeviceSize bytes = VkDeviceSize{width} * height * 4;
     if (d.staging.size < bytes) {
@@ -1808,7 +1818,14 @@ void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, floa
 
 void Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines) {
     Impl& d = *impl_;
-    if (!image || !view || !picture_size_fits(width, height, d.gpu.properties.limits.maxImageDimension2D)) return;
+    if (!image || !view || !picture_size_fits(width, height, d.gpu.properties.limits.maxImageDimension2D)) {
+        d.counting = false;
+        return;
+    }
+    if (d.background) {  // no uploads or GPU waits while the app is suspended
+        d.counting = false;
+        return;
+    }
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     if (d.show(image, view, width, height, aspect, lines)) d.count_new();
     else d.counting = false;
@@ -1824,10 +1841,15 @@ const FrameTimes& Display::frame_times() const { return impl_->times; }
 void Display::present_again() {
     Impl& d = *impl_;
     d.counting = false;  // the pause isn't a frame time
+    if (d.background) {
+        d.counting = false;
+        return;
+    }
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     if (!d.shown_any) {  // nothing yet: black
         static const uint8_t black[4] = {0, 0, 0, 255};
         present(1, 1, black, 16.0f / 9.0f, 0);
+        d.counting = false;  // the startup placeholder is not a game frame
         return;
     }
     d.show(d.last_image, d.last_view, d.last_w, d.last_h, d.last_aspect, d.last_lines);
@@ -1881,8 +1903,7 @@ static const SDL_DisplayMode* even_mode(SDL_DisplayID id, const Picture& p, std:
     const SDL_DisplayMode* desk = SDL_GetDesktopDisplayMode(id);
     if (!desk || p.variable_refresh || !p.match_refresh || !p.vsync) return nullptr;
     const auto even = [](const SDL_DisplayMode& m) {  // the same test the retraces lock by (pacing.hpp)
-        return even_refresh(m.refresh_rate_numerator && m.refresh_rate_denominator
-                                ? double(m.refresh_rate_numerator) / double(m.refresh_rate_denominator) : double(m.refresh_rate));
+        return even_refresh(display_refresh(m.refresh_rate_numerator, m.refresh_rate_denominator, m.refresh_rate).hz());
     };
     if (even(*desk)) return nullptr;
     int n = 0;
