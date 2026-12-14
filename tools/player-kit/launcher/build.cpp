@@ -162,10 +162,13 @@ bool nonempty_file(const fs::path& path) {
 
 // The cache stores the digest and object together so a writer publishes both
 // in one rename. The digest also covers the key to detect misplaced records.
-bool stream_object(std::istream& input, std::ostream& output, Sha256& checksum) {
+std::string unique_suffix();
+
+bool stream_object(std::istream& input, std::ostream& output, Sha256& checksum, const std::atomic<bool>& cancel) {
     std::array<char, 65536> buffer;
     bool nonempty = false;
     for (;;) {
+        if (cancel) return false;
         input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
         const auto count = input.gcount();
         if (input.bad() || (input.fail() && !input.eof())) return false;
@@ -178,29 +181,37 @@ bool stream_object(std::istream& input, std::ostream& output, Sha256& checksum) 
     }
 }
 
-bool restore_cached_object(const fs::path& cached, const fs::path& object, std::string_view key) {
+bool restore_cached_object(const fs::path& cached, const fs::path& object, std::string_view key,
+                           const std::atomic<bool>& cancel) {
     if (!nonempty_file(cached)) return false;
     std::ifstream input(cached, std::ios::binary);
     std::array<char, 64> expected;
     if (!input.read(expected.data(), static_cast<std::streamsize>(expected.size()))) return false;
-    std::ofstream output(long_path(object), std::ios::binary | std::ios::trunc);
+    const auto destination = long_path(object);
+    auto staged = destination;
+    staged += from_utf8("." + unique_suffix() + ".tmp");
+    std::ofstream output(staged, std::ios::binary | std::ios::trunc);
     if (!output) return false;
     Sha256 checksum;
     checksum.add(key);
-    const bool verified = stream_object(input, output, checksum) &&
+    const bool verified = stream_object(input, output, checksum, cancel) &&
                           checksum.hex() == std::string_view(expected.data(), expected.size());
     output.close();
-    return verified && !output.fail();
+    if (verified && !output.fail() && !cancel && rename_over(staged, destination)) return true;
+    std::error_code ignored;
+    fs::remove(staged, ignored);
+    return false;
 }
 
-bool write_cached_object(const fs::path& object, const fs::path& staged, std::string_view key) {
+bool write_cached_object(const fs::path& object, const fs::path& staged, std::string_view key,
+                         const std::atomic<bool>& cancel) {
     std::ifstream input(long_path(object), std::ios::binary);
     if (!input) return false;
     std::ofstream output(staged, std::ios::binary | std::ios::trunc);
     if (!output.seekp(64)) return false;
     Sha256 checksum;
     checksum.add(key);
-    if (!stream_object(input, output, checksum)) return false;
+    if (!stream_object(input, output, checksum, cancel)) return false;
     output.seekp(0);
     output << checksum.hex();
     output.close();
@@ -468,7 +479,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     // The cache key: each source's text and everything else that decides its
     // object: the target (this computer's CPU, or another system's), the
     // flags, the compiler, the lifted headers and the kit's headers.
-    std::string common = "object-cache-v3";
+    std::string common = "object-cache-v4";
     const auto key_part = [&](std::string_view value) {
         common += std::to_string(value.size());
         common += ':';
@@ -476,6 +487,10 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     };
     key_part(job.target);
     key_part(show(job.compiler));
+    const auto compiler_content = sha256_file(job.compiler, &cancel);
+    if (cancel) return stopped();
+    if (!compiler_content) return std::unexpected("Can't fingerprint the compiler: " + compiler_content.error() + "." + job.see_log);
+    key_part(*compiler_content);
     key_part(std::to_string(job.compiler_args.size()));
     for (const auto& arg : job.compiler_args) key_part(arg);
     key_part(std::to_string(job.cxxflags.size()));
@@ -488,7 +503,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     {
         const Command version = compiler_tool({"--version"}, job.logs / "compiler-version.txt");
         const auto code = run(version);
-        const auto text = read_file(version.out);
+        const auto text = read_file(version.out, 4 * 1024 * 1024);
         log.tool(version, version.out, code ? describe_exit(*code) : code.error());
         if (!code || *code != 0 || !text)
             return std::unexpected("The compiler doesn't start (" + (code ? describe_exit(*code) : code.error()) + ")." + job.see_log);
@@ -498,7 +513,8 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         if (cancel) return stopped();
         const std::string ext = lower(show(path.extension()));
         if (ext == ".cpp") continue;  // source units are keyed individually
-        const auto h = sha256_file(path);
+        const auto h = sha256_file(path, &cancel);
+        if (cancel) return stopped();
         if (!h) return std::unexpected("The recompiler's dependency " + show(gen / from_utf8(rel)) + " can't be read (" + h.error() + ")." + job.see_log);
         key_part("gen/" + rel);
         key_part(*h);
@@ -507,7 +523,8 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     if (!headers) return std::unexpected(headers.error() + job.see_log);
     for (const auto& [rel, path] : *headers) {
         if (cancel) return stopped();
-        const auto h = sha256_file(path);
+        const auto h = sha256_file(path, &cancel);
+        if (cancel) return stopped();
         if (!h) return std::unexpected("This download is incomplete: " + h.error() + ". Unpack it again.");
         key_part("include/" + rel);
         key_part(*h);
@@ -515,7 +532,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     {
         // The toolchain by each file's path, size and modification time (stat only: the
         // toolchain is tens of thousands of files, too many to read for every build on a
-        // Raspberry Pi); the compiler file itself always, also when it is outside the kit.
+        // Raspberry Pi). The compiler executable itself was hashed above.
         std::string listing;
         const auto add = [&](std::string_view rel, const fs::path& path) {
             std::error_code stat_error;  // (not `ec`: GCC's -Wshadow, an outer one)
@@ -551,16 +568,17 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     std::vector<const Source*> misses;
     for (Source& s : sources) {
         if (cancel) return stopped();
-        const auto text = read_file(gen / from_utf8(s.name));
-        if (!text) return std::unexpected("The recompiler's output " + show(gen / from_utf8(s.name)) + " can't be read (" + text.error() + ")." + job.see_log);
+        const auto digest = sha256_file(gen / from_utf8(s.name), &cancel);
+        if (cancel) return stopped();
+        if (!digest) return std::unexpected("The recompiler's output can't be read (" + digest.error() + ")." + job.see_log);
         const auto compiler_input = job.gen + "/" + s.name;
-        s.key = hash_text(common_key + std::to_string(compiler_input.size()) + ":" + compiler_input + *text);
+        s.key = hash_text(common_key + std::to_string(compiler_input.size()) + ":" + compiler_input + *digest);
         const fs::path cached = cache / from_utf8(s.key + ".o");
         const fs::path object = obj / from_utf8(s.stem + ".o");
         std::error_code copy;
         fs::create_directories(long_path(object.parent_path()), copy);
         if (copy) return std::unexpected("Can't create " + show(object.parent_path()) + ": " + copy.message() + "." + job.see_log);
-        if (job.use_cache && restore_cached_object(cached, object, s.key)) {
+        if (job.use_cache && restore_cached_object(cached, object, s.key, cancel)) {
             fs::last_write_time(cached, fs::file_time_type::clock::now(), copy);  // the newest stay when the cache is trimmed
             log.line("From the cache: " + s.name);
             ++progress.cached;
@@ -625,10 +643,11 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                 const fs::path cached = cache / from_utf8(s.key + ".o");
                 fs::path temporary = cached;
                 temporary += from_utf8("." + unique_suffix() + ".tmp");
-                if (write_cached_object(object, temporary, s.key)) fs::rename(temporary, cached, keep);
+                if (write_cached_object(object, temporary, s.key, cancel) && !cancel)
+                    fs::rename(temporary, cached, keep);
                 else keep = std::make_error_code(std::errc::io_error);
                 if (keep) {
-                    log.line("Not cached (" + keep.message() + "): " + s.name);
+                    if (!cancel) log.line("Not cached (" + keep.message() + "): " + s.name);
                     std::error_code cleanup;
                     fs::remove(temporary, cleanup);
                 }

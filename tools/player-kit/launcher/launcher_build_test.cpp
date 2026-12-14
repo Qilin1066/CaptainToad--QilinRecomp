@@ -1174,6 +1174,28 @@ int main(int argc, char** argv) {
         };
         compile(0);
         compile(1);
+#if defined(_WIN32)
+        // A replaced PE may have exactly the old size, mtime and version string.
+        const auto overlay_compiler = job.cwd / "cache-compiler.exe";
+        copy_program(compiler, overlay_compiler);
+        const auto base_bytes = read_file(overlay_compiler);
+        CHECK(base_bytes.has_value());
+        if (base_bytes) {
+            put(overlay_compiler, *base_bytes + "A");
+            const auto stamp = fs::last_write_time(overlay_compiler);
+            const auto original_cache = job.cache;
+            job.cache = job.cwd / "replacement-compiler-cache";
+            job.compiler = overlay_compiler;
+            compile(0);
+            compile(1);
+            put(overlay_compiler, *base_bytes + "B");
+            fs::last_write_time(overlay_compiler, stamp);
+            compile(0);
+            compile(1);
+            job.compiler = compiler;
+            job.cache = original_cache;
+        }
+#endif
         const auto record = fs::directory_iterator(job.cache)->path();
         const auto good_record = read_file(record);
         CHECK(good_record && !good_record->empty());
