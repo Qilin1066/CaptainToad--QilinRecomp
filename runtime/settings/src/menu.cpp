@@ -3,6 +3,7 @@
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
+#include <cmath>
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_vulkan.h>
 
@@ -39,10 +40,16 @@ uint32_t lowest_bit(uint32_t v) { return v & (~v + 1); }
 
 // The menu's scale: 1.25x, as the other recomps have it, times the display's own.
 float menu_scale(SDL_Window* window) {
-    const float dpi = SDL_GetWindowDisplayScale(window);
-    return dpi > 0.0f ? dpi : 1.0f;
-}
-// The style at that scale, made again from the start (ScaleAllSizes multiplies what is there).
+    float dpi = SDL_GetWindowDisplayScale(window);
+    // ImGui's framebuffer scale already accounts for physical pixels per window coordinate.
+    const float density = SDL_GetWindowPixelDensity(window);
+    if (std::isfinite(density) && density > 0.0f) dpi /= density;
+    if (!std::isfinite(dpi) || dpi <= 0.0f) return 1.0f;
+#if defined(QILIN_IOS)
+    dpi = std::max(1.0f, dpi);
+#endif
+    return dpi;
+}// The style at that scale, made again from the start (ScaleAllSizes multiplies what is there).
 void scale_style(float dpi) {
     ImGuiStyle style;
     ImGui::StyleColorsDark(&style);
@@ -324,6 +331,7 @@ void Menu::tick() {
         opening_ = false, open_ = true, hint_ = false;
         lists_loaded_ = false;
         ImGui::GetIO().ClearInputKeys();
+        ImGui::GetIO().ClearInputMouse();
     }
     ImGuiIO& io = ImGui::GetIO();
     if (open_ && capture_ >= 0) {
@@ -456,10 +464,12 @@ void Menu::draw_menu() {
     const ImGuiStyle& st = ImGui::GetStyle();
     const float buttons = ImGui::CalcTextSize("Close (Esc)").x + ImGui::CalcTextSize("Quit the game").x +
                           4 * st.FramePadding.x + st.ItemSpacing.x;
-    const float right = ImGui::GetContentRegionAvail().x - buttons + ImGui::GetCursorPosX();
-    if (right >= ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + st.ItemSpacing.x) ImGui::SameLine(right);
+    const float available = ImGui::GetContentRegionAvail().x;
+    const float offset = available - buttons;
+    if (offset >= ImGui::GetItemRectMax().x - ImGui::GetCursorScreenPos().x + st.ItemSpacing.x)
+        ImGui::SameLine(ImGui::GetCursorPosX() + offset);
     if (ImGui::Button("Close (Esc)")) close_asked_ = true;  // tick() closes it, once the frame is built
-    ImGui::SameLine();
+    if (available >= buttons) ImGui::SameLine();
     if (ImGui::Button("Quit the game")) quit_ = true;
     ImGui::Separator();
     if (!writable_) ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f), "The settings file can't be written: changes last until the game closes.");
