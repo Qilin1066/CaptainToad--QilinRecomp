@@ -5,6 +5,9 @@
 
 #include <cstdint>
 #include <cstring>
+#include <new>
+#include <memory>
+#include <limits>
 #include <string>
 
 namespace qilin::host {
@@ -19,19 +22,6 @@ std::string utf8(const std::filesystem::path& p) {
 
 constexpr uint32_t kLargest = 16384;
 
-// A PNG's size from its header (the signature, then IHDR's width and height), read before it's
-// decoded: a picture too large is refused without decoding gigabytes for it first. False: no
-// PNG header there (left to SDL to say what it is).
-bool png_size(const char* file, uint32_t& width, uint32_t& height) {
-    SDL_IOStream* io = SDL_IOFromFile(file, "rb");
-    if (!io) return false;
-    uint8_t b[24];
-    const bool ok = SDL_ReadIO(io, b, sizeof b) == sizeof b && std::memcmp(b, "\x89PNG\r\n\x1a\n", 8) == 0 && std::memcmp(b + 12, "IHDR", 4) == 0;
-    SDL_CloseIO(io);
-    const auto be32 = [](const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; };
-    if (ok) width = be32(b + 16), height = be32(b + 20);
-    return ok;
-}
 
 }  // namespace
 
@@ -47,26 +37,55 @@ bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height
 }
 
 bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba, std::string& error) {
-    const std::string name = utf8(file);
-    if (uint32_t w = 0, h = 0; png_size(name.c_str(), w, h) && (w == 0 || h == 0 || w > kLargest || h > kLargest))
-        return error = "an empty or too large picture (" + std::to_string(w) + "x" + std::to_string(h) + "; at most 16384 pixels each way)", false;
-    SDL_Surface* loaded = SDL_LoadPNG(name.c_str());
+    std::error_code file_error;
+    if (!std::filesystem::is_regular_file(file, file_error))
+        return error = "Cannot read PNG file: " + utf8(file), false;
+    const std::unique_ptr<SDL_IOStream, decltype(&SDL_CloseIO)> stream(SDL_IOFromFile(utf8(file).c_str(), "rb"), SDL_CloseIO);
+    if (!stream) return error = SDL_GetError(), false;
+    const auto size = SDL_GetIOSize(stream.get());
+    if (size < 24) return error = "invalid PNG file", false;
+    uint8_t header[24];
+    constexpr uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
+    if (SDL_ReadIO(stream.get(), header, sizeof header) != sizeof header || std::memcmp(header, signature, sizeof signature))
+        return error = "invalid PNG header", false;
+    const auto be32 = [&](size_t i) {
+        return uint32_t{header[i]} << 24 | uint32_t{header[i + 1]} << 16 | uint32_t{header[i + 2]} << 8 | header[i + 3];
+    };
+    const auto w = be32(16), h = be32(20);
+    if (!w || !h || w > kLargest || h > kLargest) return error = "an empty or too large picture", false;
+    if (w > static_cast<uint32_t>(std::numeric_limits<int>::max() / 4) ||
+        h > static_cast<uint32_t>(std::numeric_limits<int>::max()) || uint64_t{w} * h * 4 > rgba.max_size())
+        return error = "PNG dimensions exceed the pixel buffer limits", false;
+    if (SDL_SeekIO(stream.get(), 0, SDL_IO_SEEK_SET) != 0) return error = SDL_GetError(), false;
+    using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
+    Surface loaded(SDL_LoadPNG_IO(stream.get(), false), SDL_DestroySurface);
     if (!loaded) return error = SDL_GetError(), false;
-    SDL_Surface* s = SDL_ConvertSurface(loaded, SDL_PIXELFORMAT_RGBA32);  // (palettes, grey, RGB without alpha: all to RGBA8)
-    SDL_DestroySurface(loaded);
-    if (!s) return error = SDL_GetError(), false;
-    const bool ok = s->w > 0 && s->h > 0 && uint32_t(s->w) <= kLargest && uint32_t(s->h) <= kLargest;
-    if (ok) {
-        width = uint32_t(s->w), height = uint32_t(s->h);
-        rgba.resize(size_t{width} * height * 4);
-        const auto* row = static_cast<const uint8_t*>(s->pixels);
-        for (uint32_t y = 0; y < height; ++y)
-            std::memcpy(rgba.data() + size_t{y} * width * 4, row + size_t{y} * size_t(s->pitch), size_t{width} * 4);
-    } else {
-        error = "an empty or too large picture (at most 16384 pixels each way)";
+    if (loaded->w != static_cast<int>(w) || loaded->h != static_cast<int>(h))
+        return error = "PNG dimensions differ from header", false;
+    // SDL_ConvertSurface makes a copy even if the format already matches.
+    if (loaded->format != SDL_PIXELFORMAT_RGBA32 || SDL_SurfaceHasColorKey(loaded.get())) {
+        Surface converted(SDL_ConvertSurface(loaded.get(), SDL_PIXELFORMAT_RGBA32), SDL_DestroySurface);
+        if (!converted) return error = SDL_GetError(), false;
+        loaded = std::move(converted);
     }
-    SDL_DestroySurface(s);
-    return ok;
+    if (!SDL_LockSurface(loaded.get())) return error = SDL_GetError(), false;
+    const std::unique_ptr<SDL_Surface, decltype(&SDL_UnlockSurface)> locked(loaded.get(), SDL_UnlockSurface);
+    const size_t row_bytes = size_t{w} * sizeof(uint32_t);
+    if (!loaded->pixels || loaded->pitch < static_cast<int>(row_bytes))
+        return error = "PNG decoder returned an invalid pixel buffer", false;
+    try {
+        rgba.resize(row_bytes * h);
+    } catch (const std::bad_alloc&) {
+        return error = "Cannot allocate PNG pixels", false;
+    }
+    const auto* row = static_cast<const uint8_t*>(loaded->pixels);
+    for (uint32_t y = 0; y < h; ++y)
+        std::memcpy(rgba.data() + size_t{y} * row_bytes, row + size_t{y} * static_cast<size_t>(loaded->pitch), row_bytes);
+    width = w;
+    height = h;
+    error.clear();
+    return true;
 }
+
 
 }  // namespace qilin::host
