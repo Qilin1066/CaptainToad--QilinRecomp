@@ -940,8 +940,24 @@ bool Display::poll() {
     d.moved = false;
     d.polled = SDL_GetTicksNS();
     const SDL_WindowID window_id = SDL_GetWindowID(d.window);
+    const auto clear_focus_input = [&] {
+        d.buttons = 0; d.stick_x = d.stick_y = 0;
+        for (Impl::Pad& pad : d.pads) {
+            pad.buttons = pad.analog_held = 0; pad.stick_x = pad.stick_y = 0;
+            pad.state = PadState{.motion = pad.state.motion};
+            pad.motion.clear();
+            pad.wii.buttons = 0;
+            pad.wii.stick_x = pad.wii.stick_y = 0;
+            pad.wii.dots = {};
+        }
+        d.wheel = 0;
+        rumble(false);
+        d.moved = false;
+    };
     while (SDL_PollEvent(&e)) {
         if (!accepts_event(e, window_id)) continue;
+        // Clear input even when focus returns before this poll drains the queue.
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) clear_focus_input();
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
         // A new size, or a display with another mode or scale (moved, or changed under it): a new swapchain.
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
@@ -958,6 +974,7 @@ bool Display::poll() {
         if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
             if (!d.background) {
                 d.background = true;
+                clear_focus_input();
                 vkDeviceWaitIdle(d.gpu.device);
                 say("the app is in the background: the game is paused");
             }
@@ -1017,17 +1034,7 @@ bool Display::poll() {
     // stayed where it was until the mouse moved again.)
     d.moved = mouse_report(focused(), d.moved, d.moved_unfocused);
     if (!focused()) {
-        d.buttons = 0; d.stick_x = d.stick_y = 0;
-        for (Impl::Pad& pad : d.pads) {
-            pad.buttons = pad.analog_held = 0; pad.stick_x = pad.stick_y = 0;
-            pad.state = PadState{.motion = pad.state.motion};
-            pad.motion.clear();
-            pad.wii.buttons = 0;
-            pad.wii.stick_x = pad.wii.stick_y = 0;
-            pad.wii.dots = {};
-        }
-        d.wheel = 0;
-        rumble(false);
+        clear_focus_input();
         return true;
     }
     uint32_t b = 0;
