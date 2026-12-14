@@ -289,7 +289,10 @@ public:
 
 private:
     void feed(SDL_AudioStream* stream, int bytes);
-    bool try_open();  // construction or device_mutex_ held; no callback until resume
+    bool try_open();
+    bool try_preferred_device(uint64_t now);
+    SDL_AudioStream* start_shared_stream(uint32_t device, unsigned channels, unsigned rate);
+    void adopt_shared_stream(SDL_AudioStream* stream);  // construction or device_mutex_ held; no callback until resume
     void close();     // device_mutex_ held; destroy waits for the callback
     void unavailable(const char* reason);
     void mark_failed(const char* reason);
@@ -312,6 +315,8 @@ private:
     std::atomic<uint64_t> outage_us_{0};
 
     SDL_AudioStream* stream_ = nullptr;
+    std::atomic<SDL_AudioStream*> callback_stream_{nullptr};
+    uint64_t preferred_probe_ns_ = 0;
     unsigned rate_ = 0;
     double target_ms_ = kDefaultLatencyMs, cap_ms_ = 2.0 * kDefaultLatencyMs, device_period_ms_ = 0;
     double smoothed_ms_ = kDefaultLatencyMs, ratio_ = 1.0;  // the pushing thread's own

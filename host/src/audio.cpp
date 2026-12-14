@@ -49,6 +49,7 @@ std::vector<std::string> AudioOut::playback_devices() {
 }
 
 void AudioOut::close() {
+    callback_stream_.store(nullptr, std::memory_order_release);
     // The callback never takes device_mutex_, so joining it here cannot
     // invert the public-method lock order (device mutex -> SDL stream).
     if (stream_) SDL_DestroyAudioStream(stream_);
@@ -72,55 +73,52 @@ void AudioOut::mark_failed(const char* reason) {
         std::fprintf(stderr, "%s: sound stream failure: %s: %s\n", g_program_name, reason, SDL_GetError());
 }
 
-bool AudioOut::try_open() {
-    if (std::chrono::steady_clock::now() < retry_at_) return false;
-    SDL_SetHint(SDL_HINT_APP_NAME, app_title());  // the stream's name in the system's volume mixer
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { unavailable("SDL audio cannot start"); return false; }
-    audio_initialized_ = true;
-    const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, static_cast<int>(rate_)};
-    // The device asked for, if it's there (Billy Hatcher's); else the system's default, which SDL
-    // moves to the new default device when the system's changes.
+static SDL_AudioDeviceID find_playback_device(const std::string& wanted) {
     SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
-    const bool prefer_default = std::exchange(prefer_default_, false);
-    if (!device_.empty() && !prefer_default) {
-        int n = 0;
-        if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
-            for (int i = 0; i < n; ++i)
-                if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && device_ == name) id = ids[i];
-            SDL_free(ids);
-        }
-        if (id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK && !warned_) {
-            std::fprintf(stderr, "%s: the settings' sound device \"%s\" isn't connected: using the system's default\n", g_program_name, device_.c_str());
-        }
+    int n = 0;
+    if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
+        for (int i = 0; i < n && id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK; ++i)
+            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && wanted == name) id = ids[i];
+        SDL_free(ids);
     }
-    const auto feed_it = [](void* self, SDL_AudioStream* stream, int additional, int) { static_cast<AudioOut*>(self)->feed(stream, additional); };
+    return id;
+}
+
+SDL_AudioStream* AudioOut::start_shared_stream(uint32_t on, unsigned channels, unsigned rate) {
+    const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels), static_cast<int>(rate)};
+    const SDL_AudioStreamCallback feed_it = [](void* self, SDL_AudioStream* stream, int additional, int) {
+        static_cast<AudioOut*>(self)->feed(stream, additional);
+    };
     // A latency under the default needs a device that takes less at a time than the system's usual
     // 10 ms (the target is at least twice a period and 10 ms: audio_limits): a period that fits the
     // latency asked for, 2 to 10 ms in whole milliseconds of the device's rate, which WASAPI's shared
     // mode grants down to its driver's least (IAudioClient3) and the other systems' drivers likewise.
     // One that refuses it is opened with its own. (SDL_AUDIO_DEVICE_SAMPLE_FRAMES set by hand wins.)
     // (Billy Hatcher's.)
-    const auto open_stream = [&](SDL_AudioDeviceID on) {
-        SDL_AudioStream* s = nullptr;
-        if (latency_ms_ < kDefaultLatencyMs && !SDL_GetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES)) {
-            SDL_AudioSpec own{};
-            const int freq = SDL_GetAudioDeviceFormat(on, &own, nullptr) && own.freq > 0 ? own.freq : 48000;
-            const int ms = std::clamp((int(latency_ms_) - 10) / 2, 2, 10);
-            SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(freq * ms / 1000).c_str());
-            s = SDL_OpenAudioDeviceStream(on, &spec, feed_it, this);
-            SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
-        }
-        return s ? s : SDL_OpenAudioDeviceStream(on, &spec, feed_it, this);
-    };
-    stream_ = open_stream(id);
-    if (!stream_ && id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {  // connected but won't open: the default
-        std::fprintf(stderr, "%s: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n", g_program_name,
-                     device_.c_str(), SDL_GetError());
-        id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
-        stream_ = open_stream(id);
+    SDL_AudioStream* candidate = nullptr;
+    if (latency_ms_ < kDefaultLatencyMs && !SDL_GetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES)) {
+        SDL_AudioSpec own{};
+        const int freq = SDL_GetAudioDeviceFormat(on, &own, nullptr) && own.freq > 0 ? own.freq : 48000;
+        const int ms = std::clamp((int(latency_ms_) - 10) / 2, 2, 10);
+        SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(freq * ms / 1000).c_str());
+        candidate = SDL_OpenAudioDeviceStream(on, &spec, feed_it, this);
+        SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
     }
-    if (!stream_) { unavailable("no playback device"); close(); return false; }
-    using_named_device_ = id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    if (!candidate) candidate = SDL_OpenAudioDeviceStream(on, &spec, feed_it, this);
+    if (!candidate || paused_ || SDL_ResumeAudioStreamDevice(candidate)) return candidate;
+    const std::string error = SDL_GetError();
+    SDL_DestroyAudioStream(candidate);
+    SDL_SetError("%s", error.c_str());
+    return nullptr;
+}
+
+void AudioOut::adopt_shared_stream(SDL_AudioStream* stream) {
+    // Only the chosen stream can read the queue. Stop the old callback
+    // before resetting it, after the replacement has started successfully.
+    callback_stream_.store(nullptr, std::memory_order_release);
+    if (stream_) SDL_DestroyAudioStream(stream_);
+    stream_ = stream;
+    queue_.clear();
     SDL_AudioSpec device{};
     int piece = 0;
     device_period_ms_ = 0;
@@ -135,9 +133,50 @@ bool AudioOut::try_open() {
     gain_ramp_.jump(gain_);  // (no callback yet: nothing sounding)
     discontinuity_ = false;
     failed_.store(false, std::memory_order_release);
-    if (!paused_ && !SDL_ResumeAudioStreamDevice(stream_)) {
-        unavailable("the playback device cannot start"); close(); return false;
+    fed_at_ = pushed_at_ = std::chrono::steady_clock::now();
+    feeds_seen_ = feeds_.load(std::memory_order_relaxed);
+    preferred_probe_ns_ = SDL_GetTicksNS() + 1'000'000'000;
+    callback_stream_.store(stream_, std::memory_order_release);
+}
+
+bool AudioOut::try_preferred_device(uint64_t now) {
+    if (!stream_ || paused_ || device_.empty() || using_named_device_ || now < preferred_probe_ns_) return false;
+    preferred_probe_ns_ = now + 1'000'000'000;
+    const auto id = find_playback_device(device_);
+    if (id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) return false;
+    SDL_AudioStream* candidate = start_shared_stream(id, 2, rate_);
+    if (!candidate) return false;
+    using_named_device_ = true;
+    adopt_shared_stream(candidate);
+    return true;
+}
+
+bool AudioOut::try_open() {
+    if (std::chrono::steady_clock::now() < retry_at_) return false;
+    SDL_SetHint(SDL_HINT_APP_NAME, app_title());  // the stream's name in the system's volume mixer
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { unavailable("SDL audio cannot start"); return false; }
+    audio_initialized_ = true;
+    // The device asked for, if it's there (Billy Hatcher's); else the system's default, which SDL
+    // moves to the new default device when the system's changes.
+    SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    const bool prefer_default = prefer_default_;
+    if (!device_.empty() && !prefer_default) {
+        id = find_playback_device(device_);
+        if (id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK && !warned_) {
+            std::fprintf(stderr, "%s: the settings' sound device \"%s\" isn't connected: using the system's default\n", g_program_name, device_.c_str());
+        }
     }
+    SDL_AudioStream* stream = start_shared_stream(id, 2, rate_);
+    if (!stream && id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {  // connected but won't open: the default
+        std::fprintf(stderr, "%s: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n", g_program_name,
+                     device_.c_str(), SDL_GetError());
+        id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+        stream = start_shared_stream(id, 2, rate_);
+    }
+    if (!stream) { unavailable("no playback device"); close(); return false; }
+    using_named_device_ = id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    prefer_default_ = false;
+    adopt_shared_stream(stream);
     if (warned_) {
         std::fprintf(stderr, "%s: sound output recovered\n", g_program_name);
         recoveries_.fetch_add(1, std::memory_order_relaxed);
@@ -150,6 +189,7 @@ AudioOut::~AudioOut() { const std::lock_guard lock(device_mutex_); close(); }
 
 // The device's thread: SDL needs `bytes` more of the stream's own format.
 void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
+    if (callback_stream_.load(std::memory_order_acquire) != stream) return;
     feeds_.fetch_add(1, std::memory_order_relaxed);  // (alive: push's look)
     if (bytes <= 0) return;
     const size_t frames = (static_cast<size_t>(bytes) + 3) / 4;
@@ -202,6 +242,8 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
             return;
         }
     }
+    if (try_preferred_device(SDL_GetTicksNS()))
+        std::fprintf(stderr, "%s: returned to the preferred output %s\n", app_title(), device_.c_str());
     // SDL moves a stream on the system's default device to the new default when the system's
     // changes, and that device takes its sound in pieces of its own size: the period asked for at
     // open (a short one for a low latency) isn't asked of it. The queue's target follows the period,
