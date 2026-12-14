@@ -114,6 +114,10 @@ struct Settings {
     unsigned sound_latency_ms = 40;  // queued ahead of the device, 10-200. From the next start.
 
     bool operator==(const Settings&) const = default;
+
+    // Session state, never written to the INI. A failed recovery must not
+    // let a later menu save or autosave discard the original file.
+    bool save_allowed = true;
 };
 
 // The internal resolutions the menu offers, in percent (the file takes any of them, or auto).

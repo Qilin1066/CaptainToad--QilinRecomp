@@ -694,6 +694,7 @@ std::string settings_text(const Settings& s) {
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / kFileName; }
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
+    if (!s.save_allowed) return false;
     return qilin::rt::write_file_atomically(settings_file(folder), settings_text(s));
 }
 
@@ -726,7 +727,8 @@ Loaded load_settings(const std::filesystem::path& folder) {
         // the others go back to their defaults, the file as it was is kept beside it and a clean one written.
         const auto bad = qilin::settings_io::keep_bad_copy(file, text);
         const bool backed_up = !bad.empty();
-        const bool kept = backed_up && save_settings(folder, r.settings);
+        r.settings.save_allowed = r.writable = backed_up;
+        const bool kept = save_settings(folder, r.settings);
         for (const std::string& e : errors) r.log.push_back("settings: " + where + ", " + e + ": left at its default");
         r.problems.push_back(std::string(kFileName) + ": " + std::to_string(errors.size()) +
                              (errors.size() == 1 ? " line" : " lines") + " didn't read and went back to the default" +
@@ -742,7 +744,7 @@ Loaded load_settings(const std::filesystem::path& folder) {
     if (!missing) {
         // There but unreadable (locked, no permission): played with the defaults, and the file isn't overwritten.
         r.settings = default_settings();
-        r.writable = false;
+        r.settings.save_allowed = r.writable = false;
         r.log.push_back("settings: can't read " + where + ": playing with the defaults; it is left as it is");
         r.problems.push_back(std::string(kFileName) + " can't be read: playing with the defaults, and changes won't be saved");
         return r;
