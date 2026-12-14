@@ -11,6 +11,34 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-14
+
+- Fix Windows launchers reporting a complete player kit as incomplete
+- Fix a compiler error in the desktop launcher build
+- Handle long Windows launcher input and tool paths
+- Fix Windows launcher reopening player kit files
+- Publish display state only after a successful present
+- Recover playback across audio device and queue changes
+- Keep the active Android game intact until its replacement is ready
+- Recover Android on-device builds and serialize game imports
+- Keep settings navigation in focus and consume picture preview presses
+- Route Escape to active settings widgets and reset menu state between visits
+- Track settings shortcuts in event order and honor binding deadlines
+- Keep settings menus usable after resizing, reopening and controller changes
+- Fix Vulkan settings menu initialization and format recovery
+- Select a compute-capable Vulkan queue from complete device lists
+- Use FSR only for supported viewport upscaling
+- Synchronize frame readback and skip targets without rendered pixels
+- Preserve PNGs through failed replacement and report blocked texture dumps
+- Preserve captures when optional logs or output paths are unusable
+- Recover audio when the default output cannot start
+- Retry SDL audio with the normal buffer when low latency fails to start
+- Return Nintendo SDL audio to the preferred output after reconnect
+- Adapt audio buffering to larger callbacks and device changes during pause
+- Clear paused audio and restart playback with fresh samples
+- Keep Nintendo gameplay controls neutral after settings and focus changes
+- Expire stale Wii motion sources and preserve sensor activity order
+
 ## [0.2.3] - 2026-12-14
 
 ### Fixed

@@ -322,10 +322,10 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     }
     if (plain_directory(root / "LICENSES")) {
         const fs::path licences = kit.top / "LICENSES";
-        const auto status = fs::symlink_status(long_path(licences), ec);
-        const bool had_licences = !ec && fs::is_directory(status);
+        const auto licence_status = fs::symlink_status(long_path(licences), ec);
+        const bool had_licences = !ec && fs::is_directory(licence_status);
         const fs::path previous = staging / "previous-licenses";
-        if (status.type() == fs::file_type::not_found || (had_licences && move(licences, previous))) {
+        if (licence_status.type() == fs::file_type::not_found || (had_licences && move(licences, previous))) {
             const auto moved = move(root / "LICENSES", licences);
             if (!moved && had_licences) {
                 if (const auto restored = move(previous, licences); !restored) {
