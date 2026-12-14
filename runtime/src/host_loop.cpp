@@ -208,7 +208,10 @@ void host_loop(const HostOptions& options) {
 #if TOAD_SETTINGS_APPLY
     // The window made full screen (and on its display) at once, as the settings say: its size, and so a wide
     // preset's exact shape (settings.cpp), is known before the game sets up its frame buffers.
-    if (!o.headless) o.fullscreen = started.fullscreen, o.monitor = started.monitor;
+    if (!o.headless) {
+        o.fullscreen = started.fullscreen, o.monitor = started.monitor;
+        if (!replaying && writable) o.controller_history = qilin::native_path(options.data) / "controller-paths";
+    }
 #endif
     qilin::host::Display display(o);
 #if TOAD_SETTINGS_APPLY && TOAD_RENDER

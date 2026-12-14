@@ -7,6 +7,7 @@
 // a time (the fence is waited for before the next is recorded), so the one
 // descriptor set is rewritten for each.
 #include "qilin/host/display.hpp"
+#include "qilin/host/controller_history.hpp"
 #include "qilin/host/analog.hpp"
 #include <array>
 
@@ -238,7 +239,8 @@ struct Display::Impl {
     unsigned stick_threshold = 50, trigger_threshold = 50, pointer_deadzone = 25, rumble_strength = 100;
     std::array<std::string, 4> selected;
     std::vector<std::string> joined;   // in the order each first had a button pressed
-    std::map<std::string, std::string> last_paths;  // a controller's key: its SDL path when last opened
+    ControllerPaths last_paths;
+    bool controller_history_warned = false;
     bool log_input = false;    // TOAD_INPUT_LOG: every change of the buttons
     uint32_t logged = 0;
 
@@ -272,8 +274,9 @@ struct Display::Impl {
         std::vector<std::string> open;
         for (const Pad& existing : pads) open.push_back(existing.key);
         const char* path = SDL_GetGamepadPath(pad);
-        key = controller_key(key, path, open, last_paths);
-        if (path && *path) last_paths[key] = path;
+        const std::string token = path && *path ? controller_path_fingerprint(path) : std::string();
+        key = controller_key(key, token.c_str(), open, last_paths);
+        if (!token.empty()) last_paths[key] = token;
         Pad entry;
         entry.pad = pad; entry.id = id; entry.key = key;
         // Motion sensors (a DualSense or DualShock 4, a Switch Pro Controller, Joy-Cons, the
@@ -312,6 +315,19 @@ struct Display::Impl {
         }
     }
 
+    void remember_bound_controllers() {
+        if (options.controller_history.empty()) return;
+        for (const Pad& pad : pads) {
+            if (std::find(selected.begin(), selected.end(), pad.key) == selected.end()) continue;
+            const auto remembered = last_paths.find(pad.key);
+            if (remembered == last_paths.end()) continue;
+            if (!remember_controller_path(options.controller_history, pad.key, remembered->second) && !controller_history_warned) {
+                say("controllers: could not save the controller binding history");
+                controller_history_warned = true;
+            }
+        }
+    }
+
     void refresh_gamepads(bool force_scan) {
         close_disconnected_pads();
         if (force_scan || SDL_GetTicks() >= next_pad_scan) open_all_pads();
@@ -319,6 +335,7 @@ struct Display::Impl {
         // Give it a chance to reclaim its identity before filling vacancies.
         if (!pad_topology_changed) return;
         pad_topology_changed = false;
+        remember_bound_controllers();
         fill_automatic_places();
         update_player_lights();
     }
@@ -952,6 +969,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL can't start: %s", SDL_GetError());
         d.log_input = std::getenv("TOAD_INPUT_LOG") != nullptr;
         list_controllers();
+        d.last_paths = load_controller_paths(options.controller_history);
         d.open_all_pads();  // those already connected (not only the ones SDL announces later)
         const SDL_DisplayID on = display_named(options.monitor);
         SDL_PropertiesID props = SDL_CreateProperties();
@@ -1359,6 +1377,7 @@ void Display::set_player_controllers(const std::array<std::string, 4>& keys) {
     if (impl_->selected == keys) return;
     rumble(false);
     impl_->selected = keys;
+    impl_->remember_bound_controllers();
     impl_->fill_automatic_places();
     impl_->update_player_lights();
 }
