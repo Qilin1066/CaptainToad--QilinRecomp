@@ -21,6 +21,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -212,6 +213,8 @@ struct MotionClock {
 
 }  // namespace
 
+static bool motion_expired(uint64_t sample, uint64_t now);
+
 struct Display::Impl {
     Options options;
     Picture picture;
@@ -273,6 +276,7 @@ struct Display::Impl {
             MotionReading sample;
         };
         std::deque<BufferedMotion> motion;
+        std::optional<uint64_t> last_motion_event;
         MotionReading pending;              // accelerometer and gyroscope arrive as separate events
         MotionClock motion_clock;
         uint64_t accel_event_ns = 0, gyro_event_ns = 0;
@@ -290,8 +294,19 @@ struct Display::Impl {
         uint64_t motion_retry_at = 0;
         uint64_t nunchuk_event_ns = 0;
 
+        bool fresh_motion(uint64_t now) const {
+            return state.motion && last_motion_event && !motion_expired(*last_motion_event, now);
+        }
+
+        WiiRemoteState remote_state(uint64_t now) const {
+            WiiRemoteState result = wii;
+            if (motion_expired(nunchuk_event_ns, now)) std::fill_n(result.nunchuk_accel, 3, 0.0f);
+            return result;
+        }
+
         void reset_motion() {
             motion.clear();
+            last_motion_event.reset();
             pending = {};
             motion_clock = {};
             accel_event_ns = gyro_event_ns = nunchuk_event_ns = 0;
@@ -308,7 +323,8 @@ struct Display::Impl {
     // Every controller together: which real Wii Remote is played, and whose motion is read (pad indices; -1: none).
     MergedControllers merged() const {
         std::vector<MergingPad> all;
-        for (const Pad& p : pads) all.push_back({p.wii.present, p.used, p.state.motion});
+        const uint64_t now = SDL_GetTicksNS();
+        for (const Pad& p : pads) all.push_back({p.wii.present, p.used, p.fresh_motion(now)});
         return merge_controllers(all, others_used, polled);
     }
     unsigned stick_threshold = 50, trigger_threshold = 50, pointer_deadzone = 25, rumble_strength = 100;
@@ -1033,10 +1049,12 @@ MergedControllers merge_controllers(const std::vector<MergingPad>& pads, uint64_
         // (A time past `now`, from within the poll, is in use, not 584 years idle.)
         m.leads = used >= others_used || (used && used + kRemoteIdleNs > now);
     }
-    if (m.leads) m.motion = m.remote;
-    else
-        for (size_t i = 0; i < pads.size() && m.motion < 0; ++i)
-            if (!pads[i].remote && pads[i].motion) m.motion = int(i);
+    if (m.leads) {
+        if (pads[size_t(m.remote)].motion) m.motion = m.remote;
+    } else
+        for (size_t i = 0; i < pads.size(); ++i)
+            if (!pads[i].remote && pads[i].motion && (m.motion < 0 || pads[i].used > pads[size_t(m.motion)].used))
+                m.motion = static_cast<int>(i);
     return m;
 }
 
@@ -1293,15 +1311,16 @@ bool Display::poll() {
                 !std::all_of(e.gsensor.data, e.gsensor.data + 3, [](float value) { return std::isfinite(value); }))
                 continue;
             const auto& sensor = e.gsensor;
+            const uint64_t event_ns = sensor.timestamp ? sensor.timestamp : d.polled;
             for (Impl::Pad& pad : d.pads) {
                 if (pad.id != sensor.which) continue;
                 if (sensor.sensor == SDL_SENSOR_ACCEL_L && pad.nunchuk_accel_enabled) {
-                    if (sensor.timestamp < pad.nunchuk_event_ns) break;
-                    pad.nunchuk_event_ns = sensor.timestamp;
+                    if (event_ns < pad.nunchuk_event_ns) break;
+                    pad.nunchuk_event_ns = event_ns;
                     std::copy_n(sensor.data, 3, pad.wii.nunchuk_accel);
                     MotionReading extension;
                     std::copy_n(sensor.data, 3, extension.accel);
-                    if (remote_moving(pad.nunchuk_rest, extension, false)) pad.used = d.polled;
+                    if (remote_moving(pad.nunchuk_rest, extension, false)) pad.used = std::max(pad.used, event_ns);
                     break;
                 }
                 if (!pad.state.motion) break;
@@ -1309,26 +1328,27 @@ bool Display::poll() {
                 const bool gyro = sensor.sensor == SDL_SENSOR_GYRO;
                 constexpr uint64_t kGyroTimeoutNs = 100'000'000;
                 if (sensor.sensor == SDL_SENSOR_ACCEL) {
-                    if (sensor.timestamp < pad.accel_event_ns) break;
-                    if (!pad.accel_ready) pad.gyro_event_ns = sensor.timestamp;
+                    if (event_ns < pad.accel_event_ns) break;
+                    if (!pad.accel_ready) pad.gyro_event_ns = event_ns;
                     std::copy_n(sensor.data, 3, r.accel);
                     pad.accel_ready = true;
-                    pad.accel_event_ns = sensor.timestamp;
-                } else if (gyro && pad.gyro && pad.accel_ready && sensor.timestamp >= pad.accel_event_ns &&
-                           sensor.timestamp >= pad.gyro_event_ns && !motion_expired(pad.accel_event_ns, sensor.timestamp)) {
+                    pad.accel_event_ns = event_ns;
+                } else if (gyro && pad.gyro && pad.accel_ready && event_ns >= pad.accel_event_ns &&
+                           event_ns >= pad.gyro_event_ns && !motion_expired(pad.accel_event_ns, event_ns)) {
                     std::copy_n(sensor.data, 3, r.gyro);
-                    pad.gyro_event_ns = sensor.timestamp;
+                    pad.gyro_event_ns = event_ns;
                 } else {
                     break;
                 }
-                if (pad.wii.present && remote_moving(pad.rest, r, gyro)) pad.used = d.polled;
-                const bool gyro_timed_out = pad.gyro && !gyro && sensor.timestamp >= pad.gyro_event_ns &&
-                                            sensor.timestamp - pad.gyro_event_ns >= kGyroTimeoutNs;
+                if (remote_moving(pad.rest, r, gyro)) pad.used = std::max(pad.used, event_ns);
+                const bool gyro_timed_out = pad.gyro && !gyro && event_ns >= pad.gyro_event_ns &&
+                                            event_ns - pad.gyro_event_ns >= kGyroTimeoutNs;
                 if (gyro || !pad.gyro || gyro_timed_out) {
                     if (gyro_timed_out) std::fill_n(r.gyro, 3, 0.0f);
-                    r.ns = pad.motion_clock.advance(sensor.timestamp, sensor.sensor_timestamp, gyro);
+                    r.ns = pad.motion_clock.advance(event_ns, sensor.sensor_timestamp, gyro);
                     if (pad.motion.size() >= 1000) pad.motion.pop_front();
-                    pad.motion.push_back({sensor.timestamp, r});
+                    pad.motion.push_back({event_ns, r});
+                    pad.last_motion_event = event_ns;
                 }
                 break;
             }
@@ -1576,7 +1596,10 @@ void Display::set_player_controllers(const std::array<std::string, 4>& keys) {
 PadState Display::pad_state(int place) const {
     if (place >= 0) {
         const Impl::Pad* p = impl_->pad_at(place);
-        return p ? p->state : PadState{};
+        if (!p) return {};
+        PadState state = p->state;
+        state.motion = p->fresh_motion(SDL_GetTicksNS());
+        return state;
     }
     PadState all;
     uint32_t dpad = 0;  // directions some controller's own D-pad presses
@@ -1594,7 +1617,7 @@ PadState Display::pad_state(int place) const {
     // the sums, x & ~(b & ~x) was x: one controller's D-pad left under another's stick left was
     // taken for the stick, and dropped where the stick is the Nunchuk's.)
     all.stick_buttons &= ~dpad;
-    all.motion = merged.motion >= 0 && impl_->pads[size_t(merged.motion)].state.motion;
+    all.motion = merged.motion >= 0;
     return all;
 }
 std::vector<MotionReading> Display::take_motion(int place) {
@@ -1614,12 +1637,13 @@ std::vector<MotionReading> Display::take_motion(int place) {
     return out;
 }
 WiiRemoteState Display::wii_remote(int place) const {
+    const uint64_t now = SDL_GetTicksNS();
     if (place >= 0) {
         const Impl::Pad* p = impl_->pad_at(place);
-        return p ? p->wii : WiiRemoteState{};
+        return p ? p->remote_state(now) : WiiRemoteState{};
     }
     const int remote = impl_->merged().remote;
-    return remote >= 0 ? impl_->pads[size_t(remote)].wii : WiiRemoteState{};
+    return remote >= 0 ? impl_->pads[size_t(remote)].remote_state(now) : WiiRemoteState{};
 }
 bool Display::wii_remote_leads() const { return impl_->merged().leads; }
 float Display::take_wheel() {
