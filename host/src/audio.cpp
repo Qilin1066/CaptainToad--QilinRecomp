@@ -22,8 +22,9 @@ namespace {
 // the lifecycle mutex before this lock; callbacks never take that mutex.
 struct StreamLock {
     SDL_AudioStream* stream;
-    explicit StreamLock(SDL_AudioStream* s) : stream(s) { if (!SDL_LockAudioStream(stream)) fail("the stream's lock failed"); }
-    ~StreamLock() { SDL_UnlockAudioStream(stream); }
+    explicit StreamLock(SDL_AudioStream* s) : stream(SDL_LockAudioStream(s) ? s : nullptr) {}
+    ~StreamLock() { if (stream) SDL_UnlockAudioStream(stream); }
+    explicit operator bool() const { return stream != nullptr; }
 };
 size_t frames_of(double ms, unsigned rate) { return static_cast<size_t>(ms * double(rate) / 1000.0); }
 }  // namespace
@@ -214,6 +215,10 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
             period = double(piece) * 1000.0 / double(device.freq);
     }
     const StreamLock stream_lock(stream_);
+    if (!stream_lock) {
+        mark_failed("cannot lock the audio stream");
+        return;
+    }
     if (period > 0 && std::fabs(period - device_period_ms_) >= 0.5) {
         const double was = device_period_ms_;
         set_device_period(period);
@@ -277,6 +282,10 @@ void AudioOut::set_volume(unsigned percent, bool muted) {
     gain_ = gain;  // retained while unavailable, and taken at open
     if (!stream_) return;
     const StreamLock stream_lock(stream_);
+    if (!stream_lock) {
+        mark_failed("cannot lock the audio stream");
+        return;
+    }
     gain_ramp_.set(gain);  // (on the samples, over 10 ms: feed)
 }
 
@@ -304,6 +313,10 @@ void AudioOut::set_device_period_for_test(double period_ms) {
     const std::lock_guard device_lock(device_mutex_);
     if (!stream_) return set_device_period(period_ms);
     const StreamLock stream_lock(stream_);
+    if (!stream_lock) {
+        mark_failed("cannot lock the audio stream");
+        return;
+    }
     set_device_period(period_ms);
 }
 
