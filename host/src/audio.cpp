@@ -243,6 +243,9 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
             smoothed_ms_ = target_ms_;
             const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, static_cast<int>(rate)};
             if (!SDL_SetAudioStreamFormat(stream_, &spec, nullptr)) { mark_failed("cannot change format"); return; }
+            if (!SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f)) { mark_failed("cannot reset rate correction"); return; }
+            ratio_ = 1.0;
+            ratio_ppm_.store(1000000, std::memory_order_relaxed);
             rate_ = rate;
             transitions_.set_rate(rate_);
             gain_ramp_.set_rate(rate_);
@@ -307,7 +310,14 @@ void AudioOut::set_device_period(double period_ms) {
 void AudioOut::apply_limits() {
     const AudioLimits limits = audio_limits(double(latency_ms_) + ahead_.extra_ms(), device_period_ms_);
     target_ms_ = limits.target_ms, cap_ms_ = limits.cap_ms;
+    const size_t before = queue_.size();
     queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
+    if (const size_t dropped = before - queue_.size()) {
+        discontinuity_ = true;
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+        dropped_us_.fetch_add(static_cast<uint64_t>(double(dropped) * 1e6 / double(rate_)), std::memory_order_relaxed);
+        smoothed_ms_ = target_ms_;
+    }
 }
 void AudioOut::set_device_period_for_test(double period_ms) {
     const std::lock_guard device_lock(device_mutex_);
