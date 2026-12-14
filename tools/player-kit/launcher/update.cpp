@@ -41,9 +41,10 @@ std::expected<fs::path, std::string> staging_folder(const Kit& kit) {
 // Startup cleanup and a new install may coincide within the launcher.
 std::mutex update_files;
 
-struct UnpackingStatus {
+struct ProgressStage {
     std::atomic<bool>& flag;
-    ~UnpackingStatus() { flag = false; }
+    explicit ProgressStage(std::atomic<bool>& active) : flag(active) { flag = true; }
+    ~ProgressStage() { flag = false; }
 };
 
 // Moves `from` to `to`; on a failure, says so. A rename on Windows fails for
@@ -118,6 +119,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
                                                     const std::atomic<bool>& cancel) {
     progress.received = 0;
     progress.total = 0;
+    progress.verifying = false;
     progress.unpacking = false;
     if (cancel) return std::unexpected("The update was stopped.");
     if (!portable_plain_name(release.asset_name)) return std::unexpected("The release has an invalid download name.");
@@ -153,7 +155,9 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     if (progress.total && stored_size != progress.total) return give_up("The download size differs from the published size.");
     // GitHub's own checksum of the file it was given: a download that differs is refused.
     if (!release.asset_sha256.empty()) {
-        const auto sum = sha256_file(archive);
+        const ProgressStage verifying{progress.verifying};
+        const auto sum = sha256_file(archive, &cancel);
+        if (cancel) return give_up("The update was stopped.");
         if (!sum) return give_up("The download can't be read back (" + sum.error() + ").");
         if (*sum != release.asset_sha256) {
             note_update(kit, release, "sha256 " + *sum + " differs from GitHub's " + release.asset_sha256 + ": refused");
@@ -165,11 +169,16 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     }
 
     // Unpack.
-    const UnpackingStatus unpacking{progress.unpacking};
-    progress.unpacking = true;
-    if (const auto unpacked = unpack(archive, staging / "unpacked", staging / "unpack.log"); !unpacked)
-        return give_up("Unpacking the download failed (" + unpacked.error() + ").");
+    const ProgressStage unpacking{progress.unpacking};
     if (cancel) return give_up("The update was stopped.");
+    const fs::path unpack_log = staging / "unpack.log";
+    const auto unpacked = unpack(archive, staging / "unpacked", unpack_log);
+    if (cancel) return give_up("The update was stopped.");
+    if (!unpacked) {
+        const std::string detail = tail(unpack_log, 20);
+        note_update(kit, release, "Unpacking failed: " + unpacked.error() + "\n" + detail);
+        return give_up("Unpacking the download failed (" + unpacked.error() + ").");
+    }
 
     // A move that fails while undoing one leaves a state the player must be
     // told about as it is: the download stays (it holds the only copy of what

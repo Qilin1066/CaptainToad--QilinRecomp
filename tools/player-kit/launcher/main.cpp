@@ -897,6 +897,7 @@ private:
         update_ = UpdateState::Installing;
         download_.received = 0;
         download_.total = 0;
+        download_.verifying = false;
         download_.unpacking = false;
         cancel_ = false;
         run_task([this, kit = games_.front().kit, release = *release_] {
@@ -1037,9 +1038,11 @@ void App::draw_update() {
                 ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-1, 0), "Unpacking and installing...");
             } else {
                 // Its size unknown (GitHub gave none): moving, not stuck at nothing.
-                const std::string text = "Downloading " + show_bytes(got) + (total ? " of " + show_bytes(total) : std::string());
+                const bool verifying = download_.verifying;
+                const std::string text = verifying ? "Verifying download..." :
+                    "Downloading " + show_bytes(got) + (total ? " of " + show_bytes(total) : std::string());
                 const float stop_width = ImGui::CalcTextSize("Stop").x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x;
-                ImGui::ProgressBar(total ? static_cast<float>(static_cast<double>(got) / static_cast<double>(total))
+                ImGui::ProgressBar(!verifying && total ? static_cast<float>(static_cast<double>(got) / static_cast<double>(total))
                                          : -1.0f * static_cast<float>(ImGui::GetTime()),
                                    ImVec2(-stop_width, 0), text.c_str());
                 // The download can be stopped (install_update minds cancel_): nothing is changed then.
