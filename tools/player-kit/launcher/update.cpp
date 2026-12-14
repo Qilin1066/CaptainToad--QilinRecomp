@@ -380,11 +380,15 @@ void clean_after_update(const Kit& kit) {
     }).detach();
 }
 
-bool start_detached(const fs::path& exe, const fs::path& cwd) {
+bool start_detached(const fs::path& exe) {
     Command c;
     c.exe = exe;
-    std::error_code ec;
-    c.cwd = fs::is_directory(long_path(cwd), ec) ? cwd : exe.parent_path();
+#if defined(__APPLE__)
+    // The executable is in <app>/Contents/MacOS, under the installed app's name.
+    c.cwd = exe.parent_path().parent_path().parent_path();
+#else
+    c.cwd = exe.parent_path();
+#endif
     c.build_tool = false;
     return Process::start(c).has_value();
 }
