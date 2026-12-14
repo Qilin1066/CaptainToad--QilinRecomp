@@ -143,6 +143,13 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     if (!reserved) return std::unexpected("Can't make a folder beside this one for the download (" + reserved.error() + ").");
     const auto& staging = *reserved;
     const auto give_up = [&](std::string message) {
+#if defined(__APPLE__)
+        std::error_code mount_error;
+        if (fs::symlink_status(staging / "mounted", mount_error).type() != fs::file_type::not_found) {
+            return std::unexpected(std::move(message) + " The update files were kept at " + show(staging) +
+                                   " because the disk image may still be mounted. The installed app was kept.");
+        }
+#endif
         std::error_code ignored;
         fs::remove_all(long_path(staging), ignored);
         return std::unexpected(std::move(message) + " Nothing was changed.");

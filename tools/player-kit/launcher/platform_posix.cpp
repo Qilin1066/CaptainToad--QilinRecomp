@@ -359,7 +359,12 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
         fs::create_directories(mount, ec);
         auto attached = run(tool("/usr/bin/hdiutil", {"attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount.string(), archive.string()},
                                  into, log));
-        if (!attached || *attached != 0) return std::unexpected("the disk image can't be opened (" + (attached ? describe_exit(*attached) : attached.error()) + ")");
+        if (!attached || *attached != 0) {
+            // A partially successful attach may still occupy the mount point.
+            // Remove it only if it is an empty, unmounted directory.
+            fs::remove(mount, ec);
+            return std::unexpected("the disk image can't be opened (" + (attached ? describe_exit(*attached) : attached.error()) + ")");
+        }
         std::expected<void, std::string> result;
         int apps = 0;
         for (fs::directory_iterator it(mount, ec), end; !ec && it != end; it.increment(ec)) {
@@ -377,8 +382,11 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
         else if (result && apps == 0) result = std::unexpected(std::string("the disk image holds no app"));
         Command detach = tool("/usr/bin/hdiutil", {"detach", mount.string(), "-force"}, into, log);
         detach.append = true;
-        (void)run(detach);
+        const auto detached = run(detach);
+        if (!detached || *detached != 0)
+            return std::unexpected("the disk image can't be detached (" + (detached ? describe_exit(*detached) : detached.error()) + ")");
         fs::remove(mount, ec);
+        if (ec) return std::unexpected("the disk image mount folder can't be removed (" + ec.message() + ")");
         if (cancel && cancel->load()) return std::unexpected("stopped");
         return result;
 #else
