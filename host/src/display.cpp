@@ -374,7 +374,15 @@ struct Display::Impl {
     bool moved = false;
     bool moved_unfocused = false;  // (seen while another window had the focus: reported when it's back)
     float mouse_x = 0, mouse_y = 0;  // window pixels
-    float pic_x = 0, pic_y = 0, pic_w = 1, pic_h = 1;  // the picture's place, last present
+    float pic_x = 0, pic_y = 0, pic_w = 0, pic_h = 0;  // the picture's place, last present
+    bool pointer_reproject = false;
+
+    void set_pointer_picture(const VkRect2D& rect) {
+        const float x = float(rect.offset.x), y = float(rect.offset.y);
+        const float w = float(rect.extent.width), h = float(rect.extent.height);
+        pointer_reproject |= x != pic_x || y != pic_y || w != pic_w || h != pic_h;
+        pic_x = x; pic_y = y; pic_w = w; pic_h = h;
+    }
     std::function<bool(const void*)> hook;
     std::function<void(VkCommandBuffer)> overlay;
 
@@ -708,7 +716,7 @@ struct Display::Impl {
 
     // Record: the source ready to sample (uploading the frame if it's ours),
     // the passes on it, then the drawing into dst, left in final_layout.
-    void record(VkImage dst, VkImageView dst_view, VkExtent2D dst_size, VkImageLayout final_layout, float aspect, uint32_t lines,
+    VkRect2D record(VkImage dst, VkImageView dst_view, VkExtent2D dst_size, VkImageLayout final_layout, float aspect, uint32_t lines,
                 VkImage src) {
         if (src == VK_NULL_HANDLE) {
             transition(cmd, frame.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -735,14 +743,13 @@ struct Display::Impl {
         ri.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &ri);
         const VkRect2D r = place(dst_size, aspect, lines);
-        pic_x = float(r.offset.x), pic_y = float(r.offset.y), pic_w = float(r.extent.width), pic_h = float(r.extent.height);
-        const VkViewport vp{pic_x, pic_y, pic_w, pic_h, 0, 1};
+        const VkViewport vp{float(r.offset.x), float(r.offset.y), float(r.extent.width), float(r.extent.height), 0, 1};
         const VkRect2D whole{{0, 0}, dst_size};
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &whole);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[picture.look == Look::crt ? 1 : 0]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
-        const Push p{{lines ? static_cast<float>(std::clamp(rounded_raster_width(lines, aspect), 1.0, double{UINT32_MAX})) : pic_w, lines ? float(lines) : pic_h}, picture.scanlines, picture.mask};
+        const Push p{{lines ? static_cast<float>(std::clamp(rounded_raster_width(lines, aspect), 1.0, double{UINT32_MAX})) : vp.width, lines ? float(lines) : vp.height}, picture.scanlines, picture.mask};
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         if (overlay) {
@@ -754,6 +761,7 @@ struct Display::Impl {
         transition(cmd, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final_layout);
         if (src != VK_NULL_HANDLE)  // back as the caller gave it
             transition(cmd, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        return r;
     }
 };
 
@@ -998,14 +1006,14 @@ bool Display::poll() {
         rumble(false);
         d.moved = false;
     };
-    const auto update_mouse = [&](float x, float y) {
+    const auto update_mouse = [&](float x, float y, [[maybe_unused]] bool activity = true) {
         const float density = SDL_GetWindowPixelDensity(d.window);
         const float pixel_x = x * density, pixel_y = y * density;
         if (!std::isfinite(pixel_x) || !std::isfinite(pixel_y)) return;
         d.mouse_x = pixel_x;
         d.mouse_y = pixel_y;
         d.moved = true;
-        d.others_used = d.polled;
+        if (activity) d.others_used = d.polled;
     };
     while (SDL_PollEvent(&e)) {
         if (!accepts_event(e, window_id)) continue;
@@ -1088,6 +1096,14 @@ bool Display::poll() {
     }
     // (A leave as a click on another window took the focus would otherwise be lost: the pointer
     // stayed where it was until the mouse moved again.)
+    if (d.pointer_reproject && focused()) {
+        d.pointer_reproject = false;
+        if (SDL_GetMouseFocus() == d.window) {
+            float x = 0, y = 0;
+            SDL_GetMouseState(&x, &y);
+            update_mouse(x, y, false);
+        }
+    }
     d.moved = mouse_report(focused(), d.moved, d.moved_unfocused);
     if (!focused()) {
         clear_focus_input();
@@ -1223,7 +1239,7 @@ void Display::right_stick(float& x, float& y) const {
 }
 bool Display::mouse_moved(float& x, float& y) const {
     const Impl& d = *impl_;
-    if (!d.moved) return false;
+    if (!d.moved || d.pic_w <= 0 || d.pic_h <= 0) return false;
     x = (d.mouse_x - d.pic_x) / d.pic_w * 2.0f - 1.0f;
     y = 1.0f - (d.mouse_y - d.pic_y) / d.pic_h * 2.0f;
     return true;
@@ -1450,8 +1466,9 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(d.cmd, &bi), "vkBeginCommandBuffer");
-    d.record(dst, dst_view, dst_size, d.window ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspect,
-             lines, src);
+    const auto picture_rect = d.record(dst, dst_view, dst_size,
+                                       d.window ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       aspect, lines, src);
     check(vkEndCommandBuffer(d.cmd), "vkEndCommandBuffer");
 
     VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
@@ -1504,6 +1521,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         d.waitable_id = id;
         d.surfaces_lost = 0;
         ++d.present_stats.presents;
+        d.set_pointer_picture(picture_rect);
     }
     return true;
 }
