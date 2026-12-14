@@ -161,20 +161,23 @@ bool AudioOut::try_open() {
     // The device asked for, if it's there (Billy Hatcher's); else the system's default, which SDL
     // moves to the new default device when the system's changes.
     SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
-    const bool prefer_default = prefer_default_;
-    if (!device_.empty() && !prefer_default) {
-        id = find_playback_device(device_);
-        if (id == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK && !warned_) {
+    // Try the default first after a named device failed. If the default
+    // still cannot start, the named output may already be usable again.
+    SDL_AudioStream* stream = prefer_default_ ? start_shared_stream(id, 2, rate_) : nullptr;
+    if (!stream && !device_.empty()) {
+        const auto named = find_playback_device(device_);
+        if (named != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
+            stream = start_shared_stream(named, 2, rate_);
+            if (stream) id = named;
+            else if (!prefer_default_) {
+                std::fprintf(stderr, "%s: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n", g_program_name,
+                             device_.c_str(), SDL_GetError());
+            }
+        } else if (!prefer_default_ && !warned_) {
             std::fprintf(stderr, "%s: the settings' sound device \"%s\" isn't connected: using the system's default\n", g_program_name, device_.c_str());
         }
     }
-    SDL_AudioStream* stream = start_shared_stream(id, 2, rate_);
-    if (!stream && id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {  // connected but won't open: the default
-        std::fprintf(stderr, "%s: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n", g_program_name,
-                     device_.c_str(), SDL_GetError());
-        id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
-        stream = start_shared_stream(id, 2, rate_);
-    }
+    if (!stream && !prefer_default_) stream = start_shared_stream(id, 2, rate_);
     if (!stream) { unavailable("no playback device"); close(); return false; }
     using_named_device_ = id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     prefer_default_ = false;
