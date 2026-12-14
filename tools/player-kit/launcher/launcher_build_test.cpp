@@ -377,6 +377,18 @@ int main(int argc, char** argv) {
     fs::create_directories(compiler.parent_path());
 #if defined(_WIN32)
     {
+        // Build identity reopens the verbatim paths produced by directory enumeration.
+        const auto icon = top / "kit" / "lib" / "icon.o";
+        put(icon, "fixture icon");
+        const auto prefixed = long_path(icon);
+        CHECK(long_path(prefixed).native() == prefixed.native());
+        const auto digest = sha256_file(icon);
+        CHECK(digest.has_value() && sha256_file(prefixed) == digest);
+        fs::remove(icon);
+    }
+#endif
+#if defined(_WIN32)
+    {
         const auto output = top / "startup-stdout.log";
         const auto errors = top / "startup-stderr.log";
         put(output, "previous stdout");
