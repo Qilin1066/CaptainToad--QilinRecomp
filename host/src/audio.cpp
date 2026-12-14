@@ -172,13 +172,14 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     if (!lr || rate == 0 || rate > 192000 || frames > size_t(std::numeric_limits<int>::max()) / 4)
         fail("invalid sound buffer or sample rate");
     const std::lock_guard device_lock(device_mutex_);
+    if (paused_) return;
     // A device chosen by name that is unplugged (a USB card pulled, a Bluetooth headset gone) just
     // goes quiet, with no error: SDL moves only a stream on the default device. Its callback
     // silent for a second while the game kept pushing, it is given up for the system's default
     // (Billy Hatcher's keep_playing). A push 250 ms or more after the last (the computer asleep, a
     // long load) starts the look again: then the device isn't the one that stopped.
     const auto now = std::chrono::steady_clock::now();
-    if (!stream_ || paused_) {
+    if (!stream_) {
         fed_at_ = now;
     } else if (const uint64_t feeds = feeds_.load(std::memory_order_relaxed);
                feeds != feeds_seen_ || now - pushed_at_ >= std::chrono::milliseconds(250)) {
@@ -295,10 +296,31 @@ void AudioOut::set_volume(unsigned percent, bool muted) {
 void AudioOut::set_paused(bool paused) {
     const std::lock_guard device_lock(device_mutex_);
     if (paused == paused_) return;
-    paused_ = paused;  // kept for a device opened again meanwhile (try_open)
-    if (!stream_) return;
-    if (!(paused ? SDL_PauseAudioStreamDevice(stream_) : SDL_ResumeAudioStreamDevice(stream_)))
-        mark_failed(paused ? "cannot pause the device" : "cannot resume the device");
+    paused_ = paused;  // a replacement opens in the same state
+    fed_at_ = pushed_at_ = std::chrono::steady_clock::now();
+    feeds_seen_ = feeds_.load(std::memory_order_relaxed);
+    if (!stream_ || (!paused && failed_.load(std::memory_order_acquire))) return;
+    if (!(paused ? SDL_PauseAudioStreamDevice(stream_) : SDL_ResumeAudioStreamDevice(stream_))) {
+        if (paused) mark_failed("cannot pause the device");
+        else mark_failed("cannot resume the device");
+    }
+    if (!paused) return;
+
+    const StreamLock stream_lock(stream_);
+    if (!stream_lock) {
+        mark_failed("cannot lock the audio stream");
+        return;
+    }
+    // A resumed game starts with fresh samples, including the SDL buffer.
+    queue_.clear();
+    smoothed_ms_ = target_ms_;
+    ratio_ = 1.0;
+    ratio_ppm_.store(1000000, std::memory_order_relaxed);
+    transitions_.set_rate(rate_);
+    gain_ramp_.jump(gain_);
+    discontinuity_ = false;
+    if (!SDL_ClearAudioStream(stream_)) mark_failed("cannot clear audio on pause");
+    if (!SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f)) mark_failed("cannot reset playback speed on pause");
 }
 
 // The queue's target and cap for a device period, without emptying it (device_mutex_ and the
