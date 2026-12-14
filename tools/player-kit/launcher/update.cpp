@@ -180,7 +180,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     const ProgressStage unpacking{progress.unpacking};
     if (cancel) return give_up("The update was stopped.");
     const fs::path unpack_log = staging / "unpack.log";
-    const auto unpacked = unpack(archive, staging / "unpacked", unpack_log);
+    const auto unpacked = unpack(archive, staging / "unpacked", unpack_log, &cancel);
     if (cancel) return give_up("The update was stopped.");
     if (!unpacked) {
         const std::string detail = tail(unpack_log, 20);
