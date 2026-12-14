@@ -7,6 +7,7 @@
 // a time (the fence is waited for before the next is recorded), so the one
 // descriptor set is rewritten for each.
 #include "qilin/host/display.hpp"
+#include "qilin/host/rumble.hpp"
 #include "qilin/host/controller_history.hpp"
 #include "qilin/host/analog.hpp"
 #include <array>
@@ -234,7 +235,7 @@ struct Display::Impl {
         uint32_t tapped = 0;
         int trigger_tap_l = 0, trigger_tap_r = 0;
         uint32_t analog_held = 0;
-        uint64_t rumble_until = 0;
+        RumbleOutput rumble;
         uint32_t buttons = 0;
         float stick_x = 0, stick_y = 0;
         PadState state;
@@ -242,7 +243,6 @@ struct Display::Impl {
         MotionReading pending;              // gathering: accelerometer and gyroscope come as separate events
         WiiRemoteState wii;
         bool gyro = false;
-        bool rumbling = false;
         bool awaiting_release = false;
         bool pressed = false;  // a button seen since it was opened (said once; it has joined)
         uint64_t used = 0;     // when last in use (SDL_GetTicksNS; 0: not yet)
@@ -1522,27 +1522,20 @@ void Display::pad_right_stick(int place, float& x, float& y) const {
 }
 
 void Display::rumble(bool on) {
-    for (size_t i = 0; i < impl_->pads.size(); ++i) {
-        auto& pad = impl_->pads[i];
-        const bool active = on && focused() && impl_->rumble_strength != 0;
-        const uint64_t now = SDL_GetTicks();
-        if (active == pad.rumbling && (!active || now < pad.rumble_until)) continue;
-        const auto strength = static_cast<Uint16>(65535u * impl_->rumble_strength / 100u);
-        if (SDL_RumbleGamepad(pad.pad, active ? strength : 0, active ? strength : 0, active ? 250 : 0)) {
-            pad.rumbling = active; pad.rumble_until = now + 100;
-        }
-    }
+    const auto now = SDL_GetTicks();
+    const auto strength = static_cast<Uint16>(on && focused() ? 65535u * impl_->rumble_strength / 100u : 0);
+    for (auto& pad : impl_->pads)
+        pad.rumble.update(now, strength, strength, [&](Uint16 low, Uint16 high) {
+            return SDL_RumbleGamepad(pad.pad, low, high, low || high ? 250 : 0);
+        });
 }
 void Display::rumble_pad(int place, bool on) {
     auto* pad = impl_->pad_at(place);
     if (!pad) return;
-    const bool active = on && focused() && impl_->rumble_strength != 0;
-    const uint64_t now = SDL_GetTicks();
-    if (active == pad->rumbling && (!active || now < pad->rumble_until)) return;
-    const auto strength = static_cast<Uint16>(65535u * impl_->rumble_strength / 100u);
-    if (SDL_RumbleGamepad(pad->pad, active ? strength : 0, active ? strength : 0, active ? 250 : 0)) {
-        pad->rumbling = active; pad->rumble_until = now + 100;
-    }
+    const auto strength = static_cast<Uint16>(on && focused() ? 65535u * impl_->rumble_strength / 100u : 0);
+    pad->rumble.update(SDL_GetTicks(), strength, strength, [&](Uint16 low, Uint16 high) {
+        return SDL_RumbleGamepad(pad->pad, low, high, low || high ? 250 : 0);
+    });
 }
 
 bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh, float aspect, uint32_t lines) {
