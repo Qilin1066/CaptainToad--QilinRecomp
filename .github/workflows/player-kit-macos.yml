@@ -76,7 +76,7 @@ jobs:
       matrix:
         game: ${{ fromJSON(needs.games.outputs.games) }}
     name: ${{ matrix.game }} ios-kit
-    runs-on: macos-15   # Apple silicon, Xcode 16 with the iOS SDK and Simulator
+    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-26' || 'macos-15' }} # Apple silicon
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
@@ -126,7 +126,7 @@ jobs:
       matrix:
         game: ${{ fromJSON(needs.games.outputs.games) }}
     name: ${{ matrix.game }} package
-    runs-on: macos-15   # Apple silicon, Xcode 16
+    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-26' || 'macos-15' }} # Apple silicon
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
