@@ -280,7 +280,7 @@ int main() {
                 for (int j = 0; j < 128; ++j) generated[i].push_back(capture_archive_name());
             });
         }
-        for (auto& t : threads) t.join();
+        for (auto& thread : threads) thread.join();
         std::set<std::string> names;
         bool valid = true;
         for (const auto& batch : generated) {
