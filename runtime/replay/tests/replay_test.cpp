@@ -456,8 +456,9 @@ void program_tests() {
         return picture(w, h, 1);
     }, w, h);
     check(restarted == 1 && rp::frame() == 0 && !rp::finished(), "a late picture cannot advance a replacement session");
-    rp::on_present();
     rp::shown(1, [] { return std::vector<uint8_t>{}; }, w, h);
+    check(!rp::finished(), "a shown frame cannot finish the replay before the guest records it");
+    rp::on_present();
     check(rp::finished(), "the replacement session finishes on its own frame");
     rp::stop();
     std::error_code ignored;

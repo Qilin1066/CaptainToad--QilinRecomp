@@ -65,19 +65,18 @@ jobs:
       - id: games
         run: echo "games=$(sh tools/player-kit/game-info.sh games)" >> "$GITHUB_OUTPUT"
 
-  # The iOS kit (iPadOS and iOS): built for a device, which the download
-  # carries, and for the Simulator; an app linked from each by the kit's
-  # Xcode project (unsigned), and the Simulator's run there in its self test.
-  ios-kit:
+  # Build and test the iPad kit, then package it with the universal Mac app
+  # on the same Apple silicon runner.
+  package:
     needs: games
     if: needs.games.outputs.games != '[]'
     strategy:
       fail-fast: false
       matrix:
         game: ${{ fromJSON(needs.games.outputs.games) }}
-    name: ${{ matrix.game }} ios-kit
+    name: ${{ matrix.game }} package
     runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-26' || 'macos-15' }} # Apple silicon
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
         with:
@@ -106,38 +105,13 @@ jobs:
         run: |
           # A release tag's version must be CMakeLists.txt's; an untagged build's is git describe's (X.Y.Z-N-gHASH).
           version="$(sh tools/player-kit/game-info.sh version "$GAME")"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
-          tools/player-kit/package-ios-kit.sh "$GAME" "$version" "$PWD/ios-kit" device
-          tools/player-kit/package-ios-kit.sh "$GAME" "$version" "$PWD/ios-kit-simulator" simulator
+          tools/player-kit/package-ios-kit.sh "$GAME" "$version" "$RUNNER_TEMP/ios-kit" device
+          tools/player-kit/package-ios-kit.sh "$GAME" "$version" "$RUNNER_TEMP/ios-kit-simulator" simulator
       - name: Check (an app for a device and for the Simulator, run there)
-        run: tools/player-kit/check-ios-kit.sh "$GAME" "$PWD/ios-kit" "$PWD/ios-kit-simulator"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ env.PACKAGE }}-ios-kit
-          path: ios-kit
-          retention-days: 14
-          if-no-files-found: error   # a missing download fails the run, not a warning
-
-  package:
-    needs: [games, ios-kit]
-    strategy:
-      fail-fast: false
-      matrix:
-        game: ${{ fromJSON(needs.games.outputs.games) }}
-    name: ${{ matrix.game }} package
-    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-26' || 'macos-15' }} # Apple silicon
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0   # the tags, for the version of an untagged build
-      - name: The game (tools/game.conf)
-        env:
-          GAME: ${{ matrix.game }}
-        run: sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
-      - name: Compiler messages as annotations
-        run: echo "::add-matcher::.github/matchers/compilers.json"
+        run: tools/player-kit/check-ios-kit.sh "$GAME" "$RUNNER_TEMP/ios-kit" "$RUNNER_TEMP/ios-kit-simulator"
       - name: Get MoltenVK and the licences (pinned, checked)
         run: |
           set -eu
@@ -163,10 +137,6 @@ jobs:
           echo "PYTHON_ARCHIVE_X86_64=$PWD/python-x86_64.tar.gz" >> "$GITHUB_ENV"
           echo "MOLTENVK=$PWD/moltenvk" >> "$GITHUB_ENV"
           echo "MOLTENVK_NOTICES=$PWD/notices" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ env.PACKAGE }}-ios-kit
-          path: ${{ runner.temp }}/ios-kit
       # The shader translator, self-contained (the player needs no .NET): built
       # from the pinned Ryubing source with this project's patches.
       - uses: actions/setup-dotnet@v4
@@ -180,11 +150,8 @@ jobs:
       - name: Package
         run: |
           export IOS_KIT="$RUNNER_TEMP/ios-kit"
-          # A release tag's version must be CMakeLists.txt's; an untagged build's is git describe's (X.Y.Z-N-gHASH).
-          version="$(sh tools/player-kit/game-info.sh version "$GAME")"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
           clang++ --version
-          tools/player-kit/package-macos.sh "$GAME" "$version" "$PWD/$PACKAGE-$version-macos.dmg"
+          tools/player-kit/package-macos.sh "$GAME" "$VERSION" "$PWD/$PACKAGE-$VERSION-macos.dmg"
       - name: Check (Apple silicon)
         run: tools/player-kit/check-macos.sh "$GAME" "$PWD/$PACKAGE-$VERSION-macos.dmg"
       - uses: actions/upload-artifact@v4

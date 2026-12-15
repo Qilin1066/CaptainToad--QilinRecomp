@@ -254,7 +254,8 @@ bool finished() {
     State& s = state();
     const std::lock_guard l(s.lock);
     const auto end = end_frame(s);
-    const uint64_t reached = s.attached ? s.shown : s.frames;
+    // The display can see a new frame before the guest reaches on_present().
+    const uint64_t reached = s.attached ? std::min(s.shown, s.frames) : s.frames;
     if (!s.started || !end || reached < *end) return false;
     if (!s.end_logged) {
         s.end_logged = true;
