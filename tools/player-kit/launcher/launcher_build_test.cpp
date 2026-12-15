@@ -589,11 +589,11 @@ int main(int argc, char** argv) {
             CHECK(child && *child == 0);
         }
         const auto sheet = deep / "test.cue";
-        const auto track = deep / "track.bin";
+        const auto deep_track = deep / "track.bin";
         CHECK(write_file(sheet, "FILE \"track.bin\" BINARY\n  TRACK 01 MODE1/2352\n").has_value());
-        CHECK(write_file(track, "synthetic track").has_value());
+        CHECK(write_file(deep_track, "synthetic track").has_value());
         const auto original_disc = build_input_identity(sheet);
-        CHECK(write_file(track, "changed track").has_value());
+        CHECK(write_file(deep_track, "changed track").has_value());
         const auto changed_disc = build_input_identity(sheet);
         CHECK(original_disc && changed_disc && original_disc != changed_disc);
         std::error_code cleanup;
@@ -1247,14 +1247,14 @@ int main(int argc, char** argv) {
         CHECK(base_bytes.has_value());
         if (base_bytes) {
             put(overlay_compiler, *base_bytes + "A");
-            const auto stamp = fs::last_write_time(overlay_compiler);
+            const auto compiler_stamp = fs::last_write_time(overlay_compiler);
             const auto original_cache = job.cache;
             job.cache = job.cwd / "replacement-compiler-cache";
             job.compiler = overlay_compiler;
             compile(0);
             compile(1);
             put(overlay_compiler, *base_bytes + "B");
-            fs::last_write_time(overlay_compiler, stamp);
+            fs::last_write_time(overlay_compiler, compiler_stamp);
             compile(0);
             compile(1);
             job.compiler = compiler;
