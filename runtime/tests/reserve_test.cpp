@@ -72,6 +72,12 @@ using nx::plat::Mapped;
 
 // The Linux, Windows and Android layouts, in the order Linux and Windows try them (Android: low alias first).
 constexpr nx::Layout kGeneric[] = {nx::kLayoutStandard, nx::kLayoutLowAlias, nx::kLayoutBelow, nx::kLayoutBetween};
+// Those four are Linux's, Windows' and Android's, whose modules are at 0x40_0000_0000 (cpu.h's NX_BASE); Apple
+// builds put the modules lower and use their own layout, so the four are checked against the base they run with.
+constexpr uint64_t kGenericModuleBase = 0x4000000000ull;
+#if !defined(__APPLE__)
+static_assert(nx::kModuleBase == kGenericModuleBase, "the generic layouts are checked against the modules' base");
+#endif
 
 const char* chosen(const std::vector<Mapped>& used) {
     const int i = nx::choose_layout(kGeneric, std::size(kGeneric), nx::address_top_of(used), used);
@@ -89,7 +95,7 @@ void check_choice(const char* what, const std::vector<Mapped>& used, unsigned bi
 void layout_tests() {
     // Every layout apart in itself, inside Horizon's 39 bits and clear of the modules.
     for (const nx::Layout& l : kGeneric) {
-        std::vector<Mapped> others{{nx::kModuleBase, nx::kModuleBase + nx::kModuleSize, "modules"}};
+        std::vector<Mapped> others{{kGenericModuleBase, kGenericModuleBase + nx::kModuleSize, "modules"}};
         bool apart = true;
         for (const nx::GuestRange& r : nx::layout_ranges(l)) {
             apart = apart && nx::range_conflict(r.name, r.base, r.size, nx::kAddressSpaceBase + nx::kAddressSpaceSize,
@@ -156,7 +162,7 @@ void layout_tests() {
     // A 36-bit space (16 KiB pages, 2 levels): not even the modules fit, and that is what is said.
     const std::vector<Mapped> tiny{{0xffffde000ull, 0xffffff000ull, "[stack]"}};
     check_choice("36 bits", tiny, 36, "(none)");
-    const std::string past = nx::range_conflict("modules", nx::kModuleBase, nx::kModuleSize,
+    const std::string past = nx::range_conflict("modules", kGenericModuleBase, nx::kModuleSize,
                                                 nx::address_top_of(tiny), tiny);
     std::printf("   (%s)\n", past.c_str());
     check(past.find("past the top") != std::string::npos, "36 bits: the modules are past the top, and it says so");
