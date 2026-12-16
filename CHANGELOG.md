@@ -13,6 +13,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 - Controls page: "Defaults: face buttons by label" follows the letters printed on the pad used last. On a Switch Pro Controller or Joy-Cons it no longer swaps A with B and X with Y (it now gives the same as "by position"), and a GameCube-style pad's B and X land on the right buttons. Xbox and PlayStation pads are unchanged. The default bindings ("by position") were already right on Nintendo pads; saved bindings are kept as they are.
 - Controls page: a face button is shown with the letter the connected pad prints on it (a Switch Pro Controller's A shows as "Pad A", where it used to show as "Pad B"). The settings file still names the buttons by place, as an Xbox pad does.
+- Controls page: pushing the left stick while a button waits to be set no longer binds the D-pad direction (which the stick doesn't press in the game); the stick is ignored there, and the D-pad, the other buttons and the triggers bind as before.
 
 ## [0.2.8] - 2026-12-15
 

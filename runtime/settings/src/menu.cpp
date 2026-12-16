@@ -378,8 +378,10 @@ void Menu::tick() {
     }
     ImGuiIO& io = ImGui::GetIO();
     if (open_ && capture_ >= 0 && capture_ready()) {
-        // A pad button pressed since it began sets the control (the mouse is the touch screen: not bindable).
-        const uint32_t held = display_.buttons_for_menu() & ~kMouseBits;
+        // A pad button pressed since it began sets the control (the mouse is the touch screen: not bindable). The
+        // left stick pushed sets the D-pad's bits too (pad.hpp): it is the Switch's stick, not a D-pad press to bind
+        // (the D-pad bindings don't take the stick, Remapper::held).
+        const uint32_t held = display_.buttons_for_menu() & ~kMouseBits & ~display_.pad_state(-1).stick_buttons;
         const uint32_t fresh = held & ~capture_held_;
         capture_held_ &= held;  // let go, a button counts again
         if (fresh && pad_button_name(lowest_bit(fresh))) {

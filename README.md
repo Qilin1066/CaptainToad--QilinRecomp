@@ -107,6 +107,8 @@ build/captaintoad --game <game folder>
 
 `--game` is the folder with `layout.txt`. F1 or Esc (a controller's Back + Start) opens the settings menu, F11 or Alt+Enter switches full screen, F3 shows the frame times. The first start builds the graphics pipelines as the game first draws them, with some stutter; later starts build the ones recorded before the game draws.
 
+On the menu's **Controls** page, **Add** on a Switch button's row and then a key or a controller button binds it (Esc cancels); click a binding to remove it, and the **Defaults** buttons bring back the default controls. They are saved in `captaintoad.ini`.
+
 In F1, tick **Original** to compare the original picture with your current display settings. Untick it to restore your settings. Display options that take effect at launch, including FSR 3, stay active during the comparison.
 
 The Display settings offer AMD FSR 3.1.6. **Native AA** keeps the 3D render resolution and applies temporal anti-aliasing. **Quality**, **Balanced** and **Performance** render the 3D scene at progressively lower resolutions and upscale it before the game draws the HUD. FSR 3 replaces FSR 1, FXAA and SMAA while active.
