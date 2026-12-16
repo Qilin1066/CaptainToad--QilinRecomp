@@ -86,6 +86,7 @@ private:
     bool writable_ = true;
     Settings started_, last_applied_;  // what the game started with (restart notes), and what was last applied
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
+    bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool sdl_backend_ = false, vulkan_backend_ = false;
     float dpi_ = 1.0f;
     bool hint_ = false, drawn_ = false, controls_changed_ = false;
