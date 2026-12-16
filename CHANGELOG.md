@@ -11,9 +11,18 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-16
+
+- The build's version and platform are now the first line of every log and crash report, and of the message printed for a mistake on the command line.
+- The settings menu now takes controller and keyboard input every time it is opened, not only the first time (Toy Commander QilinRecomp issue #11, the same menu).
 - Controls page: "Defaults: face buttons by label" follows the letters printed on the pad used last. On a Switch Pro Controller or Joy-Cons it no longer swaps A with B and X with Y (it now gives the same as "by position"), and a GameCube-style pad's B and X land on the right buttons. Xbox and PlayStation pads are unchanged. The default bindings ("by position") were already right on Nintendo pads; saved bindings are kept as they are.
 - Controls page: a face button is shown with the letter the connected pad prints on it (a Switch Pro Controller's A shows as "Pad A", where it used to show as "Pad B"). The settings file still names the buttons by place, as an Xbox pad does.
 - Controls page: pushing the left stick while a button waits to be set no longer binds the D-pad direction (which the stick doesn't press in the game); the stick is ignored there, and the D-pad, the other buttons and the triggers bind as before.
+- The game starts on more machines: where the game's memory goes is chosen at start-up to fit the machine (including Android and ARM64 Linux with a 39-bit address space), with fallbacks and a clear error saying what to do when nothing fits, instead of fixed addresses. The log says which layout was used.
+- Saves are safer: a save can no longer be written outside the save folder on Windows, a file name that isn't UTF-8 no longer crashes the game, large saves are written at the right place on Windows, and a full disk is reported to the game instead of a save that only looks written.
+- Running out of memory is logged with advice and answered as the Switch would, instead of crashing the game.
+- macOS and iOS: the "auto" language follows the system's preferred language instead of always English. The README and the usage message list every run option and the accepted language codes.
+- Lifting the game is quicker: each function is disassembled in one go rather than one instruction at a time.
 
 ## [0.2.8] - 2026-12-15
 
