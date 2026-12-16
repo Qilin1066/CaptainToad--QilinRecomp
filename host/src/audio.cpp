@@ -136,21 +136,31 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream) {
     gain_ramp_.jump(gain_);  // (no callback yet: nothing sounding)
     discontinuity_ = false;
     failed_.store(false, std::memory_order_release);
-    fed_at_ = pushed_at_ = std::chrono::steady_clock::now();
+    fed_at_ = pushed_at_ = opened_at_ = std::chrono::steady_clock::now();
     feeds_seen_ = feeds_.load(std::memory_order_relaxed);
-    preferred_probe_ns_ = SDL_GetTicksNS() + 1'000'000'000;
+    preferred_probe_ns_ = SDL_GetTicksNS() + (uint64_t{1'000'000'000} << preferred_backoff_);
     callback_stream_.store(stream_, std::memory_order_release);
 }
 
 bool AudioOut::try_preferred_device(uint64_t now) {
     if (!stream_ || paused_ || device_.empty() || using_named_device_ || now < preferred_probe_ns_) return false;
     preferred_probe_ns_ = now + 1'000'000'000;
-    for (const auto id : playback_candidates(device_)) {
+    const auto candidates = playback_candidates(device_);
+    for (const auto id : candidates) {
         if (SDL_AudioStream* candidate = start_shared_stream(id, 2, rate_)) {
-            using_named_device_ = true;
+            using_named_device_ = true;  // (the wait is cleared once it has played: push)
             adopt_shared_stream(candidate);
             return true;
         }
+    }
+    // Listed but refusing to open (held by another program, say): each try is an open on the game's
+    // sound thread, which can take long enough to run the queue dry, so the tries come further apart.
+    // Gone from the list: the next one listed is a fresh connection, looked for every second.
+    if (!candidates.empty()) {
+        preferred_backoff_ = std::min(preferred_backoff_ + 1, 5u);
+        preferred_probe_ns_ = now + (uint64_t{1'000'000'000} << preferred_backoff_);
+    } else {
+        preferred_backoff_ = 0;
     }
     return false;
 }
@@ -176,6 +186,7 @@ bool AudioOut::try_open() {
         }
         if (!stream && !prefer_default_) {
             if (!choices.empty()) {
+                preferred_backoff_ = std::min(preferred_backoff_ + 1, 5u);  // (try_preferred_device's wait)
                 std::fprintf(stderr, "%s: the settings' sound device \"%s\" can't be opened (%s): using the system's default\n", g_program_name,
                              device_.c_str(), SDL_GetError());
             } else if (!warned_) {
@@ -230,10 +241,12 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     // (Billy Hatcher's keep_playing). A push 250 ms or more after the last (the computer asleep, a
     // long load) starts the look again: then the device isn't the one that stopped.
     const auto now = std::chrono::steady_clock::now();
+    // A named device that has played for kPreferredHealthy clears its wait (try_preferred_device).
     if (!stream_) {
         fed_at_ = now;
     } else if (const uint64_t feeds = feeds_.load(std::memory_order_relaxed);
                feeds != feeds_seen_ || now - pushed_at_ >= std::chrono::milliseconds(250)) {
+        if (feeds != feeds_seen_ && using_named_device_ && now - opened_at_ >= kPreferredHealthy) preferred_backoff_ = 0;
         feeds_seen_ = feeds, fed_at_ = now;
     } else if (now - fed_at_ > std::chrono::seconds(1)) {
         std::fprintf(stderr, "%s: sound: the device stopped asking for sound (unplugged?): reopening playback\n", g_program_name);
@@ -243,6 +256,9 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     pushed_at_ = now;
     if (failed_.exchange(false, std::memory_order_acq_rel)) {
         prefer_default_ = stream_ && using_named_device_;
+        // A named device that opened but failed or went quiet waits longer before it is taken back
+        // (a listed device that never asks for sound would otherwise swap with the default every ~2 s).
+        if (prefer_default_ && now - opened_at_ < kPreferredHealthy) preferred_backoff_ = std::min(preferred_backoff_ + 1, 5u);
         unavailable("the audio stream failed");
         close();
     }

@@ -1020,11 +1020,13 @@ std::string controller_key(const std::string& family, const char* path, const st
         if (matches == 1 && unused(*match)) return *match;
     }
 
-    // A single explicitly identified controller can move to a new port
-    // without changing its key, even if its saved slot number is not zero.
-    if (known_serial && remembered_count == 1 && unused(*remembered)) return *remembered;
+    // The only remembered controller of its family keeps its key on a new port or Bluetooth path, even
+    // if its saved slot number is not zero: a player's chosen controller still matches. With a serial that
+    // is the same device; without one it is, unless a twin arrives first while the remembered one is away,
+    // and then the two keep their own numbers (and paths) from the next time on.
+    if (remembered_count == 1 && unused(*remembered)) return *remembered;
 
-    // Unknown anonymous paths and duplicate serials get an unreserved key.
+    // Unknown paths among several remembered twins, and duplicate serials, get an unreserved key.
     const bool reserve_paths = anonymous(identity) || remembered_count > 1;
     const std::string numbered = family + ":";
     for (unsigned index = 0;; ++index) {

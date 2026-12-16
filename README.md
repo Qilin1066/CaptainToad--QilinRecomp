@@ -125,10 +125,10 @@ Saves, settings and the log are kept in the data folder:
 
 - `captaintoad.ini`: the settings, written with their defaults and a comment on each at the first start. The menu saves to it; any text editor works too, and deleting it brings back the defaults.
 - `save/GameData.bin`: the save. At the first start, a save of this game found in a Switch emulator's folders is offered to bring in (copied; the emulator's is only read). Details: [`docs/dlc.md`](docs/dlc.md).
-- `captaintoad.log`: what the last run did. Send it when reporting a problem.
+- `captaintoad.log`: what the last run did, after a first line naming the build (`Captain Toad: Treasure Tracker QilinRecomp <version> (Windows x86-64)`). Send it when reporting a problem.
 - `pipelines/`: the graphics pipelines' cache, for this graphics card and driver.
 
-For one run, without changing the file, the command line can say `--fullscreen` or `--windowed`, `--docked` or `--handheld`, `--fps <30, 60, 120, 144, 240 or unlocked>`, `--interpolate` or `--no-interpolate`, `--aspect <16:9, 16:10, 21:9, 32:9 or auto>`, `--scale <percent>`, `--volume <0 to 100>`, `--stereo` or `--surround`, `--language <code>`; and the environment `TOAD_HANDHELD` (1 or 0), `TOAD_FPS`, `TOAD_INTERPOLATE`, `TOAD_ASPECT`, `TOAD_SCALE`, `TOAD_VOLUME`, `TOAD_CHANNELS` and `TOAD_LANGUAGE`, the same values. The command line's win. Testing without a player: [`docs/testing.md`](docs/testing.md).
+For one run, without changing the file, the command line can say `--fullscreen` or `--windowed`, `--docked` or `--handheld`, `--fps <30, 60, 120, 144, 240 or unlocked>`, `--interpolate` or `--no-interpolate`, `--aspect <16:9, 16:10, 21:9, 32:9 or auto>`, `--scale <percent>`, `--volume <0 to 100>`, `--stereo` or `--surround`, `--hud <edges or centre>`, `--shadows <100, 200 or 400>`, `--language <code>` (`auto` for the computer's, or one of `en-US`, `en-GB`, `fr`, `fr-CA`, `de`, `it`, `es`, `es-419`, `nl`, `pt`, `pt-BR`, `ru`, `ko`, `zh-Hans`, `zh-Hant`, `ja`; the region follows the language); and the environment `TOAD_HANDHELD` (1 or 0), `TOAD_FPS`, `TOAD_INTERPOLATE`, `TOAD_ASPECT`, `TOAD_SCALE`, `TOAD_VOLUME`, `TOAD_CHANNELS`, `TOAD_HUD`, `TOAD_SHADOWS` and `TOAD_LANGUAGE`, the same values. The command line's win. Testing without a player: [`docs/testing.md`](docs/testing.md).
 
 ## Layout
 

@@ -297,7 +297,7 @@ void SetPointSize(CPU& c) { record(c.x[0], render::SetPointSize{sreg(c, 0)}); }
 void SetDepthRange(CPU& c) { record(c.x[0], render::SetDepthRange{sreg(c, 0), sreg(c, 1)}); }
 
 void SetDepthRanges(CPU& c) {  // range 0 only, like the viewports
-    if (c.x[1] == 0 && int32_t(c.x[2]) > 0 && c.x[3])
+    if (int32_t(c.x[1]) == 0 && int32_t(c.x[2]) > 0 && c.x[3])  // (int first: x1's upper half isn't it)
         record(c.x[0], render::SetDepthRange{ld<float>(c.x[3]), ld<float>(c.x[3] + 4)});
 }
 

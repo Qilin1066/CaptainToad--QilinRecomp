@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <nx/runtime.h>
+#include <qilin/rt/report.hpp>
 
 #include "kernel.h"
 #include "nso_image.hpp"
@@ -123,6 +124,7 @@ void fatal(const char* fmt, ...) {
     std::vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     log("FATAL: %s", buf);
+    if (const char* line = qilin::rt::build()) log("  build: %s", line);  // (a report sent on its own says which)
     flush_log();
     plat::exit_process(1);
 }

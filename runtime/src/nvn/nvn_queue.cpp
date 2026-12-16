@@ -324,7 +324,7 @@ void SetViewport(CPU& c) {  // (cmd, int x, int y, int w, int h)
 }
 
 void SetViewports(CPU& c) {  // (cmd, int first, int count, const float* xywh): viewport 0 only for now
-    if (c.x[1] == 0 && int32_t(c.x[2]) > 0 && c.x[3])
+    if (int32_t(c.x[1]) == 0 && int32_t(c.x[2]) > 0 && c.x[3])  // (int first: x1's upper half isn't it)
         record(c, render::SetViewport{ld<float>(c.x[3]), ld<float>(c.x[3] + 4), ld<float>(c.x[3] + 8),
                                       ld<float>(c.x[3] + 12)});
 }
@@ -334,7 +334,7 @@ void SetScissor(CPU& c) {  // (cmd, int x, int y, int w, int h)
 }
 
 void SetScissors(CPU& c) {  // (cmd, int first, int count, const int* xywh)
-    if (c.x[1] == 0 && int32_t(c.x[2]) > 0 && c.x[3])
+    if (int32_t(c.x[1]) == 0 && int32_t(c.x[2]) > 0 && c.x[3])  // (int first: x1's upper half isn't it)
         record(c, render::SetScissor{{ld<int32_t>(c.x[3]), ld<int32_t>(c.x[3] + 4), ld<uint32_t>(c.x[3] + 8),
                                       ld<uint32_t>(c.x[3] + 12)}});
 }

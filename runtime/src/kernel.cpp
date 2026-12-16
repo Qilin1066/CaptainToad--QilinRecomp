@@ -526,7 +526,10 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             break;
         case 0x04: {  // MapMemory(dst, src, size): src becomes inaccessible, so a copy behaves the same
             uint64_t dst = c.x[0], src = c.x[1], size = c.x[2];
-            commit(dst, size);
+            if (!commit(dst, size)) {  // (logged): Horizon's answer, not a copy into pages that are not there
+                rc = 0x10801;
+                break;
+            }
             std::memcpy(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(src), size);
             vm_set(dst, size, dst - kStackBase < kStackSize ? kMemStack : kMemAlias, 3);
             break;
@@ -721,7 +724,10 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
         case 0x2A:  // FlushEntireDataCache
             break;
         case 0x2C:  // MapPhysicalMemory(addr, size)
-            commit(c.x[0], c.x[1]);
+            if (!commit(c.x[0], c.x[1])) {  // (logged)
+                rc = 0x10801;
+                break;
+            }
             vm_set(c.x[0], c.x[1], kMemHeap, 3);
             break;
         case 0x2D:  // UnmapPhysicalMemory

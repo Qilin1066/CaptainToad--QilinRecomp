@@ -4,6 +4,7 @@
 #include <chrono>
 #include <mutex>
 #include <cmath>
+#include <set>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -24,22 +25,52 @@ fs::path with_suffix(fs::path p, std::string_view suffix) {
     return p;
 }
 
-// Keep each download separate; an earlier failed rollback may need its stage.
+// Each download has a folder of its own beside the download's folder,
+// <top>.qilin-update-<ticks>-<n>. A finished or failed update removes it. One
+// left behind (the launcher was closed or killed during a download, or the
+// folder couldn't be removed) is removed at the next start (clean_after_update),
+// unless it holds a kept-file: then it holds the only copy of what a failed
+// undo moved (stuck), or a disk image that may still be mounted (macOS), and
+// it stays for the player.
+constexpr std::string_view kStagingInfix = ".qilin-update-";
+constexpr std::string_view kKeptFile = "KEPT.txt";
+
+// Startup cleanup and a new install may coincide within the launcher.
+std::mutex update_files;
+// This launcher's own downloads in progress, which the cleanup leaves alone.
+std::set<fs::path> active_staging;
+
 std::expected<fs::path, std::string> staging_folder(const Kit& kit) {
     static std::atomic<unsigned> serial{0};
     for (int attempt = 0; attempt < 32; ++attempt) {
         const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-        const auto name = ".qilin-update-" + std::to_string(now) + "-" + std::to_string(serial.fetch_add(1));
+        const auto name = std::string(kStagingInfix) + std::to_string(now) + "-" + std::to_string(serial.fetch_add(1));
         const auto path = with_suffix(kit.top, name);
+        const std::lock_guard lock(update_files);
         std::error_code ec;
-        if (fs::create_directory(long_path(path), ec)) return path;
+        if (fs::create_directory(long_path(path), ec)) {
+            active_staging.insert(path);
+            return path;
+        }
         if (ec && ec != std::errc::file_exists) return std::unexpected(ec.message());
     }
     return std::unexpected("couldn't reserve a download directory");
 }
 
-// Startup cleanup and a new install may coincide within the launcher.
-std::mutex update_files;
+// The end of a download's folder: removed (or, if that fails, left for the
+// next start), and no longer this launcher's.
+struct StagingRelease {
+    const fs::path& path;
+    ~StagingRelease() {
+        const std::lock_guard lock(update_files);
+        active_staging.erase(path);
+    }
+};
+
+// A download folder that must stay: why, for the player who finds it.
+void keep_staging(const fs::path& staging, std::string_view why) {
+    (void)write_file(staging / from_utf8(kKeptFile), std::string(why) + "\n");
+}
 
 struct ProgressStage {
     std::atomic<bool>& flag;
@@ -96,9 +127,16 @@ std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
     if (!github_repo(kit.repo))
         return std::unexpected("This download's game.txt says repo = " + kit.repo + ", which isn't a GitHub repository (owner/name).");
     constexpr size_t page_size = 100;
+    // Bounded: an answer that ignores `page` (a proxy, a mirror) would repeat a
+    // full page for ever, each a request of the 60 an hour GitHub allows. Ten
+    // pages are a thousand releases.
+    constexpr size_t max_pages = 10;
     const std::string url = "https://api.github.com/repos/" + kit.repo + "/releases?per_page=" + std::to_string(page_size);
     std::optional<Release> newest;
     for (size_t page = 1;; ++page) {
+        if (page > max_pages)
+            return std::unexpected("GitHub's list of releases didn't end after " + std::to_string(max_pages * page_size) +
+                                   " releases. Try again later.");
         const auto body = fetch_text(url + "&page=" + std::to_string(page),
                                      {"Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28"});
         if (!body) return std::unexpected("Couldn't ask GitHub for updates: " + body.error() + ".");
@@ -142,10 +180,12 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     const auto reserved = staging_folder(kit);
     if (!reserved) return std::unexpected("Can't make a folder beside this one for the download (" + reserved.error() + ").");
     const auto& staging = *reserved;
+    const StagingRelease release_staging{staging};
     const auto give_up = [&](std::string message) {
 #if defined(__APPLE__)
         std::error_code mount_error;
         if (fs::symlink_status(staging / "mounted", mount_error).type() != fs::file_type::not_found) {
+            keep_staging(staging, "The update's disk image may still be mounted here. Eject it, then remove this folder.");
             return std::unexpected(std::move(message) + " The update files were kept at " + show(staging) +
                                    " because the disk image may still be mounted. The installed app was kept.");
         }
@@ -201,8 +241,9 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     const auto stuck = [&](std::string message, const std::vector<std::string>& undo_failures) {
         std::string state = std::move(message) + " Undoing it failed too (";
         for (std::size_t i = 0; i < undo_failures.size(); ++i) state += (i ? "; " : "") + undo_failures[i];
-        return std::unexpected(state + "). The download is kept in " + show(staging) +
-                               ": put back what is missing beside this folder, or unpack a new download.");
+        state += "). The download is kept in " + show(staging) + ": put back what is missing beside this folder, or unpack a new download.";
+        keep_staging(staging, state);
+        return std::unexpected(state);
     };
     const auto undo = [&](std::vector<std::string>& failures, const fs::path& from, const fs::path& to) {
         if (const auto moved = move(from, to); !moved) failures.push_back(show(from.filename()) + " to " + show(to) + ": " + moved.error());
@@ -346,6 +387,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
                 if (const auto restored = move(previous, licences); !restored) {
                     note_update(kit, release, "Couldn't restore the licence files (" + restored.error() +
                                              "). They are kept at " + show(previous) + ".");
+                    keep_staging(staging, "The previous licence files couldn't be put back: they are in previous-licenses.");
                     return target;
                 }
             }
@@ -365,6 +407,39 @@ void clean_after_update(const Kit& kit) {
                 const std::lock_guard lock(update_files);
                 if (!plain_directory(live_kit) || !plain_file(live_launcher)) return;
                 std::error_code ec;
+                const auto remove_folder = [&](const fs::path& p) {
+                    if (!plain_directory(p)) return;
+                    std::error_code rm;
+                    fs::remove_all(long_path(p), rm);
+                    if (rm) left = true;
+                };
+                // What updates by earlier launchers left when they couldn't remove it
+                // themselves (the previous kit and licences beside the live ones, their
+                // one download folder). This launcher never makes these names.
+                remove_folder(top / "kit.old");
+                remove_folder(top / "LICENSES.old");
+                remove_folder(with_suffix(top, ".qilin-update"));
+                // This launcher's download folders left by a launcher that was closed
+                // during an update, or that couldn't remove them: not one kept on purpose
+                // (kKeptFile), and not one of a download running now.
+                if (top.has_parent_path() && top.parent_path() != top) {
+                    const std::string prefix = show(top.filename()) + std::string(kStagingInfix);
+                    std::vector<fs::path> stale;
+                    for (fs::directory_iterator it(long_path(top.parent_path()), ec), end; !ec && it != end; it.increment(ec)) {
+                        const fs::path sibling = top.parent_path() / it->path().filename();
+                        if (!show(sibling.filename()).starts_with(prefix) || active_staging.contains(sibling)) continue;
+                        std::error_code kept_error;
+                        if (fs::symlink_status(long_path(sibling / from_utf8(kKeptFile)), kept_error).type() != fs::file_type::not_found ||
+                            (kept_error && kept_error != std::errc::no_such_file_or_directory))
+                            continue;
+#if defined(__APPLE__)
+                        if (fs::symlink_status(long_path(sibling / "mounted"), kept_error).type() != fs::file_type::not_found) continue;
+#endif
+                        stale.push_back(sibling);
+                    }
+                    ec.clear();
+                    for (const fs::path& p : stale) remove_folder(p);
+                }
 #if defined(__APPLE__)
                 const fs::path previous_app = with_suffix(top, ".old");
                 if (fs::exists(long_path(previous_app), ec)) {
@@ -374,7 +449,8 @@ void clean_after_update(const Kit& kit) {
 #endif
                 for (fs::directory_iterator it(top, ec), end; !ec && it != end; it.increment(ec)) {
                     const std::string name = show(it->path().filename());
-                    if (name.starts_with("Play ") && name.ends_with(".old")) {
+                    // (".qilin-new": an earlier launcher's new launcher, from an update cut short.)
+                    if (name.starts_with("Play ") && (name.ends_with(".old") || name.ends_with(".qilin-new"))) {
                         std::error_code rm;
                         fs::remove(it->path(), rm);
                         if (rm) left = true;

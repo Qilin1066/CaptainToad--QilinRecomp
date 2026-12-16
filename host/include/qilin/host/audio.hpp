@@ -264,6 +264,8 @@ public:
     void set_paused(bool paused);
     // Tests: the device stops asking for sound, as an unplugged one does (the object isn't told).
     void stop_device_for_test();
+    // Tests: playing on the device asked for by name (not the system's default).
+    bool on_named_device_for_test() const { const std::lock_guard lock(device_mutex_); return stream_ && using_named_device_; }
     // Tests: the queue's limits set for a device that takes `period_ms` at a time, as after SDL moved
     // the stream to another device (push reads the device's own period again within half a second).
     void set_device_period_for_test(double period_ms);
@@ -317,6 +319,13 @@ private:
     SDL_AudioStream* stream_ = nullptr;
     std::atomic<SDL_AudioStream*> callback_stream_{nullptr};
     uint64_t preferred_probe_ns_ = 0;
+    // Times in a row a listed preferred device failed to open, or opened and then went quiet (push's
+    // look): its next look waits 1 s doubled that often (up to 32 s). Cleared only once it has played
+    // for kPreferredHealthy, or when it leaves the list, so one that opens but never asks for sound
+    // isn't taken back every two seconds.
+    unsigned preferred_backoff_ = 0;
+    std::chrono::steady_clock::time_point opened_at_{};  // the stream's adoption
+    static constexpr std::chrono::seconds kPreferredHealthy{5};
     unsigned rate_ = 0;
     double target_ms_ = kDefaultLatencyMs, cap_ms_ = 2.0 * kDefaultLatencyMs, device_period_ms_ = 0;
     double smoothed_ms_ = kDefaultLatencyMs, ratio_ = 1.0;  // the pushing thread's own

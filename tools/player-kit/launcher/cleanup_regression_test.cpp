@@ -1,5 +1,6 @@
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -9,6 +10,7 @@
 #include "platform.hpp"
 #include "process.hpp"
 #include "tidy.hpp"
+#include "update.hpp"
 
 using namespace qilin::launcher;
 namespace fs = std::filesystem;
@@ -188,5 +190,45 @@ int main(int argc, char** argv) {
         (void)tidy_folder(kit);
         check(fs::exists(root / "outside" / "keep.txt"), "cleanup followed a parent directory link");
     } else std::cout << "Directory-link case unavailable: " << ec.message() << '\n';
+
+    // What updates left behind is removed at the next start: an earlier launcher's
+    // kit.old, LICENSES.old, staged launcher and download folder, and this one's
+    // download folders without a kept-file. A kept one stays.
+    {
+        kit.launcher = kit.top / from_utf8("Play Test" + std::string(executable_suffix()));
+        write(kit.launcher, "launcher");
+        const auto staging = [&](const char* name) {
+            const fs::path p = root / (show(kit.top.filename()) + name);
+            fs::create_directories(p / "previous-kit");
+            write(p / "previous-kit" / "game.txt", "old");
+            return p;
+        };
+        const fs::path stale = staging(".qilin-update-1-0"), legacy = staging(".qilin-update"), kept = staging(".qilin-update-2-0");
+        write(kept / "KEPT.txt", "the only copy");
+        const fs::path other = root / "other download.qilin-update-3-0";
+        fs::create_directories(other);
+        fs::create_directories(kit.top / "kit.old" / "lib");
+        fs::create_directories(kit.top / "LICENSES.old");
+        const fs::path staged_launcher = kit.top / from_utf8(show(kit.launcher.filename()) + ".qilin-new");
+        write(staged_launcher, "new");
+        clean_after_update(kit);
+        const auto gone = [&] {
+            return !fs::exists(stale) && !fs::exists(legacy) && !fs::exists(kit.top / "kit.old") && !fs::exists(kit.top / "LICENSES.old") &&
+                   !fs::exists(staged_launcher);
+        };
+        for (int wait = 0; wait < 100 && !gone(); ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        check(gone(), "an update's leftovers were not removed at start-up");
+        check(fs::exists(kept / "previous-kit" / "game.txt") && fs::exists(other) && fs::exists(kit.launcher) && fs::exists(kit.kit),
+              "start-up cleanup removed a kept download, another download's folder or the live files");
+        fs::remove_all(kept, ec);
+        fs::remove_all(other, ec);
+    }
+#if defined(_WIN32)
+    // A launcher started by a \\?\ path works with plain paths (RidgeRacer7 #13).
+    check(plain_path(L"\\\\?\\C:\\Games\\kit") == fs::path(L"C:\\Games\\kit"), "plain_path kept a drive path's prefix");
+    check(plain_path(L"\\\\?\\UNC\\server\\share\\kit") == fs::path(L"\\\\server\\share\\kit"), "plain_path kept a UNC prefix");
+    check(plain_path(L"\\\\?\\Volume{1}\\kit") == fs::path(L"\\\\?\\Volume{1}\\kit"), "plain_path changed a volume path");
+    check(plain_path(L"C:\\Games") == fs::path(L"C:\\Games"), "plain_path changed a plain path");
+#endif
     return failures ? 1 : 0;
 }

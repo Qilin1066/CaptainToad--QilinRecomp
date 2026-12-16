@@ -5,7 +5,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -17,8 +16,10 @@
 #include <qilin/command_line.hpp>
 #include <qilin/path.hpp>
 #include <qilin/rt/options.hpp>
+#include <qilin/rt/report.hpp>
 #if TOAD_HAS_HOST
 #include <qilin/host/paths.hpp>
+#include <qilin/host/vulkan.hpp>  // set_fatal_handler
 #if defined(QILIN_IOS)
 #include <SDL3/SDL_main.h>  // (main becomes SDL's, which starts UIKit)
 
@@ -61,65 +62,6 @@ void set_log_file(const std::string& path);
 Process& process() {
     static Process p;
     return p;
-}
-
-std::string read_layout(const std::string& game_dir, Process& out) {
-    const std::filesystem::path dir = qilin::native_path(game_dir);
-    std::ifstream f(dir / "layout.txt");
-    if (!f)
-        return "no layout.txt in " + game_dir +
-               ": give --game the folder qilin extract wrote, or one with a layout.txt naming the extracted exefs and "
-               "romfs (README, \"Playing\")";
-    auto resolve = [&](const std::string& v) {
-        std::filesystem::path p = qilin::native_path(v);
-        return qilin::utf8_path(p.is_absolute() ? p : dir / p);
-    };
-    std::string line;
-    int number = 0;
-    while (std::getline(f, line)) {
-        number++;
-        if (number == 1 && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
-        const std::string prefix = "layout.txt line " + std::to_string(number) + ": ";
-        if (line.find('\0') != std::string::npos) return prefix + "embedded NUL byte";
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        const size_t start = line.find_first_not_of(" \t");
-        if (start == std::string::npos || line[start] == '#') continue;
-        const size_t eq = line.find('=');
-        if (eq == std::string::npos) return prefix + "no '='";
-        auto trim = [](std::string s) {
-            const size_t a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t");
-            return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
-        };
-        const std::string key = trim(line.substr(0, eq)), value = trim(line.substr(eq + 1));
-        if (key != "exefs" && key != "romfs" && !key.starts_with("aoc.")) continue;  // for other tools
-        if (value.empty()) return prefix + "missing path for " + key;
-        try {
-            if (key == "exefs") {
-                out.exefs = resolve(value);
-            } else if (key == "romfs") {
-                out.romfs = resolve(value);
-            } else {
-                std::string_view title = qilin::rt::trim_number(std::string_view(key).substr(4));
-                if (title.starts_with("0x") || title.starts_with("0X")) title.remove_prefix(2);
-                const auto id = qilin::rt::parse_integer<uint64_t>(title, 16);
-                if (!id || *id == 0) return prefix + "bad title id";
-                out.aoc[*id] = resolve(value);
-            }
-        } catch (const std::system_error& e) {
-            return prefix + "cannot read path for " + key + " (" + e.code().message() + ")";
-        }
-    }
-    if (!f.eof() || f.bad()) return "couldn't finish reading layout.txt in " + game_dir;
-    if (out.exefs.empty()) return "layout.txt names no exefs";
-    if (out.romfs.empty()) return "layout.txt names no romfs";
-    std::error_code ec;
-    for (const char* module : {"main", "sdk"})
-        if (!std::filesystem::is_regular_file(qilin::native_path(out.exefs) / module, ec))
-            return "no " + std::string(module) + " in " + out.exefs +
-                   " (layout.txt's exefs): extract the 1.3.0 update's exefs there (README, \"Game files\")";
-    if (!std::filesystem::is_directory(qilin::native_path(out.romfs), ec))
-        return "no folder " + out.romfs + " (layout.txt's romfs): extract the 1.3.0 update's RomFS there (README)";
-    return "";
 }
 
 // ---- system registers the recompiled code reads ---------------------------------------------------------------
@@ -283,6 +225,7 @@ void boot(void*) {
 // A host fault inside the guest's code: what the guest was doing, as far as its registers in memory tell.
 void on_fault(uint64_t address, uint64_t host_pc) {
     log("FAULT: access to %llx at host pc %llx", (unsigned long long)address, (unsigned long long)host_pc);
+    if (const char* line = qilin::rt::build()) log("  build: %s", line);
     if (KThread* t = self_thread()) {
         const CPU& c = t->ctx;
         log("  guest thread %llx, lr %s, sp %llx", (unsigned long long)t->id, describe(c.x[30]).c_str(),
@@ -344,16 +287,25 @@ static int game_main(int argc, char** argv) {
     }
 #endif
     if (game.empty()) {
-        std::fprintf(stderr, "usage: captaintoad --game <folder with layout.txt> [--trace] [--headless]\n");
+        std::fprintf(stderr, "%s\n", qilin::rt::build());  // (the build first, as in the log)
+        std::fprintf(stderr,
+                     "usage: captaintoad --game <folder with layout.txt> [--trace] [--headless]\n"
+                     "  for this run only: --fullscreen | --windowed, --docked | --handheld, --fps <30|60|120|144|240|"
+                     "unlocked>,\n"
+                     "  --interpolate | --no-interpolate, --aspect <16:9|16:10|21:9|32:9|auto>, --scale <percent>,\n"
+                     "  --volume <0-100>, --stereo | --surround, --hud <edges|centre>, --shadows <100|200|400>,\n"
+                     "  --language <auto|en-US|en-GB|fr|fr-CA|de|it|es|es-419|nl|pt|pt-BR|ru|ko|zh-Hans|zh-Hant|ja>\n"
+                     "  (README, \"Playing\")\n");
         return 2;
     }
     nx::Process& p = nx::process();
-    if (std::string err = nx::read_layout(game, p); !err.empty()) {
-        std::fprintf(stderr, "captaintoad: %s\n", err.c_str());
-        return 2;
-    }
 #if TOAD_HAS_HOST
     qilin::host::set_app("captaintoad", "Captain Toad: Treasure Tracker");
+#if !defined(QILIN_IOS)
+    // The host's fatal errors before the log opens (no folder for the saves) as the runtime's are, the build named:
+    // host_loop sets the same. (iOS keeps the host's own alert until then: nobody sees an app's stderr.)
+    qilin::host::set_fatal_handler([](const char* message) { nx::fatal("%s", message); });
+#endif
     p.data = qilin::utf8_path(qilin::host::user_folder());
 #else
     const char* env = std::getenv("TOAD_SAVE_DIR");
@@ -362,6 +314,12 @@ static int game_main(int argc, char** argv) {
     std::filesystem::create_directories(qilin::native_path(p.data), ec);
 #endif
     nx::set_log_file(p.data + "/captaintoad.log");
+    nx::log("%s", qilin::rt::build());  // (the build, first in the log: a run with no game in --game's folder too)
+    nx::log("memory: %s", nx::memory_summary().c_str());  // (the guest's ranges: where memory_init put them)
+    if (std::string err = nx::read_layout(game, p); !err.empty()) {
+        nx::log("captaintoad: %s", err.c_str());
+        return 2;
+    }
 #if TOAD_FONT
     // The system fonts nn::pl shares: the player's own, put in the data folder (runtime/font).
     nx::font::set_font_dirs({qilin::native_path(p.data) / "fonts"});
@@ -407,7 +365,7 @@ static int game_main(int argc, char** argv) {
 constexpr int kReserveAttempts = 5;
 
 static void reserve_or_restart(char** argv) {
-    char problem[160];
+    char problem[2048];
     if (nx::memory_try_init(problem, sizeof problem)) return;
     const int attempt = std::max(1, qilin::rt::env_integer<int>("TOAD_RESERVE_ATTEMPT").value_or(1));
     if (attempt >= kReserveAttempts) nx::fatal("%s (after %d starts)", problem, attempt);
@@ -430,6 +388,9 @@ static void reserve_or_restart(char** argv) {
 #endif
 
 int main(int argc, char** argv) {
+    // The build (the game, its version and the platform): the log's first line, and named in a fatal error's or a
+    // fault's report, from here on (memory_init's below included).
+    qilin::rt::set_build("Captain Toad: Treasure Tracker QilinRecomp " TOAD_VERSION);
 #if defined(QILIN_IOS) && TOAD_HAS_HOST
     // The self test logs what the system had mapped in the guest's 39 bits before the reservations (macOS 26's malloc
     // reserves large ranges at random places there: nx/runtime.h); the log opens only after memory_init.

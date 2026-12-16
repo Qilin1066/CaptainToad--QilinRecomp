@@ -3,12 +3,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <iterator>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 
 #include <nx/runtime.h>
 #include <qilin/path.hpp>
+
+#include "layout.hpp"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -46,7 +50,158 @@ bool reserve(uint64_t addr, uint64_t size) {
     return p == reinterpret_cast<void*>(addr);
 }
 
-std::string mappings(uint64_t, uint64_t) { return {}; }
+// VirtualQuery: every allocation (reserved or committed) in [lo, hi); the tag is its type (MEM_IMAGE, MEM_MAPPED,
+// MEM_PRIVATE), the protection that of its first pages.
+std::string mappings(uint64_t lo, uint64_t hi) {
+    std::string out;
+    uint64_t at = lo;
+    while (at < hi) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof info) != sizeof info) break;
+        const uint64_t start = reinterpret_cast<uint64_t>(info.BaseAddress), end = start + info.RegionSize;
+        if (end <= at) break;
+        if (info.State != MEM_FREE) {
+            char line[128];
+            std::snprintf(line, sizeof line, "  mapped %#llx..%#llx tag %#lx protection %#lx\n",
+                          static_cast<unsigned long long>(start), static_cast<unsigned long long>(end),
+                          static_cast<unsigned long>(info.Type), static_cast<unsigned long>(info.Protect));
+            out += line;
+        }
+        at = end;
+    }
+    return out;
+}
+
+void release(uint64_t addr, uint64_t size) {
+    (void)size;  // (MEM_RELEASE: the whole reservation, size 0)
+    VirtualFree(reinterpret_cast<void*>(addr), 0, MEM_RELEASE);
+}
+
+namespace {
+std::string utf8_of(const wchar_t* text) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(size_t(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), n, nullptr, nullptr);
+    out.resize(size_t(n - 1));
+    return out;
+}
+
+// The program's own path (C:\...\captaintoad.exe).
+std::wstring program_path() {
+    std::wstring path(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+    path.resize(n < path.size() ? n : 0);
+    return path;
+}
+
+// Where the program's file asks to be loaded (its header's ImageBase, read from the file: the loaded copy's header
+// may be rewritten when Windows moves it); 0 when it can't be read. `dynamic`: the program was built with ASLR.
+uint64_t preferred_base(const std::wstring& path, bool& dynamic) {
+    const HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    uint8_t head[4096] = {};
+    DWORD got = 0;
+    const bool read = ReadFile(f, head, sizeof head, &got, nullptr) != 0;
+    CloseHandle(f);
+    if (!read || got < sizeof(IMAGE_DOS_HEADER)) return 0;
+    IMAGE_DOS_HEADER dos{};
+    std::memcpy(&dos, head, sizeof dos);
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 ||
+        size_t(dos.e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > got)
+        return 0;
+    IMAGE_NT_HEADERS64 nt{};
+    std::memcpy(&nt, head + dos.e_lfanew, sizeof nt);
+    if (nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return 0;
+    dynamic = (nt.OptionalHeader.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0;
+    return nt.OptionalHeader.ImageBase;
+}
+}  // namespace
+
+// Whole allocations (VirtualQuery's regions joined by allocation base): a program or library by its path, other
+// memory by its kind.
+std::vector<Mapped> mapped(uint64_t lo, uint64_t hi) {
+    std::vector<Mapped> out;
+    uint64_t at = lo;
+    while (at < hi) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof info) != sizeof info) break;
+        const uint64_t start = reinterpret_cast<uint64_t>(info.BaseAddress), end = start + info.RegionSize;
+        if (end <= at) break;
+        at = end;
+        if (info.State == MEM_FREE) continue;
+        const uint64_t base = reinterpret_cast<uint64_t>(info.AllocationBase);
+        if (!out.empty() && out.back().end == start && out.back().start == base) {
+            out.back().end = end;
+            continue;
+        }
+        std::string what;
+        if (info.Type == MEM_IMAGE) {
+            wchar_t path[1024] = {};
+            if (GetModuleFileNameW(reinterpret_cast<HMODULE>(info.AllocationBase), path, DWORD(std::size(path))))
+                what = utf8_of(path);
+            if (what.empty()) what = "(a program or library)";
+        } else {
+            what = info.Type == MEM_MAPPED ? "(a mapped file or shared memory)" : "(the process's own memory)";
+        }
+        out.push_back({base < start ? base : start, end, std::move(what)});
+    }
+    return out;
+}
+
+uint64_t address_top() {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const uint64_t highest = reinterpret_cast<uint64_t>(info.lpMaximumApplicationAddress);
+    uint64_t top = 1;
+    while (top && top <= highest) top <<= 1;
+    return top;
+}
+
+// Exploit protection's "Force randomization for images" (Mandatory ASLR) relocates a program built without ASLR, as
+// the game is (CMakeLists.txt, toad_fixed_base), and turns on bottom-up randomization for it: its thread stacks and
+// heaps then land anywhere in the first TiB, where the guest's ranges go.
+std::string address_space_advice(bool failed) {
+    const std::wstring path = program_path();
+    // A program built with ASLR is moved, and its memory randomized, by its own choice: not Exploit protection's.
+    bool dynamic = false;
+    const uint64_t preferred = preferred_base(path, dynamic);
+    const bool moved = !dynamic && preferred && preferred != reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+    // GetProcessMitigationPolicy (Windows 8 and later; MinGW's headers declare it only for a newer _WIN32_WINNT than
+    // theirs), ProcessASLRPolicy (1): PROCESS_MITIGATION_ASLR_POLICY's flags, bit 0 EnableBottomUpRandomization and
+    // bit 1 EnableForceRelocateImages. Neither is on for a program built without ASLR unless Exploit protection says.
+    bool forced = false;
+    using GetPolicy = BOOL(WINAPI*)(HANDLE, int, void*, SIZE_T);
+    GetPolicy get_policy = nullptr;
+    if (const HMODULE kernel = GetModuleHandleW(L"kernel32.dll")) {
+        const FARPROC found = GetProcAddress(kernel, "GetProcessMitigationPolicy");
+        static_assert(sizeof get_policy == sizeof found);
+        std::memcpy(&get_policy, &found, sizeof get_policy);  // (no cast between unrelated function types)
+    }
+    DWORD aslr = 0;
+    if (!dynamic && get_policy && get_policy(GetCurrentProcess(), 1, &aslr, sizeof aslr)) forced = (aslr & 3) != 0;
+    std::string exe = utf8_of(path.c_str());
+    if (const size_t slash = exe.find_last_of("\\/"); slash != std::string::npos) exe.erase(0, slash + 1);
+    if (exe.empty()) exe = "the game's program";
+    const std::string where =
+        "In Windows Security, open App & browser control > Exploit protection settings > Program settings, add " + exe +
+        " (Add program to customize > By program name), and set \"Force randomization for images (Mandatory ASLR)\" and "
+        "\"Randomize memory allocations (Bottom-up ASLR)\" to Off there, with \"Override system settings\" ticked. Then "
+        "start the game again.";
+    if (moved || forced) {
+        if (!failed)
+            return "Windows' Exploit protection moves " + exe +
+                   " in memory (Mandatory ASLR); the game's memory was placed all the same, but should the game stop "
+                   "at start: " + where;
+        return "Windows' Exploit protection moves " + exe +
+               " in memory (\"Force randomization for images (Mandatory ASLR)\" is on for it), which scatters its own "
+               "memory over the addresses the game needs. " + where;
+    }
+    if (!failed) return {};
+    return "If Windows' Exploit protection has \"Force randomization for images (Mandatory ASLR)\" or \"Randomize "
+           "memory allocations (Bottom-up ASLR)\" on for every program, add an exception for " + exe + ". " + where;
+}
 
 bool commit(uint64_t addr, uint64_t size) {
     return VirtualAlloc(reinterpret_cast<void*>(addr), size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
@@ -205,6 +360,54 @@ bool reserve(uint64_t addr, uint64_t size) {
 }
 #endif
 
+void release(uint64_t addr, uint64_t size) {
+#if defined(__APPLE__)
+    vm_deallocate(mach_task_self(), vm_address_t(addr), vm_size_t(size));
+#else
+    munmap(reinterpret_cast<void*>(addr), size);
+#endif
+}
+
+std::vector<Mapped> mapped(uint64_t lo, uint64_t hi) {
+    std::vector<Mapped> out;
+#if defined(__APPLE__)
+    vm_address_t at = lo;
+    while (at < hi) {
+        vm_size_t size = 0;
+        vm_region_extended_info_data_t info{};
+        mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+        mach_port_t object = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &at, &size, VM_REGION_EXTENDED_INFO, reinterpret_cast<vm_region_info_t>(&info),
+                         &count, &object) != KERN_SUCCESS || at >= hi)
+            break;
+        out.push_back({uint64_t(at), uint64_t(at + size), "(tag " + std::to_string(info.user_tag) + ")"});
+        at += size;
+    }
+#else
+    // /proc/self/maps, read whole (it is made as it is read: one read at a time, the lines stay whole).
+    std::string text;
+    if (FILE* f = std::fopen("/proc/self/maps", "r")) {
+        char chunk[4096];
+        size_t n;
+        while ((n = std::fread(chunk, 1, sizeof chunk, f)) > 0) text.append(chunk, n);
+        std::fclose(f);
+    }
+    for (Mapped& m : parse_proc_maps(text))
+        if (m.start < hi && lo < m.end) out.push_back(std::move(m));
+#endif
+    return out;
+}
+
+uint64_t address_top() {
+#if defined(__APPLE__)
+    return 0;  // (the Apple layouts are made for their systems: nothing to choose by)
+#else
+    return address_top_of(mapped(0, ~uint64_t{0}));
+#endif
+}
+
+std::string address_space_advice(bool) { return {}; }
+
 std::string mappings(uint64_t lo, uint64_t hi) {
     std::string out;
 #if defined(__APPLE__)
@@ -225,7 +428,12 @@ std::string mappings(uint64_t lo, uint64_t hi) {
         at += size;
     }
 #else
-    (void)lo, (void)hi;
+    for (const Mapped& m : mapped(lo, hi)) {
+        char line[96];
+        std::snprintf(line, sizeof line, "  mapped %#llx..%#llx ", static_cast<unsigned long long>(m.start),
+                      static_cast<unsigned long long>(m.end));
+        out += line + m.what + "\n";
+    }
 #endif
     return out;
 }

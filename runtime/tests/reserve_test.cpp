@@ -1,19 +1,37 @@
-// The guest's fixed ranges reserved where memory_init puts them (nx/runtime.h): each exactly at its address, usable
-// once committed, and a second reservation over one refused without replacing what is there. macOS 26 does not
+// The guest's ranges reserved where memory_init puts them (nx/runtime.h, layout.hpp): each exactly at its address,
+// usable once committed, and a second reservation over one refused without replacing what is there. macOS 26 does not
 // honour an mmap address hint where macOS 15 did (platform.cpp reserves with vm_allocate's fixed flag there).
+// First, with no system call, the choice of layout for every common address-space size (arm64 Linux's 39, 42 and 48
+// bits, x86-64's 47) and what the system has put where: the machines that have them need not be at hand.
 // On macOS each run is 10 fresh processes, each started again up to 5 times as the game is (main.cpp) when the
 // system's own memory is in a range: macOS 26's malloc reserves 12 GiB at a random place before main.
-// Exit 77 (skipped) under AddressSanitizer, whose shadow memory covers Linux's NX_BASE.
+// On Windows the test is linked as the game is (toad_fixed_base, CMakeLists.txt): without ASLR, as high-entropy ASLR
+// puts the process's own thread stacks and heaps at random below 1 TiB, now and then inside these ranges; that it is
+// so is checked first, from the program's own header.
+// Under AddressSanitizer, whose shadow memory covers Linux's NX_BASE, only the choice of layout is tested.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
+#include <string>
+#include <vector>
 #if defined(__APPLE__)
 #include <spawn.h>
 #include <sys/wait.h>
 #endif
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include <nx/runtime.h>
 
+#include "layout.hpp"
 #include "platform.hpp"
 
 
@@ -27,7 +45,6 @@
 
 namespace {
 
-#if !defined(TOAD_ASAN)
 int failures = 0;
 
 void check(bool ok, const char* what) {
@@ -35,6 +52,7 @@ void check(bool ok, const char* what) {
     if (!ok) failures++;
 }
 
+#if !defined(TOAD_ASAN)
 struct Range {
     uint64_t base, size;
     const char* name;
@@ -43,6 +61,108 @@ struct Range {
 // The process's mappings in the guest's 39 bits before anything is reserved: where the system put its own.
 void print_mappings() { std::fputs(nx::plat::mappings(0x100000000, 0x8000000000).c_str(), stdout); }
 #endif
+
+}  // namespace
+
+namespace {
+
+// ---- the choice of layout, for each address-space size ----
+
+using nx::plat::Mapped;
+
+// The Linux, Windows and Android layouts, in the order Linux and Windows try them (Android: low alias first).
+constexpr nx::Layout kGeneric[] = {nx::kLayoutStandard, nx::kLayoutLowAlias, nx::kLayoutBelow, nx::kLayoutBetween};
+
+const char* chosen(const std::vector<Mapped>& used) {
+    const int i = nx::choose_layout(kGeneric, std::size(kGeneric), nx::address_top_of(used), used);
+    return i < 0 ? "(none)" : kGeneric[i].name;
+}
+
+void check_choice(const char* what, const std::vector<Mapped>& used, unsigned bits, const char* layout) {
+    const uint64_t top = nx::address_top_of(used);
+    char line[256];
+    std::snprintf(line, sizeof line, "%s: %u-bit address space (%u), %s layout (%s)", what, bits,
+                  nx::address_bits(top), layout, chosen(used));
+    check(nx::address_bits(top) == bits && std::strcmp(chosen(used), layout) == 0, line);
+}
+
+void layout_tests() {
+    // Every layout apart in itself, inside Horizon's 39 bits and clear of the modules.
+    for (const nx::Layout& l : kGeneric) {
+        std::vector<Mapped> others{{nx::kModuleBase, nx::kModuleBase + nx::kModuleSize, "modules"}};
+        bool apart = true;
+        for (const nx::GuestRange& r : nx::layout_ranges(l)) {
+            apart = apart && nx::range_conflict(r.name, r.base, r.size, nx::kAddressSpaceBase + nx::kAddressSpaceSize,
+                                                others).empty() &&
+                    r.base >= nx::kAddressSpaceBase;
+            others.push_back({r.base, r.base + r.size, r.name});
+        }
+        char line[128];
+        std::snprintf(line, sizeof line, "%s layout: its ranges apart, inside 39 bits, clear of the modules", l.name);
+        check(apart, line);
+    }
+    check(nx::address_bits(uint64_t{1} << 39) == 39 && nx::address_bits(uint64_t{1} << 48) == 48 &&
+              nx::address_bits(0) == 0,
+          "address_bits: 2^39 is 39 bits, 2^48 48, unknown 0");
+
+    // /proc/self/maps as Linux writes it: paths, anonymous memory, and x86-64's [vsyscall] (a kernel address: no top).
+    const std::vector<Mapped> maps = nx::parse_proc_maps(
+        "555555554000-55555555a000 r--p 00000000 103:02 1234                      /usr/games/captain toad\n"
+        "7f1234560000-7f1234570000 rw-p 00000000 00:00 0 \n"
+        "7ffd12340000-7ffd12361000 rw-p 00000000 00:00 0                          [stack]\n"
+        "ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsyscall]\n");
+    check(maps.size() == 4 && maps[0].start == 0x555555554000ull && maps[0].end == 0x55555555a000ull &&
+              maps[0].what == "/usr/games/captain toad" && maps[1].what == "(anonymous, rw-p)" &&
+              maps[2].what == "[stack]",
+          "/proc/self/maps read: addresses, a path with a space, anonymous memory");
+    check(nx::address_top_of(maps) == uint64_t{1} << 47, "x86-64: the top is 2^47 ([vsyscall] left out)");
+
+    // x86-64 Linux (47 bits): the program at 2/3 of it, libraries and stack at the top.
+    check_choice("x86-64 Linux", maps, 47, "standard");
+    // arm64 Linux, 4 KiB pages and 4 levels (48 bits): the same, far above the guest's 39 bits.
+    check_choice("arm64 Linux, 48 bits",
+                 {{0xaaaac0000000ull, 0xaaaac0010000ull, "/usr/games/captaintoad"},
+                  {0xffff80000000ull, 0xffff80200000ull, "/usr/lib/aarch64-linux-gnu/libc.so.6"},
+                  {0xffffffde0000ull, 0xfffffffff000ull, "[stack]"}},
+                 48, "standard");
+    // arm64 Linux, 64 KiB pages and 2 levels (42 bits).
+    check_choice("arm64 Linux, 42 bits",
+                 {{0x2aaaaaa0000ull, 0x2aaaaab0000ull, "/usr/games/captaintoad"},
+                  {0x3ff80000000ull, 0x3ff80200000ull, "/usr/lib/aarch64-linux-gnu/libc.so.6"},
+                  {0x3ffffff0000ull, 0x40000000000ull, "[stack]"}},
+                 42, "standard");
+    // arm64 Linux, 4 KiB pages and 3 levels (39 bits): the program at 0x55_5555_5000 plus up to 64 GiB at random,
+    // the libraries and stack below 0x80_0000_0000.
+    const Mapped libc{0x7fb0000000ull, 0x7fb0200000ull, "/usr/lib/aarch64-linux-gnu/libc.so.6"};
+    const Mapped stack{0x7ffffde000ull, 0x7ffffff000ull, "[stack]"};
+    check_choice("39 bits, the program near 2/3", {{0x5555555000ull, 0x5555565000ull, "/usr/games/captaintoad"}, libc,
+                                                   stack},
+                 39, "standard");
+    const std::vector<Mapped> high{{0x5f0972b000ull, 0x5f0973b000ull, "/usr/games/captaintoad"},
+                                   {0x5f0974b000ull, 0x5f0b74b000ull, "[heap]"}, libc, stack};
+    check_choice("39 bits, the program randomized into 0x58..0x68", high, 39, "low alias");
+    const std::string why = nx::layout_conflict(nx::kLayoutStandard, uint64_t{1} << 39, high);
+    std::printf("   (standard: %s)\n", why.c_str());
+    check(why.find("alias") == 0 && why.find("/usr/games/captaintoad") != std::string::npos,
+          "and what kept the standard layout out is named: the alias, the program");
+    // The legacy layout (`ulimit -s unlimited`): libraries upward from 0x20_0000_0000 plus up to 64 GiB.
+    std::vector<Mapped> legacy = high;
+    legacy.push_back({0x2a12340000ull, 0x2a12560000ull, "/usr/lib/aarch64-linux-gnu/libc.so.6"});
+    check_choice("39 bits, legacy layout", legacy, 39, "below the modules");
+    legacy.push_back({0x1000000000ull, 0x1000100000ull, "(anonymous, rw-p)"});
+    check_choice("39 bits, legacy layout, low memory taken too", legacy, 39, "between");
+    legacy.push_back({0x4800000000ull, 0x4800100000ull, "(anonymous, rw-p)"});
+    check_choice("39 bits, every layout taken", legacy, 39, "(none)");
+    // A 36-bit space (16 KiB pages, 2 levels): not even the modules fit, and that is what is said.
+    const std::vector<Mapped> tiny{{0xffffde000ull, 0xffffff000ull, "[stack]"}};
+    check_choice("36 bits", tiny, 36, "(none)");
+    const std::string past = nx::range_conflict("modules", nx::kModuleBase, nx::kModuleSize,
+                                                nx::address_top_of(tiny), tiny);
+    std::printf("   (%s)\n", past.c_str());
+    check(past.find("past the top") != std::string::npos, "36 bits: the modules are past the top, and it says so");
+    // Not known (Apple systems): nothing past the top.
+    check(nx::choose_layout(kGeneric, std::size(kGeneric), 0, {}) == 0, "an unknown top: the first layout");
+}
 
 }  // namespace
 
@@ -57,9 +177,29 @@ namespace {
 constexpr int kInUse = 3;
 
 int run_once() {
-    const Range ranges[] = {{nx::kModuleBase, 0x20000000, "modules"}, {nx::kHeapBase, nx::kHeapMax, "heap"},
-                            {nx::kAliasBase, nx::kAliasSize, "alias"},  {nx::kStackBase, nx::kStackSize, "stack"},
-                            {nx::kKernelBase, nx::kKernelSize, "kernel"}, {nx::kThunkBase, nx::kThunkSize, "thunks"}};
+    // The layout memory_init would pick here: the first of this platform's that fits what is mapped.
+    const uint64_t top = nx::plat::address_top();
+    const std::vector<Mapped> mapped = nx::plat::mapped(0, nx::kAddressSpaceBase + nx::kAddressSpaceSize);
+    const int pick = nx::choose_layout(nx::kLayouts, std::size(nx::kLayouts), top, mapped);
+    std::printf("   %u-bit address space, %s layout\n", nx::address_bits(top), pick < 0 ? "no" : nx::kLayouts[pick].name);
+    if (pick < 0) {
+        for (const nx::Layout& l : nx::kLayouts)
+            std::printf("   %s: %s\n", l.name, nx::layout_conflict(l, top, mapped).c_str());
+        print_mappings();
+        return failures ? 1 : kInUse;
+    }
+    const nx::Layout& l = nx::kLayouts[pick];
+    const Range ranges[] = {{nx::kModuleBase, nx::kModuleSize, "modules"}, {l.heap, nx::kHeapMax, "heap"},
+                            {l.alias, l.alias_size, "alias"},             {l.stack, nx::kStackSize, "stack"},
+                            {l.kernel, nx::kKernelSize, "kernel"},        {l.thunk, nx::kThunkSize, "thunks"}};
+#if defined(_WIN32)
+    // The program's own image: no ASLR (IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE clear), so its bottom-up memory stays low.
+    const auto* image = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + dos->e_lfanew);
+    check((nt->OptionalHeader.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) == 0,
+          "linked without ASLR, as the game is (toad_fixed_base)");
+#endif
     print_mappings();
     // The layout itself first: every range printed, and none overlapping another (a fixed reservation over an earlier
     // one is refused, as one over the system's would be).
@@ -109,12 +249,19 @@ int run_once() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(__APPLE__) && !defined(TOAD_ASAN)
+    if (argc > 1 && std::strcmp(argv[1], "--once") == 0) return run_once();
+#endif
+    layout_tests();
+    if (failures) {
+        std::printf("reserve_test: %d failure(s) in the choice of layout\n", failures);
+        return 1;
+    }
 #if defined(TOAD_ASAN)
     (void)argc, (void)argv;
-    std::puts("reserve_test: AddressSanitizer's shadow is where the guest goes: skipped");
-    return 77;
+    std::puts("reserve_test: AddressSanitizer's shadow is where the guest goes: reserving skipped");
+    return 0;
 #elif defined(__APPLE__)
-    if (argc > 1 && std::strcmp(argv[1], "--once") == 0) return run_once();
     constexpr int kRuns = 10, kStarts = 5;
     int starts = 0, bad = 0;
     for (int run = 0; run < kRuns; ++run) {

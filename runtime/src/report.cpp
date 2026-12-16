@@ -4,6 +4,7 @@
 // means a second fault inside the handler just ends it.
 #include "qilin/rt/report.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -21,13 +22,29 @@
 #include <csignal>
 #include <cstring>
 #endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 namespace qilin::rt {
 
-// What happened, on stderr. (This game's runtime keeps no guest registers per host thread for the report, so the
-// rest of report.hpp's crash report has nothing to add; the program ends right after.)
+namespace {
+std::atomic<const char*> g_build{nullptr};  // set_build: g_build_text, once written
+char g_build_text[256];
+}  // namespace
+
+// (The runtime core's fatal and fault reports, nx::fatal and on_fault, name it too.)
+void set_build(const char* text) {
+    std::snprintf(g_build_text, sizeof g_build_text, "%s (%s)", text, platform());
+    g_build.store(g_build_text, std::memory_order_release);
+}
+const char* build() { return g_build.load(std::memory_order_acquire); }
+
+// What happened, on stderr, and the build. (This game's runtime keeps no guest registers per host thread for the
+// report, so the rest of report.hpp's crash report has nothing to add; the program ends right after.)
 void report_crash(const char* what) {
     std::fprintf(stderr, "crash: %s\n", what ? what : "(unknown)");
+    if (const char* line = build()) std::fprintf(stderr, "  build: %s\n", line);
     std::fflush(stderr);
 }
 
@@ -125,6 +142,32 @@ void prepare_crash_stack() {
     thread_local AltStack stack;
     (void)stack;
 #endif
+}
+
+// (Compiled into each platform's kit, and once for each architecture of the macOS one: the
+// player's own build of the game says what it runs on.)
+const char* platform() {
+#if defined(_WIN32)
+#define QILIN_PLATFORM_OS "Windows"
+#elif defined(__ANDROID__)
+#define QILIN_PLATFORM_OS "Android"
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+#define QILIN_PLATFORM_OS "iOS"
+#elif defined(__APPLE__)
+#define QILIN_PLATFORM_OS "macOS"
+#else
+#define QILIN_PLATFORM_OS "Linux"
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#define QILIN_PLATFORM_ARCH "x86-64"
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define QILIN_PLATFORM_ARCH "ARM64"
+#else
+#define QILIN_PLATFORM_ARCH "(another CPU)"
+#endif
+    return QILIN_PLATFORM_OS " " QILIN_PLATFORM_ARCH;
+#undef QILIN_PLATFORM_OS
+#undef QILIN_PLATFORM_ARCH
 }
 
 }  // namespace qilin::rt

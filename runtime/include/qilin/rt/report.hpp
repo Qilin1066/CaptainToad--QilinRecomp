@@ -21,10 +21,15 @@ void set_thread_cpu(Cpu* c);
 Cpu* thread_cpu();
 // The log file's path, named after a fatal error or crash.
 void set_log_path(const char* path);
-// The game and its version ("<the game> QilinRecomp <version>"), named in a fatal
-// error's and a crash's report: a report sent on its own says which build it came from. A string
-// that lives as long as the program.
+// The game and its version ("<the game> QilinRecomp <version>"), once at the start: kept with
+// the platform after it ("<the game> QilinRecomp <version> (Linux x86-64)"), the log's first line,
+// and named in a fatal error's and a crash's report: a report sent on its own says which build it
+// came from.
 void set_build(const char* text);
+// That line (nullptr before set_build).
+const char* build();
+// What this runtime was compiled for: "<OS> <arch>" ("Windows x86-64", "macOS ARM64").
+const char* platform();
 // Report a crash: `what`, then this thread's guest registers and call stack.
 void report_crash(const char* what);
 // What this host thread is, for a crash or fatal error on it ("the GPU

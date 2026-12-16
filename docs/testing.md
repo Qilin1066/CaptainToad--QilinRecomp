@@ -223,3 +223,19 @@ the engine hooks can report a point (`mark`), or a screen has a stable hash, use
 - **Present:** `on_present()` after `nx::render::present` in `nvnQueuePresentTexture`.
 - **Main loop:** after `nx::render::pump()`, call `shown(nx::render::presented(), [&] { return display.read_back(); },
   width, height)`. Exit with 0 once `finished()`.
+
+## Diagnostics in the log
+
+For a problem report or an investigation, these add lines to `captaintoad.log` and stderr (the renderer's, marked, to stderr only: run from a terminal); none but `TOAD_PACING` changes what the game does. `0`, or unset, turns each off, but `TOAD_INPUT_LOG`, which any value turns on.
+
+| Variable | What |
+|---|---|
+| `TOAD_TRACE=1` (or `--trace`) | Verbose: every service call (`ipc:`), file opened (`fs:`), SVC, and thread created. Large: for a short run. |
+| `TOAD_STUB_REPORT=1` | At the end, a `stub report:` line and one `stub` line for each host function, service command, SVC or applet the game reached that the runtime only answers with a stub, by count. |
+| `TOAD_NVN_STATS=1` | The NVN commands recorded and the programs translated, at presents 1, 2, 4, 8, ... |
+| `TOAD_RENDER_STATS=1` | The renderer's side (draws, pipelines, uploads), at the same powers of two. stderr only. |
+| `TOAD_VK_MEMSTATS=<n>` | Every `n` presents (`1`: 600), the device memory in use and the objects the NVN layer and the kernel keep: a count that only grows over a long run is a leak. |
+| `TOAD_GPU_TIMING=1` or `=<file.csv>` | Frame, game and GPU times: a summary (mean, percentiles) every few hundred frames, to stderr only; with a file name also one CSV row a frame. |
+| `TOAD_AUDIO_TRACE=1` | The audio renderer's first 4000 commands and updates. |
+| `TOAD_INPUT_LOG=1` | Every change of the buttons, as the game is given them (on when set at all, even to `0`). |
+| `TOAD_PACING=off` | Presents are not paced to the frame cap (for measuring how fast the game can run, not for playing). |

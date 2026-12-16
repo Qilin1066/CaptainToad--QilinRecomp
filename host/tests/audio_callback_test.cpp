@@ -11,20 +11,25 @@
 #include <vector>
 int main() {
     using qilin::host::AudioOut;
-    // Until the device has called back, at most 5 s: silence pushed every 10 ms, the stats of the whole wait added up.
-    // (A fixed wait failed under load: the device's thread can get no time for 100 ms.)
-    const auto until_called_back = [](AudioOut& out) {
+    // The stats from now on, added up: over at least `least_ms`, then until the device has called back,
+    // at most 5 s more. (A fixed wait failed under load: the device's thread can get no time for 100 ms
+    // and more, so the callbacks read 0. Nothing is pushed here: the pushes are counted, and pushing
+    // with no callback for a second would take the device for lost.)
+    const auto stats_after = [](AudioOut& out, unsigned least_ms) {
         AudioOut::Stats total{};
-        std::vector<int16_t> silence(160 * 2, 0);
-        for (int i = 0; i < 500 && total.callbacks == 0; ++i) {
-            out.push(silence.data(), 160, 32000);
+        double queued_ms = 0;
+        const uint64_t start = SDL_GetTicksNS(), least = uint64_t(least_ms) * 1'000'000, most = least + 5'000'000'000;
+        for (uint64_t waited = 0; waited < least || (total.callbacks == 0 && waited < most); waited = SDL_GetTicksNS() - start) {
             SDL_Delay(10);
             const auto s = out.take_stats();
-            total.callbacks += s.callbacks;
-            total.open_failures += s.open_failures;
-            total.recoveries += s.recoveries;
-            total.outage_ms += s.outage_ms;
+            queued_ms += s.average_ms * s.pushes;
+            total.max_ms = s.max_ms > total.max_ms ? s.max_ms : total.max_ms;
+            total.ratio = s.ratio;
+            total.dropped_ms += s.dropped_ms;
+            total.pushes += s.pushes, total.empty += s.empty, total.dropped += s.dropped, total.callbacks += s.callbacks;
+            total.open_failures += s.open_failures, total.recoveries += s.recoveries, total.outage_ms += s.outage_ms;
         }
+        total.average_ms = total.pushes ? queued_ms / total.pushes : 0;
         return total;
     };
     // A missing backend must not terminate the game. Real SDL initialisation
@@ -38,7 +43,7 @@ int main() {
         SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
         SDL_Delay(1100);
         out.push(silence.data(), 4096, 32000);
-        const auto stats = until_called_back(out);
+        const auto stats = stats_after(out, 100);
         if (stats.open_failures == 0 || stats.recoveries != 1 || stats.outage_ms < 49 || stats.callbacks == 0) {
             std::printf("FAIL outage failures=%u recoveries=%u lost_ms=%.1f callbacks=%u\n",
                         stats.open_failures, stats.recoveries, stats.outage_ms, stats.callbacks);
@@ -60,7 +65,7 @@ int main() {
             AudioOut out(name);
             std::vector<int16_t> silence(4096 * 2, 0);
             out.push(silence.data(), 4096, 32000);
-            const auto stats = until_called_back(out);
+            const auto stats = stats_after(out, 60);
             if (stats.open_failures != 0 || stats.callbacks == 0) {
                 std::printf("FAIL device \"%s\": failures=%u callbacks=%u\n", name.c_str(), stats.open_failures, stats.callbacks);
                 return 1;
@@ -81,6 +86,27 @@ int main() {
             return 1;
         }
     }
+    // A device by name that stays listed and opens but never asks for sound: each time it is taken
+    // back it goes quiet again, so it is taken back further apart (2, 4, 8 s... on the default), not every 3 s.
+    {
+        const auto devices = AudioOut::playback_devices();
+        AudioOut out(devices.front());
+        std::vector<int16_t> silence(160 * 2, 0);
+        int returns = 0;
+        bool was_named = true;
+        const uint64_t until = SDL_GetTicksNS() + 8'000'000'000;
+        while (SDL_GetTicksNS() < until) {
+            const bool named = out.on_named_device_for_test();
+            if (named) out.stop_device_for_test();  // (again on each reopen: a device that stays quiet)
+            returns += named && !was_named;
+            was_named = named;
+            out.push(silence.data(), 160, 32000), SDL_Delay(5);
+        }
+        if (returns > 1) {  // (every 3 s before: quiet 1 s, then 1 s without sound, then 1 s on the default)
+            std::printf("FAIL a quiet listed device was taken back %d times in 8 s\n", returns);
+            return 1;
+        }
+    }
     for (int cycle = 0; cycle < 3; ++cycle) {
         AudioOut out;
         std::vector<int16_t> samples(8192 * 2, 1000);
@@ -95,8 +121,7 @@ int main() {
         for (unsigned i = 0; i < 200; ++i) { out.set_volume(i % 101, i % 3 == 0); SDL_Delay(1); }
         producer.join(); second.join();
         out.push(samples.data(), 8192, 32000);
-        SDL_Delay(60);
-        const auto stats = out.take_stats();
+        const auto stats = stats_after(out, 60);
         if (stats.callbacks == 0 || stats.dropped == 0 || stats.pushes != 401 || stats.ratio < .995 || stats.ratio > 1.005) {
             std::printf("FAIL callbacks=%u drops=%u pushes=%u ratio=%f\n", stats.callbacks, stats.dropped, stats.pushes, stats.ratio);
             return 1;

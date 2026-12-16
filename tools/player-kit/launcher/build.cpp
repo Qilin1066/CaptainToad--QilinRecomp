@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <set>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -85,7 +86,61 @@ std::expected<FileList, std::string> files_under(const fs::path& root, bool opti
 
 }  // namespace
 
-std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel) {
+FileDigests::FileDigests(fs::path file) : file_(std::move(file)) {
+    const auto text = read_file(file_, 16 * 1024 * 1024);
+    if (!text) return;
+    for (std::string_view rest = *text; !rest.empty();) {
+        const size_t end = std::min(rest.find('\n'), rest.size());
+        const std::string_view line = rest.substr(0, end);
+        rest.remove_prefix(std::min(end + 1, rest.size()));
+        const size_t tab = line.find('\t');
+        if (tab == 64 && tab + 1 < line.size() && std::ranges::all_of(line.substr(0, tab), [](char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            }))
+            known_.emplace(line.substr(tab + 1), line.substr(0, tab));
+    }
+}
+
+std::expected<std::string, std::string> FileDigests::digest(const fs::path& path, const std::atomic<bool>* cancel) {
+    std::error_code ec;
+    const auto absolute = fs::absolute(path, ec);
+    const auto before = ec ? std::nullopt : file_stamp(path);
+    const std::string key = before ? show(absolute) + "|" + before->key : std::string();
+    if (!key.empty() && key.find('\n') == std::string::npos) {
+        if (const auto it = used_.find(key); it != used_.end()) return it->second;
+        if (const auto it = known_.find(key); it != known_.end()) {
+            used_.emplace(key, it->second);
+            return it->second;
+        }
+    }
+    auto digest = sha256_file(path, cancel);
+    if (!digest || key.empty() || key.find('\n') != std::string::npos) return digest;
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const auto after = file_stamp(path);
+    if (before && after && after->key == before->key && before->newest + 2 < now) used_.emplace(key, *digest);
+    return digest;
+}
+
+void FileDigests::save() const {
+    // What was used, and of the rest what still names a file not used now
+    // (a check that stopped early keeps what it didn't get to).
+    const auto path_of = [](std::string_view key) { return key.substr(0, key.rfind('|')); };
+    std::set<std::string_view> used_paths;
+    for (const auto& entry : used_) used_paths.insert(path_of(entry.first));
+    auto keep = used_;
+    for (const auto& [key, digest] : known_) {
+        std::error_code ec;
+        if (!used_paths.contains(path_of(key)) && fs::is_regular_file(long_path(from_utf8(path_of(key))), ec)) keep.emplace(key, digest);
+    }
+    if (keep == known_) return;
+    std::string text;
+    for (const auto& [key, digest] : keep) text += digest + "\t" + key + "\n";
+    std::error_code ec;
+    fs::create_directories(long_path(file_.parent_path()), ec);
+    (void)write_file(file_, text);
+}
+
+std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel, FileDigests* digests) {
     if (input.empty()) return std::unexpected("No build input was specified.");
     std::error_code ec;
     const auto root = fs::weakly_canonical(long_path(input), ec);
@@ -99,7 +154,7 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
         fingerprint.add(digest);
     };
     const auto add_file = [&](std::string_view name, const fs::path& path) -> std::expected<void, std::string> {
-        const auto digest = sha256_file(path, cancel);
+        const auto digest = digests ? digests->digest(path, cancel) : sha256_file(path, cancel);
         if (!digest) return std::unexpected(digest.error());
         add_digest(name, *digest);
         return {};
@@ -117,10 +172,9 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
             const auto directory = fs::absolute(input, ec).parent_path();
             if (ec) return std::unexpected("Can't resolve " + show(input) + ": " + ec.message() + ".");
             for (std::size_t i = 1; i < files->size(); ++i) {
-                const auto track = directory / from_utf8((*files)[i]);
-                const auto resolved = fs::canonical(long_path(track), ec);
-                if (ec) return std::unexpected("Can't resolve track " + show(track) + ": " + ec.message() + ".");
-                if (auto added = add_file(show(resolved), resolved); !added) return std::unexpected(added.error());
+                const auto resolved = resolve_disc_track_reference(long_path(directory), (*files)[i]);
+                if (!resolved) return std::unexpected(resolved.error());
+                if (auto added = add_file(show(*resolved), *resolved); !added) return std::unexpected(added.error());
             }
         } else if (auto added = add_file({}, root); !added) {
             return std::unexpected(added.error());
@@ -160,6 +214,27 @@ bool nonempty_file(const fs::path& path) {
     return !ec && size > 0;
 }
 
+// On Windows a file just written can be held open for a moment by another
+// program (an antivirus or the search indexer reading it, a backup tool),
+// and while it is, removing or replacing it fails. Such a step is tried
+// again for up to two seconds; a file held for longer still fails. Elsewhere
+// an open file doesn't stop either, so one try is all there is.
+template <class Step>
+bool settled(Step step, const std::atomic<bool>& cancel) {
+#if defined(_WIN32)
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    for (auto pause = 10ms;; pause = std::min(pause * 2, std::chrono::milliseconds(200))) {
+        if (step()) return true;
+        if (cancel || std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(pause);
+    }
+#else
+    (void)cancel;
+    return step();
+#endif
+}
+
 // The cache stores the digest and object together so a writer publishes both
 // in one rename. The digest also covers the key to detect misplaced records.
 std::string unique_suffix();
@@ -197,7 +272,8 @@ bool restore_cached_object(const fs::path& cached, const fs::path& object, std::
     const bool verified = stream_object(input, output, checksum, cancel) &&
                           checksum.hex() == std::string_view(expected.data(), expected.size());
     output.close();
-    if (verified && !output.fail() && !cancel && rename_over(staged, destination)) return true;
+    if (verified && !output.fail() && !cancel && settled([&] { return rename_over(staged, destination).has_value(); }, cancel))
+        return true;
     std::error_code ignored;
     fs::remove(staged, ignored);
     return false;
@@ -427,11 +503,16 @@ bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& inp
     if (!recorded) return false;
     const auto stamp = parse_build_stamp(*recorded);
     if (stamp.kit != identity || stamp.executable.size() != 64) return false;
-    const auto executable = sha256_file(kit.game_exe());
-    if (!executable || *executable != stamp.executable) return false;
-    if (input.empty()) return true;
-    const auto current = build_input_identity(input);
-    return current && *current == stamp.input;
+    // At every start and every Play: remembered digests, not gigabytes read again.
+    FileDigests digests(kit.user / "input-hashes.txt");
+    const auto executable = digests.digest(kit.game_exe());
+    bool current = executable && *executable == stamp.executable;
+    if (current && !input.empty()) {
+        const auto input_identity = build_input_identity(input, nullptr, &digests);
+        current = input_identity && *input_identity == stamp.input;
+    }
+    digests.save();
+    return current;
 }
 
 std::expected<std::vector<std::string>, std::string> compile_lifted(const CompileJob& job, BuildLog& log, BuildProgress& progress,
@@ -618,7 +699,11 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                 const Source& s = *misses[i];
                 const fs::path object = obj / from_utf8(s.stem + ".o");
                 std::error_code rm;
-                fs::remove(long_path(object), rm);
+                settled([&] {
+                    rm.clear();
+                    fs::remove(long_path(object), rm);
+                    return !rm;
+                }, cancel);
                 const auto code = [&]() -> std::expected<unsigned long, std::string> {
                     if (rm) return std::unexpected("can't remove the previous object: " + rm.message());
                     Command cc = compiler_tool(job.cxxflags, job.logs / ("compile-" + std::to_string(s.index) + ".log"));
@@ -645,7 +730,11 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                 fs::path temporary = cached;
                 temporary += from_utf8("." + unique_suffix() + ".tmp");
                 if (write_cached_object(object, temporary, s.key, cancel) && !cancel)
-                    fs::rename(temporary, cached, keep);
+                    settled([&] {
+                        keep.clear();
+                        fs::rename(temporary, cached, keep);
+                        return !keep;
+                    }, cancel);
                 else keep = std::make_error_code(std::errc::io_error);
                 if (keep) {
                     if (!cancel) log.line("Not cached (" + keep.message() + "): " + s.name);

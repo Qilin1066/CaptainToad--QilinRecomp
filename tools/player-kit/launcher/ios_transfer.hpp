@@ -97,9 +97,11 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
         fingerprint.add(sha256_hex(descriptor));
         const auto names = disc_files(top, descriptor);
         if (!names) return std::unexpected("Can't list " + show(source) + ": " + names.error() + ".");
-        for (const auto& name : *names)
-            if (auto saved = add(source.parent_path() / from_utf8(name), name); !saved)
-                return std::unexpected(saved.error());
+        for (const auto& name : *names) {
+            const auto file = resolve_disc_track(long_path(source.parent_path() / from_utf8(name)));
+            if (!file) return std::unexpected(file.error());
+            if (auto saved = add(*file, name); !saved) return std::unexpected(saved.error());
+        }
     }
     for (const auto& file : plan.files) {
         fingerprint.add(sha256_hex(file.destination));

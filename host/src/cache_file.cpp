@@ -63,6 +63,10 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
         if (!file && errno != EEXIST) break;
     }
     if (!file) return false;
+#if !defined(_WIN32)
+    // Not kept across an exec, as qilin::rt::open_file's: a reset starts the game again in this process.
+    (void)fcntl(fileno(file), F_SETFD, FD_CLOEXEC);
+#endif
     bool ok = write_contents(file) && std::fflush(file) == 0;
 #ifdef _WIN32
     if (ok) ok = _commit(_fileno(file)) == 0;
@@ -92,7 +96,7 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
         ok = !ec;
         if (ok) {
             const auto parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
-            const int directory = open(parent.c_str(), O_RDONLY | O_DIRECTORY);
+            const int directory = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (directory >= 0) { (void)sync_descriptor(directory); close(directory); }
         }
 #endif

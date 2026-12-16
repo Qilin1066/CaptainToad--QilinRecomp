@@ -335,7 +335,7 @@ if(TOAD_CORE)
     add_library(toad_core STATIC
         runtime/src/platform.cpp runtime/src/nso_image.cpp runtime/src/loader.cpp runtime/src/memory.cpp
         runtime/src/kernel.cpp runtime/src/guest_sched.cpp runtime/src/svc_process.cpp runtime/src/ipc.cpp runtime/src/svc_misc.cpp runtime/src/svc_settings.cpp
-        runtime/src/hle_fs.cpp runtime/src/hle_system.cpp runtime/src/hle_vi.cpp
+        runtime/src/hle_fs.cpp runtime/src/hle_system.cpp runtime/src/hle_vi.cpp runtime/src/game_layout.cpp
         runtime/src/nvn/nvn_entry.cpp runtime/src/nvn/nvn_device.cpp
         runtime/src/nvn/nvn_texture_layout.cpp runtime/src/nvn/nvn_objects.cpp runtime/src/nvn/nvn_queue.cpp
         runtime/src/nvn/nvn_program.cpp runtime/src/nvn/nvn_draw.cpp)
@@ -353,7 +353,11 @@ if(TOAD_CORE)
     if(NOT TARGET toad_render)  # no renderer in this build: the NVN layer's calls go nowhere
         target_sources(toad_core PRIVATE runtime/src/nvn/render_null.cpp)
     endif()
-    target_link_libraries(toad_core PUBLIC qilin_paths PRIVATE toad_pacing toad_save qilin_warnings)
+    if(APPLE)  # the system's preferred language, for an app opened without LANG (runtime/src/language.hpp)
+        target_sources(toad_core PRIVATE runtime/src/language_apple.cpp)
+        target_link_libraries(toad_core PRIVATE "-framework CoreFoundation")
+    endif()
+    target_link_libraries(toad_core PUBLIC qilin_paths qilin_rt PRIVATE toad_pacing toad_save qilin_warnings)
     find_package(Threads REQUIRED)
     target_link_libraries(toad_core PUBLIC Threads::Threads)
     # The guest's 128-bit exclusive pairs (nx/cpu.h) are 16-byte atomics: cmpxchg16b on x86-64, inline.
@@ -367,11 +371,24 @@ if(TOAD_CORE)
     target_link_libraries(toad_nso_test PRIVATE toad_core qilin_warnings)
     add_test(NAME toad_nso_test COMMAND toad_nso_test)
 
-    # The guest's fixed ranges reserved at their addresses (exactly, and never over a mapping already there).
+    # The guest's address ranges are reserved at fixed places (runtime.h). On Windows, ASLR (high-entropy on 64-bit)
+    # also places the process's own bottom-up memory (thread stacks, heaps) at random below 1 TiB, now and then inside
+    # them; without it that memory stays low. Every program that reserves them is linked so: the game and its test.
+    function(toad_fixed_base target)
+        if(WIN32 AND NOT MSVC)
+            target_link_options(${target} PRIVATE -Wl,--no-dynamicbase)
+        elseif(MSVC)
+            target_link_options(${target} PRIVATE /DYNAMICBASE:NO)
+        endif()
+    endfunction()
+
+    # The guest's fixed ranges reserved at their addresses (exactly, and never over a mapping already there), in a
+    # process laid out as the game's is (toad_fixed_base).
     # (platform.cpp alone: the rest of the core would bring the whole runtime with it)
     add_executable(toad_reserve_test runtime/tests/reserve_test.cpp runtime/src/platform.cpp)
     target_include_directories(toad_reserve_test PRIVATE runtime/src runtime/include)
     target_link_libraries(toad_reserve_test PRIVATE qilin_paths Threads::Threads qilin_warnings)
+    toad_fixed_base(toad_reserve_test)
     add_test(NAME toad_reserve_test COMMAND toad_reserve_test)
     set_tests_properties(toad_reserve_test PROPERTIES SKIP_RETURN_CODE 77)
 
@@ -382,9 +399,29 @@ if(TOAD_CORE)
     target_link_libraries(toad_kernel_test PRIVATE Threads::Threads qilin_warnings)
     add_test(NAME toad_kernel_test COMMAND toad_kernel_test)
 
+    # nn::fs's guest paths kept inside their mount (no "..", backslash or colon component; no exception on a name
+    # that isn't UTF-8), and its writes' ranges (runtime/src/fs_guest.hpp).
+    add_executable(toad_fs_guest_test runtime/tests/fs_guest_test.cpp)
+    target_include_directories(toad_fs_guest_test PRIVATE runtime/src runtime/include)
+    target_link_libraries(toad_fs_guest_test PRIVATE qilin_warnings)
+    add_test(NAME toad_fs_guest_test COMMAND toad_fs_guest_test)
+
+    # The console's language from the player's locale, and the region that goes with it (runtime/src/language.hpp).
+    add_executable(toad_language_test runtime/tests/language_test.cpp)
+    target_include_directories(toad_language_test PRIVATE runtime/src)
+    target_link_libraries(toad_language_test PRIVATE qilin_warnings)
+    add_test(NAME toad_language_test COMMAND toad_language_test)
+
+    # layout.txt as players write it by hand: its forms read, its mistakes named with their line (game_layout.cpp).
+    add_executable(toad_layout_test runtime/tests/layout_test.cpp)
+    target_include_directories(toad_layout_test PRIVATE runtime/src)
+    target_link_libraries(toad_layout_test PRIVATE toad_core qilin_warnings)
+    add_test(NAME toad_layout_test COMMAND toad_layout_test)
+
     # The program's own code (boot, wiring), as a library: the player kit ships it without the game's code.
     add_library(toad_program STATIC runtime/src/main.cpp)
     target_include_directories(toad_program PRIVATE runtime/src)
+    target_compile_definitions(toad_program PRIVATE TOAD_VERSION="${PROJECT_VERSION}")  # (the log's first line)
     target_link_libraries(toad_program PUBLIC toad_core PRIVATE qilin_warnings)
     set(TOAD_RUNTIME_LIBRARIES toad_program toad_core)
     foreach(lib toad_gpu toad_render toad_audio toad_hid toad_game toad_font toad_replay toad_settings toad_settings_apply
@@ -443,12 +480,9 @@ if(TOAD_CORE)
             target_link_libraries(captaintoad PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${lib}>")
         endforeach()
         target_link_libraries(captaintoad PRIVATE toad_main toad_sdk qilin_warnings)
-        # The guest's address ranges are reserved at fixed places (runtime.h). With ASLR (high-entropy on 64-bit),
-        # one of the process's own early allocations now and then lands in them; without it they stay low.
+        toad_fixed_base(captaintoad)  # (the guest's fixed ranges: above)
         if(WIN32 AND NOT MSVC)
-            target_link_options(captaintoad PRIVATE -Wl,--stack,16777216 -Wl,--no-dynamicbase)
-        elseif(MSVC)
-            target_link_options(captaintoad PRIVATE /DYNAMICBASE:NO)
+            target_link_options(captaintoad PRIVATE -Wl,--stack,16777216)
         endif()
     endif()
 endif()
@@ -466,4 +500,9 @@ if(Python3_FOUND)
              COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/lifter_opt_test.py)
     add_test(NAME toad_cpu_semantics_test
              COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/cpu_semantics_test.py)
+    # The shader cache's builder and the reading of the shader archives, on made-up archives (no game, no translator run).
+    add_test(NAME toad_shader_archives_test
+             COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_archives_test.py)
+    add_test(NAME toad_shader_cache_test
+             COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_cache_test.py)
 endif()

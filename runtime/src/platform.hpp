@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace nx::plat {
 
@@ -11,9 +12,23 @@ namespace nx::plat {
 bool reserve(uint64_t addr, uint64_t size);  // exactly at addr, no access
 bool commit(uint64_t addr, uint64_t size);   // read/write (within a reservation)
 void decommit(uint64_t addr, uint64_t size);
-// The process's own mappings in [lo, hi), one line each ("  mapped <start>..<end> tag <t> protection <p>"); Apple
-// systems only (vm_region), elsewhere empty.
+void release(uint64_t addr, uint64_t size);  // a reservation, given back whole
+// The process's own mappings in [lo, hi), one line each ("  mapped <start>..<end> tag <t> protection <p>", Linux and
+// Android: "  mapped <start>..<end> <path>").
 std::string mappings(uint64_t lo, uint64_t hi);
+// The same, each with what it is: a program or library's path, or the kind of memory (Linux: /proc/self/maps;
+// Windows: VirtualQuery, a whole allocation each; Apple systems: vm_region).
+struct Mapped {
+    uint64_t start, end;
+    std::string what;
+};
+std::vector<Mapped> mapped(uint64_t lo, uint64_t hi);
+// One past the highest address the process can map (2^39 on a 39-bit arm64 Linux, 2^47 on x86-64); 0 when not known.
+uint64_t address_top();
+// Windows: what the player should change when Exploit protection moved the program in memory (Mandatory ASLR) or,
+// with `failed`, when the guest's ranges could not be reserved (it may have scattered the process's own memory);
+// empty when there is nothing to say. Elsewhere empty.
+std::string address_space_advice(bool failed);
 
 // ---- threads and time ----
 using ThreadFn = void (*)(void*);

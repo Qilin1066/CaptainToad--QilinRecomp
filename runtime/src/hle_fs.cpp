@@ -18,7 +18,9 @@
 #include <nx/save/import.hpp>
 
 #include <qilin/path.hpp>
+#include <qilin/rt/file.hpp>
 
+#include "fs_guest.hpp"
 #include "platform.hpp"
 #include "process.hpp"
 
@@ -34,6 +36,8 @@ constexpr uint32_t kPathAlreadyExists = 2 | (2 << 9);
 constexpr uint32_t kTargetLocked = 2 | (7 << 9);
 constexpr uint32_t kMountNameAlreadyExists = 2 | (60 << 9);
 constexpr uint32_t kTargetNotFound = 2 | (1002 << 9);
+constexpr uint32_t kUsableSpaceNotEnough = 2 | (30 << 9);
+constexpr uint32_t kOutOfRange = 2 | (3005 << 9);
 constexpr uint32_t kUnsupportedOperation = 2 | (6300 << 9);
 
 constexpr uint64_t kAocBase = 0x01009BF0072D5000ull;  // add-on content title id = this + index
@@ -68,7 +72,8 @@ uint64_t g_next_handle = 0x1000;
 
 const char* str(uint64_t guest) { return reinterpret_cast<const char*>(guest); }
 
-// "name:/a/b" -> the host path, and whether the mount may be written. Nothing outside the mount's folder.
+// "name:/a/b" -> the host path, and whether the mount may be written. Nothing outside the mount's folder: each
+// component one plain name (fs_guest::component).
 std::optional<std::pair<stdfs::path, bool>> resolve(const char* guest) {
     const std::string_view p(guest);
     const size_t colon = p.find(':');
@@ -80,8 +85,11 @@ std::optional<std::pair<stdfs::path, bool>> resolve(const char* guest) {
     while (!rest.empty()) {
         const size_t slash = rest.find('/');
         const std::string_view part = rest.substr(0, slash);
-        if (part == "..") return std::nullopt;
-        if (!part.empty() && part != ".") out /= qilin::native_path(part);
+        if (!part.empty() && part != ".") {
+            const std::optional<stdfs::path> name = fs_guest::component(part);
+            if (!name) return std::nullopt;
+            out /= *name;
+        }
         if (slash == std::string_view::npos) break;
         rest = rest.substr(slash + 1);
     }
@@ -236,6 +244,10 @@ void create_file(CPU& c) {
         c.x[0] = kUnsupportedOperation;
         return;
     }
+    if (int64_t(c.x[1]) < 0) {  // CreateFile(path, int64 size)
+        c.x[0] = kOutOfRange;
+        return;
+    }
     std::error_code ec;
     if (stdfs::exists(p->first, ec)) {
         c.x[0] = kPathAlreadyExists;
@@ -251,7 +263,16 @@ void create_file(CPU& c) {
         return;
     }
     std::fclose(f);
+    // A file that couldn't be given its size (a full disk) isn't made: the game is told, as the console tells it,
+    // instead of writing into a shorter file than it asked for (each write past its end refused).
     stdfs::resize_file(p->first, uintmax_t(c.x[1]), ec);
+    if (ec) {
+        std::error_code ignored;
+        stdfs::remove(p->first, ignored);
+        log("fs: CreateFile(%s, %lld): %s", str(c.x[0]), static_cast<long long>(c.x[1]), ec.message().c_str());
+        c.x[0] = kUsableSpaceNotEnough;
+        return;
+    }
     c.x[0] = 0;
 }
 NX_HLE("_ZN2nn2fs10CreateFileEPKcl", create_file);
@@ -357,13 +378,14 @@ void write_file(CPU& c) {
         c.x[0] = kUnsupportedOperation;
         return;
     }
-    const int64_t size = plat::file_size(f->f), end = int64_t(c.x[1] + c.x[3]);
-    if (end > size && !(f->mode & 4)) {
-        c.x[0] = 2 | (3005 << 9);  // OutOfRange: writing past the end needs AllowAppend
+    int64_t end = 0;
+    if (!fs_guest::write_fits(int64_t(c.x[1]), c.x[3], plat::file_size(f->f), (f->mode & 4) != 0, end)) {
+        c.x[0] = kOutOfRange;  // a negative offset, or past the end without AllowAppend
         return;
     }
     std::fflush(f->f);
-    if (std::fseek(f->f, long(c.x[1]), SEEK_SET) != 0 ||
+    // (64-bit: a long is 32 bits on Windows)
+    if (!qilin::rt::seek_file(f->f, int64_t(c.x[1]), SEEK_SET) ||
         std::fwrite(reinterpret_cast<const void*>(c.x[2]), 1, c.x[3], f->f) != c.x[3]) {
         c.x[0] = kTargetLocked;
         return;
@@ -421,11 +443,20 @@ void open_directory(CPU& c) {
     }
     const int mode = int(c.x[2]);
     Dir d;
-    for (const auto& e : stdfs::directory_iterator(p->first, ec)) {
-        const bool directory = e.is_directory(ec);
+    // increment(ec), not a range-for: its operator++ throws on a failed read, and an exception out of an HLE
+    // function ends the program.
+    for (stdfs::directory_iterator it(p->first, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code entry_ec;
+        const bool directory = it->is_directory(entry_ec);
         if (directory ? !(mode & 1) : !(mode & 2)) continue;
-        d.entries.push_back({qilin::utf8_path(e.path().filename()), directory,
-                             directory ? 0 : int64_t(e.file_size(ec))});
+        const uintmax_t size = directory ? 0 : it->file_size(entry_ec);
+        if (entry_ec) continue;  // gone meanwhile, or unreadable: not listed with a size of -1
+        d.entries.push_back({qilin::utf8_path(it->path().filename()), directory, int64_t(size)});
+    }
+    if (ec) {
+        log("fs: OpenDirectory(%s): %s", str(c.x[1]), ec.message().c_str());
+        c.x[0] = kTargetLocked;
+        return;
     }
     const uint64_t h = g_next_handle++;
     g_dirs[h] = std::move(d);

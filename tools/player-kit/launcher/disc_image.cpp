@@ -266,9 +266,54 @@ std::optional<fs::path> cached_disc(const std::vector<fs::path>& places, std::st
     return std::nullopt;
 }
 
+// Moves an unpacked folder out of its place in one rename, into `aside`
+// (which must not exist yet). Only a folder that was there whole ever
+// appears under a disc's name (it is renamed into place), and the launcher
+// never deletes one there file by file: a folder under a disc's name is
+// whole, or damaged by something else, and is never one half-deleted, so
+// another launcher finding it can judge it by its contents alone.
+bool move_aside(const fs::path& folder, const fs::path& aside) {
+    std::error_code ec;
+    fs::rename(long_path(folder), long_path(aside), ec);
+    return !ec;
+}
+
+// Removes an unpacked folder and what is written about it beside it. One
+// that can't be moved (a file in it open, on Windows) stays, as it was.
+void forget_folder(const fs::path& folder) {
+    const auto trash = extraction_stage(folder.parent_path());
+    if (!trash) return;
+    const RemoveStage cleanup{*trash};
+    if (!move_aside(folder, *trash / "forgotten")) return;
+    std::error_code ec;
+    for (const char* suffix : {".source.txt", ".image.txt"})
+        fs::remove(long_path(folder.parent_path() / (show(folder.filename()) + suffix)), ec);
+}
+
+// The folders unpacked earlier from the same image file for the same reader
+// (`image`, written beside each as <folder>.image.txt), apart from `kept`: a
+// changed or repaired image is unpacked again, and the copy it replaces
+// (gigabytes for a Wii disc) goes, as when a disc's folder was replaced in
+// place. Another image's folders, even of the same disc, stay.
+void forget_replaced(const std::vector<fs::path>& places, const fs::path& kept, std::string_view image) {
+    for (const fs::path& place : places) {
+        std::error_code ec;
+        std::vector<fs::path> replaced;
+        for (auto it = fs::directory_iterator(long_path(place), ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            const fs::path marker = it->path();
+            if (marker.extension() != ".txt" || marker.stem().extension() != ".image") continue;
+            const fs::path folder = place / marker.stem().stem().filename();
+            if (folder == kept) continue;
+            if (const auto text = read_file(place / marker.filename(), 64 * 1024); text && *text == image) replaced.push_back(folder);
+        }
+        for (const fs::path& folder : replaced) forget_folder(folder);
+    }
+}
+
 template <typename IsWhole>
 std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs::path& stage, const fs::path& discs,
-                                                const std::string& key, std::string_view source, IsWhole is_whole) {
+                                                const std::string& key, std::string_view source, std::string_view image,
+                                                const std::vector<fs::path>& places, IsWhole is_whole) {
     fs::path folder = discs / key;
     fs::path marker = discs / (key + ".source.txt");
     const auto reusable = [&] {
@@ -278,9 +323,19 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs
     if (reusable()) return folder;
     std::error_code ec;
     fs::rename(long_path(data), long_path(folder), ec);
+    // Already there: the same contents (the key says so), whole, from
+    // another launcher or prepare that got there first and may not have
+    // written its marker yet. Used, and this copy goes with the stage.
+    if (ec && is_whole(folder)) ec.clear();
+    else if (ec && move_aside(folder, stage / "replaced")) {
+        // An earlier unpacking of the same contents that is no longer whole
+        // (a file in it changed or went): taken away in one rename (to go
+        // with this stage), and this one put in its place.
+        fs::rename(long_path(data), long_path(folder), ec);
+        if (ec && is_whole(folder)) ec.clear();  // another one got there in between
+    }
     if (ec) {
-        if (reusable()) return folder;
-        // Keep an older or concurrent extraction intact. The suffix belongs to this stage.
+        // Still there (a file in it open): kept, and this one beside it. The suffix belongs to this stage.
         const std::string alternate = key + "-" + show(stage.filename()).substr(std::string_view(".extract-").size());
         folder = discs / alternate;
         marker = discs / (alternate + ".source.txt");
@@ -288,6 +343,8 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs
         if (ec) return std::unexpected("Can't move the extracted disc to " + show(folder) + ": " + ec.message() + ".");
     }
     (void)write_file(marker, source);  // Without metadata, this cache entry will not be reused.
+    (void)write_file(discs / (show(folder.filename()) + ".image.txt"), image);
+    forget_replaced(places, folder, image);
     return folder;
 }
 
@@ -325,7 +382,8 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
                                show(*discs / command.out.filename()) + ".");
     }
     if (!same_input(*info, *input_identity)) return std::unexpected("The disc image changed while it was being extracted. Choose it again.");
-    return publish_disc(staging, *stage, *discs, key, from, nonempty_folder);
+    const std::string image_record = "qilin-extract\n" + kit.game + "\n" + show(info->path) + "\n";
+    return publish_disc(staging, *stage, *discs, key, from, image_record, places, nonempty_folder);
 }
 
 }  // namespace
@@ -513,7 +571,8 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
     const auto id = disc_id(data);
     if (!id) return std::unexpected(name + "'s unpacked sys/boot.bin doesn't name a disc.");
     const std::string key = *id + "-" + sha256_hex(from).substr(0, 16);
-    return publish_disc(data, *stage, discs, key, from, is_whole);
+    const std::string image_record = "dolphin-extract\n" + show(info->path) + "\n";
+    return publish_disc(data, *stage, discs, key, from, image_record, places, is_whole);
 }
 
 std::string image_words(const Kit& kit) {

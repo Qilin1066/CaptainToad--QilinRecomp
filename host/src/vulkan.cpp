@@ -1,5 +1,6 @@
 // Vulkan 1.3 device setup (vulkan.hpp).
 #include "qilin/host/vulkan.hpp"
+#include "qilin/host/paths.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -130,7 +131,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
 
     Gpu g;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "Wii Play (WiiSports-WiiPlay--QilinRecomp)";
+    app.pApplicationName = app_title();  // this game's title (set_app), as drivers and tools see it
     app.apiVersion = VK_API_VERSION_1_3;
     std::vector<const char*> ext(instance_extensions.begin(), instance_extensions.end());
     // What the instance offers: a missing extension is named, not a bare

@@ -150,7 +150,7 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
     if (!data || !*data || !from_utf8(data).is_absolute())
         return fail("RecompLauncher must supply an absolute RECOMPLAUNCHER_DATA folder.");
 
-    auto loaded = load_kits(own_path(), from_utf8(data));
+    auto loaded = load_kits(own_path(), plain_path(from_utf8(data)));
     if (!loaded) return fail(loaded.error());
     auto& kits = *loaded;
     const bool several = kits.size() > 1;
@@ -174,8 +174,15 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
             save_env_option = name;
             continue;
         }
-        if (!arg.starts_with("--disc="))
-            return fail("Unknown RecompLauncher argument: " + std::string(arg));
+        if (!arg.starts_with("--disc=")) {
+            // recomplauncher.json says what the frontend passes; a frontend may add
+            // something of its own (macOS's -psn_ process number, a newer frontend's
+            // option), which must not stop the game. A misspelling of one of ours does.
+            for (const std::string_view ours : {"--disc", "--game", "--save", "--recomplauncher"})
+                if (arg.starts_with(ours)) return fail("Unknown RecompLauncher argument: " + std::string(arg));
+            std::fprintf(stderr, "Ignoring an argument this launcher doesn't use: %s\n", std::string(arg).c_str());
+            continue;
+        }
         arg.remove_prefix(7);
         const auto split = arg.find(':');
         if (split == std::string_view::npos || split == 0 || split + 1 == arg.size())
@@ -212,7 +219,7 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         const auto pick = std::find_if(picks.begin(), picks.end(), [&](const auto& item) { return item.first == input_id; });
         if (!picks.empty() && pick == picks.end()) continue;
 
-        const auto disc = pick == picks.end() ? read_remembered_disc(kit) : std::optional(from_utf8(pick->second));
+        const auto disc = pick == picks.end() ? read_remembered_disc(kit) : std::optional(plain_path(from_utf8(pick->second)));
         if (!disc || disc->empty()) continue;
         std::error_code ec;
         fs::path input = fs::absolute(*disc, ec);

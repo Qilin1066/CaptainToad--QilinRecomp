@@ -262,15 +262,29 @@ NX_HLE("_ZN2nn4time19ToCalendarTimeInUtcERKNS0_9PosixTimeE", to_calendar_time_ut
 void to_posix_time_utc(CPU& c) { c.x[0] = uint64_t(from_utc(ld<Calendar>(c.x[0]))); }
 NX_HLE("_ZN2nn4time18ToPosixTimeFromUtcERKNS0_12CalendarTimeE", to_posix_time_utc);
 
-// ToPosixTime(int* count, PosixTime* out, int max, const CalendarTime& local)
+// ToPosixTime(int* count, PosixTime* out, int max, const CalendarTime& local): in the time zone ToCalendarTime uses,
+// so the two undo each other (a replay's: UTC, whatever the machine's own zone).
 void to_posix_time(CPU& c) {
     const Calendar cal = ld<Calendar>(c.x[3]);
-    std::tm tm{};
-    tm.tm_year = cal.year - 1900, tm.tm_mon = cal.month - 1, tm.tm_mday = cal.day;
-    tm.tm_hour = cal.hour, tm.tm_min = cal.minute, tm.tm_sec = cal.second, tm.tm_isdst = -1;
-    const std::time_t t = std::mktime(&tm);
-    const bool one = int32_t(c.x[2]) > 0;
-    if (one) st<int64_t>(c.x[1], int64_t(t));
+#if TOAD_REPLAY
+    const bool local = !replay::active();
+#else
+    const bool local = true;
+#endif
+    bool known = true;
+    int64_t t = 0;
+    if (local) {
+        std::tm tm{};
+        tm.tm_year = cal.year - 1900, tm.tm_mon = cal.month - 1, tm.tm_mday = cal.day;
+        tm.tm_hour = cal.hour, tm.tm_min = cal.minute, tm.tm_sec = cal.second, tm.tm_isdst = -1;
+        const std::time_t made = std::mktime(&tm);
+        known = made != std::time_t(-1);  // (a time the C library can't place: no result, not 1969-12-31 23:59:59)
+        t = int64_t(made);
+    } else {
+        t = from_utc(cal);
+    }
+    const bool one = known && int32_t(c.x[2]) > 0;
+    if (one) st<int64_t>(c.x[1], t);
     st<int32_t>(c.x[0], one ? 1 : 0);
     c.x[0] = 0;
 }

@@ -35,6 +35,7 @@
 #include <future>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include "build.hpp"
@@ -407,6 +408,21 @@ int main(int argc, char** argv) {
         CHECK(read_file(output) == "previous stdout");
     }
 #endif
+#if !defined(_WIN32) && !defined(__APPLE__)
+    {
+        // A relative XDG_DATA_HOME is ignored, as the game's data folder ignores it: the saves
+        // don't follow the working directory.
+        const std::string old_xdg = environment("XDG_DATA_HOME"), old_home = environment("HOME");
+        const bool had_xdg = std::getenv("XDG_DATA_HOME") != nullptr, had_home = std::getenv("HOME") != nullptr;
+        set_env("HOME", "/fixture-home");
+        set_env("XDG_DATA_HOME", "relative/data");
+        CHECK(user_data_base() == fs::path("/fixture-home/.local/share"));
+        set_env("XDG_DATA_HOME", "/fixture-data");
+        CHECK(user_data_base() == fs::path("/fixture-data"));
+        set_env("XDG_DATA_HOME", had_xdg ? old_xdg.c_str() : nullptr);
+        set_env("HOME", had_home ? old_home.c_str() : nullptr);
+    }
+#endif
     const fs::path launcher = top / ("Play Fixture" + suffix);
     copy_program(stub, launcher);
     copy_program(stub, top / "kit" / ("qilin" + suffix));
@@ -658,6 +674,25 @@ int main(int argc, char** argv) {
             CHECK(!up_to_date(kit, *identity, disc));
             put(kit.game_exe(), *executable);
             fs::last_write_time(kit.game_exe(), write_time);
+            CHECK(up_to_date(kit, *identity, disc));
+        }
+        // Remembered digests (FileDigests): files last changed over two seconds
+        // ago are read once, then known by their stamp...
+        std::this_thread::sleep_for(std::chrono::milliseconds(3100));
+        CHECK(up_to_date(kit, *identity, disc));
+        const auto remembered = read_file(kit.user / "input-hashes.txt");
+        CHECK(remembered && remembered->find(show(track.filename()) + "|") != std::string::npos &&
+              remembered->find(show(kit.game_exe().filename()) + "|") != std::string::npos);
+        CHECK(up_to_date(kit, *identity, disc));
+        // ...and an edit of the same size with the old write time is still seen.
+        if (track_content && !track_content->empty()) {
+            auto edited = *track_content;
+            edited.back() ^= 1;
+            put(track, edited);
+            fs::last_write_time(track, track_time);
+            CHECK(!up_to_date(kit, *identity, disc));
+            put(track, *track_content);
+            fs::last_write_time(track, track_time);
             CHECK(up_to_date(kit, *identity, disc));
         }
     }
@@ -1232,13 +1267,24 @@ int main(int argc, char** argv) {
         fs::create_directories(source_dir);
         put(source_dir / "a.cpp", "// identical\n");
         BuildLog log(job.cwd / "cache-test.log");
-        const auto compile = [&](int cached) {
+        // A failure says which call, why, and what build.log said of the cache.
+        const auto cache_log = [&] {
+            std::string said;
+            if (const auto text = read_file(job.cwd / "cache-test.log"))
+                for (std::size_t at = text->find("Not cached"); at != std::string::npos; at = text->find("Not cached", at + 1))
+                    said += " [" + text->substr(at, text->find('\r', at) - at) + "]";
+            return said;
+        };
+        const auto compile = [&](int cached, int line) {
             BuildProgress counters;
             const auto result = compile_lifted(job, log, counters, cancel);
-            CHECK(result.has_value() && counters.cached == cached);
+            check(result.has_value() && counters.cached == cached,
+                  "compile: " + (result ? std::string("built") : result.error()) + ", " + std::to_string(counters.cached.load()) +
+                      " from the cache, not " + std::to_string(cached) + cache_log(),
+                  line);
         };
-        compile(0);
-        compile(1);
+        compile(0, __LINE__);
+        compile(1, __LINE__);
 #if defined(_WIN32)
         // A replaced PE may have exactly the old size, mtime and version string.
         const auto overlay_compiler = job.cwd / "cache-compiler.exe";
@@ -1247,16 +1293,18 @@ int main(int argc, char** argv) {
         CHECK(base_bytes.has_value());
         if (base_bytes) {
             put(overlay_compiler, *base_bytes + "A");
+            CHECK(read_file(overlay_compiler) == *base_bytes + "A");
             const auto compiler_stamp = fs::last_write_time(overlay_compiler);
             const auto original_cache = job.cache;
             job.cache = job.cwd / "replacement-compiler-cache";
             job.compiler = overlay_compiler;
-            compile(0);
-            compile(1);
+            compile(0, __LINE__);
+            compile(1, __LINE__);
             put(overlay_compiler, *base_bytes + "B");
+            CHECK(read_file(overlay_compiler) == *base_bytes + "B");
             fs::last_write_time(overlay_compiler, compiler_stamp);
-            compile(0);
-            compile(1);
+            compile(0, __LINE__);
+            compile(1, __LINE__);
             job.compiler = compiler;
             job.cache = original_cache;
         }
@@ -1268,19 +1316,21 @@ int main(int argc, char** argv) {
             auto corrupt = *good_record;
             corrupt.back() ^= 1;
             put(record, corrupt);
-            compile(0);
-            CHECK(read_file(record) == *good_record);
-            compile(1);
+            CHECK(read_file(record) == corrupt);
+            compile(0, __LINE__);
+            check(read_file(record) == *good_record, "the damaged record is written again" + cache_log(), __LINE__);
+            compile(1, __LINE__);
 
             corrupt = *good_record;
             corrupt.pop_back();
             put(record, corrupt);
-            compile(0);
-            CHECK(read_file(record) == *good_record);
+            CHECK(read_file(record) == corrupt);
+            compile(0, __LINE__);
+            check(read_file(record) == *good_record, "the shortened record is written again" + cache_log(), __LINE__);
         }
         for (const auto& cached_object : fs::directory_iterator(job.cache)) put(cached_object.path(), "");
-        compile(0);
-        compile(1);
+        compile(0, __LINE__);
+        compile(1, __LINE__);
         const fs::path preserved = job.cache / "user-notes.txt";
         const fs::path abandoned = job.cache / "old.o.1-0.tmp";
         put(preserved, "keep");
@@ -1304,6 +1354,29 @@ int main(int argc, char** argv) {
         BuildProgress cancelled_progress;
         CHECK(!compile_lifted(job, log, cancelled_progress, cancelled) && !fs::exists(job.logs));
         job.logs = original_logs;
+#if defined(_WIN32)
+        // Another program holding the previous object for a moment (an
+        // antivirus reading a file just written) only delays the build: the
+        // cached object is put in its place, or it is removed and compiled again.
+        const auto hold_briefly = [&](const fs::path& file) {
+            const HANDLE held = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            CHECK(held != INVALID_HANDLE_VALUE);
+            return std::thread([held] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+            });
+        };
+        {
+            auto release = hold_briefly(job.cwd / job.obj / "a.o");
+            compile(1, __LINE__);
+            release.join();
+            job.use_cache = false;
+            release = hold_briefly(job.cwd / job.obj / "a.o");
+            compile(0, __LINE__);
+            release.join();
+            job.use_cache = true;
+        }
+#endif
         job.environment = {{"QILIN_STUB_EMPTY_COMPILE", "1"}};
 #if defined(_WIN32)
         const auto stale = job.cwd / job.obj / "a.o";
@@ -1323,12 +1396,12 @@ int main(int argc, char** argv) {
         job.memory_mb = UINT64_C(1) << 44;
         job.jobs = 0;
         fs::rename(source_dir / "a.cpp", source_dir / "b.cpp");
-        compile(0);
+        compile(0, __LINE__);
         job.compiler_args = {"c++"};
-        compile(0);
+        compile(0, __LINE__);
         job.environment = {{"QILIN_CACHE_TEST", "changed"}};
-        compile(0);
-        compile(1);
+        compile(0, __LINE__);
+        compile(1, __LINE__);
         const fs::path old_include = job.include;
         job.include = job.cwd / "plain-file-instead-of-include";
         put(job.include, "not a directory");
@@ -1338,21 +1411,21 @@ int main(int argc, char** argv) {
         job.include = old_include;
         const auto generated_include = source_dir / "table.inc";
         put(generated_include, "// first table");
-        compile(0);
-        compile(1);
+        compile(0, __LINE__);
+        compile(1, __LINE__);
         put(generated_include, "// patched table");
-        compile(0);
-        compile(1);
+        compile(0, __LINE__);
+        compile(1, __LINE__);
         // A toolchain whose files change (a patched header), its --version the same.
         const fs::path toolchain = top / "cache-test-toolchain";
         fs::create_directories(toolchain / "include" / "c++");
         put(toolchain / "include" / "c++" / "vector", "// one\n");
         job.toolchain = toolchain;
-        compile(0);
-        compile(1);
+        compile(0, __LINE__);
+        compile(1, __LINE__);
         put(toolchain / "include" / "c++" / "vector", "// one, patched\n");
-        compile(0);
-        compile(1);
+        compile(0, __LINE__);
+        compile(1, __LINE__);
     }
 
     // Invalid releases and cancelled updates stop before touching staging.
@@ -1536,18 +1609,24 @@ int main(int argc, char** argv) {
         const Prepared wrong_backend = prepare_input(other_backend, image);
         CHECK(!wrong_backend.ok && wrong_backend.input.empty());
 
-        // A cached folder with the wrong disc ID must not be reused.
+        // A cached folder with the wrong disc ID must not be reused: unpacked
+        // again in its place.
         put(first.input / "sys" / "boot.bin", "OTHER1 synthetic");
         const Prepared repaired = prepare_input(ik, image);
-        CHECK(repaired.ok && repaired.input != first.input &&
-              show(repaired.input.filename()).starts_with("FXTE01-"));
-        CHECK(fs::exists(first.input / "kept.txt", ec));
-        // A changed image: unpacked again.
+        CHECK(repaired.ok && repaired.input == first.input && show(repaired.input.filename()).starts_with("FXTE01-"));
+        CHECK(!fs::exists(first.input / "kept.txt", ec) && read_file(first.input / "sys" / "boot.bin").value_or("").starts_with("FXTE01"));
+        // Another image of the same disc has its own folder, which stays...
+        const fs::path second_image = top / "second copy.wbfs";
+        put(second_image, "wiiimage second");
+        const Prepared second = prepare_input(ik, second_image);
+        CHECK(second.ok && second.input != first.input && fs::exists(first.input, ec));
+        // ...while a changed image is unpacked again, and its earlier folder goes.
         const auto image_time = fs::last_write_time(image);
         put(image, "wiiimage other");
         fs::last_write_time(image, image_time);
         const Prepared changed = prepare_input(ik, image);
-        CHECK(changed.ok && changed.input != first.input && fs::exists(first.input / "kept.txt", ec));
+        CHECK(changed.ok && changed.input != first.input && !fs::exists(first.input, ec) &&
+              !fs::exists(ik.discs() / (show(first.input.filename()) + ".source.txt"), ec) && fs::exists(second.input, ec));
         const fs::path mutating_image = top / "mutating.iso";
         put(mutating_image, "wiiimage mutate");
         const Prepared mutated = prepare_input(ik, mutating_image);
@@ -1558,7 +1637,7 @@ int main(int argc, char** argv) {
         const Prepared incomplete = prepare_input(ik, short_image);
         CHECK(!incomplete.ok && incomplete.input.empty() && incomplete.message.starts_with("Your Dolphin's DolphinTool didn't unpack short.iso correctly (it has 1 of the disc's 2 files") &&
               incomplete.message.find("Extract Entire Disc") != std::string::npos);
-        CHECK(!fs::exists(ik.discs() / ".unpacking", ec) && fs::exists(first.input / "sys" / "main.dol", ec));
+        CHECK(!fs::exists(ik.discs() / ".unpacking", ec) && fs::exists(changed.input / "sys" / "main.dol", ec));
         const fs::path bad_image = top / "bad.wbfs";
         put(bad_image, "not a disc");
         const Prepared failed = prepare_input(ik, bad_image);
@@ -1595,13 +1674,33 @@ int main(int argc, char** argv) {
         put(first.input / "kept.txt", "kept");
         const Prepared again = prepare_input(ek, image);
         CHECK(again.ok && again.input == first.input && fs::exists(first.input / "kept.txt", ec));
+        // A whole folder of the same contents without its marker yet, as
+        // another launcher leaves it between publishing and marking it: used
+        // as it is, never deleted from under its writer.
+        CHECK(fs::remove(ek.discs() / (show(first.input.filename()) + ".source.txt"), ec));
+        const Prepared unmarked = prepare_input(ek, image);
+        CHECK(unmarked.ok && unmarked.input == first.input && fs::exists(first.input / "kept.txt", ec) &&
+              fs::exists(ek.discs() / (show(first.input.filename()) + ".source.txt"), ec));
+        // Prepares of one image at once: each ends with the same whole folder.
+        {
+            const fs::path twin = top / "twin.iso";
+            for (int round = 0; round < 3; ++round) {
+                put(twin, "xboximage twin " + std::to_string(round));
+                std::vector<Prepared> results(4);
+                std::vector<std::thread> threads;
+                for (Prepared& r : results) threads.emplace_back([&ek, &twin, &r] { r = prepare_input(ek, twin); });
+                for (std::thread& t : threads) t.join();
+                for (const Prepared& r : results)
+                    CHECK(r.ok && !r.input.empty() && r.input == results[0].input && fs::exists(r.input / "default.xbe", ec));
+            }
+        }
 
         // Equal-size edits with the old write time must select a fresh cache entry.
         const auto original_time = fs::last_write_time(image);
         put(image, "xboximage other");
         fs::last_write_time(image, original_time);
         const Prepared modified = prepare_input(ek, image);
-        CHECK(modified.ok && modified.input != first.input && fs::exists(first.input / "kept.txt", ec));
+        CHECK(modified.ok && modified.input != first.input && !fs::exists(first.input, ec));
 
         // Separate games can ship different extraction formats in the kit.
         auto other_game = ek;
@@ -1615,7 +1714,7 @@ int main(int argc, char** argv) {
         // A folder is taken as it is; input = either takes both kinds.
         CHECK(prepare_input(ek, first.input).input == first.input);
         CHECK(check_input(ek, disc).message.starts_with("That's not your disc."));
-        CHECK(fs::exists(first.input, ec));
+        CHECK(fs::exists(modified.input, ec) && fs::exists(separate.input, ec));
     }
 
     {

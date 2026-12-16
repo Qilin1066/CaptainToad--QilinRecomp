@@ -151,7 +151,7 @@ void show_fatal(const char* message) {
     showing = true;
     std::string text = message;
     if (!g_log_file.empty())
-        text += "\n\nThe log is in the Files app: On My iPad, Wii Play, qilin, " + std::string(g_program_name) + ", " + utf8_path(g_log_file.filename()) + ".";
+        text += "\n\nThe log is in the Files app: On My iPad, " + std::string(app_title()) + ", qilin, " + std::string(g_program_name) + ", " + utf8_path(g_log_file.filename()) + ".";
     if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, (std::string(app_title()) + " stopped").c_str(), text.c_str(), nullptr))
         std::fprintf(stderr, "%s: can't show the message: %s\n", g_program_name, SDL_GetError());
 }

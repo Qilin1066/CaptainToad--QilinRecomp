@@ -19,6 +19,7 @@
 #include <ctime>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
 #include <system_error>
 
 namespace nx::save {
@@ -162,9 +163,12 @@ std::optional<fs::path> configured_nand(const fs::path& ini) {
             line.remove_suffix(1);
         }
         if (line.empty() || line.find('\0') != line.npos) return std::nullopt;
+        // Not UTF-8: no path. (Windows converts it to UTF-16 and refuses it: Microsoft's library with a
+        // std::system_error, LLVM's libc++ with a std::runtime_error, "locale not supported". Both are
+        // runtime_errors; anything else, running out of memory say, isn't a bad setting and goes on.)
         try {
             return fs::path(std::u8string(line.begin(), line.end()));
-        } catch (const std::system_error&) {
+        } catch (const std::runtime_error&) {
             return std::nullopt;
         }
     }

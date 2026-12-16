@@ -139,6 +139,10 @@ int controller_key_test() {
         const std::map<std::string, std::string> known{{"model:n:previous:2", "HID#A"}};
         expect(controller_key("model:n:new", "HID#A", {}, known), "model:n:previous:2", "a renamed controller");
         expect(controller_key("model:s:serial", "HID#A", {}, known), "model:n:previous:2", "a serial that appeared");
+        expect(controller_key("model:n:previous", "HID#B", {}, known), "model:n:previous:2", "the only one remembered, on a new port");
+        expect(controller_key("model:n:previous", nullptr, {}, known), "model:n:previous:2", "the only one remembered, without a path");
+        expect(controller_key("model:n:previous", "HID#B", {"model:n:previous:2"}, known), "model:n:previous:0",
+               "a twin of the only one remembered, while it is connected");
 #if defined(_WIN32)
         expect(controller_key("model:n:previous", "hid#a", {}, known), "model:n:previous:2", "different case in a Windows HID path");
 #endif
