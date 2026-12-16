@@ -98,13 +98,15 @@ const char* scaling_name(host::Scaling s) {
 
 }  // namespace
 
-void default_controls(Settings& s, bool by_label) {
+void default_controls(Settings& s, bool by_label, const std::array<host::FaceLabel, 4>& labels) {
     // The pad by position: its bottom button is the Switch's B, its right one A (as on a Switch controller). By
-    // label, the buttons named A, B, X and Y are the Switch's.
-    s.controls[kCtlA] = {pad(by_label ? host::kPadA : host::kPadB), key("Space")};
-    s.controls[kCtlB] = {pad(by_label ? host::kPadB : host::kPadA), key("Left Shift")};
-    s.controls[kCtlX] = {pad(by_label ? host::kPadX : host::kPadY), key("E")};
-    s.controls[kCtlY] = {pad(by_label ? host::kPadY : host::kPadX), key("Q")};
+    // label, the buttons printed A, B, X and Y are the Switch's, wherever the pad has them (kPadA..kPadY are
+    // places: a Switch Pro Controller's A is its right button, kPadB).
+    const std::array<uint32_t, 4> printed = host::labelled_buttons(labels);  // where A, B, X, Y are
+    s.controls[kCtlA] = {pad(by_label ? printed[0] : host::kPadB), key("Space")};
+    s.controls[kCtlB] = {pad(by_label ? printed[1] : host::kPadA), key("Left Shift")};
+    s.controls[kCtlX] = {pad(by_label ? printed[2] : host::kPadY), key("E")};
+    s.controls[kCtlY] = {pad(by_label ? printed[3] : host::kPadX), key("Q")};
     s.controls[kCtlL] = {pad(host::kPadLB), key("Z")};
     s.controls[kCtlR] = {pad(host::kPadRB), key("C")};
     s.controls[kCtlZL] = {pad(host::kPadLT), key("1")};

@@ -1750,6 +1750,26 @@ void Display::reset_player_order() {
     impl_->update_player_lights();
 }
 bool Display::pad_connected(int place) const { return impl_->pad_at(place) != nullptr; }
+std::array<FaceLabel, 4> Display::face_labels() const {
+    const Impl::Pad* last = nullptr;
+    for (const Impl::Pad& pad : impl_->pads)
+        if (!last || pad.used > last->used) last = &pad;
+    std::array<FaceLabel, 4> out{};
+    if (!last) return out;
+    constexpr SDL_GamepadButton faces[4] = {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST,
+                                            SDL_GAMEPAD_BUTTON_NORTH};
+    for (size_t i = 0; i < 4; ++i) {
+        switch (SDL_GetGamepadButtonLabel(last->pad, faces[i])) {
+            case SDL_GAMEPAD_BUTTON_LABEL_A: out[i] = FaceLabel::a; break;
+            case SDL_GAMEPAD_BUTTON_LABEL_B: out[i] = FaceLabel::b; break;
+            case SDL_GAMEPAD_BUTTON_LABEL_X: out[i] = FaceLabel::x; break;
+            case SDL_GAMEPAD_BUTTON_LABEL_Y: out[i] = FaceLabel::y; break;
+            case SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN: out[i] = FaceLabel::unknown; break;
+            default: out[i] = FaceLabel::other; break;
+        }
+    }
+    return out;
+}
 std::string Display::player_controller_name(int place) const {
     const Impl::Pad* pad = impl_->pad_at(place);
     const char* name = pad ? SDL_GetGamepadName(pad->pad) : nullptr;

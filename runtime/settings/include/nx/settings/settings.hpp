@@ -14,6 +14,7 @@
 // Pure: no window, no game. Runtime code: no std::format (macOS 10.15).
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -22,6 +23,7 @@
 
 #include "nx/fsr3_config.hpp"
 #include "nx/settings/controls.hpp"
+#include "qilin/host/pad.hpp"
 #include "qilin/host/picture.hpp"
 
 namespace nx::settings {
@@ -141,7 +143,9 @@ std::string language_code(const std::string& text);
 Settings default_settings();
 // The bindings alone at their defaults; `by_label`: the face buttons as their labels say (the pad's A is the
 // Switch's A) rather than by where they are (the pad's bottom button is the Switch's B, as on a Switch pad).
-void default_controls(Settings& s, bool by_label = false);
+// `labels`: what the player's pad prints on its {south, east, west, north} buttons (Display::face_labels); a pad
+// not lettered A, B, X and Y is taken as an Xbox pad. On a Nintendo pad the two come to the same.
+void default_controls(Settings& s, bool by_label = false, const std::array<qilin::host::FaceLabel, 4>& labels = {});
 
 // ---- What the settings come to (apply.hpp sends these on) ---------------------------------------------------------
 

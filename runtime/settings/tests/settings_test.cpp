@@ -65,6 +65,39 @@ static void test_defaults() {
     default_controls(l, true);
     check(l.controls[kCtlA][0] == Binding{Binding::kPad, host::kPadA, {}}, "by label: pad A is A");
     check(l.controls[kCtlY][0] == Binding{Binding::kPad, host::kPadY, {}}, "by label: pad Y is Y");
+    {
+        // Where a pad prints A, B, X and Y, given the labels of its {south, east, west, north} buttons.
+        using F = host::FaceLabel;
+        using Faces = std::array<uint32_t, 4>;
+        const Faces xbox{host::kPadA, host::kPadB, host::kPadX, host::kPadY};
+        check(host::labelled_buttons({F::a, F::b, F::x, F::y}) == xbox, "an Xbox pad's letters are where kPadA..Y are");
+        check(host::labelled_buttons({F::b, F::a, F::y, F::x}) == Faces{host::kPadB, host::kPadA, host::kPadY, host::kPadX},
+              "a Switch pad's A is its right button, X its top one");
+        check(host::labelled_buttons({F::a, F::x, F::b, F::y}) == Faces{host::kPadA, host::kPadX, host::kPadB, host::kPadY},
+              "a GameCube-style pad's B is its left button, X its right one");
+        check(host::labelled_buttons({F::other, F::other, F::other, F::other}) == xbox, "a PlayStation pad: as an Xbox pad");
+        check(host::labelled_buttons({}) == xbox, "unknown labels: as an Xbox pad");
+        check(host::labelled_buttons({F::a, F::a, F::x, F::y}) == xbox, "a letter twice: as an Xbox pad");
+        check(!host::lettered_faces({F::a, F::b, F::x, F::unknown}) && host::lettered_faces({F::b, F::a, F::y, F::x}),
+              "lettered only with all four letters");
+        // By label on a Switch pad comes to the same as by position: its A is its right button.
+        Settings n = s;
+        default_controls(n, true, {F::b, F::a, F::y, F::x});
+        bool same = true;
+        for (unsigned c = 0; c < kControlCount; ++c) same = same && n.controls[c] == s.controls[c];
+        check(same, "by label on a Switch pad: the defaults by position");
+        check(n.controls[kCtlA][0] == Binding{Binding::kPad, host::kPadB, {}}, "by label on a Switch pad: A is its right button");
+        Settings g = s;
+        default_controls(g, true, {F::a, F::x, F::b, F::y});
+        check(g.controls[kCtlA][0] == Binding{Binding::kPad, host::kPadA, {}} &&
+                  g.controls[kCtlB][0] == Binding{Binding::kPad, host::kPadX, {}} &&
+                  g.controls[kCtlX][0] == Binding{Binding::kPad, host::kPadB, {}},
+              "by label on a GameCube-style pad: B is its left button, X its right one");
+        Settings p = s;
+        default_controls(p, true, {F::other, F::other, F::other, F::other});
+        check(p.controls[kCtlA] == l.controls[kCtlA] && p.controls[kCtlB] == l.controls[kCtlB],
+              "by label on a PlayStation pad: as on an Xbox pad");
+    }
     // An input presses one control at most.
     std::map<std::string, int> seen;
     for (unsigned c = 0; c < kControlCount; ++c)

@@ -20,6 +20,30 @@ enum PadButton : uint32_t {
     kPadMouseRight = 1u << 18, kPadMouseMiddle = 1u << 19,  // the mouse's other buttons
 };
 
+// The letter a face button is printed with (SDL_GetGamepadButtonLabel). kPadA, kPadB, kPadX and kPadY stay the
+// bottom, right, left and top buttons on every pad; a Switch Pro Controller or Joy-Con prints B, A, Y and X there,
+// a GameCube-style pad A, X, B and Y, a PlayStation pad shapes (other).
+enum class FaceLabel : uint8_t { unknown, a, b, x, y, other };
+// The face buttons {south, east, west, north}: all four lettered, each letter once.
+constexpr bool lettered_faces(const std::array<FaceLabel, 4>& labels) {
+    unsigned seen = 0;
+    for (FaceLabel l : labels) {
+        if (l == FaceLabel::unknown || l == FaceLabel::other) return false;
+        seen |= 1u << static_cast<unsigned>(l);
+    }
+    return seen == 0x1eu;
+}
+// Where the buttons printed A, B, X and Y are, as kPadA..kPadY (by position), given the labels of {south, east,
+// west, north}. A pad that isn't lettered A, B, X and Y once each is taken as an Xbox pad's {kPadA, kPadB, kPadX,
+// kPadY}.
+constexpr std::array<uint32_t, 4> labelled_buttons(const std::array<FaceLabel, 4>& labels) {
+    std::array<uint32_t, 4> out{kPadA, kPadB, kPadX, kPadY};
+    if (!lettered_faces(labels)) return out;
+    constexpr uint32_t positions[4] = {kPadA, kPadB, kPadX, kPadY};
+    for (unsigned i = 0; i < 4; ++i) out[static_cast<unsigned>(labels[i]) - 1] = positions[i];
+    return out;
+}
+
 // One controller's state as of the last poll (Display::pad_state).
 struct PadState {
     uint32_t buttons = 0;        // PadButton bits, the left stick past its threshold counting as the D-pad

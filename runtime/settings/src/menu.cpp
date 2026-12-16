@@ -64,8 +64,15 @@ void follow_scale(SDL_Window* window, float& dpi) {
 
 // A binding as the menu shows it, a key as the keyboard's layout labels it (the settings keep SDL's name for the
 // key's place: the key labelled A on a French keyboard is "Q"). The layout's label where the menu's font has it
-// (Latin-1), else SDL's name.
-std::string input_label(const Binding& b) {
+// (Latin-1), else SDL's name. A face button as the player's pad prints it (`labels`, Display::face_labels): the
+// settings name them by place, as an Xbox pad does, so a Switch Pro Controller's A (its right button) is "pad:B".
+std::string input_label(const Binding& b, const std::array<host::FaceLabel, 4>& labels) {
+    if (b.kind == Binding::kPad && host::lettered_faces(labels)) {
+        constexpr uint32_t places[4] = {host::kPadA, host::kPadB, host::kPadX, host::kPadY};
+        constexpr const char* letters[] = {"?", "A", "B", "X", "Y"};
+        for (size_t i = 0; i < 4; ++i)
+            if (b.pad == places[i]) return std::string("Pad ") + letters[static_cast<size_t>(labels[i])];
+    }
     if (b.kind != Binding::kKey) return binding_label(b);
     const SDL_Scancode place = SDL_GetScancodeFromName(b.key.c_str());
     const char* label = place == SDL_SCANCODE_UNKNOWN ? nullptr : SDL_GetKeyName(SDL_GetKeyFromScancode(place, SDL_KMOD_NONE, false));
@@ -346,7 +353,7 @@ void Menu::bind(const Binding& b) {
     for (unsigned c = 0; c < kControlCount; ++c) {
         auto& list = s_.controls[c];
         if (!std::erase(list, b)) continue;
-        if (int(c) != capture_) note_ = input_label(b) + " moved here from " + control_label(Control(c)) + ".";
+        if (int(c) != capture_) note_ = input_label(b, display_.face_labels()) + " moved here from " + control_label(Control(c)) + ".";
     }
     s_.controls[capture_].push_back(b);
     capture_ = -1;
@@ -612,6 +619,7 @@ void Menu::controls_page() {
         ImGui::TableSetupColumn("Pressed by (click one to remove it)", ImGuiTableColumnFlags_WidthStretch, 0.55f);
         ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthStretch, 0.15f);
         ImGui::TableHeadersRow();
+        const std::array<host::FaceLabel, 4> labels = display_.face_labels();
         for (unsigned c = 0; c < kControlCount; ++c) {
             ImGui::PushID(int(c));
             ImGui::TableNextRow();
@@ -629,7 +637,7 @@ void Menu::controls_page() {
                 for (size_t i = 0; i < list.size(); ++i) {
                     ImGui::PushID(int(i));
                     if (i) ImGui::SameLine();
-                    if (ImGui::SmallButton(input_label(list[i]).c_str())) {
+                    if (ImGui::SmallButton(input_label(list[i], labels).c_str())) {
                         list.erase(list.begin() + std::ptrdiff_t(i));
                         note_.clear();
                         ImGui::PopID();
@@ -657,8 +665,9 @@ void Menu::controls_page() {
     if (ImGui::Button("Defaults: face buttons by position")) default_controls(s_, false), note_.clear();
     tooltip("The pad's bottom button is the Switch's B and its right one A, where they are on a Switch controller.");
     ImGui::SameLine();
-    if (ImGui::Button("Defaults: face buttons by label")) default_controls(s_, true), note_.clear();
-    tooltip("The pad's buttons labelled A, B, X and Y are the Switch's A, B, X and Y.");
+    if (ImGui::Button("Defaults: face buttons by label")) default_controls(s_, true, display_.face_labels()), note_.clear();
+    tooltip("The buttons printed A, B, X and Y on the pad used last are the Switch's A, B, X and Y (on a Nintendo "
+            "pad, the same as by position).");
     ImGui::TextDisabled("An input on one button moves there from another. The sticks are the Switch's sticks.");
     ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F11 or Alt+Enter: full screen.");
 }

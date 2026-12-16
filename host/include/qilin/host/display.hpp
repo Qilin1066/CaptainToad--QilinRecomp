@@ -64,6 +64,9 @@ public:
     void reset_player_order();
     bool pad_connected(int place) const;
     std::string player_controller_name(int place) const;
+    // What the face buttons {south, east, west, north} of the controller used last (else the first) are printed
+    // with; all unknown with none.
+    std::array<FaceLabel, 4> face_labels() const;
     bool focused() const;
     // iPadOS and iOS: the app isn't in front (the system's "will enter the
     // background" until "did enter the foreground", as of the last poll).
