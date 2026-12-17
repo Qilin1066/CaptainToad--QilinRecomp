@@ -1,0 +1,114 @@
+#!/bin/bash
+# Builds the Android APK that builds the player's own game on the phone: the
+# game's runtime and qilin cross-built for Android, the lifter's Python with
+# capstone and lz4 (build-android-python-tools.py), the shader translator for
+# Android (tools/gpu/publish_translator.py), zig's compiler for Linux to
+# compile the lifted code there, and the app (tools/player-kit/android) that
+# runs them (DeviceBuild.java).
+#
+#   build-android-apk.sh <version> <output folder>
+#
+# Writes <PACKAGE>-<version>-android.apk (ARM64, release, signed when
+# QILIN_KEYSTORE is set) and <PACKAGE>-<version>-android-selftest.apk (x86_64,
+# debug: CI's emulator check, LauncherActivity's qilin.selftest extra, which
+# runs without ARM translation; it has no shader translator, which the check
+# doesn't run) to the output folder.
+#
+# Environment:
+#   ANDROID_HOME   the Android SDK, with build-tools 35.0.0 and platform 35
+#   ANDROID_NDK    NDK r29 (29.0.14206865), the one the runtime is built with
+#   DEVICE_ZIG     zig 0.17.1's executable for aarch64 Linux, in its unpacked release (checked by package-android.py)
+#   DEVICE_ZIG_X86_64  the same for x86_64 Linux, for the self-test APK
+#   dotnet         the .NET 10 SDK on PATH, for the shader translator
+#   QILIN_KEYSTORE, QILIN_KEYSTORE_PASSWORD, QILIN_KEY_ALIAS, QILIN_KEY_PASSWORD
+#                  the release key (app/build.gradle); unset, the release APK is unsigned
+set -euo pipefail
+[ $# = 2 ] || { echo "usage: $0 <version> <output folder>" >&2; exit 2; }
+version=$1; out=$(mkdir -p "$2" && cd "$2" && pwd)
+root=$(cd "$(dirname "$0")/../.." && pwd)
+here=$root/tools/player-kit
+builds=${QILIN_ANDROID_BUILD:-$root/build-android}
+
+# This project's part: the archive of the runtime and the programs the APK carries.
+game=captaintoad
+kit_targets="captaintoad_kit qilin"
+
+. "$here/games.sh"
+case $version in
+    *[!0-9.]*|"") code=1 ;;  # a development build
+    *) IFS=. read -r major minor patch <<< "$version"
+       code=$(( major * 1000000 + minor * 1000 + ${patch:-0} )) ;;
+esac
+
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+
+# The shader translator for the phone (ARM64 only), and its licences for game.conf's game_licences.
+xlate=$builds/shader_xlate
+python3 "$root/tools/gpu/publish_translator.py" --out "$xlate" --rid linux-bionic-arm64 --android-ndk "$ANDROID_NDK"
+cat "$xlate/SHA256SUMS"
+
+# The Android project for one ABI, built with gradle's tasks: build_apk <abi> <zig> <tasks...>
+build_apk() {
+    abi=$1; zig=$2; shift 2
+    build=$builds/$abi
+    python_tools=$builds/python-$abi
+    python3 "$here/build-android-python-tools.py" --ndk "$ANDROID_NDK" --abi "$abi" --output "$python_tools"
+    cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+        -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
+        -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON
+    # shellcheck disable=SC2086
+    cmake --build "$build" --target $kit_targets --parallel "$(nproc)"
+
+    # The licences kit-python.sh and kit-shaders.sh leave for game_licences, from what this APK carries.
+    lic=$build/kit-python-licences
+    rm -rf "$lic" && mkdir -p "$lic/Python" "$lic/capstone" "$lic/python-lz4"
+    cp "$python_tools/python-android/prefix/lib/python3.14/LICENSE.txt" "$lic/Python/LICENSE.txt"
+    cat > "$lic/Python/ABOUT.txt" <<'EOF'
+The APK's Python is CPython 3.14.11's Android release from python.org,
+unchanged but for the parts left out (the tests, IDLE, tkinter, ensurepip).
+CPython is under the Python Software Foundation License: LICENSE.txt, which
+also lists the software CPython incorporates. It comes with OpenSSL
+(Apache-2.0) and SQLite (public domain). It runs the lifter and nothing else.
+EOF
+    cp "$python_tools/capstone-5.0.7/LICENSE.TXT" "$lic/capstone/LICENSE.txt"
+    cp "$python_tools/lz4-4.4.5/LICENSE" "$lic/python-lz4/LICENSE.txt"
+    shaders=$build/kit-shader-licences
+    rm -rf "$shaders" && mkdir -p "$shaders"
+    cp "$xlate/linux-bionic-arm64/LICENSES/Ryubing-LICENSE.txt" "$shaders/LICENSE.txt"
+    cp "$xlate/linux-bionic-arm64/LICENSES/dotnet-runtime-LICENSE.txt" "$shaders/dotnet-LICENSE.txt"
+    cp "$xlate/linux-bionic-arm64/LICENSES/dotnet-runtime-THIRD-PARTY-NOTICES.txt" "$shaders/dotnet-THIRD-PARTY-NOTICES.txt"
+    rm -rf "$stage/licences-$abi"
+    add_licences "$stage/licences-$abi" "$build" "$root"
+
+    translator=()
+    [ "$abi" = arm64-v8a ] && translator=(--translator "$xlate/linux-bionic-arm64/shader_xlate")
+    project=$stage/project-$abi
+    python3 "$here/package-android.py" "$build" --sdl "$build/_deps/sdl3-src" --licenses "$stage/licences-$abi" \
+        --ndk "$ANDROID_NDK" --device-zig "$zig" --abi "$abi" --output "$project" \
+        --python-prefix "$python_tools/python-android/prefix" --python-tools "$python_tools/python-tools" \
+        --capstone-library "$python_tools/capstone-native/libcapstone.so" \
+        --capstone-source "$python_tools/capstone-5.0.7" --lz4-source "$python_tools/lz4-4.4.5" "${translator[@]}"
+    if [ "$abi" = x86_64 ]; then  # the self-test APK: its tracer, for a program the system call filter stops
+        "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android33-clang" -O2 -Wall -Werror \
+            "$here/android/selftest-trace.c" -o "$(find "$project" -type d -path "*jniLibs/x86_64")/libqilin_trace.so"
+    fi
+    cp "$build/_deps/sdl3-src/android-project/gradlew" "$project/"
+    chmod +x "$project/gradlew"
+    (cd "$project" && ./gradlew --no-daemon --max-workers 2 -PqilinVersion="$version" -PqilinVersionCode="$code" \
+        -PqilinNdk="$ANDROID_NDK" -PqilinAbi="$abi" "$@")
+}
+
+build_apk arm64-v8a "$DEVICE_ZIG" assembleRelease
+apks=$stage/project-arm64-v8a/app/build/outputs/apk
+release=$apks/release/app-release.apk
+[ -f "$release" ] || release=$apks/release/app-release-unsigned.apk
+cp "$release" "$out/$PACKAGE-$version-android.apk"
+build_apk x86_64 "$DEVICE_ZIG_X86_64" assembleDebug
+cp "$stage/project-x86_64/app/build/outputs/apk/debug/app-debug.apk" "$out/$PACKAGE-$version-android-selftest.apk"
+"$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$out/$PACKAGE-$version-android.apk"
+if [ -n "${QILIN_KEYSTORE:-}" ]; then
+    "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$out/$PACKAGE-$version-android.apk"
+fi
+ls -l "$out"

@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Android: every release now has an APK (`-android.apk`) that lifts and builds the game on the phone from your own extracted game, with no PC needed (README's Android section). It's signed with the same key every release, so updates install over it; an earlier preview APK must be uninstalled first. The Android runtime is now linked without OpenGL ES (the game draws with Vulkan): with it, the phone's build of the game couldn't link. CI builds the APK and runs its on-device toolchain (the lifter's Python, the compiler and the linker) in an Android emulator.
+
 ## [0.2.9] - 2026-12-16
 
 - The build's version and platform are now the first line of every log and crash report, and of the message printed for a mistake on the command line.

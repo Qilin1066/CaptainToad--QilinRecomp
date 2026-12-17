@@ -8,22 +8,36 @@ import tempfile
 import zipfile
 
 
-ZIG_ARM64_SHA256 = "e7eef14c4b674845fa65bbd6ad0dbf82037f6cb4364db7973ed23579a5fc26c0"
+# Each ABI: zig 0.17.1's executable for that CPU's Linux (unmodified), clang's names for it.
+# x86_64 is the emulator's: CI's self-test APK, which runs without ARM translation.
+ABIS = {
+    "arm64-v8a": {"zig": "e7eef14c4b674845fa65bbd6ad0dbf82037f6cb4364db7973ed23579a5fc26c0",
+                  "triple": "aarch64-linux-android", "clang_arch": "aarch64"},
+    "x86_64": {"zig": "58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b",
+               "triple": "x86_64-linux-android", "clang_arch": "x86_64"},
+}
 
 
 def package_device_builder(kit, build, compiler, ndk, args):
+    abi = args.abi
+    spec = ABIS[abi]
     with compiler.open("rb") as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != ZIG_ARM64_SHA256:
-            raise ValueError("Use the unmodified Zig 0.17.1 Linux AArch64 executable.")
+        if hashlib.file_digest(source, "sha256").hexdigest() != spec["zig"]:
+            raise ValueError(f"Use the unmodified Zig 0.17.1 Linux executable for {abi}.")
     if "Pkg.Revision = 29.0.14206865" not in (ndk / "source.properties").read_text():
         raise ValueError("The device builder requires the Android NDK r29 used for the game runtime.")
     prebuilt, = (ndk / "toolchains/llvm/prebuilt").iterdir()
     sysroot = prebuilt / "sysroot"
     clang = prebuilt / "lib/clang/21"
-    triple = "aarch64-linux-android"
+    triple = spec["triple"]
     lib = sysroot / "usr/lib" / triple
+    # The compiler's own headers (its intrinsics), from zig's release beside the executable:
+    # the NDK's are its clang 21's, and zig's clang 22 doesn't have some builtins they use.
+    headers = compiler.parent / "lib/include"
+    if not (headers / "arm_neon.h").is_file():
+        raise ValueError(f"Zig's lib/include folder is missing beside {compiler}: use its whole release.")
     builder = kit / "device-builder"
-    native = builder / "jniLibs/arm64-v8a"
+    native = builder / "jniLibs" / abi
     native.mkdir(parents=True)
     shutil.copy2(compiler, native / "libqilin_clang.so")
     shutil.copy2(build / "qilin", native / "libqilin_lift.so")
@@ -33,7 +47,9 @@ def package_device_builder(kit, build, compiler, ndk, args):
     shutil.copy2(args.python_prefix / "lib/libssl.so", native / "libssl.so")
     shutil.copy2(args.python_tools / "libqilin_python.so", native / "libqilin_python.so")
     shutil.copy2(args.capstone_library, native / "libcapstone.so")
-    shutil.copy2(args.translator, native / "libqilin_shader_xlate.so")
+    # The self-test APK runs no shader translation (DeviceBuild.selfTest): it has none.
+    if args.translator:
+        shutil.copy2(args.translator, native / "libqilin_shader_xlate.so")
     assets = builder / "assets"
     assets.mkdir()
     shutil.copytree(kit / "LICENSES", assets / "licenses")
@@ -42,7 +58,7 @@ def package_device_builder(kit, build, compiler, ndk, args):
     shutil.copy2(ndk / "NOTICE.toolchain", assets / "licenses/NDK.txt")
     with zipfile.ZipFile(assets / "device-kit.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for source, prefix in ((kit / "include", "include"),
-                               (clang / "include", "clang/include"),
+                               (headers, "clang/include"),
                                (sysroot / "usr/include", "sysroot/usr/include")):
             for path in sorted(source.rglob("*")):
                 if path.is_file():
@@ -59,18 +75,20 @@ def package_device_builder(kit, build, compiler, ndk, args):
         for subdir in ("", "block"):
             for file in sorted((args.lz4_source / "lz4" / subdir).glob("*.py")):
                 archive.write(file, f"{packages}/lz4/" + (subdir + "/" if subdir else "") + file.name)
-        abi = ".cpython-314-aarch64-linux-android.so"
-        archive.write(args.python_tools / ("_version" + abi), f"{packages}/lz4/_version" + abi)
-        archive.write(args.python_tools / ("_block" + abi), f"{packages}/lz4/block/_block" + abi)
+        suffix = f".cpython-314-{spec['clang_arch']}-linux-android.so"
+        archive.write(args.python_tools / ("_version" + suffix), f"{packages}/lz4/_version" + suffix)
+        archive.write(args.python_tools / ("_block" + suffix), f"{packages}/lz4/block/_block" + suffix)
         for file in sorted((args.source / "recomp").glob("*.py")):
             archive.write(file, "lift/recomp/" + file.name)
         archive.write(args.source / "runtime/game/data/v130_dispatched.txt", "lift/v130_dispatched.txt")
         for name in ("build_shader_cache.py", "shader_archives.py"):
             archive.write(args.source / "tools/gpu" / name, "gpu/" + name)
         archive.write(args.source / "tools/switch/nso_info.py", "switch/nso_info.py")
-        archive.write(clang / "lib/linux/libclang_rt.builtins-aarch64-android.a", "builtins.a")
+        # The self-test's stand-in for the lifted code (DeviceBuild.selfTest).
+        archive.write(args.source / "tools/player-kit/link_check.cpp", "selftest/link_check.cpp")
+        archive.write(clang / f"lib/linux/libclang_rt.builtins-{spec['clang_arch']}-android.a", "builtins.a")
         prefix = f"sysroot/usr/lib/{triple}"
-        archive.write(clang / "lib/linux/aarch64/libunwind.a", f"{prefix}/libunwind.a")
+        archive.write(clang / f"lib/linux/{spec['clang_arch']}/libunwind.a", f"{prefix}/libunwind.a")
         for name in ("libc++_static.a", "libc++abi.a"):
             archive.write(lib / name, f"{prefix}/{name}")
         for name in ("crtbegin_so.o", "crtend_so.o", "libandroid.so", "liblog.so",
@@ -90,11 +108,14 @@ def main():
     parser.add_argument("--capstone-library", type=Path, required=True)
     parser.add_argument("--capstone-source", type=Path, required=True)
     parser.add_argument("--lz4-source", type=Path, required=True)
-    parser.add_argument("--translator", type=Path, required=True)
+    parser.add_argument("--translator", type=Path, help="the Android shader translator (not in the x86_64 self-test APK)")
+    parser.add_argument("--abi", choices=sorted(ABIS), default="arm64-v8a")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     args.source = root
+    if args.abi == "arm64-v8a" and not args.translator:
+        parser.error("the ARM64 APK needs --translator")
     if args.output.exists():
         parser.error("choose a new path for the Android project")
     args.output.parent.mkdir(parents=True, exist_ok=True)

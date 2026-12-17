@@ -28,7 +28,10 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 final class DeviceBuild {
-    private static final String TRIPLE = "aarch64-linux-android";
+    // The CPU the app's libraries were installed for: ARM64 on a phone, x86_64 in CI's emulator
+    // (the self-test APK). Everything the build compiles and links is for that CPU.
+    private static final boolean X86_64 = System.getProperty("os.arch", "").contains("x86_64");
+    private static final String TRIPLE = X86_64 ? "x86_64-linux-android" : "aarch64-linux-android";
     private static final String PLATFORM = TRIPLE + "33";
 
     private DeviceBuild() {}
@@ -117,9 +120,22 @@ final class DeviceBuild {
 
     static void run(Context context, Path directory, String stage, List<String> args)
             throws IOException, InterruptedException {
+        // The self-test APK runs each program under its tracer (selftest-trace.c): a call the system
+        // call filter refuses is named in the log.
+        File tracer = tool(context, "qilin_trace");
+        if (BuildConfig.DEBUG && tracer.exists()) {
+            List<String> traced = new ArrayList<>(args);
+            traced.add(0, tracer.getPath());
+            args = traced;
+        }
         ProcessBuilder process = new ProcessBuilder(args);
         process.directory(directory.toFile());
         process.environment().put("TMPDIR", directory.toString());
+        // An app has no home folder; zig's compiler wants one, and its caches, somewhere it can write.
+        String home = context.getFilesDir().getPath();
+        process.environment().put("HOME", home);
+        process.environment().put("ZIG_GLOBAL_CACHE_DIR", home + "/zig-cache");
+        process.environment().put("ZIG_LOCAL_CACHE_DIR", home + "/zig-cache");
         Path python = work(context).resolve("kit/python");
         String nativeDir = context.getApplicationInfo().nativeLibraryDir;
         process.environment().put("LD_LIBRARY_PATH", nativeDir);
@@ -284,6 +300,81 @@ final class DeviceBuild {
         }
     }
 
+    // The generated code compiled and linked with the runtime into libmain.so in the stage folder:
+    // the same steps for the game and for the self-test.
+    private static Path compileAndLink(Context context, Path kit, Path stage, Path generated, List<Path> sources,
+            Consumer<String> progress) throws IOException, InterruptedException {
+        String clang = tool(context, "qilin_clang").getPath();
+        Path include = kit.resolve("sysroot/usr/include");
+        List<String> objects = new ArrayList<>();
+        for (int i = 0; i < sources.size(); ++i) {
+            Path source = sources.get(i);
+            String object = stage.resolve("chunk-" + i + ".o").toString();
+            progress.accept("Compiling " + (i + 1) + " of " + sources.size() + " files…");
+            List<String> compile = new ArrayList<>(List.of(clang, "clang", "--target=" + PLATFORM,
+                "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc",
+                "-isystem", include.resolve("c++/v1").toString(),
+                "-isystem", kit.resolve("clang/include").toString(),
+                "-isystem", include.resolve(TRIPLE).toString(), "-isystem", include.toString(),
+                "-I", kit.resolve("include").toString(), "-I", generated.toString()));
+            compile.addAll(DeviceRecipe.compilerFlags());
+            compile.addAll(List.of("-c", source.toString(), "-o", object));
+            run(context, stage, "Native compilation", compile);
+            objects.add(object);
+        }
+        progress.accept("Linking the game runtime…");
+        Path abiLib = kit.resolve("sysroot/usr/lib").resolve(TRIPLE);
+        Path apiLib = abiLib.resolve("33");
+        Path output = stage.resolve("libmain.so");
+        List<String> link = new ArrayList<>(List.of(clang, "ld.lld", "-m", X86_64 ? "elf_x86_64" : "aarch64linux",
+            "-shared", "--no-undefined", "--eh-frame-hdr"));
+        if (!X86_64) link.add("--fix-cortex-a53-843419");
+        link.addAll(List.of("-z", "now", "-z", "relro", "-z", "max-page-size=16384", "-soname", "libmain.so",
+            "-o", output.toString(), apiLib.resolve("crtbegin_so.o").toString()));
+        link.addAll(objects);
+        link.addAll(List.of("--whole-archive", kit.resolve("runtime.a").toString(),
+            "--no-whole-archive", "-L" + apiLib, "-L" + abiLib,
+            "-landroid", "-llog", "-lOpenSLES", "--start-group", "-l:libc++_static.a",
+            "-l:libc++abi.a", "-l:libunwind.a", kit.resolve("builtins.a").toString(),
+            "--end-group", "-ldl", "-lm", "-lc", apiLib.resolve("crtend_so.o").toString()));
+        run(context, stage, "Native linker", link);
+        return output;
+    }
+
+    // The toolchain on this device, end to end, without the game: the lifter's Python with capstone
+    // and lz4 (the lifter needs a game's code to lift, so it is only started), then the compiler and
+    // the linker on link_check.cpp, the lifted code's stand-in, as a build runs them. CI runs it in an
+    // emulator (a debug APK, LauncherActivity's qilin.selftest extra); no game data is needed.
+    static void selfTest(Context context, Consumer<String> progress) throws IOException, InterruptedException {
+        Path root = work(context);
+        withBuildLock(root, () -> {
+            writeText(log(context).toPath(), "Self-test\n");
+            Path kit = root.resolve("kit");
+            unpack(context, kit);
+            try (BuildJob job = new BuildJob(root.resolve("selftest"))) {
+                // The compiler on its own first, from this app's process (Android's system call
+                // filter applies to it, not to a debugging shell's).
+                run(context, job.stage, "Self-test compiler version", List.of(tool(context, "qilin_clang").getPath(), "version"));
+                String python = tool(context, "qilin_python").getPath();
+                String lift = kit.resolve("lift").toString();
+                run(context, job.stage, "Self-test lifter", List.of(python, "-I", "-c",
+                    "import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); "
+                    + "runpy.run_module('recomp', run_name='__main__', alter_sys=True)", lift, "--help"));
+                run(context, job.stage, "Self-test capstone and lz4", List.of(python, "-I", "-c",
+                    "import capstone, lz4.block\n"
+                    + "md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)\n"
+                    + "assert next(md.disasm(bytes.fromhex('c0035fd6'), 0)).mnemonic == 'ret'\n"
+                    + "data = b'qilin' * 100\n"
+                    + "assert lz4.block.decompress(lz4.block.compress(data)) == data\n"
+                    + "print('capstone', capstone.__version__, 'and lz4 work')"));
+                Path generated = Files.createDirectory(job.stage.resolve("generated"));
+                Path source = Files.copy(kit.resolve("selftest/link_check.cpp"), generated.resolve("link_check.cpp"));
+                Path output = compileAndLink(context, kit, job.stage, generated, List.of(source), progress);
+                if (Files.size(output) == 0) throw new IOException("The self-test linked an empty library.");
+            }
+        });
+    }
+
     private static void buildLocked(Context context, Path root, Consumer<String> progress)
             throws IOException, InterruptedException {
         Path kit = root.resolve("kit");
@@ -306,39 +397,7 @@ final class DeviceBuild {
                     .collect(Collectors.toList());
             }
             if (sources.size() < 2) throw new IOException("The recompiler did not generate game code.");
-            String clang = tool(context, "qilin_clang").getPath();
-            Path include = kit.resolve("sysroot/usr/include");
-            List<String> objects = new ArrayList<>();
-            for (int i = 0; i < sources.size(); ++i) {
-                Path source = sources.get(i);
-                String object = stage.resolve("chunk-" + i + ".o").toString();
-                progress.accept("Compiling " + (i + 1) + " of " + sources.size() + " files…");
-                List<String> compile = new ArrayList<>(List.of(clang, "clang", "--target=" + PLATFORM,
-                    "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc",
-                    "-isystem", include.resolve("c++/v1").toString(),
-                    "-isystem", kit.resolve("clang/include").toString(),
-                    "-isystem", include.resolve(TRIPLE).toString(), "-isystem", include.toString(),
-                    "-I", kit.resolve("include").toString(), "-I", generated.toString()));
-                compile.addAll(DeviceRecipe.compilerFlags());
-                compile.addAll(List.of("-c", source.toString(), "-o", object));
-                run(context, stage, "Native compilation", compile);
-                objects.add(object);
-            }
-            progress.accept("Linking the game runtime…");
-            Path abiLib = kit.resolve("sysroot/usr/lib").resolve(TRIPLE);
-            Path apiLib = abiLib.resolve("33");
-            Path output = stage.resolve("libmain.so");
-            List<String> link = new ArrayList<>(List.of(clang, "ld.lld", "-m", "aarch64linux", "-shared",
-                "--no-undefined", "--eh-frame-hdr", "--fix-cortex-a53-843419",
-                "-z", "now", "-z", "relro", "-z", "max-page-size=16384", "-soname", "libmain.so",
-                "-o", output.toString(), apiLib.resolve("crtbegin_so.o").toString()));
-            link.addAll(objects);
-            link.addAll(List.of("--whole-archive", kit.resolve("runtime.a").toString(),
-                "--no-whole-archive", "-L" + apiLib, "-L" + abiLib,
-                "-landroid", "-llog", "-lOpenSLES", "--start-group", "-l:libc++_static.a",
-                "-l:libc++abi.a", "-l:libunwind.a", kit.resolve("builtins.a").toString(),
-                "--end-group", "-ldl", "-lm", "-lc", apiLib.resolve("crtend_so.o").toString()));
-            run(context, stage, "Native linker", link);
+            Path output = compileAndLink(context, kit, stage, generated, sources, progress);
             if (!input.equals(inputId(context))) throw new IOException("The game image changed during compilation.");
             if (Files.size(output) == 0 || !output.toFile().setReadOnly())
                 throw new IOException("Could not make the game runtime read-only.");
