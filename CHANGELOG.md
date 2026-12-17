@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-17
+
 - Tests no longer fail only because other builds are loading the computer: toad_lifter_opt_test and toad_cpu_semantics_test keep zig's C++ library in a cache shared between runs instead of rebuilding it every run (past 300 s under load), with a 1200 s limit from measured times (up to 375 s and 231 s with every core busy); toad_audio_pump times its 20 paced frames on the test's clock and waits for the pump thread's five frames (up to 30 s) instead of a fixed 60 ms.
 - **The first build is faster** (the launcher lifts and compiles the game on the player's PC):
   - The launcher now runs as many compilers as the PC has cores. Each compile asks for 600 MB (`compile_memory_mb`), not 2500. A lifted file's compiler peaks at about 150 MB, and `table.cpp`'s at 330 MB. With 2500, a 16-thread PC with 10 GB free compiled 4 files at a time.
