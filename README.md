@@ -142,6 +142,16 @@ Saves, settings and the log are kept in the data folder:
 
 For one run, without changing the file, the command line can say `--fullscreen` or `--windowed`, `--docked` or `--handheld`, `--fps <30, 60, 120, 144, 240 or unlocked>`, `--interpolate` or `--no-interpolate`, `--aspect <16:9, 16:10, 21:9, 32:9 or auto>`, `--scale <percent>`, `--volume <0 to 100>`, `--stereo` or `--surround`, `--hud <edges or centre>`, `--shadows <100, 200 or 400>`, `--language <code>` (`auto` for the computer's display language, or one of `en-US`, `en-GB`, `fr`, `fr-CA`, `de`, `it`, `es`, `es-419`, `nl`, `pt`, `pt-BR`, `ru`, `ko`, `zh-Hans`, `zh-Hant`, `ja`; the region follows the language); and the environment `TOAD_HANDHELD` (1 or 0), `TOAD_FPS`, `TOAD_INTERPOLATE`, `TOAD_ASPECT`, `TOAD_SCALE`, `TOAD_VOLUME`, `TOAD_CHANNELS`, `TOAD_HUD`, `TOAD_SHADOWS` and `TOAD_LANGUAGE`, the same values. The command line's win. Testing without a player: [`docs/testing.md`](docs/testing.md).
 
+## Android
+
+Each release has an Android APK, `CaptainToad--QilinRecomp-<version>-android.apk`, that lifts and builds the game on the phone itself from your own game files: no PC step. It needs Android 13 or newer, an ARM64 phone with a Vulkan 1.3 driver, about 12 GB free for the build, and a controller to play.
+
+1. Extract your game with its 1.3.0 update into a folder (`qilin extract`, [above](#game-files)): the folder holding `exefs/main`, `exefs/sdk` and `romfs`. Copy it to the phone.
+2. Download the APK from the release and open it to install it (allow your browser or file manager to install apps when Android asks). If you installed an earlier preview APK, uninstall it first: the release APKs are signed with the project's own key, which the previews weren't, and Android won't install one over the other. Later releases install over this one and keep your game.
+3. Open the app, **Choose game folder** (the folder from step 1), then **Build game**. The build takes a long time on a phone; keep it plugged in. Then **Play**.
+
+**Save troubleshooting log** saves the build's or the game's log to send when reporting a problem.
+
 ## Layout
 
 | Folder | What |

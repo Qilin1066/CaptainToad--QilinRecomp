@@ -40,6 +40,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Windows: the data folder's `.lock` file is no longer left behind after the game closes. It is deleted when it is let go, by the game or by Windows however the game ends, as in Billy Hatcher; a player took the one left there for a sign the game hadn't closed properly.
 - The launcher says how long the first build takes for this game, as the README does: half an hour or more, longer on a slower PC or one busy with other work. It said "a few minutes, up to 15 on a slower computer", as for every game, and a first build took 40 minutes on a busy PC.
 - The README and the downloads' READMEs say that `QILIN_SAVE_DIR` (the launcher's) names the data folder too, after `TOAD_SAVE_DIR`.
+- Android: every release now has an APK (`-android.apk`) that lifts and builds the game on the phone from your own extracted game, with no PC needed (README's Android section). It's signed with the same key every release, so updates install over it; an earlier preview APK must be uninstalled first. The Android runtime is now linked without OpenGL ES (the game draws with Vulkan): with it, the phone's build of the game couldn't link. CI builds the APK and runs its on-device toolchain (the lifter's Python, the compiler and the linker) in an Android emulator.
 
 ## [0.2.9] - 2026-12-16
 
