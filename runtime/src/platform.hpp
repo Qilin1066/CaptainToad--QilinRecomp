@@ -36,6 +36,9 @@ void start_thread(ThreadFn fn, void* arg, size_t stack_size);
 [[noreturn]] void exit_thread();
 [[noreturn]] void exit_process(int code);
 void sleep_ns(int64_t ns);
+// Windows: the system's timer at 1 ms for this process, so the guest's timed waits (events, condition variables,
+// address waits) end when they should rather than at the next 15.6 ms tick. Elsewhere nothing.
+void fine_timer();
 void yield();
 void set_thread_name(const char* name);
 int64_t current_thread_id();

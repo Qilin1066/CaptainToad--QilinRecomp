@@ -2,6 +2,8 @@
 // mounts each under a name of its choosing ("rom:/...", "save:/...") and every path it opens starts with one. The
 // save data is committed as on the console (runtime/save, commit.hpp): the mount is a working copy, and
 // CommitSaveData makes it the save in one step.
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -10,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -110,6 +113,17 @@ uint32_t mount(const char* name, stdfs::path root, bool writable) {
 
 stdfs::path data_root() { return qilin::native_path(process().data); }
 
+// What a write that failed (errno) tells the game: a full disk as the console says it (the game then says the save
+// couldn't be made, instead of believing it was), anything else as a locked target.
+uint32_t write_error(int error) { return error == ENOSPC ? kUsableSpaceNotEnough : kTargetLocked; }
+
+// fflush, with what refused it: errno, or EIO when the C library set none.
+int flush_error(FILE* f) {
+    errno = 0;
+    if (std::fflush(f) == 0) return 0;
+    return errno ? errno : EIO;
+}
+
 bool save_mounted() {
     for (const auto& [name, m] : g_mounts)
         if (m.save) return true;
@@ -174,7 +188,15 @@ void commit_save_data(CPU& c) {
         c.x[0] = kUnsupportedOperation;
         return;
     }
-    for (auto& [handle, file] : g_files) std::fflush(file.f);
+    // A file whose last writes can't reach the disk (a full disk) isn't committed half written: the save as it was
+    // is kept, and the game told.
+    for (auto& [handle, file] : g_files)
+        if (const int e = (file.mode & 2) ? flush_error(file.f) : 0) {
+            log("fs: CommitSaveData(%s): %s can't be written (%s): the save is left as it was", str(c.x[0]),
+                file.guest.c_str(), std::strerror(e));
+            c.x[0] = write_error(e);
+            return;
+        }
     std::string error;
     const bool ok = save::commit(data_root(), error);
     if (!error.empty()) log("fs: CommitSaveData(%s): %s", str(c.x[0]), error.c_str());
@@ -383,22 +405,33 @@ void write_file(CPU& c) {
         c.x[0] = kOutOfRange;  // a negative offset, or past the end without AllowAppend
         return;
     }
-    std::fflush(f->f);
     // (64-bit: a long is 32 bits on Windows)
-    if (!qilin::rt::seek_file(f->f, int64_t(c.x[1]), SEEK_SET) ||
-        std::fwrite(reinterpret_cast<const void*>(c.x[2]), 1, c.x[3], f->f) != c.x[3]) {
-        c.x[0] = kTargetLocked;
+    int e = flush_error(f->f);
+    if (!e) {
+        errno = 0;
+        if (!qilin::rt::seek_file(f->f, int64_t(c.x[1]), SEEK_SET) ||
+            std::fwrite(reinterpret_cast<const void*>(c.x[2]), 1, c.x[3], f->f) != c.x[3])
+            e = errno ? errno : EIO;
+    }
+    if (!e && c.x[4] && (ld<uint32_t>(c.x[4]) & 1)) e = flush_error(f->f);
+    if (e) {
+        log("fs: WriteFile(%s, %llu bytes at %lld): %s", f->guest.c_str(), static_cast<unsigned long long>(c.x[3]),
+            static_cast<long long>(c.x[1]), std::strerror(e));
+        c.x[0] = write_error(e);
         return;
     }
-    if (c.x[4] && (ld<uint32_t>(c.x[4]) & 1)) std::fflush(f->f);
     c.x[0] = 0;
 }
 NX_HLE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", write_file);
 
 void flush_file(CPU& c) {
     std::lock_guard lk(g_lock);
-    if (File* f = file(c.x[0])) std::fflush(f->f);
-    c.x[0] = 0;
+    const int e = [&] {
+        File* f = file(c.x[0]);
+        return f ? flush_error(f->f) : 0;
+    }();
+    if (e) log("fs: FlushFile: %s", std::strerror(e));
+    c.x[0] = e ? write_error(e) : 0;
 }
 NX_HLE("_ZN2nn2fs9FlushFileENS0_10FileHandleE", flush_file);
 
@@ -423,10 +456,15 @@ void set_file_size(CPU& c) {
         return;
     }
     std::fflush(f->f);
+    if (int64_t(c.x[1]) < 0) {  // SetFileSize(handle, int64 size)
+        c.x[0] = kOutOfRange;
+        return;
+    }
     auto p = resolve(f->guest.c_str());
     std::error_code ec;
     if (p) stdfs::resize_file(p->first, uintmax_t(c.x[1]), ec);
-    c.x[0] = p && !ec ? 0 : kTargetLocked;
+    if (ec) log("fs: SetFileSize(%s, %lld): %s", f->guest.c_str(), static_cast<long long>(c.x[1]), ec.message().c_str());
+    c.x[0] = !p ? kTargetLocked : !ec ? 0 : ec == std::errc::no_space_on_device ? kUsableSpaceNotEnough : kTargetLocked;
 }
 NX_HLE("_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", set_file_size);
 
@@ -496,6 +534,21 @@ void close_directory(CPU& c) {
 NX_HLE("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", close_directory);
 
 }  // namespace
+
+// Waits up to `ms` for a file call in progress, a save being committed above all, to end, so that closing the window
+// right after the game began a save doesn't cut it (the commit is safe either way, but cut short it is dropped and
+// the save before it kept). False when it didn't end in time. The lock is left free: the game's threads go on.
+bool fs_wait_idle(int ms) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    for (;;) {
+        if (g_lock.try_lock()) {
+            g_lock.unlock();
+            return true;
+        }
+        if (std::chrono::steady_clock::now() >= until) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
 
 // Add-on content installed, as nn::aoc indexes it (title id - kAocBase), for hle_system.cpp.
 std::vector<int32_t> installed_aoc() {

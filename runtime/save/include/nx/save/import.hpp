@@ -3,7 +3,7 @@
 // The game keeps one file, GameData.bin (up to 32 KiB), at the root of its save data, which it mounts as "save"
 // (nn::fs::MountSaveData). Its header: the CRC-32 of the bytes from offset 4 to `size`, the save's version, and
 // `size`. This port keeps that save data in `<data folder>/save` (runtime/src/hle_fs.cpp), the data folder being
-// qilin/captaintoad or TOAD_SAVE_DIR (docs/runtime-interfaces.md, section 6).
+// qilin/captaintoad, TOAD_SAVE_DIR or QILIN_SAVE_DIR (docs/runtime-interfaces.md, section 6).
 //
 // Emulators searched, on Windows, Linux and macOS: Citron, Eden, Yuzu, Suyu, Sudachi and Torzu (each
 // `nand/user/save/0000000000000000/<user id>/<title id>/`, under their own folder or the NAND folder their

@@ -102,6 +102,8 @@ struct Gpu {
     bool graphics_pipeline_library = false, gpl_fast_linking = false;
     // Anisotropic texture filtering: the most the device allows, or 1 without it.
     float max_anisotropy = 1.0f;
+    // Vulkan 1.2's samplerMirrorClampToEdge, enabled where the device has it: VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE.
+    bool mirror_clamp_to_edge = false;
     // Every device here that could draw (the settings menu offers them).
     std::vector<std::string> usable;
 

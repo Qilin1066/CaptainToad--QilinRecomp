@@ -1,4 +1,4 @@
-// The settings file: captaintoad.ini in the game's data folder (qilin/captaintoad, or TOAD_SAVE_DIR when set:
+// The settings file: captaintoad.ini in the game's data folder (qilin/captaintoad, or TOAD_SAVE_DIR, else QILIN_SAVE_DIR, when set:
 // docs/runtime-interfaces.md section 6): [display], [console], [controls]
 // and [sound] sections, written with every key and its comments the first time the game runs. The settings menu
 // (menu.hpp: F1 or Esc in the game) changes them and saves them back; the file can be edited by hand too. A line

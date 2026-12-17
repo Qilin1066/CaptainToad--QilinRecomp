@@ -302,6 +302,18 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         f11.pNext = f13.pNext;
         f13.pNext = &f11;  // into the device's feature chain
     }
+    // Mirror once then clamp (the console's MIRROR_CLAMP wrap modes): a Vulkan 1.2 feature nearly every device has.
+    // Without it such textures are mirrored over and over (repeated copies where the game wants one).
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    {
+        VkPhysicalDeviceVulkan12Features has12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &has12};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        f12.samplerMirrorClampToEdge = has12.samplerMirrorClampToEdge;
+        g.mirror_clamp_to_edge = has12.samplerMirrorClampToEdge == VK_TRUE;
+        f12.pNext = f13.pNext;
+        f13.pNext = &f12;
+    }
     g.geometry_shader = have.geometryShader;
     g.fill_mode_non_solid = have.fillModeNonSolid;
     g.vertex_stores = have.vertexPipelineStoresAndAtomics;

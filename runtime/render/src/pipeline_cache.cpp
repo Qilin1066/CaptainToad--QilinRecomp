@@ -275,7 +275,7 @@ void PipelineStore::open_files() {
     if (options_.disk_cache) {
         std::filesystem::path folder = options_.folder;
         // The data folder once the program has named itself (a test that hasn't keeps nothing on disk).
-        if (folder.empty() && (std::getenv("TOAD_SAVE_DIR") || std::strcmp(qilin::host::app_title(), "QilinRecomp")))
+        if (folder.empty() && (std::getenv("TOAD_SAVE_DIR") || std::getenv("QILIN_SAVE_DIR") || std::strcmp(qilin::host::app_title(), "QilinRecomp")))
             folder = qilin::host::user_folder() / "pipelines";
         std::error_code ec;
         if (!folder.empty()) std::filesystem::create_directories(folder, ec);

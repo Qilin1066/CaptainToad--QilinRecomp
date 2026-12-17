@@ -7,7 +7,9 @@
 //       the NSPs' ExeFS, RomFS and add-on content into <game folder>, or for an
 //       extracted folder only <game folder>/layout.txt naming it
 //   qilin lift <game folder> <gen folder> --kit <kit folder>
-//       the lifter (the kit's Python, kit/lift/recomp) on main and sdk
+//       the lifter (the kit's Python, kit/lift/recomp) on main and sdk, on
+//       several processes; skipped for a module lifted already by the same
+//       lifter (<game folder>/lift-<module>.stamp)
 //   qilin shaders <game folder> --kit <kit folder>
 //       the game's shader programs as SPIR-V, <game folder>/shaders.pack: the kit's
 //       Python runs kit/gpu/build_shader_cache.py with the kit's own translator
@@ -177,8 +179,11 @@ int cmd_lift(const Args& a) {
             return 2;
         }
         out("Lifting " + std::string(m.name) + "\n");
+        // --stamp (recomp/files.py): in the game folder, not gen/ (the launcher keys every object on gen/'s other
+        // files), so a rebuild with the same lifter and game skips the lift and its unchanged files.
         std::vector<std::string> args{"-I", "-c", kBoot, qilin::utf8_path(lifter), qilin::utf8_path(nso), qilin::utf8_path(gen / m.name),
-                                      "--name", m.name, "--base", m.base};
+                                      "--name", m.name, "--base", m.base,
+                                      "--stamp", qilin::utf8_path(game / ("lift-" + std::string(m.name) + ".stamp"))};
         if (std::string_view(m.name) == "main") {
             args.push_back("--dispatched");
             args.push_back(qilin::utf8_path(dispatched));

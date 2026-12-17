@@ -250,6 +250,8 @@ if(QILIN_HOST)
     add_executable(qilin_paths_test host/tests/paths_test.cpp)
     target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_rt qilin_warnings)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
+    # QILIN_SAVE_DIR, as the player kit's launcher passes the data folder (the game's own variable unset).
+    add_test(NAME qilin_paths_launcher_test COMMAND qilin_paths_test launcher)
     # The family's shared folder of an earlier release (the Wii games' v0.17.0) moved to the new place, or
     # played from while the move fails (host/src/paths.cpp's move_old_folder, on folders of the test's own).
     add_test(NAME qilin_paths_move_test COMMAND qilin_paths_test move)
@@ -498,8 +500,16 @@ if(Python3_FOUND)
              COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/switch_formats_test.py)
     add_test(NAME toad_lifter_opt_test
              COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/lifter_opt_test.py)
+    # The lifter's files written on several processes as on one, stale ones removed, --stamp (recomp/files.py).
+    add_test(NAME toad_lift_files_test
+             COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/lift_files_test.py)
     add_test(NAME toad_cpu_semantics_test
              COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/cpu_semantics_test.py)
+    # Both compile and run a generated C++ program; they used to rebuild zig's C++ library on every run (a fresh
+    # cache), past 300 s under load. With a shared cache, measured 2026-12-17: lifter 59 s and semantics 28 s on a
+    # busy computer, up to 375 s and 231 s with every core taken by parallel builds (10 runs each). The limit leaves
+    # room for that and a cold cache on a slow runner, and overrides a shorter ctest --timeout.
+    set_tests_properties(toad_lifter_opt_test toad_cpu_semantics_test PROPERTIES TIMEOUT 1200)
     # The shader cache's builder and the reading of the shader archives, on made-up archives (no game, no translator run).
     add_test(NAME toad_shader_archives_test
              COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_archives_test.py)

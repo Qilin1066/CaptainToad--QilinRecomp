@@ -148,7 +148,11 @@ def test_differential(m, an):
         libs = [] if os.name == "nt" else ["-pthread"]
         cmd = cxx + flags + ["-w", os.path.join(ROOT, "tools", "bench", "bench_main.cpp"),
                              os.path.join(tmp, "gen_forms.cpp"), "-o", exe] + libs
-        env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=os.path.join(tmp, "zc"), ZIG_LOCAL_CACHE_DIR=os.path.join(tmp, "zc"))
+        # zig builds the C++ library for the target into its global cache. A fresh cache each run rebuilt it every
+        # time (most of the test: about a minute idle, past 300 s while other builds loaded every core); one shared
+        # between runs (zig locks it, so parallel runs are safe) builds it once. This run's own objects stay in tmp.
+        zig_cache = os.environ.get("ZIG_GLOBAL_CACHE_DIR") or os.path.join(tempfile.gettempdir(), "qilin-toad-zig-cache")
+        env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=zig_cache, ZIG_LOCAL_CACHE_DIR=os.path.join(tmp, "zc"))
         r = subprocess.run(cmd, capture_output=True, text=True, env=env)
         check(r.returncode == 0, f"differential: build failed: {r.stderr[-2000:]}")
         if r.returncode:

@@ -108,6 +108,17 @@ namespace detail {
 bool remove_folder(const fs::path& p, std::string& error) {
     std::error_code ec;
     fs::remove_all(p, ec);
+#ifdef _WIN32
+    // As move_folder: a file in it held for a moment by a scanner or the indexer, tried again for up to two seconds.
+    for (int tries = 0; ec && tries < 200 &&
+                        (ec == std::errc::permission_denied || ec == std::errc::device_or_resource_busy ||
+                         ec.value() == int(ERROR_SHARING_VIOLATION) || ec.value() == int(ERROR_LOCK_VIOLATION));
+         ++tries) {
+        Sleep(10);
+        ec.clear();
+        fs::remove_all(p, ec);
+    }
+#endif
     if (!ec) return true;
     error = "can't remove " + utf8(p) + ": " + ec.message();
     return false;
@@ -115,10 +126,17 @@ bool remove_folder(const fs::path& p, std::string& error) {
 
 bool move_folder(const fs::path& from, const fs::path& to, std::string& error) {
 #ifdef _WIN32
-    if (!MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) {
-        error = "can't rename " + utf8(from) + " to " + utf8(to) + ": " +
-                std::system_category().message(int(GetLastError()));
-        return false;
+    // A folder is refused for a moment (ACCESS_DENIED, SHARING_VIOLATION) while another program holds a file in it:
+    // a virus scanner or the search indexer reading the save just written, a sync client. Tried again for up to
+    // two seconds, as qilin::rt::rename_file does for a file, before the save is given up.
+    for (int tries = 0;; ++tries) {
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) break;
+        const DWORD code = GetLastError();
+        if (tries == 200 || (code != ERROR_ACCESS_DENIED && code != ERROR_SHARING_VIOLATION && code != ERROR_LOCK_VIOLATION)) {
+            error = "can't rename " + utf8(from) + " to " + utf8(to) + ": " + std::system_category().message(int(code));
+            return false;
+        }
+        Sleep(10);
     }
 #else
     std::error_code ec;

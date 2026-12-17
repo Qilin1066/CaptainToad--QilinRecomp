@@ -112,10 +112,15 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "move") return move_test();
     fs::path want = fs::temp_directory_path() / u8"qilin-paths-データ-Ærøskøbing-";
     want += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}());
+    const bool launcher = argc > 1 && std::string(argv[1]) == "launcher";
+    fs::path other = want;
+    other += "-not-this-one";
 #if defined(_WIN32)
-    if (_wputenv_s(L"TOAD_SAVE_DIR", want.c_str()) != 0) return 2;
+    if (_wputenv_s(L"TOAD_SAVE_DIR", launcher ? L"" : want.c_str()) != 0) return 2;
+    if (_wputenv_s(L"QILIN_SAVE_DIR", launcher ? want.c_str() : other.c_str()) != 0) return 2;
 #else
-    if (setenv("TOAD_SAVE_DIR", want.c_str(), 1) != 0) return 2;
+    if ((launcher ? unsetenv("TOAD_SAVE_DIR") : setenv("TOAD_SAVE_DIR", want.c_str(), 1)) != 0) return 2;
+    if (setenv("QILIN_SAVE_DIR", launcher ? want.c_str() : other.c_str(), 1) != 0) return 2;
 #endif
     int failures = 0;
     const auto check = [&](bool ok, const char* what) {
@@ -123,8 +128,10 @@ int main(int argc, char** argv) {
         if (!ok) ++failures;
     };
     const fs::path got = qilin::host::user_folder();
-    check(got == want, "the data folder is the one TOAD_SAVE_DIR names");
+    check(got == want, launcher ? "the data folder is the one QILIN_SAVE_DIR names, TOAD_SAVE_DIR unset"
+                                : "the data folder is the one TOAD_SAVE_DIR names, over QILIN_SAVE_DIR");
     std::error_code ec;
+    check(!fs::exists(other, ec), "the other folder isn't made");
     check(fs::is_directory(want, ec), "and it is created");
     const fs::path file = got / u8"セーブ.bin";
     if (FILE* f = qilin::rt::open_file(file, "wb")) {

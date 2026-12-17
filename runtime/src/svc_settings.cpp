@@ -38,8 +38,12 @@ uint64_t code_of(const std::string& lang) {
 
 std::string host_locale() {
 #if defined(_WIN32)
+    // Windows' display language first: the locale (GetUserDefaultLocaleName) is the player's formats for dates and
+    // numbers, often another country's than the language Windows is shown in (English Windows set to Dutch or
+    // German formats then played the game in Dutch or German).
     wchar_t name[LOCALE_NAME_MAX_LENGTH] = {};
-    if (GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH) > 0) {
+    if (LCIDToLocaleName(MAKELCID(GetUserDefaultUILanguage(), SORT_DEFAULT), name, LOCALE_NAME_MAX_LENGTH, 0) > 0 ||
+        GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH) > 0) {
         std::string out;
         for (const wchar_t* p = name; *p; ++p) out += char(*p < 128 ? *p : '?');
         return out;

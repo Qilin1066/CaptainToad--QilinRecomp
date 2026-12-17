@@ -113,6 +113,9 @@ public:
     // Rumble, on or off: on every controller, or on the one at a place.
     void rumble(bool on);
     void rumble_pad(int place, bool on);
+    // The console's two bands' amplitudes (0 to 1: the low band to the controller's heavy motor, the high band to
+    // its light one), each scaled by the strength setting.
+    void rumble_pad(int place, float low, float high);
     // Show a frame of RGBA8 pixels, at `aspect` (displayed width / height);
     // `lines`: the console picture's height in its own pixels (whole
     // multiples and the CRT's raster go by it). Black around it.

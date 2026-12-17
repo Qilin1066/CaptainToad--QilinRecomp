@@ -578,6 +578,24 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
     code = extract(folder, out, {}, [&](const std::string& s) { said.push_back(s); }, error);
     check(code == 0 && said.size() == 1 && said[0].find("already") != std::string::npos, "a second extract is skipped");
 
+    // An extraction that stops part way (here an add-on whose data isn't in its NSP, found after the ExeFS and the
+    // RomFS are written) says why and leaves nothing of itself behind in the work folder.
+    {
+        const GameSet broken = make_game(keys, tmp / "broken");
+        write_file(broken.folder / "prod.keys", text(keys.file_text()));
+        const Bytes meta_pfs = make_pfs0({{"AddOnContent_01009bf0072d5001.cnmt", make_cnmt(kBaseTitleId + 0x1001, 65536, 0x82, kBaseTitleId)}});
+        const Bytes meta = make_nca(keys, nsp::ContentType::Meta, kBaseTitleId + 0x1001, {{1, 3, meta_pfs, 0, meta_pfs.size(), 12, {}, {}}},
+                                    key16(41), std::nullopt);
+        write_file(broken.folder / "DLC.nsp", make_pfs0({{"ff.cnmt.nca", meta}}));
+        const fs::path broken_out = tmp / "work-broken" / "game";
+        error.clear();
+        code = extract(broken.folder, broken_out, {}, [](const std::string&) {}, error);
+        check(code == 2 && error.find("add-on") != std::string::npos, "a failed extract says why: " + error);
+        check(!fs::exists(broken_out / "extract.part") && !fs::exists(broken_out / "layout.txt") &&
+                  !fs::exists(broken_out / "extract-stamp.txt"),
+              "a failed extract leaves no extract.part, layout.txt or stamp");
+    }
+
     // The update missing: exit 3. Its ticket missing (no title.keys): exit 2.
     const GameSet only_base = make_game(keys, tmp / "base-only", false);
     write_file(only_base.folder / "prod.keys", text(keys.file_text()));
@@ -608,9 +626,30 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
     i = identify(ex, kBuildName, {});
     check(i.code == 3 && i.message.find("1.3.0") != std::string::npos, "the base game's ExeFS: exit 3: " + i.message);
 
+    // Another game's NSP: named by its title ID and version, exit 3.
+    {
+        const fs::path other = tmp / "other-game";
+        write_file(other / "prod.keys", text(keys.file_text()));
+        const Bytes meta_pfs = make_pfs0({{"Application_0100000000010000.cnmt", make_cnmt(0x0100000000010000ull, 0, 0x80, 0)}});
+        const Bytes meta = make_nca(keys, nsp::ContentType::Meta, 0x0100000000010000ull, {{1, 3, meta_pfs, 0, meta_pfs.size(), 12, {}, {}}},
+                                    key16(42), std::nullopt);
+        write_file(other / "Other.nsp", make_pfs0({{"ee.cnmt.nca", meta}}));
+        i = identify(other, kBuildName, {});
+        check(i.code == 3 && i.id == "0100000000010000" && i.message.find("title 0100000000010000 version 1.0.0") != std::string::npos,
+              "another game's NSP: exit 3 naming it: " + i.message);
+    }
+
     // A file, a missing path, an empty folder.
     write_file(tmp / u8"ü.bin", Bytes{1, 2});
     check(identify(tmp / u8"ü.bin", kBuildName, {}).code == 2, "a file: exit 2");
+    write_file(tmp / "Game.NSP", Bytes{1, 2});
+    i = identify(tmp / "Game.NSP", kBuildName, {});
+    check(i.code == 2 && i.message.find("one NSP file, not a folder") != std::string::npos, "one NSP chosen: exit 2: " + i.message);
+    write_file(tmp / "cart" / "Game.xci", Bytes{1, 2});
+    i = identify(tmp / "cart" / "Game.xci", kBuildName, {});
+    check(i.code == 2 && i.message.find("(XCI)") != std::string::npos, "an XCI chosen: exit 2: " + i.message);
+    i = identify(tmp / "cart", kBuildName, {});
+    check(i.code == 2 && i.message.find("cartridge image (XCI)") != std::string::npos, "a folder of XCI: exit 2: " + i.message);
     check(identify(tmp / "missing", kBuildName, {}).code == 2, "missing: exit 2");
     fs::create_directories(tmp / "empty");
     check(identify(tmp / "empty", kBuildName, {}).code == 2, "an empty folder: exit 2");

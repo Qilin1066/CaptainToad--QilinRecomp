@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -243,6 +244,29 @@ void on_fault(uint64_t address, uint64_t host_pc) {
 
 void kernel_init() { plat::set_fault_handler(on_fault); }
 
+// An error nothing caught (a C++ exception out of a host function, std::terminate): said in the log with the build,
+// as a fault is, instead of the C library's abort, which left nothing in captaintoad.log (on Windows a bare "abnormal
+// program termination" a player launching from the launcher never sees).
+[[noreturn]] static void on_terminate() {
+    std::string what = "an error nothing caught (std::terminate)";
+    if (const std::exception_ptr e = std::current_exception()) {
+        try {
+            std::rethrow_exception(e);
+        } catch (const std::exception& x) {
+            what = std::string("an exception nothing caught: ") + x.what();
+        } catch (const LongJmp&) {
+            what = "a longjmp with no setjmp to return to";
+        } catch (...) {
+            what = "an exception nothing caught";
+        }
+    }
+    log("FATAL: %s", what.c_str());
+    if (KThread* t = self_thread()) log("  guest thread %llx, lr %s", (unsigned long long)t->id, describe(t->ctx.x[30]).c_str());
+    if (const char* line = qilin::rt::build()) log("  build: %s", line);
+    flush_log();
+    plat::exit_process(70);
+}
+
 }  // namespace nx
 
 #if defined(QILIN_IOS) && TOAD_HAS_HOST
@@ -309,6 +333,7 @@ static int game_main(int argc, char** argv) {
     p.data = qilin::utf8_path(qilin::host::user_folder());
 #else
     const char* env = std::getenv("TOAD_SAVE_DIR");
+    if (!env || !*env) env = std::getenv("QILIN_SAVE_DIR");  // (the launcher's, as host/src/paths.cpp)
     p.data = env && *env ? env : qilin::utf8_path(std::filesystem::current_path() / "captaintoad-data");
     std::error_code ec;
     std::filesystem::create_directories(qilin::native_path(p.data), ec);
@@ -333,10 +358,10 @@ static int game_main(int argc, char** argv) {
         const std::filesystem::path pack = exefs.parent_path() / "shaders.pack";
         std::error_code pack_ec;
         if (!std::filesystem::is_regular_file(pack, pack_ec)) {
-            std::fprintf(stderr,
-                         "captaintoad: no shader pack at %s: the game runs but draws nothing. Make it with "
-                         "tools/gpu/build_shader_cache.py (README, \"Shader pack\").\n",
-                         qilin::utf8_path(pack).c_str());
+            // In the log too (it is what a player sends with a report of a black window), not only on the console.
+            nx::log("captaintoad: no shader pack at %s: the game runs but draws nothing. Make it with "
+                    "tools/gpu/build_shader_cache.py (README, \"Shader pack\").",
+                    qilin::utf8_path(pack).c_str());
         }
     }
     // The guest runs on a thread of its own with a large stack: recompiled calls nest as deeply as the game's.
@@ -391,6 +416,8 @@ int main(int argc, char** argv) {
     // The build (the game, its version and the platform): the log's first line, and named in a fatal error's or a
     // fault's report, from here on (memory_init's below included).
     qilin::rt::set_build("Captain Toad: Treasure Tracker QilinRecomp " TOAD_VERSION);
+    std::set_terminate(nx::on_terminate);
+    nx::plat::fine_timer();
 #if defined(QILIN_IOS) && TOAD_HAS_HOST
     // The self test logs what the system had mapped in the guest's 39 bits before the reservations (macOS 26's malloc
     // reserves large ranges at random places there: nx/runtime.h); the log opens only after memory_init.

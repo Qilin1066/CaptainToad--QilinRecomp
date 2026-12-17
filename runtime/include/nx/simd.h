@@ -17,7 +17,16 @@
 #include <arm_neon.h>
 #define NX_SIMD_NEON 1
 #elif defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && !defined(__clang__)
 #include <immintrin.h>
+#else
+// SSE2, and SSSE3 where the build has it; FMA through its builtin (simd_detail::fmadd). Not <immintrin.h>: with every
+// extension a -march=native build enables (the player kit's) it is about half a second of each lifted file's compile.
+#include <emmintrin.h>
+#if defined(__SSSE3__)
+#include <tmmintrin.h>
+#endif
+#endif
 #define NX_SIMD_SSE 1
 #endif
 
@@ -39,6 +48,19 @@ NX_INLINE V128 st(__m128 x) {
     _mm_store_ps(r.f32, x);
     return r;
 }
+
+#if defined(__FMA__)
+// a * b + c, fused: _mm_fmadd_ps without <immintrin.h>.
+NX_INLINE __m128 fmadd(__m128 a, __m128 b, __m128 c) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return _mm_fmadd_ps(a, b, c);
+#elif defined(__clang__) && __has_builtin(__builtin_elementwise_fma)
+    return __builtin_elementwise_fma(a, b, c);
+#else
+    return __builtin_ia32_vfmaddps(a, b, c);
+#endif
+}
+#endif
 
 #if !defined(__FMA__)
 // Lanes of two doubles (sums computed in double) whose rounding to float may differ from the fused result: a float
@@ -131,7 +153,7 @@ NX_INLINE V128 vfmla(V128 o, V128 a, V128 b) {
 #if defined(NX_SIMD_NEON)
     return clear_upper<N>(st(vfmaq_f32(ld(o), ld(a), ld(b))));
 #elif defined(NX_SIMD_SSE) && defined(__FMA__)
-    return clear_upper<N>(st(_mm_fmadd_ps(ld(a), ld(b), ld(o))));
+    return clear_upper<N>(st(fmadd(ld(a), ld(b), ld(o))));
 #elif defined(NX_SIMD_SSE)
     const __m128 ov = ld(o);
     __m128 r;

@@ -6,6 +6,16 @@ A native PC port of *Captain Toad: Treasure Tracker* for Nintendo Switch, by sta
 
 From source, playing takes five steps, each once: [build](#building), [extract your game files](#game-files), [lift and build the game](#the-game-program), [make the shader pack](#shader-pack), [play](#playing). The player downloads (`tools/player-kit`) do the same behind one window; their `README.txt` says how.
 
+## Your game files
+
+**Supported release:** Captain Toad: Treasure Tracker for Nintendo Switch, title ID `01009BF0072D4000`, with its **1.3.0 update** (`01009BF0072D4800`, v196608), whose 64-bit program the port is built from; the update's RomFS is a patch over the game's, so both are needed. The *Special Episode* add-on content is optional.
+
+**What to choose:** the folder holding your NSP files (the game, its 1.3.0 update, any add-on content) with your own console's `prod.keys` (and `title.keys` for eShop copies) in it or in a `keys` folder inside it; or a folder you extracted the game into (`exefs/` and `romfs/`). A single NSP file or an XCI cartridge image isn't read. Nothing is uploaded, and nothing written holds your keys.
+
+**Make one from your own console:** dump the game and its 1.3.0 update as NSP files, with your console's keys, as [Game files](#game-files) says.
+
+**Check your files:** the NSPs' own records of the game's title ID and the update's title ID and version (v196608), with their content keys; for an extracted folder, the ExeFS `main`'s build ID `8f75c9b8b7ff69d96d6fbd6533a5930120985b2d`, its `sdk` and the `romfs` folder. `qilin identify <folder> --json` checks them (the launcher runs it when you choose the folder) and prints `This is Captain Toad: Treasure Tracker with its 1.3.0 update: the right files.` (for an extracted folder, `This is Captain Toad: Treasure Tracker 1.3.0, extracted: the right files.`). Another title is named with its title ID and version ("This folder's NSP files aren't Captain Toad: Treasure Tracker (they are title … version …)").
+
 ## Building
 
 | Compiler | Minimum |
@@ -67,7 +77,7 @@ romfs = romfs
 
 ## The game program
 
-Lifting the game's code to C++ (Python 3.12 with `capstone` and `lz4`) takes about a minute and a half; the generated C++ (about 280 MB) is the game's code in another form, so it too stays outside the repository:
+Lifting the game's code to C++ needs Python 3.12 with `capstone` and `lz4`. It writes its files on up to 8 processes (`--jobs N` or `QILIN_LIFT_JOBS`; fewer when memory is short, about 800 MB each). On one process it takes about four minutes for both modules. With `--stamp <file>`, a second lift with the same lifter and module does nothing. The generated C++ (about 310 MB) is the game's code in another form, so it too stays outside the repository:
 
 ```sh
 python -m recomp <game folder>/exefs/main <generated>/main --name main --base 0x4000000000 \
@@ -123,14 +133,14 @@ Saves, settings and the log are kept in the data folder:
 | macOS | `~/Library/Application Support/qilin/captaintoad` |
 | Linux | `$XDG_DATA_HOME/qilin/captaintoad`, else `~/.local/share/qilin/captaintoad` |
 
-`TOAD_SAVE_DIR` names another one. In it:
+`TOAD_SAVE_DIR` (or else `QILIN_SAVE_DIR`, which the launcher sets) names another one. In it:
 
 - `captaintoad.ini`: the settings, written with their defaults and a comment on each at the first start. The menu saves to it; any text editor works too, and deleting it brings back the defaults.
 - `save/GameData.bin`: the save. At the first start, a save of this game found in a Switch emulator's folders is offered to bring in (copied; the emulator's is only read). Details: [`docs/dlc.md`](docs/dlc.md).
 - `captaintoad.log`: what the last run did, after a first line naming the build (`Captain Toad: Treasure Tracker QilinRecomp <version> (Windows x86-64)`). Send it when reporting a problem.
 - `pipelines/`: the graphics pipelines' cache, for this graphics card and driver.
 
-For one run, without changing the file, the command line can say `--fullscreen` or `--windowed`, `--docked` or `--handheld`, `--fps <30, 60, 120, 144, 240 or unlocked>`, `--interpolate` or `--no-interpolate`, `--aspect <16:9, 16:10, 21:9, 32:9 or auto>`, `--scale <percent>`, `--volume <0 to 100>`, `--stereo` or `--surround`, `--hud <edges or centre>`, `--shadows <100, 200 or 400>`, `--language <code>` (`auto` for the computer's, or one of `en-US`, `en-GB`, `fr`, `fr-CA`, `de`, `it`, `es`, `es-419`, `nl`, `pt`, `pt-BR`, `ru`, `ko`, `zh-Hans`, `zh-Hant`, `ja`; the region follows the language); and the environment `TOAD_HANDHELD` (1 or 0), `TOAD_FPS`, `TOAD_INTERPOLATE`, `TOAD_ASPECT`, `TOAD_SCALE`, `TOAD_VOLUME`, `TOAD_CHANNELS`, `TOAD_HUD`, `TOAD_SHADOWS` and `TOAD_LANGUAGE`, the same values. The command line's win. Testing without a player: [`docs/testing.md`](docs/testing.md).
+For one run, without changing the file, the command line can say `--fullscreen` or `--windowed`, `--docked` or `--handheld`, `--fps <30, 60, 120, 144, 240 or unlocked>`, `--interpolate` or `--no-interpolate`, `--aspect <16:9, 16:10, 21:9, 32:9 or auto>`, `--scale <percent>`, `--volume <0 to 100>`, `--stereo` or `--surround`, `--hud <edges or centre>`, `--shadows <100, 200 or 400>`, `--language <code>` (`auto` for the computer's display language, or one of `en-US`, `en-GB`, `fr`, `fr-CA`, `de`, `it`, `es`, `es-419`, `nl`, `pt`, `pt-BR`, `ru`, `ko`, `zh-Hans`, `zh-Hant`, `ja`; the region follows the language); and the environment `TOAD_HANDHELD` (1 or 0), `TOAD_FPS`, `TOAD_INTERPOLATE`, `TOAD_ASPECT`, `TOAD_SCALE`, `TOAD_VOLUME`, `TOAD_CHANNELS`, `TOAD_HUD`, `TOAD_SHADOWS` and `TOAD_LANGUAGE`, the same values. The command line's win. Testing without a player: [`docs/testing.md`](docs/testing.md).
 
 ## Layout
 

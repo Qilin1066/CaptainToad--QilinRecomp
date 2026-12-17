@@ -7,6 +7,7 @@
 #include <iterator>
 #include <cstdlib>
 #include <cstring>
+#include <system_error>
 #include <thread>
 
 #include <nx/runtime.h>
@@ -232,9 +233,18 @@ DWORD WINAPI thread_entry(LPVOID p) {
 }  // namespace
 
 void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
-    HANDLE h = CreateThread(nullptr, stack_size, thread_entry, new Start{fn, arg}, STACK_SIZE_PARAM_IS_A_RESERVATION,
-                            nullptr);
-    if (h) CloseHandle(h);
+    Start* start = new Start{fn, arg};
+    HANDLE h = CreateThread(nullptr, stack_size, thread_entry, start, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (!h) {
+        // Not passed over: a guest thread that never starts leaves the game waiting on it for good (a black or
+        // frozen window with nothing in the log).
+        const DWORD error = GetLastError();
+        delete start;
+        nx::fatal("can't start a thread (a %zu MB stack): %s (Windows error %lu); close other programs and start the "
+                  "game again", stack_size >> 20, std::system_category().message(int(error)).c_str(),
+                  static_cast<unsigned long>(error));
+    }
+    CloseHandle(h);
 }
 
 void exit_thread() { ExitThread(0); }
@@ -466,8 +476,15 @@ void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
     pthread_attr_setstacksize(&a, stack_size);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_t t;
-    pthread_create(&t, &a, thread_entry, new Start{fn, arg});
+    Start* start = new Start{fn, arg};
+    const int error = pthread_create(&t, &a, thread_entry, start);
     pthread_attr_destroy(&a);
+    if (error != 0) {
+        // Not passed over: a guest thread that never starts leaves the game waiting on it for good.
+        delete start;
+        nx::fatal("can't start a thread (a %zu MB stack): %s; close other programs and start the game again",
+                  stack_size >> 20, std::strerror(error));
+    }
 }
 
 void exit_thread() { pthread_exit(nullptr); }
@@ -552,7 +569,50 @@ void log_line(const char* line) { std::fprintf(stderr, "%s\n", line); }
 
 #endif
 
+#if defined(_WIN32)
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+// The guest's sleeps (svcSleepThread) on a high-resolution waitable timer: a plain sleep on Windows lasts a whole
+// tick of the system's timer, 15.6 ms unless some program raised it, so the game's short sleeps (1 ms, in loops
+// waiting for a load or another thread) took 15 times as long. Measured: 20 sleeps of 1 ms, 300 ms with
+// std::this_thread::sleep_for, 30 ms on this timer. Without one (before Windows 10 1803), the plain sleep.
+void sleep_ns(int64_t ns) {
+    if (ns <= 0) return;
+    struct Timer {
+        HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        Timer() = default;
+        Timer(const Timer&) = delete;
+        Timer& operator=(const Timer&) = delete;
+        ~Timer() {
+            if (handle) CloseHandle(handle);
+        }
+    };
+    thread_local Timer timer;
+    if (timer.handle) {
+        LARGE_INTEGER due;
+        due.QuadPart = -std::max<int64_t>(1, ns / 100);  // relative, in 100 ns units
+        if (SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE) &&
+            WaitForSingleObject(timer.handle, INFINITE) == WAIT_OBJECT_0)
+            return;
+    }
+    std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
+}
+
+// timeBeginPeriod, found in winmm.dll when the program starts (not linked: the player kit links the program with
+// its own list of libraries). Measured, a condition variable's timed wait of 5 ms took 15.6 ms on the default timer
+// and 5.0 at 1 ms; of 16 ms (a frame), 21.6 and 16.2. Windows ends the period with the process.
+void fine_timer() {
+    HMODULE winmm = LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!winmm) return;
+    using Fn = UINT(WINAPI*)(UINT);
+    if (const auto begin = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(winmm, "timeBeginPeriod"))))
+        begin(1);
+}
+#else
 void sleep_ns(int64_t ns) { std::this_thread::sleep_for(std::chrono::nanoseconds(ns)); }
+void fine_timer() {}
+#endif
 
 void yield() { std::this_thread::yield(); }
 

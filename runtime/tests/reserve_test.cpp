@@ -11,6 +11,7 @@
 // Under AddressSanitizer, whose shadow memory covers Linux's NX_BASE, only the choice of layout is tested.
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <string>
@@ -174,6 +175,10 @@ void layout_tests() {
 
 namespace nx {
 void stub_report() {}  // (platform.cpp's exit_process: the runtime's, not linked here)
+[[noreturn]] void fatal(const char* fmt, ...) {  // (platform.cpp's start_thread on failure: the runtime's, not linked here)
+    std::fprintf(stderr, "FATAL: %s\n", fmt);
+    std::exit(1);
+}
 }  // namespace nx
 
 namespace {

@@ -130,6 +130,7 @@ write_game_txt() {
         printf 'input=folder\ninput_noun=game files\n'
         printf 'input_hint=Choose the folder that holds your NSP files (the game, its 1.3.0 update and any add-on content) with your console%ss prod.keys and title.keys, or the folder you extracted the game into (exefs and romfs).\n' "'"
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
+        printf 'build_time=half an hour or more, longer on a slower PC or one busy with other work\n'
         game_steps
         printf 'compile_memory_mb=%s\nbuild_space_mb=%s\ncache_mb=4096\nrun_args=--game {work}/game\n' "$COMPILE_MEMORY_MB" "$BUILD_SPACE_MB"
         if [ -n "$DATA_FOLDER" ]; then printf 'data_folder=%s\n' "$DATA_FOLDER"; fi

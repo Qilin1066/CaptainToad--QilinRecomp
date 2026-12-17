@@ -67,6 +67,8 @@
 
 namespace nx {
 
+bool fs_wait_idle(int ms);  // hle_fs.cpp
+
 namespace {
 
 #if TOAD_HID
@@ -114,7 +116,7 @@ public:
         // The mouse already has a system cursor. Only the gamepad's stick pointer needs the game ring.
         if (!blocked && d.pad_connected(0) && hid::stick_pointer_on()) nx::game::note_pointer_activity();
 #endif
-        std::array<bool, kPlayers> rumble;
+        std::array<std::array<float, 2>, kPlayers> rumble;
         {
             std::lock_guard lk(lock_);
             pads_ = pads, connected_ = connected;
@@ -137,7 +139,8 @@ public:
             rumble = rumble_;
         }
         // The host renews short vibration commands and paces failed retries.
-        for (int k = 0; k < kPlayers; k++) d.rumble_pad(k, !blocked && rumble[k]);
+        for (int k = 0; k < kPlayers; k++)
+            d.rumble_pad(k, blocked ? 0.0f : rumble[size_t(k)][0], blocked ? 0.0f : rumble[size_t(k)][1]);
     }
 
     qilin::host::PadState pad(int player) const override {
@@ -147,7 +150,8 @@ public:
     bool touch(float&, float&) const override { return false; }
     void rumble(int player, float lo, float hi) override {
         std::lock_guard lk(lock_);
-        if (player >= 0 && player < kPlayers) rumble_[player] = lo > 0.2f || hi > 0.2f;
+        // As strong as the game asks (it was on, at full strength, above 0.2 and off below: every faint effect lost).
+        if (player >= 0 && player < kPlayers) rumble_[size_t(player)] = {lo, hi};
     }
     std::vector<qilin::host::MotionReading> take_motion(int player) override {
         std::lock_guard lk(lock_);
@@ -183,7 +187,7 @@ private:
     bool has_mouse_ = false, left_ = false, right_ = false, focused_ = true;
     bool can_split_ = false;
     qilin::host::PadState keyboard_{}, controller_{};
-    std::array<bool, kPlayers> rumble_{};
+    std::array<std::array<float, 2>, kPlayers> rumble_{};
     bool wait_control_release_ = false;  // main thread only
 };
 #endif
@@ -465,6 +469,11 @@ void host_loop(const HostOptions& options) {
     }
     (void)replaying;
     log("host: the end (the window closed, the menu's quit or the replay's end)");
+#if TOAD_SETTINGS_MENU
+    if (menu && menu->ok()) menu->save_if_open();
+#endif
+    // A save the game is committing is let finish first (it takes well under a second), not cut short and dropped.
+    if (!fs_wait_idle(3000)) log("host: a file call of the game's was still going after 3 s: leaving without it");
     // The renderer let go of the GPU first: it saves the pipeline cache and waits for its work. Then out, with the
     // game's threads still running: no destructors.
     render::detach();

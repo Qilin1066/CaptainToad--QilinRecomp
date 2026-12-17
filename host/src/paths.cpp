@@ -217,11 +217,18 @@ std::filesystem::path user_folder() {
     static const std::filesystem::path folder = [] {
         std::filesystem::path p;
         std::error_code ec;
+        // TOAD_SAVE_DIR, or QILIN_SAVE_DIR, which the player kit's launcher takes for the same folder
+        // (tools/player-kit/launcher/kit.hpp: its own state and build cache beside the saves) and passes
+        // to the game as the game's own folder. (As Punch-Out!!, Mario Kart: Double Dash!! and Billy
+        // Hatcher QilinRecomp's.)
 #if defined(_WIN32)
-        if (const wchar_t* env = _wgetenv(L"TOAD_SAVE_DIR"); env && *env) {
+        const wchar_t* env = _wgetenv(L"TOAD_SAVE_DIR");  // (wide, as LOCALAPPDATA above)
+        if (!env || !*env) env = _wgetenv(L"QILIN_SAVE_DIR");
 #else
-        if (const char* env = std::getenv("TOAD_SAVE_DIR"); env && *env) {
+        const char* env = std::getenv("TOAD_SAVE_DIR");
+        if (!env || !*env) env = std::getenv("QILIN_SAVE_DIR");
 #endif
+        if (env && *env) {
             p = env;
         } else {
             const std::filesystem::path base = user_data_base();
@@ -252,7 +259,10 @@ bool lock_user_folder(unsigned wait_ms) {
         std::unique_lock lock(g_lock_mutex);
 #if defined(_WIN32)
         // No sharing: a second open fails with a sharing violation while this handle lives.
-        const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        // Deleted when the handle closes (on unlock, or by Windows when the process ends, however it ends), so
+        // no .lock is left in the folder after the game for a player to take as a sign it didn't close properly.
+        const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
+                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             g_lock = h;
             return true;

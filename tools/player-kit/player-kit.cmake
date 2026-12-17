@@ -33,7 +33,9 @@ if(TARGET qilin_launcher_stub)
     target_link_libraries(qilin_arm64_upgrade_test PRIVATE qilin_launcher_core qilin_warnings)
     qilin_tool(qilin_arm64_upgrade_test)
     add_test(NAME qilin_arm64_upgrade_test COMMAND qilin_arm64_upgrade_test "$<TARGET_FILE:qilin_launcher_stub>")
-    set_tests_properties(qilin_arm64_upgrade_test PROPERTIES TIMEOUT 120)
+    # About a second on an idle computer; minutes while other builds load every core (it starts a few dozen
+    # processes), so the limit is generous, as the launcher's own build test's.
+    set_tests_properties(qilin_arm64_upgrade_test PROPERTIES TIMEOUT 600)
 endif()
 
 function(qilin_player_kit game)

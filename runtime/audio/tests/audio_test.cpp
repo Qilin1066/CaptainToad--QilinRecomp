@@ -626,9 +626,17 @@ void test_performance() {
     PerformanceInfo_Destruct(&info);
 }
 
+// A clock for the pump that moves only when the test moves it or a wait ends: timings exact under any load.
+struct TestClock : FramePump::Clock {
+    std::chrono::steady_clock::time_point t{std::chrono::seconds(1000)};
+    std::chrono::steady_clock::time_point now() override { return t; }
+    void sleep_until(std::chrono::steady_clock::time_point until) override { t = std::max(t, until); }
+};
+
 void test_pump() {
     size_t frames_out = 0;
     int peak = 0, done = 0, calls = 0;
+    std::atomic<int> frames_done{0};  // done, for reading while the pump's thread runs
     FramePump pump(
         [&](const int16_t* pcm, size_t frames, int channels, unsigned rate) {
             calls++;
@@ -636,7 +644,7 @@ void test_pump() {
             for (size_t k = 0; k < frames * size_t(channels); k++) peak = std::max(peak, int(pcm[k]));
             CHECK(rate == 48000 && channels == 2, "format %u %d", rate, channels);
         },
-        [&](Renderer&) { done++; });
+        [&](Renderer&) { done++, frames_done++; });
     pump.attach();
     {
         Fixture f;
@@ -651,18 +659,30 @@ void test_pump() {
         f.update();
         CHECK(pump.tick(false) == 1 && pump.tick(false) == 1, "two frames");
         CHECK(frames_out == 480 && done == 2 && peak == 1234, "out %zu done %d peak %d", frames_out, done, peak);
-        // Paced: 20 frames take about 100 ms.
-        const auto t0 = std::chrono::steady_clock::now();
+        // Paced: 20 frames take about 100 ms of the pump's time. Timed on the test's clock (started at the steady
+        // clock's now, so the pump's next frame stays near now when the steady clock is back): on the steady clock a
+        // stall of this thread (a computer busy with builds) pushed it past the bound.
+        TestClock paced;
+        paced.t = std::chrono::steady_clock::now();
+        pump.set_clock(&paced);
+        const auto t0 = paced.now();
         for (int i = 0; i < 20; i++) pump.tick(true);
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const double ms = std::chrono::duration<double, std::milli>(paced.now() - t0).count();
+        pump.set_clock(nullptr);
         CHECK(ms > 80 && ms < 400, "20 frames in %.1f ms", ms);
         StopAudioRenderer(f.handle);
         CHECK(pump.tick(false) == 0, "a stopped renderer is not rendered");
         // Its own thread.
         StartAudioRenderer(f.handle);
         const int before = done;
+        const int before_seen = frames_done.load();
         pump.start();
+        // At least 60 ms, then until it has rendered five frames (about 27 ms' worth) or 30 s have passed: a fixed
+        // 60 ms failed when other builds kept the pump's thread from a core.
         std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+             frames_done.load() - before_seen < 5 && std::chrono::steady_clock::now() < until;)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         pump.stop();
         CHECK(done - before >= 5, "thread rendered %d frames", done - before);
     }
@@ -681,13 +701,6 @@ void test_pump() {
         CloseAudioRenderer(h);
     }
 }
-
-// A clock for the pump that moves only when the test moves it or a wait ends: timings exact under any load.
-struct TestClock : FramePump::Clock {
-    std::chrono::steady_clock::time_point t{std::chrono::seconds(1000)};
-    std::chrono::steady_clock::time_point now() override { return t; }
-    void sleep_until(std::chrono::steady_clock::time_point until) override { t = std::max(t, until); }
-};
 
 // Held up past kResync, the pump gives the missed frames up, renders the lead at once (the output has run dry), then
 // goes on at the frame rate; a shorter hold-up is made up in full. A priority scope is harmless where refused.

@@ -26,7 +26,7 @@ struct Process {
     int main_priority = 44;               // main.npdm +0x0E
     std::string exefs, romfs;            // folders
     std::map<uint64_t, std::string> aoc;  // add-on content title id -> its RomFS folder
-    std::string data;                    // saves, settings, the log (qilin/captaintoad or TOAD_SAVE_DIR)
+    std::string data;                    // saves, settings, the log (qilin/captaintoad, TOAD_SAVE_DIR or QILIN_SAVE_DIR)
 };
 
 Process& process();

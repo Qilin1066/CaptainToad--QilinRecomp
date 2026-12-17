@@ -795,7 +795,16 @@ struct Display::Impl {
         sci.imageExtent = extent;
         sci.imageArrayLayers = 1;
         sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        sci.preTransform = caps.currentTransform;
+        // Android's compositor turns the picture to the screen (an identity
+        // pre-transform): the game doesn't draw it rotated, and with the
+        // surface's own currentTransform (a phone's 90 degrees in landscape)
+        // it was shown sideways and stretched. The desktops' is identity.
+        sci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                                                                                               : caps.currentTransform;
+        // A pre-transform other than the surface's own makes Android answer every acquire and
+        // present with VK_SUBOPTIMAL_KHR: it is what is wanted, so that answer asks for no
+        // rebuild (each one waits for the GPU: three hitches after every rotation or resume).
+        if (sci.preTransform != caps.currentTransform) suboptimal_rebuilds = 3;
         // Opaque, where the surface has it (not every one does: some Android ones only inherit).
         sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
         if (!(caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR))
@@ -1803,12 +1812,20 @@ void Display::rumble(bool on) {
             return SDL_RumbleGamepad(pad.pad, low, high, low || high ? 250 : 0);
         });
 }
-void Display::rumble_pad(int place, bool on) {
+void Display::rumble_pad(int place, bool on) { rumble_pad(place, on ? 1.0f : 0.0f, on ? 1.0f : 0.0f); }
+void Display::rumble_pad(int place, float low, float high) {
     auto* pad = impl_->pad_at(place);
     if (!pad) return;
-    const auto strength = static_cast<Uint16>(on && focused() ? 65535u * impl_->rumble_strength / 100u : 0);
-    pad->rumble.update(SDL_GetTicks(), strength, strength, [&](Uint16 low, Uint16 high) {
-        return SDL_RumbleGamepad(pad->pad, low, high, low || high ? 250 : 0);
+    // A motor turned below about a tenth doesn't spin on most controllers: a faint vibration asked for is given
+    // that much, a trace (under 5%) none.
+    const bool on = focused();
+    auto motor = [&](float a) {
+        if (!on || !(a >= 0.05f)) return Uint16(0);
+        const float level = std::clamp(a, 0.12f, 1.0f) * float(impl_->rumble_strength) / 100.0f;
+        return static_cast<Uint16>(std::lround(65535.0f * std::min(level, 1.0f)));
+    };
+    pad->rumble.update(SDL_GetTicks(), motor(low), motor(high), [&](Uint16 l, Uint16 h) {
+        return SDL_RumbleGamepad(pad->pad, l, h, l || h ? 250 : 0);
     });
 }
 

@@ -40,7 +40,8 @@ Playing
    drag it onto the window. It tells you straight away if something is
    missing: the update, the keys, or another version.
 4. Wait for the first build: the game is extracted, its code recompiled and
-   compiled, which takes a while (half an hour or more on a slower PC).
+   compiled: half an hour or more, longer on a slower PC or one busy with
+   other work.
    Your game files never leave your PC.
 5. Click Play. The window hides while the game runs. "Add a desktop
    shortcut" puts Play @TITLE@ on your desktop.
@@ -63,7 +64,8 @@ Settings and saves
 ------------------
 Settings and saves are kept in %LOCALAPPDATA%\qilin\@GAME@, with the folder you chose and the
 build's cache of compiled files (build-cache). The game's log is there too.
-TOAD_SAVE_DIR, if set, names another folder for them.
+TOAD_SAVE_DIR (or else QILIN_SAVE_DIR, which the launcher
+sets), if set, names another folder for them.
 
 
 What's in here

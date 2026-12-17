@@ -24,13 +24,14 @@ VkShaderModule module(const qilin::host::Gpu& gpu, std::span<const uint32_t> wor
     return m;
 }
 
-VkSamplerAddressMode wrap(uint32_t w) {
+VkSamplerAddressMode wrap(uint32_t w, bool mirror_clamp) {
     switch (w) {
         case 1: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
-        case 2:
-        case 3:
+        case 2:  // MIRROR_CLAMP, MIRROR_CLAMP_TO_EDGE, MIRROR_CLAMP_TO_BORDER: mirrored once, then clamped (the
+        case 3:  // border kinds to the edge: Vulkan has no mirror-to-border); repeated mirrors where the device can't
         case 4:
-        case 6: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;  // (mirror-clamp needs a feature the device lacks)
+            return mirror_clamp ? VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+        case 6: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
         case 5: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
         default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     }
@@ -165,7 +166,9 @@ VkSampler Replayer::sampler(const SamplerDesc& d) {
     ci.magFilter = d.mag_filter == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     ci.minFilter = (m == 1 || m == 3 || m == 5) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     ci.mipmapMode = (m == 4 || m == 5) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    ci.addressModeU = wrap(d.wrap_s), ci.addressModeV = wrap(d.wrap_t), ci.addressModeW = wrap(d.wrap_r);
+    const bool mirror_clamp = gpu_.mirror_clamp_to_edge;
+    ci.addressModeU = wrap(d.wrap_s, mirror_clamp), ci.addressModeV = wrap(d.wrap_t, mirror_clamp),
+    ci.addressModeW = wrap(d.wrap_r, mirror_clamp);
     const float max_bias = gpu_.properties.limits.maxSamplerLodBias;
     ci.mipLodBias = std::clamp(d.lod_bias, -max_bias, max_bias);
     // The override raises mipmapped samplers' anisotropy (not depth-compare ones: shadow maps keep their own).

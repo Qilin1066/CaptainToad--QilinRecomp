@@ -27,12 +27,26 @@ struct StreamLock {
     explicit operator bool() const { return stream != nullptr; }
 };
 size_t frames_of(double ms, unsigned rate) { return static_cast<size_t>(ms * double(rate) / 1000.0); }
+// SDL_EVENT_AUDIO_DEVICE_REMOVED: SDL keeps a removed device's streams going (a "zombie" that takes the sound and
+// drops it) and says so only with this event, which may come on any thread: it only sets flags here.
+bool SDLCALL removal_watch(void* self, SDL_Event* event) {
+    if (event->type == SDL_EVENT_AUDIO_DEVICE_REMOVED && !event->adevice.recording)
+        static_cast<AudioOut*>(self)->device_removed(event->adevice.which);
+    return true;
+}
 }  // namespace
 
 AudioOut::AudioOut(std::string device, unsigned latency_ms)
     : device_(std::move(device)), latency_ms_(std::clamp(latency_ms, kLeastLatencyMs, kMostLatencyMs)) {
     rate_ = 32000;
+    (void)SDL_AddEventWatch(removal_watch, this);
     (void)try_open();
+}
+
+void AudioOut::device_removed(uint32_t which) {
+    if (which == 0 || which != stream_device_.load(std::memory_order_acquire)) return;
+    if (!failed_.exchange(true, std::memory_order_acq_rel))
+        std::fprintf(stderr, "%s: sound: the output device was disconnected: reopening playback\n", g_program_name);
 }
 
 std::vector<std::string> AudioOut::playback_devices() {
@@ -51,6 +65,7 @@ std::vector<std::string> AudioOut::playback_devices() {
 
 void AudioOut::close() {
     callback_stream_.store(nullptr, std::memory_order_release);
+    stream_device_.store(0, std::memory_order_release);
     // The callback never takes device_mutex_, so joining it here cannot
     // invert the public-method lock order (device mutex -> SDL stream).
     if (stream_) SDL_DestroyAudioStream(stream_);
@@ -121,6 +136,7 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream) {
     callback_stream_.store(nullptr, std::memory_order_release);
     if (stream_) SDL_DestroyAudioStream(stream_);
     stream_ = stream;
+    stream_device_.store(SDL_GetAudioStreamDevice(stream_), std::memory_order_release);
     queue_.clear();
     SDL_AudioSpec device{};
     int piece = 0;
@@ -207,7 +223,11 @@ bool AudioOut::try_open() {
     return true;
 }
 
-AudioOut::~AudioOut() { const std::lock_guard lock(device_mutex_); close(); }
+AudioOut::~AudioOut() {
+    SDL_RemoveEventWatch(removal_watch, this);
+    const std::lock_guard lock(device_mutex_);
+    close();
+}
 
 // The device's thread: SDL needs `bytes` more of the stream's own format.
 void AudioOut::feed(SDL_AudioStream* stream, int bytes) {

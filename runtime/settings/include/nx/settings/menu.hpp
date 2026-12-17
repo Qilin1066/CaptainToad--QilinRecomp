@@ -53,6 +53,11 @@ public:
     // Once per pass of the main loop, after the display's poll.
     void tick();
     bool quit_requested() const { return quit_; }
+    // Leaving (the window closed, or the menu's Quit) with the menu open: its changes are saved as its close saves
+    // them, or that visit's changes were lost.
+    void save_if_open() {
+        if (open_) save();
+    }
     // Whether the bindings changed since the last call (the program's Remapper looks them up again).
     bool take_controls_changed();
     // Said in the hint's place for a while, and in the menu (the settings file's mistakes at start).

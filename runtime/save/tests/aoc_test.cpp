@@ -25,6 +25,10 @@
 
 namespace fs = std::filesystem;
 
+namespace nx {
+bool fs_wait_idle(int ms);  // hle_fs.cpp
+}
+
 namespace {
 
 int failures = 0;
@@ -75,6 +79,9 @@ const char* const kMountSave = "_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE";
 const char* const kCommit = "_ZN2nn2fs14CommitSaveDataEPKc";
 const char* const kCreate = "_ZN2nn2fs10CreateFileEPKcl";
 const char* const kWrite = "_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE";
+const char* const kFlush = "_ZN2nn2fs9FlushFileENS0_10FileHandleE";
+const char* const kSetSize = "_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl";
+constexpr uint32_t kOutOfRange = 2 | (3005 << 9);
 
 // listupAocCountent: CountAddOnContent, then ListAddOnContent(list, 0, count).
 std::vector<int32_t> listup() {
@@ -259,6 +266,23 @@ void saves(const fs::path& root) {
           "save: the commit kept");
     hle(kUnmount, {addr("save")});
     check(host_save(data) == "third!", "save: on disk");
+
+    // A write with the flush option, FlushFile and SetFileSize answer success when the disk takes them; a negative
+    // size is out of range (not a huge file); and nothing is left mid-call for the window's close to wait on.
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0, "save: mounted for the flushes");
+    uint64_t handle = 0;
+    check(hle(kOpen, {addr(&handle), addr("save:/GameData.bin"), 2 | 4}) == 0, "flush: opened for writing");
+    const uint32_t flush = 1;
+    const std::string text = "flushed";
+    check(hle(kWrite, {handle, 0, addr(text.data()), text.size(), addr(&flush)}) == 0, "flush: a write with the flush option");
+    check(hle(kFlush, {handle}) == 0, "flush: FlushFile");
+    check(uint32_t(hle(kSetSize, {handle, uint64_t(-1)})) == kOutOfRange, "flush: SetFileSize(-1) is out of range");
+    check(hle(kSetSize, {handle, 4}) == 0, "flush: SetFileSize(4)");
+    hle(kClose, {handle});
+    check(read_file("save:/GameData.bin") == "flus", "flush: the write and the new size read back");
+    check(hle(kCommit, {addr("save")}) == 0 && host_save(data) == "flus", "flush: committed");
+    check(nx::fs_wait_idle(100), "flush: no file call left going");
+    hle(kUnmount, {addr("save")});
 }
 
 int real(const fs::path& folder) {

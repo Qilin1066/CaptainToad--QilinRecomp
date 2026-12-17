@@ -264,6 +264,9 @@ public:
     void set_paused(bool paused);
     // Tests: the device stops asking for sound, as an unplugged one does (the object isn't told).
     void stop_device_for_test();
+    // SDL removed device `which` (its event watch, any thread): if the stream plays on it, the stream is opened
+    // again at the next push, on the system's default (Toy Commander's).
+    void device_removed(uint32_t which);
     // Tests: playing on the device asked for by name (not the system's default).
     bool on_named_device_for_test() const { const std::lock_guard lock(device_mutex_); return stream_ && using_named_device_; }
     // Tests: the queue's limits set for a device that takes `period_ms` at a time, as after SDL moved
@@ -313,6 +316,9 @@ private:
     std::chrono::steady_clock::time_point fed_at_{}, pushed_at_{};
     std::chrono::steady_clock::time_point period_read_at_{};  // push's last look at the device's period
     std::atomic<bool> failed_{false};
+    // The device the stream plays on (SDL's id; 0 with none). A device chosen by name and unplugged goes on taking
+    // the sound and dropping it (SDL's zombie device), so its callback never stops: SDL says so only by an event.
+    std::atomic<uint32_t> stream_device_{0};
     std::atomic<uint32_t> open_failures_{0}, recoveries_{0};
     std::atomic<uint64_t> outage_us_{0};
 
