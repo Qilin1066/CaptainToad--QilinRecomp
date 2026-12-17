@@ -143,6 +143,8 @@ final class DeviceBuild {
         process.environment().put("QILIN_PYTHON", tool(context, "qilin_python").getPath());
         process.environment().put("QILIN_PYTHON_HOME", python.toString());
         process.environment().put("QILIN_SHADER_TRANSLATOR", tool(context, "qilin_shader_xlate").getPath());
+        // Nothing to read: a program that reads its input ends at once instead of waiting for ever.
+        process.redirectInput(ProcessBuilder.Redirect.from(new File("/dev/null")));
         process.redirectErrorStream(true);
         process.redirectOutput(ProcessBuilder.Redirect.appendTo(log(context)));
         Files.write(log(context).toPath(), ("\n" + stage + "\n").getBytes(StandardCharsets.UTF_8),

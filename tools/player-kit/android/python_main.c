@@ -11,6 +11,9 @@ int main(int argc, char **argv) {
 
     PyConfig config;
     PyConfig_InitIsolatedConfig(&config);
+    // The isolated configuration leaves the command line unparsed: without this, qilin's
+    // `-I -c <program>` was only sys.argv, and Python read its program from standard input.
+    config.parse_argv = 1;
     PyStatus status = PyConfig_SetBytesString(&config, &config.home, home);
     if (!PyStatus_Exception(status))
         status = PyConfig_SetBytesString(&config, &config.program_name, argv[0]);
