@@ -428,6 +428,19 @@ KThread::~KThread() {
     if (!started || exited) tls_pool().release({tls, tls_block});
 }
 
+// Threads running on a host thread, held from StartThread to their end (g_k): the game may close a thread's handle
+// while it runs (a detached thread), which freed the KThread its host thread still ran on.
+static std::unordered_map<const KThread*, std::shared_ptr<KThread>> g_running;
+
+// g_k held. The last reference may be what's returned: drop it after g_k.
+static std::shared_ptr<KThread> stop_running(const KThread* t) {
+    const auto it = g_running.find(t);
+    if (it == g_running.end()) return {};
+    std::shared_ptr<KThread> kept = std::move(it->second);
+    g_running.erase(it);
+    return kept;
+}
+
 static void thread_main(void* p) {
     KThread* t = static_cast<KThread*>(p);
     t_self = t;
@@ -438,10 +451,15 @@ static void thread_main(void* p) {
     sched::enter(*t);
     call(t->ctx, t->entry);
     // Returning from the entry point is like svcExitThread.
-    std::lock_guard lk(g_k);
-    t->exited = true;
-    notify_thread_exit(*t);
-    sched::leave(*t);
+    std::shared_ptr<KThread> kept;
+    {
+        std::lock_guard lk(g_k);
+        t->exited = true;
+        notify_thread_exit(*t);
+        sched::leave(*t);
+        kept = stop_running(t);
+    }
+    t_self = nullptr;
 }
 
 static std::shared_ptr<KThread> new_thread(uint64_t entry, uint64_t arg, uint64_t sp, int prio, int core) {
@@ -569,6 +587,10 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
                 break;
             }
             t->started = true;
+            {
+                std::lock_guard lk(g_k);
+                g_running[t.get()] = t;
+            }
             sched::start(*t);  // (a replay: its turn comes after the threads already waiting for one)
             plat::start_thread(thread_main, t.get(), 64ull << 20);  // host stack: recompiled calls nest deeply
             break;
@@ -577,11 +599,16 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             {
                 // The lock must be released before the host thread ends: pthread_exit runs no C++ destructors on
                 // macOS, so a lock_guard alive across it would keep the kernel locked for good.
-                std::lock_guard lk(g_k);
-                t_self->exited = true;
-                notify_thread_exit(*t_self);
-                sched::leave(*t_self);
-            }
+                std::shared_ptr<KThread> kept;
+                {
+                    std::lock_guard lk(g_k);
+                    t_self->exited = true;
+                    notify_thread_exit(*t_self);
+                    sched::leave(*t_self);
+                    kept = stop_running(t_self);
+                }
+                t_self = nullptr;
+            }  // (kept goes here: ExitThread and pthread_exit run no destructors)
             plat::exit_thread();
         }
         case 0x0B: {  // SleepThread(ns)
