@@ -229,7 +229,9 @@ VkRect2D Replayer::target_rect(int32_t x, int32_t y, uint32_t w, uint32_t h) con
 
 Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align) {
     Frame& f = *cur_;
-    size = std::max<VkDeviceSize>(size, 16);
+    // Whole 16-byte units: a descriptor's range is the slice's size rounded up to 16 (write_buffer), which must stay
+    // within the buffer (VUID-VkDescriptorBufferInfo-range-00342) at a chunk's end or in a buffer of its own.
+    size = std::max<VkDeviceSize>((size + 15) / 16 * 16, 16);
     if (size > kChunk / 2) {
         f.big.push_back(spare_buffer(f.big_spare, size, kUploadUsage));
         const PoolBuffer& b = f.big.back();
