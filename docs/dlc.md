@@ -98,7 +98,9 @@ Support`) and Linux (`$XDG_DATA_HOME` for the yuzu family, `$XDG_CONFIG_HOME` fo
 
 Saves are listed with confirmed ones first, valid ones first, then the most recently written. The first start asks
 once (a message box, `nx::save::message_box_chooser`, or `TOAD_IMPORT_SAVE=1|<n>` without one; `TOAD_IMPORT_SAVE=0`
-skips the search); `<data folder>/save-import.txt` records that it asked. It never asks when a save is already there.
+skips the search); `<data folder>/save-import.txt` records the answer. A start that couldn't ask (no message box
+shown, a headless run without `TOAD_IMPORT_SAVE`) records nothing, so the next start asks. It never asks when a save is
+already there.
 
 An import backs up the existing save to `<data folder>/save-backup-<date>-<time>` before publishing the incoming copy.
 If the final swap is interrupted, the next launch finishes it. The emulator's save is only read.
