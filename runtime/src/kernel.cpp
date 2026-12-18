@@ -139,6 +139,13 @@ static void hle_get_system_tick(CPU& c) {
 }
 NX_HLE("_ZN2nn2os13GetSystemTickEv", hle_get_system_tick);
 
+// now + ns, for a timed wait: a timeout so long it means "forever" (INT64_MAX ns, as a TimeSpan can say) would
+// overflow the clock's count and time out at once; a year is as good as forever here.
+static std::chrono::steady_clock::time_point steady_after(int64_t ns) {
+    constexpr int64_t kYear = 365ll * 24 * 3600 * 1'000'000'000ll;
+    return std::chrono::steady_clock::now() + std::chrono::nanoseconds(std::min(ns, kYear));
+}
+
 // ---- waiting --------------------------------------------------------------------------------------------------
 
 // Wait (with g_k held) until `self->wake` or timeout (ns, <0 = forever). Returns false on timeout.
@@ -151,7 +158,7 @@ static bool block(std::unique_lock<std::recursive_mutex>& lk, KThread* self, int
         self->cv.wait(lk, [&] { return self->wake; });
         return true;
     }
-    auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns);
+    auto until = steady_after(timeout_ns);
     return self->cv.wait_until(lk, until, [&] { return self->wake; });
 }
 
@@ -372,7 +379,7 @@ static uint32_t svc_wait_synchronization(CPU& c, uint64_t handles, int32_t count
             if (objs[i]->signaled()) return i;
         return -1;
     };
-    auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout < 0 ? 0 : timeout);
+    auto until = steady_after(timeout < 0 ? 0 : timeout);
     const uint64_t deadline = sched::deadline_after(timeout);
     KThread* self = t_self;
     self->wait_handles.clear();
@@ -702,6 +709,12 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             break;
         }
         case 0x26:  // Break(reason, arg, size)
+            // Bit 31: a notification only (the SDK's diagnostics, nn::ro): the kernel returns, as with no debugger.
+            if (c.x[0] & 0x80000000u) {
+                log("svcBreak(%llx) notification from %s", (unsigned long long)c.x[0], describe(c.x[30]).c_str());
+                c.x[0] = 0;
+                break;
+            }
             if (c.x[2] == 4 && c.x[1]) {
                 uint32_t r = ld<uint32_t>(c.x[1]);
                 log("abort with Result %#x (module %u, description %u)", r, r & 0x1FF, (r >> 9) & 0x1FFF);

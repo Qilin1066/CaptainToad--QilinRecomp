@@ -55,6 +55,8 @@ int64_t file_size(FILE* f);
 // unknown) and the host instruction address. It should report and end the process.
 using FaultFn = void (*)(uint64_t address, uint64_t host_pc);
 void set_fault_handler(FaultFn fn);
+// A spare stack for that report when the thread's own has overflowed (start_thread's threads get one).
+void prepare_fault_stack();
 
 // ---- output ----
 void log_line(const char* line);  // stderr (and the debugger on Windows)

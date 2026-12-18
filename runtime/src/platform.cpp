@@ -44,6 +44,34 @@
 
 namespace nx::plat {
 
+// Room for the fault handler once a thread's stack has overflowed (deep recursion in the game's code): without it
+// the report of the overflow overflows again and the game ends with nothing in its log. Each thread start_thread
+// starts, and the thread that sets the handler.
+void prepare_fault_stack() {
+#if defined(_WIN32)
+    ULONG reserve = 64u << 10;
+    SetThreadStackGuarantee(&reserve);
+#else
+    struct AltStack {
+        stack_t s{};
+        AltStack() {
+            s.ss_size = 64u << 10;
+            s.ss_sp = std::malloc(s.ss_size);
+            if (s.ss_sp && sigaltstack(&s, nullptr) != 0) std::free(s.ss_sp), s.ss_sp = nullptr;
+        }
+        ~AltStack() {
+            if (!s.ss_sp) return;
+            stack_t off{};
+            off.ss_flags = SS_DISABLE;
+            sigaltstack(&off, nullptr);
+            std::free(s.ss_sp);
+        }
+    };
+    thread_local AltStack stack;
+    (void)stack;
+#endif
+}
+
 #if defined(_WIN32)
 
 bool reserve(uint64_t addr, uint64_t size) {
@@ -227,6 +255,7 @@ struct Start {
 DWORD WINAPI thread_entry(LPVOID p) {
     Start s = *static_cast<Start*>(p);
     delete static_cast<Start*>(p);
+    prepare_fault_stack();
     s.fn(s.arg);
     return 0;
 }
@@ -306,7 +335,10 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
 
 void set_fault_handler(FaultFn fn) {
     g_fault = fn;
-    AddVectoredExceptionHandler(0, on_exception);
+    // The last chance, not a vectored handler: those see every first-chance exception in the process, so one a
+    // graphics driver or a system library raises and handles itself ended the game as a "FAULT".
+    SetUnhandledExceptionFilter(on_exception);
+    prepare_fault_stack();
 }
 
 void log_line(const char* line) {
@@ -465,6 +497,7 @@ struct Start {
 void* thread_entry(void* p) {
     Start s = *static_cast<Start*>(p);
     delete static_cast<Start*>(p);
+    prepare_fault_stack();
     s.fn(s.arg);
     return nullptr;
 }
@@ -563,6 +596,7 @@ void set_fault_handler(FaultFn fn) {
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(s, &sa, nullptr);
+    prepare_fault_stack();
 }
 
 void log_line(const char* line) { std::fprintf(stderr, "%s\n", line); }

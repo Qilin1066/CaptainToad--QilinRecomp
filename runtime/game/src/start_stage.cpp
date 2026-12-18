@@ -196,7 +196,8 @@ bool find_row(uint64_t holder, CourseRow& out) {
         return false;
     }
     if (row->type == kCoursePicture) {  // StageScene would find no stage archive and fault
-        log("start-stage: %s is a picture (a page of the book), not a stage; the game's own start", row->name);
+        log("start-stage: %s is a picture (a page of the book), not a stage; the game's own start",
+            row->name ? row->name : "?");
         return false;
     }
     out = *row;

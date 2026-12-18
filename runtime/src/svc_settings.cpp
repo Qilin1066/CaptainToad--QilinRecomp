@@ -29,6 +29,9 @@ using lang::switch_language;
 
 std::mutex g_lock;
 std::string g_language;  // set_language's; empty: TOAD_LANGUAGE or the host's
+// set_language called (the settings, which have already taken TOAD_LANGUAGE under the command line): its "auto" is
+// the computer's language, not TOAD_LANGUAGE's again (--language auto, or Auto in the menu, kept the variable's).
+bool g_language_set = false;
 
 uint64_t code_of(const std::string& lang) {
     uint64_t code = 0;
@@ -98,14 +101,17 @@ ServiceRegistrar r_set("set", [] { return settings_service("set"); });
 void set_language(const std::string& code) {
     std::lock_guard lk(g_lock);
     g_language = code.empty() || code == "auto" ? std::string() : switch_language(code);
+    g_language_set = true;
 }
 
 std::string language() {
+    bool set = false;
     {
         std::lock_guard lk(g_lock);
         if (!g_language.empty()) return g_language;
+        set = g_language_set;
     }
-    if (const char* e = std::getenv("TOAD_LANGUAGE"); e && *e) return switch_language(e);
+    if (const char* e = std::getenv("TOAD_LANGUAGE"); !set && e && *e) return switch_language(e);
     static const std::string host = switch_language(host_locale());
     return host;
 }
