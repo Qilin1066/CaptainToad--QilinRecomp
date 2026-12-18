@@ -33,6 +33,7 @@
 
 #include <nx/audio/hle.h>
 #include <qilin/host/audio.hpp>
+#include <SDL3/SDL_hints.h>
 #endif
 #if TOAD_SETTINGS_APPLY
 #include <SDL3/SDL_video.h>
@@ -217,7 +218,7 @@ void host_loop(const HostOptions& options) {
         base = settings::default_settings();
     } else {
         settings::Loaded loaded = settings::load_settings(qilin::native_path(options.data));
-        for (const std::string& line : loaded.log) log("settings: %s", line.c_str());
+        for (const std::string& line : loaded.log) log("%s", line.c_str());  // (each says settings: itself)
         errors.insert(errors.end(), loaded.problems.begin(), loaded.problems.end());
         base = std::move(loaded.settings);
         writable = loaded.writable;
@@ -239,6 +240,9 @@ void host_loop(const HostOptions& options) {
         o.fullscreen = started.fullscreen, o.monitor = started.monitor;
         if (!replaying && writable) o.controller_history = qilin::native_path(options.data) / "controller-paths";
     }
+    // The settings' graphics device (the menu's choice, from the next start): nothing passed it on, so every start
+    // took the best-scored device whatever was chosen. (A replay keeps the defaults: the best one.)
+    qilin::host::Gpu::prefer(started.gpu);
 #endif
     qilin::host::Display display(o);
 #if TOAD_SETTINGS_APPLY && TOAD_RENDER
@@ -280,6 +284,9 @@ void host_loop(const HostOptions& options) {
     // The output can be opened again on another device or with another latency (the settings menu) while the pump
     // pushes to it: under audio_lock, which the pump's push holds.
     static std::mutex audio_lock;
+    // A run with no window (a replay's checks, a test) plays no sound on the computer's speakers: SDL's dummy
+    // output, at the same pace. SDL_AUDIO_DRIVER in the environment still chooses (a hint doesn't override it).
+    if (o.headless) SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
 #if TOAD_SETTINGS_APPLY
     static auto audio_out = std::make_unique<qilin::host::AudioOut>(started.sound_device, started.sound_latency_ms);
 #else
@@ -353,6 +360,12 @@ void host_loop(const HostOptions& options) {
             latency_ms);
     };
 #endif
+    // The refresh the frame caps were last given, with the settings that went with it: the main loop gives pacing the
+    // display's refresh again when it changes (the window dragged to another monitor, F11 to a full screen at another
+    // rate, the menu's Display moving it), which only a change of settings did before.
+    static std::mutex paced_lock;
+    static float paced_hz = 0.0f;
+    static bool paced_vsync = true, paced_vrr = false, paced = false;
     hooks.host = [&display](const settings::Settings& edited) {
         settings::Settings s = edited;
         if (fsr3_config().enabled()) {
@@ -367,7 +380,11 @@ void host_loop(const HostOptions& options) {
 #endif
         // The display's refresh for the frame caps' grid, and how far ahead the game may run of it.
         const float hz = display.refresh_rate();
-        pacing::set_display(pacing::Rate{uint32_t(std::lround(double(hz) * 1000.0)), 1000}, s.vsync, s.variable_refresh);
+        {
+            std::lock_guard lk(paced_lock);
+            paced_hz = hz, paced_vsync = s.vsync, paced_vrr = s.variable_refresh, paced = true;
+            pacing::set_display(pacing::Rate{uint32_t(std::lround(double(hz) * 1000.0)), 1000}, s.vsync, s.variable_refresh);
+        }
         render::set_frames_ahead(pacing::frames_ahead(s.vsync, s.low_latency));
         render::set_present_at_flip(!s.vsync || s.variable_refresh);  // (FIFO vsync paces the frames itself)
         render::set_anisotropy(float(s.anisotropic_filtering ? s.anisotropic_filtering : 1));
@@ -379,6 +396,7 @@ void host_loop(const HostOptions& options) {
 #endif
     };
     settings::set_hooks(std::move(hooks));
+    settings::set_largest_image(display.gpu().properties.limits.maxImageDimension2D);
     const auto window_size = [&display](unsigned& w, unsigned& h) {
         int iw = 0, ih = 0;
         auto* window = static_cast<SDL_Window*>(display.sdl_window());
@@ -404,13 +422,19 @@ void host_loop(const HostOptions& options) {
     }
     bool focused = display.focused();
     settings::apply_settings(started, settings::Apply::startup);  // before the game boots
+    // (apply's focus starts as focused: a window that starts without it, the player clicking elsewhere during the
+    // start, was never muted by mute_unfocused until it had gained and lost the focus once.)
+    settings::set_focused(focused);
 #endif
 #if TOAD_SETTINGS_MENU
     std::unique_ptr<settings::Menu> menu;
     if (!o.headless && !replaying) {
         menu = std::make_unique<settings::Menu>(display, base, overrides, qilin::native_path(options.data),
                                                 settings::Menu::Game{}, writable);
-        for (const std::string& e : errors) menu->notify(e);
+        // One banner (each notify replaces the last): every mistake said, not only the last one.
+        std::string said;
+        for (const std::string& e : errors) said += (said.empty() ? "" : "\n") + e;
+        if (!said.empty()) menu->notify(said);
     }
 #endif
 #if TOAD_HID
@@ -481,6 +505,14 @@ void host_loop(const HostOptions& options) {
         if (unsigned w = 0, h = 0; window_size(w, h) && (w != window_w || h != window_h))
             settings::set_window(window_w = w, window_h = h);
         if (const bool f = display.focused(); f != focused) settings::set_focused(focused = f);
+        if (const float hz = display.refresh_rate(); hz > 0.0f) {
+            std::lock_guard lk(paced_lock);
+            if (paced && hz != paced_hz) {
+                paced_hz = hz;
+                pacing::set_display(pacing::Rate{uint32_t(std::lround(double(hz) * 1000.0)), 1000}, paced_vsync, paced_vrr);
+                log("host: the display's refresh is now %.2f Hz", double(hz));
+            }
+        }
 #endif
 #if TOAD_HID
         if (!replaying) pads.sample(display, remap, menu_open);

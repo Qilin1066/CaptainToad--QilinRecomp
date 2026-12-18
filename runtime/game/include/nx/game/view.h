@@ -118,12 +118,18 @@ inline int32_t scene_buffer_size(int32_t game, uint32_t native, uint32_t frame) 
 
 // The largest scale (at most `scale`, in steps of 1%) whose docked plan for `display_aspect` needs at most `pool`
 // bytes of effect textures.
-inline float scale_for_pool(float display_aspect, float scale, uint64_t pool) {
+// Whether a frame buffer of plan `p` can be had: its effect textures within `pool`, and each side within the
+// graphics card's largest image (`largest`, maxImageDimension2D; 0: not known). Past it the card can't make the
+// frame buffer at all (a phone's 8192 at 400% of a 2400x1080 screen, a 32:9 4K monitor's 7680x2160 x3 on 16384).
+inline bool plan_fits(const DisplayPlan& p, uint64_t pool, uint32_t largest) {
+    return texture_pool_for(p.width, p.height) <= pool && (!largest || (p.width <= largest && p.height <= largest));
+}
+
+inline float scale_for_pool(float display_aspect, float scale, uint64_t pool, uint32_t largest = 0) {
     scale = std::clamp(scale, 0.25f, kMaxScale);
     for (int pct = int(std::lround(scale * 100.0f)); pct > 100; --pct) {
         const float s = std::min(scale, float(pct) / 100.0f);
-        const DisplayPlan p = plan_display(display_aspect, s);
-        if (texture_pool_for(p.width, p.height) <= pool) return s;
+        if (plan_fits(plan_display(display_aspect, s), pool, largest)) return s;
     }
     return std::min(scale, 1.0f);
 }
@@ -138,7 +144,8 @@ struct ScalePick {
     float asked = 1.0f;   // the factor asked for (whole: rounded)
     bool limited = false; // the pool allowed less than asked
 };
-inline ScalePick pick_scale(float display_aspect, uint32_t picture_height, float factor, bool whole, uint64_t pool) {
+inline ScalePick pick_scale(float display_aspect, uint32_t picture_height, float factor, bool whole, uint64_t pool,
+                            uint32_t largest = 0) {
     const float base = picture_height ? float(picture_height) / float(kDockedHeight) : 1.0f;
     ScalePick r;
     factor = std::clamp(factor, 0.25f, kMaxScale / base);
@@ -148,14 +155,13 @@ inline ScalePick pick_scale(float display_aspect, uint32_t picture_height, float
         int k = asked;
         while (k > 1 && base * float(k) > kMaxScale) --k;
         for (; k > 1; --k) {
-            const DisplayPlan p = plan_display(display_aspect, base * float(k));
-            if (texture_pool_for(p.width, p.height) <= pool) break;
+            if (plan_fits(plan_display(display_aspect, base * float(k)), pool, largest)) break;
         }
         r.factor = float(k);
         r.scale = base * float(k);
     } else {
         r.asked = factor;
-        r.scale = scale_for_pool(display_aspect, base * factor, pool);
+        r.scale = scale_for_pool(display_aspect, base * factor, pool, largest);
         r.factor = r.scale / base;
     }
     r.limited = r.factor < r.asked - 0.005f;

@@ -26,6 +26,7 @@
 #include "nx/game/samplers.h"
 #include "nx/game/view.h"
 #include "nx/pacing/pacing.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace nx::game {
 
@@ -574,7 +575,7 @@ uint64_t g_exp_heap_create = 0, g_safe_string_vtable = 0;
 // come once the window is full screen, settings.cpp's display_aspect_of), and a scale the largest pool allows.
 uint64_t pool_wanted(const Settings& s) {
     const float aspect = s.display_aspect > kAspect169 * 1.01f ? s.display_aspect * 1.03f : s.display_aspect;
-    const ScalePick k = pick_scale(aspect, s.picture_height, s.render_scale, s.whole_factor, kMaxTexturePool);
+    const ScalePick k = pick_scale(aspect, s.picture_height, s.render_scale, s.whole_factor, kMaxTexturePool, s.largest_image);
     const DisplayPlan p = plan_display(aspect, k.scale);
     return texture_pool_for(p.width, p.height);
 }
@@ -662,7 +663,7 @@ void hook_dta_initialize(CPU& c) {
 // could not be grown, to kMaxTexturePool's: the game's own behaviour otherwise). Said once when it is limited.
 DisplayPlan display_plan(const Settings& s) {
     const uint64_t pool = g_pool_heap ? g_pool_bytes : kMaxTexturePool;
-    const ScalePick k = pick_scale(s.display_aspect, s.picture_height, s.render_scale, s.whole_factor, pool);
+    const ScalePick k = pick_scale(s.display_aspect, s.picture_height, s.render_scale, s.whole_factor, pool, s.largest_image);
     const DisplayPlan plan = plan_display(s.display_aspect, k.scale);
     static bool said = false;
     if (!said) {
@@ -674,10 +675,10 @@ DisplayPlan display_plan(const Settings& s) {
                 s.picture_height, s.whole_factor ? " (whole, for integer scaling)" : "", plan.width, plan.height);
         if (k.limited)
             log("game: internal resolution x%.2f limited to x%.2f at this aspect (%.4f): the effect textures' memory "
-                "would need %llu MiB, %llu MiB there is",
+                "would need %llu MiB, %llu MiB there is; %ux%u, the graphics card's largest image side %u",
                 double(k.asked), double(k.factor), double(s.display_aspect > 0.0f ? s.display_aspect : kAspect169),
                 static_cast<unsigned long long>(texture_pool_for(want.width, want.height) >> 20),
-                static_cast<unsigned long long>(pool >> 20));
+                static_cast<unsigned long long>(pool >> 20), want.width, want.height, unsigned(s.largest_image));
     }
     return plan;
 }
@@ -926,8 +927,7 @@ SamplerMode sampler_mode() {
 }
 bool sampler_stats() {
     static const bool on = [] {
-        const char* e = std::getenv("TOAD_SAMPLER_STATS");
-        return (e && *e && *e != '0') || sampler_mode() == SamplerMode::Verify;
+        return qilin::rt::env_switch("TOAD_SAMPLER_STATS") || sampler_mode() == SamplerMode::Verify;
     }();
     return on;
 }

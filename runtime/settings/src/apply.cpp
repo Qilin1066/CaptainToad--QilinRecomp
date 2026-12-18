@@ -21,6 +21,7 @@ Settings g_applied = default_settings();
 bool g_started = false;           // apply_settings(startup) has run
 float g_window_aspect = 0.0f, g_window_height = 0.0f;  // 0: not known yet
 unsigned g_window_w = 0, g_window_h = 0;
+unsigned g_largest_image = 0;  // 0: not known
 bool g_focused = true;
 
 // The engine's settings: what it has now (fast forward is the program's, not the file's) with ours over it.
@@ -39,6 +40,7 @@ nx::game::Settings game_settings_of(const Settings& s, nx::game::Settings g) {
         g.render_scale = internal_scale_of(s, g_window_height);
         g.whole_factor = false;
     }
+    g.largest_image = g_largest_image;
     g.fov_scale = float(s.field_of_view) / 100.0f;
     g.hud = s.hud == Hud::centre ? nx::game::HudPlace::centre : nx::game::HudPlace::edges;
     g.shadow_scale = int(std::max(s.shadow_resolution, 100u) / 100u);
@@ -111,6 +113,12 @@ void set_window(unsigned width, unsigned height) {
     g_window_height = float(height);
     g_window_w = width, g_window_h = height;
     // (Any aspect: a preset close to the window's shape takes the window's exact one, settings.cpp.)
+    if (g_started) nx::game::set_settings(game_settings_of(g_applied, nx::game::settings()));
+}
+
+void set_largest_image(unsigned pixels) {
+    std::lock_guard lock(g_lock);
+    g_largest_image = pixels;
     if (g_started) nx::game::set_settings(game_settings_of(g_applied, nx::game::settings()));
 }
 

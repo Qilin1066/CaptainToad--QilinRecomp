@@ -30,6 +30,7 @@ struct Settings {
     uint32_t picture_height = 0;
     float render_scale = 1.0f;    // the docked frame buffer's height / picture_height (or / 1080)
     bool whole_factor = false;    // integer scaling: render_scale rounded to a whole number
+    uint32_t largest_image = 0;   // the graphics card's largest image side (0: not known): the frame buffer's bound
     float fov_scale = 1.0f;       // the 3D cameras' vertical field of view
     // Wider than 16:9: the HUD's sides at the screen's edges, or the whole HUD in the 16:9 middle. Any time.
     HudPlace hud = HudPlace::edges;

@@ -553,6 +553,18 @@ static void test_display() {
         check(near(pk.factor, 4.0f) && pp.width == 7680 && pp.height == 4320, "pick: 1920x1080 x4 fits");
         pk = pick_scale(0.0f, 0, 2.0f, false, kMaxTexturePool);
         check(near(pk.scale, 2.0f), "pick: no picture: the game's 1080 lines");
+        // The graphics card's largest image: a phone's 2400x1080 at 400% (9600 wide) on a card of 8192.
+        const float phone = 2400.0f / 1080.0f;
+        pk = pick_scale(phone, 1080, 4.0f, false, kMaxTexturePool, 8192);
+        pp = plan_display(phone, pk.scale);
+        check(pk.limited && pp.width <= 8192 && pp.height <= 8192 && pp.width > 8000, "pick: kept within 8192 (any factor)");
+        pk = pick_scale(phone, 1080, 4.0f, true, kMaxTexturePool, 8192);
+        pp = plan_display(phone, pk.scale);
+        check(near(pk.factor, 3.0f) && pk.limited && pp.width == 7200, "pick: whole x4 kept to x3 within 8192");
+        pk = pick_scale(phone, 1080, 4.0f, false, kMaxTexturePool, 16384);
+        check(near(pk.factor, 4.0f) && !pk.limited, "pick: 16384 holds it");
+        pk = pick_scale(phone, 1080, 4.0f, false, kMaxTexturePool, 0);
+        check(near(pk.factor, 4.0f), "pick: an unknown largest image limits nothing");
     }
     // The 3D scene's buffers follow the frame buffer, the game's dynamic resolution kept.
     check(scene_buffer_size(1920, 1920, 1920) == 1920 && scene_buffer_size(1080, 1080, 720) == 1080,

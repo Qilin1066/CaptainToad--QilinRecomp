@@ -188,6 +188,12 @@ int main() {
     apply_settings(w, Apply::change);
     set_window(2560, 1440);
     check(g_game.picture_height == 1440 && near(g_game.render_scale, 3.0), "300% of a 2560x1440 picture: x3");
+    check(g_game.largest_image == 0, "the graphics card's largest image: not known yet");
+    const int before_largest = g_game_sets;
+    set_largest_image(8192);
+    check(g_game_sets == before_largest + 1 && g_game.largest_image == 8192, "the card's largest image reaches the engine");
+    apply_settings(w, Apply::change);
+    check(g_game.largest_image == 8192, "and stays with later settings");
     w.internal_scale = 100;
     apply_settings(w, Apply::change);
     // A wide preset takes the window's exact shape when it is within 3% of it (a 3440x1440 display at 21:9).

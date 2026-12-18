@@ -37,6 +37,9 @@ void apply_settings(const Settings& s, Apply when = Apply::change);
 // The window's size in pixels changed (main thread, on its events). With aspect or internal resolution on auto the
 // engine is told again (it takes them at its next frame buffer set-up).
 void set_window(unsigned width, unsigned height);
+// The graphics card's largest image side (maxImageDimension2D), before apply_settings(startup): the internal
+// resolution is kept to frame buffers it can make.
+void set_largest_image(unsigned pixels);
 // The window gained or lost the focus: the volume again, muted while it's away with mute_unfocused.
 void set_focused(bool focused);
 // The settings last applied.

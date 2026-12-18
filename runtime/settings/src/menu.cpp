@@ -396,9 +396,12 @@ void Menu::tick() {
         const uint32_t held = display_.buttons_for_menu() & ~kMouseBits & ~display_.pad_state(-1).stick_buttons;
         const uint32_t fresh = held & ~capture_held_;
         capture_held_ &= held;  // let go, a button counts again
-        if (fresh && pad_button_name(lowest_bit(fresh))) {
-            bind({Binding::kPad, lowest_bit(fresh), {}});
-        }
+        // The lowest fresh button that has a name: one without (a host-only bit) is passed over, instead of
+        // standing first every frame so that a named button pressed with it was never taken.
+        uint32_t named = 0;
+        for (uint32_t rest = fresh; rest && !named; rest &= rest - 1)
+            if (pad_button_name(lowest_bit(rest))) named = lowest_bit(rest);
+        if (named) bind({Binding::kPad, named, {}});
     }
     // The mouse and the pad's navigation come back once the press that set a control is let go.
     if (wait_release_ && display_.buttons_for_menu() == 0) {
@@ -749,9 +752,19 @@ void Menu::display_page() {
             if (kScales[i] == s_.internal_scale) pick = int(i) + 1;
         std::array<std::string, std::size(kScales) + 1> names;
         names[0] = "Auto (the window's height)";
+        // Percent of the picture's size on the display, as the setting is: the sizes from the window's picture (a
+        // 2560x1440 one's 100% is 2560x1440, not the 1920x1080 it said), the Switch's own without a window.
+        unsigned pw = s_.mode == Mode::handheld ? 1280 : 1920, ph = s_.mode == Mode::handheld ? 720 : 1080;
+        if (auto* shown = static_cast<SDL_Window*>(display_.sdl_window()); shown) {
+            int sw = 0, sh = 0;
+            if (SDL_GetWindowSizeInPixels(shown, &sw, &sh) && sw > 0 && sh > 0) {
+                const PictureArea a = picture_area_of(effective(s_, overrides_), unsigned(sw), unsigned(sh));
+                if (a.width && a.height) pw = a.width, ph = a.height;
+            }
+        }
         for (size_t i = 0; i < std::size(kScales); ++i) {
             char text[48];
-            const unsigned w = s_.mode == Mode::handheld ? 1280 : 1920, h = s_.mode == Mode::handheld ? 720 : 1080;
+            const unsigned w = pw, h = ph;
             std::snprintf(text, sizeof text, "%u%% (%ux%u)", kScales[i], w * kScales[i] / 100, h * kScales[i] / 100);
             names[i + 1] = text;
         }
@@ -775,7 +788,8 @@ void Menu::display_page() {
             const float aspect = float(a.width) / float(a.height);
             const bool whole = e.scaling == host::Scaling::integer;
             const nx::game::ScalePick k = nx::game::pick_scale(aspect, a.height, internal_factor_of(e), whole,
-                                                               nx::game::kMaxTexturePool);
+                                                               nx::game::kMaxTexturePool,
+                                                               display_.gpu().properties.limits.maxImageDimension2D);
             const nx::game::DisplayPlan p = nx::game::plan_display(aspect, k.scale);
             ImGui::Text("x%.*f of the picture's %ux%u: %ux%u", whole ? 0 : 2, double(k.factor), a.width, a.height,
                         p.width, p.height);
