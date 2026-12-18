@@ -8,6 +8,7 @@
 #include <span>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -92,6 +93,11 @@ void log(const char* fmt, ...) {
         // The previous session's log is kept next to it: a problem report survives starting the game again.
         move_log(g_log_path, g_log_path + ".prev");
         g_log_file = plat::fopen_utf8(g_log_path, "w");
+        if (!g_log_file) {  // (said where it can be: a report without the log otherwise has no clue why)
+            const std::string why = "log: can't write " + g_log_path + " (" + std::strerror(errno) +
+                                    "): this run's log goes to the console only";
+            plat::log_line(why.c_str());
+        }
         g_log_open = std::move(g_log_path);
         g_log_path.clear();
         g_log_bytes = 0;
@@ -107,6 +113,11 @@ void log(const char* fmt, ...) {
             move_log(g_log_open, older);
             g_log_file = plat::fopen_utf8(g_log_open, "w");
             g_log_bytes = 0;
+            if (!g_log_file) {
+                const std::string why = "log: can't start " + g_log_open + " again after moving it to " + older +
+                                        ": the rest of this run's log goes to the console only";
+                plat::log_line(why.c_str());
+            }
             if (g_log_file) std::fprintf(g_log_file, "(the log goes on from %s)\n", older.c_str());
         }
     }

@@ -206,6 +206,10 @@ static void test_mistakes() {
     check(s.aspect == Aspect::r16_9, "the bad line is at its default");
     check(s.controls[kCtlA] == default_settings().controls[kCtlA], "a control with a bad input is left as it was");
     check(s.controls[kCtlB].size() == 1 && s.controls[kCtlB][0].key == "B", "the line after is read");
+    // A section header that lost its ']': said, and the settings under it still read (not reset to their defaults).
+    errors.clear();
+    s = parse_settings_keeping_going("[sound\nvolume = 40\n[display]\nframe_rate = 30\n", errors);
+    check(errors.size() == 1 && s.volume == 40 && s.frame_rate == FrameCap::fps30, "[sound without ']' still reads its settings");
     // A repeated input in one list is kept once.
     check(parse_settings("[controls]\na = key:X, key:X\n", s, error) && s.controls[kCtlA].size() == 1, "duplicates dropped");
 }
@@ -349,6 +353,15 @@ static void test_overrides() {
     check(!errs2.empty(), "a bad --language is said");
     check(errors.size() == 2, "a bad TOAD_SCALE and a --volume without a value are said");
     check(overridden(o, "frame_rate") && !overridden(o, "vsync"), "overridden() by key");
+    // --name=value is taken; an option missing its value leaves the next option alone; a misspelt one is said.
+    std::vector<std::string> errs4;
+    const Overrides eqs = parse_overrides({"--fps=144", "--aspect=21:9", "--trace", "--headless", "--game=x"}, nullptr, errs4);
+    check(errs4.empty() && eqs.frame_rate == FrameCap::fps144 && eqs.aspect == Aspect::r21_9, "--fps=144 and --aspect=21:9");
+    const Overrides next = parse_overrides({"--fps", "--fullscreen"}, nullptr, errs4);
+    check(errs4.size() == 1 && next.has_fullscreen && next.fullscreen && !next.has_frame_rate, "--fps --fullscreen keeps --fullscreen");
+    errs4.clear();
+    parse_overrides({"--fulscreen", "--windowed=1"}, nullptr, errs4);
+    check(errs4.size() == 2 && errs4[0].find("--fulscreen") != std::string::npos, "a misspelt option and a value on a flag are said");
 
     Settings base = default_settings();
     base.frame_rate = FrameCap::fps30;

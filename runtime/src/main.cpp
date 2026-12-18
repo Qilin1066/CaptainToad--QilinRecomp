@@ -6,6 +6,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -16,6 +17,7 @@
 
 #include <qilin/command_line.hpp>
 #include <qilin/path.hpp>
+#include <qilin/rt/file.hpp>
 #include <qilin/rt/options.hpp>
 #include <qilin/rt/report.hpp>
 #if TOAD_HAS_HOST
@@ -26,6 +28,8 @@
 
 #include <qilin/host/ios.hpp>
 #endif
+
+#include <SDL3/SDL_messagebox.h>
 
 #include "host_loop.hpp"
 #endif
@@ -291,11 +295,21 @@ static int game_main(int argc, char** argv) {
     const qilin::CommandLine args(argc, argv);
     std::string game;
     [[maybe_unused]] bool headless = false;
+    bool help = false, game_without_folder = false;
     for (int k = 1; k < args.count(); k++) {
         const std::string a(args.values()[k]);
-        if (a == "--game" && k + 1 < args.count()) game = args.values()[++k];
-        else if (a == "--trace") nx::g_trace = true;
-        else if (a == "--headless") headless = true;
+        if (a == "--game") {
+            if (k + 1 < args.count()) game = args.values()[++k];
+            else game_without_folder = true;
+        } else if (a.starts_with("--game=")) {
+            game = a.substr(7);
+        } else if (a == "--trace") {
+            nx::g_trace = true;
+        } else if (a == "--headless") {
+            headless = true;
+        } else if (a == "--help" || a == "-h" || a == "-?" || a == "/?") {
+            help = true;
+        }
     }
     if (const char* t = std::getenv("TOAD_TRACE"); t && *t == '1') nx::g_trace = true;
 #if defined(QILIN_IOS) && TOAD_HAS_HOST
@@ -310,9 +324,12 @@ static int game_main(int argc, char** argv) {
         if (!qilin::host::ios::ask("Captain Toad: Treasure Tracker", problem.c_str(), "Check again", "Quit")) return 1;
     }
 #endif
-    if (game.empty()) {
-        std::fprintf(stderr, "%s\n", qilin::rt::build());  // (the build first, as in the log)
-        std::fprintf(stderr,
+    if (game.empty() || help) {
+        // (--help asked for: on stdout, exit 0; otherwise a mistake: on stderr, exit 2)
+        FILE* to = help ? stdout : stderr;
+        std::fprintf(to, "%s\n", qilin::rt::build());  // (the build first, as in the log)
+        if (game_without_folder && !help) std::fprintf(to, "--game needs the game folder after it\n");
+        std::fprintf(to,
                      "usage: captaintoad --game <folder with layout.txt> [--trace] [--headless]\n"
                      "  for this run only: --fullscreen | --windowed, --docked | --handheld, --fps <30|60|120|144|240|"
                      "unlocked>,\n"
@@ -320,7 +337,7 @@ static int game_main(int argc, char** argv) {
                      "  --volume <0-100>, --stereo | --surround, --hud <edges|centre>, --shadows <100|200|400>,\n"
                      "  --language <auto|en-US|en-GB|fr|fr-CA|de|it|es|es-419|nl|pt|pt-BR|ru|ko|zh-Hans|zh-Hant|ja>\n"
                      "  (README, \"Playing\")\n");
-        return 2;
+        return help ? 0 : 2;
     }
     nx::Process& p = nx::process();
 #if TOAD_HAS_HOST
@@ -331,10 +348,24 @@ static int game_main(int argc, char** argv) {
     qilin::host::set_fatal_handler([](const char* message) { nx::fatal("%s", message); });
 #endif
     p.data = qilin::utf8_path(qilin::host::user_folder());
+#if !defined(QILIN_IOS)  // (an app runs once, in a container of its own)
+    // One copy of the game to a data folder (paths.hpp), before the log is turned over: a second (the launcher's
+    // Play pressed twice, a shortcut beside it) replaced the first's working save copy under it and emptied its log.
+    if (!qilin::host::lock_user_folder(3000)) {
+        const std::string text = "Captain Toad: Treasure Tracker is already running with the data folder " + p.data +
+                                 ". Close it first: two copies would overwrite each other's saves and settings.";
+        std::fprintf(stderr, "%s\ncaptaintoad: %s\n", qilin::rt::build(), text.c_str());
+        const char* env_headless = std::getenv("TOAD_HEADLESS");
+        if (!headless && !(env_headless && *env_headless == '1'))
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Captain Toad: Treasure Tracker", text.c_str(), nullptr);
+        return 3;
+    }
+#endif
 #else
-    const char* env = std::getenv("TOAD_SAVE_DIR");
-    if (!env || !*env) env = std::getenv("QILIN_SAVE_DIR");  // (the launcher's, as host/src/paths.cpp)
-    p.data = env && *env ? env : qilin::utf8_path(std::filesystem::current_path() / "captaintoad-data");
+    // (the wide environment on Windows, as host/src/paths.cpp: a folder named outside the ANSI code page)
+    std::filesystem::path env = qilin::rt::environment_path("TOAD_SAVE_DIR");
+    if (env.empty()) env = qilin::rt::environment_path("QILIN_SAVE_DIR");  // (the launcher's, as host/src/paths.cpp)
+    p.data = qilin::utf8_path(!env.empty() ? env : std::filesystem::current_path() / "captaintoad-data");
     std::error_code ec;
     std::filesystem::create_directories(qilin::native_path(p.data), ec);
 #endif
@@ -353,9 +384,7 @@ static int game_main(int argc, char** argv) {
             p.data.c_str());
     {
         // The shader pack is made beside the exefs (nvn_program.cpp opens it there): without it nothing is drawn.
-        std::filesystem::path exefs = qilin::native_path(p.exefs);
-        if (!exefs.has_filename()) exefs = exefs.parent_path();
-        const std::filesystem::path pack = exefs.parent_path() / "shaders.pack";
+        const std::filesystem::path pack = nx::shader_pack_path(p);
         std::error_code pack_ec;
         if (!std::filesystem::is_regular_file(pack, pack_ec)) {
             // In the log too (it is what a player sends with a report of a black window), not only on the console.
@@ -370,9 +399,16 @@ static int game_main(int argc, char** argv) {
     std::vector<std::string> host_args;
     for (int k = 1; k < args.count(); k++) host_args.emplace_back(args.values()[k]);
     // TOAD_WINDOW=<w>x<h>: the window's size in pixels (a headless run's pictures are this size too).
+    // Both numbers whole, from 64 to 16384 ("-1x-1" or "1280x720abc" are not a size): one that isn't is said.
     unsigned window_w = 0, window_h = 0;
-    if (const char* size = std::getenv("TOAD_WINDOW"); size && std::sscanf(size, "%ux%u", &window_w, &window_h) != 2)
-        window_w = window_h = 0;
+    if (const char* size = std::getenv("TOAD_WINDOW"); size && *size) {
+        const std::string_view text(size);
+        const size_t x = text.find_first_of("xX");
+        const auto w = x == std::string_view::npos ? std::nullopt : qilin::rt::parse_integer<unsigned>(text.substr(0, x));
+        const auto h = x == std::string_view::npos ? std::nullopt : qilin::rt::parse_integer<unsigned>(text.substr(x + 1));
+        if (w && h && *w >= 64 && *h >= 64 && *w <= 16384 && *h <= 16384) window_w = *w, window_h = *h;
+        else nx::log("TOAD_WINDOW=%s isn't <width>x<height> (64 to 16384 each, e.g. 1920x1080): left out", size);
+    }
     nx::host_loop({.headless = headless, .width = window_w, .height = window_h, .data = p.data, .args = host_args,
                    .start = start});
 #else

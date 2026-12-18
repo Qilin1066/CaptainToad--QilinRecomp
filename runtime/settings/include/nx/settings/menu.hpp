@@ -72,6 +72,7 @@ private:
     void apply_if_changed();
     void draw_menu();
     void controls_page();
+    void load_lists();
     void display_page();
     void sound_page();
     void console_page();

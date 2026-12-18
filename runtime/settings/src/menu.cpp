@@ -221,8 +221,12 @@ void Menu::apply_if_changed() {
     bool controls = false;
     for (unsigned c = 0; c < kControlCount; ++c) controls = controls || now.controls[c] != last_applied_.controls[c];
     controls_changed_ = controls_changed_ || controls;
+    // Full screen is pushed to the window only when the setting itself changed: the window's own state (F11 with
+    // --fullscreen or --windowed given, which the setting doesn't follow) isn't undone by another change.
+    Settings applied = now;
+    if (now.fullscreen == last_applied_.fullscreen) applied.fullscreen = display_.fullscreen();
     last_applied_ = now;
-    apply_settings(now, Apply::change);
+    apply_settings(applied, Apply::change);
 }
 
 bool Menu::handle(const void* event) {
@@ -370,7 +374,8 @@ void Menu::bind(const Binding& b) {
 void Menu::tick() {
     if (!ok_) return;
     // The window's full screen (F11, Alt+Enter, the window manager) is the setting's.
-    if (display_.take_fullscreen_changed() && !overridden(overrides_, "fullscreen")) {
+    if (display_.take_fullscreen_changed() && !overridden(overrides_, "fullscreen") &&
+        s_.fullscreen != display_.fullscreen()) {  // (the start's own switch to full screen rewrites nothing)
         s_.fullscreen = display_.fullscreen();
         last_applied_.fullscreen = s_.fullscreen;  // (already so: not applied again)
         save();
@@ -701,7 +706,17 @@ void Menu::controls_page() {
     ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F11 or Alt+Enter: full screen.");
 }
 
+// The monitors and sound devices, once a visit: for the Display page and the Sound page alike (loaded only on the
+// Display page, the Sound page's device list was empty until that page had been opened, and with Original ticked).
+void Menu::load_lists() {
+    if (lists_loaded_) return;
+    monitors_ = display_.monitors();
+    sound_devices_ = host::AudioOut::playback_devices();
+    lists_loaded_ = true;
+}
+
 void Menu::display_page() {
+    load_lists();
     bool original = bool(s_.enhanced_display);
     if (ImGui::Checkbox("Original", &original)) set_original_display(s_, original);
     if (original) {
@@ -710,11 +725,6 @@ void Menu::display_page() {
     }
     ImGui::Checkbox("Full screen", &s_.fullscreen);
     overridden_note("fullscreen");
-    if (!lists_loaded_) {
-        monitors_ = display_.monitors();
-        sound_devices_ = host::AudioOut::playback_devices();
-        lists_loaded_ = true;
-    }
     if (ImGui::BeginCombo("Display", s_.monitor.empty() ? "The main one" : s_.monitor.c_str())) {
         if (ImGui::Selectable("The main one", s_.monitor.empty())) s_.monitor.clear(), display_.move_to({});
         for (const std::string& m : monitors_)
@@ -851,6 +861,7 @@ void Menu::display_page() {
 }
 
 void Menu::sound_page() {
+    load_lists();
     percent("Volume", s_.volume, 0, 100);
     overridden_note("volume");
     ImGui::Checkbox("Mute when another window has the focus", &s_.mute_unfocused);

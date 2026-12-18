@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <iterator>
+#include <optional>
 #include <set>
 #include <system_error>
 
@@ -219,6 +220,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
     int legacy_smaa = -1;
     for (int n = 1; std::getline(in, line); ++n) {
         if (section == "?" && !trim(line).starts_with('[')) continue;
+        bool section_kept = false;
         auto new_key = seen.end();
         const auto one = [&]() -> bool {
             const auto fail = [&](const std::string& why) {
@@ -253,7 +255,16 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             line = trim(line);
             if (line.empty()) return true;
             if (line.front() == '[') {
-                if (line.back() != ']') return fail("a section is written [name]");
+                if (line.back() != ']') {
+                    // "[display" with its ']' lost: still that section (said, and written back whole), not every
+                    // setting under it skipped and reset.
+                    const std::string name = lower(trim(line.substr(1)));
+                    if (name == "display" || name == "console" || name == "controls" || name == "sound") {
+                        section = name;
+                        section_kept = true;
+                    }
+                    return fail("a section is written [name]");
+                }
                 section = lower(trim(line.substr(1, line.size() - 2)));
                 if (section != "display" && section != "console" && section != "controls" && section != "sound") {
                     if (version > kFormatVersion) {  // a newer build's: skipped, said once
@@ -469,7 +480,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             if (!keep_going) return false;
             if (new_key != seen.end()) seen.erase(new_key);  // a failed value does not block a valid later line
             // (A section that isn't one: what follows it belongs to none, until the next.)
-            if (trim(line).starts_with('[')) section = "?";
+            if (trim(line).starts_with('[') && !section_kept) section = "?";
         }
     }
     if (legacy_smaa >= 0 && !seen.contains("display.anti_aliasing"))
@@ -836,17 +847,38 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
             if (const char* e = getenv(var[0]); e && *e) take(var[1], e, std::string(var[0]) + "=" + e);
     }
     for (size_t i = 0; i < args.size(); ++i) {
-        const std::string& a = args[i];
-        const auto flag = [&](const char* what, const char* value) { take(what, value, a); };
+        // --fps=60 as --fps 60 (a common way to write it, which did nothing and said nothing).
+        std::string a = args[i];
+        std::optional<std::string> attached;
+        if (const size_t eq = a.find('='); a.starts_with("--") && eq != std::string::npos)
+            attached = a.substr(eq + 1), a.erase(eq);
+        const auto flag = [&](const char* what, const char* value) {
+            if (attached) errors.push_back(args[i] + ": " + a + " takes no value");
+            else take(what, value, a);
+        };
         const auto with_value = [&](const char* what) {
-            if (i + 1 >= args.size()) {
+            if (attached) {
+                take(what, *attached, args[i]);
+                return;
+            }
+            // (the next option isn't this one's value: --fps --fullscreen keeps --fullscreen)
+            if (i + 1 >= args.size() || args[i + 1].starts_with("--")) {
                 errors.push_back(a + " needs a value");
                 return;
             }
             const std::string v = args[++i];
             take(what, v, a + " " + v);
         };
+        if (a == "--game") {  // (the program's own: main.cpp's)
+            if (!attached) ++i;
+            continue;
+        }
+        if (a == "--trace" || a == "--headless") continue;
         if (a == "--fullscreen" || a == "--windowed") {
+            if (attached) {
+                errors.push_back(args[i] + ": " + a + " takes no value");
+                continue;
+            }
             o.has_fullscreen = true, o.fullscreen = a == "--fullscreen";
             o.said.push_back(a);
         } else if (a == "--handheld") flag("mode", "handheld");
@@ -862,6 +894,7 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
         else if (a == "--language") with_value("language");
         else if (a == "--hud") with_value("hud");
         else if (a == "--shadows") with_value("shadows");
+        else if (a.starts_with("-")) errors.push_back(args[i] + ": not an option of this game (README, \"Playing\")");
     }
     return o;
 }

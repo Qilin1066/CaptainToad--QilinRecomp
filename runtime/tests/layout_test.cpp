@@ -70,6 +70,11 @@ int main() {
     check(p.aoc.count(0x01009BF0072D5002ull) && p.aoc[0x01009BF0072D5002ull] == qilin::utf8_path(game / "aoc" / "other"),
           "an absolute path kept as it is");
 
+    // A path in quotes, as for a command line.
+    e = read(game, "exefs = \"exefs\"\nromfs = 'romfs'\n", p);
+    check(e.empty() && p.exefs == qilin::utf8_path(game / "exefs") && p.romfs == qilin::utf8_path(game / "romfs"),
+          "paths in quotes: " + e);
+
     // Each mistake: what is wrong, and where.
     e = read(game, "exefs = exefs\nromfs romfs\n", p);
     check(e == "layout.txt line 2: no '='", "no '=': " + e);
@@ -93,6 +98,17 @@ int main() {
     write(game / "exefs" / "sdk", "NSO0");
     e = read(game, "exefs = exefs\nromfs = nothing-here\n", p);
     check(starts(e, "no folder "), "a romfs that isn't there: " + e);
+
+    // The shader pack: beside the exefs, else in the game folder (an exefs named somewhere else).
+    fs::create_directories(game / "dumps" / "exefs");
+    write(game / "dumps" / "exefs" / "main", "NSO0");
+    write(game / "dumps" / "exefs" / "sdk", "NSO0");
+    e = read(game, "exefs = dumps/exefs/\nromfs = romfs\n", p);
+    check(e.empty() && nx::shader_pack_path(p) == game / "dumps" / "shaders.pack", "no pack: beside the exefs (named)");
+    write(game / "shaders.pack", "pack");
+    check(nx::shader_pack_path(p) == game / "shaders.pack", "the pack in the game folder is found");
+    write(game / "dumps" / "shaders.pack", "pack");
+    check(nx::shader_pack_path(p) == game / "dumps" / "shaders.pack", "the pack beside the exefs comes first");
 
     std::error_code ec;
     fs::remove_all(game, ec);
