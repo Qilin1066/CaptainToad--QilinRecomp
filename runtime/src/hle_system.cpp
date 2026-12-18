@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <nx/runtime.h>
+#include <qilin/rt/options.hpp>
 
 #if TOAD_REPLAY
 #include <nx/replay/replay.hpp>
@@ -108,8 +109,11 @@ void set_handheld(bool handheld) {
 
 bool handheld() {
     if (const int h = g_handheld.load(); h >= 0) return h == 1;
+    // (1/0, on/off, true/false, yes/no, or handheld/docked as the settings take it)
     const char* e = std::getenv("TOAD_HANDHELD");
-    return e && *e == '1';
+    if (e && std::string_view(e) == "handheld") return true;
+    if (e && std::string_view(e) == "docked") return false;
+    return qilin::rt::env_switch("TOAD_HANDHELD");
 }
 
 namespace {

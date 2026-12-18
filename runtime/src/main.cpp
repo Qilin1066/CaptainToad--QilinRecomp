@@ -311,7 +311,7 @@ static int game_main(int argc, char** argv) {
             help = true;
         }
     }
-    if (const char* t = std::getenv("TOAD_TRACE"); t && *t == '1') nx::g_trace = true;
+    if (qilin::rt::env_switch("TOAD_TRACE")) nx::g_trace = true;
 #if defined(QILIN_IOS) && TOAD_HAS_HOST
     while (game.empty()) {  // (the player may copy the game in while the message waits)
         std::string problem;
@@ -355,8 +355,7 @@ static int game_main(int argc, char** argv) {
         const std::string text = "Captain Toad: Treasure Tracker is already running with the data folder " + p.data +
                                  ". Close it first: two copies would overwrite each other's saves and settings.";
         std::fprintf(stderr, "%s\ncaptaintoad: %s\n", qilin::rt::build(), text.c_str());
-        const char* env_headless = std::getenv("TOAD_HEADLESS");
-        if (!headless && !(env_headless && *env_headless == '1'))
+        if (!headless && !qilin::rt::env_switch("TOAD_HEADLESS"))
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Captain Toad: Treasure Tracker", text.c_str(), nullptr);
         return 3;
     }

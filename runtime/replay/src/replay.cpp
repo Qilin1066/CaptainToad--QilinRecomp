@@ -15,6 +15,7 @@
 #include "nx/replay/clock.hpp"
 #include "nx/replay/player.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace nx::replay {
 
@@ -112,7 +113,7 @@ bool settings_from(Getenv get, Settings& out, std::string& error) {
     out.shot_dir = value("TOAD_SHOTS");
     out.shot_frames = value("TOAD_SHOT_FRAMES");
     const std::string headless = value("TOAD_HEADLESS");
-    out.headless = (!headless.empty() && headless != "0") || !out.hashes.empty() || !out.shot_dir.empty();
+    out.headless = qilin::rt::parse_switch(headless).value_or(!headless.empty()) || !out.hashes.empty() || !out.shot_dir.empty();
     Capture::Options check;
     return parse_capture_frames(out, check, error);
 }

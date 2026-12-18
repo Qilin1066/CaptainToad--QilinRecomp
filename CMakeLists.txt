@@ -418,6 +418,11 @@ if(TOAD_CORE)
     target_include_directories(toad_language_test PRIVATE runtime/src)
     target_link_libraries(toad_language_test PRIVATE qilin_warnings)
     add_test(NAME toad_language_test COMMAND toad_language_test)
+    add_executable(toad_switch_test runtime/tests/switch_test.cpp)
+    target_include_directories(toad_switch_test PRIVATE runtime/include)
+    target_link_libraries(toad_switch_test PRIVATE qilin_warnings)
+    add_test(NAME toad_switch_test COMMAND toad_switch_test)
+
 
     # layout.txt as players write it by hand: its forms read, its mistakes named with their line (game_layout.cpp).
     add_executable(toad_layout_test runtime/tests/layout_test.cpp)

@@ -28,6 +28,7 @@
 #include "nx/audio/wav.h"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace nx::audio::hle {
 
@@ -124,8 +125,7 @@ std::atomic<int> g_trace_left{-1};
 bool tracing() {
     int left = g_trace_left.load(std::memory_order_relaxed);
     if (left < 0) {
-        const char* t = std::getenv("TOAD_AUDIO_TRACE");
-        left = t && *t && *t != '0' ? kTraceLines : 0;
+        left = qilin::rt::env_switch("TOAD_AUDIO_TRACE") ? kTraceLines : 0;
         g_trace_left.store(left, std::memory_order_relaxed);
     }
     if (left == 0) return false;

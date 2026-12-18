@@ -136,11 +136,9 @@ uint64_t diagnostic_profile_ns(double ms) {
 Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(display.gpu()) {
     configure(gpu_.physical, gpu_.bc, gpu_.astc_ldr);
     memory_ = std::make_unique<MemoryPool>(gpu_);
-    const char* stats = std::getenv("TOAD_RENDER_STATS");
-    stats_on_ = stats && *stats && *stats != '0';
-    const char* trace = std::getenv("TOAD_RENDER_TRACE");
-    trace_on_ = trace && *trace && *trace != '0';
     namespace rt = qilin::rt;
+    stats_on_ = rt::env_switch("TOAD_RENDER_STATS");
+    trace_on_ = rt::env_switch("TOAD_RENDER_TRACE");
     memstats_every_ = rt::env_integer<uint64_t>("TOAD_VK_MEMSTATS").value_or(0);
     if (memstats_every_ == 1) memstats_every_ = 600;
     diagnostic_entries("TOAD_RENDER_WATCH", [&](std::string_view item) {
@@ -149,7 +147,7 @@ Replayer::Replayer(qilin::host::Display& display) : display_(display), gpu_(disp
     diagnostic_entries("TOAD_RENDER_MARK", [&](std::string_view item) {
         if (const auto id = diagnostic_texture(item)) mark_.push_back(*id);
     });
-    if (const char* n = std::getenv("TOAD_RENDER_NO_CULL")) no_cull_ = *n && *n != '0';
+    no_cull_ = rt::env_switch("TOAD_RENDER_NO_CULL");
     profile_ns_ = diagnostic_profile_ns(rt::env_finite_real("TOAD_RENDER_PROFILE").value_or(0.0));
     diagnostic_entries("TOAD_RENDER_DUMP", [&](std::string_view item) {
         const auto at = item.find('@');

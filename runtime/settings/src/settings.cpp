@@ -1,11 +1,13 @@
 // The settings file (settings.hpp). Runtime code: no std::format.
 #include "nx/settings/settings.hpp"
 #include "qilin/host/settings_storage.hpp"
+#include "qilin/rt/options.hpp"
 
 #include <sstream>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <iterator>
 #include <optional>
@@ -208,10 +210,57 @@ const char* anti_aliasing_text(AntiAliasing a) { return kAntiAliasing[unsigned(a
 
 namespace {
 
+// The file's text as UTF-8 with \n line ends: a file saved as UTF-16 (Notepad's "Unicode", with its byte order
+// mark, either order) decoded, and CR LF or a lone CR (old Mac editors: the whole file was one line) taken as a line
+// end. Anything else is left as it is.
+std::string readable_text(const std::string& raw) {
+    std::string text;
+    const bool le = raw.size() >= 2 && uint8_t(raw[0]) == 0xFF && uint8_t(raw[1]) == 0xFE;
+    const bool be = raw.size() >= 2 && uint8_t(raw[0]) == 0xFE && uint8_t(raw[1]) == 0xFF;
+    if (le || be) {
+        const auto unit = [&](size_t i) -> uint32_t {
+            const uint8_t a = uint8_t(raw[i]), b = uint8_t(raw[i + 1]);
+            return le ? uint32_t(a | (b << 8)) : uint32_t((a << 8) | b);
+        };
+        const auto put = [&](uint32_t c) {
+            if (c < 0x80) {
+                text += char(c);
+            } else if (c < 0x800) {
+                text += char(0xC0 | (c >> 6)), text += char(0x80 | (c & 0x3F));
+            } else if (c < 0x10000) {
+                text += char(0xE0 | (c >> 12)), text += char(0x80 | ((c >> 6) & 0x3F)), text += char(0x80 | (c & 0x3F));
+            } else {
+                text += char(0xF0 | (c >> 18)), text += char(0x80 | ((c >> 12) & 0x3F));
+                text += char(0x80 | ((c >> 6) & 0x3F)), text += char(0x80 | (c & 0x3F));
+            }
+        };
+        for (size_t i = 2; i + 1 < raw.size(); i += 2) {
+            uint32_t c = unit(i);
+            if (c >= 0xD800 && c < 0xDC00 && i + 3 < raw.size() && unit(i + 2) >= 0xDC00 && unit(i + 2) < 0xE000) {
+                c = 0x10000 + ((c - 0xD800) << 10) + (unit(i + 2) - 0xDC00);
+                i += 2;
+            } else if (c >= 0xD800 && c < 0xE000) {
+                c = 0xFFFD;  // (a lone surrogate)
+            }
+            put(c);
+        }
+    } else {
+        text = raw;
+    }
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '\r') out += text[i];
+        else if (i + 1 >= text.size() || text[i + 1] != '\n') out += '\n';
+    }
+    return out;
+}
+
 // Every line; a bad one stops it, or with keep_going is said and skipped (the rest still read).
-bool parse_lines(const std::string& text, Settings& out, std::vector<std::string>& errors,
+bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>& errors,
                  std::vector<std::string>* notes, bool keep_going, int* version_out = nullptr) {
     Settings s = default_settings();
+    const std::string text = readable_text(raw);
     std::istringstream in(text);
     std::string line, section;
     std::set<std::string> seen;
@@ -302,8 +351,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             new_key = key;
             bool ok = true;
             const auto boolean = [&](bool& to) {
-                if (v == "true") to = true;
-                else if (v == "false") to = false;
+                // (as written, true or false; by hand, also any case and on/off, yes/no, 1/0)
+                if (const auto on = qilin::rt::parse_switch(v)) to = *on;
                 else ok = false;
                 return ok ? true : fail(name + " is true or false");
             };
@@ -789,8 +838,9 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
             return false;
         };
         if (what == "mode") {
-            if (v == "1" || v == "handheld") o.mode = Mode::handheld;
-            else if (v == "0" || v == "docked") o.mode = Mode::docked;
+            const auto on = qilin::rt::parse_switch(v);  // (1/on/true/yes as TOAD_HANDHELD's handheld)
+            if (v == "handheld" || (on && *on)) o.mode = Mode::handheld;
+            else if (v == "docked" || (on && !*on)) o.mode = Mode::docked;
             else return bad("1 (handheld) or 0 (docked)");
             o.has_mode = true;
         } else if (what == "language") {
@@ -801,8 +851,7 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
             if (!frame_cap_from(v, o.frame_rate)) return bad("30, 60, 120, 144, 240 or unlocked");
             o.has_frame_rate = true;
         } else if (what == "interpolate") {
-            if (v == "1" || v == "true" || v == "on") o.interpolate = true;
-            else if (v == "0" || v == "false" || v == "off") o.interpolate = false;
+            if (const auto on = qilin::rt::parse_switch(v)) o.interpolate = *on;
             else return bad("1 or 0");
             o.has_interpolate = true;
         } else if (what == "aspect") {

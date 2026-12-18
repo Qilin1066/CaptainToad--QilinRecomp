@@ -1,5 +1,6 @@
 // TOAD_GPU_TIMING (timing.hpp).
 #include "timing.hpp"
+#include "qilin/rt/options.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -34,12 +35,13 @@ Spread spread(std::vector<double> v) {
 
 FrameTiming::FrameTiming(const qilin::host::Gpu& gpu, size_t slots) {
     const char* e = std::getenv("TOAD_GPU_TIMING");
-    if (!e || !*e || std::strcmp(e, "0") == 0) return;
+    const auto on = e ? qilin::rt::parse_switch(e) : std::nullopt;  // (1/on/yes; 0/off/no; else a CSV file's name)
+    if (!e || !*e || (on && !*on)) return;
     on_ = true;
     device_ = gpu.device;
     slot_frame_.assign(slots, 0);
     slot_timed_.assign(slots, false);
-    if (std::strcmp(e, "1") != 0) {
+    if (!on) {
         csv_ = std::fopen(e, "w");
         if (csv_)
             std::fprintf(csv_, "frame,wall_ms,game_ms,gpu_ms,submits,replay_ms,present_ms,fence_ms,ahead_ms,sync_ms,syncs,flip_ms\n");

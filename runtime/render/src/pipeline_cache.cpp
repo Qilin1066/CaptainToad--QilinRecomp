@@ -72,9 +72,10 @@ double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
-bool env_off(const char* name) {
+bool env_off(const char* name) {  // (0, off, false or no)
     const char* v = std::getenv(name);
-    return v && *v == '0';
+    const auto on = v ? qilin::rt::parse_switch(v) : std::nullopt;
+    return on && !*on;
 }
 
 std::mutex g_options_mutex;
@@ -504,10 +505,10 @@ PipelineOptions effective_pipeline_options() {
         else o.manifest_file = v;
     }
     if (const char* v = std::getenv("TOAD_PIPELINE_MANIFEST_OUT"); v && *v) o.manifest_out = v;
-    if (const char* v = std::getenv("TOAD_PIPELINE_UNSEEN"); v && *v) o.unseen = *v != '0';
+    o.unseen = qilin::rt::env_switch("TOAD_PIPELINE_UNSEEN", o.unseen);
     o.load_frames = qilin::rt::env_integer<uint32_t>("TOAD_PIPELINE_LOAD_FRAMES").value_or(o.load_frames);
     if (env_off("TOAD_PIPELINE_PROGRESS")) o.progress_bar = false;
-    if (const char* v = std::getenv("TOAD_PIPELINE_MODULES"); v && *v) o.prewarm_modules = *v != '0';
+    o.prewarm_modules = qilin::rt::env_switch("TOAD_PIPELINE_MODULES", o.prewarm_modules);
     o.threads = qilin::rt::env_integer<uint32_t>("TOAD_PIPELINE_THREADS").value_or(o.threads);
     o.prebuild_threads = qilin::rt::env_integer<uint32_t>("TOAD_PIPELINE_PREBUILD_THREADS").value_or(o.prebuild_threads);
     return o;

@@ -21,6 +21,7 @@
 #include <qilin/rt/report.hpp>
 
 #include "kernel.h"
+#include "qilin/rt/options.hpp"
 #include "nso_image.hpp"
 #include "platform.hpp"
 
@@ -170,10 +171,7 @@ StubCounts& stub_counts() {
 }  // namespace
 
 bool stub_report_enabled() {
-    static const bool on = [] {
-        const char* v = std::getenv("TOAD_STUB_REPORT");
-        return v && *v && *v != '0';
-    }();
+    static const bool on = qilin::rt::env_switch("TOAD_STUB_REPORT");
     return on;
 }
 

@@ -2,6 +2,7 @@
 // loading and saving in a folder of the test's own, the command line's and the environment's overrides, what the
 // settings come to for the engine, and the remapping.
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -170,7 +171,7 @@ static void test_mistakes() {
     check(error.starts_with("line 2:"), "the error names its line");
     check(!parse_settings("[display]\naspect = 4:3\n", s, error), "4:3 isn't an aspect");
     check(!parse_settings("[display]\ninternal_scale = 125\n", s, error), "125 isn't an internal resolution");
-    check(!parse_settings("[display]\nfullscreen = yes\n", s, error), "booleans are true or false");
+    check(!parse_settings("[display]\nfullscreen = sometimes\n", s, error), "booleans are true or false (or on/off, yes/no, 1/0)");
     check(!parse_settings("[display]\nvsync = true\nvsync = false\n", s, error), "a key set twice");
     check(!parse_settings("fullscreen = true\n", s, error), "a key before any section");
     check(!parse_settings("[video]\n", s, error), "an unknown section");
@@ -303,6 +304,70 @@ static void test_files() {
           "a version 1 file loads, smaa migrated");
     check(read_text(file) == settings_text(l.settings), "a version 1 file is written again in this version");
     check(has_line(read_text(file), "anti_aliasing = smaa") && !has_line(read_text(file), "smaa = true"), "smaa rewritten");
+
+    // Notepad's "Unicode" (UTF-16 with a byte order mark, either order) and old Mac line ends (a lone CR) are read,
+    // not taken for a file of mistakes and replaced by the defaults.
+    {
+        const std::string utf8 = "[display]\r\nframe_rate = 30\r\n[sound]\r\nsound_device = \"Haut-parleurs \xC3\xA9\xF0\x9F\x8E\xA7\"\r\n";
+        const auto utf16 = [&](bool le) {
+            std::string out = le ? std::string("\xFF\xFE") : std::string("\xFE\xFF");
+            const auto unit = [&](uint32_t u) {
+                const char hi = char(u >> 8), lo = char(u & 0xFF);
+                out += le ? lo : hi, out += le ? hi : lo;
+            };
+            for (size_t i = 0; i < utf8.size();) {  // (decode the UTF-8 above, encode as UTF-16)
+                const uint8_t c = uint8_t(utf8[i]);
+                uint32_t cp = c;
+                size_t n = 1;
+                if (c >= 0xF0) cp = c & 0x07u, n = 4;
+                else if (c >= 0xE0) cp = c & 0x0Fu, n = 3;
+                else if (c >= 0xC0) cp = c & 0x1Fu, n = 2;
+                for (size_t k = 1; k < n; ++k) cp = (cp << 6) | (uint8_t(utf8[i + k]) & 0x3Fu);
+                i += n;
+                if (cp >= 0x10000) unit(0xD800 + ((cp - 0x10000) >> 10)), unit(0xDC00 + ((cp - 0x10000) & 0x3FF));
+                else unit(cp);
+            }
+            return out;
+        };
+        for (const bool le : {true, false}) {
+            Settings u;
+            std::string why;
+            check(parse_settings(utf16(le), u, why) && u.frame_rate == FrameCap::fps30 &&
+                      u.sound_device == "Haut-parleurs \xC3\xA9\xF0\x9F\x8E\xA7",
+                  le ? "a UTF-16 LE file is read" : "a UTF-16 BE file is read");
+        }
+        Settings cr;
+        std::string why;
+        check(parse_settings("[display]\nfullscreen = on\nvsync = No\nsmooth = 1\n", cr, why) && cr.fullscreen &&
+                  !cr.vsync && cr.smooth,
+              "a hand-written on/No/1 is a true or false");
+        check(!parse_settings("[display]\nfullscreen = maybe\n", cr, why), "maybe is still a mistake");
+        check(parse_settings("[display]\rframe_rate = 30\r[sound]\rvolume = 40\r", cr, why) &&
+                  cr.frame_rate == FrameCap::fps30 && cr.volume == 40,
+              "a file with lone CR line ends is read line by line");
+        write_text(file, utf16(true));
+        l = load_settings(sub);
+        check(l.problems.empty() && l.settings.frame_rate == FrameCap::fps30, "a UTF-16 file loads without problems");
+    }
+
+    // A settings file that is a symbolic link (kept with the player's other files) is written where it points;
+    // the link stays. (Skipped where links can't be made: Windows without Developer Mode.)
+    {
+        const std::filesystem::path real = dir / "elsewhere.ini";
+        write_text(real, "[display]\nframe_rate = 60\n");
+        std::filesystem::remove(file, ec);
+        std::filesystem::create_symlink(real, file, ec);
+        if (!ec) {
+            Settings linked = default_settings();
+            linked.frame_rate = FrameCap::fps240;
+            check(save_settings(sub, linked), "save through a link");
+            check(std::filesystem::is_symlink(std::filesystem::symlink_status(file)), "the link is still a link");
+            check(has_line(read_text(real), "frame_rate = 240"), "the linked file has the settings");
+            std::filesystem::remove(file, ec);
+        } else {
+            std::printf("(symbolic links can't be made here: %s; that check skipped)\n", ec.message().c_str());
+        }
+    }
 
     // A newer build's file is read and left as it is.
     const std::string newer = "version = 9\n[display]\nframe_rate = 30\nfuture = 1\n";
