@@ -21,6 +21,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <set>
 #include <optional>
 #include <string_view>
 #include <thread>
@@ -36,6 +37,7 @@
 #include "qilin/host/viewport.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "qilin/rt/options.hpp"
 #include "qilin/program_name.hpp"
 #include "shaders.inc"
 
@@ -325,6 +327,7 @@ struct Display::Impl {
     };
     std::vector<Pad> pads;                // every controller, as opened
     uint64_t next_pad_scan = 0;
+    std::set<SDL_JoystickID> unopenable_pads;  // SDL lists them but won't open them: said once
     bool pad_topology_changed = false;
     uint64_t others_used = 0;  // the keyboard and mouse: when last in use
     uint64_t polled = 0;       // the last poll (SDL_GetTicksNS)
@@ -372,7 +375,10 @@ struct Display::Impl {
             if (p.id == id) return;
         SDL_Gamepad* pad = SDL_OpenGamepad(id);
         if (!pad) {
-            say("controllers: can't open \"%s\": %s", SDL_GetGamepadNameForID(id) ? SDL_GetGamepadNameForID(id) : "?", SDL_GetError());
+            // Said once per controller: the scan asks again every second (a pad another program holds for
+            // itself filled the log with a line a second).
+            if (unopenable_pads.insert(id).second)
+                say("controllers: can't open \"%s\": %s", SDL_GetGamepadNameForID(id) ? SDL_GetGamepadNameForID(id) : "?", SDL_GetError());
             return;
         }
         char guid[33]{};
@@ -460,6 +466,8 @@ struct Display::Impl {
         int n = 0;
         if (SDL_JoystickID* ids = SDL_GetGamepads(&n)) {
             for (int i = 0; i < n; ++i) open_pad(ids[i]);
+            // A controller gone is forgotten: plugged in again, it is a new one.
+            std::erase_if(unopenable_pads, [&](SDL_JoystickID gone) { return std::find(ids, ids + n, gone) == ids + n; });
             SDL_free(ids);
         }
     }
@@ -1112,7 +1120,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         SDL_SetHint(SDL_HINT_APP_NAME, app_title());  // what the system's sound mixer and the like call it
         use_controller_db(SDL_GetBasePath());
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL can't start: %s", SDL_GetError());
-        d.log_input = std::getenv("TOAD_INPUT_LOG") != nullptr;
+        d.log_input = qilin::rt::env_switch("TOAD_INPUT_LOG");  // (TOAD_INPUT_LOG=0 turned it on: any value did)
         list_controllers();
         d.last_paths = load_controller_paths(options.controller_history);
         d.open_all_pads();  // those already connected (not only the ones SDL announces later)

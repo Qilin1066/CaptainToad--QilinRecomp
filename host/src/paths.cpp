@@ -55,6 +55,8 @@ std::filesystem::path user_data_base() {
     // Wide: a narrow getenv gives it in the ANSI code page, which can't hold
     // every user name (Japanese on an English Windows, say).
     if (const wchar_t* p = _wgetenv(L"LOCALAPPDATA"); p && *p) return p;
+    // (Unset in a stripped environment, a service's or a launcher's: the profile's own Local folder.)
+    if (const wchar_t* p = _wgetenv(L"USERPROFILE"); p && *p) return std::filesystem::path(p) / L"AppData" / L"Local";
 #elif defined(QILIN_IOS)
     // The app's Documents, which the Files app shows (UIFileSharingEnabled):
     // the player can copy saves in and out, and backups include them.
@@ -62,7 +64,9 @@ std::filesystem::path user_data_base() {
 #elif defined(__APPLE__)
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / "Library" / "Application Support";
 #else
-    if (const char* p = std::getenv("XDG_DATA_HOME"); p && *p) return p;
+    // A relative XDG_DATA_HOME is invalid and ignored, as the XDG base directory spec says (it put the saves under
+    // whatever folder the game was started from).
+    if (const char* p = std::getenv("XDG_DATA_HOME"); p && *p == '/') return p;
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / ".local" / "share";
 #endif
     return {};
@@ -268,7 +272,9 @@ bool lock_user_folder(unsigned wait_ms) {
             return true;
         }
         const DWORD error = GetLastError();
-        if (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) {
+        // (ERROR_DELETE_PENDING: the last copy's .lock, still held open by another program, an antivirus, as it
+        // closed. Busy and asked again, not run unlocked beside the next copy.)
+        if (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION && error != ERROR_DELETE_PENDING) {
             std::fprintf(stderr, "%s: %s can't be opened (error %lu): another copy of the game on this folder won't be noticed\n", g_program_name,
                          utf8_path(path).c_str(), static_cast<unsigned long>(error));
             return true;

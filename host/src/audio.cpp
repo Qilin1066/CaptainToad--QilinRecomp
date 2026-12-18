@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <string>
 
 namespace qilin::host {
@@ -26,6 +27,18 @@ struct StreamLock {
     ~StreamLock() { if (stream) SDL_UnlockAudioStream(stream); }
     explicit operator bool() const { return stream != nullptr; }
 };
+// SDL's audio subsystem started and stopped one at a time: its count isn't locked, and the settings menu lists the
+// devices (main thread) while the sound thread may reopen its output (a device unplugged), so two counts at once could
+// lose one and shut audio down under the stream playing.
+std::mutex g_subsystem;
+bool init_audio() {
+    const std::lock_guard lock(g_subsystem);
+    return SDL_InitSubSystem(SDL_INIT_AUDIO);
+}
+void quit_audio() {
+    const std::lock_guard lock(g_subsystem);
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
 size_t frames_of(double ms, unsigned rate) { return static_cast<size_t>(ms * double(rate) / 1000.0); }
 // SDL_EVENT_AUDIO_DEVICE_REMOVED: SDL keeps a removed device's streams going (a "zombie" that takes the sound and
 // drops it) and says so only with this event, which may come on any thread: it only sets flags here.
@@ -51,7 +64,7 @@ void AudioOut::device_removed(uint32_t which) {
 
 std::vector<std::string> AudioOut::playback_devices() {
     std::vector<std::string> out;
-    const bool started = SDL_InitSubSystem(SDL_INIT_AUDIO);
+    const bool started = init_audio();
     int n = 0;
     if (SDL_AudioDeviceID* ids = started ? SDL_GetAudioPlaybackDevices(&n) : nullptr) {
         for (int i = 0; i < n; ++i)
@@ -59,7 +72,7 @@ std::vector<std::string> AudioOut::playback_devices() {
                 std::ranges::find(out, name) == out.end()) out.push_back(name);
         SDL_free(ids);
     }
-    if (started) SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    if (started) quit_audio();
     return out;
 }
 
@@ -71,7 +84,7 @@ void AudioOut::close() {
     if (stream_) SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
     queue_.clear();
-    if (audio_initialized_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    if (audio_initialized_) quit_audio();
     audio_initialized_ = false;
 }
 
@@ -184,7 +197,7 @@ bool AudioOut::try_preferred_device(uint64_t now) {
 bool AudioOut::try_open() {
     if (std::chrono::steady_clock::now() < retry_at_) return false;
     SDL_SetHint(SDL_HINT_APP_NAME, app_title());  // the stream's name in the system's volume mixer
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { unavailable("SDL audio cannot start"); return false; }
+    if (!init_audio()) { unavailable("SDL audio cannot start"); return false; }
     audio_initialized_ = true;
     // The device asked for, if it's there (Billy Hatcher's); else the system's default, which SDL
     // moves to the new default device when the system's changes.

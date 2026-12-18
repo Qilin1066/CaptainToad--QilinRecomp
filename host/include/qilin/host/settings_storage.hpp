@@ -67,7 +67,16 @@ namespace detail {
 
 inline bool publish_backup(const std::filesystem::path& stage, const std::filesystem::path& backup) {
 #if defined(_WIN32)
-    return MoveFileExW(stage.c_str(), backup.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+    // A file just written and closed is often opened for a moment by an antivirus or the
+    // search indexer: retried for up to half a second, as the file store's publication is
+    // (a failure here turned saving the settings off for the whole run).
+    for (int attempt = 0;; ++attempt) {
+        if (MoveFileExW(stage.c_str(), backup.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+        const DWORD error = GetLastError();
+        if (attempt == 50 || (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION && error != ERROR_ACCESS_DENIED))
+            return false;
+        Sleep(10);
+    }
 #else
 #if defined(__linux__) && defined(SYS_renameat2)
     constexpr unsigned no_replace = 1;

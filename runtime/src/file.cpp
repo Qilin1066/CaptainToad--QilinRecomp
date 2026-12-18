@@ -90,8 +90,17 @@ bool write_file_atomically(const std::filesystem::path& path, std::string_view b
     };
     if (!valid_file_path(path)) return finish(std::make_error_code(std::errc::invalid_argument));
     std::error_code ec;
-    const auto destination = std::filesystem::absolute(path, ec);
+    auto destination = std::filesystem::absolute(path, ec);
     if (ec) return finish(ec);
+    // A file that is a symbolic link (a settings file kept with the player's other ones, linked here) is written
+    // where it points: renaming over the link would replace it with a file of its own and cut off the original.
+    for (int hop = 0; hop < 16; ++hop) {
+        std::error_code link_ec;
+        if (!std::filesystem::is_symlink(std::filesystem::symlink_status(destination, link_ec)) || link_ec) break;
+        const auto target = std::filesystem::read_symlink(destination, link_ec);
+        if (link_ec || target.empty()) break;
+        destination = (target.is_absolute() ? target : destination.parent_path() / target).lexically_normal();
+    }
     static std::atomic<unsigned> serial{0};
 #if defined(_WIN32)
     const auto pid = _getpid();
