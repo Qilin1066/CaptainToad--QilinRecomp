@@ -37,9 +37,10 @@ class ShaderCacheTests(unittest.TestCase):
         patch.object(cache, "run", side_effect=self.fake_run).start()
 
     def fake_run(self, cmd):
-        if cmd[1].endswith("shader_archives.py"):
+        if cmd[2].endswith("shader_archives.py"):
+            self.assertEqual(cmd[1], "-I")  # isolated: the player's PYTHONPATH/PYTHONHOME left out
             self.extracts += 1
-            folder = Path(cmd[4])
+            folder = Path(cmd[5])
             folder.mkdir()
             (folder / "jobs.tsv").write_text("key\tstage\tgroup\tuses\tfirst_id\n", encoding="utf-8")
             return
