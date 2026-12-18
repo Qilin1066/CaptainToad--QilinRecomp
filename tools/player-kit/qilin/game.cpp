@@ -235,7 +235,10 @@ Identity identify(const fs::path& input, std::string_view want, const Options& o
                              " NSP files: the game, its 1.3.0 update and any add-on content.");
     }
     const auto key_files = nsp::find_keys(input, options.keys);
-    if (!key_files) return answer(2, keys_missing_message(input));
+    if (!key_files)
+        return answer(2, options.keys ? "No prod.keys at " + qilin::utf8_path(*options.keys) +
+                                            " (--keys): give it your prod.keys, or the folder that holds it."
+                                      : keys_missing_message(input));
     nsp::KeySet keys;
     try {
         keys = nsp::load_keys(*key_files);
@@ -250,6 +253,7 @@ Identity identify(const fs::path& input, std::string_view want, const Options& o
     std::vector<std::string> others, other_versions;
     std::vector<std::pair<uint32_t, fs::path>> other_updates;
     std::string unreadable;
+    std::vector<std::string> skipped_aoc;
     for (const fs::path& p : nsps) {
         try {
             const nsp::Nsp file(p, keys);
@@ -263,7 +267,16 @@ Identity identify(const fs::path& input, std::string_view want, const Options& o
                 if (m.version == kUpdateVersion) update = std::make_pair(p, m.version);
                 else other_updates.emplace_back(m.version, p);
             } else if (m.type == 0x82 && is_our_aoc(m.title_id)) {
-                aoc.emplace_back(m.title_id, p);
+                // Its data's content key now, not after the 2 GB of the game are extracted: a pack without one (no
+                // ticket, not in title.keys) is left out with a note, as add-on content is optional.
+                const nsp::Nca* data = file.find(ContentType::Data);
+                if (!data) data = file.find(ContentType::PublicData);
+                try {
+                    if (data) (void)data->content_key();
+                    aoc.emplace_back(m.title_id, p);
+                } catch (const nsp::Error& e) {
+                    skipped_aoc.push_back(qilin::utf8_path(p.filename()) + " (" + e.what() + ")");
+                }
             } else {
                 others.push_back(nsp::title_id_text(m.title_id));
                 other_versions.push_back(version_text(m.version));
@@ -273,7 +286,9 @@ Identity identify(const fs::path& input, std::string_view want, const Options& o
         }
     }
     std::sort(aoc.begin(), aoc.end());
-    if (!unreadable.empty()) return answer(2, "Can't read " + unreadable);
+    // An NSP that can't be read (another game's, a partial download, one needing newer keys) matters only when the
+    // game or its update is missing: it may be that one. A folder of all the player's dumps is chosen too.
+    if (!unreadable.empty() && (!base || !update)) return answer(2, "Can't read " + unreadable);
 
     Identity i;
     i.title = std::string(kGameTitle);
@@ -307,6 +322,7 @@ Identity identify(const fs::path& input, std::string_view want, const Options& o
     i.message = "This is " + std::string(kGameTitle) + " with its 1.3.0 update" +
                 (aoc.empty() ? std::string() : " and " + std::to_string(aoc.size()) + " add-on content pack" + (aoc.size() == 1 ? "" : "s")) +
                 ": the right files.";
+    for (const std::string& s : skipped_aoc) i.message += " The add-on content " + s + " is left out.";
     if (source) {
         source->kind = GameSource::Kind::Nsps;
         source->base_nsp = base->first;
@@ -321,7 +337,8 @@ Identity identify(const fs::path& input, std::string_view want, const Options& o
 namespace {
 
 bool write_text(const fs::path& file, const std::string& text) {
-    const fs::path part = file.string() + ".part";
+    fs::path part = file;  // (not file.string(): on Windows that is the ANSI code page, which a user name may not fit)
+    part += ".part";
     std::FILE* f = qilin::rt::open_file(part, "wb");
     if (!f) return false;
     const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
@@ -393,7 +410,8 @@ void remove_all_quiet(const fs::path& p) {
 }  // namespace
 
 std::optional<Layout> read_layout(const fs::path& folder, std::string& error) {
-    const std::string text = read_text(folder / "layout.txt");
+    std::string text = read_text(folder / "layout.txt");
+    if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);  // a BOM (Notepad's "UTF-8 with BOM")
     if (text.empty()) {
         error = "No layout.txt in " + qilin::utf8_path(folder) + ": the extraction didn't finish.";
         return std::nullopt;
@@ -406,11 +424,18 @@ std::optional<Layout> read_layout(const fs::path& folder, std::string& error) {
         std::string line = text.substr(at, end - at);
         at = end + 1;
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty() || line.front() == '#') continue;
-        const size_t eq = line.find(" = ");
+        // As the game reads it (runtime/src/game_layout.cpp): blanks around '=' optional, a relative path from the folder.
+        const auto trim = [](const std::string& t) {
+            const size_t a = t.find_first_not_of(" \t"), b = t.find_last_not_of(" \t");
+            return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+        };
+        if (trim(line).empty() || trim(line).front() == '#') continue;
+        const size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
-        const std::string key = line.substr(0, eq);
-        const fs::path value = qilin::native_path(line.substr(eq + 3));
+        const std::string key = trim(line.substr(0, eq)), path = trim(line.substr(eq + 1));
+        if (path.empty()) continue;
+        fs::path value = qilin::native_path(path);
+        if (value.is_relative()) value = folder / value;
         if (key == "exefs") l.exefs = value;
         else if (key == "romfs") l.romfs = value;
         else if (key.starts_with("aoc.")) {
@@ -439,6 +464,9 @@ int extract(const fs::path& input, const fs::path& out, const Options& options, 
         return 2;
     }
     if (source.kind == GameSource::Kind::Extracted) {
+        // An earlier extraction's stamp would let a later choice of those NSP files skip extracting them, with
+        // layout.txt naming this folder instead.
+        remove_all_quiet(out / "extract-stamp.txt");
         Layout l{fs::absolute(source.exefs, ec), fs::absolute(source.romfs, ec), {}};
         for (const auto& [tid, dir] : source.aoc_folders) l.aoc.emplace_back(tid, fs::absolute(dir, ec));
         if (!write_text(out / "layout.txt", layout_text(l))) {
@@ -450,11 +478,23 @@ int extract(const fs::path& input, const fs::path& out, const Options& options, 
     }
 
     const std::string stamp = stamp_text(source);
-    if (read_text(out / "extract-stamp.txt") == stamp && is_file(out / "layout.txt")) {
+    // Done already: the stamp matches and what it made is still there (a folder deleted or a file a virus scanner
+    // took away is extracted again, not reported as done to a game that then can't start).
+    const auto still_there = [&] {
+        std::error_code e;
+        if (!is_file(out / "layout.txt") || !is_file(out / "exefs" / "main") || !is_file(out / "exefs" / "sdk") ||
+            !fs::is_directory(out / "romfs", e))
+            return false;
+        for (const auto& entry : source.aoc_nsps)
+            if (!fs::is_directory(out / "aoc" / nsp::title_id_text(entry.first), e)) return false;
+        return true;
+    };
+    if (read_text(out / "extract-stamp.txt") == stamp && still_there()) {
         say("The game's files were extracted already from these NSP files");
         return 0;
     }
     remove_all_quiet(out / "extract-stamp.txt");  // half-done from here until the end
+    remove_all_quiet(out / "layout.txt");  // (it would name folders about to be replaced: "no main" instead of this)
     const auto key_files = nsp::find_keys(input, options.keys);
     if (!key_files) {
         error = "Your keys went missing during extraction.";

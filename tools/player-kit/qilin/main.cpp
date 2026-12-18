@@ -116,7 +116,12 @@ int cmd_extract(const Args& a) {
 
 // The kit's Python: QILIN_PYTHON if set, else the one the kit bundles.
 std::optional<fs::path> find_python(const fs::path& kit) {
-    if (const char* env = std::getenv("QILIN_PYTHON"); env && *env) return qilin::native_path(env);
+    // (the wide environment on Windows: a path outside the ANSI code page)
+#if defined(_WIN32)
+    if (const wchar_t* env = _wgetenv(L"QILIN_PYTHON"); env && *env) return fs::path(env);
+#else
+    if (const char* env = std::getenv("QILIN_PYTHON"); env && *env) return fs::path(env);
+#endif
     std::vector<fs::path> candidates;
 #if defined(_WIN32)
     candidates.push_back(kit / "python" / "python.exe");
@@ -253,7 +258,9 @@ int cmd_shaders(const Args& a) {
 int cmd_list(const Args& a) {
     if (a.positional.size() != 1) return usage();
     const fs::path file = qilin::native_path(a.positional[0]);
-    const auto keys_found = toad::nsp::find_keys(file.parent_path(), a.keys ? std::optional<fs::path>(qilin::native_path(*a.keys)) : std::nullopt);
+    // (absolute: "game.nsp" has no parent folder of its own, and keys beside it would go unseen)
+    std::error_code abs_ec;
+    const auto keys_found = toad::nsp::find_keys(fs::absolute(file, abs_ec).parent_path(), a.keys ? std::optional<fs::path>(qilin::native_path(*a.keys)) : std::nullopt);
     if (!keys_found) {
         err("No prod.keys found: give --keys, or put it beside the NSP.\n");
         return 2;

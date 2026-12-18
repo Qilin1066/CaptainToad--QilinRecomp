@@ -577,6 +577,30 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
     said.clear();
     code = extract(folder, out, {}, [&](const std::string& s) { said.push_back(s); }, error);
     check(code == 0 && said.size() == 1 && said[0].find("already") != std::string::npos, "a second extract is skipped");
+    // What it made gone (a folder deleted, a file a virus scanner took): extracted again, not "already".
+    fs::remove_all(out / "romfs");
+    said.clear();
+    code = extract(folder, out, {}, [&](const std::string& s) { said.push_back(s); }, error);
+    check(code == 0 && said.size() > 1 && read_file(out / "romfs" / "c.dat") == pattern(5000, 7),
+          "an extraction whose romfs was deleted is done again: " + error);
+    // Another, unreadable NSP in the folder (a partial download, another game's): the game is still found.
+    write_file(folder / "Partial.nsp", Bytes{'P', 'F', 'S', '0', 9, 9});
+    i = identify(folder, kBuildName, {});
+    check(i.code == 0 && i.ok, "an unreadable NSP beside the game's doesn't stop identify: " + i.message);
+    fs::remove(folder / "Partial.nsp");
+    // layout.txt written by hand, as the README shows: a BOM, no blanks around '=', paths relative to its folder.
+    {
+        const fs::path hand = tmp / "hand-layout";
+        write_file(hand / "layout.txt", text("\xEF\xBB\xBF# mine\r\nexefs=exefs\r\n  romfs   =  data/romfs  \r\n"));
+        const auto l = read_layout(hand, error);
+        check(l && l->exefs == hand / "exefs" && l->romfs == hand / "data" / "romfs", "a hand-written layout.txt: " + error);
+    }
+    // --keys naming a folder with no prod.keys: said, not keys taken from elsewhere.
+    fs::create_directories(tmp / "no-keys-here");
+    Options named;
+    named.keys = tmp / "no-keys-here";
+    i = identify(folder, kBuildName, named);
+    check(i.code == 2 && i.message.find("--keys") != std::string::npos, "--keys without prod.keys: " + i.message);
 
     // An extraction that stops part way (here an add-on whose data isn't in its NSP, found after the ExeFS and the
     // RomFS are written) says why and leaves nothing of itself behind in the work folder.
@@ -610,6 +634,12 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
     crypto::Aes128(std::span<const uint8_t, 16>(keys.titlekek.data(), 16)).encrypt_ecb(enc);
     write_file(no_ticket.folder / "title.keys", text("01009bf0072d48000000000000000003 = " + nsp::hex(enc) + "\n"));
     check(identify(no_ticket.folder, kBuildName, {}).code == 0, "title key from title.keys");
+    // title.keys in the keys folder while prod.keys is beside the NSPs, and a prod.keys saved with a BOM.
+    fs::create_directories(no_ticket.folder / "keys");
+    fs::rename(no_ticket.folder / "title.keys", no_ticket.folder / "keys" / "title.keys");
+    write_file(no_ticket.folder / "prod.keys", text("\xEF\xBB\xBF" + keys.file_text().substr(keys.file_text().find('\n') + 1)));
+    i = identify(no_ticket.folder, kBuildName, {});
+    check(i.code == 0, "title.keys apart from prod.keys, prod.keys with a BOM: " + i.message);
 
     // An extracted folder: the right main, then another.
     const fs::path ex = tmp / "extracted";

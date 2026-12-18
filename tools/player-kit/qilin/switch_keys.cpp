@@ -58,6 +58,7 @@ void read_key_file(const fs::path& file, const char* what, F&& line) {
     }
     std::fclose(f);
     std::string_view rest(text);
+    if (rest.starts_with("\xEF\xBB\xBF")) rest.remove_prefix(3);  // Notepad's "UTF-8 with BOM": not part of the first name
     while (!rest.empty()) {
         const size_t end = rest.find('\n');
         std::string_view l = rest.substr(0, end);
@@ -196,11 +197,13 @@ std::vector<std::pair<fs::path, std::string>> standard_folders() {
 
 }  // namespace
 
-std::optional<KeyFiles> find_keys(const fs::path& input_folder, const std::optional<fs::path>& explicit_path) {
+namespace {
+
+std::optional<KeyFiles> find_prod_keys(const fs::path& input_folder, const std::optional<fs::path>& explicit_path) {
+    // Named by hand (--keys): those keys or none, never keys found somewhere else instead.
+    if (explicit_path) return keys_at(*explicit_path, "where --keys points");
     if (auto env = env_path("QILIN_SWITCH_KEYS"))
         if (auto k = keys_at(*env, "where QILIN_SWITCH_KEYS points")) return k;
-    if (explicit_path)
-        if (auto k = keys_at(*explicit_path, "where --keys points")) return k;
     if (!input_folder.empty()) {
         if (auto k = keys_at(input_folder, "in the folder you chose")) return k;
         if (auto k = keys_at(input_folder / "keys", "in the keys folder inside the folder you chose")) return k;
@@ -208,6 +211,24 @@ std::optional<KeyFiles> find_keys(const fs::path& input_folder, const std::optio
     for (const auto& [folder, phrase] : standard_folders())
         if (auto k = keys_at(folder, phrase)) return k;
     return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<KeyFiles> find_keys(const fs::path& input_folder, const std::optional<fs::path>& explicit_path) {
+    std::optional<KeyFiles> k = find_prod_keys(input_folder, explicit_path);
+    if (!k || k->title) return k;
+    // title.keys kept apart from prod.keys (prod.keys in an emulator's folder, title.keys with the NSP files, or one
+    // in the folder and the other in its keys folder): looked for in the same places.
+    std::vector<fs::path> folders;
+    if (!input_folder.empty()) {
+        folders.push_back(input_folder);
+        folders.push_back(input_folder / "keys");
+    }
+    for (const auto& entry : standard_folders()) folders.push_back(entry.first);
+    for (const fs::path& folder : folders)
+        if ((k->title = named_file(folder, {"title.keys", "title.keys.txt"}))) break;
+    return k;
 }
 
 std::vector<fs::path> key_search_folders(const fs::path& input_folder) {
