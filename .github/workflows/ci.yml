@@ -81,6 +81,8 @@ jobs:
         run: cmake --build build --config Release --parallel ${{ matrix.jobs }}
       - name: Test
         shell: bash
+        env:
+          QILIN_WINDOW_TESTS: 1  # the pads' test in a real window (a desktop's tests stay offscreen); CI has no desktop to disturb
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             # Require a software Vulkan device and a desktop for graphical tests.
@@ -132,4 +134,5 @@ jobs:
           ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer-18
           LSAN_OPTIONS: suppressions=${{ github.workspace }}/tools/check/lsan.supp:print_suppressions=0
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          QILIN_WINDOW_TESTS: 1  # (the pads' test in a real window, as the build job's)
         run: xvfb-run -a env QILIN_REQUIRE_GRAPHICS=1 ctest --test-dir build --output-on-failure --timeout 1500
