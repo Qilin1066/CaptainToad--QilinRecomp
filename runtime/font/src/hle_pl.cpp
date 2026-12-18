@@ -35,6 +35,8 @@ const GuestFont& guest_font(uint32_t type) {
     g.done = true;
     const auto t = SharedFontType(type < kSharedFontTypes ? type : 0);
     const FontFile f = find_font(t, g_dirs, qilin::rt::environment_path("TOAD_SHARED_FONT"));
+    for (const std::string& bad : f.rejected)
+        log("pl: %s is not a TrueType, OpenType or BFTTF font: skipped", bad.c_str());
     if (f.ttf.empty()) {
         log("pl: no font for shared font %u: put shared_%u.ttf (or shared.ttf, or the console's %s) in the fonts "
             "folder",

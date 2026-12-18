@@ -143,6 +143,8 @@ int main() {
     write(dir / "shared_0.ttf", std::vector<uint8_t>(64, 0xEE));
     f = find_font(SharedFontType::Standard, dirs, nullptr, false);
     check(!f.ttf.empty() && f.ttf[28] == 9, "a file that is not a font is passed over");
+    check(f.rejected.size() == 1 && f.rejected[0] == qilin::utf8_path(dir / "shared_0.ttf"),
+          "and named, for the log");
     const std::filesystem::path env = dir / "env.ttf";
     write(env, tiny_font(7));
     std::filesystem::remove(dir / "shared.ttf");
@@ -167,6 +169,11 @@ int main() {
     _wputenv_s(L"WINDIR", windows.c_str());
     f = find_font(SharedFontType::ChineseTraditional, {}, nullptr, true);
     check(!f.ttf.empty() && f.ttf[28] == 8, "system font lookup uses the actual Windows directory");
+    write(windows / "Fonts" / "malgun.ttf", tiny_font(5));
+    f = find_font(SharedFontType::Korean, {}, nullptr, true);
+    check(!f.ttf.empty() && f.ttf[28] == 5, "Korean: Malgun Gothic first (Hangul)");
+    f = find_font(SharedFontType::Standard, {}, nullptr, true);
+    check(!f.ttf.empty() && f.ttf[28] == 8, "only for Korean");
     _wputenv_s(L"WINDIR", original_windir.c_str());
 #endif
     std::filesystem::remove_all(dir);

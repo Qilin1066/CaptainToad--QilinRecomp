@@ -67,6 +67,7 @@ bool is_sfnt(std::span<const uint8_t> data);
 struct FontFile {
     std::vector<uint8_t> ttf;  // plain sfnt bytes; empty when none was found
     std::string source;        // the file it came from (for the log)
+    std::vector<std::string> rejected;  // files with a font's name that aren't fonts (for the log: stderr isn't seen)
 };
 
 // `dirs`: the fonts folders to look in. `env_font`: TOAD_SHARED_FONT's value (nullptr: none). `system`: also try the

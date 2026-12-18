@@ -11,6 +11,29 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Game files: `qilin identify` and the extraction leave out an add-on content pack whose key isn't in `prod.keys`/`title.keys` (saying so) instead of failing on it, and an unreadable extra NSP in the folder (a half-downloaded copy) no longer stops the game being found. A hand-written `layout.txt` may have a UTF-8 byte order mark, Windows line ends, spaces around `=`, quoted paths and paths relative to the game folder. An extraction is redone when `romfs`, `exefs/main`, `exefs/sdk`, an add-on's folder or `layout.txt` went missing, instead of being skipped as done.
+- Keys: `--keys <folder>` is the only place looked in when given (a `prod.keys` elsewhere was used quietly), `title.keys` is found in a `keys` folder beside `prod.keys`, and key files saved with a byte order mark are read.
+- NSP reading (`tools/switch/nsp.py`): an XCI, NSZ, cut or damaged file is named as such in one line instead of a Python traceback; tickets with RSA-4096 or ECDSA signatures are read; personalized (console-bound) tickets are skipped as such.
+- `build_shader_cache.py`: a run that stops part way (a full drive, Ctrl+C) is redone next time instead of taken as done; dotnet or git missing, a download failing and the shader pack held open by the running game are each said in one line; the player's `PYTHONPATH`/`PYTHONHOME` no longer break it.
+- `stage_list.py` and `game_textures.py` work again (they called the SARC reader with the old arguments and stopped at once); a damaged archive is named and skipped.
+- The settings file: a section header missing its `]` (`[sound`) no longer moves the settings under it into the wrong section; the command line takes `--fps=144` as well as `--fps 144`, and names a mistyped option (`--fulscreen`) instead of ignoring it.
+- `captaintoad --help` prints the options; `--game=<folder>` works; a `TOAD_WINDOW` that isn't a size from 64x64 to 16384x16384 (`-1x-1` read as 4294967295 pixels, `10x10`) is said in the log and left out.
+- Settings menu: the display and sound pages fill in their lists when opened; the window no longer leaves and re-enters full screen when another setting is applied.
+- Sound: with the game set to 5.1 and a device the system opened as stereo or mono, the centre, LFE and rear channels are folded into the output instead of lost (or the output played garbled).
+- Rumble: a controller the game stops using (reassigned, or rumble turned off) is stopped too, instead of rumbling until the game's next effect on it.
+- Saves found in an emulator's folder: the question is asked when nothing answers it in `TOAD_IMPORT_SAVE`; a run that couldn't show the question (headless, no display) no longer records "don't import" for good.
+- Saves: a save file whose last write failed (a full drive) is no longer committed over the good save.
+- A crash in the game is reported (with its backtrace in `captaintoad.log`) also when the crash is a stack overflow, which used to end the game with nothing logged.
+- Waits with the longest timeout (as games give "wait forever") no longer time out at once; a debug "break" the game sends only as a notification no longer stops the game.
+- `--language auto` and Auto in the settings menu mean the computer's language also when `TOAD_LANGUAGE` is set.
+- The shader pack is also found in the game folder when `layout.txt` names an `exefs` elsewhere (the README's place for it).
+- A second copy of the game started on the same data folder (Play pressed twice) says so and stops, instead of overwriting the first's save copy and emptying its log.
+- `captaintoad.log`: a log file that can't be written is said on the console.
+- Graphics: shaders with clip or cull distances, dual-source blending and cube-map arrays get the device features they need (they were invalid on strict drivers); copies between integer and float textures, and of multisampled depth, are no longer sent to Vulkan as invalid blits or resolves; a sampler with mipmapping off and a minimum LOD above 0.25 is no longer invalid; with FSR 3 frame generation, resizing the window no longer leaves the present filter sampling a freed image.
+- Fonts: a file in the `fonts` folder that isn't a font is named in `captaintoad.log`; on Windows, Korean text uses Malgun Gothic (it was empty boxes with Arial). The README lists the `fonts` folder.
+- `TOAD_FSR3` takes any case (`Quality`) and says when its value isn't a mode, and `TOAD_FSR3_FRAME_GENERATION` other than 0 or 1 is said instead of turning frame generation off.
+- `qilin` (the kit's tool) on Windows reads `QILIN_PYTHON` with non-ASCII paths, and says when a step crashed (a Windows status such as a stack overflow) instead of a meaningless exit code.
+
 ## [0.3.0] - 2026-12-17
 
 - Tests no longer fail only because other builds are loading the computer: toad_lifter_opt_test and toad_cpu_semantics_test keep zig's C++ library in a cache shared between runs instead of rebuilding it every run (past 300 s under load), with a 1200 s limit from measured times (up to 375 s and 231 s with every core busy); toad_audio_pump times its 20 paced frames on the test's clock and waits for the pump thread's five frames (up to 30 s) instead of a fixed 60 ms.

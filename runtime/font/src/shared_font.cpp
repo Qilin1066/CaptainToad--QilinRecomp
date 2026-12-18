@@ -175,6 +175,7 @@ FontFile find_font(SharedFontType t, std::span<const std::filesystem::path> dirs
         f.ttf = font_bytes(p);
         if (f.ttf.empty()) {
             std::fprintf(stderr, "font: %s is not a TrueType, OpenType or BFTTF font\n", qilin::utf8_path(p).c_str());
+            f.rejected.push_back(qilin::utf8_path(p));
             return false;
         }
         f.source = qilin::utf8_path(p);
@@ -191,6 +192,9 @@ FontFile find_font(SharedFontType t, std::span<const std::filesystem::path> dirs
     if (system) {
 #if defined(_WIN32)
         if (const auto windows = qilin::rt::environment_path("WINDIR"); !windows.empty()) {
+            // Korean: Malgun Gothic, which every Windows has and which has Hangul (Arial and Segoe UI, the ones
+            // below, have none: the game's Korean text was empty boxes).
+            if (t == SharedFontType::Korean && take(windows / "Fonts" / "malgun.ttf")) return f;
             for (const char* p : system_font_candidates())
                 if (take(windows / "Fonts" / std::filesystem::path(p).filename())) return f;
         }
@@ -198,7 +202,7 @@ FontFile find_font(SharedFontType t, std::span<const std::filesystem::path> dirs
         for (const char* p : system_font_candidates())
             if (take(std::filesystem::path(p))) return f;
     }
-    return {};
+    return f;  // (no font: its ttf is empty, with what was skipped)
 }
 
 std::vector<uint8_t> guest_image(std::span<const uint8_t> ttf) {
