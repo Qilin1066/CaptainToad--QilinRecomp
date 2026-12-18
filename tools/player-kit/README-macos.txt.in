@@ -80,15 +80,19 @@ sets), if set, names another folder for them.
 What's in here
 --------------
 @TITLE@.app         chooses your game files, builds the game (once) and starts it
-@TITLE@.app/Contents/Resources/kit/qilin          reads your NSP files with your keys (identify, extract)
+In @TITLE@.app/Contents/Resources:
+kit/qilin           reads your NSP files with your keys (identify, extract)
                     and runs the lifter
-@TITLE@.app/Contents/Resources/kit/lift, python-arm64, python-x86_64
+kit/lift, python-arm64, python-x86_64
                     the lifter, which turns the game's code (main and sdk)
                     into C++, and the Python it runs on
-@TITLE@.app/Contents/Resources/kit/lib, include   the prebuilt rest of the game: its runtime, the renderer,
+kit/lib, include    the prebuilt rest of the game: its runtime, the renderer,
                     sound, the window and controls (SDL3), the menu (Dear ImGui)
-@TITLE@.app/Contents/Resources/kit/(none: Apple's compiler, from its command line tools)
-@TITLE@.app/Contents/Resources/kit/files.txt      every file this release holds: the launcher removes from
+kit/bin, gpu, switch
+                    the shader translator (shader_xlate, from Ryubing) and the
+                    scripts that build shaders.pack from your game's shaders
+(no compiler: Apple's, from its Command Line Tools, is used)
+kit/files.txt       every file this release holds: the launcher removes from
                     kit and LICENSES whatever it doesn't name (left by an
                     older version unpacked over this one)
 LICENSES            the licences of everything included

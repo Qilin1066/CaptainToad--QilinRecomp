@@ -1,7 +1,7 @@
 """Refuse files that look like game content, keys or generated game code.
 
-Runs in CI on every push and pull request, and locally as the pre-commit hook
-(.githooks/pre-commit). With no arguments it checks every tracked file; with
+Runs in CI on every push and pull request; locally, `python tools/check_content.py --staged`
+before a commit (as a pre-commit hook, if you add one). With no arguments it checks every tracked file; with
 --staged it checks the files staged for the next commit.
 
 Standard library only, so it runs before any environment is set up.

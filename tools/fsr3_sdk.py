@@ -190,6 +190,14 @@ def download(url):
         return r.read()
 
 
+def store(path, data):
+    """Writes a downloaded file whole or not at all (a .part renamed into place)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(path.name + ".part")
+    part.write_bytes(data)
+    os.replace(part, path)
+
+
 def roots():
     return [f"{UP}internal/shaders/{src}.hlsl" for _, src, _ in UP_PASSES] + \
            [f"{FG}internal/shaders/{src}.hlsl" for _, src in FG_PASSES]
@@ -205,13 +213,18 @@ def fetch_sdk(src, pinning):
             continue
         path = src / rel
         if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(download(SDK_RAW + rel))
+            store(path, download(SDK_RAW + rel))
         data = path.read_bytes()
         seen[rel] = sha256(data)
         if not pinning:
             if seen[rel] != FILES[rel]:
-                sys.exit(f"{rel}: SHA-256 {seen[rel]}, expected {FILES[rel]}")
+                # A cached copy that doesn't match (a cut or proxied download from an earlier run): fetched again
+                # once, instead of failing every run until the cache is deleted by hand.
+                data = download(SDK_RAW + rel)
+                seen[rel] = sha256(data)
+                if seen[rel] != FILES[rel]:
+                    sys.exit(f"{rel}: SHA-256 {seen[rel]}, expected {FILES[rel]}")
+                store(path, data)
             continue
         for inc in re.findall(rb'^\s*#\s*include\s+"([^"]+)"', data, re.M):
             inc = inc.decode()
@@ -239,8 +252,7 @@ def probe(src, rel):
     except Exception:
         _missing.add(rel)
         return False
-    (src / rel).parent.mkdir(parents=True, exist_ok=True)
-    (src / rel).write_bytes(data)
+    store(src / rel, data)
     return True
 
 

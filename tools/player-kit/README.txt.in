@@ -78,7 +78,10 @@ kit\lift, python
                     into C++, and the Python it runs on
 kit\lib, include   the prebuilt rest of the game: its runtime, the renderer,
                     sound, the window and controls (SDL3), the menu (Dear ImGui)
-kit\toolchain    LLVM-MinGW, a C++ compiler for Windows (Clang)
+kit\bin, gpu, switch
+                    the shader translator (shader_xlate, from Ryubing) and the
+                    scripts that build shaders.pack from your game's shaders
+kit\toolchain       LLVM-MinGW, a C++ compiler for Windows (Clang)
 kit\files.txt      every file this release holds: the launcher removes from
                     kit and LICENSES whatever it doesn't name (left by an
                     older version unpacked over this one)
