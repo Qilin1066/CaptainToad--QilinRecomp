@@ -37,6 +37,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,7 +58,8 @@ def run(cmd, **kw):
 
 def fetch_ryubing(work):
     dest = os.path.join(work, "ryubing")
-    if os.path.isfile(os.path.join(dest, "LICENSE.txt")):
+    done = os.path.join(dest, ".extracted")  # written last: an extraction cut short is done again
+    if os.path.isfile(done):
         return dest
     archive = os.path.join(work, f"ryubing-{RYUBING_COMMIT[:10]}.tar.gz")
     if not os.path.isfile(archive):
@@ -65,9 +67,12 @@ def fetch_ryubing(work):
         with urllib.request.urlopen(RYUBING_URL) as r, open(archive + ".part", "wb") as f:
             shutil.copyfileobj(r, f)
         os.replace(archive + ".part", archive)
-    digest = hashlib.sha256(open(archive, "rb").read()).hexdigest()
+    digest = sha256_of(archive)
     if digest != RYUBING_SHA256:
-        sys.exit(f"{archive}: SHA-256 {digest}, expected {RYUBING_SHA256}")
+        # Not kept: a download cut short or an error page would otherwise fail every later run the same way.
+        os.remove(archive)
+        sys.exit(f"{archive}: SHA-256 {digest}, expected {RYUBING_SHA256} (removed: run again to download it again)")
+    shutil.rmtree(dest, ignore_errors=True)
     os.makedirs(dest, exist_ok=True)
     with tarfile.open(archive) as t:
         for m in t.getmembers():
@@ -83,6 +88,7 @@ def fetch_ryubing(work):
                 t.extract(m, dest, filter="data")
             except TypeError:  # Python before 3.11.4 / 3.10.12: no filters (the checks above still hold)
                 t.extract(m, dest)
+    open(done, "w").close()
     return dest
 
 
@@ -204,7 +210,9 @@ def shader_jobs(a, work, source):
         return
     with tempfile.TemporaryDirectory(prefix=".shader-jobs-", dir=work) as folder:
         staged = os.path.join(folder, "jobs")
-        cmd = [sys.executable, os.path.join(HERE, "shader_archives.py"), "extract", a.romfs, staged]
+        # -I as this script was started (the kit's qilin does): the player's PYTHONHOME or PYTHONPATH, set for
+        # another Python, would otherwise stop the kit's Python here.
+        cmd = [sys.executable, "-I", os.path.join(HERE, "shader_archives.py"), "extract", a.romfs, staged]
         run(cmd + (["--exefs", a.exefs] if a.exefs else []) + (["--all"] if a.all_romfs else []))
         if not os.path.isfile(os.path.join(staged, "jobs.tsv")):
             raise ValueError("shader extraction completed without a job table")
@@ -245,7 +253,11 @@ def build_pack(a, work, out, translator, source):
         marker = pack_marker(staged)
         if marker is None:
             raise ValueError("shader translator completed without producing a valid pack")
-        os.replace(staged, out)
+        try:
+            os.replace(staged, out)
+        except PermissionError:
+            raise ValueError(f"can't replace {out}: the game is probably running and has it open; close it and "
+                             "run this again") from None
         write_stamp(stamp_file, {"inputs": inputs, "pack": marker})
 
 
@@ -277,20 +289,34 @@ def main():
     if sa.inside_repository(out):
         sys.exit(f"the shader pack holds game data and must be outside the repository: {out}")
     os.makedirs(work, exist_ok=True)
-    if a.translator:
-        translator = [os.path.realpath(a.translator)]
-        if not os.path.isfile(translator[0]):
-            sys.exit(f"no translator at {translator[0]}")
-    else:
-        if os.path.exists(a.dotnet):
-            a.dotnet = os.path.abspath(a.dotnet)
-        src = os.path.realpath(a.ryubing) if a.ryubing else fetch_ryubing(work)
-        ryubing = patched_copy(src, work)
-        translator = [a.dotnet, build_tool(a.dotnet, ryubing, work)]
+    # A step that fails says so in one line (the player sees it under the launcher's step), not as a traceback.
     try:
+        if a.translator:
+            translator = [os.path.realpath(a.translator)]
+            if not os.path.isfile(translator[0]):
+                sys.exit(f"no translator at {translator[0]}")
+        else:
+            if os.path.exists(a.dotnet):
+                a.dotnet = os.path.abspath(a.dotnet)
+            src = os.path.realpath(a.ryubing) if a.ryubing else fetch_ryubing(work)
+            ryubing = patched_copy(src, work)
+            translator = [a.dotnet, build_tool(a.dotnet, ryubing, work)]
         build_pack(a, work, out, translator, source_stamp(a, sa.SHADER_DIRS))
     except ValueError as e:
         sys.exit(str(e))
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"{os.path.basename(str(e.cmd[0]))} stopped (exit {e.returncode}): see its output above")
+    except FileNotFoundError as e:
+        name = os.path.basename(str(e.filename or "")).lower()
+        if name.startswith("dotnet"):
+            sys.exit(f"can't run {e.filename}: install the .NET 10 SDK, or pass --translator (a published shader_xlate)")
+        if name.startswith("git"):
+            sys.exit(f"can't run {e.filename}: install Git (it applies the translator's patches)")
+        sys.exit(f"{e.filename}: not found")
+    except urllib.error.URLError as e:
+        sys.exit(f"can't download the translator's source ({RYUBING_URL}): {e.reason}; or pass --translator")
+    except OSError as e:
+        sys.exit(f"{e.filename or 'a file'}: {e.strerror or e}")
 
 
 if __name__ == "__main__":

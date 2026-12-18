@@ -395,6 +395,50 @@ FORMS = [
 ]
 
 
+def test_nsp_input_errors():
+    """nsp.py on what a player may give it: a key file with a BOM keeps its first key; a common ticket's title key is
+    found after an RSA-4096 signature and a personalized one's isn't taken; an XCI or a cut-short file is one line."""
+    import subprocess
+    import tempfile
+    import nsp
+    with tempfile.TemporaryDirectory() as tmp:
+        keys = os.path.join(tmp, 'prod.keys')
+        with open(keys, 'wb') as f:
+            f.write(b'\xef\xbb\xbfheader_key = ' + b'11' * 32 + b'\r\ntitlekek_00 = ' + b'22' * 16 + b'\r\n')
+        k = nsp.Keys(keys, None)
+        check(k.get('header_key') == b'\x11' * 32, 'nsp.py: a prod.keys with a BOM keeps its first key')
+
+        def ticket(sig, pad, key, rights, personalized=0):
+            body = bytearray(0x180)
+            body[0x40:0x50] = key
+            body[0x141] = personalized
+            body[0x160:0x170] = rights
+            return struct.pack('<I', sig) + b'\0' * pad + bytes(body)
+        common = ticket(0x10003, 0x23C, b'\xAA' * 16, b'\x01' * 16)
+        personal = ticket(0x10004, 0x13C, b'\xBB' * 16, b'\x02' * 16, personalized=1)
+        path = os.path.join(tmp, 'tickets.nsp')
+        with open(path, 'wb') as f:
+            f.write(make_pfs0([('a.tik', common), ('b.tik', personal), ('c.nca', b'')]))
+        seen = {}
+        real_open = nsp.open_nca
+        nsp.open_nca = lambda f, base, size, keys, tik: seen.update(tik)
+        try:
+            nsp.Nsp(path, k).f.close()
+        finally:
+            nsp.open_nca = real_open
+        check(seen == {b'\x01' * 16: b'\xAA' * 16},
+              f'nsp.py: the common RSA-4096 ticket\'s key, not the personalized one\'s: {seen}')
+        for name, blob, want in (('cart.xci', b'HEAD' + b'\0' * 60, 'not an NSP file'),
+                                 ('cut.nsp', make_pfs0([('x.nca', b'\0' * 0x100)]), 'incomplete')):
+            bad = os.path.join(tmp, name)
+            with open(bad, 'wb') as f:
+                f.write(blob)
+            r = subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'switch', 'nsp.py'), '--keys', keys, 'list', bad],
+                               capture_output=True, text=True)
+            check(r.returncode == 1 and want in r.stderr and 'Traceback' not in r.stderr,
+                  f'nsp.py on {name}: one line saying "{want}": {r.stderr.strip()[-300:]}')
+
+
 def test_lifter():
     """Every form through the emitter (recomp/emit.py) as one function of a module made here: none unhandled."""
     try:
@@ -414,7 +458,7 @@ def test_lifter():
     print(f'lifter: {e.handled} of {len(FORMS)} instruction forms emitted')
 
 
-for t in (test_pfs0, test_romfs, test_lz4, test_xts_roundtrip, test_lifter):
+for t in (test_pfs0, test_romfs, test_lz4, test_xts_roundtrip, test_nsp_input_errors, test_lifter):
     t()
 print('ok' if not failures else f'{len(failures)} failed')
 sys.exit(1 if failures else 0)

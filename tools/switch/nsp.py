@@ -63,7 +63,8 @@ class Keys:
 
     @staticmethod
     def _read_kv(path: str):
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        # utf-8-sig: a file saved as Notepad's "UTF-8 with BOM" keeps its first key.
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
             for line in f:
                 line = line.split("#", 1)[0].strip()
                 if "=" not in line:
@@ -201,6 +202,9 @@ class Nca:
 def open_nca(f, base: int, size: int, keys: Keys, tik_key: dict[bytes, bytes]) -> Nca:
     f.seek(base)
     enc = f.read(0xC00)
+    if len(enc) < 0xC00 or size < 0xC00:
+        raise UserError("an NCA in the NSP ends early: the NSP is incomplete (a copy or download cut short); "
+                        "copy or dump it again")
     hdr = xts_decrypt_nintendo(keys.get("header_key"), enc, 0)
     if hdr[0x200:0x204] not in (b"NCA3",):
         raise UserError("an NCA header doesn't decrypt: the header_key in your prod.keys isn't right "
@@ -218,6 +222,8 @@ def open_nca(f, base: int, size: int, keys: Keys, tik_key: dict[bytes, bytes]) -
         key = AES.new(keys.get(f"titlekek_{mk:02x}"), AES.MODE_ECB).decrypt(enc_tk)
     else:
         kaek_index = hdr[0x207]
+        if kaek_index > 2:
+            raise UserError("an NCA header names an unknown key area key: the NSP is damaged")
         kaek_name = ["key_area_key_application", "key_area_key_ocean", "key_area_key_system"][kaek_index]
         kaek = keys.get(f"{kaek_name}_{mk:02x}")
         area = AES.new(kaek, AES.MODE_ECB).decrypt(hdr[0x300:0x340])
@@ -366,11 +372,15 @@ class Nsp:
         for e in self.entries:
             if e.name.endswith(".tik"):
                 t = read(e.offset, e.size)
-                # Signature type 0x10004 (RSA-2048 SHA-256): 4 + 0x100 + 0x3C padding = 0x140 body.
-                body = 0x140
-                tk = t[body + 0x40:body + 0x50]
-                rid = t[body + 0x160:body + 0x170]
-                tik_keys[rid] = tk
+                # The body follows the signature, whose size its type gives (RSA-4096, RSA-2048, ECDSA), as
+                # switch_fs.cpp's parse_ticket. Only a common ticket's title key is the key itself: a personalized
+                # one's is encrypted for one console and would decrypt nothing.
+                sig = struct.unpack_from("<I", t, 0)[0] if len(t) >= 4 else 0
+                body = {0x10000: 0x240, 0x10003: 0x240, 0x10001: 0x140, 0x10004: 0x140,
+                        0x10002: 0x80, 0x10005: 0x80}.get(sig)
+                if body is None or len(t) < body + 0x170 or t[body + 0x141] != 0:
+                    continue
+                tik_keys[t[body + 0x160:body + 0x170]] = t[body + 0x40:body + 0x50]
         self.ncas: list[tuple[str, Nca]] = []
         for e in self.entries:
             if e.name.endswith(".nca"):
@@ -543,6 +553,15 @@ def main() -> int:
         {"list": cmd_list, "exefs": cmd_exefs, "romfs": cmd_romfs, "romfs-list": cmd_romfs_list}[args.cmd](nsp, args)
     except UserError as ex:
         print(f"nsp.py: {ex}", file=sys.stderr)
+        return 1
+    except (ValueError, struct.error, IndexError, StopIteration) as ex:
+        # A file that isn't an NSP (an XCI, an NSZ), or one cut short: one line, not a traceback.
+        what = "not an NSP file (an XCI cartridge image or a compressed NSZ isn't read)" if str(ex) == "not a PFS0" \
+            else f"the NSP is damaged or incomplete ({ex or type(ex).__name__})"
+        print(f"nsp.py: {args.nsp}: {what}", file=sys.stderr)
+        return 1
+    except OSError as ex:
+        print(f"nsp.py: {ex.filename or args.nsp}: {ex.strerror or ex}", file=sys.stderr)
         return 1
     return 0
 
