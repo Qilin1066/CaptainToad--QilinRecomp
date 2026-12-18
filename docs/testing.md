@@ -21,7 +21,7 @@ The design follows the family's deterministic replays (the Wii QilinRecomps' `*_
 | `TOAD_PICTURE_HASHES=<file>` | Every picture shown is hashed into the file, one line a frame. `1` sends them to the log instead. |
 | `TOAD_HASH_FRAMES=<frames>` | Hash only these frames: `all` (the default), or a list of `N`, `A-B` and `every:N` (`1,60,100-200,every:600`). |
 | `TOAD_SHOTS=<dir>` | Write PNG files: the script's `shot` lines, and the frames in `TOAD_SHOT_FRAMES=<frames>` as `frame_NNNNNNNN.png`. |
-| `TOAD_HEADLESS=1` | No window: the Display draws to an image of its own (`qilin::host::Display::Options::headless`). Hashes and shots imply it, because a picture is read back only when headless. |
+| `TOAD_HEADLESS=1` | No window: the Display draws to an image of its own (`qilin::host::Display::Options::headless`). Hashes and shots imply it, because a picture is read back only when headless. A headless run plays no sound on the computer (SDL's dummy output; `SDL_AUDIO_DRIVER=wasapi`, `pulseaudio` ... to hear it; `TOAD_AUDIO_CAPTURE` records it either way). |
 | `TOAD_WINDOW=<w>x<h>` | The window's size in pixels (headless: the image's, so the pictures are this size; 2520x1080 shows a 21:9 picture whole). |
 | `TOAD_SAVE_DIR=<dir>` | The data folder (saves, settings, log). The checker gives each scene a fresh one. |
 | `TOAD_AUDIO_CAPTURE=<file.wav>` | The final mix, as the audio renderer hands it to the output, is also written to this WAV file (PCM16, in the renderer's rate and channels: 48 kHz, stereo or the 5.1 the game may ask for; the log's `audio: capturing` line says which), headless too. Under `TOAD_REPLAY` the renderer is paced by the guest's clock (60 frames a second), so the file is as long as the frames it covers. The log gets an `audio:` line a second (the mixer's time, voices, peak, aux underruns, pacing). |
@@ -226,7 +226,7 @@ the engine hooks can report a point (`mark`), or a screen has a stable hash, use
 
 ## Diagnostics in the log
 
-For a problem report or an investigation, these add lines to `captaintoad.log` and stderr (the renderer's, marked, to stderr only: run from a terminal); none but `TOAD_PACING` changes what the game does. `0`, or unset, turns each off, but `TOAD_INPUT_LOG`, which any value turns on, `TOAD_TRACE`, which only `1` turns on, and `TOAD_PACING`, where `off` or `0` stops the pacing.
+For a problem report or an investigation, these add lines to `captaintoad.log` and stderr (the renderer's, marked, to stderr only: run from a terminal); none but `TOAD_PACING` changes what the game does. `1`, `on`, `true` or `yes` (any case) turns a switch on and `0`, `off`, `false`, `no` or unset turns it off (another value is said on stderr and left off); `TOAD_PACING` is the exception, where `off` or `0` stops the pacing.
 
 | Variable | What |
 |---|---|
@@ -237,5 +237,9 @@ For a problem report or an investigation, these add lines to `captaintoad.log` a
 | `TOAD_VK_MEMSTATS=<n>` | Every `n` presents (`1`: 600), the device memory in use and the objects the NVN layer and the kernel keep: a count that only grows over a long run is a leak. |
 | `TOAD_GPU_TIMING=1` or `=<file.csv>` | Frame, game and GPU times: a summary (mean, percentiles) every few hundred frames, to stderr only; with a file name also one CSV row a frame. |
 | `TOAD_AUDIO_TRACE=1` | The audio renderer's first 4000 commands and updates. |
-| `TOAD_INPUT_LOG=1` | Every change of the buttons, as the game is given them (on when set at all, even to `0`). |
+| `TOAD_INPUT_LOG=1` | Every change of the buttons, as the game is given them. |
 | `TOAD_PACING=off` | Presents are not paced to the frame cap (for measuring how fast the game can run, not for playing). |
+| `TOAD_CALL_TRACE=<part>,<part>...` | Each call into one of the game's own functions whose symbol contains a part (`call @<frame> <symbol> x0 ... s0 ...`) and its return (`ret`), from frame `TOAD_CALL_TRACE_FROM` (default 0), at most `TOAD_CALL_TRACE_MAX` calls (default 4000). |
+| `TOAD_REPLAY_THREAD_REPORT=<frame>` | Under a replay, every guest thread and what it waits for, once that frame is reached (the same report a replay gives by itself when no frame comes for a while). |
+| `TOAD_RENDER_TRACE=1` | The presents (each with the draws into its texture since the last, the first 8 and then at powers of two), and the draws into the textures named in `TOAD_RENDER_WATCH=<id>,<id>...` (hex). stderr only. |
+| `TOAD_RENDER_NO_CULL=1` | Draws with face culling off (to tell missing geometry from wrongly culled geometry). Changes the picture. |
