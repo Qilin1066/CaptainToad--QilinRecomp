@@ -161,6 +161,10 @@ void vm_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm) {
 }
 
 VmInfo vm_query(uint64_t addr) {
+    // Outside the address space, as Horizon answers: from its end to the top, inaccessible (a walk of the memory
+    // by addr + size ends there instead of being given a free region of size 0 at the top, for ever).
+    constexpr uint64_t top = kAddressSpaceBase + kAddressSpaceSize;
+    if (addr < kAddressSpaceBase || addr >= top) return {top, 0 - top, kMemInaccessible, 0};
     std::lock_guard lk(g_vm_lock);
     auto it = g_vm.upper_bound(addr);
     uint64_t gap_end = it == g_vm.end() ? kAddressSpaceBase + kAddressSpaceSize : it->first;

@@ -399,6 +399,11 @@ void read_file(CPU& c) {
         }
         f = file_->f;
         if (file_->mode & 2) std::fflush(f.get());
+        if (const int64_t size = plat::file_size(f.get()); size >= 0 && !fs_guest::read_fits(int64_t(c.x[2]), size)) {
+            if (c.x[0]) st<uint64_t>(c.x[0], 0);
+            c.x[0] = kOutOfRange;  // a negative offset, or past the end
+            return;
+        }
     }
     const uint64_t got = plat::read_at(f.get(), int64_t(c.x[2]), reinterpret_cast<void*>(c.x[3]), c.x[4]);
     if (c.x[0]) st<uint64_t>(c.x[0], got);

@@ -37,4 +37,8 @@ inline bool write_fits(int64_t offset, uint64_t size, int64_t file_size, bool ap
     return append || end <= file_size;
 }
 
+// nn::fs::ReadFile(offset) on a file `file_size` bytes long: as the console, a negative offset or one past the end
+// is ResultOutOfRange (at the end itself, 0 bytes are read).
+inline bool read_fits(int64_t offset, int64_t file_size) { return offset >= 0 && offset <= file_size; }
+
 }  // namespace nx::fs_guest

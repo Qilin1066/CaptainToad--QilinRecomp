@@ -307,6 +307,9 @@ std::shared_ptr<KSharedMemory> make_shared_memory(const std::string& name, uint6
 uint32_t map_shared_memory(KSharedMemory& s, uint64_t addr, uint64_t size) {
     // The guest picks `addr`; we cannot alias pages cheaply, so the service keeps writing to s.host and the
     // guest reads at addr. Record the mapping: services update both through shm_sync().
+    // Smaller than the memory: the services write all s.size bytes at s.host, past what was committed (a crash of the
+    // host). Horizon refuses it: InvalidSize.
+    if (size < s.size) return 0xCA01;
     if (!commit(addr, size)) return 0x10801;  // (logged) out of memory, as the heap's
     vm_set(addr, size, 0x06 /* shared */, 3);
     std::memcpy(reinterpret_cast<void*>(addr), reinterpret_cast<void*>(s.host), std::min(size, s.size));

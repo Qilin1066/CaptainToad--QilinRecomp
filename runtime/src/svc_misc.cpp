@@ -17,6 +17,7 @@ std::shared_ptr<Service> make(const char* name, std::function<void(Service&)> se
 
 std::shared_ptr<Service> parental_control() {
     return make("IParentalControlService", [](Service& s) {
+        s.cmds[1] = [](IpcCtx&) { return 0u; };                             // Initialize
         s.cmds[1403] = [](IpcCtx& c) { c.push<uint8_t>(0); return 0u; };  // IsRestrictionEnabled
         s.cmds[1001] = [](IpcCtx&) { return 0u; };                          // CheckFreeCommunicationPermission
     });
@@ -37,6 +38,22 @@ ServiceRegistrar r_lm("lm", [] {
         s.cmds[0] = [](IpcCtx& c) { c.push_object(make("ILogger")); return 0u; };  // OpenLogger
     });
 });
+
+// Play reports (the console's telemetry): taken and dropped. Answered, so the stub report keeps to real gaps.
+ServiceRegistrar r_prepo_u("prepo:u", [] {
+    return make("prepo:u", [](Service& s) {
+        s.cmds[10100] = [](IpcCtx&) { return 0u; };  // SaveReport
+        s.cmds[10101] = [](IpcCtx&) { return 0u; };  // SaveReportWithUser
+        s.cmds[10102] = [](IpcCtx&) { return 0u; };  // SaveReport (3.0.0+)
+        s.cmds[10103] = [](IpcCtx&) { return 0u; };  // SaveReportWithUser (3.0.0+)
+        s.cmds[10104] = [](IpcCtx&) { return 0u; };  // SaveReport (6.0.0+)
+        s.cmds[10105] = [](IpcCtx&) { return 0u; };  // SaveReportWithUser (6.0.0+)
+    });
+});
+
+// Add-on content: the game's nn::aoc calls are answered on the host (hle_system.cpp); the session it opens first
+// needs no commands of its own.
+ServiceRegistrar r_aoc_u("aoc:u", [] { return make("aoc:u"); });
 
 ServiceRegistrar r_apm("apm", [] {
     return make("apm", [](Service& s) {

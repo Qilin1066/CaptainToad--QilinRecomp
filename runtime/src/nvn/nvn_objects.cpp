@@ -218,11 +218,18 @@ void MemoryPoolInitialize(CPU& c) {  // NVNboolean (NVNmemoryPool*, const NVNmem
     made.size = driver(c, "nvnMemoryPoolBuilderGetSize", {builder});
     made.flags = uint32_t(driver(c, "nvnMemoryPoolBuilderGetFlags", {builder}));
     made.gpu = gpu_alloc(made.size);
-    auto& p = make<MemoryPool>(guest, std::move(made));
+    MemoryPool* pool = nullptr;
     {
+        // A pool initialized again without its Finalize: make() frees the old one, whose GPU range must go with it
+        // (it was left pointing at the freed pool, and a GPU address in it read freed memory).
         std::lock_guard lk(g_gpu_lock);
-        g_pools_by_gpu[p.gpu] = &p;
+        if (const auto* old = get<MemoryPool>(guest))
+            if (const auto it = g_pools_by_gpu.find(old->gpu); it != g_pools_by_gpu.end() && it->second == old)
+                g_pools_by_gpu.erase(it);
+        pool = &make<MemoryPool>(guest, std::move(made));
+        g_pools_by_gpu[pool->gpu] = pool;
     }
+    auto& p = *pool;
     if (g_trace)
         log("nvn: pool %llx: memory %llx size %llx flags %x gpu %llx", static_cast<unsigned long long>(guest),
             static_cast<unsigned long long>(p.memory), static_cast<unsigned long long>(p.size), p.flags,

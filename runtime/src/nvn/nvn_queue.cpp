@@ -37,10 +37,7 @@ namespace nx::nvn {
 namespace {
 std::atomic<uint64_t> g_presents{0};
 
-const bool g_stats = [] {
-    const char* v = std::getenv("TOAD_NVN_STATS");
-    return v && *v && *v != '0';
-}();
+const bool g_stats = qilin::rt::env_switch("TOAD_NVN_STATS");
 std::array<std::atomic<uint64_t>, std::variant_size_v<render::Command>> g_recorded{};
 std::atomic<uint64_t> g_program_stages{0}, g_program_translated{0}, g_programs{0};
 thread_local render::TextureId g_scene_color = 0;
@@ -554,7 +551,10 @@ void WindowGetNumActiveTextures(CPU& c) {
 }
 
 void WindowSetNumActiveTextures(CPU& c) {
-    if (auto* w = get<Window>(c.x[0])) w->active = std::clamp(int(c.x[1]), 1, std::max(1, int(w->textures.size())));
+    if (auto* w = get<Window>(c.x[0])) {
+        w->active = std::clamp(int(c.x[1]), 1, std::max(1, int(w->textures.size())));
+        w->next %= w->active;  // (fewer active: the next acquire stays among them)
+    }
 }
 
 void WindowGetPresentInterval(CPU& c) {

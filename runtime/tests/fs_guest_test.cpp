@@ -24,6 +24,7 @@ bool refused(std::string_view part) { return !nx::fs_guest::component(part).has_
 
 int main() {
     using nx::fs_guest::component;
+    using nx::fs_guest::read_fits;
     using nx::fs_guest::write_fits;
     namespace stdfs = std::filesystem;
 
@@ -60,6 +61,8 @@ int main() {
     int64_t end = -1;
     check(write_fits(0, 16, 16, false, end) && end == 16, "a write inside the file");
     check(!write_fits(8, 16, 16, false, end), "past the end without AllowAppend");
+    check(read_fits(0, 16) && read_fits(16, 16) && read_fits(0, 0), "a read inside the file, or at its end");
+    check(!read_fits(17, 16) && !read_fits(-1, 16) && !read_fits(INT64_MIN, 0), "a read past the end or before the start is out of range");
     check(write_fits(8, 16, 16, true, end) && end == 24, "past the end with AllowAppend");
     check(!write_fits(-16, 32, 64, true, end), "a negative offset is out of range (it wrapped to a small end)");
     check(!write_fits(INT64_MAX - 4, 8, 0, true, end), "an end past 2^63 is out of range");
