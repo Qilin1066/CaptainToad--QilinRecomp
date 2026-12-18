@@ -47,7 +47,17 @@ def main():
                     help="a file recording what the lift was made from: a lift with the same inputs and its files "
                          "unchanged does nothing (recomp/files.py)")
     args = ap.parse_args()
-    base = int(args.base, 0)
+    # What can be checked before the minutes of analysis: said as a usage error, not a traceback.
+    try:
+        base = int(args.base, 0)
+    except ValueError:
+        ap.error(f"--base {args.base}: not a number (e.g. 0x4000000000)")
+    if not os.path.isfile(args.nso):
+        ap.error(f"no module at {args.nso}: give the extracted exefs/main or exefs/sdk")
+    if args.dispatched and not os.path.isfile(args.dispatched):
+        ap.error(f"no --dispatched file at {args.dispatched}")
+    if args.jobs is not None and args.jobs < 1:
+        ap.error("--jobs takes 1 or more")
     name = args.name
 
     t = time.time()

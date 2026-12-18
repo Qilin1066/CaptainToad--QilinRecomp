@@ -33,8 +33,10 @@ GENERATED_MARKER = "QILIN_SWITCH_" + "GENERATED_FROM_GAME_CODE"
 # A prod.keys / title.keys line: name containing key, kek or seed, then hex.
 KEY_LINE = re.compile(
     r"^\s*[A-Za-z0-9_]*(key|kek|seed)[A-Za-z0-9_]*\s*=\s*[0-9A-Fa-f]{32,}\s*$",
-    re.MULTILINE,
+    re.MULTILINE | re.IGNORECASE,  # (HEADER_KEY = ... too)
 )
+# A title.keys line: a rights ID, then its title key.
+TITLE_KEY_LINE = re.compile(r"^\s*[0-9A-Fa-f]{32}\s*=\s*[0-9A-Fa-f]{32}\s*$", re.MULTILINE)
 
 
 def list_files(staged: bool) -> list[Path]:
@@ -68,8 +70,11 @@ def problems_for(path: Path, allow_large: bool = False) -> list[str]:
     data = path.read_bytes()
     if GENERATED_MARKER.encode() in data:
         found.append("generated from game code")
-    if KEY_LINE.search(data.decode("utf-8", errors="ignore")):
+    text = data.decode("utf-8", errors="ignore")
+    if KEY_LINE.search(text):
         found.append("contains a key in prod.keys format")
+    if TITLE_KEY_LINE.search(text):
+        found.append("contains a title key in title.keys format")
     return found
 
 

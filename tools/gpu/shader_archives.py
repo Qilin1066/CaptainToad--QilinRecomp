@@ -506,7 +506,14 @@ def collect(romfs, exefs, everything=False):
     issues = []
     programs = {}  # the stages' keys in nn::gfx order (vertex, hull, domain, geometry, pixel): first id
     for name, load in game_files(romfs, exefs, everything):
-        data = load()
+        try:
+            data = load()
+        except (OSError, ValueError, struct.error, IndexError) as e:
+            # One damaged or unreadable archive: said (with its name) and passed over, not a traceback for the step.
+            print(f"{name}: can't read it ({e}): its shaders are left out; extract the game again if it is damaged",
+                  file=sys.stderr)
+            issues.append(f"{name}: unreadable ({e})")
+            continue
         if struct.pack("<I", CONTROL_MAGIC) not in data and b"Yaz0" != data[:4]:
             continue
         root = scan_file(data, name)
@@ -594,6 +601,13 @@ def main():
     ap.add_argument("--exefs")
     ap.add_argument("--all", action="store_true", help="every RomFS file, not just the shader folders")
     a = ap.parse_args()
+    # What the command needs, checked before the minutes of reading the game's files.
+    if a.command in ("programs", "extract") and not a.out:
+        sys.exit("programs needs a manifest" if a.command == "programs" else "extract needs a job directory")
+    if a.command == "extract" and inside_repository(os.path.realpath(a.out)):
+        sys.exit(f"refusing to write game data inside the repository: {os.path.realpath(a.out)}")
+    if not os.path.isdir(a.romfs):
+        sys.exit(f"no RomFS folder at {a.romfs}")
     blocks, groups, issues, programs = collect(a.romfs, a.exefs, a.all)
     report(blocks, groups, issues)
     if a.command == "programs":

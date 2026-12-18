@@ -345,6 +345,13 @@ def run_scene(command: list[str], name: str, scene: dict, out: Path, save: Path 
 
 
 def cmd_run(args) -> int:
+    if args.times < 1:
+        sys.exit("--times takes 1 or more")
+    if args.save and not Path(args.save).is_dir():
+        # (else every scene would start from an empty data folder and be compared as if from this one)
+        sys.exit(f"--save: no data folder at {args.save}")
+    if not Path(args.game).is_file():
+        sys.exit(f"--game: no program at {args.game}")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     scenes = load_scenes(args.only)

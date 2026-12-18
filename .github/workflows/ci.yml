@@ -91,7 +91,7 @@ jobs:
       # The lifter and the tools need the game to run; check they at least compile.
       - name: Python sources compile
         if: matrix.sweep
-        run: python3 -m py_compile recomp/*.py tools/*.py tools/switch/*.py tools/tests/*.py
+        run: python3 -m py_compile recomp/*.py tools/*.py tools/switch/*.py tools/tests/*.py tools/gpu/*.py tools/check/*.py
 
   # Every test with AddressSanitizer (and LeakSanitizer) and UndefinedBehaviorSanitizer: GCC 14,
   # the first report fails the run. Graphical tests draw with Mesa's lavapipe under Xvfb, as the

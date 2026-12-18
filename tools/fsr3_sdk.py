@@ -2,8 +2,11 @@
 
 Writes, under host/src/fsr3/, which are committed (the runtime builds
 no shaders):
-  fsr3_upscale_spirv.inc  every upscaler pass but the debug view, in an LDR and
-                          an HDR variant where the two differ;
+  fsr3_upscale_spirv.inc  the upscaler's passes but the debug view and those
+                          below, in an LDR and an HDR variant where the two differ;
+  fsr3_upscale_resolve_spirv.inc
+                          its accumulate, RCAS and reactive-mask passes, the
+                          same way;
   fsr3_fg_spirv.inc       every frame-generation pass (optical flow, then frame
                           interpolation) but the debug view.
 Each pass is emitted as fsr3_<pass>[] (the SPIR-V words), fsr3_<pass>_local_size[3],
