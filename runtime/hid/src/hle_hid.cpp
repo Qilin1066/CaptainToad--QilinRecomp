@@ -290,6 +290,7 @@ struct Touch {
     int64_t sampling = 0;
     bool down = false;
     bool mouse_down = false;  // the mouse's left button went down on the picture and is still held
+    bool finger_down = false;  // a finger on the touch screen went down on the picture and is still there
     uint64_t last_ns = 0;
 };
 Touch g_touch;
@@ -297,7 +298,14 @@ Touch g_touch;
 // Where the touch screen is touched now, in screen units.
 bool touching(float& x, float& y) {
     PadSource* src = source();
-    if (src && src->touch(x, y)) return true;
+    if (src && src->touch(x, y)) {
+        // As the mouse: a touch that starts on the black bars beside the picture isn't one at its edge.
+        int32_t px, py;
+        if (!g_touch.finger_down && !touch_point(x, y, px, py)) return false;
+        g_touch.finger_down = true;
+        return true;
+    }
+    g_touch.finger_down = false;
     poll_pad(0);  // the stick pointer's button
     const Pointer& p = pointer();
     if (p.on && p.touching && cfg().handheld) {

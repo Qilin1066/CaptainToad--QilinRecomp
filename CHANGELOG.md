@@ -32,6 +32,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Graphics: shaders with clip or cull distances, dual-source blending and cube-map arrays get the device features they need (they were invalid on strict drivers); copies between integer and float textures, and of multisampled depth, are no longer sent to Vulkan as invalid blits or resolves; a sampler with mipmapping off and a minimum LOD above 0.25 is no longer invalid; with FSR 3 frame generation, resizing the window no longer leaves the present filter sampling a freed image.
 - Fonts: a file in the `fonts` folder that isn't a font is named in `captaintoad.log`; on Windows, Korean text uses Malgun Gothic (it was empty boxes with Arial). The README lists the `fonts` folder.
 - `TOAD_FSR3` takes any case (`Quality`) and says when its value isn't a mode, and `TOAD_FSR3_FRAME_GENERATION` other than 0 or 1 is said instead of turning frame generation off.
+- Rumble: a controller no longer keeps rumbling when the game destroys or re-points the vibration target that was driving it (a scene change during an effect).
+- Touch screens: a finger put down on the black bars beside the picture is no longer a touch at the picture's edge (as the mouse already did).
+- `TOAD_AUDIO_CAPTURE`: when the output's format changes mid-run the capture's end is said in the log.
 - `qilin` (the kit's tool) on Windows reads `QILIN_PYTHON` with non-ASCII paths, and says when a step crashed (a Windows status such as a stack overflow) instead of a meaningless exit code.
 
 ## [0.3.0] - 2026-12-17

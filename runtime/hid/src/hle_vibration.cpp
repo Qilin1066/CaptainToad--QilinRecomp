@@ -126,6 +126,10 @@ void forget_node(uint64_t a) {
     for (const auto& [addr, conn] : g_graph.connections)
         if (conn.source == a || conn.destination == a) gone.push_back(addr);
     for (uint64_t conn : gone) disconnect(conn);
+    // A target destroyed while its motor runs: stopped, as UnsetHandle does (its side's last value kept the
+    // controller rumbling, re-sent every poll).
+    if (const auto it = g_graph.nodes.find(a); it != g_graph.nodes.end() && it->second.has_handle)
+        vibrate(it->second.handle, kVibrationNeutral);
     g_graph.nodes.erase(a);
     std::erase(g_graph.order, a);
 }
@@ -440,8 +444,10 @@ void TargetSetHandle(CPU& c) {  // SetVibrationDeviceHandle(const VibrationDevic
     if (!c.x[1]) return;
     Node& n = node_at(c.x[0]);
     n.kind = Kind::Target;
+    const uint32_t handle = ld<uint32_t>(c.x[1]);
+    if (n.has_handle && n.handle != handle) vibrate(n.handle, kVibrationNeutral);  // (the motor it leaves stops)
     n.has_handle = true;
-    n.handle = ld<uint32_t>(c.x[1]);
+    n.handle = handle;
     st<uint8_t>(c.x[0] + L::kTargetHasHandle, 1);
     st<uint32_t>(c.x[0] + L::kTargetHandle, n.handle);
 }

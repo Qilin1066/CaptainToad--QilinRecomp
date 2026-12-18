@@ -103,8 +103,16 @@ void capture(const int16_t* pcm, size_t frames, int channels, unsigned rate) {
             }
         }
     }
-    if (g_capture && g_capture->is_open() && g_capture->rate() == rate && g_capture->channels() == channels)
+    if (!g_capture || !g_capture->is_open()) return;
+    if (g_capture->rate() == rate && g_capture->channels() == channels) {
         g_capture->write(pcm, frames);
+    } else {  // (a WAV has one format: said once, or the file just ended early with no reason given)
+        static bool said = false;
+        if (!said)
+            nx::log("audio: TOAD_AUDIO_CAPTURE stopped: the output is now %u Hz, %d channels (the file's: %u Hz, %d)",
+                    rate, channels, g_capture->rate(), g_capture->channels());
+        said = true;
+    }
 }
 
 // TOAD_AUDIO_TRACE=1: the voices' setup and wave buffers in the log ("audio trace:"), up to kTraceLines lines,
