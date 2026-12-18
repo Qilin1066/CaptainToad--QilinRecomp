@@ -100,7 +100,7 @@ class Byml:
 def courses(romfs: str):
     raw = open(os.path.join(romfs, "SystemData", "StageList.szs"), "rb").read()
     d = sa.yaz0(raw) if raw[:4] == b"Yaz0" else raw
-    files = {name: d[o:o + n] for name, o, n in sa.sarc_files(d, 0)}
+    files = {name: d[o:o + n] for name, o, n in sa.sarc_files(d, 0, len(d))}
     byml = files.get("StageList.byml")
     if byml is None:
         raise SystemExit("StageList.szs holds no StageList.byml")

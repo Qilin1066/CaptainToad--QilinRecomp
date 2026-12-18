@@ -72,7 +72,12 @@ def textures(d, base):
 
 def scan(d, base, size, where):
     if bytes(d[base:base + 4]) == b"SARC":
-        for name, off, n in sa.sarc_files(d, base):
+        try:
+            members = sa.sarc_files(d, base, size)
+        except (struct.error, ValueError) as e:  # a damaged archive: said, and the rest still scanned
+            print(f"{where}: {e}", file=sys.stderr)
+            return
+        for name, off, n in members:
             yield from scan(d, off, n, f"{where}/{name}")
         return
     view = bytes(d[base:base + size])
