@@ -11,6 +11,7 @@
 # the "no game" message (and log game.conf's IOS_SELFTEST_LINES), then open its
 # window and draw with MoltenVK.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 game=$1
 kit=$(cd "$2" && pwd)
 sim=

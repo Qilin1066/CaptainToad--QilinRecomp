@@ -32,6 +32,7 @@
 #   BUILD_DIR      where to build (default build-player-kit-linux)
 #   CMAKE_EXTRA    more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# -eq 3 ] || { echo "usage: tools/player-kit/package-linux.sh <game> <version> <out.tar.gz>" >&2; exit 2; }
 game=$1
 version=$2

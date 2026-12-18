@@ -17,6 +17,7 @@
 # lifter). The licences go to <build>/kit-python-licences/{Python,capstone,
 # python-lz4} for game.conf's game_licences.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# -ge 4 ] || { echo "usage: tools/player-kit/kit-python.sh <python archive> <kit> <python folder name> <build folder> [<pip platform>]" >&2; exit 2; }
 archive=$1
 kit=$2

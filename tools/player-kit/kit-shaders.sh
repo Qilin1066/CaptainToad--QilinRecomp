@@ -16,6 +16,7 @@
 # licence and notices) for game.conf's game_licences. macOS's
 # packaging signs the executables with its other binaries.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# -ge 4 ] || { echo "usage: tools/player-kit/kit-shaders.sh <published folder> <kit> <build folder> <rid>..." >&2; exit 2; }
 published=$1
 kit=$2

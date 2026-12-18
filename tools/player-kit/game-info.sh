@@ -16,6 +16,7 @@
 #   game-info.sh ci-checks        runs the project's own CI checks
 # GITHUB_REF and GITHUB_REF_NAME are the run's (GitHub Actions sets them).
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 ref=${GITHUB_REF:-}

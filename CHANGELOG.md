@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Scripts: the packaging scripts clear `CDPATH`, so with it set a relative `cd` no longer goes to a folder of that name elsewhere or prints the folder into a path (`$(cd ... && pwd)` held it twice); a new test, `toad_shell_syntax_test`, parses every shell script with sh and bash (bash alone for bash scripts)
 - Game files: `qilin identify` and the extraction leave out an add-on content pack whose key isn't in `prod.keys`/`title.keys` (saying so) instead of failing on it, and an unreadable extra NSP in the folder (a half-downloaded copy) no longer stops the game being found. A hand-written `layout.txt` may have a UTF-8 byte order mark, Windows line ends, spaces around `=`, quoted paths and paths relative to the game folder. An extraction is redone when `romfs`, `exefs/main`, `exefs/sdk`, an add-on's folder or `layout.txt` went missing, instead of being skipped as done.
 - Keys: `--keys <folder>` is the only place looked in when given (a `prod.keys` elsewhere was used quietly), `title.keys` is found in a `keys` folder beside `prod.keys`, and key files saved with a byte order mark are read.
 - NSP reading (`tools/switch/nsp.py`): an XCI, NSZ, cut or damaged file is named as such in one line instead of a Python traceback; tickets with RSA-4096 or ECDSA signatures are read; personalized (console-bound) tickets are skipped as such.
