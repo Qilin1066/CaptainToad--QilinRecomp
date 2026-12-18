@@ -186,7 +186,8 @@ uint64_t pool_host(uint64_t pool, uint64_t offset) {
     std::shared_lock lk(objects_lock());
     const MemoryPool* p = find_pool(pool);
     if (!p) return 0;
-    if (p->memory) return p->memory + offset;
+    // (past the pool's end: nothing, not a host address beyond its memory that uploads would read or write)
+    if (p->memory) return offset <= p->size ? p->memory + offset : 0;
     return host_of(*p, offset, nullptr);
 }
 

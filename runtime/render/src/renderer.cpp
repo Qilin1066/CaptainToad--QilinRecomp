@@ -1114,6 +1114,9 @@ bool Replayer::generate_fsr3_frame(GpuImage& with_hud) {
         retire(fsr3_generated_);
         fsr3_hudless_ = make_image(srgb, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, w, h, 1, 1, 1, false);
         fsr3_generated_ = make_image(encoded, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, w, h, 1, 1, 1, false);
+        // Shown (through the present filter, which keeps a descriptor set per view): its view said retired with it,
+        // as the shown images' are, or the filter sampled a destroyed view after a resize.
+        fsr3_generated_.presented = true;
         fsr3_last_generated_ = 0;
     }
     if (!(fsr3_hudless_.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(fsr3_generated_.usage & VK_IMAGE_USAGE_STORAGE_BIT))
@@ -1415,8 +1418,9 @@ void Replayer::copy(const CopyTexture& c) {
     barrier(si, slay);
     if (!same) barrier(di, dlay);
     const VkImageSubresourceLayers ss{si.aspect, sl, 0, 1}, ds{di.aspect, dl, 0, 1};
+    // (A resolve is of colour only: a multisampled depth or stencil copy isn't one, VUID-vkCmdResolveImage-srcImage-06762.)
     if (si.samples != VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT && si.format == di.format &&
-        same_size) {
+        same_size && si.aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
         VkImageResolve r{};
         r.srcSubresource = ss, r.dstSubresource = ds;
         r.srcOffset = {sx, sy, 0}, r.dstOffset = {dx, dy, 0};
@@ -1430,6 +1434,9 @@ void Replayer::copy(const CopyTexture& c) {
         vkCmdCopyImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &r);
     } else if (si.samples == VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT && si.aspect == di.aspect &&
                (si.aspect == VK_IMAGE_ASPECT_COLOR_BIT || si.format == di.format) &&
+               // A blit converts within a numeric class only (integer to float is VUID-vkCmdBlitImage-srcImage-00229).
+               (si.format == di.format ||
+                host_format(s->desc.nvn_format).numeric == host_format(d->desc.nvn_format).numeric) &&
                (optimal_features(gpu_, si.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
                (optimal_features(gpu_, di.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
         VkImageBlit b{};

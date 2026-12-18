@@ -181,7 +181,9 @@ VkSampler Replayer::sampler(const SamplerDesc& d) {
     ci.compareEnable = d.compare_mode == 1;
     ci.compareOp = d.compare_func >= 1 && d.compare_func <= 8 ? VkCompareOp(d.compare_func - 1) : VK_COMPARE_OP_ALWAYS;
     ci.minLod = std::max(d.min_lod, 0.0f);
-    ci.maxLod = m <= 1 ? 0.25f : std::max(ci.minLod, d.max_lod);  // no mipmapping: level 0 only
+    // No mipmapping: level 0 only. Never under minLod (a minimum LOD above 0.25 with mipmapping off made an invalid
+    // sampler: VUID-VkSamplerCreateInfo-maxLod-01973).
+    ci.maxLod = m <= 1 ? std::max(ci.minLod, 0.25f) : std::max(ci.minLod, d.max_lod);
     const bool black = d.border[0] == 0 && d.border[1] == 0 && d.border[2] == 0;
     ci.borderColor = black ? (d.border[3] == 0 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK)
                            : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;

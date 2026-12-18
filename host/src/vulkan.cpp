@@ -281,6 +281,13 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     f2.features.vertexPipelineStoresAndAtomics = have.vertexPipelineStoresAndAtomics;
     f2.features.fragmentStoresAndAtomics = have.fragmentStoresAndAtomics;
     f2.features.independentBlend = have.independentBlend;
+    // Also theirs: gl_PerVertex's clip and cull distances, which every translated vertex shader declares (the
+    // ClipDistance and CullDistance capabilities, VUID-VkShaderModuleCreateInfo-pCode-08740 without these), the
+    // console's second-source blend factors (SRC1_*: dualSrcBlend) and cube-map arrays.
+    f2.features.shaderClipDistance = have.shaderClipDistance;
+    f2.features.shaderCullDistance = have.shaderCullDistance;
+    f2.features.dualSrcBlend = have.dualSrcBlend;
+    f2.features.imageCubeArray = have.imageCubeArray;
     f2.features.shaderStorageImageWriteWithoutFormat = have.shaderStorageImageWriteWithoutFormat;
     f2.features.shaderStorageImageReadWithoutFormat = have.shaderStorageImageReadWithoutFormat;
     f2.features.shaderStorageImageExtendedFormats = have.shaderStorageImageExtendedFormats;
