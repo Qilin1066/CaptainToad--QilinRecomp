@@ -594,6 +594,9 @@ def report(blocks, groups, issues):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):  # (names printed to a cp1252 pipe: escaped, not an exception)
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=("census", "extract", "programs"))
     ap.add_argument("romfs")
@@ -622,7 +625,9 @@ def main():
         if inside_repository(out):
             sys.exit(f"refusing to write game data inside the repository: {out}")
         os.makedirs(out, exist_ok=True)
-        with open(os.path.join(out, "jobs.tsv"), "w", newline="\n") as m:
+        # UTF-8 whatever the locale (the kit runs this with -I, where PYTHONUTF8 is ignored): RomFS and archive member
+        # names outside cp1252 stopped the whole step with a UnicodeEncodeError on Windows.
+        with open(os.path.join(out, "jobs.tsv"), "w", newline="\n", encoding="utf-8") as m:
             m.write("key\tstage\tgroup\tuses\tfirst_id\n")
             for key in sorted(blocks):
                 kind, code, ctrl, sid, uses, group = blocks[key]

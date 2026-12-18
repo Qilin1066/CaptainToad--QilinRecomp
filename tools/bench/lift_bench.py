@@ -35,7 +35,7 @@ NX_BASE = 0x300000000 if sys.platform == "darwin" else 0x4000000000
 
 def parse_opts(text):
     """Options from command-line style text, starting from all on (as python -m recomp does)."""
-    vals = {k: True for k in emit.Options.NAMES}
+    vals = {k: k not in emit.Options.OPT_IN for k in emit.Options.NAMES}  # (opt-in ones off, as recomp leaves them)
     for a in shlex.split(text or ""):
         if a == "--plain":
             vals = {k: False for k in vals}

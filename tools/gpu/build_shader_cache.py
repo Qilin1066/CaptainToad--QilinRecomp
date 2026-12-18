@@ -64,7 +64,7 @@ def fetch_ryubing(work):
     archive = os.path.join(work, f"ryubing-{RYUBING_COMMIT[:10]}.tar.gz")
     if not os.path.isfile(archive):
         print(f"downloading {RYUBING_URL}", flush=True)
-        with urllib.request.urlopen(RYUBING_URL) as r, open(archive + ".part", "wb") as f:
+        with urllib.request.urlopen(RYUBING_URL, timeout=60) as r, open(archive + ".part", "wb") as f:
             shutil.copyfileobj(r, f)
         os.replace(archive + ".part", archive)
     digest = sha256_of(archive)
@@ -315,6 +315,8 @@ def main():
         sys.exit(f"{e.filename}: not found")
     except urllib.error.URLError as e:
         sys.exit(f"can't download the translator's source ({RYUBING_URL}): {e.reason}; or pass --translator")
+    except TimeoutError:
+        sys.exit(f"downloading the translator's source ({RYUBING_URL}) stalled for a minute: try again, or pass --translator")
     except OSError as e:
         sys.exit(f"{e.filename or 'a file'}: {e.strerror or e}")
 

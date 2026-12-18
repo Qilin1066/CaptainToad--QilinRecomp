@@ -40,8 +40,10 @@ def fetch(output, name, archives):
             raise ValueError(f"Unexpected SHA-256 for {name}")
         temporary.replace(archive)
     with archive.open("rb") as source:
-        if hashlib.file_digest(source, "sha256").hexdigest() != expected:
-            raise ValueError(f"Unexpected SHA-256 for {archive}")
+        damaged = hashlib.file_digest(source, "sha256").hexdigest() != expected
+    if damaged:  # (a cached archive gone bad: removed, so the next run downloads it again)
+        archive.unlink()
+        raise ValueError(f"Unexpected SHA-256 for {archive}: removed; run again to download it again")
     destination = output / name if name == "python-android" else output
     destination.mkdir(exist_ok=True)
     with tarfile.open(archive) as source:

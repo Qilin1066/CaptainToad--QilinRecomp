@@ -271,10 +271,16 @@ def lint_scenes(scenes: dict) -> list[str]:
         if not isinstance(s.get("frames"), int) or s["frames"] <= 0:
             problems.append(f"{name}: frames, the frame it ends at, is a whole number")
         problems += [f"{name}: {p}" for p in check_script(s.get("script", []))]
-        try:
-            parse_frames(s.get("check"))
-        except ValueError as e:
-            problems.append(f"{name}: check: {e}")
+        if "check" in s and not isinstance(s["check"], str):
+            problems.append(f"{name}: check is text (\"all\", \"60\", \"1-60, every:30\"), not {type(s['check']).__name__}")
+        else:
+            try:
+                parse_frames(s.get("check"))
+            except ValueError as e:
+                problems.append(f"{name}: check: {e}")
+        env = s.get("env", {})
+        if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+            problems.append(f"{name}: env maps names to text values (\"TOAD_FPS\": \"60\", quoted)")
         if "after" in s and s["after"] not in seen:
             problems.append(f"{name}: starts after {s['after']}, which isn't a scene before it")
         seen.append(name)
@@ -294,7 +300,7 @@ def scene_env(scene: dict, save: Path, script: Path, hashes: Path, shots: Path |
     })
     if shots:
         env["TOAD_SHOTS"] = str(shots)
-    env.update(scene.get("env", {}))
+    env.update({str(k): str(v) for k, v in scene.get("env", {}).items()})
     return env
 
 
@@ -383,6 +389,8 @@ def cmd_run(args) -> int:
                 problems.append(f"not deterministic: {text}")
         if args.times > 1:
             shutil.copyfile(first.hashes, out / f"{name}.txt")
+            if (out / f"{name}.run1.log").exists():  # (the <scene>.log the documentation names: run 1's)
+                shutil.copyfile(out / f"{name}.run1.log", out / f"{name}.log")
             if (out / f"{name}.save").exists():
                 shutil.rmtree(out / f"{name}.save")
             shutil.copytree(out / f"{name}.run1.save", out / f"{name}.save")
@@ -414,6 +422,13 @@ def cmd_compare(args) -> int:
                 pairs.append((f.stem, f, b / f.name))
         if not pairs:
             sys.exit("no scene's hashes in both folders")
+    elif a.is_dir() or b.is_dir():
+        # One folder and one file: the folder's file of the same name.
+        folder, file = (a, b) if a.is_dir() else (b, a)
+        other = folder / file.name
+        if not other.is_file():
+            sys.exit(f"{folder} has no {file.name}: compare takes two hash files or two --out folders")
+        pairs.append((file.name, *((other, file) if a.is_dir() else (file, other))))
     else:
         pairs.append((a.name, a, b))
     failed = False

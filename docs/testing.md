@@ -226,7 +226,7 @@ the engine hooks can report a point (`mark`), or a screen has a stable hash, use
 
 ## Diagnostics in the log
 
-For a problem report or an investigation, these add lines to `captaintoad.log` and stderr (the renderer's, marked, to stderr only: run from a terminal); none but `TOAD_PACING` changes what the game does. `0`, or unset, turns each off, but `TOAD_INPUT_LOG`, which any value turns on.
+For a problem report or an investigation, these add lines to `captaintoad.log` and stderr (the renderer's, marked, to stderr only: run from a terminal); none but `TOAD_PACING` changes what the game does. `0`, or unset, turns each off, but `TOAD_INPUT_LOG`, which any value turns on, `TOAD_TRACE`, which only `1` turns on, and `TOAD_PACING`, where `off` or `0` stops the pacing.
 
 | Variable | What |
 |---|---|

@@ -35,6 +35,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Rumble: a controller no longer keeps rumbling when the game destroys or re-points the vibration target that was driving it (a scene change during an effect).
 - Touch screens: a finger put down on the black bars beside the picture is no longer a touch at the picture's edge (as the mouse already did).
 - `TOAD_AUDIO_CAPTURE`: when the output's format changes mid-run the capture's end is said in the log.
+- The shader step no longer stops on Windows over a RomFS or archive name outside the system's code page (its job table is written as UTF-8), and a stalled download of the translator's source ends after a minute with a message.
 - `qilin` (the kit's tool) on Windows reads `QILIN_PYTHON` with non-ASCII paths, and says when a step crashed (a Windows status such as a stack overflow) instead of a meaningless exit code.
 
 ## [0.3.0] - 2026-12-17
