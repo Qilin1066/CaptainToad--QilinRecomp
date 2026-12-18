@@ -46,6 +46,12 @@ struct Graph {
     // Each player's two sides' last value (low and high amplitude), and what the host was last told.
     std::array<std::array<VibrationValue, 2>, kPlayers> sides{};
     std::array<std::array<float, 2>, kPlayers> told{};
+    // The host place each player's value went to (-1: none, rumble off or no controller).
+    std::array<int, kPlayers> told_host = [] {
+        std::array<int, kPlayers> a;
+        a.fill(-1);
+        return a;
+    }();
     std::array<uint64_t, 6> vtables{};
 };
 Graph g_graph;
@@ -68,9 +74,15 @@ void vibrate(uint32_t handle, const VibrationValue& v) {
     const float lo = std::clamp(std::max(sides[0].amplitude_low, sides[1].amplitude_low), 0.0f, 1.0f);
     const float hi = std::clamp(std::max(sides[0].amplitude_high, sides[1].amplitude_high), 0.0f, 1.0f);
     auto& told = g_graph.told[size_t(player)];
-    if (told[0] == lo && told[1] == hi) return;
+    int& told_host = g_graph.told_host[size_t(player)];
+    const int host = cfg().rumble && source() ? host_of(player) : -1;
+    if (told_host == host && told[0] == lo && told[1] == hi) return;
+    // Where the last value went, stopped when it goes elsewhere now (rumble turned off, a controller connected that
+    // takes the player over): the host renews a place's last value, which ran on with nothing to end it.
+    if (told_host >= 0 && told_host != host && source()) source()->rumble(told_host, 0.0f, 0.0f);
     told = {lo, hi};
-    if (const int host = host_of(player); cfg().rumble && source() && host >= 0) source()->rumble(host, lo, hi);
+    told_host = host;
+    if (host >= 0) source()->rumble(host, lo, hi);
 }
 
 // ---- Objects -------------------------------------------------------------------------------------------------

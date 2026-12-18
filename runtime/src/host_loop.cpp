@@ -285,7 +285,25 @@ void host_loop(const HostOptions& options) {
 #else
     static auto audio_out = std::make_unique<qilin::host::AudioOut>();
 #endif
-    audio::hle::set_output([](const int16_t* pcm, size_t frames, int, unsigned rate) {
+    audio::hle::set_output([](const int16_t* pcm, size_t frames, int channels, unsigned rate) {
+        // The output takes stereo. With 5.1 chosen (the game then mixes FL FR FC LFE RL RR), folded to the speakers
+        // as the console's own downmix does: read as stereo pairs, 5.1 played a third of each frame, garbled.
+        static std::vector<int16_t> folded;
+        if (channels == 6) {
+            folded.resize(frames * 2);
+            const auto clamp16 = [](float v) { return int16_t(std::lrint(std::clamp(v, -32768.0f, 32767.0f))); };
+            for (size_t k = 0; k < frames; k++) {
+                const int16_t* f = pcm + k * 6;
+                const float centre = 0.707f * f[2] + 0.251f * f[3];
+                folded[k * 2] = clamp16(float(f[0]) + centre + 0.707f * f[4]);
+                folded[k * 2 + 1] = clamp16(float(f[1]) + centre + 0.707f * f[5]);
+            }
+            pcm = folded.data();
+        } else if (channels == 1) {
+            folded.resize(frames * 2);
+            for (size_t k = 0; k < frames; k++) folded[k * 2] = folded[k * 2 + 1] = pcm[k];
+            pcm = folded.data();
+        }
         std::lock_guard lk(audio_lock);
         audio_out->push(pcm, frames, rate);
         // Every 10 s of sound: how the device was kept fed (the latency it adds is target_ms + a device period).
@@ -416,6 +434,13 @@ void host_loop(const HostOptions& options) {
         remapper.look_up(s.controls,
                          [](const char* name, void* d) { return static_cast<qilin::host::Display*>(d)->key_code(name); },
                          &display);
+        // A key's name the keyboard doesn't know (key:Spacebar written by hand for key:Space) binds nothing: said,
+        // once a look-up, instead of a button that silently never works from the keyboard.
+        for (const auto& list : s.controls)
+            for (const settings::Binding& b : list)
+                if (b.kind == settings::Binding::kKey && display.key_code(b.key.c_str()) < 0)
+                    log("settings: key:%s in captaintoad.ini's [controls] isn't the name of a key: it does nothing "
+                        "(bind it again on the menu's Controls page)", b.key.c_str());
     };
     look_up();
     remap = [](const qilin::host::PadState& pad, const bool* keys, int key_count) {
