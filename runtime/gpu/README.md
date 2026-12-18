@@ -262,8 +262,9 @@ those map to UINT and SINT.
 `toad_gpu_game_check` is local only. It runs over the real game when these are set, and skips itself (exit 77)
 otherwise:
 
-- `TOAD_SHADER_WORK`: the installer's work folder. Every extracted program is looked up exactly as the NVN layer
-  would look it up.
+- `TOAD_SHADER_WORK`: `build_shader_cache.py`'s `--work` folder, from a run without `--clean` (which keeps the
+  extracted programs, in `jobs-<fingerprint>/`), and `TOAD_SHADER_PACK=<game folder>/shaders.pack` when `--out` put
+  the pack outside it. Every extracted program is looked up exactly as the NVN layer would look it up.
 - `TOAD_TEXTURES`: the output of `tools/gpu/game_textures.py <romfs> <dir>`. Every block-linear texture's layout is
   checked against the mip offsets in its file. The textures with data are deswizzled, and the compressed ones are
   decoded.

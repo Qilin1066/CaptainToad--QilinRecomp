@@ -65,7 +65,7 @@ elseif(TOAD_GPU_VULKAN_INCLUDE)
 endif()
 
 # The real game's shaders and textures: TOAD_SHADER_WORK = the work folder of tools/gpu/build_shader_cache.py
-# (shaders.pack, jobs/), TOAD_ROMFS = the extracted RomFS. Skipped (77) when they are not set.
+# (shaders.pack, jobs/), TOAD_TEXTURES = game_textures.py's output. Skipped (77) when they are not set.
 add_executable(toad_gpu_game_check tests/game_check.cpp)
 target_link_libraries(toad_gpu_game_check PRIVATE toad_gpu qilin_warnings)
 target_compile_definitions(toad_gpu_game_check PRIVATE $<$<CXX_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>)

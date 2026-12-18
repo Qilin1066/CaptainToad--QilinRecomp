@@ -19,6 +19,7 @@
 #include <utility>
 
 #include <nx/pacing/pacing.hpp>
+#include <qilin/rt/options.hpp>
 #include <nx/render/render.hpp>
 
 #if TOAD_REPLAY
@@ -448,11 +449,10 @@ void QueueWaitSync(CPU& c) { c.x[0] = 1; }  // NVNboolean (NVNqueue*, const NVNs
 
 // The renderer's line has the device's side; this one the objects the NVN layer and the kernel keep for the game,
 // every n presents too. A count that only grows over a long run is a leak.
+// Read as the renderer reads it (a whole number; 1: every 600): "on" turned this line on and the renderer's off.
 const uint64_t g_memstats_every = [] {
-    const char* v = std::getenv("TOAD_VK_MEMSTATS");
-    if (!v || !*v || *v == '0') return uint64_t{0};
-    const uint64_t n = std::strtoull(v, nullptr, 10);
-    return n <= 1 ? uint64_t{600} : n;
+    const uint64_t n = qilin::rt::env_integer<uint64_t>("TOAD_VK_MEMSTATS").value_or(0);
+    return n == 1 ? uint64_t{600} : n;
 }();
 
 // An object's kind from its type's name: the last name of a mangled nested name (N2nx3nvn...7TextureE -> Texture).

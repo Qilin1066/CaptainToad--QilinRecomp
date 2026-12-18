@@ -1,5 +1,6 @@
 // The library on the real game's data, for a local machine that has it (never in CI, never committed):
-//   TOAD_SHADER_WORK  tools/gpu/build_shader_cache.py's work folder: every program it extracted (jobs/) is looked up
+//   TOAD_SHADER_WORK  tools/gpu/build_shader_cache.py's work folder (a run without --clean): every program it extracted
+//                     (its newest jobs-*/; TOAD_SHADER_PACK names the pack when --out put it elsewhere) is looked up
 //                     the way the NVN layer will (control section + code block), and must be in shaders.pack exactly
 //                     when the translator reported it translated (results.tsv), with SPIR-V for the right stage.
 //   TOAD_TEXTURES     tools/gpu/game_textures.py's output: every block-linear texture's layout must match the
@@ -47,8 +48,31 @@ std::vector<uint8_t> read_file(const fs::path& path) {
     return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }
 
+// The extracted programs: build_shader_cache.py keeps them in <work>/jobs-<fingerprint>/ (the newest), or jobs/.
+fs::path jobs_folder(const fs::path& work) {
+    std::error_code ec;
+    if (fs::is_regular_file(work / "jobs" / "jobs.tsv", ec)) return work / "jobs";
+    fs::path best;
+    fs::file_time_type newest{};
+    for (const auto& e : fs::directory_iterator(work, ec)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("jobs-", 0) != 0 || !fs::is_regular_file(e.path() / "jobs.tsv", ec)) continue;
+        const auto t = fs::last_write_time(e.path() / "jobs.tsv", ec);
+        if (best.empty() || t > newest) best = e.path(), newest = t;
+    }
+    return best;
+}
+
 int check_shaders(const fs::path& work) {
-    auto pack = ShaderPack::open(work / "shaders.pack");
+    const fs::path jobs_dir = jobs_folder(work);
+    if (jobs_dir.empty()) {
+        std::fprintf(stderr, "%s has no extracted programs (jobs-*/jobs.tsv): run build_shader_cache.py without --clean\n",
+                     work.string().c_str());
+        return 1;
+    }
+    // The pack: TOAD_SHADER_PACK, else the work folder's (build_shader_cache.py without --out).
+    const char* pack_env = std::getenv("TOAD_SHADER_PACK");
+    auto pack = ShaderPack::open(pack_env && *pack_env ? fs::path(pack_env) : work / "shaders.pack");
     if (!pack) {
         std::fprintf(stderr, "%s\n", pack.error().c_str());
         return 1;
@@ -62,14 +86,14 @@ int check_shaders(const fs::path& work) {
     size_t jobs = 0, found = 0, missing = 0, bad = 0, uses = 0, uses_found = 0, pre_raster = 0, remap = 0,
            fragment = 0, colour0 = 0, alpha_test = 0;
     const auto start = std::chrono::steady_clock::now();
-    for (const auto& job : read_tsv(work / "jobs" / "jobs.tsv")) {
+    for (const auto& job : read_tsv(jobs_dir / "jobs.tsv")) {
         if (job.size() < 4) continue;
         jobs++;
         const std::string& key = job[0];
         const size_t n = std::stoul(job[3]);
         uses += n;
-        const auto code = read_file(work / "jobs" / ("code_" + key + ".bin"));
-        const auto ctrl = read_file(work / "jobs" / ("ctrl_" + key + ".bin"));
+        const auto code = read_file(jobs_dir / ("code_" + key + ".bin"));
+        const auto ctrl = read_file(jobs_dir / ("ctrl_" + key + ".bin"));
         if (ctrl.size() < kControlSectionMin || code.size() < code_block_size(ctrl.data())) {
             std::fprintf(stderr, "%s: job files unreadable\n", key.c_str());
             bad++;
