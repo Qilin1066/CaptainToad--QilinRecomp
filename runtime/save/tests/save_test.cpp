@@ -509,19 +509,26 @@ void test_first_start(const fs::path& root) {
     at_startup(no, env, chooser(0));
     check(asked == 2 && !has_save(no), "first start: declined once is enough");
 
+    // No one to ask (a headless start, a message box that couldn't be shown): not recorded, asked at a later start.
+    const fs::path unasked = root / "unasked";
+    r = at_startup(unasked, env, chooser(kNotAsked));
+    check(asked == 3 && r.ok && !has_save(unasked) && !fs::exists(unasked / "save-import.txt"), "not asked: not recorded");
+    at_startup(unasked, env, chooser(0));
+    check(asked == 4 && has_save(unasked), "not asked: asked at the next start");
+
     const fs::path played = root / "played";
     write(save_folder(played) / kSaveFile, game_data(9));
     at_startup(played, env, chooser(0));
-    check(asked == 2 && read(save_folder(played) / kSaveFile) == game_data(9), "first start: a save there already, not asked");
+    check(asked == 4 && read(save_folder(played) / kSaveFile) == game_data(9), "first start: a save there already, not asked");
 
     const fs::path nothing = root / "nothing";
     at_startup(nothing, Environment{}, chooser(0));
-    check(asked == 2 && !fs::exists(nothing / "save-import.txt"), "first start: nothing found, not asked, asked later");
+    check(asked == 4 && !fs::exists(nothing / "save-import.txt"), "first start: nothing found, not asked, asked later");
 
     const fs::path off = root / "off";
     set_env("TOAD_IMPORT_SAVE", "0");
     at_startup(off, env, chooser(0));
-    check(asked == 2 && !has_save(off), "first start: TOAD_IMPORT_SAVE=0 skips it");
+    check(asked == 4 && !has_save(off), "first start: TOAD_IMPORT_SAVE=0 skips it");
 
     const std::vector<Found> found = find_emulator_saves(env);
     set_env("TOAD_IMPORT_SAVE", "yes");
@@ -529,12 +536,14 @@ void test_first_start(const fs::path& root) {
     set_env("TOAD_IMPORT_SAVE", "2");
     check(choose_from_environment(found) == size_t(1), "environment: the second");
     set_env("TOAD_IMPORT_SAVE", "3");
-    check(!choose_from_environment(found), "environment: beyond the list");
+    check(choose_from_environment(found) == kNotAsked, "environment: beyond the list is no answer");
     set_env("TOAD_IMPORT_SAVE", "x");
-    check(!choose_from_environment(found), "environment: not a number");
+    check(choose_from_environment(found) == kNotAsked, "environment: not a number is no answer");
+    set_env("TOAD_IMPORT_SAVE", nullptr);
+    check(choose_from_environment(found) == kNotAsked, "environment: unset is no answer");
     const std::string wraps_to_first = "-" + std::to_string(std::numeric_limits<unsigned long>::max());
     set_env("TOAD_IMPORT_SAVE", wraps_to_first.c_str());
-    check(!choose_from_environment(found), "environment: a negative index cannot wrap and select the first save");
+    check(choose_from_environment(found) == kNotAsked, "environment: a negative index cannot wrap and select the first save");
     set_env("TOAD_IMPORT_SAVE", "1");
     const fs::path by_env = root / "by-env";
     r = at_startup(by_env, env, choose_from_environment);

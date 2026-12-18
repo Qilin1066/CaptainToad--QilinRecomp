@@ -52,7 +52,9 @@ struct Mount {
 };
 
 struct File {
-    FILE* f = nullptr;
+    // Shared with a ReadFile in progress (it reads outside the lock): a CloseFile from another thread meanwhile lets
+    // go of it, and the last one closes it, instead of closing it under the read.
+    std::shared_ptr<FILE> f;
     int mode = 0;  // 1 read, 2 write, 4 append
     std::string guest;
 };
@@ -72,6 +74,9 @@ std::map<std::string, Mount> g_mounts;
 std::unordered_map<uint64_t, File> g_files;
 std::unordered_map<uint64_t, Dir> g_dirs;
 uint64_t g_next_handle = 0x1000;
+// A file closed with writes that couldn't reach the disk (a full disk): the working copy is short, and no commit
+// takes it until the save is mounted afresh.
+int g_lost_write = 0;
 
 const char* str(uint64_t guest) { return reinterpret_cast<const char*>(guest); }
 
@@ -165,6 +170,7 @@ void mount_save_data(CPU& c) {
         std::error_code ec;
         stdfs::create_directories(data_root(), ec);
         std::string error;
+        g_lost_write = 0;  // (a fresh working copy: what was lost went with the old one)
         if (!save::open_working(data_root(), error)) {
             log("fs: MountSaveData(%s): %s", str(c.x[0]), error.c_str());
             c.x[0] = kTargetLocked;
@@ -190,8 +196,14 @@ void commit_save_data(CPU& c) {
     }
     // A file whose last writes can't reach the disk (a full disk) isn't committed half written: the save as it was
     // is kept, and the game told.
+    if (g_lost_write) {
+        log("fs: CommitSaveData(%s): a file closed earlier couldn't be written (%s): the save is left as it was",
+            str(c.x[0]), std::strerror(g_lost_write));
+        c.x[0] = write_error(g_lost_write);
+        return;
+    }
     for (auto& [handle, file] : g_files)
-        if (const int e = (file.mode & 2) ? flush_error(file.f) : 0) {
+        if (const int e = (file.mode & 2) ? flush_error(file.f.get()) : 0) {
             log("fs: CommitSaveData(%s): %s can't be written (%s): the save is left as it was", str(c.x[0]),
                 file.guest.c_str(), std::strerror(e));
             c.x[0] = write_error(e);
@@ -355,7 +367,7 @@ void open_file(CPU& c) {
         return;
     }
     const uint64_t h = g_next_handle++;
-    g_files[h] = {f, mode, guest};
+    g_files[h] = {std::shared_ptr<FILE>(f, [](FILE* x) { std::fclose(x); }), mode, guest};
     if (g_trace) log("fs: OpenFile(%s, %d) -> %llx", guest, mode, (unsigned long long)h);
     st<uint64_t>(c.x[0], h);
     c.x[0] = 0;
@@ -365,7 +377,11 @@ NX_HLE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", open_file);
 void close_file(CPU& c) {
     std::lock_guard lk(g_lock);
     if (File* f = file(c.x[0])) {
-        std::fclose(f->f);
+        // Its last writes, said now: a closed file isn't among those a commit checks.
+        if (const int e = (f->mode & 2) ? flush_error(f->f.get()) : 0) {
+            log("fs: CloseFile(%s): its last writes can't be written (%s)", f->guest.c_str(), std::strerror(e));
+            g_lost_write = e;
+        }
         g_files.erase(c.x[0]);
     }
 }
@@ -373,7 +389,7 @@ NX_HLE("_ZN2nn2fs9CloseFileENS0_10FileHandleE", close_file);
 
 // ReadFile(size_t* read, FileHandle, int64 offset, void* buffer, size_t size[, const ReadOption&])
 void read_file(CPU& c) {
-    FILE* f = nullptr;
+    std::shared_ptr<FILE> f;
     {
         std::lock_guard lk(g_lock);
         File* file_ = file(c.x[1]);
@@ -382,9 +398,9 @@ void read_file(CPU& c) {
             return;
         }
         f = file_->f;
-        if (file_->mode & 2) std::fflush(f);
+        if (file_->mode & 2) std::fflush(f.get());
     }
-    const uint64_t got = plat::read_at(f, int64_t(c.x[2]), reinterpret_cast<void*>(c.x[3]), c.x[4]);
+    const uint64_t got = plat::read_at(f.get(), int64_t(c.x[2]), reinterpret_cast<void*>(c.x[3]), c.x[4]);
     if (c.x[0]) st<uint64_t>(c.x[0], got);
     c.x[0] = 0;
 }
@@ -401,19 +417,19 @@ void write_file(CPU& c) {
         return;
     }
     int64_t end = 0;
-    if (!fs_guest::write_fits(int64_t(c.x[1]), c.x[3], plat::file_size(f->f), (f->mode & 4) != 0, end)) {
+    if (!fs_guest::write_fits(int64_t(c.x[1]), c.x[3], plat::file_size(f->f.get()), (f->mode & 4) != 0, end)) {
         c.x[0] = kOutOfRange;  // a negative offset, or past the end without AllowAppend
         return;
     }
     // (64-bit: a long is 32 bits on Windows)
-    int e = flush_error(f->f);
+    int e = flush_error(f->f.get());
     if (!e) {
         errno = 0;
-        if (!qilin::rt::seek_file(f->f, int64_t(c.x[1]), SEEK_SET) ||
-            std::fwrite(reinterpret_cast<const void*>(c.x[2]), 1, c.x[3], f->f) != c.x[3])
+        if (!qilin::rt::seek_file(f->f.get(), int64_t(c.x[1]), SEEK_SET) ||
+            std::fwrite(reinterpret_cast<const void*>(c.x[2]), 1, c.x[3], f->f.get()) != c.x[3])
             e = errno ? errno : EIO;
     }
-    if (!e && c.x[4] && (ld<uint32_t>(c.x[4]) & 1)) e = flush_error(f->f);
+    if (!e && c.x[4] && (ld<uint32_t>(c.x[4]) & 1)) e = flush_error(f->f.get());
     if (e) {
         log("fs: WriteFile(%s, %llu bytes at %lld): %s", f->guest.c_str(), static_cast<unsigned long long>(c.x[3]),
             static_cast<long long>(c.x[1]), std::strerror(e));
@@ -428,7 +444,7 @@ void flush_file(CPU& c) {
     std::lock_guard lk(g_lock);
     const int e = [&] {
         File* f = file(c.x[0]);
-        return f ? flush_error(f->f) : 0;
+        return f ? flush_error(f->f.get()) : 0;
     }();
     if (e) log("fs: FlushFile: %s", std::strerror(e));
     c.x[0] = e ? write_error(e) : 0;
@@ -442,8 +458,8 @@ void get_file_size(CPU& c) {
         c.x[0] = kTargetNotFound;
         return;
     }
-    std::fflush(f->f);
-    st<int64_t>(c.x[0], plat::file_size(f->f));
+    std::fflush(f->f.get());
+    st<int64_t>(c.x[0], plat::file_size(f->f.get()));
     c.x[0] = 0;
 }
 NX_HLE("_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", get_file_size);
@@ -455,7 +471,7 @@ void set_file_size(CPU& c) {
         c.x[0] = kUnsupportedOperation;
         return;
     }
-    std::fflush(f->f);
+    std::fflush(f->f.get());
     if (int64_t(c.x[1]) < 0) {  // SetFileSize(handle, int64 size)
         c.x[0] = kOutOfRange;
         return;

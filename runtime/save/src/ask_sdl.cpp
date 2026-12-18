@@ -25,7 +25,9 @@ Chooser message_box_chooser() {
         box.numbuttons = 2;
         box.buttons = buttons;
         int pressed = 0;
-        if (!SDL_ShowMessageBox(&box, &pressed) || pressed != 1) return std::nullopt;
+        // A box that couldn't be shown (no display, Wayland without zenity or kdialog) isn't an answer.
+        if (!SDL_ShowMessageBox(&box, &pressed)) return kNotAsked;
+        if (pressed != 1) return std::nullopt;
         return size_t(0);
     };
 }

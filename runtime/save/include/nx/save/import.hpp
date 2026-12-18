@@ -81,10 +81,13 @@ Result stage_import(const Found& from, const std::filesystem::path& data);
 bool import_staged(const std::filesystem::path& data);
 void cancel_staged(const std::filesystem::path& data);
 
-// Which save to bring in: the index into `found`, or nothing.
+// Which save to bring in: the index into `found`, or nothing; kNotAsked when no one could be asked (no message box
+// on this system, a headless run without TOAD_IMPORT_SAVE), so the question waits for a start that can ask it.
+inline constexpr size_t kNotAsked = size_t(-1);
 using Chooser = std::function<std::optional<size_t>(const std::vector<Found>& found)>;
 
-// TOAD_IMPORT_SAVE: unset or "0", none; "1" (or "yes"), the first found; "<n>", the n-th (1-based).
+// TOAD_IMPORT_SAVE: "0", none; "1" (or "yes"), the first found; "<n>", the n-th (1-based); unset or not one of
+// those, kNotAsked.
 std::optional<size_t> choose_from_environment(const std::vector<Found>& found);
 
 // At the program's start, before the game runs: puts a staged import in place; then, the first time this data

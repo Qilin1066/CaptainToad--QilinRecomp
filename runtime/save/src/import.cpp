@@ -556,10 +556,11 @@ void cancel_staged(const fs::path& data) {
 
 std::optional<size_t> choose_from_environment(const std::vector<Found>& found) {
     const char* v = std::getenv("TOAD_IMPORT_SAVE");
-    if (!v || !*v || found.empty()) return std::nullopt;
+    if (!v || !*v || found.empty()) return kNotAsked;
     if (std::string_view(v) == "yes") return 0;
     const auto n = qilin::rt::parse_integer<size_t>(v);
-    if (!n || *n == 0 || *n > found.size()) return std::nullopt;
+    if (n && *n == 0) return std::nullopt;
+    if (!n || *n > found.size()) return kNotAsked;
     return *n - 1;
 }
 
@@ -589,6 +590,11 @@ Result at_startup(const fs::path& data, const Environment& env, const Chooser& c
     std::erase_if(found, [](const Found& f) { return !f.title_known; });
     if (found.empty() || !choose) return r;
     const std::optional<size_t> pick = choose(found);
+    // Nobody was asked: the next start asks (recording "no" here turned the offer off for good unanswered).
+    if (pick == kNotAsked) {
+        r.message = std::to_string(found.size()) + " emulator save(s) found; not asked this time";
+        return r;
+    }
     const bool accepted = pick && *pick < found.size();
     if (accepted) {
         r = import_save(found[*pick], data);
