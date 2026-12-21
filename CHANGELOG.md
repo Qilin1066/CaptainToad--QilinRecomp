@@ -18,6 +18,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Preserve macOS 10.15 compatibility when parking the frame thread.
 - Fix shadowing diagnostics in GCC builds of the save and ASTC code.
 - Fix MSVC warnings and Linux archive permissions in the test fixtures.
+- Use the same streaming checksum helper on Python 3.10 Linux packaging runners.
 
 ## [0.4.0] - 2026-12-21
 

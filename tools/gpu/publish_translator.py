@@ -16,7 +16,6 @@ macOS: the apphost is unsigned when published off a Mac. Apple Silicon runs only
 packaging signs it (codesign --sign - at least, or with the kit's identity) like its other binaries.
 """
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -98,8 +97,7 @@ def publish_targets(out, rids, dotnet, tool, ryubing, env, ndk_bin=None):
             source = directory / exe
             if not source.is_file() or directory.is_symlink() or source.is_symlink():
                 continue
-            with source.open("rb") as binary:
-                digest = hashlib.file_digest(binary, "sha256").hexdigest()
+            digest = bsc.sha256_of(source)
             sums.append(f"{digest}  {rid}/{exe}")
         manifest = stage / "SHA256SUMS"
         manifest.write_text("\n".join(sums) + "\n", encoding="ascii", newline="\n")
