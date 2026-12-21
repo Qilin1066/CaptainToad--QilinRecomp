@@ -492,13 +492,14 @@ void load_modules(const ModuleInfo* const* mods, size_t count, const std::string
     for (size_t i = 0; i < count; i++) {
         const ModuleInfo* mi = mods[i];
         const std::string path = exefs_dir + "/" + mi->name;
-        const std::unique_ptr<FILE, decltype(&std::fclose)> file(plat::fopen_utf8(path, "rb"), &std::fclose);
+        const auto close_file = [](FILE* handle) { std::fclose(handle); };
+        const std::unique_ptr<FILE, decltype(close_file)> file(plat::fopen_utf8(path, "rb"), close_file);
         const int64_t file_size = plat::file_size(file.get());
         std::array<uint8_t, nso::kHeaderBytes> bytes{};
         const auto read = [](void* handle, uint64_t offset, std::span<uint8_t> dst) {
             std::error_code error;
-            const uint64_t count = plat::read_at(static_cast<FILE*>(handle), int64_t(offset), dst.data(), dst.size(), &error);
-            return count == dst.size() && !error;
+            const uint64_t bytes_read = plat::read_at(static_cast<FILE*>(handle), int64_t(offset), dst.data(), dst.size(), &error);
+            return bytes_read == dst.size() && !error;
         };
         if (file_size < int64_t(bytes.size()) || !read(file.get(), 0, bytes))
             fatal("cannot read the module header of %s", path.c_str());

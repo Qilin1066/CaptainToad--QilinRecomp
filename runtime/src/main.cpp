@@ -1918,7 +1918,8 @@ static int manage_local_saves(const qilin::CommandLine& args) {
 #endif
 
 static std::string installed_module_problem(const std::filesystem::path& path, const nx::ModuleInfo& module) {
-    const std::unique_ptr<FILE, decltype(&std::fclose)> file(qilin::rt::open_file(path, "rb"), &std::fclose);
+    const auto close_file = [](FILE* handle) { std::fclose(handle); };
+    const std::unique_ptr<FILE, decltype(close_file)> file(qilin::rt::open_file(path, "rb"), close_file);
     const int64_t size = nx::plat::file_size(file.get());
     std::array<uint8_t, nx::nso::kHeaderBytes> bytes{};
     if (size < int64_t(bytes.size()) || std::fread(bytes.data(), 1, bytes.size(), file.get()) != bytes.size())
