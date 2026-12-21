@@ -509,7 +509,12 @@ if(TOAD_CORE)
         add_executable(toad_replay_fixture runtime/tests/replay_fixture.cpp)
         toad_link_program(toad_replay_fixture)
         target_link_libraries(toad_replay_fixture PRIVATE qilin_warnings)
-        foreach(mode layout replay)
+        set(native_replay_modes layout replay)
+        if(QILIN_SANITIZE MATCHES "(^|,)address(,|$)")
+            # AddressSanitizer's shadow occupies the fixed guest-memory ranges.
+            set(native_replay_modes inspect)
+        endif()
+        foreach(mode IN LISTS native_replay_modes)
             add_test(NAME toad_native_${mode}_test
                      COMMAND Python3::Interpreter -E ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/native_replay_test.py
                              $<TARGET_FILE:toad_replay_fixture> ${mode})

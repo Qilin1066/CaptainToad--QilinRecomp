@@ -866,6 +866,7 @@ def check_replay(exe, env, game, folder):
 
 def main():
     exe = Path(sys.argv[1]).resolve()
+    mode = sys.argv[2]
     env = {key: val for key, val in os.environ.items() if not key.upper().startswith(("TOAD_", "QILIN_"))}
     env["SDL_AUDIO_DRIVER"] = "dummy"
     with tempfile.TemporaryDirectory(prefix="qilin-replay-") as tmp:
@@ -874,9 +875,10 @@ def main():
         make_game(game)
         check_layout(exe, env, game)
         print("Checked both complete and truncated synthetic module layouts.")
-        if sys.argv[2] == "layout":
-            check_startup_options(exe, env, game, folder)
-            print("Checked malformed launch options and a blocked headless data folder.")
+        if mode in {"layout", "inspect"}:
+            if mode == "layout":
+                check_startup_options(exe, env, game, folder)
+                print("Checked malformed launch options and a blocked headless data folder.")
             check_save_commands(exe, env, folder)
             check_settings_commands(exe, env, folder)
             check_profile_status(exe, env, folder)
