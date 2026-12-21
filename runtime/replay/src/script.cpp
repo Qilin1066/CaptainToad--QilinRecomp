@@ -340,7 +340,7 @@ bool parse_frames(std::string_view text, FrameSet& out, std::string& error) {
 void FrameSet::normalize() {
     std::ranges::sort(ranges);
     size_t merged = 0;
-    for (const auto range : ranges) {
+    for (const auto& range : ranges) {
         if (merged != 0 && (range.first <= ranges[merged - 1].second ||
                             range.first - ranges[merged - 1].second == 1)) {
             auto& end = ranges[merged - 1].second;
@@ -352,7 +352,7 @@ void FrameSet::normalize() {
     ranges.resize(merged);
     std::ranges::sort(every);
     every.erase(std::unique(every.begin(), every.end()), every.end());
-    if (!every.empty() && every.front() == 1) every.resize(1);
+    if (every.size() > 1 && every.front() == 1) every.erase(every.begin() + 1, every.end());
 }
 
 }  // namespace nx::replay
