@@ -285,9 +285,9 @@ void positional_reads(const fs::path& path) {
         std::setvbuf(input, nullptr, _IONBF, 0);
         check(std::fgetc(input) == 'N', "stream begins at the first byte");
         std::array<char, 4> scattered{};
-        std::array<std::jthread, 4> reads;
+        std::array<std::thread, 4> reads;
         for (size_t i = 0; i < reads.size(); ++i)
-            reads[i] = std::jthread([&, i] { nx::plat::read_at(input, int64_t(i), &scattered[i], 1); });
+            reads[i] = std::thread([&, i] { nx::plat::read_at(input, int64_t(i), &scattered[i], 1); });
         for (auto& thread : reads) thread.join();
         check(std::string(scattered.data(), scattered.size()) == "NSO0" && std::fgetc(input) == 'S',
               "concurrent positional reads preserve the stream cursor");

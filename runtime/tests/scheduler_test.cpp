@@ -55,11 +55,11 @@ bool check_thunk_registration() {
         if (std::string_view(name) == "shared") return [](nx::CPU& cpu) { cpu.x[0] = 17; };
         return nullptr;
     };
-    std::array<std::jthread, 4> registration;
+    std::array<std::thread, 4> registration;
     std::atomic<unsigned> passed{0};
     std::atomic<uint64_t> shared_address{0};
     for (size_t i = 0; i < registration.size(); ++i) {
-        registration[i] = std::jthread([&, i] {
+        registration[i] = std::thread([&, i] {
             const uint64_t shared = thunks.address("shared", lookup, fallback);
             uint64_t empty = 0;
             shared_address.compare_exchange_strong(empty, shared);
