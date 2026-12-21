@@ -72,7 +72,7 @@ uint32_t set_thread_core_mask(uint32_t handle, int32_t ideal, uint64_t mask) {
                 ideal = k;
                 break;
             }
-    if (ideal >= 0) t->core = ideal;
+    if (ideal >= 0) t->core.store(ideal, std::memory_order_relaxed);
     return 0;
 }
 

@@ -19,6 +19,7 @@
 // that wants it on a guest thread so the event can be signalled through the guest's own nn::os.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -78,10 +79,10 @@ public:
     FramePump(const FramePump&) = delete;
     FramePump& operator=(const FramePump&) = delete;
 
-    // Becomes the client's renderer listener (api::set_renderer_listener) until destroyed.
+    // Becomes the client's renderer listener until destroyed, if no listener is already registered.
     void attach();
 
-    // Runs the loop on a thread of its own until stop() or destruction.
+    // Runs the loop on a thread of its own until stop() or destruction. Call from outside the pump callbacks.
     void start();
     void stop();
 
@@ -93,6 +94,8 @@ public:
     void set_pace(Pace pace, std::chrono::milliseconds stall = kPaceStall);
     // How much is rendered at once after falling too far behind (kResync), at most kResync.
     void set_lead(std::chrono::milliseconds lead);
+    // Suspend automatic rendering until resumed. A resumed pump starts a fresh wall-clock schedule.
+    void set_paused(bool paused);
     // See above: any thread, any time.
     void hurry_begin();
     void hurry_end();
@@ -121,11 +124,19 @@ private:
         Renderer* renderer;
         bool manual;
         uint64_t rendered_after = kNoUpdate;  // the renderer's update count when the pump last rendered it
+        std::array<int16_t, wire::kMaxChannels> last_sample{};
+        int last_channels = 0;
+    };
+    struct FrameFormat {
+        unsigned rate = 0, samples = 0;
+        bool matches_duration(const Renderer& renderer) const;
     };
     bool stopping();
     bool hurried() const;
     std::chrono::steady_clock::time_point time_now() const;
     bool clients_answered() const;  // lock_ held: each started renderer updated since its last frame
+    FrameFormat automatic_format() const;  // lock_ held
+    void mix_frame(Entry& entry, unsigned output_samples, int channels);
     void nap(std::unique_lock<std::mutex>& lk, std::chrono::steady_clock::time_point since);
     void wait_paced(std::unique_lock<std::mutex>& lk, unsigned rate, unsigned samples,
                     std::chrono::steady_clock::duration period);
@@ -135,25 +146,29 @@ private:
     std::mutex lock_;  // entries_; a renderer is not destroyed while a tick holds it
     std::vector<Entry> entries_;
     std::thread thread_;
+    std::mutex lifecycle_lock_;  // start and stop, including ownership of the thread while joining
     std::mutex run_lock_;
     std::condition_variable run_cv_;
     bool running_ = false;
+    bool stop_requested_ = false;
+    bool paused_ = false;  // written with both lock_ and run_lock_ held
+    uint64_t pause_revision_ = 0;
     bool attached_ = false;
     std::chrono::steady_clock::time_point next_{};
     std::chrono::milliseconds lead_ = kDefaultLead;
     std::vector<Renderer*> done_;
-    // Paced: samples rendered against the guest's time, and those rendered while it stood still (not counted).
+    // Paced: clock ticks of audio rendered against the guest's time. Audio rendered during a stall is not counted.
     Pace pace_;
     std::chrono::milliseconds pace_stall_ = kPaceStall;
     double pace_seen_ = -1;
     std::chrono::steady_clock::time_point pace_moved_{};
-    uint64_t pace_samples_ = 0;
+    uint64_t pace_ticks_ = 0;
     Stats stats_;
     Clock* clock_ = nullptr;
     std::atomic<int> hurry_waiters_{0};
     std::atomic<int64_t> hurry_until_{0};  // steady_clock ticks
     std::vector<int16_t> frame_, sum_;
-    std::vector<int32_t> acc_;
+    std::vector<int64_t> acc_;
 };
 
 }  // namespace nx::audio

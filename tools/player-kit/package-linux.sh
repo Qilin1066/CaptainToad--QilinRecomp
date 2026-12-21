@@ -36,8 +36,9 @@ unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere an
 [ $# -eq 3 ] || { echo "usage: tools/player-kit/package-linux.sh <game> <version> <out.tar.gz>" >&2; exit 2; }
 game=$1
 version=$2
-out=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/package-path.sh"
+out=$(package_archive_path "$3")
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
 zig_dir=$(cd "${ZIG_DIR:?set ZIG_DIR to the unpacked zig release}" && pwd)

@@ -23,14 +23,23 @@
 #   CMAKE_EXTRA             more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
 unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
+[ $# -ge 3 ] && [ $# -le 4 ] || {
+    echo "usage: tools/player-kit/package-ios-kit.sh <game> <version> <out folder> [device|simulator]" >&2
+    exit 2
+}
 game=$1
 version=$2
-destination_arg=$3
+case $3 in
+    /*|[A-Za-z]:/*) destination_arg=$3 ;;
+    *) destination_arg=./$3 ;;
+esac
 destination_parent=$(dirname "$destination_arg")
 destination_name=$(basename "$destination_arg")
 case "$destination_name" in .|..|/) echo "Choose a named output directory" >&2; exit 2 ;; esac
 mkdir -p "$destination_parent"
-destination=$(cd "$destination_parent" && pwd -P)/$destination_name
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/package-path.sh"
+destination=$(package_path "$destination_arg")
 if [ -L "$destination" ] || { [ -e "$destination" ] && [ ! -d "$destination" ]; }; then
     echo "Kit output must be a directory: $destination" >&2
     exit 2
@@ -44,7 +53,6 @@ if [ -d "$destination" ] && { [ ! -f "$destination/README-ios.txt" ] || [ ! -f "
     done
 fi
 sdk=${4:-device}
-here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
 EXE=${EXE%.exe}

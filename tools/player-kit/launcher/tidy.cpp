@@ -2,7 +2,6 @@
 #include "tidy.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <set>
 #include <system_error>
 
@@ -22,15 +21,36 @@ namespace fs = std::filesystem;
 
 namespace {
 
+using PathKey = fs::path::string_type;
+
+struct PathLess {
+    bool operator()(const PathKey& a, const PathKey& b) const {
+#if defined(_WIN32)
+        if (!a.empty() && !b.empty()) {
+            const int order = CompareStringOrdinal(a.data(), int(a.size()), b.data(), int(b.size()), TRUE);
+            if (order) return order == CSTR_LESS_THAN;
+        }
+#endif
+        return a < b;
+    }
+};
+
+using PathSet = std::set<PathKey, PathLess>;
+
+bool same_key(const PathKey& a, const PathKey& b) {
+    const PathLess less;
+    return !less(a, b) && !less(b, a);
+}
+
 // A path as files.txt writes it ('/' separators), compared without case
 // where the system's file names have none (Windows, macOS).
-std::string key(const fs::path& relative) {
-    const std::u8string text = relative.generic_u8string();
-    std::string s(text.begin(), text.end());
-#if defined(_WIN32) || defined(__APPLE__)
-    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+PathKey key(const fs::path& relative) {
+    PathKey result = relative.generic_string<fs::path::value_type>();
+#if defined(__APPLE__)
+    for (char& c : result)
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
 #endif
-    return s;
+    return result;
 }
 
 
@@ -84,12 +104,17 @@ bool migrate_disc(const Kit& kit, const fs::path& old, Tidied& out) {
         if (fs::equivalent(long_path(old), long_path(destination), ec)) return false;
         const auto remembered = read_file(destination);
         if (!remembered) { out.problems.push_back(remembered.error()); return false; }
-        if (!remembered_line(*remembered).empty()) return true;
+        const auto line = remembered_line(*remembered);
+        if (!line.empty() && line.find('\0') == std::string_view::npos) return true;
     }
     const auto text = read_file(old);
     if (!text) { out.problems.push_back(text.error()); return false; }
     const auto line = remembered_line(*text);
     if (line.empty()) return true;
+    if (line.find('\0') != std::string_view::npos) {
+        out.problems.push_back(show(old) + ": the remembered disc path contains a NUL");
+        return false;
+    }
     if (const auto result = write_file(destination, line); !result) {
         out.problems.push_back(result.error()); return false;
     }
@@ -107,12 +132,12 @@ void remove_file(const fs::path& top, const fs::path& p, Tidied& out) {
 
 // Removes what files.txt doesn't name under top\<folder>, then the folders
 // left empty.
-void keep_listed(const fs::path& top, const fs::path& folder, const std::set<std::string>& listed, Tidied& out) {
+void keep_listed(const fs::path& top, const fs::path& folder, const PathSet& listed, Tidied& out) {
     std::error_code ec;
     if (!cleanup_path(top, folder) || !fs::is_directory(fs::symlink_status(long_path(folder), ec))) return;
     std::vector<fs::path> files, folders;
     const auto native = long_path(folder);
-    for (fs::recursive_directory_iterator it(native, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::recursive_directory_iterator it(native, ec), end; !ec && it != end; it.increment(ec)) {
         const fs::file_status st = it->symlink_status(ec);
         if (ec) break;
         bool link = fs::is_symlink(st);
@@ -128,17 +153,27 @@ void keep_listed(const fs::path& top, const fs::path& folder, const std::set<std
         if (fs::is_directory(st)) folders.push_back(path);
         else if (fs::is_regular_file(st) && !listed.contains(key(path.lexically_relative(top)))) files.push_back(path);
     }
+    if (ec) {
+        out.problems.push_back("can't list " + show(folder) + ": " + ec.message());
+        return;
+    }
+    std::ranges::sort(files);
     for (const fs::path& f : files) remove_file(top, f, out);
     // Deepest first, so a folder emptied by its children goes too.
-    std::ranges::sort(folders, [](const fs::path& a, const fs::path& b) { return a.native().size() > b.native().size(); });
+    std::ranges::sort(folders, [](const fs::path& a, const fs::path& b) {
+        return a.native().size() != b.native().size() ? a.native().size() > b.native().size() : a < b;
+    });
     for (const fs::path& d : folders) {
         std::error_code e;
-        if (cleanup_path(top, d) && fs::is_empty(long_path(d), e) && !e && fs::remove(long_path(d), e)) out.removed.push_back(d);
+        if (!cleanup_path(top, d)) continue;
+        const auto path = long_path(d);
+        if (fs::is_empty(path, e) && !e && fs::remove(path, e)) out.removed.push_back(d);
+        if (e && e != std::errc::no_such_file_or_directory) out.problems.push_back(show(d) + ": " + e.message());
     }
 }
 
 // What older downloads of one game left behind (below).
-void tidy_game(const Kit& kit, const std::set<std::string>& listed, Tidied& out);
+void tidy_game(const Kit& kit, const PathSet& listed, Tidied& out);
 
 }  // namespace
 
@@ -150,8 +185,24 @@ Tidied tidy_folder(const std::vector<Kit>& kits) {
     const Kit& kit = kits.front();  // the download's folder and kit, the same for every game
 
     // kit\ and LICENSES\: exactly what this release holds.
-    std::set<std::string> listed;
-    if (const auto text = read_file(kit.kit / "files.txt")) {
+    PathSet listed;
+    const auto manifest = kit.kit / "files.txt";
+    std::error_code ec;
+    const auto status = fs::symlink_status(long_path(manifest), ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        out.problems.push_back("can't inspect " + show(manifest) + ": " + ec.message());
+        return out;
+    }
+    if (fs::exists(status)) {
+        if (!fs::is_regular_file(status) || !cleanup_path(kit.top, manifest)) {
+            out.problems.push_back("can't use " + show(manifest) + ": expected a regular file in the download");
+            return out;
+        }
+        const auto text = read_file(manifest);
+        if (!text) {
+            out.problems.push_back(text.error());
+            return out;
+        }
         bool valid = true;
         std::string_view rest = *text;
         if (rest.starts_with("\xEF\xBB\xBF")) rest.remove_prefix(3);
@@ -161,6 +212,12 @@ Tidied tidy_folder(const std::vector<Kit>& kits) {
             rest.remove_prefix(end < rest.size() ? end + 1 : end);
             if (line.ends_with('\r')) line.remove_suffix(1);
             if (line.empty()) continue;
+#if defined(_WIN32)
+            if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, line.data(), int(line.size()), nullptr, 0)) {
+                valid = false;
+                break;
+            }
+#endif
             const auto path = from_utf8(line);
             if (line.contains('\0') || path.empty() || path.has_root_path() ||
                 std::ranges::any_of(path, [](const fs::path& part) { return part == ".."; })) {
@@ -179,7 +236,8 @@ Tidied tidy_folder(const std::vector<Kit>& kits) {
             keep_listed(kit.top, kit.kit, listed, out);
             keep_listed(kit.top, kit.kit.parent_path() / "LICENSES", listed, out);
         } else {
-            listed.clear();
+            out.problems.push_back("can't use " + show(manifest) + ": invalid or incomplete release inventory");
+            return out;
         }
     }
 
@@ -190,17 +248,17 @@ Tidied tidy_folder(const std::vector<Kit>& kits) {
 
 namespace {
 
-void tidy_game(const Kit& kit, const std::set<std::string>& listed, Tidied& out) {
-    std::set<std::string> retained;
+void tidy_game(const Kit& kit, const PathSet& listed, Tidied& out) {
+    PathSet retained;
     const auto absolute_key = [](const fs::path& path) {
         std::error_code ec;
         const auto absolute = fs::absolute(path, ec);
-        return ec ? std::string{} : key(absolute.lexically_normal());
+        return ec ? PathKey{} : key(absolute.lexically_normal());
     };
     const auto disc = absolute_key(kit.disc_file());
     const auto protected_file = [&](const fs::path& file) {
         const auto absolute = absolute_key(file);
-        return absolute.empty() || absolute == disc ||
+        return absolute.empty() || same_key(absolute, disc) ||
                listed.contains(key(file.lexically_normal().lexically_relative(kit.top.lexically_normal())));
     };
     const auto remove_legacy = [&](const fs::path& file) {

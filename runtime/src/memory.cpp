@@ -1,5 +1,6 @@
 // Guest address space on the host: fixed reserved ranges, commit on demand, and a Horizon-style memory map
 // for svcQueryMemory.
+#include <bit>
 #include <cstdio>
 #include <iterator>
 #include <map>
@@ -125,15 +126,19 @@ void decommit(uint64_t addr, uint64_t size) {
 
 uint64_t kernel_alloc(uint64_t size, uint64_t align) {
     std::lock_guard lk(g_vm_lock);
-    uint64_t a = (g_kernel_next + align - 1) & ~(align - 1);
-    size = (size + 0xFFF) & ~0xFFFull;
-    if (a + size > kKernelBase + kKernelSize)
+    if (!std::has_single_bit(align) || align > kKernelSize)
+        fatal("invalid alignment of %llu bytes for the runtime memory region", static_cast<unsigned long long>(align));
+    const uint64_t a = (g_kernel_next + align - 1) & ~(align - 1);
+    const uint64_t end = kKernelBase + kKernelSize;
+    const uint64_t rounded = size <= kKernelSize ? (size + 0xFFF) & ~0xFFFull : size;
+    if (a > end || rounded > end - a)
         fatal("the runtime's own memory region is full (%llu of %llu MiB used, %llu KiB more asked for)",
               static_cast<unsigned long long>((g_kernel_next - kKernelBase) >> 20),
               static_cast<unsigned long long>(kKernelSize >> 20), static_cast<unsigned long long>(size >> 10));
-    g_kernel_next = a + size;
-    if (!commit(a, size))
-        fatal("out of memory: the runtime could not get %llu KiB (the line above)", static_cast<unsigned long long>(size >> 10));
+    if (!commit(a, rounded))
+        fatal("out of memory: the runtime could not get %llu KiB (the line above)",
+              static_cast<unsigned long long>(rounded >> 10));
+    g_kernel_next = a + rounded;
     return a;
 }
 
@@ -143,8 +148,9 @@ uint64_t kernel_region_used() {
 }
 
 void vm_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm) {
+    if (!size || size > UINT64_MAX - addr) return;
     std::lock_guard lk(g_vm_lock);
-    uint64_t end = addr + size;
+    const uint64_t end = addr + size;
     // Cut overlapping blocks.
     auto it = g_vm.lower_bound(addr);
     if (it != g_vm.begin()) {
@@ -174,9 +180,7 @@ VmInfo vm_query(uint64_t addr) {
         uint64_t gap_start = p->second.addr + p->second.size;
         return {gap_start, gap_end - gap_start, kMemFree, 0};
     }
-    uint64_t gap_start = addr < kAddressSpaceBase ? 0 : kAddressSpaceBase;
-    if (addr < kAddressSpaceBase) gap_end = kAddressSpaceBase;
-    return {gap_start, gap_end - gap_start, kMemFree, 0};
+    return {kAddressSpaceBase, gap_end - kAddressSpaceBase, kMemFree, 0};
 }
 
 }  // namespace nx

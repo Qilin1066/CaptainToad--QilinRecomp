@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -138,6 +139,14 @@ int main() {
             std::printf("FAIL audio_limits: %f/%f %f %f/%f %f\n", a.target_ms, a.cap_ms, b.target_ms, c.target_ms, c.cap_ms, d.target_ms);
             return 1;
         }
+        const auto invalid = audio_limits(std::numeric_limits<double>::quiet_NaN(),
+                                          std::numeric_limits<double>::infinity());
+        const auto huge = audio_limits(std::numeric_limits<double>::max(), 0);
+        if (!std::isfinite(invalid.target_ms) || !std::isfinite(invalid.cap_ms) ||
+            !std::isfinite(huge.target_ms) || !std::isfinite(huge.cap_ms) || huge.cap_ms < huge.target_ms) {
+            std::puts("FAIL invalid audio limits");
+            return 1;
+        }
     }
     // The latency setting: what is queued at each push, with the game's cadence (5 ms of sound every
     // 5 ms), over 2 s once settled. (Without the environment's period, set for the tests above: a
@@ -169,7 +178,7 @@ int main() {
         // a whole number of them, and it plays up to 25% fast, running dry whatever is queued. The
         // queue is only held to account where the device keeps time.)
         const bool keeps_time = out.device_period_ms() >= 10.0;
-        if (s.pushes < 300 || s.callbacks == 0 || out.target_ms() < double(latency) ||
+        if (s.pushes < 300 || s.callbacks == 0 || s.average_ms > s.max_ms || out.target_ms() < double(latency) ||
             (keeps_time && std::fabs(s.average_ms - out.target_ms()) > out.target_ms() * 0.5)) {
             std::printf("FAIL latency %u: %u pushes, %u callbacks, %.1f ms queued against %.1f\n", latency, s.pushes, s.callbacks,
                         s.average_ms, out.target_ms());
@@ -216,6 +225,10 @@ int main() {
         ok = ok && a.extra_ms() == 0 && !a.calm(t0 + 3000s);
         AudioBufferAhead high;
         ok = ok && !high.ran_dry(200, t0) && high.extra_ms() == 0;  // asked for the most already
+        AudioBufferAhead batch;
+        ok = ok && batch.ran_dry(40, t0, 3) && batch.extra_ms() == 60;
+        ok = ok && batch.ran_dry(40, t0 + 1s, std::numeric_limits<uint64_t>::max()) && batch.extra_ms() == 160;
+        ok = ok && !batch.ran_dry(40, t0 + 2s, 0) && batch.calm(t0 + 31s) && batch.extra_ms() == 150;
         if (!ok) {
             std::printf("FAIL the buffer-ahead: %.1f ms extra\n", a.extra_ms());
             return 1;

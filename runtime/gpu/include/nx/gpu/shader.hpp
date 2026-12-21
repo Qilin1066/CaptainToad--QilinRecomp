@@ -137,8 +137,19 @@ public:
     ~ShaderPack();
 
     size_t size() const;
+    // Read only the stage in the record header, without decoding or caching SPIR-V.
+    std::expected<Stage, ShaderError> record_stage(const ShaderKey& key) const;
     std::expected<const ShaderInfo*, ShaderError> find(const ShaderKey& key) const;
     std::vector<ShaderKey> keys() const;
+    struct Audit {
+        size_t valid = 0, invalid = 0, unreadable = 0;
+        uint64_t spirv_bytes = 0, record_bytes = 0;
+        uint32_t largest_record = 0;
+        std::array<size_t, static_cast<size_t>(Stage::compute) + 1> stages{};
+        std::vector<uint64_t> bad_offsets;
+    };
+    // Inspect records one at a time without populating the runtime's lookup cache.
+    Audit audit(size_t reported_errors = 8) const;
 
 private:
     struct State;

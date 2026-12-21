@@ -78,8 +78,13 @@ int move_test() {
     put(save(now, 1), "saved");
     check(qilin::host::move_old_folder(before, now, games) == now && read(save(before, 1)) == "old" && read(save(now, 1)) == "saved",
           "nothing is copied onto a new folder that is there already");
+    const auto nested = before / "new" / "wiiplay";
+    check(qilin::host::move_old_folder(before, nested, games) == before && !fs::exists(nested.parent_path()) &&
+              read(save(before, 1)) == "old", "an overlapping destination cannot copy the old folder into itself");
     fs::remove_all(base, ec);
     fs::create_directories(before);
+    check(qilin::host::move_old_folder(before, before, games) == before && fs::is_directory(before),
+          "the same empty source and destination survive");
     check(qilin::host::move_old_folder(before, now, games) == now && !fs::exists(before.parent_path(), ec), "an empty old folder (SDL's making) is removed");
     // A copy cut short (a crash, a power cut) left its staging folder: it goes, and the copy is made.
     fs::remove_all(base, ec);
@@ -113,22 +118,33 @@ int main(int argc, char** argv) {
     fs::path want = fs::temp_directory_path() / u8"qilin-paths-データ-Ærøskøbing-";
     want += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}());
     const bool launcher = argc > 1 && std::string(argv[1]) == "launcher";
+    const bool explicit_path = argc > 1 && std::string(argv[1]) == "override";
+    const bool relative = (argc > 1 && std::string(argv[1]) == "relative") || explicit_path;
+    const auto initial = fs::current_path();
+    if (relative) fs::current_path(want.parent_path());
+    const auto configured = relative ? want.filename() : want;
     fs::path other = want;
     other += "-not-this-one";
 #if defined(_WIN32)
-    if (_wputenv_s(L"TOAD_SAVE_DIR", launcher ? L"" : want.c_str()) != 0) return 2;
+    if (_wputenv_s(L"TOAD_SAVE_DIR", launcher ? L"" : explicit_path ? other.c_str() : configured.c_str()) != 0) return 2;
     if (_wputenv_s(L"QILIN_SAVE_DIR", launcher ? want.c_str() : other.c_str()) != 0) return 2;
 #else
-    if ((launcher ? unsetenv("TOAD_SAVE_DIR") : setenv("TOAD_SAVE_DIR", want.c_str(), 1)) != 0) return 2;
+    if ((launcher ? unsetenv("TOAD_SAVE_DIR") : setenv("TOAD_SAVE_DIR", explicit_path ? other.c_str() : configured.c_str(), 1)) != 0) return 2;
     if (setenv("QILIN_SAVE_DIR", launcher ? want.c_str() : other.c_str(), 1) != 0) return 2;
 #endif
+    if (explicit_path) qilin::host::set_user_folder_override(configured);
     int failures = 0;
     const auto check = [&](bool ok, const char* what) {
         std::printf("%s %s\n", ok ? "ok" : "FAIL", what);
         if (!ok) ++failures;
     };
     const fs::path got = qilin::host::user_folder();
-    check(got == want, launcher ? "the data folder is the one QILIN_SAVE_DIR names, TOAD_SAVE_DIR unset"
+    if (relative) {
+        fs::current_path(initial);
+        check(got.is_absolute() && qilin::host::user_folder() == want, "relative overrides stay anchored after a directory change");
+    }
+    check(got == want, explicit_path ? "a relative explicit path overrides both environment variables"
+                                : launcher ? "the data folder is the one QILIN_SAVE_DIR names, TOAD_SAVE_DIR unset"
                                 : "the data folder is the one TOAD_SAVE_DIR names, over QILIN_SAVE_DIR");
     std::error_code ec;
     check(!fs::exists(other, ec), "the other folder isn't made");

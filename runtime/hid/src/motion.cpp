@@ -5,7 +5,7 @@
 namespace nx::hid {
 
 namespace {
-constexpr float kTwoPi = 6.28318530717958647692f;
+constexpr double kPi = 3.14159265358979323846;
 // How hard the accelerometer pulls the orientation back (rad/s per unit of error): drift is gone in a few seconds
 // and a shake does little.
 constexpr float kCorrection = 0.5f;
@@ -51,11 +51,14 @@ void MotionFusion::recentre(bool level) {
 }
 
 void MotionFusion::update(const MotionSample& s, float dt, bool correct) {
-    if (!(dt > 0)) return;
-    angle_.x += s.angular_velocity.x * dt;
-    angle_.y += s.angular_velocity.y * dt;
-    angle_.z += s.angular_velocity.z * dt;
-    float wx = s.angular_velocity.x * kTwoPi, wy = s.angular_velocity.y * kTwoPi, wz = s.angular_velocity.z * kTwoPi;
+    if (!(dt > 0) || !std::isfinite(dt)) return;
+    const Float3 angle{angle_.x + s.angular_velocity.x * dt, angle_.y + s.angular_velocity.y * dt,
+                       angle_.z + s.angular_velocity.z * dt};
+    if (!std::isfinite(angle.x) || !std::isfinite(angle.y) || !std::isfinite(angle.z)) return;
+    const double half_turn = kPi * dt;
+    double hx = s.angular_velocity.x * half_turn;
+    double hy = s.angular_velocity.y * half_turn;
+    double hz = s.angular_velocity.z * half_turn;
     if (correct) {
         const Float3 a = s.acceleration;
         const float len = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
@@ -63,21 +66,34 @@ void MotionFusion::update(const MotionSample& s, float dt, bool correct) {
             const Float3 m{a.x / len, a.y / len, a.z / len};
             const Float3 v = gravity();
             // Turn the estimate towards the measurement: their cross product, as an extra angular velocity.
-            wx += kCorrection * (m.y * v.z - m.z * v.y);
-            wy += kCorrection * (m.z * v.x - m.x * v.z);
-            wz += kCorrection * (m.x * v.y - m.y * v.x);
+            const double correction = kCorrection * double(dt) / 2;
+            hx += correction * (m.y * v.z - m.z * v.y);
+            hy += correction * (m.z * v.x - m.x * v.z);
+            hz += correction * (m.x * v.y - m.y * v.x);
         }
     }
-    // q' = q (x) (1, w dt / 2), in the sensor's own frame; then normalised.
-    const float hx = wx * dt * 0.5f, hy = wy * dt * 0.5f, hz = wz * dt * 0.5f;
-    const float w = q_[0], x = q_[1], y = q_[2], z = q_[3];
-    float n[4] = {w - x * hx - y * hy - z * hz, x + w * hx + y * hz - z * hy, y + w * hy - x * hz + z * hx,
-                  z + w * hz + x * hy - y * hx};
-    const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2] + n[3] * n[3]);
-    if (len < 1e-6f) {
-        reset();
-        return;
+    // Apply the rotation over the whole sample interval, in the sensor's
+    // own frame. Small sensor steps use the first terms of cos(t) and sinc(t).
+    const double half_angle_squared = hx * hx + hy * hy + hz * hz;
+    double real, scale;
+    if (half_angle_squared < 0.0001) {
+        real = 1 - half_angle_squared / 2;
+        scale = 1 - half_angle_squared / 6;
+    } else {
+        const double half_angle = std::sqrt(half_angle_squared);
+        real = std::cos(half_angle);
+        scale = std::sin(half_angle) / half_angle;
     }
+    const float qr = static_cast<float>(real);
+    const float qx = static_cast<float>(hx * scale);
+    const float qy = static_cast<float>(hy * scale);
+    const float qz = static_cast<float>(hz * scale);
+    const float w = q_[0], x = q_[1], y = q_[2], z = q_[3];
+    const float n[] = {w * qr - x * qx - y * qy - z * qz, x * qr + w * qx + y * qz - z * qy,
+                       y * qr + w * qy - x * qz + z * qx, z * qr + w * qz + x * qy - y * qx};
+    const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2] + n[3] * n[3]);
+    if (!std::isfinite(len) || len < 1e-6f) return;
+    angle_ = angle;
     for (int k = 0; k < 4; ++k) q_[k] = n[k] / len;
 }
 

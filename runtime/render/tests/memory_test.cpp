@@ -39,7 +39,11 @@ void test_block_space() {
     const auto d = b.take(20, 4);
     expect(d && *d == 100, "space: the padding used by a later fit");
     expect(!b.take(2000, 1), "space: more than there is: none");
-    b.give(*a, 100);
+    expect(!b.take(1, 3), "space: invalid alignment cannot return a misleading offset");
+    expect(!b.give(1020, 8) && !b.give(UINT64_MAX - 2, 8), "space: an out-of-bounds return is refused");
+    expect(b.give(*a, 100) && !b.give(*a, 100) && !b.give(99, 2),
+           "space: a repeated or partially overlapping return leaves the free list alone");
+    expect(b.used() == 30, "space: refused returns leave accounting intact");
     b.give(*d, 20);
     b.give(*c, 10);
     expect(b.empty() && b.free_ranges() == 1 && b.largest_free() == 1024, "space: all given back, one range again");
@@ -47,6 +51,12 @@ void test_block_space() {
     expect(whole && *whole == 0 && !b.take(1, 1), "space: the whole block, then nothing");
     b.give(*whole, 1024);
     expect(!b.take(0, 1), "space: nothing asked for: none");
+
+
+    BlockSpace huge(UINT64_MAX);
+    expect(huge.take(UINT64_MAX / 2 + 2, 1) == 0 &&
+           !huge.take(1, VkDeviceSize{1} << 63), "space: alignment cannot wrap through zero");
+    expect(huge.take(1, 1) == UINT64_MAX / 2 + 2, "space: the unaligned remainder is still available");
 
     // Random takes and gives against a map of the bytes: never two at once on a byte, every offset aligned.
     std::mt19937 rng(7);
@@ -114,24 +124,36 @@ VkSampler fake(uintptr_t n) { return reinterpret_cast<VkSampler>(n); }
 
 void test_sampler_cache() {
     SamplerCache c(4);
-    std::vector<VkSampler> evicted;
     auto key = [](uint8_t n) {
         SamplerCache::Key k{};
         k[0] = n;
         return k;
     };
     const VkSampler keep = fake(0x100);
-    c.add(key(0), keep, VK_NULL_HANDLE, evicted);
-    for (uint8_t n = 1; n < 4; ++n) c.add(key(n), fake(0x100 + n), keep, evicted);
-    expect(c.size() == 4 && evicted.empty() && c.find(key(2)) == fake(0x102), "samplers: under the limit, all kept");
-    c.add(key(9), fake(0x109), keep, evicted);
-    expect(evicted.size() == 3 && c.size() == 2 && c.flushes() == 1, "samplers: at the limit, the others handed back");
-    expect(c.find(key(0)) == keep && c.find(key(9)) == fake(0x109) && !c.find(key(1)),
-           "samplers: the stand-in and the new one stay");
-    expect(std::find(evicted.begin(), evicted.end(), keep) == evicted.end(), "samplers: the stand-in never evicted");
-    evicted.clear();
-    for (uint8_t n = 10; n < 200; ++n) c.add(key(n), fake(0x100 + n), keep, evicted);
-    expect(c.size() <= 4, "samplers: bounded however many come");
+    expect(!c.add(key(0), keep, VK_NULL_HANDLE), "samplers: room for a stand-in");
+    for (uint8_t n = 1; n < 4; ++n)
+        expect(!c.add(key(n), fake(0x100 + n), keep), "samplers: nothing evicted below the limit");
+    expect(c.find(key(2)) == fake(0x102), "samplers: lookup refreshes the oldest entry's recency");
+    expect(c.add(key(9), fake(0x109), keep) == fake(0x101) && c.size() == 4,
+           "samplers: the least recently used non-stand-in is retired");
+    expect(c.find(key(0)) == keep && c.find(key(9)) == fake(0x109) && c.find(key(2)) == fake(0x102) && !c.find(key(1)),
+           "samplers: the stand-in, the newly added sampler and recent hits stay");
+    bool kept = true;
+    for (uint8_t n = 10; n < 200; ++n) kept &= c.add(key(n), fake(0x100 + n), keep) != keep;
+    expect(kept && c.size() <= 4, "samplers: the stand-in survives repeated retirement");
+
+    VkSamplerCreateInfo a{};
+    VkSamplerCreateInfo b = a;
+    b.mipLodBias = -0.0f;
+    b.compareOp = VK_COMPARE_OP_GREATER;
+    b.borderColor = VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+    b.maxAnisotropy = 4.0f;
+    expect(SamplerCache::key(a) == SamplerCache::key(b), "samplers: unused fields and signed zeros share a key");
+    a.compareEnable = b.compareEnable = true;
+    expect(SamplerCache::key(a) != SamplerCache::key(b), "samplers: an enabled comparison contributes to the key");
+    b.compareOp = a.compareOp;
+    a.addressModeW = b.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    expect(SamplerCache::key(a) != SamplerCache::key(b), "samplers: a sampled border contributes to the key");
 }
 
 // ---- 2. on a device -----------------------------------------------------------------------------------------------

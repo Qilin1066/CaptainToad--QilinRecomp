@@ -46,17 +46,19 @@ void copy_gob(uint8_t* gob, uint8_t* lin, uint64_t pitch, uint32_t rows, uint32_
     }
 }
 
+template <bool kToLinear>
+void copy_full_row(uint8_t* gob, uint8_t* lin) {
+    for (uint32_t p = 0; p < 4; ++p) {
+        if constexpr (kToLinear) std::memcpy(lin + p * 16, gob + kPiece[p], 16);
+        else std::memcpy(gob + kPiece[p], lin + p * 16, 16);
+    }
+}
+
 // The common case, a whole GOB: fixed sizes, unrolled by the compiler.
 template <bool kToLinear>
 void copy_full_gob(uint8_t* gob, uint8_t* lin, uint64_t pitch) {
-    for (uint32_t y = 0; y < kGobHeight; y++) {
-        uint8_t* g = gob + row_start(y);
-        uint8_t* l = lin + y * pitch;
-        for (uint32_t p = 0; p < 4; p++) {
-            if constexpr (kToLinear) std::memcpy(l + p * 16, g + kPiece[p], 16);
-            else std::memcpy(g + kPiece[p], l + p * 16, 16);
-        }
-    }
+    for (uint32_t y = 0; y < kGobHeight; ++y)
+        copy_full_row<kToLinear>(gob + row_start(y), lin + y * pitch);
 }
 
 template <bool kToLinear>
@@ -128,62 +130,96 @@ struct Addresser {
           bd_mask((1u << bd) - 1), block(uint64_t(kGobSize) << (bh + bd)),
           block_row(block * div_up(uint64_t(s.width) * s.bytes_per_element, kGobWidth)),
           slab(block_row * div_up(s.height, uint64_t(kGobHeight) << bh)) {}
-    uint64_t operator()(uint64_t xb, uint32_t y, uint32_t z) const {
+    uint64_t slice(uint32_t z) const { return (z >> bd) * slab + (uint64_t(z & bd_mask) << (9 + bh)); }
+    uint64_t row(uint32_t y) const {
         const uint32_t gy = y / kGobHeight;
+        return (gy >> bh) * block_row + (uint64_t(gy & bh_mask) << 9) + row_start(y % kGobHeight);
+    }
+    uint64_t column(uint64_t xb) const {
         const uint64_t x = xb % kGobWidth;
-        return (z >> bd) * slab + (uint64_t(z & bd_mask) << (9 + bh)) + (gy >> bh) * block_row +
-               (uint64_t(gy & bh_mask) << 9) + (xb / kGobWidth) * block + kPiece[x / 16] + row_start(y % kGobHeight) +
-               x % 16;
+        return (xb / kGobWidth) * block + kPiece[x / 16] + x % 16;
     }
 };
 
-bool box_fits(const Surface& s, const Box& b, uint64_t tiled_size, uint64_t row_pitch, uint64_t slice_pitch) {
-    if (!valid(s) || !b.width || !b.height || !b.depth) return false;
+struct BoxSizes {
+    size_t tiled, linear;
+};
+
+BoxSizes box_sizes(const Surface& s, const Box& b, uint64_t row_pitch, uint64_t slice_pitch) {
+    if (!valid(s) || !b.width || !b.height || !b.depth) return {};
     if (uint64_t(b.x) + b.width > s.width || uint64_t(b.y) + b.height > s.height || uint64_t(b.z) + b.depth > s.depth)
-        return false;
+        return {};
     const uint64_t required = block_linear_size(s), row = uint64_t(b.width) * s.bytes_per_element;
-    if (!required || tiled_size < required || row_pitch < row) return false;
+    if (!required || required > SIZE_MAX || row_pitch < row) return {};
     uint64_t last_row = 0, last_slice = 0;
-    if (!multiply(row_pitch, b.height - 1, last_row) || !add(last_row, row, last_row)) return false;
-    if (b.depth > 1) {
-        uint64_t min_pitch = 0;
-        if (!multiply(row_pitch, b.height, min_pitch) || slice_pitch < min_pitch ||
-            !multiply(slice_pitch, b.depth - 1, last_slice)) return false;
-    }
-    return last_slice <= SIZE_MAX && last_row <= SIZE_MAX - last_slice;
+    if (!multiply(row_pitch, b.height - 1, last_row) || !add(last_row, row, last_row)) return {};
+    if (b.depth > 1 && (slice_pitch < last_row || !multiply(slice_pitch, b.depth - 1, last_slice))) return {};
+    if (last_slice > SIZE_MAX || last_row > SIZE_MAX - last_slice) return {};
+    return {static_cast<size_t>(required), static_cast<size_t>(last_slice + last_row)};
 }
 
-// Each row of the box in runs that stay inside one 16-byte piece of a GOB row.
+// Interior GOB rows use the fixed-size copies from the whole-surface walk.
 template <bool kToLinear>
 void walk_box(uint8_t* tiled, const Surface& s, const Box& b, uint8_t* lin, uint64_t row_pitch, uint64_t slice_pitch) {
     const Addresser at(s);
     const uint64_t x0 = uint64_t(b.x) * s.bytes_per_element, x1 = x0 + uint64_t(b.width) * s.bytes_per_element;
-    for (uint32_t k = 0; k < b.depth; k++)
-        for (uint32_t r = 0; r < b.height; r++) {
-            uint8_t* l = lin + k * slice_pitch + r * row_pitch;
-            for (uint64_t xb = x0; xb < x1;) {
-                const uint64_t n = std::min<uint64_t>(16 - xb % 16, x1 - xb);
-                uint8_t* t = tiled + at(xb, b.y + r, b.z + k);
-                if constexpr (kToLinear) std::memcpy(l + (xb - x0), t, n);
-                else std::memcpy(t, l + (xb - x0), n);
-                xb += n;
-            }
+    for (uint32_t k = 0; k < b.depth; ++k) {
+        uint8_t* const zt = tiled + at.slice(b.z + k);
+        uint8_t* const zl = lin + k * slice_pitch;
+        for (uint32_t r = 0; r < b.height; ++r) {
+            uint8_t* const tr = zt + at.row(b.y + r);
+            uint8_t* const lr = zl + r * row_pitch;
+            const auto copy_piece = [&](uint64_t xb) {
+                const uint64_t bytes = std::min<uint64_t>(16 - xb % 16, x1 - xb);
+                uint8_t* t = tr + at.column(xb);
+                if constexpr (kToLinear) std::memcpy(lr + (xb - x0), t, bytes);
+                else std::memcpy(t, lr + (xb - x0), bytes);
+                return bytes;
+            };
+            uint64_t xb = x0;
+            while (xb < x1 && xb % kGobWidth) xb += copy_piece(xb);
+            for (; x1 - xb >= kGobWidth; xb += kGobWidth)
+                copy_full_row<kToLinear>(tr + (xb / kGobWidth) * at.block, lr + (xb - x0));
+            while (xb < x1) xb += copy_piece(xb);
         }
+    }
 }
 
 }  // namespace
 
 bool swizzle_box(std::span<uint8_t> tiled, const Surface& s, const Box& box, const uint8_t* src, uint64_t row_pitch,
                  uint64_t slice_pitch) {
-    if (!src || !box_fits(s, box, tiled.size(), row_pitch, slice_pitch)) return false;
+    const auto sizes = box_sizes(s, box, row_pitch, slice_pitch);
+    if (!src || !sizes.tiled || sizes.tiled > tiled.size() ||
+        overlap(tiled.first(sizes.tiled), std::span(src, sizes.linear))) return false;
     walk_box<false>(tiled.data(), s, box, const_cast<uint8_t*>(src), row_pitch, slice_pitch);  // read only this way
     return true;
 }
 
 bool deswizzle_box(std::span<const uint8_t> tiled, const Surface& s, const Box& box, uint8_t* dst, uint64_t row_pitch,
                    uint64_t slice_pitch) {
-    if (!dst || !box_fits(s, box, tiled.size(), row_pitch, slice_pitch)) return false;
+    const auto sizes = box_sizes(s, box, row_pitch, slice_pitch);
+    if (!dst || !sizes.tiled || sizes.tiled > tiled.size() ||
+        overlap(tiled.first(sizes.tiled), std::span(dst, sizes.linear))) return false;
     walk_box<true>(const_cast<uint8_t*>(tiled.data()), s, box, dst, row_pitch, slice_pitch);  // read only this way
+    return true;
+}
+
+bool swizzle_box(std::span<uint8_t> tiled, const Surface& s, const Box& box, std::span<const uint8_t> src,
+                 uint64_t row_pitch, uint64_t slice_pitch) {
+    const auto sizes = box_sizes(s, box, row_pitch, slice_pitch);
+    if (!sizes.tiled || sizes.tiled > tiled.size() || sizes.linear > src.size() ||
+        overlap(tiled.first(sizes.tiled), src.first(sizes.linear))) return false;
+    walk_box<false>(tiled.data(), s, box, const_cast<uint8_t*>(src.data()), row_pitch, slice_pitch);
+    return true;
+}
+
+bool deswizzle_box(std::span<const uint8_t> tiled, const Surface& s, const Box& box, std::span<uint8_t> dst,
+                   uint64_t row_pitch, uint64_t slice_pitch) {
+    const auto sizes = box_sizes(s, box, row_pitch, slice_pitch);
+    if (!sizes.tiled || sizes.tiled > tiled.size() || sizes.linear > dst.size() ||
+        overlap(tiled.first(sizes.tiled), dst.first(sizes.linear))) return false;
+    walk_box<true>(const_cast<uint8_t*>(tiled.data()), s, box, dst.data(), row_pitch, slice_pitch);
     return true;
 }
 
@@ -250,21 +286,26 @@ bool deswizzle_texture(const TextureLayout& layout, std::span<const uint8_t> til
     if (layout.levels.empty() || !layout.layers || tiled.size() < layout.tiled_size || linear.size() < layout.linear_size ||
         overlap(tiled.first(layout.tiled_size), linear.first(layout.linear_size))) return false;
     // Validate every subresource first so an invalid subrange cannot leave a partial result.
+    uint64_t last_layer = 0;
+    if (!multiply(layout.layers - 1, layout.tiled_layer_stride, last_layer)) return false;
+    uint64_t layer_end = 0, linear_end = 0;
     for (const LevelLayout& l : layout.levels) {
         uint64_t input = 0, output = 0;
         const uint64_t required_tiled = block_linear_size(l.surface), required_linear = linear_size(l.surface);
         if (!required_tiled || !required_linear || l.tiled_size < required_tiled || l.linear_layer_size < required_linear ||
-            !multiply(layout.layers - 1, layout.tiled_layer_stride, input) || !add(input, l.tiled_offset, input) ||
-            !add(input, l.tiled_size, input) || input > layout.tiled_size ||
-            !multiply(layout.layers, l.linear_layer_size, output) || !add(output, l.linear_offset, output) ||
-            output > layout.linear_size) return false;
+            l.tiled_offset < layer_end || l.linear_offset < linear_end ||
+            !add(l.tiled_offset, l.tiled_size, layer_end) ||
+            (layout.layers > 1 && layer_end > layout.tiled_layer_stride) ||
+            !add(last_layer, layer_end, input) ||
+            input > layout.tiled_size ||
+            !multiply(layout.layers, l.linear_layer_size, output) || !add(output, l.linear_offset, linear_end) ||
+            linear_end > layout.linear_size) return false;
     }
     for (const LevelLayout& l : layout.levels) {
         for (uint32_t layer = 0; layer < layout.layers; layer++) {
             const uint64_t from = layer * layout.tiled_layer_stride + l.tiled_offset;
             const uint64_t to = l.linear_offset + layer * l.linear_layer_size;
-            if (!deswizzle(tiled.subspan(from, l.tiled_size), linear.subspan(to, l.linear_layer_size), l.surface))
-                return false;
+            walk<true>(const_cast<uint8_t*>(tiled.data() + from), linear.data() + to, l.surface);
         }
     }
     return true;

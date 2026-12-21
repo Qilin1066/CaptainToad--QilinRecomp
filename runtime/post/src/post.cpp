@@ -38,6 +38,14 @@ VkShaderModule make_module(VkDevice device, const uint32_t* words, size_t bytes)
 
 Frame frame_of(const qilin::host::Image& i) { return {i.image, i.view, i.width, i.height, i.format}; }
 
+bool valid_frame(const Frame& frame) {
+    return frame.image && frame.view && frame.width && frame.height && frame.format != VK_FORMAT_UNDEFINED;
+}
+
+constexpr uint32_t kSetsPerPool = 64;
+constexpr VkImageUsageFlags kOutputUsage =
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
 }  // namespace
 
 FxaaAt fxaa_at(const Options& o, bool marked) {
@@ -53,7 +61,7 @@ float anisotropy_of(const Options& o) {
 Size area_size(Size src, Size shown) {
     const auto one = [](uint32_t s, uint32_t d) -> uint32_t {
         if (d == 0 || d >= s) return s;
-        return std::max(d, (s + kMaxFootprint - 1) / kMaxFootprint);
+        return std::max(d, s / kMaxFootprint + uint32_t(s % kMaxFootprint != 0));
     };
     return {one(src.width, shown.width), one(src.height, shown.height)};
 }
@@ -85,15 +93,6 @@ Post::Post(const qilin::host::Gpu& gpu) : gpu_(gpu) {
     pci.pPushConstantRanges = &pr;
     check(vkCreatePipelineLayout(dev, &pci, nullptr, &layout_), "vkCreatePipelineLayout");
 
-    constexpr uint32_t kSets = 64;
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSets};
-    auto dci = vk<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
-    dci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dci.maxSets = kSets;
-    dci.poolSizeCount = 1;
-    dci.pPoolSizes = &ps;
-    check(vkCreateDescriptorPool(dev, &dci, nullptr, &pool_), "vkCreateDescriptorPool");
-
     vert_ = make_module(dev, kFullscreenVert, sizeof kFullscreenVert);
     frag_[kFxaa] = make_module(dev, kFxaaFrag, sizeof kFxaaFrag);
     frag_[kArea] = make_module(dev, kAreaFrag, sizeof kAreaFrag);
@@ -107,44 +106,79 @@ Post::~Post() {
     for (auto& [k, p] : pipelines_) vkDestroyPipeline(dev, p, nullptr);
     vkDestroyShaderModule(dev, vert_, nullptr);
     for (VkShaderModule m : frag_) vkDestroyShaderModule(dev, m, nullptr);
-    vkDestroyDescriptorPool(dev, pool_, nullptr);  // (every set with it)
+    for (const Pool& pool : pools_) vkDestroyDescriptorPool(dev, pool.handle, nullptr);
     vkDestroyPipelineLayout(dev, layout_, nullptr);
     vkDestroyDescriptorSetLayout(dev, set_layout_, nullptr);
     vkDestroySampler(dev, linear_, nullptr);
 }
 
-VkDescriptorSet Post::allocate_set(VkImageView view) {
-    VkDescriptorSet set = VK_NULL_HANDLE;
+VkDescriptorPool Post::make_pool() {
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSetsPerPool};
+    auto ci = vk<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+    ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    ci.maxSets = kSetsPerPool;
+    ci.poolSizeCount = 1;
+    ci.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    check(vkCreateDescriptorPool(gpu_.device, &ci, nullptr, &pool), "vkCreateDescriptorPool");
+    return pool;
+}
+
+Post::Descriptor Post::allocate_set(VkImageView view) {
+    Descriptor descriptor;
     auto ai = vk<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
-    ai.descriptorPool = pool_;
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &set_layout_;
-    check(vkAllocateDescriptorSets(gpu_.device, &ai, &set), "vkAllocateDescriptorSets");
+    for (; descriptor.pool < pools_.size(); ++descriptor.pool) {
+        const Pool& pool = pools_[descriptor.pool];
+        if (pool.used >= kSetsPerPool) continue;
+        ai.descriptorPool = pool.handle;
+        const VkResult result = vkAllocateDescriptorSets(gpu_.device, &ai, &descriptor.set);
+        if (result == VK_ERROR_OUT_OF_POOL_MEMORY || result == VK_ERROR_FRAGMENTED_POOL) {
+            descriptor.set = VK_NULL_HANDLE;
+            continue;
+        }
+        check(result, "vkAllocateDescriptorSets");
+        break;
+    }
+    if (!descriptor.set) {
+        pools_.push_back({make_pool(), 0});
+        ai.descriptorPool = pools_.back().handle;
+        check(vkAllocateDescriptorSets(gpu_.device, &ai, &descriptor.set), "vkAllocateDescriptorSets");
+    }
+    ++pools_[descriptor.pool].used;
     VkDescriptorImageInfo ii{linear_, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     auto w = vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-    w.dstSet = set;
+    w.dstSet = descriptor.set;
     w.descriptorCount = 1;
     w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     w.pImageInfo = &ii;
     vkUpdateDescriptorSets(gpu_.device, 1, &w, 0, nullptr);
-    return set;
+    return descriptor;
 }
 
-// A source's set, made once for its view (a new set is never in use: no wait). Past a handful (sources remade
-// without forget), the GPU is waited for and they're all dropped.
 VkDescriptorSet Post::source_set(VkImageView view) {
-    if (auto it = sources_.find(view); it != sources_.end()) return it->second;
-    if (sources_.size() >= 8) {
-        vkDeviceWaitIdle(gpu_.device);
-        for (auto& [v, set] : sources_) vkFreeDescriptorSets(gpu_.device, pool_, 1, &set);
-        sources_.clear();
-    }
-    return sources_[view] = allocate_set(view);
+    const auto [it, inserted] = sources_.try_emplace(view);
+    if (inserted) it->second = allocate_set(view);
+    return it->second.set;
+}
+
+void Post::free_set(Descriptor& descriptor) {
+    if (!descriptor.set) return;
+    Pool& pool = pools_[descriptor.pool];
+    check(vkFreeDescriptorSets(gpu_.device, pool.handle, 1, &descriptor.set), "vkFreeDescriptorSets");
+    --pool.used;
+    descriptor = {};
+}
+
+VkDescriptorSet Post::target_set(Target& target) {
+    if (!target.descriptor.set) target.descriptor = allocate_set(target.image.view);
+    return target.descriptor.set;
 }
 
 void Post::forget(VkImageView view) {
     if (auto it = sources_.find(view); it != sources_.end()) {
-        vkFreeDescriptorSets(gpu_.device, pool_, 1, &it->second);
+        free_set(it->second);
         sources_.erase(it);
     }
 }
@@ -161,19 +195,17 @@ VkFormat Post::output_format(VkFormat source) {
     return outputs_[source] = f;
 }
 
-void Post::make_target(Target& t, uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags extra) {
-    if (t.image.image && t.image.width == w && t.image.height == h && t.image.format == format) return;
-    vkDeviceWaitIdle(gpu_.device);  // (a size or format change: rare)
+bool Post::needs_target(const Target& t, Size size, VkFormat format) {
+    return !t.image.image || t.image.width != size.width || t.image.height != size.height || t.image.format != format;
+}
+
+void Post::make_target(Target& t, Size size, VkFormat format, VkImageUsageFlags usage) {
     destroy_target(t);
-    t.image = qilin::host::Image::create(gpu_, w, h, format,
-                                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | extra);
-    t.set = allocate_set(t.image.view);
+    t.image = qilin::host::Image::create(gpu_, size.width, size.height, format, usage);
 }
 
 void Post::destroy_target(Target& t) {
-    if (t.set) vkFreeDescriptorSets(gpu_.device, pool_, 1, &t.set);
-    t.set = VK_NULL_HANDLE;
+    free_set(t.descriptor);
     if (t.image.image) t.image.destroy(gpu_);
     t.image = {};
 }
@@ -261,6 +293,7 @@ void Post::draw(VkCommandBuffer cmd, Pass pass, VkDescriptorSet source, Size sou
 }
 
 Frame Post::process(VkCommandBuffer cmd, const Frame& src, Size shown, bool fxaa, bool downscale) {
+    if (!valid_frame(src)) return src;
     const Size size{src.width, src.height};
     const Size area = downscale ? area_size(size, shown) : size;
     const bool shrink = area.width != size.width || area.height != size.height;
@@ -268,8 +301,12 @@ Frame Post::process(VkCommandBuffer cmd, const Frame& src, Size shown, bool fxaa
     Slot& slot = slots_[next_];
     next_ ^= 1;
     const VkFormat format = output_format(src.format);
-    if (fxaa) make_target(slot.fxaa, size.width, size.height, format);
-    if (shrink) make_target(slot.area, area.width, area.height, format);
+    const bool replace_fxaa = fxaa && needs_target(slot.fxaa, size, format);
+    const bool replace_area = shrink && needs_target(slot.area, area, format);
+    if ((replace_fxaa && slot.fxaa.image.image) || (replace_area && slot.area.image.image))
+        check(vkDeviceWaitIdle(gpu_.device), "vkDeviceWaitIdle");
+    if (replace_fxaa) make_target(slot.fxaa, size, format, kOutputUsage);
+    if (replace_area) make_target(slot.area, area, format, kOutputUsage);
 
     transition(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     VkDescriptorSet in = source_set(src.view);
@@ -280,7 +317,7 @@ Frame Post::process(VkCommandBuffer cmd, const Frame& src, Size shown, bool fxaa
         draw(cmd, kFxaa, in, size, f);
         transition(cmd, f.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                    shrink ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        in = slot.fxaa.set;
+        if (shrink) in = target_set(slot.fxaa);
         out = f;
     }
     if (shrink) {
@@ -295,7 +332,12 @@ Frame Post::process(VkCommandBuffer cmd, const Frame& src, Size shown, bool fxaa
 }
 
 void Post::fxaa_in_place(VkCommandBuffer cmd, const Frame& target, VkImageLayout layout) {
-    make_target(scratch_, target.width, target.height, target.format, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    if (!valid_frame(target)) return;
+    const Size size{target.width, target.height};
+    if (needs_target(scratch_, size, target.format)) {
+        if (scratch_.image.image) check(vkDeviceWaitIdle(gpu_.device), "vkDeviceWaitIdle");
+        make_target(scratch_, size, target.format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    }
     const VkImage copy = scratch_.image.image;
     transition(cmd, target.image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     transition(cmd, copy, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -306,7 +348,7 @@ void Post::fxaa_in_place(VkCommandBuffer cmd, const Frame& target, VkImageLayout
                    1, &r);
     transition(cmd, copy, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     transition(cmd, target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    draw(cmd, kFxaa, scratch_.set, {target.width, target.height}, target);
+    draw(cmd, kFxaa, target_set(scratch_), size, target);
     transition(cmd, target.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, layout);
 }
 

@@ -12,12 +12,14 @@ set -eu
 unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# -eq 2 ] || { echo "usage: tools/player-kit/check-macos.sh <game> <download.dmg>" >&2; exit 2; }
 game=$1
-dmg=$2
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/package-path.sh"
+dmg=$(package_path "$2")
 . "$here/games.sh"
 . "$here/smoke-flags.sh"
 EXE=${EXE%.exe}
 fail() { echo "check-macos: $*" >&2; exit 1; }
+[ -f "$dmg" ] || fail "no download image at $dmg"
 
 mnt=$(mktemp -d)
 scratch=
@@ -45,7 +47,7 @@ for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" 
          "$lic/MoltenVK/cereal-LICENSE.txt" "$kit/python-arm64/bin/python3" "$kit/python-x86_64/bin/python3" \
          "$kit/lift/recomp/__main__.py" "$kit/lift/v130_dispatched.txt" "$kit/bin/shader_xlate-arm64" "$kit/bin/shader_xlate-x86_64" \
          "$kit/gpu/build_shader_cache.py" "$kit/gpu/shader_archives.py" "$kit/switch/nso_info.py" \
-         "$lic/AMD FidelityFX FSR 1/LICENSE.txt" "$lic/SMAA/LICENSE.txt" \
+         "$lic/AMD FidelityFX FSR 1/LICENSE.txt" "$lic/AMD FidelityFX FSR 3/LICENSE.txt" "$lic/SMAA/LICENSE.txt" \
          "$ios_kit/lib/lib${game}_ios_kit.a" "$ios_kit/build-flags.txt" \
          "$ios_kit/README-ios.txt" "$ios_kit/VERSION" "$ios_kit/xcode/QilinGame.xcodeproj/project.pbxproj" "$ios_kit/xcode/Info.plist" \
          "$ios_kit/xcode/Game.xcconfig" "$ios_kit/xcode/Assets.xcassets/AppIcon.appiconset/AppIcon.png"; do

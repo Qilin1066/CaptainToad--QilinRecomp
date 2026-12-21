@@ -2,10 +2,17 @@
 """Stage an Android APK that builds the player’s Captain Toad game on-device."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import zipfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from tools.android_ndk import NDK_REVISION, ndk_toolchain
 
 
 # Each ABI: zig 0.17.1's executable for that CPU's Linux (unmodified), clang's names for it.
@@ -17,6 +24,30 @@ ABIS = {
                "triple": "x86_64-linux-android", "clang_arch": "x86_64"},
 }
 
+def python_assets(python):
+    excluded = {"__pycache__", "ensurepip", "test", "idlelib", "tkinter", "site-packages"}
+
+    def inaccessible(error):
+        raise error
+
+    for folder, dirs, files in os.walk(python, onerror=inaccessible):
+        dirs[:] = sorted(name for name in dirs if name not in excluded)
+        for name in sorted(files):
+            file = Path(folder) / name
+            if file.is_file():
+                yield file, "python/lib/python3.14/" + file.relative_to(python).as_posix()
+
+
+def python_runtime_sources(args):
+    python = args.python_prefix / "lib/python3.14"
+    sources = (python / "encodings/__init__.py", args.capstone_source / "capstone/__init__.py",
+               args.lz4_source / "lz4/__init__.py", args.lz4_source / "lz4/block/__init__.py",
+               args.source / "recomp/nso.py")
+    for source in sources:
+        if not source.is_file():
+            raise ValueError(f"The device builder needs Python module {source}.")
+    return python
+
 
 def package_device_builder(kit, build, compiler, ndk, args):
     abi = args.abi
@@ -24,9 +55,7 @@ def package_device_builder(kit, build, compiler, ndk, args):
     with compiler.open("rb") as source:
         if hashlib.file_digest(source, "sha256").hexdigest() != spec["zig"]:
             raise ValueError(f"Use the unmodified Zig 0.17.1 Linux executable for {abi}.")
-    if "Pkg.Revision = 29.0.14206865" not in (ndk / "source.properties").read_text():
-        raise ValueError("The device builder requires the Android NDK r29 used for the game runtime.")
-    prebuilt, = (ndk / "toolchains/llvm/prebuilt").iterdir()
+    prebuilt = ndk_toolchain(ndk)
     sysroot = prebuilt / "sysroot"
     clang = prebuilt / "lib/clang/21"
     triple = spec["triple"]
@@ -36,6 +65,7 @@ def package_device_builder(kit, build, compiler, ndk, args):
     headers = compiler.parent / "lib/include"
     if not (headers / "arm_neon.h").is_file():
         raise ValueError(f"Zig's lib/include folder is missing beside {compiler}: use its whole release.")
+    python = python_runtime_sources(args)
     builder = kit / "device-builder"
     native = builder / "jniLibs" / abi
     native.mkdir(parents=True)
@@ -64,11 +94,8 @@ def package_device_builder(kit, build, compiler, ndk, args):
                 if path.is_file():
                     archive.write(path, prefix + "/" + path.relative_to(source).as_posix())
         archive.write(build / "kit/captaintoad/libcaptaintoad_kit.a", "runtime.a")
-        python = args.python_prefix / "lib/python3.14"
-        for file in sorted(python.rglob("*")):
-            rel = file.relative_to(python)
-            if file.is_file() and not {"__pycache__", "ensurepip", "test", "idlelib", "tkinter"}.intersection(rel.parts):
-                archive.write(file, "python/lib/python3.14/" + rel.as_posix())
+        for file, member in python_assets(python):
+            archive.write(file, member)
         packages = "python/lib/python3.14/site-packages"
         for file in sorted((args.capstone_source / "capstone").glob("*.py")):
             archive.write(file, f"{packages}/capstone/{file.name}")
@@ -112,11 +139,11 @@ def main():
     parser.add_argument("--abi", choices=sorted(ABIS), default="arm64-v8a")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    root = Path(__file__).resolve().parents[2]
+    root = ROOT
     args.source = root
     if args.abi == "arm64-v8a" and not args.translator:
         parser.error("the ARM64 APK needs --translator")
-    if args.output.exists():
+    if args.output.exists() or args.output.is_symlink():
         parser.error("choose a new path for the Android project")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as temporary:
@@ -134,9 +161,14 @@ def main():
         shutil.copytree(args.licenses, kit / "LICENSES")
         shutil.copy2(root / "LICENSE", kit / "LICENSE.txt")
         package_device_builder(kit, args.build, args.device_zig, args.ndk, args)
+        if args.output.exists() or args.output.is_symlink():
+            raise ValueError(f"Android project destination appeared during packaging: {args.output}")
         kit.rename(args.output)
     print(args.output)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Android package: {exc}") from None

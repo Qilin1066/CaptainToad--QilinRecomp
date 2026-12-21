@@ -17,7 +17,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
@@ -128,6 +130,45 @@ def compiler():
         return shutil.which("clang++") and ["clang++"] or shutil.which("g++") and ["g++"]
 
 
+def test_bench_output(m, an):
+    from recomp import abi, emit
+    import lift_bench
+
+    with tempfile.TemporaryDirectory(prefix="lifter_files_") as tmp:
+        folder = Path(tmp)
+        module = SimpleNamespace(**vars(m))
+        bss = len(m.image) + 0x1000
+        module.bss = (bss, 8)
+        module.relocs = [SimpleNamespace(type=lift_bench.nso.R_AARCH64_RELATIVE, offset=bss, addend=64)]
+        chosen = {an.functions[0].start: ('name "quoted" \u00e9', "random")}
+        args = (folder, "fixture", lift_bench.REF_BASE, module, an, chosen,
+                emit.Options.optimized(), abi.summarize(an))
+        lift_bench.write_bench(*args)
+        expected = {name: (folder / name).read_bytes() for name in lift_bench.output_names("fixture")}
+        check(b'name \\"quoted\\" \xc3\xa9' in expected["gen_fixture.cpp"], "benchmark labels are escaped UTF-8")
+        check(expected["fixture.img"][len(m.image):bss] == bytes(0x1000) and
+              struct.unpack_from("<Q", expected["fixture.img"], bss)[0] == lift_bench.NX_BASE + 64,
+              "benchmark images preserve the BSS address and its relocations")
+
+        replace = Path.replace
+
+        def fail_image_install(path, target):
+            if path.name == "fixture.img" and Path(target).parent == folder and path.parent.name.startswith(".bench-"):
+                raise PermissionError("simulated benchmark publication failure")
+            return replace(path, target)
+
+        try:
+            with mock.patch.object(Path, "replace", fail_image_install):
+                lift_bench.write_bench(*args)
+        except PermissionError:
+            pass
+        else:
+            check(False, "benchmark publication reports a failed replacement")
+        check(all((folder / name).read_bytes() == contents for name, contents in expected.items()),
+              "failed benchmark publication restores every previous file")
+        check(not list(folder.glob(".bench-*")), "failed benchmark publication cleans staging")
+
+
 def test_differential(m, an):
     cxx = compiler()
     if not cxx:
@@ -157,6 +198,15 @@ def test_differential(m, an):
         check(r.returncode == 0, f"differential: build failed: {r.stderr[-2000:]}")
         if r.returncode:
             return
+        for arguments in (("diff", "0"), ("time", "nan"), ("sample", "1", "-2")):
+            r = subprocess.run([exe, tmp, *arguments], capture_output=True, text=True, timeout=10)
+            check(r.returncode == 2 and "expects" in r.stderr, f"benchmark rejects {arguments!r}")
+        layout = Path(tmp, "forms.layout.txt")
+        intact = layout.read_bytes()
+        layout.write_bytes(intact + b"extra")
+        r = subprocess.run([exe, tmp, "diff", "1"], capture_output=True, text=True, timeout=10)
+        check(r.returncode == 2 and "layout.txt" in r.stderr, "benchmark rejects trailing layout data")
+        layout.write_bytes(intact)
         r = subprocess.run([exe, tmp, "diff", "64"], capture_output=True, text=True, timeout=600)
         print(r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr[-500:])
         check(r.returncode == 0, f"differential: {r.stdout[-3000:]}{r.stderr[-500:]}")
@@ -181,6 +231,7 @@ except ImportError as e:
 m, an, cs = build_module()
 test_sequences_decode(cs)
 test_emit(an)
+test_bench_output(m, an)
 test_differential(m, an)
 print("ok" if not failures else f"{len(failures)} failed")
 sys.exit(1 if failures else 0)

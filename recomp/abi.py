@@ -12,6 +12,7 @@ The scan is linear in address order, which is exact for code that saves in its p
 epilogue; the results only ever add write-backs and reloads.
 """
 import re
+from collections import defaultdict, deque
 
 from . import analysis
 
@@ -135,6 +136,10 @@ class AbiSummary:
         return fa.flags_in if fa else unknown
 
 
+def _callee_saved(registers):
+    return frozenset((cls, n) for cls, n in registers if n in (CSR_X if cls == "x" else CSR_V))
+
+
 def summarize(an):
     insns = getattr(an, "insns", None)
     if insns is None:
@@ -170,13 +175,12 @@ def summarize(an):
             acc = seen.get(key)
             if acc is None:
                 # only the callee-saved registers matter here
-                acc = seen[key] = _access(mn, op) if _CSR_NAMED.search(op) else _NONE
+                acc = seen[key] = tuple(_callee_saved(group) for group in _access(mn, op)) if _CSR_NAMED.search(op) else _NONE
             reads, writes, saves = acc
             for cls, n in reads:
-                csr = CSR_X if cls == "x" else CSR_V
-                if n in csr and (cls, n) not in fa.written:
+                if (cls, n) not in fa.written:
                     (fa.livein_x if cls == "x" else fa.livein_v).add(n)
-            fa.saved.update(saves)
+            fa.saved.update(saves.difference(fa.written))
             fa.written.update(writes)
         if last is not None and last not in _TERM and f.end in entries:
             fa.edges.append((f.end, flag_written))
@@ -186,25 +190,34 @@ def summarize(an):
                     fa.np_x.add(n)
                 elif cls == "v" and n in CSR_V:
                     fa.np_v.add(n)
-    # Through calls and tail calls: what a callee reads or leaves changed, its caller does too, unless the caller
-    # wrote (for reads) or saved (for changes) that register itself.
-    changed = True
-    while changed:
-        changed = False
-        for fa in info.values():
-            for t, fw in fa.edges:
-                g = info.get(t)
-                if g is None or g is fa:
-                    continue
-                before = (len(fa.livein_x), len(fa.livein_v), len(fa.np_x), len(fa.np_v), fa.flags_in)
-                fa.livein_x |= {n for n in g.livein_x if ("x", n) not in fa.written}
-                fa.livein_v |= {n for n in g.livein_v if ("v", n) not in fa.written}
-                fa.np_x |= {n for n in g.np_x if ("x", n) not in fa.saved}
-                fa.np_v |= {n for n in g.np_v if ("v", n) not in fa.saved}
-                if g.flags_in and not fw:
-                    fa.flags_in = True
-                if before != (len(fa.livein_x), len(fa.livein_v), len(fa.np_x), len(fa.np_v), fa.flags_in):
-                    changed = True
+    # Propagate only from a function whose summary has changed. Multiple
+    # calls to the same callee need flags if any are reached before a write.
+    callers = defaultdict(dict)
+    work = deque()
+    for address, fa in info.items():
+        for target, flags_written in fa.edges:
+            if target != address and target in info:
+                incoming = callers[target]
+                incoming[address] = incoming.get(address, False) or not flags_written
+        if fa.livein_x or fa.livein_v or fa.np_x or fa.np_v or fa.flags_in:
+            work.append(address)
+    queued = set(work)
+    while work:
+        target = work.popleft()
+        queued.remove(target)
+        g = info[target]
+        for address, needs_flags in callers.get(target, {}).items():
+            fa = info[address]
+            before = len(fa.livein_x) + len(fa.livein_v) + len(fa.np_x) + len(fa.np_v) + fa.flags_in
+            fa.livein_x.update(n for n in g.livein_x if ("x", n) not in fa.written)
+            fa.livein_v.update(n for n in g.livein_v if ("v", n) not in fa.written)
+            fa.np_x.update(n for n in g.np_x if ("x", n) not in fa.saved)
+            fa.np_v.update(n for n in g.np_v if ("v", n) not in fa.saved)
+            fa.flags_in |= g.flags_in and needs_flags
+            after = len(fa.livein_x) + len(fa.livein_v) + len(fa.np_x) + len(fa.np_v) + fa.flags_in
+            if before != after and address not in queued:
+                work.append(address)
+                queued.add(address)
     for fa in info.values():
         fa.saved = fa.written = fa.edges = None  # keep only what the emitter asks for
     return AbiSummary(info)

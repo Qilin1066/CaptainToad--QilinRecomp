@@ -49,8 +49,10 @@ unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere an
 [ $# -eq 3 ] || { echo "usage: tools/player-kit/package-macos.sh <game> <version> <out.dmg>" >&2; exit 2; }
 game=$1
 version=$2
-out=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/package-path.sh"
+out=$(package_archive_path "$3")
+zip_out=$(package_archive_path "${out%.dmg}-universal.zip")
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
 EXE=${EXE%.exe}  # no .exe on macOS
@@ -210,9 +212,15 @@ for attempt in 1 2 3; do
 done
 [ "$made" = yes ] || { echo "can't make the disk image" >&2; exit 1; }
 # Package both files before replacing the previous downloads.
-zip_out="${out%.dmg}-universal.zip"
 rm "$image/Applications"
 ditto -c -k "$image" "$archive_stage/package.zip"
-mv -f "$archive_stage/package.zip" "$zip_out"
-mv -f "$archive_stage/package.dmg" "$out"
+python3 - "$archive_stage" "$zip_out" "$out" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+staging, zip_path, dmg_path = map(Path, sys.argv[1:])
+os.replace(staging / "package.zip", zip_path)
+os.replace(staging / "package.dmg", dmg_path)
+PY
 echo "Packaged $out ($(du -h "$out" | cut -f1))"

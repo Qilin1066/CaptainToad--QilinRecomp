@@ -16,11 +16,12 @@
 //   present (guest):  on_present() after nx::render::present(); waits, while pictures are captured, until the
 //                     main thread has captured it (lockstep: every frame's picture is the frame's)
 //   main loop:        after nx::render::pump(): shown(nx::render::presented(), read_back, width, height);
-//                     exit(0) once finished()
+//                     exit once finished(), reporting a failure if capture_failed() is true
 #pragma once
 
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -37,21 +38,30 @@ struct Settings {
     std::string hash_frames;  // TOAD_HASH_FRAMES
     std::string shot_dir;     // TOAD_SHOTS
     std::string shot_frames;  // TOAD_SHOT_FRAMES
+    bool shot_index = false;  // TOAD_SHOT_INDEX
+    uint64_t shot_limit = 0, shot_byte_limit = 0;
     bool headless = false;    // TOAD_HEADLESS
     bool by_position = true;  // hid::Config::by_position (the script names the Switch's buttons)
 };
-using Getenv = const char* (*)(const char*);
+using Getenv = std::function<const char*(const char*)>;
 // The settings from the environment (`get`: std::getenv; tests pass their own). False with `error` if a value
 // isn't one.
-bool settings_from(Getenv get, Settings& out, std::string& error);
+bool settings_from(const Getenv& get, Settings& out, std::string& error);
+// Apply the replay options on the command line over the environment and pass other options to the game.
+bool settings_from_args(const Getenv& get, std::span<const std::string> args, Settings& out,
+                       std::vector<std::string>& game_args, std::string& error);
+// Read the real environment and remove replay arguments before opening any output.
+bool settings_from_environment(Settings& settings, std::string& error, std::vector<std::string>* args = nullptr);
 
 // Where messages go (default: stderr, "replay: ..."). The core passes its log.
 void set_log(void (*log)(const char* line));
 
 // Takes the settings: the script loaded, the hash file opened. False (`error`) if they can't be.
 bool start(const Settings& settings, std::string& error);
+// Start parsed settings and report errors and active capture options to the replay log.
+bool start_reported(const Settings& settings);
 // The same from the environment; logs and returns false on a bad setting (the core stops then).
-bool start_from_env();
+bool start_from_env(std::vector<std::string>* args = nullptr);
 // Back to nothing (tests).
 void stop();
 
@@ -72,8 +82,9 @@ void clock_advance_to(uint64_t tick);
 void on_present();                // the guest's thread, after each present
 void mark(std::string_view name);  // the game reached a named point (scripts' mark:name)
 uint64_t frame();                 // presents so far
+bool capture_failed();            // at least one requested picture or output could not be captured
 
-// The main thread draws (shown() will be called): on_present then waits for each frame's capture.
+// The main thread draws (shown() will be called): on_present then waits for requested captures and completion.
 void attach_display();
 // The main thread, after each pump: `presented` presents shown so far; `read_back` gives the last one's picture
 // (RGBA8, width x height), called only when it's wanted.

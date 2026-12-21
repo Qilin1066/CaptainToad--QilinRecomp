@@ -42,10 +42,14 @@ nx::game::Settings game_settings_of(const Settings& s, nx::game::Settings g) {
     }
     g.largest_image = g_largest_image;
     g.fov_scale = float(s.field_of_view) / 100.0f;
+    g.draw_distance = s.draw_distance;
     g.hud = s.hud == Hud::centre ? nx::game::HudPlace::centre : nx::game::HudPlace::edges;
     g.shadow_scale = int(std::max(s.shadow_resolution, 100u) / 100u);
     g.mouse_camera = s.mouse_camera;
     g.mouse_counts_full = mouse_counts_of(s);
+    g.camera_stick_gain = float(s.camera_stick_sensitivity) / 100.0f;
+    g.invert_camera_x = s.invert_camera_x;
+    g.invert_camera_y = s.invert_camera_y;
     return g;
 }
 
@@ -88,7 +92,11 @@ void apply_settings(const Settings& s, Apply when) {
         now.channels = g_applied.channels;
         now.language = g_applied.language;
     }
-    const Settings before = g_applied;
+    if (!startup && now == g_applied) return;
+    const bool mode_changed = now.mode != g_applied.mode;
+    const bool output_changed = now.sound_device != g_applied.sound_device || now.sound_latency_ms != g_applied.sound_latency_ms;
+    const bool volume_changed = now.volume != g_applied.volume ||
+                                (!g_focused && now.mute_unfocused != g_applied.mute_unfocused);
     g_applied = now;
     g_started = true;
     const bool handheld = now.mode == Mode::handheld;
@@ -98,17 +106,15 @@ void apply_settings(const Settings& s, Apply when) {
         nx::audio::api::set_output_channels(output_channels_of(now));
         if (g_hooks.language) g_hooks.language(now.language);
     }
-    if ((startup || now.mode != before.mode) && g_hooks.operation_mode) g_hooks.operation_mode(handheld);
-    if (!startup && (now.sound_device != before.sound_device || now.sound_latency_ms != before.sound_latency_ms) &&
-        g_hooks.sound_output)
-        g_hooks.sound_output(now.sound_device, now.sound_latency_ms);
-    send_volume_locked();
+    if ((startup || mode_changed) && g_hooks.operation_mode) g_hooks.operation_mode(handheld);
+    if (!startup && output_changed && g_hooks.sound_output) g_hooks.sound_output(now.sound_device, now.sound_latency_ms);
+    if (startup || volume_changed || output_changed) send_volume_locked();
     if (g_hooks.host) g_hooks.host(now);
 }
 
 void set_window(unsigned width, unsigned height) {
     std::lock_guard lock(g_lock);
-    if (!width || !height) return;  // minimised: as it was
+    if (!width || !height || (width == g_window_w && height == g_window_h)) return;
     g_window_aspect = float(width) / float(height);
     g_window_height = float(height);
     g_window_w = width, g_window_h = height;
@@ -118,6 +124,7 @@ void set_window(unsigned width, unsigned height) {
 
 void set_largest_image(unsigned pixels) {
     std::lock_guard lock(g_lock);
+    if (pixels == g_largest_image) return;
     g_largest_image = pixels;
     if (g_started) nx::game::set_settings(game_settings_of(g_applied, nx::game::settings()));
 }
@@ -126,7 +133,7 @@ void set_focused(bool focused) {
     std::lock_guard lock(g_lock);
     if (focused == g_focused) return;
     g_focused = focused;
-    send_volume_locked();
+    if (g_applied.mute_unfocused) send_volume_locked();
 }
 
 Settings applied() {

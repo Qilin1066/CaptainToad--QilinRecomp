@@ -31,12 +31,15 @@ struct Settings {
     float render_scale = 1.0f;    // the docked frame buffer's height / picture_height (or / 1080)
     bool whole_factor = false;    // integer scaling: render_scale rounded to a whole number
     uint32_t largest_image = 0;   // the graphics card's largest image side (0: not known): the frame buffer's bound
+    unsigned draw_distance = 1;  // the 3D cameras' far clipping distance
     float fov_scale = 1.0f;       // the 3D cameras' vertical field of view
     // Wider than 16:9: the HUD's sides at the screen's edges, or the whole HUD in the 16:9 middle. Any time.
     HudPlace hud = HudPlace::edges;
     int shadow_scale = 1;         // the shadow maps' size, times the game's own (1, 2 or 4). Any time.
     bool mouse_camera = false;    // mouse motion turns the camera, as the right stick
     float mouse_counts_full = 40.0f;  // counts in one logic step that make a full stick deflection
+    float camera_stick_gain = 1.0f;
+    bool invert_camera_x = false, invert_camera_y = false;
 };
 void set_settings(const Settings& s);  // any thread, any time
 Settings settings();
@@ -54,6 +57,11 @@ void set_scene_capture(SceneCaptureFn capture);  // set on the game thread befor
 
 // Mouse motion in counts (the platform layer's relative motion), taken by the next logic step.
 void add_mouse_motion(float dx, float dy);
+void clear_mouse_motion();
+
+// Park the game at its next frame boundary until the host releases it.
+void pause_frames(bool pause);
+bool frames_parked();
 
 // The game's own pointer when docked (DrcAssistDirector's gyro cursor; kp::isGyroCursorAlwaysOn, a flag the game
 // sets to 1 and never changes, has it on screen all the time): shown while the player points (the platform layer

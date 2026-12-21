@@ -2,6 +2,7 @@
 // folder, Ryujinx's save index (and without it), the save file check, the import with its backup, the staged
 // import, and the first start's question. `toad_save_test --local` searches this machine's real emulator folders
 // and prints only where saves are and their files' names.
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -109,21 +110,55 @@ bool has(const std::vector<Found>& found, const std::string& emulator, const fs:
 }
 
 void test_check() {
+    Found label;
+    label.emulator = "Yuzu";
+    label.user = "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x83\x86\xe3\x82\xb9\xe3\x83\x88";
+    check(label.label().find(label.user) != std::string::npos, "label: preserve a non-ASCII user name");
     check(crc32("123456789", 9) == 0xCBF43926u, "crc32: the check value");
     const fs::path dir = fs::temp_directory_path() / ("toad_save_check_" + std::to_string(std::random_device{}()));
     write(dir / "good.bin", game_data(1));
     check(valid_save_file(dir / "good.bin"), "check: a good save");
+    const auto info = inspect_save_file(dir / "good.bin");
+    check(info && info->version == 7 && info->data_size == 0x6000 && info->stored_size == 0x8000,
+          "check: report validated save metadata without treating padding as save data");
     Bytes bad = game_data(1);
     bad[100] ^= 0x40;
     write(dir / "bad.bin", bad);
-    check(!valid_save_file(dir / "bad.bin"), "check: a changed byte");
+    const auto bad_check = check_save_file(dir / "bad.bin");
+    check(!bad_check.ok() && bad_check.issue == SaveIssue::checksum && bad_check.header &&
+              bad_check.header->version == 7, "check: a changed byte preserves the parsed header");
     Bytes long_size = game_data(1);
     put32(long_size, 8, 0x9000);
     write(dir / "long.bin", long_size);
-    check(!valid_save_file(dir / "long.bin"), "check: size beyond the file");
+    check(check_save_file(dir / "long.bin").issue == SaveIssue::truncated, "check: size beyond the file");
+    put32(long_size, 8, 11);
+    write(dir / "invalid-size.bin", long_size);
+    check(check_save_file(dir / "invalid-size.bin").issue == SaveIssue::invalid_size, "check: size smaller than header");
     write(dir / "short.bin", Bytes(8, 0));
-    check(!valid_save_file(dir / "short.bin"), "check: shorter than the header");
-    check(!valid_save_file(dir / "none.bin"), "check: no file");
+    check(check_save_file(dir / "short.bin").issue == SaveIssue::short_header, "check: shorter than the header");
+    Bytes oversized = game_data(1);
+    oversized.resize((1u << 20) + 1);
+    write(dir / "oversized.bin", oversized);
+    const auto too_large = check_save_file(dir / "oversized.bin");
+    check(too_large.issue == SaveIssue::too_large && too_large.stored_size == oversized.size() && !too_large.header,
+          "check: refuse a valid prefix in an oversized file");
+    check(check_save_file(dir).issue == SaveIssue::not_file, "check: refuse a directory");
+    check(check_save_file(dir / "none.bin").issue == SaveIssue::missing, "check: no file");
+    using Comparison = SaveComparison::Result;
+    check(compare_save_files(dir / "good.bin", dir / "good.bin").result == Comparison::same_file_bytes,
+          "compare: identical files");
+    Bytes padded = game_data(1);
+    padded.resize(padded.size() + 128, 0xaa);
+    write(dir / "padded.bin", padded);
+    check(compare_save_files(dir / "good.bin", dir / "padded.bin").result == Comparison::same_data,
+          "compare: padding length and bytes can differ while the save data matches");
+    write(dir / "other.bin", game_data(2));
+    const auto changed = compare_save_files(dir / "good.bin", dir / "other.bin");
+    check(changed.result == Comparison::different_data && changed.first_difference == 12,
+          "compare: the first changed save byte excludes the checksum word");
+    check(compare_save_files(dir / "bad.bin", dir / "good.bin").result == Comparison::bad_left &&
+              compare_save_files(dir / "good.bin", dir / "bad.bin").result == Comparison::bad_right,
+          "compare: validates both files and identifies an unreadable or damaged side");
     std::error_code ec;
     fs::remove_all(dir, ec);
 }
@@ -146,6 +181,13 @@ void test_configs(const fs::path& root) {
 
     write_text(ini, setting.substr(0, setting.size() - 1) + std::string(1, '\0') + "suffix\"");
     check(find_emulator_saves(env).empty(), "config: an embedded NUL cannot truncate the configured path");
+    const auto relative = moved.lexically_relative(ini.parent_path()).generic_u8string();
+    const std::string relative_utf8(relative.begin(), relative.end());
+    write_text(ini, "nand_directory=missing/nand\n"
+                    "nand_directory=\"unterminated\n"
+                    "  Nand_Directory \t= \t\"" + relative_utf8 + "\" \t\n");
+    check(has(find_emulator_saves(env), "Yuzu", expected),
+          "config: ignore missing and malformed paths, then resolve the relative setting beside the file");
 #if defined(_WIN32)
     write_text(ini, "nand_directory=\xC3\x28\n");
     const auto fallback = yuzu_save(env.appdata / "yuzu" / "nand");
@@ -165,6 +207,7 @@ void test_index_lookup(const fs::path& root) {
     std::vector<std::pair<uint64_t, uint64_t>> ids;
     for (uint64_t i = 32768; i > 0; --i) ids.emplace_back(kTitleId, 0x100000 + i);
     ids.emplace_back(kTitleId, 0xaf);
+    ids.emplace_back(kTitleId, 0xaf);
     write(indexed, imkvdb(ids));
     for (unsigned i = 1; i <= 160; ++i) {
         char name[17];
@@ -177,6 +220,18 @@ void test_index_lookup(const fs::path& root) {
     const auto found = find_emulator_saves(env);
     check(found.size() == 1 && has(found, "Ryujinx", known),
           "index: only exact hexadecimal slot IDs match a large unsorted save index");
+    const fs::path working = known.parent_path() / "1";
+    write(working / kSaveFile, game_data(2));
+    check(has(find_emulator_saves(env), "Ryujinx", known), "index: prefer a healthy committed slot");
+    write(known / kSaveFile, Bytes(8, 0));
+    check(has(find_emulator_saves(env), "Ryujinx", working), "index: fall back to a healthy working slot");
+    write(working / kSaveFile, Bytes(8, 0));
+    const auto damaged = find_emulator_saves(env);
+    check(damaged.size() == 1 && has(damaged, "Ryujinx", known) && !damaged.front().valid,
+          "index: keep a damaged confirmed save visible when both slots are damaged");
+    write(known / kSaveFile, game_data(3));
+    write(indexed, imkvdb({}));
+    check(find_emulator_saves(env).empty(), "index: no candidate is reported when an index names no saves");
 }
 
 void test_windows(const fs::path& root) {
@@ -326,6 +381,12 @@ void test_import(const fs::path& root) {
     check(has_save(data), "import: has_save");
     check(fs::exists(a.folder / kSaveFile), "import: the emulator's save stays");
 
+    Found changed = one_save(root, "Changed", 3);
+    write(changed.folder / kSaveFile, Bytes(8, 0));
+    r = import_save(changed, data);
+    check(!r.ok && read(save_folder(data) / kSaveFile) == game_data(1) && !fs::exists(data / "save.incoming"),
+          "import: a newly damaged source cannot replace an existing save");
+
     r = import_save(b, data);
     check(r.ok && !r.backup.empty(), "import: over a save: " + r.message);
     check(read(save_folder(data) / kSaveFile) == game_data(2), "import: the new file");
@@ -394,6 +455,9 @@ void test_import(const fs::path& root) {
     r = stage_import(b, data);
     check(r.ok && import_staged(data), "stage: kept for the next start: " + r.message);
     check(read(save_folder(data) / kSaveFile) == game_data(1), "stage: the running game's save untouched");
+    r = stage_import(changed, data);
+    check(!r.ok && read(data / "save-import" / kSaveFile) == game_data(2),
+          "stage: a newly damaged source cannot replace a queued save");
 #if defined(_WIN32)
     {
         const fs::path incoming = data / "save-import.incoming";
@@ -432,12 +496,28 @@ void test_import(const fs::path& root) {
         asked++;
         return std::nullopt;
     };
+    write(data / "save-import" / kSaveFile, Bytes(8, 0));
+    r = stage_import(a, data);
+    check(!r.ok && read(data / "save-import.previous" / kSaveFile) == game_data(2),
+          "stage: replacing a damaged queue cannot displace its recoverable predecessor");
     r = at_startup(data, Environment{}, never);
-    check(r.ok && !r.backup.empty() && read(save_folder(data) / kSaveFile) == game_data(2), "stage: put in place at start");
+    check(r.ok && !r.backup.empty() && read(save_folder(data) / kSaveFile) == game_data(2),
+          "stage: startup recovers the previous queue after a damaged replacement");
     check(!import_staged(data) && asked == 0, "stage: done once, nothing asked");
     stage_import(a, data);
-    cancel_staged(data);
-    check(!import_staged(data), "stage: cancelled");
+    std::string cancel_error = "previous error";
+    check(cancel_staged(data, cancel_error) && cancel_error.empty() && !import_staged(data), "stage: cancelled");
+    check(cancel_staged(data, cancel_error), "stage: cancellation already completed is safe to repeat");
+    write(data / "save-import" / kSaveFile, Bytes(8, 0));
+    write_text(data / "save-import.incoming" / "partial", "unfinished copy");
+    check(import_queue(data) == ImportQueue::incomplete && !import_staged(data),
+          "stage: a damaged queue can be identified and cleared");
+    r = at_startup(data, Environment{}, never);
+    check(!r.ok && !r.message.empty() && read(save_folder(data) / kSaveFile) == game_data(2),
+          "stage: a damaged queue cannot replace the current save");
+    check(cancel_staged(data, cancel_error) && import_queue(data) == ImportQueue::empty &&
+              !fs::exists(data / "save-import.incoming"),
+          "stage: clearing an incomplete queue also drops the unfinished copy");
     {
         Found linked = one_save(root, "Linked", 3);
         fs::remove(linked.folder / kSaveFile);
@@ -458,6 +538,82 @@ void set_env(const char* name, const char* value) {
     if (value) setenv(name, value, 1);
     else unsetenv(name);
 #endif
+}
+
+void test_selected_file(const fs::path& root) {
+    const fs::path data = root / "data";
+    const fs::path picked = root / fs::path(u8"backup-\u4fdd.bin");
+    const fs::path queued = data / "save-import" / kSaveFile;
+    write(save_folder(data) / kSaveFile, game_data(4));
+    write(picked, game_data(5));
+    write_text(root / "unrelated.txt", "leave beside the source");
+    const auto staged = stage_save_file(picked, data);
+    check(staged.ok && import_staged(data) && read(queued) == game_data(5) &&
+              read(save_folder(data) / kSaveFile) == game_data(4) && fs::exists(root / "unrelated.txt") &&
+              !fs::exists(queued.parent_path() / "unrelated.txt"),
+          "a selected save is queued under the game's filename without copying other files");
+    check(!stage_save_contents("invalid", "document provider", data).ok && read(queued) == game_data(5),
+          "invalid selected contents preserve an already queued save");
+    const fs::path incoming_file = data / "save-import.incoming" / "local.bin";
+    write(incoming_file, game_data(7));
+    check(!stage_save_file(incoming_file, data).ok && read(incoming_file) == game_data(7),
+          "a selected file inside staging is preserved");
+    const auto import = at_startup(data, Environment{}, {});
+    check(import.ok && !import.backup.empty() && read(save_folder(data) / kSaveFile) == game_data(5) &&
+              read(import.backup / kSaveFile) == game_data(4) && read(picked) == game_data(5),
+          "startup installs the queued file and retains the active save backup and selected source");
+    const auto selected = game_data(9);
+    const std::string_view view(reinterpret_cast<const char*>(selected.data()), selected.size());
+    check(stage_save_contents(view, "document provider", data).ok && read(queued) == selected,
+          "document providers can queue an individual save from validated bytes");
+    const auto first_copy = backup_current_save(data);
+    const auto second_copy = backup_current_save(data);
+    check(first_copy.ok && second_copy.ok && first_copy.backup != second_copy.backup &&
+              read(first_copy.backup / kSaveFile) == game_data(5) && read(second_copy.backup / kSaveFile) == game_data(5) &&
+              read(queued) == game_data(9),
+          "manual backups take independent copies of the current save while leaving the queue intact");
+    if (import.ok && first_copy.ok && second_copy.ok) {
+        std::error_code ec;
+        fs::create_directory(data / "save-backup-incomplete", ec);
+        fs::last_write_time(import.backup, fs::file_time_type::clock::now() - std::chrono::hours(1), ec);
+        const auto backups = list_save_backups(data, ec);
+        check(!ec && backups.size() == 3 && backups.back() == import.backup,
+              "backup listings sort saved copies by time and omit incomplete folders");
+        const auto damaged = data / "save-backup-damaged";
+        write_text(damaged / kSaveFile, "damaged save");
+        const auto choices = find_save_backups(data, ec);
+        const auto older = std::ranges::find(choices, import.backup, &Found::folder);
+        const auto bad = std::ranges::find(choices, damaged, &Found::folder);
+        check(!ec && choices.size() == 4 && bad != choices.end() && !bad->valid &&
+                  bad->label().find("damaged") != std::string::npos,
+              "backup choices include damaged copies for diagnosis but mark them unavailable");
+        if (older != choices.end()) {
+            const auto restored = stage_import(*older, data);
+            check(older->valid && restored.ok && read(queued) == game_data(4) &&
+                      read(save_folder(data) / kSaveFile) == game_data(5),
+                  "a valid local backup can replace the queued import without changing the running game's save");
+            const auto applied = at_startup(data, Environment{}, {});
+            check(applied.ok && !applied.backup.empty() && read(save_folder(data) / kSaveFile) == game_data(4) &&
+                      read(applied.backup / kSaveFile) == game_data(5) && read(import.backup / kSaveFile) == game_data(4),
+                  "restoring a backup at startup preserves both the selected copy and the replaced save");
+        } else {
+            check(false, "backup choices include the previous committed save");
+        }
+    }
+    const fs::path ordered = root / "ordered-backups";
+    const auto ninth = ordered / "save-backup-20261221-020304-9--Chapter";
+    const auto tenth = ordered / "save-backup-20261221-020304-10--Chapter";
+    write(ninth / kSaveFile, game_data(1));
+    write(tenth / kSaveFile, game_data(2));
+    const auto seen_at = fs::file_time_type::clock::now();
+    fs::last_write_time(ninth, seen_at);
+    fs::last_write_time(tenth, seen_at);
+    std::error_code listing_error;
+    const auto same_time = find_save_backups(ordered, listing_error);
+    check(!listing_error && same_time.size() == 2 && same_time[0].folder == tenth && same_time[1].folder == ninth &&
+              same_time[0].backup_label == "Chapter" && same_time[1].backup_label == "Chapter" &&
+              same_time[0].label().find("Chapter") != std::string::npos,
+          "backup listings use numeric copy order at a shared timestamp and retain the label");
 }
 
 void test_first_start(const fs::path& root) {
@@ -555,6 +711,18 @@ void test_first_start(const fs::path& root) {
     check(r.ok && r.message.find("can't record the import answer") != std::string::npos &&
               fs::is_directory(refused_marker / "save-import.txt" / "keep"),
           "a blocked answer marker is reported and its destination stays intact");
+    const fs::path invalid_answer = root / "invalid-answer";
+    r = at_startup(invalid_answer, env, chooser(80));
+    check(r.ok && !has_save(invalid_answer) && !fs::exists(invalid_answer / "save-import.txt"),
+          "first start: an out-of-range answer does not permanently dismiss the import offer");
+    Environment damaged_env = env;
+    damaged_env.appdata = root / "damaged-only";
+    write(yuzu_save(damaged_env.appdata / "yuzu" / "nand") / kSaveFile, Bytes(8, 0));
+    const auto damaged_output = root / "no-valid-import";
+    const int before_damage = asked;
+    r = at_startup(damaged_output, damaged_env, chooser(0));
+    check(r.ok && asked == before_damage && !has_save(damaged_output),
+          "first start: a damaged save is not offered or imported");
 #if defined(_WIN32)
     const fs::path retry = root / "retry";
     const fs::path held = retry / "save.incoming" / "held";
@@ -601,6 +769,7 @@ int main(int argc, char** argv) {
     test_linux(root / "linux");
     test_macos(root / "macos");
     test_import(root / "import");
+    test_selected_file(root / "selected");
     test_first_start(root / "first");
     fs::remove_all(root, ec);
     if (failures) {

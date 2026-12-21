@@ -5,6 +5,17 @@ ok 0 b
 ok +30 A B for 20
 ok 5s lstick 0,1 for 1s
 ok 2.5s rstick -0.5,0.25
+ok 10 lstick -0.5 , 0.25 for 5
+ok 10 p2 touch 640, 360
+ok 10 rstick +.5, -0.
+bad 10 rstick +-0.5,0
+bad 10 rstick 1e-1,0
+bad 10 gyro nan,0,0
+ok 10 gyro 0 , 0.25, -1
+ok 10 accel 0, 0, -1 for 12
+bad 10 lstick 0, 1 0
+bad 10 touch 1, ,2
+bad 10 gyro 0, 1,
 ok mark:level_start+10 touch 640,360 for 4
 ok mark:title A
 ok hash:0123456789ABCDEF ZR
@@ -36,6 +47,9 @@ bad mark:a b+1 A
 bad hash:0123 A
 bad hash:0123456789ABCDEG A
 bad 10 lstick 1.5,0
+bad 10 lstick 1.00000001,0
+bad 10 gyro 100.000001,0,0
+bad 10 A
 bad 10 lstick 0
 bad 10 touch 1280,0
 bad 10 touch 10,-1

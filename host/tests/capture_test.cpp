@@ -11,6 +11,7 @@
 #include <iterator>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -101,6 +102,23 @@ int main() {
     const std::filesystem::path file =
         std::filesystem::temp_directory_path() / ("qilin_capture_test-" + std::to_string(std::random_device{}()) + ".tar");
     {
+        const auto streamed = file.parent_path() / (file.stem().string() + ".png");
+        PngChecksum checksum;
+        check(replace_capture(streamed, [&](std::FILE* out) { return write_rgb_png(out, rgba, w, h, &checksum); }),
+              "streaming PNG is published");
+        std::ifstream stream(streamed, std::ios::binary);
+        const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+        stream.close();
+        check(bytes == png, "streaming PNG is identical to the buffered output across several stored blocks");
+        check(checksum.bytes == bytes.size() && checksum.crc32 == capture_crc32(bytes),
+              "the streaming checksum covers every byte of the encoded PNG");
+        check(!replace_capture(streamed, [&](std::FILE* out) {
+                  return write_rgb_png(out, std::span(rgba).first(rgba.size() - 1), w, h);
+              }) && std::filesystem::file_size(streamed) == bytes.size(),
+              "an incomplete new frame preserves a completed PNG");
+        std::filesystem::remove(streamed);
+    }
+    {
         TarWriter tar(file);
         tar.add("capture/info.txt", "hello\n", 6);
         tar.add("capture/empty", "", 0);
@@ -159,6 +177,14 @@ int main() {
         TarWriter tar(invalid);
         tar.add(name, "x", 1);
         check(!tar.ok() && !tar.close(), "ambiguous member paths are refused");
+    }
+    for (const auto& names : {std::pair{"same", "same"}, std::pair{"file", "file/child"}, std::pair{"file/child", "file"}}) {
+        TarWriter tar(invalid);
+        tar.add(names.first, "x", 1);
+        check(tar.ok(), "the first member has an unoccupied path");
+        tar.add(names.second, "y", 1);
+        check(!tar.ok() && !tar.close() && !std::filesystem::exists(invalid),
+              "a duplicate member or a file-directory collision prevents publication");
     }
     {
         TarWriter tar(invalid);
@@ -269,6 +295,41 @@ int main() {
         check(archive.ok() && !archive.add_file("source", bad_path) && archive.ok(),
               "an invalid source path cannot read the file before its NUL");
         fs::remove(prefix);
+    }
+    {
+        auto output = file;
+        output += ".png";
+        const auto emit = [](std::FILE* stage) { return std::fwrite("frame", 1, 5, stage) == 5; };
+        check(replace_capture(output, emit), "a capture can be published to a new filename");
+        check(!replace_capture(output, [&](std::FILE* stage) { emit(stage); return false; }),
+              "an encoder failure leaves a previously completed capture in place");
+        bool propagated = false;
+        try {
+            replace_capture(output, [](std::FILE*) -> bool { throw std::runtime_error("encoder stopped"); });
+        } catch (const std::runtime_error&) {
+            propagated = true;
+        }
+        std::ifstream kept(output, std::ios::binary);
+        const std::string contents{std::istreambuf_iterator<char>(kept), std::istreambuf_iterator<char>()};
+        check(propagated && contents == "frame", "an encoder exception is propagated and preserves the capture");
+        kept.close();
+        bool created = false;
+        check(!create_capture(output, [&](std::FILE*) { created = true; return true; }) && !created,
+              "an existing screenshot is preserved without invoking another encoder");
+        auto new_output = output;
+        new_output += ".new.png";
+        check(create_capture(new_output, emit), "a fresh screenshot can be published without replacing files");
+        std::ifstream captured(new_output, std::ios::binary);
+        const std::string new_contents{std::istreambuf_iterator<char>(captured), std::istreambuf_iterator<char>()};
+        captured.close();
+        check(new_contents == "frame", "the new screenshot contains the whole encoded picture");
+        std::filesystem::remove(new_output);
+        std::filesystem::remove(output);
+        std::filesystem::create_directory(output);
+        bool called = false;
+        check(!replace_capture(output, [&](std::FILE*) { called = true; return true; }) &&
+                  !called && std::filesystem::is_directory(output), "a blocked destination is rejected before encoding");
+        std::filesystem::remove(output);
     }
     {
         // Concurrent captures need different basenames without checking the

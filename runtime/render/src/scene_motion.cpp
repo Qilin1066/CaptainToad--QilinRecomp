@@ -2,8 +2,18 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace nx::render::detail {
+
+SceneFrameTiming scene_frame_timing(uint64_t now_ns, uint64_t previous_ns, double grid_hz, bool fixed_time) {
+    const uint64_t elapsed = now_ns >= previous_ns ? now_ns - previous_ns : 0;
+    const bool reset = previous_ns && !fixed_time && (now_ns < previous_ns || elapsed > 100'000'000);
+    const double nominal_ms = 1000.0 / (grid_hz > 0.0 && std::isfinite(grid_hz) ? grid_hz : 60.0);
+    const double milliseconds = fixed_time || !previous_ns || reset ? nominal_ms : double(elapsed) / 1e6;
+    return {float(std::clamp(milliseconds, 1.0, 100.0)), reset};
+}
+
 namespace {
 
 using Matrix = std::array<std::array<double, 4>, 4>;
@@ -19,15 +29,30 @@ Matrix multiply(const Matrix& a, const Matrix& b) {
 
 std::optional<Matrix> inverse(Matrix a) {
     Matrix result{};
-    for (size_t i = 0; i < 4; ++i) result[i][i] = 1;
+    std::array<double, 4> scales{};
+    for (size_t i = 0; i < 4; ++i) {
+        result[i][i] = 1;
+        for (double value : a[i]) {
+            if (!std::isfinite(value)) return std::nullopt;
+            scales[i] = std::max(scales[i], std::abs(value));
+        }
+        if (scales[i] == 0) return std::nullopt;
+    }
     for (size_t column = 0; column < 4; ++column) {
         size_t pivot = column;
-        for (size_t row = column + 1; row < 4; ++row)
-            if (std::abs(a[row][column]) > std::abs(a[pivot][column])) pivot = row;
+        double relative = std::abs(a[column][column]) / scales[column];
+        for (size_t row = column + 1; row < 4; ++row) {
+            const double candidate = std::abs(a[row][column]) / scales[row];
+            if (candidate > relative) {
+                relative = candidate;
+                pivot = row;
+            }
+        }
+        if (!(relative > 4 * std::numeric_limits<double>::epsilon())) return std::nullopt;
         const double divisor = a[pivot][column];
-        if (!std::isfinite(divisor) || std::abs(divisor) < 1e-12) return std::nullopt;
         std::swap(a[column], a[pivot]);
         std::swap(result[column], result[pivot]);
+        std::swap(scales[column], scales[pivot]);
         for (size_t i = 0; i < 4; ++i) {
             a[column][i] /= divisor;
             result[column][i] /= divisor;
@@ -35,6 +60,7 @@ std::optional<Matrix> inverse(Matrix a) {
         for (size_t row = 0; row < 4; ++row) {
             if (row == column) continue;
             const double factor = a[row][column];
+            if (factor == 0) continue;
             for (size_t i = 0; i < 4; ++i) {
                 a[row][i] -= factor * a[column][i];
                 result[row][i] -= factor * result[column][i];
@@ -45,19 +71,22 @@ std::optional<Matrix> inverse(Matrix a) {
 }
 
 Matrix world_to_image(const SceneCapture& scene, uint32_t width, uint32_t height, bool minus_w) {
-    Matrix view{}, projection{};
-    view[3][3] = 1;
-    for (size_t i = 0; i < 4; ++i)
-        for (size_t j = 0; j < 4; ++j) {
-            if (i < 3) view[i][j] = scene.camera[i * 4 + j];
-            projection[i][j] = scene.projection[i * 4 + j];
+    Matrix clip{};
+    for (size_t row = 0; row < 4; ++row) {
+        for (size_t column = 0; column < 4; ++column) {
+            for (size_t axis = 0; axis < 3; ++axis)
+                clip[row][column] += double(scene.projection[row * 4 + axis]) * scene.camera[axis * 4 + column];
         }
+        clip[row][3] += scene.projection[row * 4 + 3];
+    }
     const double half_width = 0.5 * width, half_height = 0.5 * height;
-    const double depth_scale = minus_w ? 0.5 : 1.0;
     // NVN's clip-space +Y points up. Vulkan replays it into a viewport with negative height.
-    const Matrix viewport{{{half_width, 0, 0, half_width}, {0, -half_height, 0, half_height},
-                           {0, 0, depth_scale, 1.0 - depth_scale}, {0, 0, 0, 1}}};
-    return multiply(viewport, multiply(projection, view));
+    for (size_t column = 0; column < 4; ++column) {
+        clip[0][column] = half_width * (clip[0][column] + clip[3][column]);
+        clip[1][column] = half_height * (clip[3][column] - clip[1][column]);
+        if (minus_w) clip[2][column] = 0.5 * (clip[2][column] + clip[3][column]);
+    }
+    return clip;
 }
 
 }  // namespace
@@ -71,11 +100,25 @@ std::optional<Reprojection> scene_reprojection(const SceneCapture& current, cons
     Reprojection result{};
     for (size_t i = 0; i < 4; ++i)
         for (size_t j = 0; j < 4; ++j) {
-            const float value = float(matrix[i][j]);
-            if (!std::isfinite(value)) return std::nullopt;
-            result[i * 4 + j] = value;
+            const double value = matrix[i][j];
+            if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max()) return std::nullopt;
+            result[i * 4 + j] = static_cast<float>(value);
         }
     return result;
+}
+
+bool SceneHistory::observe(const SceneCapture& current, uint64_t current_frame, uint32_t depth_width, uint32_t depth_height,
+                           bool current_minus_w, std::optional<Reprojection>& motion) {
+    motion.reset();
+    if (frame == current_frame) return false;
+    if (frame != 0 && frame + 1 == current_frame && width == depth_width && height == depth_height &&
+        minus_w == current_minus_w && scene.color == current.color && scene.depth == current.depth &&
+        scene.output_width == current.output_width && scene.output_height == current.output_height &&
+        std::abs(scene.fov_y - current.fov_y) <= 0.04f) {
+        motion = scene_reprojection(current, scene, width, height, minus_w);
+    }
+    *this = {current, current_frame, depth_width, depth_height, current_minus_w};
+    return true;
 }
 
 }  // namespace nx::render::detail

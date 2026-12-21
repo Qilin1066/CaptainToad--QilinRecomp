@@ -1,21 +1,18 @@
 #include "nx/hid/vibration.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
-#include <cstring>
 
 namespace nx::hid {
 
 namespace {
 
 uint32_t read32(const uint8_t* p) {
-    uint32_t v;
-    std::memcpy(&v, p, 4);
-    return v;
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
 uint16_t read16(const uint8_t* p) {
-    uint16_t v;
-    std::memcpy(&v, p, 2);
-    return v;
+    return uint16_t(uint16_t(p[0]) | (uint16_t(p[1]) << 8));
 }
 
 constexpr uint16_t kFormat = 3;
@@ -23,7 +20,12 @@ constexpr uint16_t kSamplingRate = 200;
 
 float frequency(uint8_t code) {
     // 10 Hz times a power of two (the top three bits) times one of 32 steps of the octave above it.
-    return float(10 << (code >> 5)) * std::exp2(float(code & 0x1f) / 32.0f);
+    static const auto steps = [] {
+        std::array<float, 32> values{};
+        for (size_t i = 0; i < values.size(); ++i) values[i] = std::exp2(float(i) / 32.0f);
+        return values;
+    }();
+    return float(10 << (code >> 5)) * steps[code & 0x1f];
 }
 
 }  // namespace
@@ -33,7 +35,7 @@ bool parse_vibration_file(std::span<const uint8_t> file, VibrationFile& out) {
     const size_t size = file.size();
     if (size < 8) return false;
     const uint8_t* p = file.data();
-    VibrationFileInfo& info = out.info;
+    VibrationFileInfo info{};
     info.metadata_size = read32(p);
     info.format_id = read16(p + 4);
     info.sampling_rate = read16(p + 6);
@@ -54,7 +56,7 @@ bool parse_vibration_file(std::span<const uint8_t> file, VibrationFile& out) {
     if (data_at > size) return false;
     info.data_size = read32(p + info.metadata_size + 4);
     info.sample_length = int32_t(info.data_size / 4);
-    if (data_at + info.data_size > size) return false;
+    if (info.data_size % 4 != 0 || data_at + info.data_size > size) return false;
     if (info.is_loop) {
         if (info.loop_end > uint32_t(info.sample_length)) return false;
     } else {
@@ -62,7 +64,7 @@ bool parse_vibration_file(std::span<const uint8_t> file, VibrationFile& out) {
         info.loop_end = uint32_t(info.sample_length);
         info.loop_interval = 0;
     }
-    out.samples = p + data_at;
+    out = {info, p + data_at};
     return true;
 }
 
@@ -80,10 +82,17 @@ VibrationValue mix(VibrationMixMode mode, std::span<const VibrationValue> inputs
     switch (mode) {
     case VibrationMixMode::None:
         break;
-    case VibrationMixMode::MaxAmplitude:
-        for (const VibrationValue& v : inputs)
-            if (v.amplitude_low + v.amplitude_high >= out.amplitude_low + out.amplitude_high) out = v;
+    case VibrationMixMode::MaxAmplitude: {
+        float loudest = out.amplitude_low + out.amplitude_high;
+        for (const VibrationValue& v : inputs) {
+            const float amplitude = v.amplitude_low + v.amplitude_high;
+            if (amplitude >= loudest) {
+                loudest = amplitude;
+                out = v;
+            }
+        }
         break;
+    }
     case VibrationMixMode::MaxAmplitudePerSubband:
         for (const VibrationValue& v : inputs) {
             if (v.amplitude_low >= out.amplitude_low) out.amplitude_low = v.amplitude_low, out.frequency_low = v.frequency_low;
@@ -111,20 +120,18 @@ VibrationValue mix(VibrationMixMode mode, std::span<const VibrationValue> inputs
 }
 
 bool VibrationFilePlayer::load(std::span<const uint8_t> file) {
-    loaded_ = false;
+    *this = VibrationFilePlayer{};
     if (!parse_vibration_file(file, file_)) return false;
     loaded_ = true;
-    playing_ = false;
-    last_ = position_ = 0;
-    loop_ = file_.info.is_loop != 0;
     loop_start_ = int(file_.info.loop_start);
     loop_end_ = int(file_.info.loop_end);
     loop_interval_ = file_.info.loop_interval;
+    set_loop(file_.info.is_loop != 0);
     return true;
 }
 
 void VibrationFilePlayer::play() {
-    if (loaded_) playing_ = true;
+    if (loaded_ && file_.info.sample_length > 0) playing_ = true;
 }
 
 void VibrationFilePlayer::stop() {
@@ -134,11 +141,12 @@ void VibrationFilePlayer::stop() {
 }
 
 void VibrationFilePlayer::set_loop(bool loop) {
-    if (loaded_) loop_ = loop;
+    if (loaded_) loop_ = loop && loop_start_ < loop_end_;
 }
 
 void VibrationFilePlayer::set_position(int position) {
-    if (loaded_) last_ = position_ = position;
+    if (loaded_)
+        last_ = position_ = std::clamp(position, loop_ ? -loop_interval_ : 0, file_.info.sample_length);
 }
 
 VibrationValue VibrationFilePlayer::at(int position) const {
@@ -160,7 +168,7 @@ VibrationValue VibrationFilePlayer::next(const VibrationValue& current) {
         v = kVibrationNeutral;
     }
     // The pause is over: on to the loop's start.
-    if (last_ < 0 && position_ == 0) position_ = loop_start_;
+    if (loop_ && last_ < 0 && position_ == 0) position_ = loop_start_;
     if (!playing_) return v;
     v = at(position_);
     last_ = position_++;

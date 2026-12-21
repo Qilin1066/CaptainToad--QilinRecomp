@@ -35,6 +35,7 @@ endif()
 add_executable(toad_audio_test tests/audio_test.cpp)
 target_link_libraries(toad_audio_test PRIVATE toad_audio qilin_warnings)
 foreach(t adpcm pcm_formats resample wire_layout update_roundtrip voice_lifecycle mix_levels submix downmix
-          biquad aux_rings circular_sink memory_pools performance pump pump_resync starved stream_blocks wav paced_pump)
+          biquad aux_rings circular_sink memory_pools performance pump pump_resync starved stream_blocks wav paced_pump
+          pump_lifecycle pump_hurry)
     add_test(NAME toad_audio_${t} COMMAND toad_audio_test ${t})
 endforeach()

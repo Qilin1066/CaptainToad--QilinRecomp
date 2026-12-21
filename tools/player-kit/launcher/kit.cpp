@@ -364,7 +364,7 @@ std::expected<std::vector<Kit>, std::string> load_kits(const fs::path& launcher,
     Settings about = parse_settings(*about_text);
     const auto version = read_file(layout.kit / "VERSION", 1024);
     if (!version) return std::unexpected(std::string("This download has no kit/VERSION. Unpack the download again."));
-    const std::string version_text(trim(*version));
+    const std::string version_text(trim(without_utf8_bom(*version)));
     if (version_text.empty() || version_text.find_first_of("\r\n") != std::string::npos || version_text.find('\0') != std::string::npos)
         return std::unexpected(std::string("This download's kit/VERSION must contain one nonempty line."));
 
@@ -428,6 +428,10 @@ std::expected<std::string, std::string> read_file(const fs::path& path, size_t l
     const auto native = long_path(path);
     std::error_code ec;
     if (!fs::is_regular_file(native, ec)) return std::unexpected("can't open " + show(path));
+    if (limit != std::numeric_limits<size_t>::max()) {
+        const auto size = fs::file_size(native, ec);
+        if (!ec && size > limit) return std::unexpected(show(path) + " exceeds the size limit");
+    }
     std::ifstream f(native, std::ios::binary);
     if (!f) return std::unexpected("can't open " + show(path));
     std::string text;
@@ -445,8 +449,7 @@ std::expected<std::string, std::string> read_file(const fs::path& path, size_t l
 std::optional<fs::path> read_remembered_disc(const Kit& kit) {
     const auto contents = read_file(kit.disc_file(), 64 * 1024);
     if (!contents || contents->find('\0') != std::string::npos) return std::nullopt;
-    std::string_view text(*contents);
-    if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
+    std::string_view text = without_utf8_bom(*contents);
     if (trim(text).empty()) return std::nullopt;
 
     const auto last = text.find_last_not_of("\r\n");
@@ -535,8 +538,31 @@ std::string tail(const fs::path& path, int lines) {
     const auto first = length - bytes;
     std::string text(static_cast<size_t>(bytes), '\0');
     if (!f.seekg(first) || !f.read(text.data(), static_cast<std::streamsize>(text.size()))) return {};
+    if (first != 0) {
+        // The byte window may begin in the middle of a UTF-8 code point.
+        const auto start = std::find_if(text.begin(), text.end(),
+            [](unsigned char ch) { return (ch & 0xc0) != 0x80; });
+        text.erase(text.begin(), start);
+    }
+    // Progress output may use carriage returns alone. Keep line boundaries
+    // and treat CRLF as one newline.
+    size_t written = 0;
+    for (size_t read = 0; read < text.size();) {
+        if (text[read] != '\r') {
+            text[written++] = text[read++];
+            continue;
+        }
+        const size_t start = read++;
+        while (read < text.size() && text[read] == '\r') ++read;
+        // A consumer writing CRLF through a Windows text stream can add
+        // another carriage return to it.
+        if (read < text.size() && text[read] == '\n') continue;
+        std::fill_n(text.begin() + written, read - start, '\n');
+        written += read - start;
+    }
+    text.resize(written);
     std::string_view s = text;
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.remove_suffix(1);
+    while (!s.empty() && s.back() == '\n') s.remove_suffix(1);
     std::size_t at = s.size();
     for (int n = 0; n < lines && at > 0; ++n) {
         const std::size_t nl = s.rfind('\n', at - 1);
@@ -547,9 +573,7 @@ std::string tail(const fs::path& path, int lines) {
         at = nl;
     }
     if (at < s.size() && s[at] == '\n') ++at;
-    std::string out(s.substr(at));
-    std::erase(out, '\r');
-    return out;
+    return std::string(s.substr(at));
 }
 
 }  // namespace qilin::launcher

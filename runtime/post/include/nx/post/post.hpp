@@ -72,19 +72,27 @@ public:
     // area_size(src, shown) when `downscale`. Returns the frame to present: `src` itself when nothing applies, else
     // an image of post's own in TRANSFER_SRC_OPTIMAL layout (sampled, transfer source), which stays valid until the
     // second process() after this one (the display keeps the last one shown). `src` is left in TRANSFER_SRC_OPTIMAL.
-    // A new source or output size waits for the GPU once (vkDeviceWaitIdle) to make its images and descriptors.
+    // Replacing existing output images waits for the GPU once.
     Frame process(VkCommandBuffer cmd, const Frame& src, Size shown, bool fxaa, bool downscale);
     // FXAA in place on a colour target (colour attachment and transfer source and destination usage, single
     // sampled), in `layout` before and after: copied aside, then drawn back over itself.
     void fxaa_in_place(VkCommandBuffer cmd, const Frame& target, VkImageLayout layout);
-    // A source image or view the caller is destroying: its descriptors are dropped (call before destroying it).
+    // Drop descriptors before destroying a source view, after submitted work using it has completed.
     void forget(VkImageView view);
 
 private:
     enum Pass : uint32_t { kFxaa, kArea, kPassCount };
-    struct Target {  // an image of post's own, drawn into and then sampled
+    struct Descriptor {
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        size_t pool = 0;
+    };
+    struct Pool {
+        VkDescriptorPool handle = VK_NULL_HANDLE;
+        uint32_t used = 0;
+    };
+    struct Target {
         qilin::host::Image image;
-        VkDescriptorSet set = VK_NULL_HANDLE;  // it, sampled
+        Descriptor descriptor;
     };
     struct Slot {  // one present's images: FXAA's output and the downscale's
         Target fxaa, area;
@@ -93,20 +101,23 @@ private:
     VkDescriptorSet source_set(VkImageView view);
     VkPipeline pipeline(Pass pass, VkFormat format);
     VkFormat output_format(VkFormat source);
-    void make_target(Target& t, uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags extra = 0);
+    static bool needs_target(const Target& target, Size size, VkFormat format);
+    void make_target(Target& target, Size size, VkFormat format, VkImageUsageFlags usage);
     void destroy_target(Target& t);
-    VkDescriptorSet allocate_set(VkImageView view);
+    VkDescriptorPool make_pool();
+    Descriptor allocate_set(VkImageView view);
+    void free_set(Descriptor& descriptor);
+    VkDescriptorSet target_set(Target& target);
     void draw(VkCommandBuffer cmd, Pass pass, VkDescriptorSet source, Size source_size, const Frame& out);
 
     const qilin::host::Gpu& gpu_;
     VkSampler linear_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
-    VkDescriptorPool pool_ = VK_NULL_HANDLE;
+    std::vector<Pool> pools_;
     VkShaderModule vert_ = VK_NULL_HANDLE, frag_[kPassCount] = {};
     std::map<std::pair<uint32_t, VkFormat>, VkPipeline> pipelines_;
-    std::map<VkImageView, VkDescriptorSet> sources_;  // the sources' sets, by view
-    std::vector<VkDescriptorSet> free_sets_;
+    std::map<VkImageView, Descriptor> sources_;  // the sources' sets, by view
     std::map<VkFormat, VkFormat> outputs_;            // source format -> ours
     Slot slots_[2];
     uint32_t next_ = 0;

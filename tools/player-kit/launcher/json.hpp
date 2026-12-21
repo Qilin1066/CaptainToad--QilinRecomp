@@ -6,6 +6,7 @@
 // malformed is an error with its byte offset, never a guess.
 #pragma once
 
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <locale>
@@ -217,7 +218,7 @@ private:
     }
 
     bool hex4(uint32_t& out) {
-        if (at_ + 4 > s_.size()) return stop("a \\u escape is cut short");
+        if (s_.size() - at_ < 4) return stop("a \\u escape is cut short");
         out = 0;
         for (int i = 0; i < 4; ++i) {
             const char h = s_[at_++];
@@ -234,6 +235,13 @@ private:
     bool string(std::string& out) {
         ++at_;  // "
         for (;;) {
+            const std::size_t start = at_;
+            while (at_ < s_.size()) {
+                const auto byte = static_cast<unsigned char>(s_[at_]);
+                if (byte < 0x20 || byte >= 0x80 || byte == '"' || byte == '\\') break;
+                ++at_;
+            }
+            out.append(s_.substr(start, at_ - start));
             if (at_ >= s_.size()) return stop("the text ends inside a string");
             const char c = s_[at_];
             if (c == '"') {
@@ -243,24 +251,19 @@ private:
             if (static_cast<unsigned char>(c) < 0x20) return stop("a control character inside a string");
             if (c != '\\') {
                 const auto lead = static_cast<unsigned char>(c);
-                if (lead >= 0x80) {
-                    const size_t length = lead >= 0xC2 && lead <= 0xDF ? 2 : lead >= 0xE0 && lead <= 0xEF ? 3 :
-                                          lead >= 0xF0 && lead <= 0xF4 ? 4 : 0;
-                    if (!length || length > s_.size() - at_) return stop("invalid UTF-8");
-                    uint32_t cp = lead & (0x7Fu >> length);
-                    for (size_t i = 1; i < length; ++i) {
-                        const auto next = static_cast<unsigned char>(s_[at_ + i]);
-                        if ((next & 0xC0) != 0x80) return stop("invalid UTF-8 continuation");
-                        cp = (cp << 6) | (next & 0x3F);
-                    }
-                    if ((length == 3 && cp < 0x800) || (length == 4 && cp < 0x10000) ||
-                        (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) return stop("invalid UTF-8 code point");
-                    out.append(s_.substr(at_, length));
-                    at_ += length;
-                    continue;
+                const size_t length = lead >= 0xC2 && lead <= 0xDF ? 2 : lead >= 0xE0 && lead <= 0xEF ? 3 :
+                                      lead >= 0xF0 && lead <= 0xF4 ? 4 : 0;
+                if (!length || length > s_.size() - at_) return stop("invalid UTF-8");
+                uint32_t cp = lead & (0x7Fu >> length);
+                for (size_t i = 1; i < length; ++i) {
+                    const auto next = static_cast<unsigned char>(s_[at_ + i]);
+                    if ((next & 0xC0) != 0x80) return stop("invalid UTF-8 continuation");
+                    cp = (cp << 6) | (next & 0x3F);
                 }
-                out += c;
-                ++at_;
+                if ((length == 3 && cp < 0x800) || (length == 4 && cp < 0x10000) ||
+                    (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) return stop("invalid UTF-8 code point");
+                out.append(s_.substr(at_, length));
+                at_ += length;
                 continue;
             }
             ++at_;
@@ -307,6 +310,7 @@ private:
         };
         if (at_ < s_.size() && s_[at_] == '0') ++at_;
         else if (!digits()) return stop("a number without digits");
+        const std::size_t integer_end = at_;
         if (at_ < s_.size() && s_[at_] == '.') {
             ++at_;
             if (!digits()) return stop("a number with no digits after '.'");
@@ -317,6 +321,15 @@ private:
             if (!digits()) return stop("a number with no digits in its exponent");
         }
         out.kind = Value::Kind::Number;
+        if (integer_end == at_) {
+            constexpr int64_t exact = int64_t{1} << 53;
+            int64_t integer = 0;
+            const auto [end, ec] = std::from_chars(s_.data() + start, s_.data() + at_, integer);
+            if (ec == std::errc{} && end == s_.data() + at_ && integer >= -exact && integer <= exact) {
+                out.number = integer == 0 && s_[start] == '-' ? -0.0 : static_cast<double>(integer);
+                return true;
+            }
+        }
         // A private classic locale also works on the minimum Apple libc++,
         // without requiring floating-point from_chars or changing process locale.
         std::istringstream number_text(std::string(s_.substr(start, at_ - start)));

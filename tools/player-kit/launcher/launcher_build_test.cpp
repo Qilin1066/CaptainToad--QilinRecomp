@@ -24,7 +24,10 @@
 #include <shellapi.h>
 #include <winioctl.h>
 #else
+#include <cerrno>
 #include <cstdlib>
+#include <signal.h>
+#include <sys/wait.h>
 #endif
 
 #include <algorithm>
@@ -263,6 +266,26 @@ void test_crash_report(Kit kit) {
     CHECK(partial && fs::is_regular_file(*partial));
     if (locked_log != INVALID_HANDLE_VALUE) CloseHandle(locked_log);
     if (partial) fs::remove(*partial);
+
+    put(latest / "blocked.png", "file held open during report collection");
+    put(latest / "usable.pam", "still collected");
+    const auto image_path = latest / "blocked.png";
+    const HANDLE locked_image = CreateFileW(image_path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                            FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(locked_image != INVALID_HANDLE_VALUE);
+    const auto interrupted_image = save_crash_report(kit, 3);
+    if (locked_image != INVALID_HANDLE_VALUE) CloseHandle(locked_image);
+    CHECK(interrupted_image && fs::is_regular_file(*interrupted_image));
+    if (interrupted_image) {
+        const auto folder = kit.work / "one-file-locked";
+        fs::create_directory(folder);
+        CHECK(unpack(*interrupted_image, folder, kit.work / "unpack-locked.log").has_value());
+        const auto report_text = read_file(folder / "report.txt");
+        CHECK(read_file(folder / latest.filename() / "usable.pam") == "still collected");
+        CHECK(report_text && report_text->contains("Capture incomplete:") && report_text->contains("blocked.png"));
+    }
+    fs::remove(image_path);
+    fs::remove(latest / "usable.pam");
 #endif
     const auto report = save_crash_report(kit, 3);
     CHECK(report.has_value());
@@ -292,12 +315,24 @@ void test_crash_report(Kit kit) {
     CHECK(unpacked.has_value());
     if (!unpacked) return;
     const auto metadata = read_file(extracted / "report.txt");
-    CHECK(metadata && metadata->contains(file_hash(kit.game_exe())) && metadata->contains("Exit: exit code 3"));
+    CHECK(metadata && metadata->contains(file_hash(kit.game_exe())) && metadata->contains("Exit: exit code 3") &&
+          metadata->contains("Log tail: run.log (last 1 MiB)"));
     const auto output = read_file(extracted / "run.log");
     CHECK(output && output->size() == (1 << 20) && output->ends_with("retain this\n"));
     CHECK(read_file(extracted / "run-errors.log") == "fixture error\n");
     CHECK(read_file(extracted / "build.log") == "fixture build\n");
     CHECK(read_file(extracted / latest.filename() / "trace.txt") == "interrupted capture\n");
+
+    put(kit.run_log(), "header\xf0\x9f\x90\xa2" + std::string((1 << 20) - 2, 'u'));
+    const auto utf8_report = save_crash_report(kit, 3);
+    CHECK(utf8_report.has_value());
+    if (utf8_report) {
+        const auto folder = kit.work / "utf8-tail";
+        fs::create_directory(folder);
+        CHECK(unpack(*utf8_report, folder, kit.work / "unpack-utf8.log").has_value());
+        const auto clipped = read_file(folder / "run.log");
+        CHECK(clipped && *clipped == std::string((1 << 20) - 2, 'u'));
+    }
     CHECK(!fs::exists(extracted / latest.filename() / "save.bin"));
 
     const fs::path prefixed = captures / "capture-20261223-040506.tar";
@@ -316,6 +351,9 @@ void test_crash_report(Kit kit) {
     const fs::path hosted = captures / "capture-20261224-050607-4242-123456789-0.tar";
     put(hosted, "host capture bytes");
     put(captures / "capture-20261225-050607x.tar", "not a capture name\n");
+    put(captures / "capture-20261226-050607-1-18446744073709551616-0.tar", "overflowing capture tick\n");
+    put(captures / "capture-20261227-050607-1-9-0-extra.tar", "invalid capture suffix\n");
+    put(captures / "capture-20261228-050607-1-9x-0.tar", "invalid capture tick\n");
     const auto hosted_report = save_crash_report(kit, 6);
     CHECK(hosted_report && fs::is_regular_file(*hosted_report));
     if (hosted_report) {
@@ -336,6 +374,22 @@ void test_crash_report(Kit kit) {
         CHECK(unpack(*ticked_report, packed_capture, kit.work / "unpack-ticked.log").has_value());
         CHECK(read_file(packed_capture / later_tick.filename()) == "later tick bytes");
         CHECK(!fs::exists(packed_capture / hosted.filename()));
+    }
+
+    const fs::path same_tick = captures / "capture-20261224-050607-6000-1234567890-1";
+    fs::create_directory(same_tick);
+    put(same_tick / "trace.txt", "capture interrupted while packing");
+    auto same_tick_archive = same_tick;
+    same_tick_archive += ".tar";
+    put(same_tick_archive, "partly packed capture");
+    const auto interrupted = save_crash_report(kit, 6);
+    CHECK(interrupted && fs::is_regular_file(*interrupted));
+    if (interrupted) {
+        const auto destination = kit.work / "extracted-interrupted";
+        fs::create_directory(destination);
+        CHECK(unpack(*interrupted, destination, kit.work / "unpack-interrupted.log").has_value());
+        CHECK(read_file(destination / same_tick.filename() / "trace.txt") == "capture interrupted while packing");
+        CHECK(!fs::exists(destination / later_tick.filename()));
     }
 
     // Older launches can leave names reserved by their temporary folders.
@@ -402,6 +456,32 @@ int main(int argc, char** argv) {
     fs::remove_all(top, ec);
     for (const char* dir : {"kit/lib", "kit/include", "user"}) fs::create_directories(top / dir);
     fs::create_directories(compiler.parent_path());
+#if !defined(_WIN32)
+    {
+        auto child = tool(stub, {"--version"}, top, top / "abandoned-tool.log");
+        child.environment = {{"QILIN_STUB_WAIT_VERSION", "abandoned-tool.pid"}};
+        pid_t pid = -1;
+        {
+            const auto started = Process::start(child);
+            CHECK(started.has_value());
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (started && pid <= 0 && std::chrono::steady_clock::now() < deadline) {
+                std::ifstream(top / "abandoned-tool.pid") >> pid;
+                if (pid <= 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        CHECK(pid > 0);
+        if (pid > 0) {
+            int status = 0;
+            const pid_t remaining = waitpid(pid, &status, WNOHANG);
+            CHECK(remaining == -1 && errno == ECHILD);
+            if (remaining == 0) {
+                kill(pid, SIGKILL);
+                waitpid(pid, &status, 0);
+            }
+        }
+    }
+#endif
 #if defined(_WIN32)
     {
         // Build identity reopens the verbatim paths produced by directory enumeration.
@@ -454,7 +534,7 @@ int main(int argc, char** argv) {
     copy_program(stub, top / "kit" / ("qilin" + suffix));
     copy_program(stub, compiler);
     put(top / "kit" / "include" / "stub.hpp", "header1");
-    put(top / "kit" / "VERSION", "launcher-test\n");
+    put(top / "kit" / "VERSION", "\xEF\xBB\xBFlauncher-test\r\n");
     const std::string fixture_txt = "game=fixturegame\r\ntitle=Fixture\r\nexe=" + exe +
                                     "\r\nboot=FIXTURE.BIN\r\nbuild=Fixture (World)\r\nproduct=T-0\r\n"
                                     "disc_version=1.000\r\npackage=Fixture--QilinRecomp\r\n" + compiler_lines;
@@ -1498,6 +1578,40 @@ int main(int argc, char** argv) {
         const auto bad_headers = compile_lifted(job, log, listing_progress, cancel);
         CHECK(!bad_headers && bad_headers.error().find("Can't list") != std::string::npos);
         job.include = old_include;
+        const fs::path blocking_source = source_dir / "b.o" / "child.cpp";
+        fs::create_directories(blocking_source.parent_path());
+        put(blocking_source, "int child;");
+        BuildProgress conflict_progress;
+        const auto conflict = compile_lifted(job, log, conflict_progress, cancel);
+        CHECK(!conflict && conflict.error().find("would block the output directory") != std::string::npos);
+        fs::remove(blocking_source);
+        fs::remove(blocking_source.parent_path());
+
+        const fs::path original_cache = job.cache;
+        job.cache = job.include;
+        job.cache += ".blocked-cache";
+        put(job.cache, "user content");
+        compile(0, __LINE__);
+        CHECK(read_file(job.cache) == "user content");
+        fs::remove(job.cache);
+        job.cache = original_cache;
+
+        const auto version_marker = job.cwd / "waiting-for-version";
+        job.environment = {{"QILIN_STUB_WAIT_VERSION", "waiting-for-version"}};
+        BuildProgress waiting_progress;
+        std::atomic<bool> stop_version{false};
+        auto waiting = std::async(std::launch::async, [&] { return compile_lifted(job, log, waiting_progress, stop_version); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (!fs::exists(version_marker) && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(fs::exists(version_marker));
+        stop_version = true;
+        CHECK(waiting.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        const auto stopped_version = waiting.get();
+        CHECK(!stopped_version && stopped_version.error() == "The build was stopped.");
+        fs::remove(version_marker);
+        job.environment = {{"QILIN_CACHE_TEST", "changed"}};
+
         const auto generated_include = source_dir / "table.inc";
         put(generated_include, "// first table");
         compile(0, __LINE__);
@@ -1505,6 +1619,10 @@ int main(int argc, char** argv) {
         put(generated_include, "// patched table");
         compile(0, __LINE__);
         compile(1, __LINE__);
+        const auto incomplete_lift = source_dir / ".qilin-lift-abc012_.tmp";
+        put(incomplete_lift, "// interrupted write");
+        compile(1, __LINE__);
+        fs::remove(incomplete_lift);
         // A toolchain whose files change (a patched header), its --version the same.
         const fs::path toolchain = top / "cache-test-toolchain";
         fs::create_directories(toolchain / "include" / "c++");
@@ -1636,6 +1754,13 @@ int main(int argc, char** argv) {
         CHECK(write_file(report_path, "first line\nlast line\n").has_value());
         CHECK(read_file(report_path) == "first line\nlast line\n");
         CHECK(tail(report_path, 1) == "last line" && sha256_file(report_path).has_value());
+        CHECK(read_file(report_path, 21) == "first line\nlast line\n");
+        CHECK(!read_file(report_path, 20));
+        CHECK(write_file(report_path, "before\rwith LF\r\nlast\n").has_value());
+        CHECK(tail(report_path, 2) == "with LF\nlast" && tail(report_path, 3) == "before\nwith LF\nlast");
+        const std::string over_window = "\xE2\x82\xAC" + std::string(256 * 1024 - 1, 'Z');
+        CHECK(write_file(report_path, over_window).has_value());
+        CHECK(tail(report_path, 1) == std::string(256 * 1024 - 1, 'Z'));
         fs::remove(long_path(report_path), err);
         put(temporary, "object");
         CHECK(fs::exists(temporary, err));

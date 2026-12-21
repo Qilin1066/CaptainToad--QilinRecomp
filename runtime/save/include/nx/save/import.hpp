@@ -17,11 +17,15 @@
 // Runtime code: no std::format.
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace nx::save {
@@ -29,6 +33,10 @@ namespace nx::save {
 inline constexpr uint64_t kTitleId = 0x01009BF0072D4000ull;
 inline constexpr const char* kSaveFile = "GameData.bin";
 inline constexpr uint64_t kMaxSaveSize = 0x8000;
+
+enum class SaveIssue { none, missing, not_file, unreadable, too_large, short_header, invalid_size, truncated, checksum };
+std::string_view save_issue_code(SaveIssue issue);
+std::string_view save_issue_text(SaveIssue issue);
 
 // Where to look: the user's folders, from the environment (current()) or made up by a test.
 struct Environment {
@@ -43,7 +51,7 @@ struct Environment {
 
 // One save found.
 struct Found {
-    std::string emulator;               // "Citron", "Ryujinx", ...
+    std::string emulator;               // source label, such as "Citron" or "Local backup"
     std::string user;                   // the emulator's user id (yuzu family) or save id (Ryujinx)
     std::filesystem::path folder;       // the folder holding GameData.bin
     uint64_t size = 0;                  // GameData.bin's size in bytes
@@ -51,6 +59,8 @@ struct Found {
     bool valid = false;                 // the header's size and CRC-32 check out
     bool title_known = true;            // the emulator's own records say it's this game's (false: a Ryujinx save
                                         // found by its file alone, its index unreadable)
+    std::string backup_label{};         // optional name of a local backup
+    SaveIssue issue = SaveIssue::none;
     std::string label() const;          // "Citron, user 8C18...C5E0, 2026-12-11 14:02"
 };
 
@@ -58,8 +68,36 @@ struct Found {
 std::vector<Found> find_emulator_saves(const Environment& env);
 
 // GameData.bin's header against its contents.
+struct SaveInfo {
+    uint32_t version = 0;
+    size_t data_size = 0, stored_size = 0;
+};
+
+struct SaveFileCheck {
+    SaveIssue issue = SaveIssue::none;
+    std::optional<SaveInfo> header;
+    std::optional<uintmax_t> stored_size;
+    bool ok() const { return issue == SaveIssue::none; }
+};
+
+SaveFileCheck check_save_file(const std::filesystem::path& file);
+std::optional<SaveInfo> inspect_save_file(const std::filesystem::path& file);
 bool valid_save_file(const std::filesystem::path& file);
 uint32_t crc32(const void* data, size_t size);
+
+struct SaveComparison {
+    enum class Result { same_file_bytes, same_data, different_data, bad_left, bad_right };
+    Result result;
+    size_t first_difference = 0;
+    SaveInfo left{}, right{};
+    size_t changed_bytes = 0, header_changes = 0, changed_ranges = 0;
+    struct Range { size_t offset, length; };
+    std::vector<Range> ranges{};
+    SaveFileCheck invalid_file{};
+};
+
+SaveComparison compare_save_files(const std::filesystem::path& left, const std::filesystem::path& right,
+                                  size_t range_limit = 0);
 
 // <data>/save: the game's save data in this port.
 std::filesystem::path save_folder(const std::filesystem::path& data);
@@ -71,6 +109,13 @@ struct Result {
     std::filesystem::path backup;       // where the save it replaced went (empty: there was none)
 };
 
+// Make another copy of the committed save while the game is closed.
+Result backup_current_save(const std::filesystem::path& data, std::string_view label = {});
+// Copy the validated committed save to a new file. The caller holds the data folder lock.
+Result export_current_save(const std::filesystem::path& data, const std::filesystem::path& destination);
+std::vector<std::filesystem::path> list_save_backups(const std::filesystem::path& data, std::error_code& error);
+std::vector<Found> find_save_backups(const std::filesystem::path& data, std::error_code& error);
+
 // Imports a complete copy through the save recovery protocol. An existing save is backed up to
 // <data>/save-backup-<time> before publication. Only while the game isn't running.
 Result import_save(const Found& from, const std::filesystem::path& data);
@@ -78,7 +123,26 @@ Result import_save(const Found& from, const std::filesystem::path& data);
 // For the settings menu ("Import save from emulator"): copies the save to <data>/save-import, which the next
 // at_startup puts in place (with a backup). A second call replaces the first.
 Result stage_import(const Found& from, const std::filesystem::path& data);
+// Queue a single, explicitly selected save. The size cap also bounds reads from native document providers.
+inline constexpr size_t kSaveReadLimit = size_t{1} << 20;
+Result stage_save_file(const std::filesystem::path& file, const std::filesystem::path& data);
+Result stage_save_contents(std::string_view bytes, std::string_view label, const std::filesystem::path& data);
+enum class ImportQueue { empty, ready, incomplete };
+enum class ImportEntry { missing, directory, redirected, obstructed, unreadable };
+struct ImportCandidate {
+    std::filesystem::path folder;
+    ImportEntry entry = ImportEntry::missing;
+    std::optional<SaveFileCheck> save;
+};
+struct ImportQueueInfo {
+    ImportQueue state = ImportQueue::empty;
+    std::filesystem::path selected;
+    std::array<ImportCandidate, 3> candidates;  // queued, previous, incoming
+};
+ImportQueueInfo inspect_import_queue(const std::filesystem::path& data);
+ImportQueue import_queue(const std::filesystem::path& data);
 bool import_staged(const std::filesystem::path& data);
+bool cancel_staged(const std::filesystem::path& data, std::string& error);
 void cancel_staged(const std::filesystem::path& data);
 
 // Which save to bring in: the index into `found`, or nothing; kNotAsked when no one could be asked (no message box

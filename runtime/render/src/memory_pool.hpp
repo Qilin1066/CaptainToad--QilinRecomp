@@ -31,7 +31,7 @@ public:
     }
     // The offset of `size` bytes (more than 0) at a multiple of `align` (a power of two), or none.
     std::optional<VkDeviceSize> take(VkDeviceSize size, VkDeviceSize align);
-    void give(VkDeviceSize offset, VkDeviceSize size);  // what take() returned, with the same size
+    bool give(VkDeviceSize offset, VkDeviceSize size);  // returns false for a range outside the block or already free
     VkDeviceSize size() const { return size_; }
     VkDeviceSize used() const { return used_; }
     bool empty() const { return used_ == 0; }

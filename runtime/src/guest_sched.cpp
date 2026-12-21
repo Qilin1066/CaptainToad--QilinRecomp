@@ -19,12 +19,13 @@
 #include "guest_sched.h"
 
 #include <algorithm>
-#include <condition_variable>
 #include <cstdlib>
 #include <deque>
-#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
+
+#include "qilin/rt/options.hpp"
 
 #if TOAD_REPLAY
 #include <nx/replay/replay.hpp>
@@ -39,7 +40,6 @@ namespace {
 
 using kstate::g_k;
 
-constexpr uint64_t kTicksPerFrame = 320'000;   // 19.2 MHz / 60
 constexpr uint32_t kReadsBeforeYield = 4096;   // tick readings in one turn before the others get one
 constexpr int kStallSeconds = 30;              // a turn this long (host time) is taken for a spin
 constexpr int kNoFrameSeconds = 10;            // no present this long (host time): the threads are reported
@@ -47,12 +47,12 @@ static_assert(kNoFrameSeconds == 10, "report()'s message says 10 s");
 
 struct State {
     std::mutex m;  // after the kernel lock, never before it
-    std::condition_variable turn;
     KThread* owner = nullptr;                     // the thread whose turn it is
     std::deque<KThread*> queue;                   // readied, in order
-    std::multimap<uint64_t, KThread*> timers;     // parked with a deadline (equal deadlines: in the order parked)
+    ReplayTimers timers;                          // equal deadlines keep the order in which threads parked
     void (*vsync)() = nullptr;
     uint64_t next_vsync = kTicksPerFrame;
+    bool handing_off = false;   // a vsync callback may call ready() during a hand-off
     bool stuck_logged = false;
     uint64_t turns = 0;  // hand-offs so far (the watchdog's)
 };
@@ -98,14 +98,9 @@ void advance_to(uint64_t tick) {
 }
 
 void drop_timer(State& s, KThread& t) {
-    if (t.sched_deadline == kNever) return;
-    auto [first, last] = s.timers.equal_range(t.sched_deadline);
-    for (auto it = first; it != last; ++it)
-        if (it->second == &t) {
-            s.timers.erase(it);
-            break;
-        }
-    t.sched_deadline = kNever;
+    if (!t.sched_timer) return;
+    s.timers.erase(*t.sched_timer);
+    t.sched_timer.reset();
 }
 
 void enqueue(State& s, KThread& t) {
@@ -117,8 +112,8 @@ void enqueue(State& s, KThread& t) {
 
 // What is due at `tick`: the vsync (once, however many were missed), then the timeouts in deadline order.
 void fire_due(std::unique_lock<std::mutex>& l, State& s, uint64_t tick) {
-    if (s.vsync && tick >= s.next_vsync) {
-        s.next_vsync = (tick / kTicksPerFrame + 1) * kTicksPerFrame;
+    if (s.vsync && s.next_vsync != kNever && tick >= s.next_vsync) {
+        s.next_vsync = next_vsync_tick(tick);
         void (*signal)() = s.vsync;
         l.unlock();  // the signal readies its waiters (ready() takes the lock); the kernel lock keeps the rest out
         signal();
@@ -126,8 +121,7 @@ void fire_due(std::unique_lock<std::mutex>& l, State& s, uint64_t tick) {
     }
     while (!s.timers.empty() && s.timers.begin()->first <= tick) {
         KThread& t = *s.timers.begin()->second;
-        s.timers.erase(s.timers.begin());
-        t.sched_deadline = kNever;
+        drop_timer(s, t);
         t.sched_timed_out = true;
         enqueue(s, t);
     }
@@ -136,6 +130,7 @@ void fire_due(std::unique_lock<std::mutex>& l, State& s, uint64_t tick) {
 // The turn goes on (the kernel lock and `l` held): to the first readied thread, after anything now due. With none,
 // the clock moves on to the first deadline or vsync, and on (a vsync no one waits for readies no one).
 void hand_off(std::unique_lock<std::mutex>& l, State& s) {
+    s.handing_off = true;
     fire_due(l, s, now());
     // Vsyncs no one waits for, with no deadline left: a minute of them, then nothing can run.
     for (int idle_vsyncs = 0; s.queue.empty();) {
@@ -162,16 +157,18 @@ void hand_off(std::unique_lock<std::mutex>& l, State& s) {
         s.queue.pop_front();
         s.owner->sched_queued = false;
         s.owner->sched_parked = false;
+        s.stuck_logged = false;
     }
     if (tracing())
         log("replay: turn %llu to %llx at tick %llu, %zu waiting, %zu on time", (unsigned long long)s.turns,
             s.owner ? (unsigned long long)s.owner->id : 0ull, (unsigned long long)now(), s.queue.size(), s.timers.size());
-    s.turn.notify_all();
+    s.handing_off = false;
+    if (s.owner) s.owner->sched_turn.notify_one();
 }
 
 // Wait for the turn with nothing held but `l`.
 void await_turn(std::unique_lock<std::mutex>& l, State& s, KThread& self) {
-    s.turn.wait(l, [&] { return s.owner == &self; });
+    self.sched_turn.wait(l, [&] { return s.owner == &self; });
 }
 
 bool park_impl(std::unique_lock<std::recursive_mutex>& lk, KThread& self, uint64_t deadline, bool requeue) {
@@ -184,8 +181,7 @@ bool park_impl(std::unique_lock<std::recursive_mutex>& lk, KThread& self, uint64
         fire_due(l, s, now());  // a yield goes behind those whose time has come too
         enqueue(s, self);
     } else if (deadline != kNever) {
-        self.sched_deadline = deadline;
-        s.timers.emplace(deadline, &self);
+        self.sched_timer = s.timers.emplace(deadline, &self);
     }
     if (s.owner == &self || !s.owner) hand_off(l, s);  // (a loose thread's turn has gone already)
     self.sched_loose = false;
@@ -206,23 +202,30 @@ uint64_t frames() {
 #endif
 }
 
-// Every guest thread and what it waits for (the scheduler's lock held): when no frame comes for a while, or at
+// Every guest thread and its scheduler state: when no frame comes for a while, or at
 // TOAD_REPLAY_THREAD_REPORT=<frame>.
 void report(State& s, const char* why) {
+    const std::unique_lock kernel(g_k, std::try_to_lock);
+    const std::lock_guard scheduler(s.m);
     log("replay: %s: tick %llu, vsync %s at %llu, turn: %llx, %zu waiting for one, %zu on time", why,
         (unsigned long long)now(), s.vsync ? "on" : "not yet", (unsigned long long)s.next_vsync,
         s.owner ? (unsigned long long)s.owner->id : 0ull, s.queue.size(), s.timers.size());
     std::lock_guard al(kstate::g_all_lock);
     for (const std::weak_ptr<KThread>& w : kstate::g_all) {
         const std::shared_ptr<KThread> t = w.lock();
-        if (!t || t->exited) continue;
+        if (!t || (kernel && t->exited)) continue;
         std::string handles;
-        for (uint32_t h : t->wait_handles) handles += " " + std::to_string(h);
-        log("  thread %llx prio %d%s%s%s deadline %lld, handles [%s ], addr %llx, mutex %llx key %llx, lr %s",
-            (unsigned long long)t->id, t->prio, t->sched_parked ? " parked" : "", t->sched_queued ? " queued" : "",
-            t->sched_loose ? " loose" : "", t->sched_deadline == kNever ? -1ll : (long long)t->sched_deadline,
+        if (kernel)
+            for (uint32_t h : t->wait_handles) handles += " " + std::to_string(h);
+        const std::string deadline = t->sched_timer ? std::to_string((*t->sched_timer)->first) : "none";
+        const auto lr = describe(t->last_hle_return.load(std::memory_order_relaxed));
+        log("  thread %llx%s%s%s deadline %s, last HLE return %s",
+            (unsigned long long)t->id, t->sched_parked ? " parked" : "", t->sched_queued ? " queued" : "",
+            t->sched_loose ? " loose" : "", deadline.c_str(), lr.c_str());
+        if (kernel) log("    prio %d, handles [%s ], addr %llx, mutex %llx key %llx",
+            t->prio.load(std::memory_order_relaxed),
             handles.c_str(), (unsigned long long)t->wait_addr, (unsigned long long)t->wait_mutex,
-            (unsigned long long)t->wait_key, describe(t->ctx.x[30]).c_str());
+            (unsigned long long)t->wait_key);
     }
 }
 
@@ -232,19 +235,21 @@ void watchdog(void*) {
     uint64_t seen = UINT64_MAX, frame = UINT64_MAX, reported = UINT64_MAX;
     int still = 0, held = 0;  // seconds without a frame, and without a hand-off
     const char* v = std::getenv("TOAD_REPLAY_THREAD_REPORT");
-    uint64_t asked = v ? std::strtoull(v, nullptr, 10) : 0;
+    std::optional<uint64_t> asked;
+    if (v && *v) {
+        if (const auto frame_number = qilin::rt::parse_integer<uint64_t>(v)) asked = *frame_number;
+        else log("replay: TOAD_REPLAY_THREAD_REPORT needs a whole frame number");
+    }
     for (;;) {
         plat::sleep_ns(1'000'000'000);
         if (const uint64_t f = frames(); f != frame) {
             frame = f, still = 0;
         } else if (++still >= kNoFrameSeconds && reported != f) {
             reported = f;
-            std::lock_guard l(s.m);
             report(s, "no frame for 10 s of host time");
         }
-        if (asked && frame >= asked) {
-            asked = 0;
-            std::lock_guard l(s.m);
+        if (asked && frame >= *asked) {
+            asked.reset();
             report(s, "the threads at TOAD_REPLAY_THREAD_REPORT's frame");
         }
         {
@@ -269,14 +274,13 @@ void watchdog(void*) {
             continue;
         }
         KThread& t = *s.owner;
-        const char* fn = t.host_fn.load();
-        log("replay: guest thread %llx has run %d s of host time without waiting%s, lr %s, last host function %s, %zu "
+        const char* fn = t.host_fn.load(std::memory_order_acquire);
+        const auto lr = describe(t.last_hle_return.load(std::memory_order_relaxed));
+        log("replay: guest thread %llx has run %d s of host time without waiting%s, last HLE return %s, host function %s, %zu "
             "threads waiting for a turn",
             (unsigned long long)t.id, kStallSeconds, locked ? " (a spin?)" : " in the kernel (a wait on the host?)",
-            describe(t.ctx.x[30]).c_str(), fn ? fn : "none", s.queue.size());
-        if (!s.queue.empty()) log("  next in line: thread %llx, lr %s", (unsigned long long)s.queue.front()->id,
-                                  describe(s.queue.front()->ctx.x[30]).c_str());
-        backtrace(t.ctx);
+            lr.c_str(), fn ? fn : "none", s.queue.size());
+        if (!s.queue.empty()) log("  next in line: thread %llx", (unsigned long long)s.queue.front()->id);
         if (!locked) continue;
         log("replay: the turn goes on without it: it runs loose beside the next thread until it waits, and this "
             "run may part from others here");
@@ -325,7 +329,10 @@ void leave(KThread& self) {
     std::unique_lock l(s.m);
     self.sched_parked = false;
     drop_timer(s, self);
-    std::erase(s.queue, &self);
+    if (self.sched_queued) {
+        std::erase(s.queue, &self);
+        self.sched_queued = false;
+    }
     if (s.owner == &self || !s.owner) hand_off(l, s);
 }
 
@@ -338,14 +345,11 @@ void ready(KThread& thread) {
     State& s = state();
     std::unique_lock l(s.m);
     enqueue(s, thread);
-    if (!s.owner) hand_off(l, s);  // every thread was waiting: this one goes on now
+    if (!s.owner && !s.handing_off) hand_off(l, s);  // every thread was waiting: this one goes on now
 }
 
 uint64_t deadline_after(int64_t ns) {
-    if (ns < 0) return kNever;
-    // 19.2 MHz: 192 ticks every 10 us; at least one tick, so a short timeout still lets time pass.
-    const uint64_t ticks = std::max<uint64_t>(1, uint64_t(ns) / 10'000 * 192 + uint64_t(ns) % 10'000 * 192 / 10'000);
-    return now() + ticks;
+    return deadline_from(now(), ns);
 }
 
 void sleep(KThread& self, int64_t ns) {
@@ -360,7 +364,8 @@ void sleep(KThread& self, int64_t ns) {
 void presented(KThread& self) {
     if (!on()) return;
     std::unique_lock lk(g_k);
-    park_impl(lk, self, (now() / kTicksPerFrame + 1) * kTicksPerFrame, false);
+    const uint64_t deadline = next_vsync_tick(now());
+    park_impl(lk, self, deadline, deadline == kNever);
 }
 
 void tick_read(KThread& self) {
@@ -374,7 +379,7 @@ void set_vsync(void (*signal)()) {
     State& s = state();
     std::lock_guard l(s.m);
     s.vsync = signal;
-    s.next_vsync = (now() / kTicksPerFrame + 1) * kTicksPerFrame;
+    s.next_vsync = next_vsync_tick(now());
 }
 
 }  // namespace nx::sched

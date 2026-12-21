@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 #include <span>
 
 #include "nx/gpu/format.hpp"
@@ -98,7 +99,7 @@ VkFormat fallback_format(VkFormat format) {
     }
 }
 
-bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& out) {
+bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& out) try {
     out = {};
     if (!format.upload || !desc.memory || format.bytes == 0) return false;
     const bool is3d = desc.dim == Dim::D3;
@@ -115,54 +116,85 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
     const nx::gpu::TextureLayout layout = nx::gpu::describe_texture(t);
     if (layout.levels.empty()) return false;
 
-    // The guest's elements, level by level, each level all its layers.
-    std::vector<uint8_t> elements(layout.linear_size);
+    std::vector<uint8_t> elements;
+    if (layout.linear_size > elements.max_size()) return false;
+
+    // Validate the guest storage before allocating the intermediate buffer.
+    uint64_t row_bytes = 0, rows = 0;
     if (desc.stride) {
         const nx::gpu::LevelLayout& l = layout.levels[0];
-        const uint64_t row = uint64_t(l.surface.width) * l.surface.bytes_per_element;
-        const uint64_t rows = uint64_t(l.surface.height) * l.surface.depth;
-        if (desc.stride < row || uint64_t(desc.stride) * (rows - 1) + row > desc.storage_size) return false;
-        for (uint64_t y = 0; y < rows; ++y)
-            std::memcpy(elements.data() + l.linear_offset + y * row, desc.memory + y * desc.stride, row);
-    } else {
-        if (layout.tiled_size > desc.storage_size) return false;
-        if (!nx::gpu::deswizzle_texture(layout, {desc.memory, size_t(layout.tiled_size)}, elements)) return false;
+        row_bytes = uint64_t(l.surface.width) * l.surface.bytes_per_element;
+        rows = layout.linear_size / row_bytes;
+        const uint64_t storage = std::min<uint64_t>(desc.storage_size, SIZE_MAX);
+        if (desc.stride < row_bytes || row_bytes > storage || rows - 1 > (storage - row_bytes) / desc.stride)
+            return false;
+    } else if (layout.tiled_size > desc.storage_size || layout.tiled_size > SIZE_MAX) {
+        return false;
     }
 
     const auto decode = nx::gpu::Decode(format.decode);
     nx::gpu::BcFormat bc{};
-    if (decode == nx::gpu::Decode::bc || decode == nx::gpu::Decode::bc6h) {
-        if (!bc_format(format.nvn, bc)) return false;
+    switch (decode) {
+        case nx::gpu::Decode::bc:
+        case nx::gpu::Decode::bc6h:
+            if (!bc_format(format.nvn, bc)) return false;
+            break;
+        case nx::gpu::Decode::none:
+        case nx::gpu::Decode::astc: break;
+        default: return false;
     }
-    uint64_t offset = 0;
+    LinearData result;
+    result.regions.reserve(layout.levels.size());
+    uint64_t decoded_end = 0;
+    const uint64_t max_bytes = result.bytes.max_size();
     for (uint32_t level = 0; level < layout.levels.size(); ++level) {
         const nx::gpu::LevelLayout& l = layout.levels[level];
         VkBufferImageCopy r{};
         r.imageSubresource = {format.aspect, level, 0, layout.layers};
         r.imageExtent = {l.width, l.height, l.depth};
-        const uint32_t slices = layout.layers * l.depth;
-        const std::span<const uint8_t> src(elements.data() + l.linear_offset, size_t(l.linear_layer_size) * layout.layers);
-        if (decode == nx::gpu::Decode::none) {
-            r.bufferOffset = l.linear_offset;
-            out.regions.push_back(r);
-            continue;
+        r.bufferOffset = l.linear_offset;
+        if (decode != nx::gpu::Decode::none) {
+            const uint64_t texel = decode == nx::gpu::Decode::bc6h ? 8 : 4;
+            const uint64_t slices = uint64_t(layout.layers) * l.depth;
+            const uint64_t area = uint64_t(l.width) * l.height;
+            if (slices > UINT32_MAX || decoded_end > max_bytes - 15) return false;
+            r.bufferOffset = align(decoded_end, 16);
+            if (area > (max_bytes - r.bufferOffset) / slices / texel) return false;
+            decoded_end = r.bufferOffset + area * slices * texel;
         }
-        const uint64_t texel = decode == nx::gpu::Decode::bc6h ? 8 : 4;
-        const uint64_t size = uint64_t(l.width) * l.height * slices * texel;
-        offset = align(offset, 16);
-        r.bufferOffset = offset;
-        out.regions.push_back(r);
-        if (out.bytes.size() < offset + size) out.bytes.resize(offset + size);
-        const std::span<uint8_t> dst(out.bytes.data() + offset, size_t(size));
-        if (decode == nx::gpu::Decode::astc)
-            nx::gpu::decode_astc(src, l.width, l.height, slices, format.block_width, format.block_height, format.srgb,
-                                 dst);
-        else if (!nx::gpu::decode_bc(bc, src, l.width, l.height, slices, dst))
-            return false;
-        offset += size;
+        result.regions.push_back(r);
     }
-    if (decode == nx::gpu::Decode::none) out.bytes = std::move(elements);
+
+    elements.resize(static_cast<size_t>(layout.linear_size));
+    if (desc.stride && desc.stride == row_bytes) {
+        // Tight pitch textures already have the rows of all layers laid out consecutively.
+        std::memcpy(elements.data(), desc.memory, elements.size());
+    } else if (desc.stride) {
+        for (uint64_t y = 0; y < rows; ++y)
+            std::memcpy(elements.data() + y * row_bytes, desc.memory + y * desc.stride, static_cast<size_t>(row_bytes));
+    } else if (!nx::gpu::deswizzle_texture(layout, {desc.memory, size_t(layout.tiled_size)}, elements)) {
+        return false;
+    }
+
+    if (decode == nx::gpu::Decode::none) {
+        result.bytes = std::move(elements);
+    } else {
+        result.bytes.resize(static_cast<size_t>(decoded_end));
+        for (size_t level = 0; level < layout.levels.size(); ++level) {
+            const nx::gpu::LevelLayout& l = layout.levels[level];
+            const uint32_t slices = layout.layers * l.depth;
+            const auto src = std::span<const uint8_t>(elements).subspan(l.linear_offset, l.linear_layer_size * layout.layers);
+            const auto dst = std::span<uint8_t>(result.bytes).subspan(result.regions[level].bufferOffset);
+            if (decode == nx::gpu::Decode::astc)
+                nx::gpu::decode_astc(src, l.width, l.height, slices, format.block_width, format.block_height, format.srgb, dst);
+            else if (!nx::gpu::decode_bc(bc, src, l.width, l.height, slices, dst))
+                return false;
+        }
+    }
+    out = std::move(result);
     return true;
+} catch (const std::bad_alloc&) {
+    return false;
 }
 
 }  // namespace nx::render::detail

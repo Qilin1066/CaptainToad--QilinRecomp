@@ -5,10 +5,11 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <string_view>
 #include <utility>
+
+#include "qilin/rt/file.hpp"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -36,7 +37,7 @@ inline constexpr size_t max_settings_bytes = 1024 * 1024;
 inline bool read_text(const std::filesystem::path& file, std::string& bytes, bool& missing) {
     namespace fs = std::filesystem;
     missing = false;
-    if (file.empty() || file.native().find(fs::path::value_type{}) != fs::path::string_type::npos) return false;
+    if (!rt::valid_file_path(file)) return false;
     std::error_code ec;
     const auto entry = fs::symlink_status(file, ec);
     if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory ||
@@ -44,23 +45,7 @@ inline bool read_text(const std::filesystem::path& file, std::string& bytes, boo
         missing = true;
         return false;
     }
-    if (ec || !fs::is_regular_file(file, ec) || ec || fs::file_size(file, ec) > max_settings_bytes || ec)
-        return false;
-    std::ifstream input(file, std::ios::binary);
-    if (!input) return false;
-    std::string candidate;
-    char chunk[4096];
-    while (input.read(chunk, sizeof chunk) || input.gcount() != 0) {
-        const auto count = static_cast<size_t>(input.gcount());
-        if (count > max_settings_bytes - candidate.size()) return false;
-        candidate.append(chunk, count);
-    }
-    if (input.bad() || !input.eof()) return false;
-    input.clear();
-    input.close();
-    if (input.fail()) return false;
-    bytes.swap(candidate);
-    return true;
+    return !ec && rt::read_file(file, bytes, max_settings_bytes);
 }
 
 namespace detail {
@@ -91,56 +76,43 @@ inline bool publish_backup(const std::filesystem::path& stage, const std::filesy
 #endif
 }
 
-inline bool sync_backup(std::FILE* out) {
-    if (std::fflush(out) != 0) return false;
-#if defined(_WIN32)
-    return _commit(_fileno(out)) == 0;
-#else
-    const int fd = fileno(out);
-#if defined(__APPLE__) && defined(F_FULLFSYNC)
-    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
-#endif
-    return fsync(fd) == 0;
-#endif
-}
-
 }  // namespace detail
 
 // Stage the contents before exposing a backup. An existing backup always
 // owns its name, even when it appears while another process is recovering.
 inline std::filesystem::path keep_bad_copy(const std::filesystem::path& file, std::string_view bytes) {
     namespace fs = std::filesystem;
-    if (file.empty() || file.native().find(fs::path::value_type{}) != fs::path::string_type::npos) return {};
-    auto base = file;
+    if (!rt::valid_file_path(file)) return {};
+    std::error_code ec;
+    auto base = fs::absolute(file, ec);
+    if (ec) return {};
+    const fs::path parent = base.parent_path();
     base += ".bad";
     static std::atomic<unsigned> serial{0};
     const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
     fs::path stage;
     std::FILE* out = nullptr;
     for (unsigned attempt = 0; attempt < 32 && !out; ++attempt) {
-        stage = file.parent_path() / (".qilin-settings-backup-" + std::to_string(tick) + "-" +
-                                     std::to_string(serial.fetch_add(1, std::memory_order_relaxed)));
-#if defined(_WIN32)
-        out = _wfopen(stage.c_str(), L"wbx");
-#else
-        out = std::fopen(stage.c_str(), "wbx");
-#endif
+        stage = parent / (".qilin-settings-backup-" + std::to_string(tick) + "-" +
+                          std::to_string(serial.fetch_add(1, std::memory_order_relaxed)));
+        out = rt::open_file(stage, "wbx");
         if (!out && errno != EEXIST) return {};
     }
     if (!out) return {};
     const bool written = (bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size()) &&
-                         detail::sync_backup(out);
+                         rt::sync_file(out);
     const bool closed = std::fclose(out) == 0;
     fs::path published;
     if (written && closed) {
         for (unsigned version = 0; version < 10000; ++version) {
             auto backup = base;
             if (version) backup += "." + std::to_string(version);
+            if (fs::exists(fs::symlink_status(backup, ec))) continue;
+            if (ec && ec != std::errc::no_such_file_or_directory) break;
             if (detail::publish_backup(stage, backup)) {
                 published = std::move(backup);
                 break;
             }
-            std::error_code ec;
             if (!fs::exists(fs::symlink_status(backup, ec))) break;
         }
     }
@@ -148,10 +120,9 @@ inline std::filesystem::path keep_bad_copy(const std::filesystem::path& file, st
     fs::remove(stage, ignored);  // Also remove the staging name after a hard-link publication.
 #if !defined(_WIN32)
     if (!published.empty()) {
-        const auto parent = published.has_parent_path() ? published.parent_path() : fs::path(".");
         const int dir = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (dir >= 0) {
-            (void)fsync(dir);
+            (void)rt::sync_descriptor(dir);
             close(dir);
         }
     }

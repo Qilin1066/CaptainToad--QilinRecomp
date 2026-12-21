@@ -7,10 +7,12 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <system_error>
 
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/layout_text.hpp"
 #include "switch_fs.hpp"
 
 namespace toad {
@@ -133,8 +135,8 @@ std::string what_for(std::string_view want) {
     return want.empty() ? std::string() : " This download is for " + std::string(kGameTitle) + " with its 1.3.0 update (v196608).";
 }
 
-// An already-extracted folder: exefs/ (or the ExeFS files themselves) and romfs/.
-Identity identify_extracted(const fs::path& input, std::string_view want, GameSource* source) {
+// An already-extracted build: exefs/ (or the ExeFS files themselves) and romfs/.
+Identity identify_extracted_build(const fs::path& input, const fs::path& collection, std::string_view want, GameSource* source) {
     fs::path exefs = input / "exefs";
     if (!is_file(exefs / "main")) exefs = input;
     if (!is_file(exefs / "main")) return answer(2, "");  // not this kind of folder: the caller says what's wanted
@@ -155,22 +157,34 @@ Identity identify_extracted(const fs::path& input, std::string_view want, GameSo
         i.message = "This folder's ExeFS has main but not sdk: extract the whole ExeFS of the 1.3.0 update." + what_for(want);
         return i;
     }
-    fs::path romfs = input / "romfs";
-    if (!is_dir(romfs) && exefs != input && is_dir(exefs.parent_path() / "romfs")) romfs = exefs.parent_path() / "romfs";
+    fs::path content = input;
+    const fs::path normalized = input.lexically_normal();
+    const fs::path named = normalized.has_filename() ? normalized : normalized.parent_path();
+    if (!is_dir(content / "romfs") && exefs == input && lower(qilin::utf8_path(named.filename())) == "exefs")
+        content = named.parent_path();
+    const fs::path romfs = content / "romfs";
     if (!is_dir(romfs)) {
         i.code = 3;
         i.message = "This folder has the 1.3.0 ExeFS but no romfs folder beside it: extract the RomFS of the 1.3.0 update applied over the base game's into romfs." + what_for(want);
         return i;
     }
-    std::vector<std::pair<uint64_t, fs::path>> aoc;
-    std::error_code ec;
-    for (fs::directory_iterator it(input / "aoc", ec), end; !ec && it != end; it.increment(ec)) {
-        const auto tid = parse_title_id(qilin::utf8_path(it->path().filename()));
-        if (!tid || !is_our_aoc(*tid) || !is_dir(it->path())) continue;
-        const fs::path dir = is_dir(it->path() / "romfs") ? it->path() / "romfs" : it->path();
-        aoc.emplace_back(*tid, dir);
-    }
-    std::sort(aoc.begin(), aoc.end());
+    std::map<uint64_t, fs::path> aoc;
+    const auto scan_aoc = [&](const fs::path& folder) {
+        std::vector<fs::path> paths;
+        std::error_code ec;
+        for (fs::directory_iterator it(folder / "aoc", ec), end; !ec && it != end; it.increment(ec)) {
+            if (is_dir(it->path())) paths.push_back(it->path());
+        }
+        std::sort(paths.begin(), paths.end());
+        for (const auto& path : paths) {
+            const auto tid = parse_title_id(qilin::utf8_path(path.filename()));
+            if (!tid || !is_our_aoc(*tid)) continue;
+            const fs::path dir = is_dir(path / "romfs") ? path / "romfs" : path;
+            aoc.try_emplace(*tid, dir);
+        }
+    };
+    scan_aoc(content);
+    if (collection != input && collection != content) scan_aoc(collection);
     i.code = 0;
     i.ok = true;
     i.message = "This is " + std::string(kGameTitle) + " 1.3.0, extracted" +
@@ -180,9 +194,39 @@ Identity identify_extracted(const fs::path& input, std::string_view want, GameSo
         source->kind = GameSource::Kind::Extracted;
         source->exefs = exefs;
         source->romfs = romfs;
-        source->aoc_folders = aoc;
+        source->aoc_folders.assign(aoc.begin(), aoc.end());
     }
     return i;
+}
+
+// A collection can contain a base dump and one or more update folders.
+// Keep each executable with its own RomFS and require an unambiguous match.
+std::optional<Identity> identify_extracted_children(const fs::path& input, std::string_view want, GameSource* source) {
+    std::vector<fs::path> folders;
+    std::error_code ec;
+    for (fs::directory_iterator it(input, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto name = qilin::utf8_path(it->path().filename());
+        if (!name.empty() && !name.starts_with('.') && is_dir(it->path())) folders.push_back(it->path());
+    }
+    std::sort(folders.begin(), folders.end());
+    std::optional<Identity> best;
+    GameSource selected;
+    fs::path match;
+    for (const auto& folder : folders) {
+        if (lower(qilin::utf8_path(folder.filename())) == "exefs") continue;
+        GameSource candidate;
+        Identity found = identify_extracted_build(folder, input, want, &candidate);
+        if (!found.ok) continue;
+        if (!match.empty())
+            return answer(2, "This folder contains more than one extracted 1.3.0 build (" +
+                                 qilin::utf8_path(match.filename()) + " and " + qilin::utf8_path(folder.filename()) +
+                                 "). Choose the one you want to build from.");
+        match = folder;
+        best = std::move(found);
+        selected = std::move(candidate);
+    }
+    if (source && best) *source = std::move(selected);
+    return best;
 }
 
 std::string keys_missing_message(const fs::path& input) {
@@ -221,8 +265,10 @@ Identity identify(const fs::path& input, std::string_view want, const Options& o
         return answer(2, shown + what + " Choose the folder that holds your NSP files (the game, its 1.3.0 update and any add-on content), or the folder you extracted them into.");
     }
 
-    Identity extracted = identify_extracted(input, want, source);
-    if (extracted.code != 2 || !extracted.message.empty()) return extracted;
+    Identity extracted = identify_extracted_build(input, input, want, source);
+    if (extracted.ok) return extracted;
+    if (auto collection = identify_extracted_children(input, want, source)) return std::move(*collection);
+    if (!extracted.message.empty()) return extracted;
 
     const std::vector<fs::path> nsps = find_nsps(input);
     if (nsps.empty()) {
@@ -410,38 +456,41 @@ void remove_all_quiet(const fs::path& p) {
 }  // namespace
 
 std::optional<Layout> read_layout(const fs::path& folder, std::string& error) {
-    std::string text = read_text(folder / "layout.txt");
-    if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);  // a BOM (Notepad's "UTF-8 with BOM")
-    if (text.empty()) {
-        error = "No layout.txt in " + qilin::utf8_path(folder) + ": the extraction didn't finish.";
+    std::error_code ec;
+    const fs::path base = fs::absolute(folder, ec);
+    if (ec) {
+        error = "Can't resolve the layout.txt folder " + qilin::utf8_path(folder) + ": " + ec.message();
+        return std::nullopt;
+    }
+    std::string text;
+    const auto file = base / "layout.txt";
+    if (!is_file(file) || !qilin::rt::read_file(file, text, qilin::rt::kLayoutTextLimit)) {
+        error = "Can't read a complete layout.txt in " + qilin::utf8_path(folder) + ".";
         return std::nullopt;
     }
     Layout l;
-    size_t at = 0;
-    while (at < text.size()) {
-        size_t end = text.find('\n', at);
-        if (end == std::string::npos) end = text.size();
-        std::string line = text.substr(at, end - at);
-        at = end + 1;
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        // As the game reads it (runtime/src/game_layout.cpp): blanks around '=' optional, a relative path from the folder.
-        const auto trim = [](const std::string& t) {
-            const size_t a = t.find_first_not_of(" \t"), b = t.find_last_not_of(" \t");
-            return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
-        };
-        if (trim(line).empty() || trim(line).front() == '#') continue;
-        const size_t eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        const std::string key = trim(line.substr(0, eq)), path = trim(line.substr(eq + 1));
-        if (path.empty()) continue;
-        fs::path value = qilin::native_path(path);
-        if (value.is_relative()) value = folder / value;
+    error = qilin::rt::layout_fields(text, [&](std::string_view key, std::string_view path,
+                                                std::optional<uint64_t> tid) -> std::string {
+        if (key == "shaders") return {};  // The game resolves its own optional shader pack path.
+        fs::path value;
+        try {
+            value = qilin::native_path(path);
+            if (value.is_relative()) value = base / value;
+        } catch (const std::runtime_error& e) {
+            return "cannot read path for " + std::string(key) + " (" + e.what() + ")";
+        }
         if (key == "exefs") l.exefs = value;
         else if (key == "romfs") l.romfs = value;
-        else if (key.starts_with("aoc.")) {
-            if (auto tid = parse_title_id(key.substr(4))) l.aoc.emplace_back(*tid, value);
+        else {
+            const auto existing = std::find_if(l.aoc.begin(), l.aoc.end(), [&](const auto& entry) {
+                return entry.first == *tid;
+            });
+            if (existing == l.aoc.end()) l.aoc.emplace_back(*tid, value);
+            else existing->second = value;
         }
-    }
+        return {};
+    });
+    if (!error.empty()) return std::nullopt;
     if (l.exefs.empty() || l.romfs.empty()) {
         error = "layout.txt in " + qilin::utf8_path(folder) + " names no exefs or romfs.";
         return std::nullopt;

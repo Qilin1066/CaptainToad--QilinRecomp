@@ -11,6 +11,1234 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-21
+
+- Inspect a portable replay ZIP directly and report its scene outcomes without unpacking it into the project.
+- Check bundle membership against the saved report and reject missing or unrelated files.
+- Reject ambiguous or nonportable archive member names and redirected member types.
+- Report compressed and uncompressed artifact sizes and enforce an optional read budget.
+- Validate archived artifact sizes, screenshot counts, and required screenshot indexes before reading capture contents.
+- Revalidate archived capture contents in temporary staging and detect valid replacement images that disagree with the index.
+- Allow archive checks to require every recorded scene to have passed.
+
+- Preview minimal or byte-limited profile copies with file counts and size before a replay starts.
+- Package a saved replay report with its verified capture artifacts in a portable ZIP.
+- Bundle a selected subset of replay scenes and exclude starting profiles and saves.
+- Preview bundle membership and enforce an uncompressed size budget before publication.
+- Use stable archive ordering, timestamps, and file modes so identical inputs yield identical ZIPs.
+- Publish complete bundles atomically without replacing an existing archive.
+- Check that artifact identities and sizes stay stable while data is streamed into the bundle.
+
+- Copy only save, recovery, import and settings state when a replay uses a minimal starting profile.
+- Enforce a per-repeat starting-profile byte budget before staging and while copying files.
+- Keep auxiliary profile data and old logs out of minimal replay copies.
+- Reject redirected and special filesystem entries during guarded profile copies.
+
+- Compare saved replay reports and identify missing, newly failing, and regressed scenes.
+- Compare repeat coverage between baseline and candidate replay reports.
+- Measure median replay duration changes and enforce an optional slowdown budget.
+- Compare archived picture hashes for corresponding repeats with bounded frame details.
+- Verify both sets of saved artifacts as part of a replay report comparison.
+- Filter replay report comparisons to explicitly selected scenes.
+
+- Check required device names while retaining the full device inventory for troubleshooting.
+- Check the active SDL video or audio driver against a required driver.
+- Validate advertised sample rates and channel counts for named or available sound outputs.
+- Check that a controller supports every requested mapping, motion, rumble, or touchpad capability.
+
+- Inventory ExeFS, RomFS, and listed add-on folders without opening their file contents.
+- Report file, directory, empty-file, and byte totals for each game layout root.
+- Count redirected and special entries separately and avoid descending through redirected directories.
+- Verify caller-selected RomFS resource paths and report their sizes.
+- Report missing roots, inaccessible scans, and invalid or redirected resource paths together in layout checks.
+
+- Compare aligned PCM16 windows starting at different sample-frame positions.
+- Report the left and right positions of changed audio frames and bounded per-channel sample details.
+- Count changed audio frames and samples and report the largest above-threshold sample delta.
+- Apply an overall changed-audio-frame budget after per-sample amplitude tolerance.
+- Measure per-channel interior silence gaps independently of leading and trailing silence.
+- Check per-channel silence and full-scale samples against explicit audio budgets.
+
+- Summarize announced and actual replay completion frames from runtime logs.
+- Count capture waits, longest reported wait, missing readbacks, skipped pictures, and screenshot budget failures.
+- Summarize runtime stub call counts and identify incomplete stub reports.
+- Process long logs with bounded line and event detail memory.
+- Attach per-repeat runtime log diagnostics to live and saved replay reports.
+- Allow replay checks to require a clean runtime completion marker and no unfinished script lines or capture failures.
+
+- Limit the number of PNGs written during a replay capture.
+- Limit cumulative encoded screenshot bytes before starting an over-budget image.
+- Apply screenshot budgets from native startup flags, environment variables, and the replay checker.
+- Preserve published screenshots and continue recording picture hashes after a screenshot budget is exhausted.
+- Account for successfully published screenshots only and avoid charging duplicate names within a frame.
+
+- Export live replay scene results as JUnit XML with duration and outcome totals.
+- Export saved artifact verification as separate JUnit cases from scene execution.
+- Preserve skipped-scene reasons and failure diagnostics in valid XML text.
+- Stage JUnit reports before publication and reject an existing destination.
+- Verify each saved artifact belongs to its specific replay repeat and reject invalid run durations.
+
+- Run repeat captures concurrently within each replay scene using isolated profiles and outputs.
+- Bound the number of queued replay workers and keep reports and canonical capture selection in numerical repeat order.
+- Cancel active replay processes promptly on interruption and avoid publishing their unfinished captures.
+- Show the effective replay concurrency in dry-run and completed JSON reports.
+
+- Store the encoded PNG size and CRC-32 with indexed screenshot captures.
+- Calculate whole-file checksums while streaming single PNGs without buffering an additional full image.
+- Detect a same-size replacement PNG when verifying a saved capture index.
+- Continue reading earlier screenshot indexes that lack encoded checksums.
+- Generate contact sheets in recorded frame order using a validated screenshot index.
+
+- Show which save import will be used when a previous queued copy survives an interrupted operation.
+- Expose all save-import staging paths and their validation reasons in optional queue diagnostics.
+- Distinguish an incomplete incoming copy from a save that is ready to import, even if its payload already validates.
+- Report import staging obstructions without mutating the profile or creating its lock.
+- Create a single PNG contact sheet from a replay capture folder.
+- Allow an ordered subset of named screenshots and report every placement in pixel coordinates.
+- Fit screenshots to configurable tiles while preserving aspect ratio and avoiding unintended enlargement.
+- Composite transparent screenshot pixels against the chosen sheet background.
+- Validate sheet dimensions and publish only a complete contact sheet without replacing an existing file.
+
+- Merge partial settings files over an existing profile without resetting omitted values.
+- Apply multiple settings overlays in command-line order, including older UTF-16 files.
+- Validate cross-setting constraints against inherited values before publishing a merged profile.
+- Preview which fields a settings merge would change without writing its destination.
+- Publish a merged settings copy atomically into a new file and preserve all source profiles.
+
+- Preview fully resolved runtime settings from built-in defaults or an explicit profile without launching.
+- Show each value's profile baseline and its winning command-line or environment override.
+- Filter a settings preview by section or by changed values.
+- Provide an environment-free settings preview for repeatable checks.
+- Emit a complete, parseable INI for effective settings and reject incomplete exports when an override is invalid.
+- Read runtime setting overrides through a shared Unicode-aware environment path in the preview and the host loop.
+
+- Search terminal control inventories by control and binding names or labels.
+- Filter binding inventories to keyboard or controller inputs, including required-binding checks for the selected type.
+- Look up which controls use a given key or pad button.
+- Group shared bindings and identify each control using that physical input.
+- Make shared control assignments fail under an explicit strict option.
+
+- Return specific save validation errors before queueing a rejected file, preserving the existing import.
+- Explain why a committed save could not be exported without creating a destination.
+- Preview whether interrupted save recovery would install a pending save or restore the previous copy.
+- Report abandoned temporary save copies and obstructions in read-only profile inspection.
+- Share staging path inspection and recovery decisions between the profile preview and actual save recovery.
+
+- Distinguish missing, unreadable, oversized, malformed, truncated, and checksum-invalid save files.
+- Preserve readable save header metadata for diagnostics even when its payload fails validation.
+- Expose stable save validation reasons, observed size, and available header fields in command output.
+- Identify which input failed and why when comparing save files.
+- Report the committed save's validation reason when inspecting a profile.
+- Report individual validation reasons for damaged backups in the JSON inventory.
+
+- Approve canonical scene screenshot folders together with their picture hashes.
+- Verify approved PNGs, required names, and optional screenshot indexes again after staging while excluding unrelated files.
+- Expose screenshot approval counts and destinations in dry-run and JSON reports.
+- Compare each new replay repeat against its approved screenshot folder and retain mismatched captures for inspection.
+- Support per-channel and per-screenshot pixel tolerances when comparing to approved images.
+- Preview expected screenshot folders before launch and reject baseline paths that alias run output.
+
+- Compare two screenshot output directories by filename and report images missing from either side.
+- Select individual PNG names within a folder comparison while still requiring them in both folders.
+- Report an aggregate changed-pixel budget across a screenshot folder comparison.
+- Continue comparing other screenshots after an invalid image and put failures first in bounded details.
+
+- Add an opt-in runtime screenshot index through the startup CLI and environment.
+- Record each successfully published screenshot's frame, dimensions, picture hash, and naming mode.
+- Reserve new screenshot indexes without overwriting an earlier capture index or its picture hash log.
+- Have the replay runner request and expose a screenshot index for each repeat.
+- Check screenshot index coverage, line format, dimensions, and agreement with recorded picture hashes.
+- Carry the screenshot index requirement into portable replay reports and recheck it during inspection.
+
+- Declare named PNG captures as replay scene requirements and enable capture automatically when required.
+- Flag missing and unreachable named screenshot requirements in scene lint.
+- Check required named captures against their scheduled picture dimensions when the frame can be resolved statically.
+- Carry named screenshot requirements into saved replay reports so relocated captures can be verified.
+
+- Compare the decoded pixels of two replay screenshots instead of relying on picture hashes alone.
+- Decode RGB and RGBA PNG captures using all five supported row filters.
+- Compare selected screenshot regions while reporting change coordinates in the original images.
+- Report the changed-pixel fraction, affected bounds, and per-channel difference statistics.
+- Allow screenshot comparisons to ignore alpha, small channel changes, or a specified number of changed pixels.
+- Write a separate PNG highlighting differing pixels while preserving an existing destination.
+- Validate screenshot data before comparison and use temporary spooled storage for large decoded captures.
+- Report mismatched screenshot dimensions before trying to align the pixels.
+
+- Resolve the data profile in a read-only command before starting the game or taking its lock.
+- Identify whether the data folder came from the launch argument, a profile environment variable, or the platform default.
+- Report expected paths for settings, saves, logs, screenshots, and pipeline files, and detect an obstructed profile path.
+- Report the slowest individual replay frames for a selected timing column.
+- Compare timing samples by exact frame number and report ranked increases and average paired changes.
+- Enforce a per-frame timing regression ceiling and identify the worst offending frame.
+- Distinguish unavailable timing samples from zeros in per-frame comparisons and require comparable coverage for budgets.
+
+- Inspect pipeline manifests for duplicate programs, states, and draws and report entries that are never referenced.
+- Check whether each pipeline manifest shader reference is present in the supplied pack index.
+- Check manifest shader stage slots against each record's stage header without decoding shader code.
+- Merge multiple pipeline manifests while preserving first-use order and remapping duplicate entries.
+- Validate every input before writing a merged manifest and preserve an existing destination.
+
+- Inspect driver-cache files and pipeline journals without opening a Vulkan device.
+- Report driver-cache wrapper versions, stored sizes, payload sizes, and adapter metadata.
+- Describe a pipeline journal's intact prefix, dynamic state capabilities, and rejected records without rewriting it.
+- Retry incomplete Vulkan cache reads and preserve the previous complete cache when retries remain incomplete.
+
+- Validate a shader-pack index directly from the terminal without starting Vulkan or the game.
+- Check shader-pack records one at a time without filling the renderer's shader cache.
+- Report shader stages, byte totals, record sizes, and limited malformed or unreadable record offsets.
+- Preview shader pack freshness, input counts and job reuse without creating files or downloading a translator.
+- Explain shader cache misses by build input, pack identity, and stamp condition.
+- Force shader translation to rerun while retaining a compatible extracted job cache.
+- Publish the shader pack and its build stamp together with rollback to the previous pair on failure.
+- Reject invalid thread counts before invoking shader tooling.
+
+- Target a specific texture mip and array layer in a render dump request.
+- Report invalid watch, mark, and texture dump selectors with the responsible environment setting.
+- Deduplicate repeated texture diagnostics and shared dump names before allocating readback resources.
+- Bound the total staged texture readback bytes per present and report requests skipped by the configured budget.
+- Release pending diagnostic readbacks if the renderer exits before writing a present's dumps.
+
+- Measure nearest-rank p95 and p99 times in the live rolling frame history.
+- Measure successive frame-interval changes while excluding transitions across presentation gaps.
+- Count intervals exceeding a configurable frame-time budget without changing averages or low-FPS calculations.
+- Show percentiles, interval changes, and frame-cap budget misses in the live frame-time overlay.
+- Scale the frame-time graph to recent performance and show the configured frame-cap target as a reference line.
+
+- Check committed Git trees for disallowed repository content independently of staged or working-tree files.
+- Report repository content violations and scan counts as JSON without including file excerpts.
+- Limit explicit inspections to selected repository-relative files or directories and report filters with no matches.
+- Reuse bounded immutable Git blob scanning for revision and index checks and avoid duplicate working-tree scans.
+
+- Queue the newest valid local save backup without guessing from file timestamps in shell scripts.
+- Select a local backup by its exact folder name or unique label and reject ambiguous or damaged choices.
+- Include a stable backup folder name in the structured backup listing and honor the empty-only queue guard when restoring.
+- Export just the canonical input mappings to a new settings file without carrying unrelated preferences.
+- Load alternate input mappings for one run with command-line precedence over the wide-path environment setting.
+- Keep runtime binding overrides out of the saved settings and display the effective mappings in the Controls tab.
+- Disable editing alternate mappings in the Controls tab while keeping its filtering available.
+- Identify the active bindings source when logging unknown keyboard names.
+- Emit structured per-function measurements and aggregate statistics from both benchmark modes.
+- Retain interrupted and invalid benchmark records in reports without counting those timings as measurements.
+- Reject incomplete or repeated benchmark protocol markers rather than silently accepting a partial record.
+- Compare saved benchmark reports with explicit coverage diagnostics for missing and renamed functions.
+- Apply independent total and per-function optimized timing regression budgets to matching benchmark reports.
+
+- Include save versions and declared, stored, and padded sizes for both files in structured comparisons.
+- Count changed save header and data bytes while excluding the derived checksum and storage padding.
+- List a bounded number of contiguous difference ranges in a validated save comparison.
+- Provide structured success and failure responses for queue, cancel, backup, and export save operations.
+- Guard queued imports under the profile lock so an empty-only queue request preserves ready and incomplete imports.
+- Report a blocked save profile lock in JSON while retaining its distinct exit status.
+
+- Save an optional versioned replay report alongside captures with scene outcomes and per-run artifact metadata.
+- Publish replay reports through staging and reject blocked report paths before starting a capture.
+- Inspect saved scene results and counts after a replay output folder has been moved.
+- Verify recorded hash, PNG, WAV and timing artifacts against saved sizes, frame coverage and screenshot counts.
+- Reject redirected or invalid artifact paths during saved replay verification.
+
+- Expand selected replay scenes to include all prerequisites while preserving their configured order.
+- Preview replay launches and starting profiles without running the executable or touching the output folder.
+- Identify missing reused save folders, unavailable expected files, and obstructed output paths in replay plans.
+- Show effective replay timeouts and fixed or conditional end frames in the run plan.
+- Include prerequisites when listing selected scenes and exercise fresh save handoffs in the live-run test fixture.
+
+- List mapped and unmapped controllers without initializing a game window or Vulkan.
+- Include controller vendor and product identifiers, SDL mapping type, and whether the device is virtual.
+- Report controller touchpads, gyro, accelerometer and rumble capabilities when SDL can open the device.
+- Give identical controller names distinct labels and report capability-query failures per device.
+- Exercise controller discovery with duplicate gamepads and an unmapped virtual joystick on test machines without a Vulkan surface.
+- Preview each replay script instruction's player and scheduled frame from a standalone timeline command.
+- Match runtime ordering for absolute and relative replay starts and identify clamped frame requests.
+- Report earliest possible start frames for instructions whose schedules depend on a game mark or picture.
+- Detect replay instructions that can never start before the explicit or scripted end.
+- Check scene scripts and picture assertions against their effective end when strict schedule linting is selected.
+
+- List default or profile-specific control bindings with canonical input names in text and JSON.
+- Verify SDL keyboard names in the control inventory and distinguish unknown keys from usable inputs.
+- Filter the control inventory to unbound controls and fail checks for named controls that lack a usable input.
+
+- Inspect data profiles in a read-only command that requires neither a running game nor a folder lock.
+- Report committed save integrity, format, and logical and stored sizes alongside settings status.
+- Expose queued import and backup health in the profile report without consuming imports or modifying backups.
+- Identify empty profiles without creating save, settings, or lock files.
+- Search the Controls binding table by control labels, canonical names, and assigned keys or controller inputs.
+- Filter the Controls table to unbound rows and clear both filters in one action.
+- Keep a pending binding visible and suspend filter and reset actions while capturing input.
+
+- Measure each WAV channel's RMS amplitude and average sample value.
+- Locate the first and last above-threshold frames and count leading and trailing silence per WAV channel.
+- Set a minimum PCM16 amplitude for signal detection and require a chosen number of active channels.
+- Identify affected channels and sample values at the first differing WAV frame.
+- Allow an explicit per-sample PCM16 tolerance in saved WAV and live replay comparisons.
+- Check each repeat against its expected audio baseline so tolerance cannot hide drift through the first run.
+- Recheck WAV header metadata after reopening both recordings for comparison.
+
+- Validate a settings file or profile without opening the game or triggering automatic rewrites.
+- Report settings format versions, newer-format compatibility, and parser diagnostics in JSON.
+- Normalize readable settings to a new current-format file with atomic publication that preserves existing destinations.
+- Recover valid settings into a separate normalized file while reporting entries restored to defaults.
+- Compare loaded settings across different file versions while ignoring comments and equivalent syntax.
+- Filter settings comparisons by section and report changed keys and values in JSON.
+- Report missing picture frames independently on each side of a replay comparison.
+- Count changed hashes, dimensions, and color metadata separately for frames present in both replay captures.
+- Include bounded chronological per-frame difference details in text and JSON comparisons.
+- Compare mismatched picture logs by merging ordered frames without building full sets of their lines.
+
+- Identify the primary monitor and SDL video driver in structured device listings.
+- Report both full and usable monitor bounds, retaining coordinates for multi-monitor layouts.
+- Include per-display content scaling and both current and desktop monitor modes in JSON.
+- Use precise refresh-rate fractions for monitor mode reporting and retain diagnostics when display enumeration fails.
+
+- List distinct numbered choices for duplicate sound-device names while keeping saved unnumbered preferences compatible.
+- Report the current SDL audio driver and default playback device in JSON device inventory.
+- Include reported sample rate, channel count, and period size for each playback device in JSON inventory.
+- Distinguish sound backend startup failures from an empty device list and return the backend error.
+- Approve canonical timing CSVs alongside picture baselines with staged publication.
+- Preview timing approval without writing and validate that its CSV covers all captured pictures before publication.
+- Reject a timing baseline destination linked to its own source so approval cannot overwrite its input.
+
+- Apply repeatable absolute timing budgets on each live replay run.
+- Compare each live replay against the saved timing CSV for its scene, with frame coverage and timing and counter deltas in the report.
+- Enforce timing and counter regression budgets independently for every repeat of a live replay.
+- Preserve new captures for diagnosis when an expected timing file is missing and reject baselines that alias an output file.
+
+- Validate every PNG screenshot chunk checksum while reading it in bounded blocks.
+- Reject nonconsecutive PNG image-data chunks in replay screenshots.
+- Validate compressed RGB and RGBA screenshot data, including complete streams and the declared image dimensions.
+- Reject invalid scanline filters in replay screenshots produced in the runtime PNG formats.
+
+- Add a structured course audit with missing archives, conflicting selectors, and affected course details.
+- Summarize audited course counts by season and type, including unnamed seasons and unique matched archives.
+- Report archive copies across StageData roots and optionally fail when a selected archive exists in multiple roots.
+
+- Skip optional renderer texture dumps after a recoverable readback allocation failure, keeping game rendering available.
+- Set repeatable absolute timing ceilings for saved captures, including peak frame time and selected percentiles.
+- Check timing regressions for selected metrics and statistics against the matching baseline frames.
+- Limit regressions in command submissions and synchronization counts with repeatable counter budgets.
+- Report each exceeded or unavailable budget measurement in structured timing results.
+
+- Give GPUs with identical driver names stable numbered selections while accepting previously saved GPU preferences.
+- Include the automatic GPU choice and its Vulkan API version in JSON device listings.
+- Stream alpha-preserving texture-dump PNGs through the shared encoder with bounded encoder buffers.
+- Verify decoded texture-dump pixels and alpha on native Vulkan with synthetic textures and a Unicode output path.
+
+- F9 screenshots can be saved in a folder selected for one launch.
+- Manual screenshots publish a new file without replacing an existing capture.
+
+- A standalone export command copies a validated committed save to a new file.
+- Save exports preserve an existing destination and publish one complete copy even when exports race.
+
+- Desktop launches can select a data folder on the command line ahead of both environment overrides.
+- The hostless executable accepts the same profile argument and holds its normal lock in the selected folder.
+
+- Manual save backups can have filename-safe labels, including Unicode text.
+- The save import menu shows the player's backup labels and retains them on repeated copies.
+- Backup listing resolves same-timestamp ties by numeric copy sequence.
+- The machine-readable backup inventory includes each copy's label.
+
+- Game layout JSON reports module-specific validation results and errors.
+- Game layout JSON lists add-on title IDs and reports the result of each add-on folder check.
+- Replay approval refuses a capture that omits any explicitly checked frame, including periodic selections.
+- Replay approval evaluates the scene's picture requirements before replacing a baseline.
+- Scene lint reports picture selectors that can never be reached within the configured frame range.
+- A replay baseline approval can be previewed without creating or writing its destination.
+- Replay baseline approval reports planned or published files and errors as JSON.
+
+- Save comparisons can return the first differing offset and distinguish storage equality from data equality in JSON.
+- The save import queue can report ready, incomplete or empty as JSON without creating the data folder.
+- Backup listings can report each stored copy's file size and validation result as JSON.
+
+- Game layout checks can produce JSON with resolved paths, shader pack metadata and all detected problems.
+- Device inventories can emit JSON names and report unavailable device classes in the same format.
+- Save validation can return version and size metadata as JSON.
+- Replay script validation can return an instruction count or parser error as JSON.
+
+- Timing reports record the full selected frame coverage, including gaps.
+- Saved timing comparisons can enforce a p95 budget only when both captures cover the same selected frames.
+- Saved timing comparisons report submission and synchronization count changes separately from durations.
+
+- Players can override Vsync for a single launch from the command line or environment.
+- The window focus pause preference can be overridden for one launch.
+- The audio queue latency can be set for a single run without editing settings.
+- Replay timing reports include the change between consecutive frame intervals and omit pauses and gaps.
+
+- The game executable can start GPU profiling and write a timing CSV chosen on the command line.
+- GPU profiling can be disabled for a single launch even when it is enabled in the environment.
+
+- The save check reports the version, declared data size and stored file size.
+- A standalone command compares validated save files and folders and distinguishes padding changes from changes to save data.
+- Save comparisons report the first differing offset within declared save data.
+- Replay screenshot checks verify the PNG header checksum and require an image-data chunk.
+- Screenshot validation detects out-of-bounds PNG chunks and reports an invalid capture instead of a zero count.
+
+- The in-game save import list includes local backups alongside emulator saves.
+- Local backup choices check save data and identify damaged backups before they can be queued.
+- A local backup can be queued for startup while preserving both the chosen copy and the save it replaces.
+
+- A native integration test validates complete and truncated synthetic module layouts without game files.
+- A native startup test covers invalid capture options and a blocked headless data folder.
+- A headless Vulkan integration test runs a synthetic replay twice and verifies its picture hashes, screenshots and timing counters.
+
+- The executable lists available graphics devices without opening game data.
+- A standalone display inventory reports selectable monitor names without creating a game window.
+- A standalone playback-device inventory prints the names accepted by the sound-device setting.
+
+- Course archive checks can include additional StageData directories, including add-on locations.
+- Course archive listings can show full paths to every matching copy.
+- Repeated archive roots and identical filenames across roots do not inflate archive counts.
+
+- Replay launch options are validated before the runtime opens the game data folder.
+- A busy data folder stops a headless capture or scripted replay without opening a modal warning.
+- Replay frame-selector arguments report a missing screenshot or hash destination before launch.
+
+- Players can choose a named display or the primary display for one launch.
+- The graphics device can be selected by name for one run, with automatic selection available.
+- The playback device can be selected by name for one run, with the system default available.
+- The settings menu identifies launch device overrides while continuing to save the player's preferences.
+
+- Saved WAV files can be summarized without launching a replay, with duration and per-channel peak, nonzero and full-scale sample counts.
+- A standalone WAV check can require a nonzero signal.
+- Replay runs can require a nonzero signal, report channel levels and retain their WAVs for diagnosis.
+- WAV validation rejects recordings whose data chunk ends partway through a sample frame.
+
+- Players can set the launch window size or headless capture size with a command-line override.
+- Invalid window-size arguments are reported before opening the game data folder.
+- The replay runner can set one capture size across all selected scenes and repeats.
+
+- Course listings can filter by one or more season IDs.
+- Course listings can search for part of a stage name with Unicode case folding.
+- Course selector checks report competing course IDs, season-stage pairs and names across the full list.
+
+- Replay screenshot validation identifies incomplete PNG files and retains the affected capture for diagnosis.
+- A frame-selected capture must have a numbered PNG with the same dimensions as its recorded picture.
+- Replay JSON reports the number of screenshots published per run.
+- Timing reports summarize command-buffer submissions and synchronization counts over the same selected frames.
+- Timing CSV validation rejects malformed counters, missing columns in data rows and nondecimal frame identifiers.
+
+- Renderer texture and shader diagnostic dumps support Unicode output directories.
+- RGBA texture dumps publish complete PNG files while preserving a blocked destination.
+- Shader trace dumps publish atomically, report write errors and track program IDs separately from stage numbers.
+- Depth diagnostics show nonfinite samples in magenta and report the range of finite samples.
+- A replay keeps both the named and numbered PNG when its script and frame selector request the same picture.
+
+- The renderer resumes wall, game and flip interval measurement with a fresh baseline after a pause.
+- Renderer summaries include flip timing and omit unavailable intervals from percentile and jitter calculations.
+- Timing capture reports destinations that cannot be written and keeps profiling in the log.
+- Replay tooling can summarize a saved timing CSV without starting the game.
+- Saved timing captures can be compared with percentile deltas and a wall-time regression budget.
+- Replay timing validation checks that captured pictures have timing rows even outside the summary range.
+- Builds with a display and without an in-game settings menu still apply configured controllers, input thresholds and rumble strength.
+
+- Guest save creation reserves its destination exclusively and sizes the open file before reporting success.
+- Replay runs can keep the renderer timing CSV for every run and archive a canonical copy.
+- Replay timing reports summarize selected frames and omit interval values that were unavailable.
+- A replay can fail when its wall-time 95th percentile exceeds an explicit budget.
+- Missing or malformed timing captures produce a replay failure with the row or output problem identified.
+
+- Successful save writes are visible through other handles on the working copy before a commit.
+- Explicit save flushes synchronize the working file to storage.
+- A failed save write or flush prevents the working copy from replacing the last committed save.
+
+- The command line can make a separate backup of the committed save without changing the import queue.
+- The command line lists restorable backup files, newest first, and skips incomplete backup folders.
+
+- A save file can be queued for the next launch from the command line under the game data folder lock.
+- The command line can report whether a save import is queued, incomplete or empty.
+- The command line can clear a queued or incomplete save import while leaving the current save in place.
+- The runtime applies queued save imports before starting the guest in hostless builds.
+
+- Players can select and queue an individual save file from the settings menu, alongside emulator saves.
+- A selected save is checked before replacing a queued import, and files in the staging folder are preserved.
+- The game executable can check an individual save file or save folder without starting the game.
+
+- Players can swap movement between the left and right analogue sticks on dual-stick controllers.
+- Stick response curves adjust partial movement while keeping the dead zone, direction and full travel intact.
+
+- A game layout can name a shader pack in a custom location, with relative paths resolved from the game folder.
+- Layout validation identifies a missing ExeFS folder or a file in its place.
+- Automatic game discovery offers malformed layout files for diagnosis alongside incomplete game folders.
+- Startup diagnoses truncated module segments before mapping the module into guest memory.
+
+- Replay runs can capture screenshots at selected frames without adding shot commands to a scene script.
+- Replay runs can compare recorded audio against an approved WAV and report the first frame that differs.
+- Baseline approval can publish valid audio recordings and picture hashes together.
+- A replay that requests audio but records none clears its obsolete WAV so later approval cannot use an older recording.
+
+- Game folder checks can verify that installed ExeFS module headers match the build and that their segment ranges fit.
+- Game folder checks can verify each configured add-on title and folder.
+- A single game folder check reports module, add-on and shader pack problems together.
+- Add-on enumeration includes only configured folders that exist.
+- The runtime refuses unsupported add-on indexes even if a layout lists them.
+
+- Course listings can show the actual archive filenames in text mode.
+- Course archive checks report named stages with no matching files and return a failure status for automation.
+- Archive matching assigns shared filename prefixes to the most specific course.
+- Stage listings reject malformed course, season and stage IDs before selecting or displaying courses.
+
+- Replay tools can run, inspect, validate and bless an alternate scene definition without editing the built-in suite.
+- Scenes can load a separate UTF-8 script relative to their definition file and archive the script with the run.
+- Scene listing and validation can emit JSON, and scene listing can select particular names.
+- Replay validation catches an empty suite and picture requirements that extend past a scene's end.
+
+- Touchscreen input now uses the game picture directly, including its placement on high-DPI and letterboxed windows.
+- The first active finger owns the gesture, and brief taps remain available until the game samples them.
+- New touch gestures start with a zero time delta, including when control passes from a finger to the mouse.
+
+- Controller setup finds eligible controllers past gaps in the ports and selects an available controller.
+- Reassigning controller slots or replacing the input source clears stale buttons while preserving the sample counters.
+- Disconnecting or reassigning a controller stops its previous rumble, and a disconnected controller ignores rumble until it reconnects.
+- Motion and vibration requests return no handles for unsupported controller styles.
+- Controller state and device queries check guest buffer ranges before reading or writing data.
+- Concurrent settings tests reserve private directories to keep fixtures independent across builds.
+
+- The game can record audio to a WAV path chosen on the command line, overriding the environment for that run.
+
+- Saved WAVs and replay output folders can be compared directly, including a JSON report of audio differences.
+- Repeated replay runs keep a canonical screenshot folder and include individual screenshot paths in JSON reports.
+
+- Replay checks can capture the final mix as a WAV for each scene and keep each recording from repeated runs.
+- Replay checks report missing, empty or truncated audio captures and include valid audio details in JSON reports.
+- Repeated replays compare audio samples and report the first differing audio frame even when every picture matches.
+
+- WAV captures finalize their last samples when the window closes, a replay ends, or the guest exits.
+- A recording closes when the audio output changes channel layout or sample rate, keeping the WAV in one format.
+- The log reports when an audio capture cannot write or finalize its WAV file.
+- Concurrent audio tracing respects the same 4,000-line limit across all threads.
+
+- Circular stick response also applies to keyboard diagonals and mixed remapped inputs.
+
+- Temporal upscaling uses the replay frame interval, independent of how quickly the host renders.
+- Temporal upscaling clears its history after a long pause in live play.
+
+- Frame-time samples resume after the first new picture, so time spent paused stays out of the performance overlay.
+
+- The game can subscribe to operation and performance mode notifications independently.
+- Rapid dock changes retain the newest notification when the guest's queue fills.
+
+- The game executable can validate a replay script without starting the game or opening a window.
+
+- Replay scripts and end frames can be selected on the command line, with command-line values taking precedence.
+- Picture hash output, screenshots and their frame selectors can be configured directly on the replay command line.
+- Account enumeration validates its outputs before returning the local user.
+- Opening a user checks that the caller can receive the account handle.
+- Reading a user ID supports an overlapping input handle and destination.
+- Clock and calendar calls validate the guest's output ranges before writing.
+- Add-on enumeration returns zero results when the guest supplies no output buffer.
+
+- Save commits and guest renames share the platform's exclusive rename operation where available.
+- Guest space queries report the volume's capacity and the capacity available for writes through the mount.
+- Guest file opens reject unsupported modes before opening a host file.
+- Guest directory opens reject unsupported flags and require an entry type.
+- Individual control bindings can be restored to their positional defaults from the settings menu.
+- Binding the same input again preserves its position and spelling in the control's list.
+
+- Unmounting closes that mount's file and directory handles after outstanding reads finish, so old handles cannot reach a new working save.
+
+- Guest directory handles report their total entries without moving the read cursor.
+- Directory listings can omit file sizes when the guest only requests names and types.
+- Guest file renames keep the source and destination inside the original writable mount and preserve existing destinations.
+- Guest directory renames keep the directory's children and protect the mounted save root.
+- The guest can delete empty save directories while preserving nonempty ones.
+
+- PNG-only replay captures skip the picture hash unless a file or script requests it.
+- Replay scheduling checks for a screenshot without copying its name on the game thread.
+
+- Replays return a failure status when a requested picture cannot be read back.
+- Failed screenshot or hash writes are reported in the replay's final exit status.
+- A replay scene that cannot launch or publish its results no longer prevents independent scenes from running.
+
+- An optional window focus setting pauses gameplay and sound while the game is in the background.
+- Replay runs offer JSON reports with each scene's result, exit codes, timings and output paths.
+
+- The POSIX launcher stops and reaps abandoned build tools when their process handles are released.
+- The macOS launcher wakes when a child process exits instead of waiting for the remainder of its polling interval.
+
+- Screenshot files are written in the background so PNG encoding and disk writes do not hold up the game window.
+- NVN device capabilities use an indexed table without per-query tree lookups.
+- NVN timestamp conversion saturates when the result exceeds the nanosecond counter range.
+
+- A replacement motion controller starts a fresh sensor clock and orientation in its player's slot.
+- Mouse camera input follows the same release and focus rules as the rest of gameplay input when leaving settings.
+
+- Raising the frame queue limit releases a waiting game frame immediately.
+- The display releases borrowed GPU images safely and can redraw after the renderer detaches.
+
+- The layout check can require a readable, nonempty shader index before launching the game.
+
+- Release, replay and benchmark publishers reject duplicate or overlapping staged outputs before replacing files.
+- A failed release rollback still restores the other outputs and retains the previous files that couldn't be moved.
+
+- Opening and closing settings without edits preserves the existing settings file.
+- Quitting retries any settings edit that could not be saved earlier in the session.
+- POSIX launcher faults report the signal and build directly, without waiting for the standard I/O locks.
+- POSIX runtime faults write the host instruction and guest registers directly to the game log and console.
+- Runtime crash reports identify the platform signal or exception code.
+
+- The controller's analogue dead zone can be adjusted for movement, camera, motion aiming and the touch pointer.
+- Circular stick response keeps diagonal travel within a circle and applies the same dead zone in every direction.
+
+- The course listing accepts the same course ID, season-stage and name selectors as the game's start-stage option.
+- The course listing can filter both text and JSON output by multiple course types.
+
+- Sound playback clears queued samples when settings pauses the game and carries the paused state across output device changes.
+- The game audio mixer stops rendering during a settings pause and resumes without treating it as an underrun.
+- Concurrent manual and automatic audio renders use separate channel conversion buffers.
+
+- Save import completion is reported even after the import dialog closes, and quitting waits for a requested queue update.
+- Quitting through settings saves the current visit once.
+
+- Opening settings parks gameplay at the next frame boundary while keeping the last picture visible under the menu.
+- Resuming from settings restarts the simulation clock without catching up on time spent paused.
+- Settings remains available during startup if the game has yet to reach its frame boundary.
+
+- Replays advance past a rejected render target without recording the previous picture under a new frame number.
+- Replay captures wait for the guest's scripted inputs when a rendered picture arrives before the frame notification.
+- Sparse replay captures only synchronize simulation at requested frames and completion.
+- Replay comparisons offer structured JSON results for automation.
+
+- Unfocused game input suppresses both finger touches and the controller's touch pointer.
+- Motion capture drops repeated, out-of-order and nonfinite readings without moving the sensor clock backward.
+- A controller with motion sensors keeps control of its orientation while its readings are delayed.
+- Empty vibration loops and out-of-range seeks cannot leave playback repeating a single sample.
+- The motors treat all nonfinite amplitudes as silence.
+- Frame pacing rechecks the steady clock after coarse waits and keeps long waits within the host timer's range.
+
+- NVN procedure lookups use separate storage from driver outputs, so a first call cannot overwrite vertex format or state values.
+- NVN procedure lookup shares its cache across threads without holding the lock through calls into the guest driver.
+- Buffer bindings use the available bytes in their GPU mapping, and uniform updates stay inside their mapped destination.
+- Indexed and indirect draws check that their index data and argument records fit before recording work.
+- Adjacent GPU ranges backed by contiguous bytes can be read as one span.
+
+- Hostless runs lock the same data folder as windowed runs before opening logs or save data.
+- POSIX data locks verify that the opened file is regular and release the handle before retrying.
+
+- Replay scripts accept spaces around coordinate commas in the game and the validation tool.
+- Replay coordinates use locale-independent decimal parsing without building temporary coordinate lists.
+- Capture selectors use a sorted range lookup after normalizing overlapping and adjacent frame ranges.
+
+- Crash-report log tails keep complete UTF-8 characters at the start of a clipped log.
+- An unreadable capture image leaves the other images and trace available in the crash report.
+- The Windows profiler records child output byte for byte and drains pending output when the child closes.
+- Sampling reuses a fixed stack buffer and retains the bytes read before a partial stack copy.
+- The profiler honors the requested stack depth, including the caller in a two-frame sample.
+- Profile reports sort tied samples consistently, and failed suspends release their thread records.
+
+- Screenshot readback handles a staging allocation failure without ending the game.
+- The UTC calendar handles dates before the Unix epoch and rejects invalid or unrepresentable dates.
+- Local clock conversion returns both instants in the repeated daylight-saving hour and rejects times skipped when the clocks move forward.
+- Replays report UTC calendar details consistently across host time zones.
+- Docking and undocking queue operation and performance notifications together, and an empty output pointer leaves the queue alone.
+
+- Vulkan image creation caches format limits for the current device, including unsupported combinations.
+- The renderer rejects oversized images before allocation and retries if the guest replaces the texture with a valid one.
+- Guest pixels are uploaded only to single-sample images that accept transfer writes.
+- When the renderer retires an image, it moves the image's cached views along with it.
+- CPU-visible readback checks the source image's extent and transfer capability before copying.
+- F9 saves the current game picture as a PNG under the data folder, after game post-processing and before display overlays.
+- Screenshots convert BGRA pixels to RGB in the correct channel order and report when a capture is unavailable.
+
+- Virtual GPU mappings preserve unaffected parts of a range when a caller remaps or unmaps its middle.
+- Mapping requests validate the entire batch before changing any ranges, and a recreated backing pool cannot inherit old mappings.
+- GPU memory pools respect the address-space limit and reject sizes that would wrap their backing address.
+- A mapped-pool flush marks the shared renderer texture once, including when several views alias it.
+
+- The mouse camera can require holding the middle button, which leaves ordinary pointer movement free for touch controls.
+- Command recording keeps its empty list inline and publishes only completed recordings.
+- A GPU submission resolves all command handles in one pass, preserving order and repeated lists.
+- The GPU work queue takes ownership of the resolved list vector, and empty lists add no renderer work.
+- Graphics diagnostics aggregate counters per submission with fewer atomic updates.
+
+- Windows keeps Unicode names intact in thread diagnostics, and Linux and Apple truncate long names at character boundaries.
+- The Windows timer requests 1 ms resolution once and pairs the request with cleanup on normal teardown.
+- POSIX thread startup checks stack and detach attributes before launching a worker.
+- Windows releases any rounded reservation returned at a different address from the one requested.
+- Guest handles wrap below the mutex wait bit and skip IDs still in use.
+- A guest thread accepts a single start, even when callers start it concurrently.
+- Thread priority and ideal core can be read safely while another thread updates them.
+- Heap resizing is serialized, and asking for the current size leaves the memory map alone.
+- The kernel allocator checks rounding and alignment before reserving space, and empty memory map updates preserve surrounding pages.
+- A focus loss clears pending camera and controller input even if the window regains focus before the poll returns.
+
+- Mutex, condition-variable and address waiters have per-address FIFO queues, so waking one address leaves other queues untouched.
+- Event and thread notifications visit only their registered waiters, including handles that share the same event.
+- Arbitration updates use defined 32-bit arithmetic and leave the other wait queues intact when one thread times out.
+- Timed waits keep their requested deadline up to the clock's limit and honor cancellation when it arrives with the timeout.
+
+- IPC checks command headers, descriptors and argument lengths against the caller's message buffer.
+- IPC replies fit the caller's advertised capacity, including compact user buffers and the handles and padding in a domain response.
+- A session enters domain mode only once the reply can be written, and the native fixture covers both TIPC and CMIF request and reply paths.
+
+- The module loader reads raw segments directly into mapped memory and reuses scratch storage for compressed segments.
+- Startup checks the module header's text and read-only section sizes against the generated build before mapping it.
+- The runtime checks dispatch entries, relocation targets and reserved module ranges before using the generated tables.
+
+- The Controls menu offers separate camera axis inversion and camera stick sensitivity, with settings that take effect during play.
+- The mouse camera receives relative window motion and applies it once per logic step.
+- Camera motion accumulated while the menu is opening or the window loses focus is discarded, and touch-generated mouse events stay out of camera input.
+- A mouse sample with one invalid axis keeps its valid input, and camera deltas are transferred together between the host and game threads.
+
+- Host-call thunks publish immutable entries for concurrent dispatch while other threads register new names.
+- Host-call dispatch restores the caller's trace name when a handler unwinds, and existing symbol names can be looked up without allocating.
+- Fault descriptions and call traces use a function-symbol index that preserves the earliest alias at each address.
+- Backtraces check the full frame record before reading it, and call traces read values only from a readable range.
+- Call-trace filters trim their entries and validate numeric environment options.
+- Stub reporting reuses existing name keys and releases the recording lock before sorting and logging the snapshot.
+
+- Game discovery prefers a complete layout over partial copies and accepts complete layouts with custom ExeFS and RomFS names.
+- On iOS, an incomplete game folder keeps the discovery dialog open so the player can finish copying files and check again.
+- Windows layout files report drive-relative paths explicitly, and settings reads share the runtime's bounded regular-file reader.
+
+- Windows positional reads preserve the file stream's cursor while other reads share the handle.
+- Positional reads validate their byte range before touching the stream and distinguish short EOF reads from errors.
+- Save and content mounts reject invalid names before creating a working copy.
+- Filesystem metadata queries check the result buffer, and writes validate the option range before updating a file.
+- The save shutdown wait uses a timed lock instead of polling at millisecond intervals.
+
+- Resolution selection searches the full supported scale range and can go below native size to stay within the device's image limit.
+- Integer scaling falls back to a safe fractional size when no whole factor fits and reports when the requested factor was reduced.
+- Display, texture-pool, scene and shadow sizes stay within their numeric ranges, including unusually large dimensions.
+- Camera interpolation leaves invalid or degenerate shot transitions on the current camera instead of writing a collapsed view matrix.
+- Exposure blending retains very small adaptation rates across multiple logic steps.
+
+- The benchmark generator publishes source, image, layout and size reports together and restores the previous set after a failed replacement.
+- Benchmark images zero the declared BSS range and apply relative relocations at their mapped addresses.
+- Benchmark names, selections, function lists and output paths are checked before publication, and generated labels are escaped as UTF-8.
+- The benchmark executable rejects invalid run arguments, mismatched image sizes and invalid function ranges before dispatch.
+- Timing uses a fallback Windows thread clock where cycle counting is unavailable and tracks the fastest batch without allocating during a timed call.
+
+- The course list reader reuses decoded shared containers and repeated strings and rejects pointers into the BYML header.
+- Course archive matches are reused across repeated stage names while each output row owns its archive list.
+- Course list output uses UTF-8 for redirected text and emits valid JSON or reports an error before writing it.
+
+- Camera history uses the scene capture rendered for each view and restarts when its source or output changes.
+- Camera reprojection accepts valid projections with small homogeneous scales and rejects unrepresentable matrices before passing them to the shader.
+- Motion diagnostics check transfer support before reading a GPU probe and reuse at most one probe per submission.
+- The temporal upscaler checks the requested output against the graphics device's image limit before allocating.
+
+- Motion fusion integrates the full gyroscope rotation over each sample, preserving the turn when sample intervals vary.
+- Small gyroscope increments use a polynomial rotation step and retain the calibrated accelerometer correction.
+
+- Guest presents apply the console's requested interval once, keeping the flip rate in step with the vsync event rate.
+- The pacing simulator exercises the same present policy as the runtime, including restarting after an unpaced interval.
+- Nonpositive frame caps use the default console timing and stable rates skip redundant fraction reduction in the ticker.
+
+- The display processes queued focus transitions in order and drops shortcut presses received while unfocused.
+- The menu sees focus as it was for each input event, including when focus changes twice in a single poll.
+- Touch events for another window stay out of the game window's event hook.
+
+- The launcher accepts a UTF-8 byte-order mark in the player kit version file.
+- Size-limited launcher metadata reads reject oversized files before accumulating their contents.
+- Log excerpts preserve lines written with CRLF or carriage-return progress updates and avoid starting in the middle of a UTF-8 code point.
+- Launcher flag expansion copies literal spans in one pass and leaves inserted text untouched.
+
+- Repeated screenshots of the same headless frame reuse the completed Vulkan readback.
+- Redrawing an uploaded frame keeps its GPU pixels and only uploads again after new CPU pixels arrive.
+- Display preparation and drawing use the same calculated viewport, and large screenshot buffers are released if result allocation fails.
+
+- The launcher checks dynamic rendering, synchronization2, graphics and compute queues, and swapchain support before starting a build.
+- Launcher graphics checks retry changing Vulkan device lists, keep dispatch functions local to the probe and release the temporary instance on every result.
+- Vulkan compatibility errors identify the missing requirement for each detected device.
+
+- Host audio keeps queued samples intact when submitted stereo data is invalid or queue allocation fails.
+- The adaptive audio buffer processes accumulated underruns in one update and respects its latency cap.
+- Host audio normalizes invalid latency and device periods before calculating queue limits or frame counts.
+- Audio telemetry samples queue counts and durations together while producers and callbacks are active.
+
+- The lifter reuses jump-table lookups for unchanged function ranges across analysis passes.
+- Jump-table decoding handles extended signed offsets and 64-bit table entries.
+- A jump-table compare must guard the load, and a table with a known size must fit entirely in the module image.
+- Jump-table fallback deduplicates candidate bases before reading them.
+
+- ABI analysis propagates changed register summaries through their callers without rescanning the whole call graph.
+- The lifter distinguishes a saved register from a stack store made after the register was overwritten.
+- Register localization reuses call patterns, tracks pending lines compactly and emits stores for the dirty registers directly.
+
+- The NSO statistics command validates its arguments and publishes complete UTF-8 reports without overwriting its input.
+- Statistics bucket vector operands correctly and account for undecoded words and trailing bytes.
+- Statistics reports sort equally frequent instructions consistently across modules.
+
+- Unwind parsing checks table counts, record bounds and augmentation lengths before reading pointers.
+- Encoded unwind integers must terminate within their frame record and fit the 64-bit module format.
+- The lifter accepts version 4 unwind records with 64-bit addresses and skips repeated references to one frame entry.
+
+- The runtime LZ4 decoder copies repeated matches in increasing blocks and uses a single fill for repeated bytes.
+- LZ4 length extensions are checked against the remaining output before copying.
+- The runtime NSO loader validates all segment ranges before writing and rejects overlapping output segments.
+- Module decoding and audio update parsing use the shared byte-range overlap check.
+
+- The Python NSO reader checks segment bounds and streams uncompressed data directly into the module image.
+- The lifter validates compressed segment size, runtime memory placement and MOD0 data before analysis.
+- Dynamic symbol reading uses the symbol count when available and checks that each name ends inside its string table.
+- Overlapping NSO relocation inventories keep each physical entry once, and partial relocation or initializer entries are rejected.
+- NSO files with empty unwind metadata load without treating the MOD0 header as unwind data.
+
+- Whole-module analysis indexes branch sites once and scans those sites as function ranges change.
+- Branch target promotion continues until the discovered function boundaries are complete.
+- Out-of-module calls no longer seed local functions, and unwind ranges cannot extend beyond the text segment.
+- Function lookup uses the sorted function list directly, and simple operand parsing avoids character-by-character scans.
+
+- Lifter output replacement retries transient Windows sharing conflicts.
+- A debug lift with an unmatched function offset preserves existing generated output.
+- Launcher object caching ignores temporary files left by an interrupted lift.
+
+- The lifter publishes changed C++ files and stamps through private sibling temporaries, preserving the previous output if a replacement fails.
+- Lifting uses UTF-8 for generated files and preserves unchanged compiler coverage reports.
+- Stale output cleanup handles bracketed folder names and preserves handwritten numbered C++ files.
+- Lift stamps separate same-named extra inputs, skip incomplete temporary files and detect missing outputs before reading their contents.
+- Lifter worker defaults follow process CPU availability and recover from malformed job overrides.
+- The lift command validates addresses, module identifiers and dispatch offsets before analysis, and keeps stamps separate from both input and generated files.
+- Generated C++ strings escape control bytes, and lift progress uses a monotonic clock.
+
+- Replay motion catch-up finds the most recent matching gyro and accelerometer inputs without rereading later frames.
+
+- Replay input sources remain valid across stop and restart and return neutral controls when stopped.
+- Replay clock users can read the published frame counter and mode without taking the capture lock.
+- Replay pad polls reuse unchanged state per player and refresh it when a mark or hash activates input.
+- Replay keeps touch, motion and pad inputs in separate active lists, with motion history limited to the readings a poll can return.
+- Replay capture skips a missing readback callback and clears stale setup errors after a successful start.
+
+- Shared file reads check the opened file type and return promptly for directories and named pipes.
+- Metadata reads reject oversized files before reading, reserve storage from the file size, and use larger transfer blocks.
+- Shared file reads preserve the caller's previous bytes if allocation fails.
+
+- Pipeline cache files load driver payloads directly from their validated input buffer.
+- Pipeline cache writes stage headers and driver data together without first copying the complete payload.
+- Pipeline journals compact duplicate entries while preserving the stored order and bytes of unique states.
+- New pipeline records append to the journal batch without a separate allocation per record.
+- Pipeline cache reads recover from allocation failure by starting with an empty cache.
+
+- Audio buffer size queries reject invalid shapes and arithmetic overflow for aux, circular and performance buffers.
+- Performance frame cursors validate entries and frame boundaries and keep the current frame when advancing fails.
+- Audio renderer initialization and device enumeration handle missing destination objects.
+
+- Automatic 32 kHz and 48 kHz audio renderers with matching frame durations can play together.
+- Mixed-rate audio interpolates across frame boundaries and returns to the remaining renderer's native rate when the faster stream stops.
+- Audio pacing waits for updates from renderers that can contribute to the current frame.
+- The audio frame pump checks for shutdown while waiting on a hurried frame.
+- Audio listener removal waits for callbacks to finish, and a second frame pump leaves the active listener in place.
+- Closing an already-closed audio renderer skips the closing callback.
+
+- Replay scheduler handoffs wake only the guest thread whose turn has arrived.
+- Replay timer cancellation removes the selected timer directly and preserves the order of equal deadlines.
+- Replay watchdogs report saved return addresses and read kernel wait details while holding the kernel lock.
+- Replay diagnostics accept a report request for frame zero and report renewed stalls after a recovery.
+
+- A live Display setting adjusts the settings menu and runtime overlays from 75% to 200%, alongside system display scaling.
+- Settings format 3 saves menu size while older settings files keep their current preferences.
+- Frame-time graphs and notice overlays adapt to narrower windows and larger menu sizes.
+- Settings tabs scroll horizontally when they do not fit, and confirmation text wraps within the window.
+
+- Linux launcher waits wake on child exit when the kernel provides process descriptors, with a polling fallback on older hosts.
+
+- Launcher cleanup preserves old files when the release inventory is invalid or unavailable.
+- Windows release inventory comparisons preserve paths with equivalent Unicode case and reject malformed UTF-8.
+- Cleanup skips a subtree when enumeration fails and reports the affected path.
+- Cleanup processes file and directory removals in a stable order and reports failed empty-directory removals.
+- Remembered disc migration retains records with embedded NULs and accepts a readable legacy path when the destination is damaged.
+
+- The sampler cache retires the least recently used sampler at capacity and keeps the renderer's stand-in.
+- Sampler cache keys reflect effective Vulkan state, sharing equivalent settings and ignoring unused comparison and border values.
+- Nonfinite sampler settings are normalized before creating a Vulkan sampler.
+
+- The renderer opens its next command buffer when work arrives and avoids empty submissions after a present.
+- Idle renderer waits respect the deadline for submitting work already recorded.
+- A game thread waiting for GPU work wakes the renderer so it can flush or check fences sooner.
+
+- Renderer timing counts each active submission slot once, including when GPU timestamps are unavailable.
+- Timing keeps pending frames until their late results arrive and writes CSV rows in frame order.
+- Renderer timing reports the final partial summary at shutdown.
+- Timing summaries reuse one fixed buffer for percentile calculations.
+- Renderer timing falls back to CPU timings when a timestamp query pool cannot be made, and clamps overflowing GPU durations.
+
+- CPU-visible texture readbacks track the GPU image that was written through texture replacement.
+- Repeated draws to one CPU-visible image queue it for readback once per GPU submission.
+- Rejected texture copies preserve CPU-visible texture backing.
+- Texture copies and clears outside the base mip leave its guest backing alone.
+- CPU-visible readback checks the size limit before computing the byte count and copies tight pitched rows together.
+
+- Desktop controller motion reuses polling and transfer buffers across frames.
+- Controller polling drains blocked motion without constructing a batch and keeps at most the newest 200 valid readings.
+- Replay motion can fill a caller-owned buffer across polls.
+- Six-axis sensor bursts reuse the connection state for the batch.
+- Switching input sources or re-enabling motion starts a fresh sensor clock and mouse anchor.
+- Six-axis sensor timing accepts zero as the first reading's timestamp.
+
+- Post processing grows its descriptor pools as new source views appear, keeping live source descriptors until retirement.
+- Retiring a post-processing view makes its descriptor slot available to later sources.
+- Post-processing output allocation waits only when replacing existing images, and one wait covers both passes.
+- Post processing creates sampling descriptors only for targets that it samples.
+- In-place FXAA allocates its scratch copy with only the usage flags it needs.
+- Post-processing passes skip incomplete frames before issuing GPU work.
+
+- Vibration graphs reuse their update order until a node or connection changes.
+- Vibration graph ordering uses an explicit stack and preserves feedback sampling order.
+- Vibration mixers and device sends reuse their buffers between updates.
+- Vibration playback clears the guest playing flag at the end of a file.
+- Loading missing or invalid vibration data stops the previous vibration.
+- Vibration sample decoding reuses the frequency steps shared by each octave.
+
+- Cancel interrupts active launcher recompiler, compiler and linker processes, including the compiler version probe.
+- Launcher build folder scans check for cancellation while enumerating their contents.
+- Launcher builds reject generated source paths that would share an object or block another object's output directory.
+- A blocked object cache skips per-source fingerprinting and cache writes while compilation proceeds.
+- Windows process waits return as soon as a build tool exits.
+
+- Guest filesystem calls check directory and file buffers before address calculations and keep the directory cursor on rejected reads.
+- Directory entries preserve complete UTF-8 characters and skip files too large for their signed size field.
+- Guest file writes reject unknown file sizes, and empty writes skip the seek and data copy.
+- Guest filesystem paths reject absent names and embedded NULs.
+
+- Save folder moves refuse occupied destinations, including empty directories.
+- Save commits detect genuine directory flush failures before publishing the staged copy.
+
+- Remounting preserves the previous working save until the replacement directory is in place.
+- A commit recovers a working save moved aside by an interrupted remount and can proceed when only a stale backup is obstructed.
+- Save copies reuse one transfer buffer, detect changes to the source and open staged files exclusively.
+- Save tree comparison indexes relative paths without sorting them.
+
+- Emulator save discovery accepts spaced NAND settings and resolves relative paths beside the configuration file.
+- Save discovery continues past malformed path settings and scans each configured root once.
+- Empty Ryujinx save indexes skip directory scans, and repeated save IDs are discarded.
+- Save labels handle dates outside the runtime clock's range without overflowing.
+
+- Renderer texture uploads validate guest storage and decoded sizes before allocating staging buffers.
+- Pitched texture uploads copy every layer and use one copy when rows are already tightly packed.
+- Decoded mip chains allocate the final upload buffer once and expose only a complete result.
+- Texture deswizzling walks each layer directly once every mip range has been validated.
+
+- Texture subregion transfers copy aligned interior tiles with fixed-size operations.
+- Texture subregion transfers compute slice and row addresses once and leave row and slice padding untouched.
+
+- CPU ASTC decoding writes full blocks directly into the destination and only copies clipped edges.
+- ASTC partitions reuse coefficients for the whole block.
+- ASTC interpolation prepares weight coordinates and expanded colors once per block.
+- ASTC bit reads stay inside the two words that make up a compressed block.
+
+- CPU BC texture decoding writes interior blocks directly into aligned image rows and keeps edge copies bounded.
+- BC texture decoding reuses block positions and output pitch calculations across each block row.
+
+- Replay runs sharing an output folder serialize scene execution so dependent scenes read their own run's saves.
+
+- Staged output publication serializes replacement and rollback across processes.
+- Android Python tool builds serialize dependency and Capstone work in a shared output folder.
+- Translator builds targeting the same release folder serialize compilation and checksum publication.
+
+- Frame-time summaries keep only the slowest one percent in scratch storage and preserve the reported averages and lows.
+
+- The stick pointer follows the actual presented picture, including letterboxing and per-axis window scaling.
+- Mouse input and the stick pointer share the same recorded picture rectangle.
+
+- The performance overlay updates its numerical summary eight times per second while keeping the frame-time plot live.
+
+- The host reuses the current monitor refresh rate between device events and periodically checks for missed changes.
+
+- Host controller selection finds the active remote and motion source in one pass without temporary allocations.
+- Controller activity timestamps stay valid near their upper limit.
+- A malformed accelerometer sample no longer poisons the remote's reference position.
+- Combined controller polling reuses the strength of the strongest stick while checking the other devices.
+
+- Blessing replay baselines publishes the selected scenes together and restores the previous files on failure.
+- Replay hash logs already ordered by frame skip the duplicate index and sort. Color counts compare by their numeric value.
+
+- Replay checks run against private data folders and publish the save, script, log, hashes and screenshots together.
+- Repeated replay checks publish their canonical log, hashes and save as one set.
+- Replay checks handle very large timeouts in platform-safe intervals and reject scene names reserved as Windows devices.
+
+- The settings menu updates restart notices only when an edit changes the effective configuration.
+- Changing only the language or speaker count no longer reapplies live settings before restart.
+- Repeated window dimensions and device image limits no longer trigger redundant engine updates.
+- Window focus changes update audio volume only when mute-on-focus-loss is enabled.
+
+- Display and Sound enumerate devices when their picker opens and refresh after device changes.
+- Binding capture only reads focused input and restores navigation when the newly assigned controller button is released.
+- Long lists of assigned inputs wrap within the Controls table.
+
+- Controller remapping checks held gamepad buttons directly and reads each bound keyboard code once per poll.
+- Controller remapping shares the resolved lookup for keys assigned to several actions and skips unavailable keyboard entries.
+
+- Pipeline prebuild skips worker creation for an empty queue and caps workers at the number of jobs.
+- Shader prebuild reserves index storage, skips absent stages and checks manifest entries supplied in memory.
+- Pipeline prebuild computes each program's input and output shape once and publishes its fallback table after planning.
+- Pipeline prebuild counts successful pipeline creation. A compute job already being compiled does not count as a skipped dispatch.
+
+- Single replay screenshots stream their PNG into the staged file without an image-sized output buffer.
+- Streamed PNGs group file writes into 64 KiB blocks.
+
+- Screenshot encoding computes PNG chunk checksums eight bytes at a time and produces the same file bytes.
+
+- Linux and macOS launcher commands validate the executable and working folder before opening existing logs.
+- The POSIX launcher opens both output logs before clearing either, rejects special files and uses a shared offset for aliased logs.
+- POSIX launcher child startup reports descriptor, directory and process-group setup errors.
+- Repeated environment overrides now use the final value on Linux and macOS, matching Windows.
+
+- Launcher updates and startup cleanup take the same filesystem lock across launcher processes.
+- Startup cleanup recognizes the generated update folder names and leaves neighboring folders with similar names alone.
+- Downloaded update archives are kept apart from the unpacking folders and recovery notes.
+
+- Controller and six-axis polling keep the newest samples in fixed-capacity buffers without per-poll history allocation.
+- Controller history records the mapping active when each sample was taken and maps each input once.
+- Supported controller IDs use a bounded slot mask, including lists containing only unrecognized IDs.
+- Disconnecting the first controller clears its cached button state immediately.
+
+- Disabling rumble, replacing the pad source or resetting the controller stops motors immediately.
+- Invalid motor amplitudes are clamped independently on each side.
+- The stick pointer ignores invalid axes and clears its transient input when controls or display modes change.
+- The touch screen starts a fresh gesture when control moves between a finger, stick pointer and mouse.
+- Nonfinite touch coordinates are ignored, and mouse gyro reanchors after losing focus or switching input.
+
+- Android builds check release and self-test APK alignment before replacing either output.
+- Android APK publication replaces the pair together and restores the previous files if either rename fails.
+- Android build versions use decimal numbering for leading zeroes and reject malformed or out-of-range release numbers.
+- The APK build reports missing SDK verification tools and device compiler configuration before starting compilation.
+
+- The Android Python builder publishes the launcher, extensions and Capstone library together after compilation.
+- Failed native Android Python builds preserve the previous tools and mark the command as failed.
+- The Capstone compiler cache distinguishes the ARM64 and x86-64 targets.
+
+- Android packaging and both build tools share the pinned NDK revision and toolchain checks.
+- The Android Python build validates its compiler and CMake toolchain before downloading dependencies.
+- Android dependency downloads use separate temporary files and retry a damaged cached archive in the same run.
+
+- Translator packages stage every selected platform and its licenses before replacing an earlier release.
+- The translator publisher restores the previous packages if publication fails and keeps recovery files if rollback is blocked.
+- Translator checksums include the already-published platforms when only a subset is rebuilt.
+- Translator publishing skips repeated platform requests and reports missing Android NDK files.
+
+- Refresh matching, VSync and variable-refresh changes reselect the display mode while fullscreen.
+- Rejected exclusive fullscreen modes fall back to borderless mode when available.
+- Fullscreen and monitor-move failures appear in the Display settings and the log.
+- Moving a fullscreen window waits for the necessary state changes and avoids toggling fullscreen when the selected display is already active.
+
+- Shader packs read their index in batches and skip sorting record ranges when they already follow file order.
+- Shader pack lookups parse records outside the shared file lock and reuse a single result across concurrent callers.
+- Shader packs remember malformed records and reserve binding storage from checked counts.
+
+- The alpha-test shader generator uses the same output checks and can verify its include without overwriting it.
+
+- Shader generators validate SPIR-V output before publishing includes and can run an optional validator.
+- GPU shader includes are published after compilation completes, and unchanged includes keep their timestamps.
+- The GPU and post-processing shader generators support checking generated files without rewriting them.
+- Shader compile failures report compiler output, and the post-processing generator detects conflicting array names.
+
+- New audio voices start from the queue slot named by the client.
+- Audio pitch conversion clamps before fixed-point rounding, and forever-looping or frequently flushed voices keep bounded counters.
+- Appending a wave with a negative sample start treats it as empty.
+- Aux setup checks ring alignment, capacity and separation before touching the supplied buffers.
+- Aux readers and writers keep ring access bounded when counters are inconsistent.
+- Sink setup checks its config, pointers and mix before claiming a slot.
+- Circular sink readback calculates availability without wrapping a 32-bit intermediate.
+
+- Circular audio sinks validate every channel before writing a sample.
+- Device and circular outputs clip large finite samples to PCM16 and turn nonfinite values into silence.
+
+- An invalid audio renderer update leaves the playing voices, mixes and other state intact.
+- Audio updates reject overlapping output buffers before writing a response.
+- Audio mixing reuses the submix order until the routing changes, with each depth calculated once.
+- The audio pump reuses the list of effects for each mix instead of scanning and sorting effects on every frame.
+
+- Each settings row shows the option or environment value that set it for this run.
+
+- The Windows sampler can look for short-lived threads more often through `--thread-refresh-ms` without refreshing modules at the same rate.
+
+- Settings parse mixed line endings without copying the entire UTF-8 file into a second stream.
+- Numeric settings and command-line volume share a check for complete decimal values.
+- Invalid programmatic display settings fall back to the normal frame rate, aspect and effect choices.
+- Saving settings keeps device names on one line and serializes only supported language codes.
+
+- The Windows sampler tracks reused thread IDs and closes handles as threads finish.
+- CPU totals exclude threads outside the sampling window and include process startup when sampling begins at launch.
+- The sampler grows its module list and filename buffer as needed, keeping module names intact for symbol lookup.
+- Long sampling sessions keep native-sized offsets into recorded stack frames.
+
+- The Windows sampler limits handle inheritance to the child's own input and output, and finishes even if a descendant keeps the sampled output pipe open.
+- Stack snapshots and their reads stay within the copied stack buffer when the stack begins partway through a page.
+
+- The Windows sampler validates numeric options, reports missing values and offers a help command.
+- The Windows sampler supports Unicode command arguments and report paths.
+- A sampling stop marker still leaves the configured child time limit active.
+- The sampler reports failed output writes and rejects output files that refer to the same destination.
+- A failed child launch leaves the previous sampler log intact.
+
+- Crash reports skip malformed capture names, including tick values that overflow.
+- Crash reports retain the interrupted capture directory when it has the same capture name as a TAR, and break timestamp ties by the capture's process.
+- Crash reports identify logs included as one-MiB excerpts.
+
+- The game executable has a `--check-layout` command that checks the extracted folder structure and reports the shader pack before starting the runtime.
+- The game executable reports its build through `--version` without reserving guest memory.
+- The command line accepts `--channels <2|6>` and lists it alongside the stereo and surround switches.
+
+- Automatic language selection distinguishes locale regions from extension values and private-use tags.
+- Explicit Simplified or Traditional Chinese script choices take precedence over a locale's territory.
+- An explicit POSIX C language setting takes precedence over lower-priority environment values.
+
+- Log rotation preserves the current and previous reports if a replacement fails.
+- A startup with no current log retains the older report, and a newly created log cannot truncate a file that appears during startup.
+- A runtime log write failure is reported once, with remaining diagnostics sent to the console.
+
+- NVN command-memory accounting clamps at the available bytes without wrapping.
+- NVN command-handle statistics count live commands without scanning every list.
+- NVN queue submissions and command-list calls skip missing arrays and nonpositive counts.
+- Invalid NVN presents no longer advance frame pacing or make replay capture wait for a frame that cannot arrive.
+- An NVN window with no textures keeps zero active textures when the requested count changes.
+
+- Headless captures reuse a GPU readback buffer for common frame sizes to avoid allocating it on every capture.
+- Sized frame uploads reject incomplete pixel buffers and preserve the previous picture.
+- Headless displays report invalid frame dimensions before creating the image.
+- The display bounds CRT and FSR strengths before passing them to the shaders, using defaults for NaN input.
+
+- Frame caps use the display driver's exact refresh fraction, including 60000/1001 Hz.
+- Losing a monitor's refresh information clears the previous monitor's pacing rate.
+- Fullscreen mode selection ranks and reports the refresh rates supplied as fractions.
+
+- iOS game discovery reports a Documents folder read failure instead of treating it as an empty folder.
+- iOS game discovery counts a folder and its filesystem alias once.
+
+- The save importer validates the copied save before publishing it, including saves already in the queue at startup.
+- A damaged replacement in the import queue falls back to the previous complete import when available.
+- The Console page can clear an incomplete import and discard any unfinished staging copy.
+- The save browser defaults to a usable result when available and shows the selected save's source folder.
+
+- The launcher's JSON reader parses exactly representable integers without a per-number stream and preserves negative zero.
+- The launcher copies unescaped ASCII JSON strings in spans while retaining UTF-8 checks.
+- Launcher kit files accept mixed line endings and skip records containing an embedded NUL.
+
+- Pipeline manifests require complete draw indices, including when a numeric prefix would reference an existing state.
+- Pipeline manifests accept a UTF-8 BOM, surrounding whitespace and mixed newline styles.
+- Manifest blend and vertex attributes parse into their own arrays before assignment.
+- Pipeline manifest input and output accept Unicode paths from options and the environment.
+- Recording skips replacement if an existing pipeline manifest cannot be read.
+
+- Pipeline saves restore a deleted journal with its header and previously recorded states on the next batch.
+- Pipeline cache loads skip duplicate compute records, and saving skips encoding duplicate states.
+- A fresh journal decode replaces any previous output. Nonregular cache input paths are skipped.
+- Pipeline cache statistics count bytes from successful saves, and a cache rejected by the graphics driver is marked for replacement.
+- Pipeline cache folders accept UTF-8 names and keep their original location across working-directory changes.
+
+- The monitor selector preserves literal display names when adding suffixes to repeated names.
+- Unnamed monitors stay selectable with a fallback display label.
+
+- Renderer suballocations reject unsupported alignments, and alignment padding cannot wrap past the end of a block.
+- Releasing an out-of-bounds or overlapping renderer suballocation leaves the free list and allocation counts intact.
+- The area downscaler calculates its footprint without overflowing at large input dimensions.
+
+- The help command can run before the runtime reserves guest memory or configures platform timers.
+- Value-bearing forms of the trace and headless flags give a diagnostic in the settings parser.
+
+- Older builds preserve settings files written by newer versions, including files containing unfamiliar values.
+- A missing `--game` folder is reported without consuming the following option. Help lists both `auto` and `window` for the window aspect.
+- Layout reads leave the previous game paths intact on failure. A successful reload drops add-ons absent from the new layout.
+- A directory in place of `layout.txt` gets a file-type error. Unreadable ExeFS and RomFS paths get filesystem diagnostics.
+- Atomic writes report directory destinations and cyclic file links. Relative file links resolve through their parent directories before replacement.
+- Interrupted filesystem sync calls are retried. Save commits flush nested directories before their parents.
+- Frame pacing re-anchors after unlocked frames and when switching between replay and wall-clock time.
+- Disabled tickers stay at their origin. Reducing a large rate fraction uses wide arithmetic before rounding.
+- The frame-time graph copies its history in contiguous spans, including when the ring wraps.
+- Continuous audio blocks pass through the transition filter directly. Fully muted and silent blocks are cleared in bulk.
+- Audio buffer recovery counts quiet time from the first underrun, including at the clock origin.
+- Concurrent device opens use their own latency settings when SDL's temporary period hint is set.
+- An invalid WAV format leaves an active recording open.
+- Capture replacement rejects an obstructed destination before it calls the encoder. A failed encoder preserves the last complete file.
+- Replay scenes run in prerequisite order. A failed prerequisite skips its dependents, and an interrupted run stops its child process.
+- Replay outputs cannot overlap the starting save or serve as their own expected baseline.
+- Replay comparisons sort by frame number, identify the earliest missing frame and reject malformed, duplicate or empty captures.
+- Replay requirements count frames with captured pictures. Blessing a baseline requires hashes for the selected scenes.
+- Scene validation covers malformed fields, duplicate JSON keys, output-name collisions and reserved environment variables.
+- Replay scripts use the same whitespace and axis limits in the checker and runtime. Controller connections use a separate timeline for each player.
+- The staged content check reads the Git index even if the working copy has changed or disappeared. It can run from a subfolder.
+- The content check reads text with UTF-8 or UTF-16 byte-order marks and scans large artifacts in chunks.
+- Relative save folders stay anchored to their startup location. Hostless builds report a data folder they cannot create.
+- Faulty stick and motion samples produce neutral input or preserve the last good orientation.
+- Vibration files reject partial samples. A failed load clears the old player state, and disabling a loop lets playback resume from the first sample after its pause.
+- Little-endian builds write PCM samples directly when recording WAV audio.
+- Benchmark reporting handles invalid timings and checks subprocess output before using it. An optional timeout limits each subprocess.
+- Recipe timing announces remaining work before running a function, so the wrapper can continue after a child stops.
+- The Windows pacing fallback rounds short waits up and checks whether the timer actually fired.
+- The launcher and runtime agree on quoted layout paths, add-on title IDs and repeated add-on entries.
+- The replay clock remains monotonic at its maximum value. A capture that fails to start leaves the current replay active.
+- Replay capture rejects incomplete pixel buffers, invalid screenshot names and file paths with embedded NUL bytes.
+- Windows replay paths can contain characters outside the system code page. Folder comparisons report missing scenes.
+- Audio pump starts and stops are serialized. An invalid guest clock reading lets the pump fall back to host timing.
+- Guest replay deadlines stay in range, and waking a thread during a vsync hand-off leaves the next turn with the outer scheduler.
+- The shell check tries alternate interpreters after a failed probe and reports how many scripts it actually parsed.
+- Android packaging checks the NDK revision exactly, ignores unrelated prebuilt entries and bundles only the Python library and explicitly selected dependencies.
+- Archive packagers reject missing parent folders and directory destinations before starting a build. License collection follows the configured dependency checkouts.
+- The course listing tool reports malformed BYML references and counts actual stage archive files.
+- Relative game paths stay anchored to the selected folder, and pipeline caches resolve their destination before staging a write.
+- Replay color counts skip repeated adjacent pixels and grow their working storage with the observed colors.
+- Save discovery checks file types, reads only actual file contents up to its limits and preserves Unicode profile names in labels.
+- Ryujinx discovery uses a healthy working copy when the committed save is damaged. A damaged indexed save stays visible if neither copy passes validation.
+- An out-of-range choice at first startup leaves the save import offer available on the next launch.
+- Pipeline caches reject nonregular destinations and use the shared file durability routines, including full sync on Apple platforms.
+- A save that fails validation after discovery leaves the current save and any queued import intact.
+- Picture sizing handles nonfinite window measurements and retains precision for large drawable dimensions.
+- Package scripts reject archive arguments ending in a directory separator before starting a build.
+- PNG callers can supply a sized pixel buffer. Invalid paths and incomplete headers leave the existing image intact, and tightly packed decoded rows copy as a single block.
+- Capture archives refuse duplicate files and paths that use a file as a directory.
+- An audio removal notification received while adopting a replacement stream stays pending for recovery.
+- Audio callback requests that overflow SDL's buffer size or exhaust memory enter stream recovery.
+- Replay waits index matching pictures by value and discard unrelated pictures as they arrive.
+- Replay waits retain only marks named by unresolved script lines and support repeated marks at the same frame.
+- Replay inputs with known future start times enter the active list only when their frame arrives.
+- Replay script decimals use the same grammar under different process locales.
+- Replay scripts recognize CRLF, LF and CR line endings and reject nonregular files before opening them.
+- Replay logs, scripts, hashes and baselines publish through sibling staging files, preserving earlier results when a write fails.
+- Baseline updates detect directory destinations before publishing any selected scene.
+- The replay checker reads hash logs incrementally and keeps comparing other scenes when one baseline is malformed.
+- Replay frame selectors merge adjacent ranges and remove redundant intervals. The checker looks up ranges by binary search.
+- Startup detects a directory or link in place of the data-folder lock and reports the obstructed path.
+- Course listing reports invalid BYML string tables and duplicate map keys instead of silently interpreting them.
+- The course listing tool copies only the relevant archive member and looks up stage archives by sorted filename prefixes.
+- Android packaging detects missing Python modules and unreadable standard-library directories before passing an incomplete kit to the device.
+- Android packaging checks the output directory again before publishing the completed project.
+- Replay motion batches reserve the requested readings once and keep timestamps monotonic at the counter limit.
+- The default replay color count uses a fixed-size buffer. Higher limits use a hash set to avoid shifting long color lists.
+- Multiple screenshots of a replay frame reuse its encoded PNG and skip identical filenames after a successful write.
+- Replay screenshot folders stay anchored to their startup location, and hash logs reject nonregular file destinations.
+- Partial texture copies accept sized linear buffers and reject short or overlapping buffers before copying.
+- Three-dimensional texture copies support slices without padding after the last row.
+- Whole-texture copies reject overlapping mip and array-layer layouts before modifying the destination.
+- NVN texture copies validate strided rows and the last pitch-linear row before writing, and only successful writes invalidate the cached texture.
+- GPU timing CSV paths preserve Unicode Windows filenames.
+- Closing the renderer writes its final presented frames to the timing CSV, including replays too short to fill the timing window.
+- GPU wall-time recording handles an initial timestamp of zero and clock readings that move backwards.
+- Renderer fence polling reports graphics-driver errors as soon as they occur.
+- Control bindings recognize differently capitalized names for the same key when removing duplicates or moving a key in the menu.
+- Keyboard bindings reject embedded control characters and list every reserved key in the error message.
+- Settings repair skips occupied backup names, anchors backups to their original directory, and retries interrupted file syncs.
+- Settings parsing reports malformed UTF-16 and retains recoverable settings with a backup of the original bytes.
+- Direct settings parsing marks future formats read-only and accepts format versions that fit the version counter.
+- WAV capture keeps recording if another destination cannot be opened and ignores empty PCM pointers.
+- Frame-pacing deadlines saturate at the counter limit while keeping representable fractional periods exact.
+- The stepper measures time relative to its wall-clock anchor and keeps exact fractional ticks through large fast-forward intervals.
+- Data-folder migration rejects overlapping source and destination folders before creating staging files.
+- Migration handles failures creating or listing the staging parent without throwing out of startup.
+- The audio pump takes its frame format from an active automatic renderer and leaves guest-paced time available while no renderer is running.
+- Concurrent audio hurry pulses cannot shorten an already scheduled pulse.
+- Guest-paced audio keeps the same time budget when playback switches between 32 and 48 kHz.
+- The staged content check inspects Git blobs in bounded batches and checks identical contents once.
+- The staged content check keeps Git's case-sensitive paths and reads the actual staged blobs.
+- Windows package checks require both lz4 modules and the FidelityFX FSR 3 license, and report unexpected files outside the download folder.
+- Linux package checks include hidden top-level entries when validating the download layout.
+- Linux and macOS package checks require the bundled FidelityFX FSR 3 license.
+- macOS and iOS package checks validate argument paths before mounting images or invoking Xcode.
+- The kit's Python installer rejects folder names that point outside the kit.
+- The kit's Python installer stages the interpreter, modules and licenses before replacing its existing files.
+- The Python installer retains the previous folder until publication succeeds and reports its location if restoration fails.
+- Both layout readers use the same bounded parser and recognize LF, CRLF and CR line endings.
+- The player kit rejects nonregular layout inputs before opening them.
+- Shader pack lookup finds the same sibling file when the ExeFS path ends in a dot component.
+- The Console settings page lets players find an emulator save and queue it for the next launch.
+- Players can cancel a queued save import from the settings page and see cleanup failures.
+- Save discovery and staging run off the settings thread so the menu stays responsive.
+- First startup offers only validated, confirmed emulator saves and respects an explicit import choice in windowed mode.
+- Dismissing the save-import dialog leaves the offer available at the next startup.
+- Save initialization stops when recovery is blocked so it cannot replace a recoverable save with an empty one.
+- Guest directory listings use a stable order and reject negative entry limits.
+- Guest file size and flush calls propagate filesystem errors instead of reporting success.
+- Guest file resizing acts on the open file through a rename, and capture archives reuse the same truncate helper for rollback.
+- Guest file reads copy through a host buffer so texturing memory watches see updates. Positional read errors are reported and interrupted reads are retried.
+- Guest file opens use native filesystem paths and close their descriptors across process restarts.
+
 ## [0.3.1] - 2026-12-18
 
 - Tests: `qilin_padtest` runs on SDL's offscreen video driver by default, so a plain `ctest` on a desktop shows no window and takes no focus (skipped, exit 77, where Vulkan has no `VK_EXT_headless_surface`, as with most Windows drivers); a real window only with `QILIN_WINDOW_TESTS=1` or `QILIN_REQUIRE_GRAPHICS`, which CI's Test steps set.

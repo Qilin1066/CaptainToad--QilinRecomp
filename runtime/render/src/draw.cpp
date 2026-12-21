@@ -20,6 +20,8 @@
 #include "pipeline_key.hpp"
 #include "pipeline_store.hpp"
 #include "replayer.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 
 namespace nx::render::detail {
 
@@ -773,15 +775,15 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
                     }
                     line += "]";
                 }
-                if (const char* dir = std::getenv("TOAD_RENDER_TRACE_DIR");
-                    dir && *dir && dumped_programs_.insert(draw_.program ^ (uint64_t(in.stage) << 60)).second) {
-                    char path[512];
-                    std::snprintf(path, sizeof path, "%s/%llx_stage%u.spv", dir,
+                const auto stage_key = std::pair(draw_.program, uint32_t(in.stage));
+                if (!trace_directory_.empty() && !in.spirv.empty() && dumped_stages_.insert(stage_key).second) {
+                    char filename[48];
+                    std::snprintf(filename, sizeof filename, "%llx_stage%u.spv",
                                   static_cast<unsigned long long>(draw_.program), uint32_t(in.stage));
-                    if (FILE* f = std::fopen(path, "wb")) {
-                        std::fwrite(in.spirv.data(), 4, in.spirv.size(), f);
-                        std::fclose(f);
-                    }
+                    const auto path = trace_directory_ / filename;
+                    const std::string_view bytes(reinterpret_cast<const char*>(in.spirv.data()), in.spirv.size_bytes());
+                    if (!qilin::rt::write_file_atomically(path, bytes))
+                        std::fprintf(stderr, "render trace: can't write %s\n", qilin::utf8_path(path).c_str());
                 }
             } else {
                 line += " (missing stage)";
@@ -1174,7 +1176,7 @@ void Replayer::clear_texture(const ClearTexture& c) {
     const bool whole = x0 == 0 && y0 == 0 && x1 == lw && y1 == lh && (c.mask & 0xF) == 0xF;
     ++stats_[kClears];
     t->drawn = true;
-    mark_written(c.texture, *t);
+    if (c.level == 0 && c.layer == 0) mark_written(c.texture, *t);
     trace_event("clear texture", c.texture);
     if (whole) {
         VkClearColorValue v;

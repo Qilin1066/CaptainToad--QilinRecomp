@@ -141,6 +141,7 @@ function(qilin_launcher_program)
     endif()
     add_executable(qilin_launcher WIN32 ${QILIN_LAUNCHER_DIR}/main.cpp ${QILIN_LAUNCHER_DIR}/vulkan_check.cpp)
     target_link_libraries(qilin_launcher PRIVATE qilin_launcher_core qilin_imgui_sdlrenderer ${L_LIBRARIES})
+    target_include_directories(qilin_launcher PRIVATE "${QILIN_LAUNCHER_DIR}/../../../host/include")
     qilin_launcher_target(qilin_launcher)
     if(WIN32 AND QILIN_WINDOWS_RESOURCES)
         # Its icon, file details and manifest.

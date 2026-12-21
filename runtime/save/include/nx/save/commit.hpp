@@ -20,6 +20,18 @@ namespace nx::save {
 
 std::filesystem::path working_folder(const std::filesystem::path& data);
 
+struct RecoveryPreview {
+    enum class Action { none, promote_next, restore_old, blocked };
+    Action action = Action::none;
+    std::filesystem::path source;
+    bool temporary_copy = false;
+    bool previous_copy = false;
+    std::string error;
+};
+
+// Reports the source recovery would use and which extra copies are present without changing any paths.
+RecoveryPreview preview_recovery(const std::filesystem::path& data);
+
 // The points a commit passes, in order (each file copied, then the rest), for the tests' crashes.
 enum class Step { copied_file, copied, complete, old_aside, new_in_place };
 // Called at each step; false stops there as if the program had died (tests). Empty: never stops.

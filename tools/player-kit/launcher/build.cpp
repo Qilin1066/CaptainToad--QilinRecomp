@@ -65,7 +65,7 @@ std::string lower(std::string s) {
 
 // Every regular file under root, by portable relative name, sorted.
 using FileList = std::vector<std::pair<std::string, fs::path>>;
-std::expected<FileList, std::string> files_under(const fs::path& root, bool optional = false) {
+std::expected<FileList, std::string> files_under(const fs::path& root, bool optional = false, const std::atomic<bool>* cancel = nullptr) {
     if (optional && root.empty()) return FileList{};
     const fs::path native = long_path(root);
     FileList out;
@@ -73,6 +73,7 @@ std::expected<FileList, std::string> files_under(const fs::path& root, bool opti
     auto it = fs::recursive_directory_iterator(native, ec);
     if (optional && ec == std::errc::no_such_file_or_directory) return out;
     for (const fs::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
+        if (cancel && *cancel) return std::unexpected("The build was stopped.");
         const auto status = it->status(ec);
         if (ec == std::errc::no_such_file_or_directory) ec.clear();
         if (ec) break;
@@ -181,7 +182,7 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
             return std::unexpected(added.error());
         }
     } else if (fs::is_directory(status)) {
-        const auto files = files_under(root);
+        const auto files = files_under(root, false, cancel);
         if (!files) return std::unexpected(files.error());
         for (const auto& [name, path] : *files)
             if (auto added = add_file(name, path); !added) return std::unexpected(added.error());
@@ -575,14 +576,36 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         std::size_t index = 0;   // its compiler's own log: logs/compile-<index>.log
     };
     std::vector<Source> sources;
-    const auto generated = files_under(gen);
+    const auto generated = files_under(gen, false, &cancel);
+    if (cancel) return stopped();
     if (!generated) return std::unexpected(generated.error() + job.see_log);
+    const auto object_key = [](std::string path) {
+#if defined(_WIN32)
+        return lower(path);
+#else
+        return path;
+#endif
+    };
+    std::map<std::string, std::string> object_sources;
     for (const auto& [rel, path] : *generated) {
+        if (cancel) return stopped();
         if (lower(show(path.extension())) != ".cpp") continue;
+        const std::string stem = rel.substr(0, rel.size() - 4);
+        const auto [prior, inserted] = object_sources.emplace(object_key(stem + ".o"), rel);
+        if (!inserted) return std::unexpected("Generated sources " + prior->second + " and " + rel +
+                                               " would produce the same object." + job.see_log);
         std::error_code size_ec;
         const auto size = fs::file_size(path, size_ec);
         if (size_ec) return std::unexpected("Can't read " + show(path) + ": " + size_ec.message() + "." + job.see_log);
-        sources.push_back({rel, rel.substr(0, rel.size() - 4), size, {}, sources.size()});
+        sources.push_back({rel, stem, size, {}, sources.size()});
+    }
+    for (const auto& [object, source] : object_sources) {
+        if (cancel) return stopped();
+        for (auto slash = object.find('/'); slash != std::string::npos; slash = object.find('/', slash + 1)) {
+            if (const auto parent = object_sources.find(object.substr(0, slash)); parent != object_sources.end())
+                return std::unexpected("The object for " + parent->second + " would block the output directory for " +
+                                       source + "." + job.see_log);
+        }
     }
     if (sources.empty()) return std::unexpected("The recompiler wrote no C++ files." + job.see_log);
     if (sources.size() > std::numeric_limits<int>::max()) return std::unexpected("Too many generated C++ files." + job.see_log);
@@ -617,7 +640,8 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     }
     {
         const Command version = compiler_tool({"--version"}, job.logs / "compiler-version.txt");
-        const auto code = run(version);
+        const auto code = run(version, &cancel);
+        if (cancel) return stopped();
         const auto text = read_file(version.out, 4 * 1024 * 1024);
         log.tool(version, version.out, code ? describe_exit(*code) : code.error());
         if (!code || *code != 0 || !text)
@@ -626,6 +650,8 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     }
     for (const auto& [rel, path] : *generated) {
         if (cancel) return stopped();
+        const std::string name = show(path.filename());
+        if (name.starts_with(".qilin-lift-") && name.ends_with(".tmp")) continue;
         const std::string ext = lower(show(path.extension()));
         if (ext == ".cpp") continue;  // source units are keyed individually
         const auto h = sha256_file(path, &cancel);
@@ -634,7 +660,8 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         key_part("gen/" + rel);
         key_part(*h);
     }
-    const auto headers = files_under(job.include, true);
+    const auto headers = files_under(job.include, true, &cancel);
+    if (cancel) return stopped();
     if (!headers) return std::unexpected(headers.error() + job.see_log);
     for (const auto& [rel, path] : *headers) {
         if (cancel) return stopped();
@@ -658,7 +685,8 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         };
         add("compiler", job.compiler);
         if (!job.toolchain.empty()) {
-            const auto tools = files_under(job.toolchain);
+            const auto tools = files_under(job.toolchain, false, &cancel);
+            if (cancel) return stopped();
             if (!tools) return std::unexpected(tools.error() + job.see_log);
             for (const auto& [rel, path] : *tools) {
                 if (cancel) return stopped();
@@ -679,21 +707,24 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     if (ec) return std::unexpected("Can't make the folder " + show(obj) + ": " + ec.message() + "." + job.see_log);
     // Without a cache folder the build still works (every file is compiled), but says why it is slow.
     fs::create_directories(cache, ec);
-    if (ec) log.line("No object cache (" + show(job.cache) + ": " + ec.message() + "): every file is compiled.");
+    const bool cache_available = !ec;
+    if (!cache_available) log.line("No object cache (" + show(job.cache) + ": " + ec.message() + "): every file is compiled.");
     std::vector<const Source*> misses;
     for (Source& s : sources) {
         if (cancel) return stopped();
-        const auto digest = sha256_file(gen / from_utf8(s.name), &cancel);
-        if (cancel) return stopped();
-        if (!digest) return std::unexpected("The recompiler's output can't be read (" + digest.error() + ")." + job.see_log);
-        const auto compiler_input = job.gen + "/" + s.name;
-        s.key = hash_text(common_key + std::to_string(compiler_input.size()) + ":" + compiler_input + *digest);
-        const fs::path cached = cache / from_utf8(s.key + ".o");
+        if (cache_available) {
+            const auto digest = sha256_file(gen / from_utf8(s.name), &cancel);
+            if (cancel) return stopped();
+            if (!digest) return std::unexpected("The recompiler's output can't be read (" + digest.error() + ")." + job.see_log);
+            const auto compiler_input = job.gen + "/" + s.name;
+            s.key = hash_text(common_key + std::to_string(compiler_input.size()) + ":" + compiler_input + *digest);
+        }
         const fs::path object = obj / from_utf8(s.stem + ".o");
         std::error_code copy;
         fs::create_directories(long_path(object.parent_path()), copy);
         if (copy) return std::unexpected("Can't create " + show(object.parent_path()) + ": " + copy.message() + "." + job.see_log);
-        if (job.use_cache && restore_cached_object(cached, object, s.key, cancel)) {
+        const fs::path cached = cache / from_utf8(s.key + ".o");
+        if (cache_available && job.use_cache && restore_cached_object(cached, object, s.key, cancel)) {
             fs::last_write_time(cached, fs::file_time_type::clock::now(), copy);  // the newest stay when the cache is trimmed
             log.line("From the cache: " + s.name);
             ++progress.cached;
@@ -743,7 +774,8 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                     Command cc = compiler_tool(job.cxxflags, job.logs / ("compile-" + std::to_string(s.index) + ".log"));
                     cc.low_priority = true;
                     cc.args.insert(cc.args.end(), {"-c", job.gen + "/" + s.name, "-o", job.obj + "/" + s.stem + ".o"});
-                    const auto result = run(cc);
+                    const auto result = run(cc, &cancel);
+                    if (cancel) return result;
                     if (!result || *result != 0) disk_full = disk_full_note(work, cc.out);
                     log.tool(cc, cc.out, result ? describe_exit(*result) : result.error());
                     return result;
@@ -757,6 +789,8 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                     }
                     return;
                 }
+                ++progress.done;
+                if (!cache_available || cancel) continue;
                 // Into the cache: written beside, then renamed, so a half-written object is never taken.
                 // A failure costs only a recompile next time, but is logged: a cache that never fills
                 // otherwise just looks like slow builds.
@@ -776,7 +810,6 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                     std::error_code cleanup;
                     fs::remove(temporary, cleanup);
                 }
-                ++progress.done;
             }
         };
         // std::thread, joined here: the Intel Macs' Apple Clang has no std::jthread.
@@ -963,10 +996,10 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         const auto command = kit_command(kit, kit.steps[i], input, work / "logs" / ("step-" + std::to_string(i + 1) + ".log"));
         if (!command)
             return failed(definition_name(kit) + "'s step." + std::to_string(i + 1) + " can't be used (" + command.error() + "). Unpack the download again.");
-        const auto code = run(*command);
+        const auto code = run(*command, &cancel);
+        if (cancel) return stopped();
         const std::string disk_full = code && *code != 0 ? disk_full_note(work, command->out) : std::string();
         log.tool(*command, command->out, code ? describe_exit(*code) : code.error());
-        if (cancel) return stopped();
         const std::string which = kit.steps.size() == 1 ? std::string()
                                                          : " at step " + std::to_string(i + 1) + " of " + std::to_string(kit.steps.size()) + " (" +
                                                                show(command->exe.filename()) + ")";
@@ -1056,10 +1089,10 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         link.args.insert(link.args.end(), objects->begin(), objects->end());
         if (!kit.runner_lib.empty()) link.args.push_back(kit_dir + "/" + kit.runner_lib);
         link.args.insert(link.args.end(), libs.begin(), libs.end());
-        const auto code = run(link);
+        const auto code = run(link, &cancel);
+        if (cancel) return stopped();
         const std::string disk_full = !code || *code != 0 || !nonempty_file(linked) ? disk_full_note(work, link.out) : std::string();
         log.tool(link, link.out, code ? describe_exit(*code) : code.error());
-        if (cancel) return stopped();
         if (!code || *code != 0 || !nonempty_file(linked)) {
             const std::string reason = !code ? code.error() : *code != 0 ? describe_exit(*code) : "the linker produced no executable";
             return failed("Linking the game failed (" + reason + ")." + disk_full + kSeeLog);

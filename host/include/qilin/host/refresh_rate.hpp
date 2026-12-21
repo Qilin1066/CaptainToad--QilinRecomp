@@ -9,6 +9,10 @@ namespace qilin::host {
 struct DisplayRefresh {
     uint32_t num = 0, den = 0;
     double hz() const { return den ? double(num) / double(den) : 0; }
+    bool operator==(const DisplayRefresh& other) const {
+        if (!num || !den) return !other.num || !other.den;
+        return other.num && other.den && uint64_t{num} * other.den == uint64_t{other.num} * den;
+    }
 };
 
 // Some display drivers give only a floating-point refresh rate. Preserve the

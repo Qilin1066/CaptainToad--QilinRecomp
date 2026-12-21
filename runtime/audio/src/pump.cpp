@@ -1,6 +1,7 @@
 #include "nx/audio/pump.h"
 
 #include <algorithm>
+#include <cmath>
 #include <thread>
 
 #include "nx/audio/renderer.h"
@@ -10,6 +11,7 @@ namespace nx::audio {
 
 namespace {
 constexpr auto kIdleFrame = std::chrono::microseconds(5000);
+constexpr unsigned kPaceTicksPerSecond = 96000;  // an integer number of ticks per sample at 32 and 48 kHz
 }  // namespace
 
 FramePump::FramePump(Output output, FrameDone frame_done)
@@ -17,18 +19,17 @@ FramePump::FramePump(Output output, FrameDone frame_done)
 
 FramePump::~FramePump() {
     stop();
-    if (attached_) api::set_renderer_listener(nullptr);
+    if (attached_) api::replace_renderer_listener(this, nullptr);
 }
 
 void FramePump::attach() {
-    api::set_renderer_listener(this);
-    attached_ = true;
+    if (!attached_) attached_ = api::replace_renderer_listener(nullptr, this);
 }
 
 void FramePump::start() {
+    const std::lock_guard lifecycle(lifecycle_lock_);
     std::lock_guard lk(run_lock_);
     if (running_) return;
-    running_ = true;
     thread_ = std::thread([this] {
         for (;;) {
             {
@@ -38,16 +39,21 @@ void FramePump::start() {
             tick(true);
         }
     });
+    running_ = true;
 }
 
 void FramePump::stop() {
+    const std::lock_guard lifecycle(lifecycle_lock_);
     {
         std::lock_guard lk(run_lock_);
         if (!running_) return;
         running_ = false;
+        stop_requested_ = true;
     }
     run_cv_.notify_all();
-    if (thread_.joinable()) thread_.join();
+    thread_.join();
+    const std::lock_guard lk(run_lock_);
+    stop_requested_ = false;
 }
 
 void FramePump::opened(Renderer& r, bool manual) {
@@ -71,7 +77,7 @@ void FramePump::set_pace(Pace pace, std::chrono::milliseconds stall) {
     if (!pace_) {  // a new pace counts from 0; a replaced one keeps its count
         pace_seen_ = -1;
         pace_moved_ = {};
-        pace_samples_ = 0;
+        pace_ticks_ = 0;
     }
     pace_ = std::move(pace);
     pace_stall_ = stall;
@@ -80,6 +86,18 @@ void FramePump::set_pace(Pace pace, std::chrono::milliseconds stall) {
 void FramePump::set_lead(std::chrono::milliseconds lead) {
     std::lock_guard lk(lock_);
     lead_ = std::clamp(lead, std::chrono::milliseconds(0), kResync);
+}
+
+void FramePump::set_paused(bool paused) {
+    {
+        const std::lock_guard lk(lock_);
+        const std::lock_guard state(run_lock_);
+        if (paused_ == paused) return;
+        paused_ = paused;
+        ++pause_revision_;
+        next_ = {};
+    }
+    run_cv_.notify_all();
 }
 
 FramePump::Stats FramePump::take_stats() {
@@ -105,8 +123,12 @@ void FramePump::hurry_begin() {
 void FramePump::hurry_end() { hurry_waiters_.fetch_sub(1, std::memory_order_relaxed); }
 
 void FramePump::hurry_pulse() {
-    const int64_t until = (time_now() + kHurryPulse).time_since_epoch().count();
-    if (hurry_until_.exchange(until, std::memory_order_relaxed) > time_now().time_since_epoch().count())
+    const auto now = time_now();
+    const int64_t until = (now + kHurryPulse).time_since_epoch().count();
+    int64_t previous = hurry_until_.load(std::memory_order_relaxed);
+    while (previous < until && !hurry_until_.compare_exchange_weak(previous, until, std::memory_order_relaxed)) {
+    }
+    if (previous > now.time_since_epoch().count())
         return;  // already hurried: the pump is not waiting on run_cv_ for long
     std::lock_guard rl(run_lock_);
     run_cv_.notify_all();
@@ -118,15 +140,55 @@ bool FramePump::hurried() const {
 }
 
 bool FramePump::clients_answered() const {
+    const FrameFormat format = automatic_format();
     for (const Entry& e : entries_)
-        if (!e.manual && e.renderer->started() && e.rendered_after != kNoUpdate && e.renderer->updates() == e.rendered_after)
+        if (!e.manual && e.renderer->started() && format.matches_duration(*e.renderer) &&
+            e.rendered_after != kNoUpdate && e.renderer->updates() == e.rendered_after)
             return false;
     return true;
 }
 
+bool FramePump::FrameFormat::matches_duration(const Renderer& renderer) const {
+    return uint64_t(samples) * renderer.sample_rate() == uint64_t(rate) * renderer.sample_count();
+}
+
+FramePump::FrameFormat FramePump::automatic_format() const {
+    FrameFormat format;
+    for (const Entry& e : entries_) {
+        const Renderer& renderer = *e.renderer;
+        if (e.manual || !renderer.started()) continue;
+        if (!format.rate || (renderer.sample_rate() > format.rate && format.matches_duration(renderer)))
+            format = {renderer.sample_rate(), renderer.sample_count()};
+    }
+    return format;
+}
+
+void FramePump::mix_frame(Entry& entry, unsigned output_samples, int channels) {
+    const unsigned native_samples = entry.renderer->sample_count();
+    if (native_samples == output_samples) {
+        for (size_t i = 0; i < frame_.size(); ++i) acc_[i] += frame_[i];
+    } else {
+        // One source-sample delay allows interpolation across frame boundaries
+        // without reading from the renderer's next frame.
+        unsigned phase = 0;
+        for (size_t i = 0; i < acc_.size(); i += size_t(channels), phase += native_samples) {
+            const size_t source = size_t(phase / output_samples) * size_t(channels);
+            const int weight = int(phase % output_samples);
+            for (int c = 0; c < channels; ++c) {
+                const int next = frame_[source + size_t(c)];
+                const int previous = source ? frame_[source + size_t(c) - size_t(channels)] :
+                    entry.last_channels == channels ? entry.last_sample[size_t(c)] : next;
+                acc_[i + size_t(c)] += previous + (next - previous) * weight / int(output_samples);
+            }
+        }
+    }
+    std::copy_n(frame_.end() - channels, channels, entry.last_sample.begin());
+    entry.last_channels = channels;
+}
+
 bool FramePump::stopping() {
     std::lock_guard rl(run_lock_);
-    return !running_ && thread_.joinable();
+    return stop_requested_;
 }
 
 // A short wait with lock_ let go: the host's timers can be coarse (15 ms), so the first 2 ms of a wait yield.
@@ -143,17 +205,22 @@ void FramePump::wait_paced(std::unique_lock<std::mutex>& lk, unsigned rate, unsi
                            std::chrono::steady_clock::duration period) {
     using clock = std::chrono::steady_clock;
     const auto since = time_now();
-    while (pace_ && !stopping()) {
-        const double guest = pace_();
+    const uint64_t pause_revision = pause_revision_;
+    const uint64_t ticks_per_sample = kPaceTicksPerSecond / rate;
+    const uint64_t frame_ticks = samples * ticks_per_sample;
+    while (pace_ && pause_revision == pause_revision_ && !stopping()) {
+        const double reading = pace_();
+        const double guest = std::isfinite(reading) && reading > 0.0 ? reading : 0.0;
         const auto now = time_now();
-        if (guest != pace_seen_ || pace_moved_ == clock::time_point{}) pace_seen_ = guest, pace_moved_ = now;
+        if (guest != pace_seen_) pace_seen_ = guest, pace_moved_ = now;
         const double ahead = hurried() && clients_answered()
-                                 ? double(rate) * std::chrono::duration<double>(kHurryAhead).count()
+                                 ? kPaceTicksPerSecond * std::chrono::duration<double>(kHurryAhead).count()
                                  : 0.0;
-        if (double(pace_samples_) + double(samples) <= guest * double(rate) + 0.5 + ahead) {
-            pace_samples_ += samples;
+        const double target = guest * kPaceTicksPerSecond + 0.5 * double(ticks_per_sample);
+        if (double(pace_ticks_) + double(frame_ticks) <= target + ahead) {
+            pace_ticks_ += frame_ticks;
             stats_.paced++;
-            if (ahead > 0 && double(pace_samples_) > guest * double(rate) + 0.5) stats_.hurried++;
+            if (ahead > 0 && double(pace_ticks_) > target) stats_.hurried++;
             next_ = {};
             return;
         }
@@ -172,14 +239,11 @@ void FramePump::wait_paced(std::unique_lock<std::mutex>& lk, unsigned rate, unsi
 // Paced: each renderer's client has answered the frame before (made an update since), or kUpdateWait went by.
 void FramePump::wait_updates(std::unique_lock<std::mutex>& lk) {
     const auto since = time_now();
+    const uint64_t pause_revision = pause_revision_;
     for (;;) {
-        bool behind = false;
-        for (const Entry& e : entries_)
-            if (!e.manual && e.renderer->started() && e.rendered_after != kNoUpdate &&
-                e.renderer->updates() == e.rendered_after)
-                behind = true;
-        if (!behind) return;
-        if (time_now() - since > kUpdateWait || stopping()) {
+        if (clients_answered()) return;
+        if (pause_revision != pause_revision_ || stopping()) return;
+        if (time_now() - since > kUpdateWait) {
             stats_.late_updates++;
             return;
         }
@@ -190,17 +254,24 @@ void FramePump::wait_updates(std::unique_lock<std::mutex>& lk) {
 int FramePump::tick(bool wait) {
     using clock = std::chrono::steady_clock;
     std::unique_lock lk(lock_);
-    // The frame period: the first renderer's (all of a game's renderers share the output's rate).
-    auto period = std::chrono::duration_cast<clock::duration>(kIdleFrame);
-    unsigned rate = 48000, samples = 240;
-    if (!entries_.empty()) {
-        rate = entries_.front().renderer->sample_rate();
-        samples = entries_.front().renderer->sample_count();
-        period = std::chrono::duration_cast<clock::duration>(std::chrono::nanoseconds(uint64_t{samples} * 1000000000u / rate));
+    if (paused_) {
+        if (wait) {
+            std::unique_lock state(run_lock_);
+            lk.unlock();
+            run_cv_.wait(state, [&] { return !paused_ || stop_requested_; });
+        }
+        return 0;
     }
-    if (wait && pace_) {
-        wait_paced(lk, rate, samples, period);
-        wait_updates(lk);
+    const uint64_t pause_revision = pause_revision_;
+    // Manual renderers use a separate output path.
+    auto period = std::chrono::duration_cast<clock::duration>(kIdleFrame);
+    const FrameFormat scheduled = automatic_format();
+    if (scheduled.rate)
+        period = std::chrono::duration_cast<clock::duration>(
+            std::chrono::nanoseconds(uint64_t{scheduled.samples} * 1'000'000'000u / scheduled.rate));
+    if (wait && pace_ && scheduled.rate) {
+        wait_paced(lk, scheduled.rate, scheduled.samples, period);
+        if (pause_revision == pause_revision_) wait_updates(lk);
     } else if (wait) {
         const auto now = time_now();
         if (next_ == clock::time_point{}) {
@@ -220,7 +291,7 @@ int FramePump::tick(bool wait) {
         // Until the frame's time; hurried (a game thread waits for the sound), as soon as the clients have answered
         // the frame before, if no more than kHurryAhead early.
         const auto waiting_since = time_now();
-        while (time_now() < until) {
+        while (pause_revision == pause_revision_ && !stopping() && time_now() < until) {
             const bool hurry = hurried();
             if (hurry && until - time_now() <= kHurryAhead) {
                 if (clients_answered()) {
@@ -238,32 +309,37 @@ int FramePump::tick(bool wait) {
                 clock_->sleep_until(wake);
             } else {
                 std::unique_lock rl(run_lock_);
-                woken = run_cv_.wait_until(rl, wake, [&] { return (!running_ && thread_.joinable()) || (!hurry && hurried()); });
+                woken = run_cv_.wait_until(rl, wake, [&] {
+                    return pause_revision != pause_revision_ || stop_requested_ || (!hurry && hurried());
+                });
             }
             lk.lock();
             if (stopping()) break;
             if (!hurry && !woken) break;  // the time came (a timer waking a little early counts, as it always has)
         }
     }
-    if (!entries_.empty()) {  // the list may have changed while waiting
-        rate = entries_.front().renderer->sample_rate();
-        samples = entries_.front().renderer->sample_count();
-    }
+    if (pause_revision != pause_revision_ || (wait && stopping())) return 0;
+    const FrameFormat current = automatic_format();  // the list may have changed while waiting
+    if (!current.rate) return 0;
     const auto began = std::chrono::steady_clock::now();
     const int channels = api::output_channels();
     const float volume = api::device_volume();
-    acc_.assign(size_t{samples} * size_t(channels), 0);
+    acc_.assign(size_t{current.samples} * size_t(channels), 0);
     int count = 0;
     std::vector<Renderer*>& done = done_;  // kept: no allocation on the pump's thread
     done.clear();
     for (Entry& e : entries_) {
         Renderer& r = *e.renderer;
-        if (e.manual || !r.started() || r.sample_rate() != rate || r.sample_count() != samples) continue;
-        frame_.resize(acc_.size());
+        if (e.manual || !r.started() || !current.matches_duration(r)) {
+            e.last_channels = 0;
+            e.rendered_after = kNoUpdate;
+            continue;
+        }
+        frame_.resize(size_t{r.sample_count()} * size_t(channels));
         r.set_device_volume(volume);
         e.rendered_after = r.updates();
         r.render(frame_, channels);
-        for (size_t k = 0; k < acc_.size(); k++) acc_[k] += frame_[k];
+        mix_frame(e, current.samples, channels);
         const Renderer::Stats rs = r.take_stats();
         stats_.voices += rs.voices_played;
         stats_.aux_underruns += rs.aux_underruns;
@@ -275,12 +351,12 @@ int FramePump::tick(bool wait) {
     }
     if (count) {
         sum_.resize(acc_.size());
-        for (size_t k = 0; k < acc_.size(); k++) sum_[k] = static_cast<int16_t>(std::clamp(acc_[k], -32768, 32767));
+        for (size_t k = 0; k < acc_.size(); k++) sum_[k] = static_cast<int16_t>(std::clamp<int64_t>(acc_[k], -32768, 32767));
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - began).count();
         stats_.frames++;
         stats_.render_us += us;
         stats_.render_us_max = std::max(stats_.render_us_max, us);
-        if (output_) output_(sum_.data(), samples, channels, rate);
+        if (output_) output_(sum_.data(), current.samples, channels, current.rate);
     }
     // Reported with the list held, so a renderer is not closed under the callback.
     if (frame_done_)

@@ -26,6 +26,7 @@ struct PadSource {
     virtual void rumble(int player, float lo, float hi) = 0;
     // A player's motion readings since the last call, oldest first (none: the mouse stands in).
     virtual std::vector<qilin::host::MotionReading> take_motion(int player);
+    virtual void drain_motion(int player, std::vector<qilin::host::MotionReading>& out);
     // Whether a player has a controller (by default only the first does).
     virtual bool connected(int player) const;
     // The mouse over the window: where, and its left and right buttons. False when there's none.

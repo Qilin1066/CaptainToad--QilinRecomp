@@ -15,13 +15,16 @@
 
 #include "qilin/host/menu_shortcut.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <string>
 #include <vector>
 
 #include "nx/settings/settings.hpp"
+#include "nx/save/import.hpp"
 #include "qilin/host/display.hpp"
 
 namespace nx::settings {
@@ -35,7 +38,7 @@ public:
     struct Game {
         // Pause the game (true) while the menu is open, and let it go again (false). Null: it runs on under the menu.
         std::function<void(bool)> pause;
-        // Whether the game has paused since it was asked (the menu opens then). Null: at once.
+        // Whether the game has reached the pause point. The menu can still open while the game loads.
         std::function<bool()> parked;
     };
     // `base`: the file's settings, which the menu changes and saves to `folder` (unless `writable` is false);
@@ -50,14 +53,12 @@ public:
     bool ok() const { return ok_; }
     // Open: the main loop shows the paused picture under it (present_again) and gives the game no input.
     bool is_open() const { return open_; }
+    bool blocks_game_input() const { return open_ || opening_; }
     // Once per pass of the main loop, after the display's poll.
     void tick();
     bool quit_requested() const { return quit_; }
-    // Leaving (the window closed, or the menu's Quit) with the menu open: its changes are saved as its close saves
-    // them, or that visit's changes were lost.
-    void save_if_open() {
-        if (open_) save();
-    }
+    // Persist any pending edits and finish any save import the player asked for.
+    void finish();
     // Whether the bindings changed since the last call (the program's Remapper looks them up again).
     bool take_controls_changed();
     // Said in the hint's place for a while, and in the menu (the settings file's mistakes at start).
@@ -70,12 +71,16 @@ private:
     void close();
     void save();
     void apply_if_changed();
+    void follow_scale();
     void draw_menu();
     void controls_page();
-    void load_lists();
     void display_page();
     void sound_page();
     void console_page();
+    void save_import();
+    void choose_save_file();
+    void poll_save_file();
+    void finish_import();
     void draw_hint();
     void draw_frame_times();
     // The right stick's touch pointer, while it's on (handheld: the game draws none of its own).
@@ -90,23 +95,44 @@ private:
     std::filesystem::path folder_;
     Game game_;
     bool writable_ = true;
-    Settings started_, last_applied_;  // what the game started with (restart notes), and what was last applied
+    Settings started_, last_applied_, last_edit_, last_saved_;
+    std::string restart_notice_;
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
+    uint64_t opening_deadline_ = 0;
     bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool sdl_backend_ = false, vulkan_backend_ = false;
     float dpi_ = 1.0f;
+    unsigned scaled_for_ = 0;
     bool hint_ = false, drawn_ = false, controls_changed_ = false;
     uint64_t hint_until_ = 0;  // SDL ticks (ms)
+    qilin::host::FrameTimes::Summary frame_summary_;
+    double frame_budget_ms_ = 0;
+    uint64_t next_frame_summary_ = 0;
     std::string banner_;
     uint64_t banner_until_ = 0;
     // Setting a control by pressing it.
     int capture_ = -1;  // the Control being set, or -1
     uint64_t capture_until_ = 0;
     uint32_t capture_held_ = 0;  // the pad's buttons held when it began (they don't count)
-    bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it's let go
+    uint32_t release_button_ = 0;  // the newly bound pad button, if any
+    bool wait_release_ = false;
     std::string note_;           // said under the table (what moved where)
+    std::array<char, 128> binding_filter_{};
+    bool unbound_only_ = false;
     std::vector<std::string> sound_devices_, monitors_;
-    bool lists_loaded_ = false;
+    bool monitors_loaded_ = false, sound_devices_loaded_ = false;
+    uint64_t sound_devices_next_load_ = 0;
+    struct SaveSearch {
+        std::vector<save::Found> choices;
+        std::string problem;
+    };
+    std::future<SaveSearch> save_search_;
+    std::future<save::Result> save_action_;
+    std::future<std::string> save_file_dialog_;
+    std::vector<save::Found> save_choices_;
+    size_t save_choice_ = 0;
+    save::ImportQueue save_queue_ = save::ImportQueue::empty;
+    std::string save_notice_;
 };
 
 }  // namespace nx::settings

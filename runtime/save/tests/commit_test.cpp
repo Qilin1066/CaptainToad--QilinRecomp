@@ -19,8 +19,10 @@
 #include <windows.h>
 #endif
 
+#include "../src/save_tree.hpp"
 #include "nx/save/commit.hpp"
 #include "nx/save/import.hpp"
+#include "qilin/rt/file.hpp"
 
 namespace fs = std::filesystem;
 using namespace nx::save;
@@ -89,6 +91,28 @@ Tree restart(const fs::path& data) {
     check(recover(data, error), "recover: " + error);
     check(!leftovers(data), "recover: nothing left but the save");
     return read_tree(save_folder(data));
+}
+
+void recovery_preview(const fs::path& root) {
+    using Action = RecoveryPreview::Action;
+    const auto data = root / "preview";
+    check(preview_recovery(data).action == Action::none && !fs::exists(data),
+          "preview does not create an empty profile");
+    write_tree(data / "save.old", kBefore);
+    write_tree(data / "save.tmp", kAfter);
+    const auto restore = preview_recovery(data);
+    check(restore.action == Action::restore_old && restore.source == data / "save.old" &&
+              restore.temporary_copy && restore.previous_copy && !fs::exists(save_folder(data)),
+          "preview identifies a recoverable previous save without restoring it");
+    write_tree(data / "save.new", kAfter);
+    const auto promote = preview_recovery(data);
+    check(promote.action == Action::promote_next && promote.source == data / "save.new" &&
+              read_tree(data / "save.new") == kAfter && read_tree(data / "save.old") == kBefore,
+          "a complete pending save takes precedence over the previous copy");
+    std::ofstream(save_folder(data)) << "preserve this";
+    const auto blocked = preview_recovery(data);
+    check(blocked.action == Action::blocked && !blocked.error.empty() && fs::is_regular_file(save_folder(data)),
+          "preview diagnoses an obstruction with no filesystem changes");
 }
 
 void basics(const fs::path& root) {
@@ -227,10 +251,57 @@ int main() {
     const fs::path root = fs::temp_directory_path() / ("toad_commit_test_" + std::to_string(std::random_device{}()));
     fs::remove_all(root, ec);
     basics(root);
+    recovery_preview(root);
     crash_before_commit(root);
     crash_in_commit(root, false);
     crash_in_commit(root, true);
     leftover_states(root);
+    {
+        const fs::path data = root / "interrupted-remount";
+        write_tree(save_folder(data), kBefore);
+        write_tree(data / "save.work.previous", kAfter);
+        std::string error;
+        check(commit(data, error) && read_tree(save_folder(data)) == kAfter &&
+                  read_tree(working_folder(data)) == kAfter && !fs::exists(data / "save.work.previous"),
+              "a commit recovers a working copy moved aside by an interrupted remount");
+    }
+    {
+        const fs::path data = root / "blocked-working-copy";
+        write_tree(save_folder(data), kBefore);
+        std::ofstream(working_folder(data)) << "keep this file";
+        std::string error;
+        check(!open_working(data, error) && fs::is_regular_file(working_folder(data)) && read_tree(save_folder(data)) == kBefore,
+              "remount fails without deleting a file occupying the working folder");
+    }
+    {
+        const fs::path data = root / "leftover-working-backup";
+        write_tree(save_folder(data), kBefore);
+        write_tree(working_folder(data), kAfter);
+        const fs::path previous = data / "save.work.previous";
+        std::ofstream(previous) << "keep this obstruction";
+        std::string error;
+        check(commit(data, error) && read_tree(save_folder(data)) == kAfter && fs::is_regular_file(previous),
+              "a current working copy can commit while a separate remount backup path is obstructed");
+        check(!open_working(data, error) && read_tree(working_folder(data)) == kAfter && fs::is_regular_file(previous),
+              "remount preserves the working copy when its backup path is obstructed");
+    }
+    {
+        const fs::path data = root / "occupied-rename-target";
+        const fs::path from = data / "source", target = data / "existing";
+        write_tree(from, kBefore);
+        fs::create_directory(target);
+        std::string error;
+        check(!nx::save::detail::move_folder(from, target, error) && read_tree(from) == kBefore &&
+                  fs::is_empty(target) && !error.empty(),
+              "a save folder move preserves an existing empty destination");
+        std::error_code collision;
+        qilin::rt::rename_exclusive(from, target, collision);
+        check(collision && read_tree(from) == kBefore && fs::is_empty(target),
+              "the exclusive rename preserves an occupied target without a caller-side precheck");
+        const auto free = data / "renamed";
+        qilin::rt::rename_exclusive(from, free, collision);
+        check(!collision && !fs::exists(from) && read_tree(free) == kBefore, "the exclusive rename can use a free target");
+    }
 #if defined(_WIN32)
     {
         const fs::path data = root / "failed-remount";

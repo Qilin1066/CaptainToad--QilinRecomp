@@ -1,4 +1,5 @@
 #include "qilin/host/cache_file.hpp"
+#include "qilin/rt/file.hpp"
 
 #include <array>
 #include <atomic>
@@ -9,43 +10,31 @@
 #include <string>
 #include <string_view>
 #ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <io.h>
 #include <process.h>
 #else
-#include <fcntl.h>
 #include <unistd.h>
 #endif
 
 namespace qilin::host::cache_file {
 
 namespace {
-#if !defined(_WIN32)
-bool sync_descriptor(int fd) {
-    int result;
-    do {
-        result = fsync(fd);
-    } while (result == -1 && errno == EINTR);
-    return result == 0;
+std::atomic<unsigned> serial{0};
+std::filesystem::path cache_target(const std::filesystem::path& path) {
+    if (!rt::valid_file_path(path)) return {};
+    std::error_code ec;
+    auto target = std::filesystem::absolute(path, ec);
+    if (ec) return {};
+    const auto status = std::filesystem::symlink_status(target, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) return {};
+    if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status) &&
+        !std::filesystem::is_symlink(status)) return {};
+    return target;
 }
-#endif
 
-bool valid_path(const std::filesystem::path& path) {
-    return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
-}
-
-// Road Rage's checked replacement: a unique sibling temporary, synced and
+// Write a unique sibling temporary, synced and
 // closed before replacing the last complete cache. No game data belongs here.
 template <typename Write>
 bool replace(const std::filesystem::path& path, Write write_contents) {
-    if (!valid_path(path)) return false;
-    static std::atomic<unsigned> serial{0};
 #ifdef _WIN32
     const int pid = _getpid();
 #else
@@ -54,52 +43,18 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
     std::filesystem::path temporary;
     std::FILE* file = nullptr;
     for (unsigned attempt = 0; attempt < 32 && !file; ++attempt) {
-        temporary = path.parent_path() / (".qilin.tmp.cache." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1)));
-#ifdef _WIN32
-        file = _wfopen(temporary.c_str(), L"wbx");
-#else
-        file = std::fopen(temporary.c_str(), "wbx");
-#endif
+        temporary = path.parent_path() / (".qilin.tmp.cache." + std::to_string(pid) + "." +
+                                          std::to_string(serial.fetch_add(1, std::memory_order_relaxed)));
+        file = rt::open_file(temporary, "wbx");
         if (!file && errno != EEXIST) break;
     }
     if (!file) return false;
-#if !defined(_WIN32)
-    // Not kept across an exec, as qilin::rt::open_file's: a reset starts the game again in this process.
-    (void)fcntl(fileno(file), F_SETFD, FD_CLOEXEC);
-#endif
-    bool ok = write_contents(file) && std::fflush(file) == 0;
-#ifdef _WIN32
-    if (ok) ok = _commit(_fileno(file)) == 0;
-#else
-    if (ok) ok = sync_descriptor(fileno(file));
-#endif
+    bool ok = write_contents(file) && rt::sync_file(file);
     if (std::fclose(file) != 0) ok = false;
     if (ok) {
-#ifdef _WIN32
-        // A replacement fails for a moment with ACCESS_DENIED or SHARING_VIOLATION while the file it
-        // replaces is held: by another writer's rename to the same name (two at once fail this way on
-        // some volumes every time), a virus scanner or the search indexer reading the new file. Tried
-        // again for up to a second, not for a folder in its place. (One such moment failed the write.)
-        for (int tries = 0;; ++tries) {
-            ok = MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-            if (ok || tries == 100) break;
-            const DWORD error = GetLastError();
-            const DWORD attributes = GetFileAttributesW(path.c_str());
-            if ((error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
-                (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)))
-                break;
-            Sleep(10);
-        }
-#else
         std::error_code ec;
-        std::filesystem::rename(temporary, path, ec);
+        rt::rename_file(temporary, path, ec);
         ok = !ec;
-        if (ok) {
-            const auto parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
-            const int directory = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (directory >= 0) { (void)sync_descriptor(directory); close(directory); }
-        }
-#endif
     }
     if (!ok) {
         std::error_code ignored;
@@ -114,22 +69,32 @@ bool put(std::FILE* file, std::string_view bytes) {
 }  // namespace
 
 bool write(const std::filesystem::path& path, std::string_view bytes) {
-    return replace(path, [&](std::FILE* file) { return put(file, bytes); });
+    return write_parts(path, std::span(&bytes, 1));
+}
+
+bool write_parts(const std::filesystem::path& path, std::span<const std::string_view> parts) {
+    const auto target = cache_target(path);
+    return !target.empty() && replace(target, [&](std::FILE* file) {
+        for (const auto part : parts)
+            if (!put(file, part)) return false;
+        return true;
+    });
 }
 
 // Keep a key journal whole on failure, so the producer can retry every byte
 // without appending a duplicate prefix or a second header after a short write.
 // The renderer's saver serializes journal updates.
 bool append(const std::filesystem::path& path, std::string_view bytes) {
-    if (!valid_path(path)) return false;
+    const auto target = cache_target(path);
+    if (target.empty()) return false;
     if (bytes.empty()) return true;
     std::error_code ec;
-    const bool exists = std::filesystem::exists(path, ec);
+    const bool exists = std::filesystem::exists(target, ec);
     if (ec) return false;
-    if (!exists) return write(path, bytes);
-    if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
-    return replace(path, [&](std::FILE* file) {
-        std::ifstream input(path, std::ios::binary);
+    if (!exists) return replace(target, [&](std::FILE* file) { return put(file, bytes); });
+    if (!std::filesystem::is_regular_file(target, ec) || ec) return false;
+    return replace(target, [&](std::FILE* file) {
+        std::ifstream input(target, std::ios::binary);
         if (!input) return false;
         std::array<char, 65536> block;
         for (;;) {

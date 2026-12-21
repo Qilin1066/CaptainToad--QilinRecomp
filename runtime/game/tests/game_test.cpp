@@ -1,6 +1,7 @@
 // The engine hooks without the game: the 1.3.0 table's shape, the fixed step, camera interpolation, the display
 // arithmetic, and the overrides installed into a made-up main module whose "game functions" are this test's.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdarg>
@@ -8,11 +9,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nx/cpu.h>
@@ -147,7 +150,7 @@ float drawn_x = 0.0f;          // the camera's x when the frame was drawn
 float true_x = 0.0f;           // the camera's x as the game last stepped it
 uint32_t agl_w = 0, agl_h = 0, agl_hw = 0, agl_hh = 0;  // what initAgl was given: docked, handheld
 float proj_aspect = 0.0f, proj_fovy = 0.0f;
-float stick_seen = 0.0f;
+float stick_seen = 0.0f, stick_seen_y = 0.0f, stick_input_y = 0.0f;
 
 void game_proc_frame(nx::CPU& c) {
     ++n_frames;
@@ -174,6 +177,7 @@ void game_movement(nx::CPU& c) {
     call("kitPreDrawGraphics", c);
     call("getRightStick", c);
     stick_seen = c.v[0].f32[0];
+    stick_seen_y = c.v[1].f32[0];
 }
 void game_director_update(nx::CPU&) {}
 void game_pre_draw(nx::CPU& c) {
@@ -195,7 +199,7 @@ void game_proj_set(nx::CPU& c) {
 }
 void game_right_stick(nx::CPU& c) {
     c.v[0].f32[0] = 0.25f;
-    c.v[1].f32[0] = 0.0f;
+    c.v[1].f32[0] = stick_input_y;
 }
 void game_other(nx::CPU&) {}
 
@@ -432,6 +436,14 @@ static void test_camera_math() {
     check(!lerp_camera(a, far, 0.5f, out) && near(out.pos.x, 5000), "a cut is not interpolated");
     const LookAt turned{{0, 0, 10}, {10, 0, 10}, {0, 1, 0}};  // 90 degrees
     check(!lerp_camera(a, turned, 0.5f, out), "a sharp turn is a cut");
+    auto rolled = b;
+    rolled.up = {0, -1, 0};
+    check(!lerp_camera(a, rolled, 0.5f, out) && near(out.up.y, -1.0f), "opposite up vectors do not collapse at the midpoint");
+    check(!lerp_camera(a, b, std::numeric_limits<float>::quiet_NaN(), out) && near(out.pos.x, b.pos.x),
+          "invalid interpolation time leaves the current camera intact");
+    auto collapsed = b;
+    collapsed.at = collapsed.pos;
+    check(!lerp_camera(a, collapsed, 0.5f, out), "a camera with no viewing direction is not interpolated");
 }
 
 static void test_display() {
@@ -458,6 +470,8 @@ static void test_display() {
     check(near(q.aspect, 21.0f / 9.0f) && near(q.fovy, 0.785f), "Hor+: aspect widened, vertical fov kept");
     q = adjust_perspective({1, 10000, 0.785f, 1.0f}, uw);
     check(near(q.aspect, 1.0f), "a square projection (render to texture) is left");
+    q = adjust_perspective({1, 10000, 0.785f, kAspect169}, plan_display(0.0f), 1.0f, 16);
+    check(q.near_z == 1.0f && q.far_z == 160000.0f, "draw distance extends the far clipping plane");
     q = adjust_perspective({1, 10000, 0.785f, kAspect169}, plan_display(0.0f), 1.2f);
     check(near(q.fovy, 0.942f) && near(q.aspect, kAspect169), "fov scale");
     float sx = 0, sy = 0;
@@ -529,6 +543,18 @@ static void test_display() {
         check(own > 1.2f && own < 1.25f, "pool: the game's pool alone holds about 123%");
     }
     check(near(scale_for_pool(0.0f, 0.5f, kGameTexturePool), 0.5f), "pool: below the game's scale, as asked");
+    const float capped = scale_for_pool(0.0f, 1.0f, kGameTexturePool, 1000);
+    const DisplayPlan cap_plan = plan_display(0.0f, capped);
+    check(capped < 1.0f && cap_plan.width <= 1000 &&
+          !plan_fits(plan_display(0.0f, capped + 0.01f), kGameTexturePool, 1000),
+          "pool: find the largest safe percentage even below native resolution");
+    check(texture_pool_for(UINT32_MAX, UINT32_MAX) == (UINT64_MAX & ~0xfffffull),
+          "pool: oversized estimates saturate at the largest whole MiB");
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const DisplayPlan recovered = plan_display(nan, nan);
+    check(recovered.width == 1920 && recovered.height == 1080, "display: invalid numeric inputs use the default dimensions");
+    check(!plan_fits(plan_display(0.0f, 1.0f, 0), kMaxTexturePool, 16384), "an empty frame buffer is not a usable plan");
+    check(blend_for_steps(1e-9f, 3) > 2.9e-9f, "very small exposure rates still accumulate across logic steps");
     // The frame buffer from the picture's area: whole factors for integer scaling, the largest the pool allows.
     {
         const float ultra = 3440.0f / 1440.0f;
@@ -566,6 +592,9 @@ static void test_display() {
         pk = pick_scale(phone, 1080, 4.0f, false, kMaxTexturePool, 0);
         check(near(pk.factor, 4.0f), "pick: an unknown largest image limits nothing");
     }
+    const ScalePick sub_native = pick_scale(0.0f, 1080, 1.0f, true, kGameTexturePool, 1000);
+    check(sub_native.limited && sub_native.factor < 1.0f && plan_display(0.0f, sub_native.scale).width <= 1000,
+          "pick: fall back to a safe fractional size when a whole factor cannot fit");
     // The 3D scene's buffers follow the frame buffer, the game's dynamic resolution kept.
     check(scene_buffer_size(1920, 1920, 1920) == 1920 && scene_buffer_size(1080, 1080, 720) == 1080,
           "scene: the game's own at its frame buffer or below");
@@ -587,6 +616,8 @@ static void test_display() {
           "shadow map 1x, 2x, 4x");
     check(shadow_size(4096, 4) == 8192 && shadow_size(1000, 2) == 2000 && shadow_size(0, 2) == 0,
           "shadow map capped, a multiple of 8, none left none");
+    check(shadow_size(INT32_MAX, 4) == 8192 && scene_buffer_size(INT32_MAX, 1, UINT32_MAX) == INT32_MAX,
+          "scene and shadow sizes stay inside their integer output ranges");
     mouse_to_stick(20, 0, 40, sx, sy);
     check(near(sx, 0.5f) && near(sy, 0.0f), "mouse to stick");
     mouse_to_stick(400, -400, 40, sx, sy);
@@ -844,6 +875,51 @@ static void test_overrides() {
     g_now += 16'666'667;
     call("procFrame", *c);
     check(near(stick_seen, 0.25f), "and is used up");
+    s.camera_stick_gain = 2.0f;
+    s.invert_camera_x = true;
+    stick_input_y = -0.25f;
+    set_settings(s);
+    add_mouse_motion(10.0f, 0.0f);
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    check(near(stick_seen, -0.75f) && near(stick_seen_y, -0.5f), "horizontal inversion applies after mouse and stick are combined");
+    s.invert_camera_x = false;
+    s.invert_camera_y = true;
+    set_settings(s);
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    check(near(stick_seen, 0.5f) && near(stick_seen_y, 0.5f), "vertical inversion can be changed while playing");
+    add_mouse_motion(std::numeric_limits<float>::quiet_NaN(), 10.0f);
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    check(near(stick_seen, 0.5f) && near(stick_seen_y, 0.75f), "one invalid mouse axis preserves the other axis");
+    add_mouse_motion(20.0f, 20.0f);
+    clear_mouse_motion();
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    check(near(stick_seen, 0.5f) && near(stick_seen_y, 0.5f), "clearing pending mouse motion removes both deltas");
+    stick_input_y = 0.0f;
+
+    s.frame_rate = 30;
+    set_settings(s);
+    g_now += 33'333'334;
+    call("procFrame", *c);  // establish the frame stepper's wall-clock origin
+    const int frames_before_pause = n_frames;
+    pause_frames(true);
+    std::thread guest([&] { call("procFrame", *c); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!frames_parked() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool parked = frames_parked();
+    check(parked, "a pause request parks the guest at its frame boundary");
+    if (parked) {
+        check(n_frames == frames_before_pause, "a parked frame has not run the game");
+        g_now += 90'000'000;
+    }
+    pause_frames(false);
+    guest.join();
+    check(!frames_parked() && n_frames == frames_before_pause + 1, "resuming releases the parked frame");
+    check(last_step().ticks == 1, "resuming starts a fresh game clock without catching up menu time");
 }
 
 static void test_start_stage_request() {

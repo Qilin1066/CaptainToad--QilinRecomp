@@ -18,18 +18,25 @@
 set -eu
 unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# -ge 1 ] && [ $# -le 2 ] || { echo "usage: tools/player-kit/smoke-linux.sh <download.tar.gz> [oldest glibc]" >&2; exit 2; }
-tarball=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 floor=${2:-2.35}
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/package-path.sh"
+tarball=$(package_path "$1")
+fail() { echo "smoke test: $*" >&2; exit 1; }
+[ -f "$tarball" ] || fail "no download archive at $tarball"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-fail() { echo "smoke test: $*" >&2; exit 1; }
 
 mkdir "$scratch/unpacked"
 tar -xzf "$tarball" -C "$scratch/unpacked"
-set -- "$scratch"/unpacked/*
-[ $# -eq 1 ] && [ -d "$1" ] || fail "the download should hold one folder"
-top=$1
+top=
+for entry in "$scratch/unpacked/"* "$scratch/unpacked/".[!.]* "$scratch/unpacked/"..?*; do
+    if [ -e "$entry" ] || [ -L "$entry" ]; then
+        [ -z "$top" ] && [ -d "$entry" ] && [ ! -L "$entry" ] || fail "the download should hold one folder"
+        top=$entry
+    fi
+done
+[ -n "$top" ] || fail "the download should hold one folder"
 kit="$top/kit"
 # game.txt as the launcher reads it (kit_text.hpp): spaces around '=', a later line wins.
 . "$here/smoke-flags.sh"
@@ -52,7 +59,7 @@ for h in $KIT_HEADERS; do [ -f "$kit/include/$h" ] || fail "kit/include lacks th
 [ -n "$(ls "$kit/include")" ] || fail "kit/include is empty"
 [ -n "$(ls "$top/LICENSES")" ] || fail "LICENSES is empty"
 for f in zig/LICENSE zig/lib/libcxx/LICENSE.TXT SDL3/LICENSE.txt "Dear ImGui/LICENSE.txt" volk/LICENSE.md \
-         "AMD FidelityFX FSR 1/LICENSE.txt" SMAA/LICENSE.txt; do
+         "AMD FidelityFX FSR 1/LICENSE.txt" "AMD FidelityFX FSR 3/LICENSE.txt" SMAA/LICENSE.txt; do
     [ -s "$top/LICENSES/$f" ] || fail "no LICENSES/$f"
 done
 printf '%s\n' "$EXTRA_LICENCES" | while IFS= read -r f; do

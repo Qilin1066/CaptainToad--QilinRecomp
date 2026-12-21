@@ -2,6 +2,7 @@
 // store builds them), samplers, the views textures are sampled through, and the renderer's own objects (stand-ins for
 // unbound resources, the masked clear's pipeline).
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "pipeline_store.hpp"
@@ -154,13 +155,7 @@ void Replayer::draw_progress(GpuImage& img) {
 // ---- samplers and views -----------------------------------------------------------------------------------------
 
 VkSampler Replayer::sampler(const SamplerDesc& d) {
-    // The anisotropy override is part of the key: a change makes new samplers (the cache is bounded, bounded.hpp).
     const float forced = inbox().anisotropy.load(std::memory_order_relaxed);
-    SamplerCache::Key key;
-    static_assert(sizeof key == sizeof d + sizeof forced);
-    std::memcpy(key.data(), &d, sizeof d);
-    std::memcpy(key.data() + sizeof d, &forced, sizeof forced);
-    if (const VkSampler found = samplers_.find(key)) return found;
     auto ci = vk<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
     const uint32_t m = d.min_filter;
     ci.magFilter = d.mag_filter == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
@@ -170,30 +165,32 @@ VkSampler Replayer::sampler(const SamplerDesc& d) {
     ci.addressModeU = wrap(d.wrap_s, mirror_clamp), ci.addressModeV = wrap(d.wrap_t, mirror_clamp),
     ci.addressModeW = wrap(d.wrap_r, mirror_clamp);
     const float max_bias = gpu_.properties.limits.maxSamplerLodBias;
-    ci.mipLodBias = std::clamp(d.lod_bias, -max_bias, max_bias);
+    ci.mipLodBias = std::isnan(d.lod_bias) ? 0.0f : std::clamp(d.lod_bias, -max_bias, max_bias);
     // The override raises mipmapped samplers' anisotropy (not depth-compare ones: shadow maps keep their own).
     const bool mipmapped = m >= 2;
-    const float aniso = mipmapped && d.compare_mode != 1 ? std::max(d.max_anisotropy, forced) : d.max_anisotropy;
+    const float anisotropy = std::isnan(d.max_anisotropy) ? 1.0f : d.max_anisotropy;
+    const float aniso = mipmapped && d.compare_mode != 1 ? std::max(anisotropy, forced) : anisotropy;
     if (aniso > 1 && gpu_.max_anisotropy > 1) {
         ci.anisotropyEnable = VK_TRUE;
         ci.maxAnisotropy = std::min(aniso, gpu_.max_anisotropy);
     }
     ci.compareEnable = d.compare_mode == 1;
     ci.compareOp = d.compare_func >= 1 && d.compare_func <= 8 ? VkCompareOp(d.compare_func - 1) : VK_COMPARE_OP_ALWAYS;
-    ci.minLod = std::max(d.min_lod, 0.0f);
+    ci.minLod = std::isfinite(d.min_lod) ? std::max(d.min_lod, 0.0f) : 0.0f;
     // No mipmapping: level 0 only. Never under minLod (a minimum LOD above 0.25 with mipmapping off made an invalid
     // sampler: VUID-VkSamplerCreateInfo-maxLod-01973).
-    ci.maxLod = m <= 1 ? std::max(ci.minLod, 0.25f) : std::max(ci.minLod, d.max_lod);
+    const float maximum_lod = std::isfinite(d.max_lod) ? d.max_lod : VK_LOD_CLAMP_NONE;
+    ci.maxLod = std::max(ci.minLod, m <= 1 ? 0.25f : maximum_lod);
     const bool black = d.border[0] == 0 && d.border[1] == 0 && d.border[2] == 0;
     ci.borderColor = black ? (d.border[3] == 0 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK)
                            : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+    const auto key = SamplerCache::key(ci);
+    if (const VkSampler found = samplers_.find(key)) return found;
     VkSampler s = VK_NULL_HANDLE;
     check(vkCreateSampler(gpu_.device, &ci, nullptr, &s), "vkCreateSampler");
     // What the cache evicts may be in this frame's descriptor sets (and those of frames before it): destroyed with
     // the frame. Without a frame (the first samplers, before any work) there is nothing to evict.
-    std::vector<VkSampler> evicted;
-    samplers_.add(key, s, dummy_sampler_, evicted);
-    for (VkSampler e : evicted) {
+    if (const VkSampler e = samplers_.add(key, s, dummy_sampler_)) {
         if (cur_) cur_->retired_samplers.push_back(e);
         else vkDestroySampler(gpu_.device, e, nullptr);
     }

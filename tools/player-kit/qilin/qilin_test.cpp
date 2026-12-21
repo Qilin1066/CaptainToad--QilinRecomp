@@ -591,9 +591,22 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
     // layout.txt written by hand, as the README shows: a BOM, no blanks around '=', paths relative to its folder.
     {
         const fs::path hand = tmp / "hand-layout";
-        write_file(hand / "layout.txt", text("\xEF\xBB\xBF# mine\r\nexefs=exefs\r\n  romfs   =  data/romfs  \r\n"));
+        write_file(hand / "layout.txt", text("\xEF\xBB\xBF# mine\r\nexefs=exefs\r  romfs   =  data/romfs  \n"));
         const auto l = read_layout(hand, error);
         check(l && l->exefs == hand / "exefs" && l->romfs == hand / "data" / "romfs", "a hand-written layout.txt: " + error);
+        write_file(hand / "layout.txt", text("exefs=exefs\nromfs=\" romfs #2\" # comment with \"quotes\"\n"
+                                             "aoc.01009BF0072D5001=old\naoc.0x01009bf0072d5001=new\n"));
+        const auto quoted = read_layout(hand, error);
+        check(quoted && quoted->romfs == hand / " romfs #2" && quoted->aoc.size() == 1 &&
+                  quoted->aoc[0].second == hand / "new" && error.empty(),
+              "the tool preserves quoted paths and uses the last path for each add-on");
+        write_file(hand / "layout.txt", text("exefs=exefs\nromfs=romfs\naoc.0=missing\n"));
+        check(!read_layout(hand, error) && error == "layout.txt line 3: bad title id",
+              "the tool reports an invalid add-on ID on the same line as the runtime");
+        fs::remove(hand / "layout.txt");
+        fs::create_directory(hand / "layout.txt");
+        check(!read_layout(hand, error) && fs::is_directory(hand / "layout.txt"),
+              "a directory cannot be opened as a layout file");
     }
     // --keys naming a folder with no prod.keys: said, not keys taken from elsewhere.
     fs::create_directories(tmp / "no-keys-here");
@@ -652,9 +665,41 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
     code = extract(ex, tmp / "work2" / "game", {}, [](const std::string&) {}, error);
     const auto l2 = read_layout(tmp / "work2" / "game", error);
     check(code == 0 && l2 && fs::equivalent(l2->exefs, ex / "exefs") && l2->aoc.size() == 1, "an extracted folder's layout.txt names it");
+    i = identify(ex / "exefs" / "", kBuildName, {});
+    check(i.ok && i.message.find("1 add-on content pack") != std::string::npos, "an ExeFS folder uses its sibling RomFS and add-on content");
     write_file(ex / "exefs" / "main", fake_nso("f87603933acaa161726e465373dd020c"));
     i = identify(ex, kBuildName, {});
     check(i.code == 3 && i.message.find("1.3.0") != std::string::npos, "the base game's ExeFS: exit 3: " + i.message);
+
+    const fs::path collection = tmp / "versioned files", version = collection / "v196608";
+    write_file(collection / "v0" / "exefs" / "main", fake_nso("f87603933acaa161726e465373dd020c"));
+    write_file(collection / "v0" / "romfs" / "base.txt", text("base"));
+    write_file(collection / "exefs" / "main", fake_nso("f87603933acaa161726e465373dd020c"));
+    write_file(version / "exefs" / "main", fake_nso(kMainBuildId));
+    write_file(version / "exefs" / "sdk", Bytes(16, 1));
+    check(!identify(collection, kBuildName, {}).ok, "an update without its own RomFS does not use the base RomFS");
+    write_file(version / "romfs" / "updated.txt", text("updated"));
+    write_file(collection / "aoc" / "01009BF0072D5001" / "one.txt", text("shared"));
+    write_file(collection / "aoc" / "01009BF0072D5002" / "old.txt", text("shared"));
+    write_file(version / "aoc" / "01009BF0072D5002" / "romfs" / "two.txt", text("local"));
+    i = identify(collection, kBuildName, {});
+    check(i.ok && i.message.find("2 add-on content packs") != std::string::npos, "the collection selects the verified build and both add-ons");
+    const fs::path collection_work = tmp / "work collection";
+    code = extract(collection, collection_work, {}, [](const std::string&) {}, error);
+    const auto collected = read_layout(collection_work, error);
+    check(code == 0 && collected && fs::equivalent(collected->exefs, version / "exefs") &&
+              fs::equivalent(collected->romfs, version / "romfs") && collected->aoc.size() == 2 &&
+              fs::equivalent(collected->aoc[0].second, collection / "aoc" / "01009BF0072D5001") &&
+              fs::equivalent(collected->aoc[1].second, version / "aoc" / "01009BF0072D5002" / "romfs"),
+          "layout.txt points to the selected build and prefers its own copy of an add-on");
+    const fs::path second = collection / "update copy";
+    write_file(second / "exefs" / "main", fake_nso(kMainBuildId));
+    write_file(second / "exefs" / "sdk", Bytes(16, 1));
+    write_file(second / "romfs" / "updated.txt", text("another copy"));
+    i = identify(collection, kBuildName, {});
+    check(!i.ok && i.message.find("more than one extracted") != std::string::npos &&
+              i.message.find("update copy") != std::string::npos && i.message.find("v196608") != std::string::npos,
+          "a collection with two matching builds asks for a specific folder");
 
     // Another game's NSP: named by its title ID and version, exit 3.
     {

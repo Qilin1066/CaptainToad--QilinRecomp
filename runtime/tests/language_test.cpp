@@ -46,8 +46,22 @@ int main() {
         {"zh-Hans-CN", "zh-Hans"}, {"zh_CN.UTF-8", "zh-Hans"}, {"zh-Hant-TW", "zh-Hant"}, {"zh_HK", "zh-Hant"},
         {"zh-TW", "zh-Hant"},     {"ja_JP.UTF-8", "ja"},    {"ko-KR", "ko"},         {"nl_NL", "nl"},
         {"it_IT", "it"},          {"ru_RU.KOI8-R", "ru"},   {"sv_SE", "en-US"},      {"", "en-US"},
+        {"en-US-x-gb", "en-US"},  {"fr-Latn-CA", "fr-CA"}, {"fr-FR-u-rg-cazzzz", "fr"}, {"es-fonipa", "es"},
+        {"es-419-u-nu-latn", "es-419"}, {"pt-PT-x-br", "pt"}, {"zh-Hans-TW", "zh-Hans"}, {"zh-Hant-CN", "zh-Hant"},
     };
     for (const auto& c : cases) expect(switch_language(c.locale), c.language, c.locale);
+
+    const auto selected = nx::lang::posix_message_locale([](std::string_view name) -> const char* {
+        if (name == "LC_ALL") return "C";
+        return "fr_CA.UTF-8";
+    });
+    expect(switch_language(std::string(selected)), "en-US", "an explicit C locale takes precedence");
+    const auto fallback = nx::lang::posix_message_locale([](std::string_view name) -> const char* {
+        if (name == "LC_ALL") return "";
+        if (name == "LC_MESSAGES") return "fr_CA.UTF-8";
+        return "en_GB.UTF-8";
+    });
+    expect(switch_language(std::string(fallback)), "fr-CA", "message locale takes precedence over LANG");
 
     // nn::settings::RegionCode: Japan 0, the Americas 1, Europe 2, Korea and the Chinese languages 4.
     const struct {

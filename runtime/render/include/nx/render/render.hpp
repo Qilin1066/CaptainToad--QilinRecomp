@@ -11,6 +11,7 @@
 #include <nx/scene_capture.hpp>
 #include <memory>
 #include <span>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -357,6 +358,7 @@ struct CommandList {
 
 // nvnQueueSubmitCommands: the lists in order. A list may be submitted many times; the caller passes it each time.
 void submit(std::span<const std::shared_ptr<const CommandList>> lists);
+void submit(std::vector<std::shared_ptr<const CommandList>>&& lists);
 // nvnQueuePresentTexture: show that texture (one of a window's) after everything submitted before. A game thread
 // waits here while it is more than frames ahead (set_frames_ahead; kFramesAhead until set) presents ahead of the
 // main thread's replay.
@@ -384,9 +386,24 @@ void finish_to(uint64_t point);
 // How many presents have been shown (for frame pacing and the vsync event).
 uint64_t presented();
 
+struct PresentStatus {
+    uint64_t number = 0;  // includes presents the renderer could not turn into a picture
+    bool has_image = false;
+};
+PresentStatus last_present();
+
+struct Screenshot {
+    uint32_t width = 0, height = 0;
+    std::vector<uint8_t> rgba;
+};
+// Main thread. Reads the last game image after its post-processing and before the display adds overlays.
+Screenshot screenshot();
+// Main thread. The next frame starts a new interval after gameplay was paused.
+void break_timing_interval();
+
 // ---- the main thread --------------------------------------------------------------------------------------------
 // Takes the display the program made (window, Vulkan device, queue).
-void attach(qilin::host::Display& display);
+void attach(qilin::host::Display& display, std::string_view timing = {});
 // Replays what was submitted and presents; returns at once when there is nothing to do. Main thread only.
 void pump();
 // pump(), after waiting up to `max_wait_us` microseconds for something to do (work submitted, or GPU work finishing

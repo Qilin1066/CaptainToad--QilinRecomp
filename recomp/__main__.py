@@ -24,7 +24,34 @@ from .files import INSNS_PER_FILE, MARKER, open_if_changed  # noqa: F401 (tools/
 
 
 def cstr(s):
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    escaped = []
+    for ch in s:
+        if ch in '"\\':
+            escaped.append("\\" + ch)
+        elif ord(ch) < 32 or ord(ch) == 127:
+            escaped.append(f"\\{ord(ch):03o}")
+        else:
+            escaped.append(ch)
+    return '"' + "".join(escaped) + '"'
+
+
+def read_dispatched(path):
+    offsets = set()
+    with open(path, encoding="utf-8-sig") as f:
+        for number, line in enumerate(f, 1):
+            words = line.split("#", 1)[0].split()
+            if not words:
+                continue
+            try:
+                offset = int(words[0], 0)
+            except ValueError:
+                offset = -1
+            if not 0 <= offset <= 0xffffffffffffffff:
+                raise ValueError(f"{path}:{number}: expected an unsigned module offset")
+            if offset % 4:
+                raise ValueError(f"{path}:{number}: module offset must be aligned to 4 bytes")
+            offsets.add(offset)
+    return offsets
 
 
 def main():
@@ -52,6 +79,18 @@ def main():
         base = int(args.base, 0)
     except ValueError:
         ap.error(f"--base {args.base}: not a number (e.g. 0x4000000000)")
+    if not 0 <= base <= 0xffffffffffffffff:
+        ap.error("--base takes an unsigned 64-bit address")
+    args.base = base  # identical numeric addresses have identical stamp inputs
+    if not args.name.isidentifier():
+        ap.error("--name takes a valid identifier")
+    if args.only:
+        try:
+            args.only = sorted({int(value, 16) for value in args.only})
+        except ValueError:
+            ap.error("--only takes hexadecimal function offsets")
+        if args.only[0] < 0 or args.only[-1] > 0xffffffffffffffff:
+            ap.error("--only takes unsigned 64-bit function offsets")
     if not os.path.isfile(args.nso):
         ap.error(f"no module at {args.nso}: give the extracted exefs/main or exefs/sdk")
     if args.dispatched and not os.path.isfile(args.dispatched):
@@ -60,26 +99,54 @@ def main():
         ap.error("--jobs takes 1 or more")
     name = args.name
 
-    t = time.time()
+    t = time.perf_counter()
     made_from = None
     if args.stamp:
+        stamp = os.path.realpath(args.stamp)
+        source_paths = [args.nso] + ([args.dispatched] if args.dispatched else [])
+        if any(stamp == os.path.realpath(source) for source in source_paths):
+            ap.error("--stamp must be separate from the module and dispatch list")
+        output = os.path.realpath(args.out)
+        try:
+            inside_output = os.path.commonpath((output, stamp)) == output
+        except ValueError:  # paths on distinct Windows drives
+            inside_output = False
+        if inside_output:
+            ap.error("--stamp must be outside the generated output folder")
         settings = {k: v for k, v in sorted(vars(args).items()) if k not in ("nso", "out", "jobs", "stamp", "dispatched")}
         made_from = files.inputs(args.nso, settings, [args.dispatched] if args.dispatched else [])
         if files.up_to_date(args.stamp, made_from, args.out):
-            print(f"{name}: lifted already from the same module by the same lifter ({time.time() - t:.1f}s)")
+            print(f"{name}: lifted already from the same module by the same lifter ({time.perf_counter() - t:.1f}s)")
             return
-        files.remove_stamp(args.stamp)  # half-done from here until the end
+    try:
+        dispatched = read_dispatched(args.dispatched) if args.dispatched else set()
+    except (OSError, ValueError) as err:
+        ap.error(str(err))
     jobs = args.jobs if args.jobs else files.default_jobs()
-    with files.Workers(jobs) as workers:  # (started now: they start up while the analysis runs)
-        lift(args, name, base, t, workers)
+    try:
+        with files.Workers(jobs) as workers:  # (started now: they start up while the analysis runs)
+            missing = lift(args, name, base, t, workers, dispatched)
+            if missing:
+                offsets = ", ".join(f"{address:#x}" for address in missing)
+                ap.error(f"--only did not match function starts at {offsets}")
+    except (OSError, ValueError) as err:
+        ap.error(str(err))
     if made_from is not None:
         files.write_stamp(args.stamp, made_from, args.out)
 
 
-def lift(args, name, base, t, workers):
+def lift(args, name, base, t, workers, dispatched):
     m = nso.load(args.nso, name)
     an = analysis.analyze(m)
-    print(f"analysis: {len(an.functions)} functions, {len(an.jump_tables)} jump tables ({time.time() - t:.1f}s)")
+    print(f"analysis: {len(an.functions)} functions, {len(an.jump_tables)} jump tables ({time.perf_counter() - t:.1f}s)")
+
+    funcs = an.functions
+    if args.only:
+        want = set(args.only)
+        funcs = [f for f in funcs if f.start in want]
+        missing = sorted(want.difference(f.start for f in funcs))
+        if missing:
+            return missing
 
     os.makedirs(args.out, exist_ok=True)
     opts = emit.Options(**{k: (getattr(args, k) if getattr(args, k) is not None else
@@ -90,21 +157,12 @@ def lift(args, name, base, t, workers):
         summary = abi.summarize(an)
         print(f"abi: {sum(1 for f in summary.info.values() if f.livein_x or f.np_x or f.livein_v or f.np_v)} "
               f"functions outside the calling convention, {sum(1 for f in summary.info.values() if f.flags_in)} "
-              f"read NZCV on entry ({time.time() - t:.1f}s)")
+              f"read NZCV on entry ({time.perf_counter() - t:.1f}s)")
     print(f"options: {opts}")
     e = emit.Emitter(an, prefix=name, opts=opts, abi=summary)
     if args.dispatched:
-        with open(args.dispatched) as f:
-            for line in f:
-                word = line.split("#", 1)[0].split()
-                if word:
-                    e.dispatched.add(int(word[0], 0))
+        e.dispatched.update(dispatched)
         print(f"dispatched: {len(e.dispatched)} functions called through the table")
-    funcs = an.functions
-    if args.only:
-        want = {int(x, 16) for x in args.only}
-        funcs = [f for f in funcs if f.start in want]
-
     with open_if_changed(os.path.join(args.out, "funcs.h")) as h:
         # --base is an address in the reference layout (modules at 0x40_0000_0000); the build's NX_BASE (nx/cpu.h,
         # per host) moves all modules together, so the same generated code serves every platform.
@@ -117,22 +175,22 @@ def lift(args, name, base, t, workers):
     def progress(done, total):
         if done * 10 // total > step[0] or done == total:
             step[0] = done * 10 // total
-            print(f"  emitted {done}/{total} files ({time.time() - t:.0f}s)", flush=True)
+            print(f"  emitted {done}/{total} files ({time.perf_counter() - t:.0f}s)", flush=True)
 
     print(f"emitting on {workers.jobs} process{'es' if workers.jobs > 1 else ''}", flush=True)
     written = files.write_all(e, funcs, args.out, workers, progress)
 
     write_table(os.path.join(args.out, "table.cpp"), m, an, e, name, base)
 
-    with open(os.path.join(args.out, "report.txt"), "w") as out:
-        out.write(f"functions {len(funcs)}, handled {e.handled}, unhandled {sum(e.unhandled.values())}\n")
-        out.write(f"jump tables {len(an.jump_tables)}, unresolved br (indirect tail calls) {len(an.unresolved_br)}\n\n")
-        for mn, n in e.unhandled.most_common():
-            out.write(f"{n:8} {mn}\n")
+    lines = [f"functions {len(funcs)}, handled {e.handled}, unhandled {sum(e.unhandled.values())}\n",
+             f"jump tables {len(an.jump_tables)}, unresolved br (indirect tail calls) {len(an.unresolved_br)}\n\n"]
+    lines.extend(f"{n:8} {mn}\n" for mn, n in e.unhandled.most_common())
+    files.write_if_changed(os.path.join(args.out, "report.txt"), "".join(lines), with_marker=False)
     print(f"done: {len(written)} files, handled {e.handled}, unhandled {sum(e.unhandled.values())} "
-          f"({time.time() - t:.0f}s)")
+          f"({time.perf_counter() - t:.0f}s)")
     for mn, k in e.unhandled.most_common(30):
         print(f"  {k:7} {mn}")
+    return []
 
 
 REF_BASE = 0x4000000000  # where --base addresses are measured from (NX_BASE of the reference layout)

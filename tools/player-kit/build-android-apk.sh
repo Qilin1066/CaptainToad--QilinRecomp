@@ -25,7 +25,35 @@
 set -euo pipefail
 unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# = 2 ] || { echo "usage: $0 <version> <output folder>" >&2; exit 2; }
-version=$1; out=$(mkdir -p "$2" && cd "$2" && pwd)
+version=$1
+if [[ ! "$version" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]; then
+    echo "Invalid Android build version: $version" >&2
+    exit 2
+fi
+code=1
+if [[ "$version" =~ ^([0-9]{1,4})\.([0-9]{1,3})(\.([0-9]{1,3}))?$ ]]; then
+    major=${BASH_REMATCH[1]}
+    minor=${BASH_REMATCH[2]}
+    patch=${BASH_REMATCH[4]:-0}
+    code=$((10#$major * 1000000 + 10#$minor * 1000 + 10#$patch))
+    if ((code < 1 || code > 2100000000)); then
+        echo "Android versionCode is out of range: $code" >&2
+        exit 2
+    fi
+elif [[ "$version" =~ ^[0-9.]+$ && "$version" == *.* ]]; then
+    echo "Invalid numeric Android build version: $version" >&2
+    exit 2
+fi
+: "${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK folder}"
+: "${ANDROID_NDK:?Set ANDROID_NDK to the pinned NDK folder}"
+: "${DEVICE_ZIG:?Set DEVICE_ZIG to the ARM64 device compiler}"
+: "${DEVICE_ZIG_X86_64:?Set DEVICE_ZIG_X86_64 to the x86-64 device compiler}"
+build_tools=$ANDROID_HOME/build-tools/35.0.0
+if [ ! -x "$build_tools/zipalign" ] || { [ -n "${QILIN_KEYSTORE:-}" ] && [ ! -x "$build_tools/apksigner" ]; }; then
+    echo "Missing Android package verification tools in $build_tools" >&2
+    exit 2
+fi
+out=$(mkdir -p "$2" && cd "$2" && pwd)
 root=$(cd "$(dirname "$0")/../.." && pwd)
 here=$root/tools/player-kit
 builds=${QILIN_ANDROID_BUILD:-$root/build-android}
@@ -35,12 +63,6 @@ game=captaintoad
 kit_targets="captaintoad_kit qilin"
 
 . "$here/games.sh"
-case $version in
-    *[!0-9.]*|"") code=1 ;;  # a development build
-    *) IFS=. read -r major minor patch <<< "$version"
-       code=$(( major * 1000000 + minor * 1000 + ${patch:-0} )) ;;
-esac
-
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
@@ -105,11 +127,11 @@ build_apk arm64-v8a "$DEVICE_ZIG" assembleRelease
 apks=$stage/project-arm64-v8a/app/build/outputs/apk
 release=$apks/release/app-release.apk
 [ -f "$release" ] || release=$apks/release/app-release-unsigned.apk
-cp "$release" "$out/$PACKAGE-$version-android.apk"
 build_apk x86_64 "$DEVICE_ZIG_X86_64" assembleDebug
-cp "$stage/project-x86_64/app/build/outputs/apk/debug/app-debug.apk" "$out/$PACKAGE-$version-android-selftest.apk"
-"$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$out/$PACKAGE-$version-android.apk"
+selftest=$stage/project-x86_64/app/build/outputs/apk/debug/app-debug.apk
+"$build_tools/zipalign" -c -P 16 4 "$release"
+"$build_tools/zipalign" -c -P 16 4 "$selftest"
 if [ -n "${QILIN_KEYSTORE:-}" ]; then
-    "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$out/$PACKAGE-$version-android.apk"
+    "$build_tools/apksigner" verify --print-certs "$release"
 fi
-ls -l "$out"
+python3 "$here/publish-android-apks.py" "$out" "$PACKAGE-$version" "$release" "$selftest"

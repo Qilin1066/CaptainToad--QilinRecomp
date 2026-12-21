@@ -7,6 +7,10 @@
 #include <string>
 #include <vector>
 
+namespace qilin::rt {
+struct DataFolderChoice;
+}
+
 namespace qilin::host {
 
 // The game this program is (one project builds several): the name of its
@@ -15,13 +19,16 @@ namespace qilin::host {
 // user_folder() is asked.
 void set_app(const char* folder, const char* title);
 const char* app_title();
+// Set an explicit data folder before the first call to user_folder().
+void set_user_folder_override(std::filesystem::path folder);
+rt::DataFolderChoice locate_user_folder(std::filesystem::path argument, std::error_code& error);
 
 // The game's data folder, as the other Qilin recomps keep theirs:
 // qilin/<folder> (set_app) in the platform's per-user application data (Windows:
 // %LOCALAPPDATA%; macOS: ~/Library/Application Support; iPadOS and iOS: the
 // app's Documents, which the Files app shows; elsewhere $XDG_DATA_HOME or
-// ~/.local/share), or TOAD_SAVE_DIR if set, else QILIN_SAVE_DIR (the
-// launcher's name for it). Created
+// ~/.local/share), or the explicit override, TOAD_SAVE_DIR, or QILIN_SAVE_DIR (the
+// launcher's name for it). A relative override is resolved on the first call. The folder is created
 // if missing. Up to v0.17.0 it was SDL's folder for Qilin/WiiSports-WiiPlay-QilinComp,
 // shared by the three games: each takes a copy of what's there, once.
 std::filesystem::path user_folder();
@@ -37,7 +44,8 @@ std::filesystem::path move_old_folder(const std::filesystem::path& before, const
 // One copy of the game to a data folder: two would overwrite each other's settings, saves,
 // pipeline cache and log. Takes `<folder>.lock` in user_folder() for this process (held until it
 // ends, however it ends: the system drops the lock with the process); false if another process
-// holds it (after waiting up to `wait_ms` for it to let go). If the folder can't be locked at all
+// holds it (after waiting up to `wait_ms` for it to let go) or the lock path has a different file type.
+// If the folder can't be locked at all
 // (a file system without locks), says so on stderr and returns true: the lock guards, it never
 // stops the game on its own account. (From Mario Kart: Double Dash!! and Billy Hatcher.)
 bool lock_user_folder(unsigned wait_ms);

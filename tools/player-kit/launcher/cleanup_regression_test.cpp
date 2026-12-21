@@ -1,6 +1,17 @@
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -15,13 +26,15 @@
 using namespace qilin::launcher;
 namespace fs = std::filesystem;
 int main(int argc, char** argv) {
-#if defined(_WIN32)
     if (argc == 2 && std::string_view(argv[1]) == "--write-both") {
         std::cout << "stdout" << std::endl;
         std::cerr << "stderr" << std::endl;
         return 0;
     }
-#endif
+    if (argc == 2 && std::string_view(argv[1]) == "--read-child-env") {
+        if (const char* value = std::getenv("QILIN_TEST_OVERRIDE")) std::cout << value;
+        return 0;
+    }
     if (argc != 2 && argc != 3) return 2;
     const auto root = fs::absolute(argv[1]).lexically_normal();
     if (root.parent_path() != fs::current_path() || !root.filename().string().starts_with("cleanup")) return 2;
@@ -58,7 +71,6 @@ int main(int argc, char** argv) {
     check(tail(sample, 2) == "  detail\n  error ", "log tail keeps meaningful whitespace and reads from the end");
     check(!read_file(kit.top), "a directory is not a readable text file");
     check(!sha256_file(kit.top), "a directory is not a hashable file");
-#if defined(_WIN32)
     const auto output = kit.top / "combined.txt";
     Command child;
     child.exe = fs::path(argv[0]);
@@ -69,11 +81,34 @@ int main(int argc, char** argv) {
     const auto ran = run(child);
     check(ran && *ran == 0, "child writing both streams failed");
     const auto combined = read_file(output);
-    check(combined && *combined == "stdout\r\nstderr\r\n", "concurrent stream offsets overwrote output");
+#if defined(_WIN32)
+    const std::string paired_output = "stdout\r\nstderr\r\n";
+#else
+    const std::string paired_output = "stdout\nstderr\n";
+#endif
+    check(combined && *combined == paired_output, "concurrent stream offsets overwrote output");
+    const auto alias = kit.top / "combined-alias.txt";
+    fs::create_hard_link(output, alias, ec);
+    if (!ec) {
+        child.err = alias;
+        const auto aliased = run(child);
+        check(aliased && *aliased == 0 && read_file(output).value_or("") == paired_output, "aliased child logs used separate offsets");
+    }
     child.args = {std::string("abc\0def", 7)};
     check(!run(child), "an embedded NUL truncated a child argument");
     check(read_file(output) == combined, "invalid child command truncated an existing log");
-#endif
+    child.args = {"--write-both"};
+    child.err = kit.top / "missing child-log directory" / "errors.txt";
+    check(!run(child) && read_file(output) == combined, "failing to open stderr truncated an existing stdout log");
+    child.cwd = sample;
+    child.err = output;
+    check(!run(child) && read_file(output) == combined, "a working directory that is a file truncated a child log");
+    child.cwd.clear();
+    child.args = {"--read-child-env"};
+    child.environment = {{"QILIN_TEST_OVERRIDE", "older"}, {"QILIN_TEST_OVERRIDE", "latest"}};
+    const auto env_read = run(child);
+    check(env_read && *env_read == 0 && read_file(output).value_or("") == "latest", "the last environment override did not take effect");
+
     const auto record = kit.top / "concurrent.txt";
     const auto legacy_temp = kit.top / "concurrent.txt.tmp";
     write(legacy_temp, "separate file");
@@ -104,9 +139,25 @@ int main(int argc, char** argv) {
                                 show(recompiler) + "\r\nkit/ shipped.txt\r\n";
     write(current, "keep");
     write(obsolete, "remove");
+    const auto inventory_legacy = kit.top / "old-shipped.txt";
+    write(inventory_legacy, "keep until the inventory is valid");
+    kit.old_files = {"old-shipped.txt"};
     check(write_file(manifest, entries + "../outside.txt\n").has_value(), "invalid manifest fixture");
+    const auto invalid_manifest = tidy_folder(kit);
+    check(!invalid_manifest.problems.empty() && fs::exists(obsolete) && fs::exists(inventory_legacy),
+          "malformed manifest allowed partial cleanup");
+    kit.old_files.clear();
+#if defined(_WIN32)
+    const auto unicode = kit.kit / fs::path(u8"\u00e9tat.txt");
+    write(unicode, "keep with an equivalent Windows path");
+    check(write_file(manifest, entries + "kit/\xc0.txt\n").has_value(), "invalid UTF-8 inventory fixture");
+    const auto invalid_utf8 = tidy_folder(kit);
+    check(!invalid_utf8.problems.empty() && fs::exists(unicode) && fs::exists(obsolete),
+          "invalid UTF-8 inventory allowed cleanup");
+    check(write_file(manifest, entries + show(fs::path(u8"kit/\u00c9TAT.TXT")) + "\n").has_value(), "Unicode case inventory");
     (void)tidy_folder(kit);
-    check(fs::exists(obsolete), "malformed manifest allowed partial cleanup");
+    check(fs::exists(unicode), "cleanup removed a file listed with different Unicode case");
+#endif
     check(write_file(manifest, entries).has_value(), "manifest fixture");
     (void)tidy_folder(kit);
     check(fs::exists(current) && !fs::exists(obsolete), "cleanup changed a literal manifest path or ignored its BOM");
@@ -135,6 +186,13 @@ int main(int argc, char** argv) {
     write(kit.top / "old.txt", "D:/from-bom.iso");
     (void)tidy_folder(kit);
     check(read_file(kit.disc_file()).value_or("") == "D:/from-bom.iso", "BOM-only destination discarded the legacy record");
+    fs::remove(kit.disc_file());
+    check(write_file(kit.top / "old.txt", std::string("D:/bad\0path.iso", 15)).has_value(), "NUL path fixture");
+    const auto invalid_path = tidy_folder(kit);
+    check(!invalid_path.problems.empty() && fs::exists(kit.top / "old.txt") && !fs::exists(kit.disc_file()),
+          "cleanup removed a corrupted legacy path record");
+    write(kit.disc_file(), "D:/from-bom.iso");
+    fs::remove(kit.top / "old.txt");
 
     kit.old_input_files.clear();
     kit.old_files = {fs::relative(kit.disc_file(), kit.top).generic_string()};
@@ -205,12 +263,34 @@ int main(int argc, char** argv) {
         };
         const fs::path stale = staging(".qilin-update-1-0"), legacy = staging(".qilin-update"), kept = staging(".qilin-update-2-0");
         write(kept / "KEPT.txt", "the only copy");
+        const fs::path notes = staging(".qilin-update-notes");
         const fs::path other = root / "other download.qilin-update-3-0";
         fs::create_directories(other);
         fs::create_directories(kit.top / "kit.old" / "lib");
         fs::create_directories(kit.top / "LICENSES.old");
         const fs::path staged_launcher = kit.top / from_utf8(show(kit.launcher.filename()) + ".qilin-new");
         write(staged_launcher, "new");
+#if defined(_WIN32)
+        auto lock_path = kit.top;
+        lock_path += L".qilin-update.lock";
+        HANDLE lock = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(lock != INVALID_HANDLE_VALUE, "couldn't reserve the test update lock");
+        if (lock != INVALID_HANDLE_VALUE) {
+            clean_after_update(kit);
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            check(fs::exists(stale) && fs::exists(staged_launcher), "startup cleanup ran while another update held its lock");
+            Release release;
+            release.asset_name = "fixture.zip";
+            UpdateProgress progress;
+            std::atomic<bool> cancelled = false;
+            kit.package = "Fixture";
+            const auto result = install_update(kit, release, progress, cancelled);
+            check(!result && result.error().find("another launcher") != std::string::npos,
+                  "an update did not report the existing installation lock");
+            CloseHandle(lock);
+        }
+#endif
         clean_after_update(kit);
         const auto gone = [&] {
             return !fs::exists(stale) && !fs::exists(legacy) && !fs::exists(kit.top / "kit.old") && !fs::exists(kit.top / "LICENSES.old") &&
@@ -220,6 +300,7 @@ int main(int argc, char** argv) {
         check(gone(), "an update's leftovers were not removed at start-up");
         check(fs::exists(kept / "previous-kit" / "game.txt") && fs::exists(other) && fs::exists(kit.launcher) && fs::exists(kit.kit),
               "start-up cleanup removed a kept download, another download's folder or the live files");
+        check(fs::exists(notes / "previous-kit" / "game.txt"), "cleanup removed a similarly named folder");
         fs::remove_all(kept, ec);
         fs::remove_all(other, ec);
     }

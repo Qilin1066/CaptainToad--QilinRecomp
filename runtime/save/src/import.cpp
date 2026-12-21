@@ -5,8 +5,10 @@
 #include "nx/save/import.hpp"
 
 #include "nx/save/commit.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/options.hpp"
+#include "qilin/rt/text.hpp"
 #include "save_tree.hpp"
 
 #include <algorithm>
@@ -21,6 +23,7 @@
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <tuple>
 
 namespace nx::save {
 
@@ -75,17 +78,6 @@ std::string hex16(uint64_t v) {
     return buf;
 }
 
-std::vector<uint8_t> read_all(const fs::path& p, size_t limit) {
-    std::ifstream f(p, std::ios::binary);
-    std::vector<uint8_t> out;
-    if (!f) return out;
-    out.resize(limit + 1);
-    f.read(reinterpret_cast<char*>(out.data()), std::streamsize(out.size()));
-    if (f.bad() || (f.fail() && !f.eof())) return {};
-    out.resize(size_t(f.gcount()));
-    return out;
-}
-
 uint32_t get32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
 uint64_t get64(const uint8_t* p) { return uint64_t(get32(p)) | uint64_t(get32(p + 4)) << 32; }
 
@@ -104,8 +96,12 @@ bool local_tm(std::time_t t, std::tm& tm) {
 std::string time_text(fs::file_time_type t, const char* format) {
     if (t == fs::file_time_type{}) return {};
     // file_clock to system_clock through "now" on both (clock_cast is not everywhere yet).
-    const auto sys = std::chrono::system_clock::now() +
-                     std::chrono::duration_cast<std::chrono::system_clock::duration>(t - fs::file_time_type::clock::now());
+    using Clock = std::chrono::system_clock;
+    using Seconds = std::chrono::duration<long double>;
+    const auto seconds = Seconds(Clock::now().time_since_epoch()) + Seconds(t.time_since_epoch()) -
+                         Seconds(fs::file_time_type::clock::now().time_since_epoch());
+    if (seconds <= Seconds(Clock::duration::min()) || seconds >= Seconds(Clock::duration::max())) return {};
+    const Clock::time_point sys(std::chrono::duration_cast<Clock::duration>(seconds));
     std::tm tm{};
     if (!local_tm(std::chrono::system_clock::to_time_t(sys), tm)) return {};
     char buf[64];
@@ -135,8 +131,15 @@ constexpr std::array<YuzuFamily, 6> kYuzuFamily = {{
     {"Torzu", "torzu"},
 }};
 
+std::string_view trim_setting(std::string_view text) {
+    const auto first = text.find_first_not_of(" \t\r");
+    if (first == text.npos) return {};
+    return text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
+}
+
 // The NAND folder a yuzu-family emulator's qt-config.ini names (`nand_directory=`), if it moved it.
 std::optional<fs::path> configured_nand(const fs::path& ini) {
+    if (!is_file(ini)) return std::nullopt;
     std::ifstream f(ini);
     if (!f) return std::nullopt;
     std::string buffer(64u << 10, '\0');
@@ -152,24 +155,27 @@ std::optional<fs::path> configured_nand(const fs::path& ini) {
             continue;
         }
         std::string_view line(buffer.data(), size_t(f.gcount()) - (f.eof() ? 0u : 1u));
-        if (first_line && line.starts_with("\xEF\xBB\xBF")) line.remove_prefix(3);
+        if (first_line) qilin::rt::skip_utf8_bom(line);
         first_line = false;
-        if (line.ends_with('\r')) line.remove_suffix(1);
-        static constexpr std::string_view key = "nand_directory=";
-        if (!line.starts_with(key)) continue;
-        line.remove_prefix(key.size());
-        if (line.size() >= 2 && line.front() == '"' && line.back() == '"') {
+        const auto equal = line.find('=');
+        if (equal == line.npos || !equal_nocase(trim_setting(line.substr(0, equal)), "nand_directory")) continue;
+        line = trim_setting(line.substr(equal + 1));
+        if (line.empty()) continue;
+        if (line.front() == '"' || line.back() == '"') {
+            if (line.size() < 2 || line.front() != '"' || line.back() != '"') continue;
             line.remove_prefix(1);
             line.remove_suffix(1);
         }
-        if (line.empty() || line.find('\0') != line.npos) return std::nullopt;
+        if (line.empty() || line.find('\0') != line.npos) continue;
         // Not UTF-8: no path. (Windows converts it to UTF-16 and refuses it: Microsoft's library with a
         // std::system_error, LLVM's libc++ with a std::runtime_error, "locale not supported". Both are
         // runtime_errors; anything else, running out of memory say, isn't a bad setting and goes on.)
         try {
-            return fs::path(std::u8string(line.begin(), line.end()));
+            const auto folder = qilin::native_path(line);
+            const auto candidate = folder.is_absolute() ? folder : ini.parent_path() / folder;
+            if (is_dir(candidate)) return candidate;
         } catch (const std::runtime_error&) {
-            return std::nullopt;
+            continue;
         }
     }
     return std::nullopt;
@@ -242,11 +248,12 @@ Found make_found(std::string emulator, std::string user, const fs::path& folder,
     f.title_known = title_known;
     const fs::path file = folder / kSaveFile;
     std::error_code ec;
-    f.size = fs::file_size(file, ec);
-    if (ec) f.size = 0;
+    const auto checked = check_save_file(file);
+    f.size = checked.stored_size.value_or(0);
     f.modified = fs::last_write_time(file, ec);
     if (ec) f.modified = {};
-    f.valid = valid_save_file(file);
+    f.valid = checked.ok();
+    f.issue = checked.issue;
     return f;
 }
 
@@ -267,32 +274,41 @@ void search_yuzu(const Root& nand, std::vector<Found>& out) {
 std::optional<std::vector<uint64_t>> ryujinx_save_ids(const fs::path& root) {
     const fs::path index = root / "bis" / "system" / "save" / "8000000000000000" / "0" / "imkvdb.arc";
     constexpr size_t limit = 16u << 20;
-    const std::vector<uint8_t> b = read_all(index, limit);
-    if (b.size() < 12 || b.size() > limit || std::memcmp(b.data(), "IMKV", 4) != 0) return std::nullopt;
-    const uint32_t count = get32(b.data() + 8);
+    std::string bytes;
+    if (!is_file(index) || !qilin::rt::read_file(index, bytes, limit) ||
+        bytes.size() < 12 || !bytes.starts_with("IMKV")) return std::nullopt;
+    const auto* b = reinterpret_cast<const uint8_t*>(bytes.data());
+    const size_t size = bytes.size();
+    const uint32_t count = get32(b + 8);
+    if (count > (size - 12) / 12) return std::nullopt;
     std::vector<uint64_t> ids;
     size_t at = 12;
     for (uint32_t k = 0; k < count; k++) {
-        if (b.size() - at < 12 || std::memcmp(b.data() + at, "IMEN", 4) != 0) return std::nullopt;
-        const size_t key_size = get32(b.data() + at + 4), value_size = get32(b.data() + at + 8);
+        if (size - at < 12 || std::memcmp(b + at, "IMEN", 4) != 0) return std::nullopt;
+        const size_t key_size = get32(b + at + 4), value_size = get32(b + at + 8);
         at += 12;
-        if (key_size > b.size() - at || value_size > b.size() - at - key_size) return std::nullopt;
-        const uint8_t* key = b.data() + at;
+        if (key_size > size - at || value_size > size - at - key_size) return std::nullopt;
+        const uint8_t* key = b + at;
         const uint8_t* value = key + key_size;
         if (key_size >= 0x21 && value_size >= 8 && get64(key) == kTitleId && key[0x20] == 1) ids.push_back(get64(value));
         at += key_size + value_size;
     }
     std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     return ids;
 }
 
 // A Ryujinx save folder: <save id>/0 holds what was committed, /1 the working copy.
-std::optional<fs::path> ryujinx_slot(const fs::path& save, bool require_valid = false) {
+std::optional<Found> ryujinx_slot(const Root& root, const std::string& user, const fs::path& save, bool title_known) {
+    std::optional<Found> damaged;
     for (const char* slot : {"0", "1"}) {
-        const fs::path file = save / slot / kSaveFile;
-        if (is_file(file) && (!require_valid || valid_save_file(file))) return save / slot;
+        const fs::path folder = save / slot;
+        if (!is_file(folder / kSaveFile)) continue;
+        Found candidate = make_found(root.emulator, user, folder, title_known);
+        if (candidate.valid) return candidate;
+        if (title_known && !damaged) damaged = std::move(candidate);
     }
-    return std::nullopt;
+    return damaged;
 }
 
 void search_ryujinx(const Root& root, std::vector<Found>& out) {
@@ -303,6 +319,7 @@ void search_ryujinx(const Root& root, std::vector<Found>& out) {
         return nz == std::string::npos ? std::string("0") : id.substr(nz);
     };
     if (const auto ids = ryujinx_save_ids(root.folder)) {
+        if (ids->empty()) return;
         for (const fs::path& save : subfolders(saves)) {
             const std::string name = utf8(save.filename());
             if (name.size() != 16) continue;
@@ -310,24 +327,14 @@ void search_ryujinx(const Root& root, std::vector<Found>& out) {
             const auto parsed = std::from_chars(name.data(), name.data() + name.size(), id, 16);
             if (parsed.ec != std::errc{} || parsed.ptr != name.data() + name.size() ||
                 !std::binary_search(ids->begin(), ids->end(), id)) continue;
-            if (auto slot = ryujinx_slot(save)) out.push_back(make_found(root.emulator, "save " + trimmed(name), *slot, true));
+            if (auto slot = ryujinx_slot(root, "save " + trimmed(name), save, true)) out.push_back(std::move(*slot));
         }
         return;
     }
     // No index: any save with a valid GameData.bin (other games on this engine use the same name).
     for (const fs::path& save : subfolders(saves)) {
-        if (auto slot = ryujinx_slot(save, true))
-            out.push_back(make_found(root.emulator, "save " + trimmed(utf8(save.filename())), *slot, false));
-    }
-}
-
-bool contains_path(const fs::path& parent, fs::path child) {
-    for (;;) {
-        std::error_code ec;
-        if (child == parent || fs::equivalent(parent, child, ec)) return true;
-        const fs::path up = child.parent_path();
-        if (up.empty() || up == child) return false;
-        child = up;
+        if (auto slot = ryujinx_slot(root, "save " + trimmed(utf8(save.filename())), save, false))
+            out.push_back(std::move(*slot));
     }
 }
 
@@ -336,11 +343,11 @@ bool empty_dir(const fs::path& p) {
     return fs::is_directory(p, ec) && fs::directory_iterator(p, ec) == fs::directory_iterator() && !ec;
 }
 
-bool prepare_incoming(const fs::path& from, const fs::path& incoming, std::string& error) {
+bool prepare_incoming(const Found& from, const fs::path& incoming, std::string& error) {
     std::error_code ec;
-    const auto source = fs::weakly_canonical(from, ec);
+    const auto source = fs::weakly_canonical(from.folder, ec);
     if (ec) {
-        error = "can't locate the import source " + utf8(from) + ": " + ec.message();
+        error = "can't locate the import source " + utf8(from.folder) + ": " + ec.message();
         return false;
     }
     const auto staging = fs::weakly_canonical(incoming, ec);
@@ -348,14 +355,16 @@ bool prepare_incoming(const fs::path& from, const fs::path& incoming, std::strin
         error = "can't locate the import destination " + utf8(incoming) + ": " + ec.message();
         return false;
     }
-    if (contains_path(source, staging) || contains_path(staging, source)) {
+    if (qilin::path_within(source, staging) || qilin::path_within(staging, source)) {
         error = "the import source and staging folders overlap";
         return false;
     }
     if (!detail::remove_folder(incoming, error)) return false;
-    if (detail::copy_tree(from, incoming, true, error) == detail::Copied::ok) {
-        if (is_file(incoming / kSaveFile)) return true;
-        error = "the copied save does not contain " + std::string(kSaveFile);
+    if (detail::copy_tree(from.folder, incoming, true, error) == detail::Copied::ok) {
+        const fs::path copied = incoming / kSaveFile;
+        if (!is_file(copied)) error = "the copied save does not contain " + std::string(kSaveFile);
+        else if (!valid_save_file(copied)) error = "the copied save is damaged or unreadable";
+        else return true;
     }
     fs::remove_all(incoming, ec);
     return false;
@@ -365,12 +374,7 @@ fs::path staged_folder(const fs::path& data) { return data / "save-import"; }
 fs::path previous_staged_folder(const fs::path& data) { return data / "save-import.previous"; }
 fs::path asked_file(const fs::path& data) { return data / "save-import.txt"; }
 
-fs::path pending_staged_folder(const fs::path& data) {
-    const auto staged = staged_folder(data);
-    if (is_file(staged / kSaveFile)) return staged;
-    const auto previous = previous_staged_folder(data);
-    return is_file(previous / kSaveFile) ? previous : fs::path{};
-}
+fs::path incoming_staged_folder(const fs::path& data) { return data / "save-import.incoming"; }
 
 }  // namespace
 
@@ -397,8 +401,10 @@ Environment Environment::current() {
 
 std::string Found::label() const {
     std::string id = user;
-    if (id.size() > 12 && id.find(' ') == std::string::npos) id = id.substr(0, 4) + "..." + id.substr(id.size() - 4);
+    if (id.size() > 12 && id.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos)
+        id = id.substr(0, 4) + "..." + id.substr(id.size() - 4);
     std::string out = emulator;
+    if (!backup_label.empty()) out += " (" + backup_label + ")";
     if (!id.empty()) out += ", " + (user.starts_with("save ") ? id : "user " + id);
     const std::string when = time_text(modified, "%Y-%m-%d %H:%M");
     if (!when.empty()) out += ", " + when;
@@ -423,18 +429,135 @@ uint32_t crc32(const void* data, size_t size) {
     return ~c;
 }
 
-bool valid_save_file(const fs::path& file) {
-    const std::vector<uint8_t> b = read_all(file, 1u << 20);
-    if (b.size() < 12 || b.size() > (1u << 20)) return false;
-    const uint32_t size = get32(b.data() + 8);
-    if (size < 12 || size > b.size()) return false;
-    return get32(b.data()) == crc32(b.data() + 4, size - 4);
+std::string_view save_issue_code(SaveIssue issue) {
+    switch (issue) {
+    case SaveIssue::none: return "valid";
+    case SaveIssue::missing: return "missing";
+    case SaveIssue::not_file: return "not_file";
+    case SaveIssue::unreadable: return "unreadable";
+    case SaveIssue::too_large: return "too_large";
+    case SaveIssue::short_header: return "short_header";
+    case SaveIssue::invalid_size: return "invalid_size";
+    case SaveIssue::truncated: return "truncated";
+    case SaveIssue::checksum: return "checksum_mismatch";
+    }
+    return "unreadable";
+}
+
+std::string_view save_issue_text(SaveIssue issue) {
+    switch (issue) {
+    case SaveIssue::none: return "save file is valid";
+    case SaveIssue::missing: return "save file is missing";
+    case SaveIssue::not_file: return "save path is not a regular file";
+    case SaveIssue::unreadable: return "save file could not be read";
+    case SaveIssue::too_large: return "save file exceeds the read limit";
+    case SaveIssue::short_header: return "save header is incomplete";
+    case SaveIssue::invalid_size: return "declared save size is smaller than its header";
+    case SaveIssue::truncated: return "declared save data extends beyond the file";
+    case SaveIssue::checksum: return "save checksum does not match its declared data";
+    }
+    return "save file could not be read";
+}
+
+static SaveFileCheck inspect_save_bytes(std::string_view bytes) {
+    SaveFileCheck check{SaveIssue::none, {}, bytes.size()};
+    if (bytes.size() < 12 || bytes.size() > kSaveReadLimit) {
+        check.issue = bytes.size() < 12 ? SaveIssue::short_header : SaveIssue::too_large;
+        return check;
+    }
+    const auto* b = reinterpret_cast<const uint8_t*>(bytes.data());
+    const uint32_t size = get32(b + 8);
+    check.header = SaveInfo{get32(b + 4), size, bytes.size()};
+    if (size < 12) check.issue = SaveIssue::invalid_size;
+    else if (size > bytes.size()) check.issue = SaveIssue::truncated;
+    else if (get32(b) != crc32(b + 4, size - 4)) check.issue = SaveIssue::checksum;
+    return check;
+}
+
+static SaveFileCheck read_save_info(const fs::path& file, std::string& bytes) {
+    if (!qilin::rt::valid_file_path(file)) return {SaveIssue::unreadable, {}, {}};
+    std::error_code ec;
+    const auto status = fs::status(file, ec);
+    if (status.type() == fs::file_type::not_found || ec == std::errc::no_such_file_or_directory) {
+        const bool dangling_link = fs::is_symlink(fs::symlink_status(file, ec));
+        return {dangling_link ? SaveIssue::unreadable : SaveIssue::missing, {}, {}};
+    }
+    if (ec) return {SaveIssue::unreadable, {}, {}};
+    if (!fs::is_regular_file(status)) return {SaveIssue::not_file, {}, {}};
+    const auto size = fs::file_size(file, ec);
+    if (ec) return {SaveIssue::unreadable, {}, {}};
+    if (size > kSaveReadLimit) return {SaveIssue::too_large, {}, size};
+    if (!qilin::rt::read_file(file, bytes, kSaveReadLimit)) return {SaveIssue::unreadable, {}, size};
+    return inspect_save_bytes(bytes);
+}
+
+SaveFileCheck check_save_file(const fs::path& file) {
+    std::string bytes;
+    return read_save_info(file, bytes);
+}
+
+std::optional<SaveInfo> inspect_save_file(const fs::path& file) {
+    const auto check = check_save_file(file);
+    return check.ok() ? check.header : std::nullopt;
+}
+
+bool valid_save_file(const fs::path& file) { return check_save_file(file).ok(); }
+
+SaveComparison compare_save_files(const fs::path& left, const fs::path& right, size_t range_limit) {
+    using Result = SaveComparison::Result;
+    std::string a, b;
+    const auto left_check = read_save_info(left, a);
+    if (!left_check.ok()) return {.result = Result::bad_left, .invalid_file = left_check};
+    const auto right_check = read_save_info(right, b);
+    if (!right_check.ok()) return {.result = Result::bad_right, .invalid_file = right_check};
+    const auto& a_info = left_check.header;
+    const auto& b_info = right_check.header;
+    SaveComparison result{Result::same_file_bytes, 0, *a_info, *b_info};
+    if (a == b) return result;
+    const std::string_view a_data(a.data() + 4, a_info->data_size - 4);
+    const std::string_view b_data(b.data() + 4, b_info->data_size - 4);
+    if (a_data == b_data) {
+        result.result = Result::same_data;
+        return result;
+    }
+    result.result = Result::different_data;
+    const size_t common = std::min(a_info->data_size, b_info->data_size);
+    const size_t last = std::max(a_info->data_size, b_info->data_size);
+    size_t range = 0;
+    const auto add_range = [&](size_t end) {
+        ++result.changed_ranges;
+        if (result.ranges.size() < range_limit) result.ranges.push_back({range, end - range});
+        range = 0;
+    };
+    for (size_t at = 4; at < last; ++at) {
+        if (at < common && a[at] == b[at]) {
+            if (range) add_range(at);
+            continue;
+        }
+        if (!result.changed_bytes) result.first_difference = at;
+        if (!range) range = at;
+        ++result.changed_bytes;
+        if (at < 12) ++result.header_changes;
+    }
+    if (range) add_range(last);
+    return result;
 }
 
 std::vector<Found> find_emulator_saves(const Environment& env) {
     std::vector<Found> out;
-    for (const Root& nand : yuzu_nands(env)) search_yuzu(nand, out);
-    for (const Root& root : ryujinx_roots(env)) search_ryujinx(root, out);
+    const auto scan = [&](const std::vector<Root>& roots, auto search) {
+        std::vector<fs::path> visited;
+        for (const Root& root : roots) {
+            if (!is_dir(root.folder) || std::ranges::any_of(visited, [&](const auto& path) {
+                    std::error_code ec;
+                    return path == root.folder || fs::equivalent(path, root.folder, ec);
+                })) continue;
+            visited.push_back(root.folder);
+            search(root, out);
+        }
+    };
+    scan(yuzu_nands(env), search_yuzu);
+    scan(ryujinx_roots(env), search_ryujinx);
     // The same folder reached twice (a configured NAND folder that is the default one): once.
     std::vector<Found> unique;
     for (Found& f : out) {
@@ -456,6 +579,122 @@ fs::path save_folder(const fs::path& data) { return data / "save"; }
 
 bool has_save(const fs::path& data) { return is_file(save_folder(data) / kSaveFile); }
 
+static fs::path copy_save_to_backup(const fs::path& data, const fs::path& source, std::string& error,
+                                   std::string_view label = {}) {
+    std::error_code ec;
+    const fs::path base = data / ("save-backup-" + now_text());
+    fs::path suffix;
+    try {
+        if (!label.empty()) suffix = qilin::native_path("--" + std::string(label));
+    } catch (const std::runtime_error&) {
+        error = "the backup label is not a valid native filename";
+        return {};
+    }
+    fs::path backup = base;
+    backup += suffix;
+    for (unsigned n = 2; fs::exists(fs::symlink_status(backup, ec)); ++n) {
+        backup = base;
+        backup += "-" + std::to_string(n);
+        backup += suffix;
+    }
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        error = "can't choose a name for the save backup: " + ec.message();
+        return {};
+    }
+    const fs::path incoming = data / "save-backup.incoming";
+    if (!detail::remove_folder(incoming, error)) return {};
+    if (detail::copy_tree(source, incoming, true, error) != detail::Copied::ok ||
+        !detail::move_folder(incoming, backup, error)) {
+        fs::remove_all(incoming, ec);
+        return {};
+    }
+    return backup;
+}
+
+Result backup_current_save(const fs::path& data, std::string_view label) {
+    Result r;
+    if (!label.empty() && (label.size() > 64 || label.front() == ' ' || label.back() == ' ' || label.back() == '.' ||
+        label.find_first_of("\\/:*?\"<>|") != label.npos ||
+        std::ranges::any_of(label, [](unsigned char c) { return c < 0x20 || c == 0x7f; }))) {
+        r.message = "the backup label must be at most 64 bytes and use filename-safe text";
+        return r;
+    }
+    if (!recover(data, r.message)) return r;
+    const auto source = save_folder(data);
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::symlink_status(source / kSaveFile, ec))) {
+        r.message = "no committed save to back up";
+        return r;
+    }
+    r.backup = copy_save_to_backup(data, source, r.message, label);
+    r.ok = !r.backup.empty();
+    if (r.ok) r.message = "Save backed up to " + utf8(r.backup);
+    return r;
+}
+
+Result export_current_save(const fs::path& data, const fs::path& destination) {
+    Result result;
+    std::string bytes;
+    if (const auto checked = read_save_info(save_folder(data) / kSaveFile, bytes); !checked.ok()) {
+        result.message = "cannot export the committed save (" + std::string(save_issue_text(checked.issue)) + ")";
+        return result;
+    }
+    std::error_code error;
+    result.ok = qilin::rt::write_new_file_atomically(destination, bytes, &error);
+    if (result.ok) result.message = "Save exported to " + utf8(destination);
+    else if (error == std::errc::file_exists) result.message = "the export already exists at " + utf8(destination);
+    else result.message = "could not export the save to " + utf8(destination) + " (" + error.message() + ")";
+    return result;
+}
+
+static std::pair<std::string, unsigned> backup_order(std::string_view name) {
+    name.remove_prefix(sizeof("save-backup-") - 1);
+    auto stem = name.substr(0, name.find("--"));
+    // Native backup names start with YYYYMMDD-HHMMSS. A numeric suffix after that is the copy number.
+    if (stem.size() >= 15 && stem[8] == '-' &&
+        std::ranges::all_of(stem.substr(0, 8), [](char c) { return c >= '0' && c <= '9'; }) &&
+        std::ranges::all_of(stem.substr(9, 6), [](char c) { return c >= '0' && c <= '9'; })) {
+        if (stem.size() == 15) return {std::string(stem), 1};
+        if (stem[15] == '-') {
+            const auto number = qilin::rt::parse_integer<unsigned>(stem.substr(16));
+            if (number) return {std::string(stem.substr(0, 15)), *number};
+        }
+    }
+    return {std::string(stem), 0};
+}
+
+std::vector<fs::path> list_save_backups(const fs::path& data, std::error_code& error) {
+    std::vector<std::tuple<fs::file_time_type, std::pair<std::string, unsigned>, fs::path>> ordered;
+    for (fs::directory_iterator it(data, error), end; !error && it != end; it.increment(error)) {
+        std::error_code entry_error;
+        const auto& path = it->path();
+        const auto name = utf8(path.filename());
+        if (!name.starts_with("save-backup-") || !fs::is_directory(it->symlink_status(entry_error)) ||
+            !fs::is_regular_file(fs::symlink_status(path / kSaveFile, entry_error))) continue;
+        auto time = fs::last_write_time(path, entry_error);
+        ordered.emplace_back(entry_error ? fs::file_time_type::min() : time, backup_order(name), path);
+    }
+    std::ranges::sort(ordered, std::ranges::greater{});
+    std::vector<fs::path> backups;
+    backups.reserve(ordered.size());
+    for (auto& entry : ordered) backups.push_back(std::move(std::get<2>(entry)));
+    return backups;
+}
+
+std::vector<Found> find_save_backups(const fs::path& data, std::error_code& error) {
+    const auto paths = list_save_backups(data, error);
+    std::vector<Found> backups;
+    backups.reserve(paths.size());
+    for (const auto& path : paths) {
+        const auto name = utf8(path.filename());
+        const auto suffix = name.find("--");
+        auto backup = make_found("Local backup", {}, path, true);
+        if (suffix != name.npos) backup.backup_label = name.substr(suffix + 2);
+        backups.push_back(std::move(backup));
+    }
+    return backups;
+}
+
 Result import_save(const Found& from, const fs::path& data) {
     Result r;
     if (!is_file(from.folder / kSaveFile)) {
@@ -464,7 +703,7 @@ Result import_save(const Found& from, const fs::path& data) {
     }
     std::error_code ec;
     const fs::path target = save_folder(data), incoming = data / "save.incoming";
-    if (!prepare_incoming(from.folder, incoming, r.message)) return r;
+    if (!prepare_incoming(from, incoming, r.message)) return r;
     if (!recover(data, r.message)) {
         fs::remove_all(incoming, ec);
         return r;
@@ -481,21 +720,8 @@ Result import_save(const Found& from, const fs::path& data) {
         return r;
     }
     if (target_exists && !empty_dir(target)) {
-        const std::string stamp = now_text();
-        r.backup = data / ("save-backup-" + stamp);
-        for (int n = 2; fs::exists(r.backup, ec); n++) r.backup = data / ("save-backup-" + stamp + "-" + std::to_string(n));
-        if (ec) {
-            r.message = "can't choose a name for the save backup: " + ec.message();
-            r.backup.clear();
-            fs::remove_all(incoming, ec);
-            return r;
-        }
-        const fs::path backup_tmp = data / "save-backup.incoming";
-        if (!detail::remove_folder(backup_tmp, r.message) ||
-            detail::copy_tree(target, backup_tmp, true, r.message) != detail::Copied::ok ||
-            !detail::move_folder(backup_tmp, r.backup, r.message)) {
-            r.backup.clear();
-            fs::remove_all(backup_tmp, ec);
+        r.backup = copy_save_to_backup(data, target, r.message);
+        if (r.backup.empty()) {
             fs::remove_all(incoming, ec);
             return r;
         }
@@ -507,15 +733,10 @@ Result import_save(const Found& from, const fs::path& data) {
     return r;
 }
 
-Result stage_import(const Found& from, const fs::path& data) {
+static Result enqueue_prepared_save(const fs::path& data, const fs::path& incoming, std::string_view label) {
     Result r;
-    if (!is_file(from.folder / kSaveFile)) {
-        r.message = "no " + std::string(kSaveFile) + " in " + utf8(from.folder);
-        return r;
-    }
     std::error_code ec;
-    const fs::path staged = staged_folder(data), incoming = data / "save-import.incoming";
-    if (!prepare_incoming(from.folder, incoming, r.message)) return r;
+    const fs::path staged = staged_folder(data);
     const fs::path previous = previous_staged_folder(data);
     const bool had_staged = fs::exists(staged, ec);
     if (ec) {
@@ -524,8 +745,8 @@ Result stage_import(const Found& from, const fs::path& data) {
         return r;
     }
     if (had_staged) {
-        if (!is_file(staged / kSaveFile)) {
-            r.message = "the queued save import folder has no " + std::string(kSaveFile);
+        if (!valid_save_file(staged / kSaveFile)) {
+            r.message = "the queued save import is damaged or incomplete";
             fs::remove_all(incoming, ec);
             return r;
         }
@@ -542,16 +763,95 @@ Result stage_import(const Found& from, const fs::path& data) {
     }
     fs::remove_all(previous, ec);
     r.ok = true;
-    r.message = "the save from " + from.label() + " takes the place of this one at the next start";
+    r.message = "the save from " + std::string(label) + " takes the place of this one at the next start";
     return r;
 }
 
-bool import_staged(const fs::path& data) { return !pending_staged_folder(data).empty(); }
+Result stage_import(const Found& from, const fs::path& data) {
+    Result r;
+    if (!is_file(from.folder / kSaveFile)) {
+        r.message = "no " + std::string(kSaveFile) + " in " + utf8(from.folder);
+        return r;
+    }
+    const fs::path incoming = incoming_staged_folder(data);
+    if (!prepare_incoming(from, incoming, r.message)) return r;
+    return enqueue_prepared_save(data, incoming, from.label());
+}
+
+Result stage_save_file(const fs::path& file, const fs::path& data) {
+    if (!is_file(file)) return {false, "no readable save file at " + utf8(file), {}};
+    std::error_code ec;
+    const auto source = fs::canonical(file, ec);
+    if (ec) return {false, "can't locate the selected save file: " + ec.message(), {}};
+    const auto incoming = fs::weakly_canonical(incoming_staged_folder(data), ec);
+    if (ec) return {false, "can't locate the import destination: " + ec.message(), {}};
+    if (qilin::path_within(incoming, source))
+        return {false, "the selected file is inside the import staging folder", {}};
+    std::string bytes;
+    if (!qilin::rt::read_file(source, bytes, kSaveReadLimit))
+        return {false, "can't read the complete save file at " + utf8(file), {}};
+    return stage_save_contents(bytes, utf8(file.filename()), data);
+}
+
+Result stage_save_contents(std::string_view bytes, std::string_view label, const fs::path& data) {
+    if (const auto checked = inspect_save_bytes(bytes); !checked.ok())
+        return {false, "cannot queue the selected save (" + std::string(save_issue_text(checked.issue)) + ")", {}};
+    Result r;
+    const fs::path incoming = incoming_staged_folder(data);
+    if (!detail::remove_folder(incoming, r.message)) return r;
+    std::error_code ec;
+    fs::create_directories(incoming, ec);
+    if (ec || !qilin::rt::write_file_atomically(incoming / kSaveFile, bytes, &ec)) {
+        r.message = "can't stage the selected save: " + ec.message();
+        fs::remove_all(incoming, ec);
+        return r;
+    }
+    return enqueue_prepared_save(data, incoming, label);
+}
+
+ImportQueueInfo inspect_import_queue(const fs::path& data) {
+    ImportQueueInfo info;
+    const std::array folders{staged_folder(data), previous_staged_folder(data), incoming_staged_folder(data)};
+    for (size_t i = 0; i < folders.size(); ++i) {
+        auto& candidate = info.candidates[i];
+        candidate.folder = folders[i];
+        std::error_code ec;
+        const auto status = fs::symlink_status(candidate.folder, ec);
+        if (ec == std::errc::no_such_file_or_directory || status.type() == fs::file_type::not_found) continue;
+        if (info.state == ImportQueue::empty) info.state = ImportQueue::incomplete;
+        if (ec) candidate.entry = ImportEntry::unreadable;
+        else if (fs::is_symlink(status)) candidate.entry = ImportEntry::redirected;
+        else if (!fs::is_directory(status)) candidate.entry = ImportEntry::obstructed;
+        else {
+            candidate.entry = ImportEntry::directory;
+            const auto file = candidate.folder / kSaveFile;
+            if (fs::is_symlink(fs::symlink_status(file, ec)))
+                candidate.save = SaveFileCheck{SaveIssue::unreadable, {}, {}};
+            else
+                candidate.save = check_save_file(file);
+            if (i < 2 && info.selected.empty() && candidate.save->ok()) {
+                info.selected = candidate.folder;
+                info.state = ImportQueue::ready;
+            }
+        }
+    }
+    return info;
+}
+
+ImportQueue import_queue(const fs::path& data) { return inspect_import_queue(data).state; }
+
+bool import_staged(const fs::path& data) { return import_queue(data) == ImportQueue::ready; }
 
 void cancel_staged(const fs::path& data) {
-    std::error_code ec;
-    fs::remove_all(previous_staged_folder(data), ec);
-    if (!ec) fs::remove_all(staged_folder(data), ec);
+    std::string ignored;
+    cancel_staged(data, ignored);
+}
+
+bool cancel_staged(const fs::path& data, std::string& error) {
+    error.clear();
+    return detail::remove_folder(previous_staged_folder(data), error) &&
+           detail::remove_folder(staged_folder(data), error) &&
+           detail::remove_folder(incoming_staged_folder(data), error);
 }
 
 std::optional<size_t> choose_from_environment(const std::vector<Found>& found) {
@@ -574,28 +874,35 @@ Result at_startup(const fs::path& data, const Environment& env, const Chooser& c
         r.message = error;
         return r;
     }
-    if (const fs::path folder = pending_staged_folder(data); !folder.empty()) {
+    const auto pending = inspect_import_queue(data);
+    if (pending.state == ImportQueue::incomplete) {
+        r.ok = false;
+        r.message = "The queued import is incomplete. Open Settings > Console to clear it or choose a new save.";
+        return r;
+    }
+    if (pending.state == ImportQueue::ready) {
         Found staged;
-        staged.emulator = "the settings menu's import";
-        staged.folder = folder;
+        staged.emulator = "the queued import";
+        staged.folder = pending.selected;
         staged.modified = fs::last_write_time(staged.folder / kSaveFile, ec);
         if (ec) staged.modified = {};
         r = import_save(staged, data);
-        if (r.ok) cancel_staged(data);
+        std::string cleanup_error;
+        if (r.ok && !cancel_staged(data, cleanup_error)) r.message += "; couldn't clear the import queue: " + cleanup_error;
         return r;
     }
     if (has_save(data) || is_file(asked_file(data))) return r;
     if (const char* v = std::getenv("TOAD_IMPORT_SAVE"); v && std::string_view(v) == "0") return r;
     std::vector<Found> found = find_emulator_saves(env);
-    std::erase_if(found, [](const Found& f) { return !f.title_known; });
+    std::erase_if(found, [](const Found& f) { return !f.title_known || !f.valid; });
     if (found.empty() || !choose) return r;
     const std::optional<size_t> pick = choose(found);
     // Nobody was asked: the next start asks (recording "no" here turned the offer off for good unanswered).
-    if (pick == kNotAsked) {
+    if (pick == kNotAsked || (pick && *pick >= found.size())) {
         r.message = std::to_string(found.size()) + " emulator save(s) found; not asked this time";
         return r;
     }
-    const bool accepted = pick && *pick < found.size();
+    const bool accepted = pick.has_value();
     if (accepted) {
         r = import_save(found[*pick], data);
         if (!r.ok) return r;
@@ -604,7 +911,7 @@ Result at_startup(const fs::path& data, const Environment& env, const Chooser& c
     }
     fs::create_directories(data, ec);
     const std::string asked = "Asked at the first start whether to bring in a save from an emulator (" + now_text() + "): " +
-        (accepted ? "yes" : "no") + ". The settings menu's \"Import save from emulator\" does it at any time.\n";
+        (accepted ? "yes" : "no") + ". Use \"Import save\" in settings to select a save later.\n";
     if (ec || !qilin::rt::write_file_atomically(asked_file(data), asked, &ec)) {
         r.message += "; can't record the import answer: " + ec.message();
     }

@@ -116,7 +116,7 @@ struct MemoryPool : Object {
     uint64_t size = 0, gpu = 0;
     uint32_t flags = 0;
     struct Mapping {
-        uint64_t physical = 0, physical_offset = 0, size = 0;  // the physical NVNmemoryPool*
+        uint64_t physical = 0, physical_gpu = 0, physical_offset = 0, size = 0;  // the physical NVNmemoryPool*
     };
     std::map<uint64_t, Mapping> mappings;  // virtual pools: virtual offset -> mapping (under objects_lock)
 };

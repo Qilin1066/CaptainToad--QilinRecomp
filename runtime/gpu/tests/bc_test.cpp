@@ -1,5 +1,6 @@
 // BCn decoding on blocks built by hand: the colours follow from the BC1-BC5 rules (DirectX's block compression
 // documentation); BC6H and BC7 from blocks whose mode makes every texel one known colour.
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -98,6 +99,26 @@ int main() {
     uint16_t px[4];
     std::memcpy(px, h.data(), 8);
     CHECK(px[0] == 0 && px[1] == 0 && px[2] == 0 && px[3] == 0x3C00);
+
+    // Compare direct and clipped rows for a two-slice image using both pitches and alignments.
+    for (const auto& [format, block] : {std::pair{BcFormat::bc1, &c1}, std::pair{BcFormat::bc4_signed, &bc4s},
+                                        std::pair{BcFormat::bc7, &bc7}, std::pair{BcFormat::bc6h_unsigned, &bc6}}) {
+        std::vector<uint8_t> blocks;
+        for (int i = 0; i < 8; ++i) blocks.insert(blocks.end(), block->begin(), block->end());
+        const size_t pixel = bc_decoded_bytes(format);
+        const auto reference = decode(format, *block, 4, 4);
+        const size_t bytes = 7 * 6 * pixel * 2;
+        std::vector<uint8_t> direct(bytes, 0xBC), shifted_output(bytes + 2, 0xBC);
+        CHECK(decode_bc(format, blocks, 7, 6, 2, direct));
+        CHECK(decode_bc(format, blocks, 7, 6, 2, std::span(shifted_output).subspan(1, bytes)));
+        CHECK(shifted_output.front() == 0xBC && shifted_output.back() == 0xBC);
+        CHECK(std::equal(direct.begin(), direct.end(), shifted_output.begin() + 1));
+        for (size_t slice = 0; slice < 2; ++slice)
+            for (size_t y = 0; y < 6; ++y)
+                for (size_t x = 0; x < 7; ++x)
+                    CHECK(std::memcmp(direct.data() + ((slice * 6 + y) * 7 + x) * pixel,
+                                      reference.data() + ((y % 4) * 4 + x % 4) * pixel, pixel) == 0);
+    }
 
     // A 6x5 image: 2x2 blocks, edges clipped; and refusals.
     std::vector<uint8_t> four;

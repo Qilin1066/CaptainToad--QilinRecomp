@@ -929,7 +929,7 @@ VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
             e->state.store(2, std::memory_order_release);
         }
         built_.notify_all();
-    } else if (options_.missing != MissingPipeline::wait) {
+    } else if (draw && options_.missing != MissingPipeline::wait) {
         // Another thread builds it (the build ahead, at start): the dispatch is skipped meanwhile, as a draw is,
         // rather than the main thread waiting out a whole compile.
         skipped_.fetch_add(1, std::memory_order_relaxed);
