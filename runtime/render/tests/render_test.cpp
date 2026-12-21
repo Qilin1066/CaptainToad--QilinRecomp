@@ -1185,7 +1185,7 @@ int main() {
         expect(texel(vis_tiled, 0, 255, 0, 255) && texel(vis_tiled, 512 + gob_bits(76 - 64, 3), 255, 0, 255),
                "CPU-visible block-linear target: drawn texels vis_tiled into its memory");
 
-        std::fill(vis_pitch.begin(), vis_pitch.end(), 0x6b);
+        std::fill(vis_pitch.begin(), vis_pitch.end(), uint8_t{0x6b});
         run({CopyTexture{0, kVisiblePitch, 0, 0, whole(), whole()}});
         finish();
         expect(std::ranges::all_of(vis_pitch, [](uint8_t byte) { return byte == 0x6b; }),

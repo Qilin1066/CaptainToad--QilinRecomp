@@ -570,7 +570,7 @@ static void test_overrides() {
     };
     std::vector<std::string> performance_errors;
     const auto ambient = parse_overrides({}, performance_env, performance_errors);
-    check(ambient.vsync == true && ambient.pause_unfocused == false && ambient.sound_latency_ms == 50,
+    check(ambient.vsync == true && ambient.pause_unfocused == false && ambient.sound_latency_ms == 50u,
           "the environment can choose Vsync, focus pauses and sound latency for one run");
     const auto performance = parse_overrides({"--no-vsync", "--pause-unfocused", "--sound-latency", "25",
                                               "--sound-latency=201"}, performance_env, performance_errors);
