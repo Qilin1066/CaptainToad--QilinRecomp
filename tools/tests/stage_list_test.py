@@ -208,8 +208,8 @@ class StageListTest(unittest.TestCase):
     def test_extra_archive_roots_report_provenance_and_avoid_duplicate_counts(self):
         root = {"SeasonList": [{"StageList": [{"StageName": "Fixture", "StageType": "normal"}]}]}
         with tempfile.TemporaryDirectory() as tmp, patch.object(stage_list, "courses", return_value=root):
-            base = Path(tmp) / "StageData"
-            addon = Path(tmp) / "Add-on StageData"
+            base = Path(tmp).resolve() / "StageData"
+            addon = base.parent / "Add-on StageData"
             base.mkdir()
             addon.mkdir()
             for file in (base / "Fixture.szs", addon / "Fixture.szs", addon / "FixtureMap.szs"):
@@ -234,7 +234,8 @@ class StageListTest(unittest.TestCase):
             {"StageList": [{"CourseId": 7, "StageName": "Missing", "StageType": "bonus"}]},
         ]}
         with tempfile.TemporaryDirectory() as tmp, patch.object(stage_list, "courses", return_value=root):
-            base, addon = Path(tmp) / "StageData", Path(tmp) / "add-on"
+            base = Path(tmp).resolve() / "StageData"
+            addon = base.parent / "add-on"
             base.mkdir()
             addon.mkdir()
             for folder in (base, addon):
