@@ -195,7 +195,7 @@ DOTNET_ROOT=/nonexistent "$kit/bin/shader_xlate" > xlate.log 2>&1
 code=$?
 set -e
 [ "$code" -eq 2 ] && grep -q '^usage: shader_xlate' xlate.log || { cat xlate.log; fail "the kit's shader translator didn't start (exit $code)"; }
-"$kit/python/bin/python3" -I "$kit/gpu/build_shader_cache.py" --help > /dev/null || fail "the kit's Python can't run the shader scripts"
+"$kit/python/bin/python3" -I -B "$kit/gpu/build_shader_cache.py" --help > /dev/null || fail "the kit's Python can't run the shader scripts"
 "$kit/python/bin/python3" -I -c "import sys; sys.path[:0] = sys.argv[1:]; import shader_archives, nso_info" "$kit/gpu" "$kit/switch" ||
     fail "the kit's Python can't load the shader scripts"
 # The launcher's identify contract: JSON on standard output, and

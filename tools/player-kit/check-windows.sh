@@ -45,7 +45,7 @@ for f in "Play $TITLE.exe" README.txt kit/qilin.exe "kit/lib/lib${game}_kit.a" k
          kit/tools/staged_output.py; do
     [ -f "$top/$f" ] || fail "missing: $f"
 done
-python3 -I "$top/kit/gpu/build_shader_cache.py" --help >/dev/null || fail "the kit's shader scripts cannot run in isolation"
+python3 -I -B "$top/kit/gpu/build_shader_cache.py" --help >/dev/null || fail "the kit's shader scripts cannot run in isolation"
 for h in $KIT_HEADERS; do [ -f "$top/kit/include/$h" ] || fail "missing: kit/include/$h"; done
 printf '%s\n' "$EXTRA_LICENCES" | while IFS= read -r f; do
     [ -z "$f" ] || [ -s "$top/LICENSES/$f" ] || fail "missing: LICENSES/$f"
