@@ -159,8 +159,8 @@ uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t size) {
         for (uint32_t i = 0; i < n; i++, p += 3) {
             uint32_t size_lo = w[p], addr_lo = w[p + 1], d2 = w[p + 2];
             uint64_t addr = addr_lo | (uint64_t((d2 >> 28) & 0xF) << 32) | (uint64_t((d2 >> 2) & 0x7) << 36);
-            uint64_t size = size_lo | (uint64_t((d2 >> 24) & 0xF) << 32);
-            v.push_back({addr, size});
+            const uint64_t buffer_size = size_lo | (uint64_t((d2 >> 24) & 0xF) << 32);
+            v.push_back({addr, buffer_size});
         }
     };
     abw(ctx.a, na);
