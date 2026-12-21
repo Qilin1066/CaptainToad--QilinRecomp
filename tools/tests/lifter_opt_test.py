@@ -135,7 +135,7 @@ def test_bench_output(m, an):
     import lift_bench
 
     with tempfile.TemporaryDirectory(prefix="lifter_files_") as tmp:
-        folder = Path(tmp)
+        folder = Path(tmp).resolve()
         module = SimpleNamespace(**vars(m))
         bss = len(m.image) + 0x1000
         module.bss = (bss, 8)
