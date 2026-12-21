@@ -46,16 +46,17 @@ class PackagePathTest(unittest.TestCase):
             built = run([(KIT / "kit-shaders.sh").as_posix(), "published", "kit", "build", "win-x64"], root)
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             script = root / "kit" / "gpu" / "build_shader_cache.py"
-            isolated = subprocess.run([sys.executable, "-I", str(script), "--help"], cwd=root, capture_output=True, text=True)
+            isolated = subprocess.run([sys.executable, "-I", "-B", str(script), "--help"], cwd=root, capture_output=True, text=True)
             self.assertEqual(isolated.returncode, 0, isolated.stdout + isolated.stderr)
             self.assertIn("--translator", isolated.stdout)
             (root / "romfs" / "ShaderData").mkdir(parents=True)
-            planned = subprocess.run([sys.executable, "-I", str(script), "--romfs", "romfs", "--work", "plan",
+            planned = subprocess.run([sys.executable, "-I", "-B", str(script), "--romfs", "romfs", "--work", "plan",
                                       "--translator", "kit/bin/shader_xlate.exe", "--plan", "--json"],
                                      cwd=root, capture_output=True, text=True)
             self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
             self.assertIn('"up_to_date": false', planned.stdout)
             self.assertFalse((root / "plan").exists())
+            self.assertFalse(list((root / "kit").rglob("__pycache__")))
 
     def test_existing_parent_and_spaces(self):
         with tempfile.TemporaryDirectory() as tmp:

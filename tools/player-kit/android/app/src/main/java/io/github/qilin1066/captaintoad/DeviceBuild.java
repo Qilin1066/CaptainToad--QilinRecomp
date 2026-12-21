@@ -363,7 +363,7 @@ final class DeviceBuild {
                     "import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); "
                     + "runpy.run_module('recomp', run_name='__main__', alter_sys=True)", lift, "--help"));
                 run(context, job.stage, "Self-test shader setup", List.of(
-                    python, "-I", kit.resolve("gpu/build_shader_cache.py").toString(), "--help"));
+                    python, "-I", "-B", kit.resolve("gpu/build_shader_cache.py").toString(), "--help"));
                 run(context, job.stage, "Self-test capstone and lz4", List.of(python, "-I", "-c",
                     "import capstone, lz4.block\n"
                     + "md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)\n"

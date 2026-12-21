@@ -113,7 +113,7 @@ arch=$(uname -m)
 case $arch in arm64|x86_64) ;; *) fail "unsupported macOS architecture: $arch" ;; esac
 # This Mac's Python (qilin takes the one for its processor) has what the lifter imports.
 py="$kit/python-$arch/bin/python3"
-"$py" -I "$kit/gpu/build_shader_cache.py" --help >/dev/null || fail "the kit's shader scripts cannot run in isolation"
+"$py" -I -B "$kit/gpu/build_shader_cache.py" --help >/dev/null || fail "the kit's shader scripts cannot run in isolation"
 "$py" -I -c "import sys; sys.path.insert(0, sys.argv[1]); import capstone, lz4.block, recomp.nso; print('python', sys.version.split()[0])" "$kit/lift" ||
     fail "the kit's $arch Python can't load the lifter"
 
