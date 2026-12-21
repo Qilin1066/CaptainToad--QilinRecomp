@@ -6,6 +6,7 @@
 // id>/...) and prints what it found, file names only.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -110,8 +111,7 @@ void calendar_test() {
 
     const int64_t before = -1, extreme = INT64_MIN;
     const uint64_t date_bits = hle(to_date, {addr(&before)});
-    Date date{};
-    std::memcpy(&date, &date_bits, sizeof date);
+    const auto date = std::bit_cast<Date>(date_bits);
     check(date == Date{1969, 12, 31, 23, 59, 59} && int64_t(hle(to_epoch, {addr(&date)})) == before,
           "UTC calendar round-trips a second before the epoch");
     check(hle(to_date, {addr(&extreme)}) == 0, "UTC calendar rejects an unrepresentable instant");
