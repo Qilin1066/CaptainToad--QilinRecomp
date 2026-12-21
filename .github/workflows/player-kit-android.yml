@@ -38,7 +38,7 @@ jobs:
           "$cxx" --version
           flags="--target=aarch64-linux-android$ANDROID_API -std=c++23 -O2 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iruntime/include -Itools/player-kit/qilin"
           src=tools/player-kit/qilin
-          lib="$src/aes.cpp $src/switch_keys.cpp $src/switch_fs.cpp $src/game.cpp $src/run.cpp"
+          lib="$src/aes.cpp $src/switch_keys.cpp $src/switch_fs.cpp $src/game.cpp $src/run.cpp runtime/src/file.cpp"
           mkdir -p out
           # shellcheck disable=SC2086
           "$cxx" $flags -DTOAD_VERSION='"android-check"' $lib "$src/main.cpp" -static -static-libstdc++ -o out/qilin

@@ -48,7 +48,8 @@ from tools.staged_output import RollbackFailure, output_stage, publish_staged  #
 
 # The translator's source: Ryubing (MIT), the maintained continuation of Ryujinx.
 RYUBING_COMMIT = "c2c26dee1a1af592e254baecc0bb7322b2f31ca8"
-RYUBING_URL = f"https://git.ryujinx.app/projects/Ryubing/archive/{RYUBING_COMMIT}.tar.gz"
+RYUBING_REPOSITORY = "https://git.ryujinx.app/projects/Ryubing"
+RYUBING_URL = f"{RYUBING_REPOSITORY}/archive/{RYUBING_COMMIT}.tar.gz"
 RYUBING_SHA256 = "05787323c73f35489831bbfcb1555ea521c4880957665e796cb33bb3862ee1aa"
 PROJECTS = ("Ryujinx.Graphics.Shader", "Ryujinx.Common", "Spv.Generator")
 ROOT_FILES = ("Directory.Build.props", "Directory.Packages.props", "nuget.config", "global.json", "LICENSE.txt")
@@ -59,24 +60,7 @@ def run(cmd, **kw):
     subprocess.run(cmd, check=True, **kw)
 
 
-def fetch_ryubing(work):
-    dest = os.path.join(work, "ryubing")
-    done = os.path.join(dest, ".extracted")  # written last: an extraction cut short is done again
-    if os.path.isfile(done):
-        return dest
-    archive = os.path.join(work, f"ryubing-{RYUBING_COMMIT[:10]}.tar.gz")
-    if not os.path.isfile(archive):
-        print(f"downloading {RYUBING_URL}", flush=True)
-        with urllib.request.urlopen(RYUBING_URL, timeout=60) as r, open(archive + ".part", "wb") as f:
-            shutil.copyfileobj(r, f)
-        os.replace(archive + ".part", archive)
-    digest = sha256_of(archive)
-    if digest != RYUBING_SHA256:
-        # Not kept: a download cut short or an error page would otherwise fail every later run the same way.
-        os.remove(archive)
-        sys.exit(f"{archive}: SHA-256 {digest}, expected {RYUBING_SHA256} (removed: run again to download it again)")
-    shutil.rmtree(dest, ignore_errors=True)
-    os.makedirs(dest, exist_ok=True)
+def extract_ryubing(archive, dest):
     with tarfile.open(archive) as t:
         for m in t.getmembers():
             parts = m.name.split("/", 1)
@@ -85,14 +69,59 @@ def fetch_ryubing(work):
             if not (any(parts[1].startswith(f"src/{p}/") for p in PROJECTS) or parts[1] in ROOT_FILES):
                 continue
             m.name = parts[1]
-            if m.issym() or m.islnk() or ".." in m.name.split("/"):
+            if not (m.isfile() or m.isdir()) or ".." in m.name.split("/"):
                 continue
             try:
                 t.extract(m, dest, filter="data")
             except TypeError:  # Python before 3.11.4 / 3.10.12: no filters (the checks above still hold)
                 t.extract(m, dest)
-    open(done, "w").close()
-    return dest
+    (dest / ".extracted").touch()
+
+
+def archive_ryubing_commit(stage: Path) -> Path:
+    archive = stage / "ryubing.tar"
+    with tempfile.TemporaryDirectory(dir=stage, prefix="source-") as checkout:
+        git = ["git", "-C", checkout]
+        run([*git, "init", "--quiet"])
+        run([*git, "fetch", "--depth=1", "--no-tags", RYUBING_REPOSITORY + ".git", RYUBING_COMMIT])
+        fetched = subprocess.check_output([*git, "rev-parse", "FETCH_HEAD^{commit}"], text=True).strip()
+        if fetched != RYUBING_COMMIT:
+            raise ValueError(f"expected translator source at {RYUBING_COMMIT}, got {fetched}")
+        run([*git, "archive", "--format=tar", "--prefix=ryubing/", "--output", str(archive),
+             fetched, "--", *(f"src/{project}" for project in PROJECTS), *ROOT_FILES])
+    return archive
+
+
+def fetch_ryubing(work):
+    work = Path(work).resolve()
+    dest = work / "ryubing"
+    if (dest / ".extracted").is_file():
+        return str(dest)
+    archive = work / f"ryubing-{RYUBING_COMMIT[:10]}.tar.gz"
+    with output_stage(work, ".ryubing-source-") as stage:
+        if not archive.is_file():
+            print(f"downloading {RYUBING_URL}", flush=True)
+            try:
+                with urllib.request.urlopen(RYUBING_URL, timeout=60) as response, (stage / "download").open("wb") as file:
+                    shutil.copyfileobj(response, file)
+            except urllib.error.HTTPError as error:
+                if error.code not in (404, 410):
+                    raise
+                print("The archive is unavailable. Fetching the same pinned commit from Git.", flush=True)
+                archive = archive_ryubing_commit(stage)
+            else:
+                digest = sha256_of(stage / "download")
+                if digest != RYUBING_SHA256:
+                    raise ValueError(f"translator source archive has SHA-256 {digest}, expected {RYUBING_SHA256}")
+                (stage / "download").replace(archive)
+        elif (digest := sha256_of(archive)) != RYUBING_SHA256:
+            archive.unlink()
+            raise ValueError(f"{archive}: expected SHA-256 {RYUBING_SHA256}, got {digest}. Run again to download it.")
+        prepared = stage / "ryubing"
+        prepared.mkdir()
+        extract_ryubing(archive, prepared)
+        publish_staged(work, stage, {"ryubing": prepared})
+    return str(dest)
 
 
 def keep_sources_enabled(config):

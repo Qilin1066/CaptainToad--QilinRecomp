@@ -146,6 +146,7 @@ class PackagePathTest(unittest.TestCase):
             with tarfile.open(archive, "w:gz") as tar:
                 folder = tarfile.TarInfo("python")
                 folder.type = tarfile.DIRTYPE
+                folder.mode = 0o755
                 tar.addfile(folder)
                 tar.addfile(tarfile.TarInfo("python/python.exe"))
             for name, message in [("../python", "single component"), ("python", "no CPython LICENSE.txt")]:

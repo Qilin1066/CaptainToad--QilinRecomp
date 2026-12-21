@@ -2,18 +2,46 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gpu"))
 import build_shader_cache as cache
 
 
 class ShaderCacheTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("git"), "Git is needed for the source fallback")
+    def test_missing_archive_fetches_only_the_pinned_source(self):
+        origin = self.root / "shader-origin.git"
+        source = origin / "src" / "Demo.Shader"
+        source.mkdir(parents=True)
+        (source / "Shader.cs").write_text("// shader fixture\n", encoding="utf-8")
+        (origin / "LICENSE.txt").write_text("test license\n", encoding="utf-8")
+        (origin / "unrelated.txt").write_text("not part of the shader tool\n", encoding="utf-8")
+        git = ["git", "-C", str(origin)]
+        subprocess.run([*git, "init", "--quiet"], check=True)
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "-c", "user.name=Shader Test", "-c", "user.email=shader@example.invalid",
+                        "commit", "--quiet", "-m", "Fixture"], check=True)
+        pinned = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        missing = HTTPError(cache.RYUBING_URL, 404, "not found", None, None)
+        with patch.object(cache, "RYUBING_REPOSITORY", str(origin)[:-4]), patch.object(cache, "RYUBING_COMMIT", pinned), \
+             patch.object(cache, "PROJECTS", ("Demo.Shader",)), patch.object(cache, "ROOT_FILES", ("LICENSE.txt",)), \
+             patch.object(cache, "run", side_effect=lambda cmd, **kw: subprocess.run(cmd, check=True, **kw)), \
+             patch.object(cache.urllib.request, "urlopen", side_effect=missing) as download:
+            result = Path(cache.fetch_ryubing(self.work))
+            self.assertEqual((result / "src" / "Demo.Shader" / "Shader.cs").read_text(encoding="utf-8"), "// shader fixture\n")
+            self.assertFalse((result / "unrelated.txt").exists())
+            self.assertEqual(Path(cache.fetch_ryubing(self.work)), result)
+            download.assert_called_once()
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

@@ -13,7 +13,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(CaptainToadQilinRecomp VERSION 0.4.0 LANGUAGES C CXX)
+project(CaptainToadQilinRecomp VERSION 0.4.1 LANGUAGES C CXX)
 
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----

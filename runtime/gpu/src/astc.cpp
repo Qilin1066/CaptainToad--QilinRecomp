@@ -292,7 +292,7 @@ uint32_t hash52(uint32_t p) {
 }
 
 struct PartitionSelector {
-    explicit PartitionSelector(uint32_t seed, int count, bool small) : count(count), scale(small ? 2u : 1u) {
+    explicit PartitionSelector(uint32_t seed, int partitions, bool small) : count(partitions), scale(small ? 2u : 1u) {
         if (count == 1) return;
         seed += uint32_t(count - 1) * 1024;
         const uint32_t bits = hash52(seed);
