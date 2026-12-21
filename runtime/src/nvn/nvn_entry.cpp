@@ -12,6 +12,7 @@
 #include "../platform.hpp"
 #include "../process.hpp"
 #include "nvn.hpp"
+#include "../../../tools/player-kit/launcher/profile_redaction.hpp"
 
 namespace nx::nvn {
 
@@ -35,7 +36,10 @@ void write_line(const char* line) {  // g_lock held
         g_file = plat::fopen_utf8(process().data + "/nvn_trace.txt", "w");
         if (!g_file) return;
     }
-    std::fputs(line, g_file);
+    static const qilin::ProfileRedaction privacy;
+    std::string safe_line = line;
+    privacy.redact(safe_line);
+    std::fputs(safe_line.c_str(), g_file);
     std::fputc('\n', g_file);
     std::fflush(g_file);
 }

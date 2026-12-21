@@ -13,14 +13,16 @@
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "process.hpp"
+#include "profile_redaction.hpp"
 
 namespace qilin::launcher {
 namespace fs = std::filesystem;
 
 namespace {
 
-// An unbounded game log can fill the disk. Keep the last MiB of each log.
-std::expected<bool, std::string> stage_log(const fs::path& source, const fs::path& stage) {
+// Keep the last MiB of each launcher log. Captures allow longer excerpts.
+std::expected<bool, std::string> stage_log(const fs::path& source, const fs::path& stage,
+                                           const ProfileRedaction& privacy, std::streamoff limit = 1 << 20) {
     std::error_code ec;
     const auto status = fs::symlink_status(long_path(source), ec);
     if (ec == std::errc::no_such_file_or_directory) return false;
@@ -28,18 +30,18 @@ std::expected<bool, std::string> stage_log(const fs::path& source, const fs::pat
     if (!fs::is_regular_file(status)) return false;
     std::ifstream in(long_path(source), std::ios::binary | std::ios::ate);
     if (!in) return std::unexpected("Can't read " + show(source.filename()));
-    constexpr std::streamoff limit = 1 << 20;
     const std::streamoff size = in.tellg();
     if (size < 0) return std::unexpected("Can't read " + show(source.filename()));
-    const std::streamoff count = size > limit ? limit : size;
+    const std::streamoff count = std::min(size, limit + static_cast<std::streamoff>(privacy.lookbehind()));
     std::string tail(static_cast<std::size_t>(count), '\0');
     if (!in.seekg(size - count) || !in.read(tail.data(), count)) return std::unexpected("Can't read " + show(source.filename()));
-    size_t start = 0;
-    if (count < size)
-        while (start < 3 && start < tail.size() && (static_cast<unsigned char>(tail[start]) & 0xc0) == 0x80) ++start;
+    privacy.redact(tail);
+    size_t start = tail.size() > static_cast<std::size_t>(limit) ? tail.size() - static_cast<std::size_t>(limit) : 0;
+    if (size > limit)
+        for (int bytes = 0; bytes < 3 && start < tail.size() && (static_cast<unsigned char>(tail[start]) & 0xc0) == 0x80; ++bytes) ++start;
     const auto saved = write_file(long_path(stage / source.filename()), std::string_view(tail).substr(start));
     if (!saved) return std::unexpected(saved.error());
-    return count < size;
+    return size > limit;
 }
 
 bool capture_timestamp(std::string_view stem) {
@@ -88,7 +90,50 @@ bool capture_piece(const fs::path& name) {
     return name == "trace.txt" || name.extension() == ".png" || name.extension() == ".pam";
 }
 
-std::expected<void, std::string> stage_capture(const fs::path& captures, const fs::path& stage) {
+// Captures made by older runners can contain unredacted copies of the run logs.
+std::expected<void, std::string> stage_capture_archive(const fs::path& archive, const fs::path& target,
+                                                       const ProfileRedaction& privacy) {
+    const fs::path scratch = target.parent_path().parent_path();
+    const fs::path source = scratch / "original.tar";
+    const fs::path unpacked = scratch / "capture-original";
+    const fs::path redacted = scratch / "capture-redacted";
+    const fs::path packed = scratch / "capture.tar";
+    std::error_code ec;
+    fs::copy_file(archive, long_path(source), ec);
+    if (!ec) fs::create_directory(long_path(unpacked), ec);
+    if (!ec) fs::create_directory(long_path(redacted), ec);
+    if (ec) return std::unexpected(ec.message());
+    if (const auto result = unpack(source, unpacked, scratch / "capture-unpack.log"); !result) return result;
+    const fs::path root = long_path(unpacked);
+    const fs::recursive_directory_iterator end;
+    for (fs::recursive_directory_iterator it(root, ec); !ec && it != end; it.increment(ec)) {
+        const auto status = it->symlink_status(ec);
+        if (ec) break;
+        if (!fs::is_regular_file(status)) continue;
+        const fs::path relative = it->path().lexically_relative(root);
+        const auto extension = relative.extension();
+        const bool text = extension == ".txt" || extension == ".log" || extension == ".ini";
+        if (!text && !capture_piece(relative.filename())) continue;
+        const fs::path destination = redacted / relative;
+        fs::create_directories(long_path(destination.parent_path()), ec);
+        if (ec) break;
+        if (text) {
+            if (const auto result = stage_log(it->path(), destination.parent_path(), privacy, 16 << 20); !result)
+                return std::unexpected(result.error());
+        } else {
+            fs::copy_file(it->path(), long_path(destination), ec);
+        }
+        if (ec) break;
+    }
+    if (ec) return std::unexpected(ec.message());
+    if (const auto result = pack_staged(packed, redacted); !result) return result;
+    fs::rename(long_path(packed), long_path(target), ec);
+    if (ec) return std::unexpected(ec.message());
+    return {};
+}
+
+std::expected<void, std::string> stage_capture(const fs::path& captures, const fs::path& stage,
+                                               const ProfileRedaction& privacy) {
     fs::path latest;
     std::optional<CaptureOrder> latest_time;
     bool latest_archive = false;
@@ -130,6 +175,7 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
     if (ec) return std::unexpected("Can't read F9 captures: " + ec.message());
     if (latest.empty()) return {};
     if (latest_archive) {
+        if (privacy.active()) return stage_capture_archive(latest, stage / latest.filename(), privacy);
         fs::copy_file(latest, long_path(stage / latest.filename()), ec);
     } else {
         // A crash can stop F9 before the renderer packs its trace and frames.
@@ -142,7 +188,14 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
             if (!capture_piece(name)) continue;
             std::error_code item_error;
             const auto status = it->symlink_status(item_error);
-            if (!item_error && fs::is_regular_file(status)) fs::copy_file(it->path(), target / name, item_error);
+            if (!item_error && fs::is_regular_file(status)) {
+                if (privacy.active() && name == "trace.txt") {
+                    if (const auto result = stage_log(it->path(), target, privacy, 16 << 20); !result && skipped.empty())
+                        skipped = result.error();
+                } else {
+                    fs::copy_file(it->path(), target / name, item_error);
+                }
+            }
             if (item_error && skipped.empty()) skipped = show(name) + ": " + item_error.message();
         }
         if (!skipped.empty() && !ec) return std::unexpected("Can't stage part of the F9 capture: " + skipped);
@@ -205,19 +258,21 @@ std::expected<fs::path, std::string> save_crash_report(const Kit& kit, unsigned 
     if (ec) return std::unexpected("Can't create a staging folder: " + ec.message());
 
     const auto fingerprint = sha256_file(long_path(kit.game_exe()));
+    const ProfileRedaction privacy;
     std::string metadata = "Game: " + kit.title + "\nBuild: " + kit.wanted() + "\nKit version: " + kit.version +
                                  "\nHost: " + release_asset_suffix() + "\nArchitecture: " + host_architecture() +
                                  "\nRunner SHA-256: " + (fingerprint ? *fingerprint : "unavailable") +
                                  "\nExit: " + describe_exit(exit_code) + "\n";
     for (const auto& log : {kit.run_log(), kit.run_errors(), kit.build_log()}) {
-        const auto copied = stage_log(log, contents);
+        const auto copied = stage_log(log, contents, privacy);
         if (!copied) metadata += "Log unavailable: " + copied.error() + "\n";
         else if (*copied) metadata += "Log tail: " + show(log.filename()) + " (last 1 MiB)\n";
     }
     if (!captures.empty()) {
-        if (const auto copied = stage_capture(captures, contents); !copied)
+        if (const auto copied = stage_capture(captures, contents, privacy); !copied)
             metadata += "Capture incomplete: " + copied.error() + "\n";
     }
+    privacy.redact(metadata);
     if (const auto saved = write_file(long_path(contents / "report.txt"), metadata); !saved) return std::unexpected(saved.error());
 
     const fs::path temporary = stage / "report.tar.gz";
