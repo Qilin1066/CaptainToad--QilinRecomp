@@ -989,7 +989,7 @@ FAKE = textwrap.dedent("""\
 
 def runs():
     with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
+        tmp = Path(tmp).resolve()
         fake = tmp / "fake_game.py"
         fake.write_text(FAKE, encoding="utf-8")
         scenes_file = tmp / "scenes.json"
