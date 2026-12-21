@@ -5,7 +5,6 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 #include "kernel.h"
@@ -17,14 +16,9 @@ constexpr uint32_t kPseudoCurrentThread = 0xFFFF8000;
 constexpr uint32_t kPseudoCurrentProcess = 0xFFFF8001;
 
 extern std::recursive_mutex g_k;              // the "kernel lock"
-extern std::unordered_map<uint32_t, std::shared_ptr<KObject>> g_handles;
-extern uint32_t g_next_handle;
 extern std::atomic<uint64_t> g_next_thread_id;
 extern std::atomic<uint64_t> g_heap_size;
 
-extern std::vector<KThread*> g_mutex_waiters;  // FIFO
-extern std::vector<KThread*> g_cv_waiters;
-extern std::vector<KThread*> g_addr_waiters;
 
 extern thread_local KThread* t_self;
 

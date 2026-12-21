@@ -26,10 +26,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -43,59 +45,108 @@ class AudioQueue {
 public:
     AudioQueue(size_t target_frames, size_t cap_frames) { set_limits(target_frames, cap_frames); }
 
-    size_t size() const { return (data_.size() - head_) / 2; }
+    size_t size() const { return queued_; }
     bool playing() const { return playing_; }
-    void set_limits(size_t target_frames, size_t cap_frames) { target_ = std::max(size_t{1}, target_frames), cap_ = std::max(cap_frames, target_); }
+    void set_limits(size_t target_frames, size_t cap_frames) {
+        const size_t limit = data_.max_size() / 2;
+        target_ = std::clamp(target_frames, size_t{1}, limit);
+        cap_ = std::clamp(cap_frames, target_, limit);
+        if (queued_ > cap_) advance(queued_ - retain_frames());
+    }
 
-    // Add sound. Over the cap, the oldest goes, down to the target: returns how many frames that was.
+    // Add sound. Over the cap, the oldest goes, down to the target.
     size_t push(const int16_t* lr, size_t frames) {
         if (!frames) return 0;
-        const size_t before = size();
-        size_t dropped = 0;
-        if (frames > cap_ || before > cap_ - frames) {
-            dropped = before + frames - target_;
-            if (frames >= target_) {
-                // A large batch never allocates more than the retained target.
-                data_.assign(lr + (frames - target_) * 2, lr + frames * 2);
-                head_ = 0;
-                return dropped;
-            }
-            head_ += dropped * 2;
+        if (!lr || frames > data_.max_size() / 2) return frames;
+        size_t skip_input = 0, skip_queued = 0;
+        if (frames > cap_ || queued_ > cap_ - frames) {
+            const size_t retain = retain_frames();
+            skip_input = frames - std::min(frames, retain);
+            skip_queued = queued_ - (retain - (frames - skip_input));
         }
-        if (head_ > 0 && (head_ * 2 >= data_.size() || data_.size() + frames * 2 > cap_ * 2)) {
-            data_.erase(data_.begin(), data_.begin() + static_cast<std::ptrdiff_t>(head_));
+        lr += skip_input * 2;
+        frames -= skip_input;
+        const size_t needed = queued_ - skip_queued + frames;
+        if (needed > capacity()) {
+            std::vector<int16_t> larger(std::min(cap_, std::max(needed, capacity() * 2)) * 2);
+            advance(skip_queued);
+            size_t offset = 0;
+            segments(queued_, [&](const int16_t* src, size_t n) {
+                std::memcpy(larger.data() + offset * 2, src, n * 2 * sizeof(int16_t));
+                offset += n;
+            });
+            data_.swap(larger);
             head_ = 0;
+        } else {
+            advance(skip_queued);
         }
-        data_.insert(data_.end(), lr, lr + frames * 2);
-        return dropped;
+        const size_t tail = wrap(head_ + queued_);
+        const size_t first = std::min(frames, capacity() - tail);
+        std::memcpy(data_.data() + tail * 2, lr, first * 2 * sizeof(int16_t));
+        if (first < frames) std::memcpy(data_.data(), lr + first * 2, (frames - first) * 2 * sizeof(int16_t));
+        queued_ = needed;
+        return skip_queued + skip_input;
     }
 
-    // Take up to `frames` for the device: none until the target's worth is there at the start, or
-    // half of it after running dry (the sound was already late: a gap no longer than it needs).
-    // Returns how many were written to `out`; `ran_dry` is set when the device wanted more than
-    // there was while playing.
-    size_t pull(int16_t* out, size_t frames, bool& ran_dry) {
+    // Deliver up to two contiguous spans, oldest first. The sink consumes
+    // the samples by return, without retaining pointers into the queue.
+    template <class Sink>
+    size_t drain(size_t frames, bool& ran_dry, Sink&& sink) {
         ran_dry = false;
         if (!frames) return 0;
+        last_request_ = frames;
         if (!playing_) {
-            if (size() < (resumed_ ? std::max(size_t{1}, target_ / 2) : target_)) return 0;
+            // An oversized callback can exceed the queue's capacity after
+            // a device change. Start with available audio in that case.
+            const size_t cushion = resumed_ ? std::max(size_t{1}, target_ / 2) : target_;
+            const size_t minimum = frames <= cap_ ? std::max(cushion, frames) : cushion;
+            if (queued_ < minimum) return 0;
             playing_ = true;
         }
-        const size_t n = std::min(frames, size());
-        if (n) std::memcpy(out, data_.data() + head_, n * 2 * sizeof(int16_t));
-        head_ += n * 2;
-        if (n < frames) playing_ = false, resumed_ = true, ran_dry = true;
-        return n;
+        const size_t count = std::min(frames, queued_);
+        segments(count, sink);
+        advance(count);
+        if (count < frames) playing_ = false, resumed_ = true, ran_dry = true;
+        return count;
     }
 
-    void clear() { data_.clear(), head_ = 0, playing_ = false, resumed_ = false; }
+    size_t pull(int16_t* out, size_t frames, bool& ran_dry) {
+        return drain(frames, ran_dry, [&](const int16_t* src, size_t n) {
+            std::memcpy(out, src, n * 2 * sizeof(int16_t));
+            out += n * 2;
+        });
+    }
+
+    void clear() { last_request_ = head_ = queued_ = 0, playing_ = false, resumed_ = false; }
 
 private:
     std::vector<int16_t> data_;
-    size_t head_ = 0;  // index of the oldest sample
+    size_t head_ = 0, queued_ = 0;  // in stereo frames
     size_t target_, cap_;
+    size_t last_request_ = 0;
+
+    size_t retain_frames() const {
+        // A trim must leave enough to start the most recent callback.
+        return last_request_ <= cap_ ? std::max(target_, last_request_) : target_;
+    }
     bool playing_ = false;
     bool resumed_ = false;  // has run dry: the next start needs half the target
+
+    size_t capacity() const { return data_.size() / 2; }
+    size_t wrap(size_t at) const { return at < capacity() ? at : at - capacity(); }
+
+    void advance(size_t frames) {
+        queued_ -= frames;
+        head_ = queued_ ? wrap(head_ + frames) : 0;
+    }
+
+    template <class Sink>
+    void segments(size_t count, Sink&& sink) const {
+        if (!count) return;
+        const size_t first = std::min(count, capacity() - head_);
+        sink(data_.data() + head_ * 2, first);
+        if (first < count) sink(data_.data(), count - first);
+    }
 };
 
 // The sound queued ahead of the device, beyond the latency asked for: grown when the queue runs dry
@@ -108,9 +159,10 @@ public:
     // The extra on top of `base_ms` (the latency asked for), never past kMostMs in all.
     double extra_ms() const { return extra_ms_; }
     // A dry run seen at `now`: true if the extra grew.
-    bool ran_dry(double base_ms, std::chrono::steady_clock::time_point now) {
+    bool ran_dry(double base_ms, std::chrono::steady_clock::time_point now, uint64_t count = 1) {
+        if (!count) return false;
         changed_at_ = now;
-        const double grown = std::min(extra_ms_ + kGrowMs, std::max(0.0, kMostMs - base_ms));
+        const double grown = std::min(extra_ms_ + double(count) * kGrowMs, std::max(0.0, kMostMs - base_ms));
         if (grown <= extra_ms_) return false;
         extra_ms_ = grown;
         return true;
@@ -118,7 +170,6 @@ public:
     // Time going by without a dry run: true if the extra shrank (each kCalm, kShrinkMs).
     bool calm(std::chrono::steady_clock::time_point now) {
         if (extra_ms_ <= 0) return false;
-        if (changed_at_ == std::chrono::steady_clock::time_point{}) changed_at_ = now;
         if (now - changed_at_ < kCalm) return false;
         changed_at_ = now;
         extra_ms_ = std::max(0.0, extra_ms_ - kShrinkMs);
@@ -144,6 +195,19 @@ public:
     // `data` has room for frames stereo pairs; only the first `valid` pairs
     // need initialising. The rest become silence, with a short outgoing ramp.
     void process(int16_t* data, size_t valid, size_t frames, bool discontinuity = false) {
+        if (!frames) return;
+        if (!discontinuity && !remaining_) {
+            if (sounding_ && valid >= frames) {
+                last_[0] = data[2 * (frames - 1)];
+                last_[1] = data[2 * (frames - 1) + 1];
+                return;
+            }
+            if (!sounding_ && !valid) {
+                std::fill_n(data, frames * 2, int16_t{0});
+                last_[0] = last_[1] = 0;
+                return;
+            }
+        }
         for (size_t i = 0; i < frames; ++i) {
             const bool sounding = i < valid;
             const int16_t raw[2] = {sounding ? data[2 * i] : int16_t{0}, sounding ? data[2 * i + 1] : int16_t{0}};
@@ -173,12 +237,20 @@ private:
 class AudioGain {
 public:
     void set_rate(unsigned rate) { step_ = 1.0f / float(std::max(1u, rate / 100)); }
-    void set(float gain) { target_ = std::clamp(gain, 0.0f, 1.0f); }  // reached over 10 ms
-    void jump(float gain) { now_ = target_ = std::clamp(gain, 0.0f, 1.0f); }  // at once: nothing sounding yet
+    void set(float gain) {
+        if (!std::isnan(gain)) target_ = std::clamp(gain, 0.0f, 1.0f);
+    }
+    void jump(float gain) {
+        if (!std::isnan(gain)) now_ = target_ = std::clamp(gain, 0.0f, 1.0f);
+    }
     float now() const { return now_; }
     // `frames` left/right pairs.
     void process(int16_t* data, size_t frames) {
         if (now_ == 1.0f && target_ == 1.0f) return;
+        if (now_ == 0.0f && target_ == 0.0f) {
+            std::fill_n(data, frames * 2, int16_t{0});
+            return;
+        }
         for (size_t i = 0; i < frames; ++i) {
             if (now_ != target_) now_ = now_ < target_ ? std::min(target_, now_ + step_) : std::max(target_, now_ - step_);
             for (unsigned c = 0; c < 2; ++c) data[2 * i + c] = static_cast<int16_t>(float(data[2 * i + c]) * now_);
@@ -201,6 +273,16 @@ public:
     explicit AudioOut(std::string device = {}, unsigned latency_ms = kDefaultLatencyMs);
     // The playback devices' names, for the settings.
     static std::vector<std::string> playback_devices();
+    struct PlaybackDevice {
+        std::string name;
+        int sample_rate = 0, channels = 0, period_frames = 0;
+    };
+    struct PlaybackInventory {
+        std::string driver, error;
+        PlaybackDevice automatic;
+        std::vector<PlaybackDevice> devices;
+    };
+    static PlaybackInventory playback_inventory();
     ~AudioOut();
     AudioOut(const AudioOut&) = delete;
     AudioOut& operator=(const AudioOut&) = delete;
@@ -215,6 +297,11 @@ public:
     void set_paused(bool paused);
     // Tests: the device stops asking for sound, as an unplugged one does (the object isn't told).
     void stop_device_for_test();
+    // SDL removed device `which` (its event watch, any thread): if the stream plays on it, the stream is opened
+    // again at the next push, on the system's default (Toy Commander's).
+    void device_removed(uint32_t which);
+    // Tests: playing on the device asked for by name (not the system's default).
+    bool on_named_device_for_test() const { const std::lock_guard lock(device_mutex_); return stream_ && using_named_device_; }
     // Tests: the queue's limits set for a device that takes `period_ms` at a time, as after SDL moved
     // the stream to another device (push reads the device's own period again within half a second).
     void set_device_period_for_test(double period_ms);
@@ -240,7 +327,10 @@ public:
 
 private:
     void feed(SDL_AudioStream* stream, int bytes);
-    bool try_open();  // construction or device_mutex_ held; no callback until resume
+    bool try_open();
+    bool try_preferred_device(uint64_t now);
+    SDL_AudioStream* start_shared_stream(uint32_t device, unsigned channels, unsigned rate);
+    void adopt_shared_stream(SDL_AudioStream* stream);  // construction or device_mutex_ held; no callback until resume
     void close();     // device_mutex_ held; destroy waits for the callback
     void unavailable(const char* reason);
     void mark_failed(const char* reason);
@@ -249,7 +339,8 @@ private:
     mutable std::mutex device_mutex_;  // pointer/lifecycle, then SDL stream lock
     std::string device_;                // asked for by name (empty: the default)
     unsigned latency_ms_ = kDefaultLatencyMs;  // asked for (kLeastLatencyMs to kMostLatencyMs)
-    bool device_failed_ = false;        // ... and it wouldn't open: the default from then on
+    bool prefer_default_ = false;  // try the default once after a named device is lost
+    bool using_named_device_ = false;
     bool audio_initialized_ = false, warned_ = false, paused_ = false;
     std::chrono::steady_clock::time_point retry_at_{};
     // push's look for a device gone quiet: the callbacks seen, when they last moved, the last push.
@@ -258,10 +349,22 @@ private:
     std::chrono::steady_clock::time_point fed_at_{}, pushed_at_{};
     std::chrono::steady_clock::time_point period_read_at_{};  // push's last look at the device's period
     std::atomic<bool> failed_{false};
-    std::atomic<uint32_t> open_failures_{0}, recoveries_{0};
-    std::atomic<uint64_t> outage_us_{0};
+    // The device the stream plays on (SDL's id; 0 with none). A device chosen by name and unplugged goes on taking
+    // the sound and dropping it (SDL's zombie device), so its callback never stops: SDL says so only by an event.
+    std::atomic<uint32_t> stream_device_{0};
+    uint32_t open_failures_ = 0, recoveries_ = 0;
+    uint64_t outage_us_ = 0;
 
     SDL_AudioStream* stream_ = nullptr;
+    std::atomic<SDL_AudioStream*> callback_stream_{nullptr};
+    uint64_t preferred_probe_ns_ = 0;
+    // Times in a row a listed preferred device failed to open, or opened and then went quiet (push's
+    // look): its next look waits 1 s doubled that often (up to 32 s). Cleared only once it has played
+    // for kPreferredHealthy, or when it leaves the list, so one that opens but never asks for sound
+    // isn't taken back every two seconds.
+    unsigned preferred_backoff_ = 0;
+    std::chrono::steady_clock::time_point opened_at_{};  // the stream's adoption
+    static constexpr std::chrono::seconds kPreferredHealthy{5};
     unsigned rate_ = 0;
     double target_ms_ = kDefaultLatencyMs, cap_ms_ = 2.0 * kDefaultLatencyMs, device_period_ms_ = 0;
     double smoothed_ms_ = kDefaultLatencyMs, ratio_ = 1.0;  // the pushing thread's own
@@ -272,8 +375,9 @@ private:
     AudioGain gain_ramp_;           // gain_ on the samples (feed)
     bool discontinuity_ = false;    // the queue was trimmed: the next feed bridges it
     std::vector<int16_t> feeding_;  // the device thread's own
-    std::atomic<uint64_t> sum_us_{0}, dropped_us_{0};
-    std::atomic<uint32_t> max_us_{0}, pushes_{0}, empty_{0}, dropped_{0}, ratio_ppm_{1000000}, callbacks_{0};
+    uint64_t sum_us_ = 0, dropped_us_ = 0;
+    uint32_t max_us_ = 0, pushes_ = 0, dropped_ = 0;
+    std::atomic<uint32_t> empty_{0}, callbacks_{0};
     std::atomic<uint64_t> dry_runs_{0};  // all time (empty_ is since the last stats)
     uint64_t dry_seen_ = 0;              // push's
     AudioBufferAhead ahead_;             // device_mutex_
@@ -289,7 +393,10 @@ struct AudioLimits {
     double target_ms, cap_ms;
 };
 inline AudioLimits audio_limits(double latency_ms, double period_ms) {
-    const double target = std::max(latency_ms, 2.0 * period_ms + 10.0);
+    const double max_target = std::numeric_limits<double>::max() / 2.0;
+    const double period = 2.0 * period_ms + 10.0;
+    const double request = std::isfinite(latency_ms) ? std::clamp(latency_ms, 0.0, max_target) : AudioOut::kDefaultLatencyMs;
+    const double target = std::max(request, std::isfinite(period) ? std::clamp(period, 10.0, max_target) : 10.0);
     return {target, std::max(2.0 * target, target + 20.0)};
 }
 
@@ -297,6 +404,7 @@ inline AudioLimits audio_limits(double latency_ms, double period_ms) {
 // 0.5% faster when over, slower when under; 0.4% per target's worth of error,
 // so 40 ms too much drains in about 10 s.
 inline double audio_rate_ratio(double smoothed_ms, double target_ms) {
+    if (!std::isfinite(smoothed_ms) || !std::isfinite(target_ms) || target_ms <= 0.0) return 1.0;
     const double err = (smoothed_ms - target_ms) / target_ms;
     return 1.0 + std::clamp(0.004 * err, -0.005, 0.005);
 }

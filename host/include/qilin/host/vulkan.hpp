@@ -24,11 +24,53 @@ const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unk
 // path (its log), which doesn't return. Unset, die writes to stderr and exits.
 void set_fatal_handler(void (*handler)(const char* message));
 
+namespace detail {
+inline constexpr VkQueueFlags kGraphicsCompute = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+
+struct RequiredVulkan13Feature {
+    const char* name;
+    VkBool32 VkPhysicalDeviceVulkan13Features::* flag;
+};
+inline constexpr RequiredVulkan13Feature kRequiredVulkan13Features[] = {
+    {"dynamic rendering", &VkPhysicalDeviceVulkan13Features::dynamicRendering},
+    {"synchronization2", &VkPhysicalDeviceVulkan13Features::synchronization2},
+};
+
+inline const char* missing_vulkan13_feature(const VkPhysicalDeviceVulkan13Features& features) {
+    for (const auto& feature : kRequiredVulkan13Features)
+        if (!(features.*feature.flag)) return feature.name;
+    return nullptr;
+}
+
+// A driver's list can grow between counting and filling it. Discard partial
+// results and give persistently changing lists a bounded failure path.
+template <typename T, typename Query>
+VkResult enumerate(std::vector<T>& entries, Query query) {
+    std::vector<T> pending;
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        uint32_t count = 0;
+        const auto counted = query(&count, nullptr);
+        if (counted != VK_SUCCESS) return counted;
+        pending.resize(count);
+        if (count != 0) {
+            const auto result = query(&count, pending.data());
+            if (result == VK_INCOMPLETE) continue;
+            if (result != VK_SUCCESS) return result;
+            if (count > pending.size()) return VK_ERROR_INITIALIZATION_FAILED;
+            pending.resize(count);
+        }
+        entries.swap(pending);
+        return VK_SUCCESS;
+    }
+    return VK_INCOMPLETE;
+}
+}  // namespace detail
+
 struct Gpu {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
-    VkQueue queue = VK_NULL_HANDLE;  // graphics, transfer and (with a surface) present
+    VkQueue queue = VK_NULL_HANDLE;  // graphics, compute, transfer and (with a surface) present
     uint32_t family = 0;
     VkPhysicalDeviceProperties properties{};
     VkPhysicalDeviceMemoryProperties memory{};
@@ -67,6 +109,8 @@ struct Gpu {
     // target (independentBlend). Storage images without a declared format are enabled too where offered.
     bool geometry_shader = false, fill_mode_non_solid = false, vertex_stores = false, fragment_stores = false,
          independent_blend = false;
+    // The storage-image features required by the FSR 3 compute passes.
+    bool fsr3_storage_images = false;
     // VK_EXT_depth_clip_control: pipelines can take clip space depth as -1..1 (OpenGL's), mapped to 0..1.
     bool depth_clip_control = false;
     // VK_EXT_graphics_pipeline_library (with VK_KHR_pipeline_library): pipelines linked from parts built ahead
@@ -75,6 +119,8 @@ struct Gpu {
     bool graphics_pipeline_library = false, gpl_fast_linking = false;
     // Anisotropic texture filtering: the most the device allows, or 1 without it.
     float max_anisotropy = 1.0f;
+    // Vulkan 1.2's samplerMirrorClampToEdge, enabled where the device has it: VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE.
+    bool mirror_clamp_to_edge = false;
     // Every device here that could draw (the settings menu offers them).
     std::vector<std::string> usable;
 
@@ -120,6 +166,8 @@ struct Buffer {
     // has it. Plain host-visible memory is often write-combined, and reading it runs at uncached speed (a 1280x720
     // picture took some 20 ms).
     static Buffer host_readable(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
+    // Optional readbacks can skip allocation failures while still reporting a lost device.
+    static Buffer try_host_readable(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
     void destroy(const Gpu& gpu);
 };
 struct Image {
@@ -141,7 +189,7 @@ void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageL
                 VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT);
 bool is_depth(VkFormat format);
 // A 4-byte-a-pixel colour image in TRANSFER_SRC_OPTIMAL layout, read back as
-// its bytes, row by row with no padding (F9's capture). Waits for the GPU:
+// its bytes, row by row with no padding. Waits for the GPU:
 // the caller must be the one thread submitting to gpu.queue.
 std::vector<uint8_t> read_image(const Gpu& gpu, const Image& image);
 

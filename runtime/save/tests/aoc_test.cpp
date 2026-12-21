@@ -5,16 +5,19 @@
 // made-up layouts; `toad_aoc_test --real <folder>` runs the same calls on extracted add-on content (<folder>/<title
 // id>/...) and prints what it found, file names only.
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nx/runtime.h>
@@ -22,8 +25,13 @@
 #include <qilin/path.hpp>
 
 #include "process.hpp"
+#include "platform.hpp"
 
 namespace fs = std::filesystem;
+
+namespace nx {
+bool fs_wait_idle(int ms);  // hle_fs.cpp
+}
 
 namespace {
 
@@ -38,9 +46,12 @@ void check(bool ok, const std::string& what) {
 
 constexpr uint64_t kAocBase = 0x01009BF0072D5000ull;
 constexpr uint32_t kPathNotFound = 2 | (1 << 9);
+constexpr uint32_t kPathAlreadyExists = 2 | (2 << 9);
+constexpr uint32_t kTargetLocked = 2 | (7 << 9);
 constexpr uint32_t kMountNameAlreadyExists = 2 | (60 << 9);
 constexpr uint32_t kTargetNotFound = 2 | (1002 << 9);
 constexpr uint32_t kUnsupportedOperation = 2 | (6300 << 9);
+constexpr uint32_t kInvalidUserBuffer = 1 | (115 << 9);
 
 uint64_t addr(const void* p) { return reinterpret_cast<uint64_t>(p); }
 
@@ -57,24 +68,151 @@ uint64_t hle(const char* name, std::vector<uint64_t> args) {
     return c->x[0];
 }
 
+void account_test() {
+    constexpr const char* list_users = "_ZN2nn7account12ListAllUsersEPiPNS0_3UidEi";
+    constexpr const char* open_user = "_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE";
+    constexpr const char* try_user = "_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE";
+    constexpr const char* get_uid = "_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE";
+    std::array<uint64_t, 2> id{};
+    int32_t count = -1;
+    check(hle(list_users, {0, addr(id.data()), 1}) == kInvalidUserBuffer && id[0] == 0,
+          "listing users requires a count output before writing the list");
+    check(hle(list_users, {addr(&count), 0, 1}) == 0 && count == 1 &&
+              hle(list_users, {addr(&count), addr(id.data()), 1}) == 0 && count == 1 && id[0] != 0,
+          "the account service supports both counting and returning its user");
+    check(hle(open_user, {0}) == kInvalidUserBuffer && hle(try_user, {0}) == 0,
+          "opening the preselected user requires space for its handle");
+    std::array<uint64_t, 3> user{};
+    check(hle(open_user, {addr(user.data())}) == 0 && user[2] == 1, "opening a user returns a valid handle");
+    check(hle(get_uid, {addr(user.data()), 0}) == kInvalidUserBuffer && user[0] == id[0],
+          "getting a user ID rejects a missing handle and leaves the output alone");
+    check(hle(get_uid, {addr(user.data() + 1), addr(user.data())}) == 0 &&
+              user[1] == id[0] && user[2] == id[1],
+          "the user ID is read before writing an overlapping output");
+}
+
+void calendar_test() {
+    struct Date {
+        int16_t year;
+        int8_t month, day, hour, minute, second, pad = 0;
+        bool operator==(const Date&) const = default;
+    };
+    static_assert(sizeof(Date) == 8);
+    constexpr const char* current = "_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE";
+    constexpr const char* to_date = "_ZN2nn4time19ToCalendarTimeInUtcERKNS0_9PosixTimeE";
+    constexpr const char* to_epoch = "_ZN2nn4time18ToPosixTimeFromUtcERKNS0_12CalendarTimeE";
+    constexpr const char* local = "_ZN2nn4time11ToPosixTimeEPiPNS0_9PosixTimeEiRKNS0_12CalendarTimeE";
+    constexpr const char* extra = "_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE";
+    int64_t current_time = INT64_MIN;
+    check(hle(current, {0}) == kInvalidUserBuffer &&
+              hle(current, {addr(&current_time)}) == 0 && current_time != INT64_MIN,
+          "reading the clock validates the output and returns a timestamp");
+
+    const int64_t before = -1, extreme = INT64_MIN;
+    const uint64_t date_bits = hle(to_date, {addr(&before)});
+    Date date{};
+    std::memcpy(&date, &date_bits, sizeof date);
+    check(date == Date{1969, 12, 31, 23, 59, 59} && int64_t(hle(to_epoch, {addr(&date)})) == before,
+          "UTC calendar round-trips a second before the epoch");
+    check(hle(to_date, {addr(&extreme)}) == 0, "UTC calendar rejects an unrepresentable instant");
+    const Date invalid{2023, 2, 29, 12, 0, 0};
+    check(hle(to_epoch, {addr(&invalid)}) == 0, "UTC calendar rejects an invalid leap day");
+
+    const char* old_tz = std::getenv("TZ");
+    const bool had_tz = old_tz != nullptr;
+    const std::string previous_zone = had_tz ? old_tz : "";
+#if defined(_WIN32)
+    _putenv_s("TZ", "EST5EDT");
+    _tzset();
+#else
+    setenv("TZ", "EST5EDT,M3.2.0/2,M11.1.0/2", 1);
+    tzset();
+#endif
+    const Date repeated{2024, 11, 3, 1, 30, 0};
+    int32_t count = 0;
+    std::array<int64_t, 2> seconds{};
+    check(hle(local, {addr(&count), addr(seconds.data()), 2, addr(&repeated)}) == 0 &&
+              count == 2 && seconds[1] - seconds[0] == 3600,
+          "local fallback hour returns both instants in chronological order");
+    const int64_t early = seconds[0];
+    seconds[1] = 71;
+    check(hle(local, {addr(&count), addr(seconds.data()), 1, addr(&repeated)}) == 0 &&
+              count == 1 && seconds[0] == early && seconds[1] == 71,
+          "local time conversion respects the output count");
+    const Date skipped{2024, 3, 10, 2, 30, 0};
+    check(hle(local, {addr(&count), addr(seconds.data()), 2, addr(&skipped)}) == 0 && count == 0,
+          "local spring-forward gap has no matching instant");
+    std::array<int32_t, 6> info{};
+    check(hle(extra, {addr(&date), addr(info.data()), addr(&early)}) == 0 && date == repeated &&
+              info[4] == 1 && info[5] == -14400,
+          "local calendar reports daylight saving and its UTC offset");
+#if defined(_WIN32)
+    _putenv_s("TZ", had_tz ? previous_zone.c_str() : "");
+    _tzset();
+#else
+    if (had_tz) setenv("TZ", previous_zone.c_str(), 1);
+    else unsetenv("TZ");
+    tzset();
+#endif
+}
+
+void mode_messages_test() {
+    constexpr const char* pop = "_ZN2nn2oe25TryPopNotificationMessageEPj";
+    constexpr const char* operation = "_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb";
+    constexpr const char* performance = "_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb";
+    uint32_t message = 0;
+    nx::set_handheld(false);
+    check(hle(pop, {addr(&message)}) == 0, "initial mode needs no notification");
+    nx::set_handheld(true);
+    check(hle(pop, {0}) == 0, "an empty notification output leaves the queue alone");
+    check(hle(pop, {addr(&message)}) == 1 && message == 0x1F, "operation mode notification comes first");
+    check(hle(pop, {addr(&message)}) == 1 && message == 0x1E, "performance mode notification follows");
+    check(hle(pop, {addr(&message)}) == 0, "no extra mode notifications");
+    hle(operation, {0});
+    nx::set_handheld(false);
+    check(hle(pop, {addr(&message)}) == 1 && message == 0x1E && hle(pop, {addr(&message)}) == 0,
+          "the guest can subscribe only to performance mode changes");
+    hle(performance, {0});
+    nx::set_handheld(true);
+    check(hle(pop, {addr(&message)}) == 0, "disabled notifications are not queued");
+    hle(operation, {1});
+    hle(performance, {1});
+    for (unsigned i = 0; i < 33; ++i) nx::set_handheld((i & 1u) != 0);
+    check(hle(pop, {addr(&message)}) == 1 && message == 0x1F &&
+              hle(pop, {addr(&message)}) == 1 && message == 0x1E &&
+              hle(pop, {addr(&message)}) == 0 && hle("_ZN2nn2oe16GetOperationModeEv", {}) == 1,
+          "a full notification queue retains the latest mode transition");
+}
+
 const char* const kCount = "_ZN2nn3aoc17CountAddOnContentEv";
 const char* const kList = "_ZN2nn3aoc16ListAddOnContentEPiii";
 const char* const kCacheSize = "_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi";
 const char* const kMount = "_ZN2nn2fs17MountAddOnContentEPKciPvm";
 const char* const kUnmount = "_ZN2nn2fs7UnmountEPKc";
 const char* const kEntryType = "_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc";
+const char* const kFreeSpace = "_ZN2nn2fs16GetFreeSpaceSizeEPlPKc";
+const char* const kTotalSpace = "_ZN2nn2fs17GetTotalSpaceSizeEPlPKc";
 const char* const kOpen = "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci";
 const char* const kRead = "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm";
 const char* const kSize = "_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE";
 const char* const kClose = "_ZN2nn2fs9CloseFileENS0_10FileHandleE";
 const char* const kOpenDir = "_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci";
+const char* const kCountDir = "_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE";
 const char* const kReadDir = "_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl";
 const char* const kCloseDir = "_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE";
+const char* const kCreateDir = "_ZN2nn2fs15CreateDirectoryEPKc";
+const char* const kDeleteDir = "_ZN2nn2fs15DeleteDirectoryEPKc";
+const char* const kDeleteFile = "_ZN2nn2fs10DeleteFileEPKc";
+const char* const kRenameFile = "_ZN2nn2fs10RenameFileEPKcS2_";
+const char* const kRenameDir = "_ZN2nn2fs15RenameDirectoryEPKcS2_";
 const char* const kEnsureSave = "_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE";
 const char* const kMountSave = "_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE";
 const char* const kCommit = "_ZN2nn2fs14CommitSaveDataEPKc";
 const char* const kCreate = "_ZN2nn2fs10CreateFileEPKcl";
 const char* const kWrite = "_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE";
+const char* const kFlush = "_ZN2nn2fs9FlushFileENS0_10FileHandleE";
+const char* const kSetSize = "_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl";
+constexpr uint32_t kOutOfRange = 2 | (3005 << 9);
 
 // listupAocCountent: CountAddOnContent, then ListAddOnContent(list, 0, count).
 std::vector<int32_t> listup() {
@@ -141,10 +279,38 @@ void set_aoc(std::initializer_list<std::pair<uint64_t, fs::path>> packs) {
     for (const auto& [id, dir] : packs) nx::process().aoc[id] = qilin::utf8_path(dir);
 }
 
+void positional_reads(const fs::path& path) {
+    write(path, "NSO0");
+    if (FILE* input = nx::plat::fopen_utf8(qilin::utf8_path(path), "rb")) {
+        std::setvbuf(input, nullptr, _IONBF, 0);
+        check(std::fgetc(input) == 'N', "stream begins at the first byte");
+        std::array<char, 4> scattered{};
+        std::array<std::jthread, 4> reads;
+        for (size_t i = 0; i < reads.size(); ++i)
+            reads[i] = std::jthread([&, i] { nx::plat::read_at(input, int64_t(i), &scattered[i], 1); });
+        for (auto& thread : reads) thread.join();
+        check(std::string(scattered.data(), scattered.size()) == "NSO0" && std::fgetc(input) == 'S',
+              "concurrent positional reads preserve the stream cursor");
+        std::error_code error;
+        check(nx::plat::read_at(input, 3, scattered.data(), scattered.size(), &error) == 1 && !error,
+              "a positional read at EOF reports the transferred bytes");
+        check(nx::plat::read_at(input, INT64_MAX, scattered.data(), 2, &error) == 0 &&
+              error == std::errc::invalid_argument, "an unrepresentable file range is rejected before reading");
+        check(nx::plat::read_at(input, 0, nullptr, 0, &error) == 0 && !error,
+              "an empty positional read clears a previous error");
+        std::fclose(input);
+    } else {
+        check(false, "can open a positional read fixture");
+    }
+}
+
 void synthetic(const fs::path& root) {
     const fs::path shrine = root / "aoc" / "01009BF0072D5001", special = root / "aoc" / "01009BF0072D5002";
     write(shrine / "ObjectData" / "RisingDangerStep.szs", "step");
     write(shrine / "StageData" / "RisingDangerStage.szs", "stage");
+    std::string large(144000, 'a');
+    for (size_t i = 0; i < large.size(); ++i) large[i] = char(i % 251);
+    write(shrine / "StageData" / "Fixture.bin", large);
     write(special / "data.szs", "x");
     write(root / "romfs" / "ObjectData" / "Base.szs", "base");
     write(root / "elsewhere.txt", "outside");
@@ -162,6 +328,7 @@ void synthetic(const fs::path& root) {
         check(hle(kList, {addr(out), 0, 1}) == 1 && out[0] == 1, "list: room for one");
         check(hle(kList, {addr(out), 2, 4}) == 0, "list: offset past the end");
         check(hle(kList, {addr(out), 0, 0}) == 0, "list: room for none");
+        check(hle(kList, {0, 0, 2}) == 0, "list: an absent buffer receives no add-on content indices");
     }
 
     // The game's mount: index 1 under "aoc_v1", then its content version check.
@@ -173,9 +340,70 @@ void synthetic(const fs::path& root) {
     check(exists("aoc_v1:/StageData", &type) && type == 0, "aoc_v1: StageData is a folder");
     check(!exists("aoc_v1:/ObjectData/Base.szs"), "aoc_v1: the base game's files aren't in it");
     check(read_file("aoc_v1:/StageData/RisingDangerStage.szs") == "stage", "aoc_v1: a file's contents");
-    check(list_dir("aoc_v1:/") == std::vector<std::string>{"ObjectData", "StageData"} ||
-              list_dir("aoc_v1:/") == std::vector<std::string>{"StageData", "ObjectData"},
-          "aoc_v1: its root folder");
+    check(read_file("aoc_v1:/StageData/Fixture.bin") == large, "aoc_v1: readback across several host chunks");
+    int64_t available = -1;
+    check(hle(kFreeSpace, {addr(&available), addr("aoc_v1:/")}) == 0 && available == 0,
+          "read-only add-on mounts have no space available for writing");
+    {
+        uint64_t handle = 0;
+        check(hle(kOpen, {0, addr("aoc_v1:/StageData/Fixture.bin"), 1}) == kOutOfRange,
+              "file open requires a destination for its handle");
+        check(hle(kOpen, {addr(&handle), 0, 1}) == kPathNotFound,
+              "file open reports an absent path");
+        check(hle(kOpen, {addr(&handle), addr("aoc_v1:/StageData/Fixture.bin"), 0}) == kUnsupportedOperation &&
+                  hle(kOpen, {addr(&handle), addr("aoc_v1:/StageData/Fixture.bin"), 5}) == kUnsupportedOperation && handle == 0,
+              "file open requires read or write access and only allows append with write");
+        check(hle(kOpenDir, {addr(&handle), addr("aoc_v1:/StageData"), 0x80000000}) == kUnsupportedOperation &&
+                  hle(kOpenDir, {addr(&handle), addr("aoc_v1:/StageData"), 0x22}) == kUnsupportedOperation && handle == 0,
+              "directory open requires an entry type and validates its mode bits");
+        check(hle(kOpenDir, {addr(&handle), addr("aoc_v1:/StageData"), 2}) == 0,
+              "directory open returns a valid cursor");
+        int64_t total = -1;
+        check(hle(kCountDir, {addr(&total), handle}) == 0 && total == 2, "the cursor reports its total file count");
+        check(hle(kCountDir, {0, handle}) == kOutOfRange, "directory count requires an output pointer");
+        int64_t count = -1;
+        std::array<uint8_t, 0x310> entry{};
+        check(hle(kReadDir, {addr(&count), 0, handle, 1}) == kOutOfRange && count == -1,
+              "a missing directory buffer leaves the count and cursor alone");
+        check(hle(kReadDir, {addr(&count), addr(entry.data()), handle, 1}) == 0 && count == 1 &&
+                  std::string_view(reinterpret_cast<const char*>(entry.data())) == "Fixture.bin",
+              "the next directory read still returns the first sorted entry");
+        check(hle(kReadDir, {addr(&count), addr(entry.data()), handle, 1}) == 0 && count == 1,
+              "the next directory read gets the second entry");
+        check(hle(kReadDir, {addr(&count), 0, handle, 1}) == 0 && count == 0,
+              "a directory at EOF can return zero entries without a buffer");
+        check(hle(kCountDir, {addr(&total), handle}) == 0 && total == 2, "enumeration leaves the total unchanged");
+        hle(kCloseDir, {handle});
+        check(hle(kCountDir, {addr(&total), handle}) == kTargetNotFound && total == 2,
+              "a closed directory has no count and leaves the output untouched");
+
+        check(hle(kOpenDir, {addr(&handle), addr("aoc_v1:/StageData"), 0x80000002}) == 0,
+              "open an add-on directory without file sizes");
+        check(hle(kReadDir, {addr(&count), addr(entry.data()), handle, 1}) == 0 && count == 1 &&
+                  std::string_view(reinterpret_cast<const char*>(entry.data())) == "Fixture.bin" &&
+                  std::all_of(entry.begin() + 0x308, entry.end(), [](uint8_t byte) { return byte == 0; }),
+              "file listing keeps the name and leaves the size clear when requested");
+        hle(kCloseDir, {handle});
+    }
+    {
+        uint64_t handle = 0, count = 0;
+        std::array<char, 8> tail{};
+        check(hle(kOpen, {addr(&handle), addr("aoc_v1:/StageData/Fixture.bin"), 1}) == 0, "aoc_v1: open for a partial read");
+        check(hle(kRead, {addr(&count), handle, large.size() - 3, addr(tail.data()), tail.size()}) == 0 &&
+                  count == 3 && std::string(tail.data(), 3) == large.substr(large.size() - 3),
+              "a read beyond the file end returns its available bytes");
+        hle(kClose, {handle});
+    }
+    check(list_dir("aoc_v1:/") == std::vector<std::string>{"ObjectData", "StageData"},
+          "aoc_v1: its root folder has a stable order");
+    {
+        uint64_t handle = 0;
+        check(hle(kOpenDir, {addr(&handle), addr("aoc_v1:/"), 3}) == 0, "open the directory for an invalid count test");
+        int64_t count = 23;
+        check(hle(kReadDir, {addr(&count), 0, handle, UINT64_MAX}) == kOutOfRange && count == 23,
+              "negative directory entry limits leave the output alone");
+        hle(kCloseDir, {handle});
+    }
     check(!exists("aoc_v1:/../elsewhere.txt") && !exists("aoc_v1:/ObjectData/../../elsewhere.txt"),
           "aoc_v1: nothing outside the pack");
     {
@@ -189,9 +417,21 @@ void synthetic(const fs::path& root) {
           "mount: an index not installed");
     std::vector<uint8_t> cache2;
     check(mount_index(listed, 2, cache2) && exists("aoc_v2:/data.szs"), "mount: index 2 as aoc_v2 (the game never does)");
+    uint64_t old_file = 0, old_dir = 0, other_file = 0;
+    check(hle(kOpen, {addr(&old_file), addr("aoc_v1:/StageData/Fixture.bin"), 1}) == 0 &&
+              hle(kOpenDir, {addr(&old_dir), addr("aoc_v1:/StageData"), 3}) == 0 &&
+              hle(kOpen, {addr(&other_file), addr("aoc_v2:/data.szs"), 1}) == 0,
+          "open file and directory handles on separate mounts");
     hle(kUnmount, {addr("aoc_v1")});
+    int64_t result = -1;
+    check(hle(kSize, {addr(&result), old_file}) == kTargetNotFound &&
+              hle(kCountDir, {addr(&result), old_dir}) == kTargetNotFound && result == -1,
+          "the unmounted add-on invalidates its file and directory handles");
+    check(hle(kSize, {addr(&result), other_file}) == 0 && result > 0, "a different mount keeps its open files");
     hle(kUnmount, {addr("aoc_v2")});
     check(uint32_t(hle(kEntryType, {addr(&type), addr("aoc_v1:/StageData")})) == kPathNotFound, "unmount: aoc_v1 gone");
+    check(hle(kEntryType, {0, addr("aoc_v1:/StageData")}) == kOutOfRange &&
+          hle(kCacheSize, {0, 1}) == kOutOfRange, "metadata calls require storage for their results");
     check(mount_index(listed, 1, cache), "mount: again after unmounting");
     hle(kUnmount, {addr("aoc_v1")});
 
@@ -208,6 +448,12 @@ void synthetic(const fs::path& root) {
     check(hle(kCount, {}) == 0 && listup().empty(), "no packs: none counted");
     set_aoc({{0x0100000000011001ull, shrine}, {kAocBase, shrine}, {kAocBase + 0x1000, shrine}});
     check(hle(kCount, {}) == 0, "another game's packs, the base id itself and beyond 0xFFF: none counted");
+    check(hle(kMount, {addr("aoc_bad"), 0, addr(cache.data()), cache.size()}) == kTargetNotFound &&
+          hle(kMount, {addr("aoc_bad"), 0x1000, addr(cache.data()), cache.size()}) == kTargetNotFound,
+          "unsupported add-on indexes cannot be mounted even when listed in the layout");
+    set_aoc({{kAocBase + 1, shrine / "missing"}, {kAocBase + 2, special / "not-a-folder"}, {kAocBase + 3, shrine}});
+    write(special / "not-a-folder", "fixture");
+    check(listup() == std::vector<int32_t>{3}, "only configured add-on folders that exist are listed");
 }
 
 // The game's save (al::SaveDataSequence*): EnsureSaveData, MountSaveData("save"), then GameData.bin written in
@@ -232,10 +478,55 @@ void saves(const fs::path& root) {
     const fs::path data = root / "data";
     nx::process().data = qilin::utf8_path(data);
     const uint64_t uid[2] = {1, 2};
+    check(hle(kMountSave, {0, addr(uid)}) == kPathNotFound &&
+          hle(kMountSave, {addr("invalid:name"), addr(uid)}) == kPathNotFound &&
+          !fs::exists(data / "save.work"), "invalid mount names do not create a working save");
+    write(data / "save.old" / "GameData.bin", "previous");
+    write(data / "save.tmp", "block recovery");
+    check(hle(kEnsureSave, {addr(uid)}) == kTargetLocked && !fs::exists(data / "save") &&
+              fs::exists(data / "save.old" / "GameData.bin"),
+          "EnsureSaveData cannot replace a recoverable save with an empty one when recovery is blocked");
+    fs::remove(data / "save.tmp");
+    check(hle(kEnsureSave, {addr(uid)}) == 0 && host_save(data) == "previous",
+          "EnsureSaveData recovers the previous save once the obstruction is gone");
+    fs::remove(data / "save" / "GameData.bin");
     check(hle(kEnsureSave, {addr(uid)}) == 0, "save: EnsureSaveData");
     check(hle(kMountSave, {addr("save"), addr(uid)}) == 0, "save: MountSaveData");
     check(uint32_t(hle(kMountSave, {addr("save"), addr(uid)})) == kMountNameAlreadyExists, "save: mounted twice");
     check(!exists("save:/GameData.bin"), "save: none at first");
+    int64_t capacity = -1, available = -1;
+    check(hle(kTotalSpace, {addr(&capacity), addr("save:/")}) == 0 && capacity > 0 &&
+              hle(kFreeSpace, {addr(&available), addr("save:/")}) == 0 && available >= 0 && available <= capacity,
+          "save space reflects the volume that holds the working data folder");
+    check(hle(kTotalSpace, {0, addr("save:/")}) == kOutOfRange &&
+              hle(kFreeSpace, {addr(&available), addr("missing:/")}) == kPathNotFound,
+          "space queries require a valid output pointer and mount");
+
+    check(hle(kCreateDir, {addr("save:/working")}) == 0, "save: create a directory to rename");
+    write(data / "save.work" / "working" / "from.bin", "one");
+    write(data / "save.work" / "working" / "kept.bin", "two");
+    check(hle(kRenameFile, {addr("save:/working/from.bin"), addr("save:/working/kept.bin")}) == kPathAlreadyExists &&
+              read_file("save:/working/from.bin") == "one" && read_file("save:/working/kept.bin") == "two",
+          "rename cannot replace an existing save file");
+    check(hle(kMountSave, {addr("save_alias"), addr(uid)}) == 0, "save: mount the working copy under another name");
+    check(hle(kRenameFile, {addr("save:/working/from.bin"), addr("save_alias:/working/to.bin")}) == kUnsupportedOperation &&
+              !exists("save:/working/to.bin"), "rename stays within the original mount");
+    hle(kUnmount, {addr("save_alias")});
+    check(hle(kRenameFile, {addr("save:/working/from.bin"), addr("save:/working/to.bin")}) == 0 &&
+              !exists("save:/working/from.bin") && read_file("save:/working/to.bin") == "one",
+          "rename moves a save file within its working copy");
+    check(hle(kRenameDir, {addr("save:/working"), addr("save:/renamed")}) == 0 &&
+              !exists("save:/working") && read_file("save:/renamed/to.bin") == "one",
+          "directory rename keeps the files it contains");
+    check(hle(kDeleteDir, {addr("save:/renamed")}) == kTargetLocked && exists("save:/renamed/to.bin"),
+          "non-recursive directory removal preserves existing files");
+    check(hle(kDeleteFile, {addr("save:/renamed/to.bin")}) == 0 &&
+              hle(kDeleteFile, {addr("save:/renamed/kept.bin")}) == 0 &&
+              hle(kDeleteDir, {addr("save:/renamed")}) == 0 && !exists("save:/renamed"),
+          "the game can remove an empty working directory");
+    check(hle(kDeleteDir, {addr("save:/.")}) == kUnsupportedOperation &&
+              hle(kRenameDir, {addr("save:/"), addr("save:/other")}) == kUnsupportedOperation &&
+              fs::is_directory(data / "save.work"), "the working save root cannot be removed or moved");
 
     check(write_save("first"), "save: GameData.bin written");
     check(read_file("save:/GameData.bin") == "first", "save: the game reads back what it wrote");
@@ -246,9 +537,14 @@ void saves(const fs::path& root) {
 
     // Written, not committed, unmounted: the next mount has the committed save.
     check(write_save("second"), "save: written again");
+    uint64_t old_save = 0;
+    check(hle(kOpen, {addr(&old_save), addr("save:/GameData.bin"), 2}) == 0, "leave a save file open during unmount");
     hle(kUnmount, {addr("save")});
     check(host_save(data) == "first", "save: unmounted without a commit, the save as committed");
     check(!fs::exists(data / "save.work"), "save: the working copy gone with the mount");
+    int64_t old_size = -1;
+    check(hle(kSize, {addr(&old_size), old_save}) == kTargetNotFound && old_size == -1,
+          "the closed working copy cannot be reached through an old handle");
     check(hle(kMountSave, {addr("save"), addr(uid)}) == 0, "save: mounted again");
     check(read_file("save:/GameData.bin") == "first", "save: the uncommitted write is gone");
 
@@ -259,6 +555,50 @@ void saves(const fs::path& root) {
           "save: the commit kept");
     hle(kUnmount, {addr("save")});
     check(host_save(data) == "third!", "save: on disk");
+
+    // A write with the flush option, FlushFile and SetFileSize answer success when the disk takes them; a negative
+    // size is out of range (not a huge file); and nothing is left mid-call for the window's close to wait on.
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0, "save: mounted for the flushes");
+    constexpr const char* created = "save:/created.bin";
+    check(hle(kCreate, {addr(created), 4}) == 0 && read_file(created) == std::string(4, '\0'),
+          "file creation returns only after the new handle has the requested size");
+    check(hle(kCreate, {addr(created), 12}) == kPathAlreadyExists && read_file(created) == std::string(4, '\0'),
+          "creating an existing path preserves its original file");
+    check(hle(kDeleteFile, {addr(created)}) == 0, "remove the created file from the working copy");
+    uint64_t handle = 0;
+    check(hle(kOpen, {addr(&handle), addr("save:/GameData.bin"), 2 | 4}) == 0, "flush: opened for writing");
+    check(hle(kSize, {0, handle}) == kOutOfRange, "file size requires storage for its result");
+    const uint32_t flush = 1;
+    uint64_t written_count = 7;
+    char untouched = '!';
+    check(hle(kRead, {addr(&written_count), handle, 0, addr(&untouched), 1}) == kUnsupportedOperation &&
+              written_count == 0 && untouched == '!', "a write-only handle can't read or change the supplied buffer");
+    const std::string visible = "visible";
+    check(hle(kWrite, {handle, 0, addr(visible.data()), visible.size(), 0}) == 0 &&
+              read_file("save:/GameData.bin") == visible && host_save(data) == "third!",
+          "a successful uncommitted write is visible through another handle on the working copy");
+    const std::string text = "flushed";
+    check(hle(kWrite, {handle, 0, addr(text.data()), text.size(), addr(&flush)}) == 0, "flush: a write with the flush option");
+    check(hle(kFlush, {handle}) == 0, "flush: FlushFile");
+    check(hle(kFlush, {0}) == kTargetNotFound, "flush: an unknown handle reports an error");
+    check(uint32_t(hle(kSetSize, {handle, uint64_t(-1)})) == kOutOfRange, "flush: SetFileSize(-1) is out of range");
+    check(hle(kSetSize, {handle, 4}) == 0, "flush: SetFileSize(4)");
+#if !defined(_WIN32)
+    const auto work = data / "save.work";
+    fs::rename(work / "GameData.bin", work / "renamed.bin");
+    write(work / "GameData.bin", "replacement");
+    check(hle(kSetSize, {handle, 3}) == 0 && fs::file_size(work / "renamed.bin") == 3 &&
+              fs::file_size(work / "GameData.bin") == 11, "resize acts on the file handle through a rename");
+    fs::remove(work / "GameData.bin");
+    fs::rename(work / "renamed.bin", work / "GameData.bin");
+    check(hle(kSetSize, {handle, 4}) == 0, "restore the size on the same file handle");
+    check(hle(kWrite, {handle, 3, addr("s"), 1, addr(&flush)}) == 0, "restore the last byte");
+#endif
+    hle(kClose, {handle});
+    check(read_file("save:/GameData.bin") == "flus", "flush: the write and the new size read back");
+    check(hle(kCommit, {addr("save")}) == 0 && host_save(data) == "flus", "flush: committed");
+    check(nx::fs_wait_idle(100), "flush: no file call left going");
+    hle(kUnmount, {addr("save")});
 }
 
 int real(const fs::path& folder) {
@@ -303,6 +643,10 @@ int main(int argc, char** argv) {
     std::error_code ec;
     const fs::path root = fs::temp_directory_path() / ("toad_aoc_test_" + std::to_string(std::random_device{}()));
     fs::remove_all(root, ec);
+    account_test();
+    calendar_test();
+    mode_messages_test();
+    positional_reads(root / "read-test.bin");
     synthetic(root);
     saves(root);
     fs::remove_all(root, ec);

@@ -2,17 +2,21 @@
 // loading and saving in a folder of the test's own, the command line's and the environment's overrides, what the
 // settings come to for the engine, and the remapping.
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "nx/settings/controls.hpp"
 #include "nx/settings/settings.hpp"
+#include "qilin/path.hpp"
 
 using namespace nx::settings;
 namespace host = qilin::host;
@@ -65,6 +69,39 @@ static void test_defaults() {
     default_controls(l, true);
     check(l.controls[kCtlA][0] == Binding{Binding::kPad, host::kPadA, {}}, "by label: pad A is A");
     check(l.controls[kCtlY][0] == Binding{Binding::kPad, host::kPadY, {}}, "by label: pad Y is Y");
+    {
+        // Where a pad prints A, B, X and Y, given the labels of its {south, east, west, north} buttons.
+        using F = host::FaceLabel;
+        using Faces = std::array<uint32_t, 4>;
+        const Faces xbox{host::kPadA, host::kPadB, host::kPadX, host::kPadY};
+        check(host::labelled_buttons({F::a, F::b, F::x, F::y}) == xbox, "an Xbox pad's letters are where kPadA..Y are");
+        check(host::labelled_buttons({F::b, F::a, F::y, F::x}) == Faces{host::kPadB, host::kPadA, host::kPadY, host::kPadX},
+              "a Switch pad's A is its right button, X its top one");
+        check(host::labelled_buttons({F::a, F::x, F::b, F::y}) == Faces{host::kPadA, host::kPadX, host::kPadB, host::kPadY},
+              "a GameCube-style pad's B is its left button, X its right one");
+        check(host::labelled_buttons({F::other, F::other, F::other, F::other}) == xbox, "a PlayStation pad: as an Xbox pad");
+        check(host::labelled_buttons({}) == xbox, "unknown labels: as an Xbox pad");
+        check(host::labelled_buttons({F::a, F::a, F::x, F::y}) == xbox, "a letter twice: as an Xbox pad");
+        check(!host::lettered_faces({F::a, F::b, F::x, F::unknown}) && host::lettered_faces({F::b, F::a, F::y, F::x}),
+              "lettered only with all four letters");
+        // By label on a Switch pad comes to the same as by position: its A is its right button.
+        Settings n = s;
+        default_controls(n, true, {F::b, F::a, F::y, F::x});
+        bool same = true;
+        for (unsigned c = 0; c < kControlCount; ++c) same = same && n.controls[c] == s.controls[c];
+        check(same, "by label on a Switch pad: the defaults by position");
+        check(n.controls[kCtlA][0] == Binding{Binding::kPad, host::kPadB, {}}, "by label on a Switch pad: A is its right button");
+        Settings g = s;
+        default_controls(g, true, {F::a, F::x, F::b, F::y});
+        check(g.controls[kCtlA][0] == Binding{Binding::kPad, host::kPadA, {}} &&
+                  g.controls[kCtlB][0] == Binding{Binding::kPad, host::kPadX, {}} &&
+                  g.controls[kCtlX][0] == Binding{Binding::kPad, host::kPadB, {}},
+              "by label on a GameCube-style pad: B is its left button, X its right one");
+        Settings p = s;
+        default_controls(p, true, {F::other, F::other, F::other, F::other});
+        check(p.controls[kCtlA] == l.controls[kCtlA] && p.controls[kCtlB] == l.controls[kCtlB],
+              "by label on a PlayStation pad: as on an Xbox pad");
+    }
     // An input presses one control at most.
     std::map<std::string, int> seen;
     for (unsigned c = 0; c < kControlCount; ++c)
@@ -79,7 +116,7 @@ static void test_defaults() {
     check(back == s, "the defaults round-trip");
     check(error.empty(), "no error for the defaults");
     check(settings_text(s).starts_with("# Captain Toad"), "the file opens with its comment");
-    check(has_line(settings_text(s), "version = 2"), "the file says its version");
+    check(has_line(settings_text(s), "version = " + std::to_string(kFormatVersion)), "the file says its version");
     check(s.anti_aliasing == AntiAliasing::off && !s.aa_ui && s.anisotropic_filtering == 0 && s.area_downscale,
           "default anti-aliasing off, the game's own filtering, area downscaling");
 }
@@ -87,6 +124,7 @@ static void test_defaults() {
 static void test_round_trip() {
     Settings s = default_settings();
     s.fullscreen = true;
+    s.pause_unfocused = true;
     s.monitor = "Monitor #2 \"left\"";  // a # and quotes: written in quotes
     s.aspect = Aspect::r32_9;
     s.internal_scale = 0;
@@ -96,19 +134,26 @@ static void test_round_trip() {
     s.interpolate = false;
     s.scaling = host::Scaling::integer;
     s.smooth = false, s.anti_aliasing = AntiAliasing::fxaa, s.aa_ui = true, s.fsr = true, s.sharpness = 33;
+    s.fsr3_mode = nx::Fsr3Mode::balanced;
+    s.fsr3_frame_generation = true;
     s.anisotropic_filtering = 8, s.area_downscale = false;
     s.vsync = false, s.low_latency = false, s.match_refresh = false, s.variable_refresh = true;
     s.gpu = " Spaced GPU ";  // white space at the ends: quoted
     s.performance_overlay = true;
+    s.menu_scale = 175;
     s.mode = Mode::docked;
     s.language = "zh-Hant";
     s.controller1 = "usb:045e:028e#1", s.controller2 = "bt:054c:0ce6";
     s.stick_threshold = 30, s.trigger_threshold = 70, s.rumble_strength = 0;
+    s.stick_deadzone = 12, s.circular_sticks = true;
+    s.stick_curve = 185, s.swap_sticks = true;
     s.motion_controls = false, s.stick_pointer = false;
     s.stick_motion = false, s.keyboard_player = false;
     s.controls[kCtlRecentre] = {{Binding::kPad, host::kPadBack, {}}};
     s.pointer_toggle = kCtlMinus, s.pointer_touch = kCtlZR, s.pointer_speed = 250;
     s.mouse_gyro = false, s.gyro_sensitivity = 60, s.mouse_camera = true, s.mouse_sensitivity = 300;
+    s.mouse_camera_hold_middle = true;
+    s.camera_stick_sensitivity = 135, s.invert_camera_x = true, s.invert_camera_y = true;
     s.controls[kCtlA] = {{Binding::kKey, 0, ","}, {Binding::kPad, host::kPadGuide, {}}, {Binding::kKey, 0, "Keypad #"}};
     s.controls[kCtlB] = {};
     s.volume = 35, s.mute_unfocused = true, s.channels = Channels::surround;
@@ -126,6 +171,21 @@ static void test_round_trip() {
           "the recentre control is written; T by default");
     check(has_line(text, "b ="), "an unused control is written empty");
     check(settings_text(back) == text, "the text is stable");
+
+    Settings unexpected = default_settings();
+    unexpected.monitor = std::string("Panel\0west", 10);
+    unexpected.language = "en-US\nvolume = 1";
+    unexpected.frame_rate = FrameCap(255);
+    unexpected.aspect = Aspect(255);
+    unexpected.anti_aliasing = AntiAliasing(255);
+    unexpected.fsr3_mode = nx::Fsr3Mode(255);
+    check(parse_settings(settings_text(unexpected), back, error) && back.monitor == "Panel west" &&
+              back.language == "auto" && back.volume == default_settings().volume &&
+              back.frame_rate == FrameCap::fps60 && back.aspect == Aspect::r16_9 &&
+              back.anti_aliasing == AntiAliasing::off && back.fsr3_mode == nx::Fsr3Mode::off,
+          "programmatic setting values serialize safely and out-of-range choices use defaults");
+    check(frame_rate_of(unexpected) == 60 && display_aspect_of(unexpected, 2.0f) == 0.0f,
+          "an invalid frame cap and aspect use the native values");
 }
 
 static void test_mistakes() {
@@ -135,7 +195,7 @@ static void test_mistakes() {
     check(error.starts_with("line 2:"), "the error names its line");
     check(!parse_settings("[display]\naspect = 4:3\n", s, error), "4:3 isn't an aspect");
     check(!parse_settings("[display]\ninternal_scale = 125\n", s, error), "125 isn't an internal resolution");
-    check(!parse_settings("[display]\nfullscreen = yes\n", s, error), "booleans are true or false");
+    check(!parse_settings("[display]\nfullscreen = sometimes\n", s, error), "booleans are true or false (or on/off, yes/no, 1/0)");
     check(!parse_settings("[display]\nvsync = true\nvsync = false\n", s, error), "a key set twice");
     check(!parse_settings("fullscreen = true\n", s, error), "a key before any section");
     check(!parse_settings("[video]\n", s, error), "an unknown section");
@@ -171,6 +231,10 @@ static void test_mistakes() {
     check(s.aspect == Aspect::r16_9, "the bad line is at its default");
     check(s.controls[kCtlA] == default_settings().controls[kCtlA], "a control with a bad input is left as it was");
     check(s.controls[kCtlB].size() == 1 && s.controls[kCtlB][0].key == "B", "the line after is read");
+    // A section header that lost its ']': said, and the settings under it still read (not reset to their defaults).
+    errors.clear();
+    s = parse_settings_keeping_going("[sound\nvolume = 40\n[display]\nframe_rate = 30\n", errors);
+    check(errors.size() == 1 && s.volume == 40 && s.frame_rate == FrameCap::fps30, "[sound without ']' still reads its settings");
     // A repeated input in one list is kept once.
     check(parse_settings("[controls]\na = key:X, key:X\n", s, error) && s.controls[kCtlA].size() == 1, "duplicates dropped");
 }
@@ -194,6 +258,10 @@ static void test_versions() {
     check(parse_settings("[display]\nanti_aliasing = fxaa\nsmaa = true\n", s, error) && s.anti_aliasing == AntiAliasing::fxaa,
           "anti_aliasing wins over a v1 smaa, in either order");
     check(!parse_settings("version = 2\n[display]\nsmaa = true\n", s, error), "smaa isn't a version 2 key");
+    check(parse_settings("version = 3\n[controls]\nmouse_camera = on\n", s, error) &&
+          s.camera_stick_sensitivity == 100 && !s.invert_camera_x && !s.invert_camera_y,
+          "older settings keep the original camera direction and sensitivity");
+    check(!parse_settings("[controls]\ncamera_stick_sensitivity = 201\n", s, error), "camera stick sensitivity is bounded");
     check(!parse_settings("[display]\nanti_aliasing = msaa\n", s, error), "msaa isn't an anti-aliasing");
     check(!parse_settings("[display]\nanisotropic_filtering = 3\n", s, error) && error.find("2, 4, 8 or 16") != std::string::npos,
           "anisotropy is a power of two");
@@ -219,9 +287,23 @@ static void test_versions() {
 }
 
 static void test_files() {
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "toad_settings_test";
+    namespace fs = std::filesystem;
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    const auto temporary = fs::temp_directory_path(ec);
+    check(!ec, "find the settings test's temporary parent");
+    if (ec) return;
+    std::random_device name;
+    fs::path dir;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto candidate = temporary / ("toad_settings_test_" + std::to_string(name()));
+        if (fs::create_directory(candidate, ec)) {
+            dir = std::move(candidate);
+            break;
+        }
+        if (ec) break;
+    }
+    check(!dir.empty(), "reserve a private directory for this settings test");
+    if (dir.empty()) return;
     const std::filesystem::path sub = dir / "qilin" / "captaintoad";  // made by load
     const std::filesystem::path file = settings_file(sub);
     check(file.filename() == "captaintoad.ini", "the file is captaintoad.ini");
@@ -235,7 +317,30 @@ static void test_files() {
     Settings s = default_settings();
     s.frame_rate = FrameCap::fps144, s.volume = 10, s.mode = Mode::docked;
     check(save_settings(sub, s), "save");
+    {
+        const auto alternate = dir / "bindings.ini";
+        { std::ofstream(alternate) << "[controls]\na = key:Home\nb =\n[sound]\nvolume = 27\n"; }
+        const auto starting = read_text(file);
+        std::vector<std::string> errors;
+        const auto options = parse_overrides({"--bindings", qilin::utf8_path(alternate)}, nullptr, errors);
+        const auto run = effective(s, options);
+        check(errors.empty() && overridden(options, "bindings") && run.controls[kCtlA].size() == 1
+              && run.controls[kCtlA][0].key == "Home" && run.controls[kCtlB].empty(), "a separate bindings file applies for one run");
+        check(run.volume == s.volume && run.frame_rate == s.frame_rate && read_text(file) == starting,
+              "a bindings override leaves base settings and the profile file intact");
+        { std::ofstream(alternate) << "version = 99\n[controls]\na = key:Home\n"; }
+        const auto future = parse_overrides({"--bindings=" + qilin::utf8_path(alternate)}, nullptr, errors);
+        check(!future.bindings && !errors.empty() && errors.back().find("newer") != std::string::npos,
+              "a bindings override refuses a newer settings format");
+    }
     check(!std::filesystem::exists(std::filesystem::path(file).concat(".tmp")), "no temporary file left");
+    {
+        const auto old_temporary = std::filesystem::path(file).concat(".tmp");
+        std::filesystem::create_directory(old_temporary);
+        check(save_settings(sub, s) && std::filesystem::is_directory(old_temporary),
+              "saving uses a fresh temporary without consuming an existing .tmp path");
+        std::filesystem::remove(old_temporary);
+    }
     l = load_settings(sub);
     check(l.settings == s && l.problems.empty(), "saved settings load back");
 
@@ -249,6 +354,15 @@ static void test_files() {
     Settings again;
     std::string error;
     check(parse_settings(read_text(file), again, error) && again == l.settings, "a clean file is written in its place");
+    const auto backup_slot = std::filesystem::path(file).concat(".bad.1");
+    std::filesystem::create_directory(backup_slot);
+    const std::string later_error = "[display]\nframe_rate = 60\nvsync = neither\n";
+    write_text(file, later_error);
+    l = load_settings(sub);
+    check(l.writable && std::filesystem::is_directory(backup_slot) &&
+              read_text(std::filesystem::path(file).concat(".bad.2")) == later_error &&
+              read_text(std::filesystem::path(file).concat(".bad")) == "[display]\nframe_rate = 120\nvsync = maybe\n",
+          "repair uses the next available backup slot and preserves earlier entries");
 
     // A version 1 file is read as it was meant and written again in this version.
     write_text(file, "version = 1\n[display]\nsmaa = true\nframe_rate = 120\n");
@@ -258,6 +372,79 @@ static void test_files() {
     check(read_text(file) == settings_text(l.settings), "a version 1 file is written again in this version");
     check(has_line(read_text(file), "anti_aliasing = smaa") && !has_line(read_text(file), "smaa = true"), "smaa rewritten");
 
+    // Notepad's "Unicode" (UTF-16 with a byte order mark, either order) and old Mac line ends (a lone CR) are read,
+    // not taken for a file of mistakes and replaced by the defaults.
+    {
+        const std::string utf8 = "[display]\r\nframe_rate = 30\r\n[sound]\r\nsound_device = \"Haut-parleurs \xC3\xA9\xF0\x9F\x8E\xA7\"\r\n";
+        const auto utf16 = [&](bool le) {
+            std::string out = le ? std::string("\xFF\xFE") : std::string("\xFE\xFF");
+            const auto unit = [&](uint32_t u) {
+                const char hi = char(u >> 8), lo = char(u & 0xFF);
+                out += le ? lo : hi, out += le ? hi : lo;
+            };
+            for (size_t i = 0; i < utf8.size();) {  // (decode the UTF-8 above, encode as UTF-16)
+                const uint8_t c = uint8_t(utf8[i]);
+                uint32_t cp = c;
+                size_t n = 1;
+                if (c >= 0xF0) cp = c & 0x07u, n = 4;
+                else if (c >= 0xE0) cp = c & 0x0Fu, n = 3;
+                else if (c >= 0xC0) cp = c & 0x1Fu, n = 2;
+                for (size_t k = 1; k < n; ++k) cp = (cp << 6) | (uint8_t(utf8[i + k]) & 0x3Fu);
+                i += n;
+                if (cp >= 0x10000) unit(0xD800 + ((cp - 0x10000) >> 10)), unit(0xDC00 + ((cp - 0x10000) & 0x3FF));
+                else unit(cp);
+            }
+            return out;
+        };
+        for (const bool le : {true, false}) {
+            Settings u;
+            std::string why;
+            check(parse_settings(utf16(le), u, why) && u.frame_rate == FrameCap::fps30 &&
+                      u.sound_device == "Haut-parleurs \xC3\xA9\xF0\x9F\x8E\xA7",
+                  le ? "a UTF-16 LE file is read" : "a UTF-16 BE file is read");
+        }
+        Settings cr;
+        std::string why;
+        check(parse_settings("[display]\nfullscreen = on\nvsync = No\nsmooth = 1\n", cr, why) && cr.fullscreen &&
+                  !cr.vsync && cr.smooth,
+              "a hand-written on/No/1 is a true or false");
+        check(!parse_settings("[display]\nfullscreen = maybe\n", cr, why), "maybe is still a mistake");
+        check(parse_settings("[display]\rframe_rate = 30\r[sound]\rvolume = 40\r", cr, why) &&
+                  cr.frame_rate == FrameCap::fps30 && cr.volume == 40,
+              "a file with lone CR line ends is read line by line");
+        write_text(file, utf16(true));
+        l = load_settings(sub);
+        check(l.problems.empty() && l.settings.frame_rate == FrameCap::fps30, "a UTF-16 file loads without problems");
+        const auto complete = utf16(true);
+        const auto partial = complete + '\xff';
+        check(!parse_settings(partial, cr, why) && why.find("UTF-16") != std::string::npos,
+              "strict parsing reports a partial UTF-16 code unit");
+        write_text(file, partial);
+        l = load_settings(sub);
+        check(!l.problems.empty() && l.settings.frame_rate == FrameCap::fps30 &&
+                  read_text(std::filesystem::path(file).concat(".bad.3")) == partial,
+              "recovering UTF-16 preserves the complete settings and backs up the original bytes");
+    }
+
+    // A settings file that is a symbolic link (kept with the player's other files) is written where it points;
+    // the link stays. (Skipped where links can't be made: Windows without Developer Mode.)
+    {
+        const std::filesystem::path real = dir / "elsewhere.ini";
+        write_text(real, "[display]\nframe_rate = 60\n");
+        std::filesystem::remove(file, ec);
+        std::filesystem::create_symlink(real, file, ec);
+        if (!ec) {
+            Settings linked = default_settings();
+            linked.frame_rate = FrameCap::fps240;
+            check(save_settings(sub, linked), "save through a link");
+            check(std::filesystem::is_symlink(std::filesystem::symlink_status(file)), "the link is still a link");
+            check(has_line(read_text(real), "frame_rate = 240"), "the linked file has the settings");
+            std::filesystem::remove(file, ec);
+        } else {
+            std::printf("(symbolic links can't be made here: %s; that check skipped)\n", ec.message().c_str());
+        }
+    }
+
     // A newer build's file is read and left as it is.
     const std::string newer = "version = 9\n[display]\nframe_rate = 30\nfuture = 1\n";
     write_text(file, newer);
@@ -265,6 +452,19 @@ static void test_files() {
     check(l.settings.frame_rate == FrameCap::fps30, "a newer file's known keys load");
     check(read_text(file) == newer, "a newer file isn't rewritten at load");
     check(!l.problems.empty(), "a newer file is told");
+    l.settings.frame_rate = FrameCap::fps144;
+    check(!l.writable && !save_settings(sub, l.settings) && read_text(file) == newer,
+          "saving a change in an older build preserves the newer file");
+    const std::string newer_values = "version = 9\n[display]\nframe_rate = 360\nfullscreen = true\nfuture = 1\n";
+    write_text(file, newer_values);
+    l = load_settings(sub);
+    check(l.settings.frame_rate == default_settings().frame_rate && l.settings.fullscreen,
+          "an unsupported value falls back while compatible values load");
+    check(!l.writable && read_text(file) == newer_values, "a newer file with unsupported values is not repaired");
+    Settings future;
+    check(parse_settings("version = 10000\n[display]\nfullscreen = true\n", future, error) &&
+              future.fullscreen && !future.save_allowed,
+          "direct parsing keeps settings from a higher format version read-only");
     std::filesystem::remove_all(dir, ec);
 }
 
@@ -277,6 +477,10 @@ static const char* fake_env(const char* name) {
 }
 
 static void test_overrides() {
+    std::vector<std::string> missing_game_errors;
+    const Overrides without_game = parse_overrides({"--game", "--aspect=window"}, nullptr, missing_game_errors);
+    check(missing_game_errors.empty() && without_game.has_aspect && without_game.aspect == Aspect::window,
+          "a missing game folder does not absorb a display option");
     std::vector<std::string> errors;
     const Overrides o = parse_overrides({"--game", "x", "--fps", "240", "--windowed", "--surround", "--scale", "200",
                                          "--no-interpolate", "--volume"},
@@ -307,6 +511,30 @@ static void test_overrides() {
     check(!errs2.empty(), "a bad --language is said");
     check(errors.size() == 2, "a bad TOAD_SCALE and a --volume without a value are said");
     check(overridden(o, "frame_rate") && !overridden(o, "vsync"), "overridden() by key");
+    const auto* frame_rate_source = override_source(o, "frame_rate");
+    const auto* shadow_source = override_source(o, "shadow_resolution");
+    check(frame_rate_source && *frame_rate_source == "--fps 240" &&
+              shadow_source && *shadow_source == "TOAD_SHADOWS=400" && !override_source(o, "vsync"),
+          "each override identifies its own source and reports the command line over the environment");
+    // --name=value is taken; an option missing its value leaves the next option alone; a misspelt one is said.
+    std::vector<std::string> errs4;
+    const Overrides eqs = parse_overrides({"--fps=144", "--aspect=21:9", "--trace", "--headless", "--game=x"}, nullptr, errs4);
+    check(errs4.empty() && eqs.frame_rate == FrameCap::fps144 && eqs.aspect == Aspect::r21_9, "--fps=144 and --aspect=21:9");
+    const Overrides next = parse_overrides({"--fps", "--fullscreen"}, nullptr, errs4);
+    check(errs4.size() == 1 && next.has_fullscreen && next.fullscreen && !next.has_frame_rate, "--fps --fullscreen keeps --fullscreen");
+    errs4.clear();
+    parse_overrides({"--fulscreen", "--windowed=1"}, nullptr, errs4);
+    check(errs4.size() == 2 && errs4[0].find("--fulscreen") != std::string::npos, "a misspelt option and a value on a flag are said");
+
+    errs4.clear();
+    const auto channels = parse_overrides({"--stereo", "--channels=6", "--channels", "8"}, nullptr, errs4);
+    const auto* source = override_source(channels, "channels");
+    check(channels.has_channels && channels.channels == Channels::surround && errs4.size() == 1 &&
+              source && *source == "--channels=6", "a bad channel count leaves the prior command-line value in effect");
+    errs4.clear();
+    parse_overrides({"--trace=1", "--headless="}, nullptr, errs4);
+    check(errs4 == std::vector<std::string>{"--trace=1: --trace takes no value", "--headless=: --headless takes no value"},
+          "the program's flags report unexpected values");
 
     Settings base = default_settings();
     base.frame_rate = FrameCap::fps30;
@@ -316,6 +544,43 @@ static void test_overrides() {
     const Overrides none = parse_overrides({"--game", "x"}, nullptr, errors);
     check(effective(base, none) == base, "no overrides: the base");
     check(none.said.empty(), "nothing said");
+
+    base.monitor = "Saved Display";
+    base.gpu = "Saved GPU";
+    base.sound_device = "Saved Audio";
+    std::vector<std::string> device_errors;
+    const auto devices = parse_overrides({"--monitor", "Screen #2", "--gpu=auto", "--sound-device", "USB Audio",
+                                          "--sound-device=", "--monitor=\nInvalid"}, nullptr, device_errors);
+    const Settings live = effective(base, devices);
+    check(device_errors.size() == 2 && live.monitor == "Screen #2" && live.gpu.empty() && live.sound_device == "USB Audio",
+          "device overrides retain exact names and invalid replacements preserve their valid predecessors");
+    check(base.monitor == "Saved Display" && base.gpu == "Saved GPU" && base.sound_device == "Saved Audio",
+          "device overrides preserve saved preferences");
+    const auto* sound_source = override_source(devices, "sound_device");
+    check(overridden(devices, "monitor") && overridden(devices, "gpu") && overridden(devices, "sound_device") &&
+              sound_source && *sound_source == "--sound-device USB Audio",
+          "device overrides report their source even when selecting an automatic device");
+
+    const auto performance_env = [](const char* name) -> const char* {
+        const std::string_view key(name);
+        if (key == "TOAD_VSYNC") return "on";
+        if (key == "TOAD_PAUSE_UNFOCUSED") return "off";
+        if (key == "TOAD_SOUND_LATENCY") return "50";
+        return nullptr;
+    };
+    std::vector<std::string> performance_errors;
+    const auto ambient = parse_overrides({}, performance_env, performance_errors);
+    check(ambient.vsync == true && ambient.pause_unfocused == false && ambient.sound_latency_ms == 50u,
+          "the environment can choose Vsync, focus pauses and sound latency for one run");
+    const auto performance = parse_overrides({"--no-vsync", "--pause-unfocused", "--sound-latency", "25",
+                                              "--sound-latency=201"}, performance_env, performance_errors);
+    const auto applied = effective(base, performance);
+    check(performance_errors.size() == 1 && !applied.vsync && applied.pause_unfocused && applied.sound_latency_ms == 25 &&
+              base.vsync && base.sound_latency_ms == 40, "performance flags override the environment and preserve saved settings");
+    check(overridden(performance, "vsync") && overridden(performance, "pause_unfocused") &&
+              overridden(performance, "sound_latency") && override_source(performance, "sound_latency") &&
+              *override_source(performance, "sound_latency") == "--sound-latency 25",
+          "an invalid latency leaves its prior value and source intact");
 }
 
 static void test_conversions() {
@@ -334,6 +599,8 @@ static void test_conversions() {
     check(near(display_aspect_of(s, 0.0f), 32.0 / 9.0), "32:9");
     s.aspect = Aspect::window;
     check(near(display_aspect_of(s, 2.4f), 2.4) && display_aspect_of(s, 0.0f) == 0.0f, "auto: the window's");
+    check(display_aspect_of(s, std::numeric_limits<float>::infinity()) == 0.0f,
+          "auto: an infinite window aspect uses the default");
     check(near(internal_scale_of(s, 1440.0f), 1.0), "100%");
     s.internal_scale = 150;
     check(near(internal_scale_of(s, 0.0f), 1.5), "150%");
@@ -343,6 +610,31 @@ static void test_conversions() {
     s.mode = Mode::handheld;
     check(near(internal_scale_of(s, 1440.0f), 2.0) && near(internal_scale_of(s, 1080.0f), 1.5), "auto handheld: over 720");
     check(near(internal_scale_of(s, 0.0f), 1.0), "auto without a window: 1");
+    check(internal_scale_of(s, std::numeric_limits<float>::infinity()) == 1.0f,
+          "auto: an infinite window height uses the default scale");
+    // The picture's area on the window: all of it at the window's shape, else the largest of the shape inside it.
+    {
+        Settings a = default_settings();
+        a.aspect = Aspect::r21_9;
+        PictureArea pa = picture_area_of(a, 3440, 1440);
+        check(pa.width == 3440 && pa.height == 1440, "area: 21:9 on 3440x1440 is the whole window");
+        a.aspect = Aspect::r16_9;
+        pa = picture_area_of(a, 3440, 1440);
+        check(pa.width == 2560 && pa.height == 1440, "area: 16:9 on 3440x1440 is 2560x1440");
+        pa = picture_area_of(a, 1920, 1200);
+        check(pa.width == 1920 && pa.height == 1080, "area: 16:9 on 1920x1200 is 1920x1080");
+        pa = picture_area_of(a, 0, 0);
+        const unsigned max_extent = std::numeric_limits<unsigned>::max();
+        a.aspect = Aspect::r16_9;
+        const auto large = picture_area_of(a, max_extent, max_extent);
+        check(large.width == max_extent && large.height == (uint64_t(max_extent) * 9 + 8) / 16,
+              "picture area calculates an extent beyond the range of a signed 32-bit long");
+        check(pa.width == 0 && pa.height == 0, "area: no window: none");
+        a.internal_scale = 0;
+        check(near(internal_factor_of(a), 1.0), "factor: auto is the display's own");
+        a.internal_scale = 300;
+        check(near(internal_factor_of(a), 3.0), "factor: 300% is x3");
+    }
     check(near(mouse_counts_of(s), 40.0), "mouse sensitivity 100%: 40 counts");
     s.mouse_sensitivity = 200;
     check(near(mouse_counts_of(s), 20.0), "200%: 20 counts");
@@ -355,10 +647,31 @@ static void test_conversions() {
 }
 
 static int key_code(const char* name, void*) {
-    static const char* const kKeys[] = {"Space", "W", "Up", "E", "Left Shift"};
-    for (int i = 0; i < 5; ++i)
+    static const char* const kKeys[] = {"Space", "W", "Up", "E", "Left Shift", "D"};
+    for (int i = 0; i < int(std::size(kKeys)); ++i)
         if (std::strcmp(kKeys[i], name) == 0) return i;
     return -1;
+}
+
+static void test_binding_edits() {
+    constexpr auto labels = "Camera left (right stick) camera_left Pad LB key:Left Shift";
+    check(binding_filter_matches(" CAMERA \tpad LB ", labels), "binding filters find words across names and input labels");
+    check(binding_filter_matches("camera_left SHIFT", labels), "binding filters include canonical control and key names");
+    check(binding_filter_matches(" \t\n", labels) && !binding_filter_matches("camera rightward", labels),
+          "blank binding filters show all rows and unmatched words hide them");
+    const Settings defaults = default_settings();
+    Settings s = defaults;
+    const Binding space{Binding::kKey, 0, "space"};
+    const Binding custom{Binding::kKey, 0, "F4"};
+    check(assign_control_input(s, kCtlA, space) == kControlCount && s == defaults,
+          "binding an input again preserves its spelling and position");
+    check(assign_control_input(s, kCtlB, space) == kCtlA &&
+              s.controls[kCtlA].size() == 1 && s.controls[kCtlB].size() == 3,
+          "moving an input preserves the other bindings in both rows");
+    assign_control_input(s, kCtlA, custom);
+    check(restore_control_defaults(s, kCtlA) == 1 && s == defaults,
+          "resetting one row removes its custom input and reclaims its positional defaults");
+    check(restore_control_defaults(s, kCtlA) == 0 && s == defaults, "resetting a default row is a no-op");
 }
 
 static void test_remap() {
@@ -427,17 +740,75 @@ static void test_remap() {
     pad = {};
     pad.left_y = -0.3f;
     check(r.apply(pad, both, 5).left_y == -0.3f, "opposite keys leave the stick as it is");
+    const bool diagonal[] = {false, true, false, false, false, true};
+    const auto square = r.apply({}, diagonal, int(std::size(diagonal)));
+    const auto circular = r.apply({}, diagonal, int(std::size(diagonal)), true);
+    check(square.left_x == 1 && square.left_y == 1 && circular.left_x == circular.left_y &&
+              near(std::hypot(circular.left_x, circular.left_y), 1),
+          "circular response limits keyboard diagonals to one stick radius");
+    // Several actions may have the same physical binding in a hand-edited settings file.
+    s.controls[kCtlA] = {{Binding::kPad, host::kPadX, {}}, {Binding::kKey, 0, "E"}};
+    s.controls[kCtlX] = s.controls[kCtlA];
+    s.controls[kCtlRecentre] = {{Binding::kKey, 0, "missing-key"}};
+    r.look_up(s.controls, key_code, nullptr);
+    pad = {};
+    pad.buttons = host::kPadX;
+    const uint32_t shared = hid_bit(kCtlA) | hid_bit(kCtlX);
+    check(r.apply(pad, nullptr, 0).buttons == shared, "one gamepad button may activate two mapped actions");
+    pad.buttons = 0;
+    check(r.apply(pad, keys, 5).buttons == shared && r.apply(pad, keys, 3).buttons == 0,
+          "one resolved key activates both actions while a short keyboard state is safe");
     // Names.
     check(control_by_name("ZL") == kCtlZL && control_by_name("nope") == kControlCount, "control names");
     Binding b;
     std::string why;
     check(parse_binding(" Pad:rb ", b, why) && b.pad == host::kPadRB, "pad names are case-blind");
+    check(!parse_binding("key:F9", b, why) && why.find("reserved keys: Escape, F1, F3, F9 and F11") != std::string::npos,
+          "the error lists every reserved key");
+    check(!parse_binding(std::string("key:E\0x", 7), b, why) && b.pad == host::kPadRB,
+          "a keyboard name containing a control character cannot replace a binding");
+    check(parse_binding("key:e", b, why) && why.empty() && same_input(b, {Binding::kKey, 0, "E"}),
+          "a valid binding clears the last parse error and compares key names case-insensitively");
+    check(parse_binding("pad:rb", b, why), "restore a pad binding for its label check");
     check(binding_text(b) == "pad:RB" && binding_label(b) == "Pad RB", "binding text and label");
     const std::vector<std::string> items = input_items("key:,, pad:A");
     check(items.size() == 2 && items[0] == "key:,", "the comma key splits right");
+    std::vector<std::string> warnings;
+    const auto unique = parse_settings_keeping_going("[controls]\na = key:e, key:E, pad:A, pad:a\n", warnings);
+    check(warnings.empty() && unique.controls[kCtlA].size() == 2 && unique.controls[kCtlA][0].key == "e",
+          "repeated input names keep only the first spelling of each binding");
 }
 
 int main() {
+    {
+        Settings display;
+        display.scaling = host::Scaling::stretch;
+        display.menu_scale = 125;
+        const auto saved = settings_text(display);
+        set_original_display(display, true);
+        check(display.scaling == host::Scaling::fit && settings_text(display) == saved,
+              "Original keeps the console picture's shape without changing saved display settings");
+        set_original_display(display, false);
+        check(display.scaling == host::Scaling::stretch, "leaving Original restores stretch scaling");
+        check(display.menu_scale == 125, "Original preserves the settings menu's size");
+
+        Settings menu;
+        std::string menu_error;
+        check(parse_settings("[display]\nmenu_scale = 200%\n", menu, menu_error) && menu.menu_scale == 200,
+              "the file accepts the largest menu size with a percent sign");
+        check(!parse_settings("[display]\nmenu_scale = 74\n", menu, menu_error) &&
+                  !parse_settings("[display]\nmenu_scale = 201\n", menu, menu_error),
+              "the file rejects menu scales outside the usable range");
+
+        std::vector<std::string> errors;
+        int version = 0;
+        const auto recovered = parse_settings_keeping_going(
+            "version = 999999999999999999999999999999\nversion = 2\n[unknown]\nextra = \"unterminated\n"
+            "  [display]\nvsync = invalid\nvsync = false\nvsync = true\n", errors, nullptr, &version);
+        check(version == 2 && !recovered.vsync && errors.size() == 4 &&
+                  errors.back().find("set twice") != std::string::npos,
+              "recovery skips unknown section contents and keeps the first valid declarations");
+    }
     test_defaults();
     test_round_trip();
     test_mistakes();
@@ -445,6 +816,7 @@ int main() {
     test_files();
     test_overrides();
     test_conversions();
+    test_binding_edits();
     test_remap();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

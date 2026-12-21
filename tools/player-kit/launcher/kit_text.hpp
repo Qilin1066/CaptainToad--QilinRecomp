@@ -57,17 +57,22 @@ inline std::string_view trim(std::string_view s) {
     return s;
 }
 
+inline std::string_view without_utf8_bom(std::string_view text) {
+    if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
+    return text;
+}
+
 // `name=value` (or `name = value`) lines; lines starting with '#' and lines
 // without '=' are skipped. A later line with the same name wins.
 inline std::map<std::string, std::string, std::less<>> parse_settings(std::string_view text) {
     std::map<std::string, std::string, std::less<>> out;
-    if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);  // a UTF-8 byte-order mark
+    text = without_utf8_bom(text);
     while (!text.empty()) {
-        const std::size_t nl = text.find('\n');
-        std::string_view line = text.substr(0, nl);
-        text = nl == std::string_view::npos ? std::string_view{} : text.substr(nl + 1);
-        line = trim(line);
-        if (line.empty() || line.front() == '#') continue;
+        const std::size_t nl = text.find_first_of("\r\n");
+        const auto line = trim(text.substr(0, nl));
+        if (nl == text.npos) text = {};
+        else text.remove_prefix(nl + (text.substr(nl, 2) == "\r\n" ? 2 : 1));
+        if (line.empty() || line.front() == '#' || line.contains('\0')) continue;
         const std::size_t eq = line.find('=');
         if (eq == std::string_view::npos || eq == 0) continue;
         out[std::string(trim(line.substr(0, eq)))] = std::string(trim(line.substr(eq + 1)));
@@ -79,17 +84,22 @@ inline std::map<std::string, std::string, std::less<>> parse_settings(std::strin
 // is put in is never looked at again).
 inline std::string put_kit_names(std::string_view text, std::string_view kit, std::string_view game) {
     std::string out;
-    for (std::size_t at = 0; at < text.size();) {
-        if (text.substr(at).starts_with("$kit")) {
+    std::size_t at;
+    while ((at = text.find('$')) != std::string_view::npos) {
+        out += text.substr(0, at);
+        text.remove_prefix(at);
+        if (text.starts_with("$kit")) {
             out += kit;
-            at += 4;
-        } else if (text.substr(at).starts_with("$game")) {
+            text.remove_prefix(4);
+        } else if (text.starts_with("$game")) {
             out += game;
-            at += 5;
+            text.remove_prefix(5);
         } else {
-            out += text[at++];
+            out += '$';
+            text.remove_prefix(1);
         }
     }
+    out += text;
     return out;
 }
 

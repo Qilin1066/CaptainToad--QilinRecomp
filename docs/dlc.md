@@ -42,7 +42,7 @@ Shrine episode, its welcome message). `nn::err::ShowUnacceptableAddOnContentVers
 
 - `layout.txt`'s `aoc.<title id> = <folder>` lines (the player kit writes them for each pack it extracts) fill
   `process().aoc`.
-- `CountAddOnContent` and `ListAddOnContent` give the indexes of the packs present (title id minus
+- `CountAddOnContent` and `ListAddOnContent` give the indexes of packs whose configured folders exist (title id minus
   `01009BF0072D5000`, from 1 to 0xFFF; other ids are ignored), in ascending order whatever the order in layout.txt,
   from the offset asked, at most the count asked.
 - `QueryMountAddOnContentCacheSize` gives 0x1000; `MountAddOnContent(name, index)` mounts the pack's folder read
@@ -96,13 +96,22 @@ Support`) and Linux (`$XDG_DATA_HOME` for the yuzu family, `$XDG_CONFIG_HOME` fo
   01009BF0072D4000). Without a readable index, saves with a valid `GameData.bin` are listed as not confirmed (other
   games on this engine use the same file name); those are not offered at the first start, only in the menu.
 
-Saves are listed with confirmed ones first, valid ones first, then the most recently written. The first start asks
-once (a message box, `nx::save::message_box_chooser`, or `TOAD_IMPORT_SAVE=1|<n>` without one; `TOAD_IMPORT_SAVE=0`
-skips the search); `<data folder>/save-import.txt` records that it asked. It never asks when a save is already there.
+Saves are listed with confirmed ones first, valid ones first, then the most recently written. The first start offers
+valid, confirmed saves (a message box, or `TOAD_IMPORT_SAVE=1|<n>`; `TOAD_IMPORT_SAVE=0`
+skips the search); `<data folder>/save-import.txt` records the answer. A start that couldn't ask (no message box
+shown, a headless run without `TOAD_IMPORT_SAVE`) records nothing, so the next start asks. It never asks when a save is
+already there.
 
-Bringing a save in copies its folder into `<data folder>/save`; a save already there is moved to
-`<data folder>/save-backup-<date>-<time>` first, and put back if the copy fails. The emulator's save is only read.
+An import backs up the existing save to `<data folder>/save-backup-<date>-<time>` before publishing the incoming copy.
+If the final swap is interrupted, the next launch finishes it. The emulator's save is only read.
 
-The settings menu's "Import save from emulator" lists `find_emulator_saves` (each `Found::label()`), and
-`stage_import` keeps the chosen one in `<data folder>/save-import`: the running game holds its save in memory and
-would write over one brought in under it, so the next start puts it in place (with the backup).
+Open **Settings → Console → Import save** to browse emulator saves and local backups. Select **Import on next start** to
+queue a save, or **Cancel queued import** to clear it. The current game keeps using its existing save until it
+closes. The next start backs it up and applies the queued save.
+
+Use `captaintoad --check-save <file or folder> --json` to inspect a save before importing it.
+Invalid saves report a reason such as `short_header`, `truncated`, or `checksum_mismatch`.
+The report includes the stored size when it can be observed and the declared version and size when the header is readable.
+Use `--profile-status <folder> --json` to see the save recovery action and staging state without applying recovery.
+Use `--save-queue-status --data-dir <folder> --details --json` to inspect the queued, previous, and incoming copies.
+The report identifies which copy will be applied and any invalid or obstructed staging paths.

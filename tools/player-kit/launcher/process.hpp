@@ -5,10 +5,13 @@
 // build tool). Paths and arguments are UTF-8 here.
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <expected>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -78,6 +81,8 @@ public:
     ~Process();
 
     bool running();
+    // Waits up to the given number of milliseconds. Returns whether it is still running.
+    bool running_after(unsigned milliseconds);
     // Waits for the end; the exit code (on Linux and macOS a death by a
     // signal is 128 + the signal, as shells report it).
     unsigned long wait();
@@ -86,11 +91,18 @@ public:
 
 private:
 #if defined(_WIN32)
-    explicit Process(void* handle) : handle_(handle) {}
+    Process(void* handle, void* job) : handle_(handle), job_(job) {}
+    void close();
     void* handle_ = nullptr;
+    void* job_ = nullptr;
 #else
-    explicit Process(int pid) : pid_(pid) {}
+    explicit Process(int pid, bool build_tool) : pid_(pid), build_tool_(build_tool) {}
+    void close_monitor();
+    void release();
     int pid_ = -1;
+    int exit_fd_ = -1;
+    bool build_tool_ = false;
+    bool monitor_attempted_ = false;
     bool done_ = false;
     unsigned long code_ = 0;
 #endif
@@ -98,6 +110,23 @@ private:
 
 // Starts and waits: the exit code, or why it couldn't start.
 std::expected<unsigned long, std::string> run(const Command& command);
+
+// Reap the child before returning, so the caller can remove its staging files.
+inline std::expected<unsigned long, std::string> run(const Command& command, const std::atomic<bool>* cancel) {
+    if (!cancel) return run(command);
+    if (cancel->load()) return std::unexpected("stopped");
+    auto process = Process::start(command);
+    if (!process) return std::unexpected(process.error());
+    while (process->running_after(25)) {
+        if (cancel->load()) {
+            process->terminate();
+            break;
+        }
+    }
+    const auto code = process->wait();
+    if (cancel->load()) return std::unexpected("stopped");
+    return code;
+}
 
 // Ends every build tool still running (closing the launcher does the same).
 void stop_build_tools();

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -33,6 +34,11 @@ constexpr uint64_t adpcm_bytes(uint64_t samples) {
 }
 
 inline int16_t clamp16(int64_t v) { return static_cast<int16_t>(std::clamp<int64_t>(v, -32768, 32767)); }
+
+inline int16_t mixed_pcm16(float value) {
+    if (!std::isfinite(value)) return 0;
+    return static_cast<int16_t>(std::lrint(std::clamp(value, -32768.0f, 32767.0f)));
+}
 
 // Sample `index` (counted from the start of `data`) given the history before it; the history moves on.
 inline int16_t adpcm_sample(const uint8_t* data, uint64_t size, uint64_t index, const AdpcmCoefficients& coef,

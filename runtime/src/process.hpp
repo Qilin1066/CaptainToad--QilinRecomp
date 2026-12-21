@@ -2,13 +2,19 @@
 // The process being run: the game's identity and where its files are. Filled by the boot (main.cpp) from the
 // game folder's layout.txt (docs/runtime-interfaces.md, section 6) before anything of the guest runs.
 #include <cstdint>
+#include <filesystem>
 #include <map>
 #include <string>
 
 namespace nx {
 
+inline constexpr uint64_t kAocTitleBase = 0x01009BF0072D5000ull;
+inline constexpr uint32_t kAocIndexLimit = 0x1000;
+inline constexpr bool valid_aoc_title(uint64_t id) { return id > kAocTitleBase && id - kAocTitleBase < kAocIndexLimit; }
+
 // The console's mode, as nn::oe and apm answer it: the settings' (set_handheld, before the game boots), else
-// TOAD_HANDHELD=1 for handheld, docked without it.
+// TOAD_HANDHELD=1 for handheld, docked without it. set_handheld again while the game runs docks or undocks the
+// console: the game gets OperationModeChanged and PerformanceModeChanged (hle_system.cpp).
 void set_handheld(bool handheld);
 bool handheld();
 
@@ -23,15 +29,24 @@ struct Process {
     uint64_t system_resource_size = 0;  // main.npdm +0x14 (0 for this game)
     uint64_t main_stack_size = 0x100000;  // main.npdm +0x1C
     int main_priority = 44;               // main.npdm +0x0E
+    std::string game;                    // the --game folder (layout.txt's)
     std::string exefs, romfs;            // folders
+    std::string shaders;                 // optional shader pack named in layout.txt
     std::map<uint64_t, std::string> aoc;  // add-on content title id -> its RomFS folder
-    std::string data;                    // saves, settings, the log (qilin/captaintoad or TOAD_SAVE_DIR)
+    std::string data;                    // saves, settings, the log (qilin/captaintoad, TOAD_SAVE_DIR or QILIN_SAVE_DIR)
 };
 
 Process& process();
 
 // Reads `<game>/layout.txt`. Lines `key = value`; relative values are relative to the game folder. Returns "" or
-// what is wrong.
+// what is wrong. A failed read leaves out unchanged. A successful read replaces the layout fields and leaves the
+// other process fields intact.
 std::string read_layout(const std::string& game_dir, Process& out);
+
+// On iOS the player copies one game folder with an ExeFS into the app's Documents.
+std::filesystem::path find_game_in_documents(const std::filesystem::path& documents, std::string& problem);
+
+// An explicit shader pack path takes precedence. Otherwise look beside ExeFS, then in the game folder.
+std::filesystem::path shader_pack_path(const Process& p);
 
 }  // namespace nx

@@ -12,15 +12,19 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "qilin/host/pad.hpp"
 #include "qilin/host/frame_times.hpp"
 #include "qilin/host/picture.hpp"
+#include "qilin/host/refresh_rate.hpp"
 #include "qilin/host/vulkan.hpp"
 
 namespace qilin::host {
@@ -34,6 +38,8 @@ public:
         bool fullscreen = false;              // borderless, at the desktop's mode
         std::string monitor;                  // the display's name; empty or missing: the main one
         Picture picture;
+        std::filesystem::path controller_history;
+        bool native_touch = false;
     };
     explicit Display(const Options& options);
     ~Display();
@@ -47,6 +53,8 @@ public:
     // The buttons held on all of them together and the mouse's left button
     // (PadButton bits), as of the last poll.
     uint32_t buttons() const;
+    // Physical mouse input also remains available to the settings controls.
+    uint32_t buttons_for_menu() const;
     // For more than one player: the controllers in the order each first had a
     // button pressed (a controller nobody touches never joins; one unplugged
     // leaves its slot reserved, so the other player does not change places). How many have joined, and one's
@@ -54,24 +62,44 @@ public:
     int joined_pads() const;
     struct Controller { std::string key, name; uint32_t id; };
     std::vector<Controller> controllers() const;
+    struct ControllerCapabilities {
+        int touchpads = 0;
+        bool gyroscope = false, accelerometer = false, rumble = false;
+    };
+    struct ControllerDevice {
+        std::string name, mapping, problem;
+        uint16_t vendor = 0, product = 0;
+        bool mapped = false, virtual_device = false;
+        std::optional<ControllerCapabilities> capabilities;
+    };
+    static std::vector<ControllerDevice> controller_inventory(std::string& error);
     void set_player_controllers(const std::string& first, const std::string& second);
     // Up to four players' controllers (empty: automatic, by the order each joined).
     void set_player_controllers(const std::array<std::string, 4>& keys);
     void reset_player_order();
     bool pad_connected(int place) const;
     std::string player_controller_name(int place) const;
+    // What the face buttons {south, east, west, north} of the controller used last (else the first) are printed
+    // with; all unknown with none.
+    std::array<FaceLabel, 4> face_labels() const;
     bool focused() const;
+    // A focus loss during the last poll, including a loss followed by an immediate regain.
+    bool focus_interrupted() const;
     // iPadOS and iOS: the app isn't in front (the system's "will enter the
     // background" until "did enter the foreground", as of the last poll).
     // Nothing is presented meanwhile (the system allows no GPU work there);
     // the caller should stop its own drawing too. Always false elsewhere.
     bool in_background() const;
-    // The refresh rate (Hz) of the monitor the window is on, as the system reports it; 0 when unknown or headless.
+    // The monitor's refresh rate, exact where the driver provides a fraction. Zero when unknown or headless.
+    DisplayRefresh refresh_fraction() const;
     float refresh_rate() const;
     // The size a picture of this shape (and height in lines, for integer scaling) is shown at in the window (or the
     // headless target) as it is now, by the picture's scaling: what a pass before the present scales to.
     VkExtent2D shown_extent(float aspect, uint32_t lines) const;
-    void set_input_thresholds(unsigned stick, unsigned trigger, unsigned pointer);
+    // The actual picture's viewport in drawable pixels, empty before the first present.
+    VkRect2D presented_picture_rect() const;
+    void set_input_thresholds(unsigned stick, unsigned trigger, unsigned deadzone, bool circular = false);
+    void set_stick_response(unsigned curve, bool swap);
     void set_rumble_strength(unsigned percent);
     uint32_t pad_buttons(int place) const;
     // That controller's right stick (as right_stick, which is whichever controller's is pushed furthest).
@@ -86,6 +114,8 @@ public:
     // A place's motion readings since the last call (its accelerometer and gyroscope, turned on
     // when it has them), oldest first; -1: the real Wii Remote played, else the first other controller with them.
     std::vector<MotionReading> take_motion(int place);
+    // Drain into reusable storage, retaining up to `limit` of the newest valid readings.
+    void take_motion(int place, std::vector<MotionReading>& out, size_t limit);
     // The mouse wheel's notches turned since the last call (away from the player: positive).
     float take_wheel();
     // A key by its SDL name ("X", "Space", "Left Shift"): a code for key_down,
@@ -103,25 +133,42 @@ public:
     // picture last presented, -1 to 1 each way (y up; beyond 1 off the picture).
     // One that left the window points past the edge it left by (mouse_off_window).
     bool mouse_moved(float& x, float& y) const;
+    // The primary finger, projected into the same picture coordinates as the mouse.
+    bool touch(float& x, float& y) const;
+    // Relative motion in window coordinates from the current poll, consumed once.
+    bool take_mouse_delta(float& x, float& y);
+    void set_mouse_delta_middle_only(bool on);
+    // One request per focused, non-repeating F9 press, consumed by the caller.
+    bool take_screenshot_request();
     // Rumble, on or off: on every controller, or on the one at a place.
     void rumble(bool on);
     void rumble_pad(int place, bool on);
+    // The console's two bands' amplitudes (0 to 1: the low band to the controller's heavy motor, the high band to
+    // its light one), each scaled by the strength setting.
+    void rumble_pad(int place, float low, float high);
     // Show a frame of RGBA8 pixels, at `aspect` (displayed width / height);
     // `lines`: the console picture's height in its own pixels (whole
     // multiples and the CRT's raster go by it). Black around it.
     void present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines);
+    // A sized buffer must contain the complete frame. An incomplete frame leaves the previous picture visible.
+    void present(uint32_t width, uint32_t height, std::span<const uint8_t> rgba, float aspect, uint32_t lines);
     // Show an image drawn on this display's GPU (in TRANSFER_SRC_OPTIMAL
     // layout, with sampled usage and a colour view, its work submitted to the
     // same queue before this call), the same way. It's left as it was given.
     // The display keeps the handles for present_again: the image must stay
-    // alive, in that layout, until the next present or present_image.
+    // alive, in that layout, until the next present, present_image, or release_present_image.
     void present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines);
+    // Wait for the display to finish sampling a borrowed image and drop its handles before the owner destroys it.
+    // Pass no image to release whichever borrowed image was shown last.
+    void release_present_image(VkImage image = VK_NULL_HANDLE);
     // Show the last picture again (for a menu over a paused game). Not
     // counted in frame_times().
     void present_again();
     // The intervals between new pictures presented (present and
     // present_image), over the last 20 s (frame_times.hpp).
     const FrameTimes& frame_times() const;
+    // Start a fresh interval at the next new picture while retaining the previous timing samples.
+    void break_frame_interval();
     // Fullscreen's mode, when it isn't the desktop's (or why it couldn't be
     // even): for the log. Empty otherwise.
     const std::string& mode_note() const;
@@ -150,6 +197,22 @@ public:
     bool take_fullscreen_changed();
     // The displays connected, by name, and moving the window to one (empty: the main one).
     std::vector<std::string> monitors() const;
+    struct MonitorMode {
+        int width = 0, height = 0;
+        uint32_t refresh_millihertz = 0;
+    };
+    struct Monitor {
+        std::string name;
+        bool primary = false;
+        uint32_t content_scale_percent = 0;
+        std::optional<MonitorMode> desktop, current;
+        std::optional<std::array<int, 4>> bounds, usable_bounds;
+    };
+    struct MonitorInventory {
+        std::string driver, error;
+        std::vector<Monitor> devices;
+    };
+    static MonitorInventory monitor_inventory();
     void move_to(const std::string& monitor);
 
     // For a UI drawn over the picture: the SDL window (SDL_Window*), the
@@ -186,8 +249,10 @@ VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& 
 // A controller's key (controllers() and the settings' choice), from `family` (its kind and serial,
 // or its name where it has none) and a number telling identical ones apart: the number it had when
 // last opened at the same SDL path (`path`: its USB port, where SDL gives one) if none of those
-// `open` has it, else the lowest free. So two identical controllers without serials, unplugged and
-// plugged in again in the other order, keep their places. `last_paths`: each key's path when last opened.
+// `open` has it; else, where only one of its family is remembered and it is free, that one's number
+// (the same controller on another port); else the lowest free (one without a serial, or among several
+// remembered, skipping the remembered numbers). So two identical controllers without serials, unplugged
+// and plugged in again in the other order, keep their places. `last_paths`: each key's path when last opened.
 std::string controller_key(const std::string& family, const char* path, const std::vector<std::string>& open,
                            const std::map<std::string, std::string>& last_paths);
 
@@ -209,7 +274,7 @@ MergedControllers merge_controllers(const std::vector<MergingPad>& pads, uint64_
 // acceleration over a quarter of gravity from where it last lay still (`rest`, which then follows it).
 // One at rest reads under both, with its sensors' noise.
 struct RemoteRest { bool known = false; float accel[3] = {0, 0, 0}; };
-bool remote_moving(RemoteRest& rest, const MotionReading& now);
+bool remote_moving(RemoteRest& rest, const MotionReading& now, bool gyro_sample = true);
 
 // The mouse left a w x h window (pixels) from (x, y): it's taken to point past the window's edge
 // nearest that, by a quarter of the picture's size (pic_w x pic_h) more, so off the picture

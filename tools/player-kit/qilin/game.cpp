@@ -7,10 +7,12 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <system_error>
 
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/layout_text.hpp"
 #include "switch_fs.hpp"
 
 namespace toad {
@@ -133,8 +135,8 @@ std::string what_for(std::string_view want) {
     return want.empty() ? std::string() : " This download is for " + std::string(kGameTitle) + " with its 1.3.0 update (v196608).";
 }
 
-// An already-extracted folder: exefs/ (or the ExeFS files themselves) and romfs/.
-Identity identify_extracted(const fs::path& input, std::string_view want, GameSource* source) {
+// An already-extracted build: exefs/ (or the ExeFS files themselves) and romfs/.
+Identity identify_extracted_build(const fs::path& input, const fs::path& collection, std::string_view want, GameSource* source) {
     fs::path exefs = input / "exefs";
     if (!is_file(exefs / "main")) exefs = input;
     if (!is_file(exefs / "main")) return answer(2, "");  // not this kind of folder: the caller says what's wanted
@@ -155,22 +157,34 @@ Identity identify_extracted(const fs::path& input, std::string_view want, GameSo
         i.message = "This folder's ExeFS has main but not sdk: extract the whole ExeFS of the 1.3.0 update." + what_for(want);
         return i;
     }
-    fs::path romfs = input / "romfs";
-    if (!is_dir(romfs) && exefs != input && is_dir(exefs.parent_path() / "romfs")) romfs = exefs.parent_path() / "romfs";
+    fs::path content = input;
+    const fs::path normalized = input.lexically_normal();
+    const fs::path named = normalized.has_filename() ? normalized : normalized.parent_path();
+    if (!is_dir(content / "romfs") && exefs == input && lower(qilin::utf8_path(named.filename())) == "exefs")
+        content = named.parent_path();
+    const fs::path romfs = content / "romfs";
     if (!is_dir(romfs)) {
         i.code = 3;
         i.message = "This folder has the 1.3.0 ExeFS but no romfs folder beside it: extract the RomFS of the 1.3.0 update applied over the base game's into romfs." + what_for(want);
         return i;
     }
-    std::vector<std::pair<uint64_t, fs::path>> aoc;
-    std::error_code ec;
-    for (fs::directory_iterator it(input / "aoc", ec), end; !ec && it != end; it.increment(ec)) {
-        const auto tid = parse_title_id(qilin::utf8_path(it->path().filename()));
-        if (!tid || !is_our_aoc(*tid) || !is_dir(it->path())) continue;
-        const fs::path dir = is_dir(it->path() / "romfs") ? it->path() / "romfs" : it->path();
-        aoc.emplace_back(*tid, dir);
-    }
-    std::sort(aoc.begin(), aoc.end());
+    std::map<uint64_t, fs::path> aoc;
+    const auto scan_aoc = [&](const fs::path& folder) {
+        std::vector<fs::path> paths;
+        std::error_code ec;
+        for (fs::directory_iterator it(folder / "aoc", ec), end; !ec && it != end; it.increment(ec)) {
+            if (is_dir(it->path())) paths.push_back(it->path());
+        }
+        std::sort(paths.begin(), paths.end());
+        for (const auto& path : paths) {
+            const auto tid = parse_title_id(qilin::utf8_path(path.filename()));
+            if (!tid || !is_our_aoc(*tid)) continue;
+            const fs::path dir = is_dir(path / "romfs") ? path / "romfs" : path;
+            aoc.try_emplace(*tid, dir);
+        }
+    };
+    scan_aoc(content);
+    if (collection != input && collection != content) scan_aoc(collection);
     i.code = 0;
     i.ok = true;
     i.message = "This is " + std::string(kGameTitle) + " 1.3.0, extracted" +
@@ -180,9 +194,39 @@ Identity identify_extracted(const fs::path& input, std::string_view want, GameSo
         source->kind = GameSource::Kind::Extracted;
         source->exefs = exefs;
         source->romfs = romfs;
-        source->aoc_folders = aoc;
+        source->aoc_folders.assign(aoc.begin(), aoc.end());
     }
     return i;
+}
+
+// A collection can contain a base dump and one or more update folders.
+// Keep each executable with its own RomFS and require an unambiguous match.
+std::optional<Identity> identify_extracted_children(const fs::path& input, std::string_view want, GameSource* source) {
+    std::vector<fs::path> folders;
+    std::error_code ec;
+    for (fs::directory_iterator it(input, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto name = qilin::utf8_path(it->path().filename());
+        if (!name.empty() && !name.starts_with('.') && is_dir(it->path())) folders.push_back(it->path());
+    }
+    std::sort(folders.begin(), folders.end());
+    std::optional<Identity> best;
+    GameSource selected;
+    fs::path match;
+    for (const auto& folder : folders) {
+        if (lower(qilin::utf8_path(folder.filename())) == "exefs") continue;
+        GameSource candidate;
+        Identity found = identify_extracted_build(folder, input, want, &candidate);
+        if (!found.ok) continue;
+        if (!match.empty())
+            return answer(2, "This folder contains more than one extracted 1.3.0 build (" +
+                                 qilin::utf8_path(match.filename()) + " and " + qilin::utf8_path(folder.filename()) +
+                                 "). Choose the one you want to build from.");
+        match = folder;
+        best = std::move(found);
+        selected = std::move(candidate);
+    }
+    if (source && best) *source = std::move(selected);
+    return best;
 }
 
 std::string keys_missing_message(const fs::path& input) {
@@ -213,18 +257,34 @@ Identity identify(const fs::path& input, std::string_view want, const Options& o
         if (ec && ec != std::errc::no_such_file_or_directory) return answer(2, "Can't reach " + shown + ": " + ec.message() + ".");
         return answer(2, "Can't find " + shown + ".");
     }
-    if (!is_dir(input))
-        return answer(2, shown + " is a file. Choose the folder that holds your NSP files (the game, its 1.3.0 update and any add-on content), or the folder you extracted them into.");
+    if (!is_dir(input)) {
+        const std::string ext = lower(qilin::utf8_path(input.extension()));
+        const std::string what = ext == ".nsp" ? " is one NSP file, not a folder." :
+                                 ext == ".xci" ? " is a cartridge image (XCI), which this download doesn't read: it reads NSP files." :
+                                                 " is a file.";
+        return answer(2, shown + what + " Choose the folder that holds your NSP files (the game, its 1.3.0 update and any add-on content), or the folder you extracted them into.");
+    }
 
-    Identity extracted = identify_extracted(input, want, source);
-    if (extracted.code != 2 || !extracted.message.empty()) return extracted;
+    Identity extracted = identify_extracted_build(input, input, want, source);
+    if (extracted.ok) return extracted;
+    if (auto collection = identify_extracted_children(input, want, source)) return std::move(*collection);
+    if (!extracted.message.empty()) return extracted;
 
     const std::vector<fs::path> nsps = find_nsps(input);
-    if (nsps.empty())
-        return answer(2, "This folder holds no NSP files and no extracted game (an exefs folder with romfs beside it). Choose the folder with your " +
-                             std::string(kGameTitle) + " NSP files: the game, its 1.3.0 update and any add-on content.");
+    if (nsps.empty()) {
+        bool xci = false;
+        for (fs::directory_iterator it(input, ec), end; !ec && it != end && !xci; it.increment(ec))
+            xci = lower(qilin::utf8_path(it->path().extension())) == ".xci";
+        return answer(2, std::string(xci ? "This folder holds a cartridge image (XCI), which this download doesn't read, and no NSP files"
+                                         : "This folder holds no NSP files") +
+                             " and no extracted game (an exefs folder with romfs beside it). Choose the folder with your " + std::string(kGameTitle) +
+                             " NSP files: the game, its 1.3.0 update and any add-on content.");
+    }
     const auto key_files = nsp::find_keys(input, options.keys);
-    if (!key_files) return answer(2, keys_missing_message(input));
+    if (!key_files)
+        return answer(2, options.keys ? "No prod.keys at " + qilin::utf8_path(*options.keys) +
+                                            " (--keys): give it your prod.keys, or the folder that holds it."
+                                      : keys_missing_message(input));
     nsp::KeySet keys;
     try {
         keys = nsp::load_keys(*key_files);
@@ -236,9 +296,10 @@ Identity identify(const fs::path& input, std::string_view want, const Options& o
 
     std::optional<std::pair<fs::path, uint32_t>> base, update;
     std::vector<std::pair<uint64_t, fs::path>> aoc;
-    std::vector<std::string> others;
+    std::vector<std::string> others, other_versions;
     std::vector<std::pair<uint32_t, fs::path>> other_updates;
     std::string unreadable;
+    std::vector<std::string> skipped_aoc;
     for (const fs::path& p : nsps) {
         try {
             const nsp::Nsp file(p, keys);
@@ -252,16 +313,28 @@ Identity identify(const fs::path& input, std::string_view want, const Options& o
                 if (m.version == kUpdateVersion) update = std::make_pair(p, m.version);
                 else other_updates.emplace_back(m.version, p);
             } else if (m.type == 0x82 && is_our_aoc(m.title_id)) {
-                aoc.emplace_back(m.title_id, p);
+                // Its data's content key now, not after the 2 GB of the game are extracted: a pack without one (no
+                // ticket, not in title.keys) is left out with a note, as add-on content is optional.
+                const nsp::Nca* data = file.find(ContentType::Data);
+                if (!data) data = file.find(ContentType::PublicData);
+                try {
+                    if (data) (void)data->content_key();
+                    aoc.emplace_back(m.title_id, p);
+                } catch (const nsp::Error& e) {
+                    skipped_aoc.push_back(qilin::utf8_path(p.filename()) + " (" + e.what() + ")");
+                }
             } else {
                 others.push_back(nsp::title_id_text(m.title_id));
+                other_versions.push_back(version_text(m.version));
             }
         } catch (const nsp::Error& e) {
             if (unreadable.empty()) unreadable = qilin::utf8_path(p.filename()) + ": " + e.what();
         }
     }
     std::sort(aoc.begin(), aoc.end());
-    if (!unreadable.empty()) return answer(2, "Can't read " + unreadable);
+    // An NSP that can't be read (another game's, a partial download, one needing newer keys) matters only when the
+    // game or its update is missing: it may be that one. A folder of all the player's dumps is chosen too.
+    if (!unreadable.empty() && (!base || !update)) return answer(2, "Can't read " + unreadable);
 
     Identity i;
     i.title = std::string(kGameTitle);
@@ -271,7 +344,8 @@ Identity identify(const fs::path& input, std::string_view want, const Options& o
         i.id = others.empty() ? std::string() : others.front();
         i.code = 3;
         i.message = "This folder's NSP files aren't " + std::string(kGameTitle) +
-                    (others.empty() ? std::string(".") : " (they are title " + others.front() + (others.size() > 1 ? " and others)." : ").")) +
+                    (others.empty() ? std::string(".")
+                                    : " (they are title " + others.front() + " version " + other_versions.front() + (others.size() > 1 ? " and others)." : ").")) +
                     " Choose the folder with its NSP files: the game (" + nsp::title_id_text(kBaseTitleId) + ") and its 1.3.0 update.";
         return i;
     }
@@ -294,6 +368,7 @@ Identity identify(const fs::path& input, std::string_view want, const Options& o
     i.message = "This is " + std::string(kGameTitle) + " with its 1.3.0 update" +
                 (aoc.empty() ? std::string() : " and " + std::to_string(aoc.size()) + " add-on content pack" + (aoc.size() == 1 ? "" : "s")) +
                 ": the right files.";
+    for (const std::string& s : skipped_aoc) i.message += " The add-on content " + s + " is left out.";
     if (source) {
         source->kind = GameSource::Kind::Nsps;
         source->base_nsp = base->first;
@@ -308,7 +383,8 @@ Identity identify(const fs::path& input, std::string_view want, const Options& o
 namespace {
 
 bool write_text(const fs::path& file, const std::string& text) {
-    const fs::path part = file.string() + ".part";
+    fs::path part = file;  // (not file.string(): on Windows that is the ANSI code page, which a user name may not fit)
+    part += ".part";
     std::FILE* f = qilin::rt::open_file(part, "wb");
     if (!f) return false;
     const bool ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
@@ -380,30 +456,41 @@ void remove_all_quiet(const fs::path& p) {
 }  // namespace
 
 std::optional<Layout> read_layout(const fs::path& folder, std::string& error) {
-    const std::string text = read_text(folder / "layout.txt");
-    if (text.empty()) {
-        error = "No layout.txt in " + qilin::utf8_path(folder) + ": the extraction didn't finish.";
+    std::error_code ec;
+    const fs::path base = fs::absolute(folder, ec);
+    if (ec) {
+        error = "Can't resolve the layout.txt folder " + qilin::utf8_path(folder) + ": " + ec.message();
+        return std::nullopt;
+    }
+    std::string text;
+    const auto file = base / "layout.txt";
+    if (!is_file(file) || !qilin::rt::read_file(file, text, qilin::rt::kLayoutTextLimit)) {
+        error = "Can't read a complete layout.txt in " + qilin::utf8_path(folder) + ".";
         return std::nullopt;
     }
     Layout l;
-    size_t at = 0;
-    while (at < text.size()) {
-        size_t end = text.find('\n', at);
-        if (end == std::string::npos) end = text.size();
-        std::string line = text.substr(at, end - at);
-        at = end + 1;
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty() || line.front() == '#') continue;
-        const size_t eq = line.find(" = ");
-        if (eq == std::string::npos) continue;
-        const std::string key = line.substr(0, eq);
-        const fs::path value = qilin::native_path(line.substr(eq + 3));
+    error = qilin::rt::layout_fields(text, [&](std::string_view key, std::string_view path,
+                                                std::optional<uint64_t> tid) -> std::string {
+        if (key == "shaders") return {};  // The game resolves its own optional shader pack path.
+        fs::path value;
+        try {
+            value = qilin::native_path(path);
+            if (value.is_relative()) value = base / value;
+        } catch (const std::runtime_error& e) {
+            return "cannot read path for " + std::string(key) + " (" + e.what() + ")";
+        }
         if (key == "exefs") l.exefs = value;
         else if (key == "romfs") l.romfs = value;
-        else if (key.starts_with("aoc.")) {
-            if (auto tid = parse_title_id(key.substr(4))) l.aoc.emplace_back(*tid, value);
+        else {
+            const auto existing = std::find_if(l.aoc.begin(), l.aoc.end(), [&](const auto& entry) {
+                return entry.first == *tid;
+            });
+            if (existing == l.aoc.end()) l.aoc.emplace_back(*tid, value);
+            else existing->second = value;
         }
-    }
+        return {};
+    });
+    if (!error.empty()) return std::nullopt;
     if (l.exefs.empty() || l.romfs.empty()) {
         error = "layout.txt in " + qilin::utf8_path(folder) + " names no exefs or romfs.";
         return std::nullopt;
@@ -426,6 +513,9 @@ int extract(const fs::path& input, const fs::path& out, const Options& options, 
         return 2;
     }
     if (source.kind == GameSource::Kind::Extracted) {
+        // An earlier extraction's stamp would let a later choice of those NSP files skip extracting them, with
+        // layout.txt naming this folder instead.
+        remove_all_quiet(out / "extract-stamp.txt");
         Layout l{fs::absolute(source.exefs, ec), fs::absolute(source.romfs, ec), {}};
         for (const auto& [tid, dir] : source.aoc_folders) l.aoc.emplace_back(tid, fs::absolute(dir, ec));
         if (!write_text(out / "layout.txt", layout_text(l))) {
@@ -437,20 +527,41 @@ int extract(const fs::path& input, const fs::path& out, const Options& options, 
     }
 
     const std::string stamp = stamp_text(source);
-    if (read_text(out / "extract-stamp.txt") == stamp && is_file(out / "layout.txt")) {
+    // Done already: the stamp matches and what it made is still there (a folder deleted or a file a virus scanner
+    // took away is extracted again, not reported as done to a game that then can't start).
+    const auto still_there = [&] {
+        std::error_code e;
+        if (!is_file(out / "layout.txt") || !is_file(out / "exefs" / "main") || !is_file(out / "exefs" / "sdk") ||
+            !fs::is_directory(out / "romfs", e))
+            return false;
+        for (const auto& entry : source.aoc_nsps)
+            if (!fs::is_directory(out / "aoc" / nsp::title_id_text(entry.first), e)) return false;
+        return true;
+    };
+    if (read_text(out / "extract-stamp.txt") == stamp && still_there()) {
         say("The game's files were extracted already from these NSP files");
         return 0;
     }
     remove_all_quiet(out / "extract-stamp.txt");  // half-done from here until the end
+    remove_all_quiet(out / "layout.txt");  // (it would name folders about to be replaced: "no main" instead of this)
     const auto key_files = nsp::find_keys(input, options.keys);
     if (!key_files) {
         error = "Your keys went missing during extraction.";
         return 2;
     }
     say("Reading your keys " + key_files->where);
+    const fs::path part = out / "extract.part";
+    // An extraction that stops part way (a full drive above all) doesn't leave its gigabytes behind in the work
+    // folder until the next attempt: the drive gets its room back with the message.
+    struct RemoveUnlessDone {
+        const fs::path& folder;
+        bool done = false;
+        ~RemoveUnlessDone() {
+            if (!done) remove_all_quiet(folder);
+        }
+    } cleanup{part, false};
     try {
         const nsp::KeySet keys = nsp::load_keys(*key_files);
-        const fs::path part = out / "extract.part";
         remove_all_quiet(part);
         const nsp::Nsp base(source.base_nsp, keys);
         const nsp::Nsp update(source.update_nsp, keys);
@@ -502,6 +613,7 @@ int extract(const fs::path& input, const fs::path& out, const Options& options, 
             if (ec) throw nsp::Error("Can't move the extracted " + std::string(name) + " into place: " + ec.message() + ".");
         }
         remove_all_quiet(part);
+        cleanup.done = true;
         l.exefs = fs::absolute(out / "exefs", ec);
         l.romfs = fs::absolute(out / "romfs", ec);
         if (!write_text(out / "layout.txt", layout_text(l)) || !write_text(out / "extract-stamp.txt", stamp))

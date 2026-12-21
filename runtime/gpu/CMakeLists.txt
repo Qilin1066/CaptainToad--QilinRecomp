@@ -53,6 +53,10 @@ foreach(t IN LISTS _toad_gpu_tests)
     add_executable(toad_gpu_${t}_test tests/${t}_test.cpp)
     target_link_libraries(toad_gpu_${t}_test PRIVATE toad_gpu qilin_warnings)
     target_include_directories(toad_gpu_${t}_test PRIVATE src)
+    if(t STREQUAL "shader_pack")
+        find_package(Threads REQUIRED)
+        target_link_libraries(toad_gpu_${t}_test PRIVATE Threads::Threads)
+    endif()
     add_test(NAME toad_gpu_${t}_test COMMAND toad_gpu_${t}_test)
 endforeach()
 # format_test checks the VkFormat numbers against vulkan_core.h when the build has Vulkan's headers.
@@ -65,7 +69,7 @@ elseif(TOAD_GPU_VULKAN_INCLUDE)
 endif()
 
 # The real game's shaders and textures: TOAD_SHADER_WORK = the work folder of tools/gpu/build_shader_cache.py
-# (shaders.pack, jobs/), TOAD_ROMFS = the extracted RomFS. Skipped (77) when they are not set.
+# (shaders.pack, jobs/), TOAD_TEXTURES = game_textures.py's output. Skipped (77) when they are not set.
 add_executable(toad_gpu_game_check tests/game_check.cpp)
 target_link_libraries(toad_gpu_game_check PRIVATE toad_gpu qilin_warnings)
 target_compile_definitions(toad_gpu_game_check PRIVATE $<$<CXX_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>)
@@ -89,4 +93,5 @@ if(_toad_gpu_volk)
     target_link_libraries(toad_gpu_alpha_test PRIVATE toad_gpu ${_toad_gpu_volk} qilin_warnings)
     add_test(NAME toad_gpu_alpha_test COMMAND toad_gpu_alpha_test)
     set_tests_properties(toad_gpu_alpha_test PROPERTIES SKIP_RETURN_CODE 77)
+    qilin_graphics_test_env(toad_gpu_alpha_test)
 endif()

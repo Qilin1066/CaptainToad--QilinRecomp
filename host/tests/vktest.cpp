@@ -16,6 +16,8 @@
 #include <SDL3/SDL.h>
 
 #include "qilin/host/display.hpp"
+#include "qilin/host/touch.hpp"
+#include <limits>
 #include "qilin/host/vulkan.hpp"
 
 namespace {
@@ -118,9 +120,48 @@ int mouse_report_test() {
     return failures;
 }
 
+int native_touch_test() {
+    using qilin::host::PrimaryTouch;
+    using Event = PrimaryTouch::Event;
+    PrimaryTouch touch;
+    int failures = 0;
+    const auto check = [&](bool want, float want_x = 0, float want_y = 0) {
+        float x = 0, y = 0;
+        const bool present = touch.position(x, y);
+        if (present == want && (!present || (x == want_x && y == want_y))) return;
+        std::printf("vktest: touch position was %d (%g, %g), wanted %d (%g, %g)\n",
+                    present, double(x), double(y), want, double(want_x), double(want_y));
+        ++failures;
+    };
+    touch.update(Event::down, 1, 2, 0.25f, 0.75f);
+    touch.update(Event::down, 3, 2, 0.5f, 0.5f);
+    touch.update(Event::motion, 3, 2, 0.5f, 0.5f);
+    check(true, 0.25f, 0.75f);
+    touch.update(Event::motion, 1, 2, 1.25f, 0.5f);
+    check(true, 1.25f, 0.5f);
+    touch.update(Event::up, 3, 2, 0, 0);
+    touch.begin_poll();
+    check(true, 1.25f, 0.5f);
+    touch.update(Event::cancel, 1, 2, 0, 0);
+    check(false);
+    touch.update(Event::motion, 3, 2, 0.5f, 0.5f);
+    check(false);
+    touch.update(Event::down, 3, 4, 0.5f, 0.5f);
+    touch.update(Event::up, 3, 4, 0.5f, 0.5f);
+    check(true, 0.5f, 0.5f);
+    touch.begin_poll();
+    check(false);
+    touch.update(Event::down, 3, 5, 0.5f, 0.5f);
+    touch.clear();
+    check(false);
+    touch.update(Event::down, 3, 6, std::numeric_limits<float>::quiet_NaN(), 0.5f);
+    check(false);
+    return failures;
+}
+
 // Two identical controllers without serials (one family), at two USB ports: unplugged and plugged in
-// again in the other order, each takes its own number back. Without a path, or with its number in use,
-// the lowest free one; another family's number at the same path isn't taken.
+// again in the other order, each takes its own number back. An unknown or missing path does not
+// take a known device's number. Another family at the same path still has its own numbers.
 int controller_key_test() {
     using qilin::host::controller_key;
     std::map<std::string, std::string> last;
@@ -135,14 +176,27 @@ int controller_key_test() {
     const auto expect = [&](const std::string& got, const char* want, const char* what) {
         if (got != want) std::printf("vktest: controller keys: %s is %s, not %s\n", what, got.c_str(), want), ++failures;
     };
+    {
+        const std::map<std::string, std::string> known{{"model:n:previous:2", "HID#A"}};
+        expect(controller_key("model:n:new", "HID#A", {}, known), "model:n:previous:2", "a renamed controller");
+        expect(controller_key("model:s:serial", "HID#A", {}, known), "model:n:previous:2", "a serial that appeared");
+        expect(controller_key("model:n:previous", "HID#B", {}, known), "model:n:previous:2", "the only one remembered, on a new port");
+        expect(controller_key("model:n:previous", nullptr, {}, known), "model:n:previous:2", "the only one remembered, without a path");
+        expect(controller_key("model:n:previous", "HID#B", {"model:n:previous:2"}, known), "model:n:previous:0",
+               "a twin of the only one remembered, while it is connected");
+#if defined(_WIN32)
+        expect(controller_key("model:n:previous", "hid#a", {}, known), "model:n:previous:2", "different case in a Windows HID path");
+#endif
+    }
     expect(plug("pad", "usb1"), "pad:0", "the first");
     expect(plug("pad", "usb2"), "pad:1", "the second");
     open.clear();
     expect(plug("pad", "usb2"), "pad:1", "the second, back first");
     expect(plug("pad", "usb1"), "pad:0", "the first, back second");
     open.clear();
-    expect(plug("pad", nullptr), "pad:0", "one without a path");
-    expect(plug("pad", "usb1"), "pad:1", "the first, its number in use");
+    expect(plug("pad", nullptr), "pad:2", "one without a path");
+    expect(plug("pad", "usb3"), "pad:3", "one with an unfamiliar path");
+    expect(plug("pad", "usb1"), "pad:0", "the first, with its number still available");
     expect(plug("other", "usb2"), "other:0", "another kind at the second's port");
     expect(plug("pa", "usb2"), "pa:0", "a kind whose name begins the other's");
     return failures;
@@ -171,6 +225,10 @@ int merge_test() {
     expect({{true, 2 * s, true}, {true, 4 * s, true}}, 0, 10 * s, 1, true, 1, "two remotes: the one used last");
     // Times stamped within a poll, after the time it's merged at: the remote moved, then the mouse.
     expect({{true, 10 * s + 2000, true}, {false, 0, true}}, 10 * s + 3000, 10 * s, 0, true, 0, "the remote and the mouse in one poll");
+    expect({{true, UINT64_MAX - 4000, true}, {false, 0, true}}, UINT64_MAX - 2000, UINT64_MAX - 3000,
+           0, true, 0, "remote timestamps near the upper limit do not wrap");
+    expect({{false, 2 * s, true}, {false, 2 * s, true}}, 0, 3 * s, -1, false, 0,
+           "motion ties stay with the first controller");
     // Both used every poll: the remote plays every poll, whichever was stamped last.
     for (uint64_t t = 10 * s; t < 10 * s + 50'000'000; t += 16'000'000) {
         expect({{true, t, true}, {false, t, true}}, t, t, 0, true, 0, "both used each poll");
@@ -183,10 +241,11 @@ int merge_test() {
         r.accel[0] = ax, r.accel[1] = ay, r.accel[2] = az, r.gyro[1] = turn;
         return qilin::host::remote_moving(rest, r);
     };
+    const bool malformed = moving(std::numeric_limits<float>::quiet_NaN(), 9.8f, 0, 0);
     const bool noise = moving(0, 9.8f, 0, 0.02f) || moving(0.3f, 9.6f, 0.2f, -0.03f) || moving(-0.3f, 10.0f, -0.2f, 0.01f);
     const bool tipped = moving(0, 9.8f, 0, 0) || moving(1.5f, 9.6f, 0, 0) || moving(3.0f, 9.3f, 0, 0);  // (slowly: a quarter of gravity all told)
     const bool turned = moving(3.0f, 9.3f, 0, 1.0f), still = moving(3.0f, 9.3f, 0.1f, 0.01f);
-    if (noise || !tipped || !turned || still) std::printf("vktest: a remote at rest %s, tipped %s, turned %s, still again %s\n", noise ? "moves" : "doesn't move",
+    if (malformed || noise || !tipped || !turned || still) std::printf("vktest: a remote at rest %s, tipped %s, turned %s, still again %s\n", noise ? "moves" : "doesn't move",
                                                           tipped ? "moves" : "doesn't move", turned ? "moves" : "doesn't move", still ? "moves" : "doesn't move"), ++failures;
     return failures;
 }
@@ -229,7 +288,9 @@ int save_failures_test() {
 }
 
 int main() {
-    if (const int failures = controller_db_test() + save_failures_test() + mouse_off_window_test() + mouse_report_test() + controller_key_test() + merge_test() + surface_format_test()) return failures;
+    if (const int failures = controller_db_test() + save_failures_test() + mouse_off_window_test() + mouse_report_test() +
+                             native_touch_test() + controller_key_test() + merge_test() + surface_format_test())
+        return failures;
     if (!vulkan_13_device()) {
         std::puts("vktest: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
@@ -239,12 +300,28 @@ int main() {
     o.width = 64;
     o.height = 36;
     qilin::host::Display d(o);
+    int failures = 0;
+    auto adapters = d.gpu().usable;
+    std::ranges::sort(adapters);
+    if (!std::ranges::binary_search(adapters, d.device_name()) || std::adjacent_find(adapters.begin(), adapters.end()) != adapters.end()) {
+        std::puts("vktest: selectable graphics devices did not include the active device with a unique name");
+        ++failures;
+    }
+    const auto unpresented = d.presented_picture_rect();
+    if (unpresented.extent.width || unpresented.extent.height) {
+        std::puts("vktest: input has no picture rectangle before a present");
+        ++failures;
+    }
     std::vector<uint8_t> frame(8 * 4 * 4);
     for (size_t i = 0; i < frame.size(); i += 4) frame[i] = 255, frame[i + 1] = 0, frame[i + 2] = 0, frame[i + 3] = 255;  // red
     d.present(8, 4, frame.data(), 2.0f, 4);  // 64x32 inside 64x36: bars of 2 rows
     const std::vector<uint8_t> px = d.read_back();
     auto at = [&](int x, int y) { return &px[static_cast<size_t>(y * 64 + x) * 4]; };
-    int failures = 0;
+    const auto rect = d.presented_picture_rect();
+    if (rect.offset.x != 0 || rect.offset.y != 2 || rect.extent.width != 64 || rect.extent.height != 32) {
+        std::puts("vktest: input picture rectangle needs to match the actual bars");
+        ++failures;
+    }
     auto expect = [&](int x, int y, uint8_t r, const char* what) {
         if (at(x, y)[0] != r || at(x, y)[1] != 0 || at(x, y)[2] != 0) {
             std::printf("vktest: %s at (%d,%d) is %u,%u,%u\n", what, x, y, at(x, y)[0], at(x, y)[1], at(x, y)[2]);
@@ -255,6 +332,39 @@ int main() {
     expect(32, 35, 0, "the bottom bar");
     expect(32, 18, 255, "the frame");
     expect(0, 2, 255, "the frame's corner");
+    const std::span<const uint8_t> short_frame(frame.data(), frame.size() - 1);
+    d.present(8, 4, short_frame, 2.0f, 4);
+    const auto after_rejection = d.presented_picture_rect();
+    if (d.read_back() != px || after_rejection.offset.y != rect.offset.y || after_rejection.extent.height != rect.extent.height) {
+        std::puts("vktest: rejecting a short upload must preserve the previous picture and its viewport");
+        ++failures;
+    }
+    frame[0] = 180;
+    d.present(8, 4, std::span<const uint8_t>(frame), 2.0f, 4);
+    const auto latest = d.read_back();
+    if (latest[2 * 64 * 4] != 180 || d.read_back() != latest) {
+        std::puts("vktest: a complete span uploads and repeated readbacks get the latest frame");
+        ++failures;
+    }
+    d.present_again();
+    if (d.read_back() != latest) {
+        std::puts("vktest: drawing an already uploaded frame must preserve its pixels");
+        ++failures;
+    }
+    d.present(8, 4, frame.data(), 2.0f, 4);
+    const size_t samples_before_pause = d.frame_times().size();
+    d.break_frame_interval();
+    d.present(8, 4, frame.data(), 2.0f, 4);
+    if (d.frame_times().size() != samples_before_pause) {
+        std::puts("vktest: time spent paused must be excluded from the next frame interval");
+        ++failures;
+    }
+    d.present(8, 4, frame.data(), 2.0f, 4);
+    if (d.frame_times().size() != samples_before_pause + 1) {
+        std::puts("vktest: measuring resumes after the first new frame");
+        ++failures;
+    }
+    frame[0] = 255;
 
     // Fill the window: no bars.
     qilin::host::Picture pic;
@@ -274,6 +384,11 @@ int main() {
     d.set_picture(pic);
     d.present(8, 4, frame.data(), 2.0f, 6);
     {
+        const auto integral = d.presented_picture_rect();
+        if (integral.offset.x != 2 || integral.offset.y != 3 || integral.extent.width != 60 || integral.extent.height != 30) {
+            std::puts("vktest: input viewport does not reflect integer scaling");
+            ++failures;
+        }
         const std::vector<uint8_t> s = d.read_back();
         auto red = [&](int x, int y) { return s[static_cast<size_t>(y * 64 + x) * 4] == 255; };
         if (red(1, 18) || !red(2, 18) || !red(61, 18) || red(62, 18) || red(32, 2) || !red(32, 3) || !red(32, 32) || red(32, 33)) {
@@ -286,9 +401,15 @@ int main() {
     // (Bright lines spread to nearly fill their gaps, as a tube's do.)
     pic.scaling = qilin::host::Scaling::stretch;
     pic.look = qilin::host::Look::crt;
-    pic.scanlines = 1.0f;
-    pic.mask = 0.0f;
+    pic.scanlines = 2.0f;
+    pic.mask = -1.0f;
+    pic.sharpness = std::numeric_limits<float>::quiet_NaN();
     d.set_picture(pic);
+    if (d.picture().scanlines != 1.0f || d.picture().mask != 0.0f ||
+        d.picture().sharpness != qilin::host::Picture{}.sharpness) {
+        std::puts("vktest: picture effect strengths must remain in the supported range");
+        ++failures;
+    }
     std::vector<uint8_t> grey(8 * 4 * 4, 128);
     d.present(8, 4, grey.data(), 2.0f, 4);
     {

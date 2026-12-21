@@ -23,20 +23,15 @@
 #include "kernel_tls.hpp"
 #include "platform.hpp"
 #include "guest_sched.h"
+#include "wait_queues.hpp"
 
 namespace nx {
 
 namespace kstate {  // kernel_state.h
 
 std::recursive_mutex g_k;
-std::unordered_map<uint32_t, std::shared_ptr<KObject>> g_handles;
-uint32_t g_next_handle = 0x10000;
 std::atomic<uint64_t> g_next_thread_id{0x50};
 std::atomic<uint64_t> g_heap_size{0};
-
-std::vector<KThread*> g_mutex_waiters;
-std::vector<KThread*> g_cv_waiters;
-std::vector<KThread*> g_addr_waiters;
 
 thread_local KThread* t_self = nullptr;
 
@@ -47,11 +42,20 @@ std::vector<std::weak_ptr<KThread>> g_all;
 
 using namespace kstate;
 
+namespace {
+constexpr uint32_t kFirstHandle = 0x10000;
+std::unordered_map<uint32_t, std::shared_ptr<KObject>> g_handles;
+uint32_t g_next_handle = kFirstHandle;
+}  // namespace
+
 uint32_t handle_add(std::shared_ptr<KObject> o) {
     std::lock_guard lk(g_k);
-    uint32_t h = g_next_handle++;
-    g_handles[h] = std::move(o);
-    return h;
+    if (g_handles.size() == kHandleWaitMask - kFirstHandle) fatal("out of guest kernel handles");
+    while (true) {
+        const uint32_t h = g_next_handle++;
+        if (g_next_handle == kHandleWaitMask) g_next_handle = kFirstHandle;
+        if (g_handles.try_emplace(h, std::move(o)).second) return h;
+    }
 }
 
 std::shared_ptr<KObject> handle_get(uint32_t h) {
@@ -67,35 +71,31 @@ void handle_close(uint32_t h) {
 }
 
 namespace {
-struct SyncWait {
-    KThread& thread;
-    const std::vector<std::shared_ptr<KObject>>& objects;
-};
-// Registrations and the objects they reference stay alive under the kernel lock.
-std::vector<const SyncWait*> g_sync_waiters;
+// The two handles of an event share a notification queue. Threads use their
+// own identity. The wait holds a reference to each object until unregistering.
+detail::WaitQueues<KThread> g_sync_waiters;
+
+uint64_t sync_identity(const KObject& object) {
+    const EventState* event = object.event_state();
+    return event ? reinterpret_cast<uint64_t>(event) : reinterpret_cast<uint64_t>(&object);
+}
+
+void notify_sync(uint64_t identity) {
+    g_sync_waiters.visit(identity, [](KThread& thread) {
+        thread.cv.notify_one();
+        sched::ready(thread);
+    });
+}
 
 void notify_thread_exit(const KThread& thread) {
-    for (const SyncWait* wait : g_sync_waiters) {
-        if (std::any_of(wait->objects.begin(), wait->objects.end(),
-                        [&](const auto& object) { return object.get() == &thread; })) {
-            wait->thread.cv.notify_one();
-            sched::ready(wait->thread);
-        }
-    }
+    notify_sync(sync_identity(thread));
 }
 }  // namespace
 
 void signal_event(EventState& event) {
     std::lock_guard lk(g_k);
     event.signaled = true;
-    for (const SyncWait* wait : g_sync_waiters) {
-        // Both handles returned by CreateEvent refer to the same event state.
-        if (std::any_of(wait->objects.begin(), wait->objects.end(),
-                        [&](const auto& object) { return object->event_state() == &event; })) {
-            wait->thread.cv.notify_one();
-            sched::ready(wait->thread);
-        }
-    }
+    notify_sync(reinterpret_cast<uint64_t>(&event));
 }
 
 void clear_event(EventState& event) {
@@ -139,6 +139,15 @@ static void hle_get_system_tick(CPU& c) {
 }
 NX_HLE("_ZN2nn2os13GetSystemTickEv", hle_get_system_tick);
 
+// Keep long timeouts at the latest representable deadline.
+static std::chrono::steady_clock::time_point steady_after(int64_t ns) {
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    const auto wait = std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(std::max<int64_t>(0, ns)));
+    const auto latest = Clock::time_point::max();
+    return now > latest - wait ? latest : now + wait;
+}
+
 // ---- waiting --------------------------------------------------------------------------------------------------
 
 // Wait (with g_k held) until `self->wake` or timeout (ns, <0 = forever). Returns false on timeout.
@@ -151,7 +160,7 @@ static bool block(std::unique_lock<std::recursive_mutex>& lk, KThread* self, int
         self->cv.wait(lk, [&] { return self->wake; });
         return true;
     }
-    auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns);
+    auto until = steady_after(timeout_ns);
     return self->cv.wait_until(lk, until, [&] { return self->wake; });
 }
 
@@ -163,7 +172,9 @@ static void wake(KThread* t) {
     sched::ready(*t);
 }
 
-static void remove(std::vector<KThread*>& v, KThread* t) { v.erase(std::remove(v.begin(), v.end(), t), v.end()); }
+namespace {
+detail::WaitQueues<KThread> g_mutex_waiters, g_cv_waiters, g_addr_waiters;
+}
 
 static std::atomic_ref<uint32_t> word(uint64_t a) { return std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(a)); }
 static uint32_t load32(uint64_t a) { return word(a).load(); }
@@ -172,21 +183,12 @@ static bool cas32(uint64_t a, uint32_t expected, uint32_t v) { return word(a).co
 
 // Hand the mutex at `addr` to its next waiter (or clear it).
 static void unlock_mutex(uint64_t addr) {
-    KThread* next = nullptr;
-    int more = 0;
-    for (KThread* t : g_mutex_waiters)
-        if (t->wait_mutex == addr) {
-            if (!next)
-                next = t;
-            else
-                more++;
-        }
+    KThread* next = g_mutex_waiters.pop(addr);
     if (!next) {
         store32(addr, 0);
         return;
     }
-    remove(g_mutex_waiters, next);
-    store32(addr, next->wait_tag | (more ? kHandleWaitMask : 0));
+    store32(addr, next->wait_tag | (g_mutex_waiters.size(addr) ? kHandleWaitMask : 0));
     wake(next);
 }
 
@@ -199,7 +201,7 @@ static uint32_t svc_arbitrate_lock(uint32_t owner, uint64_t addr, uint32_t tag) 
     self->wake = false;
     self->wait_mutex = addr;
     self->wait_tag = tag;
-    g_mutex_waiters.push_back(self);
+    g_mutex_waiters.push(addr, self);
     block(lk, self, -1);
     return self->wait_result;
 }
@@ -222,38 +224,30 @@ static uint32_t svc_wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t
     self->wait_key = key;
     self->wait_tag = tag;
     self->wait_result = 0;
-    g_cv_waiters.push_back(self);
+    g_cv_waiters.push(key, self);
     store32(key, 1);
     unlock_mutex(mutex);
     if (block(lk, self, timeout)) return self->wait_result;
     // A timeout after a signal already moved this thread to the mutex queue does not count: the signal was taken, so
     // the thread waits (without a time limit) to be handed the mutex, as on Horizon. Returning "timed out" there lost
     // the signal.
-    if (std::find(g_mutex_waiters.begin(), g_mutex_waiters.end(), self) != g_mutex_waiters.end()) {
+    if (g_mutex_waiters.contains(mutex, self)) {
         block(lk, self, -1);
         return self->wait_result;
     }
     // Timed out (not handed the mutex): leave the condvar, or the mutex queue a signal moved us to, and return
     // without the mutex. Like Horizon: the SDK re-locks it itself (TimedWait -> InternalCriticalSection::Enter);
     // returning with it held made that Enter wait on ourselves forever.
-    remove(g_cv_waiters, self);
-    remove(g_mutex_waiters, self);
-    bool others = std::any_of(g_cv_waiters.begin(), g_cv_waiters.end(), [&](KThread* t) { return t->wait_key == key; });
-    if (!others) store32(key, 0);
+    g_cv_waiters.erase(key, self);
+    if (!g_cv_waiters.size(key)) store32(key, 0);
     return 0xEA01;
 }
 
 static uint32_t svc_signal_process_wide_key(uint64_t key, int32_t count) {
     std::unique_lock lk(g_k);
-    int n = 0;
-    for (size_t i = 0; i < g_cv_waiters.size() && (count <= 0 || n < count);) {
-        KThread* t = g_cv_waiters[i];
-        if (t->wait_key != key) {
-            i++;
-            continue;
-        }
-        g_cv_waiters.erase(g_cv_waiters.begin() + i);
-        n++;
+    for (int n = 0; count <= 0 || n < count; ++n) {
+        KThread* t = g_cv_waiters.pop(key);
+        if (!t) break;
         // Try to give it the mutex right away.
         for (;;) {
             uint32_t v = load32(t->wait_mutex);
@@ -263,12 +257,11 @@ static uint32_t svc_signal_process_wide_key(uint64_t key, int32_t count) {
                 break;
             }
             if (!(v & kHandleWaitMask) && !cas32(t->wait_mutex, v, v | kHandleWaitMask)) continue;
-            g_mutex_waiters.push_back(t);
+            g_mutex_waiters.push(t->wait_mutex, t);
             break;
         }
     }
-    bool others = std::any_of(g_cv_waiters.begin(), g_cv_waiters.end(), [&](KThread* t) { return t->wait_key == key; });
-    if (!others) store32(key, 0);
+    if (!g_cv_waiters.size(key)) store32(key, 0);
     return 0;
 }
 
@@ -294,7 +287,7 @@ static uint32_t svc_wait_for_address(uint64_t addr, uint32_t type, int32_t value
             break;
         case 1:  // DecrementAndWaitIfLessThan
             if (!(cur < value)) return 0xFA01;
-            store32(addr, uint32_t(cur - 1));
+            store32(addr, uint32_t(cur) - 1u);
             break;
         case 2:  // WaitIfEqual
             if (cur != value) return 0xFA01;
@@ -306,27 +299,20 @@ static uint32_t svc_wait_for_address(uint64_t addr, uint32_t type, int32_t value
     self->wake = false;
     self->wait_addr = addr;
     self->wait_result = 0;
-    g_addr_waiters.push_back(self);
+    g_addr_waiters.push(addr, self);
     if (!block(lk, self, timeout)) {
-        remove(g_addr_waiters, self);
+        g_addr_waiters.erase(addr, self);
         return 0xEA01;
     }
     return self->wait_result;
 }
 
-static int wake_addr(uint64_t addr, int32_t count) {
-    int n = 0;
-    for (size_t i = 0; i < g_addr_waiters.size() && (count <= 0 || n < count);) {
-        KThread* t = g_addr_waiters[i];
-        if (t->wait_addr != addr) {
-            i++;
-            continue;
-        }
-        g_addr_waiters.erase(g_addr_waiters.begin() + i);
+static void wake_addr(uint64_t addr, int32_t count) {
+    for (int n = 0; count <= 0 || n < count; ++n) {
+        KThread* t = g_addr_waiters.pop(addr);
+        if (!t) break;
         wake(t);
-        n++;
     }
-    return n;
 }
 
 static uint32_t svc_signal_to_address(uint64_t addr, uint32_t type, int32_t value, int32_t count) {
@@ -334,22 +320,23 @@ static uint32_t svc_signal_to_address(uint64_t addr, uint32_t type, int32_t valu
         log("arb: thread %x signals %llx type %u value %d count %d (memory %d)", t_self ? t_self->handle : 0,
             (unsigned long long)addr, type, value, count, int32_t(load32(addr)));
     std::unique_lock lk(g_k);
-    int waiters = int(std::count_if(g_addr_waiters.begin(), g_addr_waiters.end(), [&](KThread* t) { return t->wait_addr == addr; }));
     switch (type) {
         case 0:  // Signal
             break;
         case 1:  // SignalAndIncrementIfEqual
-            if (!cas32(addr, uint32_t(value), uint32_t(value + 1))) return 0xFA01;
+            if (!cas32(addr, uint32_t(value), uint32_t(value) + 1u)) return 0xFA01;
             break;
         case 2: {  // SignalAndModifyByWaitingCountIfEqual
-            int32_t updated = value;
+            const size_t waiters = g_addr_waiters.size(addr);
+            const uint32_t old = uint32_t(value);
+            uint32_t updated = old;
             if (count <= 0)
-                updated = waiters ? value - 2 : value + 1;
+                updated = waiters ? old - 2u : old + 1u;
             else if (waiters)
-                updated = waiters <= count ? value - 1 : value;
+                updated = waiters <= size_t(count) ? old - 1u : old;
             else
-                updated = value + 1;
-            if (!cas32(addr, uint32_t(value), uint32_t(updated))) return 0xFA01;
+                updated = old + 1u;
+            if (!cas32(addr, old, updated)) return 0xFA01;
             break;
         }
         default:
@@ -360,32 +347,35 @@ static uint32_t svc_signal_to_address(uint64_t addr, uint32_t type, int32_t valu
 }
 
 static uint32_t svc_wait_synchronization(CPU& c, uint64_t handles, int32_t count, int64_t timeout) {
+    if (count < 0 || (count && (!handles || uint64_t(count) * 4 > UINT64_MAX - handles))) return 0xF001;
     std::unique_lock lk(g_k);
     std::vector<std::shared_ptr<KObject>> objs;
+    std::vector<uint32_t> numbers;
     for (int i = 0; i < count; i++) {
-        auto o = handle_get(ld<uint32_t>(handles + 4 * i));
+        const uint32_t handle = ld<uint32_t>(handles + 4 * uint64_t(i));
+        auto o = handle_get(handle);
         if (!o) return 0xE401;  // invalid handle
-        objs.push_back(o);
+        objs.push_back(std::move(o));
+        numbers.push_back(handle);
     }
     auto ready = [&]() -> int {
         for (int i = 0; i < count; i++)
             if (objs[i]->signaled()) return i;
         return -1;
     };
-    auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout < 0 ? 0 : timeout);
+    auto until = steady_after(timeout < 0 ? 0 : timeout);
     const uint64_t deadline = sched::deadline_after(timeout);
     KThread* self = t_self;
-    self->wait_handles.clear();
-    for (int i = 0; i < count; i++) self->wait_handles.push_back(ld<uint32_t>(handles + 4 * i));
-    const SyncWait wait{*self, objs};
-    g_sync_waiters.push_back(&wait);
+    std::vector<uint64_t> identities;
     struct Leave {
-        const SyncWait& wait;
+        const std::vector<uint64_t>& identities;
+        KThread& thread;
+        size_t registered = 0;
         ~Leave() {
-            std::erase(g_sync_waiters, &wait);
-            wait.thread.wait_handles.clear();
+            for (size_t i = 0; i < registered; ++i) g_sync_waiters.erase(identities[i], &thread);
+            if (registered) thread.wait_handles.clear();
         }
-    } leave{wait};
+    } leave{identities, *self};
     for (;;) {
         int i = ready();
         if (i >= 0) {
@@ -398,11 +388,22 @@ static uint32_t svc_wait_synchronization(CPU& c, uint64_t handles, int32_t count
             return 0xEC01;
         }
         if (timeout == 0) return 0xEA01;
+        if (!leave.registered && !objs.empty()) {
+            identities.reserve(objs.size());
+            for (const auto& object : objs) identities.push_back(sync_identity(*object));
+            std::ranges::sort(identities);
+            identities.erase(std::unique(identities.begin(), identities.end()), identities.end());
+            for (uint64_t identity : identities) {
+                g_sync_waiters.push(identity, self);
+                ++leave.registered;
+            }
+            self->wait_handles = std::move(numbers);
+        }
         if (sched::on()) {
             if (!sched::park(lk, *self, deadline) && ready() < 0 && !self->cancel) return 0xEA01;
         } else if (timeout < 0)
             self->cv.wait(lk);
-        else if (self->cv.wait_until(lk, until) == std::cv_status::timeout && ready() < 0)
+        else if (self->cv.wait_until(lk, until) == std::cv_status::timeout && ready() < 0 && !self->cancel)
             return 0xEA01;
     }
 }
@@ -421,6 +422,19 @@ KThread::~KThread() {
     if (!started || exited) tls_pool().release({tls, tls_block});
 }
 
+// Threads running on a host thread, held from StartThread to their end (g_k): the game may close a thread's handle
+// while it runs (a detached thread), which freed the KThread its host thread still ran on.
+static std::unordered_map<const KThread*, std::shared_ptr<KThread>> g_running;
+
+// g_k held. The last reference may be what's returned: drop it after g_k.
+static std::shared_ptr<KThread> stop_running(const KThread* t) {
+    const auto it = g_running.find(t);
+    if (it == g_running.end()) return {};
+    std::shared_ptr<KThread> kept = std::move(it->second);
+    g_running.erase(it);
+    return kept;
+}
+
 static void thread_main(void* p) {
     KThread* t = static_cast<KThread*>(p);
     t_self = t;
@@ -431,10 +445,15 @@ static void thread_main(void* p) {
     sched::enter(*t);
     call(t->ctx, t->entry);
     // Returning from the entry point is like svcExitThread.
-    std::lock_guard lk(g_k);
-    t->exited = true;
-    notify_thread_exit(*t);
-    sched::leave(*t);
+    std::shared_ptr<KThread> kept;
+    {
+        std::lock_guard lk(g_k);
+        t->exited = true;
+        notify_thread_exit(*t);
+        sched::leave(*t);
+        kept = stop_running(t);
+    }
+    t_self = nullptr;
 }
 
 static std::shared_ptr<KThread> new_thread(uint64_t entry, uint64_t arg, uint64_t sp, int prio, int core) {
@@ -501,7 +520,12 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
                 rc = 0xD001;
                 break;
             }
+            const std::lock_guard lock(g_k);
             const uint64_t old_size = g_heap_size.load(std::memory_order_relaxed);
+            if (size == old_size) {
+                c.x[1] = kHeapBase;
+                break;
+            }
             if (size > old_size) {
                 if (!commit(kHeapBase + old_size, size - old_size)) {
                     rc = 0x10801;  // Horizon: memory resource limit reached
@@ -515,10 +539,9 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             vm_set(kHeapBase, kHeapMax, kMemInaccessible, 0);
             if (size) vm_set(kHeapBase, size, kMemHeap, 3);
             g_heap_size.store(size, std::memory_order_relaxed);
-            if (size != old_size)
-                log("memory: guest heap changed %.2f -> %.2f GiB", double(old_size) / (1ull << 30),
-                    double(size) / (1ull << 30));
             c.x[1] = kHeapBase;
+            log("memory: guest heap changed %.2f -> %.2f GiB", double(old_size) / (1ull << 30),
+                double(size) / (1ull << 30));
             break;
         }
         case 0x02:  // SetMemoryPermission
@@ -526,7 +549,10 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             break;
         case 0x04: {  // MapMemory(dst, src, size): src becomes inaccessible, so a copy behaves the same
             uint64_t dst = c.x[0], src = c.x[1], size = c.x[2];
-            commit(dst, size);
+            if (!commit(dst, size)) {  // (logged): Horizon's answer, not a copy into pages that are not there
+                rc = 0x10801;
+                break;
+            }
             std::memcpy(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(src), size);
             vm_set(dst, size, dst - kStackBase < kStackSize ? kMemStack : kMemAlias, 3);
             break;
@@ -545,7 +571,7 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
         }
         case 0x07:
             log("svcExitProcess");
-            plat::exit_process(0);
+            plat::exit_guest();
         case 0x08: {  // CreateThread(entry x1, arg x2, stack_top x3, prio w4, core w5) -> handle
             auto t = new_thread(c.x[1], c.x[2], c.x[3], int(c.x[4]), int32_t(c.x[5]));
             c.x[1] = t->handle;
@@ -558,8 +584,16 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
                 rc = 0xE401;
                 break;
             }
-            t->started = true;
-            sched::start(*t);  // (a replay: its turn comes after the threads already waiting for one)
+            {
+                std::lock_guard lk(g_k);
+                if (t->started) {
+                    rc = 0xFA01;  // InvalidState
+                    break;
+                }
+                g_running.emplace(t.get(), t);
+                t->started = true;
+                sched::start(*t);  // In a replay the new thread queues after threads already waiting for a turn.
+            }
             plat::start_thread(thread_main, t.get(), 64ull << 20);  // host stack: recompiled calls nest deeply
             break;
         }
@@ -567,11 +601,16 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             {
                 // The lock must be released before the host thread ends: pthread_exit runs no C++ destructors on
                 // macOS, so a lock_guard alive across it would keep the kernel locked for good.
-                std::lock_guard lk(g_k);
-                t_self->exited = true;
-                notify_thread_exit(*t_self);
-                sched::leave(*t_self);
-            }
+                std::shared_ptr<KThread> kept;
+                {
+                    std::lock_guard lk(g_k);
+                    t_self->exited = true;
+                    notify_thread_exit(*t_self);
+                    sched::leave(*t_self);
+                    kept = stop_running(t_self);
+                }
+                t_self = nullptr;
+            }  // (kept goes here: ExitThread and pthread_exit run no destructors)
             plat::exit_thread();
         }
         case 0x0B: {  // SleepThread(ns)
@@ -589,17 +628,17 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
         }
         case 0x0C: {  // GetThreadPriority(handle) -> prio
             auto t = std::dynamic_pointer_cast<KThread>(handle_get(uint32_t(c.x[1])));
-            c.x[1] = t ? t->prio : 44;
+            c.x[1] = t ? t->prio.load(std::memory_order_relaxed) : 44;
             break;
         }
         case 0x0D: {  // SetThreadPriority(handle, prio)
             auto t = std::dynamic_pointer_cast<KThread>(handle_get(uint32_t(c.x[0])));
-            if (t) t->prio = int(c.x[1]);
+            if (t) t->prio.store(int(c.x[1]), std::memory_order_relaxed);
             break;
         }
         case 0x0E: {  // GetThreadCoreMask(handle) -> core, mask
             auto t = std::dynamic_pointer_cast<KThread>(handle_get(uint32_t(c.x[2])));
-            c.x[1] = t ? uint32_t(t->core) : 0;
+            c.x[1] = t ? uint32_t(t->core.load(std::memory_order_relaxed)) : 0;
             c.x[2] = 0xF;
             break;
         }
@@ -607,7 +646,7 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             rc = set_thread_core_mask(uint32_t(c.x[0]), int32_t(c.x[1]), c.x[2]);
             break;
         case 0x10:  // GetCurrentProcessorNumber
-            c.x[0] = t_self ? uint32_t(std::max(t_self->core, 0)) : 0;
+            c.x[0] = t_self ? uint32_t(std::max(t_self->core.load(std::memory_order_relaxed), 0)) : 0;
             return;
         case 0x11: {  // SignalEvent(handle)
             auto e = std::dynamic_pointer_cast<KEvent>(handle_get(uint32_t(c.x[0])));
@@ -699,6 +738,12 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             break;
         }
         case 0x26:  // Break(reason, arg, size)
+            // Bit 31: a notification only (the SDK's diagnostics, nn::ro): the kernel returns, as with no debugger.
+            if (c.x[0] & 0x80000000u) {
+                log("svcBreak(%llx) notification from %s", (unsigned long long)c.x[0], describe(c.x[30]).c_str());
+                c.x[0] = 0;
+                break;
+            }
             if (c.x[2] == 4 && c.x[1]) {
                 uint32_t r = ld<uint32_t>(c.x[1]);
                 log("abort with Result %#x (module %u, description %u)", r, r & 0x1FF, (r >> 9) & 0x1FFF);
@@ -721,7 +766,10 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
         case 0x2A:  // FlushEntireDataCache
             break;
         case 0x2C:  // MapPhysicalMemory(addr, size)
-            commit(c.x[0], c.x[1]);
+            if (!commit(c.x[0], c.x[1])) {  // (logged)
+                rc = 0x10801;
+                break;
+            }
             vm_set(c.x[0], c.x[1], kMemHeap, 3);
             break;
         case 0x2D:  // UnmapPhysicalMemory

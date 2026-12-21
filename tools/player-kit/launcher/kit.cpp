@@ -3,6 +3,7 @@
 // platform_*.cpp's.
 #include "kit.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <fstream>
 #include <atomic>
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <limits>
 #include <mutex>
+#include <set>
 #if defined(_WIN32)
 #include <process.h>
 #else
@@ -125,10 +127,16 @@ Layout layout_of(const fs::path& launcher) {
 }
 
 // A plain relative path that stays inside its folder: never "..", never absolute.
+std::string portable_relative_path(std::string text) {
+    std::replace(text.begin(), text.end(), '\\', '/');
+    return text;
+}
+
 bool inside_relative(std::string_view text) {
-    const fs::path p = from_utf8(text);
+    const fs::path p = from_utf8(portable_relative_path(std::string(text)));
     bool inside = !p.empty() && !p.is_absolute() && !p.has_root_name() && !p.has_root_directory();
-    for (const fs::path& part : p) inside = inside && part != "..";
+    for (const fs::path& part : p)
+        inside = inside && (part.empty() || part == "." || (part != ".." && portable_plain_name(show(part))));
     return inside;
 }
 
@@ -170,6 +178,10 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     k.compiler_path = get("compiler", "toolchain/bin/x86_64-w64-mingw32-clang++.exe");
     k.compiler_args = split_flags(get("compiler_args"), "");
     if (k.compiler_path.empty()) return bad("has an empty compiler path");
+    if (!from_utf8(k.compiler_path).is_absolute()) {
+        k.compiler_path = portable_relative_path(std::move(k.compiler_path));
+        if (!inside_relative(k.compiler_path)) return bad("has a compiler path outside the kit");
+    }
     if (!plain_name(k.game) || k.title.empty() || !plain_name(k.exe) || k.build.empty())
         return bad("is incomplete (it needs game, title, exe and build)");
     if (has("runner_lib")) {
@@ -193,7 +205,7 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
                                               {"crash_report", false, &k.crash_report},
                                               {"ios", true, &k.ios}})
         if (!flag(key, fallback, *into)) return bad("says " + std::string(key) + " = " + get(key) + " (0 or 1)");
-    k.crash_captures = get("crash_captures");
+    k.crash_captures = portable_relative_path(get("crash_captures"));
     if (!k.crash_captures.empty() && !inside_relative(k.crash_captures))
         return bad("says crash_captures = " + k.crash_captures + " (a folder inside the game's data folder)");
     const std::string data_folder = get("data_folder", "user");
@@ -209,6 +221,7 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     if (k.extract_disc_images && k.input != InputKind::Either) return bad("has extract_disc_images = 1, which needs input = either");
     if (k.input != InputKind::Folder) k.input_extensions = split_extensions(get("input_extensions", kDefaultExtensions));
     k.input_noun = get("input_noun", k.input == InputKind::Folder ? "game folder" : "disc");
+    k.build_time = get("build_time", "a few minutes, up to 15 on a slower computer");
     if (k.input_noun.empty()) return bad("has an empty input_noun");
     std::string hint;
     if (k.input == InputKind::Folder) hint = "Choose the folder that holds your " + k.input_noun + ".";
@@ -221,6 +234,10 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     k.input_hint = get("input_hint", hint);
     k.disc_images = split_extensions(get("dolphin_images"));
     if (!k.disc_images.empty() && k.input != InputKind::Folder) return bad("has dolphin_images, which needs input = folder");
+    k.native_images = split_extensions(get("native_images"));
+    for (const std::string& extension : k.native_images)
+        if (std::find(k.disc_images.begin(), k.disc_images.end(), extension) == k.disc_images.end())
+            return bad("has native_images = " + get("native_images") + ", each of which must be in dolphin_images too");
 
     // The commands: identify, the recompiler's steps, the game's arguments.
     k.identify = get("identify", kDefaultIdentify);
@@ -254,12 +271,19 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
             rest.remove_prefix(std::min(end + 1, rest.size()));
             if (item.empty()) continue;
             // Only plain relative paths inside the download: never "..", never absolute.
-            if (inside_relative(item)) out.emplace_back(item);
+            if (inside_relative(item)) out.push_back(portable_relative_path(std::string(item)));
         }
         return out;
     };
     k.old_files = list("old_files");
     k.old_input_files = list("old_input_file");
+    // input_inside (input = folder or either): what the game folder holds, so a choice of something
+    // inside it (the disc's sys folder, its sys/main.dol) is taken for the folder (input_folder_for).
+    k.input_inside = list("input_inside");
+    if (!trim(get("input_inside")).empty()) {
+        if (k.input == InputKind::File) return bad("has input_inside, which needs input = folder or either");
+        if (k.input_inside.empty()) return bad("says input_inside = " + get("input_inside") + " (paths inside the game folder, such as sys/main.dol)");
+    }
     const auto number = [&](std::string_view key, std::uint64_t& into) -> bool {
         if (!has(key)) return true;
         const std::string text = get(key);
@@ -302,15 +326,30 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
         const auto words = expand_command(k, "xcodebuild " + settings, "input");
         if (!words) return bad("has an ios_settings that can't be used (" + words.error() + ")");
         for (auto it = words->begin() + 1; it != words->end(); ++it) {
-            if (it->find('=') == std::string::npos || it->front() == '=') return bad("has an ios_settings that isn't NAME=value (" + *it + ")");
+            const auto equals = it->find('=');
+            const std::string_view name = std::string_view(*it).substr(0, equals);
+            if (equals == std::string::npos || name.empty() || name.front() == '-' || name.find_first_of(" \t\r\n") != std::string_view::npos)
+                return bad("has an ios_settings that isn't NAME=value (" + *it + ")");
             k.ios_settings.push_back(*it);
         }
     }
 
-    std::error_code ec;
-    fs::create_directories(k.user, ec);
-    if (ec) return std::unexpected("Can't make the folder " + show(k.user) + ": " + ec.message());
     return k;
+}
+
+std::expected<std::vector<Kit>, std::string> prepare_data_folders(std::vector<Kit> kits) {
+    for (const Kit& kit : kits) {
+        std::error_code ec;
+        fs::create_directories(long_path(kit.user), ec);
+        if (ec) return std::unexpected("Can't make the folder " + show(kit.user) + ": " + ec.message());
+    }
+    return kits;
+}
+
+std::string game_key(std::string name) {
+    for (char& c : name)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return name;
 }
 
 }  // namespace
@@ -325,7 +364,7 @@ std::expected<std::vector<Kit>, std::string> load_kits(const fs::path& launcher,
     Settings about = parse_settings(*about_text);
     const auto version = read_file(layout.kit / "VERSION", 1024);
     if (!version) return std::unexpected(std::string("This download has no kit/VERSION. Unpack the download again."));
-    const std::string version_text(trim(*version));
+    const std::string version_text(trim(without_utf8_bom(*version)));
     if (version_text.empty() || version_text.find_first_of("\r\n") != std::string::npos || version_text.find('\0') != std::string::npos)
         return std::unexpected(std::string("This download's kit/VERSION must contain one nonempty line."));
 
@@ -336,7 +375,7 @@ std::expected<std::vector<Kit>, std::string> load_kits(const fs::path& launcher,
         auto k = make_kit(launcher, layout, std::move(about), "kit/game.txt", {}, {}, {}, version_text, user);
         if (!k) return std::unexpected(k.error());
         out.push_back(std::move(*k));
-        return out;
+        return prepare_data_folders(std::move(out));
     }
 
     // Several: game.txt names the download (`game`, `title`) and says what
@@ -349,8 +388,10 @@ std::expected<std::vector<Kit>, std::string> load_kits(const fs::path& launcher,
     if (ids.empty()) return bad_kit("has an empty games list");
     Settings shared = about;
     for (const char* key : {"games", "game", "title"}) shared.erase(key);
+    std::set<std::string> definition_ids, data_ids;
     for (const std::string& id : ids) {
         if (!plain_name(id)) return bad_kit("has games = " + games->second + " (plain names, ; between them)");
+        if (!definition_ids.insert(game_key(id)).second) return bad_kit("lists " + id + " more than once");
         const std::string source = "kit/games/" + id + ".txt";
         const fs::path definition = layout.kit / "games" / from_utf8(id + ".txt");
         const auto text = read_file(definition, 1024 * 1024);
@@ -364,13 +405,11 @@ std::expected<std::vector<Kit>, std::string> load_kits(const fs::path& launcher,
         }
         auto k = make_kit(launcher, layout, std::move(mine), source, definition, download, download_title, version_text, user);
         if (!k) return std::unexpected(k.error());
-        for (const Kit& other : out)
-            if (other.game == k->game)
-                return std::unexpected(source + " has the same game as kit/games/" + show(other.definition.stem()) +
-                                       ".txt. Unpack the download again.");
+        if (!data_ids.insert(game_key(k->game)).second)
+            return std::unexpected(source + " has the same game data folder as another title (" + k->game + "). Unpack the download again.");
         out.push_back(std::move(*k));
     }
-    return out;
+    return prepare_data_folders(std::move(out));
 }
 
 std::expected<Kit, std::string> load_kit(const fs::path& launcher) { return load_kit(launcher, {}); }
@@ -386,9 +425,14 @@ std::expected<std::string, std::string> read_file(const fs::path& path) {
 }
 
 std::expected<std::string, std::string> read_file(const fs::path& path, size_t limit) {
+    const auto native = long_path(path);
     std::error_code ec;
-    if (!fs::is_regular_file(path, ec)) return std::unexpected("can't open " + show(path));
-    std::ifstream f(path, std::ios::binary);
+    if (!fs::is_regular_file(native, ec)) return std::unexpected("can't open " + show(path));
+    if (limit != std::numeric_limits<size_t>::max()) {
+        const auto size = fs::file_size(native, ec);
+        if (!ec && size > limit) return std::unexpected(show(path) + " exceeds the size limit");
+    }
+    std::ifstream f(native, std::ios::binary);
     if (!f) return std::unexpected("can't open " + show(path));
     std::string text;
     char buffer[8192];
@@ -400,6 +444,27 @@ std::expected<std::string, std::string> read_file(const fs::path& path, size_t l
     } while (f);
     if (f.bad() || !f.eof()) return std::unexpected("can't read " + show(path));
     return text;
+}
+
+std::optional<fs::path> read_remembered_disc(const Kit& kit) {
+    const auto contents = read_file(kit.disc_file(), 64 * 1024);
+    if (!contents || contents->find('\0') != std::string::npos) return std::nullopt;
+    std::string_view text = without_utf8_bom(*contents);
+    if (trim(text).empty()) return std::nullopt;
+
+    const auto last = text.find_last_not_of("\r\n");
+    if (last + 1 != text.size()) {
+#if !defined(_WIN32)
+        // A native filename may itself end in a line break.
+        const auto exact = from_utf8(text);
+        std::error_code ec;
+        if (fs::exists(exact, ec)) return exact;
+#endif
+        text = text.substr(0, last + 1);
+    }
+    auto path = from_utf8(text);
+    if (path.empty()) return std::nullopt;
+    return path;
 }
 
 std::expected<void, std::string> write_file(const fs::path& path, std::string_view text) {
@@ -415,6 +480,7 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
     for (int attempt = 0; attempt < 32; ++attempt) {
         temporary = path;
         temporary += ".tmp." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1));
+        temporary = long_path(temporary);
 #if defined(_WIN32)
         file = _wfopen(temporary.c_str(), L"wbx");
 #else
@@ -427,13 +493,13 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
     if (std::fclose(file) != 0 || !written) {
         std::error_code ec;
         fs::remove(temporary, ec);
-        return std::unexpected("can't write " + show(temporary));
+        return std::unexpected("can't write " + show(path));  // (not the temporary's \\?\ name)
     }
     // On Windows two simultaneous replacements can contend even when each
     // writer owns a distinct temporary. Serialize publication in this process.
     static std::mutex publish;
     const std::lock_guard guard(publish);
-    if (const auto moved = rename_over(temporary, path); !moved) {
+    if (const auto moved = rename_over(temporary, long_path(path)); !moved) {
         std::error_code ec;
         fs::remove(temporary, ec);
         return std::unexpected("can't write " + show(path) + ": " + moved.error());
@@ -441,15 +507,17 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
     return {};
 }
 
-std::expected<std::string, std::string> sha256_file(const fs::path& path) {
+std::expected<std::string, std::string> sha256_file(const fs::path& path, const std::atomic<bool>* cancel) {
     // In pieces: the compiler and the kit's library are hundreds of MB.
+    const auto native = long_path(path);
     std::error_code ec;
-    if (!fs::is_regular_file(path, ec)) return std::unexpected("can't open " + show(path));
-    std::ifstream f(path, std::ios::binary);
+    if (!fs::is_regular_file(native, ec)) return std::unexpected("can't open " + show(path));
+    std::ifstream f(native, std::ios::binary);
     if (!f) return std::unexpected("can't open " + show(path));
     Sha256 h;
     std::vector<char> buffer(1 << 20);
     while (f) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) return std::unexpected(std::string("The build was stopped."));
         f.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
         const auto got = f.gcount();
         if (got > 0) h.add(std::span(reinterpret_cast<const std::uint8_t*>(buffer.data()), static_cast<std::size_t>(got)));
@@ -460,17 +528,41 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path) {
 
 std::string tail(const fs::path& path, int lines) {
     if (lines <= 0) return {};
+    const auto native = long_path(path);
     std::error_code ec;
-    if (!fs::is_regular_file(path, ec)) return {};
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!fs::is_regular_file(native, ec)) return {};
+    std::ifstream f(native, std::ios::binary | std::ios::ate);
     const auto length = f.tellg();
     if (length < 0) return {};
     const auto bytes = std::min<std::streamoff>(static_cast<std::streamoff>(length), 256 * 1024);
     const auto first = length - bytes;
     std::string text(static_cast<size_t>(bytes), '\0');
     if (!f.seekg(first) || !f.read(text.data(), static_cast<std::streamsize>(text.size()))) return {};
+    if (first != 0) {
+        // The byte window may begin in the middle of a UTF-8 code point.
+        const auto start = std::find_if(text.begin(), text.end(),
+            [](unsigned char ch) { return (ch & 0xc0) != 0x80; });
+        text.erase(text.begin(), start);
+    }
+    // Progress output may use carriage returns alone. Keep line boundaries
+    // and treat CRLF as one newline.
+    size_t written = 0;
+    for (size_t read = 0; read < text.size();) {
+        if (text[read] != '\r') {
+            text[written++] = text[read++];
+            continue;
+        }
+        const size_t start = read++;
+        while (read < text.size() && text[read] == '\r') ++read;
+        // A consumer writing CRLF through a Windows text stream can add
+        // another carriage return to it.
+        if (read < text.size() && text[read] == '\n') continue;
+        std::fill_n(text.begin() + written, read - start, '\n');
+        written += read - start;
+    }
+    text.resize(written);
     std::string_view s = text;
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.remove_suffix(1);
+    while (!s.empty() && s.back() == '\n') s.remove_suffix(1);
     std::size_t at = s.size();
     for (int n = 0; n < lines && at > 0; ++n) {
         const std::size_t nl = s.rfind('\n', at - 1);
@@ -481,9 +573,7 @@ std::string tail(const fs::path& path, int lines) {
         at = nl;
     }
     if (at < s.size() && s[at] == '\n') ++at;
-    std::string out(s.substr(at));
-    std::erase(out, '\r');
-    return out;
+    return std::string(s.substr(at));
 }
 
 }  // namespace qilin::launcher

@@ -9,7 +9,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -51,8 +53,10 @@ struct Fixture {
     std::vector<int16_t> out;
     int channels = 2;
 
-    explicit Fixture(int final_channels = 2, int voices = 8) {
+    explicit Fixture(int final_channels = 2, int voices = 8, int sample_rate = 48000) {
         InitializeAudioRendererParameter(&param);
+        param.sample_rate = sample_rate;
+        param.sample_count = sample_rate / 200;
         param.mix_buffer_count = 24;
         param.sub_mix_count = 4;
         param.voice_count = voices;
@@ -229,8 +233,21 @@ void test_wire_layout() {
     CHECK(GetRequiredBufferSizeForAuxSendReturnBuffer(&p, 3, 2) == ((240 * 3 * 2 * 4 + 0xBF) & ~size_t{0x3F}), "aux size");
     CHECK(GetRequiredBufferSizeForCircularBufferSink(&p, 2, 2, int(wire::SampleFormat::PcmInt16)) == 240 * 2 * 2 * 2,
           "circular size");
+    const auto huge = std::numeric_limits<int>::max();
+    CHECK(GetRequiredBufferSizeForAuxSendReturnBuffer(nullptr, 1, 2) == 0 &&
+              GetRequiredBufferSizeForAuxSendReturnBuffer(&p, -1, 2) == 0 &&
+              GetRequiredBufferSizeForAuxSendReturnBuffer(&p, huge, huge) == 0,
+          "invalid aux buffer shape does not wrap");
+    CHECK(GetRequiredBufferSizeForCircularBufferSink(&p, huge, huge, int(wire::SampleFormat::PcmInt16)) == 0,
+          "overflowing circular buffer shape is rejected");
+    auto invalid = p;
+    invalid.voice_count = invalid.effect_count = invalid.performance_frame_count = huge;
+    CHECK(GetRequiredBufferSizeForPerformanceFrames(invalid) == 0, "oversized performance buffer request is rejected");
+    CHECK(OpenAudioRenderer(nullptr, p, nullptr, 0) != 0 && InitializeAudioRendererConfig(nullptr, p, nullptr, 0) != 0,
+          "audio initialization needs a destination");
     AudioDeviceName names[4];
     CHECK(ListAudioDeviceName(names, 4) == 3 && std::strcmp(names[0].name, "AudioTvOutput") == 0, "device names");
+    CHECK(ListAudioDeviceName(nullptr, 3) == 0, "listing without a destination writes no device names");
     CHECK(GetActiveAudioDeviceChannelCountForOutput() == 2, "channels");
 }
 
@@ -278,6 +295,71 @@ void test_update_roundtrip() {
     std::memcpy(bad.data(), &hb, sizeof hb);
     CHECK(r.request_update(bad, out, {}) == kResultUnsupportedRevision, "revision");
     CHECK(r.request_update(in, std::span<uint8_t>(out.data(), 32), {}) != 0, "short output");
+
+    const auto put = [&](size_t offset, const auto& value) { std::memcpy(in.data() + offset, &value, sizeof value); };
+    const auto resources_at = sizeof h + h.behavior + h.memory_pools;
+    for (uint32_t i = 0; i < channel_resource_count(p); ++i) {
+        wire::ChannelResourceIn channel{};
+        channel.id = i;
+        channel.in_use = 1;
+        channel.mix[0] = 1;
+        put(resources_at + i * sizeof channel, channel);
+    }
+    const auto voices_at = resources_at + h.voice_resources;
+    auto pcm = constant_pcm(960, {4096});
+    wire::VoiceIn voice{};
+    voice.is_new = voice.in_use = 1;
+    voice.play_state = wire::PlayState::Started;
+    voice.sample_format = wire::SampleFormat::PcmInt16;
+    voice.sample_rate = 48000;
+    voice.channel_count = voice.wave_buffer_count = 1;
+    voice.wave_buffer_index = 2;
+    voice.volume = voice.pitch = 1;
+    auto& buffer = voice.wave_buffers[voice.wave_buffer_index];
+    buffer.address = reinterpret_cast<uintptr_t>(pcm.data());
+    buffer.size = pcm.size() * sizeof(int16_t);
+    buffer.end = static_cast<int32_t>(pcm.size());
+    put(voices_at, voice);
+    wire::VoiceIn inactive{};
+    inactive.id = 1;
+    put(voices_at + sizeof voice, inactive);
+    const auto mixes_at = voices_at + h.voices + h.effects;
+    wire::MixIn mix{};
+    mix.in_use = 1;
+    mix.buffer_count = 2;
+    mix.volume = 1.0f;
+    put(mixes_at, mix);
+    wire::SinkIn sink{};
+    sink.in_use = 1;
+    sink.type = wire::SinkType::Device;
+    sink.device.input_count = 2;
+    sink.device.inputs[1] = 1;
+    put(mixes_at + h.mixes, sink);
+    r.start();
+    CHECK(r.request_update(in, out, {}) == 0, "configure the playing voice before a rejected update");
+    std::vector<int16_t> sounds(p.sample_count * 2);
+    r.render(sounds, 2);
+    r.render(sounds, 2);
+    CHECK(sounds[0] == 4096 && sounds[1] == 0, "baseline mono voice through the first channel");
+    const auto previous_answer = out;
+    const auto accepted = r.updates();
+    bad = in;
+    inactive.id = 0;
+    std::memcpy(bad.data() + voices_at, &inactive, sizeof inactive);
+    mix.buffer_count = 5;  // this is representable in a mix but exceeds the renderer's four buffers
+    std::memcpy(bad.data() + mixes_at, &mix, sizeof mix);
+    CHECK(r.request_update(bad, out, {}) == kResultInvalidArgument && out == previous_answer && r.updates() == accepted,
+          "a late invalid mix leaves the answer and update count alone");
+    r.render(sounds, 2);
+    CHECK(sounds[0] == 4096 && sounds[1] == 0, "a rejected update leaves voices and output routing intact");
+    const auto previous_request = in;
+    CHECK(r.request_update(in, in, {}) == kResultInvalidArgument && in == previous_request,
+          "overlapping request and response buffers are refused");
+    CHECK(r.request_update(in, out, out) == kResultInvalidArgument && out == previous_answer,
+          "overlapping response and performance buffers are refused");
+    CHECK(dsp::mixed_pcm16(1e30f) == INT16_MAX && dsp::mixed_pcm16(-1e30f) == INT16_MIN &&
+              dsp::mixed_pcm16(std::numeric_limits<float>::infinity()) == 0,
+          "large finite mixed samples saturate and nonfinite samples become silence");
 }
 
 void test_voice_lifecycle() {
@@ -518,9 +600,12 @@ void test_aux_rings() {
     alignas(64) static uint8_t send[0x4000], ret[0x4000];
     CHECK(size <= sizeof send, "aux size %zu", size);
     AuxType aux{};
+    CHECK(AddAux(&f.config, &aux, &f.final_mix, send, send, size) == kResultInvalidArgument, "aux rings cannot overlap");
+    CHECK(AddAux(&f.config, &aux, &f.final_mix, send + 1, ret, size) == kResultInvalidArgument, "aux ring alignment");
     CHECK(AddAux(&f.config, &aux, &f.final_mix, send, ret, size) == 0, "add aux");
     const int8_t io[2] = {0, 1};
     SetAuxInputOutput(&aux, io, io, 2);
+    SetAuxInputOutput(&aux, nullptr, io, 2);
     CHECK(GetAuxSampleRate(&aux) == 48000 && GetAuxSampleCount(&aux) == int((size - 0x80) / 4), "aux sizes %d",
           GetAuxSampleCount(&aux));
     SetAuxEnabled(&aux, true);
@@ -624,19 +709,51 @@ void test_performance() {
     CHECK(count == 0 && PerformanceInfo_GetTotalProcessingTime(&info) == 0, "empty frame");
     CHECK(!PerformanceInfo_MoveToNextFrame(&info), "one frame");
     PerformanceInfo_Destruct(&info);
+
+    wire::PerformanceFrameHeader first{};
+    first.magic = wire::kPerformanceMagic;
+    first.entry_count = 1;
+    first.next_offset = sizeof first;
+    std::array<uint8_t, 2 * sizeof first + wire::kPerformanceEntrySize> sequential{};
+    std::memcpy(sequential.data(), &first, sizeof first);
+    CHECK(!PerformanceInfo_SetBuffer(&info, sequential.data(), sequential.size()), "a next frame cannot overlap the entries");
+    first.next_offset = sizeof first + wire::kPerformanceEntrySize;
+    std::memcpy(sequential.data(), &first, sizeof first);
+    CHECK(!PerformanceInfo_SetBuffer(&info, sequential.data(), sizeof first), "truncated performance payload");
+    CHECK(PerformanceInfo_SetBuffer(&info, sequential.data(), sequential.size()) &&
+              PerformanceInfo_GetEntries(&info, &count) == sequential.data() + sizeof first && count == 1,
+          "a complete performance entry is readable");
+    CHECK(!PerformanceInfo_MoveToNextFrame(&info) && PerformanceInfo_GetEntries(&info, &count) && count == 1,
+          "a damaged next frame leaves the current cursor readable");
+    wire::PerformanceFrameHeader second{};
+    second.magic = wire::kPerformanceMagic;
+    second.total_processing_time = 7;
+    std::memcpy(sequential.data() + first.next_offset, &second, sizeof second);
+    CHECK(PerformanceInfo_MoveToNextFrame(&info) && PerformanceInfo_GetTotalProcessingTime(&info) == 7 &&
+              !PerformanceInfo_GetEntries(&info, nullptr),
+          "next frame is loaded with its own entries and processing time");
 }
+
+// A clock for the pump that moves only when the test moves it or a wait ends: timings exact under any load.
+struct TestClock : FramePump::Clock {
+    std::chrono::steady_clock::time_point t{std::chrono::seconds(1000)};
+    std::chrono::steady_clock::time_point now() override { return t; }
+    void sleep_until(std::chrono::steady_clock::time_point until) override { t = std::max(t, until); }
+};
 
 void test_pump() {
     size_t frames_out = 0;
     int peak = 0, done = 0, calls = 0;
+    unsigned expected_rate = 48000;
+    std::atomic<int> frames_done{0};  // done, for reading while the pump's thread runs
     FramePump pump(
         [&](const int16_t* pcm, size_t frames, int channels, unsigned rate) {
             calls++;
             frames_out += frames;
             for (size_t k = 0; k < frames * size_t(channels); k++) peak = std::max(peak, int(pcm[k]));
-            CHECK(rate == 48000 && channels == 2, "format %u %d", rate, channels);
+            CHECK(rate == expected_rate && channels == 2, "format %u %d", rate, channels);
         },
-        [&](Renderer&) { done++; });
+        [&](Renderer&) { done++, frames_done++; });
     pump.attach();
     {
         Fixture f;
@@ -651,18 +768,30 @@ void test_pump() {
         f.update();
         CHECK(pump.tick(false) == 1 && pump.tick(false) == 1, "two frames");
         CHECK(frames_out == 480 && done == 2 && peak == 1234, "out %zu done %d peak %d", frames_out, done, peak);
-        // Paced: 20 frames take about 100 ms.
-        const auto t0 = std::chrono::steady_clock::now();
+        // Paced: 20 frames take about 100 ms of the pump's time. Timed on the test's clock (started at the steady
+        // clock's now, so the pump's next frame stays near now when the steady clock is back): on the steady clock a
+        // stall of this thread (a computer busy with builds) pushed it past the bound.
+        TestClock paced;
+        paced.t = std::chrono::steady_clock::now();
+        pump.set_clock(&paced);
+        const auto t0 = paced.now();
         for (int i = 0; i < 20; i++) pump.tick(true);
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const double ms = std::chrono::duration<double, std::milli>(paced.now() - t0).count();
+        pump.set_clock(nullptr);
         CHECK(ms > 80 && ms < 400, "20 frames in %.1f ms", ms);
         StopAudioRenderer(f.handle);
         CHECK(pump.tick(false) == 0, "a stopped renderer is not rendered");
         // Its own thread.
         StartAudioRenderer(f.handle);
         const int before = done;
+        const int before_seen = frames_done.load();
         pump.start();
+        // At least 60 ms, then until it has rendered five frames (about 27 ms' worth) or 30 s have passed: a fixed
+        // 60 ms failed when other builds kept the pump's thread from a core.
         std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+             frames_done.load() - before_seen < 5 && std::chrono::steady_clock::now() < until;)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         pump.stop();
         CHECK(done - before >= 5, "thread rendered %d frames", done - before);
     }
@@ -672,22 +801,63 @@ void test_pump() {
         AudioRendererParameter p;
         InitializeAudioRendererParameter(&p);
         p.execution_mode = 1;
+        p.sample_rate = 32000;
+        p.sample_count = 160;
         AudioRendererHandle h{};
         CHECK(OpenAudioRenderer(&h, p, nullptr, 0) == 0, "open manual");
         StartAudioRenderer(h);
         const int before = calls;
         CHECK(pump.tick(false) == 0, "manual renderers are not pumped");
+        expected_rate = 32000;
         CHECK(ExecuteAudioRendererRendering(h) == 0 && calls == before + 1, "executed");
+        {
+            expected_rate = 48000;
+            Fixture automatic;
+            CHECK(pump.tick(false) == 1 && calls == before + 2,
+                  "a manual renderer cannot set the frame format for automatic renderers");
+        }
         CloseAudioRenderer(h);
     }
+    // Both supported rates use the same five millisecond frame duration.
+    {
+        auto quiet = constant_pcm(640, {700});
+        auto loud = constant_pcm(960, {1100});
+        Fixture slower(2, 8, 32000);
+        Fixture faster;
+        const auto play = [](Fixture& f, const std::vector<int16_t>& pcm) {
+            VoiceType v{};
+            AcquireVoiceSlot(&f.config, &v, f.param.sample_rate, 1, int(wire::SampleFormat::PcmInt16), 0, nullptr, 0);
+            SetVoiceDestination(&f.config, &v, &f.final_mix);
+            SetVoiceMixVolume(&v, &f.final_mix, 1.0f, 0, 0);
+            const WaveBuffer b = wave(pcm.data(), pcm.size() * 2, int(pcm.size()));
+            AppendWaveBuffer(&v, &b);
+            SetVoicePlayState(&v, PlayState_Start);
+            f.update();
+        };
+        play(slower, quiet);
+        play(faster, loud);
+        {
+            FramePump second(nullptr, nullptr);
+            second.attach();
+            CHECK(second.tick(false) == 0, "another pump cannot take over the active listener");
+        }
+        expected_rate = 48000;
+        const size_t before_frames = frames_out;
+        const int before_done = done;
+        peak = 0;
+        const int rendered = pump.tick(false);
+        CHECK(rendered == 2 && done == before_done + 2 && frames_out == before_frames + 240 && peak > 1700 && peak <= 1800,
+              "32 and 48 kHz renderers mixed: %d rendered, %d events, %zu samples, peak %d",
+              rendered, done - before_done, frames_out - before_frames, peak);
+        peak = 0;
+        CHECK(pump.tick(false) == 2 && peak == 1800, "both rates retain their amplitudes after the initial gain ramp");
+        StopAudioRenderer(faster.handle);
+        expected_rate = 32000;
+        peak = 0;
+        CHECK(pump.tick(false) == 1 && done == before_done + 5 && frames_out == before_frames + 640 && peak == 700,
+              "when the 48 kHz renderer stops, the 32 kHz renderer keeps playing at its own rate");
+    }
 }
-
-// A clock for the pump that moves only when the test moves it or a wait ends: timings exact under any load.
-struct TestClock : FramePump::Clock {
-    std::chrono::steady_clock::time_point t{std::chrono::seconds(1000)};
-    std::chrono::steady_clock::time_point now() override { return t; }
-    void sleep_until(std::chrono::steady_clock::time_point until) override { t = std::max(t, until); }
-};
 
 // Held up past kResync, the pump gives the missed frames up, renders the lead at once (the output has run dry), then
 // goes on at the frame rate; a shorter hold-up is made up in full. A priority scope is harmless where refused.
@@ -726,6 +896,22 @@ void test_pump_resync() {
     const int no_lead = burst_after(250);
     CHECK(no_lead == 1, "no lead: %d frames at once", no_lead);
     CHECK(calls > 0, "rendered");
+
+    pump.take_stats();
+    pump.set_lead(std::chrono::milliseconds(40));
+    pump.set_paused(true);
+    const int before_pause = calls;
+    clock.t += std::chrono::seconds(1);
+    CHECK(pump.tick(false) == 0 && calls == before_pause, "no automatic audio frames are rendered while paused");
+    pump.start();
+    pump.stop();
+    CHECK(calls == before_pause, "a paused audio worker stops without rendering");
+    pump.set_paused(false);
+    const auto resumed_at = clock.t;
+    CHECK(pump.tick(true) == 1 && calls == before_pause + 1 && clock.t == resumed_at, "audio restarts immediately");
+    CHECK(pump.tick(true) == 1 && clock.t == resumed_at + std::chrono::milliseconds(5),
+          "audio resumes on its normal cadence without rendering the pause");
+    CHECK(pump.take_stats().resyncs == 0, "the mixer does not treat a pause as an underrun");
     {
         const AudioPriorityScope boost;  // raised (or refused) and put back without harm
     }
@@ -787,14 +973,28 @@ void test_stream_blocks() {
 
 // TOAD_AUDIO_CAPTURE's writer: the header and the samples, little-endian.
 void test_wav() {
-    const std::string path = (std::filesystem::temp_directory_path() / "toad_audio_test.wav").string();
+    const auto name = std::filesystem::path(u8"toad_audio_日本_");
+    auto path = std::filesystem::temp_directory_path() / name;
+    path += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".wav";
     {
         WavWriter w;
-        CHECK(w.open(path, 48000, 2), "open %s", path.c_str());
+        const bool opened = w.open(path, 48000, 2);
+        CHECK(opened, "open native WAV output");
+        if (!opened) return;
         const int16_t pcm[] = {1, -2, 300, -32768, 32767, 0};
-        w.write(pcm, 3);
+        CHECK(w.write(pcm, 2), "write two complete frames");
+        CHECK(!w.open(path, 0, 2) && w.is_open() && w.rate() == 48000, "invalid format preserves an active recording");
+        CHECK(!w.open(path / "nested.wav", 44100, 1) && w.is_open() && w.channels() == 2,
+              "a failed open of another file keeps the active recording");
+        CHECK(!w.open(path.parent_path(), 44100, 1) && w.is_open(), "a directory is refused before changing recordings");
+        CHECK(!w.write(nullptr, 1) && w.is_open(), "invalid samples preserve the recording");
+        CHECK(w.write(pcm + 4, 1), "write the last frame");
         CHECK(w.frames() == 3, "frames %llu", static_cast<unsigned long long>(w.frames()));
+        CHECK(w.close() && w.close() && !w.write(pcm, 1), "close flushes the WAV and can be repeated");
     }
+    WavWriter invalid;
+    CHECK(!invalid.open(path, 48000, 32768), "block width fits its 16-bit field");
+    CHECK(!invalid.open(path, UINT32_MAX, 2), "byte rate fits its 32-bit field");
     std::ifstream f(path, std::ios::binary);
     std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     f.close();
@@ -802,17 +1002,54 @@ void test_wav() {
     auto u32 = [&](size_t at) { return uint32_t(b[at]) | uint32_t(b[at + 1]) << 8 | uint32_t(b[at + 2]) << 16 | uint32_t(b[at + 3]) << 24; };
     auto u16 = [&](size_t at) { return uint16_t(b[at] | b[at + 1] << 8); };
     CHECK(b.size() == 44 + 12, "size %zu", b.size());
+    if (b.size() != 44 + 12) return;
     CHECK(std::memcmp(b.data(), "RIFF", 4) == 0 && std::memcmp(b.data() + 8, "WAVEfmt ", 8) == 0, "magic");
     CHECK(u32(4) == 36 + 12 && u32(16) == 16 && u16(20) == 1 && u16(22) == 2, "riff/fmt");
     CHECK(u32(24) == 48000 && u32(28) == 48000 * 4 && u16(32) == 4 && u16(34) == 16, "rate/block");
     CHECK(std::memcmp(b.data() + 36, "data", 4) == 0 && u32(40) == 12, "data size %u", u32(40));
     CHECK(int16_t(u16(44)) == 1 && int16_t(u16(46)) == -2 && int16_t(u16(50)) == -32768 && int16_t(u16(52)) == 32767,
           "samples");
+    {
+        WavWriter w;
+        const int16_t pcm[] = {1, 2};
+        CHECK(w.open(path, 48000, 1), "open the first recording");
+        w.write(pcm, 2);
+        CHECK(w.open(path, 44100, 1) && w.frames() == 0, "reopening the same WAV starts a new recording");
+        w.write(pcm, 1);
+    }
+    CHECK(std::filesystem::file_size(path) == 46, "the replacement header and samples use the new recording's length");
+    std::filesystem::remove(path);
 }
 
 // A paced pump (a replay): frames up to the guest's time only, each after the client's update of the one before,
 // and the host's clock while the guest's time stands still.
 void test_paced_pump() {
+    {
+        TestClock clock;
+        FramePump idle(nullptr, nullptr);
+        idle.set_clock(&clock);
+        idle.set_pace([] { return 1.0; });
+        CHECK(idle.tick(true) == 0 && idle.take_stats().paced == 0, "idle audio does not use guest-paced samples");
+    }
+    {
+        TestClock clock;
+        double elapsed = 0.005;
+        FramePump switching(nullptr, nullptr);
+        switching.set_clock(&clock);
+        switching.set_pace([&] { return elapsed; });
+        switching.attach();
+        {
+            Fixture at_48k;
+            CHECK(switching.tick(true) == 1, "a 48 kHz frame uses five milliseconds of guest time");
+        }
+        elapsed += 0.005;
+        {
+            Fixture at_32k(2, 8, 32000);
+            CHECK(switching.tick(true) == 1, "a 32 kHz frame uses the next five milliseconds of guest time");
+        }
+        const auto stats = switching.take_stats();
+        CHECK(stats.paced == 2 && stats.stalled == 0, "guest audio stays paced when the sample rate changes");
+    }
     int done = 0;
     FramePump pump([](const int16_t*, size_t, int, unsigned) {}, [&](Renderer&) { done++; });
     pump.attach();
@@ -863,6 +1100,76 @@ void test_paced_pump() {
 
 // Hurried (a game thread waits for its sound thread): frames come as soon as the client has answered the one before,
 // up to kHurryAhead ahead of their time or of the guest's; unanswered, a frame keeps its time; the clock keeps its count.
+void test_pump_lifecycle() {
+    using namespace std::chrono;
+    {
+        TestClock clock;
+        clock.t = steady_clock::time_point{};
+        FramePump pump(nullptr, nullptr);
+        pump.set_clock(&clock);
+        pump.set_pace([&] {
+            return clock.t.time_since_epoch() < milliseconds(100) ? std::numeric_limits<double>::quiet_NaN() : 1.0;
+        }, milliseconds(5));
+        pump.attach();
+        Fixture f;
+        f.update();
+        CHECK(pump.tick(true) == 1 && pump.take_stats().stalled == 1 && clock.t.time_since_epoch() < milliseconds(20),
+              "invalid guest time falls back to the host clock instead of postponing playback indefinitely");
+    }
+
+    FramePump pump(nullptr, nullptr);
+    const auto restart = [&] {
+        for (int i = 0; i < 20; ++i) {
+            pump.start();
+            std::this_thread::yield();
+            pump.stop();
+        }
+    };
+    std::thread first(restart), second(restart);
+    first.join();
+    second.join();
+    pump.start();
+    pump.stop();
+
+    struct BlockingListener : RendererListener {
+        std::promise<void> in_callback;
+        std::promise<void> release;
+        void opened(Renderer&, bool) override {
+            in_callback.set_value();
+            release.get_future().wait();
+        }
+        void closing(Renderer&) override {}
+        void rendered(Renderer&, const int16_t*, size_t, int) override {}
+    } listener;
+    set_renderer_listener(&listener);
+    AudioRendererParameter p;
+    InitializeAudioRendererParameter(&p);
+    p.mix_buffer_count = 2;
+    p.voice_count = p.sink_count = 1;
+    AudioRendererHandle handle{};
+    auto open = std::async(std::launch::async, [&] { return OpenAudioRenderer(&handle, p, nullptr, 0); });
+    auto inside = listener.in_callback.get_future();
+    const bool opened = inside.wait_for(seconds(3)) == std::future_status::ready;
+    CHECK(opened, "renderer entered the opening callback");
+    if (opened) {
+        std::promise<void> removing;
+        auto remove = std::async(std::launch::async, [&] {
+            removing.set_value();
+            return replace_renderer_listener(&listener, nullptr);
+        });
+        removing.get_future().wait();
+        CHECK(remove.wait_for(milliseconds(20)) == std::future_status::timeout, "listener removal waits for callbacks");
+        listener.release.set_value();
+        CHECK(remove.get(), "remove the listener when its callback exits");
+    } else {
+        listener.release.set_value();
+        set_renderer_listener(nullptr);
+    }
+    CHECK(open.get() == 0, "renderer opens while its listener is removed");
+    CloseAudioRenderer(handle);
+    CloseAudioRenderer(handle);
+}
+
 void test_pump_hurry() {
     using ms = std::chrono::milliseconds;
     TestClock clock;
@@ -935,6 +1242,7 @@ const Test kTests[] = {
     {"stream_blocks", test_stream_blocks},
     {"wav", test_wav},
     {"paced_pump", test_paced_pump},
+    {"pump_lifecycle", test_pump_lifecycle},
     {"pump_hurry", test_pump_hurry},
 };
 

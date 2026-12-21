@@ -5,9 +5,10 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
-#include <deque>
+#include <optional>
 #include <vector>
 
+#include <nx/guest_buffer.hpp>
 #include <nx/runtime.h>
 
 #include "state.hpp"
@@ -20,29 +21,47 @@ using qilin::host::PadState;
 
 template <typename T>
 T* guest(uint64_t a) { return reinterpret_cast<T*>(a); }
-uint32_t id_at(uint64_t a) { return a ? ld<uint32_t>(a) : ~0u; }
+uint32_t id_at(uint64_t a) { return guest_buffer_fits(a, sizeof(uint32_t)) ? ld<uint32_t>(a) : ~0u; }
 
 // ---- Npad --------------------------------------------------------------------------------------------------------
 
 constexpr uint32_t kAllStyles = kStyleFullKey | kStyleHandheld | kStyleJoyDual | kStyleJoyLeft | kStyleJoyRight;
 
+template <typename T, size_t Capacity>
+struct SampleHistory {
+    std::array<T, Capacity> entries{};
+    size_t first = 0;
+    size_t count = 0;
+
+    void push_front(const T& entry) {
+        first = first == 0 ? Capacity - 1 : first - 1;
+        entries[first] = entry;
+        if (count < Capacity) ++count;
+    }
+
+    size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+    void clear() { first = count = 0; }
+    T& front() { return entries[first]; }
+    const T& operator[](size_t index) const { return entries[(first + index) % Capacity]; }
+};
+
 struct Sample {
-    int64_t sampling = 0;
+    NpadState state{};
     uint32_t style = 0;  // the style it was connected as (0: not connected)
-    PadState pad{};
 };
 
 struct Npad {
     NpadJoyAssignmentMode assignment = NpadJoyAssignmentMode::Dual;
     NpadJoyDeviceType single_device = NpadJoyDeviceType::Right;
     bool disconnected = false;  // DisconnectNpad: until a button is pressed
-    std::deque<Sample> history;  // newest first
+    SampleHistory<Sample, kNpadStateCountMax> history;
     int64_t sampling = 0;
 };
 
 struct NpadGlobals {
     uint32_t supported_styles = kAllStyles;
-    std::vector<uint32_t> supported_ids;  // empty: all
+    uint32_t supported_slots = (1u << kIdSlots) - 1;
     NpadJoyHoldType hold = NpadJoyHoldType::Vertical;
     std::array<Npad, kIdSlots> npads{};
     int64_t debug_sampling = 0;
@@ -50,17 +69,12 @@ struct NpadGlobals {
 NpadGlobals g_npad;
 std::atomic<uint64_t> g_first_player_buttons{0};
 
-bool id_supported(uint32_t id) {
-    const auto& ids = g_npad.supported_ids;
-    return ids.empty() || std::find(ids.begin(), ids.end(), id) != ids.end();
-}
-
 uint32_t style_of_slot(int slot) {
-    if (slot < 0) return 0;
+    if (slot < 0 || slot >= kIdSlots) return 0;
     const uint32_t id = slot_id(slot);
     const int player = player_of_slot(slot);
     const Npad& n = g_npad.npads[size_t(slot)];
-    if (player < 0 || !id_supported(id) || n.disconnected || !connected(player)) return 0;
+    if (player < 0 || (g_npad.supported_slots & (1u << slot)) == 0 || n.disconnected || !connected(player)) return 0;
     const uint32_t sup = g_npad.supported_styles;
     if (id == kNpadHandheld) return sup & kStyleHandheld;
     if (n.assignment == NpadJoyAssignmentMode::Single) {
@@ -85,18 +99,6 @@ uint32_t attributes_for(uint32_t style) {
     }
 }
 
-NpadState to_state(const Sample& s, uint32_t style) {
-    NpadState out{};
-    out.sampling_number = s.sampling;
-    if (s.style != style || style == 0) return out;
-    const NpadInput in = map_pad(s.pad, style, g_npad.hold, cfg().by_position);
-    out.buttons = in.buttons;
-    out.left = in.left;
-    out.right = in.right;
-    out.attributes = attributes_for(style);
-    return out;
-}
-
 // A new sample for an npad id: the controller as it is now.
 void sample(int slot) {
     Npad& n = g_npad.npads[size_t(slot)];
@@ -104,22 +106,27 @@ void sample(int slot) {
     PadState pad = poll_pad(player);
     if (n.disconnected && pad.buttons) n.disconnected = false;  // a button press connects it again
     Sample s;
-    s.sampling = ++n.sampling;
+    s.state.sampling_number = ++n.sampling;
     s.style = style_of_slot(slot);
-    s.pad = pad;
+    if (s.style) {
+        const NpadInput input = map_pad(pad, s.style, g_npad.hold, cfg().by_position);
+        s.state.buttons = input.buttons;
+        s.state.left = input.left;
+        s.state.right = input.right;
+        s.state.attributes = attributes_for(s.style);
+    }
     n.history.push_front(s);
-    while (n.history.size() > size_t(kNpadStateCountMax)) n.history.pop_back();
 }
 
 // GetNpadStates(State* out, int count, const NpadIdType& id) -> int: newest first, up to the count asked for.
 template <uint32_t Style>
 void GetNpadStates(CPU& c) {
     const uint64_t out = c.x[0];
-    const int count = int(c.x[1]);
+    const int count = std::min(int(c.x[1]), int(kNpadStateCountMax));
     const uint32_t id = id_at(c.x[2]);
     std::lock_guard lk(lock());
     const int slot = id_slot(id);
-    if (!out || count < 1 || slot < 0) {
+    if (count < 1 || slot < 0 || !guest_buffer_fits(out, uint64_t(count) * sizeof(NpadState))) {
         c.x[0] = 0;
         return;
     }
@@ -127,11 +134,18 @@ void GetNpadStates(CPU& c) {
     const Npad& n = g_npad.npads[size_t(slot)];
     const int written = std::min(count, int(n.history.size()));
     for (int k = 0; k < written; ++k) {
-        const NpadState st = to_state(n.history[size_t(k)], Style);
-        std::memcpy(guest<NpadState>(out) + k, &st, sizeof st);
+        const Sample& entry = n.history[size_t(k)];
+        if (entry.style == Style) {
+            std::memcpy(guest<NpadState>(out) + k, &entry.state, sizeof(NpadState));
+        } else {
+            NpadState unavailable{};
+            unavailable.sampling_number = entry.state.sampling_number;
+            std::memcpy(guest<NpadState>(out) + k, &unavailable, sizeof(NpadState));
+        }
     }
-    if (player_of_slot(slot) == 0 && n.history.front().style == Style)
-        g_first_player_buttons.store(to_state(n.history.front(), Style).buttons, std::memory_order_relaxed);
+    const Sample& newest = n.history[0];
+    if (player_of_slot(slot) == 0 && (newest.style == Style || newest.style == 0))
+        g_first_player_buttons.store(newest.state.buttons, std::memory_order_relaxed);
     c.x[0] = uint64_t(written);
 }
 
@@ -162,10 +176,14 @@ void GetSupportedNpadStyleSet(CPU& c) {
 }
 void SetSupportedNpadIdType(CPU& c) {  // (const NpadIdType* ids, size_t count)
     std::lock_guard lk(lock());
-    g_npad.supported_ids.clear();
     const uint64_t ids = c.x[0];
-    const uint64_t count = std::min<uint64_t>(c.x[1], 16);
-    for (uint64_t k = 0; ids && k < count; ++k) g_npad.supported_ids.push_back(ld<uint32_t>(ids + 4 * k));
+    const uint64_t count = ids ? std::min<uint64_t>(c.x[1], 16) : 0;
+    if (!guest_buffer_fits(ids, count * sizeof(uint32_t))) return;
+    g_npad.supported_slots = count ? 0 : (1u << kIdSlots) - 1;
+    for (uint64_t k = 0; k < count; ++k) {
+        const int slot = id_slot(ld<uint32_t>(ids + 4 * k));
+        if (slot >= 0) g_npad.supported_slots |= 1u << slot;
+    }
 }
 void SetNpadJoyHoldType(CPU& c) {
     std::lock_guard lk(lock());
@@ -213,13 +231,26 @@ void MergeSingleJoyAsDualJoy(CPU& c) {  // (const NpadIdType& a, const NpadIdTyp
 }
 void SwapNpadAssignment(CPU& c) {  // (const NpadIdType&, const NpadIdType&)
     std::lock_guard lk(lock());
-    swap_slots(id_slot(id_at(c.x[0])), id_slot(id_at(c.x[1])));
+    const int a = id_slot(id_at(c.x[0])), b = id_slot(id_at(c.x[1]));
+    if (a >= 0 && b >= 0 && a != b) {
+        stop_player_vibration(player_of_slot(a));
+        stop_player_vibration(player_of_slot(b));
+        if (player_of_slot(a) == 0 || player_of_slot(b) == 0)
+            g_first_player_buttons.store(0, std::memory_order_relaxed);
+        g_npad.npads[size_t(a)].history.clear();
+        g_npad.npads[size_t(b)].history.clear();
+        swap_slots(a, b);
+    }
     c.x[0] = kResultSuccess;
 }
 void DisconnectNpad(CPU& c) {
     std::lock_guard lk(lock());
     const int slot = id_slot(id_at(c.x[0]));
-    if (slot >= 0) g_npad.npads[size_t(slot)].disconnected = true;
+    if (slot >= 0) {
+        g_npad.npads[size_t(slot)].disconnected = true;
+        stop_player_vibration(player_of_slot(slot));
+    }
+    if (player_of_slot(slot) == 0) g_first_player_buttons.store(0, std::memory_order_relaxed);
 }
 
 constexpr uint32_t rgb(uint32_t v) {  // 0xRRGGBB to Color4u8 (R, G, B, A in memory order)
@@ -234,14 +265,14 @@ void GetNpadControllerColor(CPU& c) {  // (NpadControllerColor* left, NpadContro
     }
     NpadControllerColor left{rgb(0x0AB9E6), rgb(0x001E1E)}, right{rgb(0xFF3C28), rgb(0x1E0A0A)};
     if (style == kStyleFullKey) left = right = {rgb(0x2D2D2D), rgb(0xE6E6E6)};
-    if (c.x[0]) std::memcpy(guest<void>(c.x[0]), &left, sizeof left);
-    if (c.x[1]) std::memcpy(guest<void>(c.x[1]), &right, sizeof right);
+    if (guest_buffer_fits(c.x[0], sizeof left)) std::memcpy(guest<void>(c.x[0]), &left, sizeof left);
+    if (guest_buffer_fits(c.x[1], sizeof right)) std::memcpy(guest<void>(c.x[1]), &right, sizeof right);
     c.x[0] = kResultSuccess;
 }
 
 void GetDebugPadState(CPU& c) {  // (DebugPadState*): there's none
     std::lock_guard lk(lock());
-    if (c.x[0]) {
+    if (guest_buffer_fits(c.x[0], sizeof(DebugPadState))) {
         DebugPadState s{};
         s.sampling_number = ++g_npad.debug_sampling;
         std::memcpy(guest<void>(c.x[0]), &s, sizeof s);
@@ -250,7 +281,7 @@ void GetDebugPadState(CPU& c) {  // (DebugPadState*): there's none
 
 void ControllerSupportArgSetDefault(CPU& c) {  // ControllerSupportArg::SetDefault(this)
     const uint64_t arg = c.x[0];
-    if (!arg) return;
+    if (!guest_buffer_fits(arg, kControllerSupportArgSize)) return;
     std::memset(guest<void>(arg), 0, kControllerSupportArgSize);
     const uint8_t head[5] = {0, 4, 1, 1, 1};  // players min 0, max 4; take over, left justify, permit dual
     std::memcpy(guest<void>(arg), head, sizeof head);
@@ -261,23 +292,29 @@ void ControllerSupportArgSetDefault(CPU& c) {  // ControllerSupportArg::SetDefau
 // back to one player. (ControllerSupportArg: players min, max, take over, left justify, permit pair, single mode.)
 void ShowControllerSupport(CPU& c) {  // (ControllerSupportResultInfo*, const ControllerSupportArg&) -> Result
     std::lock_guard lk(lock());
-    int min = c.x[1] ? int(ld<int8_t>(c.x[1])) : 0;
-    int max = c.x[1] ? int(ld<int8_t>(c.x[1] + 1)) : 4;
+    const bool specified = guest_buffer_fits(c.x[1], 2);
+    int min = specified ? int(ld<int8_t>(c.x[1])) : 0;
+    int max = specified ? int(ld<int8_t>(c.x[1] + 1)) : 4;
     max = std::clamp(max, 1, 4);
     min = std::clamp(min, 0, max);
     set_wanted(std::max(players_wanted(), min));  // (the keyboard split counts)
-    int count = 1;
-    while (count < max && connected(count)) ++count;
+    int count = 0;
+    uint32_t selected = kNpadNo1;
+    for (int player = 0; player < kPlayers && count < max; ++player) {
+        const int slot = slot_of_player(player);
+        if (!style_of_slot(slot)) continue;
+        if (count++ == 0) selected = slot_id(slot);
+    }
     if (count < min) {
         nx::log("hid: controller support: %d player(s) wanted, %d there: cancelled", min, count);
         set_wanted(players_wanted());
         c.x[0] = kResultControllerSupportCanceled;
         return;
     }
-    if (c.x[0]) {
+    if (guest_buffer_fits(c.x[0], sizeof(ControllerSupportResultInfo))) {
         ControllerSupportResultInfo r{};
         r.player_count = int8_t(count);
-        r.selected_id = first_player_id();
+        r.selected_id = selected;
         std::memcpy(guest<void>(c.x[0]), &r, sizeof r);
     }
     nx::log("hid: controller support: %d player(s)%s", count, split_on() ? " (the keyboard is player one)" : "");
@@ -286,59 +323,59 @@ void ShowControllerSupport(CPU& c) {  // (ControllerSupportResultInfo*, const Co
 
 // ---- Touch screen ------------------------------------------------------------------------------------------------
 
+enum class TouchInput { None, Finger, Stick, Mouse };
+
 struct Touch {
     int64_t sampling = 0;
-    bool down = false;
-    bool mouse_down = false;  // the mouse's left button went down on the picture and is still held
+    TouchInput input = TouchInput::None;
     uint64_t last_ns = 0;
 };
 Touch g_touch;
 
+bool accepts_touch(TouchInput input, float x, float y) {
+    if (!std::isfinite(x) || !std::isfinite(y)) return false;
+    int32_t px, py;
+    return g_touch.input == input || touch_point(x, y, px, py);
+}
+
 // Where the touch screen is touched now, in screen units.
-bool touching(float& x, float& y) {
+TouchInput touching(float& x, float& y) {
     PadSource* src = source();
-    if (src && src->touch(x, y)) return true;
+    if (src && !src->focused()) return TouchInput::None;
+    if (src && src->touch(x, y) && accepts_touch(TouchInput::Finger, x, y))
+        return TouchInput::Finger;
     poll_pad(0);  // the stick pointer's button
     const Pointer& p = pointer();
     if (p.on && p.touching && cfg().handheld) {
         x = p.x;
         y = p.y;
-        return true;
+        return TouchInput::Stick;
     }
-    float mx, my;
     bool left = false, right = false;
-    const bool mouse = src && src->focused() && src->mouse(mx, my, left, right);
-    if (!mouse || !left) {
-        g_touch.mouse_down = false;
-        return false;
-    }
-    int32_t px, py;
-    if (!g_touch.mouse_down && !touch_point(mx, my, px, py)) return false;  // a press off the picture
-    g_touch.mouse_down = true;
-    x = mx;
-    y = my;
-    return true;
+    if (src && src->mouse(x, y, left, right) && left && accepts_touch(TouchInput::Mouse, x, y))
+        return TouchInput::Mouse;
+    return TouchInput::None;
 }
 
 void GetTouchScreenState1(CPU& c) {  // GetTouchScreenState<1>(TouchScreenState<1>*)
     std::lock_guard lk(lock());
-    if (!c.x[0]) return;
+    if (!guest_buffer_fits(c.x[0], sizeof(TouchScreenState<1>))) return;
     TouchScreenState<1> s{};
     s.sampling_number = ++g_touch.sampling;
     const uint64_t now = now_ns();
     float x, y;
-    if (touching(x, y)) {
+    const TouchInput input = touching(x, y);
+    if (input != TouchInput::None) {
         TouchState& t = s.touches[0];
         touch_point(x, y, t.x, t.y);
-        t.delta_time = g_touch.last_ns ? int64_t(now - g_touch.last_ns) : 0;
-        t.attributes = g_touch.down ? 0u : uint32_t(kTouchStart);
+        const bool continuing = g_touch.input == input;
+        t.delta_time = continuing ? int64_t(now - g_touch.last_ns) : 0;
+        t.attributes = continuing ? 0u : uint32_t(kTouchStart);
         t.finger_id = 0;
         t.diameter_x = t.diameter_y = 15;
         s.count = 1;
-        g_touch.down = true;
-    } else {
-        g_touch.down = false;
     }
+    g_touch.input = input;
     g_touch.last_ns = now;
     std::memcpy(guest<void>(c.x[0]), &s, sizeof s);
 }
@@ -347,9 +384,12 @@ void GetTouchScreenState1(CPU& c) {  // GetTouchScreenState<1>(TouchScreenState<
 
 struct Motion {
     MotionFusion fusion;
-    std::deque<SixAxisSensorState> history;  // newest first
+    SampleHistory<SixAxisSensorState, kSixAxisStateCountMax> history;
+    std::vector<qilin::host::MotionReading> readings;
+    int host = -1;
     int64_t sampling = 0;
-    uint64_t last_reading_ns = 0;  // the host's clock, for its readings' intervals
+    std::optional<uint64_t> last_reading_ns;  // the host's clock, for its readings' intervals
+    uint32_t device = 0;
     uint64_t last_push_ns = 0;     // ours
     bool mouse_held = false;
     float mouse_x = 0, mouse_y = 0;
@@ -359,7 +399,7 @@ struct Motion {
 std::array<Motion, kPlayers> g_motion;
 int64_t g_seven_sampling = 0;
 
-void push(Motion& m, int player, const MotionSample& s, float dt, bool real_accel) {
+void push(Motion& m, const MotionSample& s, float dt, bool real_accel, bool attached) {
     m.fusion.update(s, dt, real_accel);
     SixAxisSensorState st{};
     st.delta_time_ns = std::llround(double(dt) * 1e9);
@@ -368,9 +408,8 @@ void push(Motion& m, int player, const MotionSample& s, float dt, bool real_acce
     st.angular_velocity = s.angular_velocity;
     st.angle = m.fusion.angle();
     m.fusion.direction(st.direction);
-    st.attributes = connected(player) ? 1u : 0u;
+    st.attributes = attached ? 1u : 0u;
     m.history.push_front(st);
-    while (m.history.size() > size_t(kSixAxisStateCountMax)) m.history.pop_back();
 }
 
 // New samples for a player: the controller's readings, else (no motion sensors) the mouse or the stick pointer
@@ -380,22 +419,50 @@ void update_motion(int player) {
     PadSource* src = source();
     const uint64_t now = now_ns();
     const int host = host_of(player);
-    std::vector<qilin::host::MotionReading> readings;
-    if (src && host >= 0) readings = src->take_motion(host);
-    if (!cfg().motion) readings.clear();
+    if (m.host != host) {
+        m.host = host;
+        m.last_reading_ns.reset();
+        m.mouse_held = false;
+    }
+    auto& readings = m.readings;
+    if (src && host >= 0) src->drain_motion(host, readings);
+    else readings.clear();
+    const bool focused = !src || src->focused();
+    if (!cfg().motion || !focused) readings.clear();
     if (!readings.empty()) {
-        m.real = true;
+        const bool attached = connected(player);
+        bool sampled = false;
+        const auto finite = [](const float (&axis)[3]) {
+            return std::ranges::all_of(axis, [](float value) { return std::isfinite(value); });
+        };
         for (const auto& r : readings) {
-            float dt = m.last_reading_ns && r.ns > m.last_reading_ns ? float(double(r.ns - m.last_reading_ns) * 1e-9) : 0.005f;
-            dt = std::clamp(dt, 0.0005f, 0.1f);
+            if (!finite(r.accel) || !finite(r.gyro)) continue;
+            if (r.device && r.device != m.device) {
+                m.device = r.device;
+                m.last_reading_ns.reset();
+                m.fusion.reset();
+                m.history.clear();
+            }
+            if (m.last_reading_ns && r.ns <= *m.last_reading_ns) continue;
+            const float dt = m.last_reading_ns ? float(double(r.ns - *m.last_reading_ns) * 1e-9) : 0.005f;
             m.last_reading_ns = r.ns;
-            push(m, player, from_host(r), dt, true);
+            push(m, from_host(r), std::clamp(dt, 0.0005f, 0.1f), true, attached);
+            sampled = true;
         }
-        m.last_push_ns = now;
-        return;
+        if (sampled) {
+            m.real = true;
+            m.mouse_held = false;
+            m.last_push_ns = now;
+            return;
+        }
     }
     const qilin::host::PadState pad = poll_pad(player);
     const bool sensors = src && cfg().motion && host >= 0 && pad.motion;
+    if (sensors && !m.last_push_ns) {
+        m.last_push_ns = now;
+        return;
+    }
+    if (!sensors) m.last_reading_ns.reset();
     const uint64_t since = m.last_push_ns ? now - m.last_push_ns : 5'000'000;
     if (sensors && since < 50'000'000) return;  // the controller's next readings are on their way
     if (since < 4'000'000) return;              // already sampled this frame (both Joy-Con's handles)
@@ -410,14 +477,15 @@ void update_motion(int player) {
         const float k = cfg().stick_motion_turns;
         s.angular_velocity = {pad.right_y * k, 0.0f, -pad.right_x * k};
     }
-    if (player == 0 && s.angular_velocity.x == 0 && s.angular_velocity.z == 0) {
+    if (!sensors && focused && player == 0 && s.angular_velocity.x == 0 && s.angular_velocity.z == 0) {
         const Pointer& p = pointer();
         if (p.on && !cfg().handheld) {
+            m.mouse_held = false;
             s.angular_velocity = {p.turn_x, 0.0f, p.turn_z};
-        } else if (cfg().mouse_gyro && src && src->focused()) {
+        } else if (cfg().mouse_gyro && src) {
             float x, y;
             bool left = false, right = false;
-            if (src->mouse(x, y, left, right) && right) {
+            if (src->mouse(x, y, left, right) && right && std::isfinite(x) && std::isfinite(y)) {
                 if (m.mouse_held) s = from_mouse(x - m.mouse_x, y - m.mouse_y, dt, cfg().mouse_gyro_turns);
                 m.mouse_held = true;
                 m.mouse_x = x;
@@ -425,13 +493,17 @@ void update_motion(int player) {
             } else {
                 m.mouse_held = false;
             }
+        } else {
+            m.mouse_held = false;
         }
+    } else {
+        m.mouse_held = false;
     }
-    push(m, player, s, dt, false);
+    push(m, s, dt, false, connected(player));
 }
 
 int handle_player(uint64_t handle_ref) {
-    if (!handle_ref) return -1;
+    if (!guest_buffer_fits(handle_ref, sizeof(uint32_t))) return -1;
     const DeviceHandle h = unpack(ld<uint32_t>(handle_ref));
     const int player = player_of_slot(h.player);
     return player >= 0 && player < kPlayers ? player : -1;
@@ -451,23 +523,24 @@ void GetSixAxisSensorHandles(CPU& c) {
     const int count = int(c.x[1]);
     const int slot = id_slot(id_at(c.x[2]));
     const uint32_t style = uint32_t(c.x[3]);
-    if (!out || count < 1 || slot < 0) {
+    const uint8_t index = style_index(style);
+    uint8_t dev[2];
+    const int n = std::min(count, sensors(style, dev));
+    if (!index || n < 1 || slot < 0 || !guest_buffer_fits(out, uint64_t(n) * sizeof(uint32_t))) {
         c.x[0] = 0;
         return;
     }
-    uint8_t dev[2];
-    const int n = std::min(count, sensors(style, dev));
-    for (int k = 0; k < n; ++k) st<uint32_t>(out + 4 * uint64_t(k), pack({style_index(style), uint8_t(slot), dev[k], 0}));
+    for (int k = 0; k < n; ++k) st<uint32_t>(out + 4 * uint64_t(k), pack({index, uint8_t(slot), dev[k], 0}));
     c.x[0] = uint64_t(n);
 }
 
 // (SixAxisSensorState* out, int count, const SixAxisSensorHandle&) -> int
 void GetSixAxisSensorStates(CPU& c) {
     const uint64_t out = c.x[0];
-    const int count = int(c.x[1]);
+    const int count = std::min(int(c.x[1]), int(kSixAxisStateCountMax));
     std::lock_guard lk(lock());
     const int player = handle_player(c.x[2]);
-    if (!out || count < 1 || player < 0) {
+    if (count < 1 || player < 0 || !guest_buffer_fits(out, uint64_t(count) * sizeof(SixAxisSensorState))) {
         c.x[0] = 0;
         return;
     }
@@ -483,7 +556,7 @@ void IsSixAxisSensorAtRest(CPU& c) {
     const int player = handle_player(c.x[0]);
     bool rest = true;
     if (player >= 0 && !g_motion[size_t(player)].history.empty()) {
-        const Float3 w = g_motion[size_t(player)].history.front().angular_velocity;
+        const Float3 w = g_motion[size_t(player)].history[0].angular_velocity;
         rest = std::sqrt(w.x * w.x + w.y * w.y + w.z * w.z) < 0.01f;
     }
     c.x[0] = rest;
@@ -497,12 +570,13 @@ void GetGyroscopeZeroDriftMode(CPU& c) {
 void SetGyroscopeZeroDriftMode(CPU& c) {  // (const SixAxisSensorHandle&, const GyroscopeZeroDriftMode&)
     std::lock_guard lk(lock());
     const int player = handle_player(c.x[0]);
-    if (player >= 0 && c.x[1]) g_motion[size_t(player)].drift = GyroscopeZeroDriftMode(ld<uint32_t>(c.x[1]) % 3);
+    if (player >= 0 && guest_buffer_fits(c.x[1], sizeof(uint32_t)))
+        g_motion[size_t(player)].drift = GyroscopeZeroDriftMode(ld<uint32_t>(c.x[1]) % 3);
 }
 
 // The console's own seven-six-axis sensor: at rest, level.
 void GetSevenSixAxisSensorStates(CPU& c) {  // (SevenSixAxisSensorState* out, int count) -> int
-    if (!c.x[0] || int(c.x[1]) < 1) {
+    if (int(c.x[1]) < 1 || !guest_buffer_fits(c.x[0], sizeof(SevenSixAxisSensorState))) {
         c.x[0] = 0;
         return;
     }
@@ -518,6 +592,8 @@ void GetSevenSixAxisSensorStates(CPU& c) {  // (SevenSixAxisSensorState* out, in
 void one(CPU& c) { c.x[0] = 1; }
 
 }  // namespace
+
+bool npad_available(int slot) { return style_of_slot(slot) != 0; }
 
 void recentre(int player) {
     if (player < 0 || player >= kPlayers) return;
@@ -536,9 +612,21 @@ void reset_npad() {
     g_touch = Touch{};
 }
 
+void clear_npad_history() {
+    for (auto& npad : g_npad.npads) npad.history.clear();
+    g_first_player_buttons.store(0, std::memory_order_relaxed);
+}
+
 void reset_motion() {
     for (Motion& m : g_motion) m = Motion{};
     g_seven_sampling = 0;
+}
+
+void reset_motion_inputs() {
+    for (Motion& m : g_motion) {
+        m.last_reading_ns.reset();
+        m.mouse_held = false;
+    }
 }
 
 }  // namespace nx::hid::detail

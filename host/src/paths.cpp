@@ -5,11 +5,11 @@
 
 #include <cerrno>
 #include <cstdio>
-#include <chrono>
 #include <cstdlib>
 #include <string>
 #include <system_error>
-#include <thread>
+#include <algorithm>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -21,7 +21,6 @@
 #else
 #include <cstring>
 #include <fcntl.h>
-#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -38,6 +37,7 @@ namespace qilin::host {
 namespace {
 const char* g_folder = "qilin-game";
 const char* g_title = "QilinRecomp";
+std::filesystem::path g_user_folder_override;
 }  // namespace
 
 void set_app(const char* folder, const char* title) {
@@ -46,6 +46,7 @@ void set_app(const char* folder, const char* title) {
     g_title = title;
 }
 const char* app_title() { return g_title; }
+void set_user_folder_override(std::filesystem::path folder) { g_user_folder_override = std::move(folder); }
 
 namespace {
 std::filesystem::path user_data_base() {
@@ -53,6 +54,8 @@ std::filesystem::path user_data_base() {
     // Wide: a narrow getenv gives it in the ANSI code page, which can't hold
     // every user name (Japanese on an English Windows, say).
     if (const wchar_t* p = _wgetenv(L"LOCALAPPDATA"); p && *p) return p;
+    // (Unset in a stripped environment, a service's or a launcher's: the profile's own Local folder.)
+    if (const wchar_t* p = _wgetenv(L"USERPROFILE"); p && *p) return std::filesystem::path(p) / L"AppData" / L"Local";
 #elif defined(QILIN_IOS)
     // The app's Documents, which the Files app shows (UIFileSharingEnabled):
     // the player can copy saves in and out, and backups include them.
@@ -60,7 +63,9 @@ std::filesystem::path user_data_base() {
 #elif defined(__APPLE__)
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / "Library" / "Application Support";
 #else
-    if (const char* p = std::getenv("XDG_DATA_HOME"); p && *p) return p;
+    // A relative XDG_DATA_HOME is invalid and ignored, as the XDG base directory spec says (it put the saves under
+    // whatever folder the game was started from).
+    if (const char* p = std::getenv("XDG_DATA_HOME"); p && *p == '/') return p;
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / ".local" / "share";
 #endif
     return {};
@@ -161,6 +166,17 @@ std::filesystem::path move_old_folder(const std::filesystem::path& before, const
                                       const std::vector<std::string>& sharers) {
     std::error_code ec;
     if (before.empty() || !fs::is_directory(before, ec)) return now;
+    const auto source = fs::canonical(before, ec);
+    if (ec) return before;
+    const auto absolute = fs::absolute(now, ec);
+    if (ec) return before;
+    const auto destination = fs::weakly_canonical(absolute, ec);
+    if (ec) return before;
+    if (path_within(source, destination) || path_within(destination, source)) {
+        std::fprintf(stderr, "%s: the old and new data folders overlap (%s and %s)\n",
+                     g_program_name, utf8_path(before).c_str(), utf8_path(now).c_str());
+        return before;
+    }
     if (fs::is_empty(before, ec)) {
         fs::remove(before, ec);  // only SDL's own making, and its parent if that's empty too
         if (fs::is_empty(before.parent_path(), ec)) fs::remove(before.parent_path(), ec);
@@ -173,11 +189,13 @@ std::filesystem::path move_old_folder(const std::filesystem::path& before, const
     // folder and renamed into place once whole (a copy cut short leaves no folder, and the next
     // start makes it again), and the old folder goes once every game has its copy.
     fs::create_directories(now.parent_path(), ec);
+    if (ec) return before;
     const std::u8string staging_prefix = now.filename().u8string() + u8".copying-";
-    for (const auto& e : fs::directory_iterator(now.parent_path(), ec))  // a copy cut short before
-        if (e.path().filename().u8string().starts_with(staging_prefix)) {
+    // A copy cut short before.
+    for (fs::directory_iterator it(now.parent_path(), ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().filename().u8string().starts_with(staging_prefix)) {
             std::error_code ignored;
-            fs::remove_all(e.path(), ignored);
+            fs::remove_all(it->path(), ignored);
         }
     ec.clear();
     const std::string pid = std::to_string(process_id());
@@ -211,84 +229,47 @@ std::filesystem::path move_old_folder(const std::filesystem::path& before, const
     return now;
 }
 
+rt::DataFolderChoice locate_user_folder(std::filesystem::path argument, std::error_code& error) {
+    return rt::resolve_data_folder(std::move(argument), [] {
+        const auto base = user_data_base();
+        return base.empty() ? base : base / "qilin" / g_folder;
+    }, error);
+}
+
 std::filesystem::path user_folder() {
     static const std::filesystem::path folder = [] {
-        std::filesystem::path p;
         std::error_code ec;
-#if defined(_WIN32)
-        if (const wchar_t* env = _wgetenv(L"TOAD_SAVE_DIR"); env && *env) {
-#else
-        if (const char* env = std::getenv("TOAD_SAVE_DIR"); env && *env) {
-#endif
-            p = env;
-        } else {
-            const std::filesystem::path base = user_data_base();
-            if (base.empty()) die("can't find a folder for saves: no LOCALAPPDATA, HOME or XDG_DATA_HOME");
-            // (No folder of an earlier release to move: Wii Party's started in qilin/<exe>.)
-            p = base / "qilin" / g_folder;
-        }
-        std::filesystem::create_directories(p, ec);
-        if (ec) die("can't create %s: %s", utf8_path(p).c_str(), ec.message().c_str());
-        return p;
+        auto selected = locate_user_folder(g_user_folder_override, ec);
+        if (selected.path.empty()) die("can't find a folder for saves: no LOCALAPPDATA, HOME or XDG_DATA_HOME");
+        if (ec) die("can't resolve %s: %s", utf8_path(selected.path).c_str(), ec.message().c_str());
+        std::filesystem::create_directories(selected.path, ec);
+        if (ec) die("can't create %s: %s", utf8_path(selected.path).c_str(), ec.message().c_str());
+        return selected.path;
     }();
     return folder;
 }
 
 namespace {
-#if defined(_WIN32)
-HANDLE g_lock = INVALID_HANDLE_VALUE;  // the data folder's lock, opened unshared
-#else
-int g_lock = -1;  // the data folder's lock, under flock (closed on exec: restart.cpp's execvp takes it again)
-#endif
+rt::FileLock g_lock;
 }  // namespace
 
 bool lock_user_folder(unsigned wait_ms) {
     const std::filesystem::path path = user_folder() / (std::string(g_folder) + ".lock");
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
-    for (;;) {
-#if defined(_WIN32)
-        // No sharing: a second open fails with a sharing violation while this handle lives.
-        const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            g_lock = h;
+    std::error_code error;
+    switch (g_lock.acquire(path, wait_ms, error)) {
+        case rt::FileLockResult::acquired: return true;
+        case rt::FileLockResult::busy: return false;
+        case rt::FileLockResult::invalid:
+            std::fprintf(stderr, "%s: %s must be a regular lock file\n", g_program_name, utf8_path(path).c_str());
+            return false;
+        case rt::FileLockResult::unavailable:
+            std::fprintf(stderr, "%s: %s can't be locked (%s): another copy using this folder won't be noticed\n",
+                         g_program_name, utf8_path(path).c_str(), error.message().c_str());
             return true;
-        }
-        const DWORD error = GetLastError();
-        if (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) {
-            std::fprintf(stderr, "%s: %s can't be opened (error %lu): another copy of the game on this folder won't be noticed\n", g_program_name,
-                         utf8_path(path).c_str(), static_cast<unsigned long>(error));
-            return true;
-        }
-#else
-        const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (fd < 0) {
-            std::fprintf(stderr, "%s: %s can't be opened (%s): another copy of the game on this folder won't be noticed\n", g_program_name,
-                         path.c_str(), std::strerror(errno));
-            return true;
-        }
-        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-            g_lock = fd;
-            return true;
-        }
-        const int error = errno;
-        close(fd);
-        if (error != EWOULDBLOCK) {
-            std::fprintf(stderr, "%s: %s can't be locked (%s): another copy of the game on this folder won't be noticed\n", g_program_name,
-                         path.c_str(), std::strerror(error));
-            return true;
-        }
-#endif
-        if (std::chrono::steady_clock::now() >= until) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
+    return false;
 }
 
-void unlock_user_folder() {
-#if defined(_WIN32)
-    if (g_lock != INVALID_HANDLE_VALUE) CloseHandle(g_lock), g_lock = INVALID_HANDLE_VALUE;
-#else
-    if (g_lock >= 0) close(g_lock), g_lock = -1;
-#endif
-}
+void unlock_user_folder() { g_lock.release(); }
 
 }  // namespace qilin::host

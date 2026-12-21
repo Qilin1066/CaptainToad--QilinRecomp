@@ -1,0 +1,24 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D sceneDepth;
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D motion;
+
+layout(push_constant) uniform Reprojection {
+    vec4 rows[4];
+    uint valid;
+    vec2 jitter;
+} pc;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, imageSize(motion)))) return;
+    vec2 delta = vec2(0.0);
+    if (pc.valid != 0) {
+        vec4 here = vec4(vec2(pixel) + 0.5 - pc.jitter, texelFetch(sceneDepth, pixel, 0).r, 1.0);
+        vec3 there = vec3(dot(pc.rows[0], here), dot(pc.rows[1], here), dot(pc.rows[3], here));
+        if (there.z > 1e-6) delta = clamp(there.xy / there.z - here.xy, vec2(-65504.0), vec2(65504.0));
+    }
+    imageStore(motion, pixel, vec4(delta, 0.0, 0.0));
+}

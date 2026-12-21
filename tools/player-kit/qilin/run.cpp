@@ -11,6 +11,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+#include <cstdio>
 #else
 #include <cerrno>
 #include <cstring>
@@ -59,6 +61,21 @@ int run_program(const std::filesystem::path& program, const std::vector<std::str
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    // A crash ends a program with a Windows status (0xC0000005 an access violation, 0xC0000017 out of memory,
+    // 0xC00000FD a stack overflow, 0xE0434352 an exception .NET didn't catch): negative as an int, where the callers
+    // expect `error` said. Said, with what it means where it is a common one.
+    if (code >= 0x80000000u) {
+        char hex[16];
+        std::snprintf(hex, sizeof hex, "0x%08lX", static_cast<unsigned long>(code));
+        const char* what = code == 0xC0000005u   ? " (it crashed)"
+                           : code == 0xC0000017u ? " (out of memory)"
+                           : code == 0xC00000FDu ? " (a stack overflow)"
+                           : code == 0xE0434352u ? " (an error .NET didn't catch)"
+                           : code == 0xC000013Au ? " (stopped with Ctrl+C)"
+                                                 : "";
+        error = qilin::utf8_path(program.filename()) + " ended with Windows status " + hex + what + ".";
+        return -1;
+    }
     return static_cast<int>(code);
 #else
     std::vector<std::string> owned;

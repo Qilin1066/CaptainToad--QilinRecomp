@@ -6,25 +6,30 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <variant>
-#include <type_traits>
 #include <vector>
 
+#include "nx/fsr3_config.hpp"
 #include "nx/gpu/texture.hpp"
 #include "nx/render/render.hpp"
+#include "nx/render/present.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "bounded.hpp"
 #include "dynamic_state.hpp"
 #include "memory_pool.hpp"
+#include "scene_motion.hpp"
 #include "texture_data.hpp"
 #include "timing.hpp"
 
@@ -110,9 +115,10 @@ struct Inbox {
     std::atomic<uint64_t> presents{0};  // shown
     uint64_t presents_posted = 0;       // present() calls
     uint64_t presents_replayed = 0;     // of those, replayed (shown or not)
+    bool last_present_has_image = false;
     // Device-wide modes and the address resolver (set before draws; read on the main thread).
     std::atomic<uint32_t> window_origin{0}, depth_mode{0};
-    std::atomic<uint64_t> frames_ahead{kFramesAhead};
+    uint32_t frames_ahead = kFramesAhead;  // guarded by mutex with the present counters
     std::condition_variable work_ready;  // work queued (pump_wait)
     std::atomic<const uint8_t* (*)(uint64_t)> resolve{nullptr};
     std::atomic<float> anisotropy{1.0f};  // set_anisotropy
@@ -153,7 +159,9 @@ struct Texture {
     GpuImage gpu;
     bool dirty = false;       // guest texels newer than the image's
     bool uploadable = false;  // the image is in the format the guest data is in
+    bool image_unsupported = false;
     bool drawn = false;       // the GPU wrote it (target, copy destination, storage image): newer than guest memory
+    bool readback_queued = false;
     uint64_t draws = 0;       // TOAD_RENDER_TRACE: draws into it since it was last presented
 };
 
@@ -245,6 +253,11 @@ struct Frame {
     // Readback buffers, and those of the slot's last use kept for reuse (making and freeing memory costs the driver
     // far more than the copies; the sizes repeat from frame to frame).
     std::vector<PoolBuffer> staging, staging_spare;
+    PoolBuffer camera_motion_probe;
+    uint64_t camera_motion_frame = 0;
+    std::array<float, 16> camera_motion_transform{};
+    float camera_motion_x = 0, camera_motion_y = 0;
+    bool camera_motion_has_history = false;
     std::vector<GpuImage> retired;
     std::vector<VkPipeline> retired_pipelines;
     std::vector<Program> retired_programs;
@@ -267,7 +280,11 @@ struct Frame {
     std::vector<WriteBack> write_backs;
     // CPU-visible textures the GPU wrote in this frame (TextureDesc::cpu_visible), and their level 0 copied out at
     // its end: into guest memory once the GPU is done, tiled again for a block-linear texture.
-    std::vector<TextureId> readback;
+    struct Readback {
+        TextureId id;
+        VkImage image;
+    };
+    std::vector<Readback> readback;
     struct TargetBack {
         TextureId id;              // written only if the texture is still this one (same memory, same image)
         VkImage image;
@@ -317,18 +334,22 @@ struct DrawState {
 
 class Replayer {
 public:
-    explicit Replayer(qilin::host::Display& display);
+    Replayer(qilin::host::Display& display, std::string_view timing);
     ~Replayer();
     void pump();
     void flush();  // the open command buffer submitted
     void wait_all();
+    Screenshot screenshot() const;
+    void break_timing_interval() { timing_->break_interval(); }
     bool busy() const;  // GPU work submitted and not yet seen done
+    bool has_unsubmitted_work() const { return open_work_ != 0; }
+    uint32_t wait_for_work_us(uint32_t max_wait_us, bool waiting) const;
 
 private:
     // Frames (renderer.cpp)
     void begin_frame();
     void submit_frame(uint64_t ticket);
-    void mark_written(TextureId id, const Texture& t);  // a CPU-visible texture to copy back at the frame's end
+    void mark_written(TextureId id, Texture& t);  // a CPU-visible texture to copy back at the frame's end
     void copy_back_targets();
     void reap(Frame& f);
     void reap_finished(bool wait);
@@ -347,13 +368,23 @@ private:
     // Replay (renderer.cpp)
     void run(const Work& w, uint64_t ticket);
     void replay(const Command& c);
+    void capture_scene(const SceneCapture& scene);
+    void set_scene_depth(TextureId depth);
+    void apply_fsr3(const SceneCapture& scene, Texture& color, Texture& depth, bool reset);
+    bool generate_fsr3_frame(GpuImage& with_hud);
+    void restore_fsr3_target();
+    bool init_camera_motion();
+    bool init_object_motion();
+    void refine_scene_motion(GpuImage& color, VkImageView color_view, bool reset);
+    bool record_camera_motion(Texture& depth, const float* reprojection);
+    void report_camera_motion(Frame& frame);
     bool begin_pass();
     void end_pass();
     VkRect2D clear_rect() const;
     void clear_color(const ClearColor& c);
     void clear_depth_stencil(const ClearDepthStencil& c);
     void copy(const CopyTexture& c);
-    void present(TextureId id, uint64_t ticket, uint64_t flip);
+    bool present(TextureId id, uint64_t ticket, uint64_t flip);
     uint64_t flip_wait_ns_ = 0;  // the last present's wait for its flip (not counted as its work)
     void draw_progress(GpuImage& img);  // the prebuild's bar over a picture (in TRANSFER_DST)
 
@@ -366,12 +397,14 @@ private:
     void dispatch(uint32_t x, uint32_t y, uint32_t z);
     void masked_clear(uint32_t index, const float rgba[4], uint32_t mask);
     void clear_texture(const ClearTexture& c);
-    VkImageView level_view(GpuImage& img, uint32_t level, uint32_t layer);  // a 2D view of one level and layer
+    VkImageView level_view(GpuImage& img, uint32_t level, uint32_t layer, VkFormat format = VK_FORMAT_UNDEFINED);
     struct TargetExtent {
         VkImageView view = VK_NULL_HANDLE;
         uint32_t width = 0, height = 0;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        uint32_t nvn_format = 0;
     };
-    TargetExtent target_view(GpuImage& img, TargetView where);  // what a pass draws into (renderer.cpp)
+    TargetExtent target_view(Texture& texture, TargetView where);  // what a pass draws into (renderer.cpp)
     // The clear triangle over `rect` of one attachment view, only `mask`'s channels written.
     void draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBits samples, Numeric numeric,
                     VkExtent2D extent, VkRect2D rect, const float rgba[4], uint32_t mask);
@@ -413,6 +446,8 @@ private:
 
     qilin::host::Display& display_;
     qilin::host::Gpu& gpu_;
+    using ImageLimitsKey = std::tuple<VkFormat, VkImageType, VkImageUsageFlags, VkImageCreateFlags>;
+    std::map<ImageLimitsKey, std::optional<VkImageFormatProperties>> image_limits_;
     VkCommandPool pool_ = VK_NULL_HANDLE;
     std::array<Frame, 3> frames_{};
     uint32_t next_frame_ = 0;
@@ -438,6 +473,29 @@ private:
     bool stats_on_ = false;
     bool trace_on_ = false;  // TOAD_RENDER_TRACE
     uint64_t traced_ = 0, traced_present_ = 0, presents_seen_ = 0;
+    std::map<uint32_t, SceneHistory> captured_views_;
+    Fsr3Config fsr3_ = fsr3_config();
+    bool fsr3_initialized_ = false, fsr3_ready_ = false;
+    TextureId jittered_depth_ = 0;
+    float jitter_x_ = 0, jitter_y_ = 0;
+    uint64_t fsr3_last_ns_ = 0, fsr3_frame_ = 0;
+    GpuImage fsr3_input_, fsr3_output_, fsr3_hudless_, fsr3_generated_;
+    GpuImage fsr3_original_, fsr3_composite_;
+    TextureId fsr3_redirect_ = 0;
+    SceneCapture fsr3_scene_;
+    float fsr3_dx_ = 0, fsr3_dy_ = 0, fsr3_dt_ms_ = 16.667f;
+    bool fsr3_reset_ = true, fsr3_fg_checked_ = false;
+    uint64_t fsr3_last_generated_ = 0;
+    GpuImage camera_motion_;
+    VkDescriptorSetLayout camera_motion_set_ = VK_NULL_HANDLE;
+    VkPipelineLayout camera_motion_layout_ = VK_NULL_HANDLE;
+    VkPipeline camera_motion_pipeline_ = VK_NULL_HANDLE;
+    bool camera_motion_checked_ = false;
+    GpuImage previous_scene_color_;
+    VkDescriptorSetLayout object_motion_set_ = VK_NULL_HANDLE;
+    VkPipelineLayout object_motion_layout_ = VK_NULL_HANDLE;
+    VkPipeline object_motion_pipeline_ = VK_NULL_HANDLE;
+    bool object_motion_checked_ = false;
     std::unordered_map<TextureId, Texture> feedback_copies_;  // by target: what draws sampling their target read
     Texture* feedback_copy(TextureId id);
     std::vector<TextureId> watch_;  // TOAD_RENDER_WATCH
@@ -463,19 +521,22 @@ private:
     bool no_cull_ = false;                  // TOAD_RENDER_NO_CULL=1: every draw unculled (an experiment)
     void mark_targets();
     uint64_t watch_present_ = 0, watch_lines_ = 0;
-    std::set<ProgramId> dumped_programs_;  // TOAD_RENDER_TRACE_DIR: SPIR-V saved once a program
+    std::filesystem::path trace_directory_;
+    std::set<std::pair<ProgramId, uint32_t>> dumped_stages_; // One SPIR-V dump per program and stage.
     bool watched_targets() const;
     bool watch_budget();
     std::string describe_targets() const;
     void trace_event(const char* what, TextureId target);
-    // TOAD_RENDER_DUMP=<id>@<present>[:<level>],...: the texture's level 0, layer 0 as a PNG in TOAD_RENDER_TRACE_DIR
-    // at that present (debug.cpp); with a level, that level's every layer (a cube's six faces, say).
+    // TOAD_RENDER_DUMP=<id>@<present>[:<level>[/<layer>]],...: a PNG in TOAD_RENDER_TRACE_DIR (debug.cpp).
+    // Normally level 0, layer 0. An explicit level alone writes all of that level's layers.
     struct DumpRequest {
         TextureId id;
         uint64_t present;
         uint32_t from = 0, to = UINT32_MAX;  // TOAD_RENDER_DUMP_INPUTS: the draws dumped (all logged)
         uint32_t level = 0;
-        bool layers = false;  // TOAD_RENDER_DUMP: the level's every layer
+        bool layers = false;  // TOAD_RENDER_DUMP: a level was specified
+        std::optional<uint32_t> layer{};
+        bool operator==(const DumpRequest&) const = default;
     };
     std::vector<DumpRequest> dumps_;
     // TOAD_RENDER_DUMP_INPUTS=<target id or "window">@<present>[/<from>[-<to>]],...: in that present, each draw into
@@ -493,6 +554,7 @@ private:
         qilin::host::Buffer buffer;
     };
     std::vector<PendingDump> pending_dumps_;
+    VkDeviceSize dump_bytes_ = 0, dump_budget_ = VkDeviceSize{256} << 20;
     // The copy of one level and layer recorded (outside a pass).
     bool record_dump(TextureId id, const std::string& name, uint32_t level = 0, uint32_t layer = 0);
     void record_dumps(uint64_t present);  // before the present's frame is submitted
@@ -506,6 +568,7 @@ private:
 
     std::array<GpuImage, 2> shown_{};
     uint32_t shown_next_ = 0;
+    PresentFrame last_shown_;
     std::unique_ptr<FrameTiming> timing_;  // TOAD_GPU_TIMING
 
     // pipeline.cpp's objects

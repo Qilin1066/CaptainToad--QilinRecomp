@@ -4,11 +4,13 @@
 // sample callback) point back here.
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <vector>
 
+#include <nx/guest_buffer.hpp>
 #include <nx/runtime.h>
 
 #include "nx/hid/vibration.hpp"
@@ -30,7 +32,7 @@ struct Node {
     bool has_handle = false;
     uint32_t handle = 0;
     std::unique_ptr<VibrationFilePlayer> player;
-    uint64_t tick = 0;
+    bool scheduled = false;
 };
 
 struct Connection {
@@ -42,10 +44,19 @@ struct Graph {
     std::map<uint64_t, Node> nodes;
     std::vector<uint64_t> order;  // as they were made: the order an update visits them
     std::map<uint64_t, Connection> connections;
-    uint64_t tick = 0;
+    std::vector<std::pair<uint64_t, Node*>> schedule;
+    bool schedule_dirty = true;
+    std::vector<VibrationValue> mix_inputs;
+    std::vector<std::pair<uint32_t, VibrationValue>> sends;
     // Each player's two sides' last value (low and high amplitude), and what the host was last told.
     std::array<std::array<VibrationValue, 2>, kPlayers> sides{};
     std::array<std::array<float, 2>, kPlayers> told{};
+    // The host place each player's value went to (-1: none, rumble off or no controller).
+    std::array<int, kPlayers> told_host = [] {
+        std::array<int, kPlayers> a;
+        a.fill(-1);
+        return a;
+    }();
     std::array<uint64_t, 6> vtables{};
 };
 Graph g_graph;
@@ -59,18 +70,31 @@ VibrationValue get_value(uint64_t a) {
 
 // ---- The host's motors ---------------------------------------------------------------------------------------
 
+float motor_amplitude(float amplitude) {
+    return std::isfinite(amplitude) ? std::clamp(amplitude, 0.0f, 1.0f) : 0.0f;
+}
+
 void vibrate(uint32_t handle, const VibrationValue& v) {
+    if (!cfg().rumble) return;
     const DeviceHandle h = unpack(handle);
+    if (h.style_index < kIndexFullKey || h.style_index > kIndexJoyRight || h.device > 1) return;
+    if (!npad_available(h.player)) return;
     const int player = player_of_slot(h.player);
     if (player < 0 || player >= kPlayers) return;
     auto& sides = g_graph.sides[size_t(player)];
-    sides[h.device & 1] = v;
-    const float lo = std::clamp(std::max(sides[0].amplitude_low, sides[1].amplitude_low), 0.0f, 1.0f);
-    const float hi = std::clamp(std::max(sides[0].amplitude_high, sides[1].amplitude_high), 0.0f, 1.0f);
+    sides[h.device] = v;
+    const float lo = std::max(motor_amplitude(sides[0].amplitude_low), motor_amplitude(sides[1].amplitude_low));
+    const float hi = std::max(motor_amplitude(sides[0].amplitude_high), motor_amplitude(sides[1].amplitude_high));
     auto& told = g_graph.told[size_t(player)];
-    if (told[0] == lo && told[1] == hi) return;
+    int& told_host = g_graph.told_host[size_t(player)];
+    const int host = source() ? host_of(player) : -1;
+    if (told_host == host && told[0] == lo && told[1] == hi) return;
+    // Where the last value went, stopped when it goes elsewhere now (rumble turned off, a controller connected that
+    // takes the player over): the host renews a place's last value, which ran on with nothing to end it.
+    if (told_host >= 0 && told_host != host && source()) source()->rumble(told_host, 0.0f, 0.0f);
     told = {lo, hi};
-    if (const int host = host_of(player); cfg().rumble && source() && host >= 0) source()->rumble(host, lo, hi);
+    told_host = host;
+    if (host >= 0) source()->rumble(host, lo, hi);
 }
 
 // ---- Objects -------------------------------------------------------------------------------------------------
@@ -110,12 +134,18 @@ uint64_t vtable(VtableIndex index) {
 void disconnect(uint64_t conn_addr);
 
 void forget_node(uint64_t a) {
+    const auto node = g_graph.nodes.find(a);
+    if (node == g_graph.nodes.end()) return;
     std::vector<uint64_t> gone;
     for (const auto& [addr, conn] : g_graph.connections)
         if (conn.source == a || conn.destination == a) gone.push_back(addr);
     for (uint64_t conn : gone) disconnect(conn);
-    g_graph.nodes.erase(a);
+    // A target destroyed while its motor runs: stopped, as UnsetHandle does (its side's last value kept the
+    // controller rumbling, re-sent every poll).
+    if (node->second.has_handle) vibrate(node->second.handle, kVibrationNeutral);
+    g_graph.nodes.erase(node);
     std::erase(g_graph.order, a);
+    g_graph.schedule_dirty = true;
 }
 
 void forget_connection(uint64_t a) {
@@ -137,6 +167,7 @@ Node& make_node(uint64_t a, Kind kind, VtableIndex vt) {
     n = Node{};
     n.kind = kind;
     g_graph.order.push_back(a);
+    g_graph.schedule_dirty = true;
     return n;
 }
 
@@ -147,6 +178,7 @@ Node& node_at(uint64_t a) {
     Node& n = g_graph.nodes[a];
     n.current = get_value(a + L::kNodeCurrent);
     g_graph.order.push_back(a);
+    g_graph.schedule_dirty = true;
     return n;
 }
 
@@ -160,6 +192,7 @@ void disconnect(uint64_t conn_addr) {
     if (it == g_graph.connections.end()) return;
     Connection& conn = it->second;
     if (auto dst = g_graph.nodes.find(conn.destination); dst != g_graph.nodes.end()) std::erase(dst->second.inputs, conn_addr);
+    if (conn.destination) g_graph.schedule_dirty = true;
     conn.source = conn.destination = 0;
     st<uint64_t>(conn_addr + L::kConnectionSource, 0);
     st<uint64_t>(conn_addr + L::kConnectionDestination, 0);
@@ -174,6 +207,7 @@ void connect(uint64_t conn_addr, uint64_t src, uint64_t dst) {
     conn.source = src;
     conn.destination = dst;
     d.inputs.push_back(conn_addr);
+    g_graph.schedule_dirty = true;
     st<uint64_t>(conn_addr + L::kConnectionSource, src);
     st<uint64_t>(conn_addr + L::kConnectionDestination, dst);
 }
@@ -193,46 +227,75 @@ void make_connection(uint64_t a) {
 // ---- Running the graph -----------------------------------------------------------------------------------------
 
 // A node's next value from its inputs' current ones (`v` holds its own current value).
-void compute(Node& n, VibrationValue& v) {
-    std::vector<VibrationValue> inputs;
-    if (n.kind == Kind::Mixer || n.kind == Kind::Target) {
+void compute(uint64_t address, Node& n, VibrationValue& v) {
+    if (n.kind == Kind::Mixer || (n.kind == Kind::Target && n.has_handle)) {
+        auto& inputs = g_graph.mix_inputs;
+        inputs.clear();
         for (uint64_t c : n.inputs) {
-            const Connection& conn = g_graph.connections[c];
-            auto src = g_graph.nodes.find(conn.source);
-            if (src != g_graph.nodes.end()) inputs.push_back(modulate(src->second.current, conn.modulation));
+            const auto conn = g_graph.connections.find(c);
+            if (conn == g_graph.connections.end()) continue;
+            const auto src = g_graph.nodes.find(conn->second.source);
+            if (src != g_graph.nodes.end()) inputs.push_back(modulate(src->second.current, conn->second.modulation));
         }
-    }
-    switch (n.kind) {
-    case Kind::Mixer: v = mix(n.mode, inputs); break;
-    case Kind::Target: if (n.has_handle) v = mix(n.mode, inputs); break;
-    case Kind::Player: if (n.player) v = n.player->next(v); break;
-    case Kind::Writer:
-    case Kind::Other: break;
+        v = mix(n.mode, inputs);
+    } else if (n.kind == Kind::Player && n.player) {
+        const bool playing = n.player->playing();
+        v = n.player->next(v);
+        if (playing != n.player->playing()) {
+            st<uint8_t>(address + L::kPlayerPlaying, n.player->playing());
+        }
     }
 }
 
-// Once per update, inputs first (as VibrationNode::SyncSampleNumber).
-void sync(uint64_t a, std::vector<std::pair<uint32_t, VibrationValue>>& sends) {
-    auto it = g_graph.nodes.find(a);
-    if (it == g_graph.nodes.end() || it->second.tick == g_graph.tick) return;
-    it->second.tick = g_graph.tick;
-    const std::vector<uint64_t> inputs = it->second.inputs;
-    for (uint64_t c : inputs) sync(g_graph.connections[c].source, sends);
-    Node& n = g_graph.nodes[a];
-    VibrationValue v = n.current;
-    compute(n, v);
-    set_current(a, n, v);
-    if (n.kind == Kind::Target && n.has_handle) sends.emplace_back(n.handle, v);
+// Follow inputs first in connection order. Mark a node when entering it so a
+// feedback edge still reads the value from the previous update.
+void rebuild_schedule() {
+    auto& nodes = g_graph.nodes;
+    auto& schedule = g_graph.schedule;
+    schedule.clear();
+    schedule.reserve(nodes.size());
+    for (auto& entry : nodes) entry.second.scheduled = false;
+    struct Visit {
+        uint64_t address;
+        Node* node;
+        size_t next_input = 0;
+    };
+    std::vector<Visit> visits;
+    const auto push = [&](uint64_t address) {
+        const auto it = nodes.find(address);
+        if (it == nodes.end() || it->second.scheduled) return;
+        it->second.scheduled = true;
+        visits.push_back({address, &it->second});
+    };
+    for (uint64_t address : g_graph.order) {
+        push(address);
+        while (!visits.empty()) {
+            Visit& visit = visits.back();
+            if (visit.next_input == visit.node->inputs.size()) {
+                schedule.emplace_back(visit.address, visit.node);
+                visits.pop_back();
+            } else {
+                const auto conn = g_graph.connections.find(visit.node->inputs[visit.next_input++]);
+                if (conn != g_graph.connections.end()) push(conn->second.source);
+            }
+        }
+    }
+    g_graph.schedule_dirty = false;
 }
 
 // ---- The functions -----------------------------------------------------------------------------------------------
 
 void Update(CPU& c) {  // static VibrationNode::Update()
     std::lock_guard lk(lock());
-    ++g_graph.tick;
-    std::vector<std::pair<uint32_t, VibrationValue>> sends;
-    const std::vector<uint64_t> order = g_graph.order;
-    for (uint64_t a : order) sync(a, sends);
+    if (g_graph.schedule_dirty) rebuild_schedule();
+    auto& sends = g_graph.sends;
+    sends.clear();
+    for (const auto& [address, node] : g_graph.schedule) {
+        VibrationValue v = node->current;
+        compute(address, *node, v);
+        set_current(address, *node, v);
+        if (node->kind == Kind::Target && node->has_handle) sends.emplace_back(node->handle, v);
+    }
     for (const auto& [handle, v] : sends) vibrate(handle, v);
     c.x[0] = 0;
 }
@@ -310,7 +373,7 @@ void OnNextSampleRequired(CPU& c) {
     std::lock_guard lk(lock());
     if (!c.x[1]) return;
     VibrationValue v = get_value(c.x[1]);
-    compute(node_at(c.x[0]), v);
+    compute(c.x[0], node_at(c.x[0]), v);
     put_value(c.x[1], v);
 }
 
@@ -382,8 +445,9 @@ void PlayerLoad(CPU& c) {  // Load(const void* file, size_t size) -> Result
     std::lock_guard lk(lock());
     const uint64_t a = c.x[0];
     VibrationFilePlayer* p = player_at(a);
-    const bool ok = c.x[1] && p->load({reinterpret_cast<const uint8_t*>(c.x[1]), size_t(c.x[2])});
-    if (ok) set_current(a, node_at(a), kVibrationNeutral);
+    const auto data = reinterpret_cast<const uint8_t*>(c.x[1]);
+    const bool ok = p->load(data ? std::span(data, size_t(c.x[2])) : std::span<const uint8_t>{});
+    set_current(a, node_at(a), kVibrationNeutral);
     mirror_player(a, *p);
     c.x[0] = ok ? kResultSuccess : kResultBadVibrationFile;
 }
@@ -428,8 +492,10 @@ void TargetSetHandle(CPU& c) {  // SetVibrationDeviceHandle(const VibrationDevic
     if (!c.x[1]) return;
     Node& n = node_at(c.x[0]);
     n.kind = Kind::Target;
+    const uint32_t handle = ld<uint32_t>(c.x[1]);
+    if (n.has_handle && n.handle != handle) vibrate(n.handle, kVibrationNeutral);  // (the motor it leaves stops)
     n.has_handle = true;
-    n.handle = ld<uint32_t>(c.x[1]);
+    n.handle = handle;
     st<uint8_t>(c.x[0] + L::kTargetHasHandle, 1);
     st<uint32_t>(c.x[0] + L::kTargetHandle, n.handle);
 }
@@ -450,12 +516,9 @@ void TargetIsHandleSet(CPU& c) {
 void GetVibrationDeviceHandles(CPU& c) {
     const uint64_t out = c.x[0];
     const int count = int(c.x[1]);
-    const int slot = id_slot(c.x[2] ? ld<uint32_t>(c.x[2]) : ~0u);
+    const int slot = id_slot(guest_buffer_fits(c.x[2], sizeof(uint32_t)) ? ld<uint32_t>(c.x[2]) : ~0u);
     const uint32_t style = uint32_t(c.x[3]);
-    if (!out || count < 1 || slot < 0) {
-        c.x[0] = 0;
-        return;
-    }
+    const uint8_t index = style_index(style);
     uint8_t dev[2] = {0, 1};
     int n = 2;
     if (style == kStyleJoyLeft || style == kStyleJoyRight) {
@@ -463,18 +526,38 @@ void GetVibrationDeviceHandles(CPU& c) {
         n = 1;
     }
     n = std::min(n, count);
-    for (int k = 0; k < n; ++k) st<uint32_t>(out + 4 * uint64_t(k), pack({style_index(style), uint8_t(slot), dev[k], 0}));
+    if (!index || n < 1 || slot < 0 || !guest_buffer_fits(out, uint64_t(n) * sizeof(uint32_t))) {
+        c.x[0] = 0;
+        return;
+    }
+    for (int k = 0; k < n; ++k) st<uint32_t>(out + 4 * uint64_t(k), pack({index, uint8_t(slot), dev[k], 0}));
     c.x[0] = uint64_t(n);
 }
 void SendVibrationValue(CPU& c) {  // (const VibrationDeviceHandle&, const VibrationValue&)
     std::lock_guard lk(lock());
-    if (c.x[0] && c.x[1]) vibrate(ld<uint32_t>(c.x[0]), get_value(c.x[1]));
+    if (guest_buffer_fits(c.x[0], sizeof(uint32_t)) && guest_buffer_fits(c.x[1], sizeof(VibrationValue)))
+        vibrate(ld<uint32_t>(c.x[0]), get_value(c.x[1]));
 }
 void InitializeVibrationDevice(CPU& c) { c.x[0] = 0; }
 
 }  // namespace
 
+void stop_player_vibration(int player) {
+    if (player < 0 || player >= kPlayers) return;
+    const size_t index = size_t(player);
+    const int host = g_graph.told_host[index];
+    if (auto* pads = source(); pads && host >= 0) pads->rumble(host, 0.0f, 0.0f);
+    g_graph.told_host[index] = -1;
+    g_graph.told[index] = {};
+    g_graph.sides[index] = {};
+}
+
+void stop_vibration() {
+    for (int player = 0; player < kPlayers; ++player) stop_player_vibration(player);
+}
+
 void reset_vibration() {
+    stop_vibration();
     const auto vtables = g_graph.vtables;  // guest memory, kept
     g_graph = Graph{};
     g_graph.vtables = vtables;

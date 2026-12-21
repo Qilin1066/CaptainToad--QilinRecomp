@@ -4,7 +4,6 @@
 // the first until it says loaded, so every type answers "loaded" at once. A type with no font anywhere answers an
 // empty font (and the log says where to put one): the text drawn with it is missing, the game goes on.
 #include <array>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -13,6 +12,7 @@
 
 #include "nx/font/hle.h"
 #include "nx/font/shared_font.h"
+#include "qilin/rt/file.hpp"
 
 namespace nx::font {
 
@@ -34,7 +34,9 @@ const GuestFont& guest_font(uint32_t type) {
     if (g.done) return g;
     g.done = true;
     const auto t = SharedFontType(type < kSharedFontTypes ? type : 0);
-    const FontFile f = find_font(t, g_dirs, std::getenv("TOAD_SHARED_FONT"));
+    const FontFile f = find_font(t, g_dirs, qilin::rt::environment_path("TOAD_SHARED_FONT"));
+    for (const std::string& bad : f.rejected)
+        log("pl: %s is not a TrueType, OpenType or BFTTF font: skipped", bad.c_str());
     if (f.ttf.empty()) {
         log("pl: no font for shared font %u: put shared_%u.ttf (or shared.ttf, or the console's %s) in the fonts "
             "folder",

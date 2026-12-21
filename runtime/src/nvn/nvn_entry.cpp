@@ -4,6 +4,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 
@@ -11,6 +12,7 @@
 #include "../platform.hpp"
 #include "../process.hpp"
 #include "nvn.hpp"
+#include "../../../tools/player-kit/launcher/profile_redaction.hpp"
 
 namespace nx::nvn {
 
@@ -34,7 +36,10 @@ void write_line(const char* line) {  // g_lock held
         g_file = plat::fopen_utf8(process().data + "/nvn_trace.txt", "w");
         if (!g_file) return;
     }
-    std::fputs(line, g_file);
+    static const qilin::ProfileRedaction privacy;
+    std::string safe_line = line;
+    privacy.redact(safe_line);
+    std::fputs(safe_line.c_str(), g_file);
     std::fputc('\n', g_file);
     std::fflush(g_file);
 }
@@ -115,28 +120,46 @@ uint64_t guest_call(CPU& c, uint64_t fn, std::initializer_list<uint64_t> args) {
     return r;
 }
 
-uint64_t scratch(size_t size) {
-    thread_local uint64_t page = 0;
-    if (!page) page = kernel_alloc(0x1000);
-    if (size > 0x1000) fatal("nvn scratch: %zu bytes asked", size);
+namespace {
+constexpr size_t kScratchPage = 0x1000;
+constexpr size_t kResultScratch = 64;
+
+uint64_t scratch_page() {
+    thread_local const uint64_t page = kernel_alloc(kScratchPage);
     return page;
+}
+}  // namespace
+
+uint64_t scratch(size_t size) {
+    if (size > kResultScratch) fatal("nvn scratch: %zu bytes asked", size);
+    return scratch_page();
 }
 
 uint64_t real_proc(CPU& c, const char* name) {
-    static std::mutex lock;
+    static std::shared_mutex lock;
     static std::map<std::string, uint64_t, std::less<>> cache;
-    static const uint64_t loader = find_symbol("nvnBootstrapLoader");  // the sdk's own export
-    std::lock_guard lk(lock);
-    if (auto it = cache.find(name); it != cache.end()) return it->second;
-    const size_t len = std::strlen(name);
-    uint64_t real = 0;
-    if (loader && len < 0x1000) {
-        const uint64_t s = scratch(len + 1);
-        std::memcpy(reinterpret_cast<void*>(s), name, len + 1);
-        real = guest_call(c, loader, {s});
+    {
+        std::shared_lock lk(lock);
+        if (auto it = cache.find(name); it != cache.end()) return it->second;
     }
-    cache.emplace(name, real);
-    return real;
+
+    static const uint64_t loader = find_symbol("nvnBootstrapLoader");  // the SDK's own export
+    const size_t len = std::strlen(name);
+    if (!loader || len >= kScratchPage - kResultScratch) return 0;
+    thread_local bool resolving = false;
+    if (resolving) return 0;
+    struct Resolution {
+        bool& active;
+        explicit Resolution(bool& flag) : active(flag) { active = true; }
+        ~Resolution() { active = false; }
+    } resolution(resolving);
+    // The caller may already have placed out-parameters at the start of this page.
+    const uint64_t text = scratch_page() + kResultScratch;
+    std::memcpy(reinterpret_cast<void*>(text), name, len + 1);
+    const uint64_t real = guest_call(c, loader, {text});
+
+    std::unique_lock lk(lock);
+    return cache.try_emplace(name, real).first->second;
 }
 
 }  // namespace nx::nvn

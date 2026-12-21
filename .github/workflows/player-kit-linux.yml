@@ -30,12 +30,11 @@ env:
   PBS_AARCH64_SHA256: 7a359eb34907c3423a78367f0dd7f5f50c5ecc6d854a29647afc227ef50dd02c
   GLIBC_FLOOR: "2.35"     # Ubuntu 22.04's: the smoke test fails anything that needs newer
 
-# A newer push to a branch replaces the run before it. A tag's run (a release) and main's are
-# never cancelled or dropped: each has a group of its own (in a shared group a waiting run is
-# dropped when a newer one arrives, even without cancel-in-progress).
+# A newer run replaces older work for the same branch or pull request.
+# Release tags and manually dispatched runs each keep their own group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 jobs:
   # Which games this run builds: a tag, its own game's; otherwise every game.
@@ -58,6 +57,7 @@ jobs:
       matrix:
         game: ${{ fromJSON(needs.games.outputs.games) }}
         target:
+          # Ubuntu 22.04 for both: its glibc is the floor the download supports.
           - { arch: x86_64, zig: x86_64, runner: ubuntu-22.04 }
           - { arch: arm64, zig: aarch64, runner: ubuntu-22.04-arm }
     name: ${{ matrix.game }} linux-${{ matrix.target.arch }}
@@ -156,12 +156,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           command -v gh > /dev/null || sudo apt-get install -y -qq gh
+          # The release's text, the same whichever workflow makes the release.
+          notes=$(cat <<EOF
+          You need your own copy of the game, $DISC, as NSP files (the game, its 1.3.0 update and any add-on content) in one folder with your own console's prod.keys and title.keys (in it or in a keys folder inside it); or the game already extracted. A single NSP file or an XCI cartridge image isn't read. The keys are only read where they are, never copied. Choose your game files in the launcher (or drag the folder onto the window); the first start extracts the game and builds it, which takes a while. No game data is in the downloads.
+
+          - Windows: $PACKAGE-$VERSION-windows-x64.zip. Unzip it, open the folder and double-click Play $TITLE.exe.
+          - Linux: $PACKAGE-$VERSION-linux-x86_64.tar.gz, or -linux-arm64.tar.gz for ARM computers such as a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS only). Unpack it and double-click Play $TITLE.
+          - Android (Android 13 or newer, an ARM64 phone with a Vulkan 1.3 driver, about 12 GB free for the build, and a controller to play): $PACKAGE-$VERSION-android.apk. It lifts and builds the game on the phone itself from your own game files, extracted on a computer into a folder (the one holding exefs/main, exefs/sdk and romfs) and copied to the phone: install the APK, Choose game folder, then Build game (it takes a long time on a phone; keep it plugged in), then Play.
+
+          Changes: $CHANGELOG.
+          EOF
+          )
           attach() {
             if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
               gh release upload "$GITHUB_REF_NAME" "$TARBALL" --clobber
             else
               gh release create "$GITHUB_REF_NAME" "$TARBALL" --title "$TITLE QilinRecomp $VERSION" \
-                --notes "To play on Windows: download $PACKAGE-$VERSION-windows-x64.zip below, unzip it, open the folder and double-click Play $TITLE.exe. On Linux: $PACKAGE-$VERSION-linux-x86_64.tar.gz, or -linux-arm64.tar.gz for ARM computers such as a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS only); unpack it and double-click Play $TITLE. Choose your game files (or drag the folder onto the window); the first start extracts the game and builds it, which takes a while. You need your own copy of the game, $DISC, as NSP files (the game, its 1.3.0 update and any add-on content) in one folder with your own console's prod.keys and title.keys (in it or in a keys folder inside it); or the game already extracted. The keys are only read where they are, never copied. Changes: $CHANGELOG."
+                --notes "$notes"
             fi
           }
           attach || { sleep 20; attach; }

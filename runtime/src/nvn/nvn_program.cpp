@@ -25,9 +25,7 @@ const gpu::ShaderPack* shader_pack() {
     static std::once_flag once;
     static std::optional<gpu::ShaderPack> pack;
     std::call_once(once, [] {
-        std::filesystem::path exefs = qilin::native_path(process().exefs);
-        if (!exefs.has_filename()) exefs = exefs.parent_path();  // a trailing separator
-        const std::filesystem::path path = exefs.parent_path() / "shaders.pack";
+        const std::filesystem::path path = shader_pack_path(process());
         if (auto opened = gpu::ShaderPack::open(path)) {
             pack = std::move(*opened);
             log("nvn: shader pack %s: %zu programs", qilin::utf8_path(path).c_str(), pack->size());

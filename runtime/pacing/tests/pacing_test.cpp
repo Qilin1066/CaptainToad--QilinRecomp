@@ -44,6 +44,8 @@ void test_ticker() {
 
     check(pc::reduced({120, 2}) == Rate{60, 1}, "rates in lowest terms");
     check(!pc::reduced({0, 1}).valid(), "a zero rate is none");
+    check(pc::reduced({UINT32_MAX, 2}).num > 1'000'000, "rounding the largest numerator does not wrap it to zero");
+    check(pc::reduced({UINT32_MAX - 1, UINT32_MAX}) == Rate{1, 1}, "rounded rates are reduced again");
     check(Rate{144, 1}.period_ns() == 6'944'444, "a 144 Hz period, rounded");
 
     pc::Ticker s(Rate{60, 1});
@@ -63,6 +65,36 @@ void test_ticker() {
     r.set_rate({120, 1});
     r.advance();
     check(r.deadline() == 16'666'666 + 8'333'333, "a new rate from the current deadline on");
+
+    pc::Ticker stopped(Rate{0, 0});
+    stopped.start(21);
+    stopped.advance();
+    check(stopped.deadline() == 21 && stopped.skip_to(kSec) == 0 && stopped.snap(kSec) == 0,
+          "an invalid rate keeps the ticker at its origin");
+    stopped.set_rate({60, 1});
+    stopped.advance();
+    check(stopped.deadline() == 21 + 16'666'666, "a stopped ticker can resume from its origin");
+    pc::Ticker no_units(Rate{60, 1}, 0);
+    no_units.start(21);
+    check(no_units.skip_to(kSec) == 0 && no_units.snap(kSec) == 0 && no_units.deadline() == 21,
+          "a zero-unit clock can be queried without division");
+    pc::Ticker limit(Rate{60, 1});
+    limit.start(UINT64_MAX - 2);
+    check(limit.skip_to(UINT64_MAX) == 1 && limit.deadline() == UINT64_MAX, "a deadline just beyond the clock saturates");
+    limit.advance(UINT64_MAX);
+    check(limit.deadline() == UINT64_MAX, "a large advance cannot wrap a saturated clock");
+    pc::Ticker wide(Rate{3, 2}, UINT64_MAX);
+    wide.start(0);
+    check(wide.skip_to(UINT64_MAX / 2) == 1 && wide.deadline() == (UINT64_MAX / 3) * 2,
+          "a representable fractional deadline is exact even when a full cycle does not fit");
+    wide.advance();
+    check(wide.deadline() == UINT64_MAX, "the next unrepresentable fractional deadline saturates");
+    pc::Ticker dense(Rate{2, 1}, 1);
+    dense.start(0);
+    check(dense.skip_to(UINT64_MAX) == UINT64_MAX && dense.deadline() == UINT64_MAX / 2,
+          "a dense schedule can skip the largest representable count without wrapping");
+    check(dense.skip_to(UINT64_MAX) == UINT64_MAX && dense.deadline() == UINT64_MAX,
+          "a second skip can reach that deadline after moving the origin");
 }
 
 void test_vsync_clock() {
@@ -96,9 +128,17 @@ void test_policies() {
     check(!pc::stepping(in) && pc::guest_rate(in) == Rate{60, 1} && pc::paced_presents(in), "60: the console's 60 Hz");
     in.present_interval = 2;
     check(pc::guest_rate(in) == Rate{30, 1}, "60, present interval 2: 30 Hz as on the console");
+    pc::PresentPacer schedule;
+    check(schedule.schedule(1000, in) == 1000 && schedule.schedule(2000, in) == 1000 + 33'333'333,
+          "the runtime schedule applies the present interval once");
     in.present_interval = 0;
     check(pc::guest_rate(in) == Rate{60, 1} && !pc::paced_presents(in), "present interval 0: presents don't wait");
+    check(schedule.schedule(3000, in) == 0, "unpaced presents have no deadline");
     in.present_interval = 1;
+    check(schedule.schedule(4000, in) == 4000, "resuming paced presents starts a fresh clock");
+    in.frame_rate = -1;
+    check(!pc::stepping(in) && pc::guest_rate(in) == Rate{60, 1}, "an invalid cap uses default console pacing");
+    in.frame_rate = pc::kGuestHz;
     in.display = {60000, 1001};
     check(pc::guest_rate(in) == Rate{60, 1}, "60 is never bent to a 59.94 Hz display");
     in.display = {0, 0};
@@ -197,6 +237,35 @@ void test_stepper_exact() {
     uint64_t t = 0;
     for (int i = 0; i < 1000; ++i) u.advance(t += 3'100'000, uc);  // 3.1 s at 322 fps
     check(u.ticks() == 1 + 186, "unlocked: the measured time, 60 steps a second");
+
+    const pc::StepConfig capped{Rate{60, 1}, false, false};
+    pc::Stepper cap_change;
+    cap_change.advance(0, capped);
+    cap_change.advance(34 * kMs, uc);
+    check(cap_change.advance(35 * kMs, capped).ticks == 0 && cap_change.dropped_ns() == 0,
+          "restoring a cap after unlocked frames cannot jump to an earlier grid point");
+    check(cap_change.advance(51 * kMs, capped).ticks == 1, "the restored cap uses the new frame grid");
+
+    const pc::StepConfig fixed{Rate{60, 1}, false, true};
+    pc::Stepper clock_change;
+    clock_change.advance(100 * kMs, capped);
+    check(clock_change.advance(10 * kSec, fixed).ticks == 1, "entering a replay advances by one fixed period");
+    check(clock_change.advance(20 * kSec, capped).ticks == 0 && clock_change.dropped_ns() == 0,
+          "returning to the wall clock does not catch up time spent in the replay");
+    check(clock_change.advance(20 * kSec + 17 * kMs, capped).ticks == 1, "the live clock advances from its new anchor");
+    pc::Stepper upper_clock;
+    const uint64_t upper_origin = UINT64_MAX - 50 * kMs;
+    upper_clock.advance(upper_origin, capped);
+    check(upper_clock.advance(upper_origin + 17 * kMs, capped).ticks == 1 &&
+              upper_clock.advance(upper_origin + 33 * kMs, capped).ticks == 1 && upper_clock.dropped_ns() == 0,
+          "a large absolute clock origin preserves normal measured frame intervals");
+    pc::Stepper slow_grid;
+    const pc::StepConfig slow_fixed{{1, 100'000'000}, true, true};
+    slow_grid.advance(0, slow_fixed);
+    const auto slow = slow_grid.advance(0, slow_fixed);
+    check(slow.ticks == pc::Stepper::kMaxFastTicks && slow.alpha == 0 &&
+              slow_grid.dropped_ns() == UINT64_MAX / 60,
+          "fast-forward caps extreme replay steps while retaining their exact fractional phase");
 }
 
 // ---- a game loop in miniature ------------------------------------------------------------------------------------
@@ -295,7 +364,7 @@ Result run(const Sim& sim) {
         }
         shown.push_back(at);
         // The flip (pace_present).
-        if (pc::paced_presents(sim.in)) t = std::max(t, pacer.present(t, rate, stepping ? 1 : sim.in.present_interval));
+        t = std::max(t, pacer.schedule(t, sim.in));
     }
     return r;
 }

@@ -26,16 +26,18 @@
 #   BUILD_DIR           where to build (default build-player-kit)
 #   CMAKE_EXTRA         more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# -eq 3 ] || { echo "usage: tools/player-kit/package.sh <game> <version> <out.zip>" >&2; exit 2; }
 game=$1
 version=$2
-out=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/package-path.sh"
+out=$(package_archive_path "$3")
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
 build=${BUILD_DIR:-$root/build-player-kit}
 stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT   # however it ends: a failure part-way left hundreds of MB behind
+trap 'rm -rf "$stage"; if [ -n "${archive_stage:-}" ]; then rm -rf "$archive_stage"; fi' EXIT
 pkg="$stage/$PACKAGE"
 
 # shellcheck disable=SC2086
@@ -49,6 +51,7 @@ cmake --install "$build" --component "$game" --prefix "$pkg"
 
 "$here/trim-toolchain.sh" "$LLVM_MINGW_WINDOWS" "$pkg/kit/toolchain"
 cp "$build/qilin_launcher.exe" "$pkg/Play $TITLE.exe"
+cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"
 # What the launcher needs to know about the game (games.sh), and the
 # compiler: the bundled llvm-mingw.
 GAME_TXT_CRLF=1 write_game_txt "$pkg/kit/game.txt" "$EXE" "toolchain/bin/x86_64-w64-mingw32-clang++.exe"
@@ -66,9 +69,14 @@ rmdir "$pkg/kit/toolchain/licenses"
 # Every file the release holds (itself too): the launcher removes anything
 # else from kit\ and LICENSES\, which an older version unpacked over this
 # one left behind (tools/player-kit/launcher/tidy.hpp).
-(cd "$pkg" && { find . -type f | sed 's|^\./||'; echo kit/files.txt; } | LC_ALL=C sort -u | sed 's/$/\r/' > kit/files.txt)
+# Build the manifest only after a complete file scan.
+(cd "$pkg" && find . -type f) > "$stage/files.raw"
+printf '%s\n' './kit/files.txt' >> "$stage/files.raw"
+LC_ALL=C sort -u "$stage/files.raw" > "$stage/files.sorted"
+sed -e 's|^\./||' -e 's/$/\r/' "$stage/files.sorted" > "$pkg/kit/files.txt"
 
-rm -f "$out"
-(cd "$stage" && zip -q -r -9 "$out" "$PACKAGE")
-rm -rf "$stage"
+# Create beside the destination so a failed pack leaves its previous archive intact.
+archive_stage=$(mktemp -d "$(dirname "$out")/.qilin-package.XXXXXXXX")
+(cd "$stage" && zip -q -r -9 "$archive_stage/package.zip" "$PACKAGE")
+mv -fT "$archive_stage/package.zip" "$out"
 echo "Packaged $out ($(du -h "$out" | cut -f1))"

@@ -577,6 +577,61 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
     said.clear();
     code = extract(folder, out, {}, [&](const std::string& s) { said.push_back(s); }, error);
     check(code == 0 && said.size() == 1 && said[0].find("already") != std::string::npos, "a second extract is skipped");
+    // What it made gone (a folder deleted, a file a virus scanner took): extracted again, not "already".
+    fs::remove_all(out / "romfs");
+    said.clear();
+    code = extract(folder, out, {}, [&](const std::string& s) { said.push_back(s); }, error);
+    check(code == 0 && said.size() > 1 && read_file(out / "romfs" / "c.dat") == pattern(5000, 7),
+          "an extraction whose romfs was deleted is done again: " + error);
+    // Another, unreadable NSP in the folder (a partial download, another game's): the game is still found.
+    write_file(folder / "Partial.nsp", Bytes{'P', 'F', 'S', '0', 9, 9});
+    i = identify(folder, kBuildName, {});
+    check(i.code == 0 && i.ok, "an unreadable NSP beside the game's doesn't stop identify: " + i.message);
+    fs::remove(folder / "Partial.nsp");
+    // layout.txt written by hand, as the README shows: a BOM, no blanks around '=', paths relative to its folder.
+    {
+        const fs::path hand = tmp / "hand-layout";
+        write_file(hand / "layout.txt", text("\xEF\xBB\xBF# mine\r\nexefs=exefs\r  romfs   =  data/romfs  \n"));
+        const auto l = read_layout(hand, error);
+        check(l && l->exefs == hand / "exefs" && l->romfs == hand / "data" / "romfs", "a hand-written layout.txt: " + error);
+        write_file(hand / "layout.txt", text("exefs=exefs\nromfs=\" romfs #2\" # comment with \"quotes\"\n"
+                                             "aoc.01009BF0072D5001=old\naoc.0x01009bf0072d5001=new\n"));
+        const auto quoted = read_layout(hand, error);
+        check(quoted && quoted->romfs == hand / " romfs #2" && quoted->aoc.size() == 1 &&
+                  quoted->aoc[0].second == hand / "new" && error.empty(),
+              "the tool preserves quoted paths and uses the last path for each add-on");
+        write_file(hand / "layout.txt", text("exefs=exefs\nromfs=romfs\naoc.0=missing\n"));
+        check(!read_layout(hand, error) && error == "layout.txt line 3: bad title id",
+              "the tool reports an invalid add-on ID on the same line as the runtime");
+        fs::remove(hand / "layout.txt");
+        fs::create_directory(hand / "layout.txt");
+        check(!read_layout(hand, error) && fs::is_directory(hand / "layout.txt"),
+              "a directory cannot be opened as a layout file");
+    }
+    // --keys naming a folder with no prod.keys: said, not keys taken from elsewhere.
+    fs::create_directories(tmp / "no-keys-here");
+    Options named;
+    named.keys = tmp / "no-keys-here";
+    i = identify(folder, kBuildName, named);
+    check(i.code == 2 && i.message.find("--keys") != std::string::npos, "--keys without prod.keys: " + i.message);
+
+    // An extraction that stops part way (here an add-on whose data isn't in its NSP, found after the ExeFS and the
+    // RomFS are written) says why and leaves nothing of itself behind in the work folder.
+    {
+        const GameSet broken = make_game(keys, tmp / "broken");
+        write_file(broken.folder / "prod.keys", text(keys.file_text()));
+        const Bytes meta_pfs = make_pfs0({{"AddOnContent_01009bf0072d5001.cnmt", make_cnmt(kBaseTitleId + 0x1001, 65536, 0x82, kBaseTitleId)}});
+        const Bytes meta = make_nca(keys, nsp::ContentType::Meta, kBaseTitleId + 0x1001, {{1, 3, meta_pfs, 0, meta_pfs.size(), 12, {}, {}}},
+                                    key16(41), std::nullopt);
+        write_file(broken.folder / "DLC.nsp", make_pfs0({{"ff.cnmt.nca", meta}}));
+        const fs::path broken_out = tmp / "work-broken" / "game";
+        error.clear();
+        code = extract(broken.folder, broken_out, {}, [](const std::string&) {}, error);
+        check(code == 2 && error.find("add-on") != std::string::npos, "a failed extract says why: " + error);
+        check(!fs::exists(broken_out / "extract.part") && !fs::exists(broken_out / "layout.txt") &&
+                  !fs::exists(broken_out / "extract-stamp.txt"),
+              "a failed extract leaves no extract.part, layout.txt or stamp");
+    }
 
     // The update missing: exit 3. Its ticket missing (no title.keys): exit 2.
     const GameSet only_base = make_game(keys, tmp / "base-only", false);
@@ -592,6 +647,12 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
     crypto::Aes128(std::span<const uint8_t, 16>(keys.titlekek.data(), 16)).encrypt_ecb(enc);
     write_file(no_ticket.folder / "title.keys", text("01009bf0072d48000000000000000003 = " + nsp::hex(enc) + "\n"));
     check(identify(no_ticket.folder, kBuildName, {}).code == 0, "title key from title.keys");
+    // title.keys in the keys folder while prod.keys is beside the NSPs, and a prod.keys saved with a BOM.
+    fs::create_directories(no_ticket.folder / "keys");
+    fs::rename(no_ticket.folder / "title.keys", no_ticket.folder / "keys" / "title.keys");
+    write_file(no_ticket.folder / "prod.keys", text("\xEF\xBB\xBF" + keys.file_text().substr(keys.file_text().find('\n') + 1)));
+    i = identify(no_ticket.folder, kBuildName, {});
+    check(i.code == 0, "title.keys apart from prod.keys, prod.keys with a BOM: " + i.message);
 
     // An extracted folder: the right main, then another.
     const fs::path ex = tmp / "extracted";
@@ -604,13 +665,66 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
     code = extract(ex, tmp / "work2" / "game", {}, [](const std::string&) {}, error);
     const auto l2 = read_layout(tmp / "work2" / "game", error);
     check(code == 0 && l2 && fs::equivalent(l2->exefs, ex / "exefs") && l2->aoc.size() == 1, "an extracted folder's layout.txt names it");
+    i = identify(ex / "exefs" / "", kBuildName, {});
+    check(i.ok && i.message.find("1 add-on content pack") != std::string::npos, "an ExeFS folder uses its sibling RomFS and add-on content");
     write_file(ex / "exefs" / "main", fake_nso("f87603933acaa161726e465373dd020c"));
     i = identify(ex, kBuildName, {});
     check(i.code == 3 && i.message.find("1.3.0") != std::string::npos, "the base game's ExeFS: exit 3: " + i.message);
 
+    const fs::path collection = tmp / "versioned files", version = collection / "v196608";
+    write_file(collection / "v0" / "exefs" / "main", fake_nso("f87603933acaa161726e465373dd020c"));
+    write_file(collection / "v0" / "romfs" / "base.txt", text("base"));
+    write_file(collection / "exefs" / "main", fake_nso("f87603933acaa161726e465373dd020c"));
+    write_file(version / "exefs" / "main", fake_nso(kMainBuildId));
+    write_file(version / "exefs" / "sdk", Bytes(16, 1));
+    check(!identify(collection, kBuildName, {}).ok, "an update without its own RomFS does not use the base RomFS");
+    write_file(version / "romfs" / "updated.txt", text("updated"));
+    write_file(collection / "aoc" / "01009BF0072D5001" / "one.txt", text("shared"));
+    write_file(collection / "aoc" / "01009BF0072D5002" / "old.txt", text("shared"));
+    write_file(version / "aoc" / "01009BF0072D5002" / "romfs" / "two.txt", text("local"));
+    i = identify(collection, kBuildName, {});
+    check(i.ok && i.message.find("2 add-on content packs") != std::string::npos, "the collection selects the verified build and both add-ons");
+    const fs::path collection_work = tmp / "work collection";
+    code = extract(collection, collection_work, {}, [](const std::string&) {}, error);
+    const auto collected = read_layout(collection_work, error);
+    check(code == 0 && collected && fs::equivalent(collected->exefs, version / "exefs") &&
+              fs::equivalent(collected->romfs, version / "romfs") && collected->aoc.size() == 2 &&
+              fs::equivalent(collected->aoc[0].second, collection / "aoc" / "01009BF0072D5001") &&
+              fs::equivalent(collected->aoc[1].second, version / "aoc" / "01009BF0072D5002" / "romfs"),
+          "layout.txt points to the selected build and prefers its own copy of an add-on");
+    const fs::path second = collection / "update copy";
+    write_file(second / "exefs" / "main", fake_nso(kMainBuildId));
+    write_file(second / "exefs" / "sdk", Bytes(16, 1));
+    write_file(second / "romfs" / "updated.txt", text("another copy"));
+    i = identify(collection, kBuildName, {});
+    check(!i.ok && i.message.find("more than one extracted") != std::string::npos &&
+              i.message.find("update copy") != std::string::npos && i.message.find("v196608") != std::string::npos,
+          "a collection with two matching builds asks for a specific folder");
+
+    // Another game's NSP: named by its title ID and version, exit 3.
+    {
+        const fs::path other = tmp / "other-game";
+        write_file(other / "prod.keys", text(keys.file_text()));
+        const Bytes meta_pfs = make_pfs0({{"Application_0100000000010000.cnmt", make_cnmt(0x0100000000010000ull, 0, 0x80, 0)}});
+        const Bytes meta = make_nca(keys, nsp::ContentType::Meta, 0x0100000000010000ull, {{1, 3, meta_pfs, 0, meta_pfs.size(), 12, {}, {}}},
+                                    key16(42), std::nullopt);
+        write_file(other / "Other.nsp", make_pfs0({{"ee.cnmt.nca", meta}}));
+        i = identify(other, kBuildName, {});
+        check(i.code == 3 && i.id == "0100000000010000" && i.message.find("title 0100000000010000 version 1.0.0") != std::string::npos,
+              "another game's NSP: exit 3 naming it: " + i.message);
+    }
+
     // A file, a missing path, an empty folder.
     write_file(tmp / u8"ü.bin", Bytes{1, 2});
     check(identify(tmp / u8"ü.bin", kBuildName, {}).code == 2, "a file: exit 2");
+    write_file(tmp / "Game.NSP", Bytes{1, 2});
+    i = identify(tmp / "Game.NSP", kBuildName, {});
+    check(i.code == 2 && i.message.find("one NSP file, not a folder") != std::string::npos, "one NSP chosen: exit 2: " + i.message);
+    write_file(tmp / "cart" / "Game.xci", Bytes{1, 2});
+    i = identify(tmp / "cart" / "Game.xci", kBuildName, {});
+    check(i.code == 2 && i.message.find("(XCI)") != std::string::npos, "an XCI chosen: exit 2: " + i.message);
+    i = identify(tmp / "cart", kBuildName, {});
+    check(i.code == 2 && i.message.find("cartridge image (XCI)") != std::string::npos, "a folder of XCI: exit 2: " + i.message);
     check(identify(tmp / "missing", kBuildName, {}).code == 2, "missing: exit 2");
     fs::create_directories(tmp / "empty");
     check(identify(tmp / "empty", kBuildName, {}).code == 2, "an empty folder: exit 2");

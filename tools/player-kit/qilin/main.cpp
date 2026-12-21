@@ -7,7 +7,9 @@
 //       the NSPs' ExeFS, RomFS and add-on content into <game folder>, or for an
 //       extracted folder only <game folder>/layout.txt naming it
 //   qilin lift <game folder> <gen folder> --kit <kit folder>
-//       the lifter (the kit's Python, kit/lift/recomp) on main and sdk
+//       the lifter (the kit's Python, kit/lift/recomp) on main and sdk, on
+//       several processes; skipped for a module lifted already by the same
+//       lifter (<game folder>/lift-<module>.stamp)
 //   qilin shaders <game folder> --kit <kit folder>
 //       the game's shader programs as SPIR-V, <game folder>/shaders.pack: the kit's
 //       Python runs kit/gpu/build_shader_cache.py with the kit's own translator
@@ -114,7 +116,12 @@ int cmd_extract(const Args& a) {
 
 // The kit's Python: QILIN_PYTHON if set, else the one the kit bundles.
 std::optional<fs::path> find_python(const fs::path& kit) {
-    if (const char* env = std::getenv("QILIN_PYTHON"); env && *env) return qilin::native_path(env);
+    // (the wide environment on Windows: a path outside the ANSI code page)
+#if defined(_WIN32)
+    if (const wchar_t* env = _wgetenv(L"QILIN_PYTHON"); env && *env) return fs::path(env);
+#else
+    if (const char* env = std::getenv("QILIN_PYTHON"); env && *env) return fs::path(env);
+#endif
     std::vector<fs::path> candidates;
 #if defined(_WIN32)
     candidates.push_back(kit / "python" / "python.exe");
@@ -177,8 +184,11 @@ int cmd_lift(const Args& a) {
             return 2;
         }
         out("Lifting " + std::string(m.name) + "\n");
+        // --stamp (recomp/files.py): in the game folder, not gen/ (the launcher keys every object on gen/'s other
+        // files), so a rebuild with the same lifter and game skips the lift and its unchanged files.
         std::vector<std::string> args{"-I", "-c", kBoot, qilin::utf8_path(lifter), qilin::utf8_path(nso), qilin::utf8_path(gen / m.name),
-                                      "--name", m.name, "--base", m.base};
+                                      "--name", m.name, "--base", m.base,
+                                      "--stamp", qilin::utf8_path(game / ("lift-" + std::string(m.name) + ".stamp"))};
         if (std::string_view(m.name) == "main") {
             args.push_back("--dispatched");
             args.push_back(qilin::utf8_path(dispatched));
@@ -194,6 +204,9 @@ int cmd_lift(const Args& a) {
 
 // The kit's shader translator for this processor (tools/gpu/publish_translator.py's, one per platform).
 std::optional<fs::path> find_translator(const fs::path& kit) {
+#if defined(__ANDROID__)
+    if (const char* env = std::getenv("QILIN_SHADER_TRANSLATOR"); env && *env) return qilin::native_path(env);
+#endif
 #if defined(_WIN32)
     const fs::path p = kit / "bin" / "shader_xlate.exe";
 #elif defined(__APPLE__) && defined(__aarch64__)
@@ -245,7 +258,9 @@ int cmd_shaders(const Args& a) {
 int cmd_list(const Args& a) {
     if (a.positional.size() != 1) return usage();
     const fs::path file = qilin::native_path(a.positional[0]);
-    const auto keys_found = toad::nsp::find_keys(file.parent_path(), a.keys ? std::optional<fs::path>(qilin::native_path(*a.keys)) : std::nullopt);
+    // (absolute: "game.nsp" has no parent folder of its own, and keys beside it would go unseen)
+    std::error_code abs_ec;
+    const auto keys_found = toad::nsp::find_keys(fs::absolute(file, abs_ec).parent_path(), a.keys ? std::optional<fs::path>(qilin::native_path(*a.keys)) : std::nullopt);
     if (!keys_found) {
         err("No prod.keys found: give --keys, or put it beside the NSP.\n");
         return 2;

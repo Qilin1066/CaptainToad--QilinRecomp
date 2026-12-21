@@ -1,12 +1,16 @@
 // Shared fonts without the game: BFTTF both ways and as the SDK's own decoder reads it, the sfnt check, the search
 // order in a folder of made-up fonts, and the image put in guest memory.
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <vector>
 
 #include "nx/font/shared_font.h"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 
 using namespace nx::font;
 
@@ -58,6 +62,25 @@ int main() {
     std::vector<uint8_t> broken = font;
     broken[27] = 200;  // the table runs past the end
     check(!is_sfnt(broken), "a table past the end is not");
+    broken = font;
+    broken[23] = 24;
+    check(!is_sfnt(broken), "a table cannot start inside the directory");
+    broken[23] = 29;
+    check(!is_sfnt(broken), "an unaligned top-level table is invalid");
+    constexpr uint32_t table_count = 65, directory_size = 12 + 16 * table_count;
+    std::vector<uint8_t> large_directory(directory_size + table_count * 4, 0);
+    large_directory[1] = 1;
+    large_directory[5] = table_count;
+    large_directory[6] = 4, large_directory[9] = 6, large_directory[11] = 16;
+    for (uint32_t i = 0; i < table_count; ++i) {
+        const size_t record = 12 + 16 * i;
+        const uint32_t offset = directory_size + 4 * i;
+        large_directory[record] = uint8_t('A' + i / 26), large_directory[record + 1] = uint8_t('A' + i % 26);
+        large_directory[record + 2] = 'A', large_directory[record + 3] = 'A';
+        large_directory[record + 10] = uint8_t(offset >> 8), large_directory[record + 11] = uint8_t(offset);
+        large_directory[record + 15] = 4;
+    }
+    check(is_sfnt(large_directory), "a complete directory can contain more than 64 tables");
 
     for (uint32_t key : {kBfttfKey, kBfttfKeyAlt, 0u}) {
         const std::vector<uint8_t> b = encode_bfttf(font, key);
@@ -70,6 +93,7 @@ int main() {
               "the SDK's decoder reads what encode_bfttf writes");
     }
     const std::vector<uint8_t> enc = encode_bfttf(font);
+    check(encode_bfttf(font, 1).empty(), "the writer refuses an unsupported encoding key");
     check(enc[0] == 0x36 && enc[1] == 0xF8 && enc[2] == 0x1A && enc[3] == 0x1E, "the header of the usual key");
     check(!decode_bfttf(font), "a plain font is not BFTTF");
     std::vector<uint8_t> short_one = enc;
@@ -91,7 +115,9 @@ int main() {
             put(8 + i, rev(w) ^ kBfttfKey);
         }
         const auto back = decode_bfttf(swapped);
-        check(back && *back == font, "the byte-swapped word order decodes too");
+        check(is_bfttf(swapped) && back && *back == font, "the byte-swapped word order is recognized and decoded");
+        swapped.resize(8 + font.size());
+        check(!decode_bfttf(swapped), "the last reversed word must be complete");
     }
 
     const std::vector<uint8_t> img = guest_image(font);
@@ -101,8 +127,7 @@ int main() {
     check(sdk_decode(img_sdk) == 8, "guest image: the SDK's decoder sees it as plain");
 
     // Search order in a folder.
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "toad_font_test";
-    std::filesystem::remove_all(dir);
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("toad_font_test-" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(dir);
     const std::filesystem::path dirs[] = {dir};
     check(find_font(SharedFontType::Korean, dirs, nullptr, false).ttf.empty(), "an empty folder has nothing");
@@ -118,11 +143,39 @@ int main() {
     write(dir / "shared_0.ttf", std::vector<uint8_t>(64, 0xEE));
     f = find_font(SharedFontType::Standard, dirs, nullptr, false);
     check(!f.ttf.empty() && f.ttf[28] == 9, "a file that is not a font is passed over");
+    check(f.rejected.size() == 1 && f.rejected[0] == qilin::utf8_path(dir / "shared_0.ttf"),
+          "and named, for the log");
     const std::filesystem::path env = dir / "env.ttf";
     write(env, tiny_font(7));
     std::filesystem::remove(dir / "shared.ttf");
     f = find_font(SharedFontType::ChineseTraditional, dirs, env.string().c_str(), false);
     check(!f.ttf.empty() && f.ttf[28] == 7, "TOAD_SHARED_FONT after the folder");
+    const auto unicode = dir / u8"\u65e5\u672c\u8a9e.ttf";
+    write(unicode, tiny_font(6));
+    const std::string utf8 = qilin::utf8_path(unicode);
+    f = find_font(SharedFontType::ChineseTraditional, dirs, utf8.c_str(), false);
+    check(!f.ttf.empty() && f.ttf[28] == 6 && f.source == utf8, "a UTF-8 font path and source name round trip");
+#if defined(_WIN32)
+    const auto original_font = qilin::rt::environment_path("TOAD_SHARED_FONT");
+    _wputenv_s(L"TOAD_SHARED_FONT", unicode.c_str());
+    f = find_font(SharedFontType::ChineseTraditional, dirs, qilin::rt::environment_path("TOAD_SHARED_FONT"), false);
+    check(!f.ttf.empty() && f.ttf[28] == 6 && f.source == utf8, "native Windows environment font paths keep Unicode");
+    _wputenv_s(L"TOAD_SHARED_FONT", original_font.c_str());
+
+    const auto original_windir = qilin::rt::environment_path("WINDIR");
+    const auto windows = dir / "Alternate Windows";
+    std::filesystem::create_directories(windows / "Fonts");
+    write(windows / "Fonts" / "arialuni.ttf", tiny_font(8));
+    _wputenv_s(L"WINDIR", windows.c_str());
+    f = find_font(SharedFontType::ChineseTraditional, {}, nullptr, true);
+    check(!f.ttf.empty() && f.ttf[28] == 8, "system font lookup uses the actual Windows directory");
+    write(windows / "Fonts" / "malgun.ttf", tiny_font(5));
+    f = find_font(SharedFontType::Korean, {}, nullptr, true);
+    check(!f.ttf.empty() && f.ttf[28] == 5, "Korean: Malgun Gothic first (Hangul)");
+    f = find_font(SharedFontType::Standard, {}, nullptr, true);
+    check(!f.ttf.empty() && f.ttf[28] == 8, "only for Korean");
+    _wputenv_s(L"WINDIR", original_windir.c_str());
+#endif
     std::filesystem::remove_all(dir);
 
     check(std::strcmp(console_file_name(SharedFontType::Standard), "nintendo_udsg-r_std_003.bfttf") == 0,

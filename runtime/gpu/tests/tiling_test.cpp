@@ -66,7 +66,7 @@ void check_box(const Surface& s, const Box& b, std::mt19937& rng) {
     const uint64_t row = uint64_t(b.width) * s.bytes_per_element, row_pitch = row + 3, slice_pitch = row_pitch * b.height + 5;
     std::vector<uint8_t> src(slice_pitch * b.depth);
     for (auto& v : src) v = uint8_t(rng());
-    CHECK(swizzle_box(tiled, s, b, src.data(), row_pitch, slice_pitch));
+    CHECK(swizzle_box(tiled, s, b, src, row_pitch, slice_pitch));
     std::vector<uint8_t> want = before;
     for (uint32_t k = 0; k < b.depth; k++)
         for (uint32_t r = 0; r < b.height; r++)
@@ -75,12 +75,22 @@ void check_box(const Surface& s, const Box& b, std::mt19937& rng) {
                     src[k * slice_pitch + r * row_pitch + i];
     CHECK(tiled == want);
     std::vector<uint8_t> back(src.size(), 0);
-    CHECK(deswizzle_box(tiled, s, b, back.data(), row_pitch, slice_pitch));
+    CHECK(deswizzle_box(tiled, s, b, back, row_pitch, slice_pitch));
     bool same = true;
     for (uint32_t k = 0; k < b.depth; k++)
         for (uint32_t r = 0; r < b.height; r++)
             same &= std::memcmp(&back[k * slice_pitch + r * row_pitch], &src[k * slice_pitch + r * row_pitch], row) == 0;
     CHECK(same);
+    for (uint32_t k = 0; k < b.depth; ++k) {
+        for (uint32_t r = 0; r < b.height; ++r) {
+            const uint64_t row_end = k * slice_pitch + r * row_pitch + row;
+            CHECK(std::ranges::all_of(std::span(back).subspan(row_end, row_pitch - row),
+                                     [](uint8_t value) { return value == 0; }));
+        }
+        const uint64_t slice_end = k * slice_pitch + b.height * row_pitch;
+        CHECK(std::ranges::all_of(std::span(back).subspan(slice_end, slice_pitch - b.height * row_pitch),
+                                 [](uint8_t value) { return value == 0; }));
+    }
     // Outside the surface, or a pitch shorter than a row: refused, nothing written.
     Box over = b;
     over.x = s.width - b.width + 1;
@@ -168,11 +178,73 @@ void check_packaged() {
     CHECK(deswizzle_texture(wrong, tiled, scrambled) && scrambled != lin);
 }
 
+void check_invalid_geometry() {
+    const Surface enormous{UINT32_MAX, UINT32_MAX, 2, 16, 0, 0};
+    CHECK(!block_linear_size(enormous) && !linear_size(enormous));
+    TextureDesc unreasonable;
+    unreasonable.width = 1u << 20;
+    unreasonable.height = 1u << 20;
+    unreasonable.layers = UINT32_MAX;
+    CHECK(describe_texture(unreasonable).levels.empty());
+    TextureDesc small;
+    small.width = 8, small.height = 2, small.levels = 5;
+    CHECK(describe_texture(small).levels.empty());
+    small.levels = 4;
+    CHECK(describe_texture(small).levels.size() == 4);
+
+    const Surface simple{8, 2, 1, 4, 0, 0};
+    std::vector<uint8_t> shared(block_linear_size(simple), 0x5A);
+    const auto original = shared;
+    CHECK(!swizzle(std::span(shared).first(64), shared, simple));
+    CHECK(!deswizzle(shared, std::span(shared).first(64), simple));
+    CHECK(shared == original);
+    constexpr Box box{0, 0, 0, 8, 2, 1};
+    const std::vector<uint8_t> box_source(64);
+    CHECK(!swizzle_box(shared, simple, box, box_source.data(), UINT64_MAX, 0));
+    CHECK(!swizzle_box(shared, simple, box, std::span(box_source).first(63), 32, 0));
+    CHECK(!swizzle_box(shared, simple, box, shared.data(), 32, 0));
+    CHECK(!deswizzle_box(shared, simple, box, std::span(shared).first(64), 32, 0));
+    std::vector<uint8_t> short_output(63, 0x6e);
+    CHECK(!deswizzle_box(shared, simple, box, short_output, 32, 0));
+    CHECK(std::ranges::all_of(short_output, [](uint8_t value) { return value == 0x6e; }));
+    CHECK(shared == original);
+
+    constexpr Surface sliced{8, 2, 2, 4, 0, 1};
+    constexpr Box slice_box{0, 0, 0, 8, 2, 2};
+    std::vector<uint8_t> voxels(block_linear_size(sliced)), packed(134, 0x5a), restored(134, 0x5a);
+    packed[0] = packed[67] = packed.back() = 0xa5;
+    CHECK(!swizzle_box(voxels, sliced, slice_box, packed, 35, 66));
+    CHECK(swizzle_box(voxels, sliced, slice_box, packed, 35, 67));
+    CHECK(deswizzle_box(voxels, sliced, slice_box, restored, 35, 67) && restored == packed);
+
+    TextureLayout broken = describe_texture(small);
+    std::vector<uint8_t> tiled(broken.tiled_size, 0xA5), linear(broken.linear_size, 0x5A);
+    const auto before = linear;
+    broken.levels[2].linear_offset = broken.linear_size;
+    CHECK(!deswizzle_texture(broken, tiled, linear));
+    CHECK(linear == before);
+    broken = describe_texture(small);
+    broken.levels[1].linear_offset = broken.levels[0].linear_offset;
+    CHECK(!deswizzle_texture(broken, tiled, linear) && linear == before);
+    broken = describe_texture(small);
+    broken.levels[1].tiled_offset = broken.levels[0].tiled_offset;
+    CHECK(!deswizzle_texture(broken, tiled, linear) && linear == before);
+    small.layers = 2;
+    broken = describe_texture(small);
+    tiled.assign(broken.tiled_size, 0xA5);
+    linear.assign(broken.linear_size, 0x5A);
+    broken.tiled_layer_stride = 1;
+    CHECK(!deswizzle_texture(broken, tiled, linear));
+    CHECK(std::ranges::all_of(linear, [](uint8_t value) { return value == 0x5a; }));
+}
+
 }  // namespace
 
 int main() {
     std::mt19937 rng(1234);
     const uint32_t bpe[] = {1, 2, 4, 8, 12, 16};
+    check_box(Surface{113, 25, 5, 3, 1, 1}, Box{5, 6, 1, 101, 18, 4}, rng);
+    check_box(Surface{80, 10, 2, 4, 0, 0}, Box{16, 1, 0, 64, 9, 2}, rng);
     for (uint32_t b : bpe)
         for (uint32_t bh = 0; bh <= 5; bh++) {
             check_surface(Surface{37, 21, 1, b, bh, 0}, rng);     // ragged edges
@@ -189,5 +261,6 @@ int main() {
     check_box(Surface{19, 13, 9, 4, 1, 2}, Box{2, 3, 4, 10, 7, 5}, rng);  // 3D slices
     check_layouts();
     check_packaged();
+    check_invalid_geometry();
     return test::check_result();
 }

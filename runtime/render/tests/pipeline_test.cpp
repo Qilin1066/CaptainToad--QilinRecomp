@@ -41,6 +41,7 @@
 #include "own_device.hpp"
 #include "pipeline_store.hpp"
 #include "qilin/host/display.hpp"
+#include "qilin/path.hpp"
 
 namespace {
 
@@ -123,6 +124,10 @@ void test_files() {
     expect(program_hash(got[0]) == program_hash(records[0]) && !(program_hash(got[0]) == program_hash(got[1])),
            "journal: program hashes");
     const size_t record = (journal.size() - encode_journal_header(kCaps).size()) / 5;
+    expect(decode_journal(bytes_of(journal), kCaps, got).header_ok && got.size() == 5,
+           "journal: reading again replaces the previous output");
+    expect(!decode_journal({}, kCaps, got).header_ok && got.empty(),
+           "journal: missing input clears previous output");
     got.clear();
     j = decode_journal(bytes_of(journal).first(journal.size() - 3), kCaps, got);
     expect(j.header_ok && got.size() == 4 && j.dropped == 1, "journal: the last record cut short is dropped");
@@ -165,6 +170,11 @@ void test_files() {
                back_m.states.size() == 3 && !std::memcmp(back_m.states.data(), m.states.data(), 3 * sizeof(PipelineDesc)),
            "manifest: round trip");
     expect(encode_manifest(back_m) == text, "manifest: written the same again");
+    Manifest mixed;
+    error = "previous failure";
+    expect(parse_manifest("\xEF\xBB\xBF  toad-pipelines 1 \r  # comment\r\np - - - - -\ns\rd 0 0",
+                          mixed, error) && error.empty() && mixed.draws.size() == 1,
+           "manifest: BOM, whitespace and mixed line endings are accepted");
     Manifest merged = back_m;
     Manifest more;
     more.programs = {m.programs[1], m.programs[0]};
@@ -182,7 +192,8 @@ void test_files() {
     for (const char* bad_text :
          {"toad-pipelines 2\n", "p - - - - -\n", "toad-pipelines 1\np 12 - - - -\n", "toad-pipelines 1\ns x=1\n",
           "toad-pipelines 1\ns c8=1\n", "toad-pipelines 1\nd 0 0\n", "toad-pipelines 1\ns b0=1,2\n",
-          "toad-pipelines 1\nq\n"}) {
+          "toad-pipelines 1\np - - - - -\ns\nd 0x 0\n",
+          "toad-pipelines 1\np - - - - -\ns\nd 0 0suffix\n", "toad-pipelines 1\nq\n"}) {
         expect(!parse_manifest(bad_text, back_m, error) && back_m.empty() && !error.empty(),
                "manifest: a damaged one refused");
     }
@@ -193,6 +204,14 @@ void test_files() {
 // ---- 2. the queue -------------------------------------------------------------------------------------------------
 
 void test_queue() {
+    {
+        CompileQueue q(UINT32_MAX);
+        expect(q.threads() >= 1 && q.threads() <= 64, "queue: worker requests are bounded");
+        std::atomic<bool> ran = false;
+        q.push([&ran] { ran = true; }, CompileQueue::Priority::now);
+        q.wait_idle();
+        expect(ran, "queue: a bounded worker pool still executes submitted work");
+    }
     {
         CompileQueue q(4);
         constexpr int kProducers = 8, kJobs = 5000;
@@ -436,6 +455,16 @@ PipelineKey blended_key(const ProgramTemplate& t) {
     return key;
 }
 
+std::filesystem::path only(const std::filesystem::path& folder, const char* ext);
+
+unsigned incomplete_cache_reads = 0;
+VKAPI_ATTR VkResult VKAPI_CALL incomplete_cache_data(VkDevice, VkPipelineCache, size_t* size, void* output) {
+    *size = 32;
+    if (!output) return VK_SUCCESS;
+    ++incomplete_cache_reads;
+    return VK_INCOMPLETE;
+}
+
 void test_store(const std::filesystem::path& folder) {
     toad_test::OwnDevice dev;
     if (!dev.create(true)) {
@@ -444,12 +473,24 @@ void test_store(const std::filesystem::path& folder) {
     }
     std::printf("pipeline_test: own device %s, graphics pipeline library %s\n", dev.gpu.name.c_str(),
                 dev.library ? "yes" : "no");
+    {
+        PipelineOptions empty;
+        empty.prewarm = true;
+        empty.manifest = false;
+        empty.prebuild_threads = 64;
+        PipelineStore store(dev.gpu, empty, 0);
+        store.prebuild_now({});
+        const PipelineStats stats = store.stats();
+        expect(stats.prebuild_jobs == 0 && stats.prebuild_threads == 0 && !store.prebuild_progress().running,
+               "prebuild: empty inputs finish without starting workers");
+    }
     nx::gpu::ShaderInfo vs, fs;
     vs.stage = nx::gpu::Stage::vertex, vs.spirv = kFlatVert, vs.input_mask = 3;
     fs.stage = nx::gpu::Stage::fragment, fs.spirv = kFlatFrag, fs.uniform_buffers = kTint;
     const ShaderStage stages[] = {{&vs, nullptr}, {&fs, nullptr}};
     PipelineOptions o;
-    o.folder = (folder / "store").string();
+    const auto store_folder = folder / std::filesystem::path(u8"store-\u00e9-\u4fdd");
+    o.folder = qilin::utf8_path(store_folder);
     o.prewarm = false;
     o.missing = MissingPipeline::wait;
     {
@@ -469,6 +510,45 @@ void test_store(const std::filesystem::path& folder) {
                "dynamic delta: the full set, then nothing, then the one change");
         const uint8_t* px = reference.data();
         expect(px[0] > 200 && px[1] < 10 && px[(kW - 1) * 4 + 1] > 150, "store: the quads drawn");
+        expect(plain.save_now(), "store: save the first key to a Unicode path");
+        const auto keys = only(store_folder, ".keys");
+        const auto cache = only(store_folder, ".cache");
+        std::vector<uint8_t> previous_cache, unchanged_cache;
+        expect(read_file(cache, previous_cache), "store: read the complete saved driver cache");
+        const auto cache_info = inspect_pipeline_file(cache);
+        expect(cache_info.kind == PipelineFileInfo::Kind::driver_cache && cache_info.status == PipelineFileInfo::Status::valid &&
+               cache_info.payload_bytes > 0 && cache_info.stored_bytes == previous_cache.size() &&
+               cache_info.vendor == dev.gpu.properties.vendorID, "store: inspect recorded driver cache without asking Vulkan");
+        std::error_code removed;
+        expect(std::filesystem::remove(keys, removed) && !removed, "store: remove the journal during the run");
+        PipelineKey variant = key;
+        variant.blend[0] = {1, 2, 2, 2, 2, 1, 1, 0xF};
+        expect(plain.graphics(*t, variant, waiting, retired) != VK_NULL_HANDLE, "store: create a variant before cache saving");
+        const auto getter = vkGetPipelineCacheData;
+        incomplete_cache_reads = 0;
+        vkGetPipelineCacheData = incomplete_cache_data;
+        const bool incomplete = plain.save_now();
+        vkGetPipelineCacheData = getter;
+        expect(!incomplete && incomplete_cache_reads == 3 && read_file(cache, unchanged_cache) &&
+               unchanged_cache == previous_cache, "store: incomplete cache reads keep the previous complete cache");
+        expect(plain.save_now(), "store: a later save retries the driver cache");
+        std::vector<uint8_t> bytes;
+        std::vector<KeyRecord> records;
+        expect(read_file(keys, bytes) && decode_journal(bytes, plain.caps().bits(), records).header_ok &&
+                   records.size() == 2,
+               "store: the recovered journal includes both the earlier and later states");
+        const auto journal = inspect_pipeline_file(keys);
+        expect(journal.kind == PipelineFileInfo::Kind::journal && journal.status == PipelineFileInfo::Status::valid &&
+               journal.valid_records == 2 && journal.dynamic_caps == plain.caps().bits(), "store: inspect pipeline journal contents");
+        const auto truncated = store_folder / "truncated-copy";
+        if (!bytes.empty()) {
+            std::ofstream(truncated, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()),
+                                                           std::streamsize(bytes.size() - 1));
+            const auto partial = inspect_pipeline_file(truncated);
+            expect(partial.status == PipelineFileInfo::Status::damaged && partial.valid_records == 1 &&
+                   partial.rejected_records == 1 && partial.valid_bytes < journal.valid_bytes,
+                   "store: inspection reports the intact prefix of a truncated journal");
+        }
         if (dev.library) {
             PipelineOptions lo = o;
             lo.folder = (folder / "store-library").string();
@@ -570,6 +650,28 @@ void test_store(const std::filesystem::path& folder) {
                "layout failure: not kept; made at the next try");
         expect(fail.graphics(*again, blended_key(*again), waiting, retired) != VK_NULL_HANDLE,
                "layout failure: the program draws once made");
+    }
+
+    {
+        const auto keys = only(store_folder, ".keys");
+        std::vector<uint8_t> bytes;
+        std::vector<KeyRecord> records;
+        PipelineStore snapshot(dev.gpu, o, 0);
+        const auto caps = snapshot.caps().bits();
+        const bool loaded = read_file(keys, bytes) && decode_journal(bytes, caps, records).header_ok && records.size() == 2;
+        expect(loaded, "store: original states available for compaction");
+        if (loaded) {
+            const std::string duplicates = encode_journal_header(caps) + encode_record(records[0]) +
+                                           encode_record(records[0]) + encode_record(records[1]);
+            const auto original = bytes;
+            {
+                std::ofstream output(keys, std::ios::binary | std::ios::trunc);
+                output << duplicates;
+            }
+            PipelineStore compact(dev.gpu, o, 0);
+            expect(compact.stats().record_loaded == 2 && compact.save_now(), "store: duplicates trigger journal compaction");
+            expect(read_file(keys, bytes) && bytes == original, "store: compaction preserves the order and bytes of unique states");
+        }
     }
 
     // pipeline_stats() and pipeline_prebuild() from another thread while attached stores are destroyed: never into
@@ -1032,9 +1134,9 @@ void test_renderer(const std::filesystem::path& folder) {
         unseen.pack_vs = *pack->find(skeys[2]), unseen.pack_fs = *pack->find(skeys[3]);
         use_shader_pack(&*pack);
 
-        const auto file = folder / "game.manifest";
+        const auto file = folder / std::filesystem::path(u8"game-\u4fdd.manifest");
         PipelineOptions rec = none;
-        rec.manifest_out = file.string();
+        rec.manifest_out = qilin::utf8_path(file);
         const Run reference = run(display, recorded, rec, false);
         Manifest m;
         std::vector<uint8_t> bytes;
@@ -1059,8 +1161,9 @@ void test_renderer(const std::filesystem::path& folder) {
             PipelineOptions pre = none;
             pre.missing = MissingPipeline::closest;
             pre.dynamic_state = c.dynamic, pre.pipeline_library = c.library;
-            pre.manifest_file = file.string();
+            pre.manifest_file = qilin::utf8_path(file);
             pre.progress_bar = false;
+            pre.prebuild_threads = 64;
             pre.unseen = true;
             const Run got = run(display, recorded, pre, true);
             const std::string what = std::string("built ahead, ") + c.name;
@@ -1070,6 +1173,9 @@ void test_renderer(const std::filesystem::path& folder) {
                         static_cast<unsigned long long>(got.stats.manifest_resolved),
                         static_cast<unsigned long long>(got.stats.manifest_states),
                         static_cast<unsigned long long>(got.stats.unseen_built));
+            expect(got.stats.prebuild_jobs > 0 &&
+                       got.stats.prebuild_threads == std::min<uint64_t>(pre.prebuild_threads, got.stats.prebuild_jobs),
+                   "prebuild workers use the lower of the configured limit and the number of jobs");
             expect(got.stats.manifest_resolved == m.draws.size() && got.stats.unseen_built == 1,
                    "manifest: every state resolved, the unseen program built in its likeliest state");
             expect(got.frames == 1 && got.stats.waited == 0 && got.stats.skipped == 0 && got.stats.substituted == 0,
@@ -1253,6 +1359,18 @@ int main() {
         ici.pApplicationInfo = &app;
         if (vkCreateInstance(&ici, nullptr, &keep) == VK_SUCCESS)
             destroy_keep = reinterpret_cast<PFN_vkDestroyInstance>(vkGetInstanceProcAddr(keep, "vkDestroyInstance"));
+    }
+    // A loader without a driver (a CI runner): no instance, or one without a device.
+    uint32_t devices = 0;
+    if (keep) {
+        const auto enumerate =
+            reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(vkGetInstanceProcAddr(keep, "vkEnumeratePhysicalDevices"));
+        if (enumerate) enumerate(keep, &devices, nullptr);
+    }
+    if (devices == 0) {
+        if (keep && destroy_keep) destroy_keep(keep, nullptr);
+        std::puts(failures ? "pipeline_test: failed" : "pipeline_test: no Vulkan device: GPU parts skipped");
+        return failures ? 1 : 77;
     }
     const auto folder = std::filesystem::temp_directory_path() /
                         ("toad_pipeline_test_" + std::to_string(std::random_device{}()));

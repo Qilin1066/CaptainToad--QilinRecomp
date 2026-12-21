@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace qilin::host {
 
@@ -55,9 +56,12 @@ inline bool even_refresh(double hz) {
 // display's own clock; main.cpp gives the pictures between two frames their
 // phase by it). A period of 0 (not known): now.
 inline uint64_t next_vblank(uint64_t now_ns, uint64_t vblank_ns, uint64_t period_ns) {
-    if (period_ns == 0) return now_ns;
-    if (now_ns < vblank_ns) return vblank_ns - (vblank_ns - now_ns) / period_ns * period_ns;
-    return vblank_ns + ((now_ns - vblank_ns) / period_ns + 1) * period_ns;
+    if (!period_ns) return now_ns;
+    const uint64_t phase = now_ns < vblank_ns ? (vblank_ns - now_ns) % period_ns
+                                             : period_ns - (now_ns - vblank_ns) % period_ns;
+    const uint64_t wait = phase ? phase : period_ns;
+    return now_ns + (wait <= std::numeric_limits<uint64_t>::max() - now_ns
+                         ? wait : std::numeric_limits<uint64_t>::max() - now_ns);
 }
 
 }  // namespace qilin::host

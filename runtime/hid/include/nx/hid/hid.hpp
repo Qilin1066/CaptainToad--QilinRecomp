@@ -26,6 +26,7 @@ struct PadSource {
     virtual void rumble(int player, float lo, float hi) = 0;
     // A player's motion readings since the last call, oldest first (none: the mouse stands in).
     virtual std::vector<qilin::host::MotionReading> take_motion(int player);
+    virtual void drain_motion(int player, std::vector<qilin::host::MotionReading>& out);
     // Whether a player has a controller (by default only the first does).
     virtual bool connected(int player) const;
     // The mouse over the window: where, and its left and right buttons. False when there's none.
@@ -77,6 +78,8 @@ Config config();
 
 // The stick pointer, while it's on: where (for the core to draw a cursor).
 bool stick_pointer(float& x, float& y);
+// Whether the stick pointer is on, docked too (where the stick aims through the six-axis sensor).
+bool stick_pointer_on();
 
 // A player's six-axis sensor recentred (-1: everyone's): a real sensor keeps its tilt (gravity says it) and faces
 // ahead again; an emulated one is level and ahead.

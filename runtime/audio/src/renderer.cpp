@@ -3,6 +3,7 @@
 // the update parsing, mixing, resampling and aux rings are this project's.
 #include "nx/audio/renderer.h"
 #include "nx/audio/thread_priority.h"
+#include "qilin/rt/bytes.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -12,18 +13,6 @@
 namespace nx::audio {
 
 namespace {
-
-// A stable sort in place: std::stable_sort asks for a buffer each call, and these run on the pump's thread every frame
-// over a few entries.
-template <class Less>
-void insertion_sort(std::vector<int>& v, Less less) {
-    for (size_t i = 1; i < v.size(); i++) {
-        const int x = v[i];
-        size_t j = i;
-        for (; j > 0 && less(x, v[j - 1]); j--) v[j] = v[j - 1];
-        v[j] = x;
-    }
-}
 
 constexpr uint32_t kMaxSampleCount = 4800;
 constexpr uint64_t kMaxStep = uint64_t{8} << 32;  // source samples per output sample (pitch and rate together)
@@ -75,11 +64,16 @@ size_t update_out_size(const RendererParams& p) {
 Renderer::Renderer(const RendererParams& p) : params_(p) {
     voices_.resize(size_t(std::max(p.voice_count, 0)));
     channels_.resize(channel_resource_count(p));
+    update_channels_.resize(channels_.size());
+    update_voices_.resize(voices_.size());
     previous_channel_mix_.resize(channels_.size());
     mixes_.resize(size_t(std::max(p.submix_count, 0)) + 1);
+    update_mixes_.resize(mixes_.size());
     mix_order_.reserve(mixes_.size());
+    mix_depth_.resize(mixes_.size());
     effects_.resize(size_t(std::max(p.effect_count, 0)));
     effect_order_.reserve(effects_.size());
+    effect_offsets_.resize(mixes_.size() + 1);
     sinks_.resize(size_t(std::max(p.sink_count, 0)));
     pools_.resize(memory_pool_count(p));
     mix_buffers_.resize(size_t(std::max(p.mix_buffer_count, 0)) * sample_count());
@@ -144,6 +138,7 @@ void Renderer::update_voice(const wire::VoiceIn& in) {
     const uint64_t old_extra = v.in.extra_address;
     v.in = in;
     if (!in.in_use) return;
+    if (in.is_new) v.index = in.wave_buffer_index;
     if (in.sample_format == wire::SampleFormat::Adpcm && in.extra_address &&
         in.extra_size >= sizeof(dsp::AdpcmCoefficients) && (in.is_new || in.extra_address != old_extra))
     {
@@ -172,7 +167,7 @@ void Renderer::update_voice(const wire::VoiceIn& in) {
         v.buffers[i] = in.wave_buffers[i];
         v.pending[i] = true;
     }
-    v.flush += in.flush_wave_buffer_count;
+    v.flush = std::min(v.flush + in.flush_wave_buffer_count, uint32_t{wire::kWaveBuffers});
     v.flush_from = in.wave_buffer_index;
     if (in.clear_voice_drop) v.drops = 0;
 }
@@ -196,43 +191,69 @@ uint32_t Renderer::request_update(std::span<const uint8_t> in, std::span<uint8_t
     const size_t need = sizeof h + size_t{h.behavior} + h.memory_pools + h.voice_resources + h.voices + h.effects +
                         h.splitters + h.mixes + h.sinks + h.performance + h.render_info;
     if (need != h.total) return kResultInvalidArgument;
-    if (out.size() < update_out_size(p)) return kResultInvalidArgument;
+    const size_t answer_size = update_out_size(p);
+    if (out.size() < answer_size || qilin::rt::overlap(in.first(need), out.first(answer_size))) return kResultInvalidArgument;
+    if (performance.size() >= sizeof(wire::PerformanceFrameHeader) &&
+        qilin::rt::overlap(out.first(answer_size), performance.first(sizeof(wire::PerformanceFrameHeader))))
+        return kResultInvalidArgument;
 
-    // The pump renders under the same lock: while the game's thread holds it, it runs at the pump's priority.
+    // Keep the playing state intact until every part of the request has passed validation.
+    const uint8_t* behavior = in.data() + sizeof h;
+    const uint8_t* pools = behavior + h.behavior;
+    const uint8_t* resources = pools + h.memory_pools;
+    const uint8_t* voices = resources + h.voice_resources;
+    const uint8_t* effects = voices + h.voices;
+    const uint8_t* mixes = effects + h.effects;
+    const uint8_t* sinks = mixes + h.mixes;
+    const auto resources_count = h.voice_resources / sizeof(wire::ChannelResourceIn);
+
     const AudioPriorityScope boost;
     std::lock_guard lk(mutex_);
-    const uint8_t* at = in.data() + sizeof h;
-    behavior_flags_ = read<wire::BehaviorIn>(at).flags;
-    at += h.behavior;
-    const uint8_t* pools = at;
-    at += h.memory_pools;
-    for (size_t i = 0; i < h.voice_resources / sizeof(wire::ChannelResourceIn); i++) {
-        const auto ch = read<wire::ChannelResourceIn>(at + i * sizeof(wire::ChannelResourceIn));
+    auto incoming_channels = std::span(update_channels_).first(resources_count);
+    if (!incoming_channels.empty()) std::memcpy(incoming_channels.data(), resources, h.voice_resources);
+    if (h.voices) std::memcpy(update_voices_.data(), voices, h.voices);
+    std::memcpy(update_mixes_.data(), mixes, h.mixes);
+    for (const auto& ch : incoming_channels)
         if (ch.id >= channels_.size()) return kResultInvalidArgument;
-        channels_[ch.id] = ch;
-    }
-    at += h.voice_resources;
-    for (size_t i = 0; i < vc; i++) {
-        const auto v = read<wire::VoiceIn>(at + i * sizeof(wire::VoiceIn));
+    for (const auto& v : update_voices_)
         if (v.in_use && (v.id >= vc || v.channel_count < 1 || v.channel_count > wire::kMaxChannels ||
                          v.wave_buffer_index >= wire::kWaveBuffers))
             return kResultInvalidArgument;
+    int total_buffers = 0;
+    for (const auto& mix : update_mixes_) {
+        if (!mix.in_use) continue;
+        if (mix.buffer_count < 0 || mix.buffer_count > wire::kMaxMixBuffers) return kResultInvalidArgument;
+        total_buffers += mix.buffer_count;
+    }
+    if (total_buffers > p.mix_buffer_count) return kResultInvalidArgument;
+
+    behavior_flags_ = read<wire::BehaviorIn>(behavior).flags;
+    for (const auto& ch : incoming_channels) channels_[ch.id] = ch;
+    for (const auto& v : update_voices_)
         if (v.id < vc) update_voice(v);
+    bool effect_routing_changed = false;
+    for (size_t i = 0; i < ec; ++i) {
+        const auto x = read<wire::EffectIn>(effects + i * sizeof(wire::EffectIn));
+        auto& previous = effects_[i];
+        if (x.type != previous.type || x.mix_id != previous.mix_id || x.order != previous.order)
+            effect_routing_changed = true;
+        previous = x;
     }
-    at += h.voices;
-    for (size_t i = 0; i < ec; i++) effects_[i] = read<wire::EffectIn>(at + i * sizeof(wire::EffectIn));
-    at += h.effects;
-    at += h.splitters;
-    for (size_t i = 0; i < mc; i++) {
-        Mix& m = mixes_[i];
-        const auto x = read<wire::MixIn>(at + i * sizeof(wire::MixIn));
-        if (x.in_use && (x.buffer_count < 0 || x.buffer_count > wire::kMaxMixBuffers)) return kResultInvalidArgument;
-        if (x.in_use && !m.in.in_use) m.fresh = true;
-        m.in = x;
+    if (effect_routing_changed) rebuild_effect_order();
+    bool mix_routing_changed = false;
+    int offset = 0;
+    for (size_t i = 0; i < mc; ++i) {
+        auto& mix = mixes_[i];
+        const auto& x = update_mixes_[i];
+        if (x.in_use != mix.in.in_use || x.dest_mix_id != mix.in.dest_mix_id) mix_routing_changed = true;
+        if (x.in_use && !mix.in.in_use) mix.fresh = true;
+        mix.in = x;
+        mix.offset = offset;
+        if (x.in_use) offset += x.buffer_count;
     }
-    at += h.mixes;
-    for (size_t i = 0; i < sc; i++) {
-        const auto s = read<wire::SinkIn>(at + i * sizeof(wire::SinkIn));
+    if (mix_routing_changed) rebuild_mix_order();
+    for (size_t i = 0; i < sc; ++i) {
+        const auto s = read<wire::SinkIn>(sinks + i * sizeof(wire::SinkIn));
         Sink& k = sinks_[i];
         if (!s.in_use || s.type != k.in.type ||
             (s.type == wire::SinkType::CircularBuffer &&
@@ -240,13 +261,6 @@ uint32_t Renderer::request_update(std::span<const uint8_t> in, std::span<uint8_t
             k.write_offset = 0;
         k.in = s;
     }
-    // Mix buffer layout: the final mix first, then each sub-mix in use, in id order.
-    int offset = 0;
-    for (auto& m : mixes_) {
-        m.offset = offset;
-        if (m.in.in_use) offset += m.in.buffer_count;
-    }
-    if (offset > p.mix_buffer_count) return kResultInvalidArgument;
 
     // ---- the answer
     wire::UpdateHeader o{};
@@ -258,7 +272,7 @@ uint32_t Renderer::request_update(std::span<const uint8_t> in, std::span<uint8_t
     o.performance = sizeof(wire::PerformanceOut);
     o.behavior = wire::kBehaviorOutSize;
     o.render_info = wire::kRenderInfoOutSize;
-    o.total = static_cast<uint32_t>(update_out_size(p));
+    o.total = static_cast<uint32_t>(answer_size);
     std::memset(out.data(), 0, o.total);
     uint8_t* w = out.data();
     std::memcpy(w, &o, sizeof o);
@@ -308,7 +322,7 @@ uint32_t Renderer::request_update(std::span<const uint8_t> in, std::span<uint8_t
 // ---- voices ------------------------------------------------------------------------------------------------------
 
 namespace {
-bool buffer_empty(const wire::WaveBufferIn& b) { return !b.address || !b.size || b.end <= b.start; }
+bool buffer_empty(const wire::WaveBufferIn& b) { return !b.address || !b.size || b.start < 0 || b.end <= b.start; }
 }  // namespace
 
 // A buffer without samples counts as played as soon as it is reached, so it does not hold up those behind it (an
@@ -432,7 +446,7 @@ uint64_t Renderer::decode(Voice& v, uint64_t count, float* const* dst) {
         produced += n;
         if (v.offset < length) break;
         if (b.loop && (b.loop_count < 0 || v.loops < b.loop_count)) {
-            v.loops++;
+            if (b.loop_count >= 0) ++v.loops;
             v.offset = b.loop_start > b.start && b.loop_start < b.end ? static_cast<uint64_t>(b.loop_start - b.start) : 0;
             v.begun = v.offset != 0;  // a loop from the start takes the buffer's ADPCM context again
             continue;
@@ -457,7 +471,8 @@ void Renderer::render_voice(Voice& v) {
     if (v.in.sample_format != wire::SampleFormat::Adpcm && !dsp::sample_bytes(v.in.sample_format)) return;
     const double pitch = std::isfinite(v.in.pitch) && v.in.pitch > 0 ? v.in.pitch : 1.0;
     const double ratio = double(v.in.sample_rate) * pitch / double(params_.sample_rate);
-    const uint64_t step = std::clamp<uint64_t>(static_cast<uint64_t>(std::llround(ratio * 4294967296.0)), 1, kMaxStep);
+    const double scaled = std::clamp(ratio * 4294967296.0, 1.0, static_cast<double>(kMaxStep));
+    const auto step = static_cast<uint64_t>(std::llround(scaled));
     const uint64_t need = dsp::resample_need(v.fraction, step, frame);
 
     float* src[wire::kMaxChannels]{};
@@ -514,7 +529,8 @@ void Renderer::apply_aux(Mix& m, const wire::EffectIn& e) {
                 std::memcpy(buffer(m.offset + a.outputs[c]), buffer(m.offset + a.inputs[c]), frame * sizeof(float));
         return;
     }
-    if (!a.send_address || !a.return_address || !a.capacity || !channels) return;
+    if (!a.send_address || !a.return_address || !a.capacity || !channels ||
+        a.send_address % alignof(wire::AuxRing) || a.return_address % alignof(wire::AuxRing)) return;
     auto* send = reinterpret_cast<wire::AuxRing*>(static_cast<uintptr_t>(a.send_address));
     auto* ret = reinterpret_cast<wire::AuxRing*>(static_cast<uintptr_t>(a.return_address));
     auto* send_data = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(send) + wire::kAuxRingHeaderSize);
@@ -528,7 +544,7 @@ void Renderer::apply_aux(Mix& m, const wire::EffectIn& e) {
         const float* in = buffer(m.offset + a.inputs[c]);
         for (uint32_t k = 0; k < frame; k++, wpos++) {
             const float s = std::isfinite(in[k]) ? std::clamp(in[k], -2147483648.0f, 2147483520.0f) : 0.0f;
-            send_data[wpos % cap] = static_cast<int32_t>(std::lrint(s));
+            std::atomic_ref<int32_t>(send_data[wpos % cap]).store(static_cast<int32_t>(std::lrint(s)), std::memory_order_relaxed);
         }
     }
     send_write.store(wpos, std::memory_order_release);
@@ -536,7 +552,8 @@ void Renderer::apply_aux(Mix& m, const wire::EffectIn& e) {
     std::atomic_ref<uint64_t> ret_written(ret->cpu.write_count);
     std::atomic_ref<uint64_t> ret_read(ret->dsp.read_count);
     uint64_t rpos = ret_read.load(std::memory_order_relaxed);
-    const bool ready = ret_written.load(std::memory_order_acquire) - rpos >= total;
+    const auto available = ret_written.load(std::memory_order_acquire) - rpos;
+    const bool ready = available >= total && available <= cap;
     if (!ready) stats_.aux_underruns++;
     for (unsigned c = 0; c < channels; c++) {
         float* out = buffer(m.offset + a.outputs[c]);
@@ -546,14 +563,45 @@ void Renderer::apply_aux(Mix& m, const wire::EffectIn& e) {
     if (ready) ret_read.store(rpos, std::memory_order_release);
 }
 
+void Renderer::rebuild_mix_order() {
+    // Sub-mixes, deepest first, so each is complete before it is folded into its destination.
+    mix_order_.clear();
+    for (int i = 1; i < static_cast<int>(mixes_.size()); ++i) {
+        if (!mix_used(i)) continue;
+        mix_order_.push_back(i);
+        int id = i, depth = 0;
+        for (; id != wire::kFinalMixId && mix_used(id) && depth < 300; ++depth) id = mixes_[id].in.dest_mix_id;
+        mix_depth_[i] = depth;
+    }
+    std::sort(mix_order_.begin(), mix_order_.end(), [&](int a, int b) {
+        return mix_depth_[a] == mix_depth_[b] ? a < b : mix_depth_[a] > mix_depth_[b];
+    });
+}
+
+void Renderer::rebuild_effect_order() {
+    effect_order_.clear();
+    for (size_t i = 0; i < effects_.size(); ++i) {
+        const auto& effect = effects_[i];
+        if (effect.type == wire::EffectType::Aux && effect.mix_id >= 0 && static_cast<size_t>(effect.mix_id) < mixes_.size())
+            effect_order_.push_back(static_cast<int>(i));
+    }
+    std::sort(effect_order_.begin(), effect_order_.end(), [&](int a, int b) {
+        const auto& first = effects_[a];
+        const auto& second = effects_[b];
+        if (first.mix_id != second.mix_id) return first.mix_id < second.mix_id;
+        return first.order == second.order ? a < b : first.order < second.order;
+    });
+    size_t offset = 0;
+    for (size_t mix = 0; mix < mixes_.size(); ++mix) {
+        effect_offsets_[mix] = offset;
+        while (offset < effect_order_.size() && effects_[effect_order_[offset]].mix_id == static_cast<int>(mix)) ++offset;
+    }
+    effect_offsets_.back() = offset;
+}
+
 void Renderer::apply_effects(int mix) {
-    std::vector<int>& order = effect_order_;  // kept: no allocation on the pump's thread
-    order.clear();
-    for (size_t i = 0; i < effects_.size(); i++)
-        if (effects_[i].type != wire::EffectType::Invalid && effects_[i].mix_id == mix) order.push_back(int(i));
-    insertion_sort(order, [&](int a, int b) { return effects_[a].order < effects_[b].order; });
-    for (int i : order)
-        if (effects_[i].type == wire::EffectType::Aux) apply_aux(mixes_[mix], effects_[i]);
+    for (size_t i = effect_offsets_[mix]; i < effect_offsets_[mix + 1]; ++i)
+        apply_aux(mixes_[mix], effects_[effect_order_[i]]);
 }
 
 // ---- sinks and the frame -----------------------------------------------------------------------------------------
@@ -564,15 +612,15 @@ void Renderer::write_circular(Sink& s) {
     if (!p.address || p.size < 2 || p.format != wire::SampleFormat::PcmInt16 || !p.input_count ||
         p.input_count > wire::kMaxChannels)
         return;
+    for (uint32_t c = 0; c < p.input_count; ++c)
+        if (p.inputs[c] < 0 || p.inputs[c] >= params_.mix_buffer_count) return;
     auto* data = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(p.address));
     const uint32_t size = p.size & ~1u;
     uint32_t at = s.write_offset % size;
     for (uint32_t c = 0; c < p.input_count; c++) {
-        const int b = p.inputs[c];
-        if (b < 0 || b >= params_.mix_buffer_count) return;
-        const float* in = buffer(b);
+        const float* in = buffer(p.inputs[c]);
         for (uint32_t k = 0; k < frame; k++) {
-            const int16_t v = dsp::clamp16(std::isfinite(in[k]) ? std::lrint(in[k]) : 0);
+            const int16_t v = dsp::mixed_pcm16(in[k]);
             std::memcpy(data + at, &v, 2);
             at = (at + 2) % size;
         }
@@ -600,17 +648,6 @@ void Renderer::render_locked(std::span<int16_t> out, int channels) {
         render_voice(v);
     }
 
-    // Sub-mixes, deepest first, so each is complete before it is folded into its destination.
-    auto depth = [&](int id) {
-        int d = 0;
-        for (int guard = 0; id != wire::kFinalMixId && mix_used(id) && guard < 300; guard++, d++)
-            id = mixes_[id].in.dest_mix_id;
-        return d;
-    };
-    mix_order_.clear();
-    for (int i = 1; i < static_cast<int>(mixes_.size()); i++)
-        if (mixes_[i].in.in_use) mix_order_.push_back(i);
-    insertion_sort(mix_order_, [&](int a, int b) { return depth(a) > depth(b); });
     for (int id : mix_order_) {
         Mix& m = mixes_[id];
         apply_effects(id);
@@ -684,8 +721,8 @@ void Renderer::render_locked(std::span<int16_t> out, int channels) {
             const float g = from_gain + (gain - from_gain) * float(k) / float(frame);
             for (int c = 0; c < channels; c++) {
                 const float v = std::isfinite(s[c]) ? s[c] * g : 0.0f;
-                peak = std::max(peak, std::fabs(v));
-                out[size_t(k) * size_t(channels) + size_t(c)] = dsp::clamp16(std::lrint(v));
+                if (std::isfinite(v)) peak = std::max(peak, std::fabs(v));
+                out[size_t(k) * size_t(channels) + size_t(c)] = dsp::mixed_pcm16(v);
             }
         }
         stats_.peak = peak;

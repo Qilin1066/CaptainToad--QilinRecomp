@@ -14,7 +14,7 @@ Chooser message_box_chooser() {
             text += "\n\n" + std::to_string(found.size() - 1) +
                     " other save(s) found: the settings menu's \"Import save from emulator\" lists them all.";
         const SDL_MessageBoxButtonData buttons[] = {
-            {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Not now"},
+            {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Skip import"},
             {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Bring it in"},
         };
         SDL_MessageBoxData box{};
@@ -24,9 +24,12 @@ Chooser message_box_chooser() {
         box.message = text.c_str();
         box.numbuttons = 2;
         box.buttons = buttons;
-        int pressed = 0;
-        if (!SDL_ShowMessageBox(&box, &pressed) || pressed != 1) return std::nullopt;
-        return size_t(0);
+        int pressed = -1;
+        // Closing the window or failing to show it leaves the offer available.
+        if (!SDL_ShowMessageBox(&box, &pressed)) return kNotAsked;
+        if (pressed == 1) return size_t(0);
+        if (pressed == 0) return std::nullopt;
+        return kNotAsked;
     };
 }
 

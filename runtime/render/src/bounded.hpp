@@ -2,10 +2,12 @@
 // Bounds on what the renderer keeps from frame to frame (no Vulkan calls here, for the tests).
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <list>
 #include <map>
-#include <vector>
 
 #include "nx/render/render.hpp"
 #include "qilin/host/vulkan.hpp"
@@ -31,47 +33,66 @@ struct UploadTrim {
     }
 };
 
-// The renderer's samplers, by NVN sampler state and the anisotropy override. The game's samplers are a fixed set in
-// practice, but their states hold floats (LOD bias and range) a game could vary without end: at the limit (well under
-// the 4000 samplers Vulkan guarantees, maxSamplerAllocationCount) every sampler but one kept for good (the renderer's
-// stand-in) is handed back, to be destroyed once the GPU is done with the frames that use them, and the cache starts
-// again.
+// Keep frequently used samplers and the stand-in. Evicted handles remain alive
+// until the renderer reaps the frame that could still use them.
 class SamplerCache {
 public:
-    using Key = std::array<uint8_t, sizeof(SamplerDesc) + sizeof(float)>;
+    using Key = std::array<uint32_t, 12>;
     static constexpr size_t kLimit = 1024;
-    explicit SamplerCache(size_t limit = kLimit) : limit_(std::max<size_t>(limit, 1)) {}
+    explicit SamplerCache(size_t limit = kLimit) : limit_(std::max<size_t>(limit, 2)) {}
+    SamplerCache(const SamplerCache&) = delete;
+    SamplerCache& operator=(const SamplerCache&) = delete;
 
-    VkSampler find(const Key& k) const {
-        const auto it = map_.find(k);
-        return it == map_.end() ? VK_NULL_HANDLE : it->second;
+    // Only the Vulkan state used by our samplers is included.
+    static Key key(const VkSamplerCreateInfo& ci) {
+        const auto bits = [](float value) { return value == 0.0f ? 0u : std::bit_cast<uint32_t>(value); };
+        const bool border = ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+                            ci.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+                            ci.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        return {uint32_t(ci.magFilter), uint32_t(ci.minFilter), uint32_t(ci.mipmapMode),
+                uint32_t(ci.addressModeU), uint32_t(ci.addressModeV), uint32_t(ci.addressModeW),
+                bits(ci.mipLodBias), ci.anisotropyEnable ? bits(ci.maxAnisotropy) : 0u,
+                ci.compareEnable ? uint32_t(ci.compareOp) + 1u : 0u, bits(ci.minLod), bits(ci.maxLod),
+                border ? uint32_t(ci.borderColor) : 0u};
     }
-    // Adds `s` (not there yet). At the limit, every sampler but `keep` goes into `evicted` first.
-    void add(const Key& k, VkSampler s, VkSampler keep, std::vector<VkSampler>& evicted) {
-        if (map_.size() >= limit_) {
-            ++flushes_;
-            for (auto it = map_.begin(); it != map_.end();)
-                if (it->second == keep) {
-                    ++it;
-                } else {
-                    evicted.push_back(it->second);
-                    it = map_.erase(it);
-                }
+
+    VkSampler find(const Key& k) {
+        const auto it = map_.find(k);
+        if (it == map_.end()) return VK_NULL_HANDLE;
+        recent_.splice(recent_.begin(), recent_, it->second);
+        return it->second->second;
+    }
+    // Adds a new sampler and returns the handle to retire if the cache was full.
+    VkSampler add(const Key& k, VkSampler sampler, VkSampler keep) {
+        recent_.emplace_front(k, sampler);
+        try {
+            if (!map_.emplace(k, recent_.begin()).second) {
+                recent_.pop_front();
+                return sampler;
+            }
+        } catch (...) {
+            recent_.pop_front();
+            throw;
         }
-        map_.emplace(k, s);
+        if (map_.size() <= limit_) return VK_NULL_HANDLE;
+        auto last = std::prev(recent_.end());
+        if (last->second == keep) --last;
+        const VkSampler evicted = last->second;
+        map_.erase(last->first);
+        recent_.erase(last);
+        return evicted;
     }
     template <class F>
     void each(F&& f) const {
-        for (const auto& [k, s] : map_) f(s);
+        for (const auto& [k, sampler] : recent_) f(sampler);
     }
     size_t size() const { return map_.size(); }
-    uint64_t flushes() const { return flushes_; }
-    void clear() { map_.clear(); }
+    void clear() { map_.clear(); recent_.clear(); }
 
 private:
-    std::map<Key, VkSampler> map_;
+    std::list<std::pair<Key, VkSampler>> recent_;
+    std::map<Key, decltype(recent_)::iterator> map_;
     size_t limit_;
-    uint64_t flushes_ = 0;
 };
 
 }  // namespace nx::render::detail

@@ -24,39 +24,80 @@ extern bool g_trace;  // verbose tracing (NX_TRACE=1)
 
 constexpr uint64_t kAddressSpaceBase = 0x0008000000ull;
 constexpr uint64_t kAddressSpaceSize = 0x7FF8000000ull;  // 39-bit, like an application on Horizon
-constexpr uint64_t kModuleBase = NX_BASE;  // main; sdk at +0x10000000 (NX_BASE, nx/cpu.h)
+constexpr uint64_t kModuleBase = NX_BASE;  // main; sdk at +0x10000000 (NX_BASE, nx/cpu.h: generated code adds to it)
 constexpr uint64_t kHeapMax = 0x180000000ull;  // 6 GiB
 constexpr uint64_t kStackSize = 0x100000000ull;
 constexpr uint64_t kKernelSize = 0x100000000ull;
 constexpr uint64_t kThunkSize = 0x100000ull;
+constexpr uint64_t kModuleSize = 0x20000000ull;
+
+// Where the guest's other ranges go: the guest learns each from svcGetInfo, and nothing generated is built for one,
+// so memory_init picks, at start, the first of the platform's layouts (kLayouts, preferred first) that fits the
+// host's address space and touches nothing the system mapped before main (layout.hpp). Every range stays inside
+// Horizon's 39 bits (kAddressSpaceBase..+kAddressSpaceSize).
+struct Layout {
+    const char* name;
+    uint64_t heap, alias, alias_size, stack, kernel, thunk;
+};
+// Linux, Windows and Android (all four are tried on each, in kLayouts' order):
+// "standard": everything above the modules, the alias at 0x58..0x68. Where the host has 47 or 48 bits (x86-64,
+// Windows, most arm64 Linux) or 42 (64 KiB pages, 2 levels) nothing of the system's comes near.
+// "low alias": the alias below the modules. A 39-bit arm64 address space (Android; Linux with 4 KiB pages and 3
+// levels, as on a Raspberry Pi's and other boards' kernels) puts a position-independent program at a random address
+// from about 0x55_5555_0000 to 0x65_5555_0000 (2/3 of the space, randomized by up to 64 GiB), inside 0x58..0x68: a
+// Galaxy S23 refused the alias there ("the range is in use", app_process64 at 0x5f_0972_b000). Below the modules
+// nothing is mapped (ART keeps to the low 4 GiB). The heap, stack, kernel and thunks stay below 0x70_0000_0000: a
+// 39-bit space maps the process's libraries, heap and stack from its top (0x7F_FFFF_FFFF) down.
+// "below the modules": all of it in 0x1_0000_0000..0x16_0010_0000, for when 0x50..0x70 is taken as well.
+// "between": all of it in 0x41_0000_0000..0x55_0010_0000, for a 39-bit space with the legacy layout (an unlimited
+// stack, `ulimit -s unlimited`), whose libraries go upward from a quarter of it (0x20_0000_0000, randomized by up to
+// 64 GiB), with the program high.
+// (name; heap, alias, alias size; stack, kernel, thunks)
+inline constexpr Layout kLayoutStandard{"standard",          0x5000000000ull, 0x5800000000ull, 0x1000000000ull,
+                                        0x6800000000ull,     0x6A00000000ull, 0x6F00000000ull};
+inline constexpr Layout kLayoutLowAlias{"low alias",         0x5000000000ull, 0x2000000000ull, 0x1000000000ull,
+                                        0x6800000000ull,     0x6A00000000ull, 0x6F00000000ull};
+inline constexpr Layout kLayoutBelow{"below the modules",    0x1100000000ull, 0x0100000000ull, 0x1000000000ull,
+                                     0x1300000000ull,        0x1400000000ull, 0x1600000000ull};
+inline constexpr Layout kLayoutBetween{"between",            0x5100000000ull, 0x4100000000ull, 0x1000000000ull,
+                                       0x5300000000ull,      0x5400000000ull, 0x5500000000ull};
 #if defined(__APPLE__)
-// macOS: only 0x3_0000_0000..0xF_FFFF_FFFF is free below 0x70_0000_0000 (see NX_BASE).
-constexpr uint64_t kHeapBase = 0x400000000ull;
-constexpr uint64_t kAliasBase = 0x600000000ull;
-constexpr uint64_t kAliasSize = 0x400000000ull;
-constexpr uint64_t kStackBase = 0xA00000000ull;
-constexpr uint64_t kKernelBase = 0xB00000000ull;
-constexpr uint64_t kThunkBase = 0xE00000000ull;
-#else
-constexpr uint64_t kHeapBase = 0x5000000000ull;
-#if defined(__ANDROID__)
-// Android maps the zygote's executable (app_process64, position independent) at a random address from about
-// 0x55_5555_0000 to 0x65_5555_0000 at every boot, inside 0x58..0x68: a Galaxy S23 refused the alias reservation
-// ("the range is in use", app_process64 at 0x5f_0972_b000). Below the modules nothing is mapped (ART keeps to the
-// low 4 GiB), so the alias region goes there. The guest learns it from svcGetInfo, like every region but the modules.
-constexpr uint64_t kAliasBase = 0x2000000000ull;
-#else
-constexpr uint64_t kAliasBase = 0x5800000000ull;
+#include <TargetConditionals.h>
 #endif
-constexpr uint64_t kAliasSize = 0x1000000000ull;
-constexpr uint64_t kStackBase = 0x6800000000ull;
-// Kept below 0x70_0000_0000: Android (39-bit address space) maps the process's own libraries and heap up there.
-constexpr uint64_t kKernelBase = 0x6A00000000ull;
-constexpr uint64_t kThunkBase = 0x6F00000000ull;
+#if defined(__APPLE__) && TARGET_OS_OSX
+// macOS: the modules at 0x3_0000_0000 (NX_BASE); the rest in 0x70_0000_0000 and up, still inside Horizon's 39 bits.
+// macOS 26's malloc reserves a 12 GiB range (no access) at a random place in 0x4_0000_0000..0xF_FFFF_FFFF before
+// main, where these were; should it ever cover the modules, the game starts again (main.cpp).
+inline constexpr Layout kLayouts[] = {{"macOS", 0x7800000000ull, 0x7000000000ull, 0x400000000ull, 0x7400000000ull,
+                                       0x7500000000ull, 0x7700000000ull}};
+#elif defined(__APPLE__)
+// iOS: only 0x3_0000_0000..0xF_FFFF_FFFF is free below 0x70_0000_0000 (see NX_BASE).
+inline constexpr Layout kLayouts[] = {{"iOS", 0x400000000ull, 0x600000000ull, 0x400000000ull, 0xA00000000ull,
+                                       0xB00000000ull, 0xE00000000ull}};
+#elif defined(__ANDROID__)
+// Android is always 39-bit on arm64, its zygote's program often where "standard" puts the alias: its own first.
+inline constexpr Layout kLayouts[] = {kLayoutLowAlias, kLayoutBelow, kLayoutBetween, kLayoutStandard};
+#else
+inline constexpr Layout kLayouts[] = {kLayoutStandard, kLayoutLowAlias, kLayoutBelow, kLayoutBetween};
 #endif
+// The layout in use: kLayouts[0] until memory_init picks one (before the guest or anything that reads these runs),
+// then fixed for the session. Read through the names below.
+inline Layout g_layout = kLayouts[0];
+inline const uint64_t& kHeapBase = g_layout.heap;
+inline const uint64_t& kAliasBase = g_layout.alias;
+inline const uint64_t& kAliasSize = g_layout.alias_size;
+inline const uint64_t& kStackBase = g_layout.stack;
+inline const uint64_t& kKernelBase = g_layout.kernel;
+inline const uint64_t& kThunkBase = g_layout.thunk;
 // kKernelBase: TLS pages, main thread stack (memory we hand out). kThunkBase: HLE function addresses (never mapped).
 
 void memory_init();
+// memory_init, reporting instead of stopping: false with the reason (memory_init's message: what is in the way, the
+// host's address space) if no layout's ranges could be reserved.
+bool memory_try_init(char* problem, size_t size);
+// After memory_init: the layout picked and the host's address space ("standard layout, 47-bit address space"), and
+// anything of note (Windows: the program moved by Mandatory ASLR), for the log.
+std::string memory_summary();
 bool commit(uint64_t addr, uint64_t size);   // make [addr, addr+size) read/write
 void decommit(uint64_t addr, uint64_t size);
 uint64_t kernel_alloc(uint64_t size, uint64_t align = 0x1000);  // from the kernel region

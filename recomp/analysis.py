@@ -5,14 +5,16 @@ Works on capstone's lite disassembly (mnemonic + operand string), which is fast 
 import bisect
 import re
 from dataclasses import dataclass, field
+from operator import attrgetter
 
 import capstone
 
 from . import ehframe, nso
 
 BRANCH_OUT = {"b", "bl", "cbz", "cbnz", "tbz", "tbnz"}
-COND_B = re.compile(r"^b\.(\w+)$")
 IMM = re.compile(r"#(-?0x[0-9a-f]+|-?\d+)")
+TABLE_EXTEND = re.compile(r"(lsl|sxtw|uxtw)(?: #(\d+))?")
+FUNCTION_START = attrgetter("start")
 
 
 def _imm(s):
@@ -26,12 +28,16 @@ def _regno(r):
         return 29
     if r in ("lr", "x30", "w30"):
         return 30
-    m = re.fullmatch(r"[xw](\d+)", r)
-    return int(m.group(1)) if m else r
+    return int(r[1:]) if r[:1] in ("x", "w") and r[1:].isdecimal() else r
 
 
 def _ops(op_str):
     """Split an operand string on top-level commas (keeps [..] and {..} together)."""
+    if "[" not in op_str and "{" not in op_str:
+        parts = [part.strip() for part in op_str.split(",")]
+        if not parts[-1]:
+            parts.pop()
+        return parts
     out, depth, cur = [], 0, ""
     for ch in op_str:
         if ch in "[{":
@@ -74,8 +80,7 @@ class Analysis:
     unresolved_br: list = field(default_factory=list)
 
     def function_at(self, addr):
-        starts = [f.start for f in self.functions]
-        i = bisect.bisect_right(starts, addr) - 1
+        i = bisect.bisect_right(self.functions, addr, key=FUNCTION_START) - 1
         return self.functions[i] if i >= 0 and addr < self.functions[i].end else None
 
 
@@ -106,61 +111,87 @@ def analyze(m, log=print):
                 an.plt[a] = an.got_imports.get(got, f"got_{got:x}")
 
     # Seeds.
-    fdes = [f for f in ehframe.parse(m) if t0 <= f.start < text_end]
+    fdes = [f for f in ehframe.parse(m) if f.size > 0 and t0 <= f.start < text_end]
     entries = {f.start for f in fdes} | set(an.plt) | set(an.names)
     entries |= {a for a in m.init_array + m.fini_array if t0 <= a < text_end}
     for r in m.relocs:
         if r.type == nso.R_AARCH64_RELATIVE and t0 <= r.addend < text_end and r.addend in insns:
             entries.add(r.addend)
+    branches = {}
+    indirect = []
     for a, (mn, op) in insns.items():
-        if mn == "bl":
-            entries.add(_imm(IMM.search(op).group(1)))
+        if mn == "br":
+            branches[a] = None
+            indirect.append(a)
+        elif mn in BRANCH_OUT or mn.startswith("b."):
+            immediates = IMM.findall(op)
+            if not immediates:
+                continue
+            target = _imm(immediates[-1])
+            if mn == "bl":
+                if t0 <= target < text_end:
+                    entries.add(target)
+            elif target in insns:
+                branches[a] = target
         elif mn == "adr":
             t = _imm(IMM.search(op).group(1))
             if t0 <= t < text_end and t in insns:
-                entries.add(t) if _looks_like_code_pointer(an, a, t) else None
+                if _looks_like_code_pointer(an, a):
+                    entries.add(t)
     entries.add(t0) if t0 in insns else None
-    fde_bounds = {f.start: f.start + f.size for f in fdes}
+    fde_bounds = {f.start: min(f.start + f.size, text_end) for f in fdes}
+    fde_starts = sorted(fde_bounds)
+    sites = sorted(branches)
     log(f"  seeds: {len(fdes)} FDE, {len(an.plt)} PLT stubs, {len(entries)} entries")
 
     # Fixpoint: build ranges, resolve jump tables, promote out-of-range branch targets to entries.
-    for it in range(20):
-        an.functions = _ranges(an, sorted(entries), fdes, fde_bounds)
+    iteration = 0
+    previous_tables = {}
+    while True:
+        an.functions = _ranges(an, sorted(entries), fde_starts, fde_bounds)
         an.jump_tables = {}
+        current_tables = {}
         new = set()
+        left = 0
         for f in an.functions:
             if f.start in an.plt:
                 continue
-            for a in range(f.start, f.end, 4):
-                ins = insns.get(a)
-                if not ins:
-                    continue
-                mn, op = ins
-                if mn in BRANCH_OUT or COND_B.match(mn):
-                    if mn == "bl":
-                        continue
-                    t = _imm(IMM.findall(op)[-1])
-                    if not (f.start <= t < f.end) and t in insns and t not in entries:
-                        new.add(t)
-                elif mn == "br":
-                    tg = _jump_table(an, f, a)
+            left = bisect.bisect_left(sites, f.start, left)
+            if left == len(sites):
+                break
+            if sites[left] >= f.end:
+                continue
+            right = bisect.bisect_left(sites, f.end, left)
+            for index in range(left, right):
+                a = sites[index]
+                t = branches[a]
+                if t is None:
+                    key = (f.start, f.end, a)
+                    if key in previous_tables:
+                        tg = previous_tables[key]
+                    else:
+                        tg = _jump_table(an, f, a)
+                    current_tables[key] = tg
                     if tg is not None:
                         an.jump_tables[a] = tg
-        log(f"  pass {it}: {len(an.functions)} functions, {len(an.jump_tables)} jump tables, +{len(new)} entries")
+                elif not (f.start <= t < f.end) and t not in entries:
+                    new.add(t)
+        log(f"  pass {iteration}: {len(an.functions)} functions, {len(an.jump_tables)} jump tables, +{len(new)} entries")
         if not new:
             break
+        previous_tables = current_tables
         entries |= new
+        iteration += 1
 
-    an.unresolved_br = [a for a, (mn, _) in insns.items()
-                        if mn == "br" and a not in an.jump_tables and not _in_plt(an, a)]
+    an.unresolved_br = [a for a in indirect if a not in an.jump_tables and not _in_plt(an, a)]
     return an
 
 
 def _in_plt(an, a):
-    return any(s <= a < s + 16 for s in (a - 12, a - 8, a - 4, a) if s in an.plt)
+    return any(s in an.plt for s in (a - 12, a - 8, a - 4, a))
 
 
-def _looks_like_code_pointer(an, a, t):
+def _looks_like_code_pointer(an, a):
     # adr used for jump-table anchors is followed by an add ..., lsl #2 into a br; those are not functions.
     for k in range(1, 4):
         mn, op = an.insns.get(a + 4 * k, ("", ""))
@@ -169,12 +200,11 @@ def _looks_like_code_pointer(an, a, t):
     return True
 
 
-def _ranges(an, entries, fdes, fde_bounds):
+def _ranges(an, entries, fde_starts, fde_bounds):
     """Function ranges: FDE bounds when known, otherwise up to the next entry. Entries inside an FDE function
     become separate functions that run to that FDE's end (shared tails)."""
     t0, tn = an.module.text
     text_end = t0 + tn
-    fde_starts = [f.start for f in fdes]
     funcs = []
     for i, e in enumerate(entries):
         if e in an.plt:
@@ -185,8 +215,8 @@ def _ranges(an, entries, fdes, fde_bounds):
             continue
         # Inside an FDE function?
         j = bisect.bisect_right(fde_starts, e) - 1
-        if j >= 0 and e < fdes[j].start + fdes[j].size:
-            funcs.append(Function(e, fdes[j].start + fdes[j].size))
+        if j >= 0 and e < fde_bounds[fde_starts[j]]:
+            funcs.append(Function(e, fde_bounds[fde_starts[j]]))
             continue
         nxt = entries[i + 1] if i + 1 < len(entries) else text_end
         k = bisect.bisect_right(fde_starts, e)
@@ -216,18 +246,22 @@ def _find_def(an, f, before, reg):
 
 def _const(an, f, before, reg, depth=0):
     """Constant value of `reg` at `before` if it comes from adrp[+add] / adr / mov."""
+    if depth > 4:
+        return None
     d = _find_def(an, f, before, reg)
-    if not d or depth > 4:
+    if not d:
         return None
     a, mn, ops = d
-    if mn in ("adr", "adrp"):
-        return _imm(IMM.search(ops[1]).group(1))
+    if mn in ("adr", "adrp") and len(ops) == 2:
+        imm = IMM.fullmatch(ops[1])
+        return _imm(imm.group(1)) if imm else None
     if mn == "add" and len(ops) == 3 and ops[2].startswith("#") and _regno(ops[1]) != "sp":
         base = _const(an, f, a, _regno(ops[1]), depth + 1)
         return None if base is None else base + _imm(ops[2][1:])
-    if mn == "mov" and ops[1].startswith("#"):
-        return _imm(ops[1][1:])
-    if mn == "mov":
+    if mn == "mov" and len(ops) == 2:
+        imm = IMM.fullmatch(ops[1])
+        if imm:
+            return _imm(imm.group(1))
         return _const(an, f, a, _regno(ops[1]), depth + 1)
     return None
 
@@ -237,27 +271,34 @@ def _jump_table(an, f, br):
     m = an.module
     reg = _regno(an.insns[br][1])
     d = _find_def(an, f, br, reg)
-    if not d or d[1] != "add" or len(d[2]) < 3:
+    if not d or d[1] != "add" or len(d[2]) not in (3, 4):
         return None
     a_add, _, ops = d
-    shift = 0
-    mshift = re.search(r"(lsl|sxtw|uxtw) #(\d+)", ",".join(ops[2:]))
-    if mshift:
-        shift = int(mshift.group(2))
+    shift, extension = 0, None
+    if len(ops) == 4:
+        modifier = TABLE_EXTEND.fullmatch(ops[3])
+        if not modifier:
+            return None
+        extension, amount = modifier.groups()
+        shift = int(amount) if amount else 0
     # Either operand can be the loaded entry; the other one is the anchor (anchor + entry << shift).
     ld = anchor = None
-    for ent_op, anc_op in ((ops[2], ops[1]), (ops[1], ops[2])):
-        cand = _find_def(an, f, a_add, _regno(ent_op))
-        if cand and cand[1].startswith("ldr") and "[" in ",".join(cand[2]):
+    for entry_index, anchor_index in ((2, 1), (1, 2)):
+        if anchor_index == 2 and (shift or extension in ("sxtw", "uxtw")):
+            continue
+        cand = _find_def(an, f, a_add, _regno(ops[entry_index]))
+        if not cand or not cand[1].startswith("ldr") or len(cand[2]) < 2 or not cand[2][1].startswith("["):
+            continue
+        anchor = _const(an, f, a_add, _regno(ops[anchor_index]))
+        if anchor is not None:
             ld = cand
-            anchor = _const(an, f, a_add, _regno(anc_op))
-            if anc_op is ops[2] and shift:
-                return None  # shifted anchor: not a jump table shape we know
             break
     if ld is None or anchor is None:
         return None
     a_ld, ld_mn, ld_ops = ld
     size = {"ldrb": 1, "ldrh": 2, "ldrsb": 1, "ldrsh": 2, "ldrsw": 4, "ldr": 4}.get(ld_mn)
+    if ld_mn == "ldr" and ld_ops[0].startswith("x"):
+        size = 8
     signed = ld_mn in ("ldrsb", "ldrsh", "ldrsw")
     mem = re.match(r"\[(\w+)(?:, (\w+))?", ld_ops[1])
     if not size or not mem or not mem.group(2):
@@ -271,13 +312,18 @@ def _jump_table(an, f, br):
         # Without a bound, take every entry that lands on an instruction of this function (up to 256): a superset
         # only adds labels, while a missing target would be a call into the middle of the function at run time.
         limit = count if count is not None else 256
+        available = (len(m.image) - table) // size
+        if count is not None and available < limit:
+            return [], limit
         out = []
         misses = 0
-        for k in range(limit):
+        for k in range(min(limit, available)):
             p = table + k * size
-            if p + size > len(m.image):
-                break
             v = int.from_bytes(m.image[p:p + size], "little", signed=signed)
+            if extension in ("sxtw", "uxtw"):
+                v &= 0xffffffff
+                if extension == "sxtw" and v >= 0x80000000:
+                    v -= 0x100000000
             t = anchor + (v << shift)
             if not (f.start <= t < f.end) or t not in an.insns:
                 misses += 1
@@ -297,15 +343,16 @@ def _jump_table(an, f, br):
     # entries all land on instructions of this function.
     if count is None:
         return None
-    candidates = []
+    candidates = set()
     a = f.start
     while a < f.end:
         mn, op = an.insns.get(a, ("", ""))
-        ops = _ops(op)
-        if mn in ("adrp", "adr", "add") and ops and _regno(ops[0]) == base_reg:
-            c = _const(an, f, a + 4, base_reg)
-            if c is not None and m.in_image(c) and c not in candidates:
-                candidates.append(c)
+        if mn in ("adrp", "adr", "add"):
+            ops = _ops(op)
+            if ops and _regno(ops[0]) == base_reg:
+                c = _const(an, f, a + 4, base_reg)
+                if c is not None and m.in_image(c):
+                    candidates.add(c)
         a += 4
     # Several constants can pass that test (main+28b3bc: an add x24, x23, #0x90 as well as the real adrp/add), and
     # extra labels are harmless (a case only fires on its exact target), so the union of all of them is taken.
@@ -325,7 +372,7 @@ def _bound(an, f, before, idx):
     while a >= max(f.start, before - 4 * 40):
         mn, op = an.insns.get(a, ("", ""))
         ops = _ops(op)
-        copy = (len(ops) >= 2 and ops[1][0] in "xw" and
+        copy = (len(ops) >= 2 and ops[1].startswith(("x", "w")) and
                 (mn in ("mov", "uxtw", "sxtw") or
                  (mn == "and" and len(ops) == 3 and ops[2] in ("#0xffffffff", "#4294967295"))))
         if copy and _regno(ops[0]) in regs:
@@ -337,12 +384,14 @@ def _bound(an, f, before, idx):
         if mn == "cmp" and len(ops) == 2 and _regno(ops[0]) in regs and ops[1].startswith("#"):
             n = _imm(ops[1][1:])
             # Find the branch that uses these flags; a cmp guarding anything else (b.ne, ...) is no bound.
-            for k in range(1, 6):
-                bm = an.insns.get(a + 4 * k, ("", ""))[0]
+            for site in range(a + 4, min(a + 24, before), 4):
+                bm = an.insns.get(site, ("", ""))[0]
                 if bm == "b.hi":
                     return n + 1
-                if bm == "b.hs":
+                if bm in ("b.hs", "b.cs"):
                     return n
+                if bm.startswith("b.") or bm in ("cmp", "cmn", "tst", "ccmp", "ccmn", "fcmp", "fcmpe", "fccmp"):
+                    break
             return None
         if mn and mn not in NO_DEST and ops and _regno(ops[0]) in regs:
             # The index was produced here (e.g. ldrb w8, [x27, #3]) with no bounds check after it: an older cmp of

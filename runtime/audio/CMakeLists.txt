@@ -21,7 +21,7 @@ endif()
 find_package(Threads REQUIRED)
 
 add_library(toad_audio STATIC src/renderer.cpp src/client.cpp src/pump.cpp src/wav.cpp src/thread_priority.cpp)
-target_include_directories(toad_audio PUBLIC include)
+target_include_directories(toad_audio PUBLIC include PRIVATE ../include)
 target_link_libraries(toad_audio PUBLIC Threads::Threads PRIVATE qilin_warnings)
 
 # The imports' NX_HLE registrations: an object library, so the static registrars are linked into the program.
@@ -35,6 +35,7 @@ endif()
 add_executable(toad_audio_test tests/audio_test.cpp)
 target_link_libraries(toad_audio_test PRIVATE toad_audio qilin_warnings)
 foreach(t adpcm pcm_formats resample wire_layout update_roundtrip voice_lifecycle mix_levels submix downmix
-          biquad aux_rings circular_sink memory_pools performance pump pump_resync starved stream_blocks wav paced_pump)
+          biquad aux_rings circular_sink memory_pools performance pump pump_resync starved stream_blocks wav paced_pump
+          pump_lifecycle pump_hurry)
     add_test(NAME toad_audio_${t} COMMAND toad_audio_test ${t})
 endforeach()

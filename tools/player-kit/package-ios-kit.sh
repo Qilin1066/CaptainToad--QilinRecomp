@@ -22,12 +22,37 @@
 #   BUILD_DIR               where to build (default build-ios-kit-<device|simulator>)
 #   CMAKE_EXTRA             more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
+[ $# -ge 3 ] && [ $# -le 4 ] || {
+    echo "usage: tools/player-kit/package-ios-kit.sh <game> <version> <out folder> [device|simulator]" >&2
+    exit 2
+}
 game=$1
 version=$2
-mkdir -p "$3"
-out=$(cd "$3" && pwd)
-sdk=${4:-device}
+case $3 in
+    /*|[A-Za-z]:/*) destination_arg=$3 ;;
+    *) destination_arg=./$3 ;;
+esac
+destination_parent=$(dirname "$destination_arg")
+destination_name=$(basename "$destination_arg")
+case "$destination_name" in .|..|/) echo "Choose a named output directory" >&2; exit 2 ;; esac
+mkdir -p "$destination_parent"
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/package-path.sh"
+destination=$(package_path "$destination_arg")
+if [ -L "$destination" ] || { [ -e "$destination" ] && [ ! -d "$destination" ]; }; then
+    echo "Kit output must be a directory: $destination" >&2
+    exit 2
+fi
+if [ -d "$destination" ] && { [ ! -f "$destination/README-ios.txt" ] || [ ! -f "$destination/build-flags.txt" ] || [ ! -f "$destination/VERSION" ]; }; then
+    for entry in "$destination"/* "$destination"/.[!.]* "$destination"/..?*; do
+        if [ -e "$entry" ] || [ -L "$entry" ]; then
+            echo "Kit output already contains other files: $destination" >&2
+            exit 2
+        fi
+    done
+fi
+sdk=${4:-device}
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
 EXE=${EXE%.exe}
@@ -51,7 +76,20 @@ cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS 
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON $KIT_CMAKE_ARGS ${CMAKE_EXTRA:-}
 cmake --build "$build" --target "${game}_ios_kit" --parallel
 
-rm -rf "$out"
+# Put the kit together beside its destination before touching the previous copy.
+stage=$(mktemp -d "$(dirname "$destination")/.qilin-ios-kit.XXXXXXXX")
+out="$stage/kit"
+published=no
+cleanup() {
+    if [ "$published" = no ] && [ -d "$stage/previous" ]; then
+        if [ -e "$destination" ] || [ -L "$destination" ] || ! mv "$stage/previous" "$destination"; then
+            echo "Previous kit preserved at $stage/previous" >&2
+            return
+        fi
+    fi
+    rm -rf "$stage"
+}
+trap cleanup EXIT
 mkdir -p "$out/lib" "$out/include" "$out/xcode"
 cp "$build/ios-kit/$game/lib/lib${game}_ios_kit.a" "$out/lib/"
 cp "$build/ios-kit/$game/build-flags.txt" "$out/"
@@ -84,4 +122,7 @@ CURRENT_PROJECT_VERSION = $short
 EOF
 fill "$here/ios/README-ios.txt.in" > "$out/README-ios.txt"
 printf '%s\n' "$version" > "$out/VERSION"
-echo "Packaged the $sdk iOS kit in $out ($(du -sh "$out" | cut -f1))"
+if [ -d "$destination" ]; then mv "$destination" "$stage/previous"; fi
+mv "$out" "$destination"
+published=yes
+echo "Packaged the $sdk iOS kit in $destination ($(du -sh "$destination" | cut -f1))"

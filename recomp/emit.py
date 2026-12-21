@@ -337,10 +337,16 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
         self.lazy_decl = set()
         body = []
         code = bytes(self.m.image[f.start:f.end])
-        insns = {}
-        for a in range(f.start, f.end, 4):
-            got = list(self.cs.disasm(code[a - f.start:a - f.start + 4], a))
-            insns[a] = got[0] if got else None
+        # The function in runs: Capstone stops at a word it cannot decode, which stays None, and goes on after it.
+        # (One call per run rather than per instruction: the calls' own cost was about a tenth of the lift.)
+        insns = dict.fromkeys(range(f.start, f.end, 4))
+        a = f.start
+        while a < f.end:
+            for i in self.cs.disasm(code[a - f.start:], a):
+                insns[i.address] = i
+                a = i.address + 4
+            if a < f.end and insns[a] is None:
+                a += 4  # undecodable
         jt = self.an.jump_tables
         last_term = False
         ends = set()  # statements control never passes on from (for the localizer's flow)

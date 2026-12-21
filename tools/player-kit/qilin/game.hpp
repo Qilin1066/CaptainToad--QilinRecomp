@@ -5,7 +5,8 @@
 //     content), read with their own keys; or
 //   - a folder they extracted already: exefs/ (main, sdk, ...) and romfs/
 //     (the update's, applied over the base game's), with add-on content in
-//     aoc/<title id>/ (its RomFS, or a romfs folder inside).
+//     aoc/<title id>/ (its RomFS, or a romfs folder inside). A collection
+//     can hold the extracted 1.3.0 build one folder down and share its aoc/.
 // Extraction writes <out>/layout.txt for the game (docs/runtime-interfaces.md,
 // section 6): `exefs = <dir>`, `romfs = <dir>`, `aoc.<title id> = <dir>`.
 #include <cstdint>

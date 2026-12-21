@@ -1,21 +1,33 @@
 // The renderer on a headless display: synthetic command lists replayed, the window texture presented and read back
 // from the display, pixel by pixel. Exit 77 (skipped) where there's no Vulkan 1.3 device.
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <random>
 #include <thread>
 #include <vector>
 
+#include "nx/gpu/format.hpp"
+#include "nx/gpu/texture.hpp"
 #include "nx/render/pipelines.hpp"
 #include "nx/render/present.hpp"
 #include "nx/render/render.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "render_internal.hpp"
+#include "scene_motion.hpp"
+#include "texture_data.hpp"
+#include "timing.hpp"
 
 namespace {
 
@@ -42,6 +54,132 @@ void expect(bool ok, const char* what) {
         std::printf("render_test: FAILED %s\n", what);
         ++failures;
     }
+}
+
+void check_texture_storage() {
+    using detail::HostFormat;
+    using detail::LinearData;
+    using detail::linear_data;
+    HostFormat format;
+    format.vk = VK_FORMAT_R8_UNORM;
+    format.bytes = 1;
+    format.upload = true;
+    const std::array<uint8_t, 18> pitched{1, 2, 3, 99, 99, 4, 5, 6, 99, 99, 7, 8, 9, 99, 99, 10, 11, 12};
+    TextureDesc desc;
+    desc.dim = Dim::D2Array;
+    desc.width = 3;
+    desc.height = 2;
+    desc.depth = 2;
+    desc.stride = 5;
+    desc.memory = pitched.data();
+    desc.storage_size = pitched.size();
+    const std::vector<uint8_t> expected{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    LinearData out;
+    expect(linear_data(desc, format, out) && out.bytes == expected && out.regions.size() == 1 &&
+               out.regions[0].imageSubresource.layerCount == 2, "pitched upload contains all rows of both layers");
+    desc.storage_size -= 1;
+    expect(!linear_data(desc, format, out) && out.bytes.empty() && out.regions.empty(),
+           "short pitched storage leaves no partially prepared upload");
+    desc.stride = 3;
+    desc.memory = expected.data();
+    desc.storage_size = expected.size();
+    expect(linear_data(desc, format, out) && out.bytes == expected, "tight pitched storage copies both layers in one range");
+    desc.width = 1u << 30;
+    desc.height = 1u << 29;
+    desc.depth = 1;
+    desc.stride = 0;
+    expect(!linear_data(desc, format, out) && out.bytes.empty(), "large dimensions with tiny guest storage are rejected");
+
+    nx::gpu::TextureDesc tiled_desc;
+    tiled_desc.width = tiled_desc.height = 8;
+    tiled_desc.levels = 2;
+    tiled_desc.block_width = tiled_desc.block_height = 4;
+    tiled_desc.bytes_per_element = 8;
+    const nx::gpu::TextureLayout layout = nx::gpu::describe_texture(tiled_desc);
+    std::vector<uint8_t> compressed(layout.tiled_size);
+    for (const auto& level : layout.levels) {
+        std::vector<uint8_t> solid_red(level.linear_layer_size, 0);
+        for (size_t j = 0; j < solid_red.size(); j += 8) solid_red[j + 1] = 0xF8;
+        expect(nx::gpu::swizzle(solid_red, std::span(compressed).subspan(level.tiled_offset, level.tiled_size), level.surface),
+               "solid color fixture fills a compressed mip");
+    }
+    desc = {};
+    desc.width = desc.height = 8;
+    desc.levels = 2;
+    desc.memory = compressed.data();
+    desc.storage_size = compressed.size();
+    format.vk = VK_FORMAT_R8G8B8A8_UNORM;
+    format.nvn = 0x41;
+    format.bytes = 8;
+    format.block_width = format.block_height = 4;
+    format.decode = uint8_t(nx::gpu::Decode::bc);
+    expect(linear_data(desc, format, out) && out.regions.size() == 2 && out.bytes.size() == 320 &&
+               out.regions[0].bufferOffset == 0 && out.regions[1].bufferOffset == 256,
+           "the complete decoded mip chain uses one correctly sized upload buffer");
+    bool red = out.bytes.size() == 320;
+    for (size_t i = 0; red && i < out.bytes.size(); i += 4)
+        red &= out.bytes[i] == 255 && out.bytes[i + 1] == 0 && out.bytes[i + 2] == 0 && out.bytes[i + 3] == 255;
+    expect(red, "both compressed levels decode into their planned byte ranges");
+}
+
+void check_timing() {
+    namespace fs = std::filesystem;
+    auto file = fs::temp_directory_path() / fs::path(u8"qilin-timing-\u4fdd\u5b58-");
+    file += std::to_string(std::random_device{}()) + ".csv";
+#if defined(_WIN32)
+    const wchar_t* prior = _wgetenv(L"TOAD_GPU_TIMING");
+    const std::wstring original = prior ? prior : L"";
+    const bool set = _wputenv_s(L"TOAD_GPU_TIMING", file.c_str()) == 0;
+#else
+    const char* prior = std::getenv("TOAD_GPU_TIMING");
+    const std::optional<std::string> original = prior ? std::optional<std::string>(prior) : std::nullopt;
+    const bool set = setenv("TOAD_GPU_TIMING", file.c_str(), 1) == 0;
+#endif
+    expect(set, "set a Unicode path for GPU timing");
+    if (!set) return;
+    {
+        nx::render::detail::FrameTiming timing({}, 2);
+        timing.reaped(1);
+        timing.begin(VK_NULL_HANDLE, 0, 1);
+        timing.begin(VK_NULL_HANDLE, 1, 1);
+        timing.begin(VK_NULL_HANDLE, 1, 1);
+        timing.reaped(0);
+        timing.reaped(0);
+        timing.presented(1, 0, {});
+        timing.presented(2, 2'000'000, {});
+        timing.presented(3, 1'000'000, {});
+        for (uint64_t frame = 4; frame <= 24; ++frame)
+            timing.presented(frame, frame * 1'000'000, {.posted_ns = frame * 1'000'000, .flipped_ns = frame * 1'000'000});
+        timing.add_present(1, 3'000'000);
+        timing.reaped(1);
+        timing.break_interval();
+        timing.presented(25, 100'000'000, {.posted_ns = 101'000'000, .flipped_ns = 102'000'000});
+        timing.presented(26, 103'000'000, {.posted_ns = 103'000'000, .flipped_ns = 106'000'000});
+    }
+#if defined(_WIN32)
+    _wputenv_s(L"TOAD_GPU_TIMING", original.c_str());
+#else
+    if (original) setenv("TOAD_GPU_TIMING", original->c_str(), 1);
+    else unsetenv("TOAD_GPU_TIMING");
+#endif
+    std::ifstream csv(file);
+    std::string row;
+    expect(std::getline(csv, row) && row.starts_with("frame,wall_ms"), "timing CSV header");
+    expect(std::getline(csv, row) && row.starts_with("1,0.000,0.000,0.000,2,0.000,3.000,"),
+           "timing retains a pending frame for late results and counts each active slot once");
+    expect(std::getline(csv, row) && row.starts_with("2,2.000,"), "timing measures an interval from time zero");
+    expect(std::getline(csv, row) && row.starts_with("3,0.000,"), "timing does not wrap when a timestamp goes backwards");
+    bool in_order = true;
+    for (uint64_t frame = 4; frame <= 24; ++frame)
+        in_order &= bool(std::getline(csv, row)) && row.starts_with(std::to_string(frame) + ",");
+    expect(in_order, "timing keeps its rows in frame order");
+    expect(std::getline(csv, row) && row.starts_with("25,0.000,0.000,") && row.ends_with(",0.000"),
+           "the first frame after a pause does not include the wall, guest or flip interval");
+    expect(std::getline(csv, row) && row.starts_with("26,3.000,2.000,") && row.ends_with(",4.000") &&
+               !std::getline(csv, row), "profiling resumes timing from the first unpaused frame");
+    csv.close();
+    std::error_code ec;
+    fs::remove(file, ec);
 }
 
 bool vulkan_13_device() {
@@ -150,9 +288,76 @@ struct Vertices {
     uint64_t size() const { return data.size() * sizeof(float); }
 };
 
+VKAPI_ATTR VkResult VKAPI_CALL readback_out_of_memory(VkDevice, const VkMemoryAllocateInfo*,
+                                                         const VkAllocationCallbacks*, VkDeviceMemory*) {
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+void test_scene_reprojection() {
+    using nx::render::detail::scene_frame_timing;
+    const auto fast = scene_frame_timing(20'000'000, 10'000'000, 120, true);
+    const auto delayed = scene_frame_timing(2'000'000'000, 10'000'000, 120, true);
+    expect(std::abs(fast.milliseconds - 1000.0f / 120.0f) < 1e-4f && fast.milliseconds == delayed.milliseconds &&
+               !fast.reset && !delayed.reset, "replay upscaling uses the frame grid regardless of render speed");
+    const auto live = scene_frame_timing(43'000'000, 10'000'000, 60, false);
+    expect(live.milliseconds == 33 && !live.reset, "live upscaling uses the measured scene interval");
+    const auto resumed = scene_frame_timing(2'000'000'000, 10'000'000, 60, false);
+    expect(std::abs(resumed.milliseconds - 1000.0f / 60.0f) < 1e-4f && resumed.reset,
+           "a long live pause resets temporal history and restarts with the nominal interval");
+
+    nx::SceneCapture current;
+    current.camera = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    current.projection = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1.02f, -2.02f, 0, 0, -1, 0};
+    auto previous = current;
+    const auto project = [&](const detail::Reprojection& m, float depth) {
+        constexpr float x = kW / 2.0f, y = kH / 2.0f;
+        const auto row = [&](int i) { return m[i] * x + m[i + 1] * y + m[i + 2] * depth + m[i + 3]; };
+        return std::array{row(0) / row(12) - x, row(4) / row(12) - y};
+    };
+    auto motion = detail::scene_reprojection(current, previous, kW, kH, true);
+    expect(motion && std::abs(project(*motion, 0.505f)[0]) < 0.01f &&
+               std::abs(project(*motion, 0.505f)[1]) < 0.01f,
+           "camera motion: a static camera has zero motion");
+    previous.camera[3] = previous.camera[7] = 0.5f;
+    motion = detail::scene_reprojection(current, previous, kW, kH, true);
+    expect(motion && std::abs(project(*motion, 0.505f)[0] - 8) < 0.01f &&
+               std::abs(project(*motion, 0.505f)[1] + 4) < 0.01f,
+           "camera motion: the previous view's translation maps to pixels with Y down");
+    current.projection[10] = previous.projection[10] = -1.01f;
+    current.projection[11] = previous.projection[11] = -1.01f;
+    motion = detail::scene_reprojection(current, previous, kW, kH, false);
+    expect(motion && std::abs(project(*motion, 0.505f)[0] - 8) < 0.01f,
+           "camera motion: NVN's zero-to-one clip depth reprojects the same position");
+    auto scaled = current;
+    for (float& part : scaled.projection) part *= 1e-20f;
+    motion = detail::scene_reprojection(scaled, scaled, kW, kH, false);
+    expect(motion && std::abs(project(*motion, 0.505f)[0]) < 0.01f,
+           "camera motion: homogeneous scaling does not make a valid projection singular");
+
+    detail::SceneHistory history;
+    current.depth = 3;
+    current.color = 4;
+    expect(history.observe(current, 1, kW, kH, false, motion) && !motion, "camera history starts on the first capture");
+    auto duplicate = current;
+    duplicate.camera[3] = 0.5f;
+    expect(!history.observe(duplicate, 1, kW, kH, false, motion), "a later capture cannot replace the one used for the frame");
+    expect(history.observe(current, 2, kW, kH, false, motion) && motion &&
+           std::abs(project(*motion, 0.505f)[0]) < 0.01f, "camera history uses the first capture of the previous frame");
+    current.depth = 5;
+    expect(history.observe(current, 3, kW, kH, false, motion) && !motion, "replacing the depth texture resets camera history");
+    expect(history.observe(current, 5, kW, kH, false, motion) && !motion, "a gap resets camera history");
+    current.projection = {};
+    expect(!detail::scene_reprojection(current, previous, kW, kH, true),
+           "camera motion: missing projection cannot use history");
+}
+
 }  // namespace
 
 int main() {
+    check_texture_storage();
+    check_timing();
+    if (failures) return 1;
+    test_scene_reprojection();
     if (!vulkan_13_device()) {
         std::puts("render_test: no Vulkan 1.3 device, skipped");
         return 77;
@@ -169,6 +374,7 @@ int main() {
     pipelines.progress_bar = false;
     set_pipeline_options(pipelines);
     attach(display);
+    expect(screenshot().rgba.empty(), "no screenshot before a frame is presented");
     set_window_origin(1);  // NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT, as the game sets it
     set_anisotropy(16);    // (the samplers below are made with it: none is mipmapped, so none changes)
     // The post hooks: a present filter that passes the frame through, counting, and the view-retired hook.
@@ -178,6 +384,18 @@ int main() {
         return f;
     });
     set_view_retired([&](VkImageView view) { retired_views += view ? 1 : 0; });
+
+    const TextureId oversized = 0xFEED;
+    const uint64_t before_oversized = live_images();
+    create_texture(oversized, target_desc(kRgba8, UINT32_MAX, kH, false));
+    run({SetRenderTargets{{oversized}, 0, {}}, ClearColor{0, {1, 0, 0, 1}, 0xF}});
+    finish();
+    expect(live_images() == before_oversized, "oversized textures are declined before image creation");
+    create_texture(oversized, target_desc(kRgba8, kW, kH, false));
+    run({SetRenderTargets{{oversized}, 0, {}}, ClearColor{0, {1, 0, 0, 1}, 0xF}});
+    finish();
+    expect(live_images() == before_oversized + 1, "a valid replacement of a declined texture can render");
+    destroy_texture(oversized);
 
     // 1. Clears: the whole window texture red, then a scissored green rectangle; a depth target alongside.
     create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
@@ -197,6 +415,18 @@ int main() {
     pump();
     finish();
     expect(presented() == 1, "one present counted");
+    const auto allocate = vkAllocateMemory;
+    vkAllocateMemory = readback_out_of_memory;
+    const bool recovered = screenshot().rgba.empty();
+    const auto debug_buffer = qilin::host::Buffer::try_host_readable(
+        display.gpu(), 64, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    vkAllocateMemory = allocate;
+    expect(recovered, "a screenshot allocation failure leaves rendering available");
+    expect(!debug_buffer.buffer, "a debug readback allocation failure is recoverable");
+    const Screenshot shot = screenshot();
+    expect(shot.width == kW && shot.height == kH && shot.rgba.size() == size_t(kW) * kH * 4 &&
+           is(shot.rgba, 0, 0, 255, 0, 0) && is(shot.rgba, 16, 8, 0, 255, 0),
+           "the screenshot preserves the game image and channel order");
     {
         const auto img = display.read_back();
         expect(is(img, 0, 0, 255, 0, 0) && is(img, 63, 31, 255, 0, 0), "clear: whole target red");
@@ -317,6 +547,26 @@ int main() {
         const auto img = display.read_back();
         expect(is(img, 5, 5, 0, 255, 0) && is(img, 60, 30, 0, 255, 0), "thread: the last frame shown");
     }
+
+    set_frames_ahead(1);
+    const uint64_t pending = fence() + 2;
+    game_done = false;
+    std::thread pending_game([&] {
+        present(kWindow);
+        present(kWindow);
+        game_done = true;
+    });
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (fence() < pending && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    expect(fence() == pending && !game_done, "the second pending frame waits under the one-frame limit");
+    set_frames_ahead(2);
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!game_done && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    expect(game_done, "a higher limit releases a waiting present before another frame is replayed");
+    pump();
+    pending_game.join();
 
     // 7. Draws. The flat program (vertex colour times a tint in the fragment stage's uniform buffer 0) on the window
     //    texture over a dark green clear: a red quad (QUADS, converted), green triangles from 8-bit indices
@@ -934,8 +1184,64 @@ int main() {
         // Texel (19, 3): byte 76 of row 3, in the second GOB (512 bytes on).
         expect(texel(vis_tiled, 0, 255, 0, 255) && texel(vis_tiled, 512 + gob_bits(76 - 64, 3), 255, 0, 255),
                "CPU-visible block-linear target: drawn texels vis_tiled into its memory");
+
+        std::fill(vis_pitch.begin(), vis_pitch.end(), uint8_t{0x6b});
+        run({CopyTexture{0, kVisiblePitch, 0, 0, whole(), whole()}});
+        finish();
+        expect(std::ranges::all_of(vis_pitch, [](uint8_t byte) { return byte == 0x6b; }),
+               "a dropped texture copy does not overwrite guest-visible memory");
+
+        std::vector<uint8_t> replacement(vis_pitch.size(), 0x72);
+        run({SetRenderTargets{{kVisiblePitch}, 0}, SetScissor{whole()}, ClearColor{0, {1, 0, 0, 1}, 0xF}});
+        pv.memory = replacement.data();
+        pv.levels = 2;
+        create_texture(kVisiblePitch, pv);
+        run({CopyTexture{kVisiblePitch, kVisibleTiled, 0, 0, {0, 0, 4, 4}, {0, 0, 4, 4}}});
+        finish();
+        expect(std::ranges::all_of(replacement, [](uint8_t byte) { return byte == 0x72; }),
+               "readback from a replaced texture never writes into its replacement");
+
+        ClearTexture mip;
+        mip.texture = kVisiblePitch;
+        mip.level = 1;
+        mip.rect = whole();
+        run({mip});
+        finish();
+        expect(std::ranges::all_of(replacement, [](uint8_t byte) { return byte == 0x72; }),
+               "clearing a lower mip leaves the base image's guest backing alone");
         destroy_texture(kVisiblePitch);
         destroy_texture(kVisibleTiled);
+    }
+
+    // Draw through an sRGB view, then switch to the same image's base format and draw on the right half.
+    // The display reads stored values: 0.5 becomes 188 through sRGB and 128 through UNORM.
+    {
+        SetRenderTargets srgb{{kWindow}, 0, {}};
+        srgb.views[0].nvn_format = 0x38;  // NVN_FORMAT_RGBA8_SRGB
+        Vertices grey;
+        grey.quad(-1, -1, 1, 1, 0, 0.5f, 0.5f, 0.5f, 1);
+        run({srgb,
+             SetViewport{0, 0, float(kW), float(kH)},
+             SetScissor{whole()},
+             ClearColor{0, {0, 0, 0, 1}, 0xF},
+             BindProgram{kFlat},
+             BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(white), sizeof white},
+             BindVertexBuffer{0, grey.bytes(), grey.size()},
+             SetVertexAttribs{{{kRgba32f, 0, 0}, {kRgba32f, 0, 16}}},
+             SetVertexStreams{{{32, 0}}},
+             Draw{7, 0, 4},
+             SetScissor{{0, 0, 4, 4}},
+             ClearColor{0, {0.25f, 0, 0, 1}, 0x1},
+             SetRenderTargets{{kWindow}, 0, {}},
+             SetScissor{{kW / 2, 0, kW / 2, kH}},
+             Draw{7, 0, 4}});
+        present(kWindow);
+        pump();
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 8, 8, 188, 188, 188), "sRGB attachment view encodes the draw");
+        expect(is(img, 1, 1, 137, 188, 188), "masked clear encodes only the written channel");
+        expect(is(img, 48, 8, 128, 128, 128), "switching back to the UNORM attachment view");
     }
 
     for (ProgramId p : {kFlat, kInst, kFillBuffer, kBuffer, kSwap, kCopies}) destroy_program(p);
@@ -951,9 +1257,29 @@ int main() {
     finish();
     expect(live_images() == live - 2, "destroy: two images fewer");
 
+    constexpr TextureId bgra_window = 0xB6AA;
+    create_texture(bgra_window, target_desc(0x9a, kW, kH, true));  // NVN_FORMAT_BGRA8
+    run({SetRenderTargets{{bgra_window}, 0, {}}, SetScissor{whole()}, ClearColor{0, {1, 0, 0.5f, 1}, 0xF}});
+    present(bgra_window);
+    finish();
+    const auto bgra = screenshot();
+    expect(bgra.rgba.size() == size_t(kW) * kH * 4 && is(bgra.rgba, 0, 0, 255, 0, 128),
+           "BGRA screenshots put red and blue in PNG order");
+    destroy_texture(bgra_window);
+    finish();
+
+    const uint64_t successful = presented();
+    const auto before_missing = last_present();
+    present(UINT64_MAX);  // no texture has this ID
+    finish();
+    const auto missing = last_present();
+    expect(before_missing.has_image && missing.number == before_missing.number + 1 &&
+               !missing.has_image && successful == presented(), "a missing render target advances only the present sequence");
     expect(filtered == presented(), "present filter: given every frame");
     detach();
     expect(retired_views >= 2, "view-retired hook: the present copies' views, at detach");
+    display.present_again();
+    expect(is(display.read_back(), kW / 2, kH / 2, 0, 0, 0), "the detached display can redraw without a borrowed image");
     set_present_filter({});
     set_view_retired({});
     finish();  // detached: returns at once

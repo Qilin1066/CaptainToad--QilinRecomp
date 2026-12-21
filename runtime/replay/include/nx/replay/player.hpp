@@ -5,9 +5,13 @@
 // and the hashes of the pictures shown move scripts that wait for them on.
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -35,6 +39,7 @@ public:
     void rumble(int, float, float) override {}
     // One reading a frame, since the last call (only for players whose script moves the sensors).
     std::vector<qilin::host::MotionReading> take_motion(int player) override;
+    void drain_motion(int player, std::vector<qilin::host::MotionReading>& out) override;
     bool connected(int player) const override;
     bool mouse(float&, float&, bool&, bool&) const override { return false; }
     bool focused() const override { return true; }
@@ -47,11 +52,12 @@ public:
 
     // Whether a line waits for a picture's hash (so every frame's picture must be hashed).
     bool wants_hashes() const;
-    // The frame the script ends at (its "end" line, once reached), 0 if none yet.
-    uint64_t end_frame() const;
+    // The frame the script ends at, once its "end" line has been resolved.
+    std::optional<uint64_t> end_frame() const;
     // The script's shots at that frame (names; "" for one named by frame). A shot that a hash starts at +0 is the
     // next frame's: that frame's picture is taken by then.
     std::vector<std::string> shots(uint64_t frame) const;
+    bool has_shot(uint64_t frame) const;
     // Lines not started yet (a script that ends early waited for something that never came).
     size_t waiting() const;
 
@@ -60,29 +66,40 @@ private:
         const Line* line;
         uint64_t start;
     };
+    struct HashWait {
+        size_t remaining = 0;
+        std::set<uint64_t> frames;
+    };
+    struct MarkWait {
+        size_t remaining = 0;
+        std::deque<uint64_t> frames;
+    };
     void resolve();     // (lock held) start every line whose time has come
     bool start_next();  // (lock held) the next line, if its time has come
     bool live(const Active& a, uint64_t frame) const;
-    qilin::host::PadState pad_at(int player, uint64_t frame) const;
+    qilin::host::PadState build_pad(int player) const;
     void motion_at(int player, uint64_t frame, float accel[3], float gyro[3]) const;
 
     Script script_;
     bool by_position_;
-    bool wants_hashes_ = false;
+    size_t pending_hashes_ = 0;
     mutable std::mutex lock_;
     uint64_t frame_ = 0;
     size_t next_ = 0;         // the first line not started
     uint64_t prev_start_ = 0;  // when the line before it started
-    std::vector<Active> active_;
-    std::vector<std::pair<uint64_t, std::string>> marks_;  // (frame, name), in order
-    std::map<uint64_t, uint64_t> hashes_;                  // frame -> its picture's hash
+    std::deque<Active> scheduled_;  // known start times after the current frame
+    std::array<std::vector<Active>, kMaxPlayers> pads_, motions_;
+    std::vector<Active> touches_;
+    mutable std::array<std::optional<qilin::host::PadState>, kMaxPlayers> pad_cache_;
+    std::map<std::string, MarkWait, std::less<>> mark_waits_;
+    std::map<uint64_t, uint64_t> hashes_;                  // matching frame -> its picture's hash
+    std::map<uint64_t, HashWait> hash_waits_;               // wanted hash -> possible matching frames
     std::multimap<uint64_t, std::string> shots_;
-    std::vector<std::pair<uint64_t, std::pair<int, bool>>> connections_;  // (frame, (player, on))
-    uint64_t end_ = 0;
+    std::array<std::vector<std::pair<uint64_t, bool>>, kMaxPlayers> connections_;  // per player: (frame, on)
+    std::optional<uint64_t> end_;
     uint64_t shot_floor_ = 0;  // the first frame whose picture isn't taken yet (as far as hashes tell)
     bool motion_players_[kMaxPlayers]{};
-    bool motion_started_[kMaxPlayers]{};
-    uint64_t motion_next_[kMaxPlayers]{};  // the first frame not read yet
+    std::array<std::optional<uint64_t>, kMaxPlayers> motion_read_;  // last frame read for each player
 };
 
 }  // namespace nx::replay

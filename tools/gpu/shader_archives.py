@@ -137,26 +137,42 @@ class Container:
 
 # ---- BNSH: nn::gfx ResShaderFile ----------------------------------------------------------------------------
 
-def parse_bnsh(d, base, path):
-    if bytes(d[base:base + 8]) != b"BNSH\0\0\0\0":
+def parse_bnsh(d, base, path, size=None):
+    if size is None:
+        size = len(d) - base
+    if size < 0x20 or bytes(d[base:base + 8]) != b"BNSH\0\0\0\0":
         raise ValueError(f"no BNSH at {base:#x}")
     c = Container("BNSH", path, base, u32(d, base + 0x1C))
-    g = base + u16(d, base + 0x16)  # "grsc": ResShaderContainerData
+    if not 0x20 <= c.size <= size:
+        raise ValueError("BNSH size outside its enclosing member")
+
+    def offset(rel, length):
+        if rel < 0x20 or rel > c.size or length > c.size - rel:
+            raise ValueError("BNSH data outside the shader file")
+        return base + rel
+
+    g = offset(u16(d, base + 0x16), 0x28)  # "grsc": ResShaderContainerData
     if bytes(d[g:g + 4]) != b"grsc":
         raise ValueError(f"no grsc block at {g:#x}")
     nvar, var_array = u32(d, g + 0x1C), u64(d, g + 0x20)
+    if not nvar:
+        return c
+    variations = offset(var_array, nvar * 0x40)
     for k in range(nvar):
-        binary = u64(d, base + var_array + k * 0x40 + 0x10)  # ResShaderVariationData: source, IL, binary, ...
+        binary = u64(d, variations + k * 0x40 + 0x10)  # ResShaderVariationData: source, IL, binary, ...
         if not binary:
             continue
-        p = base + binary  # ResShaderProgramData: per-stage code descriptor pointers at +8
+        p = offset(binary, 8 + len(STAGES) * 8)  # ResShaderProgramData: per-stage code descriptor pointers at +8
         for s, kind in enumerate(STAGES):
             sc = u64(d, p + 8 + s * 8)
             if not sc:
                 continue
-            sc += base  # ResShaderCodeData: +8 control, +0x10 code, +0x18 code size, +0x1c control size
-            c.stages.append(Stage(f"{path}/v{k:05d}/{kind}", kind, base + u64(d, sc + 0x10), base + u64(d, sc + 8),
-                                  u32(d, sc + 0x1C), d))
+            sc = offset(sc, 0x20)  # ResShaderCodeData
+            ctrl_size = u32(d, sc + 0x1C)
+            control = offset(u64(d, sc + 8), max(ctrl_size, CONTROL_MIN))
+            code_size = u32(d, control + 0x704)
+            code = offset(u64(d, sc + 0x10), code_size)
+            c.stages.append(Stage(f"{path}/v{k:05d}/{kind}", kind, code, control, ctrl_size, d))
     return c
 
 
@@ -164,7 +180,7 @@ def bnsh_inside(d, base, size, path, kind):
     """Every BNSH file inside an outer container that holds them as members (FSHA, VFXB)."""
     c = Container(kind, path, base, size)
     for m in re.finditer(re.escape(b"BNSH\0\0\0\0"), bytes(d[base:base + size])):
-        c.children.append(parse_bnsh(d, base + m.start(), f"{path}/BNSH@{m.start():#x}"))
+        c.children.append(parse_bnsh(d, base + m.start(), f"{path}/BNSH@{m.start():#x}", size - m.start()))
     return c
 
 
@@ -173,24 +189,44 @@ def bnsh_inside(d, base, size, path, kind):
 BAHS_STAGES = {0: "vertex", 1: "pixel", 2: "geometry", 3: "compute"}
 
 
-def parse_bahs(d, base, path):
+def parse_bahs(d, base, path, size=None):
     """Header: "BAHS", u32 version, u32 size, u32, u32, u32 records offset, u32 code area size, u32 code area
     offset. Records area: zeros, then u32 area size, u32 count and `count` records of u32 size, u32 stage, u32 0,
     u32 size - 0x10, u32 code offset (in the code area), u32 0, u32 control size, s32 control offset from the
     record + 0x10 (negative: shared with an earlier record). The program table that follows names them."""
-    if bytes(d[base:base + 4]) != b"BAHS":
+    if size is None:
+        size = len(d) - base
+    if size < 0x20 or bytes(d[base:base + 4]) != b"BAHS":
         raise ValueError(f"no BAHS at {base:#x}")
     c = Container("BAHS", path, base, u32(d, base + 8))
     rec_area, code_area = u32(d, base + 0x14), u32(d, base + 0x1C)
+    if not 0x20 <= rec_area < code_area <= c.size <= size:
+        raise ValueError("invalid BAHS records or code area")
+    code_start, limit = base + code_area, base + c.size
     o = base + rec_area
-    while not u32(d, o):
+    while o + 8 <= code_start and not u32(d, o):
         o += 4
+    if o + 8 > code_start:
+        raise ValueError("missing BAHS record table")
     area_size, count = u32(d, o), u32(d, o + 4)
+    if not 8 <= area_size <= code_start - o or count > (area_size - 8) // 0x20:
+        raise ValueError("invalid BAHS record count or size")
     r = o + 8
+    records_end = o + area_size
     for k in range(count):
+        if r + 0x20 > records_end:
+            raise ValueError("short BAHS record")
         rsize, stage, code, ctrl_size, ctrl_rel = u32(d, r), u32(d, r + 4), u32(d, r + 0x10), u32(d, r + 0x18), s32(d, r + 0x1C)
+        if not 0x20 <= rsize <= records_end - r:
+            raise ValueError("BAHS record outside its table")
+        control = r + 0x10 + ctrl_rel
+        if control < o + 8 or control + max(ctrl_size, CONTROL_MIN) > records_end:
+            raise ValueError("BAHS control data outside its table")
+        code_size = u32(d, control + 0x704)
+        if code > limit - code_start or code_size > limit - code_start - code:
+            raise ValueError("BAHS shader code outside its archive")
         kind = BAHS_STAGES.get(stage, f"stage{stage}")
-        c.stages.append(Stage(f"{path}/r{k:04d}/{kind}", kind, base + code_area + code, r + 0x10 + ctrl_rel, ctrl_size, d))
+        c.stages.append(Stage(f"{path}/r{k:04d}/{kind}", kind, code_start + code, control, ctrl_size, d))
         r += rsize
     if r != o + area_size:
         raise ValueError(f"BAHS records end at {r:#x}, expected {o + area_size:#x}")
@@ -210,10 +246,11 @@ def parse_nvn_raw(d, base, size, path):
 
 
 def is_nvn_raw(d, base, size):
-    if size < 0x40:
+    if size < 0x40 or base < 0 or base + size > len(d):
         return False
     ctrl0, ctrl1, code0, code1 = struct.unpack_from("<4I", d, base)
-    return (ctrl0 == 0x10 and max(ctrl1, code0, code1) < size and u32(d, base + ctrl0) == CONTROL_MAGIC
+    return (ctrl0 == 0x10 and max(ctrl0, ctrl1) + CONTROL_MIN <= size and max(code0, code1) + 0x34 <= size
+            and u32(d, base + ctrl0) == CONTROL_MAGIC
             and u32(d, base + ctrl1) == CONTROL_MAGIC and u32(d, base + code0) == CODE_MAGIC_GRAPHICS
             and u32(d, base + code1) == CODE_MAGIC_GRAPHICS)
 
@@ -283,35 +320,55 @@ def sweep(d, base, size, path, claimed_code, claimed_ctrl):
 
 # ---- Files -----------------------------------------------------------------------------------------------------
 
-def sarc_files(d, base):
-    """SARC (little endian): header 0x14 (u32 data offset at +0xc), SFAT (u16 node count at +0x1a; nodes of u32
-    hash, u32 attributes (name offset / 4 in the low 16 bits when bit 24 is set), u32 start, u32 end), SFNT."""
-    if base + 0x20 > len(d) or u16(d, base + 6) != 0xFEFF:
-        return []
-    data = base + u32(d, base + 0xC)
-    n = u16(d, base + 0x1A)
-    names = base + 0x20 + n * 0x10 + 8
+def sarc_files(d, base, size):
+    """Read SARC file entries using the archive's byte order and member boundary."""
+    if size < 0x28:
+        raise ValueError("short SARC header")
+    order = {b"\xff\xfe": "<", b"\xfe\xff": ">"}.get(bytes(d[base + 6:base + 8]))
+    if order is None:
+        raise ValueError("invalid SARC byte order")
+    header_size = struct.unpack_from(order + "H", d, base + 4)[0]
+    archive_size, data_offset = struct.unpack_from(order + "II", d, base + 8)
+    sfat = base + header_size
+    data, limit = base + data_offset, base + archive_size
+    if header_size < 0x14 or archive_size > size or data > limit or sfat + 12 > data or d[sfat:sfat + 4] != b"SFAT":
+        raise ValueError("invalid SARC header or SFAT block")
+    fat_size, count = struct.unpack_from(order + "HH", d, sfat + 4)
+    nodes = sfat + fat_size
+    sfnt = nodes + count * 16
+    if fat_size < 12 or sfnt + 8 > data or d[sfnt:sfnt + 4] != b"SFNT":
+        raise ValueError("SARC node table outside the name table")
+    name_size = struct.unpack_from(order + "H", d, sfnt + 4)[0]
+    names = sfnt + name_size
+    if name_size < 8 or names > data:
+        raise ValueError("invalid SARC name table")
     out = []
-    for k in range(n):
-        _, attr, start, end = struct.unpack_from("<IIII", d, base + 0x20 + k * 0x10)
-        name = cstr(d, names + (attr & 0xFFFF) * 4) if attr >> 24 else f"{k:04d}.bin"
+    for k in range(count):
+        _, attr, start, end = struct.unpack_from(order + "IIII", d, nodes + k * 16)
+        if start > end or end > limit - data:
+            raise ValueError("SARC member outside the data section")
+        name = f"{k:04d}.bin"
+        if attr >> 24:
+            name_at = names + (attr & 0xFFFFFF) * 4
+            if name_at >= data:
+                raise ValueError("SARC member name outside the name table")
+            end_name = d.find(b"\0", name_at, data)
+            if end_name < 0:
+                raise ValueError("unterminated SARC member name")
+            name = bytes(d[name_at:end_name]).decode("utf-8", "replace")
         out.append((name, data + start, end - start))
     return out
 
 
-def cstr(d, o):
-    chunk = bytes(d[o:o + 256])
-    i = chunk.find(b"\0")
-    return (chunk[:i] if i >= 0 else chunk).decode("utf-8", "replace")
-
-
 def open_blob(d, base, size, path):
     """A Container tree for what is at `base`, or None when it holds no shaders."""
-    magic = bytes(d[base:base + 8])
+    if base < 0 or size < 0 or base + size > len(d):
+        raise ValueError("shader archive member outside the file")
+    magic = bytes(d[base:base + min(size, 8)])
     c = None
     if magic[:4] == b"SARC":
         c = Container("SARC", path, base, size)
-        for name, off, n in sarc_files(d, base):
+        for name, off, n in sarc_files(d, base, size):
             sub = open_blob(d, off, n, f"{path}/{name}")
             if sub:
                 c.children.append(sub)
@@ -320,9 +377,9 @@ def open_blob(d, base, size, path):
     elif magic == b"VFXB    ":
         c = bnsh_inside(d, base, size, path, "VFXB")
     elif magic == b"BNSH\0\0\0\0":
-        c = parse_bnsh(d, base, path)
+        c = parse_bnsh(d, base, path, size)
     elif magic[:4] == b"BAHS":
-        c = parse_bahs(d, base, path)
+        c = parse_bahs(d, base, path, size)
     elif is_nvn_raw(d, base, size):
         c = parse_nvn_raw(d, base, size, path)
     elif size and struct.pack("<I", CONTROL_MAGIC) in bytes(d[base:base + size]):
@@ -335,44 +392,52 @@ def open_blob(d, base, size, path):
 def yaz0(data):
     """Yaz0 (.szs): u32 "Yaz0", u32 BE size, 8 reserved; groups of 8 chunks led by a flag byte (1 = literal byte,
     0 = back reference: 4-bit length + 12-bit distance, length 0 meaning an extra byte + 0x12)."""
+    if len(data) < 16 or data[:4] != b"Yaz0":
+        raise ValueError("short or invalid Yaz0 header")
     size = struct.unpack_from(">I", data, 4)[0]
-    out = bytearray(size)
-    src, dst, end = 16, 0, len(data)
-    while dst < size and src < end:
-        flags = data[src]
+    # A three-byte back reference produces at most 273 bytes.
+    if size > (len(data) - 16) * 91:
+        raise ValueError("Yaz0 output size exceeds what this stream can encode")
+    out = bytearray()
+    src = 16
+
+    def take():
+        nonlocal src
+        if src == len(data):
+            raise ValueError("truncated Yaz0 stream")
+        byte = data[src]
         src += 1
+        return byte
+
+    while len(out) < size:
+        flags = take()
         for _ in range(8):
-            if dst >= size or src >= end:
+            if len(out) == size:
                 break
             if flags & 0x80:
-                out[dst] = data[src]
-                src += 1
-                dst += 1
+                out.append(take())
             else:
-                b1, b2 = data[src], data[src + 1]
-                src += 2
+                b1, b2 = take(), take()
+                dst = len(out)
                 back = dst - (((b1 & 0x0F) << 8) | b2) - 1
-                n = b1 >> 4
-                if n == 0:
-                    n = data[src] + 0x12
-                    src += 1
-                else:
-                    n += 2
-                n = min(n, size - dst)
-                if back + n <= dst:  # no overlap: one slice copy
-                    out[dst:dst + n] = out[back:back + n]
-                    dst += n
+                n = (b1 >> 4) + 2 if b1 >> 4 else take() + 0x12
+                if back < 0:
+                    raise ValueError("Yaz0 back reference precedes decoded data")
+                if n > size - dst:
+                    raise ValueError("Yaz0 back reference exceeds declared output size")
+                if back + n <= dst:
+                    out.extend(out[back:back + n])
                 else:
                     for _ in range(n):
-                        out[dst] = out[back]
+                        out.append(out[back])
                         back += 1
-                        dst += 1
             flags <<= 1
     return bytes(out)
 
 
 def read_file(path):
-    raw = open(path, "rb").read()
+    with open(path, "rb") as stream:
+        raw = stream.read()
     if raw[:4] == b"Yaz0":
         return yaz0(raw)
     if path.endswith(".zs"):
@@ -418,14 +483,15 @@ SHADER_DIRS = ("ShaderData", "SystemData", "EffectData", "LayoutData", "common")
 
 def game_files(romfs, exefs, everything=False):
     # (In the order a walk of the whole RomFS meets them: the same first sighting of each program either way.)
-    roots = [romfs] if everything else [os.path.join(romfs, d) for d in os.listdir(romfs) if d in SHADER_DIRS]
+    roots = [romfs] if everything else [os.path.join(romfs, d) for d in sorted(os.listdir(romfs)) if d in SHADER_DIRS]
     if not roots:
         sys.exit(f"{romfs}: none of the shader folders ({', '.join(SHADER_DIRS)}); is this the game's RomFS?")
-    walk_all = ((dirpath, files) for root in roots for dirpath, _, files in os.walk(root))
-    for dirpath, files in walk_all:
-        for f in sorted(files):
-            p = os.path.join(dirpath, f)
-            yield os.path.relpath(p, romfs).replace(os.sep, "/"), (lambda p=p: read_file(p))
+    for root in roots:
+        for dirpath, dirs, files in os.walk(root):
+            dirs.sort()
+            for f in sorted(files):
+                p = os.path.join(dirpath, f)
+                yield os.path.relpath(p, romfs).replace(os.sep, "/"), (lambda p=p: read_file(p))
     if exefs:
         for f in ("main", "sdk"):
             p = os.path.join(exefs, f)
@@ -440,7 +506,14 @@ def collect(romfs, exefs, everything=False):
     issues = []
     programs = {}  # the stages' keys in nn::gfx order (vertex, hull, domain, geometry, pixel): first id
     for name, load in game_files(romfs, exefs, everything):
-        data = load()
+        try:
+            data = load()
+        except (OSError, ValueError, struct.error, IndexError) as e:
+            # One damaged or unreadable archive: said (with its name) and passed over, not a traceback for the step.
+            print(f"{name}: can't read it ({e}): its shaders are left out; extract the game again if it is damaged",
+                  file=sys.stderr)
+            issues.append(f"{name}: unreadable ({e})")
+            continue
         if struct.pack("<I", CONTROL_MAGIC) not in data and b"Yaz0" != data[:4]:
             continue
         root = scan_file(data, name)
@@ -521,6 +594,9 @@ def report(blocks, groups, issues):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):  # (names printed to a cp1252 pipe: escaped, not an exception)
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=("census", "extract", "programs"))
     ap.add_argument("romfs")
@@ -528,6 +604,13 @@ def main():
     ap.add_argument("--exefs")
     ap.add_argument("--all", action="store_true", help="every RomFS file, not just the shader folders")
     a = ap.parse_args()
+    # What the command needs, checked before the minutes of reading the game's files.
+    if a.command in ("programs", "extract") and not a.out:
+        sys.exit("programs needs a manifest" if a.command == "programs" else "extract needs a job directory")
+    if a.command == "extract" and inside_repository(os.path.realpath(a.out)):
+        sys.exit(f"refusing to write game data inside the repository: {os.path.realpath(a.out)}")
+    if not os.path.isdir(a.romfs):
+        sys.exit(f"no RomFS folder at {a.romfs}")
     blocks, groups, issues, programs = collect(a.romfs, a.exefs, a.all)
     report(blocks, groups, issues)
     if a.command == "programs":
@@ -542,7 +625,9 @@ def main():
         if inside_repository(out):
             sys.exit(f"refusing to write game data inside the repository: {out}")
         os.makedirs(out, exist_ok=True)
-        with open(os.path.join(out, "jobs.tsv"), "w", newline="\n") as m:
+        # UTF-8 whatever the locale (the kit runs this with -I, where PYTHONUTF8 is ignored): RomFS and archive member
+        # names outside cp1252 stopped the whole step with a UnicodeEncodeError on Windows.
+        with open(os.path.join(out, "jobs.tsv"), "w", newline="\n", encoding="utf-8") as m:
             m.write("key\tstage\tgroup\tuses\tfirst_id\n")
             for key in sorted(blocks):
                 kind, code, ctrl, sid, uses, group = blocks[key]

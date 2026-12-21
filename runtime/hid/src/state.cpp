@@ -1,6 +1,7 @@
 #include "state.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace nx::hid {
 
@@ -24,7 +25,15 @@ std::array<int, kIdSlots> g_slot_player = slots_for(Config{}.handheld);
 Pointer g_pointer;
 std::array<bool, kPlayers> g_recentre_held{};
 
-void reset_slots() { g_slot_player = slots_for(g_config.handheld && g_console_allowed); }
+void reset_slots() {
+    const auto slots = slots_for(g_config.handheld && g_console_allowed);
+    if (g_slot_player != slots) {
+        clear_npad_history();
+        for (size_t i = 0; i < slots.size(); ++i)
+            if (g_slot_player[i] != slots[i]) stop_player_vibration(g_slot_player[i]);
+    }
+    g_slot_player = slots;
+}
 }  // namespace
 
 std::mutex& lock() {
@@ -55,7 +64,7 @@ uint32_t first_player_id() {
     return kNpadNo1;
 }
 void swap_slots(int a, int b) {
-    if (a < 0 || b < 0) return;
+    if (a < 0 || a >= kIdSlots || b < 0 || b >= kIdSlots) return;
     std::swap(g_slot_player[size_t(a)], g_slot_player[size_t(b)]);
 }
 
@@ -92,7 +101,7 @@ int host_of(int player) {
 }
 
 bool connected(int player) {
-    if (player < 0) return false;
+    if (player < 0 || player >= kPlayers) return false;
     if (split_on()) return player <= 1;
     return g_source ? g_source->connected(player) : player == 0;
 }
@@ -100,7 +109,7 @@ bool connected(int player) {
 qilin::host::PadState poll_pad(int player) {
     using namespace qilin::host;
     PadState pad;
-    if (g_source && player >= 0) {
+    if (g_source && player >= 0 && player < kPlayers && g_source->focused()) {
         PadState keyboard, controller;
         if (split_pads(keyboard, controller)) pad = player == 0 ? keyboard : player == 1 ? controller : PadState{};
         else pad = g_source->pad(player);
@@ -130,15 +139,18 @@ qilin::host::PadState poll_pad(int player) {
     p.touching = false;
     p.turn_x = p.turn_z = 0;
     if (!p.on) return pad;
-    const float speed = g_config.stick_pointer_speed;
+    const float speed = std::isfinite(g_config.stick_pointer_speed) ? g_config.stick_pointer_speed : 0.0f;
+    const float right_x = std::isfinite(pad.right_x) ? std::clamp(pad.right_x, -1.0f, 1.0f) : 0.0f;
+    const float right_y = std::isfinite(pad.right_y) ? std::clamp(pad.right_y, -1.0f, 1.0f) : 0.0f;
     if (g_config.handheld) {
-        p.x = std::clamp(p.x + pad.right_x * speed * 2.0f * dt, -1.0f, 1.0f);
-        p.y = std::clamp(p.y + pad.right_y * speed * 2.0f * dt, -1.0f, 1.0f);
+        const float step = speed * (2.0f * dt);
+        p.x = std::clamp(p.x + right_x * step, -1.0f, 1.0f);
+        p.y = std::clamp(p.y + right_y * step, -1.0f, 1.0f);
         p.touching = (pad.buttons & g_config.pointer_touch) != 0;
         pad.buttons &= ~g_config.pointer_touch;
     } else {
-        p.turn_z = -pad.right_x * speed * 0.5f;
-        p.turn_x = pad.right_y * speed * 0.5f;
+        p.turn_z = -right_x * (speed * 0.5f);
+        p.turn_x = right_y * (speed * 0.5f);
     }
     pad.right_x = pad.right_y = 0;
     return pad;
@@ -148,12 +160,30 @@ qilin::host::PadState poll_pad(int player) {
 
 void set_pad_source(PadSource* source) {
     std::lock_guard lk(detail::lock());
+    if (detail::g_source == source) return;
+    detail::stop_vibration();
+    detail::clear_npad_history();
+    detail::reset_motion_inputs();
+    detail::g_recentre_held = {};
+    detail::g_pointer.toggle_held = false;
+    detail::g_pointer.last = {};
+    detail::g_pointer.touching = false;
+    detail::g_pointer.turn_x = detail::g_pointer.turn_z = 0;
     detail::g_source = source;
 }
 
 void set_config(const Config& config) {
     std::lock_guard lk(detail::lock());
     const bool remap = config.handheld != detail::g_config.handheld;
+    const Config& before = detail::g_config;
+    if (before.rumble && !config.rumble) detail::stop_vibration();
+    if (before.motion != config.motion || before.mouse_gyro != config.mouse_gyro) detail::reset_motion_inputs();
+    if (remap || before.stick_pointer != config.stick_pointer || before.pointer_toggle != config.pointer_toggle) {
+        detail::g_pointer.last = {};
+        detail::g_pointer.touching = false;
+        detail::g_pointer.toggle_held = false;
+        detail::g_pointer.turn_x = detail::g_pointer.turn_z = 0;
+    }
     detail::g_config = config;
     if (remap) detail::reset_slots();
     if (!config.stick_pointer) detail::g_pointer.on = false;
@@ -171,6 +201,11 @@ bool stick_pointer(float& x, float& y) {
     x = p.x;
     y = p.y;
     return true;
+}
+
+bool stick_pointer_on() {
+    std::lock_guard lk(detail::lock());
+    return detail::g_pointer.on;
 }
 
 void recentre_motion(int player) {

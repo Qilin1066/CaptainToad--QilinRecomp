@@ -4,7 +4,7 @@
 # has SDL3 (toad_save_ask).
 add_library(toad_save STATIC src/import.cpp src/commit.cpp)
 target_include_directories(toad_save PUBLIC include)
-target_link_libraries(toad_save PRIVATE qilin_warnings)
+target_link_libraries(toad_save PRIVATE qilin_rt qilin_warnings)
 
 if(TARGET SDL3::SDL3-static)
     add_library(toad_save_ask STATIC src/ask_sdl.cpp)
@@ -20,7 +20,7 @@ add_test(NAME toad_save_test COMMAND toad_save_test)
 # The commit: working copy and committed save, and crashes at every step of a commit (stopped there, then the next
 # start's recovery).
 add_executable(toad_commit_test tests/commit_test.cpp)
-target_link_libraries(toad_commit_test PRIVATE toad_save qilin_warnings)
+target_link_libraries(toad_commit_test PRIVATE toad_save qilin_rt qilin_warnings)
 add_test(NAME toad_commit_test COMMAND toad_commit_test)
 
 # Add-on content: nn::aoc and nn::fs::MountAddOnContent (runtime/src/hle_system.cpp, hle_fs.cpp) on made-up

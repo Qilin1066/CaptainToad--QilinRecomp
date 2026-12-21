@@ -2,21 +2,28 @@
 // (nn::oe), the clock (nn::time), add-on content (nn::aoc), error and shop applets, parental controls, and the
 // SDK's diagnostics (nn::diag).
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <nx/runtime.h>
+#include <qilin/rt/options.hpp>
 
 #if TOAD_REPLAY
 #include <nx/replay/replay.hpp>
 #endif
 
 #include "kernel.h"
+#include <nx/guest_buffer.hpp>
 #include "process.hpp"
 
 namespace nx {
@@ -24,6 +31,8 @@ namespace nx {
 std::vector<int32_t> installed_aoc();  // hle_fs.cpp
 
 namespace {
+
+constexpr uint32_t kInvalidUserBuffer = 1 | (115 << 9);
 
 // ---- nn::account: one user, always the one picked --------------------------------------------------------------
 
@@ -35,6 +44,11 @@ NX_HLE("_ZN2nn7account10InitializeEv", account_initialize);
 // ListAllUsers(int* count, Uid* out, int max)
 void list_all_users(CPU& c) {
     const int max = int32_t(c.x[2]);
+    if (!guest_buffer_fits(c.x[0], sizeof(int32_t)) ||
+        (max > 0 && c.x[1] && !guest_buffer_fits(c.x[1], sizeof(kUid)))) {
+        c.x[0] = kInvalidUserBuffer;
+        return;
+    }
     if (max > 0 && c.x[1]) {
         st<uint64_t>(c.x[1], kUid[0]);
         st<uint64_t>(c.x[1] + 8, kUid[1]);
@@ -52,6 +66,10 @@ void write_handle(uint64_t h) {
 }
 
 void open_user(CPU& c) {
+    if (!guest_buffer_fits(c.x[0], 3 * sizeof(uint64_t))) {
+        c.x[0] = kInvalidUserBuffer;
+        return;
+    }
     write_handle(c.x[0]);
     c.x[0] = 0;
 }
@@ -59,6 +77,10 @@ NX_HLE("_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE", open_user);
 NX_HLE("_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE", open_user);
 
 void try_open_preselected_user(CPU& c) {
+    if (!guest_buffer_fits(c.x[0], 3 * sizeof(uint64_t))) {
+        c.x[0] = 0;
+        return;
+    }
     write_handle(c.x[0]);
     c.x[0] = 1;
 }
@@ -68,8 +90,14 @@ void close_user(CPU&) {}
 NX_HLE("_ZN2nn7account9CloseUserERKNS0_10UserHandleE", close_user);
 
 void get_user_id(CPU& c) {
-    st<uint64_t>(c.x[0], ld<uint64_t>(c.x[1]));
-    st<uint64_t>(c.x[0] + 8, ld<uint64_t>(c.x[1] + 8));
+    if (!guest_buffer_fits(c.x[0], sizeof(kUid)) || !guest_buffer_fits(c.x[1], sizeof(kUid))) {
+        c.x[0] = kInvalidUserBuffer;
+        return;
+    }
+    const auto first = ld<uint64_t>(c.x[1]);
+    const auto second = ld<uint64_t>(c.x[1] + 8);
+    st<uint64_t>(c.x[0], first);
+    st<uint64_t>(c.x[0] + 8, second);
     c.x[0] = 0;
 }
 NX_HLE("_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE", get_user_id);
@@ -77,14 +105,42 @@ NX_HLE("_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE", get_user_id);
 // ---- nn::oe ---------------------------------------------------------------------------------------------------
 
 std::atomic<int> g_handheld{-1};  // -1: not set (TOAD_HANDHELD decides)
+
+// The application's notification messages (nn::oe::TryPopNotificationMessage; the game polls it each frame in
+// al::ApplicationMessageReceiver::update): what Horizon's applet manager sends the game.
+constexpr uint32_t kMessagePerformanceModeChanged = 0x1E, kMessageOperationModeChanged = 0x1F;
+std::mutex g_messages_lock;
+std::deque<uint32_t> g_messages;
+bool g_notify_operation_mode = true, g_notify_performance_mode = true;
+
 }  // namespace
 
-void set_handheld(bool handheld) { g_handheld.store(handheld ? 1 : 0); }
+// The first call (before the game boots) sets the mode the game starts in. A later change is a docking or an
+// undocking as Horizon makes it: the operation and performance modes change, then the game is told with
+// OperationModeChanged and PerformanceModeChanged, and asks for the new modes itself.
+void set_handheld(bool handheld) {
+    const int now = handheld ? 1 : 0;
+    {
+        std::lock_guard lk(g_messages_lock);
+        const int was = g_handheld.exchange(now);
+        if (was < 0 || was == now) return;
+        const size_t notifications = unsigned(g_notify_operation_mode) + unsigned(g_notify_performance_mode);
+        // The guest queries the current mode when it reads a notification. Keep the latest transition
+        // if rapid changes fill the queue while the guest is busy or paused.
+        if (notifications && g_messages.size() + notifications > 64) g_messages.clear();
+        if (g_notify_operation_mode) g_messages.push_back(kMessageOperationModeChanged);
+        if (g_notify_performance_mode) g_messages.push_back(kMessagePerformanceModeChanged);
+    }
+    log("nn::oe: the console %s", handheld ? "was taken out of its dock (handheld)" : "was put in its dock (docked)");
+}
 
 bool handheld() {
     if (const int h = g_handheld.load(); h >= 0) return h == 1;
+    // (1/0, on/off, true/false, yes/no, or handheld/docked as the settings take it)
     const char* e = std::getenv("TOAD_HANDHELD");
-    return e && *e == '1';
+    if (e && std::string_view(e) == "handheld") return true;
+    if (e && std::string_view(e) == "docked") return false;
+    return qilin::rt::env_switch("TOAD_HANDHELD");
 }
 
 namespace {
@@ -94,8 +150,18 @@ NX_HLE("_ZN2nn2oe10InitializeEv", oe_nothing);
 NX_HLE("_ZN2nn2oe17FinishStartupLogoEv", oe_nothing);
 NX_HLE("_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE", oe_nothing);
 NX_HLE("_ZN2nn2oe28SetResumeNotificationEnabledEb", oe_nothing);
-NX_HLE("_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb", oe_nothing);
-NX_HLE("_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb", oe_nothing);
+
+void set_operation_mode_notifications(CPU& c) {
+    const std::lock_guard lk(g_messages_lock);
+    g_notify_operation_mode = uint8_t(c.x[0]) != 0;
+}
+NX_HLE("_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb", set_operation_mode_notifications);
+
+void set_performance_mode_notifications(CPU& c) {
+    const std::lock_guard lk(g_messages_lock);
+    g_notify_performance_mode = uint8_t(c.x[0]) != 0;
+}
+NX_HLE("_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb", set_performance_mode_notifications);
 
 void get_operation_mode(CPU& c) { c.x[0] = handheld() ? 0 : 1; }  // 0 handheld, 1 console (docked)
 NX_HLE("_ZN2nn2oe16GetOperationModeEv", get_operation_mode);
@@ -123,7 +189,25 @@ NX_HLE("_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE", get_display_versio
 
 void try_pop_false(CPU& c) { c.x[0] = 0; }
 NX_HLE("_ZN2nn2oe21TryPopLaunchParameterEPmPvm", try_pop_false);
-NX_HLE("_ZN2nn2oe25TryPopNotificationMessageEPj", try_pop_false);
+
+// TryPopNotificationMessage(Message* out) -> bool
+void try_pop_notification_message(CPU& c) {
+    if (!c.x[0]) return;
+    uint32_t m = 0;
+    {
+        std::lock_guard lk(g_messages_lock);
+        if (g_messages.empty()) {
+            c.x[0] = 0;
+            return;
+        }
+        m = g_messages.front();
+        g_messages.pop_front();
+    }
+    st<uint32_t>(c.x[0], m);
+    log("nn::oe: the game took message %#x (now %s)", m, handheld() ? "handheld" : "docked");
+    c.x[0] = 1;
+}
+NX_HLE("_ZN2nn2oe25TryPopNotificationMessageEPj", try_pop_notification_message);
 
 std::atomic<uint32_t> g_perf_config[2] = {0x00010000, 0x00020000};
 
@@ -140,17 +224,21 @@ NX_HLE("_ZN2nn2oe27GetPerformanceConfigurationENS0_15PerformanceModeE", get_perf
 struct Calendar {
     int16_t year;
     int8_t month, day, hour, minute, second, pad;
+    bool operator==(const Calendar&) const = default;
 };
 static_assert(sizeof(Calendar) == 8);
 
-std::tm broken_down(int64_t t, bool local) {
+std::optional<std::tm> local_calendar(int64_t t) {
+    if (!std::in_range<std::time_t>(t)) return std::nullopt;
     const std::time_t tt = std::time_t(t);
     std::tm tm{};
 #if defined(_WIN32)
-    local ? localtime_s(&tm, &tt) : gmtime_s(&tm, &tt);
+    if (localtime_s(&tm, &tt) != 0) return std::nullopt;
 #else
-    local ? localtime_r(&tt, &tm) : gmtime_r(&tt, &tm);
+    if (!localtime_r(&tt, &tm)) return std::nullopt;
 #endif
+    const int64_t year = int64_t(tm.tm_year) + 1900;
+    if (year < int(std::chrono::year::min()) || year > int(std::chrono::year::max())) return std::nullopt;
     return tm;
 }
 
@@ -159,10 +247,33 @@ Calendar calendar(const std::tm& tm) {
             int8_t(tm.tm_min),          int8_t(tm.tm_sec),     0};
 }
 
-int64_t from_utc(const Calendar& cal) {
+std::optional<int64_t> from_utc(const Calendar& cal) {
     using namespace std::chrono;
-    const sys_days d = year{cal.year} / month{unsigned(cal.month)} / day{unsigned(cal.day)};
-    return d.time_since_epoch().count() * 86400 + cal.hour * 3600 + cal.minute * 60 + cal.second;
+    const year_month_day date = year{cal.year} / month{unsigned(cal.month)} / day{unsigned(cal.day)};
+    if (!date.ok() || cal.hour < 0 || cal.hour > 23 || cal.minute < 0 || cal.minute > 59 ||
+        cal.second < 0 || cal.second > 59)
+        return std::nullopt;
+    return sys_days(date).time_since_epoch().count() * 86400 + cal.hour * 3600 + cal.minute * 60 + cal.second;
+}
+
+std::optional<Calendar> utc_calendar(int64_t t) {
+    using namespace std::chrono;
+    const sys_seconds moment{seconds{t}};
+    const sys_days day_floor = floor<days>(moment);
+    if (day_floor < sys_days{year::min() / January / 1} || day_floor > sys_days{year::max() / December / 31})
+        return std::nullopt;
+    const year_month_day date{day_floor};
+    const hh_mm_ss time{moment - day_floor};
+    return Calendar{int16_t(int(date.year())), int8_t(unsigned(date.month())), int8_t(unsigned(date.day())),
+                    int8_t(time.hours().count()), int8_t(time.minutes().count()), int8_t(time.seconds().count()), 0};
+}
+
+bool local_time_mode() {
+#if TOAD_REPLAY
+    return !replay::active();
+#else
+    return true;
+#endif
 }
 
 int64_t now_seconds() {
@@ -180,6 +291,10 @@ void time_is_initialized(CPU& c) { c.x[0] = 1; }
 NX_HLE("_ZN2nn4time13IsInitializedEv", time_is_initialized);
 
 void get_current_time(CPU& c) {
+    if (!guest_buffer_fits(c.x[0], sizeof(int64_t))) {
+        c.x[0] = kInvalidUserBuffer;
+        return;
+    }
     st<int64_t>(c.x[0], now_seconds());
     c.x[0] = 0;
 }
@@ -187,22 +302,35 @@ NX_HLE("_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE", 
 
 // ToCalendarTime(CalendarTime*, CalendarAdditionalInfo*, const PosixTime&): in the player's time zone.
 void to_calendar_time(CPU& c) {
-    const int64_t t = ld<int64_t>(c.x[2]);
-#if TOAD_REPLAY
-    const bool local = !replay::active();  // a replay's calendar is the same everywhere: UTC
-#else
-    const bool local = true;
-#endif
-    const std::tm tm = broken_down(t, local);
-    st<Calendar>(c.x[0], calendar(tm));
+    if ((c.x[0] && !guest_buffer_fits(c.x[0], sizeof(Calendar))) ||
+        (c.x[1] && !guest_buffer_fits(c.x[1], 0x18)) ||
+        (c.x[2] && !guest_buffer_fits(c.x[2], sizeof(int64_t)))) {
+        c.x[0] = kInvalidUserBuffer;
+        return;
+    }
+    const int64_t t = c.x[2] ? ld<int64_t>(c.x[2]) : 0;
+    const bool local = local_time_mode();
+    const auto tm = local && c.x[2] ? local_calendar(t) : std::nullopt;
+    std::optional<Calendar> date;
+    if (tm) date = calendar(*tm);
+    else if (!local && c.x[2]) date = utc_calendar(t);
+    if (c.x[0]) st<Calendar>(c.x[0], date.value_or(Calendar{}));
     if (c.x[1]) {
         const uint64_t info = c.x[1];
         std::memset(reinterpret_cast<void*>(info), 0, 0x18);
-        st<int32_t>(info, tm.tm_wday);
-        st<int32_t>(info + 4, tm.tm_yday);
-        std::memcpy(reinterpret_cast<void*>(info + 8), "Local", 5);
-        st<int32_t>(info + 16, tm.tm_isdst > 0 ? 1 : 0);
-        st<int32_t>(info + 20, int32_t(from_utc(calendar(tm)) - t));
+        if (tm) {
+            st<int32_t>(info, tm->tm_wday);
+            st<int32_t>(info + 4, tm->tm_yday);
+            std::memcpy(reinterpret_cast<void*>(info + 8), "Local", 5);
+            st<int32_t>(info + 16, tm->tm_isdst > 0 ? 1 : 0);
+            st<int32_t>(info + 20, int32_t(from_utc(*date).value_or(t) - t));
+        } else if (date) {
+            using namespace std::chrono;
+            const sys_days day_floor = floor<days>(sys_seconds{seconds{t}});
+            st<int32_t>(info, weekday{day_floor}.c_encoding());
+            st<int32_t>(info + 4, int32_t((day_floor - sys_days{year{date->year} / January / 1}).count()));
+            std::memcpy(reinterpret_cast<void*>(info + 8), "UTC", 3);
+        }
     }
     c.x[0] = 0;
 }
@@ -210,27 +338,60 @@ NX_HLE("_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditiona
        to_calendar_time);
 
 void to_calendar_time_utc(CPU& c) {
-    const Calendar cal = calendar(broken_down(ld<int64_t>(c.x[0]), false));
+    const Calendar cal = guest_buffer_fits(c.x[0], sizeof(int64_t))
+                             ? utc_calendar(ld<int64_t>(c.x[0])).value_or(Calendar{}) : Calendar{};
     uint64_t v = 0;
     std::memcpy(&v, &cal, 8);
     c.x[0] = v;
 }
 NX_HLE("_ZN2nn4time19ToCalendarTimeInUtcERKNS0_9PosixTimeE", to_calendar_time_utc);
 
-void to_posix_time_utc(CPU& c) { c.x[0] = uint64_t(from_utc(ld<Calendar>(c.x[0]))); }
+void to_posix_time_utc(CPU& c) {
+    c.x[0] = guest_buffer_fits(c.x[0], sizeof(Calendar)) ? uint64_t(from_utc(ld<Calendar>(c.x[0])).value_or(0)) : 0;
+}
 NX_HLE("_ZN2nn4time18ToPosixTimeFromUtcERKNS0_12CalendarTimeE", to_posix_time_utc);
 
-// ToPosixTime(int* count, PosixTime* out, int max, const CalendarTime& local)
+// ToPosixTime(int* count, PosixTime* out, int max, const CalendarTime& local): in the time zone ToCalendarTime uses,
+// so the two undo each other (a replay's: UTC, whatever the machine's own zone).
 void to_posix_time(CPU& c) {
-    const Calendar cal = ld<Calendar>(c.x[3]);
-    std::tm tm{};
-    tm.tm_year = cal.year - 1900, tm.tm_mon = cal.month - 1, tm.tm_mday = cal.day;
-    tm.tm_hour = cal.hour, tm.tm_min = cal.minute, tm.tm_sec = cal.second, tm.tm_isdst = -1;
-    const std::time_t t = std::mktime(&tm);
-    const bool one = int32_t(c.x[2]) > 0;
-    if (one) st<int64_t>(c.x[1], int64_t(t));
-    st<int32_t>(c.x[0], one ? 1 : 0);
+    const uint64_t count_out = c.x[0];
     c.x[0] = 0;
+    if (!count_out) return;
+    const int32_t max = int32_t(c.x[2]);
+    if (!guest_buffer_fits(count_out, sizeof(int32_t)) ||
+        (max > 0 && c.x[1] && !guest_buffer_fits(c.x[1], uint64_t(std::min(max, 2)) * sizeof(int64_t))) ||
+        (c.x[3] && !guest_buffer_fits(c.x[3], sizeof(Calendar)))) {
+        c.x[0] = kInvalidUserBuffer;
+        return;
+    }
+    st<int32_t>(count_out, 0);
+    if (!c.x[1] || max <= 0 || !c.x[3]) return;
+    Calendar cal = ld<Calendar>(c.x[3]);
+    cal.pad = 0;
+    const auto utc = from_utc(cal);
+    if (!utc) return;
+    if (!local_time_mode()) {
+        st<int64_t>(c.x[1], *utc);
+        st<int32_t>(count_out, 1);
+        return;
+    }
+
+    std::array<int64_t, 2> candidates{};
+    int count = 0;
+    // A fall-back hour may map to two instants. Spring-forward times fail both round trips.
+    for (int daylight : {0, 1}) {
+        std::tm tm{};
+        tm.tm_year = cal.year - 1900, tm.tm_mon = cal.month - 1, tm.tm_mday = cal.day;
+        tm.tm_hour = cal.hour, tm.tm_min = cal.minute, tm.tm_sec = cal.second, tm.tm_isdst = daylight;
+        const int64_t posix = int64_t(std::mktime(&tm));
+        const auto back = local_calendar(posix);
+        if (!back || calendar(*back) != cal || (count && candidates[0] == posix)) continue;
+        candidates[count++] = posix;
+    }
+    if (count == 2 && candidates[1] < candidates[0]) std::swap(candidates[0], candidates[1]);
+    count = std::min(count, max);
+    for (int k = 0; k < count; ++k) st<int64_t>(c.x[1] + sizeof(int64_t) * k, candidates[k]);
+    st<int32_t>(count_out, count);
 }
 NX_HLE("_ZN2nn4time11ToPosixTimeEPiPNS0_9PosixTimeEiRKNS0_12CalendarTimeE", to_posix_time);
 
@@ -241,11 +402,18 @@ NX_HLE("_ZN2nn3aoc17CountAddOnContentEv", count_aoc);
 
 // ListAddOnContent(int* out, int offset, int count) -> how many written
 void list_aoc(CPU& c) {
+    const uint64_t out = c.x[0];
+    const int32_t limit = int32_t(c.x[2]);
+    c.x[0] = 0;
+    if (!out || limit <= 0) return;
     const std::vector<int32_t> all = installed_aoc();
     const size_t offset = size_t(std::max<int32_t>(int32_t(c.x[1]), 0));
-    int32_t n = 0;
-    for (size_t k = offset; k < all.size() && n < int32_t(c.x[2]); k++, n++) st<int32_t>(c.x[0] + 4 * uint64_t(n), all[k]);
-    c.x[0] = uint32_t(n);
+    if (offset >= all.size()) return;
+    const size_t count = std::min(all.size() - offset, size_t(limit));
+    const size_t bytes = count * sizeof(int32_t);
+    if (!guest_buffer_fits(out, bytes)) return;
+    std::memcpy(reinterpret_cast<void*>(out), all.data() + offset, bytes);
+    c.x[0] = uint32_t(count);
 }
 NX_HLE("_ZN2nn3aoc16ListAddOnContentEPiii", list_aoc);
 

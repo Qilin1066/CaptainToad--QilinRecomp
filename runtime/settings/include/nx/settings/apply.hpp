@@ -6,7 +6,8 @@
 // The program calls apply_settings(effective settings, Apply::startup) once at start, before the game's boot (the
 // engine reads the frame buffer's size and shape when the game sets up its graphics, the game asks for the mode and
 // the channel count as it starts), and apply_settings(..., Apply::change) whenever the menu changes them. A change
-// leaves the console's mode, its language and the channel count as the game started with (restart_needed says so).
+// leaves the console's language and the channel count as the game started with (restart_needed says so); a change
+// of the console's mode docks or undocks it (the operation_mode hook, the game told as a Switch tells it).
 #pragma once
 
 #include <functional>
@@ -18,10 +19,13 @@
 namespace nx::settings {
 
 struct Hooks {
-    std::function<void(bool handheld)> operation_mode;         // the core's nn::oe::GetOperationMode, apm's answer
+    std::function<void(bool handheld)> operation_mode;         // the core's nn::oe and apm modes (and messages)
     std::function<void(unsigned percent, bool muted)> volume;  // qilin::host::AudioOut::set_volume
     std::function<void(const Settings&)> host;                 // the window: picture_of, fullscreen, controllers, ...
     std::function<void(const std::string& code)> language;     // nx::set_language ("auto": the computer's)
+    // The sound's device (empty: the system's default) and latency changed (not at the start: the program opens
+    // its output with the settings it starts with).
+    std::function<void(const std::string& device, unsigned latency_ms)> sound_output;
 };
 // Once, before apply_settings (main thread). Hooks left empty are skipped.
 void set_hooks(Hooks hooks);
@@ -33,6 +37,9 @@ void apply_settings(const Settings& s, Apply when = Apply::change);
 // The window's size in pixels changed (main thread, on its events). With aspect or internal resolution on auto the
 // engine is told again (it takes them at its next frame buffer set-up).
 void set_window(unsigned width, unsigned height);
+// The graphics card's largest image side (maxImageDimension2D), before apply_settings(startup): the internal
+// resolution is kept to frame buffers it can make.
+void set_largest_image(unsigned pixels);
 // The window gained or lost the focus: the volume again, muted while it's away with mute_unfocused.
 void set_focused(bool focused);
 // The settings last applied.

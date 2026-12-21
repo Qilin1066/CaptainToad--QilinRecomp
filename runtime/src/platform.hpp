@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <system_error>
+#include <vector>
 
 namespace nx::plat {
 
@@ -11,13 +13,36 @@ namespace nx::plat {
 bool reserve(uint64_t addr, uint64_t size);  // exactly at addr, no access
 bool commit(uint64_t addr, uint64_t size);   // read/write (within a reservation)
 void decommit(uint64_t addr, uint64_t size);
+void release(uint64_t addr, uint64_t size);  // a reservation, given back whole
+// The process's own mappings in [lo, hi), one line each ("  mapped <start>..<end> tag <t> protection <p>", Linux and
+// Android: "  mapped <start>..<end> <path>").
+std::string mappings(uint64_t lo, uint64_t hi);
+// The same, each with what it is: a program or library's path, or the kind of memory (Linux: /proc/self/maps;
+// Windows: VirtualQuery, a whole allocation each; Apple systems: vm_region).
+struct Mapped {
+    uint64_t start, end;
+    std::string what;
+};
+std::vector<Mapped> mapped(uint64_t lo, uint64_t hi);
+// One past the highest address the process can map (2^39 on a 39-bit arm64 Linux, 2^47 on x86-64); 0 when not known.
+uint64_t address_top();
+// Windows: what the player should change when Exploit protection moved the program in memory (Mandatory ASLR) or,
+// with `failed`, when the guest's ranges could not be reserved (it may have scattered the process's own memory);
+// empty when there is nothing to say. Elsewhere empty.
+std::string address_space_advice(bool failed);
 
 // ---- threads and time ----
 using ThreadFn = void (*)(void*);
 void start_thread(ThreadFn fn, void* arg, size_t stack_size);
 [[noreturn]] void exit_thread();
 [[noreturn]] void exit_process(int code);
+// Register before starting the guest. Called only for orderly guest exits.
+void set_guest_exit_cleanup(void (*cleanup)());
+[[noreturn]] void exit_guest();
 void sleep_ns(int64_t ns);
+// Windows: the system's timer at 1 ms for this process, so the guest's timed waits (events, condition variables,
+// address waits) end when they should rather than at the next 15.6 ms tick. Elsewhere nothing.
+void fine_timer();
 void yield();
 void set_thread_name(const char* name);
 int64_t current_thread_id();
@@ -25,15 +50,18 @@ uint64_t monotonic_ns();
 
 // ---- files (UTF-8 paths) ----
 FILE* fopen_utf8(const std::string& path, const char* mode);
-// Positional read, safe with other threads reading the same file. Bytes read.
-uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size);
+// Positional read without changing the stream cursor. EOF is a short read
+// without an error. A failed read may have completed part of the request.
+uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size, std::error_code* error = nullptr);
 int64_t file_size(FILE* f);
 
 // ---- faults ----
 // Called on an access violation (or other fatal signal) in any thread, with the faulting data address (0 if
-// unknown) and the host instruction address. It should report and end the process.
-using FaultFn = void (*)(uint64_t address, uint64_t host_pc);
+// unknown), the host instruction address and the platform signal or exception code. It should end the process.
+using FaultFn = void (*)(uint64_t address, uint64_t host_pc, uint32_t cause);
 void set_fault_handler(FaultFn fn);
+// A spare stack for that report when the thread's own has overflowed (start_thread's threads get one).
+void prepare_fault_stack();
 
 // ---- output ----
 void log_line(const char* line);  // stderr (and the debugger on Windows)

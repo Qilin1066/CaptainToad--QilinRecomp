@@ -7,6 +7,10 @@ from dataclasses import dataclass, field
 
 import lz4.block
 
+# The runtime reserves this range for its modules (nx/runtime.h).
+MODULE_SPACE = 0x20000000
+HEADER_SIZE = 0x100
+
 DT_NULL, DT_NEEDED, DT_PLTRELSZ, DT_PLTGOT, DT_HASH, DT_STRTAB, DT_SYMTAB = 0, 1, 2, 3, 4, 5, 6
 DT_RELA, DT_RELASZ, DT_RELAENT, DT_STRSZ, DT_SYMENT = 7, 8, 9, 10, 11
 DT_INIT, DT_FINI, DT_REL, DT_JMPREL = 12, 13, 17, 23
@@ -72,85 +76,162 @@ class Module:
     def in_image(self, addr):
         return 0 <= addr < len(self.image)
 
-    def cstr(self, addr):
-        end = self.image.index(b"\0", addr)
+    def cstr(self, addr, limit=None):
+        end = self.image.find(b"\0", addr, len(self.image) if limit is None else limit)
+        if end < 0:
+            raise ValueError("dynamic symbol name has no terminating NUL")
         return self.image[addr:end].decode("utf-8", "replace")
 
 
 def load(path, name=None):
-    raw = open(path, "rb").read()
-    if raw[:4] != b"NSO0":
-        raise ValueError(f"{path}: not an NSO")
-    flags = struct.unpack_from("<I", raw, 0x0C)[0]
-    segs = []
-    for i in range(3):
-        file_off, mem_off, size = struct.unpack_from("<III", raw, 0x10 + i * 0x10)
-        comp = struct.unpack_from("<I", raw, 0x60 + i * 4)[0]
-        blob = raw[file_off:file_off + comp]
-        if flags & (1 << i):
-            blob = lz4.block.decompress(blob, uncompressed_size=size)
-        segs.append((mem_off, blob))
-    bss_size = struct.unpack_from("<I", raw, 0x3C)[0]
-    data_end = segs[2][0] + len(segs[2][1])
+    try:
+        with open(path, "rb") as f:
+            return _load_image(f, name or str(path))
+    except (ValueError, struct.error) as error:
+        raise ValueError(f"{path}: {error}") from error
+    except MemoryError as error:
+        raise ValueError(f"{path}: insufficient memory for the module image") from error
+
+
+def _load_image(f, name):
+    header = f.read(HEADER_SIZE)
+    if len(header) != HEADER_SIZE or header[:4] != b"NSO0":
+        raise ValueError("missing or truncated NSO header")
+    flags = struct.unpack_from("<I", header, 0x0C)[0]
+    file_size = f.seek(0, 2)
+    segments = []
+    for i, label in enumerate(("text", "read-only data", "data")):
+        file_offset, memory, size = struct.unpack_from("<III", header, 0x10 + i * 0x10)
+        compressed = bool(flags & (1 << i))
+        stored = struct.unpack_from("<I", header, 0x60 + i * 4)[0] if compressed else size
+        if stored and (file_offset < HEADER_SIZE or file_offset + stored > file_size):
+            raise ValueError(f"{label} segment is outside the file")
+        if memory + size > MODULE_SPACE:
+            raise ValueError(f"{label} segment exceeds the runtime's module space")
+        segments.append((label, file_offset, memory, size, stored, compressed))
+
+    regions = sorted((memory, memory + size) for _, _, memory, size, _, _ in segments if size)
+    if any(end > start for (_, end), (start, _) in zip(regions, regions[1:])):
+        raise ValueError("NSO segments overlap in memory")
+    module_regions = [(memory, size) for _, _, memory, size, _, _ in segments]
+    text, ro, data = module_regions
+    data_end = sum(data)
+    if regions and max(end for _, end in regions) > data_end:
+        raise ValueError("a segment extends beyond the runtime's initialized data range")
     image = bytearray(data_end)
-    for off, blob in segs:
-        image[off:off + len(blob)] = blob
-    m = Module(
-        name=name or path,
-        image=image,
-        text=(segs[0][0], len(segs[0][1])),
-        ro=(segs[1][0], len(segs[1][1])),
-        data=(segs[2][0], len(segs[2][1])),
-        bss=(data_end, bss_size),
-    )
-    _parse_mod0(m)
-    return m
+    view = memoryview(image)
+    for label, file_offset, memory, size, stored, compressed in segments:
+        if not size and not stored:
+            continue
+        f.seek(file_offset)
+        target = view[memory:memory + size]
+        if compressed:
+            blob = f.read(stored)
+            if not stored or len(blob) != stored:
+                raise ValueError(f"{label} segment is truncated")
+            try:
+                unpacked = lz4.block.decompress(blob, uncompressed_size=size)
+            except (ValueError, lz4.block.LZ4BlockError) as error:
+                raise ValueError(f"{label} segment has invalid LZ4 data") from error
+            if len(unpacked) != size:
+                raise ValueError(f"{label} segment has the wrong decompressed size")
+            target[:] = unpacked
+        elif f.readinto(target) != size:
+            raise ValueError(f"{label} segment is truncated")
+
+    bss_size = struct.unpack_from("<I", header, 0x3C)[0]
+    if data_end + bss_size > MODULE_SPACE:
+        raise ValueError("BSS exceeds the runtime's module space")
+    module = Module(name, image, text, ro, data, (data_end, bss_size))
+    _parse_mod0(module)
+    return module
 
 
 def _parse_mod0(m):
+    def check_span(start, size, label):
+        if start < 0 or size < 0 or start + size > len(m.image):
+            raise ValueError(f"{label} is outside the module image")
+
+    check_span(4, 4, "MOD0 pointer")
     mod0 = m.u32(4)
+    check_span(mod0, 24, "MOD0 header")
     if m.image[mod0:mod0 + 4] != b"MOD0":
         raise ValueError("MOD0 not found")
     dyn_off, bss_start, bss_end, eh_start, eh_end = (
         struct.unpack_from("<i", m.image, mod0 + 4 + i * 4)[0] + mod0 for i in range(5)
     )
+    if not 0 <= bss_start <= bss_end <= MODULE_SPACE:
+        raise ValueError("invalid MOD0 BSS range")
+    if eh_start != eh_end:
+        check_span(eh_start, eh_end - eh_start, "unwind header")
+        m.eh_frame_hdr = (eh_start, eh_end - eh_start)
     m.bss = (bss_start, bss_end - bss_start)
-    m.eh_frame_hdr = (eh_start, eh_end - eh_start)
 
     dyn = {}
-    addr = dyn_off
-    while True:
+    check_span(dyn_off, 16, "dynamic table")
+    for addr in range(dyn_off, len(m.image) - 15, 16):
         tag, val = struct.unpack_from("<qQ", m.image, addr)
-        addr += 16
         if tag == DT_NULL:
             break
         dyn.setdefault(tag, val)
+    else:
+        raise ValueError("dynamic table has no end marker")
     m.dynamic = dyn
 
+    if DT_STRTAB not in dyn or DT_SYMTAB not in dyn:
+        raise ValueError("missing dynamic string or symbol table")
     strtab, symtab = dyn[DT_STRTAB], dyn[DT_SYMTAB]
+    strsize = dyn.get(DT_STRSZ, len(m.image) - strtab)
+    check_span(strtab, strsize, "dynamic string table")
     syment = dyn.get(DT_SYMENT, 24)
-    # nsyms: symtab normally sits right before strtab.
-    nsyms = (strtab - symtab) // syment
+    if syment < 24:
+        raise ValueError("dynamic symbol entry is smaller than its header")
+    if DT_HASH in dyn:
+        check_span(dyn[DT_HASH], 8, "dynamic hash table header")
+        nsyms = m.u32(dyn[DT_HASH] + 4)
+    else:
+        # Without a symbol-count table, the symbol array precedes the strings.
+        nsyms = (strtab - symtab) // syment
+    check_span(symtab, syment * nsyms, "dynamic symbol table")
     for i in range(nsyms):
         st_name, st_info, _, st_shndx, st_value, st_size = struct.unpack_from(
             "<IBBHQQ", m.image, symtab + i * syment)
-        m.symbols.append(Symbol(m.cstr(strtab + st_name), st_value, st_size,
+        if st_name >= strsize:
+            raise ValueError("symbol name is outside the dynamic string table")
+        m.symbols.append(Symbol(m.cstr(strtab + st_name, strtab + strsize), st_value, st_size,
                                 st_info & 0xF, st_info >> 4, st_shndx))
 
-    def relocs(start, size):
-        for a in range(start, start + size, 24):
-            off, info, addend = struct.unpack_from("<QQq", m.image, a)
-            m.relocs.append(Reloc(off, info & 0xFFFFFFFF, info >> 32, addend))
+    seen = set()
 
-    if DT_RELA in dyn:
-        relocs(dyn[DT_RELA], dyn[DT_RELASZ])
-    if DT_JMPREL in dyn:
-        relocs(dyn[DT_JMPREL], dyn[DT_PLTRELSZ])
+    def relocs(start, size):
+        if size % 24:
+            raise ValueError("relocation table has a partial entry")
+        check_span(start, size, "relocation table")
+        for a in range(start, start + size, 24):
+            if a in seen:
+                continue
+            seen.add(a)
+            off, info, addend = struct.unpack_from("<QQq", m.image, a)
+            sym = info >> 32
+            if sym and sym >= len(m.symbols):
+                raise ValueError("relocation refers to a missing symbol")
+            m.relocs.append(Reloc(off, info & 0xFFFFFFFF, sym, addend))
+
+    if DT_RELAENT in dyn and dyn[DT_RELAENT] != 24:
+        raise ValueError("unsupported relocation entry size")
+    for start_tag, size_tag in ((DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ)):
+        if start_tag in dyn:
+            if size_tag not in dyn:
+                raise ValueError("relocation table is missing its size")
+            relocs(dyn[start_tag], dyn[size_tag])
 
     # init/fini arrays hold RELATIVE-relocated pointers: read the addends.
     rel_at = {r.offset: r for r in m.relocs}
 
     def ptr_array(start, size):
+        if size % 8:
+            raise ValueError("initializer or finalizer array has a partial pointer")
+        check_span(start, size, "initializer or finalizer array")
         out = []
         for a in range(start, start + size, 8):
             r = rel_at.get(a)
@@ -158,16 +239,20 @@ def _parse_mod0(m):
         return out
 
     if DT_INIT_ARRAY in dyn:
+        if DT_INIT_ARRAYSZ not in dyn:
+            raise ValueError("initializer array is missing its size")
         m.init_array = ptr_array(dyn[DT_INIT_ARRAY], dyn[DT_INIT_ARRAYSZ])
     if DT_FINI_ARRAY in dyn:
+        if DT_FINI_ARRAYSZ not in dyn:
+            raise ValueError("finalizer array is missing its size")
         m.fini_array = ptr_array(dyn[DT_FINI_ARRAY], dyn[DT_FINI_ARRAYSZ])
 
 
 def apply_relative(m):
     """Write RELATIVE addends into the image (module base 0) so data pointers are readable statically."""
     for r in m.relocs:
-        if r.type == R_AARCH64_RELATIVE:
-            struct.pack_into("<Q", m.image, r.offset, r.addend & 0xFFFFFFFFFFFFFFFF) if r.offset + 8 <= len(m.image) else None
+        if r.type == R_AARCH64_RELATIVE and 0 <= r.offset <= len(m.image) - 8:
+            struct.pack_into("<Q", m.image, r.offset, r.addend & 0xFFFFFFFFFFFFFFFF)
 
 
 def plt_imports(m):

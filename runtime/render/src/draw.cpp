@@ -20,6 +20,8 @@
 #include "pipeline_key.hpp"
 #include "pipeline_store.hpp"
 #include "replayer.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 
 namespace nx::render::detail {
 
@@ -208,6 +210,15 @@ void Replayer::memory_barrier() {
 // within the targets.
 VkRect2D Replayer::target_rect(int32_t x, int32_t y, uint32_t w, uint32_t h) const {
     const int64_t width = pass_area_.extent.width, height = pass_area_.extent.height;
+    if (fsr3_redirect_ && !targets_.colors.empty() && targets_.colors[0] == fsr3_redirect_ &&
+        w <= fsr3_original_.width && h <= fsr3_original_.height) {
+        const int64_t source_w = fsr3_original_.width, source_h = fsr3_original_.height;
+        const int64_t x1 = (int64_t(x) + w) * width / source_w, y1 = (int64_t(y) + h) * height / source_h;
+        x = int32_t(int64_t(x) * width / source_w);
+        y = int32_t(int64_t(y) * height / source_h);
+        w = uint32_t(x1 - x);
+        h = uint32_t(y1 - y);
+    }
     int64_t y0 = y;
     if (inbox().window_origin.load(std::memory_order_relaxed) == 0) y0 = height - (int64_t(y) + h);
     const int64_t x0c = std::max<int64_t>(x, 0), y0c = std::max<int64_t>(y0, 0);
@@ -220,7 +231,9 @@ VkRect2D Replayer::target_rect(int32_t x, int32_t y, uint32_t w, uint32_t h) con
 
 Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align) {
     Frame& f = *cur_;
-    size = std::max<VkDeviceSize>(size, 16);
+    // Whole 16-byte units: a descriptor's range is the slice's size rounded up to 16 (write_buffer), which must stay
+    // within the buffer (VUID-VkDescriptorBufferInfo-range-00342) at a chunk's end or in a buffer of its own.
+    size = std::max<VkDeviceSize>((size + 15) / 16 * 16, 16);
     if (size > kChunk / 2) {
         f.big.push_back(spare_buffer(f.big_spare, size, kUploadUsage));
         const PoolBuffer& b = f.big.back();
@@ -762,15 +775,15 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
                     }
                     line += "]";
                 }
-                if (const char* dir = std::getenv("TOAD_RENDER_TRACE_DIR");
-                    dir && *dir && dumped_programs_.insert(draw_.program ^ (uint64_t(in.stage) << 60)).second) {
-                    char path[512];
-                    std::snprintf(path, sizeof path, "%s/%llx_stage%u.spv", dir,
+                const auto stage_key = std::pair(draw_.program, uint32_t(in.stage));
+                if (!trace_directory_.empty() && !in.spirv.empty() && dumped_stages_.insert(stage_key).second) {
+                    char filename[48];
+                    std::snprintf(filename, sizeof filename, "%llx_stage%u.spv",
                                   static_cast<unsigned long long>(draw_.program), uint32_t(in.stage));
-                    if (FILE* f = std::fopen(path, "wb")) {
-                        std::fwrite(in.spirv.data(), 4, in.spirv.size(), f);
-                        std::fclose(f);
-                    }
+                    const auto path = trace_directory_ / filename;
+                    const std::string_view bytes(reinterpret_cast<const char*>(in.spirv.data()), in.spirv.size_bytes());
+                    if (!qilin::rt::write_file_atomically(path, bytes))
+                        std::fprintf(stderr, "render trace: can't write %s\n", qilin::utf8_path(path).c_str());
                 }
             } else {
                 line += " (missing stage)";
@@ -868,6 +881,11 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     // The viewport (whole targets when the game set none) and the scissor.
     const float tw = float(pass_area_.extent.width), th = float(pass_area_.extent.height);
     SetViewport v = viewport_set_ ? viewport_ : SetViewport{0, 0, tw, th};
+    if (fsr3_redirect_ && !targets_.colors.empty() && targets_.colors[0] == fsr3_redirect_ &&
+        v.w <= float(fsr3_original_.width) && v.h <= float(fsr3_original_.height)) {
+        const float sx = tw / float(fsr3_original_.width), sy = th / float(fsr3_original_.height);
+        v = {v.x * sx, v.y * sy, v.w * sx, v.h * sy};
+    }
     if (v.w <= 0 || v.h <= 0) return (++stats_[kEmptyViewport], "EmptyViewport");
     VkViewport vp{v.x, v.y, v.w, v.h, std::clamp(draw_.depth_range.near_z, 0.0f, 1.0f),
                   std::clamp(draw_.depth_range.far_z, 0.0f, 1.0f)};
@@ -877,6 +895,10 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     // directly.)
     if (inbox().window_origin.load(std::memory_order_relaxed) == 0) vp.y = th - v.y, vp.height = -v.h;
     else vp.y = v.y + v.h, vp.height = -v.h;
+    if (jittered_depth_ && targets_.depth == jittered_depth_ && draw_.depth_stencil.depth_test) {
+        vp.x += jitter_x_;
+        vp.y += jitter_y_;
+    }
     const VkRect2D scissor = target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
     if (!scissor.extent.width || !scissor.extent.height) return (++stats_[kEmptyScissor], "EmptyScissor");
 
@@ -946,7 +968,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     dv.compare_mask[0] = sf.value_mask, dv.compare_mask[1] = sb.value_mask;
     dv.write_mask[0] = sf.write_mask, dv.write_mask[1] = sb.write_mask;
     dv.reference[0] = sf.ref, dv.reference[1] = sb.ref;
-    dv.cull = no_cull_ ? VK_CULL_MODE_NONE : cull_mode(draw_.polygon.cull);
+    dv.cull = no_cull_ ? VkCullModeFlags(VK_CULL_MODE_NONE) : cull_mode(draw_.polygon.cull);
     dv.front_face = draw_.polygon.front_face == 1 ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     dv.topology = vt;
     dv.depth_test = depth && ds.depth_test;
@@ -986,7 +1008,16 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
                 else std::memset(sl.data + i * stride, 0, stride);
             }
         } else if (b.memory && b.size) {
-            sl = copy_guest(b.memory, b.size);
+            const VkDeviceSize end = (VkDeviceSize(first) + count) * stride;
+            if (!indices && !divisor && end > b.size) {
+                // The lighting quad requests 18 vertices from a six-vertex stream.
+                // Zero-fill the excess fetches so they cannot read the next upload.
+                sl = upload_memory(end, 16);
+                std::memcpy(sl.data, b.memory, b.size);
+                std::memset(sl.data + b.size, 0, end - b.size);
+            } else {
+                sl = copy_guest(b.memory, b.size);
+            }
         }
         vkCmdBindVertexBuffers2(cmd, s, 1, &sl.buffer, &sl.offset, nullptr, &stride);
     }
@@ -1060,17 +1091,18 @@ void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) 
     Texture* t = use(targets_.colors[index]);
     if (!t || !(t->gpu.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return;
     GpuImage& img = t->gpu;
-    const TargetExtent at = target_view(img, targets_.views[index]);
+    const TargetExtent at = target_view(*t, targets_.views[index]);
     if (!at.view) return;
     pass_area_ = {{0, 0}, {at.width, at.height}};
     const VkRect2D rect = target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
     if (!rect.extent.width || !rect.extent.height) return;
-    const Numeric numeric = img.format == t->format.vk ? t->format.numeric : Numeric::float_;
+    const HostFormat format = host_format(at.nvn_format);
+    const Numeric numeric = at.format == format.vk ? format.numeric : Numeric::float_;
     barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
     t->drawn = true;
     mark_written(targets_.colors[index], *t);
     trace_event("masked clear", targets_.colors[index]);
-    draw_clear(at.view, img.format, img.samples, numeric, {at.width, at.height}, rect, rgba, mask);
+    draw_clear(at.view, at.format, img.samples, numeric, {at.width, at.height}, rect, rgba, mask);
 }
 
 void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBits samples, Numeric numeric,
@@ -1103,13 +1135,21 @@ void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBi
     vkCmdEndRendering(cmd);
 }
 
-VkImageView Replayer::level_view(GpuImage& img, uint32_t level, uint32_t layer) {
-    const uint64_t key = (uint64_t{1} << 63) | uint64_t(level) << 32 | layer;  // (apart from sample_view's hashes)
+VkImageView Replayer::level_view(GpuImage& img, uint32_t level, uint32_t layer, VkFormat format) {
+    if (format == VK_FORMAT_UNDEFINED) format = img.format;
+    // Texture levels fit in five bits. The highest bit distinguishes attachment views from sampled views.
+    const uint64_t key = (uint64_t{1} << 63) | uint64_t(format) << 37 | uint64_t(level) << 32 | layer;
     if (auto it = img.views.find(key); it != img.views.end()) return it->second;
     auto ci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+    auto usage = vk<VkImageViewUsageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);
+    if (format != img.format) {
+        // The underlying UNORM image may allow storage writes. An sRGB attachment view only needs attachment usage.
+        usage.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        ci.pNext = &usage;
+    }
     ci.image = img.image;
     ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    ci.format = img.format;
+    ci.format = format;
     ci.subresourceRange = {img.aspect, level, 1, layer, 1};  // (a depth target's: depth and stencil)
     VkImageView v = VK_NULL_HANDLE;
     if (vkCreateImageView(gpu_.device, &ci, nullptr, &v) != VK_SUCCESS) v = VK_NULL_HANDLE;
@@ -1136,7 +1176,7 @@ void Replayer::clear_texture(const ClearTexture& c) {
     const bool whole = x0 == 0 && y0 == 0 && x1 == lw && y1 == lh && (c.mask & 0xF) == 0xF;
     ++stats_[kClears];
     t->drawn = true;
-    mark_written(c.texture, *t);
+    if (c.level == 0 && c.layer == 0) mark_written(c.texture, *t);
     trace_event("clear texture", c.texture);
     if (whole) {
         VkClearColorValue v;

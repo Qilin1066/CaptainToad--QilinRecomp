@@ -9,19 +9,30 @@
 # /usr/bin/clang++ (tools/player-kit/link_check.cpp, the lifted code's
 # stand-in, linked with the kit's library), then runs it.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# -eq 2 ] || { echo "usage: tools/player-kit/check-macos.sh <game> <download.dmg>" >&2; exit 2; }
 game=$1
-dmg=$2
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/package-path.sh"
+dmg=$(package_path "$2")
 . "$here/games.sh"
+. "$here/smoke-flags.sh"
 EXE=${EXE%.exe}
 fail() { echo "check-macos: $*" >&2; exit 1; }
+[ -f "$dmg" ] || fail "no download image at $dmg"
 
 mnt=$(mktemp -d)
+scratch=
+attached=false
+cleanup() {
+    if $attached; then hdiutil detach "$mnt" -force >/dev/null 2>&1 || true; fi
+    rmdir "$mnt" 2>/dev/null || true
+    if [ -n "$scratch" ]; then rm -rf "$scratch"; fi
+}
+trap cleanup EXIT
 scratch=$(mktemp -d)
-# Set before attaching: a failed attach still removes both folders (the mount point too).
-trap 'hdiutil detach "$mnt" -force >/dev/null 2>&1 || true; rmdir "$mnt" 2>/dev/null || true; rm -rf "$scratch"' EXIT
 hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" "$dmg" >/dev/null
+attached=true
 app="$mnt/$TITLE.app"
 contents="$app/Contents"
 kit="$contents/Resources/kit"
@@ -35,8 +46,8 @@ for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" 
          "$lic/$PACKAGE/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/MoltenVK/LICENSE.txt" "$lic/MoltenVK/SPIRV-Cross-LICENSE.txt" \
          "$lic/MoltenVK/cereal-LICENSE.txt" "$kit/python-arm64/bin/python3" "$kit/python-x86_64/bin/python3" \
          "$kit/lift/recomp/__main__.py" "$kit/lift/v130_dispatched.txt" "$kit/bin/shader_xlate-arm64" "$kit/bin/shader_xlate-x86_64" \
-         "$kit/gpu/build_shader_cache.py" "$kit/gpu/shader_archives.py" "$kit/switch/nso_info.py" \
-         "$lic/AMD FidelityFX FSR 1/LICENSE.txt" "$lic/SMAA/LICENSE.txt" \
+         "$kit/gpu/build_shader_cache.py" "$kit/gpu/shader_archives.py" "$kit/switch/nso_info.py" "$kit/tools/staged_output.py" \
+         "$lic/AMD FidelityFX FSR 1/LICENSE.txt" "$lic/AMD FidelityFX FSR 3/LICENSE.txt" "$lic/SMAA/LICENSE.txt" \
          "$ios_kit/lib/lib${game}_ios_kit.a" "$ios_kit/build-flags.txt" \
          "$ios_kit/README-ios.txt" "$ios_kit/VERSION" "$ios_kit/xcode/QilinGame.xcodeproj/project.pbxproj" "$ios_kit/xcode/Info.plist" \
          "$ios_kit/xcode/Game.xcconfig" "$ios_kit/xcode/Assets.xcassets/AppIcon.appiconset/AppIcon.png"; do
@@ -97,44 +108,51 @@ code=$?
 set -e
 [ "$code" -eq "$IDENTIFY_STANDIN_EXIT" ] && grep -q '"ok": false' "$scratch/identify.json" || { cat "$scratch/identify.json" "$scratch/identify.log"; fail "qilin identify said $code"; }
 
-arch=x86_64
-[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] && arch=arm64
+# The compiler follows this process architecture, including under Rosetta.
+arch=$(uname -m)
+case $arch in arm64|x86_64) ;; *) fail "unsupported macOS architecture: $arch" ;; esac
 # This Mac's Python (qilin takes the one for its processor) has what the lifter imports.
 py="$kit/python-$arch/bin/python3"
+"$py" -I -B "$kit/gpu/build_shader_cache.py" --help >/dev/null || fail "the kit's shader scripts cannot run in isolation"
 "$py" -I -c "import sys; sys.path.insert(0, sys.argv[1]); import capstone, lz4.block, recomp.nso; print('python', sys.version.split()[0])" "$kit/lift" ||
     fail "the kit's $arch Python can't load the lifter"
 
 # The game's build, as the launcher does it (build.cpp): from work/, the
 # flags with $kit for the kit's folder, this Mac's own `<name>.<arch>`.
+flags_file="$kit/build-flags.txt"
 flags() {
-    for key in "$1" "$1.$arch"; do
-        sed -n "s/^$key[[:space:]]*=[[:space:]]*//p" "$kit/build-flags.txt"
-    done
+    smoke_flag_value "$1" "$flags_file" || true
+    smoke_flag_value "$1.$arch" "$flags_file" || true
 }
+native_flags=$(smoke_flag_value "native.$arch" "$flags_file") ||
+    native_flags=$(smoke_flag_value native "$flags_file") ||
+    native_flags=-march=native
+compile_flags="$(flags cxxflags) $native_flags"
+link_flags=$(flags ldflags)
+link_libs=$(flags libs)
 # Arguments one by one, $kit made the kit's path after splitting (paths have spaces).
-set --
-set -f   # split at spaces, never expanded as file names (as the launcher's split_flags)
-for f in $(flags cxxflags) $(flags native); do set -- "$@" "$(printf '%s' "$f" | sed "s|\\\$kit|$kit|g")"; done
-[ $# -gt 3 ] || fail "build-flags.txt has no cxxflags or native.$arch"
+[ -n "$(flags cxxflags)" ] || fail "build-flags.txt has no cxxflags"
 cp "$here/link_check.cpp" "$scratch/stand_in.cpp"
-echo "> /usr/bin/clang++ $* -c stand_in.cpp"
-(cd "$scratch" && /usr/bin/clang++ "$@" -c stand_in.cpp -o stand_in.o)
-set --
-for f in $(flags ldflags); do set -- "$@" "$f"; done
-set -- "$@" -o "$EXE" stand_in.o
-for f in $(flags libs); do set -- "$@" "$(printf '%s' "$f" | sed "s|\\\$kit|$kit|g")"; done
-set +f
-echo "> /usr/bin/clang++ $*"
-(cd "$scratch" && /usr/bin/clang++ "$@")
+echo "> /usr/bin/clang++ $compile_flags -c stand_in.cpp"
+(cd "$scratch" && smoke_build "$kit" "$game" "$compile_flags" '' /usr/bin/clang++ '' -c stand_in.cpp -o stand_in.o)
+(cd "$scratch" && smoke_build "$kit" "$game" "$link_flags" "$link_libs" /usr/bin/clang++ '' -o "$EXE" stand_in.o)
 file "$scratch/$EXE"
 lipo -archs "$scratch/$EXE" | grep -qx "$arch" || fail "the game isn't built for $arch only"
 otool -L "$scratch/$EXE"
 # Started without its game folder it stops at once with its usage (game.conf's
-# USAGE_EXIT), having loaded every library it links.
-set +e
-(cd "$scratch" && "./$EXE") > "$scratch/run.txt" 2>&1
-code=$?
-set -e
-cat "$scratch/run.txt"
-[ "$code" = "$USAGE_EXIT" ] && grep -q '^usage: ' "$scratch/run.txt" || fail "the stand-in game ended with $code, not its usage"
+# USAGE_EXIT), having loaded every library it links and reserved the guest's
+# memory. 10 starts: macOS 26's malloc reserves 12 GiB at a random place before
+# main, and the game starts itself again when that is in a guest range.
+restarts=0
+for run in 1 2 3 4 5 6 7 8 9 10; do
+    set +e
+    (cd "$scratch" && "./$EXE") > "$scratch/run.txt" 2>&1
+    code=$?
+    set -e
+    [ "$run" = 1 ] && cat "$scratch/run.txt"
+    again=$(grep -c '^memory: .*starting again' "$scratch/run.txt" || true)
+    if [ "$again" != 0 ]; then grep '^memory: ' "$scratch/run.txt"; restarts=$((restarts + again)); fi
+    [ "$code" = "$USAGE_EXIT" ] && grep -q '^usage: ' "$scratch/run.txt" || { cat "$scratch/run.txt"; fail "start $run of the stand-in game ended with $code, not its usage"; }
+done
+echo "check-macos: 10 starts, $restarts started again for memory"
 echo "check-macos: $dmg is good for $arch"

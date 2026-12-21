@@ -80,11 +80,15 @@ struct StateCache {
 void BindProgram(CPU& c) { record(c.x[0], render::BindProgram{c.x[1]}); }
 
 void bind_uniform(uint64_t cmd, uint64_t stage, uint32_t index, uint64_t address, uint64_t size) {
-    record(cmd, render::BindUniformBuffer{stage_of(stage), index, host(address), size});
+    uint64_t available = 0;
+    const auto* memory = host(address, &available);
+    record(cmd, render::BindUniformBuffer{stage_of(stage), index, memory, std::min(size, available)});
 }
 
 void bind_storage(uint64_t cmd, uint64_t stage, uint32_t index, uint64_t address, uint64_t size) {
-    record(cmd, render::BindStorageBuffer{stage_of(stage), index, host(address), size});
+    uint64_t available = 0;
+    auto* memory = host(address, &available);
+    record(cmd, render::BindStorageBuffer{stage_of(stage), index, memory, std::min(size, available)});
 }
 
 void BindUniformBuffer(CPU& c) { bind_uniform(c.x[0], c.x[1], uint32_t(c.x[2]), c.x[3], c.x[4]); }
@@ -105,8 +109,10 @@ void UpdateUniformBuffer(CPU& c) {
     const uint64_t buffer = c.x[1], buffer_size = c.x[2], offset = c.x[3], size = c.x[4], data = c.x[5];
     if (!data || !size || offset >= buffer_size || size > buffer_size - offset) return;
     render::UpdateUniformBuffer u;
-    u.memory = host(buffer + offset);
-    if (!u.memory) return;
+    uint64_t available = 0;
+    uint8_t* const backing = host(buffer, &available);
+    if (!backing || offset >= available || size > available - offset) return;
+    u.memory = backing + offset;
     const auto* p = reinterpret_cast<const uint8_t*>(data);
     u.data.assign(p, p + size);
     record(c.x[0], std::move(u));
@@ -127,16 +133,21 @@ void BindHandles(CPU& c) {
 
 // ---- vertex input -----------------------------------------------------------------------------------------------
 
+void bind_vertex(uint64_t cmd, uint32_t index, uint64_t address, uint64_t size) {
+    uint64_t available = 0;
+    const auto* memory = host(address, &available);
+    record(cmd, render::BindVertexBuffer{index, memory, std::min(size, available)});
+}
+
 void BindVertexBuffer(CPU& c) {
-    record(c.x[0], render::BindVertexBuffer{uint32_t(c.x[1]), host(c.x[2]), c.x[3]});
+    bind_vertex(c.x[0], uint32_t(c.x[1]), c.x[2], c.x[3]);
 }
 
 void BindVertexBuffers(CPU& c) {
     if (!c.x[3]) return;
     for (uint32_t k = 0; k < uint32_t(c.x[2]); k++) {
         const uint64_t range = c.x[3] + 16 * k;
-        record(c.x[0], render::BindVertexBuffer{uint32_t(c.x[1]) + k, host(ld<uint64_t>(range)),
-                                                ld<uint64_t>(range + 8)});
+        bind_vertex(c.x[0], uint32_t(c.x[1]) + k, ld<uint64_t>(range), ld<uint64_t>(range + 8));
     }
 }
 
@@ -151,9 +162,9 @@ void BindVertexAttribState(CPU& c) {
             const uint64_t tmp = scratch(16);
             st<uint32_t>(tmp, 0), st<uint64_t>(tmp + 8, 0);
             getter(c, "nvnVertexAttribStateGetFormat", {state, tmp, tmp + 8});  // (state, NVNformat*, ptrdiff_t*)
-            return render::VertexAttrib{ld<uint32_t>(tmp),
-                                        uint32_t(getter(c, "nvnVertexAttribStateGetStreamIndex", {state})),
-                                        uint32_t(ld<uint64_t>(tmp + 8))};
+            const uint32_t format = ld<uint32_t>(tmp), offset = uint32_t(ld<uint64_t>(tmp + 8));
+            const uint32_t stream = uint32_t(getter(c, "nvnVertexAttribStateGetStreamIndex", {state}));
+            return render::VertexAttrib{format, stream, offset};
         }));
     }
     record(c.x[0], std::move(attribs));
@@ -297,7 +308,7 @@ void SetPointSize(CPU& c) { record(c.x[0], render::SetPointSize{sreg(c, 0)}); }
 void SetDepthRange(CPU& c) { record(c.x[0], render::SetDepthRange{sreg(c, 0), sreg(c, 1)}); }
 
 void SetDepthRanges(CPU& c) {  // range 0 only, like the viewports
-    if (c.x[1] == 0 && int32_t(c.x[2]) > 0 && c.x[3])
+    if (int32_t(c.x[1]) == 0 && int32_t(c.x[2]) > 0 && c.x[3])  // (int first: x1's upper half isn't it)
         record(c.x[0], render::SetDepthRange{ld<float>(c.x[3]), ld<float>(c.x[3] + 4)});
 }
 
@@ -319,10 +330,11 @@ void DrawArraysInstanced(CPU& c) {
 void draw_elements(CPU& c, int32_t base_vertex, uint32_t first_instance, uint32_t instances) {
     render::DrawIndexed d;
     d.topology = uint32_t(c.x[1]), d.index_type = uint32_t(c.x[2]), d.count = uint32_t(c.x[3]);
-    d.indices = host(c.x[4]);
+    uint64_t available = 0;
+    d.indices = host(c.x[4], &available);
     d.size = uint64_t(d.count) * index_bytes(c.x[2]);
     d.base_vertex = base_vertex, d.first_instance = first_instance, d.instances = instances;
-    if (d.indices) record(c.x[0], d);
+    if (d.indices && d.size <= available) record(c.x[0], d);
 }
 
 void DrawElements(CPU& c) { draw_elements(c, 0, 0, 1); }
@@ -330,15 +342,18 @@ void DrawElementsBaseVertex(CPU& c) { draw_elements(c, int32_t(c.x[5]), 0, 1); }
 void DrawElementsInstanced(CPU& c) { draw_elements(c, int32_t(c.x[5]), uint32_t(c.x[6]), uint32_t(c.x[7])); }
 
 void DrawArraysIndirect(CPU& c) {
-    if (const uint8_t* args = host(c.x[2])) record(c.x[0], render::DrawIndirect{uint32_t(c.x[1]), args, 1, 16});
+    uint64_t available = 0;
+    const uint8_t* args = host(c.x[2], &available);
+    if (available >= 16) record(c.x[0], render::DrawIndirect{uint32_t(c.x[1]), args, 1, 16});
 }
 
 void DrawElementsIndirect(CPU& c) {
     render::DrawIndexedIndirect d;
     d.topology = uint32_t(c.x[1]), d.index_type = uint32_t(c.x[2]);
     d.indices = host(c.x[3], &d.size);
-    d.args = host(c.x[4]);
-    if (d.indices && d.args) record(c.x[0], d);
+    uint64_t available = 0;
+    d.args = host(c.x[4], &available);
+    if (d.indices && available >= 20) record(c.x[0], d);
 }
 
 void DispatchCompute(CPU& c) {
@@ -346,7 +361,9 @@ void DispatchCompute(CPU& c) {
 }
 
 void DispatchComputeIndirect(CPU& c) {
-    if (const uint8_t* args = host(c.x[1])) record(c.x[0], render::DispatchIndirect{args});
+    uint64_t available = 0;
+    const uint8_t* args = host(c.x[1], &available);
+    if (available >= 12) record(c.x[0], render::DispatchIndirect{args});
 }
 
 void Barrier(CPU& c) { record(c.x[0], render::Barrier{uint32_t(c.x[1])}); }

@@ -34,9 +34,20 @@ int main() {
     check(!qilin::host::lock_user_folder(0), "a second taker is refused while it's held");
     check(!qilin::host::lock_user_folder(200), "and still refused after waiting");
     qilin::host::unlock_user_folder();
+#if defined(_WIN32)
+    check(!std::filesystem::exists(dir / "wiiplay.lock"), "let go, wiiplay.lock is gone (none left behind after a run)");
+#endif
     check(qilin::host::lock_user_folder(0), "once let go (a restart), it can be taken again");
     qilin::host::unlock_user_folder();
     std::error_code ec;
+    const auto obstructed = dir / "wiiplay.lock";
+    std::filesystem::remove(obstructed, ec);
+    check(std::filesystem::create_directory(obstructed), "put a directory at the lock path");
+    check(!qilin::host::lock_user_folder(0) && std::filesystem::is_directory(obstructed),
+          "a directory in place of the lock is preserved and prevents startup");
+    std::filesystem::remove(obstructed, ec);
+    check(qilin::host::lock_user_folder(0), "the lock can be acquired after the obstruction is removed");
+    qilin::host::unlock_user_folder();
     std::filesystem::remove_all(dir, ec);
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

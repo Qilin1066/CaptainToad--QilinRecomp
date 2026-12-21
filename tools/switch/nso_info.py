@@ -235,7 +235,7 @@ def classify(ins) -> str:
     if m in ("ldxr", "ldaxr", "stxr", "stlxr", "ldxp", "ldaxp", "stxp", "stlxp", "ldxrb", "ldxrh", "stxrb",
              "stxrh", "ldaxrb", "ldaxrh", "stlxrb", "stlxrh", "clrex"):
         return "exclusive"
-    if m.startswith(("ldadd", "ldclr", "ldeor", "ldset", "swp", "cas", "ldsmax", "ldumax", "ldsmin", "lduimn")):
+    if m.startswith(("ldadd", "ldclr", "ldeor", "ldset", "swp", "cas", "ldsmax", "ldumax", "ldsmin", "ldumin")):
         return "lse-atomic"
     if m in ("ldar", "stlr", "ldarb", "stlrb", "ldarh", "stlrh"):
         return "acquire-release"

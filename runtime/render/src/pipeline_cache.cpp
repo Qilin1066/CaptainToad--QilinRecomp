@@ -5,12 +5,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <new>
 #include <string_view>
 
 #include "pipeline_store.hpp"
 #include "qilin/host/cache_file.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
 
 namespace nx::render::detail {
 
@@ -70,9 +75,10 @@ double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
-bool env_off(const char* name) {
+bool env_off(const char* name) {  // (0, off, false or no)
     const char* v = std::getenv(name);
-    return v && *v == '0';
+    const auto on = v ? qilin::rt::parse_switch(v) : std::nullopt;
+    return on && !*on;
 }
 
 std::mutex g_options_mutex;
@@ -152,7 +158,9 @@ const char* to_string(CacheRead r) {
     }
 }
 
-std::string encode_cache(const DeviceIds& ids, std::span<const uint8_t> data) {
+namespace {
+
+CacheHeader cache_header(const DeviceIds& ids, std::span<const uint8_t> data) {
     CacheHeader h{};
     std::memcpy(h.magic, kCacheMagic, 8);
     h.version = kCacheVersion;
@@ -163,32 +171,58 @@ std::string encode_cache(const DeviceIds& ids, std::span<const uint8_t> data) {
     std::memcpy(h.cache_uuid, ids.cache_uuid.data(), 16);
     h.data_size = data.size();
     h.checksum = hash64(data.data(), data.size());
-    std::string s;
-    s.reserve(sizeof h + data.size());
-    put(s, h);
-    s.append(reinterpret_cast<const char*>(data.data()), data.size());
-    return s;
+    return h;
 }
 
-CacheRead decode_cache(std::span<const uint8_t> file, const DeviceIds& ids, std::vector<uint8_t>& data) {
-    data.clear();
+DeviceIds header_device(const CacheHeader& header) {
+    DeviceIds ids;
+    ids.vendor = header.vendor;
+    ids.device = header.device;
+    ids.driver_version = header.driver_version;
+    std::memcpy(ids.device_uuid.data(), header.device_uuid, ids.device_uuid.size());
+    std::memcpy(ids.driver_uuid.data(), header.driver_uuid, ids.driver_uuid.size());
+    std::memcpy(ids.cache_uuid.data(), header.cache_uuid, ids.cache_uuid.size());
+    return ids;
+}
+
+CacheRead cache_payload(std::span<const uint8_t> file, const DeviceIds* ids, std::span<const uint8_t>& data) {
+    data = {};
     if (file.empty()) return CacheRead::missing;
     CacheHeader h{};
     if (file.size() < sizeof h) return CacheRead::damaged;
     std::memcpy(&h, file.data(), sizeof h);
     if (std::memcmp(h.magic, kCacheMagic, 8) != 0) return CacheRead::damaged;
     if (h.version != kCacheVersion || h.header_size != sizeof h) return CacheRead::old_version;
-    DeviceIds f;
-    f.vendor = h.vendor, f.device = h.device, f.driver_version = h.driver_version;
-    std::memcpy(f.device_uuid.data(), h.device_uuid, 16);
-    std::memcpy(f.driver_uuid.data(), h.driver_uuid, 16);
-    std::memcpy(f.cache_uuid.data(), h.cache_uuid, 16);
-    if (!(f == ids)) return CacheRead::other_device;
+    if (ids && !(header_device(h) == *ids)) return CacheRead::other_device;
     if (h.data_size != file.size() - sizeof h) return CacheRead::damaged;
     const std::span<const uint8_t> body = file.subspan(sizeof h);
     if (hash64(body.data(), body.size()) != h.checksum) return CacheRead::damaged;
-    data.assign(body.begin(), body.end());
+    data = body;
     return CacheRead::ok;
+}
+
+void append_record(std::string& bytes, const KeyRecord& r) {
+    put(bytes, r);
+    put(bytes, hash64(&r, sizeof r));
+}
+
+}  // namespace
+
+std::string encode_cache(const DeviceIds& ids, std::span<const uint8_t> data) {
+    const auto header = cache_header(ids, data);
+    std::string bytes;
+    bytes.reserve(sizeof header + data.size());
+    put(bytes, header);
+    if (!data.empty()) bytes.append(reinterpret_cast<const char*>(data.data()), data.size());
+    return bytes;
+}
+
+CacheRead decode_cache(std::span<const uint8_t> file, const DeviceIds& ids, std::vector<uint8_t>& data) {
+    std::span<const uint8_t> body;
+    const CacheRead result = cache_payload(file, &ids, body);
+    if (result == CacheRead::ok && !body.empty()) data.assign(body.begin(), body.end());
+    else data.clear();
+    return result;
 }
 
 std::string encode_journal_header(uint32_t caps) {
@@ -207,12 +241,12 @@ std::string encode_journal_header(uint32_t caps) {
 std::string encode_record(const KeyRecord& r) {
     std::string s;
     s.reserve(kRecordBytes);
-    put(s, r);
-    put(s, hash64(&r, sizeof r));
+    append_record(s, r);
     return s;
 }
 
-JournalRead decode_journal(std::span<const uint8_t> file, uint32_t caps, std::vector<KeyRecord>& out) {
+static JournalRead read_journal(std::span<const uint8_t> file, uint32_t caps, std::vector<KeyRecord>* out) {
+    if (out) out->clear();
     JournalRead r;
     JournalHeader h{};
     if (file.size() < sizeof h) return r;
@@ -234,24 +268,33 @@ JournalRead decode_journal(std::span<const uint8_t> file, uint32_t caps, std::ve
         std::memcpy(&rec, file.data() + at, sizeof rec);
         std::memcpy(&sum, file.data() + at + sizeof rec, 8);
         if (sum != hash64(&rec, sizeof rec) || rec.compute > 1 || (rec.stage_mask >> 6)) {
-            r.dropped += (file.size() - at + kRecordBytes - 1) / kRecordBytes;  // this one and what follows
+            const size_t remaining = file.size() - at;
+            r.dropped += remaining / kRecordBytes + (remaining % kRecordBytes != 0);
             break;
         }
-        out.push_back(rec);
+        if (out) out->push_back(rec);
         r.good = at + kRecordBytes;
     }
     return r;
 }
 
+JournalRead decode_journal(std::span<const uint8_t> file, uint32_t caps, std::vector<KeyRecord>& out) {
+    return read_journal(file, caps, &out);
+}
+
 bool read_file(const std::filesystem::path& path, std::vector<uint8_t>& out) {
     out.clear();
-    std::ifstream in(path, std::ios::binary);
+    std::error_code ec;
+    if (!qilin::rt::valid_file_path(path) || !std::filesystem::is_regular_file(path, ec)) return false;
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) return false;
-    in.seekg(0, std::ios::end);
     const std::streamoff n = in.tellg();
-    if (n < 0) return false;
-    in.seekg(0);
-    out.resize(size_t(n));
+    if (n < 0 || static_cast<uintmax_t>(n) > out.max_size() || !in.seekg(0)) return false;
+    try {
+        out.resize(static_cast<size_t>(n));
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     if (n && !in.read(reinterpret_cast<char*>(out.data()), n)) return out.clear(), false;
     return true;
 }
@@ -269,17 +312,24 @@ void PipelineStore::open_files() {
     std::memcpy(ids_.driver_uuid.data(), id.driverUUID, 16);
     std::memcpy(ids_.cache_uuid.data(), p2.properties.pipelineCacheUUID, 16);
 
-    std::vector<uint8_t> data;
+    std::vector<uint8_t> cache_file;
+    std::span<const uint8_t> data;
     if (options_.disk_cache) {
-        std::filesystem::path folder = options_.folder;
+        std::filesystem::path folder = qilin::native_path(options_.folder);
         // The data folder once the program has named itself (a test that hasn't keeps nothing on disk).
-        if (folder.empty() && (std::getenv("TOAD_SAVE_DIR") || std::strcmp(qilin::host::app_title(), "QilinRecomp")))
+        if (folder.empty() && (std::getenv("TOAD_SAVE_DIR") || std::getenv("QILIN_SAVE_DIR") || std::strcmp(qilin::host::app_title(), "QilinRecomp")))
             folder = qilin::host::user_folder() / "pipelines";
         std::error_code ec;
-        if (!folder.empty()) std::filesystem::create_directories(folder, ec);
+        const std::string name_for_error = qilin::utf8_path(folder);
+        if (qilin::rt::valid_file_path(folder)) {
+            folder = std::filesystem::absolute(folder, ec);
+            if (!ec) std::filesystem::create_directories(folder, ec);
+        } else {
+            folder.clear();
+        }
         if (folder.empty() || ec) {
-            if (!folder.empty())
-                std::fprintf(stderr, "render: no pipeline cache: can't create %s\n", folder.string().c_str());
+            if (!name_for_error.empty())
+                std::fprintf(stderr, "render: no pipeline cache: can't prepare %s\n", name_for_error.c_str());
             options_.disk_cache = false;
         } else {
             const std::string name = hex(ids_.device_uuid);
@@ -289,38 +339,40 @@ void PipelineStore::open_files() {
     }
     if (options_.disk_cache) {
         const auto t0 = std::chrono::steady_clock::now();
-        std::vector<uint8_t> file;
-        read_file(cache_path_, file);
-        CacheRead r = decode_cache(file, ids_, data);
+        read_file(cache_path_, cache_file);
+        CacheRead r = cache_payload(cache_file, &ids_, data);
         if (r == CacheRead::ok && !gpu_.pipeline_cache_fits(data.data(), data.size())) r = CacheRead::other_device;
-        if (r != CacheRead::ok) data.clear();
+        if (r != CacheRead::ok) data = {};
         cache_rejected_ = r != CacheRead::ok && r != CacheRead::missing;
         if (cache_rejected_) cache_dirty_ = true;  // written again at the first save
         cache_loaded_bytes_ = data.size();
 
         std::vector<KeyRecord> records;
+        std::vector<uint8_t> file;
         read_file(journal_path_, file);
         const JournalRead j = decode_journal(file, caps_.bits(), records);
-        record_loaded_ = records.size();
         record_dropped_ = j.dropped;
-        journal_rewrite_ = !j.header_ok || j.dropped;
-        if (j.header_ok) journal_base_.assign(reinterpret_cast<const char*>(file.data()), j.good);
-        else journal_base_ = encode_journal_header(caps_.bits());
-        for (const KeyRecord& rec : records) {
+        size_t kept = sizeof(JournalHeader);
+        for (size_t i = 0; i < records.size(); ++i) {
+            const KeyRecord& rec = records[i];
             const Hash128 h = program_hash(rec);
-            if (rec.compute) {
-                known_compute_[h] = true;
-            } else {
-                if (known_.count(rec.key)) continue;
-                known_[rec.key] = true;
-            }
+            if (!(rec.compute ? known_compute_.insert(h).second : known_.insert(rec.key).second)) continue;
             recorded_[h].push_back(rec);
+            const size_t incoming = sizeof(JournalHeader) + i * kRecordBytes;
+            if (kept != incoming) std::memmove(file.data() + kept, file.data() + incoming, kRecordBytes);
+            kept += kRecordBytes;
+            ++record_loaded_;
         }
+        const auto duplicates = records.size() - record_loaded_;
+        journal_rewrite_ = !j.header_ok || j.dropped || duplicates;
+        if (j.header_ok) journal_base_.assign(reinterpret_cast<const char*>(file.data()), kept);
+        else journal_base_ = encode_journal_header(caps_.bits());
         cache_load_ms_ = ms_since(t0);
         std::fprintf(stderr,
-                     "render: pipeline cache %s (%llu bytes), %llu recorded states%s, %.1f ms\n", to_string(r),
+                     "render: pipeline cache %s (%llu bytes), %llu recorded states%s%s, %.1f ms\n", to_string(r),
                      static_cast<unsigned long long>(data.size()), static_cast<unsigned long long>(record_loaded_),
-                     record_dropped_ ? " (damaged records dropped)" : "", cache_load_ms_);
+                     record_dropped_ ? " (damaged records dropped)" : "",
+                     duplicates ? " (duplicate records dropped)" : "", cache_load_ms_);
     }
 
     auto ci = vk<VkPipelineCacheCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO);
@@ -330,9 +382,16 @@ void PipelineStore::open_files() {
         ci.initialDataSize = 0, ci.pInitialData = nullptr;  // data the driver refuses after all: start empty
         cache_loaded_bytes_ = 0;
         cache_rejected_ = true;
+        cache_dirty_ = true;
         qilin::host::check(vkCreatePipelineCache(gpu_.device, &ci, nullptr, &cache_), "vkCreatePipelineCache");
     }
-    if (options_.disk_cache) saver_ = std::thread([this] { saver(); });
+    if (options_.disk_cache) {
+        try {
+            saver_ = std::thread([this] { saver(); });
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "render: pipeline cache background saves disabled: %s\n", e.what());
+        }
+    }
 }
 
 void PipelineStore::record(const ProgramTemplate& t, const PipelineKey* key) {
@@ -342,14 +401,13 @@ void PipelineStore::record(const ProgramTemplate& t, const PipelineKey* key) {
     r.stage_mask = t.stage_mask;
     r.stages = t.stage_hashes;
     if (key) r.key = *key;
-    const std::string bytes = encode_record(r);
     std::lock_guard lock(mutex_);
     if (key) {
-        if (!known_.emplace(*key, true).second) return;
-    } else if (!known_compute_.emplace(t.content, true).second) {
+        if (!known_.insert(*key).second) return;
+    } else if (!known_compute_.insert(t.content).second) {
         return;
     }
-    journal_new_ += bytes;
+    append_record(journal_new_, r);
     recorded_count_.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -393,32 +451,46 @@ bool PipelineStore::write_files(bool final_save) {
         rewrite = journal_rewrite_;
     }
     bool keys_ok = true;
-    if (rewrite) keys_ok = qilin::host::cache_file::write(journal_path_, journal_base_ + fresh);
-    else if (!fresh.empty()) keys_ok = qilin::host::cache_file::append(journal_path_, fresh);
-    if (keys_ok) {
+    if (rewrite || !fresh.empty()) {
+        const size_t previous_size = journal_base_.size();
         journal_base_ += fresh;
+        keys_ok = qilin::host::cache_file::write(journal_path_, journal_base_);
+        if (!keys_ok) journal_base_.resize(previous_size);
         std::lock_guard lock(mutex_);
-        if (rewrite) journal_rewrite_ = false;
-    } else {
-        std::lock_guard lock(mutex_);
-        journal_new_.insert(0, fresh);  // tried again at the next save
+        if (keys_ok) journal_rewrite_ = false;
+        else journal_new_.insert(0, fresh);  // tried again at the next save
     }
 
     bool cache_ok = true;
     uint64_t bytes = 0;
     if (cache_dirty_.exchange(false)) {  // (a pipeline made from here on marks it again)
-        size_t size = 0;
         std::vector<uint8_t> data;
-        cache_ok = vkGetPipelineCacheData(gpu_.device, cache_, &size, nullptr) == VK_SUCCESS;
-        if (cache_ok) {
-            data.resize(size);
-            cache_ok = vkGetPipelineCacheData(gpu_.device, cache_, &size, data.data()) == VK_SUCCESS;
-            data.resize(size);
+        cache_ok = false;
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+            size_t size = 0;
+            if (vkGetPipelineCacheData(gpu_.device, cache_, &size, nullptr) != VK_SUCCESS ||
+                !size || size > data.max_size()) break;
+            try {
+                data.resize(size);
+            } catch (const std::bad_alloc&) {
+                break;
+            }
+            const VkResult result = vkGetPipelineCacheData(gpu_.device, cache_, &size, data.data());
+            if (result == VK_INCOMPLETE) continue;
+            if (result == VK_SUCCESS && size && size <= data.size()) {
+                data.resize(size);
+                cache_ok = true;
+            }
+            break;
         }
         if (cache_ok) {
-            const std::string file = encode_cache(ids_, data);
-            bytes = file.size();
-            cache_ok = qilin::host::cache_file::write(cache_path_, file);
+            const auto header = cache_header(ids_, data);
+            const std::string_view parts[] = {
+                {reinterpret_cast<const char*>(&header), sizeof header},
+                {reinterpret_cast<const char*>(data.data()), data.size()},
+            };
+            cache_ok = qilin::host::cache_file::write_parts(cache_path_, parts);
+            if (cache_ok) bytes = sizeof header + data.size();
         }
         if (!cache_ok) cache_dirty_ = true;
     }
@@ -433,7 +505,7 @@ bool PipelineStore::write_files(bool final_save) {
     }
     if (gave_up)
         std::fprintf(stderr, "render: the pipeline cache can't be saved in %s: not tried again this session\n",
-                     cache_path_.parent_path().string().c_str());
+                     qilin::utf8_path(cache_path_.parent_path()).c_str());
     else if (final_save && bytes)
         std::fprintf(stderr, "render: pipeline cache saved (%llu bytes, %.1f ms)\n",
                      static_cast<unsigned long long>(bytes), ms_since(t0));
@@ -490,18 +562,18 @@ PipelineOptions effective_pipeline_options() {
     if (env_off("TOAD_PIPELINE_LIBRARY")) o.pipeline_library = false;
     if (env_off("TOAD_PIPELINE_DYNAMIC")) o.dynamic_state = false;
     if (env_off("TOAD_PIPELINE_PREWARM")) o.prewarm = false;
-    if (const char* v = std::getenv("TOAD_PIPELINE_MANIFEST"); v && *v) {
-        if (std::string_view(v) == "0") o.manifest = false;
-        else o.manifest_file = v;
+    if (const auto path = qilin::rt::environment_path("TOAD_PIPELINE_MANIFEST"); !path.empty()) {
+        if (path == "0") o.manifest = false;
+        else o.manifest_file = qilin::utf8_path(path);
     }
-    if (const char* v = std::getenv("TOAD_PIPELINE_MANIFEST_OUT"); v && *v) o.manifest_out = v;
-    if (const char* v = std::getenv("TOAD_PIPELINE_UNSEEN"); v && *v) o.unseen = *v != '0';
-    if (const char* v = std::getenv("TOAD_PIPELINE_LOAD_FRAMES"); v && *v) o.load_frames = uint32_t(std::atoi(v));
+    if (const auto path = qilin::rt::environment_path("TOAD_PIPELINE_MANIFEST_OUT"); !path.empty())
+        o.manifest_out = qilin::utf8_path(path);
+    o.unseen = qilin::rt::env_switch("TOAD_PIPELINE_UNSEEN", o.unseen);
+    o.load_frames = qilin::rt::env_integer<uint32_t>("TOAD_PIPELINE_LOAD_FRAMES").value_or(o.load_frames);
     if (env_off("TOAD_PIPELINE_PROGRESS")) o.progress_bar = false;
-    if (const char* v = std::getenv("TOAD_PIPELINE_MODULES"); v && *v) o.prewarm_modules = *v != '0';
-    if (const char* v = std::getenv("TOAD_PIPELINE_THREADS"); v && *v) o.threads = uint32_t(std::atoi(v));
-    if (const char* v = std::getenv("TOAD_PIPELINE_PREBUILD_THREADS"); v && *v)
-        o.prebuild_threads = uint32_t(std::atoi(v));
+    o.prewarm_modules = qilin::rt::env_switch("TOAD_PIPELINE_MODULES", o.prewarm_modules);
+    o.threads = qilin::rt::env_integer<uint32_t>("TOAD_PIPELINE_THREADS").value_or(o.threads);
+    o.prebuild_threads = qilin::rt::env_integer<uint32_t>("TOAD_PIPELINE_PREBUILD_THREADS").value_or(o.prebuild_threads);
     return o;
 }
 
@@ -510,6 +582,56 @@ const nx::gpu::ShaderPack* shader_pack() { return g_pack.load(std::memory_order_
 }  // namespace nx::render::detail
 
 namespace nx::render {
+
+PipelineFileInfo inspect_pipeline_file(const std::filesystem::path& path) {
+    using Kind = PipelineFileInfo::Kind;
+    using Status = PipelineFileInfo::Status;
+    PipelineFileInfo out;
+    std::vector<uint8_t> bytes;
+    if (!detail::read_file(path, bytes)) return out;
+    out.stored_bytes = bytes.size();
+    out.status = Status::damaged;
+    if (bytes.size() < 8) return out;
+    if (std::memcmp(bytes.data(), detail::kCacheMagic, 8) == 0) {
+        out.kind = Kind::driver_cache;
+        detail::CacheHeader header{};
+        if (bytes.size() < sizeof header) return out;
+        std::memcpy(&header, bytes.data(), sizeof header);
+        out.version = header.version;
+        out.vendor = header.vendor;
+        out.device = header.device;
+        out.driver_version = header.driver_version;
+        std::span<const uint8_t> payload;
+        const auto status = detail::cache_payload(bytes, nullptr, payload);
+        if (status == detail::CacheRead::ok) {
+            out.status = Status::valid;
+            out.payload_bytes = payload.size();
+            out.valid_bytes = bytes.size();
+        } else if (status == detail::CacheRead::old_version) {
+            out.status = Status::old_version;
+        }
+    } else if (std::memcmp(bytes.data(), detail::kJournalMagic, 8) == 0) {
+        out.kind = Kind::journal;
+        detail::JournalHeader header{};
+        if (bytes.size() < sizeof header) return out;
+        std::memcpy(&header, bytes.data(), sizeof header);
+        out.version = header.version;
+        out.dynamic_caps = header.caps;
+        if (header.version != detail::kJournalVersion || header.hash_version != detail::kHashVersion) {
+            out.status = Status::old_version;
+            return out;
+        }
+        const auto journal = detail::read_journal(bytes, header.caps, nullptr);
+        if (journal.header_ok) {
+            out.valid_bytes = journal.good;
+            out.payload_bytes = bytes.size() - sizeof header;
+            out.valid_records = (journal.good - sizeof header) / detail::kRecordBytes;
+            out.rejected_records = journal.dropped;
+            if (!journal.dropped) out.status = Status::valid;
+        }
+    }
+    return out;
+}
 
 void set_pipeline_options(const PipelineOptions& options) {
     std::lock_guard lock(detail::g_options_mutex);

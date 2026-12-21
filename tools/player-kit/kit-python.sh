@@ -17,26 +17,34 @@
 # lifter). The licences go to <build>/kit-python-licences/{Python,capstone,
 # python-lz4} for game.conf's game_licences.
 set -eu
-[ $# -ge 4 ] || { echo "usage: tools/player-kit/kit-python.sh <python archive> <kit> <python folder name> <build folder> [<pip platform>]" >&2; exit 2; }
-archive=$1
-kit=$2
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
+[ $# -ge 4 ] && [ $# -le 5 ] || { echo "usage: tools/player-kit/kit-python.sh <python archive> <kit> <python folder name> <build folder> [<pip platform>]" >&2; exit 2; }
 name=$3
-build=$4
 platform=${5:-}
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
+. "$here/package-path.sh"
+case $name in
+    ''|.|..|*/*|*\\*) echo "kit-python: the Python folder name must be a single component" >&2; exit 2 ;;
+    lift) echo "kit-python: choose a Python folder name other than lift" >&2; exit 2 ;;
+esac
+archive=$(package_path "$1")
+kit=$2
+build=$4
+[ -n "$kit" ] && [ -n "$build" ] || { echo "kit-python: choose named kit and build folders" >&2; exit 2; }
+case $kit in /*|[A-Za-z]:/*) ;; *) kit="$PWD/$kit" ;; esac
+case $build in /*|[A-Za-z]:/*) ;; *) build="$PWD/$build" ;; esac
+[ -f "$archive" ] || { echo "kit-python: no Python archive at $archive" >&2; exit 1; }
 CAPSTONE_VERSION=5.0.7
 LZ4_VERSION=4.4.5
 
-stage=$(mktemp -d)
+mkdir -p "$kit"
+stage=$(mktemp -d "$kit/.kit-python-XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 # (Not share/: terminfo, its many links, and manual pages, none of which the lifter reads.)
 tar -xzf "$archive" -C "$stage" --exclude="python/share"
 [ -d "$stage/python" ] || { echo "kit-python: $archive holds no python folder" >&2; exit 1; }
-rm -rf "${kit:?}/$name"
-mkdir -p "$kit"
-mv "$stage/python" "$kit/$name"
-py="$kit/$name"
+py="$stage/python"
 
 # Where its standard library and site-packages are.
 if [ -f "$py/python.exe" ]; then
@@ -79,15 +87,13 @@ rm -rf "$py"/include "$py"/share "$py"/libs "$py"/Scripts "$py"/bin/pip* "$py"/b
 find "$py" -name '__pycache__' -type d -prune -exec rm -rf {} +
 
 # The lifter, as a package beside it.
-rm -rf "$kit/lift"
-mkdir -p "$kit/lift/recomp"
-cp "$root"/recomp/*.py "$kit/lift/recomp/"
+mkdir -p "$stage/lift/recomp"
+cp "$root"/recomp/*.py "$stage/lift/recomp/"
 # main's functions the runtime takes over, reached through the dispatch table (qilin lift --dispatched).
-cp "$root/runtime/game/data/v130_dispatched.txt" "$kit/lift/"
+cp "$root/runtime/game/data/v130_dispatched.txt" "$stage/lift/"
 
 # The licences.
-lic="$build/kit-python-licences"
-rm -rf "$lic"
+lic="$stage/licences"
 mkdir -p "$lic/Python" "$lic/capstone" "$lic/python-lz4"
 cp "$licence" "$lic/Python/LICENSE.txt"
 cat > "$lic/Python/ABOUT.txt" <<'EOF'
@@ -118,4 +124,30 @@ for pkg in capstone lz4; do
     cp "$first" "$dest/licence.tmp"
     mv "$dest/licence.tmp" "$dest/LICENSE.txt"
 done
+mkdir -p "$build"
+publish_folder() (
+    target=$2
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        mv "$1" "$target"
+        exit $?
+    fi
+    previous=$(mktemp -d "$(dirname "$target")/.kit-python-old-XXXXXX")
+    if ! mv "$target" "$previous/contents"; then
+        rmdir "$previous"
+        exit 1
+    fi
+    if [ ! -e "$target" ] && [ ! -L "$target" ] && mv "$1" "$target"; then
+        rm -rf "$previous"
+    elif [ ! -e "$target" ] && [ ! -L "$target" ] && mv "$previous/contents" "$target"; then
+        rmdir "$previous"
+        exit 1
+    else
+        printf 'kit-python: could not publish %s. Its previous contents are at %s.\n' "$target" "$previous/contents" >&2
+        exit 1
+    fi
+)
+publish_folder "$py" "$kit/$name"
+publish_folder "$stage/lift" "$kit/lift"
+publish_folder "$lic" "$build/kit-python-licences"
+py="$kit/$name"
 echo "kit-python: $name ($(du -sh "$py" | cut -f1)), the lifter, capstone $CAPSTONE_VERSION and lz4 $LZ4_VERSION"

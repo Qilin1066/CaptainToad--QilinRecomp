@@ -24,17 +24,22 @@
 //   hash     x0 a zeroed context, x1 1024 bytes of data, x2 1024
 //   random   the differential test's random state (not timed)
 #include "bench.h"
+#include "nx/runtime.h"
+#include "qilin/rt/options.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <csetjmp>
+#include <cerrno>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -46,15 +51,19 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 #include <unistd.h>
 #endif
 
 namespace {
 
 // The arena, stack and timed CPU sit above the modules. macOS on Apple silicon refuses fixed mappings in
-// 0x10_0000_0000..0x6F_FFFF_FFFF (nx/cpu.h), so there they go high in its guest range instead.
+// 0x10_0000_0000..0x6F_FFFF_FFFF (nx/cpu.h), and macOS 26's malloc reserves ranges at random places below that,
+// so there they go above the guest's own regions (nx/runtime.h), still inside its 39 bits.
 #if defined(__APPLE__)
-constexpr uint64_t kHigh = 0x0D00000000ull;
+constexpr uint64_t kHigh = 0x7A00000000ull;
 #else
 constexpr uint64_t kHigh = 0x5000000000ull;
 #endif
@@ -91,6 +100,14 @@ bool map_fixed(uint64_t addr, uint64_t size) {
 #if defined(_WIN32)
     return VirtualAlloc(reinterpret_cast<void*>(addr), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) ==
            reinterpret_cast<void*>(addr);
+#elif defined(__APPLE__)
+    // At that address or not at all, never over a mapping already there (mmap's address is only a hint on macOS).
+    vm_address_t a = addr;
+    const kern_return_t kr = vm_allocate(mach_task_self(), &a, size, VM_FLAGS_FIXED);
+    if (kr != KERN_SUCCESS)
+        std::fprintf(stderr, "cannot map %#llx (+%#llx): %s\n", static_cast<unsigned long long>(addr),
+                     static_cast<unsigned long long>(size), mach_error_string(kr));
+    return kr == KERN_SUCCESS;
 #else
 #if defined(MAP_FIXED_NOREPLACE)
     constexpr int kNoReplace = MAP_FIXED_NOREPLACE;
@@ -100,6 +117,9 @@ bool map_fixed(uint64_t addr, uint64_t size) {
     void* p = mmap(reinterpret_cast<void*>(addr), size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | kNoReplace,
                    -1, 0);
     if (p != MAP_FAILED && p != reinterpret_cast<void*>(addr)) munmap(p, size);
+    if (p != reinterpret_cast<void*>(addr))
+        std::fprintf(stderr, "cannot map %#llx (+%#llx): %s\n", static_cast<unsigned long long>(addr),
+                     static_cast<unsigned long long>(size), p == MAP_FAILED ? std::strerror(errno) : "in use");
     return p == reinterpret_cast<void*>(addr);
 #endif
 }
@@ -492,20 +512,24 @@ double thread_ns() {
 #if defined(_WIN32)
     static const double ns_per_cycle = [] {
         ULONG64 c0 = 0, c1 = 0;
-        QueryThreadCycleTime(GetCurrentThread(), &c0);
+        if (!QueryThreadCycleTime(GetCurrentThread(), &c0)) return std::nan("");
         const auto t0 = std::chrono::steady_clock::now();
         volatile uint64_t spin = 0;
         while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(100)) spin = spin + 1;
-        QueryThreadCycleTime(GetCurrentThread(), &c1);
+        if (!QueryThreadCycleTime(GetCurrentThread(), &c1) || c1 <= c0) return std::nan("");
         const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
         return ns / double(c1 - c0);
     }();
     ULONG64 cyc = 0;
-    QueryThreadCycleTime(GetCurrentThread(), &cyc);
-    return double(cyc) * ns_per_cycle;
+    if (std::isfinite(ns_per_cycle) && QueryThreadCycleTime(GetCurrentThread(), &cyc))
+        return double(cyc) * ns_per_cycle;
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return std::nan("");
+    const auto ticks = [](FILETIME time) { return double(time.dwHighDateTime) * 4294967296.0 + time.dwLowDateTime; };
+    return 100 * (ticks(kernel) + ticks(user));
 #else
     timespec ts{};
-    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return std::nan("");
     return double(ts.tv_sec) * 1e9 + double(ts.tv_nsec);
 #endif
 }
@@ -523,23 +547,28 @@ __attribute__((noinline)) double time_loop(nx::Fn fn_in, const nx::CPU& init, do
             fn(c);
         }
         const double el = (thread_ns() - t0) / 1e6;
+        if (!std::isfinite(el) || el < 0) return std::nan("");
         if (el > ms / 10) {
-            iters = uint64_t(double(iters) * (ms / 5) / el) + 1;
+            const double estimated = double(iters) * ((ms / 5) / el);
+            if (estimated >= double(UINT64_MAX)) return std::nan("");
+            iters = uint64_t(estimated) + 1;
             break;
         }
+        if (iters > UINT64_MAX / 4) return std::nan("");
         iters *= 4;
     }
-    std::vector<double> best;
+    double best = std::numeric_limits<double>::infinity();
     for (int rep = 0; rep < 7; rep++) {
         const double t0 = thread_ns();
         for (uint64_t k = 0; k < iters; k++) {
             c = init;
             fn(c);
         }
-        best.push_back((thread_ns() - t0) / double(iters));
+        const double elapsed = thread_ns() - t0;
+        if (!std::isfinite(elapsed) || elapsed < 0) return std::nan("");
+        best = std::min(best, elapsed / double(iters));
     }
-    std::sort(best.begin(), best.end());
-    return best[0];  // the fastest batch: the least disturbed by other work on the machine
+    return best;  // the fastest batch: the least disturbed by other work on the machine
 }
 
 // time_loop, or NaN when a later call faults (the state it leaves in memory can lead a function astray).
@@ -560,7 +589,19 @@ __attribute__((noinline)) double time_one(nx::Fn fn, const nx::CPU& init, double
 int time_all(double ms, size_t first, size_t count) {
     nx::CPU c{};
     const double base = time_one(empty_fn, c, ms);
+    if (!std::isfinite(base)) {
+        std::fprintf(stderr, "cannot measure the empty-call baseline\n");
+        return 1;
+    }
     std::printf("%-72s %10s %10s %8s\n", "function (recipe)", "plain ns", "opt ns", "speedup");
+    if (count != SIZE_MAX) {
+        size_t scheduled = 0;
+        for (const Image& im : g_images)
+            for (size_t n = 0; n < im.mod->count; ++n)
+                if (std::strcmp(im.mod->fns[n].recipe, "random") != 0) ++scheduled;
+        // The wrapper needs to know whether to start another process even if this function stops the harness.
+        if (first < scheduled && count < scheduled - first) std::puts("more");
+    }
     double sum_p = 0, sum_o = 0;
     int n_timed = 0;
     size_t index = 0;
@@ -569,10 +610,7 @@ int time_all(double ms, size_t first, size_t count) {
             const bench::Fn& fn = im.mod->fns[n];
             if (!std::strcmp(fn.recipe, "random")) continue;
             if (index++ < first) continue;
-            if (index > first + count) {
-                std::printf("more\n");
-                return 0;
-            }
+            if (index - first > count) return 0;
             g_current = fn.name;
             Rng r{mix(fn.off)};
             recipe_state(c, fn.recipe, r);
@@ -583,16 +621,22 @@ int time_all(double ms, size_t first, size_t count) {
                 std::printf("%-72s faults with its recipe\n", fn.name);
                 continue;
             }
-            double tp = 1e300, to = 1e300;
+            double tp = HUGE_VAL, to = HUGE_VAL;
             for (int round = 0; round < 3; round++) {  // alternated, so both see the same machine
                 init.restore(c);
                 select_variant(0);
-                tp = std::min(tp, time_one(fn.plain, init.cpu, ms) - base);
+                const double plain = time_one(fn.plain, init.cpu, ms) - base;
+                if (plain > 0 && std::isfinite(plain)) tp = std::min(tp, plain);
                 init.restore(c);
                 select_variant(1);
-                to = std::min(to, time_one(fn.opt, init.cpu, ms) - base);
+                const double optimized = time_one(fn.opt, init.cpu, ms) - base;
+                if (optimized > 0 && std::isfinite(optimized)) to = std::min(to, optimized);
             }
             init.restore(c);
+            if (!std::isfinite(tp) || !std::isfinite(to)) {
+                std::printf("%-72s no reliable timing above baseline\n", fn.name);
+                continue;
+            }
             char label[96];
             std::snprintf(label, sizeof label, "%.60s (%s)", fn.name, fn.recipe);
             std::printf("%-72s %10.1f %10.1f %7.2fx\n", label, tp, to, tp / to);
@@ -611,6 +655,10 @@ int time_all(double ms, size_t first, size_t count) {
 int time_sample(double ms, size_t first) {
     nx::CPU c{};
     const double base = time_one(empty_fn, c, ms);
+    if (!std::isfinite(base)) {
+        std::fprintf(stderr, "cannot measure the empty-call baseline\n");
+        return 1;
+    }
     size_t index = 0;
     for (const Image& im : g_images) {
         for (size_t n = 0; n < im.mod->count; n++) {
@@ -693,10 +741,39 @@ void trace_sp(CPU&, uint64_t) {}
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: bench <out dir> diff [runs] | time [ms]\n");
+        std::fprintf(stderr, "usage: bench <out dir> diff [runs] | time [ms] [start] [count] | sample [ms] [start]\n");
         return 2;
     }
     const std::string dir = argv[1], mode = argv[2];
+    int runs = 16;
+    double milliseconds = mode == "time" ? 200.0 : 20.0;
+    size_t first = 0, count = SIZE_MAX;
+    if (mode == "diff") {
+        const auto value = argc > 3 ? qilin::rt::parse_integer<int>(argv[3]) : std::optional{runs};
+        if (argc > 4 || !value || *value <= 0) {
+            std::fprintf(stderr, "diff expects a positive run count\n");
+            return 2;
+        }
+        runs = *value;
+    } else if (mode == "time" || mode == "sample") {
+        const auto duration = argc > 3 ? qilin::rt::parse_finite_real(argv[3]) : std::optional{milliseconds};
+        const auto start = argc > 4 ? qilin::rt::parse_integer<size_t>(argv[4]) : std::optional{first};
+        const auto length = argc > 5 ? qilin::rt::parse_integer<size_t>(argv[5]) : std::optional{count};
+        if (argc > (mode == "time" ? 6 : 5) || !duration || *duration <= 0 || !start || !length || *length == 0) {
+            std::fprintf(stderr, "timing expects a positive duration, nonnegative start and positive count\n");
+            return 2;
+        }
+        milliseconds = *duration;
+        first = *start;
+        count = *length;
+    } else {
+        std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
+        return 2;
+    }
+    if (modules().empty() || modules().size() > std::size(nx::dispatch_modules)) {
+        std::fprintf(stderr, "invalid number of benchmark modules\n");
+        return 2;
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     install_fault_handler();
     remember_main_thread();
@@ -707,23 +784,35 @@ int main(int argc, char** argv) {
     }
     for (const bench::Module* m : modules()) {
         const std::string base = dir + "/" + m->name;
-        FILE* lf = std::fopen((base + ".layout.txt").c_str(), "r");
-        unsigned long long load = 0, size = 0, data = 0, text = 0;
-        if (!lf || std::fscanf(lf, "%llx %llx %llx %llx", &load, &size, &data, &text) != 4) {
+        std::ifstream layout(base + ".layout.txt");
+        uint64_t load = 0, size = 0, data = 0, text = 0;
+        if (!(layout >> std::hex >> load >> size >> data >> text) ||
+            !(layout >> std::ws).eof() || load != m->base || size == 0 || size > nx::kModuleSize ||
+            size % 0x1000 || load > UINT64_MAX - size || data > size || text == 0 || text > size || text % 4) {
             std::fprintf(stderr, "cannot read %s.layout.txt\n", base.c_str());
             return 2;
         }
-        std::fclose(lf);
-        if (load != m->base || !map_fixed(load, size)) {
-            std::fprintf(stderr, "cannot map %s at %llx\n", m->name, load);
-            return 2;
+        for (size_t k = 0; k < m->count; ++k) {
+            const bench::Fn& fn = m->fns[k];
+            if (fn.off % 4 || fn.off >= text) {
+                std::fprintf(stderr, "%s has a function outside its text range\n", m->name);
+                return 2;
+            }
         }
-        FILE* f = std::fopen((base + ".img").c_str(), "rb");
-        if (!f || std::fread(reinterpret_cast<void*>(load), 1, size, f) != size) {
+        std::ifstream image(base + ".img", std::ios::binary | std::ios::ate);
+        if (!image || image.tellg() != static_cast<std::streamoff>(size) || !image.seekg(0)) {
             std::fprintf(stderr, "cannot read %s.img\n", base.c_str());
             return 2;
         }
-        std::fclose(f);
+        if (!map_fixed(load, size)) {
+            std::fprintf(stderr, "cannot map %s at %" PRIx64 "\n", m->name, load);
+            return 2;
+        }
+        if (!image.read(reinterpret_cast<char*>(load), static_cast<std::streamsize>(size)) ||
+            image.peek() != std::char_traits<char>::eof() || image.bad()) {
+            std::fprintf(stderr, "cannot read %s.img\n", base.c_str());
+            return 2;
+        }
         Image im{m, load, size, data, text, {}, {}};
         im.init.assign(reinterpret_cast<uint8_t*>(load + data), reinterpret_cast<uint8_t*>(load + size));
         for (int v = 0; v < 2; v++) {
@@ -735,14 +824,10 @@ int main(int argc, char** argv) {
     }
     select_variant(0);
     std::thread(watchdog).detach();
-    if (mode == "diff") return diff(argc > 3 ? std::atoi(argv[3]) : 16);
+    if (mode == "diff") return diff(runs);
 #if defined(_WIN32)
     if (mode == "time" || mode == "sample") SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
 #endif
-    if (mode == "time")
-        return time_all(argc > 3 ? std::atof(argv[3]) : 200.0, argc > 4 ? size_t(std::atoll(argv[4])) : 0,
-                        argc > 5 ? size_t(std::atoll(argv[5])) : SIZE_MAX);
-    if (mode == "sample") return time_sample(argc > 3 ? std::atof(argv[3]) : 20.0, argc > 4 ? size_t(std::atoll(argv[4])) : 0);
-    std::fprintf(stderr, "unknown mode %s\n", mode.c_str());
-    return 2;
+    if (mode == "time") return time_all(milliseconds, first, count);
+    return time_sample(milliseconds, first);
 }

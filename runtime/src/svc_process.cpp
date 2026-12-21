@@ -57,18 +57,22 @@ uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
 
 // (handle, ideal core, affinity mask): the core a thread then reports with svcGetCurrentProcessorNumber. Engines
 // keep one job queue per core and pick theirs that way (workers never see their jobs while every thread reports
-// core 0).
+// core 0). An ideal core other than 0..3 and the special -1 (any), -2 (the process's) and -3 (unchanged) is refused
+// as Horizon refuses it (InvalidCoreId), before it is used as a shift count (by 64 or more, or negative: undefined).
 uint32_t set_thread_core_mask(uint32_t handle, int32_t ideal, uint64_t mask) {
+    constexpr uint32_t kInvalidCoreId = 1 | (113 << 9);
+    constexpr int32_t kCores = 4;
+    if (ideal < -3 || ideal >= kCores) return kInvalidCoreId;
     auto t = std::dynamic_pointer_cast<KThread>(handle_get(handle));
     if (!t || ideal == -3) return 0;  // -3: keep the ideal core
     if (ideal == -2) ideal = 0;       // the process's default core (main.npdm)
     if (ideal < 0 || !((mask >> ideal) & 1))
-        for (int k = 0; k < 4; k++)
+        for (int k = 0; k < kCores; k++)
             if ((mask >> k) & 1) {
                 ideal = k;
                 break;
             }
-    if (ideal >= 0) t->core = ideal;
+    if (ideal >= 0) t->core.store(ideal, std::memory_order_relaxed);
     return 0;
 }
 
@@ -79,7 +83,7 @@ uint32_t set_thread_core_mask(uint32_t handle, int32_t ideal, uint64_t mask) {
 uint32_t map_transfer_memory(uint32_t handle, uint64_t addr, uint64_t size) {
     auto tm = std::dynamic_pointer_cast<KTransferMemory>(handle_get(handle));
     if (!tm) return 0xE401;
-    commit(addr, size);
+    if (!commit(addr, size)) return 0x10801;  // (logged) out of memory, as the heap's
     std::memcpy(reinterpret_cast<void*>(addr), reinterpret_cast<void*>(tm->addr), std::min(size, tm->size));
     vm_set(addr, size, kMemAlias, 3);
     return 0;

@@ -3,7 +3,7 @@
 add_library(toad_replay STATIC src/script.cpp src/player.cpp src/capture.cpp src/replay.cpp)
 target_include_directories(toad_replay PUBLIC include ${PROJECT_SOURCE_DIR}/runtime/hid/include
                            ${PROJECT_SOURCE_DIR}/host/include ${PROJECT_SOURCE_DIR}/runtime/include)
-target_link_libraries(toad_replay PRIVATE qilin_warnings)
+target_link_libraries(toad_replay PRIVATE qilin_rt qilin_warnings)
 # The PNG writer (qilin::host::png_rgb) is the host layer's; without it, the library carries its own copy.
 set(TOAD_REPLAY_PNG ${PROJECT_SOURCE_DIR}/host/src/capture.cpp)
 if(NOT TARGET qilin_host)

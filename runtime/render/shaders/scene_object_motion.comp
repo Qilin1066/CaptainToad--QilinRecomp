@@ -1,0 +1,68 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D currentColour;
+layout(set = 0, binding = 1) uniform sampler2D previousColour;
+layout(set = 0, binding = 2, rg16f) uniform image2D motion;
+
+layout(push_constant) uniform Jitter {
+    vec2 previousMinusCurrent;
+} pc;
+
+shared vec2 objectResidual;
+const ivec2 taps[5] = ivec2[](ivec2(0), ivec2(-2, 0), ivec2(2, 0), ivec2(0, -2), ivec2(0, 2));
+
+vec3 prev(vec2 pixel, vec2 size) {
+    return textureLod(previousColour, (pixel + 0.5) / size, 0.0).rgb;
+}
+
+float difference(vec3 a, vec3 b) {
+    return dot(abs(a - b), vec3(0.30, 0.50, 0.20));
+}
+
+float cost(vec3 reference[5], vec2 center, vec2 size) {
+    if (any(lessThan(center, vec2(2))) || any(greaterThanEqual(center, size - vec2(2)))) return 10.0;
+    float error = 0.0;
+    for (int i = 0; i < 5; ++i) error += difference(reference[i], prev(center + vec2(taps[i]), size));
+    return error;
+}
+
+void main() {
+    ivec2 size = imageSize(motion);
+    if (gl_LocalInvocationIndex == 0) {
+        ivec2 center = clamp(ivec2(gl_WorkGroupID.xy) * 8 + 4, ivec2(0), size - 1);
+        vec3 reference[5];
+        for (int i = 0; i < 5; ++i) reference[i] = texelFetch(currentColour, clamp(center + taps[i], ivec2(0), size - 1), 0).rgb;
+
+        vec2 predicted = vec2(center) + imageLoad(motion, center).xy + pc.previousMinusCurrent;
+        float initial = cost(reference, predicted, vec2(size));
+        float best = initial;
+        vec2 offset = vec2(0);
+        if (initial > 0.075 && initial < 1.2) {
+            for (int step = 8; step > 0; step /= 2) {
+                vec2 origin = offset;
+                for (int y = -1; y <= 1; ++y)
+                    for (int x = -1; x <= 1; ++x) {
+                        vec2 candidate = origin + vec2(x, y) * step;
+                        float score = cost(reference, predicted + candidate, vec2(size)) + 0.003 * length(candidate);
+                        if (score < best) {
+                            best = score;
+                            offset = candidate;
+                        }
+                    }
+            }
+        }
+        objectResidual = best < initial * 0.75 && best + 0.06 < initial ? offset : vec2(0);
+    }
+    barrier();
+
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, size)) || all(equal(objectResidual, vec2(0)))) return;
+    vec2 base = imageLoad(motion, pixel).xy;
+    vec2 predicted = vec2(pixel) + base + pc.previousMinusCurrent;
+    vec2 displaced = predicted + objectResidual;
+    if (any(lessThan(displaced, vec2(0))) || any(greaterThanEqual(displaced, vec2(size)))) return;
+    vec3 here = texelFetch(currentColour, pixel, 0).rgb;
+    if (difference(here, prev(displaced, vec2(size))) + 0.02 < difference(here, prev(predicted, vec2(size))))
+        imageStore(motion, pixel, vec4(base + objectResidual, 0.0, 0.0));
+}

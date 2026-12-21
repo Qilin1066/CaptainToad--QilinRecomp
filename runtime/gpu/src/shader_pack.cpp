@@ -2,6 +2,7 @@
 // records; the index, sorted by key: { u8 key[16], u64 offset, u32 bytes, u32 0 }. A record is u32 words: a
 // header of kHeaderWords, the bindings, then the SPIR-V (shader.hpp has the fields).
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -18,6 +19,7 @@ namespace {
 constexpr char kMagic[8] = {'T', 'O', 'A', 'D', 'S', 'P', 'V', '1'};
 constexpr uint32_t kVersion = 1;
 constexpr size_t kHeaderBytes = 24, kIndexEntryBytes = 32, kHeaderWords = 21;
+constexpr size_t kMinRecordBytes = (kHeaderWords + 5) * sizeof(uint32_t);
 constexpr uint32_t kSpirvMagic = 0x07230203;
 
 struct IndexEntry {
@@ -25,6 +27,11 @@ struct IndexEntry {
     uint64_t offset;
     uint32_t bytes;
 };
+
+std::string path_label(const std::filesystem::path& path) {
+    const auto bytes = path.u8string();
+    return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
 
 template <class T>
 T load(const uint8_t* p) {
@@ -47,11 +54,19 @@ bool parse_record(std::vector<uint32_t> words, Loaded& out) {
     const uint32_t* w = words.data();
     const uint64_t n_cb = w[16], n_sb = w[17], n_tex = w[18], n_img = w[19], n_spv = w[20];
     const uint64_t need = kHeaderWords + 4 * n_cb + 6 * n_sb + 8 * (n_tex + n_img) + n_spv;
-    if (w[0] > uint32_t(Stage::compute) || need != words.size() || n_spv < 5) return false;
+    if (w[0] > uint32_t(Stage::compute) || need != words.size() || n_spv < 5 ||
+        n_cb > kUniformBindingsPerStage || n_sb > kStorageBindingsPerStage ||
+        n_tex > kTextureBindingsPerStage || n_img > kImageBindingsPerStage) return false;
+    out.uniforms.reserve(static_cast<size_t>(n_cb));
+    out.storage.reserve(static_cast<size_t>(n_sb));
+    out.textures.reserve(static_cast<size_t>(n_tex));
+    out.images.reserve(static_cast<size_t>(n_img));
     ShaderInfo& i = out.info;
     i.stage = Stage(w[0]);
+    const uint32_t slot = binding_slot(i.stage);
     i.flags = w[1];
     i.local_size = {w[2], w[3], w[4]};
+    if (i.stage == Stage::compute && (w[2] == 0 || w[3] == 0 || w[4] == 0)) return false;
     i.shared_memory = w[5];
     i.fragment_output_map = w[6];
     i.clip_distances = w[7];
@@ -61,16 +76,42 @@ bool parse_record(std::vector<uint32_t> words, Loaded& out) {
     i.output_types = uint64_t(w[13]) << 32 | w[12];
     i.constant_offset = w[14];
     i.constant_size = w[15];
+    std::array<bool, kTextureBindingsPerStage> used{};
+    const auto claim = [&](uint32_t set, uint32_t binding, uint32_t expected_set, uint32_t first, uint32_t count) {
+        if (set != expected_set || binding < first || binding - first >= count || used[binding - first]) return false;
+        used[binding - first] = true;
+        return true;
+    };
     const uint32_t* p = w + kHeaderWords;
-    for (uint64_t k = 0; k < n_cb; k++, p += 4) out.uniforms.push_back({p[0], p[1], p[2], p[3]});
+    for (uint64_t k = 0; k < n_cb; k++, p += 4) {
+        if (!claim(p[0], p[1], kUniformSet, slot * kUniformBindingsPerStage + 1, kUniformBindingsPerStage)) return false;
+        if (p[2] >= kUniformBindingsPerStage) return false;
+        out.uniforms.push_back({p[0], p[1], p[2], p[3]});
+    }
+    used.fill(false);
     // The address's place in its bank is a word offset in the pack (the translator's constant buffer offsets count
     // 32-bit words: 68 is c[0] 0x110, the vertex stage's first storage binding); the runtime works in bytes.
     for (uint64_t k = 0; k < n_sb; k++, p += 6) {
+        if (!claim(p[0], p[1], kStorageSet, slot * kStorageBindingsPerStage, kStorageBindingsPerStage)) return false;
         if (p[4] > UINT32_MAX / 4) return false;
         out.storage.push_back({p[0], p[1], p[2], p[3], p[4] * 4, p[5]});
     }
-    for (uint64_t k = 0; k < n_tex + n_img; k++, p += 8)
-        (k < n_tex ? out.textures : out.images).push_back({p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]});
+    const auto read_textures = [&](auto& bindings, uint64_t count, uint32_t set, uint32_t width) {
+        used.fill(false);
+        uint32_t remaining = width;
+        for (uint64_t k = 0; k < count; k++, p += 8) {
+            if (!claim(p[0], p[1], set, slot * width, width)) return false;
+            const uint32_t dimension = p[2] & kSamplerDimMask;
+            if (dimension < kSampler1D || dimension > kSamplerCube) return false;
+            const uint32_t elements = std::max(1u, p[6]);
+            if (elements > remaining) return false;
+            remaining -= elements;
+            bindings.push_back({p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]});
+        }
+        return true;
+    };
+    if (!read_textures(out.textures, n_tex, kTextureSet, kTextureBindingsPerStage) ||
+        !read_textures(out.images, n_img, kImageSet, kImageBindingsPerStage)) return false;
     if (p[0] != kSpirvMagic) return false;
     const size_t spirv_at = size_t(p - w);
     out.words = std::move(words);
@@ -87,10 +128,30 @@ bool parse_record(std::vector<uint32_t> words, Loaded& out) {
 struct ShaderPack::State {
     std::vector<IndexEntry> index;
     std::vector<uint8_t> bytes;  // the whole pack (from_bytes), or empty: read from `file`
-    std::filesystem::path path;
     mutable std::mutex mutex;
     mutable std::ifstream file;
     mutable std::unordered_map<size_t, std::unique_ptr<Loaded>> loaded;  // by index position
+
+    enum class Record { ok, malformed, unreadable };
+
+    bool read_at(uint64_t position, void* destination, size_t size) const {
+        if (bytes.empty()) {
+            const std::lock_guard lock(mutex);
+            file.clear();
+            const auto offset = static_cast<std::streamoff>(position);
+            if (file.tellg() != offset) file.seekg(offset);
+            return bool(file.read(static_cast<char*>(destination), std::streamsize(size)));
+        } else {
+            std::memcpy(destination, bytes.data() + position, size);
+            return true;
+        }
+    }
+
+    Record read_record(const IndexEntry& entry, Loaded& out) const {
+        std::vector<uint32_t> words(entry.bytes / sizeof(uint32_t));
+        if (!read_at(entry.offset, words.data(), entry.bytes)) return Record::unreadable;
+        return parse_record(std::move(words), out) ? Record::ok : Record::malformed;
+    }
 };
 
 ShaderPack::ShaderPack(std::unique_ptr<State> state) : state_(std::move(state)) {}
@@ -109,17 +170,43 @@ std::expected<std::vector<IndexEntry>, std::string> read_index(const uint8_t* he
     const uint64_t at = load<uint64_t>(header + 16);
     if (at < kHeaderBytes || at > file_size || (file_size - at) / kIndexEntryBytes < count)
         return std::unexpected("shader pack index out of the file");
-    std::vector<uint8_t> raw(size_t(count) * kIndexEntryBytes);
-    if (!read_at(at, raw.data(), raw.size())) return std::unexpected("shader pack index unreadable");
+    if (count > (at - kHeaderBytes) / kMinRecordBytes)
+        return std::unexpected("shader pack declares more records than its data can hold");
     std::vector<IndexEntry> index(count);
-    for (uint32_t k = 0; k < count; k++) {
-        const uint8_t* e = raw.data() + size_t(k) * kIndexEntryBytes;
-        std::memcpy(index[k].key.data(), e, 16);
-        index[k].offset = load<uint64_t>(e + 16);
-        index[k].bytes = load<uint32_t>(e + 24);
-        if (index[k].offset > at || index[k].bytes > at - index[k].offset || index[k].bytes % 4)
-            return std::unexpected("shader pack record out of the file");
-        if (k && !(index[k - 1].key < index[k].key)) return std::unexpected("shader pack index not sorted");
+    constexpr size_t batch = 1024;
+    std::array<uint8_t, batch * kIndexEntryBytes> entries;
+    for (size_t first = 0; first < index.size();) {
+        const size_t size = std::min(batch, index.size() - first);
+        if (!read_at(at + uint64_t{first} * kIndexEntryBytes, entries.data(), size * kIndexEntryBytes))
+            return std::unexpected("shader pack index unreadable");
+        for (size_t n = 0; n < size; ++n) {
+            const size_t k = first + n;
+            const uint8_t* e = entries.data() + n * kIndexEntryBytes;
+            auto& entry = index[k];
+            std::memcpy(entry.key.data(), e, 16);
+            entry.offset = load<uint64_t>(e + 16);
+            entry.bytes = load<uint32_t>(e + 24);
+            if (entry.offset < kHeaderBytes || entry.offset > at || entry.bytes > at - entry.offset ||
+                entry.bytes < kMinRecordBytes || entry.bytes % sizeof(uint32_t))
+                return std::unexpected("shader pack record out of the file");
+            if (load<uint32_t>(e + 28) != 0) return std::unexpected("shader pack index has a nonzero reserved field");
+            if (k && !(index[k - 1].key < entry.key)) return std::unexpected("shader pack index not sorted");
+        }
+        first += size;
+    }
+    if (std::ranges::is_sorted(index, {}, &IndexEntry::offset)) {
+        uint64_t end = kHeaderBytes;
+        for (const auto& entry : index) {
+            if (entry.offset < end) return std::unexpected("shader pack records overlap");
+            end = entry.offset + entry.bytes;
+        }
+    } else {
+        std::vector<std::pair<uint64_t, uint64_t>> ranges;
+        ranges.reserve(count);
+        for (const auto& entry : index) ranges.emplace_back(entry.offset, entry.offset + entry.bytes);
+        std::sort(ranges.begin(), ranges.end());
+        for (size_t k = 1; k < ranges.size(); ++k)
+            if (ranges[k].first < ranges[k - 1].second) return std::unexpected("shader pack records overlap");
     }
     return index;
 }
@@ -127,21 +214,27 @@ std::expected<std::vector<IndexEntry>, std::string> read_index(const uint8_t* he
 }  // namespace
 
 std::expected<ShaderPack, std::string> ShaderPack::open(const std::filesystem::path& path) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(path, error))
+        return std::unexpected("not a regular shader pack file: " + path_label(path));
     auto state = std::make_unique<State>();
-    state->path = path;
-    state->file.open(path, std::ios::binary);
-    if (!state->file) return std::unexpected("cannot open " + path.string());
-    state->file.seekg(0, std::ios::end);
-    const uint64_t size = uint64_t(state->file.tellg());
+    state->file.open(path, std::ios::binary | std::ios::ate);
+    if (!state->file) return std::unexpected("cannot open " + path_label(path));
+    const std::streamoff end = state->file.tellg();
+    if (end < 0) return std::unexpected("cannot determine shader pack size: " + path_label(path));
+    const uint64_t size = static_cast<uint64_t>(end);
     uint8_t header[kHeaderBytes] = {};
+    uint64_t next = size;
     auto read_at = [&](uint64_t at, uint8_t* out, size_t n) {
-        state->file.seekg(std::streamoff(at));
+        if (at != next) state->file.seekg(std::streamoff(at));
         state->file.read(reinterpret_cast<char*>(out), std::streamsize(n));
-        return bool(state->file);
+        if (!state->file) return false;
+        next = at + n;
+        return true;
     };
     if (size < kHeaderBytes || !read_at(0, header, kHeaderBytes)) return std::unexpected("shader pack too short");
     auto index = read_index(header, size, read_at);
-    if (!index) return std::unexpected(index.error() + ": " + path.string());
+    if (!index) return std::unexpected(index.error() + ": " + path_label(path));
     state->index = std::move(*index);
     return ShaderPack(std::move(state));
 }
@@ -164,35 +257,67 @@ std::expected<ShaderPack, std::string> ShaderPack::from_bytes(std::vector<uint8_
 
 size_t ShaderPack::size() const { return state_ ? state_->index.size() : 0; }
 
+std::expected<Stage, ShaderError> ShaderPack::record_stage(const ShaderKey& key) const {
+    if (!state_) return std::unexpected(ShaderError::not_in_pack);
+    const auto& index = state_->index;
+    const auto it = std::ranges::lower_bound(index, key, {}, &IndexEntry::key);
+    if (it == index.end() || it->key != key) return std::unexpected(ShaderError::not_in_pack);
+    uint32_t stage = 0;
+    if (!state_->read_at(it->offset, &stage, sizeof stage) || stage > uint32_t(Stage::compute))
+        return std::unexpected(ShaderError::bad_record);
+    return Stage(stage);
+}
+
 std::vector<ShaderKey> ShaderPack::keys() const {
     std::vector<ShaderKey> out;
-    if (state_)
+    if (state_) {
+        out.reserve(state_->index.size());
         for (const IndexEntry& e : state_->index) out.push_back(e.key);
+    }
     return out;
+}
+
+ShaderPack::Audit ShaderPack::audit(size_t reported_errors) const {
+    Audit audit;
+    if (!state_) return audit;
+    for (const IndexEntry& entry : state_->index) {
+        audit.record_bytes += entry.bytes;
+        audit.largest_record = std::max(audit.largest_record, entry.bytes);
+        Loaded record;
+        if (const auto status = state_->read_record(entry, record); status != State::Record::ok) {
+            ++audit.invalid;
+            if (status == State::Record::unreadable) ++audit.unreadable;
+            if (audit.bad_offsets.size() < reported_errors) audit.bad_offsets.push_back(entry.offset);
+            continue;
+        }
+        ++audit.valid;
+        ++audit.stages[static_cast<size_t>(record.info.stage)];
+        audit.spirv_bytes += record.info.spirv.size_bytes();
+    }
+    return audit;
 }
 
 std::expected<const ShaderInfo*, ShaderError> ShaderPack::find(const ShaderKey& key) const {
     if (!state_) return std::unexpected(ShaderError::not_in_pack);
     const auto& index = state_->index;
-    auto it = std::lower_bound(index.begin(), index.end(), key, [](const IndexEntry& e, const ShaderKey& k) { return e.key < k; });
+    const auto it = std::ranges::lower_bound(index, key, {}, &IndexEntry::key);
     if (it == index.end() || it->key != key) return std::unexpected(ShaderError::not_in_pack);
     const size_t at = size_t(it - index.begin());
-    std::lock_guard lock(state_->mutex);
-    if (auto found = state_->loaded.find(at); found != state_->loaded.end()) return &found->second->info;
-    std::vector<uint32_t> words(it->bytes / 4);
-    if (state_->bytes.empty()) {
-        state_->file.clear();
-        state_->file.seekg(std::streamoff(it->offset));
-        state_->file.read(reinterpret_cast<char*>(words.data()), std::streamsize(it->bytes));
-        if (!state_->file) return std::unexpected(ShaderError::bad_record);
-    } else {
-        std::memcpy(words.data(), state_->bytes.data() + it->offset, it->bytes);
+    const auto result = [](const std::unique_ptr<Loaded>& record) -> std::expected<const ShaderInfo*, ShaderError> {
+        if (!record) return std::unexpected(ShaderError::bad_record);
+        return &record->info;
+    };
+    {
+        const std::lock_guard lock(state_->mutex);
+        if (auto found = state_->loaded.find(at); found != state_->loaded.end()) return result(found->second);
     }
     auto loaded = std::make_unique<Loaded>();
-    if (!parse_record(std::move(words), *loaded)) return std::unexpected(ShaderError::bad_record);
-    const ShaderInfo* info = &loaded->info;
-    state_->loaded.emplace(at, std::move(loaded));
-    return info;
+    const auto status = state_->read_record(*it, *loaded);
+    if (status == State::Record::unreadable) return std::unexpected(ShaderError::bad_record);
+    if (status == State::Record::malformed) loaded.reset();
+    const std::lock_guard lock(state_->mutex);
+    const auto found = state_->loaded.try_emplace(at, std::move(loaded)).first;
+    return result(found->second);
 }
 
 ShaderKey shader_key(std::span<const uint8_t> code_block) {
@@ -228,7 +353,11 @@ std::expected<const ShaderInfo*, ShaderError> translate_shader(const ShaderPack&
                                                                const void* code) {
     const uint32_t size = code_block_size(control);
     if (!size || size > (64u << 20) || !code) return std::unexpected(ShaderError::bad_control);
-    return pack.find(shader_key({static_cast<const uint8_t*>(code), size}));
+    auto shader = pack.find(shader_key({static_cast<const uint8_t*>(code), size}));
+    if (shader && (*shader)->constant_size &&
+        ((*shader)->constant_offset > size || (*shader)->constant_size > size - (*shader)->constant_offset))
+        return std::unexpected(ShaderError::bad_record);
+    return shader;
 }
 
 std::array<uint8_t, kSupportBufferSize> support_buffer_defaults() {

@@ -63,7 +63,8 @@ Settings and saves
 ------------------
 Settings and saves are kept in ~/.local/share/qilin/@GAME@, with the folder you chose and the
 build's cache of compiled files (build-cache). The game's log is there too.
-TOAD_SAVE_DIR, if set, names another folder for them.
+TOAD_SAVE_DIR (or else QILIN_SAVE_DIR, which the launcher
+sets), if set, names another folder for them.
 
 
 What's in here
@@ -76,7 +77,10 @@ kit/lift, python
                     into C++, and the Python it runs on
 kit/lib, include   the prebuilt rest of the game: its runtime, the renderer,
                     sound, the window and controls (SDL3), the menu (Dear ImGui)
-kit/toolchain    zig, a C++ compiler (Clang) with its C++ library
+kit/bin, gpu, switch
+                    the shader translator (shader_xlate, from Ryubing) and the
+                    scripts that build shaders.pack from your game's shaders
+kit/toolchain       zig, a C++ compiler (Clang) with its C++ library
 kit/files.txt      every file this release holds: the launcher removes from
                     kit and LICENSES whatever it doesn't name (left by an
                     older version unpacked over this one)

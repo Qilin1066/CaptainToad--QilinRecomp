@@ -14,6 +14,21 @@ struct KThread;
 namespace nx::sched {
 
 constexpr uint64_t kNever = UINT64_MAX;
+constexpr uint64_t kTicksPerFrame = 320'000;  // 19.2 MHz at 60 frames per second
+
+constexpr uint64_t next_vsync_tick(uint64_t tick) {
+    const uint64_t previous = tick - tick % kTicksPerFrame;
+    return previous < kNever - kTicksPerFrame ? previous + kTicksPerFrame : kNever;
+}
+
+constexpr uint64_t deadline_from(uint64_t tick, int64_t ns) {
+    if (ns < 0) return kNever;
+    const auto time = uint64_t(ns);
+    const uint64_t ticks = time / 10'000 * 192 + time % 10'000 * 192 / 10'000;
+    const uint64_t wait = ticks ? ticks : 1;
+    // Reserve kNever for untimed waits, even at the end of the finite clock.
+    return tick < kNever && wait < kNever - tick ? tick + wait : kNever - 1;
+}
 
 bool on();
 

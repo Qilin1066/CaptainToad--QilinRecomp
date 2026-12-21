@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <atomic>
 #include <vector>
+#include <iterator>
 #include <map>
 #include <array>
+#include <bit>
 #include <mutex>
 #include <span>
 #include <unordered_map>
@@ -64,6 +66,9 @@ std::atomic<uint64_t> g_next_id{1};
 using TextureKey = std::array<uint64_t, 10>;  // pool, offset, format, target, width, height, depth, levels, samples, flags
 std::mutex g_texture_keys_lock;
 std::map<TextureKey, uint64_t> g_texture_keys;  // -> the texture's id
+// The same memory seen as one shape (a 2D texture and a 2D array of one layer over it, say): -> the texture the
+// renderer was told of first, whose image all of them share.
+std::map<TextureKey, uint64_t> g_texture_images;
 }  // namespace
 
 static void write_tag(uint64_t guest, uint64_t id) {
@@ -105,6 +110,12 @@ uint64_t object_id(uint64_t guest) {
     return guest;
 }
 
+uint64_t render_texture(uint64_t guest) {
+    const uint64_t id = object_id(guest);
+    const auto* t = id ? get<Texture>(id) : nullptr;
+    return t && t->render ? t->render : id;
+}
+
 void destroy(uint64_t guest) {
     std::unique_ptr<Object> gone;  // destroyed outside the lock
     std::unique_lock lk(objects_lock());
@@ -122,11 +133,13 @@ namespace {
 
 std::mutex g_gpu_lock;
 std::map<uint64_t, MemoryPool*> g_pools_by_gpu;  // GPU start -> pool
-uint64_t g_gpu_next = 0x100000000ull;            // NVN GPU addresses are 40-bit; 0 and low values stay invalid
+constexpr uint64_t kGpuLimit = uint64_t{1} << 40;
+uint64_t g_gpu_next = 0x100000000ull;            // 0 and low GPU addresses stay invalid
 
 uint64_t gpu_alloc(uint64_t size) {
     std::lock_guard lk(g_gpu_lock);
     const uint64_t a = g_gpu_next;
+    if (a >= kGpuLimit || size > kGpuLimit - a) return 0;
     g_gpu_next = (a + size + 0x1FFFF) & ~0xFFFFull;  // 64 KiB aligned, a guard gap between pools
     return a;
 }
@@ -153,8 +166,8 @@ const MemoryPool* find_pool(uint64_t guest) {  // objects_lock held
 // objects_lock held. `available`: the bytes from there to the end of the pool or mapping.
 uint64_t host_of(const MemoryPool& p, uint64_t offset, uint64_t* available) {
     if (available) *available = 0;
+    if (offset >= p.size) return 0;
     if (p.memory) {
-        if (offset >= p.size) return 0;
         if (available) *available = p.size - offset;
         return p.memory + offset;
     }
@@ -164,9 +177,19 @@ uint64_t host_of(const MemoryPool& p, uint64_t offset, uint64_t* available) {
     const uint64_t in = offset - it->first;
     if (in >= it->second.size) return 0;
     const MemoryPool* physical = find_pool(it->second.physical);
-    if (!physical || !physical->memory) return 0;
+    if (!physical || !physical->memory || physical->gpu != it->second.physical_gpu) return 0;
     const uint64_t at = it->second.physical_offset + in;
-    if (available) *available = std::min(it->second.size - in, at < physical->size ? physical->size - at : 0);
+    if (at >= physical->size) return 0;
+    if (available) {
+        uint64_t length = it->second.size - in;
+        for (auto next = std::next(it); next != p.mappings.end(); ++next) {
+            const auto& adjacent = next->second;
+            if (next->first != offset + length || adjacent.physical != it->second.physical ||
+                adjacent.physical_gpu != physical->gpu || adjacent.physical_offset != at + length) break;
+            length += adjacent.size;
+        }
+        *available = std::min(length, physical->size - at);
+    }
     return physical->memory + at;
 }
 
@@ -176,7 +199,8 @@ uint64_t pool_host(uint64_t pool, uint64_t offset) {
     std::shared_lock lk(objects_lock());
     const MemoryPool* p = find_pool(pool);
     if (!p) return 0;
-    if (p->memory) return p->memory + offset;
+    // (past the pool's end: nothing, not a host address beyond its memory that uploads would read or write)
+    if (p->memory) return offset <= p->size ? p->memory + offset : 0;
     return host_of(*p, offset, nullptr);
 }
 
@@ -206,12 +230,29 @@ void MemoryPoolInitialize(CPU& c) {  // NVNboolean (NVNmemoryPool*, const NVNmem
     made.memory = driver(c, "nvnMemoryPoolBuilderGetMemory", {builder});
     made.size = driver(c, "nvnMemoryPoolBuilderGetSize", {builder});
     made.flags = uint32_t(driver(c, "nvnMemoryPoolBuilderGetFlags", {builder}));
-    made.gpu = gpu_alloc(made.size);
-    auto& p = make<MemoryPool>(guest, std::move(made));
-    {
-        std::lock_guard lk(g_gpu_lock);
-        g_pools_by_gpu[p.gpu] = &p;
+    if (made.memory && made.size > UINT64_MAX - made.memory) {
+        c.x[0] = 0;
+        return;
     }
+    made.gpu = gpu_alloc(made.size);
+    if (!made.gpu) {
+        log("nvn: GPU address space is full while allocating a %llu-byte pool",
+            static_cast<unsigned long long>(made.size));
+        c.x[0] = 0;
+        return;
+    }
+    MemoryPool* pool = nullptr;
+    {
+        // A pool initialized again without its Finalize: make() frees the old one, whose GPU range must go with it
+        // (it was left pointing at the freed pool, and a GPU address in it read freed memory).
+        std::lock_guard lk(g_gpu_lock);
+        if (const auto* old = get<MemoryPool>(guest))
+            if (const auto it = g_pools_by_gpu.find(old->gpu); it != g_pools_by_gpu.end() && it->second == old)
+                g_pools_by_gpu.erase(it);
+        pool = &make<MemoryPool>(guest, std::move(made));
+        g_pools_by_gpu[pool->gpu] = pool;
+    }
+    auto& p = *pool;
     if (g_trace)
         log("nvn: pool %llx: memory %llx size %llx flags %x gpu %llx", static_cast<unsigned long long>(guest),
             static_cast<unsigned long long>(p.memory), static_cast<unsigned long long>(p.size), p.flags,
@@ -229,6 +270,7 @@ void MemoryPoolFinalize(CPU& c) {
     {
         std::lock_guard lk(g_texture_keys_lock);
         std::erase_if(g_texture_keys, [&](const auto& entry) { return entry.first[0] == c.x[0]; });
+        std::erase_if(g_texture_images, [&](const auto& entry) { return entry.first[0] == c.x[0]; });
     }
     for (uint64_t id : textures) {
         render::destroy_texture(id);
@@ -264,19 +306,61 @@ void MemoryPoolGetFlags(CPU& c) {
 // NVNboolean (NVNmemoryPool* virtualPool, int count, const NVNmappingRequest* requests). A request (0x28 bytes):
 // {NVNmemoryPool* physicalPool; s64 physicalOffset; s64 virtualOffset; u64 size; NVNstorageClass storageClass}; a
 // null physical pool unmaps.
-void MemoryPoolMapVirtual(CPU& c) {
-    auto* v = get<MemoryPool>(c.x[0]);
-    if (v) {
-        std::unique_lock lk(objects_lock());
-        for (uint32_t k = 0; k < uint32_t(c.x[1]); k++) {
-            const uint64_t r = c.x[2] + 0x28ull * k;
-            const uint64_t physical = ld<uint64_t>(r), voff = ld<uint64_t>(r + 16);
-            if (physical)
-                v->mappings[voff] = {physical, ld<uint64_t>(r + 8), ld<uint64_t>(r + 24)};
-            else
-                v->mappings.erase(voff);
+// Update one interval while retaining the portions of existing mappings outside it.
+void replace_mapping(MemoryPool& pool, uint64_t start, const MemoryPool::Mapping& mapping) {
+    const uint64_t end = start + mapping.size;
+    auto first = pool.mappings.upper_bound(start);
+    if (first != pool.mappings.begin()) {
+        const auto previous = std::prev(first);
+        if (previous->second.size > start - previous->first) first = previous;
+    }
+    const auto last = pool.mappings.lower_bound(end);
+    decltype(pool.mappings) replacement;
+    if (first != last) {
+        if (first->first < start) {
+            auto prefix = first->second;
+            prefix.size = start - first->first;
+            replacement.emplace(first->first, prefix);
+        }
+        const auto tail = std::prev(last);
+        if (tail->second.size > end - tail->first) {
+            auto suffix = tail->second;
+            const uint64_t skipped = end - tail->first;
+            suffix.physical_offset += skipped;
+            suffix.size -= skipped;
+            replacement.emplace(end, suffix);
         }
     }
+    if (mapping.physical) replacement.emplace(start, mapping);
+    pool.mappings.erase(first, last);
+    pool.mappings.merge(replacement);
+}
+
+void MemoryPoolMapVirtual(CPU& c) {
+    const uint64_t target = c.x[0], requests = c.x[2];
+    const int32_t count = int32_t(c.x[1]);
+    c.x[0] = 0;
+    if (count < 0 || (count && (!requests || uint64_t(count) > (UINT64_MAX - requests) / 0x28))) return;
+    std::unique_lock lk(objects_lock());
+    const auto entry = objects().find(target);
+    auto* v = entry == objects().end() ? nullptr : as<MemoryPool>(entry->second.get());
+    if (!v || v->memory) return;
+    std::vector<std::pair<uint64_t, MemoryPool::Mapping>> updates;
+    for (int32_t k = 0; k < count; ++k) {
+        const uint64_t r = requests + 0x28ull * uint32_t(k);
+        const uint64_t physical = ld<uint64_t>(r), offset = ld<uint64_t>(r + 8);
+        const uint64_t start = ld<uint64_t>(r + 16), size = ld<uint64_t>(r + 24);
+        if (start > v->size || size > v->size - start) return;
+        if (!size) continue;
+        uint64_t gpu = 0;
+        if (physical) {
+            const auto* backing = find_pool(physical);
+            if (!backing || !backing->memory || offset > backing->size || size > backing->size - offset) return;
+            gpu = backing->gpu;
+        }
+        updates.emplace_back(start, MemoryPool::Mapping{physical, gpu, offset, size});
+    }
+    for (const auto& [start, mapping] : updates) replace_mapping(*v, start, mapping);
     c.x[0] = 1;
 }
 
@@ -284,6 +368,7 @@ void MemoryPoolMapVirtual(CPU& c) {
 // texels (a glyph cache does): the renderer uploads it again.
 void MemoryPoolFlushMappedRange(CPU& c) {  // (NVNmemoryPool*, ptrdiff_t offset, size_t size)
     const uint64_t pool = c.x[0], off = c.x[1], size = c.x[2];
+    if (!size) return;
     std::vector<uint64_t> written;
     {
         std::shared_lock lk(objects_lock());
@@ -291,11 +376,14 @@ void MemoryPoolFlushMappedRange(CPU& c) {  // (NVNmemoryPool*, ptrdiff_t offset,
             for (uint64_t guest : *in_pool) {
                 const auto it = objects().find(guest);
                 const auto* t = it == objects().end() ? nullptr : as<Texture>(it->second.get());
-                if (t && t->offset < off + size && off < t->offset + t->layout.size) written.push_back(guest);
+                if (!t || !t->layout.size) continue;
+                const bool overlaps = t->offset < off ? off - t->offset < t->layout.size : t->offset - off < size;
+                if (overlaps) written.push_back(t->render);
             }
     }
     std::sort(written.begin(), written.end());
-    for (uint64_t guest : written) render::texture_written(guest);
+    written.erase(std::unique(written.begin(), written.end()), written.end());
+    for (uint64_t id : written) render::texture_written(id);
 }
 
 void MemoryPoolInvalidateMappedRange(CPU&) { render::finish(); }  // the CPU reads what the GPU wrote
@@ -351,6 +439,14 @@ render::Dim dim_of(uint32_t target) {
 
 constexpr uint32_t kTextureFlagDisplay = 0x1, kTextureFlagCompressible = 0x8;
 
+// NVNtextureTarget as the memory sees it: an array of one layer is laid out as the texture without layers
+// (1D_ARRAY 3 as 1D 0, 2D_ARRAY 4 as 2D 1).
+uint64_t image_target(uint32_t target, uint32_t depth) {
+    if (depth == 1 && target == 3) return 0;
+    if (depth == 1 && target == 4) return 1;
+    return target;
+}
+
 void announce(uint64_t guest, const Texture& t, bool window) {
     render::TextureDesc d;
     d.nvn_format = t.layout.format;
@@ -392,9 +488,20 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
             return;
         }
         guest = texture_id(key);
+        // The same memory as another texture of the same shape but another target (agl draws its scene colour
+        // into a 2D array of one layer and reads it back as a 2D texture): on the console those are the same
+        // texels, so here they are the same image; else what one is drawn into the other never sees.
+        TextureKey image = key;
+        image[3] = image_target(t.layout.target, t.layout.depth);
+        const auto shared = g_texture_images.find(image);
+        const auto* other = shared != g_texture_images.end() ? get<Texture>(shared->second) : nullptr;
+        t.render = other ? shared->second : guest;
         make<Texture>(guest, t);
         g_texture_keys[key] = guest;
-        announce(guest, t, false);  // (before another thread can find it and record commands that use it)
+        if (!other) {
+            g_texture_images[image] = guest;
+            announce(guest, t, false);  // (before another thread can find it and record commands that use it)
+        }
     }
     write_tag(object, guest);
     if (g_trace)
@@ -430,18 +537,33 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
     const uint32_t ew = (uint32_t(r[3]) + fb.width - 1) / fb.width, eh = (uint32_t(r[4]) + fb.height - 1) / fb.height;
     const uint64_t row = uint64_t(ew) * fb.bytes;
     const uint64_t row_pitch = row_stride ? row_stride : row;
-    const uint64_t slice_pitch = image_stride ? image_stride : row_pitch * eh;
+    if (!row || row > SIZE_MAX || row_pitch < row || eh - 1 > (SIZE_MAX - row) / row_pitch) return false;
+    const uint64_t image_bytes = row_pitch * (eh - 1) + row;
+    uint64_t slice_pitch = image_stride;
+    const uint32_t slices = uint32_t(r[5]);
+    if (slices > 1) {
+        if (!slice_pitch) {
+            if (eh > SIZE_MAX / row_pitch) return false;
+            slice_pitch = row_pitch * eh;
+        }
+        if (slice_pitch < image_bytes || slices - 1 > (SIZE_MAX - image_bytes) / slice_pitch) return false;
+    }
     auto* mem = reinterpret_cast<uint8_t*>(t->memory);
     auto* lin = reinterpret_cast<uint8_t*>(data);
     if (t->layout.stride) {  // pitch linear: one level, rows `stride` apart
-        const uint32_t rows = (t->layout.height + fb.height - 1) / fb.height;
-        const uint32_t cols = (t->layout.width + fb.width - 1) / fb.width;
+        const uint64_t rows = (uint64_t(t->layout.height) + fb.height - 1) / fb.height;
+        const uint64_t cols = (uint64_t(t->layout.width) + fb.width - 1) / fb.width;
         const uint32_t ex = uint32_t(r[0]) / fb.width, ey = uint32_t(r[1]) / fb.height;
-        if (level || ex + ew > cols || ey + eh > rows || uint32_t(r[2]) + uint32_t(r[5]) > t->layout.depth) return false;
-        for (uint32_t z = 0; z < uint32_t(r[5]); z++)
+        if (level || uint64_t(ex) + ew > cols || uint64_t(ey) + eh > rows ||
+            uint64_t(r[2]) + slices > t->layout.depth) return false;
+        const uint64_t col = uint64_t(ex) * fb.bytes;
+        const uint64_t stride = t->layout.stride;
+        if (col > stride || row > stride - col || col + row > t->layout.size) return false;
+        const uint64_t last_row = (uint64_t(r[2]) + slices - 1) * rows + ey + eh - 1;
+        if (last_row > (t->layout.size - col - row) / stride) return false;
+        for (uint32_t z = 0; z < slices; z++)
             for (uint32_t y = 0; y < eh; y++) {
-                const uint64_t at = (uint64_t(uint32_t(r[2]) + z) * rows + ey + y) * t->layout.stride + uint64_t(ex) * fb.bytes;
-                if (at + row > t->layout.size) return false;
+                const uint64_t at = ((uint64_t(r[2]) + z) * rows + ey + y) * stride + col;
                 uint8_t* l = lin + z * slice_pitch + y * row_pitch;
                 if (write) std::memcpy(mem + at, l, row);
                 else std::memcpy(l, mem + at, row);
@@ -465,9 +587,9 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
     const gpu::LevelLayout& l = layout.levels[level];
     const gpu::Box box{uint32_t(r[0]) / fb.width, uint32_t(r[1]) / fb.height, is3d ? uint32_t(r[2]) : 0, ew, eh,
                        is3d ? uint32_t(r[5]) : 1};
-    const uint32_t first_layer = is3d ? 0 : view.base_layer + uint32_t(r[2]);
-    const uint32_t layers = is3d ? 1 : uint32_t(r[5]);
-    if (uint64_t(first_layer) + layers > layout.layers) return false;
+    const uint64_t first_layer = is3d ? 0 : uint64_t(view.base_layer) + uint32_t(r[2]);
+    const uint32_t layers = is3d ? 1 : slices;
+    if (first_layer + layers > layout.layers) return false;
     for (uint32_t k = 0; k < layers; k++) {
         const uint64_t at = (first_layer + k) * layout.tiled_layer_stride + l.tiled_offset;
         uint8_t* linear = lin + k * slice_pitch;
@@ -484,13 +606,14 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
 
 template <bool Strided>
 void TextureWriteTexels(CPU& c) {
-    if (!copy_texels(c, true, Strided ? c.x[4] : 0, Strided ? c.x[5] : 0)) {
+    if (copy_texels(c, true, Strided ? c.x[4] : 0, Strided ? c.x[5] : 0)) {
+        render::texture_written(render_texture(c.x[0]));
+    } else {
         static std::atomic<uint32_t> logged{0};
         if (logged++ < 8)
             log("nvn: WriteTexels into %llx not done (format, region or layout not handled)",
                 static_cast<unsigned long long>(c.x[0]));
     }
-    render::texture_written(object_id(c.x[0]));
 }
 
 template <bool Strided>
@@ -551,7 +674,7 @@ void TexturePoolRegister(CPU& c) {
         std::unique_lock lk(objects_lock());
         d->textures[id] = texture;
     }
-    render::register_texture(pool, id, texture, view);
+    render::register_texture(pool, id, render_texture(c.x[2]), view);
 }
 
 void DescriptorPoolGetMemoryPool(CPU& c) {
@@ -604,16 +727,49 @@ struct Sampler : Object {
     render::SamplerDesc desc;
 };
 
+// An NVNsampler's bytes are what it samples with, as the driver's are: agl's sampler table finds a sampler it has
+// registered by a hash of bytes 8 to 0x60 and nvnSamplerCompare, and registers it again in a free slot when that
+// misses. So the same state is the same object (its id, in the tag's second word) and the same bytes after the tag
+// (the state's words, then zeros), whatever the struct held before; else every sampler made again (some 140 a
+// frame) took a new slot, the slots went round in a few frames, and a slot a material still drew with was given to
+// another sampler (the environment's mip-level sampler: the scene lost its ambient light for a while).
+constexpr uint64_t kSamplerBytes = 0x60, kSamplerTag = 16;
+using SamplerWords = std::array<uint32_t, 16>;
+SamplerWords sampler_words(const render::SamplerDesc& d) {
+    const auto bits = [](float f) { return std::bit_cast<uint32_t>(f); };
+    return {d.min_filter, d.mag_filter, d.wrap_s, d.wrap_t, d.wrap_r, d.compare_mode, d.compare_func, d.reduction,
+            bits(d.min_lod), bits(d.max_lod), bits(d.lod_bias), bits(d.max_anisotropy), bits(d.border[0]),
+            bits(d.border[1]), bits(d.border[2]), bits(d.border[3])};
+}
+std::mutex g_sampler_ids_lock;
+std::map<SamplerWords, uint64_t> g_sampler_ids;  // -> the object with that state
+
 void SamplerInitialize(CPU& c) {  // NVNboolean (NVNsampler*, const NVNsamplerBuilder*)
     const uint64_t object = c.x[0];
     const render::SamplerDesc desc = read_sampler_builder(c, c.x[1]);
-    Sampler s;
-    s.desc = desc;
-    make<Sampler>(tag_object(object), std::move(s));
+    const SamplerWords words = sampler_words(desc);
+    {
+        std::lock_guard lk(g_sampler_ids_lock);
+        const auto it = g_sampler_ids.find(words);
+        if (it != g_sampler_ids.end() && get<Sampler>(it->second)) {
+            write_tag(object, it->second);
+        } else {
+            Sampler s;
+            s.desc = desc;
+            const uint64_t id = tag_object(object);
+            make<Sampler>(id, std::move(s));
+            g_sampler_ids[words] = id;
+        }
+    }
+    static_assert(kSamplerTag + sizeof(SamplerWords) <= kSamplerBytes);
+    for (size_t k = 0; k < words.size(); ++k) st<uint32_t>(object + kSamplerTag + 4 * k, words[k]);
+    for (uint64_t at = kSamplerTag + sizeof(SamplerWords); at < kSamplerBytes; at += 4) st<uint32_t>(object + at, 0);
     c.x[0] = 1;
 }
 
-void SamplerFinalize(CPU& c) { destroy(object_id(c.x[0])); }
+// One object stands for every sampler with its state (copies of the struct carry its id too), so finalizing one of
+// them frees nothing; there are as many objects as states the game uses.
+void SamplerFinalize(CPU&) {}
 
 render::SamplerDesc sampler_desc(uint64_t guest) {
     const auto* s = get<Sampler>(object_id(guest));

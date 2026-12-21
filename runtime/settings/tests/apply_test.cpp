@@ -66,6 +66,8 @@ int main() {
     hooks.operation_mode = [&](bool h) { handheld = h, ++modes; };
     hooks.volume = [&](unsigned percent, bool muted) { volumes.push_back({percent, muted}); };
     hooks.language = [&](const std::string& code) { languages.push_back(code); };
+    std::vector<std::pair<std::string, unsigned>> outputs;
+    hooks.sound_output = [&](const std::string& device, unsigned ms) { outputs.push_back({device, ms}); };
     hooks.host = [&](const Settings& s) {
         host_seen = s, ++host_calls;
         check(applied() == s, "a hook may ask for applied() (no deadlock), and sees the new settings");
@@ -84,6 +86,7 @@ int main() {
     s.field_of_view = 120;
     s.hud = Hud::centre, s.shadow_resolution = 200;
     s.mouse_camera = true, s.mouse_sensitivity = 200;
+    s.camera_stick_sensitivity = 125, s.invert_camera_y = true;
     s.mode = Mode::docked;
     s.stick_pointer = false, s.pointer_toggle = kCtlMinus, s.pointer_touch = kCtlZR, s.pointer_speed = 150;
     s.mouse_gyro = false, s.gyro_sensitivity = 40;
@@ -101,6 +104,8 @@ int main() {
     check(near(g_game.fov_scale, 1.2), "field of view 120%");
     check(g_game.hud == nx::game::HudPlace::centre && g_game.shadow_scale == 2, "HUD centred, shadows twice");
     check(g_game.mouse_camera && near(g_game.mouse_counts_full, 20.0), "mouse camera at 200%");
+    check(near(g_game.camera_stick_gain, 1.25) && !g_game.invert_camera_x && g_game.invert_camera_y,
+          "camera sensitivity and inversion reach the engine independently");
     check(g_game.fast_forward, "fast forward left as the engine had it");
 
     check(g_hid_sets == 1, "the input library is told once");
@@ -117,7 +122,18 @@ int main() {
     check(volumes.size() == 1 && volumes.back() == std::make_pair(70u, false), "the volume");
     check(host_calls == 1 && host_seen == s, "the window's hook");
 
-    // ---- a change: live settings go out, the mode and the channels wait for the next start
+    check(outputs.empty(), "the sound output isn't reopened at the start (the program opens it)");
+    set_focused(false);
+    set_focused(true);
+    check(volumes.size() == 1, "without mute-on-focus-loss, focus events leave the volume alone");
+    Settings startup_only = s;
+    startup_only.channels = Channels::stereo;
+    startup_only.language = "ja";
+    apply_settings(startup_only, Apply::change);
+    check(g_game_sets == 1 && g_hid_sets == 1 && host_calls == 1 && volumes.size() == 1,
+          "a change limited to restart-only settings has no live side effects");
+
+    // ---- a change: live settings go out (the mode too: the console undocked), the channels wait
     Settings c = s;
     c.frame_rate = FrameCap::unlocked;
     c.mode = Mode::handheld;
@@ -125,17 +141,28 @@ int main() {
     c.volume = 20;
     c.mute_unfocused = true;
     c.language = "ja";
+    c.hud = Hud::edges;
+    c.sound_device = "Headphones";
+    c.sound_latency_ms = 60;
     apply_settings(c, Apply::change);
+    check(g_game.hud == nx::game::HudPlace::edges, "a change of HUD goes out");
+    check(outputs.size() == 1 && outputs[0].first == "Headphones" && outputs[0].second == 60u,
+          "a change of sound device and latency goes out");
     check(languages.size() == 1 && applied().language == "de", "a change of language waits for the next start");
     check(g_game.frame_rate == kUnlockedFps, "a change of frame rate goes out");
-    check(!g_hid.handheld, "a change of mode waits for the next start (the input library stays docked)");
-    check(modes == 1, "the core isn't told of a mode change");
+    check(g_hid.handheld, "a change of mode goes out to the input library");
+    check(modes == 2 && handheld, "the core is told of a mode change (it tells the game)");
     check(g_channel_sets == 1 && g_channels == 6, "a change of channels waits for the next start");
-    check(applied().mode == Mode::docked && applied().channels == Channels::surround, "applied() says what is in effect");
+    check(applied().mode == Mode::handheld && applied().channels == Channels::surround, "applied() says what is in effect");
     check(volumes.back() == std::make_pair(20u, false), "the new volume, focused");
     const std::vector<std::string> later = restart_needed(s, c);
-    check(later.size() == 3 && later[0] == "Console mode" && later[1] == "Language" && later[2] == "Speakers",
-          "the menu is told what waits");
+    check(later.size() == 2 && later[0] == "Language" && later[1] == "Speakers", "the menu is told what waits");
+    Settings v = s;
+    v.aspect = Aspect::r32_9, v.internal_scale = 300, v.gpu = "Other";
+    const std::vector<std::string> later2 = restart_needed(s, v);
+    check(later2.size() == 3 && later2[0] == "Aspect ratio" && later2[1] == "Internal resolution" &&
+              later2[2] == "Graphics device",
+          "the frame buffers' shape and size and the device wait");
     check(restart_needed(s, s).empty(), "nothing waits when nothing changed");
 
     // ---- the focus: muted while away, with mute_unfocused
@@ -149,6 +176,7 @@ int main() {
 
     // ---- the window: auto aspect and auto resolution follow it
     Settings w = c;
+    w.mode = Mode::docked;  // (auto resolution from the docked 1080)
     w.aspect = Aspect::window;
     w.internal_scale = 0;
     apply_settings(w, Apply::change);
@@ -156,20 +184,51 @@ int main() {
     const int sets = g_game_sets;
     set_window(3440, 1440);
     check(g_game_sets == sets + 1, "a window change tells the engine again");
-    check(near(g_game.display_aspect, 3440.0 / 1440.0) && near(g_game.render_scale, 1.25), "the window's shape and height");
+    check(near(g_game.display_aspect, 3440.0 / 1440.0), "the window's shape");
+    // Known, the frame buffer is the picture's size times the factor: auto is the display's own (x1 of 1440 lines).
+    check(g_game.picture_height == 1440 && near(g_game.render_scale, 1.0), "the picture's lines, auto: x1");
+    check(g_game.whole_factor == (w.scaling == qilin::host::Scaling::integer), "whole factors for integer scaling");
+    set_window(3440, 1440);
+    check(g_game_sets == sets + 1, "duplicate window dimensions don't repeat the resize");
     set_window(0, 0);
-    check(g_game_sets == sets + 1 && near(g_game.render_scale, 1.25), "a minimised window changes nothing");
+    check(g_game_sets == sets + 1 && g_game.picture_height == 1440, "a minimised window changes nothing");
     w.aspect = Aspect::r16_9;
     w.internal_scale = 100;
     apply_settings(w, Apply::change);
-    const int fixed = g_game_sets;
     set_window(1920, 1080);
-    check(g_game_sets == fixed, "fixed aspect and resolution: the window's size doesn't matter");
-    check(g_game.display_aspect == 0.0f && near(g_game.render_scale, 1.0), "16:9 at 100%");
+    check(g_game.display_aspect == 0.0f && near(g_game.render_scale, 1.0) && g_game.picture_height == 1080,
+          "16:9 at 100% on 1920x1080: the display's own");
+    w.internal_scale = 300;
+    apply_settings(w, Apply::change);
+    set_window(2560, 1440);
+    check(g_game.picture_height == 1440 && near(g_game.render_scale, 3.0), "300% of a 2560x1440 picture: x3");
+    check(g_game.largest_image == 0, "the graphics card's largest image: not known yet");
+    const int before_largest = g_game_sets;
+    set_largest_image(8192);
+    check(g_game_sets == before_largest + 1 && g_game.largest_image == 8192, "the card's largest image reaches the engine");
+    set_largest_image(8192);
+    check(g_game_sets == before_largest + 1, "the same graphics limit doesn't reapply the settings");
+    apply_settings(w, Apply::change);
+    check(g_game.largest_image == 8192, "and stays with later settings");
+    w.internal_scale = 100;
+    apply_settings(w, Apply::change);
+    // A wide preset takes the window's exact shape when it is within 3% of it (a 3440x1440 display at 21:9).
+    w.aspect = Aspect::r21_9;
+    apply_settings(w, Apply::change);
+    set_window(3440, 1440);
+    check(near(g_game.display_aspect, 3440.0 / 1440.0), "21:9 on a 3440x1440 window: the window's own shape");
+    set_window(2560, 1080);
+    check(near(g_game.display_aspect, 2560.0 / 1080.0), "21:9 on a 2560x1080 window: the window's own shape");
+    set_window(1920, 1080);
+    check(near(g_game.display_aspect, 21.0 / 9.0), "21:9 on a 16:9 window: the preset");
+    w.aspect = Aspect::r32_9;
+    apply_settings(w, Apply::change);
+    set_window(5120, 1440);
+    check(near(g_game.display_aspect, 32.0 / 9.0), "32:9 on a 5120x1440 window");
 
     // ---- a startup apply again (the game restarted): everything goes out
     apply_settings(c, Apply::startup);
-    check(modes == 2 && handheld && g_hid.handheld, "at a start the mode goes out");
+    check(modes == 4 && handheld && g_hid.handheld, "at a start the mode goes out");
     check(g_channels == 2, "at a start the channels go out");
     check(languages.size() == 2 && languages[1] == "ja", "at a start the language goes out");
 

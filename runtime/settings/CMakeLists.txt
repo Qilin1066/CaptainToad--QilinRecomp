@@ -18,8 +18,10 @@ foreach(lib toad_game toad_audio)
 endforeach()
 
 if(TARGET qilin_imgui AND TARGET qilin_host)
+    find_package(Threads REQUIRED)
     add_library(toad_settings_menu STATIC src/menu.cpp)
-    target_link_libraries(toad_settings_menu PUBLIC toad_settings_apply qilin_host PRIVATE qilin_imgui SDL3::SDL3-static qilin_warnings)
+    target_link_libraries(toad_settings_menu PUBLIC toad_settings_apply qilin_host toad_save
+                          PRIVATE qilin_imgui SDL3::SDL3-static qilin_warnings Threads::Threads)
     if(NOT MSVC)
         # Vulkan structures are written {sType} with the rest zeroed: the idiom, not a mistake.
         set_source_files_properties(src/menu.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)

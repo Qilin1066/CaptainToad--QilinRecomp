@@ -36,7 +36,7 @@ struct IpcCtx {
     template <typename T>
     T arg(size_t off) const {
         T v{};
-        if (off + sizeof(T) <= in_size) std::memcpy(&v, in + off, sizeof(T));
+        if (in && off <= in_size && sizeof(T) <= in_size - off) std::memcpy(&v, in + off, sizeof(T));
         return v;
     }
     template <typename T>

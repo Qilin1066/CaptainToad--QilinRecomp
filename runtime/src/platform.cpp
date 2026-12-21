@@ -2,13 +2,19 @@
 #include "platform.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <iterator>
 #include <cstdlib>
+#include <cstring>
+#include <system_error>
 #include <thread>
 
 #include <nx/runtime.h>
 #include <qilin/path.hpp>
+
+#include "layout.hpp"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -26,6 +32,9 @@
 #include <ucontext.h>  // (Darwin: ucontext_t comes with signal.h)
 #endif
 #include <sys/mman.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__) || defined(__ANDROID__)
@@ -36,11 +45,213 @@
 
 namespace nx::plat {
 
+namespace {
+void (*guest_exit_cleanup)() = nullptr;
+
+bool readable_file_range(FILE* file, int64_t offset, const void* buffer, uint64_t bytes, std::error_code* error) {
+    if (error) error->clear();
+    if (file && offset >= 0 && (!bytes || buffer) && bytes <= SIZE_MAX &&
+        bytes <= uint64_t(INT64_MAX - offset)) return true;
+    if (error) *error = std::make_error_code(std::errc::invalid_argument);
+    return false;
+}
+}  // namespace
+
+void set_guest_exit_cleanup(void (*cleanup)()) { guest_exit_cleanup = cleanup; }
+
+void exit_guest() {
+    if (guest_exit_cleanup) guest_exit_cleanup();
+    exit_process(0);
+}
+
+// Room for the fault handler once a thread's stack has overflowed (deep recursion in the game's code): without it
+// the report of the overflow overflows again and the game ends with nothing in its log. Each thread start_thread
+// starts, and the thread that sets the handler.
+void prepare_fault_stack() {
+#if defined(_WIN32)
+    ULONG reserve = 64u << 10;
+    SetThreadStackGuarantee(&reserve);
+#else
+    struct AltStack {
+        stack_t s{};
+        AltStack() {
+            s.ss_size = 64u << 10;
+            s.ss_sp = std::malloc(s.ss_size);
+            if (s.ss_sp && sigaltstack(&s, nullptr) != 0) std::free(s.ss_sp), s.ss_sp = nullptr;
+        }
+        ~AltStack() {
+            if (!s.ss_sp) return;
+            stack_t off{};
+            off.ss_flags = SS_DISABLE;
+            sigaltstack(&off, nullptr);
+            std::free(s.ss_sp);
+        }
+    };
+    thread_local AltStack stack;
+    (void)stack;
+#endif
+}
+
 #if defined(_WIN32)
 
 bool reserve(uint64_t addr, uint64_t size) {
     void* p = VirtualAlloc(reinterpret_cast<void*>(addr), size, MEM_RESERVE, PAGE_NOACCESS);
-    return p == reinterpret_cast<void*>(addr);
+    if (p == reinterpret_cast<void*>(addr)) return p != nullptr;
+    if (p) VirtualFree(p, 0, MEM_RELEASE);
+    return false;
+}
+
+// VirtualQuery: every allocation (reserved or committed) in [lo, hi); the tag is its type (MEM_IMAGE, MEM_MAPPED,
+// MEM_PRIVATE), the protection that of its first pages.
+std::string mappings(uint64_t lo, uint64_t hi) {
+    std::string out;
+    uint64_t at = lo;
+    while (at < hi) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof info) != sizeof info) break;
+        const uint64_t start = reinterpret_cast<uint64_t>(info.BaseAddress), end = start + info.RegionSize;
+        if (end <= at) break;
+        if (info.State != MEM_FREE) {
+            char line[128];
+            std::snprintf(line, sizeof line, "  mapped %#llx..%#llx tag %#lx protection %#lx\n",
+                          static_cast<unsigned long long>(start), static_cast<unsigned long long>(end),
+                          static_cast<unsigned long>(info.Type), static_cast<unsigned long>(info.Protect));
+            out += line;
+        }
+        at = end;
+    }
+    return out;
+}
+
+void release(uint64_t addr, uint64_t size) {
+    (void)size;  // (MEM_RELEASE: the whole reservation, size 0)
+    VirtualFree(reinterpret_cast<void*>(addr), 0, MEM_RELEASE);
+}
+
+namespace {
+std::string utf8_of(const wchar_t* text) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(size_t(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), n, nullptr, nullptr);
+    out.resize(size_t(n - 1));
+    return out;
+}
+
+// The program's own path (C:\...\captaintoad.exe).
+std::wstring program_path() {
+    std::wstring path(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+    path.resize(n < path.size() ? n : 0);
+    return path;
+}
+
+// Where the program's file asks to be loaded (its header's ImageBase, read from the file: the loaded copy's header
+// may be rewritten when Windows moves it); 0 when it can't be read. `dynamic`: the program was built with ASLR.
+uint64_t preferred_base(const std::wstring& path, bool& dynamic) {
+    const HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    uint8_t head[4096] = {};
+    DWORD got = 0;
+    const bool read = ReadFile(f, head, sizeof head, &got, nullptr) != 0;
+    CloseHandle(f);
+    if (!read || got < sizeof(IMAGE_DOS_HEADER)) return 0;
+    IMAGE_DOS_HEADER dos{};
+    std::memcpy(&dos, head, sizeof dos);
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 ||
+        size_t(dos.e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > got)
+        return 0;
+    IMAGE_NT_HEADERS64 nt{};
+    std::memcpy(&nt, head + dos.e_lfanew, sizeof nt);
+    if (nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return 0;
+    dynamic = (nt.OptionalHeader.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) != 0;
+    return nt.OptionalHeader.ImageBase;
+}
+}  // namespace
+
+// Whole allocations (VirtualQuery's regions joined by allocation base): a program or library by its path, other
+// memory by its kind.
+std::vector<Mapped> mapped(uint64_t lo, uint64_t hi) {
+    std::vector<Mapped> out;
+    uint64_t at = lo;
+    while (at < hi) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof info) != sizeof info) break;
+        const uint64_t start = reinterpret_cast<uint64_t>(info.BaseAddress), end = start + info.RegionSize;
+        if (end <= at) break;
+        at = end;
+        if (info.State == MEM_FREE) continue;
+        const uint64_t base = reinterpret_cast<uint64_t>(info.AllocationBase);
+        if (!out.empty() && out.back().end == start && out.back().start == base) {
+            out.back().end = end;
+            continue;
+        }
+        std::string what;
+        if (info.Type == MEM_IMAGE) {
+            wchar_t path[1024] = {};
+            if (GetModuleFileNameW(reinterpret_cast<HMODULE>(info.AllocationBase), path, DWORD(std::size(path))))
+                what = utf8_of(path);
+            if (what.empty()) what = "(a program or library)";
+        } else {
+            what = info.Type == MEM_MAPPED ? "(a mapped file or shared memory)" : "(the process's own memory)";
+        }
+        out.push_back({base < start ? base : start, end, std::move(what)});
+    }
+    return out;
+}
+
+uint64_t address_top() {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const uint64_t highest = reinterpret_cast<uint64_t>(info.lpMaximumApplicationAddress);
+    uint64_t top = 1;
+    while (top && top <= highest) top <<= 1;
+    return top;
+}
+
+// Exploit protection's "Force randomization for images" (Mandatory ASLR) relocates a program built without ASLR, as
+// the game is (CMakeLists.txt, toad_fixed_base), and turns on bottom-up randomization for it: its thread stacks and
+// heaps then land anywhere in the first TiB, where the guest's ranges go.
+std::string address_space_advice(bool failed) {
+    const std::wstring path = program_path();
+    // A program built with ASLR is moved, and its memory randomized, by its own choice: not Exploit protection's.
+    bool dynamic = false;
+    const uint64_t preferred = preferred_base(path, dynamic);
+    const bool moved = !dynamic && preferred && preferred != reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+    // GetProcessMitigationPolicy (Windows 8 and later; MinGW's headers declare it only for a newer _WIN32_WINNT than
+    // theirs), ProcessASLRPolicy (1): PROCESS_MITIGATION_ASLR_POLICY's flags, bit 0 EnableBottomUpRandomization and
+    // bit 1 EnableForceRelocateImages. Neither is on for a program built without ASLR unless Exploit protection says.
+    bool forced = false;
+    using GetPolicy = BOOL(WINAPI*)(HANDLE, int, void*, SIZE_T);
+    GetPolicy get_policy = nullptr;
+    if (const HMODULE kernel = GetModuleHandleW(L"kernel32.dll")) {
+        const FARPROC found = GetProcAddress(kernel, "GetProcessMitigationPolicy");
+        static_assert(sizeof get_policy == sizeof found);
+        std::memcpy(&get_policy, &found, sizeof get_policy);  // (no cast between unrelated function types)
+    }
+    DWORD aslr = 0;
+    if (!dynamic && get_policy && get_policy(GetCurrentProcess(), 1, &aslr, sizeof aslr)) forced = (aslr & 3) != 0;
+    std::string exe = utf8_of(path.c_str());
+    if (const size_t slash = exe.find_last_of("\\/"); slash != std::string::npos) exe.erase(0, slash + 1);
+    if (exe.empty()) exe = "the game's program";
+    const std::string where =
+        "In Windows Security, open App & browser control > Exploit protection settings > Program settings, add " + exe +
+        " (Add program to customize > By program name), and set \"Force randomization for images (Mandatory ASLR)\" and "
+        "\"Randomize memory allocations (Bottom-up ASLR)\" to Off there, with \"Override system settings\" ticked. Then "
+        "start the game again.";
+    if (moved || forced) {
+        if (!failed)
+            return "Windows' Exploit protection moves " + exe +
+                   " in memory (Mandatory ASLR); the game's memory was placed all the same, but should the game stop "
+                   "at start: " + where;
+        return "Windows' Exploit protection moves " + exe +
+               " in memory (\"Force randomization for images (Mandatory ASLR)\" is on for it), which scatters its own "
+               "memory over the addresses the game needs. " + where;
+    }
+    if (!failed) return {};
+    return "If Windows' Exploit protection has \"Force randomization for images (Mandatory ASLR)\" or \"Randomize "
+           "memory allocations (Bottom-up ASLR)\" on for every program, add an exception for " + exe + ". " + where;
 }
 
 bool commit(uint64_t addr, uint64_t size) {
@@ -66,15 +277,25 @@ struct Start {
 DWORD WINAPI thread_entry(LPVOID p) {
     Start s = *static_cast<Start*>(p);
     delete static_cast<Start*>(p);
+    prepare_fault_stack();
     s.fn(s.arg);
     return 0;
 }
 }  // namespace
 
 void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
-    HANDLE h = CreateThread(nullptr, stack_size, thread_entry, new Start{fn, arg}, STACK_SIZE_PARAM_IS_A_RESERVATION,
-                            nullptr);
-    if (h) CloseHandle(h);
+    Start* start = new Start{fn, arg};
+    HANDLE h = CreateThread(nullptr, stack_size, thread_entry, start, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (!h) {
+        // Not passed over: a guest thread that never starts leaves the game waiting on it for good (a black or
+        // frozen window with nothing in the log).
+        const DWORD error = GetLastError();
+        delete start;
+        nx::fatal("can't start a thread (a %zu MB stack): %s (Windows error %lu); close other programs and start the "
+                  "game again", stack_size >> 20, std::system_category().message(int(error)).c_str(),
+                  static_cast<unsigned long>(error));
+    }
+    CloseHandle(h);
 }
 
 void exit_thread() { ExitThread(0); }
@@ -86,9 +307,12 @@ void exit_process(int code) {
 }
 
 void set_thread_name(const char* name) {
-    wchar_t w[64] = {};
-    for (size_t k = 0; name[k] && k + 1 < std::size(w); k++) w[k] = wchar_t(static_cast<unsigned char>(name[k]));
-    SetThreadDescription(GetCurrentThread(), w);
+    if (!name) return;
+    const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, nullptr, 0);
+    if (!count) return;
+    std::wstring wide(static_cast<size_t>(count), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide.data(), count))
+        SetThreadDescription(GetCurrentThread(), wide.c_str());
 }
 
 int64_t current_thread_id() { return int64_t(GetCurrentThreadId()); }
@@ -98,8 +322,21 @@ FILE* fopen_utf8(const std::string& path, const char* mode) {
     return _wfopen(qilin::native_path(path).c_str(), m.c_str());
 }
 
-uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size) {
-    HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f)));
+uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size, std::error_code* error) {
+    if (!readable_file_range(f, offset, buffer, size, error) || !size) return 0;
+    struct FileLock {
+        FILE* file;
+        explicit FileLock(FILE* input) : file(input) { _lock_file(file); }
+        ~FileLock() { _unlock_file(file); }
+    } lock(f);
+    const HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f)));
+    // Reads on a synchronous Windows handle can move its cursor even with
+    // an explicit offset. Preserve the position used by any buffered reads.
+    LARGE_INTEGER previous{};
+    if (!SetFilePointerEx(h, LARGE_INTEGER{}, &previous, FILE_CURRENT)) {
+        if (error) error->assign(static_cast<int>(GetLastError()), std::system_category());
+        return 0;
+    }
     uint64_t done = 0;
     while (done < size) {
         OVERLAPPED o{};
@@ -107,13 +344,21 @@ uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size) {
         o.Offset = DWORD(at);
         o.OffsetHigh = DWORD(at >> 32);
         DWORD chunk = DWORD(std::min<uint64_t>(size - done, 1u << 30)), got = 0;
-        if (!ReadFile(h, static_cast<uint8_t*>(buffer) + done, chunk, &got, &o) || got == 0) break;
+        if (!ReadFile(h, static_cast<uint8_t*>(buffer) + done, chunk, &got, &o)) {
+            const DWORD code = GetLastError();
+            if (error && code != ERROR_HANDLE_EOF) error->assign(static_cast<int>(code), std::system_category());
+            break;
+        }
+        if (got == 0) break;
         done += got;
     }
+    if (!SetFilePointerEx(h, previous, nullptr, FILE_BEGIN) && error && !*error)
+        error->assign(static_cast<int>(GetLastError()), std::system_category());
     return done;
 }
 
 int64_t file_size(FILE* f) {
+    if (!f) return -1;
     LARGE_INTEGER s{};
     if (!GetFileSizeEx(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f))), &s)) return -1;
     return s.QuadPart;
@@ -129,14 +374,17 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
         return EXCEPTION_CONTINUE_SEARCH;
     const uint64_t address =
         e->ExceptionRecord->NumberParameters >= 2 ? uint64_t(e->ExceptionRecord->ExceptionInformation[1]) : 0;
-    if (g_fault) g_fault(address, uint64_t(reinterpret_cast<uintptr_t>(e->ExceptionRecord->ExceptionAddress)));
+    if (g_fault) g_fault(address, uint64_t(reinterpret_cast<uintptr_t>(e->ExceptionRecord->ExceptionAddress)), code);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 }  // namespace
 
 void set_fault_handler(FaultFn fn) {
     g_fault = fn;
-    AddVectoredExceptionHandler(0, on_exception);
+    // The last chance, not a vectored handler: those see every first-chance exception in the process, so one a
+    // graphics driver or a system library raises and handles itself ended the game as a "FAULT".
+    SetUnhandledExceptionFilter(on_exception);
+    prepare_fault_stack();
 }
 
 void log_line(const char* line) {
@@ -149,6 +397,41 @@ void log_line(const char* line) {
 
 #else  // POSIX
 
+#if defined(__APPLE__)
+// mmap's address is only a hint on Darwin (no MAP_FIXED_NOREPLACE), and macOS 26 was found not to honour it where
+// macOS 15 did: vm_allocate's fixed flag maps there or fails, and never over a mapping already there.
+bool reserve(uint64_t addr, uint64_t size) {
+    vm_address_t at = addr;
+    const kern_return_t kr = vm_allocate(mach_task_self(), &at, size, VM_FLAGS_FIXED);
+    if (kr != KERN_SUCCESS) {
+        std::fprintf(stderr, "reserve %#llx (+%#llx): %s\n", static_cast<unsigned long long>(addr),
+                     static_cast<unsigned long long>(size), mach_error_string(kr));
+        // What is in the way: the mappings from the range's start to its end (or the first one past it).
+        vm_address_t at_or_after = addr;
+        for (int i = 0; i < 8 && at_or_after < addr + size; ++i) {
+            vm_size_t region = 0;
+            vm_region_extended_info_data_t info{};
+            mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+            mach_port_t object = MACH_PORT_NULL;
+            if (vm_region_64(mach_task_self(), &at_or_after, &region, VM_REGION_EXTENDED_INFO,
+                             reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS) {
+                std::fprintf(stderr, "  nothing mapped from there on\n");
+                break;
+            }
+            std::fprintf(stderr, "  mapped: %#llx..%#llx tag %u protection %d\n",
+                         static_cast<unsigned long long>(at_or_after),
+                         static_cast<unsigned long long>(at_or_after + region), info.user_tag, info.protection);
+            at_or_after += region;
+        }
+        return false;
+    }
+    if (mprotect(reinterpret_cast<void*>(addr), size, PROT_NONE) != 0) {  // reserved: no access until committed
+        vm_deallocate(mach_task_self(), at, size);
+        return false;
+    }
+    return true;
+}
+#else
 bool reserve(uint64_t addr, uint64_t size) {
     int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
 #if defined(MAP_FIXED_NOREPLACE)
@@ -162,6 +445,85 @@ bool reserve(uint64_t addr, uint64_t size) {
         return false;
     }
     return true;
+}
+#endif
+
+void release(uint64_t addr, uint64_t size) {
+#if defined(__APPLE__)
+    vm_deallocate(mach_task_self(), vm_address_t(addr), vm_size_t(size));
+#else
+    munmap(reinterpret_cast<void*>(addr), size);
+#endif
+}
+
+std::vector<Mapped> mapped(uint64_t lo, uint64_t hi) {
+    std::vector<Mapped> out;
+#if defined(__APPLE__)
+    vm_address_t at = lo;
+    while (at < hi) {
+        vm_size_t size = 0;
+        vm_region_extended_info_data_t info{};
+        mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+        mach_port_t object = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &at, &size, VM_REGION_EXTENDED_INFO, reinterpret_cast<vm_region_info_t>(&info),
+                         &count, &object) != KERN_SUCCESS || at >= hi)
+            break;
+        out.push_back({uint64_t(at), uint64_t(at + size), "(tag " + std::to_string(info.user_tag) + ")"});
+        at += size;
+    }
+#else
+    // /proc/self/maps, read whole (it is made as it is read: one read at a time, the lines stay whole).
+    std::string text;
+    if (FILE* f = std::fopen("/proc/self/maps", "r")) {
+        char chunk[4096];
+        size_t n;
+        while ((n = std::fread(chunk, 1, sizeof chunk, f)) > 0) text.append(chunk, n);
+        std::fclose(f);
+    }
+    for (Mapped& m : parse_proc_maps(text))
+        if (m.start < hi && lo < m.end) out.push_back(std::move(m));
+#endif
+    return out;
+}
+
+uint64_t address_top() {
+#if defined(__APPLE__)
+    return 0;  // (the Apple layouts are made for their systems: nothing to choose by)
+#else
+    return address_top_of(mapped(0, ~uint64_t{0}));
+#endif
+}
+
+std::string address_space_advice(bool) { return {}; }
+
+std::string mappings(uint64_t lo, uint64_t hi) {
+    std::string out;
+#if defined(__APPLE__)
+    vm_address_t at = lo;
+    while (at < hi) {
+        vm_size_t size = 0;
+        vm_region_extended_info_data_t info{};
+        mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
+        mach_port_t object = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &at, &size, VM_REGION_EXTENDED_INFO, reinterpret_cast<vm_region_info_t>(&info),
+                         &count, &object) != KERN_SUCCESS || at >= hi)
+            break;
+        char line[128];
+        std::snprintf(line, sizeof line, "  mapped %#llx..%#llx tag %u protection %d\n",
+                      static_cast<unsigned long long>(at), static_cast<unsigned long long>(at + size), info.user_tag,
+                      info.protection);
+        out += line;
+        at += size;
+    }
+#else
+    for (const Mapped& m : mapped(lo, hi)) {
+        char line[96];
+        std::snprintf(line, sizeof line, "  mapped %#llx..%#llx ", static_cast<unsigned long long>(m.start),
+                      static_cast<unsigned long long>(m.end));
+        out += line + m.what + "\n";
+    }
+#endif
+    return out;
 }
 
 bool commit(uint64_t addr, uint64_t size) {
@@ -181,6 +543,7 @@ struct Start {
 void* thread_entry(void* p) {
     Start s = *static_cast<Start*>(p);
     delete static_cast<Start*>(p);
+    prepare_fault_stack();
     s.fn(s.arg);
     return nullptr;
 }
@@ -188,12 +551,21 @@ void* thread_entry(void* p) {
 
 void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
     pthread_attr_t a;
-    pthread_attr_init(&a);
-    pthread_attr_setstacksize(&a, stack_size);
-    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    pthread_t t;
-    pthread_create(&t, &a, thread_entry, new Start{fn, arg});
-    pthread_attr_destroy(&a);
+    Start* start = new Start{fn, arg};
+    int error = pthread_attr_init(&a);
+    if (error == 0) {
+        if (stack_size) error = pthread_attr_setstacksize(&a, stack_size);
+        if (error == 0) error = pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        pthread_t t;
+        if (error == 0) error = pthread_create(&t, &a, thread_entry, start);
+        pthread_attr_destroy(&a);
+    }
+    if (error != 0) {
+        // Not passed over: a guest thread that never starts leaves the game waiting on it for good.
+        delete start;
+        nx::fatal("can't start a thread (a %zu MB stack): %s; close other programs and start the game again",
+                  stack_size >> 20, std::strerror(error));
+    }
 }
 
 void exit_thread() { pthread_exit(nullptr); }
@@ -205,10 +577,24 @@ void exit_process(int code) {
 }
 
 void set_thread_name(const char* name) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+    if (!name) return;
 #if defined(__APPLE__)
-    pthread_setname_np(name);
-#elif defined(__linux__) || defined(__ANDROID__)
-    prctl(PR_SET_NAME, name, 0, 0, 0);
+    char label[64];
+#else
+    char label[16];
+#endif
+    size_t count = 0;
+    while (count + 1 < sizeof label && name[count]) ++count;
+    // The platform uses a byte limit. Keep the last UTF-8 character whole.
+    while (count && (static_cast<unsigned char>(name[count]) & 0xc0) == 0x80) --count;
+    std::memcpy(label, name, count);
+    label[count] = '\0';
+#if defined(__APPLE__)
+    pthread_setname_np(label);
+#else
+    prctl(PR_SET_NAME, label, 0, 0, 0);
+#endif
 #else
     (void)name;
 #endif
@@ -228,12 +614,21 @@ int64_t current_thread_id() {
 
 FILE* fopen_utf8(const std::string& path, const char* mode) { return std::fopen(path.c_str(), mode); }
 
-uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size) {
+uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size, std::error_code* error) {
+    if (!readable_file_range(f, offset, buffer, size, error) || !size) return 0;
     const int fd = fileno(f);
     uint64_t done = 0;
     while (done < size) {
-        ssize_t got = pread(fd, static_cast<uint8_t*>(buffer) + done, size - done, off_t(offset + int64_t(done)));
-        if (got <= 0) break;
+        const auto chunk = static_cast<size_t>(std::min<uint64_t>(size - done, 1u << 30));
+        ssize_t got;
+        do {
+            got = pread(fd, static_cast<uint8_t*>(buffer) + done, chunk, off_t(offset + int64_t(done)));
+        } while (got < 0 && errno == EINTR);
+        if (got < 0) {
+            if (error) error->assign(errno, std::generic_category());
+            break;
+        }
+        if (got == 0) break;
         done += uint64_t(got);
     }
     return done;
@@ -241,13 +636,13 @@ uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size) {
 
 int64_t file_size(FILE* f) {
     struct stat s{};
-    if (fstat(fileno(f), &s) != 0) return -1;
+    if (!f || fstat(fileno(f), &s) != 0 || !S_ISREG(s.st_mode)) return -1;
     return int64_t(s.st_size);
 }
 
 namespace {
 FaultFn g_fault = nullptr;
-void on_signal(int, siginfo_t* info, void* context) {
+void on_signal(int signal, siginfo_t* info, void* context) {
     uint64_t pc = 0;
 #if defined(__APPLE__) && defined(__aarch64__)
     pc = static_cast<ucontext_t*>(context)->uc_mcontext->__ss.__pc;
@@ -260,7 +655,7 @@ void on_signal(int, siginfo_t* info, void* context) {
 #else
     (void)context;
 #endif
-    if (g_fault) g_fault(uint64_t(reinterpret_cast<uintptr_t>(info->si_addr)), pc);
+    if (g_fault) g_fault(info ? uint64_t(reinterpret_cast<uintptr_t>(info->si_addr)) : 0, pc, uint32_t(signal));
     std::_Exit(1);
 }
 }  // namespace
@@ -269,16 +664,72 @@ void set_fault_handler(FaultFn fn) {
     g_fault = fn;
     struct sigaction sa{};
     sa.sa_sigaction = on_signal;
-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
     sigemptyset(&sa.sa_mask);
+    sigaddset(&sa.sa_mask, SIGPIPE);
     for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(s, &sa, nullptr);
+    prepare_fault_stack();
 }
 
 void log_line(const char* line) { std::fprintf(stderr, "%s\n", line); }
 
 #endif
 
+#if defined(_WIN32)
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+// The guest's sleeps (svcSleepThread) on a high-resolution waitable timer: a plain sleep on Windows lasts a whole
+// tick of the system's timer, 15.6 ms unless some program raised it, so the game's short sleeps (1 ms, in loops
+// waiting for a load or another thread) took 15 times as long. Measured: 20 sleeps of 1 ms, 300 ms with
+// std::this_thread::sleep_for, 30 ms on this timer. Without one (before Windows 10 1803), the plain sleep.
+void sleep_ns(int64_t ns) {
+    if (ns <= 0) return;
+    struct Timer {
+        HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        Timer() = default;
+        Timer(const Timer&) = delete;
+        Timer& operator=(const Timer&) = delete;
+        ~Timer() {
+            if (handle) CloseHandle(handle);
+        }
+    };
+    thread_local Timer timer;
+    if (timer.handle) {
+        LARGE_INTEGER due;
+        due.QuadPart = -std::max<int64_t>(1, ns / 100);  // relative, in 100 ns units
+        if (SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE) &&
+            WaitForSingleObject(timer.handle, INFINITE) == WAIT_OBJECT_0)
+            return;
+    }
+    std::this_thread::sleep_for(std::chrono::nanoseconds(ns));
+}
+
+// timeBeginPeriod, found in winmm.dll when the program starts (not linked: the player kit links the program with
+// its own list of libraries). Measured, a condition variable's timed wait of 5 ms took 15.6 ms on the default timer
+// and 5.0 at 1 ms; of 16 ms (a frame), 21.6 and 16.2. Windows ends the period with the process.
+void fine_timer() {
+    struct TimerPeriod {
+        using Fn = UINT(WINAPI*)(UINT);
+        HMODULE module = LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        Fn end = nullptr;
+        TimerPeriod() {
+            if (!module) return;
+            const auto begin = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(module, "timeBeginPeriod")));
+            const auto finish = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(module, "timeEndPeriod")));
+            if (begin && finish && begin(1) == 0) end = finish;
+        }
+        ~TimerPeriod() {
+            if (end) end(1);
+            if (module) FreeLibrary(module);
+        }
+    };
+    static const TimerPeriod period;
+}
+#else
 void sleep_ns(int64_t ns) { std::this_thread::sleep_for(std::chrono::nanoseconds(ns)); }
+void fine_timer() {}
+#endif
 
 void yield() { std::this_thread::yield(); }
 

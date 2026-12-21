@@ -49,13 +49,13 @@ struct KeyFiles {
 };
 
 // The places looked in, in order (the first holding prod.keys wins):
-//   1. $QILIN_SWITCH_KEYS: a prod.keys file or a folder holding one;
-//   2. `explicit_path` (--keys): the same;
+//   1. `explicit_path` (--keys): a prod.keys file or a folder holding one; given, it is the only place looked in;
+//   2. $QILIN_SWITCH_KEYS: the same;
 //   3. the input folder itself, and its `keys` subfolder;
 //   4. ~/.switch (the usual place for the dumping tools);
 //   5. the emulators' key folders, where a player may already keep them.
 // A key file may also be named keys.txt or prod.keys.txt (Windows hides
-// extensions); title.keys likewise.
+// extensions); title.keys likewise, beside prod.keys or else in the places 3 to 5.
 std::optional<KeyFiles> find_keys(const std::filesystem::path& input_folder, const std::optional<std::filesystem::path>& explicit_path);
 // The folders searched, for the message when none holds prod.keys.
 std::vector<std::filesystem::path> key_search_folders(const std::filesystem::path& input_folder);

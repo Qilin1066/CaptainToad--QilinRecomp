@@ -19,6 +19,7 @@
 #include <utility>
 
 #include <nx/pacing/pacing.hpp>
+#include <qilin/rt/options.hpp>
 #include <nx/render/render.hpp>
 
 #if TOAD_REPLAY
@@ -29,18 +30,19 @@
 #include "../kernel.h"
 #include "command_handles.hpp"
 #include "objects.hpp"
+#include "scene_capture.hpp"
 
 namespace nx::nvn {
 
 namespace {
 std::atomic<uint64_t> g_presents{0};
 
-const bool g_stats = [] {
-    const char* v = std::getenv("TOAD_NVN_STATS");
-    return v && *v && *v != '0';
-}();
+const bool g_stats = qilin::rt::env_switch("TOAD_NVN_STATS");
 std::array<std::atomic<uint64_t>, std::variant_size_v<render::Command>> g_recorded{};
 std::atomic<uint64_t> g_program_stages{0}, g_program_translated{0}, g_programs{0};
+thread_local render::TextureId g_scene_color = 0;
+thread_local render::TextureId g_pending_scene_depth = 0;
+thread_local uint64_t g_scene_command_buffer = 0;
 
 constexpr const char* kCommandNames[] = {
     "SetRenderTargets", "ClearColor", "ClearDepthStencil", "SetViewport", "SetScissor", "CopyTexture",
@@ -49,7 +51,8 @@ constexpr const char* kCommandNames[] = {
     "SetBlend", "SetColorState", "SetChannelMasks", "SetDepthStencil", "SetPolygon", "SetMultisample",
     "SetBlendColor", "SetDepthBias", "SetStencilValues", "SetLineWidth", "SetPointSize", "SetDepthRange",
     "SetPrimitiveRestart", "Draw", "DrawIndexed", "DrawIndirect", "DrawIndexedIndirect", "Dispatch",
-    "DispatchIndirect", "Barrier", "ClearTexture", "SetDepthClamp", "SetRasterizerDiscard", "SetAlphaRef"};
+    "DispatchIndirect", "Barrier", "ClearTexture", "SetDepthClamp", "SetRasterizerDiscard", "SetAlphaRef", "SceneCapture",
+    "SceneDepth"};
 static_assert(std::size(kCommandNames) == std::variant_size_v<render::Command>);
 
 std::atomic<uint64_t> g_submitted_draws{0}, g_window_draws{0}, g_window_copies{0}, g_window_targets{0};
@@ -125,20 +128,25 @@ void dump_window_draw(std::span<const std::shared_ptr<const render::CommandList>
 
 void stat_submitted(std::span<const std::shared_ptr<const render::CommandList>> lists) {
     dump_window_draw(lists);
+    uint64_t draws = 0, window_draws = 0, window_targets = 0, window_copies = 0;
     for (const auto& l : lists) {
         bool window = false;
         for (const render::Command& cmd : l->commands) {
             if (const auto* t = std::get_if<render::SetRenderTargets>(&cmd)) {
                 window = std::any_of(t->colors.begin(), t->colors.end(), is_window_texture);
-                g_window_targets += window;
+                window_targets += window;
             } else if (const auto* cp = std::get_if<render::CopyTexture>(&cmd)) {
-                g_window_copies += is_window_texture(cp->dst);
+                window_copies += is_window_texture(cp->dst);
             } else if (std::holds_alternative<render::Draw>(cmd) || std::holds_alternative<render::DrawIndexed>(cmd)) {
-                g_submitted_draws++;
-                g_window_draws += window;
+                ++draws;
+                window_draws += window;
             }
         }
     }
+    g_submitted_draws.fetch_add(draws, std::memory_order_relaxed);
+    g_window_draws.fetch_add(window_draws, std::memory_order_relaxed);
+    g_window_copies.fetch_add(window_copies, std::memory_order_relaxed);
+    g_window_targets.fetch_add(window_targets, std::memory_order_relaxed);
 }
 
 void log_stats(uint64_t present) {
@@ -164,7 +172,7 @@ void log_stats(uint64_t present) {
 
 struct CommandBuffer : Object {
     std::mutex lock;
-    std::shared_ptr<render::CommandList> recording = std::make_shared<render::CommandList>();
+    render::CommandList recording;
     // The memory the game hands over, and what recording "uses" of it. Engines read the used amount after
     // EndRecording (a list that used nothing is not submitted) and the free amount (to add memory in time): usage
     // grows with the commands recorded, survives recordings like real usage, and starts again when memory is added.
@@ -177,14 +185,8 @@ struct CommandBuffer : Object {
 
 constexpr uint64_t kCommandBytes = 16, kControlBytes = 4;  // per recorded command
 
-uint64_t used(uint64_t size, uint64_t base, size_t commands, uint64_t per) {
-    return std::min(base + commands * per, size > 64 ? size - 64 : 0);
-}
-
 // The command handles and the lists they name (command_handles.hpp).
 CommandHandles<render::CommandList> g_handles;
-
-std::shared_ptr<const render::CommandList> command_list(uint64_t handle) { return g_handles.get(handle); }
 
 void CommandBufferInitialize(CPU& c) {  // NVNboolean (NVNcommandBuffer*, NVNdevice*)
     make<CommandBuffer>(c.x[0]);
@@ -196,7 +198,7 @@ void CommandBufferFinalize(CPU& c) { destroy(c.x[0]); }
 void CommandBufferBeginRecording(CPU& c) {
     if (auto* cb = get<CommandBuffer>(c.x[0])) {
         std::lock_guard lk(cb->lock);
-        cb->recording = std::make_shared<render::CommandList>();
+        cb->recording.commands.clear();
     }
 }
 
@@ -207,18 +209,22 @@ void CommandBufferEndRecording(CPU& c) {
         c.x[0] = 0;
         return;
     }
+    std::lock_guard lk(cb->lock);
+    const size_t count = cb->recording.commands.size();
     std::shared_ptr<render::CommandList> list;
+    if (count) {
+        list = std::make_shared<render::CommandList>();
+        list->commands.swap(cb->recording.commands);
+    }
+    const uint64_t used = command_memory_used(cb->command_size, cb->command_base, count, kCommandBytes);
     uint64_t start = 0, end = 0;
-    {
-        std::lock_guard lk(cb->lock);
-        list = std::exchange(cb->recording, std::make_shared<render::CommandList>());
-        const uint64_t command_used = used(cb->command_size, cb->command_base, list->commands.size(), kCommandBytes);
+    if (used <= UINT64_MAX - cb->command_memory) {
         start = cb->command_memory + cb->command_base;
-        end = cb->command_memory + command_used;
-        cb->command_base = command_used;
-        cb->control_base = used(cb->control_size, cb->control_base, list->commands.size(), kControlBytes);
+        end = cb->command_memory + used;
     }
     c.x[0] = g_handles.add(std::move(list), start, end);
+    cb->command_base = used;
+    cb->control_base = command_memory_used(cb->control_size, cb->control_base, count, kControlBytes);
 }
 
 void AddCommandMemory(CPU& c) {  // (NVNcommandBuffer*, const NVNmemoryPool*, ptrdiff_t offset, size_t size)
@@ -246,8 +252,8 @@ void memory_query(CPU& c) {
     }
     std::lock_guard lk(cb->lock);
     const uint64_t size = Command ? cb->command_size : cb->control_size;
-    const uint64_t u = used(size, Command ? cb->command_base : cb->control_base, cb->recording->commands.size(),
-                            Command ? kCommandBytes : kControlBytes);
+    const uint64_t u = command_memory_used(size, Command ? cb->command_base : cb->control_base,
+                                           cb->recording.commands.size(), Command ? kCommandBytes : kControlBytes);
     c.x[0] = What == 0 ? u : What == 1 ? size : size - u;
 }
 
@@ -270,17 +276,21 @@ void note_cpu_visible_target(uint64_t texture) {
 
 void SetRenderTargets(CPU& c) {
     render::SetRenderTargets t;
-    // A view picks the level and layer drawn: a cube face, an array layer (shadow cascades) or a smaller level.
     auto where = [&](uint64_t view) {
         const render::TextureView v = read_view(c, view);
-        return render::TargetView{v.base_level, v.base_layer};
+        return render::TargetView{v.base_level, v.base_layer, v.nvn_format};
     };
-    for (uint32_t k = 0; k < std::min<uint32_t>(uint32_t(c.x[1]), 8); k++) {
-        t.colors.push_back(c.x[2] ? object_id(ld<uint64_t>(c.x[2] + 8 * k)) : 0);
+    const auto count = std::clamp(int32_t(c.x[1]), 0, 8);
+    for (uint32_t k = 0; k < static_cast<uint32_t>(count); ++k) {
+        t.colors.push_back(c.x[2] ? render_texture(ld<uint64_t>(c.x[2] + 8 * k)) : 0);
         if (c.x[3]) t.views[k] = where(ld<uint64_t>(c.x[3] + 8 * k));
     }
-    t.depth = object_id(c.x[4]);
+    t.depth = render_texture(c.x[4]);
     t.views[8] = where(c.x[5]);
+    if (g_pending_scene_depth && t.depth == g_pending_scene_depth)
+        record(c, render::SceneDepth{std::exchange(g_pending_scene_depth, 0)});
+    if (g_scene_color && !t.colors.empty() && t.colors[0] == g_scene_color)
+        g_scene_command_buffer = c.x[0];
     static std::atomic<int> logged{0};
     for (size_t k = 0; k < t.views.size(); k++)
         if ((t.views[k].level || t.views[k].layer) && logged.fetch_add(1) < 8)
@@ -316,7 +326,7 @@ void SetViewport(CPU& c) {  // (cmd, int x, int y, int w, int h)
 }
 
 void SetViewports(CPU& c) {  // (cmd, int first, int count, const float* xywh): viewport 0 only for now
-    if (c.x[1] == 0 && int32_t(c.x[2]) > 0 && c.x[3])
+    if (int32_t(c.x[1]) == 0 && int32_t(c.x[2]) > 0 && c.x[3])  // (int first: x1's upper half isn't it)
         record(c, render::SetViewport{ld<float>(c.x[3]), ld<float>(c.x[3] + 4), ld<float>(c.x[3] + 8),
                                       ld<float>(c.x[3] + 12)});
 }
@@ -326,7 +336,7 @@ void SetScissor(CPU& c) {  // (cmd, int x, int y, int w, int h)
 }
 
 void SetScissors(CPU& c) {  // (cmd, int first, int count, const int* xywh)
-    if (c.x[1] == 0 && int32_t(c.x[2]) > 0 && c.x[3])
+    if (int32_t(c.x[1]) == 0 && int32_t(c.x[2]) > 0 && c.x[3])  // (int first: x1's upper half isn't it)
         record(c, render::SetScissor{{ld<int32_t>(c.x[3]), ld<int32_t>(c.x[3] + 4), ld<uint32_t>(c.x[3] + 8),
                                       ld<uint32_t>(c.x[3] + 12)}});
 }
@@ -344,7 +354,7 @@ void CopyTextureToTexture(CPU& c) {
         return render::Rect{ld<int32_t>(r), ld<int32_t>(r + 4), ld<uint32_t>(r + 12), ld<uint32_t>(r + 16)};
     };
     if (!c.x[3] || !c.x[6]) return;
-    record(c, render::CopyTexture{object_id(c.x[1]), object_id(c.x[4]), view_level(c, c.x[2]), view_level(c, c.x[5]), region(c.x[3]),
+    record(c, render::CopyTexture{render_texture(c.x[1]), render_texture(c.x[4]), view_level(c, c.x[2]), view_level(c, c.x[5]), region(c.x[3]),
                                   region(c.x[6])});
 }
 
@@ -354,7 +364,7 @@ template <uint32_t Kind>
 void ClearTexture(CPU& c) {
     if (!c.x[1] || !c.x[3] || !c.x[4]) return;
     render::ClearTexture clear;
-    clear.texture = object_id(c.x[1]);
+    clear.texture = render_texture(c.x[1]);
     clear.level = view_level(c, c.x[2]);
     const uint64_t r = c.x[3];
     clear.rect = render::Rect{ld<int32_t>(r), ld<int32_t>(r + 4), ld<uint32_t>(r + 12), ld<uint32_t>(r + 16)};
@@ -367,14 +377,16 @@ void ClearTexture(CPU& c) {
 }
 
 void CallCommands(CPU& c) {  // (cmd, int count, const NVNcommandHandle*): the lists' commands, in place
-    std::vector<std::shared_ptr<const render::CommandList>> lists;
-    for (uint32_t k = 0; k < uint32_t(c.x[1]); k++)
-        if (auto l = command_list(ld<uint64_t>(c.x[2] + 8 * k))) lists.push_back(std::move(l));
-    if (auto* cb = get<CommandBuffer>(c.x[0])) {
-        std::lock_guard lk(cb->lock);
-        for (const auto& l : lists)
-            cb->recording->commands.insert(cb->recording->commands.end(), l->commands.begin(), l->commands.end());
-    }
+    const int32_t count = int32_t(c.x[1]);
+    if (count <= 0 || !c.x[2]) return;
+    auto* cb = get<CommandBuffer>(c.x[0]);
+    if (!cb) return;
+    const auto lists = g_handles.resolve(size_t(count),
+                                         [&](size_t i) { return ld<uint64_t>(c.x[2] + sizeof(uint64_t) * i); },
+                                         [](uint64_t) {});
+    std::lock_guard lk(cb->lock);
+    for (const auto& l : lists)
+        cb->recording.commands.insert(cb->recording.commands.end(), l->commands.begin(), l->commands.end());
 }
 
 // ---- syncs and queues -------------------------------------------------------------------------------------------
@@ -414,17 +426,21 @@ void QueueInitialize(CPU& c) { c.x[0] = 1; }  // NVNboolean (NVNqueue*, const NV
 void QueueFinalize(CPU&) {}
 
 void QueueSubmitCommands(CPU& c) {  // (NVNqueue*, int count, const NVNcommandHandle*)
-    std::vector<std::shared_ptr<const render::CommandList>> lists;
-    static std::atomic<uint32_t> unknown{0};
-    for (uint32_t k = 0; k < uint32_t(c.x[1]); k++) {
-        const uint64_t handle = ld<uint64_t>(c.x[2] + 8 * k);
-        if (auto l = command_list(handle))
-            lists.push_back(std::move(l));
-        else if (unknown++ < 5)
-            log("nvn: submitted handle %llx is unknown", static_cast<unsigned long long>(handle));
-    }
+    const int32_t count = int32_t(c.x[1]);
+    if (count <= 0 || !c.x[2]) return;
+    static std::atomic<uint64_t> unknown{0};
+    std::array<uint64_t, 5> missing{};
+    size_t reported = 0;
+    auto lists = g_handles.resolve(size_t(count),
+                                   [&](size_t i) { return ld<uint64_t>(c.x[2] + sizeof(uint64_t) * i); },
+                                   [&](uint64_t handle) {
+                                       if (unknown.fetch_add(1, std::memory_order_relaxed) < missing.size())
+                                           missing[reported++] = handle;
+                                   });
+    for (size_t i = 0; i < reported; ++i)
+        log("nvn: submitted handle %llx is unknown", static_cast<unsigned long long>(missing[i]));
     if (g_stats) stat_submitted(lists);
-    render::submit(lists);
+    if (!lists.empty()) render::submit(std::move(lists));
 }
 
 void QueueFlush(CPU&) {}
@@ -440,11 +456,10 @@ void QueueWaitSync(CPU& c) { c.x[0] = 1; }  // NVNboolean (NVNqueue*, const NVNs
 
 // The renderer's line has the device's side; this one the objects the NVN layer and the kernel keep for the game,
 // every n presents too. A count that only grows over a long run is a leak.
+// Read as the renderer reads it (a whole number; 1: every 600): "on" turned this line on and the renderer's off.
 const uint64_t g_memstats_every = [] {
-    const char* v = std::getenv("TOAD_VK_MEMSTATS");
-    if (!v || !*v || *v == '0') return uint64_t{0};
-    const uint64_t n = std::strtoull(v, nullptr, 10);
-    return n <= 1 ? uint64_t{600} : n;
+    const uint64_t n = qilin::rt::env_integer<uint64_t>("TOAD_VK_MEMSTATS").value_or(0);
+    return n == 1 ? uint64_t{600} : n;
 }();
 
 // An object's kind from its type's name: the last name of a mangled nested name (N2nx3nvn...7TextureE -> Texture).
@@ -546,7 +561,11 @@ void WindowGetNumActiveTextures(CPU& c) {
 }
 
 void WindowSetNumActiveTextures(CPU& c) {
-    if (auto* w = get<Window>(c.x[0])) w->active = std::clamp(int(c.x[1]), 1, std::max(1, int(w->textures.size())));
+    if (auto* w = get<Window>(c.x[0])) {
+        const auto count = int(w->textures.size());
+        w->active = count ? std::clamp(int32_t(c.x[1]), 1, count) : 0;
+        w->next = w->active ? w->next % w->active : 0;
+    }
 }
 
 void WindowGetPresentInterval(CPU& c) {
@@ -574,26 +593,28 @@ void WindowGetCrop(CPU& c) {  // (const NVNwindow*, NVNrectangle* crop)
 
 
 void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
+    const auto* w = get<Window>(c.x[1]);
+    const int32_t index = int32_t(c.x[2]);
+    if (!w || index < 0 || static_cast<std::size_t>(index) >= w->textures.size()) return;
+    const uint64_t texture = w->textures[static_cast<std::size_t>(index)];
+    if (!texture) return;
     // The display's flip: the game goes on once its frame would be shown (on the console, it waits for the next
     // texture or the vsync event), at 60 Hz over the present interval, or at the player's frame cap. The renderer
     // gets the flip's time with the frame, to show it then.
     const uint64_t flip = pacing::schedule_present();
-    if (const auto* w = get<Window>(c.x[1]); w && int(c.x[2]) >= 0 && size_t(c.x[2]) < w->textures.size()) {
-        const uint64_t texture = w->textures[size_t(c.x[2])];
-        static const bool red = [] {  // TOAD_DEBUG_PRESENT_RED=1: a red window texture, to test the present path
-            const char* v = std::getenv("TOAD_DEBUG_PRESENT_RED");
-            return v && *v == '1';
-        }();
-        render::present(texture, flip);
-        if (red) {  // after the present: the game's next frames draw over it
-            auto list = std::make_shared<render::CommandList>();
-            for (uint64_t t : w->textures) {
-                list->commands.push_back(render::SetRenderTargets{{t}, 0, {}});
-                list->commands.push_back(render::ClearColor{0, {1, 0, 0, 1}, 0xF});
-            }
-            const std::shared_ptr<const render::CommandList> lists[] = {list};
-            render::submit(lists);
+    static const bool red = [] {  // TOAD_DEBUG_PRESENT_RED=1: a red window texture, to test the present path
+        const char* v = std::getenv("TOAD_DEBUG_PRESENT_RED");
+        return v && *v == '1';
+    }();
+    render::present(texture, flip);
+    if (red) {  // after the present: the game's next frames draw over it
+        auto list = std::make_shared<render::CommandList>();
+        for (uint64_t t : w->textures) {
+            list->commands.push_back(render::SetRenderTargets{{t}, 0, {}});
+            list->commands.push_back(render::ClearColor{0, {1, 0, 0, 1}, 0xF});
         }
+        const std::shared_ptr<const render::CommandList> lists[] = {list};
+        render::submit(lists);
     }
 #if TOAD_REPLAY
     replay::on_present();  // a capture waits here until the main thread has the picture
@@ -620,6 +641,32 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
 }  // namespace
 
 
+void capture_scene(const SceneCapture& scene, ScenePhase phase) {
+    if (phase == ScenePhase::depth) {
+        g_pending_scene_depth = render_texture(scene.depth);
+        return;
+    }
+    if (phase == ScenePhase::begin_composite) {
+        g_scene_color = render_texture(scene.color);
+        g_scene_command_buffer = 0;
+        return;
+    }
+    const uint64_t command_buffer = std::exchange(g_scene_command_buffer, 0);
+    const auto color = std::exchange(g_scene_color, 0);
+    SceneCapture captured = scene;
+    captured.color = color;
+    captured.depth = render_texture(scene.depth);
+    if (command_buffer && get<Texture>(color) && get<Texture>(captured.depth)) {
+        record(command_buffer, std::move(captured));
+    } else {
+        static std::atomic<int> misses{0};
+        if (misses.fetch_add(1, std::memory_order_relaxed) < 4)
+            log("fsr3: scene capture missed view %u (command buffer %llx, colour %llx, depth %llx)", scene.view,
+                static_cast<unsigned long long>(command_buffer), static_cast<unsigned long long>(color),
+                static_cast<unsigned long long>(captured.depth));
+    }
+}
+
 void stat_program(uint32_t stages, uint32_t translated) {
     if (!g_stats) return;
     g_programs++;
@@ -631,7 +678,7 @@ void record(uint64_t command_buffer, render::Command command) {
     if (g_stats) g_recorded[command.index()]++;
     if (auto* cb = get<CommandBuffer>(command_buffer)) {
         std::lock_guard lk(cb->lock);
-        cb->recording->commands.push_back(std::move(command));
+        cb->recording.commands.push_back(std::move(command));
     }
 }
 
@@ -640,7 +687,7 @@ void record_stencil(uint64_t command_buffer, uint32_t faces, uint32_t render::St
         std::lock_guard lk(cb->lock);
         if (faces & 1) cb->stencil.front.*field = value;
         if (faces & 2) cb->stencil.back.*field = value;
-        cb->recording->commands.push_back(cb->stencil);
+        cb->recording.commands.push_back(cb->stencil);
     }
 }
 

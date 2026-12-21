@@ -3,18 +3,28 @@
 // goes the other way.
 #include "host_loop.hpp"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <exception>
 #include <functional>
+#include <filesystem>
+#include <future>
 #include <cstdlib>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include <nx/fsr3_config.hpp>
 #include <nx/pacing/pacing.hpp>
 #include <nx/render/render.hpp>
 #include <nx/runtime.h>
+#include <qilin/host/capture.hpp>
 #include <qilin/host/display.hpp>
+#include <qilin/path.hpp>
+#include <qilin/rt/file.hpp>
 
 #if TOAD_HID
 #include <nx/hid/hid.hpp>
@@ -22,24 +32,26 @@
 #if TOAD_REPLAY
 #include <nx/replay/replay.hpp>
 #endif
+#if TOAD_GAME
+#include <nx/game/overrides.h>
+#endif
 #if TOAD_AUDIO
 #include <memory>
 
 #include <nx/audio/hle.h>
 #include <qilin/host/audio.hpp>
+#include <SDL3/SDL_hints.h>
 #endif
 #if TOAD_SETTINGS_APPLY
 #include <SDL3/SDL_video.h>
 
 #include <nx/settings/apply.hpp>
-#include <qilin/path.hpp>
 #endif
 #if TOAD_SETTINGS_MENU
 #include <nx/settings/menu.hpp>
 #endif
 #if TOAD_SAVE
 #include <nx/save/import.hpp>
-#include <qilin/path.hpp>
 #if TOAD_SAVE_ASK
 #include <nx/save/ask.hpp>
 #endif
@@ -61,6 +73,8 @@
 
 namespace nx {
 
+bool fs_wait_idle(int ms);  // hle_fs.cpp
+
 namespace {
 
 #if TOAD_HID
@@ -72,55 +86,119 @@ class DisplayPads final : public hid::PadSource {
 public:
     // Main thread, after Display::poll. `remap`: the settings' bindings for the first player (null: the host's).
     // `idle`: the game gets no input (the menu is open).
-    void sample(qilin::host::Display& d, const RemapFn& remap, bool idle) {
+    bool sample(qilin::host::Display& d, const RemapFn& remap, bool idle) {
         std::array<qilin::host::PadState, kPlayers> pads;
         std::array<bool, kPlayers> connected{};
-        std::array<std::vector<qilin::host::MotionReading>, kPlayers> motion;
+        constexpr size_t kMotionBacklog = 200;
+        qilin::host::PadState first_pad;
         int key_count = 0;
         const bool* keys = d.keys_down(key_count);
+        const bool focused = d.focused();
+        if (idle || !focused) wait_control_release_ = true;
+        const bool blocked = wait_control_release_;
+        const uint32_t held = d.buttons();
+        float tx = 0, ty = 0;
+        const bool has_touch = d.touch(tx, ty);
+        bool active = held || has_touch || (blocked && keys && std::any_of(keys, keys + key_count, [](bool down) { return down; }));
+        const auto moved = [](float x, float y) { return x * x + y * y > 0.10f * 0.10f; };
         for (int k = 0; k < kPlayers; k++) {
-            pads[k] = idle ? qilin::host::PadState{} : k == 0 && remap ? remap(d.pad_state(0), keys, key_count) : d.pad_state(k);
+            const auto raw = d.pad_state(k);
+            if (k == 0) first_pad = raw;
+            pads[k] = blocked ? qilin::host::PadState{} : k == 0 && remap ? remap(raw, keys, key_count) : raw;
             connected[k] = k == 0 || d.pad_connected(k);
-            motion[k] = d.take_motion(k);
+            d.take_motion(k, motion_batch_[k], blocked ? 0 : kMotionBacklog);
+            if (blocked) {
+                active |= raw.buttons || moved(raw.left_x, raw.left_y) || moved(raw.right_x, raw.right_y) ||
+                          raw.left_trigger > 0.10f || raw.right_trigger > 0.10f;
+            }
         }
         // For two players with one controller: the keyboard alone and that controller alone (hid::Config::
         // keyboard_player; the bindings need the settings).
         qilin::host::PadState keyboard, controller;
+        if (!idle && focused && !active) wait_control_release_ = false;
         const bool can_split = remap && d.pad_connected(0) && !d.pad_connected(1);
-        if (can_split && !idle) keyboard = remap(qilin::host::PadState{}, keys, key_count), controller = remap(d.pad_state(0), nullptr, 0);
+        if (can_split && !blocked) {
+            keyboard = remap(qilin::host::PadState{}, keys, key_count);
+            controller = remap(first_pad, nullptr, 0);
+        }
         float mx = 0, my = 0;
-        const bool has_mouse = d.mouse_moved(mx, my);
-        const uint32_t held = d.buttons();
-        const bool left = (held & qilin::host::kPadClick) != 0, right = (held & qilin::host::kPadMouseRight) != 0;
-        const bool focused = d.focused();
-        std::array<bool, kPlayers> rumble;
+        const bool has_mouse = !blocked && d.mouse_moved(mx, my);
+        const bool left = !blocked && (held & qilin::host::kPadClick) != 0;
+        const bool right = !blocked && (held & qilin::host::kPadMouseRight) != 0;
+#if TOAD_GAME
+        // The mouse already has a system cursor. Only the gamepad's stick pointer needs the game ring.
+        if (!blocked && d.pad_connected(0) && hid::stick_pointer_on()) nx::game::note_pointer_activity();
+#endif
+        std::array<std::array<float, 2>, kPlayers> rumble;
         {
             std::lock_guard lk(lock_);
             pads_ = pads, connected_ = connected;
             can_split_ = can_split, keyboard_ = keyboard, controller_ = controller;
-            for (int k = 0; k < kPlayers; k++)
-                motion_[k].insert(motion_[k].end(), motion[k].begin(), motion[k].end());
+            for (int k = 0; k < kPlayers; k++) {
+                auto& queue = motion_[k];
+                if (blocked) {
+                    queue.clear();
+                    continue;
+                }
+                auto& batch = motion_batch_[k];
+                if (batch.empty()) continue;
+                const size_t count = batch.size();
+                if (!queue.empty() && queue.back().device != batch.front().device) queue.clear();
+                if (queue.empty()) {
+                    queue.swap(batch);
+                    continue;
+                }
+                const size_t keep = std::min(queue.size(), kMotionBacklog - count);
+                queue.erase(queue.begin(), queue.end() - keep);
+                queue.insert(queue.end(), batch.begin(), batch.end());
+            }
+            if (blocked) has_mouse_ = false;
             if (has_mouse) mouse_x_ = mx, mouse_y_ = my, has_mouse_ = true;
+            if (blocked) {
+                touch_pending_ = touch_held_ = false;
+            } else {
+                if (has_touch) {
+                    touch_pending_ |= !touch_held_;
+                    touch_x_ = tx;
+                    touch_y_ = ty;
+                }
+                touch_held_ = has_touch;
+            }
             left_ = left, right_ = right, focused_ = focused;
             rumble = rumble_;
         }
+        // The host renews short vibration commands and paces failed retries.
         for (int k = 0; k < kPlayers; k++)
-            if (rumble[k] != rumbling_[k]) d.rumble_pad(k, rumbling_[k] = rumble[k]);
+            d.rumble_pad(k, blocked ? 0.0f : rumble[size_t(k)][0], blocked ? 0.0f : rumble[size_t(k)][1]);
+        return blocked;
     }
 
     qilin::host::PadState pad(int player) const override {
         std::lock_guard lk(lock_);
         return player >= 0 && player < kPlayers ? pads_[player] : qilin::host::PadState{};
     }
-    bool touch(float&, float&) const override { return false; }
+    bool touch(float& x, float& y) const override {
+        std::lock_guard lk(lock_);
+        if (!touch_held_ && !touch_pending_) return false;
+        x = touch_x_;
+        y = touch_y_;
+        touch_pending_ = false;
+        return true;
+    }
     void rumble(int player, float lo, float hi) override {
         std::lock_guard lk(lock_);
-        if (player >= 0 && player < kPlayers) rumble_[player] = lo > 0.2f || hi > 0.2f;
+        // As strong as the game asks (it was on, at full strength, above 0.2 and off below: every faint effect lost).
+        if (player >= 0 && player < kPlayers) rumble_[size_t(player)] = {lo, hi};
     }
     std::vector<qilin::host::MotionReading> take_motion(int player) override {
+        std::vector<qilin::host::MotionReading> out;
+        drain_motion(player, out);
+        return out;
+    }
+    void drain_motion(int player, std::vector<qilin::host::MotionReading>& out) override {
         std::lock_guard lk(lock_);
-        if (player < 0 || player >= kPlayers) return {};
-        return std::exchange(motion_[player], {});
+        out.clear();
+        if (player >= 0 && player < kPlayers && !motion_[player].empty()) motion_[player].swap(out);
     }
     bool connected(int player) const override {
         std::lock_guard lk(lock_);
@@ -147,12 +225,16 @@ private:
     std::array<qilin::host::PadState, kPlayers> pads_{};
     std::array<bool, kPlayers> connected_{true};
     std::array<std::vector<qilin::host::MotionReading>, kPlayers> motion_;
+    std::array<std::vector<qilin::host::MotionReading>, kPlayers> motion_batch_;  // main thread only
     float mouse_x_ = 0, mouse_y_ = 0;
     bool has_mouse_ = false, left_ = false, right_ = false, focused_ = true;
+    float touch_x_ = 0, touch_y_ = 0;
+    bool touch_held_ = false;
+    mutable bool touch_pending_ = false;
     bool can_split_ = false;
     qilin::host::PadState keyboard_{}, controller_{};
-    std::array<bool, kPlayers> rumble_{};
-    std::array<bool, kPlayers> rumbling_{};  // main thread only
+    std::array<std::array<float, 2>, kPlayers> rumble_{};
+    bool wait_control_release_ = false;  // main thread only
 };
 #endif
 
@@ -163,20 +245,57 @@ void host_loop(const HostOptions& options) {
     // own are: without this they went to stderr only, which a player's windowed program has nowhere to show.
     qilin::host::set_fatal_handler([](const char* message) { fatal("%s", message); });
 #if TOAD_REPLAY
-    replay::set_log([](const char* line) { log("%s", line); });
-    if (!replay::start_from_env()) std::_Exit(2);
     const bool replaying = replay::active();
     pacing::set_fixed_time(replaying);  // the engine's steps by the frame grid, not the clock
 #else
     const bool replaying = false;
 #endif
+#if TOAD_SETTINGS_APPLY
+    // The settings: <data>/captaintoad.ini, with this run's command line and environment over it. A replay takes
+    // the defaults (and its overrides): the same run on every machine.
+    static settings::Settings base;
+    std::vector<std::string> errors;
+    const settings::Overrides overrides = settings::read_run_overrides(options.args, errors);
+    bool writable = false;
+    if (replaying) {
+        base = settings::default_settings();
+    } else {
+        settings::Loaded loaded = settings::load_settings(qilin::native_path(options.data));
+        for (const std::string& line : loaded.log) log("%s", line.c_str());  // (each says settings: itself)
+        errors.insert(errors.end(), loaded.problems.begin(), loaded.problems.end());
+        base = std::move(loaded.settings);
+        writable = loaded.writable;
+    }
+    for (const std::string& e : errors) log("settings: %s", e.c_str());
+    for (const std::string& said : overrides.said) log("settings: this run: %s", said.c_str());
+    const settings::Settings started = settings::effective(base, overrides);
+#endif
     qilin::host::Display::Options o;
     o.headless = options.headless;
+#if TOAD_HID
+    o.native_touch = true;
+#endif
 #if TOAD_REPLAY
     o.headless = o.headless || replay::headless();
 #endif
     if (options.width && options.height) o.width = options.width, o.height = options.height;
+#if TOAD_SETTINGS_APPLY
+    // The window made full screen (and on its display) at once, as the settings say: its size, and so a wide
+    // preset's exact shape (settings.cpp), is known before the game sets up its frame buffers.
+    if (!o.headless) {
+        o.fullscreen = started.fullscreen, o.monitor = started.monitor;
+        if (!replaying && writable) o.controller_history = qilin::native_path(options.data) / "controller-paths";
+    }
+    // The settings' graphics device (the menu's choice, from the next start): nothing passed it on, so every start
+    // took the best-scored device whatever was chosen. (A replay keeps the defaults: the best one.)
+    qilin::host::Gpu::prefer(started.gpu);
+#endif
     qilin::host::Display display(o);
+#if TOAD_SETTINGS_APPLY && TOAD_RENDER
+    configure_fsr3(started.fsr3_mode, started.fsr3_frame_generation, display.gpu().fsr3_storage_images);
+#elif TOAD_RENDER
+    configure_fsr3(Fsr3Mode::off, false, display.gpu().fsr3_storage_images);
+#endif
 #if TOAD_POST && TOAD_RENDER
     // The passes between the renderer's present copy and the display: FXAA and the area downscale (runtime/post).
     // The program ends with _Exit: the hooks and the passes are never torn down.
@@ -205,35 +324,48 @@ void host_loop(const HostOptions& options) {
         render::set_pipeline_options(po);
     }
 #endif
-    render::attach(display);
-#if TOAD_SETTINGS_APPLY
-    // The settings: <data>/captaintoad.ini, with this run's command line and environment over it. A replay takes
-    // the defaults (and its overrides): the same run on every machine.
-    static settings::Settings base;
-    std::vector<std::string> errors;
-    const settings::Overrides overrides = settings::parse_overrides(options.args, [](const char* name) -> const char* { return std::getenv(name); }, errors);
-    bool writable = false;
-    if (replaying) {
-        base = settings::default_settings();
-    } else {
-        settings::Loaded loaded = settings::load_settings(qilin::native_path(options.data));
-        for (const std::string& line : loaded.log) log("settings: %s", line.c_str());
-        errors.insert(errors.end(), loaded.problems.begin(), loaded.problems.end());
-        base = std::move(loaded.settings);
-        writable = loaded.writable;
-    }
-    for (const std::string& e : errors) log("settings: %s", e.c_str());
-    for (const std::string& said : overrides.said) log("settings: this run: %s", said.c_str());
-    const settings::Settings started = settings::effective(base, overrides);
+    render::attach(display, options.timing);
+#if TOAD_GAME
+    bool pause_for_menu = false;
+    bool pause_when_unfocused = false;
+    bool pause_requested = false;
 #endif
 #if TOAD_AUDIO
     // The game's audio renderer (runtime/audio) into the family's output, stereo.
+    // The output can be opened again on another device or with another latency (the settings menu) while the pump
+    // pushes to it: under audio_lock, which the pump's push holds.
+    static std::mutex audio_lock;
+#if TOAD_GAME
+    static bool audio_paused = false;
+#endif
+    // A run with no window (a replay's checks, a test) plays no sound on the computer's speakers: SDL's dummy
+    // output, at the same pace. SDL_AUDIO_DRIVER in the environment still chooses (a hint doesn't override it).
+    if (o.headless) SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
 #if TOAD_SETTINGS_APPLY
     static auto audio_out = std::make_unique<qilin::host::AudioOut>(started.sound_device, started.sound_latency_ms);
 #else
     static auto audio_out = std::make_unique<qilin::host::AudioOut>();
 #endif
-    audio::hle::set_output([](const int16_t* pcm, size_t frames, int, unsigned rate) {
+    audio::hle::set_output([](const int16_t* pcm, size_t frames, int channels, unsigned rate) {
+        // The output takes stereo. With 5.1 chosen (the game then mixes FL FR FC LFE RL RR), folded to the speakers
+        // as the console's own downmix does: read as stereo pairs, 5.1 played a third of each frame, garbled.
+        thread_local std::vector<int16_t> folded;
+        if (channels == 6) {
+            folded.resize(frames * 2);
+            const auto clamp16 = [](float v) { return int16_t(std::lrint(std::clamp(v, -32768.0f, 32767.0f))); };
+            for (size_t k = 0; k < frames; k++) {
+                const int16_t* f = pcm + k * 6;
+                const float centre = 0.707f * f[2] + 0.251f * f[3];
+                folded[k * 2] = clamp16(float(f[0]) + centre + 0.707f * f[4]);
+                folded[k * 2 + 1] = clamp16(float(f[1]) + centre + 0.707f * f[5]);
+            }
+            pcm = folded.data();
+        } else if (channels == 1) {
+            folded.resize(frames * 2);
+            for (size_t k = 0; k < frames; k++) folded[k * 2] = folded[k * 2 + 1] = pcm[k];
+            pcm = folded.data();
+        }
+        std::lock_guard lk(audio_lock);
         audio_out->push(pcm, frames, rate);
         // Every 10 s of sound: how the device was kept fed (the latency it adds is target_ms + a device period).
         static uint64_t pushed = 0;
@@ -262,18 +394,62 @@ void host_loop(const HostOptions& options) {
     hooks.operation_mode = [](bool on) { set_handheld(on); };
     hooks.language = [](const std::string& code) { set_language(code); };
 #if TOAD_AUDIO
-    hooks.volume = [](unsigned percent, bool muted) { audio_out->set_volume(percent, muted); };
+    static unsigned volume_percent = 100;
+    static bool volume_muted = false;
+    hooks.volume = [](unsigned percent, bool muted) {
+        std::lock_guard lk(audio_lock);
+        volume_percent = percent, volume_muted = muted;
+        audio_out->set_volume(percent, muted);
+    };
+    hooks.sound_output = [](const std::string& device, unsigned latency_ms) {
+        // Opened first, then swapped: the pump waits only for the swap. (The renderer's lead stays the start's.)
+        auto next = std::make_unique<qilin::host::AudioOut>(device, latency_ms);
+        std::unique_ptr<qilin::host::AudioOut> old;
+        {
+            std::lock_guard lk(audio_lock);
+            next->set_volume(volume_percent, volume_muted);
+#if TOAD_GAME
+            next->set_paused(audio_paused);
 #endif
-    hooks.host = [&display](const settings::Settings& s) {
+            old = std::exchange(audio_out, std::move(next));
+        }
+        log("audio out: now %s, %u ms ahead", device.empty() ? "the system's default device" : device.c_str(),
+            latency_ms);
+    };
+#endif
+    // The refresh the frame caps were last given, with the settings that went with it: the main loop gives pacing the
+    // display's refresh again when it changes (the window dragged to another monitor, F11 to a full screen at another
+    // rate, the menu's Display moving it), which only a change of settings did before.
+    static std::mutex paced_lock;
+    static qilin::host::DisplayRefresh paced_refresh;
+    static bool paced_vsync = true, paced_vrr = false, paced = false;
+    hooks.host = [&](const settings::Settings& edited) {
+        settings::Settings s = edited;
+#if TOAD_GAME
+        pause_when_unfocused = s.pause_unfocused;
+#endif
+        display.set_mouse_delta_middle_only(s.mouse_camera_hold_middle);
+        display.set_stick_response(s.stick_curve, s.swap_sticks);
+        if (fsr3_config().enabled()) {
+            s.fsr = false;
+            s.anti_aliasing = settings::AntiAliasing::off;
+        }
 #if TOAD_SETTINGS_MENU
         settings::apply_to_display(display, s);
 #else
         display.set_picture(settings::picture_of(s));
         if (display.fullscreen() != s.fullscreen) display.set_fullscreen(s.fullscreen);
+        display.set_player_controllers(s.controller1, s.controller2);
+        display.set_input_thresholds(s.stick_threshold, s.trigger_threshold, s.stick_deadzone, s.circular_sticks);
+        display.set_rumble_strength(s.rumble_strength);
 #endif
         // The display's refresh for the frame caps' grid, and how far ahead the game may run of it.
-        const float hz = display.refresh_rate();
-        pacing::set_display(pacing::Rate{uint32_t(std::lround(double(hz) * 1000.0)), 1000}, s.vsync, s.variable_refresh);
+        const auto refresh = display.refresh_fraction();
+        {
+            std::lock_guard lk(paced_lock);
+            paced_refresh = refresh, paced_vsync = s.vsync, paced_vrr = s.variable_refresh, paced = true;
+            pacing::set_display({refresh.num, refresh.den}, s.vsync, s.variable_refresh);
+        }
         render::set_frames_ahead(pacing::frames_ahead(s.vsync, s.low_latency));
         render::set_present_at_flip(!s.vsync || s.variable_refresh);  // (FIFO vsync paces the frames itself)
         render::set_anisotropy(float(s.anisotropic_filtering ? s.anisotropic_filtering : 1));
@@ -285,24 +461,52 @@ void host_loop(const HostOptions& options) {
 #endif
     };
     settings::set_hooks(std::move(hooks));
+    settings::set_largest_image(display.gpu().properties.limits.maxImageDimension2D);
     const auto window_size = [&display](unsigned& w, unsigned& h) {
         int iw = 0, ih = 0;
         auto* window = static_cast<SDL_Window*>(display.sdl_window());
-        if (!window || !SDL_GetWindowSizeInPixels(window, &iw, &ih) || iw <= 0 || ih <= 0) return false;
+        if (!window) return false;
+        // Full screen, the monitor's own mode (the window may still be at its windowed size while it changes over;
+        // a 21:9 preset then takes the monitor's exact shape from the first frame, settings.cpp).
+        if (display.fullscreen())
+            if (const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+                m && m->w > 0 && m->h > 0) {
+                const float density = m->pixel_density > 0.0f ? m->pixel_density : 1.0f;
+                w = unsigned(std::lround(float(m->w) * density)), h = unsigned(std::lround(float(m->h) * density));
+                return true;
+            }
+        if (!SDL_GetWindowSizeInPixels(window, &iw, &ih) || iw <= 0 || ih <= 0) return false;
         w = unsigned(iw), h = unsigned(ih);
         return true;
     };
     unsigned window_w = 0, window_h = 0;
-    if (window_size(window_w, window_h)) settings::set_window(window_w, window_h);
+    if (window_size(window_w, window_h)) {
+        settings::set_window(window_w, window_h);
+        log("host: the picture's area %ux%u (aspect %.4f)%s", window_w, window_h, double(window_w) / double(window_h),
+            display.fullscreen() ? ", full screen" : "");
+    }
     bool focused = display.focused();
     settings::apply_settings(started, settings::Apply::startup);  // before the game boots
+    // (apply's focus starts as focused: a window that starts without it, the player clicking elsewhere during the
+    // start, was never muted by mute_unfocused until it had gained and lost the focus once.)
+    settings::set_focused(focused);
 #endif
 #if TOAD_SETTINGS_MENU
     std::unique_ptr<settings::Menu> menu;
+    std::chrono::steady_clock::time_point next_menu_present{};
+    std::chrono::steady_clock::time_point last_game_present{};
+    uint64_t last_game_picture = 0;
     if (!o.headless && !replaying) {
+        settings::Menu::Game game_controls{};
+#if TOAD_GAME
+        game_controls = {[&pause_for_menu](bool pause) { pause_for_menu = pause; }, game::frames_parked};
+#endif
         menu = std::make_unique<settings::Menu>(display, base, overrides, qilin::native_path(options.data),
-                                                settings::Menu::Game{}, writable);
-        for (const std::string& e : errors) menu->notify(e);
+                                                std::move(game_controls), writable);
+        // One banner (each notify replaces the last): every mistake said, not only the last one.
+        std::string said;
+        for (const std::string& e : errors) said += (said.empty() ? "" : "\n") + e;
+        if (!said.empty()) menu->notify(said);
     }
 #endif
 #if TOAD_HID
@@ -321,15 +525,22 @@ void host_loop(const HostOptions& options) {
 #if TOAD_SETTINGS_APPLY
     // The first player's controls as the settings bind them: the keyboard and the controller.
     static settings::Remapper remapper;
-    const auto look_up = [&display] {
+    const auto look_up = [&display, &overrides] {
         const settings::Settings s = settings::applied();
         remapper.look_up(s.controls,
                          [](const char* name, void* d) { return static_cast<qilin::host::Display*>(d)->key_code(name); },
                          &display);
+        // A key's name the keyboard doesn't know (key:Spacebar written by hand for key:Space) binds nothing: said,
+        // once a look-up, instead of a button that silently never works from the keyboard.
+        for (const auto& list : s.controls)
+            for (const settings::Binding& b : list)
+                if (b.kind == settings::Binding::kKey && display.key_code(b.key.c_str()) < 0)
+                    log("settings: key:%s isn't a recognized keyboard input (%s)", b.key.c_str(),
+                        overrides.bindings ? "this run's bindings file" : "captaintoad.ini");
     };
     look_up();
     remap = [](const qilin::host::PadState& pad, const bool* keys, int key_count) {
-        return remapper.apply(pad, keys, key_count);
+        return remapper.apply(pad, keys, key_count, base.circular_sticks);
     };
 #endif
 #endif
@@ -342,7 +553,12 @@ void host_loop(const HostOptions& options) {
     if (!replaying) {
         save::Chooser choose = save::choose_from_environment;
 #if TOAD_SAVE_ASK
-        if (!o.headless) choose = save::message_box_chooser();
+        if (!o.headless) {
+            choose = [ask = save::message_box_chooser()](const std::vector<save::Found>& found) {
+                const auto pick = save::choose_from_environment(found);
+                return pick == save::kNotAsked ? ask(found) : pick;
+            };
+        }
 #endif
         const save::Result r = save::at_startup(qilin::native_path(options.data), save::Environment::current(), choose);
         if (!r.message.empty()) log("save: %s", r.message.c_str());
@@ -350,13 +566,27 @@ void host_loop(const HostOptions& options) {
 #endif
     nvn::preload_shaders();
     if (options.start) options.start();
+    std::future<std::string> screenshot_job;
+    const auto report_screenshot = [&](const std::string& message) {
+        log("%s", message.c_str());
+#if TOAD_SETTINGS_MENU
+        if (menu && menu->ok()) menu->notify(message, 5000);
+#endif
+    };
+    const auto finish_screenshot = [&] {
+        try {
+            report_screenshot(screenshot_job.get());
+        } catch (const std::exception& error) {
+            report_screenshot(std::string("Could not save screenshot. ") + error.what());
+        }
+    };
     while (display.poll()) {
         bool menu_open = false;
 #if TOAD_SETTINGS_MENU
         if (menu && menu->ok()) {
             menu->tick();
             if (menu->quit_requested()) break;
-            menu_open = menu->is_open();
+            menu_open = menu->blocks_game_input();
 #if TOAD_HID && TOAD_SETTINGS_APPLY
             if (menu->take_controls_changed()) look_up();
 #endif
@@ -366,24 +596,130 @@ void host_loop(const HostOptions& options) {
         if (unsigned w = 0, h = 0; window_size(w, h) && (w != window_w || h != window_h))
             settings::set_window(window_w = w, window_h = h);
         if (const bool f = display.focused(); f != focused) settings::set_focused(focused = f);
+        const auto refresh = display.refresh_fraction();
+        {
+            std::lock_guard lk(paced_lock);
+            if (paced && refresh != paced_refresh) {
+                paced_refresh = refresh;
+                pacing::set_display({refresh.num, refresh.den}, paced_vsync, paced_vrr);
+                if (refresh.num) log("host: the display's refresh is now %.2f Hz", refresh.hz());
+                else log("host: the display's refresh is no longer available");
+            }
+        }
 #endif
+        bool input_blocked = menu_open || display.focus_interrupted() || !display.focused();
+        uint32_t work_wait_us = 1000;
 #if TOAD_HID
-        if (!replaying) pads.sample(display, remap, menu_open);
+        if (!replaying) input_blocked = pads.sample(display, remap, input_blocked);
 #endif
+#if TOAD_GAME
+        const bool should_pause = !replaying && !o.headless &&
+                                  (pause_for_menu || (pause_when_unfocused && !display.focused()));
+        if (should_pause != pause_requested) {
+            pause_requested = should_pause;
+            game::pause_frames(should_pause);
+        }
+        const bool parked = should_pause && game::frames_parked();
+        if (parked && !menu_open) work_wait_us = 16'000;
+#if TOAD_AUDIO
+        if (parked != audio_paused) {
+            if (parked) audio::hle::set_paused(true);
+            {
+                const std::lock_guard lk(audio_lock);
+                audio_paused = parked;
+                audio_out->set_paused(parked);
+            }
+            if (!parked) audio::hle::set_paused(false);
+        }
+#endif
+        if (!replaying && !input_blocked) {
+            float dx = 0, dy = 0;
+            if (display.take_mouse_delta(dx, dy)) game::add_mouse_motion(dx, dy);
+        } else {
+            game::clear_mouse_motion();
+        }
+#endif
+        (void)input_blocked;
         (void)menu_open;
-        render::pump_wait(1000);  // up to 1 ms for the game's next work, then poll the window again
+        if (screenshot_job.valid() && screenshot_job.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
+            finish_screenshot();
+        if (display.take_screenshot_request() && !replaying) {
+            if (screenshot_job.valid()) {
+                report_screenshot("A screenshot is still being saved.");
+            } else if (auto shot = render::screenshot(); shot.rgba.empty()) {
+                report_screenshot("The game image could not be captured.");
+            } else {
+                try {
+                    const auto folder = options.screenshot_directory.empty()
+                        ? qilin::native_path(options.data) / "screenshots" : options.screenshot_directory;
+                    screenshot_job = std::async(std::launch::async, [folder, shot = std::move(shot)] {
+                        const auto file = folder / (qilin::host::capture_archive_name() + ".png");
+                        std::error_code error;
+                        std::filesystem::create_directories(folder, error);
+                        const bool saved = !error && qilin::host::create_capture(file, [&](FILE* png) {
+                            return qilin::host::write_rgb_png(png, shot.rgba, shot.width, shot.height);
+                        });
+                        return saved ? "Screenshot saved to " + qilin::utf8_path(file)
+                                     : "Could not save screenshot to " + qilin::utf8_path(folder);
+                    });
+                } catch (const std::exception& error) {
+                    report_screenshot(std::string("Could not start saving screenshot. ") + error.what());
+                }
+            }
+        }
+        render::pump_wait(work_wait_us);
+#if TOAD_GAME
+        if (parked) {
+            display.break_frame_interval();
+            render::break_timing_interval();
+        }
+#endif
+#if TOAD_SETTINGS_MENU
+        if (menu_open && menu->is_open()) {
+            const auto now = std::chrono::steady_clock::now();
+            const uint64_t picture = render::presented();
+            if (picture != last_game_picture) {
+                last_game_picture = picture;
+                last_game_present = now;
+            }
+#if TOAD_GAME
+            const bool menu_parked = game::frames_parked();
+#else
+            constexpr bool menu_parked = false;
+#endif
+            if (now >= next_menu_present && (menu_parked || now - last_game_present >= std::chrono::milliseconds(100))) {
+                next_menu_present = now + std::chrono::milliseconds(16);
+                display.present_again();
+            }
+        }
+#endif
 #if TOAD_REPLAY
-        replay::shown(render::presented(), [&] { return display.read_back(); }, o.width, o.height);
+        const auto frame = render::last_present();
+        replay::shown(frame.number, [&] { return frame.has_image ? display.read_back() : std::vector<uint8_t>{}; },
+                      o.width, o.height);
         if (replay::finished()) break;
 #endif
     }
     (void)replaying;
     log("host: the end (the window closed, the menu's quit or the replay's end)");
+#if TOAD_SETTINGS_MENU
+    if (menu && menu->ok()) menu->finish();
+#endif
+    if (screenshot_job.valid()) finish_screenshot();
+#if TOAD_AUDIO
+    audio::hle::finish_capture();
+#endif
+    // A save the game is committing is let finish first (it takes well under a second), not cut short and dropped.
+    if (!fs_wait_idle(3000)) log("host: a file call of the game's was still going after 3 s: leaving without it");
     // The renderer let go of the GPU first: it saves the pipeline cache and waits for its work. Then out, with the
     // game's threads still running: no destructors.
     render::detach();
     stub_report();
+#if TOAD_REPLAY
+    std::_Exit(replay::capture_failed() ? 1 : 0);
+#else
     std::_Exit(0);
+#endif
 }
 
 }  // namespace nx

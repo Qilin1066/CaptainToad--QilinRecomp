@@ -16,32 +16,42 @@
 # (without SVE/LSE), so an ARM build runner's extensions cannot hide a bad
 # CPU target in the player's compile or the C++ libraries built at link time.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# -ge 1 ] && [ $# -le 2 ] || { echo "usage: tools/player-kit/smoke-linux.sh <download.tar.gz> [oldest glibc]" >&2; exit 2; }
-tarball=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 floor=${2:-2.35}
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/package-path.sh"
+tarball=$(package_path "$1")
+fail() { echo "smoke test: $*" >&2; exit 1; }
+[ -f "$tarball" ] || fail "no download archive at $tarball"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-fail() { echo "smoke test: $*" >&2; exit 1; }
 
 mkdir "$scratch/unpacked"
 tar -xzf "$tarball" -C "$scratch/unpacked"
-set -- "$scratch"/unpacked/*
-[ $# -eq 1 ] && [ -d "$1" ] || fail "the download should hold one folder"
-top=$1
+top=
+for entry in "$scratch/unpacked/"* "$scratch/unpacked/".[!.]* "$scratch/unpacked/"..?*; do
+    if [ -e "$entry" ] || [ -L "$entry" ]; then
+        [ -z "$top" ] && [ -d "$entry" ] && [ ! -L "$entry" ] || fail "the download should hold one folder"
+        top=$entry
+    fi
+done
+[ -n "$top" ] || fail "the download should hold one folder"
 kit="$top/kit"
 # game.txt as the launcher reads it (kit_text.hpp): spaces around '=', a later line wins.
-setting() { tr -d '\r' < "$kit/game.txt" | sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" | tail -n 1; }
+. "$here/smoke-flags.sh"
+setting() { smoke_flag_value "$1" "$kit/game.txt" || true; }
 title=$(setting title)
 exe=$(setting exe)
 [ -n "$title" ] && [ -n "$exe" ] || fail "kit/game.txt has no title or exe"
 game=$(setting game)
-. "$here/games.sh"   # what tools/game.conf says of it
+. "$here/games.sh"
 case $exe in *.exe) fail "game.txt's exe is $exe: no .exe on Linux" ;; esac
 grep -qx 'compiler=toolchain/zig/zig' "$kit/game.txt" && grep -qx 'compiler_args=c++' "$kit/game.txt" || fail "game.txt doesn't name zig as the compiler"
 for f in "Play $title" README.txt kit/qilin kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png kit/toolchain/zig/zig \
          kit/python/bin/python3 kit/lift/recomp/__main__.py kit/lift/v130_dispatched.txt \
-         kit/bin/shader_xlate kit/gpu/build_shader_cache.py kit/gpu/shader_archives.py kit/switch/nso_info.py; do
+         kit/bin/shader_xlate kit/gpu/build_shader_cache.py kit/gpu/shader_archives.py kit/switch/nso_info.py \
+         kit/tools/staged_output.py; do
     [ -f "$top/$f" ] || fail "no $f"
 done
 for f in "Play $title" kit/qilin kit/toolchain/zig/zig kit/bin/shader_xlate; do [ -x "$top/$f" ] || fail "$f isn't executable"; done
@@ -50,7 +60,7 @@ for h in $KIT_HEADERS; do [ -f "$kit/include/$h" ] || fail "kit/include lacks th
 [ -n "$(ls "$kit/include")" ] || fail "kit/include is empty"
 [ -n "$(ls "$top/LICENSES")" ] || fail "LICENSES is empty"
 for f in zig/LICENSE zig/lib/libcxx/LICENSE.TXT SDL3/LICENSE.txt "Dear ImGui/LICENSE.txt" volk/LICENSE.md \
-         "AMD FidelityFX FSR 1/LICENSE.txt" SMAA/LICENSE.txt; do
+         "AMD FidelityFX FSR 1/LICENSE.txt" "AMD FidelityFX FSR 3/LICENSE.txt" SMAA/LICENSE.txt; do
     [ -s "$top/LICENSES/$f" ] || fail "no LICENSES/$f"
 done
 printf '%s\n' "$EXTRA_LICENCES" | while IFS= read -r f; do
@@ -71,7 +81,20 @@ zig_version=$("$zig" c++ --version) || fail "the bundled zig doesn't run"
 printf '%s\n' "$zig_version" | head -1
 
 # build-flags.txt as the launcher reads it (build.cpp): `name = value`, $kit the kit.
-flag() { sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" "$kit/build-flags.txt" | sed "s|\\\$kit|$kit|g"; }
+flags_file="$kit/build-flags.txt"
+flag() { smoke_flag_value "$1" "$flags_file" || true; }
+default_game=$(smoke_flag_value game "$kit/game.txt" || true)
+compile_cc() (
+    compile_flags=$1
+    shift
+    smoke_build "$kit" "$default_game" "$compile_flags" '' "$zig" c++ "$@"
+)
+link_cc() (
+    link_game=$1
+    shift
+    smoke_build "$kit" "${link_game:-$default_game}" "$ldflags" "$libs" "$zig" c++ "$@"
+)
+
 cxxflags=$(flag cxxflags)
 native=$(flag native)
 ldflags=$(flag ldflags)
@@ -112,9 +135,9 @@ int main() {
 EOF
 cd "$scratch"
 # shellcheck disable=SC2086
-"$zig" c++ $cxxflags $native -c hello.cpp -o hello.o
+compile_cc "$cxxflags $native" -c hello.cpp -o hello.o
 # shellcheck disable=SC2086
-"$zig" c++ $ldflags -o hello hello.o $sys_libs
+compile_cc "$ldflags" -o hello hello.o $sys_libs
 said=$(./hello) || fail "the compiled program failed (exit $?): $said"
 [ "$said" = "hello 48 odd" ] || fail "the compiled program said: $said"
 echo "compile, link and run: ok"
@@ -123,9 +146,9 @@ echo "compile, link and run: ok"
 # without its game folder, the game stops at once with its usage (game.conf's
 # USAGE_EXIT), having loaded every library it links.
 # shellcheck disable=SC2086
-"$zig" c++ $cxxflags $native -c "$here/link_check.cpp" -o link_check.o
+compile_cc "$cxxflags $native" -c "$here/link_check.cpp" -o link_check.o
 # shellcheck disable=SC2086
-"$zig" c++ $ldflags -o "$exe" link_check.o $libs
+link_cc '' -o "$exe" link_check.o
 set +e
 "./$exe" > run.txt 2>&1
 code=$?
@@ -142,9 +165,9 @@ if [ "${QILIN_ARM64_BASELINE_TEST:-0}" = 1 ]; then
 int main() { asm volatile("cntb x9" ::: "x9"); return 0; }
 EOF
     # shellcheck disable=SC2086
-    "$zig" c++ $cxxflags -mcpu=cortex_x3 -c sve-control.cpp -o sve-control.o
+    compile_cc "$cxxflags" -mcpu=cortex_x3 -c sve-control.cpp -o sve-control.o
     # shellcheck disable=SC2086
-    "$zig" c++ $ldflags -o sve-control sve-control.o $sys_libs
+    compile_cc "$ldflags" -o sve-control sve-control.o $sys_libs
     set +e
     (ulimit -c 0; qemu-aarch64 -cpu cortex-a53 ./sve-control) > sve-control.txt 2>&1
     code=$?
@@ -172,7 +195,7 @@ DOTNET_ROOT=/nonexistent "$kit/bin/shader_xlate" > xlate.log 2>&1
 code=$?
 set -e
 [ "$code" -eq 2 ] && grep -q '^usage: shader_xlate' xlate.log || { cat xlate.log; fail "the kit's shader translator didn't start (exit $code)"; }
-"$kit/python/bin/python3" -I "$kit/gpu/build_shader_cache.py" --help > /dev/null || fail "the kit's Python can't run the shader scripts"
+"$kit/python/bin/python3" -I -B "$kit/gpu/build_shader_cache.py" --help > /dev/null || fail "the kit's Python can't run the shader scripts"
 "$kit/python/bin/python3" -I -c "import sys; sys.path[:0] = sys.argv[1:]; import shader_archives, nso_info" "$kit/gpu" "$kit/switch" ||
     fail "the kit's Python can't load the shader scripts"
 # The launcher's identify contract: JSON on standard output, and

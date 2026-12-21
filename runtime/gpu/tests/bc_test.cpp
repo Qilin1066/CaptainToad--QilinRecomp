@@ -1,5 +1,6 @@
 // BCn decoding on blocks built by hand: the colours follow from the BC1-BC5 rules (DirectX's block compression
 // documentation); BC6H and BC7 from blocks whose mode makes every texel one known colour.
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -61,6 +62,10 @@ int main() {
     CHECK(r[0] == 200 && r[1] == 0 && r[2] == 0 && r[3] == 255);
     CHECK(r[4] == 100);
     CHECK(r[8] == 200);
+    alignas(uint64_t) uint8_t shifted[9] = {};
+    std::memcpy(shifted + 1, bc4.data(), bc4.size());
+    std::vector<uint8_t> aligned_result(64);
+    CHECK(decode_bc(BcFormat::bc4, std::span(shifted).subspan(1), 4, 4, 1, aligned_result) && aligned_result == r);
     // Signed BC4: -127..127 endpoints as SNORM bytes, alpha 127 (1.0).
     std::vector<uint8_t> bc4s = {uint8_t(-100), 50, 0b001'000, 0, 0, 0, 0, 0};
     auto rs = decode(BcFormat::bc4_signed, bc4s, 4, 4);
@@ -95,6 +100,26 @@ int main() {
     std::memcpy(px, h.data(), 8);
     CHECK(px[0] == 0 && px[1] == 0 && px[2] == 0 && px[3] == 0x3C00);
 
+    // Compare direct and clipped rows for a two-slice image using both pitches and alignments.
+    for (const auto& [format, block] : {std::pair{BcFormat::bc1, &c1}, std::pair{BcFormat::bc4_signed, &bc4s},
+                                        std::pair{BcFormat::bc7, &bc7}, std::pair{BcFormat::bc6h_unsigned, &bc6}}) {
+        std::vector<uint8_t> blocks;
+        for (int i = 0; i < 8; ++i) blocks.insert(blocks.end(), block->begin(), block->end());
+        const size_t pixel = bc_decoded_bytes(format);
+        const auto reference = decode(format, *block, 4, 4);
+        const size_t bytes = 7 * 6 * pixel * 2;
+        std::vector<uint8_t> direct(bytes, 0xBC), shifted_output(bytes + 2, 0xBC);
+        CHECK(decode_bc(format, blocks, 7, 6, 2, direct));
+        CHECK(decode_bc(format, blocks, 7, 6, 2, std::span(shifted_output).subspan(1, bytes)));
+        CHECK(shifted_output.front() == 0xBC && shifted_output.back() == 0xBC);
+        CHECK(std::equal(direct.begin(), direct.end(), shifted_output.begin() + 1));
+        for (size_t slice = 0; slice < 2; ++slice)
+            for (size_t y = 0; y < 6; ++y)
+                for (size_t x = 0; x < 7; ++x)
+                    CHECK(std::memcmp(direct.data() + ((slice * 6 + y) * 7 + x) * pixel,
+                                      reference.data() + ((y % 4) * 4 + x % 4) * pixel, pixel) == 0);
+    }
+
     // A 6x5 image: 2x2 blocks, edges clipped; and refusals.
     std::vector<uint8_t> four;
     for (int k = 0; k < 4; k++) four.insert(four.end(), bc4.begin(), bc4.end());
@@ -104,5 +129,12 @@ int main() {
     CHECK(!decode_bc(BcFormat::bc4, std::span(four).first(24), 6, 5, 1, img));
     CHECK(!decode_bc(BcFormat::bc4, four, 6, 5, 1, std::span(img).first(10)));
     CHECK(!decode_bc(BcFormat::bc4, four, 0, 5, 1, img));
+    const auto unknown = static_cast<BcFormat>(255);
+    CHECK(!bc_block_bytes(unknown) && !bc_decoded_bytes(unknown) && !decode_bc(unknown, four, 4, 4, 1, img));
+    CHECK(!decode_bc(BcFormat::bc1, {}, UINT32_MAX, UINT32_MAX, UINT32_MAX, img));
+    std::vector<uint8_t> shared(64, 0x42);
+    const auto original = shared;
+    CHECK(!decode_bc(BcFormat::bc4, std::span(shared).first(8), 4, 4, 1, shared));
+    CHECK(shared == original);
     return test::check_result();
 }

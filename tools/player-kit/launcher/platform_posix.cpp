@@ -5,9 +5,13 @@
 #include "platform.hpp"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/file.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <sys/sysctl.h>
@@ -39,6 +43,26 @@ fs::path from_utf8(std::string_view utf8) { return fs::path(std::string(utf8)); 
 std::string show(const fs::path& path) { return path.string(); }
 
 fs::path long_path(const fs::path& path) { return path; }  // no such limit here
+fs::path plain_path(const fs::path& path) { return path; }
+
+std::optional<FileStamp> file_stamp(const fs::path& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return std::nullopt;
+#if defined(__APPLE__)
+    const struct timespec& written = st.st_mtimespec;
+    const struct timespec& changed = st.st_ctimespec;
+#else
+    const struct timespec& written = st.st_mtim;
+    const struct timespec& changed = st.st_ctim;
+#endif
+    FileStamp out;
+    out.key = std::to_string(static_cast<unsigned long long>(st.st_dev)) + ":" + std::to_string(static_cast<unsigned long long>(st.st_ino)) +
+              ":" + std::to_string(static_cast<long long>(st.st_size)) + ":" + std::to_string(static_cast<long long>(written.tv_sec)) + "." +
+              std::to_string(static_cast<long>(written.tv_nsec)) + ":" + std::to_string(static_cast<long long>(changed.tv_sec)) + "." +
+              std::to_string(static_cast<long>(changed.tv_nsec));
+    out.newest = std::max<std::int64_t>(written.tv_sec, changed.tv_sec);
+    return out;
+}
 
 std::string environment(const char* name) {
     const char* v = std::getenv(name);
@@ -50,10 +74,14 @@ fs::path user_data_base() {
 #if defined(__APPLE__)
     return home.empty() ? fs::path() : fs::path(home) / "Library" / "Application Support";
 #else
-    if (const std::string xdg = environment("XDG_DATA_HOME"); !xdg.empty()) return xdg;
+    // A relative XDG_DATA_HOME is invalid and ignored (XDG Base Directory spec), as the game's
+    // own data folder (host/src/paths.cpp, settings.cpp) does: the saves stay put.
+    if (const std::string xdg = environment("XDG_DATA_HOME"); !xdg.empty() && xdg.front() == '/') return xdg;
     return home.empty() ? fs::path() : fs::path(home) / ".local" / "share";
 #endif
 }
+
+fs::path system_fonts_folder() { return {}; }
 
 fs::path own_path() {
 #if defined(__APPLE__)
@@ -75,6 +103,22 @@ fs::path own_path() {
 std::expected<void, std::string> rename_over(const fs::path& from, const fs::path& to) {
     if (std::rename(from.c_str(), to.c_str()) == 0) return {};
     return std::unexpected(std::string(std::strerror(errno)));
+}
+
+std::expected<bool, std::string> publish_new_file(const fs::path& from, const fs::path& to) {
+#if defined(__linux__) && defined(SYS_renameat2)
+    constexpr unsigned rename_noreplace = 1;
+    if (syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), rename_noreplace) == 0) return true;
+    if (errno == EEXIST) return false;
+    if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) return std::unexpected(system_message(errno));
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    if (renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0) return true;
+    if (errno == EEXIST) return false;
+    if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOTSUP) return std::unexpected(system_message(errno));
+#endif
+    if (link(from.c_str(), to.c_str()) == 0) return true;  // caller removes the private staging directory
+    if (errno == EEXIST) return false;
+    return std::unexpected(system_message(errno));
 }
 
 std::expected<void, std::string> swap_in(const fs::path& target, const fs::path& staged, const fs::path& previous) {
@@ -219,6 +263,7 @@ fs::path scratch_file(std::string_view what) {
 // curl (or wget) fetching `url` to `to`; `received` follows the file's size.
 std::expected<void, std::string> transfer(const std::string& url, const std::vector<std::string>& headers, const fs::path& to,
                                           std::atomic<std::uint64_t>* received, const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) return std::unexpected("stopped");
     if (!url.starts_with("https://")) return std::unexpected("not an https address: " + url);
     const fs::path errors = scratch_file("errors.txt");
     if (errors.empty() || to.empty()) return std::unexpected(std::string("can't make a private temporary folder to download into"));
@@ -229,7 +274,10 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
     if (const fs::path curl = find_program("curl"); !curl.empty()) {
         c.exe = curl;
         c.args = {"--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https",
-                  "--connect-timeout", "15", "--retry", "2", "--user-agent", "QilinRecomp-launcher", "--output", to.string()};
+                  "--connect-timeout", "15", "--retry", "2",
+                  // A connection that stalls (Wi-Fi gone, a half-open proxy) ends after a minute with no
+                  // data, as wget's --timeout and WinHTTP's receive timeout do: curl itself waits forever.
+                  "--speed-limit", "1", "--speed-time", "60", "--user-agent", "QilinRecomp-launcher", "--output", to.string()};
         for (const std::string& h : headers) c.args.insert(c.args.end(), {"--header", h});
     } else if (const fs::path wget = find_program("wget"); !wget.empty()) {
         // wget's --https-only holds only for recursive downloads: it follows a redirect to
@@ -299,14 +347,29 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
         }
         return {};
     }
-    if (said.find("403") != std::string::npos || said.find("429") != std::string::npos)
-        return std::unexpected(std::string("GitHub is turning away too many requests just now: try again in an hour"));
+    // The HTTP status as curl (--fail: "returned error: 403") and wget ("ERROR 403: Forbidden")
+    // say it: any other number in the text (a port, milliseconds, bytes left) said "too many
+    // requests" for a dropped connection.
+    const auto status = [&](std::string_view number) {
+        return said.find("error: " + std::string(number)) != std::string::npos || said.find("ERROR " + std::string(number)) != std::string::npos;
+    };
+    if (status("403") || status("429")) {
+        // GitHub's limit for addresses that ask too often; another server (Dolphin's) refusing is its own.
+        const std::string_view host = std::string_view(url).substr(8, std::string_view(url).find_first_of("/:?#", 8) - 8);
+        if (host == "github.com" || host.ends_with(".github.com") || host.ends_with(".githubusercontent.com"))
+            return std::unexpected(std::string("GitHub is turning away too many requests just now: try again in an hour"));
+        return std::unexpected(std::string("the server turned the request away (") + (status("403") ? "403" : "429") + "): try again later");
+    }
     std::string lower_said = said;
     for (char& ch : lower_said)
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    // curl's "Could not resolve host", "Failed to connect", "Connection timed out"; wget's "unable to resolve".
-    if (lower_said.find("resolve") != std::string::npos || lower_said.find("connect") != std::string::npos)
-        return std::unexpected(std::string("can't reach the server (is this computer online?)"));
+    // curl's "Could not resolve host", "Failed to connect", "Connection timed out"; wget's "unable to resolve",
+    // "failed: Connection refused". Not every word "connect": curl's "SSL_connect" and "Connection reset by
+    // peer" are a secure connection or a server failing, not this computer being offline.
+    for (const char* offline : {"could not resolve", "couldn't resolve", "unable to resolve", "failed to connect", "connection timed out",
+                                "connection refused", "network is unreachable", "temporary failure in name resolution"})
+        if (lower_said.find(offline) != std::string::npos)
+            return std::unexpected(std::string("can't reach the server (is this computer online?)"));
     return std::unexpected(said.empty() ? describe_exit(code) : said);
 }
 
@@ -315,7 +378,7 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers) {
     const fs::path file = scratch_file("answer.txt");
     auto got = transfer(url, headers, file, nullptr, nullptr);
-    auto text = got ? read_file(file) : std::expected<std::string, std::string>(std::unexpected(got.error()));
+    auto text = got ? read_file(file, kMaxFetchedTextBytes) : std::expected<std::string, std::string>(std::unexpected(got.error()));
     std::error_code ec;
     fs::remove(file, ec);
     return text;
@@ -326,18 +389,29 @@ std::expected<void, std::string> download(const std::string& url, const fs::path
     return transfer(url, {}, to, &received, &cancel);
 }
 
-std::expected<void, std::string> unpack(const fs::path& archive, const fs::path& into, const fs::path& log) {
+std::expected<void, std::string> unpack(const fs::path& archive, const fs::path& into, const fs::path& log,
+                                        const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) return std::unexpected("stopped");
     const std::string name = archive.filename().string();
     std::error_code ec;
     fs::create_directories(into, ec);
     if (name.ends_with(".dmg")) {
 #if defined(__APPLE__)
-        // Mounted read-only and out of sight, its contents copied, unmounted.
-        const fs::path mount = into.parent_path() / "mounted";
-        fs::create_directories(mount, ec);
+        // Mounted read-only and out of sight, its contents copied, unmounted. Its
+        // mount point is made for it alone (mkdtemp), mounted-XXXXXX beside
+        // `into`: never a folder already there, or a volume an earlier try left
+        // mounted (update.cpp keeps a staging folder holding one).
+        std::string pattern = (into.parent_path() / "mounted-XXXXXX").string();
+        if (!mkdtemp(pattern.data())) return std::unexpected("can't make a mount point for the disk image (" + std::string(std::strerror(errno)) + ")");
+        const fs::path mount = pattern;
         auto attached = run(tool("/usr/bin/hdiutil", {"attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount.string(), archive.string()},
                                  into, log));
-        if (!attached || *attached != 0) return std::unexpected("the disk image can't be opened (" + (attached ? describe_exit(*attached) : attached.error()) + ")");
+        if (!attached || *attached != 0) {
+            // A partially successful attach may still occupy the mount point.
+            // Remove it only if it is an empty, unmounted directory.
+            fs::remove(mount, ec);
+            return std::unexpected("the disk image can't be opened (" + (attached ? describe_exit(*attached) : attached.error()) + ")");
+        }
         std::expected<void, std::string> result;
         int apps = 0;
         for (fs::directory_iterator it(mount, ec), end; !ec && it != end; it.increment(ec)) {
@@ -345,15 +419,24 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
             ++apps;
             Command copy = tool("/usr/bin/ditto", {it->path().string(), (into / it->path().filename()).string()}, into, log);
             copy.append = true;
-            const auto copied = run(copy);
-            if (!copied || *copied != 0) result = std::unexpected(std::string("copying from the disk image failed"));
+            const auto copied = run(copy, cancel);
+            if (!copied || *copied != 0) {
+                result = std::unexpected(copied ? std::string("copying from the disk image failed") : copied.error());
+                break;
+            }
         }
         if (ec) result = std::unexpected("the disk image can't be read (" + ec.message() + ")");
         else if (result && apps == 0) result = std::unexpected(std::string("the disk image holds no app"));
+        // Not a build tool: a Stop (stop_build_tools) must not cut the detach short.
         Command detach = tool("/usr/bin/hdiutil", {"detach", mount.string(), "-force"}, into, log);
         detach.append = true;
-        (void)run(detach);
+        detach.build_tool = false;
+        const auto detached = run(detach);
+        if (!detached || *detached != 0)
+            return std::unexpected("the disk image can't be detached (" + (detached ? describe_exit(*detached) : detached.error()) + ")");
         fs::remove(mount, ec);
+        if (ec) return std::unexpected("the disk image mount folder can't be removed (" + ec.message() + ")");
+        if (cancel && cancel->load()) return std::unexpected("stopped");
         return result;
 #else
         return std::unexpected(std::string("a .dmg is a macOS download"));
@@ -361,7 +444,7 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
     }
     const fs::path tar = find_program("tar");
     if (tar.empty()) return std::unexpected(std::string("this system has no tar to unpack it"));
-    const auto code = run(tool(tar, {"-xzf", archive.string(), "-C", into.string()}, into, log));
+    const auto code = run(tool(tar, {name.ends_with(".tar") ? "-xf" : "-xzf", archive.string(), "-C", into.string()}, into, log), cancel);
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};
@@ -370,7 +453,8 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
 std::expected<void, std::string> pack_staged(const fs::path& archive, const fs::path& from) {
     const fs::path tar = find_program("tar");
     if (tar.empty()) return std::unexpected(std::string("This system has no tar."));
-    const auto code = run(tool(tar, {"-czf", show(archive.lexically_relative(from)), "."}, from, {}));
+    const auto code = run(tool(tar, {archive.extension() == ".tar" ? "-cf" : "-czf",
+                                     show(archive.lexically_relative(from)), "."}, from, {}));
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};

@@ -1,6 +1,7 @@
 // The engine hooks without the game: the 1.3.0 table's shape, the fixed step, camera interpolation, the display
 // arithmetic, and the overrides installed into a made-up main module whose "game functions" are this test's.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdarg>
@@ -8,11 +9,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nx/cpu.h>
@@ -147,7 +150,7 @@ float drawn_x = 0.0f;          // the camera's x when the frame was drawn
 float true_x = 0.0f;           // the camera's x as the game last stepped it
 uint32_t agl_w = 0, agl_h = 0, agl_hw = 0, agl_hh = 0;  // what initAgl was given: docked, handheld
 float proj_aspect = 0.0f, proj_fovy = 0.0f;
-float stick_seen = 0.0f;
+float stick_seen = 0.0f, stick_seen_y = 0.0f, stick_input_y = 0.0f;
 
 void game_proc_frame(nx::CPU& c) {
     ++n_frames;
@@ -174,6 +177,7 @@ void game_movement(nx::CPU& c) {
     call("kitPreDrawGraphics", c);
     call("getRightStick", c);
     stick_seen = c.v[0].f32[0];
+    stick_seen_y = c.v[1].f32[0];
 }
 void game_director_update(nx::CPU&) {}
 void game_pre_draw(nx::CPU& c) {
@@ -195,7 +199,7 @@ void game_proj_set(nx::CPU& c) {
 }
 void game_right_stick(nx::CPU& c) {
     c.v[0].f32[0] = 0.25f;
-    c.v[1].f32[0] = 0.0f;
+    c.v[1].f32[0] = stick_input_y;
 }
 void game_other(nx::CPU&) {}
 
@@ -207,7 +211,7 @@ int32_t shadow_w = 0, shadow_h = 0;
 uint64_t sp_seen = 0;
 // sead::GameFrameworkNx with its CreateArg's display size (ints at +0xb4, +0xb8).
 struct alignas(16) GuestFramework {
-    uint8_t b[0x200] = {};
+    uint8_t b[0x300] = {};
 };
 GuestFramework g_framework;
 void game_init_graphics(nx::CPU& c) {
@@ -285,6 +289,11 @@ void set_up_layout() {
 }
 alignas(16) uint8_t g_guest_stack[4096];
 
+// The root heap's size and the effect textures' pool, as the game's own functions were given them.
+uint64_t framework_root_size = 0, dta_size = 0, dta_heap = 0;
+void game_framework_initialize(nx::CPU& c) { framework_root_size = *reinterpret_cast<const uint64_t*>(c.x[0]); }
+void game_dta_initialize(nx::CPU& c) { dta_size = c.x[2], dta_heap = c.x[4]; }
+
 uint64_t g_now = 0;
 uint64_t fake_clock() { return g_now; }
 
@@ -312,6 +321,8 @@ void set_up_module() {
     entry("shadowMapSetSize") = &game_shadow_set_size;
     entry("ui2dLayoutCalculateImpl") = &game_layout_calc;
     entry("euiLayoutCalculateImpl") = &game_layout_calc;
+    entry("frameworkInitialize") = &game_framework_initialize;
+    entry("dynamicTextureAllocatorInit") = &game_dta_initialize;
     g_updater.cam.pos = {0, 100, 500};
     g_updater.cam.at = {0, 0, 0};
     g_updater.cam.up = {0, 1, 0};
@@ -335,7 +346,7 @@ static void test_table() {
         check(s.size > 0, "sites have a size");
         if (s.use == Use::Override) ++overrides;
     }
-    check(overrides == 15, "fifteen overrides");
+    check(overrides == 22, "twenty-two overrides");
     for (const char* id : {"procFrame", "gameSystemMovement", "controllerMgrCalc", "initAgl", "perspectiveSet",
                            "initializeGraphicsSystem", "alInitDrawInfo", "euiSetupDrawInfoOrtho", "ui2dLayoutCalculateImpl",
                            "euiLayoutCalculateImpl", "shadowMapSetSize"})
@@ -368,7 +379,7 @@ static void test_dispatched_list() {
         check(found, "dispatched: an override of the table");
         ++rows;
     }
-    check(rows == 10, "dispatched: the ten directly called overrides");
+    check(rows == 17, "dispatched: the seventeen directly called overrides");
 #endif
 }
 
@@ -425,6 +436,14 @@ static void test_camera_math() {
     check(!lerp_camera(a, far, 0.5f, out) && near(out.pos.x, 5000), "a cut is not interpolated");
     const LookAt turned{{0, 0, 10}, {10, 0, 10}, {0, 1, 0}};  // 90 degrees
     check(!lerp_camera(a, turned, 0.5f, out), "a sharp turn is a cut");
+    auto rolled = b;
+    rolled.up = {0, -1, 0};
+    check(!lerp_camera(a, rolled, 0.5f, out) && near(out.up.y, -1.0f), "opposite up vectors do not collapse at the midpoint");
+    check(!lerp_camera(a, b, std::numeric_limits<float>::quiet_NaN(), out) && near(out.pos.x, b.pos.x),
+          "invalid interpolation time leaves the current camera intact");
+    auto collapsed = b;
+    collapsed.at = collapsed.pos;
+    check(!lerp_camera(a, collapsed, 0.5f, out), "a camera with no viewing direction is not interpolated");
 }
 
 static void test_display() {
@@ -451,6 +470,8 @@ static void test_display() {
     check(near(q.aspect, 21.0f / 9.0f) && near(q.fovy, 0.785f), "Hor+: aspect widened, vertical fov kept");
     q = adjust_perspective({1, 10000, 0.785f, 1.0f}, uw);
     check(near(q.aspect, 1.0f), "a square projection (render to texture) is left");
+    q = adjust_perspective({1, 10000, 0.785f, kAspect169}, plan_display(0.0f), 1.0f, 16);
+    check(q.near_z == 1.0f && q.far_z == 160000.0f, "draw distance extends the far clipping plane");
     q = adjust_perspective({1, 10000, 0.785f, kAspect169}, plan_display(0.0f), 1.2f);
     check(near(q.fovy, 0.942f) && near(q.aspect, kAspect169), "fov scale");
     float sx = 0, sy = 0;
@@ -502,11 +523,101 @@ static void test_display() {
     check(a.widen && a.descend, "edges: a full-screen container widens and its panes are looked at");
     a = layout_pane({-800, 200, 100, 0, false}, 1920, 1080, 1.0f, HudPlace::edges);
     check(a.shift == 0.0f && !a.widen, "16:9: nothing");
+    // The effect textures' pool: the game's 100 MiB at its own area, its measured use (66 MiB) times the area above,
+    // limited past the most.
+    check(texture_pool_for(1920, 1080) == kGameTexturePool && texture_pool_for(1280, 720) == kGameTexturePool,
+          "pool: the game's own at its size or below");
+    check(texture_pool_for(2304, 1296) == kGameTexturePool, "pool: the game's own while the use fits in it (120%)");
+    check(texture_pool_for(3840, 2160) == 264ull << 20, "pool: four times the use at 200%");
+    check(texture_pool_for(10080, 4320) == 1386ull << 20, "pool: 400% at 21:9 needs 1386 MiB");
+    check(near(scale_for_pool(16.0f / 9.0f, 4.0f, kMaxTexturePool), 4.0f), "pool: 400% at 16:9 fits");
+    check(near(scale_for_pool(21.0f / 9.0f, 4.0f, kMaxTexturePool), 4.0f), "pool: 400% at 21:9 fits");
+    const float s329 = scale_for_pool(32.0f / 9.0f, 4.0f, kMaxTexturePool);
+    check(s329 < 4.0f && s329 > 3.85f, "pool: 400% at 32:9 is limited (about 395%)");
+    {
+        const DisplayPlan limited = plan_display(32.0f / 9.0f, s329);
+        check(texture_pool_for(limited.width, limited.height) <= kMaxTexturePool, "pool: the limited scale fits");
+    }
+    {
+        const float own = scale_for_pool(0.0f, 2.0f, kGameTexturePool);
+        check(own > 1.2f && own < 1.25f, "pool: the game's pool alone holds about 123%");
+    }
+    check(near(scale_for_pool(0.0f, 0.5f, kGameTexturePool), 0.5f), "pool: below the game's scale, as asked");
+    const float capped = scale_for_pool(0.0f, 1.0f, kGameTexturePool, 1000);
+    const DisplayPlan cap_plan = plan_display(0.0f, capped);
+    check(capped < 1.0f && cap_plan.width <= 1000 &&
+          !plan_fits(plan_display(0.0f, capped + 0.01f), kGameTexturePool, 1000),
+          "pool: find the largest safe percentage even below native resolution");
+    check(texture_pool_for(UINT32_MAX, UINT32_MAX) == (UINT64_MAX & ~0xfffffull),
+          "pool: oversized estimates saturate at the largest whole MiB");
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const DisplayPlan recovered = plan_display(nan, nan);
+    check(recovered.width == 1920 && recovered.height == 1080, "display: invalid numeric inputs use the default dimensions");
+    check(!plan_fits(plan_display(0.0f, 1.0f, 0), kMaxTexturePool, 16384), "an empty frame buffer is not a usable plan");
+    check(blend_for_steps(1e-9f, 3) > 2.9e-9f, "very small exposure rates still accumulate across logic steps");
+    // The frame buffer from the picture's area: whole factors for integer scaling, the largest the pool allows.
+    {
+        const float ultra = 3440.0f / 1440.0f;
+        ScalePick pk = pick_scale(ultra, 1440, 4.0f, true, kMaxTexturePool);
+        DisplayPlan pp = plan_display(ultra, pk.scale);
+        check(near(pk.factor, 3.0f) && pk.limited && near(pk.asked, 4.0f), "pick: 3440x1440 x4 whole is limited to x3");
+        check(pp.width == 10320 && pp.height == 4320, "pick: x3 of 3440x1440 is 10320x4320");
+        check(texture_pool_for(pp.width, pp.height) == 1419ull << 20, "pick: x3 of 3440x1440 needs 1419 MiB");
+        pk = pick_scale(ultra, 1440, 1.0f, true, kMaxTexturePool);
+        pp = plan_display(ultra, pk.scale);
+        check(near(pk.factor, 1.0f) && !pk.limited && pp.width == 3440 && pp.height == 1440, "pick: x1 is the display");
+        pk = pick_scale(ultra, 1440, 0.5f, true, kMaxTexturePool);
+        check(near(pk.factor, 1.0f), "pick: whole factors are at least 1");
+        pk = pick_scale(ultra, 1440, 4.0f, true, 4096ull << 20);
+        pp = plan_display(ultra, pk.scale);
+        check(near(pk.factor, 4.0f) && pp.width == 13760 && pp.height == 5760, "pick: x4 with a larger pool: 13760x5760");
+        pk = pick_scale(ultra, 1440, 1.5f, false, kMaxTexturePool);
+        pp = plan_display(ultra, pk.scale);
+        check(near(pk.factor, 1.5f) && !pk.limited && pp.width == 5160 && pp.height == 2160, "pick: 150% of the picture");
+        pk = pick_scale(0.0f, 1080, 4.0f, true, kMaxTexturePool);
+        pp = plan_display(0.0f, pk.scale);
+        check(near(pk.factor, 4.0f) && pp.width == 7680 && pp.height == 4320, "pick: 1920x1080 x4 fits");
+        pk = pick_scale(0.0f, 0, 2.0f, false, kMaxTexturePool);
+        check(near(pk.scale, 2.0f), "pick: no picture: the game's 1080 lines");
+        // The graphics card's largest image: a phone's 2400x1080 at 400% (9600 wide) on a card of 8192.
+        const float phone = 2400.0f / 1080.0f;
+        pk = pick_scale(phone, 1080, 4.0f, false, kMaxTexturePool, 8192);
+        pp = plan_display(phone, pk.scale);
+        check(pk.limited && pp.width <= 8192 && pp.height <= 8192 && pp.width > 8000, "pick: kept within 8192 (any factor)");
+        pk = pick_scale(phone, 1080, 4.0f, true, kMaxTexturePool, 8192);
+        pp = plan_display(phone, pk.scale);
+        check(near(pk.factor, 3.0f) && pk.limited && pp.width == 7200, "pick: whole x4 kept to x3 within 8192");
+        pk = pick_scale(phone, 1080, 4.0f, false, kMaxTexturePool, 16384);
+        check(near(pk.factor, 4.0f) && !pk.limited, "pick: 16384 holds it");
+        pk = pick_scale(phone, 1080, 4.0f, false, kMaxTexturePool, 0);
+        check(near(pk.factor, 4.0f), "pick: an unknown largest image limits nothing");
+    }
+    const ScalePick sub_native = pick_scale(0.0f, 1080, 1.0f, true, kGameTexturePool, 1000);
+    check(sub_native.limited && sub_native.factor < 1.0f && plan_display(0.0f, sub_native.scale).width <= 1000,
+          "pick: fall back to a safe fractional size when a whole factor cannot fit");
+    // The 3D scene's buffers follow the frame buffer, the game's dynamic resolution kept.
+    check(scene_buffer_size(1920, 1920, 1920) == 1920 && scene_buffer_size(1080, 1080, 720) == 1080,
+          "scene: the game's own at its frame buffer or below");
+    check(scene_buffer_size(1920, 1920, 10320) == 10320 && scene_buffer_size(1080, 1080, 4320) == 4320,
+          "scene: x3 at 21:9 is the frame buffer");
+    check(scene_buffer_size(1344, 1920, 5760) == 4032 && scene_buffer_size(752, 1080, 3240) == 2256,
+          "scene: the game's 70% stays 70%");
+    check(scene_buffer_size(1336, 1920, 3440) % 8 == 0 && scene_buffer_size(0, 1920, 3440) == 0,
+          "scene: whole 8-pixel blocks, nothing stays nothing");
+    // The game's pointer: its flag found from kp::isGyroCursorAlwaysOn's code (adrp x8, #0x1006000 at main+0x27dd90;
+    // ldrb w0, [x8, #0xe68]), shown for a while after the player points.
+    check(gyro_cursor_flag_at(0x27dd90, 0xB0006C48u, 0x3979A100u) == 0x1006e68, "pointer: the flag's address");
+    check(gyro_cursor_flag_at(0x27dd90, 0xD503201Fu, 0x3979A100u) == 0, "pointer: other code: none");
+    check(!pointer_shown(5'000'000'000, 0), "pointer: hidden before any pointing");
+    check(pointer_shown(5'000'000'000, 4'000'000'000) && !pointer_shown(7'000'000'000, 4'000'000'000),
+          "pointer: shown for two seconds after pointing");
     // Shadow maps.
     check(shadow_size(1024, 1) == 1024 && shadow_size(1024, 2) == 2048 && shadow_size(1024, 4) == 4096,
           "shadow map 1x, 2x, 4x");
     check(shadow_size(4096, 4) == 8192 && shadow_size(1000, 2) == 2000 && shadow_size(0, 2) == 0,
           "shadow map capped, a multiple of 8, none left none");
+    check(shadow_size(INT32_MAX, 4) == 8192 && scene_buffer_size(INT32_MAX, 1, UINT32_MAX) == INT32_MAX,
+          "scene and shadow sizes stay inside their integer output ranges");
     mouse_to_stick(20, 0, 40, sx, sy);
     check(near(sx, 0.5f) && near(sy, 0.0f), "mouse to stick");
     mouse_to_stick(400, -400, 40, sx, sy);
@@ -514,10 +625,21 @@ static void test_display() {
 }
 
 static void test_overrides() {
+    nx::CPU c_pool{};
     set_up_module();
     const nx::Fn before = entry("procFrame");
     const InstallReport r = install_hooks(&fake_clock);
-    check(r.version == g_v130 && r.installed == 15 && r.missing == 0 && r.moved == 0, "all fifteen overrides installed");
+    check(r.version == g_v130 && r.installed == 22 && r.missing == 0 && r.moved == 0, "all overrides installed");
+    // Without the heaps' functions (nothing here has sead's ExpHeap::create) the pool is the game's own.
+    {
+        uint64_t arg[2] = {0x94b00000, 0};
+        c_pool.x[0] = reinterpret_cast<uint64_t>(arg);
+        call("frameworkInitialize", c_pool);
+        check(framework_root_size == 0x94b00000, "no pool: the root heap is the game's");
+        c_pool.x[2] = 0x6400000, c_pool.x[4] = 0x1234;
+        call("dynamicTextureAllocatorInit", c_pool);
+        check(dta_size == 0x6400000 && dta_heap == 0x1234, "no pool: the allocator's pool is the game's");
+    }
     check(entry("procFrame") != before, "procFrame_ taken over");
     auto c = std::make_unique<nx::CPU>();
 
@@ -545,15 +667,27 @@ static void test_overrides() {
     check(n_calc == n_move, "controllers sampled only on frames that step");
     check(halfway >= 55, "120 fps: draw-only frames see the camera between steps");
     check(n_predraw > n_move, "graphics prepared again after moving the camera");
+    check(n_predraw == n_frames, "120 fps: graphics prepared once a frame (a step's preparation waits for its cameras)");
     // The matrix written agrees with the interpolated position.
     const ViewMatrix m = look_at_matrix({g_updater.cam.pos, g_updater.cam.at, g_updater.cam.up});
     check(near(m.m[0][3], g_updater.cam.matrix[0][3], 1e-2), "the written view matrix is the camera's");
+
+    // 120 fps without interpolation: still prepared once a frame (the frames between steps draw too).
+    s.interpolate = false;
+    set_settings(s);
+    n_frames = n_move = n_predraw = 0;
+    for (int i = 0; i < 120; ++i) {
+        g_now += 8'333'334;
+        call("procFrame", *c);
+    }
+    check(n_move >= 59 && n_move <= 61 && n_predraw == n_frames, "120 fps, no interpolation: prepared every frame");
+    s.interpolate = true;
 
     // 30 fps: two steps every frame (not one: the game would run at half speed), the controllers sampled before
     // each, and no interpolation (every frame lands on a step).
     s.frame_rate = 30;
     set_settings(s);
-    n_frames = n_move = n_calc = 0;
+    n_frames = n_move = n_calc = n_predraw = 0;
     bool own_camera = true;
     for (int i = 0; i < 30; ++i) {
         g_now += 33'333'333 + (i % 2 ? 400'000 : -400'000);  // a little jitter either way
@@ -563,6 +697,7 @@ static void test_overrides() {
     check(n_frames == 30 && n_move == 60, "30 fps: two steps a frame, 60 a second");
     check(n_calc == n_move, "30 fps: the controllers sampled before each step");
     check(own_camera, "30 fps: the camera is the game's own");
+    check(n_predraw == 30, "30 fps: graphics prepared once a frame, after its second step");
 
     // The auto exposure blends once a step at every rate: after 45 steps from the same start, the exposure drawn is
     // the 60 fps one (30: two blends in one draw; 120: the frames between steps blend that step again, no further).
@@ -684,6 +819,24 @@ static void test_overrides() {
           "the translations are the game's again after the calculation");
     call("ui2dLayoutCalculateImpl", *c);
     check(near(calc_corner_x, -1100) && near(g_root.get<float>(0x50), 2520), "the next frame the same, not twice");
+    // The HUD moved to the middle in the menu, on the same layout: the edges' widths go back, the fade stays wide.
+    s.hud = HudPlace::centre;
+    set_settings(s);
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    c->x[0] = reinterpret_cast<uint64_t>(g_layout.b);
+    call("ui2dLayoutCalculateImpl", *c);
+    check(near(calc_corner_x, -800) && near(g_root.get<float>(0x50), 1920) && near(g_frame.get<float>(0x50), 1920) &&
+              near(g_fade.get<float>(0x50), 2520),
+          "edges to centre while playing: the layout as centred");
+    s.hud = HudPlace::edges;
+    set_settings(s);
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    c->x[0] = reinterpret_cast<uint64_t>(g_layout.b);
+    call("ui2dLayoutCalculateImpl", *c);
+    check(near(calc_corner_x, -1100) && near(g_root.get<float>(0x50), 2520) && near(g_frame.get<float>(0x50), 2520),
+          "and back to the edges");
     // Centred: nothing moves; a fresh layout's fade still covers the screen, its container does not widen.
     s.hud = HudPlace::centre;
     set_settings(s);
@@ -722,6 +875,51 @@ static void test_overrides() {
     g_now += 16'666'667;
     call("procFrame", *c);
     check(near(stick_seen, 0.25f), "and is used up");
+    s.camera_stick_gain = 2.0f;
+    s.invert_camera_x = true;
+    stick_input_y = -0.25f;
+    set_settings(s);
+    add_mouse_motion(10.0f, 0.0f);
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    check(near(stick_seen, -0.75f) && near(stick_seen_y, -0.5f), "horizontal inversion applies after mouse and stick are combined");
+    s.invert_camera_x = false;
+    s.invert_camera_y = true;
+    set_settings(s);
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    check(near(stick_seen, 0.5f) && near(stick_seen_y, 0.5f), "vertical inversion can be changed while playing");
+    add_mouse_motion(std::numeric_limits<float>::quiet_NaN(), 10.0f);
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    check(near(stick_seen, 0.5f) && near(stick_seen_y, 0.75f), "one invalid mouse axis preserves the other axis");
+    add_mouse_motion(20.0f, 20.0f);
+    clear_mouse_motion();
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    check(near(stick_seen, 0.5f) && near(stick_seen_y, 0.5f), "clearing pending mouse motion removes both deltas");
+    stick_input_y = 0.0f;
+
+    s.frame_rate = 30;
+    set_settings(s);
+    g_now += 33'333'334;
+    call("procFrame", *c);  // establish the frame stepper's wall-clock origin
+    const int frames_before_pause = n_frames;
+    pause_frames(true);
+    std::thread guest([&] { call("procFrame", *c); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!frames_parked() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool parked = frames_parked();
+    check(parked, "a pause request parks the guest at its frame boundary");
+    if (parked) {
+        check(n_frames == frames_before_pause, "a parked frame has not run the game");
+        g_now += 90'000'000;
+    }
+    pause_frames(false);
+    guest.join();
+    check(!frames_parked() && n_frames == frames_before_pause + 1, "resuming releases the parked frame");
+    check(last_step().ticks == 1, "resuming starts a fresh game clock without catching up menu time");
 }
 
 static void test_start_stage_request() {

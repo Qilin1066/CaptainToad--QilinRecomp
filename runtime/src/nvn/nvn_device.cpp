@@ -1,5 +1,6 @@
 // The NVN device: nvnDeviceGetInteger's answers and the device's own procs.
-#include <map>
+#include <iterator>
+#include <utility>
 
 #include "nvn.hpp"
 
@@ -9,7 +10,7 @@ namespace {
 
 // nvnDeviceGetInteger(const NVNdevice*, NVNdeviceInfo pname, int* value): the limits and alignments the driver
 // reports. "Provisional" values are fields the real driver fills in its device struct at initialization.
-const std::map<uint32_t, int32_t> kDeviceInfo = {
+constexpr std::pair<uint32_t, int32_t> kDeviceInfo[] = {
     {0, 0x35},   // API major: the game requires 53
     {1, 0x139},  // API minor: the game requires 312 or later
     {2, 0xe},
@@ -113,11 +114,17 @@ const std::map<uint32_t, int32_t> kDeviceInfo = {
     {98, 0x0},  // provisional: the driver reads [dev+0xbc]
 };
 
+static_assert([] {
+    for (size_t i = 0; i < std::size(kDeviceInfo); ++i)
+        if (kDeviceInfo[i].first != i) return false;
+    return true;
+}());
+
 void device_get_integer(CPU& c) {
     const uint32_t pname = uint32_t(c.x[1]);
-    auto it = kDeviceInfo.find(pname);
-    if (it == kDeviceInfo.end()) log("nvn: nvnDeviceGetInteger(%u) unknown -> 0 (lr %s)", pname, describe(c.x[30]).c_str());
-    if (c.x[2]) st<int32_t>(c.x[2], it == kDeviceInfo.end() ? 0 : it->second);
+    const bool known = pname < std::size(kDeviceInfo);
+    if (!known) log("nvn: nvnDeviceGetInteger(%u) unknown -> 0 (lr %s)", pname, describe(c.x[30]).c_str());
+    if (c.x[2]) st<int32_t>(c.x[2], known ? kDeviceInfo[pname].second : 0);
 }
 NX_HLE("nvnDeviceGetInteger", device_get_integer);
 
@@ -128,7 +135,9 @@ NX_HLE("nvnDeviceInitialize", device_initialize);
 // GPU timestamps (NVNcounterData's second word) count at 614.4 MHz: nanoseconds * 384 / 625. The system tick counts
 // at 19.2 MHz: nanoseconds * 12 / 625.
 uint64_t ticks_to_ns(uint64_t ticks, uint64_t per_625ns) {
-    return ticks / per_625ns * 625 + ticks % per_625ns * 625 / per_625ns;  // no overflow for any 64-bit count
+    const uint64_t whole = ticks / per_625ns;
+    const uint64_t fractional = ticks % per_625ns * 625 / per_625ns;
+    return whole > (UINT64_MAX - fractional) / 625 ? UINT64_MAX : whole * 625 + fractional;
 }
 
 // uint64_t (const NVNdevice*): the GPU's time now.

@@ -4,7 +4,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <string>
 
@@ -13,6 +15,8 @@
 namespace nx {
 
 struct EventState;
+struct KThread;
+using ReplayTimers = std::multimap<uint64_t, KThread*>;
 
 struct KObject {
     virtual ~KObject() = default;
@@ -35,7 +39,7 @@ struct KThread : KObject {
     uint32_t yields = 0;
     uint64_t last_tick_call = 0;  // nn::os::GetSystemTick back-off
     uint32_t tick_spins = 0;
-    int prio = 44, core = 0;
+    std::atomic<int> prio{44}, core{0};
     bool started = false, exited = false, cancel = false;
     // wait state (under the kernel lock)
     bool wake = false;
@@ -48,9 +52,11 @@ struct KThread : KObject {
     // whether the deadline ended the wait; tick readings in this turn.
     // Loose: it ran too long without a wait (a spin the kernel doesn't see) and the turn went on without it.
     bool sched_parked = false, sched_queued = false, sched_timed_out = false, sched_loose = false;
-    uint64_t sched_deadline = UINT64_MAX;
+    std::condition_variable sched_turn;
+    std::optional<ReplayTimers::iterator> sched_timer;
     uint32_t sched_reads = 0;
     std::atomic<const char*> host_fn{nullptr};  // the last host function (HLE) it called (a replay watchdog's report)
+    std::atomic<uint64_t> last_hle_return{0};
     bool signaled() const override { return exited; }
 };
 

@@ -1,6 +1,7 @@
 // HIPC message parsing / building, sessions, domains and the service manager (sm:).
 #include "ipc.h"
 
+#include <algorithm>
 #include <mutex>
 #include <set>
 #include <cstdlib>
@@ -30,6 +31,26 @@ std::recursive_mutex g_ipc;
 
 constexpr uint32_t kSFCI = 0x49434653;  // 'SFCI'
 constexpr uint32_t kSFCO = 0x4F434653;  // 'SFCO'
+constexpr uint32_t kInvalidIpc = 0xF601;
+
+size_t response_words(const IpcCtx& ctx, uint64_t buf, bool tipc, bool domain) {
+    const size_t copies = ctx.out_copy.size();
+    const size_t moves = ctx.out_move.size();
+    const size_t objects = ctx.out_objects.size();
+    if (copies > 15 || moves > 15 || (!domain && objects > 15 - moves) ||
+        objects >= 1024 || ctx.out.size() >= 4096)
+        return 0;
+    const size_t handles = copies + moves + (domain ? 0 : objects);
+    const size_t first = 2 + (handles ? 1 + handles : 0);
+    const size_t pad = tipc ? 0 : size_t((0 - (buf + first * 4)) & 15) / 4;
+    const size_t fixed = tipc ? 1 : 8;  // SFCO and the trailing CMIF padding
+    const size_t data = pad + fixed + (ctx.out.size() + 3) / 4 + (domain ? 4 + objects : 0);
+    return data < 1024 ? first + data : 0;
+}
+
+void clear_response(uint32_t* buffer, size_t capacity, size_t words) {
+    std::memset(buffer, 0, std::min(capacity, std::max(size_t{0x100}, words * 4)));
+}
 
 }  // namespace
 
@@ -78,6 +99,7 @@ struct SmService : Service {
 }  // namespace
 
 uint32_t ipc_connect(const char* port, uint64_t* out_handle) {
+    if (!port || !out_handle) return kInvalidIpc;
     std::string p = port;
     log("ConnectToNamedPort(%s)", p.c_str());
     auto s = std::make_shared<KSession>();
@@ -94,13 +116,16 @@ static uint32_t new_session_handle(std::shared_ptr<Service> svc) {
     return handle_add(s);
 }
 
-uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t) {
+uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t size) {
     std::lock_guard lk(g_ipc);
     auto sess = std::dynamic_pointer_cast<KSession>(handle_get(handle));
     if (!sess) {
         log("ipc: request on invalid handle %x", handle);
         return 0xE401;
     }
+    if (!buf || buf % sizeof(uint32_t) || buf > UINTPTR_MAX || size < 8 || size > UINTPTR_MAX - buf)
+        return kInvalidIpc;
+    const size_t capacity = size_t(size / sizeof(uint32_t));
     uint32_t* w = reinterpret_cast<uint32_t*>(buf);
     IpcCtx ctx;
     ctx.cpu = &c;
@@ -111,9 +136,11 @@ uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t) {
     bool special = w[1] >> 31;
     size_t p = 2;
     if (special) {
+        if (p == capacity) return kInvalidIpc;
         uint32_t sh = w[p++];
         bool pid = sh & 1;
         uint32_t ncopy = (sh >> 1) & 0xF, nmove = (sh >> 5) & 0xF;
+        if (ncopy + nmove + (pid ? 2 : 0) > capacity - p) return kInvalidIpc;
         if (pid) {
             ctx.pid = w[p] | (uint64_t(w[p + 1]) << 32);
             p += 2;
@@ -121,6 +148,8 @@ uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t) {
         for (uint32_t i = 0; i < ncopy; i++) ctx.in_copy.push_back(w[p++]);
         for (uint32_t i = 0; i < nmove; i++) ctx.in_move.push_back(w[p++]);
     }
+    const uint32_t nc = cflags < 2 ? 0 : cflags == 2 ? 1 : cflags - 2;
+    if (nx_ * 2 + (na + nb + nw) * 3 + ndata + nc * 2 > capacity - p) return kInvalidIpc;
     for (uint32_t i = 0; i < nx_; i++, p += 2) {
         uint32_t d0 = w[p], d1 = w[p + 1];
         uint64_t addr = d1 | (uint64_t((d0 >> 12) & 0xF) << 32) | (uint64_t((d0 >> 6) & 0x7) << 36);
@@ -140,9 +169,8 @@ uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t) {
     abw(wbufs, nw);
     size_t data_start = p;
     // C descriptors (receive list) after the raw data.
-    if (cflags >= 2) {
+    if (nc) {
         size_t q = data_start + ndata;
-        uint32_t nc = cflags == 2 ? 1 : cflags - 2;
         for (uint32_t i = 0; i < nc; i++, q += 2) {
             uint64_t addr = w[q] | (uint64_t(w[q + 1] & 0xFFFF) << 32);
             ctx.c.push_back({addr, w[q + 1] >> 16});
@@ -161,8 +189,10 @@ uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t) {
         ctx.in_size = ndata * 4;
         if (g_trace) log("ipc: tipc %s cmd %u", sess->svc->name.c_str(), ctx.cmd);
         uint32_t rc = sess->svc->handle(ctx);
+        const size_t needed = response_words(ctx, buf, true, false);
+        if (!needed || needed > capacity) return kInvalidIpc;
         for (auto& o : ctx.out_objects) ctx.out_move.push_back(new_session_handle(o));
-        std::memset(w, 0, 0x100);
+        clear_response(w, size_t(size), needed);
         bool has_special = !ctx.out_copy.empty() || !ctx.out_move.empty();
         size_t q = 2;
         if (has_special) {
@@ -171,53 +201,67 @@ uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t) {
             for (uint32_t h : ctx.out_move) w[q++] = h;
         }
         w[q] = rc;
-        std::memcpy(&w[q + 1], ctx.out.data(), ctx.out.size());
+        if (!ctx.out.empty()) std::memcpy(&w[q + 1], ctx.out.data(), ctx.out.size());
         w[0] = ctx.type;
         w[1] = uint32_t(1 + (ctx.out.size() + 3) / 4) | (has_special ? 0x80000000u : 0);
         return 0;
     }
     // Raw data: aligned to 16 bytes from the message start.
-    uint64_t raw = (buf + data_start * 4 + 15) & ~15ull;
+    const uint64_t data_begin = buf + data_start * 4;
+    const uint64_t data_end = data_begin + ndata * 4;
+    const uint64_t alignment = (0 - data_begin) & 15;
+    if (alignment > data_end - data_begin || data_end - data_begin - alignment < 16) return kInvalidIpc;
+    uint64_t raw = data_begin + alignment;
     if (g_trace)
         log("ipc: request type %u on %s (handle %x, domain %d, raw word %08x)", ctx.type, sess->svc->name.c_str(),
             handle, int(sess->domain), ld<uint32_t>(raw));
     std::shared_ptr<Service> target = sess->svc;
     uint32_t domain_cmd = 0, domain_obj = 0;
-    if (sess->domain && (ctx.type == 4 || ctx.type == 6)) {
+    const bool domain_message = sess->domain && (ctx.type == 4 || ctx.type == 6);
+    uint64_t arguments_end = data_end;
+    if (domain_message) {
         domain_cmd = ld<uint8_t>(raw);
         uint32_t nobj = ld<uint8_t>(raw + 1);
         uint32_t dsize = ld<uint16_t>(raw + 2);
         domain_obj = ld<uint32_t>(raw + 4);
-        for (uint32_t i = 0; i < nobj; i++) ctx.in_objects.push_back(ld<uint32_t>(raw + 16 + dsize + 4 * i));
         raw += 16;
+        if (dsize + 4 * nobj > data_end - raw) return kInvalidIpc;
         if (domain_cmd == 2) {  // close object
+            if (capacity < 10) return kInvalidIpc;
             sess->dom->objects.erase(domain_obj);
-            goto respond_empty;
+            clear_response(w, size_t(size), 10);
+            w[1] = 8;
+            return 0;
         }
+        arguments_end = raw + dsize;
+        for (uint32_t i = 0; i < nobj; i++) ctx.in_objects.push_back(ld<uint32_t>(arguments_end + 4 * i));
         auto it = sess->dom->objects.find(domain_obj);
         if (it == sess->dom->objects.end()) {
             log("ipc: %s domain object %u not found", sess->svc->name.c_str(), domain_obj);
-            return 0xF601;
+            return kInvalidIpc;
         }
         target = it->second;
     }
     {
+        if (arguments_end - raw < 16) return kInvalidIpc;
         uint32_t magic = ld<uint32_t>(raw);
         ctx.cmd = ld<uint32_t>(raw + 8);
         ctx.in = reinterpret_cast<const uint8_t*>(raw + 16);
-        ctx.in_size = ndata * 4 > 32 ? ndata * 4 - 32 : 0;
+        ctx.in_size = size_t(arguments_end - raw - 16);
+        if (!domain_message) ctx.in_size = std::min<size_t>(ctx.in_size, ndata * 4 > 32 ? ndata * 4 - 32 : 0);
         if (magic != kSFCI) {
             log("ipc: %s bad magic %08x (data_start %zu, ndata %u)", target->name.c_str(), magic, data_start, ndata);
-            for (int k = 0; k < 16; k++) log("   w[%d] = %08x", k, w[k]);
+            for (size_t k = 0; k < std::min<size_t>(16, capacity); k++) log("   w[%zu] = %08x", k, w[k]);
+            return kInvalidIpc;
         }
     }
     uint32_t rc;
+    bool convert = false;
     if (ctx.type == 5 || ctx.type == 7) {  // control
         switch (ctx.cmd) {
             case 0:  // ConvertCurrentObjectToDomain -> object id
-                sess->domain = true;
-                sess->dom->objects[sess->dom->next_object] = sess->svc;
-                ctx.push<uint32_t>(sess->dom->next_object++);
+                convert = true;
+                ctx.push<uint32_t>(sess->dom->next_object);
                 rc = 0;
                 break;
             case 1:  // CopyFromCurrentDomain
@@ -245,10 +289,19 @@ uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t) {
     }
 
     {
+        const size_t needed = response_words(ctx, buf, false, domain_message);
+        if (!needed || needed > capacity) {
+            for (uint32_t new_handle : ctx.out_move) handle_close(new_handle);
+            return kInvalidIpc;
+        }
+        if (convert) {
+            sess->domain = true;
+            sess->dom->objects[sess->dom->next_object++] = sess->svc;
+        }
         // Interfaces returned: domain objects, or new sessions moved to the client.
         std::vector<uint32_t> out_obj_ids;
         for (auto& o : ctx.out_objects) {
-            if (sess->domain) {
+            if (domain_message) {
                 uint32_t id = sess->dom->next_object++;
                 sess->dom->objects[id] = o;
                 out_obj_ids.push_back(id);
@@ -257,7 +310,7 @@ uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t) {
             }
         }
         // Build the response.
-        std::memset(w, 0, 0x100);
+        clear_response(w, size_t(size), needed);
         bool has_special = !ctx.out_copy.empty() || !ctx.out_move.empty();
         size_t q = 2;
         if (has_special) {
@@ -268,7 +321,7 @@ uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t) {
         size_t dstart = q;
         uint64_t rawo = (buf + q * 4 + 15) & ~15ull;
         uint64_t o = rawo;
-        if (sess->domain && (ctx.type == 4 || ctx.type == 6)) {
+        if (domain_message) {
             st<uint32_t>(o, uint32_t(out_obj_ids.size()));
             o += 16;
         }
@@ -276,7 +329,7 @@ uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t) {
         st<uint32_t>(o + 4, 0);
         st<uint32_t>(o + 8, rc);
         st<uint32_t>(o + 12, 0);
-        std::memcpy(reinterpret_cast<void*>(o + 16), ctx.out.data(), ctx.out.size());
+        if (!ctx.out.empty()) std::memcpy(reinterpret_cast<void*>(o + 16), ctx.out.data(), ctx.out.size());
         uint64_t end = o + 16 + ((ctx.out.size() + 3) & ~size_t(3));
         for (uint32_t id : out_obj_ids) {
             st<uint32_t>(end, id);
@@ -287,11 +340,6 @@ uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t) {
         w[1] = words | (has_special ? 0x80000000u : 0);
         return 0;
     }
-
-respond_empty:
-    std::memset(w, 0, 0x100);
-    w[1] = 8;
-    return 0;
 }
 
 // ---- shared memory --------------------------------------------------------------------------------------------
@@ -307,7 +355,10 @@ std::shared_ptr<KSharedMemory> make_shared_memory(const std::string& name, uint6
 uint32_t map_shared_memory(KSharedMemory& s, uint64_t addr, uint64_t size) {
     // The guest picks `addr`; we cannot alias pages cheaply, so the service keeps writing to s.host and the
     // guest reads at addr. Record the mapping: services update both through shm_sync().
-    commit(addr, size);
+    // Smaller than the memory: the services write all s.size bytes at s.host, past what was committed (a crash of the
+    // host). Horizon refuses it: InvalidSize.
+    if (size < s.size) return 0xCA01;
+    if (!commit(addr, size)) return 0x10801;  // (logged) out of memory, as the heap's
     vm_set(addr, size, 0x06 /* shared */, 3);
     std::memcpy(reinterpret_cast<void*>(addr), reinterpret_cast<void*>(s.host), std::min(size, s.size));
     s.host = addr;  // from now on the service writes straight to the guest's view

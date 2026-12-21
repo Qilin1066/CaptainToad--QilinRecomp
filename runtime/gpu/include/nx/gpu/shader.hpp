@@ -92,8 +92,15 @@ struct ShaderInfo {
     std::span<const TextureBinding> textures, images;
     std::span<const uint32_t> spirv;
 
-    NumericType input_type(uint32_t location) const { return NumericType((input_types >> (2 * location)) & 3); }
-    NumericType output_type(uint32_t location) const { return NumericType((output_types >> (2 * location)) & 3); }
+    NumericType input_type(uint32_t location) const { return numeric_type(input_types, location); }
+    NumericType output_type(uint32_t location) const { return numeric_type(output_types, location); }
+
+private:
+    static NumericType numeric_type(uint64_t types, uint32_t location) {
+        if (location >= 32) return NumericType::float_;
+        const auto type = (types >> (2 * location)) & 3;
+        return type <= static_cast<uint32_t>(NumericType::uint) ? NumericType(type) : NumericType::float_;
+    }
 };
 inline constexpr uint32_t kUsesFragCoord = 1, kUsesInstanceId = 2, kUsesDrawParameters = 4, kUsesRtLayer = 8,
                           kTranslatedInDebugMode = 16, kHasDepthRemap = 32, kHasAlphaTest = 64;
@@ -130,8 +137,19 @@ public:
     ~ShaderPack();
 
     size_t size() const;
+    // Read only the stage in the record header, without decoding or caching SPIR-V.
+    std::expected<Stage, ShaderError> record_stage(const ShaderKey& key) const;
     std::expected<const ShaderInfo*, ShaderError> find(const ShaderKey& key) const;
     std::vector<ShaderKey> keys() const;
+    struct Audit {
+        size_t valid = 0, invalid = 0, unreadable = 0;
+        uint64_t spirv_bytes = 0, record_bytes = 0;
+        uint32_t largest_record = 0;
+        std::array<size_t, static_cast<size_t>(Stage::compute) + 1> stages{};
+        std::vector<uint64_t> bad_offsets;
+    };
+    // Inspect records one at a time without populating the runtime's lookup cache.
+    Audit audit(size_t reported_errors = 8) const;
 
 private:
     struct State;

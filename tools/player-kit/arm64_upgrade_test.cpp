@@ -36,9 +36,22 @@ int count(const fs::path& file, const std::string& action) {
         if (line == action) ++result;
     return result;
 }
+// A run that was stopped (a test timeout) leaves its fixture behind: those over an hour old go.
+void remove_stale_fixtures() {
+    std::error_code ec;
+    const auto old = fs::file_time_type::clock::now() - std::chrono::hours(1);
+    for (const auto& entry : fs::directory_iterator(fs::temp_directory_path(), ec)) {
+        if (!entry.path().filename().native().starts_with(fs::path("qilin-cpu-upgrade-").native())) continue;  // (any name: not every one converts)
+        std::error_code entry_ec;
+        if (entry.is_directory(entry_ec) && entry.last_write_time(entry_ec) < old && !entry_ec) fs::remove_all(entry.path(), entry_ec);
+    }
+}
 struct Fixture {
     fs::path top = fs::temp_directory_path() / ("qilin-cpu-upgrade-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    Fixture() { require(fs::create_directory(top), "fixture directory already exists"); }
+    Fixture() {
+        remove_stale_fixtures();
+        require(fs::create_directory(top), "fixture directory already exists");
+    }
     ~Fixture() { std::error_code ec; fs::remove_all(top, ec); }
 };
 }  // namespace
@@ -60,7 +73,7 @@ int main(int argc, char** argv) {
         put(top / "kit/VERSION", "cpu-upgrade-test\n");
         put(top / "kit/game.txt", "game=fixturegame\ntitle=Fixture\nexe=Fixture" + suffix +
             "\nbuild=Fixture (World)\ncompiler=toolchain/compiler" + suffix + "\ncompiler_args=c++\n");
-        const fs::path disc = top / "synthetic.cue";
+        const fs::path disc = top / "synthetic.chd";
         put(disc, "right: synthetic fixture, no game data");
         const auto flags = [&](const std::string& cpu, const std::string& link) {
             put(top / "kit/build-flags.txt", "cxxflags = -O2 -I$kit/include\nnative = " + cpu +

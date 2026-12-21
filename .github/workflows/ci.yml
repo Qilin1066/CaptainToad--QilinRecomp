@@ -7,11 +7,11 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same branch or pull request replaces the run before it (not on main, where
-# every commit's result is kept).
+# A newer run replaces older work for the same branch or pull request.
+# Release tags and manually dispatched runs each keep their own group.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 jobs:
   build:
@@ -20,9 +20,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64-gcc14,   os: avrea-ubuntu-24.04-2-vcpu,     cc: gcc-14,   cxx: g++-14, sweep: true }
+          # GitHub's runners. GCC builds with 2 jobs: at the runner's full count its biggest units (4 GB a job)
+          # ran the 16 GB runner out of memory.
+          - { name: linux-x64-gcc14,   os: avrea-ubuntu-24.04-2-vcpu,     cc: gcc-14,   cxx: g++-14, sweep: true, jobs: 2 }
           - { name: linux-x64-clang19, os: avrea-ubuntu-24.04-2-vcpu,     cc: clang-19, cxx: clang++-19 }
-          - { name: linux-arm64-gcc14, os: avrea-ubuntu-24.04-arm-2-vcpu, cc: gcc-14,   cxx: g++-14 }
+          - { name: linux-arm64-gcc14, os: avrea-ubuntu-24.04-arm-2-vcpu, cc: gcc-14,   cxx: g++-14, jobs: 2 }
           # macOS: the runtime is built for 10.15 (CMakeLists.txt's default), the tools for 13.3, on Apple Silicon and Intel.
           - { name: macos-arm64,       os: macos-15 }
           - { name: macos-x64,         os: macos-15-intel }
@@ -76,9 +78,11 @@ jobs:
           fi
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
       - name: Build
-        run: cmake --build build --config Release --parallel
+        run: cmake --build build --config Release --parallel ${{ matrix.jobs }}
       - name: Test
         shell: bash
+        env:
+          QILIN_WINDOW_TESTS: 1  # the pads' test in a real window (a desktop's tests stay offscreen); CI has no desktop to disturb
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             # Require a software Vulkan device and a desktop for graphical tests.
@@ -89,7 +93,7 @@ jobs:
       # The lifter and the tools need the game to run; check they at least compile.
       - name: Python sources compile
         if: matrix.sweep
-        run: python3 -m py_compile recomp/*.py tools/*.py tools/switch/*.py tools/tests/*.py
+        run: python3 -m py_compile recomp/*.py tools/*.py tools/switch/*.py tools/tests/*.py tools/gpu/*.py tools/check/*.py tools/player-kit/*.py tools/bench/*.py
 
   # Every test with AddressSanitizer (and LeakSanitizer) and UndefinedBehaviorSanitizer: GCC 14,
   # the first report fails the run. Graphical tests draw with Mesa's lavapipe under Xvfb, as the
@@ -122,7 +126,7 @@ jobs:
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             "-DQILIN_GRAPHICS_TEST_ENV=LD_PRELOAD=$(gcc-14 -print-file-name=libasan.so):$lvp"
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --parallel 2  # (ASan's units are larger still: 2 jobs, as GCC's)
       - name: Test
         env:
           # Whole stacks through code built without frame pointers (the driver's), symbolised by LLVM's.
@@ -130,4 +134,5 @@ jobs:
           ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer-18
           LSAN_OPTIONS: suppressions=${{ github.workspace }}/tools/check/lsan.supp:print_suppressions=0
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          QILIN_WINDOW_TESTS: 1  # (the pads' test in a real window, as the build job's)
         run: xvfb-run -a env QILIN_REQUIRE_GRAPHICS=1 ctest --test-dir build --output-on-failure --timeout 1500
