@@ -36,7 +36,7 @@ class AndroidPackageTest(unittest.TestCase):
             (toolchain / "sysroot/usr/include").mkdir(parents=True)
             (toolchain / "lib/clang/21").mkdir(parents=True)
             (prebuilt / "README").write_text("not a toolchain", encoding="utf-8")
-            self.assertEqual(package.ndk_toolchain(root), toolchain)
+            self.assertEqual(package.ndk_toolchain(root), toolchain.resolve())
             properties.write_text(f"# Pkg.Revision = {package.NDK_REVISION}\nPkg.Revision = 29.0.0\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "requires Android NDK r29"):
                 package.ndk_toolchain(root)
