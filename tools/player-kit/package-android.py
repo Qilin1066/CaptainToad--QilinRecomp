@@ -111,6 +111,7 @@ def package_device_builder(kit, build, compiler, ndk, args):
         for name in ("build_shader_cache.py", "shader_archives.py"):
             archive.write(args.source / "tools/gpu" / name, "gpu/" + name)
         archive.write(args.source / "tools/switch/nso_info.py", "switch/nso_info.py")
+        archive.write(args.source / "tools/staged_output.py", "tools/staged_output.py")
         # The self-test's stand-in for the lifted code (DeviceBuild.selfTest).
         archive.write(args.source / "tools/player-kit/link_check.cpp", "selftest/link_check.cpp")
         archive.write(clang / f"lib/linux/libclang_rt.builtins-{spec['clang_arch']}-android.a", "builtins.a")

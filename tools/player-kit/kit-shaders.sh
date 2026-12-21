@@ -25,7 +25,7 @@ shift 3
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 
-mkdir -p "$kit/bin" "$kit/gpu" "$kit/switch" "$build/kit-shader-licences"
+mkdir -p "$kit/bin" "$kit/gpu" "$kit/switch" "$kit/tools" "$build/kit-shader-licences"
 for rid in "$@"; do
     case "$rid" in
     win-x64) from=shader_xlate.exe; to=shader_xlate.exe ;;
@@ -43,3 +43,4 @@ for rid in "$@"; do
 done
 cp "$root/tools/gpu/build_shader_cache.py" "$root/tools/gpu/shader_archives.py" "$kit/gpu/"
 cp "$root/tools/switch/nso_info.py" "$kit/switch/"
+cp "$root/tools/staged_output.py" "$kit/tools/"

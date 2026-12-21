@@ -32,6 +32,31 @@ def run(args, cwd):
 
 
 class PackagePathTest(unittest.TestCase):
+    def test_shader_kit_imports_its_own_helper_under_isolated_python(self):
+        if not SHELL:
+            self.skipTest("no POSIX shell")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "published" / "win-x64"
+            licences = source / "LICENSES"
+            licences.mkdir(parents=True)
+            (source / "shader_xlate.exe").write_bytes(b"fixture")
+            for name in ("Ryubing-LICENSE.txt", "dotnet-runtime-LICENSE.txt", "dotnet-runtime-THIRD-PARTY-NOTICES.txt"):
+                (licences / name).write_text("fixture license\n", encoding="utf-8")
+            built = run([(KIT / "kit-shaders.sh").as_posix(), "published", "kit", "build", "win-x64"], root)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            script = root / "kit" / "gpu" / "build_shader_cache.py"
+            isolated = subprocess.run([sys.executable, "-I", str(script), "--help"], cwd=root, capture_output=True, text=True)
+            self.assertEqual(isolated.returncode, 0, isolated.stdout + isolated.stderr)
+            self.assertIn("--translator", isolated.stdout)
+            (root / "romfs" / "ShaderData").mkdir(parents=True)
+            planned = subprocess.run([sys.executable, "-I", str(script), "--romfs", "romfs", "--work", "plan",
+                                      "--translator", "kit/bin/shader_xlate.exe", "--plan", "--json"],
+                                     cwd=root, capture_output=True, text=True)
+            self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
+            self.assertIn('"up_to_date": false', planned.stdout)
+            self.assertFalse((root / "plan").exists())
+
     def test_existing_parent_and_spaces(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

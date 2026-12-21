@@ -44,6 +44,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.realpath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, REPO)
+sys.path.insert(0, os.path.dirname(HERE))  # The installed kit has its own tools/staged_output.py.
 from tools.staged_output import RollbackFailure, output_stage, publish_staged  # noqa: E402
 
 # The translator's source: Ryubing (MIT), the maintained continuation of Ryujinx.

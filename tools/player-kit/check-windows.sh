@@ -41,9 +41,11 @@ for f in "Play $TITLE.exe" README.txt kit/qilin.exe "kit/lib/lib${game}_kit.a" k
          "LICENSES/$PACKAGE/LICENSE.txt" LICENSES/SDL3/LICENSE.txt "LICENSES/Dear ImGui/LICENSE.txt" \
          LICENSES/volk/LICENSE.md "LICENSES/AMD FidelityFX FSR 1/LICENSE.txt" "LICENSES/AMD FidelityFX FSR 3/LICENSE.txt" LICENSES/SMAA/LICENSE.txt \
          kit/python/python.exe kit/lift/recomp/__main__.py kit/lift/v130_dispatched.txt \
-         kit/bin/shader_xlate.exe kit/gpu/build_shader_cache.py kit/gpu/shader_archives.py kit/switch/nso_info.py; do
+         kit/bin/shader_xlate.exe kit/gpu/build_shader_cache.py kit/gpu/shader_archives.py kit/switch/nso_info.py \
+         kit/tools/staged_output.py; do
     [ -f "$top/$f" ] || fail "missing: $f"
 done
+python3 -I "$top/kit/gpu/build_shader_cache.py" --help >/dev/null || fail "the kit's shader scripts cannot run in isolation"
 for h in $KIT_HEADERS; do [ -f "$top/kit/include/$h" ] || fail "missing: kit/include/$h"; done
 printf '%s\n' "$EXTRA_LICENCES" | while IFS= read -r f; do
     [ -z "$f" ] || [ -s "$top/LICENSES/$f" ] || fail "missing: LICENSES/$f"

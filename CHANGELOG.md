@@ -11,6 +11,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-21
+
+- Include the shader setup helper in Windows, Linux, macOS, and Android player kits.
+- Check that packaged shader scripts import their own modules under isolated Python.
+
 ## [0.4.1] - 2026-12-21
 
 - Build the shader translator from the same pinned Git commit when the upstream archive is missing.
