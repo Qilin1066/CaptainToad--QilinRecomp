@@ -504,23 +504,23 @@ std::optional<SaveInfo> inspect_save_file(const fs::path& file) {
 bool valid_save_file(const fs::path& file) { return check_save_file(file).ok(); }
 
 SaveComparison compare_save_files(const fs::path& left, const fs::path& right, size_t range_limit) {
-    using Result = SaveComparison::Result;
+    using ComparisonResult = SaveComparison::Result;
     std::string a, b;
     const auto left_check = read_save_info(left, a);
-    if (!left_check.ok()) return {.result = Result::bad_left, .invalid_file = left_check};
+    if (!left_check.ok()) return {.result = ComparisonResult::bad_left, .invalid_file = left_check};
     const auto right_check = read_save_info(right, b);
-    if (!right_check.ok()) return {.result = Result::bad_right, .invalid_file = right_check};
+    if (!right_check.ok()) return {.result = ComparisonResult::bad_right, .invalid_file = right_check};
     const auto& a_info = left_check.header;
     const auto& b_info = right_check.header;
-    SaveComparison result{Result::same_file_bytes, 0, *a_info, *b_info};
+    SaveComparison result{ComparisonResult::same_file_bytes, 0, *a_info, *b_info};
     if (a == b) return result;
     const std::string_view a_data(a.data() + 4, a_info->data_size - 4);
     const std::string_view b_data(b.data() + 4, b_info->data_size - 4);
     if (a_data == b_data) {
-        result.result = Result::same_data;
+        result.result = ComparisonResult::same_data;
         return result;
     }
-    result.result = Result::different_data;
+    result.result = ComparisonResult::different_data;
     const size_t common = std::min(a_info->data_size, b_info->data_size);
     const size_t last = std::max(a_info->data_size, b_info->data_size);
     size_t range = 0;

@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -83,6 +84,8 @@ Settings g_frame_settings;  // the settings of the frame being made (procFrame_ 
 pacing::Stepper g_step;
 std::atomic<bool> g_pause_frames{false};
 std::atomic<bool> g_frames_parked{false};
+std::mutex g_pause_lock;
+std::condition_variable g_pause_changed;
 StepPlan g_plan;
 std::atomic<uint64_t> g_pointer_ns{0};  // the last pointer activity (note_pointer_activity), 0: none yet
 uint64_t g_gyro_cursor_flag = 0;          // kp::isGyroCursorAlwaysOn's flag in guest memory (0: not found)
@@ -436,8 +439,9 @@ uint64_t g_framework = 0;  // the framework (initializeGraphicsSystem's)
 // al::GameFrameworkNx::procFrame_(): one host frame (the task manager's calc, then the draw, then present).
 void hook_proc_frame(CPU& c) {
     if (g_pause_frames.load()) {
+        std::unique_lock lk(g_pause_lock);
         g_frames_parked.store(true);
-        g_pause_frames.wait(true);
+        g_pause_changed.wait(lk, [] { return !g_pause_frames.load(); });
         g_frames_parked.store(false);
         g_step.reset();
     }
@@ -1223,8 +1227,11 @@ void add_mouse_motion(float dx, float dy) {
 void clear_mouse_motion() { take_mouse_motion(); }
 
 void pause_frames(bool pause) {
-    g_pause_frames.store(pause);
-    if (!pause) g_pause_frames.notify_all();
+    {
+        const std::lock_guard lk(g_pause_lock);
+        g_pause_frames.store(pause);
+    }
+    if (!pause) g_pause_changed.notify_all();
 }
 
 bool frames_parked() { return g_frames_parked.load(); }

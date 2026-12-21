@@ -11,6 +11,13 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-21
+
+- Build the shader translator from the same pinned Git commit when the upstream archive is missing.
+- Restore standalone Android build checks by linking the runtime file helpers they use.
+- Preserve macOS 10.15 compatibility when parking the frame thread.
+- Fix shadowing diagnostics in GCC builds of the save and ASTC code.
+
 ## [0.4.0] - 2026-12-21
 
 - Inspect a portable replay ZIP directly and report its scene outcomes without unpacking it into the project.
