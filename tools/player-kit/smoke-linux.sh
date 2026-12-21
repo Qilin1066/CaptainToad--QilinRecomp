@@ -50,7 +50,8 @@ case $exe in *.exe) fail "game.txt's exe is $exe: no .exe on Linux" ;; esac
 grep -qx 'compiler=toolchain/zig/zig' "$kit/game.txt" && grep -qx 'compiler_args=c++' "$kit/game.txt" || fail "game.txt doesn't name zig as the compiler"
 for f in "Play $title" README.txt kit/qilin kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png kit/toolchain/zig/zig \
          kit/python/bin/python3 kit/lift/recomp/__main__.py kit/lift/v130_dispatched.txt \
-         kit/bin/shader_xlate kit/gpu/build_shader_cache.py kit/gpu/shader_archives.py kit/switch/nso_info.py; do
+         kit/bin/shader_xlate kit/gpu/build_shader_cache.py kit/gpu/shader_archives.py kit/switch/nso_info.py \
+         kit/tools/staged_output.py; do
     [ -f "$top/$f" ] || fail "no $f"
 done
 for f in "Play $title" kit/qilin kit/toolchain/zig/zig kit/bin/shader_xlate; do [ -x "$top/$f" ] || fail "$f isn't executable"; done

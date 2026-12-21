@@ -46,7 +46,7 @@ for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" 
          "$lic/$PACKAGE/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/MoltenVK/LICENSE.txt" "$lic/MoltenVK/SPIRV-Cross-LICENSE.txt" \
          "$lic/MoltenVK/cereal-LICENSE.txt" "$kit/python-arm64/bin/python3" "$kit/python-x86_64/bin/python3" \
          "$kit/lift/recomp/__main__.py" "$kit/lift/v130_dispatched.txt" "$kit/bin/shader_xlate-arm64" "$kit/bin/shader_xlate-x86_64" \
-         "$kit/gpu/build_shader_cache.py" "$kit/gpu/shader_archives.py" "$kit/switch/nso_info.py" \
+         "$kit/gpu/build_shader_cache.py" "$kit/gpu/shader_archives.py" "$kit/switch/nso_info.py" "$kit/tools/staged_output.py" \
          "$lic/AMD FidelityFX FSR 1/LICENSE.txt" "$lic/AMD FidelityFX FSR 3/LICENSE.txt" "$lic/SMAA/LICENSE.txt" \
          "$ios_kit/lib/lib${game}_ios_kit.a" "$ios_kit/build-flags.txt" \
          "$ios_kit/README-ios.txt" "$ios_kit/VERSION" "$ios_kit/xcode/QilinGame.xcodeproj/project.pbxproj" "$ios_kit/xcode/Info.plist" \
@@ -113,6 +113,7 @@ arch=$(uname -m)
 case $arch in arm64|x86_64) ;; *) fail "unsupported macOS architecture: $arch" ;; esac
 # This Mac's Python (qilin takes the one for its processor) has what the lifter imports.
 py="$kit/python-$arch/bin/python3"
+"$py" -I "$kit/gpu/build_shader_cache.py" --help >/dev/null || fail "the kit's shader scripts cannot run in isolation"
 "$py" -I -c "import sys; sys.path.insert(0, sys.argv[1]); import capstone, lz4.block, recomp.nso; print('python', sys.version.split()[0])" "$kit/lift" ||
     fail "the kit's $arch Python can't load the lifter"
 
