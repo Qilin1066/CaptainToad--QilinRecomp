@@ -65,13 +65,19 @@ inline uint8_t style_index(uint32_t style) {
     case kStyleHandheld: return kIndexHandheld;
     case kStyleJoyDual: return kIndexJoyDual;
     case kStyleJoyLeft: return kIndexJoyLeft;
-    default: return kIndexJoyRight;
+    case kStyleJoyRight: return kIndexJoyRight;
+    default: return 0;
     }
 }
 
 uint64_t now_ns();
 void reset_npad();
+void clear_npad_history();
+bool npad_available(int slot);
 void reset_motion();
+void reset_motion_inputs();
+void stop_vibration();
+void stop_player_vibration(int player);
 void reset_vibration();
 void reset_nfp();
 

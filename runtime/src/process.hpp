@@ -8,6 +8,10 @@
 
 namespace nx {
 
+inline constexpr uint64_t kAocTitleBase = 0x01009BF0072D5000ull;
+inline constexpr uint32_t kAocIndexLimit = 0x1000;
+inline constexpr bool valid_aoc_title(uint64_t id) { return id > kAocTitleBase && id - kAocTitleBase < kAocIndexLimit; }
+
 // The console's mode, as nn::oe and apm answer it: the settings' (set_handheld, before the game boots), else
 // TOAD_HANDHELD=1 for handheld, docked without it. set_handheld again while the game runs docks or undocks the
 // console: the game gets OperationModeChanged and PerformanceModeChanged (hle_system.cpp).
@@ -27,6 +31,7 @@ struct Process {
     int main_priority = 44;               // main.npdm +0x0E
     std::string game;                    // the --game folder (layout.txt's)
     std::string exefs, romfs;            // folders
+    std::string shaders;                 // optional shader pack named in layout.txt
     std::map<uint64_t, std::string> aoc;  // add-on content title id -> its RomFS folder
     std::string data;                    // saves, settings, the log (qilin/captaintoad, TOAD_SAVE_DIR or QILIN_SAVE_DIR)
 };
@@ -34,12 +39,14 @@ struct Process {
 Process& process();
 
 // Reads `<game>/layout.txt`. Lines `key = value`; relative values are relative to the game folder. Returns "" or
-// what is wrong.
+// what is wrong. A failed read leaves out unchanged. A successful read replaces the layout fields and leaves the
+// other process fields intact.
 std::string read_layout(const std::string& game_dir, Process& out);
 
-// The shader pack: beside the exefs (where build_shader_cache.py's README command and the launcher put it), else in
-// the game folder (where the README says it goes, which is not the same folder when layout.txt names an exefs
-// elsewhere). The first where there is one; beside the exefs when neither has it.
+// On iOS the player copies one game folder with an ExeFS into the app's Documents.
+std::filesystem::path find_game_in_documents(const std::filesystem::path& documents, std::string& problem);
+
+// An explicit shader pack path takes precedence. Otherwise look beside ExeFS, then in the game folder.
 std::filesystem::path shader_pack_path(const Process& p);
 
 }  // namespace nx

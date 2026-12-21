@@ -25,6 +25,23 @@ const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unk
 void set_fatal_handler(void (*handler)(const char* message));
 
 namespace detail {
+inline constexpr VkQueueFlags kGraphicsCompute = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+
+struct RequiredVulkan13Feature {
+    const char* name;
+    VkBool32 VkPhysicalDeviceVulkan13Features::* flag;
+};
+inline constexpr RequiredVulkan13Feature kRequiredVulkan13Features[] = {
+    {"dynamic rendering", &VkPhysicalDeviceVulkan13Features::dynamicRendering},
+    {"synchronization2", &VkPhysicalDeviceVulkan13Features::synchronization2},
+};
+
+inline const char* missing_vulkan13_feature(const VkPhysicalDeviceVulkan13Features& features) {
+    for (const auto& feature : kRequiredVulkan13Features)
+        if (!(features.*feature.flag)) return feature.name;
+    return nullptr;
+}
+
 // A driver's list can grow between counting and filling it. Discard partial
 // results and give persistently changing lists a bounded failure path.
 template <typename T, typename Query>
@@ -149,6 +166,8 @@ struct Buffer {
     // has it. Plain host-visible memory is often write-combined, and reading it runs at uncached speed (a 1280x720
     // picture took some 20 ms).
     static Buffer host_readable(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
+    // Optional readbacks can skip allocation failures while still reporting a lost device.
+    static Buffer try_host_readable(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
     void destroy(const Gpu& gpu);
 };
 struct Image {
@@ -170,7 +189,7 @@ void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageL
                 VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT);
 bool is_depth(VkFormat format);
 // A 4-byte-a-pixel colour image in TRANSFER_SRC_OPTIMAL layout, read back as
-// its bytes, row by row with no padding (F9's capture). Waits for the GPU:
+// its bytes, row by row with no padding. Waits for the GPU:
 // the caller must be the one thread submitting to gpu.queue.
 std::vector<uint8_t> read_image(const Gpu& gpu, const Image& image);
 

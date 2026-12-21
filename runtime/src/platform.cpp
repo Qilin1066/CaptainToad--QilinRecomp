@@ -2,6 +2,7 @@
 #include "platform.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <iterator>
@@ -44,6 +45,25 @@
 
 namespace nx::plat {
 
+namespace {
+void (*guest_exit_cleanup)() = nullptr;
+
+bool readable_file_range(FILE* file, int64_t offset, const void* buffer, uint64_t bytes, std::error_code* error) {
+    if (error) error->clear();
+    if (file && offset >= 0 && (!bytes || buffer) && bytes <= SIZE_MAX &&
+        bytes <= uint64_t(INT64_MAX - offset)) return true;
+    if (error) *error = std::make_error_code(std::errc::invalid_argument);
+    return false;
+}
+}  // namespace
+
+void set_guest_exit_cleanup(void (*cleanup)()) { guest_exit_cleanup = cleanup; }
+
+void exit_guest() {
+    if (guest_exit_cleanup) guest_exit_cleanup();
+    exit_process(0);
+}
+
 // Room for the fault handler once a thread's stack has overflowed (deep recursion in the game's code): without it
 // the report of the overflow overflows again and the game ends with nothing in its log. Each thread start_thread
 // starts, and the thread that sets the handler.
@@ -76,7 +96,9 @@ void prepare_fault_stack() {
 
 bool reserve(uint64_t addr, uint64_t size) {
     void* p = VirtualAlloc(reinterpret_cast<void*>(addr), size, MEM_RESERVE, PAGE_NOACCESS);
-    return p == reinterpret_cast<void*>(addr);
+    if (p == reinterpret_cast<void*>(addr)) return p != nullptr;
+    if (p) VirtualFree(p, 0, MEM_RELEASE);
+    return false;
 }
 
 // VirtualQuery: every allocation (reserved or committed) in [lo, hi); the tag is its type (MEM_IMAGE, MEM_MAPPED,
@@ -285,9 +307,12 @@ void exit_process(int code) {
 }
 
 void set_thread_name(const char* name) {
-    wchar_t w[64] = {};
-    for (size_t k = 0; name[k] && k + 1 < std::size(w); k++) w[k] = wchar_t(static_cast<unsigned char>(name[k]));
-    SetThreadDescription(GetCurrentThread(), w);
+    if (!name) return;
+    const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, nullptr, 0);
+    if (!count) return;
+    std::wstring wide(static_cast<size_t>(count), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wide.data(), count))
+        SetThreadDescription(GetCurrentThread(), wide.c_str());
 }
 
 int64_t current_thread_id() { return int64_t(GetCurrentThreadId()); }
@@ -297,8 +322,21 @@ FILE* fopen_utf8(const std::string& path, const char* mode) {
     return _wfopen(qilin::native_path(path).c_str(), m.c_str());
 }
 
-uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size) {
-    HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f)));
+uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size, std::error_code* error) {
+    if (!readable_file_range(f, offset, buffer, size, error) || !size) return 0;
+    struct FileLock {
+        FILE* file;
+        explicit FileLock(FILE* input) : file(input) { _lock_file(file); }
+        ~FileLock() { _unlock_file(file); }
+    } lock(f);
+    const HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f)));
+    // Reads on a synchronous Windows handle can move its cursor even with
+    // an explicit offset. Preserve the position used by any buffered reads.
+    LARGE_INTEGER previous{};
+    if (!SetFilePointerEx(h, LARGE_INTEGER{}, &previous, FILE_CURRENT)) {
+        if (error) error->assign(static_cast<int>(GetLastError()), std::system_category());
+        return 0;
+    }
     uint64_t done = 0;
     while (done < size) {
         OVERLAPPED o{};
@@ -306,13 +344,21 @@ uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size) {
         o.Offset = DWORD(at);
         o.OffsetHigh = DWORD(at >> 32);
         DWORD chunk = DWORD(std::min<uint64_t>(size - done, 1u << 30)), got = 0;
-        if (!ReadFile(h, static_cast<uint8_t*>(buffer) + done, chunk, &got, &o) || got == 0) break;
+        if (!ReadFile(h, static_cast<uint8_t*>(buffer) + done, chunk, &got, &o)) {
+            const DWORD code = GetLastError();
+            if (error && code != ERROR_HANDLE_EOF) error->assign(static_cast<int>(code), std::system_category());
+            break;
+        }
+        if (got == 0) break;
         done += got;
     }
+    if (!SetFilePointerEx(h, previous, nullptr, FILE_BEGIN) && error && !*error)
+        error->assign(static_cast<int>(GetLastError()), std::system_category());
     return done;
 }
 
 int64_t file_size(FILE* f) {
+    if (!f) return -1;
     LARGE_INTEGER s{};
     if (!GetFileSizeEx(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(f))), &s)) return -1;
     return s.QuadPart;
@@ -328,7 +374,7 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
         return EXCEPTION_CONTINUE_SEARCH;
     const uint64_t address =
         e->ExceptionRecord->NumberParameters >= 2 ? uint64_t(e->ExceptionRecord->ExceptionInformation[1]) : 0;
-    if (g_fault) g_fault(address, uint64_t(reinterpret_cast<uintptr_t>(e->ExceptionRecord->ExceptionAddress)));
+    if (g_fault) g_fault(address, uint64_t(reinterpret_cast<uintptr_t>(e->ExceptionRecord->ExceptionAddress)), code);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 }  // namespace
@@ -505,13 +551,15 @@ void* thread_entry(void* p) {
 
 void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
     pthread_attr_t a;
-    pthread_attr_init(&a);
-    pthread_attr_setstacksize(&a, stack_size);
-    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    pthread_t t;
     Start* start = new Start{fn, arg};
-    const int error = pthread_create(&t, &a, thread_entry, start);
-    pthread_attr_destroy(&a);
+    int error = pthread_attr_init(&a);
+    if (error == 0) {
+        if (stack_size) error = pthread_attr_setstacksize(&a, stack_size);
+        if (error == 0) error = pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        pthread_t t;
+        if (error == 0) error = pthread_create(&t, &a, thread_entry, start);
+        pthread_attr_destroy(&a);
+    }
     if (error != 0) {
         // Not passed over: a guest thread that never starts leaves the game waiting on it for good.
         delete start;
@@ -529,10 +577,24 @@ void exit_process(int code) {
 }
 
 void set_thread_name(const char* name) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__ANDROID__)
+    if (!name) return;
 #if defined(__APPLE__)
-    pthread_setname_np(name);
-#elif defined(__linux__) || defined(__ANDROID__)
-    prctl(PR_SET_NAME, name, 0, 0, 0);
+    char label[64];
+#else
+    char label[16];
+#endif
+    size_t count = 0;
+    while (count + 1 < sizeof label && name[count]) ++count;
+    // The platform uses a byte limit. Keep the last UTF-8 character whole.
+    while (count && (static_cast<unsigned char>(name[count]) & 0xc0) == 0x80) --count;
+    std::memcpy(label, name, count);
+    label[count] = '\0';
+#if defined(__APPLE__)
+    pthread_setname_np(label);
+#else
+    prctl(PR_SET_NAME, label, 0, 0, 0);
+#endif
 #else
     (void)name;
 #endif
@@ -552,12 +614,21 @@ int64_t current_thread_id() {
 
 FILE* fopen_utf8(const std::string& path, const char* mode) { return std::fopen(path.c_str(), mode); }
 
-uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size) {
+uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size, std::error_code* error) {
+    if (!readable_file_range(f, offset, buffer, size, error) || !size) return 0;
     const int fd = fileno(f);
     uint64_t done = 0;
     while (done < size) {
-        ssize_t got = pread(fd, static_cast<uint8_t*>(buffer) + done, size - done, off_t(offset + int64_t(done)));
-        if (got <= 0) break;
+        const auto chunk = static_cast<size_t>(std::min<uint64_t>(size - done, 1u << 30));
+        ssize_t got;
+        do {
+            got = pread(fd, static_cast<uint8_t*>(buffer) + done, chunk, off_t(offset + int64_t(done)));
+        } while (got < 0 && errno == EINTR);
+        if (got < 0) {
+            if (error) error->assign(errno, std::generic_category());
+            break;
+        }
+        if (got == 0) break;
         done += uint64_t(got);
     }
     return done;
@@ -565,13 +636,13 @@ uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size) {
 
 int64_t file_size(FILE* f) {
     struct stat s{};
-    if (fstat(fileno(f), &s) != 0) return -1;
+    if (!f || fstat(fileno(f), &s) != 0 || !S_ISREG(s.st_mode)) return -1;
     return int64_t(s.st_size);
 }
 
 namespace {
 FaultFn g_fault = nullptr;
-void on_signal(int, siginfo_t* info, void* context) {
+void on_signal(int signal, siginfo_t* info, void* context) {
     uint64_t pc = 0;
 #if defined(__APPLE__) && defined(__aarch64__)
     pc = static_cast<ucontext_t*>(context)->uc_mcontext->__ss.__pc;
@@ -584,7 +655,7 @@ void on_signal(int, siginfo_t* info, void* context) {
 #else
     (void)context;
 #endif
-    if (g_fault) g_fault(uint64_t(reinterpret_cast<uintptr_t>(info->si_addr)), pc);
+    if (g_fault) g_fault(info ? uint64_t(reinterpret_cast<uintptr_t>(info->si_addr)) : 0, pc, uint32_t(signal));
     std::_Exit(1);
 }
 }  // namespace
@@ -593,8 +664,9 @@ void set_fault_handler(FaultFn fn) {
     g_fault = fn;
     struct sigaction sa{};
     sa.sa_sigaction = on_signal;
-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
     sigemptyset(&sa.sa_mask);
+    sigaddset(&sa.sa_mask, SIGPIPE);
     for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(s, &sa, nullptr);
     prepare_fault_stack();
 }
@@ -637,11 +709,22 @@ void sleep_ns(int64_t ns) {
 // its own list of libraries). Measured, a condition variable's timed wait of 5 ms took 15.6 ms on the default timer
 // and 5.0 at 1 ms; of 16 ms (a frame), 21.6 and 16.2. Windows ends the period with the process.
 void fine_timer() {
-    HMODULE winmm = LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!winmm) return;
-    using Fn = UINT(WINAPI*)(UINT);
-    if (const auto begin = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(winmm, "timeBeginPeriod"))))
-        begin(1);
+    struct TimerPeriod {
+        using Fn = UINT(WINAPI*)(UINT);
+        HMODULE module = LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        Fn end = nullptr;
+        TimerPeriod() {
+            if (!module) return;
+            const auto begin = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(module, "timeBeginPeriod")));
+            const auto finish = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(module, "timeEndPeriod")));
+            if (begin && finish && begin(1) == 0) end = finish;
+        }
+        ~TimerPeriod() {
+            if (end) end(1);
+            if (module) FreeLibrary(module);
+        }
+    };
+    static const TimerPeriod period;
 }
 #else
 void sleep_ns(int64_t ns) { std::this_thread::sleep_for(std::chrono::nanoseconds(ns)); }

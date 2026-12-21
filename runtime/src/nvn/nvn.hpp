@@ -24,10 +24,12 @@ uint64_t guest_call(CPU& c, uint64_t fn, std::initializer_list<uint64_t> args);
 
 // The SDK driver's getter or setter `name` on a builder or state object.
 inline uint64_t driver(CPU& c, const char* name, std::initializer_list<uint64_t> args) {
-    return guest_call(c, real_proc(c, name), args);
+    const uint64_t fn = real_proc(c, name);
+    if (!fn) fatal("NVN driver procedure %s not found", name);
+    return guest_call(c, fn, args);
 }
 
-// Guest memory for out-parameters of driver calls: 0x1000 bytes private to the calling thread.
+// Guest memory for out-parameters of driver calls, private to the calling thread.
 uint64_t scratch(size_t size);
 
 // An NVNformat's block: texels across and down, and bytes (1x1x4 when the driver's format table is not found).

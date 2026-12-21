@@ -110,6 +110,9 @@ struct RendererListener {
     virtual void rendered(Renderer&, const int16_t* interleaved, size_t frames, int channels) = 0;
 };
 void set_renderer_listener(RendererListener*);
+// Register or clear a listener only if the current listener matches. Both
+// operations wait for running callbacks. Change registration outside callbacks.
+bool replace_renderer_listener(RendererListener* expected, RendererListener* replacement);
 // The output's channel count (2 or 6) for GetActiveAudioDeviceChannelCountForOutput and the device sink.
 void set_output_channels(int channels);
 int output_channels();

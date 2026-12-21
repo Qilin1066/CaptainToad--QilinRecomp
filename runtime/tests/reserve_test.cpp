@@ -93,6 +93,38 @@ void check_choice(const char* what, const std::vector<Mapped>& used, unsigned bi
     check(nx::address_bits(top) == bits && std::strcmp(chosen(used), layout) == 0, line);
 }
 
+void platform_tests() {
+    nx::plat::fine_timer();
+    nx::plat::fine_timer();
+#if defined(_WIN32)
+    const char name[] = "worker \xc3\xa9 \xf0\x9f\x90\xa2";
+    nx::plat::set_thread_name(name);
+    wchar_t* actual = nullptr;
+    const HRESULT result = GetThreadDescription(GetCurrentThread(), &actual);
+    check(SUCCEEDED(result) && actual && std::wstring(actual) == L"worker \u00e9 \U0001f422",
+          "platform: Windows diagnostics preserve Unicode thread names");
+    if (actual) LocalFree(actual);
+    check(!nx::plat::reserve(0, 0x10000), "platform: a null fixed reservation is refused");
+#endif
+}
+
+void vm_map_tests() {
+    constexpr uint64_t base = nx::kAddressSpaceBase + 0x10000;
+    nx::vm_set(base, 0x3000, nx::kMemHeap, 3);
+    nx::vm_set(base + 0x1000, 0, nx::kMemStack, 3);
+    nx::vm_set(base + 0x1000, UINT64_MAX, nx::kMemStack, 3);
+    const auto intact = nx::vm_query(base + 0x1000);
+    check(intact.addr == base && intact.size == 0x3000 && intact.state == nx::kMemHeap,
+          "memory map: empty and overflowing updates leave the enclosing region intact");
+    nx::vm_set(base + 0x1000, 0x1000, nx::kMemFree, 0);
+    const auto left = nx::vm_query(base);
+    const auto gap = nx::vm_query(base + 0x1000);
+    const auto right = nx::vm_query(base + 0x2000);
+    check(left.size == 0x1000 && gap.size == 0x1000 && gap.state == nx::kMemFree &&
+              right.size == 0x1000 && right.state == nx::kMemHeap,
+          "memory map: clearing the middle preserves neighboring pages");
+}
+
 void layout_tests() {
     // Every layout apart in itself, inside Horizon's 39 bits and clear of the modules.
     for (const nx::Layout& l : kGeneric) {
@@ -175,6 +207,7 @@ void layout_tests() {
 
 namespace nx {
 void stub_report() {}  // (platform.cpp's exit_process: the runtime's, not linked here)
+void log(const char*, ...) {}
 [[noreturn]] void fatal(const char* fmt, ...) {  // (platform.cpp's start_thread on failure: the runtime's, not linked here)
     std::fprintf(stderr, "FATAL: %s\n", fmt);
     std::exit(1);
@@ -263,6 +296,8 @@ int main(int argc, char** argv) {
 #if defined(__APPLE__) && !defined(TOAD_ASAN)
     if (argc > 1 && std::strcmp(argv[1], "--once") == 0) return run_once();
 #endif
+    platform_tests();
+    vm_map_tests();
     layout_tests();
     if (failures) {
         std::printf("reserve_test: %d failure(s) in the choice of layout\n", failures);

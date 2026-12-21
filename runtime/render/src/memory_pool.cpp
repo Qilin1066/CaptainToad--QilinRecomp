@@ -2,6 +2,7 @@
 #include "memory_pool.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <iterator>
 
 namespace nx::render::detail {
@@ -24,10 +25,12 @@ constexpr VkMemoryPropertyFlags kVisible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
 std::optional<VkDeviceSize> BlockSpace::take(VkDeviceSize size, VkDeviceSize align) {
     if (!size) return std::nullopt;
     align = std::max<VkDeviceSize>(align, 1);
+    if (!std::has_single_bit(align)) return std::nullopt;
     for (auto it = free_.begin(); it != free_.end(); ++it) {
-        const VkDeviceSize start = it->first, end = it->first + it->second;
-        const VkDeviceSize at = (start + align - 1) & ~(align - 1);
-        if (at < start || at > end || end - at < size) continue;
+        const VkDeviceSize start = it->first, available = it->second;
+        const VkDeviceSize padding = (VkDeviceSize{0} - start) & (align - 1);
+        if (padding > available || available - padding < size) continue;
+        const VkDeviceSize at = start + padding, end = start + available;
         free_.erase(it);
         if (at > start) free_.emplace(start, at - start);  // the padding stays free
         if (at + size < end) free_.emplace(at + size, end - (at + size));
@@ -37,17 +40,19 @@ std::optional<VkDeviceSize> BlockSpace::take(VkDeviceSize size, VkDeviceSize ali
     return std::nullopt;
 }
 
-void BlockSpace::give(VkDeviceSize offset, VkDeviceSize size) {
-    if (!size) return;
-    used_ -= std::min(used_, size);
+bool BlockSpace::give(VkDeviceSize offset, VkDeviceSize size) {
+    if (!size || size > used_ || offset > size_ || size > size_ - offset) return false;
     auto next = free_.lower_bound(offset);
+    auto prev = next == free_.begin() ? free_.end() : std::prev(next);
     VkDeviceSize start = offset, end = offset + size;
-    if (next != free_.begin()) {  // merged with the range before when they touch
-        auto prev = std::prev(next);
-        if (prev->first + prev->second == start) start = prev->first, free_.erase(prev);
-    }
+    if (next != free_.end() && next->first < end) return false;
+    if (prev != free_.end() && prev->first + prev->second > start) return false;
+
+    if (prev != free_.end() && prev->first + prev->second == start) start = prev->first, free_.erase(prev);
     if (next != free_.end() && next->first == end) end += next->second, next = free_.erase(next);
     free_.emplace_hint(next, start, end - start);
+    used_ -= size;
+    return true;
 }
 
 VkDeviceSize BlockSpace::largest_free() const {
@@ -100,6 +105,8 @@ VkResult MemoryPool::raw_allocate(VkDeviceSize size, uint32_t type, VkImage imag
 VkResult MemoryPool::allocate(const VkMemoryRequirements& req, uint32_t type, bool linear, bool dedicated,
                               VkImage image, VkBuffer buffer, Allocation& out) {
     out = {};
+    if (!req.size || (req.alignment && !std::has_single_bit(req.alignment)) || type >= gpu_.memory.memoryTypeCount)
+        return VK_ERROR_INITIALIZATION_FAILED;
     std::lock_guard lock(mutex_);
     const VkDeviceSize block_size = block_size_for(type);
     auto own = [&]() {
@@ -145,8 +152,7 @@ void MemoryPool::free(Allocation& a) {
         --dedicated_, dedicated_bytes_ -= a.size;
     } else if (a.block < blocks_.size() && blocks_[a.block] && blocks_[a.block]->memory == a.memory) {
         Block& b = *blocks_[a.block];
-        b.space.give(a.offset, a.size);
-        --b.allocations;
+        if (b.space.give(a.offset, a.size)) --b.allocations;
         if (b.space.empty()) {  // freed unless it's the only one of its type and kind
             const bool another = std::any_of(blocks_.begin(), blocks_.end(), [&](const auto& o) {
                 return o && o.get() != &b && o->type == b.type && o->linear == b.linear;

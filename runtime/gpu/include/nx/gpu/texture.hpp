@@ -46,6 +46,11 @@ bool swizzle_box(std::span<uint8_t> tiled, const Surface& s, const Box& box, con
                  uint64_t slice_pitch);
 bool deswizzle_box(std::span<const uint8_t> tiled, const Surface& s, const Box& box, uint8_t* dst, uint64_t row_pitch,
                    uint64_t slice_pitch);
+// The span overloads also check the linear buffer length and reject overlap.
+bool swizzle_box(std::span<uint8_t> tiled, const Surface& s, const Box& box, std::span<const uint8_t> src,
+                 uint64_t row_pitch, uint64_t slice_pitch);
+bool deswizzle_box(std::span<const uint8_t> tiled, const Surface& s, const Box& box, std::span<uint8_t> dst,
+                   uint64_t row_pitch, uint64_t slice_pitch);
 
 // Block height (log2 GOBs) the hardware uses for a level `rows` elements tall when level 0 has `level0_log2`:
 // halved while the level fits in half a block. Same for depth.

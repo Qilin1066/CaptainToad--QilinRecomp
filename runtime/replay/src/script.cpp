@@ -1,12 +1,16 @@
 // Input scripts and frame sets (script.hpp).
 #include "nx/replay/script.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
-#include <cstdlib>
+#include <iterator>
 #include <limits>
+#include <locale>
+#include <sstream>
 
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/text.hpp"
 
 namespace nx::replay {
 
@@ -61,35 +65,43 @@ bool parse_i32(std::string_view s, int32_t& v) {
     return r.ec == std::errc() && r.ptr == s.data() + s.size();
 }
 
-// (strtod: from_chars for floating point isn't on every host this builds for; the program keeps the C locale.)
-bool parse_decimal(std::string_view s, double& v) {
+// Read the script's decimal point independently of the process locale.
+template <class Float>
+bool parse_decimal(std::string_view s, Float& v) {
     if (s.empty() || s.size() > 40) return false;
-    for (char c : s)
-        if (!((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+')) return false;
-    const std::string text(s);
-    char* end = nullptr;
-    const double d = std::strtod(text.c_str(), &end);
-    if (end != text.c_str() + text.size() || !std::isfinite(d)) return false;
-    v = d;
-    return true;
-}
-
-bool parse_floats(std::string_view s, float* out, size_t n) {
-    const auto parts = split(s, ',');
-    if (parts.size() != n) return false;
-    for (size_t i = 0; i < n; ++i) {
-        double value = 0;
-        if (!parse_decimal(parts[i], value) || std::abs(value) > std::numeric_limits<float>::max()) return false;
-        out[i] = static_cast<float>(value);
+    if (s.front() == '+') {
+        s.remove_prefix(1);
+        if (s.empty() || s.front() == '-' || s.front() == '+') return false;
     }
+    Float parsed = 0;
+    if constexpr (requires { std::from_chars(s.data(), s.data() + s.size(), parsed, std::chars_format::fixed); }) {
+        const auto result = std::from_chars(s.data(), s.data() + s.size(), parsed, std::chars_format::fixed);
+        if (result.ec != std::errc{} || result.ptr != s.data() + s.size()) return false;
+    } else {
+        // Older standard libraries provide integer from_chars only.
+        for (char c : s)
+            if (!((c >= '0' && c <= '9') || c == '.' || c == '-')) return false;
+        std::istringstream stream{std::string(s)};
+        stream.imbue(std::locale::classic());
+        if (!(stream >> parsed) || !stream.eof()) return false;
+    }
+    if (!std::isfinite(parsed)) return false;
+    v = parsed;
     return true;
 }
 
-bool name_ok(std::string_view s) {
-    if (s.empty() || s.size() > 64) return false;
-    for (char c : s)
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+bool parse_floats(std::string_view s, float* out, size_t n, double limit, bool& in_range) {
+    in_range = true;
+    for (size_t i = 0; i < n; ++i) {
+        const size_t comma = s.find(',');
+        if ((comma == std::string_view::npos) != (i + 1 == n)) return false;
+        double value = 0;
+        if (!parse_decimal(trim(s.substr(0, comma)), value) || std::abs(value) > std::numeric_limits<float>::max())
             return false;
+        if (std::abs(value) > limit) in_range = false;
+        out[i] = static_cast<float>(value);
+        if (comma != std::string_view::npos) s.remove_prefix(comma + 1);
+    }
     return true;
 }
 
@@ -111,7 +123,7 @@ bool parse_when(std::string_view s, When& w, std::string& why) {
         std::string_view name;
         w.kind = When::Kind::kMark;
         if (!split_offset(s.substr(5), name, w.frames)) return why = "bad time after the mark", false;
-        if (!name_ok(name)) return why = "bad mark name", false;
+        if (!valid_script_name(name)) return why = "bad mark name", false;
         w.mark = std::string(name);
         return true;
     }
@@ -159,20 +171,25 @@ bool parse_line(std::string_view text, Line& line, std::string& why) {
     if (i == w.size()) return why = "no input", false;
     const std::string_view verb = w[i++];
     const size_t args = w.size() - i;
+    const std::string_view values = args
+        ? std::string_view(w[i].data(), static_cast<size_t>(w.back().data() + w.back().size() - w[i].data()))
+        : std::string_view{};
     for (const Keyword& k : kKeywords) {
         if (!same(verb, k.name)) continue;
         if ((k.action == Action::kLeftStick || k.action == Action::kRightStick) &&
-            (args == 0 || w[i].find(',') == std::string_view::npos)) break;
+            values.find(',') == std::string_view::npos) break;
         line.action = k.action;
+        bool in_range = false;
         switch (k.action) {
             case Action::kLeftStick:
             case Action::kRightStick:
-                if (args != 1 || !parse_floats(w[i], line.value, 2)) return why = "a stick takes x,y", false;
-                if (std::abs(line.value[0]) > 1 || std::abs(line.value[1]) > 1) return why = "a stick's x and y are -1 to 1", false;
+                if (!parse_floats(values, line.value, 2, 1, in_range)) return why = "a stick takes x,y", false;
+                if (!in_range) return why = "a stick's x and y are -1 to 1", false;
                 return true;
             case Action::kTouch: {
-                const auto xy = args == 1 ? split(w[i], ',') : std::vector<std::string_view>{};
-                if (xy.size() != 2 || !parse_i32(xy[0], line.touch_x) || !parse_i32(xy[1], line.touch_y))
+                const size_t comma = values.find(',');
+                if (comma == std::string_view::npos || !parse_i32(trim(values.substr(0, comma)), line.touch_x) ||
+                    !parse_i32(trim(values.substr(comma + 1)), line.touch_y))
                     return why = "touch takes x,y in pixels", false;
                 if (line.touch_x < 0 || line.touch_x >= kTouchWidth || line.touch_y < 0 || line.touch_y >= kTouchHeight)
                     return why = "touch is 0..1279, 0..719", false;
@@ -180,13 +197,12 @@ bool parse_line(std::string_view text, Line& line, std::string& why) {
             }
             case Action::kGyro:
             case Action::kAccel:
-                if (args != 1 || !parse_floats(w[i], line.value, 3)) return why = std::string(k.name) + " takes x,y,z", false;
-                for (float v : line.value)
-                    if (std::abs(v) > 100) return why = std::string(k.name) + " is out of range", false;
+                if (!parse_floats(values, line.value, 3, 100, in_range)) return why = std::string(k.name) + " takes x,y,z", false;
+                if (!in_range) return why = std::string(k.name) + " is out of range", false;
                 return true;
             case Action::kShot:
                 if (has_for) return why = "shot isn't held", false;
-                if (args > 1 || (args == 1 && !name_ok(w[i]))) return why = "shot takes a file name (letters, digits, _ - .)", false;
+                if (args > 1 || (args == 1 && !valid_script_name(w[i]))) return why = "shot takes a file name (letters, digits, _ - .)", false;
                 if (args == 1) line.name = std::string(w[i]);
                 return true;
             default:
@@ -234,21 +250,22 @@ bool parse_time(std::string_view text, uint64_t& frames) {
     return parse_u64(text, frames);
 }
 
+bool valid_script_name(std::string_view name) {
+    if (name.empty() || name.size() > 64) return false;
+    for (const char c : name)
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+            return false;
+    return true;
+}
+
 bool parse_script(std::string_view text, Script& out, std::string& error) {
-    if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
+    qilin::rt::skip_utf8_bom(text);
     Script parsed;
-    int number = 0;
-    for (std::string_view rest = text; !rest.empty() || number == 0;) {
-        const size_t nl = rest.find('\n');
-        std::string_view raw = rest.substr(0, nl);
-        rest = nl == std::string_view::npos ? std::string_view() : rest.substr(nl + 1);
-        ++number;
+    for (int number = 1; !text.empty(); ++number) {
+        std::string_view raw = qilin::rt::take_line(text);
         if (const size_t hash = raw.find('#'); hash != std::string_view::npos) raw = raw.substr(0, hash);
         raw = trim(raw);
-        if (raw.empty()) {
-            if (rest.empty()) break;
-            continue;
-        }
+        if (raw.empty()) continue;
         Line line;
         line.number = number;
         std::string why;
@@ -264,8 +281,10 @@ bool parse_script(std::string_view text, Script& out, std::string& error) {
 }
 
 bool load_script(const std::filesystem::path& file, Script& out, std::string& error) {
+    std::error_code ec;
     std::string text;
-    if (!qilin::rt::read_file(file, text)) {
+    if (!qilin::rt::valid_file_path(file) || !std::filesystem::is_regular_file(file, ec) ||
+        !qilin::rt::read_file(file, text)) {
         error = "cannot read the script";
         return false;
     }
@@ -276,9 +295,17 @@ bool FrameSet::contains(uint64_t frame) const {
     if (all) return true;
     for (const auto& [a, b] : ranges)
         if (frame >= a && frame <= b) return true;
-    for (uint64_t n : every)
-        if (frame && n && frame % n == 0) return true;
-    return false;
+    return matches_interval(frame);
+}
+
+bool FrameSet::matches_interval(uint64_t frame) const {
+    return std::ranges::any_of(every, [frame](uint64_t n) { return n != 0 && n <= frame && frame % n == 0; });
+}
+
+bool FrameSet::contains_normalized(uint64_t frame) const {
+    if (all) return true;
+    const auto next = std::ranges::upper_bound(ranges, frame, {}, &std::pair<uint64_t, uint64_t>::first);
+    return (next != ranges.begin() && frame <= std::prev(next)->second) || matches_interval(frame);
 }
 
 bool parse_frames(std::string_view text, FrameSet& out, std::string& error) {
@@ -304,9 +331,28 @@ bool parse_frames(std::string_view text, FrameSet& out, std::string& error) {
             parsed.ranges.emplace_back(a, a);
         }
     }
+    parsed.normalize();
     out = std::move(parsed);
     error.clear();
     return true;
+}
+
+void FrameSet::normalize() {
+    std::ranges::sort(ranges);
+    size_t merged = 0;
+    for (const auto range : ranges) {
+        if (merged != 0 && (range.first <= ranges[merged - 1].second ||
+                            range.first - ranges[merged - 1].second == 1)) {
+            auto& end = ranges[merged - 1].second;
+            end = std::max(end, range.second);
+        } else {
+            ranges[merged++] = range;
+        }
+    }
+    ranges.resize(merged);
+    std::ranges::sort(every);
+    every.erase(std::unique(every.begin(), every.end()), every.end());
+    if (!every.empty() && every.front() == 1) every.resize(1);
 }
 
 }  // namespace nx::replay

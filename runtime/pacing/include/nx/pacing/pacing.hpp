@@ -42,7 +42,7 @@ Rate reduced(Rate r);
 // ---- Ticker: the times k / rate after an origin, exactly --------------------------------------------------------
 // Deadline k is origin + floor(k * units * den / num), in time units of which `units` make a second (ns by
 // default): num periods make den whole seconds, so over any time the deadlines keep to the rate to the unit (a
-// 144 Hz period of 6,944,444.4 ns rounded each time would not).
+// 144 Hz period of 6,944,444.4 ns rounded each time would not). Deadlines beyond the counter stay at UINT64_MAX.
 class Ticker {
 public:
     explicit Ticker(Rate r = {}, uint64_t units = kSecondNs) : rate_(reduced(r)), units_(units) {}
@@ -55,22 +55,18 @@ public:
     Rate rate() const { return rate_; }
     // From the current deadline on, the new rate's periods (the current deadline stays where it is).
     void set_rate(Rate r);
-    uint64_t deadline() const { return at(index_); }
-    void advance(uint64_t n = 1) {
-        index_ += n;
-        normalize();
-    }
+    uint64_t deadline() const { return rate_.valid() && units_ ? at(index_) : origin_; }
+    void advance(uint64_t n = 1);
     // Past every deadline before `t`: the current one becomes the first at or after it. Returns how many were
-    // passed (a thread woken late skips the ticks it missed: no burst).
+    // passed (a thread woken late skips the ticks it missed: no burst). Each call advances at most UINT64_MAX ticks.
     uint64_t skip_to(uint64_t t);
     // To the deadline nearest `t`, never back. Returns how many deadlines it moved on (0: the current one).
     uint64_t snap(uint64_t t);
 
 private:
-    uint64_t cycle() const { return units_ * rate_.den; }  // num periods
-    uint64_t at(uint64_t k) const {
-        return origin_ + k / rate_.num * cycle() + (k % rate_.num) * cycle() / rate_.num;
-    }
+    uint64_t cycle() const;  // num periods
+    uint64_t within_cycle(uint64_t ticks) const;
+    uint64_t at(uint64_t k) const;
     uint64_t first_at_or_after(uint64_t t) const;  // index, relative to origin_
     void normalize();
 
@@ -102,14 +98,16 @@ private:
 };
 
 // ---- PresentPacer: the display's flips ----------------------------------------------------------------------------
-// Each present is shown at a flip of the display: the first refresh at or after it, and at least `interval`
-// refreshes after the last one shown (the NVN window's present interval). The presenting thread waits until then,
-// as the console's would for its next texture. A present later than its refresh waits for the next one (the frame
-// missed it, as on the console); the refresh grid itself never drifts, and nothing is caught up in a burst.
+// Presents are spaced by the configured number of refresh periods while they arrive on time. A frame
+// that comes after its deadline can present immediately, and the schedule resumes from that timestamp.
+struct Inputs;
+
 class PresentPacer {
 public:
     // The present made at `now`: when it is shown. `rate`: the display's refreshes; invalid: no wait (returns now).
     uint64_t present(uint64_t now, Rate rate, int interval = 1);
+    // Follow the runtime's effective present rate. Zero means no paced flip.
+    uint64_t schedule(uint64_t now, const Inputs& inputs);
     void reset() { ticker_ = Ticker{}; }
 
 private:
@@ -153,6 +151,8 @@ private:
     static constexpr uint64_t kUnitsPerSecond = 60 * kSecondNs;
 
     bool started_ = false;
+    bool fixed_time_ = false;
+    uint64_t wall_origin_ = 0;  // wall-clock nanoseconds at the last reset or hitch
     uint64_t last_ = 0;  // the last frame's time, in units
     Ticker grid_;
     uint64_t accum_ = 0, ticks_ = 0, dropped_ = 0;

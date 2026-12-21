@@ -13,4 +13,15 @@ inline std::string utf8_path(const std::filesystem::path& path) {
     return {text.begin(), text.end()};
 }
 
+// Paths should be absolute and normalized. Filesystem identity accounts for native aliases when they exist.
+inline bool path_within(const std::filesystem::path& parent, std::filesystem::path child) {
+    for (;;) {
+        std::error_code ec;
+        if (child == parent || std::filesystem::equivalent(parent, child, ec)) return true;
+        const auto up = child.parent_path();
+        if (up.empty() || up == child) return false;
+        child = up;
+    }
+}
+
 } // namespace qilin

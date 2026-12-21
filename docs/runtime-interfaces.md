@@ -38,6 +38,9 @@ suspected):
 The generated code is the same machine behaviour either way: `tools/tests/lifter_opt_test.py` runs every instruction
 form and flag sequence both ways on random states and compares, and `tools/bench/` (`lift_bench.py`, `bench_main.cpp`,
 `sample.py`) does the same for chosen and random functions of the game, and times them.
+Pass `--json` to retain individual benchmark timings, interrupted recipe indices, and a summary.
+Use `sample.py compare baseline.json candidate.json` to compare optimized timings with matching recipes.
+`--max-total-regression` and `--max-function-regression` set percentage budgets for the comparison.
 
 Bases: `main` at `0x4000000000`, `sdk` at `0x4010000000` (the reference layout; `NX_BASE`, below, moves both
 together per host). The generated code is C++ and is compiled as C++23 with `-O2` (MSVC: Clang only; it uses GNU

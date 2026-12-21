@@ -4,9 +4,17 @@ x86_64 (CI's self-test APK, which the emulator runs natively): --abi."""
 import argparse
 import hashlib
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tarfile
+import tempfile
 import urllib.request
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from tools.android_ndk import ndk_toolchain
+from tools.staged_output import RollbackFailure, lock_output, output_stage, publish_staged
 
 
 # Each ABI: clang's name for its CPU and the CPython release built for it.
@@ -30,20 +38,28 @@ ARCHIVES = {
 def fetch(output, name, archives):
     url, expected = archives[name]
     archive = output / (name + ".tar.gz")
-    if not archive.exists():
-        temporary = archive.with_suffix(".part")
-        urllib.request.urlretrieve(url, temporary)
-        with temporary.open("rb") as source:
-            digest = hashlib.file_digest(source, "sha256").hexdigest()
-        if digest != expected:
-            temporary.unlink()
-            raise ValueError(f"Unexpected SHA-256 for {name}")
-        temporary.replace(archive)
-    with archive.open("rb") as source:
-        damaged = hashlib.file_digest(source, "sha256").hexdigest() != expected
-    if damaged:  # (a cached archive gone bad: removed, so the next run downloads it again)
-        archive.unlink()
-        raise ValueError(f"Unexpected SHA-256 for {archive}: removed; run again to download it again")
+
+    def matches(path):
+        if not path.is_file() or path.is_symlink():
+            return False
+        with path.open("rb") as source:
+            return hashlib.file_digest(source, "sha256").hexdigest() == expected
+
+    if not matches(archive):
+        if archive.exists() and not archive.is_file():
+            raise ValueError(f"Archive destination must be a file: {archive}")
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=output, prefix=f".{name}-", suffix=".part", delete=False) as out:
+                temporary = Path(out.name)
+                with urllib.request.urlopen(url, timeout=60) as downloaded:
+                    shutil.copyfileobj(downloaded, out)
+            if not matches(temporary):
+                raise ValueError(f"Unexpected SHA-256 for {name}")
+            temporary.replace(archive)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
     destination = output / name if name == "python-android" else output
     destination.mkdir(exist_ok=True)
     with tarfile.open(archive) as source:
@@ -64,16 +80,27 @@ def main():
     archives = dict(ARCHIVES, **{"python-android": (
         f"https://www.python.org/ftp/python/3.14.11/python-3.14.11-{arch}-linux-android.tar.gz", python_sha256)})
     ndk, output = args.ndk.resolve(), args.output.resolve()
-    if "Pkg.Revision = 29.0.14206865" not in (ndk / "source.properties").read_text():
-        parser.error("use Android NDK r29.0.14206865")
-    output.mkdir(parents=True, exist_ok=True)
-    for name in archives:
-        fetch(output, name, archives)
+    try:
+        prebuilt = ndk_toolchain(ndk)
+        clang = prebuilt / "bin" / ("clang.exe" if prebuilt.name.startswith("windows") else "clang")
+        if not clang.is_file():
+            raise ValueError(f"Missing Android compiler: {clang}")
+        if not (ndk / "build/cmake/android.toolchain.cmake").is_file():
+            raise ValueError(f"Missing Android CMake toolchain file in {ndk}")
+        output.mkdir(parents=True, exist_ok=True)
+        with lock_output(output, ".android-python-build.lock"):
+            for name in archives:
+                fetch(output, name, archives)
+            with output_stage(output, ".python-tools-") as stage:
+                compile_tools(args, output, stage, ndk, clang, arch)
+    except (OSError, ValueError, tarfile.TarError, RollbackFailure, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{error}\n")
+    print(output)
 
-    prebuilt, = (ndk / "toolchains/llvm/prebuilt").iterdir()
-    clang = prebuilt / "bin" / ("clang.exe" if prebuilt.name.startswith("windows") else "clang")
+
+def compile_tools(args, output, stage, ndk, clang, arch):
     python = output / "python-android/prefix"
-    staging = output / "python-tools"
+    staging = stage / "python-tools"
     staging.mkdir(exist_ok=True)
     compiler = [str(clang), f"--target={arch}-linux-android33", "-O2",
                 "-I" + str(python / "include/python3.14")]
@@ -83,7 +110,7 @@ def main():
     subprocess.run(compiler + ["-Wall", "-Wextra", "-Werror", str(main_source)] +
                    linker + ["-Wl,-rpath,$ORIGIN", "-o", str(staging / "libqilin_python.so")], check=True)
 
-    capstone = output / "capstone-native"
+    capstone = output / f".capstone-build-{args.abi}"
     subprocess.run([args.cmake, "-S", str(output / "capstone-5.0.7/src"), "-B", str(capstone),
                     "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={args.ninja}",
                     f"-DCMAKE_TOOLCHAIN_FILE={ndk / 'build/cmake/android.toolchain.cmake'}",
@@ -100,7 +127,18 @@ def main():
         extension = staging / (module + f".cpython-314-{arch}-linux-android.so")
         subprocess.run(compiler + ["-shared", "-fPIC", "-I" + str(lz4 / "lz4libs")] +
                        [str(lz4 / source) for source in sources] + linker + ["-o", str(extension)], check=True)
-    print(output)
+    library = capstone / "libcapstone.so"
+    if not library.is_file() or not library.stat().st_size:
+        raise ValueError(f"Missing Capstone output: {library}")
+    native = stage / "capstone-native"
+    native.mkdir()
+    shutil.copy2(library, native)
+    for name in ("libqilin_python.so", f"_block.cpython-314-{arch}-linux-android.so",
+                 f"_version.cpython-314-{arch}-linux-android.so"):
+        target = staging / name
+        if not target.is_file() or not target.stat().st_size:
+            raise ValueError(f"Missing compiled Android Python tool: {target}")
+    publish_staged(output, stage, {staging.name: staging, native.name: native})
 
 
 if __name__ == "__main__":

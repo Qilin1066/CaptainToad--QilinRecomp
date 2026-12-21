@@ -319,7 +319,11 @@ void Process::close() {
     if (handle_) CloseHandle(std::exchange(handle_, nullptr));
 }
 
-bool Process::running() { return handle_ && WaitForSingleObject(handle_, 0) == WAIT_TIMEOUT; }
+bool Process::running() { return running_after(0); }
+
+bool Process::running_after(unsigned milliseconds) {
+    return handle_ && WaitForSingleObject(handle_, milliseconds) == WAIT_TIMEOUT;
+}
 
 unsigned long Process::wait() {
     if (!handle_ || WaitForSingleObject(handle_, INFINITE) != WAIT_OBJECT_0) return 0xFFFFFFFFul;

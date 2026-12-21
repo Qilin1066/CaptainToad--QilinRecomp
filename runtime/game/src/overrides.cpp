@@ -81,6 +81,8 @@ void samplers_frame();  // (the samplers section)
 
 Settings g_frame_settings;  // the settings of the frame being made (procFrame_ takes them)
 pacing::Stepper g_step;
+std::atomic<bool> g_pause_frames{false};
+std::atomic<bool> g_frames_parked{false};
 StepPlan g_plan;
 std::atomic<uint64_t> g_pointer_ns{0};  // the last pointer activity (note_pointer_activity), 0: none yet
 uint64_t g_gyro_cursor_flag = 0;          // kp::isGyroCursorAlwaysOn's flag in guest memory (0: not found)
@@ -91,8 +93,17 @@ uint64_t g_controller_mgr = 0;  // the sead::ControllerMgr the frame's calc phas
 
 DisplayPlan g_display;  // decided at initAgl
 DisplayPlan g_handheld;  // the handheld frame buffer, decided at initAgl
-std::atomic<float> g_mouse_dx{0.0f}, g_mouse_dy{0.0f};
+std::mutex g_mouse_lock;
+std::array<double, 2> g_mouse_delta{};
+bool g_mouse_enabled = false;
 float g_stick_x = 0.0f, g_stick_y = 0.0f;  // the mouse's stick deflection for the current logic step
+
+std::array<double, 2> take_mouse_motion() {
+    const std::lock_guard lock(g_mouse_lock);
+    const auto delta = g_mouse_delta;
+    g_mouse_delta = {};
+    return delta;
+}
 
 // ---- cameras ---------------------------------------------------------------------------------------------------
 // al::CameraDirector (1.3.0): +0x00 a pointer whose first int is the number of views, +0x08 the array of
@@ -424,6 +435,12 @@ uint64_t g_framework = 0;  // the framework (initializeGraphicsSystem's)
 
 // al::GameFrameworkNx::procFrame_(): one host frame (the task manager's calc, then the draw, then present).
 void hook_proc_frame(CPU& c) {
+    if (g_pause_frames.load()) {
+        g_frames_parked.store(true);
+        g_pause_frames.wait(true);
+        g_frames_parked.store(false);
+        g_step.reset();
+    }
     if (g_scene_capture) g_scene_views = {};
     {
         std::lock_guard lk(g_settings_lock);
@@ -471,6 +488,7 @@ void hook_controller_calc(CPU& c) {
 void hook_game_system_movement(CPU& c) {
     cameras_restore();
     ae_blends_restore();
+    g_stick_x = g_stick_y = 0.0f;
     if (g_plan.ticks <= 0) {  // a frame that only draws
         // Prepared for its draw all the same, with or without interpolation: a draw takes per-frame textures from
         // agl's dynamic texture allocator, given back as the frames are prepared, so frames drawn unprepared use them
@@ -485,8 +503,7 @@ void hook_game_system_movement(CPU& c) {
     const bool interpolate = interpolating() && g_plan.alpha < 0.999f;
     g_defer_pre_draw = interpolate || g_plan.ticks > 1;
     for (int t = 0; t < g_plan.ticks; ++t) {
-        const float dx = g_mouse_dx.exchange(0.0f, std::memory_order_relaxed);
-        const float dy = g_mouse_dy.exchange(0.0f, std::memory_order_relaxed);
+        const auto [dx, dy] = take_mouse_motion();
         g_stick_x = g_stick_y = 0.0f;
         if (g_frame_settings.mouse_camera) mouse_to_stick(dx, dy, g_frame_settings.mouse_counts_full, g_stick_x, g_stick_y);
         if (t > 0 && g_controller_mgr) {
@@ -878,7 +895,8 @@ void hook_init_agl(CPU& c) {
 // the shooter camera are its only callers in 1.3.0).
 void hook_perspective_set(CPU& c) {
     const Perspective in{c.v[0].f32[0], c.v[1].f32[0], c.v[2].f32[0], c.v[3].f32[0]};
-    const Perspective out = adjust_perspective(in, g_display, g_frame_settings.fov_scale);
+    const Perspective out = adjust_perspective(in, g_display, g_frame_settings.fov_scale, g_frame_settings.draw_distance);
+    c.v[1].f32[0] = out.far_z;
     c.v[2].f32[0] = out.fovy;
     c.v[3].f32[0] = out.aspect;
     g_orig[kPerspectiveSet](c);
@@ -887,12 +905,13 @@ void hook_perspective_set(CPU& c) {
 // kp::getRightStick(int port) -> sead::Vector2f in s0, s1: what turns the camera; the mouse adds to it.
 void hook_get_right_stick(CPU& c) {
     g_orig[kGetRightStick](c);
-    if (g_stick_x == 0.0f && g_stick_y == 0.0f) return;
-    float x = c.v[0].f32[0], y = c.v[1].f32[0];
-    x = std::clamp(x + g_stick_x, -1.0f, 1.0f);
-    y = std::clamp(y + g_stick_y, -1.0f, 1.0f);
-    c.v[0].f32[0] = x;
-    c.v[1].f32[0] = y;
+    const auto& settings = g_frame_settings;
+    if (g_stick_x == 0.0f && g_stick_y == 0.0f && settings.camera_stick_gain == 1.0f &&
+        !settings.invert_camera_x && !settings.invert_camera_y) return;
+    const float x = std::clamp(c.v[0].f32[0] * settings.camera_stick_gain + g_stick_x, -1.0f, 1.0f);
+    const float y = std::clamp(c.v[1].f32[0] * settings.camera_stick_gain + g_stick_y, -1.0f, 1.0f);
+    c.v[0].f32[0] = settings.invert_camera_x ? -x : x;
+    c.v[1].f32[0] = settings.invert_camera_y ? -y : y;
 }
 
 // ---- samplers ----------------------------------------------------------------------------------------------------
@@ -1180,6 +1199,11 @@ void set_scene_capture(SceneCaptureFn capture) { g_scene_capture = capture; }
 
 void set_settings(const Settings& s) {
     std::lock_guard lk(g_settings_lock);
+    if (s.mouse_camera != g_settings.mouse_camera) {
+        const std::lock_guard mouse_lock(g_mouse_lock);
+        g_mouse_enabled = s.mouse_camera;
+        g_mouse_delta = {};
+    }
     g_settings = s;
     pacing::set_frame_rate(s.frame_rate, s.fast_forward);  // the vsync event and the presents follow the cap
 }
@@ -1190,12 +1214,20 @@ Settings settings() {
 }
 
 void add_mouse_motion(float dx, float dy) {
-    // Two relaxed adds: a step may take dx of one motion and dy of the next, which nobody can see.
-    float cur = g_mouse_dx.load(std::memory_order_relaxed);
-    while (!g_mouse_dx.compare_exchange_weak(cur, cur + dx, std::memory_order_relaxed)) {}
-    cur = g_mouse_dy.load(std::memory_order_relaxed);
-    while (!g_mouse_dy.compare_exchange_weak(cur, cur + dy, std::memory_order_relaxed)) {}
+    const std::lock_guard lock(g_mouse_lock);
+    if (!g_mouse_enabled) return;
+    if (std::isfinite(dx)) g_mouse_delta[0] += dx;
+    if (std::isfinite(dy)) g_mouse_delta[1] += dy;
 }
+
+void clear_mouse_motion() { take_mouse_motion(); }
+
+void pause_frames(bool pause) {
+    g_pause_frames.store(pause);
+    if (!pause) g_pause_frames.notify_all();
+}
+
+bool frames_parked() { return g_frames_parked.load(); }
 
 void note_pointer_activity() { g_pointer_ns.store(std::max<uint64_t>(now_ns(), 1), std::memory_order_relaxed); }
 

@@ -3,14 +3,17 @@
 // hash conditions, the end) with a guest thread presenting synthetic pictures.
 #include <atomic>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -21,6 +24,7 @@
 #include "nx/replay/player.hpp"
 #include "nx/replay/replay.hpp"
 #include "nx/replay/script.hpp"
+#include "qilin/rt/file.hpp"
 
 namespace hid = nx::hid;
 namespace rp = nx::replay;
@@ -113,11 +117,23 @@ void script_tests() {
               s.lines.size() == 2 && s.lines[0].buttons == (rp::kSwLStick | rp::kSwRStick) &&
               s.lines[1].action == rp::Action::kRightStick,
           "a BOM is accepted and stick clicks can be distinguished from axis changes");
+    check(rp::parse_script("1 A\r2 B\r\n3 Y\n", s, error) && s.lines.size() == 3 && s.lines[2].number == 3,
+          "mixed line endings keep the original input line numbers");
+    check(!rp::load_script(std::filesystem::temp_directory_path(), s, error) && s.lines.size() == 3,
+          "a directory cannot be loaded as a replay script");
 
     uint64_t f = 0;
     check(rp::parse_time("2.5s", f) && f == 150, "2.5 s is 150 frames");
     check(rp::parse_time("0.01s", f) && f == 1, "seconds round to the nearest frame");
     check(rp::parse_time("9999999.5s", f) && f == 599999970, "time conversion retains fractional seconds near the maximum");
+    const std::string original_locale = std::setlocale(LC_NUMERIC, nullptr);
+    for (const char* locale : {"de-DE", "German_Germany.1252", "de_DE.UTF-8", "fr_FR.UTF-8"}) {
+        if (!std::setlocale(LC_NUMERIC, locale) || std::string_view(std::localeconv()->decimal_point) != ",") continue;
+        check(rp::parse_time("2.5s", f) && f == 150 && !rp::parse_time("2,5s", f),
+              "time syntax is independent of a comma-decimal locale");
+        break;
+    }
+    std::setlocale(LC_NUMERIC, original_locale.c_str());
 
     rp::FrameSet set;
     check(rp::parse_frames("1,60,100-200,every:7", set, error), "a frame set");
@@ -132,6 +148,20 @@ void script_tests() {
           "a failed selector parse leaves the whole previous selector in place");
     set.every = {0};
     check(!set.contains(1), "a direct frame set with a zero interval does not match");
+    check(rp::parse_frames("18446744073709551615,9-11,1-8,5,18446744073709551614,every:17,every:17", set, error) &&
+              set.ranges.size() == 2 && set.every.size() == 1 && set.contains(UINT64_MAX) &&
+              set.contains(11) && !set.contains(12) && set.contains(17),
+          "frame selectors merge adjacent and overlapping ranges, including at the largest frame");
+    check(rp::parse_frames("every:2,every:1,every:3", set, error) && set.every.size() == 1 &&
+              !set.contains(0) && set.contains(1), "every:1 covers other intervals without including frame zero");
+    rp::FrameSet direct{.ranges = {{100, 120}, {25, 75}, {30, 80}}, .every = {21, 0, 7}};
+    const rp::FrameSet original = direct;
+    direct.normalize();
+    bool same_frames = true;
+    for (uint64_t frame = 0; frame < 150; ++frame)
+        same_frames &= direct.contains_normalized(frame) == original.contains(frame);
+    check(same_frames && !direct.contains_normalized(UINT64_MAX),
+          "sorted capture selection preserves all manually configured ranges and intervals");
 }
 
 // ---- the controllers, through nn::hid's own mapping -----------------------------------------------------------
@@ -228,13 +258,70 @@ void player_tests() {
     check(p.shots(25) == std::vector<std::string>{""}, "a shot by frame");
     check(p.end_frame() == 31 && p.waiting() == 0, "the rest timed from there: the end at 31");
     check(!p.wants_hashes(), "resolved hashes no longer request frame readback");
+    rp::Player matches(parse(
+        "mark:ready Y for 1\n"
+        "hash:00000000000000AB A for 1\n"
+        "hash:00000000000000AB B for 1\n"
+        "+0 end\n"));
+    matches.picture_hash(3, 0xAB);
+    matches.picture_hash(3, 0xDC);
+    matches.picture_hash(5, 0xAB);
+    matches.picture_hash(4, 0xAB);
+    matches.picture_hash(0, 0xAB);
+    for (uint64_t f = 1; f <= 6; ++f) {
+        matches.on_present();
+        if (f == 1) matches.mark("ready");
+        if (f == 3) check(matches.pad(0).buttons == 0, "a replacement picture cancels the former hash at that frame");
+        if (f == 4) check(matches.pad(0).buttons == A, "use the first matching frame after the mark");
+        if (f == 5) check(matches.pad(0).buttons == B, "the next wait uses a separate matching frame");
+    }
+    check(matches.end_frame() == 5 && !matches.wants_hashes(), "only remaining hash waits require frame readback");
+    rp::Player marks(parse("0 A for 1\nmark:gate B for 1\nmark:next Y for 1\nmark:next A for 1\n"));
+    marks.mark("next");
+    marks.on_present();
+    marks.mark("next");
+    marks.mark("next");
+    marks.mark("gate");
+    check(marks.waiting() == 0 && marks.pad(0).buttons == (A | B | Y),
+          "an old mark is discarded and two occurrences at the same frame both count");
+    rp::Player scheduled(parse("0 A for 2\n2 B for 2\n2 rstick 0,-1 for 1\n4 Y for 1\n"));
+    check(scheduled.waiting() == 0 && scheduled.pad(0).buttons == A, "known future inputs stay inactive");
+    scheduled.on_present();
+    scheduled.on_present();
+    check((scheduled.pad(0).buttons & B) != 0 && scheduled.pad(0).right_y == -1.0f &&
+              (scheduled.pad(0).buttons & A) == 0, "all inputs scheduled for a frame activate together");
+    scheduled.on_present();
+    check(scheduled.pad(0).buttons == B && scheduled.pad(0).right_y == 0.0f, "independent input holds expire on time");
+    rp::Player cached(parse("0 A for 4\n0 p2 B for 4\n0 touch 100,100 for 4\nmark:here Y for 1\n+0 touch 200,200 for 1\n"));
+    check(cached.pad(0).buttons == A && cached.pad(1).buttons == B, "each player's cached pad state is independent");
+    cached.mark("here");
+    float x = 0, y = 0;
+    int32_t px = 0, py = 0;
+    check(cached.pad(0).buttons == (A | Y) && cached.pad(1).buttons == B,
+          "an input resolved in the current frame updates a cached pad state");
+    check(cached.touch(x, y) && hid::touch_point(x, y, px, py) && px == 200, "the later touch takes precedence");
+    cached.on_present();
+    check(cached.pad(0).buttons == A && cached.touch(x, y) && hid::touch_point(x, y, px, py) && px == 100,
+          "the previous touch and pad input remain once a newer one expires");
     rp::Player late(parse("4294967296 A\n+18446744073709551615 shot boundary"));
     check(late.shots(4294967296ull).empty() && late.shots(UINT64_MAX) == std::vector<std::string>{"boundary"},
           "an overflowing relative offset does not bring a shot forward");
+    rp::Player hash_boundary(parse("hash:00000000000000AB shot last"));
+    hash_boundary.picture_hash(UINT64_MAX, 0xAB);
+    check(hash_boundary.shots(UINT64_MAX) == std::vector<std::string>{"last"},
+          "the frame after the largest capture index saturates");
     at(29);
     check(!p.connected(1) && p.connected(0), "players as they were at 29");
     at(30);
     check(p.connected(1) && !p.connected(0), "players connect and go at 30");
+
+    rp::Player connections(parse("0 p2 connect\n1 p2 disconnect\n+0 p2 connect\n+0 p8 connect\n2 p2 disconnect\n"));
+    check(connections.connected(1) && !connections.connected(7), "only frame-zero connections apply at startup");
+    connections.on_present();
+    check(connections.connected(1) && connections.connected(7), "connection changes at the same frame apply in order");
+    connections.on_present();
+    check(!connections.connected(1) && connections.connected(7) && !connections.connected(8),
+          "each player keeps its own connection timeline");
 
     rp::Player m(parse("5 gyro 0,0,1 for 2\n"));
     check(m.take_motion(1).empty() && !m.pad(1).motion, "no motion for a player whose script has none");
@@ -248,6 +335,24 @@ void player_tests() {
               near(hid::from_host(readings[4]).angular_velocity.z, 1) && near(hid::from_host(readings[3]).angular_velocity.z, 0),
           "turning at frames 5 and 6");
     check(m.take_motion(0).empty(), "none twice for a frame");
+    while (m.frame() < 106) m.on_present();
+    readings.reserve(60);
+    const auto capacity = readings.capacity();
+    m.drain_motion(0, readings);
+    check(readings.size() == 60 && readings.front().ns == 47 * 1'000'000'000ull / 60 &&
+              readings.back().ns == 106 * 1'000'000'000ull / 60 && m.take_motion(0).empty(),
+          "a long polling gap returns only the most recent second of readings once");
+    m.drain_motion(0, readings);
+    check(readings.empty() && readings.capacity() == capacity, "draining an empty frame retains storage");
+
+    rp::Player overlays(parse("0 gyro 0,0,1 for 7\n2 accel 1,0,0 for 1\n2 gyro 0,0,2 for 1\n"));
+    overlays.drain_motion(0, readings);
+    for (unsigned i = 0; i < 4; ++i) overlays.on_present();
+    overlays.drain_motion(0, readings);
+    check(readings.size() == 4 && near(hid::from_host(readings[1]).angular_velocity.z, 2.0f) &&
+              near(hid::from_host(readings[1]).acceleration.x, 1.0f) &&
+              near(hid::from_host(readings[2]).angular_velocity.z, 1.0f),
+          "catch-up keeps recent expired motion and selects the latest line for each sensor");
 }
 
 // ---- clocks ------------------------------------------------------------------------------------------------------
@@ -262,6 +367,10 @@ void clock_tests() {
     const uint64_t before = c.peek();
     c.next_frame();
     check(c.peek() == before, "never backwards");
+    c.advance_to(UINT64_MAX - 3);
+    check(c.tick() == UINT64_MAX && c.tick() == UINT64_MAX, "reading the saturated clock never wraps");
+    c.next_frame();
+    check(c.peek() == UINT64_MAX, "a present cannot move a saturated clock backwards");
     using namespace std::chrono;
     const auto epoch = sys_days(year(2026) / January / 1).time_since_epoch();
     check(rp::Clock::kEpoch == duration_cast<seconds>(epoch).count(), "the epoch is 1 January 2026");
@@ -288,9 +397,21 @@ void capture_tests() {
     const auto pic = picture(4, 2, 10);
     check(rp::count_colors(pic) == 3, "three colours");
     check(rp::count_colors(pic, 0) == 0, "a zero colour cap counts no colours");
+    check(rp::count_colors(pic, 1) == 1 && rp::count_colors(pic, UINT32_MAX) == 3,
+          "both very small and very large colour caps respect the available pixels");
+    std::vector<uint8_t> flat(4096, 0);
+    flat[flat.size() - 5] = 1;
+    check(rp::count_colors(flat) == 2, "a long run of one colour still detects a later colour");
     std::vector<uint8_t> many(4 * 1000);
     for (size_t i = 0; i < 1000; ++i) many[i * 4] = uint8_t(i), many[i * 4 + 1] = uint8_t(i >> 8);
     check(rp::count_colors(many) == 256, "colours counted up to 256");
+    std::vector<uint8_t> wide_colors;
+    for (uint32_t i = 0; i < 16000; ++i) {
+        const uint32_t color = (i % 8000) * 2654435761u;
+        for (unsigned shift = 0; shift < 32; shift += 8) wide_colors.push_back(uint8_t(color >> shift));
+    }
+    check(rp::count_colors(wide_colors, 257) == 257 && rp::count_colors(wide_colors, 10000) == 8000,
+          "larger color limits count unique values and stop at the requested threshold");
     check(rp::hash_line(7, 0xAB, 1280, 720, 3) == "00000007 picture 00000000000000AB 1280x720 colors 3", "a hash line");
 
     const auto dir = scratch();
@@ -299,6 +420,7 @@ void capture_tests() {
     std::string error;
     rp::parse_frames("2-3", o.hash_frames, error);
     o.shot_dir = dir / "shots";
+    o.shot_index = true;
     rp::parse_frames("3", o.shot_frames, error);
     {
         rp::Capture cap(o, nullptr);
@@ -306,7 +428,9 @@ void capture_tests() {
         check(!cap.wants(1, false) && cap.wants(1, true) && cap.wants(2, false) && cap.wants(3, false), "the frames wanted");
         for (uint64_t f = 1; f <= 3; ++f) {
             const auto p = picture(4, 2, uint8_t(f));
-            const std::vector<std::string> named = f == 1 ? std::vector<std::string>{"first"} : std::vector<std::string>{};
+            std::vector<std::string> named;
+            if (f == 1) named.emplace_back("first");
+            if (f == 3) named.emplace_back("third");
             cap.picture(f, 4, 2, p, named);
         }
     }
@@ -318,9 +442,55 @@ void capture_tests() {
     check(std::memcmp(sig, "\x89PNG\r\n\x1a\n", 8) == 0, "frame 3 as a PNG");
     png.close();
     check(std::filesystem::exists(dir / "shots" / "first.png"), "the script's named shot");
+    check(std::filesystem::exists(dir / "shots" / "third.png"),
+          "a named screenshot is written alongside a frame-selected screenshot");
+    const auto index = read_lines(o.shot_dir / "shots.csv");
+    const auto indexed_hash = lines.back().substr(17, 16);
+    const auto encoded_size = std::to_string(std::filesystem::file_size(o.shot_dir / "third.png"));
+    check(index.size() == 4 && index[0] == "frame,file,width,height,hash,kind,bytes,crc32" &&
+              index[1].starts_with("1,first.png,4,2,") && index[1].find(",named," + encoded_size + ",") != std::string::npos &&
+              index[2].starts_with("3,third.png,4,2," + indexed_hash + ",named," + encoded_size + ",") &&
+              index[3].starts_with("3,frame_00000003.png,4,2," + indexed_hash + ",numbered," + encoded_size + ",") &&
+              index[2].substr(index[2].size() - 8) == index[3].substr(index[3].size() - 8),
+          "the capture index records each published picture and its frame hash");
+    check(!rp::Capture(o, nullptr).ok() && read_lines(o.shot_dir / "shots.csv") == index &&
+              read_lines(dir / "hashes.txt") == lines,
+          "an existing screenshot index and its picture hashes are preserved");
+    rp::Capture::Options alias;
+    alias.shot_dir = dir / "alias";
+    alias.hashes = (alias.shot_dir / "shots.csv").string();
+    alias.shot_index = true;
+    check(!rp::Capture(alias, nullptr).ok() && !std::filesystem::exists(alias.shot_dir / "shots.csv"),
+          "picture hashes cannot use the reserved screenshot index path");
+    for (const bool by_bytes : {false, true}) {
+        rp::Capture::Options limited;
+        limited.shot_dir = dir / (by_bytes ? "byte-limit" : "count-limit");
+        limited.hashes = (dir / (by_bytes ? "byte-limit.txt" : "count-limit.txt")).string();
+        limited.shot_index = true;
+        if (by_bytes) limited.shot_byte_limit = std::filesystem::file_size(o.shot_dir / "first.png");
+        else limited.shot_limit = 1;
+        std::vector<std::string> messages;
+        rp::Capture bounded(limited, [&](const std::string& message) { messages.push_back(message); });
+        const std::vector<std::string> names{"one", "one", "two"};
+        bounded.picture(1, 4, 2, pic, names);
+        bounded.picture(2, 4, 2, pic, names);
+        check(bounded.ok() && bounded.failed() && messages.size() == 1 &&
+                  messages.front().find(by_bytes ? "byte limit" : "count limit") != std::string::npos,
+              "a screenshot budget records one failure for the first omitted picture");
+        check(std::filesystem::exists(limited.shot_dir / "one.png") &&
+                  !std::filesystem::exists(limited.shot_dir / "two.png") &&
+                  read_lines(limited.shot_dir / "shots.csv").size() == 2 && read_lines(limited.hashes).size() == 2,
+              "budget accounting preserves published images and keeps capturing hashes");
+    }
     rp::Capture::Options bad;
     bad.hashes = (dir / "no" / "such" / "folder" / "h.txt").string();
     check(!rp::Capture(bad, nullptr).ok(), "a hash file that can't be written");
+    bad.hashes = dir.string();
+    check(!rp::Capture(bad, nullptr).ok() && std::filesystem::is_directory(dir),
+          "a directory cannot be opened as a hash log");
+    bad.hashes = (dir / "hashes.txt").string() + std::string("\0other", 6);
+    check(!rp::Capture(bad, nullptr).ok() && read_lines(dir / "hashes.txt") == lines,
+          "a path with an embedded NUL cannot truncate the existing hash log");
 
     bad.hashes = o.hashes;
     bad.shot_dir = dir / "hashes.txt" / "unwritable";
@@ -338,9 +508,37 @@ void capture_tests() {
               "an invalid readback cannot replace a completed image");
         std::filesystem::create_directories(o.shot_dir / "obstruction.png" / "inside");
         const std::vector<std::string> blocked = {"obstruction"};
-        cap.picture(5, 4, 2, pic, blocked);
-        check(messages.size() == 2 && std::filesystem::is_directory(o.shot_dir / "obstruction.png" / "inside"),
+        rp::Capture blocked_output(only_pictures, [&](const std::string& message) { messages.push_back(message); });
+        blocked_output.picture(5, 4, 2, pic, blocked);
+        check(blocked_output.failed() && messages.size() == 2 &&
+                  std::filesystem::is_directory(o.shot_dir / "obstruction.png" / "inside"),
               "a failed screenshot publication preserves the destination and reports the failure");
+        const std::vector<std::string> outside = {"../outside"};
+        cap.picture(6, 4, 2, pic, outside);
+        check(messages.size() == 3 && !std::filesystem::exists(dir / "outside.png"),
+              "direct screenshot requests must use a name within the capture folder");
+    }
+    {
+        namespace fs = std::filesystem;
+        const auto original = fs::current_path();
+        fs::current_path(dir);
+        rp::Capture relative({"", {}, "relative", {}}, nullptr);
+        fs::current_path(dir / "shots");
+        const std::string names[] = {"left", "right", "left"};
+        check(relative.picture(7, 4, 2, pic, names, false) == 0, "PNG-only capture skips an unused picture hash");
+        fs::current_path(original);
+        std::string left, right;
+        check(qilin::rt::read_file(dir / "relative" / "left.png", left) &&
+                  qilin::rt::read_file(dir / "relative" / "right.png", right) &&
+                  left == right && !fs::exists(dir / "shots" / "relative"),
+              "multiple screenshots share the same pixels in the original capture folder");
+    }
+    {
+        rp::Capture hash_capture({"1", {}, {}, {}}, [&](const std::string& message) {
+            check(message.starts_with("frame 8:"), "a malformed picture produces a diagnostic instead of a hash");
+        });
+        check(hash_capture.picture(8, 4, 2, std::span(pic).first(pic.size() - 1), {}) == 0,
+              "hash capture rejects incomplete pixel data");
     }
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
@@ -369,6 +567,40 @@ void settings_tests() {
     check(!rp::settings_from(fake_getenv, s, error) && error.starts_with("TOAD_REPLAY_FRAMES"), "a bad frame count");
     g_env = {{"TOAD_HASH_FRAMES", "3-1"}};
     check(!rp::settings_from(fake_getenv, s, error), "a bad frame set");
+    g_env = {{"TOAD_HEADLESS", "mistyped"}};
+    check(!rp::settings_from(fake_getenv, s, error) && error.starts_with("TOAD_HEADLESS") && s.headless,
+          "an invalid headless value is reported and preserves the previous settings");
+    check(rp::settings_from(nullptr, s, error) && error.empty() && !s.headless && !s.active,
+          "a missing environment uses the default settings");
+
+    g_env = {{"TOAD_REPLAY_FRAMES", "ten"}, {"TOAD_SHOT_FRAMES", "5-8"}};
+    std::vector<std::string> args{"--game", "fixture game", "--replay", "my script.txt", "--replay-frames", "1",
+                                  "--picture-hashes=1", "--shots", "frame pictures", "--replay-frames=2s", "--fps=60"};
+    check(rp::settings_from_args(fake_getenv, args, s, args, error) && s.active && s.headless &&
+              s.script == "my script.txt" && s.end_frame == 120 && s.hashes == "1" &&
+              s.shot_dir == "frame pictures" && s.shot_frames == "5-8",
+          "command-line replay options override the environment and retain other environment options");
+    const std::vector<std::string> game{"--game", "fixture game", "--fps=60"};
+    check(args == game, "only replay arguments are removed from the settings command line");
+    const std::vector<std::string> invalid{"--replay-frames=bad"};
+    check(!rp::settings_from_args(fake_getenv, invalid, s, args, error) && error.starts_with("--replay-frames") &&
+              args == game && s.end_frame == 120, "invalid values are attributed to the flag and preserve the settings");
+    const std::vector<std::string> missing{"--shots", "--windowed"};
+    check(!rp::settings_from_args(nullptr, missing, s, args, error) && error == "--shots needs a value",
+          "a replay option cannot consume another game flag as its value");
+    const std::vector<std::string> no_shots{"--shot-frames=4"};
+    check(!rp::settings_from_args(nullptr, no_shots, s, args, error) && error.starts_with("--shot-frames needs") && args == game,
+          "an explicit frame selector requires a capture destination and preserves previous settings");
+    g_env = {{"TOAD_SHOTS", "frames"}, {"TOAD_PICTURE_HASHES", "1"}};
+    const std::vector<std::string> capture_frames{"--shot-frames=4", "--hash-frames", "every:2"};
+    check(rp::settings_from_args(fake_getenv, capture_frames, s, args, error) && args.empty()
+              && s.shot_frames == "4" && s.hash_frames == "every:2",
+          "explicit selectors accept capture destinations from the environment");
+    const std::vector<std::string> limits{"--shot-limit", "7", "--shot-byte-limit=4096"};
+    check(rp::settings_from_args(fake_getenv, limits, s, args, error) && args.empty() &&
+              s.shot_limit == 7 && s.shot_byte_limit == 4096, "explicit screenshot budgets parse over the environment");
+    check(!rp::settings_from_args(nullptr, limits, s, args, error) && error.starts_with("--shot-limit"),
+          "screenshot budgets require a destination");
 }
 
 // The guest presents frames whose pictures are their numbers; the main thread pumps and reads them back.
@@ -391,6 +623,11 @@ void program_tests() {
     std::string error;
     check(rp::start(s, error), "started: " + error);
     check(rp::active() && rp::capturing() && rp::headless() && rp::pad_source(), "a replay that captures");
+    const auto* current_player = rp::pad_source();
+    rp::Settings bad_destination;
+    bad_destination.hashes = (dir / "missing-folder" / "hashes.txt").string();
+    check(!rp::start(bad_destination, error) && rp::pad_source() == current_player && rp::capturing(),
+          "a new capture that cannot open its output keeps the current replay");
     hid::set_pad_source(rp::pad_source());
     rp::attach_display();
 
@@ -429,6 +666,8 @@ void program_tests() {
     check(reads == lines.size(), "each picture read back once");
     check(std::filesystem::exists(dir / "shots" / "three.png"), "the shot a hash started (the next frame's picture)");
     check(!rp::active() && !rp::pad_source(), "stopped");
+    check(current_player && current_player->pad(0).buttons == 0 && !current_player->connected(0),
+          "a borrowed replay pad stays valid and stops delivering input after the session ends");
 
     rp::Settings invalid;
     invalid.hashes = s.hashes;
@@ -441,6 +680,8 @@ void program_tests() {
     zero.script = s.script;
     { std::ofstream script(dir / "script.txt"); script << "0 end\n"; }
     check(rp::start(zero, error) && rp::frame() == 0 && rp::finished(), "a script can end before the first frame");
+    check(error.empty() && rp::pad_source() == current_player && current_player->connected(0),
+          "a new replay session reuses the same input adapter and clears an earlier setup error");
     rp::stop();
 
     rp::Settings old, replacement;
@@ -461,9 +702,100 @@ void program_tests() {
     rp::on_present();
     check(rp::finished(), "the replacement session finishes on its own frame");
     rp::stop();
+
+    rp::Settings missing;
+    missing.active = true;
+    missing.script = s.script;
+    missing.hashes = (dir / "missing-picture-hashes.txt").string();
+    missing.shot_dir = (dir / "missing-picture-shots").string();
+    { std::ofstream script(dir / "script.txt"); script << "1 shot first\n2 shot second\n2 end\n"; }
+    check(rp::start(missing, error), "start a capture with a missing present");
+    rp::attach_display();
+    unsigned early = 0;
+    rp::shown(1, [&] { ++early; return picture(w, h, 1); }, w, h);
+    check(early == 0, "an early picture waits until the guest publishes its script actions");
+    std::thread missing_guest([] { rp::on_present(); rp::on_present(); });
+    const auto timeout = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (rp::frame() < 1 && std::chrono::steady_clock::now() < timeout) std::this_thread::yield();
+    rp::shown(1, {}, w, h);
+    while (rp::frame() < 2 && std::chrono::steady_clock::now() < timeout) std::this_thread::yield();
+    rp::shown(2, [] { return picture(w, h, 2); }, w, h);
+    check(rp::finished(), "the missing picture releases the guest and the next present finishes the replay");
+    check(rp::capture_failed(), "the replay reports a failed capture despite finishing");
+    rp::stop();
+    missing_guest.join();
+    const auto remaining_hashes = read_lines(dir / "missing-picture-hashes.txt");
+    check(remaining_hashes.size() == 1 && remaining_hashes.front().starts_with("00000002 ") &&
+              !std::filesystem::exists(dir / "missing-picture-shots" / "first.png") &&
+              std::filesystem::exists(dir / "missing-picture-shots" / "second.png"),
+          "the missing frame is not replaced with a previous picture and the next frame retains its number");
+
+    rp::Settings failed_readback;
+    failed_readback.active = true;
+    failed_readback.end_frame = 1;
+    failed_readback.hashes = "1";
+    check(rp::start(failed_readback, error) && !rp::capture_failed(), "new captures start without prior errors");
+    rp::on_present();
+    rp::shown(1, []() -> std::vector<uint8_t> { throw std::runtime_error("fixture readback failure"); }, w, h);
+    check(rp::finished() && rp::capture_failed(), "a readback exception records a failure and completes the replay");
+    rp::stop();
+
+    rp::Settings sparse;
+    sparse.active = true;
+    sparse.end_frame = 8;
+    sparse.hash_frames = "5";
+    sparse.hashes = (dir / "sparse-hashes.txt").string();
+    check(rp::start(sparse, error), "start a sparse capture");
+    rp::attach_display();
+    std::atomic<uint64_t> returned{0};
+    std::thread sparse_guest([&] {
+        for (uint64_t f = 1; f <= 8; ++f) {
+            rp::on_present();
+            returned = f;
+        }
+    });
+    const auto sparse_timeout = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (rp::frame() < 5 && std::chrono::steady_clock::now() < sparse_timeout) std::this_thread::yield();
+    check(rp::frame() == 5 && returned == 4, "unselected frames run on until the requested picture");
+    rp::shown(5, [] { return picture(w, h, 5); }, w, h);
+    while (rp::frame() < 8 && std::chrono::steady_clock::now() < sparse_timeout) std::this_thread::yield();
+    check(rp::frame() == 8 && returned == 7 && !rp::finished(), "a capture waits for the renderer at its last frame");
+    rp::shown(8, {}, w, h);
+    check(rp::finished(), "acknowledging the last present finishes a sparse capture");
+    rp::stop();
+    sparse_guest.join();
+    const auto sparse_lines = read_lines(dir / "sparse-hashes.txt");
+    check(sparse_lines.size() == 1 && sparse_lines.front().starts_with("00000005 "),
+          "only the requested frame writes a picture hash");
+
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
 }
+
+#if defined(_WIN32)
+void windows_environment_test() {
+    const auto dir = scratch();
+    const auto script = dir / u8"script-\U0001f9ea.txt";
+    const auto hashes = dir / u8"hashes-\U0001f9ea.txt";
+    std::ofstream(script) << "1 end\n";
+    for (const wchar_t* name : {L"TOAD_REPLAY_FRAMES", L"TOAD_HEADLESS", L"TOAD_HASH_FRAMES", L"TOAD_SHOTS", L"TOAD_SHOT_FRAMES"})
+        check(_wputenv_s(name, L"") == 0, "clear a replay test override");
+    check(_wputenv_s(L"TOAD_REPLAY", script.c_str()) == 0 &&
+              _wputenv_s(L"TOAD_PICTURE_HASHES", hashes.c_str()) == 0,
+          "set native Windows paths for a replay script and hash file");
+    if (const bool started = rp::start_from_env(); started) {
+        rp::on_present();
+        rp::shown(1, [] { return picture(4, 2, 1); }, 4, 2);
+        check(rp::finished(), "a script reached by its Unicode path controls the run");
+        rp::stop();
+        check(read_lines(hashes).size() == 1, "a hash capture works with a Unicode environment path");
+    } else {
+        check(false, "the runtime starts with Unicode replay environment paths");
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
+}
+#endif
 
 }  // namespace
 
@@ -476,6 +808,9 @@ int main() {
     capture_tests();
     settings_tests();
     program_tests();
+#if defined(_WIN32)
+    windows_environment_test();
+#endif
     std::printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
 }

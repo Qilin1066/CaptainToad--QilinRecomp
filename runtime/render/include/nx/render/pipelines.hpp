@@ -9,6 +9,9 @@
 // TOAD_PIPELINE_PREWARM=0, TOAD_PIPELINE_MANIFEST=0|<file>, TOAD_PIPELINE_MANIFEST_OUT=<file>, TOAD_PIPELINE_UNSEEN=1,
 // TOAD_PIPELINE_THREADS=n, TOAD_PIPELINE_PREBUILD_THREADS=n, TOAD_PIPELINE_MODULES=1 and TOAD_PIPELINE_PROGRESS=0.
 #include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <span>
 #include <string>
 
 namespace nx::gpu {
@@ -50,6 +53,28 @@ struct PipelineOptions {
 // Before attach (the next attach takes them).
 void set_pipeline_options(const PipelineOptions& options);
 PipelineOptions pipeline_options();
+
+struct PipelineFileInfo {
+    enum class Kind { unknown, driver_cache, journal };
+    enum class Status { valid, unreadable, old_version, damaged };
+    Kind kind = Kind::unknown;
+    Status status = Status::unreadable;
+    uint32_t version = 0, vendor = 0, device = 0, driver_version = 0, dynamic_caps = 0;
+    uint64_t stored_bytes = 0, payload_bytes = 0, valid_records = 0, rejected_records = 0, valid_bytes = 0;
+};
+// Inspect the wrapper or journal without handing any file contents to a Vulkan driver.
+PipelineFileInfo inspect_pipeline_file(const std::filesystem::path& path);
+
+struct PipelineManifestInfo {
+    size_t programs = 0, states = 0, draws = 0;
+    size_t duplicate_programs = 0, duplicate_states = 0, duplicate_draws = 0;
+    size_t undrawn_programs = 0, unused_states = 0;
+    size_t shader_references = 0, missing_shaders = 0, mismatched_stages = 0, unreadable_shaders = 0, incomplete_programs = 0;
+};
+std::expected<PipelineManifestInfo, std::string> inspect_pipeline_manifest(
+    const std::filesystem::path& path, const nx::gpu::ShaderPack* pack = nullptr);
+std::expected<PipelineManifestInfo, std::string> combine_pipeline_manifests(
+    std::span<const std::filesystem::path> sources, const std::filesystem::path& destination);
 
 // The game's shader pack (it must outlive detach): the manifest's and recorded states are built from it at start,
 // before the game creates their programs; prewarm_modules makes the shader modules of all its programs. Any thread.

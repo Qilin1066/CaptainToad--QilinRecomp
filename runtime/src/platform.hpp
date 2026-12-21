@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace nx::plat {
@@ -35,6 +36,9 @@ using ThreadFn = void (*)(void*);
 void start_thread(ThreadFn fn, void* arg, size_t stack_size);
 [[noreturn]] void exit_thread();
 [[noreturn]] void exit_process(int code);
+// Register before starting the guest. Called only for orderly guest exits.
+void set_guest_exit_cleanup(void (*cleanup)());
+[[noreturn]] void exit_guest();
 void sleep_ns(int64_t ns);
 // Windows: the system's timer at 1 ms for this process, so the guest's timed waits (events, condition variables,
 // address waits) end when they should rather than at the next 15.6 ms tick. Elsewhere nothing.
@@ -46,14 +50,15 @@ uint64_t monotonic_ns();
 
 // ---- files (UTF-8 paths) ----
 FILE* fopen_utf8(const std::string& path, const char* mode);
-// Positional read, safe with other threads reading the same file. Bytes read.
-uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size);
+// Positional read without changing the stream cursor. EOF is a short read
+// without an error. A failed read may have completed part of the request.
+uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size, std::error_code* error = nullptr);
 int64_t file_size(FILE* f);
 
 // ---- faults ----
 // Called on an access violation (or other fatal signal) in any thread, with the faulting data address (0 if
-// unknown) and the host instruction address. It should report and end the process.
-using FaultFn = void (*)(uint64_t address, uint64_t host_pc);
+// unknown), the host instruction address and the platform signal or exception code. It should end the process.
+using FaultFn = void (*)(uint64_t address, uint64_t host_pc, uint32_t cause);
 void set_fault_handler(FaultFn fn);
 // A spare stack for that report when the thread's own has overflowed (start_thread's threads get one).
 void prepare_fault_stack();

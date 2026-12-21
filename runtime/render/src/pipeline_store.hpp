@@ -354,11 +354,11 @@ private:
 
     // The record, under mutex_: the states of the journal by program (to prewarm) and the ones known; new records.
     std::unordered_map<Hash128, std::vector<KeyRecord>, Hash128Hasher> recorded_;
-    std::unordered_map<PipelineKey, bool, KeyBytesHash, KeyBytesEqual> known_;
-    std::unordered_map<Hash128, bool, Hash128Hasher> known_compute_;
+    std::unordered_set<PipelineKey, KeyBytesHash, KeyBytesEqual> known_;
+    std::unordered_set<Hash128, Hash128Hasher> known_compute_;
     std::string journal_new_;
-    std::string journal_base_;  // the journal's good bytes on disk (the saver's)
-    bool journal_rewrite_ = false;  // write it whole (it was damaged, or new)
+    std::string journal_base_;  // the saver's complete journal before the next batch
+    bool journal_rewrite_ = false;  // a new or damaged journal needs to be written even without a new batch
     std::filesystem::path cache_path_, journal_path_;
     DeviceIds ids_;
     std::atomic<bool> cache_dirty_{false};

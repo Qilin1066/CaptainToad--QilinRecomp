@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -33,7 +34,7 @@ struct Fake : PadSource {
     bool finger = false;
     float fx = 0, fy = 0;
     std::vector<MotionReading> motion;
-    bool has_mouse = false, left = false, right = false;
+    bool has_mouse = false, left = false, right = false, focus = true;
     float mx = 0, my = 0;
     int rumbles = 0, rumble_player = -1;
     float lo = -1, hi = -1;
@@ -59,6 +60,7 @@ struct Fake : PadSource {
         k = keyboard, c = controller;
         return true;
     }
+    bool focused() const override { return focus; }
     bool mouse(float& x, float& y, bool& l, bool& r) const override {
         if (!has_mouse) return false;
         x = mx, y = my, l = left, r = right;
@@ -134,6 +136,9 @@ void mapping_tests() {
     check(touch_point(0, 0, x, y) && x == 640 && y == 360, "touch: the middle");
     check(touch_point(0.5f, 0.5f, x, y) && x == 960 && y == 180, "touch: y goes down");
     check(!touch_point(1.2f, 0, x, y) && x == 1279, "touch: off the picture, clamped");
+    const auto invalid = std::numeric_limits<float>::quiet_NaN();
+    check(stick_axis(invalid) == 0, "an unavailable stick axis is centered");
+    check(!touch_point(invalid, 0.5f, x, y) && x == 640 && y == 180, "an unavailable coordinate cannot create a touch");
 }
 
 void motion_tests() {
@@ -155,11 +160,23 @@ void motion_tests() {
     r.accel[2] = g;  // standing on its bottom edge, face to the player
     s = from_host(r);
     check(near3(s.angular_velocity, -0.5f, 0, 0) && near3(s.acceleration, 0, 1, 0), "x is shared; upright reads +1 G on y");
+    const auto invalid = std::numeric_limits<float>::quiet_NaN();
+    const auto infinite = std::numeric_limits<float>::infinity();
+    r.gyro[2] = invalid;
+    s = from_host(r);
+    check(near3(s.angular_velocity, 0, 0, 0) && near3(s.acceleration, 0, 1, 0), "a bad gyro reading preserves valid acceleration");
+    r.gyro[2] = 0;
+    r.accel[2] = infinite;
+    s = from_host(r);
+    check(near3(s.angular_velocity, -0.5f, 0, 0) && near3(s.acceleration, 0, 0, -1), "bad acceleration preserves valid gyro");
 
     s = from_mouse(0.5f, 0, 0.1f, 0.25f);  // a quarter of the picture's width in 0.1 s
     check(near3(s.angular_velocity, 0, 0, -0.625f), "mouse right turns about -z (0.0625 turns in 0.1 s)");
     s = from_mouse(0, 0.5f, 0.1f, 0.25f);
     check(near(s.angular_velocity.x, 0.625f), "mouse up turns about +x");
+    check(near3(from_mouse(0, 0.5f, invalid, 0.25f).angular_velocity, 0, 0, 0), "a bad mouse timestamp gives no rotation");
+    check(near3(from_mouse(0, 0.5f, std::numeric_limits<float>::min(), 100.0f).angular_velocity, 0, 0, 0),
+          "an unrepresentable mouse rotation gives no rotation");
 
     MotionFusion f;
     MotionSample yaw;
@@ -170,6 +187,30 @@ void motion_tests() {
     check(near3(d[0], 0, 1, 0, 1e-2f) && near3(d[2], 0, 0, 1, 1e-2f), "a quarter turn about z: x points along y");
     check(near(f.angle().z, 0.25f), "angle: turns integrated");
     check(near3(f.gravity(), 0, 0, -1, 1e-2f), "yaw leaves gravity alone");
+    MotionFusion coarse;
+    coarse.update(yaw, 1.0f, false);
+    Float3 coarse_axes[3];
+    coarse.direction(coarse_axes);
+    check(near3(coarse_axes[0], d[0].x, d[0].y, d[0].z, 1e-4f) &&
+          near3(coarse_axes[1], d[1].x, d[1].y, d[1].z, 1e-4f),
+          "one long gyro sample and many small samples integrate the same rotation");
+    MotionSample rapid;
+    rapid.angular_velocity = {8, 0, 0};
+    coarse.reset();
+    coarse.update(rapid, 0.0625f, false);
+    coarse.direction(coarse_axes);
+    check(near3(coarse_axes[0], 1, 0, 0) && near3(coarse_axes[1], 0, -1, 0) &&
+          near3(coarse_axes[2], 0, 0, -1), "a rapid half turn rotates all orientation axes correctly");
+    const auto before = f.angle();
+    MotionSample broken;
+    broken.angular_velocity = {invalid, 1, 0};
+    f.update(broken, 0.01f, false);
+    f.update(yaw, infinite, false);
+    f.direction(d);
+    check(near3(f.angle(), before.x, before.y, before.z) && near3(d[0], 0, 1, 0, 1e-2f),
+          "invalid motion leaves the previous orientation and angle intact");
+    f.update(yaw, 0.04f, false);
+    check(near(f.angle().z, 0.26f), "the next valid sensor sample continues from the last good angle");
 
     f.reset();
     MotionSample up;
@@ -249,6 +290,10 @@ void vibration_file_tests() {
     bad.pop_back();
     check(!parse_vibration_file(bad, parsed), "file: short data is refused");
     check(!parse_vibration_file(bnvib({{1, 0, 0, 0}}, 0, 2), parsed), "file: a loop past the end is refused");
+    bad = file;
+    --bad[8];  // The data size is listed after eight bytes of header.
+    check(!parse_vibration_file(bad, parsed) && parsed.samples == nullptr && parsed.info.sample_length == 0,
+          "file: a partial last sample is refused and leaves no metadata behind");
 
     VibrationFilePlayer p;
     check(p.load(file) && !p.playing(), "player: loaded, stopped");
@@ -261,6 +306,19 @@ void vibration_file_tests() {
     check(near(amps[0], 10) && near(amps[1], 20) && near(amps[2], 30) && near(amps[3], 0) && !p.playing(),
           "player: the samples in order, then neutral and stopped");
     check(cur == kVibrationNeutral, "player: neutral at the end");
+    p.play();
+    check(!p.load(bad) && !p.loaded() && !p.playing(), "player: a failed load clears the playing state");
+    const auto empty = bnvib({});
+    check(p.load(empty), "player: a file can contain no samples");
+    p.play();
+    check(!p.playing(), "player: an empty file never starts playback");
+    const auto zero_loop = bnvib({{10, 0, 0, 0}, {20, 0, 0, 0}}, 1, 1, 1);
+    check(p.load(zero_loop), "player: an empty loop keeps the playable samples");
+    p.set_position(INT32_MIN);
+    p.play();
+    check(near(p.next(cur).amplitude_low * 255.0f, 10) && near(p.next(cur).amplitude_low * 255.0f, 20) &&
+              p.next(cur) == kVibrationNeutral && !p.playing(),
+          "player: a negative seek and an empty loop cannot keep the motors active");
 
     VibrationFilePlayer loop;
     const auto looped = bnvib({{10, 0, 0, 0}, {20, 0, 0, 0}, {30, 0, 0, 0}}, 0, 2, 2);  // the player reads it in place
@@ -275,6 +333,14 @@ void vibration_file_tests() {
     loop.set_position(1);
     loop.play();
     check(int(std::lround(loop.next(cur).amplitude_low * 255.0f)) == 20, "player: from the position set");
+    const auto loop_from_second = bnvib({{10, 0, 0, 0}, {20, 0, 0, 0}}, 1, 2, 2);
+    check(loop.load(loop_from_second), "player: load a loop that starts after the first sample");
+    loop.set_position(2);
+    loop.play();
+    check(loop.next(cur) == kVibrationNeutral, "player: loop interval starts with silence");
+    loop.set_loop(false);
+    check(loop.next(cur) == kVibrationNeutral && near(loop.next(cur).amplitude_low * 255.0f, 10),
+          "player: disabling the loop during its pause resumes from the beginning of the file");
 
     const VibrationValue a{0.2f, 100, 0.1f, 300}, b{0.6f, 200, 0.05f, 400};
     const VibrationValue ab[2] = {a, b};
@@ -315,7 +381,16 @@ void npad_tests(Fake& fake) {
               (st[1].buttons & kNpadA), "newest first");
     check(hle(kGetHandheld, addr(st), 2, addr(&handheld)) == 2, "no more than asked for");
     for (int k = 0; k < 20; ++k) hle(kGetHandheld, addr(st), 16, addr(&handheld));
-    check(hle(kGetHandheld, addr(st), 16, addr(&handheld)) == 16, "sixteen kept");
+    check(hle(kGetHandheld, addr(st), 16, addr(&handheld)) == 16 &&
+              st[0].sampling_number == 25 && st[15].sampling_number == 10, "sixteen kept in order after wrap");
+    fake.pads[0].buttons = qilin::host::kPadB;
+    hle(kGetHandheld, addr(st), 16, addr(&handheld));
+    cfg.by_position = false;
+    set_config(cfg);
+    hle(kGetHandheld, addr(st), 16, addr(&handheld));
+    check((st[0].buttons & kNpadB) && (st[1].buttons & kNpadA), "each stored sample keeps the mapping used when read");
+    cfg.by_position = true;
+    set_config(cfg);
     check(hle(kGetFullKey, addr(st), 1, addr(&handheld)) == 1 && st[0].attributes == 0 && st[0].buttons == 0,
           "another style's states read as not connected");
 
@@ -332,15 +407,28 @@ void npad_tests(Fake& fake) {
     check(hle(kGetStyleSet, addr(&no2)) == 0, "a player without a controller");
     fake.present[1] = true;
     check(hle(kGetStyleSet, addr(&no2)) == kStyleJoyDual, "a second controller");
+    const char* get_left = "_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj";
+    hle(get_left, addr(st), 16, addr(&no1));
+    const auto before_swap = st[0].sampling_number;
     hle("_ZN2nn3hid18SwapNpadAssignmentERKjS2_", addr(&no1), addr(&no2));
+    check(nx::hid_buttons() == 0 && hle(get_left, addr(st), 16, addr(&no1)) == 1 &&
+              st[0].sampling_number == before_swap + 1,
+          "swapped slots start with fresh input history and preserve the sampling sequence");
     fake.present[1] = false;
     check(hle(kGetStyleSet, addr(&no2)) == kStyleJoyDual && hle(kGetStyleSet, addr(&no1)) == 0, "swapped: the first player is on No2");
     reset();
     const uint32_t ids[] = {kNpadNo1};
     hle("_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm", addr(ids), 1);
     check(hle(kGetStyleSet, addr(&no1)) == kStyleFullKey && hle(kGetStyleSet, addr(&handheld)) == 0, "supported ids");
+    const uint32_t invalid_ids[] = {0xffffu};
+    hle("_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm", addr(invalid_ids), 1);
+    check(hle(kGetStyleSet, addr(&no1)) == 0, "an explicit list of unavailable IDs exposes no controller");
+    hle("_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm", 0, 1);
+    check(hle(kGetStyleSet, addr(&no1)) == kStyleFullKey, "an absent list restores all controller IDs");
+    hle(kGetFullKey, addr(st), 1, addr(&no1));
+    check(nx::hid_buttons() != 0, "the first player has a cached button press");
     hle("_ZN2nn3hid14DisconnectNpadERKj", addr(&no1));
-    check(hle(kGetStyleSet, addr(&no1)) == 0, "disconnected by the game");
+    check(hle(kGetStyleSet, addr(&no1)) == 0 && nx::hid_buttons() == 0, "disconnect clears controller and cached buttons");
     fake.pads[0].buttons = qilin::host::kPadA;
     hle(kGetFullKey, addr(st), 1, addr(&no1));
     check(hle(kGetStyleSet, addr(&no1)) == kStyleFullKey, "a button connects it again");
@@ -356,8 +444,17 @@ void npad_tests(Fake& fake) {
     check(arg[0] == 0 && arg[1] == 4 && arg[2] == 1 && arg[3] == 1 && arg[4] == 1 && arg[5] == 0 && arg[sizeof arg - 1] == 0,
           "ControllerSupportArg defaults");
     ControllerSupportResultInfo res{};
-    check(hle("_ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE", addr(&res), addr(arg)) == 0 &&
+    constexpr const char* applet = "_ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE";
+    check(hle(applet, addr(&res), addr(arg)) == 0 &&
               res.player_count == 1 && res.selected_id == kNpadNo1, "controller applet: one player, No1");
+    fake.present[2] = true;
+    check(hle(applet, addr(&res), addr(arg)) == 0 && res.player_count == 2 && res.selected_id == kNpadNo1,
+          "controller applet counts occupied slots after a gap");
+    const uint32_t no3 = 2;
+    hle("_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm", addr(&no3), 1);
+    check(hle(applet, addr(&res), addr(arg)) == 0 && res.player_count == 1 && res.selected_id == no3,
+          "controller applet selects a supported controller when the first port is unavailable");
+    fake.present[2] = false;
 
     DebugPadState dbg{};
     hle("_ZN2nn3hid16GetDebugPadStateEPNS0_13DebugPadStateE", addr(&dbg));
@@ -387,8 +484,24 @@ void touch_tests(Fake& fake) {
     fake.finger = true, fake.fx = -1, fake.fy = 1;
     hle(kTouch, addr(&t));
     check(t.count == 1 && t.touches[0].x == 0 && t.touches[0].y == 0, "a real finger");
+    fake.mx = -0.5f;
+    fake.left = true;
+    hle(kTouch, addr(&t));
+    check(t.count == 1 && t.touches[0].attributes == 0, "the active finger keeps its touch while mouse input changes");
     fake.finger = false;
+    hle(kTouch, addr(&t));
+    check(t.count == 1 && t.touches[0].x == 320 && t.touches[0].attributes == kTouchStart && t.touches[0].delta_time == 0,
+          "switching from a finger to the mouse starts a new gesture");
+    fake.mx = std::numeric_limits<float>::quiet_NaN();
+    hle(kTouch, addr(&t));
+    check(t.count == 0, "invalid coordinates end a mouse touch instead of jumping to the middle");
     fake.has_mouse = false;
+    fake.focus = false;
+    fake.finger = true;
+    hle(kTouch, addr(&t));
+    check(t.count == 0, "finger input is suppressed while the game window lacks focus");
+    fake.finger = false;
+    fake.focus = true;
 
     // The stick pointer: R3 turns it on, the right stick moves it, RB touches.
     const uint32_t handheld = kNpadHandheld;
@@ -404,6 +517,11 @@ void touch_tests(Fake& fake) {
     hle(kGetHandheld, addr(&st), 1, addr(&handheld));
     stick_pointer(px, py);
     check(px > 0.03f && py == 0 && st.right.x == 0, "the right stick moves it (and isn't the game's)");
+    const float existing_x = px;
+    fake.pads[0].right_x = std::numeric_limits<float>::quiet_NaN();
+    hle(kGetHandheld, addr(&st), 1, addr(&handheld));
+    stick_pointer(px, py);
+    check(px == existing_x && py == 0, "a missing right-stick axis leaves the pointer where it was");
     fake.pads[0].right_x = 0;
     fake.pads[0].buttons = qilin::host::kPadRB;
     hle(kTouch, addr(&t));
@@ -412,6 +530,10 @@ void touch_tests(Fake& fake) {
     check(t.count == 1 && std::abs(t.touches[0].x - ex) <= 2 && t.touches[0].y == 360, "RB touches where it points");
     hle(kGetHandheld, addr(&st), 1, addr(&handheld));
     check((st.buttons & kNpadR) == 0, "RB isn't the game's meanwhile");
+    fake.focus = false;
+    hle(kTouch, addr(&t));
+    check(t.count == 0, "the stick cannot keep touching across a focus loss");
+    fake.focus = true;
     fake.pads[0].buttons = qilin::host::kPadR3;
     hle(kGetHandheld, addr(&st), 1, addr(&handheld));
     fake.pads[0].buttons = qilin::host::kPadRB;
@@ -426,8 +548,10 @@ void sixaxis_tests(Fake& fake) {
     reset();
     const uint32_t handheld = kNpadHandheld;
     uint32_t handles[4]{};
-    check(hle("_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",
-              addr(handles), 4, addr(&handheld), kStyleHandheld) == 2, "handheld: two sensors");
+    constexpr const char* get_handles =
+        "_ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE";
+    check(hle(get_handles, addr(handles), 4, addr(&handheld), 0) == 0, "an unspecified style has no sensor handles");
+    check(hle(get_handles, addr(handles), 4, addr(&handheld), kStyleHandheld) == 2, "handheld: two sensors");
     check(unpack(handles[0]).style_index == kIndexHandheld && unpack(handles[0]).device == 0 && unpack(handles[1]).device == 1,
           "handles: style and side");
     constexpr const char* get = "_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxisSensorHandleE";
@@ -445,6 +569,64 @@ void sixaxis_tests(Fake& fake) {
     check(hle(get, addr(s), 32, addr(&handles[1])) == 2, "the other Joy-Con's handle reads the same controller");
     check(hle("_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", addr(&handles[0])) == 0, "turning isn't at rest");
 
+    for (uint64_t k = 1; k <= 40; ++k) {
+        a.ns = b.ns + k * 5'000'000;
+        fake.motion.push_back(a);
+    }
+    check(hle(get, addr(s), 32, addr(&handles[0])) == 32 && s[0].sampling_number == 42 && s[31].sampling_number == 11,
+          "a sensor burst keeps the 32 newest samples across wraparound");
+    MotionReading fresh = a;
+    fresh.ns += 5'000'000;
+    MotionReading invalid = fresh;
+    invalid.gyro[0] = std::numeric_limits<float>::quiet_NaN();
+    fake.motion = {b, a, invalid, fresh};
+    check(hle(get, addr(s), 32, addr(&handles[0])) == 32 && s[0].sampling_number == 43 &&
+              s[0].delta_time_ns == 5'000'000 && near3(s[0].angular_velocity, 0, 0, 0),
+          "stale, repeated and nonfinite sensor samples leave the good packet and its clock intact");
+
+    Fake replaced;
+    replaced.pads[0].motion = true;
+    a.ns += 1'000'000'000;
+    replaced.motion = {a};
+    set_pad_source(&replaced);
+    check(hle(get, addr(s), 1, addr(&handles[0])) == 1 && s[0].delta_time_ns == 5'000'000,
+          "a new controller begins a new sensor clock");
+    a.ns = 0;
+    b.ns = 10'000'000;
+    set_pad_source(&fake);
+    fake.motion = {a, b};
+    check(hle(get, addr(s), 1, addr(&handles[0])) == 1 && s[0].delta_time_ns == 10'000'000,
+          "a sensor timestamp of zero is used to measure the next sample");
+
+    MotionReading previous = b;
+    previous.device = 11;
+    previous.ns = 3'000'000'000;
+    fake.motion = {previous};
+    check(hle(get, addr(s), 32, addr(&handles[0])) == 1 && s[0].angle.z > 0,
+          "the assigned sensor starts its own history and updates orientation");
+    const int64_t previous_number = s[0].sampling_number;
+    MotionReading replacement = a;
+    replacement.device = 22;
+    replacement.ns = 2'000'000'000;
+    fake.motion = {replacement};
+    check(hle(get, addr(s), 32, addr(&handles[0])) == 1 && s[0].sampling_number == previous_number + 1 &&
+              s[0].delta_time_ns == 5'000'000 && near3(s[0].angle, 0, 0, 0),
+          "a replacement sensor uses its own clock and orientation in the same player slot");
+
+    // An available sensor stays in control even while its readings are delayed.
+    reset();
+    fake.pads[0].motion = true;
+    fake.has_mouse = true, fake.right = true, fake.mx = 0, fake.my = 0;
+    hle(get, addr(s), 1, addr(&handles[0]));
+    std::this_thread::sleep_for(std::chrono::milliseconds(55));
+    fake.mx = 0.7f;
+    check(hle(get, addr(s), 1, addr(&handles[0])) == 1 && near3(s[0].angular_velocity, 0, 0, 0),
+          "a sensor that starts without packets eventually produces a neutral state");
+    std::this_thread::sleep_for(std::chrono::milliseconds(55));
+    fake.mx = -0.7f;
+    check(hle(get, addr(s), 1, addr(&handles[0])) == 1 && near3(s[0].angular_velocity, 0, 0, 0),
+          "a delayed hardware sensor does not hand orientation to the mouse");
+
     // Mouse fallback: right button held, dragged left.
     reset();
     fake.pads[0].motion = false;
@@ -456,6 +638,14 @@ void sixaxis_tests(Fake& fake) {
           "mouse dragged left turns about +z");
     check(near(s[0].angle.z, 0.2f * 0.5f * 0.25f, 2e-3f), "by a quarter turn per picture width");
     check(near3(s[0].acceleration, 0, 0, -1), "acceleration from the orientation: level");
+    fake.focus = false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    hle(get, addr(s), 1, addr(&handles[0]));
+    fake.focus = true;
+    fake.mx = 0.7f;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    check(hle(get, addr(s), 1, addr(&handles[0])) == 1 && near3(s[0].angular_velocity, 0, 0, 0),
+          "mouse gyro gains focus at its new position without turning");
     fake.has_mouse = false;
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     check(hle(get, addr(s), 1, addr(&handles[0])) == 1 && near3(s[0].angular_velocity, 0, 0, 0), "released: still");
@@ -474,14 +664,45 @@ void vibration_tests(Fake& fake) {
     reset();
     const uint32_t handheld = kNpadHandheld;
     uint32_t h[2]{};
-    check(hle("_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",
-              addr(h), 2, addr(&handheld), kStyleHandheld) == 2, "two motors");
+    constexpr const char* get_handles =
+        "_ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE";
+    check(hle(get_handles, addr(h), 2, addr(&handheld), kStyleJoyLeft | kStyleJoyRight) == 0,
+          "a style mask cannot produce a handle for a different device");
+    check(hle(get_handles, addr(h), 2, addr(&handheld), kStyleHandheld) == 2, "two motors");
     const VibrationValue v{0.5f, 160, 0.25f, 320};
     fake.rumbles = 0;
     hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&h[1]), addr(&v));
     check(fake.rumbles == 1 && fake.rumble_player == 0 && near(fake.lo, 0.5f) && near(fake.hi, 0.25f), "a value reaches the host's motors");
     hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&h[1]), addr(&v));
     check(fake.rumbles == 1, "the same again isn't sent again");
+    hle("_ZN2nn3hid14DisconnectNpadERKj", addr(&handheld));
+    check(fake.rumbles == 2 && near(fake.lo, 0) && near(fake.hi, 0), "disconnect stops the assigned motors immediately");
+    hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&h[1]), addr(&v));
+    check(fake.rumbles == 2, "a disconnected controller ignores previous rumble handles until it reconnects");
+    NpadState reconnected{};
+    fake.pads[0].buttons = qilin::host::kPadA;
+    hle(kGetHandheld, addr(&reconnected), 1, addr(&handheld));
+    fake.pads[0].buttons = 0;
+    hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&h[1]), addr(&v));
+    const VibrationValue invalid{std::numeric_limits<float>::quiet_NaN(), 160, 2.0f, 320};
+    hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&h[0]), addr(&invalid));
+    check(near(fake.lo, 0.5f) && near(fake.hi, 1.0f), "invalid amplitude preserves the other motor and clamps the valid band");
+    cfg.rumble = false;
+    set_config(cfg);
+    check(near(fake.lo, 0) && near(fake.hi, 0), "turning rumble off stops host motors immediately");
+    const int stopped = fake.rumbles;
+    hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&h[0]), addr(&invalid));
+    check(fake.rumbles == stopped, "disabled rumble discards incoming values");
+    cfg.rumble = true;
+    set_config(cfg);
+    hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&h[1]), addr(&v));
+    check(near(fake.lo, 0.5f) && near(fake.hi, 0.25f), "enabling rumble starts from the current vibration value");
+    Fake replacement;
+    set_pad_source(&replacement);
+    check(near(fake.lo, 0) && near(fake.hi, 0) && replacement.rumbles == 0,
+          "replacing the source stops the former device without programming its replacement");
+    set_pad_source(&fake);
+    hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&h[1]), addr(&v));
 
     // writer -> (gain 0.5) -> target, and a player -> target, mixed per band.
     alignas(16) uint8_t writer[0x40], target[0x48], player[0x80], c1[0x38], c2[0x40];  // (c2: a connection, later a mixer)
@@ -523,12 +744,34 @@ void vibration_tests(Fake& fake) {
     hle("_ZN2nn3hid14VibrationMixerC1Ev", addr(c2));  // (memory reused: the old connection is gone)
     hle("_ZN2nn3hid13VibrationNode6UpdateEv");
     check(near(fake.hi, 0.1f), "a node made over a connection's memory doesn't break the graph");
+    check(hle("_ZNK2nn3hid15VibrationPlayer9IsPlayingEv", addr(player)) == 0 && player[0x3a] == 0,
+          "natural playback end clears both playing flags");
+    hle("_ZN2nn3hid15VibrationPlayer4PlayEv", addr(player));
+    check(hle("_ZN2nn3hid15VibrationPlayer4LoadEPKvm", addr(player), 0, file.size()) != 0 && player[0x3a] == 0,
+          "missing replacement vibration data stops old playback");
     hle("_ZN2nn3hid23VibrationNodeConnection10DisconnectEv", addr(c1));
     hle("_ZN2nn3hid13VibrationNode6UpdateEv");
     check(near(fake.lo, 0) && near(fake.hi, 0), "disconnected: nothing reaches the target");
     hle("_ZN2nn3hid15VibrationTarget26UnsetVibrationDeviceHandleEv", addr(target));
     check(hle("_ZNK2nn3hid15VibrationTarget26IsVibrationDeviceHandleSetEv", addr(target)) == 0, "target without a device");
     check(*reinterpret_cast<uint64_t*>(writer) != 0, "objects get a virtual table");
+
+    alignas(16) uint8_t mixer_a[0x40]{}, mixer_b[0x40]{}, input[0x38]{}, forward[0x38]{}, feedback[0x38]{};
+    hle("_ZN2nn3hid14VibrationMixerC1Ev", addr(mixer_a));
+    hle("_ZN2nn3hid14VibrationMixerC1Ev", addr(mixer_b));
+    hle("_ZN2nn3hid23VibrationNodeConnectionC1EPNS0_13VibrationNodeES3_", addr(input), addr(writer), addr(mixer_a));
+    hle("_ZN2nn3hid23VibrationNodeConnectionC1EPNS0_13VibrationNodeES3_", addr(forward), addr(mixer_a), addr(mixer_b));
+    hle("_ZN2nn3hid23VibrationNodeConnectionC1EPNS0_13VibrationNodeES3_", addr(feedback), addr(mixer_b), addr(mixer_a));
+    hle("_ZN2nn3hid13VibrationNode6UpdateEv");
+    std::memcpy(&cur, mixer_b + 0x18, sizeof cur);
+    check(near(cur.amplitude_low, 0), "feedback sees the value from the previous update");
+    hle("_ZN2nn3hid13VibrationNode6UpdateEv");
+    std::memcpy(&cur, mixer_b + 0x18, sizeof cur);
+    check(near(cur.amplitude_low, 0.8f), "cached graph order preserves feedback on the next update");
+    hle("_ZN2nn3hid23VibrationNodeConnection10DisconnectEv", addr(forward));
+    hle("_ZN2nn3hid13VibrationNode6UpdateEv");
+    std::memcpy(&cur, mixer_b + 0x18, sizeof cur);
+    check(near(cur.amplitude_low, 0), "disconnecting a feedback edge refreshes the schedule");
 }
 
 void nfp_tests() {

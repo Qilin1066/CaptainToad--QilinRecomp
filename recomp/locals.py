@@ -16,6 +16,7 @@ there (a forward flow over the function's lines and gotos finds them):
 Functions that call setjmp keep the plain form: their longjmp landing reloads the CPU state wholesale.
 """
 import re
+from functools import lru_cache
 
 CALLER_SAVED_X = frozenset(list(range(0, 19)) + [30])
 CALLEE_SAVED_X = frozenset(range(19, 30))  # with the frame pointer; SP is handled apart
@@ -34,6 +35,21 @@ _W_ANY = re.compile(_WX.pattern + "|" + _WV.pattern + "|(" + _FH_SET.pattern + "
 _UX = re.compile(r"rx(\d+)")
 _UV = re.compile(r"rv(\d+)")
 
+@lru_cache(maxsize=32)
+def _call_patterns(prefix):
+    name = re.escape(prefix)
+    calls = re.compile(
+        rf"(\b{name}_([0-9A-F]{{8}})\(c\)|nx::call(?:_inline)?\(c, [^;]*?\)|nx::svc\(c, [^;]*?\)|"
+        r'nx::unimpl\(c, [^"]*"(?:[^"\\]|\\.)*"\)|nx::trace_sp\(c, [^;]*?\));(\s*return;)?')
+    return calls, re.compile(rf"(?P<call>{calls.pattern})|(?P<ret>\breturn;)")
+
+
+def _registers(mask):
+    while mask:
+        bit = mask & -mask
+        yield bit.bit_length() - 1
+        mask ^= bit
+
 
 class Localizer:
     def __init__(self, emitter, f, lines):
@@ -41,10 +57,7 @@ class Localizer:
         self.o = emitter.opts
         self.f = f
         self.lines = lines  # [(is_label, text)]
-        pre = re.escape(emitter.prefix)
-        self.call_re = re.compile(
-            rf"(\b{pre}_([0-9A-F]{{8}})\(c\)|nx::call(?:_inline)?\(c, [^;]*?\)|nx::svc\(c, [^;]*?\)|"
-            r'nx::unimpl\(c, [^"]*"(?:[^"\\]|\\.)*"\)|nx::trace_sp\(c, [^;]*?\));(\s*return;)?')
+        self.call_re, self.event_re = _call_patterns(emitter.prefix)
         self.nxb_re = re.compile(r"^nx::call\(c, NXB \+ (0x[0-9a-f]+)ull\)$")
 
     def rewrite(self, text):
@@ -110,7 +123,7 @@ class Localizer:
         if "return;" not in text and "(c" not in text:
             return [], self.writes(text)  # no call, no return: the common line
         evs, pos = [], 0
-        for m in _EVENT(self.call_re).finditer(text):
+        for m in self.event_re.finditer(text):
             w = self.writes(text[pos:m.start()])
             if m.group("ret") is not None and m.group("call") is None:
                 evs.append((m.start(), m.end(), "return", None, w))
@@ -175,10 +188,10 @@ class Localizer:
         din = [0] * len(body)
         dout = [None] * len(body)
         work = list(range(len(body) - 1, -1, -1))  # popped from the end: the first line first
-        on = set(work)
+        on = bytearray(b"\x01") * len(body)
         while work:
             k = work.pop()
-            on.discard(k)
+            on[k] = 0
             t_ = tf[k]
             d = din[k] if t_ is None else (din[k] & ~t_[0]) | t_[1]
             if d == dout[k]:
@@ -188,9 +201,9 @@ class Localizer:
                 nd = din[j] | d
                 if nd != din[j] or dout[j] is None:
                     din[j] = nd
-                    if j not in on:
+                    if not on[j]:
                         work.append(j)
-                        on.add(j)
+                        on[j] = 1
         return din
 
     # ---- synchronisation with nx::CPU --------------------------------------------------------------------------
@@ -202,8 +215,8 @@ class Localizer:
         return int(n.group(1), 16) if n else None
 
     def stores(self, mask):
-        s = [f"c.x[{n}] = rx{n};" for n in range(32) if mask >> n & 1]
-        s += [f"c.v[{n}] = rv{n};" for n in range(32) if mask >> (32 + n) & 1]
+        s = [f"c.x[{n}] = rx{n};" for n in _registers(mask & 0xffffffff)]
+        s += [f"c.v[{n}] = rv{n};" for n in _registers(mask >> 32 & 0xffffffff)]
         if mask & FLAGS:
             s.append("c.nf = fl_.nf; c.zf = fl_.zf; c.cf = fl_.cf; c.vf = fl_.vf;")
         return " ".join(s) + " " if s else ""
@@ -236,16 +249,6 @@ class Localizer:
 
 FLAGS = 1 << 64
 _GOTO = re.compile(r"goto L_([0-9A-F]+);")
-_EVENT_CACHE = {}
-
-
-def _EVENT(call_re):
-    """Calls (with their trailing return) and lone returns, in one pass."""
-    r = _EVENT_CACHE.get(call_re.pattern)
-    if r is None:
-        r = re.compile(rf"(?P<call>{call_re.pattern})|(?P<ret>\breturn;)")
-        _EVENT_CACHE[call_re.pattern] = r
-    return r
 
 
 def localize(emitter, f, lines):

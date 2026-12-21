@@ -10,8 +10,10 @@
 // Pure: no window. Runtime code: no std::format (macOS 10.15).
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "qilin/host/pad.hpp"
@@ -28,6 +30,8 @@ enum Control : unsigned {
 };
 const char* control_name(Control c);   // as the file names it: "zl", "camera_left"
 const char* control_label(Control c);  // as the menu shows it: "ZL", "Camera left (right stick)"
+// Each space-separated search word must occur in the row's names or labels, ignoring letter case.
+bool binding_filter_matches(std::string_view query, std::string_view row);
 // The control the file names, or kControlCount.
 Control control_by_name(const std::string& name);
 // Whether a control is one of the controller's buttons (the stick pointer's toggle and touch can be one).
@@ -44,6 +48,8 @@ struct Binding {
     std::string key;   // kKey: the key's name, as SDL names keys ("X", "Space", "Left")
     bool operator==(const Binding&) const = default;
 };
+// Whether two bindings name the same pad button or keyboard key.
+bool same_input(const Binding& a, const Binding& b);
 // As the file writes it ("pad:A", "key:Space") and as the menu shows it ("Pad A", "Space").
 std::string binding_text(const Binding& b);
 std::string binding_label(const Binding& b);
@@ -65,17 +71,19 @@ public:
     // The game's pad from the host's: `pad` the controller's state (Display::pad_state), `keys` the keyboard by code
     // (Display::keys_down; null: none held). The left stick's own D-pad bits don't press D-pad bindings (the stick
     // stays a stick); key directions push the sticks all the way.
-    qilin::host::PadState apply(const qilin::host::PadState& pad, const bool* keys, int key_count) const;
+    qilin::host::PadState apply(const qilin::host::PadState& pad, const bool* keys, int key_count, bool circular = false) const;
     // Whether a control is held now, by the same rules (the menu's test of a binding).
     bool held(Control c, const qilin::host::PadState& pad, const bool* keys, int key_count) const;
 
 private:
-    struct Input {
-        Binding::Kind kind;
-        uint32_t pad;
-        int key;  // -1: no such key on this keyboard
+    uint32_t active_controls(const qilin::host::PadState& pad, const bool* keys, int key_count) const;
+
+    struct KeyBinding {
+        int code;
+        uint32_t controls;
     };
-    std::vector<Input> inputs_[kControlCount];
+    std::array<uint32_t, 32> pad_controls_{};
+    std::vector<KeyBinding> key_controls_;
 };
 
 }  // namespace nx::settings

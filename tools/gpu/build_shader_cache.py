@@ -3,7 +3,7 @@
 
   python tools/gpu/build_shader_cache.py --romfs <dir> [--exefs <dir>] --work <dir> [--out <pack>]
          [--threads 2] [--translator <exe> | --dotnet <exe> [--ryubing <source dir>]] [--spirv-val <exe>]
-         [--all-romfs] [--clean]
+         [--all-romfs] [--clean] [--force | --plan [--json]]
 
 With --translator (the player kit's way): the self-contained executable tools/gpu/publish_translator.py makes,
 and only steps 4 and 5 below run, with no .NET on the machine. Without it, the translator is built from source:
@@ -31,6 +31,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+from pathlib import Path
 import shutil
 import struct
 import subprocess
@@ -42,6 +43,8 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.realpath(os.path.join(HERE, "..", ".."))
+sys.path.insert(0, REPO)
+from tools.staged_output import RollbackFailure, output_stage, publish_staged  # noqa: E402
 
 # The translator's source: Ryubing (MIT), the maintained continuation of Ryujinx.
 RYUBING_COMMIT = "c2c26dee1a1af592e254baecc0bb7322b2f31ca8"
@@ -193,18 +196,14 @@ def read_stamp(path):
         return None
 
 
-def write_stamp(path, stamp):
-    with tempfile.TemporaryDirectory(prefix=".shader-stamp-", dir=os.path.dirname(path)) as folder:
-        staged = os.path.join(folder, "stamp")
-        with open(staged, "w", encoding="utf-8") as f:
-            json.dump(stamp, f, sort_keys=True)
-        os.replace(staged, path)
+def job_cache_path(work, source):
+    fingerprint = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+    return os.path.join(work, "jobs-" + fingerprint)
 
 
 @contextmanager
 def shader_jobs(a, work, source):
-    fingerprint = hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
-    cached = os.path.join(work, "jobs-" + fingerprint)
+    cached = job_cache_path(work, source)
     if not a.clean and os.path.isfile(os.path.join(cached, "jobs.tsv")):
         yield cached
         return
@@ -227,24 +226,62 @@ def shader_jobs(a, work, source):
         yield cached
 
 
+def validator_path(a):
+    if not a.spirv_val:
+        return None
+    validator = shutil.which(a.spirv_val)
+    if not validator:
+        raise ValueError(f"no SPIR-V validator at {a.spirv_val}")
+    return validator
+
+
+def pack_inputs(a, translator_file, source, validator):
+    return {"source": source, "translator": sha256_of(translator_file) if translator_file else None,
+            "builder": sha256_of(__file__), "validator": sha256_of(validator) if validator else None, "retry": not a.no_retry}
+
+
+def build_plan(a, work, out, translator_file, source):
+    validator = validator_path(a)
+    expected = pack_inputs(a, translator_file, source, validator)
+    stamp = read_stamp(out + ".stamp")
+    marker = pack_marker(out)
+    reasons = []
+    if a.force:
+        reasons.append("rebuild requested")
+    if marker is None:
+        reasons.append("pack missing or its header is invalid")
+    if not isinstance(stamp, dict) or not isinstance(stamp.get("inputs"), dict):
+        reasons.append("build stamp missing or invalid")
+    else:
+        if marker != stamp.get("pack"):
+            reasons.append("pack file identity differs from the build stamp")
+        for field in expected.keys():
+            if field == "translator" and not translator_file:
+                continue
+            if expected[field] != stamp["inputs"].get(field):
+                reasons.append(f"{field} changed")
+    if not translator_file:
+        reasons.append("translator must be resolved before cache freshness can be confirmed")
+    jobs = job_cache_path(work, source)
+    return {"up_to_date": not reasons, "pack": out, "work": work, "translator": translator_file,
+            "validator": validator, "threads": a.threads, "jobs_cached": os.path.isfile(os.path.join(jobs, "jobs.tsv")),
+            "reuse_jobs": not a.clean and os.path.isfile(os.path.join(jobs, "jobs.tsv")),
+            "inputs": {name: len(files) for name, files in source["files"].items()}, "reasons": reasons}
+
+
 def build_pack(a, work, out, translator, source):
-    validator = None
-    if a.spirv_val:
-        validator = shutil.which(a.spirv_val)
-        if not validator:
-            raise ValueError(f"no SPIR-V validator at {a.spirv_val}")
-    inputs = {"source": source, "translator": sha256_of(translator[-1]), "builder": sha256_of(__file__),
-              "validator": sha256_of(validator) if validator else None, "retry": not a.no_retry}
+    validator = validator_path(a)
+    inputs = pack_inputs(a, translator[-1], source, validator)
     stamp_file = out + ".stamp"
     marker = pack_marker(out)
-    if marker is not None and read_stamp(stamp_file) == {"inputs": inputs, "pack": marker}:
+    if not getattr(a, "force", False) and marker is not None and read_stamp(stamp_file) == {"inputs": inputs, "pack": marker}:
         print(f"{out} is up to date")
         return
     parent = os.path.dirname(out)
     os.makedirs(parent, exist_ok=True)
-    with shader_jobs(a, work, source) as jobs, tempfile.TemporaryDirectory(prefix=".shader-pack-", dir=parent) as folder:
-        staged = os.path.join(folder, "shaders.pack")
-        cmd = translator + ["--jobs", jobs, "--out", staged, "--threads", str(a.threads), "--report", work]
+    with shader_jobs(a, work, source) as jobs, output_stage(Path(parent), ".shader-pack-") as folder:
+        staged = folder / "shaders.pack"
+        cmd = translator + ["--jobs", jobs, "--out", str(staged), "--threads", str(a.threads), "--report", work]
         if validator:
             cmd += ["--spirv-val", validator]
         if a.no_retry:
@@ -253,12 +290,15 @@ def build_pack(a, work, out, translator, source):
         marker = pack_marker(staged)
         if marker is None:
             raise ValueError("shader translator completed without producing a valid pack")
+        stamp = folder / "stamp.json"
+        with stamp.open("w", encoding="utf-8") as f:
+            json.dump({"inputs": inputs, "pack": marker}, f, sort_keys=True)
         try:
-            os.replace(staged, out)
+            publish_staged(Path(parent).resolve(), folder,
+                           {os.path.basename(out): staged, os.path.basename(stamp_file): stamp})
         except PermissionError:
             raise ValueError(f"can't replace {out}: the game is probably running and has it open; close it and "
                              "run this again") from None
-        write_stamp(stamp_file, {"inputs": inputs, "pack": marker})
 
 
 def main():
@@ -275,11 +315,18 @@ def main():
     ap.add_argument("--ryubing", help="an unpacked Ryubing source tree at the pinned commit, instead of downloading")
     ap.add_argument("--spirv-val")
     ap.add_argument("--no-retry", action="store_true")
+    ap.add_argument("--force", action="store_true", help="translate again even when the existing pack is current")
+    ap.add_argument("--plan", action="store_true", help="inspect build inputs and cache freshness without writing or downloading")
+    ap.add_argument("--json", action="store_true", help="emit the build plan as JSON")
     a = ap.parse_args()
     if not os.path.isdir(a.romfs):
         ap.error(f"no RomFS directory at {a.romfs}")
     if a.exefs and not os.path.isdir(a.exefs):
         ap.error(f"no ExeFS directory at {a.exefs}")
+    if not 1 <= a.threads <= (1 << 31) - 1:
+        ap.error("--threads must be a positive 32-bit integer")
+    if a.json and not a.plan:
+        ap.error("--json is available with --plan")
     work = os.path.realpath(a.work)
     sys.path.insert(0, HERE)
     import shader_archives as sa  # noqa: E402
@@ -288,9 +335,23 @@ def main():
     out = os.path.realpath(a.out) if a.out else os.path.join(work, "shaders.pack")
     if sa.inside_repository(out):
         sys.exit(f"the shader pack holds game data and must be outside the repository: {out}")
-    os.makedirs(work, exist_ok=True)
     # A step that fails says so in one line (the player sees it under the launcher's step), not as a traceback.
     try:
+        source = source_stamp(a, sa.SHADER_DIRS)
+        if a.plan:
+            translator_file = os.path.realpath(a.translator) if a.translator else None
+            if translator_file and not os.path.isfile(translator_file):
+                raise ValueError(f"no translator at {translator_file}")
+            plan = build_plan(a, work, out, translator_file, source)
+            if a.json:
+                print(json.dumps(plan, indent=2))
+            else:
+                print(f"{out}: {'up to date' if plan['up_to_date'] else 'needs a build'}")
+                for reason in plan["reasons"]:
+                    print(f"  {reason}")
+                print(f"  Translation jobs {'can be reused' if plan['reuse_jobs'] else 'need extraction'}")
+            return
+        os.makedirs(work, exist_ok=True)
         if a.translator:
             translator = [os.path.realpath(a.translator)]
             if not os.path.isfile(translator[0]):
@@ -301,8 +362,11 @@ def main():
             src = os.path.realpath(a.ryubing) if a.ryubing else fetch_ryubing(work)
             ryubing = patched_copy(src, work)
             translator = [a.dotnet, build_tool(a.dotnet, ryubing, work)]
-        build_pack(a, work, out, translator, source_stamp(a, sa.SHADER_DIRS))
-    except ValueError as e:
+        build_pack(a, work, out, translator, source)
+    except (ValueError, RollbackFailure) as e:
+        if a.plan and a.json:
+            print(json.dumps({"up_to_date": False, "error": str(e)}))
+            sys.exit(1)
         sys.exit(str(e))
     except subprocess.CalledProcessError as e:
         sys.exit(f"{os.path.basename(str(e.cmd[0]))} stopped (exit {e.returncode}): see its output above")

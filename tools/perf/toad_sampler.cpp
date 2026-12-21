@@ -11,14 +11,15 @@
 //   ran and by the runtime frame that called it, and the hottest functions, self and inclusive.
 //
 // Build (zig, from the repository):
-//   zig c++ -std=c++23 -O2 -target x86_64-windows-gnu tools/perf/toad_sampler.cpp -o toad_sampler.exe -ldbghelp -lpsapi -lwinmm
+//   zig c++ -std=c++23 -O2 -target x86_64-windows-gnu tools/perf/toad_sampler.cpp -o toad_sampler.exe -ldbghelp -lpsapi -lwinmm -lshell32
 // Use:
 //   toad_sampler [--hz 1000] [--stack 32] [--blocked NAME] [--only NAME] [--seconds N] [--start TEXT] [--stop TEXT]
-//                [--out report.txt] [--log run.log]
+//                [--thread-refresh-ms 1000] [--out report.txt] [--log run.log]
 //                [--raw samples.txt] -- program args...
 // --seconds N ends the program after N seconds (for one that runs until closed).
 // --only NAME samples only the thread named NAME (CPU times are still every thread's).
 // --blocked NAME samples the thread named NAME also while it waits, so its waits show where they are.
+// --thread-refresh-ms sets how often to check for additional threads. Shorter intervals can find short-lived workers.
 // --hz 0 takes no samples (CPU times only: the run undisturbed). --raw writes every sample's frames, for scripts:
 // first a "#mark <ms> <line>" line for each line of output with "present #" (the program's own milestones, to line
 // samples up with its frames), then a line per sample: the time (ms since launch), the thread, its frames.
@@ -40,6 +41,7 @@ int main() {
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstdint>
@@ -47,18 +49,25 @@ int main() {
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "../../runtime/include/qilin/command_line.hpp"
+#include "../../runtime/include/qilin/rt/file.hpp"
+#include "../../runtime/include/qilin/rt/options.hpp"
+
 namespace {
 
 struct Options {
     unsigned hz = 1000;
     unsigned stack = 32;
+    unsigned thread_refresh_ms = 1000;
     std::string start, stop, out, log, raw;
     std::string blocked;  // --blocked NAME: the thread so named is sampled while it waits too
     std::string only;     // --only NAME: only the thread so named is sampled (more often, the walks being fewer)
@@ -69,6 +78,17 @@ struct Options {
 [[noreturn]] void fail(const char* what) {
     std::fprintf(stderr, "toad_sampler: %s (error %lu)\n", what, GetLastError());
     std::exit(2);
+}
+
+[[noreturn]] void argument_error(const std::string& reason) {
+    std::fprintf(stderr, "toad_sampler: %s\n", reason.c_str());
+    std::exit(2);
+}
+
+void print_usage() {
+    std::puts("usage: toad_sampler [--hz N] [--stack N] [--blocked NAME] [--only NAME] [--seconds N]\n"
+              "                    [--start TEXT] [--stop TEXT] [--thread-refresh-ms N]\n"
+              "                    [--out FILE] [--log FILE] [--raw FILE] -- program args...");
 }
 
 std::wstring widen(const std::string& s) {
@@ -82,8 +102,10 @@ std::wstring widen(const std::string& s) {
 std::string narrow(const wchar_t* w) {
     if (!w || !*w) return {};
     const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-    std::string s(size_t(n > 0 ? n - 1 : 0), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+    if (n < 2) return {};
+    std::string s(static_cast<std::size_t>(n), '\0');
+    if (!WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr)) return {};
+    s.pop_back();
     return s;
 }
 
@@ -160,13 +182,12 @@ std::atomic<int64_t> g_window_start{0}, g_window_stop{0};
 std::mutex g_marks_lock;
 std::vector<std::pair<int64_t, std::string>> g_marks;  // lines of output with "present #", and when
 
-void read_output(HANDLE pipe, const Options& o, FILE* log) {
+void read_output(HANDLE pipe, const Options& o, FILE* log, const std::atomic<bool>& finished) {
     std::string line;
     char buf[4096];
     DWORD got = 0;
     auto take = [&](const std::string& l) {
-        if (log) std::fprintf(log, "%s\n", l.c_str());
-        if (l.find("present #") != std::string::npos) {
+        if (!o.raw.empty() && l.find("present #") != std::string::npos) {
             std::lock_guard lk(g_marks_lock);
             g_marks.emplace_back(qpc(), l);
         }
@@ -180,7 +201,22 @@ void read_output(HANDLE pipe, const Options& o, FILE* log) {
             std::fprintf(stderr, "toad_sampler: window closes: %s\n", l.c_str());
         }
     };
-    while (ReadFile(pipe, buf, sizeof buf, &got, nullptr) && got) {
+    std::optional<DWORD> remaining;
+    for (;;) {
+        if (finished.load() && !remaining) {
+            DWORD pending = 0;
+            if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &pending, nullptr)) break;
+            remaining = pending;
+        }
+        const DWORD length = remaining ? std::min<DWORD>(*remaining, sizeof buf) : DWORD(sizeof buf);
+        if (!length) break;
+        if (!ReadFile(pipe, buf, length, &got, nullptr)) {
+            if (GetLastError() == ERROR_OPERATION_ABORTED && finished.load() && !remaining) continue;
+            break;
+        }
+        if (!got) break;
+        if (remaining) *remaining -= got;
+        if (log) std::fwrite(buf, 1, got, log);
         for (DWORD k = 0; k < got; ++k) {
             if (buf[k] == '\n') {
                 if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -198,16 +234,19 @@ void read_output(HANDLE pipe, const Options& o, FILE* log) {
 // The stack copy a sample walks: reads inside it come from the copy, the rest (code, unwind data) from the process.
 struct StackCopy {
     uint64_t base = 0;
-    std::vector<uint8_t> bytes;
+    std::array<uint8_t, 32 * 1024> bytes;
+    size_t available = 0;
 };
 thread_local const StackCopy* t_stack = nullptr;
-HANDLE g_process = nullptr;
 
 BOOL CALLBACK read_memory(HANDLE process, DWORD64 address, PVOID out, DWORD size, LPDWORD read) {
-    if (t_stack && address >= t_stack->base && address + size <= t_stack->base + t_stack->bytes.size()) {
-        std::memcpy(out, t_stack->bytes.data() + (address - t_stack->base), size);
-        if (read) *read = size;
-        return TRUE;
+    if (t_stack && address >= t_stack->base) {
+        const uint64_t offset = address - t_stack->base;
+        if (offset <= t_stack->available && size <= t_stack->available - offset) {
+            std::memcpy(out, t_stack->bytes.data() + offset, size);
+            if (read) *read = size;
+            return TRUE;
+        }
     }
     SIZE_T n = 0;
     const BOOL ok = ReadProcessMemory(process, reinterpret_cast<LPCVOID>(address), out, size, &n);
@@ -218,7 +257,7 @@ BOOL CALLBACK read_memory(HANDLE process, DWORD64 address, PVOID out, DWORD size
 struct Sample {
     int64_t t = 0;        // when it was taken (QueryPerformanceCounter)
     uint32_t thread = 0;  // index into threads
-    uint32_t first = 0, count = 0;  // frames in the frame pool
+    std::size_t first = 0, count = 0;  // frames in the frame pool
 };
 
 // Categories, by the function's name and module.
@@ -280,59 +319,133 @@ Category categorize(const std::string& name, const std::string& module, bool in_
 }  // namespace
 
 int main(int argc, char** argv) {
+    const qilin::CommandLine arguments(argc, argv);
     Options o;
     int k = 1;
-    for (; k < argc; ++k) {
-        const std::string a = argv[k];
-        auto value = [&]() -> std::string {
-            if (k + 1 >= argc) fail(("missing value for " + a).c_str());
-            return argv[++k];
-        };
+    for (; k < arguments.count(); ++k) {
+        std::string a = arguments.values()[k];
         if (a == "--") {
             ++k;
             break;
         }
-        if (a == "--hz") o.hz = unsigned(std::stoul(value()));
-        else if (a == "--stack") o.stack = unsigned(std::stoul(value()));
+        std::optional<std::string> attached;
+        if (const auto equal = a.find('='); equal != a.npos && a.starts_with("--")) {
+            attached = a.substr(equal + 1);
+            a.erase(equal);
+        }
+        auto value = [&]() -> std::string {
+            if (attached) return *attached;
+            if (k + 1 >= arguments.count() || std::string_view(arguments.values()[k + 1]).starts_with("--"))
+                argument_error("missing value for " + a);
+            return arguments.values()[++k];
+        };
+        if ((a == "--help" || a == "-h") && !attached) {
+            print_usage();
+            return 0;
+        }
+        if (a == "--hz" || a == "--stack" || a == "--thread-refresh-ms") {
+            const auto number = qilin::rt::parse_integer<unsigned>(value());
+            if (!number || (a != "--hz" && *number == 0))
+                argument_error(a + (a == "--hz" ? " needs a nonnegative whole number" : " needs a positive whole number"));
+            if (a == "--hz") o.hz = *number;
+            else if (a == "--stack") o.stack = *number;
+            else o.thread_refresh_ms = *number;
+        }
         else if (a == "--blocked") o.blocked = value();
         else if (a == "--only") o.only = value();
-        else if (a == "--seconds") o.seconds = std::atof(value().c_str());
+        else if (a == "--seconds") {
+            const auto number = qilin::rt::parse_finite_real(value());
+            if (!number || *number < 0) argument_error("--seconds needs a finite nonnegative number");
+            o.seconds = *number;
+        }
         else if (a == "--start") o.start = value();
         else if (a == "--stop") o.stop = value();
         else if (a == "--out") o.out = value();
         else if (a == "--log") o.log = value();
         else if (a == "--raw") o.raw = value();
-        else fail(("unknown option " + a).c_str());
+        else argument_error("unknown option " + a);
     }
-    for (; k < argc; ++k) o.command.push_back(argv[k]);
-    if (o.command.empty()) fail("no program given (after --)");
+    for (; k < arguments.count(); ++k) o.command.push_back(arguments.values()[k]);
+    if (o.command.empty() || o.command.front().empty()) argument_error("no program given (after --)");
 
-    FILE* log = o.log.empty() ? nullptr : std::fopen(o.log.c_str(), "w");
+    std::array outputs{qilin::native_path(o.out), qilin::native_path(o.log), qilin::native_path(o.raw)};
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        if (outputs[i].empty()) continue;
+        std::error_code ec;
+        outputs[i] = std::filesystem::absolute(outputs[i], ec).lexically_normal();
+        if (ec) argument_error("can't resolve an output path: " + ec.message());
+        for (std::size_t j = 0; j < i; ++j) {
+            if (outputs[j].empty()) continue;
+            const bool same_name = CompareStringOrdinal(outputs[i].c_str(), -1, outputs[j].c_str(), -1, TRUE) == CSTR_EQUAL;
+            if (same_name || std::filesystem::equivalent(outputs[i], outputs[j], ec))
+                argument_error("--out, --log and --raw need separate files");
+        }
+    }
+    bool output_failed = false;
+    const auto open_output = [&](std::size_t i) -> FILE* {
+        if (outputs[i].empty()) return nullptr;
+        if (FILE* file = qilin::rt::open_file(outputs[i], i == 1 ? "wb" : "w")) return file;
+        output_failed = true;
+        std::fprintf(stderr, "toad_sampler: can't write %s: %s\n", qilin::utf8_path(outputs[i]).c_str(),
+                     std::strerror(errno));
+        return nullptr;
+    };
+    const auto close_output = [&](FILE* file) {
+        if (!file) return;
+        if (std::ferror(file)) output_failed = true;
+        if (std::fclose(file) != 0) output_failed = true;
+    };
     const double per_ms = cycles_per_ms();
 
     // The program, its output (both streams) into one pipe.
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE out_read = nullptr, out_write = nullptr;
     if (!CreatePipe(&out_read, &out_write, &sa, 1 << 16)) fail("CreatePipe");
-    SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
+    if (!SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0)) fail("SetHandleInformation");
     HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
-    STARTUPINFOW si{};
-    si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = nul, si.hStdOutput = out_write, si.hStdError = out_write;
+    if (nul == INVALID_HANDLE_VALUE) fail("open NUL");
+    HANDLE drained = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!drained) fail("CreateEvent");
+    SIZE_T attribute_bytes = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_bytes);
+    if (!attribute_bytes) fail("find process attribute size");
+    auto storage = std::make_unique<unsigned char[]>(attribute_bytes);
+    auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.get());
+    if (!InitializeProcThreadAttributeList(attributes, 1, 0, &attribute_bytes)) fail("make process attributes");
+    HANDLE inherited[] = {nul, out_write};
+    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, sizeof inherited,
+                                   nullptr, nullptr)) fail("set inherited output handles");
+
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = nul;
+    si.StartupInfo.hStdOutput = si.StartupInfo.hStdError = out_write;
+    si.lpAttributeList = attributes;
     std::wstring line;
     for (const std::string& a : o.command) line += (line.empty() ? L"" : L" ") + quote(widen(a));
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi))
-        fail("CreateProcess");
+    const BOOL started = CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT,
+                                        nullptr, nullptr, &si.StartupInfo, &pi);
+    const DWORD launch_error = started ? ERROR_SUCCESS : GetLastError();
+    DeleteProcThreadAttributeList(attributes);
     CloseHandle(out_write);
-    g_process = pi.hProcess;
+    CloseHandle(nul);
+    if (!started) {
+        SetLastError(launch_error);
+        fail("CreateProcess");
+    }
+    FILE* log = open_output(1);
     const int64_t launched = qpc();
     if (o.start.empty()) {
         g_window_start = launched;
         g_window = 1;
     }
-    std::thread reader(read_output, out_read, std::cref(o), log);
+    std::atomic<bool> stop_reader{false};
+    std::thread reader([&] {
+        read_output(out_read, o, log, stop_reader);
+        SetEvent(drained);
+    });
 
     SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS);
     if (!SymInitializeW(pi.hProcess, nullptr, FALSE)) fail("SymInitialize");
@@ -348,16 +461,32 @@ int main(int argc, char** argv) {
     std::vector<uint64_t> frames;
     uint64_t main_base = 0, main_size = 0;
 
+    const auto finish_thread = [&](Thread& t) {
+        if (t.started && !t.stopped) {
+            t.time_at_stop = std::max(t.last_cycles, thread_time(t.handle));
+            t.stopped = true;
+        }
+        by_tid.erase(t.tid);
+        CloseHandle(t.handle);
+        t.handle = nullptr;
+        t.gone = true;
+    };
     auto refresh_threads = [&] {
+        for (Thread& t : threads)
+            if (!t.gone && WaitForSingleObject(t.handle, 0) == WAIT_OBJECT_0) finish_thread(t);
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if (snap == INVALID_HANDLE_VALUE) return;
         THREADENTRY32 te{};
         te.dwSize = sizeof te;
         for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
             if (te.th32OwnerProcessID != pi.dwProcessId || by_tid.count(te.th32ThreadID)) continue;
-            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
-                                  te.th32ThreadID);
+            HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION | SYNCHRONIZE,
+                                  FALSE, te.th32ThreadID);
             if (!h) continue;
+            if (GetProcessIdOfThread(h) != pi.dwProcessId) {
+                CloseHandle(h);
+                continue;
+            }
             Thread t;
             t.tid = te.th32ThreadID;
             t.handle = h;
@@ -379,17 +508,36 @@ int main(int argc, char** argv) {
             }
         }
     };
+    std::vector<HMODULE> module_handles(128);
+    std::vector<wchar_t> module_path(MAX_PATH * 2);
     auto refresh_modules = [&] {
-        HMODULE hm[1024];
         DWORD need = 0;
-        if (!EnumProcessModulesEx(pi.hProcess, hm, sizeof hm, &need, LIST_MODULES_ALL)) return;
-        for (DWORD m = 0; m < std::min<DWORD>(need / sizeof(HMODULE), 1024); ++m) {
-            const uint64_t base = reinterpret_cast<uint64_t>(hm[m]);
-            if (module_bases.count(base)) continue;
+        const auto enumerate = [&] {
+            return EnumProcessModulesEx(pi.hProcess, module_handles.data(),
+                                        static_cast<DWORD>(module_handles.size() * sizeof(HMODULE)), &need,
+                                        LIST_MODULES_ALL);
+        };
+        if (!enumerate()) return;
+        if (need / sizeof(HMODULE) > module_handles.size()) {
+            module_handles.resize(need / sizeof(HMODULE));
+            if (!enumerate()) return;
+        }
+        const std::size_t count = std::min<std::size_t>(need / sizeof(HMODULE), module_handles.size());
+        for (std::size_t m = 0; m < count; ++m) {
+            const auto handle = module_handles[m];
+            const uint64_t base = reinterpret_cast<uint64_t>(handle);
+            if (module_bases.contains(base)) continue;
             MODULEINFO mi{};
-            wchar_t path[MAX_PATH * 2];
-            if (!GetModuleInformation(pi.hProcess, hm[m], &mi, sizeof mi)) continue;
-            if (!GetModuleFileNameExW(pi.hProcess, hm[m], path, MAX_PATH * 2)) continue;
+            if (!GetModuleInformation(pi.hProcess, handle, &mi, sizeof mi)) continue;
+            DWORD length = 0;
+            for (;;) {
+                length = GetModuleFileNameExW(pi.hProcess, handle, module_path.data(), static_cast<DWORD>(module_path.size()));
+                if (length < module_path.size() - 1 || module_path.size() >= 32768) break;
+                module_path.resize(std::min<std::size_t>(module_path.size() * 2, 32768));
+            }
+            if (!length || length >= module_path.size()) continue;
+            module_path[length] = L'\0';
+            const wchar_t* path = module_path.data();
             module_bases.insert(base);
             Module mod;
             mod.base = base, mod.size = mi.SizeOfImage, mod.path = narrow(path);
@@ -406,8 +554,9 @@ int main(int argc, char** argv) {
     timeBeginPeriod(1);
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
-    const int64_t period = o.hz ? freq.QuadPart / o.hz : freq.QuadPart / 100;
-    int64_t next = qpc(), next_refresh = 0;
+    const int64_t period = std::max<int64_t>(1, freq.QuadPart / (o.hz ? o.hz : 100));
+    const auto refresh_period = std::max<int64_t>(1, (freq.QuadPart / 1000) * o.thread_refresh_ms);
+    int64_t next = qpc(), next_thread_refresh = 0, next_module_refresh = 0;
     int last_window = -1;
     int64_t cost_refresh = 0, cost_suspend = 0, cost_walk = 0, ticks = 0, refreshes = 0;
     StackCopy copy;
@@ -420,22 +569,37 @@ int main(int argc, char** argv) {
             break;
         }
         const int64_t now = qpc();
-        if (now >= next_refresh) {
+        const int window = g_window.load();
+        const bool changed = window != last_window;
+        if (changed || (window != 2 && now >= next_thread_refresh)) {
             const int64_t r0 = qpc();
             refresh_threads();
-            refresh_modules();
-            cost_refresh += qpc() - r0, ++refreshes;
-            next_refresh = qpc() + freq.QuadPart;  // (a snapshot of every thread on the system costs tens of ms)
+            const int64_t finished = qpc();
+            cost_refresh += finished - r0, ++refreshes;
+            next_thread_refresh = finished + refresh_period;
         }
-        const int window = g_window.load();
-        if (window != last_window) {  // the window's ends: every thread's time
-            refresh_threads();
+        if (window != 2 && now >= next_module_refresh) {
+            refresh_modules();
+            next_module_refresh = qpc() + freq.QuadPart;
+        }
+        if (changed) {  // the window's ends: every thread's time
             for (Thread& t : threads) {
-                if (window == 1 && !t.started) t.time_at_start = thread_time(t.handle), t.started = true;
-                if (window == 2 && !t.stopped) t.time_at_stop = thread_time(t.handle), t.stopped = true;
+                if (t.gone) continue;
+                if (window == 1 && !t.started) {
+                    t.time_at_start = o.start.empty() ? 0 : thread_time(t.handle);
+                    t.started = true;
+                }
+                if (window == 2 && t.started && !t.stopped) {
+                    t.time_at_stop = std::max(t.last_cycles, thread_time(t.handle));
+                    t.stopped = true;
+                }
             }
             last_window = window;
-            if (window == 2) break;
+        }
+        if (window == 2) {
+            // The stop marker closes the sample window. Keep applying the child's time limit while it finishes.
+            Sleep(10);
+            continue;
         }
         for (size_t ti = 0; ti < threads.size(); ++ti) {
             Thread& t = threads[ti];
@@ -443,16 +607,16 @@ int main(int argc, char** argv) {
             if (window == 1 && !t.started) t.time_at_start = 0, t.started = true;  // born inside the window
             ULONG64 cycles = 0;
             if (!QueryThreadCycleTime(t.handle, &cycles)) {
-                t.gone = true;
+                finish_thread(t);
                 continue;
             }
-            const bool ran = cycles - t.last_cycles >= busy_cycles;
+            const bool ran = cycles >= t.last_cycles && cycles - t.last_cycles >= busy_cycles;
             t.last_cycles = cycles;
             if (window != 1 || !o.hz || (!ran && !(!o.blocked.empty() && t.name == o.blocked))) continue;
             if (!o.only.empty() && t.name != o.only) continue;
             const int64_t s0 = qpc();
             if (SuspendThread(t.handle) == DWORD(-1)) {
-                t.gone = true;
+                finish_thread(t);
                 continue;
             }
             CONTEXT ctx{};
@@ -460,19 +624,19 @@ int main(int argc, char** argv) {
             const BOOL got = GetThreadContext(t.handle, &ctx);
             if (got) {
                 copy.base = ctx.Rsp;
-                copy.bytes.resize(32 * 1024);
                 SIZE_T n = 0;
                 ReadProcessMemory(pi.hProcess, reinterpret_cast<LPCVOID>(ctx.Rsp), copy.bytes.data(), copy.bytes.size(), &n);
-                if (n < copy.bytes.size()) {  // near the stack's end: what could be read, page by page
-                    size_t have = 0;
-                    while (have < copy.bytes.size()) {
-                        SIZE_T m = 0;
-                        if (!ReadProcessMemory(pi.hProcess, reinterpret_cast<LPCVOID>(ctx.Rsp + have),
-                                               copy.bytes.data() + have, 4096 - ((ctx.Rsp + have) & 4095), &m) || !m)
-                            break;
-                        have += m;
-                    }
-                    copy.bytes.resize(have);
+                copy.available = n;
+                // Near the stack's end, keep the readable pages that follow the initial partial read.
+                while (copy.available < copy.bytes.size()) {
+                    SIZE_T m = 0;
+                    const uint64_t address = ctx.Rsp + copy.available;
+                    const size_t page = 4096 - (address & 4095);
+                    const size_t bytes = std::min(page, copy.bytes.size() - copy.available);
+                    if (!ReadProcessMemory(pi.hProcess, reinterpret_cast<LPCVOID>(address),
+                                           copy.bytes.data() + copy.available, bytes, &m) || !m)
+                        break;
+                    copy.available += m;
                 }
             }
             ResumeThread(t.handle);
@@ -483,7 +647,7 @@ int main(int argc, char** argv) {
             Sample s;
             s.t = s1;
             s.thread = uint32_t(ti);
-            s.first = uint32_t(frames.size());
+            s.first = frames.size();
             frames.push_back(ctx.Rip);
             if (o.stack > 1) {
                 STACKFRAME64 sf{};
@@ -491,17 +655,20 @@ int main(int argc, char** argv) {
                 sf.AddrStack.Offset = ctx.Rsp, sf.AddrStack.Mode = AddrModeFlat;
                 sf.AddrFrame.Offset = ctx.Rbp, sf.AddrFrame.Mode = AddrModeFlat;
                 t_stack = &copy;
-                for (unsigned d = 1; d < o.stack; ++d) {
+                for (unsigned step = 0; step < o.stack && frames.size() - s.first < o.stack; ++step) {
+                    const uint64_t prior_pc = sf.AddrPC.Offset, prior_sp = sf.AddrStack.Offset;
                     if (!StackWalk64(IMAGE_FILE_MACHINE_AMD64, pi.hProcess, t.handle, &sf, &ctx, read_memory,
-                                     SymFunctionTableAccess64, SymGetModuleBase64, nullptr))
+                                     SymFunctionTableAccess64, SymGetModuleBase64, nullptr) || !sf.AddrPC.Offset)
                         break;
-                    if (d == 1) continue;  // (the first walk gives the frame already taken)
-                    if (!sf.AddrPC.Offset) break;
-                    frames.push_back(sf.AddrPC.Offset - 1);  // (inside the call, not after it)
+                    if (sf.AddrPC.Offset == prior_pc && sf.AddrStack.Offset == prior_sp) {
+                        if (!step) continue;  // DbgHelp can return the sampled frame on the first call.
+                        break;
+                    }
+                    frames.push_back(sf.AddrPC.Offset - 1);  // inside the call
                 }
                 t_stack = nullptr;
             }
-            s.count = uint32_t(frames.size() - s.first);
+            s.count = frames.size() - s.first;
             samples.push_back(s);
             cost_walk += qpc() - s1;
         }
@@ -517,18 +684,28 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "toad_sampler: %lld ticks; refresh %.3f ms each (%lld), suspended %.3f ms, walks %.3f ms in all\n",
                  static_cast<long long>(ticks), refreshes ? qpc_ms(cost_refresh) / double(refreshes) : 0.0,
                  static_cast<long long>(refreshes), qpc_ms(cost_suspend), qpc_ms(cost_walk));
-    int64_t window_stop = g_window_stop.load();
-    if (g_window.load() == 1) {  // the program ended inside the window
-        window_stop = qpc();
-        for (Thread& t : threads)
-            if (!t.stopped) t.time_at_stop = thread_time(t.handle), t.stopped = true;
+    const int64_t sampling_end = qpc();
+    for (Thread& t : threads) {
+        if (!t.gone && t.started && !t.stopped) {
+            t.time_at_stop = std::max(t.last_cycles, thread_time(t.handle));
+            t.stopped = true;
+        }
     }
-    const int64_t window_start = g_window_start.load();
     WaitForSingleObject(pi.hProcess, 30000);
+    while (WaitForSingleObject(drained, 1000) == WAIT_TIMEOUT) {
+        // A descendant may have inherited the output pipe and kept it open after the sampled child ended.
+        stop_reader.store(true);
+        CancelSynchronousIo(reader.native_handle());
+    }
     reader.join();
+    CloseHandle(drained);
+    CloseHandle(out_read);
+    CloseHandle(pi.hThread);
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
-    if (log) std::fclose(log);
+    close_output(log);
+    if (!o.start.empty() && g_window_start.load() == 0)
+        std::fprintf(stderr, "toad_sampler: the start marker wasn't reached\n");
 
     // ---- names ----
     // A fresh session over the module files at their bases: the live one can't read a process that has ended, and
@@ -572,9 +749,12 @@ int main(int argc, char** argv) {
         return names.emplace(a, std::move(n)).first->second;
     };
 
-    FILE* out = o.out.empty() ? stdout : std::fopen(o.out.c_str(), "w");
+    FILE* out = open_output(0);
     if (!out) out = stdout;
-    const double window_ms = qpc_ms(window_stop - window_start);
+    const int64_t window_start = g_window_start.load();
+    const int64_t stopped_at = g_window_stop.load();
+    const int64_t window_stop = stopped_at ? stopped_at : sampling_end;
+    const double window_ms = window_start && window_stop >= window_start ? qpc_ms(window_stop - window_start) : 0.0;
     std::fprintf(out, "toad_sampler: exit code %lu; window %.1f ms; %zu samples at %u Hz, stacks of %u\n", code,
                  window_ms, samples.size(), o.hz, o.stack);
 
@@ -582,9 +762,15 @@ int main(int argc, char** argv) {
     std::vector<size_t> order(threads.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     auto cpu_ms = [&](const Thread& t) {
-        return t.time_at_stop > t.time_at_start ? double(t.time_at_stop - t.time_at_start) / per_ms : 0.0;
+        return t.started && t.stopped && t.time_at_stop > t.time_at_start
+                   ? double(t.time_at_stop - t.time_at_start) / per_ms : 0.0;
     };
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return cpu_ms(threads[a]) > cpu_ms(threads[b]); });
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const double left = cpu_ms(threads[a]), right = cpu_ms(threads[b]);
+        if (left != right) return left > right;
+        if (threads[a].tid != threads[b].tid) return threads[a].tid < threads[b].tid;
+        return a < b;
+    });
     std::fprintf(out, "\n== threads (CPU time in the window) ==\n");
     double total_cpu = 0;
     for (size_t i : order) {
@@ -609,7 +795,7 @@ int main(int argc, char** argv) {
     std::unordered_map<std::string, uint64_t> self_fn, incl_fn;
     std::vector<std::unordered_map<std::string, uint64_t>> self_by_thread(threads.size()), incl_by_thread(threads.size());
     std::map<std::pair<std::string, std::string>, uint64_t> foreign_by_caller;  // (callee module fn, caller fn)
-    FILE* raw = o.raw.empty() ? nullptr : std::fopen(o.raw.c_str(), "w");
+    FILE* raw = open_output(2);
     if (raw) {
         std::lock_guard lk(g_marks_lock);
         for (const auto& [t, line] : g_marks) std::fprintf(raw, "#mark\t%.3f\t%s\n", qpc_ms(t - launched), line.c_str());
@@ -621,7 +807,7 @@ int main(int argc, char** argv) {
         std::string caller_fn;
         auto foreign = [](Category c) { return c == kLibc || c == kDriver || c == kOs || c == kWait || c == kOther; };
         if (foreign(caller)) {
-            for (uint32_t f = 1; f < s.count; ++f) {
+            for (std::size_t f = 1; f < s.count; ++f) {
                 const Named& up = name_of(frames[s.first + f]);
                 if (!foreign(up.category)) {
                     caller = up.category, caller_fn = up.name;
@@ -636,7 +822,7 @@ int main(int argc, char** argv) {
         if (leaf.category == kDriver || leaf.category == kOs || leaf.category == kLibc || leaf.category == kWait)
             foreign_by_caller[{leaf.module + "!" + leaf.name, caller_fn.empty() ? "?" : caller_fn}]++;
         std::unordered_set<std::string> seen;
-        for (uint32_t f = 0; f < s.count; ++f) {
+        for (std::size_t f = 0; f < s.count; ++f) {
             const Named& n = name_of(frames[s.first + f]);
             const std::string key = n.module + "!" + n.name;
             if (seen.insert(key).second) incl_fn[key]++, incl_by_thread[s.thread][key]++;
@@ -644,11 +830,11 @@ int main(int argc, char** argv) {
         if (raw) {
             std::fprintf(raw, "%.3f\t%lu:%s", qpc_ms(s.t - launched), static_cast<unsigned long>(threads[s.thread].tid),
                          threads[s.thread].name.c_str());
-            for (uint32_t f = 0; f < s.count; ++f) std::fprintf(raw, "\t%s", name_of(frames[s.first + f]).name.c_str());
+            for (std::size_t f = 0; f < s.count; ++f) std::fprintf(raw, "\t%s", name_of(frames[s.first + f]).name.c_str());
             std::fputc('\n', raw);
         }
     }
-    if (raw) std::fclose(raw);
+    close_output(raw);
     auto print_tally = [&](const char* title, const Tally& t) {
         if (!t.total) return;
         std::fprintf(out, "\n-- %s: %llu samples --\n%-32s %8s %8s\n", title, static_cast<unsigned long long>(t.total),
@@ -667,7 +853,9 @@ int main(int argc, char** argv) {
 
     auto top = [&](const char* title, const std::unordered_map<std::string, uint64_t>& m, uint64_t total, size_t n) {
         std::vector<std::pair<std::string, uint64_t>> v(m.begin(), m.end());
-        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+            return a.second != b.second ? a.second > b.second : a.first < b.first;
+        });
         std::fprintf(out, "\n-- %s --\n", title);
         for (size_t i = 0; i < std::min(n, v.size()); ++i)
             std::fprintf(out, "%7.2f%% %7llu  %s\n", total ? 100.0 * double(v[i].second) / double(total) : 0.0,
@@ -684,14 +872,20 @@ int main(int argc, char** argv) {
         }
     {
         std::vector<std::pair<std::pair<std::string, std::string>, uint64_t>> v(foreign_by_caller.begin(), foreign_by_caller.end());
-        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+            return a.second != b.second ? a.second > b.second : a.first < b.first;
+        });
         std::fprintf(out, "\n-- library, driver and OS time by the program's caller --\n");
         for (size_t i = 0; i < std::min<size_t>(40, v.size()); ++i)
             std::fprintf(out, "%7.2f%%  %s  <-  %s\n", 100.0 * double(v[i].second) / double(all.total ? all.total : 1),
                          v[i].first.first.c_str(), v[i].first.second.c_str());
     }
-    if (out != stdout) std::fclose(out);
+    if (out != stdout) close_output(out);
     SymCleanup(names_session);
-    return int(code);
+    for (const Thread& thread : threads)
+        if (thread.handle) CloseHandle(thread.handle);
+    CloseHandle(pi.hProcess);
+    if (output_failed) std::fprintf(stderr, "toad_sampler: one or more output files could not be completed\n");
+    return code == 0 && output_failed ? 2 : static_cast<int>(code);
 }
 #endif

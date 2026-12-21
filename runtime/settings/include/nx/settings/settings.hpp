@@ -5,9 +5,9 @@
 // that can't be read doesn't stop the game: the lines that read are kept, the file as it was is copied to
 // captaintoad.ini.bad and written again clean, and the player is told.
 //
-// The file carries its format's version (version = 2, before the first section). A file without one is read as
-// version 1, the first; one from a newer build is read for what this build knows, and its other keys are said and
-// skipped. An older file is read as it was meant and written again in this version (load_settings). Version 2:
+// The file carries its format's version (version = 4, before the first section). A file without one is read as
+// version 1, the first. A newer file is read for the settings this build understands and left on disk as it was.
+// An older file is read as it was meant and written again in this version (load_settings). Version 2:
 // [display] anti_aliasing (off, fxaa, smaa) replaces version 1's smaa (true: smaa), with aa_ui,
 // anisotropic_filtering and area_downscale.
 //
@@ -17,8 +17,11 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "nx/fsr3_config.hpp"
@@ -28,7 +31,7 @@
 
 namespace nx::settings {
 
-inline constexpr int kFormatVersion = 2;
+inline constexpr int kFormatVersion = 4;
 
 // Frames a second the presenter aims for. The game's logic steps at 60 Hz whatever this is (nx/game/pacing.h);
 // above 60 the frames between steps are drawn with the cameras interpolated.
@@ -45,15 +48,19 @@ enum class Channels : uint8_t { stereo, surround };  // surround: 5.1
 // Anti-aliasing of the picture, one at most: FXAA (cheap) or SMAA 1x.
 enum class AntiAliasing : uint8_t { off, fxaa, smaa };
 
+inline constexpr unsigned kMenuScaleMin = 75, kMenuScaleMax = 200;
+
 struct Settings {
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     // [display]
     bool fullscreen = false;   // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
+    bool pause_unfocused = false;
     std::string monitor;       // the display's name (empty: the main one)
     Aspect aspect = Aspect::r16_9;
     // The frame buffers' height in percent of the game's own (docked 1080, handheld 720); 0: auto, the window's height.
     // One of kScales (or 0).
     unsigned internal_scale = 100;
+    unsigned draw_distance = 1;    // 3D camera far-clip multiplier
     unsigned field_of_view = 100;  // the 3D cameras' vertical field of view, percent of the game's (70-130)
     Hud hud = Hud::edges;          // wider than 16:9 only; at 16:9 both are the game's own
     // The shadow maps' resolution in percent of the game's own: 100, 200 or 400.
@@ -78,6 +85,7 @@ struct Settings {
     bool variable_refresh = false;
     std::string gpu;           // the graphics device's name (empty: the best one)
     bool performance_overlay = false;  // frame rate and frame times in a corner (F3 switches it)
+    unsigned menu_scale = 100;          // settings and runtime overlays, percent of their default scale
     // [console]: what the game is told about the console
     Mode mode = Mode::handheld;
     // The console's language, as nn::settings answers it (the region follows): "auto" (the computer's), or one of
@@ -86,6 +94,10 @@ struct Settings {
     // [controls]
     std::string controller1, controller2;  // device identities (Display::controllers); empty: automatic
     unsigned stick_threshold = 50, trigger_threshold = 50;  // percent, 5-95: past this a stick or trigger presses
+    unsigned stick_deadzone = 25;  // percent of analogue travel ignored around the centre
+    bool circular_sticks = false;
+    unsigned stick_curve = 100;
+    bool swap_sticks = false;
     unsigned rumble_strength = 100;  // percent; 0 is off
     bool motion_controls = true;     // a controller's own gyro and accelerometer are the six-axis sensor
     // A controller without motion sensors turns the six-axis sensor with its right stick while the game reads it as
@@ -106,7 +118,10 @@ struct Settings {
     // The mouse turns the camera as the right stick does; mouse_sensitivity percent (10-400): 100 is a full
     // deflection for 40 counts of motion in one 60 Hz step.
     bool mouse_camera = false;
+    bool mouse_camera_hold_middle = false;
     unsigned mouse_sensitivity = 100;
+    unsigned camera_stick_sensitivity = 100;
+    bool invert_camera_x = false, invert_camera_y = false;
     std::vector<Binding> controls[kControlCount];
     // [sound]
     unsigned volume = 100;           // percent
@@ -146,6 +161,10 @@ Settings default_settings();
 // `labels`: what the player's pad prints on its {south, east, west, north} buttons (Display::face_labels); a pad
 // not lettered A, B, X and Y is taken as an Xbox pad. On a Nintendo pad the two come to the same.
 void default_controls(Settings& s, bool by_label = false, const std::array<qilin::host::FaceLabel, 4>& labels = {});
+// Assign an input to one control, returning its previous control or kControlCount.
+Control assign_control_input(Settings& s, Control control, Binding input);
+// Restore one control's positional defaults and return how many inputs were taken from other controls.
+unsigned restore_control_defaults(Settings& s, Control control);
 
 // ---- What the settings come to (apply.hpp sends these on) ---------------------------------------------------------
 
@@ -189,7 +208,8 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error);
 // its default. `notes`: what isn't a mistake but is worth saying (a newer build's keys, skipped).
 // `version`: the file's format version (1 without a version line).
 Settings parse_settings_keeping_going(const std::string& text, std::vector<std::string>& errors,
-                                      std::vector<std::string>* notes = nullptr, int* version = nullptr);
+                                      std::vector<std::string>* notes = nullptr, int* version = nullptr,
+                                      const Settings* base = nullptr);
 // The file's text, with comments explaining each part.
 void set_original_display(Settings& s, bool original);
 std::string settings_text(const Settings& s);
@@ -214,16 +234,20 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s);
 //   --docked, --handheld            TOAD_HANDHELD=1|0
 //   --fps <30|60|120|144|240|unlocked>   TOAD_FPS
 //   --interpolate, --no-interpolate      TOAD_INTERPOLATE=1|0
-//   --aspect <16:9|16:10|21:9|32:9|auto> TOAD_ASPECT
+//   --aspect <16:9|16:10|21:9|32:9|auto|window> TOAD_ASPECT
 //   --scale <percent|auto>              TOAD_SCALE
 //   --volume <0-100>                    TOAD_VOLUME
-//   --surround, --stereo                TOAD_CHANNELS=2|6
+//   --surround, --stereo, --channels <2|6> TOAD_CHANNELS=2|6
 //   --language <code|auto>              TOAD_LANGUAGE
 //   --hud <edges|centre>                TOAD_HUD
 //   --shadows <100|200|400>             TOAD_SHADOWS (the shadow map's size, percent of the game's)
 struct Overrides {
-    std::vector<std::string> said;  // what was overridden, "--fps 144" / "TOAD_FPS=144", for the log and the menu
+    std::vector<std::string> said;  // human-readable overrides in the order they were parsed, for the log
     bool has_fullscreen = false, fullscreen = false;
+    std::optional<std::string> monitor, gpu, sound_device;
+    std::optional<bool> vsync, pause_unfocused;
+    std::optional<unsigned> sound_latency_ms;
+    std::shared_ptr<const Settings> bindings;
     bool has_mode = false;
     Mode mode = Mode::handheld;
     bool has_frame_rate = false;
@@ -243,14 +267,17 @@ struct Overrides {
     Hud hud = Hud::edges;
     bool has_shadows = false;
     unsigned shadow_resolution = 100;
+    std::map<std::string, std::size_t, std::less<>> source_lines;  // setting name -> latest entry in said
 };
 // `args`: the program's arguments (without its name); options it doesn't know are left for others (--game).
 // `getenv`: the environment (std::getenv; a test gives its own). Mistakes are said in `errors` and skipped.
 using GetEnv = const char* (*)(const char* name);
 Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, std::vector<std::string>& errors);
+Overrides read_run_overrides(const std::vector<std::string>& args, std::vector<std::string>& errors);
 // The settings the run uses: `base` (the file's, which the menu edits and saves) with the overrides over it.
 Settings effective(const Settings& base, const Overrides& o);
 // The setting's names the overrides hold for this run ("frame_rate", ...), for the menu to say so.
 bool overridden(const Overrides& o, const char* key);
+const std::string* override_source(const Overrides& o, std::string_view key);
 
 }  // namespace nx::settings

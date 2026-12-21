@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <iterator>
 #include <string>
 #include <string_view>
 
@@ -18,7 +19,7 @@ inline bool parse_fsr3_mode(std::string_view name, Fsr3Mode& mode) {
     while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) name.remove_suffix(1);
     std::string lower(name);
     for (char& c : lower) c = char(std::tolower(static_cast<unsigned char>(c)));
-    for (unsigned i = 0; i < 5; ++i) {
+    for (unsigned i = 0; i < std::size(kFsr3Modes); ++i) {
         if (lower == kFsr3Modes[i]) {
             mode = Fsr3Mode(i);
             return true;
@@ -52,7 +53,8 @@ inline Fsr3Config configure_fsr3(Fsr3Mode mode, bool generation, bool supported)
     }
     const char* trace = std::getenv("TOAD_FSR3_TRACE");
     constexpr float ratios[] = {0.0f, 1.0f, 1.5f, 1.7f, 2.0f};
-    const float ratio = supported ? ratios[unsigned(mode)] : 0.0f;
+    const auto index = unsigned(mode);
+    const float ratio = supported && index < std::size(ratios) ? ratios[index] : 0.0f;
     return fsr3_startup_config = {ratio, ratio > 0 && generation, trace && std::string_view(trace) == "1"};
 }
 

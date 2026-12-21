@@ -58,6 +58,7 @@ struct PadState {
 struct MotionReading {
     uint64_t ns = 0;  // when, by SDL's sensor clock
     float accel[3] = {0, 0, 0}, gyro[3] = {0, 0, 0};
+    uint32_t device = 0;  // connection that produced this sample; zero when the source has no identity
 };
 
 // A physical Wii Remote, including the camera data that ordinary gamepad axes cannot carry.

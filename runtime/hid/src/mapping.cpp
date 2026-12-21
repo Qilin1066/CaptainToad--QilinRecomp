@@ -2,18 +2,24 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace nx::hid {
 
 using namespace qilin::host;
 
 std::vector<MotionReading> PadSource::take_motion(int) { return {}; }
+void PadSource::drain_motion(int player, std::vector<MotionReading>& out) {
+    const auto readings = take_motion(player);
+    out.assign(readings.begin(), readings.end());
+}
 bool PadSource::connected(int player) const { return player == 0; }
 bool PadSource::mouse(float&, float&, bool&, bool&) const { return false; }
 bool PadSource::focused() const { return true; }
 bool PadSource::split(PadState&, PadState&) const { return false; }
 
 int32_t stick_axis(float v) {
+    if (std::isnan(v)) return 0;
     return int32_t(std::lround(std::clamp(v, -1.0f, 1.0f) * float(kStickMax)));
 }
 
@@ -103,6 +109,8 @@ NpadInput map_pad(const PadState& pad, uint32_t style, NpadJoyHoldType hold, boo
 
 bool touch_point(float x, float y, int32_t& px, int32_t& py) {
     const bool on = std::abs(x) <= 1.0f && std::abs(y) <= 1.0f;
+    if (std::isnan(x)) x = 0.0f;
+    if (std::isnan(y)) y = 0.0f;
     x = std::clamp(x, -1.0f, 1.0f);
     y = std::clamp(y, -1.0f, 1.0f);
     px = std::clamp(int32_t((x + 1.0f) * 0.5f * float(kTouchWidth)), 0, kTouchWidth - 1);
@@ -113,22 +121,30 @@ bool touch_point(float x, float y, int32_t& px, int32_t& py) {
 namespace {
 constexpr float kGravity = 9.80665f;
 constexpr float kTwoPi = 6.28318530717958647692f;
+bool finite_axes(const float* axes) {
+    return std::isfinite(axes[0]) && std::isfinite(axes[1]) && std::isfinite(axes[2]);
+}
 }  // namespace
 
 MotionSample from_host(const MotionReading& r) {
     // The host's axes (x right, y out of the face, z towards the player) to the Switch's (x right, y away from the
     // player, z out of the face); its accelerometer reports gravity's direction, the host's the push against it.
     MotionSample s;
-    s.acceleration = {-r.accel[0] / kGravity, r.accel[2] / kGravity, -r.accel[1] / kGravity};
-    s.angular_velocity = {r.gyro[0] / kTwoPi, -r.gyro[2] / kTwoPi, r.gyro[1] / kTwoPi};
+    if (finite_axes(r.accel))
+        s.acceleration = {-r.accel[0] / kGravity, r.accel[2] / kGravity, -r.accel[1] / kGravity};
+    if (finite_axes(r.gyro))
+        s.angular_velocity = {r.gyro[0] / kTwoPi, -r.gyro[2] / kTwoPi, r.gyro[1] / kTwoPi};
     return s;
 }
 
 MotionSample from_mouse(float dx, float dy, float dt, float turns_per_width) {
     MotionSample s;
-    if (dt <= 0) return s;
-    const float k = turns_per_width * 0.5f / dt;  // the picture is 2 units wide
-    s.angular_velocity = {dy * k, 0.0f, -dx * k};
+    if (!(dt > 0.0f) || !std::isfinite(dt)) return s;
+    const double k = double(turns_per_width) * 0.5 / dt;  // the picture is 2 units wide
+    const double pitch = dy * k, yaw = -dx * k;
+    constexpr double largest = std::numeric_limits<float>::max();
+    if (std::abs(pitch) <= largest && std::abs(yaw) <= largest)
+        s.angular_velocity = {float(pitch), 0.0f, float(yaw)};
     return s;
 }
 

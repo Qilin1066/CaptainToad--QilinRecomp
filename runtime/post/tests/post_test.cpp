@@ -263,6 +263,9 @@ void pure_checks() {
            "area_size: at most 16 pixels to one");
     expect(area_size({1920, 1080}, {960, 2000}).width == 960 && area_size({1920, 1080}, {960, 2000}).height == 1080,
            "area_size: each way on its own (stretch)");
+    expect(area_size({UINT32_MAX, UINT32_MAX - 15}, {1, 1}).width == 268435456u &&
+           area_size({UINT32_MAX, UINT32_MAX - 15}, {1, 1}).height == 268435455u,
+           "area_size: rounds up without wrapping at the maximum dimension");
     Options o;
     expect(fxaa_at(o, false) == FxaaAt::none, "fxaa_at: off");
     o.anti_aliasing = AntiAliasing::smaa;
@@ -298,6 +301,9 @@ int main() {
     Gpu g(display.gpu());
     Post post(display.gpu());
     const Size shown_size{kOut, kOut};
+    expect(!post.process(VK_NULL_HANDLE, {}, shown_size, true, true).image,
+           "an unavailable frame skips post processing");
+    post.fxaa_in_place(VK_NULL_HANDLE, {}, VK_IMAGE_LAYOUT_UNDEFINED);
 
     // Nothing to do: the frame itself.
     {
@@ -421,6 +427,22 @@ int main() {
         const Frame f = g.upload(staircase());
         g.run([&](VkCommandBuffer c) { post.fxaa_in_place(c, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); });
         expect(same(shown(display, f), fxaa_result), "fxaa in place: as at present");
+    }
+
+    {
+        std::vector<Frame> sources;
+        Frame out;
+        for (uint32_t i = 0; i < 70; ++i) {
+            Picture p(kOut, kOut);
+            std::fill(p.px.begin(), p.px.end(), uint8_t(i + 30));
+            sources.push_back(g.upload(p));
+            g.run([&](VkCommandBuffer c) { out = post.process(c, sources.back(), shown_size, true, false); });
+        }
+        expect(near(shown(display, out).at(0, 0)[0], 99), "FXAA accepts more live sources than one descriptor pool");
+        for (size_t i = 1; i < sources.size(); ++i) post.forget(sources[i].view);
+        g.run([&](VkCommandBuffer c) { out = post.process(c, sources.front(), shown_size, true, false); });
+        expect(near(shown(display, out).at(0, 0)[0], 30), "a retained source still renders after other views retire");
+        post.forget(sources.front().view);
     }
 
     // FSR 1 (the display's EASU and RCAS at full sharpening), 2x up.

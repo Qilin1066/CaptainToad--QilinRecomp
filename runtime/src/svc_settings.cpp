@@ -53,9 +53,7 @@ std::string host_locale() {
     }
     return {};
 #else
-    for (const char* var : {"LC_ALL", "LC_MESSAGES", "LANG"})
-        if (const char* v = std::getenv(var); v && *v && std::strcmp(v, "C") != 0 && std::strcmp(v, "POSIX") != 0)
-            return v;
+    if (const auto locale = lang::posix_message_locale(std::getenv); !locale.empty()) return std::string(locale);
 #if defined(__APPLE__)
     // Opened from the Finder, the Dock or the Home Screen (or the launcher opened so), the game has no LANG: the
     // system's preferred language, rather than English whatever the player's.

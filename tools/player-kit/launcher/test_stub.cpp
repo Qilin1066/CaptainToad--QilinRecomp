@@ -287,6 +287,15 @@ int main(int argc, char** argv) {
         return 2;  // emulate a runner that cannot prepare shaders
     }
     if (n == 2 && args[1] == "--version") {
+        if (const auto* marker = std::getenv("QILIN_STUB_WAIT_VERSION")) {
+#if defined(_WIN32)
+            std::ofstream(marker).put('1');
+#else
+            std::ofstream(marker) << getpid();
+#endif
+            std::this_thread::sleep_for(std::chrono::seconds(10));
+            return 8;
+        }
         // The test changes the "compiler" by changing what it says it is.
         const char* version = std::getenv("QILIN_STUB_COMPILER");
         std::printf("stub clang version %s\n", version ? version : "1");

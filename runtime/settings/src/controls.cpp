@@ -2,7 +2,10 @@
 #include "nx/settings/controls.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
+#include <cmath>
+#include <string_view>
 
 namespace nx::settings {
 namespace host = qilin::host;
@@ -52,10 +55,29 @@ std::string lower(std::string s) {
     return s;
 }
 
+bool same_name(std::string_view a, std::string_view b) {
+    const auto folded = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c; };
+    return std::ranges::equal(a, b, [&](char x, char y) { return folded(x) == folded(y); });
+}
+
 }  // namespace
 
 const char* control_name(Control c) { return c < kControlCount ? kControlNames[c] : "?"; }
 const char* control_label(Control c) { return c < kControlCount ? kControlLabels[c] : "?"; }
+
+bool binding_filter_matches(std::string_view query, std::string_view row) {
+    constexpr std::string_view spaces = " \t\r\n";
+    size_t at = query.find_first_not_of(spaces);
+    if (at == std::string_view::npos) return true;
+    const auto names = lower(std::string(row));
+    while (at != std::string_view::npos) {
+        const size_t end = query.find_first_of(spaces, at);
+        if (names.find(lower(std::string(query.substr(at, end - at)))) == std::string::npos) return false;
+        if (end == std::string_view::npos) break;
+        at = query.find_first_not_of(spaces, end);
+    }
+    return true;
+}
 
 Control control_by_name(const std::string& name) {
     const std::string l = lower(trim(name));
@@ -75,6 +97,10 @@ const char* pad_button_name(uint32_t bit) {
 bool key_reserved(const std::string& name) {
     const std::string l = lower(trim(name));
     return l == "escape" || l == "f1" || l == "f3" || l == "f9" || l == "f11";
+}
+
+bool same_input(const Binding& a, const Binding& b) {
+    return a.kind == b.kind && (a.kind == Binding::kPad ? a.pad == b.pad : same_name(a.key, b.key));
 }
 
 std::string binding_text(const Binding& b) {
@@ -100,8 +126,9 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
     const std::string kind = lower(trim(t.substr(0, colon))), name = trim(t.substr(colon + 1));
     if (kind == "pad") {
         for (const PadName& p : kPadNames)
-            if (lower(name) == lower(p.name)) {
+            if (same_name(name, p.name)) {
                 b = {Binding::kPad, p.bit, {}};
+                why.clear();
                 return true;
             }
         why = "'" + name + "' isn't a pad button (Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3)";
@@ -112,12 +139,17 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
             why = "key: needs a key's name";
             return false;
         }
+        if (std::ranges::any_of(name, [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
+            why = "a key name cannot contain control characters";
+            return false;
+        }
         if (key_reserved(name)) {
             why = "key:" + name +
-                  " is kept for the program (Escape and F1 open the settings menu, F3 the frame times, F11 is full screen)";
+                  " is kept for the program (reserved keys: Escape, F1, F3, F9 and F11)";
             return false;
         }
         b = {Binding::kKey, 0, name};
+        why.clear();
         return true;
     }
     if (kind == "mouse")
@@ -146,43 +178,76 @@ std::vector<std::string> input_items(const std::string& value) {
 }
 
 void Remapper::look_up(const std::vector<Binding> (&controls)[kControlCount], KeyCode key_code, void* context) {
+    static_assert(kControlCount <= 32);
+    std::array<uint32_t, 32> pad_controls{};
+    std::vector<KeyBinding> key_controls;
     for (unsigned c = 0; c < kControlCount; ++c) {
-        inputs_[c].clear();
-        for (const Binding& b : controls[c])
-            inputs_[c].push_back({b.kind, b.pad, b.kind == Binding::kKey && key_code ? key_code(b.key.c_str(), context) : -1});
+        const uint32_t target = 1u << c;
+        for (const Binding& b : controls[c]) {
+            if (b.kind == Binding::kPad) {
+                for (uint32_t buttons = b.pad; buttons; buttons &= buttons - 1)
+                    pad_controls[std::countr_zero(buttons)] |= target;
+            } else if (b.kind == Binding::kKey && key_code) {
+                const int code = key_code(b.key.c_str(), context);
+                if (code < 0) continue;
+                auto it = std::ranges::lower_bound(key_controls, code, {}, &KeyBinding::code);
+                if (it != key_controls.end() && it->code == code) it->controls |= target;
+                else key_controls.insert(it, {code, target});
+            }
+        }
     }
+    pad_controls_ = pad_controls;
+    key_controls_ = std::move(key_controls);
+}
+
+uint32_t Remapper::active_controls(const host::PadState& pad, const bool* keys, int key_count) const {
+    uint32_t active = 0;
+    // The left stick shares bits with the D-pad. Strip only the directions supplied by the stick.
+    for (uint32_t buttons = pad.buttons & ~(pad.stick_buttons & kDpad); buttons; buttons &= buttons - 1)
+        active |= pad_controls_[std::countr_zero(buttons)];
+    if (keys)
+        for (const KeyBinding& binding : key_controls_) {
+            if (binding.code >= key_count) break;
+            if (keys[binding.code]) active |= binding.controls;
+        }
+    return active;
 }
 
 bool Remapper::held(Control c, const host::PadState& pad, const bool* keys, int key_count) const {
-    if (c >= kControlCount) return false;
-    // The left stick's directions are in `buttons` as the D-pad's bits too (pad.hpp): not here.
-    const uint32_t buttons = pad.buttons & ~(pad.stick_buttons & kDpad);
-    for (const Input& in : inputs_[c]) {
-        if (in.kind == Binding::kPad ? (buttons & in.pad) != 0
-                                     : keys && in.key >= 0 && in.key < key_count && keys[in.key])
-            return true;
-    }
-    return false;
+    return c < kControlCount && (active_controls(pad, keys, key_count) & (1u << c)) != 0;
 }
 
-host::PadState Remapper::apply(const host::PadState& pad, const bool* keys, int key_count) const {
+host::PadState Remapper::apply(const host::PadState& pad, const bool* keys, int key_count, bool circular) const {
     host::PadState out;
     out.motion = pad.motion;
     out.left_x = pad.left_x, out.left_y = pad.left_y;
     out.right_x = pad.right_x, out.right_y = pad.right_y;
-    for (unsigned c = 0; c <= kCtlRStick; ++c)
-        if (held(Control(c), pad, keys, key_count)) out.buttons |= kHidBits[c];
-    if (held(kCtlRecentre, pad, keys, key_count)) out.buttons |= kRecentreBit;
+    const uint32_t active = active_controls(pad, keys, key_count);
+    constexpr uint32_t buttons_mask = (1u << (kCtlRStick + 1)) - 1;
+    for (uint32_t buttons = active & (buttons_mask | (1u << kCtlRecentre)); buttons; buttons &= buttons - 1)
+        out.buttons |= kHidBits[std::countr_zero(buttons)];
     // The mouse's buttons go on as they are (runtime/hid takes them off: the mouse is the touch screen).
     out.buttons |= pad.buttons & (host::kPadClick | host::kPadMouseRight | host::kPadMouseMiddle);
     const auto axis = [&](Control neg, Control pos, float& v) {
-        const bool n = held(neg, pad, keys, key_count), p = held(pos, pad, keys, key_count);
+        const bool n = (active & (1u << neg)) != 0, p = (active & (1u << pos)) != 0;
         if (n != p) v = p ? 1.0f : -1.0f;
     };
     axis(kCtlMoveLeft, kCtlMoveRight, out.left_x);
     axis(kCtlMoveDown, kCtlMoveUp, out.left_y);
     axis(kCtlCameraLeft, kCtlCameraRight, out.right_x);
     axis(kCtlCameraDown, kCtlCameraUp, out.right_y);
+    if (circular) {
+        const auto limit = [](float& x, float& y) {
+            const float squared = x * x + y * y;
+            if (squared > 1.0f) {
+                const float length = std::sqrt(squared);
+                x /= length;
+                y /= length;
+            }
+        };
+        limit(out.left_x, out.left_y);
+        limit(out.right_x, out.right_y);
+    }
     // The left stick past half way counts as the D-pad (pad.hpp's convention, which runtime/hid keeps apart again).
     constexpr float kHalf = 0.5f;
     uint32_t stick = 0;

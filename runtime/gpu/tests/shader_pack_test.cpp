@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <thread>
 #include <vector>
 
 #include "check.hpp"
@@ -167,6 +168,37 @@ int main(int argc, char** argv) {
             CHECK(moved.size() == 21 && moved.find(key).has_value());
         }
     }
+    // A larger index spans several reads. Concurrent lookups must publish one immutable record per key.
+    std::map<ShaderKey, std::vector<uint32_t>> larger;
+    for (uint32_t i = 0; i < 2500; ++i) {
+        ShaderKey synthetic{};
+        synthetic[0] = static_cast<uint8_t>(i >> 8);
+        synthetic[1] = static_cast<uint8_t>(i);
+        larger.emplace(synthetic, record(i, 6));
+    }
+    {
+        const auto encoded = pack(larger);
+        std::ofstream file(path, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(encoded.data()), std::streamsize(encoded.size()));
+    }
+    {
+        auto file = ShaderPack::open(path);
+        CHECK(file && file->size() == 2500);
+        if (file) {
+            const auto keys = file->keys();
+            const ShaderKey last = keys.back();
+            const ShaderInfo* lookup[8]{};
+            std::vector<std::thread> readers;
+            for (size_t i = 0; i < std::size(lookup); ++i)
+                readers.emplace_back([&, i] {
+                    auto earlier = file->find(keys[i * 300]);
+                    auto latest = file->find(last);
+                    if (earlier && latest) lookup[i] = *latest;
+                });
+            for (auto& reader : readers) reader.join();
+            for (const auto* info : lookup) CHECK(info && info == lookup[0] && info->spirv.back() == 2504);
+        }
+    }
     std::filesystem::remove(path);
     auto missing = ShaderPack::open(path);
     const std::u8string name = path.filename().u8string();
@@ -193,6 +225,11 @@ int main(int argc, char** argv) {
     CHECK(!damaged([&](auto& b) { write(b, index_at + 24, uint32_t{0}); }));
     auto overlap = damaged([&](auto& b) { std::memcpy(b.data() + index_at + 48, b.data() + index_at + 16, 12); });
     CHECK(!overlap && overlap.error().find("overlap") != std::string::npos);
+    const auto shuffled = damaged([&](auto& b) {
+        auto first = b.begin() + static_cast<std::ptrdiff_t>(index_at + 16);
+        std::swap_ranges(first, first + 12, first + 32);
+    });
+    CHECK(shuffled && shuffled->find(records.begin()->first).has_value());
     auto impossible_count = damaged([&](auto& b) { write(b, 16, uint64_t{24}); });
     CHECK(!impossible_count && impossible_count.error().find("more records") != std::string::npos);
     auto empty = ShaderPack::from_bytes(pack({}));

@@ -11,6 +11,7 @@ Skipped (exit 77) where neither shell runs (a Windows machine without Git's
 bash).
 """
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -31,9 +32,9 @@ def listed_scripts():
     # The scripts git knows (no build folders' copies); where git can't say
     # (a source archive), the ones under tools/ and at the top.
     try:
-        out = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--", "*.sh"],
+        out = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.sh"],
                              capture_output=True, timeout=60, check=True).stdout
-        names = [n for n in out.decode("utf-8").split("\0") if n]
+        names = [os.fsdecode(n) for n in out.split(b"\0") if n]
         if names:
             return names
     except (OSError, subprocess.SubprocessError):
@@ -42,44 +43,75 @@ def listed_scripts():
     return [p.relative_to(root).as_posix() for p in found]
 
 
-shared = shared_paths()
-scripts = sorted(
-    name for name in listed_scripts()
-    if not name.startswith("third_party/") and (root / name).is_file()
-    and not any(name == p or (p.endswith("/") and name.startswith(p)) for p in shared))
 def candidates(shell):
     yield shutil.which(shell)
     # On Windows, Git's own sh and bash (Git\usr\bin), found from git.exe
     # (Git\cmd or Git\bin) when they aren't on PATH, as from a PowerShell.
     git = shutil.which("git")
     if git:
-        top = pathlib.Path(git).resolve().parent.parent
-        yield str(top / "usr" / "bin" / f"{shell}.exe")
+        git_path = pathlib.Path(git).resolve()
+        for top in git_path.parents[1:3]:
+            yield str(top / "usr" / "bin" / f"{shell}.exe")
 
 
-shells = {}
-for shell in ("sh", "bash"):
-    for path in candidates(shell):
-        # (Windows' System32\bash.exe is WSL's launcher, which fails without WSL.)
-        if path and pathlib.Path(path).is_file() and \
-                subprocess.run([path, "-c", "true"], capture_output=True, timeout=30).returncode == 0:
-            shells[shell] = path
-            break
-if not shells or not scripts:
-    print("no POSIX shell to parse the scripts with: skipped")
-    sys.exit(77)
-failed = []
-for name in scripts:
-    with open(root / name, "rb") as f:
-        first = f.readline()
-    readers = ["bash"] if first.startswith(b"#!") and b"bash" in first else ["sh", "bash"]
-    for shell in readers:
-        if shell not in shells:
+def shell_env():
+    startup = {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"}
+    return {name: value for name, value in os.environ.items() if name.upper() not in startup}
+
+
+def find_shell(shell, env):
+    for path in dict.fromkeys(candidates(shell)):
+        if path and pathlib.Path(path).is_file():
+            try:
+                # System32's bash launcher may be installed even when WSL cannot start.
+                probe = subprocess.run([path, "-c", "true"], capture_output=True, timeout=10, env=env)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if probe.returncode == 0:
+                return path
+    return None
+
+
+def main():
+    shared = shared_paths()
+    scripts = sorted({
+        name for name in listed_scripts()
+        if not name.startswith("third_party/") and (root / name).is_file()
+        and not any(name == p or (p.endswith("/") and name.startswith(p)) for p in shared)
+    })
+    if not scripts:
+        print("no shell scripts in this source tree")
+        return 77
+    env = shell_env()
+    shells = {name: path for name in ("sh", "bash") if (path := find_shell(name, env))}
+    failed = []
+    parsed = skipped = checks = 0
+    for name in scripts:
+        with (root / name).open("rb") as file:
+            first = file.readline()
+        readers = ("bash",) if first.startswith(b"#!") and b"bash" in first else ("sh", "bash")
+        available = [shell for shell in readers if shell in shells]
+        if not available:
+            skipped += 1
             continue
-        result = subprocess.run([shells[shell], "-n", (root / name).as_posix()], capture_output=True, text=True, timeout=30)
-        if result.returncode != 0:
-            failed.append(f"{name} ({shell}): {result.stderr.strip()}")
-for line in failed:
-    print(line)
-print(f"{len(scripts)} scripts, {len(shells)} shells: {'failed' if failed else 'parsed'}")
-sys.exit(1 if failed else 0)
+        parsed += 1
+        for shell in available:
+            checks += 1
+            try:
+                result = subprocess.run([shells[shell], "-n", (root / name).as_posix()], capture_output=True,
+                                        encoding="utf-8", errors="replace", timeout=30, env=env)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                failed.append(f"{name} ({shell}): {exc}")
+                continue
+            if result.returncode != 0:
+                failed.append(f"{name} ({shell}): {result.stderr.strip()}")
+    for line in failed:
+        print(line)
+    print(f"{parsed} scripts checked in {checks} shell runs, {skipped} skipped, {len(failed)} failures")
+    if failed:
+        return 1
+    return 0 if parsed else 77
+
+
+if __name__ == "__main__":
+    sys.exit(main())

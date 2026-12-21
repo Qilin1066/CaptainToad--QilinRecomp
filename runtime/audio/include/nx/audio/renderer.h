@@ -114,6 +114,8 @@ private:
     void finish_buffer(Voice&);
     uint64_t decode(Voice&, uint64_t count, float* const* dst);
     void render_voice(Voice&);
+    void rebuild_mix_order();
+    void rebuild_effect_order();
     void apply_effects(int mix);
     void apply_aux(Mix& mix, const wire::EffectIn&);
     void write_circular(Sink&);
@@ -135,12 +137,16 @@ private:
     std::vector<wire::EffectIn> effects_;
     std::vector<Sink> sinks_;
     std::vector<wire::MemoryPoolIn> pools_;
+    std::vector<wire::ChannelResourceIn> update_channels_;
+    std::vector<wire::VoiceIn> update_voices_;
+    std::vector<wire::MixIn> update_mixes_;
     std::vector<float> mix_buffers_;
     // scratch: decoded source with history, per channel; one frame per channel
     std::vector<float> source_[wire::kMaxChannels];
     std::vector<float> voice_out_[wire::kMaxChannels];
-    std::vector<int> mix_order_;
+    std::vector<int> mix_order_, mix_depth_;
     std::vector<int> effect_order_;
+    std::vector<std::size_t> effect_offsets_;
     Stats stats_;
     uint64_t updates_ = 0;
 };

@@ -29,7 +29,7 @@ set(TOAD_QILIN_DIR ${CMAKE_CURRENT_LIST_DIR}/qilin)
 add_library(toad_switch_fs STATIC ${TOAD_QILIN_DIR}/aes.cpp ${TOAD_QILIN_DIR}/switch_keys.cpp ${TOAD_QILIN_DIR}/switch_fs.cpp
                                   ${TOAD_QILIN_DIR}/game.cpp ${TOAD_QILIN_DIR}/run.cpp)
 target_include_directories(toad_switch_fs PUBLIC ${TOAD_QILIN_DIR})
-target_link_libraries(toad_switch_fs PUBLIC qilin_paths PRIVATE qilin_warnings)
+target_link_libraries(toad_switch_fs PUBLIC qilin_paths PRIVATE qilin_rt qilin_warnings)
 if(NOT QILIN_IOS)
     add_executable(qilin ${TOAD_QILIN_DIR}/main.cpp)
     target_link_libraries(qilin PRIVATE toad_switch_fs qilin_warnings)

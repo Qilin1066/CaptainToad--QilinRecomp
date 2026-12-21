@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 from pathlib import Path
 import struct
 import sys
@@ -129,6 +130,57 @@ class ShaderCacheTests(unittest.TestCase):
                     cache.main()
                 self.assertIn(message, str(stopped.exception) + error.getvalue())
         self.assertEqual((self.extracts, self.translates), (0, 0))
+
+    def test_plan_is_read_only_and_explains_stale_inputs(self):
+        absent = self.root / "absent-work"
+        argv = ["cache", "--romfs", str(self.romfs), "--exefs", str(self.exefs), "--work", str(absent),
+                "--translator", str(self.translator), "--out", str(self.out), "--plan", "--json"]
+        with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            cache.main()
+        plan = json.loads(stdout.getvalue())
+        self.assertFalse(plan["up_to_date"])
+        self.assertIn("pack missing or its header is invalid", plan["reasons"])
+        self.assertFalse(absent.exists())
+        self.assertFalse(self.out.parent.exists())
+        self.assertEqual((self.extracts, self.translates), (0, 0))
+        self.build()
+        argv[argv.index(str(absent))] = str(self.work)
+        with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            cache.main()
+        plan = json.loads(stdout.getvalue())
+        self.assertTrue(plan["up_to_date"])
+        self.assertTrue(plan["reuse_jobs"])
+        self.translator.write_bytes(b"new translator")
+        with patch.object(sys, "argv", [*argv, "--clean"]), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            cache.main()
+        plan = json.loads(stdout.getvalue())
+        self.assertEqual(plan["reasons"], ["translator changed"])
+        self.assertTrue(plan["jobs_cached"])
+        self.assertFalse(plan["reuse_jobs"])
+        self.assertEqual((self.extracts, self.translates), (1, 1))
+
+    def test_force_rebuild_reuses_compatible_jobs(self):
+        self.build()
+        self.args.force = True
+        self.build()
+        self.assertEqual((self.extracts, self.translates), (1, 2))
+
+    def test_stamp_publication_failure_restores_pack(self):
+        self.build()
+        stamp = self.out.with_suffix(".pack.stamp")
+        old = self.out.read_bytes(), stamp.read_bytes(), self.out.stat().st_mtime_ns
+        self.args.force = True
+        replace = Path.replace
+
+        def fail_stamp(path, target):
+            if path.name == "stamp.json":
+                raise OSError("test failed to publish stamp")
+            return replace(path, target)
+
+        with patch.object(Path, "replace", fail_stamp), self.assertRaisesRegex(OSError, "test failed"):
+            self.build()
+        self.assertEqual(old, (self.out.read_bytes(), stamp.read_bytes(), self.out.stat().st_mtime_ns))
+        self.assertFalse(list(self.out.parent.glob(".shader-pack-*")))
 
 
 if __name__ == "__main__":

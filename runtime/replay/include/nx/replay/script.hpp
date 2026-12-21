@@ -75,6 +75,8 @@ struct Script {
 // False with "line N: why" in `error` at the first line that isn't one.
 bool parse_script(std::string_view text, Script& out, std::string& error);
 bool load_script(const std::filesystem::path& file, Script& out, std::string& error);
+// Marks and screenshot names use letters, digits, underscores, hyphens and periods.
+bool valid_script_name(std::string_view name);
 
 // A time: frames ("120") or seconds ("2.5s", 150 frames). False if it isn't one.
 bool parse_time(std::string_view text, uint64_t& frames);
@@ -85,7 +87,13 @@ struct FrameSet {
     std::vector<std::pair<uint64_t, uint64_t>> ranges;  // inclusive
     std::vector<uint64_t> every;
     bool contains(uint64_t frame) const;
+    // Call after the last edit to use the sorted lookup for repeated selection.
+    void normalize();
+    bool contains_normalized(uint64_t frame) const;
     bool empty() const { return !all && ranges.empty() && every.empty(); }
+
+private:
+    bool matches_interval(uint64_t frame) const;
 };
 bool parse_frames(std::string_view text, FrameSet& out, std::string& error);
 

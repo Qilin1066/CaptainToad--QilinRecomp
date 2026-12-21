@@ -12,6 +12,8 @@ From source, playing takes five steps, each once: [build](#building), [extract y
 
 **What to choose:** the folder holding your NSP files (the game, its 1.3.0 update, any add-on content) with your own console's `prod.keys` (and `title.keys` for eShop copies) in it or in a `keys` folder inside it; or a folder you extracted the game into (`exefs/` and `romfs/`). A single NSP file or an XCI cartridge image isn't read. Nothing is uploaded, and nothing written holds your keys.
 
+For an extracted collection, you can select a parent folder with one complete 1.3.0 build immediately inside it, such as `extracted/v196608/`. Keep that build's `exefs/` and updated `romfs/` together. The launcher reads extracted add-ons in `aoc/` from either the build folder or the selected collection folder. If both contain the same add-on, the build folder takes precedence. You can also select the build's `exefs/` folder directly when `romfs/` sits beside it.
+
 **Make one from your own console:** dump the game and its 1.3.0 update as NSP files, with your console's keys, as [Game files](#game-files) says.
 
 **Check your files:** the NSPs' own records of the game's title ID and the update's title ID and version (v196608), with their content keys; for an extracted folder, the ExeFS `main`'s build ID `8f75c9b8b7ff69d96d6fbd6533a5930120985b2d`, its `sdk` and the `romfs` folder. `qilin identify <folder> --json` checks them (the launcher runs it when you choose the folder) and prints `This is Captain Toad: Treasure Tracker with its 1.3.0 update: the right files.` (for an extracted folder, `This is Captain Toad: Treasure Tracker 1.3.0, extracted: the right files.`). Another title is named with its title ID and version ("This folder's NSP files aren't Captain Toad: Treasure Tracker (they are title … version …)").
@@ -95,6 +97,7 @@ cmake --build build --parallel --target captaintoad
 ## Shader pack
 
 The game's shaders are translated to SPIR-V ahead of time, into `shaders.pack` in the game folder, beside `exefs` (it is your game's data too). Without it the game runs but draws nothing, and says so when it starts.
+To keep the pack elsewhere, add `shaders = path/to/shaders.pack` to `layout.txt`. Relative paths start at the game folder.
 
 ```sh
 python tools/gpu/build_shader_cache.py --romfs <game folder>/romfs --exefs <game folder>/exefs \
@@ -115,9 +118,32 @@ The translator is a program of its own, built on .NET, but running it needs no .
 build/captaintoad --game <game folder>
 ```
 
-`--game` is the folder with `layout.txt`. F1 or Esc (a controller's Back + Start) opens the settings menu, F11 or Alt+Enter switches full screen, F3 shows the frame times. The first start builds the graphics pipelines as the game first draws them, with some stutter; later starts build the ones recorded before the game draws.
+`--game` is the folder with `layout.txt`. Run `captaintoad --check-layout <folder>` to check the layout and report whether the shader pack is present. Add `--check-modules` to verify the ExeFS module headers and segment ranges, `--check-add-ons` to check listed add-on folders, or `--require-shaders` to require a readable, nonempty shader pack index. Run `captaintoad --version` to print the build. F1 or Esc (a controller's Back + Start) opens settings and pauses gameplay. F11 or Alt+Enter switches full screen, F3 shows the frame times, and F9 saves a PNG of the current game image in the data folder's `screenshots/` directory. The first start builds graphics pipelines as the game draws, which can cause stutter. Later starts build the recorded pipelines before the game draws.
+Use `--check-shader-pack <file> --records --json` to inspect shader records, stage counts, and malformed record offsets without initializing Vulkan.
+When building a pack, use `build_shader_cache.py --plan --json` with the usual paths to check its cache status without
+downloading tools or writing files. Use `--force` to retranslate a current pack while reusing its extracted jobs.
 
-On the menu's **Controls** page, **Add** on a Switch button's row and then a key or a controller button binds it (Esc cancels); click a binding to remove it, and the **Defaults** buttons bring back the default controls. They are saved in `captaintoad.ini`.
+Add `--json` to `--check-layout` for a machine-readable report with resolved paths, shader pack details, and per-module
+and per-add-on results. An individual result has a null validity field when its optional check was skipped.
+Add `--inventory` for file counts and sizes under ExeFS, RomFS, and listed add-ons. The scan counts redirected
+entries without following them. Repeat `--require-resource <relative RomFS path>` to verify specific files.
+
+On the menu's **Controls** page, choose **Add** on a Switch button's row and press a key or controller button to bind it. Esc cancels. Click a binding to remove it. Use **Reset** on a row to restore one control's defaults, or **Defaults** to restore all controls. **Stick dead zone** adjusts how much movement near the centre is ignored. **Circular stick response** applies the same threshold in every direction. These settings are saved in `captaintoad.ini`.
+Filter the binding table by control, key, or controller input, or choose **Unbound controls only**.
+Use `--list-controls` to inspect default bindings from a terminal. Pass `--settings <file or profile>`
+for custom bindings, `--unbound` to find unused controls, or `--require <control>` to check a required binding.
+Use `--search <words>` for names and labels, `--kind key|pad` for one input type, or `--input <binding>` to find which controls use a key or button.
+Use `--shared` to list inputs assigned to several controls and `--reject-shared` to make a shared assignment fail the check.
+Use `--export-bindings <source> <new-file>` to copy only the button and key mappings. Launch with
+`--bindings <file or folder>` or set `TOAD_BINDINGS` to use another set of mappings for one run.
+
+Under **Controls → Camera**, adjust the camera stick's sensitivity or invert either camera axis. Inversion applies to both the stick and mouse camera. You can require the middle mouse button for camera movement while using the pointer. Changes take effect while playing.
+
+On the **Display** page, **Menu and overlay size** adjusts the settings text, hints, and frame-time overlay from 75% to 200%. It follows the display's text scaling and takes effect while the menu is open.
+The F3 overlay also shows 95th and 99th percentile frame times, average changes between consecutive intervals,
+and how often presentation exceeds the configured frame cap's time budget.
+
+Enable **Pause when the game window loses focus** on the **Display** page to pause gameplay and sound while switching away.
 
 In F1, tick **Original** to compare the original picture with your current display settings. Untick it to restore your settings. Display options that take effect at launch, including FSR 3, stay active during the comparison.
 
@@ -137,11 +163,56 @@ Saves, settings and the log are kept in the data folder:
 
 - `captaintoad.ini`: the settings, written with their defaults and a comment on each at the first start. The menu saves to it; any text editor works too, and deleting it brings back the defaults.
 - `save/GameData.bin`: the save. At the first start, a save of this game found in a Switch emulator's folders is offered to bring in (copied; the emulator's is only read). Details: [`docs/dlc.md`](docs/dlc.md).
+- To restore a backup, open **Import save** in settings and select a local backup or choose its file. The game queues the import and backs up the current save at the next launch. Use `captaintoad --check-save <file or folder>` to check a save before importing it.
+- `--check-save` reports the validated save version and sizes. Use `--compare-saves <first> <second>` to compare files or folders. The command reports the first changed byte in the declared data and returns 1 when that data differs. A difference in padding alone returns 0. Both commands accept `--json`.
+  Add `--details <count>` to list the first changed ranges. JSON includes counts, header differences, and padding sizes.
+- Use `captaintoad --queue-save <file> --data-dir <folder>` to queue the same import from a terminal while the game is closed.
+  Add `--if-empty` to preserve a queued or incomplete import. Queue, cancel, backup, and export commands accept `--json`.
+- Use `--save-queue-status --data-dir <folder>` to inspect the queue and `--cancel-queued-save --data-dir <folder>` to clear it.
+- Use `--backup-save --data-dir <folder>` to copy the current save while the game is closed. `--list-save-backups --data-dir <folder>` prints save file paths that can be passed to `--queue-save`.
+  Use `--restore-save-backup <latest|name|label> --data-dir <folder>` to queue a local copy for the next start.
+- Add `--label "Before chapter 2"` to name a manual backup for easier identification in the import menu.
+- Use `--export-save <new-file> --data-dir <folder>` to copy the validated committed save to another location while the game is closed. An existing export is preserved.
+- Use `--profile-status <folder> [--json]` to inspect settings, the committed save, the import queue, and backup counts without starting the game.
+- Add `--json` to `--save-queue-status` for the queue state or to `--list-save-backups` for file paths, sizes, and validation results.
 - `captaintoad.log`: what the last run did, after a first line naming the build (`Captain Toad: Treasure Tracker QilinRecomp <version> (Windows x86-64)`). Send it when reporting a problem.
 - `pipelines/`: the graphics pipelines' cache, for this graphics card and driver.
 - `fonts/` (made by you, if wanted): the console's shared fonts, for text the computer's own fonts lack. `shared_<type>.ttf` (or `.otf`, or the console's own `.bfttf` file names) for one font type, `shared.ttf` for all; `TOAD_SHARED_FONT=<file>` names one too. Without them the game's text uses the computer's fonts (Arial, Segoe UI; Malgun Gothic for Korean on Windows), and the log's `pl:` lines say which.
 
-For one run, without changing the file, the command line can say `--fullscreen` or `--windowed`, `--docked` or `--handheld`, `--fps <30, 60, 120, 144, 240 or unlocked>`, `--interpolate` or `--no-interpolate`, `--aspect <16:9, 16:10, 21:9, 32:9 or auto>` (`auto`, or `window`: the window's own shape), `--scale <percent>`, `--volume <0 to 100>`, `--stereo` or `--surround`, `--hud <edges or centre>`, `--shadows <100, 200 or 400>`, `--language <code>` (`auto` for the computer's display language, or one of `en-US`, `en-GB`, `fr`, `fr-CA`, `de`, `it`, `es`, `es-419`, `nl`, `pt`, `pt-BR`, `ru`, `ko`, `zh-Hans`, `zh-Hant`, `ja`; the region follows the language); and the environment `TOAD_HANDHELD` (1 or 0; on/off, true/false and yes/no too), `TOAD_FPS`, `TOAD_INTERPOLATE`, `TOAD_ASPECT`, `TOAD_SCALE`, `TOAD_VOLUME`, `TOAD_CHANNELS`, `TOAD_HUD`, `TOAD_SHADOWS` and `TOAD_LANGUAGE`, the same values. The command line's win. Testing without a player: [`docs/testing.md`](docs/testing.md).
+For one run, without changing the file, the command line can say `--fullscreen` or `--windowed`, `--docked` or `--handheld`, `--fps <30, 60, 120, 144, 240 or unlocked>`, `--interpolate` or `--no-interpolate`, `--aspect <16:9, 16:10, 21:9, 32:9 or auto>` (`auto`, or `window`: the window's own shape), `--scale <percent>`, `--volume <0 to 100>`, `--stereo`, `--surround` or `--channels <2|6>`, `--hud <edges or centre>`, `--shadows <100, 200 or 400>`, `--language <code>` (`auto` for the computer's display language, or one of `en-US`, `en-GB`, `fr`, `fr-CA`, `de`, `it`, `es`, `es-419`, `nl`, `pt`, `pt-BR`, `ru`, `ko`, `zh-Hans`, `zh-Hant`, `ja`; the region follows the language); and the environment `TOAD_HANDHELD` (1 or 0; on/off, true/false and yes/no too), `TOAD_FPS`, `TOAD_INTERPOLATE`, `TOAD_ASPECT`, `TOAD_SCALE`, `TOAD_VOLUME`, `TOAD_CHANNELS`, `TOAD_HUD`, `TOAD_SHADOWS` and `TOAD_LANGUAGE`, the same values. The command line's win. Testing without a player: [`docs/testing.md`](docs/testing.md).
+
+Use `--window-size 1280x720` to set the window or headless capture size for one run. It takes precedence over `TOAD_WINDOW`.
+Use `--screenshot-dir <folder>` to save F9 screenshots in a different folder.
+On desktop and hostless builds, launch with `--data-dir <folder>` to keep saves, settings and logs in a separate folder.
+The argument takes precedence over `TOAD_SAVE_DIR` and `QILIN_SAVE_DIR`.
+Run `--print-data-folder --json` to see the selected folder, its source, and the expected locations for settings,
+save data, logs, screenshots, and pipeline caches without creating the folder.
+Use `--monitor "Display name"`, `--gpu "Graphics device name"`, or `--sound-device "Playback device name"` to select a
+device for one run. Enter the name shown in settings, or use `auto` for the default selection.
+Run `captaintoad --list-devices monitor`, `--list-devices gpu`, or `--list-devices sound` to list names without opening a game.
+Use `--list-devices controller --json` to see mapped and unmapped controllers, vendor and product IDs, and
+available motion, touchpad, and rumble capabilities.
+Monitor JSON identifies the active video driver and primary display. It lists display bounds,
+usable bounds, content scale, and the current and desktop display modes.
+Add `--require <name>` to check a specific device. Monitor and sound inventories also accept
+`--require-driver <name>`. Sound checks can require a sample rate and channel count, and controller checks
+can require mapped input, rumble, motion sensors, or a touchpad.
+Use `--check-settings <file or profile>` to find settings errors without opening the game.
+`--normalize-settings <source> <new-file>` migrates a copy to the current format. Add `--recover`
+to keep valid settings and use defaults for invalid ones. `--compare-settings <left> <right>`
+shows differences in loaded values and accepts repeatable `--section` filters. All three accept `--json`.
+Use `--show-settings --settings <file or profile> --json -- <runtime options>` to preview effective values
+and see which environment variable or command-line argument supplied each override. Use `--changed` to
+display only differences from the profile, `--no-env` to ignore environment overrides, or `--ini` to emit all
+effective settings as an INI file on standard output.
+Use `--merge-settings <base> <new-file> --patch <file>` to apply only the settings present in a patch.
+Repeat `--patch` to apply files in order. Add `--dry-run --json` to list the fields that would change.
+Sound-device JSON lists the SDL audio driver, the system's current default, and the reported sample rate,
+channel count, and period size for each output. Outputs with identical names receive numbered choices
+in the listing and settings menu. Their numbering follows the current enumeration order.
+Use the numbered name when the GPU inventory lists multiple adapters with the same driver name. Add `--json` for machine-readable results.
+Use `--vsync` or `--no-vsync`, `--pause-unfocused` or `--no-pause-unfocused`, and `--sound-latency <10-200>` for one launch.
+Their environment equivalents are `TOAD_VSYNC`, `TOAD_PAUSE_UNFOCUSED`, and `TOAD_SOUND_LATENCY`. Sound latency is in milliseconds.
 
 ## Android
 

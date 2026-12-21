@@ -11,7 +11,6 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
-#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -79,40 +78,32 @@ thread_local CPU* t_cpu = nullptr;  // the pump thread's context, for the event 
 // TOAD_AUDIO_CAPTURE=<file.wav>: the final mix as the pump hands it to the output, every frame, also when no device
 // plays it (a headless replay). Opened at the first frame (its rate and channels), closed at exit.
 std::mutex g_capture_lock;
-WavWriter* g_capture = nullptr;
+WavWriter g_capture;
+std::filesystem::path g_capture_path;
 bool g_capture_tried = false;
-
-void close_capture() {
-    std::lock_guard lk(g_capture_lock);
-    if (g_capture) g_capture->close();
-}
 
 void capture(const int16_t* pcm, size_t frames, int channels, unsigned rate) {
     std::lock_guard lk(g_capture_lock);
     if (!g_capture_tried) {
         g_capture_tried = true;
-        const auto path = qilin::rt::environment_path("TOAD_AUDIO_CAPTURE");
+        const auto path = g_capture_path.empty() ? qilin::rt::environment_path("TOAD_AUDIO_CAPTURE") : g_capture_path;
         if (!path.empty()) {
             const std::string display = qilin::utf8_path(path);
-            static WavWriter writer;  // never destroyed before close_capture runs
-            if (writer.open(path, rate, channels)) {
-                g_capture = &writer;
-                std::atexit(close_capture);
+            if (g_capture.open(path, rate, channels)) {
                 nx::log("audio: capturing the final mix to %s (%u Hz, %d channels)", display.c_str(), rate, channels);
             } else {
                 nx::log("audio: TOAD_AUDIO_CAPTURE: can't write %s", display.c_str());
             }
         }
     }
-    if (!g_capture || !g_capture->is_open()) return;
-    if (g_capture->rate() == rate && g_capture->channels() == channels) {
-        g_capture->write(pcm, frames);
-    } else {  // (a WAV has one format: said once, or the file just ended early with no reason given)
-        static bool said = false;
-        if (!said)
-            nx::log("audio: TOAD_AUDIO_CAPTURE stopped: the output is now %u Hz, %d channels (the file's: %u Hz, %d)",
-                    rate, channels, g_capture->rate(), g_capture->channels());
-        said = true;
+    if (!g_capture.is_open()) return;
+    if (g_capture.rate() == rate && g_capture.channels() == channels) {
+        if (!g_capture.write(pcm, frames))
+            nx::log("audio: TOAD_AUDIO_CAPTURE stopped: couldn't write the complete mix to the WAV file");
+    } else {
+        nx::log("audio: TOAD_AUDIO_CAPTURE stopped: the output is now %u Hz, %d channels (the file's: %u Hz, %d)",
+                rate, channels, g_capture.rate(), g_capture.channels());
+        if (!g_capture.close()) nx::log("audio: TOAD_AUDIO_CAPTURE: couldn't finalize the WAV file");
     }
 }
 
@@ -120,17 +111,18 @@ void capture(const int16_t* pcm, size_t frames, int channels, unsigned rate) {
 // each with the pump's frame count, to see what the game queues and when.
 constexpr int kTraceLines = 4000;
 std::atomic<uint64_t> g_frames{0};
-std::atomic<int> g_trace_left{-1};
+std::atomic<int>& trace_left() {
+    static std::atomic<int> left{qilin::rt::env_switch("TOAD_AUDIO_TRACE") ? kTraceLines : 0};
+    return left;
+}
 
 bool tracing() {
-    int left = g_trace_left.load(std::memory_order_relaxed);
-    if (left < 0) {
-        left = qilin::rt::env_switch("TOAD_AUDIO_TRACE") ? kTraceLines : 0;
-        g_trace_left.store(left, std::memory_order_relaxed);
+    auto& remaining = trace_left();
+    int left = remaining.load(std::memory_order_relaxed);
+    while (left > 0) {
+        if (remaining.compare_exchange_weak(left, left - 1, std::memory_order_relaxed)) return true;
     }
-    if (left == 0) return false;
-    g_trace_left.fetch_sub(1, std::memory_order_relaxed);
-    return true;
+    return false;
 }
 unsigned long long frames_now() { return static_cast<unsigned long long>(g_frames.load(std::memory_order_relaxed)); }
 
@@ -399,7 +391,7 @@ void hAppendWaveBuffer(CPU& c) {
     // A full queue: the game tries the same buffer again each frame; the trace shows the first try only.
     static thread_local std::map<uint64_t, uint64_t> refused;  // voice -> the buffer last refused
     bool again = false;
-    const bool watching = b && g_trace_left.load(std::memory_order_relaxed) != 0;
+    const bool watching = b && trace_left().load(std::memory_order_relaxed) != 0;
     if (watching && !ok) {
         auto [it, fresh] = refused.try_emplace(c.x[0], b->buffer);
         again = !fresh && it->second == b->buffer;
@@ -433,7 +425,7 @@ void hSetVoiceMixVolumeSub(CPU& c) { SetVoiceMixVolume(p<VoiceType>(c.x[0]), p<S
 void hSetVoiceVolume(CPU& c) { SetVoiceVolume(p<VoiceType>(c.x[0]), f(c, 0)); }
 void hSetVoicePitch(CPU& c) {
     static thread_local std::map<uint64_t, float> last;  // the trace: changes only
-    if (g_trace_left.load(std::memory_order_relaxed) != 0) {
+    if (trace_left().load(std::memory_order_relaxed) != 0) {
         auto [it, fresh] = last.try_emplace(c.x[0], f(c, 0));
         if ((fresh || std::fabs(it->second - f(c, 0)) > 1e-4f) && tracing())
             nx::log("audio trace: f=%llu pitch voice %llx %.6f", frames_now(), static_cast<unsigned long long>(c.x[0]),
@@ -522,6 +514,14 @@ void hPerformanceInfoGetTotalProcessingTime(CPU& c) {
 
 }  // namespace
 
+void set_capture_path(std::filesystem::path path) { g_capture_path = std::move(path); }
+
+void finish_capture() {
+    std::lock_guard lk(g_capture_lock);
+    g_capture_tried = true;
+    if (!g_capture.close()) nx::log("audio: TOAD_AUDIO_CAPTURE: couldn't finalize the WAV file");
+}
+
 void set_output(FramePump::Output output) {
     std::lock_guard lk(g_lock);
     g_output = std::move(output);
@@ -531,6 +531,7 @@ void set_pace(FramePump::Pace pace) { pump().set_pace(std::move(pace)); }
 void set_guest_timed(bool on) { g_guest_timed.store(on); }
 
 void set_lead(std::chrono::milliseconds lead) { pump().set_lead(lead); }
+void set_paused(bool paused) { pump().set_paused(paused); }
 
 // The 80 imports, by their mangled names in main's import table.
 NX_HLE("__toad_audio_pump", pump_thread);

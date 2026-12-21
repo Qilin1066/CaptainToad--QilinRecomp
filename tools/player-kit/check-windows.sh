@@ -9,26 +9,37 @@ set -eu
 unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# -eq 3 ] || { echo "usage: tools/player-kit/check-windows.sh <game> <download.zip> <version>" >&2; exit 2; }
 game=$1
-zip=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 version=$3
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/package-path.sh"
+zip=$(package_path "$2")
 . "$here/games.sh"
 fail() { echo "check-windows: $*" >&2; exit 1; }
+[ -f "$zip" ] || fail "no download archive at $zip"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
 unzip -q "$zip" -d "$scratch/unpacked"
 top="$scratch/unpacked/$PACKAGE"
-[ -d "$top" ] || fail "the zip holds no $PACKAGE folder"
+[ -d "$top" ] && [ ! -L "$top" ] || fail "the zip holds no $PACKAGE folder"
+for entry in "$scratch/unpacked/"* "$scratch/unpacked/".[!.]* "$scratch/unpacked/"..?*; do
+    if [ -e "$entry" ] || [ -L "$entry" ]; then
+        [ "$entry" = "$top" ] || fail "unexpected archive entry: ${entry##*/}"
+    fi
+done
 # The lifter's packages are Windows wheels in the kit's Python.
-ls "$top"/kit/python/Lib/site-packages/capstone/lib/*.dll > /dev/null 2>&1 || ls "$top"/kit/python/Lib/site-packages/capstone/*.dll > /dev/null 2>&1 ||
-    fail "the kit's Python has no capstone for Windows"
-ls "$top"/kit/python/Lib/site-packages/lz4/_version*.pyd > /dev/null 2>&1 || ls "$top"/kit/python/Lib/site-packages/lz4/block/*.pyd > /dev/null 2>&1 ||
-    fail "the kit's Python has no lz4 for Windows"
+has_file() {
+    for file do [ ! -s "$file" ] || return 0; done
+    return 1
+}
+sites="$top/kit/python/Lib/site-packages"
+has_file "$sites"/capstone/lib/*.dll "$sites"/capstone/*.dll || fail "the kit's Python has no capstone for Windows"
+has_file "$sites"/lz4/_version*.pyd || fail "the kit's Python has no lz4 version module for Windows"
+has_file "$sites"/lz4/block/_block*.pyd || fail "the kit's Python has no lz4 block module for Windows"
 for f in "Play $TITLE.exe" README.txt kit/qilin.exe "kit/lib/lib${game}_kit.a" kit/lib/icon.o \
          kit/build-flags.txt kit/game.txt kit/files.txt kit/VERSION kit/toolchain/bin/x86_64-w64-mingw32-clang++.exe \
          "LICENSES/$PACKAGE/LICENSE.txt" LICENSES/SDL3/LICENSE.txt "LICENSES/Dear ImGui/LICENSE.txt" \
-         LICENSES/volk/LICENSE.md "LICENSES/AMD FidelityFX FSR 1/LICENSE.txt" LICENSES/SMAA/LICENSE.txt \
+         LICENSES/volk/LICENSE.md "LICENSES/AMD FidelityFX FSR 1/LICENSE.txt" "LICENSES/AMD FidelityFX FSR 3/LICENSE.txt" LICENSES/SMAA/LICENSE.txt \
          kit/python/python.exe kit/lift/recomp/__main__.py kit/lift/v130_dispatched.txt \
          kit/bin/shader_xlate.exe kit/gpu/build_shader_cache.py kit/gpu/shader_archives.py kit/switch/nso_info.py; do
     [ -f "$top/$f" ] || fail "missing: $f"

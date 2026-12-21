@@ -22,6 +22,7 @@ void set_address_resolver(const uint8_t* (*)(uint64_t)) {}
 void set_window_origin(uint32_t) {}
 void set_depth_mode(uint32_t) {}
 void submit(std::span<const std::shared_ptr<const CommandList>>) {}
+void submit(std::vector<std::shared_ptr<const CommandList>>&&) {}
 void present(TextureId, uint64_t) { ++g_presented; }
 void set_present_at_flip(bool) {}
 void flipped(uint64_t) {}
@@ -29,7 +30,10 @@ void finish() {}
 uint64_t fence() { return 0; }
 void finish_to(uint64_t) {}
 uint64_t presented() { return g_presented.load(); }
-void attach(qilin::host::Display&) {}
+PresentStatus last_present() { return {presented(), false}; }
+Screenshot screenshot() { return {}; }
+void break_timing_interval() {}
+void attach(qilin::host::Display&, std::string_view) {}
 void pump() {}
 void set_frames_ahead(uint32_t) {}
 void pump_wait(uint32_t) {}

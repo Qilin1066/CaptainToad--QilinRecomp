@@ -86,6 +86,7 @@ int main() {
     s.field_of_view = 120;
     s.hud = Hud::centre, s.shadow_resolution = 200;
     s.mouse_camera = true, s.mouse_sensitivity = 200;
+    s.camera_stick_sensitivity = 125, s.invert_camera_y = true;
     s.mode = Mode::docked;
     s.stick_pointer = false, s.pointer_toggle = kCtlMinus, s.pointer_touch = kCtlZR, s.pointer_speed = 150;
     s.mouse_gyro = false, s.gyro_sensitivity = 40;
@@ -103,6 +104,8 @@ int main() {
     check(near(g_game.fov_scale, 1.2), "field of view 120%");
     check(g_game.hud == nx::game::HudPlace::centre && g_game.shadow_scale == 2, "HUD centred, shadows twice");
     check(g_game.mouse_camera && near(g_game.mouse_counts_full, 20.0), "mouse camera at 200%");
+    check(near(g_game.camera_stick_gain, 1.25) && !g_game.invert_camera_x && g_game.invert_camera_y,
+          "camera sensitivity and inversion reach the engine independently");
     check(g_game.fast_forward, "fast forward left as the engine had it");
 
     check(g_hid_sets == 1, "the input library is told once");
@@ -120,6 +123,15 @@ int main() {
     check(host_calls == 1 && host_seen == s, "the window's hook");
 
     check(outputs.empty(), "the sound output isn't reopened at the start (the program opens it)");
+    set_focused(false);
+    set_focused(true);
+    check(volumes.size() == 1, "without mute-on-focus-loss, focus events leave the volume alone");
+    Settings startup_only = s;
+    startup_only.channels = Channels::stereo;
+    startup_only.language = "ja";
+    apply_settings(startup_only, Apply::change);
+    check(g_game_sets == 1 && g_hid_sets == 1 && host_calls == 1 && volumes.size() == 1,
+          "a change limited to restart-only settings has no live side effects");
 
     // ---- a change: live settings go out (the mode too: the console undocked), the channels wait
     Settings c = s;
@@ -176,6 +188,8 @@ int main() {
     // Known, the frame buffer is the picture's size times the factor: auto is the display's own (x1 of 1440 lines).
     check(g_game.picture_height == 1440 && near(g_game.render_scale, 1.0), "the picture's lines, auto: x1");
     check(g_game.whole_factor == (w.scaling == qilin::host::Scaling::integer), "whole factors for integer scaling");
+    set_window(3440, 1440);
+    check(g_game_sets == sets + 1, "duplicate window dimensions don't repeat the resize");
     set_window(0, 0);
     check(g_game_sets == sets + 1 && g_game.picture_height == 1440, "a minimised window changes nothing");
     w.aspect = Aspect::r16_9;
@@ -192,6 +206,8 @@ int main() {
     const int before_largest = g_game_sets;
     set_largest_image(8192);
     check(g_game_sets == before_largest + 1 && g_game.largest_image == 8192, "the card's largest image reaches the engine");
+    set_largest_image(8192);
+    check(g_game_sets == before_largest + 1, "the same graphics limit doesn't reapply the settings");
     apply_settings(w, Apply::change);
     check(g_game.largest_image == 8192, "and stays with later settings");
     w.internal_scale = 100;

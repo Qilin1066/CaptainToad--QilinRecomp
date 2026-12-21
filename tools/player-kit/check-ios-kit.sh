@@ -12,15 +12,21 @@
 # window and draw with MoltenVK.
 set -eu
 unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
+[ $# -ge 2 ] && [ $# -le 3 ] || { echo "usage: tools/player-kit/check-ios-kit.sh <game> <ios-kit> [<simulator ios-kit>]" >&2; exit 2; }
 game=$1
-kit=$(cd "$2" && pwd)
-sim=
-[ $# -ge 3 ] && sim=$(cd "$3" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/package-path.sh"
+fail() { echo "check-ios-kit: $*" >&2; exit 1; }
+kit=$(package_path "$2")
+[ -d "$kit" ] || fail "no device kit at $kit"
+sim=
+if [ $# -eq 3 ]; then
+    sim=$(package_path "$3")
+    [ -d "$sim" ] || fail "no simulator kit at $sim"
+fi
 . "$here/games.sh"
 . "$here/smoke-flags.sh"
 EXE=${EXE%.exe}
-fail() { echo "check-ios-kit: $*" >&2; exit 1; }
 scratch=$(mktemp -d)
 udid=
 booted_here=false

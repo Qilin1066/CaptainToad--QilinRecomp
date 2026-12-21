@@ -1,8 +1,10 @@
 // FrameTimes (averages, lows, the rolling window), the sound queue's steering,
 // and the retrace rate chosen for a display.
+#include "qilin/host/display_names.hpp"
 #include "qilin/host/frame_times.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/host/pacing.hpp"
+#include "qilin/host/refresh_rate.hpp"
 #include "qilin/host/viewport.hpp"
 
 #include <cmath>
@@ -26,6 +28,16 @@ static bool near(double a, double b) { return std::fabs(a - b) < 1e-3; }
 int main() {
     {
         using namespace qilin::host;
+        std::vector<std::string> names{"Monitor", "Monitor", "Monitor (2)", "Monitor", "", "Display", "Display (2)"};
+        number_display_names(names);
+        check(names == std::vector<std::string>{"Monitor", "Monitor (3)", "Monitor (2)", "Monitor (4)",
+                                                 "Display", "Display (3)", "Display (2)"},
+              "nameless and duplicate displays have unique selectable names");
+        std::vector<std::string> graphics{"GPU", "GPU", "GPU (2)", "", "Graphics device", ""};
+        number_display_names(graphics, "Graphics device");
+        check(graphics == std::vector<std::string>{"GPU", "GPU (3)", "GPU (2)", "Graphics device",
+                                                   "Graphics device (2)", "Graphics device (3)"},
+              "duplicate graphics devices get unique labels without hiding literal driver names");
         const auto centre = picture_viewport(8, 8, 0.55f, 0);
         check(centre.x == 2 && centre.y == 0 && centre.w == 4 && centre.h == 8,
               "the rounded picture is centered on whole pixels");
@@ -66,6 +78,18 @@ int main() {
     check(near(s.low1_fps, 20.0), "1% low");
     check(near(s.low01_fps, 20.0), "0.1% low");
     check(near(s.worst_ms, 50.0), "worst");
+    check(s.p95_ms == 16.0 && s.p99_ms == 16.0, "frame time percentiles use nearest ranks");
+    check(t.summary(20.0).over_budget == 10 && t.summary(50.0).over_budget == 0 &&
+              t.summary(20.0).over_budget == 10 && t.summary().over_budget == 0,
+          "changing the frame budget refreshes the count and equality stays within budget");
+
+    t.clear();
+    for (int i = 0; i < 990; ++i) t.add(16.0);
+    for (int i = 0; i < 9; ++i) t.add(20.0);
+    t.add(100.0);
+    s = t.summary();
+    check(near(s.low01_fps, 10.0) && near(s.low1_fps, 10000.0 / 280.0) && near(s.worst_ms, 100.0),
+          "two different sets of slow frames give their own lows");
 
     // Histories at both ends of the refresh-rate range cover the same playing time.
     t.clear();
@@ -86,6 +110,31 @@ int main() {
     for (size_t i = 0; i < FrameTimes::kWindow + 4; ++i) t.add(0.5);
     check(t.summary().frames == FrameTimes::kWindow && near(t.summary().fps, 2000.0),
           "unlimited rendering still has a fixed sample cap");
+    t.clear();
+    for (size_t i = 0; i < FrameTimes::kWindow - 1; ++i) t.add(0.5);
+    t.add(0.75);
+    t.add(1);
+    t.add(1.25);
+    check(t.recent(4) == std::vector<float>{0.5f, 0.75f, 1.0f, 1.25f},
+          "recent keeps its order across both spans of a wrapped timing ring");
+
+    t.clear();
+    for (size_t i = 0; i < FrameTimes::kWindow + 127; ++i)
+        t.add(0.5 + double((i * 317) % 32) / 64.0);
+    auto sorted = t.recent(FrameTimes::kWindow);
+    std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+    const auto rate_of = [&](size_t count) {
+        double taken = 0;
+        for (size_t i = 0; i < count; ++i) taken += sorted[i];
+        return double(count) * 1000.0 / taken;
+    };
+    s = t.summary();
+    check(s.frames == FrameTimes::kWindow && near(s.low1_fps, rate_of(s.frames / 100)) &&
+              near(s.low01_fps, rate_of(s.frames / 1000)) && s.worst_ms == sorted.front(),
+          "a wrapped timing window with repeated values agrees with the fully sorted reference");
+    check(s.p95_ms == sorted[s.frames / 20] && s.p99_ms == sorted[s.frames / 100] &&
+              s.changes == FrameTimes::kWindow - 1,
+          "wrapped frame percentiles and adjacent interval counts agree with the reference");
 
     // One bad frame in a few: the 0.1% low takes at least one frame.
     t.clear();
@@ -103,6 +152,14 @@ int main() {
           "the graph fills caller-owned storage, oldest first");
     t.clear();
     check(t.recent(graph).empty(), "an empty timing window leaves the graph empty");
+    t.add(10);
+    t.add(12);
+    t.break_sequence();
+    t.add(24);
+    t.add(29);
+    s = t.summary(16.67);
+    check(s.changes == 2 && near(s.mean_change_ms, 3.5) && near(s.worst_change_ms, 5) && s.over_budget == 2,
+          "pause boundaries omit cross-sequence jitter while keeping legitimate frame intervals");
 
     // The sound queue's steering: on target plays at 1x; over plays faster,
     // under slower; never beyond 0.5%.
@@ -137,6 +194,14 @@ int main() {
         check(wrap.pull(result.data(), 6, missed) == 6 &&
               std::equal(result.begin(), result.begin() + 12, distinct + 12),
               "wrapped audio keeps both channels and FIFO order");
+        wrap.clear();
+        wrap.push(distinct, 3);
+        check(wrap.push(nullptr, 4) == 4 && wrap.push(distinct, std::numeric_limits<size_t>::max()) ==
+              std::numeric_limits<size_t>::max() && wrap.size() == 3,
+              "invalid audio batches leave queued frames intact");
+        check(wrap.push(distinct + 6, 9) == 8 && wrap.pull(result.data(), 4, missed) == 4 &&
+              std::equal(result.begin(), result.begin() + 8, distinct + 16),
+              "overflow retains the newest complete stereo frames");
         AudioQueue q(40, 80);
         std::vector<int16_t> in(400), out(400);
         for (size_t i = 0; i < in.size(); ++i) in[i] = static_cast<int16_t>(i);
@@ -206,6 +271,15 @@ int main() {
         check(free_running(retrace_rate(144, 1, true, true)) && free_running(retrace_rate(60, 1, true, true)),
               "a variable-refresh display follows the game: the console's own rate");
         check(free_running(retrace_rate(60, 0, true, false)), "a refresh with no denominator is no refresh");
+        using qilin::host::DisplayRefresh;
+        using qilin::host::display_refresh;
+        const auto exact = display_refresh(60000, 1001, 59.94);
+        check(exact.num == 60000 && exact.den == 1001 && exact == DisplayRefresh{120000, 2002} &&
+                  exact != display_refresh(0, 0, 59.94),
+              "exact and equivalent display fractions are preserved independently of the millihertz fallback");
+        check(display_refresh(0, 0, std::numeric_limits<double>::infinity()) == DisplayRefresh{} &&
+                  display_refresh(0, 0, 1e100) == DisplayRefresh{},
+              "nonfinite and out-of-range refresh values are unknown");
         using qilin::host::even_refresh;
         check(even_refresh(59.94) && even_refresh(60.0) && even_refresh(119.88) && even_refresh(120.0) && even_refresh(240.0) &&
                   !even_refresh(144.0) && !even_refresh(165.0) && !even_refresh(75.0) && !even_refresh(50.0) && !even_refresh(30.0),

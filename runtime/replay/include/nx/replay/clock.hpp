@@ -18,7 +18,7 @@ public:
     static constexpr uint64_t kReadTicks = 10;            // about half a microsecond a reading
     static constexpr int64_t kEpoch = 1'767'225'600;      // 2026-01-01T00:00:00Z, in POSIX seconds
 
-    uint64_t tick() { return ticks_.fetch_add(kReadTicks, std::memory_order_relaxed) + kReadTicks; }
+    uint64_t tick() { return advance_by(ticks_, kReadTicks); }
     uint64_t peek() const { return ticks_.load(std::memory_order_relaxed); }
     // The game presented: the clock is at least at the new frame's time.
     void next_frame();
@@ -33,6 +33,13 @@ public:
     void reset() { ticks_ = 0, frame_ = 0; }
 
 private:
+    static uint64_t advance_by(std::atomic<uint64_t>& counter, uint64_t amount) {
+        uint64_t current = counter.load(std::memory_order_relaxed);
+        for (;;) {
+            const uint64_t next = amount <= UINT64_MAX - current ? current + amount : UINT64_MAX;
+            if (counter.compare_exchange_weak(current, next, std::memory_order_relaxed)) return next;
+        }
+    }
     std::atomic<uint64_t> ticks_{0};
     std::atomic<uint64_t> frame_{0};
 };

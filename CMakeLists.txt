@@ -13,7 +13,7 @@ if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(CaptainToadQilinRecomp VERSION 0.3.1 LANGUAGES C CXX)
+project(CaptainToadQilinRecomp VERSION 0.4.0 LANGUAGES C CXX)
 
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
@@ -229,7 +229,7 @@ if(QILIN_HOST)
                 host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp
                 host/src/fsr3/fsr3_upscale.cpp host/src/fsr3/fsr3_fg.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE runtime/include ${QILIN_POST_SOURCES})  # (qilin/path.hpp)
-    target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
+    target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_rt qilin_warnings)
     if(QILIN_IOS)
         target_sources(qilin_host PRIVATE host/src/ios.cpp host/src/moltenvk.cpp)
     endif()
@@ -257,6 +257,8 @@ if(QILIN_HOST)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
     # QILIN_SAVE_DIR, as the player kit's launcher passes the data folder (the game's own variable unset).
     add_test(NAME qilin_paths_launcher_test COMMAND qilin_paths_test launcher)
+    add_test(NAME qilin_paths_relative_test COMMAND qilin_paths_test relative)
+    add_test(NAME qilin_paths_override_test COMMAND qilin_paths_test override)
     # The family's shared folder of an earlier release (the Wii games' v0.17.0) moved to the new place, or
     # played from while the move fails (host/src/paths.cpp's move_old_folder, on folders of the test's own).
     add_test(NAME qilin_paths_move_test COMMAND qilin_paths_test move)
@@ -271,6 +273,7 @@ if(QILIN_HOST)
     add_executable(qilin_padtest host/tests/padtest.cpp)
     target_link_libraries(qilin_padtest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_padtest COMMAND qilin_padtest)
+    add_test(NAME qilin_controller_inventory_test COMMAND qilin_padtest --inventory)
     set_tests_properties(qilin_padtest PROPERTIES SKIP_RETURN_CODE 77)
     # The sound output's callback and queue on SDL's dummy driver.
     add_executable(qilin_audio_callback_test host/tests/audio_callback_test.cpp)
@@ -278,6 +281,10 @@ if(QILIN_HOST)
     qilin_tool(qilin_audio_callback_test)
     add_test(NAME qilin_audio_callback_test COMMAND qilin_audio_callback_test)
     set_tests_properties(qilin_audio_callback_test PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_AUDIO_DEVICE_SAMPLE_FRAMES=128" TIMEOUT 90)
+
+    add_executable(qilin_image_test host/tests/image_test.cpp)
+    target_link_libraries(qilin_image_test PRIVATE qilin_host qilin_warnings)
+    add_test(NAME qilin_image_test COMMAND qilin_image_test)
 endif()
 
 # ---- The player kit (tools/player-kit): the NSP extractor, the launcher, the downloads ----
@@ -389,10 +396,21 @@ if(TOAD_CORE)
         endif()
     endfunction()
 
+    function(toad_link_program target)
+        # Keep the objects that register host functions and services at startup.
+        foreach(lib ${TOAD_RUNTIME_LIBRARIES})
+            target_link_libraries(${target} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${lib}>")
+        endforeach()
+        toad_fixed_base(${target})
+        if(WIN32 AND NOT MSVC)
+            target_link_options(${target} PRIVATE -Wl,--stack,16777216)
+        endif()
+    endfunction()
+
     # The guest's fixed ranges reserved at their addresses (exactly, and never over a mapping already there), in a
     # process laid out as the game's is (toad_fixed_base).
     # (platform.cpp alone: the rest of the core would bring the whole runtime with it)
-    add_executable(toad_reserve_test runtime/tests/reserve_test.cpp runtime/src/platform.cpp)
+    add_executable(toad_reserve_test runtime/tests/reserve_test.cpp runtime/src/platform.cpp runtime/src/memory.cpp)
     target_include_directories(toad_reserve_test PRIVATE runtime/src runtime/include)
     target_link_libraries(toad_reserve_test PRIVATE qilin_paths Threads::Threads qilin_warnings)
     toad_fixed_base(toad_reserve_test)
@@ -405,6 +423,11 @@ if(TOAD_CORE)
     target_include_directories(toad_kernel_test PRIVATE runtime/src)
     target_link_libraries(toad_kernel_test PRIVATE Threads::Threads qilin_warnings)
     add_test(NAME toad_kernel_test COMMAND toad_kernel_test)
+
+    add_executable(toad_ipc_test runtime/tests/ipc_test.cpp runtime/src/ipc.cpp)
+    target_include_directories(toad_ipc_test PRIVATE runtime/src runtime/include)
+    target_link_libraries(toad_ipc_test PRIVATE Threads::Threads qilin_warnings)
+    add_test(NAME toad_ipc_test COMMAND toad_ipc_test)
 
     # nn::fs's guest paths kept inside their mount (no "..", backslash or colon component; no exception on a name
     # that isn't UTF-8), and its writes' ranges (runtime/src/fs_guest.hpp).
@@ -469,6 +492,31 @@ if(TOAD_CORE)
         target_sources(toad_program PRIVATE runtime/src/host_loop.cpp)
     endif()
 
+    if(TARGET toad_replay AND TARGET toad_hid)
+        add_executable(toad_scheduler_test runtime/tests/scheduler_test.cpp runtime/src/guest_sched.cpp
+                       runtime/hid/src/mapping.cpp)
+        if(TARGET qilin_host)
+            target_sources(toad_scheduler_test PRIVATE host/src/capture.cpp)
+        endif()
+        target_include_directories(toad_scheduler_test PRIVATE runtime/src)
+        target_compile_definitions(toad_scheduler_test PRIVATE TOAD_REPLAY=1)
+        target_link_libraries(toad_scheduler_test PRIVATE Threads::Threads toad_replay qilin_rt qilin_warnings)
+        add_test(NAME toad_scheduler_test COMMAND toad_scheduler_test)
+        set_tests_properties(toad_scheduler_test PROPERTIES TIMEOUT 15 ENVIRONMENT "TOAD_REPLAY_THREADS=")
+    endif()
+
+    if(QILIN_HOST AND TARGET toad_render AND TARGET toad_replay AND Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+        add_executable(toad_replay_fixture runtime/tests/replay_fixture.cpp)
+        toad_link_program(toad_replay_fixture)
+        target_link_libraries(toad_replay_fixture PRIVATE qilin_warnings)
+        foreach(mode layout replay)
+            add_test(NAME toad_native_${mode}_test
+                     COMMAND Python3::Interpreter -E ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/native_replay_test.py
+                             $<TARGET_FILE:toad_replay_fixture> ${mode})
+            set_tests_properties(toad_native_${mode}_test PROPERTIES TIMEOUT 80 SKIP_RETURN_CODE 77)
+        endforeach()
+    endif()
+
     # The program: the runtime and the game's recompiled code, from TOAD_GENERATED (the folder `python -m recomp`
     # wrote main/ and sdk/ to). Without it, only the libraries and their tests are built.
     set(TOAD_GENERATED "" CACHE PATH "Recompiled code: the folder holding main/ and sdk/")
@@ -486,16 +534,8 @@ if(TOAD_CORE)
             endif()
         endforeach()
         add_executable(captaintoad runtime/tests/empty.cpp)
-        # Whole archives: host functions and services register themselves (NX_HLE, ServiceRegistrar) from objects
-        # nothing else refers to.
-        foreach(lib ${TOAD_RUNTIME_LIBRARIES})
-            target_link_libraries(captaintoad PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${lib}>")
-        endforeach()
+        toad_link_program(captaintoad)
         target_link_libraries(captaintoad PRIVATE toad_main toad_sdk qilin_warnings)
-        toad_fixed_base(captaintoad)  # (the guest's fixed ranges: above)
-        if(WIN32 AND NOT MSVC)
-            target_link_options(captaintoad PRIVATE -Wl,--stack,16777216)
-        endif()
     endif()
 endif()
 
@@ -525,10 +565,21 @@ if(Python3_FOUND)
              COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_archives_test.py)
     add_test(NAME toad_shader_cache_test
              COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_cache_test.py)
+    add_test(NAME toad_spirv_embed_test
+             COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/spirv_embed_test.py)
+    add_test(NAME toad_translator_publish_test
+             COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/translator_publish_test.py)
 endif()
 # The shell scripts (the build script, the packaging and checks) parsed by sh and bash: bash once
 # failed to parse a quote inside ${...} that sh took (Simpsons Road Rage's build script).
 if(Python3_Interpreter_FOUND)
     add_test(NAME toad_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(toad_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME toad_content_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/content_check_test.py)
+    set_tests_properties(toad_content_check_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME toad_bench_sample_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/bench_sample_test.py)
+    add_test(NAME toad_android_package_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_package_test.py)
+    add_test(NAME toad_stage_list_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/stage_list_test.py)
+    add_test(NAME toad_package_path_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/package_path_test.py)
+    set_tests_properties(toad_package_path_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()

@@ -37,6 +37,12 @@ void test_json() {
     CHECK(!json::parse(R"({"ok":true,"\u006fk":false})"));
     CHECK(!json::parse("1e9999"));
     CHECK(!json::parse("-1e9999"));
+    const auto negative_zero = json::parse("-0");
+    const auto exact_integer = json::parse("9007199254740992");
+    const auto large_integer = json::parse("18446744073709551616");
+    CHECK(negative_zero && std::signbit(negative_zero->number));
+    CHECK(exact_integer && exact_integer->number == 9007199254740992.0);
+    CHECK(large_integer && large_integer->number == 18446744073709551616.0);
     for (const std::string& invalid : {std::string("\xC0\xAF"), std::string("\xED\xA0\x80"), std::string("\xF4\x90\x80\x80"),
                                      std::string("\x80"), std::string("\xE2\x82"), std::string("\xE2\x41\xAC")})
         CHECK(!json::parse('"' + invalid + '"'));
@@ -201,6 +207,9 @@ void test_kit() {
                                       "build = Toy Commander (USA)\r\n");
     CHECK(about.size() == 3);
     CHECK(about.at("title") == "Toy Commander");
+    const auto mixed = parse_settings("title=First\rbuild=Fixture\r\ntitle=Last\npath=folder");
+    CHECK(mixed.at("title") == "Last" && mixed.at("build") == "Fixture" && mixed.at("path") == "folder");
+    CHECK(parse_settings(std::string_view{"x=one\0two\ny=ok", 14}).size() == 1);
     CHECK(about.at("exe") == "ToyCommander.exe");
     CHECK(about.at("build") == "Toy Commander (USA)");
     const auto ninja = parse_settings("# Written by CMake\ncxxflags = -O2 -DNDEBUG  -I$kit/include\nlibs = $kit/lib/libx_kit.a -lm\n");

@@ -30,20 +30,51 @@ namespace nx::pacing {
 
 Rate reduced(Rate r) {
     if (!r.valid()) return {0, 0};
-    const uint32_t g = std::gcd(r.num, r.den);
-    r.num /= g, r.den /= g;
     // The schedules multiply a remainder below 6 * 10^10 * den (the Stepper's units) by num: num * den up to 10^8
     // keeps that in 64 bits. Every display rate in use is far below it (60000/1001, 143856/1000 is 17982/125).
-    while (uint64_t(r.num) * r.den > 100'000'000ull) {
-        r.num = std::max<uint32_t>(1, (r.num + 5) / 10);
-        r.den = std::max<uint32_t>(1, (r.den + 5) / 10);
+    for (;;) {
+        const uint32_t g = std::gcd(r.num, r.den);
+        r.num /= g;
+        r.den /= g;
+        if (uint64_t(r.num) * r.den <= 100'000'000ull) return r;
+        r.num = std::max(1u, uint32_t((uint64_t(r.num) + 5) / 10));
+        r.den = std::max(1u, uint32_t((uint64_t(r.den) + 5) / 10));
     }
-    return r;
 }
 
 // ---- Ticker ------------------------------------------------------------------------------------------------------
 
+namespace {
+uint64_t bounded_add(uint64_t a, uint64_t b) { return b > UINT64_MAX - a ? UINT64_MAX : a + b; }
+uint64_t bounded_multiply(uint64_t a, uint64_t b) { return b && a > UINT64_MAX / b ? UINT64_MAX : a * b; }
+}  // namespace
+
+uint64_t Ticker::cycle() const { return bounded_multiply(units_, rate_.den); }
+
+uint64_t Ticker::within_cycle(uint64_t ticks) const {
+    const uint64_t scaled_ticks = ticks * rate_.den;  // ticks <= num and num * den <= 10^8
+    if (!scaled_ticks) return 0;
+    if (units_ <= UINT64_MAX / scaled_ticks) return units_ * scaled_ticks / rate_.num;
+    const uint64_t whole = bounded_multiply(units_, scaled_ticks / rate_.num);
+    const uint64_t fraction = scaled_ticks % rate_.num;
+    const uint64_t remainder = units_ / rate_.num * fraction + (units_ % rate_.num) * fraction / rate_.num;
+    return bounded_add(whole, remainder);
+}
+
+uint64_t Ticker::at(uint64_t k) const {
+    const uint64_t whole = bounded_multiply(k / rate_.num, cycle());
+    return bounded_add(bounded_add(origin_, whole), within_cycle(k % rate_.num));
+}
+
+void Ticker::advance(uint64_t n) {
+    if (!rate_.valid() || !units_) return;
+    origin_ = bounded_add(origin_, bounded_multiply(n / rate_.num, cycle()));
+    index_ += n % rate_.num;
+    normalize();
+}
+
 void Ticker::set_rate(Rate r) {
+    if (r == rate_) return;
     r = reduced(r);
     if (!r.valid() || r == rate_) return;
     if (started_) origin_ = deadline(), index_ = 0;
@@ -53,19 +84,36 @@ void Ticker::set_rate(Rate r) {
 uint64_t Ticker::first_at_or_after(uint64_t t) const {
     if (t <= origin_) return 0;
     const uint64_t d = t - origin_, c = cycle();
-    const uint64_t q = d / c, r = d % c;
-    return q * rate_.num + (r * rate_.num + c - 1) / c;
+    const bool wide_cycle = units_ > UINT64_MAX / rate_.den;
+    const uint64_t whole = wide_cycle ? 0 : bounded_multiply(d / c, rate_.num);
+    const uint64_t r = wide_cycle ? d : d % c;
+    if (!wide_cycle && r <= UINT64_MAX / rate_.num) {
+        const uint64_t scaled = r * rate_.num;
+        return bounded_add(whole, scaled / c + (scaled % c != 0));
+    }
+    uint64_t left = 0, right = rate_.num;
+    while (left < right) {
+        const uint64_t middle = left + (right - left) / 2;
+        if (within_cycle(middle) < r) left = middle + 1;
+        else right = middle;
+    }
+    return bounded_add(whole, left);
 }
 
 void Ticker::normalize() {
     if (index_ < rate_.num) return;
-    origin_ += index_ / rate_.num * cycle();
+    origin_ = bounded_add(origin_, bounded_multiply(index_ / rate_.num, cycle()));
     index_ %= rate_.num;
 }
 
 uint64_t Ticker::skip_to(uint64_t t) {
+    if (!rate_.valid() || !units_) return 0;
     const uint64_t k = first_at_or_after(t);
     if (k <= index_) return 0;
+    if (k == UINT64_MAX && at(k) < t) {
+        advance(UINT64_MAX);  // the exact number of missed deadlines cannot fit in the result
+        return UINT64_MAX;
+    }
     const uint64_t n = k - index_;
     index_ = k;
     normalize();
@@ -73,10 +121,16 @@ uint64_t Ticker::skip_to(uint64_t t) {
 }
 
 uint64_t Ticker::snap(uint64_t t) {
+    if (!rate_.valid() || !units_) return 0;
     if (t <= deadline()) return 0;
     const uint64_t k = first_at_or_after(t);  // > index_: the current deadline is before t
     const uint64_t before = k - 1;            // >= index_
-    const uint64_t chosen = at(k) - t < t - at(before) ? k : before;
+    const uint64_t after = at(k);
+    if (after < t) {
+        advance(UINT64_MAX);
+        return UINT64_MAX;
+    }
+    const uint64_t chosen = after - t < t - at(before) ? k : before;
     const uint64_t n = chosen - index_;
     index_ = chosen;
     normalize();
@@ -86,7 +140,6 @@ uint64_t Ticker::snap(uint64_t t) {
 // ---- PresentPacer ------------------------------------------------------------------------------------------------
 
 uint64_t PresentPacer::present(uint64_t now, Rate rate, int interval) {
-    rate = reduced(rate);
     if (!rate.valid()) {
         reset();
         return now;
@@ -110,15 +163,24 @@ uint64_t PresentPacer::present(uint64_t now, Rate rate, int interval) {
 Step Stepper::advance(uint64_t now_ns, const StepConfig& config) {
     const Rate grid = reduced(config.grid);
     const Rate fixed = grid.valid() ? grid : Rate{kUnlockedFps, 1};
-    const uint64_t now = now_ns * 60;  // units
     if (!started_) {
         started_ = true;
+        fixed_time_ = config.fixed_time;
         accum_ = 0;
-        last_ = now;
+        wall_origin_ = now_ns;
+        last_ = 0;
         grid_ = Ticker(config.fixed_time ? fixed : grid, kUnitsPerSecond);
-        grid_.start(config.fixed_time ? 0 : now);
-        ++ticks_;
+        grid_.start(0);
+        ticks_ = bounded_add(ticks_, 1);
         return {};  // the first frame steps once
+    }
+
+    if (fixed_time_ != config.fixed_time) {
+        fixed_time_ = config.fixed_time;
+        wall_origin_ = now_ns;
+        last_ = 0;
+        grid_ = Ticker(fixed_time_ ? fixed : grid, kUnitsPerSecond);
+        grid_.start(0);
     }
 
     uint64_t add = 0;  // game time this frame, in units
@@ -132,15 +194,17 @@ Step Stepper::advance(uint64_t now_ns, const StepConfig& config) {
         grid_.advance();
         add = grid_.deadline() - before;
     } else {
+        const uint64_t now = bounded_multiply(now_ns > wall_origin_ ? now_ns - wall_origin_ : 0, 60);
         const uint64_t elapsed = now > last_ ? now - last_ : 0;
         if (elapsed > kHitchNs * 60) {
             // Loading, a breakpoint, a window dragged: one step, then on from here.
             add = kTickUnits;
-            dropped_ += elapsed - kTickUnits;
-            last_ = now;
+            dropped_ = bounded_add(dropped_, elapsed - kTickUnits);
+            wall_origin_ = now_ns;
+            last_ = 0;
             if (grid.valid()) {
                 grid_ = Ticker(grid, kUnitsPerSecond);
-                grid_.start(now);
+                grid_.start(0);
             }
         } else if (grid.valid()) {
             // The frame's time is the grid's nearest to it: a frame paced at the rate covers exactly one period,
@@ -159,24 +223,24 @@ Step Stepper::advance(uint64_t now_ns, const StepConfig& config) {
                 grid_.start(now);
                 w = now;
             }
-            add = w - last_;
-            last_ = w;
+            add = w > last_ ? w - last_ : 0;
+            last_ = std::max(w, last_);
         } else {
+            // Resuming this cap later must anchor its grid at the latest measured frame.
+            if (grid_.rate().valid()) grid_ = Ticker(grid, kUnitsPerSecond);
             add = elapsed;
             last_ = std::max(now, last_);
         }
     }
 
-    if (config.fast_forward) add *= kFastForward;
-    accum_ += add;
+    const uint64_t speed = config.fast_forward ? kFastForward : 1;
+    const uint64_t fraction = accum_ + add % kTickUnits * speed;
+    const uint64_t pending = add / kTickUnits * speed + fraction / kTickUnits;
+    accum_ = fraction % kTickUnits;
     const uint64_t max_ticks = uint64_t(config.fast_forward ? kMaxFastTicks : kMaxTicks);
-    const uint64_t ticks = std::min(accum_ / kTickUnits, max_ticks);
-    accum_ -= ticks * kTickUnits;
-    if (accum_ >= kTickUnits) {  // behind by more than the cap: the whole steps are let go, the phase kept
-        dropped_ += accum_ - accum_ % kTickUnits;
-        accum_ %= kTickUnits;
-    }
-    ticks_ += ticks;
+    const uint64_t ticks = std::min(pending, max_ticks);
+    dropped_ = bounded_add(dropped_, bounded_multiply(pending - ticks, kTickUnits));
+    ticks_ = bounded_add(ticks_, ticks);
     return {int(ticks), float(double(accum_) / double(kTickUnits))};
 }
 
@@ -191,7 +255,9 @@ uint32_t cap_of(const Inputs& in) {
 
 }  // namespace
 
-bool stepping(const Inputs& in) { return in.frame_rate != kGuestHz || in.fast_forward; }
+bool stepping(const Inputs& in) {
+    return (in.frame_rate > 0 && in.frame_rate != kGuestHz) || in.fast_forward;
+}
 
 Rate guest_rate(const Inputs& in) {
     if (!stepping(in)) return reduced({uint32_t(kGuestHz), uint32_t(std::max(1, in.present_interval))});
@@ -213,6 +279,15 @@ Rate guest_rate(const Inputs& in) {
 bool paced_presents(const Inputs& in) {
     if (stepping(in)) return cap_of(in) < uint32_t(kUnlockedFps);
     return in.present_interval > 0;
+}
+
+uint64_t PresentPacer::schedule(uint64_t now, const Inputs& in) {
+    if (!paced_presents(in)) {
+        reset();
+        return 0;
+    }
+    // guest_rate already accounts for the guest's present interval.
+    return present(now, guest_rate(in));
 }
 
 StepConfig step_config(const Inputs& in, bool fixed_time) {
@@ -296,16 +371,16 @@ WaitTimer& wait_timer() {
 }
 uint64_t coarse_slack_ns() { return wait_timer().high_resolution ? 500'000 : 2'000'000; }
 void coarse_sleep(uint64_t ns) {
+    if (!ns) return;
     WaitTimer& t = wait_timer();
     if (t.handle) {
         LARGE_INTEGER due;
-        due.QuadPart = -int64_t(ns / 100);  // relative, in 100 ns units
-        if (SetWaitableTimer(t.handle, &due, 0, nullptr, nullptr, FALSE)) {
-            WaitForSingleObject(t.handle, INFINITE);
-            return;
-        }
+        due.QuadPart = -int64_t(ns / 100 + (ns % 100 != 0));  // relative, in 100 ns units
+        if (SetWaitableTimer(t.handle, &due, 0, nullptr, nullptr, FALSE) &&
+            WaitForSingleObject(t.handle, INFINITE) == WAIT_OBJECT_0) return;
     }
-    Sleep(DWORD(ns / 1'000'000));
+    const uint64_t ms = ns / 1'000'000 + (ns % 1'000'000 != 0);
+    Sleep(DWORD(std::min<uint64_t>(ms, INFINITE - 1)));
 }
 #else
 uint64_t coarse_slack_ns() { return 500'000; }
@@ -342,15 +417,30 @@ inline void spin_pause() {
 
 void sleep_until_impl(uint64_t deadline, bool precise) {
     uint64_t now = now_ns();
+    // Keep large waits representable on every host and recheck the clock after a coarse sleep.
+    constexpr uint64_t kCoarseChunk = 60 * kSecondNs;
+    while (now < deadline && deadline - now > kCoarseChunk) {
+        coarse_sleep(kCoarseChunk);
+        now = now_ns();
+    }
     if (now >= deadline) return;
     if (!precise) {
-        coarse_sleep(deadline - now);
+        do {
+            coarse_sleep(deadline - now);
+            now = now_ns();
+        } while (now < deadline);
         return;
     }
     [[maybe_unused]] const Urgent urgent;
     const uint64_t slack = coarse_slack_ns();
-    if (deadline - now > slack) coarse_sleep(deadline - now - slack);
-    while (now_ns() < deadline) spin_pause();
+    while (now < deadline && deadline - now > slack) {
+        coarse_sleep(deadline - now - slack);
+        now = now_ns();
+    }
+    while (now < deadline) {
+        spin_pause();
+        now = now_ns();
+    }
 }
 
 }  // namespace
@@ -378,11 +468,7 @@ uint64_t schedule_present() {
     }
     const Inputs in = inputs();
     std::lock_guard lk(g_present_lock);
-    if (!paced_presents(in)) {
-        g_present.reset();
-        return 0;
-    }
-    return g_present.present(now_ns(), guest_rate(in), stepping(in) ? 1 : in.present_interval);
+    return g_present.schedule(now_ns(), in);
 }
 
 void pace_present() {

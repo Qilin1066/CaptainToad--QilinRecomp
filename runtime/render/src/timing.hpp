@@ -1,7 +1,7 @@
 #pragma once
 // TOAD_GPU_TIMING: what each frame cost, for measuring (the renderer's main-thread side; renderer.cpp feeds it).
 //
-//   TOAD_GPU_TIMING=1       a summary every 256 presents on stderr
+//   TOAD_GPU_TIMING=1       a summary every 256 presents and at shutdown on stderr
 //   TOAD_GPU_TIMING=<file>  that, and one CSV line a frame in the file
 //
 // A frame is the work between two presents. Per frame:
@@ -16,6 +16,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "qilin/host/vulkan.hpp"
@@ -33,7 +36,7 @@ struct GameTimes {
 
 class FrameTiming {
 public:
-    FrameTiming(const qilin::host::Gpu& gpu, size_t slots);
+    FrameTiming(const qilin::host::Gpu& gpu, size_t slots, std::string_view timing = {});
     ~FrameTiming();
     FrameTiming(const FrameTiming&) = delete;
     FrameTiming& operator=(const FrameTiming&) = delete;
@@ -48,6 +51,10 @@ public:
     void add_fence(uint64_t frame, uint64_t ns) { rec(frame).fence_ns += ns; }
     // Frame `frame` presented at `now_ns` (main thread), with the game's measures.
     void presented(uint64_t frame, uint64_t now_ns, const GameTimes& game);
+    void break_interval() {
+        last_wall_.reset();
+        last_game_ = last_flip_ = 0;
+    }
 
 private:
     struct Rec {
@@ -57,6 +64,8 @@ private:
         bool presented = false;
     };
     Rec& rec(uint64_t frame) { return recs_[frame]; }
+    void write_csv(uint64_t frame, const Rec& r);
+    void close_csv(bool failed = false);
     void finish(uint64_t frame, const Rec& r);
     void summary();
 
@@ -65,11 +74,12 @@ private:
     VkQueryPool pool_ = VK_NULL_HANDLE;
     double period_ns_ = 1.0;
     uint64_t mask_ = ~uint64_t{0};
-    std::vector<uint64_t> slot_frame_;  // the frame each slot's command buffer belongs to
-    std::vector<bool> slot_timed_;
+    std::vector<std::optional<uint64_t>> slot_frame_;  // the frame each active slot's command buffer belongs to
     std::map<uint64_t, Rec> recs_;
-    uint64_t last_wall_ = 0, last_game_ = 0, last_flip_ = 0;
+    std::optional<uint64_t> last_wall_;
+    uint64_t last_game_ = 0, last_flip_ = 0;
     FILE* csv_ = nullptr;
+    std::string csv_path_;
     std::vector<Rec> window_;  // finished frames since the last summary
     uint64_t window_first_ = 0, window_last_ = 0;
 };

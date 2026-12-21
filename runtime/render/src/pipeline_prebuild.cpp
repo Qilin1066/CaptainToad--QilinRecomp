@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <map>
 #include <unordered_set>
+#include "qilin/rt/file.hpp"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -27,6 +29,10 @@
 
 #include "pipeline_store.hpp"
 #include "qilin/host/cache_file.hpp"
+#include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
+#include "qilin/rt/options.hpp"
+#include "qilin/rt/text.hpp"
 
 namespace nx::render::detail {
 
@@ -109,11 +115,12 @@ std::vector<std::string_view> split(std::string_view line) {
 }
 
 // "a,b,c" into `n` hex values.
-bool parse_list(std::string_view s, uint32_t* out, size_t n) {
-    for (size_t k = 0; k < n; ++k) {
-        const size_t comma = k + 1 < n ? s.find(',') : s.size();
+bool parse_list(std::string_view s, std::span<uint32_t> out) {
+    for (size_t k = 0; k < out.size(); ++k) {
+        const bool last = k + 1 == out.size();
+        const size_t comma = last ? s.size() : s.find(',');
         if (comma == std::string_view::npos || !parse_hex(s.substr(0, comma), out[k])) return false;
-        s = k + 1 < n ? s.substr(comma + 1) : std::string_view{};
+        if (!last) s.remove_prefix(comma + 1);
     }
     return true;
 }
@@ -145,9 +152,15 @@ bool parse_state(const std::vector<std::string_view>& tokens, PipelineDesc& d) {
         else if (name == "m") ok = parse_hex(value, d.masks);
         else if (name == "i") ok = parse_hex(value, d.instanced);
         else if (indexed('c', 8)) ok = parse_hex(value, d.color_nvn[index]);
-        else if (indexed('b', 8)) ok = parse_list(value, &d.blend[index].src_rgb, 6);
-        else if (indexed('a', 32)) ok = parse_list(value, &d.attribs[index].nvn_format, 3);
-        else ok = false;
+        else if (indexed('b', 8)) {
+            uint32_t b[6]{};
+            if (!parse_list(value, b)) return false;
+            d.blend[index] = {b[0], b[1], b[2], b[3], b[4], b[5]};
+        } else if (indexed('a', 32)) {
+            uint32_t a[3]{};
+            if (!parse_list(value, a)) return false;
+            d.attribs[index] = {a[0], a[1], a[2]};
+        } else ok = false;
         if (!ok) return false;
     }
     return true;
@@ -199,14 +212,13 @@ std::string encode_state(const PipelineDesc& d) {
 
 bool parse_manifest(std::string_view text, Manifest& out, std::string& error) {
     out = {};
+    error.clear();
+    qilin::rt::skip_utf8_bom(text);
     size_t line_no = 0;
     bool header = false;
     while (!text.empty()) {
-        const size_t nl = text.find('\n');
-        std::string_view line = text.substr(0, nl);
-        text = nl == std::string_view::npos ? std::string_view{} : text.substr(nl + 1);
+        const auto line = qilin::rt::trim_number(qilin::rt::take_line(text));
         ++line_no;
-        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         if (line.empty() || line[0] == '#') continue;
         auto fail = [&](const char* what) {
             error = "line " + std::to_string(line_no) + ": " + what;
@@ -231,13 +243,12 @@ bool parse_manifest(std::string_view text, Manifest& out, std::string& error) {
             if (!parse_state(tokens, d)) return fail("a state's member isn't one");
             out.states.push_back(d);
         } else if (tokens[0] == "d") {
-            uint32_t p = 0, s = 0;
-            if (tokens.size() != 3 || std::from_chars(tokens[1].data(), tokens[1].data() + tokens[1].size(), p).ec !=
-                                          std::errc{} ||
-                std::from_chars(tokens[2].data(), tokens[2].data() + tokens[2].size(), s).ec != std::errc{} ||
-                p >= out.programs.size() || s >= out.states.size())
+            if (tokens.size() != 3) return fail("a draw names a program and a state above it");
+            const auto p = qilin::rt::parse_integer<uint32_t>(tokens[1]);
+            const auto s = qilin::rt::parse_integer<uint32_t>(tokens[2]);
+            if (!p || !s || *p >= out.programs.size() || *s >= out.states.size())
                 return fail("a draw names a program and a state above it");
-            out.draws.emplace_back(p, s);
+            out.draws.emplace_back(*p, *s);
         } else {
             return fail("a line is p, s, d or #");
         }
@@ -347,7 +358,9 @@ void PipelineStore::use_pack(const nx::gpu::ShaderPack* pack) {
 
 void PipelineStore::prebuild(const nx::gpu::ShaderPack* pack) {
     std::vector<KeyedStage> stages;
-    for (const nx::gpu::ShaderKey& k : pack->keys()) {
+    const auto keys = pack->keys();
+    stages.reserve(keys.size());
+    for (const nx::gpu::ShaderKey& k : keys) {
         if (shut_ && !recording_) break;  // (a manifest being recorded needs every key, however short the run)
         if (auto info = pack->find(k); info && *info) stages.emplace_back(k, *info);
     }
@@ -378,8 +391,11 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
     // Every stage of the pack: by stage hash (the journal's), by the game's key (the manifest's), and the way back.
     std::vector<std::pair<Hash128, const nx::gpu::ShaderInfo*>> found;
     std::unordered_map<nx::gpu::ShaderKey, const nx::gpu::ShaderInfo*, KeyHasher> by_key;
+    found.reserve(stages.size());
+    by_key.reserve(stages.size());
     for (const auto& [k, info] : stages) {
         if (shut_ && !recording_) return;
+        if (!info) continue;
         found.emplace_back(stage_hash(*info), info);
         by_key.emplace(k, info);
     }
@@ -432,7 +448,7 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
         m = std::move(manifest_override_);
     } else if (!options_.manifest_file.empty()) {
         std::vector<uint8_t> bytes;
-        if (!read_file(options_.manifest_file, bytes))
+        if (!read_file(qilin::native_path(options_.manifest_file), bytes))
             std::fprintf(stderr, "render: no pipeline manifest at %s\n", options_.manifest_file.c_str());
         else if (!parse_manifest({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, m, error))
             std::fprintf(stderr, "render: pipeline manifest %s: %s\n", options_.manifest_file.c_str(), error.c_str());
@@ -457,6 +473,8 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
     std::vector<bool> drawn(m.programs.size());
     uint64_t resolved = 0;
     for (const auto& [p, s] : m.draws) {
+        if (shut_) return;
+        if (p >= programs.size() || s >= m.states.size()) continue;
         drawn[p] = true;
         if (!programs[p]) continue;
         ++resolved;
@@ -497,11 +515,14 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
     // The state each kind of program is likeliest drawn in (shape()), for programs no replay drew: with `unseen` every
     // one the manifest names, now (after the rest, at a low priority).
     {
-        std::unordered_map<uint64_t, std::unordered_map<uint32_t, uint32_t>> counts[2];  // shape: state: draws
+        std::array<std::unordered_map<uint64_t, std::unordered_map<uint32_t, uint32_t>>, 2> counts;
         std::unordered_map<uint32_t, uint32_t> all;
+        std::vector<std::array<uint64_t, 2>> shapes(programs.size());
+        for (size_t p = 0; p < programs.size(); ++p)
+            if (programs[p] && drawn[p]) shapes[p] = {shape(*programs[p], true), shape(*programs[p], false)};
         for (const auto& [p, st] : m.draws)
-            if (programs[p]) {
-                for (int w = 0; w < 2; ++w) ++counts[w][shape(*programs[p], w == 0)][st];
+            if (p < programs.size() && st < m.states.size() && programs[p]) {
+                for (size_t w = 0; w < counts.size(); ++w) ++counts[w][shapes[p][w]][st];
                 ++all[st];
             }
         auto best = [](const std::unordered_map<uint32_t, uint32_t>& c) {
@@ -510,10 +531,16 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
                 if (k > n || (k == n && st < b)) b = st, n = k;
             return b;
         };
+        decltype(likeliest_) likely;
+        for (size_t w = 0; w < counts.size(); ++w) {
+            likely[w].reserve(counts[w].size());
+            for (const auto& [sh, c] : counts[w]) likely[w].emplace(sh, m.states[best(c)]);
+        }
+        const uint32_t overall = best(all);
         std::lock_guard lock(mutex_);
-        for (int w = 0; w < 2; ++w)
-            for (const auto& [sh, c] : counts[w]) likeliest_[w][sh] = m.states[best(c)];
-        if (!all.empty()) likeliest_any_ = m.states[best(all)], have_likeliest_ = true;
+        for (size_t w = 0; w < counts.size(); ++w) likeliest_[w].swap(likely[w]);
+        have_likeliest_ = !all.empty();
+        if (have_likeliest_) likeliest_any_ = m.states[overall];
     }
     const size_t first_unseen = jobs.size();
     if (options_.unseen) {
@@ -534,11 +561,14 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
         manifest_states_ = m.draws.size(), manifest_resolved_ = resolved, unseen_built_ = unseen;
     }
     prebuild_total_ = jobs.size();
+    prebuild_done_ = 0;
+    prebuild_threads_used_ = 0;
+    if (jobs.empty() || shut_) return;
 
     // On all cores but one (the game's), each thread taking the next job.
     unsigned n = options_.prebuild_threads;
     if (!n) n = std::max(std::thread::hardware_concurrency(), 2u) - 1;
-    n = std::clamp<unsigned>(n, 1, 64);
+    n = static_cast<unsigned>(std::min<size_t>(std::clamp(n, 1u, 64u), jobs.size()));
     // The start's own states (what the game draws first) at the game's priority, while it boots: loading() holds its
     // draws for them. The rest (unseen) below the game's threads, which they'd starve through a level load.
     std::atomic<size_t> next{0}, boot_left{first_unseen};
@@ -553,11 +583,10 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
             const Job& j = jobs[i];
             switch (j.kind) {
                 case Job::graphics_job:
-                    if (claim_and_build(*j.e)) prewarmed_.fetch_add(1, std::memory_order_relaxed);
+                    if (claim_and_build(*j.e) && j.e->pipeline) prewarmed_.fetch_add(1, std::memory_order_relaxed);
                     break;
                 case Job::compute_job:
-                    compute(*j.t);
-                    prewarmed_.fetch_add(1, std::memory_order_relaxed);
+                    if (compute(*j.t)) prewarmed_.fetch_add(1, std::memory_order_relaxed);
                     break;
                 case Job::shaders_job:
                     if (library_part(1, *j.t, j.key) && library_part(2, *j.t, j.key))
@@ -582,15 +611,13 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
     prebuild_threads_used_ = n;
     work();
     for (std::thread& t : threads) t.join();
-    cache_dirty_.store(true, std::memory_order_relaxed);
-    if (!jobs.empty())
-        std::fprintf(stderr,
-                     "render: built ahead %llu of %llu (%llu of the manifest's %llu states, %llu recorded, %llu unseen "
-                     "programs, %llu compute) in %.2f s on %u threads\n",
-                     static_cast<unsigned long long>(prebuild_done_.load()), static_cast<unsigned long long>(jobs.size()),
-                     static_cast<unsigned long long>(from_manifest), static_cast<unsigned long long>(m.draws.size()),
-                     static_cast<unsigned long long>(from_record), static_cast<unsigned long long>(unseen),
-                     static_cast<unsigned long long>(computes), double(ns_since(t0)) / 1e9, n);
+    std::fprintf(stderr,
+                 "render: built ahead %llu of %llu (%llu of the manifest's %llu states, %llu recorded, %llu unseen "
+                 "programs, %llu compute) in %.2f s on %u threads\n",
+                 static_cast<unsigned long long>(prebuild_done_.load()), static_cast<unsigned long long>(jobs.size()),
+                 static_cast<unsigned long long>(from_manifest), static_cast<unsigned long long>(m.draws.size()),
+                 static_cast<unsigned long long>(from_record), static_cast<unsigned long long>(unseen),
+                 static_cast<unsigned long long>(computes), double(ns_since(t0)) / 1e9, n);
 }
 
 PipelinePrebuild PipelineStore::prebuild_progress() const {
@@ -634,15 +661,22 @@ bool PipelineStore::write_manifest() {
     Manifest file;
     std::vector<uint8_t> bytes;
     std::string error;
-    if (read_file(options_.manifest_out, bytes) && !bytes.empty() &&
-        !parse_manifest({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, file, error)) {
+    const auto path = qilin::native_path(options_.manifest_out);
+    std::error_code ec;
+    const auto status = std::filesystem::symlink_status(path, ec);
+    if ((ec && ec != std::errc::no_such_file_or_directory) ||
+        (std::filesystem::exists(status) && !read_file(path, bytes))) {
+        std::fprintf(stderr, "render: pipeline manifest %s: cannot read the existing file\n", options_.manifest_out.c_str());
+        return false;
+    }
+    if (!bytes.empty() && !parse_manifest({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, file, error)) {
         std::fprintf(stderr, "render: pipeline manifest %s: %s (not written)\n", options_.manifest_out.c_str(),
                      error.c_str());
         return false;
     }
     const size_t before = file.draws.size();
     merge_manifest(file, run);
-    const bool ok = qilin::host::cache_file::write(options_.manifest_out, encode_manifest(file));
+    const bool ok = qilin::host::cache_file::write(path, encode_manifest(file));
     std::fprintf(stderr, "render: pipeline manifest %s%s: %zu programs, %zu states, %zu draws (%zu new)\n",
                  options_.manifest_out.c_str(), ok ? "" : " NOT written", file.programs.size(), file.states.size(),
                  file.draws.size(), file.draws.size() - before);
@@ -676,3 +710,80 @@ void PipelineStore::end_frame() {
 }
 
 }  // namespace nx::render::detail
+
+namespace nx::render {
+
+namespace {
+
+std::expected<detail::Manifest, std::string> read_manifest_file(const std::filesystem::path& path) {
+    std::string text, error;
+    const auto label = qilin::utf8_path(path);
+    if (!qilin::rt::read_file(path, text)) return std::unexpected("cannot read pipeline manifest " + label);
+    detail::Manifest manifest;
+    if (!detail::parse_manifest(text, manifest, error)) return std::unexpected(label + ": " + error);
+    return manifest;
+}
+
+PipelineManifestInfo manifest_counts(const detail::Manifest& manifest, const nx::gpu::ShaderPack* pack) {
+    PipelineManifestInfo result{manifest.programs.size(), manifest.states.size(), manifest.draws.size()};
+    std::vector<bool> drawn(result.programs), used(result.states);
+    for (const auto& [program, state] : manifest.draws) drawn[program] = used[state] = true;
+    result.undrawn_programs = static_cast<size_t>(std::ranges::count(drawn, false));
+    result.unused_states = static_cast<size_t>(std::ranges::count(used, false));
+    std::map<nx::gpu::ShaderKey, std::expected<nx::gpu::Stage, nx::gpu::ShaderError>> known;
+    for (const auto& program : manifest.programs) {
+        bool incomplete = false;
+        for (size_t slot = 0; slot < program.size(); ++slot) {
+            const auto& key = program[slot];
+            if (detail::is_zero(key)) continue;
+            ++result.shader_references;
+            if (!pack) continue;
+            auto [it, fresh] = known.try_emplace(key);
+            if (fresh) it->second = pack->record_stage(key);
+            const auto& stage = it->second;
+            if (!stage) {
+                if (stage.error() == nx::gpu::ShaderError::not_in_pack) ++result.missing_shaders;
+                else ++result.unreadable_shaders;
+                incomplete = true;
+            } else if (static_cast<size_t>(*stage) != slot) {
+                ++result.mismatched_stages;
+                incomplete = true;
+            }
+        }
+        if (incomplete) ++result.incomplete_programs;
+    }
+    return result;
+}
+
+}  // namespace
+
+std::expected<PipelineManifestInfo, std::string> inspect_pipeline_manifest(const std::filesystem::path& path,
+                                                                           const nx::gpu::ShaderPack* pack) {
+    auto manifest = read_manifest_file(path);
+    if (!manifest) return std::unexpected(manifest.error());
+    auto result = manifest_counts(*manifest, pack);
+    detail::Manifest distinct;
+    detail::merge_manifest(distinct, *manifest);
+    result.duplicate_programs = result.programs - distinct.programs.size();
+    result.duplicate_states = result.states - distinct.states.size();
+    result.duplicate_draws = result.draws - distinct.draws.size();
+    return result;
+}
+
+std::expected<PipelineManifestInfo, std::string> combine_pipeline_manifests(
+    std::span<const std::filesystem::path> sources, const std::filesystem::path& destination) {
+    if (sources.empty()) return std::unexpected("no pipeline manifests to merge");
+    detail::Manifest combined;
+    for (const auto& path : sources) {
+        auto manifest = read_manifest_file(path);
+        if (!manifest) return std::unexpected(manifest.error());
+        detail::merge_manifest(combined, *manifest);
+    }
+    const auto result = manifest_counts(combined, nullptr);
+    std::error_code error;
+    if (!qilin::rt::write_new_file_atomically(destination, detail::encode_manifest(combined), &error))
+        return std::unexpected("cannot write pipeline manifest " + qilin::utf8_path(destination) + " (" + error.message() + ")");
+    return result;
+}
+
+}  // namespace nx::render

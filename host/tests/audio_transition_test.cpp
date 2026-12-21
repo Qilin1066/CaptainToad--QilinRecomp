@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -38,6 +39,16 @@ int main() {
         const auto expected = data;
         t.process(data.data(), ramp + 1, ramp + 1);
         check(data == expected, "continuous stereo samples pass through bit for bit");
+        t.process(data.data(), 0, ramp);
+        check(data[0] == expected[2 * ramp] && data[1] == expected[2 * ramp + 1],
+              "steady playback remembers the last stereo frame for the gap fade");
+        t.process(data.data(), 0, ramp);
+        check(std::all_of(data.begin(), data.begin() + 2 * ramp, [](int16_t x) { return x == 0; }),
+              "a silent callback clears every sample");
+        std::fill(data.begin(), data.end(), int16_t(12000));
+        t.process(data.data(), ramp + 1, ramp + 1);
+        check(data[0] == 0 && data[1] == 0 && data[2 * ramp] == 12000,
+              "after a separate silent callback, the next fade starts from zero");
         // Boundaries and ramps can span callbacks shorter than the ramp.
         t.set_rate(rate);
         int16_t pair[2] = {10000, -10000};
@@ -73,10 +84,21 @@ int main() {
         g.process(copy.data(), ramp + 8);
         check(copy[0] > 0 && copy[0] < 200 && copy[2 * (ramp + 7)] == 10000, "unmuting rises to the volume over 5 ms (half way)");
         g.jump(0.25f);
+        g.set(std::numeric_limits<float>::quiet_NaN());
+        g.jump(std::numeric_limits<float>::quiet_NaN());
         copy = data;
         g.process(copy.data(), 1);
-        check(copy[0] == 5000 && copy[1] == -5000, "a device opened takes the volume at once");
+        check(copy[0] == 5000 && copy[1] == -5000, "a device opened takes the volume at once and ignores invalid gains");
+        g.jump(0.0f);
+        copy = data;
+        g.process(copy.data(), ramp + 8);
+        check(std::all_of(copy.begin(), copy.end(), [](int16_t x) { return x == 0; }), "steady mute clears every sample");
     }
+    AudioBufferAhead cushion;
+    const std::chrono::steady_clock::time_point zero{};
+    check(cushion.ran_dry(40, zero) && cushion.extra_ms() == 20, "an underrun grows the cushion at the clock origin");
+    check(cushion.calm(zero + AudioBufferAhead::kCalm) && cushion.extra_ms() == 10,
+          "the first quiet interval is counted even when it started at the clock origin");
     std::printf("audio_transition_test: %d failures\n", failures);
     return failures ? 1 : 0;
 }

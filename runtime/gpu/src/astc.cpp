@@ -4,6 +4,7 @@
 // sizes outside 4..12 are rejected. HDR endpoint modes and HDR void extents decode to the error colour (magenta),
 // as do illegal encodings; the game's textures are LDR.
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstring>
 
@@ -18,7 +19,8 @@ struct Block {
     uint64_t w[2];
     // Bits [pos, pos + n), n <= 32, LSB first.
     uint32_t get(int pos, int n) const {
-        if (n <= 0) return 0;
+        if (n <= 0 || pos < 0 || pos >= 128) return 0;
+        n = std::min({n, 32, 128 - pos});
         uint64_t v = pos >= 64 ? w[1] >> (pos - 64) : pos + n <= 64 ? w[0] >> pos : (w[0] >> pos) | (w[1] << (64 - pos));
         return uint32_t(v & ((1ull << n) - 1));
     }
@@ -289,62 +291,74 @@ uint32_t hash52(uint32_t p) {
     return p;
 }
 
-int partition_of(uint32_t seed, uint32_t x, uint32_t y, uint32_t z, int count, bool small) {
-    if (small) x <<= 1, y <<= 1, z <<= 1;
-    seed += uint32_t(count - 1) * 1024;
-    uint32_t rnum = hash52(seed);
-    uint32_t s[12] = {rnum & 0xF,          (rnum >> 4) & 0xF,  (rnum >> 8) & 0xF,  (rnum >> 12) & 0xF,
-                      (rnum >> 16) & 0xF,  (rnum >> 20) & 0xF, (rnum >> 24) & 0xF, (rnum >> 28) & 0xF,
-                      (rnum >> 18) & 0xF,  (rnum >> 22) & 0xF, (rnum >> 26) & 0xF, ((rnum >> 30) | (rnum << 2)) & 0xF};
-    for (uint32_t& v : s) v *= v;
-    int sh1, sh2;
-    if (seed & 1) sh1 = seed & 2 ? 4 : 5, sh2 = count == 3 ? 6 : 5;
-    else sh1 = count == 3 ? 6 : 5, sh2 = seed & 2 ? 4 : 5;
-    int sh3 = seed & 0x10 ? sh1 : sh2;
-    for (int k = 0; k < 8; k++) s[k] >>= k & 1 ? sh2 : sh1;
-    for (int k = 8; k < 12; k++) s[k] >>= sh3;
-    uint32_t a = (s[0] * x + s[1] * y + s[10] * z + (rnum >> 14)) & 0x3F;
-    uint32_t b = (s[2] * x + s[3] * y + s[11] * z + (rnum >> 10)) & 0x3F;
-    uint32_t c = count < 3 ? 0 : (s[4] * x + s[5] * y + s[8] * z + (rnum >> 6)) & 0x3F;
-    uint32_t d = count < 4 ? 0 : (s[6] * x + s[7] * y + s[9] * z + (rnum >> 2)) & 0x3F;
-    if (a >= b && a >= c && a >= d) return 0;
-    if (b >= c && b >= d) return 1;
-    return c >= d ? 2 : 3;
-}
+struct PartitionSelector {
+    explicit PartitionSelector(uint32_t seed, int count, bool small) : count(count), scale(small ? 2u : 1u) {
+        if (count == 1) return;
+        seed += uint32_t(count - 1) * 1024;
+        const uint32_t bits = hash52(seed);
+        const int shift_x = seed & 1 ? (seed & 2 ? 4 : 5) : (count == 3 ? 6 : 5);
+        const int shift_y = seed & 1 ? (count == 3 ? 6 : 5) : (seed & 2 ? 4 : 5);
+        for (int part = 0; part < count; ++part) {
+            const uint32_t x = (bits >> (part * 8)) & 15;
+            const uint32_t y = (bits >> (part * 8 + 4)) & 15;
+            xs[part] = (x * x) >> shift_x;
+            ys[part] = (y * y) >> shift_y;
+            offsets[part] = (bits >> (14 - part * 4)) & 63;
+        }
+    }
+
+    int operator()(uint32_t x, uint32_t y) const {
+        if (count == 1) return 0;
+        x *= scale;
+        y *= scale;
+        uint32_t best = 0;
+        int selected = 0;
+        for (int part = 0; part < count; ++part) {
+            const uint32_t score = (xs[part] * x + ys[part] * y + offsets[part]) & 63;
+            if (score > best) {
+                best = score;
+                selected = part;
+            }
+        }
+        return selected;
+    }
+
+    uint32_t xs[4]{}, ys[4]{}, offsets[4]{};
+    int count;
+    uint32_t scale;
+};
 
 void error_texel(uint8_t* rgba) { rgba[0] = 0xFF, rgba[1] = 0, rgba[2] = 0xFF, rgba[3] = 0xFF; }
 
-bool error_block(uint32_t bw, uint32_t bh, uint8_t* rgba) {
-    for (uint32_t k = 0; k < bw * bh; k++) error_texel(rgba + 4 * k);
+bool error_block(uint32_t bw, uint32_t bh, uint8_t* rgba, size_t pitch) {
+    for (uint32_t y = 0; y < bh; ++y)
+        for (uint32_t x = 0; x < bw; ++x) error_texel(rgba + y * pitch + 4 * x);
     return false;
 }
 
-}  // namespace
-
-bool decode_astc_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, uint8_t* rgba) {
-    if (!src || !rgba) return false;
-    if (bw < 4 || bh < 4 || bw > 12 || bh > 12) return error_block(std::min(bw, 12u), std::min(bh, 12u), rgba);
+bool decode_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, uint8_t* rgba, size_t pitch) {
     Block b;
     std::memcpy(b.w, src, 16);
     if constexpr (std::endian::native == std::endian::big)
         for (auto& word : b.w) word = std::byteswap(word);
     const uint32_t mode = b.get(0, 11);
     if ((mode & 0x1FF) == 0x1FC) {  // void extent: one colour (the extent coordinates are only a hint)
-        if ((mode & 0x200) || b.get(10, 2) != 3) return error_block(bw, bh, rgba);
+        if ((mode & 0x200) || b.get(10, 2) != 3) return error_block(bw, bh, rgba, pitch);
         const uint32_t s0 = b.get(12, 13), s1 = b.get(25, 13), t0 = b.get(38, 13), t1 = b.get(51, 13);
         const bool no_extent = (s0 & s1 & t0 & t1) == 0x1FFF;
-        if (!no_extent && (s0 >= s1 || t0 >= t1)) return error_block(bw, bh, rgba);
+        if (!no_extent && (s0 >= s1 || t0 >= t1)) return error_block(bw, bh, rgba, pitch);
         uint8_t c[4];
         for (int k = 0; k < 4; k++) c[k] = uint8_t(b.get(64 + 16 * k, 16) >> 8);
-        for (uint32_t k = 0; k < bw * bh; k++) std::memcpy(rgba + 4 * k, c, 4);
+        for (uint32_t y = 0; y < bh; ++y)
+            for (uint32_t x = 0; x < bw; ++x) std::memcpy(rgba + y * pitch + 4 * x, c, 4);
         return true;
     }
     int wx = 0, wy = 0, wrange = 0;
     bool dual = false;
-    if (!decode_mode(mode, wx, wy, dual, wrange) || wx > int(bw) || wy > int(bh)) return error_block(bw, bh, rgba);
+    if (!decode_mode(mode, wx, wy, dual, wrange) || wx > int(bw) || wy > int(bh)) return error_block(bw, bh, rgba, pitch);
     const int partitions = int(b.get(11, 2)) + 1, planes = dual ? 2 : 1, nweights = wx * wy * planes;
     const int wbits = ise_bits(nweights, wrange);
-    if (nweights > 64 || wbits < 24 || wbits > 96 || (dual && partitions == 4)) return error_block(bw, bh, rgba);
+    if (nweights > 64 || wbits < 24 || wbits > 96 || (dual && partitions == 4)) return error_block(bw, bh, rgba, pitch);
     int below = 128 - wbits, color_start = 17;
     uint32_t cem[4] = {}, seed = 0;
     if (partitions == 1) {
@@ -366,11 +380,11 @@ bool decode_astc_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, 
     if (dual) below -= 2, ccs = b.get(below, 2);
     int ncolors = 0;
     for (int p = 0; p < partitions; p++) ncolors += int((cem[p] >> 2) + 1) * 2;
-    if (ncolors > 18 || below < color_start) return error_block(bw, bh, rgba);
+    if (ncolors > 18 || below < color_start) return error_block(bw, bh, rgba, pitch);
     int crange = -1;
     for (int r = 20; r >= 0 && crange < 0; r--)
         if (ise_bits(ncolors, r) <= below - color_start) crange = r;
-    if (crange < 4) return error_block(bw, bh, rgba);  // fewer than 6 levels: not a legal encoding
+    if (crange < 4) return error_block(bw, bh, rgba, pitch);  // fewer than 6 levels: not a legal encoding
     IseValue cv[18];
     ise_decode(b, color_start, ncolors, crange, cv);
     uint8_t colors[18], ep[4][2][4];
@@ -388,33 +402,63 @@ bool decode_astc_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, 
     uint8_t w[64];
     for (int k = 0; k < nweights; k++) w[k] = unquantize_weight(wv[k], wrange);
 
-    const int ds = (1024 + int(bw) / 2) / int(bw - 1), dt = (1024 + int(bh) / 2) / int(bh - 1);
-    const bool small = bw * bh < 31;
-    for (uint32_t t = 0; t < bh; t++)
-        for (uint32_t s = 0; s < bw; s++) {
-            const int gs = (ds * int(s) * (wx - 1) + 32) >> 6, gt = (dt * int(t) * (wy - 1) + 32) >> 6;
-            const int js = std::min(gs >> 4, wx - 1), fs = gs & 15, jt = std::min(gt >> 4, wy - 1), ft = gt & 15;
+    struct WeightAxis { int low, high, frac; };
+    const auto weight_axis = [](uint32_t extent, int grid) {
+        std::array<WeightAxis, 12> axis{};
+        const int delta = (1024 + int(extent) / 2) / int(extent - 1);
+        for (uint32_t i = 0; i < extent; ++i) {
+            const int position = (delta * int(i) * (grid - 1) + 32) >> 6;
+            const int low = std::min(position >> 4, grid - 1);
+            axis[i] = {low, std::min(low + 1, grid - 1), position & 15};
+        }
+        return axis;
+    };
+    const auto horizontal = weight_axis(bw, wx), vertical = weight_axis(bh, wy);
+    uint32_t expanded[4][2][4]{};
+    for (int p = 0; p < partitions; ++p) {
+        if (!endpoint_ok[p]) continue;
+        for (int end = 0; end < 2; ++end)
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t value = ep[p][end][c];
+                expanded[p][end][c] = srgb ? value << 8 | 0x80 : value * 257;
+            }
+    }
+    const PartitionSelector select(seed, partitions, bw * bh < 31);
+    for (uint32_t t = 0; t < bh; ++t) {
+        const auto [jt, t1, ft] = vertical[t];
+        for (uint32_t s = 0; s < bw; ++s) {
+            const auto [js, s1, fs] = horizontal[s];
             const int w11 = (fs * ft + 8) >> 4, w10 = ft - w11, w01 = fs - w11, w00 = 16 - fs - ft + w11;
-            const int s1 = std::min(js + 1, wx - 1), t1 = std::min(jt + 1, wy - 1);
             int pw[2];
-            for (int pl = 0; pl < planes; pl++) {
+            for (int pl = 0; pl < planes; ++pl) {
                 auto at = [&](int x, int y) { return int(w[(y * wx + x) * planes + pl]); };
                 pw[pl] = (at(js, jt) * w00 + at(s1, jt) * w01 + at(js, t1) * w10 + at(s1, t1) * w11 + 8) >> 4;
             }
-            const int part = partitions > 1 ? partition_of(seed, s, t, 0, partitions, small) : 0;
-            uint8_t* o = rgba + 4 * (t * bw + s);
+            const int part = select(s, t);
+            uint8_t* o = rgba + t * pitch + 4 * s;
             if (!endpoint_ok[part]) {
                 error_texel(o);
                 continue;
             }
-            for (int c = 0; c < 4; c++) {
+            for (int c = 0; c < 4; ++c) {
                 const int wt = dual && uint32_t(c) == ccs ? pw[1] : pw[0];
-                const uint32_t e0 = ep[part][0][c], e1 = ep[part][1][c];
-                const uint32_t c0 = srgb ? e0 << 8 | 0x80 : e0 * 257, c1 = srgb ? e1 << 8 | 0x80 : e1 * 257;
+                const uint32_t c0 = expanded[part][0][c], c1 = expanded[part][1][c];
                 o[c] = uint8_t(((c0 * uint32_t(64 - wt) + c1 * uint32_t(wt) + 32) >> 6) >> 8);
             }
         }
+    }
     return whole_block_ok;
+}
+
+}  // namespace
+
+bool decode_astc_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, uint8_t* rgba) {
+    if (!src || !rgba) return false;
+    if (bw < 4 || bh < 4 || bw > 12 || bh > 12) {
+        const uint32_t clipped_width = std::min(bw, 12u);
+        return error_block(clipped_width, std::min(bh, 12u), rgba, 4 * clipped_width);
+    }
+    return decode_block(src, bw, bh, srgb, rgba, 4 * bw);
 }
 
 uint64_t decode_astc(std::span<const uint8_t> blocks, uint32_t width, uint32_t height, uint32_t slices,
@@ -430,16 +474,24 @@ uint64_t decode_astc(std::span<const uint8_t> blocks, uint32_t width, uint32_t h
         detail::overlap(blocks.first(compressed), rgba.first(pixels))) return count;
     uint64_t bad = 0;
     uint8_t texels[12 * 12 * 4];
-    for (uint64_t row = 0; row < rows; row++) {
-        const uint32_t z = uint32_t(row / by), y = uint32_t(row % by);
-        for (uint32_t x = 0; x < bx; x++) {
-            bad += !decode_astc_block(blocks.data() + (row * bx + x) * 16, bw, bh, srgb, texels);
-            const uint32_t w = std::min(bw, width - x * bw), h = std::min(bh, height - y * bh);
-            for (uint32_t r = 0; r < h; r++)
-                std::memcpy(rgba.data() + ((uint64_t(z) * height + y * bh + r) * width + x * bw) * 4,
-                            texels + r * bw * 4, w * 4);
+    const uint64_t pitch = uint64_t(width) * 4;
+    const uint8_t* source = blocks.data();
+    for (uint32_t z = 0; z < slices; ++z)
+        for (uint32_t y = 0; y < by; ++y) {
+            const uint32_t h = std::min(bh, height - y * bh);
+            uint8_t* const row = rgba.data() + (uint64_t(z) * height + y * bh) * pitch;
+            for (uint32_t x = 0; x < bx; ++x, source += 16) {
+                const uint32_t w = std::min(bw, width - x * bw);
+                uint8_t* const destination = row + uint64_t(x) * bw * 4;
+                if (w == bw && h == bh) {
+                    bad += !decode_block(source, bw, bh, srgb, destination, size_t(pitch));
+                    continue;
+                }
+                bad += !decode_block(source, bw, bh, srgb, texels, 4 * bw);
+                for (uint32_t r = 0; r < h; ++r)
+                    std::memcpy(destination + r * pitch, texels + r * bw * 4, w * 4);
+            }
         }
-    }
     return bad;
 }
 

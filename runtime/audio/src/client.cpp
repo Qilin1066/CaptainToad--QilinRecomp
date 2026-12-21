@@ -6,10 +6,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "nx/audio/renderer.h"
@@ -96,7 +100,13 @@ struct Config {
 std::mutex g_lock;  // the registries below
 std::map<const void*, std::unique_ptr<Config>> g_configs;  // by the game's AudioRendererConfig
 std::map<Renderer*, std::unique_ptr<Renderer>> g_renderers;
-std::atomic<RendererListener*> g_listener{nullptr};
+struct Listener {
+    RendererListener* callback;
+    size_t calls = 0;
+};
+std::mutex g_listener_lock;
+std::condition_variable g_listener_idle;
+std::shared_ptr<Listener> g_listener;
 std::atomic<int> g_output_channels{2};
 std::atomic<float> g_device_volume{1.0f};
 
@@ -105,6 +115,17 @@ T* rec(const Handle* h) {  // (every object type derives from Handle)
     return h ? static_cast<T*>(h->record) : nullptr;
 }
 Config* config_of(const AudioRendererConfig* c) { return c ? static_cast<Config*>(c->record) : nullptr; }
+
+size_t sample_storage(const AudioRendererParameter* p, int frames, int channels, size_t bytes_per_sample) {
+    if (!p || p->sample_count <= 0 || frames <= 0 || channels <= 0 || !bytes_per_sample) return 0;
+    constexpr size_t limit = std::numeric_limits<size_t>::max();
+    const auto samples = size_t(p->sample_count);
+    if (samples > limit / size_t(frames)) return 0;
+    const auto frames_samples = samples * size_t(frames);
+    if (frames_samples > limit / size_t(channels)) return 0;
+    const auto interleaved = frames_samples * size_t(channels);
+    return interleaved <= limit / bytes_per_sample ? interleaved * bytes_per_sample : 0;
+}
 
 wire::Parameter to_wire(const AudioRendererParameter& p) {
     wire::Parameter w{};
@@ -280,13 +301,45 @@ void read_answer(Config& c) {
     }
 }
 
-void notify_rendered(Renderer& r, const int16_t* pcm, size_t frames, int channels) {
-    if (RendererListener* l = g_listener.load()) l->rendered(r, pcm, frames, channels);
+struct Notification {
+    std::shared_ptr<Listener> listener;
+    Notification() {
+        const std::lock_guard lock(g_listener_lock);
+        listener = g_listener;
+        if (listener) ++listener->calls;
+    }
+    ~Notification() {
+        if (!listener) return;
+        const std::lock_guard lock(g_listener_lock);
+        if (--listener->calls == 0) g_listener_idle.notify_all();
+    }
+};
+
+template<class Callback>
+void notify_listener(Callback callback) {
+    const Notification delivery;
+    if (delivery.listener) callback(*delivery.listener->callback);
+}
+
+bool change_listener(std::optional<RendererListener*> expected, RendererListener* replacement) {
+    std::unique_lock lock(g_listener_lock);
+    const auto* current = g_listener ? g_listener->callback : nullptr;
+    if (expected && *expected != current) return false;
+    if (replacement == current) return true;
+    auto next = replacement ? std::make_shared<Listener>(Listener{replacement}) : nullptr;
+    const auto previous = std::exchange(g_listener, std::move(next));
+    if (previous) g_listener_idle.wait(lock, [&] { return previous->calls == 0; });
+    return true;
 }
 
 }  // namespace
 
-void set_renderer_listener(RendererListener* listener) { g_listener.store(listener); }
+void set_renderer_listener(RendererListener* listener) {
+    change_listener(std::nullopt, listener);
+}
+bool replace_renderer_listener(RendererListener* expected, RendererListener* replacement) {
+    return change_listener(expected, replacement);
+}
 void set_output_channels(int channels) { g_output_channels.store(channels == 6 ? 6 : 2); }
 int output_channels() { return g_output_channels.load(); }
 float device_volume() { return g_device_volume.load(); }
@@ -296,6 +349,7 @@ Renderer* renderer_of(AudioRendererHandle handle) { return static_cast<Renderer*
 // ---- renderer ----------------------------------------------------------------------------------------------------
 
 void InitializeAudioRendererParameter(AudioRendererParameter* p) {
+    if (!p) return;
     *p = AudioRendererParameter{};
     p->sample_rate = 48000;
     p->sample_count = 240;
@@ -314,15 +368,19 @@ size_t GetAudioRendererWorkBufferSize(const AudioRendererParameter& p) { return 
 size_t GetAudioRendererConfigWorkBufferSize(const AudioRendererParameter&) { return 0x1000; }
 
 size_t GetRequiredBufferSizeForPerformanceFrames(const AudioRendererParameter& p) {
-    const size_t per_frame = sizeof(wire::PerformanceFrameHeader) +
-                             size_t(p.voice_count + p.effect_count + p.sub_mix_count + p.sink_count + 1) *
-                                 (wire::kPerformanceEntrySize + wire::kPerformanceDetailSize);
-    return per_frame * size_t(p.performance_frame_count + 1);
+    if (p.voice_count < 0 || p.effect_count < 0 || p.sub_mix_count < 0 || p.sink_count < 0 ||
+        p.performance_frame_count < 0) return 0;
+    const uint64_t records = uint64_t(p.voice_count) + uint64_t(p.effect_count) + uint64_t(p.sub_mix_count) +
+                             uint64_t(p.sink_count) + 1;
+    const uint64_t per_frame = sizeof(wire::PerformanceFrameHeader) + records *
+        (wire::kPerformanceEntrySize + wire::kPerformanceDetailSize);
+    const uint64_t frames = uint64_t(p.performance_frame_count) + 1;
+    return per_frame <= std::numeric_limits<size_t>::max() / frames ? size_t(per_frame * frames) : 0;
 }
 
 Result OpenAudioRenderer(AudioRendererHandle* handle, const AudioRendererParameter& p, void*, size_t) {
     const wire::Parameter w = to_wire(p);
-    if (!valid_params(w)) return kResultInvalidArgument;
+    if (!handle || !valid_params(w)) return kResultInvalidArgument;
     auto r = std::make_unique<Renderer>(w);
     Renderer* raw = r.get();
     {
@@ -330,16 +388,22 @@ Result OpenAudioRenderer(AudioRendererHandle* handle, const AudioRendererParamet
         g_renderers.emplace(raw, std::move(r));
     }
     handle->record = raw;
-    if (RendererListener* l = g_listener.load()) l->opened(*raw, p.execution_mode == 1);
+    notify_listener([&](RendererListener& listener) { listener.opened(*raw, p.execution_mode == 1); });
     return kResultSuccess;
 }
 
 void CloseAudioRenderer(AudioRendererHandle handle) {
     Renderer* r = renderer_of(handle);
     if (!r) return;
-    if (RendererListener* l = g_listener.load()) l->closing(*r);
-    std::lock_guard lk(g_lock);
-    g_renderers.erase(r);
+    std::unique_ptr<Renderer> closing;
+    {
+        std::lock_guard lk(g_lock);
+        const auto found = g_renderers.find(r);
+        if (found == g_renderers.end()) return;
+        closing = std::move(found->second);
+        g_renderers.erase(found);
+    }
+    notify_listener([&](RendererListener& listener) { listener.closing(*closing); });
 }
 
 Result StartAudioRenderer(AudioRendererHandle handle) {
@@ -358,7 +422,7 @@ Result ExecuteAudioRendererRendering(AudioRendererHandle handle) {
     std::vector<int16_t> pcm(size_t(r->sample_count()) * size_t(channels));
     r->set_device_volume(device_volume());
     r->render(pcm, channels);
-    notify_rendered(*r, pcm.data(), r->sample_count(), channels);
+    notify_listener([&](RendererListener& listener) { listener.rendered(*r, pcm.data(), r->sample_count(), channels); });
     return kResultSuccess;
 }
 
@@ -373,6 +437,7 @@ int GetAudioRendererRenderingTimeLimit(AudioRendererHandle handle) {
 }
 
 Result InitializeAudioRendererConfig(AudioRendererConfig* config, const AudioRendererParameter& p, void*, size_t) {
+    if (!config) return kResultInvalidArgument;
     auto c = std::make_unique<Config>();
     c->params = to_wire(p);
     if (!valid_params(c->params)) return kResultInvalidArgument;
@@ -667,14 +732,22 @@ uint32_t GetVoiceNodeId(const VoiceType* voice) {
 
 size_t GetRequiredBufferSizeForAuxSendReturnBuffer(const AudioRendererParameter* p, int frame_count,
                                                    int channel_count) {
-    const size_t samples = size_t(p->sample_count) * size_t(std::max(frame_count, 0)) * size_t(std::max(channel_count, 0));
-    return (samples * 4 + 0xBF) & ~size_t{0x3F};
+    const size_t bytes = sample_storage(p, frame_count, channel_count, sizeof(int32_t));
+    constexpr size_t padding = wire::kAuxRingHeaderSize + 63;
+    if (!bytes || bytes > std::numeric_limits<size_t>::max() - padding) return 0;
+    return (bytes + padding) & ~size_t{63};
 }
 
 namespace {
 Result add_aux(AudioRendererConfig* config, AuxType* aux, MixRec* mix, void* send, void* ret, size_t size) {
     Config* c = config_of(config);
-    if (!c || !mix || !send || !ret || size <= wire::kAuxRingHeaderSize) return kResultInvalidArgument;
+    if (!c || !aux || !mix || mix->config != c || !mix->in_use || !send || !ret || size <= wire::kAuxRingHeaderSize)
+        return kResultInvalidArgument;
+    const auto capacity = (size - wire::kAuxRingHeaderSize) / sizeof(int32_t);
+    const auto send_addr = addr(send), ret_addr = addr(ret);
+    const auto distance = send_addr <= ret_addr ? ret_addr - send_addr : send_addr - ret_addr;
+    if (!capacity || capacity > static_cast<size_t>(INT32_MAX) || distance < size ||
+        send_addr % alignof(wire::AuxRing) || ret_addr % alignof(wire::AuxRing)) return kResultInvalidArgument;
     for (EffectRec& e : c->effects) {
         if (e.in_use) continue;
         const uint32_t id = e.id;
@@ -689,15 +762,16 @@ Result add_aux(AudioRendererConfig* config, AuxType* aux, MixRec* mix, void* sen
         std::memset(send, 0, wire::kAuxRingHeaderSize);
         std::memset(ret, 0, wire::kAuxRingHeaderSize);
         e.aux.sample_rate = uint32_t(c->params.sample_rate);
-        e.aux.capacity = static_cast<uint32_t>((size - wire::kAuxRingHeaderSize) / 4);
-        e.aux.send_address = addr(send);
-        e.aux.return_address = addr(ret);
+        e.aux.capacity = static_cast<uint32_t>(capacity);
+        e.aux.send_address = send_addr;
+        e.aux.return_address = ret_addr;
         aux->record = &e;
         return kResultSuccess;
     }
     return kResultOutOfResource;
 }
 void remove_aux(AuxType* aux) {
+    if (!aux) return;
     if (EffectRec* e = rec<EffectRec>(aux)) e->in_use = false;
     aux->record = nullptr;
 }
@@ -730,9 +804,11 @@ void SetAuxEnabled(AuxType* aux, bool enabled) {
 
 void SetAuxInputOutput(AuxType* aux, const int8_t* input, const int8_t* output, int count) {
     EffectRec* e = rec<EffectRec>(aux);
-    if (!e || count < 0 || count > wire::kMaxMixBuffers) return;
-    std::memcpy(e->aux.inputs, input, size_t(count));
-    std::memcpy(e->aux.outputs, output, size_t(count));
+    if (!e || count < 0 || count > wire::kMaxMixBuffers || (count && (!input || !output))) return;
+    if (count) {
+        std::memcpy(e->aux.inputs, input, size_t(count));
+        std::memcpy(e->aux.outputs, output, size_t(count));
+    }
     e->aux.channel_count = uint32_t(count);
 }
 
@@ -749,13 +825,14 @@ int ReadAuxSendBuffer(AuxType* aux, int32_t* buffer, int count) {
     EffectRec* e = rec<EffectRec>(aux);
     if (!e || !buffer || count <= 0 || !e->aux.capacity) return 0;
     const uint64_t cap = e->aux.capacity;
-    const auto* data = reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(e->send) + wire::kAuxRingHeaderSize);
+    auto* data = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(e->send) + wire::kAuxRingHeaderSize);
     const uint64_t written = std::atomic_ref<uint64_t>(e->send->dsp.write_count).load(std::memory_order_acquire);
     std::atomic_ref<uint64_t> read(e->send->cpu.read_count);
     uint64_t at = read.load(std::memory_order_relaxed);
     if (written - at > cap) at = written - cap;  // the game fell a whole ring behind: the oldest is gone
     const uint64_t n = std::min<uint64_t>(written - at, uint64_t(count));
-    for (uint64_t k = 0; k < n; k++) buffer[k] = data[(at + k) % cap];
+    for (uint64_t k = 0; k < n; k++)
+        buffer[k] = std::atomic_ref<int32_t>(data[(at + k) % cap]).load(std::memory_order_relaxed);
     read.store(at + n, std::memory_order_release);
     return int(n);
 }
@@ -768,7 +845,9 @@ int WriteAuxReturnBuffer(AuxType* aux, const int32_t* buffer, int count) {
     const uint64_t consumed = std::atomic_ref<uint64_t>(e->ret->dsp.read_count).load(std::memory_order_acquire);
     std::atomic_ref<uint64_t> written(e->ret->cpu.write_count);
     const uint64_t at = written.load(std::memory_order_relaxed);
-    const uint64_t n = std::min<uint64_t>(cap - (at - consumed), uint64_t(count));
+    const uint64_t used = at - consumed;
+    if (used >= cap) return 0;
+    const uint64_t n = std::min<uint64_t>(cap - used, uint64_t(count));
     for (uint64_t k = 0; k < n; k++) data[(at + k) % cap] = buffer[k];
     written.store(at + n, std::memory_order_release);
     return int(n);
@@ -787,7 +866,9 @@ SinkRec* free_sink(Config* c) {
 Result AddDeviceSink(AudioRendererConfig* config, DeviceSinkType* sink, FinalMixType* mix, const int8_t* input,
                      int input_count, const char* name) {
     Config* c = config_of(config);
-    if (!c || !rec<MixRec>(mix) || input_count < 1 || input_count > wire::kMaxChannels) return kResultInvalidArgument;
+    const auto* source = rec<MixRec>(mix);
+    if (!c || !sink || !source || source->config != c || !source->in_use || !input ||
+        input_count < 1 || input_count > wire::kMaxChannels) return kResultInvalidArgument;
     SinkRec* s = free_sink(c);
     if (!s) return kResultOutOfResource;
     const uint32_t id = s->id;
@@ -806,7 +887,7 @@ Result AddDeviceSink(AudioRendererConfig* config, DeviceSinkType* sink, FinalMix
 }
 
 void SetDownMixParameter(DeviceSinkType* sink, const DownMixParameter* p) {
-    if (SinkRec* s = rec<SinkRec>(sink)) std::memcpy(s->in.device.downmix, p->coefficient, sizeof p->coefficient);
+    if (SinkRec* s = rec<SinkRec>(sink); s && p) std::memcpy(s->in.device.downmix, p->coefficient, sizeof p->coefficient);
 }
 void SetDownMixParameterEnabled(DeviceSinkType* sink, bool enabled) {
     if (SinkRec* s = rec<SinkRec>(sink)) s->in.device.downmix_enabled = enabled;
@@ -818,15 +899,16 @@ uint32_t GetSinkNodeId(const DeviceSinkType* sink) {
 
 size_t GetRequiredBufferSizeForCircularBufferSink(const AudioRendererParameter* p, int frame_count,
                                                   int channel_count, int sample_format) {
-    return size_t(p->sample_count) * size_t(std::max(frame_count, 0)) * size_t(std::max(channel_count, 0)) *
-           dsp::sample_bytes(static_cast<wire::SampleFormat>(sample_format));
+    return sample_storage(p, frame_count, channel_count, dsp::sample_bytes(static_cast<wire::SampleFormat>(sample_format)));
 }
 
 Result AddCircularBufferSink(AudioRendererConfig* config, CircularBufferSinkType* sink, FinalMixType* mix,
                              const int8_t* input, int input_count, void* buffer, size_t size, int sample_format) {
     Config* c = config_of(config);
-    if (!c || !rec<MixRec>(mix) || input_count < 1 || input_count > wire::kMaxChannels || !buffer || size < 2 ||
-        size > 0xFFFFFFFFu || sample_format != int(wire::SampleFormat::PcmInt16))
+    const auto* source = rec<MixRec>(mix);
+    if (!c || !sink || !source || source->config != c || !source->in_use || !input || input_count < 1 ||
+        input_count > wire::kMaxChannels || !buffer || size < 2 || size > UINT32_MAX ||
+        sample_format != int(wire::SampleFormat::PcmInt16))
         return kResultInvalidArgument;
     SinkRec* s = free_sink(c);
     if (!s) return kResultOutOfResource;
@@ -849,6 +931,7 @@ Result AddCircularBufferSink(AudioRendererConfig* config, CircularBufferSinkType
 }
 
 void RemoveCircularBufferSink(AudioRendererConfig*, CircularBufferSinkType* sink, FinalMixType*) {
+    if (!sink) return;
     if (SinkRec* s = rec<SinkRec>(sink)) s->in_use = false;
     sink->record = nullptr;
 }
@@ -861,7 +944,7 @@ size_t ReadCircularBufferSink(CircularBufferSinkType* sink, void* buffer, size_t
     const uint32_t ring = k.size & ~1u;
     if (!ring) return 0;
     const auto* data = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(k.address));
-    const size_t available = (s->written_offset + ring - s->read_offset) % ring;
+    const size_t available = static_cast<size_t>((uint64_t{s->written_offset} + ring - s->read_offset) % ring);
     const size_t n = std::min(available, size);
     auto* out = static_cast<uint8_t*>(buffer);
     for (size_t done = 0; done < n;) {
@@ -885,6 +968,7 @@ constexpr const char* kDeviceNames[] = {"AudioTvOutput", "AudioStereoJackOutput"
 }
 
 int ListAudioDeviceName(AudioDeviceName* names, int count) {
+    if (!names) return 0;
     int n = 0;
     for (const char* name : kDeviceNames) {
         if (n >= count) break;
@@ -908,13 +992,17 @@ int GetActiveAudioDeviceChannelCountForOutput() { return output_channels(); }
 // ---- PerformanceInfo: a cursor over the frames RequestUpdate wrote ----------------------------------------------
 
 namespace {
-void performance_point(PerformanceInfo* self, uint64_t header) {
-    wire::PerformanceFrameHeader h;
+bool performance_header(const PerformanceInfo* self, uint64_t header, wire::PerformanceFrameHeader& h) {
+    if (!self || !self->buffer || header < self->buffer || self->size > UINT64_MAX - self->buffer ||
+        header - self->buffer > self->size || self->size - (header - self->buffer) < sizeof h) return false;
     std::memcpy(&h, reinterpret_cast<const void*>(static_cast<uintptr_t>(header)), sizeof h);
-    if (h.magic != wire::kPerformanceMagic) {
-        *self = PerformanceInfo{};
-        return;
-    }
+    if (h.magic != wire::kPerformanceMagic || h.entry_count < 0 || h.detail_count < 0 || h.next_offset < 0) return false;
+    const uint64_t bytes = sizeof h + uint64_t(h.entry_count) * wire::kPerformanceEntrySize +
+                           uint64_t(h.detail_count) * wire::kPerformanceDetailSize;
+    return bytes <= self->size - (header - self->buffer) && (!h.next_offset || uint64_t(h.next_offset) >= bytes);
+}
+
+void performance_point(PerformanceInfo* self, uint64_t header, const wire::PerformanceFrameHeader& h) {
     self->header = header;
     const uint64_t entries = header + sizeof h;
     self->entries = h.entry_count ? entries : 0;
@@ -922,48 +1010,46 @@ void performance_point(PerformanceInfo* self, uint64_t header) {
 }
 }  // namespace
 
-void PerformanceInfo_Construct(PerformanceInfo* self) { *self = PerformanceInfo{}; }
+void PerformanceInfo_Construct(PerformanceInfo* self) { if (self) *self = PerformanceInfo{}; }
 void PerformanceInfo_Destruct(PerformanceInfo*) {}
 
 bool PerformanceInfo_SetBuffer(PerformanceInfo* self, const void* buffer, size_t size) {
-    if (!buffer || size < sizeof(wire::PerformanceFrameHeader)) {
+    if (!self) return false;
+    *self = PerformanceInfo{};
+    self->buffer = addr(buffer);
+    self->size = size;
+    wire::PerformanceFrameHeader h;
+    if (!performance_header(self, self->buffer, h)) {
         *self = PerformanceInfo{};
         return false;
     }
-    self->buffer = addr(buffer);
-    self->size = size;
-    performance_point(self, self->buffer);
-    return self->header != 0;
+    performance_point(self, self->buffer, h);
+    return true;
 }
 
 bool PerformanceInfo_MoveToNextFrame(PerformanceInfo* self) {
-    if (!self->header) return false;
     wire::PerformanceFrameHeader h;
-    std::memcpy(&h, reinterpret_cast<const void*>(static_cast<uintptr_t>(self->header)), sizeof h);
-    if (h.next_offset < 1) return false;
-    const uint64_t next = self->header + uint64_t(h.next_offset);
-    if (next + sizeof h > self->buffer + self->size) return false;
-    const uint64_t buffer = self->buffer, size = self->size;
-    performance_point(self, next);
-    if (!self->header) return false;
-    self->buffer = buffer, self->size = size;
+    if (!self || !performance_header(self, self->header, h) || !h.next_offset) return false;
+    const auto skip = uint64_t(h.next_offset);
+    if (skip > self->size - (self->header - self->buffer)) return false;
+    const uint64_t next = self->header + skip;
+    if (!performance_header(self, next, h)) return false;
+    performance_point(self, next, h);
     return true;
 }
 
 const void* PerformanceInfo_GetEntries(const PerformanceInfo* self, int* count) {
-    *count = 0;
-    if (!self->header) return nullptr;
+    if (count) *count = 0;
     wire::PerformanceFrameHeader h;
-    std::memcpy(&h, reinterpret_cast<const void*>(static_cast<uintptr_t>(self->header)), sizeof h);
-    *count = h.entry_count;
-    return reinterpret_cast<const void*>(static_cast<uintptr_t>(self->entries));
+    if (!self || !performance_header(self, self->header, h) || !h.entry_count) return nullptr;
+    if (count) *count = h.entry_count;
+    return reinterpret_cast<const void*>(static_cast<uintptr_t>(self->header + sizeof h));
 }
 
 int PerformanceInfo_GetTotalProcessingTime(const PerformanceInfo* self) {
-    if (!self->header) return 0;
     wire::PerformanceFrameHeader h;
-    std::memcpy(&h, reinterpret_cast<const void*>(static_cast<uintptr_t>(self->header)), sizeof h);
-    return static_cast<int>(h.total_processing_time);
+    if (!self || !performance_header(self, self->header, h)) return 0;
+    return static_cast<int>(std::min(h.total_processing_time, uint32_t(std::numeric_limits<int>::max())));
 }
 
 }  // namespace nx::audio::api

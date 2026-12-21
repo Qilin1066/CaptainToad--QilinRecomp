@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "fs_guest.hpp"
+#include <nx/guest_buffer.hpp>
 
 namespace {
 
@@ -68,6 +69,17 @@ int main() {
     check(!write_fits(INT64_MAX - 4, 8, 0, true, end), "an end past 2^63 is out of range");
     check(write_fits(int64_t(3) << 31, 4, int64_t(4) << 31, false, end) && end == (int64_t(3) << 31) + 4,
           "an offset past 4 GiB is kept whole");
+
+    check(refused(std::string_view("part\0other", 10)), "a name with an embedded NUL is refused");
+    check(!write_fits(0, 1, -1, true, end), "an unknown file size does not allow an append");
+    check(nx::guest_buffer_fits(0, 0) && nx::guest_buffer_fits(0x1000, 0x80), "empty and representable buffer ranges are accepted");
+    check(!nx::guest_buffer_fits(0, 1) && !nx::guest_buffer_fits(UINTPTR_MAX - 5, 8),
+          "nonempty buffers require a representable address range");
+    using nx::fs_guest::utf8_prefix;
+    const std::string_view name = "a\xE3\x82\xBB";
+    check(utf8_prefix(name, 0) == 0 && utf8_prefix(name, 2) == 1 &&
+              utf8_prefix(name, 3) == 1 && utf8_prefix(name, 4) == 4,
+          "directory names are shortened only at complete UTF-8 characters");
 
     if (failures) return 1;
     std::puts("fs_guest_test: all passed");

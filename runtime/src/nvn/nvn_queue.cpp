@@ -128,20 +128,25 @@ void dump_window_draw(std::span<const std::shared_ptr<const render::CommandList>
 
 void stat_submitted(std::span<const std::shared_ptr<const render::CommandList>> lists) {
     dump_window_draw(lists);
+    uint64_t draws = 0, window_draws = 0, window_targets = 0, window_copies = 0;
     for (const auto& l : lists) {
         bool window = false;
         for (const render::Command& cmd : l->commands) {
             if (const auto* t = std::get_if<render::SetRenderTargets>(&cmd)) {
                 window = std::any_of(t->colors.begin(), t->colors.end(), is_window_texture);
-                g_window_targets += window;
+                window_targets += window;
             } else if (const auto* cp = std::get_if<render::CopyTexture>(&cmd)) {
-                g_window_copies += is_window_texture(cp->dst);
+                window_copies += is_window_texture(cp->dst);
             } else if (std::holds_alternative<render::Draw>(cmd) || std::holds_alternative<render::DrawIndexed>(cmd)) {
-                g_submitted_draws++;
-                g_window_draws += window;
+                ++draws;
+                window_draws += window;
             }
         }
     }
+    g_submitted_draws.fetch_add(draws, std::memory_order_relaxed);
+    g_window_draws.fetch_add(window_draws, std::memory_order_relaxed);
+    g_window_copies.fetch_add(window_copies, std::memory_order_relaxed);
+    g_window_targets.fetch_add(window_targets, std::memory_order_relaxed);
 }
 
 void log_stats(uint64_t present) {
@@ -167,7 +172,7 @@ void log_stats(uint64_t present) {
 
 struct CommandBuffer : Object {
     std::mutex lock;
-    std::shared_ptr<render::CommandList> recording = std::make_shared<render::CommandList>();
+    render::CommandList recording;
     // The memory the game hands over, and what recording "uses" of it. Engines read the used amount after
     // EndRecording (a list that used nothing is not submitted) and the free amount (to add memory in time): usage
     // grows with the commands recorded, survives recordings like real usage, and starts again when memory is added.
@@ -180,14 +185,8 @@ struct CommandBuffer : Object {
 
 constexpr uint64_t kCommandBytes = 16, kControlBytes = 4;  // per recorded command
 
-uint64_t used(uint64_t size, uint64_t base, size_t commands, uint64_t per) {
-    return std::min(base + commands * per, size > 64 ? size - 64 : 0);
-}
-
 // The command handles and the lists they name (command_handles.hpp).
 CommandHandles<render::CommandList> g_handles;
-
-std::shared_ptr<const render::CommandList> command_list(uint64_t handle) { return g_handles.get(handle); }
 
 void CommandBufferInitialize(CPU& c) {  // NVNboolean (NVNcommandBuffer*, NVNdevice*)
     make<CommandBuffer>(c.x[0]);
@@ -199,7 +198,7 @@ void CommandBufferFinalize(CPU& c) { destroy(c.x[0]); }
 void CommandBufferBeginRecording(CPU& c) {
     if (auto* cb = get<CommandBuffer>(c.x[0])) {
         std::lock_guard lk(cb->lock);
-        cb->recording = std::make_shared<render::CommandList>();
+        cb->recording.commands.clear();
     }
 }
 
@@ -210,18 +209,22 @@ void CommandBufferEndRecording(CPU& c) {
         c.x[0] = 0;
         return;
     }
+    std::lock_guard lk(cb->lock);
+    const size_t count = cb->recording.commands.size();
     std::shared_ptr<render::CommandList> list;
+    if (count) {
+        list = std::make_shared<render::CommandList>();
+        list->commands.swap(cb->recording.commands);
+    }
+    const uint64_t used = command_memory_used(cb->command_size, cb->command_base, count, kCommandBytes);
     uint64_t start = 0, end = 0;
-    {
-        std::lock_guard lk(cb->lock);
-        list = std::exchange(cb->recording, std::make_shared<render::CommandList>());
-        const uint64_t command_used = used(cb->command_size, cb->command_base, list->commands.size(), kCommandBytes);
+    if (used <= UINT64_MAX - cb->command_memory) {
         start = cb->command_memory + cb->command_base;
-        end = cb->command_memory + command_used;
-        cb->command_base = command_used;
-        cb->control_base = used(cb->control_size, cb->control_base, list->commands.size(), kControlBytes);
+        end = cb->command_memory + used;
     }
     c.x[0] = g_handles.add(std::move(list), start, end);
+    cb->command_base = used;
+    cb->control_base = command_memory_used(cb->control_size, cb->control_base, count, kControlBytes);
 }
 
 void AddCommandMemory(CPU& c) {  // (NVNcommandBuffer*, const NVNmemoryPool*, ptrdiff_t offset, size_t size)
@@ -249,8 +252,8 @@ void memory_query(CPU& c) {
     }
     std::lock_guard lk(cb->lock);
     const uint64_t size = Command ? cb->command_size : cb->control_size;
-    const uint64_t u = used(size, Command ? cb->command_base : cb->control_base, cb->recording->commands.size(),
-                            Command ? kCommandBytes : kControlBytes);
+    const uint64_t u = command_memory_used(size, Command ? cb->command_base : cb->control_base,
+                                           cb->recording.commands.size(), Command ? kCommandBytes : kControlBytes);
     c.x[0] = What == 0 ? u : What == 1 ? size : size - u;
 }
 
@@ -277,7 +280,8 @@ void SetRenderTargets(CPU& c) {
         const render::TextureView v = read_view(c, view);
         return render::TargetView{v.base_level, v.base_layer, v.nvn_format};
     };
-    for (uint32_t k = 0; k < std::min<uint32_t>(uint32_t(c.x[1]), 8); k++) {
+    const auto count = std::clamp(int32_t(c.x[1]), 0, 8);
+    for (uint32_t k = 0; k < static_cast<uint32_t>(count); ++k) {
         t.colors.push_back(c.x[2] ? render_texture(ld<uint64_t>(c.x[2] + 8 * k)) : 0);
         if (c.x[3]) t.views[k] = where(ld<uint64_t>(c.x[3] + 8 * k));
     }
@@ -373,14 +377,16 @@ void ClearTexture(CPU& c) {
 }
 
 void CallCommands(CPU& c) {  // (cmd, int count, const NVNcommandHandle*): the lists' commands, in place
-    std::vector<std::shared_ptr<const render::CommandList>> lists;
-    for (uint32_t k = 0; k < uint32_t(c.x[1]); k++)
-        if (auto l = command_list(ld<uint64_t>(c.x[2] + 8 * k))) lists.push_back(std::move(l));
-    if (auto* cb = get<CommandBuffer>(c.x[0])) {
-        std::lock_guard lk(cb->lock);
-        for (const auto& l : lists)
-            cb->recording->commands.insert(cb->recording->commands.end(), l->commands.begin(), l->commands.end());
-    }
+    const int32_t count = int32_t(c.x[1]);
+    if (count <= 0 || !c.x[2]) return;
+    auto* cb = get<CommandBuffer>(c.x[0]);
+    if (!cb) return;
+    const auto lists = g_handles.resolve(size_t(count),
+                                         [&](size_t i) { return ld<uint64_t>(c.x[2] + sizeof(uint64_t) * i); },
+                                         [](uint64_t) {});
+    std::lock_guard lk(cb->lock);
+    for (const auto& l : lists)
+        cb->recording.commands.insert(cb->recording.commands.end(), l->commands.begin(), l->commands.end());
 }
 
 // ---- syncs and queues -------------------------------------------------------------------------------------------
@@ -420,17 +426,21 @@ void QueueInitialize(CPU& c) { c.x[0] = 1; }  // NVNboolean (NVNqueue*, const NV
 void QueueFinalize(CPU&) {}
 
 void QueueSubmitCommands(CPU& c) {  // (NVNqueue*, int count, const NVNcommandHandle*)
-    std::vector<std::shared_ptr<const render::CommandList>> lists;
-    static std::atomic<uint32_t> unknown{0};
-    for (uint32_t k = 0; k < uint32_t(c.x[1]); k++) {
-        const uint64_t handle = ld<uint64_t>(c.x[2] + 8 * k);
-        if (auto l = command_list(handle))
-            lists.push_back(std::move(l));
-        else if (unknown++ < 5)
-            log("nvn: submitted handle %llx is unknown", static_cast<unsigned long long>(handle));
-    }
+    const int32_t count = int32_t(c.x[1]);
+    if (count <= 0 || !c.x[2]) return;
+    static std::atomic<uint64_t> unknown{0};
+    std::array<uint64_t, 5> missing{};
+    size_t reported = 0;
+    auto lists = g_handles.resolve(size_t(count),
+                                   [&](size_t i) { return ld<uint64_t>(c.x[2] + sizeof(uint64_t) * i); },
+                                   [&](uint64_t handle) {
+                                       if (unknown.fetch_add(1, std::memory_order_relaxed) < missing.size())
+                                           missing[reported++] = handle;
+                                   });
+    for (size_t i = 0; i < reported; ++i)
+        log("nvn: submitted handle %llx is unknown", static_cast<unsigned long long>(missing[i]));
     if (g_stats) stat_submitted(lists);
-    render::submit(lists);
+    if (!lists.empty()) render::submit(std::move(lists));
 }
 
 void QueueFlush(CPU&) {}
@@ -552,8 +562,9 @@ void WindowGetNumActiveTextures(CPU& c) {
 
 void WindowSetNumActiveTextures(CPU& c) {
     if (auto* w = get<Window>(c.x[0])) {
-        w->active = std::clamp(int(c.x[1]), 1, std::max(1, int(w->textures.size())));
-        w->next %= w->active;  // (fewer active: the next acquire stays among them)
+        const auto count = int(w->textures.size());
+        w->active = count ? std::clamp(int32_t(c.x[1]), 1, count) : 0;
+        w->next = w->active ? w->next % w->active : 0;
     }
 }
 
@@ -582,26 +593,28 @@ void WindowGetCrop(CPU& c) {  // (const NVNwindow*, NVNrectangle* crop)
 
 
 void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
+    const auto* w = get<Window>(c.x[1]);
+    const int32_t index = int32_t(c.x[2]);
+    if (!w || index < 0 || static_cast<std::size_t>(index) >= w->textures.size()) return;
+    const uint64_t texture = w->textures[static_cast<std::size_t>(index)];
+    if (!texture) return;
     // The display's flip: the game goes on once its frame would be shown (on the console, it waits for the next
     // texture or the vsync event), at 60 Hz over the present interval, or at the player's frame cap. The renderer
     // gets the flip's time with the frame, to show it then.
     const uint64_t flip = pacing::schedule_present();
-    if (const auto* w = get<Window>(c.x[1]); w && int(c.x[2]) >= 0 && size_t(c.x[2]) < w->textures.size()) {
-        const uint64_t texture = w->textures[size_t(c.x[2])];
-        static const bool red = [] {  // TOAD_DEBUG_PRESENT_RED=1: a red window texture, to test the present path
-            const char* v = std::getenv("TOAD_DEBUG_PRESENT_RED");
-            return v && *v == '1';
-        }();
-        render::present(texture, flip);
-        if (red) {  // after the present: the game's next frames draw over it
-            auto list = std::make_shared<render::CommandList>();
-            for (uint64_t t : w->textures) {
-                list->commands.push_back(render::SetRenderTargets{{t}, 0, {}});
-                list->commands.push_back(render::ClearColor{0, {1, 0, 0, 1}, 0xF});
-            }
-            const std::shared_ptr<const render::CommandList> lists[] = {list};
-            render::submit(lists);
+    static const bool red = [] {  // TOAD_DEBUG_PRESENT_RED=1: a red window texture, to test the present path
+        const char* v = std::getenv("TOAD_DEBUG_PRESENT_RED");
+        return v && *v == '1';
+    }();
+    render::present(texture, flip);
+    if (red) {  // after the present: the game's next frames draw over it
+        auto list = std::make_shared<render::CommandList>();
+        for (uint64_t t : w->textures) {
+            list->commands.push_back(render::SetRenderTargets{{t}, 0, {}});
+            list->commands.push_back(render::ClearColor{0, {1, 0, 0, 1}, 0xF});
         }
+        const std::shared_ptr<const render::CommandList> lists[] = {list};
+        render::submit(lists);
     }
 #if TOAD_REPLAY
     replay::on_present();  // a capture waits here until the main thread has the picture
@@ -665,7 +678,7 @@ void record(uint64_t command_buffer, render::Command command) {
     if (g_stats) g_recorded[command.index()]++;
     if (auto* cb = get<CommandBuffer>(command_buffer)) {
         std::lock_guard lk(cb->lock);
-        cb->recording->commands.push_back(std::move(command));
+        cb->recording.commands.push_back(std::move(command));
     }
 }
 
@@ -674,7 +687,7 @@ void record_stencil(uint64_t command_buffer, uint32_t faces, uint32_t render::St
         std::lock_guard lk(cb->lock);
         if (faces & 1) cb->stencil.front.*field = value;
         if (faces & 2) cb->stencil.back.*field = value;
-        cb->recording->commands.push_back(cb->stencil);
+        cb->recording.commands.push_back(cb->stencil);
     }
 }
 
