@@ -870,7 +870,7 @@ def main():
     env = {key: val for key, val in os.environ.items() if not key.upper().startswith(("TOAD_", "QILIN_"))}
     env["SDL_AUDIO_DRIVER"] = "dummy"
     with tempfile.TemporaryDirectory(prefix="qilin-replay-") as tmp:
-        folder = Path(tmp)
+        folder = Path(tmp).resolve()
         game = folder / "fixture \u4fdd\u5b58"
         make_game(game)
         check_layout(exe, env, game)

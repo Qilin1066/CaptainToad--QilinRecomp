@@ -42,7 +42,7 @@ bool starts(const std::string& text, const std::string& prefix) { return text.rf
 
 int main() {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    const fs::path game = fs::temp_directory_path() / ("toad_layout_test_" + std::to_string(stamp));
+    const fs::path game = fs::canonical(fs::temp_directory_path()) / ("toad_layout_test_" + std::to_string(stamp));
     fs::create_directories(game / "exefs");
     fs::create_directories(game / "romfs");
     fs::create_directories(game / "aoc" / "01009BF0072D5001");
