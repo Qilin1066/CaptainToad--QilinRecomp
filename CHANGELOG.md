@@ -11,6 +11,12 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-22
+
+- Improve portability of runtime and toolkit tests on Windows, Linux, and macOS.
+- Continue to test the native launch and replay in the standard build, and run the inspection commands under AddressSanitizer.
+- Redact local profile paths in crash reports and GPU captures.
+
 ## [0.4.2] - 2026-12-21
 
 - Include the shader setup helper in Windows, Linux, macOS, and Android player kits.
