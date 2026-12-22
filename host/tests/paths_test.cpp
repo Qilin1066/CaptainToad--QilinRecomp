@@ -115,7 +115,7 @@ int move_test() {
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
     if (argc > 1 && std::string(argv[1]) == "move") return move_test();
-    fs::path want = fs::temp_directory_path() / u8"qilin-paths-データ-Ærøskøbing-";
+    fs::path want = fs::canonical(fs::temp_directory_path()) / u8"qilin-paths-データ-Ærøskøbing-";
     want += std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(std::random_device{}());
     const bool launcher = argc > 1 && std::string(argv[1]) == "launcher";
     const bool explicit_path = argc > 1 && std::string(argv[1]) == "override";
