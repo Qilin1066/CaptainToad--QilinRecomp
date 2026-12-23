@@ -170,6 +170,18 @@ void motion_tests() {
     s = from_host(r);
     check(near3(s.angular_velocity, -0.5f, 0, 0) && near3(s.acceleration, 0, 0, -1), "bad acceleration preserves valid gyro");
 
+    // A sideways Joy-Con: tipping the far edge up (the pad's +x turn) is a turn about the Joy-Con's own y (left
+    // Joy-Con: its +y points to the player's left, so -y; right: its +y points right, so +y); a turn about the
+    // face's axis stays about z; at rest flat, gravity is the same.
+    MotionSample pad;
+    pad.angular_velocity = {1, 0, 0.5f};
+    pad.acceleration = {0, 1, 0};  // standing up, the far edge on top
+    s = sideways_joycon(pad, false);
+    check(near3(s.angular_velocity, 0, -1, 0.5f) && near3(s.acceleration, 1, 0, 0), "sideways left Joy-Con: its own axes");
+    s = sideways_joycon(pad, true);
+    check(near3(s.angular_velocity, 0, 1, 0.5f) && near3(s.acceleration, -1, 0, 0), "sideways right Joy-Con: its own axes");
+    check(near3(sideways_joycon(MotionSample{}, true).acceleration, 0, 0, -1), "flat: gravity unchanged");
+
     s = from_mouse(0.5f, 0, 0.1f, 0.25f);  // a quarter of the picture's width in 0.1 s
     check(near3(s.angular_velocity, 0, 0, -0.625f), "mouse right turns about -z (0.0625 turns in 0.1 s)");
     s = from_mouse(0, 0.5f, 0.1f, 0.25f);

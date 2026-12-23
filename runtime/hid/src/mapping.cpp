@@ -137,6 +137,13 @@ MotionSample from_host(const MotionReading& r) {
     return s;
 }
 
+MotionSample sideways_joycon(const MotionSample& s, bool right) {
+    const auto turn = [right](Float3 v) {
+        return right ? Float3{-v.y, v.x, v.z} : Float3{v.y, -v.x, v.z};
+    };
+    return {turn(s.acceleration), turn(s.angular_velocity)};
+}
+
 MotionSample from_mouse(float dx, float dy, float dt, float turns_per_width) {
     MotionSample s;
     if (!(dt > 0.0f) || !std::isfinite(dt)) return s;

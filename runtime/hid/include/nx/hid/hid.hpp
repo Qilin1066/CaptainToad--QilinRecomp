@@ -118,6 +118,11 @@ MotionSample from_host(const qilin::host::MotionReading& reading);
 // The mouse moved by (dx, dy) screen units (2 = the picture's width) over dt seconds: the controller turned that
 // way, as if pointing with it (right: about -z; up: about +x).
 MotionSample from_mouse(float dx, float dy, float dt, float turns_per_width);
+// A sample in a sideways controller's frame (x right, y away from the player: a single Joy-Con held horizontally as
+// the host reports it, SDL's mini-gamepad axes, or any other pad standing in for one) to that Joy-Con's own frame,
+// which nn::hid's six-axis state is in whatever the hold (only sticks and buttons follow the hold type). A left
+// Joy-Con sideways has its top to the player's left and its rail away; a right one its top to the right.
+MotionSample sideways_joycon(const MotionSample& s, bool right);
 
 // The sensor's orientation: gyro integrated, drift pulled towards the accelerometer's gravity.
 class MotionFusion {

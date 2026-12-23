@@ -418,7 +418,11 @@ struct Motion {
 std::array<Motion, kPlayers> g_motion;
 int64_t g_seven_sampling = 0;
 
-void push(Motion& m, const MotionSample& s, float dt, bool real_accel, bool attached) {
+// `style`: the player's npad style. A single Joy-Con held sideways gets its samples in its own frame
+// (sideways_joycon): the host's are a sideways pad's, and the game turns them back by the hold itself.
+void push(Motion& m, const MotionSample& raw, float dt, bool real_accel, bool attached, uint32_t style) {
+    const bool sideways = g_npad.hold == NpadJoyHoldType::Horizontal && (style == kStyleJoyLeft || style == kStyleJoyRight);
+    const MotionSample s = sideways ? sideways_joycon(raw, style == kStyleJoyRight) : raw;
     m.fusion.update(s, dt, real_accel);
     SixAxisSensorState st{};
     st.delta_time_ns = std::llround(double(dt) * 1e9);
@@ -450,6 +454,7 @@ void update_motion(int player) {
     if (!cfg().motion || !focused) readings.clear();
     if (!readings.empty()) {
         const bool attached = connected(player);
+        const uint32_t style = style_of_slot(slot_of_player(player));
         bool sampled = false;
         const auto finite = [](const float (&axis)[3]) {
             return std::ranges::all_of(axis, [](float value) { return std::isfinite(value); });
@@ -465,7 +470,7 @@ void update_motion(int player) {
             if (m.last_reading_ns && r.ns <= *m.last_reading_ns) continue;
             const float dt = m.last_reading_ns ? float(double(r.ns - *m.last_reading_ns) * 1e-9) : 0.005f;
             m.last_reading_ns = r.ns;
-            push(m, from_host(r), std::clamp(dt, 0.0005f, 0.1f), true, attached);
+            push(m, from_host(r), std::clamp(dt, 0.0005f, 0.1f), true, attached, style);
             sampled = true;
         }
         if (sampled) {
@@ -518,7 +523,7 @@ void update_motion(int player) {
     } else {
         m.mouse_held = false;
     }
-    push(m, s, dt, false, connected(player));
+    push(m, s, dt, false, connected(player), style);
 }
 
 int handle_player(uint64_t handle_ref) {
