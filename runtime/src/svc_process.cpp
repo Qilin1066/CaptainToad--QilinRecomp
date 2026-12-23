@@ -1,6 +1,9 @@
 // Process-level SVCs and state that do not touch the scheduler: svcGetInfo, thread core masks, transfer memory
 // mappings, and the initial static TLS every thread starts with. kernel.cpp dispatches to these.
 #include <algorithm>
+#include <array>
+#include <mutex>
+#include <random>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -9,10 +12,24 @@
 #include <nx/runtime.h>
 
 #include "kernel.h"
+#include <nx/replay/replay.hpp>
 
 namespace nx {
 
 // ---- svcGetInfo -------------------------------------------------------------------------------------------------
+
+// RandomEntropy (GetInfo 11, sub 0..3): what nn::os seeds its random numbers from. Horizon makes it per process at
+// random; a fixed value gave every run the same "random" choices. A replay keeps the fixed one (the same run each time).
+static uint64_t random_entropy(uint64_t sub) {
+    if (replay::active()) return 0x1234567890ABCDEFull ^ sub;
+    static const std::array<uint64_t, 4> words = [] {
+        std::random_device rd;
+        std::array<uint64_t, 4> w{};
+        for (uint64_t& v : w) v = (uint64_t(rd()) << 32) ^ rd();
+        return w;
+    }();
+    return words[size_t(sub & 3)];
+}
 
 uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
     (void)handle;
@@ -29,7 +46,7 @@ uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
         case 8: return 0;  // IsCurrentProcessBeingDebugged
         case 9: return 0;  // ResourceLimit handle
         case 10: return 0;  // IdleTickCount
-        case 11: return 0x1234567890ABCDEFull ^ sub;  // RandomEntropy
+        case 11: return random_entropy(sub);  // RandomEntropy
         case 12: return kAddressSpaceBase;
         case 13: return kAddressSpaceSize;
         case 14: return kStackBase;
@@ -64,7 +81,8 @@ uint32_t set_thread_core_mask(uint32_t handle, int32_t ideal, uint64_t mask) {
     constexpr int32_t kCores = 4;
     if (ideal < -3 || ideal >= kCores) return kInvalidCoreId;
     auto t = std::dynamic_pointer_cast<KThread>(handle_get(handle));
-    if (!t || ideal == -3) return 0;  // -3: keep the ideal core
+    if (!t) return 0xE401;  // InvalidHandle
+    if (ideal == -3) return 0;  // -3: keep the ideal core
     if (ideal == -2) ideal = 0;       // the process's default core (main.npdm)
     if (ideal < 0 || !((mask >> ideal) & 1))
         for (int k = 0; k < kCores; k++)
@@ -73,6 +91,7 @@ uint32_t set_thread_core_mask(uint32_t handle, int32_t ideal, uint64_t mask) {
                 break;
             }
     if (ideal >= 0) t->core.store(ideal, std::memory_order_relaxed);
+    if (mask & 0xF) t->affinity.store(mask & 0xF, std::memory_order_relaxed);
     return 0;
 }
 

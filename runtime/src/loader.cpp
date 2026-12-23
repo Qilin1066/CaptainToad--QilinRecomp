@@ -573,8 +573,9 @@ void load_modules(const ModuleInfo* const* mods, size_t count, const std::string
             if (!target && (target = find_symbol(s.name))) linked++;
             if (!target && !s.imported) target = lm.base + s.value;
             if (!target) {
-                // Unresolved: functions get a logging stub; data stays null.
-                if (s.type == 2 || s.type == 0) target = hle_address(s.name);
+                // Unresolved: functions get a logging stub; data stays null. A weak import stays null as rtld leaves it
+                // (code that tests `if (&weak_fn)` must see it absent, not call a stub that answers 0).
+                if (s.bind != 2 && (s.type == 2 || s.type == 0)) target = hle_address(s.name);
                 missing++;
                 if (g_trace) log("unresolved: %s", s.name);
             }

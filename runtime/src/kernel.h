@@ -40,6 +40,7 @@ struct KThread : KObject {
     uint64_t last_tick_call = 0;  // nn::os::GetSystemTick back-off
     uint32_t tick_spins = 0;
     std::atomic<int> prio{44}, core{0};
+    std::atomic<uint64_t> affinity{0xF};  // the affinity mask SetThreadCoreMask gave (GetThreadCoreMask)
     bool started = false, exited = false, cancel = false;
     // wait state (under the kernel lock)
     bool wake = false;
@@ -66,6 +67,7 @@ struct EventState {
 
 struct KEvent : KObject {
     std::shared_ptr<EventState> state;
+    bool writable = true;  // svcCreateEvent's first handle; the second (readable) end can't SignalEvent
     bool signaled() const override { return state->signaled; }
     const EventState* event_state() const override { return state.get(); }
 };

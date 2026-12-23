@@ -30,6 +30,17 @@ namespace nx {
 namespace kstate {  // kernel_state.h
 
 std::recursive_mutex g_k;
+std::mutex g_map_lock;  // svcMapMemory / svcUnmapMemory, each check and change at once
+
+// Every page of [addr, addr + size) in `state` (vm_query's blocks).
+static bool range_in_state(uint64_t addr, uint64_t size, uint32_t state) {
+    for (uint64_t at = addr; at < addr + size;) {
+        const VmInfo b = vm_query(at);
+        if (b.state != state || b.addr + b.size <= at) return false;
+        at = b.addr + b.size;
+    }
+    return true;
+}
 std::atomic<uint64_t> g_next_thread_id{0x50};
 std::atomic<uint64_t> g_heap_size{0};
 
@@ -153,7 +164,11 @@ static std::chrono::steady_clock::time_point steady_after(int64_t ns) {
 // Wait (with g_k held) until `self->wake` or timeout (ns, <0 = forever). Returns false on timeout.
 static bool block(std::unique_lock<std::recursive_mutex>& lk, KThread* self, int64_t timeout_ns) {
     if (sched::on()) {
-        if (!self->wake) sched::park(lk, *self, sched::deadline_after(timeout_ns));
+        // Parked until woken for this wait or timed out: a turn handed over for another reason (a cancel's
+        // sched::ready, say) must not return as if the mutex or condition had been passed to this thread.
+        const uint64_t deadline = sched::deadline_after(timeout_ns);
+        while (!self->wake)
+            if (!sched::park(lk, *self, deadline)) break;  // (false: the deadline came)
         return self->wake;
     }
     if (timeout_ns < 0) {
@@ -348,6 +363,7 @@ static uint32_t svc_signal_to_address(uint64_t addr, uint32_t type, int32_t valu
 
 static uint32_t svc_wait_synchronization(CPU& c, uint64_t handles, int32_t count, int64_t timeout) {
     if (count < 0 || (count && (!handles || uint64_t(count) * 4 > UINT64_MAX - handles))) return 0xF001;
+    if (count > 0x40) return 0xEE01;  // OutOfRange: Horizon waits on at most 64 handles
     std::unique_lock lk(g_k);
     std::vector<std::shared_ptr<KObject>> objs;
     std::vector<uint32_t> numbers;
@@ -383,11 +399,12 @@ static uint32_t svc_wait_synchronization(CPU& c, uint64_t handles, int32_t count
             objs[i]->consume();
             return 0;
         }
+        // Horizon's order: a poll (timeout 0) times out and leaves a pending cancel for the next real wait.
+        if (timeout == 0) return 0xEA01;
         if (self->cancel) {
             self->cancel = false;
             return 0xEC01;
         }
-        if (timeout == 0) return 0xEA01;
         if (!leave.registered && !objs.empty()) {
             identities.reserve(objs.size());
             for (const auto& object : objs) identities.push_back(sync_identity(*object));
@@ -516,8 +533,8 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
     switch (imm) {
         case 0x01: {  // SetHeapSize(size) -> addr
             uint64_t size = c.x[1];
-            if (size > kHeapMax) {
-                rc = 0xD001;
+            if (size % 0x200000 || size > kHeapMax) {  // InvalidSize: whole 2 MiB blocks, below the heap's limit
+                rc = 0xCA01;
                 break;
             }
             const std::lock_guard lock(g_k);
@@ -549,16 +566,41 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             break;
         case 0x04: {  // MapMemory(dst, src, size): src becomes inaccessible, so a copy behaves the same
             uint64_t dst = c.x[0], src = c.x[1], size = c.x[2];
+            // One map at a time, and only into free pages of the stack region, as Horizon checks: nn::os picks
+            // a random place for each thread's stack and takes the kernel's refusal as "try another"; two
+            // threads made at once could otherwise both be given overlapping stacks (and one copied over the other).
+            const std::lock_guard map_lock(g_map_lock);
+            if ((dst | src | size) & 0xFFF || size == 0) {
+                rc = size == 0 || (size & 0xFFF) ? 0xCA01 : 0xCC01;  // InvalidSize, InvalidAddress
+                break;
+            }
+            if (dst + size < dst || dst - kStackBase >= kStackSize || dst + size - kStackBase > kStackSize) {
+                rc = 0xDC01;  // InvalidMemoryRegion
+                break;
+            }
+            if (!range_in_state(dst, size, kMemFree)) {
+                rc = 0xD401;  // InvalidCurrentMemory
+                break;
+            }
             if (!commit(dst, size)) {  // (logged): Horizon's answer, not a copy into pages that are not there
                 rc = 0x10801;
                 break;
             }
             std::memcpy(reinterpret_cast<void*>(dst), reinterpret_cast<void*>(src), size);
-            vm_set(dst, size, dst - kStackBase < kStackSize ? kMemStack : kMemAlias, 3);
+            vm_set(dst, size, kMemStack, 3);
             break;
         }
         case 0x05: {  // UnmapMemory(dst, src, size)
             uint64_t dst = c.x[0], src = c.x[1], size = c.x[2];
+            const std::lock_guard map_lock(g_map_lock);
+            if ((dst | src | size) & 0xFFF || size == 0) {
+                rc = size == 0 || (size & 0xFFF) ? 0xCA01 : 0xCC01;
+                break;
+            }
+            if (!range_in_state(dst, size, kMemStack)) {  // only what MapMemory mapped (not a live heap)
+                rc = 0xD401;
+                break;
+            }
             std::memcpy(reinterpret_cast<void*>(src), reinterpret_cast<void*>(dst), size);
             decommit(dst, size);
             vm_set(dst, size, kMemFree, 0);
@@ -573,7 +615,19 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             log("svcExitProcess");
             plat::exit_guest();
         case 0x08: {  // CreateThread(entry x1, arg x2, stack_top x3, prio w4, core w5) -> handle
-            auto t = new_thread(c.x[1], c.x[2], c.x[3], int(c.x[4]), int32_t(c.x[5]));
+            const int32_t prio = int32_t(c.x[4]);
+            int32_t core = int32_t(c.x[5]);
+            if (prio < 0 || prio > 63) {
+                rc = 0xE001;  // InvalidPriority
+                break;
+            }
+            if (core == -2) core = 0;  // the process's default core (main.npdm's), not -2 reported back later
+            if (core < 0 || core > 3) {
+                rc = 0xE201;  // InvalidCoreId
+                break;
+            }
+            auto t = new_thread(c.x[1], c.x[2], c.x[3], prio, core);
+            t->affinity.store(1ull << core, std::memory_order_relaxed);
             c.x[1] = t->handle;
             if (g_trace) log("CreateThread %s handle %x", describe(t->entry).c_str(), t->handle);
             break;
@@ -628,18 +682,34 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
         }
         case 0x0C: {  // GetThreadPriority(handle) -> prio
             auto t = std::dynamic_pointer_cast<KThread>(handle_get(uint32_t(c.x[1])));
-            c.x[1] = t ? t->prio.load(std::memory_order_relaxed) : 44;
+            if (!t) {
+                rc = 0xE401;
+                break;
+            }
+            c.x[1] = uint32_t(t->prio.load(std::memory_order_relaxed));
             break;
         }
         case 0x0D: {  // SetThreadPriority(handle, prio)
             auto t = std::dynamic_pointer_cast<KThread>(handle_get(uint32_t(c.x[0])));
-            if (t) t->prio.store(int(c.x[1]), std::memory_order_relaxed);
+            if (!t) {
+                rc = 0xE401;
+                break;
+            }
+            if (int64_t(int32_t(c.x[1])) < 0 || int32_t(c.x[1]) > 63) {
+                rc = 0xE001;
+                break;
+            }
+            t->prio.store(int(c.x[1]), std::memory_order_relaxed);
             break;
         }
-        case 0x0E: {  // GetThreadCoreMask(handle) -> core, mask
+        case 0x0E: {  // GetThreadCoreMask(handle) -> ideal core, affinity mask (as SetThreadCoreMask left them)
             auto t = std::dynamic_pointer_cast<KThread>(handle_get(uint32_t(c.x[2])));
-            c.x[1] = t ? uint32_t(t->core.load(std::memory_order_relaxed)) : 0;
-            c.x[2] = 0xF;
+            if (!t) {
+                rc = 0xE401;
+                break;
+            }
+            c.x[1] = uint32_t(t->core.load(std::memory_order_relaxed));
+            c.x[2] = t->affinity.load(std::memory_order_relaxed);
             break;
         }
         case 0x0F:  // SetThreadCoreMask(handle, ideal core, mask)
@@ -650,7 +720,7 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             return;
         case 0x11: {  // SignalEvent(handle)
             auto e = std::dynamic_pointer_cast<KEvent>(handle_get(uint32_t(c.x[0])));
-            if (!e) {
+            if (!e || !e->writable) {  // only the writable end signals
                 rc = 0xE401;
                 break;
             }
@@ -665,6 +735,10 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
                 break;
             }
             std::lock_guard lk(g_k);
+            if (imm == 0x17 && e->writable) {  // ResetSignal takes the readable end
+                rc = 0xE401;
+                break;
+            }
             if (imm == 0x17 && !e->state->signaled) rc = 0xFA01;
             e->state->signaled = false;
             break;
@@ -688,7 +762,8 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             break;
         }
         case 0x16:  // CloseHandle
-            handle_close(uint32_t(c.x[0]));
+            if (uint32_t(c.x[0]) != kPseudoCurrentThread && !handle_get(uint32_t(c.x[0]))) rc = 0xE401;
+            else handle_close(uint32_t(c.x[0]));
             break;
         case 0x18:  // WaitSynchronization(out idx, handles x1, count w2, timeout x3)
             rc = svc_wait_synchronization(c, c.x[1], int32_t(c.x[2]), int64_t(c.x[3]));
@@ -696,6 +771,7 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
         case 0x19: {  // CancelSynchronization(thread handle)
             auto t = std::dynamic_pointer_cast<KThread>(handle_get(uint32_t(c.x[0])));
             std::lock_guard lk(g_k);
+            if (!t) rc = 0xE401;
             if (t) {
                 t->cancel = true;
                 t->cv.notify_one();
@@ -734,6 +810,7 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             break;
         case 0x25: {  // GetThreadId(handle) -> id
             auto t = std::dynamic_pointer_cast<KThread>(handle_get(uint32_t(c.x[1])));
+            if (!t) rc = 0xE401;
             c.x[1] = t ? t->id : 0;
             break;
         }
@@ -752,7 +829,8 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             fatal("svcBreak(%llx, %llx, %llx) from %s", (unsigned long long)c.x[0], (unsigned long long)c.x[1],
                   (unsigned long long)c.x[2], describe(c.x[30]).c_str());
         case 0x27: {  // OutputDebugString(str, len)
-            std::string s(reinterpret_cast<const char*>(c.x[0]), c.x[1]);
+            // (At most 64 KiB said: a guest length is not trusted with an allocation the size of it.)
+            std::string s(reinterpret_cast<const char*>(c.x[0]), std::min<uint64_t>(c.x[1], 0x10000));
             while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
             log("[guest] %s", s.c_str());
             break;
@@ -789,6 +867,7 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             auto w = std::make_shared<KEvent>();
             auto r = std::make_shared<KEvent>();
             w->state = r->state = st;
+            r->writable = false;
             c.x[1] = handle_add(w);
             c.x[2] = handle_add(r);
             break;
