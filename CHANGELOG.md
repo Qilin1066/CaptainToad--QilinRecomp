@@ -18,6 +18,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Let the game open paths longer than 260 characters on Windows.
 - Answer unknown system calls, service commands and ports with the console's errors instead of success, and check transfer and physical memory mappings as the console does.
 - Answer a date conversion of a time the calendar can't hold with the console's OutOfRange error instead of success with an empty date.
+- Keep one controller when the game asks the controller applet for single-player mode: the others are disconnected until pressed, instead of the game being told every connected controller plays.
+- Follow the console's amiibo (nfp) rules: calls before initialisation answer NfcDisabled, a second search while searching is refused, and a left Joy-Con alone is no reader (in the two-player mode the reader is the right Joy-Con's).
 
 ## [0.4.3] - 2026-12-22
 

@@ -468,6 +468,15 @@ void npad_tests(Fake& fake) {
     check(hle(applet, addr(&res), addr(arg)) == 0 && res.player_count == 2 && res.selected_id == kNpadNo1,
           "controller applet counts occupied slots after a gap");
     const uint32_t no3 = 2;
+    arg[5] = 1;  // single mode: the counts are ignored, one controller stays
+    check(hle(applet, addr(&res), addr(arg)) == 0 && res.player_count == 1 && res.selected_id == kNpadNo1 &&
+              hle(kGetStyleSet, addr(&no1)) == kStyleFullKey && hle(kGetStyleSet, addr(&no3)) == 0,
+          "controller applet in single mode keeps player one's controller and disconnects the others");
+    arg[5] = 0;
+    fake.pads[2].buttons = qilin::host::kPadA;
+    hle(kGetFullKey, addr(st), 1, addr(&no3));
+    fake.pads[2] = {};
+    check(hle(kGetStyleSet, addr(&no3)) == kStyleFullKey, "a controller the single mode disconnected comes back when pressed");
     hle("_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm", addr(&no3), 1);
     check(hle(applet, addr(&res), addr(arg)) == 0 && res.player_count == 1 && res.selected_id == no3,
           "controller applet selects a supported controller when the first port is unavailable");
@@ -795,9 +804,15 @@ void nfp_tests() {
     Config cfg;
     set_config(cfg);
     reset();
-    check(hle("_ZN2nn3nfp10InitializeEv") == 0, "nfp: initialised");
     uint32_t dev[2]{};
     int count = 0;
+    const uint32_t handheld_dev[2] = {kNpadHandheld, 0};
+    check(hle("_ZN2nn3nfp11ListDevicesEPNS0_12DeviceHandleEPii", addr(dev), addr(&count), 4) == kResultNfpNfcDisabled &&
+              hle("_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE", addr(handheld_dev)) == kResultNfpNfcDisabled &&
+              hle("_ZN2nn3nfp5MountERKNS0_12DeviceHandleENS0_9ModelTypeENS0_11MountTargetE", addr(handheld_dev), 0, 3) ==
+                  kResultNfpNfcDisabled,
+          "nfp: calls before Initialize answer NfcDisabled");
+    check(hle("_ZN2nn3nfp10InitializeEv") == 0, "nfp: initialised");
     check(hle("_ZN2nn3nfp11ListDevicesEPNS0_12DeviceHandleEPii", addr(dev), addr(&count), 4) == 0 && count == 1 &&
               dev[0] == kNpadHandheld, "nfp: one reader, the first player's");
     alignas(8) uint8_t event[0x30]{};
@@ -811,6 +826,9 @@ void nfp_tests() {
     check(hle("_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE", addr(dev)) == 0 &&
               hle("_ZN2nn3nfp14GetDeviceStateERKNS0_12DeviceHandleE", addr(dev)) == uint32_t(NfpDeviceState::SearchingForTag),
           "nfp: searching");
+    check(hle("_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE", addr(dev)) == kResultNfpWrongDeviceState &&
+              hle("_ZN2nn3nfp14GetDeviceStateERKNS0_12DeviceHandleE", addr(dev)) == uint32_t(NfpDeviceState::SearchingForTag),
+          "nfp: a second search while searching is refused");
     alignas(8) uint8_t tag[0x58]{};
     check(hle("_ZN2nn3nfp10GetTagInfoEPNS0_7TagInfoERKNS0_12DeviceHandleE", addr(tag), addr(dev)) == kResultNfpWrongDeviceState &&
               hle("_ZN2nn3nfp5MountERKNS0_12DeviceHandleENS0_9ModelTypeENS0_11MountTargetE", addr(dev), 0, 3) == kResultNfpWrongDeviceState,
@@ -820,6 +838,20 @@ void nfp_tests() {
     check(hle("_ZN2nn3nfp13StopDetectionERKNS0_12DeviceHandleE", addr(dev)) == 0 &&
               hle("_ZN2nn3nfp14GetDeviceStateERKNS0_12DeviceHandleE", addr(dev)) == 0 && hle("_ZN2nn3nfp8FinalizeEv") == 0,
           "nfp: stopped, finalised");
+    check(hle("_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE", addr(dev)) == kResultNfpNfcDisabled,
+          "nfp: after Finalize, NfcDisabled again");
+
+    // A left Joy-Con alone has no NFC reader.
+    const uint32_t no1 = kNpadNo1;
+    hle("_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", kStyleJoyLeft | kStyleJoyRight);
+    hle("_ZN2nn3hid30SetNpadJoyAssignmentModeSingleERKj", addr(&no1));
+    hle("_ZN2nn3nfp10InitializeEv");
+    count = 5;
+    check(hle(kGetStyleSet, addr(&no1)) == kStyleJoyLeft &&
+              hle("_ZN2nn3nfp11ListDevicesEPNS0_12DeviceHandleEPii", addr(dev), addr(&count), 4) == kResultNfpDeviceNotFound &&
+              count == 0,
+          "nfp: a left Joy-Con alone is no reader");
+    hle("_ZN2nn3nfp8FinalizeEv");
 }
 
 // Every hid and nfp function the game imports has a host function.

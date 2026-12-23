@@ -309,20 +309,25 @@ void ControllerSupportArgSetDefault(CPU& c) {  // ControllerSupportArg::SetDefau
 // The controller applet: the players' controllers are already there, so it returns at once with them. Fewer than
 // the game's least (its two-player mode asks for exactly 2) and it's as if the player cancelled it: the game goes
 // back to one player. (ControllerSupportArg: players min, max, take over, left justify, permit pair, single mode.)
+// In single mode the console's applet ignores the player counts and keeps one controller, player one's (on the
+// console in handheld if it is allowed); every other controller is disconnected until it is pressed again.
 void ShowControllerSupport(CPU& c) {  // (ControllerSupportResultInfo*, const ControllerSupportArg&) -> Result
     std::lock_guard lk(lock());
-    const bool specified = guest_buffer_fits(c.x[1], 2);
+    const bool specified = guest_buffer_fits(c.x[1], 6);
+    const bool single = specified && ld<uint8_t>(c.x[1] + 5) != 0;
     int min = specified ? int(ld<int8_t>(c.x[1])) : 0;
     int max = specified ? int(ld<int8_t>(c.x[1] + 1)) : 4;
+    if (single) min = max = 1;
     max = std::clamp(max, 1, 4);
     min = std::clamp(min, 0, max);
-    set_wanted(std::max(players_wanted(), min));  // (the keyboard split counts)
+    set_wanted(single ? 1 : std::max(players_wanted(), min));  // (the keyboard split counts)
     int count = 0;
+    int kept = -1;
     uint32_t selected = kNpadNo1;
     for (int player = 0; player < kPlayers && count < max; ++player) {
         const int slot = slot_of_player(player);
         if (!style_of_slot(slot)) continue;
-        if (count++ == 0) selected = slot_id(slot);
+        if (count++ == 0) selected = slot_id(slot), kept = slot;
     }
     if (count < min) {
         nx::log("hid: controller support: %d player(s) wanted, %d there: cancelled", min, count);
@@ -330,13 +335,21 @@ void ShowControllerSupport(CPU& c) {  // (ControllerSupportResultInfo*, const Co
         c.x[0] = kResultControllerSupportCanceled;
         return;
     }
+    if (single) {
+        for (int slot = 0; slot < kIdSlots; ++slot) {
+            if (slot == kept || !style_of_slot(slot)) continue;
+            g_npad.npads[size_t(slot)].disconnected = true;
+            stop_player_vibration(player_of_slot(slot));
+        }
+    }
     if (guest_buffer_fits(c.x[0], sizeof(ControllerSupportResultInfo))) {
         ControllerSupportResultInfo r{};
         r.player_count = int8_t(count);
         r.selected_id = selected;
         std::memcpy(guest<void>(c.x[0]), &r, sizeof r);
     }
-    nx::log("hid: controller support: %d player(s)%s", count, split_on() ? " (the keyboard is player one)" : "");
+    nx::log("hid: controller support: %d player(s)%s%s", count, single ? " (single mode)" : "",
+            split_on() ? " (the keyboard is player one)" : "");
     c.x[0] = kResultSuccess;
 }
 
@@ -618,6 +631,7 @@ void one(CPU& c) { c.x[0] = 1; }
 }  // namespace
 
 bool npad_available(int slot) { return style_of_slot(slot) != 0; }
+uint32_t npad_style(int slot) { return style_of_slot(slot); }
 
 void recentre(int player) {
     if (player < 0 || player >= kPlayers) return;

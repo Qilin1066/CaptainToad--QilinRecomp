@@ -202,6 +202,7 @@ constexpr uint32_t kNfpModule = 115;
 constexpr uint32_t kResultNfpDeviceNotFound = result(kNfpModule, 64);
 constexpr uint32_t kResultNfpInvalidArgument = result(kNfpModule, 65);
 constexpr uint32_t kResultNfpWrongDeviceState = result(kNfpModule, 73);
+constexpr uint32_t kResultNfpNfcDisabled = result(kNfpModule, 80);  // nn::nfp not initialised
 constexpr uint32_t kHidModule = 202;
 constexpr uint32_t kResultNpadNotConnected = result(kHidModule, 710);
 constexpr uint32_t kResultControllerSupportCanceled = result(kHidModule, 3101);
