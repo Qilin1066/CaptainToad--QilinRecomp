@@ -175,7 +175,18 @@ std::expected<void, std::string> open_with_system(const fs::path& path) {
     // ShellExecute's own result: above 32 is success, anything else an error code.
     const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
     if (result > 32) return {};
-    return std::unexpected("Windows can't open " + show(path) + ": " + system_message(result == SE_ERR_NOASSOC ? ERROR_NO_ASSOCIATION : static_cast<unsigned long>(result)));
+    // The SE_ERR_ values are ShellExecute's own, not Windows error codes: those in 26..32 would read as unrelated
+    // system messages (26 as "not a DOS disk"), so each is named here.
+    unsigned long code = static_cast<unsigned long>(result);
+    switch (result) {
+    case SE_ERR_NOASSOC: case SE_ERR_ASSOCINCOMPLETE: code = ERROR_NO_ASSOCIATION; break;
+    case SE_ERR_SHARE: code = ERROR_SHARING_VIOLATION; break;
+    case SE_ERR_DDETIMEOUT: case SE_ERR_DDEFAIL: case SE_ERR_DDEBUSY: code = ERROR_DDE_FAIL; break;
+    case SE_ERR_DLLNOTFOUND: code = ERROR_DLL_NOT_FOUND; break;
+    case SE_ERR_OOM: case 0: code = ERROR_NOT_ENOUGH_MEMORY; break;
+    default: break;  // 2, 3, 5, 8, 11: the same values as the Windows codes
+    }
+    return std::unexpected("Windows can't open " + show(path) + ": " + system_message(code));
 }
 
 namespace {
