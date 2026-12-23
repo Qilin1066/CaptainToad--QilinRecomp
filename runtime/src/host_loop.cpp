@@ -73,7 +73,7 @@
 
 namespace nx {
 
-bool fs_wait_idle(int ms);  // hle_fs.cpp
+bool fs_hold_for_exit(int ms);  // hle_fs.cpp
 
 namespace {
 
@@ -710,7 +710,7 @@ void host_loop(const HostOptions& options) {
     audio::hle::finish_capture();
 #endif
     // A save the game is committing is let finish first (it takes well under a second), not cut short and dropped.
-    if (!fs_wait_idle(3000)) log("host: a file call of the game's was still going after 3 s: leaving without it");
+    if (!fs_hold_for_exit(3000)) log("host: a file call of the game's was still going after 3 s: leaving without it");
     // The renderer let go of the GPU first: it saves the pipeline cache and waits for its work. Then out, with the
     // game's threads still running: no destructors.
     render::detach();

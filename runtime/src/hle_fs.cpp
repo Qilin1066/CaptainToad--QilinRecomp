@@ -40,6 +40,7 @@ namespace stdfs = std::filesystem;
 constexpr uint32_t kPathNotFound = 2 | (1 << 9);
 constexpr uint32_t kPathAlreadyExists = 2 | (2 << 9);
 constexpr uint32_t kTargetLocked = 2 | (7 << 9);
+constexpr uint32_t kDirectoryNotEmpty = 2 | (8 << 9);
 constexpr uint32_t kMountNameAlreadyExists = 2 | (60 << 9);
 constexpr uint32_t kTargetNotFound = 2 | (1002 << 9);
 constexpr uint32_t kUsableSpaceNotEnough = 2 | (30 << 9);
@@ -95,8 +96,11 @@ std::map<std::string, Mount> g_mounts;
 std::unordered_map<uint64_t, File> g_files;
 std::unordered_map<uint64_t, Dir> g_dirs;
 uint64_t g_next_handle = 0x1000;
-// A failed write can leave a partial file in the working copy. Keep the last committed save until a fresh mount.
-int g_lost_write = 0;
+// A failed write can leave a partial file in the working copy: the last committed save is kept (CommitSaveData
+// refused) while any file's failure stands. Per file (its guest path): a failure ends when that file is written
+// whole again (from offset 0 to its end), deleted or made anew, or at a fresh mount. One lost write used to refuse
+// every later commit until the game was restarted.
+std::map<std::string, int> g_lost_writes;
 
 const char* str(uint64_t guest) { return guest ? reinterpret_cast<const char*>(guest) : ""; }
 
@@ -155,9 +159,8 @@ int flush_error(FILE* f, bool durable = false) {
     return errno ? errno : EIO;
 }
 
-void remember_failed_write(int error) {
-    if (!g_lost_write) g_lost_write = error;
-}
+void remember_failed_write(const std::string& guest, int error) { g_lost_writes.try_emplace(guest, error); }
+void forget_failed_write(const std::string& guest) { g_lost_writes.erase(guest); }
 
 bool save_mounted() {
     for (const auto& [name, m] : g_mounts)
@@ -222,7 +225,7 @@ void mount_save_data(CPU& c) {
             return;
         }
         std::string error;
-        g_lost_write = 0;  // (a fresh working copy: what was lost went with the old one)
+        g_lost_writes.clear();  // (a fresh working copy: what was lost went with the old one)
         if (!save::open_working(data_root(), error)) {
             log("fs: MountSaveData(%s): %s", name, error.c_str());
             c.x[0] = kTargetLocked;
@@ -248,15 +251,16 @@ void commit_save_data(CPU& c) {
     }
     // A file whose last writes can't reach the disk (a full disk) isn't committed half written: the save as it was
     // is kept, and the game told.
-    if (g_lost_write) {
-        log("fs: CommitSaveData(%s): an earlier write or flush failed (%s): the save is left as it was",
-            str(c.x[0]), std::strerror(g_lost_write));
-        c.x[0] = write_error(g_lost_write);
+    if (!g_lost_writes.empty()) {
+        const auto& [lost, error] = *g_lost_writes.begin();
+        log("fs: CommitSaveData(%s): an earlier write or flush of %s failed (%s): the save is left as it was",
+            str(c.x[0]), lost.c_str(), std::strerror(error));
+        c.x[0] = write_error(error);
         return;
     }
     for (auto& [handle, file] : g_files)
         if (const int e = (file.mode & 2) ? flush_error(file.f.get()) : 0) {
-            remember_failed_write(e);
+            remember_failed_write(file.guest, e);
             log("fs: CommitSaveData(%s): %s can't be written (%s): the save is left as it was", str(c.x[0]),
                 file.guest.c_str(), std::strerror(e));
             c.x[0] = write_error(e);
@@ -397,11 +401,12 @@ void create_file(CPU& c) {
     if (ec) {
         std::error_code cleanup;
         stdfs::remove(p->path, cleanup);
-        if (cleanup) remember_failed_write(EIO);
+        if (cleanup) remember_failed_write(str(c.x[0]), EIO);
         log("fs: CreateFile(%s, %lld): %s", str(c.x[0]), static_cast<long long>(c.x[1]), ec.message().c_str());
         c.x[0] = ec == std::errc::no_space_on_device ? kUsableSpaceNotEnough : kTargetLocked;
         return;
     }
+    forget_failed_write(str(c.x[0]));  // a new file: whatever an old one of the name lost is gone with it
     c.x[0] = 0;
 }
 NX_HLE("_ZN2nn2fs10CreateFileEPKcl", create_file);
@@ -414,7 +419,9 @@ void delete_file(CPU& c) {
         c.x[0] = kPathNotFound;
         return;
     }
+    const std::string guest = str(c.x[0]);
     c.x[0] = !p->mount->writable ? kUnsupportedOperation : stdfs::remove(p->path, ec) ? 0 : kTargetLocked;
+    if (c.x[0] == 0) forget_failed_write(guest);
 }
 NX_HLE("_ZN2nn2fs10DeleteFileEPKc", delete_file);
 
@@ -446,7 +453,8 @@ void delete_directory(CPU& c) {
         c.x[0] = kUnsupportedOperation;
         return;
     }
-    c.x[0] = stdfs::remove(p->path, ec) ? 0 : kTargetLocked;
+    // A folder with something in it: DirectoryNotEmpty, as the console says it (not "locked").
+    c.x[0] = stdfs::remove(p->path, ec) ? 0 : ec == std::errc::directory_not_empty ? kDirectoryNotEmpty : kTargetLocked;
 }
 NX_HLE("_ZN2nn2fs15DeleteDirectoryEPKc", delete_directory);
 
@@ -541,7 +549,7 @@ void close_file(CPU& c) {
         // Its last writes, said now: a closed file isn't among those a commit checks.
         if (const int e = (f->mode & 2) ? flush_error(f->f.get()) : 0) {
             log("fs: CloseFile(%s): its last writes can't be written (%s)", f->guest.c_str(), std::strerror(e));
-            remember_failed_write(e);
+            remember_failed_write(f->guest, e);
         }
         g_files.erase(c.x[0]);
     }
@@ -573,7 +581,7 @@ void read_file(CPU& c) {
         reader = std::shared_lock(file_->mount->readers);
         f = file_->f;
         if (const int e = (file_->mode & 2) ? flush_error(f.get()) : 0) {
-            remember_failed_write(e);
+            remember_failed_write(file_->guest, e);
             if (c.x[0]) st<uint64_t>(c.x[0], 0);
             c.x[0] = write_error(e);
             return;
@@ -644,12 +652,14 @@ void write_file(CPU& c) {
     }
     if (!e) e = flush_error(f->f.get(), c.x[4] && (ld<uint32_t>(c.x[4]) & 1));
     if (e) {
-        remember_failed_write(e);
+        remember_failed_write(f->guest, e);
         log("fs: WriteFile(%s, %llu bytes at %lld): %s", f->guest.c_str(), static_cast<unsigned long long>(c.x[3]),
             static_cast<long long>(c.x[1]), std::strerror(e));
         c.x[0] = write_error(e);
         return;
     }
+    // The whole file written again (from 0 to its end): what an earlier failed write left half done is replaced.
+    if (c.x[1] == 0 && int64_t(c.x[3]) >= plat::file_size(f->f.get())) forget_failed_write(f->guest);
     c.x[0] = 0;
 }
 NX_HLE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", write_file);
@@ -663,8 +673,8 @@ void flush_file(CPU& c) {
     }
     const int e = (f->mode & 2) ? flush_error(f->f.get(), true) : 0;
     if (e) {
-        remember_failed_write(e);
-        log("fs: FlushFile: %s", std::strerror(e));
+        remember_failed_write(f->guest, e);
+        log("fs: FlushFile(%s): %s", f->guest.c_str(), std::strerror(e));
     }
     c.x[0] = e ? write_error(e) : 0;
 }
@@ -682,7 +692,7 @@ void get_file_size(CPU& c) {
         return;
     }
     if (const int e = (f->mode & 2) ? flush_error(f->f.get()) : 0) {
-        remember_failed_write(e);
+        remember_failed_write(f->guest, e);
         c.x[0] = write_error(e);
         return;
     }
@@ -708,7 +718,7 @@ void set_file_size(CPU& c) {
         return;
     }
     if (const int e = flush_error(f->f.get())) {
-        remember_failed_write(e);
+        remember_failed_write(f->guest, e);
         c.x[0] = write_error(e);
         return;
     }
@@ -833,6 +843,12 @@ NX_HLE("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", close_directory);
 bool fs_wait_idle(int ms) {
     std::unique_lock lock(g_lock, std::defer_lock);
     return lock.try_lock_for(std::chrono::milliseconds(std::max(ms, 0)));
+}
+
+// fs_wait_idle for the way out: the lock is kept (never let go: the program ends with _Exit), so that no save begins
+// in the moment between the wait and the end and is cut short there.
+bool fs_hold_for_exit(int ms) {
+    return g_lock.try_lock_for(std::chrono::milliseconds(std::max(ms, 0)));
 }
 
 // Add-on content installed, as nn::aoc indexes it, for hle_system.cpp.

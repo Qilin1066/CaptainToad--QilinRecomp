@@ -20,6 +20,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Check the player kit's extracted names, update tables and keys before writing the game, and keep the previous extraction if replacing it fails.
 - Keep the Android launcher's progress across rotation, keep the screen on while it works, and explain a missing file picker.
 - Report docked and handheld changes to the game with the right applet messages, and choose the game's language from the system language, falling back to its nearest regional version.
+- Track a failed save write per file so one bad file no longer blocks or excuses every commit, and finish pending save writes before the game exits.
 
 ## [0.4.2] - 2026-12-21
 
