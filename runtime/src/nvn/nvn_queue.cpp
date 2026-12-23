@@ -354,8 +354,17 @@ void CopyTextureToTexture(CPU& c) {
         return render::Rect{ld<int32_t>(r), ld<int32_t>(r + 4), ld<uint32_t>(r + 12), ld<uint32_t>(r + 16)};
     };
     if (!c.x[3] || !c.x[6]) return;
-    record(c, render::CopyTexture{render_texture(c.x[1]), render_texture(c.x[4]), view_level(c, c.x[2]), view_level(c, c.x[5]), region(c.x[3]),
-                                  region(c.x[6])});
+    render::CopyTexture copy{render_texture(c.x[1]), render_texture(c.x[4]), view_level(c, c.x[2]),
+                             view_level(c, c.x[5]), region(c.x[3]), region(c.x[6]), 0, 1, 0, 1, 0};
+    // The regions' z ranges (layers or slices) and the flags: only layer 0 and a nearest filter were copied.
+    const auto z_range = [](uint64_t r, uint32_t& z, uint32_t& depth) {
+        z = uint32_t(std::max(ld<int32_t>(r + 8), 0));
+        depth = uint32_t(std::max(ld<int32_t>(r + 20), 1));
+    };
+    z_range(c.x[3], copy.src_z, copy.src_depth);
+    z_range(c.x[6], copy.dst_z, copy.dst_depth);
+    copy.flags = uint32_t(c.x[7]);
+    record(c, copy);
 }
 
 // nvnCommandBufferClearTexture / ClearTexturei / ClearTextureui (cmd, const NVNtexture*, const NVNtextureView*,

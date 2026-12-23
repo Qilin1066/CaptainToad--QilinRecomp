@@ -37,14 +37,15 @@ struct UploadTrim {
 // until the renderer reaps the frame that could still use them.
 class SamplerCache {
 public:
-    using Key = std::array<uint32_t, 12>;
+    using Key = std::array<uint32_t, 13>;
     static constexpr size_t kLimit = 1024;
     explicit SamplerCache(size_t limit = kLimit) : limit_(std::max<size_t>(limit, 2)) {}
     SamplerCache(const SamplerCache&) = delete;
     SamplerCache& operator=(const SamplerCache&) = delete;
 
     // Only the Vulkan state used by our samplers is included.
-    static Key key(const VkSamplerCreateInfo& ci) {
+    // (`reduction`: VkSamplerReductionMode chained to it, 0 for the default weighted average.)
+    static Key key(const VkSamplerCreateInfo& ci, uint32_t reduction = 0) {
         const auto bits = [](float value) { return value == 0.0f ? 0u : std::bit_cast<uint32_t>(value); };
         const bool border = ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
                             ci.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
@@ -53,7 +54,7 @@ public:
                 uint32_t(ci.addressModeU), uint32_t(ci.addressModeV), uint32_t(ci.addressModeW),
                 bits(ci.mipLodBias), ci.anisotropyEnable ? bits(ci.maxAnisotropy) : 0u,
                 ci.compareEnable ? uint32_t(ci.compareOp) + 1u : 0u, bits(ci.minLod), bits(ci.maxLod),
-                border ? uint32_t(ci.borderColor) : 0u};
+                border ? uint32_t(ci.borderColor) : 0u, reduction};
     }
 
     VkSampler find(const Key& k) {

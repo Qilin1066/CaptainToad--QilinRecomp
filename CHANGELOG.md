@@ -24,6 +24,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Play the 5.1 speaker setting as real surround sound: six channels go to the audio device, which mixes them down itself on stereo outputs.
 - Fix clicks when the game re-enables a voice filter or moves a voice to another mix, and report the aux effect's per-frame sample count.
 - Refuse save imports that declare more data than the game's 32 KiB save buffer.
+- Apply polygon offset clamps and line or point offsets, copy every layer of array and 3D textures with the requested filter, and honour minimum and maximum samplers.
 
 ## [0.4.2] - 2026-12-21
 

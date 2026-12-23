@@ -445,9 +445,9 @@ int main() {
         SetScissor{whole()},
         SetRenderTargets{{kWindow}, 0, {}},
         ClearColor{0, {0, 0, 0, 1}, 0xF},
-        CopyTexture{kTarget, kWindow, 0, 0, {0, 0, 32, 16}, {32, 16, 32, 16}},
-        CopyTexture{kTarget, kWindow, 0, 0, {0, 0, 8, 8}, {0, 0, 16, 16}},  // 2x: the corner 8x8
-        CopyTexture{kTarget, kWindow, 0, 0, {-4, 0, 8, 4}, {16, 0, 8, 4}},  // clipped to 4 columns
+        CopyTexture{kTarget, kWindow, 0, 0, {0, 0, 32, 16}, {32, 16, 32, 16}, 0, 1, 0, 1, 0},
+        CopyTexture{kTarget, kWindow, 0, 0, {0, 0, 8, 8}, {0, 0, 16, 16}, 0, 1, 0, 1, 0},  // 2x: the corner 8x8
+        CopyTexture{kTarget, kWindow, 0, 0, {-4, 0, 8, 4}, {16, 0, 8, 4}, 0, 1, 0, 1, 0},  // clipped to 4 columns
     });
     present(kWindow);
     pump();
@@ -493,8 +493,8 @@ int main() {
     pd.stride = 48;
     create_texture(kPitch, pd);
     run({
-        CopyTexture{kTiled, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}},
-        CopyTexture{kPitch, kWindow, 0, 0, {0, 0, 8, 4}, {48, 0, 8, 4}},
+        CopyTexture{kTiled, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}, 0, 1, 0, 1, 0},
+        CopyTexture{kPitch, kWindow, 0, 0, {0, 0, 8, 4}, {48, 0, 8, 4}, 0, 1, 0, 1, 0},
     });
     present(kWindow);
     pump();
@@ -515,7 +515,7 @@ int main() {
     // 4. texture_written: the pitch texture's memory changed, uploaded again before its next use.
     fill_pitch(100);
     texture_written(kPitch);
-    run({CopyTexture{kPitch, kWindow, 0, 0, {0, 0, 8, 4}, {48, 0, 8, 4}}});
+    run({CopyTexture{kPitch, kWindow, 0, 0, {0, 0, 8, 4}, {48, 0, 8, 4}, 0, 1, 0, 1, 0}});
     present(kWindow);
     pump();
     finish();
@@ -794,7 +794,7 @@ int main() {
         for (uint32_t k = 1; k < 8; ++k) commands.push_back(ClearColor{k, {0, 0, 1, 1}, 0xF});
         commands.push_back(SetRenderTargets{{kWindow}, 0, {}});
         commands.push_back(ClearColor{0, {1, 0, 0, 1}, 0xF});
-        commands.push_back(CopyTexture{id, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}});
+        commands.push_back(CopyTexture{id, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}, 0, 1, 0, 1, 0});
         run(commands);
         present(kWindow);
         pump();
@@ -871,7 +871,7 @@ int main() {
         BindImage{nx::gpu::Stage::compute, 0, 7},
         BindStorageBuffer{nx::gpu::Stage::compute, 0, reinterpret_cast<uint8_t*>(magenta), sizeof magenta},
         Dispatch{2, 2, 1},
-        CopyTexture{kImage, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}},
+        CopyTexture{kImage, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}, 0, 1, 0, 1, 0},
     });
     present(kWindow);
     pump();
@@ -1090,7 +1090,7 @@ int main() {
     run({SetRenderTargets{{kBacked}, 0, {}}, SetScissor{whole()}, ClearColor{0, {0, 1, 0, 1}, 0xF}});
     texture_written(kBacked);
     run({SetRenderTargets{{kWindow}, 0, {}}, ClearColor{0, {0, 0, 0, 1}, 0xF},
-         CopyTexture{kBacked, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}}});
+         CopyTexture{kBacked, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}, 0, 1, 0, 1, 0}});
     present(kWindow);
     pump();
     finish();
@@ -1122,7 +1122,7 @@ int main() {
         clear_texture({-2, -2, 6, 6}, words(1, 1, 1, 1), 0x2),
         SetRenderTargets{{kWindow}, 0, {}},
         ClearColor{0, {0, 0, 0, 1}, 0xF},
-        CopyTexture{kCleared, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}},
+        CopyTexture{kCleared, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}, 0, 1, 0, 1, 0},
     });
     present(kWindow);
     pump();
@@ -1145,7 +1145,7 @@ int main() {
     run({
         SetRenderTargets{{kWindow}, 0, {}},
         ClearColor{0, {1, 1, 1, 1}, 0xF},
-        CopyTexture{kCleared, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}},
+        CopyTexture{kCleared, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}, 0, 1, 0, 1, 0},
     });
     present(kWindow);
     pump();
@@ -1196,7 +1196,7 @@ int main() {
         pv.memory = replacement.data();
         pv.levels = 2;
         create_texture(kVisiblePitch, pv);
-        run({CopyTexture{kVisiblePitch, kVisibleTiled, 0, 0, {0, 0, 4, 4}, {0, 0, 4, 4}}});
+        run({CopyTexture{kVisiblePitch, kVisibleTiled, 0, 0, {0, 0, 4, 4}, {0, 0, 4, 4}, 0, 1, 0, 1, 0}});
         finish();
         expect(std::ranges::all_of(replacement, [](uint8_t byte) { return byte == 0x72; }),
                "readback from a replaced texture never writes into its replacement");

@@ -140,7 +140,10 @@ struct SetScissor {
 struct CopyTexture {
     TextureId src, dst;
     uint32_t src_level, dst_level;
-    Rect src_rect, dst_rect;  // x/y and w/h; z ranges come later
+    Rect src_rect, dst_rect;  // x/y and w/h
+    // The regions' z and depth: array layers (of an array texture) or slices (of a 3D one).
+    uint32_t src_z = 0, src_depth = 1, dst_z = 0, dst_depth = 1;
+    uint32_t flags = 0;  // NVNcopyFlags: bit 0 a linear filter for a scaled copy
 };
 
 // -- programs and resources --

@@ -267,6 +267,9 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     f2.features.wideLines = have.wideLines;
     f2.features.largePoints = have.largePoints;
     f2.features.depthClamp = have.depthClamp;
+    // The polygon offset's clamp (NVN's SetPolygonOffsetClamp, which agl sets): without the feature only 0 is valid
+    // (VUID-vkCmdSetDepthBias-depthBiasClamp-00790).
+    f2.features.depthBiasClamp = have.depthBiasClamp;
     f2.features.samplerAnisotropy = have.samplerAnisotropy;
     // Compressed textures the device samples as they are (the rest are decoded at upload).
     f2.features.textureCompressionBC = have.textureCompressionBC;
@@ -315,6 +318,9 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         vkGetPhysicalDeviceFeatures2(g.physical, &q);
         f12.samplerMirrorClampToEdge = has12.samplerMirrorClampToEdge;
         g.mirror_clamp_to_edge = has12.samplerMirrorClampToEdge == VK_TRUE;
+        // Minimum and maximum filtering (NVN's MIN and MAX sampler reductions), another 1.2 feature.
+        f12.samplerFilterMinmax = has12.samplerFilterMinmax;
+        g.sampler_minmax = has12.samplerFilterMinmax == VK_TRUE;
         f12.pNext = f13.pNext;
         f13.pNext = &f12;
     }
@@ -328,6 +334,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     if (have.samplerAnisotropy) g.max_anisotropy = g.properties.limits.maxSamplerAnisotropy;
     g.logic_op = have.logicOp;
     g.wide_lines = have.wideLines;
+    g.depth_bias_clamp = have.depthBiasClamp;
     g.large_points = have.largePoints;
     g.depth_clamp = have.depthClamp;
     if (g.wide_lines) g.max_line_width = g.properties.limits.lineWidthRange[1];

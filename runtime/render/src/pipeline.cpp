@@ -184,7 +184,15 @@ VkSampler Replayer::sampler(const SamplerDesc& d) {
     const bool black = d.border[0] == 0 && d.border[1] == 0 && d.border[2] == 0;
     ci.borderColor = black ? (d.border[3] == 0 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK)
                            : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
-    const auto key = SamplerCache::key(ci);
+    // NVN's MIN and MAX reductions (min-max depth pyramids, for one): the texels' minimum or maximum, not their
+    // weighted average, which every sampler used to give.
+    auto reduction = vk<VkSamplerReductionModeCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO);
+    reduction.reductionMode = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+    if (gpu_.sampler_minmax && (d.reduction == 1 || d.reduction == 2) && !ci.compareEnable) {
+        reduction.reductionMode = d.reduction == 1 ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX;
+        ci.pNext = &reduction;
+    }
+    const auto key = SamplerCache::key(ci, uint32_t(reduction.reductionMode));
     if (const VkSampler found = samplers_.find(key)) return found;
     VkSampler s = VK_NULL_HANDLE;
     check(vkCreateSampler(gpu_.device, &ci, nullptr, &s), "vkCreateSampler");

@@ -962,7 +962,8 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     dv.viewport = vp;
     dv.scissor = scissor;
     dv.line_width = gpu_.wide_lines ? std::clamp(draw_.line_width, 1.0f, gpu_.max_line_width) : 1.0f;
-    dv.bias_constant = draw_.depth_bias.units, dv.bias_clamp = draw_.depth_bias.clamp;
+    // (A clamp needs the device's depthBiasClamp: without it 0, no clamp, the only valid value.)
+    dv.bias_constant = draw_.depth_bias.units, dv.bias_clamp = gpu_.depth_bias_clamp ? draw_.depth_bias.clamp : 0.0f;
     dv.bias_slope = draw_.depth_bias.factor;
     std::memcpy(dv.blend_constants, draw_.blend_color.rgba, sizeof dv.blend_constants);
     dv.compare_mask[0] = sf.value_mask, dv.compare_mask[1] = sb.value_mask;
@@ -981,7 +982,10 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         dv.stencil_op[f][0] = stencil_op(face.fail), dv.stencil_op[f][1] = stencil_op(face.pass);
         dv.stencil_op[f][2] = stencil_op(face.depth_fail), dv.stencil_op[f][3] = compare(face.func);
     }
-    dv.bias_enable = (draw_.polygon.offset_enables >> 2 & 1) != 0;
+    // NVN enables the offset per polygon mode (bit 0 point, 1 line, 2 fill): the one the polygons are drawn in.
+    // Only the fill bit was read, so a line or point mode's offset was never applied (and a fill-only one was).
+    const unsigned offset_bit = draw_.polygon.mode <= 1 && gpu_.fill_mode_non_solid ? draw_.polygon.mode : 2u;
+    dv.bias_enable = (draw_.polygon.offset_enables >> offset_bit & 1) != 0;
     dv.discard = draw_.rasterizer_discard;
     const bool restart = draw_.restart.enable && is_strip(vt);
     dv.restart = restart;

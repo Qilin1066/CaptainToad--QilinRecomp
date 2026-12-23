@@ -82,6 +82,8 @@ struct Gpu {
     float max_line_width = 1.0f, max_point_size = 1.0f;
     // Depth clamp instead of clipping at near and far (console shadow-map passes use it).
     bool depth_clamp = false;
+    bool depth_bias_clamp = false;  // depthBiasClamp: a polygon offset clamp other than 0 is valid
+    bool sampler_minmax = false;    // samplerFilterMinmax: samplers that filter to the minimum or maximum
     // VK_KHR_present_id + VK_KHR_present_wait: the display can wait until a
     // frame is on screen, to keep at most one queued behind it (latency).
     bool present_wait = false;
