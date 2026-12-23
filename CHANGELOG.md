@@ -11,6 +11,13 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Play the aux effects' returns (the reverb) in every audio frame again: the game now reads and writes a whole frame of every channel, where only a quarter came back.
+- Show only the part of the window the game crops to, and convert integer-to-float vertex formats to floats on every GPU (also those without scaled vertex formats, such as Metal's).
+- Write the GPU timestamps the game asks for, so its frame meters read real times.
+- Read a single Joy-Con held sideways in its own motion axes, as the console reports them.
+- Let the game open paths longer than 260 characters on Windows.
+- Answer unknown system calls, service commands and ports with the console's errors instead of success, and check transfer and physical memory mappings as the console does.
+
 ## [0.4.3] - 2026-12-22
 
 - Improve portability of runtime and toolkit tests on Windows, Linux, and macOS.
