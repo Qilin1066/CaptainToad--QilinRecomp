@@ -762,8 +762,9 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             break;
         }
         case 0x16:  // CloseHandle
-            if (uint32_t(c.x[0]) != kPseudoCurrentThread && !handle_get(uint32_t(c.x[0]))) rc = 0xE401;
-            else handle_close(uint32_t(c.x[0]));
+            // (An unknown handle is closed without complaint: some services' handles, as sm hands them out for
+            // services the runtime answers itself, aren't in the table, and the SDK aborts on a failed close.)
+            if (uint32_t(c.x[0]) != kPseudoCurrentThread) handle_close(uint32_t(c.x[0]));
             break;
         case 0x18:  // WaitSynchronization(out idx, handles x1, count w2, timeout x3)
             rc = svc_wait_synchronization(c, c.x[1], int32_t(c.x[2]), int64_t(c.x[3]));
@@ -867,7 +868,7 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             auto w = std::make_shared<KEvent>();
             auto r = std::make_shared<KEvent>();
             w->state = r->state = st;
-            r->writable = false;
+            w->writable = true;
             c.x[1] = handle_add(w);
             c.x[2] = handle_add(r);
             break;

@@ -67,7 +67,9 @@ struct EventState {
 
 struct KEvent : KObject {
     std::shared_ptr<EventState> state;
-    bool writable = true;  // svcCreateEvent's first handle; the second (readable) end can't SignalEvent
+    // svcCreateEvent's first handle: only it signals (SignalEvent), only the other ends reset (ResetSignal). The
+    // events services hand out are readable ends.
+    bool writable = false;
     bool signaled() const override { return state->signaled; }
     const EventState* event_state() const override { return state.get(); }
 };
