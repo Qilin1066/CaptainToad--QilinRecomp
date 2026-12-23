@@ -57,6 +57,7 @@ struct Npad {
     bool disconnected = false;  // DisconnectNpad: until a button is pressed
     SampleHistory<Sample, kNpadStateCountMax> history;
     int64_t sampling = 0;
+    uint64_t sampled_ns = 0;  // when the newest sample was taken (fresh_sample)
 };
 
 struct NpadGlobals {
@@ -99,15 +100,27 @@ uint32_t attributes_for(uint32_t style) {
     }
 }
 
-// A new sample for an npad id: the controller as it is now.
-void sample(int slot) {
+// A new sample for an npad id: the controller as it is now. With `unless_same_within_ns`, none is made when the
+// newest is younger than that and the controller reads the same (fresh_sample).
+void sample(int slot, uint64_t unless_same_within_ns = 0) {
     Npad& n = g_npad.npads[size_t(slot)];
     const int player = player_of_slot(slot);
     PadState pad = poll_pad(player);
     if (n.disconnected && pad.buttons) n.disconnected = false;  // a button press connects it again
     Sample s;
-    s.state.sampling_number = ++n.sampling;
     s.style = style_of_slot(slot);
+    if (unless_same_within_ns && !n.history.empty() && n.history.front().style == s.style) {
+        const uint64_t now = now_ns();
+        if (now >= n.sampled_ns && now - n.sampled_ns < unless_same_within_ns && s.style) {
+            const NpadInput input = map_pad(pad, s.style, g_npad.hold, cfg().by_position);
+            const NpadState& newest = n.history.front().state;
+            if (newest.buttons == input.buttons && std::memcmp(&newest.left, &input.left, sizeof newest.left) == 0 &&
+                std::memcmp(&newest.right, &input.right, sizeof newest.right) == 0)
+                return;
+        }
+    }
+    n.sampled_ns = now_ns();
+    s.state.sampling_number = ++n.sampling;
     if (s.style) {
         const NpadInput input = map_pad(pad, s.style, g_npad.hold, cfg().by_position);
         s.state.buttons = input.buttons;
@@ -117,6 +130,12 @@ void sample(int slot) {
     }
     n.history.push_front(s);
 }
+
+// A sample for a read of the npad's states: a new one when the newest is 4 ms old or more (the console samples
+// every 5 ms, whatever is asked) or the controller changed, else the newest stands. A game reading several styles of one npad in a frame made
+// as many samples, its sampling number running ahead and its history filling with copies of one moment.
+// (A change of input is always a new sample: a press is never held back.)
+void fresh_sample(int slot) { sample(slot, 4'000'000); }
 
 // GetNpadStates(State* out, int count, const NpadIdType& id) -> int: newest first, up to the count asked for.
 template <uint32_t Style>
@@ -130,7 +149,7 @@ void GetNpadStates(CPU& c) {
         c.x[0] = 0;
         return;
     }
-    sample(slot);
+    fresh_sample(slot);
     const Npad& n = g_npad.npads[size_t(slot)];
     const int written = std::min(count, int(n.history.size()));
     for (int k = 0; k < written; ++k) {
