@@ -81,6 +81,7 @@ struct PresentWork {
     TextureId id;
     GameTimes game;     // TOAD_GPU_TIMING (timing.hpp)
     uint64_t flip = 0;  // when it is to be shown (present's flip)
+    Rect crop{};        // the window's crop (w or h 0: all of it)
 };
 struct ProgramWork {
     ProgramId id;
@@ -219,7 +220,9 @@ struct PipelineKey {
     // The vertex inputs an integer format feeds (bit per location): the vertex shader's variant declares them uint /
     // int (spirv_patch.hpp). Part of the key with dynamic vertex input too: it picks the shader, not the input state.
     uint32_t vs_uint_inputs = 0, vs_sint_inputs = 0;
-    uint32_t reserved = 0;       // (the 8-byte alignment's tail, so it isn't padding)
+    // Of those, the ones an I2F format feeds through an integer format (no SCALED format for it on the device, or a
+    // 32-bit one, which Vulkan has none of): converted to float in the shader, not bitcast. (Also the 8-byte tail.)
+    uint32_t vs_float_inputs = 0;
 };
 // A member that leaves padding (whose bytes {} doesn't zero) makes equal keys hash apart, so no record matches a draw.
 static_assert(std::has_unique_object_representations_v<PipelineKey>, "PipelineKey: no padding");
@@ -384,7 +387,7 @@ private:
     void clear_color(const ClearColor& c);
     void clear_depth_stencil(const ClearDepthStencil& c);
     void copy(const CopyTexture& c);
-    bool present(TextureId id, uint64_t ticket, uint64_t flip);
+    bool present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop = {});
     uint64_t flip_wait_ns_ = 0;  // the last present's wait for its flip (not counted as its work)
     void draw_progress(GpuImage& img);  // the prebuild's bar over a picture (in TRANSFER_DST)
 

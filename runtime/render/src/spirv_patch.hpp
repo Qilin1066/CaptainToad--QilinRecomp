@@ -32,8 +32,9 @@ struct SpirvPatch {
 
 // `uint_inputs` / `sint_inputs`: the vertex input locations an integer format feeds (a bit each): declared uint / int
 // vectors, each load bitcast to the float the shader reads, so it gets the fetch's bits (as on the console; Vulkan
-// leaves an integer format into a float input undefined).
+// leaves an integer format into a float input undefined). `float_inputs`: of those, the ones whose format converts
+// the integer to a float (NVN's *_I2F formats where the device has no matching SCALED format): converted, not bitcast.
 SpirvPatch patch_spirv(std::span<const uint32_t> spirv, bool vertex, const SpirvLimits& limits,
-                       uint32_t uint_inputs = 0, uint32_t sint_inputs = 0);
+                       uint32_t uint_inputs = 0, uint32_t sint_inputs = 0, uint32_t float_inputs = 0);
 
 }  // namespace nx::render::detail

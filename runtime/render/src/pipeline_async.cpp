@@ -386,7 +386,7 @@ void PipelineStore::wait_idle() {
 // ---- modules and programs ---------------------------------------------------------------------------------------
 
 VkShaderModule PipelineStore::module(const nx::gpu::ShaderInfo& info, const Hash128& stage_hash, uint32_t uint_inputs,
-                                     uint32_t sint_inputs) {
+                                     uint32_t sint_inputs, uint32_t float_inputs) {
     // A variant goes in by its stage hash mixed with its masks (none: the stage hash itself).
     Hash128 hash = stage_hash;
     if (uint_inputs | sint_inputs) {
@@ -394,6 +394,7 @@ VkShaderModule PipelineStore::module(const nx::gpu::ShaderInfo& info, const Hash
         x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
         x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
         hash.lo ^= x ^ (x >> 31), hash.hi ^= 0x5bd1e9955bd1e995ull;
+        if (float_inputs) hash.hi ^= (uint64_t(float_inputs) * 0x9e3779b97f4a7c15ull) | 1;
     }
     {
         std::lock_guard lock(mutex_);
@@ -403,7 +404,8 @@ VkShaderModule PipelineStore::module(const nx::gpu::ShaderInfo& info, const Hash
     const VkPhysicalDeviceLimits& l = gpu_.properties.limits;
     const SpirvPatch fixed =
         patch_spirv(info.spirv, info.stage == Stage::vertex,
-                    {l.maxClipDistances, l.maxCullDistances, l.maxCombinedClipAndCullDistances}, uint_inputs, sint_inputs);
+                    {l.maxClipDistances, l.maxCullDistances, l.maxCombinedClipAndCullDistances}, uint_inputs, sint_inputs,
+                    float_inputs);
     const std::span<const uint32_t> code = fixed.words.empty() ? info.spirv : std::span<const uint32_t>(fixed.words);
     auto ci = vk<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
     ci.codeSize = code.size() * 4;
@@ -744,7 +746,7 @@ void PipelineStore::build(GraphicsEntry& e) {
 VkShaderModule PipelineStore::vertex_module(const ProgramTemplate& t, const PipelineKey& key) {
     const size_t v = size_t(Stage::vertex);
     if (!(key.vs_uint_inputs | key.vs_sint_inputs) || !t.infos[v]) return t.modules[v];
-    return module(*t.infos[v], t.stage_hashes[v], key.vs_uint_inputs, key.vs_sint_inputs);
+    return module(*t.infos[v], t.stage_hashes[v], key.vs_uint_inputs, key.vs_sint_inputs, key.vs_float_inputs);
 }
 
 VkPipeline PipelineStore::build_plain(const ProgramTemplate& t, const PipelineKey& key) {
@@ -779,7 +781,7 @@ std::string PipelineStore::library_id(int part, const ProgramTemplate& t, const 
         case 0: take(key.attribs), take(key.binding_rates), take(key.topology_class); break;
         case 1:
             take(t.content), take(key.depth_remap), take(key.negative_one_to_one), take(key.polygon_mode);
-            take(key.depth_clamp), take(key.vs_uint_inputs), take(key.vs_sint_inputs);
+            take(key.depth_clamp), take(key.vs_uint_inputs), take(key.vs_sint_inputs), take(key.vs_float_inputs);
             break;
         case 2: take(t.content), take(key.samples), take(key.alpha_to_coverage); break;
         default:

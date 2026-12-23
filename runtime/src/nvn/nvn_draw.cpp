@@ -376,10 +376,16 @@ void SetAlphaRef(CPU& c) { record(c.x[0], render::SetAlphaRef{sreg(c, 0)}); }  /
 // out), tiled caching, discards, Z-cull save/restore, shader scratch memory (the host's shaders need none).
 void harmless(CPU&) {}
 
-// Calls dropped that the console would act on: counters (timestamps and queries; only sead's and agl's frame meters
-// report them, and sead throws the result away) and the state the
-// renderer does not model (depth bounds, sample mask, conditional rendering). Counted
-// by the stub report.
+// (cmd, NVNcounterType, GPU address of a 16-byte NVNcounterData): written when the list is submitted (nvn_queue.cpp's
+// write_counters); before, nothing was written and sead's and agl's GPU meters read whatever the memory held.
+void ReportCounter(CPU& c) {
+    uint64_t available = 0;
+    uint8_t* data = host(c.x[2], &available);
+    if (data && available >= 16) record_counter(c.x[0], render::CounterReport{uint32_t(c.x[1]), data});
+}
+
+// Calls dropped that the console would act on: the state the renderer does not model (depth bounds, sample mask,
+// conditional rendering). Counted by the stub report.
 void nothing(CPU&) { stub_hit("nvn-noop", hle_current_name()); }
 
 // The same, counted only when the value asks for what is dropped (the defaults are what the renderer does anyway).
@@ -455,7 +461,7 @@ NX_HLE("nvnCommandBufferDrawElementsIndirect", DrawElementsIndirect);
 NX_HLE("nvnCommandBufferDispatchCompute", DispatchCompute);
 NX_HLE("nvnCommandBufferDispatchComputeIndirect", DispatchComputeIndirect);
 NX_HLE("nvnCommandBufferBarrier", Barrier);
-NX_HLE("nvnCommandBufferReportCounter", nothing);
+NX_HLE("nvnCommandBufferReportCounter", ReportCounter);
 NX_HLE("nvnCommandBufferResetCounter", harmless);
 NX_HLE("nvnCommandBufferSetDepthBounds", dropped<enabled>);
 NX_HLE("nvnCommandBufferSetDepthClamp", SetDepthClamp);

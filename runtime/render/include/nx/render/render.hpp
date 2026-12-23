@@ -355,8 +355,16 @@ using Command = std::variant<SetRenderTargets, ClearColor, ClearDepthStencil, Se
                              Dispatch, DispatchIndirect, Barrier, ClearTexture, SetDepthClamp, SetRasterizerDiscard,
                              SetAlphaRef, SceneCapture, SceneDepth>;
 
+// nvnCommandBufferReportCounter: an NVNcounterData (16 bytes: the counter, then the GPU timestamp) the NVN layer
+// writes to guest memory when the list is submitted. The renderer leaves them alone.
+struct CounterReport {
+    uint32_t type = 0;
+    uint8_t* data = nullptr;
+};
+
 struct CommandList {
     std::vector<Command> commands;
+    std::vector<CounterReport> counters;
 };
 
 // nvnQueueSubmitCommands: the lists in order. A list may be submitted many times; the caller passes it each time.
@@ -366,8 +374,9 @@ void submit(std::vector<std::shared_ptr<const CommandList>>&& lists);
 // waits here while it is more than frames ahead (set_frames_ahead; kFramesAhead until set) presents ahead of the
 // main thread's replay.
 // `flip`: when the frame is to be shown (nx::pacing's steady-clock nanoseconds, its flip), 0 for as soon as it is drawn.
+// `crop`: the part of the texture shown (nvnWindowSetCrop), from its top-left corner; w or h 0: the whole texture.
 inline constexpr uint64_t kFramesAhead = 2;
-void present(TextureId texture, uint64_t flip = 0);
+void present(TextureId texture, uint64_t flip = 0, Rect crop = {});
 // The host's display doesn't pace the frames itself (vsync off, or a variable refresh): each goes to it at its flip,
 // not as soon as it is drawn, so the frames are evenly spaced whatever each took to make. Off until set.
 void set_present_at_flip(bool on);

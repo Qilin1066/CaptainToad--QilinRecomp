@@ -199,6 +199,7 @@ void CommandBufferBeginRecording(CPU& c) {
     if (auto* cb = get<CommandBuffer>(c.x[0])) {
         std::lock_guard lk(cb->lock);
         cb->recording.commands.clear();
+        cb->recording.counters.clear();
     }
 }
 
@@ -212,9 +213,10 @@ void CommandBufferEndRecording(CPU& c) {
     std::lock_guard lk(cb->lock);
     const size_t count = cb->recording.commands.size();
     std::shared_ptr<render::CommandList> list;
-    if (count) {
+    if (count || !cb->recording.counters.empty()) {
         list = std::make_shared<render::CommandList>();
         list->commands.swap(cb->recording.commands);
+        list->counters.swap(cb->recording.counters);
     }
     const uint64_t used = command_memory_used(cb->command_size, cb->command_base, count, kCommandBytes);
     uint64_t start = 0, end = 0;
@@ -394,8 +396,26 @@ void CallCommands(CPU& c) {  // (cmd, int count, const NVNcommandHandle*): the l
                                          [&](size_t i) { return ld<uint64_t>(c.x[2] + sizeof(uint64_t) * i); },
                                          [](uint64_t) {});
     std::lock_guard lk(cb->lock);
-    for (const auto& l : lists)
+    for (const auto& l : lists) {
         cb->recording.commands.insert(cb->recording.commands.end(), l->commands.begin(), l->commands.end());
+        cb->recording.counters.insert(cb->recording.counters.end(), l->counters.begin(), l->counters.end());
+    }
+}
+
+// The counter reports of the lists submitted, in order: NVNcounterData {counter, GPU timestamp}, the timestamp in
+// the GPU's 614.4 MHz ticks (32 a system tick) at the submit. On the console the GPU writes them as it reaches them;
+// the game reads them after a sync, by which time these are written. Counters the renderer doesn't count (samples
+// passed, primitives...) read 0, and the stub report names them.
+void write_counters(std::span<const std::shared_ptr<const render::CommandList>> lists) {
+    uint64_t gpu_time = 0;
+    for (const auto& l : lists)
+        for (const render::CounterReport& r : l->counters) {
+            if (!gpu_time) gpu_time = system_tick() * 32;
+            const bool timestamp = r.type == 0 || r.type == 16;  // NVN_COUNTER_TYPE_TIMESTAMP, _TIMESTAMP_TOP
+            if (!timestamp && stub_report_enabled()) stub_hit("nvn-counter", "counter type " + std::to_string(r.type));
+            st<uint64_t>(reinterpret_cast<uint64_t>(r.data), 0);
+            st<uint64_t>(reinterpret_cast<uint64_t>(r.data) + 8, gpu_time);
+        }
 }
 
 // ---- syncs and queues -------------------------------------------------------------------------------------------
@@ -449,6 +469,7 @@ void QueueSubmitCommands(CPU& c) {  // (NVNqueue*, int count, const NVNcommandHa
     for (size_t i = 0; i < reported; ++i)
         log("nvn: submitted handle %llx is unknown", static_cast<unsigned long long>(missing[i]));
     if (g_stats) stat_submitted(lists);
+    write_counters(lists);
     if (!lists.empty()) render::submit(std::move(lists));
 }
 
@@ -529,6 +550,10 @@ void WindowInitialize(CPU& c) {  // NVNboolean (NVNwindow*, const NVNwindowBuild
     w.active = int(driver(c, "nvnWindowBuilderGetNumActiveTextures", {builder}));
     if (w.active <= 0 || w.active > n) w.active = n;
     w.interval = int(driver(c, "nvnWindowBuilderGetPresentInterval", {builder}));
+    // The crop starts as the whole texture (what nvnWindowGetCrop answers before any SetCrop).
+    if (n > 0)
+        if (const auto* t = get<Texture>(driver(c, "nvnWindowBuilderGetTexture", {builder, 0})))
+            w.crop[2] = int32_t(t->layout.width), w.crop[3] = int32_t(t->layout.height);
     pacing::set_present_interval(w.interval);
     window_textures(w.textures);
     log("nvn: window %llx: %d textures (%d active), present interval %d", static_cast<unsigned long long>(guest), n,
@@ -589,9 +614,15 @@ void WindowSetPresentInterval(CPU& c) {
     }
 }
 
+// The part of the window's texture shown: the renderer copies only it to the display (render::present's crop).
 void WindowSetCrop(CPU& c) {  // (NVNwindow*, int x, int y, int width, int height)
-    if (auto* w = get<Window>(c.x[0]))
-        for (int k = 0; k < 4; k++) w->crop[k] = int32_t(c.x[1 + k]);
+    auto* w = get<Window>(c.x[0]);
+    if (!w) return;
+    int32_t crop[4];
+    for (int k = 0; k < 4; k++) crop[k] = int32_t(c.x[1 + k]);
+    if (std::memcmp(crop, w->crop, sizeof crop) != 0)
+        log("nvn: window crop %d,%d %dx%d", crop[0], crop[1], crop[2], crop[3]);
+    std::memcpy(w->crop, crop, sizeof crop);
 }
 
 void WindowGetCrop(CPU& c) {  // (const NVNwindow*, NVNrectangle* crop)
@@ -615,7 +646,8 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
         const char* v = std::getenv("TOAD_DEBUG_PRESENT_RED");
         return v && *v == '1';
     }();
-    render::present(texture, flip);
+    const render::Rect crop{w->crop[0], w->crop[1], uint32_t(std::max(w->crop[2], 0)), uint32_t(std::max(w->crop[3], 0))};
+    render::present(texture, flip, crop);
     if (red) {  // after the present: the game's next frames draw over it
         auto list = std::make_shared<render::CommandList>();
         for (uint64_t t : w->textures) {
@@ -688,6 +720,13 @@ void record(uint64_t command_buffer, render::Command command) {
     if (auto* cb = get<CommandBuffer>(command_buffer)) {
         std::lock_guard lk(cb->lock);
         cb->recording.commands.push_back(std::move(command));
+    }
+}
+
+void record_counter(uint64_t command_buffer, render::CounterReport report) {
+    if (auto* cb = get<CommandBuffer>(command_buffer)) {
+        std::lock_guard lk(cb->lock);
+        cb->recording.counters.push_back(report);
     }
 }
 

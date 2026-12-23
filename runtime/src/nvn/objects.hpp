@@ -146,6 +146,8 @@ render::TextureView read_view(CPU& c, uint64_t view);
 
 // Command buffers (nvn_queue.cpp): appends a command to the list being recorded.
 void record(uint64_t command_buffer, render::Command command);
+// nvnCommandBufferReportCounter: a counter report, written when the list is submitted.
+void record_counter(uint64_t command_buffer, render::CounterReport report);
 
 // TOAD_NVN_STATS=1: the commands recorded and the programs' stages, logged at the power-of-two presents.
 void stat_program(uint32_t stages, uint32_t translated);

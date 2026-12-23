@@ -46,6 +46,10 @@ int integer_class(VkFormat f) {
     }
 }
 
+// NVN's integer-to-float vertex formats (R8_UI2F 0x51 .. RGBA32_I2F 0x68, RGB10A2_UI2F 0x6b and _I2F 0x6c): the
+// fetch converts the integer to a float, as Vulkan's USCALED / SSCALED formats do.
+bool i2f_format(uint32_t nvn) { return (nvn >= 0x51 && nvn <= 0x68) || nvn == 0x6b || nvn == 0x6c; }
+
 constexpr uint32_t kDummyBinding = 16;  // vertex binding of the zero buffer: inputs no attribute feeds (draw.cpp)
 
 }  // namespace
@@ -165,11 +169,22 @@ KeyResult make_key(const PipelineDesc& d, const TargetFormats& t, uint64_t progr
         if (!(vs_input_mask >> l & 1)) continue;
         const PipelineDesc::Attrib& a = d.attribs[l];
         if (a.nvn_format && a.stream < 16) {
-            const VkFormat f = vertex_format(a.nvn_format);
+            VkFormat f = vertex_format(a.nvn_format);
+            bool convert = false;  // an I2F fetched as an integer and converted in the shader (vs_float_inputs)
+            if (f && i2f_format(a.nvn_format)) {
+                if (integer_class(f)) {
+                    convert = true;  // 32 bits: Vulkan has no R32_USCALED; the UINT / SINT format and a conversion
+                } else if (!(format_properties(g.physical, f).bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
+                           integer_class(VkFormat(f + 2))) {
+                    f = VkFormat(f + 2);  // a device without SCALED vertex formats (Metal's): xSCALED + 2 is xINT
+                    convert = true;
+                }
+            }
             if (f && (format_properties(g.physical, f).bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) {
                 key.attribs[l] = {uint32_t(f), a.stream, a.offset};
                 // An integer format: the shader's variant with this input an integer (PipelineKey::vs_uint_inputs).
                 if (const int c = integer_class(f)) (c == 1 ? key.vs_uint_inputs : key.vs_sint_inputs) |= 1u << l;
+                if (convert) key.vs_float_inputs |= 1u << l;
                 r.streams |= 1u << a.stream;
                 if (d.instanced >> a.stream & 1) key.binding_rates |= 1u << a.stream;
                 continue;

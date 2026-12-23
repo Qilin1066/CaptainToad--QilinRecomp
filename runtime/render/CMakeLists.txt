@@ -51,6 +51,12 @@ add_test(NAME toad_memory_test COMMAND toad_memory_test)
 set_tests_properties(toad_memory_test PROPERTIES SKIP_RETURN_CODE 77)
 qilin_graphics_test_env(toad_render_test toad_pipeline_test toad_memory_test)
 
+# The SPIR-V edits (spirv_patch.hpp) on a hand-made shader: no device.
+add_executable(toad_spirv_patch_test tests/spirv_patch_test.cpp)
+target_include_directories(toad_spirv_patch_test PRIVATE src)
+target_link_libraries(toad_spirv_patch_test PRIVATE toad_render qilin_warnings)
+add_test(NAME toad_spirv_patch_test COMMAND toad_spirv_patch_test)
+
 # The pipelines against the game's shader pack (a path given at run time; not a test).
 add_executable(toad_pipeline_bench tests/pipeline_bench.cpp)
 target_include_directories(toad_pipeline_bench PRIVATE src tests)

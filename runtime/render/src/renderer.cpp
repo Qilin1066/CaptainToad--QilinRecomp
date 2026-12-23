@@ -895,7 +895,7 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                        pool[e.index] = e.sampler;
                    },
                    [&](const PresentWork& p) {
-                       const bool has_image = present(p.id, ticket, p.flip);
+                       const bool has_image = present(p.id, ticket, p.flip, p.crop);
                        Inbox& in = inbox();
                        {
                            std::lock_guard lock(in.mutex);
@@ -1553,7 +1553,7 @@ static VkFormat shown_format(VkFormat f) {
     }
 }
 
-bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip) {
+bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop) {
     flip_wait_ns_ = 0;
     static int failed = 0;
     end_pass();
@@ -1573,9 +1573,21 @@ bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip) {
     GpuImage& src = t->gpu;
     GpuImage& dst = shown_[shown_next_];
     const VkFormat format = shown_format(src.format);
-    if (!dst || dst.width != src.width || dst.height != src.height || dst.format != format) {
+    // The window's crop (nvnWindowSetCrop), in the game's pixels (the image may be drawn larger: scaled to it) and
+    // kept inside the texture: what is shown. None, or nothing left of it: all of it.
+    uint32_t cx = 0, cy = 0, cw = src.width, ch = src.height;
+    const TextureDesc& desc = t->desc;
+    if (crop.w && crop.h && crop.x >= 0 && crop.y >= 0 && desc.width && desc.height &&
+        uint32_t(crop.x) < desc.width && uint32_t(crop.y) < desc.height &&
+        (crop.x || crop.y || crop.w < desc.width || crop.h < desc.height)) {
+        const auto scale = [](uint32_t v, uint32_t to, uint32_t from) { return uint32_t(uint64_t(v) * to / from); };
+        cx = scale(uint32_t(crop.x), src.width, desc.width), cy = scale(uint32_t(crop.y), src.height, desc.height);
+        cw = std::max(1u, std::min(scale(crop.w, src.width, desc.width), src.width - cx));
+        ch = std::max(1u, std::min(scale(crop.h, src.height, desc.height), src.height - cy));
+    }
+    if (!dst || dst.width != cw || dst.height != ch || dst.format != format) {
         retire(dst);  // (not the one shown now: that's the other)
-        dst = make_image(format, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, src.width, src.height, 1, 1, 1, false);
+        dst = make_image(format, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, cw, ch, 1, 1, 1, false);
         dst.presented = true;
         if (!dst || !(dst.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
             note(failed, 10, "present: the display can't sample VkFormat %d", int(format));
@@ -1587,13 +1599,15 @@ bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip) {
     barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageCopy r{};
     r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    r.extent = {src.width, src.height, 1};
+    r.srcOffset = {int32_t(cx), int32_t(cy), 0};
+    r.extent = {cw, ch, 1};
     if (src.samples == VK_SAMPLE_COUNT_1_BIT) {
         vkCmdCopyImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
     } else {
         VkImageResolve rr{};
         rr.srcSubresource = rr.dstSubresource = r.srcSubresource;
+        rr.srcOffset = r.srcOffset;
         rr.extent = r.extent;
         vkCmdResolveImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rr);
@@ -1685,7 +1699,7 @@ void submit(std::vector<std::shared_ptr<const CommandList>>&& lists) {
 void set_present_at_flip(bool on) { inbox().present_at_flip.store(on, std::memory_order_relaxed); }
 void flipped(uint64_t ns) { inbox().flipped_ns.store(ns, std::memory_order_relaxed); }
 
-void present(TextureId texture, uint64_t flip) {
+void present(TextureId texture, uint64_t flip, Rect crop) {
     Inbox& in = inbox();
     GameTimes game;
     game.posted_ns = steady_ns();
@@ -1694,7 +1708,7 @@ void present(TextureId texture, uint64_t flip) {
     game.sync_ns = in.sync_ns.exchange(0, std::memory_order_relaxed);
     game.syncs = in.syncs.exchange(0, std::memory_order_relaxed);
     std::unique_lock lock(in.mutex);
-    in.work.push_back(PresentWork{texture, game, flip});
+    in.work.push_back(PresentWork{texture, game, flip, crop});
     ++in.queued;
     in.work_ready.notify_one();
     const uint64_t mine = ++in.presents_posted;

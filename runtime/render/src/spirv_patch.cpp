@@ -17,7 +17,7 @@ enum Op : uint32_t {
     kOpName = 5, kOpMemberName = 6, kOpEntryPoint = 15, kOpTypeInt = 21, kOpTypeFloat = 22, kOpTypeVector = 23,
     kOpTypeArray = 28, kOpTypeStruct = 30, kOpTypePointer = 32, kOpConstant = 43, kOpFunction = 54,
     kOpVariable = 59, kOpLoad = 61, kOpStore = 62, kOpCopyMemory = 63, kOpAccessChain = 65,
-    kOpInBoundsAccessChain = 66, kOpDecorate = 71, kOpMemberDecorate = 72, kOpCopyObject = 83, kOpBitcast = 124,
+    kOpInBoundsAccessChain = 66, kOpDecorate = 71, kOpMemberDecorate = 72, kOpCopyObject = 83, kOpBitcast = 124, kOpConvertSToF = 111, kOpConvertUToF = 112,
 };
 constexpr uint32_t kDecorationLocation = 30, kDecorationBuiltIn = 11, kBuiltInClip = 3, kBuiltInCull = 4;
 constexpr uint32_t kInput = 1;
@@ -156,8 +156,9 @@ bool pointer_operand(const Inst& i, size_t j) {
 
 // The inputs at `uint_mask` and `sint_mask` locations declared uint / int vectors, each load of one (whole, or a
 // component through an access chain) followed by a bitcast to the float type the rest of the shader reads: the
-// shader then sees the integer fetch's bits, as on the console. Returns the locations done.
-uint32_t integer_inputs(Module& m, uint32_t uint_mask, uint32_t sint_mask) {
+// shader then sees the integer fetch's bits, as on the console. At `float_mask` locations (NVN's *_I2F formats: the
+// fetch converts the integer to a float) the load is converted instead of bitcast. Returns the locations done.
+uint32_t integer_inputs(Module& m, uint32_t uint_mask, uint32_t sint_mask, uint32_t float_mask) {
     Types ty;
     ty.scan(m);
     if (!ty.f32) return 0;
@@ -167,6 +168,7 @@ uint32_t integer_inputs(Module& m, uint32_t uint_mask, uint32_t sint_mask) {
     struct Var {
         uint32_t width = 0;
         bool sign = false;
+        bool convert = false;  // an I2F format: the value, not the bits
     };
     std::unordered_map<uint32_t, Var> vars;  // the Input float variables at those locations
     for (const Inst& i : m.insts)
@@ -174,7 +176,7 @@ uint32_t integer_inputs(Module& m, uint32_t uint_mask, uint32_t sint_mask) {
             const uint32_t l = location[i[2]];
             if (l >= 32 || !((uint_mask | sint_mask) >> l & 1)) continue;
             const uint32_t n = ty.float_count(ty.pointee(i[1]));
-            if (n) vars[i[2]] = {n, (sint_mask >> l & 1) != 0};
+            if (n) vars[i[2]] = {n, (sint_mask >> l & 1) != 0, (float_mask >> l & 1) != 0};
         }
     if (vars.empty()) return 0;
     std::unordered_map<uint32_t, uint32_t> chain_var;  // access chain -> variable
@@ -242,11 +244,13 @@ uint32_t integer_inputs(Module& m, uint32_t uint_mask, uint32_t sint_mask) {
             const uint32_t var = c != chain_var.end() ? c->second : i[3];
             if (auto v = vars.find(var); v != vars.end()) {
                 // %r = OpLoad %float %p  ->  %n = OpLoad %int %p; %r = OpBitcast %float %n
+                // (OpConvertUToF / OpConvertSToF for an I2F format's input)
                 const uint32_t float_type = i[1], result = i[2], loaded = fresh();
+                const uint32_t how = !v->second.convert ? kOpBitcast : v->second.sign ? kOpConvertSToF : kOpConvertUToF;
                 i[1] = type(v->second.sign, c != chain_var.end() ? 1 : v->second.width, false);
                 i[2] = loaded;
                 out.push_back(i);
-                out.push_back(make(kOpBitcast, {float_type, result, loaded}));
+                out.push_back(make(how, {float_type, result, loaded}));
                 continue;
             }
         }
@@ -392,12 +396,12 @@ bool trim_clip(Module& m, const SpirvLimits& limits) {
 }  // namespace
 
 SpirvPatch patch_spirv(std::span<const uint32_t> spirv, bool vertex, const SpirvLimits& limits, uint32_t uint_inputs,
-                       uint32_t sint_inputs) {
+                       uint32_t sint_inputs, uint32_t float_inputs) {
     SpirvPatch out;
     Module m;
     if (!m.parse(spirv)) return out;
     const uint32_t dropped = vertex ? drop_unread_inputs(m) : 0;
-    if (vertex && (uint_inputs | sint_inputs)) out.integer_inputs = integer_inputs(m, uint_inputs, sint_inputs);
+    if (vertex && (uint_inputs | sint_inputs)) out.integer_inputs = integer_inputs(m, uint_inputs, sint_inputs, float_inputs);
     out.clip_trimmed = trim_clip(m, limits);
     if (dropped || out.integer_inputs || out.clip_trimmed) out.words = m.words();
     return out;

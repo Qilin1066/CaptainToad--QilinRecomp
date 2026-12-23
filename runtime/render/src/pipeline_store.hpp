@@ -291,7 +291,7 @@ private:
     // The stage's module, made valid for this device (spirv_patch.hpp); for a vertex shader, the variant with the
     // `uint_inputs` / `sint_inputs` locations integers (PipelineKey::vs_uint_inputs).
     VkShaderModule module(const nx::gpu::ShaderInfo& info, const Hash128& hash, uint32_t uint_inputs = 0,
-                          uint32_t sint_inputs = 0);
+                          uint32_t sint_inputs = 0, uint32_t float_inputs = 0);
     // The vertex module a key's pipeline uses (the program's own, or its integer-input variant).
     VkShaderModule vertex_module(const ProgramTemplate& t, const PipelineKey& key);
     const ProgramTemplate* program_from(const std::array<const nx::gpu::ShaderInfo*, 6>& infos);

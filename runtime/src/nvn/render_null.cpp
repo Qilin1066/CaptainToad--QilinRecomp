@@ -23,7 +23,7 @@ void set_window_origin(uint32_t) {}
 void set_depth_mode(uint32_t) {}
 void submit(std::span<const std::shared_ptr<const CommandList>>) {}
 void submit(std::vector<std::shared_ptr<const CommandList>>&&) {}
-void present(TextureId, uint64_t) { ++g_presented; }
+void present(TextureId, uint64_t, Rect) { ++g_presented; }
 void set_present_at_flip(bool) {}
 void flipped(uint64_t) {}
 void finish() {}
