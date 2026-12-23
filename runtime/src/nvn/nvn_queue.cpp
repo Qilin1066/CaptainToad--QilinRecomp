@@ -264,12 +264,17 @@ void record(CPU& c, render::Command command) { nvn::record(c.x[0], std::move(com
 // (cmd, int count, const NVNtexture* const* colors, const NVNtextureView* const* views, const NVNtexture* depth,
 // const NVNtextureView* depthView)
 // A target in a memory pool the CPU can read (NVNmemoryPoolFlags CPU_UNCACHED 2, CPU_CACHED 4): the game may read
-// what the GPU drew there (agl's occlusion renderer reads its visibility that way), which the renderer keeps on the
-// GPU. Counted by the stub report, by format and size.
+// what the GPU drew there (agl's occlusion renderer reads its visibility that way). The renderer copies a
+// single-sampled 2D target of up to kCpuVisibleMaxBytes back at the frame's end, and the window's textures are only
+// presented; the others stay on the GPU and are counted by the stub report, by format and size.
 void note_cpu_visible_target(uint64_t texture) {
+    constexpr uint32_t kTextureFlagDisplay = 0x1;
     const auto* t = get<Texture>(texture);
     const auto* pool = t ? get<MemoryPool>(t->pool) : nullptr;
-    if (!pool || !(pool->flags & 6)) return;
+    if (!pool || !(pool->flags & 6) || (t->flags & kTextureFlagDisplay)) return;
+    const bool copied_back = t->layout.size <= render::kCpuVisibleMaxBytes && t->layout.samples <= 1 &&
+                             t->layout.depth <= 1;
+    if (copied_back) return;
     char name[96];
     std::snprintf(name, sizeof name, "render target in a CPU-visible pool: format %#x %ux%u%s", t->layout.format,
                   t->layout.width, t->layout.height, t->layout.stride ? " linear" : "");
