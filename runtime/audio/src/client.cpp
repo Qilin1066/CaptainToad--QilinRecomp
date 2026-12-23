@@ -822,12 +822,13 @@ void SetAuxInputOutput(AuxType* aux, const int8_t* input, const int8_t* output, 
     e->aux.channel_count = uint32_t(count);
 }
 
-// The samples of one audio frame (the renderer's sample count, 240 at 48 kHz), per channel: what the game sizes its
-// Read/WriteAux buffers by. The ring's whole capacity was answered, so a read could fill a frame's buffer with
-// several frames.
+// The samples of one audio frame on the bus: the renderer's sample count (240 at 48 kHz) times the bus's channels,
+// what the game sizes each Read/WriteAux call by (one call a frame). Per channel, a 4-channel bus got a quarter of
+// each frame back, and the renderer, waiting for whole frames, played the effect's return (the reverb) silent in
+// three frames of four.
 int GetAuxSampleCount(const AuxType* aux) {
     const EffectRec* e = rec<EffectRec>(aux);
-    return e ? int(e->sample_count) : 0;
+    return e ? int(e->sample_count * e->aux.channel_count) : 0;
 }
 int GetAuxSampleRate(const AuxType* aux) {
     const EffectRec* e = rec<EffectRec>(aux);

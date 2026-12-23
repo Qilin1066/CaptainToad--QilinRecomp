@@ -606,8 +606,8 @@ void test_aux_rings() {
     const int8_t io[2] = {0, 1};
     SetAuxInputOutput(&aux, io, io, 2);
     SetAuxInputOutput(&aux, nullptr, io, 2);
-    // A frame's samples a channel (what the game sizes its reads by), not the ring's whole capacity.
-    CHECK(GetAuxSampleRate(&aux) == 48000 && GetAuxSampleCount(&aux) == 240, "aux sizes %d", GetAuxSampleCount(&aux));
+    // A frame's samples on the bus, every channel (what the game sizes its reads by), not the ring's whole capacity.
+    CHECK(GetAuxSampleRate(&aux) == 48000 && GetAuxSampleCount(&aux) == 480, "aux sizes %d", GetAuxSampleCount(&aux));
     SetAuxEnabled(&aux, true);
     f.update();
     CHECK(!IsAuxRemovable(&aux), "enabled aux is in use");
