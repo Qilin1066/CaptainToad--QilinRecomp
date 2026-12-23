@@ -77,6 +77,11 @@ TOAD_SAVE_DIR=<fresh dir> TOAD_START_STAGE=PullUpStage TOAD_REPLAY=1 TOAD_REPLAY
 TOAD_SHOTS=<dir> TOAD_SHOT_FRAMES=300,600 TOAD_HEADLESS=1 build/captaintoad --game <game folder>
 ```
 
+Starting a course does not open it in the save. The course select book fills a page only for a course the save has
+open (`CourseBookPageLeft::setPageInfo` shows the course's parts only when `CourseInfoFunction::isOpen` says so, and
+hides them otherwise), so after a start on a new data folder the book opens at that course's page with every page
+blank. That is the save, not the renderer: use a data folder that has played that far to check the book.
+
 ## Input scripts
 
 Each line is one input: when it starts, optionally which player, then the input. `#` starts a comment.
