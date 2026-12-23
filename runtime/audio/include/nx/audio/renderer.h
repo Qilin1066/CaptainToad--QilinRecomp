@@ -91,6 +91,8 @@ private:
         uint64_t fraction = 0;
         float history[wire::kMaxChannels][dsp::kResampleHistory]{};
         dsp::BiquadState biquad[2][wire::kMaxChannels]{};
+        bool biquad_on[2]{};  // each filter's state as of the last frame: switched on, it starts from rest
+        int32_t last_mix = -1;  // the mix the ramps' previous volumes were for (another: they start from 0)
         float previous_volume = 0;
         bool fresh = true;  // no frame played yet: volumes ramp from 0
     };

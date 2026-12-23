@@ -606,8 +606,8 @@ void test_aux_rings() {
     const int8_t io[2] = {0, 1};
     SetAuxInputOutput(&aux, io, io, 2);
     SetAuxInputOutput(&aux, nullptr, io, 2);
-    CHECK(GetAuxSampleRate(&aux) == 48000 && GetAuxSampleCount(&aux) == int((size - 0x80) / 4), "aux sizes %d",
-          GetAuxSampleCount(&aux));
+    // A frame's samples a channel (what the game sizes its reads by), not the ring's whole capacity.
+    CHECK(GetAuxSampleRate(&aux) == 48000 && GetAuxSampleCount(&aux) == 240, "aux sizes %d", GetAuxSampleCount(&aux));
     SetAuxEnabled(&aux, true);
     f.update();
     CHECK(!IsAuxRemovable(&aux), "enabled aux is in use");
@@ -630,7 +630,7 @@ void test_aux_rings() {
     CHECK(f.at(7, 0) == 0, "underrun is silence: %d", f.at(7, 0));
     // The ring keeps only what fits: a game that never reads loses the oldest.
     for (int i = 0; i < 8; i++) f.frame();
-    CHECK(ReadAuxSendBuffer(&aux, got.data(), 2000) <= GetAuxSampleCount(&aux), "bounded");
+    CHECK(ReadAuxSendBuffer(&aux, got.data(), 2000) <= int((size - 0x80) / 4), "bounded");
     // Disabled: the mix passes straight through and the aux can be removed after the next update.
     SetAuxEnabled(&aux, false);
     f.update();

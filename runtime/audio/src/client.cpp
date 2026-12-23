@@ -67,7 +67,16 @@ struct EffectRec {
     wire::AuxParam aux{};
     wire::EffectStatus status = wire::EffectStatus::New;
     wire::AuxRing *send = nullptr, *ret = nullptr;
+    uint32_t sample_count = 0;  // the renderer's samples a frame (GetAuxSampleCount)
 };
+
+// An aux ring's header emptied word by word with atomic stores: the renderer's pump may be reading the counts
+// (apply_aux, through atomic_ref) while the game re-enables the effect, and a plain memset could tear them.
+void clear_ring_header(wire::AuxRing* ring) {
+    auto* words = reinterpret_cast<uint64_t*>(ring);
+    for (size_t i = 0; i < wire::kAuxRingHeaderSize / sizeof(uint64_t); ++i)
+        std::atomic_ref<uint64_t>(words[i]).store(0, std::memory_order_release);
+}
 
 struct SinkRec {
     Config* config = nullptr;
@@ -763,6 +772,7 @@ Result add_aux(AudioRendererConfig* config, AuxType* aux, MixRec* mix, void* sen
         std::memset(ret, 0, wire::kAuxRingHeaderSize);
         e.aux.sample_rate = uint32_t(c->params.sample_rate);
         e.aux.capacity = static_cast<uint32_t>(capacity);
+        e.sample_count = uint32_t(c->params.sample_count);
         e.aux.send_address = send_addr;
         e.aux.return_address = ret_addr;
         aux->record = &e;
@@ -796,8 +806,8 @@ void SetAuxEnabled(AuxType* aux, bool enabled) {
     EffectRec* e = rec<EffectRec>(aux);
     if (!e) return;
     if (enabled && !e->enabled) {  // a fresh start: the rings begin empty on both sides
-        std::memset(e->send, 0, wire::kAuxRingHeaderSize);
-        std::memset(e->ret, 0, wire::kAuxRingHeaderSize);
+        clear_ring_header(e->send);
+        clear_ring_header(e->ret);
     }
     e->enabled = enabled;
 }
@@ -812,9 +822,12 @@ void SetAuxInputOutput(AuxType* aux, const int8_t* input, const int8_t* output, 
     e->aux.channel_count = uint32_t(count);
 }
 
+// The samples of one audio frame (the renderer's sample count, 240 at 48 kHz), per channel: what the game sizes its
+// Read/WriteAux buffers by. The ring's whole capacity was answered, so a read could fill a frame's buffer with
+// several frames.
 int GetAuxSampleCount(const AuxType* aux) {
     const EffectRec* e = rec<EffectRec>(aux);
-    return e ? int(e->aux.capacity) : 0;
+    return e ? int(e->sample_count) : 0;
 }
 int GetAuxSampleRate(const AuxType* aux) {
     const EffectRec* e = rec<EffectRec>(aux);

@@ -490,11 +490,22 @@ void Renderer::render_voice(Voice& v) {
     }
     v.fraction = (v.fraction + step * frame) & 0xFFFFFFFFu;
     for (unsigned f = 0; f < 2; f++) {
-        if (!v.in.biquads[f].enable) continue;
+        if (!v.in.biquads[f].enable) {
+            v.biquad_on[f] = false;
+            continue;
+        }
+        // Switched on (again, often with new coefficients): from rest, as the console's renderer initialises it,
+        // not from the state the filter was left in when it was switched off (a click or a burst).
+        if (!v.biquad_on[f]) std::memset(v.biquad[f], 0, sizeof v.biquad[f]);
+        v.biquad_on[f] = true;
         for (unsigned c = 0; c < channels; c++) dsp::biquad(v.in.biquads[f], v.biquad[f][c], voice_out_[c]);
     }
     stats_.voices_played++;
 
+    // Sent to another mix since the last frame: the old mix's per-buffer volumes say nothing of the new one's
+    // buffers, so its ramps start from silence (not from the old mix's levels, a click on the first frame).
+    const bool moved = v.last_mix != int32_t(v.in.mix_id);
+    v.last_mix = int32_t(v.in.mix_id);
     const float volume = v.in.volume, from_volume = v.fresh ? 0.0f : v.previous_volume;
     if (mix_used(v.in.mix_id)) {
         const Mix& m = mixes_[v.in.mix_id];
@@ -504,7 +515,7 @@ void Renderer::render_voice(Voice& v) {
             const auto& ch = channels_[id];
             auto& prev = previous_channel_mix_[id];
             for (int b = 0; b < m.in.buffer_count; b++) {
-                const float to = ch.mix[b] * volume, from = (v.fresh ? 0.0f : prev[b]) * from_volume;
+                const float to = ch.mix[b] * volume, from = (v.fresh || moved ? 0.0f : prev[b]) * from_volume;
                 dsp::mix_ramp({buffer(m.offset + b), frame}, voice_out_[c], from, to);
                 prev[b] = ch.mix[b];
             }
