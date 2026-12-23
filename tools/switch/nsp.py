@@ -149,6 +149,30 @@ def parse_pfs0(read, base: int = 0) -> list[PfsEntry]:
     return out
 
 
+_WINDOWS_DEVICES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
+
+
+def safe_name(name: str) -> str:
+    """A PFS0 or RomFS entry name as one path component, or ValueError: a damaged or crafted container must not
+    write outside the output folder (.., a separator, a drive, an absolute path, an NTFS stream, a device)."""
+    if (not name or name in (".", "..") or any(ch in name for ch in '/\\:\0<>"|?*') or
+            any(ord(ch) < 32 for ch in name) or name[-1] in ". " or name.split(".")[0].lower() in _WINDOWS_DEVICES):
+        raise ValueError(f"an entry name that isn't a plain file name ({name!r})")
+    return name
+
+
+def safe_join(out: str, rel: str) -> str:
+    """out/rel with every component of rel checked (safe_name), and the result still inside out."""
+    parts = [safe_name(p) for p in rel.split("/") if p != ""]
+    if not parts:
+        raise ValueError("an empty entry path")
+    dest = os.path.join(out, *parts)
+    root = os.path.abspath(out)
+    if os.path.commonpath([root, os.path.abspath(dest)]) != root:
+        raise ValueError(f"an entry path outside the output folder ({rel!r})")
+    return dest
+
+
 # ---------------------------------------------------------------------------------------------
 # NCA
 # ---------------------------------------------------------------------------------------------
@@ -181,12 +205,28 @@ class Nca:
     title_id: int
     keygen: int
     rights_id: bytes
-    key: bytes | None
+    key_fn: object  # derives the content key on first use (listing needs only the header key)
     sections: list[Section] = field(default_factory=list)
+    _key: bytes | None = None
+
+    @property
+    def key(self) -> bytes:
+        if self._key is None:
+            self._key = self.key_fn()
+        return self._key
 
     def raw(self, off: int, size: int) -> bytes:
+        # Inside this NCA only (not on into the next one in the NSP), and every byte asked for: a cut-short NSP
+        # must not be written out as truncated files.
+        if off < 0 or size < 0 or off + size > self.size:
+            raise UserError(f"a read past the end of an NCA ({off:#x}+{size:#x} of {self.size:#x}): the NSP is "
+                            "incomplete or damaged; copy or dump it again")
         self.f.seek(self.base + off)
-        return self.f.read(size)
+        data = self.f.read(size)
+        if len(data) != size:
+            raise UserError("an NCA in the NSP ends early: the NSP is incomplete (a copy or download cut short); "
+                            "copy or dump it again")
+        return data
 
     def read_plain(self, sec: Section, off: int, size: int) -> bytes:
         """Decrypt `size` bytes at section-relative `off` (normal CTR / none)."""
@@ -214,25 +254,30 @@ def open_nca(f, base: int, size: int, keys: Keys, tik_key: dict[bytes, bytes]) -
     mk = keygen - 1 if keygen > 0 else 0
     title_id = struct.unpack_from("<Q", hdr, 0x210)[0]
     rights_id = hdr[0x230:0x240]
-    if any(rights_id):
-        enc_tk = keys.title_key(rights_id) or tik_key.get(rights_id)
-        if enc_tk is None:
-            raise UserError(f"no title key for rights ID {rights_id.hex()}: this NSP has no ticket, so give "
-                            "--title-keys with your title.keys")
-        key = AES.new(keys.get(f"titlekek_{mk:02x}"), AES.MODE_ECB).decrypt(enc_tk)
-    else:
+
+    def content_key() -> bytes:
+        if any(rights_id):
+            enc_tk = keys.title_key(rights_id) or tik_key.get(rights_id)
+            if enc_tk is None:
+                raise UserError(f"no title key for rights ID {rights_id.hex()}: this NSP has no ticket, so give "
+                                "--title-keys with your title.keys")
+            return AES.new(keys.get(f"titlekek_{mk:02x}"), AES.MODE_ECB).decrypt(enc_tk)
         kaek_index = hdr[0x207]
         if kaek_index > 2:
             raise UserError("an NCA header names an unknown key area key: the NSP is damaged")
         kaek_name = ["key_area_key_application", "key_area_key_ocean", "key_area_key_system"][kaek_index]
         kaek = keys.get(f"{kaek_name}_{mk:02x}")
         area = AES.new(kaek, AES.MODE_ECB).decrypt(hdr[0x300:0x340])
-        key = area[0x20:0x30]  # AES-CTR key
-    nca = Nca(f, base, size, hdr, content_type, title_id, keygen, rights_id, key)
+        return area[0x20:0x30]  # AES-CTR key
+
+    nca = Nca(f, base, size, hdr, content_type, title_id, keygen, rights_id, content_key)
     for i in range(4):
         st, en = struct.unpack_from("<II", hdr, 0x240 + i * 0x10)
         if st == 0 and en == 0:
             continue
+        if st > en or en * MEDIA > size:
+            raise UserError(f"an NCA section runs past the NCA's end ({en * MEDIA:#x} of {size:#x}): the NSP is "
+                            "incomplete or damaged")
         fsh = hdr[0x400 + i * 0x200:0x600 + i * 0x200]
         sec = Section(i, st * MEDIA, en * MEDIA, fsh[2], fsh[3], fsh[4], fsh)
         sec.upper_iv = fsh[0x140:0x148][::-1]
@@ -276,9 +321,14 @@ class BktrStorage:
         self.sub_ctr = [e[2] for e in sub]
         self.sub_end = r_off  # the tables follow the patch data
         self.reloc_starts = [e[0] for e in self.reloc]
+        for name, starts in (("relocation", self.reloc_starts), ("subsection", self.sub_starts)):
+            if not starts or starts[0] != 0 or any(b < a for a, b in zip(starts, starts[1:])):
+                raise ValueError(f"the update's {name} table is empty, unsorted or doesn't start at 0")
 
     def _read_tree(self, blob: bytes, entry_size: int, unpack):
         n_buckets = struct.unpack_from("<I", blob, 4)[0]
+        if self.BUCKET * (n_buckets + 1) > len(blob):
+            raise ValueError(f"a BKTR table names {n_buckets} buckets but holds {len(blob) // self.BUCKET - 1}")
         entries = []
         for b in range(n_buckets):
             bo = self.BUCKET * (b + 1)
@@ -292,7 +342,9 @@ class BktrStorage:
         while size > 0:
             i = bisect_right(self.sub_starts, poff) - 1
             nxt = self.sub_starts[i + 1] if i + 1 < len(self.sub_starts) else self.sub_end
-            n = min(size, nxt - poff) if nxt > poff else size
+            if i < 0 or nxt <= poff:
+                raise ValueError("an update read outside its patch data")
+            n = min(size, nxt - poff)
             a = (self.psec.start + poff) & ~15
             pre = self.psec.start + poff - a
             raw = self.patch.raw(a, (pre + n + 15) & ~15)
@@ -306,6 +358,8 @@ class BktrStorage:
         out = bytearray()
         while size > 0:
             i = bisect_right(self.reloc_starts, off) - 1
+            if i < 0:
+                raise ValueError("an update read before its first relocation")
             v, p, is_patch = self.reloc[i]
             nxt = self.reloc_starts[i + 1] if i + 1 < len(self.reloc_starts) else off + size
             n = min(size, nxt - off)
@@ -336,22 +390,34 @@ class RomFs:
         self.files = read(fm_off, fm_size)
 
     def walk(self):
-        """Yields (path, data offset within the RomFS, size)."""
+        """Yields (path, data offset within the RomFS, size). A damaged table (an entry seen twice, a name past the
+        table's end) is a ValueError, not an endless walk."""
         stack = [(0, "")]
+        seen_dirs, seen_files = {0}, set()
         while stack:
             d, path = stack.pop()
             _parent, _sib, child, file_, _h, nlen = struct.unpack_from("<6I", self.dirs, d)
             f = file_
             while f != 0xFFFFFFFF:
+                if f in seen_files:
+                    raise ValueError("a RomFS file list that loops")
+                seen_files.add(f)
                 _p, sib, doff, dsize, _hh, fnlen = struct.unpack_from("<IIQQII", self.files, f)
+                if f + 0x20 + fnlen > len(self.files):
+                    raise ValueError("a RomFS file name past the table's end")
                 name = self.files[f + 0x20:f + 0x20 + fnlen].decode("utf-8")
-                yield f"{path}/{name}", self.data_off + doff, dsize
+                yield f"{path}/{safe_name(name)}", self.data_off + doff, dsize
                 f = sib
             c = child
             while c != 0xFFFFFFFF:
+                if c in seen_dirs:
+                    raise ValueError("a RomFS folder list that loops")
+                seen_dirs.add(c)
                 _p, sib, _c, _f, _h, cnlen = struct.unpack_from("<6I", self.dirs, c)
+                if c + 0x18 + cnlen > len(self.dirs):
+                    raise ValueError("a RomFS folder name past the table's end")
                 name = self.dirs[c + 0x18:c + 0x18 + cnlen].decode("utf-8")
-                stack.append((c, f"{path}/{name}"))
+                stack.append((c, f"{path}/{safe_name(name)}"))
                 c = sib
 
 
@@ -473,7 +539,10 @@ def _write_stream(out_path: str, read, off: int, size: int) -> None:
         done = 0
         while done < size:
             n = min(CHUNK, size - done)
-            o.write(read(off + done, n))
+            chunk = read(off + done, n)
+            if len(chunk) != n:
+                raise UserError(f"{out_path}: the NSP ends inside this file: it is incomplete; copy or dump it again")
+            o.write(chunk)
             done += n
 
 
@@ -493,7 +562,7 @@ def cmd_exefs(nsp: Nsp, args) -> None:
     except ValueError as ex:
         raise _not_decrypting(ex) from None
     for e in entries:
-        _write_stream(os.path.join(args.out, e.name), rd, e.offset, e.size)
+        _write_stream(safe_join(args.out, e.name), rd, e.offset, e.size)
         print(f"{e.name}: {e.size:,}")
 
 
@@ -529,7 +598,7 @@ def cmd_romfs(nsp: Nsp, args) -> None:
         for path, off, size in fs.walk():
             if args.only and not any(path.lstrip("/").startswith(p.lstrip("/")) for p in args.only):
                 continue
-            _write_stream(os.path.join(args.out, path.lstrip("/")), rd, off, size)
+            _write_stream(safe_join(args.out, path), rd, off, size)
 
 
 def main() -> int:

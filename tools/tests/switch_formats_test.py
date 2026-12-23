@@ -67,6 +67,38 @@ def test_romfs():
     check(got == {'/a.txt': b'hello', '/d/b.bin': b'xyz'}, f'RomFS walk: {got}')
 
 
+def test_romfs_hostile_names():
+    """A RomFS whose names climb out of the output folder (.., a drive, a Windows device) or whose directory table
+    loops is refused, not written outside the folder or walked forever."""
+    import nsp
+    img = bytearray(make_romfs())
+    at = img.index(b'a.txt')
+    for bad in (b'..', b'c:', b'CON', b'a/b', b'nul.x'):
+        hostile = bytearray(img)
+        hostile[at:at + 5] = bad.ljust(5, b'\0')
+        struct.pack_into('<I', hostile, at - 4, len(bad))  # the entry's name length
+        try:
+            list(nsp.RomFs(lambda o, n, h=bytes(hostile): h[o:o + n]).walk())
+            check(False, f'RomFS name {bad!r}: refused')
+        except ValueError:
+            pass
+    looped = bytearray(img)
+    dm = struct.unpack_from('<Q', looped, 0x18)[0]
+    struct.pack_into('<I', looped, dm + 0x18 + 8, 0x18)  # directory "d"'s first child: itself
+    try:
+        list(nsp.RomFs(lambda o, n: bytes(looped)[o:o + n]).walk())
+        check(False, 'RomFS directory loop: refused')
+    except ValueError:
+        pass
+    for name in ('aux', 'x.', 'com1.txt', 'a\x01'):
+        try:
+            nsp.safe_name(name)
+            check(False, f'nsp.safe_name({name!r}): refused')
+        except ValueError:
+            pass
+    check(nsp.safe_name('b.bin') == 'b.bin', 'nsp.safe_name keeps a plain name')
+
+
 def test_lz4():
     import nso_info as nso
     # Literals "abcd", a match of 8 at offset 4, then the closing literals: "abcdabcdabcd!!!!!".
@@ -458,7 +490,7 @@ def test_lifter():
     print(f'lifter: {e.handled} of {len(FORMS)} instruction forms emitted')
 
 
-for t in (test_pfs0, test_romfs, test_lz4, test_xts_roundtrip, test_nsp_input_errors, test_lifter):
+for t in (test_pfs0, test_romfs, test_romfs_hostile_names, test_lz4, test_xts_roundtrip, test_nsp_input_errors, test_lifter):
     t()
 print('ok' if not failures else f'{len(failures)} failed')
 sys.exit(1 if failures else 0)
