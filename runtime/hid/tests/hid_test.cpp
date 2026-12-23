@@ -374,15 +374,20 @@ void npad_tests(Fake& fake) {
     check(st[0].attributes == (kNpadConnected | kNpadWired | kNpadLeftConnected | kNpadLeftWired | kNpadRightConnected | kNpadRightWired),
           "handheld attributes");
     check(nx::hid_buttons() == st[0].buttons, "hid_buttons is what the game read");
+    // A read within 4 ms of the last sample with the same input takes no new one (the console samples every 5 ms).
+    check(hle(kGetHandheld, addr(st), 16, addr(&handheld)) == 1, "a quick read of the same input: the newest stands");
+    const auto later = [] { std::this_thread::sleep_for(std::chrono::milliseconds(5)); };
+    later();
     hle(kGetHandheld, addr(st), 16, addr(&handheld));
     fake.pads[0].buttons = 0;
     check(hle(kGetHandheld, addr(st), 16, addr(&handheld)) == 3, "a sample per read, kept");
     check(st[0].sampling_number == 3 && st[1].sampling_number == 2 && st[2].sampling_number == 1 && st[0].buttons == kNpadStickLRight &&
               (st[1].buttons & kNpadA), "newest first");
     check(hle(kGetHandheld, addr(st), 2, addr(&handheld)) == 2, "no more than asked for");
-    for (int k = 0; k < 20; ++k) hle(kGetHandheld, addr(st), 16, addr(&handheld));
+    for (int k = 0; k < 20; ++k) later(), hle(kGetHandheld, addr(st), 16, addr(&handheld));
+    later();
     check(hle(kGetHandheld, addr(st), 16, addr(&handheld)) == 16 &&
-              st[0].sampling_number == 25 && st[15].sampling_number == 10, "sixteen kept in order after wrap");
+              st[0].sampling_number == 24 && st[15].sampling_number == 9, "sixteen kept in order after wrap");
     fake.pads[0].buttons = qilin::host::kPadB;
     hle(kGetHandheld, addr(st), 16, addr(&handheld));
     cfg.by_position = false;

@@ -252,7 +252,8 @@ void commit_save_data(CPU& c) {
     // A file whose last writes can't reach the disk (a full disk) isn't committed half written: the save as it was
     // is kept, and the game told.
     if (!g_lost_writes.empty()) {
-        const auto& [lost, error] = *g_lost_writes.begin();
+        const auto first = g_lost_writes.begin();  // (named: a reference into *begin() would bind a temporary's)
+        const auto& [lost, error] = *first;
         log("fs: CommitSaveData(%s): an earlier write or flush of %s failed (%s): the save is left as it was",
             str(c.x[0]), lost.c_str(), std::strerror(error));
         c.x[0] = write_error(error);
@@ -454,7 +455,13 @@ void delete_directory(CPU& c) {
         return;
     }
     // A folder with something in it: DirectoryNotEmpty, as the console says it (not "locked").
-    c.x[0] = stdfs::remove(p->path, ec) ? 0 : ec == std::errc::directory_not_empty ? kDirectoryNotEmpty : kTargetLocked;
+    // (POSIX lets rmdir say EEXIST for it too.)
+    if (stdfs::remove(p->path, ec)) {
+        c.x[0] = 0;
+        return;
+    }
+    const bool not_empty = ec == std::errc::directory_not_empty || ec == std::errc::file_exists;
+    c.x[0] = not_empty ? kDirectoryNotEmpty : kTargetLocked;
 }
 NX_HLE("_ZN2nn2fs15DeleteDirectoryEPKc", delete_directory);
 

@@ -49,6 +49,7 @@ constexpr uint64_t kAocBase = 0x01009BF0072D5000ull;
 constexpr uint32_t kPathNotFound = 2 | (1 << 9);
 constexpr uint32_t kPathAlreadyExists = 2 | (2 << 9);
 constexpr uint32_t kTargetLocked = 2 | (7 << 9);
+constexpr uint32_t kDirectoryNotEmpty = 2 | (8 << 9);
 constexpr uint32_t kMountNameAlreadyExists = 2 | (60 << 9);
 constexpr uint32_t kTargetNotFound = 2 | (1002 << 9);
 constexpr uint32_t kUnsupportedOperation = 2 | (6300 << 9);
@@ -165,12 +166,12 @@ void mode_messages_test() {
     check(hle(pop, {addr(&message)}) == 0, "initial mode needs no notification");
     nx::set_handheld(true);
     check(hle(pop, {0}) == 0, "an empty notification output leaves the queue alone");
-    check(hle(pop, {addr(&message)}) == 1 && message == 0x1F, "operation mode notification comes first");
-    check(hle(pop, {addr(&message)}) == 1 && message == 0x1E, "performance mode notification follows");
+    check(hle(pop, {addr(&message)}) == 1 && message == 0x1E, "operation mode notification comes first");
+    check(hle(pop, {addr(&message)}) == 1 && message == 0x1F, "performance mode notification follows");
     check(hle(pop, {addr(&message)}) == 0, "no extra mode notifications");
     hle(operation, {0});
     nx::set_handheld(false);
-    check(hle(pop, {addr(&message)}) == 1 && message == 0x1E && hle(pop, {addr(&message)}) == 0,
+    check(hle(pop, {addr(&message)}) == 1 && message == 0x1F && hle(pop, {addr(&message)}) == 0,
           "the guest can subscribe only to performance mode changes");
     hle(performance, {0});
     nx::set_handheld(true);
@@ -178,8 +179,8 @@ void mode_messages_test() {
     hle(operation, {1});
     hle(performance, {1});
     for (unsigned i = 0; i < 33; ++i) nx::set_handheld((i & 1u) != 0);
-    check(hle(pop, {addr(&message)}) == 1 && message == 0x1F &&
-              hle(pop, {addr(&message)}) == 1 && message == 0x1E &&
+    check(hle(pop, {addr(&message)}) == 1 && message == 0x1E &&
+              hle(pop, {addr(&message)}) == 1 && message == 0x1F &&
               hle(pop, {addr(&message)}) == 0 && hle("_ZN2nn2oe16GetOperationModeEv", {}) == 1,
           "a full notification queue retains the latest mode transition");
 }
@@ -518,7 +519,7 @@ void saves(const fs::path& root) {
     check(hle(kRenameDir, {addr("save:/working"), addr("save:/renamed")}) == 0 &&
               !exists("save:/working") && read_file("save:/renamed/to.bin") == "one",
           "directory rename keeps the files it contains");
-    check(hle(kDeleteDir, {addr("save:/renamed")}) == kTargetLocked && exists("save:/renamed/to.bin"),
+    check(hle(kDeleteDir, {addr("save:/renamed")}) == kDirectoryNotEmpty && exists("save:/renamed/to.bin"),
           "non-recursive directory removal preserves existing files");
     check(hle(kDeleteFile, {addr("save:/renamed/to.bin")}) == 0 &&
               hle(kDeleteFile, {addr("save:/renamed/kept.bin")}) == 0 &&

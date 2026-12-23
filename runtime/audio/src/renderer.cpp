@@ -496,7 +496,7 @@ void Renderer::render_voice(Voice& v) {
         }
         // Switched on (again, often with new coefficients): from rest, as the console's renderer initialises it,
         // not from the state the filter was left in when it was switched off (a click or a burst).
-        if (!v.biquad_on[f]) std::memset(v.biquad[f], 0, sizeof v.biquad[f]);
+        if (!v.biquad_on[f]) std::ranges::fill(v.biquad[f], dsp::BiquadState{});
         v.biquad_on[f] = true;
         for (unsigned c = 0; c < channels; c++) dsp::biquad(v.in.biquads[f], v.biquad[f][c], voice_out_[c]);
     }
