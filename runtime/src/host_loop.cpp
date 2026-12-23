@@ -347,26 +347,18 @@ void host_loop(const HostOptions& options) {
     static auto audio_out = std::make_unique<qilin::host::AudioOut>();
 #endif
     audio::hle::set_output([](const int16_t* pcm, size_t frames, int channels, unsigned rate) {
-        // The output takes stereo. With 5.1 chosen (the game then mixes FL FR FC LFE RL RR), folded to the speakers
-        // as the console's own downmix does: read as stereo pairs, 5.1 played a third of each frame, garbled.
+        // 5.1 chosen (the game then mixes FL FR FC LFE RL RR): played as 5.1, the output's stream opened with six
+        // channels and SDL giving each speaker its own (a stereo device gets SDL's downmix). It used to be folded
+        // to stereo here, so the setting never reached surround speakers. Mono is played on both sides.
         thread_local std::vector<int16_t> folded;
-        if (channels == 6) {
-            folded.resize(frames * 2);
-            const auto clamp16 = [](float v) { return int16_t(std::lrint(std::clamp(v, -32768.0f, 32767.0f))); };
-            for (size_t k = 0; k < frames; k++) {
-                const int16_t* f = pcm + k * 6;
-                const float centre = 0.707f * f[2] + 0.251f * f[3];
-                folded[k * 2] = clamp16(float(f[0]) + centre + 0.707f * f[4]);
-                folded[k * 2 + 1] = clamp16(float(f[1]) + centre + 0.707f * f[5]);
-            }
-            pcm = folded.data();
-        } else if (channels == 1) {
+        const unsigned out_channels = channels == 6 ? 6u : 2u;
+        if (channels == 1) {
             folded.resize(frames * 2);
             for (size_t k = 0; k < frames; k++) folded[k * 2] = folded[k * 2 + 1] = pcm[k];
             pcm = folded.data();
         }
         std::lock_guard lk(audio_lock);
-        audio_out->push(pcm, frames, rate);
+        audio_out->push(pcm, frames, rate, out_channels);
         // Every 10 s of sound: how the device was kept fed (the latency it adds is target_ms + a device period).
         static uint64_t pushed = 0;
         pushed += frames;

@@ -40,15 +40,25 @@ struct SDL_AudioStream;
 
 namespace qilin::host {
 
-// The queue's rules, on their own (no device): frames are left/right pairs.
+// The queue's rules, on their own (no device): a frame is channels() samples (left/right pairs by default).
 class AudioQueue {
 public:
     AudioQueue(size_t target_frames, size_t cap_frames) { set_limits(target_frames, cap_frames); }
 
+    // Samples a frame (2 stereo, 6 for 5.1). A change empties the queue: what is queued has the old layout.
+    unsigned channels() const { return ch_; }
+    void set_channels(unsigned channels) {
+        channels = std::clamp(channels, 1u, 8u);
+        if (channels == ch_) return;
+        ch_ = channels;
+        data_.clear();
+        clear();
+    }
+
     size_t size() const { return queued_; }
     bool playing() const { return playing_; }
     void set_limits(size_t target_frames, size_t cap_frames) {
-        const size_t limit = data_.max_size() / 2;
+        const size_t limit = data_.max_size() / 8;
         target_ = std::clamp(target_frames, size_t{1}, limit);
         cap_ = std::clamp(cap_frames, target_, limit);
         if (queued_ > cap_) advance(queued_ - retain_frames());
@@ -57,22 +67,22 @@ public:
     // Add sound. Over the cap, the oldest goes, down to the target.
     size_t push(const int16_t* lr, size_t frames) {
         if (!frames) return 0;
-        if (!lr || frames > data_.max_size() / 2) return frames;
+        if (!lr || frames > data_.max_size() / ch_) return frames;
         size_t skip_input = 0, skip_queued = 0;
         if (frames > cap_ || queued_ > cap_ - frames) {
             const size_t retain = retain_frames();
             skip_input = frames - std::min(frames, retain);
             skip_queued = queued_ - (retain - (frames - skip_input));
         }
-        lr += skip_input * 2;
+        lr += skip_input * ch_;
         frames -= skip_input;
         const size_t needed = queued_ - skip_queued + frames;
         if (needed > capacity()) {
-            std::vector<int16_t> larger(std::min(cap_, std::max(needed, capacity() * 2)) * 2);
+            std::vector<int16_t> larger(std::min(cap_, std::max(needed, capacity() * 2)) * ch_);
             advance(skip_queued);
             size_t offset = 0;
             segments(queued_, [&](const int16_t* src, size_t n) {
-                std::memcpy(larger.data() + offset * 2, src, n * 2 * sizeof(int16_t));
+                std::memcpy(larger.data() + offset * ch_, src, n * ch_ * sizeof(int16_t));
                 offset += n;
             });
             data_.swap(larger);
@@ -82,8 +92,8 @@ public:
         }
         const size_t tail = wrap(head_ + queued_);
         const size_t first = std::min(frames, capacity() - tail);
-        std::memcpy(data_.data() + tail * 2, lr, first * 2 * sizeof(int16_t));
-        if (first < frames) std::memcpy(data_.data(), lr + first * 2, (frames - first) * 2 * sizeof(int16_t));
+        std::memcpy(data_.data() + tail * ch_, lr, first * ch_ * sizeof(int16_t));
+        if (first < frames) std::memcpy(data_.data(), lr + first * ch_, (frames - first) * ch_ * sizeof(int16_t));
         queued_ = needed;
         return skip_queued + skip_input;
     }
@@ -112,8 +122,8 @@ public:
 
     size_t pull(int16_t* out, size_t frames, bool& ran_dry) {
         return drain(frames, ran_dry, [&](const int16_t* src, size_t n) {
-            std::memcpy(out, src, n * 2 * sizeof(int16_t));
-            out += n * 2;
+            std::memcpy(out, src, n * ch_ * sizeof(int16_t));
+            out += n * ch_;
         });
     }
 
@@ -121,7 +131,8 @@ public:
 
 private:
     std::vector<int16_t> data_;
-    size_t head_ = 0, queued_ = 0;  // in stereo frames
+    size_t head_ = 0, queued_ = 0;  // in frames of ch_ samples
+    unsigned ch_ = 2;
     size_t target_, cap_;
     size_t last_request_ = 0;
 
@@ -132,7 +143,7 @@ private:
     bool playing_ = false;
     bool resumed_ = false;  // has run dry: the next start needs half the target
 
-    size_t capacity() const { return data_.size() / 2; }
+    size_t capacity() const { return data_.size() / ch_; }
     size_t wrap(size_t at) const { return at < capacity() ? at : at - capacity(); }
 
     void advance(size_t frames) {
@@ -144,7 +155,7 @@ private:
     void segments(size_t count, Sink&& sink) const {
         if (!count) return;
         const size_t first = std::min(count, capacity() - head_);
-        sink(data_.data() + head_ * 2, first);
+        sink(data_.data() + head_ * ch_, first);
         if (first < count) sink(data_.data(), count - first);
     }
 };
@@ -189,44 +200,46 @@ public:
     void set_rate(unsigned rate) {
         ramp_ = std::max(1u, rate / 500);
         remaining_ = 0;
-        last_[0] = last_[1] = 0;
+        std::fill(std::begin(last_), std::end(last_), int16_t{0});
         sounding_ = false;
     }
     // `data` has room for frames stereo pairs; only the first `valid` pairs
     // need initialising. The rest become silence, with a short outgoing ramp.
-    void process(int16_t* data, size_t valid, size_t frames, bool discontinuity = false) {
+    void process(int16_t* data, size_t valid, size_t frames, bool discontinuity = false, unsigned channels = 2) {
         if (!frames) return;
+        const unsigned ch = std::clamp(channels, 1u, kMaxChannels);
         if (!discontinuity && !remaining_) {
             if (sounding_ && valid >= frames) {
-                last_[0] = data[2 * (frames - 1)];
-                last_[1] = data[2 * (frames - 1) + 1];
+                for (unsigned c = 0; c < ch; ++c) last_[c] = data[ch * (frames - 1) + c];
                 return;
             }
             if (!sounding_ && !valid) {
-                std::fill_n(data, frames * 2, int16_t{0});
-                last_[0] = last_[1] = 0;
+                std::fill_n(data, frames * ch, int16_t{0});
+                std::fill(std::begin(last_), std::end(last_), int16_t{0});
                 return;
             }
         }
         for (size_t i = 0; i < frames; ++i) {
             const bool sounding = i < valid;
-            const int16_t raw[2] = {sounding ? data[2 * i] : int16_t{0}, sounding ? data[2 * i + 1] : int16_t{0}};
+            int16_t raw[kMaxChannels] = {};
+            for (unsigned c = 0; c < ch; ++c) raw[c] = sounding ? data[ch * i + c] : int16_t{0};
             if ((i == 0 && discontinuity) || sounding != sounding_) {
-                for (unsigned c = 0; c < 2; ++c) offset_[c] = float(last_[c]) - raw[c];
+                for (unsigned c = 0; c < ch; ++c) offset_[c] = float(last_[c]) - raw[c];
                 remaining_ = ramp_;
             }
             sounding_ = sounding;
-            for (unsigned c = 0; c < 2; ++c) {
+            for (unsigned c = 0; c < ch; ++c) {
                 const float v = raw[c] + (remaining_ ? offset_[c] * float(remaining_) / float(ramp_) : 0);
-                data[2 * i + c] = last_[c] = static_cast<int16_t>(std::clamp(v, -32768.0f, 32767.0f));
+                data[ch * i + c] = last_[c] = static_cast<int16_t>(std::clamp(v, -32768.0f, 32767.0f));
             }
             if (remaining_) --remaining_;
         }
     }
+    static constexpr unsigned kMaxChannels = 8;
 private:
     unsigned ramp_ = 64, remaining_ = 0;
-    int16_t last_[2] = {};
-    float offset_[2] = {};
+    int16_t last_[kMaxChannels] = {};
+    float offset_[kMaxChannels] = {};
     bool sounding_ = false;
 };
 
@@ -244,16 +257,17 @@ public:
         if (!std::isnan(gain)) now_ = target_ = std::clamp(gain, 0.0f, 1.0f);
     }
     float now() const { return now_; }
-    // `frames` left/right pairs.
-    void process(int16_t* data, size_t frames) {
+    // `frames` frames of `channels` samples (left/right pairs by default).
+    void process(int16_t* data, size_t frames, unsigned channels = 2) {
         if (now_ == 1.0f && target_ == 1.0f) return;
+        const unsigned ch = std::max(channels, 1u);
         if (now_ == 0.0f && target_ == 0.0f) {
-            std::fill_n(data, frames * 2, int16_t{0});
+            std::fill_n(data, frames * ch, int16_t{0});
             return;
         }
         for (size_t i = 0; i < frames; ++i) {
             if (now_ != target_) now_ = now_ < target_ ? std::min(target_, now_ + step_) : std::max(target_, now_ - step_);
-            for (unsigned c = 0; c < 2; ++c) data[2 * i + c] = static_cast<int16_t>(float(data[2 * i + c]) * now_);
+            for (unsigned c = 0; c < ch; ++c) data[ch * i + c] = static_cast<int16_t>(float(data[ch * i + c]) * now_);
         }
     }
 private:
@@ -287,8 +301,11 @@ public:
     AudioOut(const AudioOut&) = delete;
     AudioOut& operator=(const AudioOut&) = delete;
 
-    // Queue `frames` left/right pairs at `rate` Hz.
-    void push(const int16_t* left_right, size_t frames, unsigned rate);
+    // Queue `frames` frames at `rate` Hz, each `channels` samples: 2 (left, right) or 6 (5.1: front left, front
+    // right, centre, LFE, rear left, rear right). The stream is opened with that layout and SDL mixes it to the
+    // device's own (a stereo device gets SDL's 5.1 downmix; a surround one each speaker). A change of layout
+    // opens the stream again.
+    void push(const int16_t* samples, size_t frames, unsigned rate, unsigned channels = 2);
 
     void set_volume(unsigned percent, bool muted = false);
 
@@ -366,6 +383,7 @@ private:
     std::chrono::steady_clock::time_point opened_at_{};  // the stream's adoption
     static constexpr std::chrono::seconds kPreferredHealthy{5};
     unsigned rate_ = 0;
+    unsigned channels_ = 2;  // the stream's layout (push's)
     double target_ms_ = kDefaultLatencyMs, cap_ms_ = 2.0 * kDefaultLatencyMs, device_period_ms_ = 0;
     double smoothed_ms_ = kDefaultLatencyMs, ratio_ = 1.0;  // the pushing thread's own
     // SDL stream lock protects the queue, format and resampler state, including callbacks.
