@@ -17,6 +17,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "switch_keys.hpp"
@@ -252,6 +253,10 @@ private:
 
 std::string hex(std::span<const uint8_t> bytes);
 std::string title_id_text(uint64_t id);  // 16 upper-case hex digits
+// A PFS0 or RomFS entry name that is one plain file name on every system: not empty, `.` or `..`, no separator, NUL,
+// control character, drive or stream colon, or a character Windows refuses (<>"|?*), not ending in a dot or space,
+// and not a Windows device name (CON, NUL, COM1...). Anything else would write outside the extraction folder.
+bool plain_entry_name(std::string_view name);
 
 // Writes `size` bytes from `src` at `offset` to `out` in 8 MiB pieces;
 // `progress` is told the bytes written so far.

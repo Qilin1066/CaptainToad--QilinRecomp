@@ -306,7 +306,22 @@ Identity identify(const fs::path& input, std::string_view want, const Options& o
             const nsp::ContentMeta m = file.meta();
             // The program's content key must be at hand (a ticket or title.keys).
             const bool ours = m.title_id == kBaseTitleId || (m.title_id == kUpdateTitleId && m.version == kUpdateVersion);
-            if (ours && file.find(ContentType::Program)) (void)file.find(ContentType::Program)->content_key();
+            if (ours && file.find(ContentType::Program)) {
+                const nsp::Nca& prog = *file.find(ContentType::Program);
+                (void)prog.content_key();
+                // The key decrypts, not only derives: the ExeFS's PFS0 magic read through it. A wrong title key (one
+                // in title.keys wins over the NSP's ticket) or key area key is said here, not as a damaged dump later.
+                for (const auto& exefs_sec : prog.sections()) {
+                    if (exefs_sec.fs_type != 1 || exefs_sec.index != 0) continue;
+                    try {
+                        (void)nsp::parse_pfs0(*prog.pfs0_data(exefs_sec));
+                    } catch (const nsp::Error&) {
+                        return answer(2, qilin::utf8_path(p.filename()) + " doesn't decrypt with your keys: the title key "
+                                         "(title.keys or the NSP's ticket) or the key area key in prod.keys isn't this "
+                                         "console's, or the NSP is damaged.");
+                    }
+                }
+            }
             if (m.title_id == kBaseTitleId && m.type == 0x80) {
                 base = std::make_pair(p, m.version);
             } else if (m.title_id == kUpdateTitleId && m.type == 0x81) {
@@ -576,7 +591,7 @@ int extract(const fs::path& input, const fs::path& out, const Options& options, 
         if (!exefs_sec) throw nsp::Error("the update's program has no ExeFS");
         const nsp::StoragePtr exefs = program->pfs0_data(*exefs_sec);
         for (const auto& e : nsp::parse_pfs0(*exefs)) {
-            if (e.name.empty() || e.name.find('/') != std::string::npos || e.name.find('\\') != std::string::npos || e.name == "." || e.name == "..")
+            if (!nsp::plain_entry_name(e.name))
                 throw nsp::Error("an ExeFS file with a name that isn't plain");
             nsp::copy_to_file(*exefs, e.offset, e.size, part / "exefs" / qilin::native_path(e.name));
         }
@@ -606,12 +621,39 @@ int extract(const fs::path& input, const fs::path& out, const Options& options, 
         }
 
         // Swap the finished extraction in, then say where it is, then the stamp.
-        for (const char* name : {"exefs", "romfs", "aoc"}) remove_all_quiet(out / name);
+        // The earlier extraction is moved aside first and deleted only once every new folder is in place: a rename
+        // refused part way (a folder held open by a virus scanner, say) puts the earlier one back instead of
+        // leaving neither.
+        const fs::path old = out / "extract.old";
+        remove_all_quiet(old);
+        std::vector<std::string> moved_aside, moved_in;
+        const auto put_back = [&] {
+            std::error_code e2;
+            for (const auto& name : moved_in) fs::remove_all(out / name, e2);
+            for (const auto& name : moved_aside) fs::rename(old / name, out / name, e2);
+            remove_all_quiet(old);
+        };
+        for (const char* name : {"exefs", "romfs", "aoc"}) {
+            if (!fs::exists(out / name, ec)) continue;
+            fs::create_directories(old, ec);
+            fs::rename(out / name, old / name, ec);
+            if (ec) {
+                put_back();
+                throw nsp::Error("Can't move the earlier " + std::string(name) + " aside: " + ec.message() + ".");
+            }
+            moved_aside.emplace_back(name);
+        }
         for (const char* name : {"exefs", "romfs", "aoc"}) {
             if (!fs::exists(part / name, ec)) continue;
             fs::rename(part / name, out / name, ec);
-            if (ec) throw nsp::Error("Can't move the extracted " + std::string(name) + " into place: " + ec.message() + ".");
+            if (ec) {
+                const std::string why = ec.message();
+                put_back();
+                throw nsp::Error("Can't move the extracted " + std::string(name) + " into place: " + why + ".");
+            }
+            moved_in.emplace_back(name);
         }
+        remove_all_quiet(old);
         remove_all_quiet(part);
         cleanup.done = true;
         l.exefs = fs::absolute(out / "exefs", ec);

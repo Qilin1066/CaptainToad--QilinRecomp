@@ -17,6 +17,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Continue to test the native launch and replay in the standard build, and run the inspection commands under AddressSanitizer.
 - Redact local profile paths in crash reports and GPU captures.
 - Refuse NSP, NCA and RomFS entries that would extract outside the output folder or that loop, and report damaged update tables instead of crashing.
+- Check the player kit's extracted names, update tables and keys before writing the game, and keep the previous extraction if replacing it fails.
 
 ## [0.4.2] - 2026-12-21
 

@@ -8,6 +8,9 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 
+#include <cctype>
+#include <string_view>
+
 namespace toad::nsp {
 
 namespace fs = std::filesystem;
@@ -45,6 +48,18 @@ std::string hex(std::span<const uint8_t> bytes) {
         out += kDigits[b & 15];
     }
     return out;
+}
+
+bool plain_entry_name(std::string_view name) {
+    if (name.empty() || name == "." || name == ".." || name.back() == '.' || name.back() == ' ') return false;
+    for (const char ch : name)
+        if (static_cast<unsigned char>(ch) < 32 || std::string_view("/\\:<>\"|?*").find(ch) != std::string_view::npos)
+            return false;
+    std::string stem(name.substr(0, name.find('.')));
+    for (char& ch : stem) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") return false;
+    if (stem.size() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem[3] >= '0' && stem[3] <= '9') return false;
+    return true;
 }
 
 std::string title_id_text(uint64_t id) {
@@ -301,7 +316,7 @@ std::vector<Entry> read_bucket_tree(std::span<const uint8_t> blob, size_t entry_
     constexpr size_t kBucket = 0x4000;
     const uint32_t buckets = le32(blob, 4);
     if (total) *total = le64(blob, 8);
-    if (buckets > blob.size() / kBucket) throw Error("a patch table with more buckets than it holds: the update is damaged");
+    if (blob.size() / kBucket == 0 || buckets > blob.size() / kBucket - 1) throw Error("a patch table with more buckets than it holds: the update is damaged");
     std::vector<Entry> out;
     for (uint32_t b = 0; b < buckets; ++b) {
         const size_t at = kBucket * (size_t(b) + 1);
@@ -343,8 +358,8 @@ void BktrStorage::read_patch(uint64_t offset, std::span<uint8_t> out) const {
         if (it == subsections_.begin()) throw Error("an update read before its first subsection: the update is damaged");
         const Subsection& sub = *(it - 1);
         const uint64_t next = it != subsections_.end() ? it->offset : patch_data_end_;
-        size_t n = out.size() - done;
-        if (next > at) n = static_cast<size_t>(std::min<uint64_t>(n, next - at));
+        if (next <= at) throw Error("an update read past its patch data: the update is damaged");
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(out.size() - done, next - at));
         std::array<uint8_t, 8> upper = upper_;
         for (int i = 0; i < 4; ++i) upper[static_cast<size_t>(4 + i)] = static_cast<uint8_t>(sub.generation >> (24 - 8 * i));
         const CtrStorage part(file_, start_, file_->size() - start_, key_, upper);
@@ -379,6 +394,10 @@ void BktrStorage::read(uint64_t offset, std::span<uint8_t> out) const {
 
 std::vector<RomFsFile> romfs_files(const Storage& romfs) {
     const auto head = romfs.read(0, 0x50);
+    // The header's own size first: a RomFS that didn't decrypt (a wrong title key or key area key) is said as such,
+    // not as tables "too large" from random offsets.
+    if (le64(head, 0) != 0x50)
+        throw Error("the RomFS header doesn't read (it doesn't decrypt: a wrong title key or key area key in your keys, or a damaged dump)");
     const uint64_t dir_meta_off = le64(head, 0x18), dir_meta_size = le64(head, 0x20);
     const uint64_t file_meta_off = le64(head, 0x38), file_meta_size = le64(head, 0x40);
     const uint64_t data_off = le64(head, 0x48);
@@ -391,8 +410,7 @@ std::vector<RomFsFile> romfs_files(const Storage& romfs) {
     auto name_at = [](const std::vector<uint8_t>& table, size_t at, uint32_t len) {
         if (at + len > table.size()) throw Error("a RomFS name lies outside its table: the file is damaged");
         std::string name(reinterpret_cast<const char*>(table.data() + at), len);
-        if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos || name.find('\\') != std::string::npos ||
-            name.find('\0') != std::string::npos)
+        if (!plain_entry_name(name))
             throw Error("a RomFS name that isn't a plain name: the file is damaged");
         return name;
     };
@@ -400,7 +418,7 @@ std::vector<RomFsFile> romfs_files(const Storage& romfs) {
         auto [d, path] = std::move(stack.back());
         stack.pop_back();
         if (++visited > 1000000) throw Error("a RomFS folder tree that loops: the file is damaged");
-        uint32_t f = le32(dirs, d + 12);
+        uint32_t f = le32(dirs, size_t(d) + 12);
         size_t guard = 0;
         while (f != kNone) {
             if (++guard > 10000000) throw Error("a RomFS file list that loops: the file is damaged");
@@ -413,7 +431,7 @@ std::vector<RomFsFile> romfs_files(const Storage& romfs) {
             out.push_back(std::move(file));
             f = le32(files, size_t(f) + 4);
         }
-        uint32_t c = le32(dirs, d + 8);
+        uint32_t c = le32(dirs, size_t(d) + 8);
         guard = 0;
         while (c != kNone) {
             if (++guard > 1000000) throw Error("a RomFS folder list that loops: the file is damaged");
