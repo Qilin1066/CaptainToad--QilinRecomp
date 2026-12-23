@@ -17,6 +17,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Read a single Joy-Con held sideways in its own motion axes, as the console reports them.
 - Let the game open paths longer than 260 characters on Windows.
 - Answer unknown system calls, service commands and ports with the console's errors instead of success, and check transfer and physical memory mappings as the console does.
+- Answer a date conversion of a time the calendar can't hold with the console's OutOfRange error instead of success with an empty date.
 
 ## [0.4.3] - 2026-12-22
 

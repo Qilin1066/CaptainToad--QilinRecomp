@@ -54,6 +54,7 @@ constexpr uint32_t kMountNameAlreadyExists = 2 | (60 << 9);
 constexpr uint32_t kTargetNotFound = 2 | (1002 << 9);
 constexpr uint32_t kUnsupportedOperation = 2 | (6300 << 9);
 constexpr uint32_t kInvalidUserBuffer = 1 | (115 << 9);
+constexpr uint32_t kTimeInvalidPointer = 116 | (901 << 9), kTimeOutOfRange = 116 | (902 << 9);
 
 uint64_t addr(const void* p) { return reinterpret_cast<uint64_t>(p); }
 
@@ -116,6 +117,14 @@ void calendar_test() {
     check(date == Date{1969, 12, 31, 23, 59, 59} && int64_t(hle(to_epoch, {addr(&date)})) == before,
           "UTC calendar round-trips a second before the epoch");
     check(hle(to_date, {addr(&extreme)}) == 0, "UTC calendar rejects an unrepresentable instant");
+    Date untouched{2001, 2, 3, 4, 5, 6};
+    std::array<int32_t, 6> kept{7, 7, 7, 7, 7, 7};
+    check(hle(extra, {addr(&untouched), addr(kept.data()), addr(&extreme)}) == kTimeOutOfRange &&
+              untouched == Date{2001, 2, 3, 4, 5, 6} && kept[0] == 7 && kept[5] == 7,
+          "local calendar of an unrepresentable instant is OutOfRange and leaves its outputs alone");
+    check(hle(extra, {0, 0, addr(&before)}) == kTimeInvalidPointer &&
+              hle(extra, {addr(&untouched), 0, 0}) == kTimeInvalidPointer,
+          "local calendar without a calendar or a time is InvalidPointer");
     const Date invalid{2023, 2, 29, 12, 0, 0};
     check(hle(to_epoch, {addr(&invalid)}) == 0, "UTC calendar rejects an invalid leap day");
 

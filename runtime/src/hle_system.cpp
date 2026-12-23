@@ -34,6 +34,8 @@ std::vector<int32_t> installed_aoc();  // hle_fs.cpp
 namespace {
 
 constexpr uint32_t kInvalidUserBuffer = 1 | (115 << 9);
+// nn::time (module 116): InvalidPointer 2116-0901, OutOfRange 2116-0902.
+constexpr uint32_t kTimeInvalidPointer = 116 | (901 << 9), kTimeOutOfRange = 116 | (902 << 9);
 
 // ---- nn::account: one user, always the one picked --------------------------------------------------------------
 
@@ -307,21 +309,30 @@ void get_current_time(CPU& c) {
 }
 NX_HLE("_ZN2nn4time23StandardUserSystemClock14GetCurrentTimeEPNS0_9PosixTimeE", get_current_time);
 
-// ToCalendarTime(CalendarTime*, CalendarAdditionalInfo*, const PosixTime&): in the player's time zone.
+// ToCalendarTime(CalendarTime*, CalendarAdditionalInfo*, const PosixTime&): in the player's time zone. As the time
+// service does: no calendar or time to convert is InvalidPointer, and an instant the zone can't express (out of the
+// calendar's years) is OutOfRange with the outputs left as they were, not success with a zeroed date.
 void to_calendar_time(CPU& c) {
-    if ((c.x[0] && !guest_buffer_fits(c.x[0], sizeof(Calendar))) ||
-        (c.x[1] && !guest_buffer_fits(c.x[1], 0x18)) ||
-        (c.x[2] && !guest_buffer_fits(c.x[2], sizeof(int64_t)))) {
+    if (!c.x[0] || !c.x[2]) {
+        c.x[0] = kTimeInvalidPointer;
+        return;
+    }
+    if (!guest_buffer_fits(c.x[0], sizeof(Calendar)) || (c.x[1] && !guest_buffer_fits(c.x[1], 0x18)) ||
+        !guest_buffer_fits(c.x[2], sizeof(int64_t))) {
         c.x[0] = kInvalidUserBuffer;
         return;
     }
-    const int64_t t = c.x[2] ? ld<int64_t>(c.x[2]) : 0;
+    const int64_t t = ld<int64_t>(c.x[2]);
     const bool local = local_time_mode();
-    const auto tm = local && c.x[2] ? local_calendar(t) : std::nullopt;
+    const auto tm = local ? local_calendar(t) : std::nullopt;
     std::optional<Calendar> date;
     if (tm) date = calendar(*tm);
-    else if (!local && c.x[2]) date = utc_calendar(t);
-    if (c.x[0]) st<Calendar>(c.x[0], date.value_or(Calendar{}));
+    else if (!local) date = utc_calendar(t);
+    if (!date) {
+        c.x[0] = kTimeOutOfRange;
+        return;
+    }
+    st<Calendar>(c.x[0], *date);
     if (c.x[1]) {
         const uint64_t info = c.x[1];
         std::memset(reinterpret_cast<void*>(info), 0, 0x18);
@@ -331,7 +342,7 @@ void to_calendar_time(CPU& c) {
             std::memcpy(reinterpret_cast<void*>(info + 8), "Local", 5);
             st<int32_t>(info + 16, tm->tm_isdst > 0 ? 1 : 0);
             st<int32_t>(info + 20, int32_t(from_utc(*date).value_or(t) - t));
-        } else if (date) {
+        } else {
             using namespace std::chrono;
             const sys_days day_floor = floor<days>(sys_seconds{seconds{t}});
             st<int32_t>(info, weekday{day_floor}.c_encoding());
