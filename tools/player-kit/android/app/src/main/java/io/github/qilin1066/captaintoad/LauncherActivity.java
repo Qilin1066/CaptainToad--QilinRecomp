@@ -23,8 +23,44 @@ import java.io.OutputStream;
 public final class LauncherActivity extends Activity {
     private static final int IMPORT = 1, EXPORT_LOG = 2;
     private Button play, choose, log;
-    private boolean copying, building;
+    // Process-wide, not the activity's: a copy or build thread outlives an activity the system recreates (a language
+    // or font size change), and the new one must neither offer "Build game" again nor be told about the old one's
+    // dialogs. The threads report to whichever activity is showing now (current).
+    private static volatile boolean copying, building;
+    private static volatile String lastStatus;
+    private static java.lang.ref.WeakReference<LauncherActivity> current = new java.lang.ref.WeakReference<>(null);
     private TextView status;
+
+    // Runs `action` on the UI thread of the activity showing now, if any (none: the work's result is seen at the
+    // next start through update()).
+    private static void onUi(java.util.function.Consumer<LauncherActivity> action) {
+        LauncherActivity a = current.get();
+        if (a == null) return;
+        a.runOnUiThread(() -> {
+            LauncherActivity now = current.get();
+            if (now != null && !now.isFinishing() && !now.isDestroyed()) action.accept(now);
+        });
+    }
+    private static void showStatus(String value) {
+        lastStatus = value;
+        onUi(a -> a.status.setText(value));
+    }
+    private void pick(Intent intent, int request) {
+        try {
+            startActivityForResult(intent, request);
+        } catch (android.content.ActivityNotFoundException e) {
+            message("No file picker", "This device has no app to choose folders or files with (the system's Files app).");
+        }
+    }
+    // The screen stays on while a build or copy runs: with it off, Android may stop the app part way.
+    private void keepAwake() {
+        if (copying || building) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+    @Override protected void onDestroy() {
+        if (current.get() == this) current = new java.lang.ref.WeakReference<>(null);
+        super.onDestroy();
+    }
     static File gameFolder(Context context) {
         return DeviceBuild.importedImage(context, importDestination(context));
     }
@@ -45,6 +81,7 @@ public final class LauncherActivity extends Activity {
     private String title() { return getString(R.string.app_name); }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        current = new java.lang.ref.WeakReference<>(this);
         LinearLayout view = new LinearLayout(this);
         view.setOrientation(LinearLayout.VERTICAL);
         int pad = Math.round(20 * getResources().getDisplayMetrics().density);
@@ -62,7 +99,7 @@ public final class LauncherActivity extends Activity {
             + "The folder must contain exefs/main, exefs/sdk and romfs.");
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
-        choose.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT));
+        choose.setOnClickListener(v -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT));
         play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
             if (DeviceBuild.ready(this)) startActivity(new Intent(this, GameActivity.class));
@@ -77,32 +114,36 @@ public final class LauncherActivity extends Activity {
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {
             if (!logFile().isFile()) { message("No log yet", "Start the game first."); return; }
-            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
+            pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
                 .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, logFile().getName()), EXPORT_LOG);
         });
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
         update();
+        if ((copying || building) && lastStatus != null) status.setText(lastStatus);
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
         // Once per launch: not again when the activity is recreated (a rotation, say).
         if (BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false)) selfTest();
     }
     private void selfTest() {
         building = true; update();
+        Context app = getApplicationContext();
         new Thread(() -> {
             String result;
             try {
-                DeviceBuild.selfTest(this, value -> runOnUiThread(() -> status.setText(value)));
+                DeviceBuild.selfTest(app, LauncherActivity::showStatus);
                 result = "SELFTEST OK\n";
             } catch (Exception e) {
                 result = "SELFTEST FAILED: " + e + "\n";
             }
             try {
-                java.nio.file.Files.write(DeviceBuild.log(this).toPath(), result.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                java.nio.file.Files.write(DeviceBuild.log(app).toPath(), result.getBytes(java.nio.charset.StandardCharsets.UTF_8),
                     java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
             } catch (IOException ignored) {}
             String shown = result.trim();
-            runOnUiThread(() -> { building = false; update(); status.setText(shown); });
+            building = false;
+            lastStatus = null;
+            onUi(a -> { a.update(); a.status.setText(shown); });
         }, "self-test").start();
     }
     private File logFile() {
@@ -112,6 +153,7 @@ public final class LauncherActivity extends Activity {
         return new File(getFilesDir(), "qilin/" + game + "/" + game + ".log");
     }
     private void update() {
+        keepAwake();
         choose.setEnabled(!copying && !building);
         log.setEnabled(!copying && !building);
         if (copying || building) { play.setEnabled(false); return; }
@@ -128,26 +170,28 @@ public final class LauncherActivity extends Activity {
         if (building || copying) return;
         building = true;
         update();
+        Context app = getApplicationContext();
         new Thread(() -> {
             try {
-                DeviceBuild.build(this, value -> runOnUiThread(() -> status.setText(value)));
-                runOnUiThread(() -> { building = false; update(); });
+                DeviceBuild.build(app, LauncherActivity::showStatus);
+                building = false;
+                lastStatus = null;
+                onUi(LauncherActivity::update);
             } catch (Exception e) {
-                runOnUiThread(() -> {
-                    building = false;
-                    update();
-                    message("Could not build the game", e.getMessage());
-                });
+                building = false;
+                lastStatus = null;
+                onUi(a -> { a.update(); a.message("Could not build the game", e.getMessage()); });
             }
         }, "game-build").start();
     }
 
     private void message(String title, String text) {
+        if (isFinishing() || isDestroyed()) return;
         new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
     }
-    private long copyTree(Uri tree, String id, File into, long copied) throws IOException {
-        return DocumentTree.copy(getContentResolver(), tree, id, into, copied, true, 64L << 20,
-            total -> runOnUiThread(() -> status.setText("Preparing your game… " + (total >> 20) + " MB copied")));
+    private static long copyTree(Context app, Uri tree, String id, File into, long copied) throws IOException {
+        return DocumentTree.copy(app.getContentResolver(), tree, id, into, copied, true, 64L << 20,
+            total -> showStatus("Preparing your game… " + (total >> 20) + " MB copied"));
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
@@ -155,27 +199,33 @@ public final class LauncherActivity extends Activity {
         if (copying) return;
         Uri uri = data.getData();
         copying = true; update();
-        status.setText(request == IMPORT ? "Copying the game…" : "Exporting log…");
+        showStatus(request == IMPORT ? "Copying the game…" : "Exporting log…");
+        Context app = getApplicationContext();
+        File logSource = logFile();
         new Thread(() -> {
             try {
                 if (request == IMPORT) {
-                    DeviceBuild.importImage(this, importDestination(this), "disc.importing", temporary -> {
-                        copyTree(uri, DocumentsContract.getTreeDocumentId(uri), temporary, 0);
+                    DeviceBuild.importImage(app, importDestination(app), "disc.importing", temporary -> {
+                        copyTree(app, uri, DocumentsContract.getTreeDocumentId(uri), temporary, 0);
                         if (!complete(temporary))
                             throw new IOException("Choose your extracted game folder containing exefs/main, exefs/sdk and romfs.");
-                        DeviceBuild.checkDisc(this, temporary);
+                        DeviceBuild.checkDisc(app, temporary);
                     });
                 } else if (request == EXPORT_LOG) {
-                    try (InputStream in = new FileInputStream(logFile());
-                         OutputStream out = getContentResolver().openOutputStream(uri)) {
+                    try (InputStream in = new FileInputStream(logSource);
+                         OutputStream out = app.getContentResolver().openOutputStream(uri)) {
                         if (out == null) throw new IOException("Cannot write the log.");
                         byte[] buffer = new byte[65536]; int n;
                         while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
                     }
                 }
-                runOnUiThread(() -> { copying = false; update(); });
+                copying = false;
+                lastStatus = null;
+                onUi(LauncherActivity::update);
             } catch (Exception e) {
-                runOnUiThread(() -> { copying = false; update(); message("Could not complete the copy", e.toString()); });
+                copying = false;
+                lastStatus = null;
+                onUi(a -> { a.update(); a.message("Could not complete the copy", e.toString()); });
             }
         }, "disc-copy").start();
     }

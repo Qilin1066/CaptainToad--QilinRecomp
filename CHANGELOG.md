@@ -18,6 +18,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Redact local profile paths in crash reports and GPU captures.
 - Refuse NSP, NCA and RomFS entries that would extract outside the output folder or that loop, and report damaged update tables instead of crashing.
 - Check the player kit's extracted names, update tables and keys before writing the game, and keep the previous extraction if replacing it fails.
+- Keep the Android launcher's progress across rotation, keep the screen on while it works, and explain a missing file picker.
 
 ## [0.4.2] - 2026-12-21
 
