@@ -63,6 +63,14 @@ int main() {
     words[4] = 1234;
     if (request(service, 16) || words[3] != 8 || words[4] != 1234) return 3;
 
+    // A command the service doesn't have: sf's UnknownCommandId, not success.
+    words.fill(0);
+    words[0] = 16 + 9;
+    if (request(service, 16) || words[2] != (10u | (221u << 9))) return 7;
+    // A named port that isn't there: NotFound.
+    uint64_t missing = 0;
+    if (nx::ipc_connect("nosuch", &missing) != 0xF201) return 8;
+
     words.fill(0);
     words[0] = 5;
     words[1] = 8;
@@ -83,5 +91,5 @@ int main() {
     words.fill(0);
     words[0] = 15;
     if (request(service, 8) || nx::handle_get(service)) return 6;
-    std::puts("TIPC, CMIF and domain responses passed");
+    std::puts("TIPC, CMIF and domain responses, unknown commands and ports passed");
 }

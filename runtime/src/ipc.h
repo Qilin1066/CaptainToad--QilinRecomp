@@ -55,7 +55,7 @@ struct Service : std::enable_shared_from_this<Service> {
     std::string name;
     explicit Service(std::string n) : name(std::move(n)) {}
     virtual ~Service() = default;
-    // Returns the result code. Unknown commands log and succeed with no output.
+    // Returns the result code. Unknown commands log and answer sf's UnknownCommandId, as a console service does.
     virtual uint32_t handle(IpcCtx& ctx);
     std::map<uint32_t, std::function<uint32_t(IpcCtx&)>> cmds;
 };

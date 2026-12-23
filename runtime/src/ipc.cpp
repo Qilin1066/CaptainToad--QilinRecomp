@@ -32,6 +32,14 @@ std::recursive_mutex g_ipc;
 constexpr uint32_t kSFCI = 0x49434653;  // 'SFCI'
 constexpr uint32_t kSFCO = 0x4F434653;  // 'SFCO'
 constexpr uint32_t kInvalidIpc = 0xF601;
+constexpr uint32_t kNotFound = 0xF201;  // kernel NotFound (module 1, description 121): no such named port
+}  // namespace
+
+// sf's UnknownCommandId (module 10, description 221): what a service's dispatcher answers a command it doesn't have.
+// Success let the caller read an output it never got (zeros) as the service's answer.
+constexpr uint32_t kUnknownCommandId = 10 | (221u << 9);
+
+namespace {
 
 size_t response_words(const IpcCtx& ctx, uint64_t buf, bool tipc, bool domain) {
     const size_t copies = ctx.out_copy.size();
@@ -74,9 +82,9 @@ uint32_t Service::handle(IpcCtx& ctx) {
         std::lock_guard lk(mu);
         first = logged.emplace(name, ctx.cmd).second;
     }
-    if (first) log("ipc: %s cmd %u not implemented (stub ok)", name.c_str(), ctx.cmd);
+    if (first) log("ipc: %s cmd %u not implemented: UnknownCommandId", name.c_str(), ctx.cmd);
     if (stub_report_enabled()) stub_hit("ipc", name + " cmd " + std::to_string(ctx.cmd));
-    return 0;
+    return kUnknownCommandId;
 }
 
 // ---- sm: ------------------------------------------------------------------------------------------------------
@@ -102,6 +110,11 @@ uint32_t ipc_connect(const char* port, uint64_t* out_handle) {
     if (!port || !out_handle) return kInvalidIpc;
     std::string p = port;
     log("ConnectToNamedPort(%s)", p.c_str());
+    // sm: is the one port an application connects to; another name is NotFound (it was a stub session before).
+    if (p != "sm:" && !factories().count(p)) {
+        stub_hit("port", p);
+        return kNotFound;
+    }
     auto s = std::make_shared<KSession>();
     s->svc = p == "sm:" ? std::make_shared<SmService>() : make_service(p);
     *out_handle = handle_add(s);
@@ -279,9 +292,9 @@ uint32_t ipc_request(CPU& c, uint32_t handle, uint64_t buf, uint64_t size) {
                 rc = 0;
                 break;
             default:
-                log("ipc: control cmd %u", ctx.cmd);
+                log("ipc: control cmd %u: UnknownCommandId", ctx.cmd);
                 if (stub_report_enabled()) stub_hit("ipc", "control cmd " + std::to_string(ctx.cmd));
-                rc = 0;
+                rc = kUnknownCommandId;
         }
     } else {
         if (g_trace) log("ipc: %s cmd %u", target->name.c_str(), ctx.cmd);

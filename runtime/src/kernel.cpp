@@ -1,6 +1,7 @@
 // A small Horizon kernel: handles, threads, synchronization (mutex/condvar/address arbitration), events,
 // memory and GetInfo. Services (IPC) live in ipc.cpp.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -752,9 +753,19 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
             rc = map_shared_memory(*s, c.x[1], c.x[2]);
             break;
         }
-        case 0x14:  // UnmapSharedMemory
+        case 0x14:  // UnmapSharedMemory(handle, addr, size): the service keeps its view, so the pages stay
+            if (!std::dynamic_pointer_cast<KSharedMemory>(handle_get(uint32_t(c.x[0])))) rc = 0xE401;
             break;
         case 0x15: {  // CreateTransferMemory(addr x1, size x2, perm w3) -> handle
+            // Page-aligned memory and a permission of none, read or read-write, as Horizon checks.
+            if ((c.x[1] | c.x[2]) & 0xFFF || c.x[2] == 0) {
+                rc = c.x[2] == 0 || (c.x[2] & 0xFFF) ? 0xCA01 : 0xCC01;  // InvalidSize, InvalidAddress
+                break;
+            }
+            if (const uint32_t perm = uint32_t(c.x[3]); perm != 0 && perm != 1 && perm != 3) {
+                rc = 0xD801;  // InvalidNewMemoryPermission
+                break;
+            }
             auto tm = std::make_shared<KTransferMemory>();
             tm->addr = c.x[1];
             tm->size = c.x[2];
@@ -844,17 +855,32 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
         }
         case 0x2A:  // FlushEntireDataCache
             break;
-        case 0x2C:  // MapPhysicalMemory(addr, size)
-            if (!commit(c.x[0], c.x[1])) {  // (logged)
+        case 0x2C:    // MapPhysicalMemory(addr, size)
+        case 0x2D: {  // UnmapPhysicalMemory(addr, size)
+            // Page-aligned, and only in the alias region, as Horizon checks: an unmap anywhere else took the heap's
+            // or the code's pages away from under the game.
+            const uint64_t addr = c.x[0], size = c.x[1];
+            const std::lock_guard map_lock(g_map_lock);
+            if ((addr | size) & 0xFFF || size == 0) {
+                rc = size == 0 || (size & 0xFFF) ? 0xCA01 : 0xCC01;  // InvalidSize, InvalidAddress
+                break;
+            }
+            if (addr + size < addr || addr < kAliasBase || addr + size - kAliasBase > kAliasSize) {
+                rc = 0xDC01;  // InvalidMemoryRegion
+                break;
+            }
+            if (imm == 0x2D) {
+                decommit(addr, size);
+                vm_set(addr, size, kMemFree, 0);
+                break;
+            }
+            if (!commit(addr, size)) {  // (logged)
                 rc = 0x10801;
                 break;
             }
-            vm_set(c.x[0], c.x[1], kMemHeap, 3);
+            vm_set(addr, size, kMemHeap, 3);
             break;
-        case 0x2D:  // UnmapPhysicalMemory
-            decommit(c.x[0], c.x[1]);
-            vm_set(c.x[0], c.x[1], c.x[0] - kAliasBase < kAliasSize ? kMemFree : kMemInaccessible, 0);
-            break;
+        }
         case 0x34:
             rc = svc_wait_for_address(c.x[0], uint32_t(c.x[1]), int32_t(c.x[2]), int64_t(c.x[3]));
             break;
@@ -879,15 +905,20 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
         case 0x52:  // UnmapTransferMemory(handle, addr, size)
             rc = unmap_transfer_memory(uint32_t(c.x[0]), c.x[1], c.x[2]);
             break;
-        default:
-            log("unhandled svc %#x from %s (x0 %llx x1 %llx x2 %llx)", imm, describe(pc).c_str(),
-                (unsigned long long)c.x[0], (unsigned long long)c.x[1], (unsigned long long)c.x[2]);
+        default: {
+            // NotImplemented, as Horizon answers an SVC it has no handler for (success let the caller go on with
+            // whatever its output registers held). Said once per SVC number: a caller retrying it would fill the log.
+            static std::array<std::atomic<bool>, 0x80> said{};
+            if (!said[imm & 0x7F].exchange(true))
+                log("unhandled svc %#x from %s (x0 %llx x1 %llx x2 %llx): NotImplemented", imm, describe(pc).c_str(),
+                    (unsigned long long)c.x[0], (unsigned long long)c.x[1], (unsigned long long)c.x[2]);
             if (stub_report_enabled()) {
                 char name[16];
                 std::snprintf(name, sizeof name, "svc %#x", imm);
                 stub_hit("svc", name);
             }
-            rc = 0;
+            rc = 0x4201;  // NotImplemented (module 1, description 33)
+        }
     }
     c.x[0] = rc;
 }

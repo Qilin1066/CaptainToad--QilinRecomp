@@ -99,21 +99,31 @@ uint32_t set_thread_core_mask(uint32_t handle, int32_t ideal, uint64_t mask) {
 
 // MapTransferMemory(handle, addr, size, perm): the owner cannot touch the memory while it is mapped, so a copy
 // behaves the same (an in-process audio renderer maps its work buffer this way).
+// As Horizon checks: page-aligned, the transfer memory's whole size, and mapped once at a time.
 uint32_t map_transfer_memory(uint32_t handle, uint64_t addr, uint64_t size) {
     auto tm = std::dynamic_pointer_cast<KTransferMemory>(handle_get(handle));
     if (!tm) return 0xE401;
+    if (addr & 0xFFF) return 0xCC01;                 // InvalidAddress
+    if (size != tm->size || !size) return 0xCA01;    // InvalidSize
+    if (tm->mapped) return 0xFA01;                   // InvalidState
     if (!commit(addr, size)) return 0x10801;  // (logged) out of memory, as the heap's
-    std::memcpy(reinterpret_cast<void*>(addr), reinterpret_cast<void*>(tm->addr), std::min(size, tm->size));
+    std::memcpy(reinterpret_cast<void*>(addr), reinterpret_cast<void*>(tm->addr), size);
     vm_set(addr, size, kMemAlias, 3);
+    tm->mapped = addr;
     return 0;
 }
 
 // UnmapTransferMemory(handle, addr, size): the contents go back to the owner.
+// Only the mapping MapTransferMemory made: a bad handle or another range was decommitted all the same before.
 uint32_t unmap_transfer_memory(uint32_t handle, uint64_t addr, uint64_t size) {
     auto tm = std::dynamic_pointer_cast<KTransferMemory>(handle_get(handle));
-    if (tm) std::memcpy(reinterpret_cast<void*>(tm->addr), reinterpret_cast<void*>(addr), std::min(size, tm->size));
+    if (!tm) return 0xE401;                       // InvalidHandle
+    if (size != tm->size) return 0xCA01;          // InvalidSize
+    if (!tm->mapped || addr != tm->mapped) return 0xD401;  // InvalidCurrentMemory
+    std::memcpy(reinterpret_cast<void*>(tm->addr), reinterpret_cast<void*>(addr), size);
     decommit(addr, size);
     vm_set(addr, size, kMemFree, 0);
+    tm->mapped = 0;
     return 0;
 }
 

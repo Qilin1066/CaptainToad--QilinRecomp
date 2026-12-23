@@ -82,6 +82,7 @@ struct KSharedMemory : KObject {
 
 struct KTransferMemory : KObject {
     uint64_t addr = 0, size = 0;
+    uint64_t mapped = 0;  // where MapTransferMemory mapped it (0: not mapped)
 };
 
 uint32_t handle_add(std::shared_ptr<KObject> o);
