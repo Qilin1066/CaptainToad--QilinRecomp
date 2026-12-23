@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace nx::lang {
 
@@ -61,6 +62,28 @@ inline std::string switch_language(const std::string& locale) {
     for (const char* same : {"de", "it", "nl", "ru", "ko"})
         if (lang == same) return same;
     return "en-US";
+}
+
+// The languages the 1.3.0 game holds text for (romfs LocalizedData: JPja, USen, EUen, USfr, EUfr, USes, EUes, EUde,
+// EUit, EUnl). nn::oe::GetDesiredLanguage answers one of the application's own languages, as Horizon picks it from
+// the control data: the console's if the game has it, else the nearest the game has.
+inline constexpr std::array<const char*, 10> kGameLanguages = {"ja", "en-US", "en-GB", "fr", "fr-CA",
+                                                               "es", "es-419", "de", "it", "nl"};
+
+// The console language `lang` as the game's nearest: the regional twin (en-GB/en-US, fr/fr-CA, es/es-419), Brazilian
+// Portuguese as Latin American Spanish's region would read it in English, the rest in English of their region.
+// (A code the game doesn't know matched none of its languages and it fell back to Japanese.)
+inline std::string desired_language(const std::string& lang) {
+    const auto has = [](std::string_view code) {
+        return std::ranges::any_of(kGameLanguages, [&](const char* g) { return code == g; });
+    };
+    if (has(lang)) return lang;
+    for (const auto& [from, to] : std::array<std::pair<std::string_view, std::string_view>, 6>{
+             {{"en-GB", "en-US"}, {"en-US", "en-GB"}, {"fr-CA", "fr"}, {"fr", "fr-CA"}, {"es-419", "es"}, {"es", "es-419"}}})
+        if (lang == from && has(to)) return std::string(to);
+    if (lang == "pt-BR") return "en-US";
+    if (lang == "pt" || lang == "ru") return has("en-GB") ? "en-GB" : "en-US";
+    return "en-US";  // ko, zh-*, and anything else
 }
 
 // nn::settings::RegionCode: 0 Japan, 1 USA, 2 Europe, 3 Australia, 4 Hong Kong/Taiwan/Korea, 5 China.

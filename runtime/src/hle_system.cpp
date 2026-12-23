@@ -23,6 +23,7 @@
 #endif
 
 #include "kernel.h"
+#include "language.hpp"
 #include <nx/guest_buffer.hpp>
 #include "process.hpp"
 
@@ -108,7 +109,8 @@ std::atomic<int> g_handheld{-1};  // -1: not set (TOAD_HANDHELD decides)
 
 // The application's notification messages (nn::oe::TryPopNotificationMessage; the game polls it each frame in
 // al::ApplicationMessageReceiver::update): what Horizon's applet manager sends the game.
-constexpr uint32_t kMessagePerformanceModeChanged = 0x1E, kMessageOperationModeChanged = 0x1F;
+// (AppletMessage: OperationModeChanged 30, PerformanceModeChanged 31.)
+constexpr uint32_t kMessageOperationModeChanged = 0x1E, kMessagePerformanceModeChanged = 0x1F;
 std::mutex g_messages_lock;
 std::deque<uint32_t> g_messages;
 bool g_notify_operation_mode = true, g_notify_performance_mode = true;
@@ -136,11 +138,15 @@ void set_handheld(bool handheld) {
 
 bool handheld() {
     if (const int h = g_handheld.load(); h >= 0) return h == 1;
-    // (1/0, on/off, true/false, yes/no, or handheld/docked as the settings take it)
-    const char* e = std::getenv("TOAD_HANDHELD");
-    if (e && std::string_view(e) == "handheld") return true;
-    if (e && std::string_view(e) == "docked") return false;
-    return qilin::rt::env_switch("TOAD_HANDHELD");
+    // (1/0, on/off, true/false, yes/no, or handheld/docked as the settings take it.) Read once: the game asks for
+    // the mode every frame, and a value not understood was warned about on every call.
+    static const bool from_env = [] {
+        const char* e = std::getenv("TOAD_HANDHELD");
+        if (e && std::string_view(e) == "handheld") return true;
+        if (e && std::string_view(e) == "docked") return false;
+        return qilin::rt::env_switch("TOAD_HANDHELD");
+    }();
+    return from_env;
 }
 
 namespace {
@@ -172,9 +178,10 @@ NX_HLE("_ZN2nn2oe18GetPerformanceModeEv", get_performance_mode);
 void get_focus_state(CPU& c) { c.x[0] = 1; }  // in focus
 NX_HLE("_ZN2nn2oe20GetCurrentFocusStateEv", get_focus_state);
 
-// GetDesiredLanguage() -> LanguageCode (8 characters, in x0): the console's language (svc_settings.cpp).
+// GetDesiredLanguage() -> LanguageCode (8 characters, in x0): the console's language (svc_settings.cpp) if the game
+// has text for it, else the nearest it has (lang::desired_language), as Horizon chooses from the game's own list.
 void get_desired_language(CPU& c) {
-    const std::string lang = language();
+    const std::string lang = lang::desired_language(language());
     uint64_t code = 0;
     std::memcpy(&code, lang.data(), std::min<size_t>(lang.size(), 8));
     c.x[0] = code;
