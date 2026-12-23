@@ -131,6 +131,13 @@ void test_check() {
     put32(long_size, 8, 0x9000);
     write(dir / "long.bin", long_size);
     check(check_save_file(dir / "long.bin").issue == SaveIssue::truncated, "check: size beyond the file");
+    // A file longer than the game's 32 KiB buffer that declares all of it: not this game's save.
+    Bytes beyond_buffer(kMaxSaveSize * 2, 0);
+    put32(beyond_buffer, 4, 7);
+    put32(beyond_buffer, 8, uint32_t(beyond_buffer.size()));
+    put32(beyond_buffer, 0, crc32(beyond_buffer.data() + 4, beyond_buffer.size() - 4));
+    write(dir / "beyond_buffer.bin", beyond_buffer);
+    check(check_save_file(dir / "beyond_buffer.bin").issue == SaveIssue::too_large, "check: size beyond the game's buffer");
     put32(long_size, 8, 11);
     write(dir / "invalid-size.bin", long_size);
     check(check_save_file(dir / "invalid-size.bin").issue == SaveIssue::invalid_size, "check: size smaller than header");

@@ -470,6 +470,9 @@ static SaveFileCheck inspect_save_bytes(std::string_view bytes) {
     check.header = SaveInfo{get32(b + 4), size, bytes.size()};
     if (size < 12) check.issue = SaveIssue::invalid_size;
     else if (size > bytes.size()) check.issue = SaveIssue::truncated;
+    // The game reads GameData.bin through a buffer of kMaxSaveSize (al::requestInitSaveDir's 0x8000): more declared
+    // than that isn't a save of this game, and put in place it would be read past the game's buffer.
+    else if (size > kMaxSaveSize) check.issue = SaveIssue::too_large;
     else if (get32(b) != crc32(b + 4, size - 4)) check.issue = SaveIssue::checksum;
     return check;
 }

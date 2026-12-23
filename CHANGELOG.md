@@ -23,6 +23,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Track a failed save write per file so one bad file no longer blocks or excuses every commit, and finish pending save writes before the game exits.
 - Play the 5.1 speaker setting as real surround sound: six channels go to the audio device, which mixes them down itself on stereo outputs.
 - Fix clicks when the game re-enables a voice filter or moves a voice to another mix, and report the aux effect's per-frame sample count.
+- Refuse save imports that declare more data than the game's 32 KiB save buffer.
 
 ## [0.4.2] - 2026-12-21
 
