@@ -75,7 +75,7 @@ jobs:
       matrix:
         game: ${{ fromJSON(needs.games.outputs.games) }}
     name: ${{ matrix.game }} package
-    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'avrea-macos-26-8-vcpu' || 'avrea-macos-latest-8-vcpu' }} # Apple silicon
+    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-26' || 'macos-15' }} # Apple silicon
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
@@ -172,17 +172,10 @@ jobs:
       matrix:
         game: ${{ fromJSON(needs.games.outputs.games) }}
     name: ${{ matrix.game }} check-intel
-    runs-on: avrea-macos-latest-8-vcpu
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-      # Avrea has Apple-silicon Macs only: the Intel build runs there through Rosetta 2, and
-      # CMake (this build's and the tests' own) takes the processor for an Intel one.
-      - name: Intel code through Rosetta
-        run: |
-          arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
-          arch -x86_64 /usr/bin/uname -m
-          echo "CMAKE_APPLE_SILICON_PROCESSOR=x86_64" >> "$GITHUB_ENV"
       - name: The game (tools/game.conf)
         env:
           GAME: ${{ matrix.game }}
@@ -200,7 +193,7 @@ jobs:
       - name: Check (Intel)
         run: |
           clang++ --version
-          arch -x86_64 /bin/bash tools/player-kit/check-macos.sh "$GAME" "$PWD/$PACKAGE-$VERSION-macos.dmg"
+          tools/player-kit/check-macos.sh "$GAME" "$PWD/$PACKAGE-$VERSION-macos.dmg"
 
   # On a game's tag: attached to its release, after both checks.
   release:
