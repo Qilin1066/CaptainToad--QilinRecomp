@@ -653,11 +653,24 @@ int real(const fs::path& folder) {
 
 // The RomFS's and add-on content's files and folders don't wait for the save's locks: with both held (as through a
 // save's mount, its writes and its working copy's removal; fs_hold_for_exit keeps them to the end), a read-only
-// mount is mounted, its file opened, measured, read and closed, its folder listed, and the mount let go. Last: the
-// locks are never let go.
+// mount is mounted, its file opened, measured, read and closed, its folder listed; and a save file is opened to read,
+// measured and read. Last: the locks are never let go.
 void read_only_beside_writers(const fs::path& root) {
     write(root / "romfs" / "ObjectData" / "Held.szs", "held");
     nx::process().romfs = qilin::utf8_path(root / "romfs");
+    // A save file, to be read with the locks held (saves() left the data folder set).
+    const uint64_t uid[2] = {1, 2};
+    check(hle(kMountSave, {addr("heldsave"), addr(uid)}) == 0, "held: the save mounted");
+    {
+        uint64_t handle = 0;
+        const std::string text = "kept";
+        const uint32_t option = 0;
+        check(hle(kCreate, {addr("heldsave:/Held.bin"), text.size()}) == 0 &&
+                  hle(kOpen, {addr(&handle), addr("heldsave:/Held.bin"), 2}) == 0 &&
+                  hle(kWrite, {handle, 0, addr(text.data()), text.size(), addr(&option)}) == 0,
+              "held: a save file written");
+        hle(kClose, {handle});
+    }
     check(nx::fs_hold_for_exit(1000), "held: the save's locks taken");
     auto work = std::async(std::launch::async, [] {
         std::vector<uint8_t> cache(0x1000);
@@ -677,14 +690,24 @@ void read_only_beside_writers(const fs::path& root) {
         hle(kClose, {handle});
         int64_t size = 0;
         ok = ok && hle(kSize, {addr(&size), handle}) == kTargetNotFound;  // closed
+        // A save file opened to read: opened, measured and read without the save's locks (its close is a writer's
+        // call, so it stays open).
+        uint64_t save_handle = 0;
+        ok = ok && hle(kOpen, {addr(&save_handle), addr("heldsave:/Held.bin"), 1}) == 0 && (save_handle >> 32) == 0;
+        ok = ok && hle(kSize, {addr(&size), save_handle}) == 0 && size == 4;
+        std::string got(4, '\0');
+        uint64_t count = 0;
+        ok = ok && hle(kRead, {addr(&count), save_handle, 0, addr(got.data()), got.size()}) == 0 && count == 4 &&
+             got == "kept";
         return ok;  // (an unmount is a writer's call: it waits for the locks, so it isn't made here)
     });
     if (work.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
-        std::fprintf(stderr, "FAIL: held: a RomFS call waited for the save's locks\n");
+        std::fprintf(stderr, "FAIL: held: a RomFS call or a save file's read waited for the save's locks\n");
         std::fflush(stderr);
         std::_Exit(1);  // (the thread is stuck on a lock never let go)
     }
-    check(work.get(), "held: the RomFS's open, size, read, listing, flush and refused write went on");
+    check(work.get(), "held: the RomFS's open, size, read, listing, flush and refused write, and a save file's open, "
+                      "size and read went on");
 }
 
 int main(int argc, char** argv) {

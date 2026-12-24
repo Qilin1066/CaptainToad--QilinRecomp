@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Keep reading save files while a save is written: a save file opened only to read is opened, measured and read without waiting for another thread's save writes, creates, renames or mount.
 - Keep the game going while the log is written: the console and the log file are written by a thread of their own, so a slow console window no longer holds up the thread logging and every other one behind it. Lines still waiting are written before a fatal error's or a crash's report and at the end.
 - Keep reading the game's own files (its RomFS and add-on content) while a save is mounted, written or dropped: each read-only mount has its own lock, so loads and streamed sound no longer wait on save work.
 - Keep the picture going when the settings are saved (F3, full screen, closing the settings menu): the file is written on a thread of its own, not the one that presents.

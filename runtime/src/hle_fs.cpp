@@ -3,6 +3,7 @@
 // save data is committed as on the console (runtime/save, commit.hpp): the mount is a working copy, and
 // CommitSaveData makes it the save in one step.
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -117,14 +118,20 @@ std::timed_mutex g_lock;
 // its streamed sound and its loads among them, aren't stopped behind a save; they need only g_lock.
 std::timed_mutex g_write_lock;
 // The mount table's own lock, held only to look a mount up or change the table (never across host I/O). Order:
-// g_write_lock, g_lock, g_mounts_lock, a mount's `handles`, its `readers`. A mount is removed with g_lock and this
-// one held exclusively, and only once its reads are done (`readers`).
+// g_write_lock, g_lock, g_files_lock, g_mounts_lock, a mount's `handles`, its `readers`. A mount is removed with g_lock,
+// g_files_lock and this one held exclusively, and only once its reads are done (`readers`).
 std::shared_mutex g_mounts_lock;
 std::map<std::string, Mount> g_mounts;
 uint64_t g_next_mount_id = 1;
+// A writable mount's open files: every look-up, insertion, removal and walk of g_files holds g_files_lock (only for
+// that, never across host I/O). A file is removed only with g_lock held too (CloseFile, Unmount), so a File found
+// under g_lock stays there while g_lock is held. A save file opened only to read is opened, measured and read with
+// this lock alone (and its mount's `readers`), so the game's save reads don't wait for a save's writes, creates,
+// renames or mount, which hold g_lock through their host I/O.
+std::mutex g_files_lock;
 std::unordered_map<uint64_t, File> g_files;
 std::unordered_map<uint64_t, Dir> g_dirs;
-uint64_t g_next_handle = 0x1000;
+std::atomic<uint64_t> g_next_handle{0x1000};  // (files take it under g_files_lock, folders under g_lock)
 // A failed write can leave a partial file in the working copy: the last committed save is kept (CommitSaveData
 // refused) while any file's failure stands. Per file (its guest path): a failure ends when that file is written
 // whole again (from offset 0 to its end), deleted or made anew, or at a fresh mount. One lost write used to refuse
@@ -344,11 +351,18 @@ void commit_save_data(CPU& c) {
         c.x[0] = write_error(error);
         return;
     }
-    for (auto& [handle, file] : g_files)
-        if (const int e = (file.mode & 2) ? flush_error(file.f.get()) : 0) {
-            remember_failed_write(file.guest, e);
+    // The files open for writing, taken from the table first (their flushes are host I/O: not under g_files_lock).
+    std::vector<std::pair<std::shared_ptr<FILE>, std::string>> writing;
+    {
+        const std::lock_guard files(g_files_lock);
+        for (const auto& [handle, file_] : g_files)
+            if (file_.mode & 2) writing.emplace_back(file_.f, file_.guest);
+    }
+    for (const auto& [kept, guest] : writing)
+        if (const int e = flush_error(kept.get())) {
+            remember_failed_write(guest, e);
             log("fs: CommitSaveData(%s): %s can't be written (%s): the save is left as it was", str(c.x[0]),
-                file.guest.c_str(), std::strerror(e));
+                guest.c_str(), std::strerror(e));
             c.x[0] = write_error(e);
             return;
         }
@@ -383,6 +397,7 @@ void unmount(CPU& c) {
     const std::lock_guard wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     {
+        const std::lock_guard files(g_files_lock);
         const std::unique_lock mounts(g_mounts_lock);
         auto it = g_mounts.find(str(c.x[0]));
         if (it == g_mounts.end()) return;
@@ -609,7 +624,9 @@ NX_HLE("_ZN2nn2fs15RenameDirectoryEPKcS2_", rename_directory);
 
 // ---- files ----------------------------------------------------------------------------------------------------
 
+// A writable mount's file (g_lock held: it stays in the table while that is held).
 File* file(uint64_t handle) {
+    const std::lock_guard files(g_files_lock);
     auto it = g_files.find(handle);
     return it == g_files.end() ? nullptr : &it->second;
 }
@@ -665,12 +682,14 @@ void open_file(CPU& c) {
         c.x[0] = 0;
         return;
     }
-    if (unlocked && !read_only) lk.lock();
-    // A writable mount's, with g_lock held now: still the mount the path was resolved in (the path was resolved
-    // before g_lock was taken, or while it was let go). (A read-only mount's file comes here only refused or not
-    // opened.)
+    // A writable mount's, with the files' table locked now (and g_lock too for a file opened to write): still the
+    // mount the path was resolved in (the path was resolved before the locks were taken). A file opened to read
+    // goes in the table without g_lock: an unmount removes the mount and its files with g_files_lock held, so the
+    // mount found here keeps until the file is in. (A read-only mount's file comes here only refused or not opened.)
+    std::unique_lock files(g_files_lock, std::defer_lock);
     const Mount* where = nullptr;
     if (p && !read_only) {
+        files.lock();
         const std::shared_lock mounts(g_mounts_lock);
         where = same_mount(p->mount_name, p->mount_id);
     }
@@ -689,6 +708,7 @@ void open_file(CPU& c) {
     }
     const uint64_t h = g_next_handle++;
     g_files[h] = {std::move(f), int(mode), guest, where};
+    files.unlock();
     if (g_trace) log("fs: OpenFile(%s, %u) -> %llx", guest, unsigned(mode), (unsigned long long)h);
     st<uint64_t>(c.x[0], h);
     c.x[0] = 0;
@@ -719,6 +739,7 @@ void close_file(CPU& c) {
             remember_failed_write(f->guest, e);
         }
         closing = std::move(f->f);
+        const std::lock_guard files(g_files_lock);
         g_files.erase(c.x[0]);
     }
 }
@@ -734,8 +755,10 @@ void read_file(CPU& c) {
         return;
     }
     const int64_t offset = int64_t(c.x[2]);
+    bool unlocked = false;  // the file taken without g_lock: its size asked of the host after
     if (read_only_handle(c.x[1])) {
         // A read-only mount's file: its mount's lock only, and the size asked of the host after it.
+        unlocked = true;
         int mode = 0;
         if (!with_read_only_file(c.x[1], [&](const File& file_, const Mount& m) {
                 mode = file_.mode;
@@ -751,6 +774,18 @@ void read_file(CPU& c) {
             c.x[0] = kUnsupportedOperation;
             return;
         }
+    } else {
+        // A save file opened only to read: the files' table and its mount's `readers` only, so a save being written
+        // (g_lock held through its host I/O) doesn't hold the read up. Nothing of its own to flush first.
+        const std::lock_guard files(g_files_lock);
+        const auto it = g_files.find(c.x[1]);
+        if (it != g_files.end() && !(it->second.mode & 2) && (it->second.mode & 1) && (!requested || c.x[3])) {
+            reader = std::shared_lock(it->second.mount->readers);
+            f = it->second.f;
+            unlocked = true;
+        }
+    }
+    if (unlocked) {
         const int64_t size = plat::file_size(f.get());
         if (size < 0 || !fs_guest::read_fits(offset, size)) {
             if (c.x[0]) st<uint64_t>(c.x[0], 0);
@@ -922,6 +957,25 @@ void get_file_size(CPU& c) {
         st<int64_t>(c.x[0], size);
         c.x[0] = 0;
         return;
+    }
+    {
+        // A save file opened only to read: measured without g_lock (nothing of its own to flush first).
+        std::shared_ptr<FILE> kept;
+        {
+            const std::lock_guard files(g_files_lock);
+            const auto it = g_files.find(c.x[1]);
+            if (it != g_files.end() && !(it->second.mode & 2)) kept = it->second.f;
+        }
+        if (kept) {
+            const int64_t size = plat::file_size(kept.get());
+            if (size < 0) {
+                c.x[0] = kTargetLocked;
+                return;
+            }
+            st<int64_t>(c.x[0], size);
+            c.x[0] = 0;
+            return;
+        }
     }
     std::lock_guard lk(g_lock);
     File* f = file(c.x[1]);
