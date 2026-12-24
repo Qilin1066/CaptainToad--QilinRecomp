@@ -83,6 +83,15 @@ struct Gpu {
     // Depth clamp instead of clipping at near and far (console shadow-map passes use it).
     bool depth_clamp = false;
     bool depth_bias_clamp = false;  // depthBiasClamp: a polygon offset clamp other than 0 is valid
+    // VK_EXT_depth_bias_control's forced UNORM representation: a polygon offset's constant counted in steps of 2^-24 on
+    // a float depth attachment too (where the console's 24-bit depth falls back to D32_SFLOAT), instead of steps
+    // that follow each primitive's depth exponent (half the console's below 0.5, a quarter below 0.25...).
+    // depth_bias_exact: exactly that step (otherwise up to twice it). QILIN_NO_DEPTH_BIAS_CONTROL=1: off.
+    bool depth_bias_unorm = false, depth_bias_exact = false;
+    // VK_EXT_custom_border_color (with customBorderColorWithoutFormat): samplers with any border colour, at most
+    // max_custom_border_samplers of them alive at once. QILIN_NO_CUSTOM_BORDER=1: off.
+    bool custom_border_color = false;
+    uint32_t max_custom_border_samplers = 0;
     bool sampler_minmax = false;    // samplerFilterMinmax: samplers that filter to the minimum or maximum
     // VK_KHR_present_id + VK_KHR_present_wait: the display can wait until a
     // frame is on screen, to keep at most one queued behind it (latency).

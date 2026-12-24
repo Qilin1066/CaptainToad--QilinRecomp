@@ -1,6 +1,7 @@
 // The renderer's memory and its bounds (src/memory_pool.hpp, src/bounded.hpp):
 // 1. without a GPU: placement within a block (alignment, padding, merging, no overlaps under random use), the upload
-//    chunks a spike made trimmed back, the sampler cache's limit;
+//    chunks a spike made trimmed back, the sampler cache's limit, border colours, polygon offset on a float depth
+//    fallback;
 // 2. on a device of its own: images and buffers placed in shared blocks, never an image and a buffer in one block,
 //    each at its alignment and apart from the others; large ones on their own; mapped bytes; empty blocks freed.
 // Exit 77 (skipped) without a Vulkan 1.3 device for part 2.
@@ -8,10 +9,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
 #include "bounded.hpp"
+#include "dynamic_state.hpp"
 #include "memory_pool.hpp"
 #include "own_device.hpp"
 
@@ -154,6 +157,55 @@ void test_sampler_cache() {
     b.compareOp = a.compareOp;
     a.addressModeW = b.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
     expect(SamplerCache::key(a) != SamplerCache::key(b), "samplers: a sampled border contributes to the key");
+    const float red[4] = {1, 0, 0, 1}, blue[4] = {0, 0, 1, 1};
+    a.borderColor = b.borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+    expect(SamplerCache::key(a, 0, red) != SamplerCache::key(b, 0, blue) &&
+               SamplerCache::key(a, 0, red) == SamplerCache::key(b, 0, red),
+           "samplers: a custom border's colour contributes to the key");
+}
+
+// Border colours (border_color): Vulkan's own three where the colour is one of them, any other as a custom one where
+// the device can, else the nearest of the three (only black and white were ever chosen, by red, green and blue alone).
+void test_border_color() {
+    const float clear[4] = {0, 0, 0, 0}, black[4] = {0, 0, 0, 1}, white[4] = {1, 1, 1, 1};
+    expect(border_color(clear, true) == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK &&
+               border_color(black, true) == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&
+               border_color(white, true) == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+           "border: Vulkan's three colours need no custom one");
+    const float grey[4] = {0.5f, 0.5f, 0.5f, 1}, half_black[4] = {0, 0, 0, 0.25f}, faint[4] = {0.1f, 0.1f, 0.1f, 0.2f};
+    expect(border_color(grey, true) == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT &&
+               border_color(half_black, true) == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+           "border: any other colour is a custom one where the device has them");
+    expect(border_color(half_black, false) == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK &&
+               border_color(faint, false) == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+           "border: without them a nearly clear black is transparent (it was opaque black, or white)");
+    const float near_white[4] = {0.9f, 0.95f, 1, 1}, dark[4] = {0.2f, 0.1f, 0.1f, 1};
+    expect(border_color(near_white, false) == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE &&
+               border_color(dark, false) == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+           "border: without them a dark colour is black and a light one white (any red, green or blue was white)");
+    const float odd[4] = {std::numeric_limits<float>::quiet_NaN(), 2, -1, 1};
+    expect(border_color(odd, true) == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT && border_color(odd, false) != VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+           "border: out-of-range and NaN channels are never taken for a standard colour");
+}
+
+// Polygon offset on the depth fallback (depth_bias_units): the console's 24-bit steps where the attachment is a float
+// one, its 16-bit ones scaled to 2^-24 steps; a real float depth and a UNORM attachment keep the game's constant.
+void test_depth_bias_units() {
+    expect(unorm_depth_bits(0x32) == 16 && unorm_depth_bits(0x33) == 24 && unorm_depth_bits(0x35) == 24 &&
+               unorm_depth_bits(0x34) == 0 && unorm_depth_bits(0x36) == 0 && unorm_depth_bits(0) == 0,
+           "depth bias: the console's UNORM depth formats and their bits");
+    DepthBiasUnits u = depth_bias_units(2.0f, 24, true, true);
+    expect(u.constant == 2.0f && u.force_unorm, "depth bias: a D24 fallback forces UNORM steps of 2^-24 where it can");
+    u = depth_bias_units(2.0f, 24, true, false);
+    expect(u.constant == 2.0f && !u.force_unorm, "depth bias: without the extension the format's own steps");
+    u = depth_bias_units(1.5f, 16, true, true);
+    expect(u.constant == 1.5f * 256.0f && u.force_unorm, "depth bias: 16-bit steps in 2^-24 ones");
+    u = depth_bias_units(3.0f, 0, true, true);
+    expect(u.constant == 3.0f && !u.force_unorm, "depth bias: the console's own float depth keeps float steps");
+    u = depth_bias_units(3.0f, 24, false, true);
+    expect(u.constant == 3.0f && !u.force_unorm, "depth bias: a real D24 attachment is left alone");
+    u = depth_bias_units(-4.0f, 24, true, true);
+    expect(u.constant == -4.0f && u.force_unorm, "depth bias: a negative offset keeps its sign");
 }
 
 // ---- 2. on a device -----------------------------------------------------------------------------------------------
@@ -270,6 +322,8 @@ int main() {
     test_block_space();
     test_upload_trim();
     test_sampler_cache();
+    test_border_color();
+    test_depth_bias_units();
     toad_test::OwnDevice dev;
     if (!dev.create(false)) {
         std::printf("memory_test: no Vulkan 1.3 device: the pool's own tests skipped (%d failure(s) before)\n", failures);

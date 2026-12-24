@@ -407,7 +407,7 @@ void Replayer::reap(Frame& f) {
     for (PoolBuffer& b : f.big_spare) memory_->destroy(b);
     f.big_spare = std::move(f.big);
     f.big.clear();
-    for (VkSampler sm : f.retired_samplers) vkDestroySampler(gpu_.device, sm, nullptr);
+    for (VkSampler sm : f.retired_samplers) destroy_sampler(sm);
     f.retired_samplers.clear();
     // The upload chunks a spike made go once the slot's recent uses have needed fewer (bounded.hpp).
     const size_t used_chunks = std::min(f.chunks.size(), f.chunk + (f.chunk_used ? 1 : 0));

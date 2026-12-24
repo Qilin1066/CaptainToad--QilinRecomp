@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 namespace nx::render::detail {
 
@@ -27,6 +28,8 @@ uint32_t DynamicCaps::commands() const {
 
 DynamicCaps dynamic_caps(const qilin::host::Gpu& g, bool allowed) {
     DynamicCaps c;
+    c.bias_unorm = g.depth_bias_unorm;
+    c.bias_exact = g.depth_bias_unorm && g.depth_bias_exact;
     if (!allowed) return c;
     c.blend = g.dynamic_blend;
     c.logic = g.dynamic_logic;
@@ -36,6 +39,23 @@ DynamicCaps dynamic_caps(const qilin::host::Gpu& g, bool allowed) {
     c.topology = g.dynamic_topology_unrestricted;
     c.vertex_input = g.dynamic_vertex_input;
     return c;
+}
+
+uint32_t unorm_depth_bits(uint32_t nvn_format) {
+    switch (nvn_format) {
+        case 0x32: return 16;           // DEPTH16
+        case 0x33: case 0x35: return 24;  // DEPTH24, DEPTH24_STENCIL8
+        default: return 0;
+    }
+}
+
+DepthBiasUnits depth_bias_units(float units, uint32_t guest_bits, bool host_float, bool force_unorm) {
+    DepthBiasUnits out;
+    out.constant = units;
+    if (!host_float || guest_bits == 0 || guest_bits > 24) return out;
+    out.constant = std::ldexp(units, int(24 - guest_bits));  // the console's step 2^-bits in steps of 2^-24
+    out.force_unorm = force_unorm;
+    return out;
 }
 
 uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v) {
@@ -50,8 +70,28 @@ uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v) {
     if (changed(v.scissor, o.scissor)) vkCmdSetScissor(cmd, 0, 1, &v.scissor);
     if (changed(v.line_width, o.line_width)) vkCmdSetLineWidth(cmd, v.line_width);
     if (all || differs(v.bias_constant, o.bias_constant) || differs(v.bias_clamp, o.bias_clamp) ||
-        differs(v.bias_slope, o.bias_slope))
-        ++n, vkCmdSetDepthBias(cmd, v.bias_constant, v.bias_clamp, v.bias_slope);
+        differs(v.bias_slope, o.bias_slope) || v.bias_unorm != o.bias_unorm) {
+        ++n;
+        if (caps_.bias_unorm) {
+            // The representation is given with each constant: forced UNORM steps for a fallback float attachment,
+            // the format's own otherwise (the console's float depth counts in float steps too).
+            VkDepthBiasRepresentationInfoEXT representation{};
+            representation.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+            representation.depthBiasRepresentation = v.bias_unorm
+                                                         ? VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT
+                                                         : VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+            representation.depthBiasExact = v.bias_unorm && caps_.bias_exact ? VK_TRUE : VK_FALSE;
+            VkDepthBiasInfoEXT info{};
+            info.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT;
+            info.pNext = &representation;
+            info.depthBiasConstantFactor = v.bias_constant;
+            info.depthBiasClamp = v.bias_clamp;
+            info.depthBiasSlopeFactor = v.bias_slope;
+            vkCmdSetDepthBias2EXT(cmd, &info);
+        } else {
+            vkCmdSetDepthBias(cmd, v.bias_constant, v.bias_clamp, v.bias_slope);
+        }
+    }
     if (changed(v.blend_constants, o.blend_constants)) vkCmdSetBlendConstants(cmd, v.blend_constants);
     static constexpr VkStencilFaceFlags kFace[2] = {VK_STENCIL_FACE_FRONT_BIT, VK_STENCIL_FACE_BACK_BIT};
     for (int f = 0; f < 2; ++f) {

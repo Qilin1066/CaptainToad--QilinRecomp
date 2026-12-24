@@ -963,7 +963,18 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     dv.scissor = scissor;
     dv.line_width = gpu_.wide_lines ? std::clamp(draw_.line_width, 1.0f, gpu_.max_line_width) : 1.0f;
     // (A clamp needs the device's depthBiasClamp: without it 0, no clamp, the only valid value.)
-    dv.bias_constant = draw_.depth_bias.units, dv.bias_clamp = gpu_.depth_bias_clamp ? draw_.depth_bias.clamp : 0.0f;
+    // The constant in the console's depth steps, where its 24-bit depth is a float attachment here too
+    // (depth_bias_units; forced UNORM steps where the device has VK_EXT_depth_bias_control).
+    const bool float_depth = depth && (pass_formats_[8] == VK_FORMAT_D32_SFLOAT || pass_formats_[8] == VK_FORMAT_D32_SFLOAT_S8_UINT);
+    const uint32_t guest_bits = depth ? unorm_depth_bits(pass_nvn_[8]) : 0;
+    const DepthBiasUnits bias = depth_bias_units(draw_.depth_bias.units, guest_bits, float_depth, dyn_.caps().bias_unorm);
+    if (float_depth && guest_bits && !dyn_.caps().bias_unorm && !bias_fallback_told_ && draw_.depth_bias.units != 0) {
+        bias_fallback_told_ = true;
+        std::fprintf(stderr, "render: the depth buffer is a float one here and the device has no "
+                             "VK_EXT_depth_bias_control: polygon offset is smaller than the console's nearer the camera\n");
+    }
+    dv.bias_constant = bias.constant, dv.bias_unorm = bias.force_unorm;
+    dv.bias_clamp = gpu_.depth_bias_clamp ? draw_.depth_bias.clamp : 0.0f;
     dv.bias_slope = draw_.depth_bias.factor;
     std::memcpy(dv.blend_constants, draw_.blend_color.rgba, sizeof dv.blend_constants);
     dv.compare_mask[0] = sf.value_mask, dv.compare_mask[1] = sb.value_mask;
@@ -972,6 +983,13 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     dv.cull = no_cull_ ? VkCullModeFlags(VK_CULL_MODE_NONE) : cull_mode(draw_.polygon.cull);
     dv.front_face = draw_.polygon.front_face == 1 ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     dv.topology = vt;
+    // Every translated vertex shader writes PointSize 1 (the shader pack's: built without the program point size),
+    // so NVN's SetPointSize isn't applied: said once if the game draws points of another size.
+    if (vt == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && draw_.point_size != 1.0f && !point_size_told_) {
+        point_size_told_ = true;
+        std::fprintf(stderr, "render: points of size %g drawn 1 pixel wide (the shaders write their size)\n",
+                     double(draw_.point_size));
+    }
     dv.depth_test = depth && ds.depth_test;
     dv.depth_write = depth && ds.depth_test && ds.depth_write;
     dv.depth_compare = compare(ds.depth_func);

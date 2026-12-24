@@ -26,11 +26,29 @@ struct DynamicCaps {
     bool clip = false;               // clip space depth -1..1 (VK_EXT_depth_clip_control's negativeOneToOne)
     bool topology = false;           // any topology with any pipeline (dynamicPrimitiveTopologyUnrestricted)
     bool vertex_input = false;       // the vertex attributes and bindings (VK_EXT_vertex_input_dynamic_state)
+    // VK_EXT_depth_bias_control's forced UNORM steps for a polygon offset (exact: exactly 2^-24). Not pipeline state:
+    // outside bits(), and on whether or not the other dynamic states are allowed.
+    bool bias_unorm = false, bias_exact = false;
     uint32_t bits() const;           // one bit each, in this order (the journal's header keeps them)
     uint32_t commands() const;       // the commands of a full set
 };
 // The device's (the host enabled them), unless `allowed` is false.
 DynamicCaps dynamic_caps(const qilin::host::Gpu& gpu, bool allowed);
+
+// The console's depth bits for an NVN depth format that is UNORM (DEPTH16: 16; DEPTH24, DEPTH24_STENCIL8: 24), else 0.
+uint32_t unorm_depth_bits(uint32_t nvn_format);
+
+// A polygon offset's constant as Vulkan takes it. The console counts it in steps of its depth format's 2^-bits
+// (`guest_bits`, unorm_depth_bits). Where that format falls back to a float one (`host_float`: D32_SFLOAT where the
+// device has no D24), Vulkan counts in steps that follow each primitive's largest depth exponent: 2^-24 in [0.5, 1),
+// half that below 0.5, and so on. With `force_unorm` (VK_EXT_depth_bias_control) the step is 2^-24 at every depth.
+// Either way the constant is scaled from the console's step to 2^-24: exact everywhere with the extension, and
+// without it exact for depths of 0.5 or more (most of a perspective scene) and smaller nearer the camera.
+struct DepthBiasUnits {
+    float constant = 0;
+    bool force_unorm = false;  // record it in VK_EXT_depth_bias_control's forced UNORM representation
+};
+DepthBiasUnits depth_bias_units(float units, uint32_t guest_bits, bool host_float, bool force_unorm);
 
 // The values, as Vulkan takes them. Value-initialized and compared as bytes (no padding: 4-byte members only).
 struct DynamicValues {
@@ -44,6 +62,7 @@ struct DynamicValues {
     uint32_t depth_test = 0, depth_write = 0, depth_compare = 0, bounds_test = 0, stencil_test = 0;
     uint32_t stencil_op[2][4]{};  // fail, pass, depth fail, compare; front, back
     uint32_t bias_enable = 0, discard = 0, restart = 0;
+    uint32_t bias_unorm = 0;  // the constant in forced UNORM steps (DepthBiasUnits; only with DynamicCaps::bias_unorm)
 
     // DynamicCaps' (recorded only with them).
     struct Blend {

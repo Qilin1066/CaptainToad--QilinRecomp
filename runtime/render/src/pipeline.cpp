@@ -154,6 +154,11 @@ void Replayer::draw_progress(GpuImage& img) {
 
 // ---- samplers and views -----------------------------------------------------------------------------------------
 
+void Replayer::destroy_sampler(VkSampler s) {
+    custom_border_samplers_.erase(s);
+    vkDestroySampler(gpu_.device, s, nullptr);
+}
+
 VkSampler Replayer::sampler(const SamplerDesc& d) {
     const float forced = inbox().anisotropy.load(std::memory_order_relaxed);
     auto ci = vk<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
@@ -184,9 +189,20 @@ VkSampler Replayer::sampler(const SamplerDesc& d) {
     if (m <= 1) ci.minLod = std::min(ci.minLod, 0.25f);
     const float maximum_lod = std::isfinite(d.max_lod) ? d.max_lod : VK_LOD_CLAMP_NONE;
     ci.maxLod = std::max(ci.minLod, m <= 1 ? 0.25f : maximum_lod);
-    const bool black = d.border[0] == 0 && d.border[1] == 0 && d.border[2] == 0;
-    ci.borderColor = black ? (d.border[3] == 0 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK)
-                           : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+    // The border colour: any the game sets where the device has custom border colours (and room for another such
+    // sampler), else the nearest of Vulkan's three (border_color). Only for a sampler that reads its border.
+    const bool reads_border = ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+                              ci.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+                              ci.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    const bool custom_room = reads_border && gpu_.custom_border_color &&
+                             custom_border_samplers_.size() < gpu_.max_custom_border_samplers;
+    ci.borderColor = border_color(d.border, custom_room);
+    auto custom = vk<VkSamplerCustomBorderColorCreateInfoEXT>(VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT);
+    const bool is_custom = ci.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+    if (is_custom) {
+        for (int k = 0; k < 4; ++k) custom.customBorderColor.float32[k] = d.border[k];
+        custom.format = VK_FORMAT_UNDEFINED;  // (customBorderColorWithoutFormat)
+    }
     // NVN's MIN and MAX reductions (min-max depth pyramids, for one): the texels' minimum or maximum, not their
     // weighted average, which every sampler used to give.
     auto reduction = vk<VkSamplerReductionModeCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO);
@@ -195,15 +211,17 @@ VkSampler Replayer::sampler(const SamplerDesc& d) {
         reduction.reductionMode = d.reduction == 1 ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX;
         ci.pNext = &reduction;
     }
-    const auto key = SamplerCache::key(ci, uint32_t(reduction.reductionMode));
+    if (is_custom) custom.pNext = ci.pNext, ci.pNext = &custom;
+    const auto key = SamplerCache::key(ci, uint32_t(reduction.reductionMode), is_custom ? d.border : nullptr);
     if (const VkSampler found = samplers_.find(key)) return found;
     VkSampler s = VK_NULL_HANDLE;
     check(vkCreateSampler(gpu_.device, &ci, nullptr, &s), "vkCreateSampler");
+    if (is_custom) custom_border_samplers_.insert(s);
     // What the cache evicts may be in this frame's descriptor sets (and those of frames before it): destroyed with
     // the frame. Without a frame (the first samplers, before any work) there is nothing to evict.
     if (const VkSampler e = samplers_.add(key, s, dummy_sampler_)) {
         if (cur_) cur_->retired_samplers.push_back(e);
-        else vkDestroySampler(gpu_.device, e, nullptr);
+        else destroy_sampler(e);
     }
     return s;
 }
@@ -458,6 +476,7 @@ void Replayer::destroy_pipeline_objects() {
     clear_pipelines_.clear();
     samplers_.each([&](VkSampler s) { vkDestroySampler(dev, s, nullptr); });
     samplers_.clear();
+    custom_border_samplers_.clear();
     dummy_sampler_ = VK_NULL_HANDLE;
     for (auto& [k, v] : dummy_views_) vkDestroyImageView(dev, v, nullptr);
     dummy_views_.clear();

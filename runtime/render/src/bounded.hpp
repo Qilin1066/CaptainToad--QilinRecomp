@@ -33,19 +33,42 @@ struct UploadTrim {
     }
 };
 
+// A sampler's border colour (NVN's RGBA floats) as Vulkan takes it. One of Vulkan's three where it is exactly that
+// colour; else VK_BORDER_COLOR_FLOAT_CUSTOM_EXT where `custom` (the device has VK_EXT_custom_border_color and room for
+// another such sampler); else the nearest of the three (each channel clamped to [0, 1], NaN taken as 0). Only black
+// and white used to be chosen: any colour with red, green or blue in it became opaque white, and a black of any alpha
+// but 0 opaque black.
+inline VkBorderColor border_color(const float rgba[4], bool custom) {
+    static constexpr float kStandard[3][4] = {{0, 0, 0, 0}, {0, 0, 0, 1}, {1, 1, 1, 1}};
+    static constexpr VkBorderColor kColor[3] = {VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+                                                VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE};
+    float c[4];
+    for (int k = 0; k < 4; ++k) c[k] = rgba[k] > 0.0f ? std::min(rgba[k], 1.0f) : 0.0f;  // (NaN fails the test: 0)
+    int best = 0;
+    float best_distance = 1e9f;
+    for (int s = 0; s < 3; ++s) {
+        float distance = 0;
+        for (int k = 0; k < 4; ++k) distance += (c[k] - kStandard[s][k]) * (c[k] - kStandard[s][k]);
+        if (distance == 0 && rgba[0] == c[0] && rgba[1] == c[1] && rgba[2] == c[2] && rgba[3] == c[3]) return kColor[s];
+        if (distance < best_distance) best = s, best_distance = distance;
+    }
+    return custom ? VK_BORDER_COLOR_FLOAT_CUSTOM_EXT : kColor[best];
+}
+
 // Keep frequently used samplers and the stand-in. Evicted handles remain alive
 // until the renderer reaps the frame that could still use them.
 class SamplerCache {
 public:
-    using Key = std::array<uint32_t, 13>;
+    using Key = std::array<uint32_t, 17>;
     static constexpr size_t kLimit = 1024;
     explicit SamplerCache(size_t limit = kLimit) : limit_(std::max<size_t>(limit, 2)) {}
     SamplerCache(const SamplerCache&) = delete;
     SamplerCache& operator=(const SamplerCache&) = delete;
 
     // Only the Vulkan state used by our samplers is included.
-    // (`reduction`: VkSamplerReductionMode chained to it, 0 for the default weighted average.)
-    static Key key(const VkSamplerCreateInfo& ci, uint32_t reduction = 0) {
+    // (`reduction`: VkSamplerReductionMode chained to it, 0 for the default weighted average. `custom`: the colour of
+    // a VK_BORDER_COLOR_FLOAT_CUSTOM_EXT border.)
+    static Key key(const VkSamplerCreateInfo& ci, uint32_t reduction = 0, const float* custom = nullptr) {
         const auto bits = [](float value) { return value == 0.0f ? 0u : std::bit_cast<uint32_t>(value); };
         const bool border = ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
                             ci.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
@@ -54,7 +77,9 @@ public:
                 uint32_t(ci.addressModeU), uint32_t(ci.addressModeV), uint32_t(ci.addressModeW),
                 bits(ci.mipLodBias), ci.anisotropyEnable ? bits(ci.maxAnisotropy) : 0u,
                 ci.compareEnable ? uint32_t(ci.compareOp) + 1u : 0u, bits(ci.minLod), bits(ci.maxLod),
-                border ? uint32_t(ci.borderColor) : 0u, reduction};
+                border ? uint32_t(ci.borderColor) : 0u, reduction,
+                border && custom ? bits(custom[0]) : 0u, border && custom ? bits(custom[1]) : 0u,
+                border && custom ? bits(custom[2]) : 0u, border && custom ? bits(custom[3]) : 0u};
     }
 
     VkSampler find(const Key& k) {

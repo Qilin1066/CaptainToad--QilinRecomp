@@ -442,6 +442,7 @@ private:
     VkPipeline graphics_pipeline(Program& p, const PipelineKey& key, bool& building, bool must = false);
     VkPipeline compute_pipeline(Program& p);
     VkSampler sampler(const SamplerDesc& d);
+    void destroy_sampler(VkSampler s);  // (and counts a custom border colour's out)
     VkImageView sample_view(Texture& t, const TextureView& view, uint32_t sampler_type, bool storage);
     VkImageView dummy_view(uint32_t sampler_type, bool storage);
     void make_builtins();
@@ -466,6 +467,8 @@ private:
     std::array<bool, 9> pass_has_{};  // colour slots 0..7 and depth in the open pass
     std::array<VkFormat, 9> pass_formats_{};
     std::array<uint32_t, 9> pass_nvn_{};  // the targets' NVN formats (the pipeline manifest's)
+    bool point_size_told_ = false;     // the log told once: a point draw whose size isn't applied
+    bool bias_fallback_told_ = false;  // the log told once: polygon offset on a float depth buffer without depth bias control
     VkSampleCountFlagBits pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
     bool pass_volume_ = false;  // the open pass draws into a 3D texture's slices (drawn once: its draws wait)
     Rect scissor_{0, 0, UINT32_MAX, UINT32_MAX};
@@ -581,6 +584,8 @@ private:
     std::unique_ptr<PipelineStore> store_;
     DynamicStates dyn_;
     SamplerCache samplers_;  // by desc and anisotropy override
+    // The samplers alive (cached or retired) with a custom border colour: at most Gpu::max_custom_border_samplers.
+    std::set<VkSampler> custom_border_samplers_;
     struct PoolEntry {
         TextureId texture = 0;
         TextureView view;

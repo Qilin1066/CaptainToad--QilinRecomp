@@ -477,6 +477,46 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             }
         }
     }
+    // Optional: polygon offset in the console's 24-bit depth steps on a float depth attachment (see
+    // Gpu::depth_bias_unorm).
+    VkPhysicalDeviceDepthBiasControlFeaturesEXT fbias{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
+    if (!turned_off("QILIN_NO_DEPTH_BIAS_CONTROL") && has_extension(selected_extensions, VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME)) {
+        VkPhysicalDeviceDepthBiasControlFeaturesEXT have_bias{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have_bias};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        if (have_bias.depthBiasControl && have_bias.leastRepresentableValueForceUnormRepresentation) {
+            g.depth_bias_unorm = true;
+            g.depth_bias_exact = have_bias.depthBiasExact == VK_TRUE;
+            fbias.depthBiasControl = VK_TRUE;
+            fbias.leastRepresentableValueForceUnormRepresentation = VK_TRUE;
+            fbias.depthBiasExact = have_bias.depthBiasExact;
+            dext.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
+            fbias.pNext = f13.pNext;
+            f13.pNext = &fbias;
+        }
+    }
+    // Optional: samplers with any border colour (see Gpu::custom_border_color). Without a format: the renderer's
+    // samplers aren't made for one image.
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT fborder{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+    if (!turned_off("QILIN_NO_CUSTOM_BORDER") && has_extension(selected_extensions, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME)) {
+        VkPhysicalDeviceCustomBorderColorFeaturesEXT have_border{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have_border};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        VkPhysicalDeviceCustomBorderColorPropertiesEXT border_props{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &border_props};
+        vkGetPhysicalDeviceProperties2(g.physical, &p2);
+        if (have_border.customBorderColors && have_border.customBorderColorWithoutFormat &&
+            border_props.maxCustomBorderColorSamplers > 0) {
+            g.custom_border_color = true;
+            g.max_custom_border_samplers = border_props.maxCustomBorderColorSamplers;
+            fborder.customBorderColors = VK_TRUE;
+            fborder.customBorderColorWithoutFormat = VK_TRUE;
+            dext.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
+            fborder.pNext = f13.pNext;
+            f13.pNext = &fborder;
+        }
+    }
 #if defined(__APPLE__)
     if (has_extension(selected_extensions, "VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
 #endif
