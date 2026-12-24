@@ -11,6 +11,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Keep reading the game's files while a save is written: a commit's copy and syncs, and a file's sync, no longer hold every other thread's reads (its loads and streamed sound) until they are done.
+- Save the pipeline cache, and let a save being committed finish, when the game ends the process itself, as closing the window does.
+- Write one report when two threads stop at the same moment, not the second one's after the first.
 - Play the aux effects' returns (the reverb) in every audio frame again: the game now reads and writes a whole frame of every channel, where only a quarter came back.
 - Show only the part of the window the game crops to, and convert integer-to-float vertex formats to floats on every GPU (also those without scaled vertex formats, such as Metal's).
 - Write the GPU timestamps the game asks for, so its frame meters read real times.

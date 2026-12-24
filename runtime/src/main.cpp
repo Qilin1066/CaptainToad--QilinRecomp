@@ -96,6 +96,7 @@ extern const nx::ModuleInfo nx_module_sdk;
 namespace nx {
 
 void set_log_file(const std::string& path);
+bool fs_hold_for_exit(int ms);  // hle_fs.cpp
 #if !defined(_WIN32)
 const char* fault_log_path();
 #endif
@@ -218,6 +219,19 @@ void nn_main(CPU& c) {
 
 // longjmp(buf, val): unwinds the host stack to the recompiled function that called setjmp on buf.
 void long_jmp(CPU& c) { throw LongJmp{c.x[0], uint32_t(c.x[1])}; }
+
+// The game's own end (svcExitProcess, nn::init::Start returning), before exit_process: what the window's close
+// does on its way out (host_loop.cpp), which this path used to skip, losing the pipelines made since the last save
+// and cutting short a save being committed.
+void guest_exit_cleanup() {
+#if TOAD_AUDIO
+    audio::hle::finish_capture();
+#endif
+    if (!fs_hold_for_exit(3000)) log("exit: a file call of the game's was still going after 3 s: leaving without it");
+#if TOAD_RENDER
+    render::save_pipelines();
+#endif
+}
 
 void process_return(CPU&) {
     log("nn::init::Start returned");
@@ -2351,8 +2365,8 @@ static int game_main(int argc, char** argv) {
     }
 #if TOAD_AUDIO
     if (!capture_path.empty()) nx::audio::hle::set_capture_path(std::move(capture_path));
-    nx::plat::set_guest_exit_cleanup(nx::audio::hle::finish_capture);
 #endif
+    nx::plat::set_guest_exit_cleanup(nx::guest_exit_cleanup);
     // The guest runs on a thread of its own with a large stack: recompiled calls nest as deeply as the game's.
     const auto start = [] { nx::plat::start_thread(nx::boot, nullptr, 256ull << 20); };
 #if TOAD_HAS_HOST

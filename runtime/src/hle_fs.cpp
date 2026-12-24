@@ -92,6 +92,11 @@ struct Dir {
 };
 
 std::timed_mutex g_lock;
+// The writers' turn, taken before g_lock by every call that changes a writable mount (create, delete, rename, write,
+// flush, size, close, the save's mounts and its commit). A commit, a write and a flush hold this one alone through
+// their disk work (a commit's copies and syncs, a file's sync: 8-145 ms each on a hard disk), so the game's reads,
+// its streamed sound and its loads among them, aren't stopped behind a save; they need only g_lock.
+std::timed_mutex g_write_lock;
 std::map<std::string, Mount> g_mounts;
 std::unordered_map<uint64_t, File> g_files;
 std::unordered_map<uint64_t, Dir> g_dirs;
@@ -185,6 +190,7 @@ NX_HLE("_ZN2nn2fs8MountRomEPKcPvm", mount_rom);
 
 // Makes the (empty) save data if there's none, after finishing or dropping a commit a crash cut short.
 void ensure_save_data(CPU& c) {
+    const std::lock_guard wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     std::error_code ec;
     stdfs::create_directories(data_root(), ec);
@@ -211,6 +217,7 @@ void mount_save_data(CPU& c) {
         c.x[0] = kPathNotFound;
         return;
     }
+    const std::lock_guard wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     if (g_mounts.contains(name)) {
         c.x[0] = kMountNameAlreadyExists;
@@ -239,7 +246,8 @@ NX_HLE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", mount_save_data);
 // The working copy becomes the committed save, in one step (commit.hpp). Files still open for writing are taken
 // as they are now (the console refuses the commit; the game closes its file first).
 void commit_save_data(CPU& c) {
-    std::lock_guard lk(g_lock);
+    const std::lock_guard wk(g_write_lock);  // (held to the end: no write, delete or unmount meanwhile)
+    std::unique_lock lk(g_lock);
     auto it = g_mounts.find(str(c.x[0]));
     if (it == g_mounts.end()) {
         c.x[0] = kTargetNotFound;
@@ -267,6 +275,8 @@ void commit_save_data(CPU& c) {
             c.x[0] = write_error(e);
             return;
         }
+    // The copy and its syncs without g_lock: other threads' reads go on (the writers wait for g_write_lock).
+    lk.unlock();
     std::string error;
     const bool ok = save::commit(data_root(), error);
     if (!error.empty()) log("fs: CommitSaveData(%s): %s", str(c.x[0]), error.c_str());
@@ -290,6 +300,7 @@ NX_HLE("_ZN2nn2fs17MountAddOnContentEPKciPvm", mount_aoc);
 
 // The save's working copy goes with its last mount: what wasn't committed is dropped.
 void unmount(CPU& c) {
+    const std::lock_guard wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     auto it = g_mounts.find(str(c.x[0]));
     if (it == g_mounts.end()) return;
@@ -364,6 +375,7 @@ NX_HLE("_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", get_free_space_size);
 NX_HLE("_ZN2nn2fs17GetTotalSpaceSizeEPlPKc", get_total_space_size);
 
 void create_file(CPU& c) {
+    const std::lock_guard wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     auto p = resolve(str(c.x[0]));
     if (!p) {
@@ -413,6 +425,7 @@ void create_file(CPU& c) {
 NX_HLE("_ZN2nn2fs10CreateFileEPKcl", create_file);
 
 void delete_file(CPU& c) {
+    const std::lock_guard wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     auto p = resolve(str(c.x[0]));
     std::error_code ec;
@@ -427,6 +440,7 @@ void delete_file(CPU& c) {
 NX_HLE("_ZN2nn2fs10DeleteFileEPKc", delete_file);
 
 void create_directory(CPU& c) {
+    const std::lock_guard wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     auto p = resolve(str(c.x[0]));
     std::error_code ec;
@@ -443,6 +457,7 @@ void create_directory(CPU& c) {
 NX_HLE("_ZN2nn2fs15CreateDirectoryEPKc", create_directory);
 
 void delete_directory(CPU& c) {
+    const std::lock_guard wk(g_write_lock);  // (before g_lock)
     const std::lock_guard lk(g_lock);
     const auto p = resolve(str(c.x[0]));
     std::error_code ec;
@@ -466,6 +481,7 @@ void delete_directory(CPU& c) {
 NX_HLE("_ZN2nn2fs15DeleteDirectoryEPKc", delete_directory);
 
 void rename_entry(CPU& c, stdfs::file_type type) {
+    const std::lock_guard wk(g_write_lock);  // (before g_lock)
     const std::lock_guard lk(g_lock);
     const auto source = resolve(str(c.x[0]));
     const auto target = resolve(str(c.x[1]));
@@ -551,6 +567,7 @@ void open_file(CPU& c) {
 NX_HLE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", open_file);
 
 void close_file(CPU& c) {
+    const std::lock_guard wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     if (File* f = file(c.x[0])) {
         // Its last writes, said now: a closed file isn't among those a commit checks.
@@ -631,7 +648,8 @@ NX_HLE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", read_file);
 // WriteFile(FileHandle, int64 offset, const void* buffer, size_t size, const WriteOption&): bit 0 of the option
 // flushes.
 void write_file(CPU& c) {
-    std::lock_guard lk(g_lock);
+    const std::lock_guard wk(g_write_lock);  // (before g_lock)
+    std::unique_lock lk(g_lock);
     File* f = file(c.x[0]);
     if (!f || !(f->mode & 2)) {
         c.x[0] = kUnsupportedOperation;
@@ -657,31 +675,53 @@ void write_file(CPU& c) {
             std::fwrite(reinterpret_cast<const void*>(c.x[2]), 1, c.x[3], f->f.get()) != c.x[3])
             e = errno ? errno : EIO;
     }
-    if (!e) e = flush_error(f->f.get(), c.x[4] && (ld<uint32_t>(c.x[4]) & 1));
+    // The file and its name kept: with the flush option the sync is made without g_lock (reads go on), and the
+    // table may change meanwhile (another thread's open), so `f` isn't used after it.
+    const std::shared_ptr<FILE> kept = f->f;
+    const std::string guest = f->guest;
+    if (!e) {
+        if (c.x[4] && (ld<uint32_t>(c.x[4]) & 1)) {
+            lk.unlock();
+            e = flush_error(kept.get(), true);
+            lk.lock();
+        } else {
+            e = flush_error(kept.get());
+        }
+    }
     if (e) {
-        remember_failed_write(f->guest, e);
-        log("fs: WriteFile(%s, %llu bytes at %lld): %s", f->guest.c_str(), static_cast<unsigned long long>(c.x[3]),
+        remember_failed_write(guest, e);
+        log("fs: WriteFile(%s, %llu bytes at %lld): %s", guest.c_str(), static_cast<unsigned long long>(c.x[3]),
             static_cast<long long>(c.x[1]), std::strerror(e));
         c.x[0] = write_error(e);
         return;
     }
     // The whole file written again (from 0 to its end): what an earlier failed write left half done is replaced.
-    if (c.x[1] == 0 && int64_t(c.x[3]) >= plat::file_size(f->f.get())) forget_failed_write(f->guest);
+    if (c.x[1] == 0 && int64_t(c.x[3]) >= plat::file_size(kept.get())) forget_failed_write(guest);
     c.x[0] = 0;
 }
 NX_HLE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", write_file);
 
 void flush_file(CPU& c) {
-    std::lock_guard lk(g_lock);
+    const std::lock_guard wk(g_write_lock);  // (before g_lock)
+    std::unique_lock lk(g_lock);
     File* f = file(c.x[0]);
     if (!f) {
         c.x[0] = kTargetNotFound;
         return;
     }
-    const int e = (f->mode & 2) ? flush_error(f->f.get(), true) : 0;
+    if (!(f->mode & 2)) {
+        c.x[0] = 0;
+        return;
+    }
+    // The sync without g_lock, as a write's (reads go on); the file and its name kept for after it.
+    const std::shared_ptr<FILE> kept = f->f;
+    const std::string guest = f->guest;
+    lk.unlock();
+    const int e = flush_error(kept.get(), true);
+    lk.lock();
     if (e) {
-        remember_failed_write(f->guest, e);
-        log("fs: FlushFile(%s): %s", f->guest.c_str(), std::strerror(e));
+        remember_failed_write(guest, e);
+        log("fs: FlushFile(%s): %s", guest.c_str(), std::strerror(e));
     }
     c.x[0] = e ? write_error(e) : 0;
 }
@@ -714,6 +754,7 @@ void get_file_size(CPU& c) {
 NX_HLE("_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", get_file_size);
 
 void set_file_size(CPU& c) {
+    const std::lock_guard wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     File* f = file(c.x[0]);
     if (!f || !(f->mode & 2)) {
@@ -848,14 +889,20 @@ NX_HLE("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", close_directory);
 // right after the game began a save doesn't cut it (the commit is safe either way, but cut short it is dropped and
 // the save before it kept). False when it didn't end in time. The lock is left free: the game's threads go on.
 bool fs_wait_idle(int ms) {
+    // A commit or a sync holds only g_write_lock through its disk work: both are waited for, in their order.
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(ms, 0));
+    std::unique_lock writers(g_write_lock, std::defer_lock);
+    if (!writers.try_lock_until(until)) return false;
     std::unique_lock lock(g_lock, std::defer_lock);
-    return lock.try_lock_for(std::chrono::milliseconds(std::max(ms, 0)));
+    return lock.try_lock_until(until);
 }
 
 // fs_wait_idle for the way out: the lock is kept (never let go: the program ends with _Exit), so that no save begins
 // in the moment between the wait and the end and is cut short there.
 bool fs_hold_for_exit(int ms) {
-    return g_lock.try_lock_for(std::chrono::milliseconds(std::max(ms, 0)));
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(ms, 0));
+    if (!g_write_lock.try_lock_until(until)) return false;
+    return g_lock.try_lock_until(until);
 }
 
 // Add-on content installed, as nn::aoc indexes it, for hle_system.cpp.

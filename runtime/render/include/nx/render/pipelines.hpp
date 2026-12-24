@@ -126,6 +126,9 @@ struct PipelineStats {
 PipelineStats pipeline_stats();
 // Waits until no pipeline is queued or building, the prebuild included (tests and benchmarks). Main thread.
 void wait_pipelines();
+// Writes the attached store's pipelines.keys and driver cache now, as detach() does (an end of the process that
+// doesn't come through the window's close: the game's own svcExitProcess). Nothing when detached. Any thread.
+void save_pipelines();
 
 // Building ahead at start: done of total jobs, while running. Any thread.
 struct PipelinePrebuild {

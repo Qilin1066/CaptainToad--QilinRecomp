@@ -177,6 +177,11 @@ void flush_log() {
 }
 
 void fatal(const char* fmt, ...) {
+    // One report: the first thread to stop holds this until the process ends. Let go, a second thread stopping at
+    // the same moment wrote its FATAL and build lines after the first's, and the log no longer said which stop was
+    // the cause. The same thread coming back (a stop on the way out) goes on.
+    static std::recursive_mutex reporting;
+    reporting.lock();
     char buf[2048];
     va_list ap;
     va_start(ap, fmt);

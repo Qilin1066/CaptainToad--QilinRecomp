@@ -1003,6 +1003,11 @@ void wait_pipelines() {
     if (detail::g_attached) detail::g_attached->wait_idle();
 }
 
+void save_pipelines() {
+    std::lock_guard lock(detail::g_attached_lock);
+    if (detail::g_attached) detail::g_attached->save_now();  // (under its save lock: the saver thread's turn first)
+}
+
 PipelinePrebuild pipeline_prebuild() {
     std::lock_guard lock(detail::g_attached_lock);
     return detail::g_attached ? detail::g_attached->prebuild_progress() : PipelinePrebuild{};
