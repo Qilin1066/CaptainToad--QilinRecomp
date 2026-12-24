@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Keep reading the game's own files (its RomFS and add-on content) while a save is mounted, written or dropped: each read-only mount has its own lock, so loads and streamed sound no longer wait on save work.
 - Keep the picture going when the settings are saved (F3, full screen, closing the settings menu): the file is written on a thread of its own, not the one that presents.
 - Keep the game's reads going while another thread opens, lists or closes a game file: the host's open (a cold disk, a virus scanner looking first) no longer holds every other read, streamed sound among them.
 - Save the pipeline cache and the log when the app goes to the background on iPad, where it may be ended without another word.

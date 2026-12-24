@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <chrono>
+#include <future>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -32,6 +34,7 @@ namespace fs = std::filesystem;
 
 namespace nx {
 bool fs_wait_idle(int ms);  // hle_fs.cpp
+bool fs_hold_for_exit(int ms);
 }
 
 namespace {
@@ -648,6 +651,42 @@ int real(const fs::path& folder) {
 
 }  // namespace
 
+// The RomFS's and add-on content's files and folders don't wait for the save's locks: with both held (as through a
+// save's mount, its writes and its working copy's removal; fs_hold_for_exit keeps them to the end), a read-only
+// mount is mounted, its file opened, measured, read and closed, its folder listed, and the mount let go. Last: the
+// locks are never let go.
+void read_only_beside_writers(const fs::path& root) {
+    write(root / "romfs" / "ObjectData" / "Held.szs", "held");
+    nx::process().romfs = qilin::utf8_path(root / "romfs");
+    check(nx::fs_hold_for_exit(1000), "held: the save's locks taken");
+    auto work = std::async(std::launch::async, [] {
+        std::vector<uint8_t> cache(0x1000);
+        bool ok = hle("_ZN2nn2fs8MountRomEPKcPvm", {addr("heldrom"), addr(cache.data()), cache.size()}) == 0;
+        ok = ok && read_file("heldrom:/ObjectData/Held.szs") == "held";
+        const std::vector<std::string> names = list_dir("heldrom:/ObjectData");
+        ok = ok && std::find(names.begin(), names.end(), "Held.szs") != names.end();
+        uint64_t handle = 0;
+        ok = ok && hle(kOpen, {addr(&handle), addr("heldrom:/ObjectData/Held.szs"), 1}) == 0 && (handle >> 32) != 0;
+        ok = ok && hle(kFlush, {handle}) == 0;  // (nothing to flush, as before)
+        uint64_t written_handle = handle;
+        const char byte = 'x';
+        const uint32_t option = 0;
+        ok = ok && hle(kWrite, {written_handle, 0, addr(&byte), 1, addr(&option)}) == kUnsupportedOperation;
+        const int64_t big = 8;
+        ok = ok && hle(kSetSize, {written_handle, uint64_t(big)}) == kUnsupportedOperation;
+        hle(kClose, {handle});
+        int64_t size = 0;
+        ok = ok && hle(kSize, {addr(&size), handle}) == kTargetNotFound;  // closed
+        return ok;  // (an unmount is a writer's call: it waits for the locks, so it isn't made here)
+    });
+    if (work.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+        std::fprintf(stderr, "FAIL: held: a RomFS call waited for the save's locks\n");
+        std::fflush(stderr);
+        std::_Exit(1);  // (the thread is stuck on a lock never let go)
+    }
+    check(work.get(), "held: the RomFS's open, size, read, listing, flush and refused write went on");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--real") == 0) return real(qilin::native_path(argv[2]));
     std::error_code ec;
@@ -659,6 +698,7 @@ int main(int argc, char** argv) {
     positional_reads(root / "read-test.bin");
     synthetic(root);
     saves(root);
+    read_only_beside_writers(root);
     fs::remove_all(root, ec);
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
