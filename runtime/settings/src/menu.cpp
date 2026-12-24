@@ -432,6 +432,9 @@ void Menu::follow_scale() {
 
 void Menu::tick() {
     if (!ok_) return;
+    // SDL's ImGui backend shows the cursor again at every NewFrame: not while it is hidden for resting.
+    if (display_.cursor_hidden()) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    else ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
     poll_settings_write(false);
     poll_save_file();
     if (save_action_.valid() && save_action_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)

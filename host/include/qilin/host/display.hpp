@@ -83,6 +83,8 @@ public:
     // with; all unknown with none.
     std::array<FaceLabel, 4> face_labels() const;
     bool focused() const;
+    // The mouse cursor hidden after three idle seconds over this window; the mouse brings it back.
+    bool cursor_hidden() const;
     // A focus loss during the last poll, including a loss followed by an immediate regain.
     bool focus_interrupted() const;
     // iPadOS and iOS: the app isn't in front (the system's "will enter the

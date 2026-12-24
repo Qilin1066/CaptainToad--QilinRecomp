@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Hide the mouse cursor after three seconds without the mouse over the game's window; it comes back when the mouse moves, clicks or scrolls, or leaves the window.
 - Keep reading save files while a save is written: a save file opened only to read is opened, measured and read without waiting for another thread's save writes, creates, renames or mount.
 - Draw decals and other polygon-offset surfaces as far forward as on the console on GPUs without a 24-bit depth buffer (AMD): where the driver has `VK_EXT_depth_bias_control` the offset is counted in the console's 24-bit steps at every depth; without it, the log says once that near surfaces get less.
 - Draw texture borders in the colour the game sets: any colour where the driver has `VK_EXT_custom_border_color`, otherwise the nearest of black, clear and white (a grey or coloured border was white, a half-clear black opaque).
