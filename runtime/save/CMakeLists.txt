@@ -30,7 +30,7 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
         ${PROJECT_SOURCE_DIR}/runtime/src/hle_fs.cpp ${PROJECT_SOURCE_DIR}/runtime/src/hle_system.cpp
         ${PROJECT_SOURCE_DIR}/runtime/src/platform.cpp)
     target_include_directories(toad_aoc_test PRIVATE ${PROJECT_SOURCE_DIR}/runtime/src ${PROJECT_SOURCE_DIR}/runtime/include)
-    target_link_libraries(toad_aoc_test PRIVATE toad_save qilin_paths qilin_warnings)
+    target_link_libraries(toad_aoc_test PRIVATE toad_save qilin_paths qilin_rt qilin_warnings)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT APPLE)
         target_compile_options(toad_aoc_test PRIVATE -mcx16)
     endif()

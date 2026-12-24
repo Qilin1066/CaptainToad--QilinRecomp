@@ -622,7 +622,7 @@ void test_selected_file(const fs::path& root) {
         check(keep_start_backup(history, 2).backup.empty() && automatic() == 1, "an unchanged save isn't copied again");
         const auto named = backup_current_save(history, "Mine");
         for (int k = 2; k < 6; ++k) {
-            write(save_folder(history) / kSaveFile, game_data(k));
+            write(save_folder(history) / kSaveFile, game_data(uint8_t(k)));
             check(keep_start_backup(history, 2).ok, "a changed save is copied");
         }
         check(automatic() == 2 && named.ok && read(named.backup / kSaveFile) == game_data(1),
