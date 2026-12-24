@@ -4,6 +4,9 @@
 #include "qilin/rt/options.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <exception>
+#include <future>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -13,6 +16,7 @@
 #include <optional>
 #include <set>
 #include <system_error>
+#include <utility>
 
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
@@ -830,6 +834,51 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     if (text.size() > qilin::settings_io::max_settings_bytes) return false;
     return qilin::rt::write_file_atomically(settings_file(folder), text);
 }
+
+SettingsWriter::SettingsWriter(std::filesystem::path folder, Save save)
+    : folder_(std::move(folder)), save_(std::move(save)) {}
+
+SettingsWriter::~SettingsWriter() {
+    if (going_.valid()) going_.wait();
+}
+
+void SettingsWriter::write(const Settings& s) {
+    if (going_.valid()) next_ = s;
+    else begin(s);
+}
+
+void SettingsWriter::begin(Settings s) {
+    writing_ = s;
+    try {
+        going_ = std::async(std::launch::async, [save = save_, folder = folder_, settings = std::move(s)] {
+            return save(folder, settings);
+        });
+    } catch (const std::system_error&) {  // no thread to be had: written here, as before
+        std::promise<bool> now;
+        now.set_value(save_(folder_, writing_));
+        going_ = now.get_future();
+    }
+}
+
+std::optional<SettingsWriter::Done> SettingsWriter::poll(bool wait) {
+    if (!going_.valid()) return std::nullopt;
+    if (!wait && going_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return std::nullopt;
+    bool ok = false;
+    try {
+        ok = going_.get();
+    } catch (const std::exception&) {  // (a failed allocation in the write)
+        ok = false;
+    }
+    Done done{writing_, ok};
+    if (next_) {
+        Settings s = std::move(*next_);
+        next_.reset();
+        begin(std::move(s));
+    }
+    return done;
+}
+
+bool SettingsWriter::busy() const { return going_.valid() || next_.has_value(); }
 
 Loaded load_settings(const std::filesystem::path& folder) {
     Loaded r;

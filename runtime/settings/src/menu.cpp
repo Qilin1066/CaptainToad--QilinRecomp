@@ -132,7 +132,8 @@ void apply_to_display(host::Display& display, const Settings& s) {
 Menu::Menu(host::Display& display, Settings& base, const Overrides& overrides, std::filesystem::path folder, Game game,
            bool writable)
     : display_(display), s_(base), overrides_(overrides), folder_(std::move(folder)), game_(std::move(game)),
-      writable_(writable), started_(effective(base, overrides)), last_applied_(started_), last_edit_(base), last_saved_(base) {
+      writable_(writable), started_(effective(base, overrides)), last_applied_(started_), last_edit_(base), last_saved_(base),
+      last_asked_(base), writer_(folder_) {
     auto* window = static_cast<SDL_Window*>(display.sdl_window());
     if (!window) return;
     IMGUI_CHECKVERSION();
@@ -220,19 +221,30 @@ bool Menu::take_controls_changed() {
     return was;
 }
 
+// Written by the writer's thread: this one draws and presents the game's pictures.
 void Menu::save() {
-    if (!writable_ || s_ == last_saved_) return;
-    if (save_settings(folder_, s_)) {
-        last_saved_ = s_;
-        return;
+    if (!writable_ || s_ == last_asked_) return;
+    last_asked_ = s_;
+    writer_.write(s_);
+}
+
+void Menu::poll_settings_write(bool wait) {
+    while (const auto done = writer_.poll(wait)) {
+        if (done->ok) {
+            last_saved_ = done->settings;
+        } else {
+            last_asked_ = last_saved_;  // (the next save tries again)
+            const std::string where = qilin::utf8_path(settings_file(folder_));
+            std::fprintf(stderr, "the settings can't be saved to %s\n", where.c_str());
+            notify("Settings couldn't be saved to " + where + ". Reopen and close settings to retry.");
+        }
+        if (!wait) break;
     }
-    const std::string where = qilin::utf8_path(settings_file(folder_));
-    std::fprintf(stderr, "the settings can't be saved to %s\n", where.c_str());
-    notify("Settings couldn't be saved to " + where + ". Reopen and close settings to retry.");
 }
 
 void Menu::finish() {
     save();
+    poll_settings_write(true);  // the program ends next: the writes are waited for
     poll_save_file();
     if (save_action_.valid()) finish_import();
 }
@@ -420,6 +432,7 @@ void Menu::follow_scale() {
 
 void Menu::tick() {
     if (!ok_) return;
+    poll_settings_write(false);
     poll_save_file();
     if (save_action_.valid() && save_action_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
         finish_import();

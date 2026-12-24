@@ -57,6 +57,9 @@
 #endif
 #endif
 
+#if TOAD_RENDER
+#include <nx/render/pipelines.hpp>
+#endif
 #if TOAD_REPLAY && TOAD_RENDER
 #include <nx/render/pipelines.hpp>
 #endif
@@ -572,8 +575,20 @@ void host_loop(const HostOptions& options) {
             report_screenshot(std::string("Could not save screenshot. ") + error.what());
         }
     };
+    bool was_background = false;
     while (display.poll()) {
         bool menu_open = false;
+        // Sent to the background (iPadOS), the app may be ended there without another word: the pipelines made since
+        // the cache's last save (up to 20 s of them) and the log's last lines are written as it goes.
+        if (const bool background = display.in_background(); background != was_background) {
+            was_background = background;
+            if (background) {
+#if TOAD_RENDER
+                render::save_pipelines();
+#endif
+                flush_log();
+            }
+        }
 #if TOAD_SETTINGS_MENU
         if (menu && menu->ok()) {
             menu->tick();

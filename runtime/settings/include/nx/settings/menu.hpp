@@ -70,6 +70,7 @@ private:
     void toggle();
     void close();
     void save();
+    void poll_settings_write(bool wait);
     void apply_if_changed();
     void follow_scale();
     void draw_menu();
@@ -96,6 +97,8 @@ private:
     Game game_;
     bool writable_ = true;
     Settings started_, last_applied_, last_edit_, last_saved_;
+    Settings last_asked_;     // the newest given to the writer
+    SettingsWriter writer_;  // (after folder_)
     std::string restart_notice_;
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
     uint64_t opening_deadline_ = 0;

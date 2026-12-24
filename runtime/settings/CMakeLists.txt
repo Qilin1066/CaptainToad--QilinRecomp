@@ -4,7 +4,8 @@
 # layer is built).
 add_library(toad_settings STATIC src/settings.cpp src/controls.cpp)
 target_include_directories(toad_settings PUBLIC include ${PROJECT_SOURCE_DIR}/host/include ${PROJECT_SOURCE_DIR}/runtime/include)
-target_link_libraries(toad_settings PUBLIC qilin_rt PRIVATE qilin_warnings)
+find_package(Threads REQUIRED)
+target_link_libraries(toad_settings PUBLIC qilin_rt Threads::Threads PRIVATE qilin_warnings)
 
 add_library(toad_settings_apply STATIC src/apply.cpp)
 target_include_directories(toad_settings_apply PUBLIC

@@ -11,6 +11,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Keep the picture going when the settings are saved (F3, full screen, closing the settings menu): the file is written on a thread of its own, not the one that presents.
+- Keep the game's reads going while another thread opens, lists or closes a game file: the host's open (a cold disk, a virus scanner looking first) no longer holds every other read, streamed sound among them.
+- Save the pipeline cache and the log when the app goes to the background on iPad, where it may be ended without another word.
 - Keep reading the game's files while a save is written: a commit's copy and syncs, and a file's sync, no longer hold every other thread's reads (its loads and streamed sound) until they are done.
 - Save the pipeline cache, and let a save being committed finish, when the game ends the process itself, as closing the window does.
 - Write one report when two threads stop at the same moment, not the second one's after the first.

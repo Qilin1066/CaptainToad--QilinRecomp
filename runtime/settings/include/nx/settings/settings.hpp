@@ -17,6 +17,8 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -225,6 +227,36 @@ struct Loaded {
 Loaded load_settings(const std::filesystem::path& folder);
 // Write it back (through a temporary file, so a failure leaves the old one); false if it can't be written.
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
+
+// save_settings on a thread of its own, for the menu: it runs on the thread that draws and presents, and a write
+// (made durable with a sync: 10-150 ms on a hard disk) there stopped the picture each time F3, full screen or
+// closing the menu saved. One write at a time; asked again meanwhile, only the newest settings are written next.
+class SettingsWriter {
+public:
+    using Save = std::function<bool(const std::filesystem::path&, const Settings&)>;
+    explicit SettingsWriter(std::filesystem::path folder, Save save = save_settings);
+    ~SettingsWriter();  // waits for the write going on, if any (one asked but not begun is dropped)
+    SettingsWriter(const SettingsWriter&) = delete;
+    SettingsWriter& operator=(const SettingsWriter&) = delete;
+
+    // Begins writing `s`, or keeps it for after the write going on. Doesn't wait.
+    void write(const Settings& s);
+    struct Done {
+        Settings settings;  // the ones written (or not)
+        bool ok = false;
+    };
+    // A write that ended since the last call (waiting for it with `wait`); the next one asked then begins.
+    std::optional<Done> poll(bool wait = false);
+    bool busy() const;  // a write going on or asked
+
+private:
+    void begin(Settings s);
+    std::filesystem::path folder_;
+    Save save_;
+    std::future<bool> going_;
+    Settings writing_;
+    std::optional<Settings> next_;
+};
 
 // ---- For this run only: the command line and the environment ----------------------------------------------------
 

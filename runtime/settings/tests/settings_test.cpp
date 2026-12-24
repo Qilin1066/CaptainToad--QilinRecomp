@@ -7,8 +7,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
@@ -779,6 +781,48 @@ static void test_remap() {
           "repeated input names keep only the first spelling of each binding");
 }
 
+// SettingsWriter: the menu's writes leave its thread at once; one at a time; only the newest asked meanwhile.
+static void test_writer() {
+    std::mutex lock;
+    std::vector<unsigned> written;  // rumble_strength of each write made
+    std::promise<void> release;
+    const std::shared_future<void> gate = release.get_future().share();
+    bool fail = false;
+    {
+        SettingsWriter writer("unused", [&](const std::filesystem::path& folder, const Settings& s) {
+            gate.wait();
+            std::lock_guard lk(lock);
+            written.push_back(s.rumble_strength);
+            return folder == "unused" && !fail;
+        });
+        check(!writer.busy() && !writer.poll(), "writer: nothing written at first");
+        Settings s;
+        s.rumble_strength = 10;
+        writer.write(s);  // (the write waits for the gate: returning here at all is the point)
+        check(writer.busy() && !writer.poll(), "writer: a write that hasn't ended isn't reported");
+        s.rumble_strength = 20;
+        writer.write(s);
+        s.rumble_strength = 30;
+        writer.write(s);
+        release.set_value();
+        const auto first = writer.poll(true);
+        check(first && first->ok && first->settings.rumble_strength == 10, "writer: the first write's outcome");
+        const auto second = writer.poll(true);
+        check(second && second->ok && second->settings.rumble_strength == 30,
+              "writer: of those asked meanwhile, only the newest is written");
+        check(!writer.busy() && !writer.poll(true), "writer: idle after them");
+        fail = true;
+        s.rumble_strength = 40;
+        writer.write(s);
+        const auto failed = writer.poll(true);
+        check(failed && !failed->ok && failed->settings.rumble_strength == 40, "writer: a failed write is reported");
+        s.rumble_strength = 50;
+        writer.write(s);  // left to the destructor
+    }
+    std::lock_guard lk(lock);
+    check(written == std::vector<unsigned>{10, 30, 40, 50}, "writer: the destructor waits for the write going on");
+}
+
 int main() {
     {
         Settings display;
@@ -818,6 +862,7 @@ int main() {
     test_conversions();
     test_binding_edits();
     test_remap();
+    test_writer();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;
