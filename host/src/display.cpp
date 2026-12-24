@@ -273,24 +273,6 @@ struct Display::Impl {
     Options options;
     Picture picture;
     SDL_Window* window = nullptr;
-    // The system's cursor hides after three seconds without the mouse over the focused window.
-    uint64_t cursor_activity_at = 0;
-    bool cursor_idle_hidden = false;
-    void show_idle_cursor(bool hidden) {
-        if (hidden == cursor_idle_hidden) return;
-        if (hidden ? SDL_HideCursor() : SDL_ShowCursor()) cursor_idle_hidden = hidden;
-    }
-    void cursor_activity() {
-        cursor_activity_at = SDL_GetTicks();
-        show_idle_cursor(false);
-    }
-    void update_idle_cursor(bool has_focus) {
-        const uint64_t now = SDL_GetTicks();
-        const bool over = has_focus && SDL_GetMouseFocus() == window;
-        const bool held = SDL_GetMouseState(nullptr, nullptr) != 0;
-        if (!over || held) cursor_activity_at = now;
-        show_idle_cursor(over && !held && now - cursor_activity_at >= 3000);
-    }
     Gpu gpu;
     Post post;  // SMAA and FSR 1 before the look
     VkSurfaceKHR surface = VK_NULL_HANDLE;
@@ -1268,7 +1250,6 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         d.window = SDL_CreateWindowWithProperties(props);
         SDL_DestroyProperties(props);
         if (!d.window) die("can't open a window: %s", SDL_GetError());
-        d.cursor_activity_at = SDL_GetTicks();
 #if defined(QILIN_IOS)
         static const char* const ext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_METAL_SURFACE_EXTENSION_NAME};
         d.gpu = Gpu::create(ext, true, make_metal_surface, d.window, &d.surface);
@@ -1344,7 +1325,6 @@ Display::~Display() {
     d.gpu.destroy();
     while (!d.pads.empty()) d.close_pad(d.pads.back().id);
     if (d.window) {
-        d.show_idle_cursor(false);
         SDL_DestroyWindow(d.window);
         // Only what this display started: SDL_Quit would also end the sound
         // output's audio subsystem, which it owns and quits itself.
@@ -1407,11 +1387,6 @@ bool Display::poll() {
     bool refresh_pads = false;
     while (SDL_PollEvent(&e)) {
         if (!accepts_event(e, window_id)) continue;
-        if ((e.type == SDL_EVENT_MOUSE_MOTION && (e.motion.xrel != 0 || e.motion.yrel != 0)) ||
-            e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
-            e.type == SDL_EVENT_MOUSE_WHEEL || e.type == SDL_EVENT_WINDOW_MOUSE_ENTER ||
-            e.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
-            d.cursor_activity();
         // No present may have been attempted during the visibility gap.
         // Reset here even if hide and show are delivered in the same poll.
         if (e.type == SDL_EVENT_WINDOW_HIDDEN || e.type == SDL_EVENT_WINDOW_SHOWN ||
@@ -1678,7 +1653,6 @@ bool Display::poll() {
     const bool has_focus = focused();
     d.focus_interrupted |= d.previous_focus && !has_focus;
     d.previous_focus = has_focus;
-    d.update_idle_cursor(focused());
     int key_count = 0;
     const bool* held_keys = SDL_GetKeyboardState(&key_count);
     for (int i = 0; i < SDL_SCANCODE_COUNT; ++i)
@@ -1883,7 +1857,6 @@ void Display::set_mouse_delta_middle_only(bool on) {
     d.mouse_dx = d.mouse_dy = 0;
 }
 
-bool Display::cursor_hidden() const { return impl_->cursor_idle_hidden; }
 bool Display::focused() const {
     if (impl_->event_focus) return *impl_->event_focus;
     if (!impl_->window) return false;
