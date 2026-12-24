@@ -53,14 +53,18 @@ struct Mount {
     bool writable = false;
     bool save = false;  // the save data's working copy (CommitSaveData)
     mutable std::shared_mutex readers;
+    // Its own number: the same name mounted again later is another mount (a read-only open that let go of g_lock
+    // while it looked for its file checks it is still there).
+    uint64_t id;
 
-    Mount(stdfs::path folder, bool write, bool working_save)
-        : root(std::move(folder)), writable(write), save(working_save) {}
+    Mount(stdfs::path folder, bool write, bool working_save, uint64_t number)
+        : root(std::move(folder)), writable(write), save(working_save), id(number) {}
 };
 
 struct ResolvedPath {
     stdfs::path path;
     const Mount* mount;
+    std::string mount_name;
     bool is_root() const { return path == mount->root; }
     bool has_parent_in_mount() const {
         std::error_code ec;
@@ -98,6 +102,7 @@ std::timed_mutex g_lock;
 // its streamed sound and its loads among them, aren't stopped behind a save; they need only g_lock.
 std::timed_mutex g_write_lock;
 std::map<std::string, Mount> g_mounts;
+uint64_t g_next_mount_id = 1;
 std::unordered_map<uint64_t, File> g_files;
 std::unordered_map<uint64_t, Dir> g_dirs;
 uint64_t g_next_handle = 0x1000;
@@ -135,14 +140,20 @@ std::optional<ResolvedPath> resolve(const char* guest) {
         if (slash == std::string_view::npos) break;
         rest = rest.substr(slash + 1);
     }
-    return ResolvedPath{std::move(out), &it->second};
+    return ResolvedPath{std::move(out), &it->second, it->first};
+}
+
+// The mount named `name`, if it is still the one numbered `id` (g_lock held).
+const Mount* same_mount(const std::string& name, uint64_t id) {
+    const auto it = g_mounts.find(name);
+    return it != g_mounts.end() && it->second.id == id ? &it->second : nullptr;
 }
 
 uint32_t mount_locked(const char* name, stdfs::path root, bool writable, bool save = false) {
     if (!valid_mount_name(name)) return kPathNotFound;
     if (g_mounts.contains(name)) return kMountNameAlreadyExists;
     log("fs: mount %s: -> %s%s", name, qilin::utf8_path(root).c_str(), writable ? " (writable)" : "");
-    g_mounts.try_emplace(name, std::move(root), writable, save);
+    g_mounts.try_emplace(name, std::move(root), writable, save, g_next_mount_id++);
     return 0;
 }
 
@@ -331,8 +342,12 @@ void get_entry_type(CPU& c) {
         c.x[0] = kOutOfRange;
         return;
     }
-    std::lock_guard lk(g_lock);
-    auto p = resolve(str(c.x[1]));
+    std::optional<ResolvedPath> p;
+    {
+        std::lock_guard lk(g_lock);
+        p = resolve(str(c.x[1]));
+    }
+    // The host's look at the entry without g_lock, which every read takes (only the host path is used from here).
     std::error_code ec;
     const stdfs::file_status s = p ? stdfs::status(p->path, ec) : stdfs::file_status{};
     if (!p || (!stdfs::is_regular_file(s) && !stdfs::is_directory(s))) {
@@ -535,7 +550,7 @@ void open_file(CPU& c) {
         c.x[0] = kPathNotFound;
         return;
     }
-    std::lock_guard lk(g_lock);
+    std::unique_lock lk(g_lock);
     const char* guest = str(c.x[1]);
     const uint32_t mode = uint32_t(c.x[2]);
     if ((mode & ~7u) || !(mode & 3u) || ((mode & 4u) && !(mode & 2u))) {
@@ -543,23 +558,36 @@ void open_file(CPU& c) {
         return;
     }
     auto p = resolve(guest);
+    // A file opened to read is looked for and opened without g_lock: every thread's ReadFile takes it, and the
+    // host's open of a game file (a cold disk, a virus scanner looking at it first: tens of ms) held the streamed
+    // sound and the other loads up behind it. Its mount is checked again after.
+    const bool unlocked = p && !(mode & 2);
+    const uint64_t mount_id = p ? p->mount->id : 0;
+    if (unlocked) lk.unlock();
     std::error_code ec;
-    if (!p || !stdfs::is_regular_file(p->path, ec)) {
+    const bool found = p && stdfs::is_regular_file(p->path, ec);
+    const bool allowed = found && (!(mode & 2) || p->mount->writable);  // (to write: g_lock is held)
+    std::shared_ptr<FILE> f;
+    if (allowed)
+        if (FILE* opened = qilin::rt::open_file(p->path, (mode & 2) ? "r+b" : "rb"))
+            f.reset(opened, [](FILE* x) { std::fclose(x); });
+    if (unlocked) lk.lock();
+    const Mount* where = !p ? nullptr : unlocked ? same_mount(p->mount_name, mount_id) : p->mount;
+    if (!found || !where) {
         if (g_trace) log("fs: OpenFile(%s): not found", guest);
         c.x[0] = kPathNotFound;
         return;
     }
-    if ((mode & 2) && !p->mount->writable) {
+    if (!allowed) {
         c.x[0] = kUnsupportedOperation;
         return;
     }
-    FILE* f = qilin::rt::open_file(p->path, (mode & 2) ? "r+b" : "rb");
     if (!f) {
         c.x[0] = kTargetLocked;
         return;
     }
     const uint64_t h = g_next_handle++;
-    g_files[h] = {std::shared_ptr<FILE>(f, [](FILE* x) { std::fclose(x); }), int(mode), guest, p->mount};
+    g_files[h] = {std::move(f), int(mode), guest, where};
     if (g_trace) log("fs: OpenFile(%s, %u) -> %llx", guest, unsigned(mode), (unsigned long long)h);
     st<uint64_t>(c.x[0], h);
     c.x[0] = 0;
@@ -567,6 +595,9 @@ void open_file(CPU& c) {
 NX_HLE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", open_file);
 
 void close_file(CPU& c) {
+    // The host file is closed after the locks are let go (a scanner may look at it as it closes): kept here, and
+    // a ReadFile still going holds its own reference.
+    std::shared_ptr<FILE> closing;
     const std::lock_guard wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     if (File* f = file(c.x[0])) {
@@ -575,6 +606,7 @@ void close_file(CPU& c) {
             log("fs: CloseFile(%s): its last writes can't be written (%s)", f->guest.c_str(), std::strerror(e));
             remember_failed_write(f->guest, e);
         }
+        closing = std::move(f->f);
         g_files.erase(c.x[0]);
     }
 }
@@ -785,8 +817,14 @@ void open_directory(CPU& c) {
         c.x[0] = kOutOfRange;
         return;
     }
-    std::lock_guard lk(g_lock);
+    std::unique_lock lk(g_lock);
     auto p = resolve(str(c.x[1]));
+    // A read-only mount's folder (the game's RomFS, its add-on content) is listed without g_lock, which every read
+    // takes: a folder of many files is a long host walk. Its mount is checked again after. A writable mount's stays
+    // under the lock, beside the writers.
+    const bool unlocked = p && !p->mount->writable;
+    const uint64_t mount_id = p ? p->mount->id : 0;
+    if (unlocked) lk.unlock();
     std::error_code ec;
     if (!p || !stdfs::is_directory(p->path, ec)) {
         c.x[0] = kPathNotFound;
@@ -800,7 +838,6 @@ void open_directory(CPU& c) {
     }
     const bool with_sizes = (mode & no_file_size) == 0;
     Dir d;
-    d.mount = p->mount;
     // increment(ec), not a range-for: its operator++ throws on a failed read, and an exception out of an HLE
     // function ends the program.
     for (stdfs::directory_iterator it(p->path, ec), end; !ec && it != end; it.increment(ec)) {
@@ -819,6 +856,12 @@ void open_directory(CPU& c) {
         return;
     }
     std::ranges::sort(d.entries, {}, &Dir::Entry::name);
+    if (unlocked) lk.lock();
+    d.mount = unlocked ? same_mount(p->mount_name, mount_id) : p->mount;
+    if (!d.mount) {  // unmounted meanwhile
+        c.x[0] = kPathNotFound;
+        return;
+    }
     const uint64_t h = g_next_handle++;
     g_dirs[h] = std::move(d);
     st<uint64_t>(c.x[0], h);
