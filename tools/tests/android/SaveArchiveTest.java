@@ -44,7 +44,7 @@ public final class SaveArchiveTest {
     }
 
     public static void main(String[] args) throws Exception {
-        Path root = Path.of(args[0]), phone = root.resolve("phone"), other = root.resolve("other");
+        Path root = java.nio.file.Paths.get(args[0]), phone = root.resolve("phone"), other = root.resolve("other");
         check(SaveArchive.write(phone, new ByteArrayOutputStream()) == 0, "no save yet: nothing to back up");
         put(phone.resolve("save/GameData.bin"), "chapter 3");
         put(phone.resolve("save-backup-20261224-120000--auto/GameData.bin"), "chapter 2");

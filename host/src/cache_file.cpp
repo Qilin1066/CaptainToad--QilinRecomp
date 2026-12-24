@@ -33,6 +33,18 @@ std::filesystem::path cache_target(const std::filesystem::path& path) {
     return target;
 }
 
+// Whether a file's name is one replace() gives a temporary: ".qilin.tmp.cache.<process>.<number>".
+bool is_temporary_name(std::u8string_view name) {
+    constexpr std::u8string_view prefix = u8".qilin.tmp.cache.";
+    if (!name.starts_with(prefix)) return false;
+    name.remove_prefix(prefix.size());
+    const size_t dot = name.find(u8'.');
+    if (dot == 0 || dot == name.npos || dot + 1 == name.size()) return false;
+    for (size_t k = 0; k < name.size(); ++k)
+        if (k != dot && (name[k] < u8'0' || name[k] > u8'9')) return false;
+    return true;
+}
+
 // The temporaries a crash or a power cut left beside `path` (a pipeline cache's can be tens of
 // megabytes, and nothing else ever took them away): removed once they are ten minutes old, so a
 // second copy of the game writing one now keeps its own.
@@ -43,7 +55,7 @@ void remove_stale_temporaries(const std::filesystem::path& path) {
     const auto now = fs::file_time_type::clock::now();
     std::vector<fs::path> stale;
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->path().filename().u8string().starts_with(std::u8string_view(u8".qilin.tmp.cache."))) continue;
+        if (!is_temporary_name(it->path().filename().u8string())) continue;
         std::error_code status;
         const auto written = fs::last_write_time(it->path(), status);
         if (!status && fs::is_regular_file(it->symlink_status(status)) && now - written > std::chrono::minutes(10))
