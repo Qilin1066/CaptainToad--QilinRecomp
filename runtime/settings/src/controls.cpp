@@ -41,6 +41,8 @@ constexpr PadName kPadNames[] = {
     {"Back", "Pad Back", host::kPadBack},    {"Guide", "Pad Guide", host::kPadGuide},
     {"LB", "Pad LB", host::kPadLB},          {"RB", "Pad RB", host::kPadRB},        {"LT", "Pad LT", host::kPadLT},
     {"RT", "Pad RT", host::kPadRT},          {"L3", "Pad L3", host::kPadL3},        {"R3", "Pad R3", host::kPadR3},
+    {"Misc", "Pad Share", host::kPadMisc},   {"P1", "Pad paddle P1", host::kPadP1}, {"P2", "Pad paddle P2", host::kPadP2},
+    {"P3", "Pad paddle P3", host::kPadP3},   {"P4", "Pad paddle P4", host::kPadP4}, {"Touchpad", "Pad touchpad", host::kPadTouchpad},
 };
 constexpr uint32_t kDpad = host::kPadUp | host::kPadDown | host::kPadLeft | host::kPadRight;
 
@@ -131,7 +133,7 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
                 why.clear();
                 return true;
             }
-        why = "'" + name + "' isn't a pad button (Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3)";
+        why = "'" + name + "' isn't a pad button (Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3 Misc P1 P2 P3 P4 Touchpad)";
         return false;
     }
     if (kind == "key") {

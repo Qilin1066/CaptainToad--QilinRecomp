@@ -76,6 +76,12 @@ build's cache of compiled files (build-cache). The game's log is there too.
 TOAD_SAVE_DIR (or else QILIN_SAVE_DIR, which the launcher
 sets), if set, names another folder for them.
 
+The big files can go to another folder or drive: More, Room on the disk,
+"Keep them in another folder..." (another drive's, say).
+That moves build-cache, now and from then on, into a
+"QilinRecomp files" folder there, copied and checked before the old ones go.
+Your saves and settings stay where they are. So does the built game (work).
+
 
 What's in here
 --------------

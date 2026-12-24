@@ -78,9 +78,20 @@ struct ArchiveStage {
     std::filesystem::path directory;
     ~ArchiveStage() {
         std::error_code ignored;
-        if (!directory.empty()) std::filesystem::remove_all(long_path(directory), ignored);
+        if (!directory.empty()) remove_tree(directory, ignored);
     }
 };
+
+// Those of a launcher that was killed, or lost its power, while it made the archive: hundreds of
+// megabytes each, which nothing else would ever remove. (One launcher has the folder at a time.)
+inline void remove_stale_archive_stages(const std::filesystem::path& work) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> stale;
+    std::error_code ec;
+    for (fs::directory_iterator it(long_path(work), ec), end; !ec && it != end; it.increment(ec))
+        if (show(it->path().filename()).starts_with(".ios-archive-")) stale.push_back(it->path());
+    for (const fs::path& path : stale) remove_tree(path, ec);
+}
 
 inline std::expected<std::filesystem::path, std::string> reserve_archive_stage(const std::filesystem::path& work) {
     const auto clock = std::chrono::steady_clock::now().time_since_epoch().count();

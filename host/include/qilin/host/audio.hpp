@@ -307,6 +307,8 @@ public:
     // opens the stream again.
     void push(const int16_t* samples, size_t frames, unsigned rate, unsigned channels = 2);
 
+    // Never waits: while the pushing thread opens a device (a Bluetooth headset takes half a second and more) the
+    // new volume is taken at the next push.
     void set_volume(unsigned percent, bool muted = false);
 
     // The device stopped (true) or playing again (iPadOS: an app sent to the
@@ -352,6 +354,7 @@ private:
     void unavailable(const char* reason);
     void mark_failed(const char* reason);
     void set_device_period(double period_ms);
+    void apply_gain();
     void apply_limits();  // target and cap from the latency, the buffer-ahead and the period
     mutable std::mutex device_mutex_;  // pointer/lifecycle, then SDL stream lock
     std::string device_;                // asked for by name (empty: the default)
@@ -387,10 +390,11 @@ private:
     double target_ms_ = kDefaultLatencyMs, cap_ms_ = 2.0 * kDefaultLatencyMs, device_period_ms_ = 0;
     double smoothed_ms_ = kDefaultLatencyMs, ratio_ = 1.0;  // the pushing thread's own
     // SDL stream lock protects the queue, format and resampler state, including callbacks.
-    float gain_ = 1.0f;
+    std::atomic<float> gain_{1.0f};  // as asked for (set_volume, without a lock)
+    float applied_gain_ = 1.0f;      // as given to gain_ramp_ (device_mutex_)
     AudioQueue queue_{0, 0};
     AudioTransitions transitions_;  // the gaps' edges ramped (feed)
-    AudioGain gain_ramp_;           // gain_ on the samples (feed)
+    AudioGain gain_ramp_;           // applied_gain_ on the samples (feed)
     bool discontinuity_ = false;    // the queue was trimmed: the next feed bridges it
     std::vector<int16_t> feeding_;  // the device thread's own
     uint64_t sum_us_ = 0, dropped_us_ = 0;

@@ -18,6 +18,10 @@ enum PadButton : uint32_t {
     kPadLT = 1u << 14, kPadRT = 1u << 15,  // the triggers, past half way
     kPadL3 = 1u << 16, kPadR3 = 1u << 17,  // the sticks, pressed in
     kPadMouseRight = 1u << 18, kPadMouseMiddle = 1u << 19,  // the mouse's other buttons
+    // Buttons past an Xbox 360 pad's: Share, Create, Capture or the microphone's (kPadMisc), the back's paddles as Xbox
+    // names them (P1 and P3 right, P2 and P4 left; a Steam Deck's R4, L4, R5, L5) and the touchpad pressed in.
+    // (Bits 24 and 25 are the settings' own.)
+    kPadMisc = 1u << 26, kPadP1 = 1u << 27, kPadP2 = 1u << 28, kPadP3 = 1u << 29, kPadP4 = 1u << 30, kPadTouchpad = 1u << 31,
 };
 
 // The letter a face button is printed with (SDL_GetGamepadButtonLabel). kPadA, kPadB, kPadX and kPadY stay the

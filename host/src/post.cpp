@@ -232,6 +232,22 @@ bool Post::fsr_upscales(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h) 
            out_w <= gpu_->properties.limits.maxImageDimension2D && out_h <= gpu_->properties.limits.maxImageDimension2D;
 }
 
+bool Post::make_images(std::span<Image> images, uint32_t w, uint32_t h, VkImageUsageFlags usage, const char* pass) {
+    if (images[0].image && images[0].width == w && images[0].height == h) return true;
+    for (Image& im : images) im.destroy(*gpu_), im = {};
+    const uint64_t pixels = uint64_t(w) * h;
+    if (pixels >= too_big_) return false;
+    for (Image& im : images) {
+        im = Image::try_create(*gpu_, w, h, kFormat, usage);
+        if (im.image) continue;
+        for (Image& made : images) made.destroy(*gpu_), made = {};
+        too_big_ = pixels;
+        note("not enough graphics memory for %ux%u images: %s is left out at this size", w, h, pass);
+        return false;
+    }
+    return true;
+}
+
 Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa, bool fsr, uint32_t out_w, uint32_t out_h, float sharpness) {
     smaa_ = fsr_ = false;
     Result r{source, w, h};
@@ -245,11 +261,9 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     constexpr VkDescriptorType sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     if (smaa) {
         make_smaa();
-        if (smaa_images_[0].width != w || smaa_images_[0].height != h)
-            for (Image& im : smaa_images_) {
-                im.destroy(gpu);
-                im = Image::create(gpu, w, h, kFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-            }
+        smaa_ = make_images(smaa_images_, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "anti-aliasing (SMAA)");
+    }
+    if (smaa_) {
         // What each pass reads: the colour; the edges, the area and search tables; the colour and the weights.
         const VkImageView inputs[3][3] = {{source, area_.view, search_.view},
                                           {smaa_images_[0].view, area_.view, search_.view},
@@ -260,11 +274,9 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     }
     if (fsr) {
         make_fsr();
-        if (fsr_images_[0].width != out_w || fsr_images_[0].height != out_h)
-            for (Image& im : fsr_images_) {
-                im.destroy(gpu);
-                im = Image::create(gpu, out_w, out_h, kFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-            }
+        fsr_ = make_images(fsr_images_, out_w, out_h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "upscaling (FSR 1)");
+    }
+    if (fsr_) {
         const VkImageView in[2] = {r.view, fsr_images_[0].view};
         for (uint32_t pass = 0; pass < 2; ++pass) {
             write_image(gpu, fsr_sets_[pass], 0, sampled, linear_, in[pass], read);

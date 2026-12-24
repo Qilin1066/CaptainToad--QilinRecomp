@@ -11,6 +11,7 @@
 #include <exception>
 
 #include "pipeline_store.hpp"
+#include "qilin/host/short_memory.hpp"
 #include "spirv_patch.hpp"
 
 namespace nx::render::detail {
@@ -211,7 +212,9 @@ CompileQueue::CompileQueue(unsigned threads) {
     threads = std::clamp(threads, 1u, 64u);
     for (unsigned k = 0; k < threads; ++k) {
         try {
-            threads_.emplace_back([this] { work(); });
+            const auto run = [this] { work(); };
+            if (k == 0) threads_.push_back(qilin::host::needed_thread(run));  // (one there must be: waited for)
+            else threads_.emplace_back(run);
         } catch (const std::exception& e) {
             if (threads_.empty()) throw;
             std::fprintf(stderr, "render: using %u pipeline workers: %s\n", k, e.what());

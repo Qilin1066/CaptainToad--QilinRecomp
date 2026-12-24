@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "fsr3_spirv_types.hpp"
+#include "qilin/host/compute_limits.hpp"
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
@@ -871,6 +872,16 @@ bool fsr3_fg_init(VkPhysicalDevice gpu, VkDevice device, VkPipelineCache cache, 
             if (why) *why = "format " + std::to_string(int(f)) + " can't be a storage image";
             return false;
         }
+    // The passes against the device's limits: made past them, a pipeline is undefined (a driver's crash).
+    const ComputeLimits most = compute_limits(gpu);
+    for (const PassCode& pass : kPasses) {
+        const auto images = std::count_if(pass.bindings, pass.bindings + pass.count,
+                                          [](const Fsr3Binding& b) { return b.kind == FSR3_STORAGE_IMAGE; });
+        if (const std::string lacks = compute_lacks({pass.code, pass.bytes / 4}, uint32_t(images), most.limits, most.subgroup); !lacks.empty()) {
+            if (why) *why = lacks;
+            return false;
+        }
+    }
     auto fail = [&] {
         fsr3_fg_shutdown();
         return false;

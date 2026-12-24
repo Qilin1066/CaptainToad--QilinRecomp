@@ -132,9 +132,13 @@ if(WIN32)
 endif()
 
 # ---- The family's shared runtime pieces: files, crash reports (report.cpp) ----
-add_library(qilin_rt STATIC runtime/src/report.cpp runtime/src/file.cpp)
-target_include_directories(qilin_rt PUBLIC runtime/include)
-target_link_libraries(qilin_rt PUBLIC qilin_paths PRIVATE qilin_warnings)
+# With the host layer's parts that need neither SDL nor Vulkan and that a build without a window uses too: what a crash
+# says, a moment's wait where memory is short, the system asking the program to end, the computer having slept.
+add_library(qilin_rt STATIC runtime/src/report.cpp runtime/src/file.cpp
+            host/src/crash_report.cpp host/src/short_memory.cpp host/src/quit_request.cpp host/src/computer_sleep.cpp)
+target_include_directories(qilin_rt PUBLIC runtime/include host/include)
+find_package(Threads REQUIRED)
+target_link_libraries(qilin_rt PUBLIC qilin_paths PRIVATE Threads::Threads ${CMAKE_DL_LIBS} qilin_warnings)
 
 enable_testing()
 find_package(Python3 COMPONENTS Interpreter)
@@ -227,7 +231,7 @@ if(QILIN_HOST)
     qilin_fetch_pinned_sources("${CMAKE_CURRENT_SOURCE_DIR}/host/shaders/post/third_party.txt" "${QILIN_POST_SOURCES}")
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
                 host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp
-                host/src/fsr3/fsr3_upscale.cpp host/src/fsr3/fsr3_fg.cpp)
+                host/src/start_mark.cpp host/src/fsr3/fsr3_upscale.cpp host/src/fsr3/fsr3_fg.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE runtime/include ${QILIN_POST_SOURCES})  # (qilin/path.hpp)
     target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_rt qilin_warnings)
     if(QILIN_IOS)
@@ -308,6 +312,16 @@ add_executable(qilin_cache_file_test host/tests/cache_file_test.cpp host/src/cac
 target_include_directories(qilin_cache_file_test PRIVATE host/include)
 target_link_libraries(qilin_cache_file_test PRIVATE qilin_paths qilin_rt qilin_warnings)
 add_test(NAME qilin_cache_file_test COMMAND qilin_cache_file_test)
+# The menu's Back + Start: neither button reaches the game on the way to the menu.
+add_executable(qilin_menu_shortcut_test host/tests/menu_shortcut_test.cpp)
+target_include_directories(qilin_menu_shortcut_test PRIVATE host/include)
+target_link_libraries(qilin_menu_shortcut_test PRIVATE qilin_warnings)
+add_test(NAME qilin_menu_shortcut_test COMMAND qilin_menu_shortcut_test)
+# Small pieces that decide something without a window: a sleep noticed, a window shown too long, pads the system hides.
+add_executable(qilin_watches_test host/tests/watches_test.cpp)
+target_include_directories(qilin_watches_test PRIVATE host/include)
+target_link_libraries(qilin_watches_test PRIVATE qilin_rt qilin_warnings)
+add_test(NAME qilin_watches_test COMMAND qilin_watches_test)
 add_executable(qilin_analog_test host/tests/analog_test.cpp)
 target_include_directories(qilin_analog_test PRIVATE host/include)
 target_link_libraries(qilin_analog_test PRIVATE qilin_warnings)
@@ -317,6 +331,15 @@ add_executable(qilin_wii_ir_test host/tests/wii_ir_test.cpp)
 target_include_directories(qilin_wii_ir_test PRIVATE host/include)
 target_link_libraries(qilin_wii_ir_test PRIVATE qilin_warnings)
 add_test(NAME qilin_wii_ir_test COMMAND qilin_wii_ir_test)
+
+# The Android launcher's saves zip, on a desktop JVM where there is one.
+find_program(QILIN_JAVAC javac)
+find_program(QILIN_JAVA java)
+if(QILIN_JAVAC AND QILIN_JAVA AND Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME toad_android_saves_test
+             COMMAND Python3::Interpreter -E ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_saves_test.py
+                     --javac ${QILIN_JAVAC} --java ${QILIN_JAVA})
+endif()
 
 # More environment for the tests that open a Vulkan device (VAR=value;...): CI's LeakSanitizer run preloads the
 # driver, so the loader's dlclose at vkDestroyInstance doesn't unmap it before the leak check, which then can't
@@ -412,7 +435,7 @@ if(TOAD_CORE)
     # (platform.cpp alone: the rest of the core would bring the whole runtime with it)
     add_executable(toad_reserve_test runtime/tests/reserve_test.cpp runtime/src/platform.cpp runtime/src/memory.cpp)
     target_include_directories(toad_reserve_test PRIVATE runtime/src runtime/include)
-    target_link_libraries(toad_reserve_test PRIVATE qilin_paths Threads::Threads qilin_warnings)
+    target_link_libraries(toad_reserve_test PRIVATE qilin_paths qilin_rt Threads::Threads qilin_warnings)
     toad_fixed_base(toad_reserve_test)
     add_test(NAME toad_reserve_test COMMAND toad_reserve_test)
     set_tests_properties(toad_reserve_test PROPERTIES SKIP_RETURN_CODE 77)
@@ -423,6 +446,12 @@ if(TOAD_CORE)
     target_include_directories(toad_kernel_test PRIVATE runtime/src)
     target_link_libraries(toad_kernel_test PRIVATE Threads::Threads qilin_warnings)
     add_test(NAME toad_kernel_test COMMAND toad_kernel_test)
+
+    # The guest's tick counter leaves out the time the computer slept (runtime/src/guest_clock.hpp).
+    add_executable(toad_guest_clock_test runtime/tests/guest_clock_test.cpp)
+    target_include_directories(toad_guest_clock_test PRIVATE runtime/src)
+    target_link_libraries(toad_guest_clock_test PRIVATE Threads::Threads qilin_warnings)
+    add_test(NAME toad_guest_clock_test COMMAND toad_guest_clock_test)
 
     add_executable(toad_ipc_test runtime/tests/ipc_test.cpp runtime/src/ipc.cpp)
     target_include_directories(toad_ipc_test PRIVATE runtime/src runtime/include)

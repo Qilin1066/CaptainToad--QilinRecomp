@@ -23,6 +23,19 @@ const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unk
 // Where die's message goes instead of only stderr: the program's own fatal
 // path (its log), which doesn't return. Unset, die writes to stderr and exits.
 void set_fatal_handler(void (*handler)(const char* message));
+// Where note's lines go (the program's log); unset, to stderr. One line, without its newline.
+void set_log_handler(void (*handler)(const char* line));
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::format(printf, 1, 2)]]
+#endif
+void note(const char* format, ...);
+// Waits for a fence the program submitted, as vkWaitForFences with no time limit would, but a GPU that never finishes
+// is said: in the log after 5 s, and after 30 s the program stops with a message naming the wait (`what`) and what to
+// do (a hung driver, or a Vulkan layer of another program's that holds the queue), instead of a window that never
+// changes again. A device lost stops it at once, as check does.
+void wait_fence(VkDevice device, VkFence fence, const char* what);
+// The same limits for a wait that is made in slices of its own: call with the whole seconds waited so far, once each.
+void fence_waited(unsigned seconds, const char* what);
 
 namespace detail {
 inline constexpr VkQueueFlags kGraphicsCompute = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
@@ -134,6 +147,13 @@ struct Gpu {
     bool mirror_clamp_to_edge = false;
     // Every device here that could draw (the settings menu offers them).
     std::vector<std::string> usable;
+    // Why the device asked for (prefer) isn't the one in use: "isn't connected", "can't be used: ..."; empty when it is.
+    std::string preferred_why;
+    // For the start-up log: the driver ("NVIDIA 566.36 (driver version ...), Vulkan 1.3.289, loader 1.4.304") and every
+    // Vulkan layer the loader offers, "<name> (<what it says it is>)". Another program's implicit layer (an overlay, a
+    // recorder, a shader cache: Steam's, OBS's, RivaTuner's...) is loaded into the game without being asked for.
+    std::string driver;
+    std::vector<std::string> layers;
 
     // `instance_extensions`: what the window system needs (none when headless).
     // `surface`: if given, the queue must be able to present to it.
@@ -145,6 +165,15 @@ struct Gpu {
     // The device to use when it's there (by its name; empty: the best one).
     // Set before create.
     static void prefer(const std::string& name);
+    // Other programs' overlay and capture layers (Steam's overlay and Fossilize, OBS, RivaTuner, Overwolf, Bandicam,
+    // ReShade, Epic's overlay, MangoHud) left out of the game, through the loader's own switches, for when one stops
+    // the game starting. Set before create (it sets the loader's environment variables for this process).
+    static void leave_out_overlays();
+    static bool overlays_left_out();
+    // Whether a layer's name is one of those (any case).
+    static bool overlay_layer(const std::string& name);
+    // Tests: create refuses this many devices as if their driver couldn't start.
+    static void refuse_devices_for_test(unsigned count);
 
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) const;
     // Whether saved pipeline cache data (vkGetPipelineCacheData's) is this device's and driver's, by its
@@ -191,6 +220,10 @@ struct Image {
     // multisampled image's, for drawing into (one level).
     static Image create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
                         uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
+    // The same, but an empty image (image is null) when the memory for it can't be had: for what the picture can do
+    // without (an effect, a capture). Any other failure stops the program as create's do.
+    static Image try_create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
+                            uint32_t levels = 1, VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
     void destroy(const Gpu& gpu);
 };
 

@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -226,7 +227,11 @@ void pump_thread(CPU& c) {
     t_cpu = &c;
     const char* raised = raise_audio_thread();
     StatsWake& stats = stats_wake();  // (made before the thread that waits on it)
-    std::thread(stats_thread).detach();
+    try {
+        std::thread(stats_thread).detach();
+    } catch (const std::system_error& e) {  // (only the log's figures are lost)
+        nx::log("audio: no thread for the statistics: %s", e.what());
+    }
     nx::log("audio: frame pump running (thread priority: %s)", raised ? raised : "the host's default, raising refused");
     const bool guest_timed = g_guest_timed.load();
     for (uint64_t n = 1;; n++) {

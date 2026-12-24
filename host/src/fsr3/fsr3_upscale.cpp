@@ -24,6 +24,7 @@
 
 #include "../fsr_constants.hpp"
 #include "fsr3_spirv_types.hpp"
+#include "qilin/host/compute_limits.hpp"
 
 // Vulkan structures are zero-initialised by naming only their sType
 // (VkFoo f{VK_STRUCTURE_TYPE_FOO}), which -Wextra would flag in GCC and Clang.
@@ -318,6 +319,7 @@ struct State {
     Fsr3UpscaleDevice dev;
     VkPhysicalDeviceMemoryProperties memory{};
     int available = -1;  // not asked yet
+    std::string lacks;  // what the device lacks (available: 0)
     VkSampler point = VK_NULL_HANDLE, linear = VK_NULL_HANDLE;
     Variant variants[2];  // display range, HDR
     // The constant blocks, kRing × kCbBlocks, and the Lanczos table to copy in.
@@ -724,19 +726,33 @@ void fsr3_upscale_init(const Fsr3UpscaleDevice& device) {
     vkGetPhysicalDeviceMemoryProperties(device.gpu, &g.memory);
 }
 
-bool fsr3_upscale_available() {
-    if (g.available >= 0) return g.available == 1;
-    bool ok = g.dev.device && g.dev.storage_without_format;
-    for (uint32_t i = 0; ok && i < kResCount; ++i) {
-        VkFormatProperties fp{};
-        vkGetPhysicalDeviceFormatProperties(g.dev.gpu, kRes[i].format, &fp);
-        VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-        if (kRes[i].size != Size::Lut) need |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
-        if (kRes[i].format == VK_FORMAT_R32_UINT) need |= VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
-        ok = (fp.optimalTilingFeatures & need) == need;
+bool fsr3_upscale_available(std::string* why) {
+    if (g.available < 0) {
+        g.lacks.clear();
+        if (!g.dev.device) g.lacks = "it wasn't started";
+        else if (!g.dev.storage_without_format) g.lacks = "no storage images without a format";
+        for (uint32_t i = 0; g.lacks.empty() && i < kResCount; ++i) {
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(g.dev.gpu, kRes[i].format, &fp);
+            VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            if (kRes[i].size != Size::Lut) need |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+            if (kRes[i].format == VK_FORMAT_R32_UINT) need |= VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
+            if ((fp.optimalTilingFeatures & need) != need) g.lacks = "no storage images of format " + std::to_string(int(kRes[i].format));
+        }
+        // The passes against the device's limits: made past them, a pipeline is undefined (a driver's crash).
+        if (g.lacks.empty()) {
+            const ComputeLimits most = compute_limits(g.dev.gpu);
+            for (const auto& passes : kPasses)
+                for (const PassCode& pass : passes) {
+                    const auto images = std::count_if(pass.bindings.begin(), pass.bindings.end(),
+                                                      [](const Fsr3Binding& b) { return b.kind == fsr3::FSR3_STORAGE_IMAGE; });
+                    if (g.lacks.empty()) g.lacks = compute_lacks(pass.code, uint32_t(images), most.limits, most.subgroup);
+                }
+        }
+        g.available = g.lacks.empty() ? 1 : 0;
     }
-    g.available = ok ? 1 : 0;
-    return ok;
+    if (why) *why = g.lacks;
+    return g.available == 1;
 }
 
 bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {

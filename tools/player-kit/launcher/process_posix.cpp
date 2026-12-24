@@ -3,31 +3,33 @@
 // anything it starts end together.
 #include "process.hpp"
 
+#include "desktop_text.hpp"
+#include "platform.hpp"
+
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #if defined(__linux__)
-#include <poll.h>
 #include <sys/prctl.h>
-#include <sys/syscall.h>
-#elif defined(__APPLE__)
-#include <sys/event.h>
 #endif
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
 #include <mutex>
 #include <set>
-#include <utility>
+#include <string_view>
+#include <thread>
 
 extern char** environ;
 
@@ -55,11 +57,97 @@ std::set<int> g_tools;
 // Counts stop_build_tools() calls: a tool forked while one ran (before it was in g_tools) is
 // stopped as soon as it is added, as Windows' generation check does.
 std::atomic<unsigned> g_stops{0};
+bool g_no_more_tools = false;  // stop_build_tools(true) (g_mutex)
 #if !defined(__linux__)
-std::mutex g_fork_mutex;  // create close-on-exec descriptors and fork without inheriting another worker's handles
+std::mutex g_fork_mutex;  // pipe + its flags + fork, one worker at a time (start())
 #endif
 
+// Whether new files can be made in `folder`, or it can be made itself.
+bool can_write(std::filesystem::path folder) {
+    std::error_code ec;
+    while (!std::filesystem::exists(folder, ec)) {
+        if (ec || !folder.has_relative_path()) return false;
+        folder = folder.parent_path();
+    }
+    return access(folder.c_str(), W_OK | X_OK) == 0;
+}
+
+// Gives a program of the download its execute bit back, where it is this account's own plain
+// file and lacks it: some programs that unpack a download drop every file's mode.
+bool give_execute_bit(const char* program) {
+    struct stat st{};
+    if (lstat(program, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & S_IXUSR)) return false;
+    // (For those who may read it.)
+    const mode_t mode = (st.st_mode & 07777) | S_IXUSR | (st.st_mode & S_IRGRP ? S_IXGRP : 0) | (st.st_mode & S_IROTH ? S_IXOTH : 0);
+    return chmod(program, mode) == 0 && access(program, X_OK) == 0;
+}
+
+// The highest descriptor a child may have inherited, found before fork (getrlimit after it is
+// not async-signal-safe), capped so the loop in the child stays short.
+int highest_descriptor() {
+    struct rlimit limit {};
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY || limit.rlim_cur > 65536) return 65536;
+    return static_cast<int>(limit.rlim_cur);
+}
+
+// In the child, before exec: every descriptor from 3 up closes on exec. One the launcher (or a
+// library of its: SDL, the GPU driver, a file dialog) opened without close-on-exec reached every
+// compiler and the game, holding sockets, device nodes and files open for as long as they ran.
+void close_inherited(int highest) {
+#if defined(__linux__) && defined(SYS_close_range)
+    // CLOSE_RANGE_CLOEXEC (Linux 5.11): one call. Older kernels refuse it; the loop does it then.
+    if (syscall(SYS_close_range, 3u, ~0u, 1u << 2) == 0) return;
+#endif
+    for (int fd = 3; fd < highest; ++fd) {
+        const int flags = fcntl(fd, F_GETFD);
+        if (flags >= 0 && !(flags & FD_CLOEXEC)) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
+// Waits for `pid` to end without reaping it (a zombie's id can't be reused), takes it off the
+// build tools' list, then reaps it. Reaped first, as before, a stop_build_tools() in between
+// sent SIGKILL to whatever process group had been given the freed id. 0: still running (only
+// when not `block`).
+pid_t wait_child(pid_t pid, int& status, bool block, rusage* used = nullptr) {
+    pid_t reaped;
+#if defined(__linux__)
+    siginfo_t info{};
+    int r;
+    do r = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOWAIT | (block ? 0 : WNOHANG));
+    while (r < 0 && errno == EINTR);
+    if (r == 0 && info.si_pid == 0) return 0;
+    {
+        const std::lock_guard lock(g_mutex);
+        g_tools.erase(pid);
+    }
+    do reaped = wait4(pid, &status, (r == 0 || block) ? 0 : WNOHANG, used);
+    while (reaped < 0 && errno == EINTR);
+#else
+    // (macOS's waitid() is unreliable with WNOHANG: reaped, then taken off the list.)
+    do reaped = wait4(pid, &status, block ? 0 : WNOHANG, used);
+    while (reaped < 0 && errno == EINTR);
+    if (reaped == 0) return 0;
+    const std::lock_guard lock(g_mutex);
+    g_tools.erase(pid);
+#endif
+    return reaped;
+}
+
 }  // namespace
+
+Command for_build(Command c) {
+    c.kit_program = true;
+    if (c.exe.filename() == "zig") {
+        // zig builds its C++ library into a cache in the home folder, and stops where there is none
+        // (no HOME) or it can't write there: then one beside the build's own files.
+        const std::filesystem::path usual = zig_cache_folder(environment("ZIG_GLOBAL_CACHE_DIR"), environment("XDG_CACHE_HOME"), environment("HOME"));
+        bool usable = !usual.empty();
+        for (const char* part : {"", "h", "o", "tmp", "z"})  // (root's, from a build with sudo)
+            usable = usable && can_write(c.cwd / usual / part);
+        if (!usable && !c.cwd.empty()) c.environment.emplace_back("ZIG_GLOBAL_CACHE_DIR", (c.cwd / "zig-cache").string());
+    }
+    return c;
+}
 
 std::string describe_command(const Command& command) {
     std::string text = shell_quote(command.exe.filename().string());
@@ -79,7 +167,6 @@ std::string describe_exit(unsigned long code) {
 std::expected<Process, std::string> Process::start(const Command& command) {
     if (command.exe.empty()) return std::unexpected("no program was specified");
     if (auto valid = detail::validate_command(command); !valid) return std::unexpected(valid.error());
-    const unsigned stops = g_stops.load();
     // Everything the child needs is made before the fork: after it, in a
     // program with threads, only async-signal-safe calls are allowed.
     const std::string exe = command.exe.string();
@@ -90,79 +177,108 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     for (std::string& a : args_text) argv.push_back(a.data());
     argv.push_back(nullptr);
 
-    std::map<std::string_view, std::string_view, std::less<>> overrides;
-    for (const auto& [name, value] : command.environment) overrides.insert_or_assign(name, value);
     std::vector<std::string> env_text;
     for (char** e = environ; e && *e; ++e) {
         const std::string_view entry(*e);
-        if (!overrides.contains(entry.substr(0, entry.find('=')))) env_text.emplace_back(entry);
+        if (command.kit_program && loader_variable(entry)) continue;
+        bool replaced = false;
+        for (const auto& [name, value] : command.environment)
+            if (entry.size() > name.size() && entry.starts_with(name) && entry[name.size()] == '=') replaced = true;
+        if (!replaced) env_text.emplace_back(entry);
     }
-    for (const auto& [name, value] : overrides) {
-        std::string entry(name);
-        entry.push_back('=');
-        entry.append(value);
-        env_text.push_back(std::move(entry));
+    // A variable given twice takes its last value, as on Windows (whose block keeps one entry a
+    // name): both were passed here, and the C library's getenv() found the first.
+    for (size_t i = 0; i < command.environment.size(); ++i) {
+        const std::string& name = command.environment[i].first;
+        bool later = false;
+        for (size_t k = i + 1; k < command.environment.size(); ++k)
+            if (command.environment[k].first == name) later = true;
+        if (!later) env_text.push_back(name + "=" + command.environment[i].second);
     }
     std::vector<char*> envp;
     for (std::string& e : env_text) envp.push_back(e.data());
     envp.push_back(nullptr);
 
-    // Check the working folder and target before opening any of the logs.
-    if (!command.cwd.empty()) {
-        struct stat folder{};
-        if (stat(command.cwd.c_str(), &folder) != 0)
-            return std::unexpected("can't open the program's working folder: " + std::string(std::strerror(errno)));
-        if (!S_ISDIR(folder.st_mode))
-            return std::unexpected("the program's working folder isn't a directory");
-        if (access(command.cwd.c_str(), X_OK) != 0)
-            return std::unexpected("can't enter the program's working folder: " + std::string(std::strerror(errno)));
+    // A program that can't be started leaves its logs as they were (the last run's errors are
+    // what the player needs then), as on Windows, which empties them only once it has started.
+    {
+        std::filesystem::path program = command.exe;
+        if (program.is_relative() && !command.cwd.empty()) program = command.cwd / program;
+        if (access(program.c_str(), X_OK) != 0 && !(command.kit_program && errno == EACCES && give_execute_bit(program.c_str()))) {
+            access(program.c_str(), X_OK);
+            const int e = errno;
+            if (command.kit_program && e == EACCES) {
+                if (const std::string note = programs_off_note(program.parent_path()); !note.empty()) return std::unexpected(note);
+                return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(e) +
+                                       "; it isn't marked as a program, and that couldn't be changed: unpack the download again, as yourself, into your home folder");
+            }
+            return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(e));
+        }
+        // A working folder the child couldn't enter (its chdir fails after the logs are opened).
+        if (!command.cwd.empty()) {
+            struct stat folder{};
+            int e = 0;
+            if (stat(command.cwd.c_str(), &folder) != 0) e = errno;
+            else if (!S_ISDIR(folder.st_mode)) e = ENOTDIR;
+            else if (access(command.cwd.c_str(), X_OK) != 0) e = errno;
+            if (e) return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(e));
+        }
     }
-    const auto program = command.exe.is_relative() && !command.cwd.empty() ? command.cwd / command.exe : command.exe;
-    struct stat program_info{};
-    if (stat(program.c_str(), &program_info) != 0)
-        return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(errno));
-    if (!S_ISREG(program_info.st_mode))
-        return std::unexpected("can't start " + command.exe.filename().string() + ": the program isn't a regular file");
-    if (access(program.c_str(), X_OK) != 0)
-        return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(errno));
-
-    const int flags = O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | (command.append ? O_APPEND : 0);
+    // A log to be replaced is written as a new file beside it, which takes the log's name only
+    // once the program has started: emptied at open, the last run's logs were lost when exec
+    // itself failed (a program for another processor, a missing interpreter), which access()
+    // doesn't see.
+    const int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (command.append ? O_APPEND : O_EXCL);
+    static std::atomic<unsigned> g_log_serial{0};
+    const auto fresh = [&](const std::filesystem::path& log) {
+        if (command.append) return log;
+        std::filesystem::path name = log;
+        name += ".starting-" + std::to_string(getpid()) + "-" + std::to_string(g_log_serial++);
+        return name;
+    };
+    // stderr named as stdout by another spelling (a link, "./run.log") shares its file: two
+    // descriptors with their own offsets wrote over each other.
+    bool err_is_out = command.err.empty() || command.err == command.out;
+    if (!err_is_out && !command.out.empty()) {
+        std::error_code same_ec;
+        err_is_out = std::filesystem::equivalent(command.out, command.err, same_ec) && !same_ec;
+    }
+    const std::filesystem::path out_file = command.out.empty() ? std::filesystem::path() : fresh(command.out);
+    const std::filesystem::path err_file = err_is_out ? std::filesystem::path() : fresh(command.err);
+    const auto discard_new_logs = [&] {
+        if (command.append) return;
+        if (!out_file.empty()) unlink(out_file.c_str());
+        if (!err_file.empty()) unlink(err_file.c_str());
+    };
+    // Standard input is /dev/null, never the launcher's own (as on Windows).
     const int in = open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (in < 0) return std::unexpected(std::string("can't open /dev/null: ") + std::strerror(errno));
-    const auto open_log = [&](const std::filesystem::path& target) -> std::expected<int, std::string> {
-        if (target.empty()) {
-            const int fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
-            if (fd < 0) return std::unexpected(std::string("can't open /dev/null: ") + std::strerror(errno));
-            return fd;
-        }
-        const int fd = open(target.c_str(), flags, 0644);
-        if (fd < 0) return std::unexpected("can't write " + target.string() + ": " + std::strerror(errno));
-        struct stat info{};
-        if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
-            close(fd);
-            return std::unexpected("the child log isn't a regular file: " + target.string());
-        }
-        return fd;
-    };
-    const auto out_opened = open_log(command.out);
-    if (!out_opened) {
+    const int out = command.out.empty() ? open("/dev/null", O_WRONLY | O_CLOEXEC) : open(out_file.c_str(), flags, 0644);
+    if (out < 0) {
+        const int e = errno;
         close(in);
-        return std::unexpected(out_opened.error());
+        return std::unexpected("can't write " + (command.out.empty() ? std::string("/dev/null") : command.out.string()) + ": " + std::strerror(e));
     }
-    const int out = *out_opened;
     int err = out;
-    std::error_code alias_error;
-    if (!command.err.empty() && command.err != command.out &&
-        (command.out.empty() || !std::filesystem::equivalent(command.out, command.err, alias_error))) {
-        const auto err_opened = open_log(command.err);
-        if (!err_opened) {
+    if (!err_is_out) {
+        err = open(err_file.c_str(), flags, 0644);
+        if (err < 0) {
+            const int e = errno;
             close(out);
             close(in);
-            return std::unexpected(err_opened.error());
+            if (!command.append && !out_file.empty()) unlink(out_file.c_str());
+            return std::unexpected("can't write " + command.err.string() + ": " + std::strerror(e));
         }
-        err = *err_opened;
     }
     const std::string cwd = command.cwd.string();
+    const int highest = highest_descriptor();
+    // The child starts with no signal blocked and SIGPIPE and SIGCHLD at their defaults: a blocked
+    // set and ignored signals survive exec. The forking thread may have signals blocked (SDL's
+    // threads block the terminal's), so a stop's SIGTERM never reached the compiler; a launcher
+    // started from a program that ignores SIGPIPE passed that on, so a tool writing into a closed
+    // pipe went on instead of ending.
+    sigset_t no_signals;
+    sigemptyset(&no_signals);
     // A pipe that closes on exec: the child writes errno into it if exec fails.
     // It must be close-on-exec from the start: the build's workers start
     // compilers at once, and one forked between another's pipe() and its
@@ -177,6 +293,7 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         close(in);
         close(out);
         if (err != out) close(err);
+        discard_new_logs();
         return std::unexpected(std::string("can't start a program: ") + std::strerror(e));
     }
 #else
@@ -186,46 +303,49 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         close(in);
         close(out);
         if (err != out) close(err);
+        discard_new_logs();
         return std::unexpected(std::string("can't start a program: ") + std::strerror(e));
     }
-    if (fcntl(report[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(report[1], F_SETFD, FD_CLOEXEC) < 0) {
-        const int e = errno;
-        close(report[0]);
-        close(report[1]);
-        close(in);
-        close(out);
-        if (err != out) close(err);
-        return std::unexpected(std::string("can't configure the child status pipe: ") + std::strerror(e));
-    }
+    fcntl(report[0], F_SETFD, FD_CLOEXEC);
+    fcntl(report[1], F_SETFD, FD_CLOEXEC);
 #endif
 
+    // A launcher started by a program that ignores SIGCHLD does so too, and the system then drops
+    // each child's exit code: every tool that ran well would look failed (255).
+    struct sigaction child_ends {};
+    if (sigaction(SIGCHLD, nullptr, &child_ends) == 0 && child_ends.sa_handler == SIG_IGN) signal(SIGCHLD, SIG_DFL);
+
     const pid_t parent = getpid();
+    const unsigned stops = g_stops.load();
     const pid_t pid = fork();
     if (pid == 0) {
-        const auto child_error = [&](int error) {
-            ssize_t result;
-            do { result = write(report[1], &error, sizeof error); } while (result < 0 && errno == EINTR);
-            _exit(127);
-        };
         if (command.build_tool) {
-            if (setpgid(0, 0) != 0) child_error(errno);
+            setpgid(0, 0);
 #if defined(__linux__)
-            if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) child_error(errno);  // ends with the launcher
-            if (getppid() != parent) child_error(ECANCELED);
+            prctl(PR_SET_PDEATHSIG, SIGKILL);  // ends with the launcher
+            if (getppid() != parent) _exit(127);
 #endif
         }
         if (command.low_priority) setpriority(PRIO_PROCESS, 0, 10);
-        if (!cwd.empty() && chdir(cwd.c_str()) != 0) child_error(errno);
-        if (!command.append) {
-            if (!command.out.empty() && ftruncate(out, 0) != 0) child_error(errno);
-            if (err != out && ftruncate(err, 0) != 0) child_error(errno);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+        pthread_sigmask(SIG_SETMASK, &no_signals, nullptr);
+        close_inherited(highest);
+        dup2(in, 0);
+        dup2(out, 1);
+        dup2(err, 2);
+        // dup2 onto itself (a launcher started with 0, 1 or 2 closed, so open() gave it out)
+        // keeps close-on-exec: the program would start without it.
+        for (int fd = 0; fd <= 2; ++fd) fcntl(fd, F_SETFD, 0);
+        if (!cwd.empty() && chdir(cwd.c_str()) != 0) {
+            const int e = errno;
+            (void)!write(report[1], &e, sizeof e);
+            _exit(127);
         }
-        if (dup2(in, 0) < 0 || dup2(out, 1) < 0 || dup2(err, 2) < 0) child_error(errno);
-        // dup2 onto itself keeps close-on-exec. A launcher can start with standard descriptors closed.
-        for (int fd = 0; fd <= 2; ++fd)
-            if (fcntl(fd, F_SETFD, 0) != 0) child_error(errno);
         execve(exe.c_str(), argv.data(), envp.data());
-        child_error(errno);
+        const int e = errno;
+        (void)!write(report[1], &e, sizeof e);
+        _exit(127);
     }
     (void)parent;
     const int fork_errno = errno;
@@ -236,66 +356,53 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     if (err != out) close(err);
     if (pid < 0) {
         close(report[0]);
+        discard_new_logs();
         return std::unexpected(std::string("can't start a program: ") + std::strerror(fork_errno));
     }
     if (command.build_tool) {
         setpgid(pid, pid);  // as the child does: whichever runs first
         const std::lock_guard lock(g_mutex);
         g_tools.insert(pid);
-        if (g_stops.load() != stops) kill(-pid, SIGKILL);  // stopped while it was being started
+        if (g_no_more_tools || g_stops.load() != stops) kill(-pid, SIGKILL);  // stopped while it was being started
     }
     int child_errno = 0;
     ssize_t got;
     do got = read(report[0], &child_errno, sizeof child_errno);
     while (got < 0 && errno == EINTR);
-    const int pipe_error = errno;
     close(report[0]);
-    Process p(pid, command.build_tool);
-    if (got != 0) {
-        if (got != static_cast<ssize_t>(sizeof child_errno)) {
-            child_errno = got < 0 ? pipe_error : EIO;
-            p.terminate();
-        }
+    Process p(pid);
+    if (got == static_cast<ssize_t>(sizeof child_errno)) {
         p.wait();
+        discard_new_logs();  // the last run's logs stay as they were
         return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(child_errno));
+    }
+    // Started: its new logs take the old ones' names (it goes on writing to them under the new name).
+    if (!command.append) {
+        // (A rename refused leaves the new log under its own name rather than lose what it gets.)
+        if (!out_file.empty()) (void)std::rename(out_file.c_str(), command.out.c_str());
+        if (!err_file.empty()) (void)std::rename(err_file.c_str(), command.err.c_str());
     }
     return p;
 }
 
 Process::Process(Process&& other) noexcept
-    : pid_(std::exchange(other.pid_, -1)), exit_fd_(std::exchange(other.exit_fd_, -1)),
-      build_tool_(other.build_tool_), monitor_attempted_(other.monitor_attempted_), done_(other.done_), code_(other.code_) {}
+    : pid_(std::exchange(other.pid_, -1)), done_(std::exchange(other.done_, false)), code_(std::exchange(other.code_, 0)), peak_(std::exchange(other.peak_, 0)) {}
 
 Process& Process::operator=(Process&& other) noexcept {
     if (this != &other) {
+        // The child this held is let go as the destructor lets it go. Overwritten, as before, it
+        // was forgotten without being reaped (a zombie until the launcher ended), and a build tool
+        // went on running with nothing left to wait for it or stop it.
         release();
         pid_ = std::exchange(other.pid_, -1);
-        exit_fd_ = std::exchange(other.exit_fd_, -1);
-        build_tool_ = other.build_tool_;
-        monitor_attempted_ = other.monitor_attempted_;
-        done_ = other.done_;
-        code_ = other.code_;
+        done_ = std::exchange(other.done_, false);
+        code_ = std::exchange(other.code_, 0);
+        peak_ = std::exchange(other.peak_, 0);
     }
     return *this;
 }
 
 Process::~Process() { release(); }
-
-void Process::release() {
-    if (pid_ >= 0 && !done_) {
-        if (build_tool_) {
-            terminate();
-            wait();
-        } else {
-            running();  // reap an exited game while leaving a running one alone
-        }
-    }
-    close_monitor();
-}
-
-void Process::close_monitor() {
-    if (exit_fd_ >= 0) close(std::exchange(exit_fd_, -1));
-}
 
 namespace {
 
@@ -305,95 +412,97 @@ unsigned long exit_code(int status) {
     return 255;
 }
 
-void forget_tool(int pid) {
-    const std::lock_guard lock(g_mutex);
-    g_tools.erase(pid);
+// The largest of its own and its finished children's resident sizes (Linux: KiB, macOS: bytes).
+std::uint64_t peak_of(const rusage& used) {
+    const auto most = static_cast<std::uint64_t>(used.ru_maxrss > 0 ? used.ru_maxrss : 0);
+#if defined(__APPLE__)
+    return most;
+#else
+    return most * 1024;
+#endif
 }
 
 }  // namespace
 
+// A build tool still running ends with its handle, as on Windows, where closing its job object
+// ends it. Anything else (the game, after a relaunch; a program the system opens a file with)
+// is left to run, and reaped by a thread of its own when it ends instead of staying a zombie.
+void Process::release() {
+    const pid_t pid = std::exchange(pid_, -1);
+    if (pid < 0 || done_) return;
+    bool tool = false;
+    {
+        const std::lock_guard lock(g_mutex);
+        tool = g_tools.contains(pid);
+    }
+    if (tool) {
+        kill(-pid, SIGKILL);
+        int status = 0;
+        (void)wait_child(pid, status, true);
+        return;
+    }
+    std::thread([pid] {
+        int status = 0;
+        pid_t r;
+        do r = waitpid(pid, &status, 0);
+        while (r < 0 && errno == EINTR);
+    }).detach();
+}
+
+void Process::wait_a_little() { std::this_thread::sleep_for(std::chrono::milliseconds(15)); }
+
 bool Process::running() {
     if (pid_ < 0 || done_) return false;
     int status = 0;
-    pid_t r;
-    do r = waitpid(pid_, &status, WNOHANG);
-    while (r < 0 && errno == EINTR);  // a signal isn't its end (as wait() has it)
+    rusage used{};
+    const pid_t r = wait_child(pid_, status, false, &used);  // a signal isn't its end (as wait() has it)
     if (r == 0) return true;
     done_ = true;
-    close_monitor();
     code_ = r == pid_ ? exit_code(status) : 255;
-    forget_tool(pid_);
+    if (r == pid_) peak_ = peak_of(used);
     return false;
-}
-
-bool Process::running_after(unsigned milliseconds) {
-    if (!running()) return false;
-#if defined(__linux__) && defined(SYS_pidfd_open)
-    if (!monitor_attempted_) {
-        monitor_attempted_ = true;
-        exit_fd_ = static_cast<int>(syscall(SYS_pidfd_open, pid_, 0));
-    }
-    if (exit_fd_ >= 0) {
-        pollfd event{exit_fd_, POLLIN, 0};
-        const int timeout = static_cast<int>(std::min(milliseconds, static_cast<unsigned>(INT_MAX)));
-        const int result = poll(&event, 1, timeout);
-        if (result >= 0 || errno == EINTR) return running();
-        close_monitor();
-    }
-#elif defined(__APPLE__)
-    if (!monitor_attempted_) {
-        monitor_attempted_ = true;
-        {
-            const std::lock_guard lock(g_fork_mutex);
-            exit_fd_ = kqueue();
-            if (exit_fd_ >= 0 && fcntl(exit_fd_, F_SETFD, FD_CLOEXEC) < 0) close_monitor();
-        }
-        if (exit_fd_ >= 0) {
-            struct kevent change{};
-            EV_SET(&change, static_cast<uintptr_t>(pid_), EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, nullptr);
-            if (kevent(exit_fd_, &change, 1, nullptr, 0, nullptr) < 0) close_monitor();
-        }
-    }
-    if (exit_fd_ >= 0) {
-        const timespec timeout{static_cast<time_t>(milliseconds / 1000), static_cast<long>(milliseconds % 1000) * 1'000'000L};
-        struct kevent event{};
-        const int result = kevent(exit_fd_, nullptr, 0, &event, 1, &timeout);
-        if (result == 0 || (result > 0 && !(event.flags & EV_ERROR)) || (result < 0 && errno == EINTR)) return running();
-        close_monitor();
-    }
-#endif
-    std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
-    return running();
 }
 
 unsigned long Process::wait() {
     if (pid_ < 0) return 255;
     if (!done_) {
         int status = 0;
-        pid_t r;
-        do r = waitpid(pid_, &status, 0);
-        while (r < 0 && errno == EINTR);
+        rusage used{};
+        const pid_t r = wait_child(pid_, status, true, &used);
         done_ = true;
-        close_monitor();
         code_ = r == pid_ ? exit_code(status) : 255;
-        forget_tool(pid_);
+        if (r == pid_) peak_ = peak_of(used);
     }
     return code_;
 }
 
+std::uint64_t Process::peak_memory() const { return peak_; }
+
 void Process::terminate() {
     if (pid_ < 0 || done_) return;
-    kill(build_tool_ ? -pid_ : pid_, SIGKILL);
+    bool tool = false;
+    {
+        const std::lock_guard lock(g_mutex);
+        tool = g_tools.contains(pid_);
+    }
+    kill(tool ? -pid_ : pid_, SIGKILL);
 }
 
-std::expected<unsigned long, std::string> run(const Command& command) {
+void Process::ask_to_end() {
+    if (pid_ >= 0 && !done_) kill(pid_, SIGTERM);
+}
+
+std::expected<unsigned long, std::string> run(const Command& command, std::uint64_t* peak) {
     auto p = Process::start(command);
     if (!p) return std::unexpected(p.error());
-    return p->wait();
+    const unsigned long code = p->wait();
+    if (peak) *peak = p->peak_memory();
+    return code;
 }
 
-void stop_build_tools() {
+void stop_build_tools(bool for_good) {
     const std::lock_guard lock(g_mutex);
+    g_no_more_tools = g_no_more_tools || for_good;
     ++g_stops;
     for (const int pid : g_tools) kill(-pid, SIGKILL);
 }

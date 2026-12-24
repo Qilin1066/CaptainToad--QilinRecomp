@@ -1,12 +1,12 @@
 // The settings menu over the game: F1 or Escape (a controller: Back and Start
 // together, which alone are the Switch's - and +) open and close it. It has Controls, Display, Sound and Console
 // pages; while it's open the game is paused (when the program gives it a way to), and closing it saves the
-// settings. A hint says how to open it for the first seconds of a run.
+// settings. A hint says how to open it for the first seconds of the first start.
 //
 // Controls are set by pressing them: Add on a button's row, then the key or the pad's button. What the menu changes
 // is applied as it changes (apply.hpp), except what only the next start takes, which the menu says.
 //
-// F3 switches the frame times, top left. F11 and Alt+Enter (the display's own) switch full screen; the menu keeps
+// F12 saves the picture as F9 does, unless a control has it. F3 switches the frame times, top left. F11 and Alt+Enter (the display's own) switch full screen; the menu keeps
 // the setting in step with it.
 //
 // Dear ImGui (MIT) with its SDL3 backend for input and its Vulkan backend drawing over the picture (display.hpp's
@@ -25,6 +25,7 @@
 
 #include "nx/settings/settings.hpp"
 #include "nx/save/import.hpp"
+#include "qilin/host/computer_sleep.hpp"
 #include "qilin/host/display.hpp"
 
 namespace nx::settings {
@@ -63,6 +64,10 @@ public:
     bool take_controls_changed();
     // Said in the hint's place for a while, and in the menu (the settings file's mistakes at start).
     void notify(const std::string& text, uint64_t ms = 20000);
+    // The first start: how to open the menu, said for a few seconds. (Someone who has settings has seen it.)
+    void show_hint();
+    // The controller `id`'s `buttons` as the game may see them: Back and Start kept from it on their way to the menu.
+    uint32_t game_pad_buttons(uint32_t id, uint32_t buttons);
 
 private:
     qilin::MenuShortcut menu_shortcut_;
@@ -89,6 +94,10 @@ private:
     bool capture_ready();
     void bind(const Binding& b);
     void overridden_note(const char* key);
+    void pause_for_interruptions();
+    bool key_bound(const char* name) const;
+    void help_section();
+    std::string report_details() const;
 
     qilin::host::Display& display_;
     Settings& s_;
@@ -106,6 +115,9 @@ private:
     bool sdl_backend_ = false, vulkan_backend_ = false;
     float dpi_ = 1.0f;
     unsigned scaled_for_ = 0;
+    std::array<bool, 2> had_pad_{};      // the players' controllers at the last pass
+    qilin::host::SleepWatch sleep_;
+    std::string help_note_;
     bool hint_ = false, drawn_ = false, controls_changed_ = false;
     uint64_t hint_until_ = 0;  // SDL ticks (ms)
     qilin::host::FrameTimes::Summary frame_summary_;

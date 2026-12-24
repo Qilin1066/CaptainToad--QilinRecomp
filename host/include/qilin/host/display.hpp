@@ -36,6 +36,11 @@ public:
         uint32_t width = 1280, height = 720;  // the window's, or the headless target's, size
         bool headless = false;
         bool fullscreen = false;              // borderless, at the desktop's mode
+        // The window's place on the desktop (its top left corner), as last left; kCentered: centred on its display, as
+        // it also is where no display shows that place any more. And whether it was maximized.
+        static constexpr int kCentered = -32768;
+        int x = kCentered, y = kCentered;
+        bool maximized = false;
         std::string monitor;                  // the display's name; empty or missing: the main one
         Picture picture;
         std::filesystem::path controller_history;
@@ -78,6 +83,7 @@ public:
     void set_player_controllers(const std::array<std::string, 4>& keys);
     void reset_player_order();
     bool pad_connected(int place) const;
+    uint32_t pad_id(int place) const;  // SDL's number for that controller (0: none), as its events have it
     std::string player_controller_name(int place) const;
     // What the face buttons {south, east, west, north} of the controller used last (else the first) are printed
     // with; all unknown with none.
@@ -140,6 +146,7 @@ public:
     void set_mouse_delta_middle_only(bool on);
     // One request per focused, non-repeating F9 press, consumed by the caller.
     bool take_screenshot_request();
+    void request_screenshot();  // (the menu's: F12, where no control has it)
     // Rumble, on or off: on every controller, or on the one at a place.
     void rumble(bool on);
     void rumble_pad(int place, bool on);
@@ -195,6 +202,12 @@ public:
     // True once after the window entered or left full screen, however it did
     // (F11, Alt+Enter, the menu, the window manager): for saving the setting.
     bool take_fullscreen_changed();
+    // Where the window is, for the next start: false (and nothing changed) in full screen, minimised or headless.
+    // Maximized, only that is told: the place and size to come back to are the ones from before.
+    bool window_geometry(int& x, int& y, uint32_t& width, uint32_t& height, bool& maximized) const;
+    // Run `step` (one pass of the caller's loop, without polling) while the window is being moved or resized: Windows
+    // holds poll() for as long as the mouse holds the title bar or an edge, and the game stood still with it.
+    void set_live_resize(std::function<void()> step);
     // The displays connected, by name, and moving the window to one (empty: the main one).
     std::vector<std::string> monitors() const;
     struct MonitorMode {
@@ -245,6 +258,11 @@ bool use_controller_db(const char* folder);
 // sRGB's colour space; 8 bits a channel where offered, else 10 or 16 (a display offering only those);
 // failing those, the first in sRGB's colour space, else the first. UNDEFINED if none is offered.
 VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& formats);
+
+// The present mode, of those the surface offers: with vsync FIFO; without, on a variable-refresh
+// display immediate (so the display keeps following the pictures), else mailbox (no tearing), else
+// immediate, else FIFO after all.
+VkPresentModeKHR present_mode(const std::vector<VkPresentModeKHR>& modes, bool vsync, bool variable_refresh);
 
 // A controller's key (controllers() and the settings' choice), from `family` (its kind and serial,
 // or its name where it has none) and a number telling identical ones apart: the number it had when

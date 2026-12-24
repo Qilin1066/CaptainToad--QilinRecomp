@@ -51,12 +51,19 @@ enum class Channels : uint8_t { stereo, surround };  // surround: 5.1
 enum class AntiAliasing : uint8_t { off, fxaa, smaa };
 
 inline constexpr unsigned kMenuScaleMin = 75, kMenuScaleMax = 200;
+inline constexpr int kWindowCentered = -32768;
 
 struct Settings {
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     // [display]
     bool fullscreen = false;   // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
     bool pause_unfocused = false;
+    bool pause_on_disconnect = false;  // a controller that played is gone: the menu opens, the game paused
+    bool pause_asleep = false;         // the same after the computer slept
+    // The window as last left (never in full screen): 0 x 0, 1280x720; kWindowCentered, centred.
+    unsigned window_width = 0, window_height = 0;
+    int window_x = kWindowCentered, window_y = kWindowCentered;
+    bool window_maximized = false;
     std::string monitor;       // the display's name (empty: the main one)
     Aspect aspect = Aspect::r16_9;
     // The frame buffers' height in percent of the game's own (docked 1080, handheld 720); 0: auto, the window's height.
@@ -215,6 +222,9 @@ Settings parse_settings_keeping_going(const std::string& text, std::vector<std::
 // The file's text, with comments explaining each part.
 void set_original_display(Settings& s, bool original);
 std::string settings_text(const Settings& s);
+// The settings that aren't at their defaults, for the log and a report ("vsync = false"). A controller, sound device
+// or display chosen is said without its name.
+std::vector<std::string> changed_settings(const Settings& s);
 
 std::filesystem::path settings_file(const std::filesystem::path& folder);  // <folder>/captaintoad.ini
 struct Loaded {
@@ -222,10 +232,13 @@ struct Loaded {
     std::vector<std::string> problems;  // for the player (the menu's banner): short
     std::vector<std::string> log;       // for the log: everything
     bool writable = true;               // false: the file couldn't be read or written; the menu shouldn't save
+    bool first_start = false;           // there was no file: the defaults were written
 };
 // Read <folder>/captaintoad.ini, or write the defaults there if it's missing.
 Loaded load_settings(const std::filesystem::path& folder);
-// Write it back (through a temporary file, so a failure leaves the old one); false if it can't be written.
+// Write it back (through a temporary file, so a failure leaves the old one); false if it can't be written. Not written
+// where nothing changed. A file changed by someone else since this program last read or wrote it is first kept beside
+// it as captaintoad.ini.edited.
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
 
 // save_settings on a thread of its own, for the menu: it runs on the thread that draws and presents, and a write

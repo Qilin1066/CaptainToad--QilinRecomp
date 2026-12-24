@@ -1,12 +1,13 @@
 // "Save crash report" (crash_report.hpp).
 #include "crash_report.hpp"
 
+#include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <compare>
 #include <cstdint>
 #include <optional>
+#include <vector>
 #include <ctime>
 #include <fstream>
 
@@ -15,19 +16,23 @@
 #include "process.hpp"
 #include "profile_redaction.hpp"
 
+#ifndef QILIN_LAUNCHER_VERSION
+#define QILIN_LAUNCHER_VERSION "unknown"
+#endif
+
 namespace qilin::launcher {
 namespace fs = std::filesystem;
 
 namespace {
 
 // Keep the last MiB of each launcher log. Captures allow longer excerpts.
-std::expected<bool, std::string> stage_log(const fs::path& source, const fs::path& stage,
+std::expected<void, std::string> stage_log(const fs::path& source, const fs::path& stage,
                                            const ProfileRedaction& privacy, std::streamoff limit = 1 << 20) {
     std::error_code ec;
     const auto status = fs::symlink_status(long_path(source), ec);
-    if (ec == std::errc::no_such_file_or_directory) return false;
+    if (ec == std::errc::no_such_file_or_directory) return {};
     if (ec) return std::unexpected("Can't check " + show(source.filename()) + ": " + ec.message());
-    if (!fs::is_regular_file(status)) return false;
+    if (!fs::is_regular_file(status)) return {};
     std::ifstream in(long_path(source), std::ios::binary | std::ios::ate);
     if (!in) return std::unexpected("Can't read " + show(source.filename()));
     const std::streamoff size = in.tellg();
@@ -36,12 +41,13 @@ std::expected<bool, std::string> stage_log(const fs::path& source, const fs::pat
     std::string tail(static_cast<std::size_t>(count), '\0');
     if (!in.seekg(size - count) || !in.read(tail.data(), count)) return std::unexpected("Can't read " + show(source.filename()));
     privacy.redact(tail);
-    size_t start = tail.size() > static_cast<std::size_t>(limit) ? tail.size() - static_cast<std::size_t>(limit) : 0;
-    if (size > limit)
-        for (int bytes = 0; bytes < 3 && start < tail.size() && (static_cast<unsigned char>(tail[start]) & 0xc0) == 0x80; ++bytes) ++start;
-    const auto saved = write_file(long_path(stage / source.filename()), std::string_view(tail).substr(start));
-    if (!saved) return std::unexpected(saved.error());
-    return size > limit;
+    if (tail.size() > static_cast<std::size_t>(limit)) {
+        std::size_t start = tail.size() - static_cast<std::size_t>(limit);
+        // (Not from the middle of a character: some readers then take the whole file for another encoding.)
+        for (int more = 0; more < 3 && start < tail.size() && (static_cast<unsigned char>(tail[start]) & 0xC0) == 0x80; ++more) ++start;
+        tail.erase(0, start);
+    }
+    return write_file(long_path(stage / source.filename()), tail);
 }
 
 bool capture_timestamp(std::string_view stem) {
@@ -62,28 +68,29 @@ bool capture_timestamp(std::string_view stem) {
 }
 
 // A capture's place in time: its second, then the host's tick and serial after it
-// (capture-<date>-<time>-<process>-<tick>-<serial>), as numbers. The process is a final tie-breaker.
+// (capture-<date>-<time>-<process>-<tick>-<serial>), as numbers: as text, a tick of
+// "999" came after one of "1000" in the same second. The process doesn't order them.
 struct CaptureOrder {
     std::string second;
-    std::uint64_t tick = 0, serial = 0, process = 0;
+    std::uint64_t tick = 0, serial = 0;
     auto operator<=>(const CaptureOrder&) const = default;
 };
 
-std::optional<CaptureOrder> capture_order(std::string_view stamp) {
-    const auto second = stamp.substr(0, 15);
-    if (!capture_timestamp(second)) return std::nullopt;
-    CaptureOrder order{std::string(second)};
-    stamp.remove_prefix(15);
-    if (stamp.empty()) return order;  // older captures named only by their timestamp
-    for (auto* value : {&order.process, &order.tick, &order.serial}) {
-        if (!stamp.starts_with('-')) return std::nullopt;
-        stamp.remove_prefix(1);
-        if (stamp.empty()) return std::nullopt;
-        const auto [end, error] = std::from_chars(stamp.data(), stamp.data() + stamp.size(), *value);
-        if (error != std::errc{}) return std::nullopt;
-        stamp.remove_prefix(static_cast<std::size_t>(end - stamp.data()));
+CaptureOrder capture_order(std::string_view stamp) {
+    CaptureOrder order{std::string(stamp.substr(0, 15))};
+    std::vector<std::uint64_t> fields;
+    for (std::string_view rest = stamp.size() > 16 ? stamp.substr(16) : std::string_view(); !rest.empty();) {
+        const std::size_t dash = std::min(rest.find('-'), rest.size());
+        std::uint64_t value = 0;
+        for (const char c : rest.substr(0, dash)) value = c >= '0' && c <= '9' && value < UINT64_MAX / 10 ? value * 10 + std::uint64_t(c - '0') : value;
+        fields.push_back(value);
+        rest.remove_prefix(std::min(dash + 1, rest.size()));
     }
-    return stamp.empty() ? std::optional{order} : std::nullopt;
+    if (fields.size() == 3) {
+        order.tick = fields[1];
+        order.serial = fields[2];
+    }
+    return order;
 }
 
 bool capture_piece(const fs::path& name) {
@@ -136,7 +143,6 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
                                                const ProfileRedaction& privacy) {
     fs::path latest;
     std::optional<CaptureOrder> latest_time;
-    bool latest_archive = false;
     std::error_code ec;
     const auto root = fs::symlink_status(long_path(captures), ec);
     if (ec == std::errc::no_such_file_or_directory || (!ec && !fs::is_directory(root))) return {};
@@ -144,17 +150,20 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
     const fs::directory_iterator end;
     for (fs::directory_iterator it(long_path(captures), ec); !ec && it != end; it.increment(ec)) {
         const auto& entry = *it;
-        std::error_code item_error;
-        const auto status = entry.symlink_status(item_error);
-        if (item_error) continue;  // A capture can disappear while the launcher is scanning.
+        const auto status = entry.symlink_status(ec);
+        if (ec) break;
         const bool archive = fs::is_regular_file(status) && entry.path().extension() == ".tar";
         if (!archive && !fs::is_directory(status)) continue;
         std::string stamp = show(archive ? entry.path().stem() : entry.path().filename());
         if (stamp.starts_with("capture-")) stamp.erase(0, 8);
-        // A directory beside its TAR means the runtime did not finish packing it.
-        const auto order = capture_order(stamp);
-        if (!order || (latest_time && (*order < *latest_time ||
-                                      (*order == *latest_time && (archive || !latest_archive))))) continue;
+        // A directory beside a TAR means the runtime did not finish packing it.
+        // The host's names go on after the time (capture-<date>-<time>-<process>-<tick>-<serial>,
+        // host/src/capture.cpp): only the time is checked, so those count too (none did).
+        const bool timed = capture_timestamp(std::string_view(stamp).substr(0, 15)) && (stamp.size() == 15 || stamp[15] == '-');
+        if (!timed) continue;
+        const CaptureOrder order = capture_order(stamp);
+        if (latest_time && (order < *latest_time || (order == *latest_time && archive))) continue;
+        std::error_code item_error;
         if (archive) {
             const auto size = entry.file_size(item_error);
             if (item_error || size == 0) continue;
@@ -170,11 +179,10 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
         }
         latest = entry.path();
         latest_time = order;
-        latest_archive = archive;
     }
     if (ec) return std::unexpected("Can't read F9 captures: " + ec.message());
     if (latest.empty()) return {};
-    if (latest_archive) {
+    if (latest.extension() == ".tar") {
         if (privacy.active()) return stage_capture_archive(latest, stage / latest.filename(), privacy);
         fs::copy_file(latest, long_path(stage / latest.filename()), ec);
     } else {
@@ -182,23 +190,19 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
         const fs::path target = long_path(stage / latest.filename());
         fs::create_directory(target, ec);
         if (ec) return std::unexpected("Can't stage the F9 capture: " + ec.message());
-        std::string skipped;
         for (fs::directory_iterator it(latest, ec); !ec && it != end; it.increment(ec)) {
             const fs::path name = it->path().filename();
-            if (!capture_piece(name)) continue;
-            std::error_code item_error;
-            const auto status = it->symlink_status(item_error);
-            if (!item_error && fs::is_regular_file(status)) {
+            const auto status = it->symlink_status(ec);
+            if (ec) break;
+            if (fs::is_regular_file(status) && capture_piece(name)) {
                 if (privacy.active() && name == "trace.txt") {
-                    if (const auto result = stage_log(it->path(), target, privacy, 16 << 20); !result && skipped.empty())
-                        skipped = result.error();
+                    if (const auto result = stage_log(it->path(), target, privacy, 16 << 20); !result) return result;
                 } else {
-                    fs::copy_file(it->path(), target / name, item_error);
+                    fs::copy_file(it->path(), target / name, ec);
                 }
+                if (ec) break;
             }
-            if (item_error && skipped.empty()) skipped = show(name) + ": " + item_error.message();
         }
-        if (!skipped.empty() && !ec) return std::unexpected("Can't stage part of the F9 capture: " + skipped);
     }
     if (ec) return std::unexpected("Can't stage the F9 capture: " + ec.message());
     return {};
@@ -208,7 +212,7 @@ struct ReportStage {
     fs::path directory;
     ~ReportStage() {
         std::error_code ec;
-        fs::remove_all(long_path(directory), ec);
+        remove_tree(directory, ec);
     }
 };
 
@@ -260,13 +264,15 @@ std::expected<fs::path, std::string> save_crash_report(const Kit& kit, unsigned 
     const auto fingerprint = sha256_file(long_path(kit.game_exe()));
     const ProfileRedaction privacy;
     std::string metadata = "Game: " + kit.title + "\nBuild: " + kit.wanted() + "\nKit version: " + kit.version +
-                                 "\nHost: " + release_asset_suffix() + "\nArchitecture: " + host_architecture() +
+                                 "\nLauncher: " QILIN_LAUNCHER_VERSION "\nHost: " + release_asset_suffix() +
+                                 // The system's own version: a crash that only one Windows build or
+                                 // one distribution's drivers show is found by it.
+                                 "\nSystem: " + system_description() + "\nArchitecture: " + host_architecture() +
                                  "\nRunner SHA-256: " + (fingerprint ? *fingerprint : "unavailable") +
                                  "\nExit: " + describe_exit(exit_code) + "\n";
     for (const auto& log : {kit.run_log(), kit.run_errors(), kit.build_log()}) {
-        const auto copied = stage_log(log, contents, privacy);
-        if (!copied) metadata += "Log unavailable: " + copied.error() + "\n";
-        else if (*copied) metadata += "Log tail: " + show(log.filename()) + " (last 1 MiB)\n";
+        if (const auto copied = stage_log(log, contents, privacy); !copied)
+            metadata += "Log unavailable: " + copied.error() + "\n";
     }
     if (!captures.empty()) {
         if (const auto copied = stage_capture(captures, contents, privacy); !copied)

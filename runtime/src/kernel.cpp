@@ -23,6 +23,7 @@
 #include "kernel_state.h"
 #include "kernel_tls.hpp"
 #include "platform.hpp"
+#include "guest_clock.hpp"
 #include "guest_sched.h"
 #include "wait_queues.hpp"
 
@@ -141,7 +142,8 @@ uint64_t system_tick() {  // 19.2 MHz
     if (replay::active()) return replay::system_tick();  // a replay's fixed clock
 #endif
     static const uint64_t start = plat::monotonic_ns();
-    const uint64_t ns = plat::monotonic_ns() - start;
+    static GuestClock clock;  // (the time the computer sleeps left out)
+    const uint64_t ns = uint64_t(clock.read(int64_t(plat::monotonic_ns() - start)));
     return ns / 1000 * 192 / 10 + (ns % 1000) * 192 / 10000;
 }
 

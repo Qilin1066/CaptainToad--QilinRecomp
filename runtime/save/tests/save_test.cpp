@@ -607,6 +607,27 @@ void test_selected_file(const fs::path& root) {
             check(false, "backup choices include the previous committed save");
         }
     }
+    {
+        const fs::path history = root / "start-backups";
+        const auto automatic = [&] {
+            std::error_code ec;
+            size_t n = 0;
+            for (const Found& f : find_save_backups(history, ec)) n += f.backup_label == "auto";
+            return n;
+        };
+        check(keep_start_backup(history, 2).ok && automatic() == 0, "no save yet: nothing kept at a start");
+        write(save_folder(history) / kSaveFile, game_data(1));
+        const auto first = keep_start_backup(history, 2);
+        check(first.ok && read(first.backup / kSaveFile) == game_data(1), "a start keeps a copy of the save");
+        check(keep_start_backup(history, 2).backup.empty() && automatic() == 1, "an unchanged save isn't copied again");
+        const auto named = backup_current_save(history, "Mine");
+        for (int k = 2; k < 6; ++k) {
+            write(save_folder(history) / kSaveFile, game_data(k));
+            check(keep_start_backup(history, 2).ok, "a changed save is copied");
+        }
+        check(automatic() == 2 && named.ok && read(named.backup / kSaveFile) == game_data(1),
+              "the newest automatic copies stay, and every backup made by hand");
+    }
     const fs::path ordered = root / "ordered-backups";
     const auto ninth = ordered / "save-backup-20261221-020304-9--Chapter";
     const auto tenth = ordered / "save-backup-20261221-020304-10--Chapter";

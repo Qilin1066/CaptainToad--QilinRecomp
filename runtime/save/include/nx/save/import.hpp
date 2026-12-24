@@ -111,6 +111,11 @@ struct Result {
 
 // Make another copy of the committed save while the game is closed.
 Result backup_current_save(const std::filesystem::path& data, std::string_view label = {});
+// At a start, before the game runs: a copy of the committed save, where it isn't the newest backup's already, as a
+// local backup labelled "auto" the import menu offers. The newest `keep` of those stay; other backups are never
+// removed. Nothing to do (no save yet, or no change) is ok, with no message.
+inline constexpr size_t kStartBackups = 10;
+Result keep_start_backup(const std::filesystem::path& data, size_t keep = kStartBackups);
 // Copy the validated committed save to a new file. The caller holds the data folder lock.
 Result export_current_save(const std::filesystem::path& data, const std::filesystem::path& destination);
 std::vector<std::filesystem::path> list_save_backups(const std::filesystem::path& data, std::error_code& error);

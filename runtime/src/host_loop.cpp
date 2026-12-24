@@ -23,8 +23,14 @@
 #include <nx/runtime.h>
 #include <qilin/host/capture.hpp>
 #include <qilin/host/display.hpp>
+#include <qilin/host/quit_request.hpp>
+#include <qilin/host/start_mark.hpp>
+#include <qilin/host/vulkan.hpp>
 #include <qilin/path.hpp>
 #include <qilin/rt/file.hpp>
+
+#include <SDL3/SDL_cpuinfo.h>
+#include <SDL3/SDL_platform.h>
 
 #if TOAD_HID
 #include <nx/hid/hid.hpp>
@@ -85,11 +91,14 @@ constexpr int kPlayers = 4;
 // The settings' bindings: a controller's state and the keyboard (null: none held) to the game's pad.
 using RemapFn = std::function<qilin::host::PadState(const qilin::host::PadState& pad, const bool* keys, int key_count)>;
 
+// A controller's (SDL's number) buttons as the game may see them.
+using ButtonFilter = std::function<uint32_t(uint32_t id, uint32_t buttons)>;
+
 class DisplayPads final : public hid::PadSource {
 public:
     // Main thread, after Display::poll. `remap`: the settings' bindings for the first player (null: the host's).
-    // `idle`: the game gets no input (the menu is open).
-    bool sample(qilin::host::Display& d, const RemapFn& remap, bool idle) {
+    // `idle`: the game gets no input (the menu is open). `shown`: which of a pad's buttons the game sees (all).
+    bool sample(qilin::host::Display& d, const RemapFn& remap, bool idle, const ButtonFilter& shown = {}) {
         std::array<qilin::host::PadState, kPlayers> pads;
         std::array<bool, kPlayers> connected{};
         constexpr size_t kMotionBacklog = 200;
@@ -105,13 +114,15 @@ public:
         bool active = held || has_touch || (blocked && keys && std::any_of(keys, keys + key_count, [](bool down) { return down; }));
         const auto moved = [](float x, float y) { return x * x + y * y > 0.10f * 0.10f; };
         for (int k = 0; k < kPlayers; k++) {
-            const auto raw = d.pad_state(k);
+            const auto held_now = d.pad_state(k);
+            auto raw = held_now;
+            if (shown && !blocked) raw.buttons = shown(d.pad_id(k), raw.buttons);
             if (k == 0) first_pad = raw;
             pads[k] = blocked ? qilin::host::PadState{} : k == 0 && remap ? remap(raw, keys, key_count) : raw;
             connected[k] = k == 0 || d.pad_connected(k);
             d.take_motion(k, motion_batch_[k], blocked ? 0 : kMotionBacklog);
             if (blocked) {
-                active |= raw.buttons || moved(raw.left_x, raw.left_y) || moved(raw.right_x, raw.right_y) ||
+                active |= held_now.buttons || moved(raw.left_x, raw.left_y) || moved(raw.right_x, raw.right_y) ||
                           raw.left_trigger > 0.10f || raw.right_trigger > 0.10f;
             }
         }
@@ -247,6 +258,7 @@ void host_loop(const HostOptions& options) {
     // The host's fatal errors (a lost GPU, out of device memory, a surface lost for good) into the game's log, as its
     // own are: without this they went to stderr only, which a player's windowed program has nowhere to show.
     qilin::host::set_fatal_handler([](const char* message) { fatal("%s", message); });
+    qilin::host::set_log_handler([](const char* line) { log("%s", line); });  // (and what it says as it goes)
 #if TOAD_REPLAY
     const bool replaying = replay::active();
     pacing::set_fixed_time(replaying);  // the engine's steps by the frame grid, not the clock
@@ -259,7 +271,7 @@ void host_loop(const HostOptions& options) {
     static settings::Settings base;
     std::vector<std::string> errors;
     const settings::Overrides overrides = settings::read_run_overrides(options.args, errors);
-    bool writable = false;
+    bool writable = false, first_start = false;
     if (replaying) {
         base = settings::default_settings();
     } else {
@@ -268,6 +280,7 @@ void host_loop(const HostOptions& options) {
         errors.insert(errors.end(), loaded.problems.begin(), loaded.problems.end());
         base = std::move(loaded.settings);
         writable = loaded.writable;
+        first_start = loaded.first_start;
     }
     for (const std::string& e : errors) log("settings: %s", e.c_str());
     for (const std::string& said : overrides.said) log("settings: this run: %s", said.c_str());
@@ -287,13 +300,37 @@ void host_loop(const HostOptions& options) {
     // preset's exact shape (settings.cpp), is known before the game sets up its frame buffers.
     if (!o.headless) {
         o.fullscreen = started.fullscreen, o.monitor = started.monitor;
+        if (!replaying && !(options.width && options.height)) {  // (--window-size: that size, where windows go)
+            if (started.window_width && started.window_height) o.width = started.window_width, o.height = started.window_height;
+            o.x = started.window_x, o.y = started.window_y, o.maximized = started.window_maximized;
+        }
         if (!replaying && writable) o.controller_history = qilin::native_path(options.data) / "controller-paths";
     }
     // The settings' graphics device (the menu's choice, from the next start): nothing passed it on, so every start
     // took the best-scored device whatever was chosen. (A replay keeps the defaults: the best one.)
     qilin::host::Gpu::prefer(started.gpu);
 #endif
+    if (!o.headless && !replaying)
+        if (const std::string why = qilin::host::begin_start(qilin::native_path(options.data)); !why.empty())
+            log("host: other programs' Vulkan overlays are left out of this run: %s", why.c_str());
     qilin::host::Display display(o);
+    {
+        // What a report is judged by, without asking back.
+        const qilin::host::Gpu& gpu = display.gpu();
+        log("host: %s, %d processors, %d MB of memory", SDL_GetPlatform(), SDL_GetNumLogicalCPUCores(), SDL_GetSystemRAM());
+        log("host: graphics: %s, %s", gpu.name.c_str(), gpu.driver.c_str());
+        std::string layers;
+        for (const std::string& layer : gpu.layers) layers += (layers.empty() ? "" : ", ") + layer;
+        if (!layers.empty()) log("host: Vulkan layers on this computer: %s", layers.c_str());
+        if (!gpu.preferred_why.empty()) log("host: the graphics device chosen in the settings %s", gpu.preferred_why.c_str());
+    }
+#if TOAD_SETTINGS_APPLY
+    {
+        std::string changed;
+        for (const std::string& line : settings::changed_settings(started)) changed += (changed.empty() ? "" : "; ") + line;
+        log("settings: not at their defaults: %s", changed.empty() ? "none" : changed.c_str());
+    }
+#endif
 #if TOAD_SETTINGS_APPLY && TOAD_RENDER
     configure_fsr3(started.fsr3_mode, started.fsr3_frame_generation, display.gpu().fsr3_storage_images);
 #elif TOAD_RENDER
@@ -392,7 +429,8 @@ void host_loop(const HostOptions& options) {
     static unsigned volume_percent = 100;
     static bool volume_muted = false;
     hooks.volume = [](unsigned percent, bool muted) {
-        std::lock_guard lk(audio_lock);
+        // (Without audio_lock, which the pump's push holds while a device opens, half a second and more for a
+        // Bluetooth headset: only this thread, the main one, swaps the output.)
         volume_percent = percent, volume_muted = muted;
         audio_out->set_volume(percent, muted);
     };
@@ -502,6 +540,7 @@ void host_loop(const HostOptions& options) {
         std::string said;
         for (const std::string& e : errors) said += (said.empty() ? "" : "\n") + e;
         if (!said.empty()) menu->notify(said);
+        else if (first_start) menu->show_hint();
     }
 #endif
 #if TOAD_HID
@@ -555,6 +594,8 @@ void host_loop(const HostOptions& options) {
             };
         }
 #endif
+        if (const save::Result kept = save::keep_start_backup(qilin::native_path(options.data)); !kept.message.empty())
+            log("save: %s", kept.message.c_str());
         const save::Result r = save::at_startup(qilin::native_path(options.data), save::Environment::current(), choose);
         if (!r.message.empty()) log("save: %s", r.message.c_str());
     }
@@ -575,8 +616,30 @@ void host_loop(const HostOptions& options) {
             report_screenshot(std::string("Could not save screenshot. ") + error.what());
         }
     };
-    bool was_background = false;
+#if TOAD_HID
+    ButtonFilter shown_buttons;
+#if TOAD_SETTINGS_MENU
+    if (menu && menu->ok()) shown_buttons = [&menu](uint32_t id, uint32_t buttons) { return menu->game_pad_buttons(id, buttons); };
+#endif
+#endif
+    if (!o.headless && !replaying) {
+        // The game goes on while its window is moved or resized (Windows keeps the poll below for as long).
+        display.set_live_resize([&] {
+            render::pump_wait(1000);
+#if TOAD_SETTINGS_MENU
+            if (menu && menu->is_open()) display.present_again();
+#endif
+        });
+    }
+    // Ctrl+C, the console's window closed, the session ending: as the window's close.
+    qilin::host::take_quit_requests(!o.headless);
+    bool was_background = false, end_soon = false;
     while (display.poll()) {
+        if (qilin::host::quit_requested(&end_soon)) {
+            log("host: the system asks the game to end");
+            break;
+        }
+        if (render::presented()) qilin::host::start_done();
         bool menu_open = false;
         // Sent to the background (iPadOS), the app may be ended there without another word: the pipelines made since
         // the cache's last save (up to 20 s of them) and the log's last lines are written as it goes.
@@ -617,7 +680,7 @@ void host_loop(const HostOptions& options) {
         bool input_blocked = menu_open || display.focus_interrupted() || !display.focused();
         uint32_t work_wait_us = 1000;
 #if TOAD_HID
-        if (!replaying) input_blocked = pads.sample(display, remap, input_blocked);
+        if (!replaying) input_blocked = pads.sample(display, remap, input_blocked, shown_buttons);
 #endif
 #if TOAD_GAME
         const bool should_pause = !replaying && !o.headless &&
@@ -709,6 +772,22 @@ void host_loop(const HostOptions& options) {
     }
     (void)replaying;
     log("host: the end (the window closed, the menu's quit or the replay's end)");
+    display.set_live_resize(nullptr);
+    qilin::host::start_done();  // (closed by the player: not a start that failed)
+#if TOAD_SETTINGS_APPLY
+    // The window as it is left, for the next start. (--window-size: this run's alone.)
+    if (!o.headless && !replaying && writable && !(options.width && options.height)) {
+        uint32_t w = base.window_width, h = base.window_height;
+        if (display.window_geometry(base.window_x, base.window_y, w, h, base.window_maximized))
+            base.window_width = w, base.window_height = h;
+        if (base.window_width < 320 || base.window_height < 180 || base.window_width > 9999 || base.window_height > 9999)
+            base.window_width = base.window_height = 0;
+#if TOAD_SETTINGS_MENU
+        if (!menu || !menu->ok())
+#endif
+            (void)settings::save_settings(qilin::native_path(options.data), base);
+    }
+#endif
 #if TOAD_SETTINGS_MENU
     if (menu && menu->ok()) menu->finish();
 #endif
@@ -717,7 +796,7 @@ void host_loop(const HostOptions& options) {
     audio::hle::finish_capture();
 #endif
     // A save the game is committing is let finish first (it takes well under a second), not cut short and dropped.
-    if (!fs_hold_for_exit(3000)) log("host: a file call of the game's was still going after 3 s: leaving without it");
+    if (!fs_hold_for_exit(end_soon ? 2000 : 3000)) log("host: a file call of the game's was still going: leaving without it");
     // The renderer let go of the GPU first: it saves the pipeline cache and waits for its work. Then out, with the
     // game's threads still running: no destructors.
     render::detach();

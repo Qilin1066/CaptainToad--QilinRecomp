@@ -56,9 +56,11 @@ uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size, std::erro
 int64_t file_size(FILE* f);
 
 // ---- faults ----
-// Called on an access violation (or other fatal signal) in any thread, with the faulting data address (0 if
-// unknown), the host instruction address and the platform signal or exception code. It should end the process.
-using FaultFn = void (*)(uint64_t address, uint64_t host_pc, uint32_t cause);
+// Called on what ends the program without its asking, in any thread: an access violation, any other exception nothing
+// handles, a fatal signal, an abort, the C library stopping it. `what` says which and where, in words
+// (qilin/host/crash_report.hpp); one report at a time. On POSIX it runs in the signal's handler. It should end the
+// process.
+using FaultFn = void (*)(const char* what);
 void set_fault_handler(FaultFn fn);
 // A spare stack for that report when the thread's own has overflowed (start_thread's threads get one).
 void prepare_fault_stack();

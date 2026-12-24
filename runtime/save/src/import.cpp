@@ -698,6 +698,28 @@ std::vector<Found> find_save_backups(const fs::path& data, std::error_code& erro
     return backups;
 }
 
+Result keep_start_backup(const fs::path& data, size_t keep) {
+    constexpr std::string_view label = "auto";
+    Result r;
+    r.ok = true;
+    if (!valid_save_file(save_folder(data) / kSaveFile)) return r;
+    std::error_code error;
+    const auto before = list_save_backups(data, error);
+    if (error) return {false, "could not list the save backups: " + error.message(), {}};
+    if (!before.empty() && detail::equal_trees(before.front(), save_folder(data))) return r;
+    r = backup_current_save(data, label);
+    if (!r.ok) return r;
+    size_t kept = 0;
+    for (const fs::path& backup : list_save_backups(data, error)) {
+        const std::string name = utf8(backup.filename());
+        const size_t suffix = name.find("--");
+        if (suffix == name.npos || std::string_view(name).substr(suffix + 2) != label || ++kept <= keep) continue;
+        std::string ignored;
+        detail::remove_folder(backup, ignored);
+    }
+    return r;
+}
+
 Result import_save(const Found& from, const fs::path& data) {
     Result r;
     if (!is_file(from.folder / kSaveFile)) {

@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <system_error>
@@ -405,6 +407,25 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             if (section == "display") {
                 if (name == "fullscreen") return boolean(s.fullscreen);
                 if (name == "pause_unfocused") return boolean(s.pause_unfocused);
+                if (name == "pause_on_disconnect") return boolean(s.pause_on_disconnect);
+                if (name == "pause_asleep") return boolean(s.pause_asleep);
+                if (name == "window_width" || name == "window_height") {
+                    const bool width = name == "window_width";
+                    unsigned& to = width ? s.window_width : s.window_height;
+                    if (v == "0") return to = 0, true;
+                    return number(to, width ? 320 : 180, 9999);
+                }
+                if (name == "window_x" || name == "window_y") {
+                    int& to = name == "window_x" ? s.window_x : s.window_y;
+                    if (v == "center") return to = kWindowCentered, true;
+                    // (maybe negative: a display left of or above the main one)
+                    const bool negative = v.starts_with('-');
+                    const auto x = digits_only(std::string_view(v).substr(negative ? 1 : 0), 5);
+                    if (!x || *x > 32767) return fail(name + " is center or a whole number from -32767 to 32767");
+                    to = negative ? -int(*x) : int(*x);
+                    return true;
+                }
+                if (name == "window_maximized") return boolean(s.window_maximized);
                 if (name == "monitor") return s.monitor = value, true;
                 if (name == "aspect") {
                     if (!aspect_from(v, s.aspect)) return fail("aspect is 16:9, 16:10, 21:9, 32:9, auto or window");
@@ -488,7 +509,8 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (name == "gpu") return s.gpu = value, true;
                 if (name == "performance_overlay") return boolean(s.performance_overlay);
                 if (name == "menu_scale") return number(s.menu_scale, kMenuScaleMin, kMenuScaleMax, true);
-                return unknown("fullscreen pause_unfocused monitor aspect internal_scale field_of_view draw_distance hud shadow_resolution frame_rate "
+                return unknown("fullscreen pause_unfocused pause_on_disconnect pause_asleep window_width window_height "
+                               "window_x window_y window_maximized monitor aspect internal_scale field_of_view draw_distance hud shadow_resolution frame_rate "
                                "interpolate scaling smooth "
                                "anti_aliasing aa_ui anisotropic_filtering area_downscale fsr sharpness fsr3_mode "
                                "fsr3_frame_generation vsync low_latency match_refresh "
@@ -692,6 +714,16 @@ std::string settings_text(const Settings& s) {
         "monitor = " + q(s.monitor) + "\n"
         "# Pause the game and sound when its window loses focus.\n"
         "pause_unfocused = " + b(s.pause_unfocused) + "\n"
+        "# Pause, with the settings open, when a controller in use is disconnected, and after the computer slept.\n"
+        "pause_on_disconnect = " + b(s.pause_on_disconnect) + "\n"
+        "pause_asleep = " + b(s.pause_asleep) + "\n"
+        "# The window, as last left (not in full screen): its size (0: 1280x720), where it is (center, or its top left\n"
+        "# corner's place on the desktop) and whether it's maximized.\n"
+        "window_width = " + u(s.window_width) + "\n"
+        "window_height = " + u(s.window_height) + "\n"
+        "window_x = " + (s.window_x == kWindowCentered ? std::string("center") : std::to_string(s.window_x)) + "\n"
+        "window_y = " + (s.window_y == kWindowCentered ? std::string("center") : std::to_string(s.window_y)) + "\n"
+        "window_maximized = " + b(s.window_maximized) + "\n"
         "# The picture's shape: 16:9 (the game's own), 16:10 (16:9 with bars), 21:9, 32:9, or auto (the window's).\n"
         "# Wider than 16:9 shows more at the sides (hud says where the HUD goes); 21:9 and 32:9 take the display's\n"
         "# exact shape when it is close (3440x1440, 2560x1080 ...). From the next start.\n"
@@ -801,7 +833,8 @@ std::string settings_text(const Settings& s) {
         "# The Switch controller's buttons, and the sticks' directions all the way. Each takes a list of inputs,\n"
         "# separated by commas; an empty list leaves it unused. The menu's Controls page sets them by pressing them.\n"
         "#   pad:<button>  a gamepad's button by an Xbox pad's names: Up Down Left Right A B X Y Start Back Guide\n"
-        "#                 LB RB LT RT L3 R3 (the sticks are the Switch's sticks as they are)\n"
+        "#                 LB RB LT RT L3 R3, and where the pad has them Misc P1 P2 P3 P4 Touchpad\n"
+        "#                 (the sticks are the Switch's sticks as they are)\n"
         "#   key:<name>    a key, as SDL names it: A-Z, 0-9, Up, Down, Left, Right, Space, Return, Backspace, Tab,\n"
         "#                 Left Shift, Right Ctrl, F2 ... (not Escape, F1, F3, F9 or F11: they're the program's)\n"
         "# The mouse is the touch screen (and, docked, its right button the motion sensor): it isn't bound here.\n";
@@ -828,11 +861,66 @@ std::string settings_text(const Settings& s) {
 
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / kFileName; }
 
+std::vector<std::string> changed_settings(const Settings& s) {
+    Settings shown = s;
+    // (A controller's identity can hold its serial number, a sound device's or display's name the player's own.)
+    for (std::string* name : {&shown.controller1, &shown.controller2, &shown.sound_device, &shown.monitor})
+        if (!name->empty()) *name = "(chosen)";
+    const auto lines = [](const Settings& of) {
+        std::vector<std::string> found;
+        const std::string text = settings_text(of);
+        for (size_t at = 0; at < text.size();) {
+            const size_t end = std::min(text.find('\n', at), text.size());
+            if (end > at && text[at] != '#' && text[at] != '[') found.push_back(text.substr(at, end - at));
+            at = end + 1;
+        }
+        return found;
+    };
+    const std::vector<std::string> usual = lines(default_settings());
+    std::vector<std::string> changed = lines(shown);
+    std::erase_if(changed, [&](const std::string& line) {
+        return line.starts_with("window_") || std::ranges::find(usual, line) != usual.end();
+    });
+    return changed;
+}
+
+namespace {
+// Each settings file's bytes as this program last read or wrote them, to tell a player's edit made meanwhile. (The
+// writer's thread saves too.)
+std::mutex g_seen_lock;
+std::map<std::filesystem::path, std::string> g_seen;
+void seen_file(const std::filesystem::path& file, const std::string& bytes) {
+    const std::lock_guard lock(g_seen_lock);
+    g_seen.insert_or_assign(file, bytes);
+}
+bool edited_since(const std::filesystem::path& file, const std::string& bytes) {
+    const std::lock_guard lock(g_seen_lock);
+    const auto at = g_seen.find(file);
+    return at != g_seen.end() && at->second != bytes;
+}
+}  // namespace
+
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     if (!s.save_allowed) return false;
     const auto text = settings_text(s);
     if (text.size() > qilin::settings_io::max_settings_bytes) return false;
-    return qilin::rt::write_file_atomically(settings_file(folder), text);
+    const std::filesystem::path file = settings_file(folder);
+    std::string there;
+    bool missing = false;
+    if (qilin::settings_io::read_text(file, there, missing)) {
+        if (there == text) {  // (a synced folder sent it anew at each visit to the menu)
+            seen_file(file, text);
+            return true;
+        }
+        if (edited_since(file, there)) {
+            std::filesystem::path aside = file;
+            aside += ".edited";
+            (void)qilin::rt::write_file_atomically(aside, there);
+        }
+    }
+    if (!qilin::rt::write_file_atomically(file, text)) return false;
+    seen_file(file, text);
+    return true;
 }
 
 SettingsWriter::SettingsWriter(std::filesystem::path folder, Save save)
@@ -887,6 +975,7 @@ Loaded load_settings(const std::filesystem::path& folder) {
     std::string text;
     bool missing = false;
     if (qilin::settings_io::read_text(file, text, missing)) {
+        seen_file(file, text);
         std::vector<std::string> errors, notes;
         int version = kFormatVersion;
         r.settings = parse_settings_keeping_going(text, errors, &notes, &version);
@@ -944,6 +1033,7 @@ Loaded load_settings(const std::filesystem::path& folder) {
         r.problems.push_back(std::string(kFileName) + " can't be written: changes made in the menu won't be kept");
         return r;
     }
+    r.first_start = true;
     r.log.push_back("settings: wrote the defaults to " + where);
     return r;
 }

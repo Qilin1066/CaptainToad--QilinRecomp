@@ -199,9 +199,16 @@ bool Post::needs_target(const Target& t, Size size, VkFormat format) {
     return !t.image.image || t.image.width != size.width || t.image.height != size.height || t.image.format != format;
 }
 
-void Post::make_target(Target& t, Size size, VkFormat format, VkImageUsageFlags usage) {
+bool Post::make_target(Target& t, Size size, VkFormat format, VkImageUsageFlags usage) {
     destroy_target(t);
-    t.image = qilin::host::Image::create(gpu_, size.width, size.height, format, usage);
+    const uint64_t pixels = uint64_t(size.width) * size.height;
+    if (pixels >= too_big_) return false;
+    t.image = qilin::host::Image::try_create(gpu_, size.width, size.height, format, usage);
+    if (t.image.image) return true;
+    too_big_ = pixels;
+    qilin::host::note("not enough graphics memory for a %ux%u image: anti-aliasing (FXAA) or the smooth downscale is left out at this size",
+                      size.width, size.height);
+    return false;
 }
 
 void Post::destroy_target(Target& t) {
@@ -305,8 +312,9 @@ Frame Post::process(VkCommandBuffer cmd, const Frame& src, Size shown, bool fxaa
     const bool replace_area = shrink && needs_target(slot.area, area, format);
     if ((replace_fxaa && slot.fxaa.image.image) || (replace_area && slot.area.image.image))
         check(vkDeviceWaitIdle(gpu_.device), "vkDeviceWaitIdle");
-    if (replace_fxaa) make_target(slot.fxaa, size, format, kOutputUsage);
-    if (replace_area) make_target(slot.area, area, format, kOutputUsage);
+    if (replace_fxaa && !make_target(slot.fxaa, size, format, kOutputUsage)) fxaa = false;
+    const bool shrinks = shrink && (!replace_area || make_target(slot.area, area, format, kOutputUsage));
+    if (!fxaa && !shrinks) return src;
 
     transition(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     VkDescriptorSet in = source_set(src.view);
@@ -316,11 +324,11 @@ Frame Post::process(VkCommandBuffer cmd, const Frame& src, Size shown, bool fxaa
         transition(cmd, f.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         draw(cmd, kFxaa, in, size, f);
         transition(cmd, f.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                   shrink ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        if (shrink) in = target_set(slot.fxaa);
+                   shrinks ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if (shrinks) in = target_set(slot.fxaa);
         out = f;
     }
-    if (shrink) {
+    if (shrinks) {
         const Frame f = frame_of(slot.area.image);
         transition(cmd, f.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         draw(cmd, kArea, in, size, f);
@@ -336,7 +344,7 @@ void Post::fxaa_in_place(VkCommandBuffer cmd, const Frame& target, VkImageLayout
     const Size size{target.width, target.height};
     if (needs_target(scratch_, size, target.format)) {
         if (scratch_.image.image) check(vkDeviceWaitIdle(gpu_.device), "vkDeviceWaitIdle");
-        make_target(scratch_, size, target.format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        if (!make_target(scratch_, size, target.format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return;
     }
     const VkImage copy = scratch_.image.image;
     transition(cmd, target.image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);

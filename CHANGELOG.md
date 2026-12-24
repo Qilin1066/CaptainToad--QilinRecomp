@@ -11,6 +11,31 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- The launcher is new (40): the big files can go to another folder or drive, split game files are joined, the window speaks German, French, Spanish and Italian, and a stopped download goes on where it was. The first start after this update compiles the game once in full; later updates compile only what changed.
+- Remember the window: its size, place and whether it was maximized are there again at the next start (`window_width`, `window_height`, `window_x`, `window_y`, `window_maximized`).
+- Keep the game running while its window is moved or resized on Windows.
+- Say why the game stopped: every crash, abort or unhandled error is written to the log with its kind and place, and on Windows a game started by a double click shows the reason in a box instead of just closing.
+- End the game cleanly on Ctrl+C, when its console window is closed or the session ends: a save being written, the settings and the pipeline cache are finished first.
+- Wait up to two seconds and try again when the system is short of memory for a moment, instead of stopping.
+- Leave the time the computer slept out of the game's clock.
+- Start without other programs' Vulkan overlays after a start that never showed a picture. `QILIN_VULKAN_LAYERS=off` or `on` decides it by hand.
+- Try the next graphics card when the best one's driver can't start, and say in the settings and the log why the card you chose isn't in use.
+- Bring the picture back after the window's surface is lost, and say in the log when no picture reaches the window.
+- Keep playing without anti-aliasing, FSR 1 or FSR 3 where the graphics card lacks the memory or the features for them; the log says which and why.
+- Use immediate presentation without vsync on a variable-refresh display, so the display keeps following the game.
+- Change the volume without a hold-up while a sound device (a Bluetooth headset) is still opening.
+- Pause with the settings open when a controller is disconnected or after the computer slept: two new settings, both off at first (`pause_on_disconnect`, `pause_asleep`).
+- Keep the controller's Back and Start from the game when they are pressed together to open the settings.
+- Bind the extra buttons some controllers have: the share or capture button, the paddles and a pressed touchpad (`Misc`, `P1` to `P4`, `Touchpad`).
+- Save a picture with F12 too, unless F12 is one of your keys.
+- Show how to open the settings at the first start only.
+- Open the data folder, and copy the details a report needs, from the Console page of the settings.
+- Keep a copy of the save at each start where it changed, the newest ten of them, to choose from under Import save.
+- Don't write the settings file when nothing changed, and keep an edit made while the game ran as `captaintoad.ini.edited`.
+- Write the computer, the graphics driver and the settings that aren't at their defaults to the log.
+- Tell Linux players in the log when a controller is there but may not be opened.
+- Remove the pipeline cache's leftover temporary files after a crash or a power cut.
+- Android: back up and restore the saves from the launcher, and open the settings with the phone's Back.
 - Keep reading save files while a save is written: a save file opened only to read is opened, measured and read without waiting for another thread's save writes, creates, renames or mount.
 - Draw decals and other polygon-offset surfaces as far forward as on the console on GPUs without a 24-bit depth buffer (AMD): where the driver has `VK_EXT_depth_bias_control` the offset is counted in the console's 24-bit steps at every depth; without it, the log says once that near surfaces get less.
 - Draw texture borders in the colour the game sets: any colour where the driver has `VK_EXT_custom_border_color`, otherwise the nearest of black, clear and white (a grey or coloured border was white, a half-clear black opaque).
@@ -31,12 +56,6 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Answer a date conversion of a time the calendar can't hold with the console's OutOfRange error instead of success with an empty date.
 - Keep one controller when the game asks the controller applet for single-player mode: the others are disconnected until pressed, instead of the game being told every connected controller plays.
 - Follow the console's amiibo (nfp) rules: calls before initialisation answer NfcDisabled, a second search while searching is refused, and a left Joy-Con alone is no reader (in the two-player mode the reader is the right Joy-Con's).
-
-## [0.4.3] - 2026-12-22
-
-- Improve portability of runtime and toolkit tests on Windows, Linux, and macOS.
-- Continue to test the native launch and replay in the standard build, and run the inspection commands under AddressSanitizer.
-- Redact local profile paths in crash reports and GPU captures.
 - Refuse NSP, NCA and RomFS entries that would extract outside the output folder or that loop, and report damaged update tables instead of crashing.
 - Check the player kit's extracted names, update tables and keys before writing the game, and keep the previous extraction if replacing it fails.
 - Keep the Android launcher's progress across rotation, keep the screen on while it works, and explain a missing file picker.
@@ -46,6 +65,12 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Fix clicks when the game re-enables a voice filter or moves a voice to another mix, and report the aux effect's per-frame sample count.
 - Refuse save imports that declare more data than the game's 32 KiB save buffer.
 - Apply polygon offset clamps and line or point offsets, copy every layer of array and 3D textures with the requested filter, and honour minimum and maximum samplers.
+
+## [0.4.3] - 2026-12-22
+
+- Improve portability of runtime and toolkit tests on Windows, Linux, and macOS.
+- Continue to test the native launch and replay in the standard build, and run the inspection commands under AddressSanitizer.
+- Redact local profile paths in crash reports and GPU captures.
 
 ## [0.4.2] - 2026-12-21
 

@@ -428,24 +428,9 @@ void Replayer::reap(Frame& f) {
     in.done.notify_all();
 }
 
-// A frame's fence, waited for a slice at a time: a GPU that stops without the driver noticing (no device loss) would
-// otherwise hold the main thread, and with it the game, for good and without a word. Past kGpuHangNs the program ends
-// with the reason in the log.
-void Replayer::wait_fence(Frame& f) {
-    constexpr uint64_t kSliceNs = 2'000'000'000, kGpuHangNs = 30'000'000'000;
-    for (uint64_t waited = 0;;) {
-        const VkResult r = vkWaitForFences(gpu_.device, 1, &f.fence, VK_TRUE, kSliceNs);
-        if (r == VK_SUCCESS) return;
-        if (r != VK_TIMEOUT) check(r, "vkWaitForFences");
-        waited += kSliceNs;
-        std::fprintf(stderr, "render: the GPU has not finished a frame in %llu s\n",
-                     static_cast<unsigned long long>(waited / 1'000'000'000));
-        if (waited >= kGpuHangNs)
-            qilin::host::die("the GPU has not finished a frame in %llu s: it stopped (a driver or GPU fault). Start the "
-                             "game again; if it happens again, update the graphics driver",
-                             static_cast<unsigned long long>(waited / 1'000'000'000));
-    }
-}
+// A frame's fence. A GPU that stops without the driver noticing (no device loss) would otherwise hold the main thread,
+// and with it the game, for good and without a word: past a limit the program ends with the reason in the log.
+void Replayer::wait_fence(Frame& f) { qilin::host::wait_fence(gpu_.device, f.fence, "a frame"); }
 
 // Frames complete in the order they were submitted (one queue): oldest first.
 void Replayer::reap_finished(bool wait) {
@@ -935,9 +920,11 @@ void Replayer::set_scene_depth(TextureId depth) {
     if (!fsr3_initialized_) {
         qilin::host::fsr3_upscale_init({gpu_.physical, gpu_.device, store_->cache(), gpu_.fsr3_storage_images});
         fsr3_initialized_ = true;
-        fsr3_ready_ = qilin::host::fsr3_upscale_available() &&
-                      (optimal_features(gpu_, VK_FORMAT_R16G16B16A16_SFLOAT) & VK_FORMAT_FEATURE_BLIT_SRC_BIT);
-        if (!fsr3_ready_) std::fprintf(stderr, "fsr3: required Vulkan formats or features are unavailable\n");
+        std::string why;
+        fsr3_ready_ = qilin::host::fsr3_upscale_available(&why);
+        if (fsr3_ready_ && !(optimal_features(gpu_, VK_FORMAT_R16G16B16A16_SFLOAT) & VK_FORMAT_FEATURE_BLIT_SRC_BIT))
+            fsr3_ready_ = false, why = "half-float images can't be copied scaled";
+        if (!fsr3_ready_) qilin::host::note("FSR 3 can't be used on this graphics card (%s): the picture is drawn without it", why.c_str());
     }
     if (!fsr3_ready_) return;
     jittered_depth_ = depth;

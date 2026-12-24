@@ -21,8 +21,8 @@ import java.io.OutputStream;
 
 // Import the player's extracted game before building on the device.
 public final class LauncherActivity extends Activity {
-    private static final int IMPORT = 1, EXPORT_LOG = 2;
-    private Button play, choose, log;
+    private static final int IMPORT = 1, EXPORT_LOG = 2, BACK_UP_SAVES = 3, RESTORE_SAVES = 4;
+    private Button play, choose, log, backUp, restore;
     // Process-wide, not the activity's: a copy or build thread outlives an activity the system recreates (a language
     // or font size change), and the new one must neither offer "Build game" again nor be told about the old one's
     // dialogs. The threads report to whichever activity is showing now (current).
@@ -111,6 +111,23 @@ public final class LauncherActivity extends Activity {
         help.setOnClickListener(v -> message("Playing Captain Toad: Treasure Tracker",
             "Prepare your game folder as described in the project's README. "
             + "Allow 12 GB free for the build and connect a controller to play."));
+        backUp = new Button(this); backUp.setText("Back up saves"); backUp.setAllCaps(false); view.addView(backUp);
+        backUp.setOnClickListener(v -> {
+            if (!dataFolder().resolve("save/" + SaveArchive.SAVE).toFile().isFile()) {
+                message("No saves yet", "Play until the game has saved, then try again.");
+                return;
+            }
+            pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip")
+                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "captaintoad-saves-"
+                    + new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).format(new java.util.Date()) + ".zip"), BACK_UP_SAVES);
+        });
+        restore = new Button(this); restore.setText("Restore saves"); restore.setAllCaps(false); view.addView(restore);
+        restore.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Restore saves")
+            .setMessage("Choose a saves file made with Back up saves. Its save and settings take the place of the ones here. "
+                + "The game keeps a copy of the save it replaces.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Choose file", (d, w) -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
+                .addCategory(Intent.CATEGORY_OPENABLE), RESTORE_SAVES)).show());
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {
             if (!logFile().isFile()) { message("No log yet", "Start the game first."); return; }
@@ -146,6 +163,9 @@ public final class LauncherActivity extends Activity {
             onUi(a -> { a.update(); a.status.setText(shown); });
         }, "self-test").start();
     }
+    private java.nio.file.Path dataFolder() {
+        return new File(getFilesDir(), "qilin/" + getString(R.string.qilin_game)).toPath();
+    }
     private File logFile() {
         File buildLog = DeviceBuild.log(this);
         if (buildLog.isFile()) return buildLog;
@@ -156,6 +176,8 @@ public final class LauncherActivity extends Activity {
         keepAwake();
         choose.setEnabled(!copying && !building);
         log.setEnabled(!copying && !building);
+        backUp.setEnabled(!copying && !building);
+        restore.setEnabled(!copying && !building);
         if (copying || building) { play.setEnabled(false); return; }
         boolean supported = hasVulkan13();
         boolean imported = complete(gameFolder(this));
@@ -199,10 +221,13 @@ public final class LauncherActivity extends Activity {
         if (copying) return;
         Uri uri = data.getData();
         copying = true; update();
-        showStatus(request == IMPORT ? "Copying the game…" : "Exporting log…");
+        showStatus(request == IMPORT ? "Copying the game…" : request == BACK_UP_SAVES ? "Backing up the saves…"
+            : request == RESTORE_SAVES ? "Restoring the saves…" : "Exporting log…");
         Context app = getApplicationContext();
         File logSource = logFile();
+        java.nio.file.Path saves = dataFolder();
         new Thread(() -> {
+            String done = null;
             try {
                 if (request == IMPORT) {
                     DeviceBuild.importImage(app, importDestination(app), "disc.importing", temporary -> {
@@ -211,6 +236,18 @@ public final class LauncherActivity extends Activity {
                             throw new IOException("Choose your extracted game folder containing exefs/main, exefs/sdk and romfs.");
                         DeviceBuild.checkDisc(app, temporary);
                     });
+                } else if (request == BACK_UP_SAVES) {
+                    try (OutputStream out = app.getContentResolver().openOutputStream(uri)) {
+                        if (out == null) throw new IOException("Cannot write the saves file.");
+                        SaveArchive.write(saves, out);
+                    }
+                    done = "The saves and settings are in the file you chose.";
+                } else if (request == RESTORE_SAVES) {
+                    try (InputStream in = app.getContentResolver().openInputStream(uri)) {
+                        if (in == null) throw new IOException("Cannot read the saves file.");
+                        SaveArchive.restore(in, saves);
+                    }
+                    done = "The game uses them the next time it starts.";
                 } else if (request == EXPORT_LOG) {
                     try (InputStream in = new FileInputStream(logSource);
                          OutputStream out = app.getContentResolver().openOutputStream(uri)) {
@@ -221,7 +258,11 @@ public final class LauncherActivity extends Activity {
                 }
                 copying = false;
                 lastStatus = null;
-                onUi(LauncherActivity::update);
+                final String outcome = done;
+                onUi(a -> {
+                    a.update();
+                    if (outcome != null) a.message(request == BACK_UP_SAVES ? "Saves backed up" : "Saves restored", outcome);
+                });
             } catch (Exception e) {
                 copying = false;
                 lastStatus = null;

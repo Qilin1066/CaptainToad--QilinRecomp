@@ -22,6 +22,8 @@
 #include <nx/runtime.h>
 
 #include <qilin/command_line.hpp>
+#include <qilin/host/crash_report.hpp>
+#include <qilin/host/short_memory.hpp>
 #include <qilin/path.hpp>
 #include <qilin/rt/fault_text.hpp>
 #include <qilin/rt/file.hpp>
@@ -278,11 +280,12 @@ void boot(void*) {
     process_return(c);
 }
 
-// A host fault inside the guest's code: what the guest was doing, as far as its registers in memory tell.
-void on_fault(uint64_t address, uint64_t host_pc, uint32_t cause) {
+constexpr const char* kTitle = "Captain Toad: Treasure Tracker";
+
+// A crash (platform.hpp's FaultFn): what it was, and what the guest was doing, as far as its registers in memory tell.
+void on_fault(const char* what) {
 #if defined(_WIN32)
-    log("FAULT: access to %llx at host pc %llx", (unsigned long long)address, (unsigned long long)host_pc);
-    log("  host exception: %08x", unsigned(cause));
+    log("FAULT: %s", what);
     if (const char* line = qilin::rt::build()) log("  build: %s", line);
     if (KThread* t = self_thread()) {
         const CPU& c = t->ctx;
@@ -294,15 +297,14 @@ void on_fault(uint64_t address, uint64_t host_pc, uint32_t cause) {
         backtrace(t->ctx);
     }
     flush_log();
+    static char box[1400];
+    std::snprintf(box, sizeof box, "The game crashed: %s.\n\nThe log, captaintoad.log in the data folder, has more.", what);
+    qilin::host::show_stop_reason(kTitle, box);
     plat::exit_process(3);
 #else
     qilin::rt::FaultText text;
     text.append("FAULT: ");
-    text.append(qilin::rt::fault_signal_name(int(cause)));
-    text.append(", address 0x");
-    text.hex(address);
-    text.append(", host pc 0x");
-    text.hex(host_pc);
+    text.append(what);
     text.append("\n");
     if (const char* line = qilin::rt::build()) {
         text.append("  build: ");
@@ -353,6 +355,9 @@ void kernel_init() { plat::set_fault_handler(on_fault); }
     if (KThread* t = self_thread()) log("  guest thread %llx, lr %s", (unsigned long long)t->id, describe(t->ctx.x[30]).c_str());
     if (const char* line = qilin::rt::build()) log("  build: %s", line);
     flush_log();
+    static char box[1400];
+    std::snprintf(box, sizeof box, "The game stopped: %s.\n\nThe log, captaintoad.log in the data folder, has more.", what);
+    qilin::host::show_stop_reason(kTitle, box);
     plat::exit_process(70);
 }
 
@@ -2289,6 +2294,16 @@ static int game_main(int argc, char** argv) {
     }
     headless |= replay.headless;
 #endif
+#if defined(_WIN32)
+    {
+        // Nobody sits before a run without a window, or a replay: a stop there says so in the log and opens no box.
+        bool unattended = headless;
+#if TOAD_HAS_HOST && TOAD_REPLAY
+        unattended |= replay.active;
+#endif
+        if (unattended) _putenv("QILIN_NO_STOP_BOX=1");
+    }
+#endif
     nx::Process& p = nx::process();
 #if TOAD_HAS_HOST
     qilin::host::set_app("captaintoad", "Captain Toad: Treasure Tracker");
@@ -2432,6 +2447,7 @@ int main(int argc, char** argv) {
     // The build (the game, its version and the platform): the log's first line, and named in a fatal error's or a
     // fault's report, from here on (memory_init's below included).
     qilin::rt::set_build("Captain Toad: Treasure Tracker QilinRecomp " TOAD_VERSION);
+    qilin::host::watch_memory();  // memory refused is tried again for a moment before it stops the game
     if (argc == 2 && is_help_option(argv[1])) {
         print_usage(stdout, false);
         return 0;

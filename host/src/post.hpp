@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 
 #include "qilin/host/vulkan.hpp"
 
@@ -47,6 +48,8 @@ private:
     VkPipelineLayout smaa_layout_ = VK_NULL_HANDLE;
     VkPipeline smaa_pipelines_[3] = {};
     VkDescriptorSet smaa_sets_[3] = {};
+    // A pass's images at this size: false where the graphics memory for them can't be had (the pass is left out).
+    bool make_images(std::span<Image> images, uint32_t w, uint32_t h, VkImageUsageFlags usage, const char* pass);
     Image smaa_images_[3];
     Image area_, search_;  // its lookup tables
     Buffer tables_;        // until they're uploaded (the first record)
@@ -58,6 +61,7 @@ private:
     VkDescriptorSet fsr_sets_[2] = {};
     Image fsr_images_[2];
     // The next record().
+    uint64_t too_big_ = UINT64_MAX;  // pixels: images this large or larger could not be had, and aren't asked for again
     bool smaa_ = false, fsr_ = false;
     uint32_t w_ = 0, h_ = 0;
     float sharpness_ = 0.8f;

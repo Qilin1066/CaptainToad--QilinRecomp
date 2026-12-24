@@ -102,7 +102,8 @@ private:
     VkPipeline pipeline(Pass pass, VkFormat format);
     VkFormat output_format(VkFormat source);
     static bool needs_target(const Target& target, Size size, VkFormat format);
-    void make_target(Target& target, Size size, VkFormat format, VkImageUsageFlags usage);
+    // False where the graphics memory for it can't be had: the picture is shown without that pass then.
+    bool make_target(Target& target, Size size, VkFormat format, VkImageUsageFlags usage);
     void destroy_target(Target& t);
     VkDescriptorPool make_pool();
     Descriptor allocate_set(VkImageView view);
@@ -122,6 +123,7 @@ private:
     Slot slots_[2];
     uint32_t next_ = 0;
     Target scratch_;  // fxaa_in_place's copy
+    uint64_t too_big_ = UINT64_MAX;  // pixels: images this large or larger could not be had, and aren't asked for again
 };
 
 }  // namespace nx::post

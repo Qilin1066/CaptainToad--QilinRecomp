@@ -3,6 +3,7 @@
 // settings come to for the engine, and the remapping.
 #include <cmath>
 #include <cstdint>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -127,6 +128,8 @@ static void test_round_trip() {
     Settings s = default_settings();
     s.fullscreen = true;
     s.pause_unfocused = true;
+    s.pause_on_disconnect = s.pause_asleep = true;
+    s.window_width = 1600, s.window_height = 900, s.window_x = -1200, s.window_y = 40, s.window_maximized = true;
     s.monitor = "Monitor #2 \"left\"";  // a # and quotes: written in quotes
     s.aspect = Aspect::r32_9;
     s.internal_scale = 0;
@@ -284,6 +287,26 @@ static void test_versions() {
     check(version == 1, "no version line: version 1");
     parse_settings_keeping_going(settings_text(default_settings()), e2, nullptr, &version);
     check(version == kFormatVersion, "this build's text: this version");
+    check(parse_settings("[display]\nwindow_width = 0\nwindow_x = center\nwindow_y = -20\n", s, error) && s.window_width == 0 &&
+              s.window_x == kWindowCentered && s.window_y == -20,
+          "the window's place: center, or a number, maybe negative");
+    check(!parse_settings("[display]\nwindow_width = 100\n", s, error) && !parse_settings("[display]\nwindow_x = left\n", s, error) &&
+              !parse_settings("[display]\nwindow_y = 40000\n", s, error),
+          "a window too small, or a place that isn't one");
+    for (const char* button : {"Misc", "P1", "P4", "Touchpad"}) {
+        const std::string line = std::string("[controls]\na = pad:") + button + "\n";
+        check(parse_settings(line, s, error) && s.controls[kCtlA].size() == 1, "the buttons only some pads have can be bound");
+        const Settings bound = s;
+        check(parse_settings(settings_text(bound), s, error) && s.controls[kCtlA] == bound.controls[kCtlA], "and are written back");
+    }
+    {
+        Settings c = default_settings();
+        check(changed_settings(c).empty(), "the defaults: nothing changed");
+        c.vsync = false, c.controller1 = "serial 1234", c.window_width = 800, c.window_height = 600;
+        const auto changed = changed_settings(c);
+        check(changed == std::vector<std::string>{"vsync = false", "controller1 = (chosen)"},
+              "a changed setting shows, a controller without its identity, the window's size not");
+    }
     // The same keys in a file of this version are mistakes.
     check(!parse_settings("version = 1\n[display]\nray_tracing = true\n", s, error), "an unknown key in this version");
 }
@@ -445,6 +468,27 @@ static void test_files() {
         } else {
             std::printf("(symbolic links can't be made here: %s; that check skipped)\n", ec.message().c_str());
         }
+    }
+
+    // Written only where something changed; an edit made meanwhile is kept beside it.
+    {
+        std::filesystem::remove(file, ec);
+        const auto beside = std::filesystem::path(file).concat(".edited");
+        std::filesystem::remove(beside, ec);
+        l = load_settings(sub);
+        check(l.first_start && !load_settings(sub).first_start, "the first start is told, once");
+        const auto old = std::filesystem::last_write_time(file, ec) - std::chrono::hours(1);
+        std::filesystem::last_write_time(file, old, ec);
+        check(save_settings(sub, l.settings) && std::filesystem::last_write_time(file, ec) == old,
+              "the same settings aren't written again");
+        Settings mine = l.settings;
+        mine.volume = 30;
+        check(save_settings(sub, mine) && !std::filesystem::exists(beside), "changed here: no copy");
+        const std::string by_hand = "[display]\nframe_rate = 30\n";
+        write_text(file, by_hand);
+        mine.volume = 20;
+        check(save_settings(sub, mine) && read_text(beside) == by_hand && has_line(read_text(file), "volume = 20"),
+              "an edit made while the game runs is kept as .edited");
     }
 
     // A newer build's file is read and left as it is.

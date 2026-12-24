@@ -12,6 +12,8 @@
 #include <thread>
 
 #include <nx/runtime.h>
+#include <qilin/host/crash_report.hpp>
+#include <qilin/host/short_memory.hpp>
 #include <qilin/path.hpp>
 
 #include "layout.hpp"
@@ -28,9 +30,6 @@
 #else
 #include <pthread.h>
 #include <signal.h>
-#if !defined(__APPLE__)
-#include <ucontext.h>  // (Darwin: ucontext_t comes with signal.h)
-#endif
 #include <sys/mman.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -285,11 +284,12 @@ DWORD WINAPI thread_entry(LPVOID p) {
 
 void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
     Start* start = new Start{fn, arg};
-    HANDLE h = CreateThread(nullptr, stack_size, thread_entry, start, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
-    if (!h) {
+    HANDLE h = nullptr;
+    while (!(h = CreateThread(nullptr, stack_size, thread_entry, start, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr))) {
         // Not passed over: a guest thread that never starts leaves the game waiting on it for good (a black or
         // frozen window with nothing in the log).
         const DWORD error = GetLastError();
+        if (qilin::host::wait_for_memory()) continue;  // (memory short for a moment: tried again for up to two seconds)
         delete start;
         nx::fatal("can't start a thread (a %zu MB stack): %s (Windows error %lu); close other programs and start the "
                   "game again", stack_size >> 20, std::system_category().message(int(error)).c_str(),
@@ -368,14 +368,16 @@ int64_t file_size(FILE* f) {
 namespace {
 FaultFn g_fault = nullptr;
 LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
-    const DWORD code = e->ExceptionRecord->ExceptionCode;
-    // C++ exceptions (the guest's longjmp) and debugger events are not faults.
-    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
-        code != EXCEPTION_STACK_OVERFLOW && code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_IN_PAGE_ERROR)
-        return EXCEPTION_CONTINUE_SEARCH;
-    const uint64_t address =
-        e->ExceptionRecord->NumberParameters >= 2 ? uint64_t(e->ExceptionRecord->ExceptionInformation[1]) : 0;
-    if (g_fault) g_fault(address, uint64_t(reinterpret_cast<uintptr_t>(e->ExceptionRecord->ExceptionAddress)), code);
+    // A C++ exception nobody caught, thrown by GCC's runtime: it only asks whether a debugger wants it. Told to go on,
+    // it calls std::terminate, which reports it (main.cpp); passed on, Windows ended the game there with nothing in
+    // its log.
+    if ((e->ExceptionRecord->ExceptionCode & 0x20FFFFFFu) == 0x20474343u &&
+        !(e->ExceptionRecord->ExceptionFlags & EXCEPTION_NONCONTINUABLE))
+        return EXCEPTION_CONTINUE_EXECUTION;
+    qilin::host::begin_crash_report();
+    static char what[1024];  // (one report at a time; not on what is left of the stack)
+    qilin::host::describe_exception(e, what, sizeof what);
+    if (g_fault) g_fault(what);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 }  // namespace
@@ -385,6 +387,10 @@ void set_fault_handler(FaultFn fn) {
     // The last chance, not a vectored handler: those see every first-chance exception in the process, so one a
     // graphics driver or a system library raises and handles itself ended the game as a "FAULT".
     SetUnhandledExceptionFilter(on_exception);
+    // What ends the program past that filter: an abort, an invalid argument to the C library, a pure virtual call.
+    qilin::host::report_c_library_stops([](const char* what) {
+        if (g_fault) g_fault(what);
+    });
     prepare_fault_stack();
 }
 
@@ -551,16 +557,20 @@ void* thread_entry(void* p) {
 }  // namespace
 
 void start_thread(ThreadFn fn, void* arg, size_t stack_size) {
-    pthread_attr_t a;
     Start* start = new Start{fn, arg};
-    int error = pthread_attr_init(&a);
-    if (error == 0) {
-        if (stack_size) error = pthread_attr_setstacksize(&a, stack_size);
-        if (error == 0) error = pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-        pthread_t t;
-        if (error == 0) error = pthread_create(&t, &a, thread_entry, start);
-        pthread_attr_destroy(&a);
-    }
+    int error = 0;
+    do {
+        pthread_attr_t a;
+        error = pthread_attr_init(&a);
+        if (error == 0) {
+            if (stack_size) error = pthread_attr_setstacksize(&a, stack_size);
+            if (error == 0) error = pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+            pthread_t t;
+            if (error == 0) error = pthread_create(&t, &a, thread_entry, start);
+            pthread_attr_destroy(&a);
+        }
+        // (memory short for a moment: tried again for up to two seconds)
+    } while ((error == EAGAIN || error == ENOMEM) && qilin::host::wait_for_memory());
     if (error != 0) {
         // Not passed over: a guest thread that never starts leaves the game waiting on it for good.
         delete start;
@@ -645,31 +655,24 @@ int64_t file_size(FILE* f) {
 namespace {
 FaultFn g_fault = nullptr;
 void on_signal(int signal, siginfo_t* info, void* context) {
-    uint64_t pc = 0;
-#if defined(__APPLE__) && defined(__aarch64__)
-    pc = static_cast<ucontext_t*>(context)->uc_mcontext->__ss.__pc;
-#elif defined(__APPLE__)
-    pc = static_cast<ucontext_t*>(context)->uc_mcontext->__ss.__rip;
-#elif defined(__linux__) && defined(__x86_64__)
-    pc = uint64_t(static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP]);
-#elif defined(__linux__) && defined(__aarch64__)
-    pc = static_cast<ucontext_t*>(context)->uc_mcontext.pc;
-#else
-    (void)context;
-#endif
-    if (g_fault) g_fault(info ? uint64_t(reinterpret_cast<uintptr_t>(info->si_addr)) : 0, pc, uint32_t(signal));
+    qilin::host::begin_crash_report();
+    char what[512];
+    qilin::host::describe_signal(signal, info, context, what, sizeof what);
+    if (g_fault) g_fault(what);
     std::_Exit(1);
 }
 }  // namespace
 
 void set_fault_handler(FaultFn fn) {
     g_fault = fn;
+    qilin::host::prepare_signal_reports();
     struct sigaction sa{};
     sa.sa_sigaction = on_signal;
-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+    // (SA_NODEFER: a crash inside the report, by the same signal, comes back to begin_crash_report, which ends it.)
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
     sigemptyset(&sa.sa_mask);
     sigaddset(&sa.sa_mask, SIGPIPE);
-    for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(s, &sa, nullptr);
+    for (int s : qilin::host::kCrashSignals) sigaction(s, &sa, nullptr);
     prepare_fault_stack();
 }
 

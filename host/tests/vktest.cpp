@@ -15,6 +15,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "qilin/host/compute_limits.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/touch.hpp"
 #include <limits>
@@ -42,6 +43,52 @@ bool vulkan_13_device() {
     }
     vkDestroyInstance(inst, nullptr);
     return ok;
+}
+
+// The present mode: FIFO with vsync; without, immediate on a variable-refresh display (mailbox turns it off),
+// else mailbox, else immediate, else FIFO.
+int present_mode_test() {
+    using qilin::host::present_mode;
+    constexpr VkPresentModeKHR fifo = VK_PRESENT_MODE_FIFO_KHR, mailbox = VK_PRESENT_MODE_MAILBOX_KHR, immediate = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    int failures = 0;
+    const auto expect = [&](const std::vector<VkPresentModeKHR>& offered, bool vsync, bool vrr, VkPresentModeKHR want, const char* what) {
+        if (const VkPresentModeKHR got = present_mode(offered, vsync, vrr); got != want)
+            std::printf("vktest: the present mode, %s: %d, not %d\n", what, int(got), int(want)), ++failures;
+    };
+    expect({fifo, mailbox, immediate}, true, false, fifo, "vsync");
+    expect({fifo, mailbox, immediate}, true, true, fifo, "vsync, variable refresh");
+    expect({fifo, mailbox, immediate}, false, false, mailbox, "no vsync");
+    expect({fifo, mailbox, immediate}, false, true, immediate, "no vsync, variable refresh");
+    expect({fifo, mailbox}, false, true, mailbox, "no vsync, variable refresh, no immediate");
+    expect({fifo, immediate}, false, false, immediate, "no vsync, no mailbox");
+    expect({fifo}, false, false, fifo, "FIFO alone");
+    return failures;
+}
+
+// What a device lacks for a compute pass (compute_limits.hpp), and which Vulkan layers are other programs' overlays.
+int limits_test() {
+    int failures = 0;
+    const auto expect = [&](bool ok, const char* what) {
+        if (!ok) std::printf("vktest: %s\n", what), ++failures;
+    };
+    using qilin::host::compute_lacks;
+    VkPhysicalDeviceLimits least{};  // what Vulkan promises
+    least.maxPerStageDescriptorStorageImages = 4;
+    least.maxComputeWorkGroupSize[0] = least.maxComputeWorkGroupSize[1] = 128, least.maxComputeWorkGroupSize[2] = 64;
+    least.maxComputeWorkGroupInvocations = 128;
+    const auto pass = [](uint32_t x, uint32_t y, uint32_t z, uint32_t capability) {
+        return std::vector<uint32_t>{0x07230203, 0x10300, 0, 9, 0, 2u << 16 | 17, 1, 2u << 16 | 17, capability, 6u << 16 | 16, 1, 17, x, y, z};
+    };
+    expect(compute_lacks(pass(8, 8, 1, 1), 4, least, 0).empty(), "a small pass fits any device");
+    expect(!compute_lacks(pass(8, 8, 1, 1), 5, least, 0).empty(), "too many storage images");
+    expect(!compute_lacks(pass(256, 1, 1, 1), 1, least, 0).empty(), "a workgroup too wide");
+    expect(!compute_lacks(pass(16, 16, 1, 1), 1, least, 0).empty(), "a workgroup too large in all");
+    expect(!compute_lacks(pass(8, 8, 1, 63), 1, least, VK_SUBGROUP_FEATURE_BASIC_BIT).empty(), "no subgroup arithmetic");
+    expect(compute_lacks(pass(8, 8, 1, 63), 1, least, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT).empty(), "subgroup arithmetic");
+    using qilin::host::Gpu;
+    expect(Gpu::overlay_layer("VK_LAYER_VALVE_steam_overlay_64") && Gpu::overlay_layer("VK_LAYER_OBS_HOOK"), "overlays are told");
+    expect(!Gpu::overlay_layer("VK_LAYER_KHRONOS_validation"), "the validation layer isn't one");
+    return failures;
 }
 
 // A gamecontrollerdb.txt in the folder use_controller_db is given: SDL reads its lines as it starts
@@ -288,7 +335,7 @@ int save_failures_test() {
 }
 
 int main() {
-    if (const int failures = controller_db_test() + save_failures_test() + mouse_off_window_test() + mouse_report_test() +
+    if (const int failures = controller_db_test() + present_mode_test() + limits_test() + save_failures_test() + mouse_off_window_test() + mouse_report_test() +
                              native_touch_test() + controller_key_test() + merge_test() + surface_format_test())
         return failures;
     if (!vulkan_13_device()) {
@@ -523,6 +570,14 @@ int main() {
             std::puts("vktest: a picture under a pixel high isn't shown in a window a pixel wide");
             ++failures;
         }
+    }
+    {
+        // An image no memory can hold is refused, and one that fits is made.
+        const qilin::host::Gpu& g = d.gpu();
+        qilin::host::Image small = qilin::host::Image::try_create(g, 16, 16, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT);
+        if (!small.image) std::puts("vktest: a small image was refused"), ++failures;
+        small.destroy(g);
+        if (g.driver.empty()) std::puts("vktest: the driver isn't told"), ++failures;
     }
     std::printf("vktest: %s on %s\n", failures ? "FAILED" : "passed", d.device_name().c_str());
     // Saved pipeline cache data: the device's own fits; another device's or driver's (its cache

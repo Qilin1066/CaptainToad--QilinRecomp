@@ -15,6 +15,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "nx/game/view.h"
@@ -22,6 +23,7 @@
 #include "nx/settings/apply.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/report.hpp"
 
 namespace nx::settings {
 namespace host = qilin::host;
@@ -195,8 +197,49 @@ Menu::Menu(host::Display& display, Settings& base, const Overrides& overrides, s
     });
     display.set_event_hook([this](const void* e) { return handle(e); });
     ok_ = true;
-    hint_ = true;
+#if defined(__ANDROID__)
+    // The phone's Back opens and closes the menu, as Esc does (it left the game, and the progress with it).
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+#endif
+}
+
+void Menu::show_hint() {
+    hint_ = ok_;
     hint_until_ = SDL_GetTicks() + kHintMs;
+}
+
+uint32_t Menu::game_pad_buttons(uint32_t id, uint32_t buttons) {
+    using qilin::MenuShortcut;
+    constexpr uint32_t back = host::kPadBack, start = host::kPadStart;
+    if (!id) return buttons;
+    const unsigned held = ((buttons & back) ? MenuShortcut::kBack : 0u) | ((buttons & start) ? MenuShortcut::kStart : 0u);
+    const unsigned shown = menu_shortcut_.game_buttons(id, held, SDL_GetTicks());
+    return (buttons & ~(back | start)) | ((shown & MenuShortcut::kBack) ? back : 0u) |
+           ((shown & MenuShortcut::kStart) ? start : 0u);
+}
+
+// The game paused, with the menu open to say why, where the player can't go on: a controller in use gone, the
+// computer just awake again.
+void Menu::pause_for_interruptions() {
+    const std::array<bool, 2> pads = {display_.pad_connected(0), display_.pad_connected(1)};
+    const bool lost = (had_pad_[0] && !pads[0]) || (had_pad_[1] && !pads[1]);
+    had_pad_ = pads;
+    const bool woke = sleep_.woke(host::slept_ms());
+    if (!game_.pause || open_ || opening_) return;
+    if (lost && s_.pause_on_disconnect) {
+        toggle();
+        notify("Paused: a controller was disconnected.");
+    } else if (woke && s_.pause_asleep) {
+        toggle();
+        notify("Paused: the computer was asleep.");
+    }
+}
+
+bool Menu::key_bound(const char* name) const {
+    for (const auto& list : last_applied_.controls)
+        for (const Binding& b : list)
+            if (b.kind == Binding::kKey && SDL_strcasecmp(b.key.c_str(), name) == 0) return true;
+    return false;
 }
 
 Menu::~Menu() {
@@ -297,7 +340,7 @@ bool Menu::handle(const void* event) {
         (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
         pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
                                              e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, open_,
-                                             display_.focused() && capture_ < 0 && !wait_release_);
+                                             display_.focused() && capture_ < 0 && !wait_release_, SDL_GetTicks());
     }
     if (capture_ >= 0 && lost_focus) {
         capture_ = -1;
@@ -315,7 +358,7 @@ bool Menu::handle(const void* event) {
         if (!capture_ready()) return true;
         if (!e.key.repeat) {
             const char* name = SDL_GetScancodeName(e.key.scancode);
-            if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
+            if (e.key.scancode == SDL_SCANCODE_ESCAPE || e.key.key == SDLK_AC_BACK) {
                 capture_ = -1, wait_release_ = true, note_.clear();
             } else if (name && *name && !key_reserved(name)) {
                 bind({Binding::kKey, 0, name});
@@ -326,10 +369,20 @@ bool Menu::handle(const void* event) {
     const bool shown = open_ || opening_;
     switch (e.type) {
         case SDL_EVENT_KEY_DOWN:
-            // Give an active editor or popup the first chance to handle Escape.
-            if (e.key.key == SDLK_ESCAPE && open_ &&
-                (ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))) break;
-            if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE)) {
+            // Give an active editor or popup the first chance to handle Escape (Android's Back is one here, which
+            // ImGui doesn't know as such).
+            if ((e.key.key == SDLK_ESCAPE || e.key.key == SDLK_AC_BACK) && open_ &&
+                (ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))) {
+                if (e.key.key != SDLK_AC_BACK) break;
+                ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, true);
+                ImGui::GetIO().AddKeyEvent(ImGuiKey_Escape, false);
+                return true;
+            }
+            if (!e.key.repeat && e.key.key == SDLK_F12 && !key_bound("F12")) {
+                display_.request_screenshot();
+                return true;
+            }
+            if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE || e.key.key == SDLK_AC_BACK)) {
                 toggle();
                 return true;
             }
@@ -434,6 +487,7 @@ void Menu::tick() {
     if (!ok_) return;
     poll_settings_write(false);
     poll_save_file();
+    pause_for_interruptions();
     if (save_action_.valid() && save_action_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
         finish_import();
     // The window's full screen (F11, Alt+Enter, the window manager) is the setting's.
@@ -863,7 +917,8 @@ void Menu::controls_page() {
             "pad, the same as by position).");
     ImGui::EndDisabled();
     ImGui::TextDisabled("An input on one button moves there from another. The sticks are the Switch's sticks.");
-    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F11 or Alt+Enter: full screen.");
+    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9 or F12: save a "
+                        "picture. F11 or Alt+Enter: full screen.");
 }
 
 void Menu::display_page() {
@@ -879,6 +934,10 @@ void Menu::display_page() {
     ImGui::Checkbox("Pause when the game window loses focus", &s_.pause_unfocused);
     ImGui::EndDisabled();
     overridden_note("pause_unfocused");
+    ImGui::BeginDisabled(!game_.pause);
+    ImGui::Checkbox("Pause when a controller is disconnected", &s_.pause_on_disconnect);
+    ImGui::Checkbox("Pause after the computer slept", &s_.pause_asleep);
+    ImGui::EndDisabled();
     if (ImGui::BeginCombo("Display", s_.monitor.empty() ? "The main one" : s_.monitor.c_str())) {
         if (!monitors_loaded_) {
             monitors_ = display_.monitors();
@@ -1038,6 +1097,8 @@ void Menu::display_page() {
         ImGui::EndCombo();
     }
     ImGui::TextDisabled("Now: %s", display_.device_name().c_str());
+    if (const std::string& why = display_.gpu().preferred_why; !why.empty())
+        ImGui::TextWrapped("The one chosen at the start %s.", why.c_str());
     overridden_note("gpu");
     percent("Menu and overlay size", s_.menu_scale, kMenuScaleMin, kMenuScaleMax);
     ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay);
@@ -1092,6 +1153,52 @@ void Menu::console_page() {
     overridden_note("language");
     tooltip("The console's language, and the region that goes with it. From the next start.");
     save_import();
+    help_section();
+}
+
+// What a report of a problem needs: the program, the computer and the settings that aren't the defaults. No folder's
+// name, and no name of the player's own devices.
+std::string Menu::report_details() const {
+    std::string text = std::string(qilin::rt::build()) + "\nSystem: " + SDL_GetPlatform() + ", " +
+                       std::to_string(SDL_GetNumLogicalCPUCores()) + " processors, " + std::to_string(SDL_GetSystemRAM()) +
+                       " MB of memory\nGraphics: " + display_.gpu().name + ", " + display_.gpu().driver + "\n";
+    int w = 0, h = 0;
+    if (auto* window = static_cast<SDL_Window*>(display_.sdl_window()); window && SDL_GetWindowSizeInPixels(window, &w, &h))
+        text += "Window: " + std::to_string(w) + "x" + std::to_string(h) + (display_.fullscreen() ? ", full screen\n" : "\n");
+    text += "Settings not at their defaults:\n";
+    const auto changed = changed_settings(effective(s_, overrides_));
+    for (const std::string& line : changed) text += "  " + line + "\n";
+    if (changed.empty()) text += "  none\n";
+    return text;
+}
+
+void Menu::help_section() {
+    ImGui::SeparatorText("Help");
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+    if (ImGui::Button("Open the data folder")) {  // (saves, screenshots, the settings and the log are all in it)
+        std::string url = "file://";
+        const std::u8string generic = folder_.generic_u8string();
+        const std::string path(generic.begin(), generic.end());
+        if (!path.starts_with('/')) url += '/';
+        for (const char ch : path) {
+            const auto c = static_cast<unsigned char>(ch);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || std::string_view("/:-_.~").find(ch) != std::string_view::npos) {
+                url += ch;
+            } else {
+                char hex[4];
+                std::snprintf(hex, sizeof hex, "%%%02X", unsigned(c));
+                url += hex;
+            }
+        }
+        help_note_ = SDL_OpenURL(url.c_str()) ? "" : "The system couldn't open the folder. It is " + qilin::utf8_path(folder_);
+    }
+    ImGui::SameLine();
+#endif
+    if (ImGui::Button("Copy details for a report"))
+        help_note_ = SDL_SetClipboardText(report_details().c_str()) ? "Copied: paste it into your report."
+                                                                     : "The system refused the copy.";
+    tooltip("The game's version, the system, the graphics card and the settings you changed.");
+    if (!help_note_.empty()) ImGui::TextWrapped("%s", help_note_.c_str());
 }
 
 void Menu::save_import() {

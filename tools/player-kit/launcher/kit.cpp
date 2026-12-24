@@ -8,13 +8,20 @@
 #include <fstream>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <future>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <set>
+#include <thread>
 #if defined(_WIN32)
+#include <io.h>
 #include <process.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 #include <system_error>
@@ -75,7 +82,7 @@ std::expected<std::vector<std::string>, std::string> expand_command(const Kit& k
     const auto lookup = [&](std::string_view name) -> std::optional<std::string> {
         if (name == "qilin") return show(kit.qilin());
         if (name == "kit") return show(kit.kit);
-        if (name == "input") return show(input);
+        if (name == "input") return show(path_for_tools(input));
         if (name == "gen") return show(kit.work / "gen");
         if (name == "work") return show(kit.work);
         if (name.starts_with("tool:")) {
@@ -163,6 +170,14 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
         return it == k.about.end() ? std::string(fallback) : it->second;
     };
     k.game = get("game");
+    // save_env: the game's own variable for its data folder, which it reads before QILIN_SAVE_DIR
+    // (Beat the Beat's BEATTHEBEAT_SAVE_DIR). Set, it is the launcher's folder too: before, the
+    // launcher kept its disc choice and build in the default folder while the game played (and
+    // saved) in the other, so a build was never found ready.
+    k.save_env = trim(get("save_env"));
+    if (!k.save_env.empty() &&
+        (!k.save_env.ends_with("_SAVE_DIR") || k.save_env.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos))
+        return bad("says save_env = " + k.save_env + " (an environment variable's name ending in _SAVE_DIR)");
     k.title = get("title");
     k.exe = get("exe");
     k.boot = get("boot");
@@ -203,8 +218,19 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
                                               {"prepare_shaders", false, &k.prepare_shaders},
                                               {"library_scan", false, &k.library_scan},
                                               {"crash_report", false, &k.crash_report},
+                                              {"identify_images", false, &k.identify_images},
+                                              {"saves_commands", false, &k.saves_commands},
+                                              {"restarts", false, &k.restarts},
                                               {"ios", true, &k.ios}})
         if (!flag(key, fallback, *into)) return bad("says " + std::string(key) + " = " + get(key) + " (0 or 1)");
+    k.companion = portable_relative_path(get("companion"));
+    k.companion_label = get("companion_label");
+    if (k.companion.empty() != k.companion_label.empty()) return bad("has one of companion and companion_label (both or neither)");
+    if (!k.companion.empty() && (!inside_relative(k.companion) || !k.companion.ends_with(".ps1")))
+        return bad("says companion = " + k.companion + " (a .ps1 file inside kit/)");
+    k.texture_packs = portable_relative_path(get("texture_packs"));
+    if (!k.texture_packs.empty() && !inside_relative(k.texture_packs))
+        return bad("says texture_packs = " + k.texture_packs + " (a folder inside the game's data folder)");
     k.crash_captures = portable_relative_path(get("crash_captures"));
     if (!k.crash_captures.empty() && !inside_relative(k.crash_captures))
         return bad("says crash_captures = " + k.crash_captures + " (a folder inside the game's data folder)");
@@ -220,6 +246,7 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     else return bad("says input = " + input + " (file, folder or either)");
     if (k.extract_disc_images && k.input != InputKind::Either) return bad("has extract_disc_images = 1, which needs input = either");
     if (k.input != InputKind::Folder) k.input_extensions = split_extensions(get("input_extensions", kDefaultExtensions));
+    if (k.identify_images && !k.extract_disc_images) return bad("has identify_images = 1, which needs extract_disc_images = 1");
     k.input_noun = get("input_noun", k.input == InputKind::Folder ? "game folder" : "disc");
     k.build_time = get("build_time", "a few minutes, up to 15 on a slower computer");
     if (k.input_noun.empty()) return bad("has an empty input_noun");
@@ -258,6 +285,10 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
         }
     if (k.steps.empty()) k.steps.push_back(std::string(kDefaultStep));
     k.run_args = get("run_args", "{input}");
+    k.run_options = get("run_options");
+    k.run_once = get("run_once");
+    for (const auto& [key, text] : {std::pair<std::string_view, const std::string*>{"run_options", &k.run_options}, {"run_once", &k.run_once}})
+        if (const auto options = parse_run_options(*text); !options) return bad("has a " + std::string(key) + " that " + options.error());
     // `old_files = Play Ghoulies.bat; work/kit.ninja` and `old_input_file =
     // work/disc-folder.txt`: ';'-separated, relative to the download folder.
     // Toy Commander's own (the .bat, play.ps1's work/disc.txt) are tidy.cpp's
@@ -280,6 +311,9 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     // input_inside (input = folder or either): what the game folder holds, so a choice of something
     // inside it (the disc's sys folder, its sys/main.dol) is taken for the folder (input_folder_for).
     k.input_inside = list("input_inside");
+    k.input_parent = get("input_parent");
+    if (!k.input_parent.empty() && (k.input != InputKind::Folder || !portable_plain_name(k.input_parent)))
+        return bad("says input_parent = " + k.input_parent + " (one folder's name, with input = folder)");
     if (!trim(get("input_inside")).empty()) {
         if (k.input == InputKind::File) return bad("has input_inside, which needs input = folder or either");
         if (k.input_inside.empty()) return bad("says input_inside = " + get("input_inside") + " (paths inside the game folder, such as sys/main.dol)");
@@ -300,6 +334,9 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
 
     if (!user.empty()) {
         k.user = definition.empty() ? user : user / from_utf8(k.game);
+    } else if (const std::string own = k.save_env.empty() ? std::string() : environment(k.save_env.c_str()); !own.empty()) {
+        k.user = from_utf8(own);  // as the game takes it: the folder itself, for this game alone
+        if (k.user.is_relative()) k.user = k.top / k.user;  // (the game starts in top: game_command)
     } else if (const std::string save = environment("QILIN_SAVE_DIR"); !save.empty()) {
         k.user = from_utf8(save);  // as the game has it
         if (!definition.empty()) k.user /= from_utf8(k.game);
@@ -313,6 +350,9 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
             k.user = base / "qilin" / from_utf8(k.game);
         }
     }
+    // Where the big files are, if the player chose a folder for them (files_folder.hpp).
+    if (const auto chosen = read_file(k.user / "launcher-files-folder.txt", 64 * 1024))
+        if (const fs::path base = from_utf8(trim(*chosen)); base.is_absolute()) k.keep_files_in(base);
     if (layout.app_bundle) k.work = k.user / "work";
     else k.work = definition.empty() ? k.top / "work" : k.top / "work" / from_utf8(k.game);
 
@@ -342,6 +382,13 @@ std::expected<std::vector<Kit>, std::string> prepare_data_folders(std::vector<Ki
         std::error_code ec;
         fs::create_directories(long_path(kit.user), ec);
         if (ec) return std::unexpected("Can't make the folder " + show(kit.user) + ": " + ec.message());
+#if !defined(_WIN32)
+        // (claim_folder would fail, which is said as "already open".)
+        const int why = access(kit.user.c_str(), W_OK | X_OK) == 0 ? 0 : errno;
+        if (why)
+            return std::unexpected("Can't write in the folder " + show(kit.user) + ": " + std::generic_category().message(why) +
+                                   ". If the launcher was once started with sudo, the folder is root's: make it your account's again.");
+#endif
     }
     return kits;
 }
@@ -354,6 +401,20 @@ std::string game_key(std::string name) {
 
 }  // namespace
 
+void Kit::keep_files_in(const fs::path& base) {
+    files_base = base;
+    files = base.empty() ? fs::path() : base / from_utf8(kFilesFolderName) / from_utf8(game);
+}
+
+std::expected<void, std::string> remember_files_folder(const Kit& kit, const fs::path& base) {
+    const fs::path record = kit.user / "launcher-files-folder.txt";
+    if (!base.empty()) return write_file(record, show(base));
+    std::error_code ec;
+    fs::remove(long_path(record), ec);
+    if (ec) return std::unexpected("can't remove " + show(record) + ": " + ec.message());
+    return {};
+}
+
 std::expected<std::vector<Kit>, std::string> load_kits(const fs::path& launcher) { return load_kits(launcher, {}); }
 
 std::expected<std::vector<Kit>, std::string> load_kits(const fs::path& launcher, const fs::path& user) {
@@ -364,7 +425,7 @@ std::expected<std::vector<Kit>, std::string> load_kits(const fs::path& launcher,
     Settings about = parse_settings(*about_text);
     const auto version = read_file(layout.kit / "VERSION", 1024);
     if (!version) return std::unexpected(std::string("This download has no kit/VERSION. Unpack the download again."));
-    const std::string version_text(trim(without_utf8_bom(*version)));
+    const std::string version_text(trim(*version));
     if (version_text.empty() || version_text.find_first_of("\r\n") != std::string::npos || version_text.find('\0') != std::string::npos)
         return std::unexpected(std::string("This download's kit/VERSION must contain one nonempty line."));
 
@@ -420,6 +481,24 @@ std::expected<Kit, std::string> load_kit(const fs::path& launcher, const fs::pat
     return std::move(kits->front());
 }
 
+fs::path input_parent_folder(std::string_view name, const fs::path& input) {
+    if (name.empty()) return {};
+    std::error_code ec;
+    fs::path chosen = fs::absolute(input, ec).lexically_normal();
+    if (ec) return {};
+    if (!chosen.has_filename()) chosen = chosen.parent_path();
+    const fs::path directory = chosen.parent_path();
+    const auto lower = [](std::string text) {
+        for (char& c : text)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return text;
+    };
+    if (lower(show(directory.filename())) == lower(std::string(name)) && fs::is_directory(long_path(directory), ec)) return directory;
+    const fs::path parent = directory / from_utf8(name);
+    if (!fs::is_directory(long_path(parent), ec) || fs::equivalent(long_path(chosen), long_path(parent), ec) || ec) return {};
+    return parent;
+}
+
 std::expected<std::string, std::string> read_file(const fs::path& path) {
     return read_file(path, std::numeric_limits<size_t>::max());
 }
@@ -428,10 +507,6 @@ std::expected<std::string, std::string> read_file(const fs::path& path, size_t l
     const auto native = long_path(path);
     std::error_code ec;
     if (!fs::is_regular_file(native, ec)) return std::unexpected("can't open " + show(path));
-    if (limit != std::numeric_limits<size_t>::max()) {
-        const auto size = fs::file_size(native, ec);
-        if (!ec && size > limit) return std::unexpected(show(path) + " exceeds the size limit");
-    }
     std::ifstream f(native, std::ios::binary);
     if (!f) return std::unexpected("can't open " + show(path));
     std::string text;
@@ -449,7 +524,8 @@ std::expected<std::string, std::string> read_file(const fs::path& path, size_t l
 std::optional<fs::path> read_remembered_disc(const Kit& kit) {
     const auto contents = read_file(kit.disc_file(), 64 * 1024);
     if (!contents || contents->find('\0') != std::string::npos) return std::nullopt;
-    std::string_view text = without_utf8_bom(*contents);
+    std::string_view text(*contents);
+    if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
     if (trim(text).empty()) return std::nullopt;
 
     const auto last = text.find_last_not_of("\r\n");
@@ -465,6 +541,79 @@ std::optional<fs::path> read_remembered_disc(const Kit& kit) {
     auto path = from_utf8(text);
     if (path.empty()) return std::nullopt;
     return path;
+}
+
+namespace {
+
+// One file onto the drive: "", or why the drive lost it. (One that another program
+// holds, or a drive that knows no such request, isn't a loss: it is written later.)
+std::string settle_file(const fs::path& at) {
+#if defined(_WIN32)
+    std::FILE* const file = _wfopen(at.c_str(), L"r+b");
+    if (!file) return errno == ENOENT ? system_message(2) : std::string();  // (there a moment ago)
+    std::string why;
+    if (_commit(_fileno(file)) != 0) {
+        // Write-protected, not ready, bad sectors, full, not there any more, a broken network: winerror.h's numbers.
+        const unsigned long error = _doserrno;
+        for (const unsigned long lost : {19ul, 21ul, 23ul, 27ul, 29ul, 31ul, 39ul, 55ul, 59ul, 64ul, 112ul, 433ul, 1006ul, 1117ul, 1167ul})
+            if (error == lost) why = system_message(error);
+    }
+#else
+    std::FILE* const file = std::fopen(at.c_str(), "rb");
+    if (!file) return errno == ENOENT || errno == EIO ? system_message(static_cast<unsigned long>(errno)) : std::string();
+    std::string why;
+    if (fsync(fileno(file)) != 0) {
+        const int error = errno;
+        for (const int lost : {EIO, ENOSPC, EDQUOT, ENXIO, ENODEV, ESTALE, ETIMEDOUT})
+            if (error == lost) why = system_message(static_cast<unsigned long>(error));
+    }
+#endif
+    std::fclose(file);
+    return why;
+}
+
+}  // namespace
+
+Settling settle_on_disk(const fs::path& path, std::uintmax_t smallest, const std::atomic<bool>* cancel, std::atomic<std::uint64_t>* done) {
+    // The thread's own, as it may outlive this call.
+    struct Shared {
+        std::atomic<bool> stop{false};
+        std::atomic<std::uint64_t> done{0};
+        std::string failed;
+    };
+    const auto shared = std::make_shared<Shared>();
+    std::packaged_task<void()> work([shared, smallest, root = long_path(path)] {
+        std::error_code ec;
+        if (fs::is_regular_file(fs::symlink_status(root, ec))) {
+            shared->failed = settle_file(root);
+            return;
+        }
+        for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            if (shared->stop) return;
+            std::error_code entry;
+            if (!fs::is_regular_file(it->symlink_status(entry))) continue;
+            const auto size = it->file_size(entry);
+            if (entry || !size || size < smallest) continue;
+            shared->failed = settle_file(it->path());
+            if (!shared->failed.empty()) return;
+            shared->done += size;
+        }
+        if (ec) shared->failed = ec.message();
+    });
+    Settling out;
+    std::shared_future<void> working = work.get_future().share();
+    std::thread(std::move(work)).detach();
+    while (working.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+        if (done) *done = shared->done.load();
+        if (!cancel || !cancel->load()) continue;
+        shared->stop = true;
+        if (working.wait_for(std::chrono::milliseconds(300)) == std::future_status::ready) break;
+        out.writing = std::move(working);
+        return out;
+    }
+    if (done) *done = shared->done.load();
+    out.failed = std::move(shared->failed);
+    return out;
 }
 
 std::expected<void, std::string> write_file(const fs::path& path, std::string_view text) {
@@ -490,6 +639,16 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
     }
     if (!file) return std::unexpected("can't open a temporary file for " + show(path));
     const bool written = text.empty() || std::fwrite(text.data(), 1, text.size(), file) == text.size();
+    // On the disk before it takes the old one's place, or a power cut can leave the name with nothing in it.
+    if (written && std::fflush(file) == 0) {
+#if defined(_WIN32)
+        (void)_commit(_fileno(file));  // (where a drive can't, it is as good as it was)
+#elif defined(__APPLE__) && defined(F_FULLFSYNC)
+        if (fcntl(fileno(file), F_FULLFSYNC) != 0) (void)fsync(fileno(file));
+#else
+        (void)fsync(fileno(file));
+#endif
+    }
     if (std::fclose(file) != 0 || !written) {
         std::error_code ec;
         fs::remove(temporary, ec);
@@ -504,10 +663,18 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
         fs::remove(temporary, ec);
         return std::unexpected("can't write " + show(path) + ": " + moved.error());
     }
+#if !defined(_WIN32)
+    // The new name is an entry in its folder: on the disk once the folder is.
+    const fs::path folder = path.has_parent_path() ? path.parent_path() : fs::path(".");
+    if (const int fd = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); fd >= 0) {
+        (void)fsync(fd);
+        close(fd);
+    }
+#endif
     return {};
 }
 
-std::expected<std::string, std::string> sha256_file(const fs::path& path, const std::atomic<bool>* cancel) {
+std::expected<std::string, std::string> sha256_file(const fs::path& path, const std::atomic<bool>* cancel, std::atomic<std::uint64_t>* read) {
     // In pieces: the compiler and the kit's library are hundreds of MB.
     const auto native = long_path(path);
     std::error_code ec;
@@ -521,6 +688,7 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path, const 
         f.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
         const auto got = f.gcount();
         if (got > 0) h.add(std::span(reinterpret_cast<const std::uint8_t*>(buffer.data()), static_cast<std::size_t>(got)));
+        if (read && got > 0) *read += static_cast<std::uint64_t>(got);
     }
     if (f.bad() || !f.eof()) return std::unexpected("can't read " + show(path));
     return h.hex();
@@ -538,31 +706,8 @@ std::string tail(const fs::path& path, int lines) {
     const auto first = length - bytes;
     std::string text(static_cast<size_t>(bytes), '\0');
     if (!f.seekg(first) || !f.read(text.data(), static_cast<std::streamsize>(text.size()))) return {};
-    if (first != 0) {
-        // The byte window may begin in the middle of a UTF-8 code point.
-        const auto start = std::find_if(text.begin(), text.end(),
-            [](unsigned char ch) { return (ch & 0xc0) != 0x80; });
-        text.erase(text.begin(), start);
-    }
-    // Progress output may use carriage returns alone. Keep line boundaries
-    // and treat CRLF as one newline.
-    size_t written = 0;
-    for (size_t read = 0; read < text.size();) {
-        if (text[read] != '\r') {
-            text[written++] = text[read++];
-            continue;
-        }
-        const size_t start = read++;
-        while (read < text.size() && text[read] == '\r') ++read;
-        // A consumer writing CRLF through a Windows text stream can add
-        // another carriage return to it.
-        if (read < text.size() && text[read] == '\n') continue;
-        std::fill_n(text.begin() + written, read - start, '\n');
-        written += read - start;
-    }
-    text.resize(written);
     std::string_view s = text;
-    while (!s.empty() && s.back() == '\n') s.remove_suffix(1);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.remove_suffix(1);
     std::size_t at = s.size();
     for (int n = 0; n < lines && at > 0; ++n) {
         const std::size_t nl = s.rfind('\n', at - 1);
@@ -573,7 +718,9 @@ std::string tail(const fs::path& path, int lines) {
         at = nl;
     }
     if (at < s.size() && s[at] == '\n') ++at;
-    return std::string(s.substr(at));
+    std::string out(s.substr(at));
+    std::erase(out, '\r');
+    return out;
 }
 
 }  // namespace qilin::launcher
