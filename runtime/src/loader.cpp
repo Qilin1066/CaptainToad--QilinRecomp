@@ -9,10 +9,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -147,13 +149,31 @@ void set_log_file(const std::string& path) {
 const char* fault_log_path() { return g_fault_log_path.load(std::memory_order_acquire); }
 #endif
 
-void log(const char* fmt, ...) {
-    char buf[2048];
-    va_list ap;
-    va_start(ap, fmt);
-    std::vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    std::lock_guard lk(g_log_lock);
+// The lines go out from a thread of their own: the console's write (a Windows console window, a terminal being
+// scrolled, a pipe nobody reads quickly takes tens of ms, more while its window is dragged) and the file's write and
+// flush were made by the logging thread under g_log_lock, so a line from the renderer, the audio pump or the game held
+// that thread up and every other thread logging waited behind it. A line is queued, in order; the writer takes the
+// lines waiting and writes them under g_log_lock. flush_log writes those still waiting, in their place, before it
+// returns: fatal, a fault and every way out call it, so the last lines before a stop are always written.
+namespace {
+struct LogQueue {
+    std::mutex lock;
+    std::condition_variable wake;  // the writer: lines waiting
+    std::condition_variable room;  // loggers: room again
+    std::vector<std::string> lines;
+    bool started = false, no_writer = false;
+};
+// Never destroyed: the writer and logging threads still run when the program ends.
+LogQueue& log_queue() {
+    static LogQueue* q = new LogQueue;
+    return *q;
+}
+// A flood waits for room rather than growing without end (or dropping lines).
+constexpr size_t kLogQueueLines = 8192;
+thread_local bool t_log_writing = false;  // this thread is writing lines (g_log_lock held)
+
+// One line, console and file (g_log_lock held).
+void write_line(const std::string& line) {
     if (!g_log_file && !g_log_path.empty()) {
         // The previous session's log is kept next to it: a problem report survives starting the game again.
         g_log_file = open_log(g_log_path, g_log_path + ".prev");
@@ -161,8 +181,9 @@ void log(const char* fmt, ...) {
         g_log_path.clear();
         g_log_bytes = 0;
     }
-    plat::log_line(buf);
-    if (g_log_file && note_log_write(std::fprintf(g_log_file, "%s\n", buf)) && g_log_bytes >= kLogRotateBytes) {
+    plat::log_line(line.c_str());
+    if (g_log_file && note_log_write(std::fprintf(g_log_file, "%s\n", line.c_str())) &&
+        g_log_bytes >= kLogRotateBytes) {
         std::fclose(g_log_file);
         const std::string older = g_log_open + ".1";
         g_log_file = open_log(g_log_open, older);
@@ -171,10 +192,73 @@ void log(const char* fmt, ...) {
     }
 }
 
+// Writes the lines waiting, in order. `crashing`: from a fault handler, which must not wait for a lock (the thread
+// that faulted may hold one): nothing is written if the writer or a logger holds it.
+void write_waiting(bool crashing) {
+    if (t_log_writing) return;  // a fault while this thread was writing: its lock is already held
+    LogQueue& q = log_queue();
+    std::unique_lock file(g_log_lock, std::defer_lock);
+    if (crashing ? !file.try_lock() : (file.lock(), false)) return;
+    std::vector<std::string> batch;
+    {
+        std::unique_lock queue(q.lock, std::defer_lock);
+        if (crashing ? !queue.try_lock() : (queue.lock(), false)) return;
+        batch.swap(q.lines);
+    }
+    q.room.notify_all();
+    t_log_writing = true;
+    for (const std::string& line : batch) write_line(line);
+    t_log_writing = false;
+}
+
+void log_writer() {
+    plat::set_thread_name("log");
+    LogQueue& q = log_queue();
+    for (;;) {
+        {
+            std::unique_lock queue(q.lock);
+            q.wake.wait(queue, [&] { return !q.lines.empty(); });
+        }
+        write_waiting(false);
+    }
+}
+}  // namespace
+
+void log(const char* fmt, ...) {
+    char buf[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    LogQueue& q = log_queue();
+    bool direct = false;
+    {
+        std::unique_lock queue(q.lock);
+        if (!q.started) {
+            q.started = true;
+            try {
+                std::thread(log_writer).detach();
+                std::atexit([] { flush_log(); });  // (a way out through exit(): what is waiting still written)
+            } catch (...) {
+                q.no_writer = true;  // (no thread to be had: each line written by the thread logging it)
+            }
+        }
+        direct = q.no_writer || t_log_writing;
+        if (!direct) q.room.wait(queue, [&] { return q.lines.size() < kLogQueueLines; });
+        q.lines.emplace_back(buf);
+    }
+    if (direct) write_waiting(false);
+    else q.wake.notify_one();
+}
+
 void flush_log() {
+    write_waiting(false);
     std::lock_guard lk(g_log_lock);
     if (g_log_file) std::fflush(g_log_file);
 }
+
+// A fault handler's: the lines waiting, without waiting for a lock (before the fault's own report).
+void flush_log_for_fault() { write_waiting(true); }
 
 void fatal(const char* fmt, ...) {
     // One report: the first thread to stop holds this until the process ends. Let go, a second thread stopping at

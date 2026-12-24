@@ -302,6 +302,7 @@ void exit_thread() { ExitThread(0); }
 
 void exit_process(int code) {
     nx::stub_report();
+    nx::flush_log();  // (the lines still waiting for the log's writer)
     std::fflush(nullptr);
     ExitProcess(UINT(code));
 }
@@ -572,6 +573,7 @@ void exit_thread() { pthread_exit(nullptr); }
 
 void exit_process(int code) {
     nx::stub_report();
+    nx::flush_log();  // (the lines still waiting for the log's writer)
     std::fflush(nullptr);
     std::_Exit(code);
 }

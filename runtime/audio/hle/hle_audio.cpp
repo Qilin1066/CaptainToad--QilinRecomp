@@ -190,20 +190,28 @@ FramePump& pump() {
     return instance;
 }
 
-// The "audio:" lines are written by a thread of their own: the log takes a lock every thread shares and writes the
-// file, and the pump's thread must not wait for either (a busy disk, a thread holding the log's lock put aside).
-std::mutex g_stats_lock;
-std::condition_variable g_stats_cv;
+// The "audio:" lines are made by a thread of their own (gathering the stats and formatting them is no work for the
+// pump's thread). Its lock and condition variable are never destroyed: the thread is detached and waits on them to the
+// end, and a way out that ran static destructors (exit() on iOS) would destroy them under its wait.
+struct StatsWake {
+    std::mutex lock;
+    std::condition_variable cv;
+};
+StatsWake& stats_wake() {
+    static StatsWake* w = new StatsWake;
+    return *w;
+}
 std::atomic<uint64_t> g_stats_due{0};  // seconds of frames rendered (200 frames each)
 
 void stats_thread() {
     FramePump::Stats total;
     uint64_t logged = 0, done = 0;
+    StatsWake& wake = stats_wake();
     for (;;) {
         {
-            std::unique_lock lk(g_stats_lock);
-            g_stats_cv.wait_for(lk, std::chrono::seconds(1),
-                                [&] { return g_stats_due.load(std::memory_order_relaxed) != done; });
+            std::unique_lock lk(wake.lock);
+            wake.cv.wait_for(lk, std::chrono::seconds(1),
+                             [&] { return g_stats_due.load(std::memory_order_relaxed) != done; });
         }
         const uint64_t due = g_stats_due.load(std::memory_order_relaxed);
         if (due == done) continue;
@@ -217,6 +225,7 @@ std::atomic<bool> g_guest_timed{false};
 void pump_thread(CPU& c) {
     t_cpu = &c;
     const char* raised = raise_audio_thread();
+    StatsWake& stats = stats_wake();  // (made before the thread that waits on it)
     std::thread(stats_thread).detach();
     nx::log("audio: frame pump running (thread priority: %s)", raised ? raised : "the host's default, raising refused");
     const bool guest_timed = g_guest_timed.load();
@@ -230,7 +239,7 @@ void pump_thread(CPU& c) {
         pump().tick(!guest_timed);
         if (n % 200 == 0) {
             g_stats_due.fetch_add(1, std::memory_order_relaxed);
-            g_stats_cv.notify_one();
+            stats.cv.notify_one();
         }
     }
 }

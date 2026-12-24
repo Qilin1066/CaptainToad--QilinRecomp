@@ -207,6 +207,7 @@ void layout_tests() {
 
 namespace nx {
 void stub_report() {}  // (platform.cpp's exit_process: the runtime's, not linked here)
+void flush_log() {}
 void log(const char*, ...) {}
 [[noreturn]] void fatal(const char* fmt, ...) {  // (platform.cpp's start_thread on failure: the runtime's, not linked here)
     std::fprintf(stderr, "FATAL: %s\n", fmt);

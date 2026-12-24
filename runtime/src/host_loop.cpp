@@ -722,6 +722,7 @@ void host_loop(const HostOptions& options) {
     // game's threads still running: no destructors.
     render::detach();
     stub_report();
+    flush_log();  // (the lines still waiting for the log's writer)
 #if TOAD_REPLAY
     std::_Exit(replay::capture_failed() ? 1 : 0);
 #else

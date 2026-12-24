@@ -60,5 +60,6 @@ std::string language() { return "en-US"; }  // (svc_settings.cpp, not in this te
 bool stub_report_enabled() { return false; }  // (loader.cpp, not in this test)
 void stub_hit(const char*, std::string_view) {}
 void stub_report() {}
+void flush_log() {}  // (loader.cpp, not in this test)
 
 }  // namespace nx

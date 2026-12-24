@@ -99,6 +99,7 @@ void set_log_file(const std::string& path);
 bool fs_hold_for_exit(int ms);  // hle_fs.cpp
 #if !defined(_WIN32)
 const char* fault_log_path();
+void flush_log_for_fault();  // loader.cpp
 #endif
 
 Process& process() {
@@ -320,6 +321,7 @@ void on_fault(uint64_t address, uint64_t host_pc, uint32_t cause) {
             text.append(reg % 4 == 3 ? "\n" : " ");
         }
     }
+    flush_log_for_fault();  // the lines queued before the fault, first
     qilin::rt::write_fault_text(text.view(), fault_log_path());
     std::_Exit(3);
 #endif
