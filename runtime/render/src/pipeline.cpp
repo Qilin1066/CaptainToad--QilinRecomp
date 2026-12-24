@@ -177,8 +177,11 @@ VkSampler Replayer::sampler(const SamplerDesc& d) {
     ci.compareEnable = d.compare_mode == 1;
     ci.compareOp = d.compare_func >= 1 && d.compare_func <= 8 ? VkCompareOp(d.compare_func - 1) : VK_COMPARE_OP_ALWAYS;
     ci.minLod = std::isfinite(d.min_lod) ? std::max(d.min_lod, 0.0f) : 0.0f;
-    // No mipmapping: level 0 only. Never under minLod (a minimum LOD above 0.25 with mipmapping off made an invalid
-    // sampler: VUID-VkSamplerCreateInfo-maxLod-01973).
+    // No mipmapping: level 0 only, whatever the minimum LOD (NVN, as GL, samples the base level with a non-mipmap
+    // filter; the minimum still makes the LOD positive, so the minifying filter is chosen). A minimum of 0.5 or more
+    // was kept, and Vulkan's level selection then read level 1 or smaller. Never maxLod under minLod
+    // (VUID-VkSamplerCreateInfo-maxLod-01973).
+    if (m <= 1) ci.minLod = std::min(ci.minLod, 0.25f);
     const float maximum_lod = std::isfinite(d.max_lod) ? d.max_lod : VK_LOD_CLAMP_NONE;
     ci.maxLod = std::max(ci.minLod, m <= 1 ? 0.25f : maximum_lod);
     const bool black = d.border[0] == 0 && d.border[1] == 0 && d.border[2] == 0;
