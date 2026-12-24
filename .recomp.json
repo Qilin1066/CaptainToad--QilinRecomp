@@ -12,7 +12,9 @@
   "status": "in-progress",
   "targets": [
     "Windows",
-    "Linux"
+    "Linux",
+    "macOS",
+    "Android"
   ],
   "maintainers": [
     {
@@ -35,12 +37,13 @@
   ],
   "help": [
     "Horizon OS services",
-    "NVN and Maxwell shaders on Vulkan"
+    "NVN and Maxwell shaders on Vulkan",
+    "Playing and testing the game past its opening"
   ],
   "tags": [
     "in-progress",
     "switch",
     "shared-runtime"
   ],
-  "notes": "Captain Toad: Treasure Tracker (Nintendo Switch, 1.3.0 update) on the Qilin family's front end. The game's main and sdk modules lift to C completely; the Horizon runtime and the renderer are under way: the game does not boot yet."
+  "notes": "Captain Toad: Treasure Tracker (Nintendo Switch, 1.3.0 update) on the Qilin family's front end. Early: the game's code lifts completely, and the game starts and draws its opening on PC; the runtime is still being completed, and much of the game is untested. The downloads (Windows, Linux x86-64 and ARM64, macOS) build the game from your own game files, and each release has an Android app that builds it on the phone."
 }
