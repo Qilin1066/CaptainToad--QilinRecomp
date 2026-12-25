@@ -493,6 +493,7 @@ private:
 
     qilin::host::Display& display_;
     qilin::host::Gpu& gpu_;
+    const VkDeviceSize guest_copy_alignment_;
     using ImageLimitsKey = std::tuple<VkFormat, VkImageType, VkImageUsageFlags, VkImageCreateFlags>;
     std::map<ImageLimitsKey, std::optional<VkImageFormatProperties>> image_limits_;
     VkCommandPool pool_ = VK_NULL_HANDLE;

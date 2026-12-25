@@ -161,7 +161,11 @@ uint64_t diagnostic_profile_ns(double ms) {
 
 }  // namespace
 
-Replayer::Replayer(qilin::host::Display& display, std::string_view timing) : display_(display), gpu_(display.gpu()) {
+Replayer::Replayer(qilin::host::Display& display, std::string_view timing)
+    : display_(display), gpu_(display.gpu()),
+      guest_copy_alignment_(std::max<VkDeviceSize>({gpu_.properties.limits.minUniformBufferOffsetAlignment,
+                                                   gpu_.properties.limits.minStorageBufferOffsetAlignment,
+                                                   gpu_.properties.limits.minTexelBufferOffsetAlignment, 16})) {
     configure(gpu_.physical, gpu_.bc, gpu_.astc_ldr);
     memory_ = std::make_unique<MemoryPool>(gpu_);
     namespace rt = qilin::rt;

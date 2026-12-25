@@ -271,10 +271,7 @@ Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size) {
     if (auto it = cur_->copied.find(key); it != cur_->copied.end() && it->second.source == memory &&
                                           it->second.size >= size)
         return it->second;
-    const VkDeviceSize align = std::max<VkDeviceSize>({gpu_.properties.limits.minUniformBufferOffsetAlignment,
-                                                       gpu_.properties.limits.minStorageBufferOffsetAlignment,
-                                                       gpu_.properties.limits.minTexelBufferOffsetAlignment, 16});
-    Slice s = upload_memory(size, align);
+    Slice s = upload_memory(size, guest_copy_alignment_);
     std::memcpy(s.data, memory, size);
     s.size = size;
     s.source = memory;
@@ -524,6 +521,8 @@ Slice Replayer::storage_slice(const Program& p, const nx::gpu::ShaderInfo& info,
                               static_cast<unsigned long long>(gpu_address));
         }
     }
+    // Only the part reachable through the Vulkan descriptor can be read or written by this dispatch or draw.
+    size = std::min<uint64_t>(size, gpu_.properties.limits.maxStorageBufferRange);
     if (!memory || !size) return zeros();
     const Slice copy = copy_guest(memory, size);
     if (sb.flags & 1) write_back(copy);
@@ -574,11 +573,12 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
     }
     auto& writes = descriptor_writes_;
     writes.clear();
-    for (size_t s = 0; s < batch.sets.size(); ++s) {
+    uint32_t changed_sets = 0;
+    for (uint32_t s = 0; s < batch.sets.size(); ++s) {
         if (p.sets[s].empty() || (batch.sets[s] && batch.bindings[s] == bindings[s])) continue;
         batch.sets[s] = allocate_set(p.set_layouts[s]);
         batch.bindings[s].swap(bindings[s]);
-        batch.bound = false;
+        changed_sets |= 1u << s;
         for (const ResourceBinding& b : batch.bindings[s]) {
             auto w = vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
             w.dstSet = batch.sets[s];
@@ -596,15 +596,17 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
         }
     }
     if (!writes.empty()) vkUpdateDescriptorSets(gpu_.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
-    if (batch.bound) return;
     const auto& sets = batch.sets;
+    // Rebinding through the same pipeline layout leaves its other sets bound.
+    const uint32_t to_bind = batch.bound ? changed_sets : (1u << sets.size()) - 1u;
+    const auto needs_bind = [&](uint32_t s) { return sets[s] && (to_bind >> s & 1u); };
     for (uint32_t s = 0; s < sets.size();) {
-        if (!sets[s]) {
+        if (!needs_bind(s)) {
             ++s;
             continue;
         }
         const uint32_t first = s++;
-        while (s < sets.size() && sets[s]) ++s;
+        while (s < sets.size() && needs_bind(s)) ++s;
         vkCmdBindDescriptorSets(cur_->cmd, point, p.layout, first, s - first, &sets[first], 0, nullptr);
     }
     batch.bound = true;

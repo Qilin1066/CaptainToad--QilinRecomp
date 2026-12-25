@@ -15,6 +15,7 @@
 #include <memory>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "nx/gpu/format.hpp"
@@ -1108,7 +1109,7 @@ int main() {
     expect(pipelines_bound == 1, "draw: all draws reuse one pipeline bind");
     expect(descriptor_batches == 2 && texel_writes == 1,
            "draw: changing the viewport updates the support buffer without rewriting the texture set");
-    expect(descriptor_sets_bound == 4, "draw: identical bindings are skipped before the viewport changes");
+    expect(descriptor_sets_bound == 3, "draw: changing the support buffer does not rebind the texture set");
     expect(buffer_views_created == 1, "buffer texture: all draws reuse one view");
     present(kWindow);
     pump();
@@ -1122,7 +1123,7 @@ int main() {
 
     // 13. A storage buffer the shader writes: red and blue swapped by a dispatch, in memory once finish() returns,
     //     then used as the flat program's tint over a white quad.
-    alignas(16) float swapped[4] = {1, 0.5f, 0, 1};
+    alignas(16) float swapped[8] = {1, 0.5f, 0, 1};
     static const nx::gpu::ShaderInfo swap_cs = [] {
         auto i = info(nx::gpu::Stage::compute, kSwapComp);
         i.local_size = {1, 1, 1};
@@ -1131,15 +1132,20 @@ int main() {
     }();
     const ShaderStage swap[] = {{&swap_cs, nullptr}};
     create_program(kSwap, swap);
+    auto& storage_limit = display.gpu().properties.limits.maxStorageBufferRange;
+    const uint32_t saved_storage_limit = std::exchange(storage_limit, uint32_t(4 * sizeof(float)));
     run({
         BindProgram{kSwap},
         BindStorageBuffer{nx::gpu::Stage::compute, 0, reinterpret_cast<uint8_t*>(swapped), sizeof swapped},
         Dispatch{1, 1, 1},
     });
     pump();
+    swapped[4] = 7;  // a guest write after upload, before the shader's writes are copied back
     finish();
+    storage_limit = saved_storage_limit;
     expect(swapped[0] == 0 && swapped[1] == 0.5f && swapped[2] == 1 && swapped[3] == 1,
            "write-back: the storage buffer in memory");
+    expect(swapped[4] == 7, "write-back: bytes outside the storage descriptor stay untouched");
     create_program(kFlat, flat);
     run({
         SetRenderTargets{{kWindow}, 0, {}},
