@@ -7,6 +7,9 @@ import java.nio.file.Path;
 import java.util.List;
 
 final class DeviceRecipe {
+    // One compile's (tools/game.conf's COMPILE_MEMORY_MB).
+    static final long COMPILE_MEMORY_MB = 600;
+
     private DeviceRecipe() {}
 
     static File input(Context context) { return LauncherActivity.gameFolder(context); }

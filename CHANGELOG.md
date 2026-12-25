@@ -21,6 +21,13 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Save the settings over a file marked read-only (copied from a disc or another PC) on Windows.
 - Say in the log that a graphics card's driver is missing when the processor has to draw everything, and don't stop the game for being slow at it.
 - Keep a Mac's Retina resolution in full screen when the refresh rate is changed for even frames.
+- Android: the copy of your game and the build go on while you use another app or the screen is off, with their progress in a notification and a Stop button, and it says when they are done.
+- Android: a build compiles as many files at once as the phone's memory holds, and keeps what it has compiled: a build that was stopped, or one after an update, goes on from there. A compiler Android ended for want of memory runs again on its own.
+- Android: say before the copy or the build when the device hasn't the room for it, and before the copy when the folder chosen isn't the game's.
+- Android: a folder kept online is waited for until its list is whole, and a file that arrives cut short is named, instead of a damaged copy.
+- Android: say why the game ended when it stopped by itself, save the newer of the build's and the game's log, keep the app's screen clear of the system bars on Android 15, and give the app its icon.
+- Mac: Finder says itself that macOS 14.5 or newer is needed, instead of a build that fails.
+- The Linux downloads are smaller, and their README says how to play on a Steam Deck.
 - The launcher is new (40): the big files can go to another folder or drive, split game files are joined, the window speaks German, French, Spanish and Italian, and a stopped download goes on where it was. The first start after this update compiles the game once in full; later updates compile only what changed.
 - Remember the window: its size, place and whether it was maximized are there again at the next start (`window_width`, `window_height`, `window_x`, `window_y`, `window_maximized`).
 - Keep the game running while its window is moved or resized on Windows.

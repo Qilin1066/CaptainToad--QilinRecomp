@@ -2,7 +2,11 @@
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00403000" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
-    <application android:label="Captain Toad: Treasure Tracker" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:allowBackup="false" android:hasCode="true">
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <application android:label="Captain Toad: Treasure Tracker" android:icon="@mipmap/ic_launcher" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:allowBackup="false" android:hasCode="true">
         <activity android:name=".LauncherActivity" android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode">
             <intent-filter>
@@ -13,5 +17,6 @@
         <activity android:name=".GameActivity" android:exported="false" android:screenOrientation="sensorLandscape" android:process=":game"
             android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|navigation|density"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
+        <service android:name=".WorkService" android:exported="false" android:foregroundServiceType="dataSync" />
     </application>
 </manifest>
