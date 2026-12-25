@@ -535,16 +535,11 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
     const CostScope cost(*this, kCostBind);
     auto& batch = point == VK_PIPELINE_BIND_POINT_GRAPHICS ? cur_->graphics_descriptors : cur_->compute_descriptors;
     auto& bindings = descriptor_bindings_;
-    bindings.clear();
-
-    size_t binding_count = uses.size() + 1;  // including the shared support buffer
-    for (const ShaderStage& st : p.stages)
-        binding_count += st.info->uniform_buffers.size() + st.info->storage_buffers.size();
-    bindings.reserve(binding_count);
+    for (auto& set : bindings) set.clear();
     auto write_buffer = [&](uint32_t set, uint32_t binding, VkDescriptorType type, const Slice& sl, VkDeviceSize max) {
         if (set >= p.sets.size() || p.sets[set].empty()) return;
         const VkDeviceSize range = std::max<VkDeviceSize>(std::min<VkDeviceSize>((sl.size + 15) / 16 * 16, max), 16);
-        bindings.push_back({set, binding, 0, type, ResourceBinding::Buffer{{sl.buffer, sl.offset, range}}});
+        bindings[set].push_back({binding, 0, type, ResourceBinding::Buffer{{sl.buffer, sl.offset, range}}});
     };
     const VkDeviceSize max_ubo = gpu_.properties.limits.maxUniformBufferRange;
     write_buffer(0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, support, max_ubo);  // the support buffer, every stage's
@@ -560,29 +555,33 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
         if (u.set >= p.sets.size() || p.sets[u.set].empty()) continue;
         if (u.buffer) {
             const auto type = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
-            bindings.push_back({u.set, u.binding, u.element, type, texel_view(u)});
+            bindings[u.set].push_back({u.binding, u.element, type, texel_view(u)});
         } else {
             VkImageView view = u.id ? u.view_handle : VK_NULL_HANDLE;
             VkImageLayout layout = u.layout;
             if (!view) view = dummy_view(u.sampler_type, u.storage), layout = VK_IMAGE_LAYOUT_GENERAL;
             const VkSampler samp = u.storage ? VK_NULL_HANDLE : (u.sampler ? sampler(*u.sampler) : dummy_sampler_);
             const auto type = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            bindings.push_back({u.set, u.binding, u.element, type, ResourceBinding::Image{{samp, view, layout}}});
+            bindings[u.set].push_back({u.binding, u.element, type, ResourceBinding::Image{{samp, view, layout}}});
         }
     }
 
     // Writes are immutable once recorded. Changed bindings get fresh sets so earlier draws keep their inputs.
-    if (batch.program_generation != p.generation || batch.bindings != bindings) {
+    if (batch.program_generation != p.generation) {
+        batch.program_generation = p.generation;
         batch.sets = {};
-        for (size_t s = 0; s < batch.sets.size(); ++s)
-            if (!p.sets[s].empty()) batch.sets[s] = allocate_set(p.set_layouts[s]);
-
-        auto& writes = descriptor_writes_;
-        writes.clear();
-        writes.reserve(bindings.size());
-        for (const ResourceBinding& b : bindings) {
+        batch.bound = false;
+    }
+    auto& writes = descriptor_writes_;
+    writes.clear();
+    for (size_t s = 0; s < batch.sets.size(); ++s) {
+        if (p.sets[s].empty() || (batch.sets[s] && batch.bindings[s] == bindings[s])) continue;
+        batch.sets[s] = allocate_set(p.set_layouts[s]);
+        batch.bindings[s].swap(bindings[s]);
+        batch.bound = false;
+        for (const ResourceBinding& b : batch.bindings[s]) {
             auto w = vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-            w.dstSet = batch.sets[b.set];
+            w.dstSet = batch.sets[s];
             w.dstBinding = b.binding;
             w.dstArrayElement = b.element;
             w.descriptorCount = 1;
@@ -595,10 +594,9 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
                 w.pTexelBufferView = &std::get<VkBufferView>(b.resource);
             writes.push_back(w);
         }
-        if (!writes.empty()) vkUpdateDescriptorSets(gpu_.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
-        batch.program_generation = p.generation;
-        batch.bindings.swap(bindings);
     }
+    if (!writes.empty()) vkUpdateDescriptorSets(gpu_.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+    if (batch.bound) return;
     const auto& sets = batch.sets;
     for (uint32_t s = 0; s < sets.size();) {
         if (!sets[s]) {
@@ -609,6 +607,7 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
         while (s < sets.size() && sets[s]) ++s;
         vkCmdBindDescriptorSets(cur_->cmd, point, p.layout, first, s - first, &sets[first], 0, nullptr);
     }
+    batch.bound = true;
 }
 
 // A buffer texture (Dim::Buffer: its texels at `memory`, `width` of them) as a view of its copy in the format the
