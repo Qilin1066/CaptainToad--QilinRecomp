@@ -13,6 +13,36 @@
 
 namespace qilin::host {
 
+// The game making no new picture of its own for ten seconds while nothing holds it (stuck, or a long load): said once,
+// and when it goes on. Only for the log.
+class PictureWatch {
+public:
+    using Time = std::chrono::steady_clock::time_point;
+    // Once a pass: `pictures` counts the game's own; `held`: paused, or the window out of use. A line for the log, or "".
+    std::string look(Time now, uint64_t pictures, bool held) {
+        // (A look five seconds and more after the last: the computer slept, or the program was stopped, not the game.)
+        const bool away = known_ && now - looked_ > std::chrono::seconds(5);
+        looked_ = now;
+        if (!known_ || away || held || pictures != pictures_) {
+            const double s = std::chrono::duration<double>(now - since_).count();
+            const bool again = std::exchange(told_, false) && pictures != pictures_;
+            known_ = true, pictures_ = pictures, since_ = now;
+            if (!again) return {};
+            char line[96];
+            std::snprintf(line, sizeof line, "the game draws again, after %.0f s without a new picture", s);
+            return line;
+        }
+        if (told_ || now - since_ < std::chrono::seconds(10)) return {};
+        told_ = true;
+        return "the game has made no new picture for 10 s (stuck, or a long load)";
+    }
+
+private:
+    bool known_ = false, told_ = false;
+    uint64_t pictures_ = 0;
+    Time since_{}, looked_{};
+};
+
 class ShowWatch {
 public:
     using Time = std::chrono::steady_clock::time_point;

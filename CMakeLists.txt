@@ -135,7 +135,7 @@ endif()
 # With the host layer's parts that need neither SDL nor Vulkan and that a build without a window uses too: what a crash
 # says, a moment's wait where memory is short, the files being written when it does, the system asking the program to end, the computer having slept.
 add_library(qilin_rt STATIC runtime/src/report.cpp runtime/src/file.cpp
-            host/src/crash_report.cpp host/src/short_memory.cpp host/src/quit_request.cpp host/src/computer_sleep.cpp
+            host/src/crash_report.cpp host/src/short_memory.cpp host/src/quit_request.cpp host/src/computer_sleep.cpp host/src/screen_dark.cpp
             host/src/writes_under_way.cpp)
 target_include_directories(qilin_rt PUBLIC runtime/include host/include)
 find_package(Threads REQUIRED)

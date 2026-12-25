@@ -23,6 +23,9 @@ struct Picture {
     bool smaa = false, fsr = false;
     float sharpness = 0.8f;
     float scanlines = 0.6f;   // CRT: how dark the gaps between raster lines are, 0..1
+    // CRT: the raster lines drawn; 0: the picture's own, as given with it. A picture of 720 or 1080 lines has too
+    // little of a window's height for each to show a gap: a television's number is given here.
+    uint32_t crt_lines = 0;
     float mask = 0.3f;        // CRT: the phosphor stripes' strength, 0..1
     bool vsync = true;        // at the display's refresh, no tearing; off: the lowest latency
     // With vsync, where the GPU can wait for a frame to reach the screen

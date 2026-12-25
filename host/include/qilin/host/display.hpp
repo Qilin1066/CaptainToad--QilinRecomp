@@ -107,6 +107,9 @@ public:
     void set_input_thresholds(unsigned stick, unsigned trigger, unsigned deadzone, bool circular = false);
     void set_stick_response(unsigned curve, bool swap);
     void set_rumble_strength(unsigned percent);
+    // Linux: controllers that are connected but that this account may not read, by name (looked for again at most
+    // every three seconds). None elsewhere, nor while another controller works.
+    const std::vector<std::string>& refused_pads();
     uint32_t pad_buttons(int place) const;
     // That controller's right stick (as right_stick, which is whichever controller's is pushed furthest).
     void pad_right_stick(int place, float& x, float& y) const;

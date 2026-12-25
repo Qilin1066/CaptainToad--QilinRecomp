@@ -139,6 +139,7 @@ static void test_round_trip() {
     s.interpolate = false;
     s.scaling = host::Scaling::integer;
     s.smooth = false, s.anti_aliasing = AntiAliasing::fxaa, s.aa_ui = true, s.fsr = true, s.sharpness = 33;
+    s.look = host::Look::crt, s.scanlines = 45, s.mask = 0;
     s.fsr3_mode = nx::Fsr3Mode::balanced;
     s.fsr3_frame_generation = true;
     s.anisotropic_filtering = 8, s.area_downscale = false;
@@ -690,6 +691,21 @@ static void test_conversions() {
     s.fsr = true, s.sharpness = 40, s.vsync = false;
     const host::Picture p = picture_of(s);
     check(p.fsr && near(p.sharpness, 0.4) && !p.vsync, "the picture");
+    check(p.look == host::Look::plain, "the look is plain unless chosen");
+    s.look = host::Look::crt, s.scanlines = 25, s.mask = 75;
+    const host::Picture tube = picture_of(s);
+    check(tube.look == host::Look::crt && near(tube.scanlines, 0.25) && near(tube.mask, 0.75) && tube.crt_lines == kCrtLines,
+          "the CRT look");
+    s.monitor = "Left", s.gpu = "A card", s.fullscreen = true, s.window_width = 900, s.menu_scale = 150, s.volume = 12;
+    s.internal_scale = 400, s.frame_rate = FrameCap::fps30, s.aspect = Aspect::r32_9;
+    default_picture(s);
+    check(s.monitor == "Left" && s.gpu == "A card" && s.fullscreen && s.window_width == 900 && s.menu_scale == 150 && s.volume == 12,
+          "the picture's defaults leave the window, the display, the card and the rest alone");
+    const Settings usual = default_settings();
+    Settings put = usual;
+    put.monitor = s.monitor, put.gpu = s.gpu, put.fullscreen = true, put.window_width = 900, put.menu_scale = 150;
+    put.volume = 12, put.channels = s.channels, put.mouse_sensitivity = s.mouse_sensitivity;
+    check(changed_settings(s) == changed_settings(put), "and put every picture setting back");
 }
 
 static int key_code(const char* name, void*) {

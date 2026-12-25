@@ -21,6 +21,12 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Save the settings over a file marked read-only (copied from a disc or another PC) on Windows.
 - Say in the log that a graphics card's driver is missing when the processor has to draw everything, and don't stop the game for being slow at it.
 - Keep a Mac's Retina resolution in full screen when the refresh rate is changed for even frames.
+- Pause after a laptop's modern standby on Windows too: the game waits when the screen was turned off (`pause_asleep`).
+- Keep the game running smoothly while a sound device is opened (a Bluetooth headset waking up), and open another at once when one fails, instead of a second later.
+- A CRT television look for the picture, with its lines and stripes to adjust (`look`, `scanlines`, `mask`; plain at first).
+- One button puts the picture's settings back to their defaults, and the buttons that put the controls back ask first.
+- Save a screenshot from the Console page of the settings, and try the rumble beside its strength.
+- Linux: the settings name a controller that is connected but that your account may not read, and say what to install.
 - Android: the copy of your game and the build go on while you use another app or the screen is off, with their progress in a notification and a Stop button, and it says when they are done.
 - Android: a build compiles as many files at once as the phone's memory holds, and keeps what it has compiled: a build that was stopped, or one after an update, goes on from there. A compiler Android ended for want of memory runs again on its own.
 - Android: say before the copy or the build when the device hasn't the room for it, and before the copy when the folder chosen isn't the game's.

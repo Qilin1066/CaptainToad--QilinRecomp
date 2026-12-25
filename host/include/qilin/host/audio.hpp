@@ -32,6 +32,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -320,6 +321,8 @@ public:
     // again at the next push, on the system's default (Toy Commander's).
     void device_removed(uint32_t which);
     // Tests: playing on the device asked for by name (not the system's default).
+    // Tests: SDL's id of the device played on (0: none).
+    uint32_t stream_device_for_test() const { return stream_device_.load(std::memory_order_acquire); }
     bool on_named_device_for_test() const { const std::lock_guard lock(device_mutex_); return stream_ && using_named_device_; }
     // Tests: the queue's limits set for a device that takes `period_ms` at a time, as after SDL moved
     // the stream to another device (push reads the device's own period again within half a second).
@@ -346,12 +349,19 @@ public:
 
 private:
     void feed(SDL_AudioStream* stream, int bytes);
-    bool try_open();
-    bool try_preferred_device(uint64_t now);
+    // Opening a device on a thread of its own (a Bluetooth headset waking up takes half a second and more, and push
+    // is on the game's sound thread): push takes the stream over once it is there.
+    struct Opening;
+    std::unique_ptr<Opening> opening_;
+    void run_opening(Opening& o);     // any thread: opens the device, touching nothing else of the object
+    bool finish_opening(Opening& o);  // its stream taken over, or why there is none said; true: playing
+    void open_aside(bool named_only);
+    void collect_opening();           // the one under way, if it is done
+    void look_for_preferred(uint64_t now);
     SDL_AudioStream* start_shared_stream(uint32_t device, unsigned channels, unsigned rate);
     void adopt_shared_stream(SDL_AudioStream* stream);  // construction or device_mutex_ held; no callback until resume
     void close();     // device_mutex_ held; destroy waits for the callback
-    void unavailable(const char* reason);
+    void unavailable(const char* reason, const std::string& detail);
     void mark_failed(const char* reason);
     void set_device_period(double period_ms);
     void apply_gain();
@@ -363,6 +373,7 @@ private:
     bool using_named_device_ = false;
     bool audio_initialized_ = false, warned_ = false, paused_ = false;
     std::chrono::steady_clock::time_point retry_at_{};
+    std::chrono::steady_clock::time_point stream_failed_at_{};  // the last stream that failed while playing
     // push's look for a device gone quiet: the callbacks seen, when they last moved, the last push.
     std::atomic<uint64_t> feeds_{0};
     uint64_t feeds_seen_ = 0;

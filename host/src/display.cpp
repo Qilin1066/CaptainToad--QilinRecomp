@@ -164,6 +164,22 @@ void say(const char* format, ...) {
     note("%s", line);
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+// Controllers that are connected but that this account may not read, by name: SDL says nothing about such a one.
+std::vector<std::string> unreadable_pads() {
+    std::string list;
+    if (std::FILE* const f = std::fopen("/proc/bus/input/devices", "r")) {  // (no size to read it by)
+        char part[4096];
+        for (size_t got; (got = std::fread(part, 1, sizeof part, f)) > 0;) list.append(part, got);
+        std::fclose(f);
+    }
+    std::vector<std::string> names;
+    for (const ListedPad& pad : listed_pads(list))
+        if (access(("/dev/input/" + pad.event).c_str(), R_OK) != 0 && errno == EACCES) names.push_back(pad.name);
+    return names;
+}
+#endif
+
 // Every joystick SDL sees, and whether it knows its layout (a gamepad).
 void list_controllers() {
     int n = 0;
@@ -178,19 +194,11 @@ void list_controllers() {
     }
     SDL_free(ids);
 #if defined(__linux__) && !defined(__ANDROID__)
-    // Connected, and this account may not read it: SDL says nothing about such a one. (One SDL reads another way,
-    // through its hidraw device, is in its list all the same.)
+    // (One SDL reads another way, through its hidraw device, is in its list all the same.)
     if (n > 0) return;
-    std::string list;
-    if (std::FILE* const f = std::fopen("/proc/bus/input/devices", "r")) {  // (no size to read it by)
-        char part[4096];
-        for (size_t got; (got = std::fread(part, 1, sizeof part, f)) > 0;) list.append(part, got);
-        std::fclose(f);
-    }
-    for (const ListedPad& pad : listed_pads(list))
-        if (access(("/dev/input/" + pad.event).c_str(), R_OK) != 0 && errno == EACCES)
-            say("controllers: \"%s\" is connected, but this account may not read it, so it isn't used (the steam-devices package "
-                "has the udev rules that allow it)", pad.name.c_str());
+    for (const std::string& name : unreadable_pads())
+        say("controllers: \"%s\" is connected, but this account may not read it, so it isn't used (the steam-devices package "
+            "has the udev rules that allow it)", name.c_str());
 #endif
 }
 
@@ -436,6 +444,8 @@ struct Display::Impl {
         }
         return selection.result(polled);
     }
+    std::vector<std::string> refused;  // (Linux: refused_pads)
+    uint64_t refused_at = 0;
     unsigned stick_threshold = 50, trigger_threshold = 50, stick_deadzone = 25, rumble_strength = 100;
     bool circular_sticks = false;
     unsigned stick_curve = 100;
@@ -1175,6 +1185,7 @@ struct Display::Impl {
         vkCmdSetScissor(cmd, 0, 1, &whole);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[picture.look == Look::crt ? 1 : 0]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+        if (picture.look == Look::crt && picture.crt_lines) lines = picture.crt_lines;
         const Push p{{lines ? static_cast<float>(std::clamp(rounded_raster_width(lines, aspect), 1.0, double{UINT32_MAX})) : vp.width, lines ? float(lines) : vp.height}, picture.scanlines, picture.mask};
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -2648,6 +2659,16 @@ void Display::set_picture(const Picture& p) {
 #if !defined(QILIN_IOS)
     if (refresh_policy_changed && fullscreen()) set_fullscreen(true);
 #endif
+}
+const std::vector<std::string>& Display::refused_pads() {
+    Impl& d = *impl_;
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (const uint64_t now = SDL_GetTicks(); d.refused_at && now - d.refused_at < 3000) return d.refused;
+    d.refused_at = std::max<uint64_t>(SDL_GetTicks(), 1);
+    // (With one SDL plays by, the unreadable device may be the same controller, read through hidraw.)
+    d.refused = SDL_HasGamepad() ? std::vector<std::string>{} : unreadable_pads();
+#endif
+    return d.refused;
 }
 const Picture& Display::picture() const { return impl_->picture; }
 

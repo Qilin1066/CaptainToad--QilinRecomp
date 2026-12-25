@@ -22,6 +22,7 @@
 #include "nx/hid/hid.hpp"
 #include "nx/settings/apply.hpp"
 #include "qilin/host/audio.hpp"
+#include "qilin/host/screen_dark.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -94,6 +95,34 @@ void tooltip(const char* text) {
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", text);
 }
 
+// The question opened as `title`: true once the player says yes. "Keep mine" has the focus; Esc is the same.
+bool confirmed(const char* title, const char* question) {
+    bool yes = false;
+    if (!ImGui::BeginPopupModal(title, nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove))
+        return false;
+    ImGui::TextUnformatted(question);
+    if (ImGui::Button("Keep mine") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+    ImGui::SetItemDefaultFocus();
+    ImGui::SameLine();
+    if (ImGui::Button("Back to the defaults")) {
+        yes = true;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+    return yes;
+}
+
+// Every controller rumbles for a moment at `strength` percent. (The game's own is still while the menu is open.)
+void try_rumble(unsigned strength) {
+    int n = 0;
+    SDL_JoystickID* const ids = SDL_GetGamepads(&n);
+    const auto level = static_cast<Uint16>(65535u * std::min(strength, 100u) / 100u);
+    for (int i = 0; ids && i < n; ++i)
+        if (SDL_Gamepad* const pad = SDL_GetGamepadFromID(ids[i])) (void)SDL_RumbleGamepad(pad, level, level, 400);
+    SDL_free(ids);
+}
+
 void SDLCALL selected_save_file(void* userdata, const char* const* files, int) {
     std::unique_ptr<std::promise<std::string>> result(static_cast<std::promise<std::string>*>(userdata));
     try {
@@ -138,6 +167,7 @@ Menu::Menu(host::Display& display, Settings& base, const Overrides& overrides, s
       last_asked_(base), writer_(folder_) {
     auto* window = static_cast<SDL_Window*>(display.sdl_window());
     if (!window) return;
+    host::watch_screen_dark();
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -224,7 +254,11 @@ void Menu::pause_for_interruptions() {
     const std::array<bool, 2> pads = {display_.pad_connected(0), display_.pad_connected(1)};
     const bool lost = (had_pad_[0] && !pads[0]) || (had_pad_[1] && !pads[1]);
     had_pad_ = pads;
-    const bool woke = sleep_.woke(host::slept_ms());
+#if defined(QILIN_IOS) || defined(__ANDROID__)
+    const bool woke = false, dark = false;  // (the app is paused and resumed by the system there)
+#else
+    const bool woke = sleep_.woke(host::slept_ms()), dark = host::take_screen_dark();
+#endif
     if (!game_.pause || open_ || opening_) return;
     if (lost && s_.pause_on_disconnect) {
         toggle();
@@ -232,6 +266,9 @@ void Menu::pause_for_interruptions() {
     } else if (woke && s_.pause_asleep) {
         toggle();
         notify("Paused: the computer was asleep.");
+    } else if (dark && s_.pause_asleep) {
+        toggle();
+        notify("Paused: the screen was turned off.");
     }
 }
 
@@ -730,6 +767,9 @@ void Menu::controls_page() {
     ImGui::SeparatorText("Controllers");
     const auto devices = display_.controllers();
     if (devices.empty()) ImGui::TextDisabled("None connected: the keyboard and mouse play.");
+    for (const std::string& name : display_.refused_pads())
+        ImGui::TextWrapped("%s: connected, but this account may not read it. Install the steam-devices package (or its udev "
+                           "rules), then connect it again.", name.c_str());
     std::string* const chosen[2] = {&s_.controller1, &s_.controller2};
     const auto select_pad = [&](const char* label, int player) {
         std::string& selected = *chosen[player];
@@ -763,6 +803,10 @@ void Menu::controls_page() {
     ImGui::Checkbox("Swap left and right stick movement", &s_.swap_sticks);
     tooltip("Swap the analogue directions on controllers that have two sticks. Stick buttons stay assigned as shown below.");
     percent("Rumble strength", s_.rumble_strength, 0, 100);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(devices.empty() || !s_.rumble_strength);
+    if (ImGui::Button("Try it")) try_rumble(s_.rumble_strength);
+    ImGui::EndDisabled();
     ImGui::Checkbox("Motion controls", &s_.motion_controls);
     tooltip("A controller with motion sensors (DualSense, DualShock 4, Switch Pro, Joy-Con) is the Switch's motion sensor. "
             "The Recentre control (below) faces it ahead again.");
@@ -909,13 +953,19 @@ void Menu::controls_page() {
     if (!visible && (!query.empty() || unbound_only_)) ImGui::TextDisabled("No controls match.");
     if (!note_.empty()) ImGui::TextUnformatted(note_.c_str());
     ImGui::BeginDisabled(alternate != nullptr || capture_ >= 0);
-    if (ImGui::Button("Defaults: face buttons by position")) default_controls(s_, false), note_.clear();
+    // Asked first: one press put every binding back, with no way to undo it.
+    if (ImGui::Button("Defaults: face buttons by position")) defaults_by_label_ = false, ImGui::OpenPopup("Back to the defaults?");
     tooltip("The pad's bottom button is the Switch's B and its right one A, where they are on a Switch controller.");
     ImGui::SameLine();
-    if (ImGui::Button("Defaults: face buttons by label")) default_controls(s_, true, display_.face_labels()), note_.clear();
+    if (ImGui::Button("Defaults: face buttons by label")) defaults_by_label_ = true, ImGui::OpenPopup("Back to the defaults?");
     tooltip("The buttons printed A, B, X and Y on the pad used last are the Switch's A, B, X and Y (on a Nintendo "
             "pad, the same as by position).");
     ImGui::EndDisabled();
+    if (confirmed("Back to the defaults?", "Put every button back to its default inputs? The ones you set are lost.")) {
+        if (defaults_by_label_) default_controls(s_, true, display_.face_labels());
+        else default_controls(s_, false);
+        note_.clear();
+    }
     ImGui::TextDisabled("An input on one button moves there from another. The sticks are the Switch's sticks.");
     ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9 or F12: save a "
                         "picture. F11 or Alt+Enter: full screen.");
@@ -936,7 +986,7 @@ void Menu::display_page() {
     overridden_note("pause_unfocused");
     ImGui::BeginDisabled(!game_.pause);
     ImGui::Checkbox("Pause when a controller is disconnected", &s_.pause_on_disconnect);
-    ImGui::Checkbox("Pause after the computer slept", &s_.pause_asleep);
+    ImGui::Checkbox("Pause after the computer slept or its screen went dark", &s_.pause_asleep);
     ImGui::EndDisabled();
     if (ImGui::BeginCombo("Display", s_.monitor.empty() ? "The main one" : s_.monitor.c_str())) {
         if (!monitors_loaded_) {
@@ -1048,6 +1098,13 @@ void Menu::display_page() {
     ImGui::SameLine();
     ImGui::Checkbox("Area downscaling", &s_.area_downscale);
     tooltip("A picture drawn larger than the window is shrunk by averaging (off: bilinear).");
+    static constexpr std::array<const char*, 2> kLooks = {"Plain", "CRT television"};
+    choice("Look", s_.look, kLooks);
+    if (s_.look == host::Look::crt) {
+        percent("Scanlines", s_.scanlines, 0, 100);
+        percent("Phosphor stripes", s_.mask, 0, 100);
+        tooltip("The lines show best in a window or on a screen 1080 pixels high or more.");
+    }
     static constexpr std::array<const char*, 5> kFsr3 = {"Off", "Native AA", "Quality", "Balanced", "Performance"};
     ImGui::BeginDisabled(!display_.gpu().fsr3_storage_images);
     choice("FSR 3", s_.fsr3_mode, kFsr3);
@@ -1102,6 +1159,12 @@ void Menu::display_page() {
     overridden_note("gpu");
     percent("Menu and overlay size", s_.menu_scale, kMenuScaleMin, kMenuScaleMax);
     ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay);
+    ImGui::Separator();
+    if (ImGui::Button("Picture back to the defaults")) ImGui::OpenPopup("Picture back to the defaults?");
+    tooltip("The window, full screen, the display and the graphics device stay as they are.");
+    if (confirmed("Picture back to the defaults?", "Put the picture's settings on this page back to their defaults? Some take effect at the "
+                                                   "next start."))
+        default_picture(s_);
 }
 
 void Menu::sound_page() {
@@ -1194,6 +1257,8 @@ void Menu::help_section() {
     }
     ImGui::SameLine();
 #endif
+    if (ImGui::Button("Save a screenshot")) display_.request_screenshot();  // (F12's: the game's picture, without the menu)
+    ImGui::SameLine();
     if (ImGui::Button("Copy details for a report"))
         help_note_ = SDL_SetClipboardText(report_details().c_str()) ? "Copied: paste it into your report."
                                                                      : "The system refused the copy.";

@@ -78,6 +78,8 @@ struct Settings {
     bool interpolate = true;   // above 60: cameras drawn between the game's steps
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
     bool smooth = true;        // bilinear; off: nearest pixel
+    qilin::host::Look look = qilin::host::Look::plain;  // plain, or a CRT television's lines and stripes
+    unsigned scanlines = 60, mask = 30;  // crt: the gaps' darkness and the stripes' strength, percent
     AntiAliasing anti_aliasing = AntiAliasing::off;
     bool aa_ui = false;        // the anti-aliasing over the HUD and menus too (off: the 3D scene only)
     // Texture filtering at an angle: 0, the game's own; else 2, 4, 8 or 16 times.
@@ -165,6 +167,9 @@ inline constexpr Language kLanguages[] = {
 std::string language_code(const std::string& text);
 
 Settings default_settings();
+// The picture's settings alone at their defaults: the window, full screen, the monitor, the graphics card, the pauses
+// and the menu's own size stay as they are.
+void default_picture(Settings& s);
 // The bindings alone at their defaults; `by_label`: the face buttons as their labels say (the pad's A is the
 // Switch's A) rather than by where they are (the pad's bottom button is the Switch's B, as on a Switch pad).
 // `labels`: what the player's pad prints on its {south, east, west, north} buttons (Display::face_labels); a pad
@@ -203,6 +208,8 @@ float internal_factor_of(const Settings& s);
 float mouse_counts_of(const Settings& s);
 int output_channels_of(const Settings& s);  // 2 or 6
 qilin::host::Picture picture_of(const Settings& s);
+// The CRT look's raster lines: a television's 480 (the game's 720 or 1080 leave no room for a gap between them).
+inline constexpr uint32_t kCrtLines = 480;
 
 const char* frame_cap_text(FrameCap c);  // "60", "unlocked"
 const char* aspect_text(Aspect a);       // "16:9", "auto"

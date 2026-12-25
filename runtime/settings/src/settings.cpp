@@ -223,6 +223,10 @@ host::Picture picture_of(const Settings& s) {
     p.scaling = s.scaling;
     p.smooth = s.smooth;
     p.smaa = s.anti_aliasing == AntiAliasing::smaa;  // (FXAA, aa_ui, anisotropy, area downscale: the post layer's)
+    p.look = s.look;
+    p.scanlines = float(s.scanlines) / 100.0f;
+    p.mask = float(s.mask) / 100.0f;
+    p.crt_lines = kCrtLines;
     p.fsr = s.fsr;
     p.sharpness = float(s.sharpness) / 100.0f;
     p.vsync = s.vsync;
@@ -471,6 +475,14 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                     return true;
                 }
                 if (name == "smooth") return boolean(s.smooth);
+                if (name == "look") {
+                    if (v == "plain") s.look = host::Look::plain;
+                    else if (v == "crt") s.look = host::Look::crt;
+                    else return fail("look is plain or crt");
+                    return true;
+                }
+                if (name == "scanlines") return number(s.scanlines, 0, 100);
+                if (name == "mask") return number(s.mask, 0, 100);
                 if (name == "anti_aliasing") {
                     unsigned pick = 0;
                     while (pick < 3 && v != kAntiAliasing[pick]) ++pick;
@@ -512,7 +524,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (name == "menu_scale") return number(s.menu_scale, kMenuScaleMin, kMenuScaleMax, true);
                 return unknown("fullscreen pause_unfocused pause_on_disconnect pause_asleep window_width window_height "
                                "window_x window_y window_maximized monitor aspect internal_scale field_of_view draw_distance hud shadow_resolution frame_rate "
-                               "interpolate scaling smooth "
+                               "interpolate scaling smooth look scanlines mask "
                                "anti_aliasing aa_ui anisotropic_filtering area_downscale fsr sharpness fsr3_mode "
                                "fsr3_frame_generation vsync low_latency match_refresh "
                                "variable_refresh gpu performance_overlay menu_scale");
@@ -642,6 +654,23 @@ Settings parse_settings_keeping_going(const std::string& text, std::vector<std::
     return s;
 }
 
+void default_picture(Settings& s) {
+    const Settings d = default_settings();
+    s.enhanced_display = nullptr;
+    s.aspect = d.aspect, s.hud = d.hud;
+    s.internal_scale = d.internal_scale, s.draw_distance = d.draw_distance, s.field_of_view = d.field_of_view;
+    s.shadow_resolution = d.shadow_resolution;
+    s.frame_rate = d.frame_rate, s.interpolate = d.interpolate;
+    s.scaling = d.scaling, s.smooth = d.smooth;
+    s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
+    s.anti_aliasing = d.anti_aliasing, s.aa_ui = d.aa_ui;
+    s.anisotropic_filtering = d.anisotropic_filtering, s.area_downscale = d.area_downscale;
+    s.fsr = d.fsr, s.sharpness = d.sharpness;
+    s.fsr3_mode = d.fsr3_mode, s.fsr3_frame_generation = d.fsr3_frame_generation;
+    s.vsync = d.vsync, s.low_latency = d.low_latency;
+    s.match_refresh = d.match_refresh, s.variable_refresh = d.variable_refresh;
+}
+
 void set_original_display(Settings& s, bool original) {
     if (original == bool(s.enhanced_display)) return;
     if (original) {
@@ -654,6 +683,7 @@ void set_original_display(Settings& s, bool original) {
         s.frame_rate = FrameCap::fps60;
         s.interpolate = false;
         s.smooth = false;
+        s.look = host::Look::plain;
         s.anti_aliasing = AntiAliasing::off;
         s.aa_ui = false;
         s.anisotropic_filtering = 0;
@@ -669,6 +699,7 @@ void set_original_display(Settings& s, bool original) {
     s.frame_rate = enhanced->frame_rate;
     s.interpolate = enhanced->interpolate;
     s.smooth = enhanced->smooth;
+    s.look = enhanced->look;
     s.anti_aliasing = enhanced->anti_aliasing;
     s.aa_ui = enhanced->aa_ui;
     s.anisotropic_filtering = enhanced->anisotropic_filtering;
@@ -752,6 +783,11 @@ std::string settings_text(const Settings& s) {
         "# stretch (the whole window). smooth: filtered; false: nearest pixel.\n"
         "scaling = " + scaling_name(s.scaling) + "\n"
         "smooth = " + b(s.smooth) + "\n"
+        "# Its look: plain, or crt (a CRT television's raster lines and phosphor stripes). For crt, how dark the gaps\n"
+        "# between the lines are and how strong the stripes, 0 to 100.\n"
+        "look = " + (s.look == host::Look::crt ? "crt" : "plain") + "\n"
+        "scanlines = " + u(s.scanlines) + "\n"
+        "mask = " + u(s.mask) + "\n"
         "# Anti-aliasing: off, fxaa (cheap, a little soft) or smaa (SMAA 1x, sharper). aa_ui: over the HUD and\n"
         "# menus too (false: the 3D scene only).\n"
         "anti_aliasing = " + anti_aliasing_text(s.anti_aliasing) + "\n"

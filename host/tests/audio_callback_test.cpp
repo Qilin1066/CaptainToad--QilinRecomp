@@ -43,7 +43,10 @@ int main() {
         out.push(silence.data(), 1600, 32000);
         SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
         SDL_Delay(1100);
-        out.push(silence.data(), 4096, 32000);
+        // (The device is opened on a thread of its own, the pushes meanwhile going nowhere.)
+        const uint64_t most = SDL_GetTicksNS() + 5'000'000'000;
+        do out.push(silence.data(), 4096, 32000), SDL_Delay(5);
+        while (!out.stream_device_for_test() && SDL_GetTicksNS() < most);
         const auto stats = stats_after(out, 100);
         if (stats.open_failures == 0 || stats.recoveries != 1 || stats.outage_ms < 49 || stats.callbacks == 0) {
             std::printf("FAIL outage failures=%u recoveries=%u lost_ms=%.1f callbacks=%u\n",
@@ -84,6 +87,55 @@ int main() {
         const auto stats = out.take_stats();
         if (stats.recoveries != 1 || stats.callbacks == 0) {
             std::printf("FAIL unplugged device: recoveries=%u callbacks=%u\n", stats.recoveries, stats.callbacks);
+            return 1;
+        }
+    }
+    // SDL's word that the device chosen by name was unplugged: its callback goes on (a "zombie" that
+    // takes the sound and drops it), so only the event tells. The system's default takes over at once.
+    {
+        const auto devices = AudioOut::playback_devices();
+        AudioOut out(devices.front());
+        std::vector<int16_t> silence(160 * 2, 0);
+        for (int i = 0; i < 10; ++i) out.push(silence.data(), 160, 32000), SDL_Delay(5);
+        const uint32_t was = out.stream_device_for_test();
+        SDL_Event gone{};
+        gone.type = SDL_EVENT_AUDIO_DEVICE_REMOVED;
+        gone.adevice.which = was + 12345;  // another device: not ours
+        SDL_PushEvent(&gone);
+        out.push(silence.data(), 160, 32000);
+        const bool kept = out.stream_device_for_test() == was && out.on_named_device_for_test();
+        gone.adevice.which = was;
+        SDL_PushEvent(&gone);
+        const uint64_t start = SDL_GetTicksNS();
+        bool moved = false;
+        while (!moved && SDL_GetTicksNS() - start < 900'000'000) {
+            out.push(silence.data(), 160, 32000), SDL_Delay(5);
+            moved = out.stream_device_for_test() != 0 && out.stream_device_for_test() != was && !out.on_named_device_for_test();
+        }
+        if (!was || !kept || !moved) {
+            std::printf("FAIL a removed device: %s, %s\n", kept ? "kept for another's removal" : "lost for another's removal",
+                        moved ? "the default took over" : "not left for the default");
+            return 1;
+        }
+    }
+    // Another layout (5.1): the stream opened again for it, the pushes never waiting, and back to stereo while the
+    // 5.1 one may still be opening.
+    {
+        AudioOut out;
+        std::vector<int16_t> silence(160 * 6, 0);
+        for (int i = 0; i < 10; ++i) out.push(silence.data(), 160, 32000), SDL_Delay(5);
+        for (const unsigned channels : {6u, 2u, 6u}) {
+            out.push(silence.data(), 160, 32000, channels);
+            out.push(silence.data(), 160, 48000, channels);
+        }
+        const uint64_t most = SDL_GetTicksNS() + 5'000'000'000;
+        do out.push(silence.data(), 160, 32000, 6), SDL_Delay(5);
+        while (!out.stream_device_for_test() && SDL_GetTicksNS() < most);
+        (void)out.take_stats();
+        for (int i = 0; i < 20; ++i) out.push(silence.data(), 160, 32000, 6), SDL_Delay(5);
+        const auto stats = stats_after(out, 60);
+        if (!out.stream_device_for_test() || stats.pushes < 20 || stats.callbacks == 0 || stats.open_failures != 0) {
+            std::printf("FAIL another layout: pushes=%u callbacks=%u failures=%u\n", stats.pushes, stats.callbacks, stats.open_failures);
             return 1;
         }
     }

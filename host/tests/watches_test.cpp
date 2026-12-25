@@ -123,6 +123,19 @@ int main() {
         check(slept_ms() - now < 1000, "the system's answer stands still while the computer is awake");
     }
     {
+        PictureWatch w;
+        const PictureWatch::Time t{std::chrono::hours(1)};
+        uint64_t n = 0;
+        std::string said;
+        for (int s = 0; s < 9; ++s) said += w.look(t + std::chrono::seconds(s), n, false);
+        check(said.empty(), "nine seconds without a picture aren't said");
+        for (int s = 9; s < 30; ++s) said += w.look(t + std::chrono::seconds(s), n, false).empty() ? "" : "x";
+        check(said == "x", "ten are, once");
+        check(!w.look(t + 30s, ++n, false).empty() && w.look(t + 31s, ++n, false).empty(), "and that it draws again");
+        for (int s = 31; s < 60; ++s) check(w.look(t + std::chrono::seconds(s), n, true).empty(), "a paused game isn't stuck");
+        check(w.look(t + 3600s, n, false).empty() && w.look(t + 3601s, n, false).empty(), "nor is one after the computer slept");
+    }
+    {
         ShowWatch w;
         const ShowWatch::Time t{std::chrono::hours(1)};
         check(w.missed(t, "x").empty() && w.missed(t + 2s, "x").empty(), "a short gap isn't said");

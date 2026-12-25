@@ -134,6 +134,7 @@ private:
     std::string note_;           // said under the table (what moved where)
     std::array<char, 128> binding_filter_{};
     bool unbound_only_ = false;
+    bool defaults_by_label_ = false;  // which defaults are being asked about
     std::vector<std::string> sound_devices_, monitors_;
     bool monitors_loaded_ = false, sound_devices_loaded_ = false;
     uint64_t sound_devices_next_load_ = 0;

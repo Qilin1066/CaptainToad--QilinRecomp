@@ -24,6 +24,7 @@
 #include <qilin/host/capture.hpp>
 #include <qilin/host/display.hpp>
 #include <qilin/host/quit_request.hpp>
+#include <qilin/host/show_watch.hpp>
 #include <qilin/host/start_mark.hpp>
 #include <qilin/host/vulkan.hpp>
 #include <qilin/path.hpp>
@@ -635,6 +636,9 @@ void host_loop(const HostOptions& options) {
     qilin::host::take_quit_requests(!o.headless);
     if (!o.headless) qilin::host::watch_session_end();  // (after the window: SDL has set the program's DPI awareness)
     bool was_background = false, end_soon = false;
+#if TOAD_GAME
+    qilin::host::PictureWatch picture_watch;
+#endif
     while (display.poll()) {
         if (qilin::host::quit_requested(&end_soon)) {
             log("host: the system asks the game to end");
@@ -744,6 +748,14 @@ void host_loop(const HostOptions& options) {
             display.break_frame_interval();
             render::break_timing_interval();
         }
+#endif
+#if TOAD_GAME
+        // (Not before its first picture: the start takes as long as it takes.)
+        if (const uint64_t pictures = render::presented(); pictures && !o.headless)
+            if (const std::string line = picture_watch.look(std::chrono::steady_clock::now(), pictures,
+                                                            parked || menu_open || display.in_background());
+                !line.empty())
+                log("host: %s", line.c_str());
 #endif
 #if TOAD_SETTINGS_MENU
         if (menu_open && menu->is_open()) {
