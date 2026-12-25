@@ -88,6 +88,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Fix clicks when the game re-enables a voice filter or moves a voice to another mix, and report the aux effect's per-frame sample count.
 - Refuse save imports that declare more data than the game's 32 KiB save buffer.
 - Apply polygon offset clamps and line or point offsets, copy every layer of array and 3D textures with the requested filter, and honour minimum and maximum samplers.
+- Draw each picture with less work for the processor and the graphics card, the same picture: what a frame's draws share is prepared once, textures are unpacked in one pass, and the display's passes set up only what changed.
+- Keep a texture border's own colour once the graphics driver's limit of such colours is reached, where the same border was already in use.
+- Show a cropped window picture whole at internal resolutions that aren't whole multiples: its right or bottom edge could lose a pixel.
+- Don't name a pipeline state twice to the graphics driver, which it may refuse, on cards that set blending for each draw.
+- Keep the shader cache when a file it isn't made from changes, and say so when a folder of the game's shaders can't be read instead of taking the cache for complete. (The cache is made once more after this update.)
 
 ## [0.4.3] - 2026-12-22
 

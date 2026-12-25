@@ -104,7 +104,8 @@ struct GraphicsBuild {
     VkSpecializationMapEntry entry{kDepthRemapSpecId, 0, sizeof(VkBool32)};
     VkSpecializationInfo spec{1, &entry, sizeof(VkBool32), &remap};
     std::array<VkPipelineShaderStageCreateInfo, size_t(Stage::compute)> stages;
-    uint32_t stage_count = 0, raster_stage_count = 0;
+    uint32_t stage_count = 0, raster_stage_count = 0;  // the stages before the rasterizer first, then the fragment one
+    static_assert(size_t(Stage::fragment) + 1 == size_t(Stage::compute), "the fragment stage is the last of a draw's");
     std::array<VkVertexInputAttributeDescription, std::extent_v<decltype(PipelineKey::attribs)>> attribs;
     std::array<VkVertexInputBindingDescription, 32> bindings;
     VkPipelineVertexInputStateCreateInfo vi = vk<VkPipelineVertexInputStateCreateInfo>(
@@ -130,6 +131,8 @@ struct GraphicsBuild {
     VkPipelineDynamicStateCreateInfo dyn = vk<VkPipelineDynamicStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
 
+    GraphicsBuild(const GraphicsBuild&) = delete;
+    GraphicsBuild& operator=(const GraphicsBuild&) = delete;
     GraphicsBuild(const ProgramTemplate& p, const PipelineKey& key, VkShaderModule vertex) {
         // The depth remap goes in the last stage before the rasterizer only.
         size_t last = size_t(Stage::vertex);
@@ -197,6 +200,7 @@ struct GraphicsBuild {
         ri.stencilAttachmentFormat = has_stencil(depth) ? depth : VK_FORMAT_UNDEFINED;
     }
 
+    // The store's own lists (dynamic_, whole_dynamic_): made before its threads start and never changed.
     void dynamic_states(std::span<const VkDynamicState> s) {
         dyn.dynamicStateCount = uint32_t(s.size());
         dyn.pDynamicStates = s.data();
