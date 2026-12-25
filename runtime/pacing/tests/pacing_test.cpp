@@ -480,6 +480,41 @@ void test_replay() {
 
 }  // namespace
 
+// At the game's own 60: a step a frame, more only once a whole step behind.
+static void test_catch_up() {
+    constexpr Rate sixty{60, 1};
+    const auto run = [&](pc::CatchUp& c, uint64_t& now, uint64_t frame, int frames, int& most) {
+        int steps = 0;
+        most = 0;
+        for (int i = 0; i < frames; ++i) {
+            const int n = c.advance(now += frame, sixty);
+            steps += n;
+            most = std::max(most, n);
+        }
+        return steps;
+    };
+    uint64_t now = 1'000'000'000;
+    int most = 0;
+    pc::CatchUp c;
+    check(c.advance(now, sixty) == 1, "catch up: the first frame steps once");
+    check(run(c, now, 16'666'667, 600, most) == 600 && most == 1, "catch up: 60 fps is a step a frame");
+    check(run(c, now, 16'683'350, 6000, most) == 6000 && most == 1, "catch up: so is a 59.94 Hz display");
+    check(run(c, now, 4'000'000, 100, most) == 100, "catch up: early frames step once all the same");
+    c.reset();
+    c.advance(now, sixty);
+    bool once = true;
+    for (int i = 0; i < 600; ++i) once = once && c.advance(now += i % 2 ? 22'000'000 : 11'333'334, sixty) == 1;
+    check(once, "catch up: jitter around 60 steps once");
+    int steps = run(c, now, 20'000'000, 500, most);
+    check(steps >= 594 && steps <= 601 && most == 2, "catch up: 50 fps makes 60 steps a second");
+    steps = run(c, now, 33'333'333, 300, most);
+    check(steps >= 596 && steps <= 601 && most == 2, "catch up: 30 fps makes 60 steps a second");
+    steps = run(c, now, 90'000'000, 100, most);
+    check(most == 3 && steps >= 298, "catch up: three steps a frame at most");
+    check(c.advance(now += 500'000'000, sixty) == 1, "catch up: a pause is one step");
+    check(run(c, now, 16'666'667, 60, most) == 60, "catch up: nothing of it is made up for later");
+}
+
 int main() {
     test_ticker();
     test_vsync_clock();
@@ -490,6 +525,7 @@ int main() {
     test_slow_host();
     test_hitch();
     test_replay();
+    test_catch_up();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

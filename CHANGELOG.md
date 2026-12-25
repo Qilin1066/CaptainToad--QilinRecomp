@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Play at the right speed when the computer can't hold 60 frames a second: at the default frame rate the game went into slow motion; now a late frame makes the steps it missed, as it already did at every other frame rate.
 - The launcher is new (40): the big files can go to another folder or drive, split game files are joined, the window speaks German, French, Spanish and Italian, and a stopped download goes on where it was. The first start after this update compiles the game once in full; later updates compile only what changed.
 - Remember the window: its size, place and whether it was maximized are there again at the next start (`window_width`, `window_height`, `window_x`, `window_y`, `window_maximized`).
 - Keep the game running while its window is moved or resized on Windows.

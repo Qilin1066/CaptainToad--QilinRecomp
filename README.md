@@ -235,6 +235,8 @@ Each release has an Android APK, `CaptainToad--QilinRecomp-<version>-android.apk
 | `tools/tests/` | Checks that need no game files |
 | `docs/` | Analysis and design notes |
 
+Before changing anything, read [docs/shared-lessons.md](docs/shared-lessons.md): how faults are found, how improvements are judged, and what each fault taught, for all 18 sister ports.
+
 ## Versions and changes
 
 Releases are tagged `vX.Y.Z`; every release is recorded in [`CHANGELOG.md`](CHANGELOG.md). The version lives in `project(... VERSION ...)` in `CMakeLists.txt`.

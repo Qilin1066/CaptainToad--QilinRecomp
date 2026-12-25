@@ -244,6 +244,28 @@ Step Stepper::advance(uint64_t now_ns, const StepConfig& config) {
     return {int(ticks), float(double(accum_) / double(kTickUnits))};
 }
 
+// ---- CatchUp -----------------------------------------------------------------------------------------------------
+
+int CatchUp::advance(uint64_t now, Rate grid) {
+    const int64_t period = int64_t(grid.valid() ? grid.period_ns() : 0);
+    const uint64_t elapsed = started_ && now > last_ ? now - last_ : 0;
+    const bool first = !started_ || period <= 0 || elapsed > Stepper::kHitchNs;  // (a load or a breakpoint: on from here)
+    started_ = true;
+    last_ = now;
+    if (first) {
+        behind_ = 0;
+        return 1;
+    }
+    behind_ += int64_t(elapsed) - period;
+    // Half a hundredth of a step forgiven each frame: a display of 59.94 Hz takes one step a frame, as ever, and not
+    // two at once every 17 seconds.
+    if (behind_ > 0) behind_ -= std::min(behind_, period / 200);
+    behind_ = std::max(behind_, -period);
+    const int extra = int(std::min<int64_t>(std::max<int64_t>(behind_, 0) / period, kMaxSteps - 1));
+    behind_ = std::min(behind_ - extra * period, period);  // (what three steps a frame can't catch up is let go)
+    return 1 + extra;
+}
+
 // ---- Policies ----------------------------------------------------------------------------------------------------
 
 namespace {

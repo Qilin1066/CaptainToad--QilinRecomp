@@ -158,6 +158,23 @@ private:
     uint64_t accum_ = 0, ticks_ = 0, dropped_ = 0;
 };
 
+// The steps of a frame at the game's own 60, where a frame is a step: one, whatever the clock's jitter, and one or two
+// more once the game has fallen a whole step behind it (a graphics card that can't hold 60), so that it plays on at its
+// own speed in place of slow motion. Never none: at 60 every frame moves the game.
+class CatchUp {
+public:
+    static constexpr int kMaxSteps = Stepper::kMaxTicks;
+
+    // The frame starting at `now` (monotonic ns), at `grid` steps a second.
+    int advance(uint64_t now, Rate grid);
+    void reset() { started_ = false; }
+
+private:
+    bool started_ = false;
+    uint64_t last_ = 0;    // when the last frame started
+    int64_t behind_ = 0;   // how far the game is behind the clock, in ns (below 0: ahead)
+};
+
 // ---- What paces the guest ----------------------------------------------------------------------------------------
 struct Inputs {
     int frame_rate = kGuestHz;   // the settings' cap: 30, 60, 120, 144, 240 or kUnlockedFps

@@ -270,8 +270,9 @@ a simulated clock, plus a little shared state). No `nx::CPU`, nothing of the hos
   `nvnWindowSetPresentInterval` and the window builder set it through `set_present_interval`). A present later than
   its flip goes at once and the flips go on from it, so a host just short of the rate is not halved. The game sees
   60 Hz whatever the host's display does; nothing depends on the host's refresh.
-- **The frame cap** (`nx::game::Settings::frame_rate`; `set_settings` passes it on with `set_frame_rate`). At 60 the
-  game runs untouched, one step a frame. At any other rate (30, 120, 144, 240, `kUnlockedFps` = 1000) the vsync
+- **The frame cap** (`nx::game::Settings::frame_rate`; `set_settings` passes it on with `set_frame_rate`). At 60 a
+  frame is a step whatever the clock's jitter, and makes one or two more only once the game is a whole step behind the
+  clock (`CatchUp`): a host that makes 45 frames a second plays at the game's speed, not in slow motion. At any other rate (30, 120, 144, 240, `kUnlockedFps` = 1000) the vsync
   event and the flips run at the cap, and the engine hooks give each frame the 60 Hz steps its time covers
   (`Stepper`): a frame's time is snapped to the cap's grid, so 30 is exactly two steps a frame, 144 exactly 60 steps
   in 144 frames, with no drift against the wall clock. Unlocked: no flip wait and no grid (the host's vsync and the

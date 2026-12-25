@@ -82,6 +82,7 @@ void samplers_frame();  // (the samplers section)
 
 Settings g_frame_settings;  // the settings of the frame being made (procFrame_ takes them)
 pacing::Stepper g_step;
+pacing::CatchUp g_catch_up;  // the steps at 60
 std::atomic<bool> g_pause_frames{false};
 std::atomic<bool> g_frames_parked{false};
 std::mutex g_pause_lock;
@@ -91,7 +92,7 @@ std::atomic<uint64_t> g_pointer_ns{0};  // the last pointer activity (note_point
 uint64_t g_gyro_cursor_flag = 0;          // kp::isGyroCursorAlwaysOn's flag in guest memory (0: not found)
 std::atomic<int> g_last_ticks{1};
 std::atomic<float> g_last_alpha{1.0f};
-bool g_stepping = false;  // the fixed step is in use (any frame rate but 60, or fast forward)
+bool g_stepping = false;  // the steps come from the frame rate's grid (any frame rate but 60, or fast forward)
 uint64_t g_controller_mgr = 0;  // the sead::ControllerMgr the frame's calc phase sampled
 
 DisplayPlan g_display;  // decided at initAgl
@@ -444,22 +445,33 @@ void hook_proc_frame(CPU& c) {
         g_pause_changed.wait(lk, [] { return !g_pause_frames.load(); });
         g_frames_parked.store(false);
         g_step.reset();
+        g_catch_up.reset();
     }
     if (g_scene_capture) g_scene_views = {};
+    const bool was_interpolating = interpolating();
     {
         std::lock_guard lk(g_settings_lock);
         g_frame_settings = g_settings;
     }
-    const bool was_interpolating = interpolating();
     // Every rate but the console's own steps by the clock: 30 is two steps a frame, 144 is 60 steps in 144 frames
     // (nx::pacing paces the frames at the rate and gives the steps; under a replay by the frame grid alone).
     g_stepping = g_frame_settings.frame_rate != pacing::kGuestHz || g_frame_settings.fast_forward;
     if (g_stepping) {
         const pacing::Step s = g_step.advance(now_ns(), pacing::step_config());
         g_plan = {s.ticks, s.alpha};
+        g_catch_up.reset();
     } else {
+        // At 60 a frame is a step; more only when the frames come slower than that (pacing::CatchUp), and never under a
+        // replay.
         g_step.reset();
         g_plan = {};
+        const pacing::StepConfig config = pacing::step_config();
+        if (!config.fixed_time) g_plan.ticks = g_catch_up.advance(now_ns(), config.grid);
+        if (g_plan.ticks > 1) {
+            static bool said = false;
+            if (!said) log("game: the frames come slower than 60 a second: several steps in one keep the game's speed");
+            said = true;
+        }
     }
     if (was_interpolating && !interpolating()) cameras_reset();
     samplers_frame();
@@ -558,7 +570,7 @@ void hook_camera_director_update(CPU& c) {
 // steps, the steps' preparations wait and the last step's runs once, after the cameras are placed.
 void hook_kit_pre_draw(CPU& c) {
     g_kit = c.x[0];
-    if (g_stepping)
+    if (g_stepping || g_plan.ticks > 1)
         if (const uint64_t ae = auto_exposure_of(g_kit);
             ae && std::find(g_ae_stepped.begin(), g_ae_stepped.end(), ae) == g_ae_stepped.end())
             g_ae_stepped.push_back(ae);

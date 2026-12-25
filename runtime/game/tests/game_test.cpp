@@ -650,6 +650,16 @@ static void test_overrides() {
     }
     check(n_frames == 10 && n_move == 10 && n_calc == 10 && n_predraw == 10, "defaults: one step per frame");
     check(near(drawn_x, 100.0f), "defaults: the camera is the game's own");
+    // A host that makes 40 frames a second at the default 60: the game's 60 steps all the same, drawn once a frame.
+    n_frames = n_move = n_calc = n_predraw = 0;
+    for (int i = 0; i < 40; ++i) {
+        g_now += 25'000'000;
+        call("procFrame", *c);
+    }
+    check(n_frames == 40 && n_move >= 58 && n_move <= 60, "a slow host at 60: the game keeps its speed");
+    check(n_calc == n_move && n_predraw == n_frames, "a slow host at 60: controllers each step, graphics each frame");
+    g_now += 200'000'000;  // a pause is one step: the tests below start even with the clock
+    call("procFrame", *c);
 
     // 120 fps with interpolation: 60 steps a second, the camera halfway on the frames between.
     Settings s;
