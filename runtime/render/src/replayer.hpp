@@ -262,7 +262,7 @@ struct ResourceBinding {
                    info.imageLayout == b.info.imageLayout;
         }
     };
-    uint32_t set, binding, element;
+    uint32_t binding, element;
     VkDescriptorType type;
     std::variant<Buffer, Image, VkBufferView> resource;
     bool operator==(const ResourceBinding&) const = default;
@@ -271,7 +271,8 @@ struct ResourceBinding {
 struct DescriptorBatch {
     uint64_t program_generation = 0;
     std::array<VkDescriptorSet, 4> sets{};
-    std::vector<ResourceBinding> bindings;
+    std::array<std::vector<ResourceBinding>, 4> bindings;
+    bool bound = false;
 };
 
 struct Frame {
@@ -518,7 +519,7 @@ private:
     // Scratch reused by draws and dispatches. The driver consumes these during descriptor updates.
     std::vector<TexUse> resolved_textures_;
     std::vector<VkWriteDescriptorSet> descriptor_writes_;
-    std::vector<ResourceBinding> descriptor_bindings_;
+    std::array<std::vector<ResourceBinding>, 4> descriptor_bindings_;
     std::array<uint64_t, kStatCount> stats_{};
     bool stats_on_ = false;
     bool trace_on_ = false;  // TOAD_RENDER_TRACE

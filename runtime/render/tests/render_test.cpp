@@ -308,11 +308,22 @@ uint32_t buffer_views_created = 0;
 PFN_vkCmdBindPipeline bind_pipeline;
 uint32_t pipelines_bound = 0;
 PFN_vkUpdateDescriptorSets update_descriptors;
-uint32_t descriptor_batches = 0;
+PFN_vkCmdBindDescriptorSets bind_descriptors;
+uint32_t descriptor_batches = 0, texel_writes = 0, descriptor_sets_bound = 0;
+
+VKAPI_ATTR void VKAPI_CALL count_descriptor_binds(VkCommandBuffer cmd, VkPipelineBindPoint point,
+                                                  VkPipelineLayout layout, uint32_t first, uint32_t count,
+                                                  const VkDescriptorSet* sets, uint32_t offsets,
+                                                  const uint32_t* dynamic_offsets) {
+    descriptor_sets_bound += count;
+    bind_descriptors(cmd, point, layout, first, count, sets, offsets, dynamic_offsets);
+}
 
 VKAPI_ATTR void VKAPI_CALL count_descriptor_update(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes,
                                                    uint32_t copies, const VkCopyDescriptorSet* copy_info) {
     ++descriptor_batches;
+    for (uint32_t i = 0; i < count; ++i)
+        if (writes[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) ++texel_writes;
     update_descriptors(device, count, writes, copies, copy_info);
 }
 
@@ -1053,6 +1064,8 @@ int main() {
     vkCmdBindPipeline = count_pipeline_bind;
     update_descriptors = vkUpdateDescriptorSets;
     vkUpdateDescriptorSets = count_descriptor_update;
+    bind_descriptors = vkCmdBindDescriptorSets;
+    vkCmdBindDescriptorSets = count_descriptor_binds;
     run({
         BindProgram{kFillBuffer},
         SetTexturePool{1},
@@ -1064,7 +1077,8 @@ int main() {
     finish();
     expect(pipelines_bound == 1, "dispatch: both dispatches reuse one pipeline bind");
     expect(descriptor_batches == 1, "dispatch: both dispatches reuse one descriptor update");
-    pipelines_bound = descriptor_batches = 0;
+    expect(descriptor_sets_bound == 2, "dispatch: the shared uniform and image sets are bound once each");
+    pipelines_bound = descriptor_batches = descriptor_sets_bound = 0;
     {
         const uint8_t want[16] = {255, 0, 0, 255, 255, 255, 0, 255, 0, 255, 255, 255, 255, 0, 255, 255};
         expect(std::memcmp(texel_memory.data(), want, 16) == 0, "write-back: the image buffer's texels in memory");
@@ -1082,14 +1096,20 @@ int main() {
         SetVertexStreams{{{32, 0}}},
         Draw{7, 12, 4, 0, 1},
         Draw{7, 12, 4, 0, 1},
+        SetViewport{0, 0, float(kW), float(kH - 1)},
+        Draw{7, 12, 4, 0, 1},
+        SetViewport{0, 0, float(kW), float(kH)},
     });
     pump();
     vkCreateBufferView = create_buffer_view;
     vkCmdBindPipeline = bind_pipeline;
     vkUpdateDescriptorSets = update_descriptors;
-    expect(pipelines_bound == 1, "draw: both draws reuse one pipeline bind");
-    expect(descriptor_batches == 1, "draw: both draws reuse one descriptor update");
-    expect(buffer_views_created == 1, "buffer texture: both draws reuse one view");
+    vkCmdBindDescriptorSets = bind_descriptors;
+    expect(pipelines_bound == 1, "draw: all draws reuse one pipeline bind");
+    expect(descriptor_batches == 2 && texel_writes == 1,
+           "draw: changing the viewport updates the support buffer without rewriting the texture set");
+    expect(descriptor_sets_bound == 4, "draw: identical bindings are skipped before the viewport changes");
+    expect(buffer_views_created == 1, "buffer texture: all draws reuse one view");
     present(kWindow);
     pump();
     finish();

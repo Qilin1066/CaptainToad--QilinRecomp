@@ -315,6 +315,7 @@ void Replayer::begin_frame() {
     f.graphics_pipeline = VK_NULL_HANDLE;
     f.compute_pipeline = VK_NULL_HANDLE;
     f.graphics_descriptors.program_generation = f.compute_descriptors.program_generation = 0;
+    f.graphics_descriptors.bound = f.compute_descriptors.bound = false;
     f.support = {};
     f.storage_uniforms = {};
     f.texture_uniforms = {};
@@ -1114,6 +1115,7 @@ void Replayer::apply_fsr3(const SceneCapture& scene, Texture& color, Texture& de
                                              timing.milliseconds, scene.near_plane, scene.far_plane, scene.fov_y, reset, true};
     // The backend records its own compute pipeline binds into this command buffer.
     cur_->compute_pipeline = VK_NULL_HANDLE;
+    cur_->compute_descriptors.bound = false;
     if (qilin::host::fsr3_upscale_record(cur_->cmd, input)) {
         barrier(fsr3_output_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         GpuImage& dst = resize ? fsr3_composite_ : src;
@@ -1185,6 +1187,7 @@ void Replayer::refine_scene_motion(GpuImage& color, VkImageView color_view, bool
         const float jitter[] = {fsr3_dx_ - jitter_x_, fsr3_dy_ - jitter_y_};
         bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, object_motion_pipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, object_motion_layout_, 0, 1, &set, 0, nullptr);
+        cur_->compute_descriptors.bound = false;
         vkCmdPushConstants(cmd, object_motion_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof jitter, jitter);
         vkCmdDispatch(cmd, (color.width + 7) / 8, (color.height + 7) / 8, 1);
         barrier(camera_motion_, VK_IMAGE_LAYOUT_GENERAL);
@@ -1341,6 +1344,7 @@ bool Replayer::record_camera_motion(Texture& depth, const float* reprojection) {
     const VkCommandBuffer cmd = cur_->cmd;
     bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, camera_motion_pipeline_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, camera_motion_layout_, 0, 1, &set, 0, nullptr);
+    cur_->compute_descriptors.bound = false;
     vkCmdPushConstants(cmd, camera_motion_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
     vkCmdDispatch(cmd, (source.width + 7) / 8, (source.height + 7) / 8, 1);
     barrier(camera_motion_, VK_IMAGE_LAYOUT_GENERAL);
