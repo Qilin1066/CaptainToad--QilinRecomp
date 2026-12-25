@@ -333,8 +333,9 @@ private:
     PipelineOptions options_;
     bool library_ = false;
     DynamicCaps caps_;
-    // Each library part's dynamic states (a whole pipeline takes all four).
+    // A dynamic-state list for each library part and a unique list for whole pipelines.
     std::array<std::vector<VkDynamicState>, 4> dynamic_;
+    std::vector<VkDynamicState> whole_dynamic_;
     VkPipelineCache cache_ = VK_NULL_HANDLE;
     std::unique_ptr<CompileQueue> queue_;
     std::atomic<bool> shut_{false};
