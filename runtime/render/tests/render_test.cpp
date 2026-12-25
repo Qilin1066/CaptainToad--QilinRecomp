@@ -303,6 +303,22 @@ struct Vertices {
     uint64_t size() const { return data.size() * sizeof(float); }
 };
 
+PFN_vkCreateBufferView create_buffer_view;
+uint32_t buffer_views_created = 0;
+PFN_vkCmdBindPipeline bind_pipeline;
+uint32_t pipelines_bound = 0;
+
+VKAPI_ATTR void VKAPI_CALL count_pipeline_bind(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) {
+    ++pipelines_bound;
+    bind_pipeline(cmd, point, pipeline);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL count_buffer_view(VkDevice device, const VkBufferViewCreateInfo* info,
+                                               const VkAllocationCallbacks* allocation, VkBufferView* view) {
+    ++buffer_views_created;
+    return create_buffer_view(device, info, allocation, view);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL readback_out_of_memory(VkDevice, const VkMemoryAllocateInfo*,
                                                          const VkAllocationCallbacks*, VkDeviceMemory*) {
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -369,6 +385,16 @@ void test_scene_reprojection() {
 }  // namespace
 
 int main() {
+    using nx::render::detail::scaled_present_crop;
+    const Rect scaled_crop = scaled_present_crop({1, 1, 1, 1}, 4, 4, 6, 6);
+    expect(scaled_crop.x == 1 && scaled_crop.y == 1 && scaled_crop.w == 2 && scaled_crop.h == 2,
+           "present crop: scale both edges of a fractional crop");
+    const Rect clipped_crop = scaled_present_crop({3, 3, UINT32_MAX, UINT32_MAX}, 4, 4, 6, 6);
+    expect(clipped_crop.x == 4 && clipped_crop.y == 4 && clipped_crop.w == 2 && clipped_crop.h == 2,
+           "present crop: clip large dimensions before scaling");
+    const Rect small_crop = scaled_present_crop({1, 1, 1, 1}, 8, 8, 2, 2);
+    expect(small_crop.x == 0 && small_crop.y == 0 && small_crop.w == 1 && small_crop.h == 1,
+           "present crop: retain at least one pixel at reduced resolution");
     check_texture_storage();
     check_timing();
     if (failures) return 1;
@@ -1012,18 +1038,25 @@ int main() {
     const ShaderStage buffer[] = {{&flat_vs, nullptr}, {&buffer_fs, nullptr}};
     create_program(kFillBuffer, fill_buffer);
     create_program(kBuffer, buffer);
+    bind_pipeline = vkCmdBindPipeline;
+    vkCmdBindPipeline = count_pipeline_bind;
     run({
         BindProgram{kFillBuffer},
         SetTexturePool{1},
         BindImage{nx::gpu::Stage::compute, 0, 9},
         Dispatch{1, 1, 1},
+        Dispatch{1, 1, 1},
     });
     pump();
     finish();
+    expect(pipelines_bound == 1, "dispatch: both dispatches reuse one pipeline bind");
+    pipelines_bound = 0;
     {
         const uint8_t want[16] = {255, 0, 0, 255, 255, 255, 0, 255, 0, 255, 255, 255, 255, 0, 255, 255};
         expect(std::memcmp(texel_memory.data(), want, 16) == 0, "write-back: the image buffer's texels in memory");
     }
+    create_buffer_view = vkCreateBufferView;
+    vkCreateBufferView = count_buffer_view;
     run({
         SetRenderTargets{{kWindow}, 0, {}},
         SetScissor{whole()},
@@ -1034,7 +1067,13 @@ int main() {
         SetVertexAttribs{{{kRgba32f, 0, 0}, {kRgba32f, 0, 16}}},
         SetVertexStreams{{{32, 0}}},
         Draw{7, 12, 4, 0, 1},
+        Draw{7, 12, 4, 0, 1},
     });
+    pump();
+    vkCreateBufferView = create_buffer_view;
+    vkCmdBindPipeline = bind_pipeline;
+    expect(pipelines_bound == 1, "draw: both draws reuse one pipeline bind");
+    expect(buffer_views_created == 1, "buffer texture: both draws reuse one view");
     present(kWindow);
     pump();
     finish();

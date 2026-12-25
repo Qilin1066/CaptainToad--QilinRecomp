@@ -15,6 +15,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <string>
 
@@ -124,9 +125,10 @@ void Replayer::state(const Command& c) {
                 std::memcpy(u.memory, u.data.data(), u.data.size());
                 // Later draws copy again what overlaps the update (the rest stays as copied).
                 const uint8_t *lo = u.memory, *hi = u.memory + u.data.size();
+                const std::less<const uint8_t*> before;
                 std::erase_if(cur_->copied, [&](const auto& e) {
                     const Slice& slice = e.second;
-                    return slice.source < hi && lo < slice.source + slice.size;
+                    return before(slice.source, hi) && before(lo, slice.source + slice.size);
                 });
             },
             [&](const SetTexturePool& p) { d.texture_pool = p.pool; },
@@ -631,15 +633,16 @@ VkBufferView Replayer::texel_view(const TexUse& u) {
     if (!size) return stand_in;
     const Slice s = copy_guest(d.memory, size);
     if (u.storage) write_back(s);
+    const auto key = std::pair{reinterpret_cast<uintptr_t>(s.data), f.vk};
+    auto [view, inserted] = cur_->buffer_views.try_emplace(key, VK_NULL_HANDLE);
+    if (!inserted) return view->second;
     auto ci = vk<VkBufferViewCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO);
     ci.buffer = s.buffer;
     ci.format = f.vk;
     ci.offset = s.offset;
     ci.range = size;
-    VkBufferView v = VK_NULL_HANDLE;
-    check(vkCreateBufferView(gpu_.device, &ci, nullptr, &v), "vkCreateBufferView");
-    cur_->buffer_views.push_back(v);
-    return v;
+    check(vkCreateBufferView(gpu_.device, &ci, nullptr, &view->second), "vkCreateBufferView");
+    return view->second;
 }
 
 // The translator's support buffer for a viewport of w x h.
@@ -989,7 +992,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     if (!pipeline) return (++stats_[kNoPipeline], "NoPipeline");
     ++stats_[kDrawn];
     const VkCommandBuffer cmd = cur_->cmd;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     // The alpha test (the fragment programs that have it read the word; 0 is ALWAYS, no test).
     const uint32_t alpha_test = nx::gpu::alpha_test_word(draw_.color.alpha_func, draw_.alpha_ref);
     bind_resources(*p, VK_PIPELINE_BIND_POINT_GRAPHICS, uses, support_buffer(v.w, v.h, alpha_test));
@@ -1142,7 +1145,7 @@ void Replayer::dispatch(uint32_t x, uint32_t y, uint32_t z) {
     prepare_textures(uses);
     const VkPipeline pipeline = compute_pipeline(*p);
     if (!pipeline) return;
-    vkCmdBindPipeline(cur_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     bind_resources(*p, VK_PIPELINE_BIND_POINT_COMPUTE, uses, support_buffer(1, 1));
     vkCmdDispatch(cur_->cmd, x, y, z);
     ++stats_[kDispatches];
@@ -1190,7 +1193,7 @@ void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBi
     ri.pColorAttachments = &ca;
     const VkCommandBuffer cmd = cur_->cmd;
     vkCmdBeginRendering(cmd, &ri);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     dyn_.invalidate();  // a pipeline with its own (fewer) dynamic states: the next draw sets them all
     const VkViewport vp{0, 0, float(extent.width), float(extent.height), 0, 1};
     vkCmdSetViewport(cmd, 0, 1, &vp);

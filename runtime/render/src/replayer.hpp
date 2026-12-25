@@ -251,6 +251,8 @@ struct TexUse {
 struct Frame {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    VkPipeline graphics_pipeline = VK_NULL_HANDLE;
+    VkPipeline compute_pipeline = VK_NULL_HANDLE;
     bool pending = false;  // submitted, fence not yet seen
     uint64_t ticket = 0;   // the inbox items done once it completes
     // Readback buffers, and those of the slot's last use kept for reuse (making and freeing memory costs the driver
@@ -306,7 +308,8 @@ struct Frame {
         uint32_t stride;           // pitch linear: bytes per row in guest memory; 0: block linear
     };
     std::vector<TargetBack> target_backs;
-    std::vector<VkBufferView> buffer_views;  // buffer textures' views, destroyed with the frame
+    // Buffer texture views by immutable upload address and format. Destroyed before reusing uploads.
+    std::map<std::pair<uintptr_t, VkFormat>, VkBufferView> buffer_views;
 };
 
 // Texture descriptions outlive an attachment (detach, attach again): main thread only.
@@ -359,6 +362,7 @@ public:
 private:
     // Frames (renderer.cpp)
     void begin_frame();
+    void bind_pipeline(VkPipelineBindPoint point, VkPipeline pipeline);
     void submit_frame(uint64_t ticket);
     void mark_written(TextureId id, Texture& t);  // a CPU-visible texture to copy back at the frame's end
     void copy_back_targets();
