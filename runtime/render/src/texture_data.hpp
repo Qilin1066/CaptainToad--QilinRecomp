@@ -14,6 +14,7 @@ namespace nx::render::detail {
 
 // How a colour format's clear values are given: as floats, or as integers.
 enum class Numeric : uint8_t { float_, uint, sint };
+Numeric numeric_of(VkFormat format);
 
 struct HostFormat {
     VkFormat vk = VK_FORMAT_UNDEFINED;

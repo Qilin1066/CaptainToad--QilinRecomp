@@ -13,16 +13,6 @@
 
 namespace nx::render::detail {
 
-namespace {
-
-nx::gpu::HostCaps g_caps;
-
-bool attachment(VkPhysicalDevice physical, VkFormat format) {
-    VkFormatProperties p{};
-    vkGetPhysicalDeviceFormatProperties(physical, format, &p);
-    return (p.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
-}
-
 Numeric numeric_of(VkFormat f) {
     switch (f) {
         case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8A8_UINT:
@@ -37,6 +27,16 @@ Numeric numeric_of(VkFormat f) {
             return Numeric::sint;
         default: return Numeric::float_;
     }
+}
+
+namespace {
+
+nx::gpu::HostCaps g_caps;
+
+bool attachment(VkPhysicalDevice physical, VkFormat format) {
+    VkFormatProperties p{};
+    vkGetPhysicalDeviceFormatProperties(physical, format, &p);
+    return (p.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
 }
 
 // NVN's BC formats (0x41..0x50) as the decoder's.

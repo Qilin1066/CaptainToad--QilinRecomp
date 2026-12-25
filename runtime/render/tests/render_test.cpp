@@ -463,6 +463,7 @@ int main() {
         CopyTexture{kTarget, kWindow, 0, 0, {0, 0, 32, 16}, {32, 16, 32, 16}, 0, 1, 0, 1, 0},
         CopyTexture{kTarget, kWindow, 0, 0, {0, 0, 8, 8}, {0, 0, 16, 16}, 0, 1, 0, 1, 0},  // 2x: the corner 8x8
         CopyTexture{kTarget, kWindow, 0, 0, {-4, 0, 8, 4}, {16, 0, 8, 4}, 0, 1, 0, 1, 0},  // clipped to 4 columns
+        CopyTexture{kTarget, kWindow, 0, 0, {0, 0, 4, 4}, {24, 0, 4, 4}, 0, 0, 0, 1, 0},  // empty layer range
     });
     present(kWindow);
     pump();
@@ -477,6 +478,7 @@ int main() {
                "blit: the corner doubled");
         expect(is(img, 16, 0, 255, 255, 0) && is(img, 19, 3, 255, 255, 0) && is(img, 20, 0, 0, 0, 0),
                "copy: negative source x clipped");
+        expect(is(img, 25, 1, 0, 0, 0), "copy: a layer range with zero depth leaves the destination alone");
     }
 
     // 3. Uploads: a 16x16 block-linear texture (blocks of 2 GOBs) and a pitch texture with padded rows, copied in.

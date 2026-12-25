@@ -1508,6 +1508,7 @@ void Replayer::copy(const CopyTexture& c) {
     const uint32_t s_count = z_extent(si, sl), d_count = z_extent(di, dl);
     if (c.src_z >= s_count || c.dst_z >= d_count) return;
     const uint32_t zn = std::min({c.src_depth, c.dst_depth, s_count - c.src_z, d_count - c.dst_z});
+    if (!zn) return;
     const bool s3d = si.type == VK_IMAGE_TYPE_3D, d3d = di.type == VK_IMAGE_TYPE_3D;
     const bool same = &si == &di;
     if (same && sl == dl && ranges_meet(sx, sw, dx, dw) && ranges_meet(sy, sh, dy, dh) &&
@@ -1515,6 +1516,23 @@ void Replayer::copy(const CopyTexture& c) {
         note(failed, 10, "an overlapping copy within one texture: dropped");
         return;
     }
+    // A resolve is colour only. For blits, use the actual Vulkan formats in case
+    // either image fell back to a different format at allocation time.
+    const bool resolve = si.samples != VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT &&
+                         si.format == di.format && same_size && si.aspect == VK_IMAGE_ASPECT_COLOR_BIT;
+    const bool direct = si.format == di.format && si.samples == di.samples && same_size;
+    const bool blit = !resolve && !direct && si.samples == VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT &&
+                      si.aspect == di.aspect && (si.aspect == VK_IMAGE_ASPECT_COLOR_BIT || si.format == di.format) &&
+                      (si.format == di.format || numeric_of(si.format) == numeric_of(di.format)) &&
+                      (optimal_features(gpu_, si.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                      (optimal_features(gpu_, di.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT);
+    if (!resolve && !direct && !blit) {
+        note(failed, 10, "copy NVN format 0x%x -> 0x%x (%lldx%lld -> %lldx%lld): not replayed", s->desc.nvn_format,
+             d->desc.nvn_format, static_cast<long long>(sw), static_cast<long long>(sh), static_cast<long long>(dw),
+             static_cast<long long>(dh));
+        return;
+    }
+
     const VkImageLayout slay = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     const VkImageLayout dlay = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     barrier(si, slay);
@@ -1524,27 +1542,19 @@ void Replayer::copy(const CopyTexture& c) {
         ds{di.aspect, dl, d3d ? 0 : c.dst_z, d3d ? 1 : zn};
     const int32_t sz = s3d ? int32_t(c.src_z) : 0, dz = d3d ? int32_t(c.dst_z) : 0;
     const uint32_t ze = s3d || d3d ? zn : 1;
-    // (A resolve is of colour only: a multisampled depth or stencil copy isn't one, VUID-vkCmdResolveImage-srcImage-06762.)
-    if (si.samples != VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT && si.format == di.format &&
-        same_size && si.aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+    if (resolve) {
         VkImageResolve r{};
         r.srcSubresource = ss, r.dstSubresource = ds;
         r.srcOffset = {sx, sy, sz}, r.dstOffset = {dx, dy, dz};
         r.extent = {uint32_t(std::min(sw, dw)), uint32_t(std::min(sh, dh)), ze};
         vkCmdResolveImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &r);
-    } else if (si.format == di.format && si.samples == di.samples && same_size) {
+    } else if (direct) {
         VkImageCopy r{};
         r.srcSubresource = ss, r.dstSubresource = ds;
         r.srcOffset = {sx, sy, sz}, r.dstOffset = {dx, dy, dz};
         r.extent = {uint32_t(std::min(sw, dw)), uint32_t(std::min(sh, dh)), ze};
         vkCmdCopyImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &r);
-    } else if (si.samples == VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT && si.aspect == di.aspect &&
-               (si.aspect == VK_IMAGE_ASPECT_COLOR_BIT || si.format == di.format) &&
-               // A blit converts within a numeric class only (integer to float is VUID-vkCmdBlitImage-srcImage-00229).
-               (si.format == di.format ||
-                host_format(s->desc.nvn_format).numeric == host_format(d->desc.nvn_format).numeric) &&
-               (optimal_features(gpu_, si.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
-               (optimal_features(gpu_, di.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+    } else {
         VkImageBlit b{};
         b.srcSubresource = ss, b.dstSubresource = ds;
         b.srcOffsets[0] = {sx, sy, sz}, b.srcOffsets[1] = {sx + int32_t(sw), sy + int32_t(sh), sz + int32_t(ze)};
@@ -1553,11 +1563,6 @@ void Replayer::copy(const CopyTexture& c) {
         const bool linear = (c.flags & 1) && !same_size && si.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
                             (optimal_features(gpu_, si.format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
         vkCmdBlitImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
-    } else {
-        note(failed, 10, "copy NVN format 0x%x -> 0x%x (%lldx%lld -> %lldx%lld): not replayed", s->desc.nvn_format,
-             d->desc.nvn_format, static_cast<long long>(sw), static_cast<long long>(sh), static_cast<long long>(dw),
-             static_cast<long long>(dh));
-        return;
     }
     d->drawn = true;
     if (dl == 0) mark_written(c.dst, *d);
