@@ -21,6 +21,16 @@
 #include "qilin/host/vulkan.hpp"
 
 namespace {
+PFN_vkUpdateDescriptorSets update_descriptors;
+uint32_t descriptor_updates = 0, descriptors_written = 0;
+
+VKAPI_ATTR void VKAPI_CALL count_descriptors(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes,
+                                             uint32_t copies, const VkCopyDescriptorSet* copy_info) {
+    ++descriptor_updates;
+    descriptors_written += count;
+    update_descriptors(device, count, writes, copies, copy_info);
+}
+
 bool vulkan_13_device() {
     if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) return false;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -504,6 +514,19 @@ int main() {
         const std::vector<uint8_t> both = d.read_back();
         if (both[(18 * 64 + 4) * 4] != 0 || both[(18 * 64 + 60) * 4] != 255) {
             std::puts("vktest: SMAA and FSR together: the flat areas changed");
+            ++failures;
+        }
+        // The effect targets and their bindings survive a second frame at the same size.
+        update_descriptors = vkUpdateDescriptorSets;
+        vkUpdateDescriptorSets = count_descriptors;
+        for (size_t i = 0; i < halves.size(); i += 4)
+            for (size_t c = 0; c < 3; ++c) halves[i + c] = uint8_t(255 - halves[i + c]);
+        d.present(16, 9, halves.data(), 16.0f / 9.0f, 9);
+        vkUpdateDescriptorSets = update_descriptors;
+        const std::vector<uint8_t> next = d.read_back();
+        if (descriptor_updates != 2 || descriptors_written != 4 ||
+            next[(18 * 64 + 4) * 4] != 255 || next[(18 * 64 + 60) * 4] != 0) {
+            std::puts("vktest: SMAA and FSR should reuse target bindings while showing the new input");
             ++failures;
         }
     } else {

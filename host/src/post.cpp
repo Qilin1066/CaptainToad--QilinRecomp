@@ -44,17 +44,24 @@ VkShaderModule module(const Gpu& gpu, std::span<const uint32_t> code) {
     return m;
 }
 
-void write_image(const Gpu& gpu, VkDescriptorSet set, uint32_t binding, VkDescriptorType type, VkSampler sampler, VkImageView view,
-                 VkImageLayout layout) {
-    const VkDescriptorImageInfo ii{sampler, view, layout};
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = set;
-    w.dstBinding = binding;
-    w.descriptorCount = 1;
-    w.descriptorType = type;
-    w.pImageInfo = &ii;
-    vkUpdateDescriptorSets(gpu.device, 1, &w, 0, nullptr);
-}
+// Up to nine SMAA bindings and four FSR bindings on a resize with both enabled.
+struct ImageWrites {
+    VkDescriptorImageInfo images[13];
+    VkWriteDescriptorSet writes[13];
+    uint32_t count = 0;
+
+    void add(VkDescriptorSet set, uint32_t binding, VkSampler sampler, VkImageView view) {
+        const bool sampled = sampler != VK_NULL_HANDLE;
+        images[count] = {sampler, view, sampled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = set;
+        write.dstBinding = binding;
+        write.descriptorCount = 1;
+        write.descriptorType = sampled ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        write.pImageInfo = &images[count];
+        writes[count++] = write;
+    }
+};
 }  // namespace
 
 void Post::create(const Gpu& gpu) {
@@ -241,37 +248,44 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     smaa_ = smaa, fsr_ = fsr, w_ = w, h_ = h, sharpness_ = sharpness;
     if (!smaa && !fsr) return r;
     make_shared();
-    constexpr VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    constexpr VkDescriptorType sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    ImageWrites writes;
     if (smaa) {
         make_smaa();
-        if (smaa_images_[0].width != w || smaa_images_[0].height != h)
+        const bool resize = smaa_images_[0].width != w || smaa_images_[0].height != h;
+        if (resize)
             for (Image& im : smaa_images_) {
                 im.destroy(gpu);
                 im = Image::create(gpu, w, h, kFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             }
-        // What each pass reads: the colour; the edges, the area and search tables; the colour and the weights.
-        const VkImageView inputs[3][3] = {{source, area_.view, search_.view},
-                                          {smaa_images_[0].view, area_.view, search_.view},
-                                          {source, smaa_images_[1].view, search_.view}};
-        for (uint32_t pass = 0; pass < 3; ++pass)
-            for (uint32_t i = 0; i < 3; ++i) write_image(gpu, smaa_sets_[pass], i, sampled, i == 2 ? nearest_ : linear_, inputs[pass][i], read);
+        // Only the colour input comes from the caller and can change between presents at the same size.
+        writes.add(smaa_sets_[0], 0, linear_, source);
+        writes.add(smaa_sets_[2], 0, linear_, source);
+        if (resize) {
+            writes.add(smaa_sets_[1], 0, linear_, smaa_images_[0].view);
+            writes.add(smaa_sets_[0], 1, linear_, area_.view);
+            writes.add(smaa_sets_[1], 1, linear_, area_.view);
+            writes.add(smaa_sets_[2], 1, linear_, smaa_images_[1].view);
+            for (VkDescriptorSet set : smaa_sets_) writes.add(set, 2, nearest_, search_.view);
+        }
         r.view = smaa_images_[2].view;
     }
     if (fsr) {
         make_fsr();
-        if (fsr_images_[0].width != out_w || fsr_images_[0].height != out_h)
+        const bool resize = fsr_images_[0].width != out_w || fsr_images_[0].height != out_h;
+        if (resize)
             for (Image& im : fsr_images_) {
                 im.destroy(gpu);
                 im = Image::create(gpu, out_w, out_h, kFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             }
-        const VkImageView in[2] = {r.view, fsr_images_[0].view};
-        for (uint32_t pass = 0; pass < 2; ++pass) {
-            write_image(gpu, fsr_sets_[pass], 0, sampled, linear_, in[pass], read);
-            write_image(gpu, fsr_sets_[pass], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE, fsr_images_[pass].view, VK_IMAGE_LAYOUT_GENERAL);
+        writes.add(fsr_sets_[0], 0, linear_, r.view);
+        if (resize) {
+            writes.add(fsr_sets_[0], 1, VK_NULL_HANDLE, fsr_images_[0].view);
+            writes.add(fsr_sets_[1], 0, linear_, fsr_images_[0].view);
+            writes.add(fsr_sets_[1], 1, VK_NULL_HANDLE, fsr_images_[1].view);
         }
         r = {fsr_images_[1].view, out_w, out_h};
     }
+    vkUpdateDescriptorSets(gpu.device, writes.count, writes.writes, 0, nullptr);
     return r;
 }
 
