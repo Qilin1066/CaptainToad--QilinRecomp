@@ -338,12 +338,21 @@ add_test(NAME qilin_pinned_sources_test COMMAND ${CMAKE_COMMAND} "-DWORK=${CMAKE
          -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pinned_sources_test.cmake)
 
 # The Android launcher's saves zip and rules, on a desktop JVM where there is one.
-find_program(QILIN_JAVAC javac)
-find_program(QILIN_JAVA java)
-if(QILIN_JAVAC AND QILIN_JAVA AND Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
-    add_test(NAME toad_android_saves_test
-             COMMAND Python3::Interpreter -E ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_saves_test.py
-                     --javac ${QILIN_JAVAC} --java ${QILIN_JAVA})
+if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
+    # GitHub's runners put an older Java first and name a 17 in JAVA_HOME_17_X64 (or _ARM64): FindJava looks at JAVA_HOME first.
+    foreach(home "$ENV{JAVA_HOME_17_X64}" "$ENV{JAVA_HOME_17_ARM64}")
+        if(home AND NOT DEFINED Java_JAVAC_EXECUTABLE)
+            set(ENV{JAVA_HOME} "${home}")
+            break()
+        endif()
+    endforeach()
+    find_package(Java 17 COMPONENTS Development QUIET)
+    # Java_FOUND, not only the programs: an older JDK on the path (a runner's Java 8) sets them too.
+    if(Java_FOUND AND Java_JAVAC_EXECUTABLE AND Java_JAVA_EXECUTABLE AND NOT Java_VERSION VERSION_LESS 17)
+        add_test(NAME toad_android_saves_test
+                 COMMAND Python3::Interpreter -E ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_saves_test.py
+                         --javac ${Java_JAVAC_EXECUTABLE} --java ${Java_JAVA_EXECUTABLE})
+    endif()
 endif()
 
 # More environment for the tests that open a Vulkan device (VAR=value;...): CI's LeakSanitizer run preloads the

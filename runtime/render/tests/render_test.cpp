@@ -308,6 +308,11 @@ PFN_vkCreateBufferView create_buffer_view;
 uint32_t buffer_views_created = 0;
 PFN_vkCmdBindPipeline bind_pipeline;
 uint32_t pipelines_bound = 0;
+// Binds of the pipeline that is bound already. (Another one may follow for the same state: a fast link's optimized
+// replacement, taken as soon as a worker has it, so between any two draws.)
+uint32_t pipelines_rebound = 0;
+VkCommandBuffer last_bind_cmd = VK_NULL_HANDLE;
+VkPipeline last_bind = VK_NULL_HANDLE;
 PFN_vkUpdateDescriptorSets update_descriptors;
 PFN_vkCmdBindDescriptorSets bind_descriptors;
 uint32_t descriptor_batches = 0, texel_writes = 0, descriptor_sets_bound = 0;
@@ -330,6 +335,8 @@ VKAPI_ATTR void VKAPI_CALL count_descriptor_update(VkDevice device, uint32_t cou
 
 VKAPI_ATTR void VKAPI_CALL count_pipeline_bind(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) {
     ++pipelines_bound;
+    if (cmd == last_bind_cmd && pipeline == last_bind) ++pipelines_rebound;
+    last_bind_cmd = cmd, last_bind = pipeline;
     bind_pipeline(cmd, point, pipeline);
 }
 
@@ -1079,7 +1086,8 @@ int main() {
     expect(pipelines_bound == 1, "dispatch: both dispatches reuse one pipeline bind");
     expect(descriptor_batches == 1, "dispatch: both dispatches reuse one descriptor update");
     expect(descriptor_sets_bound == 2, "dispatch: the shared uniform and image sets are bound once each");
-    pipelines_bound = descriptor_batches = descriptor_sets_bound = 0;
+    pipelines_bound = pipelines_rebound = descriptor_batches = descriptor_sets_bound = 0;
+    last_bind_cmd = VK_NULL_HANDLE, last_bind = VK_NULL_HANDLE;
     {
         const uint8_t want[16] = {255, 0, 0, 255, 255, 255, 0, 255, 0, 255, 255, 255, 255, 0, 255, 255};
         expect(std::memcmp(texel_memory.data(), want, 16) == 0, "write-back: the image buffer's texels in memory");
@@ -1106,7 +1114,9 @@ int main() {
     vkCmdBindPipeline = bind_pipeline;
     vkUpdateDescriptorSets = update_descriptors;
     vkCmdBindDescriptorSets = bind_descriptors;
-    expect(pipelines_bound == 1, "draw: all draws reuse one pipeline bind");
+    if (pipelines_bound != 1) std::printf("render_test: draw: %u pipelines bound, %u twice\n", pipelines_bound, pipelines_rebound);
+    expect(pipelines_rebound == 0 && (pipelines_bound == 1 || pipelines_bound == 2),
+           "draw: no draw binds the bound pipeline again (one more may replace a fast link)");
     expect(descriptor_batches == 2 && texel_writes == 1,
            "draw: changing the viewport updates the support buffer without rewriting the texture set");
     expect(descriptor_sets_bound == 3, "draw: changing the support buffer does not rebind the texture set");
