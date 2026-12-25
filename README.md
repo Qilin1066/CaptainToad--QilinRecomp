@@ -2,7 +2,7 @@
 
 A native PC port of *Captain Toad: Treasure Tracker* for Nintendo Switch, by static recompilation: the game's AArch64 code is lifted to C++ ahead of time and built for the host, the Switch's operating system services are provided by the runtime, and its NVN graphics run on Vulkan 1.3. It is one of the Qilin family of recomps and shares their front end: the window, Vulkan presentation, controllers, sound output, data folders, the player kit and the release tooling.
 
-**Status: early.** The game's code lifts completely, and the game starts and draws its opening on PC; the runtime is still being completed, and much of the game is untested. See [`docs/switch-analysis.md`](docs/switch-analysis.md) for what the game is made of and [`CHANGELOG.md`](CHANGELOG.md) for what each version adds.
+**Status: early.** The game's code lifts completely, and the game starts and draws its opening on PC; the runtime is still being completed. See [`docs/switch-analysis.md`](docs/switch-analysis.md) for what the game is made of and [`CHANGELOG.md`](CHANGELOG.md) for what each version adds.
 
 From source, playing takes five steps, each once: [build](#building), [extract your game files](#game-files), [lift and build the game](#the-game-program), [make the shader pack](#shader-pack), [play](#playing). The player downloads (`tools/player-kit`) do the same behind one window; their `README.txt` says how.
 
