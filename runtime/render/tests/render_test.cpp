@@ -625,6 +625,7 @@ int main() {
     v.quad(-1, -1, 0, 1, 0.3f, 0, 0, 1, 1);       // 20-23: left half, blue, z 0.3
     v.quad(-1, -1, 1, 1, 0.0f, 1, 1, 1, 1);       // 24-27: everything, white
     v.quad(-1, 0.5f, -0.5f, 1, 0.0f, 0, 1, 1, 1); // 28-31: bottom left 16x8, cyan
+    v.quad(-0.5f, -0.5f, 0.5f, 0.5f, 0.0f, 1, 1, 1, 1);  // 32-35: line loop
     const uint8_t indices[] = {4, 5, 6, 4, 6, 7};
     alignas(16) float tint[4] = {1, 1, 1, 1};
     const float yellow[4] = {1, 1, 0, 1};
@@ -665,6 +666,17 @@ int main() {
         expect(is(img, 5, 5, 255, 0, 0) && is(img, 31, 31, 255, 0, 0), "draw: red quad on the left half");
         expect(is(img, 32, 0, 0, 255, 0) && is(img, 63, 15, 0, 255, 0), "draw: indexed 8-bit triangles, top right");
         expect(is(img, 32, 16, 0, 51, 128) && is(img, 63, 31, 0, 51, 128), "draw: blended blue over dark green");
+    }
+
+    run(with_setup({ClearColor{0, {0, 0, 0, 1}, 0xF}, Draw{2, 32, 4, 0, 1}}));
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        bool left_edge = false;
+        for (uint32_t x = 15; x <= 17; ++x) left_edge |= is(img, x, 16, 255, 255, 255);
+        expect(left_edge && is(img, 32, 16, 0, 0, 0), "draw: line loop closes its left edge without filling");
     }
 
     // 8. A depth test (less, against 1.0): red at z 0.5 everywhere, green at 0.7 rejected, blue at 0.3 on the left.

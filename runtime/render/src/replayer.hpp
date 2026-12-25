@@ -477,6 +477,12 @@ private:
     SetViewport viewport_{0, 0, 0, 0};
     bool viewport_set_ = false;
     DrawState draw_;
+    // Scratch reused by draws and dispatches. The driver consumes these during descriptor updates.
+    std::vector<TexUse> resolved_textures_;
+    std::vector<VkWriteDescriptorSet> descriptor_writes_;
+    std::vector<VkDescriptorBufferInfo> descriptor_buffers_;
+    std::vector<VkDescriptorImageInfo> descriptor_images_;
+    std::vector<VkBufferView> descriptor_texels_;
     std::array<uint64_t, kStatCount> stats_{};
     bool stats_on_ = false;
     bool trace_on_ = false;  // TOAD_RENDER_TRACE
