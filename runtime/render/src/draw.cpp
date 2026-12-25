@@ -11,6 +11,7 @@
 // translator's support buffer. A texture handle is a texture pool index (low 20 bits) and a sampler pool index (the
 // 12 above). What a draw binds that the game didn't is a stand-in of zeros.
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -608,6 +609,9 @@ VkBufferView Replayer::texel_view(const TexUse& u) {
 
 // The translator's support buffer for a viewport of w x h.
 Slice Replayer::support_buffer(float w, float h, uint32_t alpha_test) {
+    const std::array key{std::bit_cast<uint32_t>(w), std::bit_cast<uint32_t>(h), alpha_test};
+    if (cur_->support.buffer && cur_->support_key == key) return cur_->support;
+
     static const auto defaults = nx::gpu::support_buffer_defaults();
     Slice s = upload_memory(nx::gpu::kSupportBufferSize, gpu_.properties.limits.minUniformBufferOffsetAlignment);
     std::memcpy(s.data, defaults.data(), defaults.size());
@@ -616,6 +620,8 @@ Slice Replayer::support_buffer(float w, float h, uint32_t alpha_test) {
     std::memcpy(s.data + nx::gpu::kSupportViewportInverse, inverse, sizeof inverse);
     std::memcpy(s.data + nx::gpu::kSupportViewportSize, size, sizeof size);
     s.size = nx::gpu::kSupportBufferSize;
+    cur_->support_key = key;
+    cur_->support = s;
     return s;
 }
 

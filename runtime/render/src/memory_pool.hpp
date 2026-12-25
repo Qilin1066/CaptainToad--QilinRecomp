@@ -100,8 +100,7 @@ private:
         uint8_t* mapped = nullptr;
         BlockSpace space;
         uint64_t allocations = 0;
-        Block(VkDeviceMemory m, uint32_t t, bool l, void* p, VkDeviceSize size)
-            : memory(m), type(t), linear(l), mapped(static_cast<uint8_t*>(p)), space(size) {}
+        Block(uint32_t t, bool l, VkDeviceSize size) : type(t), linear(l), space(size) {}
     };
     VkResult raw_allocate(VkDeviceSize size, uint32_t type, VkImage image, VkBuffer buffer, VkDeviceMemory& memory,
                           void*& mapped);

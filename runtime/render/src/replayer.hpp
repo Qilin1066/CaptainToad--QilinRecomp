@@ -274,6 +274,8 @@ struct Frame {
     std::vector<VkDescriptorPool> pools;
     size_t pool = 0;
     std::unordered_map<uint64_t, Slice> copied;  // guest range -> its copy this frame
+    std::array<uint32_t, 3> support_key{};  // viewport dimensions and alpha test word
+    Slice support;                         // the last immutable support buffer in this frame
     // Copies the shaders write (storage buffers, image buffers): back into guest memory once the GPU is done.
     struct WriteBack {
         uint8_t* guest;

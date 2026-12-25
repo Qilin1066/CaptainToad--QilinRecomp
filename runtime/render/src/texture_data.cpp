@@ -165,25 +165,32 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
         result.regions.push_back(r);
     }
 
-    elements.resize(static_cast<size_t>(layout.linear_size));
-    if (desc.stride && desc.stride == row_bytes) {
-        // Tight pitch textures already have the rows of all layers laid out consecutively.
-        std::memcpy(elements.data(), desc.memory, elements.size());
-    } else if (desc.stride) {
-        for (uint64_t y = 0; y < rows; ++y)
-            std::memcpy(elements.data() + y * row_bytes, desc.memory + y * desc.stride, static_cast<size_t>(row_bytes));
-    } else if (!nx::gpu::deswizzle_texture(layout, {desc.memory, size_t(layout.tiled_size)}, elements)) {
-        return false;
+    const size_t input_size = static_cast<size_t>(layout.linear_size);
+    const bool tight = desc.stride && desc.stride == row_bytes;
+    std::span<const uint8_t> input;
+    if (tight) {
+        // All rows and layers are already packed. Software decoders can read them directly.
+        input = {desc.memory, input_size};
+    } else {
+        elements.resize(input_size);
+        if (desc.stride) {
+            for (uint64_t y = 0; y < rows; ++y)
+                std::memcpy(elements.data() + y * row_bytes, desc.memory + y * desc.stride, static_cast<size_t>(row_bytes));
+        } else if (!nx::gpu::deswizzle_texture(layout, {desc.memory, size_t(layout.tiled_size)}, elements)) {
+            return false;
+        }
+        input = elements;
     }
 
     if (decode == nx::gpu::Decode::none) {
-        result.bytes = std::move(elements);
+        if (tight) result.bytes.assign(input.begin(), input.end());
+        else result.bytes = std::move(elements);
     } else {
         result.bytes.resize(static_cast<size_t>(decoded_end));
         for (size_t level = 0; level < layout.levels.size(); ++level) {
             const nx::gpu::LevelLayout& l = layout.levels[level];
             const uint32_t slices = layout.layers * l.depth;
-            const auto src = std::span<const uint8_t>(elements).subspan(l.linear_offset, l.linear_layer_size * layout.layers);
+            const auto src = input.subspan(l.linear_offset, l.linear_layer_size * layout.layers);
             const auto dst = std::span<uint8_t>(result.bytes).subspan(result.regions[level].bufferOffset);
             if (decode == nx::gpu::Decode::astc)
                 nx::gpu::decode_astc(src, l.width, l.height, slices, format.block_width, format.block_height, format.srgb, dst);

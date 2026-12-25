@@ -120,6 +120,21 @@ void check_texture_storage() {
     for (size_t i = 0; red && i < out.bytes.size(); i += 4)
         red &= out.bytes[i] == 255 && out.bytes[i + 1] == 0 && out.bytes[i + 2] == 0 && out.bytes[i + 3] == 255;
     expect(red, "both compressed levels decode into their planned byte ranges");
+
+    // Tight BC1 data can be decoded straight from guest storage, including the last array layer.
+    const std::array<uint8_t, 16> two_blocks{0, 0xF8, 0, 0, 0, 0, 0, 0, 0x1F, 0, 0, 0, 0, 0, 0, 0};
+    desc = {};
+    desc.dim = Dim::D2Array;
+    desc.width = desc.height = 4;
+    desc.depth = 2;
+    desc.stride = 8;
+    desc.memory = two_blocks.data();
+    desc.storage_size = two_blocks.size();
+    expect(linear_data(desc, format, out) && out.bytes.size() == 128 &&
+               out.bytes[0] == 255 && out.bytes[2] == 0 &&
+               out.bytes[64] == 0 && out.bytes[66] == 255 &&
+               out.regions.size() == 1 && out.regions[0].imageSubresource.layerCount == 2,
+           "tight compressed storage decodes both layers directly");
 }
 
 void check_timing() {

@@ -16,6 +16,7 @@
 // format: the display shows the stored values) and hands that to Display::present_image, which keeps it until the
 // next present: the game may draw into its window texture again at once.
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -88,8 +90,25 @@ VkSampleCountFlagBits sample_bits(uint32_t samples) {
     }
 }
 
-// Asked of the driver once per device and format (the draws ask for their targets' and attributes' formats).
+// The core formats cover the usual targets and vertex attributes. Retain a stable
+// entry for the first device in each slot and use the map for aliases on other
+// devices and for the sparse, high-numbered extension formats.
 const VkFormatProperties& format_properties(VkPhysicalDevice physical, VkFormat format) {
+    struct Entry {
+        VkPhysicalDevice device = VK_NULL_HANDLE;
+        VkFormatProperties properties{};
+    };
+    thread_local std::array<Entry, VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1> core;
+    const auto index = static_cast<size_t>(format);
+    if (physical && index < core.size()) {
+        auto& entry = core[index];
+        if (entry.device == physical) return entry.properties;
+        if (!entry.device) {
+            vkGetPhysicalDeviceFormatProperties(physical, format, &entry.properties);
+            entry.device = physical;
+            return entry.properties;
+        }
+    }
     thread_local std::map<std::pair<VkPhysicalDevice, VkFormat>, VkFormatProperties> known;
     const auto [it, added] = known.try_emplace({physical, format});
     if (added) vkGetPhysicalDeviceFormatProperties(physical, format, &it->second);
@@ -288,6 +307,7 @@ void Replayer::begin_frame() {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(f.cmd, &bi), "vkBeginCommandBuffer");
     timing_->begin(f.cmd, size_t(&f - frames_.data()), presents_seen_ + 1);
+    f.support = {};
     cur_ = &f;
     dyn_.invalidate();  // a new command buffer holds no dynamic state
     if (!builtins_made_) make_builtins();

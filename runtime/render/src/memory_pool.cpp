@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <bit>
 #include <iterator>
+#include <new>
+#include <utility>
 
 namespace nx::render::detail {
 
@@ -30,10 +32,21 @@ std::optional<VkDeviceSize> BlockSpace::take(VkDeviceSize size, VkDeviceSize ali
         const VkDeviceSize start = it->first, available = it->second;
         const VkDeviceSize padding = (VkDeviceSize{0} - start) & (align - 1);
         if (padding > available || available - padding < size) continue;
-        const VkDeviceSize at = start + padding, end = start + available;
-        free_.erase(it);
-        if (at > start) free_.emplace(start, at - start);  // the padding stays free
-        if (at + size < end) free_.emplace(at + size, end - (at + size));
+        const VkDeviceSize at = start + padding;
+        const VkDeviceSize tail_start = at + size;
+        const VkDeviceSize tail_size = available - padding - size;
+        if (padding) {
+            if (tail_size) free_.emplace_hint(std::next(it), tail_start, tail_size);
+            it->second = padding;
+        } else if (tail_size) {
+            const auto hint = std::next(it);
+            auto tail = free_.extract(it);
+            tail.key() = tail_start;
+            tail.mapped() = tail_size;
+            free_.insert(hint, std::move(tail));
+        } else {
+            free_.erase(it);
+        }
         used_ += size;
         return at;
     }
@@ -44,13 +57,27 @@ bool BlockSpace::give(VkDeviceSize offset, VkDeviceSize size) {
     if (!size || size > used_ || offset > size_ || size > size_ - offset) return false;
     auto next = free_.lower_bound(offset);
     auto prev = next == free_.begin() ? free_.end() : std::prev(next);
-    VkDeviceSize start = offset, end = offset + size;
+    const VkDeviceSize end = offset + size;
+    const VkDeviceSize prev_end = prev == free_.end() ? 0 : prev->first + prev->second;
     if (next != free_.end() && next->first < end) return false;
-    if (prev != free_.end() && prev->first + prev->second > start) return false;
+    if (prev_end > offset) return false;
 
-    if (prev != free_.end() && prev->first + prev->second == start) start = prev->first, free_.erase(prev);
-    if (next != free_.end() && next->first == end) end += next->second, next = free_.erase(next);
-    free_.emplace_hint(next, start, end - start);
+    const bool joins_next = next != free_.end() && next->first == end;
+    if (prev != free_.end() && prev_end == offset) {
+        prev->second += size;
+        if (joins_next) {
+            prev->second += next->second;
+            free_.erase(next);
+        }
+    } else if (joins_next) {
+        const auto hint = std::next(next);
+        auto joined = free_.extract(next);
+        joined.key() = offset;
+        joined.mapped() += size;
+        free_.insert(hint, std::move(joined));
+    } else {
+        free_.emplace_hint(next, offset, size);
+    }
     used_ -= size;
     return true;
 }
@@ -103,7 +130,7 @@ VkResult MemoryPool::raw_allocate(VkDeviceSize size, uint32_t type, VkImage imag
 }
 
 VkResult MemoryPool::allocate(const VkMemoryRequirements& req, uint32_t type, bool linear, bool dedicated,
-                              VkImage image, VkBuffer buffer, Allocation& out) {
+                              VkImage image, VkBuffer buffer, Allocation& out) try {
     out = {};
     if (!req.size || (req.alignment && !std::has_single_bit(req.alignment)) || type >= gpu_.memory.memoryTypeCount)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -132,16 +159,20 @@ VkResult MemoryPool::allocate(const VkMemoryRequirements& req, uint32_t type, bo
     for (uint32_t k = 0; k < blocks_.size(); ++k)
         if (blocks_[k] && blocks_[k]->type == type && blocks_[k]->linear == linear && place(k)) return VK_SUCCESS;
 
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    void* mapped = nullptr;
-    if (raw_allocate(block_size, type, VK_NULL_HANDLE, VK_NULL_HANDLE, memory, mapped) != VK_SUCCESS)
-        return own();  // no room for a whole block: just this one, if that
-    auto block = std::make_unique<Block>(memory, type, linear, mapped, block_size);
+    // Allocate bookkeeping first so a host allocation failure cannot leak device memory.
+    auto block = std::make_unique<Block>(type, linear, block_size);
     auto slot = std::find(blocks_.begin(), blocks_.end(), nullptr);
     if (slot == blocks_.end()) slot = blocks_.insert(slot, nullptr);
+    void* mapped = nullptr;
+    if (raw_allocate(block_size, type, VK_NULL_HANDLE, VK_NULL_HANDLE, block->memory, mapped) != VK_SUCCESS)
+        return own();  // no room for a whole block: just this one, if that
+    block->mapped = static_cast<uint8_t*>(mapped);
     *slot = std::move(block);
+    // A fresh block starts at zero, so the first placement never splits an alignment prefix.
     place(uint32_t(slot - blocks_.begin()));
     return VK_SUCCESS;
+} catch (const std::bad_alloc&) {
+    return VK_ERROR_OUT_OF_HOST_MEMORY;
 }
 
 void MemoryPool::free(Allocation& a) {
