@@ -143,6 +143,34 @@ class ShaderCacheTests(unittest.TestCase):
             self.build()
         self.assertEqual((self.extracts, self.translates), (1, 2))
 
+    def test_unrelated_exefs_files_do_not_invalidate_a_pack(self):
+        (self.exefs / "main").write_bytes(b"shader source")
+        self.build()
+        (self.exefs / "not-scanned").write_bytes(b"unrelated data")
+        self.build()
+        self.assertEqual((self.extracts, self.translates), (1, 1))
+        self.assertEqual(list(cache.source_stamp(self.args, self.sources)["files"]["exefs"]), ["main"])
+
+    def test_incomplete_directory_scan_cannot_claim_a_pack_is_current(self):
+        self.build()
+        old_stamp = self.out.with_suffix(".pack.stamp").read_bytes()
+        argv = ["cache", "--romfs", str(self.romfs), "--exefs", str(self.exefs), "--work", str(self.work),
+                "--translator", str(self.translator), "--out", str(self.out), "--plan", "--json"]
+
+        def blocked_walk(root, *, onerror):
+            onerror(PermissionError(13, "blocked shader directory", str(Path(root) / "hidden")))
+
+        with patch.object(cache.sa.os, "walk", side_effect=blocked_walk), patch.object(sys, "argv", argv), \
+             contextlib.redirect_stdout(io.StringIO()) as stdout:
+            with self.assertRaises(SystemExit) as stopped:
+                cache.main()
+        self.assertEqual(stopped.exception.code, 1)
+        plan = json.loads(stdout.getvalue())
+        self.assertFalse(plan["up_to_date"])
+        self.assertIn("blocked shader directory", plan["error"])
+        self.assertEqual(self.out.with_suffix(".pack.stamp").read_bytes(), old_stamp)
+        self.assertEqual((self.extracts, self.translates), (1, 1))
+
     def test_scan_scope_has_its_own_stamp_even_with_identical_metadata(self):
         self.build()
         self.args.all_romfs = True
