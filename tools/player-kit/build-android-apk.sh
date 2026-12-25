@@ -133,7 +133,7 @@ build_apk x86_64 "$DEVICE_ZIG_X86_64" assembleDebug
 selftest=$stage/project-x86_64/app/build/outputs/apk/debug/app-debug.apk
 # (As merged: a library's own manifest can bring permissions along.)
 asked=$("$build_tools/aapt2" dump permissions "$release" | tr -d '\r' | sed -n "s/^uses-permission: name='\(android\.permission\.\)\{0,1\}\(.*\)'\$/\2/p" | LC_ALL=C sort | tr '\n' ' ')
-[ "$asked" = "FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC POST_NOTIFICATIONS WAKE_LOCK " ] || { echo "the APK asks for other permissions than its manifest's: $asked" >&2; exit 1; }
+[ "$asked" = "FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC POST_NOTIFICATIONS VIBRATE WAKE_LOCK " ] || { echo "the APK asks for other permissions than its manifest's: $asked" >&2; exit 1; }
 "$build_tools/zipalign" -c -P 16 4 "$release"
 "$build_tools/zipalign" -c -P 16 4 "$selftest"
 if [ -n "${QILIN_KEYSTORE:-}" ]; then
