@@ -66,9 +66,10 @@ jobs:
         with:
           dotnet-version: '10.0.405'
       - name: Version
+        # game-info.sh, as the other downloads' workflows: a release tag must be the version
+        # CMakeLists.txt gives (the APK's versionCode and the game's own), or the build stops.
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
-          else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
+          version="$(sh tools/player-kit/game-info.sh version captaintoad)"
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Release key
         env:
@@ -126,7 +127,7 @@ jobs:
   release:
     needs: [apk, emulator]
     if: startsWith(github.ref, 'refs/tags/v')
-    timeout-minutes: 60
+    timeout-minutes: 200
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -137,6 +138,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The Windows download's workflow makes the release: wait for it.
-          for i in $(seq 1 60); do gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 && break; sleep 30; done
-          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber apk/*-android.apk
+          apk="apk/CaptainToad--QilinRecomp-${GITHUB_REF_NAME#v}-android.apk"
+          [[ -s "$apk" ]] || { echo "::error::Missing or empty release APK: $apk"; ls -l apk >&2; exit 1; }
+          # A desktop download's workflow makes the release once it is built and checked, which can take
+          # hours when the runners are busy: wait for it, rather than give up with the APK never attached.
+          for attempt in $(seq 1 180); do
+            if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              exec gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber "$apk"
+            fi
+            sleep 60
+          done
+          echo "::error::GitHub release $GITHUB_REF_NAME did not appear in three hours: attach $apk by hand"
+          exit 1

@@ -333,7 +333,11 @@ target_include_directories(qilin_wii_ir_test PRIVATE host/include)
 target_link_libraries(qilin_wii_ir_test PRIVATE qilin_warnings)
 add_test(NAME qilin_wii_ir_test COMMAND qilin_wii_ir_test)
 
-# The Android launcher's saves zip, on a desktop JVM where there is one.
+# The downloads of pinned sources, against files of this computer (no network).
+add_test(NAME qilin_pinned_sources_test COMMAND ${CMAKE_COMMAND} "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/pinned-sources-test"
+         -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pinned_sources_test.cmake)
+
+# The Android launcher's saves zip and rules, on a desktop JVM where there is one.
 find_program(QILIN_JAVAC javac)
 find_program(QILIN_JAVA java)
 if(QILIN_JAVAC AND QILIN_JAVA AND Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)

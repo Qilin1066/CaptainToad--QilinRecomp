@@ -10,7 +10,8 @@ name: Windows downloads
 on:
   push:
     branches: ['**']
-    tags: ['v[0-9]*', '*-v[0-9]*']
+    tags: ['v[0-9]*', '*-v[0-9]*']   # (whatever changed: GitHub applies paths-ignore to branches only)
+    paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**', 'tools/player-kit/android/**', 'tools/player-kit/*android*']   # in no download
   workflow_dispatch:
 
 permissions:
@@ -109,12 +110,72 @@ jobs:
           path: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64.zip
           retention-days: 14
           if-no-files-found: error   # a missing download fails the run, not a warning
+
+  # The download as a player gets it, on Windows (tools/player-kit/check-windows.ps1): unpacked into a
+  # folder whose name has spaces, brackets and letters outside the ANSI code page, its recompiler and
+  # translator started, and its own compiler building and starting the game as the launcher does, with
+  # link_check.cpp standing in for the lifted code.
+  check:
+    needs: [games, package]
+    strategy:
+      fail-fast: false
+      matrix:
+        game: ${{ fromJSON(needs.games.outputs.games) }}
+    name: ${{ matrix.game }} on Windows
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # (the version's tags)
+      - name: The game (tools/game.conf)
+        shell: bash
+        env:
+          GAME: ${{ matrix.game }}
+        run: |
+          sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
+          version="$(sh tools/player-kit/game-info.sh version "$GAME")"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64
+          path: ${{ runner.temp }}/download
+      - name: Check the download
+        shell: powershell
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "download\$env:PACKAGE-$env:VERSION-windows-x64.zip"
+          & powershell -NoProfile -ExecutionPolicy Bypass -File tools/player-kit/check-windows.ps1 -Zip $zip -Place $env:RUNNER_TEMP -Package $env:PACKAGE
+          if ($LASTEXITCODE -ne 0) { throw "check-windows.ps1 failed: $LASTEXITCODE" }
+
+  release:
+    needs: [games, package, check]
+    if: startsWith(github.ref, 'refs/tags/')
+    strategy:
+      fail-fast: false
+      matrix:
+        game: ${{ fromJSON(needs.games.outputs.games) }}
+    name: ${{ matrix.game }} release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: The game (tools/game.conf)
+        env:
+          GAME: ${{ matrix.game }}
+        run: |
+          sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
+          version="$(sh tools/player-kit/game-info.sh version "$GAME")"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64
       # The release may already be there (the Linux or macOS download's
       # workflow made it), or be made by one of them at the same moment:
       # upload if it exists, else create it, and once more after a pause if
       # that lost the race.
       - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

@@ -220,7 +220,7 @@ Each release has an Android APK, `CaptainToad--QilinRecomp-<version>-android.apk
 
 1. Extract your game with its 1.3.0 update into a folder (`qilin extract`, [above](#game-files)): the folder holding `exefs/main`, `exefs/sdk` and `romfs`. Copy it to the phone.
 2. Download the APK from the release and open it to install it (allow your browser or file manager to install apps when Android asks). If you installed an earlier preview APK, uninstall it first: the release APKs are signed with the project's own key, which the previews weren't, and Android won't install one over the other. Later releases install over this one and keep your game.
-3. Open the app, **Choose game folder** (the folder from step 1), then **Build game**. The build takes a long time on a phone; keep it plugged in. Then **Play**.
+3. Open the app, **Choose game folder** (the folder from step 1), then **Build game**. The build takes a long time on a phone; keep it plugged in. It goes on while you use another app or the screen is off, and one that was stopped goes on where it was. Then **Play**.
 
 **Save troubleshooting log** saves the build's or the game's log to send when reporting a problem.
 
@@ -243,7 +243,7 @@ Releases are tagged `vX.Y.Z`; every release is recorded in [`CHANGELOG.md`](CHAN
 
 ## Licence
 
-All rights reserved. No license is granted for this project's own code or documentation. Third-party code copied or adapted into this repository keeps its own licence and copyright header; [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) lists each piece with its source, licence and files. The dependencies CMake fetches keep theirs: SDL3 (zlib), the Vulkan headers (Apache-2.0 or MIT), volk (MIT), Dear ImGui (MIT), SMAA (MIT) and AMD FidelityFX FSR 1 (MIT).
+All rights reserved. No licence is granted for this project's own code or documentation: nobody may use, copy, change or distribute it without the owner's explicit written permission ([LICENSE](LICENSE)). Previously released versions remain subject to the licenses under which they were distributed. Third-party code copied or adapted into this repository keeps its own licence and copyright header; [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) lists each piece with its source, licence and files. The dependencies CMake fetches keep theirs: SDL3 (zlib), the Vulkan headers (Apache-2.0 or MIT), volk (MIT), Dear ImGui (MIT), SMAA (MIT) and AMD FidelityFX FSR 1 (MIT).
 
 Captain Toad: Treasure Tracker, its code and data, belong to Nintendo and are not covered by anything here: you need your own copy.
 

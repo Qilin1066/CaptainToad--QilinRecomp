@@ -49,7 +49,7 @@ fi
 : "${DEVICE_ZIG:?Set DEVICE_ZIG to the ARM64 device compiler}"
 : "${DEVICE_ZIG_X86_64:?Set DEVICE_ZIG_X86_64 to the x86-64 device compiler}"
 build_tools=$ANDROID_HOME/build-tools/35.0.0
-if [ ! -x "$build_tools/zipalign" ] || { [ -n "${QILIN_KEYSTORE:-}" ] && [ ! -x "$build_tools/apksigner" ]; }; then
+if [ ! -x "$build_tools/zipalign" ] || [ ! -x "$build_tools/aapt2" ] || { [ -n "${QILIN_KEYSTORE:-}" ] && [ ! -x "$build_tools/apksigner" ]; }; then
     echo "Missing Android package verification tools in $build_tools" >&2
     exit 2
 fi
@@ -60,7 +60,7 @@ builds=${QILIN_ANDROID_BUILD:-$root/build-android}
 
 # This project's part: the archive of the runtime and the programs the APK carries.
 game=captaintoad
-kit_targets="captaintoad_kit qilin"
+kit_targets="captaintoad_kit captaintoad_kit_link_check qilin"
 
 . "$here/games.sh"
 stage=$(mktemp -d)
@@ -77,12 +77,14 @@ build_apk() {
     build=$builds/$abi
     python_tools=$builds/python-$abi
     python3 "$here/build-android-python-tools.py" --ndk "$ANDROID_NDK" --abi "$abi" --output "$python_tools"
-    cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    "$here/try-again.sh" cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
         -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
         -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON
     # shellcheck disable=SC2086
     cmake --build "$build" --target $kit_targets --parallel "$(nproc)"
+    # What the player's phone links and loads, with stand-ins for the lifted code: 16 KB pages, no library it lacks.
+    python3 "$here/check-android-libs.py" --ndk "$ANDROID_NDK" --abi "$abi" "$build/libcaptaintoad_kit_link_check.so"
 
     # The licences kit-python.sh and kit-shaders.sh leave for game_licences, from what this APK carries.
     lic=$build/kit-python-licences
@@ -119,7 +121,7 @@ EOF
     fi
     cp "$build/_deps/sdl3-src/android-project/gradlew" "$project/"
     chmod +x "$project/gradlew"
-    (cd "$project" && ./gradlew --no-daemon --max-workers 2 -PqilinVersion="$version" -PqilinVersionCode="$code" \
+    (cd "$project" && "$here/try-again.sh" ./gradlew --no-daemon --max-workers 2 -PqilinVersion="$version" -PqilinVersionCode="$code" \
         -PqilinNdk="$ANDROID_NDK" -PqilinAbi="$abi" "$@")
 }
 
@@ -129,6 +131,9 @@ release=$apks/release/app-release.apk
 [ -f "$release" ] || release=$apks/release/app-release-unsigned.apk
 build_apk x86_64 "$DEVICE_ZIG_X86_64" assembleDebug
 selftest=$stage/project-x86_64/app/build/outputs/apk/debug/app-debug.apk
+# (As merged: a library's own manifest can bring permissions along.)
+asked=$("$build_tools/aapt2" dump permissions "$release" | tr -d '\r' | sed -n "s/^uses-permission: name='\(android\.permission\.\)\{0,1\}\(.*\)'\$/\2/p" | LC_ALL=C sort | tr '\n' ' ')
+[ "$asked" = "FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC POST_NOTIFICATIONS WAKE_LOCK " ] || { echo "the APK asks for other permissions than its manifest's: $asked" >&2; exit 1; }
 "$build_tools/zipalign" -c -P 16 4 "$release"
 "$build_tools/zipalign" -c -P 16 4 "$selftest"
 if [ -n "${QILIN_KEYSTORE:-}" ]; then

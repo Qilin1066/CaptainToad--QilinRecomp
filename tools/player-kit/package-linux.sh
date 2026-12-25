@@ -59,18 +59,19 @@ wrap() {
     printf '#!/bin/sh\nexec %s %s "$@"\n' "'$zig_program'" "$2" > "$tools/$1"
     chmod 755 "$tools/$1"
 }
-wrap zig-cc "cc -mcpu=baseline"
-wrap zig-c++ "c++ -mcpu=baseline"
+wrap zig-cc "cc -mcpu=baseline -g0"      # (-g0: zig writes debug information by default)
+wrap zig-c++ "c++ -mcpu=baseline -g0"
 wrap zig-ar ar
 wrap zig-ranlib ranlib
 
 # shellcheck disable=SC2086
-cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+"$here/try-again.sh" cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER="$tools/zig-cc" -DCMAKE_CXX_COMPILER="$tools/zig-c++" \
       -DCMAKE_AR="$tools/zig-ar" -DCMAKE_RANLIB="$tools/zig-ranlib" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON $KIT_CMAKE_ARGS ${CMAKE_EXTRA:-}
 cmake --build "$build" --target qilin qilin_launcher "${game}_kit" "${game}_kit_link_check" --parallel
 cmake --install "$build" --component "$game" --prefix "$pkg"
+python3 "$here/check-kit-includes.py" "$pkg/kit/include"
 "$here/kit-python.sh" "${PYTHON_ARCHIVE:?set PYTHON_ARCHIVE}" "$pkg/kit" python "$build"
 case "$(uname -m)" in aarch64 | arm64) xlate_rid=linux-arm64 ;; *) xlate_rid=linux-x64 ;; esac
 "$here/kit-shaders.sh" "${SHADER_XLATE:?set SHADER_XLATE}" "$pkg/kit" "$build" "$xlate_rid"

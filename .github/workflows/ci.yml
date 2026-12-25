@@ -69,6 +69,20 @@ jobs:
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
             libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
           sudo apt-get install -y -qq xvfb xauth libvulkan1 mesa-vulkan-drivers
+      # Compiled files kept between runs: a push compiles only what it changed.
+      - name: Cache compiled files
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.name }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.name }}-
+      - name: Use the cache
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y -qq ccache
+          { echo "CMAKE_C_COMPILER_LAUNCHER=ccache"; echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+            echo "CCACHE_DIR=$HOME/.cache/ccache"; echo "CCACHE_MAXSIZE=600M"; } >> "$GITHUB_ENV"
       - name: Configure
         shell: bash
         run: |
@@ -76,7 +90,7 @@ jobs:
           if [ -n "${{ matrix.cxx }}" ]; then
             args+=(-DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }})
           fi
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
+          bash tools/player-kit/try-again.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
       - name: Build
         run: cmake --build build --config Release --parallel ${{ matrix.jobs }}
       - name: Test
@@ -89,6 +103,17 @@ jobs:
             xvfb-run -a env QILIN_REQUIRE_GRAPHICS=1 ctest --test-dir build -C Release --output-on-failure
           else
             ctest --test-dir build -C Release --output-on-failure
+          fi
+      - name: What failed
+        if: failure()
+        shell: bash
+        run: |
+          failed=build/Testing/Temporary/LastTestsFailed.log
+          if [ -s "$failed" ]; then
+            { echo "### Tests that failed: ${{ matrix.name }}"; echo '```'
+              cut -d: -f2- "$failed"
+              grep -hE '^ *FAIL|FAILED|^Error|Exception' build/Testing/Temporary/LastTest.log | head -n 40 || true
+              echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
       # The lifter and the tools need the game to run; check they at least compile.
       - name: Python sources compile
@@ -122,7 +147,7 @@ jobs:
           lvp=/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
           test -f "$lvp"
           # (Warnings are the build job's: GCC's flow warnings under the sanitizers' instrumentation aren't ours.)
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=address,undefined \
+          bash tools/player-kit/try-again.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DQILIN_SANITIZE=address,undefined \
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             "-DQILIN_GRAPHICS_TEST_ENV=LD_PRELOAD=$(gcc-14 -print-file-name=libasan.so):$lvp"
       - name: Build

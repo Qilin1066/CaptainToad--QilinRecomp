@@ -4,10 +4,15 @@
 # what the system logged and how the bundled compiler runs by hand.
 #   android-selftest.sh <the -android-selftest.apk>
 set -euo pipefail
+[ $# -eq 1 ] || { echo "usage: $0 <the -android-selftest.apk>" >&2; exit 2; }
 adb install -r "$1"
-pkg=$(adb shell pm list packages | tr -d '\r' | sed -n 's/^package://p' | grep '\.device$' | head -1)
+# (grep finding nothing would end the script here without a word: said instead)
+pkg=$(adb shell pm list packages | tr -d '\r' | sed -n 's/^package://p' | { grep '\.device$' || true; } | head -1)
+[ -n "$pkg" ] || { echo "no package ending in .device is installed after installing $1" >&2; exit 1; }
 activity=$(adb shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$pkg" | tr -d '\r' | tail -1)
 echo "Self-test of $pkg ($activity)"
+# (An earlier run's result must not be taken for this one's.)
+adb shell run-as "$pkg" rm -f files/device-build.log || true
 adb logcat -c || true
 adb shell am start -n "$activity" --ez qilin.selftest true
 log=
@@ -15,6 +20,15 @@ for _ in $(seq 1 360); do
     sleep 10
     log=$(adb shell run-as "$pkg" cat files/device-build.log 2>/dev/null | tr -d '\r' || true)
     grep -q 'SELFTEST ' <<< "$log" && break
+    # The app gone (a crash at its start, say): it will never answer. Asked twice, as it may be being started.
+    if [ -z "$(adb shell pidof "$pkg" | tr -d '\r')" ]; then
+        sleep 5
+        if [ -z "$(adb shell pidof "$pkg" | tr -d '\r')" ]; then
+            log=$(adb shell run-as "$pkg" cat files/device-build.log 2>/dev/null | tr -d '\r' || true)
+            grep -q 'SELFTEST ' <<< "$log" || echo "The app ended without a result" >&2
+            break
+        fi
+    fi
 done
 echo "$log"
 grep -q 'SELFTEST OK' <<< "$log" && exit 0

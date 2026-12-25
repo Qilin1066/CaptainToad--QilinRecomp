@@ -57,6 +57,11 @@ If Windows says "Windows protected your PC": More info, then Run anyway.
 (The download isn't signed.) Or before unpacking, right-click the zip,
 Properties, tick Unblock, OK.
 
+If Windows says Smart App Control blocked the game or a file of it: it blocks
+programs nobody has signed, and the game is built on your PC, so nobody has.
+It can only be turned off as a whole (Windows Security, App & browser
+control, Smart App Control settings); whether to do that is your decision.
+
 Needs: Windows 10 or 11, 64-bit, 8 GB of memory (16 recommended), and a
 graphics driver with Vulkan 1.3 (any recent NVIDIA, AMD or Intel driver).
 

@@ -12,7 +12,8 @@ name: Linux downloads
 on:
   push:
     branches: ['**']
-    tags: ['v[0-9]*', '*-v[0-9]*']
+    tags: ['v[0-9]*', '*-v[0-9]*']   # (whatever changed: GitHub applies paths-ignore to branches only)
+    paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**', 'tools/player-kit/android/**', 'tools/player-kit/*android*']   # in no download
   workflow_dispatch:
 
 permissions:

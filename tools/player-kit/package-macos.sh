@@ -68,11 +68,12 @@ kit="$contents/Resources/kit"
 launcher="Play $TITLE"
 
 # shellcheck disable=SC2086
-cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
+"$here/try-again.sh" cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON $KIT_CMAKE_ARGS ${CMAKE_EXTRA:-}
 cmake --build "$build" --target qilin qilin_launcher "${game}_kit" "${game}_kit_link_check" --parallel
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component "$game" --prefix "$contents/Resources"
+python3 "$here/check-kit-includes.py" "$contents/Resources/kit/include"
 "$here/kit-python.sh" "${PYTHON_ARCHIVE_ARM64:?set PYTHON_ARCHIVE_ARM64}" "$kit" python-arm64 "$build"
 "$here/kit-python.sh" "${PYTHON_ARCHIVE_X86_64:?set PYTHON_ARCHIVE_X86_64}" "$kit" python-x86_64 "$build" macosx_11_0_x86_64
 "$here/kit-shaders.sh" "${SHADER_XLATE:?set SHADER_XLATE}" "$kit" "$build" osx-arm64 osx-x64
@@ -126,7 +127,7 @@ cat > "$contents/Info.plist" <<EOF
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.games</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>13.3</string>
+	<string>14.5</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
