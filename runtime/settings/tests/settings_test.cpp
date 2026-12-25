@@ -128,7 +128,7 @@ static void test_round_trip() {
     Settings s = default_settings();
     s.fullscreen = true;
     s.pause_unfocused = true;
-    s.pause_on_disconnect = s.pause_asleep = true;
+    s.pause_on_disconnect = true, s.pause_asleep = false;
     s.window_width = 1600, s.window_height = 900, s.window_x = -1200, s.window_y = 40, s.window_maximized = true;
     s.monitor = "Monitor #2 \"left\"";  // a # and quotes: written in quotes
     s.aspect = Aspect::r32_9;

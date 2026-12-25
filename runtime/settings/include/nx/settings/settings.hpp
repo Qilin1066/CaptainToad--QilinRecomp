@@ -59,7 +59,7 @@ struct Settings {
     bool fullscreen = false;   // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
     bool pause_unfocused = false;
     bool pause_on_disconnect = false;  // a controller that played is gone: the menu opens, the game paused
-    bool pause_asleep = false;         // the same after the computer slept
+    bool pause_asleep = true;          // the same after the computer slept
     // The window as last left (never in full screen): 0 x 0, 1280x720; kWindowCentered, centred.
     unsigned window_width = 0, window_height = 0;
     int window_x = kWindowCentered, window_y = kWindowCentered;

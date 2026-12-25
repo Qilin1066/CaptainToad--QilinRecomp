@@ -24,7 +24,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Keep playing without anti-aliasing, FSR 1 or FSR 3 where the graphics card lacks the memory or the features for them; the log says which and why.
 - Use immediate presentation without vsync on a variable-refresh display, so the display keeps following the game.
 - Change the volume without a hold-up while a sound device (a Bluetooth headset) is still opening.
-- Pause with the settings open when a controller is disconnected or after the computer slept: two new settings, both off at first (`pause_on_disconnect`, `pause_asleep`).
+- After the computer slept the game waits with the settings open (`pause_asleep`, on), and if you want when a controller is disconnected (`pause_on_disconnect`, off at first).
 - Keep the controller's Back and Start from the game when they are pressed together to open the settings.
 - Bind the extra buttons some controllers have: the share or capture button, the paddles and a pressed touchpad (`Misc`, `P1` to `P4`, `Touchpad`).
 - Save a picture with F12 too, unless F12 is one of your keys.
