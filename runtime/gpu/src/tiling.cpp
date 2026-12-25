@@ -82,9 +82,16 @@ void walk(uint8_t* tiled, uint8_t* lin, const Surface& s) {
             uint8_t* t = zt + (gy >> bh) * block_row + (uint64_t(gy & bh_mask) << 9);
             uint8_t* l = zl + y * pitch;
             const uint32_t rows = static_cast<uint32_t>(std::min<uint64_t>(kGobHeight, s.height - y));
-            for (uint64_t gx = 0; gx < full_gobs; gx++) {
-                if (rows == kGobHeight) copy_full_gob<kToLinear>(t + gx * block, l + gx * kGobWidth, pitch);
-                else copy_gob<kToLinear>(t + gx * block, l + gx * kGobWidth, pitch, rows, kGobWidth);
+            if (rows == kGobHeight) {
+                for (uint64_t gx = 0; gx < full_gobs; ++gx)
+                    copy_full_gob<kToLinear>(t + gx * block, l + gx * kGobWidth, pitch);
+            } else {
+                for (uint64_t gx = 0; gx < full_gobs; ++gx) {
+                    uint8_t* const gob = t + gx * block;
+                    uint8_t* const linear = l + gx * kGobWidth;
+                    for (uint32_t row = 0; row < rows; ++row)
+                        copy_full_row<kToLinear>(gob + row_start(row), linear + row * pitch);
+                }
             }
             if (tail) copy_gob<kToLinear>(t + full_gobs * block, l + full_gobs * kGobWidth, pitch, rows, tail);
         }
@@ -224,10 +231,8 @@ bool deswizzle_box(std::span<const uint8_t> tiled, const Surface& s, const Box& 
 }
 
 uint32_t mip_block_log2(uint32_t rows_or_slices, uint32_t gob_extent, uint32_t level0_log2) {
-    const uint64_t gobs = div_up(std::max(1u, rows_or_slices), std::max(1u, gob_extent));
-    uint32_t log2 = 0;
-    while (log2 < 5 && (uint64_t(1) << log2) < gobs) log2++;
-    return std::min(log2, clamp_log2(level0_log2));
+    const auto gobs = static_cast<uint32_t>(div_up(std::max(1u, rows_or_slices), std::max(1u, gob_extent)));
+    return std::min(static_cast<uint32_t>(std::bit_width(gobs - 1)), clamp_log2(level0_log2));
 }
 
 uint32_t default_block_height_log2(uint32_t rows) { return mip_block_log2(rows, kGobHeight, 4); }

@@ -1,6 +1,7 @@
 // Pipeline keys from draw state (pipeline_key.hpp).
 #include "pipeline_key.hpp"
 
+#include <bit>
 #include <cstring>
 
 namespace nx::render::detail {
@@ -108,15 +109,22 @@ TargetFormats predict_targets(const PipelineDesc& d, const qilin::host::Gpu& g) 
         if (!nvn) return;
         const HostFormat hf = host_format(nvn);
         VkFormat f = hf.vk;
-        if (!optimal_features(g, f)) {
+        auto features = optimal_features(g, f);
+        if (!features) {
             const VkFormat fb = fallback_format(f);
-            if (fb != VK_FORMAT_UNDEFINED && optimal_features(g, fb)) f = fb;
-            else if (hf.aspect == VK_IMAGE_ASPECT_COLOR_BIT) f = VK_FORMAT_R8G8B8A8_UNORM;
+            if (fb != VK_FORMAT_UNDEFINED) {
+                features = optimal_features(g, fb);
+                if (features) f = fb;
+            }
+            if (!features && hf.aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+                f = VK_FORMAT_R8G8B8A8_UNORM;
+                features = optimal_features(g, f);
+            }
         }
         const bool color = hf.aspect == VK_IMAGE_ASPECT_COLOR_BIT || f == VK_FORMAT_R8G8B8A8_UNORM;
         const VkFormatFeatureFlags need =
             color ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
-        if (color == depth_slot || !(optimal_features(g, f) & need)) return;
+        if (color == depth_slot || !(features & need)) return;
         t.formats[slot] = f;
         t.has[slot] = true;
     };
@@ -144,9 +152,8 @@ KeyResult make_key(const PipelineDesc& d, const TargetFormats& t, uint64_t progr
         }
         // A target that doesn't blend has no factors or equations (whatever the game left set: no pipeline of its own).
         const PipelineDesc::Blend& b = d.blend[k];
-        const bool blendable = optimal_features(g, f) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
         const uint32_t mask = d.masks >> (4 * k) & 0xF;
-        if ((d.blend_enable >> k & 1) && blendable)
+        if ((d.blend_enable >> k & 1) && (optimal_features(g, f) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT))
             key.blend[k] = {1, b.src_rgb, b.dst_rgb, b.src_a, b.dst_a, b.eq_rgb, b.eq_a, mask};
         else
             key.blend[k] = {0, 0, 0, 0, 0, 0, 0, mask};
@@ -165,22 +172,27 @@ KeyResult make_key(const PipelineDesc& d, const TargetFormats& t, uint64_t progr
     key.negative_one_to_one = d.minus_w && g.depth_clip_control;
     key.depth_remap = d.minus_w && !g.depth_clip_control;
     if (g.logic_op && d.logic_op_enable) key.logic_op_enable = 1, key.logic_op = d.logic_op & 15;
-    for (uint32_t l = 0; l < 32; ++l) {
-        if (!(vs_input_mask >> l & 1)) continue;
+    for (uint32_t inputs = vs_input_mask; inputs; inputs &= inputs - 1) {
+        const auto l = static_cast<uint32_t>(std::countr_zero(inputs));
         const PipelineDesc::Attrib& a = d.attribs[l];
         if (a.nvn_format && a.stream < 16) {
             VkFormat f = vertex_format(a.nvn_format);
+            const auto supports_vertex = [&](VkFormat format) {
+                return format != VK_FORMAT_UNDEFINED &&
+                       (format_properties(g.physical, format).bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
+            };
+            bool supported = supports_vertex(f);
             bool convert = false;  // an I2F fetched as an integer and converted in the shader (vs_float_inputs)
             if (f && i2f_format(a.nvn_format)) {
                 if (integer_class(f)) {
                     convert = true;  // 32 bits: Vulkan has no R32_USCALED; the UINT / SINT format and a conversion
-                } else if (!(format_properties(g.physical, f).bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
-                           integer_class(VkFormat(f + 2))) {
+                } else if (!supported && integer_class(VkFormat(f + 2))) {
                     f = VkFormat(f + 2);  // a device without SCALED vertex formats (Metal's): xSCALED + 2 is xINT
+                    supported = supports_vertex(f);
                     convert = true;
                 }
             }
-            if (f && (format_properties(g.physical, f).bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) {
+            if (supported) {
                 key.attribs[l] = {uint32_t(f), a.stream, a.offset};
                 // An integer format: the shader's variant with this input an integer (PipelineKey::vs_uint_inputs).
                 if (const int c = integer_class(f)) (c == 1 ? key.vs_uint_inputs : key.vs_sint_inputs) |= 1u << l;

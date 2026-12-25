@@ -42,6 +42,13 @@ inline VkBorderColor border_color(const float rgba[4], bool custom) {
     static constexpr float kStandard[3][4] = {{0, 0, 0, 0}, {0, 0, 0, 1}, {1, 1, 1, 1}};
     static constexpr VkBorderColor kColor[3] = {VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
                                                 VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE};
+    if (rgba[0] == 0.0f && rgba[1] == 0.0f && rgba[2] == 0.0f) {
+        if (rgba[3] == 0.0f) return kColor[0];
+        if (rgba[3] == 1.0f) return kColor[1];
+    } else if (rgba[0] == 1.0f && rgba[1] == 1.0f && rgba[2] == 1.0f && rgba[3] == 1.0f) {
+        return kColor[2];
+    }
+    if (custom) return VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
     float c[4];
     for (int k = 0; k < 4; ++k) c[k] = rgba[k] > 0.0f ? std::min(rgba[k], 1.0f) : 0.0f;  // (NaN fails the test: 0)
     int best = 0;
@@ -49,10 +56,9 @@ inline VkBorderColor border_color(const float rgba[4], bool custom) {
     for (int s = 0; s < 3; ++s) {
         float distance = 0;
         for (int k = 0; k < 4; ++k) distance += (c[k] - kStandard[s][k]) * (c[k] - kStandard[s][k]);
-        if (distance == 0 && rgba[0] == c[0] && rgba[1] == c[1] && rgba[2] == c[2] && rgba[3] == c[3]) return kColor[s];
         if (distance < best_distance) best = s, best_distance = distance;
     }
-    return custom ? VK_BORDER_COLOR_FLOAT_CUSTOM_EXT : kColor[best];
+    return kColor[best];
 }
 
 // Keep frequently used samplers and the stand-in. Evicted handles remain alive

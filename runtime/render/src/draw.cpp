@@ -11,10 +11,12 @@
 // translator's support buffer. A texture handle is a texture pool index (low 20 bits) and a sampler pool index (the
 // 12 above). What a draw binds that the game didn't is a stand-in of zeros.
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
+#include <functional>
+#include <limits>
 #include <string>
 
 #include "pipeline_key.hpp"
@@ -111,22 +113,33 @@ void Replayer::state(const Command& c) {
                 if (b.index < 18) d.uniforms[stage(b.stage)][b.index] = {b.memory, b.size};
             },
             [&](const BindStorageBuffer& b) {
-                if (b.index < 16) d.storage[stage(b.stage)][b.index] = {b.memory, b.size};
+                if (b.index >= 16) return;
+                const size_t s = stage(b.stage);
+                auto& bound = d.storage[s][b.index];
+                if (bound.memory == b.memory && bound.size == b.size) return;
+                bound = {b.memory, b.size};
+                cur_->storage_uniforms[s] = {};
             },
             [&](const UpdateUniformBuffer& u) {
                 if (!u.memory || u.data.empty()) return;
                 std::memcpy(u.memory, u.data.data(), u.data.size());
                 // Later draws copy again what overlaps the update (the rest stays as copied).
                 const uint8_t *lo = u.memory, *hi = u.memory + u.data.size();
+                const std::less<const uint8_t*> before;
                 std::erase_if(cur_->copied, [&](const auto& e) {
                     const Slice& slice = e.second;
-                    return slice.source < hi && lo < slice.source + slice.size;
+                    return before(slice.source, hi) && before(lo, slice.source + slice.size);
                 });
             },
             [&](const SetTexturePool& p) { d.texture_pool = p.pool; },
             [&](const SetSamplerPool& p) { d.sampler_pool = p.pool; },
             [&](const BindTexture& b) {
-                if (b.index < 32) d.textures[stage(b.stage)][b.index] = b.handle;
+                if (b.index >= 32) return;
+                const size_t s = stage(b.stage);
+                auto& bound = d.textures[s][b.index];
+                if (bound == b.handle) return;
+                bound = b.handle;
+                cur_->texture_uniforms[s] = {};
             },
             [&](const BindImage& b) {
                 if (b.index < 8) d.images[stage(b.stage)][b.index] = b.handle;
@@ -241,7 +254,8 @@ Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align) {
     }
     for (;;) {
         if (f.chunk == f.chunks.size()) f.chunks.push_back(host_buffer(kChunk, kUploadUsage));
-        const VkDeviceSize at = (f.chunk_used + align - 1) / align * align;
+        const VkDeviceSize next = f.chunk_used + align - 1;
+        const VkDeviceSize at = std::has_single_bit(align) ? next & ~(align - 1) : next / align * align;
         if (at + size <= kChunk) {
             f.chunk_used = at + size;
             const PoolBuffer& b = f.chunks[f.chunk];
@@ -382,14 +396,16 @@ Texture* Replayer::feedback_copy(TextureId id) {
     copy.desc = t->desc, copy.format = t->format, copy.drawn = true;
     barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    std::vector<VkImageCopy> regions(src.levels);
+    // A uint32_t image extent has at most 32 mip levels.
+    std::array<VkImageCopy, std::numeric_limits<uint32_t>::digits> regions;
     for (uint32_t l = 0; l < src.levels; ++l) {
         VkImageCopy& r = regions[l];
+        r = {};
         r.srcSubresource = r.dstSubresource = {src.aspect, l, 0, src.layers};
         r.extent = {std::max(src.width >> l, 1u), std::max(src.height >> l, 1u), std::max(src.depth >> l, 1u)};
     }
     vkCmdCopyImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(regions.size()), regions.data());
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, src.levels, regions.data());
     ++stats_[kCopies];
     return &copy;
 }
@@ -446,29 +462,33 @@ Slice Replayer::uniform_slice(const Program& p, const ShaderStage& st, uint32_t 
     const size_t s = std::min<size_t>(size_t(info.stage), 5);
     switch (slot) {
         case 0: {  // the driver's bank: where the storage buffers' addresses would be
+            const uint32_t base = p.compute ? 0x310 : 0x110 + 0x100 * uint32_t(info.stage);
+            auto& cached = cur_->storage_uniforms[s];
+            if (cached.slice.buffer && cached.base == base) return cached.slice;
             Slice b = upload_memory(0x800, gpu_.properties.limits.minUniformBufferOffsetAlignment);
             std::memset(b.data, 0, 0x800);
             for (uint32_t n = 0; n < 16; ++n) {
-                const uint32_t at = (p.compute ? 0x310 : 0x110 + 0x100 * uint32_t(info.stage)) + 0x10 * n;
+                const uint32_t at = base + 0x10 * n;
                 if (at + 12 > 0x800) break;
                 const auto addr = uint64_t(reinterpret_cast<uintptr_t>(draw_.storage[s][n].memory));
                 const auto size = uint32_t(draw_.storage[s][n].size);
                 std::memcpy(b.data + at, &addr, 8);
                 std::memcpy(b.data + at + 8, &size, 4);
             }
+            cached = {base, b};
             return b;
         }
         case 1:  // the program's constant data
             if (st.code && info.constant_size) return copy_guest(st.code + info.constant_offset, info.constant_size);
             return zeros();
         case 2: {  // the bound texture handles
-            Slice b = upload_memory(0x200, gpu_.properties.limits.minUniformBufferOffsetAlignment);
-            std::memset(b.data, 0, 0x200);
-            for (uint32_t n = 0; n < 32; ++n) {
-                const uint64_t h = draw_.textures[s][n];
-                std::memcpy(b.data + (8 + 2 * n) * 4, &h, 8);
-            }
-            return b;
+            Slice& cached = cur_->texture_uniforms[s];
+            if (cached.buffer) return cached;
+            cached = upload_memory(0x200, gpu_.properties.limits.minUniformBufferOffsetAlignment);
+            std::memset(cached.data, 0, 0x200);
+            const auto& handles = draw_.textures[s];
+            std::memcpy(cached.data + 8 * sizeof(uint32_t), handles.data(), handles.size() * sizeof(uint64_t));
+            return cached;
         }
         default: {
             const DrawState::Buffer& u = draw_.uniforms[s][std::min<uint32_t>(slot - 3, 17)];
@@ -495,7 +515,7 @@ Slice Replayer::storage_slice(const Program& p, const nx::gpu::ShaderInfo& info,
         }
     } else if (sb.address_bank >= 3 && sb.address_bank - 3 < 18) {
         const DrawState::Buffer& u = draw_.uniforms[s][sb.address_bank - 3];
-        if (u.memory && sb.address_offset + 12 <= u.size) {
+        if (u.memory && uint64_t(sb.address_offset) + 12 <= u.size) {
             const auto gpu_address = ld<uint64_t>(u.memory + sb.address_offset);
             size = ld<uint32_t>(u.memory + sb.address_offset + 8);
             const auto resolve = inbox().resolve.load();
@@ -516,10 +536,21 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
     std::array<VkDescriptorSet, 4> sets{};
     for (size_t s = 0; s < 4; ++s)
         if (!p.sets[s].empty()) sets[s] = allocate_set(p.set_layouts[s]);
-    std::vector<VkWriteDescriptorSet> writes;
-    std::deque<VkDescriptorBufferInfo> buffers;  // (stable addresses for the writes)
-    std::deque<VkDescriptorImageInfo> images;
-    std::deque<VkBufferView> texels;
+    auto& writes = descriptor_writes_;
+    auto& buffers = descriptor_buffers_;
+    auto& images = descriptor_images_;
+    auto& texels = descriptor_texels_;
+    writes.clear(), buffers.clear(), images.clear(), texels.clear();
+
+    size_t buffer_count = 1;  // the shared support buffer
+    for (const ShaderStage& st : p.stages)
+        buffer_count += st.info->uniform_buffers.size() + st.info->storage_buffers.size();
+    const auto texel_count = static_cast<size_t>(std::ranges::count(uses, true, &TexUse::buffer));
+    // The writes point into these vectors. Reserve upper bounds before taking any addresses.
+    buffers.reserve(buffer_count);
+    images.reserve(uses.size() - texel_count);
+    texels.reserve(texel_count);
+    writes.reserve(buffer_count + uses.size());
     auto write_buffer = [&](uint32_t set, uint32_t binding, VkDescriptorType type, const Slice& sl, VkDeviceSize max) {
         if (set >= 4 || !sets[set]) return;
         const VkDeviceSize range = std::max<VkDeviceSize>(std::min<VkDeviceSize>((sl.size + 15) / 16 * 16, max), 16);
@@ -565,8 +596,15 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
         writes.push_back(w);
     }
     vkUpdateDescriptorSets(gpu_.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
-    for (uint32_t s = 0; s < 4; ++s)
-        if (sets[s]) vkCmdBindDescriptorSets(cur_->cmd, point, p.layout, s, 1, &sets[s], 0, nullptr);
+    for (uint32_t s = 0; s < sets.size();) {
+        if (!sets[s]) {
+            ++s;
+            continue;
+        }
+        const uint32_t first = s++;
+        while (s < sets.size() && sets[s]) ++s;
+        vkCmdBindDescriptorSets(cur_->cmd, point, p.layout, first, s - first, &sets[first], 0, nullptr);
+    }
 }
 
 // A buffer texture (Dim::Buffer: its texels at `memory`, `width` of them) as a view of its copy in the format the
@@ -595,19 +633,23 @@ VkBufferView Replayer::texel_view(const TexUse& u) {
     if (!size) return stand_in;
     const Slice s = copy_guest(d.memory, size);
     if (u.storage) write_back(s);
+    const auto key = std::pair{reinterpret_cast<uintptr_t>(s.data), f.vk};
+    auto [view, inserted] = cur_->buffer_views.try_emplace(key, VK_NULL_HANDLE);
+    if (!inserted) return view->second;
     auto ci = vk<VkBufferViewCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO);
     ci.buffer = s.buffer;
     ci.format = f.vk;
     ci.offset = s.offset;
     ci.range = size;
-    VkBufferView v = VK_NULL_HANDLE;
-    check(vkCreateBufferView(gpu_.device, &ci, nullptr, &v), "vkCreateBufferView");
-    cur_->buffer_views.push_back(v);
-    return v;
+    check(vkCreateBufferView(gpu_.device, &ci, nullptr, &view->second), "vkCreateBufferView");
+    return view->second;
 }
 
 // The translator's support buffer for a viewport of w x h.
 Slice Replayer::support_buffer(float w, float h, uint32_t alpha_test) {
+    const std::array key{std::bit_cast<uint32_t>(w), std::bit_cast<uint32_t>(h), alpha_test};
+    if (cur_->support.buffer && cur_->support_key == key) return cur_->support;
+
     static const auto defaults = nx::gpu::support_buffer_defaults();
     Slice s = upload_memory(nx::gpu::kSupportBufferSize, gpu_.properties.limits.minUniformBufferOffsetAlignment);
     std::memcpy(s.data, defaults.data(), defaults.size());
@@ -616,6 +658,8 @@ Slice Replayer::support_buffer(float w, float h, uint32_t alpha_test) {
     std::memcpy(s.data + nx::gpu::kSupportViewportInverse, inverse, sizeof inverse);
     std::memcpy(s.data + nx::gpu::kSupportViewportSize, size, sizeof size);
     s.size = nx::gpu::kSupportBufferSize;
+    cur_->support_key = key;
+    cur_->support = s;
     return s;
 }
 
@@ -873,7 +917,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     }
     const bool minus_w = inbox().depth_mode.load(std::memory_order_relaxed) == 0;
 
-    std::vector<TexUse> uses;
+    auto& uses = resolved_textures_;
     resolve_textures(*p, uses);
     prepare_textures(uses);
     if (!begin_pass()) return (++stats_[kNoTargets], "NoTargets");
@@ -948,7 +992,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     if (!pipeline) return (++stats_[kNoPipeline], "NoPipeline");
     ++stats_[kDrawn];
     const VkCommandBuffer cmd = cur_->cmd;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     // The alpha test (the fragment programs that have it read the word; 0 is ALWAYS, no test).
     const uint32_t alpha_test = nx::gpu::alpha_test_word(draw_.color.alpha_func, draw_.alpha_ref);
     bind_resources(*p, VK_PIPELINE_BIND_POINT_GRAPHICS, uses, support_buffer(v.w, v.h, alpha_test));
@@ -1062,30 +1106,32 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         vkCmdDrawIndexed(cmd, count, instances, 0, base_vertex, first_instance);
         return "drawn";
     }
-    std::vector<uint32_t> in(count);
-    for (uint32_t k = 0; k < count; ++k) {
-        uint32_t i = first + k;
-        if (indices) {
-            i = isize == 1 ? indices[k] : isize == 2 ? ld<uint16_t>(indices + 2 * k) : ld<uint32_t>(indices + 4 * k);
-            if (restart && i == draw_.restart.index) i = 0xFFFFFFFF;
-        }
-        in[k] = i;
-    }
-    std::vector<uint32_t> out;
+    const uint64_t converted = convert == Convert::quads ? uint64_t(count / 4) * 6
+                                                         : uint64_t(count) + (convert == Convert::line_loop);
+    if (!converted || converted > UINT32_MAX) return "nothing";
+    const Slice sl = upload_memory(converted * sizeof(uint32_t), alignof(uint32_t));
+    const auto index = [&](uint32_t k) -> uint32_t {
+        if (!indices) return first + k;
+        const uint8_t* source = indices + uint64_t(k) * isize;
+        const uint32_t i = isize == 1 ? *source : isize == 2 ? ld<uint16_t>(source) : ld<uint32_t>(source);
+        return restart && i == draw_.restart.index ? UINT32_MAX : i;
+    };
+    uint8_t* out = sl.data;
+    const auto emit = [&](uint32_t i) {
+        std::memcpy(out, &i, sizeof i);
+        out += sizeof i;
+    };
     if (convert == Convert::quads) {
-        for (uint32_t q = 0; q + 3 < count; q += 4)
-            out.insert(out.end(), {in[q], in[q + 1], in[q + 2], in[q], in[q + 2], in[q + 3]});
-    } else if (convert == Convert::line_loop) {
-        out = in;
-        out.push_back(in[0]);
+        for (uint32_t q = 0; q < count / 4; ++q) {
+            const uint32_t a = index(4 * q), b = index(4 * q + 1), c = index(4 * q + 2), d = index(4 * q + 3);
+            emit(a), emit(b), emit(c), emit(a), emit(c), emit(d);
+        }
     } else {
-        out = std::move(in);
+        for (uint32_t k = 0; k < count; ++k) emit(index(k));
+        if (convert == Convert::line_loop) emit(index(0));
     }
-    if (out.empty()) return "nothing";
-    Slice sl = upload_memory(out.size() * 4, 4);
-    std::memcpy(sl.data, out.data(), out.size() * 4);
     vkCmdBindIndexBuffer(cmd, sl.buffer, sl.offset, VK_INDEX_TYPE_UINT32);
-    vkCmdDrawIndexed(cmd, uint32_t(out.size()), instances, 0, indices ? base_vertex : 0, first_instance);
+    vkCmdDrawIndexed(cmd, static_cast<uint32_t>(converted), instances, 0, indices ? base_vertex : 0, first_instance);
     return "drawn";
 }
 
@@ -1094,12 +1140,12 @@ void Replayer::dispatch(uint32_t x, uint32_t y, uint32_t z) {
     Program* p = program(draw_.program);
     if (!p || !p->valid || !p->compute) return;
     end_pass();
-    std::vector<TexUse> uses;
+    auto& uses = resolved_textures_;
     resolve_textures(*p, uses);
     prepare_textures(uses);
     const VkPipeline pipeline = compute_pipeline(*p);
     if (!pipeline) return;
-    vkCmdBindPipeline(cur_->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     bind_resources(*p, VK_PIPELINE_BIND_POINT_COMPUTE, uses, support_buffer(1, 1));
     vkCmdDispatch(cur_->cmd, x, y, z);
     ++stats_[kDispatches];
@@ -1147,7 +1193,7 @@ void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBi
     ri.pColorAttachments = &ca;
     const VkCommandBuffer cmd = cur_->cmd;
     vkCmdBeginRendering(cmd, &ri);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     dyn_.invalidate();  // a pipeline with its own (fewer) dynamic states: the next draw sets them all
     const VkViewport vp{0, 0, float(extent.width), float(extent.height), 0, 1};
     vkCmdSetViewport(cmd, 0, 1, &vp);

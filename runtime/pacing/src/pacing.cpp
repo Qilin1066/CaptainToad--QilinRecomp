@@ -32,11 +32,13 @@ Rate reduced(Rate r) {
     if (!r.valid()) return {0, 0};
     // The schedules multiply a remainder below 6 * 10^10 * den (the Stepper's units) by num: num * den up to 10^8
     // keeps that in 64 bits. Every display rate in use is far below it (60000/1001, 143856/1000 is 17982/125).
+    constexpr uint64_t max_product = 100'000'000;
+    if ((r.den == 1 || r.num == 1) && uint64_t(r.num) * r.den <= max_product) return r;
     for (;;) {
         const uint32_t g = std::gcd(r.num, r.den);
         r.num /= g;
         r.den /= g;
-        if (uint64_t(r.num) * r.den <= 100'000'000ull) return r;
+        if (uint64_t(r.num) * r.den <= max_product) return r;
         r.num = std::max(1u, uint32_t((uint64_t(r.num) + 5) / 10));
         r.den = std::max(1u, uint32_t((uint64_t(r.den) + 5) / 10));
     }
@@ -59,6 +61,11 @@ uint64_t Ticker::within_cycle(uint64_t ticks) const {
     const uint64_t fraction = scaled_ticks % rate_.num;
     const uint64_t remainder = units_ / rate_.num * fraction + (units_ % rate_.num) * fraction / rate_.num;
     return bounded_add(whole, remainder);
+}
+
+uint64_t Ticker::deadline() const {
+    // The current index is already normalized, so it needs no whole-cycle division.
+    return rate_.valid() && units_ ? bounded_add(origin_, within_cycle(index_)) : origin_;
 }
 
 uint64_t Ticker::at(uint64_t k) const {
@@ -152,8 +159,11 @@ uint64_t PresentPacer::present(uint64_t now, Rate rate, int interval) {
     }
     // Late for its refresh: shown now, and the refreshes go on from it. (Waiting for the next one would halve the
     // frame rate of a host just short of the cap; what a frame shows comes from its steps, not from when it is.)
-    if (now > ticker_.deadline()) ticker_.start(now);
-    const uint64_t flip = ticker_.deadline();
+    uint64_t flip = ticker_.deadline();
+    if (now > flip) {
+        ticker_.start(now);
+        flip = now;
+    }
     ticker_.advance(uint64_t(std::max(1, interval)));
     return flip;
 }

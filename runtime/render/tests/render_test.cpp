@@ -45,7 +45,7 @@ constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000, kBac
                     kVolume = 0xD100, kLayers = 0xD200;
 constexpr uint32_t kRgba32f = 0x2e;  // vertex attributes
 constexpr ProgramId kFlat = 1, kTextured = 2, kFill = 3, kInst = 4, kFillBuffer = 5, kBuffer = 6, kSwap = 7,
-                    kCopies = 8, kCube = 9, kAlpha = 10;
+                    kCopies = 8, kCube = 9, kAlpha = 10, kBanks = 11;
 
 int failures = 0;
 
@@ -120,6 +120,21 @@ void check_texture_storage() {
     for (size_t i = 0; red && i < out.bytes.size(); i += 4)
         red &= out.bytes[i] == 255 && out.bytes[i + 1] == 0 && out.bytes[i + 2] == 0 && out.bytes[i + 3] == 255;
     expect(red, "both compressed levels decode into their planned byte ranges");
+
+    // Tight BC1 data can be decoded straight from guest storage, including the last array layer.
+    const std::array<uint8_t, 16> two_blocks{0, 0xF8, 0, 0, 0, 0, 0, 0, 0x1F, 0, 0, 0, 0, 0, 0, 0};
+    desc = {};
+    desc.dim = Dim::D2Array;
+    desc.width = desc.height = 4;
+    desc.depth = 2;
+    desc.stride = 8;
+    desc.memory = two_blocks.data();
+    desc.storage_size = two_blocks.size();
+    expect(linear_data(desc, format, out) && out.bytes.size() == 128 &&
+               out.bytes[0] == 255 && out.bytes[2] == 0 &&
+               out.bytes[64] == 0 && out.bytes[66] == 255 &&
+               out.regions.size() == 1 && out.regions[0].imageSubresource.layerCount == 2,
+           "tight compressed storage decodes both layers directly");
 }
 
 void check_timing() {
@@ -288,6 +303,22 @@ struct Vertices {
     uint64_t size() const { return data.size() * sizeof(float); }
 };
 
+PFN_vkCreateBufferView create_buffer_view;
+uint32_t buffer_views_created = 0;
+PFN_vkCmdBindPipeline bind_pipeline;
+uint32_t pipelines_bound = 0;
+
+VKAPI_ATTR void VKAPI_CALL count_pipeline_bind(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) {
+    ++pipelines_bound;
+    bind_pipeline(cmd, point, pipeline);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL count_buffer_view(VkDevice device, const VkBufferViewCreateInfo* info,
+                                               const VkAllocationCallbacks* allocation, VkBufferView* view) {
+    ++buffer_views_created;
+    return create_buffer_view(device, info, allocation, view);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL readback_out_of_memory(VkDevice, const VkMemoryAllocateInfo*,
                                                          const VkAllocationCallbacks*, VkDeviceMemory*) {
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -354,6 +385,16 @@ void test_scene_reprojection() {
 }  // namespace
 
 int main() {
+    using nx::render::detail::scaled_present_crop;
+    const Rect scaled_crop = scaled_present_crop({1, 1, 1, 1}, 4, 4, 6, 6);
+    expect(scaled_crop.x == 1 && scaled_crop.y == 1 && scaled_crop.w == 2 && scaled_crop.h == 2,
+           "present crop: scale both edges of a fractional crop");
+    const Rect clipped_crop = scaled_present_crop({3, 3, UINT32_MAX, UINT32_MAX}, 4, 4, 6, 6);
+    expect(clipped_crop.x == 4 && clipped_crop.y == 4 && clipped_crop.w == 2 && clipped_crop.h == 2,
+           "present crop: clip large dimensions before scaling");
+    const Rect small_crop = scaled_present_crop({1, 1, 1, 1}, 8, 8, 2, 2);
+    expect(small_crop.x == 0 && small_crop.y == 0 && small_crop.w == 1 && small_crop.h == 1,
+           "present crop: retain at least one pixel at reduced resolution");
     check_texture_storage();
     check_timing();
     if (failures) return 1;
@@ -448,6 +489,7 @@ int main() {
         CopyTexture{kTarget, kWindow, 0, 0, {0, 0, 32, 16}, {32, 16, 32, 16}, 0, 1, 0, 1, 0},
         CopyTexture{kTarget, kWindow, 0, 0, {0, 0, 8, 8}, {0, 0, 16, 16}, 0, 1, 0, 1, 0},  // 2x: the corner 8x8
         CopyTexture{kTarget, kWindow, 0, 0, {-4, 0, 8, 4}, {16, 0, 8, 4}, 0, 1, 0, 1, 0},  // clipped to 4 columns
+        CopyTexture{kTarget, kWindow, 0, 0, {0, 0, 4, 4}, {24, 0, 4, 4}, 0, 0, 0, 1, 0},  // empty layer range
     });
     present(kWindow);
     pump();
@@ -462,6 +504,7 @@ int main() {
                "blit: the corner doubled");
         expect(is(img, 16, 0, 255, 255, 0) && is(img, 19, 3, 255, 255, 0) && is(img, 20, 0, 0, 0, 0),
                "copy: negative source x clipped");
+        expect(is(img, 25, 1, 0, 0, 0), "copy: a layer range with zero depth leaves the destination alone");
     }
 
     // 3. Uploads: a 16x16 block-linear texture (blocks of 2 GOBs) and a pitch texture with padded rows, copied in.
@@ -610,6 +653,7 @@ int main() {
     v.quad(-1, -1, 0, 1, 0.3f, 0, 0, 1, 1);       // 20-23: left half, blue, z 0.3
     v.quad(-1, -1, 1, 1, 0.0f, 1, 1, 1, 1);       // 24-27: everything, white
     v.quad(-1, 0.5f, -0.5f, 1, 0.0f, 0, 1, 1, 1); // 28-31: bottom left 16x8, cyan
+    v.quad(-0.5f, -0.5f, 0.5f, 0.5f, 0.0f, 1, 1, 1, 1);  // 32-35: line loop
     const uint8_t indices[] = {4, 5, 6, 4, 6, 7};
     alignas(16) float tint[4] = {1, 1, 1, 1};
     const float yellow[4] = {1, 1, 0, 1};
@@ -651,6 +695,47 @@ int main() {
         expect(is(img, 32, 0, 0, 255, 0) && is(img, 63, 15, 0, 255, 0), "draw: indexed 8-bit triangles, top right");
         expect(is(img, 32, 16, 0, 51, 128) && is(img, 63, 31, 0, 51, 128), "draw: blended blue over dark green");
     }
+
+    run(with_setup({ClearColor{0, {0, 0, 0, 1}, 0xF}, Draw{2, 32, 4, 0, 1}}));
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        bool left_edge = false;
+        for (uint32_t x = 15; x <= 17; ++x) left_edge |= is(img, x, 16, 255, 255, 255);
+        expect(left_edge && is(img, 32, 16, 0, 0, 0), "draw: line loop closes its left edge without filling");
+    }
+
+    static const nx::gpu::UniformBuffer kBanksUniforms[] = {{0, 19, 0, 0}, {0, 21, 2, 0}};
+    static const nx::gpu::ShaderInfo banks_fs = [] {
+        auto i = info(nx::gpu::Stage::fragment, kBanksFrag);
+        i.uniform_buffers = kBanksUniforms;
+        return i;
+    }();
+    const ShaderStage banks[] = {{&flat_vs, nullptr}, {&banks_fs, nullptr}};
+    create_program(kBanks, banks);
+    std::array<uint8_t, 128> storage{};
+    run(with_setup({
+        BindProgram{kBanks},
+        BindStorageBuffer{nx::gpu::Stage::fragment, 0, storage.data(), 42},
+        BindTexture{nx::gpu::Stage::fragment, 0, 17},
+        SetScissor{{0, 0, kW / 2, kH}},
+        Draw{7, 24, 4, 0, 1},
+        BindStorageBuffer{nx::gpu::Stage::fragment, 0, storage.data(), 98},
+        BindTexture{nx::gpu::Stage::fragment, 0, 211},
+        SetScissor{{int32_t(kW / 2), 0, kW / 2, kH}},
+        Draw{7, 24, 4, 0, 1},
+    }));
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 8, 8, 42, 17, 0) && is(img, 48, 8, 98, 211, 0),
+               "draw: changing a binding preserves each draw's generated uniform banks");
+    }
+    destroy_program(kBanks);
 
     // 8. A depth test (less, against 1.0): red at z 0.5 everywhere, green at 0.7 rejected, blue at 0.3 on the left.
     //    Then the tint changed inline (UpdateUniformBuffer) and a white quad drawn through a scissor: yellow there
@@ -953,18 +1038,25 @@ int main() {
     const ShaderStage buffer[] = {{&flat_vs, nullptr}, {&buffer_fs, nullptr}};
     create_program(kFillBuffer, fill_buffer);
     create_program(kBuffer, buffer);
+    bind_pipeline = vkCmdBindPipeline;
+    vkCmdBindPipeline = count_pipeline_bind;
     run({
         BindProgram{kFillBuffer},
         SetTexturePool{1},
         BindImage{nx::gpu::Stage::compute, 0, 9},
         Dispatch{1, 1, 1},
+        Dispatch{1, 1, 1},
     });
     pump();
     finish();
+    expect(pipelines_bound == 1, "dispatch: both dispatches reuse one pipeline bind");
+    pipelines_bound = 0;
     {
         const uint8_t want[16] = {255, 0, 0, 255, 255, 255, 0, 255, 0, 255, 255, 255, 255, 0, 255, 255};
         expect(std::memcmp(texel_memory.data(), want, 16) == 0, "write-back: the image buffer's texels in memory");
     }
+    create_buffer_view = vkCreateBufferView;
+    vkCreateBufferView = count_buffer_view;
     run({
         SetRenderTargets{{kWindow}, 0, {}},
         SetScissor{whole()},
@@ -975,7 +1067,13 @@ int main() {
         SetVertexAttribs{{{kRgba32f, 0, 0}, {kRgba32f, 0, 16}}},
         SetVertexStreams{{{32, 0}}},
         Draw{7, 12, 4, 0, 1},
+        Draw{7, 12, 4, 0, 1},
     });
+    pump();
+    vkCreateBufferView = create_buffer_view;
+    vkCmdBindPipeline = bind_pipeline;
+    expect(pipelines_bound == 1, "draw: both draws reuse one pipeline bind");
+    expect(buffer_views_created == 1, "buffer texture: both draws reuse one view");
     present(kWindow);
     pump();
     finish();

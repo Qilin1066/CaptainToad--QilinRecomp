@@ -51,6 +51,7 @@ private:
     // A pass's images at this size: false where the graphics memory for them can't be had (the pass is left out).
     bool make_images(std::span<Image> images, uint32_t w, uint32_t h, VkImageUsageFlags usage, const char* pass);
     Image smaa_images_[3];
+    float smaa_metrics_[4] = {};
     Image area_, search_;  // its lookup tables
     Buffer tables_;        // until they're uploaded (the first record)
     bool tables_uploaded_ = false;
@@ -60,11 +61,12 @@ private:
     VkPipeline fsr_pipelines_[2] = {};
     VkDescriptorSet fsr_sets_[2] = {};
     Image fsr_images_[2];
+    uint32_t fsr_input_width_ = 0, fsr_input_height_ = 0;
+    float fsr_sharpness_ = 0;
+    uint32_t fsr_push_[2][20] = {};
     // The next record().
     uint64_t too_big_ = UINT64_MAX;  // pixels: images this large or larger could not be had, and aren't asked for again
     bool smaa_ = false, fsr_ = false;
-    uint32_t w_ = 0, h_ = 0;
-    float sharpness_ = 0.8f;
 };
 
 }  // namespace qilin::host

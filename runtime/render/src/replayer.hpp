@@ -251,6 +251,8 @@ struct TexUse {
 struct Frame {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    VkPipeline graphics_pipeline = VK_NULL_HANDLE;
+    VkPipeline compute_pipeline = VK_NULL_HANDLE;
     bool pending = false;  // submitted, fence not yet seen
     uint64_t ticket = 0;   // the inbox items done once it completes
     // Readback buffers, and those of the slot's last use kept for reuse (making and freeing memory costs the driver
@@ -274,6 +276,14 @@ struct Frame {
     std::vector<VkDescriptorPool> pools;
     size_t pool = 0;
     std::unordered_map<uint64_t, Slice> copied;  // guest range -> its copy this frame
+    std::array<uint32_t, 3> support_key{};  // viewport dimensions and alpha test word
+    Slice support;                         // the last immutable support buffer in this frame
+    struct StorageUniform {
+        uint32_t base = 0;
+        Slice slice;
+    };
+    std::array<StorageUniform, 6> storage_uniforms{};
+    std::array<Slice, 6> texture_uniforms{};
     // Copies the shaders write (storage buffers, image buffers): back into guest memory once the GPU is done.
     struct WriteBack {
         uint8_t* guest;
@@ -298,7 +308,8 @@ struct Frame {
         uint32_t stride;           // pitch linear: bytes per row in guest memory; 0: block linear
     };
     std::vector<TargetBack> target_backs;
-    std::vector<VkBufferView> buffer_views;  // buffer textures' views, destroyed with the frame
+    // Buffer texture views by immutable upload address and format. Destroyed before reusing uploads.
+    std::map<std::pair<uintptr_t, VkFormat>, VkBufferView> buffer_views;
 };
 
 // Texture descriptions outlive an attachment (detach, attach again): main thread only.
@@ -354,6 +365,7 @@ public:
 private:
     // Frames (renderer.cpp)
     void begin_frame();
+    void bind_pipeline(VkPipelineBindPoint point, VkPipeline pipeline);
     void submit_frame(uint64_t ticket);
     void mark_written(TextureId id, Texture& t);  // a CPU-visible texture to copy back at the frame's end
     void copy_back_targets();
@@ -478,6 +490,12 @@ private:
     SetViewport viewport_{0, 0, 0, 0};
     bool viewport_set_ = false;
     DrawState draw_;
+    // Scratch reused by draws and dispatches. The driver consumes these during descriptor updates.
+    std::vector<TexUse> resolved_textures_;
+    std::vector<VkWriteDescriptorSet> descriptor_writes_;
+    std::vector<VkDescriptorBufferInfo> descriptor_buffers_;
+    std::vector<VkDescriptorImageInfo> descriptor_images_;
+    std::vector<VkBufferView> descriptor_texels_;
     std::array<uint64_t, kStatCount> stats_{};
     bool stats_on_ = false;
     bool trace_on_ = false;  // TOAD_RENDER_TRACE

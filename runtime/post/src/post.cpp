@@ -25,6 +25,7 @@ T vk(VkStructureType type) {
 struct Push {
     float a[2];    // FXAA: 1 / the size; the area filter: source pixels per output pixel
     int32_t b[2];  // the area filter: the source's size
+    uint32_t whole;  // each output pixel covers a whole number of source texels
 };
 
 VkShaderModule make_module(VkDevice device, const uint32_t* words, size_t bytes) {
@@ -92,10 +93,6 @@ Post::Post(const qilin::host::Gpu& gpu) : gpu_(gpu) {
     pci.pushConstantRangeCount = 1;
     pci.pPushConstantRanges = &pr;
     check(vkCreatePipelineLayout(dev, &pci, nullptr, &layout_), "vkCreatePipelineLayout");
-
-    vert_ = make_module(dev, kFullscreenVert, sizeof kFullscreenVert);
-    frag_[kFxaa] = make_module(dev, kFxaaFrag, sizeof kFxaaFrag);
-    frag_[kArea] = make_module(dev, kAreaFrag, sizeof kAreaFrag);
 }
 
 Post::~Post() {
@@ -220,6 +217,11 @@ void Post::destroy_target(Target& t) {
 VkPipeline Post::pipeline(Pass pass, VkFormat format) {
     const auto key = std::make_pair(uint32_t(pass), format);
     if (auto it = pipelines_.find(key); it != pipelines_.end()) return it->second;
+    if (!vert_) vert_ = make_module(gpu_.device, kFullscreenVert, sizeof kFullscreenVert);
+    if (!frag_[pass]) {
+        if (pass == kFxaa) frag_[pass] = make_module(gpu_.device, kFxaaFrag, sizeof kFxaaFrag);
+        else frag_[pass] = make_module(gpu_.device, kAreaFrag, sizeof kAreaFrag);
+    }
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -293,6 +295,7 @@ void Post::draw(VkCommandBuffer cmd, Pass pass, VkDescriptorSet source, Size sou
     } else {
         p.a[0] = float(source_size.width) / float(out.width), p.a[1] = float(source_size.height) / float(out.height);
         p.b[0] = int32_t(source_size.width), p.b[1] = int32_t(source_size.height);
+        p.whole = source_size.width % out.width == 0 && source_size.height % out.height == 0;
     }
     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
     vkCmdDraw(cmd, 3, 1, 0, 0);

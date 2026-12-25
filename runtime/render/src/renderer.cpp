@@ -16,6 +16,7 @@
 // format: the display shows the stored values) and hands that to Display::present_image, which keeps it until the
 // next present: the game may draw into its window texture again at once.
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -88,8 +90,25 @@ VkSampleCountFlagBits sample_bits(uint32_t samples) {
     }
 }
 
-// Asked of the driver once per device and format (the draws ask for their targets' and attributes' formats).
+// The core formats cover the usual targets and vertex attributes. Retain a stable
+// entry for the first device in each slot and use the map for aliases on other
+// devices and for the sparse, high-numbered extension formats.
 const VkFormatProperties& format_properties(VkPhysicalDevice physical, VkFormat format) {
+    struct Entry {
+        VkPhysicalDevice device = VK_NULL_HANDLE;
+        VkFormatProperties properties{};
+    };
+    thread_local std::array<Entry, VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1> core;
+    const auto index = static_cast<size_t>(format);
+    if (physical && index < core.size()) {
+        auto& entry = core[index];
+        if (entry.device == physical) return entry.properties;
+        if (!entry.device) {
+            vkGetPhysicalDeviceFormatProperties(physical, format, &entry.properties);
+            entry.device = physical;
+            return entry.properties;
+        }
+    }
     thread_local std::map<std::pair<VkPhysicalDevice, VkFormat>, VkFormatProperties> known;
     const auto [it, added] = known.try_emplace({physical, format});
     if (added) vkGetPhysicalDeviceFormatProperties(physical, format, &it->second);
@@ -318,9 +337,21 @@ void Replayer::begin_frame() {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(f.cmd, &bi), "vkBeginCommandBuffer");
     timing_->begin(f.cmd, size_t(&f - frames_.data()), presents_seen_ + 1);
+    f.graphics_pipeline = VK_NULL_HANDLE;
+    f.compute_pipeline = VK_NULL_HANDLE;
+    f.support = {};
+    f.storage_uniforms = {};
+    f.texture_uniforms = {};
     cur_ = &f;
     dyn_.invalidate();  // a new command buffer holds no dynamic state
     if (!builtins_made_) make_builtins();
+}
+
+void Replayer::bind_pipeline(VkPipelineBindPoint point, VkPipeline pipeline) {
+    VkPipeline& bound = point == VK_PIPELINE_BIND_POINT_GRAPHICS ? cur_->graphics_pipeline : cur_->compute_pipeline;
+    if (bound == pipeline) return;
+    vkCmdBindPipeline(cur_->cmd, point, pipeline);
+    bound = pipeline;
 }
 
 void Replayer::mark_written(TextureId id, Texture& t) {
@@ -422,7 +453,7 @@ void Replayer::reap(Frame& f) {
             nx::gpu::swizzle({b.data, size_t(row * b.surface.height)}, {b.guest, size_t(b.guest_size)}, b.surface);
     }
     f.target_backs.clear();
-    for (VkBufferView v : f.buffer_views) vkDestroyBufferView(gpu_.device, v, nullptr);
+    for (const auto& entry : f.buffer_views) vkDestroyBufferView(gpu_.device, entry.second, nullptr);
     f.buffer_views.clear();
     // Kept for the slot's next use; what that use did not take goes.
     for (PoolBuffer& b : f.staging_spare) memory_->destroy(b);
@@ -1083,6 +1114,8 @@ void Replayer::apply_fsr3(const SceneCapture& scene, Texture& color, Texture& de
     const qilin::host::Fsr3UpscaleInput input{color_view, depth_view, camera_motion_.view, fsr3_output_.view,
                                              z.width, z.height, w, h, jitter_x_, jitter_y_,
                                              timing.milliseconds, scene.near_plane, scene.far_plane, scene.fov_y, reset, true};
+    // The backend records its own compute pipeline binds into this command buffer.
+    cur_->compute_pipeline = VK_NULL_HANDLE;
     if (qilin::host::fsr3_upscale_record(cur_->cmd, input)) {
         barrier(fsr3_output_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         GpuImage& dst = resize ? fsr3_composite_ : src;
@@ -1152,7 +1185,7 @@ void Replayer::refine_scene_motion(GpuImage& color, VkImageView color_view, bool
         }
         vkUpdateDescriptorSets(gpu_.device, uint32_t(std::size(writes)), writes, 0, nullptr);
         const float jitter[] = {fsr3_dx_ - jitter_x_, fsr3_dy_ - jitter_y_};
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, object_motion_pipeline_);
+        bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, object_motion_pipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, object_motion_layout_, 0, 1, &set, 0, nullptr);
         vkCmdPushConstants(cmd, object_motion_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof jitter, jitter);
         vkCmdDispatch(cmd, (color.width + 7) / 8, (color.height + 7) / 8, 1);
@@ -1308,7 +1341,7 @@ bool Replayer::record_camera_motion(Texture& depth, const float* reprojection) {
         push.valid = 1;
     }
     const VkCommandBuffer cmd = cur_->cmd;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, camera_motion_pipeline_);
+    bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, camera_motion_pipeline_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, camera_motion_layout_, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cmd, camera_motion_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
     vkCmdDispatch(cmd, (source.width + 7) / 8, (source.height + 7) / 8, 1);
@@ -1505,6 +1538,7 @@ void Replayer::copy(const CopyTexture& c) {
     const uint32_t s_count = z_extent(si, sl), d_count = z_extent(di, dl);
     if (c.src_z >= s_count || c.dst_z >= d_count) return;
     const uint32_t zn = std::min({c.src_depth, c.dst_depth, s_count - c.src_z, d_count - c.dst_z});
+    if (!zn) return;
     const bool s3d = si.type == VK_IMAGE_TYPE_3D, d3d = di.type == VK_IMAGE_TYPE_3D;
     const bool same = &si == &di;
     if (same && sl == dl && ranges_meet(sx, sw, dx, dw) && ranges_meet(sy, sh, dy, dh) &&
@@ -1512,6 +1546,23 @@ void Replayer::copy(const CopyTexture& c) {
         note(failed, 10, "an overlapping copy within one texture: dropped");
         return;
     }
+    // A resolve is colour only. For blits, use the actual Vulkan formats in case
+    // either image fell back to a different format at allocation time.
+    const bool resolve = si.samples != VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT &&
+                         si.format == di.format && same_size && si.aspect == VK_IMAGE_ASPECT_COLOR_BIT;
+    const bool direct = si.format == di.format && si.samples == di.samples && same_size;
+    const bool blit = !resolve && !direct && si.samples == VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT &&
+                      si.aspect == di.aspect && (si.aspect == VK_IMAGE_ASPECT_COLOR_BIT || si.format == di.format) &&
+                      (si.format == di.format || numeric_of(si.format) == numeric_of(di.format)) &&
+                      (optimal_features(gpu_, si.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                      (optimal_features(gpu_, di.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT);
+    if (!resolve && !direct && !blit) {
+        note(failed, 10, "copy NVN format 0x%x -> 0x%x (%lldx%lld -> %lldx%lld): not replayed", s->desc.nvn_format,
+             d->desc.nvn_format, static_cast<long long>(sw), static_cast<long long>(sh), static_cast<long long>(dw),
+             static_cast<long long>(dh));
+        return;
+    }
+
     const VkImageLayout slay = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     const VkImageLayout dlay = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     barrier(si, slay);
@@ -1521,27 +1572,19 @@ void Replayer::copy(const CopyTexture& c) {
         ds{di.aspect, dl, d3d ? 0 : c.dst_z, d3d ? 1 : zn};
     const int32_t sz = s3d ? int32_t(c.src_z) : 0, dz = d3d ? int32_t(c.dst_z) : 0;
     const uint32_t ze = s3d || d3d ? zn : 1;
-    // (A resolve is of colour only: a multisampled depth or stencil copy isn't one, VUID-vkCmdResolveImage-srcImage-06762.)
-    if (si.samples != VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT && si.format == di.format &&
-        same_size && si.aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+    if (resolve) {
         VkImageResolve r{};
         r.srcSubresource = ss, r.dstSubresource = ds;
         r.srcOffset = {sx, sy, sz}, r.dstOffset = {dx, dy, dz};
         r.extent = {uint32_t(std::min(sw, dw)), uint32_t(std::min(sh, dh)), ze};
         vkCmdResolveImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &r);
-    } else if (si.format == di.format && si.samples == di.samples && same_size) {
+    } else if (direct) {
         VkImageCopy r{};
         r.srcSubresource = ss, r.dstSubresource = ds;
         r.srcOffset = {sx, sy, sz}, r.dstOffset = {dx, dy, dz};
         r.extent = {uint32_t(std::min(sw, dw)), uint32_t(std::min(sh, dh)), ze};
         vkCmdCopyImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &r);
-    } else if (si.samples == VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT && si.aspect == di.aspect &&
-               (si.aspect == VK_IMAGE_ASPECT_COLOR_BIT || si.format == di.format) &&
-               // A blit converts within a numeric class only (integer to float is VUID-vkCmdBlitImage-srcImage-00229).
-               (si.format == di.format ||
-                host_format(s->desc.nvn_format).numeric == host_format(d->desc.nvn_format).numeric) &&
-               (optimal_features(gpu_, si.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
-               (optimal_features(gpu_, di.format) & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+    } else {
         VkImageBlit b{};
         b.srcSubresource = ss, b.dstSubresource = ds;
         b.srcOffsets[0] = {sx, sy, sz}, b.srcOffsets[1] = {sx + int32_t(sw), sy + int32_t(sh), sz + int32_t(ze)};
@@ -1550,11 +1593,6 @@ void Replayer::copy(const CopyTexture& c) {
         const bool linear = (c.flags & 1) && !same_size && si.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
                             (optimal_features(gpu_, si.format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
         vkCmdBlitImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
-    } else {
-        note(failed, 10, "copy NVN format 0x%x -> 0x%x (%lldx%lld -> %lldx%lld): not replayed", s->desc.nvn_format,
-             d->desc.nvn_format, static_cast<long long>(sw), static_cast<long long>(sh), static_cast<long long>(dw),
-             static_cast<long long>(dh));
-        return;
     }
     d->drawn = true;
     if (dl == 0) mark_written(c.dst, *d);
@@ -1568,6 +1606,23 @@ static VkFormat shown_format(VkFormat f) {
         case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
         default: return f;
     }
+}
+
+Rect scaled_present_crop(Rect crop, uint32_t guest_width, uint32_t guest_height,
+                         uint32_t image_width, uint32_t image_height) {
+    if (!crop.w || !crop.h || crop.x < 0 || crop.y < 0 ||
+        uint32_t(crop.x) >= guest_width || uint32_t(crop.y) >= guest_height)
+        return {0, 0, image_width, image_height};
+
+    const auto scale_axis = [](uint32_t offset, uint32_t length, uint32_t guest, uint32_t image) {
+        const uint32_t end = offset + std::min(length, guest - offset);
+        const uint32_t start_px = uint32_t(uint64_t(offset) * image / guest);
+        const uint32_t end_px = uint32_t(uint64_t(end) * image / guest);
+        return std::pair{int32_t(start_px), std::max(1u, end_px - start_px)};
+    };
+    const auto [x, w] = scale_axis(uint32_t(crop.x), crop.w, guest_width, image_width);
+    const auto [y, h] = scale_axis(uint32_t(crop.y), crop.h, guest_height, image_height);
+    return {x, y, w, h};
 }
 
 bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop) {
@@ -1592,16 +1647,7 @@ bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop) 
     const VkFormat format = shown_format(src.format);
     // The window's crop (nvnWindowSetCrop), in the game's pixels (the image may be drawn larger: scaled to it) and
     // kept inside the texture: what is shown. None, or nothing left of it: all of it.
-    uint32_t cx = 0, cy = 0, cw = src.width, ch = src.height;
-    const TextureDesc& desc = t->desc;
-    if (crop.w && crop.h && crop.x >= 0 && crop.y >= 0 && desc.width && desc.height &&
-        uint32_t(crop.x) < desc.width && uint32_t(crop.y) < desc.height &&
-        (crop.x || crop.y || crop.w < desc.width || crop.h < desc.height)) {
-        const auto scale = [](uint32_t v, uint32_t to, uint32_t from) { return uint32_t(uint64_t(v) * to / from); };
-        cx = scale(uint32_t(crop.x), src.width, desc.width), cy = scale(uint32_t(crop.y), src.height, desc.height);
-        cw = std::max(1u, std::min(scale(crop.w, src.width, desc.width), src.width - cx));
-        ch = std::max(1u, std::min(scale(crop.h, src.height, desc.height), src.height - cy));
-    }
+    const auto [cx, cy, cw, ch] = scaled_present_crop(crop, t->desc.width, t->desc.height, src.width, src.height);
     if (!dst || dst.width != cw || dst.height != ch || dst.format != format) {
         retire(dst);  // (not the one shown now: that's the other)
         dst = make_image(format, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, cw, ch, 1, 1, 1, false);
@@ -1616,7 +1662,7 @@ bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop) 
     barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageCopy r{};
     r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    r.srcOffset = {int32_t(cx), int32_t(cy), 0};
+    r.srcOffset = {cx, cy, 0};
     r.extent = {cw, ch, 1};
     if (src.samples == VK_SAMPLE_COUNT_1_BIT) {
         vkCmdCopyImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,

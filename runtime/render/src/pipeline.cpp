@@ -194,15 +194,8 @@ VkSampler Replayer::sampler(const SamplerDesc& d) {
     const bool reads_border = ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
                               ci.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
                               ci.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    const bool custom_room = reads_border && gpu_.custom_border_color &&
-                             custom_border_samplers_.size() < gpu_.max_custom_border_samplers;
-    ci.borderColor = border_color(d.border, custom_room);
-    auto custom = vk<VkSamplerCustomBorderColorCreateInfoEXT>(VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT);
-    const bool is_custom = ci.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
-    if (is_custom) {
-        for (int k = 0; k < 4; ++k) custom.customBorderColor.float32[k] = d.border[k];
-        custom.format = VK_FORMAT_UNDEFINED;  // (customBorderColorWithoutFormat)
-    }
+    ci.borderColor = reads_border ? border_color(d.border, gpu_.custom_border_color)
+                                   : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     // NVN's MIN and MAX reductions (min-max depth pyramids, for one): the texels' minimum or maximum, not their
     // weighted average, which every sampler used to give.
     auto reduction = vk<VkSamplerReductionModeCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO);
@@ -211,9 +204,23 @@ VkSampler Replayer::sampler(const SamplerDesc& d) {
         reduction.reductionMode = d.reduction == 1 ? VK_SAMPLER_REDUCTION_MODE_MIN : VK_SAMPLER_REDUCTION_MODE_MAX;
         ci.pNext = &reduction;
     }
-    if (is_custom) custom.pNext = ci.pNext, ci.pNext = &custom;
-    const auto key = SamplerCache::key(ci, uint32_t(reduction.reductionMode), is_custom ? d.border : nullptr);
+    bool is_custom = ci.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+    auto key = SamplerCache::key(ci, uint32_t(reduction.reductionMode), is_custom ? d.border : nullptr);
     if (const VkSampler found = samplers_.find(key)) return found;
+    // Only new custom samplers consume another slot. Reuse a cached custom colour even at the device's limit.
+    if (is_custom && custom_border_samplers_.size() >= gpu_.max_custom_border_samplers) {
+        is_custom = false;
+        ci.borderColor = border_color(d.border, false);
+        key = SamplerCache::key(ci, uint32_t(reduction.reductionMode));
+        if (const VkSampler found = samplers_.find(key)) return found;
+    }
+    auto custom = vk<VkSamplerCustomBorderColorCreateInfoEXT>(VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT);
+    if (is_custom) {
+        for (int k = 0; k < 4; ++k) custom.customBorderColor.float32[k] = d.border[k];
+        custom.format = VK_FORMAT_UNDEFINED;  // (customBorderColorWithoutFormat)
+        custom.pNext = ci.pNext;
+        ci.pNext = &custom;
+    }
     VkSampler s = VK_NULL_HANDLE;
     check(vkCreateSampler(gpu_.device, &ci, nullptr, &s), "vkCreateSampler");
     if (is_custom) custom_border_samplers_.insert(s);

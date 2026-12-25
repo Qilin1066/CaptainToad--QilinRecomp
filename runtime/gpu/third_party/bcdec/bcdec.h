@@ -138,7 +138,8 @@ static unsigned long long bcdec__getu64le(const void* s) {
     return l | (h << 32);
 }
 
-static void bcdec__color_block(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int onlyOpaqueMode) {
+/* Qilin: choose the index 3 value separately from whether to force four-color interpolation. */
+static void bcdec__color_block(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int onlyOpaqueMode, unsigned int threeColorBlack) {
     unsigned short c0, c1;
     unsigned int refColors[4]; /* 0xAABBGGRR */
     unsigned char* dstColors;
@@ -189,7 +190,7 @@ static void bcdec__color_block(const void* compressedBlock, void* decompressedBl
         b = ((b0 + b1) * 1053 +  125) >>  8;
         refColors[2] = 0xFF000000 | (b << 16) | (g << 8) | r;
 
-        refColors[3] = 0x00000000;
+        refColors[3] = threeColorBlack;
     }
 
     colorIndices = bcdec__getu32le((const unsigned char*)compressedBlock + 4);
@@ -420,16 +421,16 @@ static int bcdec__bitstream_read_bits_r(bcdec__bitstream_t* bstream, int numBits
 
 
 BCDECDEF void bcdec_bc1(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
-    bcdec__color_block(compressedBlock, decompressedBlock, destinationPitch, 0);
+    bcdec__color_block(compressedBlock, decompressedBlock, destinationPitch, 0, 0);
 }
 
 BCDECDEF void bcdec_bc2(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
-    bcdec__color_block(((char*)compressedBlock) + 8, decompressedBlock, destinationPitch, 1);
+    bcdec__color_block(((char*)compressedBlock) + 8, decompressedBlock, destinationPitch, 1, 0);
     bcdec__sharp_alpha_block(compressedBlock, ((char*)decompressedBlock) + 3, destinationPitch);
 }
 
 BCDECDEF void bcdec_bc3(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
-    bcdec__color_block(((char*)compressedBlock) + 8, decompressedBlock, destinationPitch, 1);
+    bcdec__color_block(((char*)compressedBlock) + 8, decompressedBlock, destinationPitch, 1, 0);
     bcdec__smooth_alpha_block(compressedBlock, ((char*)decompressedBlock) + 3, destinationPitch, 4);
 }
 

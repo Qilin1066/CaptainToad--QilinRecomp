@@ -44,6 +44,16 @@ int main() {
     CHECK(t[16 * 3 + 3] == 0);
     auto o = decode(BcFormat::bc1, bc1_block(true), 4, 4);
     CHECK(o[16 * 3] == 0 && o[16 * 3 + 2] == 0 && o[16 * 3 + 3] == 255);
+    auto mixed = bc1_block(true);
+    mixed[4] = 0xC3;  // the first and last texels in the row select black
+    mixed[5] = 0x30;  // only the third texel selects black
+    const auto mixed_alpha = decode(BcFormat::bc1_alpha, mixed, 4, 4);
+    const auto mixed_opaque = decode(BcFormat::bc1, mixed, 4, 4);
+    CHECK(!mixed_alpha[3] && !mixed_alpha[15] && !mixed_alpha[16 + 11]);
+    for (size_t i = 0; i < 16; ++i) {
+        CHECK(std::memcmp(mixed_alpha.data() + i * 4, mixed_opaque.data() + i * 4, 3) == 0);
+        CHECK(mixed_opaque[i * 4 + 3] == 255);
+    }
 
     // BC2: explicit 4-bit alpha (0x0..0xF per texel) over the BC1 colour block.
     std::vector<uint8_t> bc2(16);

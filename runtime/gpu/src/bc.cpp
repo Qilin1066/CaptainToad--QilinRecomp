@@ -10,6 +10,8 @@
 #define BCDEC_BC4BC5_PRECISE
 #include "bcdec.h"
 
+extern "C" void qilin_bcdec_bc1_rgb(const void* block, void* output, int pitch);
+
 namespace nx::gpu {
 
 uint32_t bc_block_bytes(BcFormat f) {
@@ -31,12 +33,7 @@ namespace {
 // One block into 16 texels of `out_bytes` each, rows of 4.
 void decode_block(BcFormat f, const uint8_t* b, uint8_t* out, int pitch) {
     switch (f) {
-        case BcFormat::bc1:
-            bcdec_bc1(b, out, pitch);
-            // BC1 without alpha: index 3 is black, opaque.
-            for (size_t y = 0; y < 4; ++y)
-                for (size_t x = 0; x < 4; ++x) out[y * size_t(pitch) + 4 * x + 3] = 0xFF;
-            break;
+        case BcFormat::bc1: qilin_bcdec_bc1_rgb(b, out, pitch); break;
         case BcFormat::bc1_alpha: bcdec_bc1(b, out, pitch); break;
         case BcFormat::bc2: bcdec_bc2(b, out, pitch); break;
         case BcFormat::bc3: bcdec_bc3(b, out, pitch); break;

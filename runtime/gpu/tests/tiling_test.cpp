@@ -113,6 +113,10 @@ void check_layouts() {
     CHECK(default_block_height_log2(4096) == 4);  // at most 16 GOBs
     CHECK(mip_block_log2(64, 8, 4) == 3);
     CHECK(mip_block_log2(1, 8, 4) == 0);
+    CHECK(mip_block_log2(65, 8, 5) == 4);
+    CHECK(mip_block_log2(0, 0, 5) == 0);
+    CHECK(mip_block_log2(UINT32_MAX, 1, UINT32_MAX) == 5);
+    CHECK(mip_block_log2(UINT32_MAX, 1, 2) == 2);
 
     // A mip chain of 3 levels, 2 layers: levels back to back, layers one aligned chain apart.
     TextureDesc t;
