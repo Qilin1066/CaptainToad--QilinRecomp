@@ -572,6 +572,9 @@ int main() {
     //    sleeping in pump_wait while there's nothing to do.
     create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
     const uint64_t before = presented();
+    // Grow the producer batch before the first drain. Its final state must still win after the swap.
+    for (unsigned i = 0; i < 256; ++i) run({SetScissor{{0, 0, 1, 1}}});
+    run({SetScissor{whole()}});
     set_frames_ahead(1);  // low latency: a present waits until the one before it is replayed
     std::atomic<bool> game_done{false};
     std::thread game([&] {

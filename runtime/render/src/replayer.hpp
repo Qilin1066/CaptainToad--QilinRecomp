@@ -5,7 +5,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -107,7 +106,8 @@ using Work = std::variant<CreateWork, DestroyWork, WrittenWork, SubmitWork, Pres
 struct Inbox {
     std::mutex mutex;
     std::condition_variable done;
-    std::deque<Work> work;
+    std::vector<Work> work;
+    void enqueue(Work&& item);  // mutex held by the caller
     uint64_t queued = 0;     // work items handed over so far (each item's number is its place in this count)
     uint64_t completed = 0;  // the items up to this one are replayed and done on the GPU
     uint32_t waiting = 0;    // threads in finish()
@@ -468,6 +468,7 @@ private:
     std::array<Frame, 3> frames_{};
     uint32_t next_frame_ = 0;
     Frame* cur_ = nullptr;
+    std::vector<Work> replay_work_;  // the empty batch returned to the producers on the next drain
     // The open command buffer: the last work item replayed into it since it was submitted (0: none), since when, and
     // the last item submitted.
     uint64_t open_work_ = 0, open_since_ = 0, cur_ticket_ = 0;
