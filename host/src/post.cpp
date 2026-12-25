@@ -245,7 +245,7 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     if (!source || !w || !h) return r;
     const Gpu& gpu = *gpu_;
     fsr = fsr && fsr_upscales(w, h, out_w, out_h);
-    smaa_ = smaa, fsr_ = fsr, w_ = w, h_ = h, sharpness_ = sharpness;
+    smaa_ = smaa, fsr_ = fsr;
     if (!smaa && !fsr) return r;
     make_shared();
     ImageWrites writes;
@@ -261,6 +261,10 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
         writes.add(smaa_sets_[0], 0, linear_, source);
         writes.add(smaa_sets_[2], 0, linear_, source);
         if (resize) {
+            smaa_metrics_[0] = 1.0f / float(w);
+            smaa_metrics_[1] = 1.0f / float(h);
+            smaa_metrics_[2] = float(w);
+            smaa_metrics_[3] = float(h);
             writes.add(smaa_sets_[1], 0, linear_, smaa_images_[0].view);
             writes.add(smaa_sets_[0], 1, linear_, area_.view);
             writes.add(smaa_sets_[1], 1, linear_, area_.view);
@@ -277,8 +281,21 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
                 im.destroy(gpu);
                 im = Image::create(gpu, out_w, out_h, kFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             }
+        if (resize || w != fsr_input_width_ || h != fsr_input_height_) {
+            fsr::easu_constants(w, h, out_w, out_h, fsr_push_[0]);
+            fsr_input_width_ = w;
+            fsr_input_height_ = h;
+        }
+        if (resize || sharpness != fsr_sharpness_) {
+            fsr::rcas_constants(sharpness, fsr_push_[1]);
+            fsr_sharpness_ = sharpness;
+        }
         writes.add(fsr_sets_[0], 0, linear_, r.view);
         if (resize) {
+            for (auto& push : fsr_push_) {
+                push[16] = out_w;
+                push[17] = out_h;
+            }
             writes.add(fsr_sets_[0], 1, VK_NULL_HANDLE, fsr_images_[0].view);
             writes.add(fsr_sets_[1], 0, linear_, fsr_images_[0].view);
             writes.add(fsr_sets_[1], 1, VK_NULL_HANDLE, fsr_images_[1].view);
@@ -308,7 +325,12 @@ void Post::record(VkCommandBuffer cmd) {
             }
             tables_uploaded_ = true;
         }
-        const float metrics[4] = {1.0f / float(w_), 1.0f / float(h_), float(w_), float(h_)};
+        const VkViewport viewport{0, 0, smaa_metrics_[2], smaa_metrics_[3], 0, 1};
+        const VkRect2D scissor{{0, 0}, {smaa_images_[0].width, smaa_images_[0].height}};
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        vkCmdPushConstants(cmd, smaa_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof smaa_metrics_, smaa_metrics_);
         for (uint32_t pass = 0; pass < 3; ++pass) {
             Image& out = smaa_images_[pass];
             transition(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -323,13 +345,8 @@ void Post::record(VkCommandBuffer cmd) {
             ri.colorAttachmentCount = 1;
             ri.pColorAttachments = &ca;
             vkCmdBeginRendering(cmd, &ri);
-            const VkViewport viewport{0, 0, float(out.width), float(out.height), 0, 1};
-            const VkRect2D scissor{{0, 0}, {out.width, out.height}};
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, smaa_pipelines_[pass]);
-            vkCmdSetViewport(cmd, 0, 1, &viewport);
-            vkCmdSetScissor(cmd, 0, 1, &scissor);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, smaa_layout_, 0, 1, &smaa_sets_[pass], 0, nullptr);
-            vkCmdPushConstants(cmd, smaa_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof metrics, metrics);
             vkCmdDraw(cmd, 3, 1, 0, 0);
             vkCmdEndRendering(cmd);
             transition(cmd, out.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, read);
@@ -339,10 +356,7 @@ void Post::record(VkCommandBuffer cmd) {
         for (uint32_t pass = 0; pass < 2; ++pass) {
             Image& out = fsr_images_[pass];
             transition(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-            uint32_t push[20] = {};
-            if (pass == 0) fsr::easu_constants(w_, h_, out.width, out.height, push);
-            else fsr::rcas_constants(sharpness_, push);
-            push[16] = out.width, push[17] = out.height;
+            const auto& push = fsr_push_[pass];
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_pipelines_[pass]);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_layout_, 0, 1, &fsr_sets_[pass], 0, nullptr);
             vkCmdPushConstants(cmd, fsr_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);

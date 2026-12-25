@@ -48,6 +48,7 @@ private:
     VkPipeline smaa_pipelines_[3] = {};
     VkDescriptorSet smaa_sets_[3] = {};
     Image smaa_images_[3];
+    float smaa_metrics_[4] = {};
     Image area_, search_;  // its lookup tables
     Buffer tables_;        // until they're uploaded (the first record)
     bool tables_uploaded_ = false;
@@ -57,10 +58,11 @@ private:
     VkPipeline fsr_pipelines_[2] = {};
     VkDescriptorSet fsr_sets_[2] = {};
     Image fsr_images_[2];
+    uint32_t fsr_input_width_ = 0, fsr_input_height_ = 0;
+    float fsr_sharpness_ = 0;
+    uint32_t fsr_push_[2][20] = {};
     // The next record().
     bool smaa_ = false, fsr_ = false;
-    uint32_t w_ = 0, h_ = 0;
-    float sharpness_ = 0.8f;
 };
 
 }  // namespace qilin::host

@@ -2,6 +2,7 @@
 // 2:1 aspect must land letterboxed, with black bars above and below.
 // Exit 77 (skipped) where there's no Vulkan 1.3 device.
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +30,16 @@ VKAPI_ATTR void VKAPI_CALL count_descriptors(VkDevice device, uint32_t count, co
     ++descriptor_updates;
     descriptors_written += count;
     update_descriptors(device, count, writes, copies, copy_info);
+}
+
+PFN_vkCmdPushConstants push_constants;
+float rcas_gain = 0;
+
+VKAPI_ATTR void VKAPI_CALL capture_fsr_push(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags stages,
+                                            uint32_t offset, uint32_t size, const void* values) {
+    if (stages == VK_SHADER_STAGE_COMPUTE_BIT && offset == 0 && size == 20 * sizeof(uint32_t))
+        rcas_gain = std::bit_cast<float>(static_cast<const uint32_t*>(values)[0]);
+    push_constants(cmd, layout, stages, offset, size, values);
 }
 
 bool vulkan_13_device() {
@@ -517,12 +528,21 @@ int main() {
             ++failures;
         }
         // The effect targets and their bindings survive a second frame at the same size.
+        pic.sharpness = 0;
+        d.set_picture(pic);
+        push_constants = vkCmdPushConstants;
+        vkCmdPushConstants = capture_fsr_push;
         update_descriptors = vkUpdateDescriptorSets;
         vkUpdateDescriptorSets = count_descriptors;
         for (size_t i = 0; i < halves.size(); i += 4)
             for (size_t c = 0; c < 3; ++c) halves[i + c] = uint8_t(255 - halves[i + c]);
         d.present(16, 9, halves.data(), 16.0f / 9.0f, 9);
         vkUpdateDescriptorSets = update_descriptors;
+        vkCmdPushConstants = push_constants;
+        if (std::abs(rcas_gain - 0.25f) > 0.001f) {
+            std::puts("vktest: FSR should update RCAS when only sharpness changes");
+            ++failures;
+        }
         const std::vector<uint8_t> next = d.read_back();
         if (descriptor_updates != 2 || descriptors_written != 4 ||
             next[(18 * 64 + 4) * 4] != 255 || next[(18 * 64 + 60) * 4] != 0) {

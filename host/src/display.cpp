@@ -605,7 +605,8 @@ struct Display::Impl {
     std::function<void(VkCommandBuffer)> overlay;
 
     // The picture's drawing.
-    VkShaderModule vert = VK_NULL_HANDLE, plain = VK_NULL_HANDLE, crt = VK_NULL_HANDLE;
+    VkShaderModule vert = VK_NULL_HANDLE;
+    VkShaderModule fragments[2] = {};  // by Look
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorPool dpool = VK_NULL_HANDLE;
@@ -640,8 +641,6 @@ struct Display::Impl {
 
     void make_drawing() {
         vert = module(gpu, kPresentVert, sizeof kPresentVert);
-        plain = module(gpu, kPlainFrag, sizeof kPlainFrag);
-        crt = module(gpu, kCrtFrag, sizeof kCrtFrag);
         VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo sli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sli.bindingCount = 1;
@@ -680,17 +679,26 @@ struct Display::Impl {
         }
     }
 
-    // The two looks' pipelines, for the format drawn into.
-    void make_pipelines(VkFormat format) {
+    void set_pipeline_format(VkFormat format) {
         if (format == pipeline_format) return;
         destroy_pipelines();
         pipeline_format = format;
+        look_pipeline(picture.look == Look::crt);
+    }
+
+    VkPipeline look_pipeline(bool crt_enabled) {
+        VkPipeline& pipeline = pipelines[crt_enabled];
+        if (pipeline) return pipeline;
+        VkShaderModule& frag = fragments[crt_enabled];
+        if (!frag)
+            frag = crt_enabled ? module(gpu, kCrtFrag, sizeof kCrtFrag) : module(gpu, kPlainFrag, sizeof kPlainFrag);
         VkPipelineShaderStageCreateInfo stages[2]{{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                   {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
         stages[0].module = vert;
         stages[0].pName = "main";
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = frag;
         stages[1].pName = "main";
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -713,7 +721,7 @@ struct Display::Impl {
         ds.pDynamicStates = dyn;
         VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         ri.colorAttachmentCount = 1;
-        ri.pColorAttachmentFormats = &format;
+        ri.pColorAttachmentFormats = &pipeline_format;
         VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
         pci.stageCount = 2;
         pci.pStages = stages;
@@ -725,11 +733,8 @@ struct Display::Impl {
         pci.pColorBlendState = &cb;
         pci.pDynamicState = &ds;
         pci.layout = layout;
-        const VkShaderModule frags[2] = {plain, crt};
-        for (int i = 0; i < 2; ++i) {
-            stages[1].module = frags[i];
-            check(vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipelines[i]), "vkCreateGraphicsPipelines");
-        }
+        check(vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipeline), "vkCreateGraphicsPipelines");
+        return pipeline;
     }
 
     void destroy_views() {
@@ -917,7 +922,7 @@ struct Display::Impl {
         VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         for (auto& s : rendered) check(vkCreateSemaphore(gpu.device, &si, nullptr, &s), "vkCreateSemaphore");
         make_present_fences(n);
-        make_pipelines(swap_format);
+        set_pipeline_format(swap_format);
         acquire_stuck = false;
         need_rebuild = false;
         return true;
@@ -982,7 +987,7 @@ struct Display::Impl {
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &whole);
         const bool crt_enabled = picture.look == Look::crt;
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[crt_enabled ? 1 : 0]);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, look_pipeline(crt_enabled));
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
         if (crt_enabled) {
             const auto raster_width = lines ? float(std::clamp(rounded_raster_width(lines, aspect), 1.0, double{UINT32_MAX}))
@@ -1278,7 +1283,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
             d.build_swapchain();
         if (d.swap_format == VK_FORMAT_UNDEFINED) die("the window's surface did not provide a pixel format");
     }
-    else d.make_pipelines(kFrameFormat);
+    else d.set_pipeline_format(kFrameFormat);
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = d.gpu.family;
@@ -1314,7 +1319,8 @@ Display::~Display() {
         vkDestroyDescriptorPool(d.gpu.device, d.dpool, nullptr);
         vkDestroyPipelineLayout(d.gpu.device, d.layout, nullptr);
         vkDestroyDescriptorSetLayout(d.gpu.device, d.set_layout, nullptr);
-        for (VkShaderModule m : {d.vert, d.plain, d.crt}) vkDestroyShaderModule(d.gpu.device, m, nullptr);
+        vkDestroyShaderModule(d.gpu.device, d.vert, nullptr);
+        for (VkShaderModule m : d.fragments) vkDestroyShaderModule(d.gpu.device, m, nullptr);
         d.wait_all_presented();
         for (VkFence f : d.presented) vkDestroyFence(d.gpu.device, f, nullptr);
         for (VkSemaphore s : d.rendered) vkDestroySemaphore(d.gpu.device, s, nullptr);
