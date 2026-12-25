@@ -45,7 +45,7 @@ constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000, kBac
                     kVolume = 0xD100, kLayers = 0xD200;
 constexpr uint32_t kRgba32f = 0x2e;  // vertex attributes
 constexpr ProgramId kFlat = 1, kTextured = 2, kFill = 3, kInst = 4, kFillBuffer = 5, kBuffer = 6, kSwap = 7,
-                    kCopies = 8, kCube = 9, kAlpha = 10;
+                    kCopies = 8, kCube = 9, kAlpha = 10, kBanks = 11;
 
 int failures = 0;
 
@@ -680,6 +680,36 @@ int main() {
         for (uint32_t x = 15; x <= 17; ++x) left_edge |= is(img, x, 16, 255, 255, 255);
         expect(left_edge && is(img, 32, 16, 0, 0, 0), "draw: line loop closes its left edge without filling");
     }
+
+    static const nx::gpu::UniformBuffer kBanksUniforms[] = {{0, 19, 0, 0}, {0, 21, 2, 0}};
+    static const nx::gpu::ShaderInfo banks_fs = [] {
+        auto i = info(nx::gpu::Stage::fragment, kBanksFrag);
+        i.uniform_buffers = kBanksUniforms;
+        return i;
+    }();
+    const ShaderStage banks[] = {{&flat_vs, nullptr}, {&banks_fs, nullptr}};
+    create_program(kBanks, banks);
+    std::array<uint8_t, 128> storage{};
+    run(with_setup({
+        BindProgram{kBanks},
+        BindStorageBuffer{nx::gpu::Stage::fragment, 0, storage.data(), 42},
+        BindTexture{nx::gpu::Stage::fragment, 0, 17},
+        SetScissor{{0, 0, kW / 2, kH}},
+        Draw{7, 24, 4, 0, 1},
+        BindStorageBuffer{nx::gpu::Stage::fragment, 0, storage.data(), 98},
+        BindTexture{nx::gpu::Stage::fragment, 0, 211},
+        SetScissor{{int32_t(kW / 2), 0, kW / 2, kH}},
+        Draw{7, 24, 4, 0, 1},
+    }));
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 8, 8, 42, 17, 0) && is(img, 48, 8, 98, 211, 0),
+               "draw: changing a binding preserves each draw's generated uniform banks");
+    }
+    destroy_program(kBanks);
 
     // 8. A depth test (less, against 1.0): red at z 0.5 everywhere, green at 0.7 rejected, blue at 0.3 on the left.
     //    Then the tint changed inline (UpdateUniformBuffer) and a white quad drawn through a scissor: yellow there

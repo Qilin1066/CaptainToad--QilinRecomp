@@ -112,7 +112,12 @@ void Replayer::state(const Command& c) {
                 if (b.index < 18) d.uniforms[stage(b.stage)][b.index] = {b.memory, b.size};
             },
             [&](const BindStorageBuffer& b) {
-                if (b.index < 16) d.storage[stage(b.stage)][b.index] = {b.memory, b.size};
+                if (b.index >= 16) return;
+                const size_t s = stage(b.stage);
+                auto& bound = d.storage[s][b.index];
+                if (bound.memory == b.memory && bound.size == b.size) return;
+                bound = {b.memory, b.size};
+                cur_->storage_uniforms[s] = {};
             },
             [&](const UpdateUniformBuffer& u) {
                 if (!u.memory || u.data.empty()) return;
@@ -127,7 +132,12 @@ void Replayer::state(const Command& c) {
             [&](const SetTexturePool& p) { d.texture_pool = p.pool; },
             [&](const SetSamplerPool& p) { d.sampler_pool = p.pool; },
             [&](const BindTexture& b) {
-                if (b.index < 32) d.textures[stage(b.stage)][b.index] = b.handle;
+                if (b.index >= 32) return;
+                const size_t s = stage(b.stage);
+                auto& bound = d.textures[s][b.index];
+                if (bound == b.handle) return;
+                bound = b.handle;
+                cur_->texture_uniforms[s] = {};
             },
             [&](const BindImage& b) {
                 if (b.index < 8) d.images[stage(b.stage)][b.index] = b.handle;
@@ -242,7 +252,8 @@ Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align) {
     }
     for (;;) {
         if (f.chunk == f.chunks.size()) f.chunks.push_back(host_buffer(kChunk, kUploadUsage));
-        const VkDeviceSize at = (f.chunk_used + align - 1) / align * align;
+        const VkDeviceSize next = f.chunk_used + align - 1;
+        const VkDeviceSize at = std::has_single_bit(align) ? next & ~(align - 1) : next / align * align;
         if (at + size <= kChunk) {
             f.chunk_used = at + size;
             const PoolBuffer& b = f.chunks[f.chunk];
@@ -449,29 +460,33 @@ Slice Replayer::uniform_slice(const Program& p, const ShaderStage& st, uint32_t 
     const size_t s = std::min<size_t>(size_t(info.stage), 5);
     switch (slot) {
         case 0: {  // the driver's bank: where the storage buffers' addresses would be
+            const uint32_t base = p.compute ? 0x310 : 0x110 + 0x100 * uint32_t(info.stage);
+            auto& cached = cur_->storage_uniforms[s];
+            if (cached.slice.buffer && cached.base == base) return cached.slice;
             Slice b = upload_memory(0x800, gpu_.properties.limits.minUniformBufferOffsetAlignment);
             std::memset(b.data, 0, 0x800);
             for (uint32_t n = 0; n < 16; ++n) {
-                const uint32_t at = (p.compute ? 0x310 : 0x110 + 0x100 * uint32_t(info.stage)) + 0x10 * n;
+                const uint32_t at = base + 0x10 * n;
                 if (at + 12 > 0x800) break;
                 const auto addr = uint64_t(reinterpret_cast<uintptr_t>(draw_.storage[s][n].memory));
                 const auto size = uint32_t(draw_.storage[s][n].size);
                 std::memcpy(b.data + at, &addr, 8);
                 std::memcpy(b.data + at + 8, &size, 4);
             }
+            cached = {base, b};
             return b;
         }
         case 1:  // the program's constant data
             if (st.code && info.constant_size) return copy_guest(st.code + info.constant_offset, info.constant_size);
             return zeros();
         case 2: {  // the bound texture handles
-            Slice b = upload_memory(0x200, gpu_.properties.limits.minUniformBufferOffsetAlignment);
-            std::memset(b.data, 0, 0x200);
-            for (uint32_t n = 0; n < 32; ++n) {
-                const uint64_t h = draw_.textures[s][n];
-                std::memcpy(b.data + (8 + 2 * n) * 4, &h, 8);
-            }
-            return b;
+            Slice& cached = cur_->texture_uniforms[s];
+            if (cached.buffer) return cached;
+            cached = upload_memory(0x200, gpu_.properties.limits.minUniformBufferOffsetAlignment);
+            std::memset(cached.data, 0, 0x200);
+            const auto& handles = draw_.textures[s];
+            std::memcpy(cached.data + 8 * sizeof(uint32_t), handles.data(), handles.size() * sizeof(uint64_t));
+            return cached;
         }
         default: {
             const DrawState::Buffer& u = draw_.uniforms[s][std::min<uint32_t>(slot - 3, 17)];

@@ -308,6 +308,8 @@ void Replayer::begin_frame() {
     check(vkBeginCommandBuffer(f.cmd, &bi), "vkBeginCommandBuffer");
     timing_->begin(f.cmd, size_t(&f - frames_.data()), presents_seen_ + 1);
     f.support = {};
+    f.storage_uniforms = {};
+    f.texture_uniforms = {};
     cur_ = &f;
     dyn_.invalidate();  // a new command buffer holds no dynamic state
     if (!builtins_made_) make_builtins();

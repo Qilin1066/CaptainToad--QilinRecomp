@@ -276,6 +276,12 @@ struct Frame {
     std::unordered_map<uint64_t, Slice> copied;  // guest range -> its copy this frame
     std::array<uint32_t, 3> support_key{};  // viewport dimensions and alpha test word
     Slice support;                         // the last immutable support buffer in this frame
+    struct StorageUniform {
+        uint32_t base = 0;
+        Slice slice;
+    };
+    std::array<StorageUniform, 6> storage_uniforms{};
+    std::array<Slice, 6> texture_uniforms{};
     // Copies the shaders write (storage buffers, image buffers): back into guest memory once the GPU is done.
     struct WriteBack {
         uint8_t* guest;
