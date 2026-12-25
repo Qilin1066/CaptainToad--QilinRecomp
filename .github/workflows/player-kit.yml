@@ -35,7 +35,7 @@ concurrency:
 jobs:
   # Which games this run builds: a tag, its own game's; otherwise every game.
   games:
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       games: ${{ steps.games.outputs.games }}
@@ -52,7 +52,7 @@ jobs:
       matrix:
         game: ${{ fromJSON(needs.games.outputs.games) }}
     name: ${{ matrix.game }}
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
