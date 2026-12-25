@@ -57,7 +57,6 @@ class ShaderCacheTests(unittest.TestCase):
         self.translator.write_bytes(b"translator")
         self.args = SimpleNamespace(romfs=str(self.romfs), exefs=str(self.exefs), all_romfs=False,
                                     clean=False, no_retry=False, spirv_val=None, threads=1)
-        self.sources = ("ShaderData",)
         self.extracts = 0
         self.translates = 0
         self.outcome = "ok"
@@ -89,7 +88,7 @@ class ShaderCacheTests(unittest.TestCase):
     def build(self):
         with contextlib.redirect_stdout(io.StringIO()):
             cache.build_pack(self.args, str(self.work), str(self.out), [str(self.translator)],
-                             cache.source_stamp(self.args, self.sources))
+                             cache.source_stamp(self.args))
 
     def test_matching_pack_is_reused_but_truncated_pack_is_rebuilt(self):
         self.build()
@@ -121,6 +120,38 @@ class ShaderCacheTests(unittest.TestCase):
         self.build()
         self.assertEqual((self.extracts, self.translates), (2, 2))
 
+    def test_changed_inputs_during_extraction_discard_staged_jobs(self):
+        def edit_after_extraction(cmd):
+            self.fake_run(cmd)
+            (self.romfs / "ShaderData" / "new.bin").write_bytes(b"changed")
+
+        with patch.object(cache, "run", side_effect=edit_after_extraction):
+            with self.assertRaisesRegex(ValueError, "input files changed"):
+                self.build()
+        self.assertEqual((self.extracts, self.translates), (1, 0))
+        self.assertFalse(list(self.work.glob("jobs-*")))
+        self.assertFalse(self.out.exists())
+        self.build()
+        self.assertEqual((self.extracts, self.translates), (2, 1))
+
+    def test_changed_inputs_during_translation_preserve_the_previous_pack(self):
+        self.build()
+        stamp = self.out.with_suffix(".pack.stamp")
+        old = self.out.read_bytes(), stamp.read_bytes(), self.out.stat().st_mtime_ns
+        self.args.force = True
+
+        def edit_after_translation(cmd):
+            self.fake_run(cmd)
+            (self.exefs / "sdk").write_bytes(b"changed")
+
+        with patch.object(cache, "run", side_effect=edit_after_translation):
+            with self.assertRaisesRegex(ValueError, "input files changed"):
+                self.build()
+        self.assertEqual((self.extracts, self.translates), (1, 2))
+        self.assertEqual(old, (self.out.read_bytes(), stamp.read_bytes(), self.out.stat().st_mtime_ns))
+        self.build()
+        self.assertEqual((self.extracts, self.translates), (2, 3))
+
     def test_clean_removes_only_private_jobs_even_after_failure(self):
         self.build()
         previous_jobs = self.job_dir
@@ -149,7 +180,7 @@ class ShaderCacheTests(unittest.TestCase):
         (self.exefs / "not-scanned").write_bytes(b"unrelated data")
         self.build()
         self.assertEqual((self.extracts, self.translates), (1, 1))
-        self.assertEqual(list(cache.source_stamp(self.args, self.sources)["files"]["exefs"]), ["main"])
+        self.assertEqual(list(cache.source_stamp(self.args)["files"]["exefs"]), ["main"])
 
     def test_incomplete_directory_scan_cannot_claim_a_pack_is_current(self):
         self.build()

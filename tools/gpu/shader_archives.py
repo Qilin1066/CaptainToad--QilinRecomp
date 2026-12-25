@@ -486,15 +486,15 @@ def raise_walk_error(error):
     raise error
 
 
-def shader_paths(romfs, exefs, everything=False, shader_dirs=SHADER_DIRS):
+def shader_paths(romfs, exefs, everything=False):
     """Yield the source tree, relative name, and path of each file the extractor reads."""
     if everything:
         roots = [romfs]
     else:
         with os.scandir(romfs) as entries:
-            roots = sorted(entry.path for entry in entries if entry.name in shader_dirs and entry.is_dir())
+            roots = sorted(entry.path for entry in entries if entry.name in SHADER_DIRS and entry.is_dir())
         if not roots:
-            raise ValueError(f"{romfs}: none of the shader folders ({', '.join(shader_dirs)}); is this the game's RomFS?")
+            raise ValueError(f"{romfs}: none of the shader folders ({', '.join(SHADER_DIRS)}); is this the game's RomFS?")
     # Keep the same file order whether walking every directory or just the shader directories.
     for root in roots:
         for dirpath, dirs, files in os.walk(root, onerror=raise_walk_error):

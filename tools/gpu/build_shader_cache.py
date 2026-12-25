@@ -190,19 +190,24 @@ def sha256_of(path):
     return digest.hexdigest()
 
 
-def source_stamp(a, shader_dirs):
+def source_stamp(a):
     """The extraction's inputs, independent of the downstream translator."""
     romfs = os.path.realpath(a.romfs)
     exefs = os.path.realpath(a.exefs) if a.exefs else None
     trees = {"romfs": {}, "exefs": {}}
     try:
-        for tree, name, path in sa.shader_paths(romfs, exefs, a.all_romfs, shader_dirs):
+        for tree, name, path in sa.shader_paths(romfs, exefs, a.all_romfs):
             st = os.stat(path)
             trees[tree][name] = [st.st_size, st.st_mtime_ns]
     except OSError as error:
         raise ValueError(f"can't inspect shader inputs: {error}") from error
     return {"roots": [romfs, exefs], "all_romfs": a.all_romfs, "files": trees,
             "extractor": sha256_of(os.path.join(HERE, "shader_archives.py"))}
+
+
+def check_source_stamp(a, source):
+    if source_stamp(a) != source:
+        raise ValueError("the shader input files changed during the build")
 
 
 def pack_marker(path):
@@ -246,6 +251,7 @@ def shader_jobs(a, work, source):
         run(cmd + (["--exefs", a.exefs] if a.exefs else []) + (["--all"] if a.all_romfs else []))
         if not os.path.isfile(os.path.join(staged, "jobs.tsv")):
             raise ValueError("shader extraction completed without a job table")
+        check_source_stamp(a, source)
         if a.clean:
             yield staged
             return
@@ -322,6 +328,7 @@ def build_pack(a, work, out, translator, source):
         marker = pack_marker(staged)
         if marker is None:
             raise ValueError("shader translator completed without producing a valid pack")
+        check_source_stamp(a, source)
         stamp = folder / "stamp.json"
         with stamp.open("w", encoding="utf-8") as f:
             json.dump({"inputs": inputs, "pack": marker}, f, sort_keys=True)
@@ -367,7 +374,7 @@ def main():
         sys.exit(f"the shader pack holds game data and must be outside the repository: {out}")
     # A step that fails says so in one line (the player sees it under the launcher's step), not as a traceback.
     try:
-        source = source_stamp(a, sa.SHADER_DIRS)
+        source = source_stamp(a)
         if a.plan:
             translator_file = os.path.realpath(a.translator) if a.translator else None
             if translator_file and not os.path.isfile(translator_file):
