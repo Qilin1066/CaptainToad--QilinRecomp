@@ -18,19 +18,19 @@ vec3 to_srgb(vec3 c) {
 }
 
 void main() {
-    const vec2 lo = floor(gl_FragCoord.xy) * pc.scale, hi = lo + pc.scale;
-    const ivec2 first = ivec2(floor(lo)), last = min(ivec2(ceil(hi)), pc.size);  // (last: one past)
+    const vec2 lo = floor(gl_FragCoord.xy) * pc.scale;
+    const vec2 hi = min(lo + pc.scale, vec2(pc.size));
+    const ivec2 first = ivec2(floor(lo)), last = ivec2(ceil(hi));  // (last: one past)
+    const vec2 covered = max(hi - lo, vec2(0.0));
     vec4 sum = vec4(0.0);
-    float total = 0.0;
     for (int y = first.y; y < last.y; ++y) {
         const float wy = min(hi.y, float(y + 1)) - max(lo.y, float(y));
         for (int x = first.x; x < last.x; ++x) {
             const float w = wy * (min(hi.x, float(x + 1)) - max(lo.x, float(x)));
             const vec4 t = texelFetch(src, ivec2(x, y), 0);
             sum += vec4(to_linear(t.rgb), t.a) * w;
-            total += w;
         }
     }
-    sum /= max(total, 1e-6);
+    sum /= max(covered.x * covered.y, 1e-6);
     colour = vec4(to_srgb(sum.rgb), sum.a);
 }

@@ -55,7 +55,7 @@ public:
     Rate rate() const { return rate_; }
     // From the current deadline on, the new rate's periods (the current deadline stays where it is).
     void set_rate(Rate r);
-    uint64_t deadline() const { return rate_.valid() && units_ ? at(index_) : origin_; }
+    uint64_t deadline() const;
     void advance(uint64_t n = 1);
     // Past every deadline before `t`: the current one becomes the first at or after it. Returns how many were
     // passed (a thread woken late skips the ticks it missed: no burst). Each call advances at most UINT64_MAX ticks.
@@ -89,6 +89,8 @@ public:
     uint64_t next(uint64_t now, Rate rate) {
         ticker_.set_rate(rate);
         ticker_.advance();
+        const uint64_t scheduled = ticker_.deadline();
+        if (now <= scheduled) return scheduled;
         ticker_.skip_to(now);
         return ticker_.deadline();
     }
