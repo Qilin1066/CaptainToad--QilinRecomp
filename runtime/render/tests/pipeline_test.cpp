@@ -52,6 +52,21 @@ using namespace nx::render::detail;
 using Clock = std::chrono::steady_clock;
 
 int failures = 0;
+PFN_vkCreateGraphicsPipelines create_graphics;
+std::atomic<uint32_t> alpha_dynamic_entries = 0;
+
+VKAPI_ATTR VkResult VKAPI_CALL count_alpha_dynamic(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                   const VkGraphicsPipelineCreateInfo* infos,
+                                                   const VkAllocationCallbacks* allocator, VkPipeline* out) {
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto* dynamic = infos[i].pDynamicState;
+        if (!dynamic) continue;
+        for (uint32_t j = 0; j < dynamic->dynamicStateCount; ++j)
+            if (dynamic->pDynamicStates[j] == VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT)
+                alpha_dynamic_entries.fetch_add(1, std::memory_order_relaxed);
+    }
+    return create_graphics(device, cache, count, infos, allocator, out);
+}
 
 void expect(bool ok, const char* what) {
     if (!ok) {
@@ -733,7 +748,13 @@ void test_store(const std::filesystem::path& folder) {
         const auto ref_a = off.draw(*ft, fixed.graphics(*ft, full_a, waiting, retired), plain_dyn, commands);
         const auto ref_b = off.draw(*ft, fixed.graphics(*ft, full_b, waiting, retired), plain_dyn, commands);
         commands.clear();
+        fixed.wait_idle();
+        create_graphics = vkCreateGraphicsPipelines;
+        vkCreateGraphicsPipelines = count_alpha_dynamic;
         const VkPipeline one = dyn_store.graphics(*dt, canonical(full_a, caps), waiting, retired);
+        dyn_store.wait_idle();
+        vkCreateGraphicsPipelines = create_graphics;
+        expect(alpha_dynamic_entries.load() == 1, "dynamic: a complete pipeline lists alpha-to-coverage once");
         const auto px_a = off.draw(*dt, one, dyn, commands, &full_a);
         expect(commands == std::vector<uint32_t>({caps.commands(), 0, 1}),
                "dynamic delta: the full set with the device's states, then nothing, then the one change");

@@ -67,12 +67,17 @@ Inbox& inbox() {
     return *in;
 }
 
+void Inbox::enqueue(Work&& item) {
+    const bool wake = work.empty();
+    work.push_back(std::move(item));
+    ++queued;
+    if (wake) work_ready.notify_one();
+}
+
 void post(Work w) {
     Inbox& in = inbox();
     std::lock_guard lock(in.mutex);
-    in.work.push_back(std::move(w));
-    ++in.queued;
-    in.work_ready.notify_one();
+    in.enqueue(std::move(w));
 }
 
 std::unordered_map<TextureId, Texture>& textures() {
@@ -339,6 +344,7 @@ void Replayer::begin_frame() {
     timing_->begin(f.cmd, size_t(&f - frames_.data()), presents_seen_ + 1);
     f.graphics_pipeline = VK_NULL_HANDLE;
     f.compute_pipeline = VK_NULL_HANDLE;
+    f.graphics_descriptors.program_generation = f.compute_descriptors.program_generation = 0;
     f.support = {};
     f.storage_uniforms = {};
     f.texture_uniforms = {};
@@ -543,12 +549,15 @@ void Replayer::pump() {
     reap_finished(false);
     store_->tick();
     Inbox& in = inbox();
-    std::deque<Work> work;
+    std::vector<Work> work;
     uint64_t last = 0;
     {
         std::lock_guard lock(in.mutex);
-        work.swap(in.work);
-        last = in.queued;
+        if (!in.work.empty()) {
+            replay_work_.swap(in.work);
+            work.swap(replay_work_);
+            last = in.queued;
+        }
     }
     if (!work.empty()) {
         const uint64_t first = last - work.size() + 1;
@@ -577,6 +586,12 @@ void Replayer::pump() {
         if (last > cur_ticket_) {
             if (!open_work_) open_since_ = steady_ns();
             open_work_ = last;  // replayed into the open command buffer, not yet submitted
+        }
+        // A loading burst should not permanently size the normal frame queue.
+        constexpr size_t retained_work_bytes = 256 * 1024;
+        if (work.capacity() <= retained_work_bytes / sizeof(Work)) {
+            work.clear();
+            replay_work_.swap(work);
         }
     }
     if (!has_unsubmitted_work()) return;
@@ -1771,9 +1786,7 @@ void present(TextureId texture, uint64_t flip, Rect crop) {
     game.sync_ns = in.sync_ns.exchange(0, std::memory_order_relaxed);
     game.syncs = in.syncs.exchange(0, std::memory_order_relaxed);
     std::unique_lock lock(in.mutex);
-    in.work.push_back(PresentWork{texture, game, flip, crop});
-    ++in.queued;
-    in.work_ready.notify_one();
+    in.enqueue(PresentWork{texture, game, flip, crop});
     const uint64_t mine = ++in.presents_posted;
     const uint32_t ahead = in.frames_ahead;
     if (std::this_thread::get_id() == in.main_thread) return;

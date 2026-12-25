@@ -40,6 +40,7 @@ import collections
 import hashlib
 import os
 import re
+import stat
 import struct
 import sys
 
@@ -481,22 +482,43 @@ def scan_file(data, name):
 SHADER_DIRS = ("ShaderData", "SystemData", "EffectData", "LayoutData", "common")
 
 
-def game_files(romfs, exefs, everything=False):
-    # (In the order a walk of the whole RomFS meets them: the same first sighting of each program either way.)
-    roots = [romfs] if everything else [os.path.join(romfs, d) for d in sorted(os.listdir(romfs)) if d in SHADER_DIRS]
-    if not roots:
-        sys.exit(f"{romfs}: none of the shader folders ({', '.join(SHADER_DIRS)}); is this the game's RomFS?")
+def raise_walk_error(error):
+    raise error
+
+
+def shader_paths(romfs, exefs, everything=False, shader_dirs=SHADER_DIRS):
+    """Yield the source tree, relative name, and path of each file the extractor reads."""
+    if everything:
+        roots = [romfs]
+    else:
+        with os.scandir(romfs) as entries:
+            roots = sorted(entry.path for entry in entries if entry.name in shader_dirs and entry.is_dir())
+        if not roots:
+            raise ValueError(f"{romfs}: none of the shader folders ({', '.join(shader_dirs)}); is this the game's RomFS?")
+    # Keep the same file order whether walking every directory or just the shader directories.
     for root in roots:
-        for dirpath, dirs, files in os.walk(root):
+        for dirpath, dirs, files in os.walk(root, onerror=raise_walk_error):
             dirs.sort()
-            for f in sorted(files):
-                p = os.path.join(dirpath, f)
-                yield os.path.relpath(p, romfs).replace(os.sep, "/"), (lambda p=p: read_file(p))
+            for filename in sorted(files):
+                path = os.path.join(dirpath, filename)
+                yield "romfs", os.path.relpath(path, romfs).replace(os.sep, "/"), path
     if exefs:
-        for f in ("main", "sdk"):
-            p = os.path.join(exefs, f)
-            if os.path.isfile(p):
-                yield f"exefs/{f}", (lambda p=p: exefs_image(p))
+        for filename in ("main", "sdk"):
+            path = os.path.join(exefs, filename)
+            try:
+                mode = os.stat(path).st_mode
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(mode):
+                yield "exefs", filename, path
+
+
+def game_files(romfs, exefs, everything=False):
+    for tree, name, path in shader_paths(romfs, exefs, everything):
+        if tree == "exefs":
+            yield f"exefs/{name}", (lambda path=path: exefs_image(path))
+        else:
+            yield name, (lambda path=path: read_file(path))
 
 
 def collect(romfs, exefs, everything=False):
@@ -611,7 +633,10 @@ def main():
         sys.exit(f"refusing to write game data inside the repository: {os.path.realpath(a.out)}")
     if not os.path.isdir(a.romfs):
         sys.exit(f"no RomFS folder at {a.romfs}")
-    blocks, groups, issues, programs = collect(a.romfs, a.exefs, a.all)
+    try:
+        blocks, groups, issues, programs = collect(a.romfs, a.exefs, a.all)
+    except (OSError, ValueError) as error:
+        sys.exit(str(error))
     report(blocks, groups, issues)
     if a.command == "programs":
         if not a.out:

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <type_traits>
 
 #include "pipeline_store.hpp"
 #include "qilin/host/short_memory.hpp"
@@ -102,9 +103,10 @@ struct GraphicsBuild {
     VkBool32 remap = VK_TRUE;
     VkSpecializationMapEntry entry{kDepthRemapSpecId, 0, sizeof(VkBool32)};
     VkSpecializationInfo spec{1, &entry, sizeof(VkBool32), &remap};
-    std::vector<VkPipelineShaderStageCreateInfo> pre_raster, fragment;
-    std::vector<VkVertexInputAttributeDescription> attribs;
-    std::vector<VkVertexInputBindingDescription> bindings;
+    std::array<VkPipelineShaderStageCreateInfo, size_t(Stage::compute)> stages;
+    uint32_t stage_count = 0, raster_stage_count = 0;
+    std::array<VkVertexInputAttributeDescription, std::extent_v<decltype(PipelineKey::attribs)>> attribs;
+    std::array<VkVertexInputBindingDescription, 32> bindings;
     VkPipelineVertexInputStateCreateInfo vi = vk<VkPipelineVertexInputStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
     VkPipelineInputAssemblyStateCreateInfo ia = vk<VkPipelineInputAssemblyStateCreateInfo>(
@@ -125,7 +127,6 @@ struct GraphicsBuild {
         VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
     VkPipelineRenderingCreateInfo ri = vk<VkPipelineRenderingCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
-    std::vector<VkDynamicState> dynamic;
     VkPipelineDynamicStateCreateInfo dyn = vk<VkPipelineDynamicStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
 
@@ -134,31 +135,30 @@ struct GraphicsBuild {
         size_t last = size_t(Stage::vertex);
         for (Stage s : {Stage::tess_eval, Stage::geometry})
             if (p.modules[size_t(s)]) last = size_t(s);
-        for (size_t s = 0; s < 5; ++s)
+        for (size_t s = 0; s < stages.size(); ++s)
             if (p.modules[s]) {
                 auto st = vk<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
                 st.stage = stage_bit(Stage(s));
                 st.module = s == size_t(Stage::vertex) ? vertex : p.modules[s];
                 st.pName = "main";
                 if (key.depth_remap && s == last) st.pSpecializationInfo = &spec;
-                (s == size_t(Stage::fragment) ? fragment : pre_raster).push_back(st);
+                stages[stage_count++] = st;
+                if (s != size_t(Stage::fragment)) ++raster_stage_count;
             }
 
         uint32_t bound = 0;
-        for (uint32_t l = 0; l < 32; ++l) {
+        for (uint32_t l = 0; l < attribs.size(); ++l) {
             const PipelineKey::Attrib& a = key.attribs[l];
             if (!a.format) continue;
-            attribs.push_back({l, a.binding, VkFormat(a.format), a.offset});
+            attribs[vi.vertexAttributeDescriptionCount++] = {l, a.binding, VkFormat(a.format), a.offset};
             if (!(bound >> a.binding & 1)) {
                 bound |= 1u << a.binding;
-                bindings.push_back({a.binding, 0,
-                                    (key.binding_rates >> a.binding & 1) ? VK_VERTEX_INPUT_RATE_INSTANCE
-                                                                          : VK_VERTEX_INPUT_RATE_VERTEX});
+                const auto rate = (key.binding_rates >> a.binding & 1) ? VK_VERTEX_INPUT_RATE_INSTANCE
+                                                                      : VK_VERTEX_INPUT_RATE_VERTEX;
+                bindings[vi.vertexBindingDescriptionCount++] = {a.binding, 0, rate};
             }
         }
-        vi.vertexBindingDescriptionCount = uint32_t(bindings.size());
         vi.pVertexBindingDescriptions = bindings.data();
-        vi.vertexAttributeDescriptionCount = uint32_t(attribs.size());
         vi.pVertexAttributeDescriptions = attribs.data();
         ia.topology = VkPrimitiveTopology(key.topology_class);
 
@@ -198,9 +198,8 @@ struct GraphicsBuild {
     }
 
     void dynamic_states(std::span<const VkDynamicState> s) {
-        dynamic.insert(dynamic.end(), s.begin(), s.end());
-        dyn.dynamicStateCount = uint32_t(dynamic.size());
-        dyn.pDynamicStates = dynamic.data();
+        dyn.dynamicStateCount = uint32_t(s.size());
+        dyn.pDynamicStates = s.data();
     }
 };
 
@@ -317,6 +316,9 @@ void PipelineStore::dynamic_lists() {
                                                VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT});
     if (caps_.logic)
         dynamic_[3].insert(dynamic_[3].end(), {VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT, VK_DYNAMIC_STATE_LOGIC_OP_EXT});
+    for (const auto& part : dynamic_)
+        for (const VkDynamicState state : part)
+            if (std::ranges::find(whole_dynamic_, state) == whole_dynamic_.end()) whole_dynamic_.push_back(state);
 }
 
 PipelineStore::~PipelineStore() { shutdown(); }
@@ -754,13 +756,11 @@ VkShaderModule PipelineStore::vertex_module(const ProgramTemplate& t, const Pipe
 
 VkPipeline PipelineStore::build_plain(const ProgramTemplate& t, const PipelineKey& key) {
     GraphicsBuild b(t, key, vertex_module(t, key));
-    for (const auto& d : dynamic_) b.dynamic_states(d);
-    std::vector<VkPipelineShaderStageCreateInfo> stages = b.pre_raster;
-    stages.insert(stages.end(), b.fragment.begin(), b.fragment.end());
+    b.dynamic_states(whole_dynamic_);
     auto gi = vk<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
     gi.pNext = &b.ri;
-    gi.stageCount = uint32_t(stages.size());
-    gi.pStages = stages.data();
+    gi.stageCount = b.stage_count;
+    gi.pStages = b.stages.data();
     gi.pVertexInputState = &b.vi;
     gi.pInputAssemblyState = &b.ia;
     gi.pViewportState = &b.vp;
@@ -830,16 +830,16 @@ VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const
             break;
         case 1:
             b.dynamic_states(dynamic_[1]);
-            gi.stageCount = uint32_t(b.pre_raster.size());
-            gi.pStages = b.pre_raster.data();
+            gi.stageCount = b.raster_stage_count;
+            gi.pStages = b.stages.data();
             gi.pViewportState = &b.vp;
             gi.pRasterizationState = &b.rs;
             gi.layout = t.layout;
             break;
         case 2:
             b.dynamic_states(dynamic_[2]);
-            gi.stageCount = uint32_t(b.fragment.size());
-            gi.pStages = b.fragment.data();
+            gi.stageCount = b.stage_count - b.raster_stage_count;
+            gi.pStages = b.stages.data() + b.raster_stage_count;
             gi.pMultisampleState = &b.ms;
             gi.pDepthStencilState = &b.ds;
             gi.layout = t.layout;

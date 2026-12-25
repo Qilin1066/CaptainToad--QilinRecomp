@@ -5,7 +5,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -107,7 +106,8 @@ using Work = std::variant<CreateWork, DestroyWork, WrittenWork, SubmitWork, Pres
 struct Inbox {
     std::mutex mutex;
     std::condition_variable done;
-    std::deque<Work> work;
+    std::vector<Work> work;
+    void enqueue(Work&& item);  // mutex held by the caller
     uint64_t queued = 0;     // work items handed over so far (each item's number is its place in this count)
     uint64_t completed = 0;  // the items up to this one are replayed and done on the GPU
     uint32_t waiting = 0;    // threads in finish()
@@ -248,6 +248,32 @@ struct TexUse {
     VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
 };
 
+struct ResourceBinding {
+    struct Buffer {
+        VkDescriptorBufferInfo info;
+        bool operator==(const Buffer& b) const {
+            return info.buffer == b.info.buffer && info.offset == b.info.offset && info.range == b.info.range;
+        }
+    };
+    struct Image {
+        VkDescriptorImageInfo info;
+        bool operator==(const Image& b) const {
+            return info.sampler == b.info.sampler && info.imageView == b.info.imageView &&
+                   info.imageLayout == b.info.imageLayout;
+        }
+    };
+    uint32_t set, binding, element;
+    VkDescriptorType type;
+    std::variant<Buffer, Image, VkBufferView> resource;
+    bool operator==(const ResourceBinding&) const = default;
+};
+
+struct DescriptorBatch {
+    uint64_t program_generation = 0;
+    std::array<VkDescriptorSet, 4> sets{};
+    std::vector<ResourceBinding> bindings;
+};
+
 struct Frame {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
@@ -275,6 +301,7 @@ struct Frame {
     std::vector<PoolBuffer> big, big_spare;  // chunks for large data, one each (reused like staging)
     std::vector<VkDescriptorPool> pools;
     size_t pool = 0;
+    DescriptorBatch graphics_descriptors, compute_descriptors;
     std::unordered_map<uint64_t, Slice> copied;  // guest range -> its copy this frame
     std::array<uint32_t, 3> support_key{};  // viewport dimensions and alpha test word
     Slice support;                         // the last immutable support buffer in this frame
@@ -471,6 +498,7 @@ private:
     std::array<Frame, 3> frames_{};
     uint32_t next_frame_ = 0;
     Frame* cur_ = nullptr;
+    std::vector<Work> replay_work_;  // the empty batch returned to the producers on the next drain
     // The open command buffer: the last work item replayed into it since it was submitted (0: none), since when, and
     // the last item submitted.
     uint64_t open_work_ = 0, open_since_ = 0, cur_ticket_ = 0;
@@ -493,9 +521,7 @@ private:
     // Scratch reused by draws and dispatches. The driver consumes these during descriptor updates.
     std::vector<TexUse> resolved_textures_;
     std::vector<VkWriteDescriptorSet> descriptor_writes_;
-    std::vector<VkDescriptorBufferInfo> descriptor_buffers_;
-    std::vector<VkDescriptorImageInfo> descriptor_images_;
-    std::vector<VkBufferView> descriptor_texels_;
+    std::vector<ResourceBinding> descriptor_bindings_;
     std::array<uint64_t, kStatCount> stats_{};
     bool stats_on_ = false;
     bool trace_on_ = false;  // TOAD_RENDER_TRACE

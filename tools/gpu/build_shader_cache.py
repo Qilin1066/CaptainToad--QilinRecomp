@@ -45,6 +45,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.realpath(os.path.join(HERE, "..", ".."))
 sys.path.insert(0, REPO)
 sys.path.insert(0, os.path.dirname(HERE))  # The installed kit has its own tools/staged_output.py.
+sys.path.insert(0, HERE)
+import shader_archives as sa  # noqa: E402
 from tools.staged_output import RollbackFailure, output_stage, publish_staged  # noqa: E402
 
 # The translator's source: Ryubing (MIT), the maintained continuation of Ryujinx.
@@ -193,13 +195,12 @@ def source_stamp(a, shader_dirs):
     romfs = os.path.realpath(a.romfs)
     exefs = os.path.realpath(a.exefs) if a.exefs else None
     trees = {"romfs": {}, "exefs": {}}
-    romfs_roots = [romfs] if a.all_romfs else [os.path.join(romfs, d) for d in shader_dirs]
-    for root, name, base in [(p, "romfs", romfs) for p in romfs_roots] + ([(exefs, "exefs", exefs)] if exefs else []):
-        for dirpath, _, names in os.walk(root):
-            for n in names:
-                path = os.path.join(dirpath, n)
-                st = os.stat(path)
-                trees[name][os.path.relpath(path, base).replace(os.sep, "/")] = [st.st_size, st.st_mtime_ns]
+    try:
+        for tree, name, path in sa.shader_paths(romfs, exefs, a.all_romfs, shader_dirs):
+            st = os.stat(path)
+            trees[tree][name] = [st.st_size, st.st_mtime_ns]
+    except OSError as error:
+        raise ValueError(f"can't inspect shader inputs: {error}") from error
     return {"roots": [romfs, exefs], "all_romfs": a.all_romfs, "files": trees,
             "extractor": sha256_of(os.path.join(HERE, "shader_archives.py"))}
 
@@ -293,9 +294,10 @@ def build_plan(a, work, out, translator_file, source):
     if not translator_file:
         reasons.append("translator must be resolved before cache freshness can be confirmed")
     jobs = job_cache_path(work, source)
+    jobs_cached = os.path.isfile(os.path.join(jobs, "jobs.tsv"))
     return {"up_to_date": not reasons, "pack": out, "work": work, "translator": translator_file,
-            "validator": validator, "threads": a.threads, "jobs_cached": os.path.isfile(os.path.join(jobs, "jobs.tsv")),
-            "reuse_jobs": not a.clean and os.path.isfile(os.path.join(jobs, "jobs.tsv")),
+            "validator": validator, "threads": a.threads, "jobs_cached": jobs_cached,
+            "reuse_jobs": not a.clean and jobs_cached,
             "inputs": {name: len(files) for name, files in source["files"].items()}, "reasons": reasons}
 
 
@@ -358,8 +360,6 @@ def main():
     if a.json and not a.plan:
         ap.error("--json is available with --plan")
     work = os.path.realpath(a.work)
-    sys.path.insert(0, HERE)
-    import shader_archives as sa  # noqa: E402
     if sa.inside_repository(work):
         sys.exit(f"the work folder holds game data and must be outside the repository: {work}")
     out = os.path.realpath(a.out) if a.out else os.path.join(work, "shaders.pack")
