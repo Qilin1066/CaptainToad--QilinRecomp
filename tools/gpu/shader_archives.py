@@ -383,7 +383,7 @@ def open_blob(d, base, size, path):
         c = parse_bahs(d, base, path, size)
     elif is_nvn_raw(d, base, size):
         c = parse_nvn_raw(d, base, size, path)
-    elif size and struct.pack("<I", CONTROL_MAGIC) in bytes(d[base:base + size]):
+    elif size and d.find(struct.pack("<I", CONTROL_MAGIC), base, base + size) >= 0:
         c = Container("BLOB", path, base, size)  # unknown member with control sections: swept below
     if c is None or not (c.stages or c.children or c.kind == "BLOB"):
         return None
@@ -412,6 +412,13 @@ def yaz0(data):
 
     while len(out) < size:
         flags = take()
+        if flags == 0xFF and size - len(out) >= 8:
+            end = src + 8
+            if end > len(data):
+                raise ValueError("truncated Yaz0 stream")
+            out.extend(data[src:end])
+            src = end
+            continue
         for _ in range(8):
             if len(out) == size:
                 break
@@ -429,9 +436,10 @@ def yaz0(data):
                 if back + n <= dst:
                     out.extend(out[back:back + n])
                 else:
-                    for _ in range(n):
-                        out.append(out[back])
-                        back += 1
+                    # Overlap repeats the bytes between the reference and the current output position.
+                    period = out[back:dst]
+                    repeats = (n + len(period) - 1) // len(period)
+                    out.extend((period * repeats)[:n])
             flags <<= 1
     return bytes(out)
 

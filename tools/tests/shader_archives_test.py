@@ -73,6 +73,19 @@ class ShaderArchivesTests(unittest.TestCase):
             with self.subTest(data=data), self.assertRaisesRegex(ValueError, "Yaz0"):
                 archives.yaz0(data)
 
+    def test_yaz_bulk_literals_and_overlapping_patterns(self):
+        self.assertEqual(archives.yaz0(yaz(9, b"\xffabcdefgh\x80i")), b"abcdefghi")
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            archives.yaz0(yaz(8, b"\xffabcdefg"))
+        self.assertEqual(archives.yaz0(yaz(10, b"\xe0ABC\x50\x02")), b"ABCABCABCA")
+        self.assertEqual(archives.yaz0(yaz(276, b"\xe0ABC\0\x02\xff")), b"ABC" * 92)
+
+    def test_opaque_member_magic_search_stays_inside_the_payload(self):
+        blob = bytearray(16)
+        struct.pack_into("<I", blob, 8, archives.CONTROL_MAGIC)
+        self.assertIsNone(archives.open_blob(blob, 0, 8, "member"))
+        self.assertEqual(archives.open_blob(blob, 0, 12, "member").kind, "BLOB")
+
     def test_yaz_bad_references_and_impossible_size(self):
         for data, message in ((yaz(3, b"\0\x10\0"), "precedes"),
                               (yaz(4, b"\x80A\x40\0"), "exceeds declared"),
