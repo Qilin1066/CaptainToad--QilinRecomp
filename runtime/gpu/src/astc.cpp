@@ -43,10 +43,24 @@ constexpr Range kRanges[21] = {{0, 0, 1}, {1, 0, 0}, {0, 0, 2}, {0, 1, 0}, {1, 0
                                {1, 0, 2}, {0, 0, 4}, {0, 1, 2}, {1, 0, 3}, {0, 0, 5}, {0, 1, 3}, {1, 0, 4},
                                {0, 0, 6}, {0, 1, 4}, {1, 0, 5}, {0, 0, 7}, {0, 1, 5}, {1, 0, 6}, {0, 0, 8}};
 
-int ise_bits(int count, int r) {
+constexpr int ise_bits(int count, int r) {
     const Range& q = kRanges[r];
     return count * q.bits + (q.trits ? (8 * count + 4) / 5 : q.quints ? (7 * count + 2) / 3 : 0);
 }
+
+// Endpoint counts are always even, up to 18. Precompute the largest legal
+// quantization range for each bit budget, including ranges that tie in size.
+constexpr auto kColorRanges = [] {
+    std::array<std::array<int8_t, 128>, 9> table{};
+    for (int count = 2; count <= 18; count += 2) {
+        auto& budgets = table[count / 2 - 1];
+        budgets.fill(-1);
+        for (int range = 4; range < 21; ++range)
+            for (int bits = ise_bits(count, range); bits < 128; ++bits)
+                budgets[bits] = static_cast<int8_t>(range);
+    }
+    return table;
+}();
 
 struct IseValue {
     uint8_t digit = 0;  // the trit or quint
@@ -330,9 +344,16 @@ struct PartitionSelector {
 
 void error_texel(uint8_t* rgba) { rgba[0] = 0xFF, rgba[1] = 0, rgba[2] = 0xFF, rgba[3] = 0xFF; }
 
+void solid_block(uint32_t bw, uint32_t bh, uint8_t* rgba, size_t pitch, const uint8_t (&color)[4]) {
+    if (!bw || !bh) return;
+    for (uint32_t x = 0; x < bw; ++x) std::memcpy(rgba + 4 * x, color, 4);
+    const size_t row_bytes = 4 * bw;
+    for (uint32_t y = 1; y < bh; ++y) std::memcpy(rgba + y * pitch, rgba, row_bytes);
+}
+
 bool error_block(uint32_t bw, uint32_t bh, uint8_t* rgba, size_t pitch) {
-    for (uint32_t y = 0; y < bh; ++y)
-        for (uint32_t x = 0; x < bw; ++x) error_texel(rgba + y * pitch + 4 * x);
+    constexpr uint8_t magenta[4] = {0xFF, 0, 0xFF, 0xFF};
+    solid_block(bw, bh, rgba, pitch, magenta);
     return false;
 }
 
@@ -349,8 +370,7 @@ bool decode_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, uint8
         if (!no_extent && (s0 >= s1 || t0 >= t1)) return error_block(bw, bh, rgba, pitch);
         uint8_t c[4];
         for (int k = 0; k < 4; k++) c[k] = uint8_t(b.get(64 + 16 * k, 16) >> 8);
-        for (uint32_t y = 0; y < bh; ++y)
-            for (uint32_t x = 0; x < bw; ++x) std::memcpy(rgba + y * pitch + 4 * x, c, 4);
+        solid_block(bw, bh, rgba, pitch, c);
         return true;
     }
     int wx = 0, wy = 0, wrange = 0;
@@ -381,10 +401,8 @@ bool decode_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, uint8
     int ncolors = 0;
     for (int p = 0; p < partitions; p++) ncolors += int((cem[p] >> 2) + 1) * 2;
     if (ncolors > 18 || below < color_start) return error_block(bw, bh, rgba, pitch);
-    int crange = -1;
-    for (int r = 20; r >= 0 && crange < 0; r--)
-        if (ise_bits(ncolors, r) <= below - color_start) crange = r;
-    if (crange < 4) return error_block(bw, bh, rgba, pitch);  // fewer than 6 levels: not a legal encoding
+    const int crange = kColorRanges[ncolors / 2 - 1][below - color_start];
+    if (crange < 0) return error_block(bw, bh, rgba, pitch);  // fewer than 6 levels: not a legal encoding
     IseValue cv[18];
     ise_decode(b, color_start, ncolors, crange, cv);
     uint8_t colors[18], ep[4][2][4];
