@@ -64,6 +64,7 @@ enum Hook : int {
     kEuiLayoutCalc,
     kFrameworkInit,
     kDtaInit,
+    kBloomDraw,
     kStressBufferX,
     kStressBufferY,
     kRenderVariables,
@@ -436,6 +437,30 @@ void layout_calc(CPU& c, Hook h) {
 
 constexpr uint64_t kFrameworkDocked = 0x279;  // al::GameFrameworkNx: the docked frame buffer (+0x220), else +0x230
 uint64_t g_framework = 0;  // the framework (initializeGraphicsSystem's)
+
+// agl::pfx::Bloom::draw_(context, view, arg, bool): the glow's mips and Gaussian passes take their working sizes, and so
+// the distance between their samples, from the view's viewport scale (bloom+0x588: the per-view contexts, 0xc98 bytes
+// each, the scale at +0xc50; bloom+0x580: how many). In a frame buffer of more lines than the console's the same samples
+// lie closer together on the screen and the glow shrinks: the scale is measured against the console's lines for the
+// call, so the glow spreads as far as on the console.
+constexpr uint64_t kBloomViews = 0x580, kBloomContexts = 0x588, kBloomContextSize = 0xc98, kBloomViewportScale = 0xc50;
+void hook_bloom_draw(CPU& c) {
+    const bool docked = !g_framework || ld<uint8_t>(g_framework + kFrameworkDocked);
+    const uint32_t native = docked ? kDockedHeight : kHandheldHeight;
+    const uint32_t lines = (docked ? g_display : g_handheld).height;
+    const uint64_t bloom = c.x[0];
+    const uint64_t contexts = lines > native && guest_ptr(bloom) ? ld<uint64_t>(bloom + kBloomContexts) : 0;
+    if (!guest_ptr(contexts)) return g_orig[kBloomDraw](c);
+    const uint32_t view = uint32_t(c.x[2]), views = ld<uint32_t>(bloom + kBloomViews);
+    const uint64_t at = contexts + uint64_t(view < views ? view : 0) * kBloomContextSize + kBloomViewportScale;
+    const float scale = ld<float>(at);
+    st<float>(at, scale * float(native) / float(lines));
+    static bool said = false;
+    if (!said) log("game: the glow drawn as wide as at %u lines (%u here)", native, lines);
+    said = true;
+    g_orig[kBloomDraw](c);
+    st<float>(at, scale);
+}
 
 // al::GameFrameworkNx::procFrame_(): one host frame (the task manager's calc, then the draw, then present).
 void hook_proc_frame(CPU& c) {
@@ -1202,6 +1227,7 @@ constexpr OverrideSpec kOverrides[] = {
     {"euiLayoutCalculateImpl", kEuiLayoutCalc, &hook_eui_layout_calc},
     {"frameworkInitialize", kFrameworkInit, &hook_framework_initialize},
     {"dynamicTextureAllocatorInit", kDtaInit, &hook_dta_initialize},
+    {"bloomDraw", kBloomDraw, &hook_bloom_draw},
     {"stressBufferSizeX", kStressBufferX, &hook_stress_buffer_x},
     {"stressBufferSizeY", kStressBufferY, &hook_stress_buffer_y},
     {"renderVariablesCtor", kRenderVariables, &hook_render_variables},

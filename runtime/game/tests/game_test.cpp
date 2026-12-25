@@ -292,6 +292,13 @@ alignas(16) uint8_t g_guest_stack[4096];
 // The root heap's size and the effect textures' pool, as the game's own functions were given them.
 uint64_t framework_root_size = 0, dta_size = 0, dta_heap = 0;
 void game_framework_initialize(nx::CPU& c) { framework_root_size = *reinterpret_cast<const uint64_t*>(c.x[0]); }
+struct GuestBloom {  // agl::pfx::Bloom's per-view contexts: count +0x580, array +0x588
+    alignas(8) uint8_t b[0x590]{};
+    alignas(8) uint8_t views[2][0xc98]{};
+    float& scale(int view) { return *reinterpret_cast<float*>(views[view] + 0xc50); }
+} g_bloom;
+float bloom_scale[2] = {};
+void game_bloom_draw(nx::CPU&) { bloom_scale[0] = g_bloom.scale(0), bloom_scale[1] = g_bloom.scale(1); }
 void game_dta_initialize(nx::CPU& c) { dta_size = c.x[2], dta_heap = c.x[4]; }
 
 uint64_t g_now = 0;
@@ -323,6 +330,7 @@ void set_up_module() {
     entry("euiLayoutCalculateImpl") = &game_layout_calc;
     entry("frameworkInitialize") = &game_framework_initialize;
     entry("dynamicTextureAllocatorInit") = &game_dta_initialize;
+    entry("bloomDraw") = &game_bloom_draw;
     g_updater.cam.pos = {0, 100, 500};
     g_updater.cam.at = {0, 0, 0};
     g_updater.cam.up = {0, 1, 0};
@@ -346,7 +354,7 @@ static void test_table() {
         check(s.size > 0, "sites have a size");
         if (s.use == Use::Override) ++overrides;
     }
-    check(overrides == 22, "twenty-two overrides");
+    check(overrides == 23, "twenty-three overrides");
     for (const char* id : {"procFrame", "gameSystemMovement", "controllerMgrCalc", "initAgl", "perspectiveSet",
                            "initializeGraphicsSystem", "alInitDrawInfo", "euiSetupDrawInfoOrtho", "ui2dLayoutCalculateImpl",
                            "euiLayoutCalculateImpl", "shadowMapSetSize"})
@@ -379,7 +387,7 @@ static void test_dispatched_list() {
         check(found, "dispatched: an override of the table");
         ++rows;
     }
-    check(rows == 17, "dispatched: the seventeen directly called overrides");
+    check(rows == 18, "dispatched: the eighteen directly called overrides");
 #endif
 }
 
@@ -629,7 +637,7 @@ static void test_overrides() {
     set_up_module();
     const nx::Fn before = entry("procFrame");
     const InstallReport r = install_hooks(&fake_clock);
-    check(r.version == g_v130 && r.installed == 22 && r.missing == 0 && r.moved == 0, "all overrides installed");
+    check(r.version == g_v130 && r.installed == 23 && r.missing == 0 && r.moved == 0, "all overrides installed");
     // Without the heaps' functions (nothing here has sead's ExpHeap::create) the pool is the game's own.
     {
         uint64_t arg[2] = {0x94b00000, 0};
@@ -761,11 +769,24 @@ static void test_overrides() {
     call("initAgl", *c);
     check(n_agl == 2 && agl_w == 3840 && agl_h == 2160, "initAgl: docked at scale 2");
     check(agl_hw == 2560 && agl_hh == 1440, "initAgl: handheld at scale 2");
+    // The glow's samples as far apart on the screen as on the console, for the call and in its view only.
+    const uint32_t bloom_views = 2;
+    const uint64_t bloom_array = reinterpret_cast<uint64_t>(g_bloom.views);
+    std::memcpy(g_bloom.b + 0x580, &bloom_views, 4);
+    std::memcpy(g_bloom.b + 0x588, &bloom_array, 8);
+    g_bloom.scale(0) = g_bloom.scale(1) = 1.0f;
+    c->x[0] = reinterpret_cast<uint64_t>(g_bloom.b), c->x[2] = 1;
+    call("bloomDraw", *c);
+    check(near(bloom_scale[0], 1.0f) && near(bloom_scale[1], 0.5f), "glow: measured in the console's lines at scale 2");
+    check(near(g_bloom.scale(1), 1.0f), "glow: the view's scale is the game's again");
     // At the game's own scale and shape nothing is rewritten; sizes other than the game's own are left alone.
     set_settings(Settings{});
     c->x[4] = 1920, c->x[5] = 1080, c->x[6] = 1280, c->x[7] = 720;
     call("initAgl", *c);
     check(agl_w == 1920 && agl_h == 1080 && agl_hw == 1280 && agl_hh == 720, "initAgl: the game's own at scale 1");
+    c->x[0] = reinterpret_cast<uint64_t>(g_bloom.b), c->x[2] = 1;
+    call("bloomDraw", *c);
+    check(near(bloom_scale[1], 1.0f), "glow: the game's own at scale 1");
     s.render_scale = 2.0f;
     set_settings(s);
     c->x[4] = 1600, c->x[5] = 900, c->x[6] = 1024, c->x[7] = 576;
