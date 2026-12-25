@@ -128,15 +128,16 @@ bool parse_record(std::vector<uint32_t> words, Loaded& out) {
 struct ShaderPack::State {
     std::vector<IndexEntry> index;
     std::vector<uint8_t> bytes;  // the whole pack (from_bytes), or empty: read from `file`
-    mutable std::mutex mutex;
+    mutable std::mutex file_mutex;    // a cold file read can block without holding up cached lookups
     mutable std::ifstream file;
+    mutable std::mutex loaded_mutex;
     mutable std::unordered_map<size_t, std::unique_ptr<Loaded>> loaded;  // by index position
 
     enum class Record { ok, malformed, unreadable };
 
     bool read_at(uint64_t position, void* destination, size_t size) const {
         if (bytes.empty()) {
-            const std::lock_guard lock(mutex);
+            const std::lock_guard lock(file_mutex);
             file.clear();
             const auto offset = static_cast<std::streamoff>(position);
             if (file.tellg() != offset) file.seekg(offset);
@@ -308,14 +309,14 @@ std::expected<const ShaderInfo*, ShaderError> ShaderPack::find(const ShaderKey& 
         return &record->info;
     };
     {
-        const std::lock_guard lock(state_->mutex);
+        const std::lock_guard lock(state_->loaded_mutex);
         if (auto found = state_->loaded.find(at); found != state_->loaded.end()) return result(found->second);
     }
     auto loaded = std::make_unique<Loaded>();
     const auto status = state_->read_record(*it, *loaded);
     if (status == State::Record::unreadable) return std::unexpected(ShaderError::bad_record);
     if (status == State::Record::malformed) loaded.reset();
-    const std::lock_guard lock(state_->mutex);
+    const std::lock_guard lock(state_->loaded_mutex);
     const auto found = state_->loaded.try_emplace(at, std::move(loaded)).first;
     return result(found->second);
 }
@@ -330,6 +331,7 @@ ShaderKey shader_key(std::span<const uint8_t> code_block) {
 std::string to_hex(const ShaderKey& key) {
     static constexpr char kDigits[] = "0123456789abcdef";
     std::string out;
+    out.reserve(2 * key.size());
     for (uint8_t b : key) out += kDigits[b >> 4], out += kDigits[b & 15];
     return out;
 }
