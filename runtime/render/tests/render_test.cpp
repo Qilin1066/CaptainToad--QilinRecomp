@@ -307,6 +307,14 @@ PFN_vkCreateBufferView create_buffer_view;
 uint32_t buffer_views_created = 0;
 PFN_vkCmdBindPipeline bind_pipeline;
 uint32_t pipelines_bound = 0;
+PFN_vkUpdateDescriptorSets update_descriptors;
+uint32_t descriptor_batches = 0;
+
+VKAPI_ATTR void VKAPI_CALL count_descriptor_update(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes,
+                                                   uint32_t copies, const VkCopyDescriptorSet* copy_info) {
+    ++descriptor_batches;
+    update_descriptors(device, count, writes, copies, copy_info);
+}
 
 VKAPI_ATTR void VKAPI_CALL count_pipeline_bind(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline) {
     ++pipelines_bound;
@@ -1043,6 +1051,8 @@ int main() {
     create_program(kBuffer, buffer);
     bind_pipeline = vkCmdBindPipeline;
     vkCmdBindPipeline = count_pipeline_bind;
+    update_descriptors = vkUpdateDescriptorSets;
+    vkUpdateDescriptorSets = count_descriptor_update;
     run({
         BindProgram{kFillBuffer},
         SetTexturePool{1},
@@ -1053,7 +1063,8 @@ int main() {
     pump();
     finish();
     expect(pipelines_bound == 1, "dispatch: both dispatches reuse one pipeline bind");
-    pipelines_bound = 0;
+    expect(descriptor_batches == 1, "dispatch: both dispatches reuse one descriptor update");
+    pipelines_bound = descriptor_batches = 0;
     {
         const uint8_t want[16] = {255, 0, 0, 255, 255, 255, 0, 255, 0, 255, 255, 255, 255, 0, 255, 255};
         expect(std::memcmp(texel_memory.data(), want, 16) == 0, "write-back: the image buffer's texels in memory");
@@ -1075,7 +1086,9 @@ int main() {
     pump();
     vkCreateBufferView = create_buffer_view;
     vkCmdBindPipeline = bind_pipeline;
+    vkUpdateDescriptorSets = update_descriptors;
     expect(pipelines_bound == 1, "draw: both draws reuse one pipeline bind");
+    expect(descriptor_batches == 1, "draw: both draws reuse one descriptor update");
     expect(buffer_views_created == 1, "buffer texture: both draws reuse one view");
     present(kWindow);
     pump();

@@ -314,6 +314,7 @@ void Replayer::begin_frame() {
     timing_->begin(f.cmd, size_t(&f - frames_.data()), presents_seen_ + 1);
     f.graphics_pipeline = VK_NULL_HANDLE;
     f.compute_pipeline = VK_NULL_HANDLE;
+    f.graphics_descriptors.program_generation = f.compute_descriptors.program_generation = 0;
     f.support = {};
     f.storage_uniforms = {};
     f.texture_uniforms = {};

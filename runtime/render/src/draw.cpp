@@ -533,35 +533,18 @@ Slice Replayer::storage_slice(const Program& p, const nx::gpu::ShaderInfo& info,
 void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::vector<TexUse>& uses,
                               const Slice& support) {
     const CostScope cost(*this, kCostBind);
-    std::array<VkDescriptorSet, 4> sets{};
-    for (size_t s = 0; s < 4; ++s)
-        if (!p.sets[s].empty()) sets[s] = allocate_set(p.set_layouts[s]);
-    auto& writes = descriptor_writes_;
-    auto& buffers = descriptor_buffers_;
-    auto& images = descriptor_images_;
-    auto& texels = descriptor_texels_;
-    writes.clear(), buffers.clear(), images.clear(), texels.clear();
+    auto& batch = point == VK_PIPELINE_BIND_POINT_GRAPHICS ? cur_->graphics_descriptors : cur_->compute_descriptors;
+    auto& bindings = descriptor_bindings_;
+    bindings.clear();
 
-    size_t buffer_count = 1;  // the shared support buffer
+    size_t binding_count = uses.size() + 1;  // including the shared support buffer
     for (const ShaderStage& st : p.stages)
-        buffer_count += st.info->uniform_buffers.size() + st.info->storage_buffers.size();
-    const auto texel_count = static_cast<size_t>(std::ranges::count(uses, true, &TexUse::buffer));
-    // The writes point into these vectors. Reserve upper bounds before taking any addresses.
-    buffers.reserve(buffer_count);
-    images.reserve(uses.size() - texel_count);
-    texels.reserve(texel_count);
-    writes.reserve(buffer_count + uses.size());
+        binding_count += st.info->uniform_buffers.size() + st.info->storage_buffers.size();
+    bindings.reserve(binding_count);
     auto write_buffer = [&](uint32_t set, uint32_t binding, VkDescriptorType type, const Slice& sl, VkDeviceSize max) {
-        if (set >= 4 || !sets[set]) return;
+        if (set >= p.sets.size() || p.sets[set].empty()) return;
         const VkDeviceSize range = std::max<VkDeviceSize>(std::min<VkDeviceSize>((sl.size + 15) / 16 * 16, max), 16);
-        buffers.push_back({sl.buffer, sl.offset, range});
-        auto w = vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-        w.dstSet = sets[set];
-        w.dstBinding = binding;
-        w.descriptorCount = 1;
-        w.descriptorType = type;
-        w.pBufferInfo = &buffers.back();
-        writes.push_back(w);
+        bindings.push_back({set, binding, 0, type, ResourceBinding::Buffer{{sl.buffer, sl.offset, range}}});
     };
     const VkDeviceSize max_ubo = gpu_.properties.limits.maxUniformBufferRange;
     write_buffer(0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, support, max_ubo);  // the support buffer, every stage's
@@ -574,28 +557,49 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
                          gpu_.properties.limits.maxStorageBufferRange);
     }
     for (const TexUse& u : uses) {
-        if (u.set >= 4 || !sets[u.set]) continue;
-        auto w = vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-        w.dstSet = sets[u.set];
-        w.dstBinding = u.binding;
-        w.dstArrayElement = u.element;
-        w.descriptorCount = 1;
+        if (u.set >= p.sets.size() || p.sets[u.set].empty()) continue;
         if (u.buffer) {
-            texels.push_back(texel_view(u));
-            w.descriptorType = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
-            w.pTexelBufferView = &texels.back();
+            const auto type = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            bindings.push_back({u.set, u.binding, u.element, type, texel_view(u)});
         } else {
             VkImageView view = u.id ? u.view_handle : VK_NULL_HANDLE;
             VkImageLayout layout = u.layout;
             if (!view) view = dummy_view(u.sampler_type, u.storage), layout = VK_IMAGE_LAYOUT_GENERAL;
-            images.push_back({u.storage ? VK_NULL_HANDLE : (u.sampler ? sampler(*u.sampler) : dummy_sampler_), view,
-                              layout});
-            w.descriptorType = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            w.pImageInfo = &images.back();
+            const VkSampler samp = u.storage ? VK_NULL_HANDLE : (u.sampler ? sampler(*u.sampler) : dummy_sampler_);
+            const auto type = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            bindings.push_back({u.set, u.binding, u.element, type, ResourceBinding::Image{{samp, view, layout}}});
         }
-        writes.push_back(w);
     }
-    vkUpdateDescriptorSets(gpu_.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+
+    // Writes are immutable once recorded. Changed bindings get fresh sets so earlier draws keep their inputs.
+    if (batch.program_generation != p.generation || batch.bindings != bindings) {
+        batch.sets = {};
+        for (size_t s = 0; s < batch.sets.size(); ++s)
+            if (!p.sets[s].empty()) batch.sets[s] = allocate_set(p.set_layouts[s]);
+
+        auto& writes = descriptor_writes_;
+        writes.clear();
+        writes.reserve(bindings.size());
+        for (const ResourceBinding& b : bindings) {
+            auto w = vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+            w.dstSet = batch.sets[b.set];
+            w.dstBinding = b.binding;
+            w.dstArrayElement = b.element;
+            w.descriptorCount = 1;
+            w.descriptorType = b.type;
+            if (const auto* buffer = std::get_if<ResourceBinding::Buffer>(&b.resource))
+                w.pBufferInfo = &buffer->info;
+            else if (const auto* image = std::get_if<ResourceBinding::Image>(&b.resource))
+                w.pImageInfo = &image->info;
+            else
+                w.pTexelBufferView = &std::get<VkBufferView>(b.resource);
+            writes.push_back(w);
+        }
+        if (!writes.empty()) vkUpdateDescriptorSets(gpu_.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+        batch.program_generation = p.generation;
+        batch.bindings.swap(bindings);
+    }
+    const auto& sets = batch.sets;
     for (uint32_t s = 0; s < sets.size();) {
         if (!sets[s]) {
             ++s;

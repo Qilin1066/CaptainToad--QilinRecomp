@@ -248,6 +248,32 @@ struct TexUse {
     VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
 };
 
+struct ResourceBinding {
+    struct Buffer {
+        VkDescriptorBufferInfo info;
+        bool operator==(const Buffer& b) const {
+            return info.buffer == b.info.buffer && info.offset == b.info.offset && info.range == b.info.range;
+        }
+    };
+    struct Image {
+        VkDescriptorImageInfo info;
+        bool operator==(const Image& b) const {
+            return info.sampler == b.info.sampler && info.imageView == b.info.imageView &&
+                   info.imageLayout == b.info.imageLayout;
+        }
+    };
+    uint32_t set, binding, element;
+    VkDescriptorType type;
+    std::variant<Buffer, Image, VkBufferView> resource;
+    bool operator==(const ResourceBinding&) const = default;
+};
+
+struct DescriptorBatch {
+    uint64_t program_generation = 0;
+    std::array<VkDescriptorSet, 4> sets{};
+    std::vector<ResourceBinding> bindings;
+};
+
 struct Frame {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
@@ -275,6 +301,7 @@ struct Frame {
     std::vector<PoolBuffer> big, big_spare;  // chunks for large data, one each (reused like staging)
     std::vector<VkDescriptorPool> pools;
     size_t pool = 0;
+    DescriptorBatch graphics_descriptors, compute_descriptors;
     std::unordered_map<uint64_t, Slice> copied;  // guest range -> its copy this frame
     std::array<uint32_t, 3> support_key{};  // viewport dimensions and alpha test word
     Slice support;                         // the last immutable support buffer in this frame
@@ -491,9 +518,7 @@ private:
     // Scratch reused by draws and dispatches. The driver consumes these during descriptor updates.
     std::vector<TexUse> resolved_textures_;
     std::vector<VkWriteDescriptorSet> descriptor_writes_;
-    std::vector<VkDescriptorBufferInfo> descriptor_buffers_;
-    std::vector<VkDescriptorImageInfo> descriptor_images_;
-    std::vector<VkBufferView> descriptor_texels_;
+    std::vector<ResourceBinding> descriptor_bindings_;
     std::array<uint64_t, kStatCount> stats_{};
     bool stats_on_ = false;
     bool trace_on_ = false;  // TOAD_RENDER_TRACE
