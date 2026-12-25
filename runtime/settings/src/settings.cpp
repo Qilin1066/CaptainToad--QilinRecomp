@@ -1,6 +1,7 @@
 // The settings file (settings.hpp). Runtime code: no std::format.
 #include "nx/settings/settings.hpp"
 #include "qilin/host/settings_storage.hpp"
+#include "qilin/host/writes_under_way.hpp"
 #include "qilin/rt/options.hpp"
 
 #include <algorithm>
@@ -938,10 +939,13 @@ void SettingsWriter::write(const Settings& s) {
 void SettingsWriter::begin(Settings s) {
     writing_ = s;
     try {
+        qilin::host::write_posted();
         going_ = std::async(std::launch::async, [save = save_, folder = folder_, settings = std::move(s)] {
+            const qilin::host::WriteRunning running;
             return save(folder, settings);
         });
     } catch (const std::system_error&) {  // no thread to be had: written here, as before
+        const qilin::host::WriteRunning running;
         std::promise<bool> now;
         now.set_value(save_(folder_, writing_));
         going_ = now.get_future();

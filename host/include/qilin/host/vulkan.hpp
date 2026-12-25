@@ -11,6 +11,7 @@
 #include <volk.h>
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -194,6 +195,13 @@ struct SaveFailures {
         return given_up();
     }
 };
+
+inline bool out_of_memory(VkResult r) { return r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY; }
+// One submission, as vkQueueSubmit2. On Windows a submission is where a card another program has filled
+// says so (out of memory): nothing of it has run then, and it may go through once the frames before are
+// done, or in a moment. So those are waited for, `make_room` gives back what it can, and it is tried
+// again for three seconds before the game ends. The caller must be the one thread submitting to gpu.queue.
+void queue_submit(const Gpu& gpu, const VkSubmitInfo2& info, VkFence fence, const std::function<void()>& make_room = {});
 
 // A buffer or image with its own memory (the renderer will pool these).
 struct Buffer {

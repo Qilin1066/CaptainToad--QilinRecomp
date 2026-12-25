@@ -342,6 +342,9 @@ public:
     void pump();
     void flush();  // the open command buffer submitted
     void wait_all();
+    void make_room();
+    template <class Make>
+    void with_room(const Make& make, const char* what);  // or the process dies
     Screenshot screenshot() const;
     void break_timing_interval() { timing_->break_interval(); }
     bool busy() const;  // GPU work submitted and not yet seen done

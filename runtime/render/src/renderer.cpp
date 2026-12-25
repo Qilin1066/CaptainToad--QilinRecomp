@@ -258,9 +258,39 @@ Replayer::~Replayer() {
     vkDestroyCommandPool(gpu_.device, pool_, nullptr);
 }
 
+// The frames before finished, and what only waits for reuse given back: images retired, spare buffers.
+void Replayer::make_room() {
+    wait_all();
+    for (Frame& f : frames_) {
+        if (&f == cur_) continue;  // (being recorded: its spares are small beside the rest)
+        for (std::vector<PoolBuffer>* spare : {&f.staging_spare, &f.big_spare}) {
+            for (PoolBuffer& b : *spare) memory_->destroy(b);
+            spare->clear();
+        }
+    }
+}
+
+// Graphics memory another program has filled for a moment, or that a resolution just changed still holds twice: room
+// made, and tried again for up to three seconds, before the game ends with the reason.
+template <class Make>
+void Replayer::with_room(const Make& make, const char* what) {
+    VkResult r = make();
+    for (int k = 0; qilin::host::out_of_memory(r) && k < 60; ++k) {
+        if (!k) {
+            static int said = 0;
+            note(said, 5, "%s: no graphics memory just now: trying again for 3 seconds", what);
+            make_room();
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        r = make();
+    }
+    check(r, what);
+}
+
 PoolBuffer Replayer::host_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readable) {
     PoolBuffer b;
-    check(memory_->host_buffer(size, usage, readable, b), "vkAllocateMemory (a buffer)");
+    with_room([&] { return memory_->host_buffer(size, usage, readable, b); }, "vkAllocateMemory (a buffer)");
     return b;
 }
 
@@ -365,7 +395,7 @@ void Replayer::submit_frame(uint64_t ticket) {
     auto si = vk<VkSubmitInfo2>(VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
     si.commandBufferInfoCount = 1;
     si.pCommandBufferInfos = &cbi;
-    check(vkQueueSubmit2(gpu_.queue, 1, &si, f.fence), "vkQueueSubmit2");
+    qilin::host::queue_submit(gpu_, si, f.fence, [this] { make_room(); });
     f.pending = true;
     f.ticket = ticket;
     cur_ticket_ = ticket, open_work_ = 0;
@@ -675,9 +705,9 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
     if (!(limits->sampleCounts & img.samples)) ici.samples = img.samples = VK_SAMPLE_COUNT_1_BIT;
     img.layers = ici.arrayLayers = std::min(img.layers, limits->maxArrayLayers);
     img.levels = ici.mipLevels = std::min(img.levels, limits->maxMipLevels);
-    check(vkCreateImage(gpu_.device, &ici, nullptr, &img.image), "vkCreateImage");
+    with_room([&] { return vkCreateImage(gpu_.device, &ici, nullptr, &img.image); }, "vkCreateImage");
 
-    check(memory_->bind_image(img.image, img.memory), "vkAllocateMemory (an image)");
+    with_room([&] { return memory_->bind_image(img.image, img.memory); }, "vkAllocateMemory (an image)");
     img.bytes = img.memory.size;
     img.heap = gpu_.memory.memoryTypes[img.memory.type].heapIndex;
 

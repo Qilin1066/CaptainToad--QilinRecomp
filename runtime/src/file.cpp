@@ -50,14 +50,25 @@ void rename_file(const std::filesystem::path& from, const std::filesystem::path&
     // A replacement fails for a moment with ACCESS_DENIED or SHARING_VIOLATION while the file it
     // replaces is held: by a virus scanner or the search indexer reading the save just written, a
     // sync client, or another program's rename to the same name. Tried again for up to a second, as
-    // cache_file's, not for a folder or a read-only file in its place, which no wait undoes. (One such
-    // moment failed the save.)
+    // cache_file's, not for a folder in its place, which no wait undoes. (One such moment failed the save.)
+    // A read-only file in the way (settings copied from a disc, an archive or another PC keep the
+    // attribute) is replaced as elsewhere, where a rename doesn't ask the file it replaces: here it was
+    // refused for good, and every later write of that file failed. Its attribute is put back if the
+    // replacement still fails.
+    DWORD cleared = 0;
     for (int tries = 0;; ++tries) {
         if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
         const DWORD error = GetLastError();
         const DWORD attributes = GetFileAttributesW(to.c_str());
+        if (!cleared && error == ERROR_ACCESS_DENIED && attributes != INVALID_FILE_ATTRIBUTES &&
+            (attributes & FILE_ATTRIBUTE_READONLY) && !(attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            SetFileAttributesW(to.c_str(), attributes & ~DWORD{FILE_ATTRIBUTE_READONLY})) {
+            cleared = attributes;
+            continue;
+        }
         if (tries == 100 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
             (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)))) {
+            if (cleared) (void)SetFileAttributesW(to.c_str(), cleared);
             ec.assign(static_cast<int>(error), std::system_category());
             return;
         }

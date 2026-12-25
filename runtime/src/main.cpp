@@ -24,6 +24,7 @@
 #include <qilin/command_line.hpp>
 #include <qilin/host/crash_report.hpp>
 #include <qilin/host/short_memory.hpp>
+#include <qilin/host/writes_under_way.hpp>
 #include <qilin/path.hpp>
 #include <qilin/rt/fault_text.hpp>
 #include <qilin/rt/file.hpp>
@@ -297,6 +298,7 @@ void on_fault(const char* what) {
         backtrace(t->ctx);
     }
     flush_log();
+    qilin::host::settle_writes();  // (a save or the settings another thread is writing: two seconds at most)
     static char box[1400];
     std::snprintf(box, sizeof box, "The game crashed: %s.\n\nThe log, captaintoad.log in the data folder, has more.", what);
     qilin::host::show_stop_reason(kTitle, box);
@@ -325,6 +327,7 @@ void on_fault(const char* what) {
     }
     flush_log_for_fault();  // the lines queued before the fault, first
     qilin::rt::write_fault_text(text.view(), fault_log_path());
+    qilin::host::settle_writes();  // (a save or the settings another thread is writing: two seconds at most)
     std::_Exit(3);
 #endif
 }
@@ -355,6 +358,7 @@ void kernel_init() { plat::set_fault_handler(on_fault); }
     if (KThread* t = self_thread()) log("  guest thread %llx, lr %s", (unsigned long long)t->id, describe(t->ctx.x[30]).c_str());
     if (const char* line = qilin::rt::build()) log("  build: %s", line);
     flush_log();
+    qilin::host::settle_writes();  // (a save or the settings another thread is writing: two seconds at most)
     static char box[1400];
     std::snprintf(box, sizeof box, "The game stopped: %s.\n\nThe log, captaintoad.log in the data folder, has more.", what);
     qilin::host::show_stop_reason(kTitle, box);

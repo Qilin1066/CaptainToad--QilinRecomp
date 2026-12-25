@@ -350,6 +350,7 @@ struct Display::Impl {
     // a few, then it is used as it is (a surface that stays suboptimal would
     // otherwise cost a rebuild, with a wait for the GPU, every frame).
     unsigned suboptimal_rebuilds = 0;
+    FailingFor swapchain_refused;  // (build_swapchain)
     unsigned surfaces_lost = 0;  // in a row, each within five seconds of the last
     std::chrono::steady_clock::time_point losing_since{};    // the first of them
     std::chrono::steady_clock::time_point surface_made{};    // the last time it was made again
@@ -1062,7 +1063,16 @@ struct Display::Impl {
         if (swapchain) vkDestroySwapchainKHR(gpu.device, swapchain, nullptr);
         swapchain = VK_NULL_HANDLE;
         waitable_id = 0;
+        // Some drivers refuse one while the screen changes mode, another program holds it full screen or
+        // the graphics memory is full: this picture isn't shown, and the next asks again, for ten
+        // seconds of asking. (It ended the game at the first.)
+        if (made == VK_ERROR_INITIALIZATION_FAILED || made == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR || out_of_memory(made)) {
+            if (swapchain_refused.failed(std::chrono::steady_clock::now()) > std::chrono::seconds(10)) check(made, "vkCreateSwapchainKHR");
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));  // (nothing else paces the pictures meanwhile)
+            return false;
+        }
         if (!surface_ready(made, "vkCreateSwapchainKHR")) return false;
+        swapchain_refused.worked();
         swapchain = next;
         if (!surface_ready(vkGetSwapchainImagesKHR(gpu.device, swapchain, &n, nullptr), "vkGetSwapchainImagesKHR")) return false;
         if (!n) return false;
@@ -2417,7 +2427,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
         si.signalSemaphoreInfoCount = 1;
         si.pSignalSemaphoreInfos = &signal;
     }
-    check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+    queue_submit(d.gpu, si, d.done);
     if (!src) d.upload_pending = false;
     if (!d.window) {
         d.headless_pixels_ready = true;
@@ -2612,7 +2622,7 @@ std::vector<uint8_t> Display::read_back() {
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = 1;
     si.pCommandBufferInfos = &cbi;
-    check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+    queue_submit(d.gpu, si, d.done);
     wait_fence(d.gpu.device, d.done, "the last picture");
     d.readback_current = &out == &d.readback;
     const auto* p = static_cast<const uint8_t*>(out.mapped);
@@ -2662,7 +2672,8 @@ static std::optional<SDL_DisplayMode> even_mode(SDL_DisplayID id, const Picture&
     double best_hz = 0.0;
     for (int i = 0; modes && i < n; ++i) {
         const SDL_DisplayMode& mode = *modes[i];
-        if (mode.w != desk->w || mode.h != desk->h) continue;
+        // (At the desktop's pixel density too: a Retina desktop's 1x mode of the same size has a quarter of its pixels.)
+        if (mode.w != desk->w || mode.h != desk->h || mode.pixel_density != desk->pixel_density) continue;
         const double hz = mode_refresh(mode).hz();
         if (hz > best_hz && even_refresh(hz)) best = &mode, best_hz = hz;
     }

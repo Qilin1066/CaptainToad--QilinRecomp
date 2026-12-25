@@ -26,6 +26,7 @@
 
 #include <nx/runtime.h>
 #include <qilin/host/crash_report.hpp>
+#include <qilin/host/writes_under_way.hpp>
 #include <qilin/path.hpp>
 #include <qilin/rt/file.hpp>
 #include <qilin/rt/report.hpp>
@@ -275,6 +276,7 @@ void fatal(const char* fmt, ...) {
     log("FATAL: %s", buf);
     if (const char* line = qilin::rt::build()) log("  build: %s", line);  // (a report sent on its own says which)
     flush_log();
+    qilin::host::settle_writes();  // (a save or the settings another thread is writing: two seconds at most)
     // (Windows: a player who started the game by a double click sees no messages: the window simply vanished.)
     qilin::host::show_stop_reason("Captain Toad: Treasure Tracker", buf);
     plat::exit_process(1);

@@ -13,6 +13,14 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 - Play at the right speed when the computer can't hold 60 frames a second: at the default frame rate the game went into slow motion; now a late frame makes the steps it missed, as it already did at every other frame rate.
 - Draw the glow around bright things as wide as on the console at an internal resolution above 100%; it shrank as the resolution grew.
+- Windows: signing out, restarting or shutting down with the game open ends it properly too, the save and the settings written first; a cancelled sign-out leaves it running.
+- A crash waits, two seconds at most, for a save or the settings being written at that moment, which were lost with it.
+- Keep playing when the graphics driver refuses the window's images for a moment (a screen changing mode, another program in full screen): asked again for ten seconds.
+- Keep playing when another program has filled the graphics card's memory for a moment: what isn't needed is given back and the work tried again for three seconds.
+- No crash when the memory for FSR 3 runs out just as it starts: it is tried again at the next picture.
+- Save the settings over a file marked read-only (copied from a disc or another PC) on Windows.
+- Say in the log that a graphics card's driver is missing when the processor has to draw everything, and don't stop the game for being slow at it.
+- Keep a Mac's Retina resolution in full screen when the refresh rate is changed for even frames.
 - The launcher is new (40): the big files can go to another folder or drive, split game files are joined, the window speaks German, French, Spanish and Italian, and a stopped download goes on where it was. The first start after this update compiles the game once in full; later updates compile only what changed.
 - Remember the window: its size, place and whether it was maximized are there again at the next start (`window_width`, `window_height`, `window_x`, `window_y`, `window_maximized`).
 - Keep the game running while its window is moved or resized on Windows.

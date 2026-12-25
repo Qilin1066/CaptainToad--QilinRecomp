@@ -24,6 +24,7 @@
 #include <nx/save/commit.hpp>
 #include <nx/save/import.hpp>
 
+#include <qilin/host/writes_under_way.hpp>
 #include <qilin/path.hpp>
 #include <qilin/rt/file.hpp>
 
@@ -116,7 +117,26 @@ std::timed_mutex g_lock;
 // flush, size, close, the save's mounts and its commit). A commit, a write and a flush hold this one alone through
 // their disk work (a commit's copies and syncs, a file's sync: 8-145 ms each on a hard disk), so the game's reads,
 // its streamed sound and its loads among them, aren't stopped behind a save; they need only g_lock.
-std::timed_mutex g_write_lock;
+class WritersTurn {
+public:
+    void lock() { turn_.lock(), begin(); }
+    void unlock() { writing_.reset(), turn_.unlock(); }
+    template <class Time>
+    bool try_lock_until(const Time& until) {
+        if (!turn_.try_lock_until(until)) return false;
+        begin();
+        return true;
+    }
+    // Held on, with nothing being written (fs_hold_for_exit): a crash from here on needn't wait.
+    void rest() { writing_.reset(); }
+
+private:
+    // Counted for a crash's wait (writes_under_way.hpp), which can take no lock.
+    void begin() { qilin::host::write_posted(), writing_.emplace(); }
+    std::timed_mutex turn_;
+    std::optional<qilin::host::WriteRunning> writing_;
+};
+WritersTurn g_write_lock;
 // The mount table's own lock, held only to look a mount up or change the table (never across host I/O). Order:
 // g_write_lock, g_lock, g_files_lock, g_mounts_lock, a mount's `handles`, its `readers`. A mount is removed with g_lock,
 // g_files_lock and this one held exclusively, and only once its reads are done (`readers`).
@@ -264,7 +284,7 @@ NX_HLE("_ZN2nn2fs8MountRomEPKcPvm", mount_rom);
 
 // Makes the (empty) save data if there's none, after finishing or dropping a commit a crash cut short.
 void ensure_save_data(CPU& c) {
-    const std::lock_guard wk(g_write_lock);  // (before g_lock)
+    const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     std::error_code ec;
     stdfs::create_directories(data_root(), ec);
@@ -291,7 +311,7 @@ void mount_save_data(CPU& c) {
         c.x[0] = kPathNotFound;
         return;
     }
-    const std::lock_guard wk(g_write_lock);  // (before g_lock)
+    const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     bool taken = false;
     {
@@ -325,7 +345,7 @@ NX_HLE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", mount_save_data);
 // The working copy becomes the committed save, in one step (commit.hpp). Files still open for writing are taken
 // as they are now (the console refuses the commit; the game closes its file first).
 void commit_save_data(CPU& c) {
-    const std::lock_guard wk(g_write_lock);  // (held to the end: no write, delete or unmount meanwhile)
+    const std::lock_guard<WritersTurn> wk(g_write_lock);  // (held to the end: no write, delete or unmount meanwhile)
     std::unique_lock lk(g_lock);
     int found = 0;  // 0 none, 1 not the save's, 2 the save's
     {
@@ -394,7 +414,7 @@ void unmount(CPU& c) {
     // Taken out of the table: closed after the table's lock (a read-only mount's files after g_lock too).
     decltype(g_mounts)::node_type gone;
     std::vector<File> closing;
-    const std::lock_guard wk(g_write_lock);  // (before g_lock)
+    const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     {
         const std::lock_guard files(g_files_lock);
@@ -478,7 +498,7 @@ NX_HLE("_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", get_free_space_size);
 NX_HLE("_ZN2nn2fs17GetTotalSpaceSizeEPlPKc", get_total_space_size);
 
 void create_file(CPU& c) {
-    const std::lock_guard wk(g_write_lock);  // (before g_lock)
+    const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     auto p = resolve(str(c.x[0]));
     if (!p) {
@@ -528,7 +548,7 @@ void create_file(CPU& c) {
 NX_HLE("_ZN2nn2fs10CreateFileEPKcl", create_file);
 
 void delete_file(CPU& c) {
-    const std::lock_guard wk(g_write_lock);  // (before g_lock)
+    const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     auto p = resolve(str(c.x[0]));
     std::error_code ec;
@@ -543,7 +563,7 @@ void delete_file(CPU& c) {
 NX_HLE("_ZN2nn2fs10DeleteFileEPKc", delete_file);
 
 void create_directory(CPU& c) {
-    const std::lock_guard wk(g_write_lock);  // (before g_lock)
+    const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     auto p = resolve(str(c.x[0]));
     std::error_code ec;
@@ -560,7 +580,7 @@ void create_directory(CPU& c) {
 NX_HLE("_ZN2nn2fs15CreateDirectoryEPKc", create_directory);
 
 void delete_directory(CPU& c) {
-    const std::lock_guard wk(g_write_lock);  // (before g_lock)
+    const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
     const std::lock_guard lk(g_lock);
     const auto p = resolve(str(c.x[0]));
     std::error_code ec;
@@ -584,7 +604,7 @@ void delete_directory(CPU& c) {
 NX_HLE("_ZN2nn2fs15DeleteDirectoryEPKc", delete_directory);
 
 void rename_entry(CPU& c, stdfs::file_type type) {
-    const std::lock_guard wk(g_write_lock);  // (before g_lock)
+    const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
     const std::lock_guard lk(g_lock);
     const auto source = resolve(str(c.x[0]));
     const auto target = resolve(str(c.x[1]));
@@ -730,7 +750,7 @@ void close_file(CPU& c) {
         }
         return;
     }
-    const std::lock_guard wk(g_write_lock);  // (before g_lock)
+    const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     if (File* f = file(c.x[0])) {
         // Its last writes, said now: a closed file isn't among those a commit checks.
@@ -855,7 +875,7 @@ void write_file(CPU& c) {
         c.x[0] = kUnsupportedOperation;
         return;
     }
-    const std::lock_guard wk(g_write_lock);  // (before g_lock)
+    const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
     std::unique_lock lk(g_lock);
     File* f = file(c.x[0]);
     if (!f || !(f->mode & 2)) {
@@ -913,7 +933,7 @@ void flush_file(CPU& c) {
         c.x[0] = with_read_only_file(c.x[0], [](const File&, const Mount&) {}) ? 0 : kTargetNotFound;
         return;
     }
-    const std::lock_guard wk(g_write_lock);  // (before g_lock)
+    const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
     std::unique_lock lk(g_lock);
     File* f = file(c.x[0]);
     if (!f) {
@@ -1003,7 +1023,7 @@ void set_file_size(CPU& c) {
         c.x[0] = kUnsupportedOperation;
         return;
     }
-    const std::lock_guard wk(g_write_lock);  // (before g_lock)
+    const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     File* f = file(c.x[0]);
     if (!f || !(f->mode & 2)) {
@@ -1212,6 +1232,7 @@ bool fs_wait_idle(int ms) {
 bool fs_hold_for_exit(int ms) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(ms, 0));
     if (!g_write_lock.try_lock_until(until)) return false;
+    g_write_lock.rest();
     return g_lock.try_lock_until(until);
 }
 

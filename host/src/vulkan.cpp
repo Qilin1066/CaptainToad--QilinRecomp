@@ -5,12 +5,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <thread>
 
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
@@ -103,10 +105,15 @@ void check(VkResult r, const char* what) {
     die("Vulkan: %s failed with %s (%d)%s", what, result_name(r), static_cast<int>(r), hint);
 }
 
+namespace {
+std::atomic<bool> g_software{false};  // the device in use is the processor (llvmpipe, SwiftShader)
+}  // namespace
+
 void fence_waited(unsigned seconds, const char* what) {
     constexpr unsigned kSaid = 5, kGiveUp = 30;
     if (seconds == kSaid) note("Vulkan: the GPU hasn't finished %s in %u s (still waiting)", what, kSaid);
-    if (seconds >= kGiveUp)
+    // (A software renderer isn't stuck, only slow: it gets there.)
+    if (seconds >= kGiveUp && !g_software.load(std::memory_order_relaxed))
         die("Vulkan: the GPU hasn't finished %s in %u s: the graphics driver has hung, or a Vulkan layer of another "
             "program's (an overlay or recorder: Steam's, OBS's, RivaTuner's...; the log lists them) holds the GPU. "
             "Start the game again; if it happens again, close those programs or start the game with "
@@ -125,6 +132,29 @@ void wait_fence(VkDevice device, VkFence fence, const char* what) {
         if (r != VK_TIMEOUT) check(r, what);
         fence_waited(++waited, what);
     }
+}
+
+void queue_submit(const Gpu& gpu, const VkSubmitInfo2& info, VkFence fence, const std::function<void()>& make_room) {
+    constexpr int kTries = 60;  // 50 ms apart
+    VkResult r = vkQueueSubmit2(gpu.queue, 1, &info, fence);
+    for (int k = 0; out_of_memory(r) && k < kTries; ++k) {
+        if (!k) {
+            // (It can be so at every frame for as long as another program holds the card's memory.)
+            static std::atomic<int64_t> said{0};
+            const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count() + 1;
+            if (const int64_t before = said.load(); before == 0 || now - before >= 60) {
+                said = now;
+                note("Vulkan: %s has no memory for a frame's work just now: trying again for %d seconds (said once a minute). "
+                     "Other programs may be using the graphics card's memory", gpu.name.c_str(), kTries / 20);
+            }
+            check(vkDeviceWaitIdle(gpu.device), "vkDeviceWaitIdle before a submission is tried again");
+            if (make_room) make_room();
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        r = vkQueueSubmit2(gpu.queue, 1, &info, fence);
+    }
+    check(r, "vkQueueSubmit2");
 }
 
 namespace {
@@ -406,6 +436,9 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         die("no GPU here has what the renderer needs (Vulkan 1.3 with dynamic rendering and synchronization2)%s",
             rejected.empty() ? ": no Vulkan devices at all" : rejected.c_str());
     g.driver = driver_text(g.physical, g.properties);
+    g_software = g.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+    if (g_software)
+        note("Vulkan: %s is a software renderer: the processor draws everything, slowly. The graphics card's own Vulkan 1.3 driver is missing", g.name.c_str());
     if (!g_preferred.empty() && g.name != g_preferred && g.properties.deviceName != g_preferred) {
         // Why, when it is here but can't be used.
         const std::string prefix = "\n  " + g_preferred + ": ";
@@ -921,6 +954,14 @@ void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageL
 
 std::vector<uint8_t> read_image(const Gpu& gpu, const Image& image) {
     if (!image.image || !image.width || !image.height) return {};
+    // Four bytes a pixel, which the buffer below is sized for: another format's copy ran past its end
+    // (a 16-bit one: twice the buffer), and a depth image needs the depth aspect, not the colour's.
+    switch (image.format) {
+        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_A8B8G8R8_UNORM_PACK32: case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32: break;
+        default: return {};
+    }
     std::vector<uint8_t> pixels;
     if (uint64_t(image.width) * image.height > pixels.max_size() / 4) return {};
     try {

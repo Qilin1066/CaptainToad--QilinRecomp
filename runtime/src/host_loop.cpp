@@ -633,6 +633,7 @@ void host_loop(const HostOptions& options) {
     }
     // Ctrl+C, the console's window closed, the session ending: as the window's close.
     qilin::host::take_quit_requests(!o.headless);
+    if (!o.headless) qilin::host::watch_session_end();  // (after the window: SDL has set the program's DPI awareness)
     bool was_background = false, end_soon = false;
     while (display.poll()) {
         if (qilin::host::quit_requested(&end_soon)) {
@@ -802,6 +803,7 @@ void host_loop(const HostOptions& options) {
     render::detach();
     stub_report();
     flush_log();  // (the lines still waiting for the log's writer)
+    qilin::host::quit_done();  // (signing out of Windows waits for this)
 #if TOAD_REPLAY
     std::_Exit(replay::capture_failed() ? 1 : 0);
 #else
