@@ -311,8 +311,10 @@ void host_loop(const HostOptions& options) {
             std::lock_guard lk(post_lock);
             opts = post_options;
         }
-        const VkExtent2D e = display.shown_extent(float(f.width) / float(f.height), f.height);
         const bool fxaa = post::fxaa_at(opts, false) == post::FxaaAt::present;
+        if (!fxaa && !opts.area_downscale) return f;
+        const VkExtent2D e = opts.area_downscale ? display.shown_extent(float(f.width) / float(f.height), f.height)
+                                                : VkExtent2D{};
         const post::Frame out = post_passes->process(cmd, {f.image, f.view, f.width, f.height, f.format},
                                                      {e.width, e.height}, fxaa, opts.area_downscale);
         return render::PresentFrame{out.image, out.view, out.width, out.height, out.format};
