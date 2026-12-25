@@ -464,6 +464,9 @@ VkResult open_device(Gpu& g, const std::vector<VkExtensionProperties>& selected_
     qci.queueCount = 1;
     qci.pQueuePriorities = &priority;
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    // What `discard` becomes in shaders built for Vulkan 1.3. Every 1.3 device has it, but it has to
+    // be asked for.
+    f13.shaderTerminateInvocation = VK_TRUE;
     for (const auto& feature : detail::kRequiredVulkan13Features) f13.*feature.flag = VK_TRUE;
     // The shaders' discard is SPIR-V's demote to a helper invocation (glslang's for Vulkan 1.3): a
     // feature every 1.3 device has, but one to enable (VUID-VkShaderModuleCreateInfo-pCode-08740).
