@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
 - Play at the right speed when the computer can't hold 60 frames a second: at the default frame rate the game went into slow motion; now a late frame makes the steps it missed, as it already did at every other frame rate.
 - Draw the glow around bright things as wide as on the console at an internal resolution above 100%; it shrank as the resolution grew.
 - Windows: signing out, restarting or shutting down with the game open ends it properly too, the save and the settings written first; a cancelled sign-out leaves it running.
