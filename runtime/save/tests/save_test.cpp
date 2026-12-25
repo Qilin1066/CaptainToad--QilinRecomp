@@ -52,7 +52,7 @@ void put64(Bytes& b, size_t at, uint64_t v) {
 
 // GameData.bin as the game writes it: CRC-32 of [4, size), version, size, then the data; the file 32 KiB.
 Bytes game_data(uint8_t fill, uint32_t version = 7, uint32_t size = 0x6000) {
-    Bytes b(kMaxSaveSize, 0);
+    Bytes b(std::max<size_t>(kMaxSaveSize, size), 0);
     for (size_t k = 12; k < size; k++) b[k] = uint8_t(fill + k);
     put32(b, 4, version);
     put32(b, 8, size);
@@ -119,7 +119,7 @@ void test_check() {
     write(dir / "good.bin", game_data(1));
     check(valid_save_file(dir / "good.bin"), "check: a good save");
     const auto info = inspect_save_file(dir / "good.bin");
-    check(info && info->version == 7 && info->data_size == 0x6000 && info->stored_size == 0x8000,
+    check(info && info->version == 7 && info->data_size == 0x6000 && info->stored_size == kMaxSaveSize,
           "check: report validated save metadata without treating padding as save data");
     Bytes bad = game_data(1);
     bad[100] ^= 0x40;
@@ -644,6 +644,135 @@ void test_selected_file(const fs::path& root) {
           "backup listings use numeric copy order at a shared timestamp and retain the label");
 }
 
+// The game's own file, 0x800C bytes: a header of 12 before its buffer of 0x8000. Refused as too large by 0.5.0, whose
+// imports, exports, start copies and backups all left it out.
+void test_real_size(const fs::path& root) {
+    const Bytes own = game_data(3, 2, 0x800C), other = game_data(4, 2, 0x800C);
+    const fs::path data = root / "data", source = root / "source";
+    write(save_folder(data) / kSaveFile, own);
+    check(valid_save_file(save_folder(data) / kSaveFile), "real size: the game's own save is one");
+    const auto kept = keep_start_backup(data, 3);
+    check(kept.ok && !kept.backup.empty() && read(kept.backup / kSaveFile) == own, "real size: a copy is kept at the start");
+    const auto out = export_current_save(data, root / "exported");
+    check(out.ok, "real size: exported: " + out.message);
+    write(source / kSaveFile, other);
+    Found from;
+    from.emulator = "Source", from.folder = source;
+    const auto in = import_save(from, data);
+    check(in.ok && read(save_folder(data) / kSaveFile) == other, "real size: imported: " + in.message);
+}
+
+// A damaged save and a whole backup behind a damaged one.
+void test_damaged(const fs::path& hurt) {
+    Bytes broken = game_data(6, 2, 0x800C);
+    broken[200] ^= 0x10;
+    write(save_folder(hurt) / kSaveFile, broken);
+    const auto alone = at_startup(hurt, Environment{}, {});
+    check(alone.ok && alone.backup.empty() && read(save_folder(hurt) / kSaveFile) == broken,
+          "a damaged save without a backup is left as it is");
+    write(hurt / "save-backup-20200101-200000--auto" / kSaveFile, game_data(4));
+    write(hurt / "save-backup-20200102-200000--auto" / kSaveFile, game_data(5));
+    write_text(hurt / "save-backup-20200103-200000" / kSaveFile, "damaged too");
+    const auto restored = at_startup(hurt, Environment{}, {});
+    check(restored.ok && read(save_folder(hurt) / kSaveFile) == game_data(5) && !restored.backup.empty() &&
+              read(restored.backup / kSaveFile) == broken && restored.message.find("damaged") != std::string::npos,
+          "a damaged save gives way to the newest whole backup and is kept");
+    // The game looks at the checksum only where the header declares the whole file: it plays these.
+    for (const uint32_t declared : {4u, 0x6000u, 0x800Bu}) {
+        Bytes played = game_data(6, 2, 0x800C);
+        put32(played, 8, declared);
+        write(save_folder(hurt) / kSaveFile, played);
+        const auto left = at_startup(hurt, Environment{}, {});
+        check(left.ok && left.backup.empty() && read(save_folder(hurt) / kSaveFile) == played,
+              "a save the game reads isn't taken for a damaged one");
+    }
+    fs::remove(save_folder(hurt) / kSaveFile);
+    check(at_startup(hurt, Environment{}, {}).backup.empty() && !has_save(hurt),
+          "a save the player removed stays removed");
+}
+
+// The computer's clock set back, set ahead or an hour twice: the copies keep the order they were made in.
+void test_clock(const fs::path& root) {
+    const auto save = [](const fs::path& data, uint8_t fill) { write(save_folder(data) / kSaveFile, game_data(fill, 2, 0x800C)); };
+    const auto newest = [](const fs::path& data) {
+        std::error_code ec;
+        const auto all = list_save_backups(data, ec);
+        return all.empty() ? Bytes{} : read(all.front() / kSaveFile);
+    };
+    {
+        // Two copies from while the clock was years ahead, then five starts with the right time.
+        const fs::path data = root / "ahead";
+        write(data / "save-backup-29990101-000000--auto" / kSaveFile, game_data(1));
+        write(data / "save-backup-29990102-000000--auto" / kSaveFile, game_data(2));
+        for (uint8_t k = 10; k < 15; ++k) {
+            save(data, k);
+            check(keep_start_backup(data, 3).ok && newest(data) == game_data(k, 2, 0x800C),
+                  "clock: the copy just made is the newest, whatever the names of the others say");
+        }
+        std::error_code ec;
+        const auto left = list_save_backups(data, ec);
+        check(left.size() == 3 && read(left[1] / kSaveFile) == game_data(13, 2, 0x800C) &&
+                  read(left[2] / kSaveFile) == game_data(12, 2, 0x800C),
+              "clock: the copies cleared away are the oldest, not the last few played");
+        Bytes broken = game_data(15, 2, 0x800C);
+        broken[300] ^= 1;
+        write(save_folder(data) / kSaveFile, broken);
+        check(at_startup(data, Environment{}, {}).ok && read(save_folder(data) / kSaveFile) == game_data(14, 2, 0x800C),
+              "clock: a damaged save gives way to the last one played, not to one with a later date");
+        // By hand, with a name of its own, and past the copies of the same second.
+        const auto mine = backup_current_save(data, "Mine"), again = backup_current_save(data, "Mine");
+        check(mine.ok && again.ok && list_save_backups(data, ec).front() == again.backup, "clock: so is one made by hand");
+    }
+    {
+        // Right all along: plain names, nothing numbered.
+        const fs::path data = root / "right";
+        write(data / "save-backup-20200101-000000--auto" / kSaveFile, game_data(1));
+        save(data, 2);
+        const auto kept = keep_start_backup(data, 3);
+        const std::string name = kept.backup.filename().string();
+        check(kept.ok && name.size() == std::string("save-backup-20200101-000000--auto").size(), "clock: a plain name otherwise: " + name);
+    }
+}
+
+// What a commit leaves, copied or synchronised only in part, or cut by a power failure.
+void test_half_copied(const fs::path& root) {
+    const auto whole = [](uint8_t fill) { return game_data(fill, 2, 0x800C); };
+    Bytes half = whole(2);
+    half.resize(0x3000);
+    const auto put = [&](const char* name, const Bytes* save, const Bytes* next, const Bytes* old) {
+        const fs::path data = root / name;
+        if (save) write(save_folder(data) / kSaveFile, *save);
+        if (next) write(data / "save.new" / kSaveFile, *next);
+        if (old) write(data / "save.old" / kSaveFile, *old);
+        return data;
+    };
+    const auto start = [](const fs::path& data) {
+        (void)keep_start_backup(data);
+        (void)at_startup(data, Environment{}, {});
+        return read(save_folder(data) / kSaveFile);
+    };
+    const Bytes one = whole(1), two = whole(2);
+    check(start(put("half-new", &one, &half, nullptr)) == one, "half copied: half a save.new doesn't replace a whole save");
+    const auto empty = put("empty-new", &one, nullptr, nullptr);
+    fs::create_directories(empty / "save.new");
+    check(start(empty) == one, "half copied: nor does an empty one");
+    check(start(put("half-new-old", nullptr, &half, &one)) == one, "half copied: nor the save that was moved aside for it");
+    check(start(put("new", &one, &two, nullptr)) == two, "half copied: a whole one is put in place");
+    const auto cut = put("cut", &half, nullptr, &one);
+    check(start(cut) == one && !fs::exists(cut / "save.old"), "power cut: the save before is there still, and is put back");
+    std::error_code ec;
+    const auto kept = list_save_backups(cut, ec);
+    check(kept.size() == 1 && read(kept.front() / kSaveFile) == half, "power cut: and the damaged one is kept");
+    // The game's own file, broken while it was written: the save there stays, and it is said.
+    const auto data = put("written", &one, nullptr, nullptr);
+    std::string error;
+    check(open_working(data, error), "mounted");
+    write(working_folder(data) / kSaveFile, half);
+    (void)take_trouble();
+    check(!commit(data, error) && !error.empty() && take_trouble() == Trouble::not_saved && read(save_folder(data) / kSaveFile) == one,
+          "a commit of half a save is refused, and told of");
+}
+
 void test_first_start(const fs::path& root) {
 #if defined(_WIN32)
     {
@@ -799,6 +928,10 @@ int main(int argc, char** argv) {
     test_import(root / "import");
     test_selected_file(root / "selected");
     test_first_start(root / "first");
+    test_real_size(root / "real");
+    test_damaged(root / "damaged-save");
+    test_clock(root / "clock");
+    test_half_copied(root / "half");
     fs::remove_all(root, ec);
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

@@ -91,11 +91,14 @@ public:
     bool focused() const;
     // A focus loss during the last poll, including a loss followed by an immediate regain.
     bool focus_interrupted() const;
-    // iPadOS and iOS: the app isn't in front (the system's "will enter the
-    // background" until "did enter the foreground", as of the last poll).
+    // iPadOS, iOS and Android: the app isn't in front (the system's "will enter the
+    // background" until "did enter the foreground").
     // Nothing is presented meanwhile (the system allows no GPU work there);
     // the caller should stop its own drawing too. Always false elsewhere.
     bool in_background() const;
+    // Run as the app leaves the front, or the system ends it, before the system may stop it (which it does without
+    // another word): what is only in memory is written there. Inside poll().
+    void set_background_step(std::function<void()> step);
     // The monitor's refresh rate, exact where the driver provides a fraction. Zero when unknown or headless.
     DisplayRefresh refresh_fraction() const;
     float refresh_rate() const;

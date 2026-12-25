@@ -23,7 +23,15 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <nx/runtime.h>
+#include <nx/save/commit.hpp>
 
 #include <qilin/path.hpp>
 
@@ -710,6 +718,73 @@ void read_only_beside_writers(const fs::path& root) {
                       "size and read went on");
 }
 
+// The save when its working copy can't be made at the start, and when it can't be read: never taken for missing (the game
+// would begin from nothing and keep that over it).
+void save_out_of_reach(const fs::path& root) {
+    const uint64_t uid[2] = {1, 2};
+    const fs::path data = root / "data";
+    write(data / "save" / "GameData.bin", "progress");
+    write(data / "save.work", "in the way");
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0 && read_file("save:/GameData.bin") == "progress",
+          "uncopied: the game reads the save itself");
+    check(!write_save("lost") && hle(kCommit, {addr("save")}) == kTargetLocked && host_save(data) == "progress",
+          "uncopied: a write is refused, and the save as it was");
+    fs::remove(data / "save.work");
+    check(write_save("progress and more") && hle(kCommit, {addr("save")}) == 0 && host_save(data) == "progress and more",
+          "uncopied: once the copy can be made the game saves again");
+    check(read_file("save:/GameData.bin") == "progress and more", "uncopied: and reads it back");
+    // The data folder gone while the game runs (its USB drive taken out, its network share lost), and there again.
+    const fs::path away = root / "away";
+    (void)nx::save::take_trouble();
+    fs::rename(data, away);
+    check(!write_save("lost") && nx::save::take_trouble() == nx::save::Trouble::not_saved,
+          "gone: the player is told at once that nothing is saved");
+    check(!fs::exists(data), "gone: no new folder is made in its place");
+    uint64_t opened = 0;
+    check(hle(kOpen, {addr(&opened), addr("save:/GameData.bin"), 1}) == kTargetLocked, "gone: the save isn't taken for missing");
+    fs::rename(away, data);
+    check(write_save("begun anew") && hle(kCommit, {addr("save")}) == kTargetLocked && host_save(data) == "progress and more",
+          "gone: back again, what was begun without the save isn't kept over it");
+    write(data / "save.work" / "GameData.bin", "progress and more");
+    check(read_file("save:/GameData.bin") == "progress and more" && write_save("progress and more") && hle(kCommit, {addr("save")}) == 0,
+          "gone: read again, the game saves as before");
+#if defined(_WIN32)
+    const auto hold = [](const fs::path& file, DWORD share) {
+        return CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    };
+    const auto let_go = [](HANDLE file, int ms) {
+        return std::async(std::launch::async, [file, ms] { std::this_thread::sleep_for(std::chrono::milliseconds(ms)), CloseHandle(file); });
+    };
+    const fs::path work = data / "save.work" / "GameData.bin";
+    HANDLE file = hold(work, 0);
+    check(file != INVALID_HANDLE_VALUE, "reach: the save's file held alone");
+    {
+        const auto end = let_go(file, 600);
+        check(read_file("save:/GameData.bin") == "progress and more", "reach: a read waits until it is free");
+    }
+    file = hold(work, 0);
+    {
+        const auto end = let_go(file, 200);
+        check(write_save("waited"), "reach: so does a write");
+    }
+    file = hold(work, 0);
+    (void)nx::save::take_trouble();
+    check(!write_save("lost") && nx::save::take_trouble() == nx::save::Trouble::not_saved, "reach: held for good, the player is told");
+    CloseHandle(file);
+    // Bytes that can't be read (locked here; a bad sector does the same).
+    file = hold(work, FILE_SHARE_READ | FILE_SHARE_WRITE);
+    OVERLAPPED at{};
+    check(LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &at) != 0, "unread: its bytes locked");
+    read_file("save:/GameData.bin");
+    UnlockFileEx(file, 0, 1, 0, &at);
+    CloseHandle(file);
+    check(write_save("from nothing") && hle(kCommit, {addr("save")}) == kTargetLocked && host_save(data) == "progress and more",
+          "unread: what the game begins from nothing isn't kept over the save");
+    check(read_file("save:/GameData.bin").starts_with("from nothing") && hle(kCommit, {addr("save")}) == 0, "unread: read again, saves are kept again");
+#endif
+    hle(kUnmount, {addr("save")});
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--real") == 0) return real(qilin::native_path(argv[2]));
     std::error_code ec;
@@ -721,7 +796,8 @@ int main(int argc, char** argv) {
     positional_reads(root / "read-test.bin");
     synthetic(root);
     saves(root);
-    read_only_beside_writers(root);
+    save_out_of_reach(root);
+    read_only_beside_writers(root);  // (takes the save's locks for good)
     fs::remove_all(root, ec);
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

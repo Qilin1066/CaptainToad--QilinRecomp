@@ -52,4 +52,18 @@ bool open_working(const std::filesystem::path& data, std::string& error);
 // `stop` stopped it.
 bool commit(const std::filesystem::path& data, std::string& error, const StopAt& stop = {});
 
+// What the player should be told of their save, for the program to show (the log has the details): the last thing that
+// happened since it was asked. From any thread.
+enum class Trouble : int {
+    none,
+    not_saved,  // the game's save couldn't be kept
+    disk_full,  // the same, for want of room
+    restored,   // the save was damaged and a backup took its place at the start
+    in_use,     // another program holds the save, and the game waits for it
+};
+void tell(Trouble trouble);
+// The game's save couldn't be kept: tell()s whether there is no room on the disk of the data folder, or something else.
+void tell_not_saved(const std::filesystem::path& data);
+Trouble take_trouble();
+
 }  // namespace nx::save

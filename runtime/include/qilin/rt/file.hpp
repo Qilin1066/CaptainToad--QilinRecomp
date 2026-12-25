@@ -43,6 +43,10 @@ inline FILE* open_file(const std::filesystem::path& path, const char* mode) {
     return file;
 #endif
 }
+// As open_file, for a file that is there and is needed: one that another program holds alone for a moment (a virus
+// scanner, a backup, a cloud folder's: only Windows has that) is waited for, up to `wait_ms`. Still held then: errno is
+// EBUSY. Any other failure comes back at once.
+FILE* open_held_file(const std::filesystem::path& path, const char* mode, unsigned wait_ms = 2000);
 inline bool seek_file(FILE* file, int64_t offset, int whence) {
 #if defined(_WIN32)
     return _fseeki64(file, offset, whence) == 0;

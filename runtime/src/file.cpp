@@ -240,6 +240,25 @@ DataFolderChoice resolve_data_folder(std::filesystem::path argument, std::filesy
     return result;
 }
 
+FILE* open_held_file(const std::filesystem::path& path, const char* mode, unsigned wait_ms) {
+    FILE* file = open_file(path, mode);
+#if defined(_WIN32)
+    for (unsigned waited = 0; !file && errno != EINVAL; waited += 10) {
+        const unsigned long why = _doserrno;
+        if (why != ERROR_SHARING_VIOLATION && why != ERROR_LOCK_VIOLATION) break;
+        if (waited >= wait_ms) {
+            errno = EBUSY;
+            break;
+        }
+        Sleep(10);
+        file = open_file(path, mode);
+    }
+#else
+    static_cast<void>(wait_ms);
+#endif
+    return file;
+}
+
 bool read_file(const std::filesystem::path& path, std::string& bytes) {
     return read_file(path, bytes, SIZE_MAX);
 }

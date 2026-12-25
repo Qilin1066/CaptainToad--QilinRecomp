@@ -11,6 +11,18 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Import, export and back up your save again: every save the game writes was taken for too large, so none could be brought in from an emulator or a file, none could be exported, and no copy was kept at the start.
+- A damaged save is replaced at the start by the save before it or the newest good backup, and kept as a backup itself.
+- A power cut while the game saves, or a data folder copied only in part, no longer costs the save: half a save never takes the place of a whole one.
+- The game says on the screen when it can't save, and whether the disk is full; your last save stays as it was.
+- A new game is never saved over a save that couldn't be read, and with a full disk the game still opens with your progress and saves again once there is room.
+- Windows: a save that a virus scanner, a backup or a cloud folder's program holds for a moment is waited for.
+- The newest backup is the one made last, also when the computer's clock was wrong or set back.
+- iPad and Android: the game pauses when you leave the app, writes what it was still saving before the system may close it, and goes on when you come back.
+- Android: closing the app leaves the game the time to finish saving.
+- The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.5.0 still does that when it updates: end it (on Windows with Task Manager; restarting the computer does it too), then start the launcher again, and the new version is there.
+- Linux: the launcher builds the game properly when it is started from another program's AppImage or in a shell with a developer's compiler settings, and gives clearer advice on Bazzite and Fedora Atomic.
+
 ## [0.5.0] - 2026-12-25
 
 - Play at the right speed when the computer can't hold 60 frames a second: at the default frame rate the game went into slow motion; now a late frame makes the steps it missed, as it already did at every other frame rate.

@@ -470,8 +470,8 @@ static SaveFileCheck inspect_save_bytes(std::string_view bytes) {
     check.header = SaveInfo{get32(b + 4), size, bytes.size()};
     if (size < 12) check.issue = SaveIssue::invalid_size;
     else if (size > bytes.size()) check.issue = SaveIssue::truncated;
-    // The game reads GameData.bin through a buffer of kMaxSaveSize (al::requestInitSaveDir's 0x8000): more declared
-    // than that isn't a save of this game, and put in place it would be read past the game's buffer.
+    // The game reads GameData.bin through a buffer of kMaxSaveSize: more declared than that isn't a save of this game,
+    // and put in place it would be read past the game's buffer.
     else if (size > kMaxSaveSize) check.issue = SaveIssue::too_large;
     else if (get32(b) != crc32(b + 4, size - 4)) check.issue = SaveIssue::checksum;
     return check;
@@ -582,6 +582,38 @@ fs::path save_folder(const fs::path& data) { return data / "save"; }
 
 bool has_save(const fs::path& data) { return is_file(save_folder(data) / kSaveFile); }
 
+static std::pair<std::string, unsigned> backup_order(std::string_view name) {
+    name.remove_prefix(sizeof("save-backup-") - 1);
+    auto stem = name.substr(0, name.find("--"));
+    // Native backup names start with YYYYMMDD-HHMMSS. A numeric suffix after that is the copy number.
+    if (stem.size() >= 15 && stem[8] == '-' &&
+        std::ranges::all_of(stem.substr(0, 8), [](char c) { return c >= '0' && c <= '9'; }) &&
+        std::ranges::all_of(stem.substr(9, 6), [](char c) { return c >= '0' && c <= '9'; })) {
+        if (stem.size() == 15) return {std::string(stem), 1};
+        if (stem[15] == '-') {
+            const auto number = qilin::rt::parse_integer<unsigned>(stem.substr(16));
+            if (number) return {std::string(stem.substr(0, 15)), *number};
+        }
+    }
+    return {std::string(stem), 0};
+}
+
+// Backups in the order they were made, which their names' times don't tell where the computer's clock was set back (or
+// was ahead, or an hour came twice in autumn): a copy made when a "later" one is there already is numbered from kSequence
+// on, past every other so numbered, and those come after all the rest.
+constexpr unsigned kSequence = 1000;
+using BackupOrder = std::tuple<unsigned, std::string, unsigned>;
+static BackupOrder made_order(const std::string& name, const std::string& folder_time) {
+    auto [time, number] = backup_order(name);
+    if (!number) time = folder_time;  // (renamed by hand)
+    return {number >= kSequence ? number : 0, std::move(time), number};
+}
+static BackupOrder made_order(const fs::path& backup) {
+    std::error_code ec;
+    const auto time = fs::last_write_time(backup, ec);
+    return made_order(utf8(backup.filename()), ec ? std::string{} : time_text(time, "%Y%m%d-%H%M%S"));
+}
+
 static fs::path copy_save_to_backup(const fs::path& data, const fs::path& source, std::string& error,
                                    std::string_view label = {}) {
     std::error_code ec;
@@ -593,9 +625,26 @@ static fs::path copy_save_to_backup(const fs::path& data, const fs::path& source
         error = "the backup label is not a valid native filename";
         return {};
     }
+    // Numbered past every other of the same second, also of another label: the number of one cleared away, given again,
+    // would put the new one among the older.
+    unsigned n = 1;
+    const std::string stem = utf8(base.filename());
+    for (fs::directory_iterator it(data, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = utf8(it->path().filename());
+        if (name.starts_with(stem)) n = std::max(n, backup_order(name).second + 1);
+    }
+    ec.clear();
+    if (const auto there = list_save_backups(data, ec); !ec && !there.empty()) {
+        const auto newest = made_order(there.front());
+        if (made_order(stem + (n > 1 ? "-" + std::to_string(n) : ""), {}) <= newest)
+            n = std::max(n, std::max(kSequence, std::get<0>(newest) + 1));
+    }
+    ec.clear();
     fs::path backup = base;
+    if (n > 1) backup += "-" + std::to_string(n);
     backup += suffix;
-    for (unsigned n = 2; fs::exists(fs::symlink_status(backup, ec)); ++n) {
+    while (fs::exists(fs::symlink_status(backup, ec))) {
+        ++n;
         backup = base;
         backup += "-" + std::to_string(n);
         backup += suffix;
@@ -650,37 +699,21 @@ Result export_current_save(const fs::path& data, const fs::path& destination) {
     return result;
 }
 
-static std::pair<std::string, unsigned> backup_order(std::string_view name) {
-    name.remove_prefix(sizeof("save-backup-") - 1);
-    auto stem = name.substr(0, name.find("--"));
-    // Native backup names start with YYYYMMDD-HHMMSS. A numeric suffix after that is the copy number.
-    if (stem.size() >= 15 && stem[8] == '-' &&
-        std::ranges::all_of(stem.substr(0, 8), [](char c) { return c >= '0' && c <= '9'; }) &&
-        std::ranges::all_of(stem.substr(9, 6), [](char c) { return c >= '0' && c <= '9'; })) {
-        if (stem.size() == 15) return {std::string(stem), 1};
-        if (stem[15] == '-') {
-            const auto number = qilin::rt::parse_integer<unsigned>(stem.substr(16));
-            if (number) return {std::string(stem.substr(0, 15)), *number};
-        }
-    }
-    return {std::string(stem), 0};
-}
-
+// Newest first, by their names (made_order).
 std::vector<fs::path> list_save_backups(const fs::path& data, std::error_code& error) {
-    std::vector<std::tuple<fs::file_time_type, std::pair<std::string, unsigned>, fs::path>> ordered;
+    std::vector<std::tuple<BackupOrder, fs::path>> ordered;
     for (fs::directory_iterator it(data, error), end; !error && it != end; it.increment(error)) {
         std::error_code entry_error;
         const auto& path = it->path();
         const auto name = utf8(path.filename());
         if (!name.starts_with("save-backup-") || !fs::is_directory(it->symlink_status(entry_error)) ||
             !fs::is_regular_file(fs::symlink_status(path / kSaveFile, entry_error))) continue;
-        auto time = fs::last_write_time(path, entry_error);
-        ordered.emplace_back(entry_error ? fs::file_time_type::min() : time, backup_order(name), path);
+        ordered.emplace_back(made_order(path), path);
     }
     std::ranges::sort(ordered, std::ranges::greater{});
     std::vector<fs::path> backups;
     backups.reserve(ordered.size());
-    for (auto& entry : ordered) backups.push_back(std::move(std::get<2>(entry)));
+    for (auto& entry : ordered) backups.push_back(std::move(std::get<1>(entry)));
     return backups;
 }
 
@@ -718,6 +751,31 @@ Result keep_start_backup(const fs::path& data, size_t keep) {
         detail::remove_folder(backup, ignored);
     }
     return r;
+}
+
+// The committed save is there but broken (a failing disk, a power cut, a half-synced folder): the game would start from
+// nothing and save over it. The newest whole backup takes its place; the broken one is kept as a backup itself.
+static std::optional<Result> restore_damaged(const fs::path& data) {
+    const auto checked = check_save_file(save_folder(data) / kSaveFile);
+    if (checked.issue != SaveIssue::short_header && checked.issue != SaveIssue::invalid_size &&
+        checked.issue != SaveIssue::truncated && checked.issue != SaveIssue::checksum) return std::nullopt;
+    // A file as long as the game's own whose header declares less: the game reads it without looking at the checksum
+    // (al::SaveDataSequenceRead), so to the player it is a good save (one another program wrote). It stays.
+    if (checked.header && checked.header->stored_size >= kMaxSaveSize && checked.header->data_size >= 4 &&
+        checked.header->data_size < kMaxSaveSize) return std::nullopt;
+    std::error_code error;
+    auto copies = find_save_backups(data, error);
+    // The save a commit had just replaced when the computer went down is newer than any backup (recover leaves it).
+    if (const auto before = data / "save.old"; is_file(before / kSaveFile))
+        copies.insert(copies.begin(), make_found("The save before", {}, before, true));
+    for (const Found& backup : copies) {
+        if (!backup.valid) continue;
+        Result r = import_save(backup, data);
+        if (r.ok) tell(Trouble::restored);
+        r.message = "the save was damaged (" + std::string(save_issue_text(checked.issue)) + "): " + r.message;
+        return r;
+    }
+    return std::nullopt;
 }
 
 Result import_save(const Found& from, const fs::path& data) {
@@ -916,6 +974,7 @@ Result at_startup(const fs::path& data, const Environment& env, const Chooser& c
         if (r.ok && !cancel_staged(data, cleanup_error)) r.message += "; couldn't clear the import queue: " + cleanup_error;
         return r;
     }
+    if (auto restored = restore_damaged(data)) return *restored;
     if (has_save(data) || is_file(asked_file(data))) return r;
     if (const char* v = std::getenv("TOAD_IMPORT_SAVE"); v && std::string_view(v) == "0") return r;
     std::vector<Found> found = find_emulator_saves(env);

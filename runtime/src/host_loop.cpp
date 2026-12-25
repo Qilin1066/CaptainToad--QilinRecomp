@@ -27,6 +27,7 @@
 #include <qilin/host/show_watch.hpp>
 #include <qilin/host/start_mark.hpp>
 #include <qilin/host/vulkan.hpp>
+#include <qilin/host/writes_under_way.hpp>
 #include <qilin/path.hpp>
 #include <qilin/rt/file.hpp>
 
@@ -58,6 +59,7 @@
 #include <nx/settings/menu.hpp>
 #endif
 #if TOAD_SAVE
+#include <nx/save/commit.hpp>
 #include <nx/save/import.hpp>
 #if TOAD_SAVE_ASK
 #include <nx/save/ask.hpp>
@@ -637,7 +639,16 @@ void host_loop(const HostOptions& options) {
     // Ctrl+C, the console's window closed, the session ending: as the window's close.
     qilin::host::take_quit_requests(!o.headless);
     if (!o.headless) qilin::host::watch_session_end();  // (after the window: SDL has set the program's DPI awareness)
-    bool was_background = false, end_soon = false;
+    bool end_soon = false;
+    // Sent to the background (iPadOS, Android), the app may be ended there without another word: the pipelines made since
+    // the cache's last save (up to 20 s of them) and the log's last lines are written as it goes.
+    display.set_background_step([] {
+#if TOAD_RENDER
+        render::save_pipelines();
+#endif
+        qilin::host::settle_writes();  // (a save under way)
+        flush_log();
+    });
 #if TOAD_GAME
     qilin::host::PictureWatch picture_watch;
 #endif
@@ -647,18 +658,24 @@ void host_loop(const HostOptions& options) {
             break;
         }
         if (render::presented()) qilin::host::start_done();
-        bool menu_open = false;
-        // Sent to the background (iPadOS), the app may be ended there without another word: the pipelines made since
-        // the cache's last save (up to 20 s of them) and the log's last lines are written as it goes.
-        if (const bool background = display.in_background(); background != was_background) {
-            was_background = background;
-            if (background) {
-#if TOAD_RENDER
-                render::save_pipelines();
-#endif
-                flush_log();
-            }
+#if TOAD_SAVE && TOAD_SETTINGS_MENU
+        if (menu && menu->ok()) switch (save::take_trouble()) {
+        case save::Trouble::none: break;
+        case save::Trouble::not_saved:
+            menu->notify("The game couldn't save! What you did since the last save is lost when you quit. The log says why.");
+            break;
+        case save::Trouble::disk_full:
+            menu->notify("The game couldn't save: the disk is full! Make room, then go on playing so that it saves again.");
+            break;
+        case save::Trouble::restored:
+            menu->notify("Your save was damaged. The newest backup has taken its place; the damaged one is kept.");
+            break;
+        case save::Trouble::in_use:
+            menu->notify("Another program is using your save. The game goes on by itself as soon as it is free.");
+            break;
         }
+#endif
+        bool menu_open = false;
 #if TOAD_SETTINGS_MENU
         if (menu && menu->ok()) {
             menu->tick();
@@ -691,7 +708,7 @@ void host_loop(const HostOptions& options) {
 #endif
 #if TOAD_GAME
         const bool should_pause = !replaying && !o.headless &&
-                                  (pause_for_menu || (pause_when_unfocused && !display.focused()));
+                                  (pause_for_menu || display.in_background() || (pause_when_unfocused && !display.focused()));
         if (should_pause != pause_requested) {
             pause_requested = should_pause;
             game::pause_frames(should_pause);

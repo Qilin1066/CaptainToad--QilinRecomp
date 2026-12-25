@@ -351,9 +351,13 @@ struct Display::Impl {
     VkSurfaceTransformFlagBitsKHR surface_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     std::chrono::steady_clock::time_point next_surface_check{};
 #endif
-    // iPadOS: the app isn't in front (in the background, or the system's view
+    // iPadOS and Android: the app isn't in front (in the background, or the system's view
     // over it). Nothing is drawn or submitted then (in_background).
     bool background = false;
+    std::thread::id loop_thread;
+    bool app_watched = false;
+    std::function<void()> on_background;  // set_background_step
+    static bool SDLCALL app_event_watch(void* user, SDL_Event* event);
     // Rebuilds for a suboptimal swapchain since the window last changed size:
     // a few, then it is used as it is (a surface that stays suboptimal would
     // otherwise cost a rebuild, with a wait for the GPU, every frame).
@@ -1449,6 +1453,11 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         // started from a console, which may keep it).
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
         SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_WII, "1");
+#if defined(__ANDROID__)
+        // By default SDL stops this thread inside SDL_PollEvent for as long as the app is in the background, before it has
+        // handed over the events that say so: nothing was saved, and the game's own threads ran on.
+        SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
+#endif
         SDL_SetHint(SDL_HINT_APP_NAME, app_title());  // what the system's sound mixer and the like call it
         use_controller_db(SDL_GetBasePath());
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL can't start: %s", SDL_GetError());
@@ -1497,6 +1506,8 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         d.window = SDL_CreateWindowWithProperties(props);
         SDL_DestroyProperties(props);
         if (!d.window) die("can't open a window: %s", SDL_GetError());
+        d.loop_thread = std::this_thread::get_id();
+        d.app_watched = SDL_AddEventWatch(Impl::app_event_watch, &d);
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
         // A window dragged down to a few pixels left the settings menu unusable in it.
         SDL_SetWindowMinimumSize(d.window, 320, 180);
@@ -1578,6 +1589,7 @@ Display::~Display() {
     while (!d.pads.empty()) d.close_pad(d.pads.back().id);
     if (d.window) {
         if (d.live_watch) SDL_RemoveEventWatch(d.live_watch, &d);
+        if (d.app_watched) SDL_RemoveEventWatch(Impl::app_event_watch, &d);
         SDL_DestroyWindow(d.window);
         // Only what this display started: SDL_Quit would also end the sound
         // output's audio subsystem, which it owns and quits itself.
@@ -1670,25 +1682,6 @@ bool Display::poll() {
             e.type == SDL_EVENT_DISPLAY_ADDED || e.type == SDL_EVENT_DISPLAY_REMOVED ||
             e.type == SDL_EVENT_DID_ENTER_FOREGROUND)
             d.check_refresh_at = 0;
-#if defined(QILIN_IOS)
-        // iPadOS allows no GPU work in the background: from "will enter the
-        // background" (the app no longer in front: Control Centre, a call,
-        // the home screen) nothing is presented and what was submitted is let
-        // finish; the game parks (main.cpp, in_background). In front
-        // again, the window's images are made again (they may have
-        // changed size, or be out of date).
-        if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
-            if (!d.background) {
-                d.background = true;
-                vkDeviceWaitIdle(d.gpu.device);
-                say("the app is in the background: the game is paused");
-            }
-        } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND && d.background) {
-            d.background = false;
-            d.need_rebuild = true, d.suboptimal_rebuilds = 0;
-            say("the app is in front again: the game goes on");
-        }
-#endif
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) list_controllers();  // say why it isn't used
         if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) accepts_presses = true;
         if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) accepts_presses = focused();
@@ -2110,6 +2103,43 @@ void Display::set_mouse_delta_middle_only(bool on) {
     d.mouse_delta_middle_only = on;
     d.mouse_dx = d.mouse_dy = 0;
 }
+
+// The system's word on the app itself (iPadOS, Android): SDL queues none of these, it only tells its event watches, as
+// the system may stop the app the moment they return. poll() waited for them in the queue: the iPad's game went on
+// working for a screen that was gone, its controls held, and what was only in memory was lost with the app.
+bool Display::Impl::app_event_watch(void* user, SDL_Event* event) {
+    Impl& d = *static_cast<Impl*>(user);
+    switch (event->type) {
+    case SDL_EVENT_WILL_ENTER_BACKGROUND:
+    case SDL_EVENT_DID_ENTER_BACKGROUND:
+    case SDL_EVENT_TERMINATING:
+        if (std::this_thread::get_id() != d.loop_thread) break;
+        // iPadOS allows no GPU work in the background: from "will enter the background" (the app no longer in front:
+        // Control Centre, a call, the home screen) nothing is presented and what was submitted is let finish.
+        if (!std::exchange(d.background, true)) {
+            if (d.gpu.device) vkDeviceWaitIdle(d.gpu.device);
+            say("the app is in the background: the game is paused");
+            if (d.on_background) d.on_background();
+        }
+        break;
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+        if (std::this_thread::get_id() != d.loop_thread) break;
+        // The window's images are made again (they may have changed size, or be out of date).
+        if (std::exchange(d.background, false)) {
+            d.need_rebuild = true, d.suboptimal_rebuilds = 0;
+            say("the app is in front again: the game goes on");
+        }
+        break;
+    case SDL_EVENT_WILL_ENTER_FOREGROUND: break;
+    default: return true;
+    }
+    // Into the queue, for poll and the menu, in its place among the others. (Not SDL_PushEvent, which would come back here.)
+    if (!event->common.timestamp) event->common.timestamp = SDL_GetTicksNS();
+    (void)SDL_PeepEvents(event, 1, SDL_ADDEVENT, 0, 0);
+    return true;
+}
+
+void Display::set_background_step(std::function<void()> step) { impl_->on_background = std::move(step); }
 
 bool Display::focused() const {
     if (impl_->event_focus) return *impl_->event_focus;

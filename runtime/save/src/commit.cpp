@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <fstream>
@@ -53,17 +54,33 @@ bool directory_state(const fs::path& p, bool& present, std::string& error) {
     return false;
 }
 
+bool whole_save(const fs::path& folder) { return valid_save_file(folder / kSaveFile); }
+// Its file is there and read, and isn't a whole save. (One that can't be read now may well be whole.)
+bool damaged_save(const fs::path& folder) {
+    const auto issue = check_save_file(folder / kSaveFile).issue;
+    return issue != SaveIssue::none && issue != SaveIssue::missing && issue != SaveIssue::unreadable;
+}
+
 struct RecoveryFolders {
     fs::path committed, next, old, temporary;
     bool has_committed = false, has_next = false, has_old = false, has_temporary = false;
+    // save.new is always complete when this program makes it, but a data folder copied or synchronised only in part, or
+    // a failing disk, can hold half of one: it doesn't take the place of a whole save.
+    bool next_broken = false;
+    // The committed save came to harm (a power cut before the disk had all of it) and the one before is still there.
+    bool old_wanted = false;
 
     bool inspect(std::string& error) {
-        return directory_state(committed, has_committed, error) && directory_state(next, has_next, error) &&
-               directory_state(old, has_old, error) && directory_state(temporary, has_temporary, error);
+        if (!directory_state(committed, has_committed, error) || !directory_state(next, has_next, error) ||
+            !directory_state(old, has_old, error) || !directory_state(temporary, has_temporary, error)) return false;
+        next_broken = has_next && (damaged_save(next) || check_save_file(next / kSaveFile).issue == SaveIssue::missing) &&
+                      ((has_committed && whole_save(committed)) || (has_old && whole_save(old)));
+        old_wanted = has_old && has_committed && (!has_next || next_broken) && damaged_save(committed) && whole_save(old);
+        return true;
     }
 
     RecoveryPreview::Action action() const {
-        if (has_next) return RecoveryPreview::Action::promote_next;
+        if (has_next && !next_broken) return RecoveryPreview::Action::promote_next;
         if (!has_committed && has_old) return RecoveryPreview::Action::restore_old;
         return RecoveryPreview::Action::none;
     }
@@ -185,7 +202,9 @@ bool copy_file(const fs::path& from, const fs::path& to, std::span<char> buffer,
         error = "can't inspect " + utf8(from) + ": " + ec.message();
         return false;
     }
-    FILE* in = qilin::rt::open_file(from, "rb");
+    // (Waited for as in move_folder: at once, the game's save wasn't kept, or at its start not found, for the sake of a
+    // few milliseconds.)
+    FILE* in = qilin::rt::open_held_file(from, "rb");
     if (!in) {
         error = "can't read " + utf8(from);
         return false;
@@ -323,6 +342,10 @@ bool recover(const fs::path& data, std::string& error, const StopAt& stop) {
     if (!folders.inspect(error)) return false;
     // A copy that never became save.new: the commit it belonged to didn't happen.
     if (folders.has_temporary && !remove_folder(folders.temporary, error)) return false;
+    if (folders.next_broken) {
+        std::fprintf(stderr, "save: %s is not a whole save: the one there before stays\n", utf8(folders.next).c_str());
+        if (!remove_folder(folders.next, error)) return false;
+    }
     if (folders.action() == RecoveryPreview::Action::promote_next) {
         // Complete: finish the swap.
         if (folders.has_committed) {
@@ -335,6 +358,7 @@ bool recover(const fs::path& data, std::string& error, const StopAt& stop) {
         // Only the save before (a swap that lost save.new some other way): it's the committed one.
         if (!move_folder(folders.old, folders.committed, error)) return false;
     }
+    if (folders.old_wanted) return true;  // (at_startup puts it in place, and keeps the damaged one as a backup)
     std::string ignored;  // save.old left behind is harmless: the next recover removes it
     remove_folder(folders.old, ignored);
     return true;
@@ -385,7 +409,18 @@ bool open_working(const fs::path& data, std::string& error) {
     return true;
 }
 
-bool commit(const fs::path& data, std::string& error, const StopAt& stop) {
+static std::atomic<Trouble> g_trouble{Trouble::none};
+
+void tell(Trouble trouble) { g_trouble.store(trouble); }
+Trouble take_trouble() { return g_trouble.exchange(Trouble::none); }
+
+void tell_not_saved(const fs::path& data) {
+    std::error_code ec;
+    const auto space = fs::space(data, ec);
+    tell(!ec && space.available < (4u << 20) ? Trouble::disk_full : Trouble::not_saved);
+}
+
+static bool commit_now(const fs::path& data, std::string& error, const StopAt& stop) {
     // A commit before this one cut short: finished (or dropped) first, so save.new is free.
     if (!recover(data, error) || !recover_working(data, error)) return false;
     const fs::path work = working_folder(data), tmp = tmp_folder(data);
@@ -405,7 +440,20 @@ bool commit(const fs::path& data, std::string& error, const StopAt& stop) {
     }
     }
     if (stop && !stop(Step::copied)) return false;
+    if (damaged_save(tmp) && whole_save(save_folder(data))) {
+        std::string ignored;
+        remove_folder(tmp, ignored);
+        error = "what the game wrote is not a whole save: the one there stays";
+        return false;
+    }
     return detail::publish_prepared(data, tmp, error, stop);
+}
+
+bool commit(const fs::path& data, std::string& error, const StopAt& stop) {
+    error.clear();
+    const bool kept = commit_now(data, error, stop);
+    if (!kept && !error.empty()) tell_not_saved(data);  // (without a reason `stop` ended it)
+    return kept;
 }
 
 }  // namespace nx::save

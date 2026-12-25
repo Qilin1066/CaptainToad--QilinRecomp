@@ -32,7 +32,10 @@ namespace nx::save {
 
 inline constexpr uint64_t kTitleId = 0x01009BF0072D4000ull;
 inline constexpr const char* kSaveFile = "GameData.bin";
-inline constexpr uint64_t kMaxSaveSize = 0x8000;
+// The game's buffer of 0x8000 bytes and the header it puts before it (al::SaveDataDirector adds the 12 bytes itself):
+// every save the game writes is exactly this long, and declares all of it.
+inline constexpr uint32_t kSaveHeaderSize = 12;
+inline constexpr uint64_t kMaxSaveSize = 0x8000 + kSaveHeaderSize;
 
 enum class SaveIssue { none, missing, not_file, unreadable, too_large, short_header, invalid_size, truncated, checksum };
 std::string_view save_issue_code(SaveIssue issue);
@@ -159,7 +162,8 @@ using Chooser = std::function<std::optional<size_t>(const std::vector<Found>& fo
 // those, kNotAsked.
 std::optional<size_t> choose_from_environment(const std::vector<Found>& found);
 
-// At the program's start, before the game runs: puts a staged import in place; then, the first time this data
+// At the program's start, before the game runs: puts a staged import in place; or, with a save that is damaged, the
+// newest backup that isn't (the damaged one becomes a backup); then, the first time this data
 // folder is used with no save in it, searches the emulators and asks `choose` (once: <data>/save-import.txt
 // records it was asked). TOAD_IMPORT_SAVE=0 skips the search. `message` says what was done, if anything.
 Result at_startup(const std::filesystem::path& data, const Environment& env, const Chooser& choose);

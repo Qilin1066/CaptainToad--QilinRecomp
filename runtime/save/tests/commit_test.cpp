@@ -10,6 +10,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -304,6 +305,26 @@ int main() {
     }
 #if defined(_WIN32)
     {
+        // The working file held alone for a moment as the game commits.
+        const fs::path data = root / "held-for-a-moment";
+        write_tree(save_folder(data), kBefore);
+        write_tree(working_folder(data), kAfter);
+        const HANDLE held = CreateFileW((working_folder(data) / "GameData.bin").c_str(), GENERIC_READ, 0, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "hold the working file");
+        std::thread letting_go([held] { Sleep(150), CloseHandle(held); });
+        std::string error;
+        check(commit(data, error) && read_tree(save_folder(data)) == kAfter, "a commit waits for a held file: " + error);
+        letting_go.join();
+        // The committed one, as the game opens its save.
+        const HANDLE kept = CreateFileW((save_folder(data) / "GameData.bin").c_str(), GENERIC_READ, 0, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(kept != INVALID_HANDLE_VALUE, "hold the committed file");
+        std::thread letting_that_go([kept] { Sleep(150), CloseHandle(kept); });
+        check(open_working(data, error) && read_tree(working_folder(data)) == kAfter, "a mount waits for a held file: " + error);
+        letting_that_go.join();
+    }
+    {
         const fs::path data = root / "failed-remount";
         write_tree(save_folder(data), kBefore);
         write_tree(working_folder(data), kAfter);
@@ -322,6 +343,20 @@ int main() {
         }
     }
 #endif
+    {
+        // A save that couldn't be kept is told of, once; one that was isn't.
+        const fs::path data = root / "told";
+        write_tree(working_folder(data), kAfter);
+        std::string error;
+        take_trouble();
+        check(commit(data, error) && take_trouble() == Trouble::none, "a commit that went well says nothing");
+        check(!commit(data, error, [](Step) { return false; }) && take_trouble() == Trouble::none, "nor a stopped one");
+        fs::remove_all(working_folder(data), ec);
+        const bool failed = !commit(data, error) && !error.empty();
+        const Trouble told = take_trouble();
+        check(failed && (told == Trouble::not_saved || told == Trouble::disk_full) && take_trouble() == Trouble::none,
+              "a commit that failed is told of once");
+    }
     fs::remove_all(root, ec);
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

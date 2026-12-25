@@ -101,6 +101,7 @@ struct ResolvedPath {
     std::string mount_name;
     stdfs::path root;
     bool writable = false;
+    bool save = false;
     uint64_t mount_id = 0;
     bool is_root() const { return path == root; }
     bool has_parent_in_mount() const {
@@ -188,7 +189,7 @@ std::optional<ResolvedPath> resolve(const char* guest) {
         rest = rest.substr(slash + 1);
     }
     const Mount& m = it->second;
-    return ResolvedPath{std::move(out), &m, it->first, m.root, m.writable, m.id};
+    return ResolvedPath{std::move(out), &m, it->first, m.root, m.writable, m.save, m.id};
 }
 
 // The mount named `name`, if it is still the one numbered `id` (g_mounts_lock held).
@@ -257,7 +258,69 @@ int flush_error(FILE* f, bool durable = false) {
     return errno ? errno : EIO;
 }
 
-void remember_failed_write(const std::string& guest, int error) { g_lost_writes.try_emplace(guest, error); }
+void tell_save_failed() { save::tell_not_saved(data_root()); }
+
+// The save couldn't be read (not: isn't there). The game plays on from nothing then, and its next save would take the
+// place of the player's: no commit until it has been read.
+std::atomic<bool> g_save_unread{false};
+
+// The save is mounted, but its working copy couldn't be made (a full disk, a folder that can't be written, a file held
+// too long): the game reads the committed save itself, and the copy is tried for again at each write. (Refused the
+// mount, the game took the save for missing and began from nothing, and nothing was kept for the whole run.)
+std::atomic<bool> g_save_uncopied{false};
+
+// The folder the save is kept in isn't there any more: its USB drive taken out, its network share gone.
+bool save_place_gone() {
+    std::error_code ec;
+    return !stdfs::is_directory(data_root(), ec);
+}
+// Said at the game's open and not only at a write or a commit: it gives the save up there, and nobody heard of it.
+void tell_save_place_gone() {
+    log("fs: the save's folder is gone (%s)", qilin::utf8_path(data_root()).c_str());
+    tell_save_failed();
+}
+
+// The working copy of such a mount made after all. (g_write_lock and g_lock held.)
+bool copy_save_after_all() {
+    if (!g_save_uncopied) return true;
+    if (save_place_gone()) {  // (not made anew, empty, where its drive was)
+        tell_save_place_gone();
+        return false;
+    }
+    std::string error;
+    if (!save::open_working(data_root(), error)) {
+        log("fs: the save still can't be written: %s", error.c_str());
+        tell_save_failed();
+        return false;
+    }
+    const std::lock_guard files(g_files_lock);
+    const std::unique_lock mounts(g_mounts_lock);
+    for (auto& [name, m] : g_mounts)
+        if (m.save) m.root = save::working_folder(data_root()), m.writable = true;
+    g_lost_writes.clear();
+    g_save_uncopied = false;
+    log("fs: the save can be written now");
+    return true;
+}
+
+// A file of the save opened to read. Another program that keeps it to itself is waited for, however long that takes (the
+// game would begin from nothing); anything else that fails is an error at once.
+FILE* open_save_to_read(const stdfs::path& path) {
+    for (unsigned turn = 0;; ++turn) {
+        FILE* const f = qilin::rt::open_held_file(path, "rb", 250);
+        if (f || errno != EBUSY) return f;
+        if (turn % 24 == 8) {
+            log("fs: %s is held by another program: waiting", qilin::utf8_path(path).c_str());
+            save::tell(save::Trouble::in_use);
+        }
+    }
+}
+
+// (Said here and not only at the commit: a game that gives a save up after a failed write never comes to that.)
+void remember_failed_write(const std::string& guest, int error) {
+    g_lost_writes.try_emplace(guest, error);
+    tell_save_failed();
+}
 void forget_failed_write(const std::string& guest) { g_lost_writes.erase(guest); }
 
 bool save_mounted() {
@@ -332,11 +395,23 @@ void mount_save_data(CPU& c) {
         }
         std::string error;
         g_lost_writes.clear();  // (a fresh working copy: what was lost went with the old one)
+        g_save_unread = false;
+        g_save_uncopied = false;
         if (!save::open_working(data_root(), error)) {
             log("fs: MountSaveData(%s): %s", name, error.c_str());
-            c.x[0] = kTargetLocked;
+            tell_save_failed();
+            const save::RecoveryPreview there = save::preview_recovery(data_root());
+            if (there.action == save::RecoveryPreview::Action::blocked) {
+                c.x[0] = kTargetLocked;
+                return;
+            }
+            c.x[0] = mount_locked(name, there.source.empty() ? save::save_folder(data_root()) : there.source, false, true);
+            g_save_uncopied = c.x[0] == 0;
             return;
         }
+    } else if (!copy_save_after_all()) {
+        c.x[0] = kTargetLocked;
+        return;
     }
     c.x[0] = mount_locked(name, save::working_folder(data_root()), true, true);
 }
@@ -361,6 +436,16 @@ void commit_save_data(CPU& c) {
         c.x[0] = kUnsupportedOperation;
         return;
     }
+    if (g_save_unread) {
+        log("fs: CommitSaveData(%s): the save there couldn't be read: it is left as it is", str(c.x[0]));
+        tell_save_failed();
+        c.x[0] = kTargetLocked;
+        return;
+    }
+    if (!copy_save_after_all()) {
+        c.x[0] = kTargetLocked;
+        return;
+    }
     // A file whose last writes can't reach the disk (a full disk) isn't committed half written: the save as it was
     // is kept, and the game told.
     if (!g_lost_writes.empty()) {
@@ -368,6 +453,7 @@ void commit_save_data(CPU& c) {
         const auto& [lost, error] = *first;
         log("fs: CommitSaveData(%s): an earlier write or flush of %s failed (%s): the save is left as it was",
             str(c.x[0]), lost.c_str(), std::strerror(error));
+        tell_save_failed();
         c.x[0] = write_error(error);
         return;
     }
@@ -437,6 +523,7 @@ void unmount(CPU& c) {
     closing.clear();  // (its files closed before its working copy is removed: Windows won't remove an open file)
     const bool was_save = gone.mapped().save;
     if (was_save && !save_mounted()) {
+        g_save_uncopied = false;
         std::error_code ec;
         stdfs::remove_all(save::working_folder(data_root()), ec);
         if (ec) log("fs: Unmount(%s): could not remove the working copy: %s", str(c.x[0]), ec.message().c_str());
@@ -501,6 +588,7 @@ void create_file(CPU& c) {
     const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
     std::lock_guard lk(g_lock);
     auto p = resolve(str(c.x[0]));
+    if (p && p->save && !p->writable && copy_save_after_all()) p = resolve(str(c.x[0]));
     if (!p) {
         c.x[0] = kPathNotFound;
         return;
@@ -519,6 +607,7 @@ void create_file(CPU& c) {
         return;
     }
     if (!stdfs::is_directory(p->path.parent_path(), ec)) {
+        if (p->save && save_place_gone()) tell_save_place_gone();
         c.x[0] = kPathNotFound;
         return;
     }
@@ -526,6 +615,10 @@ void create_file(CPU& c) {
     FILE* f = qilin::rt::open_file(p->path, "wbx");
     if (!f) {
         const int error = errno;
+        if (p->save && error != EEXIST) {  // (the game gives the save up here, and never comes to a commit)
+            log("fs: CreateFile(%s): %s", str(c.x[0]), std::strerror(error));
+            tell_save_failed();
+        }
         c.x[0] = error == EEXIST ? kPathAlreadyExists : write_error(error);
         return;
     }
@@ -538,6 +631,7 @@ void create_file(CPU& c) {
         std::error_code cleanup;
         stdfs::remove(p->path, cleanup);
         if (cleanup) remember_failed_write(str(c.x[0]), EIO);
+        else if (p->save) tell_save_failed();
         log("fs: CreateFile(%s, %lld): %s", str(c.x[0]), static_cast<long long>(c.x[1]), ec.message().c_str());
         c.x[0] = ec == std::errc::no_space_on_device ? kUsableSpaceNotEnough : kTargetLocked;
         return;
@@ -667,6 +761,21 @@ void open_file(CPU& c) {
         return;
     }
     auto p = resolve(guest);
+    if (p && p->save && !p->writable) {
+        if (mode & 2) {
+            const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
+            const std::lock_guard lk(g_lock);
+            if (copy_save_after_all()) p = resolve(guest);
+        } else if (std::error_code none; stdfs::is_regular_file(p->path, none)) {
+            FILE* const f = open_save_to_read(p->path);
+            if (!f) {
+                g_save_unread = true;
+                c.x[0] = kTargetLocked;
+                return;
+            }
+            std::fclose(f);
+        }
+    }
     // A read-only mount's file (the RomFS's, add-on content's) takes no g_lock at all: it goes in its mount's table.
     const bool read_only = p && !p->writable;
     // A file opened to read is looked for and opened without g_lock: every thread's ReadFile of a save file takes
@@ -676,11 +785,15 @@ void open_file(CPU& c) {
     std::unique_lock lk(g_lock, std::defer_lock);
     if (!read_only && !unlocked) lk.lock();
     std::error_code ec;
-    const bool found = p && stdfs::is_regular_file(p->path, ec);
+    const stdfs::file_status status = p ? stdfs::status(p->path, ec) : stdfs::file_status{};
+    // (One of the save's that can't even be asked about isn't missing: the game would begin a new save over it.)
+    const bool found = p && (stdfs::is_regular_file(status) || (p->save && status.type() == stdfs::file_type::none));
     const bool allowed = found && (!(mode & 2) || p->writable);
     std::shared_ptr<FILE> f;
     if (allowed)
-        if (FILE* opened = qilin::rt::open_file(p->path, (mode & 2) ? "r+b" : "rb"))
+        if (FILE* opened = (mode & 2) ? qilin::rt::open_held_file(p->path, "r+b")
+                           : p->save  ? open_save_to_read(p->path)
+                                      : qilin::rt::open_file(p->path, "rb"))
             f.reset(opened, [](FILE* x) { std::fclose(x); });
     if (read_only && found && f) {
         uint64_t h = 0;
@@ -713,6 +826,12 @@ void open_file(CPU& c) {
         const std::shared_lock mounts(g_mounts_lock);
         where = same_mount(p->mount_name, p->mount_id);
     }
+    if (!found && where && p->save && save_place_gone()) {  // not missing: the game would begin a new save
+        if (mode & 2) tell_save_place_gone();
+        else g_save_unread = true;
+        c.x[0] = kTargetLocked;
+        return;
+    }
     if (!found || (!read_only && !where)) {
         if (g_trace) log("fs: OpenFile(%s): not found", guest);
         c.x[0] = kPathNotFound;
@@ -723,6 +842,12 @@ void open_file(CPU& c) {
         return;
     }
     if (!f) {
+        if (p->save && !(mode & 2)) {
+            g_save_unread = true;
+        } else if (p->save) {
+            log("fs: OpenFile(%s): the save can't be opened to write", guest);
+            tell_save_failed();
+        }
         c.x[0] = kTargetLocked;
         return;
     }
@@ -862,6 +987,8 @@ void read_file(CPU& c) {
             if (got < count || error) break;
         }
     }
+    // (Only the save's mount can be written: this is one of its files.)
+    if (!read_only_handle(c.x[1]) && (error || read)) g_save_unread = bool(error);
     if (c.x[0]) st<uint64_t>(c.x[0], read);
     c.x[0] = error ? kTargetLocked : 0;
 }
