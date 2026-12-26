@@ -241,7 +241,9 @@ final class DeviceBuild {
     private static synchronized void intoLog(Context context, File output) {
         try (java.io.InputStream said = new java.io.FileInputStream(output);
              java.io.OutputStream log = new java.io.FileOutputStream(log(context), true)) {
-            said.transferTo(log);
+            // (Not transferTo: from Java 21 on it takes a channel, which an interrupted thread finds closed.)
+            byte[] part = new byte[1 << 16];
+            for (int n; (n = said.read(part)) > 0;) log.write(part, 0, n);
         } catch (IOException e) {
             Log.w("QilinBuild", "Cannot complete the log", e);
             return;
