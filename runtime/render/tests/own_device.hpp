@@ -114,6 +114,9 @@ struct OwnDevice {
         gpu.independent_blend = have.independentBlend;
         gpu.geometry_shader = have.geometryShader;
         gpu.fill_mode_non_solid = have.fillModeNonSolid;
+#if !defined(__APPLE__)  // (Metal has no point mode)
+        gpu.point_polygons = have.fillModeNonSolid;
+#endif
         gpu.vertex_stores = have.vertexPipelineStoresAndAtomics;
         gpu.fragment_stores = have.fragmentStoresAndAtomics;
         std::vector<const char*> dext;

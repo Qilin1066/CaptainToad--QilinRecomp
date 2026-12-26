@@ -542,7 +542,7 @@ VkResult open_device(Gpu& g, const std::vector<VkExtensionProperties>& selected_
         f13.pNext = &f12;
     }
     g.geometry_shader = have.geometryShader;
-    g.fill_mode_non_solid = have.fillModeNonSolid;
+    g.fill_mode_non_solid = g.point_polygons = have.fillModeNonSolid;  // (a portability device's points: below)
     g.vertex_stores = have.vertexPipelineStoresAndAtomics;
     g.fragment_stores = have.fragmentStoresAndAtomics;
     g.independent_blend = have.independentBlend;
@@ -735,7 +735,17 @@ VkResult open_device(Gpu& g, const std::vector<VkExtensionProperties>& selected_
         }
     }
 #if defined(__APPLE__)
-    if (has_extension(selected_extensions, "VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
+    // (Its structure type's name is only there with every beta extension on, which changes volk's tables.)
+    VkPhysicalDevicePortabilitySubsetFeaturesKHR fsubset{static_cast<VkStructureType>(1000163000)};
+    if (has_extension(selected_extensions, "VK_KHR_portability_subset")) {
+        dext.push_back("VK_KHR_portability_subset");
+        // What Metal has of it, all asked for: a feature left out counts as missing.
+        VkPhysicalDeviceFeatures2 subset{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fsubset};
+        vkGetPhysicalDeviceFeatures2(g.physical, &subset);
+        g.point_polygons = g.point_polygons && fsubset.pointPolygons == VK_TRUE;
+        fsubset.pNext = f13.pNext;
+        f13.pNext = &fsubset;
+    }
 #endif
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2};
     dci.queueCreateInfoCount = 1;

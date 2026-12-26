@@ -165,7 +165,8 @@ KeyResult make_key(const PipelineDesc& d, const TargetFormats& t, uint64_t progr
     VkPolygonMode mode = d.polygon_mode == 0   ? VK_POLYGON_MODE_POINT
                          : d.polygon_mode == 1 ? VK_POLYGON_MODE_LINE
                                                : VK_POLYGON_MODE_FILL;
-    if (mode != VK_POLYGON_MODE_FILL && !g.fill_mode_non_solid) r.filled = true, mode = VK_POLYGON_MODE_FILL;
+    const bool has_mode = mode == VK_POLYGON_MODE_POINT ? g.point_polygons : g.fill_mode_non_solid;
+    if (mode != VK_POLYGON_MODE_FILL && !has_mode) r.filled = true, mode = VK_POLYGON_MODE_FILL;
     key.polygon_mode = uint32_t(mode);
     key.alpha_to_coverage = d.alpha_to_coverage;
     key.depth_clamp = d.depth_clamp && g.depth_clamp;

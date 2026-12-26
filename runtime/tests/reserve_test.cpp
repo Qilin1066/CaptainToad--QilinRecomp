@@ -286,6 +286,24 @@ int run_once() {
     nx::plat::decommit(nx::kModuleBase, 0x10000);
     check(nx::plat::commit(nx::kModuleBase, 0x10000) && *reinterpret_cast<volatile uint8_t*>(nx::kModuleBase) == 0,
           "decommitted, then committed again: zero");
+    // The game's pages are 4 KB; the system's may be 16 KB (Apple's processors).
+    {
+        const uint64_t at = nx::kModuleBase + 0x100000;
+        const auto byte = [](uint64_t where) -> volatile uint8_t& { return *reinterpret_cast<volatile uint8_t*>(where); };
+        const bool first = nx::plat::commit(at + 0x1000, 0x1000), second = nx::plat::commit(at + 0x2000, 0x8000);
+        check(first && second, "4 KB pages are committed at any 4 KB address");
+        if (first && second) {
+            byte(at + 0x1000) = 1;
+            byte(at + 0x2000) = 2;
+            byte(at + 0x5000) = 3;
+            byte(at + 0x9FFF) = 4;
+            nx::plat::decommit(at + 0x2000, 0x8000);
+            check(byte(at + 0x1000) == 1, "a decommit keeps the neighbour's 4 KB page");
+            check(nx::plat::commit(at + 0x2000, 0x8000) && byte(at + 0x2000) == 0 && byte(at + 0x5000) == 0 &&
+                      byte(at + 0x9FFF) == 0,
+                  "4 KB pages decommitted, then committed again: zero");
+        }
+    }
     if (failures) std::printf("reserve_test: %d failure(s)\n", failures);
     return failures ? 1 : 0;
 }

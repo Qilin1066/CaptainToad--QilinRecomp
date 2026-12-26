@@ -533,13 +533,36 @@ std::string mappings(uint64_t lo, uint64_t hi) {
     return out;
 }
 
+namespace {
+// The system's page: 16 KB on Apple's processors (and some ARM64 Linux), where the game's are 4 KB. mprotect and mmap
+// refuse an address inside a page.
+uint64_t host_page() {
+    static const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+    return page;
+}
+}  // namespace
+
+// Every system page the range touches: a neighbour's part of the first or last becomes accessible with it.
 bool commit(uint64_t addr, uint64_t size) {
-    return mprotect(reinterpret_cast<void*>(addr), size, PROT_READ | PROT_WRITE) == 0;
+    const uint64_t mask = host_page() - 1, from = addr & ~mask, to = (addr + size + mask) & ~mask;
+    return mprotect(reinterpret_cast<void*>(from), to - from, PROT_READ | PROT_WRITE) == 0;
 }
 
+// Fresh zero pages with no access, still reserved, for the system pages wholly in the range; its part of a page shared
+// with a neighbour stays accessible (the neighbour may be in use) and is zeroed, as memory committed again must be.
 void decommit(uint64_t addr, uint64_t size) {
-    // Fresh zero pages with no access, still reserved.
-    mmap(reinterpret_cast<void*>(addr), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    if (size == 0) return;
+    const uint64_t mask = host_page() - 1, end = addr + size, from = (addr + mask) & ~mask, to = end & ~mask;
+    const auto zero = [](uint64_t at, uint64_t until) {
+        if (at < until && commit(at, until - at)) std::memset(reinterpret_cast<void*>(at), 0, until - at);
+    };
+    if (from >= to) {  // no whole page
+        zero(addr, end);
+        return;
+    }
+    zero(addr, from);
+    zero(to, end);
+    mmap(reinterpret_cast<void*>(from), to - from, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
 }
 
 namespace {

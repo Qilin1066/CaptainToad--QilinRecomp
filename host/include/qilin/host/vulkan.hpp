@@ -9,6 +9,9 @@
 #pragma once
 
 #include <volk.h>
+#if defined(__APPLE__)
+#include <vulkan/vulkan_beta.h>  // VK_KHR_portability_subset
+#endif
 
 #include <cstdint>
 #include <functional>
@@ -132,7 +135,8 @@ struct Gpu {
     // Further optional features, enabled where the device has them: geometry shaders, point and line polygon
     // modes (fillModeNonSolid), shader stores in the vertex stages and the fragment stage, a blend state per colour
     // target (independentBlend). Storage images without a declared format are enabled too where offered.
-    bool geometry_shader = false, fill_mode_non_solid = false, vertex_stores = false, fragment_stores = false,
+    // point_polygons: the point mode apart, which a portability device (Metal) may lack though it has the line mode.
+    bool geometry_shader = false, fill_mode_non_solid = false, point_polygons = false, vertex_stores = false, fragment_stores = false,
          independent_blend = false;
     // The storage-image features required by the FSR 3 compute passes.
     bool fsr3_storage_images = false;

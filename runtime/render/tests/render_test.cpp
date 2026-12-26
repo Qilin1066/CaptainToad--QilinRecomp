@@ -1221,8 +1221,12 @@ int main() {
         const auto img = display.read_back();
         expect(is(img, 16, 8, 255, 255, 255) && is(img, 8, 12, 255, 255, 255), "line mode: the outline");
         expect(is(img, 20, 10, 0, 0, 0), "line mode: nothing inside");
-        expect(is(img, 40, 8, 255, 255, 255) && is(img, 56, 16, 255, 255, 255), "point mode: the corners");
-        expect(is(img, 48, 8, 0, 0, 0) && is(img, 48, 12, 0, 0, 0), "point mode: no edges, nothing inside");
+        if (gpu.point_polygons) {
+            expect(is(img, 40, 8, 255, 255, 255) && is(img, 56, 16, 255, 255, 255), "point mode: the corners");
+            expect(is(img, 48, 8, 0, 0, 0) && is(img, 48, 12, 0, 0, 0), "point mode: no edges, nothing inside");
+        } else {  // Metal
+            expect(is(img, 48, 12, 255, 255, 255), "point mode on a device without it: drawn filled");
+        }
     } else {
         std::puts("render_test: no point and line polygon modes on this device, section 14b skipped");
     }

@@ -1051,7 +1051,8 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     }
     // NVN enables the offset per polygon mode (bit 0 point, 1 line, 2 fill): the one the polygons are drawn in.
     // Only the fill bit was read, so a line or point mode's offset was never applied (and a fill-only one was).
-    const unsigned offset_bit = draw_.polygon.mode <= 1 && gpu_.fill_mode_non_solid ? draw_.polygon.mode : 2u;
+    const bool has_mode = draw_.polygon.mode == 0 ? gpu_.point_polygons : draw_.polygon.mode == 1 && gpu_.fill_mode_non_solid;
+    const unsigned offset_bit = has_mode ? draw_.polygon.mode : 2u;
     dv.bias_enable = (draw_.polygon.offset_enables >> offset_bit & 1) != 0;
     dv.discard = draw_.rasterizer_discard;
     const bool restart = draw_.restart.enable && is_strip(vt);
