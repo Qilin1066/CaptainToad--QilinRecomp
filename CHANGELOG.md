@@ -11,24 +11,23 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
-- The launcher's download line and building time are wholly in German, French, Spanish and Italian: the time left and the seconds were in English.
-- "The image is damaged" is said only when the image is. A full drive or a folder that can't be written to is named for what it is.
-- Windows: when the connection breaks off during an update or another download, the launcher goes on from there. It took what had come for the whole file, refused it and began again from the start.
-- An update that was cut off is finished at a later start, once the new version's own files are seen to be whole, and its folder (over 1 GB, beside the game's) goes. The old launcher stayed with the new version, and the folder stayed for good.
-- An update that is cut off (the power, Task Manager) always leaves a "Play ..." file to start. In one short moment there was none.
-- Mac: memory the game asks for in 4 KB pieces is given on Apple's processors, whose own pieces are 16 KB. It was refused, and the game stopped with "out of memory" with plenty free. Tested with the runtime's tests on an Apple M1, not yet in the game.
-- Import, export and back up your save again: every save the game writes was taken for too large, so none could be brought in from an emulator or a file, none could be exported, and no copy was kept at the start.
-- Files of up to 100 MB that earlier versions could leave in the data folder, when the game ended while it saved its compiled shaders, are removed.
+- Your save can be imported, exported and backed up again. Every save the game writes was taken for too large.
 - A damaged save is replaced at the start by the save before it or the newest good backup, and kept as a backup itself.
 - A power cut while the game saves, or a data folder copied only in part, no longer costs the save: half a save never takes the place of a whole one.
 - The game says on the screen when it can't save, and whether the disk is full; your last save stays as it was.
 - A new game is never saved over a save that couldn't be read, and with a full disk the game still opens with your progress and saves again once there is room.
-- Windows: a save that a virus scanner, a backup or a cloud folder's program holds for a moment is waited for.
 - The newest backup is the one made last, also when the computer's clock was wrong or set back.
+- The launcher's download line and building time are wholly in German, French, Spanish and Italian. The time left was in English.
+- The launcher calls a disc image damaged only when it is. A full drive or a folder that can't be written to is named for what it is.
+- Windows: a download or update in the launcher that breaks off goes on where it stopped. It began again from the start.
+- The launcher finishes an update that was cut off (a power cut, say) the next time you start it, and its leftover folder of over 1 GB is removed. A "Play ..." file to start is always there.
+- The launcher's Update button finishes. 0.5.0 still stays at "Unpacking and installing..." when updating to this version, though it is in place by then: end the launcher (on Windows with Task Manager, or restart the computer) and start it again.
+- Windows: a save that a virus scanner, a backup or a cloud folder's program holds for a moment is waited for.
+- Linux: the launcher builds the game properly when it is started from another program's AppImage or in a shell with a developer's compiler settings, and gives clearer advice on Bazzite and Fedora Atomic.
+- Mac: on Apple's processors, memory the game asks for in small pieces is given. It was refused, and the game stopped with "out of memory" with plenty free.
 - iPad and Android: the game pauses when you leave the app, writes what it was still saving before the system may close it, and goes on when you come back.
 - Android: closing the app leaves the game the time to finish saving.
-- The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.5.0 still does that when it updates: end it (on Windows with Task Manager; restarting the computer does it too), then start the launcher again, and the new version is there.
-- Linux: the launcher builds the game properly when it is started from another program's AppImage or in a shell with a developer's compiler settings, and gives clearer advice on Bazzite and Fedora Atomic.
+- Leftover files of up to 100 MB in the data folder, from a game that ended while it saved its compiled shaders, are removed.
 
 ## [0.5.0] - 2026-12-25
 
