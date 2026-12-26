@@ -11,6 +11,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- The launcher's download line and building time are wholly in German, French, Spanish and Italian: the time left and the seconds were in English.
+- "The image is damaged" is said only when the image is. A full drive or a folder that can't be written to is named for what it is.
+- Windows: when the connection breaks off during an update or another download, the launcher goes on from there. It took what had come for the whole file, refused it and began again from the start.
+- The folder of an update that was cut off (over 1 GB, beside the game's) goes at a later start, once the game's own files are whole. It stayed for good.
+- An update that is cut off (the power, Task Manager) always leaves a "Play ..." file to start. In one short moment there was none.
 - Mac: memory the game asks for in 4 KB pieces is given on Apple's processors, whose own pieces are 16 KB. It was refused, and the game stopped with "out of memory" with plenty free. Tested with the runtime's tests on an Apple M1, not yet in the game.
 - Import, export and back up your save again: every save the game writes was taken for too large, so none could be brought in from an emulator or a file, none could be exported, and no copy was kept at the start.
 - Files of up to 100 MB that earlier versions could leave in the data folder, when the game ended while it saved its compiled shaders, are removed.
