@@ -130,6 +130,28 @@ int main() {
     check(first_ok != second_ok && (first_ok ? second_error : first_error) == std::errc::file_exists &&
               read(created) == (first_ok ? first : second),
           "one of two concurrent publications creates a complete file while the other preserves it");
+    {
+        // The older versions' temporaries: gone with the next write once a day old and their program ended,
+        // and nothing else. (4000000 and more: no program's number.)
+#ifdef _WIN32
+        const std::string own = std::to_string(_getpid());
+#else
+        const std::string own = std::to_string(getpid());
+#endif
+        const auto leave = [&](const std::string& name, int hours) {
+            std::ofstream(root / name) << "left";
+            fs::last_write_time(root / name, fs::file_time_type::clock::now() - std::chrono::hours(hours));
+            return root / name;
+        };
+        const auto gone = leave("pipelines.bin.tmp.400000004.0", 25), gone_keys = leave("pipelines.keys.tmp.400000004.12", 25);
+        const std::filesystem::path stay[] = {
+            leave("pipelines.bin.tmp.400000004.1", 23), leave("pipelines.bin.tmp." + own + ".0", 25), leave("pipelines.bin", 999),
+            leave("pipelines.keys", 999), leave("pipelines.bin.tmp.400000004", 25),
+            leave("pipelines.bin.tmp.a.0", 25), leave("pipelines.bin.tmp.400000004.0.bin", 25), leave("save.gci.tmp.400000004.0", 25),
+            leave("pipelines.bin.tmp.4000000040.0", 25)};
+        check(cache::write(path, "beside") && !fs::exists(gone) && !fs::exists(gone_keys), "an older version's temporaries are removed");
+        for (const auto& file : stay) check(fs::exists(file) && fs::remove(file), "a young one, a running program's and other files stay");
+    }
     for (const auto& entry : fs::directory_iterator(root))
         check(entry.path().filename().native().find(fs::path(".tmp.").native()) == fs::path::string_type::npos, "no temporary files remain");
     // Those a program left by ending while it wrote: gone with the next write once old, and nothing else.

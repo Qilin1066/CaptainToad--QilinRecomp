@@ -13,6 +13,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 - Mac: memory the game asks for in 4 KB pieces is given on Apple's processors, whose own pieces are 16 KB. It was refused, and the game stopped with "out of memory" with plenty free. Tested with the runtime's tests on an Apple M1, not yet in the game.
 - Import, export and back up your save again: every save the game writes was taken for too large, so none could be brought in from an emulator or a file, none could be exported, and no copy was kept at the start.
+- Files of up to 100 MB that earlier versions could leave in the data folder, when the game ended while it saved its compiled shaders, are removed.
 - A damaged save is replaced at the start by the save before it or the newest good backup, and kept as a backup itself.
 - A power cut while the game saves, or a data folder copied only in part, no longer costs the save: half a save never takes the place of a whole one.
 - The game says on the screen when it can't save, and whether the disk is full; your last save stays as it was.
