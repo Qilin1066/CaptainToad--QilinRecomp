@@ -155,9 +155,8 @@ Bytes make_hfs0(const std::vector<std::pair<std::string, Bytes>>& files) {
 
 // A card's image: the header, then the partitions, of which `secure` holds the NCAs.
 Bytes make_xci(const std::vector<std::pair<std::string, Bytes>>& secure, bool key_area) {
-    Bytes out(key_area ? 0x1000 : 0);
-    const size_t start = out.size();
-    out.resize(start + 0xF000);
+    const size_t start = key_area ? 0x1000 : 0;
+    Bytes out(start + 0xF000);
     std::memcpy(out.data() + start + 0x100, "HEAD", 4);
     put64(out, start + 0x130, 0xF000);
     const Bytes root = make_hfs0({{"update", make_hfs0({})}, {"normal", make_hfs0({})}, {"secure", make_hfs0(secure)}});

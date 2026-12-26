@@ -94,6 +94,8 @@ jobs:
           bash tools/player-kit/try-again.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "${args[@]}"
       - name: Build
+        env:
+          MAKEFLAGS: k  # (make goes on after a file that fails: every compiler's complaint in one run)
         run: cmake --build build --config Release --parallel ${{ matrix.jobs }}
       # What only an iPad compiles, seen on every push: its own build is the Mac download's, an hour later.
       - name: The iPad's sources
