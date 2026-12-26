@@ -125,7 +125,7 @@ constexpr ScriptFont kScriptFonts[] = {
 
 uint8_t scripts_of(SharedFontType t, bool japanese) {
     switch (t) {
-    case SharedFontType::Standard: return japanese ? ScriptFont::kJapanese : 0;
+    case SharedFontType::Standard: return japanese ? uint8_t(ScriptFont::kJapanese) : uint8_t(0);
     case SharedFontType::ChineseSimplified:
     case SharedFontType::ChineseSimplifiedExt: return ScriptFont::kSimplified;
     case SharedFontType::ChineseTraditional: return ScriptFont::kTraditional;

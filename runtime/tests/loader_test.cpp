@@ -159,13 +159,14 @@ int main(int argc, char** argv) {
         // Memory by kind: 48 MB used of 64 looked at, and nothing said of what isn't used yet.
         constexpr size_t kMb = 1u << 20;
         const auto before = nx::plat::memory_kinds(0, 0);
-        std::vector<char> some;
-        some.reserve(64 * kMb);
-        some.resize(48 * kMb, 1);
-        const auto from = reinterpret_cast<uint64_t>(some.data());
+        const uint64_t from = 0x10000000000;  // (of its own, as the game's ranges are: a kind counts what begins in the range)
+        const bool have = nx::plat::reserve(from, 64 * kMb) && nx::plat::commit(from, 48 * kMb);
+        check(!before.rest || have, "room for the pages");
+        if (have) std::memset(reinterpret_cast<void*>(from), 1, 48 * kMb);
         const auto kinds = nx::plat::memory_kinds(from, from + 64 * kMb), all = nx::plat::memory_kinds(0, 0);
         check(!before.rest || (kinds.within >= 47 * kMb && kinds.within <= 65 * kMb), "the pages of a range");
         check(!before.rest || (all.within == 0 && all.rest >= before.rest + 40 * kMb && all.files > 0), "and by kind");
+        if (have) nx::plat::release(from, 64 * kMb);
     }
     in.close();
     nx::set_log_file("");

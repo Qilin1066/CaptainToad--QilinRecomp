@@ -896,7 +896,7 @@ uint32_t Replayer::used_ahead(uint32_t all) const {
                        [&](const DrawIndirect&) { drawn(); },
                        [&](const Boxed<DrawIndexedIndirect>&) { drawn(); },
                        [&](const ClearDepthStencil&) { use(kDepthWritten | kDepthTested); },
-                       [&](const ClearColor& c) { use(c.index < 8 ? 1u << c.index : 0); },
+                       [&](const ClearColor& cc) { use(cc.index < 8 ? 1u << cc.index : 0); },
                        [&](const Boxed<CopyTexture>&) { over = true; },
                        [&](const Boxed<ClearTexture>&) { over = true; },
                        [&](const auto&) {},
@@ -2115,6 +2115,18 @@ void Replayer::dispatch(uint32_t x, uint32_t y, uint32_t z) {
     if (!pipeline) return;
     bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     bind_resources(*p, VK_PIPELINE_BIND_POINT_COMPUTE, uses, support_buffer(1, 1));
+    // The draws before it may read what it writes over (constants in the same copy of the game's memory): a card that draws in
+    // tiles, or a software one, would come to them later. Images wait by their own barriers.
+    if (std::ranges::any_of(p->stages, [](const ShaderStage& st) {
+            return std::ranges::any_of(st.info->storage_buffers, [](const auto& b) { return (b.flags & 1) != 0; });
+        })) {
+        auto mb = vk<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        auto d = vk<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+        d.memoryBarrierCount = 1;
+        d.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cur_->cmd, &d);
+    }
     vkCmdDispatch(cur_->cmd, x, y, z);
     ++stats_[kDispatches];
     memory_barrier();

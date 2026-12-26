@@ -11,14 +11,14 @@
 // What the device has, and what was asked of it.
 static bool g_haptic_starts = true, g_rumbles = true;
 static std::vector<SDL_SensorType> g_sensors;
-static int g_haptics = 1, g_haptics_open, g_sensors_open, g_listed, g_played, g_stopped, g_inits, g_quits, g_freed;
+static int g_haptics = 1, g_haptics_open, g_sensors_open, g_listed, g_played, g_stopped, g_inits, g_quits;
 static float g_strength;
 static std::string g_said;
 
 extern "C" {
 bool SDLCALL SDL_InitSubSystem(SDL_InitFlags flags) { return flags == SDL_INIT_HAPTIC && !g_haptic_starts ? false : (++g_inits, true); }
 void SDLCALL SDL_QuitSubSystem(SDL_InitFlags) { ++g_quits; }
-void SDLCALL SDL_free(void* p) { if (p) ++g_freed; std::free(p); }
+void SDLCALL SDL_free(void* p) { std::free(p); }
 SDL_HapticID* SDLCALL SDL_GetHaptics(int* n) {
     ++g_listed, *n = g_haptics;
     return static_cast<SDL_HapticID*>(std::calloc(size_t(g_haptics) + 1, sizeof(SDL_HapticID)));

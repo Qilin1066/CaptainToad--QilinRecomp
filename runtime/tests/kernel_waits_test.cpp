@@ -38,7 +38,7 @@ bool commit(uint64_t, uint64_t) { return true; }
 void decommit(uint64_t, uint64_t) {}
 void vm_set(uint64_t, uint64_t, uint32_t, uint32_t) {}
 VmInfo vm_query(uint64_t a) { return {a & ~0xFFFull, 0x1000, 0, 0}; }
-uint64_t kernel_alloc(uint64_t size, uint64_t) { return reinterpret_cast<uint64_t>(std::calloc(size + 15, 1)) + 15 & ~15ull; }
+uint64_t kernel_alloc(uint64_t size, uint64_t) { return (reinterpret_cast<uint64_t>(std::calloc(size + 15, 1)) + 15) & ~15ull; }
 uint64_t kernel_region_used() { return 0; }
 uint64_t get_info(uint32_t, uint32_t, uint64_t, uint32_t&) { return 0; }
 uint32_t set_thread_core_mask(uint32_t, int32_t, uint64_t) { return 0; }

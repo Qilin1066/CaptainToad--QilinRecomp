@@ -1389,12 +1389,12 @@ static void test_display() {
         };
         bool asked = false;
         const auto steady = [&](double ms) { return [ms](int) { return ms; }; };
-        check(told([&](int k) { return k % 5 ? budget : 2 * budget; }, 20, asked) >= 15, "slow card: 20 ms on a 60 Hz display is told");
+        check(told([&](int n) { return n % 5 ? budget : 2 * budget; }, 20, asked) >= 15, "slow card: 20 ms on a 60 Hz display is told");
         check(told(steady(budget), 16.5, asked) == -1 && !asked, "slow card: pictures in time: nothing, and the card isn't asked");
         check(told(steady(30), 5, asked) == -1 && asked, "slow card: late for another reason: nothing");
         check(told(steady(30), 0, asked) == -1, "slow card: its time isn't known: nothing");
-        check(told([&](int k) { return k % 600 < 200 ? 30.0 : budget; }, 28, asked) == -1, "slow card: a slow place now and then: nothing");
-        check(told([&](int k) { return k % 40 ? budget : 900.0; }, 30, asked) == -1, "slow card: loading isn't counted");
+        check(told([&](int n) { return n % 600 < 200 ? 30.0 : budget; }, 28, asked) == -1, "slow card: a slow place now and then: nothing");
+        check(told([&](int n) { return n % 40 ? budget : 900.0; }, 30, asked) == -1, "slow card: loading isn't counted");
         check(told(steady(25), 24, asked, 200) >= 15, "slow card: told with pauses in between too");
     }
     // The game's pointer: its flag found from kp::isGyroCursorAlwaysOn's code (adrp x8, #0x1006000 at main+0x27dd90;

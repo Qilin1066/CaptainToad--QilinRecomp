@@ -20,6 +20,10 @@
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#if defined(__ANDROID__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
@@ -134,6 +138,37 @@ std::string start_advice(System system, int code) {
     return {};
 }
 
+#if defined(__ANDROID__)
+namespace {
+// posix_spawn, but with the reason where the program can't be started: Android's own leaves that to its child, which ends
+// with exit code 127 as if the program had run and failed.
+int start_program(pid_t& pid, char* const* argv) {
+    int report[2];  // closed by the program's start; what comes out of it before is the reason why there was none
+    if (pipe2(report, O_CLOEXEC) != 0) return errno;
+    pid = fork();
+    if (pid == 0) {  // (only calls allowed between fork and exec: other threads may hold any lock)
+        execve(argv[0], argv, environ);
+        const int why = errno;
+        (void)!write(report[1], &why, sizeof why);
+        _exit(127);
+    }
+    const int forked = errno;
+    close(report[1]);
+    int why = 0;
+    ssize_t got = 0;
+    if (pid > 0) {
+        do got = read(report[0], &why, sizeof why);
+        while (got < 0 && errno == EINTR);
+    }
+    close(report[0]);
+    if (pid < 0) return forked;
+    if (got != ssize_t(sizeof why)) return 0;
+    while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    return why;
+}
+}  // namespace
+#endif
+
 int run_program(const std::filesystem::path& program, const std::vector<std::string>& args, std::string& error) {
 #if defined(_WIN32)
     std::wstring command = quote_windows_argument(program.wstring());
@@ -177,7 +212,11 @@ int run_program(const std::filesystem::path& program, const std::vector<std::str
     for (auto& s : owned) argv.push_back(s.data());
     argv.push_back(nullptr);
     pid_t pid = 0;
+#if defined(__ANDROID__)
+    const int rc = start_program(pid, argv.data());
+#else
     const int rc = posix_spawn(&pid, owned[0].c_str(), nullptr, nullptr, argv.data(), environ);
+#endif
     if (rc != 0) {
 #if defined(__APPLE__)
         const std::string advice = start_advice(System::MacOS, rc);

@@ -541,7 +541,15 @@ bool keep_from_writing(const fs::path& folder, bool keep) {
 void folder_kept_from_writing(const fs::path& root) {
     const fs::path data = root / "read-only";
     write_tree(save_folder(data), kBefore);
-    if (keep_from_writing(data, true)) {
+    bool kept = keep_from_writing(data, true);
+    // (An administrator's program whose right to restore files is switched on makes folders wherever it wants.)
+    std::error_code ec;
+    if (kept && fs::create_directory(data / "probe", ec)) {
+        fs::remove(data / "probe", ec);
+        kept = false;
+        std::puts("commit_test: nothing keeps this account from writing: a folder that can't be written isn't tried");
+    }
+    if (kept) {
         std::string error;
         take_trouble();
         check(!open_working(data, error) && !error.empty(), "a folder that can't be written: no working copy, and why");

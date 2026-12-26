@@ -1451,7 +1451,9 @@ void Menu::draw_menu() {
     const int page_count = game_.mods ? 5 : 4;
     int turn_to = -1;
     if (capture_ < 0 && !ImGui::IsAnyItemActive() && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
-        const bool ctrl = ImGui::GetIO().KeyCtrl;
+        // (On a Mac Dear ImGui calls the Command key Ctrl and the Ctrl key Super: either will do there.)
+        const ImGuiIO& io = ImGui::GetIO();
+        const bool ctrl = io.KeyCtrl || (io.ConfigMacOSXBehaviors && io.KeySuper);
         const int step = int(ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || (ctrl && ImGui::IsKeyPressed(ImGuiKey_PageDown, false))) -
                          int(ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || (ctrl && ImGui::IsKeyPressed(ImGuiKey_PageUp, false)));
         if (step) turn_to = (page_ + step + page_count) % page_count;

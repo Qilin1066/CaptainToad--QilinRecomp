@@ -83,7 +83,7 @@ void write_file(const fs::path& p, const Bytes& b) {
         check(false, "can't write " + qilin::utf8_path(p));
         return;
     }
-    std::fwrite(b.data(), 1, b.size(), f);
+    if (!b.empty()) std::fwrite(b.data(), 1, b.size(), f);
     std::fclose(f);
 }
 Bytes read_file(const fs::path& p) {
@@ -749,7 +749,8 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
         code = extract(folder, deep, {}, [](const std::string&) {}, error);
         check(code == 0, "extract into a deep folder: " + error);
         const fs::path far = qilin::deep_path(deep);
-        check((far / "romfs" / "d" / "b.bin").native().size() > 250 && read_file(far / "romfs" / "d" / "b.bin") == pattern(3000, 5) &&
+        // (While it is extracted; 249 where it lies in the end, and four more as Windows is asked for it.)
+        check((deep / "extract.part" / "romfs" / "d" / "b.bin").native().size() > 260 && read_file(far / "romfs" / "d" / "b.bin") == pattern(3000, 5) &&
                   !fs::exists(far / "extract.part"),
               "a deep folder's RomFS is all there");
         const auto deep_layout = read_layout(deep, error);

@@ -445,6 +445,11 @@ void test_said(int width, int height, unsigned size, const std::vector<std::stri
     for (const std::string& language : languages) {
         Bench b(g_folder / "said", [&](Settings& s) { s.language = language, s.menu_scale = size; });
         b.frame(3);
+        if (needs_other_letters(language) && std::string_view(tr("Space")) == "Space") {  // (the menu is in English then)
+            std::printf("menu_test: no font here has the letters for %s: what is said in it isn't looked at\n", language.c_str());
+            b.menu->finish();
+            continue;
+        }
         int number = 0;
         for (const char* text : {
                  "The game couldn't save! What you did since the last save is lost when you quit. The log says why.",

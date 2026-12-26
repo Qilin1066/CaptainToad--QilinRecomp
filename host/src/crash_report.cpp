@@ -18,6 +18,10 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#if defined(__MINGW32__)  // (llvm-mingw's headers stop at Windows 7 unasked: no GetCurrentThreadStackLimits)
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #include <windows.h>
 #include <csignal>
 #else
@@ -33,6 +37,7 @@ extern char** environ;
 #endif
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <pthread.h>
 #include <sys/ucontext.h>
 #elif defined(__linux__)
 #include <ucontext.h>
@@ -320,6 +325,9 @@ void show_stop_reason(const char* title, const char* text) {
 namespace {
 uintptr_t g_program_base = 0;
 uintptr_t g_fault_pc = 0;  // describe_signal's last (a real fault's)
+#if defined(__APPLE__)
+uintptr_t g_fault_frame = 0, g_fault_link = 0;  // its frame pointer, and (arm64) where its function returns to
+#endif
 char g_callers[1600];
 
 const char* signal_detail(int signal_number, int code) {
@@ -361,6 +369,22 @@ uintptr_t fault_pc(const void* context) {
     return 0;
 #endif
 }
+
+#if defined(__APPLE__)
+void keep_frame(const void* context) {
+    g_fault_frame = g_fault_link = 0;
+    if (!context) return;
+    const auto& state = static_cast<const ucontext_t*>(context)->uc_mcontext->__ss;
+#if defined(__x86_64__)
+    g_fault_frame = static_cast<uintptr_t>(state.__rbp);
+#elif defined(__darwin_arm_thread_state64_get_fp)
+    g_fault_frame = static_cast<uintptr_t>(__darwin_arm_thread_state64_get_fp(state));
+    g_fault_link = static_cast<uintptr_t>(__darwin_arm_thread_state64_get_lr(state));
+#else
+    g_fault_frame = static_cast<uintptr_t>(state.__fp), g_fault_link = static_cast<uintptr_t>(state.__lr);
+#endif
+}
+#endif
 }  // namespace
 
 void prepare_signal_reports() {
@@ -396,6 +420,9 @@ void describe_signal(int signal_number, const siginfo_t* info, const void* conte
             text(")");
         }
         g_fault_pc = fault_pc(context);
+#if defined(__APPLE__)
+        keep_frame(context);
+#endif
         if (const uintptr_t pc = g_fault_pc) {
             text(" at ");
             hex(pc);
@@ -461,6 +488,28 @@ _Unwind_Reason_Code on_frame(_Unwind_Context* context, void* user) {
     name_frame(walk, pc);
     return walk.listed < 20 ? _URC_NO_REASON : _URC_END_OF_STACK;
 }
+
+#if defined(__APPLE__)
+// Where the unwinder doesn't get past the signal's own frame (seen on Intel Macs): the frames' chain, which Apple's
+// compilers keep. Only what lies in this thread's stack is read, and only upwards.
+void walk_frames(Walk& walk) {
+    const pthread_t self = pthread_self();
+    const uintptr_t top = reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(self)), low = top - pthread_get_stacksize_np(self);
+    constexpr uintptr_t kAddress = 0x7FFFFFFFFFFF;  // (the system's own functions sign theirs on arm64)
+    uintptr_t frame = g_fault_frame, last = low;
+    for (bool first = true; walk.listed < 20; first = false) {
+        if (frame < last || frame % sizeof(uintptr_t) || frame > top - 2 * sizeof(uintptr_t)) return;
+        uintptr_t at[2];  // the caller's frame, and where this one returns to
+        std::memcpy(at, reinterpret_cast<const void*>(frame), sizeof at);
+        const uintptr_t back = at[1] & kAddress, link = g_fault_link & kAddress;
+        // (A function that calls none keeps no frame on arm64: its caller is in the link register alone.)
+        if (first && link && link != back) name_frame(walk, link);
+        if (!back) return;
+        name_frame(walk, back);
+        last = frame + 1, frame = at[0];
+    }
+}
+#endif
 }  // namespace
 
 const char* crash_callers() {
@@ -470,6 +519,9 @@ const char* crash_callers() {
     alarm(5);
     Walk walk;
     _Unwind_Backtrace(on_frame, &walk);
+#if defined(__APPLE__)
+    if (!walk.listed) walk_frames(walk);
+#endif
     alarm(0);
     return g_callers;
 }
