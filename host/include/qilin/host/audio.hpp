@@ -414,7 +414,7 @@ public:
                 const float done = float(i + 1);
                 const float left = was[kLeft] + by_sample[kLeft] * done, right = was[kRight] + by_sample[kRight] * done,
                             mono = was[kMono] + by_sample[kMono] * done;
-                float v[2 * 2];
+                float v[2 * 2] = {};  // (GCC 14 can't tell that `pairs` is the same in both loops)
                 for (unsigned p = 0; p < pairs; ++p) {
                     const float l = f[p * 4], r = f[p * 4 + 1], middle = (l + r) * 0.5f;
                     v[p * 2] = (l + (middle - l) * mono) * left * gain;
