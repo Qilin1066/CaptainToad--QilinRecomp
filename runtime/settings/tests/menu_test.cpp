@@ -142,13 +142,18 @@ void ImGui_ImplVulkan_RenderDrawData(ImDrawData*, VkCommandBuffer, VkPipeline) {
 
 // Every memory the program asks for by new.
 size_t g_allocations = 0;
-void* operator new(size_t n) {
+#if defined(__GNUC__)  // (inlined, GCC 14 takes the free for one of memory from new)
+#define QILIN_APART __attribute__((noinline))
+#else
+#define QILIN_APART
+#endif
+QILIN_APART void* operator new(size_t n) {
     ++g_allocations;
     if (void* const p = std::malloc(n ? n : 1)) return p;
     throw std::bad_alloc();
 }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, size_t) noexcept { std::free(p); }
+QILIN_APART void operator delete(void* p) noexcept { std::free(p); }
+QILIN_APART void operator delete(void* p, size_t) noexcept { std::free(p); }
 
 // ---- What was drawn -----------------------------------------------------------------------------------------------
 
