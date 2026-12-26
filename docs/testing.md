@@ -33,12 +33,13 @@ Use `captaintoad --check-replay <script>` to check a script before starting the 
 | `TOAD_SHOTS=<dir>` | Write PNG files: the script's `shot` lines, and the frames in `TOAD_SHOT_FRAMES=<frames>` as `frame_NNNNNNNN.png`. |
 | `TOAD_SHOT_INDEX=1` | Write a new `shots.csv` in the screenshot folder with one row per published PNG. The native CLI equivalent is `--shot-index on`. |
 | `TOAD_SHOT_LIMIT` and `TOAD_SHOT_BYTE_LIMIT` | Limit successful PNG writes or their cumulative encoded bytes. Zero leaves the corresponding budget unlimited. The CLI options are `--shot-limit` and `--shot-byte-limit`. |
+| `TOAD_NATIVE=off` or `=check` | The function of the game written by hand (engine-map.md, "Sensors"): the game's own in its place, or both run and compared, with the count in the log. For a report of something not hit: if it stays with `off`, it isn't the cause. |
 | `TOAD_HEADLESS=1` | No window: the Display draws to an image of its own (`qilin::host::Display::Options::headless`). Hashes and shots imply it, because a picture is read back only when headless. A headless run plays no sound on the computer (SDL's dummy output; `SDL_AUDIO_DRIVER=wasapi`, `pulseaudio` ... to hear it; `TOAD_AUDIO_CAPTURE` records it either way). |
 | `TOAD_WINDOW=<w>x<h>` | The window's size in pixels (headless: the image's, so the pictures are this size; 2520x1080 shows a 21:9 picture whole). The executable's `--window-size` takes precedence. |
 | `TOAD_SAVE_DIR=<dir>` | The data folder (saves, settings, log). The checker gives each scene a fresh one. |
 | `TOAD_AUDIO_CAPTURE=<file.wav>` | Records the final mix as PCM16 WAV in the renderer's sample rate and channel layout, including headless runs. Pass `--audio-capture <file.wav>` to override this path for one run. During a replay, the renderer follows the guest's clock. The log records the output format and the renderer's timing, voices, peak and auxiliary underruns. |
 | `TOAD_REPLAY_THREADS=free` | The guest's threads run together under a replay instead of taking turns (see "Determinism"). `trace` logs each turn. |
-| `TOAD_START_STAGE=<course>` | Boot straight into one course, past the title and the menus: a stage name (`PullUpStage`, the first course of that name), a course id (`3`), or season and stage (`2-60`, for names that repeat such as `GameOverStage`). `list` logs and prints the game's course list and exits. Works on a new data folder or a saved one; after that course the game goes on as usual (a clear leads to the course select). See "Starting a course" below. |
+| `TOAD_START_STAGE=<course>` | Boot straight into one course, past the title and the menus: a stage name (`PullUpStage`, the first course of that name), a course id (`3`), or season and stage (`2-60`, for names that repeat such as `GameOverStage`). `list` logs and prints the game's course list and exits. Works on a new data folder or a saved one; after that course the game goes on as usual (a clear leads to the course select). `+open` after the course opens and clears every course (in the save too: use a folder of its own), `+best` does the same with every gem, badge and a best time (the book then shows the times, and the courses their clock), `+pixel` makes it a search for Pixel Toad, `+goal` brings the star to the player after five seconds and takes a course without one (a boss) as won after 25, in this course and the later ones, to see what follows; `+goal` alone starts the game as usual. See "Starting a course" below. |
 
 A frame is one present (`nvnQueuePresentTexture`), counted from 1. Frame 0 is everything before the first present.
 
@@ -97,6 +98,8 @@ hash:0123456789ABCDEF ZR      # once a picture with that hash has been shown
 +0 p1 disconnect
 60 gyro 0,0.25,-1 for 30      # turning, in turns a second about the Switch's x, y, z
 60 accel 0,0,-1               # acceleration in G (at rest: 0,0,-1, lying face up)
+60 mouse 4,-1.5 for 60         # the mouse moved, in counts a frame, y down (turns the camera with mouse_camera on)
+60 control hide_hud for 30     # one of the program's own controls held: hide_hud, fast_forward
 2000 shot title               # TOAD_SHOTS/title.png ("shot" alone: by frame number)
 3600 end                      # the run ends here (as TOAD_REPLAY_FRAMES; the earlier of the two wins)
 ```
@@ -169,11 +172,10 @@ Under `TOAD_REPLAY`, the core takes its clocks from `nx::replay` (`clock.hpp`):
   - `TOAD_REPLAY_THREADS=free` lets the threads run together as outside a replay. Audio is then paced by the frames,
     and runs can interleave differently.
 
-What still differs: with threads taking turns, the game itself repeats (the same screens on the same frames, and the
-player at the same place every frame), but the 3D pictures do not always match. A run's lighting may differ slightly
-over the whole scene (by up to about 26 of 255) for a few hundred frames before it settles. Now and then a lit area
-differs by more. The cause is on the renderer's side and not yet found. Menus, the title's 2D frames and the book
-repeat exactly, so compare 3D scenes by eye or with a tolerance.
+With threads taking turns, a run repeats exactly on the same computer: the same screens on the same frames, and the same
+pictures, those of the 3D scenes too (`--picture-hashes`; four courses of 700 pictures each are compared so after each
+round of changes, without a difference). Another graphics card or driver may round differently: compare its pictures with
+a tolerance.
 
 `replay_check.py run --times 2` checks that a scene repeats, and names the first frame where two runs part.
 `run --json` writes a report with each scene's result, the game exit codes, run times and output paths.
@@ -346,6 +348,15 @@ the engine hooks can report a point (`mark`), or a screen has a stable hash, use
 - **Main loop:** after `nx::render::pump()`, call `shown(nx::render::presented(), [&] { return display.read_back(); },
   width, height)`. Exit with 0 once `finished()`.
 
+## Under AddressSanitizer
+
+`-DQILIN_SANITIZE=address` builds everything but the lifted code with AddressSanitizer (`QILIN_SANITIZE_LIFTED=ON`
+takes that too). On Windows the game itself needs clang-cl, and its start needs the console's fixed addresses kept free
+of the sanitizer's shadow memory: from a developer prompt,
+`python tools/check/asan_game.py build-asan/captaintoad.exe --game <game folder> --replay <script> --replay-frames 600`.
+An exit code of 0 is a run without a finding. (clang-cl reports a false access violation where a C++ exception is caught
+in an instrumented function; a build with MSVC's own compiler, which can't take the lifted code, doesn't.)
+
 ## Diagnostics in the log
 
 Use `--check-pipeline-file <file> --json` to inspect a saved driver cache or journal without initializing Vulkan.
@@ -354,21 +365,31 @@ For a journal the report includes the intact prefix and the number of records re
 under the expected stage. `--merge-pipeline-manifests <new-file> <input>...` combines manifests in input order
 and deduplicates programs, states and draws.
 
-For a problem report or an investigation, these add lines to `captaintoad.log` and stderr (the renderer's, marked, to stderr only: run from a terminal); none but `TOAD_PACING` changes what the game does. `1`, `on`, `true` or `yes` (any case) turns a switch on and `0`, `off`, `false`, `no` or unset turns it off (another value is said on stderr and left off); `TOAD_PACING` is the exception, where `off` or `0` stops the pacing.
+For a problem report or an investigation, these add lines to `captaintoad.log` and stderr (those marked "stderr only" show in a terminal alone); none but `TOAD_PACING` changes what the game does, and none but `TOAD_RENDER_NO_CULL` what it draws. `1`, `on`, `true` or `yes` (any case) turns a switch on and `0`, `off`, `false`, `no` or unset turns it off (another value is said on stderr and left off); `TOAD_PACING` is the exception, where `off` or `0` stops the pacing.
 
 | Variable | What |
 |---|---|
 | `TOAD_TRACE=1` (or `--trace`) | Verbose: every service call (`ipc:`), file opened (`fs:`), SVC, and thread created. Large: for a short run. |
 | `TOAD_STUB_REPORT=1` | At the end, a `stub report:` line and one `stub` line for each host function, service command, SVC or applet the game reached that the runtime only answers with a stub, by count. |
 | `TOAD_NVN_STATS=1` | The NVN commands recorded and the programs translated, at presents 1, 2, 4, 8, ... |
-| `TOAD_RENDER_STATS=1` | The renderer's side (draws, pipelines, uploads), at the same powers of two. stderr only. |
+| `TOAD_RENDER_STATS=1` | The renderer's side (draws, pipelines, uploads), at the same powers of two. |
+| `TOAD_RENDER_RECORD=<file>@<present>:<frames>[:<MiB>]` | Writes what the renderer is given in those frames, with the memory it reads, to a file (900 MiB at most unless said), which `toad_replay_bench` plays without the game to measure the renderer. It holds parts of the game: never pass it on. |
 | `TOAD_VK_MEMSTATS=<n>` | Every `n` presents (`1`: 600), the device memory in use and the objects the NVN layer and the kernel keep: a count that only grows over a long run is a leak. |
-| `TOAD_GPU_TIMING=1` or `=<file.csv>` | Frame, game and GPU times: a summary (mean, percentiles) every few hundred frames, to stderr only; with a file name also one CSV row a frame. |
+| `TOAD_SLOW_FRAMES=<ms>` | For each picture that takes longer, once: every thread of the game, whether it runs or waits, and what it called last. |
+| `TOAD_LONG_FRAMES=<ms>` | The log says of each picture that came more than this after the one before (50 unless set; 0: never) where the time went: what the game's thread and the picture thread worked and waited for, single long waits of any thread (files by name, the save, the graphics driver, pipelines), page faults, and how busy the computer was. At most one line a second and 60 a log; the number of them at the end. |
+| `TOAD_CRASH_DUMP=1` | Windows: a crash also writes `captaintoad.dmp` (every thread's stack and registers) into the data folder, for a debugger. It can hold folder names, the user's too: look before passing it on. |
+| `TOAD_GPU_PASSES=1` | The graphics card's time by pass (size, targets and formats), the dearest first: a mean over 256 frames. |
+| `TOAD_GPU_TIMING=1` or `=<file.csv>` | Frame, game and GPU times: a summary (mean, percentiles) every few hundred frames; with a file name also one CSV row a frame. |
 | `TOAD_AUDIO_TRACE=1` | The audio renderer's first 4000 commands and updates. |
 | `TOAD_INPUT_LOG=1` | Every change of the buttons, as the game is given them. |
-| `TOAD_PACING=off` | Presents are not paced to the frame cap (for measuring how fast the game can run, not for playing). |
+| `QILIN_GAME_PRIORITY=off` | The threads that make the picture get no higher priority than other programs', whatever the setting `game_first` says, and those of the game's sound neither (to compare on a busy computer, or when something else has to come first: a recorder on two processor cores drops pictures behind the game unless its own priority is above normal). They get none anyway while the game is paused or another window is in front. |
+| `TOAD_PACING=off` or `off@<present>` | Presents are not paced to the frame cap, from that present on (for measuring how fast the game can run, not for playing; a course loads by the clock, so start at about 400). |
 | `TOAD_CALL_TRACE=<part>,<part>...` | Each call into one of the game's own functions whose symbol contains a part (`call @<frame> <symbol> x0 ... s0 ...`) and its return (`ret`), from frame `TOAD_CALL_TRACE_FROM` (default 0), at most `TOAD_CALL_TRACE_MAX` calls (default 4000). |
 | `TOAD_REPLAY_THREAD_REPORT=<frame>` | Under a replay, every guest thread and what it waits for, once that frame is reached (the same report a replay gives by itself when no frame comes for a while). |
+| `TOAD_READ_AHEAD=0` | The game's files aren't read before it asks for them (`runtime/src/read_ahead.hpp`), and nothing is learned of their order. |
+| `TOAD_KEEP_BUFFERS=0` / `1` | Whether vertices, indices and constants the game doesn't write again stay on the graphics card instead of being copied each frame (`runtime/render/src/kept_buffers.hpp`): on on Windows, off elsewhere until it has been tried there. |
+| `TOAD_MEMORY_AHEAD=0` | The memory for a course's textures is asked for when they are first drawn, not while they arrive (`runtime/render/src/memory_ahead.hpp`). |
+| `TOAD_PRESENT_COPY=1` | Shows a copy of the window texture, as before the texture itself was shown: to rule that out when a picture is wrong. |
 | `TOAD_RENDER_TRACE=1` | The presents (each with the draws into its texture since the last, the first 8 and then at powers of two), and the draws into the textures named in `TOAD_RENDER_WATCH=<id>,<id>...` (hex). stderr only. |
 | `TOAD_RENDER_DUMP=<id>@<present>[:<level>[/<layer>]]` | Dump a texture to `TOAD_RENDER_TRACE_DIR`. An explicit level selects all its layers unless a layer is supplied. |
 | `TOAD_RENDER_DUMP_BYTES=<bytes>` | Set the total texture readback allowance per present. The default is 256 MiB. |

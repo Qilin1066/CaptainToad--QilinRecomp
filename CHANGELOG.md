@@ -11,11 +11,23 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- The game needs less of the processor: calls inside it and into its libraries find their target sooner, and registers that are kept anyway are no longer copied. The busiest thread took about 8 % less time in a boss course.
+- The graphics card has 3 to 17 % less to do for the same picture (measured in four courses on a GTX 1080 Ti).
+- What the draws read most often lies in the graphics card's own memory now: another 10 to 14 % less for it to do at 720p (the same four courses and card), and 11 % with FSR 3.
+- On slow drives the next course is read while you play the one before, so it loads sooner.
 - Your save can be imported, exported and backed up again. Every save the game writes was taken for too large.
 - A damaged save is replaced at the start by the save before it or the newest good backup, and kept as a backup itself.
 - A power cut while the game saves, or a data folder copied only in part, no longer costs the save: half a save never takes the place of a whole one.
 - The game says on the screen when it can't save, and whether the disk is full; your last save stays as it was.
-- A new game is never saved over a save that couldn't be read, and with a full disk the game still opens with your progress and saves again once there is room.
+- A save that couldn't be written is tried again every few seconds, so it is kept as soon as there is room or the drive is back, without waiting for the next course.
+- If the disk is still full when you leave the game, or it is ended, your last save is kept all the same.
+- When the graphics card is too slow for the picture as it is set, the game says once which setting makes it smoother.
+- New setting "Keep step with the display", off at first, beside the frame rate: on a display that runs at 59.94 or 60.05 Hz, say, no picture is shown twice or left out any more. The game and its sound then run up to 0.5 % faster or slower than the original.
+- New setting "Enlarge the picture in one step", off at first, on the Display page: the finished picture goes to your display's size at once, not to 1080 lines first. Sharper on displays of 720, 800 or 1440 lines, and one draw over the whole screen less for the graphics chip.
+- On phones whose graphics chip can do it, the ground shadows no longer make it store and read back the whole picture several times a frame. A setting turns it off.
+- When the graphics card runs out of memory, the picture is started again and the course goes on, where the game used to end.
+- A save that couldn't be read is never saved over: it is kept whole beside the new one, under Import save, and the game says its name, then and at the next start.
+- With a full disk the game still opens with your progress, and saves again once there is room.
 - The newest backup is the one made last, also when the computer's clock was wrong or set back.
 - The launcher's download line and building time are wholly in German, French, Spanish and Italian. The time left was in English.
 - The launcher calls a disc image damaged only when it is. A full drive or a folder that can't be written to is named for what it is.
@@ -31,8 +43,183 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Linux: the launcher builds the game properly when it is started from another program's AppImage or in a shell with a developer's compiler settings, and gives clearer advice on Bazzite and Fedora Atomic.
 - Mac: on Apple's processors, memory the game asks for in small pieces is given. It was refused, and the game stopped with "out of memory" with plenty free.
 - iPad and Android: the game pauses when you leave the app, writes what it was still saving before the system may close it, and goes on when you come back.
+- iPad and Android: the game pauses when a call or another app comes over it.
+- Steam Deck: the game starts full screen in game mode.
+- After a crash the launcher offers to save a report: one file to send.
 - Android: closing the app leaves the game the time to finish saving.
 - Leftover files of up to 100 MB in the data folder, from a game that ended while it saved its compiled shaders, are removed.
+- Settings: the keys are named in the menu's language, the choice of the screen the game opens on is called "Monitor", and a section opens with a click anywhere on its line.
+- The launcher asks for your game folder, in proper sentences.
+- An update no longer asks for 12 GB of free space. Building the game needs about 6 GB free on a computer, and it takes about 3 GB afterwards; updates leave at most 1 GB of compiled files behind instead of 4.
+- Linux: building the game takes less time and room.
+- The paused game needs less of the processor.
+- Android: Play right after leaving the game waits for the last one to end, coming back from the recent apps after an app update takes you to the app's first screen, and the app says in plain words when an SD card is taken out during a copy or the storage is away.
+- Dumps in several pieces (a folder of 00, 01 ..., or .xc0, .xc1 ...) are read as they are, and a missing piece is named.
+- When the game or its update lies in the chosen folder compressed (NSZ, XCZ) or in an archive, the launcher names that file and says what to do.
+- Windows: saves in folders with very long paths are found and brought over.
+- Android: after an app update, the app says that the game has to be built again and that saves and settings stay.
+- The READMEs and the troubleshooting page say how to update, also by hand, and what to do when an update hangs or fails.
+- Linux: a refusal by SELinux or AppArmor is named.
+- Settings, Display: "The game goes ahead of other programs" can be turned off, for recordings and streams that lose pictures.
+- Who plays, and the players' names, are read whatever editor wrote the file.
+- A file with a broken name beside your game files no longer stops the build on Windows.
+- Android: a mod or saves file that was only partly downloaded is refused, and called damaged or incomplete in your language.
+- Android: copying the game folder goes on where it was cut off, and so does building the game; a build that runs short of memory goes on by itself, and one that failed while the app was closed is told of when it is opened.
+- The game's files are extracted, and the shaders built, in folders with a long path on Windows and in folders named in any language.
+- When a game file can't be read, the launcher says why: still in OneDrive's cloud, being copied, blocked by an antivirus program. The messages about programs that don't start, a missing Vulkan driver and a folder for the saves that can't be made say what to do.
+- A troubleshooting page (docs/troubleshooting.md) explains the messages and what helps.
+- Android: a build that is interrupted goes on with the shaders, too, where it was, and a full build takes a little less time.
+- Android: if the phone gets hot while the game is being built, the app says so, takes it slower and waits if it has to. The time left is told by the last minutes, and after an update the app says how long the last full build took.
+- Android: a copy or build that was cut off no longer leaves files that fill the phone.
+- The buttons on the screen fit your thumbs on tablets and folding phones too, never lie over each other, and the small ones are easier to meet.
+- A quicker start and shorter waits for courses from hard disks, USB sticks, memory cards and network folders: the game's files are read ahead, in the order they were asked for the last time.
+- A pulled USB drive or a network that goes away no longer ends the game: it says so on the screen and goes on when the files are back. A damaged game file is named on the screen and in the log.
+- The game holds its frame rate, and its sound no longer breaks up, while other programs keep every processor core busy (its threads go one step ahead of them; `QILIN_GAME_PRIORITY=off` turns that off), and it uses less processor time while it waits for the graphics card.
+- The graphics driver is loaded while the window is being made, so the game starts a little sooner.
+- Ultrawide: the title, the first picture and the cannon's round sight keep their shape, with more sky at the sides instead of a stretched drawing.
+- The menu on small screens and with large letters: names, buttons, lists, explanations and questions stay inside the window.
+- The open menu and the touch controls take much less processor time.
+- "Over the HUD too" is gone from the anti-aliasing settings: it never did anything.
+- From the second start on the shader pack is no longer read whole, only what the start needs of it, and the graphics driver's cache is read while the window is made. A damaged shader is left out and named in the log.
+- Creating the game needs less memory, and the game's two parts are recompiled at the same time where the computer or phone has room for it.
+- **The game acts on newer input**: while a finished picture waits for its moment, the controls go on being read. At 60 frames a second they were up to 15 ms old when the game used them.
+- Windows: a game file, a mod, the settings or the players' names that a virus scanner, a backup or a cloud folder's program holds for a moment are waited for.
+- Bluetooth headsets in a call no longer add hiss and whistling to the sound.
+- While you are at another window or in the pause menu, other programs go first.
+- With two controllers nearly empty, both are named, one after the other.
+- **Photo mode** (Display page): the game stands still and you move the camera, without the display over it. A button saves the picture.
+- **Playing with one hand** (Controls page): "Left hand alone" and "Right hand alone" set every button for it. A button can stay pressed until you press it again, and the left stick can turn the camera while you hold a button.
+- For the eyes: a high contrast menu, a larger pointer, and the shaking of the picture can be turned off.
+- A controller that goes away while it rumbles no longer rumbles on when it comes back, and the game says when one was disconnected.
+- **Goggles (Labo VR)**: the view follows the head; it was thrown about by the smallest movement.
+- No click when the game is paused or closed on a sound device that takes its sound in large pieces.
+- FSR 3: effects that read the picture they draw on have the right size with it, and draw the whole of it.
+- Phones: the game's compressed textures take less memory on devices without BC formats, and less is written to memory in each picture.
+- Phones: 5 to 14 % less is moved through memory for each picture.
+- Two players: joining, and joining again, finds both controllers at once.
+- Leaving a course above 60 frames a second no longer reads the old course's memory.
+- `captaintoad.ini`: settings under a wrong or misspelt heading are read where they belong, and if the file is cut short, the missing ones come from the last good copy.
+- Phones and tablets: battery saver, Android's battery mode for games and the iPad's Low Power Mode make the game use its power-saving picture settings, and it gives back spare memory while another app is in front.
+- Phones and tablets: the sticks and buttons over the picture go while you play with a keyboard or mouse.
+- **Courses begin as soon as they are loaded** (`short_course_card`, off by default): the card with the course's name goes when loading ends, not after 2.5 seconds.
+- **Newer controls in every picture** (`late_start`, off by default): with vsync off or a variable refresh, and power to spare, each picture is begun later and shows newer controls.
+- The log says where the start's time went and how much memory the game uses.
+- Mods work whatever the capitals in their file names, also for the add-on courses; a broken mod file is left out instead of spoiling the game, and a mod that is still packed is pointed out.
+- The game says at the start which folders are missing when its files were copied only in part.
+- The background blur and the glow are as wide as on the console at every internal resolution, with FSR 3 and with the adaptive resolution too.
+- A sharper picture at window sizes that don't divide evenly (many phones and laptops), and on 16:10 and 4:3 screens with the aspect set to the window's.
+- On screens wider than 16:9 the cursor and a finger hit what they point at, numbers and signs stand at the things they belong to, and players outside the picture are shown at its edge.
+- **Mouse turns the camera** works without the right stick held, also through the captain's eyes and from the mine cart, and a mouse that moves no longer ends a course's opening. **Camera stick sensitivity** changes how fast the camera turns: at its lowest it had switched the stick off.
+- Above 100% internal resolution, rays, streaks at bright lights and outlines are as large on the screen as on the console.
+- VR: each eye's picture follows the internal resolution.
+- The black that closes over a lost try takes as long as on the console at every frame rate.
+- In VR the field-of-view setting and a wide screen no longer change the picture made for the goggles.
+- Android: the game stays in landscape and fills the whole screen, without the system's bars over it, and isn't restarted when the phone's network, font size or language changes.
+- Android: Back up saves holds every player's save, and mods can be added from a zip file, those for the add-on content too.
+- On screens wider than 16:9, "HUD at the screen's edges" moves the coins, items, clock and button hints there, fades and round wipes cover the whole picture, and the bars of menus and messages reach both edges.
+- Above 60 frames a second coin numbers, the players' signs, the staff roll and the cursor move as smoothly as the picture.
+- Aiming with the mouse or the pointer stick stays level however long you circle, adds to a controller's own motion sensors, and works with such a controller connected.
+- A setting that can't work with your version of the game is greyed out and says so.
+- Android and iPad: the game stands still while another app is in front, and the motion sensors rest. On Android it also pauses for a call and when the headphones are pulled out, and aiming by turning the phone follows your hand more exactly.
+- 128 to 160 MB less graphics memory in the courses measured.
+- Android: the screen runs at the game's own rate where it can: even at 60 on 90 Hz screens, and easier on the battery.
+- iPad: the game's files stay out of the device's backup (the saves are still in it), and pulled-out headphones or a call pause the game.
+- Android: creating the game takes less work, and a hot phone compiles fewer files at once.
+- Android: the messages about a failed build are wholly in your language.
+- Play faster on the same computer: the game's own code keeps far more in the processor's registers and uses its vector instructions, the graphics commands are recorded with a fraction of the work, and the graphics card waits less between passes.
+- The settings speak German, French, Spanish, Italian, Dutch, Portuguese, Russian, Japanese, Korean and Chinese, by the language chosen or the computer's, and list each language by its own name.
+- Play on a phone or tablet without a controller: sticks and buttons over the picture (`touch_controls`, `touch_size`, `touch_opacity`), gone when a controller connects. A finger drawn over the settings moves the page.
+- A Mods page in the settings: tick the mods to play with, move them up or down where two change the same file, and see which one counts (`mods_off`, `mods_order`).
+- One click sets the picture's quality: Light, Balanced or Best.
+- The settings are easier to use: the Display page is in seven parts, every setting has an explanation, tabs and buttons stay in sight on long pages, a finger moves a page from anywhere, and Ctrl+Page Up and Page Down turn the pages.
+- Read the settings from the sofa: larger letters on a big picture, more contrast, and one even font for each line of Russian, Japanese, Korean and Chinese.
+- The settings name the buttons as your Nintendo or PlayStation controller prints them.
+- An error the game reports is said on the screen, and that there is no shop for add-on content here.
+- Internal resolutions of 50 and 75% make the 3D scene lighter for a slow graphics card, larger shadows get the memory they need, and a 2560x1080 picture is drawn in its full width.
+- The first window is as large as your desktop's scale asks, starting the game twice brings the running one to the front, and Windows no longer goes to sleep while you play with a controller.
+- Turning the camera with the middle mouse button no longer stops at the edge of the screen.
+- One controller that a helper program shows twice joins once. Motion aiming is right from the moment a controller connects, however it is held.
+- Where graphics memory runs out, the game lets go of what it doesn't need just then and goes on. Less work for phones' and tablets' graphics chips: pictures stay compressed, and the picture is changed over in fewer steps.
+- Import a save from any emulator installed as a Flatpak (Steam Deck), and choose another save when the first import was damaged.
+- Some 54 MB less memory and less to read at the start: Chinese and Korean fonts are only loaded where the game has such text.
+- Full screen at another refresh rate stays when you click on a second display (Windows).
+- Moving the sound balance no longer crackles.
+- Windows: a direction held while the window is dragged by its title bar is let go, so Toad no longer walks on by himself.
+- A game left alone for half an hour, or minimised, lets the computer go to sleep as its owner set it.
+- The settings keep clear of a phone's notch and rounded corners, wrap long texts on a narrow screen, and say on the spot what became of a button you set.
+- The settings' Portuguese is Brazil's throughout, and the Spanish, Italian, Dutch and Russian texts call each thing by one name.
+- The Windows and Linux downloads unpack to far fewer files: what building this game never reads is left out.
+- SMAA at 4K takes 17 MB less graphics memory.
+- The mouse pointer leaves the picture while you play with a controller, and the screen may switch off when the game is left on pause.
+- The window opens where you last had it, also after quitting in full screen, and always fits the desktop.
+- A data folder that can't be written, or a disk almost full, is said at the start instead of at the first save.
+- Linux and Mac: when the game can't go on, a dialog says why, and the crash report names what led to it; a third Ctrl+C ends a game that hangs.
+- A covered or minimised window keeps its speed and its sound on Windows 11 and on a Mac.
+- Android: the first build uses more of the phone's cores for its whole length, shows how far it is and how long it still takes, can be stopped from the notification, and goes on where it was when it stopped.
+- Android: the app says in your language what is missing in the chosen folder, finds the game one folder down, copies only what the game needs, and takes less storage. It follows the phone's dark setting, fits tablets, and asks before it builds on a low battery.
+- Turn the sound off and on without losing your volume (`muted`); louder or quieter turns it on again.
+- Settings are kept two seconds after a change, not only when the menu closes.
+- The **Stick press threshold** reaches the game now.
+- `--set` and `TOAD_SET` work for every setting and take names with any letters; the settings mark what the command line holds.
+- No click when a sound goes on after a pause, when a streamed sound is late, or when the game goes to the background or the sound device changes; no crackle in Night mode on sudden loud sounds.
+- Quiet volumes sound cleaner: the sound goes to the device without being rounded again.
+- A write-protected save no longer keeps the game from saving, and the import list shows when each save was made.
+- Short knocks of the controller's rumble are no longer lost between two pictures.
+- Show Chinese, Japanese and Korean text with any font of the computer's that has the characters.
+- Test the controllers on the Controls page: sticks with their dead zone, triggers and buttons as they are now, the battery, and a lit row for each control that is held. If you want, the game says when a battery is nearly empty (`battery_warning`).
+- Fast forward while a button of your choice is held, and a button for the settings (`fast_forward`, `settings`; none at first). The controller's Share or Capture button saves a screenshot (`screenshot`).
+- Hold a button for a picture without the HUD, turn the volume up, down and off with buttons of your choice (`hide_hud`, `volume_up`, `volume_down`, `mute`; none at first), and choose how fast fast forward is (`fast_speed`). Fast forward and the hidden HUD can also be switched with one press instead of held (`switch_held`).
+- Play from a cartridge's image (XCI) as well as NSP files, and from one file that holds the game with its update and add-on content. Your game files are extracted on several threads.
+- Restart the game from the settings where a change needs it.
+- If you want, the start also prepares the effects no recorded run has met, for fewer hitches on a first visit to a course (`prepare_all`).
+- Back up the save with a button in the settings, which also say when the game last saved.
+- The frame-time overlay shows what the graphics card and the drawing take, or if you want the frame rate alone (`overlay_simple`).
+- Buttons put the sound, and the sticks, touch and camera, back to their defaults, and one clears the graphics cache after a driver went wrong.
+- Colours: brightness, contrast, gamma and saturation, and an aid for weak red, green or blue vision (`brightness`, `contrast`, `gamma`, `saturation`, `colour_aid`).
+- Above 60 frames a second, move the characters and objects between the game's steps too, not only the camera (`interpolate_models`; off at first).
+- At 30 frames a second, a model is no longer written over while the picture before is still being drawn from it.
+- Windows: far less work for the processor, so a quieter computer and a longer battery: the game kept a whole core busy with waiting.
+- Windows: the models a course shows stay on the graphics card instead of being sent there again for every picture (some 8 MB each), which leaves both processors time for more pictures.
+- The start and every course load are quicker: the game's packed files are unpacked by the runtime (twice as fast),
+  read straight into its memory, shaders are recognised with the processor's own instructions, and what the
+  start needs is read while the window is made.
+- Less work for the processor to hand a picture's drawing to the graphics card, which counts on phones and at high frame rates.
+- The window closes at once when you quit, while the graphics cache is still being saved behind it.
+- One copy less of every picture on its way to the screen, which counts most at 4K.
+- Several players on one computer, each with a save of their own: added, named and chosen in the settings, with an empty save or a copy of yours (`--player` for one run). Your save stays where it is.
+- Turn the music and the sound effects up and down on their own (`music_volume`, `effects_volume`).
+- Sound: Mono for one earbud, a balance between the sides, and a Night mode that evens out loud and quiet moments (`mono`, `balance`, `night_mode`).
+- Keep playing when the graphics driver stops or is updated during the game: it starts drawing again where you were instead of ending.
+- Hear quiet sounds without a rasp below full volume, and no short hold-ups when many sounds fade out.
+- Keep a controller's gyroscope from drifting: its own slow turn is measured while it lies still.
+- Show Chinese, Japanese and Korean text with the computer's own fonts where it was empty boxes, and read font collections (`.ttc`).
+- Give graphics memory back when anti-aliasing or upscaling is switched off.
+- Keep the last good settings beside the file, and use them if a power cut damaged it.
+- Say at the next start why the last game stopped, on Linux, a Mac and Android, and which file has the rest.
+- F9 and F12 screenshots are compressed (25 MB became 2 to 8 at 4K), and say why one can't be saved.
+- Extract the game several times faster where the processor has AES instructions, say first whether the drive has room, and read the shader archives in a third of the time.
+- Android: the app speaks German, French, Spanish, Italian, Dutch, Portuguese, Russian, Japanese, Korean and Chinese; the game is compiled for this phone's own processor; Free up space removes the game and keeps the saves; the troubleshooting log holds the last game, the one before and the build.
+- Replace files of the game with your own: put them in `mods/<name>/romfs/` in the data folder. Nothing of the game is changed, and `TOAD_MODS=0` starts without them.
+- Phones and tablets: the device's own gyroscope aims while you play with the controls on the screen, as a Switch in the hands does (**Motion controls** turns it off).
+- Android: add and remove mods and copy the game's screenshots to the gallery from the app.
+- Android: the phone's own motor plays the game's rumble while you play with the controls on the screen.
+- Fewer and shorter hitches the first time a course is played: the start prepares what 52 courses need of the graphics card's programs (it was the first few minutes' worth), and those still missing are compiled side by side instead of one after the other.
+- Objects no longer stay invisible until the next start when the graphics card ran out of memory for a moment while they were prepared.
+- Taking a controller away stays so while a button on it is still held.
+- Less memory held while playing: the translated shaders stay in their file.
+- No hitch when large textures are read: they are laid out, and decoded where the graphics card can't, on several cores and straight into place.
+- The camera's zoom moves as smoothly as the rest of the picture above 60 frames a second.
+- Android and iPad: at frame rates above 60 a device that gets hot goes back to 60 pictures a second until it has cooled.
+- Show the colours of 16-bit textures as on the console: red and blue were swapped, which a rainbow glow (around the moon in 4-4, for one) showed.
+- Say in a box why the game can't start when its folder was moved or its shaders are missing: before, a window came and went, or stayed black.
+- Turn the pages of the settings with a controller's LB and RB.
+- Bind the mouse's middle and side buttons and its wheel to any control.
+- No quick press of a button is lost while the game is busy: it stays held until the game has seen it.
+- Use a mod as it was downloaded for the console's custom firmware, however deep its `romfs` folder lies, and say when none of a mod's files belongs to this game.
+- Linux: the game's window has an icon.
+- Keep the controls working after the settings were closed with a worn stick or trigger that never comes to rest.
+- The log says when the game was started, and what every thread was doing when it hung.
+- Of the copies of the save made at the start, the last one of each of the seven days of play before the newest ten is kept too, to choose from under Import save.
 
 ## [0.5.0] - 2026-12-25
 

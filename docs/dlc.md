@@ -36,7 +36,7 @@ From then on every archive the game loads (`al::FileLoader::isExistArchive`, `lo
 `aoc_v1:/` first and on the RomFS after, so the pack's stages and objects sit over the base game's.
 `GameDataFile::isOpenSeasonSp2` and `isAlreadyShowWelcomeMessage` ask whether the device is mounted (the Shifty
 Shrine episode, its welcome message). `nn::err::ShowUnacceptableAddOnContentVersionError` and
-`nn::ec::ShowShopAddOnContentList` are the console's dialogs (logged only).
+`nn::ec::ShowShopAddOnContentList` are the console's dialogs (logged, and said in a banner).
 
 ## How the runtime answers (runtime/src/hle_fs.cpp, hle_system.cpp)
 
@@ -104,6 +104,11 @@ already there.
 
 An import backs up the existing save to `<data folder>/save-backup-<date>-<time>` before publishing the incoming copy.
 If the final swap is interrupted, the next launch finishes it. The emulator's save is only read.
+
+If the save is there but can't be read, the game begins anew. Its first save puts the old one aside, whole, as
+`<data folder>/save-backup-<date>-<time>`, and takes its place. If the old one can't be renamed either, the new save
+stays beside it in `save-backup-<date>-<time>--new` and is loaded from there, also at the next start, until the old one can
+be moved. The game shows the folder's name both when it happens and at the next start.
 
 Open **Settings → Console → Import save** to browse emulator saves and local backups. Select **Import on next start** to
 queue a save, or **Cancel queued import** to clear it. The current game keeps using its existing save until it
