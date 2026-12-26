@@ -758,7 +758,7 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
     img.levels = ici.mipLevels = std::min(img.levels, limits->maxMipLevels);
     with_room([&] { return vkCreateImage(gpu_.device, &ici, nullptr, &img.image); }, "vkCreateImage");
 
-    with_room([&] { return memory_->bind_image(img.image, img.memory); }, "vkAllocateMemory (an image)");
+    with_room([&] { return memory_->bind_image(img.image, img.usage, img.memory); }, "vkAllocateMemory (an image)");
     img.bytes = img.memory.size;
     img.heap = gpu_.memory.memoryTypes[img.memory.type].heapIndex;
 

@@ -197,7 +197,7 @@ void MemoryPool::free(Allocation& a) {
     a = {};
 }
 
-VkResult MemoryPool::bind_image(VkImage image, Allocation& out) {
+VkResult MemoryPool::bind_image(VkImage image, VkImageUsageFlags usage, Allocation& out) {
     auto info = vk<VkImageMemoryRequirementsInfo2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2);
     info.image = image;
     auto ded = vk<VkMemoryDedicatedRequirements>(VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS);
@@ -205,7 +205,8 @@ VkResult MemoryPool::bind_image(VkImage image, Allocation& out) {
     req.pNext = &ded;
     vkGetImageMemoryRequirements2(gpu_.device, &info, &req);
     const uint32_t type = gpu_.memory_type(req.memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    const bool dedicated = ded.prefersDedicatedAllocation || ded.requiresDedicatedAllocation;
+    const bool drawn_into = usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    const bool dedicated = drawn_into || ded.prefersDedicatedAllocation || ded.requiresDedicatedAllocation;
     VkResult r = allocate(req.memoryRequirements, type, false, dedicated, image, VK_NULL_HANDLE, out);
     if (r != VK_SUCCESS) return r;
     r = vkBindImageMemory(gpu_.device, image, out.memory, out.offset);

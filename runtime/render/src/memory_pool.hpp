@@ -6,6 +6,9 @@
 //   bufferImageGranularity never applies between neighbours; within a block only each resource's own alignment does.
 // - An allocation over half a block, or one the driver requires or would rather have on its own
 //   (VkMemoryDedicatedRequirements), gets memory of its own, made with VkMemoryDedicatedAllocateInfo.
+// - So does an image that is drawn into (an attachment): with NVIDIA's 581.80 on a GTX 1080 Ti, one bound into a block
+//   already in use, just after buffers were allocated, lost all that was drawn into it for as long as it lived. One
+//   that is uploaded, or written by compute shaders, doesn't.
 // - Host-visible blocks are mapped once, whole; an allocation's `mapped` points at its own bytes.
 // - A block left empty is freed, unless it is the only one of its type and kind (kept for the next allocation, so a
 //   texture made and destroyed every frame doesn't make and free a block every frame).
@@ -72,8 +75,9 @@ public:
     MemoryPool(const MemoryPool&) = delete;
     MemoryPool& operator=(const MemoryPool&) = delete;
 
-    // Device-local memory for an optimal-tiling image, bound to it. Not VK_SUCCESS: none to be had (left unbound).
-    VkResult bind_image(VkImage image, Allocation& out);
+    // Device-local memory for an optimal-tiling image made with `usage`, bound to it: its own where it is drawn into.
+    // Not VK_SUCCESS: none to be had (left unbound).
+    VkResult bind_image(VkImage image, VkImageUsageFlags usage, Allocation& out);
     // A buffer, host-visible and coherent (host-cached too where `readable` and the device has such memory: for what
     // the CPU reads back), mapped. Not VK_SUCCESS: none made.
     VkResult host_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readable, PoolBuffer& out);

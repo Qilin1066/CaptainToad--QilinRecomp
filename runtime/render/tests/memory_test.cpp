@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "bounded.hpp"
@@ -237,7 +238,7 @@ void test_pool(qilin::host::Gpu& gpu) {
             VkMemoryRequirements req{};
             vkGetImageMemoryRequirements(gpu.device, img, &req);
             Allocation a;
-            if (pool.bind_image(img, a) != VK_SUCCESS) {
+            if (pool.bind_image(img, ici.usage, a) != VK_SUCCESS) {
                 vkDestroyImage(gpu.device, img, nullptr);
                 return false;
             }
@@ -316,6 +317,102 @@ void test_pool(qilin::host::Gpu& gpu) {
     }  // the pool frees its blocks
 }
 
+// An image that is drawn into, bound just after buffers in the memory the CPU writes the GPU's through, keeps what is
+// drawn into it (memory_pool.hpp: a driver that lost it).
+void test_drawn_into(qilin::host::Gpu& gpu) {
+    using toad_test::make;
+    constexpr uint32_t kSide = 64, kRounds = 6;
+    constexpr VkDeviceSize kBytes = VkDeviceSize{kSide} * kSide * 4;
+    MemoryPool pool(gpu);
+    std::vector<std::pair<VkImage, Allocation>> images;
+    std::vector<VkImageView> views;
+    std::vector<std::pair<VkBuffer, VkDeviceMemory>> buffers;
+    PoolBuffer back;
+    auto pci = make<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+    pci.queueFamilyIndex = gpu.family;
+    VkCommandPool commands = VK_NULL_HANDLE;
+    bool made = pool.host_buffer(kBytes * kRounds, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, back) == VK_SUCCESS &&
+                vkCreateCommandPool(gpu.device, &pci, nullptr, &commands) == VK_SUCCESS;
+    uint32_t kept = 0;
+    for (uint32_t round = 0; round < kRounds && made; ++round) {
+        constexpr VkMemoryPropertyFlags kBoth = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        for (const VkDeviceSize size : {VkDeviceSize{3} << 20, VkDeviceSize{1} << 20, VkDeviceSize{256} << 10}) {
+            auto bci = make<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+            bci.size = size, bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+            VkBuffer buffer = VK_NULL_HANDLE;
+            if (vkCreateBuffer(gpu.device, &bci, nullptr, &buffer) != VK_SUCCESS) continue;
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(gpu.device, buffer, &req);
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            for (uint32_t i = 0; i < gpu.memory.memoryTypeCount && !memory; ++i) {
+                if (!(req.memoryTypeBits & (1u << i)) || (gpu.memory.memoryTypes[i].propertyFlags & kBoth) != kBoth) continue;
+                auto mai = make<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+                mai.allocationSize = req.size, mai.memoryTypeIndex = i;
+                if (vkAllocateMemory(gpu.device, &mai, nullptr, &memory) != VK_SUCCESS) memory = VK_NULL_HANDLE;
+            }
+            if (memory) (void)vkBindBufferMemory(gpu.device, buffer, memory, 0);
+            buffers.emplace_back(buffer, memory);
+        }
+        auto ici = make<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+        ici.imageType = VK_IMAGE_TYPE_2D, ici.format = VK_FORMAT_R8G8B8A8_UNORM, ici.extent = {kSide, kSide, 1};
+        ici.mipLevels = ici.arrayLayers = 1, ici.samples = VK_SAMPLE_COUNT_1_BIT, ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        VkImage image = VK_NULL_HANDLE;
+        made = vkCreateImage(gpu.device, &ici, nullptr, &image) == VK_SUCCESS;
+        if (!made) break;
+        images.emplace_back(image, Allocation{});
+        made = pool.bind_image(image, ici.usage, images.back().second) == VK_SUCCESS;
+        if (!made) break;
+        auto vci = make<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+        vci.image = image, vci.viewType = VK_IMAGE_VIEW_TYPE_2D, vci.format = ici.format;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView view = VK_NULL_HANDLE;
+        auto cai = make<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+        cai.commandPool = commands, cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, cai.commandBufferCount = 1;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        const auto begin = make<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+        made = vkCreateImageView(gpu.device, &vci, nullptr, &view) == VK_SUCCESS;
+        if (!made) break;
+        views.push_back(view);
+        made = vkAllocateCommandBuffers(gpu.device, &cai, &cmd) == VK_SUCCESS && vkBeginCommandBuffer(cmd, &begin) == VK_SUCCESS;
+        if (!made) break;
+        qilin::host::transition(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        auto red = make<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+        red.imageView = view, red.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        red.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, red.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        red.clearValue.color.float32[0] = red.clearValue.color.float32[3] = 1.0f;
+        auto ri = make<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+        ri.renderArea.extent = {kSide, kSide}, ri.layerCount = 1, ri.colorAttachmentCount = 1, ri.pColorAttachments = &red;
+        vkCmdBeginRendering(cmd, &ri);
+        vkCmdEndRendering(cmd);
+        qilin::host::transition(cmd, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy copy{};
+        copy.bufferOffset = kBytes * round;
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {kSide, kSide, 1};
+        vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back.buffer, 1, &copy);
+        auto mb = make<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT, mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        auto dep = make<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+        dep.memoryBarrierCount = 1, dep.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(cmd, &dep);
+        auto si = make<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+        si.commandBufferCount = 1, si.pCommandBuffers = &cmd;
+        made = vkEndCommandBuffer(cmd) == VK_SUCCESS && vkQueueSubmit(gpu.queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS &&
+               vkQueueWaitIdle(gpu.queue) == VK_SUCCESS;
+        const auto* px = static_cast<const uint8_t*>(back.mapped) + size_t(kBytes) * round;
+        kept += made && px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255;
+    }
+    expect(made && kept == kRounds, "pool: images that are drawn into keep it, bound just after buffers");
+    vkDeviceWaitIdle(gpu.device);
+    for (VkImageView v : views) vkDestroyImageView(gpu.device, v, nullptr);
+    for (auto& [image, memory] : images) vkDestroyImage(gpu.device, image, nullptr), pool.free(memory);
+    for (const auto& [buffer, memory] : buffers) vkDestroyBuffer(gpu.device, buffer, nullptr), vkFreeMemory(gpu.device, memory, nullptr);
+    if (back) pool.destroy(back);
+    if (commands) vkDestroyCommandPool(gpu.device, commands, nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -331,6 +428,7 @@ int main() {
     }
     std::printf("memory_test: device %s\n", dev.gpu.name.c_str());
     test_pool(dev.gpu);
+    test_drawn_into(dev.gpu);
     dev.destroy();
     std::printf(failures ? "memory_test: %d failure(s)\n" : "memory_test: all passed\n", failures);
     return failures ? 1 : 0;
