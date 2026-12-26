@@ -22,6 +22,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Windows: a download or update in the launcher that breaks off goes on where it stopped. It began again from the start.
 - The launcher finishes an update that was cut off (a power cut, say) the next time you start it, and its leftover folder of over 1 GB is removed. A "Play ..." file to start is always there.
 - The launcher's Update button finishes. 0.5.0 still stays at "Unpacking and installing..." when updating to this version, though it is in place by then: end the launcher (on Windows with Task Manager, or restart the computer) and start it again.
+- The launcher waits longer for an antivirus that is still reading the game it has just built, and tries once more when one is in the way, where the build used to fail.
+- The launcher says so when its folder is on a drive that was taken out during a build, or when the drive with the temporary files is the full one.
+- Building leaves less on the disk: the recompiled code goes once the game is built (not on a Mac), and on Linux no second copy of it stays in your home folder.
+- "Room on the disk" in the launcher also shows the download itself and what updates that didn't finish left beside it, which can be removed there.
+- The launcher's line on which file to choose is in German, French, Spanish and Italian too.
 - Windows: a save that a virus scanner, a backup or a cloud folder's program holds for a moment is waited for.
 - Linux: the launcher builds the game properly when it is started from another program's AppImage or in a shell with a developer's compiler settings, and gives clearer advice on Bazzite and Fedora Atomic.
 - Mac: on Apple's processors, memory the game asks for in small pieces is given. It was refused, and the game stopped with "out of memory" with plenty free.
