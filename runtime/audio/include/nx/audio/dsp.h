@@ -2,15 +2,49 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <span>
+
+#if defined(__SSE__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 #include "nx/audio/wire.h"
 
 namespace nx::audio::dsp {
+
+// While it lives, this thread's results too small to matter are 0 (below 1.2e-38): a filter or a fade dying away runs
+// through denormal numbers, each of which costs a hundred times an ordinary operation on many processors, for a sound
+// a thousand times below what a 16-bit sample can hold. The game's own code runs with its own setting: put back after.
+class FlushDenormals {
+public:
+    FlushDenormals() {
+#if defined(__SSE__) || defined(_M_X64)
+        was_ = _mm_getcsr();
+        _mm_setcsr(static_cast<unsigned>(was_) | 0x8040u);  // flush to zero, denormals are zero
+#elif defined(__aarch64__) && !defined(_MSC_VER)
+        __asm__ __volatile__("mrs %0, fpcr" : "=r"(was_));
+        __asm__ __volatile__("msr fpcr, %0" : : "r"(was_ | (uint64_t{1} << 24)));
+#endif
+    }
+    ~FlushDenormals() {
+#if defined(__SSE__) || defined(_M_X64)
+        _mm_setcsr(static_cast<unsigned>(was_));
+#elif defined(__aarch64__) && !defined(_MSC_VER)
+        __asm__ __volatile__("msr fpcr, %0" : : "r"(was_));
+#endif
+    }
+    FlushDenormals(const FlushDenormals&) = delete;
+    FlushDenormals& operator=(const FlushDenormals&) = delete;
+
+private:
+    [[maybe_unused]] uint64_t was_ = 0;
+};
 
 // ---- DSP-ADPCM ---------------------------------------------------------------------------------------------------
 // 8-byte frames: a header byte (predictor index in the high nibble, scale exponent in the low one) and 14 signed
@@ -35,9 +69,14 @@ constexpr uint64_t adpcm_bytes(uint64_t samples) {
 
 inline int16_t clamp16(int64_t v) { return static_cast<int16_t>(std::clamp<int64_t>(v, -32768, 32767)); }
 
+// Rounded to the nearest (ties to even), too loud held at the ends, not a number or endless: 0. Without a call or a
+// branch, so a loop over a frame is done several samples at a time: adding 1.5 * 2^23 leaves the rounded number in the
+// float's low bits.
 inline int16_t mixed_pcm16(float value) {
-    if (!std::isfinite(value)) return 0;
-    return static_cast<int16_t>(std::lrint(std::clamp(value, -32768.0f, 32767.0f)));
+    const float finite = std::fabs(value) <= std::numeric_limits<float>::max() ? value : 0.0f;
+    const float low = finite < -32768.0f ? -32768.0f : finite;
+    const float held = low > 32767.0f ? 32767.0f : low;
+    return static_cast<int16_t>(std::bit_cast<int32_t>(held + 12582912.0f) - 0x4B400000);
 }
 
 // Sample `index` (counted from the start of `data`) given the history before it; the history moves on.
@@ -59,9 +98,37 @@ inline int16_t adpcm_sample(const uint8_t* data, uint64_t size, uint64_t index, 
 }
 
 // Decodes samples [first, first + out.size()) of a buffer, the history being that before `first`.
+// What adpcm_sample gives, a frame's header and coefficients read once for its 14 samples.
+template <class Samples>
 inline void adpcm_decode(const uint8_t* data, uint64_t size, uint64_t first, const AdpcmCoefficients& coef,
-                         AdpcmHistory& h, std::span<int16_t> out) {
-    for (size_t k = 0; k < out.size(); k++) out[k] = adpcm_sample(data, size, first + k, coef, h);
+                         AdpcmHistory& h, Samples&& samples) {
+    const std::span out{samples};
+    using Out = typename decltype(out)::element_type;
+    size_t k = 0;
+    uint64_t frame = first / kAdpcmFrameSamples * kAdpcmFrameBytes;
+    unsigned nibble = static_cast<unsigned>(first % kAdpcmFrameSamples);
+    int h1 = h.h1, h2 = h.h2;
+    while (k < out.size() && frame + 1 < size) {
+        const uint8_t* const at = data + frame;
+        const int scale = at[0] & 15, predictor = (at[0] >> 4) & 7;
+        const int64_t c1 = coef.c[predictor * 2], c2 = coef.c[predictor * 2 + 1];
+        // (The last frame may be cut short: its samples end with its bytes.)
+        const auto there = static_cast<unsigned>(std::min<uint64_t>(size - frame - 1, kAdpcmFrameBytes - 1) * 2);
+        const auto end = static_cast<unsigned>(std::min<size_t>(there, nibble + (out.size() - k)));
+        for (; nibble < end; ++nibble) {
+            const int n = static_cast<int8_t>(static_cast<uint8_t>(at[1 + nibble / 2] << (nibble & 1 ? 4 : 0))) >> 4;
+            const int64_t v = (int64_t{n} << (scale + 11)) + 1024 + c1 * h1 + c2 * h2;
+            h2 = h1;
+            h1 = clamp16(v >> 11);
+            out[k++] = static_cast<Out>(h1);
+        }
+        if (there < kAdpcmFrameSamples) break;
+        frame += kAdpcmFrameBytes;
+        nibble = 0;
+    }
+    h.h1 = static_cast<int16_t>(h1);
+    h.h2 = static_cast<int16_t>(h2);
+    std::fill(out.begin() + static_cast<std::ptrdiff_t>(k), out.end(), Out{0});  // past the buffer's bytes
 }
 
 // ---- PCM ---------------------------------------------------------------------------------------------------------
@@ -103,6 +170,27 @@ inline float pcm_sample(const uint8_t* p, wire::SampleFormat f) {
     }
 }
 
+// `out.size()` samples of one channel of interleaved PCM from sample frame `first`; past the buffer's bytes: silence.
+inline void pcm_decode(const uint8_t* data, uint64_t size, uint64_t first, wire::SampleFormat format, unsigned channels,
+                       unsigned channel, std::span<float> out) {
+    const uint32_t bytes = sample_bytes(format);
+    const uint64_t stride = uint64_t{bytes} * channels, lead = (uint64_t{channel} + 1) * bytes;
+    // Whole samples of this channel the buffer holds.
+    const uint64_t held = bytes && size >= lead ? (size - lead) / stride + 1 : 0;
+    const auto n = static_cast<size_t>(held > first ? std::min<uint64_t>(held - first, out.size()) : 0);
+    const uint8_t* p = n ? data + first * stride + uint64_t{channel} * bytes : nullptr;
+    if (format == wire::SampleFormat::PcmInt16) {  // nearly every sound
+        for (size_t k = 0; k < n; k++, p += stride) {
+            int16_t s;
+            std::memcpy(&s, p, 2);
+            out[k] = s;
+        }
+    } else {
+        for (size_t k = 0; k < n; k++, p += stride) out[k] = pcm_sample(p, format);
+    }
+    std::fill(out.begin() + static_cast<std::ptrdiff_t>(n), out.end(), 0.0f);
+}
+
 // ---- resampling --------------------------------------------------------------------------------------------------
 // The source position moves in 32.32 fixed point. Each output sample is a 4-point cubic (Catmull-Rom) between the
 // middle two of four consecutive source samples.
@@ -123,10 +211,26 @@ constexpr uint64_t resample_need(uint64_t fraction, uint64_t step, uint32_t out_
 // `src` holds kResampleHistory carried samples, then resample_need(...) new ones. Writes `out`; returns the new
 // fraction. The last kResampleHistory samples of `src` are the next frame's history.
 inline uint64_t resample(std::span<const float> src, uint64_t fraction, uint64_t step, std::span<float> out) {
+    if (!fraction && step == uint64_t{1} << 32) {  // the output's own rate and pitch: the samples as they are
+        std::copy_n(src.begin() + 1, out.size(), out.begin());
+        return 0;
+    }
     uint64_t pos = fraction;
-    for (size_t k = 0; k < out.size(); k++, pos += step) {
+    size_t k = 0;
+    // Eight at a time: their source samples gathered first, so the curve itself is worked out in vectors.
+    constexpr size_t kBlock = 8;
+    for (; k + kBlock <= out.size(); k += kBlock) {
+        float y0[kBlock], y1[kBlock], y2[kBlock], y3[kBlock], t[kBlock];
+        for (size_t j = 0; j < kBlock; j++, pos += step) {
+            const float* const y = src.data() + static_cast<size_t>(pos >> 32);
+            y0[j] = y[0], y1[j] = y[1], y2[j] = y[2], y3[j] = y[3];
+            t[j] = static_cast<float>(static_cast<uint32_t>(pos)) * 0x1p-32f;
+        }
+        for (size_t j = 0; j < kBlock; j++) out[k + j] = cubic(y0[j], y1[j], y2[j], y3[j], t[j]);
+    }
+    for (; k < out.size(); k++, pos += step) {
         const size_t i = static_cast<size_t>(pos >> 32);
-        const float t = static_cast<float>(static_cast<double>(pos & 0xFFFFFFFFu) / 4294967296.0);
+        const float t = static_cast<float>(static_cast<uint32_t>(pos)) * 0x1p-32f;
         out[k] = cubic(src[i], src[i + 1], src[i + 2], src[i + 3], t);
     }
     return pos & 0xFFFFFFFFu;
@@ -141,12 +245,16 @@ struct BiquadState {
 inline void biquad(const wire::BiquadIn& f, BiquadState& z, std::span<float> io) {
     const float b0 = f.numerator[0] / 16384.0f, b1 = f.numerator[1] / 16384.0f, b2 = f.numerator[2] / 16384.0f;
     const float a1 = f.denominator[0] / 16384.0f, a2 = f.denominator[1] / 16384.0f;
+    float s0 = z.s0, s1 = z.s1;  // (not through memory each sample: `io` could be the state itself for all it knows)
     for (float& x : io) {
-        const float y = b0 * x + z.s0;
-        z.s0 = b1 * x + a1 * y + z.s1;
-        z.s1 = b2 * x + a2 * y;
+        const float y = b0 * x + s0;
+        s0 = b1 * x + a1 * y + s1;
+        s1 = b2 * x + a2 * y;
         x = y;
     }
+    // A sound that wasn't a number, or a filter run away, must not silence the voice for the rest of its life.
+    if (!std::isfinite(s0) || !std::isfinite(s1)) s0 = s1 = 0;
+    z = {s0, s1};
 }
 
 // dst += src * a volume going linearly from `from` to `to` over the frame.
@@ -158,7 +266,30 @@ inline void mix_ramp(std::span<float> dst, std::span<const float> src, float fro
         return;
     }
     const float delta = (to - from) / static_cast<float>(n);
-    for (size_t k = 0; k < n; k++) dst[k] += src[k] * (from + delta * static_cast<float>(k));
+    // (A 32-bit count: only that is turned into floats several at a time.)
+    for (int32_t k = 0, end = static_cast<int32_t>(n); k < end; k++) dst[k] += src[k] * (from + delta * static_cast<float>(k));
+}
+
+// io *= a volume going linearly from `from` to `to` over the frame.
+inline void volume_ramp(std::span<float> io, float from, float to) {
+    if (from == 1 && to == 1) return;
+    const float delta = (to - from) / static_cast<float>(io.size());
+    for (int32_t k = 0, end = static_cast<int32_t>(io.size()); k < end; k++) io[k] *= from + delta * static_cast<float>(k);
+}
+
+// The largest of |samples| that is a number, or `least` when none is larger.
+inline float peak_of(std::span<const float> samples, float least) {
+    float lanes[8];
+    std::fill(std::begin(lanes), std::end(lanes), least);
+    const auto larger = [](float a, float was) {
+        a = std::fabs(a);
+        return a > was && a <= std::numeric_limits<float>::max() ? a : was;
+    };
+    size_t k = 0;
+    for (; k + 8 <= samples.size(); k += 8)
+        for (size_t lane = 0; lane < 8; lane++) lanes[lane] = larger(samples[k + lane], lanes[lane]);
+    for (; k < samples.size(); k++) lanes[0] = larger(samples[k], lanes[0]);
+    return *std::max_element(std::begin(lanes), std::end(lanes));
 }
 
 }  // namespace nx::audio::dsp

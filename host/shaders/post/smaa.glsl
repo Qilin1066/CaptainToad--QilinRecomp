@@ -2,7 +2,7 @@
 // SMAA 1x (iryoku/smaa, MIT: third_party.txt) before the picture is shown, at the HIGH
 // preset: luma edge detection, blending-weight calculation and neighbourhood
 // blending, each a full-screen triangle (PASS 1, 2, 3; VERTEX or FRAGMENT).
-// Built into src/post_shaders.inc by tools/build_shaders.py; nothing compiles at
+// Built into src/post_shaders.inc by tools/gpu/gen_host_shaders.py; nothing compiles at
 // run time. Every sample is at level 0 (textureLod), as SMAA's are in effect.
 #extension GL_GOOGLE_include_directive : enable
 

@@ -22,39 +22,39 @@ using NameMap = std::unordered_map<std::string, Value, NameHash, std::equal_to<>
 
 class HleThunks {
 public:
+    // Read by every call into the host (thousands a frame): all of one in a place, found with one look into memory.
     struct Entry {
-        const char* name;
-        HleFn fn;
-        uint64_t address;
+        std::atomic<HleFn> fn{nullptr};
+        const char* name = nullptr;
     };
 
     uint64_t address(const char* name, HleFn (*lookup)(const char*), HleFn fallback) {
         if (!name) return 0;
         const std::lock_guard lock(writer_);
-        if (const auto existing = by_name_.find(name); existing != by_name_.end()) return existing->second.address;
+        if (const auto existing = by_name_.find(name); existing != by_name_.end()) return existing->second;
         const size_t index = by_name_.size();
         if (index == entries_.size()) return 0;
         const uint64_t address = kThunkBase + index * kStride;
         const HleFn fn = lookup(name);
-        const auto added = by_name_.try_emplace(name, Entry{nullptr, fn ? fn : fallback, address}).first;
-        added->second.name = added->first.c_str();
-        // Dispatchers only read published entries. The map keeps node
-        // addresses and names stable when another writer adds a thunk.
-        entries_[index].store(&added->second, std::memory_order_release);
+        const auto added = by_name_.try_emplace(name, address).first;
+        // Dispatchers read an entry once its function is there. The map keeps the names where they are.
+        entries_[index].name = added->first.c_str();
+        entries_[index].fn.store(fn ? fn : fallback, std::memory_order_release);
         return address;
     }
 
     const Entry* find(uint64_t address) const {
         const uint64_t offset = address - kThunkBase;
         if (offset >= kThunkSize) return nullptr;
-        return entries_[offset / kStride].load(std::memory_order_acquire);
+        const Entry& entry = entries_[offset / kStride];
+        return entry.fn.load(std::memory_order_acquire) ? &entry : nullptr;
     }
 
 private:
     static constexpr uint64_t kStride = 16;
     std::mutex writer_;
-    NameMap<Entry> by_name_;
-    std::array<std::atomic<const Entry*>, kThunkSize / kStride> entries_{};
+    NameMap<uint64_t> by_name_;
+    std::array<Entry, kThunkSize / kStride> entries_{};
 };
 
 }  // namespace nx::detail

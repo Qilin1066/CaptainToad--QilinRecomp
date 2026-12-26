@@ -86,7 +86,7 @@ void decode_block(BcFormat f, const uint8_t* b, uint8_t* out, int pitch) {
 }  // namespace
 
 bool decode_bc(BcFormat f, std::span<const uint8_t> blocks, uint32_t width, uint32_t height, uint32_t slices,
-               std::span<uint8_t> out) {
+               std::span<uint8_t> out, const ShareRows& share) {
     const auto bw = static_cast<uint32_t>(detail::div_up(width, 4)), bh = static_cast<uint32_t>(detail::div_up(height, 4));
     const uint32_t in = bc_block_bytes(f), px = bc_decoded_bytes(f);
     const uint64_t compressed = detail::size_product({bw, bh, slices, in});
@@ -94,16 +94,17 @@ bool decode_bc(BcFormat f, std::span<const uint8_t> blocks, uint32_t width, uint
     if (!compressed || !pixels || blocks.size() < compressed || out.size() < pixels ||
         detail::overlap(blocks.first(compressed), out.first(pixels)))
         return false;
-    alignas(uint64_t) uint8_t texels[16 * 8], aligned[16];
     const bool copy_blocks = reinterpret_cast<uintptr_t>(blocks.data()) % alignof(uint64_t) != 0;
     const uint64_t row_bytes = uint64_t(width) * px;
     // The vendor decoder uses aligned pixel stores and takes the pitch as int.
     const bool direct = reinterpret_cast<uintptr_t>(out.data()) % alignof(uint32_t) == 0 &&
                         row_bytes <= std::numeric_limits<int>::max();
     const int block_pitch = static_cast<int>(4 * px);
-    const uint8_t* next = blocks.data();
-    for (uint32_t s = 0; s < slices; ++s)
-        for (uint32_t by = 0; by < bh; ++by) {
+    const auto rows = [&](uint64_t first, uint64_t last) {  // rows of blocks, counted through the slices
+        alignas(uint64_t) uint8_t texels[16 * 8], aligned[16];
+        const uint8_t* next = blocks.data() + first * bw * in;
+        for (uint64_t at = first; at < last; ++at) {
+            const auto s = static_cast<uint32_t>(at / bh), by = static_cast<uint32_t>(at % bh);
             const uint32_t remaining = height - by * 4;
             const uint32_t h = std::min(4u, remaining);
             // The vendor advances its pointer once more after the last row.
@@ -126,6 +127,11 @@ bool decode_bc(BcFormat f, std::span<const uint8_t> blocks, uint32_t width, uint
                     std::memcpy(destination + y * row_bytes, texels + y * size_t(block_pitch), w * px);
             }
         }
+    };
+    const uint64_t all = uint64_t(slices) * bh;
+    constexpr uint64_t kWorthSharing = 4096;  // blocks: 256 x 256 texels
+    if (share && all * bw >= kWorthSharing) share(all, rows);
+    else rows(0, all);
     return true;
 }
 

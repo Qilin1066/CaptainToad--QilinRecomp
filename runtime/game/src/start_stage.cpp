@@ -116,6 +116,9 @@ constexpr uint64_t kSeqMsg = 0xb0, kSeqHolder = 0xc0, kSeqMsgDirector = 0xc8, kS
 constexpr uint64_t kLoaderBusy = 0x18, kLoaderTitleDone = 0x1b;
 // ProductStateStage: +0x10 and +0x60 two flags appear clears, +0x18 ProductSequence*, +0x28 ProductStageStartParam*
 // (course id at +0).
+// The VR courses' season; the VRDirector's place (its sInstance).
+constexpr int kVrSeason = 6;
+constexpr uint64_t kVrDirector = 0x11ba898;
 constexpr uint64_t kStateFlagA = 0x10, kStateFlagB = 0x60, kStateSequence = 0x18, kStateStartParam = 0x28;
 // GameDataHolder +0x18 StageListHolder*; StageListHolder +0 SeasonInfoList*; SeasonInfoList +0x10 the number of
 // courses, +0x18 their rows of 0x40 bytes: season +0, stage +4, course id +8, type id +0x10, name +0x28
@@ -132,6 +135,14 @@ bool g_boot_done = false;
 uint64_t g_base = 0;
 Fn g_boot_execute = nullptr, g_stage_appear = nullptr;
 uint64_t g_set_nerve = 0, g_update_nerve_state = 0, g_start_wipe_close = 0, g_picture_wipe_close = 0;
+uint64_t g_vr_enable = 0, g_course_info = 0, g_course_open = 0, g_course_clear = 0, g_course_badge = 0, g_course_time = 0, g_opening = 0, g_new_file = 0, g_bonus_season = 0, g_pixel_toad = 0;
+bool g_all_open = false, g_pixel = false;  // "+open", "+pixel" after the course
+bool g_goal = false, g_best = false;  // "+goal", "+best"
+constexpr int kGoalComesAfter = 300;  // updates of the star: past the course's start scene
+constexpr int kWonAfter = 1500;       // updates of a course whose star didn't come
+constexpr uint64_t kSceneGoalNerve = 0x1004a98;  // StageScene's, which StageScene::isGoal asks for
+Fn g_goal_control = nullptr, g_scene_control = nullptr;
+uint64_t g_player_pos = 0, g_set_trans = 0, g_scene_goal = 0;
 uint64_t g_set_season = 0, g_entry_player = 0, g_start_stage = 0, g_title_load = 0;
 
 bool plausible(uint64_t p) { return p >= 0x1000 && !(p & 7); }
@@ -234,6 +245,25 @@ void hook_boot_execute(CPU& c) {
         call_guest(c, g_update_nerve_state, seq);
         if (!(c.x[0] & 1)) return;  // the boot state is still running
         g_boot_done = true;
+        if (g_all_open) {
+            const std::vector<CourseRow> rows = read_courses(holder);
+            for (const CourseRow& r : rows) {
+                call_guest(c, g_course_info, holder, uint64_t(uint32_t(r.course)));
+                const uint64_t info = c.x[0];
+                if (!plausible(info)) continue;
+                // (Not the prologues and the bonus games, which are no pages of the book by themselves.)
+                if (r.type != kCoursePrologue && r.type != kCourseBonus && r.type != kCourseMiniGame)
+                    call_guest(c, g_course_open, info);
+                call_guest(c, g_course_clear, info);
+                if (g_best) {  // CourseInfo: its flags, +8 the best time, +0x18 a bit a gem
+                    for (uint64_t k = 0; k < 3; ++k) call_guest(c, g_course_badge, info, k);
+                    call_guest(c, g_course_time, info, 30 + uint64_t(uint32_t(r.course)) % 300);
+                    if (!ld<uint32_t>(info + 0x18)) st<uint32_t>(info + 0x18, 7);
+                }
+            }
+            call_guest(c, g_bonus_season, holder);  // season 4's button is looked up once one of its courses is cleared
+            log("start-stage: %zu courses open and cleared", rows.size());
+        }
         log("start-stage: boot done; loading what the title loads");
     }
     const uint64_t loader = ld<uint64_t>(seq + kSeqLoader);
@@ -264,9 +294,48 @@ void hook_stage_appear(CPU& c) {
     st<uint8_t>(self + kStateFlagB, 0);
     if (plausible(param)) st<int32_t>(param, row.course);
     call_guest(c, g_set_season, holder, uint64_t(uint32_t(row.season)));
+    call_guest(c, g_course_info, holder, uint64_t(uint32_t(row.course)));  // open, as a course played always is
+    if (const uint64_t info = c.x[0]; plausible(info)) call_guest(c, g_course_open, info);
     call_guest(c, g_entry_player, holder, 0, 0);
     call_guest(c, g_start_stage, holder, uint64_t(uint32_t(row.season)), uint64_t(uint32_t(row.stage)));
+    // No longer a new file, as appear does after the start: START on the title would load no course at all otherwise.
+    call_guest(c, g_new_file, holder);
+    if (c.x[0] & 1) call_guest(c, g_opening, holder);
+    if (g_pixel) call_guest(c, g_pixel_toad, holder);
     call_guest(c, g_set_nerve, self, g_base + kStageLoadNerve);
+    // The VR courses are played in the VR mode, where the settings allow it (vr_mode; VRDirector::setEnabled).
+    if (row.season == kVrSeason && g_vr_enable)
+        if (const uint64_t director = ld<uint64_t>(g_base + kVrDirector); plausible(director)) {
+            call_guest(c, g_vr_enable, director, 1);
+            if (uint32_t(c.x[0])) log("start-stage: outside the VR mode (vr_mode = off)");
+        }
+}
+
+// GoalItem::control(this in x0), the star that ends a course, each frame: some seconds into the course it goes to where
+// the player is, so a run without a player reaches what follows (the results, the next page, the endings).
+void hook_goal_control(CPU& c) {
+    const uint64_t star = c.x[0];
+    g_goal_control(c);
+    static int updates = 0;
+    static uint64_t last_star = 0;
+    if (star != last_star) last_star = star, updates = 0;  // (the next course's)
+    if (++updates < kGoalComesAfter) return;
+    if (updates == kGoalComesAfter) log("start-stage: the star comes to the player");
+    call_guest(c, g_player_pos, star, 0);
+    if (const uint64_t at = c.x[0]; at) call_guest(c, g_set_trans, star, at);
+}
+
+// StageScene::control(this in x0): a course whose star can't come (a boss holds it) is taken as won somewhat later.
+void hook_scene_control(CPU& c) {
+    const uint64_t scene = c.x[0];
+    g_scene_control(c);
+    static int updates = 0;
+    call_guest(c, g_scene_goal, scene);
+    if (c.x[0] & 1) updates = 0;  // over: the next one counts from the start
+    else if (++updates == kWonAfter) {
+        log("start-stage: the course is taken as won");
+        call_guest(c, g_set_nerve, scene, g_base + kSceneGoalNerve);
+    }
 }
 
 Fn* table_entry(const LoadedModule& m, uint64_t offset) {
@@ -286,9 +355,30 @@ int install_start_stage(const LoadedModule& m) {
     const char* env = std::getenv("TOAD_START_STAGE");
     if (!env || !*env) return 0;
     g_text = env;
-    g_req = parse_stage_request(g_text);
-    if (g_req.kind == StageRequest::None) return 0;
+    for (size_t plus; (plus = g_text.rfind('+')) != std::string::npos; g_text.resize(plus)) {
+        const std::string word = g_text.substr(plus + 1);
+        if (word == "open") g_all_open = true;
+        else if (word == "pixel") g_pixel = true;
+        else if (word == "goal") g_goal = true;
+        else if (word == "best") g_all_open = g_best = true;
+        else log("start-stage: +%s isn't known (+open, +best, +pixel, +goal)", word.c_str());
+    }
     g_base = m.base;
+    if (g_goal) {  // (reached through its vtable only, as the two sites below)
+        const uint64_t control = find_symbol("_ZN8GoalItem7controlEv");
+        g_player_pos = find_symbol("_ZN2al12getPlayerPosEPKNS_9LiveActorEi");
+        g_set_trans = find_symbol("_ZN2al8setTransEPNS_9LiveActorERKN4sead7Vector3IfEE");
+        Fn* star = control ? table_entry(m, control - m.base) : nullptr;
+        if (star && *star && g_player_pos && g_set_trans) g_goal_control = *star, *star = &hook_goal_control;
+        else log("start-stage: +goal has no place in this version");
+        const uint64_t scene = find_symbol("_ZN10StageScene7controlEv");
+        g_scene_goal = find_symbol("_ZNK10StageScene6isGoalEv");
+        g_set_nerve = find_symbol("_ZN2al8setNerveEPNS_9IUseNerveEPKNS_5NerveE");
+        Fn* play = scene ? table_entry(m, scene - m.base) : nullptr;
+        if (play && *play && g_set_nerve && g_scene_goal == m.base + 0x24bce0) g_scene_control = *play, *play = &hook_scene_control;
+    }
+    g_req = parse_stage_request(g_text);
+    if (g_req.kind == StageRequest::None) return 0;  // (+goal alone: the game's own start)
 
     struct Sym {
         uint64_t* out;
@@ -302,6 +392,15 @@ int install_start_stage(const LoadedModule& m) {
         {&g_set_season, "_ZN16GameDataFunction18setCurrentSeasonIdE20GameDataHolderWriteri"},
         {&g_entry_player, "_ZN19PlayerEntryFunction11entryPlayerE20GameDataHolderWriterii"},
         {&g_start_stage, "_ZN16GameDataFunction10startStageE20GameDataHolderWriterii"},
+        {&g_course_info, "_ZN14GameDataHolder16getCourseInfoPtrEi"},
+        {&g_course_open, "_ZN10CourseInfo7setOpenEv"},
+        {&g_course_clear, "_ZN10CourseInfo8setClearEv"},
+        {&g_course_badge, "_ZN10CourseInfo16acquireConditionEi"},
+        {&g_course_time, "_ZN10CourseInfo11setBestTimeEi"},
+        {&g_opening, "_ZN14GameDataHolder12startOpeningEv"},
+        {&g_new_file, "_ZN16GameDataFunction9isNewFileE22GameDataHolderAccessor"},
+        {&g_bonus_season, "_ZN16GameDataFunction21onUnlockOdysseyLevelsE20GameDataHolderWriter"},
+        {&g_pixel_toad, "_ZN16GameDataFunction14setHideAndSeekE20GameDataHolderWriter"},
         {&g_title_load, "_ZN26ProductAsyncResourceLoader17tryStartTitleLoadEv"},
     };
     for (const Sym& s : syms) {
@@ -311,6 +410,7 @@ int install_start_stage(const LoadedModule& m) {
             return 0;
         }
     }
+    g_vr_enable = find_symbol("_ZN10VRDirector10setEnabledEb");
     const uint64_t appear = find_symbol("_ZN17ProductStateStage6appearEv");
     if (nerve_execute(m.base + kBootNerve) != m.base + kBootNerveExecute ||
         nerve_execute(m.base + kTitleNerve) != m.base + kTitleNerveExecute ||

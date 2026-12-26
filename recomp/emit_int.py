@@ -236,6 +236,10 @@ class IntOps:
         src = self.regop(i, ops[1]).r()
         return d.w(f"{u(bits)}({s(bits)}({u(bits)}({src}) << {bits - width}) >> {bits - width - lsb})")
 
+    def i_bfc(self, f, i, ops):
+        d = self.regop(i, ops[0])
+        return d.w(f"{d.r()} & ~({u(d.bits)}({(1 << ops[2].imm) - 1:#x}ull) << {ops[1].imm})")
+
     def i_bfi(self, f, i, ops):
         return self.bitfield(i, ops, 0, ops[3].imm, False, insert=True, to_pos=ops[2].imm)
 
@@ -346,7 +350,7 @@ class IntOps:
         prod = f"uint64_t({t}({n})) * {t}({m})))"
         if acc is None:
             return d.w(prod)
-        a = self.regop(i, ops[3]).r()
+        a = self.regop(i, ops[3]).r() if len(ops) > 3 else "uint64_t(0)"  # (smnegl, umnegl)
         return d.w(f"{a} {acc} {prod}")
 
     def i_smull(self, f, i, ops):
@@ -369,6 +373,12 @@ class IntOps:
         return self.long_mul(i, ops, True, "-")
 
     def i_umsubl(self, f, i, ops):
+        return self.long_mul(i, ops, False, "-")
+
+    def i_smnegl(self, f, i, ops):
+        return self.long_mul(i, ops, True, "-")
+
+    def i_umnegl(self, f, i, ops):
         return self.long_mul(i, ops, False, "-")
 
     def i_smulh(self, f, i, ops):

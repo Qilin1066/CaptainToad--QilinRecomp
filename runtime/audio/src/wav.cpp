@@ -2,8 +2,16 @@
 
 #include <algorithm>
 #include <bit>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
+#include <new>
+#include <system_error>
+#include <thread>
 #include <utility>
+#include <vector>
 
+#include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 
 namespace nx::audio {
@@ -116,6 +124,156 @@ bool WavWriter::close() {
     if (!file_) return true;
     const bool finalized = header();
     return std::fclose(std::exchange(file_, nullptr)) == 0 && finalized;
+}
+
+struct WavRecorder::State {
+    Say say = nullptr;
+    mutable std::mutex lock;
+    std::condition_variable filled, emptied;
+    std::vector<int16_t> ring;   // capacity * channels
+    size_t capacity = 0, head = 0, queued = 0;  // in frames
+    uint64_t gap = 0;       // frames left out after what is queued, not yet in the file
+    uint64_t left_out = 0;  // all of them
+    unsigned rate = 0;
+    size_t channels = 0;
+    bool started = false, ending = false, failed = false, complete = true;
+    void (*hook)() = nullptr;
+    std::filesystem::path path;
+    std::thread thread;
+
+    void tell(const std::string& line) const {
+        if (say) say(line.c_str());
+    }
+
+    void run() {
+        const std::string name = qilin::utf8_path(path);
+        WavWriter file;
+        const bool opened = file.open(path, rate, int(channels));
+        if (opened)
+            tell("capturing the final mix to " + name + " (" + std::to_string(rate) + " Hz, " + std::to_string(channels) +
+                 " channels)");
+        else tell("TOAD_AUDIO_CAPTURE: can't write " + name);
+        bool good = opened;
+        std::vector<int16_t> piece;
+        for (;;) {
+            uint64_t silent = 0;
+            void (*before)() = nullptr;
+            {
+                std::unique_lock lk(lock);
+                if (!good) {
+                    failed = true;
+                    queued = 0, gap = 0;
+                    emptied.notify_all();
+                    break;
+                }
+                filled.wait(lk, [&] { return queued || gap || ending; });
+                if (!queued && !gap) break;
+                // At most half a second at once, so that the queue empties in steps.
+                const size_t count = std::min({queued, capacity - head, std::max<size_t>(rate / 2, 1)});
+                piece.assign(ring.begin() + ptrdiff_t(head * channels), ring.begin() + ptrdiff_t((head + count) * channels));
+                head = (head + count) % capacity;
+                queued -= count;
+                if (!queued) silent = std::exchange(gap, 0);
+                before = hook;
+            }
+            emptied.notify_all();
+            if (before) before();
+            good = file.write(piece.data(), piece.size() / channels);
+            if (silent) {
+                tell("TOAD_AUDIO_CAPTURE: the disk was too slow: " + std::to_string(silent) + " frames left out at " +
+                     std::to_string(double(file.frames()) / rate) + " s (silence in their place)");
+                piece.assign(size_t(std::max(1u, rate / 10)) * channels, 0);
+                for (uint64_t left = silent; good && left;) {
+                    const auto n = size_t(std::min<uint64_t>(left, piece.size() / channels));
+                    good = file.write(piece.data(), n);
+                    left -= n;
+                }
+            }
+            if (!good) tell("TOAD_AUDIO_CAPTURE stopped: couldn't write the complete mix to the WAV file");
+        }
+        const bool closed = file.close();
+        if (opened && good && !closed) tell("TOAD_AUDIO_CAPTURE: couldn't finalize the WAV file");
+        const std::lock_guard lk(lock);
+        complete = opened && good && closed && !left_out;
+        if (left_out)
+            tell("TOAD_AUDIO_CAPTURE: " + std::to_string(left_out) + " frames in all were left out of " + name);
+    }
+};
+
+WavRecorder::WavRecorder(Say say) : s_(std::make_unique<State>()) { s_->say = say; }
+WavRecorder::~WavRecorder() { finish(); }
+
+bool WavRecorder::start(std::filesystem::path path, unsigned rate, int channels, double queue_seconds) {
+    State& s = *s_;
+    if (s.thread.joinable() || !rate || channels < 1 || !(queue_seconds > 0) || queue_seconds > 600) return false;
+    const auto capacity = std::max<size_t>(1, size_t(queue_seconds * rate));
+    try {
+        s.ring.resize(capacity * size_t(channels));
+        s.path = std::move(path);
+        s.capacity = capacity, s.head = s.queued = 0, s.gap = s.left_out = 0;
+        s.rate = rate, s.channels = size_t(channels);
+        s.ending = s.failed = false, s.complete = true, s.started = true;
+        s.thread = std::thread([&s] { s.run(); });
+    } catch (const std::bad_alloc&) {
+        return s.started = false;
+    } catch (const std::system_error&) {
+        return s.started = false;
+    }
+    return true;
+}
+
+bool WavRecorder::running() const {
+    const std::lock_guard lk(s_->lock);
+    return s_->started && !s_->ending && !s_->failed;
+}
+
+void WavRecorder::push(const int16_t* pcm, size_t frames, bool wait) {
+    State& s = *s_;
+    if (!pcm) return;
+    while (frames) {
+        size_t count;
+        {
+            std::unique_lock lk(s.lock);
+            if (!s.started || s.ending || s.failed) return;
+            if (wait) s.emptied.wait(lk, [&] { return s.queued < s.capacity || s.ending || s.failed; });
+            if (s.ending || s.failed) return;
+            // (After frames left out, none until those are accounted for: the file's order stays the sound's.)
+            const size_t room = s.gap ? 0 : s.capacity - s.queued;
+            if (!room) {
+                s.gap += frames, s.left_out += frames;
+                return;
+            }
+            const size_t tail = (s.head + s.queued) % s.capacity;
+            count = std::min({frames, room, s.capacity - tail});
+            std::memcpy(s.ring.data() + tail * s.channels, pcm, count * s.channels * sizeof *pcm);
+            s.queued += count;
+        }
+        s.filled.notify_one();
+        pcm += count * s.channels;
+        frames -= count;
+    }
+}
+
+bool WavRecorder::finish() {
+    State& s = *s_;
+    {
+        const std::lock_guard lk(s.lock);
+        s.ending = true;
+    }
+    s.filled.notify_all();
+    s.emptied.notify_all();
+    if (s.thread.joinable()) s.thread.join();
+    return s.complete;
+}
+
+uint64_t WavRecorder::left_out() const {
+    const std::lock_guard lk(s_->lock);
+    return s_->left_out;
+}
+
+void WavRecorder::set_write_hook(void (*hook)()) {
+    const std::lock_guard lk(s_->lock);
+    s_->hook = hook;
 }
 
 }  // namespace nx::audio

@@ -22,6 +22,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -77,6 +78,48 @@ struct TextureBinding {
 };
 
 // One translated program and what it binds. Points into the pack's memory: valid while the pack lives.
+// A hash of a shader's content, kept beside it by the first that worked it out (the renderer asks for the same one's
+// with each program the game makes). Any thread; a copy of the shader begins without.
+class KeptHash {
+public:
+    KeptHash() = default;
+    KeptHash(const KeptHash&) {}
+    KeptHash& operator=(const KeptHash&) {
+        there_.store(false, std::memory_order_relaxed);
+        return *this;
+    }
+    bool get(uint64_t& lo, uint64_t& hi) const {
+        if (!there_.load(std::memory_order_acquire)) return false;
+        lo = lo_.load(std::memory_order_relaxed), hi = hi_.load(std::memory_order_relaxed);
+        return true;
+    }
+    void set(uint64_t lo, uint64_t hi) const {
+        lo_.store(lo, std::memory_order_relaxed), hi_.store(hi, std::memory_order_relaxed);
+        there_.store(true, std::memory_order_release);
+    }
+
+private:
+    mutable std::atomic<uint64_t> lo_{0}, hi_{0};
+    mutable std::atomic<bool> there_{false};
+};
+
+// The renderer's stage hash (pipeline_store.hpp): changed when what goes into it does, as the hashes kept on disk by both
+// (its journal, ShaderPack::keep) are then of no use.
+inline constexpr uint32_t kStageHashVersion = 1;
+
+// SPIR-V as it was asked for: in place (`words` alone), or read for this once (`words` are `own`'s).
+struct ShaderCode {
+    std::span<const uint32_t> words;  // empty: it can't be read
+    std::vector<uint32_t> own;
+};
+class ShaderCodeSource {
+public:
+    virtual ShaderCode read() const = 0;  // any thread
+
+protected:
+    ~ShaderCodeSource() = default;
+};
+
 struct ShaderInfo {
     Stage stage = Stage::vertex;
     uint32_t flags = 0;  // kUses* below
@@ -90,7 +133,10 @@ struct ShaderInfo {
     std::span<const UniformBuffer> uniform_buffers;
     std::span<const StorageBuffer> storage_buffers;
     std::span<const TextureBinding> textures, images;
-    std::span<const uint32_t> spirv;
+    std::span<const uint32_t> spirv;           // empty where `late` is set:
+    const ShaderCodeSource* late = nullptr;    // the code isn't read yet, and hasn't been compared with kept_hash
+    ShaderCode code() const { return late ? late->read() : ShaderCode{spirv, {}}; }
+    KeptHash kept_hash;  // (the renderer's; the shader isn't changed once it was asked for)
 
     NumericType input_type(uint32_t location) const { return numeric_type(input_types, location); }
     NumericType output_type(uint32_t location) const { return numeric_type(output_types, location); }
@@ -126,11 +172,17 @@ uint32_t code_block_size(const void* control);
 enum class ShaderError { bad_control, not_in_pack, bad_record };
 const char* to_string(ShaderError e);
 
-// The shader pack written by tools/gpu/build_shader_cache.py. Records are read on first use and kept; lookups are
-// safe from several threads.
+// The shader pack written by tools/gpu/build_shader_cache.py. Records are looked at on first use, in the file's own
+// mapped pages; lookups are safe from several threads.
 class ShaderPack {
 public:
-    static std::expected<ShaderPack, std::string> open(const std::filesystem::path& path);
+    // `kept`: a file of this program's own beside its other caches (or none). What keep() wrote there, if it is of this
+    // very pack (its place, size, date and index), describes every record without reading any: ShaderInfo::late.
+    // `hash`: sets a shader's kept_hash. Asked at a record's first look, while its code is there: later it would be read once
+    // more for it, by the thread that draws.
+    using HashStage = void (*)(const ShaderInfo&);
+    static std::expected<ShaderPack, std::string> open(const std::filesystem::path& path, const std::filesystem::path& kept = {},
+                                                       HashStage hash = nullptr);
     static std::expected<ShaderPack, std::string> from_bytes(std::vector<uint8_t> bytes);
     ShaderPack(ShaderPack&&) noexcept;
     ShaderPack& operator=(ShaderPack&&) noexcept;
@@ -141,6 +193,12 @@ public:
     std::expected<Stage, ShaderError> record_stage(const ShaderKey& key) const;
     std::expected<const ShaderInfo*, ShaderError> find(const ShaderKey& key) const;
     std::vector<ShaderKey> keys() const;
+    bool from_kept() const;
+    // Writes `kept`, once every record was found and has its stage's hash (kept_hash). False: not all, or not written.
+    bool keep() const;
+    // These records' bytes into the system's cache of files, once through the file from its front to its back, in large
+    // pieces: asked for one by one in the order of use, a hard disk takes some 10 ms for each. Returns the bytes read.
+    uint64_t read_ahead(std::span<const ShaderKey> keys, const std::atomic<bool>& stop) const;
     struct Audit {
         size_t valid = 0, invalid = 0, unreadable = 0;
         uint64_t spirv_bytes = 0, record_bytes = 0;

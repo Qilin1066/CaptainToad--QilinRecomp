@@ -103,6 +103,9 @@ void one(const nx::V128& a, const nx::V128& b, const nx::V128& o) {
     check("vfrsqrts", nx::vfrsqrts<N>(a, b), lanes([&](int k) { return nx::frsqrts(a.f32[k], b.f32[k]); }), a, b, o);
     check("vfrecps", nx::vfrecps<N>(a, b), lanes([&](int k) { return nx::frecps(a.f32[k], b.f32[k]); }), a, b, o);
     check("vfsqrt", nx::vfsqrt<N>(a), lanes([&](int k) { return std::sqrt(a.f32[k]); }), a, b, o);
+    nx::V128 toward = nx::vzero();
+    for (int k = 0; k < N; k++) toward.s32[k] = nx::fcvt_sat_any<int32_t>(a.f32[k]);
+    check("vfcvtzs", nx::vfcvtzs<N>(a), toward, a, b, o);
     nx::V128 t;
     for (int k = 0; k < 4; k++) t.u32[k] = uint32_t(next());
     nx::V128 idx;
@@ -110,6 +113,44 @@ void one(const nx::V128& a, const nx::V128& b, const nx::V128& o) {
     nx::V128 tw = nx::vzero();
     for (int k = 0; k < N * 4; k++) tw.u8[k] = idx.u8[k] < 16 ? t.u8[idx.u8[k]] : 0;
     check("vtbl1", nx::vtbl1<N * 4>(t, idx), tw, t, idx, o);
+}
+
+template <typename T>
+void expect(const char* what, T got, T want, double a, double b) {
+    if (!std::memcmp(&got, &want, sizeof got) || g_failed > 20) return;
+    g_failed++;
+    std::printf("FAIL %s(%a, %a)\n", what, a, b);
+}
+
+// The scalar conversions and extremes against the cases written out as the architecture lists them.
+template <typename F>
+void scalars(F a, F b) {
+    expect("fcvtzs w", nx::fcvt_sat<int32_t>(a), nx::fcvt_sat_any<int32_t>(a), a, b);
+    expect("fcvtzu w", nx::fcvt_sat<uint32_t>(a), nx::fcvt_sat_any<uint32_t>(a), a, b);
+    expect("fcvtzs x", nx::fcvt_sat<int64_t>(b), nx::fcvt_sat_any<int64_t>(b), a, b);
+    expect("fcvtzu x", nx::fcvt_sat<uint64_t>(b), nx::fcvt_sat_any<uint64_t>(b), a, b);
+    const bool nan_a = std::isnan(a), nan_b = std::isnan(b), zeros = a == 0 && b == 0;
+    F high = a > b ? a : b, low = a < b ? a : b;
+    if (zeros) high = std::signbit(a) ? b : a, low = std::signbit(a) ? a : b;
+    const bool bad_a = nx::is_snan(a), bad_b = nx::is_snan(b);
+    const F nan = bad_a ? nx::quiet(a) : bad_b ? nx::quiet(b) : nan_a ? a : b;
+    const F number = bad_a || bad_b || (nan_a && nan_b) ? nan : nan_a ? b : a;
+    expect("fmax", nx::fmax_(a, b), nan_a || nan_b ? nan : high, a, b);
+    expect("fmin", nx::fmin_(a, b), nan_a || nan_b ? nan : low, a, b);
+    expect("fmaxnm", nx::fmaxnm(a, b), nan_a || nan_b ? number : high, a, b);
+    expect("fminnm", nx::fminnm(a, b), nan_a || nan_b ? number : low, a, b);
+}
+
+template <typename T>
+void saturating(T a, T b) {
+    using U = std::make_unsigned_t<T>;
+    T r;
+    const T end = a < 0 ? std::numeric_limits<T>::min() : std::numeric_limits<T>::max();
+    expect("sqadd", nx::sqadd(a, b), __builtin_add_overflow(a, b, &r) ? end : r, double(a), double(b));
+    expect("sqsub", nx::sqsub(a, b), __builtin_sub_overflow(a, b, &r) ? end : r, double(a), double(b));
+    U u;
+    expect("uqadd", nx::uqadd(U(a), U(b)), __builtin_add_overflow(U(a), U(b), &u) ? U(~U(0)) : u, double(a), double(b));
+    expect("uqsub", nx::uqsub(U(a), U(b)), __builtin_sub_overflow(U(a), U(b), &u) ? U(0) : u, double(a), double(b));
 }
 
 }  // namespace
@@ -122,6 +163,11 @@ int main(int argc, char** argv) {
         if ((it & 3) == 1) ties(a, b, o);
         one<4>(a, b, o);
         one<2>(a, b, o);
+        scalars(a.f32[0], b.f32[0]);
+        scalars(double(a.f32[1]) * 4294967296.0, std::bit_cast<double>(next()));
+        saturating(int8_t(next()), int8_t(next()));
+        saturating(int32_t(next()) >> (next() & 31), int32_t(next()));
+        saturating(int64_t(next()) >> (next() & 63), int64_t(next()));
         const nx::V128 d = nx::vdup32(b, int(it & 3));
         one<4>(a, d, o);
     }

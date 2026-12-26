@@ -58,6 +58,10 @@ void presented(KThread& self);
 // to change) lets the others run now and then.
 void tick_read(KThread& self);
 
+// Every guest thread into the log: what it called last and what it waits for, after `why`. Any host thread; with or
+// without a replay.
+void report_threads(const char* why);
+
 // The display's vsync: `signal` each 60th of a second of the guest's time (called with the kernel lock held).
 void set_vsync(void (*signal)());
 

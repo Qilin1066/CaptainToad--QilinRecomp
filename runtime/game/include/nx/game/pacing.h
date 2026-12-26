@@ -26,7 +26,7 @@ public:
     static constexpr uint64_t kHitchNs = pacing::Stepper::kHitchNs;  // a pause longer than this is not caught up
     static constexpr int kMaxTicks = pacing::Stepper::kMaxTicks;     // steps one frame may catch up at most
 
-    // `fast_forward`: four times the elapsed time, up to eight steps a frame.
+    // `fast_forward`: four times the elapsed time, up to eight steps a frame (Inputs::fast_speed: less).
     StepPlan advance(uint64_t now_ns, bool fast_forward = false) {
         pacing::StepConfig c;
         c.grid = {0, 0};

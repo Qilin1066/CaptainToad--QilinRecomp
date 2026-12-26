@@ -25,16 +25,21 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numbers>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 struct SDL_AudioStream;
@@ -259,20 +264,228 @@ public:
     }
     float now() const { return now_; }
     // `frames` frames of `channels` samples (left/right pairs by default).
-    void process(int16_t* data, size_t frames, unsigned channels = 2) {
+    // T: int16_t, or float in the same units (AudioOut's: nothing is rounded, a low volume adds no noise).
+    template <class T>
+    void process(T* data, size_t frames, unsigned channels = 2) {
         if (now_ == 1.0f && target_ == 1.0f) return;
         const unsigned ch = std::max(channels, 1u);
         if (now_ == 0.0f && target_ == 0.0f) {
-            std::fill_n(data, frames * ch, int16_t{0});
+            std::fill_n(data, frames * ch, T{0});
             return;
         }
-        for (size_t i = 0; i < frames; ++i) {
-            if (now_ != target_) now_ = now_ < target_ ? std::min(target_, now_ + step_) : std::max(target_, now_ - step_);
-            for (unsigned c = 0; c < ch; ++c) data[ch * i + c] = static_cast<int16_t>(float(data[ch * i + c]) * now_);
+        size_t i = 0;
+        for (; i < frames && now_ != target_; ++i) {
+            now_ = now_ < target_ ? std::min(target_, now_ + step_) : std::max(target_, now_ - step_);
+            for (unsigned c = 0; c < ch; ++c) data[ch * i + c] = scaled(data[ch * i + c], now_);
+        }
+        // The volume reached: the rest in one plain loop.
+        const float gain = now_;
+        if (gain != 1.0f)
+            for (size_t k = i * ch; k < frames * ch; ++k) data[k] = scaled(data[k], gain);
+    }
+private:
+    // Rounded: cut off towards 0, every sample lost up to a whole step, always inwards, which at a low volume is heard
+    // as a rasp on quiet sounds.
+    static int16_t scaled(int16_t sample, float gain) {
+        const float v = float(sample) * gain;
+        return static_cast<int16_t>(v + (v < 0 ? -0.5f : 0.5f));
+    }
+    static float scaled(float sample, float gain) { return sample * gain; }
+    float now_ = 1.0f, target_ = 1.0f, step_ = 1.0f / 480;
+};
+
+// What the player asked of the finished mix (settings): one channel for both ears (a single earbud, hearing on one
+// side), the sides' balance, and a night mode that brings loud moments down and quiet ones up. As the game mixed it
+// by default: the samples then pass untouched.
+struct AudioShape {
+    bool mono = false, night = false;
+    int balance = 0;  // -100 (left only) to 100 (right only)
+    bool operator==(const AudioShape&) const = default;
+};
+
+// What a device of a low rate can't play, taken out before SDL makes its rate of the sound. SDL's resampler has no such
+// filter: on a Bluetooth headset whose microphone is in use (16 or 24 kHz, "hands-free") everything above half its rate
+// came back mirrored, as loud as it was. Eight poles at 0.42 of the device's rate; nothing is done for devices of 40 kHz
+// and more (what is mirrored there lies above 17 kHz).
+class AudioBandLimit {
+public:
+    void set(unsigned rate, unsigned device_rate) {
+        const bool needed = device_rate && device_rate < 40000 && uint64_t{device_rate} * 100 < uint64_t{rate} * 95;
+        if (!needed) device_rate = 0;
+        if (rate == rate_ && device_rate == device_rate_) return;
+        rate_ = rate, device_rate_ = device_rate;
+        state_ = {};
+        if (!needed) return;
+        const double w = 2 * std::numbers::pi * 0.42 * double(device_rate) / double(rate), c = std::cos(w);
+        for (size_t s = 0; s < kSections; ++s) {
+            const double q = 1 / (2 * std::cos(std::numbers::pi * double(2 * s + 1) / double(4 * kSections)));
+            const double alpha = std::sin(w) / (2 * q), a0 = 1 + alpha;
+            sections_[s] = {(1 - c) / 2 / a0, -2 * c / a0, (1 - alpha) / a0};
+        }
+    }
+    bool idle() const { return device_rate_ == 0; }
+    void process(float* data, size_t frames, unsigned channels) {
+        if (idle()) return;
+        const size_t used = std::min<size_t>(channels, kChannels);
+        for (size_t c = 0; c < used; ++c)
+            for (size_t s = 0; s < kSections; ++s) {
+                const Section& f = sections_[s];
+                auto [z1, z2] = state_[c][s];
+                for (size_t i = 0; i < frames; ++i) {
+                    float& sample = data[i * channels + c];
+                    const double x = double(sample), y = f.b * x + z1;
+                    z1 = 2 * f.b * x - f.a1 * y + z2;
+                    z2 = f.b * x - f.a2 * y;
+                    sample = float(y);
+                }
+                // (Silence: not left to fade through numbers too small for the processor to be quick with.)
+                state_[c][s] = {std::fabs(z1) < 1e-15 ? 0 : z1, std::fabs(z2) < 1e-15 ? 0 : z2};
+            }
+    }
+
+private:
+    static constexpr size_t kSections = 4, kChannels = 8;
+    struct Section {
+        double b, a1, a2;
+    };
+    unsigned rate_ = 0, device_rate_ = 0;
+    std::array<Section, kSections> sections_{};
+    std::array<std::array<std::pair<double, double>, kSections>, kChannels> state_{};
+};
+
+// AudioShape on the samples, a change taken over 10 ms as AudioGain's. Layouts: 1, 2, or 6 (FL FR FC LFE RL RR);
+// in others only the first pair has sides.
+class AudioShaper {
+public:
+    void set_rate(unsigned rate) {
+        rate_ = std::max(rate, 1000u);
+        step_ = 1.0f / float(rate_ / 100);
+    }
+    void set(const AudioShape& s) {
+        const float b = float(std::clamp(s.balance, -100, 100)) / 100.0f;
+        want_[kLeft] = std::min(1.0f, 1.0f - b);
+        want_[kRight] = std::min(1.0f, 1.0f + b);
+        want_[kMono] = s.mono ? 1.0f : 0.0f;
+        want_[kNight] = s.night ? 1.0f : 0.0f;
+    }
+    void jump(const AudioShape& s) {
+        set(s);
+        std::copy(std::begin(want_), std::end(want_), std::begin(now_));
+        level_ = 0;
+        night_gain_ = 1;
+    }
+    bool idle() const {
+        return now_[kLeft] == 1 && now_[kRight] == 1 && now_[kMono] == 0 && now_[kNight] == 0 &&
+               std::equal(std::begin(want_), std::end(want_), std::begin(now_));
+    }
+    // T: int16_t, or float in the same units, as AudioGain's.
+    template <class T>
+    void process(T* data, size_t frames, unsigned channels = 2) {
+        if (idle()) return;
+        const unsigned ch = std::max(channels, 1u);
+        const unsigned pairs = ch < 2 ? 0 : ch == 6 ? 2 : 1;
+        for (size_t at = 0; at < frames; at += kBlock) {
+            const size_t n = std::min(kBlock, frames - at);
+            // The balance and mono move with every sample: block by block they went in steps of a fifteenth, a crackle
+            // while the balance was moved.
+            float was[kValues], by_sample[kValues];
+            for (unsigned k = 0; k < kValues; ++k) {
+                was[k] = now_[k];
+                const float by = step_ * float(n);
+                now_[k] = now_[k] < want_[k] ? std::min(want_[k], now_[k] + by) : std::max(want_[k], now_[k] - by);
+                by_sample[k] = (now_[k] - was[k]) / float(n);
+            }
+            T* const block = data + at * ch;
+            float from = night_gain_, to = 1.0f;
+            if (now_[kNight] > 0) {
+                // The level follows within 5 ms: a loud sound after a quiet moment went through them at twice its
+                // height, cut off flat. The gain is down already where the sound (as far as it is known) would pass
+                // full scale; only what is raised is held, not what the game made that loud.
+                const float peak = peak_of(block, n * ch);
+                to = 1.0f + (follow(peak, n) - 1.0f) * now_[kNight];
+                const float next = at + n < frames ? peak_of(block + n * ch, std::min(kBlock, frames - at - n) * ch) : 0.0f;
+                from = std::min(from, most_gain(peak));
+                to = std::min(to, most_gain(std::max(peak, next)));
+            }
+            night_gain_ = to;
+            for (size_t i = 0; i < n; ++i) {
+                T* const f = block + i * ch;
+                const float gain = from + (to - from) * float(i + 1) / float(n);
+                const float done = float(i + 1);
+                const float left = was[kLeft] + by_sample[kLeft] * done, right = was[kRight] + by_sample[kRight] * done,
+                            mono = was[kMono] + by_sample[kMono] * done;
+                float v[2 * 2];
+                for (unsigned p = 0; p < pairs; ++p) {
+                    const float l = f[p * 4], r = f[p * 4 + 1], middle = (l + r) * 0.5f;
+                    v[p * 2] = (l + (middle - l) * mono) * left * gain;
+                    v[p * 2 + 1] = (r + (middle - r) * mono) * right * gain;
+                }
+                if (gain != 1.0f)
+                    for (unsigned c = 0; c < ch; ++c) f[c] = sample<T>(float(f[c]) * gain);
+                for (unsigned p = 0; p < pairs; ++p) f[p * 4] = sample<T>(v[p * 2]), f[p * 4 + 1] = sample<T>(v[p * 2 + 1]);
+            }
         }
     }
 private:
-    float now_ = 1.0f, target_ = 1.0f, step_ = 1.0f / 480;
+    enum { kLeft, kRight, kMono, kNight, kValues };
+    static constexpr size_t kBlock = 32;
+    // Night mode: a third of the change in level over -20 dB, everything twice as loud. The level rises within 5 ms
+    // and falls over half a second, so the gain doesn't pump with every note.
+    static constexpr float kKnee = 0.1f, kMakeUp = 2.0f;
+    template <class T>
+    static T sample(float v) {
+        v = std::clamp(v, -32768.0f, 32767.0f);
+        if constexpr (std::is_same_v<T, float>) return v;
+        else return static_cast<T>(v + (v < 0 ? -0.49f : 0.49f));
+    }
+    template <class T>
+    static float peak_of(const T* data, size_t samples) {
+        float peak = 0;
+        for (size_t i = 0; i < samples; ++i) peak = std::max(peak, std::fabs(float(data[i])));
+        return peak / 32768.0f;
+    }
+    static float most_gain(float peak) { return peak * kMakeUp > 0.99f ? std::max(0.99f / peak, 1.0f) : kMakeUp; }
+    float follow(float now, size_t frames) {
+        const float seconds = float(frames) / float(rate_);
+        level_ += (now - level_) * std::min(1.0f, seconds / (now > level_ ? 0.005f : 0.5f));
+        return level_ <= kKnee ? kMakeUp : kMakeUp * std::pow(level_ / kKnee, -2.0f / 3.0f);
+    }
+    unsigned rate_ = 48000;
+    float step_ = 1.0f / 480, level_ = 0, night_gain_ = 1;
+    float now_[kValues] = {1, 1, 0, 0}, want_[kValues] = {1, 1, 0, 0};
+};
+
+// The playback speed for a queue of `smoothed_ms` against `target_ms`: up to
+// 0.5% faster when over, slower when under; 0.4% per target's worth of error,
+// so 40 ms too much drains in about 10 s.
+inline double audio_rate_ratio(double smoothed_ms, double target_ms) {
+    if (!std::isfinite(smoothed_ms) || !std::isfinite(target_ms) || target_ms <= 0.0) return 1.0;
+    const double err = (smoothed_ms - target_ms) / target_ms;
+    return 1.0 + std::clamp(0.004 * err, -0.005, 0.005);
+}
+
+// The playback speed, push by push: the queue's own steering (audio_rate_ratio), on top of the speed the sound is known
+// to come at. That one alone would leave a queue fed half a percent too fast more than full before it answered; it moves
+// a hundredth of a percent a push, so a change of it (half a percent: a quarter second) is a glide and no step in pitch.
+class AudioSteering {
+public:
+    explicit AudioSteering(double target_ms) : smoothed_ms_(target_ms) {}
+    void refill(double target_ms) { smoothed_ms_ = target_ms; }                  // the queue emptied or trimmed
+    void restart(double target_ms) { refill(target_ms), ratio_ = 1.0; }          // ... and the stream's speed its own
+    double ratio() const { return ratio_; }                                      // as last given to the stream
+    // A push onto `ms` queued: true with `wanted` when the stream is to be given another speed (then took()).
+    bool pushed(double ms, double target_ms, double speed, double& wanted) {
+        // Smoothed over about 50 pushes (a quarter second at 5 ms each): the drift is slow.
+        smoothed_ms_ += (ms - smoothed_ms_) * 0.02;
+        if (std::isfinite(speed)) speed_ += std::clamp(std::clamp(speed, 0.9, 1.1) - speed_, -0.0001, 0.0001);
+        if (std::fabs(speed_ - speed) < 1e-9) speed_ = speed;
+        wanted = speed_ * audio_rate_ratio(smoothed_ms_, target_ms);
+        return std::fabs(wanted - ratio_) >= 0.0001;  // SDL rebuilds its resampler: not for every push
+    }
+    void took(double ratio) { ratio_ = ratio; }
+
+private:
+    double smoothed_ms_, ratio_ = 1.0, speed_ = 1.0;
 };
 
 class AudioOut {
@@ -311,6 +524,10 @@ public:
     // Never waits: while the pushing thread opens a device (a Bluetooth headset takes half a second and more) the
     // new volume is taken at the next push.
     void set_volume(unsigned percent, bool muted = false);
+    // Mono, balance and night mode (any thread, never waits: the device's thread takes it at its next piece).
+    void set_shape(const AudioShape& shape);
+    // How fast the sound comes against its own rate (1: as fast): it is played that much faster (AudioSteering).
+    void set_speed(double speed) { speed_.store(speed, std::memory_order_relaxed); }
 
     // The device stopped (true) or playing again (iPadOS: an app sent to the
     // background). A device opened again meanwhile stays as asked.
@@ -349,6 +566,9 @@ public:
 
 private:
     void feed(SDL_AudioStream* stream, int bytes);
+    // device_mutex_ held, not the stream's lock: silent before it is stopped. Waited for so long at most, or for as long
+    // as the device takes to ask three times.
+    void fade_out(double at_most_ms);
     // Opening a device on a thread of its own (a Bluetooth headset waking up takes half a second and more, and push
     // is on the game's sound thread): push takes the stream over once it is there.
     struct Opening;
@@ -399,15 +619,22 @@ private:
     unsigned rate_ = 0;
     unsigned channels_ = 2;  // the stream's layout (push's)
     double target_ms_ = kDefaultLatencyMs, cap_ms_ = 2.0 * kDefaultLatencyMs, device_period_ms_ = 0;
-    double smoothed_ms_ = kDefaultLatencyMs, ratio_ = 1.0;  // the pushing thread's own
+    AudioSteering steering_{kDefaultLatencyMs};  // the pushing thread's own
+    std::atomic<double> speed_{1.0};
     // SDL stream lock protects the queue, format and resampler state, including callbacks.
     std::atomic<float> gain_{1.0f};  // as asked for (set_volume, without a lock)
     float applied_gain_ = 1.0f;      // as given to gain_ramp_ (device_mutex_)
     AudioQueue queue_{0, 0};
     AudioTransitions transitions_;  // the gaps' edges ramped (feed)
     AudioGain gain_ramp_;           // applied_gain_ on the samples (feed)
+    std::atomic<uint32_t> shape_{100};  // set_shape's: the balance + 100, then a bit for mono and one for night
+    uint32_t applied_shape_ = 100;      // as shaper_ has it (feed)
+    AudioShaper shaper_;                // on the samples, before the volume (feed)
+    AudioBandLimit band_limit_;         // after the volume, for a device of a low rate (feed)
+    unsigned device_rate_ = 0;          // the device's own (0: not known)
     bool discontinuity_ = false;    // the queue was trimmed: the next feed bridges it
     std::vector<int16_t> feeding_;  // the device thread's own
+    std::vector<float> mixing_;     // and with shape and volume, as SDL gets it
     uint64_t sum_us_ = 0, dropped_us_ = 0;
     uint32_t max_us_ = 0, pushes_ = 0, dropped_ = 0;
     std::atomic<uint32_t> empty_{0}, callbacks_{0};
@@ -431,15 +658,6 @@ inline AudioLimits audio_limits(double latency_ms, double period_ms) {
     const double request = std::isfinite(latency_ms) ? std::clamp(latency_ms, 0.0, max_target) : AudioOut::kDefaultLatencyMs;
     const double target = std::max(request, std::isfinite(period) ? std::clamp(period, 10.0, max_target) : 10.0);
     return {target, std::max(2.0 * target, target + 20.0)};
-}
-
-// The playback speed for a queue of `smoothed_ms` against `target_ms`: up to
-// 0.5% faster when over, slower when under; 0.4% per target's worth of error,
-// so 40 ms too much drains in about 10 s.
-inline double audio_rate_ratio(double smoothed_ms, double target_ms) {
-    if (!std::isfinite(smoothed_ms) || !std::isfinite(target_ms) || target_ms <= 0.0) return 1.0;
-    const double err = (smoothed_ms - target_ms) / target_ms;
-    return 1.0 + std::clamp(0.004 * err, -0.005, 0.005);
 }
 
 }  // namespace qilin::host

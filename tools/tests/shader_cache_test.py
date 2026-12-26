@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -41,6 +42,17 @@ class ShaderCacheTests(unittest.TestCase):
             self.assertFalse((result / "unrelated.txt").exists())
             self.assertEqual(Path(cache.fetch_ryubing(self.work)), result)
             download.assert_called_once()
+
+    def test_a_busy_server_is_asked_again(self):
+        busy, answer = HTTPError("x", 503, "busy", None, None), io.BytesIO(b"whole")
+        with patch.object(cache.urllib.request, "urlopen", side_effect=[busy, ConnectionResetError(), answer]) as asked, \
+             patch.object(cache.time, "sleep") as slept:
+            cache.download("x", self.root / "got")
+        self.assertEqual((self.root / "got").read_bytes(), b"whole")
+        self.assertEqual((asked.call_count, slept.call_count), (3, 2))
+        with patch.object(cache.urllib.request, "urlopen", side_effect=busy) as asked, patch.object(cache.time, "sleep"):
+            self.assertRaises(HTTPError, cache.download, "x", self.root / "got")
+        self.assertEqual(asked.call_count, 4)
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -174,6 +186,21 @@ class ShaderCacheTests(unittest.TestCase):
             self.build()
         self.assertEqual((self.extracts, self.translates), (1, 2))
 
+    def test_the_same_programs_from_other_files_keep_the_pack(self):
+        self.build()
+        shader = self.romfs / "ShaderData" / "extracted-again"
+        shader.write_bytes(b"another copy of the game")
+        self.build()  # the files differ, the programs taken from them don't
+        self.assertEqual((self.extracts, self.translates), (2, 1))
+        self.build()  # and that is remembered
+        self.assertEqual((self.extracts, self.translates), (2, 1))
+        self.translator.write_bytes(b"other translator")
+        self.build()
+        self.assertEqual(self.translates, 2)
+        self.args.force = True
+        self.build()
+        self.assertEqual(self.translates, 3)
+
     def test_unrelated_exefs_files_do_not_invalidate_a_pack(self):
         (self.exefs / "main").write_bytes(b"shader source")
         self.build()
@@ -206,7 +233,7 @@ class ShaderCacheTests(unittest.TestCase):
         self.build()
         self.args.all_romfs = True
         self.build()
-        self.assertEqual((self.extracts, self.translates), (2, 2))
+        self.assertEqual((self.extracts, self.translates), (2, 1))  # extracted again; the same programs, so not translated again
 
     def test_invalid_game_input_or_repository_output_is_refused_before_running(self):
         argv = ["cache", "--romfs", str(self.romfs), "--work", str(self.work),
@@ -246,6 +273,41 @@ class ShaderCacheTests(unittest.TestCase):
         self.assertFalse(plan["reuse_jobs"])
         self.assertEqual((self.extracts, self.translates), (1, 1))
 
+    def test_folders_in_any_letters_are_named_as_they_are(self):
+        # In programs of their own, as the kit runs them: a pipe there has the PC's code page (cp1252, say).
+        folder = self.root / "\u30c8\u30de\u30b9 \u00fc"
+        folder.mkdir()
+        tool = Path(cache.__file__)
+        lift = ("import sys, runpy; sys.path.insert(0, sys.argv.pop(1)); "
+                "runpy.run_module('recomp', run_name='__main__', alter_sys=True)")
+        for what, command in [
+            ("shaders", [str(tool), "--romfs", str(self.romfs), "--exefs", str(self.exefs), "--translator", str(self.translator),
+                         "--work", str(folder), "--out", str(folder / "shaders.pack"), "--plan"]),
+            ("a missing RomFS", [str(tool), "--romfs", str(folder / "missing"), "--work", str(folder)]),
+            ("the lifter", ["-c", lift, str(tool.parents[2]), str(folder / "main"), str(folder)]),
+        ]:
+            ended = subprocess.run([sys.executable, "-I", "-B", *command], capture_output=True)
+            said = (ended.stdout + ended.stderr).decode("utf-8")
+            if "No module named" in said:
+                continue  # (the lifter without capstone)
+            self.assertIn(folder.name, said, what)
+            self.assertNotIn("codec", said, what)
+
+    def test_a_folder_past_260_characters_is_worked_in(self):
+        deep = self.root / ("d" * 120) / ("e" * 120)
+        if os.name == "nt":  # as qilin gives it (path.hpp, deep_path)
+            deep = Path("\\\\?\\" + str(deep))
+        shutil.copytree(self.romfs, deep / "romfs")
+        shutil.copytree(self.exefs, deep / "exefs")
+        self.args.romfs, self.args.exefs = str(deep / "romfs"), str(deep / "exefs")
+        self.work, self.out = deep / "shader-work", deep / "shaders.pack"
+        self.work.mkdir()
+        self.build()
+        self.assertTrue(self.out.is_file())
+        self.build()
+        self.assertEqual((self.extracts, self.translates), (1, 1))
+        shutil.rmtree(deep)
+
     def test_force_rebuild_reuses_compatible_jobs(self):
         self.build()
         self.args.force = True
@@ -268,6 +330,74 @@ class ShaderCacheTests(unittest.TestCase):
             self.build()
         self.assertEqual(old, (self.out.read_bytes(), stamp.read_bytes(), self.out.stat().st_mtime_ns))
         self.assertFalse(list(self.out.parent.glob(".shader-pack-*")))
+
+    def parts(self, cut_at=None):
+        """A translation in parts of two over seven programs, with a stand-in that packs each program's code. The
+        programs each start was given."""
+        keys = [f"{n:032x}" for n in (9, 3, 7, 1, 8, 2, 5)]
+        starts = []
+
+        def pack(path, records):
+            data, index = bytearray(24), []
+            for key, record in sorted(records):
+                data += bytes(-len(data) % 8)
+                index.append(struct.pack("<16sQII", bytes.fromhex(key), len(data), len(record), 0))
+                data += record
+            data += bytes(-len(data) % 8)
+            data[:24] = struct.pack("<8sIIQ", b"TOADSPV1", 1, len(index), len(data))
+            path.write_bytes(bytes(data) + b"".join(index))
+
+        def fake(cmd, quiet=False):
+            if cmd[2].endswith("shader_archives.py"):
+                folder = Path(cmd[5])
+                folder.mkdir()
+                (folder / "jobs.tsv").write_text("key\tstage\n" + "".join(f"{k}\tpixel\n" for k in keys), encoding="utf-8")
+                for n, key in enumerate(keys):
+                    (folder / f"code_{key}.bin").write_bytes(bytes([n]) * (100 + 4 * n))
+                    (folder / f"ctrl_{key}.bin").write_bytes(b"c")
+                return
+            jobs, out = (Path(cmd[cmd.index(name) + 1]) for name in ("--jobs", "--out"))
+            given = [line.split("\t")[0] for line in (jobs / "jobs.tsv").read_text(encoding="utf-8").splitlines()[1:]]
+            starts.append(given)
+            if len(starts) == cut_at:
+                raise KeyboardInterrupt
+            pack(out, [(key, (jobs / f"code_{key}.bin").read_bytes()) for key in given])
+
+        self.args.clean = True
+        self.whole = self.root / "whole.pack"
+        pack(self.whole, [(key, bytes([n]) * (100 + 4 * n)) for n, key in enumerate(keys)])
+        with patch.object(cache, "run", side_effect=fake):
+            try:
+                self.build()
+            except KeyboardInterrupt:
+                pass
+        return starts
+
+    def test_a_translation_that_was_cut_off_goes_on(self):
+        self.args.part = 2
+        begun, note = (Path(str(self.out) + end) for end in (".begun", ".begun.json"))
+        self.assertEqual([len(s) for s in self.parts(cut_at=3)], [2, 2, 2])
+        self.assertFalse(self.out.exists())
+        with begun.open("ab") as f:  # cut off while the next part was added
+            f.write(b"half a record")
+        self.assertEqual([len(s) for s in self.parts()], [2, 1])
+        self.assertEqual(self.out.read_bytes(), self.whole.read_bytes())  # as from one start
+        self.assertFalse(begun.exists() or note.exists())
+        self.assertEqual(self.parts(), [])
+
+    def test_a_begun_pack_of_something_else_or_cut_short_is_not_gone_on_with(self):
+        self.args.part = 2
+        begun, note = (Path(str(self.out) + end) for end in (".begun", ".begun.json"))
+        self.parts(cut_at=4)
+        self.translator.write_bytes(b"another translator")
+        self.assertEqual(len(self.parts(cut_at=3)), 3)
+        os.truncate(begun, 100)
+        self.assertEqual(len(self.parts(cut_at=3)), 3)
+        note.write_text('{"done": 4', encoding="utf-8")
+        self.assertEqual(len(self.parts(cut_at=3)), 3)
+        self.args.force = True
+        self.assertEqual(len(self.parts()), 4)
+        self.assertEqual(self.out.read_bytes(), self.whole.read_bytes())
 
 
 if __name__ == "__main__":

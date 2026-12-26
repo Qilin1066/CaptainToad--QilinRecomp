@@ -9,12 +9,15 @@
 // - So does an image that is drawn into (an attachment): with NVIDIA's 581.80 on a GTX 1080 Ti, one bound into a block
 //   already in use, just after buffers were allocated, lost all that was drawn into it for as long as it lived. One
 //   that is uploaded, or written by compute shaders, doesn't.
+// - A type and kind's first blocks are smaller (an eighth of the whole size, a quarter, a half), where what is asked for is
+//   no more than half of one.
 // - Host-visible blocks are mapped once, whole; an allocation's `mapped` points at its own bytes.
 // - A block left empty is freed, unless it is the only one of its type and kind (kept for the next allocation, so a
 //   texture made and destroyed every frame doesn't make and free a block every frame).
 // Any thread (one lock).
 //
 // BlockSpace is the placement within one block, without Vulkan (for the tests).
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -77,10 +80,19 @@ public:
 
     // Device-local memory for an optimal-tiling image made with `usage`, bound to it: its own where it is drawn into.
     // Not VK_SUCCESS: none to be had (left unbound).
-    VkResult bind_image(VkImage image, VkImageUsageFlags usage, Allocation& out);
+    // `anywhere`: in the computer's memory rather than nowhere, where the device allows it.
+    VkResult bind_image(VkImage image, VkImageUsageFlags usage, Allocation& out, bool anywhere = false);
     // A buffer, host-visible and coherent (host-cached too where `readable` and the device has such memory: for what
     // the CPU reads back), mapped. Not VK_SUCCESS: none made.
     VkResult host_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readable, PoolBuffer& out);
+    // The memory type of `bits` that is the card's own and yet written by the CPU, if the device has one apart from what
+    // host_buffer takes (UINT32_MAX: none, or that one is the card's already).
+    uint32_t card_type(uint32_t bits = ~0u) const;
+    // A buffer in such memory, mapped, for what the CPU only writes, whole lines of it best (write_lines). Not
+    // VK_SUCCESS: none made; host_buffer's does as well, read across the bus.
+    VkResult card_buffer(VkDeviceSize size, VkBufferUsageFlags usage, PoolBuffer& out);
+    // A buffer in the card's own memory (mapped only where that is the host's too).
+    VkResult device_buffer(VkDeviceSize size, VkBufferUsageFlags usage, PoolBuffer& out);
     void destroy(PoolBuffer& b);  // the buffer and its memory (the GPU done with it)
 
     // The lower level: memory for `req` in memory type `type`. `dedicated`: memory of its own whatever the size
@@ -89,9 +101,16 @@ public:
                       VkBuffer buffer, Allocation& out);
     void free(Allocation& a);  // and a is cleared
 
+    // Blocks made ahead until images of `bytes` in all find room, two at most at a time; how many were made. (Of the memory
+    // type images were last put in: none before the first. Not on a card, or a phone, of little memory.)
+    static constexpr VkDeviceSize kReserveHeap = VkDeviceSize{3} << 30;
+    uint64_t reserve_images(VkDeviceSize bytes, VkDeviceSize least_heap = kReserveHeap);
+    void drop_empty();  // empty blocks, but for the one of its type and kind
+
     struct Counts {
         uint64_t blocks = 0, dedicated = 0, allocations = 0;  // blocks + dedicated: the vkAllocateMemory's held now
         VkDeviceSize block_bytes = 0, used_bytes = 0, dedicated_bytes = 0;
+        VkDeviceSize most_bytes = 0;  // of blocks and dedicated ones together, at any one time
     };
     Counts counts() const;
     VkDeviceSize block_size_for(uint32_t type) const;
@@ -106,6 +125,8 @@ private:
         uint64_t allocations = 0;
         Block(uint32_t t, bool l, VkDeviceSize size) : type(t), linear(l), space(size) {}
     };
+    enum class Kind { host, readable, card, device };
+    VkResult make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Kind kind, PoolBuffer& out);
     VkResult raw_allocate(VkDeviceSize size, uint32_t type, VkImage image, VkBuffer buffer, VkDeviceMemory& memory,
                           void*& mapped);
     bool host_visible(uint32_t type) const;
@@ -113,9 +134,13 @@ private:
     const qilin::host::Gpu& gpu_;
     VkDeviceSize block_size_;
     mutable std::mutex mutex_;
+    VkDeviceSize next_block(uint32_t type, bool linear, VkDeviceSize size) const;  // (locked)
     std::vector<std::unique_ptr<Block>> blocks_;  // null: a freed block's slot (used again)
+    uint32_t image_type_ = UINT32_MAX;  // where bind_image last put an image in a block
     uint64_t dedicated_ = 0;
     VkDeviceSize dedicated_bytes_ = 0;
+    VkDeviceSize held_ = 0, most_ = 0;  // of the device's memory: now, and the most so far
+    void hold(VkDeviceSize size) { most_ = std::max(most_, held_ += size); }
 };
 
 }  // namespace nx::render::detail

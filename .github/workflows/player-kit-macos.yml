@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # to create the release and attach the download
+  contents: read   # (the release job alone may write)
 
 env:
   # MoltenVK (Apache-2.0, KhronosGroup): its macOS release, pinned and checked.
@@ -85,7 +85,7 @@ jobs:
       - name: The game (tools/game.conf)
         env:
           GAME: ${{ matrix.game }}
-        run: sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
+        run: sh tools/player-kit/game-info.sh env "$GAME" >> "$GITHUB_ENV"
       - name: Compiler messages as annotations
         run: echo "::add-matcher::.github/matchers/compilers.json"
       - name: Get MoltenVK for iOS and the Simulator (pinned, checked)
@@ -93,10 +93,10 @@ jobs:
           set -eu
           mkdir -p "$RUNNER_TEMP/tools/moltenvk-ios" "$RUNNER_TEMP/tools/moltenvk-all" && cd "$RUNNER_TEMP/tools"
           base="https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION"
-          curl -sSfL --retry 3 --retry-all-errors -o MoltenVK-ios.tar "$base/MoltenVK-ios.tar"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o MoltenVK-ios.tar "$base/MoltenVK-ios.tar"
           echo "$MOLTENVK_IOS_SHA256  MoltenVK-ios.tar" | shasum -a 256 -c
           tar xf MoltenVK-ios.tar -C moltenvk-ios MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a
-          curl -sSfL --retry 3 --retry-all-errors -o MoltenVK-all.tar "$base/MoltenVK-all.tar"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o MoltenVK-all.tar "$base/MoltenVK-all.tar"
           echo "$MOLTENVK_ALL_SHA256  MoltenVK-all.tar" | shasum -a 256 -c
           tar xf MoltenVK-all.tar -C moltenvk-all MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64_x86_64-simulator/libMoltenVK.a
           rm MoltenVK-ios.tar MoltenVK-all.tar
@@ -117,12 +117,11 @@ jobs:
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/tools/moltenvk" "$RUNNER_TEMP/tools/notices" && cd "$RUNNER_TEMP/tools"
-          curl -sSfL --retry 3 --retry-all-errors -o MoltenVK-macos.tar "https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION/MoltenVK-macos.tar"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o MoltenVK-macos.tar "https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION/MoltenVK-macos.tar"
           echo "$MOLTENVK_SHA256  MoltenVK-macos.tar" | shasum -a 256 -c
           tar xf MoltenVK-macos.tar -C moltenvk MoltenVK/LICENSE MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib
           get() {  # <name> <url> <sha256>
-            curl -sSfL --retry 3 --retry-all-errors -o "notices/$1-LICENSE" "$2"
-            echo "$3  notices/$1-LICENSE" | shasum -a 256 -c
+            bash "$GITHUB_WORKSPACE/tools/player-kit/fetch-pinned.sh" "$2" "notices/$1-LICENSE" "$3"
           }
           raw=https://raw.githubusercontent.com
           get SPIRV-Cross "$raw/KhronosGroup/SPIRV-Cross/$SPIRV_CROSS_REV/LICENSE" "$SPIRV_CROSS_LICENSE_SHA256"
@@ -130,9 +129,9 @@ jobs:
           get SPIRV-Headers "$raw/KhronosGroup/SPIRV-Headers/$SPIRV_HEADERS_REV/LICENSE" "$SPIRV_HEADERS_LICENSE_SHA256"
           get cereal "$raw/USCiLab/cereal/$CEREAL_REV/LICENSE" "$CEREAL_LICENSE_SHA256"
           pbs="https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_RELEASE/cpython-$PBS_PYTHON%2B$PBS_RELEASE"
-          curl -sSfL --retry 3 --retry-all-errors -o python-arm64.tar.gz "$pbs-aarch64-apple-darwin-install_only_stripped.tar.gz"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o python-arm64.tar.gz "$pbs-aarch64-apple-darwin-install_only_stripped.tar.gz"
           echo "$PBS_ARM64_SHA256  python-arm64.tar.gz" | shasum -a 256 -c
-          curl -sSfL --retry 3 --retry-all-errors -o python-x86_64.tar.gz "$pbs-x86_64-apple-darwin-install_only_stripped.tar.gz"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o python-x86_64.tar.gz "$pbs-x86_64-apple-darwin-install_only_stripped.tar.gz"
           echo "$PBS_X86_64_SHA256  python-x86_64.tar.gz" | shasum -a 256 -c
           echo "PYTHON_ARCHIVE_ARM64=$PWD/python-arm64.tar.gz" >> "$GITHUB_ENV"
           echo "PYTHON_ARCHIVE_X86_64=$PWD/python-x86_64.tar.gz" >> "$GITHUB_ENV"
@@ -180,7 +179,7 @@ jobs:
       - name: The game (tools/game.conf)
         env:
           GAME: ${{ matrix.game }}
-        run: sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
+        run: sh tools/player-kit/game-info.sh env "$GAME" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
           pattern: ${{ env.PACKAGE }}-*-macos
@@ -207,12 +206,14 @@ jobs:
     name: ${{ matrix.game }} release
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: write   # to create the release and attach the download
     steps:
       - uses: actions/checkout@v5
       - name: The game (tools/game.conf)
         env:
           GAME: ${{ matrix.game }}
-        run: sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
+        run: sh tools/player-kit/game-info.sh env "$GAME" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
           pattern: ${{ env.PACKAGE }}-*-macos
@@ -226,27 +227,6 @@ jobs:
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
-          dmg="$PACKAGE-$VERSION-macos.dmg"
-          zip="$PACKAGE-$VERSION-macos-universal.zip"
-          test -f "$zip" || exit 1
-          mac="On a Mac (macOS 14.5 or newer, Apple silicon or Intel): download $dmg, open it and drag $TITLE.app onto Applications, then open it. The app isn't signed by an Apple developer account, so the first time macOS stops it: open System Settings, Privacy & Security, click Open Anyway beside \"$TITLE was blocked\" and confirm; macOS asks only once. The game is compiled with Apple's own compiler: if the Mac doesn't have Apple's command line tools yet, the app offers Apple's installer."
-          attach() {
-            # The Windows and Linux workflows attach theirs to the same release:
-            # whichever comes first creates it.
-            if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-              gh release upload "$GITHUB_REF_NAME" "$dmg" "$zip" --clobber || return 1
-              # Another workflow wrote the notes: add the Mac's steps once.
-              body=$(gh release view "$GITHUB_REF_NAME" --json body --jq .body) || return 1
-              case "$body" in
-                *"Open Anyway"*) ;;
-                *) gh release edit "$GITHUB_REF_NAME" --notes "$body"$'\n\n'"$mac" || return 1 ;;
-              esac
-            else
-              gh release create "$GITHUB_REF_NAME" "$dmg" "$zip" --title "$TITLE QilinRecomp $VERSION" \
-                --notes "$mac You need your own copy of the game, $DISC, as NSP files (the game, its 1.3.0 update and any add-on content) in one folder with your own console's prod.keys and title.keys (in it or in a keys folder inside it); or the game already extracted. The keys are only read where they are, never copied. Choose them in the app (or drag the folder onto the window); the first start extracts the game and builds it, which takes a while. Changes: $CHANGELOG."
-            fi
-          }
-          # One retry: another workflow may have created the release meanwhile.
-          attach || { sleep 20; attach; }
+          sh tools/player-kit/attach-release.sh "$GAME" "$VERSION" \
+            "$PACKAGE-$VERSION-macos.dmg" "$PACKAGE-$VERSION-macos-universal.zip"

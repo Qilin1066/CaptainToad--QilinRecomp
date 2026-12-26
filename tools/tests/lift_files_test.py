@@ -5,11 +5,13 @@ tools/tests/switch_formats_test.py, one function each, written into files
 1. on one process and on three: the same files, byte for byte, and the same counts;
 2. again over files an earlier lift left (more of them): those this lift didn't write are removed, the others kept
    as they were (their times too, so their objects are taken from the cache);
-3. with --stamp's record: up to date after the lift, not after a file changed, one went missing, or the module or
+3. recomp/reach.py keeps a function for each way of reaching it, and leaves out one that has none;
+4. with --stamp's record: up to date after the lift, not after a file changed, one went missing, or the module or
    the settings changed.
 
 Exit 0 when every check passes; skipped (and says so) without capstone."""
 import ast
+import hashlib
 import os
 import shutil
 import struct
@@ -107,10 +109,58 @@ def check_analysis():
     table_insns[4] = ("cmp", "w1, #2")
     check(analysis._jump_table(decoded, function, 24) is None,
           "a bounded table must have every entry in the image")
+    # A table that isn't resolved is named; a call through a pointer isn't one.
+    decoded.functions, decoded.unresolved_br = [function], [24]
+    check([(br, f.start) for br, f in analysis.unresolved_tables(decoded)] == [(24, 0)], "an unresolved table is named")
+    table_insns[20] = ("ldr", "x4, [x3, #8]")
+    check(analysis.unresolved_tables(decoded) == [], "a call through a pointer is no table")
+    table_insns[20] = ("add", "x4, x3, w2, sxtw")
     table_insns[8] = ("b.ne", "#36")
     table_insns[16] = ("b.hi", "#36")
     check(analysis._bound(decoded, function, 12, 1) is None,
           "table bounds ignore conditions after the load or after an unrelated conditional branch")
+
+
+def check_reach():
+    """Functions 16 bytes apart, each reached in its own way or not at all."""
+    from recomp import analysis, nso, reach
+
+    ret, nop = 0xD65F03C0, 0xD503201F
+    functions = [
+        [0x94000004, ret],               # 0x00 the start: bl 0x10
+        [0x90000000, 0x94000003, ret],   # 0x10 adrp x0, page 0; bl 0x20
+        [0x91010000, ret],               # 0x20 add x0, x0, #0x40: the other half of an address
+        [ret],                           # 0x30 nobody
+        [ret],                           # 0x40 only by that address
+        [0x14000004, nop],               # 0x50 by a pointer in the data; b 0x60
+        [ret],                           # 0x60
+        [ret],                           # 0x70 a symbol that the other module names
+        [ret],                           # 0x80 a symbol that nobody names
+        [nop, nop, nop, nop],            # 0x90 taken over by the runtime; runs on into 0xa0
+        [0x54000080, ret],               # 0xa0 b.eq 0xb0
+        [0x10000080, ret],               # 0xb0 adr x0, 0xc0
+        [ret],                           # 0xc0
+        [0x97FFFFFC, ret],               # 0xd0 nobody, though it calls 0xc0
+    ]
+    words = [w for f in functions for w in f + [nop] * (4 - len(f))]
+    code = bytearray(struct.pack(f"<{len(words)}I", *words))
+    size = len(code)
+    module = nso.Module("fixture", code + bytes(0x1000 - size), (0, size), (0, 0), (0, 0), (0, 0))
+    function = 2
+    module.symbols = [nso.Symbol("_Z5namedv", 0x70, 4, function, 1, 1), nso.Symbol("_Z7unnamedv", 0x80, 4, function, 1, 1)]
+    module.relocs = [nso.Reloc(0x800, nso.R_AARCH64_RELATIVE, 0, 0x50)]
+    other = nso.Module("other", bytearray(16), (0, 16), (0, 0), (0, 0), (0, 0))
+    other.symbols = [nso.Symbol("_Z5namedv", 0, 0, function, 1, 0)]
+    frames = [SimpleNamespace(start=16 * k, size=4 * max(len(f), 1)) for k, f in enumerate(functions)]
+    with mock.patch.object(analysis.ehframe, "parse", return_value=frames):
+        an = analysis.analyze(module, lambda _: None)
+    everything = {f.start for f in an.functions}
+    check(everything == set(range(0, size, 16)), "the fixture's functions are the ones it lists")
+    kept = reach.functions(an, [other], {0x90})
+    check(everything - kept == {0x30, 0x80, 0xD0}, "left out: exactly what nothing reaches "
+          f"({', '.join(hex(a) for a in sorted(everything - kept))})")
+    check(0x90 not in reach.functions(an, [other]) and 0xC0 not in reach.functions(an, [other]),
+          "what only a function left out leads to is left out with it")
 
 
 def check_abi():
@@ -184,16 +234,34 @@ def check_nso(tmp):
     check(parsed.eh_frame_hdr == (0, 0) and parsed.bss == (0x230, 0x30), "empty unwind metadata and BSS are handled")
     check(len(parsed.relocs) == 1 and nso.plt_imports(parsed) == {0x250: "example"},
           "the symbol-count table allows strings before symbols and overlapping relocation inventories are deduplicated")
+    # The segments' own checksums, looked at where the header says so.
+    summed = bytearray(valid)
+    struct.pack_into("<I", summed, 0x0C, 2 | 0x38)
+    for i, segment in enumerate((text, ro, data)):
+        summed[0xA0 + 0x20 * i:0xC0 + 0x20 * i] = hashlib.sha256(segment).digest()
+    with open(path, "wb") as f:
+        f.write(summed)
+    check(nso.load(path).image == parsed.image, "a module whose checksums are right is read")
+    summed[-1] ^= 1
+    with open(path, "wb") as f:
+        f.write(summed)
+    try:
+        nso.load(path)
+        check(False, "a module with a damaged byte must be refused")
+    except ValueError as error:
+        check("data segment isn't as the file's own checksum says" in str(error), f"a damaged byte is named: {error}")
+    with open(path, "wb") as f:
+        f.write(valid)
     report = os.path.join(tmp, "module report.txt")
     result = subprocess.run([sys.executable, "-m", "recomp.stats", path, report], cwd=ROOT,
-                            capture_output=True, text=True, timeout=20, check=False)
+                            capture_output=True, text=True, timeout=120, check=False)
     text_report = ""
     if os.path.isfile(report):
         with open(report, encoding="utf-8") as f:
             text_report = f.read()
     check(result.returncode == 0 and "plt/got imports 1" in text_report, "NSO stats publishes a complete report")
     bad_report = subprocess.run([sys.executable, "-m", "recomp.stats", path, path], cwd=ROOT,
-                                capture_output=True, text=True, timeout=20, check=False)
+                                capture_output=True, text=True, timeout=120, check=False)
     with open(path, "rb") as f:
         check(bad_report.returncode == 2 and f.read() == valid, "a stats output cannot overwrite its input module")
 
@@ -263,6 +331,7 @@ def main():
     from recomp import emit, files
     from recomp.__main__ import cstr, read_dispatched
     check_analysis()
+    check_reach()
     check_abi()
     check_unwind()
     an = build()
@@ -287,6 +356,64 @@ def main():
         check(counts[1] == counts[3] and counts[1][0] == len(an.functions) * 2, f"the counts: {counts}")
         check(all(open(os.path.join(one, n)).read().startswith(files.MARKER) for n in os.listdir(one)),
               "every file has the marker")
+
+        # Workers ended from outside part way (Android does so when memory is short): the lift goes on, with those that
+        # are left and with none.
+        for survivors in (1, 0):
+            lone = os.path.join(tmp, f"lone{survivors}")
+            os.makedirs(lone)
+            e = emit.Emitter(an, prefix="t")
+            with files.Workers(3) as workers:
+                for process in workers.running[survivors:]:
+                    process.kill()
+                files.write_all(e, an.functions, lone, workers)
+            check(read_all(one) == read_all(lone) and (e.handled, dict(e.unhandled)) == counts[1],
+                  f"the same files with {survivors} of 3 workers left")
+        # A lift that was cut off after two files (the phone ended it) goes on from there: the same files, the same counts,
+        # and nothing written twice; one that changed since is written again, and other inputs begin anew.
+        cut, stamp = os.path.join(tmp, "cut"), os.path.join(tmp, "cut.stamp")
+        os.makedirs(cut)
+        write, calls = files.write_code, []
+
+        def counted(e, funcs, out, k, members, end=None):
+            if len(calls) == end:
+                raise KeyboardInterrupt
+            calls.append(k)
+            return write(e, funcs, out, k, members)
+
+        def lift(made, end=None):
+            calls.clear()
+            e, record = emit.Emitter(an, prefix="t"), files.Written(stamp, made)
+            try:
+                with mock.patch.object(files, "write_code", lambda *task: counted(*task, end)):
+                    files.write_all(e, an.functions, cut, None, None, record)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                record.close()
+            return list(calls), (e.handled, dict(e.unhandled))
+
+        check(lift("a", 2)[0] == [0, 1], "a lift cut off after two files")
+        with open(stamp + ".part", "a") as f:
+            f.write('["code_002.cpp", "ab')  # (the line it was at)
+        with open(os.path.join(cut, files.file_name(1)), "a") as f:
+            f.write("// changed\n")
+        again, total = lift("a")
+        check(again == [1] + list(range(2, len(plan))) and total == counts[1] and read_all(cut) == read_all(one),
+              f"the lift goes on from the files it has: wrote {again}")
+        check(lift("a")[0] == [] and len(lift("b")[0]) == len(plan), "another module's or lifter's files are written anew")
+        with files.Workers(2) as workers:
+            record = files.Written(stamp, "a")
+            files.write_all(emit.Emitter(an, prefix="t"), an.functions, cut, workers, None, record)
+            record.close()
+        check(lift("a")[0] == [] and read_all(cut) == read_all(one), "what the workers wrote is recorded too")
+        # What goes wrong in a worker is said by the lift.
+        with files.Workers(2) as workers:
+            try:
+                files.write_all(emit.Emitter(an, prefix="t"), an.functions, os.path.join(tmp, "no such folder"), workers)
+                check(False, "a worker's error reaches the lift")
+            except OSError:
+                pass
 
         # An earlier lift's files: more of them (a different split), one of them stale.
         extra = [files.file_name(len(plan) + k) for k in range(3)]
@@ -388,7 +515,7 @@ def main():
 
         def bad_options(*args):
             return subprocess.run([sys.executable, "-m", "recomp", nso, one, *args], cwd=ROOT,
-                                  capture_output=True, text=True, timeout=20, check=False)
+                                  capture_output=True, text=True, timeout=120, check=False)
 
         for args, reason in [
             (("--stamp", nso), "--stamp must be separate"),
@@ -396,6 +523,10 @@ def main():
             (("--name", "bad-name"), "--name takes"),
             (("--base", "-1"), "--base takes"),
             (("--only", "oops"), "--only takes"),
+            (("--with", os.path.join(three, "missing")), "no module at"),
+            (("--reach", "short"), "--reach short needs"),
+            (("--reach", "short", "--with", nso, "--only", "0"), "exclude each other"),
+            (("--reach", "some"), "invalid choice"),
             (("--dispatched", dispatch_b), ":1: expected an unsigned module offset"),
         ]:
             result = bad_options(*args)

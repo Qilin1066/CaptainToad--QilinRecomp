@@ -1,7 +1,7 @@
 # Third-party sources the post-processing passes are built from: fetched, pinned by
 # commit and SHA-256, never copied into the repository. CMake fetches them when it
 # configures (the SMAA tables and FSR's constants are compiled into the host layer);
-# tools/build_shaders.py fetches them to rebuild src/post_shaders.inc.
+# tools/gpu/gen_host_shaders.py rebuilds src/post_shaders.inc from them.
 # sha256  path  url
 4db53d92ef0b45661f8450303589ffabce93c352cae4282a6f32dd2b80efbeb9 smaa/SMAA.hlsl https://raw.githubusercontent.com/iryoku/smaa/71c806a838bdd7d517df19192a20f0c61b3ca29d/SMAA.hlsl
 1933bf43ce86ba71f7ed5f0fa94b148610c634dc3395b9bc67a817d51ee73af2 smaa/AreaTex.h https://raw.githubusercontent.com/iryoku/smaa/71c806a838bdd7d517df19192a20f0c61b3ca29d/Textures/AreaTex.h

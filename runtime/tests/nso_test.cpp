@@ -47,9 +47,87 @@ void check_long_match(size_t offset, size_t match) {
     check(exact && decoded.back() == '!', "lz4: repeated matches and trailing literals keep their exact bytes");
 }
 
+// The block format's own rules, a byte at a time: what the reader must take, refuse and write.
+bool plain_lz4(const std::vector<uint8_t>& in, std::vector<uint8_t>& out, size_t size) {
+    out.clear();
+    size_t at = 0;
+    const auto more = [&](size_t& length) {
+        if (length != 15) return true;
+        for (uint8_t b = 255; b == 255; length += b) {
+            if (at == in.size()) return false;
+            b = in[at++];
+        }
+        return true;
+    };
+    while (at < in.size()) {
+        const uint8_t token = in[at++];
+        size_t literals = token >> 4, match = token & 15;
+        if (!more(literals)) return false;
+        for (; literals; --literals) {
+            if (at == in.size() || out.size() == size) return false;
+            out.push_back(in[at++]);
+        }
+        if (at == in.size()) break;
+        if (in.size() - at < 2) return false;
+        const size_t back = in[at] + in[at + 1] * 256u;
+        at += 2;
+        if (!more(match) || !back || back > out.size()) return false;
+        for (match += 4; match; --match) {
+            if (out.size() == size) return false;
+            out.push_back(out[out.size() - back]);
+        }
+    }
+    return out.size() == size;
+}
+
+// Valid blocks at random, then the same with bytes changed or cut off: the same answer and the same bytes as above, and
+// nothing written outside the output.
+void random_blocks() {
+    uint32_t seed = 20261225;
+    const auto next = [&](uint32_t below) {
+        seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5;
+        return seed % below;
+    };
+    int wrong = 0, taken = 0, refused = 0;
+    for (int round = 0; round < 20000; ++round) {
+        std::vector<uint8_t> block;
+        size_t size = 0;
+        const auto extend = [&](size_t length) {
+            if (length < 15) return;
+            for (length -= 15; length >= 255; length -= 255) block.push_back(255);
+            block.push_back(uint8_t(length));
+        };
+        for (uint32_t sequences = next(6), k = 0; k <= sequences; ++k) {
+            const bool last = k == sequences;
+            const size_t literals = (size ? 0 : 1) + (next(8) ? next(20) : next(600));
+            const size_t match = last ? 0 : next(8) ? next(24) : next(700);
+            block.push_back(uint8_t(std::min<size_t>(literals, 15) << 4 | std::min<size_t>(match, 15)));
+            extend(literals);
+            for (size_t n = 0; n < literals; ++n) block.push_back(uint8_t(next(256)));
+            size += literals;
+            if (last) break;
+            const uint32_t back = 1 + next(uint32_t(next(2) ? std::min<size_t>(size, 9) : size));
+            block.push_back(uint8_t(back)), block.push_back(uint8_t(back >> 8));
+            extend(match);
+            size += match + 4;
+        }
+        if (round % 4 == 1) block[next(uint32_t(block.size()))] = uint8_t(next(256));
+        if (round % 4 == 2) block.resize(next(uint32_t(block.size())));
+        if (round % 4 == 3) size += next(2) ? 1 : size_t(0) - 1;
+        std::vector<uint8_t> expected, got(size + 32, 0xA5);
+        const bool valid = plain_lz4(block, expected, size);
+        const bool ok = nx::nso::lz4_block(block, std::span(got).subspan(16, size));
+        wrong += ok != valid || (ok && !std::equal(expected.begin(), expected.end(), got.begin() + 16));
+        for (size_t k = 0; k < 16; ++k) wrong += got[k] != 0xA5 || got[size + 16 + k] != 0xA5;
+        (valid ? taken : refused)++;
+    }
+    check(!wrong && taken > 5000 && refused > 5000, "lz4: random blocks, whole and damaged, as a plain reader has them");
+}
+
 }  // namespace
 
 int main() {
+    random_blocks();
     using namespace nx::nso;
     const nx::Symbol first{"first", 4, 4, 2, 1, 0};
     const std::array symbols = {
@@ -81,6 +159,14 @@ int main() {
     relocation.type = nx::R_AARCH64_RELATIVE;
     relocation.offset = 0xfc;
     check(nx::detail::check_module_tables(info, 0x100) != nullptr, "relocation storage must fit inside the mapped module");
+    relocation.offset = 0x80;
+    std::array<uint32_t, 2> left_out{4, 28};
+    info.left_out = left_out.data(), info.left_out_count = left_out.size();
+    check(!nx::detail::check_module_tables(info, 0x100), "a list of functions left out is accepted");
+    for (const std::array<uint32_t, 2> wrong : {std::array<uint32_t, 2>{28, 4}, {4, 4}, {4, 32}, {4, 6}}) {
+        left_out = wrong;
+        check(nx::detail::check_module_tables(info, 0x100) != nullptr, "one out of order, twice, past the text or inside an instruction is not");
+    }
     // "abcd" as literals, then a match of 8 at offset 4 (overlapping), then "!!!!!" as the last literals.
     const std::vector<uint8_t> block = {0x44, 'a', 'b', 'c', 'd', 0x04, 0x00, 0x50, '!', '!', '!', '!', '!'};
     std::vector<uint8_t> out(17);
@@ -125,6 +211,13 @@ int main() {
     for (uint8_t b : {'r', 'o', 'r', 'o', 'd', 'a', 't', 'a'}) file.push_back(b);
     Header h;
     check(parse_header(file, h) && h.text.compressed && !h.ro.compressed && h.bss_size == 0x100, "nso: header");
+    check(!h.text.hashed && !h.ro.hashed && !h.data.hashed, "nso: no hashes promised");
+    std::vector<uint8_t> with_hashes(file);
+    put32(with_hashes, 0xC, 1 | 1 << 4), with_hashes[0xC0] = 7, with_hashes[0xDF] = 9, with_hashes[0xE0] = 1;
+    Header hashed;
+    check(parse_header(with_hashes, hashed) && !hashed.text.hashed && hashed.ro.hashed && !hashed.data.hashed &&
+              hashed.ro.hash.front() == 7 && hashed.ro.hash.back() == 9 && hashed.data.hash.front() == 1,
+          "nso: each segment's own hash");
     nx::ModuleInfo known{};
     known.text_size = 17;
     known.ro = 0x1000;

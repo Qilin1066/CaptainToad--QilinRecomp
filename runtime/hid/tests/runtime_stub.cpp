@@ -24,6 +24,10 @@ std::vector<Call>& calls() {
     static std::vector<Call> c;
     return c;
 }
+uint64_t& tick() {
+    static uint64_t t = 0;
+    return t;
+}
 }  // namespace stub
 
 namespace nx {
@@ -46,6 +50,7 @@ uint64_t hle_address(const char* name) {
 uint64_t hle_address_or(const char* name, HleFn) { return hle_address(name); }
 const char* hle_current_name() { return ""; }
 uint64_t find_symbol(const char*) { return 0; }
+uint64_t system_tick() { return stub::tick(); }
 
 void call(CPU& c, uint64_t target) {
     auto it = stub::thunks().find(target);

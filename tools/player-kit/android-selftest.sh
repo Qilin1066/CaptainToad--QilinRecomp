@@ -12,19 +12,21 @@ pkg=$(adb shell pm list packages | tr -d '\r' | sed -n 's/^package://p' | { grep
 activity=$(adb shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$pkg" | tr -d '\r' | tail -1)
 echo "Self-test of $pkg ($activity)"
 # (An earlier run's result must not be taken for this one's.)
-adb shell run-as "$pkg" rm -f files/device-build.log || true
+adb shell run-as "$pkg" sh -c "'rm -f files/device-build.log*'" || true
+# (device-build.log.N: what a program that is still at work has said)
+read_log() { adb shell run-as "$pkg" sh -c "'cat files/device-build.log*'" 2>/dev/null | tr -d '\r' || true; }
 adb logcat -c || true
 adb shell am start -n "$activity" --ez qilin.selftest true
 log=
 for _ in $(seq 1 360); do
     sleep 10
-    log=$(adb shell run-as "$pkg" cat files/device-build.log 2>/dev/null | tr -d '\r' || true)
+    log=$(read_log)
     grep -q 'SELFTEST ' <<< "$log" && break
     # The app gone (a crash at its start, say): it will never answer. Asked twice, as it may be being started.
     if [ -z "$(adb shell pidof "$pkg" | tr -d '\r')" ]; then
         sleep 5
         if [ -z "$(adb shell pidof "$pkg" | tr -d '\r')" ]; then
-            log=$(adb shell run-as "$pkg" cat files/device-build.log 2>/dev/null | tr -d '\r' || true)
+            log=$(read_log)
             grep -q 'SELFTEST ' <<< "$log" || echo "The app ended without a result" >&2
             break
         fi

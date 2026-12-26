@@ -4,12 +4,15 @@
 // Nothing here is a real key or a byte of the game: the title IDs and the
 // 1.3.0 build ID are only the identifiers identify checks.
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <random>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -19,6 +22,7 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "run.hpp"
+#include "sha256.hpp"
 #include "switch_fs.hpp"
 
 namespace fs = std::filesystem;
@@ -127,6 +131,41 @@ Bytes make_pfs0(const std::vector<std::pair<std::string, Bytes>>& files) {
     return out;
 }
 
+// A game card's partition: a PFS0 with 0x40-byte entries (the hashes left zero: they aren't read).
+Bytes make_hfs0(const std::vector<std::pair<std::string, Bytes>>& files) {
+    Bytes names, entries, data;
+    for (const auto& [name, blob] : files) {
+        const size_t e = entries.size();
+        entries.resize(e + 0x40);
+        put64(entries, e, data.size());
+        put64(entries, e + 8, blob.size());
+        put32(entries, e + 16, static_cast<uint32_t>(names.size()));
+        names.insert(names.end(), name.begin(), name.end());
+        names.push_back(0);
+        data.insert(data.end(), blob.begin(), blob.end());
+    }
+    pad_to(names, 0x20);
+    Bytes out = text("HFS0");
+    put32(out, 4, static_cast<uint32_t>(files.size()));
+    put32(out, 8, static_cast<uint32_t>(names.size()));
+    put32(out, 12, 0);
+    for (const Bytes* part : {&entries, &names, &data}) out.insert(out.end(), part->begin(), part->end());
+    return out;
+}
+
+// A card's image: the header, then the partitions, of which `secure` holds the NCAs.
+Bytes make_xci(const std::vector<std::pair<std::string, Bytes>>& secure, bool key_area) {
+    Bytes out(key_area ? 0x1000 : 0);
+    const size_t start = out.size();
+    out.resize(start + 0xF000);
+    std::memcpy(out.data() + start + 0x100, "HEAD", 4);
+    put64(out, start + 0x130, 0xF000);
+    const Bytes root = make_hfs0({{"update", make_hfs0({})}, {"normal", make_hfs0({})}, {"secure", make_hfs0(secure)}});
+    put64(out, start + 0x138, 0x200);
+    out.insert(out.end(), root.begin(), root.end());
+    return out;
+}
+
 // A RomFS: root with files[0..] at the top and in folder "d" those whose name starts "d/".
 Bytes make_romfs(const std::vector<std::pair<std::string, Bytes>>& files) {
     Bytes dirs, fmeta, data;
@@ -197,6 +236,25 @@ Bytes make_cnmt(uint64_t tid, uint32_t version, uint8_t type, uint64_t app_id) {
     put16(b, 0x10, 0);
     put64(b, 0x20, app_id);
     return b;
+}
+
+// The same naming its contents, by their files' names (32 hex digits).
+Bytes make_cnmt_of(uint64_t tid, uint32_t version, uint8_t type, uint64_t app_id, const std::vector<std::string>& ids) {
+    Bytes b = make_cnmt(tid, version, type, app_id);
+    put16(b, 0x10, static_cast<uint16_t>(ids.size()));
+    for (const std::string& id : ids) {
+        const size_t at = b.size();
+        b.resize(at + 0x38);
+        const Bytes raw = from_hex(id);
+        std::memcpy(b.data() + at + 0x20, raw.data(), 16);
+    }
+    return b;
+}
+// The n-th content's size and hash.
+void record_content(Bytes& cnmt, size_t n, const Bytes& nca, const std::array<uint8_t, 32>& hash) {
+    const size_t at = 0x30 + n * 0x38;
+    std::memcpy(cnmt.data() + at, hash.data(), 32);
+    put32(cnmt, at + 0x30, static_cast<uint32_t>(nca.size()));
 }
 
 struct TestKeys {
@@ -341,6 +399,23 @@ void test_aes() {
     crypto::ctr_crypt(crypto::Aes128(std::span<const uint8_t, 16>(ck.data(), 16)), counter, data);
     check(data == from_hex("874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff"), "AES-128-CTR SP 800-38A");
 
+    // The processor's instructions and the tables give the same, over every length near a batch, and across the
+    // counter's carries (32, 64 and 128 bits).
+    for (const char* start : {"f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", "000000000000000000000000fffffffd", "0000000000000000fffffffffffffffe",
+                              "fffffffffffffffffffffffffffffffa"}) {
+        const Bytes first = from_hex(start);
+        std::memcpy(counter.data(), first.data(), 16);
+        const crypto::Aes128 both(std::span<const uint8_t, 16>(ck.data(), 16));
+        bool same = true;
+        for (size_t n = 0; n < 420; n += n < 40 ? 1 : 13) {
+            Bytes fast = pattern(n, 77), tables = fast;
+            crypto::ctr_crypt(both, counter, fast);
+            crypto::ctr_crypt_tables(both, counter, tables);
+            same &= fast == tables;
+        }
+        check(same, std::string("AES-128-CTR: instructions and tables agree from ") + start);
+    }
+
     // IEEE 1619 XTS vector 1 (zero keys, sector 0: the same tweak either byte order).
     Bytes xts(32, 0);
     const Bytes zero_key(32, 0);
@@ -385,6 +460,7 @@ struct GameSet {
     fs::path folder;
     Bytes base_romfs, update_romfs, aoc_romfs;
     Bytes update_main;
+    Bytes base_program, update_program, aoc_data, ticket;  // the NCAs, for other containers
 };
 
 // The base game, its 1.3.0 update (title key in a ticket, RomFS as a BKTR
@@ -403,6 +479,7 @@ GameSet make_game(const TestKeys& keys, const fs::path& folder, bool with_update
                                         {{1, 3, base_exefs, 0, base_exefs.size(), 0x0102030405060708ull, {}, {}},
                                          {0, 3, base_romfs_section, 0x200, g.base_romfs.size(), 0x1112131415161718ull, {}, {}}},
                                         base_key, std::nullopt);
+    g.base_program = base_program;
     const Bytes base_meta_pfs = make_pfs0({{"Application_01009bf0072d4000.cnmt", make_cnmt(kBaseTitleId, 0, 0x80, 0)}});
     const Bytes base_meta = make_nca(keys, nsp::ContentType::Meta, kBaseTitleId, {{1, 3, base_meta_pfs, 0, base_meta_pfs.size(), 7, {}, {}}}, key16(21),
                                      std::nullopt);
@@ -482,6 +559,7 @@ GameSet make_game(const TestKeys& keys, const fs::path& folder, bool with_update
         nsp::Key16 enc_title_key = title_key;
         crypto::Aes128(std::span<const uint8_t, 16>(keys.titlekek.data(), 16)).encrypt_ecb(enc_title_key);
         std::vector<std::pair<std::string, Bytes>> files{{"cc.nca", update_program}, {"dd.cnmt.nca", update_meta}};
+        g.update_program = update_program, g.ticket = make_ticket(rights, enc_title_key);
         if (with_ticket) files.emplace_back("01009bf0072d48000000000000000003.tik", make_ticket(rights, enc_title_key));
         fs::create_directories(folder / "update");
         write_file(folder / "update" / "Captain Toad [01009BF0072D4800][v196608].nsp", make_pfs0(files));
@@ -491,6 +569,7 @@ GameSet make_game(const TestKeys& keys, const fs::path& folder, bool with_update
     g.aoc_romfs = make_romfs({{"Stage.txt", text("bonus")}});
     const Bytes aoc_data = make_nca(keys, nsp::ContentType::Data, kBaseTitleId + 0x1001, {{0, 3, g.aoc_romfs, 0, g.aoc_romfs.size(), 11, {}, {}}},
                                     key16(40), std::nullopt);
+    g.aoc_data = aoc_data;
     const Bytes aoc_meta_pfs = make_pfs0({{"AddOnContent_01009bf0072d5001.cnmt", make_cnmt(kBaseTitleId + 0x1001, 65536, 0x82, kBaseTitleId)}});
     const Bytes aoc_meta = make_nca(keys, nsp::ContentType::Meta, kBaseTitleId + 0x1001, {{1, 3, aoc_meta_pfs, 0, aoc_meta_pfs.size(), 12, {}, {}}},
                                     key16(41), std::nullopt);
@@ -551,6 +630,28 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
     check(i.code == 0 && i.ok && i.version == "1.3.0" && i.message.find("1 add-on") != std::string::npos, "identify NSPs: " + i.message);
     check(to_json(i).starts_with("{\"ok\": true, \"title\": \"Captain Toad: Treasure Tracker\""), "identify JSON");
     check(identify(folder, "Another Game (USA)", {}).code == 2, "an unknown --build");
+#if defined(_WIN32)
+    // A file beside them whose name is no text (half a UTF-16 pair): it cost the player the whole folder.
+    const fs::path no_text = folder / std::wstring{L'x', wchar_t(0xD800)};
+    write_file(no_text, text("x"));
+    check(fs::exists(no_text) && identify(folder, kBuildName, {}).ok, "a file whose name is no text beside the dumps");
+    fs::remove(no_text);
+#endif
+    // The same keys as Notepad's "Unicode" writes them.
+    Bytes wide = {0xFF, 0xFE};
+    for (const char c : keys.file_text()) wide.push_back(static_cast<uint8_t>(c)), wide.push_back(0);
+    write_file(folder / "keys" / "prod.keys", wide);
+    check(identify(folder, kBuildName, {}).ok, "prod.keys in UTF-16");
+#if !defined(_WIN32) && !defined(__APPLE__)
+    // Kept by an emulator installed as a Flatpak.
+    fs::remove(folder / "keys" / "prod.keys");
+    const fs::path flatpak = tmp / "nowhere" / ".var" / "app" / "org.ryujinx.Ryujinx" / "config" / "Ryujinx" / "system";
+    fs::create_directories(flatpak);
+    write_file(flatpak / "prod.keys", text(keys.file_text()));
+    check(identify(folder, kBuildName, {}).ok, "prod.keys with a Flatpak's emulator");
+    fs::remove(flatpak / "prod.keys");
+#endif
+    write_file(folder / "keys" / "prod.keys", text(keys.file_text()));
 
     const fs::path out = tmp / "work" / "game";
     std::string error;
@@ -615,8 +716,9 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
     i = identify(folder, kBuildName, named);
     check(i.code == 2 && i.message.find("--keys") != std::string::npos, "--keys without prod.keys: " + i.message);
 
-    // An extraction that stops part way (here an add-on whose data isn't in its NSP, found after the ExeFS and the
-    // RomFS are written) says why and leaves nothing of itself behind in the work folder.
+    // An extraction that stops part way (here an add-on whose data is damaged, found after the ExeFS and the
+    // RomFS are written) says why and leaves nothing of itself behind in the work folder. (One whose data isn't in its
+    // NSP at all is left out from the start, with a note.)
     {
         const GameSet broken = make_game(keys, tmp / "broken");
         write_file(broken.folder / "prod.keys", text(keys.file_text()));
@@ -624,14 +726,61 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
         const Bytes meta = make_nca(keys, nsp::ContentType::Meta, kBaseTitleId + 0x1001, {{1, 3, meta_pfs, 0, meta_pfs.size(), 12, {}, {}}},
                                     key16(41), std::nullopt);
         write_file(broken.folder / "DLC.nsp", make_pfs0({{"ff.cnmt.nca", meta}}));
+        i = identify(broken.folder, kBuildName, {});
+        check(i.ok && i.message.find("DLC.nsp (it holds no add-on data) is left out") != std::string::npos, "an add-on without its data: " + i.message);
+        const Bytes damaged = make_nca(keys, nsp::ContentType::Data, kBaseTitleId + 0x1001, {{0, 3, pattern(0x400, 60), 0, 0x400, 11, {}, {}}},
+                                       key16(42), std::nullopt);
+        write_file(broken.folder / "DLC.nsp", make_pfs0({{"ee.nca", damaged}, {"ff.cnmt.nca", meta}}));
         const fs::path broken_out = tmp / "work-broken" / "game";
         error.clear();
         code = extract(broken.folder, broken_out, {}, [](const std::string&) {}, error);
-        check(code == 2 && error.find("add-on") != std::string::npos, "a failed extract says why: " + error);
+        check(code == 2 && error.find("RomFS header") != std::string::npos, "a failed extract says why: " + error);
         check(!fs::exists(broken_out / "extract.part") && !fs::exists(broken_out / "layout.txt") &&
                   !fs::exists(broken_out / "extract-stamp.txt"),
               "a failed extract leaves no extract.part, layout.txt or stamp");
     }
+
+    // A work folder so deep that the game's files lie past the 260 characters which Windows opens otherwise.
+    {
+        fs::path deep = fs::absolute(tmp);
+        while (deep.native().size() < 190) deep /= "a folder with a long name";
+        deep /= std::string(235 - std::min<size_t>(deep.native().size() + 1, 234), 'x');
+        error.clear();
+        code = extract(folder, deep, {}, [](const std::string&) {}, error);
+        check(code == 0, "extract into a deep folder: " + error);
+        const fs::path far = qilin::deep_path(deep);
+        check((far / "romfs" / "d" / "b.bin").native().size() > 250 && read_file(far / "romfs" / "d" / "b.bin") == pattern(3000, 5) &&
+                  !fs::exists(far / "extract.part"),
+              "a deep folder's RomFS is all there");
+        const auto deep_layout = read_layout(deep, error);
+        check(deep_layout && deep_layout->romfs == deep / "romfs", "a deep folder's layout.txt names it as it was given: " + error);
+        fs::remove_all(qilin::deep_path(tmp / "a folder with a long name", 260));
+    }
+#if !defined(_WIN32)
+    // A folder the system keeps back isn't one without files. (Not as root, who may look into all of them.)
+    {
+        const fs::path kept = tmp / "kept back";
+        fs::create_directories(kept);
+        fs::permissions(kept, fs::perms::none);
+        std::error_code ec;
+        if (const fs::directory_iterator list(kept, ec); ec) {
+            i = identify(kept, kBuildName, {});
+            check(i.code == 2 && i.message.find("Can't look into") == 0 && i.message.find("didn't allow it") != std::string::npos,
+                  "a folder without the right to read it: " + i.message);
+        }
+        fs::permissions(kept, fs::perms::owner_all);
+    }
+#endif
+
+#if !defined(_WIN32)
+    // A program that no longer may be started: a drive mounted noexec, or an archive program that dropped the right.
+    {
+        const fs::path program = tmp / "no right to start";
+        write_file(program, text("#!/bin/sh\n"));
+        std::string why;
+        check(run_program(program, {}, why) == -1 && why.find("allow it") != std::string::npos, "a program without the right to start: " + why);
+    }
+#endif
 
     // The update missing: exit 3. Its ticket missing (no title.keys): exit 2.
     const GameSet only_base = make_game(keys, tmp / "base-only", false);
@@ -658,6 +807,8 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
     const fs::path ex = tmp / "extracted";
     write_file(ex / "exefs" / "main", fake_nso(kMainBuildId));
     write_file(ex / "exefs" / "sdk", Bytes(16, 1));
+    fs::create_directories(ex / "romfs");
+    check(identify(ex, "", {}).code == 3 && identify(ex, "", {}).message.find("empty") != std::string::npos, "an empty romfs folder is said");
     write_file(ex / "romfs" / "a.txt", text("x"));
     write_file(ex / "aoc" / "01009BF0072D5002" / "romfs" / "b.txt", text("y"));
     i = identify(ex, kBuildName, {});
@@ -667,6 +818,11 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
     check(code == 0 && l2 && fs::equivalent(l2->exefs, ex / "exefs") && l2->aoc.size() == 1, "an extracted folder's layout.txt names it");
     i = identify(ex / "exefs" / "", kBuildName, {});
     check(i.ok && i.message.find("1 add-on content pack") != std::string::npos, "an ExeFS folder uses its sibling RomFS and add-on content");
+#if defined(_WIN32)
+    // As the launcher names a folder very deep in others: the RomFS beside it is found, not looked for in another folder.
+    i = identify(fs::path(L"\\\\?\\" + fs::absolute(ex / "exefs").make_preferred().native()), kBuildName, {});
+    check(i.ok, "an exefs folder in the long form: " + i.message);
+#endif
     write_file(ex / "exefs" / "main", fake_nso("f87603933acaa161726e465373dd020c"));
     i = identify(ex, kBuildName, {});
     check(i.code == 3 && i.message.find("1.3.0") != std::string::npos, "the base game's ExeFS: exit 3: " + i.message);
@@ -701,6 +857,32 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
               i.message.find("update copy") != std::string::npos && i.message.find("v196608") != std::string::npos,
           "a collection with two matching builds asks for a specific folder");
 
+    // The missing one lies there compressed or in an archive, in the folder or in one of it: said, not only that it is missing.
+    {
+        const GameSet set = make_game(keys, tmp / "packed-from");
+        const fs::path packed = tmp / "packed";
+        write_file(packed / "prod.keys", text(keys.file_text()));
+        write_file(packed / "update" / "Update [1.3.0].nsz", Bytes{1});
+        i = identify(packed, kBuildName, {});
+        check(i.code == 2 && i.message.find("no NSP or XCI") != std::string::npos && i.message.find("Update [1.3.0].nsz is compressed") != std::string::npos,
+              "only a compressed file: " + i.message);
+        fs::rename(packed / "update", packed / "Update.zip");  // (a folder of that name isn't an archive)
+        check(identify(packed, kBuildName, {}).message.find("archive") == std::string::npos, "a folder named .zip is a folder");
+        fs::remove_all(packed / "Update.zip");
+        write_file(packed / "Game and update.7z", Bytes{1});
+        i = identify(packed, kBuildName, {});
+        check(i.message.find("Game and update.7z is an archive") != std::string::npos, "only an archive: " + i.message);
+        fs::remove(packed / "Game and update.7z");
+        fs::copy(set.folder, packed, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+        i = identify(packed, kBuildName, {});
+        check(i.ok, "the whole set beside it: " + i.message);
+        fs::remove_all(packed / "update");
+        write_file(packed / "Update.nsz", Bytes{1});
+        i = identify(packed, kBuildName, {});
+        check(i.code == 3 && i.message.find("not its 1.3.0 update") != std::string::npos && i.message.find("Update.nsz is compressed") != std::string::npos,
+              "the game with its update compressed: " + i.message);
+    }
+
     // Another game's NSP: named by its title ID and version, exit 3.
     {
         const fs::path other = tmp / "other-game";
@@ -724,13 +906,154 @@ void test_identify_extract(const TestKeys& keys, const fs::path& tmp) {
     i = identify(tmp / "cart" / "Game.xci", kBuildName, {});
     check(i.code == 2 && i.message.find("(XCI)") != std::string::npos, "an XCI chosen: exit 2: " + i.message);
     i = identify(tmp / "cart", kBuildName, {});
-    check(i.code == 2 && i.message.find("cartridge image (XCI)") != std::string::npos, "a folder of XCI: exit 2: " + i.message);
+    check(i.code == 2 && i.message.find("prod.keys") != std::string::npos, "a folder with a damaged XCI: exit 2: " + i.message);
     check(identify(tmp / "missing", kBuildName, {}).code == 2, "missing: exit 2");
     fs::create_directories(tmp / "empty");
     check(identify(tmp / "empty", kBuildName, {}).code == 2, "an empty folder: exit 2");
 }
 
+// A cartridge's image in the game's place, and one container with the game, its update and add-on content.
+void test_cards(const TestKeys& keys, const fs::path& tmp) {
+    const GameSet g = make_game(keys, tmp / "from");
+    const auto meta_nca = [&](const Bytes& cnmt, uint64_t tid, uint32_t seed) {
+        const Bytes pfs = make_pfs0({{"it.cnmt", cnmt}});
+        return make_nca(keys, nsp::ContentType::Meta, tid, {{1, 3, pfs, 0, pfs.size(), seed, {}, {}}}, key16(seed), std::nullopt);
+    };
+    const std::string base_id = nsp::hex(pattern(16, 70)), update_id = nsp::hex(pattern(16, 71)), aoc_id = nsp::hex(pattern(16, 72));
+    const std::vector<std::pair<std::string, Bytes>> card{
+        {base_id + ".nca", g.base_program},
+        {"m0.cnmt.nca", meta_nca(make_cnmt_of(kBaseTitleId, 0, 0x80, 0, {base_id}), kBaseTitleId, 80)}};
+    std::string error;
+    const auto extracted_right = [&](const fs::path& folder, const char* what) {
+        write_file(folder / "prod.keys", text(keys.file_text()));
+        const Identity i = identify(folder, kBuildName, {});
+        check(i.ok && i.message.find("1 add-on") != std::string::npos, std::string(what) + ": " + i.message);
+        const fs::path out = tmp / "card-work" / folder.filename();
+        const int code = extract(folder, out, {}, [](const std::string&) {}, error);
+        check(code == 0 && read_file(out / "exefs" / "main") == g.update_main && read_file(out / "romfs" / "c.dat") == pattern(5000, 7) &&
+                  read_file(out / "romfs" / "d" / "b.bin") == pattern(3000, 5) &&
+                  read_file(out / "aoc" / "01009BF0072D5001" / "Stage.txt") == text("bonus"),
+              std::string(what) + ", extracted: " + error);
+    };
+    for (const bool key_area : {false, true}) {
+        const fs::path folder = tmp / (key_area ? "card-full" : "card");
+        write_file(folder / "Game.xci", make_xci(card, key_area));
+        fs::copy(g.folder / "update", folder / "update", fs::copy_options::recursive);
+        fs::copy_file(g.folder / "DLC.nsp", folder / "DLC.nsp");
+        extracted_right(folder, key_area ? "a card image with its key area" : "a card image");
+        if (key_area) continue;
+        const Bytes whole = make_xci(card, false);
+        write_file(folder / "Game.xci", Bytes(whole.begin(), whole.begin() + 0xF100));
+        const Identity cut = identify(folder, kBuildName, {});
+        check(cut.code == 2 && cut.message.find("Game.xci") != std::string::npos, "a card image cut short is named: " + cut.message);
+    }
+    // The build's room after the extraction's, asked for before the first gigabyte is written; none for a game extracted already.
+    {
+        const fs::path out = tmp / "card-work" / "card-full";
+        Options wants;
+        wants.room = uint64_t(1) << 60;
+        check(extract(tmp / "card-full", out, wants, [](const std::string&) {}, error) == 0, "an update's build finds the game extracted: " + error);
+        const fs::path fresh = tmp / "card-work" / "no-room";
+        const int code = extract(tmp / "card-full", fresh, wants, [](const std::string&) {}, error);
+        check(code == 2 && error.find("the build after it") != std::string::npos && !fs::exists(fresh / "extract.part") && !fs::exists(fresh / "romfs"),
+              "no room for the build is said before extracting: " + error);
+    }
+    // The update's program as its record says, then not.
+    for (const bool right : {true, false}) {
+        const fs::path folder = tmp / (right ? "whole" : "changed");
+        write_file(folder / "prod.keys", text(keys.file_text()));
+        write_file(folder / "Game.xci", make_xci(card, false));
+        Bytes record = make_cnmt_of(kUpdateTitleId, kUpdateVersion, 0x81, kBaseTitleId, {update_id});
+        auto hash = nx::gpu::sha256(g.update_program);
+        hash[5] = static_cast<uint8_t>(hash[5] ^ (right ? 0 : 1));
+        record_content(record, 0, g.update_program, hash);
+        write_file(folder / "Update.nsp", make_pfs0({{update_id + ".nca", g.update_program},
+                                                      {"m.cnmt.nca", meta_nca(record, kUpdateTitleId, 83)},
+                                                      {"01009bf0072d48000000000000000003.tik", g.ticket}}));
+        size_t notes = 0;
+        const int code = extract(folder, tmp / "check-work" / folder.filename(), {},
+                                 [&](const std::string& s) { notes += s.starts_with("Note: Update.nsp"); }, error);
+        check(code == 0 && notes == (right ? 0u : 1u), std::string("a dump against its own record, ") + (right ? "whole" : "changed") + ": " + error);
+    }
+    auto all = card;
+    all.insert(all.begin(), {update_id + ".nca", g.update_program});  // (in no order: the metas say whose is whose)
+    all.push_back({"m1.cnmt.nca", meta_nca(make_cnmt_of(kUpdateTitleId, kUpdateVersion, 0x81, kBaseTitleId, {update_id}), kUpdateTitleId, 81)});
+    all.push_back({aoc_id + ".nca", g.aoc_data});
+    all.push_back({"m2.cnmt.nca", meta_nca(make_cnmt_of(kBaseTitleId + 0x1001, 65536, 0x82, kBaseTitleId, {aoc_id}), kBaseTitleId + 0x1001, 82)});
+    all.push_back({"01009bf0072d48000000000000000003.tik", g.ticket});
+    write_file(tmp / "one-nsp" / "All.nsp", make_pfs0(all));
+    extracted_right(tmp / "one-nsp", "the game, its update and add-on content in one NSP");
+    write_file(tmp / "one-card" / "All.xci", make_xci(all, false));
+    extracted_right(tmp / "one-card", "the same on a card");
+    // In pieces, as a dumping tool leaves them on a FAT32 card: a folder of 00, 01 ... or .xc0, .xc1 ...
+    const Bytes one = make_xci(all, false);
+    const size_t third = one.size() / 3 + 1;
+    for (const bool in_folder : {true, false}) {
+        const fs::path folder = tmp / (in_folder ? "pieces-folder" : "pieces");
+        for (size_t n = 0; n < 3; ++n) {
+            const fs::path piece = in_folder ? folder / "All.xci" / ("0" + std::to_string(n)) : folder / ("All.xc" + std::to_string(n));
+            write_file(piece, Bytes(one.begin() + static_cast<std::ptrdiff_t>(n * third),
+                                    one.begin() + static_cast<std::ptrdiff_t>(std::min(one.size(), (n + 1) * third))));
+        }
+        extracted_right(folder, in_folder ? "a dump in pieces in a folder" : "a dump in pieces beside each other");
+        fs::remove(in_folder ? folder / "All.xci" / "02" : folder / "All.xc2");
+        const Identity cut = identify(folder, kBuildName, {});
+        check(cut.code == 2 && cut.message.find(in_folder ? "All.xci" : "All.xc0") != std::string::npos,
+              "a dump in pieces without its last one is named: " + cut.message);
+    }
+    const Identity inside = identify(tmp / "pieces-folder" / "All.xci", kBuildName, {});
+    check(inside.code == 2 && inside.message.find("folder that holds it") != std::string::npos, "the folder of the pieces itself: " + inside.message);
+}
+
+void test_lift_reach(const fs::path& tmp) {
+    const fs::path game = tmp / "reach";
+    fs::create_directories(game);
+    check(toad::lift_reach(game, "") == "full" && toad::lift_reach(game, "full") == "full", "lift: all of the code unless asked otherwise");
+    check(toad::lift_reach(game, "short") == "short", "lift: short when asked");
+    check(toad::lift_reach(game, "some").empty() && toad::lift_reach(game, "Short").empty(), "lift: a wrong word is refused");
+    write_file(game / "lift-full.txt", {});
+    check(toad::lift_reach(game, "short") == "full", "lift: full once the game lacked something");
+    check(toad::lift_reach(game, "some").empty(), "lift: a wrong word is refused then too");
+}
+
+// Each way a program or a file fails on a player's computer is said with what to do about it.
+void test_advice() {
+    const auto says = [](const std::string& text, const char* what) { return text.find(what) != std::string::npos; };
+    for (const int code : {2, 3, 5, 8, 14, 23, 32, 126, 193, 206, 216, 225, 226, 1260, 1392, 1455, 4551})
+        check(start_advice(System::Windows, code).size() > 40, "advice for Windows error " + std::to_string(code));
+    check(says(start_advice(System::Windows, 225), "antivirus") && says(start_advice(System::Windows, 4551), "Smart App Control") &&
+              says(start_advice(System::Windows, 206), "C:\\Games "),
+          "Windows: the antivirus program, Smart App Control and a long path");
+    check(says(start_advice(System::Linux, 13), "noexec") && says(start_advice(System::Linux, 8), "processor") &&
+              says(start_advice(System::Linux, 11), "close other programs"),
+          "Linux: a drive no program starts from, another processor, no memory");
+    check(says(start_advice(System::MacOS, 1), "Applications") && says(start_advice(System::MacOS, 86), "download it again") &&
+              says(start_advice(System::MacOS, 35), "close other programs") && start_advice(System::MacOS, 11).empty(),
+          "macOS: its own codes");
+    check(start_advice(System::Windows, 99999).empty() && start_advice(System::Linux, 0).empty(), "no advice for an unknown code");
+    std::string error;
+    const fs::path gone = fs::temp_directory_path() / "qilin test, no such program";
+    check(run_program(gone, {}, error) == -1 && says(error, "Can't start ") && says(error, "Unpack the download again") == (
+#if defined(__APPLE__)
+              false
+#else
+              true
+#endif
+              ), "a program that isn't there: " + error);
+    for (const unsigned long windows : {362ul, 389ul, 396ul, 404ul})
+        check(says(nsp::file_trouble(EINVAL, windows, false), "OneDrive"), "a file in the cloud, Windows error " + std::to_string(windows));
+    check(says(nsp::file_trouble(ENOSPC, 0, true), "full") && says(nsp::file_trouble(EFBIG, 0, true), "FAT32") &&
+              says(nsp::file_trouble(EROFS, 0, true), "only be read") && says(nsp::file_trouble(EIO, 0, false), "error") &&
+              says(nsp::file_trouble(EACCES, 32, false), "another program holds it") &&
+              says(nsp::file_trouble(EACCES, 225, false), "antivirus") && says(nsp::file_trouble(EACCES, 5, true), "didn't allow"),
+          "a file's trouble by its cause");
+    check(nsp::file_trouble(0, 0, false).empty(), "nothing said where nothing is known");
+}
+
 void test_quoting() {
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+    check(toad::free_memory() > (1 << 20), "the memory free now is known");
+#endif
     check(quote_windows_argument(L"plain") == L"plain", "quote: plain");
     check(quote_windows_argument(L"a b") == L"\"a b\"", "quote: space");
     check(quote_windows_argument(L"C:\\dir with space\\") == L"\"C:\\dir with space\\\\\"", "quote: trailing backslash");
@@ -741,9 +1064,9 @@ void test_quoting() {
 }  // namespace
 
 int main() {
-    const fs::path tmp = fs::temp_directory_path() / ("qilin_test_" + std::to_string(std::rand()) + std::to_string(reinterpret_cast<uintptr_t>(&failures) & 0xFFFF));
+    const fs::path tmp = fs::temp_directory_path() / ("qilin_test_" + std::to_string(std::random_device{}()));
     std::error_code ec;
-    fs::remove_all(tmp, ec);
+    fs::remove_all(qilin::deep_path(tmp, 260), ec);
     fs::create_directories(tmp);
     try {
         const TestKeys keys;
@@ -751,11 +1074,14 @@ int main() {
         test_pfs0_romfs();
         test_nca(keys, tmp);
         test_identify_extract(keys, tmp);
+        test_cards(keys, tmp);
+        test_lift_reach(tmp);
+        test_advice();
         test_quoting();
     } catch (const std::exception& e) {
         check(false, std::string("exception: ") + e.what());
     }
-    fs::remove_all(tmp, ec);
+    fs::remove_all(qilin::deep_path(tmp, 260), ec);
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

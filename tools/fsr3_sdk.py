@@ -23,15 +23,20 @@ the Vulkan SDK) checks each module when it's given or on PATH. --pin prints the
 SHA-256 table for the files the passes include, for updating the pins."""
 import argparse
 import hashlib
+import http.client
 import io
 import os
 import platform
 import re
 import shutil
+import socket
+import ssl
 import struct
 import subprocess
 import sys
 import tarfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -184,10 +189,44 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def download(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "fsr3_sdk.py"})
-    with urllib.request.urlopen(req) as r:
+def may_pass(error):
+    """Whether a failed download may work a moment later: a busy server (429, 5xx) or a broken connection."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code == 429 or 500 <= error.code < 600
+    if isinstance(error, urllib.error.URLError):
+        error = error.reason
+    return isinstance(error, (ConnectionError, TimeoutError, socket.gaierror, http.client.HTTPException, ssl.SSLError)) and \
+        not isinstance(error, (ssl.SSLCertVerificationError, http.client.InvalidURL))
+
+
+def second_address(url):
+    """Another server's address of the same pinned file, or None (its SHA-256 is checked all the same)."""
+    part = re.fullmatch(r"https://raw\.githubusercontent\.com/([^/]+/[^/]+)/([^/]+)/(.+)", url)
+    return f"https://cdn.jsdelivr.net/gh/{part[1]}@{part[2]}/{part[3]}" if part else None
+
+
+def read(url):
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "fsr3_sdk.py"}), timeout=60) as r:
         return r.read()
+
+
+def download(url, pauses=(3, 10, 30)):
+    """The bytes at `url`: tried again after each of the pauses (seconds) where the failure may pass, from the
+    third try on at another server that has the same file first."""
+    second = second_address(url)
+    for number, pause in enumerate((*pauses, None)):
+        if number >= 2 and second:
+            try:
+                return read(second)
+            except (OSError, http.client.HTTPException) as error:
+                print(f"{second}: {error}", file=sys.stderr)
+        try:
+            return read(url)
+        except (OSError, http.client.HTTPException) as error:
+            if pause is None or not may_pass(error):
+                raise
+            print(f"{url}: {error}; trying again in {pause} s", file=sys.stderr)
+            time.sleep(pause)
 
 
 def store(path, data):
@@ -249,7 +288,9 @@ def probe(src, rel):
         return False
     try:
         data = download(SDK_RAW + rel)
-    except Exception:
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
         _missing.add(rel)
         return False
     store(src / rel, data)

@@ -12,7 +12,9 @@
 // vkCmdCopyImage when the formats and sizes match, else a blit (or a resolve from a multisampled texture); copies
 // within one image are made in GENERAL layout, and overlapping ones are dropped.
 //
-// A present copies the window texture into one of two images of the renderer's own (the UNORM form of an sRGB
+// A present shows the window texture itself (its UNORM form: the display shows the stored values) where nothing else is
+// needed: the game has two and more, and draws into the one shown only once the next is. A crop, several samples, the
+// progress bar and frame generation take a copy. That goes into one of two images of the renderer's own (the UNORM form of an sRGB
 // format: the display shows the stored values) and hands that to Display::present_image, which keeps it until the
 // next present: the game may draw into its window texture again at once.
 #include <algorithm>
@@ -24,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -36,10 +39,13 @@
 #include "nx/render/present.hpp"
 #include "pipeline_store.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/long_frame.hpp"
 #include "qilin/rt/options.hpp"
 #include "render_internal.hpp"
+#include "recording.hpp"
 #include "replayer.hpp"
 #include "scene_motion.hpp"
+#include "texture_ahead.hpp"
 
 namespace nx::render::detail {
 
@@ -55,9 +61,9 @@ void note(int& count, int limit, const char* format, ...) {
     if (count++ >= limit) return;
     va_list args;
     va_start(args, format);
-    std::fputs("render: ", stderr);
-    std::vfprintf(stderr, format, args);
-    std::fputc('\n', stderr);
+    char text[1024];
+    std::vsnprintf(text, sizeof text, format, args);
+    qilin::host::note("render: %s", text);
     va_end(args);
 }
 
@@ -124,10 +130,32 @@ VkFormatFeatureFlags optimal_features(const qilin::host::Gpu& gpu, VkFormat form
     return format_properties(gpu.physical, format).optimalTilingFeatures;
 }
 
+VkFormat srgb_twin(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R8_UNORM: return VK_FORMAT_R8_SRGB;
+        case VK_FORMAT_R8_SRGB: return VK_FORMAT_R8_UNORM;
+        case VK_FORMAT_R8G8_UNORM: return VK_FORMAT_R8G8_SRGB;
+        case VK_FORMAT_R8G8_SRGB: return VK_FORMAT_R8G8_UNORM;
+        case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_SRGB;
+        case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
+        case VK_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_SRGB;
+        case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+        case VK_FORMAT_A8B8G8R8_UNORM_PACK32: return VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+        case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+        default: return VK_FORMAT_UNDEFINED;
+    }
+}
+
 namespace {
+
+// Whether an image can be seen in `format` (and, `storage`, be written by shaders) as it was made.
+bool shows(const GpuImage& img, VkFormat format, bool storage) {
+    return img.open || (!storage && (format == img.format || format == srgb_twin(img.format)));
+}
 
 Replayer* g_replayer = nullptr;  // main thread only
 PresentFilter g_present_filter;   // set_present_filter (main thread only)
+FilterIdle g_filter_idle;         // set_present_filter
 ViewRetired g_view_retired;       // set_view_retired (main thread only)
 
 template <typename Fn>
@@ -139,7 +167,7 @@ void diagnostic_entries(const char* name, Fn use) {
         const auto comma = list.find(',');
         const auto item = qilin::rt::trim_number(list.substr(0, comma));
         if (!item.empty() && !use(item))
-            std::fprintf(stderr, "render diagnostics: %s rejected entry '%.*s'\n",
+            qilin::host::note("render diagnostics: %s rejected entry '%.*s'",
                          name, int(std::min<size_t>(item.size(), 120)), item.data());
         if (comma == list.npos) break;
         list.remove_prefix(comma + 1);
@@ -161,6 +189,19 @@ uint64_t diagnostic_profile_ns(double ms) {
 
 }  // namespace
 
+namespace {
+struct Carried {
+    std::vector<std::pair<ProgramId, std::vector<ShaderStage>>> programs;
+    std::unordered_map<uint64_t, std::vector<PoolEntry>> textures;
+    std::unordered_map<uint64_t, std::vector<SamplerEntry>> samplers;
+    std::optional<KeptState> state;
+};
+Carried& carried() {
+    static auto* c = new Carried;
+    return *c;
+}
+}  // namespace
+
 Replayer::Replayer(qilin::host::Display& display, std::string_view timing)
     : display_(display), gpu_(display.gpu()),
       guest_copy_alignment_(std::max<VkDeviceSize>({gpu_.properties.limits.minUniformBufferOffsetAlignment,
@@ -168,6 +209,7 @@ Replayer::Replayer(qilin::host::Display& display, std::string_view timing)
                                                    gpu_.properties.limits.minTexelBufferOffsetAlignment, 16})) {
     configure(gpu_.physical, gpu_.bc, gpu_.astc_ldr);
     memory_ = std::make_unique<MemoryPool>(gpu_);
+    memory_ahead_ = std::make_unique<MemoryAhead>(*memory_, kChunk, kUploadUsage);
     namespace rt = qilin::rt;
     stats_on_ = rt::env_switch("TOAD_RENDER_STATS");
     trace_on_ = rt::env_switch("TOAD_RENDER_TRACE");
@@ -189,6 +231,8 @@ Replayer::Replayer(qilin::host::Display& display, std::string_view timing)
         return false;
     });
     no_cull_ = rt::env_switch("TOAD_RENDER_NO_CULL");
+    copy_presents_ = rt::env_switch("TOAD_PRESENT_COPY");
+    tiles_ = gpu_.draws_in_tiles() || rt::env_switch("TOAD_RENDER_TILES");  // (what only such a GPU gains by)
     profile_ns_ = diagnostic_profile_ns(rt::env_finite_real("TOAD_RENDER_PROFILE").value_or(0.0));
     if (const auto budget = rt::env_integer<uint64_t>("TOAD_RENDER_DUMP_BYTES"); budget && *budget)
         dump_budget_ = *budget;
@@ -252,20 +296,76 @@ Replayer::Replayer(qilin::host::Display& display, std::string_view timing)
         auto fci = vk<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
         check(vkCreateFence(gpu_.device, &fci, nullptr, &f.fence), "vkCreateFence");
     }
+    recorder_ = Recorder::asked();
     store_ = std::make_unique<PipelineStore>(gpu_, effective_pipeline_options());
+    store_->on_missing([this] { look_ahead(); });
     dyn_.set_caps(store_->caps());
     attach_store(store_.get());
     timing_ = std::make_unique<FrameTiming>(gpu_, frames_.size(), timing);
+    passes_ = std::make_unique<PassTiming>(gpu_, frames_.size());
+    // What the game made while an earlier replayer drew (one whose device was lost): it won't make it again.
+    Carried& kept = carried();
+    for (auto& [id, stages] : kept.programs) {
+        Program& p = programs_[id];
+        p.stages = std::move(stages);
+        p.generation = ++program_generation_;
+        store_->announce(p.stages);
+    }
+    texture_pools_ = std::move(kept.textures);
+    sampler_pools_ = std::move(kept.samplers);
+    if (kept.state) {
+        static_cast<KeptState&>(*this) = std::move(*kept.state);
+        key_part(kPartTargets, 0);  // (the formats a pass has are the new device's: begin_pass() says them)
+    }
+    kept = {};
+    for (auto& [id, t] : textures()) t.format = host_format(t.desc.nvn_format);  // (another device may sample others)
 }
 
 Replayer::~Replayer() {
-    flush();
-    wait_all();
+    if (const TextureAhead::Counts c = texture_ahead().counts(); c.used + c.changed + c.late)
+        qilin::host::note("render: textures the card can't sample: %llu decoded ahead of their draw, %llu at it (%llu "
+                     "changed since); the pictures waited %.1f ms in all",
+                     static_cast<unsigned long long>(c.used), static_cast<unsigned long long>(c.late + c.changed),
+                     static_cast<unsigned long long>(c.changed), decode_ms_);
+    if (lost_) {
+        // Nothing more comes of what the GPU was doing: what it held is given back as if it were done, without its results.
+        vkDeviceWaitIdle(gpu_.device);
+        for (Frame& f : frames_) {
+            f.write_backs.clear(), f.target_backs.clear(), f.readback.clear();
+            memory_->destroy(f.camera_motion_probe);
+            reap(f);
+        }
+        cur_ = nullptr;
+    } else {
+        flush();
+        wait_all();
+    }
+    if (lost_) {
+        Carried& kept = carried();
+        kept.programs.clear();
+        for (auto& [id, p] : programs_) kept.programs.emplace_back(id, std::move(p.stages));
+        kept.textures = std::move(texture_pools_);
+        kept.samplers = std::move(sampler_pools_);
+        for (auto& [id, pool] : kept.textures)
+            for (PoolEntry& e : pool) e = {e.texture, e.view};  // (without the view made of it)
+        for (auto& [id, pool] : kept.samplers)
+            for (SamplerEntry& e : pool) e = {e.desc};
+        // The state the game set, which it may never set again. (Not where its uniforms were copied to.)
+        for (auto& stage : draw_.uniforms)
+            for (DrawState::UniformBuffer& u : stage) u.copy = {}, u.epoch = 0;
+        kept.state = std::move(static_cast<KeptState&>(*this));
+    }
     for (auto& dump : pending_dumps_) dump.buffer.destroy(gpu_);
-    display_.release_present_image();
+    cur_ = nullptr;  // (the GPU is done: what goes now goes at once)
+    forget_kept();
+    if (!lost_) display_.release_present_image();
     for (auto& [id, t] : textures()) {
         destroy_image(t.gpu);
-        t.dirty = t.uploadable;  // made again, from guest memory, after the next attach
+        destroy_image(t.ahead);
+        t.readback_queued = t.drawn = false;
+        // Made again, from guest memory, after the next attach: as in CreateWork. (Not by `uploadable`: one that nothing
+        // has drawn with yet doesn't know that.)
+        t.dirty = t.desc.memory && !t.desc.render_target && !t.desc.window;
         t.image_unsupported = false;
     }
     for (GpuImage& img : shown_) destroy_image(img);
@@ -279,41 +379,86 @@ Replayer::~Replayer() {
     for (Frame& f : frames_) {
         for (std::vector<PoolBuffer>* v : {&f.chunks, &f.staging, &f.staging_spare, &f.big, &f.big_spare})
             for (PoolBuffer& b : *v) memory_->destroy(b);
+        memory_->destroy(f.card);
         for (VkSampler sm : f.retired_samplers) vkDestroySampler(gpu_.device, sm, nullptr);
-        for (VkDescriptorPool dp : f.pools) vkDestroyDescriptorPool(gpu_.device, dp, nullptr);
+        for (const auto* pools : {&f.pools, &f.retired_pools})
+            for (VkDescriptorPool dp : *pools) vkDestroyDescriptorPool(gpu_.device, dp, nullptr);
         vkDestroyFence(gpu_.device, f.fence, nullptr);
     }
+    for (VkDescriptorPool dp : set_cache_.pools) vkDestroyDescriptorPool(gpu_.device, dp, nullptr);
     vkDestroyCommandPool(gpu_.device, pool_, nullptr);
 }
 
-// The frames before finished, and what only waits for reuse given back: images retired, spare buffers.
-void Replayer::make_room() {
+// The frames before finished, and what only waits for reuse given back: images retired, spare buffers, and the images
+// and kept buffers no draw has asked for in a while (`all`: every one the open command buffer doesn't use). They come
+// back from guest memory when they are next drawn with.
+void Replayer::make_room(bool all) {
     wait_all();
+    memory_ahead_->release();
+    if (targets_ahead_) drop_targets();
+    drop_unused(all ? recorded_ : recorded_ - std::min<uint64_t>(recorded_, 300), UINT64_MAX, true);
+    for (auto& [memory, k] : kept_.buffers) {
+        // (Two presents ago: the count moves on while the frame that is being presented is still open.)
+        if (!k.buffer.buffer || k.used + 2 > presents_seen_) continue;
+        set_cache_.forget(k.buffer.buffer);
+        kept_.bytes -= k.buffer.size;
+        --kept_.count;
+        memory_->destroy(k.buffer);
+        k.state = KeptBuffer::State::lively, k.since = presents_seen_ + 1200;
+    }
     for (Frame& f : frames_) {
         if (&f == cur_) continue;  // (being recorded: its spares are small beside the rest)
         for (std::vector<PoolBuffer>* spare : {&f.staging_spare, &f.big_spare}) {
-            for (PoolBuffer& b : *spare) memory_->destroy(b);
+            for (PoolBuffer& b : *spare) set_cache_.forget(b.buffer), memory_->destroy(b);
             spare->clear();
         }
+        // The upload chunks a course's loading made: up to eleven of 8 MiB, of which a frame in play needs one.
+        for (; f.chunks.size() > 1; f.chunks.pop_back()) set_cache_.forget(f.chunks.back().buffer), memory_->destroy(f.chunks.back());
     }
 }
 
 // Graphics memory another program has filled for a moment, or that a resolution just changed still holds twice: room
-// made, and tried again for up to three seconds, before the game ends with the reason.
-template <class Make>
-void Replayer::with_room(const Make& make, const char* what) {
+// made, and tried again for up to three seconds, before everything that draws is begun anew (host::check).
+void Replayer::with_room(const std::function<VkResult()>& make, const char* what) {
     VkResult r = make();
     for (int k = 0; qilin::host::out_of_memory(r) && k < 60; ++k) {
         if (!k) {
             static int said = 0;
             note(said, 5, "%s: no graphics memory just now: trying again for 3 seconds", what);
             make_room();
+        } else if (k == 1) {
+            make_room(true);
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         r = make();
     }
     check(r, what);
+}
+
+// Images made of guest memory (or of another image) that no command buffer has used since the one numbered `since`: the
+// longest unused first, until `enough` bytes are given back. `now`: destroyed at once, the GPU being done with them.
+void Replayer::drop_unused(uint64_t since, VkDeviceSize enough, bool now) {
+    std::vector<Texture*> unused;
+    for (auto& [id, t] : textures())
+        // (What the GPU drew is nowhere else.)
+        if (t.gpu && t.used < since && t.uploadable && !t.drawn && t.desc.memory && !t.desc.render_target && !t.desc.window &&
+            !t.gpu.presented && !in_pass(id))
+            unused.push_back(&t);
+    std::ranges::sort(unused, {}, &Texture::used);
+    VkDeviceSize given = 0;
+    const auto drop = [&](GpuImage& img) {
+        given += img.bytes;
+        if (now) destroy_image(img);
+        else retire(img);
+    };
+    for (auto& [id, copy] : feedback_copies_)
+        if (copy.gpu && copy.used < since) drop(copy.gpu);
+    for (Texture* t : unused) {
+        if (given >= enough) break;
+        drop(t->gpu);
+        t->dirty = true;
+    }
 }
 
 PoolBuffer Replayer::host_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readable) {
@@ -341,21 +486,38 @@ void Replayer::begin_frame() {
         if (timing_->on()) timing_->add_fence(presents_seen_ + 1, steady_ns() - t0);
         reap(f);
     }
-    check(vkResetCommandBuffer(f.cmd, 0), "vkResetCommandBuffer");
     auto bi = vk<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    check(vkBeginCommandBuffer(f.cmd, &bi), "vkBeginCommandBuffer");
+    check(vkBeginCommandBuffer(f.cmd, &bi), "vkBeginCommandBuffer");  // (what it held is reset by this)
     timing_->begin(f.cmd, size_t(&f - frames_.data()), presents_seen_ + 1);
+    passes_->begin(f.cmd, size_t(&f - frames_.data()));
     f.graphics_pipeline = VK_NULL_HANDLE;
     f.compute_pipeline = VK_NULL_HANDLE;
-    f.graphics_descriptors.program_generation = f.compute_descriptors.program_generation = 0;
-    f.graphics_descriptors.bound = f.compute_descriptors.bound = false;
+    f.graphics_descriptors.forget();
+    f.compute_descriptors.forget();
+    f.vertex_buffers = {};
+    f.index_buffer = {};
     f.support = {};
     f.storage_uniforms = {};
     f.texture_uniforms = {};
     cur_ = &f;
+    ++recorded_;
+    ++copies_epoch_;
     dyn_.invalidate();  // a new command buffer holds no dynamic state
     if (!builtins_made_) make_builtins();
+    if (presents_seen_ >= trim_at_) {
+        // Copies of targets of a scene gone by; and, where more is held than the system gives the game (it moves what is
+        // over to the computer's memory, whatever it is, and the picture stutters), the textures of places left behind.
+        constexpr uint64_t kEvery = 120, kUnused = 600;
+        if (trim_at_ && recorded_ > kUnused) drop_unused(recorded_ - kUnused, over_budget(), false);
+        trim_at_ = presents_seen_ + kEvery;
+        // Textures no draw has asked for in 20 seconds: what was made ready for them goes back.
+        if (presents_seen_ > arrived_at_ + 1200) {
+            if (memory_ahead_->holds()) arriving_ = arriving_told_ = 0, memory_ahead_->release();
+            if (targets_ahead_) drop_targets();
+        }
+    }
+    keep_queued();
 }
 
 void Replayer::bind_pipeline(VkPipelineBindPoint point, VkPipeline pipeline) {
@@ -367,16 +529,17 @@ void Replayer::bind_pipeline(VkPipelineBindPoint point, VkPipeline pipeline) {
 
 void Replayer::mark_written(TextureId id, Texture& t) {
     if (!t.desc.cpu_visible || !cur_ || t.readback_queued) return;
-    cur_->readback.push_back({id, t.gpu.image});
+    cur_->readback.push_back(id);
     t.readback_queued = true;
 }
 
 void Replayer::copy_back_targets() {
     Frame& f = *cur_;
-    std::ranges::sort(f.readback, {}, &Frame::Readback::id);
-    for (const auto& [id, image] : f.readback) {
+    std::ranges::sort(f.readback);
+    for (const TextureId id : f.readback) {
         const auto it = textures().find(id);
-        if (it == textures().end() || it->second.gpu.image != image) continue;
+        // (Made anew since it was written, it isn't asked for. Its image may be another one: turn_over, open_image.)
+        if (it == textures().end() || !it->second.readback_queued) continue;
         Texture& t = it->second;
         t.readback_queued = false;
         const TextureDesc& d = t.desc;
@@ -393,7 +556,7 @@ void Replayer::copy_back_targets() {
             continue;
         }
         const uint64_t bytes = row * d.height;
-        Frame::TargetBack back{id, t.gpu.image, const_cast<uint8_t*>(d.memory), d.storage_size, nullptr,
+        Frame::TargetBack back{id, t.made, const_cast<uint8_t*>(d.memory), d.storage_size, nullptr,
                                nx::gpu::Surface{d.width, d.height, 1, t.format.bytes, d.block_height_log2, 0}, d.stride};
         const uint64_t need = d.stride ? uint64_t(d.stride) * (d.height - 1) + row : nx::gpu::block_linear_size(back.surface);
         if (need > d.storage_size || (d.stride && d.stride < row)) continue;
@@ -416,6 +579,8 @@ void Replayer::copy_back_targets() {
 
 void Replayer::submit_frame(uint64_t ticket) {
     end_pass();
+    clear_all_held();
+    flush_barriers();
     Frame& f = *cur_;
     copy_back_targets();
     if (!f.write_backs.empty() || !f.target_backs.empty() || f.camera_motion_probe) {
@@ -429,6 +594,7 @@ void Replayer::submit_frame(uint64_t ticket) {
         d.pMemoryBarriers = &mb;
         vkCmdPipelineBarrier2(f.cmd, &d);
     }
+    passes_->end(f.cmd, size_t(&f - frames_.data()));
     timing_->end(f.cmd, size_t(&f - frames_.data()));
     check(vkEndCommandBuffer(f.cmd), "vkEndCommandBuffer");
     check(vkResetFences(gpu_.device, 1, &f.fence), "vkResetFences");
@@ -446,7 +612,9 @@ void Replayer::submit_frame(uint64_t ticket) {
 }
 
 void Replayer::reap(Frame& f) {
+    if (const uint64_t flip = std::exchange(f.flip, 0)) pacing::frame_ready(flip, steady_ns());
     timing_->reaped(size_t(&f - frames_.data()));
+    passes_->reaped(size_t(&f - frames_.data()));
     if (f.camera_motion_probe) report_camera_motion(f);
     // What the shaders wrote, into guest memory before anyone waiting on the frame goes on (in recorded order).
     for (const Frame::WriteBack& w : f.write_backs) std::memcpy(w.guest, w.data, w.size);
@@ -454,7 +622,7 @@ void Replayer::reap(Frame& f) {
     for (const Frame::TargetBack& b : f.target_backs) {
         // Destroyed, made again or its memory moved since the copy: that memory may be something else's now.
         const auto it = textures().find(b.id);
-        if (it == textures().end() || it->second.desc.memory != b.guest || it->second.gpu.image != b.image) continue;
+        if (it == textures().end() || it->second.desc.memory != b.guest || it->second.made != b.made) continue;
         const uint64_t row = uint64_t(b.surface.width) * b.surface.bytes_per_element;
         if (b.stride == row)
             std::memcpy(b.guest, b.data, size_t(row * b.surface.height));
@@ -476,20 +644,26 @@ void Replayer::reap(Frame& f) {
     f.retired_pipelines.clear();
     for (Program& p : f.retired_programs) destroy_program_objects(p);
     f.retired_programs.clear();
-    for (PoolBuffer& b : f.big_spare) memory_->destroy(b);
+    for (PoolBuffer& b : f.big_spare) set_cache_.forget(b.buffer), memory_->destroy(b);
     f.big_spare = std::move(f.big);
     f.big.clear();
+    for (PoolBuffer& b : f.retired_buffers) set_cache_.forget(b.buffer), memory_->destroy(b);
+    f.retired_buffers.clear();
     for (VkSampler sm : f.retired_samplers) destroy_sampler(sm);
     f.retired_samplers.clear();
     // The upload chunks a spike made go once the slot's recent uses have needed fewer (bounded.hpp).
     const size_t used_chunks = std::min(f.chunks.size(), f.chunk + (f.chunk_used ? 1 : 0));
     for (const size_t keep = f.chunk_trim.keep(used_chunks, f.chunks.size()); f.chunks.size() > keep;) {
+        set_cache_.forget(f.chunks.back().buffer);
         memory_->destroy(f.chunks.back());
         f.chunks.pop_back();
     }
-    f.chunk = 0, f.chunk_used = 0;
-    for (VkDescriptorPool dp : f.pools) vkResetDescriptorPool(gpu_.device, dp, 0);
-    f.pool = 0;
+    f.chunk = 0, f.chunk_used = 0, f.card_used = 0;
+    if (f.pool_used)
+        for (size_t k = 0; k <= f.pool && k < f.pools.size(); ++k) vkResetDescriptorPool(gpu_.device, f.pools[k], 0);
+    f.pool = 0, f.pool_used = false;
+    for (VkDescriptorPool dp : f.retired_pools) vkDestroyDescriptorPool(gpu_.device, dp, nullptr);
+    f.retired_pools.clear();
     f.copied.clear();
     f.pending = false;
     Inbox& in = inbox();
@@ -526,13 +700,16 @@ void Replayer::log_stats(uint64_t presents) {
     static constexpr const char* kNames[kStatCount] = {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
         "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
-        "guest-writes-ignored"};
+        "guest-writes-ignored", "shown-directly"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
-    std::fprintf(stderr, "render stats @%llu:%s\n", static_cast<unsigned long long>(presents), line.c_str());
+    if (kept_.count) line += " kept-buffers=" + std::to_string(kept_.count) + " (" + std::to_string(kept_.bytes >> 10) + " KiB)";
+    qilin::host::note("render stats @%llu:%s", static_cast<unsigned long long>(presents), line.c_str());
     stats_ = {};
 }
+
+void Replayer::forget_pipelines() { store_->forget_files(); }
 
 bool Replayer::busy() const {
     for (const Frame& f : frames_)
@@ -547,15 +724,77 @@ uint32_t Replayer::wait_for_work_us(uint32_t max_wait_us, bool waiting) const {
         if (elapsed >= kOpenNs) return 0;
         max_wait_us = std::min(max_wait_us, uint32_t((kOpenNs - elapsed + 999u) / 1000u));
     }
-    return busy() ? std::min(max_wait_us, waiting ? 100u : 500u) : max_wait_us;
+    return busy() ? std::min(max_wait_us, 1000u) : max_wait_us;
 }
 
-void Replayer::pump() {
+void Replayer::wait_for_gpu(uint32_t max_wait_us) {
+    for (size_t k = 0; k < frames_.size(); ++k) {
+        const Frame& f = frames_[(next_frame_ + k) % frames_.size()];
+        if (!f.pending) continue;
+        const VkResult r = vkWaitForFences(gpu_.device, 1, &f.fence, VK_TRUE, uint64_t{max_wait_us} * 1000);
+        if (r != VK_TIMEOUT) check(r, "vkWaitForFences");
+        return;
+    }
+}
+
+// The device went while work[at] was replayed: its draws are lost, but the textures, programs and pool entries made
+// from there on must still be heard of, by the replayer on the next device. They go back to the front of the queue
+// (their numbers, counted from its end, stay).
+void Replayer::keep_unreplayed(std::vector<Work>& work, size_t at) {
+    Inbox& in = inbox();
+    {
+        std::lock_guard lock(in.mutex);
+        if (std::holds_alternative<PresentWork>(work[at])) ++in.presents_replayed;
+        // (Of a submission whose first command wasn't reached nothing is lost.)
+        if (const auto* s = std::get_if<SubmitWork>(&work[at]); s && ahead_.work == s) keep_state(*s), ++at;
+        else if (std::holds_alternative<PresentWork>(work[at])) ++at;
+        in.work.insert(in.work.begin(), std::make_move_iterator(work.begin() + std::ptrdiff_t(at)),
+                       std::make_move_iterator(work.end()));
+    }
+    in.done.notify_all();
+}
+
+// The rest of a submission that the lost device drew only in part: what it sets and writes, without drawing.
+void Replayer::keep_state(const SubmitWork& s) {
+    if (!cur_) return;
+    const Ahead at = ahead_;
+    ahead_ = {};
+    for (size_t l = at.stretch; l < s.stretches.size(); ++l)
+        for (size_t k = l == at.stretch ? at.command + 1 : 0; k < s.stretches[l].size(); ++k)
+            std::visit(Overloaded{
+                           [&](const Boxed<SetRenderTargets>& t) { targets_ = *t; },
+                           [](const Draw&) {},
+                           [](const DrawIndexed&) {},
+                           [](const DrawIndirect&) {},
+                           [](const Boxed<DrawIndexedIndirect>&) {},
+                           [](const Dispatch&) {},
+                           [](const DispatchIndirect&) {},
+                           [](const Barrier&) {},
+                           [](const ClearColor&) {},
+                           [](const ClearDepthStencil&) {},
+                           [](const Boxed<SceneCapture>&) {},
+                           [](const SceneDepth&) {},
+                           [](const Boxed<CopyTexture>&) {},
+                           [](const Boxed<ClearTexture>&) {},
+                           [&](const auto&) { state(s.stretches[l][k]); },
+                       },
+                       s.stretches[l][k]);
+}
+
+void Replayer::pump(bool may_hold) {
+    pump_may_hold_ = may_hold;
     reap_finished(false);
     store_->tick();
+    if (!targets_to_make_.empty()) make_targets();
+    if (held_present_) {
+        if (pump_may_hold_ && !held_due(0)) return;
+        if (held_present_->flip > steady_ns()) pacing::sleep_until(held_present_->flip);
+        show_held();
+    }
     Inbox& in = inbox();
     std::vector<Work> work;
     uint64_t last = 0;
+    size_t k = 0;  // the item being replayed
     {
         std::lock_guard lock(in.mutex);
         if (!in.work.empty()) {
@@ -566,13 +805,18 @@ void Replayer::pump() {
     }
     if (!work.empty()) {
         const uint64_t first = last - work.size() + 1;
+        try {
         if (timing_->on()) {
-            for (size_t k = 0; k < work.size(); ++k) {
+            for (; k < work.size(); ++k) {
                 const uint64_t frame = presents_seen_ + 1, t0 = steady_ns();
                 run(work[k], first + k);
                 const uint64_t t1 = steady_ns();
                 if (const auto* p = std::get_if<PresentWork>(&work[k])) {
                     timing_->add_present(frame, t1 - t0 - std::min(t1 - t0, flip_wait_ns_));
+                    if (held_present_) {
+                        ++k;
+                        break;
+                    }
                     if (presents_seen_ + 1 != frame) timing_->presented(frame, t1, p->game);
                 } else {
                     timing_->add_replay(frame, t1 - t0);
@@ -580,14 +824,26 @@ void Replayer::pump() {
                 }
             }
         } else if (profile_ns_) {
-            for (size_t k = 0; k < work.size(); ++k) {
+            for (; k < work.size() && !held_present_; ++k) {
                 const uint64_t t0 = steady_ns();
                 run(work[k], first + k);
                 cost_ns_[kCostCount] += steady_ns() - t0;
             }
         } else {
-            for (size_t k = 0; k < work.size(); ++k) run(work[k], first + k);
+            for (; k < work.size() && !held_present_; ++k) run(work[k], first + k);
         }
+        } catch (...) {  // (the device, or no memory: std::bad_alloc)
+            keep_unreplayed(work, k);
+            throw;
+        }
+        if (held_present_) {  // what came after it waits for it, at the front of the queue again
+            last = first + k - 1;
+            const auto rest = work.begin() + std::ptrdiff_t(k);
+            std::lock_guard lock(in.mutex);
+            in.work.insert(in.work.begin(), std::make_move_iterator(rest), std::make_move_iterator(work.end()));
+            work.erase(rest, work.end());
+        }
+        ask_ahead();
         if (last > cur_ticket_) {
             if (!open_work_) open_since_ = steady_ns();
             open_work_ = last;  // replayed into the open command buffer, not yet submitted
@@ -603,12 +859,12 @@ void Replayer::pump() {
     bool waiting = false;
     {
         std::lock_guard lock(in.mutex);
-        waiting = in.waiting > 0;
+        waiting = in.held();
     }
     // The open command buffer goes to the GPU at the next present, or now if a thread waits for its work, or once it
     // has been open a while (loading screens present seldom): one submission a frame, not one a pump.
-    // The waiting thread is let go when its work is seen done: the main thread polls the fences (pump_wait) and
-    // goes on replaying meanwhile, rather than stopping for the GPU.
+    // The waiting thread is let go when its work is seen done: the main thread waits for the fences (pump_wait)
+    // a millisecond at most at a time, and goes on replaying meanwhile.
     if (waiting || steady_ns() - open_since_ >= kOpenNs) flush();
 }
 
@@ -643,7 +899,7 @@ void Replayer::log_profile() {
             std::snprintf(buf, sizeof buf, ", %s %.2f (%u)", names[k], double(cost_ns_[k]) / 1e6, cost_n_[k]);
             line += buf;
         }
-        std::fprintf(stderr, "render profile @%llu: replay %.2f ms%s, the rest %.2f\n",
+        qilin::host::note("render profile @%llu: replay %.2f ms%s, the rest %.2f",
                      static_cast<unsigned long long>(presents_seen_), double(cost_ns_[kCostCount]) / 1e6, line.c_str(),
                      double(cost_ns_[kCostCount] - std::min(named, cost_ns_[kCostCount])) / 1e6);
     }
@@ -652,15 +908,17 @@ void Replayer::log_profile() {
 }
 
 void Replayer::flush() {
+    if (put_off_) draw_put_off();
     if (cur_ && has_unsubmitted_work()) submit_frame(open_work_);
 }
 
 // ---- images -----------------------------------------------------------------------------------------------------
 
 GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim dim, uint32_t width, uint32_t height,
-                              uint32_t depth, uint32_t levels, uint32_t samples, bool want_attachment) {
+                              uint32_t depth, uint32_t levels, uint32_t samples, bool want_attachment, bool open) {
     const CostScope cost(*this, kCostImage);
     GpuImage img;
+    img.open = open;
     img.format = format;
     img.aspect = aspect;
     img.width = std::max(width, 1u), img.height = std::max(height, 1u);
@@ -678,8 +936,9 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
     const VkFormatFeatureFlags features = optimal_features(gpu_, format);
     img.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) img.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-    // Shaders may write any texture with a format that allows it (NVN's image flag isn't known here).
-    if ((features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && img.samples == VK_SAMPLE_COUNT_1_BIT)
+    // Shaders may write any texture with a format that allows it (NVN's image flag isn't known here): the image is made
+    // for that when one first does, as several GPUs don't compress what shaders may write.
+    if (open && (features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && img.samples == VK_SAMPLE_COUNT_1_BIT)
         img.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     // A 3D texture is drawn into a slice at a time (NVN's view of one layer; the game's volumes, eight slices drawn
     // by one pass): a 2D view of a slice, which the image allows only when made 2D-array compatible.
@@ -687,6 +946,8 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
         const bool color = aspect & VK_IMAGE_ASPECT_COLOR_BIT;
         if (color && (features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
             img.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (color && tiles_ && gpu_.local_read && dim == Dim::D2 && img.samples == VK_SAMPLE_COUNT_1_BIT && (img.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+            img.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;  // (Replayer::reads_in_place)
         if (!color && !is3d && (features & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
             img.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     }
@@ -699,8 +960,15 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
         ici.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (is3d && (img.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
         ici.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
-    // Texture views may read a colour texture in another format of its size (sRGB and UNORM, say).
-    if (aspect == VK_IMAGE_ASPECT_COLOR_BIT) ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    // Texture views may read a colour texture in another format of its size. Which ones is said where it is only the sRGB
+    // or plain form of its own: with any of them possible, AMD's, Intel's, Qualcomm's and Arm's GPUs leave it
+    // uncompressed.
+    const VkFormat formats[] = {format, srgb_twin(format)};
+    auto list = vk<VkImageFormatListCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO);
+    list.viewFormatCount = 2;
+    list.pViewFormats = formats;
+    if (aspect == VK_IMAGE_ASPECT_COLOR_BIT && (open || formats[1])) ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    if (!open && formats[1]) ici.pNext = &list;
     ici.format = format;
     ici.extent = {img.width, img.height, img.depth};
     ici.mipLevels = img.levels;
@@ -735,6 +1003,10 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
         return &limits;
     };
     const VkImageFormatProperties* limits = supported();
+    if (!limits && (img.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) {
+        img.usage &= ~VkImageUsageFlags(VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+        limits = supported();
+    }
     for (const VkImageCreateFlags f : optional_flags) {
         if (!limits && (ici.flags & f)) {
             ici.flags &= ~f;
@@ -758,23 +1030,92 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
     img.levels = ici.mipLevels = std::min(img.levels, limits->maxMipLevels);
     with_room([&] { return vkCreateImage(gpu_.device, &ici, nullptr, &img.image); }, "vkCreateImage");
 
-    with_room([&] { return memory_->bind_image(img.image, img.usage, img.memory); }, "vkAllocateMemory (an image)");
+    // (With no room made after a while, in the computer's memory: slower, but the game goes on.)
+    int tries = 0;
+    with_room([&] { return memory_->bind_image(img.image, img.usage, img.memory, tries++ > 1); }, "vkAllocateMemory (an image)");
     img.bytes = img.memory.size;
     img.heap = gpu_.memory.memoryTypes[img.memory.type].heapIndex;
+    img.serial = ++image_serial_;
 
     auto vci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
     vci.image = img.image;
     vci.viewType = is3d ? VK_IMAGE_VIEW_TYPE_3D : is1d ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D;
     vci.format = format;
     vci.subresourceRange = {aspect, 0, 1, 0, 1};
-    check(vkCreateImageView(gpu_.device, &vci, nullptr, &img.view), "vkCreateImageView");
+    try {
+        with_room([&] { return vkCreateImageView(gpu_.device, &vci, nullptr, &img.view); }, "vkCreateImageView");
+    } catch (const qilin::host::DeviceLost&) {
+        vkDestroyImage(gpu_.device, img.image, nullptr);  // (nobody knows it yet)
+        throw;
+    }
     return img;
+}
+
+VkImageView Replayer::image_view(const VkImageViewCreateInfo& info) {
+    VkImageView view = VK_NULL_HANDLE;
+    with_room([&] {
+        const VkResult r = vkCreateImageView(gpu_.device, &info, nullptr, &view);
+        if (r != VK_SUCCESS) view = VK_NULL_HANDLE;
+        return qilin::host::out_of_memory(r) || r == VK_ERROR_DEVICE_LOST ? r : VK_SUCCESS;
+    }, "vkCreateImageView");
+    return view;
+}
+
+void Replayer::copy_levels(GpuImage& from, GpuImage& to, uint32_t levels) {
+    queue_barrier(from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    queue_barrier(to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true, (~uint64_t{levels} & ((uint64_t{1} << from.levels) - 1)) == 0);
+    flush_barriers();
+    // A uint32_t image extent has at most 32 mip levels.
+    std::array<VkImageCopy, std::numeric_limits<uint32_t>::digits> regions;
+    uint32_t count = 0;
+    for (uint32_t l = 0; l < from.levels; ++l) {
+        if (!(levels >> l & 1)) continue;
+        VkImageCopy& r = regions[count++];
+        r = {};
+        r.srcSubresource = r.dstSubresource = {from.aspect, l, 0, from.layers};
+        r.extent = {std::max(from.width >> l, 1u), std::max(from.height >> l, 1u), std::max(from.depth >> l, 1u)};
+    }
+    if (count)
+        vkCmdCopyImage(cur_->cmd, from.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions.data());
+}
+
+namespace {
+// (One the game doesn't upload may be anything.)
+bool drawable(const Texture& t) { return t.target || t.desc.render_target || t.desc.window || !t.desc.memory || !t.format.upload; }
+}  // namespace
+
+void Replayer::open_image(Texture& t) {
+    GpuImage& old = t.gpu;
+    t.open = true;  // (the next time it is made too)
+    if (old && !old.open) remake_image(t, true);
+}
+
+void Replayer::remake_image(Texture& t, bool open) {
+    GpuImage& old = t.gpu;
+    if (pass_open_) end_pass();
+    GpuImage img = make_image(old.format, old.aspect, t.desc.dim, old.width, old.height,
+                              old.type == VK_IMAGE_TYPE_3D ? old.depth : old.layers, old.levels, uint32_t(old.samples),
+                              drawable(t), open);
+    if (!img || img.levels != old.levels || img.layers != old.layers || img.depth != old.depth || img.samples != old.samples) {
+        retire(img);
+        old.open |= open;  // (not asked again; the views it can't show are refused by the device)
+        return;
+    }
+    if (old.layout != VK_IMAGE_LAYOUT_UNDEFINED) copy_levels(old, img, ~0u);
+    retire(old);
+    old = std::move(img);
 }
 
 void Replayer::destroy_image(GpuImage& img) {
     if (img.presented && img.image) display_.release_present_image(img.image);
     if (img.presented && img.view && g_view_retired) g_view_retired(img.view);
-    for (auto& [key, v] : img.views) vkDestroyImageView(gpu_.device, v, nullptr);
+    if (img.shown_view) {
+        if (g_view_retired) g_view_retired(img.shown_view);
+        vkDestroyImageView(gpu_.device, img.shown_view, nullptr);
+    }
+    if (img.image && last_shown_.image == img.image) last_shown_ = {};
+    for (auto& [key, v] : img.views) set_cache_.forget(v), vkDestroyImageView(gpu_.device, v, nullptr);
     if (img.view) vkDestroyImageView(gpu_.device, img.view, nullptr);
     if (img.image) vkDestroyImage(gpu_.device, img.image, nullptr);
     memory_->free(img.memory);
@@ -787,23 +1128,98 @@ void Replayer::retire(GpuImage& img) {
     img = {};
 }
 
-// Every level and layer to `to`, after all earlier work (and before all later work) on the queue.
-void Replayer::barrier(GpuImage& img, VkImageLayout to) {
+namespace {
+
+struct Access {
+    VkPipelineStageFlags2 stages;
+    VkAccessFlags2 writes, all;
+};
+// Where an image in a layout of the renderer's is used, so that a barrier holds up only that: a pass's pixels don't
+// wait for copies, nor the next pass's vertices for this one's pixels (what a phone's GPU, which does all of a pass's
+// vertices first, is slowest at). GENERAL and a new image: anything.
+Access access_of(VkImageLayout layout, VkImageAspectFlags aspect, bool vertex) {
+    switch (layout) {
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+            return {VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0, VK_ACCESS_2_TRANSFER_READ_BIT};
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            return {VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT};
+        case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+            if (aspect & VK_IMAGE_ASPECT_COLOR_BIT)
+                return {VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT};
+            return {VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+        case VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR:  // a colour target drawn into and read in place by turns
+            return {VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT};
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: {
+            VkPipelineStageFlags2 stages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            if (vertex) stages |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+            return {stages, 0, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT};
+        }
+        case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:  // a depth target tested against and read by shaders at once
+            return {VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT,
+                    0, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT};
+        default:
+            return {VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+    }
+}
+
+}  // namespace
+
+// Every level and layer to `to`, after all earlier use of the image (and before all later) on the queue.
+void Replayer::queue_barrier(GpuImage& img, VkImageLayout to, bool vertex, bool discard) {
+    if (img.held.aspects) [[unlikely]] {
+        if (discard) img.held = {};
+        else clear_held(img);
+    }
+    // (Read by pixels first and by vertices some draws later, every frame: the second barrier would split a pass.)
+    if (to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) vertex = img.vertex_read |= vertex;
+    else if (to != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && to != VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL) img.changed_levels = ~0u;
+    // An image made readable for pixels alone and now read by vertices: whatever wrote it, once more, for them.
+    const bool widen = img.layout == to && to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const Access from = access_of(widen ? VK_IMAGE_LAYOUT_GENERAL : img.layout, img.aspect, img.vertex_reads);
+    const Access next = access_of(to, img.aspect, vertex);
+    // One barrier an image in a batch, whose barriers have no order among them: a texture read by pixels and by vertices
+    // of one draw, a target in two slots, get one for all their uses.
+    if (const auto queued = std::ranges::find(barriers_, img.image, &VkImageMemoryBarrier2::image); queued != barriers_.end()) {
+        if (queued->newLayout == to && queued->subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS) {
+            queued->dstStageMask |= next.stages, queued->dstAccessMask |= next.all;
+            img.vertex_reads |= to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && vertex;
+            return;
+        }
+        flush_barriers();
+    }
     auto b = vk<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
-    b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-    b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-    b.oldLayout = img.layout;
+    b.srcStageMask = from.stages;
+    b.srcAccessMask = from.writes;
+    b.dstStageMask = next.stages;
+    b.dstAccessMask = next.all;
+    b.oldLayout = discard ? VK_IMAGE_LAYOUT_UNDEFINED : img.layout;
     b.newLayout = to;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = img.image;
     b.subresourceRange = {img.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
-    auto d = vk<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
-    d.imageMemoryBarrierCount = 1;
-    d.pImageMemoryBarriers = &b;
-    vkCmdPipelineBarrier2(cur_->cmd, &d);
+    barriers_.push_back(b);
     img.layout = to;
+    img.vertex_reads = to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && vertex;
+}
+
+void Replayer::flush_barriers() {
+    if (barriers_.empty()) return;
+    auto d = vk<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+    d.imageMemoryBarrierCount = uint32_t(barriers_.size());
+    d.pImageMemoryBarriers = barriers_.data();
+    vkCmdPipelineBarrier2(cur_->cmd, &d);
+    barriers_.clear();
+}
+
+void Replayer::barrier(GpuImage& img, VkImageLayout to, bool vertex) {
+    queue_barrier(img, to, vertex);
+    flush_barriers();
 }
 
 Texture* Replayer::use(TextureId id) {
@@ -814,8 +1230,10 @@ Texture* Replayer::use(TextureId id) {
         note(unknown, 10, "texture %llx used but never created", static_cast<unsigned long long>(id));
         return nullptr;
     }
+    if (id == lent_) [[unlikely]] give_back();
     Texture& t = it->second;
     if (t.image_unsupported) return nullptr;
+    t.used = recorded_;
     if (!t.gpu) {
         const TextureDesc& d = t.desc;
         if (d.dim == Dim::Buffer) {
@@ -823,11 +1241,14 @@ Texture* Replayer::use(TextureId id) {
             note(buffers, 5, "buffer texture %llx: not replayed", static_cast<unsigned long long>(id));
             return nullptr;
         }
-        const bool attachment = true;  // the game can draw into any texture it has a view of
         VkFormat format = t.format.vk;
-        t.gpu = make_image(format, t.format.aspect, d.dim, d.width, d.height, d.depth, d.levels, d.samples, attachment);
-        if (!t.gpu && (format = fallback_format(t.format.vk)) != VK_FORMAT_UNDEFINED)
-            t.gpu = make_image(format, t.format.aspect, d.dim, d.width, d.height, d.depth, d.levels, d.samples, attachment);
+        if (t.ahead) {
+            --targets_ahead_, ++targets_taken_;
+            if (t.open) destroy_image(t.ahead);  // (made for less than it is needed for now; no command knows it yet)
+            t.gpu = std::exchange(t.ahead, {});
+        }
+        if (!t.gpu) t.gpu = image_of(t, format);
+        if (!t.gpu && (format = fallback_format(t.format.vk)) != VK_FORMAT_UNDEFINED) t.gpu = image_of(t, format);
         t.uploadable = t.gpu && format == t.format.vk && t.format.upload &&
                        t.gpu.samples == VK_SAMPLE_COUNT_1_BIT && (t.gpu.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         if (!t.gpu) {
@@ -835,7 +1256,7 @@ Texture* Replayer::use(TextureId id) {
             note(failed, 10, "texture %llx: the device has no image of NVN format 0x%x (%ux%u): RGBA8 instead",
                  static_cast<unsigned long long>(id), d.nvn_format, d.width, d.height);
             t.gpu = make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, d.dim, d.width, d.height, d.depth,
-                               d.levels, 1, attachment);
+                               d.levels, 1, true);
             if (!t.gpu) {
                 t.image_unsupported = true;
                 return nullptr;
@@ -843,8 +1264,19 @@ Texture* Replayer::use(TextureId id) {
         }
         if (!t.dirty || !t.uploadable) zero_image(t.gpu);
     }
-    if (t.dirty) upload(t);
+    if (t.dirty) upload(id, t);
     return &t;
+}
+
+Texture* Replayer::use_target(TextureId id) {
+    const auto it = id ? textures().find(id) : textures().end();
+    if (it != textures().end() && !drawable(it->second)) {
+        Texture& t = it->second;
+        t.target = true;
+        const VkFormatFeatureFlags features = t.gpu ? optimal_features(gpu_, t.gpu.format) : 0;
+        if (features & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) remake_image(t, t.gpu.open);
+    }
+    return use(id);
 }
 
 // A new image holds whatever its memory held before (another image's texels: images share MemoryPool blocks), so
@@ -853,10 +1285,10 @@ Texture* Replayer::use(TextureId id) {
 // upload; those that can't be drawn into (compressed formats) are only ever uploaded.
 void Replayer::zero_image(GpuImage& img) {
     const bool depth = (img.aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
-    const VkImageUsageFlags attachment =
-        depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (!(img.usage & attachment) || !(img.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return;
-    end_pass();
+    const VkFormatFeatureFlags attachment =
+        depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    if (!(optimal_features(gpu_, img.format) & attachment) || !(img.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return;
+    outside_pass();
     barrier(img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const VkImageSubresourceRange range{img.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
     if (depth) {
@@ -868,56 +1300,129 @@ void Replayer::zero_image(GpuImage& img) {
     }
 }
 
-void Replayer::upload(Texture& t) {
+GpuImage Replayer::image_of(const Texture& t, VkFormat format) {
+    const TextureDesc& d = t.desc;
+    // (Compressed formats aren't drawn into, and have more views in other formats.)
+    const bool open = t.open || t.format.block_width > 1 || t.format.block_height > 1;
+    return make_image(format, t.format.aspect, d.dim, d.width, d.height, d.depth, d.levels, d.samples, drawable(t), open);
+}
+
+// One a pump, and only where nothing waits: the queue is empty, or the next picture's time is some way off.
+void Replayer::make_targets() {
+    if (held_present_) {
+        if (held_present_->flip < steady_ns() + 3'000'000) return;
+    } else {
+        Inbox& in = inbox();
+        const std::lock_guard lock(in.mutex);
+        if (!in.work.empty()) return;
+    }
+    if (over_budget()) return targets_to_make_.clear();
+    const TextureId id = targets_to_make_.back();
+    targets_to_make_.pop_back();
+    const auto it = textures().find(id);
+    if (it == textures().end()) return;
+    Texture& t = it->second;
+    if (t.gpu || t.ahead || t.open || t.image_unsupported || t.desc.dim == Dim::Buffer) return;
+    t.ahead = image_of(t, t.format.vk);
+    if (t.ahead) ++targets_ahead_, ++targets_made_, arrived_at_ = presents_seen_;
+}
+
+void Replayer::drop_targets() {
+    targets_to_make_.clear();
+    for (auto& [id, t] : textures())
+        if (t.ahead) destroy_image(t.ahead);
+    targets_ahead_ = 0;
+}
+
+// A texture's texels are on their way to the card, or never will be: no memory needs to be ready for them.
+void Replayer::arrived(Texture& t) {
+    if (t.arriving) arriving_ -= std::min(arriving_, std::exchange(t.arriving, 0));
+}
+
+void Replayer::ask_ahead() {
+    if (arriving_ == arriving_told_) return;
+    // (While they are drawn there is nothing to ask for: what is ready is being taken.)
+    if (MemoryAhead::chunks_for(arriving_, kChunk) > MemoryAhead::chunks_for(arriving_told_, kChunk)) memory_ahead_->want(arriving_, !over_budget());
+    arriving_told_ = arriving_;
+    arrived_at_ = presents_seen_;
+}
+
+void Replayer::upload(TextureId id, Texture& t) {
     const CostScope cost(*this, kCostUpload);
     t.dirty = false;
+    arrived(t);
     if (!t.uploadable) return;
     ++stats_[kUploads];
-    LinearData data;
-    if (!linear_data(t.desc, t.format, data)) {
+    LinearData& data = upload_data_;
+    // Staged in the frame's upload memory (no buffer and allocation of its own), at an offset that is a multiple of
+    // every texel and block size (1 to 16 bytes, 3, 6 and 12 included) and of 4, as copies need: laid out right there,
+    // or copied there once it is decoded.
+    Slice staging{};
+    const auto before = std::chrono::steady_clock::now();
+    const bool ahead = t.format.decode && texture_ahead().take(id, t.desc, data);
+    if (!ahead && !linear_data(t.desc, t.format, data, [&](size_t bytes) { return (staging = upload_memory(bytes, 192)).data; })) {
         static int short_storage = 0;
         note(short_storage, 10, "texture of NVN format 0x%x (%ux%u): its storage is missing or too small",
              t.desc.nvn_format, t.desc.width, t.desc.height);
+        if (t.gpu.layout == VK_IMAGE_LAYOUT_UNDEFINED) zero_image(t.gpu);  // (not what its memory held before)
         return;
     }
+    if (t.format.decode) decode_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();
     std::erase_if(data.regions, [&](const VkBufferImageCopy& r) {
         return r.imageSubresource.mipLevel >= t.gpu.levels || r.imageSubresource.layerCount > t.gpu.layers;
     });
     if (data.regions.empty()) return;
-    // Staged in the frame's upload memory (no buffer and allocation of its own), at an offset that is a multiple of
-    // every texel and block size (1 to 16 bytes, 3, 6 and 12 included) and of 4, as copies need.
-    const Slice staging = upload_memory(data.bytes.size(), 192);
-    std::memcpy(staging.data, data.bytes.data(), data.bytes.size());
+    if (!staging.data) {
+        staging = upload_memory(data.bytes.size(), 192);
+        std::memcpy(staging.data, data.bytes.data(), data.bytes.size());
+    }
     for (VkBufferImageCopy& r : data.regions) r.bufferOffset += staging.offset;
     barrier(t.gpu, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     vkCmdCopyBufferToImage(cur_->cmd, staging.buffer, t.gpu.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            static_cast<uint32_t>(data.regions.size()), data.regions.data());
+    // (Memory of this size comes from the system page by page: kept for the next texture, a huge one's not.)
+    if (data.bytes.capacity() > (size_t{16} << 20) || data.elements.capacity() > (size_t{16} << 20)) data = {};
 }
 
 // ---- replay -----------------------------------------------------------------------------------------------------
 
 void Replayer::run(const Work& w, uint64_t ticket) {
     if (!cur_) begin_frame();
+    if (put_off_ && !std::holds_alternative<PresentWork>(w)) draw_put_off();
+    if (recorder_) recorder_->before(*this, w);
     std::visit(Overloaded{
                    [&](const CreateWork& c) {
                        Texture& t = textures()[c.id];
+                       ++textures_epoch_;
+                       if (c.id == lent_) lent_ = 0;
                        if (t.gpu) {  // the guest made a new texture at the same address without destroying the old
-                           end_pass();
+                           if (in_pass(c.id)) end_pass();  // (the GPU is done with the image before it goes)
                            retire(t.gpu);
                        }
+                       arrived(t);
+                       if (t.ahead) --targets_ahead_, destroy_image(t.ahead);
                        t = {};
+                       t.made = textures_epoch_;
                        t.desc = c.desc;
                        t.format = host_format(c.desc.nvn_format);
                        // Render targets start without guest data; others have theirs in memory already.
                        t.dirty = c.desc.memory && !c.desc.render_target && !c.desc.window;
+                       // (One of more than half a chunk gets a buffer of its own: a chunk made ahead, or one its size.)
+                       if (t.dirty && c.desc.storage_size <= kChunk)
+                           arriving_ += t.arriving = c.desc.storage_size > kChunk / 2 ? kChunk : c.desc.storage_size;
+                       if (c.desc.render_target && !c.desc.window) targets_to_make_.push_back(c.id);
                    },
                    [&](const DestroyWork& d) {
                        auto it = textures().find(d.id);
                        if (it == textures().end()) return;
+                       arrived(it->second);
+                       if (it->second.ahead) --targets_ahead_, destroy_image(it->second.ahead);
                        if (it->second.gpu) {
-                           end_pass();
+                           if (in_pass(d.id)) end_pass();
                            retire(it->second.gpu);
                        }
+                       ++textures_epoch_;
+                       if (d.id == lent_) lent_ = 0;
                        textures().erase(it);
                        if (auto f = feedback_copies_.find(d.id); f != feedback_copies_.end()) {
                            retire(f->second.gpu);
@@ -933,9 +1438,22 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                        it->second.dirty = true;
                    },
                    [&](const SubmitWork& s) {
-                       for (const auto& list : s.lists)
-                           if (list)
-                               for (const Command& c : list->commands) replay(c);
+                       ahead_ = {&s, 0, 0, false};
+                       for (size_t l = 0; l < s.stretches.size(); ++l) {
+                           const auto& commands = s.stretches[l];
+                           ahead_.stretch = l;
+                           for (size_t k = 0; k < commands.size(); ++k) {
+                               // The most frequent by far (seven a draw), without the ways to the others.
+                               if (const auto* b = std::get_if<BindUniformBuffer>(&commands[k])) {
+                                   if (b->index < 18)
+                                       draw_.uniforms[std::min<size_t>(size_t(b->stage), 5)][b->index].bind(b->memory, b->size);
+                                   continue;
+                               }
+                               ahead_.command = k;
+                               state(commands[k]);
+                           }
+                       }
+                       ahead_ = {};
                    },
                    [&](const ProgramWork& p) {
                        auto it = programs_.find(p.id);
@@ -958,41 +1476,29 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                    [&](const SamplerEntryWork& e) {
                        auto& pool = sampler_pools_[e.pool];
                        if (e.index >= pool.size()) pool.resize(e.index + 1);
-                       pool[e.index] = e.sampler;
+                       pool[e.index] = {e.sampler};
                    },
                    [&](const PresentWork& p) {
-                       const bool has_image = present(p.id, ticket, p.flip, p.crop);
-                       Inbox& in = inbox();
-                       {
-                           std::lock_guard lock(in.mutex);
-                           ++in.presents_replayed;
-                           in.last_present_has_image = has_image;
-                       }
-                       in.done.notify_all();
+                       const bool has_image = present(p.id, ticket, p.flip, p.crop, pump_may_hold_);
+                       if (held_present_) held_present_->game = p.game;  // (counted once it is shown)
+                       else present_replayed(has_image);
                    },
                },
                w);
+    if (recorder_) recorder_->after(*this, w);
 }
 
-void Replayer::replay(const Command& c) {
-    std::visit(Overloaded{
-                   [&](const SetRenderTargets& t) {
-                       if (t.colors != targets_.colors || t.depth != targets_.depth || t.views != targets_.views)
-                           end_pass();
-                       targets_ = t;
-                   },
-                   [&](const ClearColor& cc) { clear_color(cc); },
-                   [&](const ClearDepthStencil& cd) { clear_depth_stencil(cd); },
-                   [&](const SceneCapture& s) { capture_scene(s); },
-                   [&](const SceneDepth& s) { set_scene_depth(s.texture); },
-                   [&](const SetViewport& v) { viewport_ = v, viewport_set_ = true; },
-                   [&](const SetScissor& s) { scissor_ = s.rect; },
-                   [&](const CopyTexture& cp) { copy(cp); },
-                   [&](const ClearTexture& ct) { clear_texture(ct); },
-                   [&](const auto&) { state(c); },  // draw state, bindings, draws (draw.cpp)
-               },
-               c);
+void Replayer::present_replayed(bool has_image) {
+    Inbox& in = inbox();
+    {
+        std::lock_guard lock(in.mutex);
+        ++in.presents_replayed;
+        in.last_present_has_image = has_image;
+    }
+    in.done.notify_all();
 }
+
+void Replayer::reads_guest(const void* memory, uint64_t size) { recorder_->reads(memory, size); }
 
 void Replayer::set_scene_depth(TextureId depth) {
     if (!fsr3_.enabled()) return;
@@ -1007,7 +1513,7 @@ void Replayer::set_scene_depth(TextureId depth) {
             fsr3_ready_ = false, why = "half-float images can't be copied scaled";
         if (!fsr3_ready_) qilin::host::note("FSR 3 can't be used on this graphics card (%s): the picture is drawn without it", why.c_str());
     }
-    if (!fsr3_ready_) return;
+    if (!fsr3_ready_ || presents_seen_ < fsr3_rest_until_) return;
     jittered_depth_ = depth;
     const int phases = int(8 * fsr3_.ratio * fsr3_.ratio);
     qilin::host::fsr3_upscale_jitter(int32_t(presents_seen_ % 4096), phases, &jitter_x_, &jitter_y_);
@@ -1064,9 +1570,8 @@ void Replayer::capture_scene(const SceneCapture& scene) {
     }
 
     if (fsr3_.trace && !(presents_seen_ % 120)) {
-        std::fprintf(stderr,
-                     "fsr3: frame %llu view %u scene %llx %ux%u vk %d, depth %llx vk %d, near %g far %g fov %g,"
-                     " clip %s, camera history %s\n",
+        qilin::host::note("fsr3: frame %llu view %u scene %llx %ux%u vk %d, depth %llx vk %d, near %g far %g fov %g,"
+                     " clip %s, camera history %s",
                      static_cast<unsigned long long>(frame), scene.view, static_cast<unsigned long long>(scene.color),
                      c.width, c.height, int(c.format), static_cast<unsigned long long>(scene.depth), int(d.format),
                      scene.near_plane, scene.far_plane, scene.fov_y, minus_w ? "-1..1" : "0..1",
@@ -1117,7 +1622,7 @@ void Replayer::apply_fsr3(const SceneCapture& scene, Texture& color, Texture& de
             fsr3_input_ = make_image(src.format, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, z.width, z.height, 1, 1, 1, false);
         }
         if (!(fsr3_input_.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return;
-        barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        queue_barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
         barrier(fsr3_input_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkImageBlit blit{};
         blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1129,16 +1634,17 @@ void Replayer::apply_fsr3(const SceneCapture& scene, Texture& color, Texture& de
         color_view = fsr3_input_.view;
     }
     refine_scene_motion(src.width == z.width && src.height == z.height ? src : fsr3_input_, color_view, reset);
-    barrier(z, VK_IMAGE_LAYOUT_GENERAL);
-    barrier(fsr3_output_, VK_IMAGE_LAYOUT_GENERAL);
+    queue_barrier(z, VK_IMAGE_LAYOUT_GENERAL, false);
+    queue_barrier(fsr3_output_, VK_IMAGE_LAYOUT_GENERAL, false);
+    flush_barriers();  // (refine_scene_motion's with them)
     const qilin::host::Fsr3UpscaleInput input{color_view, depth_view, camera_motion_.view, fsr3_output_.view,
                                              z.width, z.height, w, h, jitter_x_, jitter_y_,
                                              timing.milliseconds, scene.near_plane, scene.far_plane, scene.fov_y, reset, true};
     // The backend records its own compute pipeline binds into this command buffer.
     cur_->compute_pipeline = VK_NULL_HANDLE;
-    cur_->compute_descriptors.bound = false;
+    cur_->compute_descriptors.layout = VK_NULL_HANDLE;
     if (qilin::host::fsr3_upscale_record(cur_->cmd, input)) {
-        barrier(fsr3_output_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        queue_barrier(fsr3_output_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
         GpuImage& dst = resize ? fsr3_composite_ : src;
         barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkImageBlit blit{};
@@ -1155,24 +1661,28 @@ void Replayer::apply_fsr3(const SceneCapture& scene, Texture& color, Texture& de
         fsr3_reset_ = reset;
         if (fsr3_.trace && !(presents_seen_ % 120)) {
             if (z.width == w && z.height == h)
-                std::fprintf(stderr, "fsr3: applied temporal AA at %ux%u\n", w, h);
+                qilin::host::note("fsr3: applied temporal AA at %ux%u", w, h);
             else
-                std::fprintf(stderr, "fsr3: applied temporal upscaling %ux%u -> %ux%u\n", z.width, z.height, w, h);
+                qilin::host::note("fsr3: applied temporal upscaling %ux%u -> %ux%u", z.width, z.height, w, h);
         }
         if (resize) {
-            barrier(src, color_layout);
+            queue_barrier(src, color_layout, false);
             fsr3_original_ = std::exchange(src, std::exchange(fsr3_composite_, {}));
             fsr3_redirect_ = scene.color;
         }
+    } else {
+        fsr3_rest_until_ = presents_seen_ + kFsr3Rest;
+        qilin::host::note("FSR 3 couldn't get what it needs of the graphics card's memory: the picture is drawn without it for a while");
     }
-    barrier(src, color_layout);
+    queue_barrier(src, color_layout, false);
     barrier(z, depth_layout);
 }
 
+// (Leaves barriers queued: apply_fsr3's next go with them.)
 void Replayer::refine_scene_motion(GpuImage& color, VkImageView color_view, bool reset) {
     if (!(optimal_features(gpu_, color.format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) return;
     if (!object_motion_checked_ && !init_object_motion()) {
-        std::fprintf(stderr, "fsr3: object motion shader unavailable, using camera motion\n");
+        qilin::host::note("fsr3: object motion shader unavailable, using camera motion");
         return;
     }
     if (!object_motion_pipeline_) return;
@@ -1208,26 +1718,27 @@ void Replayer::refine_scene_motion(GpuImage& color, VkImageView color_view, bool
         const float jitter[] = {fsr3_dx_ - jitter_x_, fsr3_dy_ - jitter_y_};
         bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, object_motion_pipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, object_motion_layout_, 0, 1, &set, 0, nullptr);
-        cur_->compute_descriptors.bound = false;
+        cur_->compute_descriptors.layout = VK_NULL_HANDLE;
         vkCmdPushConstants(cmd, object_motion_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof jitter, jitter);
         vkCmdDispatch(cmd, (color.width + 7) / 8, (color.height + 7) / 8, 1);
-        barrier(camera_motion_, VK_IMAGE_LAYOUT_GENERAL);
+        queue_barrier(camera_motion_, VK_IMAGE_LAYOUT_GENERAL, false);
         if (fsr3_.trace && !(presents_seen_ % 120))
-            std::fprintf(stderr, "fsr3: refined motion from consecutive scene images at %ux%u\n", color.width, color.height);
+            qilin::host::note("fsr3: refined motion from consecutive scene images at %ux%u", color.width, color.height);
     }
-    barrier(color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    queue_barrier(color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false);
     barrier(previous, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageCopy copy{};
     copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.extent = {color.width, color.height, 1};
     vkCmdCopyImage(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, previous.image,
                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-    barrier(color, VK_IMAGE_LAYOUT_GENERAL);
-    barrier(previous, VK_IMAGE_LAYOUT_GENERAL);
+    queue_barrier(color, VK_IMAGE_LAYOUT_GENERAL, false);
+    queue_barrier(previous, VK_IMAGE_LAYOUT_GENERAL, false);
 }
 
 void Replayer::restore_fsr3_target() {
     if (!fsr3_redirect_) return;
+    if (cur_) clear_all_held();
     const auto target = textures().find(std::exchange(fsr3_redirect_, 0));
     if (target == textures().end()) {
         retire(fsr3_original_);
@@ -1248,9 +1759,9 @@ bool Replayer::generate_fsr3_frame(GpuImage& with_hud) {
         fsr3_fg_checked_ = true;
         std::string why;
         if (!fsr3_fg_init(gpu_.physical, gpu_.device, store_->cache(), uint32_t(frames_.size()), &why))
-            std::fprintf(stderr, "fsr3: frame generation unavailable: %s\n", why.c_str());
+            qilin::host::note("fsr3: frame generation unavailable: %s", why.c_str());
     }
-    if (!fsr3_fg_supported()) return false;
+    if (!fsr3_fg_supported() || presents_seen_ < fsr3_fg_rest_until_) return false;
 
     constexpr VkFormat srgb = VK_FORMAT_R8G8B8A8_SRGB;
     constexpr VkFormat encoded = VK_FORMAT_R8G8B8A8_UNORM;
@@ -1307,14 +1818,18 @@ bool Replayer::generate_fsr3_frame(GpuImage& with_hud) {
     if (generated) {
         fsr3_last_generated_ = presents_seen_;
         if (fsr3_.trace && presents_seen_ % 120 == 1)
-            std::fprintf(stderr, "fsr3: frame generation recorded at %ux%u (%s)\n", w, h, reset ? "reset" : "interpolated");
+            qilin::host::note("fsr3: frame generation recorded at %ux%u (%s)", w, h, reset ? "reset" : "interpolated");
+    }
+    if (!generated) {
+        fsr3_fg_rest_until_ = presents_seen_ + kFsr3Rest;
+        qilin::host::note("frame generation couldn't get what it needs of the graphics card's memory: no frames between for a while");
     }
     return generated && !reset;
 }
 
 bool Replayer::record_camera_motion(Texture& depth, const float* reprojection) {
     if (!camera_motion_checked_ && !init_camera_motion()) {
-        std::fprintf(stderr, "fsr3: camera motion compute unavailable on this device\n");
+        qilin::host::note("fsr3: camera motion compute unavailable on this device");
         return false;
     }
     if (!camera_motion_pipeline_) return false;
@@ -1330,7 +1845,7 @@ bool Replayer::record_camera_motion(Texture& depth, const float* reprojection) {
     if (!(camera_motion_.usage & VK_IMAGE_USAGE_STORAGE_BIT)) return false;
 
     const VkImageLayout old_depth = source.layout;
-    barrier(source, VK_IMAGE_LAYOUT_GENERAL);
+    queue_barrier(source, VK_IMAGE_LAYOUT_GENERAL, false);
     barrier(camera_motion_, VK_IMAGE_LAYOUT_GENERAL);
     const VkDescriptorSet set = allocate_set(camera_motion_set_);
     const VkDescriptorImageInfo images[] = {
@@ -1365,10 +1880,10 @@ bool Replayer::record_camera_motion(Texture& depth, const float* reprojection) {
     const VkCommandBuffer cmd = cur_->cmd;
     bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, camera_motion_pipeline_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, camera_motion_layout_, 0, 1, &set, 0, nullptr);
-    cur_->compute_descriptors.bound = false;
+    cur_->compute_descriptors.layout = VK_NULL_HANDLE;
     vkCmdPushConstants(cmd, camera_motion_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
     vkCmdDispatch(cmd, (source.width + 7) / 8, (source.height + 7) / 8, 1);
-    barrier(camera_motion_, VK_IMAGE_LAYOUT_GENERAL);
+    queue_barrier(camera_motion_, VK_IMAGE_LAYOUT_GENERAL, false);
     barrier(source, old_depth);
     return true;
 }
@@ -1386,11 +1901,12 @@ Replayer::TargetExtent Replayer::target_view(Texture& texture, TargetView where)
     const uint32_t height = std::max(img.height >> where.level, 1u);
     // AGL can draw through an sRGB view of an RGBA8 target. The attachment format controls conversion and blending.
     if (where.nvn_format && where.nvn_format != base_nvn && img.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
-        img.format == texture.format.vk && (img.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
+        img.format == texture.format.vk) {
         const HostFormat view_format = host_format(where.nvn_format);
         if (view_format.aspect == img.aspect && view_format.bytes == texture.format.bytes &&
             view_format.block_width == 1 && view_format.block_height == 1 && !view_format.decode &&
             !texture.format.decode && (optimal_features(gpu_, view_format.vk) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+            if (!shows(img, view_format.vk, false)) open_image(texture);  // (img: the new one)
             if (const VkImageView view = level_view(img, where.level, where.layer, view_format.vk))
                 return {view, width, height, view_format.vk, where.nvn_format};
         }
@@ -1402,22 +1918,43 @@ Replayer::TargetExtent Replayer::target_view(Texture& texture, TargetView where)
     return {view, width, height, img.format, base_nvn};
 }
 
-// A pass on the current render targets, every attachment loaded and stored, over the area they all cover.
+// A pass on the current render targets, every attachment loaded (or cleared) and stored, over the area they all cover.
 bool Replayer::begin_pass() {
+    if (pass_left_) end_pass();  // (its targets aren't the ones set now)
+    if (pass_reading_) turn_local(false);
     if (pass_open_) return true;
+    const TextureId split = std::exchange(split_, 0);
     const size_t count = std::min<size_t>(targets_.colors.size(), 8);
     Texture* colors[8] = {};
-    for (size_t k = 0; k < count; ++k) colors[k] = use(targets_.colors[k]);
-    Texture* depth = use(targets_.depth);
-    std::array<VkRenderingAttachmentInfo, 8> ca{};
-    uint32_t width = UINT32_MAX, height = UINT32_MAX, used = 0;
+    // (Drawn over from edge to edge, as a frame's first draw into it is, it isn't owed a thing: drop_hidden_loads().)
+    if (lent_ && !owed_ && targets_.depth != lent_ && std::ranges::count(targets_.colors, lent_) == 1)
+        owed_ = std::exchange(lent_, 0), owed_shown_ = true;
+    for (size_t k = 0; k < count; ++k) colors[k] = use_target(targets_.colors[k]);
+    Texture* depth = use_target(targets_.depth);
+    uint32_t width = UINT32_MAX, height = UINT32_MAX;
+    const auto had = std::tuple(pass_has_, pass_formats_, pass_nvn_, pass_samples_);
+    std::array<GpuImage::Held, 9> held{};
+    // A target's clear still to be done, if it is of the view drawn into now (else queue_barrier does it).
+    const auto take = [&](size_t k, GpuImage& img, const TargetExtent& at) {
+        pass_extents_[k] = {at.width, at.height};
+        if (!img.held.aspects || img.held.view != at.view) return false;
+        held[k] = std::exchange(img.held, {});
+        return true;
+    };
+    pass_used_ = 0;
+    pass_clears_ = false;
     pass_has_ = {};
     pass_formats_ = {};
     pass_nvn_ = {};
     pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
     pass_volume_ = false;
+    pass_local_ = kNoSlot;
+    uint32_t local = kNoSlot;
+    if (!local_targets_.empty() && !pass_depth_read_ && inbox().read_in_place.load(std::memory_order_relaxed))
+        if (const auto it = std::ranges::find(local_targets_, targets_key(), &LocalTarget::pass); it != local_targets_.end()) local = it->slot;
     for (size_t k = 0; k < count; ++k) {
-        ca[k] = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+        auto& ca = pass_color_[k];
+        ca = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
         Texture* t = colors[k];
         if (!t) continue;
         if (!(t->gpu.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
@@ -1428,65 +1965,331 @@ bool Replayer::begin_pass() {
         }
         const TargetExtent at = target_view(*t, targets_.views[k]);
         if (!at.view) continue;
-        barrier(t->gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
+        const uint32_t changed = t->gpu.changed_levels;
+        forget_early(*t);
+        if (split && targets_.colors[k] == split && !t->gpu.held.aspects) pass_extents_[k] = {at.width, at.height}, split_levels(t->gpu, targets_.views[k].level);
+        else if (!take(k, t->gpu, at)) {
+            if (k == local && (t->gpu.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) pass_local_ = local;
+            queue_barrier(t->gpu, pass_local_ == k ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
+        }
+        t->gpu.changed_levels = changed | 1u << std::min(targets_.views[k].level, 31u);
         t->drawn = true;
         mark_written(targets_.colors[k], *t);
-        ca[k].imageView = at.view;
-        ca[k].imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
-        ca[k].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        ca[k].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.imageView = at.view;
+        ca.imageLayout = pass_local_ == k ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         width = std::min(width, at.width), height = std::min(height, at.height);
-        used = static_cast<uint32_t>(k + 1);
+        pass_used_ = static_cast<uint32_t>(k + 1);
         pass_has_[k] = true;
         pass_formats_[k] = at.format;
         pass_nvn_[k] = at.nvn_format;
         pass_samples_ = t->gpu.samples;
         pass_volume_ |= t->gpu.type == VK_IMAGE_TYPE_3D;
     }
-    auto da = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
     const TargetExtent dat = depth ? target_view(*depth, targets_.views[8]) : TargetExtent{};
     if (depth && dat.view && (depth->gpu.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
-        barrier(depth->gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
+        const VkImageLayout layout = pass_depth_read_ ? VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+        forget_early(*depth);
+        if ((pass_depth_read_ || !take(8, depth->gpu, dat)) && (!pass_depth_read_ || depth->gpu.layout != layout))
+            queue_barrier(depth->gpu, layout);
         depth->drawn = true;
-        da.imageView = dat.view;
-        da.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
-        da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        pass_depth_ = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+        pass_depth_.imageView = dat.view;
+        pass_depth_.imageLayout = layout;
+        pass_depth_.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        pass_depth_.storeOp = pass_depth_read_ ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
+        pass_stencil_ = pass_depth_;
+        pass_depth_aspect_ = depth->gpu.aspect;
         width = std::min(width, dat.width), height = std::min(height, dat.height);
         pass_has_[8] = true;
         pass_formats_[8] = depth->gpu.format;
         pass_nvn_[8] = depth->desc.nvn_format;
         pass_samples_ = depth->gpu.samples;
     }
-    if (!used && !pass_has_[8]) return false;
-    auto ri = vk<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
-    pass_area_ = {{0, 0}, {width, height}};
-    ri.renderArea = pass_area_;
-    ri.layerCount = 1;
-    ri.colorAttachmentCount = used;
-    ri.pColorAttachments = ca.data();
-    if (pass_has_[8]) {
-        if (depth->gpu.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &da;
-        if (depth->gpu.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &da;
+    for (size_t k = 0; k < held.size(); ++k) {
+        const GpuImage::Held& h = held[k];
+        if (!h.aspects) continue;
+        if (width != h.extent.width || height != h.extent.height) {  // (a smaller target beside it: this pass covers less)
+            Texture& t = k == 8 ? *depth : *colors[k];
+            t.gpu.held = h;
+            const uint32_t changed = t.gpu.changed_levels;
+            queue_barrier(t.gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
+            t.gpu.changed_levels = changed;
+            continue;
+        }
+        const auto clear = [&](VkRenderingAttachmentInfo& a, const VkClearValue& value) {
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, a.clearValue = value;
+            pass_clears_ = true;
+        };
+        if (h.aspects & VK_IMAGE_ASPECT_COLOR_BIT) clear(pass_color_[k], h.color);
+        if (h.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) clear(pass_depth_, h.depth);
+        if (h.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) clear(pass_stencil_, h.stencil);
     }
-    vkCmdBeginRendering(cur_->cmd, &ri);
-    ++stats_[kPasses];
+    // What was drawn into before this pass and is read during it, by the last frames' account.
+    const uint64_t key = targets_key();
+    for (const ReadLater& later : read_later_) {
+        if (later.pass != key) continue;
+        const auto it = textures().find(later.id);
+        if (it == textures().end() || is_target(later.id)) continue;
+        GpuImage& img = it->second.gpu;
+        if (!img || (img.layout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL && img.layout != VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR) || img.held.aspects) continue;
+        queue_barrier(img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        img.early = key;
+    }
+    // (The barriers go with start_pass()'s, in one command: every one of them is a stop of the GPU.)
+    if (had != std::tuple(pass_has_, pass_formats_, pass_nvn_, pass_samples_)) {
+        uint64_t h = uint64_t(pass_samples_);
+        for (size_t k = 0; k < pass_has_.size(); ++k)
+            h = mixed(h, pass_has_[k] ? uint64_t(pass_formats_[k]) << 32 | pass_nvn_[k] : ~uint64_t{0});
+        key_part(kPartTargets, h);
+    }
+    if (!pass_used_ && !pass_has_[8]) return false;
+    pass_area_ = {{0, 0}, {width, height}};
     pass_open_ = true;
     return true;
 }
 
+// What nothing in the pass about to begin writes isn't stored, nor loaded where nothing looks at it either: a GPU that draws
+// in tiles moves all of a target each time.
+void Replayer::leave_alone() {
+    uint32_t all = 0;
+    for (uint32_t k = 0; k < pass_used_; ++k)
+        if (pass_has_[k] && pass_color_[k].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) all |= 1u << k;
+    if (pass_has_[8] && !pass_depth_read_ && pass_depth_.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+        pass_stencil_.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+        all |= kDepthWritten | (gpu_.load_none ? kDepthTested : 0);
+    if (pass_local_ != kNoSlot) all &= ~(1u | 1u << pass_local_);  // (what is drawn between reads the one and darkens the other)
+    if (!all) return;
+    pass_kept_ = all & ~used_ahead(all);
+    for (uint32_t k = 0; k < pass_used_; ++k) {
+        if (!(pass_kept_ >> k & 1)) continue;
+        pass_color_[k].storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+        if (gpu_.load_none) pass_color_[k].loadOp = VK_ATTACHMENT_LOAD_OP_NONE_KHR;
+    }
+    if (pass_kept_ & kDepthWritten) pass_depth_.storeOp = pass_stencil_.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+    if ((pass_kept_ & (kDepthWritten | kDepthTested)) == (kDepthWritten | kDepthTested))
+        pass_depth_.loadOp = pass_stencil_.loadOp = VK_ATTACHMENT_LOAD_OP_NONE_KHR;
+}
+
+void Replayer::start_pass() {
+    if (pass_begun_) return;
+    if (owed_) settle();
+    flush_barriers();
+    if (tiles_) leave_alone();
+    auto ri = vk<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+    ri.renderArea = pass_area_;
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = pass_used_;
+    ri.pColorAttachments = pass_color_.data();
+    if (pass_has_[8]) {
+        if (pass_depth_aspect_ & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &pass_depth_;
+        if (pass_depth_aspect_ & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &pass_stencil_;
+    }
+    if (passes_->on()) {
+        std::string what = std::to_string(pass_area_.extent.width) + "x" + std::to_string(pass_area_.extent.height);
+        char part[64];
+        for (size_t k = 0; k < pass_has_.size(); ++k) {
+            if (!pass_has_[k]) continue;
+            const VkAttachmentLoadOp load = k == 8 ? pass_depth_.loadOp : pass_color_[k].loadOp;
+            std::snprintf(part, sizeof part, " %s%x:%llx%s", k == 8 ? "depth " : "", pass_nvn_[k],
+                          static_cast<unsigned long long>(k == 8 ? targets_.depth : targets_.colors[k]),
+                          load == VK_ATTACHMENT_LOAD_OP_CLEAR ? " cleared" : "");
+            what += part;
+        }
+        passes_->mark(cur_->cmd, size_t(cur_ - frames_.data()), std::move(what));
+    }
+    vkCmdBeginRendering(cur_->cmd, &ri);
+    ++stats_[kPasses];
+    pass_begun_ = true;
+    pass_clears_ = false;
+}
+
+void Replayer::split_levels(GpuImage& img, uint32_t level) {
+    const bool readable = img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && !img.vertex_reads;
+    // (Another level's end of drawing may be queued: no order is needed between the two.)
+    if (std::ranges::any_of(barriers_, [&](const VkImageMemoryBarrier2& b) {
+            return b.image == img.image && (!readable || b.subresourceRange.levelCount != 1 || b.subresourceRange.baseMipLevel == level);
+        }))
+        flush_barriers();
+    const Access from = access_of(img.layout, img.aspect, img.vertex_reads);
+    const auto turn = [&](VkImageLayout to, uint32_t first, uint32_t count) {
+        if (!count) return;
+        const Access next = access_of(to, img.aspect, false);
+        auto b = vk<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+        b.srcStageMask = from.stages, b.srcAccessMask = from.writes;
+        b.dstStageMask = next.stages, b.dstAccessMask = next.all;
+        b.oldLayout = img.layout, b.newLayout = to;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img.image;
+        b.subresourceRange = {img.aspect, first, count, 0, VK_REMAINING_ARRAY_LAYERS};
+        barriers_.push_back(b);
+    };
+    turn(VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, level, 1);
+    if (!readable) {
+        turn(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, level);
+        turn(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, level + 1, img.levels - level - 1);
+    }
+    // Readable, as far as anything after the pass is concerned: join_levels() sees to the one level as it ends.
+    img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, img.vertex_reads = false;
+    pass_split_ = {img.image, level};
+}
+
+void Replayer::join_levels() {
+    const SplitPass s = std::exchange(pass_split_, {});
+    if (std::ranges::find(barriers_, s.image, &VkImageMemoryBarrier2::image) != barriers_.end()) flush_barriers();
+    const Access from = access_of(VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, false);
+    const Access next = access_of(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, false);
+    auto b = vk<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
+    b.srcStageMask = from.stages, b.srcAccessMask = from.writes;
+    b.dstStageMask = next.stages, b.dstAccessMask = next.all;
+    b.oldLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = s.image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, s.level, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+    barriers_.push_back(b);
+}
+
 void Replayer::end_pass() {
-    if (!pass_open_) return;
+    if (owed_) settle();
+    pass_left_ = false;
+    if (!pass_open_) {
+        pass_depth_read_ = false;
+        return;
+    }
+    if (pass_clears_ && !hold_clears()) start_pass();
+    if (pass_begun_) {
+        vkCmdEndRendering(cur_->cmd);
+        passes_->mark(cur_->cmd, size_t(cur_ - frames_.data()), "between passes");
+    }
+    pass_open_ = pass_begun_ = pass_depth_read_ = pass_reading_ = false;
+    pass_local_ = kNoSlot;
+    pass_kept_ = 0;
+    if (pass_split_.image) join_levels();
+}
+
+bool Replayer::hold_clears() {
+    const auto cleared = [&](size_t k) {
+        if (!pass_has_[k]) return false;
+        if (k < 8) return pass_color_[k].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+        return pass_depth_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || pass_stencil_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+    };
+    const auto image = [&](size_t k) -> GpuImage* {
+        const auto it = textures().find(k == 8 ? targets_.depth : targets_.colors[k]);
+        return it == textures().end() || !it->second.gpu ? nullptr : &it->second.gpu;
+    };
+    for (size_t k = 0; k < pass_has_.size(); ++k) {
+        if (!cleared(k)) continue;
+        const GpuImage* const img = image(k);
+        for (size_t j = 0; j < k; ++j)
+            if (pass_has_[j] && image(j) == img) return false;  // (two slices of one: an image holds one clear)
+        if (!img || img->held.aspects || img->layout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ||
+            pass_extents_[k].width != pass_area_.extent.width || pass_extents_[k].height != pass_area_.extent.height)
+            return false;
+    }
+    for (size_t k = 0; k < pass_has_.size(); ++k) {
+        if (!cleared(k)) continue;
+        GpuImage::Held& h = image(k)->held;
+        h.extent = pass_extents_[k];
+        if (k < 8) {
+            h.aspects = VK_IMAGE_ASPECT_COLOR_BIT, h.view = pass_color_[k].imageView, h.color = pass_color_[k].clearValue;
+        } else {
+            h.view = pass_depth_.imageView, h.depth = pass_depth_.clearValue, h.stencil = pass_stencil_.clearValue;
+            if (pass_depth_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) h.aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (pass_stencil_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) h.aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        }
+        held_.push_back(k == 8 ? targets_.depth : targets_.colors[k]);
+    }
+    pass_clears_ = false;
+    return true;
+}
+
+void Replayer::clear_held(GpuImage& img) {
+    const GpuImage::Held h = std::exchange(img.held, {});
+    flush_barriers();
+    auto color = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    color.imageView = h.view;
+    color.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    auto depth = color, stencil = color;
+    color.clearValue = h.color, depth.clearValue = h.depth, stencil.clearValue = h.stencil;
+    // (Of one with depth and stencil the other part stays as it is: not named, not touched.)
+    auto ri = vk<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+    ri.renderArea = {{0, 0}, h.extent};
+    ri.layerCount = 1;
+    if (h.aspects & VK_IMAGE_ASPECT_COLOR_BIT) ri.colorAttachmentCount = 1, ri.pColorAttachments = &color;
+    if (h.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &depth;
+    if (h.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &stencil;
+    const size_t slot = size_t(cur_ - frames_.data());
+    if (passes_->on()) passes_->mark(cur_->cmd, slot, "a clear by itself");
+    vkCmdBeginRendering(cur_->cmd, &ri);
     vkCmdEndRendering(cur_->cmd);
-    pass_open_ = false;
+    if (passes_->on()) passes_->mark(cur_->cmd, slot, "between passes");
+    ++stats_[kPasses];
+}
+
+void Replayer::clear_all_held() {
+    for (const TextureId id : std::exchange(held_, {}))
+        if (const auto it = textures().find(id); it != textures().end() && it->second.gpu.held.aspects) clear_held(it->second.gpu);
+}
+
+// A target again. Made readable ahead of a read that never came: the next time it is left as it was.
+void Replayer::forget_early(Texture& t) {
+    const uint64_t pass = std::exchange(t.gpu.early, 0);
+    if (!pass) return;
+    std::erase_if(read_later_, [&](const ReadLater& later) {
+        const auto it = textures().find(later.id);
+        return it == textures().end() || (later.pass == pass && &it->second == &t);
+    });
+}
+
+uint64_t Replayer::targets_key(const SetRenderTargets& t) {
+    uint64_t key = mixed(1, t.depth);
+    for (const TextureId id : t.colors) key = mixed(key, id);
+    return key | 1;
+}
+
+// Within the pass, pixel by pixel: what was drawn into the target before what reads it in place, or the other way round.
+void Replayer::turn_local(bool reading) {
+    pass_reading_ = reading;
+    auto mb = vk<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+    mb.srcStageMask = reading ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    mb.srcAccessMask = reading ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_2_NONE;
+    mb.dstStageMask = reading ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    mb.dstAccessMask = reading ? VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    auto d = vk<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+    d.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+    d.memoryBarrierCount = 1;
+    d.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(cur_->cmd, &d);
+}
+
+void Replayer::outside_pass() {
+    if (pass_begun_) end_pass();
 }
 
 // The pass's area within the scissor (clears are scissored, as on the console's GPU).
 VkRect2D Replayer::clear_rect() const { return target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h); }
 
+bool Replayer::whole_pass(const VkRect2D& rect) const {
+    return !rect.offset.x && !rect.offset.y && rect.extent.width == pass_area_.extent.width &&
+           rect.extent.height == pass_area_.extent.height;
+}
+
+namespace {
+// A clear's float as an integer target's value: the nearest it can hold (a NaN: 0).
+template <class T>
+T clear_integer(float v) {
+    if (!(v > float(std::numeric_limits<T>::min()))) return std::isnan(v) ? T{0} : std::numeric_limits<T>::min();
+    return v >= float(std::numeric_limits<T>::max()) ? std::numeric_limits<T>::max() : T(v);
+}
+}  // namespace
+
 void Replayer::clear_color(const ClearColor& c) {
     if ((c.mask & 0xF) == 0 || c.index >= targets_.colors.size() || c.index >= 8 || !targets_.colors[c.index]) return;
     if ((c.mask & 0xF) != 0xF) return masked_clear(c.index, c.rgba, c.mask & 0xF);
+    if (pass_kept_ >> c.index & 1) end_pass();
     if (!begin_pass() || !pass_has_[c.index]) return;
     ++stats_[kClears];
     trace_event("clear colour", targets_.colors[c.index]);
@@ -1498,29 +2301,53 @@ void Replayer::clear_color(const ClearColor& c) {
     a.colorAttachment = c.index;
     for (int k = 0; k < 4; ++k) {
         switch (pass_formats_[c.index] == format.vk ? format.numeric : Numeric::float_) {
-            case Numeric::uint: a.clearValue.color.uint32[k] = uint32_t(std::max(c.rgba[k], 0.0f)); break;
-            case Numeric::sint: a.clearValue.color.int32[k] = int32_t(c.rgba[k]); break;
+            case Numeric::uint: a.clearValue.color.uint32[k] = clear_integer<uint32_t>(c.rgba[k]); break;
+            case Numeric::sint: a.clearValue.color.int32[k] = clear_integer<int32_t>(c.rgba[k]); break;
             default: a.clearValue.color.float32[k] = c.rgba[k]; break;
         }
     }
+    if (!pass_begun_ && whole_pass(rect)) {  // nothing drawn yet: the target needn't be read first
+        pass_color_[c.index].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        pass_color_[c.index].clearValue = a.clearValue;
+        pass_clears_ = true;
+        return;
+    }
+    start_pass();
     const VkClearRect r{rect, 0, 1};
     vkCmdClearAttachments(cur_->cmd, 1, &a, 1, &r);
 }
 
 void Replayer::clear_depth_stencil(const ClearDepthStencil& c) {
+    if (pass_depth_read_ || (pass_kept_ & (kDepthWritten | kDepthTested))) end_pass();
     if (!targets_.depth || !begin_pass() || !pass_has_[8]) return;
     ++stats_[kClears];
     trace_event("clear depth", targets_.depth);
     const Texture& t = textures().at(targets_.depth);
     VkImageAspectFlags aspect = 0;
     if (c.clear_depth) aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
-    if (c.stencil_mask & 0xFF) aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    if (const uint32_t bits = c.stencil_mask & 0xFF; bits == 0xFF) {
+        aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    } else if (bits && (t.gpu.aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) {
+        masked_stencil_clear(c.stencil & 0xFF, bits);
+        if (!c.clear_depth || !begin_pass()) return;
+    }
     aspect &= t.gpu.aspect;
     const VkRect2D rect = clear_rect();
     if (!aspect || rect.extent.width == 0) return;
     VkClearAttachment a{};
     a.aspectMask = aspect;
     a.clearValue.depthStencil = {std::clamp(c.depth, 0.0f, 1.0f), c.stencil & 0xFF};
+    if (!pass_begun_ && whole_pass(rect)) {
+        for (auto [bit, attachment] : {std::pair{VK_IMAGE_ASPECT_DEPTH_BIT, &pass_depth_},
+                                       std::pair{VK_IMAGE_ASPECT_STENCIL_BIT, &pass_stencil_}}) {
+            if (!(aspect & bit)) continue;
+            attachment->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            attachment->clearValue = a.clearValue;
+        }
+        pass_clears_ = true;
+        return;
+    }
+    start_pass();
     const VkClearRect r{rect, 0, 1};
     vkCmdClearAttachments(cur_->cmd, 1, &a, 1, &r);
 }
@@ -1550,6 +2377,17 @@ void Replayer::copy(const CopyTexture& c) {
     const uint32_t sl = std::min(c.src_level, si.levels - 1), dl = std::min(c.dst_level, di.levels - 1);
     int32_t sx = c.src_rect.x, sy = c.src_rect.y, dx = c.dst_rect.x, dy = c.dst_rect.y;
     int64_t sw = c.src_rect.w, sh = c.src_rect.h, dw = c.dst_rect.w, dh = c.dst_rect.h;
+    // Where FSR 3's upscaled scene stands in for the game's smaller one: the same part of it (as target_rect).
+    const auto on_upscaled = [&](TextureId id, uint32_t level, int32_t& x, int32_t& y, int64_t& w, int64_t& h) {
+        if (!fsr3_redirect_ || id != fsr3_redirect_ || level) return;
+        const GpuImage& now = id == c.src ? si : di;
+        const int64_t gw = fsr3_original_.width, gh = fsr3_original_.height;
+        const int64_t x1 = (x + w) * now.width / gw, y1 = (y + h) * now.height / gh;
+        x = int32_t(int64_t(x) * now.width / gw), y = int32_t(int64_t(y) * now.height / gh);
+        w = x1 - x, h = y1 - y;
+    };
+    on_upscaled(c.src, sl, sx, sy, sw, sh);
+    on_upscaled(c.dst, dl, dx, dy, dw, dh);
     const bool same_size = sw == dw && sh == dh;
     if (!clip(sx, sy, sw, sh, std::max(si.width >> sl, 1u), std::max(si.height >> sl, 1u)) ||
         !clip(dx, dy, dw, dh, std::max(di.width >> dl, 1u), std::max(di.height >> dl, 1u)))
@@ -1588,8 +2426,10 @@ void Replayer::copy(const CopyTexture& c) {
 
     const VkImageLayout slay = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     const VkImageLayout dlay = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    barrier(si, slay);
-    if (!same) barrier(di, dlay);
+    const bool all = di.levels == 1 && zn == z_extent(di, 0) && !dx && !dy && dw == di.width && dh == di.height;
+    queue_barrier(si, slay);
+    if (!same) queue_barrier(di, dlay, true, all);
+    flush_barriers();
     // (A 3D image's slices are its z, an array's layers its subresources; a 2D-to-3D copy's counts must match.)
     const VkImageSubresourceLayers ss{si.aspect, sl, s3d ? 0 : c.src_z, s3d ? 1 : zn},
         ds{di.aspect, dl, d3d ? 0 : c.dst_z, d3d ? 1 : zn};
@@ -1648,20 +2488,99 @@ Rect scaled_present_crop(Rect crop, uint32_t guest_width, uint32_t guest_height,
     return {x, y, w, h};
 }
 
-bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop) {
+// The view the window texture is shown by, or none where a copy is needed (see the top).
+VkImageView Replayer::shown_as_it_is(GpuImage& img, const Rect& area) {
+    if (copy_presents_ || img.samples != VK_SAMPLE_COUNT_1_BIT || img.levels != 1 || img.layers != 1 ||
+        img.type != VK_IMAGE_TYPE_2D || !(img.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || area.x || area.y ||
+        area.w != img.width || area.h != img.height || fsr3_.generation || fsr3_.trace || store_->prebuild_progress().running)
+        return VK_NULL_HANDLE;
+    const VkFormat format = shown_format(img.format);
+    if (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_B8G8R8A8_UNORM) return VK_NULL_HANDLE;
+    if (!img.shown_view) {
+        auto usage = vk<VkImageViewUsageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);
+        usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        auto info = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+        info.pNext = &usage;
+        info.image = img.image;
+        info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        info.format = format;
+        info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (!(img.shown_view = image_view(info))) return VK_NULL_HANDLE;
+        img.presented = true;
+    }
+    return img.shown_view;
+}
+
+// Whether what a draw puts on this window texture could be drawn on the screen itself: nothing has to have it in between.
+bool Replayer::shows_directly(const Texture& window, TextureId picture) const {
+    const GpuImage& img = window.gpu;
+    const auto it = textures().find(picture);
+    if (it == textures().end() || !it->second.gpu) return false;
+    return (img.format == VK_FORMAT_R8G8B8A8_UNORM || img.format == VK_FORMAT_B8G8R8A8_UNORM) && img.samples == VK_SAMPLE_COUNT_1_BIT &&
+           img.levels == 1 && img.layers == 1 && !fsr3_.generation && !fsr3_.trace && !store_->prebuild_progress().running &&
+           (!g_present_filter || (g_filter_idle && g_filter_idle(it->second.gpu.width, it->second.gpu.height, img.height))) &&
+           display_.enlarges_itself(img.width, img.height, float(img.width) / float(img.height), img.height);
+}
+
+// The picture's image goes to the display, the target gets the one that was shown two pictures ago.
+bool Replayer::lend(TextureId picture) {
+    const auto it = textures().find(picture);
+    if (it == textures().end() || !it->second.gpu) return false;
+    GpuImage &now = it->second.gpu, &old = shown_[shown_next_];
+    const auto alike = [&] {
+        return old && old.format == now.format && old.type == now.type && old.width == now.width && old.height == now.height && old.levels == 1 &&
+               old.layers == 1 && old.samples == now.samples && old.usage == now.usage && old.flags == now.flags && old.open == now.open;
+    };
+    if (!alike()) {
+        retire(old);
+        old = make_image(now.format, now.aspect, it->second.desc.dim, now.width, now.height, 1, 1, 1, true, now.open);
+        if (!alike()) return false;
+    }
+    std::swap(now, old);
+    now.changed_levels = old.changed_levels = ~0u;
+    old.presented = true;
+    lent_ = picture, lent_from_ = shown_next_;
+    return true;
+}
+
+void Replayer::give_back() {
+    const auto it = textures().find(std::exchange(lent_, 0));
+    if (it == textures().end() || !it->second.gpu || !shown_[lent_from_]) return;
+    outside_pass();
+    copy_levels(shown_[lent_from_], it->second.gpu, 1);
+    ++stats_[kCopies];
+}
+
+bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop, bool may_hold) {
     flip_wait_ns_ = 0;
     static int failed = 0;
+    if (lent_) give_back();
+    bool direct = false, srgb = false;
+    if (put_off_) {
+        const auto window = textures().find(id);
+        if (put_off_->window == id && window != textures().end() && shows_directly(window->second, put_off_->picture)) {
+            const TextureDesc& d = window->second.desc;
+            const GpuImage& img = window->second.gpu;
+            const Rect area = scaled_present_crop(crop, d.width, d.height, img.width, img.height);
+            direct = !area.x && !area.y && area.w == img.width && area.h == img.height && lend(put_off_->picture);
+        }
+        if (direct) srgb = put_off_->srgb, put_off_.reset(), ++stats_[kShownDirectly];
+        else draw_put_off();
+    }
     end_pass();
     Texture* t = use(id);
     if (!t || !(t->gpu.aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
         note(failed, 10, "present of texture %llx: no colour image", static_cast<unsigned long long>(id));
+        jittered_depth_ = 0;
+        restore_fsr3_target();
         return false;
     }
     if (trace_on_ && (traced_ < 8 || (presents_seen_ & (presents_seen_ + 1)) == 0))
-        std::fprintf(stderr, "render trace: present %llu of texture %llx: %llu draws into it since its last present\n",
+        qilin::host::note("render trace: present %llu of texture %llx: %llu draws into it since its last present",
                      static_cast<unsigned long long>(presents_seen_ + 1), static_cast<unsigned long long>(id),
                      static_cast<unsigned long long>(t->draws));
     ++presents_seen_;
+    passes_->presented();
     jittered_depth_ = 0;
     t->draws = 0;
     if (profile_ns_) log_profile();
@@ -1671,37 +2590,48 @@ bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop) 
     // The window's crop (nvnWindowSetCrop), in the game's pixels (the image may be drawn larger: scaled to it) and
     // kept inside the texture: what is shown. None, or nothing left of it: all of it.
     const auto [cx, cy, cw, ch] = scaled_present_crop(crop, t->desc.width, t->desc.height, src.width, src.height);
-    if (!dst || dst.width != cw || dst.height != ch || dst.format != format) {
-        retire(dst);  // (not the one shown now: that's the other)
-        dst = make_image(format, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, cw, ch, 1, 1, 1, false);
-        dst.presented = true;
-        if (!dst || !(dst.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
-            note(failed, 10, "present: the display can't sample VkFormat %d", int(format));
-            retire(dst);
-            return false;
-        }
-    }
-    barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkImageCopy r{};
-    r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    r.srcOffset = {cx, cy, 0};
-    r.extent = {cw, ch, 1};
-    if (src.samples == VK_SAMPLE_COUNT_1_BIT) {
-        vkCmdCopyImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    const VkImageView own_view = direct ? VK_NULL_HANDLE : shown_as_it_is(src, {cx, cy, cw, ch});
+    if (direct) {
+        barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    } else if (own_view) {
+        barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     } else {
-        VkImageResolve rr{};
-        rr.srcSubresource = rr.dstSubresource = r.srcSubresource;
-        rr.srcOffset = r.srcOffset;
-        rr.extent = r.extent;
-        vkCmdResolveImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
-                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rr);
+        if (!dst || dst.width != cw || dst.height != ch || dst.format != format) {
+            retire(dst);  // (not the one shown now: that's the other)
+            dst = make_image(format, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, cw, ch, 1, 1, 1, false, false);
+            dst.presented = true;
+            if (!dst || !(dst.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+                note(failed, 10, "present: the display can't sample VkFormat %d", int(format));
+                retire(dst);
+                restore_fsr3_target();
+                return false;
+            }
+        }
+        queue_barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        queue_barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true, true);
+        flush_barriers();
+        VkImageCopy r{};
+        r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.srcOffset = {cx, cy, 0};
+        r.extent = {cw, ch, 1};
+        if (src.samples == VK_SAMPLE_COUNT_1_BIT) {
+            vkCmdCopyImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+        } else {
+            VkImageResolve rr{};
+            rr.srcSubresource = rr.dstSubresource = r.srcSubresource;
+            rr.srcOffset = r.srcOffset;
+            rr.extent = r.extent;
+            vkCmdResolveImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rr);
+        }
+        draw_progress(dst);  // while pipelines are being built ahead (pipeline.cpp)
+        barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     }
-    draw_progress(dst);  // while pipelines are being built ahead (pipeline.cpp)
-    barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     record_dumps(presents_seen_);  // (this present's number)
-    PresentFrame shown{dst.image, dst.view, dst.width, dst.height, format};
+    PresentFrame shown = own_view ? PresentFrame{src.image, own_view, src.width, src.height, format}
+                                  : PresentFrame{dst.image, dst.view, dst.width, dst.height, format};
+    if (direct) shown.format = dst.format;
     PresentFrame generated{};
     const auto pace = pacing::inputs();
     const float refresh = fsr3_.generation ? display_.refresh_rate() : 0;
@@ -1713,44 +2643,104 @@ bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop) 
             if (g_present_filter) generated = g_present_filter(cur_->cmd, generated);
         }
     }
-    if (g_present_filter) shown = g_present_filter(cur_->cmd, shown);  // (FXAA, the area downscale: runtime/post)
+    if (g_present_filter && !direct) shown = g_present_filter(cur_->cmd, shown);  // (FXAA, the area downscale: runtime/post)
     restore_fsr3_target();
+    cur_->flip = flip;
     submit_frame(ticket);
     if (generated.image) {
         const uint64_t half = uint64_t(0.5e9 / pace.frame_rate);
         if (flip > half && steady_ns() < flip - half) pacing::sleep_until(flip - half);
         display_.present_image(generated.image, generated.view, generated.width, generated.height,
-                               float(dst.width) / float(dst.height), generated.height);
+                               float(cw) / float(ch), generated.height);
         if (fsr3_.trace && presents_seen_ % 120 == 1)
-            std::fprintf(stderr, "fsr3: presented interpolated frame at base %g FPS on a %g Hz display\n",
+            qilin::host::note("fsr3: presented interpolated frame at base %g FPS on a %g Hz display",
                          double(pace.frame_rate), double(refresh));
     }
     // Keep generated and game frames half a period apart even on a faster FIFO swapchain.
-    if (flip && (generated.image || inbox().present_at_flip.load(std::memory_order_relaxed))) {
-        const uint64_t t0 = steady_ns();
-        if (t0 < flip) {
-            pacing::sleep_until(flip);
-            flip_wait_ns_ = steady_ns() - t0;
-        }
+    const bool at_flip = generated.image || inbox().present_at_flip.load(std::memory_order_relaxed);
+    HeldPresent p;
+    p.shown = shown;
+    p.aspect = float(cw) / float(ch);  // (the frame's shape stays the game's: a filter may shrink each axis on its own)
+    p.flip = at_flip ? flip : 0;
+    p.frame = presents_seen_;
+    p.since = steady_ns();
+    p.own_view = own_view != VK_NULL_HANDLE;
+    if (direct) p.enlarged = {cw, ch, srgb};
+    if (may_hold) held_present_ = p;
+    if (may_hold && !generated.image && !held_due(0)) return true;
+    held_present_.reset();
+    if (p.flip > steady_ns()) pacing::sleep_until(p.flip);
+    flip_wait_ns_ = steady_ns() - p.since;
+    show(p);
+    return true;
+}
+
+// Whether the held picture's time has come, after waiting for that `wait_us` at most.
+bool Replayer::held_due(uint32_t wait_us) {
+    const uint64_t flip = held_present_->flip, now = steady_ns(), wait = uint64_t{wait_us} * 1000;
+    if (flip > now) {
+        if (flip - now > wait) return false;
+        pacing::sleep_until(flip);
+        wait_us = 0;
     }
-    // The frame's shape stays the game's (a filter may shrink each axis on its own: stretch).
-    display_.present_image(shown.image, shown.view, shown.width, shown.height, float(dst.width) / float(dst.height),
-                           shown.height);
-    last_shown_ = shown;
+    return display_.last_picture_shown(wait_us);
+}
+
+void Replayer::wait_for_present(uint32_t max_wait_us) {
+    Inbox& in = inbox();
+    const uint64_t now = steady_ns(), flip = held_present_->flip;
+    if (flip <= now) return void(held_due(max_wait_us));
+    // (How long the frame takes the GPU decides when the next begins: seen as it ends.)
+    if (pacing::late_start() && busy()) return wait_for_gpu(uint32_t(std::min<uint64_t>(max_wait_us, (flip - now) / 1000)));
+    if (flip - now <= uint64_t{max_wait_us} * 1000) return pacing::sleep_until(flip);
+    std::unique_lock lock(in.mutex);
+    if (in.held() && busy()) {
+        lock.unlock();
+        return wait_for_gpu(max_wait_us);
+    }
+    in.work_ready.wait_for(lock, std::chrono::microseconds(max_wait_us), [&] { return in.held() && busy(); });
+}
+
+void Replayer::show_held() {
+    const HeldPresent p = *held_present_;
+    held_present_.reset();
+    const uint64_t t0 = steady_ns();
+    try {
+        show(p);
+    } catch (...) {
+        present_replayed(true);
+        throw;
+    }
+    if (timing_->on()) {
+        const uint64_t t1 = steady_ns();
+        timing_->add_present(p.frame, t1 - t0);
+        timing_->presented(p.frame, t1, p.game);
+    }
+    present_replayed(true);
+}
+
+void Replayer::show(const HeldPresent& p) {
+    const PresentFrame& shown = p.shown;
+    display_.present_image(shown.image, shown.view, shown.width, shown.height, p.aspect, p.enlarged.height ? p.enlarged.height : shown.height,
+                           p.enlarged);
+    last_shown_ = shown, last_enlarged_ = p.enlarged;
     store_->end_frame();
     const uint64_t count = inbox().presents.fetch_add(1, std::memory_order_release) + 1;
     if (stats_on_ && (count & (count - 1)) == 0) log_stats(count);
     if (memstats_every_ && count % memstats_every_ == 0) log_memstats(count);
-    shown_next_ ^= 1;
+    if (!p.own_view) shown_next_ ^= 1;
     marked_.clear();
     inputs_dumped_.clear(), input_draws_ = 0;
     if (!pending_dumps_.empty()) write_dumps();
-    return true;
 }
 
 Screenshot Replayer::screenshot() const {
-    const PresentFrame& frame = last_shown_;
+    PresentFrame frame = last_shown_;
     if (!frame.image) return {};
+    if (last_enlarged_.width) {  // as the window texture would have it
+        const qilin::host::Image& made = display_.enlarge(frame.image, frame.view, last_enlarged_);
+        frame = {made.image, made.view, made.width, made.height, made.format};
+    }
     const bool bgra = frame.format == VK_FORMAT_B8G8R8A8_UNORM || frame.format == VK_FORMAT_B8G8R8A8_SRGB;
     if (!bgra && frame.format != VK_FORMAT_R8G8B8A8_UNORM && frame.format != VK_FORMAT_R8G8B8A8_SRGB)
         return {};
@@ -1762,6 +2752,12 @@ Screenshot Replayer::screenshot() const {
     return {frame.width, frame.height, std::move(rgba)};
 }
 
+Screenshot Replayer::picture_between() const {
+    const GpuImage& img = fsr3_generated_;
+    if (!img || fsr3_last_generated_ != presents_seen_) return {};
+    return {img.width, img.height, qilin::host::read_image(gpu_, {.image = img.image, .format = img.format, .width = img.width, .height = img.height})};
+}
+
 }  // namespace nx::render::detail
 
 namespace nx::render {
@@ -1770,16 +2766,29 @@ using namespace detail;
 
 // ---- the interface ----------------------------------------------------------------------------------------------
 
-void create_texture(TextureId id, const TextureDesc& desc) { post(CreateWork{id, desc}); }
-void destroy_texture(TextureId id) { post(DestroyWork{id}); }
-void texture_written(TextureId id) { post(WrittenWork{id}); }
+void create_texture(TextureId id, const TextureDesc& desc) {
+    texture_ahead().want(id, desc);
+    post(CreateWork{id, desc});
+}
+void destroy_texture(TextureId id) {
+    texture_ahead().forget(id);
+    post(DestroyWork{id});
+}
+void texture_written(TextureId id) {
+    texture_ahead().written(id);
+    post(WrittenWork{id});
+}
+void memory_leaving(uint64_t addr, uint64_t size) { texture_ahead().leave_memory(reinterpret_cast<const uint8_t*>(addr), size); }
 
 void submit(std::span<const std::shared_ptr<const CommandList>> lists) {
     submit(std::vector<std::shared_ptr<const CommandList>>(lists.begin(), lists.end()));
 }
 
 void submit(std::vector<std::shared_ptr<const CommandList>>&& lists) {
-    post(SubmitWork{std::move(lists)});
+    SubmitWork work{std::move(lists), {}};
+    for (const auto& list : work.lists)
+        if (list) append_stretches(*list, work.stretches);
+    post(std::move(work));
 }
 
 void set_present_at_flip(bool on) { inbox().present_at_flip.store(on, std::memory_order_relaxed); }
@@ -1804,16 +2813,22 @@ void present(TextureId texture, uint64_t flip, Rect crop) {
     };
     if (ready()) return;
     const uint64_t t0 = steady_ns();
+    const qilin::rt::Waiting waiting(qilin::rt::WaitFor::pictures);
     in.done.wait(lock, ready);
     in.ahead_ns.fetch_add(steady_ns() - t0, std::memory_order_relaxed);
 }
+
+void set_one_step(bool on) { inbox().one_step.store(on, std::memory_order_relaxed); }
+void set_read_in_place(bool on) { inbox().read_in_place.store(on, std::memory_order_relaxed); }
 
 void set_anisotropy(float max_anisotropy) {
     const float value = std::isnan(max_anisotropy) ? 1.0f : std::clamp(max_anisotropy, 1.0f, 16.0f);
     inbox().anisotropy.store(value, std::memory_order_relaxed);
 }
 
-void set_present_filter(PresentFilter filter) { g_present_filter = std::move(filter); }
+void set_present_filter(PresentFilter filter, FilterIdle idle) {
+    g_present_filter = std::move(filter), g_filter_idle = std::move(idle);
+}
 void set_view_retired(ViewRetired hook) { g_view_retired = std::move(hook); }
 
 void set_frames_ahead(uint32_t frames) {
@@ -1851,7 +2866,9 @@ void finish_to(uint64_t point) {
     in.syncs.fetch_add(1, std::memory_order_relaxed);
     if (in.completed >= target) return;
     const uint64_t t0 = steady_ns();
+    const qilin::rt::Waiting waiting(qilin::rt::WaitFor::gpu);
     ++in.waiting;
+    in.wanted = std::max(in.wanted, target);
     in.work_ready.notify_one();
     in.done.wait(lock, [&] { return in.completed >= target || !in.attached; });
     --in.waiting;
@@ -1882,12 +2899,19 @@ PresentStatus last_present() {
     return {in.presents_replayed, in.last_present_has_image};
 }
 
+Screenshot picture_between() { return g_replayer ? g_replayer->picture_between() : Screenshot{}; }
 Screenshot screenshot() { return g_replayer ? g_replayer->screenshot() : Screenshot{}; }
 void break_timing_interval() { if (g_replayer) g_replayer->break_timing_interval(); }
+FrameCost frame_cost(bool wanted) { return g_replayer ? g_replayer->frame_cost(wanted) : FrameCost{}; }
+void forget_pipelines() { if (g_replayer) g_replayer->forget_pipelines(); }
 
+namespace {
+const void *g_keep_from = nullptr, *g_keep_to = nullptr;  // set_keep_buffers
+}
 void attach(qilin::host::Display& display, std::string_view timing) {
     if (g_replayer) detach();
     g_replayer = new Replayer(display, timing);
+    g_replayer->keep_buffers(g_keep_from, g_keep_to);
     Inbox& in = inbox();
     std::lock_guard lock(in.mutex);
     in.main_thread = std::this_thread::get_id();
@@ -1901,31 +2925,56 @@ void pump() {
 void pump_wait(uint32_t max_wait_us) {
     if (!g_replayer) return;
     Inbox& in = inbox();
-    {
-        // With GPU work in flight, wake often enough to see it done (finish() callers wait on that), more often while
-        // one does.
+    uint32_t gpu_wait = 0;  // a finish() waits and there is nothing to replay: only the GPU can let it go
+    if (g_replayer->holds_present()) {
+        // The picture's time first, a millisecond of it at a time; a finish() that waits hears of the GPU's in between.
+        const qilin::rt::Waiting waiting(qilin::rt::WaitFor::pace);
+        g_replayer->wait_for_present(std::min(max_wait_us, 1000u));
+    } else {
+        // With GPU work in flight, wake often enough to see it done (finish() callers wait on that).
         std::unique_lock lock(in.mutex);
-        const bool already_waiting = in.waiting > 0;
+        const bool already_waiting = in.held();
         const uint32_t wait = g_replayer->wait_for_work_us(max_wait_us, already_waiting);
-        if (wait)
+        if (wait && already_waiting && in.work.empty() && g_replayer->busy()) gpu_wait = std::min(wait, 1000u);
+        else if (wait) {
+            const qilin::rt::Waiting waiting(qilin::rt::WaitFor::work);
             in.work_ready.wait_for(lock, std::chrono::microseconds(wait), [&] {
                 return !in.work.empty() ||
-                       (!already_waiting && in.waiting && (g_replayer->has_unsubmitted_work() || g_replayer->busy()));
+                       (!already_waiting && in.held() && (g_replayer->has_unsubmitted_work() || g_replayer->busy()));
             });
+        }
     }
-    g_replayer->pump();
+    if (gpu_wait) {
+        const qilin::rt::Waiting waiting(qilin::rt::WaitFor::gpu);
+        g_replayer->wait_for_gpu(gpu_wait);
+    }
+    g_replayer->pump(true);
 }
 
-void detach() {
+void set_keep_buffers(const void* from, const void* to) {
+    g_keep_from = from, g_keep_to = to;
+    if (g_replayer) g_replayer->keep_buffers(from, to);
+}
+
+uint64_t kept_buffers() { return g_replayer ? g_replayer->kept_count() : 0; }
+
+void detach(bool lost) {
     if (!g_replayer) return;
+    if (g_replayer->holds_present()) g_replayer->present_replayed(false);  // (never shown now: nobody is to wait for it)
+    if (lost) g_replayer->device_lost();
     delete g_replayer;
     g_replayer = nullptr;
     Inbox& in = inbox();
     {
         std::lock_guard lock(in.mutex);
         in.attached = false;
+        in.completed = std::max(in.completed, in.queued - in.work.size());  // what was replayed is as done as it gets
     }
     in.done.notify_all();
+}
+
+void release_unused() {
+    if (g_replayer) g_replayer->make_room();
 }
 
 uint64_t live_images() {

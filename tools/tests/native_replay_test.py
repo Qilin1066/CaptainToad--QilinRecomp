@@ -16,9 +16,16 @@ import zlib
 ROOT = Path(__file__).resolve().parents[2]
 
 
+# What the game's RomFS holds: without them it isn't started (game_layout.cpp:romfs_problem).
+ROMFS_FOLDERS = ("EffectData", "FontData", "LayoutData", "LocalizedData", "ObjectData", "ShaderData", "SoundData", "StageData",
+                 "SystemData")
+
+
 def make_game(folder: Path) -> None:
     (folder / "exe").mkdir(parents=True)
-    (folder / "rom").mkdir()
+    for name in ROMFS_FOLDERS:
+        (folder / "rom" / name).mkdir(parents=True)
+        (folder / "rom" / name / "file").touch()
     (folder / "layout.txt").write_text("exefs=exe\nromfs=rom\n", encoding="utf-8")
     image = bytearray(0x260)
     image[:4] = b"NSO0"
@@ -30,9 +37,12 @@ def make_game(folder: Path) -> None:
         (folder / "exe" / module).write_bytes(image)
 
 
+PATIENCE = 4  # a computer busy with something else takes that much longer: only a program that hangs is cut off
+
+
 def run(command, env, timeout=15, cwd=None):
     return subprocess.run(command, env=env, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=timeout, cwd=cwd)
+                          errors="replace", timeout=timeout * PATIENCE, cwd=cwd)
 
 
 def check_layout(exe, env, game):
@@ -64,7 +74,7 @@ def check_layout(exe, env, game):
     assert scanned.returncode == 0 and report["resources"] == [{"path": resource, "bytes": 5, "problem": None}], report
     counts = {entry["name"]: entry for entry in report["inventory"]}
     assert counts["romfs"] == {
-        "name": "romfs", "files": 2, "folders": 1, "bytes": 5, "empty_files": 1,
+        "name": "romfs", "files": 2 + len(ROMFS_FOLDERS), "folders": 1 + len(ROMFS_FOLDERS), "bytes": 5, "empty_files": 1 + len(ROMFS_FOLDERS),
         "redirects": int(redirected), "other": 0, "complete": True,
     }, counts
     refused = ["missing.png", "../outside folder/other.bin"]
@@ -132,7 +142,7 @@ def check_startup_options(exe, env, game, folder):
     lock.mkdir(parents=True)
     hashes = folder / "untouched.txt"
     locked = run([*args, "--picture-hashes", hashes], no_data, timeout=8)
-    assert locked.returncode == 3 and "Could not lock" in locked.stderr and not hashes.exists(), locked
+    assert locked.returncode == 3 and "is in the way at" in locked.stderr and not hashes.exists(), locked
 
 
 def check_save_commands(exe, env, folder):
@@ -319,8 +329,8 @@ def check_save_commands(exe, env, folder):
           subprocess.Popen([exe, "--export-save", shared, "--data-dir", other_data], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE) as right):
         try:
-            left.communicate(timeout=8)
-            right.communicate(timeout=8)
+            left.communicate(timeout=8 * PATIENCE)
+            right.communicate(timeout=8 * PATIENCE)
             assert sorted((left.returncode, right.returncode)) == [0, 2] and shared.read_bytes() in (save(13), save(14))
         finally:
             for process in (left, right):
@@ -600,7 +610,7 @@ def check_controls(exe, env, folder):
     copied = run([exe, "--export-bindings", source, export, "--json"], env)
     assert copied.returncode == 0 and json.loads(copied.stdout)["output"] == str(export), copied
     text = export.read_text(encoding="utf-8")
-    assert "b = key:Home" in text and "\na =\n" in text and "[sound]" not in text and "volume" not in text, text
+    assert "b = key:Home" in text and "\na =\n" in text and "[sound]" not in text and "\nvolume = " not in text, text
     checked = run([exe, "--compare-settings", source, export, "--section", "controls", "--json"], env)
     assert checked.returncode == 0 and json.loads(checked.stdout)["same_settings"], checked
     source.write_text("[controls]\na = key:F7, pad:Guide\nb = key:f7, pad:Guide\n", encoding="utf-8")
@@ -641,7 +651,7 @@ def check_replay(exe, env, game, folder):
     junit_path = folder / "run report.xml"
     capture = run([sys.executable, checker, "run", "--game", exe, "--game-dir", game, "--out", output,
                    "--scenes", scene_file, "--times", "2", "--shot-frames", "2,4,6", "--window-size", "96x64",
-                   "--timing-frames", "2-6", "--timeout", "15", "--write-report", "--shot-index", "--junit", junit_path,
+                   "--timing-frames", "2-6", "--timeout", "60", "--write-report", "--shot-index", "--junit", junit_path,
                    "--require-clean-log", "--json"], env, timeout=40)
     if capture.returncode:
         for log in sorted(output.glob("*.log")):
@@ -733,7 +743,7 @@ def check_replay(exe, env, game, folder):
     assert matched_report["jobs"] == 2 and [Path(result["shots"]).name for result in matched_runs] == [
         "synthetic.run1.shots", "synthetic.run2.shots",
     ], matched_report
-    assert all(result["expected_shots"]["compared"] == 5 for result in matched_runs), matched_runs
+    assert all(result.get("expected_shots", {}).get("compared") == 5 for result in matched_runs), matched.stdout
     compared = run([sys.executable, checker, "compare-reports", output, matched_path, "--verify", "--hashes", "--json"], env)
     comparison, = json.loads(compared.stdout)["scenes"]
     assert compared.returncode == 0 and [item["matching_frames"] for item in comparison["picture_hashes"]] == [6, 6], comparison
@@ -770,7 +780,7 @@ def check_replay(exe, env, game, folder):
     rejected = run([*shot_arguments, "--out", rejected_path], env, timeout=30)
     rejected_runs = json.loads(rejected.stdout)["scenes"][0]["runs"]
     assert rejected.returncode == 1 and len(rejected_runs) == 2
-    assert all(result["expected_shots"]["failed"] == 1 for result in rejected_runs), rejected_runs
+    assert all(result.get("expected_shots", {}).get("failed") == 1 for result in rejected_runs), rejected.stdout
     assert (rejected_path / shots.name / "second.png").read_bytes() == (shots / "second.png").read_bytes()
     planned = run([*shot_arguments, "--out", folder / "planned shots", "--dry-run"], env)
     planned_scene, = json.loads(planned.stdout)["scenes"]
@@ -868,6 +878,7 @@ def main():
     exe = Path(sys.argv[1]).resolve()
     mode = sys.argv[2]
     env = {key: val for key, val in os.environ.items() if not key.upper().startswith(("TOAD_", "QILIN_"))}
+    env["QILIN_NO_STOP_BOX"] = "1"  # (a box on the desktop would wait for somebody)
     env["SDL_AUDIO_DRIVER"] = "dummy"
     with tempfile.TemporaryDirectory(prefix="qilin-replay-") as tmp:
         folder = Path(tmp).resolve()

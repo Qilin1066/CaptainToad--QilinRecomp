@@ -11,6 +11,7 @@
 #include "process.hpp"
 #include <nx/runtime.h>
 
+#include "core_mask.hpp"
 #include "kernel.h"
 #include <nx/replay/replay.hpp>
 
@@ -74,24 +75,17 @@ uint64_t get_info(uint32_t type, uint32_t handle, uint64_t sub, uint32_t& rc) {
 
 // (handle, ideal core, affinity mask): the core a thread then reports with svcGetCurrentProcessorNumber. Engines
 // keep one job queue per core and pick theirs that way (workers never see their jobs while every thread reports
-// core 0). An ideal core other than 0..3 and the special -1 (any), -2 (the process's) and -3 (unchanged) is refused
-// as Horizon refuses it (InvalidCoreId), before it is used as a shift count (by 64 or more, or negative: undefined).
+// core 0). What is taken and what is refused: core_mask.hpp.
 uint32_t set_thread_core_mask(uint32_t handle, int32_t ideal, uint64_t mask) {
-    constexpr uint32_t kInvalidCoreId = 1 | (113 << 9);
-    constexpr int32_t kCores = 4;
-    if (ideal < -3 || ideal >= kCores) return kInvalidCoreId;
-    auto t = std::dynamic_pointer_cast<KThread>(handle_get(handle));
+    const auto t = std::dynamic_pointer_cast<KThread>(handle_get(handle));
     if (!t) return 0xE401;  // InvalidHandle
-    if (ideal == -3) return 0;  // -3: keep the ideal core
-    if (ideal == -2) ideal = 0;       // the process's default core (main.npdm)
-    if (ideal < 0 || !((mask >> ideal) & 1))
-        for (int k = 0; k < kCores; k++)
-            if ((mask >> k) & 1) {
-                ideal = k;
-                break;
-            }
-    if (ideal >= 0) t->core.store(ideal, std::memory_order_relaxed);
-    if (mask & 0xF) t->affinity.store(mask & 0xF, std::memory_order_relaxed);
+    static std::mutex lock;  // (three values that go together)
+    const std::lock_guard hold(lock);
+    Cores cores{t->ideal_core.load(), t->core.load(), t->affinity.load()};
+    if (const uint32_t refused = change_cores(cores, ideal, mask)) return refused;
+    t->ideal_core.store(cores.ideal, std::memory_order_relaxed);
+    t->core.store(cores.running, std::memory_order_relaxed);
+    t->affinity.store(cores.affinity, std::memory_order_relaxed);
     return 0;
 }
 

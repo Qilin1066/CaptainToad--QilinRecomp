@@ -1,4 +1,5 @@
 #include "qilin/host/cache_file.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 
 #include <array>
@@ -42,14 +43,14 @@ std::filesystem::path cache_target(const std::filesystem::path& path) {
 }
 
 // Whether a file's name is one replace() gives a temporary: ".qilin.tmp.cache.<process>.<number>".
-bool is_temporary_name(std::u8string_view name) {
-    constexpr std::u8string_view prefix = u8".qilin.tmp.cache.";
+bool is_temporary_name(std::string_view name) {
+    constexpr std::string_view prefix = ".qilin.tmp.cache.";
     if (!name.starts_with(prefix)) return false;
     name.remove_prefix(prefix.size());
-    const size_t dot = name.find(u8'.');
+    const size_t dot = name.find('.');
     if (dot == 0 || dot == name.npos || dot + 1 == name.size()) return false;
     for (size_t k = 0; k < name.size(); ++k)
-        if (k != dot && (name[k] < u8'0' || name[k] > u8'9')) return false;
+        if (k != dot && (name[k] < '0' || name[k] > '9')) return false;
     return true;
 }
 
@@ -114,7 +115,7 @@ void remove_stale_temporaries(const std::filesystem::path& path) {
     const auto now = fs::file_time_type::clock::now();
     std::vector<fs::path> stale;
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!is_temporary_name(it->path().filename().u8string())) continue;
+        if (!is_temporary_name(utf8_path(it->path().filename()))) continue;
         std::error_code status;
         const auto written = fs::last_write_time(it->path(), status);
         if (!status && fs::is_regular_file(it->symlink_status(status)) && now - written > std::chrono::minutes(10))
@@ -123,10 +124,10 @@ void remove_stale_temporaries(const std::filesystem::path& path) {
     for (const fs::path& file : stale) fs::remove(file, ec);
 }
 
-// Write a unique sibling temporary, synced and
+// Write a unique sibling temporary, synced (with `flush`) and
 // closed before replacing the last complete cache. No game data belongs here.
 template <typename Write>
-bool replace(const std::filesystem::path& path, Write write_contents) {
+bool replace(const std::filesystem::path& path, Write write_contents, bool flush = true) {
     remove_stale_temporaries(path);
 #ifdef _WIN32
     const int pid = _getpid();
@@ -142,7 +143,7 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
         if (!file && errno != EEXIST) break;
     }
     if (!file) return false;
-    bool ok = write_contents(file) && rt::sync_file(file);
+    bool ok = write_contents(file) && (!flush || rt::sync_file(file));
     if (std::fclose(file) != 0) ok = false;
     if (ok) {
         std::error_code ec;
@@ -165,13 +166,13 @@ bool write(const std::filesystem::path& path, std::string_view bytes) {
     return write_parts(path, std::span(&bytes, 1));
 }
 
-bool write_parts(const std::filesystem::path& path, std::span<const std::string_view> parts) {
+bool write_parts(const std::filesystem::path& path, std::span<const std::string_view> parts, bool flush) {
     const auto target = cache_target(path);
     return !target.empty() && replace(target, [&](std::FILE* file) {
         for (const auto part : parts)
             if (!put(file, part)) return false;
         return true;
-    });
+    }, flush);
 }
 
 // Keep a key journal whole on failure, so the producer can retry every byte

@@ -15,6 +15,7 @@ struct Fn {
     nx::Fn opt;
     const char* name;
     const char* recipe;  // how the micro-benchmark builds its inputs (bench_main.cpp)
+    uint64_t results = ~0ull;  // registers compared after it (x0-x31, v0-v31): with --live-calls the others may differ
 };
 
 struct Module {
@@ -26,8 +27,9 @@ struct Module {
     bool flags_exact;     // NZCV is compared (it is not kept across returns with --flags-locals)
 };
 
-// What a call to a function that was not lifted does: changes what a callee may change, from its arguments.
-void stub(nx::CPU& c, uint64_t target);
+// What a call to a function that was not lifted does: changes what a callee may change, from its arguments (reads: the
+// registers it may take, x0-x31 and v0-v31).
+void stub(nx::CPU& c, uint64_t target, uint64_t reads = ~0ull);
 
 struct Register {
     explicit Register(const Module& m);

@@ -9,9 +9,14 @@
 #include <cstdint>
 
 #include <nx/scene_capture.hpp>
+#include <deque>
+#include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -57,6 +62,9 @@ void destroy_texture(TextureId id);
 // The game wrote texels into the texture's memory (nvnTextureWriteTexels, a copy into its pool): upload them before
 // the next replayed use.
 void texture_written(TextureId id);
+// The guest is about to give [addr, addr + size) back to the system: no thread of the renderer's reads textures ahead of
+// their draws from it once this returns (what commands still use, the game itself waits for).
+void memory_leaving(uint64_t addr, uint64_t size);
 
 // ---- programs, texture and sampler pools -------------------------------------------------------------------------
 // NVN state crosses as NVN's own enum numbers (uint32_t, named in the comments); the renderer maps them to Vulkan.
@@ -70,6 +78,8 @@ struct ShaderStage {
 // Again for an id that exists: replaces that program (SetShaders again). Draws with a program any of whose stages has
 // no info draw nothing.
 void create_program(ProgramId id, std::span<const ShaderStage> stages);
+// The hash a program is told by, into the shader's kept_hash (ShaderPack::open's `hash`). Any thread.
+void hash_stage(const nx::gpu::ShaderInfo& info);
 void destroy_program(ProgramId id);
 
 // NVNtextureView, resolved: what a pool entry shows of its texture.
@@ -110,16 +120,39 @@ void set_depth_mode(uint32_t nvn_mode);
 struct Rect {
     int32_t x = 0, y = 0;
     uint32_t w = 0, h = 0;
+    bool operator==(const Rect&) const = default;
 };
 // The subresource and format a pass draws through. Zero selects the texture's base level, layer or format.
 struct TargetView {
     uint32_t level = 0, layer = 0, nvn_format = 0;
     bool operator==(const TargetView&) const = default;
 };
+// Up to eight, held in place.
+class ColorTargets {
+public:
+    ColorTargets() = default;
+    ColorTargets(std::initializer_list<TextureId> ids) {
+        for (const TextureId id : ids) push_back(id);
+    }
+    void push_back(TextureId id) {
+        if (size_ < ids_.size()) ids_[size_++] = id;
+    }
+    size_t size() const { return size_; }
+    bool empty() const { return !size_; }
+    TextureId operator[](size_t k) const { return ids_[k]; }
+    const TextureId* begin() const { return ids_.data(); }
+    const TextureId* end() const { return ids_.data() + size_; }
+    bool operator==(const ColorTargets&) const = default;  // (the places past the last are 0)
+
+private:
+    std::array<TextureId, 8> ids_{};
+    uint32_t size_ = 0;
+};
 struct SetRenderTargets {
-    std::vector<TextureId> colors;  // 0 for an unused slot
+    ColorTargets colors;  // 0 for an unused slot
     TextureId depth = 0;
     std::array<TargetView, 9> views{};  // colour slots 0..7, then the depth target
+    bool operator==(const SetRenderTargets&) const = default;
 };
 struct ClearColor {
     uint32_t index = 0;   // colour target slot
@@ -133,9 +166,11 @@ struct ClearDepthStencil {
 };
 struct SetViewport {
     float x = 0, y = 0, w = 0, h = 0;
+    bool operator==(const SetViewport&) const = default;
 };
 struct SetScissor {
     Rect rect;
+    bool operator==(const SetScissor&) const = default;
 };
 struct CopyTexture {
     TextureId src, dst;
@@ -149,6 +184,7 @@ struct CopyTexture {
 // -- programs and resources --
 struct BindProgram {
     ProgramId program = 0;
+    bool operator==(const BindProgram&) const = default;
 };
 // Constant bank c[3 + index] of a stage.
 struct BindUniformBuffer {
@@ -156,6 +192,7 @@ struct BindUniformBuffer {
     uint32_t index = 0;
     const uint8_t* memory = nullptr;
     uint64_t size = 0;
+    bool operator==(const BindUniformBuffer&) const = default;
 };
 struct BindStorageBuffer {
     Stage stage = Stage::vertex;
@@ -170,20 +207,24 @@ struct UpdateUniformBuffer {
 };
 struct SetTexturePool {
     uint64_t pool = 0;
+    bool operator==(const SetTexturePool&) const = default;
 };
 struct SetSamplerPool {
     uint64_t pool = 0;
+    bool operator==(const SetSamplerPool&) const = default;
 };
 // NVNtextureHandle / NVNimageHandle: texture index | sampler index << 20, in the current pools.
 struct BindTexture {
     Stage stage = Stage::vertex;
     uint32_t index = 0;
     uint64_t handle = 0;
+    bool operator==(const BindTexture&) const = default;
 };
 struct BindImage {
     Stage stage = Stage::vertex;
     uint32_t index = 0;
     uint64_t handle = 0;
+    bool operator==(const BindImage&) const = default;
 };
 
 // -- vertex input --
@@ -191,16 +232,19 @@ struct BindVertexBuffer {
     uint32_t index = 0;  // stream
     const uint8_t* memory = nullptr;
     uint64_t size = 0;
+    bool operator==(const BindVertexBuffer&) const = default;
 };
 struct VertexAttrib {
     uint32_t nvn_format = 0;  // NVNformat (the vertex ones included); 0: the location is unused
     uint32_t stream = 0, offset = 0;
+    bool operator==(const VertexAttrib&) const = default;
 };
 struct SetVertexAttribs {
     std::vector<VertexAttrib> attribs;  // by location
 };
 struct VertexStream {
     uint32_t stride = 0, divisor = 0;  // divisor 0: per vertex; n: per n instances
+    bool operator==(const VertexStream&) const = default;
 };
 struct SetVertexStreams {
     std::vector<VertexStream> streams;
@@ -215,6 +259,7 @@ struct SetBlend {
     uint32_t target = 0;
     uint32_t src_rgb = 2, dst_rgb = 1, src_alpha = 2, dst_alpha = 1;
     uint32_t eq_rgb = 1, eq_alpha = 1;
+    bool operator==(const SetBlend&) const = default;
 };
 // NVNcolorState. Logic ops: CLEAR 0 .. SET 15 (GL order less 0x1500).
 struct SetColorState {
@@ -224,69 +269,86 @@ struct SetColorState {
     // NVNalphaFunc (NEVER 1 .. ALWAYS 8): target 0's alpha against the SetAlphaRef value; a failing fragment is
     // discarded (by the translated fragment shaders, through the support buffer).
     uint32_t alpha_func = 8;
+    bool operator==(const SetColorState&) const = default;
 };
 // NVNchannelMaskState: 4 bits (r, g, b, a) per target, target n at bits 4n.
 struct SetChannelMasks {
     uint32_t masks = 0xFFFFFFFF;
+    bool operator==(const SetChannelMasks&) const = default;
 };
 // NVNdepthStencilState. Functions: NEVER 1, LESS 2, EQUAL 3, LEQUAL 4, GREATER 5, NOTEQUAL 6, GEQUAL 7, ALWAYS 8.
 // Stencil ops: KEEP 1, ZERO 2, REPLACE 3, INCR 4, DECR 5, INVERT 6, INCR_WRAP 7, DECR_WRAP 8.
 struct StencilFace {
-    uint32_t fail = 1, depth_fail = 1, pass = 1, func = 8;
+    uint8_t fail = 1, depth_fail = 1, pass = 1, func = 8;
+    bool operator==(const StencilFace&) const = default;
 };
 struct SetDepthStencil {
     bool depth_test = false, depth_write = true;
-    uint32_t depth_func = 2;
+    uint8_t depth_func = 2;
     bool stencil_test = false;
     StencilFace front, back;
+    bool operator==(const SetDepthStencil&) const = default;
 };
 // NVNpolygonState. Cull: NONE 0, FRONT 1, BACK 2, FRONT_AND_BACK 3. Front face: CW 0, CCW 1. Polygon mode: POINT 0,
 // LINE 1, FILL 2. Offset enables: bit 0 point, 1 line, 2 fill.
 struct SetPolygon {
     uint32_t cull = 0, front_face = 1, mode = 2, offset_enables = 0;
+    bool operator==(const SetPolygon&) const = default;
 };
 // NVNmultisampleState.
 struct SetMultisample {
     uint32_t samples = 1;
     bool alpha_to_coverage = false;
+    bool operator==(const SetMultisample&) const = default;
 };
 struct SetBlendColor {
     float rgba[4]{};
+    bool operator==(const SetBlendColor&) const = default;
 };
 struct SetDepthBias {
     float factor = 0, units = 0, clamp = 0;
+    bool operator==(const SetDepthBias&) const = default;
 };
 struct StencilValues {
     uint32_t ref = 0, value_mask = 0xFF, write_mask = 0xFF;
+    bool operator==(const StencilValues&) const = default;
 };
 struct SetStencilValues {
     StencilValues front, back;
+    bool operator==(const SetStencilValues&) const = default;
 };
 struct SetLineWidth {
     float width = 1;
+    bool operator==(const SetLineWidth&) const = default;
 };
 struct SetPointSize {
     float size = 1;
+    bool operator==(const SetPointSize&) const = default;
 };
 struct SetDepthRange {
     float near_z = 0, far_z = 1;
+    bool operator==(const SetDepthRange&) const = default;
 };
 struct SetPrimitiveRestart {
     bool enable = false;
     uint32_t index = 0xFFFFFFFF;
+    bool operator==(const SetPrimitiveRestart&) const = default;
 };
 // nvnCommandBufferSetDepthClamp: depth clamped to the depth range instead of primitives clipped at near and far.
 // agl's shadow maps turn it on so casters in front of the light's near plane still cast.
 struct SetDepthClamp {
     bool enable = false;
+    bool operator==(const SetDepthClamp&) const = default;
 };
 // nvnCommandBufferSetRasterizerDiscard: primitives go no further than the vertex stages.
 struct SetRasterizerDiscard {
     bool enable = false;
+    bool operator==(const SetRasterizerDiscard&) const = default;
 };
 // nvnCommandBufferSetAlphaRef: the alpha test's reference (SetColorState::alpha_func).
 struct SetAlphaRef {
     float ref = 0;
+    bool operator==(const SetAlphaRef&) const = default;
 };
 
 // -- draws and compute --
@@ -298,9 +360,9 @@ struct Draw {
     uint32_t first_instance = 0, instances = 1;
 };
 struct DrawIndexed {
-    uint32_t topology = 4, index_type = 1;
+    uint16_t topology = 4, index_type = 1;
+    uint32_t size = 0;                 // bytes at `indices`
     const uint8_t* indices = nullptr;  // the index buffer at its first index used
-    uint64_t size = 0;                 // bytes there
     int32_t base_vertex = 0;
     uint32_t count = 0;
     uint32_t first_instance = 0, instances = 1;
@@ -346,14 +408,53 @@ struct SceneDepth {
     TextureId texture = 0;
 };
 
-using Command = std::variant<SetRenderTargets, ClearColor, ClearDepthStencil, SetViewport, SetScissor, CopyTexture,
-                             BindProgram, BindUniformBuffer, BindStorageBuffer, UpdateUniformBuffer, SetTexturePool,
-                             SetSamplerPool, BindTexture, BindImage, BindVertexBuffer, SetVertexAttribs,
-                             SetVertexStreams, SetBlend, SetColorState, SetChannelMasks, SetDepthStencil, SetPolygon,
+// Values kept until the program ends.
+inline const void* kept_for_good(std::shared_ptr<const void> value) {
+    static std::mutex lock;
+    static auto* const kept = new std::deque<std::shared_ptr<const void>>;
+    const std::lock_guard lk(lock);
+    return kept->emplace_back(std::move(value)).get();
+}
+
+// A large command that is recorded seldom, held outside the variant: its size would otherwise be every command's
+// (a frame has thousands, most of them a pointer and a number). Only named here, so that a command is plain bytes and
+// a list of them is let go in one step: what it names belongs to its list (CommandList::keep), or, made from a value,
+// stays for good (what a game has a few dozen of, its vertex layouts).
+template <class T>
+class Boxed {
+public:
+    Boxed(T value) : value_(static_cast<const T*>(kept_for_good(std::make_shared<const T>(std::move(value))))) {}
+    explicit Boxed(const std::shared_ptr<const T>& kept) : value_(kept.get()) {}
+    const T& operator*() const { return *value_; }
+    const T* operator->() const { return value_; }
+
+private:
+    const T* value_;
+};
+
+using Command = std::variant<Boxed<SetRenderTargets>, ClearColor, ClearDepthStencil, SetViewport, SetScissor, Boxed<CopyTexture>,
+                             BindProgram, BindUniformBuffer, BindStorageBuffer, Boxed<UpdateUniformBuffer>, SetTexturePool,
+                             SetSamplerPool, BindTexture, BindImage, BindVertexBuffer, Boxed<SetVertexAttribs>,
+                             Boxed<SetVertexStreams>, SetBlend, SetColorState, SetChannelMasks, SetDepthStencil, SetPolygon,
                              SetMultisample, SetBlendColor, SetDepthBias, SetStencilValues, SetLineWidth, SetPointSize,
-                             SetDepthRange, SetPrimitiveRestart, Draw, DrawIndexed, DrawIndirect, DrawIndexedIndirect,
-                             Dispatch, DispatchIndirect, Barrier, ClearTexture, SetDepthClamp, SetRasterizerDiscard,
-                             SetAlphaRef, SceneCapture, SceneDepth>;
+                             SetDepthRange, SetPrimitiveRestart, Draw, DrawIndexed, DrawIndirect, Boxed<DrawIndexedIndirect>,
+                             Dispatch, DispatchIndirect, Barrier, Boxed<ClearTexture>, SetDepthClamp, SetRasterizerDiscard,
+                             SetAlphaRef, Boxed<SceneCapture>, SceneDepth>;
+static_assert(sizeof(Command) <= 40 && std::is_trivially_copyable_v<Command>,
+              "a large command, or one that owns memory, belongs in a Boxed one");
+
+template <class T, class V>
+inline constexpr bool alternative_of = false;
+template <class T, class... A>
+inline constexpr bool alternative_of<T, std::variant<A...>> = (std::is_same_v<T, A> || ...);
+
+// The command if it is a T, boxed or not (null: it isn't).
+template <class T>
+const T* command_if(const Command* c) {
+    if constexpr (alternative_of<T, Command>) return std::get_if<T>(c);
+    else if (const auto* boxed = std::get_if<Boxed<T>>(c)) return &**boxed;
+    return nullptr;
+}
 
 // nvnCommandBufferReportCounter: an NVNcounterData (16 bytes: the counter, then the GPU timestamp) the NVN layer
 // writes to guest memory when the list is submitted. The renderer leaves them alone.
@@ -363,9 +464,47 @@ struct CounterReport {
 };
 
 struct CommandList {
+    // nvnCommandBufferCallCommands: another list's commands, in place, ahead of commands[at] (at == commands.size():
+    // after the last). Named, not copied: an engine calls the same lists for most of what it draws, every frame.
+    struct Call {
+        size_t at = 0;
+        std::shared_ptr<const CommandList> list;
+    };
     std::vector<Command> commands;
+    std::vector<Call> calls;  // in order
+    size_t called = 0;        // the commands of all of them, their own calls' too
     std::vector<CounterReport> counters;
+    std::vector<std::shared_ptr<const void>> kept;  // what its boxed commands name
+
+    // `value` for as long as the list, as a command of it.
+    template <class T>
+    Boxed<T> keep(T value) {
+        auto held = std::make_shared<const T>(std::move(value));
+        const Boxed<T> boxed(held);
+        kept.push_back(std::move(held));
+        return boxed;
+    }
+    void call(std::shared_ptr<const CommandList> list) {
+        const size_t n = list ? list->length() : 0;
+        if (!n) return;
+        calls.push_back({commands.size(), std::move(list)});
+        called += n;
+    }
+    size_t length() const { return commands.size() + called; }
+    // What it takes of the command memory: a list of counter reports alone isn't an empty one.
+    size_t entries() const { return length() + counters.size(); }
 };
+// A list's commands in order, its calls' in their places: the stretches of them, valid as long as the list.
+inline void append_stretches(const CommandList& list, std::vector<std::span<const Command>>& out) {
+    const std::span<const Command> own(list.commands);
+    size_t from = 0;
+    for (const CommandList::Call& c : list.calls) {
+        if (c.at > from) out.push_back(own.subspan(from, c.at - from));
+        from = c.at;
+        append_stretches(*c.list, out);
+    }
+    if (own.size() > from) out.push_back(own.subspan(from));
+}
 
 // nvnQueueSubmitCommands: the lists in order. A list may be submitted many times; the caller passes it each time.
 void submit(std::span<const std::shared_ptr<const CommandList>> lists);
@@ -385,10 +524,22 @@ void flipped(uint64_t ns);
 // How many presents a game thread may run ahead of the replay: 1 for low latency (or without vsync), 2 with FIFO
 // vsync. Clamped to 1..3; takes effect at the next present.
 void set_frames_ahead(uint32_t frames);
+// Buffers between these addresses that the game doesn't write to stay on the graphics card instead of being copied each
+// frame (none until set). The pages of what the draws read become read-only until they are written to, so this is only
+// for memory made for the guest: never this program's own heap or stacks. The main thread, now or before attach.
+void set_keep_buffers(const void* from, const void* to);
+uint64_t kept_buffers();  // how many are on the card now (tests, stats)
 // Anisotropic filtering for the game's mipmapped textures (the settings' anisotropic_filtering): 1 keeps each
 // sampler's own; 2..16 raises theirs to it (never lowers; clamped to the device's limit; depth-compare samplers keep
 // theirs). Samplers made from then on; any thread. The present path's hooks are in present.hpp.
 void set_anisotropy(float max_anisotropy);
+// Targets read in place where the device can and draws in tiles (a phone's): the scene is then one pass where the game's
+// ground shadows made it ten. For players whose driver gets it wrong: false. Any thread; default true.
+void set_read_in_place(bool on);
+// The game's finished picture enlarged to the window's size in one step, not to the window texture's first: one draw over the
+// whole screen less, the values rounded otherwise. Not with a filter of the present path or the display's. Any thread;
+// default false.
+void set_one_step(bool on);
 // nvnQueueFinish / sync waits: returns once everything submitted so far has been replayed on the GPU.
 void finish();
 // A point in the work handed over so far (nvnQueueFenceSync), and the wait for it (nvnSyncWait): returns once
@@ -410,6 +561,14 @@ struct Screenshot {
 };
 // Main thread. Reads the last game image after its post-processing and before the display adds overlays.
 Screenshot screenshot();
+// Main thread, for the frame-time overlay: what a frame costs the graphics card and the thread that records it, in
+// milliseconds and smoothed. Measured from the first call with `wanted` until one without; 0 while not known.
+struct FrameCost {
+    double gpu_ms = 0, record_ms = 0;
+};
+FrameCost frame_cost(bool wanted);
+// Main thread: the pipelines kept on disk for this graphics card are deleted when the game ends, and made anew.
+void forget_pipelines();
 // Main thread. The next frame starts a new interval after gameplay was paused.
 void break_timing_interval();
 
@@ -419,11 +578,17 @@ void attach(qilin::host::Display& display, std::string_view timing = {});
 // Replays what was submitted and presents; returns at once when there is nothing to do. Main thread only.
 void pump();
 // pump(), after waiting up to `max_wait_us` microseconds for something to do (work submitted, or GPU work finishing
-// that a finish() is waiting on): for a main loop that would otherwise spin. Main thread only.
+// that a finish() is waiting on): for a main loop that would otherwise spin. A picture whose time hasn't come
+// (set_present_at_flip, or the display hasn't shown the last one) is kept for a later call. Main thread only.
 void pump_wait(uint32_t max_wait_us);
 // At shutdown, before the display is destroyed (main thread): waits for the GPU and destroys every Vulkan object the
 // renderer made. Textures keep their descriptions and are made again after another attach. Threads waiting in
-// finish() or present() return.
-void detach();
+// finish() or present() return. `lost`: after a pump() that threw host::DeviceLost, with nothing waited for: the next
+// attach() goes on with the textures as guest memory has them and the programs, samplers and work the game handed over.
+void detach(bool lost = false);
+// Gives back graphics memory that nothing has asked for in a while (spare buffers, images and kept vertices that no draw
+// of the last seconds used; they come back from guest memory when they are next drawn with). Waits for the GPU. Between
+// two pump() calls, main thread only.
+void release_unused();
 
 }  // namespace nx::render

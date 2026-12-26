@@ -30,6 +30,7 @@ struct PipelineDesc {
     } attribs[32]{};
     uint32_t instanced = 0;  // bit per stream with a divisor
     uint32_t depth_clamp = 0;
+    uint32_t late_tests = 0;  // 1: draw_tests_late() said so of the draw (PipelineKey's)
 };
 static_assert(std::has_unique_object_representations_v<PipelineDesc>,
               "PipelineDesc: no padding (hashed and compared as bytes)");
@@ -51,7 +52,12 @@ struct KeyResult {
     uint32_t bad_format = 0;    // a vertex format the device can't read (NVN's), fed zeros
 };
 KeyResult make_key(const PipelineDesc& d, const TargetFormats& targets, uint64_t program_lo, uint64_t program_hi,
-                   uint32_t vs_input_mask, const qilin::host::Gpu& gpu);
+                   uint32_t vs_input_mask, uint32_t outputs, const qilin::host::Gpu& gpu);
+
+// The colour targets a draw writes, a bit each: a channel its masks leave open and its fragment shader has an output for
+// (`outputs`: ShaderInfo::fragment_output_map; 0: not known, all). On the console a target without an output stays as it
+// is; in Vulkan it takes an undefined value wherever the mask is open.
+uint32_t written_targets(uint32_t masks, uint32_t outputs);
 
 // The key with what the device sets per draw taken out (left as in a default state).
 PipelineKey canonical(const PipelineKey& full, const DynamicCaps& caps);

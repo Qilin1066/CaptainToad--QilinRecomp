@@ -61,8 +61,9 @@ void copy_full_gob(uint8_t* gob, uint8_t* lin, uint64_t pitch) {
         copy_full_row<kToLinear>(gob + row_start(y), lin + y * pitch);
 }
 
+// The rows of GOBs [first, last) of every slice (all of them without).
 template <bool kToLinear>
-void walk(uint8_t* tiled, uint8_t* lin, const Surface& s) {
+void walk(uint8_t* tiled, uint8_t* lin, const Surface& s, uint64_t first = 0, uint64_t last = UINT64_MAX) {
     const uint32_t bh = clamp_log2(s.block_height_log2), bd = clamp_log2(s.block_depth_log2);
     const uint32_t bh_mask = (1u << bh) - 1, bd_mask = (1u << bd) - 1;
     const uint64_t pitch = uint64_t(s.width) * s.bytes_per_element;
@@ -73,11 +74,12 @@ void walk(uint8_t* tiled, uint8_t* lin, const Surface& s) {
     const uint64_t block_row = block * gobs_x;                                   // a row of blocks
     const uint64_t slab = block_row * div_up(s.height, uint64_t(kGobHeight) << bh);  // a block's worth of slices
     const uint64_t slice = pitch * s.height;
+    const uint64_t y_end = last < div_up(s.height, kGobHeight) ? last * kGobHeight : s.height;
     for (uint32_t z = 0; z < s.depth; z++) {
         // GOB (gy, gz) inside a block is at (gz * 2^bh + gy) * 512.
         uint8_t* zt = tiled + (z >> bd) * slab + (uint64_t(z & bd_mask) << (9 + bh));
         uint8_t* zl = lin + z * slice;
-        for (uint64_t y = 0; y < s.height; y += kGobHeight) {
+        for (uint64_t y = first * kGobHeight; y < y_end; y += kGobHeight) {
             const uint32_t gy = static_cast<uint32_t>(y / kGobHeight);
             uint8_t* t = zt + (gy >> bh) * block_row + (uint64_t(gy & bh_mask) << 9);
             uint8_t* l = zl + y * pitch;
@@ -287,7 +289,8 @@ TextureLayout describe_texture(const TextureDesc& t) {
     return out;
 }
 
-bool deswizzle_texture(const TextureLayout& layout, std::span<const uint8_t> tiled, std::span<uint8_t> linear) {
+bool deswizzle_texture(const TextureLayout& layout, std::span<const uint8_t> tiled, std::span<uint8_t> linear,
+                       const ShareRows& share) {
     if (layout.levels.empty() || !layout.layers || tiled.size() < layout.tiled_size || linear.size() < layout.linear_size ||
         overlap(tiled.first(layout.tiled_size), linear.first(layout.linear_size))) return false;
     // Validate every subresource first so an invalid subrange cannot leave a partial result.
@@ -307,11 +310,20 @@ bool deswizzle_texture(const TextureLayout& layout, std::span<const uint8_t> til
             linear_end > layout.linear_size) return false;
     }
     for (const LevelLayout& l : layout.levels) {
-        for (uint32_t layer = 0; layer < layout.layers; layer++) {
-            const uint64_t from = layer * layout.tiled_layer_stride + l.tiled_offset;
-            const uint64_t to = l.linear_offset + layer * l.linear_layer_size;
-            walk<true>(const_cast<uint8_t*>(tiled.data() + from), linear.data() + to, l.surface);
-        }
+        // Every layer's rows of GOBs, counted through.
+        const uint64_t gob_rows = div_up(l.surface.height, kGobHeight);
+        const auto rows = [&](uint64_t first, uint64_t last) {
+            while (first < last) {
+                const uint64_t layer = first / gob_rows, row = first % gob_rows, end = std::min(gob_rows, row + (last - first));
+                const uint64_t from = layer * layout.tiled_layer_stride + l.tiled_offset;
+                const uint64_t to = l.linear_offset + layer * l.linear_layer_size;
+                walk<true>(const_cast<uint8_t*>(tiled.data() + from), linear.data() + to, l.surface, row, end);
+                first += end - row;
+            }
+        };
+        constexpr uint64_t kWorthSharing = 1u << 20;  // (less is done before another thread is awake)
+        if (share && l.linear_layer_size * layout.layers >= kWorthSharing) share(gob_rows * layout.layers, rows);
+        else rows(0, gob_rows * layout.layers);
     }
     return true;
 }

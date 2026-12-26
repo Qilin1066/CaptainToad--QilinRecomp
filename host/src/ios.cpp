@@ -2,6 +2,7 @@
 // host/src/ios.cpp, with this game's names.
 #include "qilin/host/ios.hpp"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <SDL3/SDL.h>
 #include <TargetConditionals.h>
 #include <execinfo.h>
@@ -64,6 +65,56 @@ namespace qilin::host::ios {
 
 namespace {
 std::filesystem::path g_log_file;
+
+// The game's menu, under which it stands still: menu.cpp knows the key (a menu already open stays). The system tells
+// these on threads of its own.
+void pause_game() {
+    (void)SDL_RunOnMainThread(
+        [](void*) {
+            SDL_Window* const window = SDL_GetKeyboardFocus();
+            if (!window) return;
+            for (const bool down : {true, false}) {
+                SDL_Event e{};
+                e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+                e.key.windowID = SDL_GetWindowID(window);
+                e.key.scancode = SDL_SCANCODE_MEDIA_PAUSE;
+                e.key.key = SDLK_MEDIA_PAUSE;
+                e.key.down = down;
+                (void)SDL_PushEvent(&e);
+            }
+        },
+        nullptr, false);
+}
+
+// `key`'s number in a notification's facts, or 0.
+int number_in(CFDictionaryRef facts, CFStringRef key) {
+    const void* const number = facts ? CFDictionaryGetValue(facts, key) : nullptr;
+    int value = 0;
+    if (!number || CFGetTypeID(number) != CFNumberGetTypeID() || !CFNumberGetValue(static_cast<CFNumberRef>(number), kCFNumberIntType, &value)) return 0;
+    return value;
+}
+
+// AVAudioSession's word that the sound goes another way: the headphones unplugged or out of reach (its reason 2, the old
+// device gone), after which the speaker plays on aloud.
+void on_route_change(CFNotificationCenterRef, void*, CFNotificationName, const void*, CFDictionaryRef facts) {
+    if (number_in(facts, CFSTR("AVAudioSessionRouteChangeReasonKey")) == 2) pause_game();
+}
+
+// ... and that something took it (type 1, begun): a call that rings in a banner over the game, which stays in front.
+// (Reason 1 is the app's own time in the background, told on its return.)
+void on_interruption(CFNotificationCenterRef, void*, CFNotificationName, const void*, CFDictionaryRef facts) {
+    if (number_in(facts, CFSTR("AVAudioSessionInterruptionTypeKey")) == 1 && number_in(facts, CFSTR("AVAudioSessionInterruptionReasonKey")) != 1)
+        pause_game();
+}
+}  // namespace
+
+void leave_out_of_backup(const std::filesystem::path& folder) {
+    const std::string path = folder.string();
+    const CFURLRef url = CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(path.data()),
+                                                                 CFIndex(path.size()), true);
+    if (!url) return;
+    CFURLSetResourcePropertyForKey(url, kCFURLIsExcludedFromBackupKey, kCFBooleanTrue, nullptr);  // (refused: it stays in it)
+    CFRelease(url);
 }
 
 bool self_test() {
@@ -94,6 +145,11 @@ void start(const char* log_name, const char* old_log_name) {
     setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0", 0);
 #endif
     if (!SDL_Init(SDL_INIT_VIDEO)) die("SDL can't start: %s", SDL_GetError());
+    const CFNotificationCenterRef center = CFNotificationCenterGetLocalCenter();  // (the names are their constants' own)
+    CFNotificationCenterAddObserver(center, nullptr, on_route_change, CFSTR("AVAudioSessionRouteChangeNotification"), nullptr,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(center, nullptr, on_interruption, CFSTR("AVAudioSessionInterruptionNotification"), nullptr,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
     const std::filesystem::path data = user_folder();
     const char* log = std::getenv("QILIN_LOG");
     if (log && std::strcmp(log, "console") == 0) return;

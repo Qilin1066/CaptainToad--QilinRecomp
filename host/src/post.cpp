@@ -4,6 +4,7 @@
 // descriptor sets are rewritten and the images remade in place.
 #include "post.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <span>
 #include <vector>
@@ -33,6 +34,8 @@ namespace tables {
 }  // namespace tables
 
 constexpr VkFormat kFormat = VK_FORMAT_R8G8B8A8_UNORM;
+// SMAA's edges are two channels (its second pass reads .rg alone); the weights and the result four.
+constexpr VkFormat kEdgesFormat = VK_FORMAT_R8G8_UNORM;
 constexpr uint32_t kAreaW = 160, kAreaH = 560, kSearchW = 64, kSearchH = 16;
 
 VkShaderModule module(const Gpu& gpu, std::span<const uint32_t> code) {
@@ -164,7 +167,7 @@ void Post::make_smaa() {
         dyn.pDynamicStates = dynamic;
         VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         ri.colorAttachmentCount = 1;
-        ri.pColorAttachmentFormats = &kFormat;
+        ri.pColorAttachmentFormats = pass == 0 ? &kEdgesFormat : &kFormat;
         VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
         info.stageCount = 2;
         info.pStages = stages;
@@ -239,20 +242,30 @@ bool Post::fsr_upscales(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h) 
            out_w <= gpu_->properties.limits.maxImageDimension2D && out_h <= gpu_->properties.limits.maxImageDimension2D;
 }
 
-bool Post::make_images(std::span<Image> images, uint32_t w, uint32_t h, VkImageUsageFlags usage, const char* pass) {
+bool Post::make_images(std::span<Image> images, uint32_t w, uint32_t h, VkImageUsageFlags usage, const char* pass, VkFormat first) {
     if (images[0].image && images[0].width == w && images[0].height == h) return true;
     for (Image& im : images) im.destroy(*gpu_), im = {};
     const uint64_t pixels = uint64_t(w) * h;
-    if (pixels >= too_big_) return false;
+    if (pixels >= too_big_ && --until_retry_) return false;
+    const bool again = pixels >= too_big_;
     for (Image& im : images) {
-        im = Image::try_create(*gpu_, w, h, kFormat, usage);
+        im = Image::try_create(*gpu_, w, h, &im == images.data() ? first : kFormat, usage);
         if (im.image) continue;
         for (Image& made : images) made.destroy(*gpu_), made = {};
-        too_big_ = pixels;
-        note("not enough graphics memory for %ux%u images: %s is left out at this size", w, h, pass);
+        if (pixels < too_big_) note("not enough graphics memory for %ux%u images: %s is left out at this size", w, h, pass);
+        too_big_ = std::min(too_big_, pixels);
+        until_retry_ = kRetryPresents;
         return false;
     }
+    if (again) too_big_ = ~uint64_t{0}, note("the graphics memory is there again: %s is back", pass);
     return true;
+}
+
+// The images of a pass that is off now go back to the driver: at 4K they are 83 MB of anti-aliasing and 66 MB of
+// upscaling, which a card with little memory swaps the game's own textures for.
+void Post::drop_images(std::span<Image> images) {
+    if (!images[0].image) return;
+    for (Image& im : images) im.destroy(*gpu_), im = {};
 }
 
 Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa, bool fsr, uint32_t out_w, uint32_t out_h, float sharpness) {
@@ -262,13 +275,15 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     const Gpu& gpu = *gpu_;
     fsr = fsr && fsr_upscales(w, h, out_w, out_h);
     smaa_ = smaa, fsr_ = fsr;
+    if (!smaa) drop_images(smaa_images_);
+    if (!fsr) drop_images(fsr_images_);
     if (!smaa && !fsr) return r;
     make_shared();
     ImageWrites writes;
     if (smaa) {
         make_smaa();
         const bool resize = !smaa_images_[0].image || smaa_images_[0].width != w || smaa_images_[0].height != h;
-        smaa_ = make_images(smaa_images_, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "anti-aliasing (SMAA)");
+        smaa_ = make_images(smaa_images_, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "anti-aliasing (SMAA)", kEdgesFormat);
         if (smaa_) {
             // Only the colour input comes from the caller and can change between presents at the same size.
             writes.add(smaa_sets_[0], 0, linear_, source);
@@ -290,7 +305,7 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     if (fsr) {
         make_fsr();
         const bool resize = !fsr_images_[0].image || fsr_images_[0].width != out_w || fsr_images_[0].height != out_h;
-        fsr_ = make_images(fsr_images_, out_w, out_h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "upscaling (FSR 1)");
+        fsr_ = make_images(fsr_images_, out_w, out_h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "upscaling (FSR 1)", kFormat);
         if (fsr_) {
             if (resize || w != fsr_input_width_ || h != fsr_input_height_) {
                 fsr::easu_constants(w, h, out_w, out_h, fsr_push_[0]);
@@ -318,7 +333,7 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     return r;
 }
 
-void Post::record(VkCommandBuffer cmd) {
+void Post::record(VkCommandBuffer cmd, Transitions& change) {
     constexpr VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (smaa_) {
         if (!tables_uploaded_) {
@@ -326,14 +341,15 @@ void Post::record(VkCommandBuffer cmd) {
                 Image* image;
                 VkDeviceSize offset;
             } uploads[] = {{&area_, 0}, {&search_, sizeof tables::areaTexBytes}};
+            for (const auto& u : uploads) change.add(u.image->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            change.record(cmd);
             for (const auto& u : uploads) {
-                transition(cmd, u.image->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
                 VkBufferImageCopy region{};
                 region.bufferOffset = u.offset;
                 region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 region.imageExtent = {u.image->width, u.image->height, 1};
                 vkCmdCopyBufferToImage(cmd, tables_.buffer, u.image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-                transition(cmd, u.image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, read);
+                change.add(u.image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, read);
             }
             tables_uploaded_ = true;
         }
@@ -345,7 +361,8 @@ void Post::record(VkCommandBuffer cmd) {
                            0, sizeof smaa_metrics_, smaa_metrics_);
         for (uint32_t pass = 0; pass < 3; ++pass) {
             Image& out = smaa_images_[pass];
-            transition(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            change.add(out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            change.record(cmd);
             VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             ca.imageView = out.view;
             ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -361,19 +378,20 @@ void Post::record(VkCommandBuffer cmd) {
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, smaa_layout_, 0, 1, &smaa_sets_[pass], 0, nullptr);
             vkCmdDraw(cmd, 3, 1, 0, 0);
             vkCmdEndRendering(cmd);
-            transition(cmd, out.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, read);
+            change.add(out.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, read);
         }
     }
     if (fsr_) {
         for (uint32_t pass = 0; pass < 2; ++pass) {
             Image& out = fsr_images_[pass];
-            transition(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            change.add(out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            change.record(cmd);
             const auto& push = fsr_push_[pass];
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_pipelines_[pass]);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_layout_, 0, 1, &fsr_sets_[pass], 0, nullptr);
             vkCmdPushConstants(cmd, fsr_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
             vkCmdDispatch(cmd, (out.width + 15) / 16, (out.height + 15) / 16, 1);  // a 16x16 tile a group
-            transition(cmd, out.image, VK_IMAGE_LAYOUT_GENERAL, read);
+            change.add(out.image, VK_IMAGE_LAYOUT_GENERAL, read);
         }
     }
 }

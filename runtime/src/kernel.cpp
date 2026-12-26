@@ -21,6 +21,7 @@
 #endif
 
 #include "kernel_state.h"
+#include <qilin/rt/long_frame.hpp>
 #include "kernel_tls.hpp"
 #include "platform.hpp"
 #include "guest_clock.hpp"
@@ -28,6 +29,8 @@
 #include "wait_queues.hpp"
 
 namespace nx {
+
+constinit thread_local KThread* t_self = nullptr;
 
 namespace kstate {  // kernel_state.h
 
@@ -45,8 +48,6 @@ static bool range_in_state(uint64_t addr, uint64_t size, uint32_t state) {
 }
 std::atomic<uint64_t> g_next_thread_id{0x50};
 std::atomic<uint64_t> g_heap_size{0};
-
-thread_local KThread* t_self = nullptr;
 
 std::mutex g_all_lock;
 std::vector<std::weak_ptr<KThread>> g_all;
@@ -94,7 +95,9 @@ uint64_t sync_identity(const KObject& object) {
 }
 
 void notify_sync(uint64_t identity) {
-    g_sync_waiters.visit(identity, [](KThread& thread) {
+    g_sync_waiters.visit(identity, [identity](KThread& thread) {
+        // Horizon ends the wait here, with this object: it may be cleared again before the thread runs.
+        if (!thread.told) thread.told = identity;
         thread.cv.notify_one();
         sched::ready(thread);
     });
@@ -116,7 +119,6 @@ void clear_event(EventState& event) {
     event.signaled = false;
 }
 
-KThread* self_thread() { return t_self; }
 
 uint64_t heap_size() { return g_heap_size.load(std::memory_order_relaxed); }
 
@@ -166,6 +168,7 @@ static std::chrono::steady_clock::time_point steady_after(int64_t ns) {
 
 // Wait (with g_k held) until `self->wake` or timeout (ns, <0 = forever). Returns false on timeout.
 static bool block(std::unique_lock<std::recursive_mutex>& lk, KThread* self, int64_t timeout_ns) {
+    const qilin::rt::Waiting waiting(qilin::rt::WaitFor::thread);
     if (sched::on()) {
         // Parked until woken for this wait or timed out: a turn handed over for another reason (a cancel's
         // sched::ready, say) must not return as if the mutex or condition had been passed to this thread.
@@ -219,7 +222,7 @@ static uint32_t svc_arbitrate_lock(uint32_t owner, uint64_t addr, uint32_t tag) 
     self->wake = false;
     self->wait_mutex = addr;
     self->wait_tag = tag;
-    g_mutex_waiters.push(addr, self);
+    g_mutex_waiters.push(addr, self, self->prio);
     block(lk, self, -1);
     return self->wait_result;
 }
@@ -242,7 +245,7 @@ static uint32_t svc_wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t
     self->wait_key = key;
     self->wait_tag = tag;
     self->wait_result = 0;
-    g_cv_waiters.push(key, self);
+    g_cv_waiters.push(key, self, self->prio);
     store32(key, 1);
     unlock_mutex(mutex);
     if (block(lk, self, timeout)) return self->wait_result;
@@ -275,7 +278,7 @@ static uint32_t svc_signal_process_wide_key(uint64_t key, int32_t count) {
                 break;
             }
             if (!(v & kHandleWaitMask) && !cas32(t->wait_mutex, v, v | kHandleWaitMask)) continue;
-            g_mutex_waiters.push(t->wait_mutex, t);
+            g_mutex_waiters.push(t->wait_mutex, t, t->prio);
             break;
         }
     }
@@ -304,8 +307,12 @@ static uint32_t svc_wait_for_address(uint64_t addr, uint32_t type, int32_t value
             if (!(cur < value)) return 0xFA01;
             break;
         case 1:  // DecrementAndWaitIfLessThan
-            if (!(cur < value)) return 0xFA01;
-            store32(addr, uint32_t(cur) - 1u);
+            // Against the guest's own atomic instructions on the word, which take no kernel lock.
+            for (;;) {
+                if (!(cur < value)) return 0xFA01;
+                if (cas32(addr, uint32_t(cur), uint32_t(cur) - 1u)) break;
+                cur = int32_t(load32(addr));
+            }
             break;
         case 2:  // WaitIfEqual
             if (cur != value) return 0xFA01;
@@ -317,7 +324,7 @@ static uint32_t svc_wait_for_address(uint64_t addr, uint32_t type, int32_t value
     self->wake = false;
     self->wait_addr = addr;
     self->wait_result = 0;
-    g_addr_waiters.push(addr, self);
+    g_addr_waiters.push(addr, self, self->prio);
     if (!block(lk, self, timeout)) {
         g_addr_waiters.erase(addr, self);
         return 0xEA01;
@@ -368,8 +375,20 @@ static uint32_t svc_wait_synchronization(CPU& c, uint64_t handles, int32_t count
     if (count < 0 || (count && (!handles || uint64_t(count) * 4 > UINT64_MAX - handles))) return 0xF001;
     if (count > 0x40) return 0xEE01;  // OutOfRange: Horizon waits on at most 64 handles
     std::unique_lock lk(g_k);
+    if (count == 1) {  // nearly every wait: what is signalled, or only asked, needs no lists and no clock
+        const auto o = handle_get(ld<uint32_t>(handles));
+        if (!o) return 0xE401;
+        if (o->signaled()) {
+            c.x[1] = 0;
+            o->consume();
+            return 0;
+        }
+        if (timeout == 0) return 0xEA01;
+    }
     std::vector<std::shared_ptr<KObject>> objs;
     std::vector<uint32_t> numbers;
+    objs.reserve(size_t(count));
+    numbers.reserve(size_t(count));
     for (int i = 0; i < count; i++) {
         const uint32_t handle = ld<uint32_t>(handles + 4 * uint64_t(i));
         auto o = handle_get(handle);
@@ -377,14 +396,21 @@ static uint32_t svc_wait_synchronization(CPU& c, uint64_t handles, int32_t count
         objs.push_back(std::move(o));
         numbers.push_back(handle);
     }
+    KThread* self = t_self;
+    self->told = 0;
     auto ready = [&]() -> int {
         for (int i = 0; i < count; i++)
             if (objs[i]->signaled()) return i;
         return -1;
     };
+    // The object whose signal ended the wait, whatever has become of it since.
+    auto signalled = [&]() -> int {
+        for (int i = 0; i < count; i++)
+            if (sync_identity(*objs[i]) == self->told) return i;
+        return -1;
+    };
     auto until = steady_after(timeout < 0 ? 0 : timeout);
     const uint64_t deadline = sched::deadline_after(timeout);
-    KThread* self = t_self;
     std::vector<uint64_t> identities;
     struct Leave {
         const std::vector<uint64_t>& identities;
@@ -396,7 +422,7 @@ static uint32_t svc_wait_synchronization(CPU& c, uint64_t handles, int32_t count
         }
     } leave{identities, *self};
     for (;;) {
-        int i = ready();
+        const int i = self->told ? signalled() : ready();
         if (i >= 0) {
             c.x[1] = uint32_t(i);
             objs[i]->consume();
@@ -419,11 +445,12 @@ static uint32_t svc_wait_synchronization(CPU& c, uint64_t handles, int32_t count
             }
             self->wait_handles = std::move(numbers);
         }
+        const qilin::rt::Waiting waiting(qilin::rt::WaitFor::thread);
         if (sched::on()) {
-            if (!sched::park(lk, *self, deadline) && ready() < 0 && !self->cancel) return 0xEA01;
+            if (!sched::park(lk, *self, deadline) && !self->told && !self->cancel) return 0xEA01;
         } else if (timeout < 0)
             self->cv.wait(lk);
-        else if (self->cv.wait_until(lk, until) == std::cv_status::timeout && ready() < 0 && !self->cancel)
+        else if (self->cv.wait_until(lk, until) == std::cv_status::timeout && !self->told && !self->cancel)
             return 0xEA01;
     }
 }
@@ -462,6 +489,7 @@ static void thread_main(void* p) {
     char name[16];
     std::snprintf(name, sizeof name, "g%llx", (unsigned long long)t->id);
     plat::set_thread_name(name);
+    plat::game_thread();
     sched::enter(*t);
     call(t->ctx, t->entry);
     // Returning from the entry point is like svcExitThread.
@@ -483,6 +511,8 @@ static std::shared_ptr<KThread> new_thread(uint64_t entry, uint64_t arg, uint64_
     t->entry = entry;
     t->prio = prio;
     t->core = core;
+    t->ideal_core = core;
+    t->affinity = 1ull << core;
     // One TLS page per thread (0x200 used), and its static TLS block (what rtld and the libc provide on Horizon): the
     // thread pointer, stored at TLS region +0x1F0 where nn::os loads TPIDR_EL0 from. main's static TLS starts at
     // tp+0x10. Both zeroed, from threads gone where there are any (kernel_tls.hpp).
@@ -630,7 +660,6 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
                 break;
             }
             auto t = new_thread(c.x[1], c.x[2], c.x[3], prio, core);
-            t->affinity.store(1ull << core, std::memory_order_relaxed);
             c.x[1] = t->handle;
             if (g_trace) log("CreateThread %s handle %x", describe(t->entry).c_str(), t->handle);
             break;
@@ -702,7 +731,15 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
                 rc = 0xE001;
                 break;
             }
-            t->prio.store(int(c.x[1]), std::memory_order_relaxed);
+            {
+                const std::lock_guard lk(g_k);
+                const int prio = int(c.x[1]);
+                t->prio.store(prio, std::memory_order_relaxed);
+                // (Where it isn't waiting now, it isn't in the queue: nothing.)
+                g_mutex_waiters.reprioritize(t->wait_mutex, t.get(), prio);
+                g_cv_waiters.reprioritize(t->wait_key, t.get(), prio);
+                g_addr_waiters.reprioritize(t->wait_addr, t.get(), prio);
+            }
             break;
         }
         case 0x0E: {  // GetThreadCoreMask(handle) -> ideal core, affinity mask (as SetThreadCoreMask left them)
@@ -711,7 +748,7 @@ void svc(CPU& c, uint32_t imm, uint64_t pc) {
                 rc = 0xE401;
                 break;
             }
-            c.x[1] = uint32_t(t->core.load(std::memory_order_relaxed));
+            c.x[1] = uint32_t(t->ideal_core.load(std::memory_order_relaxed));
             c.x[2] = t->affinity.load(std::memory_order_relaxed);
             break;
         }

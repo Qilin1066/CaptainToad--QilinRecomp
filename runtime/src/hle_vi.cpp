@@ -54,6 +54,7 @@ std::shared_ptr<EventState> g_vsync = std::make_shared<EventState>();
 
 void vsync_thread(void*) {
     plat::set_thread_name("vsync");
+    plat::game_thread();  // (its ticks are the game's clock)
     pacing::run_vsync([](void*) { signal_event(*g_vsync); }, nullptr);  // ticks missed while held up are skipped
 }
 

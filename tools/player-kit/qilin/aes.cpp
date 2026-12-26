@@ -3,6 +3,23 @@
 
 #include <cstring>
 
+// The processor's own AES instructions for the CTR mode, which gigabytes go through: on x86 found when the program runs
+// (the kit is for any x86-64), on ARM64 where the build may use them (every Apple one).
+#if defined(__x86_64__) || defined(_M_X64)
+#define TOAD_AES_X86 1
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#define TOAD_AES_TARGET
+#else
+#include <cpuid.h>
+#include <immintrin.h>
+#define TOAD_AES_TARGET __attribute__((target("aes,sse4.1")))
+#endif
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_AES)
+#define TOAD_AES_ARM 1
+#include <arm_neon.h>
+#endif
+
 namespace toad::crypto {
 
 namespace {
@@ -182,7 +199,97 @@ Block ctr_counter(std::span<const uint8_t, 8> upper, uint64_t offset) {
     return counter;
 }
 
+namespace {
+
+#if defined(TOAD_AES_X86)
+bool has_aes() {
+#if defined(_MSC_VER) && !defined(__clang__)
+    int r[4] = {};
+    __cpuid(r, 1);
+    const auto c = static_cast<unsigned>(r[2]);
+#else
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
+#endif
+    return (c >> 25 & 1) != 0 && (c >> 19 & 1) != 0;  // AES, SSE4.1
+}
+
+// The whole blocks at the front of `data`, eight at a time (each round's instruction takes a few cycles and a new one
+// can start each cycle).
+TOAD_AES_TARGET size_t ctr_blocks(const uint8_t* keys, Block& counter, std::span<uint8_t> data) {
+    __m128i k[11];
+    for (int i = 0; i < 11; ++i) k[i] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(keys + 16 * i));
+    uint64_t hi = uint64_t(load_be(counter.data())) << 32 | load_be(counter.data() + 4);
+    uint64_t lo = uint64_t(load_be(counter.data() + 8)) << 32 | load_be(counter.data() + 12);
+    const __m128i swap = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    size_t at = 0;
+    while (data.size() - at >= 16) {
+        const int n = data.size() - at >= 128 ? 8 : 1;
+        __m128i b[8];
+        for (int i = 0; i < n; ++i) {
+            b[i] = _mm_xor_si128(_mm_shuffle_epi8(_mm_set_epi64x(static_cast<long long>(hi), static_cast<long long>(lo)), swap), k[0]);
+            if (++lo == 0) ++hi;
+        }
+        for (int r = 1; r < 10; ++r)
+            for (int i = 0; i < n; ++i) b[i] = _mm_aesenc_si128(b[i], k[r]);
+        for (int i = 0; i < n; ++i) {
+            auto* p = reinterpret_cast<__m128i*>(data.data() + at + 16 * static_cast<size_t>(i));
+            _mm_storeu_si128(p, _mm_xor_si128(_mm_loadu_si128(p), _mm_aesenclast_si128(b[i], k[10])));
+        }
+        at += 16 * static_cast<size_t>(n);
+    }
+    store_be(counter.data(), static_cast<uint32_t>(hi >> 32));
+    store_be(counter.data() + 4, static_cast<uint32_t>(hi));
+    store_be(counter.data() + 8, static_cast<uint32_t>(lo >> 32));
+    store_be(counter.data() + 12, static_cast<uint32_t>(lo));
+    return at;
+}
+#elif defined(TOAD_AES_ARM)
+constexpr bool has_aes() { return true; }
+
+size_t ctr_blocks(const uint8_t* keys, Block& counter, std::span<uint8_t> data) {
+    uint8x16_t k[11];
+    for (int i = 0; i < 11; ++i) k[i] = vld1q_u8(keys + 16 * i);
+    size_t at = 0;
+    while (data.size() - at >= 16) {
+        const int n = data.size() - at >= 64 ? 4 : 1;
+        uint8x16_t b[4];
+        for (int i = 0; i < n; ++i) {
+            b[i] = vld1q_u8(counter.data());
+            for (int j = 15; j >= 0; --j)
+                if (++counter[static_cast<size_t>(j)] != 0) break;
+        }
+        for (int r = 0; r < 9; ++r)
+            for (int i = 0; i < n; ++i) b[i] = vaesmcq_u8(vaeseq_u8(b[i], k[r]));
+        for (int i = 0; i < n; ++i) {
+            uint8_t* p = data.data() + at + 16 * static_cast<size_t>(i);
+            vst1q_u8(p, veorq_u8(vld1q_u8(p), veorq_u8(vaeseq_u8(b[i], k[9]), k[10])));
+        }
+        at += 16 * static_cast<size_t>(n);
+    }
+    return at;
+}
+#endif
+
+}  // namespace
+
+void Aes128::round_keys(std::span<uint8_t, 176> out) const {
+    for (size_t i = 0; i < enc_.size(); ++i) store_be(out.data() + 4 * i, enc_[i]);
+}
+
 void ctr_crypt(const Aes128& aes, Block counter, std::span<uint8_t> data) {
+#if defined(TOAD_AES_X86) || defined(TOAD_AES_ARM)
+    static const bool own = has_aes();
+    if (own) {
+        std::array<uint8_t, 176> keys;
+        aes.round_keys(keys);
+        data = data.subspan(ctr_blocks(keys.data(), counter, data));
+    }
+#endif
+    ctr_crypt_tables(aes, counter, data);
+}
+
+void ctr_crypt_tables(const Aes128& aes, Block counter, std::span<uint8_t> data) {
     Block pad{};
     for (size_t at = 0; at < data.size(); at += 16) {
         aes.encrypt(counter.data(), pad.data());

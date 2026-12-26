@@ -101,6 +101,9 @@ function(qilin_player_kit game)
         # the game links only glibc's own libraries (and zig's libc++).
         set(kit_system_libraries -lm -ldl -lpthread -lrt)
         set(kit_ldflags "-O2")
+        # -g0: zig c++ writes debug information of its own accord: a sixth to a third of a compile's time, and
+        # objects nine times as large, so that its cache of them held far fewer builds.
+        string(PREPEND lifted_text "-g0 ")
         set(kit_icon "")
         # Keep ARM64 portable, as the packaged runtime is. Native CPU-model
         # detection can enable SVE on Snapdragon cores whose firmware/kernel

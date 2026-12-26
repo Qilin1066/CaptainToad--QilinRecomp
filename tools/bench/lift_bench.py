@@ -26,7 +26,7 @@ from pathlib import Path
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 
-from recomp import abi, analysis, emit, nso  # noqa: E402
+from recomp import abi, analysis, emit, liveness, nso  # noqa: E402
 from recomp.__main__ import MARKER, REF_BASE, cstr  # noqa: E402
 from tools.staged_output import RollbackFailure, output_stage, publish_staged  # noqa: E402
 
@@ -124,7 +124,10 @@ def benchmark(args, base, options):
 
     if not chosen:
         raise ValueError("no functions matched the benchmark selection")
-    write_bench(args.out, name, base, m, an, chosen, options, abi.summarize(an))
+    summary = abi.summarize(an)
+    if options.live_calls and options.trust_abi:
+        summary.live = liveness.solve(an)
+    write_bench(args.out, name, base, m, an, chosen, options, summary)
 
 
 def write_bench(out_dir, name, base, m, an, chosen, opt, summary, marker=MARKER):
@@ -136,6 +139,13 @@ def write_bench(out_dir, name, base, m, an, chosen, opt, summary, marker=MARKER)
     starts = {f.start: f for f in an.functions}
     if not chosen or chosen.keys() - starts.keys():
         raise ValueError("benchmark selection must contain known function starts")
+    if opt.leaf_inline:  # what is written in place of its calls must be lifted for the plain form too, not a stub
+        chosen, e = dict(chosen), emit.Emitter(an, opts=opt, abi=summary)
+        for start in list(chosen):
+            for a in range(start, starts[start].end, 4):
+                mn, op = an.insns.get(a) or ("", "")
+                if mn in ("bl", "b") and e.leaf(t := int(op.lstrip("#"), 0)):
+                    chosen.setdefault(t, (f"{name}+{t:#x}", "random"))
     bss_start, bss_size = m.bss
     if bss_start < 0 or bss_size < 0:
         raise ValueError("invalid module BSS")
@@ -164,6 +174,11 @@ def write_staged_bench(stage, name, base, load, size, m, an, chosen, starts, opt
             refs |= {int(r, 16) for r in re.findall(rf"\b{tag}{name}_([0-9A-F]{{8}})\(c\)", x)}
         unhandled[tag] = dict(e.unhandled)
     stubs = sorted(refs - set(chosen))
+    live = getattr(summary, "live", None)
+    every = (1 << 64) - 1
+    kept = every & ~liveness.CALLER_SAVED
+    reads = {a: live.before_call(a, a) & ~liveness.X30 if live else every for a in stubs}
+    results = {a: live.at_return(a) & ~liveness.X30 | kept if live else every for a in chosen}
     source, image, layout, report = (stage / name for name in output_names(name))
     with source.open("w", encoding="utf-8", newline="\n") as out:
         out.write(marker)
@@ -176,11 +191,12 @@ def write_staged_bench(stage, name, base, load, size, m, an, chosen, starts, opt
             out.write(b + "\n\n")
         for a in stubs:
             for tag in "po":
-                out.write(f"void {tag}{name}_{a:08X}(nx::CPU& c) {{ bench::stub(c, NXB + {a:#x}ull); }}\n")
+                out.write(f"void {tag}{name}_{a:08X}(nx::CPU& c) {{ bench::stub(c, NXB + {a:#x}ull, {reads[a]:#x}ull); }}\n")
         out.write(f"\nstatic const bench::Fn fns_{name}[] = {{\n")
         for a in sorted(chosen):
             label, recipe = chosen[a]
-            out.write(f'    {{{a:#x}, p{name}_{a:08X}, o{name}_{a:08X}, {cstr(label)}, {cstr(recipe)}}},\n')
+            out.write(f'    {{{a:#x}, p{name}_{a:08X}, o{name}_{a:08X}, {cstr(label)}, {cstr(recipe)}, '
+                      f'{results[a]:#x}ull}},\n')
         out.write("};\n")
         out.write(f'static const bench::Module mod_{name} = {{"{name}", NXB, fns_{name}, {len(chosen)}, '
                   f'{cstr(repr(opt))}, {str(not opt.flags_locals).lower()}}};\n')

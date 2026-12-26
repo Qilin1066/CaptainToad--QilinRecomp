@@ -91,7 +91,7 @@ std::error_code last_error() { return {errno ? errno : EIO, std::generic_categor
 
 bool copy_file_synced(const fs::path& from, const fs::path& to, std::error_code& ec) {
     errno = 0;
-    FILE* in = rt::open_file(from, "rb");
+    FILE* in = rt::open_held_file(from, "rb");
     if (!in) {
         ec = last_error();
         return false;
@@ -127,8 +127,8 @@ bool copy_folder(const fs::path& from, const fs::path& to, std::error_code& ec) 
         const fs::path target = to / it->path().lexically_relative(from);
         const fs::file_status status = it->symlink_status(ec);
         if (ec) return false;
-        const std::u8string name = it->path().filename().u8string();
-        if (it.depth() == 0 && (it->path().extension() == ".lock" || name.starts_with(u8"copied-to-"))) {
+        const std::string name = utf8_path(it->path().filename());
+        if (it.depth() == 0 && (it->path().extension() == ".lock" || name.starts_with("copied-to-"))) {
             if (fs::is_directory(status)) it.disable_recursion_pending();
             continue;
         }
@@ -190,16 +190,16 @@ std::filesystem::path move_old_folder(const std::filesystem::path& before, const
     // start makes it again), and the old folder goes once every game has its copy.
     fs::create_directories(now.parent_path(), ec);
     if (ec) return before;
-    const std::u8string staging_prefix = now.filename().u8string() + u8".copying-";
+    const std::string staging_prefix = utf8_path(now.filename()) + ".copying-";
     // A copy cut short before.
     for (fs::directory_iterator it(now.parent_path(), ec), end; !ec && it != end; it.increment(ec))
-        if (it->path().filename().u8string().starts_with(staging_prefix)) {
+        if (utf8_path(it->path().filename()).starts_with(staging_prefix)) {
             std::error_code ignored;
             fs::remove_all(it->path(), ignored);
         }
     ec.clear();
     const std::string pid = std::to_string(process_id());
-    const fs::path staging = now.parent_path() / (staging_prefix + std::u8string(pid.begin(), pid.end()));
+    const fs::path staging = now.parent_path() / native_path(staging_prefix + pid);
     if (copy_folder(before, staging, ec)) fs::rename(staging, now, ec);
     if (ec) {
         std::error_code ignored;
@@ -240,20 +240,46 @@ std::filesystem::path user_folder() {
     static const std::filesystem::path folder = [] {
         std::error_code ec;
         auto selected = locate_user_folder(g_user_folder_override, ec);
-        if (selected.path.empty()) die("can't find a folder for saves: no LOCALAPPDATA, HOME or XDG_DATA_HOME");
+        if (selected.path.empty()) die("can't find a folder for saves: no LOCALAPPDATA, HOME or XDG_DATA_HOME. Set one of them, or QILIN_SAVE_DIR to a folder "
+                                      "for the saves");
         if (ec) die("can't resolve %s: %s", utf8_path(selected.path).c_str(), ec.message().c_str());
         std::filesystem::create_directories(selected.path, ec);
-        if (ec) die("can't create %s: %s", utf8_path(selected.path).c_str(), ec.message().c_str());
+        if (ec) die("can't create the folder for the saves and settings, %s: %s. Is its drive connected, not full, and may you write there? "
+                    "QILIN_SAVE_DIR, if set, names another folder", utf8_path(selected.path).c_str(), ec.message().c_str());
         return selected.path;
     }();
     return folder;
+}
+
+FolderTrouble folder_trouble(const std::filesystem::path& folder, std::uintmax_t need) {
+    FolderTrouble out;
+    std::error_code ec;
+    if (const auto space = fs::space(folder, ec); !ec && space.available < need) out.nearly_full = true, out.left = space.available;
+    const fs::path probe = folder / (".write-test-" + std::to_string(process_id()));
+    errno = 0;
+    std::FILE* const file = rt::open_file(probe, "wb");
+    bool written = false;
+    if (file) {
+        // (4 KB: a full disk still takes the name of an empty file.)
+        const std::vector<char> bytes(4096, 'x');
+        written = std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size() && std::fflush(file) == 0;
+        if (!written) ec = last_error();
+        std::fclose(file);
+        std::error_code ignored;
+        fs::remove(probe, ignored);
+    } else {
+        ec = last_error();
+    }
+    if (!written) out.refused = true, out.why = ec.message();
+    return out;
 }
 
 namespace {
 rt::FileLock g_lock;
 }  // namespace
 
-bool lock_user_folder(unsigned wait_ms) {
+bool lock_user_folder(unsigned wait_ms, bool* obstructed) {
+    if (obstructed) *obstructed = false;
     const std::filesystem::path path = user_folder() / (std::string(g_folder) + ".lock");
     std::error_code error;
     switch (g_lock.acquire(path, wait_ms, error)) {
@@ -261,6 +287,7 @@ bool lock_user_folder(unsigned wait_ms) {
         case rt::FileLockResult::busy: return false;
         case rt::FileLockResult::invalid:
             std::fprintf(stderr, "%s: %s must be a regular lock file\n", g_program_name, utf8_path(path).c_str());
+            if (obstructed) *obstructed = true;
             return false;
         case rt::FileLockResult::unavailable:
             std::fprintf(stderr, "%s: %s can't be locked (%s): another copy using this folder won't be noticed\n",

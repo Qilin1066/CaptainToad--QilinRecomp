@@ -25,14 +25,13 @@ int32_t stick_axis(float v) {
 
 namespace {
 
-// The stick's directions as buttons, past half way (as the console reports them).
-uint64_t stick_directions(AnalogStickState s, uint64_t left, uint64_t up, uint64_t right, uint64_t down) {
-    constexpr int32_t half = kStickMax / 2;
+// The stick's directions as buttons, past `press` (half way on the console).
+uint64_t stick_directions(AnalogStickState s, int32_t press, uint64_t left, uint64_t up, uint64_t right, uint64_t down) {
     uint64_t b = 0;
-    if (s.x < -half) b |= left;
-    if (s.x > half) b |= right;
-    if (s.y > half) b |= up;
-    if (s.y < -half) b |= down;
+    if (s.x < -press) b |= left;
+    if (s.x > press) b |= right;
+    if (s.y > press) b |= up;
+    if (s.y < -press) b |= down;
     return b;
 }
 
@@ -40,7 +39,7 @@ bool held(const PadState& p, uint32_t bit) { return (p.buttons & bit) != 0; }
 
 }  // namespace
 
-NpadInput map_pad(const PadState& pad, uint32_t style, NpadJoyHoldType hold, bool by_position) {
+NpadInput map_pad(const PadState& pad, uint32_t style, NpadJoyHoldType hold, bool by_position, int32_t press) {
     NpadInput in;
     const uint32_t dpad = pad.buttons & ~pad.stick_buttons;
     const AnalogStickState ls{stick_axis(pad.left_x), stick_axis(pad.left_y)};
@@ -89,6 +88,10 @@ NpadInput map_pad(const PadState& pad, uint32_t style, NpadJoyHoldType hold, boo
             if (held(pad, kPadStart)) b |= kNpadPlus;
             if (held(pad, kPadR3)) b |= kNpadStickR;
             in.right = rs;
+            // One Joy-Con has one stick: the pad's left one is it too, and its only one where the right one points
+            // (a controller without motion sensors).
+            if (style == kStyleJoyRight && (!pad.motion || (rs.x == 0 && rs.y == 0))) in.right = ls;
+            if (style == kStyleJoyRight && held(pad, kPadL3)) b |= kNpadStickR;
         }
         if (want_left) {
             if (dpad & kPadUp) b |= kNpadUp;
@@ -102,8 +105,8 @@ NpadInput map_pad(const PadState& pad, uint32_t style, NpadJoyHoldType hold, boo
             in.left = ls;
         }
     }
-    b |= stick_directions(in.left, kNpadStickLLeft, kNpadStickLUp, kNpadStickLRight, kNpadStickLDown);
-    b |= stick_directions(in.right, kNpadStickRLeft, kNpadStickRUp, kNpadStickRRight, kNpadStickRDown);
+    b |= stick_directions(in.left, press, kNpadStickLLeft, kNpadStickLUp, kNpadStickLRight, kNpadStickLDown);
+    b |= stick_directions(in.right, press, kNpadStickRLeft, kNpadStickRUp, kNpadStickRRight, kNpadStickRDown);
     return in;
 }
 

@@ -18,6 +18,11 @@ inline constexpr bool valid_aoc_title(uint64_t id) { return id > kAocTitleBase &
 void set_handheld(bool handheld);
 bool handheld();
 
+// Whether the game may enter its VR mode (goggles: a picture for each eye), as a parent allows it on the console; and
+// whether it is in it now.
+void set_vr_allowed(bool allowed);
+bool vr_mode();
+
 // The console's language, a Switch language code ("en-US", "en-GB", "fr", ...), as nn::settings and nn::oe answer it
 // (svc_settings.cpp): set_language's (a locale name, mapped to the closest; "auto" or empty: none), else
 // TOAD_LANGUAGE, else the host's locale. The region follows from it.
@@ -34,14 +39,19 @@ struct Process {
     std::string shaders;                 // optional shader pack named in layout.txt
     std::map<uint64_t, std::string> aoc;  // add-on content title id -> its RomFS folder
     std::string data;                    // saves, settings, the log (qilin/captaintoad, TOAD_SAVE_DIR or QILIN_SAVE_DIR)
+    int player = 0;                      // whose save this run plays (--player, TOAD_PLAYER); 0: the one chosen last
 };
 
 Process& process();
+int fs_player();  // whose save this run plays (hle_fs.cpp): `player`, or the one chosen last
 
 // Reads `<game>/layout.txt`. Lines `key = value`; relative values are relative to the game folder. Returns "" or
 // what is wrong. A failed read leaves out unchanged. A successful read replaces the layout fields and leaves the
 // other process fields intact.
 std::string read_layout(const std::string& game_dir, Process& out);
+
+// What a RomFS folder lacks that the game can't start without (a copy or an extraction broken off); empty: nothing.
+std::string romfs_problem(const std::string& romfs);
 
 // On iOS the player copies one game folder with an ExeFS into the app's Documents.
 std::filesystem::path find_game_in_documents(const std::filesystem::path& documents, std::string& problem);

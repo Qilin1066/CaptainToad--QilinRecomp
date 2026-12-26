@@ -72,8 +72,7 @@ void Replayer::report_camera_motion(Frame& frame) {
             expected_y = std::clamp(row(4) / w - y, -65504.0, 65504.0);
         }
     }
-    std::fprintf(stderr,
-                 "fsr3: frame %llu motion at scene centre, depth %g: GPU %g, %g; CPU camera %g, %g render pixels\n",
+    qilin::host::note("fsr3: frame %llu motion at scene centre, depth %g: GPU %g, %g; CPU camera %g, %g render pixels",
                  static_cast<unsigned long long>(frame.camera_motion_frame), depth, half_to_float(xy[0]),
                  half_to_float(xy[1]), expected_x, expected_y);
     memory_->destroy(frame.camera_motion_probe);
@@ -82,26 +81,26 @@ void Replayer::report_camera_motion(Frame& frame) {
 bool Replayer::record_dump(TextureId id, const std::string& name, uint32_t level, uint32_t layer) {
     if (std::ranges::any_of(pending_dumps_, [&](const PendingDump& dump) { return dump.name == name; })) return true;
     if (pending_dumps_.size() >= 48) {  // host memory: a present's dumps wait for its end
-        std::fprintf(stderr, "render dump: %s: over 48 in one present: not dumped\n", name.c_str());
+        qilin::host::note("render dump: %s: over 48 in one present: not dumped", name.c_str());
         return false;
     }
     Texture* t = use(id);
     if (!t || !t->gpu) {
-        std::fprintf(stderr, "render dump: %s: texture %llx: no such texture (or no image)\n", name.c_str(),
+        qilin::host::note("render dump: %s: texture %llx: no such texture (or no image)", name.c_str(),
                      static_cast<unsigned long long>(id));
         return false;
     }
     GpuImage& src = t->gpu;
-    std::fprintf(stderr, "render dump: %s: texture %llx nvn format %#x vk %d %ux%u levels %u layers %u samples %u "
-                 "drawn %d\n",
+    qilin::host::note("render dump: %s: texture %llx nvn format %#x vk %d %ux%u levels %u layers %u samples %u "
+                 "drawn %d",
                  name.c_str(), static_cast<unsigned long long>(id), t->desc.nvn_format, int(src.format), src.width,
                  src.height, src.levels, src.layers, uint32_t(src.samples), int(t->drawn));
     if (src.samples != VK_SAMPLE_COUNT_1_BIT) {
-        std::fprintf(stderr, "render dump: %s: multisampled: not dumped\n", name.c_str());
+        qilin::host::note("render dump: %s: multisampled: not dumped", name.c_str());
         return false;
     }
     if (level >= src.levels || layer >= src.layers) {
-        std::fprintf(stderr, "render dump: %s: no level %u layer %u\n", name.c_str(), level, layer);
+        qilin::host::note("render dump: %s: no level %u layer %u", name.c_str(), level, layer);
         return false;
     }
     const uint32_t w = std::max(src.width >> level, 1u), h = std::max(src.height >> level, 1u);
@@ -112,17 +111,17 @@ bool Replayer::record_dump(TextureId id, const std::string& name, uint32_t level
     const auto allocate = [&](uint32_t bytes_per_texel) {
         const VkDeviceSize size = VkDeviceSize{w} * h * bytes_per_texel;
         if (size > dump_budget_ - dump_bytes_) {
-            std::fprintf(stderr, "render dump: %s: readback would exceed the per-present byte budget\n", name.c_str());
+            qilin::host::note("render dump: %s: readback would exceed the per-present byte budget", name.c_str());
             return false;
         }
         d.buffer = Buffer::try_host_readable(gpu_, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         if (d.buffer.buffer) return true;
-        std::fprintf(stderr, "render dump: %s: could not allocate a readback buffer\n", name.c_str());
+        qilin::host::note("render dump: %s: could not allocate a readback buffer", name.c_str());
         return false;
     };
     if (src.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) {
         if (src.format != VK_FORMAT_D32_SFLOAT && src.format != VK_FORMAT_D32_SFLOAT_S8_UINT) {
-            std::fprintf(stderr, "render dump: %s: depth format %d: not dumped\n", name.c_str(), int(src.format));
+            qilin::host::note("render dump: %s: depth format %d: not dumped", name.c_str(), int(src.format));
             return false;
         }
         d.kind = PendingDump::depth;
@@ -134,7 +133,7 @@ bool Replayer::record_dump(TextureId id, const std::string& name, uint32_t level
         const bool blit = optimal_features(gpu_, src.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT;
         const bool integer = src.format == t->format.vk && t->format.numeric != Numeric::float_;
         if (!blit || integer) {
-            std::fprintf(stderr, "render dump: %s: format %d can't be blitted: not dumped\n", name.c_str(),
+            qilin::host::note("render dump: %s: format %d can't be blitted: not dumped", name.c_str(),
                          int(src.format));
             return false;
         }
@@ -145,7 +144,7 @@ bool Replayer::record_dump(TextureId id, const std::string& name, uint32_t level
         GpuImage tmp = make_image(to, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, w, h, 1, 1, 1, false);
         if (!tmp) {
             d.buffer.destroy(gpu_);
-            std::fprintf(stderr, "render dump: %s: could not allocate a conversion image\n", name.c_str());
+            qilin::host::note("render dump: %s: could not allocate a conversion image", name.c_str());
             return false;
         }
         barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -219,7 +218,7 @@ bool Replayer::dump_inputs(const char* outcome) {
                       t == textures().end() ? 0 : t->second.gpu.layers, t == textures().end() ? 0 : t->second.gpu.levels);
         line += buf;
     }
-    std::fprintf(stderr, "%s\n", line.c_str());
+    qilin::host::note("%s", line.c_str());
     if (!dump) return false;
     end_pass();
     const std::string prefix = "render_" + std::to_string(present) + "_d" + (n < 10 ? "0" : "") + std::to_string(n);
@@ -242,7 +241,7 @@ void Replayer::write_dumps() {
         try {
             rgba.resize(texels * 4);
         } catch (const std::bad_alloc&) {
-            std::fprintf(stderr, "render dump: %s: could not allocate RGBA pixels\n", d.name.c_str());
+            qilin::host::note("render dump: %s: could not allocate RGBA pixels", d.name.c_str());
             d.buffer.destroy(gpu_);
             continue;
         }
@@ -262,9 +261,9 @@ void Replayer::write_dumps() {
                 rgba[4 * k] = rgba[4 * k + 1] = rgba[4 * k + 2] = g, rgba[4 * k + 3] = 255;
             }
             if (nonfinite == texels)
-                std::fprintf(stderr, "render dump: %s: no finite depth samples\n", d.name.c_str());
+                qilin::host::note("render dump: %s: no finite depth samples", d.name.c_str());
             else
-                std::fprintf(stderr, "render dump: %s: depth from %g to %g (%zu nonfinite)\n",
+                qilin::host::note("render dump: %s: depth from %g to %g (%zu nonfinite)",
                              d.name.c_str(), double(lo), double(hi), nonfinite);
         } else if (d.kind == PendingDump::half) {
             float lo[4], hi[4];
@@ -289,8 +288,8 @@ void Replayer::write_dumps() {
                 }
                 nonzero += any;
             }
-            std::fprintf(stderr, "render dump: %s: r %g..%g g %g..%g b %g..%g a %g..%g, %llu of %llu texels not zero, "
-                         "%llu NaN and %llu infinite values\n",
+            qilin::host::note("render dump: %s: r %g..%g g %g..%g b %g..%g a %g..%g, %llu of %llu texels not zero, "
+                         "%llu NaN and %llu infinite values",
                          d.name.c_str(), double(lo[0]), double(hi[0]), double(lo[1]), double(hi[1]), double(lo[2]),
                          double(hi[2]), double(lo[3]), double(hi[3]), static_cast<unsigned long long>(nonzero),
                          static_cast<unsigned long long>(texels), static_cast<unsigned long long>(nans),
@@ -304,7 +303,7 @@ void Replayer::write_dumps() {
                 for (int c = 0; c < 4; ++c) hi[c] = std::max(hi[c], rgba[4 * k + c]), any = any || rgba[4 * k + c];
                 nonzero += any;
             }
-            std::fprintf(stderr, "render dump: %s: largest r %u g %u b %u a %u, %llu of %llu texels not zero\n",
+            qilin::host::note("render dump: %s: largest r %u g %u b %u a %u, %llu of %llu texels not zero",
                          d.name.c_str(), hi[0], hi[1], hi[2], hi[3], static_cast<unsigned long long>(nonzero),
                          static_cast<unsigned long long>(texels));
         }
@@ -313,7 +312,7 @@ void Replayer::write_dumps() {
             if (!qilin::host::replace_capture(path, [&](std::FILE* out) {
                     return qilin::host::write_rgba_png(out, rgba, d.width, d.height);
                 }))
-                std::fprintf(stderr, "render dump: can't write %s\n", qilin::utf8_path(path).c_str());
+                qilin::host::note("render dump: can't write %s", qilin::utf8_path(path).c_str());
         }
         d.buffer.destroy(gpu_);
     }

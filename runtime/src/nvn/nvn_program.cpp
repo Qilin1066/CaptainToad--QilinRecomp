@@ -26,7 +26,9 @@ const gpu::ShaderPack* shader_pack() {
     static std::optional<gpu::ShaderPack> pack;
     std::call_once(once, [] {
         const std::filesystem::path path = shader_pack_path(process());
-        if (auto opened = gpu::ShaderPack::open(path)) {
+        const std::filesystem::path data = qilin::native_path(process().data);
+        if (auto opened = gpu::ShaderPack::open(path, data.empty() ? data : data / "pipelines" / "shaders.index",
+                                                render::hash_stage)) {
             pack = std::move(*opened);
             log("nvn: shader pack %s: %zu programs", qilin::utf8_path(path).c_str(), pack->size());
             render::use_shader_pack(&*pack);  // the pipelines recorded last time, built from it ahead of the game

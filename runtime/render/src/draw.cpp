@@ -11,6 +11,7 @@
 // translator's support buffer. A texture handle is a texture pool index (low 20 bits) and a sampler pool index (the
 // 12 above). What a draw binds that the game didn't is a stand-in of zeros.
 #include <algorithm>
+#include <cmath>
 #include <bit>
 #include <cstring>
 #include <cstdio>
@@ -19,9 +20,12 @@
 #include <limits>
 #include <string>
 
+#include "cover.hpp"
 #include "pipeline_key.hpp"
 #include "pipeline_store.hpp"
+#include "recording.hpp"
 #include "replayer.hpp"
+#include "write_lines.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 
@@ -31,12 +35,13 @@ using qilin::host::check;
 
 namespace {
 
-constexpr VkDeviceSize kChunk = VkDeviceSize{8} << 20;
-constexpr VkBufferUsageFlags kUploadUsage =
-    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-    VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
-    VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+// The end of a chunk nothing is put into: a uniform descriptor's range may go on past its slice (bind_uniform_set).
+constexpr VkDeviceSize kUniformRange = VkDeviceSize{64} << 10, kChunkUsed = kChunk - kUniformRange;
+// What a frame has of the card's own memory for constants (card_copy; the courses need 0.4 to 0.8 MiB), and the most
+// one of them may be: with larger ones the card gained nothing more.
+constexpr VkDeviceSize kCard = VkDeviceSize{2} << 20, kCardMost = 4096;
 constexpr uint32_t kDummyBinding = 16;  // vertex binding of the zero buffer: inputs no attribute feeds
+constexpr VkDeviceSize kMostFetched = VkDeviceSize{256} << 20;  // of vertices or indices made for one draw
 
 VkCompareOp compare(uint32_t f) { return f >= 1 && f <= 8 ? VkCompareOp(f - 1) : VK_COMPARE_OP_ALWAYS; }
 
@@ -99,18 +104,180 @@ T ld(const uint8_t* p) {
     return v;
 }
 
+// The channels a colour format has, r, g, b and a from bit 0.
+uint32_t channels_of(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R32_SFLOAT: return 1;
+        case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R16G16_SFLOAT: return 3;
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return 7;
+        default: return 0xF;
+    }
+}
+
 }  // namespace
 
+// The members of a pipeline's description that are draw state (all but the targets' formats and samples).
+static void describe_state(PipelineDesc& desc, const DrawState& s, VkPrimitiveTopology vt, bool minus_w) {
+    desc.topology = uint32_t(vt);
+    desc.polygon_mode = s.polygon.mode;
+    desc.alpha_to_coverage = s.multisample.alpha_to_coverage;
+    desc.minus_w = minus_w;
+    desc.logic_op_enable = s.color.logic_op_enable, desc.logic_op = s.color.logic_op;
+    desc.blend_enable = s.color.blend_enable;
+    desc.masks = s.masks.masks;
+    for (uint32_t k = 0; k < 8; ++k) {
+        const SetBlend& b = s.blend[k];
+        desc.blend[k] = {b.src_rgb, b.dst_rgb, b.src_alpha, b.dst_alpha, b.eq_rgb, b.eq_alpha};
+    }
+    desc.depth_clamp = s.depth_clamp;
+    desc.instanced = 0;
+    for (uint32_t l = 0; l < 32; ++l) {
+        desc.attribs[l] = {};
+        if (l >= s.attribs.size()) continue;
+        const VertexAttrib& a = s.attribs[l];
+        desc.attribs[l] = {a.nvn_format, a.stream, a.offset};
+        if (a.stream < 16 && a.stream < s.streams.size() && s.streams[a.stream].divisor)
+            desc.instanced |= 1u << a.stream;
+    }
+}
+
+// Whether a draw needs the fragment shader that tests its alpha and writes its own depth (spirv_patch.hpp, 4.): an alpha test
+// that isn't ALWAYS or, where the shader writes the depth it was given, several samples a pixel (each with a depth of its own
+// but for the write). A depth offset is in gl_FragCoord.z already, written or not.
+static bool draw_tests_late(const ProgramTemplate& t, const DrawState& s, uint32_t samples) {
+    return (t.own_depth && samples > 1) ||
+           (t.alpha_tested && (nx::gpu::alpha_test_word(s.color.alpha_func, s.alpha_ref) & 7));
+}
+
+// A draw found no pipeline and is about to wait for it. A new part of a course comes with several of them at once,
+// and built one after the other, each as its draw is reached, their times add up in one frame. So the rest of the
+// submitted commands are gone through for the pipelines they will want, and the workers build those meanwhile.
+// Nothing is drawn or changed here: a state guessed wrong is one built for nothing, never a wrong picture.
+void Replayer::look_ahead() {
+    if (!ahead_.work || ahead_.done) return;
+    ahead_.done = true;
+    const CostScope cost(*this, kCostPipeline);
+    DrawState d = draw_;
+    SetRenderTargets targets = targets_;
+    const bool minus_w = inbox().depth_mode.load(std::memory_order_relaxed) == 0;
+    PipelineDesc desc;
+    TargetFormats formats;
+    bool target_changed = true, changed = true;
+    const auto take_targets = [&] {
+        for (uint32_t& format : desc.color_nvn) format = 0;
+        desc.depth_nvn = 0;
+        desc.samples = PipelineDesc{}.samples;
+        const auto take = [&](TextureId id, uint32_t view_format, uint32_t& out) {
+            const auto t = id ? textures().find(id) : textures().end();
+            if (t == textures().end()) return;
+            out = view_format ? view_format : t->second.desc.nvn_format;
+            desc.samples = t->second.gpu ? uint32_t(t->second.gpu.samples) : std::max(t->second.desc.samples, 1u);
+        };
+        for (size_t k = 0; k < std::min<size_t>(targets.colors.size(), 8); ++k)
+            take(targets.colors[k], targets.views[k].nvn_format, desc.color_nvn[k]);
+        take(targets.depth, 0, desc.depth_nvn);
+        formats = predict_targets(desc, gpu_);
+    };
+    uint32_t topology_before = ~0u;
+    const auto draws = [&](uint32_t nvn_topology) {
+        if (!changed && !target_changed && nvn_topology == topology_before) return;
+        VkPrimitiveTopology vt;
+        Convert convert;
+        if (!topology(nvn_topology, vt, convert)) return;
+        const auto it = programs_.find(d.program);
+        if (it == programs_.end()) return;
+        Program& p = it->second;
+        if (!p.made && presents_seen_ >= p.retry_at) make_program(p);
+        const nx::gpu::ShaderInfo* vs = p.shared ? p.stage(Stage::vertex) : nullptr;
+        const nx::gpu::ShaderInfo* fs = p.shared ? p.stage(Stage::fragment) : nullptr;
+        if (!p.valid || p.compute || !vs) return;
+        if (target_changed) take_targets();
+        target_changed = changed = false;
+        topology_before = nvn_topology;
+        describe_state(desc, d, vt, minus_w);
+        desc.late_tests = draw_tests_late(*p.shared, d, uint32_t(formats.samples));
+        const KeyResult made =
+            make_key(desc, formats, p.shared->content.lo, p.shared->content.hi, vs->input_mask, fs ? fs->fragment_output_map : 0, gpu_);
+        PipelineKey key = canonical(made.key, dyn_.caps());
+        key.late_tests = uint16_t(desc.late_tests);
+        store_->expect(*p.shared, key);
+    };
+    const auto look = [&](const Command& c) {
+        std::visit(Overloaded{
+                       [&](const Boxed<SetRenderTargets>& t) { targets = *t, target_changed = true; },
+                       [&](const BindProgram& b) { d.program = b.program, changed = true; },
+                       [&](const Boxed<SetVertexAttribs>& a) { d.attribs = a->attribs, changed = true; },
+                       [&](const Boxed<SetVertexStreams>& s) { d.streams = s->streams, changed = true; },
+                       [&](const SetBlend& b) {
+                           if (b.target < 8) d.blend[b.target] = b, changed = true;
+                       },
+                       [&](const SetColorState& s) { d.color = s, changed = true; },
+                       [&](const SetChannelMasks& m) { d.masks = m, changed = true; },
+                       [&](const SetPolygon& s) { d.polygon = s, changed = true; },
+                       [&](const SetMultisample& s) { d.multisample = s, changed = true; },
+                       [&](const SetDepthClamp& s) { d.depth_clamp = s.enable, changed = true; },
+                       [&](const SetAlphaRef& s) { d.alpha_ref = s.ref, changed = true; },
+                       [&](const Draw& dr) { draws(dr.topology); },
+                       [&](const DrawIndexed& dr) { draws(dr.topology); },
+                       [&](const DrawIndirect& dr) { draws(dr.topology); },
+                       [&](const Boxed<DrawIndexedIndirect>& dr) { draws(dr->topology); },
+                       [&](const auto&) {},
+                   },
+                   c);
+    };
+    const auto& stretches = ahead_.work->stretches;
+    for (size_t s = ahead_.stretch; s < stretches.size(); ++s)
+        for (size_t k = s == ahead_.stretch ? ahead_.command + 1 : 0; k < stretches[s].size(); ++k) look(stretches[s][k]);
+}
+
 // ---- state --------------------------------------------------------------------------------------------------------
+
+namespace {
+
+uint64_t mixed_all(uint64_t h, std::initializer_list<uint32_t> values) {
+    for (const uint32_t v : values) h = mixed(h, v);
+    return h;
+}
+// The hash of a part of a pipeline's state, by its members (some have padding).
+uint64_t state_hash(uint32_t part, const SetBlend& b) {
+    return mixed_all(part, {b.src_rgb, b.dst_rgb, b.src_alpha, b.dst_alpha, b.eq_rgb, b.eq_alpha});
+}
+uint64_t state_hash(uint32_t part, const SetColorState& s) {
+    return mixed_all(part, {s.blend_enable, s.logic_op_enable, s.logic_op, s.alpha_func});
+}
+uint64_t state_hash(uint32_t part, const SetChannelMasks& m) { return mixed(part, m.masks); }
+uint64_t state_hash(uint32_t part, const SetPolygon& s) {
+    return mixed_all(part, {s.cull, s.front_face, s.mode, s.offset_enables});
+}
+uint64_t state_hash(uint32_t part, const SetMultisample& s) { return mixed_all(part, {s.samples, s.alpha_to_coverage}); }
+uint64_t state_hash(uint32_t part, bool on) { return mixed(part, on); }
+uint64_t state_hash(uint32_t part, const std::vector<VertexAttrib>& attribs) {
+    uint64_t h = mixed(part, attribs.size());
+    for (const VertexAttrib& a : attribs) h = mixed(mixed(h, uint64_t(a.nvn_format) << 32 | a.stream), a.offset);
+    return h;
+}
+uint64_t state_hash(uint32_t part, const std::vector<VertexStream>& streams) {
+    uint64_t h = mixed(part, streams.size());
+    for (const VertexStream& s : streams) h = mixed(h, uint64_t(s.stride) << 32 | s.divisor);
+    return h;
+}
+
+}  // namespace
 
 void Replayer::state(const Command& c) {
     DrawState& d = draw_;
     auto stage = [](Stage s) { return std::min<size_t>(size_t(s), 5); };
+    // State a pipeline is made of: the next draw's key is another only if it has changed.
+    const auto keyed = [this](uint32_t part, auto& held, const auto& set) {
+        if (held == set) return;
+        held = set;
+        key_part(part, state_hash(part, set));
+    };
     std::visit(
         Overloaded{
             [&](const BindProgram& b) { d.program = b.program; },
             [&](const BindUniformBuffer& b) {
-                if (b.index < 18) d.uniforms[stage(b.stage)][b.index] = {b.memory, b.size};
+                if (b.index < 18) d.uniforms[stage(b.stage)][b.index].bind(b.memory, b.size);
             },
             [&](const BindStorageBuffer& b) {
                 if (b.index >= 16) return;
@@ -120,16 +287,12 @@ void Replayer::state(const Command& c) {
                 bound = {b.memory, b.size};
                 cur_->storage_uniforms[s] = {};
             },
-            [&](const UpdateUniformBuffer& u) {
+            [&](const Boxed<UpdateUniformBuffer>& boxed) {
+                const UpdateUniformBuffer& u = *boxed;
                 if (!u.memory || u.data.empty()) return;
                 std::memcpy(u.memory, u.data.data(), u.data.size());
                 // Later draws copy again what overlaps the update (the rest stays as copied).
-                const uint8_t *lo = u.memory, *hi = u.memory + u.data.size();
-                const std::less<const uint8_t*> before;
-                std::erase_if(cur_->copied, [&](const auto& e) {
-                    const Slice& slice = e.second;
-                    return before(slice.source, hi) && before(lo, slice.source + slice.size);
-                });
+                if (cur_->copied.forget(u.memory, u.memory + u.data.size())) ++copies_epoch_;
             },
             [&](const SetTexturePool& p) { d.texture_pool = p.pool; },
             [&](const SetSamplerPool& p) { d.sampler_pool = p.pool; },
@@ -147,16 +310,16 @@ void Replayer::state(const Command& c) {
             [&](const BindVertexBuffer& b) {
                 if (b.index < 16) d.vertex_buffers[b.index] = {b.memory, b.size};
             },
-            [&](const SetVertexAttribs& a) { d.attribs = a.attribs; },
-            [&](const SetVertexStreams& s) { d.streams = s.streams; },
+            [&](const Boxed<SetVertexAttribs>& a) { keyed(kPartAttribs, d.attribs, a->attribs); },
+            [&](const Boxed<SetVertexStreams>& s) { keyed(kPartStreams, d.streams, s->streams); },
             [&](const SetBlend& b) {
-                if (b.target < 8) d.blend[b.target] = b;
+                if (b.target < 8) keyed(kPartBlend + b.target, d.blend[b.target], b);
             },
-            [&](const SetColorState& s) { d.color = s; },
-            [&](const SetChannelMasks& m) { d.masks = m; },
+            [&](const SetColorState& s) { keyed(kPartColor, d.color, s); },
+            [&](const SetChannelMasks& m) { keyed(kPartMasks, d.masks, m); },
             [&](const SetDepthStencil& s) { d.depth_stencil = s; },
-            [&](const SetPolygon& s) { d.polygon = s; },
-            [&](const SetMultisample& s) { d.multisample = s; },
+            [&](const SetPolygon& s) { keyed(kPartPolygon, d.polygon, s); },
+            [&](const SetMultisample& s) { keyed(kPartMultisample, d.multisample, s); },
             [&](const SetBlendColor& s) { d.blend_color = s; },
             [&](const SetDepthBias& s) { d.depth_bias = s; },
             [&](const SetStencilValues& s) { d.stencil = s; },
@@ -164,7 +327,7 @@ void Replayer::state(const Command& c) {
             [&](const SetPointSize& s) { d.point_size = s.size; },
             [&](const SetDepthRange& s) { d.depth_range = s; },
             [&](const SetPrimitiveRestart& s) { d.restart = s; },
-            [&](const SetDepthClamp& s) { d.depth_clamp = s.enable; },
+            [&](const SetDepthClamp& s) { keyed(kPartClamp, d.depth_clamp, s.enable); },
             [&](const SetRasterizerDiscard& s) { d.rasterizer_discard = s.enable; },
             [&](const SetAlphaRef& s) { d.alpha_ref = s.ref; },
             [&](const Draw& dr) {
@@ -180,14 +343,17 @@ void Replayer::state(const Command& c) {
             [&](const DrawIndirect& dr) {
                 for (uint32_t k = 0; dr.args && k < dr.draws; ++k) {
                     const uint8_t* a = dr.args + uint64_t(k) * dr.stride;
+                    if (recorder_) reads_guest(a, 16);
                     draw(dr.topology, ld<uint32_t>(a), ld<uint32_t>(a + 4), ld<uint32_t>(a + 8), ld<uint32_t>(a + 12),
                          nullptr, 0, 0);
                 }
             },
-            [&](const DrawIndexedIndirect& dr) {
+            [&](const Boxed<DrawIndexedIndirect>& boxed) {
+                const DrawIndexedIndirect& dr = *boxed;
                 const uint32_t size = dr.index_type == 0 ? 1 : dr.index_type == 1 ? 2 : 4;
                 for (uint32_t k = 0; dr.args && dr.indices && k < dr.draws; ++k) {
                     const uint8_t* a = dr.args + uint64_t(k) * dr.stride;
+                    if (recorder_) reads_guest(a, 20);
                     const uint64_t first = ld<uint32_t>(a + 8);
                     if (first * size >= dr.size) continue;
                     const uint32_t count = uint32_t(std::min<uint64_t>(ld<uint32_t>(a), (dr.size - first * size) / size));
@@ -197,18 +363,38 @@ void Replayer::state(const Command& c) {
             },
             [&](const Dispatch& dp) { dispatch(dp.x, dp.y, dp.z); },
             [&](const DispatchIndirect& dp) {
+                if (recorder_ && dp.args) reads_guest(dp.args, 12);
                 if (dp.args) dispatch(ld<uint32_t>(dp.args), ld<uint32_t>(dp.args + 4), ld<uint32_t>(dp.args + 8));
             },
             [&](const Barrier&) {
+                // Images change hands by their own barriers (Replayer::barrier): this one is for memory that shaders
+                // stored to. With nothing stored, ending the pass here would only make the GPU load it again.
+                if (!stores_pending_) return;
                 end_pass();
                 memory_barrier();
             },
-            [](const auto&) {},  // (the commands renderer.cpp replays)
+            [&](const Boxed<SetRenderTargets>& t) {
+                // A pass under way ends with the first draw or clear into other targets, not before: the game often
+                // sets others and comes back without having drawn.
+                if (!pass_begun_ && pass_open_ && *t != targets_) end_pass();
+                if (pass_begun_ && !pass_left_) pass_targets_ = targets_;
+                pass_left_ = pass_begun_ && *t != pass_targets_;
+                targets_ = *t;
+            },
+            [&](const ClearColor& cc) { clear_color(cc); },
+            [&](const ClearDepthStencil& cd) { clear_depth_stencil(cd); },
+            [&](const Boxed<SceneCapture>& s) { capture_scene(*s); },
+            [&](const SceneDepth& s) { set_scene_depth(s.texture); },
+            [&](const SetViewport& v) { viewport_ = v, viewport_set_ = true; },
+            [&](const SetScissor& s) { scissor_ = s.rect; },
+            [&](const Boxed<CopyTexture>& cp) { copy(*cp); },
+            [&](const Boxed<ClearTexture>& ct) { clear_texture(*ct); },
         },
         c);
 }
 
 void Replayer::memory_barrier() {
+    stores_pending_ = false;
     auto mb = vk<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
     mb.srcStageMask = mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -248,15 +434,20 @@ Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align) {
     // within the buffer (VUID-VkDescriptorBufferInfo-range-00342) at a chunk's end or in a buffer of its own.
     size = std::max<VkDeviceSize>((size + 15) / 16 * 16, 16);
     if (size > kChunk / 2) {
-        f.big.push_back(spare_buffer(f.big_spare, size, kUploadUsage));
+        PoolBuffer ready;
+        if (size <= kChunk && f.big_spare.empty() && memory_ahead_->take(ready)) f.big.push_back(ready);
+        else f.big.push_back(spare_buffer(f.big_spare, size, kUploadUsage));
         const PoolBuffer& b = f.big.back();
         return {b.buffer, 0, size, static_cast<uint8_t*>(b.mapped), nullptr};
     }
     for (;;) {
-        if (f.chunk == f.chunks.size()) f.chunks.push_back(host_buffer(kChunk, kUploadUsage));
+        if (f.chunk == f.chunks.size()) {
+            PoolBuffer ready;
+            f.chunks.push_back(memory_ahead_->take(ready) ? ready : host_buffer(kChunk, kUploadUsage));
+        }
         const VkDeviceSize next = f.chunk_used + align - 1;
         const VkDeviceSize at = std::has_single_bit(align) ? next & ~(align - 1) : next / align * align;
-        if (at + size <= kChunk) {
+        if (at + size <= kChunkUsed) {
             f.chunk_used = at + size;
             const PoolBuffer& b = f.chunks[f.chunk];
             return {b.buffer, at, size, static_cast<uint8_t*>(b.mapped) + at, nullptr};
@@ -265,55 +456,204 @@ Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align) {
     }
 }
 
-Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size) {
+// Constants a draw reads from the computer's memory it waits for, one trip across the bus after the other: every seventh
+// or eighth of the graphics card's milliseconds at 720p. Written by the CPU they go across the bus as well, but nine of
+// ten bytes are what the same place held the last time (the draws come in the same order): those aren't written again.
+Slice Replayer::card_copy(const uint8_t* bytes, VkDeviceSize size, VkDeviceSize align) {
+    Frame& f = *cur_;
+    align = std::max<VkDeviceSize>(align, kLine);
+    if (card_memory_ && std::has_single_bit(align)) {
+        if (!f.card) {
+            card_memory_ = memory_->card_type() != UINT32_MAX && memory_->card_buffer(kCard, kUploadUsage, f.card) == VK_SUCCESS;
+            if (card_memory_) f.card_held = std::make_unique<uint8_t[]>(size_t(kCard)), std::memset(f.card.mapped, 0, size_t(kCard));
+        }
+        const VkDeviceSize at = (f.card_used + align - 1) & ~(align - 1), whole = lines(std::max<VkDeviceSize>(size, 1));
+        if (card_memory_ && at + whole <= kCard - kUniformRange) {
+            f.card_used = at + whole;
+            const Slice s{f.card.buffer, at, size, static_cast<uint8_t*>(f.card.mapped) + at, nullptr};
+            write_lines(s.data, f.card_held.get() + at, bytes, size_t(size));
+            return s;
+        }
+    }
+    Slice s = upload_memory(size, align);
+    std::memcpy(s.data, bytes, size_t(size));
+    s.size = size;
+    return s;
+}
+
+Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size, bool ours, bool written) {
     const CostScope cost(*this, kCostGuest);
-    const uint64_t key = uint64_t(reinterpret_cast<uintptr_t>(memory)) * 31 ^ size;
-    if (auto it = cur_->copied.find(key); it != cur_->copied.end() && it->second.source == memory &&
-                                          it->second.size >= size)
-        return it->second;
-    Slice s = upload_memory(size, guest_copy_alignment_);
-    std::memcpy(s.data, memory, size);
+    if (recorder_) [[unlikely]] reads_guest(memory, size);
+    if (const Slice* found = cur_->copied.find(memory, size); found && (found->data || !ours) && !(written && found->buffer == cur_->card.buffer)) {
+        Slice s = *found;
+        s.size = size;
+        return s;
+    }
+    if (!ours) {
+        if (const Slice kept = kept_copy(memory, size); kept.buffer) {
+            cur_->copied.add(kept);
+            return kept;
+        }
+    }
+    // What shaders of an earlier frame wrote there comes into guest memory only once the GPU is done with that frame.
+    for (const Frame& f : frames_)
+        if (f.pending && std::ranges::any_of(f.write_backs, [&](const Frame::WriteBack& w) {
+                return w.guest < memory + size && memory < w.guest + w.size;
+            })) {
+            wait_all();
+            break;
+        }
+    Slice s;
+    if (size <= kCardMost && !written) {
+        s = card_copy(memory, size, guest_copy_alignment_);
+    } else {
+        s = upload_memory(size, guest_copy_alignment_);
+        std::memcpy(s.data, memory, size);
+    }
     s.size = size;
     s.source = memory;
-    cur_->copied[key] = s;
+    // (In place of a shorter one, or of one shaders can't write: only where shaders write may the two say different things.)
+    if (cur_->copied.add(s) && (ours || !cur_->write_backs.empty())) ++copies_epoch_;
     return s;
 }
 
 void Replayer::write_back(const Slice& copy) {
     if (!copy.source || !copy.data) return;
-    for (const Frame::WriteBack& w : cur_->write_backs)
-        if (w.data == copy.data) return;
+    stores_pending_ = true;
+    for (Frame::WriteBack& w : cur_->write_backs)
+        if (w.data == copy.data) return void(w.size = std::max(w.size, uint64_t(copy.size)));
     cur_->write_backs.push_back({const_cast<uint8_t*>(copy.source), copy.data, copy.size});  // (guest memory)
 }
 
 Slice Replayer::zeros() const { return {dummy_buffer_.buffer, 0, 0x10000, nullptr, nullptr}; }
 
+namespace {
+
+// A set from the pool (null: the pool is used up, or there is no memory for it: another pool may do).
+VkDescriptorSet set_from(VkDevice device, VkDescriptorPool pool, VkDescriptorSetLayout layout) {
+    auto ai = vk<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+    ai.descriptorPool = pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &layout;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    const VkResult r = vkAllocateDescriptorSets(device, &ai, &set);
+    if (r == VK_SUCCESS) return set;
+    if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL && !qilin::host::out_of_memory(r))
+        check(r, "vkAllocateDescriptorSets");
+    return VK_NULL_HANDLE;
+}
+
+}  // namespace
+
+VkDescriptorPool Replayer::new_pool(uint32_t sets, std::span<const VkDescriptorPoolSize> sizes) {
+    auto ci = vk<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+    ci.maxSets = sets;
+    ci.poolSizeCount = uint32_t(sizes.size());
+    ci.pPoolSizes = sizes.data();
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    with_room([&] { return vkCreateDescriptorPool(gpu_.device, &ci, nullptr, &pool); }, "vkCreateDescriptorPool");
+    return pool;
+}
+
+// The sets that name something destroyed: out, and their places free for others.
+void SetCache::sweep() {
+    if (gone.empty()) return;
+    std::ranges::sort(gone);
+    const auto is_gone = [&](uint64_t handle) { return handle && std::ranges::binary_search(gone, handle); };
+    std::erase_if(entries, [&](const auto& item) {
+        const Entry& e = item.second;
+        const bool named = std::ranges::any_of(e.bindings, [&](const ResourceBinding& b) {
+            const bool image = b.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                               b.type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+            return is_gone(b.a) || (image && is_gone(b.b));
+        });
+        if (named && e.set) spare[e.layout].push_back(e.set);
+        return named;
+    });
+    gone.clear();
+}
+
 VkDescriptorSet Replayer::allocate_set(VkDescriptorSetLayout layout) {
+    static constexpr VkDescriptorPoolSize kSizes[] = {
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8192},         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 512},    {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 512},
+        {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 64}};
     Frame& f = *cur_;
-    for (;;) {
-        if (f.pool == f.pools.size()) {
-            const VkDescriptorPoolSize sizes[] = {
-                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8192},       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048},
-                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
-                {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 512},  {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 512}};
-            auto ci = vk<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
-            ci.maxSets = 2048;
-            ci.poolSizeCount = uint32_t(std::size(sizes));
-            ci.pPoolSizes = sizes;
-            VkDescriptorPool pool = VK_NULL_HANDLE;
-            check(vkCreateDescriptorPool(gpu_.device, &ci, nullptr, &pool), "vkCreateDescriptorPool");
-            f.pools.push_back(pool);
-        }
-        auto ai = vk<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
-        ai.descriptorPool = f.pools[f.pool];
-        ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &layout;
-        VkDescriptorSet set = VK_NULL_HANDLE;
-        const VkResult r = vkAllocateDescriptorSets(gpu_.device, &ai, &set);
-        if (r == VK_SUCCESS) return set;
-        if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) check(r, "vkAllocateDescriptorSets");
-        ++f.pool;
+    f.pool_used = true;
+    for (int fresh = 0;; ++f.pool) {
+        if (f.pool == f.pools.size()) f.pools.push_back(new_pool(2048, kSizes)), ++fresh;
+        if (const VkDescriptorSet set = set_from(gpu_.device, f.pools[f.pool], layout)) return set;
+        if (fresh == 1) make_room();
+        else if (fresh > 2) check(VK_ERROR_OUT_OF_HOST_MEMORY, "vkAllocateDescriptorSets");  // (ends the game, saying so)
     }
+}
+
+VkDescriptorSet Replayer::kept_set(VkDescriptorSetLayout layout, const std::vector<ResourceBinding>& bindings) {
+    static constexpr VkDescriptorPoolSize kSizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4096},
+                                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4096},
+                                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},
+                                                      {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 64}};
+    SetCache& c = set_cache_;
+    c.sweep();
+    if (c.entries.size() >= SetCache::kMost) {
+        // The commands recorded so far may use them: gone with this frame, the newest there is.
+        cur_->retired_pools.insert(cur_->retired_pools.end(), c.pools.begin(), c.pools.end());
+        c.pools.clear();
+        c.entries.clear();
+        c.spare.clear();
+    }
+    uint64_t h = std::bit_cast<uint64_t>(layout);
+    for (const ResourceBinding& b : bindings)
+        h = mixed(mixed(mixed(h, uint64_t(b.binding) << 32 | b.element), b.a), b.b ^ std::rotl(b.c, 32));
+    SetCache::Entry& e = c.entries[h];
+    if (e.set && e.layout == layout && e.bindings == bindings) return e.set;
+    e.set = VK_NULL_HANDLE;
+    if (const auto s = c.spare.find(layout); s != c.spare.end() && !s->second.empty()) {
+        e.set = s->second.back();
+        s->second.pop_back();
+    }
+    if (!e.set && !c.pools.empty()) e.set = set_from(gpu_.device, c.pools.back(), layout);
+    if (!e.set) {
+        c.pools.push_back(new_pool(1024, kSizes));
+        e.set = set_from(gpu_.device, c.pools.back(), layout);
+        if (!e.set) return allocate_set(layout);  // (more than a whole pool holds)
+    }
+    e.layout = layout, e.bindings = bindings;
+    write_set(e.set, bindings);
+    return e.set;
+}
+
+void Replayer::write_set(VkDescriptorSet set, const std::vector<ResourceBinding>& bindings) {
+    // (Reserved: the writes point into them.)
+    descriptor_writes_.clear(), descriptor_buffers_.clear(), descriptor_images_.clear(), descriptor_views_.clear();
+    descriptor_buffers_.reserve(bindings.size()), descriptor_images_.reserve(bindings.size());
+    descriptor_views_.reserve(bindings.size());
+    for (const ResourceBinding& b : bindings) {
+        auto w = vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        w.dstSet = set;
+        w.dstBinding = b.binding;
+        w.dstArrayElement = b.element;
+        w.descriptorCount = 1;
+        w.descriptorType = b.type;
+        switch (b.type) {
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                w.pBufferInfo = &descriptor_buffers_.emplace_back(VkDescriptorBufferInfo{std::bit_cast<VkBuffer>(b.a), b.b, b.c});
+                break;
+            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+                w.pTexelBufferView = &descriptor_views_.emplace_back(std::bit_cast<VkBufferView>(b.a));
+                break;
+            default:
+                w.pImageInfo = &descriptor_images_.emplace_back(VkDescriptorImageInfo{
+                    std::bit_cast<VkSampler>(b.a), std::bit_cast<VkImageView>(b.b), VkImageLayout(b.c)});
+        }
+        descriptor_writes_.push_back(w);
+    }
+    if (!descriptor_writes_.empty())
+        vkUpdateDescriptorSets(gpu_.device, uint32_t(descriptor_writes_.size()), descriptor_writes_.data(), 0, nullptr);
 }
 
 // ---- resources ----------------------------------------------------------------------------------------------------
@@ -330,6 +670,7 @@ uint64_t Replayer::handle(Stage s, uint32_t bank, uint32_t word, uint32_t elemen
     if (bank >= 3 && bank - 3 < 18) {
         const DrawState::Buffer& b = draw_.uniforms[st][bank - 3];
         const uint64_t at = (uint64_t(word) + element) * 4;
+        if (recorder_ && b.memory && at + 4 <= b.size) [[unlikely]] recorder_->reads(b.memory + at, 4);
         if (b.memory && at + 4 <= b.size) return ld<uint32_t>(b.memory + at);
     }
     return 0;
@@ -348,12 +689,14 @@ void Replayer::resolve_textures(const Program& p, std::vector<TexUse>& uses) {
                     TexUse u;
                     u.set = tb.set, u.binding = tb.binding, u.element = e;
                     u.sampler_type = tb.sampler_type, u.storage = storage, u.flags = tb.flags;
+                    u.vertex = info.stage != Stage::fragment && info.stage != Stage::compute;
                     u.buffer = (tb.sampler_type & nx::gpu::kSamplerDimMask) == nx::gpu::kSamplerBuffer;
                     const uint64_t h = handle(info.stage, tb.handle_bank, tb.handle_word, e, storage);
                     const uint32_t ti = uint32_t(h & 0xFFFFF), si = uint32_t(h >> 20 & 0xFFF);
                     if (pool != texture_pools_.end() && ti < pool->second.size()) {
                         u.id = pool->second[ti].texture;
                         u.view = pool->second[ti].view;
+                        u.entry = &pool->second[ti];
                     }
                     if (spool != sampler_pools_.end() && si < spool->second.size()) u.sampler = &spool->second[si];
                     uses.push_back(u);
@@ -368,6 +711,22 @@ bool Replayer::is_target(TextureId id) const {
     return std::find(targets_.colors.begin(), targets_.colors.end(), id) != targets_.colors.end();
 }
 
+bool Replayer::in_pass(TextureId id) const {
+    return id && (is_target(id) ||
+                  (pass_left_ && (id == pass_targets_.depth || std::ranges::find(pass_targets_.colors, id) != pass_targets_.colors.end())));
+}
+
+// A binding's texture: found once a pool entry, not once a draw.
+Texture* Replayer::find_texture(const TexUse& u) {
+    const auto look = [&]() -> Texture* {
+        const auto it = textures().find(u.id);
+        return it == textures().end() ? nullptr : &it->second;
+    };
+    if (!u.entry) return look();
+    if (u.entry->found_at != textures_epoch_) u.entry->found = look(), u.entry->found_at = textures_epoch_;
+    return u.entry->found;
+}
+
 // A draw sampling one of its own targets (the console reads the target's contents as they were before the draw):
 // a copy of the target made now, kept per target for the next such draw. Outside a pass.
 Texture* Replayer::feedback_copy(TextureId id) {
@@ -377,40 +736,381 @@ Texture* Replayer::feedback_copy(TextureId id) {
     GpuImage& src = t->gpu;
     Texture& copy = feedback_copies_[id];
     GpuImage& dst = copy.gpu;
+    bool made = false;
     if (!dst || dst.format != src.format || dst.width != src.width || dst.height != src.height ||
         dst.depth != src.depth || dst.layers != src.layers || dst.levels != src.levels || dst.samples != src.samples) {
         retire(dst);
         const TextureDesc& d = t->desc;
-        dst = make_image(src.format, src.aspect, d.dim, d.width, d.height, d.depth, src.levels, uint32_t(src.samples),
-                         false);
+        // (The image's own size, not the game's: FSR 3's upscaled scene stands in for a smaller one.)
+        dst = make_image(src.format, src.aspect, d.dim, src.width, src.height, d.depth, src.levels, uint32_t(src.samples),
+                         false, src.open);
         if (!dst || dst.levels != src.levels || dst.layers != src.layers || dst.depth != src.depth) {
             note(failed, 5, "texture %llx: no copy for a draw that samples it as a target: a stand-in instead",
                  static_cast<unsigned long long>(id));
             retire(dst);
             return nullptr;
         }
+        made = true;
     }
-    copy.desc = t->desc, copy.format = t->format, copy.drawn = true;
-    barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    // A uint32_t image extent has at most 32 mip levels.
-    std::array<VkImageCopy, std::numeric_limits<uint32_t>::digits> regions;
-    for (uint32_t l = 0; l < src.levels; ++l) {
-        VkImageCopy& r = regions[l];
-        r = {};
-        r.srcSubresource = r.dstSubresource = {src.aspect, l, 0, src.layers};
-        r.extent = {std::max(src.width >> l, 1u), std::max(src.height >> l, 1u), std::max(src.depth >> l, 1u)};
-    }
-    vkCmdCopyImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
-                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, src.levels, regions.data());
+    copy.desc = t->desc, copy.format = t->format, copy.drawn = true, copy.used = recorded_;
+    // Only the levels written since the last copy: a blur goes down and up a chain of levels, each read from the
+    // others' picture, and copied all of them at every step.
+    const uint32_t changed = made || copy.copied_from != src.serial ? ~0u : src.changed_levels;
+    copy.copied_from = src.serial, src.changed_levels = 0;
+    copy_levels(src, dst, changed);
     ++stats_[kCopies];
     return &copy;
 }
 
-// Textures made, uploaded and in the layout the draw reads them in: outside a pass, so this may end the open one.
+bool Replayer::turn_over(const TexUse& u) {
+    const TextureId id = u.id;
+    if (targets_.depth == id || std::ranges::count(targets_.colors, id) != 1) return false;
+    Texture* const t = use(id);
+    if (!t || !t->gpu || t->desc.window || (u.view.nvn_format && u.view.nvn_format != t->desc.nvn_format)) return false;
+    GpuImage& now = t->gpu;
+    if (now.levels != 1 || now.layers != 1 || now.type != VK_IMAGE_TYPE_2D || now.samples != VK_SAMPLE_COUNT_1_BIT ||
+        now.held.aspects || now.aspect != VK_IMAGE_ASPECT_COLOR_BIT)
+        return false;
+    Texture& other = feedback_copies_[id];
+    const auto alike = [&] {
+        const GpuImage& b = other.gpu;
+        return b && b.format == now.format && b.type == now.type && b.width == now.width && b.height == now.height && b.levels == 1 &&
+               b.layers == 1 && b.samples == now.samples && b.usage == now.usage && b.flags == now.flags && b.open == now.open;
+    };
+    if (!alike()) {
+        retire(other.gpu);
+        other.gpu = make_image(now.format, now.aspect, t->desc.dim, now.width, now.height, t->desc.depth, 1, 1, true, now.open);
+        if (!alike()) return false;  // (feedback_copy() makes of it what it can)
+    }
+    other.desc = t->desc, other.format = t->format, other.drawn = true, other.used = recorded_;
+    std::swap(now, other.gpu);
+    now.changed_levels = other.gpu.changed_levels = ~0u;
+    other.copied_from = 0;
+    owed_ = id, owed_shown_ = false;
+    return true;
+}
+
+void Replayer::settle() {
+    const TextureId id = std::exchange(owed_, 0);
+    if (!id) return;
+    const auto t = textures().find(id);
+    const auto copy = feedback_copies_.find(id);
+    GpuImage* const from = owed_shown_ ? &shown_[lent_from_] : copy == feedback_copies_.end() ? nullptr : &copy->second.gpu;
+    if (t == textures().end() || !from || !t->second.gpu || !*from) return;
+    copy_levels(*from, t->second.gpu, 1);
+    if (!owed_shown_) queue_barrier(*from, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);  // (the picture shown stays as the display has it)
+    queue_barrier(t->second.gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
+    flush_barriers();
+    ++stats_[kCopies];
+}
+
+std::optional<TextureView> Replayer::other_levels(const TexUse& u, const Program* p) {
+    if (u.vertex || !u.sampler || !p || !p->shared || !p->shared->samples_only) return std::nullopt;
+    if (targets_.depth == u.id || std::ranges::count(targets_.colors, u.id) != 1) return std::nullopt;
+    Texture* const t = use(u.id);
+    if (!t || !t->gpu) return std::nullopt;
+    const GpuImage& img = t->gpu;
+    if (img.levels < 2 || img.layers != 1 || img.type != VK_IMAGE_TYPE_2D || img.samples != VK_SAMPLE_COUNT_1_BIT || img.held.aspects ||
+        img.aspect != VK_IMAGE_ASPECT_COLOR_BIT || img.vertex_read || (u.view.nvn_format && u.view.nvn_format != t->desc.nvn_format))
+        return std::nullopt;
+    const uint32_t drawn = targets_.views[size_t(std::ranges::find(targets_.colors, u.id) - targets_.colors.begin())].level;
+    // One level, whatever the shader asks for.
+    const SamplerDesc& s = u.sampler->desc;
+    if (s.min_filter < 2 || !(s.min_lod >= 0) || s.min_lod != s.max_lod || s.min_lod != std::floor(s.min_lod) || s.min_lod >= 32) return std::nullopt;
+    const uint32_t there = u.view.levels ? std::min(u.view.levels, img.levels - std::min(u.view.base_level, img.levels)) : img.levels - std::min(u.view.base_level, img.levels);
+    if (uint32_t(s.min_lod) >= there || drawn >= img.levels) return std::nullopt;
+    const uint32_t read = u.view.base_level + uint32_t(s.min_lod);
+    if (read == drawn) return std::nullopt;
+    TextureView v = u.view;
+    if (read < drawn && v.base_level < drawn) v.levels = std::min(there, drawn - v.base_level);
+    else if (read > drawn && v.base_level <= drawn) v.base_level = read, v.levels = 1;  // (a level beyond the last is the last)
+    return v;
+}
+
+namespace {
+// Whether a stencil face changes the stencil: an operation other than KEEP, into bits that are written.
+bool writes_stencil(const StencilFace& face, uint32_t write_mask) {
+    const auto keeps = [](uint32_t op) { return stencil_op(op) == VK_STENCIL_OP_KEEP; };
+    return (write_mask & 0xFF) && !(keeps(face.fail) && keeps(face.pass) && keeps(face.depth_fail));
+}
+}  // namespace
+
+static bool writes_depth_stencil(const SetDepthStencil& ds, const SetStencilValues& stencil) {
+    return (ds.depth_test && ds.depth_write) ||
+           (ds.stencil_test && (writes_stencil(ds.front, stencil.front.write_mask) || writes_stencil(ds.back, stencil.back.write_mask)));
+}
+
+bool Replayer::writes_depth_stencil() const { return detail::writes_depth_stencil(draw_.depth_stencil, draw_.stencil); }
+
+const nx::gpu::ShaderInfo* Replayer::fragment_stage(ProgramId id) const {
+    const auto it = programs_.find(id);
+    return it == programs_.end() ? nullptr : it->second.stage(Stage::fragment);
+}
+
+static uint32_t used_targets(const nx::gpu::ShaderInfo* fs, const SetChannelMasks& masks, const SetDepthStencil& ds,
+                             const SetStencilValues& stencil, uint32_t depth_written, uint32_t depth_tested) {
+    return written_targets(masks.masks, fs ? fs->fragment_output_map : 0) |
+           (detail::writes_depth_stencil(ds, stencil) ? depth_written : 0) | (ds.depth_test || ds.stencil_test ? depth_tested : 0);
+}
+
+uint32_t Replayer::used_by_draw() const {
+    return used_targets(fragment_stage(draw_.program), draw_.masks, draw_.depth_stencil, draw_.stencil, kDepthWritten, kDepthTested);
+}
+
+// What of `all` the pass about to begin uses: the submitted commands gone through from the one being replayed to the first
+// draw or clear into other targets. (Lights and particles are tested against a depth that nothing in their pass writes, the
+// sky is drawn into one of the scene's four targets; a GPU that draws in tiles stored the others again each time.) Unknown,
+// as at the submission's end: all. What turns out used after all ends the pass before that draw or clear (draw(),
+// clear_color(), clear_depth_stencil()): a pass more, no more.
+uint32_t Replayer::used_ahead(uint32_t all) const {
+    if (!ahead_.work) return all;
+    SetDepthStencil ds = draw_.depth_stencil;
+    SetStencilValues stencil = draw_.stencil;
+    SetChannelMasks masks = draw_.masks;
+    ProgramId program = draw_.program;
+    const nx::gpu::ShaderInfo* fs = fragment_stage(program);
+    bool away = false;  // other targets are set
+    bool between = false;  // the first one alone: what is drawn so reads another in place, and the pass goes on
+    bool over = false;
+    uint32_t used = 0;
+    const auto use = [&](uint32_t what) {
+        if (between) return;
+        if (away) over = true;
+        else used |= what;
+    };
+    const auto drawn = [&] { use(used_targets(fs, masks, ds, stencil, kDepthWritten, kDepthTested)); };
+    const auto look = [&](const Command& c) {
+        std::visit(Overloaded{
+                       [&](const SetDepthStencil& s) { ds = s; },
+                       [&](const SetStencilValues& s) { stencil = s; },
+                       [&](const SetChannelMasks& s) { masks = s; },
+                       [&](const BindProgram& b) {
+                           if (b.program != program) program = b.program, fs = fragment_stage(program);
+                       },
+                       [&](const Boxed<SetRenderTargets>& t) {
+                           away = *t != targets_;
+                           between = away && pass_local_ != kNoSlot && t->colors.size() == 1 && !t->depth && t->colors[0] == targets_.colors[0];
+                       },
+                       [&](const Draw&) { drawn(); },
+                       [&](const DrawIndexed&) { drawn(); },
+                       [&](const DrawIndirect&) { drawn(); },
+                       [&](const Boxed<DrawIndexedIndirect>&) { drawn(); },
+                       [&](const ClearDepthStencil&) { use(kDepthWritten | kDepthTested); },
+                       [&](const ClearColor& c) { use(c.index < 8 ? 1u << c.index : 0); },
+                       [&](const Boxed<CopyTexture>&) { over = true; },
+                       [&](const Boxed<ClearTexture>&) { over = true; },
+                       [&](const auto&) {},
+                   },
+                   c);
+    };
+    const auto& stretches = ahead_.work->stretches;
+    for (size_t s = ahead_.stretch; s < stretches.size(); ++s)
+        for (size_t k = s == ahead_.stretch ? ahead_.command : 0; k < stretches[s].size(); ++k) {
+            look(stretches[s][k]);
+            if (over || (all & ~used) == 0) return used;
+        }
+    return all;
+}
+
+bool Replayer::PositionSource::read(uint32_t n, std::array<float, kMost>& to) const {
+    const int64_t vertex = !indices          ? int64_t(first) + n
+                           : index_size == 2 ? int64_t(base_vertex) + ld<uint16_t>(indices + size_t{2} * n)
+                                             : int64_t(base_vertex) + ld<uint32_t>(indices + size_t{4} * n);
+    if (vertex < 0 || vertex > UINT32_MAX) return false;
+    for (uint32_t k = 0; k < count; ++k) {
+        const Input& in = inputs[k];
+        const uint64_t from = uint64_t(vertex) * in.stride;
+        if (!in.memory) to[k] = in.value;
+        else if (from + 4 <= in.size) to[k] = ld<float>(in.memory + from);
+        else if (!indices && from >= in.size) to[k] = 0;  // (draw() gives such a stream zeros behind its end)
+        else return false;
+    }
+    return true;
+}
+
+// What the program's position code (cover.hpp) works on for this draw. False: not to be told without the GPU.
+bool Replayer::position_reader(Program& p, const DrawKeyResult& state, uint32_t first, const uint8_t* indices, uint32_t index_size,
+                               int32_t base_vertex, PositionSource& r, const PositionCode* other) {
+    const PipelineKey& key = state.made.key;
+    const nx::gpu::ShaderInfo* const vs = p.stage(Stage::vertex);
+    if (!vs) return false;
+    if (!other && !p.position) p.position = std::make_shared<PositionCode>(vs->code().words);
+    const PositionCode& code = other ? *other : *p.position;
+    if (!code.known() || code.uniforms().size() > r.uniforms.size() || code.inputs().size() > r.inputs.size()) return false;
+    const auto stage = std::ranges::find_if(p.stages, [](const ShaderStage& s) { return s.info->stage == Stage::vertex; });
+    for (size_t k = 0; k < code.uniforms().size(); ++k) {
+        const PositionCode::Uniform& u = code.uniforms()[k];
+        const auto b = std::ranges::find_if(vs->uniform_buffers, [&](const auto& x) { return x.set == u.set && x.binding == u.binding; });
+        if (b == vs->uniform_buffers.end()) return false;
+        const uint8_t* memory = nullptr;
+        uint64_t size = 0;
+        if (b->slot == 1 && stage->code) memory = stage->code + vs->constant_offset, size = vs->constant_size;
+        else if (b->slot >= 3 && b->slot < 21) memory = draw_.uniforms[size_t(Stage::vertex)][b->slot - 3].memory, size = draw_.uniforms[size_t(Stage::vertex)][b->slot - 3].size;
+        if (!memory || uint64_t(u.offset) + 4 > size) return false;
+        if (recorder_) [[unlikely]] reads_guest(memory + u.offset, 4);
+        r.uniforms[k] = ld<float>(memory + u.offset);
+    }
+    r.count = uint32_t(code.inputs().size());
+    for (uint32_t k = 0; k < r.count; ++k) {
+        const PositionCode::Input& in = code.inputs()[k];
+        const PipelineKey::Attrib& a = key.attribs[in.location];
+        const uint32_t components = a.format == VK_FORMAT_R32G32_SFLOAT ? 2 : a.format == VK_FORMAT_R32G32B32_SFLOAT ? 3
+                                    : a.format == VK_FORMAT_R32G32B32A32_SFLOAT ? 4 : 0;
+        if (!components || a.binding >= 16 || (key.binding_rates >> a.binding & 1) || a.binding >= draw_.streams.size()) return false;
+        PositionSource::Input& to = r.inputs[k];
+        if (in.component >= components) {
+            to = {nullptr, 0, 0, in.component == 3 ? 1.0f : 0.0f};
+            continue;
+        }
+        const DrawState::Buffer& b = draw_.vertex_buffers[a.binding];
+        const uint64_t offset = a.offset + size_t{4} * in.component;
+        if (!b.memory) return false;
+        to = {b.memory + offset, draw_.streams[a.binding].stride, b.size > offset ? b.size - offset : 0, 0};
+    }
+    r.first = first, r.indices = indices, r.index_size = index_size, r.base_vertex = base_vertex;
+    return true;
+}
+
+void Replayer::drop_hidden_loads(Program& p, const DrawKeyResult& state, uint32_t count, uint32_t first, const uint8_t* indices,
+                                 uint32_t index_size, int32_t base_vertex) {
+    constexpr uint32_t kMost = 18;  // (two triangles; the lighting's quad is given 18 vertices, of which it has six)
+    if (pass_begun_ || count < 3 || count > kMost || pass_samples_ != VK_SAMPLE_COUNT_1_BIT || pass_volume_) return;
+    const DynamicValues& v = state.values;
+    const PipelineKey& key = state.made.key;
+    if (v.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || v.discard || v.depth_test || v.stencil_test || key.alpha_to_coverage ||
+        key.logic_op_enable || key.polygon_mode != uint32_t(VK_POLYGON_MODE_FILL) || state.late_tests || p.shared->discards)
+        return;
+    if (v.scissor.offset.x || v.scissor.offset.y || v.scissor.extent.width < pass_area_.extent.width ||
+        v.scissor.extent.height < pass_area_.extent.height)
+        return;
+    const nx::gpu::ShaderInfo *vs = p.stage(Stage::vertex), *fs = p.stage(Stage::fragment);
+    if (!vs || !fs || p.stages.size() != 2 || vs->clip_distances) return;
+    uint32_t hidden = 0;
+    for (uint32_t k = 0; k < pass_used_; ++k) {
+        if (!pass_has_[k] || pass_color_[k].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || key.blend[k].enable) continue;
+        const uint32_t channels = channels_of(pass_formats_[k]);
+        if ((key.blend[k].mask & fs->fragment_output_map >> (4 * k) & channels) == channels) hidden |= 1u << k;
+    }
+    if (!hidden) return;
+
+    std::array<std::array<float, 4>, kMost> at;
+    PositionSource from;
+    if (!position_reader(p, state, first, indices, index_size, base_vertex, from)) return;
+    std::array<float, PositionSource::kMost> inputs{};
+    for (uint32_t n = 0; n < count; ++n) {
+        if (!from.read(n, inputs)) return;
+        at[n] = p.position->run(inputs, from.uniforms);
+    }
+    if (!covers({at.data(), count - count % 3}, v.viewport, pass_area_.extent.width, pass_area_.extent.height,
+                state.minus_w, v.cull, VkFrontFace(v.front_face)))
+        return;
+    for (uint32_t k = 0; k < pass_used_; ++k)
+        if (hidden >> k & 1) {
+            pass_color_[k].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            if (owed_ && k < targets_.colors.size() && targets_.colors[k] == owed_ && pass_extents_[k].width == pass_area_.extent.width &&
+                pass_extents_[k].height == pass_area_.extent.height)
+                owed_ = 0;
+        }
+}
+
+// Whether the draw that is being replayed may be the last of the frame, which only puts a picture on the window texture: by
+// what is quick to tell.
+bool Replayer::may_put_off(std::span<const TexUse> uses) const {
+    if (!inbox().one_step.load(std::memory_order_relaxed) || !putting_off_ || recorder_ || copy_presents_ || trace_on_ || !dumps_.empty() || !input_dumps_.empty() || !ahead_.work || uses.size() != 1) return false;
+    const auto& stretches = ahead_.work->stretches;
+    if (ahead_.stretch + 1 != stretches.size() || ahead_.command + 1 != stretches[ahead_.stretch].size()) return false;
+    const Command& c = stretches[ahead_.stretch][ahead_.command];
+    if (!std::holds_alternative<Draw>(c) && !std::holds_alternative<DrawIndexed>(c)) return false;
+    if (targets_.colors.size() != 1 || !targets_.colors[0] || targets_.depth || targets_.views[0].level || targets_.views[0].layer) return false;
+    const TexUse& u = uses[0];
+    if (!u.id || u.id == targets_.colors[0] || u.storage || u.buffer || u.vertex || !u.sampler) return false;
+    const auto window = textures().find(targets_.colors[0]);
+    return window != textures().end() && window->second.desc.window && window->second.gpu && shows_directly(window->second, u.id);
+}
+
+// The draw is known to cover its target (drop_hidden_loads). True: it is left to the display.
+bool Replayer::put_off(Program& p, const DrawKeyResult& state, const TexUse& u, uint32_t count, uint32_t first, const uint8_t* indices,
+                       uint32_t index_size, int32_t base_vertex) {
+    const nx::gpu::ShaderInfo *vs = p.stage(Stage::vertex), *fs = p.stage(Stage::fragment);
+    if (!vs || !fs) return false;
+    if (!p.copy) {
+        p.copy = std::make_shared<Program::Copy>();
+        if (const auto copy = plain_copy(fs->code().words)) {
+            p.copy->set = copy->set, p.copy->binding = copy->binding;
+            auto at = std::make_unique<PositionCode>(vs->code().words, copy->location);
+            if (at->known()) p.copy->at = std::move(at);
+        }
+    }
+    if (!p.copy->at || nx::gpu::alpha_test_word(draw_.color.alpha_func, draw_.alpha_ref)) return false;
+    // A picture of one level, all of it, its colours as they are, between its texels where it is enlarged.
+    const auto it = textures().find(u.id);
+    if (it == textures().end()) return false;
+    const Texture& t = it->second;
+    const GpuImage& img = t.gpu;
+    if (!img || t.dirty || !t.drawn || t.desc.window || img.levels != 1 || img.layers != 1 || img.type != VK_IMAGE_TYPE_2D ||
+        img.samples != VK_SAMPLE_COUNT_1_BIT || img.aspect != VK_IMAGE_ASPECT_COLOR_BIT || img.held.aspects || !img.view ||
+        !(img.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || u.view.base_level || u.view.base_layer ||
+        (u.view.nvn_format && u.view.nvn_format != t.desc.nvn_format) || numeric_of(img.format) != Numeric::float_ || t.format.decode)
+        return false;
+    // (One that is copied back to the game's memory as the frame is handed over, copy_back_targets(), has to be there.)
+    if (t.desc.cpu_visible && uint64_t{t.desc.width} * t.desc.height * t.format.bytes <= kCpuVisibleMaxBytes) return false;
+    for (uint32_t k = 0; k < 3; ++k)
+        if (u.view.swizzle[k] != 2 + k) return false;  // (2: red)
+    const SamplerDesc& s = u.sampler->desc;
+    const auto to_edge = [](uint32_t wrap) { return wrap == 0 || wrap == 7; };
+    if (!to_edge(s.wrap_s) || !to_edge(s.wrap_t) || s.compare_mode || s.reduction || s.mag_filter != 1 || !(s.min_filter & 1)) return false;
+    const VkFormat written = pass_formats_[0];
+    const bool srgb = written == VK_FORMAT_R8G8B8A8_SRGB || written == VK_FORMAT_B8G8R8A8_SRGB;
+    if (!srgb && written != VK_FORMAT_R8G8B8A8_UNORM && written != VK_FORMAT_B8G8R8A8_UNORM) return false;
+    // Every vertex at its own place of the picture, all as far away.
+    const VkViewport& v = state.values.viewport;
+    const float width = float(pass_area_.extent.width), height = float(pass_area_.extent.height);
+    if (v.x != 0 || v.width != width || v.y != (v.height < 0 ? height : 0.0f) || std::abs(v.height) != height) return false;
+    PositionSource from;
+    if (!position_reader(p, state, first, indices, index_size, base_vertex, from, p.copy->at.get())) return false;
+    std::array<float, PositionSource::kMost> inputs{};
+    float w = 0;
+    for (uint32_t n = 0; n < count; ++n) {
+        if (!from.read(n, inputs)) return false;
+        const std::array<float, 4> at = p.copy->at->run(inputs, from.uniforms);
+        const std::array<float, 2> place = p.copy->at->beside();
+        if (!n) w = at[3];
+        if (!(w > 0) || at[3] != w) return false;
+        const float x = 0.5f + at[0] / w / 2, y = 0.5f + (v.height < 0 ? -at[1] : at[1]) / w / 2;
+        if (!(std::abs(place[0] - x) <= 1e-6f) || !(std::abs(place[1] - y) <= 1e-6f)) return false;
+    }
+    put_off_ = PutOff{ahead_.work->stretches[ahead_.stretch][ahead_.command], targets_.colors[0], u.id, srgb};
+    end_pass();  // (opened, not begun)
+    return true;
+}
+
+void Replayer::draw_put_off() {
+    const Command c = std::exchange(put_off_, std::nullopt)->draw;
+    putting_off_ = false;
+    state(c);  // (nothing has been set since)
+    putting_off_ = true;
+}
+
+// Textures made, uploaded and in the layout the draw reads them in: outside a pass, so this may end the begun one.
 void Replayer::prepare_textures(std::vector<TexUse>& uses) {
+    if (owed_) [[unlikely]] settle();
+    split_ = 0;
     TextureId copied[9]{};  // this draw's targets copied (each once a draw)
     uint32_t ncopied = 0;
+    bool depth_in_place = false;
+    // An image made open for one use of it is another image: the views the draw's earlier uses have are of the old one.
+    const auto fit = [&](Texture& t, const TexUse& u, bool entries) {
+        const uint64_t before = t.gpu.serial;
+        fit_view(t, u);
+        if (t.gpu.serial == before) return;
+        for (TexUse& earlier : uses) {
+            if (&earlier == &u) break;
+            if (earlier.id != u.id || earlier.buffer || !earlier.view_handle) continue;
+            TexUse again = earlier;
+            if (!entries) again.entry = nullptr;
+            earlier.view_handle = sample_view(t, again);
+        }
+    };
     for (TexUse& u : uses) {
         if (!u.id || u.buffer) continue;
         if (is_target(u.id) && u.storage) {  // written and read as a target in one draw: not replayed
@@ -419,11 +1119,38 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses) {
             u.id = 0;
             continue;
         }
+        // The depth it is tested against and doesn't write (soft particles, water): read in place.
+        if (u.id == targets_.depth && !writes_depth_stencil() &&
+            std::find(targets_.colors.begin(), targets_.colors.end(), u.id) == targets_.colors.end()) {
+            if (!pass_open_ || pass_left_ || !pass_depth_read_) end_pass();
+            Texture* t = use_target(u.id);
+            if (t && t->gpu && (t->gpu.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+                if (t->gpu.layout != VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL) queue_barrier(t->gpu, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL);
+                pass_depth_read_ = depth_in_place = true;
+                u.view_handle = sample_view(*t, u);
+                u.layout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
+                continue;
+            }
+        }
         if (is_target(u.id)) {
             end_pass();
+            const auto drawing = programs_.find(draw_.program);
+            if (const auto view = other_levels(u, drawing == programs_.end() ? nullptr : &drawing->second)) {
+                TexUse of_level = u;
+                of_level.entry = nullptr, of_level.view = *view;
+                if (const VkImageView handle = sample_view(*use(u.id), of_level)) {
+                    split_ = u.id;
+                    u.view_handle = handle;
+                    u.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    continue;
+                }
+            }
             Texture* c = nullptr;
             if (std::find(copied, copied + ncopied, u.id) != copied + ncopied) {
                 c = &feedback_copies_[u.id];
+            } else if (ncopied < 9 && !owed_ && turn_over(u)) {
+                c = &feedback_copies_[u.id];
+                copied[ncopied++] = u.id;
             } else if ((c = feedback_copy(u.id)) && ncopied < 9) {
                 copied[ncopied++] = u.id;
             }
@@ -431,30 +1158,50 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses) {
                 u.id = 0;
                 continue;
             }
-            barrier(c->gpu, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            u.view_handle = sample_view(*c, u.view, u.sampler_type, false);
+            TexUse of_copy = u;
+            of_copy.entry = nullptr;  // (the target's)
+            if (!c->gpu.open) {
+                u.entry = nullptr;
+                fit(*c, u, false);
+            }
+            queue_barrier(c->gpu, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            u.view_handle = sample_view(*c, of_copy);
             u.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             continue;
         }
         const VkImageLayout want = u.storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        auto it = textures().find(u.id);
-        Texture* t = it == textures().end() ? nullptr : &it->second;
-        if (!t || !t->gpu || t->dirty || t->gpu.layout != want) {
-            end_pass();
+        Texture* t = find_texture(u);
+        const bool made = t && t->gpu;
+        if (made) t->used = recorded_, t->gpu.early = 0, fit(*t, u, true);
+        const bool readable = t && t->gpu && !t->dirty && t->gpu.layout == want &&
+                              (u.storage || !u.vertex || t->gpu.vertex_reads);
+        if (!readable) {
+            if (made && pass_begun_ && !t->dirty && !u.storage &&
+                (t->gpu.layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL || t->gpu.layout == VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR)) {
+                const ReadLater later{u.id, targets_key()};
+                if (std::ranges::find(read_later_, later) == read_later_.end()) {
+                    if (read_later_.size() >= 128) read_later_.clear();  // (targets that come and go)
+                    read_later_.push_back(later);
+                }
+            }
+            outside_pass();
             t = use(u.id);
-            if (t) barrier(t->gpu, want);
+            if (t && !made) fit(*t, u, true);
+            if (t) queue_barrier(t->gpu, want, u.vertex);
         }
         if (!t) {
             u.id = 0;
             continue;
         }
-        u.view_handle = sample_view(*t, u.view, u.sampler_type, u.storage);
-        if (u.storage) t->drawn = true, mark_written(u.id, *t);
+        u.view_handle = sample_view(*t, u);
+        if (u.storage) t->drawn = true, mark_written(u.id, *t), stores_pending_ = true;
         u.layout = want;
     }
+    // (A pass ended for another texture, after the depth was found to be read in place, forgot that.)
+    if (depth_in_place) pass_depth_read_ = true;
 }
 
-Slice Replayer::uniform_slice(const Program& p, const ShaderStage& st, uint32_t slot) {
+Slice Replayer::uniform_slice(const Program& p, const ShaderStage& st, uint32_t slot, uint32_t reach) {
     const nx::gpu::ShaderInfo& info = *st.info;
     const size_t s = std::min<size_t>(size_t(info.stage), 5);
     switch (slot) {
@@ -462,35 +1209,42 @@ Slice Replayer::uniform_slice(const Program& p, const ShaderStage& st, uint32_t 
             const uint32_t base = p.compute ? 0x310 : 0x110 + 0x100 * uint32_t(info.stage);
             auto& cached = cur_->storage_uniforms[s];
             if (cached.slice.buffer && cached.base == base) return cached.slice;
-            Slice b = upload_memory(0x800, gpu_.properties.limits.minUniformBufferOffsetAlignment);
-            std::memset(b.data, 0, 0x800);
+            std::array<uint8_t, 0x800> bank{};
             for (uint32_t n = 0; n < 16; ++n) {
                 const uint32_t at = base + 0x10 * n;
                 if (at + 12 > 0x800) break;
                 const auto addr = uint64_t(reinterpret_cast<uintptr_t>(draw_.storage[s][n].memory));
                 const auto size = uint32_t(draw_.storage[s][n].size);
-                std::memcpy(b.data + at, &addr, 8);
-                std::memcpy(b.data + at + 8, &size, 4);
+                std::memcpy(bank.data() + at, &addr, 8);
+                std::memcpy(bank.data() + at + 8, &size, 4);
             }
+            const Slice b = card_copy(bank.data(), bank.size(), gpu_.properties.limits.minUniformBufferOffsetAlignment);
             cached = {base, b};
             return b;
         }
         case 1:  // the program's constant data
-            if (st.code && info.constant_size) return copy_guest(st.code + info.constant_offset, info.constant_size);
+            if (st.code && info.constant_size) return copy_guest(st.code + info.constant_offset, info.constant_size, true);
             return zeros();
         case 2: {  // the bound texture handles
             Slice& cached = cur_->texture_uniforms[s];
             if (cached.buffer) return cached;
-            cached = upload_memory(0x200, gpu_.properties.limits.minUniformBufferOffsetAlignment);
-            std::memset(cached.data, 0, 0x200);
+            std::array<uint8_t, 0x200> bank{};
             const auto& handles = draw_.textures[s];
-            std::memcpy(cached.data + 8 * sizeof(uint32_t), handles.data(), handles.size() * sizeof(uint64_t));
+            std::memcpy(bank.data() + 8 * sizeof(uint32_t), handles.data(), handles.size() * sizeof(uint64_t));
+            cached = card_copy(bank.data(), bank.size(), gpu_.properties.limits.minUniformBufferOffsetAlignment);
             return cached;
         }
         default: {
-            const DrawState::Buffer& u = draw_.uniforms[s][std::min<uint32_t>(slot - 3, 17)];
-            if (!u.memory || !u.size || slot - 3 >= 18) return zeros();
-            return copy_guest(u.memory, std::min<uint64_t>(u.size, gpu_.properties.limits.maxUniformBufferRange));
+            if (slot - 3 >= 18) return zeros();
+            DrawState::UniformBuffer& u = draw_.uniforms[s][slot - 3];
+            if (!u.memory || !u.size) return zeros();
+            // (What the shader reads of it: the game binds one of 64 KiB, writes a few words into it a score of times a
+            // frame, and every copy was of the whole.)
+            const uint64_t want = std::min<uint64_t>({u.size, gpu_.properties.limits.maxUniformBufferRange, std::max(reach, 16u)});
+            if (u.epoch == copies_epoch_ && u.copy.size >= want) return u.copy;
+            u.copy = copy_guest(u.memory, want);
+            u.epoch = copies_epoch_;
+            return u.copy;
         }
     }
 }
@@ -513,10 +1267,12 @@ Slice Replayer::storage_slice(const Program& p, const nx::gpu::ShaderInfo& info,
     } else if (sb.address_bank >= 3 && sb.address_bank - 3 < 18) {
         const DrawState::Buffer& u = draw_.uniforms[s][sb.address_bank - 3];
         if (u.memory && uint64_t(sb.address_offset) + 12 <= u.size) {
+            if (recorder_) reads_guest(u.memory + sb.address_offset, 12);
             const auto gpu_address = ld<uint64_t>(u.memory + sb.address_offset);
             size = ld<uint32_t>(u.memory + sb.address_offset + 8);
             const auto resolve = inbox().resolve.load();
             memory = resolve ? resolve(gpu_address) : nullptr;
+            if (recorder_) recorder_->resolved(gpu_address, memory);
             if (!memory) note(unresolved, 5, "a storage buffer at GPU address %llx: not resolved",
                               static_cast<unsigned long long>(gpu_address));
         }
@@ -524,9 +1280,45 @@ Slice Replayer::storage_slice(const Program& p, const nx::gpu::ShaderInfo& info,
     // Only the part reachable through the Vulkan descriptor can be read or written by this dispatch or draw.
     size = std::min<uint64_t>(size, gpu_.properties.limits.maxStorageBufferRange);
     if (!memory || !size) return zeros();
-    const Slice copy = copy_guest(memory, size);
+    const Slice copy = copy_guest(memory, size, sb.flags & 1, sb.flags & 1);
     if (sb.flags & 1) write_back(copy);
     return copy;
+}
+
+namespace {
+// A uniform or storage buffer descriptor's range over a slice.
+VkDeviceSize range_of(const Slice& sl, VkDeviceSize max) {
+    return std::max<VkDeviceSize>(std::min<VkDeviceSize>((sl.size + 15) / 16 * 16, max), 16);
+}
+}  // namespace
+
+// A set of uniform buffers alone: from one draw to the next mostly the same buffers, at other offsets. Whether it has
+// to be bound again.
+bool Replayer::bind_uniform_set(Program& p, uint32_t set, const Slice& support, DescriptorBatch& batch) {
+    const auto& places = p.uniform_places[set];
+    auto& held = batch.bindings[set];
+    auto& offsets = batch.offsets[set];
+    bool same = batch.sets[set] && batch.set_layouts[set] == p.set_layouts[set] && held.size() == places.size();
+    bool moved = !same;
+    held.resize(places.size());
+    offsets.resize(places.size());
+    const VkDeviceSize max = gpu_.properties.limits.maxUniformBufferRange;
+    for (size_t k = 0; k < places.size(); ++k) {
+        const Program::UniformPlace& at = places[k];
+        const Slice sl = at.stage == Program::kSupport ? support : uniform_slice(p, p.stages[at.stage], at.slot, at.reach);
+        // Where the shader can't read past the slice, the same range for all in a chunk: from draw to draw only the
+        // offsets change. Else the slice's own, past which it reads nothing.
+        const VkDeviceSize common = std::min(kUniformRange, max);
+        const bool within = sl.data && at.reach <= std::min(sl.size, common);
+        const ResourceBinding now{at.binding, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 0,
+                                  std::bit_cast<uint64_t>(sl.buffer), 0, within ? common : range_of(sl, max)};
+        if (!same || held[k] != now) held[k] = now, same = false;
+        if (const auto offset = uint32_t(sl.offset); offsets[k] != offset) offsets[k] = offset, moved = true;
+    }
+    if (same) return moved;
+    batch.sets[set] = kept_set(p.set_layouts[set], held);
+    batch.set_layouts[set] = p.set_layouts[set];
+    return true;
 }
 
 void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::vector<TexUse>& uses,
@@ -537,15 +1329,15 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
     for (auto& set : bindings) set.clear();
     auto write_buffer = [&](uint32_t set, uint32_t binding, VkDescriptorType type, const Slice& sl, VkDeviceSize max) {
         if (set >= p.sets.size() || p.sets[set].empty()) return;
-        const VkDeviceSize range = std::max<VkDeviceSize>(std::min<VkDeviceSize>((sl.size + 15) / 16 * 16, max), 16);
-        bindings[set].push_back({binding, 0, type, ResourceBinding::Buffer{{sl.buffer, sl.offset, range}}});
+        bindings[set].push_back({binding, 0, type, 0, std::bit_cast<uint64_t>(sl.buffer), sl.offset, range_of(sl, max)});
     };
     const VkDeviceSize max_ubo = gpu_.properties.limits.maxUniformBufferRange;
-    write_buffer(0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, support, max_ubo);  // the support buffer, every stage's
+    const auto by_offsets = [&](uint32_t set) { return set < 4 && p.set_kinds[set] == SetKind::offsets; };
+    if (!by_offsets(0)) write_buffer(0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, support, max_ubo);  // the support buffer, every stage's
     for (const ShaderStage& st : p.stages) {
         const nx::gpu::ShaderInfo& info = *st.info;
         for (const auto& u : info.uniform_buffers)
-            write_buffer(u.set, u.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniform_slice(p, st, u.slot), max_ubo);
+            if (!by_offsets(u.set)) write_buffer(u.set, u.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniform_slice(p, st, u.slot), max_ubo);
         for (const auto& b : info.storage_buffers)
             write_buffer(b.set, b.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storage_slice(p, info, b),
                          gpu_.properties.limits.maxStorageBufferRange);
@@ -554,62 +1346,57 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
         if (u.set >= p.sets.size() || p.sets[u.set].empty()) continue;
         if (u.buffer) {
             const auto type = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
-            bindings[u.set].push_back({u.binding, u.element, type, texel_view(u)});
+            bindings[u.set].push_back({u.binding, u.element, type, 0, std::bit_cast<uint64_t>(texel_view(u)), 0, 0});
         } else {
             VkImageView view = u.id ? u.view_handle : VK_NULL_HANDLE;
             VkImageLayout layout = u.layout;
             if (!view) view = dummy_view(u.sampler_type, u.storage), layout = VK_IMAGE_LAYOUT_GENERAL;
+            if (u.flags & kReadInPlace) {
+                bindings[u.set].push_back({u.binding, u.element, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 0, 0, std::bit_cast<uint64_t>(view), uint64_t(layout)});
+                continue;
+            }
             const VkSampler samp = u.storage ? VK_NULL_HANDLE : (u.sampler ? sampler(*u.sampler) : dummy_sampler_);
             const auto type = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            bindings[u.set].push_back({u.binding, u.element, type, ResourceBinding::Image{{samp, view, layout}}});
+            bindings[u.set].push_back({u.binding, u.element, type, 0, std::bit_cast<uint64_t>(samp), std::bit_cast<uint64_t>(view), uint64_t(layout)});
         }
     }
 
-    // Writes are immutable once recorded. Changed bindings get fresh sets so earlier draws keep their inputs.
-    if (batch.program_generation != p.generation) {
-        batch.program_generation = p.generation;
-        batch.sets = {};
-        batch.bound = false;
-    }
-    auto& writes = descriptor_writes_;
-    writes.clear();
-    uint32_t changed_sets = 0;
-    for (uint32_t s = 0; s < batch.sets.size(); ++s) {
-        if (p.sets[s].empty() || (batch.sets[s] && batch.bindings[s] == bindings[s])) continue;
-        batch.sets[s] = allocate_set(p.set_layouts[s]);
-        batch.bindings[s].swap(bindings[s]);
-        changed_sets |= 1u << s;
-        for (const ResourceBinding& b : batch.bindings[s]) {
-            auto w = vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-            w.dstSet = batch.sets[s];
-            w.dstBinding = b.binding;
-            w.dstArrayElement = b.element;
-            w.descriptorCount = 1;
-            w.descriptorType = b.type;
-            if (const auto* buffer = std::get_if<ResourceBinding::Buffer>(&b.resource))
-                w.pBufferInfo = &buffer->info;
-            else if (const auto* image = std::get_if<ResourceBinding::Image>(&b.resource))
-                w.pImageInfo = &image->info;
-            else
-                w.pTexelBufferView = &std::get<VkBufferView>(b.resource);
-            writes.push_back(w);
+    // A set is never written again once commands may use it: what changed gets another, kept from before or new.
+    uint32_t to_bind = 0;
+    for (uint32_t s = 0; s < 4; ++s) {
+        std::vector<ResourceBinding>& now = bindings[s];
+        if (p.sets[s].empty()) {
+            batch.sets[s] = VK_NULL_HANDLE, batch.set_layouts[s] = p.set_layouts[s];
+            continue;
         }
+        if (by_offsets(s)) {
+            if (bind_uniform_set(p, s, support, batch)) to_bind |= 1u << s;
+            continue;
+        }
+        if (batch.sets[s] && batch.set_layouts[s] == p.set_layouts[s] && batch.bindings[s] == now) continue;
+        if (p.set_kinds[s] == SetKind::frame) write_set(batch.sets[s] = allocate_set(p.set_layouts[s]), now);
+        else batch.sets[s] = kept_set(p.set_layouts[s], now);
+        batch.set_layouts[s] = p.set_layouts[s];
+        batch.bindings[s].swap(now);
+        to_bind |= 1u << s;
     }
-    if (!writes.empty()) vkUpdateDescriptorSets(gpu_.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
-    const auto& sets = batch.sets;
     // Rebinding through the same pipeline layout leaves its other sets bound.
-    const uint32_t to_bind = batch.bound ? changed_sets : (1u << sets.size()) - 1u;
-    const auto needs_bind = [&](uint32_t s) { return sets[s] && (to_bind >> s & 1u); };
-    for (uint32_t s = 0; s < sets.size();) {
+    if (std::exchange(batch.layout, p.layout) != p.layout) to_bind = 0xF;
+    const auto needs_bind = [&](uint32_t s) { return batch.sets[s] && (to_bind >> s & 1u); };
+    for (uint32_t s = 0; s < 4;) {
         if (!needs_bind(s)) {
             ++s;
             continue;
         }
-        const uint32_t first = s++;
-        while (s < sets.size() && needs_bind(s)) ++s;
-        vkCmdBindDescriptorSets(cur_->cmd, point, p.layout, first, s - first, &sets[first], 0, nullptr);
+        const uint32_t first = s;
+        auto& offsets = descriptor_offsets_;
+        offsets.clear();
+        for (; s < 4 && needs_bind(s); ++s)
+            if (p.set_kinds[s] == SetKind::offsets)
+                offsets.insert(offsets.end(), batch.offsets[s].begin(), batch.offsets[s].end());
+        vkCmdBindDescriptorSets(cur_->cmd, point, p.layout, first, s - first, &batch.sets[first], uint32_t(offsets.size()),
+                                offsets.data());
     }
-    batch.bound = true;
 }
 
 // A buffer texture (Dim::Buffer: its texels at `memory`, `width` of them) as a view of its copy in the format the
@@ -636,9 +1423,9 @@ VkBufferView Replayer::texel_view(const TexUse& u) {
     size = std::min<uint64_t>(size, uint64_t(gpu_.properties.limits.maxTexelBufferElements) * f.bytes);
     size -= size % f.bytes;
     if (!size) return stand_in;
-    const Slice s = copy_guest(d.memory, size);
+    const Slice s = copy_guest(d.memory, size, true, u.storage);
     if (u.storage) write_back(s);
-    const auto key = std::pair{reinterpret_cast<uintptr_t>(s.data), f.vk};
+    const std::tuple<uintptr_t, uint64_t, VkFormat> key{reinterpret_cast<uintptr_t>(s.data), size, f.vk};
     auto [view, inserted] = cur_->buffer_views.try_emplace(key, VK_NULL_HANDLE);
     if (!inserted) return view->second;
     auto ci = vk<VkBufferViewCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO);
@@ -646,7 +1433,7 @@ VkBufferView Replayer::texel_view(const TexUse& u) {
     ci.format = f.vk;
     ci.offset = s.offset;
     ci.range = size;
-    check(vkCreateBufferView(gpu_.device, &ci, nullptr, &view->second), "vkCreateBufferView");
+    with_room([&] { return vkCreateBufferView(gpu_.device, &ci, nullptr, &view->second); }, "vkCreateBufferView");
     return view->second;
 }
 
@@ -656,13 +1443,13 @@ Slice Replayer::support_buffer(float w, float h, uint32_t alpha_test) {
     if (cur_->support.buffer && cur_->support_key == key) return cur_->support;
 
     static const auto defaults = nx::gpu::support_buffer_defaults();
-    Slice s = upload_memory(nx::gpu::kSupportBufferSize, gpu_.properties.limits.minUniformBufferOffsetAlignment);
-    std::memcpy(s.data, defaults.data(), defaults.size());
-    std::memcpy(s.data + nx::gpu::kSupportAlphaTest, &alpha_test, sizeof alpha_test);
+    std::array<uint8_t, nx::gpu::kSupportBufferSize> bytes{};
+    std::memcpy(bytes.data(), defaults.data(), defaults.size());
+    std::memcpy(bytes.data() + nx::gpu::kSupportAlphaTest, &alpha_test, sizeof alpha_test);
     const float inverse[4] = {2.0f / w, 2.0f / h, 1.0f, 0.0f}, size[4] = {w, h, 1.0f, 0.0f};
-    std::memcpy(s.data + nx::gpu::kSupportViewportInverse, inverse, sizeof inverse);
-    std::memcpy(s.data + nx::gpu::kSupportViewportSize, size, sizeof size);
-    s.size = nx::gpu::kSupportBufferSize;
+    std::memcpy(bytes.data() + nx::gpu::kSupportViewportInverse, inverse, sizeof inverse);
+    std::memcpy(bytes.data() + nx::gpu::kSupportViewportSize, size, sizeof size);
+    const Slice s = card_copy(bytes.data(), bytes.size(), gpu_.properties.limits.minUniformBufferOffsetAlignment);
     cur_->support_key = key;
     cur_->support = s;
     return s;
@@ -688,7 +1475,7 @@ void Replayer::mark_targets() {
         const float magenta[4] = {1, 0, 1, 1};
         std::memcpy(c.value, magenta, sizeof c.value);
         clear_texture(c);
-        std::fprintf(stderr, "render mark: %llx cleared to magenta before a draw\n", static_cast<unsigned long long>(id));
+        qilin::host::note("render mark: %llx cleared to magenta before a draw", static_cast<unsigned long long>(id));
     }
 }
 
@@ -730,7 +1517,7 @@ std::string Replayer::describe_targets() const {
 void Replayer::trace_event(const char* what, TextureId target) {
     if (!trace_on_ || watch_.empty() || std::find(watch_.begin(), watch_.end(), target) == watch_.end()) return;
     if (!watch_budget()) return;
-    std::fprintf(stderr, "render trace @%llu: %s into %llx\n",
+    qilin::host::note("render trace @%llu: %s into %llx",
                  static_cast<unsigned long long>(inbox().presents.load(std::memory_order_relaxed)), what,
                  static_cast<unsigned long long>(target));
 }
@@ -814,7 +1601,7 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
                                   sampler_found ? "found" : "missing (the dummy)");
                     line += buf;
                     if (sampler_found) {
-                        const SamplerDesc& sd = spool->second[sampler_index];
+                        const SamplerDesc& sd = spool->second[sampler_index].desc;
                         std::snprintf(buf, sizeof buf,
                                       " (filters %u/%u wrap %u %u %u compare %u/%u reduction %u lod %g..%g bias %g aniso %g)",
                                       sd.min_filter, sd.mag_filter, sd.wrap_s, sd.wrap_t, sd.wrap_r, sd.compare_mode,
@@ -825,14 +1612,15 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
                     line += "]";
                 }
                 const auto stage_key = std::pair(draw_.program, uint32_t(in.stage));
-                if (!trace_directory_.empty() && !in.spirv.empty() && dumped_stages_.insert(stage_key).second) {
+                if (!trace_directory_.empty() && dumped_stages_.insert(stage_key).second) {
                     char filename[48];
                     std::snprintf(filename, sizeof filename, "%llx_stage%u.spv",
                                   static_cast<unsigned long long>(draw_.program), uint32_t(in.stage));
                     const auto path = trace_directory_ / filename;
-                    const std::string_view bytes(reinterpret_cast<const char*>(in.spirv.data()), in.spirv.size_bytes());
-                    if (!qilin::rt::write_file_atomically(path, bytes))
-                        std::fprintf(stderr, "render trace: can't write %s\n", qilin::utf8_path(path).c_str());
+                    const auto code = in.code();
+                    const std::string_view bytes(reinterpret_cast<const char*>(code.words.data()), code.words.size_bytes());
+                    if (!bytes.empty() && !qilin::rt::write_file_atomically(path, bytes))
+                        qilin::host::note("render trace: can't write %s", qilin::utf8_path(path).c_str());
                 }
             } else {
                 line += " (missing stage)";
@@ -881,12 +1669,155 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
         for (uint32_t k = 0; k < std::min(count, dumped ? 48u : 6u); ++k)
             line += " " + std::to_string(ld<uint16_t>(indices + 2 * k));
     }
-    std::fprintf(stderr, "%s\n", line.c_str());
+    qilin::host::note("%s", line.c_str());
+}
+
+// The state set now, for a draw of the program into the open pass: found among those it was drawn in, or worked out.
+DrawKeyResult& Replayer::drawn_state(Program& p, VkPrimitiveTopology vt, bool minus_w) {
+    const auto late = uint16_t(draw_tests_late(*p.shared, draw_, uint32_t(pass_samples_)));
+    DrawKeyResult* found = nullptr;
+    for (const auto& d : p.drawn)
+        if (d->state == state_sum_ && d->topology == uint32_t(vt) && d->minus_w == uint32_t(minus_w) && d->late_tests == late) {
+            found = d.get();
+            break;
+        }
+    if (!found) [[unlikely]] {
+        static int attribs_missing = 0, modes = 0;
+        PipelineDesc desc;
+        for (uint32_t k = 0; k < 8; ++k) desc.color_nvn[k] = pass_has_[k] ? pass_nvn_[k] : 0;
+        desc.depth_nvn = pass_has_[8] ? pass_nvn_[8] : 0;
+        desc.samples = uint32_t(pass_samples_);
+        describe_state(desc, draw_, vt, minus_w);
+        desc.late_tests = late;
+        TargetFormats targets;
+        for (size_t k = 0; k < 9; ++k) targets.formats[k] = pass_formats_[k], targets.has[k] = pass_has_[k];
+        targets.samples = pass_samples_;
+        if (p.drawn.size() >= 64) p.drawn.clear();  // (a state that never comes again, over and over)
+        found = p.drawn.emplace_back(std::make_shared<DrawKeyResult>()).get();
+        found->state = state_sum_, found->topology = uint32_t(vt), found->minus_w = uint16_t(minus_w), found->late_tests = late;
+        found->id = ++draw_ids_;
+        const nx::gpu::ShaderInfo *const vs = p.stage(Stage::vertex), *const fs = p.stage(Stage::fragment);
+        found->made = make_key(desc, targets, p.shared->content.lo, p.shared->content.hi, vs ? vs->input_mask : 0, fs ? fs->fragment_output_map : 0, gpu_);
+        const KeyResult& made = found->made;
+        if (made.filled) note(modes, 3, "point and line polygon modes on a device without them: drawn filled");
+        if (draw_.depth_clamp && !gpu_.depth_clamp) {
+            static int no_clamp = 0;
+            note(no_clamp, 1, "depth clamp: the device has none; those draws clip at near and far");
+        }
+        if (made.bad_format) note(attribs_missing, 10, "vertex attribute format 0x%x: the device can't read it", made.bad_format);
+        if (store_->recording()) store_->note_draw(*p.shared, desc);
+        found->key = canonical(made.key, dyn_.caps());
+        found->key.late_tests = late;
+        store_->note_drawn(*p.shared, desc, found->key);
+        // What of the dynamic state the key holds: the same until it changes (strides too: they are part of the state).
+        dynamic_from_key(made.key, found->values);
+        for (uint32_t s = 0; s < 16; ++s)
+            if (made.streams >> s & 1) found->values.strides[s] = s < draw_.streams.size() ? draw_.streams[s].stride : 0;
+    }
+    return *found;
+}
+
+Program::InPlace* Replayer::in_place_variant(Program& p, uint32_t attachment) {
+    if (p.in_place && p.in_place->attachment == attachment) return p.in_place.get();
+    p.in_place = std::make_shared<Program::InPlace>();
+    Program::InPlace& to = *p.in_place;
+    to.attachment = attachment;
+    const nx::gpu::ShaderInfo *vs = p.stage(Stage::vertex), *fs = p.stage(Stage::fragment);
+    if (p.stages.size() != 2 || !vs || !fs || !fs->fragment_output_map || fs->fragment_output_map > 0xF) return &to;
+    const PipelineStore::InPlace* const variant = store_->in_place(*fs, attachment);
+    if (!variant || !own_pixel(vs->code().words, variant->read.location)) return &to;
+    const auto b = std::ranges::find_if(fs->uniform_buffers, [&](const auto& x) { return x.set == variant->read.uniform_set && x.binding == variant->read.uniform_binding; });
+    if (b == fs->uniform_buffers.end() || b->slot < 3 || b->slot >= 21) return &to;
+    to.offset_slot = b->slot - 3;
+    std::ranges::copy(variant->read.offsets, to.offsets);
+    to.channels = variant->read.channels;
+    to.program = std::make_unique<Program>();
+    to.program->stages = p.stages;
+    for (ShaderStage& s : to.program->stages)
+        if (s.info->stage == Stage::fragment) s.info = &variant->info;
+    return &to;
+}
+
+bool Replayer::in_front(Program& p, const DrawKeyResult& state, uint32_t count, uint32_t first, const uint8_t* indices, uint32_t index_type, int32_t base_vertex) {
+    PositionSource from;
+    if (count > 4096 || index_type == 0 || !position_reader(p, state, first, indices, index_type == 1 ? 2 : 4, base_vertex, from)) return false;
+    // The depth is even in what the vertices bring along (own_pixel() saw to that): worked out for none and one of each, the
+    // rest is a sum. In front by more than the sum can be wrong.
+    PositionCode& code = *p.position;
+    std::array<float, PositionSource::kMost> inputs{}, by{};
+    const float base = code.run(inputs, from.uniforms)[3];
+    for (uint32_t k = 0; k < from.count; ++k) {
+        inputs[k] = 1;
+        by[k] = code.run(inputs, from.uniforms)[3] - base;
+        inputs[k] = 0;
+    }
+    for (uint32_t n = 0; n < count; ++n) {
+        if (!from.read(n, inputs)) return false;
+        float w = base, terms = std::abs(base);
+        for (uint32_t k = 0; k < from.count; ++k) w += by[k] * inputs[k], terms += std::abs(by[k] * inputs[k]);
+        if (!(w > 1e-4f * terms)) return false;
+    }
+    return true;
+}
+
+Program* Replayer::reads_in_place(Program& p, std::vector<TexUse>& uses, VkPrimitiveTopology vt, bool minus_w, uint32_t count,
+                                  uint32_t first, const uint8_t* indices, uint32_t index_type, int32_t base_vertex) {
+    if (!tiles_ || !gpu_.local_read || !gpu_.independent_blend || !pass_left_ || !pass_begun_ || uses.size() != 1) return nullptr;
+    if (vt != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || pass_samples_ != VK_SAMPLE_COUNT_1_BIT || pass_volume_ || pass_depth_read_) return nullptr;
+    // The first target alone, as the pass has it.
+    if (targets_.colors.size() != 1 || targets_.depth || !targets_.colors[0] || targets_.colors[0] != pass_targets_.colors[0] ||
+        targets_.views[0] != pass_targets_.views[0] || fsr3_redirect_ == targets_.colors[0])
+        return nullptr;
+    // Its one texture another target of the pass, texel by texel.
+    TexUse& u = uses[0];
+    if (!u.id || u.storage || u.buffer || u.vertex || !u.sampler || std::ranges::count(pass_targets_.colors, u.id) != 1 || u.id == pass_targets_.depth) return nullptr;
+    const auto slot = uint32_t(std::ranges::find(pass_targets_.colors, u.id) - pass_targets_.colors.begin());
+    if (!slot || slot >= 8 || !pass_has_[slot] || pass_targets_.views[slot] != TargetView{}) return nullptr;
+    const Texture* const t = find_texture(u);
+    const SamplerDesc& s = u.sampler->desc;
+    if (!t || t->gpu.levels != 1 || t->gpu.layers != 1 || u.view.base_level || u.view.base_layer ||
+        (u.view.nvn_format && u.view.nvn_format != t->desc.nvn_format) || s.mag_filter || (s.min_filter & 1) || s.compare_mode || s.reduction)
+        return nullptr;
+    const auto whole = [&](const VkExtent2D& e) { return e.width == pass_area_.extent.width && e.height == pass_area_.extent.height; };
+    if (!whole(pass_extents_[0]) || !whole(pass_extents_[slot])) return nullptr;
+    if (viewport_set_ && (viewport_.x != 0 || viewport_.y != 0 || viewport_.w != float(pass_area_.extent.width) || viewport_.h != float(pass_area_.extent.height)))
+        return nullptr;
+    Program::InPlace* const variant = in_place_variant(p, slot);
+    if (!variant->program) return nullptr;
+    for (uint32_t k = 0; k < 4; ++k)
+        if ((variant->channels >> k & 1) && u.view.swizzle[k] != 2 + k) return nullptr;  // (2: red)
+    const DrawState::Buffer& moved = draw_.uniforms[size_t(Stage::fragment)][variant->offset_slot];
+    for (const uint32_t at : variant->offsets) {
+        if (!moved.memory || uint64_t(at) + 4 > moved.size) return nullptr;
+        if (recorder_) [[unlikely]] reads_guest(moved.memory + at, 4);
+        if (ld<float>(moved.memory + at) != 0) return nullptr;
+    }
+    if (pass_local_ != slot) {  // the next time
+        const uint64_t pass = targets_key(pass_targets_);
+        std::erase_if(local_targets_, [&](const LocalTarget& l) { return l.pass == pass; });
+        if (local_targets_.size() >= 32) local_targets_.clear();  // (targets that come and go)
+        local_targets_.push_back({pass, slot});
+        return nullptr;
+    }
+    Program& own = *variant->program;
+    if (!own.made && presents_seen_ >= own.retry_at) make_program(own);
+    if (!own.made || !own.valid || !own.shared) return nullptr;
+    // (Its states are told apart by the targets set, and these are the pass's.)
+    if (variant->formats != pass_formats_ || variant->has != pass_has_) own.drawn.clear(), variant->formats = pass_formats_, variant->has = pass_has_;
+    const DrawKeyResult& state = drawn_state(own, vt, minus_w);
+    if (!state.entry && !store_->ready(*own.shared, state.key)) return nullptr;
+    if (state.entry && (state.entry->state.load(std::memory_order_acquire) != 2 || !state.entry->pipeline)) return nullptr;
+    if (!in_front(own, state, count, first, indices, index_type, base_vertex)) return nullptr;
+    u.flags |= kReadInPlace;
+    u.view_handle = pass_color_[slot].imageView;
+    u.layout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;
+    if (!pass_reading_) turn_local(true);
+    return &own;
 }
 
 const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance,
                     const uint8_t* indices, uint32_t index_type, int32_t base_vertex) {
-    static int skipped = 0, attribs_missing = 0, modes = 0;
+    static int skipped = 0;
     if (!count || !instances) return "nothing";
     ++stats_[kDraws];
     Program* p = program(draw_.program);
@@ -920,12 +1851,21 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         note(skipped, 10, "a draw of NVN primitive %u: skipped", nvn_topology);
         return (++stats_[kUnsupportedStage], "UnsupportedStage");
     }
+    // (Before its textures are made ready and the pass opened, which cost a pass to end and copies to be made.)
+    if (viewport_set_ && !(viewport_.w > 0 && viewport_.h > 0)) return (++stats_[kEmptyViewport], "EmptyViewport");
+    if (!scissor_.w || !scissor_.h) return (++stats_[kEmptyScissor], "EmptyScissor");
     const bool minus_w = inbox().depth_mode.load(std::memory_order_relaxed) == 0;
 
     auto& uses = resolved_textures_;
     resolve_textures(*p, uses);
-    prepare_textures(uses);
-    if (!begin_pass()) return (++stats_[kNoTargets], "NoTargets");
+    Program* const in_place = convert == Convert::none ? reads_in_place(*p, uses, vt, minus_w, count, first, indices, index_type, base_vertex) : nullptr;
+    if (in_place) {
+        p = in_place;  // (into the pass that is open, where nothing of what it leaves alone is written)
+    } else {
+        if ((pass_depth_read_ && writes_depth_stencil()) || (pass_kept_ && (pass_kept_ & used_by_draw()))) end_pass();
+        prepare_textures(uses);
+        if (!begin_pass()) return (++stats_[kNoTargets], "NoTargets");
+    }
 
     // The viewport (whole targets when the game set none) and the scissor.
     const float tw = float(pass_area_.extent.width), th = float(pass_area_.extent.height);
@@ -953,48 +1893,22 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
 
     // The pipeline: the draw's state as the game set it (pipeline_key.hpp), as this device builds it, less what it
     // sets per draw.
-    PipelineDesc desc;
-    for (uint32_t k = 0; k < 8; ++k) desc.color_nvn[k] = pass_has_[k] ? pass_nvn_[k] : 0;
-    desc.depth_nvn = pass_has_[8] ? pass_nvn_[8] : 0;
-    desc.samples = uint32_t(pass_samples_);
-    desc.topology = uint32_t(vt);
-    desc.polygon_mode = draw_.polygon.mode;
-    desc.alpha_to_coverage = draw_.multisample.alpha_to_coverage;
-    desc.minus_w = minus_w;
-    desc.logic_op_enable = draw_.color.logic_op_enable, desc.logic_op = draw_.color.logic_op;
-    desc.blend_enable = draw_.color.blend_enable;
-    desc.masks = draw_.masks.masks;
-    for (uint32_t k = 0; k < 8; ++k) {
-        const SetBlend& b = draw_.blend[k];
-        desc.blend[k] = {b.src_rgb, b.dst_rgb, b.src_alpha, b.dst_alpha, b.eq_rgb, b.eq_alpha};
-    }
-    desc.depth_clamp = draw_.depth_clamp;
-    for (uint32_t l = 0; l < 32 && l < draw_.attribs.size(); ++l) {
-        const VertexAttrib& a = draw_.attribs[l];
-        desc.attribs[l] = {a.nvn_format, a.stream, a.offset};
-        if (a.stream < 16 && a.stream < draw_.streams.size() && draw_.streams[a.stream].divisor)
-            desc.instanced |= 1u << a.stream;
-    }
-    TargetFormats targets;
-    for (size_t k = 0; k < 9; ++k) targets.formats[k] = pass_formats_[k], targets.has[k] = pass_has_[k];
-    targets.samples = pass_samples_;
-    const KeyResult made = make_key(desc, targets, p->shared->content.lo, p->shared->content.hi, vs->input_mask, gpu_);
-    if (made.filled) note(modes, 3, "point and line polygon modes on a device without them: drawn filled");
-    if (draw_.depth_clamp && !gpu_.depth_clamp) {
-        static int no_clamp = 0;
-        note(no_clamp, 1, "depth clamp: the device has none; those draws clip at near and far");
-    }
-    if (made.bad_format) note(attribs_missing, 10, "vertex attribute format 0x%x: the device can't read it", made.bad_format);
+    DrawKeyResult* const found = &drawn_state(*p, vt, minus_w);
+    const KeyResult& made = found->made;
     const uint32_t streams = made.streams;
     const bool dummy = made.dummy;
-    const PipelineKey key = canonical(made.key, dyn_.caps());
-    if (store_->recording()) store_->note_draw(*p->shared, desc);
     bool building = false;
     // A draw into a 3D texture's slices (a colour grading volume, made once as a course starts) waits for its
     // pipeline: skipped, or drawn with a stand-in's blending, it would leave the volume black for the whole course.
-    const VkPipeline pipeline = graphics_pipeline(*p, key, building, pass_volume_);
+    const VkPipeline pipeline = graphics_pipeline(*p, *found, building, pass_volume_);
     if (!pipeline && building) return (++stats_[kPipelineBuilding], "PipelineBuilding");
     if (!pipeline) return (++stats_[kNoPipeline], "NoPipeline");
+    // (One that stands in for the draw's own may write what its pass doesn't store.)
+    const auto own = [&] {
+        return found->entry && found->entry->state.load(std::memory_order_acquire) == 2 && found->entry->pipeline == pipeline;
+    };
+    if ((pass_kept_ & 0xFF) && !dyn_.caps().blend && !own())
+        return (++stats_[kPipelineBuilding], "PipelineBuilding");
     ++stats_[kDrawn];
     const VkCommandBuffer cmd = cur_->cmd;
     bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -1006,8 +1920,8 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     const StencilValues& sf = draw_.stencil.front;
     const StencilValues& sb = draw_.stencil.back;
     const SetDepthStencil& ds = draw_.depth_stencil;
-    const bool depth = pass_has_[8];
-    DynamicValues dv;
+    const bool depth = pass_has_[8] && !in_place;  // (which has none of its own)
+    DynamicValues& dv = found->values;  // (every value the key doesn't hold is set here)
     dv.viewport = vp;
     dv.scissor = scissor;
     dv.line_width = gpu_.wide_lines ? std::clamp(draw_.line_width, 1.0f, gpu_.max_line_width) : 1.0f;
@@ -1019,8 +1933,8 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     const DepthBiasUnits bias = depth_bias_units(draw_.depth_bias.units, guest_bits, float_depth, dyn_.caps().bias_unorm);
     if (float_depth && guest_bits && !dyn_.caps().bias_unorm && !bias_fallback_told_ && draw_.depth_bias.units != 0) {
         bias_fallback_told_ = true;
-        std::fprintf(stderr, "render: the depth buffer is a float one here and the device has no "
-                             "VK_EXT_depth_bias_control: polygon offset is smaller than the console's nearer the camera\n");
+        qilin::host::note("render: the depth buffer is a float one here and the device has no "
+                             "VK_EXT_depth_bias_control: polygon offset is smaller than the console's nearer the camera");
     }
     dv.bias_constant = bias.constant, dv.bias_unorm = bias.force_unorm;
     dv.bias_clamp = gpu_.depth_bias_clamp ? draw_.depth_bias.clamp : 0.0f;
@@ -1036,7 +1950,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     // so NVN's SetPointSize isn't applied: said once if the game draws points of another size.
     if (vt == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && draw_.point_size != 1.0f && !point_size_told_) {
         point_size_told_ = true;
-        std::fprintf(stderr, "render: points of size %g drawn 1 pixel wide (the shaders write their size)\n",
+        qilin::host::note("render: points of size %g drawn 1 pixel wide (the shaders write their size)",
                      double(draw_.point_size));
     }
     dv.depth_test = depth && ds.depth_test;
@@ -1046,8 +1960,12 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     dv.stencil_test = depth && ds.stencil_test;
     for (int f = 0; f < 2; ++f) {
         const StencilFace& face = f ? ds.back : ds.front;
-        dv.stencil_op[f][0] = stencil_op(face.fail), dv.stencil_op[f][1] = stencil_op(face.pass);
-        dv.stencil_op[f][2] = stencil_op(face.depth_fail), dv.stencil_op[f][3] = compare(face.func);
+        // (Operations into no bits are none: what a pass that only reads the stencil has to be told.)
+        const bool writes = writes_stencil(face, f ? sb.write_mask : sf.write_mask);
+        dv.stencil_op[f][0] = writes ? stencil_op(face.fail) : VK_STENCIL_OP_KEEP;
+        dv.stencil_op[f][1] = writes ? stencil_op(face.pass) : VK_STENCIL_OP_KEEP;
+        dv.stencil_op[f][2] = writes ? stencil_op(face.depth_fail) : VK_STENCIL_OP_KEEP;
+        dv.stencil_op[f][3] = compare(face.func);
     }
     // NVN enables the offset per polygon mode (bit 0 point, 1 line, 2 fill): the one the polygons are drawn in.
     // Only the fill bit was read, so a line or point mode's offset was never applied (and a fill-only one was).
@@ -1055,22 +1973,44 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     const unsigned offset_bit = has_mode ? draw_.polygon.mode : 2u;
     dv.bias_enable = (draw_.polygon.offset_enables >> offset_bit & 1) != 0;
     dv.discard = draw_.rasterizer_discard;
-    const bool restart = draw_.restart.enable && is_strip(vt);
+    // (An index no index of this size can be restarts nothing.)
+    const uint32_t largest_index = !indices || index_type >= 2 ? UINT32_MAX : index_type == 1 ? 0xFFFFu : 0xFFu;
+    const bool restart = draw_.restart.enable && is_strip(vt) && draw_.restart.index <= largest_index;
     dv.restart = restart;
-    dynamic_from_key(made.key, dv);
-    for (uint32_t s = 0; s < 16; ++s)
-        if (streams >> s & 1) dv.strides[s] = s < draw_.streams.size() ? draw_.streams[s].stride : 0;
-    const uint32_t recorded = dyn_.apply(cmd, dv);
+    const uint32_t recorded = dyn_.apply(cmd, dv, found->id);
     store_->count_dynamic(recorded, dyn_.commands() - recorded);
 
-    // Vertex buffers.
+    // Vertex buffers: those that changed, neighbours in one call.
+    std::array<VkBuffer, 17> vb;
+    std::array<VkDeviceSize, 17> vb_offset, vb_stride, vb_size;
+    uint32_t vb_first = 0, vb_count = 0;
+    const auto bind_streams = [&] {
+        if (vb_count) vkCmdBindVertexBuffers2(cmd, vb_first, vb_count, vb.data(), vb_offset.data(), vb_size.data(), vb_stride.data());
+        vb_count = 0;
+    };
+    // (With its size: an index past a stream's end fetches nothing, not what lies next to the copy.)
+    const auto bind_stream = [&](uint32_t binding, const Slice& sl, VkDeviceSize stride) {
+        const Frame::BoundBuffer want{sl.buffer, sl.offset, stride, sl.size};
+        if (cur_->vertex_buffers[binding] == want) return;
+        cur_->vertex_buffers[binding] = want;
+        if (vb_count && vb_first + vb_count != binding) bind_streams();
+        if (!vb_count) vb_first = binding;
+        vb[vb_count] = sl.buffer, vb_offset[vb_count] = sl.offset, vb_stride[vb_count] = stride;
+        vb_size[vb_count] = sl.size;
+        ++vb_count;
+    };
     for (uint32_t s = 0; s < 16; ++s) {
         if (!(streams >> s & 1)) continue;
         const DrawState::Buffer& b = draw_.vertex_buffers[s];
         const VkDeviceSize stride = s < draw_.streams.size() ? draw_.streams[s].stride : 0;
         const uint32_t divisor = s < draw_.streams.size() ? draw_.streams[s].divisor : 0;
         Slice sl = zeros();
-        if (b.memory && b.size && divisor > 1 && stride) {
+        if (recorder_ && b.memory && b.size) [[unlikely]] reads_guest(b.memory, b.size);
+        // What the draw fetches of it (an indexed one: not known), where the game gave less: more than any stream holds
+        // comes from a draw count that is no count.
+        const uint64_t fetched = divisor ? uint64_t(first_instance) + instances : indices ? 0 : uint64_t(first) + count;
+        const bool sane = fetched <= kMostFetched / std::max<VkDeviceSize>(stride, 1);
+        if (b.memory && b.size && divisor > 1 && stride && sane) {
             // Per n instances: the stream repeated, element first_instance + i / n at first_instance + i.
             const uint64_t have = b.size / stride, total = uint64_t(first_instance) + instances;
             sl = upload_memory(total * stride, 16);
@@ -1080,8 +2020,8 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
                 else std::memset(sl.data + i * stride, 0, stride);
             }
         } else if (b.memory && b.size) {
-            const VkDeviceSize end = (VkDeviceSize(first) + count) * stride;
-            if (!indices && !divisor && end > b.size) {
+            const VkDeviceSize end = sane ? fetched * stride : 0;
+            if (end > b.size) {
                 // The lighting quad requests 18 vertices from a six-vertex stream.
                 // Zero-fill the excess fetches so they cannot read the next upload.
                 sl = upload_memory(end, 16);
@@ -1091,30 +2031,44 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
                 sl = copy_guest(b.memory, b.size);
             }
         }
-        vkCmdBindVertexBuffers2(cmd, s, 1, &sl.buffer, &sl.offset, nullptr, &stride);
+        bind_stream(s, sl, stride);
     }
-    if (dummy) {
-        const Slice z = zeros();
-        const VkDeviceSize stride = 0;
-        vkCmdBindVertexBuffers2(cmd, kDummyBinding, 1, &z.buffer, &z.offset, nullptr, &stride);
-    }
+    if (dummy) bind_stream(kDummyBinding, zeros(), 0);
+    bind_streams();
+    const auto bind_indices = [&](const Slice& sl, VkIndexType type) {
+        const Frame::BoundBuffer want{sl.buffer, sl.offset, VkDeviceSize(type) + 1, 0};
+        if (cur_->index_buffer == want) return;
+        cur_->index_buffer = want;
+        vkCmdBindIndexBuffer(cmd, sl.buffer, sl.offset, type);
+    };
 
     // Indices: the game's as they are where Vulkan takes them, else rewritten as 32-bit ones.
     const uint32_t isize = index_type == 0 ? 1 : index_type == 1 ? 2 : 4;
     const uint32_t all_ones = isize == 2 ? 0xFFFF : 0xFFFFFFFF;
+    const bool last = !in_place && instances == 1 && !pass_begun_ && may_put_off(uses);
+    const auto left_out = [&](uint32_t from, uint32_t index_size) {
+        if ((!tiles_ && !owed_ && !last) || pass_begun_ || !own()) return false;
+        drop_hidden_loads(*p, *found, count, from, indices, index_size, base_vertex);
+        return last && pass_color_[0].loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE && put_off(*p, *found, uses[0], count, from, indices, index_size, base_vertex);
+    };
     if (!indices && convert == Convert::none) {
+        if (left_out(first, 0)) return "put off";
+        start_pass();
         vkCmdDraw(cmd, count, instances, first, first_instance);
         return "drawn";
     }
     if (indices && convert == Convert::none && isize != 1 && (!restart || draw_.restart.index == all_ones)) {
         const Slice sl = copy_guest(indices, uint64_t(count) * isize);
-        vkCmdBindIndexBuffer(cmd, sl.buffer, sl.offset, isize == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        bind_indices(sl, isize == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        if (left_out(0, isize)) return "put off";
+        start_pass();
         vkCmdDrawIndexed(cmd, count, instances, 0, base_vertex, first_instance);
         return "drawn";
     }
     const uint64_t converted = convert == Convert::quads ? uint64_t(count / 4) * 6
                                                          : uint64_t(count) + (convert == Convert::line_loop);
-    if (!converted || converted > UINT32_MAX) return "nothing";
+    if (!converted || converted > kMostFetched / sizeof(uint32_t)) return "nothing";
+    if (recorder_ && indices) [[unlikely]] reads_guest(indices, uint64_t(count) * isize);
     const Slice sl = upload_memory(converted * sizeof(uint32_t), alignof(uint32_t));
     const auto index = [&](uint32_t k) -> uint32_t {
         if (!indices) return first + k;
@@ -1123,9 +2077,13 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         return restart && i == draw_.restart.index ? UINT32_MAX : i;
     };
     uint8_t* out = sl.data;
+    std::array<uint32_t, 6> few{};  // the first of them, for drop_hidden_loads(): what is written to `out` is slow to read
+    size_t emitted = 0;
     const auto emit = [&](uint32_t i) {
         std::memcpy(out, &i, sizeof i);
         out += sizeof i;
+        if (emitted < few.size()) few[emitted] = i;
+        ++emitted;
     };
     if (convert == Convert::quads) {
         for (uint32_t q = 0; q < count / 4; ++q) {
@@ -1136,7 +2094,10 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         for (uint32_t k = 0; k < count; ++k) emit(index(k));
         if (convert == Convert::line_loop) emit(index(0));
     }
-    vkCmdBindIndexBuffer(cmd, sl.buffer, sl.offset, VK_INDEX_TYPE_UINT32);
+    bind_indices(sl, VK_INDEX_TYPE_UINT32);
+    if ((tiles_ || owed_) && !pass_begun_ && indices && converted <= few.size() && own())
+        drop_hidden_loads(*p, *found, uint32_t(converted), 0, reinterpret_cast<const uint8_t*>(few.data()), 4, base_vertex);
+    start_pass();
     vkCmdDrawIndexed(cmd, static_cast<uint32_t>(converted), instances, 0, indices ? base_vertex : 0, first_instance);
     return "drawn";
 }
@@ -1149,6 +2110,7 @@ void Replayer::dispatch(uint32_t x, uint32_t y, uint32_t z) {
     auto& uses = resolved_textures_;
     resolve_textures(*p, uses);
     prepare_textures(uses);
+    flush_barriers();
     const VkPipeline pipeline = compute_pipeline(*p);
     if (!pipeline) return;
     bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
@@ -1162,7 +2124,7 @@ void Replayer::dispatch(uint32_t x, uint32_t y, uint32_t z) {
 void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) {
     if (index >= targets_.colors.size() || index >= 8 || !targets_.colors[index]) return;
     end_pass();
-    Texture* t = use(targets_.colors[index]);
+    Texture* t = use_target(targets_.colors[index]);
     if (!t || !(t->gpu.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return;
     GpuImage& img = t->gpu;
     const TargetExtent at = target_view(*t, targets_.views[index]);
@@ -1177,6 +2139,48 @@ void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) 
     mark_written(targets_.colors[index], *t);
     trace_event("masked clear", targets_.colors[index]);
     draw_clear(at.view, at.format, img.samples, numeric, {at.width, at.height}, rect, rgba, mask);
+}
+
+// A clear of some of the stencil's bits: vkCmdClearAttachments knows no mask, so the triangle again, writing those.
+// Over what the open pass covers (the smallest of its targets).
+void Replayer::masked_stencil_clear(uint32_t value, uint32_t mask) {
+    const VkRect2D area = pass_area_, rect = clear_rect();
+    if (!rect.extent.width || !rect.extent.height) return;
+    end_pass();
+    Texture* t = use_target(targets_.depth);
+    if (!t || !(t->gpu.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return;
+    const TargetExtent at = target_view(*t, targets_.views[8]);
+    if (!at.view) return;
+    const VkFormat format = t->gpu.format;
+    VkPipeline& pipeline = clear_pipelines_[{uint32_t(format), kStencilClear, uint32_t(t->gpu.samples), 0}];
+    if (!pipeline)
+        pipeline = clear_pipeline_for(gpu_, clear_layout_, clear_vs_, clear_fs_[0], format, kStencilClear, t->gpu.samples, store_->cache());
+    if (!pipeline) return;
+    barrier(t->gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
+    t->drawn = true;
+    auto stencil = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    stencil.imageView = at.view;
+    stencil.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+    stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    stencil.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    auto ri = vk<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+    ri.renderArea = area;
+    ri.layerCount = 1;
+    ri.pStencilAttachment = &stencil;
+    const VkCommandBuffer cmd = cur_->cmd;
+    vkCmdBeginRendering(cmd, &ri);
+    bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    dyn_.invalidate();
+    cur_->vertex_buffers = {};
+    const VkViewport vp{0, 0, float(area.extent.width), float(area.extent.height), 0, 1};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &rect);
+    vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, mask);
+    vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, value);
+    constexpr float kUnused[4] = {};
+    vkCmdPushConstants(cmd, clear_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof kUnused, kUnused);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
 }
 
 void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBits samples, Numeric numeric,
@@ -1201,6 +2205,7 @@ void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBi
     vkCmdBeginRendering(cmd, &ri);
     bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     dyn_.invalidate();  // a pipeline with its own (fewer) dynamic states: the next draw sets them all
+    cur_->vertex_buffers = {};  // (the strides are one of them)
     const VkViewport vp{0, 0, float(extent.width), float(extent.height), 0, 1};
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &rect);
@@ -1225,8 +2230,7 @@ VkImageView Replayer::level_view(GpuImage& img, uint32_t level, uint32_t layer, 
     ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
     ci.format = format;
     ci.subresourceRange = {img.aspect, level, 1, layer, 1};  // (a depth target's: depth and stencil)
-    VkImageView v = VK_NULL_HANDLE;
-    if (vkCreateImageView(gpu_.device, &ci, nullptr, &v) != VK_SUCCESS) v = VK_NULL_HANDLE;
+    const VkImageView v = image_view(ci);
     img.views[key] = v;
     return v;
 }
@@ -1237,7 +2241,7 @@ void Replayer::clear_texture(const ClearTexture& c) {
     static int odd = 0;
     if (!(c.mask & 0xF) || !c.layers) return;
     end_pass();
-    Texture* t = use(c.texture);
+    Texture* t = use_target(c.texture);
     if (!t || !(t->gpu.aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return;
     GpuImage& img = t->gpu;
     if (c.level >= img.levels || c.layer >= img.layers) return;

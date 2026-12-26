@@ -126,8 +126,7 @@ struct Gpu {
         check(vkQueueSubmit(gpu.queue, 1, &si, fence), "vkQueueSubmit");
         check(vkWaitForFences(gpu.device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     }
-    // A picture as the renderer hands its frame over: RGBA8 UNORM in TRANSFER_SRC_OPTIMAL (drawable into too, for
-    // fxaa_in_place).
+    // A picture as the renderer hands its frame over: RGBA8 UNORM in TRANSFER_SRC_OPTIMAL.
     Frame upload(const Picture& p) {
         images.push_back(qilin::host::Image::create(
             gpu, p.w, p.h, VK_FORMAT_R8G8B8A8_UNORM,
@@ -267,14 +266,6 @@ void pure_checks() {
            area_size({UINT32_MAX, UINT32_MAX - 15}, {1, 1}).height == 268435455u,
            "area_size: rounds up without wrapping at the maximum dimension");
     Options o;
-    expect(fxaa_at(o, false) == FxaaAt::none, "fxaa_at: off");
-    o.anti_aliasing = AntiAliasing::smaa;
-    expect(fxaa_at(o, false) == FxaaAt::none, "fxaa_at: smaa is the display's");
-    o.anti_aliasing = AntiAliasing::fxaa;
-    expect(fxaa_at(o, false) == FxaaAt::present, "fxaa_at: 3D only without a marker: the whole frame");
-    expect(fxaa_at(o, true) == FxaaAt::marker, "fxaa_at: 3D only at the marker");
-    o.aa_ui = true;
-    expect(fxaa_at(o, true) == FxaaAt::present, "fxaa_at: with the interface: the whole frame");
     expect(anisotropy_of(o) == 1.0f, "anisotropy: the game's own");
     o.anisotropic_filtering = 8;
     expect(anisotropy_of(o) == 8.0f, "anisotropy: 8x");
@@ -303,7 +294,6 @@ int main() {
     const Size shown_size{kOut, kOut};
     expect(!post.process(VK_NULL_HANDLE, {}, shown_size, true, true).image,
            "an unavailable frame skips post processing");
-    post.fxaa_in_place(VK_NULL_HANDLE, {}, VK_IMAGE_LAYOUT_UNDEFINED);
 
     // Nothing to do: the frame itself.
     {
@@ -420,13 +410,6 @@ int main() {
                     only_edges ? "yes" : "no");
         expect(only_edges, "fxaa: pixels away from edges are unchanged");
         expect(greys >= 8, "fxaa: the edge is smoothed");
-    }
-
-    // FXAA in place on a render target gives the same picture as at present.
-    {
-        const Frame f = g.upload(staircase());
-        g.run([&](VkCommandBuffer c) { post.fxaa_in_place(c, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); });
-        expect(same(shown(display, f), fxaa_result), "fxaa in place: as at present");
     }
 
     {

@@ -1,4 +1,5 @@
 // NVN entry points: nvnBootstrapLoader, nvnDeviceGetProcAddress, the driver's own procs and the call trace.
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -107,6 +108,24 @@ NX_HLE("nvnDeviceGetProcAddress", device_get_proc_address);
 void trace_line(const char* line) {
     std::lock_guard lk(g_lock);
     write_line(line);
+}
+
+uint64_t literal_proc(CPU& c, const char* literal) {
+    struct Entry {
+        const char* literal = nullptr;
+        uint64_t proc = 0;
+    };
+    // (Two names that fell on one place took it from each other at every call, each time looked up by its letters.)
+    static thread_local std::array<Entry, 256> known;
+    uint64_t at = uint64_t(reinterpret_cast<uintptr_t>(literal)) * 0x9E3779B97F4A7C15ull >> 56;
+    for (int k = 0; k < 8 && known[at].literal && known[at].literal != literal; ++k) at = (at + 1) & 255;
+    Entry& e = known[at];
+    if (e.literal != literal) {
+        const uint64_t proc = real_proc(c, literal);
+        if (!proc) return 0;  // (asked again: the driver may not be loaded yet)
+        e = {literal, proc};
+    }
+    return e.proc;
 }
 
 uint64_t guest_call(CPU& c, uint64_t fn, std::initializer_list<uint64_t> args) {

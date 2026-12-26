@@ -123,12 +123,15 @@ struct SixAxisSensorState {
 static_assert(sizeof(SixAxisSensorState) == 0x60);
 constexpr int kSixAxisStateCountMax = 32;
 
+// The console's own sensor, for a head: `quaternion` (x y z w) turns its axes (x right along the screen, y out of its
+// top, z out of its face) into the world's (z up).
 struct SevenSixAxisSensorState {
-    int64_t timestamp0, timestamp1;
+    int64_t timestamp;
     int64_t sampling_number;
-    float quaternion[4];
+    int64_t coordinate_number;
     Float3 acceleration;
     Float3 angular_velocity;
+    float quaternion[4];
 };
 static_assert(sizeof(SevenSixAxisSensorState) == 0x40);
 

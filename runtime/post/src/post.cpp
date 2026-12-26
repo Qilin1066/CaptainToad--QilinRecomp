@@ -49,11 +49,6 @@ constexpr VkImageUsageFlags kOutputUsage =
 
 }  // namespace
 
-FxaaAt fxaa_at(const Options& o, bool marked) {
-    if (o.anti_aliasing != AntiAliasing::fxaa) return FxaaAt::none;
-    return o.aa_ui || !marked ? FxaaAt::present : FxaaAt::marker;
-}
-
 float anisotropy_of(const Options& o) {
     if (o.anisotropic_filtering < 2) return 1.0f;
     return float(std::min(o.anisotropic_filtering, 16u));
@@ -99,7 +94,6 @@ Post::~Post() {
     const VkDevice dev = gpu_.device;
     vkDeviceWaitIdle(dev);
     for (Slot& s : slots_) destroy_target(s.fxaa), destroy_target(s.area);
-    destroy_target(scratch_);
     for (auto& [k, p] : pipelines_) vkDestroyPipeline(dev, p, nullptr);
     vkDestroyShaderModule(dev, vert_, nullptr);
     for (VkShaderModule m : frag_) vkDestroyShaderModule(dev, m, nullptr);
@@ -199,11 +193,16 @@ bool Post::needs_target(const Target& t, Size size, VkFormat format) {
 bool Post::make_target(Target& t, Size size, VkFormat format, VkImageUsageFlags usage) {
     destroy_target(t);
     const uint64_t pixels = uint64_t(size.width) * size.height;
-    if (pixels >= too_big_) return false;
+    const bool again = pixels >= too_big_;
+    if (again && --until_retry_) return false;
     t.image = qilin::host::Image::try_create(gpu_, size.width, size.height, format, usage);
-    if (t.image.image) return true;
-    too_big_ = pixels;
-    qilin::host::note("not enough graphics memory for a %ux%u image: anti-aliasing (FXAA) or the smooth downscale is left out at this size",
+    if (t.image.image) {
+        if (again) too_big_ = UINT64_MAX;
+        return true;
+    }
+    too_big_ = std::min(too_big_, pixels);
+    until_retry_ = kRetryFrames;
+    if (!again) qilin::host::note("not enough graphics memory for a %ux%u image: anti-aliasing (FXAA) or the smooth downscale is left out at this size",
                       size.width, size.height);
     return false;
 }
@@ -302,11 +301,21 @@ void Post::draw(VkCommandBuffer cmd, Pass pass, VkDescriptorSet source, Size sou
     vkCmdEndRendering(cmd);
 }
 
+// A pass turned off gives its images back once nothing shows them: the third frame without it.
+void Post::drop_unused(unsigned& unused, bool used, Target Slot::* target) {
+    unused = used ? 0 : std::min(unused + 1, 4u);
+    if (unused != 3 || (!(slots_[0].*target).image.image && !(slots_[1].*target).image.image)) return;
+    check(vkDeviceWaitIdle(gpu_.device), "vkDeviceWaitIdle");
+    for (Slot& slot : slots_) destroy_target(slot.*target);
+}
+
 Frame Post::process(VkCommandBuffer cmd, const Frame& src, Size shown, bool fxaa, bool downscale) {
     if (!valid_frame(src)) return src;
     const Size size{src.width, src.height};
     const Size area = downscale ? area_size(size, shown) : size;
     const bool shrink = area.width != size.width || area.height != size.height;
+    drop_unused(fxaa_unused_, fxaa, &Slot::fxaa);
+    drop_unused(area_unused_, shrink, &Slot::area);
     if (!fxaa && !shrink) return src;
     Slot& slot = slots_[next_];
     next_ ^= 1;
@@ -319,48 +328,32 @@ Frame Post::process(VkCommandBuffer cmd, const Frame& src, Size shown, bool fxaa
     const bool shrinks = shrink && (!replace_area || make_target(slot.area, area, format, kOutputUsage));
     if (!fxaa && !shrinks) return src;
 
-    transition(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    // (Each pass's images change their layouts together: one stop of the GPU before it, one after the last.)
+    qilin::host::Transitions change;
+    change.add(src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     VkDescriptorSet in = source_set(src.view);
     Frame out = src;
     if (fxaa) {
         const Frame f = frame_of(slot.fxaa.image);
-        transition(cmd, f.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        change.add(f.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        change.record(cmd);
         draw(cmd, kFxaa, in, size, f);
-        transition(cmd, f.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        change.add(f.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                    shrinks ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         if (shrinks) in = target_set(slot.fxaa);
         out = f;
     }
     if (shrinks) {
         const Frame f = frame_of(slot.area.image);
-        transition(cmd, f.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        change.add(f.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        change.record(cmd);
         draw(cmd, kArea, in, size, f);
-        transition(cmd, f.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        change.add(f.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         out = f;
     }
-    transition(cmd, src.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    change.add(src.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    change.record(cmd);
     return out;
-}
-
-void Post::fxaa_in_place(VkCommandBuffer cmd, const Frame& target, VkImageLayout layout) {
-    if (!valid_frame(target)) return;
-    const Size size{target.width, target.height};
-    if (needs_target(scratch_, size, target.format)) {
-        if (scratch_.image.image) check(vkDeviceWaitIdle(gpu_.device), "vkDeviceWaitIdle");
-        if (!make_target(scratch_, size, target.format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return;
-    }
-    const VkImage copy = scratch_.image.image;
-    transition(cmd, target.image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    transition(cmd, copy, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkImageCopy r{};
-    r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    r.extent = {target.width, target.height, 1};
-    vkCmdCopyImage(cmd, target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, copy, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                   1, &r);
-    transition(cmd, copy, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    transition(cmd, target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    draw(cmd, kFxaa, target_set(scratch_), size, target);
-    transition(cmd, target.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, layout);
 }
 
 }  // namespace nx::post

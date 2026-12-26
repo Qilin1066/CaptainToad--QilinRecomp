@@ -1,26 +1,33 @@
 // The first start's question as a message box (ask.hpp).
 #include "nx/save/ask.hpp"
 
+#include <utility>
+
 #include <SDL3/SDL_messagebox.h>
+
+#include "qilin/fill.hpp"
 
 namespace nx::save {
 
-Chooser message_box_chooser() {
-    return [](const std::vector<Found>& found) -> std::optional<size_t> {
+Chooser message_box_chooser(std::function<std::string(const char*)> translate) {
+    return [to_player = std::move(translate)](const std::vector<Found>& found) -> std::optional<size_t> {
         if (found.empty()) return std::nullopt;
-        std::string text = "A Captain Toad: Treasure Tracker save is in " + found[0].label() +
-                           ".\n\nBring it into this game? It is copied; the emulator's save stays as it is.";
+        const auto say = [&](const char* english) { return to_player ? to_player(english) : std::string(english); };
+        std::string text = qilin::fill(say("A Captain Toad: Treasure Tracker save is in {0}.\n\n"
+                                           "Bring it into this game? It is copied; the emulator's save stays as it is."),
+                                       found[0].label());
         if (found.size() > 1)
-            text += "\n\n" + std::to_string(found.size() - 1) +
-                    " other save(s) found: the settings menu's \"Import save from emulator\" lists them all.";
+            text += "\n\n" + qilin::fill(say("Other saves found: {0}. Import save in the settings (Console page) lists them all."),
+                                         std::to_string(found.size() - 1));
+        const std::string title = say("Save found"), skip = say("Skip import"), take = say("Bring it in");
         const SDL_MessageBoxButtonData buttons[] = {
-            {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Skip import"},
-            {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Bring it in"},
+            {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, skip.c_str()},
+            {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, take.c_str()},
         };
         SDL_MessageBoxData box{};
         box.flags = SDL_MESSAGEBOX_INFORMATION;
         box.window = nullptr;
-        box.title = "Save found";
+        box.title = title.c_str();
         box.message = text.c_str();
         box.numbuttons = 2;
         box.buttons = buttons;

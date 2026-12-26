@@ -1,6 +1,8 @@
 // BCn decoding on blocks built by hand: the colours follow from the BC1-BC5 rules (DirectX's block compression
 // documentation); BC6H and BC7 from blocks whose mode makes every texel one known colour.
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -27,9 +29,93 @@ std::vector<uint8_t> bc1_block(bool punch_through) {
     return b;
 }
 
+// The rules of BC1 to BC5 written out plainly, in exact fractions rounded at the end (a decoder may round what
+// lies between the ends otherwise, by one step; the ends and the fixed values must be the nearest, as `exact` says).
+struct Texel {
+    double v[4];
+    bool exact[4];
+};
+Texel plain_colour(const uint8_t* b, int texel, bool four_only, bool alpha) {
+    const int c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8, index = b[4 + texel / 4] >> (2 * (texel % 4)) & 3;
+    const auto part = [](int c, int k) {  // red, green, blue of 5, 6, 5 bits, as fractions of 255
+        return k == 0 ? (c >> 11) * 255 / 31.0 : k == 1 ? (c >> 5 & 63) * 255 / 63.0 : (c & 31) * 255 / 31.0;
+    };
+    Texel t{{0, 0, 0, 255}, {true, true, true, true}};
+    const bool four = four_only || c0 > c1;
+    if (index == 3 && !four) {
+        t.v[3] = alpha ? 0 : 255;
+        return t;
+    }
+    for (int k = 0; k < 3; ++k) {
+        const double a = part(c0, k), z = part(c1, k);
+        t.v[k] = index == 0 ? a : index == 1 ? z : !four ? (a + z) / 2 : index == 2 ? (2 * a + z) / 3 : (a + 2 * z) / 3;
+        t.exact[k] = index < 2;
+    }
+    return t;
+}
+void plain_channel(const uint8_t* b, int texel, bool is_signed, double& v, bool& exact) {
+    uint64_t bits = 0;
+    for (int k = 0; k < 6; ++k) bits |= uint64_t(b[2 + k]) << (8 * k);
+    const int index = int(bits >> (3 * texel) & 7);
+    const auto end = [&](uint8_t x) { return is_signed ? std::max(double(int8_t(x)), -127.0) : double(x); };
+    const double a = end(b[0]), z = end(b[1]);
+    exact = index < 2;
+    if (index == 0) v = a;
+    else if (index == 1) v = z;
+    else if (is_signed ? int8_t(b[0]) > int8_t(b[1]) : b[0] > b[1]) v = ((8 - index) * a + (index - 1) * z) / 7;
+    else if (index < 6) v = ((6 - index) * a + (index - 1) * z) / 5;
+    else v = index == 6 ? (is_signed ? -127 : 0) : (is_signed ? 127 : 255), exact = true;
+}
+Texel plain(BcFormat f, const uint8_t* b, int texel) {
+    const bool is_signed = f == BcFormat::bc4_signed || f == BcFormat::bc5_signed;
+    if (f == BcFormat::bc1 || f == BcFormat::bc1_alpha) return plain_colour(b, texel, false, f == BcFormat::bc1_alpha);
+    if (f == BcFormat::bc2 || f == BcFormat::bc3) {
+        Texel t = plain_colour(b + 8, texel, true, false);
+        if (f == BcFormat::bc2) t.v[3] = (b[texel / 2] >> (4 * (texel % 2)) & 15) * 17;
+        else plain_channel(b, texel, false, t.v[3], t.exact[3]);
+        return t;
+    }
+    Texel t{{0, 0, 0, is_signed ? 127.0 : 255.0}, {true, true, true, true}};
+    plain_channel(b, texel, is_signed, t.v[0], t.exact[0]);
+    if (f == BcFormat::bc5 || f == BcFormat::bc5_signed) plain_channel(b + 8, texel, is_signed, t.v[1], t.exact[1]);
+    return t;
+}
+void test_random_blocks() {
+    uint32_t seed = 7;
+    for (const BcFormat f : {BcFormat::bc1, BcFormat::bc1_alpha, BcFormat::bc2, BcFormat::bc3, BcFormat::bc4,
+                             BcFormat::bc4_signed, BcFormat::bc5, BcFormat::bc5_signed}) {
+        const bool is_signed = f == BcFormat::bc4_signed || f == BcFormat::bc5_signed;
+        double worst = 0;
+        int wrong = 0;
+        for (int round = 0; round < 20000; ++round) {
+            std::vector<uint8_t> b(bc_block_bytes(f));
+            for (auto& x : b) seed = seed * 1664525u + 1013904223u, x = uint8_t(seed >> 24);
+            if (round % 8 == 0) b[1] = b[0], b[b.size() - 5] = b[b.size() - 7];  // equal ends now and then
+            // (Ends of -127 and -128 are the same value: which of the two rules then holds is left open.)
+            const auto open = [&](size_t at) { return is_signed && b[at] == 0x81 && b[at + 1] == 0x80; };
+            if (open(0) || (b.size() == 16 && open(8))) continue;
+            const auto got = decode(f, b, 4, 4);
+            for (int k = 0; k < 64; ++k) {
+                const Texel want = plain(f, b.data(), k / 4);
+                const double value = is_signed ? double(int8_t(got[size_t(k)])) : double(got[size_t(k)]);
+                const double off = std::abs(value - want.v[k % 4]);
+                worst = std::max(worst, off);
+                if (off > (want.exact[k % 4] ? 0.5 : 1.0)) {
+                    if (!wrong++)
+                        std::printf("bc_test: format %d texel %d part %d: %g, want %g\n", int(f), k / 4, k % 4, value,
+                                    want.v[k % 4]);
+                }
+            }
+        }
+        if (wrong) std::printf("bc_test: format %d: %d values wrong, by %g at most\n", int(f), wrong, worst);
+        CHECK(!wrong);
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_random_blocks();
     CHECK(bc_block_bytes(BcFormat::bc1) == 8 && bc_block_bytes(BcFormat::bc7) == 16);
     CHECK(bc_decoded_bytes(BcFormat::bc6h_signed) == 8 && bc_decoded_bytes(BcFormat::bc3) == 4);
 

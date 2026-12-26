@@ -73,7 +73,7 @@ bool check_thunk_registration() {
                 if (!entry || entry->fn != fallback || entry->name != name || saved != thunks.find(shared)) return;
             }
             nx::CPU cpu{};
-            saved->fn(cpu);
+            saved->fn.load()(cpu);
             if (cpu.x[0] == 17) ++passed;
         });
     }

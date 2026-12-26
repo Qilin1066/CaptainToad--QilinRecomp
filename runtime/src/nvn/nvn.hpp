@@ -22,9 +22,13 @@ uint64_t real_proc(CPU& c, const char* name);
 // Calls guest function `fn` with integer arguments; returns x0. The caller's registers are restored afterwards.
 uint64_t guest_call(CPU& c, uint64_t fn, std::initializer_list<uint64_t> args);
 
+// real_proc for a name that is a string literal: found by where the text lies, without a look-up by its letters under
+// a lock. The recorder asks for the same few dozen getters thousands of times a frame.
+uint64_t literal_proc(CPU& c, const char* literal);
+
 // The SDK driver's getter or setter `name` on a builder or state object.
 inline uint64_t driver(CPU& c, const char* name, std::initializer_list<uint64_t> args) {
-    const uint64_t fn = real_proc(c, name);
+    const uint64_t fn = literal_proc(c, name);
     if (!fn) fatal("NVN driver procedure %s not found", name);
     return guest_call(c, fn, args);
 }

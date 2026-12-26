@@ -2,8 +2,10 @@
 ==============================================================
 
 @IF DEVELOPMENT@
-Development build. Identifying and extracting your game files, and building
-the game from them, are under test; the game itself is still in bring-up.
+An early version of @TITLE@ (@STUDIO@), recompiled to
+run natively: the game's own code translated into C++, compiled for your
+computer and drawn with Vulkan 1.3. It isn't finished: some things don't work
+as they do on the Switch yet. What each version adds is on the release's page.
 @ELSE@
 @TITLE@ (@STUDIO@), recompiled to run natively: the game's own code
 translated into C++ and compiled for your PC, drawn with Vulkan.
@@ -12,7 +14,8 @@ translated into C++ and compiled for your PC, drawn with Vulkan.
 No game data and no keys are included. You need:
 - your own copy of @RELEASE@,
   as NSP files dumped from your Nintendo Switch (the game, the update and,
-  if you have it, the add-on content);
+  if you have it, the add-on content), or the game as a cartridge image
+  (XCI) beside its update;
 - your own console's keys: prod.keys, and title.keys for eShop copies,
   dumped from the same console.
 Put the NSP files in one folder, with prod.keys and title.keys in it or in a
@@ -26,17 +29,13 @@ update's main, sdk, ...) with romfs beside it (the update's RomFS applied
 over the game's), and any add-on content in aoc/<title ID>.
 
 
-@IF DEVELOPMENT@
-Development launcher
---------------------
-@ELSE@
 Playing
 -------
-@END@
-1. Unzip the download anywhere. Building the game needs about 12 GB free
-   (the extracted game, its recompiled code and the build's files).
+1. Unzip the download anywhere. Building the game needs about 6 GB free
+   (the extracted game, its recompiled code and the build's files); once it
+   is built, it takes about 3 GB.
 2. Open the folder and double-click "Play @TITLE@.exe".
-3. Click "Choose your game files" and pick the folder described above, or
+3. Click "Choose your game folder" and pick the folder described above, or
    drag it onto the window. It tells you straight away if something is
    missing: the update, the keys, or another version.
 4. Wait for the first build: the game is extracted, its code recompiled and
@@ -47,11 +46,12 @@ Playing
    shortcut" puts Play @TITLE@ on your desktop.
 
 After that, Play @TITLE@.exe remembers your folder, and Play starts the game
-straight away. After an update it builds the game again first, recompiling
-only what changed.
+straight away.
 
 The game's output is in work\run.log and work\run-errors.log, and the
 build's in work\build.log. Send them when reporting a problem.
+What the messages mean and what helps:
+https://github.com/@REPO@/blob/main/docs/troubleshooting.md
 
 If Windows says "Windows protected your PC": More info, then Run anyway.
 (The download isn't signed.) Or before unpacking, right-click the zip,
@@ -61,6 +61,11 @@ If Windows says Smart App Control blocked the game or a file of it: it blocks
 programs nobody has signed, and the game is built on your PC, so nobody has.
 It can only be turned off as a whole (Windows Security, App & browser
 control, Smart App Control settings); whether to do that is your decision.
+
+If your game files are in OneDrive: right-click them in Explorer, "Always keep
+on this device", and wait until they are there. If an antivirus program takes a
+file of the download or the finished game away, allow the download's folder in
+it; the game is made on your PC, so no such program has seen it before.
 
 Needs: Windows 10 or 11, 64-bit, 8 GB of memory (16 recommended), and a
 graphics driver with Vulkan 1.3 (any recent NVIDIA, AMD or Intel driver).
@@ -78,6 +83,19 @@ That moves build-cache, now and from then on, into a
 "QilinRecomp files" folder there, copied and checked before the old ones go.
 Your saves and settings stay where they are. The game itself is built in
 this folder (work), so unpack the download on the drive you want it on.
+
+Updating
+--------
+The launcher says when there is a newer version, and its Update button gets
+and installs it. Or by hand: close the launcher and unpack the
+new download over this folder.
+Your saves, settings and mods stay either way, and so does the extracted game.
+Play then builds the game again. If the new version translates the game's
+code differently, all of it is compiled anew, which takes as long as the
+first time; otherwise only what changed. The game built before stays until
+the new one is ready.
+Unpacked beside this folder instead, the new version extracts and builds the
+game again there, with the same saves. Delete the old folder once it plays.
 
 
 What's in here

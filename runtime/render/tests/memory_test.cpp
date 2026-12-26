@@ -6,18 +6,28 @@
 //    each at its alignment and apart from the others; large ones on their own; mapped bytes; empty blocks freed.
 // Exit 77 (skipped) without a Vulkan 1.3 device for part 2.
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <random>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "bounded.hpp"
+#include "guest_copies.hpp"
+#include "memory_ahead.hpp"
 #include "dynamic_state.hpp"
 #include "memory_pool.hpp"
+#include "nx/gpu/format.hpp"
+#include "nx/gpu/texture.hpp"
 #include "own_device.hpp"
+#include "row_crew.hpp"
+#include "texture_ahead.hpp"
+#include "write_lines.hpp"
 
 namespace {
 
@@ -122,6 +132,49 @@ void test_upload_trim() {
         for (uint32_t k = 0; k < kWindow; ++k) have = t.keep(0, have);
         expect(have == UploadTrim::kReserve, "upload: idle: the reserve");
     }
+}
+
+// The frame's copies of guest memory against a plain list of them: what is found, what an update takes away.
+void test_guest_copies() {
+    std::mt19937 rng(11);
+    std::vector<uint8_t> guest(1 << 20), upload(1);
+    GuestCopies copies;
+    struct Known {
+        size_t at, size;
+        VkDeviceSize number;
+    };
+    std::vector<Known> known;
+    bool right = true;
+    VkDeviceSize number = 0;
+    for (int step = 0; step < 60000 && right; ++step) {
+        const size_t at = (rng() % 4096) * 256, size = std::min<size_t>(1 + rng() % 9000, guest.size() - at);
+        const uint32_t what = rng() % 100;
+        const auto same = [&](const Known& k) { return k.at == at; };
+        if (what < 60) {
+            const auto it = std::find_if(known.begin(), known.end(), same);
+            const Slice* found = copies.find(guest.data() + at, size);
+            const bool expected = it != known.end() && it->size >= size;
+            right = (found != nullptr) == expected && (!found || (found->offset == it->number && found->size == it->size));
+            if (!found) {
+                Slice s;
+                s.offset = ++number, s.size = size, s.data = upload.data(), s.source = guest.data() + at;
+                copies.add(s);
+                if (it != known.end()) *it = {at, size, number};
+                else known.push_back({at, size, number});
+            }
+        } else if (what < 99 || rng() % 8) {
+            const size_t bytes = std::min<size_t>(1 + rng() % 300, guest.size() - at);
+            copies.forget(guest.data() + at, guest.data() + at + bytes);
+            std::erase_if(known, [&](const Known& k) { return k.at < at + bytes && at < k.at + k.size; });
+        } else {
+            copies.clear();
+            known.clear();
+        }
+        right = right && copies.size() == known.size();
+    }
+    expect(right, "guest copies: found, forgotten and cleared as a plain list of them");
+    copies.clear();
+    expect(!copies.size() && !copies.find(guest.data(), 1), "guest copies: none after a clear");
 }
 
 VkSampler fake(uintptr_t n) { return reinterpret_cast<VkSampler>(n); }
@@ -415,9 +468,271 @@ void test_drawn_into(qilin::host::Gpu& gpu) {
 
 }  // namespace
 
+// BC4 and BC5 on a card without BC: kept in one and two bytes a texel, the values those of the full decode, whose other
+// channels are the 0, 0, 1 that such an image reads as.
+void test_narrow_bc(const qilin::host::Gpu& gpu) {
+    using namespace nx::render::detail;
+    configure(gpu.physical, false, false);
+    std::mt19937 rng(8002);
+    nx::render::TextureDesc d;
+    d.width = 52, d.height = 36, d.levels = 4, d.dim = nx::render::Dim::D2Array, d.depth = 3;
+    std::vector<uint8_t> memory(1 << 18);
+    for (uint8_t& b : memory) b = uint8_t(rng());
+    d.memory = memory.data(), d.storage_size = memory.size();
+    struct Case {
+        uint32_t nvn;
+        VkFormat vk;
+        nx::gpu::BcFormat bc;
+        uint32_t channels;
+        uint8_t one;
+    };
+    for (const Case& c : {Case{0x49, VK_FORMAT_R8_UNORM, nx::gpu::BcFormat::bc4, 1, 255}, Case{0x4a, VK_FORMAT_R8_SNORM, nx::gpu::BcFormat::bc4_signed, 1, 127},
+                          Case{0x4b, VK_FORMAT_R8G8_UNORM, nx::gpu::BcFormat::bc5, 2, 255}, Case{0x4c, VK_FORMAT_R8G8_SNORM, nx::gpu::BcFormat::bc5_signed, 2, 127}}) {
+        d.nvn_format = c.nvn;
+        const HostFormat format = host_format(c.nvn);
+        HostFormat as_blocks = format;
+        as_blocks.decode = uint8_t(nx::gpu::Decode::none);
+        LinearData narrow, blocks;
+        bool good = format.vk == c.vk && linear_data(d, format, narrow) && linear_data(d, as_blocks, blocks) &&
+                    narrow.regions.size() == d.levels && blocks.regions.size() == d.levels;
+        uint64_t end = 0;
+        for (size_t l = 0; good && l < d.levels; ++l) {
+            const VkBufferImageCopy& r = narrow.regions[l];
+            const uint32_t w = r.imageExtent.width, h = r.imageExtent.height;
+            std::vector<uint8_t> wide(size_t(w) * h * d.depth * 4);
+            const size_t bytes = size_t((w + 3) / 4) * ((h + 3) / 4) * nx::gpu::bc_block_bytes(c.bc) * d.depth;
+            good = r.bufferOffset % 16 == 0 && r.bufferOffset >= end && r.imageSubresource.layerCount == d.depth &&
+                   nx::gpu::decode_bc(c.bc, std::span(blocks.bytes).subspan(size_t(blocks.regions[l].bufferOffset), bytes), w, h, d.depth, wide);
+            end = r.bufferOffset + wide.size() / 4 * c.channels;
+            good = good && end <= narrow.bytes.size();
+            for (size_t k = 0; good && k < wide.size() / 4; ++k) {
+                for (uint32_t s = 0; s < 4; ++s)
+                    good = good && wide[4 * k + s] == (s < c.channels ? narrow.bytes[size_t(r.bufferOffset) + k * c.channels + s] : s == 3 ? c.one : 0);
+            }
+        }
+        expect(good && end == narrow.bytes.size(), "BC4 and BC5 without BC: the same values in fewer bytes");
+    }
+}
+
+// A texture's rows shared among threads: every row once, and the same bytes as on one thread.
+void test_texture_ahead(const qilin::host::Gpu& gpu) {
+    using namespace nx::render::detail;
+    using nx::render::TextureDesc;
+    configure(gpu.physical, false, false);  // a card without BCn or ASTC
+    std::mt19937 rng(8001);
+    constexpr uint32_t kSide = 512;
+    std::vector<uint8_t> memory(size_t{kSide} * kSide);
+    for (uint8_t& b : memory) b = uint8_t(rng());
+    TextureDesc d;
+    d.nvn_format = 0x4d, d.width = d.height = kSide;  // BC7
+    d.memory = memory.data(), d.storage_size = memory.size(), d.stride = kSide * 4;
+    static TextureAhead& ahead = *new TextureAhead;  // (its thread sleeps on it to the program's end)
+    LinearData here, there;
+    const auto decoded_here = [&] { return linear_data(d, host_format(d.nvn_format), here); };
+    ahead.want(1, d);
+    ahead.wait_idle();
+    if (!ahead.counts().decoded) return;  // (a machine of two or three cores: nothing is decoded ahead)
+    expect(ahead.take(1, d, there) && decoded_here() && here.bytes == there.bytes && here.regions.size() == there.regions.size(),
+           "texture ahead: the texels are those decoded at the draw");
+    expect(!ahead.take(1, d, there), "texture ahead: taken once");
+    ahead.want(2, d);
+    ahead.wait_idle();
+    memory[4711] ^= 1;
+    expect(!ahead.take(2, d, there), "texture ahead: memory changed since isn't taken for what was decoded");
+    ahead.written(2);
+    ahead.wait_idle();
+    expect(ahead.take(2, d, there) && decoded_here() && here.bytes == there.bytes, "texture ahead: written, decoded anew");
+    ahead.want(3, d);
+    ahead.wait_idle();
+    ahead.forget(3);
+    expect(!ahead.take(3, d, there), "texture ahead: a destroyed texture's are gone");
+    TextureDesc other = d;
+    ahead.want(4, d);
+    ahead.wait_idle();
+    other.height /= 2;
+    expect(!ahead.take(4, other, there), "texture ahead: another texture at the same address gets its own");
+    TextureDesc plain = d;
+    plain.nvn_format = 0x25;  // RGBA8: the card samples it
+    ahead.want(5, plain);
+    ahead.leave_memory(memory.data(), memory.size());
+    expect(ahead.counts().used == 2 && ahead.counts().changed == 1, "texture ahead: the counts");
+    // More than may wait at once: the oldest make room, the newest stay.
+    std::vector<uint8_t> large(size_t{2048} * 2048);
+    d.width = d.height = 2048, d.memory = large.data(), d.storage_size = large.size(), d.stride = 2048 * 4;
+    for (nx::render::TextureId id = 10; id < 16; ++id) ahead.want(id, d);
+    ahead.wait_idle();
+    expect(!ahead.take(10, d, there) && ahead.take(15, d, there), "texture ahead: bounded, the oldest make room");
+    // Memory given back elsewhere (a thread's stack at its end) takes nothing out of the queue; a texture's own does.
+    const auto decoded_after = [&](nx::render::TextureId id, const uint8_t* leaving, uint64_t size) {
+        for (nx::render::TextureId k = id; k < id + 3; ++k) ahead.want(k, d);
+        ahead.leave_memory(leaving, size);
+        ahead.wait_idle();
+        return ahead.take(id + 2, d, there);
+    };
+    expect(decoded_after(20, memory.data(), memory.size()) && decoded_after(30, large.data() - 64, 64) &&
+               decoded_after(40, large.data() + large.size(), 64),
+           "texture ahead: memory given back elsewhere leaves the others in the queue");
+    expect(!decoded_after(50, large.data() - 64, 65) && !decoded_after(60, large.data() + large.size() - 1, 4096),
+           "texture ahead: a texture whose memory goes isn't read any more");
+}
+
+void test_row_crew() {
+    using namespace nx::render::detail;
+    namespace gpu = nx::gpu;
+    RowCrew& crew = row_crew();
+    for (unsigned round = 0; round < 2000; ++round) {
+        const uint64_t rows = 1 + round % 97;
+        std::vector<std::atomic<int>> seen(rows);
+        crew.run(rows, 1 + round % 5, [&](uint64_t first, uint64_t last) {
+            for (; first < last; ++first) seen[size_t(first)].fetch_add(1, std::memory_order_relaxed);
+        });
+        bool once = true;
+        for (const auto& n : seen) once &= n.load() == 1;
+        if (!once) return expect(false, "row crew: every row once, all done on return");
+    }
+    const gpu::ShareRows share = [&](uint64_t rows, const std::function<void(uint64_t, uint64_t)>& part) { crew.run(rows, 3, part); };
+    std::mt19937 rng(8000);
+    const auto noise = [&](size_t size) {
+        std::vector<uint8_t> v(size);
+        for (uint8_t& b : v) b = uint8_t(rng());
+        return v;
+    };
+    const auto ms = [](auto&& work) {
+        const auto t0 = std::chrono::steady_clock::now();
+        work();
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    gpu::TextureDesc d{};
+    d.width = 2048, d.height = 2040, d.layers = 3, d.levels = 5, d.block_width = d.block_height = 4, d.bytes_per_element = 16;
+    d.block_height_log2 = 4;
+    const gpu::TextureLayout layout = gpu::describe_texture(d);
+    const auto tiled = noise(size_t(layout.tiled_size));
+    std::vector<uint8_t> one(size_t(layout.linear_size)), many(size_t(layout.linear_size));
+    bool ok = true;
+    double a = ms([&] { ok &= gpu::deswizzle_texture(layout, tiled, one); });
+    double b = ms([&] { ok &= gpu::deswizzle_texture(layout, tiled, many, share); });
+    expect(ok && one == many, "row crew: a texture laid out by several threads is the same");
+    std::printf("row crew: %u helpers; layout %.1f -> %.1f ms", crew.helpers(), a, b);
+    const auto blocks = noise(size_t(256) * 129 * 2 * 16);
+    one.assign(size_t(1022) * 513 * 2 * 4, 0), many = one;
+    a = ms([&] { ok &= gpu::decode_bc(gpu::BcFormat::bc7, blocks, 1022, 513, 2, one); });
+    b = ms([&] { ok &= gpu::decode_bc(gpu::BcFormat::bc7, blocks, 1022, 513, 2, many, share); });
+    expect(ok && one == many, "row crew: BC7 decoded by several threads is the same");
+    std::printf(", BC7 %.1f -> %.1f ms", a, b);
+    uint64_t bad_one = 0, bad_many = 0;
+    a = ms([&] { bad_one = gpu::decode_astc(blocks, 1022, 513, 2, 6, 6, true, one); });
+    b = ms([&] { bad_many = gpu::decode_astc(blocks, 1022, 513, 2, 6, 6, true, many, share); });
+    expect(bad_one == bad_many && bad_one && one == many, "row crew: ASTC decoded by several threads is the same");
+    std::printf(", ASTC %.1f -> %.1f ms\n", a, b);
+}
+
+// Memory made while a course's textures arrive, and given back when nothing takes it.
+void test_memory_ahead(qilin::host::Gpu& gpu) {
+    constexpr VkDeviceSize kMiB = VkDeviceSize{1} << 20;
+    expect(MemoryAhead::chunks_for(3 * kMiB, 8 * kMiB) == 0 && MemoryAhead::chunks_for(20 * kMiB, 8 * kMiB) == 3 &&
+               MemoryAhead::chunks_for(1000 * kMiB, 8 * kMiB) == MemoryAhead::kMostChunks, "ahead: how many chunks");
+    MemoryPool pool(gpu, 16 * kMiB);
+    VkImage images[2]{};
+    Allocation at[2];
+    const auto image = [&](int k) {
+        auto ici = toad_test::make<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+        ici.imageType = VK_IMAGE_TYPE_2D, ici.format = VK_FORMAT_R8G8B8A8_UNORM, ici.extent = {64, 64, 1};
+        ici.mipLevels = ici.arrayLayers = 1, ici.samples = VK_SAMPLE_COUNT_1_BIT, ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        return vkCreateImage(gpu.device, &ici, nullptr, &images[k]) == VK_SUCCESS && pool.bind_image(images[k], ici.usage, at[k]) == VK_SUCCESS;
+    };
+    expect(pool.reserve_images(8 * kMiB, 1) == 0, "ahead: no block before it is known where images go");
+    expect(image(0), "ahead: an image");
+    const bool shared = at[0].block != Allocation::kDedicated;
+    {
+        MemoryAhead ahead(pool, 2 * kMiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        PoolBuffer b;
+        expect(!ahead.take(b) && !ahead.holds(), "ahead: nothing before it is asked for");
+        ahead.want(6 * kMiB, false);
+        ahead.wait_idle();
+        if (std::thread::hardware_concurrency() >= 4) {
+            expect(ahead.counts().made == 3 && ahead.holds(), "ahead: three chunks made");
+            expect(ahead.take(b) && b.size == 2 * kMiB && b.mapped, "ahead: one taken, mapped");
+            if (b.mapped) std::memset(b.mapped, 7, size_t(b.size));
+            ahead.wait_idle();
+            expect(ahead.counts().made == 3 && ahead.counts().taken == 1, "ahead: none made again for the one taken");
+        }
+        const auto held = pool.counts().allocations;
+        ahead.release();
+        expect(!ahead.holds() && pool.counts().allocations <= held, "ahead: the others given back");
+        expect(!b || pool.counts().allocations == (shared ? 2u : 1u) + (shared ? 0u : 1u), "ahead: not the one taken");
+        pool.destroy(b);
+        ahead.want(6 * kMiB, false);  // (its end meanwhile gives them back too)
+    }
+    if (shared) {
+        const auto before = pool.counts().blocks;
+        const uint64_t made = pool.reserve_images(6 * kMiB, 1);
+        expect(made >= 1 && pool.counts().blocks == before + made, "ahead: room for images made");
+        expect(pool.reserve_images(6 * kMiB, 1) == 0, "ahead: there is room: none made");
+        expect(pool.reserve_images(1000 * kMiB, UINT64_MAX) == 0, "ahead: none on a small heap");
+        expect(image(1) && pool.counts().blocks == before + made, "ahead: the next image needs no block of its own");
+        pool.drop_empty();
+        expect(pool.counts().blocks < before + made || made == 1, "ahead: empty blocks given back");
+    }
+    for (int k = 0; k < 2; ++k) {
+        if (images[k]) vkDestroyImage(gpu.device, images[k], nullptr);
+        pool.free(at[k]);
+    }
+}
+
+// Constants in the card's own memory: which memory type that is, and whole lines written.
+void test_card_memory(const qilin::host::Gpu* gpu) {
+    constexpr VkMemoryPropertyFlags kCard = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                    kHost = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                    kDebug = VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+    const auto chosen = [](std::initializer_list<VkMemoryPropertyFlags> types, uint32_t bits = ~0u) {
+        qilin::host::Gpu fake;
+        fake.memory = {};
+        fake.memory.memoryHeapCount = 1;
+        fake.memory.memoryHeaps[0].size = VkDeviceSize{1} << 30;
+        for (const VkMemoryPropertyFlags flags : types) fake.memory.memoryTypes[fake.memory.memoryTypeCount++].propertyFlags = flags;
+        return MemoryPool(fake).card_type(bits);
+    };
+    expect(chosen({0, kCard, kHost, kHost | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, kCard | kHost}) == 4, "card memory: the type both reach");
+    expect(chosen({0, kCard, kHost, kCard | kHost}, 0x7) == UINT32_MAX, "card memory: not a type the buffer can't have");
+    expect(chosen({kCard, kHost}) == UINT32_MAX, "card memory: none the CPU reaches");
+    expect(chosen({kCard, kCard | kHost, kHost}) == UINT32_MAX, "card memory: every buffer is in it already");
+    expect(chosen({kCard, kHost, kCard | kHost | kDebug, kCard | kHost}) == 3, "card memory: not the uncached type");
+
+    std::vector<uint8_t> from(400), room(640), held(512);
+    for (size_t k = 0; k < from.size(); ++k) from[k] = uint8_t(k * 7 + 1);
+    uint8_t* const to = room.data() + (kLine - reinterpret_cast<uintptr_t>(room.data()) % kLine) % kLine;
+    bool right = lines(size_t{1}) == 64 && lines(size_t{64}) == 64 && lines(size_t{65}) == 128;
+    for (size_t size = 0; size <= 330; ++size) {
+        std::memset(to, 0xee, 512);
+        std::memset(held.data(), 0xee, 512);
+        write_lines(to, held.data(), from.data() + size % 5, size);
+        right &= !std::memcmp(to, held.data(), 512);
+        for (size_t k = 0; k < 512; ++k) right &= to[k] == (k < size ? from[k + size % 5] : k < lines(size) ? 0 : 0xee);
+    }
+    expect(right, "whole lines: the bytes, zeros to the line's end, nothing after it");
+    write_lines(to, held.data(), from.data(), 200);
+    to[3] = to[70] = 0xaa;  // (marks: does the line get written again?)
+    from[130] ^= 1;
+    write_lines(to, held.data(), from.data(), 200);
+    expect(to[3] == 0xaa && to[70] == 0xaa && to[130] == from[130] && held[130] == from[130], "whole lines: only those that changed");
+
+    if (!gpu) return;
+    MemoryPool pool(*gpu);
+    PoolBuffer b;
+    const VkResult made = pool.card_buffer(65536, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, b);
+    if (pool.card_type() == UINT32_MAX) expect(made != VK_SUCCESS && !b, "card memory: no buffer without the type");
+    else if (made == VK_SUCCESS)
+        expect(b.mapped && (gpu->memory.memoryTypes[b.memory.type].propertyFlags & kCard), "card memory: mapped, on the card");
+    pool.destroy(b);
+}
+
 int main() {
+    test_row_crew();
+    test_card_memory(nullptr);
     test_block_space();
     test_upload_trim();
+    test_guest_copies();
     test_sampler_cache();
     test_border_color();
     test_depth_bias_units();
@@ -427,7 +742,11 @@ int main() {
         return failures ? 1 : 77;
     }
     std::printf("memory_test: device %s\n", dev.gpu.name.c_str());
+    test_narrow_bc(dev.gpu);
+    test_texture_ahead(dev.gpu);
     test_pool(dev.gpu);
+    test_card_memory(&dev.gpu);
+    test_memory_ahead(dev.gpu);
     test_drawn_into(dev.gpu);
     dev.destroy();
     std::printf(failures ? "memory_test: %d failure(s)\n" : "memory_test: all passed\n", failures);

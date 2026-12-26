@@ -14,4 +14,5 @@ struct Call {
 };
 std::map<std::string, nx::HleFn>& registry();
 std::vector<Call>& calls();
+uint64_t& tick();  // what nx::system_tick() says
 }  // namespace stub

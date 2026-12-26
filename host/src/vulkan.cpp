@@ -12,13 +12,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <string>
 #include <thread>
+#include <utility>
 
 #if defined(QILIN_IOS)
 #include "qilin/host/ios.hpp"
 #endif
 
 #include "qilin/program_name.hpp"
+#include "qilin/rt/long_frame.hpp"
 
 namespace qilin::host {
 
@@ -39,13 +42,32 @@ std::atomic<void (*)(const char*)> g_log{nullptr};
 void set_log_handler(void (*handler)(const char* line)) { g_log.store(handler, std::memory_order_release); }
 
 void note(const char* format, ...) {
-    char text[2048];
-    va_list args;
+    char brief[1024];
+    va_list args, again;
     va_start(args, format);
-    std::vsnprintf(text, sizeof text, format, args);
+    va_copy(again, args);
+    const int length = std::vsnprintf(brief, sizeof brief, format, args);
     va_end(args);
-    if (const auto handler = g_log.load(std::memory_order_acquire)) handler(text);
-    else std::fprintf(stderr, "%s\n", text);
+    std::string text;
+    if (length >= int(sizeof brief)) {
+        text.resize(size_t(length));
+        std::vsnprintf(text.data(), text.size() + 1, format, again);
+    } else {
+        text = length < 0 ? format : brief;
+    }
+    va_end(again);
+    const auto handler = g_log.load(std::memory_order_acquire);
+    if (!handler) {
+        // In one write: Windows' C library writes to a redirected stderr a character at a time (4 ms for 800).
+        text += '\n';
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        return;
+    }
+    for (size_t at = 0; at <= text.size();) {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        handler(text.substr(at, end - at).c_str());
+        at = end + 1;
+    }
 }
 
 void die(const char* format, ...) {
@@ -91,8 +113,34 @@ const char* result_name(VkResult r) {
     }
 }
 
+namespace {
+thread_local bool t_throw_lost = false;
+std::atomic<VkResult> g_lose_submit{VK_SUCCESS};
+}  // namespace
+
+bool throw_lost(bool on) { return std::exchange(t_throw_lost, on); }
+void lose_next_submit(VkResult result) { g_lose_submit = result; }
+
 void check(VkResult r, const char* what) {
     if (r == VK_SUCCESS) return;
+    const DeviceLost lost{what, r};
+    if (t_throw_lost) throw lost;
+    die_of(lost);
+}
+
+void give_up_drawing(const char* call, const char* format, ...) {
+    char text[1024];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    if (t_throw_lost) throw DeviceLost{call, VK_ERROR_UNKNOWN, text};
+    die("%s", text);
+}
+
+std::string describe(const DeviceLost& lost) {
+    if (!lost.why.empty()) return lost.why;
+    const VkResult r = lost.result;
     // What a player can do about the commonest: a driver that stopped is the driver's (or the
     // GPU's) failure, not something a restart of this program alone prevents next time.
     const char* hint = r == VK_ERROR_DEVICE_LOST
@@ -102,7 +150,14 @@ void check(VkResult r, const char* what) {
                        : r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY
                            ? ": out of memory (a lower render resolution in the settings, F1, needs less)"
                            : "";
-    die("Vulkan: %s failed with %s (%d)%s", what, result_name(r), static_cast<int>(r), hint);
+    char text[1024];
+    std::snprintf(text, sizeof text, "Vulkan: %s failed with %s (%d)%s", lost.call, result_name(r), static_cast<int>(r), hint);
+    return text;
+}
+
+void die_of(const DeviceLost& lost) {
+    t_throw_lost = false;
+    die("%s", describe(lost).c_str());
 }
 
 namespace {
@@ -114,7 +169,7 @@ void fence_waited(unsigned seconds, const char* what) {
     if (seconds == kSaid) note("Vulkan: the GPU hasn't finished %s in %u s (still waiting)", what, kSaid);
     // (A software renderer isn't stuck, only slow: it gets there.)
     if (seconds >= kGiveUp && !g_software.load(std::memory_order_relaxed))
-        die("Vulkan: the GPU hasn't finished %s in %u s: the graphics driver has hung, or a Vulkan layer of another "
+        give_up_drawing("vkWaitForFences", "Vulkan: the GPU hasn't finished %s in %u s: the graphics driver has hung, or a Vulkan layer of another "
             "program's (an overlay or recorder: Steam's, OBS's, RivaTuner's...; the log lists them) holds the GPU. "
             "Start the game again; if it happens again, close those programs or start the game with "
             "QILIN_VULKAN_LAYERS=off, and update the graphics driver",
@@ -123,6 +178,7 @@ void fence_waited(unsigned seconds, const char* what) {
 
 void wait_fence(VkDevice device, VkFence fence, const char* what) {
     // In one-second waits, counted (not the clock: a PC asleep part way through isn't the GPU's time).
+    const rt::Waiting waiting(rt::WaitFor::gpu);
     for (unsigned waited = 0;;) {
         const VkResult r = vkWaitForFences(device, 1, &fence, VK_TRUE, 1'000'000'000);
         if (r == VK_SUCCESS) {
@@ -136,6 +192,8 @@ void wait_fence(VkDevice device, VkFence fence, const char* what) {
 
 void queue_submit(const Gpu& gpu, const VkSubmitInfo2& info, VkFence fence, const std::function<void()>& make_room) {
     constexpr int kTries = 60;  // 50 ms apart
+    const rt::Waiting waiting(rt::WaitFor::driver, "(work handed to the graphics card)");
+    if (g_lose_submit.load(std::memory_order_relaxed) != VK_SUCCESS) check(g_lose_submit.exchange(VK_SUCCESS), "vkQueueSubmit2 (a test)");
     VkResult r = vkQueueSubmit2(gpu.queue, 1, &info, fence);
     for (int k = 0; out_of_memory(r) && k < kTries; ++k) {
         if (!k) {
@@ -279,16 +337,36 @@ void Gpu::leave_out_overlays() {
 bool Gpu::overlays_left_out() { return g_overlays_left_out; }
 
 
+namespace {
+// What a player does about a missing or old Vulkan, on this system: what it comes from differs.
+const char* driver_advice() {
+#if defined(_WIN32)
+    return "Install the newest driver for your graphics card from NVIDIA's, AMD's or Intel's website (the one that Windows installs by "
+           "itself may come without Vulkan), then start the PC again. A card or processor without Vulkan 1.3 can't run the game.";
+#elif defined(QILIN_ANDROID)
+    return "Install the newest system update for this device. One without Vulkan 1.3 can't run the game.";
+#elif defined(__APPLE__)
+    return "MoltenVK, which draws on the Mac's Metal, comes with the app: download the app again, and install the newest macOS that "
+           "this Mac takes.";
+#else
+    return "Install your distribution's Vulkan loader (vulkan-loader, vulkan-icd-loader or libvulkan1) and its driver for your graphics "
+           "card, in its newest version (mesa-vulkan-drivers, vulkan-radeon, vulkan-intel, or NVIDIA's own), then log in again. If the "
+           "card is missing from the list, your account may not use it: it needs the groups video and render. A card without Vulkan 1.3 "
+           "can't run the game.";
+#endif
+}
+}  // namespace
+
 Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swapchain,
                 VkSurfaceKHR (*make_surface)(VkInstance, void*), void* surface_arg, VkSurfaceKHR* surface_out) {
 #if defined(QILIN_IOS)
     volkInitializeCustom(moltenvk_loader());  // linked in: nothing to look for
 #else
     if (volkInitialize() != VK_SUCCESS)
-        die("no Vulkan loader was found: install your GPU's Vulkan 1.3 driver (on macOS, MoltenVK)");
+        die("no Vulkan loader was found: %s", driver_advice());
 #endif
     if (volkGetInstanceVersion() < VK_API_VERSION_1_3)
-        die("the Vulkan loader is older than 1.3: update your GPU driver");
+        die("the Vulkan loader is older than 1.3: %s", driver_advice());
 
     Gpu g;
     // The layers the loader offers, for the log: another program's implicit layer comes into the game unasked, and one
@@ -433,8 +511,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         g.usable.erase(std::remove(g.usable.begin(), g.usable.end(), c.name), g.usable.end());
     }
     if (!g.device)
-        die("no GPU here has what the renderer needs (Vulkan 1.3 with dynamic rendering and synchronization2)%s",
-            rejected.empty() ? ": no Vulkan devices at all" : rejected.c_str());
+        die("no GPU here has what the renderer needs (Vulkan 1.3 with dynamic rendering and synchronization2)%s\n%s",
+            rejected.empty() ? ": no Vulkan devices at all" : rejected.c_str(), driver_advice());
     g.driver = driver_text(g.physical, g.properties);
     g_software = g.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
     if (g_software)
@@ -512,6 +590,8 @@ VkResult open_device(Gpu& g, const std::vector<VkExtensionProperties>& selected_
                             have.shaderStorageImageExtendedFormats;
     // Texture gathers with an offset (textureGatherOffset), which translated shaders declare.
     f2.features.shaderImageGatherExtended = have.shaderImageGatherExtended;
+    if (const char* v = std::getenv("TOAD_VK_STATISTICS"); v && *v == '1')  // (toad_replay_bench --count)
+        f2.features.pipelineStatisticsQuery = have.pipelineStatisticsQuery;
     if (!have.shaderImageGatherExtended)
         note("the graphics device has no shaderImageGatherExtended: gathers with offsets may draw wrongly");
     // The vertex shaders' draw parameters (gl_BaseVertex, gl_BaseInstance, gl_DrawID), which translated shaders declare.
@@ -710,6 +790,21 @@ VkResult open_device(Gpu& g, const std::vector<VkExtensionProperties>& selected_
             dext.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
             fbias.pNext = f13.pNext;
             f13.pNext = &fbias;
+        }
+    }
+    // Optional: an attachment a pass leaves alone isn't loaded for it (see Gpu::load_none). No feature goes with it.
+    for (const char* name : {VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME, VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME})
+        if (!g.load_none && !turned_off("QILIN_NO_LOAD_NONE") && has_extension(selected_extensions, name)) g.load_none = true, dext.push_back(name);
+    // Optional: targets read in place (see Gpu::local_read).
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR flocal{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+    if (!turned_off("QILIN_NO_LOCAL_READ") && has_extension(selected_extensions, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &flocal};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        if (flocal.dynamicRenderingLocalRead) {
+            g.local_read = true;
+            dext.push_back(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+            flocal.pNext = f13.pNext;
+            f13.pNext = &flocal;
         }
     }
     // Optional: samplers with any border colour (see Gpu::custom_border_color). Without a format: the renderer's
@@ -947,22 +1042,87 @@ void Image::destroy(const Gpu& gpu) {
     *this = {};
 }
 
-void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to, VkImageAspectFlags aspect) {
-    VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-    b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+namespace {
+// What an image in this layout is used for next: the stages a transition into it holds back. (Every stage, as it was,
+// held the vertices of the frame after until this one's last pixel, a gap a tile-based GPU feels at each picture.)
+VkMemoryBarrier2 use_after(VkImageLayout layout) {
+    VkMemoryBarrier2 use{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    switch (layout) {
+        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+            use.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            use.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:  // (no vertex shader reads the images this is for)
+            use.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            use.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+            use.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            use.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            use.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            use.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:  // the present waits for its semaphore, which this comes before
+            use.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            break;
+        default:
+            use.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            use.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            break;
+    }
+    return use;
+}
+}  // namespace
+
+void Transitions::add(VkImage image, VkImageLayout from, VkImageLayout to, VkImageAspectFlags aspect) {
+    if (full()) die("Vulkan: more than %u images in one transition", kMost);
+    const VkMemoryBarrier2 next = use_after(to);
+    VkImageMemoryBarrier2& b = barriers_[count_++];
+    b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    // What it waits for: the work its layout allows, where that says it. An image that is new, or that the caller drew,
+    // for all before it.
+    switch (from) {
+        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+            b.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            b.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:  // (the stages use_after() let read it)
+            b.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            break;
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+            b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            break;
+        default:
+            b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+            break;
+    }
+    b.dstStageMask = next.dstStageMask;
+    b.dstAccessMask = next.dstAccessMask;
     b.oldLayout = from;
     b.newLayout = to;
     b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = image;
     b.subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
+}
+
+void Transitions::record(VkCommandBuffer cmd) {
+    if (!count_) return;
     VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    d.imageMemoryBarrierCount = 1;
-    d.pImageMemoryBarriers = &b;
+    d.imageMemoryBarrierCount = count_;
+    d.pImageMemoryBarriers = barriers_;
     vkCmdPipelineBarrier2(cmd, &d);
+    count_ = 0;
+}
+
+void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to, VkImageAspectFlags aspect) {
+    Transitions one;
+    one.add(image, from, to, aspect);
+    one.record(cmd);
 }
 
 std::vector<uint8_t> read_image(const Gpu& gpu, const Image& image) {

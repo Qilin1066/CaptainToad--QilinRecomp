@@ -23,7 +23,8 @@ BLOCKED_SUFFIXES = {
     ".xci", ".xcz", ".nsp", ".nsz", ".nca", ".ncz", ".tik", ".cert",
     ".nso", ".nro", ".nrr", ".npdm", ".keys",
     ".bfres", ".bntx", ".bnsh", ".bfsha", ".sarc", ".szs", ".zs", ".pack", ".byml", ".byaml",
-    ".bgyml", ".msbt", ".bars", ".bwav", ".bfwav", ".bfstm", ".bfwsd", ".bfsar", ".bfttf",
+    ".bgyml", ".msbt", ".bars", ".bwav", ".bfwav", ".bfstm", ".bfstp", ".bfwsd", ".bfsar",
+    ".bfseq", ".bfbnk", ".bfwar", ".bfgrp", ".bfttf",
     ".bfotf", ".bffnt", ".bflyt", ".bflan", ".bflim", ".sharcb", ".ptcl", ".webm", ".mp4", ".gsh",
 }
 

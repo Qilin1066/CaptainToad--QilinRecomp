@@ -11,6 +11,7 @@
 #include <string>
 
 #include <nx/runtime.h>
+#include <qilin/rt/fine_condition.hpp>
 
 namespace nx {
 
@@ -35,12 +36,8 @@ struct KThread : KObject {
     uint64_t tls_block = 0;  // the static TLS block (TPIDR_EL0)
     uint64_t entry = 0;
     int64_t host_tid = 0;
-    uint64_t last_yield = 0;  // svcSleepThread(0) back-off
-    uint32_t yields = 0;
-    uint64_t last_tick_call = 0;  // nn::os::GetSystemTick back-off
-    uint32_t tick_spins = 0;
-    std::atomic<int> prio{44}, core{0};
-    std::atomic<uint64_t> affinity{0xF};  // the affinity mask SetThreadCoreMask gave (GetThreadCoreMask)
+    std::atomic<int> prio{44}, core{0}, ideal_core{0};  // (core: the one it says it runs on)
+    std::atomic<uint64_t> affinity{1};  // the affinity mask SetThreadCoreMask gave (GetThreadCoreMask)
     bool started = false, exited = false, cancel = false;
     // wait state (under the kernel lock)
     bool wake = false;
@@ -48,7 +45,8 @@ struct KThread : KObject {
     uint64_t wait_mutex = 0, wait_key = 0, wait_addr = 0;
     uint32_t wait_tag = 0;
     std::vector<uint32_t> wait_handles;
-    std::condition_variable_any cv;  // this thread's own wake-up (with the kernel lock)
+    uint64_t told = 0;  // of the objects it waits for, the first one signalled since it began (sync_identity; 0: none)
+    qilin::rt::FineCondition cv;  // this thread's own wake-up (with the kernel lock)
     // A replay's scheduler (guest_sched.cpp; its lock): waiting for a turn, in the line for one, its deadline (ticks), and
     // whether the deadline ended the wait; tick readings in this turn.
     // Loose: it ran too long without a wait (a spin the kernel doesn't see) and the turn went on without it.
@@ -90,7 +88,8 @@ std::shared_ptr<KObject> handle_get(uint32_t h);
 void handle_close(uint32_t h);
 void signal_event(EventState& event);
 void clear_event(EventState& event);
-KThread* self_thread();
+extern constinit thread_local KThread* t_self;  // the guest thread this host thread runs (null: none)
+inline KThread* self_thread() { return t_self; }
 void backtrace(CPU& c);
 uint64_t heap_size();  // svcSetHeapSize's current size
 // What the kernel holds now (TOAD_VK_MEMSTATS's "nvn memstats" line): threads made so far and those not yet gone,

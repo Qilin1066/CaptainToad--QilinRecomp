@@ -22,12 +22,12 @@ class FpOps:
     def fw(self, r, expr):
         """Write a scalar FP register (upper bits cleared)."""
         if r.kind == "h":
-            return f"{{ uint16_t h_ = nx::f32_to_f16(float({expr})); nx::V128 t_ = nx::vzero(); t_.u16[0] = h_; c.v[{r.n}] = t_; }}"
+            return f"{{ uint16_t h_ = nx::f32_to_f16(float({expr})); c.v[{r.n}] = nx::vu16(h_); }}"
         field = {"s": "f32", "d": "f64"}.get(r.kind)
         if not field:
             raise Unhandled(f"fp write {r.name}")
         ty = "float" if r.kind == "s" else "double"
-        return f"{{ {ty} r_ = {ty}({expr}); nx::V128 t_ = nx::vzero(); t_.{field}[0] = r_; c.v[{r.n}] = t_; }}"
+        return f"c.v[{r.n}] = nx::v{field}({ty}({expr}));"
 
     def is_vec(self, i, o):
         return o.type == A.ARM64_OP_REG and (o.vas or o.vector_index != -1) and not self.regop(i, o).gp
@@ -179,8 +179,8 @@ class FpOps:
             if d.gp and not n.gp:
                 return d.w(f"c.v[{n.n}].u{d.bits}[0]")
             if not d.gp and n.gp:
-                return f"{{ nx::V128 t_ = nx::vzero(); t_.u{d.bits}[0] = {u(d.bits)}({n.r()}); c.v[{d.n}] = t_; }}"
-            return f"{{ nx::V128 t_ = nx::vzero(); t_.u{d.bits}[0] = c.v[{n.n}].u{d.bits}[0]; c.v[{d.n}] = t_; }}"
+                return f"c.v[{d.n}] = nx::vu{d.bits}({u(d.bits)}({n.r()}));"
+            return f"c.v[{d.n}] = nx::vu{d.bits}(c.v[{n.n}].u{d.bits}[0]);"
         if o.type == A.ARM64_OP_IMM:  # fmov s0, #0? capstone sometimes gives imm
             return self.fw(d, "0.0")
         raise Unhandled("fmov form")
@@ -203,8 +203,7 @@ class FpOps:
              "a": f"nx::round_away({v})", "n": f"nx::round_even({v})"}[rnd]
         t = f"{s(d.bits) if signed else u(d.bits)}"
         if not d.gp:  # fcvtzs s0, s1: the integer stays in the SIMD register
-            return (f"{{ nx::V128 t_ = nx::vzero(); t_.u{d.bits}[0] = {u(d.bits)}(nx::fcvt_sat<{t}>({v})); "
-                    f"c.v[{d.n}] = t_; }}")
+            return f"c.v[{d.n}] = nx::vu{d.bits}({u(d.bits)}(nx::fcvt_sat<{t}>({v})));"
         return d.w(f"{u(d.bits)}(nx::fcvt_sat<{t}>({v}))")
 
     def i_fcvtzs(self, f, i, ops):

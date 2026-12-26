@@ -498,6 +498,16 @@ bool simd_shift_imm(CPU& c, B w, bool scalar) {
         write_v(c, v.rd, r, v.datasize());
         return true;
     }
+    case 0x04: case 0x06: case 0x24: case 0x26: {  // SRSHR, SRSRA, URSHR, URSRA (by up to the whole lane)
+        if (es == 64 && !v.q && !scalar) return false;
+        for (int k = 0; k < (scalar ? 1 : v.datasize() / es); k++) {
+            const uint64_t x = elem(A, k, es);
+            const i128 sum = (v.u ? i128(x) : i128(sext(x, es))) + (i128(1) << (rshift - 1));
+            set_elem(r, k, es, (uint64_t(sum >> rshift) + (opc == 0x06 ? elem(D, k, es) : 0)) & mask(es));
+        }
+        write_v(c, v.rd, r, scalar ? 64 : v.datasize());
+        return true;
+    }
     case 0x0A: {  // SHL
         if (scalar) return false;
         for (int k = 0; k < v.datasize() / es; k++) set_elem(r, k, es, (elem(A, k, es) << lshift) & mask(es));
@@ -921,9 +931,228 @@ bool int_flags(CPU& c, B w) {
     return false;
 }
 
+// ---- integer forms that leave NZCV alone (tools/tests/cpu_semantics_test.py's random ones) ------------------------
+
+uint64_t reversed(uint64_t v, int n, int container, int unit) {  // the units of each container in turned order
+    uint64_t r = 0;
+    for (int k = 0; k < n; k += unit) {
+        const int in = k % container, to = k - in + (container - unit - in);
+        r |= ((v >> k) & mask(unit)) << to;
+    }
+    return r;
+}
+uint32_t crc32(uint32_t crc, uint64_t v, int bytes, uint32_t poly) {  // a bit at a time, least significant first
+    for (int k = 0; k < bytes * 8; k++) {
+        const uint32_t out = (crc ^ uint32_t(v >> k)) & 1;
+        crc = (crc >> 1) ^ (out ? poly : 0);
+    }
+    return crc;
+}
+
+// ---- the crypto extension: FIPS 197 (AES), FIPS 180-4 (SHA-1, SHA-256), carry-less multiplication -----------------
+
+uint8_t field_multiply(uint8_t a, uint8_t b) {  // in GF(2^8) with x^8 + x^4 + x^3 + x + 1
+    int r = 0, x = a;
+    for (int k = 0; k < 8; k++, x = x & 0x80 ? (x << 1) ^ 0x11B : x << 1)
+        if (b >> k & 1) r ^= x;
+    return uint8_t(r);
+}
+uint8_t s_box(uint8_t v) {  // the inverse in the field, then the affine map
+    int inverse = 0;
+    for (int k = 1; k < 256 && !inverse; k++)
+        if (field_multiply(v, uint8_t(k)) == 1) inverse = k;
+    int r = 0x63;
+    for (int k = 0; k < 5; k++) r ^= (inverse << k | inverse >> (8 - k)) & 0xFF;
+    return uint8_t(r);
+}
+struct Boxes {
+    uint8_t to[256], from[256];
+    Boxes() {
+        for (int k = 0; k < 256; k++) to[k] = s_box(uint8_t(k)), from[to[k]] = uint8_t(k);
+    }
+};
+V128 mix_columns(const V128& s, const uint8_t (&row)[4]) {
+    V128 r = zero128();
+    for (int column = 0; column < 4; column++)
+        for (int k = 0; k < 4; k++)
+            for (int j = 0; j < 4; j++) r.u8[column * 4 + k] ^= field_multiply(s.u8[column * 4 + j], row[(j - k + 4) % 4]);
+    return r;
+}
+uint32_t rotl(uint32_t v, int n) { return v << n | v >> (32 - n); }
+uint32_t rotr(uint32_t v, int n) { return v >> n | v << (32 - n); }
+
+bool crypto(CPU& c, B w) {
+    const int rd = int(bits(w, 4, 0)), rn = int(bits(w, 9, 5)), rm = int(bits(w, 20, 16));
+    const V128 D = c.v[rd], N = c.v[rn], M = c.v[rm];
+    V128 r = D;
+    if ((w & 0xFFFFCC00u) == 0x4E284800u) {
+        static const Boxes boxes;
+        const int op = int(bits(w, 13, 12));
+        if (op < 2) {  // AESE, AESD: the key added, the rows shifted (back), each byte through the box
+            for (int column = 0; column < 4; column++)
+                for (int row = 0; row < 4; row++) {
+                    const int from = ((column + (op ? 4 - row : row)) % 4) * 4 + row;
+                    const uint8_t v = uint8_t(D.u8[from] ^ N.u8[from]);
+                    r.u8[column * 4 + row] = op ? boxes.from[v] : boxes.to[v];
+                }
+        } else {
+            r = op == 2 ? mix_columns(N, {2, 3, 1, 1}) : mix_columns(N, {14, 11, 13, 9});
+        }
+        return c.v[rd] = r, true;
+    }
+    if ((w & 0xBFE0FC00u) == 0x0EE0E000u) {  // PMULL, PMULL2 of 64 bits
+        const uint64_t a = N.u64[bits(w, 30, 30)], b = M.u64[bits(w, 30, 30)];
+        r = zero128();
+        for (int k = 0; k < 64; k++)
+            if (b >> k & 1) r.u64[0] ^= a << k, r.u64[1] ^= k ? a >> (64 - k) : 0;
+        return c.v[rd] = r, true;
+    }
+    if ((w & 0xFFFFFC00u) == 0x5E280800u) return write_scalar(c, rd, rotl(N.u32[0], 30), 32), true;  // SHA1H
+    if ((w & 0xFFFFFC00u) == 0x5E281800u) {  // SHA1SU1: the last of the four new words needs the first
+        for (int k = 0; k < 4; k++) r.u32[k] = rotl(D.u32[k] ^ (k < 3 ? N.u32[k + 1] : r.u32[0]), 1);
+        return c.v[rd] = r, true;
+    }
+    if ((w & 0xFFFFFC00u) == 0x5E282800u) {  // SHA256SU0
+        for (int k = 0; k < 4; k++) {
+            const uint32_t next = k < 3 ? D.u32[k + 1] : N.u32[0];
+            r.u32[k] = D.u32[k] + (rotr(next, 7) ^ rotr(next, 18) ^ next >> 3);
+        }
+        return c.v[rd] = r, true;
+    }
+    if ((w & 0xFFE08C00u) != 0x5E000000u) return false;
+    const int op = int(bits(w, 14, 12));
+    if (op < 3) {  // SHA1C, SHA1P, SHA1M: four rounds on a, b, c, d in D and e in N
+        uint32_t s[5] = {D.u32[0], D.u32[1], D.u32[2], D.u32[3], N.u32[0]};
+        for (int k = 0; k < 4; k++) {
+            const uint32_t f = op == 0 ? (s[1] & s[2]) | (~s[1] & s[3]) : op == 1 ? s[1] ^ s[2] ^ s[3]
+                                       : (s[1] & s[2]) | (s[1] & s[3]) | (s[2] & s[3]);
+            const uint32_t t = rotl(s[0], 5) + f + s[4] + M.u32[k];
+            s[4] = s[3], s[3] = s[2], s[2] = rotl(s[1], 30), s[1] = s[0], s[0] = t;
+        }
+        std::memcpy(&r, s, 16);
+    } else if (op == 3) {  // SHA1SU0
+        for (int k = 0; k < 4; k++) r.u32[k] = D.u32[k] ^ (k < 2 ? D.u32[k + 2] : N.u32[k - 2]) ^ M.u32[k];
+    } else if (op < 6) {  // SHA256H, SHA256H2: a-d in one and e-h in the other, four rounds
+        uint32_t s[8];
+        std::memcpy(s, op == 4 ? &D : &N, 16);
+        std::memcpy(s + 4, op == 4 ? &N : &D, 16);
+        for (int k = 0; k < 4; k++) {
+            const uint32_t t1 = s[7] + (rotr(s[4], 6) ^ rotr(s[4], 11) ^ rotr(s[4], 25)) + ((s[4] & s[5]) ^ (~s[4] & s[6])) + M.u32[k];
+            const uint32_t t2 = (rotr(s[0], 2) ^ rotr(s[0], 13) ^ rotr(s[0], 22)) + ((s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]));
+            for (int j = 7; j > 0; j--) s[j] = s[j - 1];
+            s[4] += t1, s[0] = t1 + t2;
+        }
+        std::memcpy(&r, op == 4 ? s : s + 4, 16);
+    } else if (op == 6) {  // SHA256SU1
+        for (int k = 0; k < 4; k++) {
+            const uint32_t before = k < 2 ? M.u32[k + 2] : r.u32[k - 2], seventh = k < 3 ? N.u32[k + 1] : M.u32[0];
+            r.u32[k] = D.u32[k] + seventh + (rotr(before, 17) ^ rotr(before, 19) ^ before >> 10);
+        }
+    } else {
+        return false;
+    }
+    return c.v[rd] = r, true;
+}
+
+bool int_plain(CPU& c, B w) {
+    const int sf = int(bits(w, 31, 31)), n = sf ? 64 : 32;
+    const int rd = int(bits(w, 4, 0)), rn = int(bits(w, 9, 5)), rm = int(bits(w, 20, 16)), ra = int(bits(w, 14, 10));
+    const uint64_t N = xr(c, rn) & mask(n), M = xr(c, rm) & mask(n), A = xr(c, ra) & mask(n);
+    if ((w & 0x1F800000u) == 0x12000000u && bits(w, 30, 29) != 3) {  // AND, ORR, EOR (immediate)
+        uint64_t wm;
+        if (!sf && bits(w, 22, 22)) return false;
+        if (!decode_bitmask(int(bits(w, 22, 22)), int(bits(w, 15, 10)), int(bits(w, 21, 16)), n, wm)) return false;
+        const int op = int(bits(w, 30, 29));
+        xw(c, rd, op == 0 ? N & wm : op == 1 ? N | wm : N ^ wm, n, true);
+        return true;
+    }
+    if ((w & 0x1F800000u) == 0x12800000u) {  // MOVN, MOVZ, MOVK
+        const int op = int(bits(w, 30, 29)), at = int(bits(w, 22, 21)) * 16;
+        if (op == 1 || at >= n) return false;
+        const uint64_t imm = bits(w, 20, 5) << at;
+        xw(c, rd, op == 0 ? ~imm & mask(n) : op == 2 ? imm : (xr(c, rd) & mask(n) & ~(0xFFFFull << at)) | imm, n);
+        return true;
+    }
+    if ((w & 0x1F800000u) == 0x13000000u) {  // SBFM, BFM, UBFM
+        const int op = int(bits(w, 30, 29)), r = int(bits(w, 21, 16)), s = int(bits(w, 15, 10));
+        if (op == 3 || int(bits(w, 22, 22)) != sf || (!sf && (r > 31 || s > 31))) return false;
+        // s >= r: the field [s:r] to the bottom; otherwise the low s + 1 bits to n - r.
+        const int length = s >= r ? s - r + 1 : s + 1, to = s >= r ? 0 : n - r;
+        const uint64_t field = (s >= r ? N >> r : N) & mask(length);
+        uint64_t v = field << to;
+        if (op == 0 && (field >> (length - 1) & 1)) v |= mask(n) & ~mask(to + length);
+        if (op == 1) v |= xr(c, rd) & mask(n) & ~(mask(length) << to);
+        xw(c, rd, v, n);
+        return true;
+    }
+    if ((w & 0x7FA00000u) == 0x13800000u) {  // EXTR
+        const int lsb = int(bits(w, 15, 10));
+        if (int(bits(w, 22, 22)) != sf || lsb >= n) return false;
+        xw(c, rd, lsb ? (M >> lsb) | (N << (n - lsb)) : M, n);
+        return true;
+    }
+    if ((w & 0x1F000000u) == 0x0A000000u && bits(w, 30, 29) != 3) {  // AND, BIC, ORR, ORN, EOR, EON (shifted)
+        const int op = int(bits(w, 30, 29)), by = int(bits(w, 15, 10));
+        if (by >= n) return false;
+        uint64_t y = shift_reg(M, int(bits(w, 23, 22)), by, n);
+        if (bits(w, 21, 21)) y = ~y & mask(n);
+        xw(c, rd, op == 0 ? N & y : op == 1 ? N | y : N ^ y, n);
+        return true;
+    }
+    if ((w & 0x3FE00800u) == 0x1A800000u) {  // CSEL, CSINC, CSINV, CSNEG
+        uint64_t other = M;
+        if (bits(w, 30, 30)) other = ~other;
+        if (bits(w, 10, 10)) other++;
+        xw(c, rd, cond_holds(c, int(bits(w, 15, 12))) ? N : other, n);
+        return true;
+    }
+    if ((w & 0x1F000000u) == 0x1B000000u && bits(w, 30, 29) == 0) {  // multiply
+        const int op = int(bits(w, 23, 21)), minus = int(bits(w, 15, 15));
+        if (op == 0) return xw(c, rd, minus ? A - N * M : A + N * M, n), true;
+        if (!sf) return false;
+        const bool is_signed = !(op & 4);
+        if ((op & 3) == 1) {  // the long ones: 32 by 32 bits
+            const uint64_t p = is_signed ? uint64_t(sext(N, 32) * sext(M, 32)) : (N & mask(32)) * (M & mask(32));
+            return xw(c, rd, minus ? A - p : A + p, 64), true;
+        }
+        if ((op & 3) != 2 || minus || ra != 31) return false;
+        return xw(c, rd, is_signed ? uint64_t((i128(int64_t(N)) * int64_t(M)) >> 64) : uint64_t((u128(N) * M) >> 64), 64), true;
+    }
+    if ((w & 0x7FE00000u) == 0x1AC00000u) {  // two sources
+        const int op = int(bits(w, 15, 10));
+        if (op == 2) return xw(c, rd, M ? N / M : 0, n), true;
+        if (op == 3) {
+            const int64_t a = sext(N, n), b = sext(M, n);
+            return xw(c, rd, !b ? 0 : b == -1 ? 0 - uint64_t(a) : uint64_t(a / b), n), true;
+        }
+        if (op >= 8 && op < 12) return xw(c, rd, shift_reg(N, op & 3, int(M % unsigned(n)), n), n), true;
+        if (op >= 16 && op < 24) {
+            const int size = op & 3;
+            if ((size == 3) != (sf == 1)) return false;
+            xw(c, rd, crc32(uint32_t(xr(c, rn)), xr(c, rm), 1 << size, op & 4 ? 0x82F63B78u : 0xEDB88320u), 32);
+            return true;
+        }
+        return false;
+    }
+    if ((w & 0x7FFF0000u) == 0x5AC00000u) {  // one source
+        const int op = int(bits(w, 15, 10));
+        if (op == 0) return xw(c, rd, reversed(N, n, n, 1), n), true;             // RBIT
+        if (op == 1) return xw(c, rd, reversed(N, n, 16, 8), n), true;            // REV16
+        if (op == 2) return xw(c, rd, reversed(N, n, 32, 8), n), true;            // REV (32 bits), REV32
+        if (op == 3 && sf) return xw(c, rd, reversed(N, 64, 64, 8), 64), true;    // REV
+        if (op != 4 && op != 5) return false;
+        int count = 0;
+        if (op == 4) while (count < n && !(N >> (n - 1 - count) & 1)) count++;  // CLZ
+        else while (count < n - 1 && (N >> (n - 1 - count) & 1) == (N >> (n - 2 - count) & 1)) count++;  // CLS
+        return xw(c, rd, uint64_t(count), n), true;
+    }
+    return false;
+}
+
 }  // namespace
 
 bool step(CPU& c, uint32_t w) {
+    if (crypto(c, w)) return true;
     if ((w & 0x5F000000u) == 0x1E000000u || (w & 0xFF000000u) == 0x1F000000u) return fp_scalar(c, w);
     if ((w & 0xDF000000u) == 0x5E000000u || (w & 0xDF000000u) == 0x5F000000u) return simd_scalar(c, w);
     if ((w & 0x9F200400u) == 0x0E200400u) return simd_three_same(c, w);
@@ -943,7 +1172,7 @@ bool step(CPU& c, uint32_t w) {
     if ((w & 0x04000000u) && ((w & 0x3A000000u) == 0x28000000u || (w & 0x3B000000u) == 0x39000000u ||
                               (w & 0x3B200000u) == 0x38000000u || (w & 0x3B200C00u) == 0x38200800u))
         return simd_ldst_reg(c, w);
-    return int_flags(c, w);
+    return int_flags(c, w) || int_plain(c, w);
 }
 
 }  // namespace ref

@@ -19,7 +19,9 @@
 #include <share.h>
 #endif
 
+#include "qilin/host/start_mark.hpp"
 #include "qilin/path.hpp"
+#include "qilin/program_name.hpp"
 #include "qilin/rt/file.hpp"
 
 namespace {
@@ -161,6 +163,29 @@ int main(int argc, char** argv) {
     }
     std::ifstream in(want / u8"セーブ.bin", std::ios::binary);
     check(std::string(std::istreambuf_iterator<char>(in), {}) == "saved", "and read back");
+    {
+        const auto count = [&] { return std::distance(fs::directory_iterator(want), {}); };
+        const auto before = count();
+        const auto well = qilin::host::folder_trouble(want, 1);
+        const auto full = qilin::host::folder_trouble(want, UINTMAX_MAX);
+        const auto gone = qilin::host::folder_trouble(want / "no" / "such", 1);
+        check(!well && count() == before, "a folder that can be written is tried without a trace");
+        check(full.nearly_full && !full.refused && full.left > 0, "a disk with less than asked for left says how much");
+        check(gone.refused && !gone.why.empty(), "a folder that isn't there says why");
+    }
+    if (std::getenv("QILIN_VULKAN_LAYERS") == nullptr) {  // a start that never came to its first picture
+        const auto mark = want / (std::string(qilin::g_program_name) + ".starting");
+        check(qilin::host::begin_start(want).empty() && fs::is_regular_file(mark), "a start is marked while it is under way");
+        qilin::host::start_done();
+        check(!fs::exists(mark), "its first picture takes the mark away");
+        check(qilin::host::begin_start(want).empty(), "the start after a good one leaves nothing out");
+        check(!qilin::host::begin_start(want).empty(), "the one after a start cut short leaves other programs' overlays out");
+        qilin::host::start_done();
+        std::ofstream(mark) << "somebody's";
+        qilin::host::start_done();
+        check(fs::exists(mark), "done is done once: a mark made since is another's");
+        check(qilin::host::begin_start(want / "no" / "such").empty(), "a folder that can't be written doesn't stop a start");
+    }
     in.close();
     std::printf("data folder: %s\n", qilin::utf8_path(got).c_str());
     fs::remove_all(want, ec);

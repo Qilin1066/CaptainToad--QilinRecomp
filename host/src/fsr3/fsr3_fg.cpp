@@ -31,6 +31,7 @@
 #endif
 
 namespace qilin::host {
+void note(const char* format, ...);  // vulkan.hpp (whose Image is another one)
 namespace fsr3 {
 #include "fsr3_fg_spirv.inc"
 }  // namespace fsr3
@@ -294,7 +295,7 @@ struct Context {
 bool ok(VkResult r, const char* what, std::string* why = nullptr) {
     if (r == VK_SUCCESS) return true;
     if (why) *why = std::string(what) + " failed (" + std::to_string(int(r)) + ")";
-    else std::fprintf(stderr, "FSR 3 frame generation: %s failed (%d)\n", what, int(r));
+    else qilin::host::note("FSR 3 frame generation: %s failed (%d)", what, int(r));
     return false;
 }
 
@@ -572,7 +573,7 @@ void dispatch(PassId id, const Bindings& t, uint32_t x, uint32_t y, uint32_t z =
         if (kind == FSR3_UNIFORM) {
             const auto cb = t.cb.find(name);
             if (cb == t.cb.end()) {
-                std::fprintf(stderr, "FSR 3 frame generation: no constant buffer %s\n", c.names[i]);
+                qilin::host::note("FSR 3 frame generation: no constant buffer %s", c.names[i]);
                 g.failed = true;
                 return;
             }

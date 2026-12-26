@@ -13,7 +13,8 @@ struct HostCaps {
     bool bc = true;               // textureCompressionBC
     bool d24_unorm_s8 = true;     // VK_FORMAT_D24_UNORM_S8_UINT as a depth attachment
     bool x8_d24 = true;           // VK_FORMAT_X8_D24_UNORM_PACK32 as a depth attachment
-    bool a4b4g4r4 = true;         // VK_FORMAT_A4B4G4R4_UNORM_PACK16 (Vulkan 1.3)
+    bool a4b4g4r4 = true;         // VK_FORMAT_A4B4G4R4_UNORM_PACK16 sampled (Vulkan 1.3 has it, a device may not)
+    bool b5g6r5 = true;           // VK_FORMAT_B5G6R5_UNORM_PACK16 sampled and drawn to
 };
 
 enum class Aspect : uint8_t { color, depth, stencil, depth_stencil };

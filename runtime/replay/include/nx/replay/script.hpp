@@ -8,6 +8,8 @@
 //     mark:level_start+10 touch 640,360 for 4
 //     hash:0123456789ABCDEF ZR      # once a picture with that hash is shown
 //     +0 p2 connect                 # the second player's controller
+//     +60 control hide_hud for 30   # one of the program's own controls held (kControls)
+//     +0 mouse 4,-1.5 for 60        # the mouse moved, in counts a frame (what turns the camera with mouse_camera)
 //     2000 shot title               # title.png (TOAD_SHOTS)
 //     3600 end
 //
@@ -53,7 +55,10 @@ struct When {
     uint64_t hash = 0;
 };
 
-enum class Action : uint8_t { kButtons, kLeftStick, kRightStick, kTouch, kGyro, kAccel, kShot, kEnd, kConnect, kDisconnect };
+enum class Action : uint8_t { kButtons, kLeftStick, kRightStick, kTouch, kGyro, kAccel, kShot, kEnd, kConnect, kDisconnect, kControl, kMouse };
+
+// The program's own controls a script can hold, by the settings' names for them.
+inline constexpr std::string_view kControls[] = {"hide_hud", "fast_forward"};
 
 struct Line {
     int number = 0;  // in the file, from 1
@@ -61,11 +66,11 @@ struct Line {
     int player = 0;  // p1 is 0
     Action action = Action::kButtons;
     uint32_t buttons = 0;  // SwitchButton bits
-    // Sticks: x, y (-1 to 1, y up). Gyro: turns a second about the Switch's x, y, z. Accel: G on them.
+    // Sticks: x, y (-1 to 1, y up). Gyro: turns a second about the Switch's x, y, z. Accel: G on them. Mouse: counts.
     float value[3]{};
     int32_t touch_x = 0, touch_y = 0;  // touch screen pixels, 0..1279 and 0..719, y down
     uint32_t hold = kDefaultHold;      // frames held (inputs only)
-    std::string name;                  // shot's file name (empty: by frame)
+    std::string name;                  // shot's file name (empty: by frame), or the control's
 };
 
 struct Script {

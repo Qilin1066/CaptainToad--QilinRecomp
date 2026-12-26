@@ -32,6 +32,9 @@ class VecLdSt:
                     parts.append(f"c.v[{r.n}].u{bits}[{lane}] = nx::ld<uint{bits}_t>(a + {k * esz});")
         elif replicate:
             for k, r in enumerate(rs):
+                if self.opts.simd:
+                    parts.append(f"c.v[{r.n}] = nx::vp<{bits * lanes // 8}>(nx::vs<uint{bits}_t>(nx::ld<uint{bits}_t>(a + {k * esz})));")
+                    continue
                 parts.append(f"{{ uint{bits}_t e_ = nx::ld<uint{bits}_t>(a + {k * esz}); nx::V128 r_ = nx::vzero(); "
                              f"for (int j = 0; j < {lanes}; j++) r_.u{bits}[j] = e_; c.v[{r.n}] = r_; }}")
         elif nstruct == 1:
@@ -40,7 +43,8 @@ class VecLdSt:
                 if store:
                     parts.append(f"std::memcpy(reinterpret_cast<void*>(a + {k * size}), &c.v[{r.n}], {size});")
                 else:
-                    parts.append(f"{{ nx::V128 r_ = nx::vzero(); std::memcpy(&r_, reinterpret_cast<const void*>(a + {k * size}), {size}); c.v[{r.n}] = r_; }}")
+                    at = f"a + {k * size}" if k else "a"
+                    parts.append(f"c.v[{r.n}] = " + (f"nx::ld<nx::V128>({at});" if size == 16 else f"nx::vu64(nx::ld<uint64_t>({at}));"))
         else:
             # Interleaved: element j of structure s is at a + (j * nstruct + s) * esz.
             if store:

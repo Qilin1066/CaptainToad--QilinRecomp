@@ -37,7 +37,8 @@ add_library(toad_gpu STATIC
     src/shader_pack.cpp
     src/tiling.cpp)
 target_include_directories(toad_gpu PUBLIC include PRIVATE src third_party/bcdec)
-target_link_libraries(toad_gpu PRIVATE $<BUILD_INTERFACE:qilin_warnings>)
+find_package(Threads REQUIRED)  # (the shader pack's reading ahead)
+target_link_libraries(toad_gpu PUBLIC Threads::Threads PRIVATE $<BUILD_INTERFACE:qilin_warnings>)
 target_compile_features(toad_gpu PUBLIC cxx_std_23)
 # The vendored bcdec is third-party code: its warnings are not ours. It reads signed BC4/BC5 endpoints through a
 # plain char, which is unsigned on AArch64: compile it with a signed char everywhere.
@@ -53,10 +54,6 @@ foreach(t IN LISTS _toad_gpu_tests)
     add_executable(toad_gpu_${t}_test tests/${t}_test.cpp)
     target_link_libraries(toad_gpu_${t}_test PRIVATE toad_gpu qilin_warnings)
     target_include_directories(toad_gpu_${t}_test PRIVATE src)
-    if(t STREQUAL "shader_pack")
-        find_package(Threads REQUIRED)
-        target_link_libraries(toad_gpu_${t}_test PRIVATE Threads::Threads)
-    endif()
     add_test(NAME toad_gpu_${t}_test COMMAND toad_gpu_${t}_test)
 endforeach()
 # format_test checks the VkFormat numbers against vulkan_core.h when the build has Vulkan's headers.

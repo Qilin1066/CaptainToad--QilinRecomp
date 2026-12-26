@@ -105,8 +105,16 @@ std::string memory_summary() { return g_summary; }
 // memory and the page file together). The caller answers the guest with Horizon's out-of-memory result, or stops,
 // rather than touching pages that are not there. Nothing to commit is no failure (VirtualAlloc refuses a size of 0,
 // mprotect accepts it), so an empty map succeeds on every platform, as it did before failures were acted on.
+namespace {
+std::atomic<bool> g_memory_refused{false};
+}
+const char* out_of_memory_advice() {
+    return g_memory_refused.load() ? "\n\nThe computer's memory had run out before that: close other programs and start the game again." : "";
+}
+
 bool commit(uint64_t addr, uint64_t size) {
     if (size == 0 || plat::commit(addr, size)) return true;
+    g_memory_refused = true;
 #if defined(_WIN32)
     constexpr const char* kWhat = "memory and page file";
 #else
@@ -120,7 +128,13 @@ bool commit(uint64_t addr, uint64_t size) {
     return false;
 }
 
+namespace {
+std::atomic<void (*)(uint64_t, uint64_t)> g_leaving{nullptr};
+}
+void on_decommit(void (*leaving)(uint64_t addr, uint64_t size)) { g_leaving.store(leaving); }
+
 void decommit(uint64_t addr, uint64_t size) {
+    if (const auto leaving = g_leaving.load()) leaving(addr, size);
     plat::decommit(addr, size);
 }
 
@@ -163,7 +177,22 @@ void vm_set(uint64_t addr, uint64_t size, uint32_t state, uint32_t perm) {
         if (b.addr < addr) g_vm[b.addr] = {b.addr, addr - b.addr, b.state, b.perm};
         if (b.addr + b.size > end) g_vm[end] = {end, b.addr + b.size - end, b.state, b.perm};
     }
-    if (state != kMemFree) g_vm[addr] = {addr, size, state, perm};
+    if (state == kMemFree) return;
+    // One block with a neighbour of the same kind, as Horizon keeps them: a walk of the memory sees what the console's
+    // would, and memory mapped piece by piece doesn't grow the table without end.
+    VmInfo block{addr, size, state, perm};
+    const auto same = [&](const VmInfo& b) { return b.state == state && b.perm == perm; };
+    auto next = g_vm.lower_bound(addr);
+    if (next != g_vm.end() && next->first == end && same(next->second)) {
+        block.size += next->second.size;
+        next = g_vm.erase(next);
+    }
+    if (next != g_vm.begin())
+        if (const auto before = std::prev(next); before->first + before->second.size == addr && same(before->second)) {
+            before->second.size += block.size;
+            return;
+        }
+    g_vm.emplace_hint(next, addr, block);
 }
 
 VmInfo vm_query(uint64_t addr) {

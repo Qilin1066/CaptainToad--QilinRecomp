@@ -88,6 +88,10 @@ void FramePump::set_lead(std::chrono::milliseconds lead) {
     lead_ = std::clamp(lead, std::chrono::milliseconds(0), kResync);
 }
 
+void FramePump::set_speed(double speed) {
+    speed_.store(std::isfinite(speed) ? std::clamp(speed, 0.9, 1.1) : 1.0, std::memory_order_relaxed);
+}
+
 void FramePump::set_paused(bool paused) {
     {
         const std::lock_guard lk(lock_);
@@ -191,12 +195,17 @@ bool FramePump::stopping() {
     return stop_requested_;
 }
 
-// A short wait with lock_ let go: the host's timers can be coarse (15 ms), so the first 2 ms of a wait yield.
+// A short wait with lock_ let go.
 void FramePump::nap(std::unique_lock<std::mutex>& lk, std::chrono::steady_clock::time_point since) {
+#if defined(_WIN32)
+    constexpr bool coarse_timers = true;
+#else
+    constexpr bool coarse_timers = false;
+#endif
     lk.unlock();
     if (clock_) clock_->sleep_until(clock_->now() + std::chrono::milliseconds(1));
-    else if (std::chrono::steady_clock::now() - since < std::chrono::milliseconds(2)) std::this_thread::yield();
-    else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    else if (const auto nap = nap_length(std::chrono::steady_clock::now() - since, coarse_timers); nap.count() == 0) std::this_thread::yield();
+    else std::this_thread::sleep_for(nap);
     lk.lock();
 }
 
@@ -287,7 +296,8 @@ int FramePump::tick(bool wait) {
             stats_.late_us_max = std::max(stats_.late_us_max, std::chrono::duration<double, std::micro>(now - next_).count());
         }
         const auto until = next_;
-        next_ += period;
+        const double speed = speed_.load(std::memory_order_relaxed);
+        next_ += speed == 1.0 ? period : std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(period) / speed);
         // Until the frame's time; hurried (a game thread waits for the sound), as soon as the clients have answered
         // the frame before, if no more than kHurryAhead early.
         const auto waiting_since = time_now();
@@ -324,13 +334,19 @@ int FramePump::tick(bool wait) {
     const auto began = std::chrono::steady_clock::now();
     const int channels = api::output_channels();
     const float volume = api::device_volume();
-    acc_.assign(size_t{current.samples} * size_t(channels), 0);
+    // One renderer, as this game has, is the output as it is: only two or more are added up.
+    size_t playing = 0;
+    for (Entry& e : entries_) {
+        e.playing = !e.manual && e.renderer->started() && current.matches_duration(*e.renderer);
+        playing += e.playing;
+    }
+    if (playing > 1) acc_.assign(size_t{current.samples} * size_t(channels), 0);
     int count = 0;
     std::vector<Renderer*>& done = done_;  // kept: no allocation on the pump's thread
     done.clear();
     for (Entry& e : entries_) {
         Renderer& r = *e.renderer;
-        if (e.manual || !r.started() || !current.matches_duration(r)) {
+        if (!e.playing) {
             e.last_channels = 0;
             e.rendered_after = kNoUpdate;
             continue;
@@ -339,24 +355,30 @@ int FramePump::tick(bool wait) {
         r.set_device_volume(volume);
         e.rendered_after = r.updates();
         r.render(frame_, channels);
-        mix_frame(e, current.samples, channels);
+        if (playing > 1) mix_frame(e, current.samples, channels);
+        else e.last_channels = 0;  // (a second one joining starts afresh)
         const Renderer::Stats rs = r.take_stats();
         stats_.voices += rs.voices_played;
         stats_.aux_underruns += rs.aux_underruns;
         stats_.buffers += rs.buffers_released;
         stats_.starved += rs.starved;
         stats_.peak = std::max(stats_.peak, rs.peak);
+        stats_.cut += rs.cut;
+        stats_.cut_most = std::max(stats_.cut_most, rs.cut_most);
         done.push_back(&r);
         count++;
     }
     if (count) {
-        sum_.resize(acc_.size());
-        for (size_t k = 0; k < acc_.size(); k++) sum_[k] = static_cast<int16_t>(std::clamp<int64_t>(acc_[k], -32768, 32767));
+        if (playing > 1) {
+            sum_.resize(acc_.size());
+            for (size_t k = 0; k < acc_.size(); k++) sum_[k] = static_cast<int16_t>(std::clamp(acc_[k], -32768, 32767));
+        }
+        const std::vector<int16_t>& mixed = playing > 1 ? sum_ : frame_;
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - began).count();
         stats_.frames++;
         stats_.render_us += us;
         stats_.render_us_max = std::max(stats_.render_us_max, us);
-        if (output_) output_(sum_.data(), current.samples, channels, current.rate);
+        if (output_) output_(mixed.data(), current.samples, channels, current.rate);
     }
     // Reported with the list held, so a renderer is not closed under the callback.
     if (frame_done_)

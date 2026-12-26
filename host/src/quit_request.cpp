@@ -113,11 +113,12 @@ void take_quit_requests(bool window) {
 #elif !defined(QILIN_IOS)
     signal(SIGPIPE, SIG_IGN);
 #if !defined(__ANDROID__)
-    if (!window) take_signal(SIGINT), take_signal(SIGTERM);
+    // (With a window too, over SDL's handler for these two: that only makes them its quit event, which a loop that no
+    // longer answers never sees, so nothing but SIGKILL ended a game that hung.)
+    take_signal(SIGINT), take_signal(SIGTERM);
     take_signal(SIGHUP);  // (the terminal it was started from closing)
-#else
-    (void)window;
 #endif
+    (void)window;
 #else
     (void)window;
 #endif

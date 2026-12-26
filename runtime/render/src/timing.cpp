@@ -6,10 +6,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <span>
 #include <string>
+#include <system_error>
 #include <utility>
 
 namespace nx::render::detail {
@@ -39,15 +41,13 @@ Spread spread(std::span<double> v) {
 }
 }  // namespace
 
-FrameTiming::FrameTiming(const qilin::host::Gpu& gpu, size_t slots, std::string_view timing) {
+FrameTiming::FrameTiming(const qilin::host::Gpu& gpu, size_t slots, std::string_view timing) : gpu_(gpu), slots_(slots) {
     const auto path = timing.empty() ? qilin::rt::environment_path("TOAD_GPU_TIMING") : qilin::native_path(timing);
     if (path.empty()) return;
     const auto text = qilin::utf8_path(path);
     const auto on = qilin::rt::parse_switch(text);  // 1/on/yes, 0/off/no, or a CSV filename
     if (on && !*on) return;
     on_ = true;
-    device_ = gpu.device;
-    slot_frame_.resize(slots);
     window_.reserve(kSummaryFrames);
     if (!on) {
         csv_path_ = text;
@@ -61,6 +61,23 @@ FrameTiming::FrameTiming(const qilin::host::Gpu& gpu, size_t slots, std::string_
                        csv_) < 0)
             close_csv(true);
     }
+    make_pool();
+}
+
+void FrameTiming::set_live(bool on) {
+    if (on == live_) return;
+    live_ = on;
+    cost_ = {};
+    if (on) make_pool();
+    else if (!on_) recs_.clear(), break_interval();  // (a command buffer still under way finds no record: nothing to add)
+}
+
+void FrameTiming::make_pool() {
+    if (std::exchange(pool_tried_, true)) return;
+    const qilin::host::Gpu& gpu = gpu_;
+    const size_t slots = slots_;
+    device_ = gpu.device;
+    slot_frame_.resize(slots);
     if (!device_ || !gpu.physical || !slots) return;
     uint32_t n = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(gpu.physical, &n, nullptr);
@@ -68,7 +85,7 @@ FrameTiming::FrameTiming(const qilin::host::Gpu& gpu, size_t slots, std::string_
     vkGetPhysicalDeviceQueueFamilyProperties(gpu.physical, &n, families.data());
     const uint32_t bits = gpu.family < n ? families[gpu.family].timestampValidBits : 0;
     if (!bits) {
-        std::fprintf(stderr, "render timing: the queue has no timestamps: no GPU times\n");
+        qilin::host::note("render timing: the queue has no timestamps: no GPU times");
         return;
     }
     mask_ = bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1;
@@ -80,7 +97,7 @@ FrameTiming::FrameTiming(const qilin::host::Gpu& gpu, size_t slots, std::string_
     ci.queryCount = uint32_t(2 * slots);
     if (const auto result = vkCreateQueryPool(device_, &ci, nullptr, &pool_); result != VK_SUCCESS) {
         pool_ = VK_NULL_HANDLE;
-        std::fprintf(stderr, "render timing: can't create the timestamp query pool (%d): no GPU times\n", int(result));
+        qilin::host::note("render timing: can't create the timestamp query pool (%d): no GPU times", int(result));
     }
 }
 
@@ -93,7 +110,7 @@ FrameTiming::~FrameTiming() {
 }
 
 void FrameTiming::begin(VkCommandBuffer cmd, size_t slot, uint64_t frame) {
-    if (!on_ || slot >= slot_frame_.size() || slot_frame_[slot]) return;
+    if (!on() || slot >= slot_frame_.size() || slot_frame_[slot]) return;
     slot_frame_[slot] = frame;
     Rec& r = rec(frame);
     ++r.submits, ++r.pending;
@@ -128,7 +145,7 @@ void FrameTiming::reaped(size_t slot) {
 }
 
 void FrameTiming::presented(uint64_t frame, uint64_t now_ns, const GameTimes& game) {
-    if (!on_) return;
+    if (!on()) return;
     Rec& r = rec(frame);
     r.presented = true;
     r.wall_ns = last_wall_ && now_ns > *last_wall_ ? now_ns - *last_wall_ : 0;
@@ -148,21 +165,48 @@ void FrameTiming::presented(uint64_t frame, uint64_t now_ns, const GameTimes& ga
 }
 
 void FrameTiming::write_csv(uint64_t frame, const Rec& r) {
-    const int written =
-        std::fprintf(csv_, "%llu,%.3f,%.3f,%.3f,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%llu,%.3f\n", static_cast<unsigned long long>(frame),
+    char row[320];
+    const int length =
+        std::snprintf(row, sizeof row, "%llu,%.3f,%.3f,%.3f,%u,%.3f,%.3f,%.3f,%.3f,%.3f,%llu,%.3f\n", static_cast<unsigned long long>(frame),
                      double(r.wall_ns) / 1e6, double(r.game_ns) / 1e6, double(r.gpu_ns) / 1e6, r.submits,
                      double(r.replay_ns) / 1e6, double(r.present_ns) / 1e6, double(r.fence_ns) / 1e6,
                      double(r.ahead_ns) / 1e6, double(r.sync_ns) / 1e6, static_cast<unsigned long long>(r.syncs),
                      double(r.flip_ns) / 1e6);
-    if (written < 0 || (frame % 64 == 0 && std::fflush(csv_) != 0)) close_csv(true);
+    if (length > 0) csv_rows_.append(row, std::min(size_t(length), sizeof row - 1));
+    if (frame % 64 != 0) return;
+    if (csv_written_.valid()) {
+        if (csv_written_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;  // (with the next ones)
+        if (!csv_written_.get()) return close_csv(true);
+    }
+    const auto write = [](FILE* to, const std::string& rows) {
+        return std::fwrite(rows.data(), 1, rows.size(), to) == rows.size() && std::fflush(to) == 0;
+    };
+    try {
+        csv_written_ = std::async(std::launch::async, [write, to = csv_, rows = csv_rows_] { return write(to, rows); });
+    } catch (const std::system_error&) {  // (no thread to be had)
+        if (!write(csv_, csv_rows_)) return close_csv(true);
+    }
+    csv_rows_.clear();
 }
 
 void FrameTiming::close_csv(bool failed) {
+    if (csv_written_.valid() && !csv_written_.get()) failed = true;
+    if (csv_ && !failed && std::fwrite(csv_rows_.data(), 1, csv_rows_.size(), csv_) != csv_rows_.size()) failed = true;
+    csv_rows_.clear();
     if (csv_ && std::fclose(std::exchange(csv_, nullptr)) != 0) failed = true;
-    if (failed) std::fprintf(stderr, "render timing: can't write %s\n", csv_path_.c_str());
+    if (failed) qilin::host::note("render timing: can't write %s", csv_path_.c_str());
 }
 
 void FrameTiming::finish(uint64_t frame, const Rec& r) {
+    if (live_) {
+        const auto towards = [](double& mean, uint64_t ns) {
+            const double ms = double(ns) / 1e6;
+            mean = mean > 0 ? mean + (ms - mean) * 0.05 : ms;
+        };
+        towards(cost_.gpu_ms, r.gpu_ns);
+        towards(cost_.replay_ms, r.replay_ns);
+    }
+    if (!on_) return;
     if (csv_) write_csv(frame, r);
     if (window_.empty()) window_first_ = frame;
     window_last_ = frame;
@@ -209,11 +253,79 @@ void FrameTiming::summary() {
         }
     }
     const double n = double(window_.size());
-    std::fprintf(stderr,
-                 "render timing frames %llu-%llu: %.1f syncs, %.1f command buffers a frame; frame-to-frame change %.2f ms%s\n",
+    qilin::host::note("render timing frames %llu-%llu: %.1f syncs, %.1f command buffers a frame; frame-to-frame change %.2f ms%s",
                  static_cast<unsigned long long>(window_first_), static_cast<unsigned long long>(window_last_), syncs / n,
                  submits / n, intervals ? jump / double(intervals) : 0.0, line.c_str());
     window_.clear();
+}
+
+PassTiming::PassTiming(const qilin::host::Gpu& gpu, size_t slots) {
+    if (!qilin::rt::env_switch("TOAD_GPU_PASSES") || !gpu.device || !gpu.physical || !slots) return;
+    uint32_t n = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu.physical, &n, nullptr);
+    std::vector<VkQueueFamilyProperties> families(n);
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu.physical, &n, families.data());
+    const uint32_t bits = gpu.family < n ? families[gpu.family].timestampValidBits : 0;
+    if (!bits) return;
+    mask_ = bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1;
+    period_ns_ = double(gpu.properties.limits.timestampPeriod);
+    VkQueryPoolCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    ci.queryCount = uint32_t(kMarks * slots);
+    if (vkCreateQueryPool(gpu.device, &ci, nullptr, &pool_) != VK_SUCCESS) {
+        pool_ = VK_NULL_HANDLE;
+        return;
+    }
+    device_ = gpu.device;
+    marks_.resize(slots);
+}
+
+PassTiming::~PassTiming() {
+    if (pool_) vkDestroyQueryPool(device_, pool_, nullptr);
+}
+
+void PassTiming::begin(VkCommandBuffer cmd, size_t slot) {
+    if (!on()) return;
+    marks_[slot].clear();
+    vkCmdResetQueryPool(cmd, pool_, uint32_t(kMarks * slot), kMarks);
+    mark(cmd, slot, "between passes");
+}
+
+void PassTiming::mark(VkCommandBuffer cmd, size_t slot, std::string what) {
+    if (!on()) return;
+    auto& marks = marks_[slot];
+    if (marks.size() >= kMarks) return;
+    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool_, uint32_t(kMarks * slot + marks.size()));
+    marks.push_back(std::move(what));
+}
+
+void PassTiming::reaped(size_t slot) {
+    if (!on() || marks_[slot].size() < 2) return;
+    const auto& marks = marks_[slot];
+    std::vector<uint64_t> t(marks.size());
+    if (vkGetQueryPoolResults(device_, pool_, uint32_t(kMarks * slot), uint32_t(t.size()), t.size() * sizeof t[0],
+                              t.data(), sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+        for (size_t k = 0; k + 1 < t.size(); ++k) {
+            Sum& s = sums_[marks[k]];
+            s.ns += double(((t[k + 1] & mask_) - (t[k] & mask_)) & mask_) * period_ns_;
+            ++s.times;
+        }
+    marks_[slot].clear();
+}
+
+void PassTiming::presented() {
+    if (!on() || ++presents_ < 256) return;
+    std::vector<std::pair<std::string, Sum>> rows(sums_.begin(), sums_.end());
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+    double all = 0;
+    for (const auto& row : rows) all += row.second.ns;
+    qilin::host::note("gpu passes over %u presents: %.3f ms a frame", presents_, all / 1e6 / presents_);
+    for (size_t k = 0; k < std::min<size_t>(rows.size(), 40); ++k)
+        qilin::host::note("  %7.3f ms %6.1f times  %s", rows[k].second.ns / 1e6 / presents_,
+                     double(rows[k].second.times) / presents_, rows[k].first.c_str());
+    sums_.clear();
+    presents_ = 0;
 }
 
 }  // namespace nx::render::detail

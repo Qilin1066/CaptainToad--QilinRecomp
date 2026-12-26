@@ -19,8 +19,10 @@
 namespace nx::settings {
 
 struct Hooks {
+    std::function<void(bool allowed)> vr_mode;                // whether the game may enter its VR mode
     std::function<void(bool handheld)> operation_mode;         // the core's nn::oe and apm modes (and messages)
     std::function<void(unsigned percent, bool muted)> volume;  // qilin::host::AudioOut::set_volume
+    std::function<void(bool mono, int balance, bool night)> sound_shape;  // qilin::host::AudioOut::set_shape
     std::function<void(const Settings&)> host;                 // the window: picture_of, fullscreen, controllers, ...
     std::function<void(const std::string& code)> language;     // nx::set_language ("auto": the computer's)
     // The sound's device (empty: the system's default) and latency changed (not at the start: the program opens
@@ -42,8 +44,19 @@ void set_window(unsigned width, unsigned height);
 void set_largest_image(unsigned pixels);
 // The window gained or lost the focus: the volume again, muted while it's away with mute_unfocused.
 void set_focused(bool focused);
+// The device is hot, or saves its battery (host/heat.hpp): no more pictures than the game's own 60 a second until that is over.
+void set_hot(bool hot);
 // The settings last applied.
 Settings applied();
+// Of them what each reading of the controllers needs, without a copy of the rest.
+struct StickReading {
+    bool circular = false;
+    float press = 0.5f;
+};
+StickReading applied_sticks();
+// And what each pass of the main loop asks (any thread, no lock).
+bool applied_switch_held();
+bool applied_adaptive_resolution();
 
 // What differs between what the game started with and `edited` that only the next start takes, by the menu's
 // words ("Console mode", ...).

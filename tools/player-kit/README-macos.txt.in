@@ -2,8 +2,10 @@
 =============================================================================
 
 @IF DEVELOPMENT@
-Development build. Identifying and extracting your game files, and building
-the game from them, are under test; the game itself is still in bring-up.
+An early version of @TITLE@ (@STUDIO@), recompiled to
+run natively: the game's own code translated into C++, compiled for your
+computer and drawn with Vulkan 1.3. It isn't finished: some things don't work
+as they do on the Switch yet. What each version adds is on the release's page.
 @ELSE@
 @TITLE@ (@STUDIO@), recompiled to run natively: the game's own code
 translated into C++ and compiled for your Mac, drawn with Vulkan (through
@@ -13,7 +15,8 @@ MoltenVK, which comes with the app).
 No game data and no keys are included. You need:
 - your own copy of @RELEASE@,
   as NSP files dumped from your Nintendo Switch (the game, the update and,
-  if you have it, the add-on content);
+  if you have it, the add-on content), or the game as a cartridge image
+  (XCI) beside its update;
 - your own console's keys: prod.keys, and title.keys for eShop copies,
   dumped from the same console.
 Put the NSP files in one folder, with prod.keys and title.keys in it or in a
@@ -27,15 +30,10 @@ update's main, sdk, ...) with romfs beside it (the update's RomFS applied
 over the game's), and any add-on content in aoc/<title ID>.
 
 
-@IF DEVELOPMENT@
-Development launcher
---------------------
-@ELSE@
 Playing
 -------
-@END@
 1. Drag @TITLE@.app onto Applications (in this disk image's window). Building
-   the game needs about 12 GB free.
+   the game needs about 6 GB free; once it is built, it takes about 3 GB.
 2. Open @TITLE@ from Applications. The first time, macOS stops it (the app
    isn't signed by an Apple developer account, see below): open System
    Settings, Privacy & Security, scroll down to "@TITLE@ was blocked", click
@@ -44,7 +42,7 @@ Playing
    licence doesn't let it come with this download). If your Mac doesn't have
    it yet, the app says so: click "Install Apple's command line tools",
    follow Apple's installer (a few minutes), then click "Check again".
-4. Click "Choose your game files" and pick the folder described above, or
+4. Click "Choose your game folder" and pick the folder described above, or
    drag it onto the window. It tells you straight away if something is
    missing: the update, the keys, or another version.
 5. Wait for the first build: the game is extracted, its code recompiled and
@@ -52,12 +50,13 @@ Playing
 6. Click Play. The window hides while the game runs.
 
 After that, the app remembers your folder, and Play starts the game straight
-away. After an update it builds the game again first, recompiling only what
-changed.
+away.
 
 The game's output is in run.log and run-errors.log, and the build's in
 build.log, all in ~/Library/Application Support/qilin/@GAME@/work (in Finder:
 Go, Go to Folder). Send them when reporting a problem.
+What the messages mean and what helps:
+https://github.com/@REPO@/blob/main/docs/troubleshooting.md
 
 About "Open Anyway": the app is signed only by itself ("ad hoc"), not by an
 Apple developer account, so Gatekeeper can't name who made it. Check that you
@@ -68,6 +67,10 @@ Needs: macOS 14.5 (Sonoma) or newer, on an Apple silicon or Intel Mac, 8 GB
 of memory (16 recommended), and Apple's command line tools from Xcode 16 or
 newer (the app checks). Graphics go through MoltenVK, Vulkan over Apple's
 Metal.
+
+If the app can't read the folder with your game files (Downloads, the desktop,
+a USB drive): System Settings, Privacy & Security, Files and Folders, allow it
+there.
 
 Settings and saves
 ------------------
@@ -81,6 +84,18 @@ The big files can go to another folder or drive: More, Room on the disk,
 That moves build-cache, now and from then on, into a
 "QilinRecomp files" folder there, copied and checked before the old ones go.
 Your saves and settings stay where they are. So does the built game (work).
+
+Updating
+--------
+The launcher says when there is a newer version, and its Update button gets
+and installs it. Or by hand: quit the app, drag the new one
+onto Applications and click Replace.
+Your saves, settings and mods stay either way, and so does the extracted game.
+Play then builds the game again. If the new version translates the game's
+code differently, all of it is compiled anew, which takes as long as the
+first time; otherwise only what changed. The game built before stays until
+the new one is ready.
+macOS may ask to allow the new version once, as in step 2.
 
 
 What's in here
@@ -97,6 +112,8 @@ kit/lib, include    the prebuilt rest of the game: its runtime, the renderer,
 kit/bin, gpu, switch
                     the shader translator (shader_xlate, from Ryubing) and the
                     scripts that build shaders.pack from your game's shaders
+ios-kit             what an iPad app of the game is built from, with Xcode
+                    (README-ios.txt in it says how)
 (no compiler: Apple's, from its Command Line Tools, is used)
 kit/files.txt       every file this release holds: the launcher removes from
                     kit and LICENSES whatever it doesn't name (left by an

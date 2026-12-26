@@ -13,7 +13,7 @@
 game_defaults() {
     TITLE=; PACKAGE=; EXE=; BOOT=; BUILD_TITLE=; RELEASE=; PRODUCT=; DISC_VERSION=; STUDIO=
     TAG_PREFIX=v; VERSION_SED=; CHANGELOG=CHANGELOG.md
-    COMPILE_MEMORY_MB=1200; BUILD_SPACE_MB=2048; DATA_FOLDER=
+    COMPILE_MEMORY_MB=1200; BUILD_SPACE_MB=2048; CACHE_MB=4096; DATA_FOLDER=
     KIT_CMAKE_ARGS=; KIT_HEADERS=; EXTRA_LICENCES=; EXTRA_COMPONENTS=
     DEVELOPMENT=
     USAGE_EXIT=1; IDENTIFY_STANDIN_EXIT=2; IOS=1; IOS_SELFTEST_LINES=
@@ -44,7 +44,8 @@ fill() {
         export FILL_GAME="$game" FILL_TITLE="$TITLE" FILL_PACKAGE="$PACKAGE" FILL_EXE="$EXE" FILL_EXE_LINUX="${EXE%.exe}" \
                FILL_BOOT="$BOOT" FILL_BUILD_TITLE="$BUILD_TITLE" FILL_RELEASE="$RELEASE" FILL_STUDIO="$STUDIO" FILL_REPO="$REPO" \
                FILL_EXTRA_COMPONENTS="$EXTRA_COMPONENTS" FILL_DEVELOPMENT="$DEVELOPMENT" \
-               FILL_DATA_FOLDER="$DATA_FOLDER" FILL_PRODUCT="$PRODUCT" FILL_IOS="$IOS"
+               FILL_DATA_FOLDER="$DATA_FOLDER" FILL_PRODUCT="$PRODUCT" FILL_IOS="$IOS" \
+               FILL_VERSION="${version:-}" FILL_TAG="$TAG_PREFIX${version:-}" FILL_CHANGELOG="$CHANGELOG"
         awk '
         function stop(text) { printf "fill: %s:%d: %s\n", FILENAME, FNR, text > "/dev/stderr"; failed = 1; exit 1 }
         function known(name) { if (!(("FILL_" name) in ENVIRON)) stop("no value for @" name "@") }
@@ -94,7 +95,7 @@ dependency_source() (
 # The licences of what every download holds, by component, into <lic>
 # (LICENSES/, or the app's Contents/Resources/LICENSES):
 #   add_licences <lic> <build dir> <source root>
-# The project's own (LICENSE); SDL3, Dear ImGui, Vulkan-Headers and volk (the
+# The project's own (LICENSE, and the notices of what it took over); SDL3, Dear ImGui, Vulkan-Headers and volk (the
 # launcher's and the game's); AMD FidelityFX FSR 1 and SMAA (the picture;
 # MIT, as CMake fetched them into _deps/qilin_post); then the game's own
 # (game.conf's game_licences, which must make every EXTRA_LICENCES file).
@@ -104,12 +105,14 @@ add_licences() {
     mkdir -p "$lic/$PACKAGE" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk" \
              "$lic/AMD FidelityFX FSR 1" "$lic/AMD FidelityFX FSR 3" "$lic/SMAA"
     cp "$src/LICENSE" "$lic/$PACKAGE/LICENSE.txt"
+    cp "$src/THIRD-PARTY-NOTICES.md" "$lic/$PACKAGE/THIRD-PARTY-NOTICES.txt"  # what the runtime took over, whose licences ask for it
     sdl=$(dependency_source "$build" SDL3 sdl3-src)
     cp "$sdl/LICENSE.txt" "$lic/SDL3/"
     imgui=$(dependency_source "$build" IMGUI imgui-src)
     cp "$imgui/LICENSE.txt" "$lic/Dear ImGui/"
     headers=$(dependency_source "$build" VULKANHEADERS vulkanheaders-src)
-    cp "$headers/LICENSE.md" "$lic/Vulkan-Headers/" 2>/dev/null || cp "$headers/LICENSE"* "$lic/Vulkan-Headers/"
+    cp "$headers/LICENSE.md" "$lic/Vulkan-Headers/"
+    cp -R "$headers/LICENSES" "$lic/Vulkan-Headers/"  # (the texts themselves: LICENSE.md only names them)
     volk=$(dependency_source "$build" VOLK volk-src)
     cp "$volk/LICENSE.md" "$lic/volk/"
     cp "$build/_deps/qilin_post/fsr1/license.txt" "$lic/AMD FidelityFX FSR 1/LICENSE.txt"
@@ -137,14 +140,15 @@ write_game_txt() {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=%s\n' "$game" "$TITLE" "$2" "$BOOT"
         printf 'build=%s\nproduct=%s\ndisc_version=%s\nrelease=%s\n' "$BUILD_TITLE" "$PRODUCT" "$DISC_VERSION" "$RELEASE"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=%s\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$TAG_PREFIX" "$PACKAGE"
-        printf 'input=folder\ninput_noun=game files\n'
+        printf 'input=folder\ninput_noun=game folder\n'
         printf 'input_hint=Choose the extracted 1.3.0 build (exefs and romfs), its collection folder, or the folder holding your NSP files and console keys.\n'
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
         printf 'build_time=half an hour or more, longer on a slower PC or one busy with other work\n'
         game_steps
-        printf 'compile_memory_mb=%s\nbuild_space_mb=%s\ncache_mb=4096\nrun_args=--game {work}/game\n' "$COMPILE_MEMORY_MB" "$BUILD_SPACE_MB"
+        printf 'compile_memory_mb=%s\nbuild_space_mb=%s\ncache_mb=%s\nrun_args=--game {work}/game\n' "$COMPILE_MEMORY_MB" "$BUILD_SPACE_MB" "$CACHE_MB"
         if [ -n "$DATA_FOLDER" ]; then printf 'data_folder=%s\n' "$DATA_FOLDER"; fi
         printf 'ios=%s\n' "$IOS"
+        printf 'crash_report=1\n'
         printf 'compiler=%s\n' "$3"
         if [ -n "${4:-}" ]; then printf 'compiler_args=%s\n' "$4"; fi
     } | if [ "${GAME_TXT_CRLF:-0}" = 1 ]; then sed 's/$/\r/'; else cat; fi > "$1"

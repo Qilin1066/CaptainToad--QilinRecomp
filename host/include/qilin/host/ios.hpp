@@ -43,6 +43,10 @@ bool ask(const char* title, const char* text, const char* yes, const char* no);
 // For rt::on_fatal and die(): what stopped the game, shown before the app ends.
 void show_fatal(const char* message);
 
+// The folder stays out of the device's backup: Documents is backed up whole (to iCloud's 5 GB, by default), and the game's
+// files are gigabytes that the player has already. The saves, in the data folder, stay in it.
+void leave_out_of_backup(const std::filesystem::path& folder);
+
 // The main thread's stack is 1 MB on iOS, too little for the game (the
 // desktops give it 8 or 16 MB): runs body(arg) on a stack of `bytes` of its
 // own, still on the main thread (UIKit's and SDL's), and returns what it

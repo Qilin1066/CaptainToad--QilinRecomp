@@ -34,6 +34,8 @@ Building and installing
 1. Compile each lifted .cpp (qilin lift's output in work/gen, main's and
    sdk's, as for the Mac):
      xcrun --sdk iphoneos clang++ <cxxflags, $kit replaced> -c <file>.cpp -o <file>.o
+   Lift with --reach full (what qilin lift does unless told otherwise): a
+   game on the iPad that lacks a part of its code can't tell the Mac so.
 2. Put them in one static library:
      xcrun --sdk iphoneos libtool -static -o <work>/liblifted.a <the .o files>
 3. Copy $kit/xcode to a folder you can write to, <work>/xcode, and build:
@@ -69,6 +71,7 @@ On the iPad
 -----------
 Documents/qilin/@GAME@ is the game's data folder (settings, the saves) and log.txt, the log of the last start
 (the launch environment's QILIN_LOG=console keeps it on stderr instead).
-The game is played with a controller (MFi, Xbox, PlayStation); Back and
-Start together (or Esc on a keyboard) open the settings. It pauses when the
+The game is played with a controller (MFi, Xbox, PlayStation), or without
+one with the sticks and buttons drawn on the screen; Back and Start together
+(or Esc on a keyboard, or the button at the top) open the settings. It pauses when the
 app goes to the background.

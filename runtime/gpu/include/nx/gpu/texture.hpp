@@ -9,10 +9,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
 namespace nx::gpu {
+
+// How a caller that has threads shares the work of one texture: calls `part(first, last)` until [0, rows) is done, on
+// any threads at once, and returns after. The results are the same as without.
+using ShareRows = std::function<void(uint64_t rows, const std::function<void(uint64_t first, uint64_t last)>& part)>;
 
 inline constexpr uint32_t kGobWidth = 64, kGobHeight = 8, kGobSize = 512;
 
@@ -92,13 +97,14 @@ struct TextureLayout {
 };
 TextureLayout describe_texture(const TextureDesc& t);
 // Every level of every layer of `tiled` into `linear` (sized by the layout). Invalid layouts leave the output alone.
-bool deswizzle_texture(const TextureLayout& layout, std::span<const uint8_t> tiled, std::span<uint8_t> linear);
+bool deswizzle_texture(const TextureLayout& layout, std::span<const uint8_t> tiled, std::span<uint8_t> linear,
+                       const ShareRows& share = {});
 
 // ASTC LDR, 2D blocks of 4x4..12x12 texels: 16-byte blocks, rows of ceil(width / block_w), `slices` images one
 // after the other, into tightly packed RGBA8 (width * height * slices texels). sRGB formats decode endpoints the
 // sRGB way. Invalid blocks and texels with HDR endpoints become magenta. Returns the number of affected blocks.
 uint64_t decode_astc(std::span<const uint8_t> blocks, uint32_t width, uint32_t height, uint32_t slices,
-                     uint32_t block_w, uint32_t block_h, bool srgb, std::span<uint8_t> rgba);
+                     uint32_t block_w, uint32_t block_h, bool srgb, std::span<uint8_t> rgba, const ShareRows& share = {});
 // One block into block_w * block_h RGBA8 texels. False for an invalid or HDR block (written magenta).
 bool decode_astc_block(const uint8_t* block, uint32_t block_w, uint32_t block_h, bool srgb, uint8_t* rgba);
 
@@ -108,6 +114,6 @@ enum class BcFormat : uint8_t { bc1, bc1_alpha, bc2, bc3, bc4, bc4_signed, bc5, 
 uint32_t bc_block_bytes(BcFormat f);
 uint32_t bc_decoded_bytes(BcFormat f);  // 4, or 8 for BC6H
 bool decode_bc(BcFormat f, std::span<const uint8_t> blocks, uint32_t width, uint32_t height, uint32_t slices,
-               std::span<uint8_t> out);
+               std::span<uint8_t> out, const ShareRows& share = {});
 
 }  // namespace nx::gpu

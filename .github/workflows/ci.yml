@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -54,7 +55,7 @@ jobs:
       # disassembles (capstone) and compiles its differential test with zig (ziglang: the same zig on every runner,
       # the version the Linux downloads bundle, instead of whatever clang++ or g++ the image has).
       - name: Python test dependencies
-        run: python -m pip install pycryptodome lz4 capstone ziglang==0.17.1
+        run: python -m pip install --retries 8 pycryptodome lz4 capstone ziglang==0.17.1
       # Game files, keys and generated game code never reach the repository.
       - name: Check for game content and keys
         run: python tools/check_content.py
@@ -90,9 +91,14 @@ jobs:
           if [ -n "${{ matrix.cxx }}" ]; then
             args+=(-DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }})
           fi
-          bash tools/player-kit/try-again.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
+          bash tools/player-kit/try-again.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "${args[@]}"
       - name: Build
         run: cmake --build build --config Release --parallel ${{ matrix.jobs }}
+      # What only an iPad compiles, seen on every push: its own build is the Mac download's, an hour later.
+      - name: The iPad's sources
+        if: matrix.cc == 'clang-19'
+        run: python tools/check/other_system.py ipad --jobs 4
       - name: Test
         shell: bash
         env:
@@ -104,6 +110,23 @@ jobs:
           else
             ctest --test-dir build -C Release --output-on-failure
           fi
+      # The tests that draw once more under Khronos's validation layer, which names each use of Vulkan a driver may
+      # answer differently (a missing barrier, a wrong layout): lavapipe forgives most of them. Said, not failed: the
+      # distribution's layer is older than the headers and may not know all that is allowed since.
+      - name: Vulkan's own rules
+        if: matrix.sweep
+        shell: bash
+        run: |
+          sudo apt-get install -y -qq vulkan-validationlayers
+          VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_DEBUG_ACTION=VK_DBG_LAYER_ACTION_LOG_MSG \
+            VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
+            xvfb-run -a env QILIN_REQUIRE_GRAPHICS=1 ctest --test-dir build -C Release -V \
+            -R '^(qilin_vktest|toad_render_test|toad_order_test|toad_recording_test|toad_pipeline_test|toad_memory_test|toad_post_test|toad_work_test|toad_fsr3_scene_test)$' > validation.txt || true
+          { echo "### Vulkan validation"; echo '```'
+            grep -aoE '(VUID|SYNC|UNASSIGNED)-[A-Za-z0-9_-]+' validation.txt | sort | uniq -c | sort -rn | head -n 40
+            echo "$(grep -ac 'Validation Error' validation.txt || true) messages in all"
+            echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+          grep -aE 'Validation Error' validation.txt | cut -c1-400 | sort -u | head -n 5 | sed 's/^/::warning::/' || true
       - name: What failed
         if: failure()
         shell: bash
@@ -115,6 +138,9 @@ jobs:
               grep -hE '^ *FAIL|FAILED|^Error|Exception' build/Testing/Temporary/LastTest.log | head -n 40 || true
               echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Every name used somewhere exists
+        if: matrix.sweep
+        run: python3 tools/check/names.py
       # The lifter and the tools need the game to run; check they at least compile.
       - name: Python sources compile
         if: matrix.sweep
@@ -134,7 +160,7 @@ jobs:
           python-version: '3.12'
       - name: Install
         run: |
-          python -m pip install pycryptodome lz4 capstone ziglang==0.17.1
+          python -m pip install --retries 8 pycryptodome lz4 capstone ziglang==0.17.1
           sudo apt-get update -qq
           sudo apt-get install -y -qq g++-14 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \

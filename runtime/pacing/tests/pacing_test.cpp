@@ -229,6 +229,18 @@ void test_stepper_exact() {
     f.advance(0, c);
     check(f.advance(16'666'667, c).ticks == 4, "fast forward: four steps a frame at 60");
 
+    c.speed = 2;
+    f.reset();
+    f.advance(0, c);
+    check(f.advance(16'666'667, c).ticks == 2 && f.advance(200'000'000 / 3, c).ticks == 4, "at half that speed: two, and four at most");
+    c.speed = 9;
+    f.reset();
+    f.advance(0, c);
+    check(f.advance(16'666'667, c).ticks == 4, "never more than four times");
+    pc::Inputs in;
+    in.fast_forward = true, in.fast_speed = 3;
+    check(pc::step_config(in, false).speed == 3, "the speed chosen reaches the steps");
+
     // No grid (unlocked): each frame's own time.
     pc::Stepper u;
     pc::StepConfig uc;
@@ -263,7 +275,7 @@ void test_stepper_exact() {
     const pc::StepConfig slow_fixed{{1, 100'000'000}, true, true};
     slow_grid.advance(0, slow_fixed);
     const auto slow = slow_grid.advance(0, slow_fixed);
-    check(slow.ticks == pc::Stepper::kMaxFastTicks && slow.alpha == 0 &&
+    check(slow.ticks == 2 * pc::Stepper::kFastForward && slow.alpha == 0 &&
               slow_grid.dropped_ns() == UINT64_MAX / 60,
           "fast-forward caps extreme replay steps while retaining their exact fractional phase");
 }
@@ -515,7 +527,250 @@ static void test_catch_up() {
     check(run(c, now, 16'666'667, 60, most) == 60, "catch up: nothing of it is made up for later");
 }
 
+// What runs while the game stands still.
+void test_rest() {
+    check(pc::precise_ticks({60, 1}) && pc::precise_ticks({240, 1}), "rest: playing, a tick is waited for to the microsecond");
+    check(!pc::precise_ticks({1000, 1}), "rest: not unlocked's");
+    pc::rest(true);
+    check(!pc::precise_ticks({60, 1}), "rest: standing still, slept to alone");
+    pc::rest(false);
+    check(pc::precise_ticks({60, 1}), "rest: playing again");
+
+    check(pc::main_wait_us(false, false, false, 0) == 1000 && pc::main_wait_us(false, true, true, 0) == 1000,
+          "rest: a game that hasn't stopped yet has its main thread at hand");
+    check(pc::main_wait_us(true, false, false, 0) == 16'000, "rest: stopped, a picture's length");
+    check(pc::main_wait_us(true, true, true, 5'000'000) == 16'000, "rest: away, the open menu draws nothing");
+    check(pc::main_wait_us(true, false, true, 16'000'000) == 15'000, "rest: the menu, until shortly before its picture");
+    check(pc::main_wait_us(true, false, true, 1'500'000) == 1000 && pc::main_wait_us(true, false, true, -3'000'000) == 1000,
+          "rest: the menu's picture is due");
+    // The menu's pictures as the main loop makes them, looks at the controls counted: sixty a second, and few looks.
+    int64_t now = 0, next = 0;
+    int looks = 0, pictures = 0;
+    for (; now < 1'000'000'000; ++looks) {
+        now += int64_t(pc::main_wait_us(true, false, true, next - now)) * 1000;
+        if (now >= next) next = now + 16'000'000, ++pictures;
+    }
+    check(pictures >= 58 && looks <= 2 * pictures + 2, "rest: the menu keeps its pictures with two looks each");
+}
+
+void test_sleep_slack() {
+    pc::SleepSlack s(500'000);
+    check(s.ns() == 500'000, "sleep slack: careful at first");
+    for (int k = 0; k < 600; ++k) s.woke(60'000);
+    check(s.ns() > 80'000 && s.ns() < 110'000, "sleep slack: a timer 60 us late is spun for some 95 us");
+    s.woke(300'000);
+    check(s.ns() == 395'000, "sleep slack: a later one counts at once");
+    s.woke(20'000'000);
+    check(s.ns() == 500'000, "sleep slack: a thread held up doesn't stretch it");
+    for (int k = 0; k < 2000; ++k) s.woke(0);
+    check(s.ns() == 80'000, "sleep slack: a little is always left");
+
+    // On this computer's own clock: never early, and hardly ever late.
+    const uint64_t start = pc::now_ns();
+    bool early = false;
+    int late = 0;
+    for (uint64_t k = 1; k <= 60; ++k) {
+        const uint64_t want = start + k * 5'000'000;
+        pc::sleep_until(want);
+        const uint64_t now = pc::now_ns();
+        early = early || now < want;
+        late += now > want + 1'000'000;
+    }
+    check(!early, "sleep until: never early");
+    std::printf("sleep until: %d of 60 waits more than a millisecond late\n", late);  // (a busy machine's own doing)
+}
+
+constexpr uint64_t kPeriod = 16'666'667;
+// A game whose frames take `work` ns each: begun as late as they can be, and none late by it for long.
+struct LateFrames {
+    pc::LateStart late;
+    uint64_t flip = 1'000'000'000;
+    int missed = 0;
+    bool within = true;  // each start in its own period
+    void frames(int n, auto&& work) {
+        for (int k = 0; k < n; ++k) {
+            const uint64_t start = late.next(flip, kPeriod);
+            within = within && start >= flip && start - flip == late.delay_ns() && start - flip < kPeriod;
+            const uint64_t due = flip + kPeriod, done = start + work(k);
+            const uint64_t handed = start + work(k) / 2;
+            flip = handed > due ? handed : due;
+            late.handed(flip, handed);
+            late.ready(flip, done);
+            missed += done > due;
+        }
+    }
+};
+void test_late_start() {
+    LateFrames r;
+    r.frames(127, [](int) { return 3 * kMs; });
+    check(r.late.delay_ns() == 0, "late start: nothing before enough frames were seen");
+    uint64_t before = 0;
+    bool slow = true;
+    for (int k = 0; k < 400; ++k) {
+        r.frames(1, [](int) { return 3 * kMs; });
+        slow = slow && r.late.delay_ns() <= before + kPeriod / 256;
+        before = r.late.delay_ns();
+    }
+    check(slow && before > 10 * kMs && before < 11 * kMs, "late start: a little more with each frame, up to what is left over");
+    check(!r.missed, "late start: no frame late");
+    // One slow frame: late by the delay. None for two seconds, and the next rest is longer.
+    r.frames(1, [](int) { return 9 * kMs; });
+    check(r.missed == 1, "late start: a frame it didn't foresee");
+    r.frames(1, [](int) { return 3 * kMs; });
+    check(r.late.delay_ns() == 0, "late start: gives way at once");
+    r.frames(118, [](int) { return 3 * kMs; });
+    check(r.late.delay_ns() == 0, "late start: rests");
+    r.frames(400, [](int) { return 3 * kMs; });
+    check(r.late.delay_ns() > 10 * kMs, "late start: and comes back");
+    r.frames(1, [](int) { return 9 * kMs; });
+    r.frames(200, [](int) { return 3 * kMs; });
+    check(r.missed == 2 && r.late.delay_ns() == 0, "late start: rests longer the second time");
+    r.frames(400, [](int) { return 3 * kMs; });
+    check(r.late.delay_ns() > 10 * kMs, "late start: comes back again");
+    // A loading screen's frame, late whatever it does: not held against it.
+    r.frames(1, [](int) { return 80 * kMs; });
+    r.frames(130, [](int) { return 3 * kMs; });
+    check(r.late.delay_ns() > 0, "late start: a frame late by itself is soon forgotten");
+    // Frames that fill their time, or more: none at all, and none late by it.
+    LateFrames full;
+    full.frames(600, [](int k) { return (k % 3 ? 14 : 15) * kMs; });
+    check(!full.missed && full.late.delay_ns() == 0, "late start: no time to spare, no delay");
+    // Uneven frames, now and then one much longer: never more than a few late in ten minutes.
+    LateFrames uneven;
+    uint32_t dice = 1;
+    uneven.frames(36'000, [&](int k) {
+        dice = dice * 1'664'525 + 1'013'904'223;
+        return 3 * kMs + (dice >> 16) % (2 * kMs) + (k % 997 == 996 ? 9 * kMs : 0);
+    });
+    check(uneven.missed >= 1 && uneven.missed <= 16, "late start: a frame that keeps coming late makes it rest longer and longer");
+    check(r.within && full.within && uneven.within, "late start: each start within its period");
+    // Another rate: judged anew.
+    r.late.next(r.flip, kPeriod / 2);
+    check(r.late.delay_ns() == 0, "late start: another rate starts from nothing");
+}
+
+// Only where a picture is kept until its flip.
+void test_late_start_where() {
+    const auto delayed = [](bool vsync, bool variable) {
+        pc::set_display({60, 1}, vsync, variable);
+        pc::set_late_start(true);
+        bool any = false;
+        bool known = true;
+        // (Nothing here waits: each frame is said to be done a millisecond after its start.)
+        for (int k = 0; k < 300; ++k) {
+            const uint64_t flip = pc::schedule_present(), start = pc::next_start(flip);
+            any |= start != flip;
+            known &= pc::start_delay_ns() == start - flip;
+            const uint64_t next = pc::schedule_present();
+            pc::frame_ready(next, start + kMs);
+            known &= pc::next_start(next) >= next;
+        }
+        check(known, "late start: the steps' clock knows");
+        pc::set_late_start(false);
+        const uint64_t flip = pc::schedule_present();
+        check(pc::next_start(flip) == flip && !pc::start_delay_ns(), "late start: off");
+        return any;
+    };
+    check(delayed(false, false), "late start: with vsync off");
+    check(delayed(true, true), "late start: with a variable refresh");
+    check(!delayed(true, false), "late start: not with a fixed vsync");
+    pc::set_display({0, 0}, true, false);
+}
+
+// The game's 60 at the display's own rate, where the player chose it.
+void test_follow_display() {
+    const auto inputs = [](Rate display, int cap = 60) {
+        pc::Inputs in;
+        in.display = display, in.follow_display = true, in.frame_rate = cap;
+        return in;
+    };
+    const Rate own{60, 1};
+    check(pc::followed_rate(inputs({60000, 1001})) == Rate{60000, 1001}, "follow: 59.94 Hz");
+    check(pc::followed_rate(inputs({60, 1})) == own, "follow: 60 Hz");
+    check(pc::followed_rate(inputs({6005, 100})) == Rate{1201, 20}, "follow: 60.05 Hz");
+    check(pc::followed_rate(inputs({603, 10})) == Rate{603, 10}, "follow: 60.3 Hz, the most");
+    check(pc::followed_rate(inputs({60301, 1000})) == own, "follow: not beyond it");
+    check(pc::followed_rate(inputs({597, 10})) == Rate{597, 10}, "follow: 59.7 Hz, the least");
+    check(pc::followed_rate(inputs({59699, 1000})) == own, "follow: not below it");
+    for (const uint32_t k : {2u, 3u, 4u})
+        check(pc::followed_rate(inputs({60050 * k, 1000})) == Rate{1201, 20}, "follow: a multiple of it");
+    for (const Rate display : {Rate{144, 1}, Rate{143856, 1000}, Rate{75, 1}, Rate{165, 1}, Rate{50, 1}, Rate{0, 0}})
+        check(pc::followed_rate(inputs(display)) == own, "follow: another refresh changes nothing");
+
+    // Off, without vsync, with a variable refresh, in a replay: as it was, whatever the display.
+    for (const Rate display : {Rate{60000, 1001}, Rate{6005, 100}, Rate{603, 10}, Rate{12010, 100}, Rate{144, 1}}) {
+        for (const int cap : {30, 60, 120, 144, 240, pc::kUnlockedFps}) {
+            for (int how = 0; how < 4; ++how) {
+                pc::Inputs in = inputs(display, cap), was = in;
+                was.follow_display = false;
+                if (how == 0) in.follow_display = false;
+                if (how == 1) in.host_vsync = was.host_vsync = false;
+                if (how == 2) in.variable_refresh = was.variable_refresh = true;
+                const pc::StepConfig a = pc::step_config(in, how == 3), b = pc::step_config(was, how == 3);
+                check(a.grid == b.grid && a.steps == own && b.steps == own, "follow: not then (steps)");
+                if (how != 3) check(pc::guest_rate(in) == pc::guest_rate(was), "follow: not then (rate)");
+            }
+        }
+    }
+    pc::set_display({6005, 100}, true, false);
+    pc::set_follow_display(true);
+    check(within(pc::followed_speed(), 60.05 / 60, 1e-9), "follow: the sound's speed");
+    pc::set_fixed_time(true);
+    check(pc::followed_speed() == 1.0 && pc::guest_rate(pc::inputs()) == own, "follow: never in a replay");
+    pc::set_fixed_time(false);
+    pc::set_display({144, 1}, true, false);
+    check(pc::followed_speed() == 1.0, "follow: moved to a display of 144 Hz");
+    pc::set_follow_display(false);
+    pc::set_display({0, 0}, true, false);
+
+    // Each display shows a new picture at each refresh, and the game makes as many steps.
+    for (const Rate display : {Rate{60000, 1001}, Rate{60, 1}, Rate{6005, 100}, Rate{603, 10}, Rate{12010, 100}}) {
+        for (const int cap : {30, 60, 120}) {
+            Sim sim;
+            sim.in = inputs(display, cap);
+            sim.host = {display, false};
+            sim.wait = Wait::present_flip;
+            sim.work_min = 1 * kMs, sim.work_max = 3 * kMs;
+            const Result r = run(sim);
+            const double hz = pc::followed_rate(sim.in).hz();
+            const std::string name = "follow: " + hz_text(sim.host) + ", cap " + cap_text(cap) + ": ";
+            check(within(double(r.steps) / sim.seconds, hz, 0.05), name + "the game at the display's rate");
+            check(within(double(r.frames) / sim.seconds, std::min(display.hz(), hz * cap / 60), 0.05), name + "a picture for each refresh");
+            // Settled, every frame has the same share of steps.
+            bool even = true;
+            const size_t each = cap == 120 && display.hz() > 100 ? 2 : 1;
+            for (size_t k = r.plan.size() / 4; k + 2 * each < r.plan.size(); ++k) {
+                int a = 0, b = 0;
+                for (size_t n = 0; n < each; ++n) a += r.plan[k + n].ticks, b += r.plan[k + each + n].ticks;
+                even &= a == b;
+            }
+            check(even, name + "no frame with a step more or less");
+        }
+    }
+
+    // Moved to another display and back while playing: the flips go on from the last one, a period apart.
+    pc::PresentPacer pacer;
+    pc::CatchUp steps;
+    uint64_t t = kSec, last = 0;
+    bool smooth = true;
+    int total = 0;
+    for (int k = 0; k < 1800; ++k) {
+        const pc::Inputs in = inputs(k / 600 == 1 ? Rate{144, 1} : Rate{603, 10});
+        const uint64_t flip = pacer.schedule(t + 2 * kMs, in);
+        if (last) smooth &= flip - last >= 16'500'000 && flip - last <= 16'700'000;
+        last = t = flip;
+        total += steps.advance(t, pc::step_config(in, false).grid);
+    }
+    check(smooth, "follow: no jump as the display changes");
+    check(total == 1800, "follow: a step a frame all along");
+}
+
 int main() {
+    test_follow_display();
+    test_late_start();
+    test_late_start_where();
+    test_sleep_slack();
+    test_rest();
     test_ticker();
     test_vsync_clock();
     test_present_pacer();

@@ -3,6 +3,7 @@
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -48,7 +49,17 @@ std::filesystem::path move_old_folder(const std::filesystem::path& before, const
 // If the folder can't be locked at all
 // (a file system without locks), says so on stderr and returns true: the lock guards, it never
 // stops the game on its own account. (From Mario Kart: Double Dash!! and Billy Hatcher.)
-bool lock_user_folder(unsigned wait_ms);
+// `obstructed`: whether it was the latter.
+bool lock_user_folder(unsigned wait_ms, bool* obstructed = nullptr);
+// Whether the saves can be kept in a folder: tried, with a small file in it, which goes again. `why`: the system's
+// words where it can't be written; `left`: the bytes free there where that is under `need` (which a full disk is told by).
+struct FolderTrouble {
+    bool refused = false, nearly_full = false;
+    std::string why;
+    std::uintmax_t left = 0;
+    explicit operator bool() const { return refused || nearly_full; }
+};
+FolderTrouble folder_trouble(const std::filesystem::path& folder, std::uintmax_t need);
 // Lets go of it, for the program started again in its place (restart.cpp on Windows, where the
 // new process starts before this one ends).
 void unlock_user_folder();

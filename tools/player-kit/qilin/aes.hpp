@@ -21,6 +21,8 @@ public:
     // ECB over whole blocks (data.size() a multiple of 16), in place.
     void encrypt_ecb(std::span<uint8_t> data) const;
     void decrypt_ecb(std::span<uint8_t> data) const;
+    // The eleven round keys as bytes, for the processor's own instructions.
+    void round_keys(std::span<uint8_t, 176> out) const;
 
 private:
     std::array<uint32_t, 44> enc_{};
@@ -33,6 +35,8 @@ Block ctr_counter(std::span<const uint8_t, 8> upper, uint64_t offset);
 // AES-CTR in place from `counter` (a 128-bit big-endian number that goes up
 // by one each block). data.size() need not be a multiple of 16.
 void ctr_crypt(const Aes128& aes, Block counter, std::span<uint8_t> data);
+// The same by tables alone: what ctr_crypt does on a processor without AES instructions (and the test's comparison).
+void ctr_crypt_tables(const Aes128& aes, Block counter, std::span<uint8_t> data);
 
 // AES-128-XTS with the sector number as a big-endian tweak, in place, over
 // whole sectors from `first_sector` (key: data key, then tweak key).

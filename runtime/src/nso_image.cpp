@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -33,6 +34,8 @@ bool parse_header(std::span<const uint8_t> file, Header& out) {
         s.size = u32(file, 0x18 + 0x10 * size_t(k));
         s.compressed_size = u32(file, 0x60 + 4 * size_t(k));
         s.compressed = (flags >> k) & 1;
+        s.hashed = (flags >> (3 + k)) & 1;
+        std::memcpy(s.hash.data(), file.data() + 0xA0 + 0x20 * size_t(k), s.hash.size());
     }
     out.bss_size = u32(file, 0x3C);
     return true;

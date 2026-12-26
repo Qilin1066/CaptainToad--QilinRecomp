@@ -15,6 +15,38 @@
 
 namespace nx {
 
+namespace {
+constexpr const char* kReach = ". Is its drive connected, and may you read the folder?";
+
+bool holds_game_folders(const std::filesystem::path& folder) {
+    std::error_code ec;
+    for (const char* name : {"ObjectData", "StageData", "SystemData"})
+        if (std::filesystem::is_directory(folder / name, ec)) return true;
+    return false;
+}
+
+// A layout.txt written by hand often names the folder an extractor made, with the RomFS one deeper ("romfs" in it): that
+// one, then.
+std::string contents_of(const std::string& named) {
+    const std::filesystem::path folder = qilin::native_path(named);
+    if (!holds_game_folders(folder) && holds_game_folders(folder / "romfs")) return qilin::utf8_path(folder / "romfs");
+    return named;
+}
+}  // namespace
+
+std::string romfs_problem(const std::string& romfs) {
+    std::string missing;
+    std::error_code ec;
+    const std::filesystem::path plain = qilin::plain_path(qilin::native_path(romfs));
+    for (const char* name : {"EffectData", "FontData", "LayoutData", "LocalizedData", "ObjectData", "ShaderData", "SoundData", "StageData", "SystemData"}) {
+        const std::filesystem::path folder = qilin::native_path(romfs) / name;
+        std::filesystem::directory_iterator it(folder, ec);
+        if (ec || it == std::filesystem::directory_iterator{}) missing += (missing.empty() ? "" : ", ") + std::string(name);
+    }
+    if (missing.empty()) return {};
+    return "the game's files in " + qilin::utf8_path(plain) + " are not complete (missing or empty: " + missing + "): extract or copy them again";
+}
+
 std::string read_layout(const std::string& game_dir, Process& out) {
     namespace fs = std::filesystem;
     if (game_dir.empty() || game_dir.find('\0') != std::string::npos) return "invalid game folder for layout.txt";
@@ -30,7 +62,7 @@ std::string read_layout(const std::string& game_dir, Process& out) {
     const fs::path file = dir / "layout.txt";
     const auto status = fs::status(file, ec);
     if (ec && ec != std::errc::no_such_file_or_directory)
-        return "couldn't inspect layout.txt in " + game_dir + ": " + ec.message();
+        return "couldn't inspect layout.txt in " + game_dir + ": " + ec.message() + kReach;
     if (!fs::exists(status))
         return "no layout.txt in " + game_dir +
                ": give --game the folder qilin extract wrote, or one with a layout.txt naming the extracted exefs and "
@@ -44,7 +76,7 @@ std::string read_layout(const std::string& game_dir, Process& out) {
         fs::path path = qilin::native_path(value);
         if (path.has_root_path() && !path.is_absolute())
             throw std::invalid_argument("use a full absolute path or a path relative to the game folder");
-        return qilin::utf8_path(path.is_absolute() ? path : dir / path);
+        return qilin::utf8_path((path.is_absolute() ? path : dir / path).make_preferred());  // (after \\?\ a / is no separator)
     };
     const auto error = qilin::rt::layout_fields(text, [&](std::string_view key, std::string_view value,
                                                          std::optional<uint64_t> id) -> std::string {
@@ -74,27 +106,33 @@ std::string read_layout(const std::string& game_dir, Process& out) {
     const fs::path exefs = qilin::native_path(parsed.exefs);
     const bool found_exefs = fs::is_directory(exefs, ec);
     if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory)
-        return "couldn't inspect ExeFS in " + parsed.exefs + ": " + ec.message();
+        return "couldn't inspect ExeFS in " + parsed.exefs + ": " + ec.message() + kReach;
     if (!found_exefs)
-        return "no folder " + parsed.exefs + " (layout.txt's exefs): use the folder containing main and sdk";
+        return "no folder " + parsed.exefs + " (layout.txt's exefs): use the folder containing main and sdk, and connect the drive if it is on another";
     for (const char* module : {"main", "sdk"}) {
         const bool found = fs::is_regular_file(exefs / module, ec);
         if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory)
-            return "couldn't inspect " + std::string(module) + " in " + parsed.exefs + ": " + ec.message();
+            return "couldn't inspect " + std::string(module) + " in " + parsed.exefs + ": " + ec.message() + kReach;
         if (!found)
             return "no " + std::string(module) + " in " + parsed.exefs +
                    " (layout.txt's exefs): extract the 1.3.0 update's exefs there (README, \"Game files\")";
     }
     const bool found_romfs = fs::is_directory(qilin::native_path(parsed.romfs), ec);
     if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory)
-        return "couldn't inspect RomFS in " + parsed.romfs + ": " + ec.message();
+        return "couldn't inspect RomFS in " + parsed.romfs + ": " + ec.message() + kReach;
     if (!found_romfs)
-        return "no folder " + parsed.romfs + " (layout.txt's romfs): extract the 1.3.0 update's RomFS there (README)";
+        return "no folder " + parsed.romfs + " (layout.txt's romfs): extract the 1.3.0 update's RomFS there (README), and connect the drive if it is on "
+               "another";
     out.game = qilin::utf8_path(dir);
     out.exefs = std::move(parsed.exefs);
-    out.romfs = std::move(parsed.romfs);
+    // (Windows: a file in them may lie past what it opens otherwise. The names in the RomFS have up to 61 characters.)
+    const auto deep = [](const std::string& folder) {
+        return qilin::utf8_path(qilin::deep_path(qilin::native_path(contents_of(folder)), 72));
+    };
+    out.romfs = deep(parsed.romfs);
     out.shaders = std::move(parsed.shaders);
     out.aoc = std::move(parsed.aoc);
+    for (auto& [id, folder] : out.aoc) folder = deep(folder);
     return "";
 }
 

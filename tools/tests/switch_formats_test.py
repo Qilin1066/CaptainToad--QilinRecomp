@@ -3,6 +3,8 @@
 and the lifter (recomp/emit.py) on one encoding of every instruction form the game's main and sdk use.
 
 Exit 0 when every check passes. The lifter part needs capstone."""
+import hashlib
+import io
 import os
 import struct
 import sys
@@ -40,6 +42,27 @@ def test_pfs0():
     check(img[es[1].offset:es[1].offset + es[1].size] == b'npdm', 'PFS0 data offset')
 
 
+def test_card_image():
+    """A cartridge image's secure partition, with and without the card's key area in front."""
+    import nsp
+
+    def hfs0(files):
+        names = entries = data = b''
+        for name, blob in files:
+            entries += struct.pack('<QQI', len(data), len(blob), len(names)) + b'\0' * 0x2C
+            names += name.encode() + b'\0'
+            data += blob
+        return b'HFS0' + struct.pack('<III', len(files), len(names), 0) + entries + names + data
+    card = bytearray(0xF000)
+    card[0x100:0x104] = b'HEAD'
+    struct.pack_into('<Q', card, 0x130, 0xF000)
+    card += hfs0([('normal', hfs0([])), ('secure', hfs0([('a.nca', b'one'), ('b.cnmt.nca', b'two2')]))])
+    for img in (bytes(card), b'\0' * 0x1000 + bytes(card)):
+        es = nsp.container_entries(lambda o, n, img=img: img[o:o + n])
+        check([(e.name, img[e.offset:e.offset + e.size]) for e in es] == [('a.nca', b'one'), ('b.cnmt.nca', b'two2')],
+              'nsp.py: the files of a cartridge image')
+
+
 def make_romfs():
     # Root with file "a.txt" and directory "d" holding "b.bin".
     dirs = bytearray()
@@ -58,6 +81,38 @@ def make_romfs():
     img = bytearray(hdr) + dirs + files
     img += b'\0' * (data_off - len(img)) + data
     return bytes(img)
+
+
+def test_content_records():
+    """What a content meta says of the NSP's files, and a file held against it."""
+    import nsp
+    nca = bytes(range(256)) * 3
+    record = hashlib.sha256(nca).digest() + bytes(16) + len(nca).to_bytes(6, 'little') + bytes([1, 0])
+    unsaid = bytes(32) + bytes(16) + (512).to_bytes(6, 'little') + bytes([3, 0])
+    cnmt = bytearray(0x20) + bytes(0x10) + record + unsaid
+    struct.pack_into('<QIBBHH', cnmt, 0, 0x01009BF0072D4000, 196608, 0x81, 0, 0x10, 2)
+    check(nsp.content_records(bytes(cnmt)) == [(hashlib.sha256(nca).digest(), len(nca))], 'cnmt: the contents with a hash')
+    try:
+        nsp.content_records(bytes(cnmt[:-1]))
+        check(False, 'cnmt: cut short')
+    except ValueError:
+        pass
+
+    def held(data):
+        """An NSP of the meta (plain, its PFS0 without a hash table) and one NCA of `data`."""
+        pfs = make_pfs0([('x.cnmt', bytes(cnmt))])
+        header = bytearray(0x200)
+        struct.pack_into('<QQ', header, 0x40, 0, len(pfs))
+        f = io.BytesIO(pfs + data)
+        meta = nsp.Nca(f, 0, len(pfs), b'', 1, 0, 0, b'', None)
+        meta.sections.append(nsp.Section(0, 0, len(pfs), 1, 2, 1, bytes(header)))
+        file = nsp.Nca(f, len(pfs), len(data), b'', 0, 0, 0, b'', None)
+        whole = nsp.Nsp.__new__(nsp.Nsp)
+        whole.ncas = [('m.cnmt.nca', meta), ('p.nca', file)]
+        return whole.intact(file)
+    check(held(nca) is True, 'intact: as dumped')
+    check(held(nca[:-1] + b'!') is False, 'intact: one byte changed')
+    check(held(nca + b'!') is None, 'intact: a size the record names nothing of')
 
 
 def test_romfs():
@@ -429,7 +484,7 @@ FORMS = [
 
 def test_nsp_input_errors():
     """nsp.py on what a player may give it: a key file with a BOM keeps its first key; a common ticket's title key is
-    found after an RSA-4096 signature and a personalized one's isn't taken; an XCI or a cut-short file is one line."""
+    found after an RSA-4096 signature and a personalized one's isn't taken; another kind of file or a cut-short one is one line."""
     import subprocess
     import tempfile
     import nsp
@@ -460,7 +515,7 @@ def test_nsp_input_errors():
             nsp.open_nca = real_open
         check(seen == {b'\x01' * 16: b'\xAA' * 16},
               f'nsp.py: the common RSA-4096 ticket\'s key, not the personalized one\'s: {seen}')
-        for name, blob, want in (('cart.xci', b'HEAD' + b'\0' * 60, 'not an NSP file'),
+        for name, blob, want in (('compressed.nsz', b'\0' * 64, 'not an NSP or XCI file'),
                                  ('cut.nsp', make_pfs0([('x.nca', b'\0' * 0x100)]), 'incomplete')):
             bad = os.path.join(tmp, name)
             with open(bad, 'wb') as f:
@@ -490,7 +545,7 @@ def test_lifter():
     print(f'lifter: {e.handled} of {len(FORMS)} instruction forms emitted')
 
 
-for t in (test_pfs0, test_romfs, test_romfs_hostile_names, test_lz4, test_xts_roundtrip, test_nsp_input_errors, test_lifter):
+for t in (test_pfs0, test_card_image, test_content_records, test_romfs, test_romfs_hostile_names, test_lz4, test_xts_roundtrip, test_nsp_input_errors, test_lifter):
     t()
 print('ok' if not failures else f'{len(failures)} failed')
 sys.exit(1 if failures else 0)

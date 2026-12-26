@@ -3,8 +3,7 @@
 // game's frame buffer after the renderer has copied it out for presenting and before the display shows it
 // (qilin::host::Display::present_image).
 //
-//   - FXAA, the frame's edges smoothed at its own size: over the whole frame at present, or in place on a colour
-//     target at a point in the replay (fxaa_in_place: before the layouts are drawn, for 3D-only anti-aliasing).
+//   - FXAA, the frame's edges smoothed at its own size: over the whole frame at present.
 //   - A downscale in linear light with a box (area) filter, where the frame buffer is larger than the picture is
 //     shown: each shown pixel is the exact average of the frame buffer pixels it covers, so an internal resolution
 //     above the window's is supersampling, not the aliasing of a bilinear tap.
@@ -23,13 +22,10 @@
 
 namespace nx::post {
 
-// The settings' [display] anti_aliasing, aa_ui, anisotropic_filtering and area_downscale (nx::settings).
+// The settings' [display] anti_aliasing, anisotropic_filtering and area_downscale (nx::settings).
 enum class AntiAliasing : uint8_t { off, fxaa, smaa };  // smaa: the display's (qilin::host::Picture::smaa)
 struct Options {
     AntiAliasing anti_aliasing = AntiAliasing::off;
-    // Anti-aliasing over the interface too (the whole frame); false: the 3D scene only, where the replay marks where
-    // the layouts start (until it does, the whole frame).
-    bool aa_ui = false;
     // Anisotropic filtering of the game's mipmapped textures: 0 the game's own, else 2, 4, 8 or 16 (the renderer's
     // sampler creation; clamped to the device's limit there).
     unsigned anisotropic_filtering = 0;
@@ -37,9 +33,6 @@ struct Options {
     bool operator==(const Options&) const = default;
 };
 
-// Where FXAA runs this frame. `marked`: the replay marks where the layouts start (and calls fxaa_in_place there).
-enum class FxaaAt : uint8_t { none, present, marker };
-FxaaAt fxaa_at(const Options& o, bool marked);
 // The anisotropy the renderer's samplers get with these options: 1 (the game's own) or 2..16.
 float anisotropy_of(const Options& o);
 
@@ -74,9 +67,6 @@ public:
     // second process() after this one (the display keeps the last one shown). `src` is left in TRANSFER_SRC_OPTIMAL.
     // Replacing existing output images waits for the GPU once.
     Frame process(VkCommandBuffer cmd, const Frame& src, Size shown, bool fxaa, bool downscale);
-    // FXAA in place on a colour target (colour attachment and transfer source and destination usage, single
-    // sampled), in `layout` before and after: copied aside, then drawn back over itself.
-    void fxaa_in_place(VkCommandBuffer cmd, const Frame& target, VkImageLayout layout);
     // Drop descriptors before destroying a source view, after submitted work using it has completed.
     void forget(VkImageView view);
 
@@ -105,6 +95,7 @@ private:
     // False where the graphics memory for it can't be had: the picture is shown without that pass then.
     bool make_target(Target& target, Size size, VkFormat format, VkImageUsageFlags usage);
     void destroy_target(Target& t);
+    void drop_unused(unsigned& unused, bool used, Target Slot::* target);
     VkDescriptorPool make_pool();
     Descriptor allocate_set(VkImageView view);
     void free_set(Descriptor& descriptor);
@@ -122,8 +113,10 @@ private:
     std::map<VkFormat, VkFormat> outputs_;            // source format -> ours
     Slot slots_[2];
     uint32_t next_ = 0;
-    Target scratch_;  // fxaa_in_place's copy
-    uint64_t too_big_ = UINT64_MAX;  // pixels: images this large or larger could not be had, and aren't asked for again
+    uint64_t too_big_ = UINT64_MAX;  // pixels: images this large or larger could not be had
+    static constexpr unsigned kRetryFrames = 1800;
+    unsigned until_retry_ = 0;               // frames until they are asked for again (another program may have ended)
+    unsigned fxaa_unused_ = 0, area_unused_ = 0;  // frames in a row without the pass
 };
 
 }  // namespace nx::post

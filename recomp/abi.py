@@ -33,7 +33,7 @@ FLAG_WRITERS = frozenset({
     "fcmpe", "fccmp", "fccmpe"})
 # Destinations that are also read (insert, accumulate).
 READS_DEST = frozenset({
-    "movk", "bfi", "bfxil", "bfm", "ins", "fmla", "fmls", "mla", "mls", "bsl", "bit", "bif", "umlal", "umlal2",
+    "movk", "bfi", "bfc", "bfxil", "bfm", "ins", "fmla", "fmls", "mla", "mls", "bsl", "bit", "bif", "umlal", "umlal2",
     "smlal", "smlal2", "umlsl", "umlsl2", "smlsl", "smlsl2", "sadalp", "uadalp", "ssra", "usra", "srsra", "ursra",
     "sri", "sli", "tbx", "xtn2", "shrn2", "rshrn2", "sqxtn2", "sqxtun2", "uqxtn2", "sqshrn2", "sqrshrn2",
     "sqshrun2", "sqrshrun2", "fcvtn2", "cas", "casa", "casl", "casal", "casb", "cash", "casab", "casah", "caslb",
@@ -99,7 +99,8 @@ def _access(mn, op):
         return reads, writes, saves
     dest = _regs(ops[0])
     writes.update(dest)
-    if mn in READS_DEST or "[" in ops[0]:
+    # (orr v0.4s, #1 and bic v0.4s, #1 change the register they name; with registers they write another.)
+    if mn in READS_DEST or "[" in ops[0] or (mn in ("orr", "bic") and len(ops) > 1 and ops[0][0] == "v" and ops[1][0] == "#"):
         reads.update(dest)
     for o in ops[1:]:
         reads.update(_regs(o))
@@ -122,6 +123,7 @@ class AbiSummary:
 
     def __init__(self, info):
         self.info = info
+        self.live = None  # recomp.liveness.Liveness, for live_calls
 
     def livein(self, t, cls):
         fa = self.info.get(t)

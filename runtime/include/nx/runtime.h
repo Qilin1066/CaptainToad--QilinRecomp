@@ -99,7 +99,12 @@ bool memory_try_init(char* problem, size_t size);
 // anything of note (Windows: the program moved by Mandatory ASLR), for the log.
 std::string memory_summary();
 bool commit(uint64_t addr, uint64_t size);   // make [addr, addr+size) read/write
+// For a stop's last words: the advice when the system has refused memory in this run ("" when it hasn't). What stops
+// the game then is only what tripped over it.
+const char* out_of_memory_advice();
 void decommit(uint64_t addr, uint64_t size);
+// Called before memory is given back, on the thread that does (the renderer's reading ahead). Set before the game starts.
+void on_decommit(void (*leaving)(uint64_t addr, uint64_t size));
 uint64_t kernel_alloc(uint64_t size, uint64_t align = 0x1000);  // from the kernel region
 uint64_t kernel_region_used();                                  // bytes kernel_alloc has handed out
 
@@ -131,8 +136,12 @@ struct LoadedModule {
 };
 
 // Reads each module's NSO from `exefs_dir`, maps it at its base and links all of them.
-void load_modules(const ModuleInfo* const* mods, size_t count, const std::string& exefs_dir);
+// `game`: the --game folder, where a function that the lift left out is noted when it is called (left_out.hpp).
+void load_modules(const ModuleInfo* const* mods, size_t count, const std::string& exefs_dir, const std::string& game = {});
 uint64_t find_symbol(const char* name);  // 0 when not found
+// The modules' tables are as they will stay (hooks put in): calls take the quick way from now on, and a later change of a
+// table's entry is not seen by them.
+void seal_functions();
 const LoadedModule* module_at(uint64_t addr);
 std::string describe(uint64_t addr);  // "sdk+0x1234 (symbol+0x10)"
 
@@ -154,7 +163,7 @@ bool stub_report_enabled();
 void stub_hit(const char* kind, std::string_view name);
 void stub_report();
 uint64_t hle_address_or(const char* name, HleFn fallback);  // unknown names get `fallback`
-const char* hle_current_name();  // inside an HLE function: the name its thunk was made for
+const char* hle_current_name();  // an HLE function, before it calls into the guest: the name its thunk was made for
 HleFn hle_lookup(const char* name);
 // Player 1's buttons (NpadButton bits) as the game last read them through hid: after the overlay and remapping took
 // what they use, so what the game itself sees. 0 before the first read.

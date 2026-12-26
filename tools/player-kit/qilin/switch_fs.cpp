@@ -2,11 +2,15 @@
 #include "switch_fs.hpp"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
 
 #include "aes.hpp"
+#include "sha256.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/text.hpp"
 
 #include <cctype>
 #include <string_view>
@@ -55,6 +59,11 @@ bool plain_entry_name(std::string_view name) {
     for (const char ch : name)
         if (static_cast<unsigned char>(ch) < 32 || std::string_view("/\\:<>\"|?*").find(ch) != std::string_view::npos)
             return false;
+    for (std::string_view rest = name; !rest.empty();) {  // (no text: no file of that name can be made on Windows)
+        const size_t n = qilin::rt::utf8_character(rest);
+        if (!n) return false;
+        rest.remove_prefix(n);
+    }
     std::string stem(name.substr(0, name.find('.')));
     for (char& ch : stem) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") return false;
@@ -72,14 +81,35 @@ std::string title_id_text(uint64_t id) {
     return out;
 }
 
+namespace {
+[[noreturn]] void file_error(const char* what, const std::string& name, bool writing) {
+    const int code = errno;
+#if defined(_WIN32)
+    const unsigned long windows = _doserrno;
+#else
+    const unsigned long windows = 0;
+#endif
+    throw Error(what + name + file_trouble(code, windows, writing) + ".");
+}
+void forget_errors() {  // (a library's call that succeeds leaves the last one's)
+    errno = 0;
+#if defined(_WIN32)
+    _doserrno = 0;
+#endif
+}
+}  // namespace
+
 // ---- Storage ----
 
 FileStorage::FileStorage(const fs::path& path) : name_(path.filename().empty() ? qilin::utf8_path(path) : qilin::utf8_path(path.filename())) {
+    forget_errors();
     file_ = qilin::rt::open_file(path, "rb");
-    if (!file_) throw Error("Can't open " + name_ + ".");
-    if (!qilin::rt::seek_file(file_, 0, SEEK_END)) throw Error("Can't read " + name_ + ".");
-    const int64_t end = qilin::rt::tell_file(file_);
-    if (end < 0) throw Error("Can't read " + name_ + ".");
+    if (!file_) file_error("Can't open ", name_, false);
+    const int64_t end = qilin::rt::seek_file(file_, 0, SEEK_END) ? qilin::rt::tell_file(file_) : -1;
+    if (end < 0) {
+        std::fclose(file_);  // (a constructor that throws has no destructor run)
+        throw Error("Can't read " + name_ + ".");
+    }
     size_ = static_cast<uint64_t>(end);
 }
 
@@ -90,9 +120,64 @@ FileStorage::~FileStorage() {
 void FileStorage::read(uint64_t offset, std::span<uint8_t> out) const {
     if (out.empty()) return;
     if (offset > size_ || out.size() > size_ - offset) throw Error(name_ + " ends early: it may be an incomplete copy.");
+    const std::lock_guard lock(mutex_);
+    forget_errors();
     if (!qilin::rt::seek_file(file_, static_cast<int64_t>(offset), SEEK_SET) || std::fread(out.data(), 1, out.size(), file_) != out.size())
-        throw Error("Can't read " + name_ + ".");
+        file_error("Can't read ", name_, false);
 }
+
+std::vector<fs::path> dump_pieces(const fs::path& path) {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    const auto have = [&](const fs::path& p) { return fs::is_regular_file(p, ec); };
+    if (fs::is_directory(path, ec)) {
+        for (int i = 0; i < 100; ++i) {
+            const fs::path piece = path / (std::string(1, char('0' + i / 10)) + char('0' + i % 10));
+            if (!have(piece)) break;
+            out.push_back(piece);
+        }
+        return out;
+    }
+    std::string ext = qilin::utf8_path(path.extension());
+    if (ext.size() != 4 || ext.back() != '0') return out;
+    for (int i = 0; i < 10; ++i) {
+        ext.back() = char('0' + i);
+        fs::path piece = path;
+        piece.replace_extension(ext);
+        if (!have(piece)) break;
+        out.push_back(piece);
+    }
+    return out;
+}
+
+JoinedStorage::JoinedStorage(const std::vector<fs::path>& pieces) {
+    for (const fs::path& p : pieces) {
+        auto piece = std::make_shared<const FileStorage>(p);
+        const uint64_t at = size_;
+        size_ += piece->size();
+        pieces_.emplace_back(at, std::move(piece));
+    }
+}
+
+void JoinedStorage::read(uint64_t offset, std::span<uint8_t> out) const {
+    if (offset > size_ || out.size() > size_ - offset) throw Error("a dump in pieces ends early: a piece may be missing or an incomplete copy.");
+    for (const auto& [at, piece] : pieces_) {
+        if (out.empty()) return;
+        if (offset >= at + piece->size()) continue;
+        const uint64_t from = offset - at;
+        const size_t n = size_t(std::min<uint64_t>(out.size(), piece->size() - from));
+        piece->read(from, out.first(n));
+        offset += n;
+        out = out.subspan(n);
+    }
+}
+
+namespace {
+std::shared_ptr<const Storage> open_dump(const fs::path& path) {
+    if (const auto pieces = dump_pieces(path); !pieces.empty()) return std::make_shared<JoinedStorage>(pieces);
+    return std::make_shared<FileStorage>(path);
+}
+}  // namespace
 
 void MemoryStorage::read(uint64_t offset, std::span<uint8_t> out) const {
     if (offset > bytes_.size() || out.size() > bytes_.size() - offset) throw Error("a read past the end of the data");
@@ -110,20 +195,23 @@ void SubStorage::read(uint64_t offset, std::span<uint8_t> out) const {
 
 // ---- PFS0 ----
 
-std::vector<PfsEntry> parse_pfs0(const Storage& s, uint64_t base) {
+namespace {
+
+std::vector<PfsEntry> parse_partition(const Storage& s, uint64_t base, std::string_view magic, size_t entry_size) {
     const auto head = s.read(base, 0x10);
-    if (std::memcmp(head.data(), "PFS0", 4) != 0) throw Error("not a PFS0 container (an NSP or ExeFS)");
+    if (std::memcmp(head.data(), magic.data(), 4) != 0)
+        throw Error(magic == "PFS0" ? "not a PFS0 container (an NSP or ExeFS)" : "a cartridge image without its partitions (HFS0): it is incomplete or damaged");
     const uint32_t count = le32(head, 4);
     const uint32_t strings_size = le32(head, 8);
     if (count > 100000) throw Error("a PFS0 with too many files: the file is damaged");
-    const uint64_t table_size = uint64_t(count) * 0x18 + strings_size;
+    const uint64_t table_size = uint64_t(count) * entry_size + strings_size;
     const auto table = s.read(base + 0x10, bounded(table_size, "a PFS0 table"));
-    const std::span<const uint8_t> strings(table.data() + size_t(count) * 0x18, strings_size);
+    const std::span<const uint8_t> strings(table.data() + size_t(count) * entry_size, strings_size);
     const uint64_t data_start = base + 0x10 + table_size;
     std::vector<PfsEntry> out;
     out.reserve(count);
     for (uint32_t i = 0; i < count; ++i) {
-        const size_t e = size_t(i) * 0x18;
+        const size_t e = size_t(i) * entry_size;
         PfsEntry entry;
         entry.offset = data_start + le64(table, e);
         entry.size = le64(table, e + 8);
@@ -137,6 +225,33 @@ std::vector<PfsEntry> parse_pfs0(const Storage& s, uint64_t base) {
         out.push_back(std::move(entry));
     }
     return out;
+}
+
+// Where the card's header is ("HEAD" at 0x100), or nullopt: at the start, or behind the key area.
+std::optional<uint64_t> card_header(const Storage& s) {
+    for (const uint64_t at : {uint64_t(0), uint64_t(0x1000)}) {
+        if (s.size() < at + 0x200) break;
+        if (const auto magic = s.read(at + 0x100, 4); std::memcmp(magic.data(), "HEAD", 4) == 0) return at;
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+std::vector<PfsEntry> parse_pfs0(const Storage& s, uint64_t base) { return parse_partition(s, base, "PFS0", 0x18); }
+std::vector<PfsEntry> parse_hfs0(const Storage& s, uint64_t base) { return parse_partition(s, base, "HFS0", 0x40); }
+
+bool is_card(const Storage& s) { return card_header(s).has_value(); }
+
+std::vector<PfsEntry> card_entries(const Storage& xci) {
+    const auto at = card_header(xci);
+    if (!at) throw Error("not a cartridge image (XCI)");
+    const auto root = xci.read(*at + 0x130, 8);
+    const uint64_t partitions = le64(root, 0);
+    if (partitions > xci.size() || *at + partitions > xci.size()) throw Error("a cartridge image that ends early: it is incomplete or damaged");
+    for (const PfsEntry& p : parse_hfs0(xci, *at + partitions))
+        if (p.name == "secure") return parse_hfs0(xci, p.offset);
+    throw Error("a cartridge image without its secure partition: it is incomplete or damaged");
 }
 
 // ---- Tickets ----
@@ -281,16 +396,22 @@ StoragePtr Nca::romfs_data(const NcaSection& sec, const Nca* base) const {
 }
 
 CtrStorage::CtrStorage(StoragePtr nca_file, uint64_t section_start, uint64_t section_size, const Key16& key, std::array<uint8_t, 8> upper)
-    : file_(std::move(nca_file)), start_(section_start), size_(section_size), key_(key), upper_(upper) {}
+    : file_(std::move(nca_file)), start_(section_start), size_(section_size), aes_(key), upper_(upper) {}
 
 void CtrStorage::read(uint64_t offset, std::span<uint8_t> out) const {
     if (offset > size_ || out.size() > size_ - offset) throw Error("a read past the end of an NCA section: the file is damaged");
     if (out.empty()) return;
-    const crypto::Aes128 aes(key_);
-    // Whole blocks around the request, decrypted, then the part asked for.
     const uint64_t abs = start_ + offset;
-    std::vector<uint8_t> buf;
     size_t done = 0;
+    // A request that starts on a block (every file of a RomFS does) is read and decrypted where it goes; the last,
+    // partial block too, since a counter's bytes don't depend on how many of them are used.
+    if (abs % 16 == 0) {
+        file_->read(abs, out);
+        crypto::ctr_crypt(aes_, crypto::ctr_counter(upper_, abs), out);
+        return;
+    }
+    // Another: whole blocks around it, decrypted, then the part asked for.
+    std::vector<uint8_t> buf;
     while (done < out.size()) {
         const size_t want = std::min(out.size() - done, kChunk);
         const uint64_t block_at = (abs + done) & ~uint64_t(15);
@@ -299,7 +420,7 @@ void CtrStorage::read(uint64_t offset, std::span<uint8_t> out) const {
         const size_t avail = static_cast<size_t>(std::min<uint64_t>(n, file_->size() - block_at));
         buf.assign(n, 0);
         file_->read(block_at, std::span<uint8_t>(buf.data(), avail));
-        crypto::ctr_crypt(aes, crypto::ctr_counter(upper_, block_at), buf);
+        crypto::ctr_crypt(aes_, crypto::ctr_counter(upper_, block_at), buf);
         std::memcpy(out.data() + done, buf.data() + pre, want);
         done += want;
     }
@@ -406,7 +527,15 @@ std::vector<RomFsFile> romfs_files(const Storage& romfs) {
     constexpr uint32_t kNone = 0xFFFFFFFF;
     std::vector<RomFsFile> out;
     std::vector<std::pair<uint32_t, std::string>> stack{{0, ""}};
-    size_t visited = 0;
+    // Each entry is met once in a whole tree: a damaged list that comes back to one filled the memory with paths, or
+    // copied ever longer ones for hours, before a count of the rounds stopped it.
+    std::vector<bool> seen_dirs(dirs.size()), seen_files(files.size());
+    const auto first_time = [](std::vector<bool>& seen, uint32_t at) {
+        if (at >= seen.size()) throw Error("a RomFS entry lies outside its table: the file is damaged");
+        if (seen[at]) throw Error("a RomFS list that loops: the file is damaged");
+        seen[at] = true;
+    };
+    if (!dirs.empty()) seen_dirs[0] = true;
     auto name_at = [](const std::vector<uint8_t>& table, size_t at, uint32_t len) {
         if (at + len > table.size()) throw Error("a RomFS name lies outside its table: the file is damaged");
         std::string name(reinterpret_cast<const char*>(table.data() + at), len);
@@ -417,11 +546,9 @@ std::vector<RomFsFile> romfs_files(const Storage& romfs) {
     while (!stack.empty()) {
         auto [d, path] = std::move(stack.back());
         stack.pop_back();
-        if (++visited > 1000000) throw Error("a RomFS folder tree that loops: the file is damaged");
         uint32_t f = le32(dirs, size_t(d) + 12);
-        size_t guard = 0;
         while (f != kNone) {
-            if (++guard > 10000000) throw Error("a RomFS file list that loops: the file is damaged");
+            first_time(seen_files, f);
             RomFsFile file;
             file.offset = data_off + le64(files, size_t(f) + 8);
             file.size = le64(files, size_t(f) + 16);
@@ -432,9 +559,8 @@ std::vector<RomFsFile> romfs_files(const Storage& romfs) {
             f = le32(files, size_t(f) + 4);
         }
         uint32_t c = le32(dirs, size_t(d) + 8);
-        guard = 0;
         while (c != kNone) {
-            if (++guard > 1000000) throw Error("a RomFS folder list that loops: the file is damaged");
+            first_time(seen_dirs, c);
             stack.emplace_back(c, path + "/" + name_at(dirs, size_t(c) + 0x18, le32(dirs, size_t(c) + 0x14)));
             c = le32(dirs, size_t(c) + 4);
         }
@@ -458,6 +584,7 @@ ContentMeta parse_cnmt(std::span<const uint8_t> b) {
         const size_t at = first + size_t(i) * 0x38;
         if (at + 0x38 > b.size()) throw Error("a content meta that ends early");
         ContentMeta::Content c;
+        std::memcpy(c.hash.data(), b.data() + at, 32);
         std::memcpy(c.id.data(), b.data() + at + 0x20, 16);
         c.size = le32(b, at + 0x30) | (uint64_t(le16(b, at + 0x34)) << 32);
         c.type = b[at + 0x36];
@@ -468,8 +595,8 @@ ContentMeta parse_cnmt(std::span<const uint8_t> b) {
 
 // ---- NSP ----
 
-Nsp::Nsp(const fs::path& path, const KeySet& keys) : path_(path), file_(std::make_shared<FileStorage>(path)) {
-    entries_ = parse_pfs0(*file_);
+Nsp::Nsp(const fs::path& path, const KeySet& keys) : path_(path), file_(open_dump(path)) {
+    entries_ = is_card(*file_) ? card_entries(*file_) : parse_pfs0(*file_);
     for (const auto& e : entries_) {
         if (e.name.ends_with(".tik")) {
             try {
@@ -483,7 +610,7 @@ Nsp::Nsp(const fs::path& path, const KeySet& keys) : path_(path), file_(std::mak
         if (e.name.ends_with(".nca"))
             ncas_.emplace_back(e.name, std::make_unique<Nca>(std::make_shared<SubStorage>(file_, e.offset, e.size), keys, tickets_));
     }
-    if (ncas_.empty()) throw Error(qilin::utf8_path(path.filename()) + " holds no NCA: it isn't a game, update or DLC NSP.");
+    if (ncas_.empty()) throw Error(qilin::utf8_path(path.filename()) + " holds no NCA: it isn't a game, its update or add-on content.");
 }
 
 const Nca* Nsp::find(ContentType type) const {
@@ -492,22 +619,117 @@ const Nca* Nsp::find(ContentType type) const {
     return nullptr;
 }
 
-ContentMeta Nsp::meta() const {
-    const Nca* m = find(ContentType::Meta);
-    if (!m) throw Error(qilin::utf8_path(path_.filename()) + " has no content meta (.cnmt.nca).");
-    const NcaSection* sec = m->first_section(1);
-    if (!sec) throw Error("the content meta NCA has no PFS0 section");
-    const StoragePtr pfs = m->pfs0_data(*sec);
-    for (const auto& e : parse_pfs0(*pfs))
-        if (e.name.ends_with(".cnmt")) return parse_cnmt(pfs->read(e.offset, bounded(e.size, "the content meta")));
-    throw Error("the content meta NCA holds no .cnmt");
+const Nca* Title::find(ContentType type) const {
+    for (const Nca* nca : ncas)
+        if (nca->content_type() == type) return nca;
+    return nullptr;
+}
+
+std::optional<bool> Title::intact(const Nca& nca) const {
+    std::vector<const ContentMeta::Content*> could;
+    for (const auto& c : meta.contents)
+        if (c.size == nca.size() && std::any_of(c.hash.begin(), c.hash.end(), [](uint8_t b) { return b != 0; })) could.push_back(&c);
+    if (could.empty()) return std::nullopt;
+    nx::gpu::Sha256 sum;
+    std::vector<uint8_t> buf;
+    for (uint64_t at = 0; at < nca.size(); at += buf.size()) {
+        buf.resize(static_cast<size_t>(std::min<uint64_t>(kChunk, nca.size() - at)));
+        nca.file()->read(at, buf);
+        sum.update(buf);
+    }
+    const auto is = sum.finish();
+    return std::any_of(could.begin(), could.end(), [&](const ContentMeta::Content* c) { return c->hash == is; });
+}
+
+const std::vector<Title>& Nsp::titles() const {
+    if (!titles_.empty()) return titles_;
+    const std::string file = qilin::utf8_path(path_.filename());
+    std::string first_problem;
+    size_t metas = 0;
+    std::vector<Title> found;
+    for (const auto& [name, nca] : ncas_) {
+        if (nca->content_type() != ContentType::Meta) continue;
+        ++metas;
+        try {
+            const NcaSection* sec = nca->first_section(1);
+            if (!sec) throw Error("the content meta NCA has no PFS0 section");
+            const StoragePtr pfs = nca->pfs0_data(*sec);
+            const auto entries = parse_pfs0(*pfs);
+            const auto cnmt = std::find_if(entries.begin(), entries.end(), [](const PfsEntry& e) { return e.name.ends_with(".cnmt"); });
+            if (cnmt == entries.end()) throw Error("the content meta NCA holds no .cnmt");
+            found.push_back({parse_cnmt(pfs->read(cnmt->offset, bounded(cnmt->size, "the content meta"))), {}});
+        } catch (const Error& e) {
+            if (first_problem.empty()) first_problem = e.what();
+        }
+    }
+    if (found.empty()) throw Error(first_problem.empty() ? file + " has no content meta (.cnmt.nca)." : first_problem);
+    for (Title& t : found)
+        for (const auto& [name, nca] : ncas_) {
+            // A content's file is named by its ID. With one title in the container every file is its own, whatever its name.
+            const std::string id = name.substr(0, name.find('.'));
+            if (metas == 1 || std::any_of(t.meta.contents.begin(), t.meta.contents.end(), [&](const ContentMeta::Content& c) {
+                    const std::string want = hex(c.id);
+                    return std::equal(id.begin(), id.end(), want.begin(), want.end(),
+                                      [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; });
+                }))
+                t.ncas.push_back(nca.get());
+        }
+    titles_ = std::move(found);
+    return titles_;
+}
+
+const Title* Nsp::title(uint64_t id, std::optional<uint32_t> version) const {
+    for (const Title& t : titles())
+        if (t.meta.title_id == id && (!version || t.meta.version == *version)) return &t;
+    return nullptr;
+}
+
+std::string file_trouble(int code, unsigned long windows, bool writing) {
+    // A file that OneDrive keeps online only (ERROR_CLOUD_FILE_*, ERROR_CANT_ACCESS_FILE's kin): its name and size are
+    // there, its contents aren't.
+    if ((windows >= 358 && windows <= 404) || windows == 426 || windows == 434 || windows == 475 || windows == 476)
+        return ": its contents are in the cloud (OneDrive), not on this PC, and couldn't be fetched. In Explorer, right-click it, "
+               "choose \"Always keep on this device\" and wait for it, or copy it to another folder";
+    if (windows == 225 || windows == 226)
+        return ": the antivirus program blocked it. Its history says why, and can allow it";
+    if (windows == 32 || windows == 33 || code == EBUSY)
+        return ": another program holds it (it may still be downloading or being copied). Wait for that, or close the program";
+    if (windows == 206 || code == ENAMETOOLONG)
+        return ": its path is too long. Move the folder to a place with a shorter path";
+    if (windows == 112 || windows == 39 || code == ENOSPC)
+        return ": the drive is full. Make room there and try again";
+#if defined(EDQUOT)
+    if (code == EDQUOT) return ": your share of the drive is used up. Make room there and try again";
+#endif
+    if (code == EFBIG) return ": the drive takes no file of this size (FAT32 does up to 4 GB). Use another drive";
+    if (code == EROFS) return ": the drive can only be read. Unpack the download on a drive that can be written to";
+    if (code == EACCES || code == EPERM) {
+#if defined(__APPLE__)
+        return ": macOS didn't allow it. In System Settings, Privacy & Security, Files and Folders, allow the app this folder, or move "
+               "the files to another one";
+#else
+        return writing ? ": the system didn't allow it. Unpack the download in a folder of your own, and look whether an antivirus "
+                         "program guards this one"
+                       : ": the system didn't allow it. Copy the file to a folder of your own";
+#endif
+    }
+    if (code == EIO || windows == 23 || windows == 483 || windows == 1117)
+        return ": the drive reports an error. Copy the file again, from another drive if you can";
+    if (code == EMFILE || code == ENFILE) return ": too many files are open. Close other programs and try again";
+#if defined(ENODEV) && defined(ENXIO)
+    if (code == ENODEV || code == ENXIO || windows == 21 || windows == 55 || windows == 1167)
+        return ": the drive is gone. Connect it again";
+#endif
+    if (code == ENOENT) return writing ? ": the folder is gone" : ": it is gone";
+    return {};
 }
 
 void copy_to_file(const Storage& src, uint64_t offset, uint64_t size, const fs::path& out, const std::function<void(uint64_t)>& progress) {
     std::error_code ec;
     if (out.has_parent_path()) fs::create_directories(out.parent_path(), ec);
+    forget_errors();
     std::FILE* f = qilin::rt::open_file(out, "wb");
-    if (!f) throw Error("Can't write " + qilin::utf8_path(out) + ".");
+    if (!f) file_error("Can't write ", qilin::utf8_path(out), true);
     std::vector<uint8_t> buf;
     uint64_t done = 0;
     try {
@@ -515,7 +737,8 @@ void copy_to_file(const Storage& src, uint64_t offset, uint64_t size, const fs::
             const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunk, size - done));
             buf.resize(n);
             src.read(offset + done, buf);
-            if (std::fwrite(buf.data(), 1, n, f) != n) throw Error("Can't write " + qilin::utf8_path(out) + ": the drive may be full.");
+            forget_errors();
+            if (std::fwrite(buf.data(), 1, n, f) != n) file_error("Can't write ", qilin::utf8_path(out), true);
             done += n;
             if (progress) progress(done);
         }
@@ -523,7 +746,8 @@ void copy_to_file(const Storage& src, uint64_t offset, uint64_t size, const fs::
         std::fclose(f);
         throw;
     }
-    if (std::fclose(f) != 0) throw Error("Can't write " + qilin::utf8_path(out) + ": the drive may be full.");
+    forget_errors();
+    if (std::fclose(f) != 0) file_error("Can't write ", qilin::utf8_path(out), true);
 }
 
 }  // namespace toad::nsp

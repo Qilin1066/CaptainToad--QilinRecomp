@@ -80,9 +80,11 @@ constexpr Entry kFormats[] = {
     /* 0x37 RGBX8_SRGB       */ {        43,  4, A::color, true, false, true},  // R8G8B8A8_SRGB
     /* 0x38 RGBA8_SRGB       */ {        43,  4, A::color, false, false, true},  // R8G8B8A8_SRGB
     /* 0x39 RGBA4            */ {1000340001,  2, A::color, false, false, false},  // A4B4G4R4_UNORM_PACK16
-    /* 0x3a RGB5             */ {         8,  2, A::color, true, false, false},  // A1R5G5B5_UNORM_PACK16
-    /* 0x3b RGB5A1           */ {         8,  2, A::color, false, false, false},  // A1R5G5B5_UNORM_PACK16
-    /* 0x3c RGB565           */ {         4,  2, A::color, false, false, false},  // R5G6B5_UNORM_PACK16
+    // The 16-bit colours: NVN names the lowest bits first (red is bits 0..4 of RGB5A1 and RGB565, as the game's own
+    // textures show), Vulkan's packed formats the highest.
+    /* 0x3a RGB5             */ {         8,  2, A::color, true, false, false},  // A1R5G5B5_UNORM_PACK16, turned below
+    /* 0x3b RGB5A1           */ {         8,  2, A::color, false, false, false},  // A1R5G5B5_UNORM_PACK16, turned below
+    /* 0x3c RGB565           */ {         5,  2, A::color, false, false, false},  // B5G6R5_UNORM_PACK16
     /* 0x3d RGB10A2          */ {        64,  4, A::color, false, false, false},  // A2B10G10R10_UNORM_PACK32
     /* 0x3e RGB10A2UI        */ {        68,  4, A::color, false, false, false},  // A2B10G10R10_UINT_PACK32
     /* 0x3f R11G11B10F       */ {       122,  4, A::color, false, false, false},  // B10G11R11_UFLOAT_PACK32
@@ -171,10 +173,10 @@ constexpr Entry kFormats[] = {
     /* 0x92 ASTC_10x10_SRGB  */ {       180, 16, A::color, false, false, true},  // ASTC_10x10_SRGB_BLOCK
     /* 0x93 ASTC_12x10_SRGB  */ {       182, 16, A::color, false, false, true},  // ASTC_12x10_SRGB_BLOCK
     /* 0x94 ASTC_12x12_SRGB  */ {       184, 16, A::color, false, false, true},  // ASTC_12x12_SRGB_BLOCK
-    /* 0x95 BGR565           */ {         5,  2, A::color, false, false, false},  // B5G6R5_UNORM_PACK16
-    /* 0x96 BGR5             */ {         7,  2, A::color, true, false, false},  // B5G5R5A1_UNORM_PACK16
-    /* 0x97 BGR5A1           */ {         7,  2, A::color, false, false, false},  // B5G5R5A1_UNORM_PACK16
-    /* 0x98 A1BGR5           */ {         8,  2, A::color, false, false, false},  // A1R5G5B5_UNORM_PACK16
+    /* 0x95 BGR565           */ {         4,  2, A::color, false, false, false},  // R5G6B5_UNORM_PACK16
+    /* 0x96 BGR5             */ {         8,  2, A::color, true, false, false},  // A1R5G5B5_UNORM_PACK16
+    /* 0x97 BGR5A1           */ {         8,  2, A::color, false, false, false},  // A1R5G5B5_UNORM_PACK16
+    /* 0x98 A1BGR5           */ {         6,  2, A::color, false, false, false},  // R5G5B5A1_UNORM_PACK16
     /* 0x99 BGRX8            */ {        44,  4, A::color, true, false, false},  // B8G8R8A8_UNORM
     /* 0x9a BGRA8            */ {        44,  4, A::color, false, false, false},  // B8G8R8A8_UNORM
     /* 0x9b BGRX8_SRGB       */ {        50,  4, A::color, true, false, true},  // B8G8R8A8_SRGB
@@ -184,7 +186,7 @@ static_assert(sizeof(kFormats) / sizeof(kFormats[0]) == 0x9c);
 
 // Vulkan numbers the substitutions below use.
 constexpr uint32_t kVkR8G8B8A8Unorm = 37, kVkR8G8B8A8Snorm = 38, kVkR8G8B8A8Srgb = 43, kVkR16G16B16A16Sfloat = 97,
-                   kVkD32Sfloat = 126, kVkD32SfloatS8Uint = 130, kVkR4G4B4A4UnormPack16 = 2;
+                   kVkR5G6B5UnormPack16 = 4, kVkD32Sfloat = 126, kVkD32SfloatS8Uint = 130, kVkR4G4B4A4UnormPack16 = 2;
 
 constexpr uint8_t kAstcSize[14][2] = {{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {8, 5}, {8, 6},
                                       {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12}};
@@ -223,6 +225,12 @@ FormatInfo vk_format(uint32_t f, const HostCaps& caps) {
         info.vk_format = kVkD32Sfloat;  // same range for 0..1 depths
     } else if (f == 0x35 && !caps.d24_unorm_s8) {
         info.vk_format = kVkD32SfloatS8Uint;
+    } else if (f == 0x3a || f == 0x3b) {
+        // (A1B5G5R5, red lowest, is newer than Vulkan 1.3.)
+        info.swizzle[0] = kSwzB, info.swizzle[2] = kSwzR;
+    } else if (f == 0x3c && !caps.b5g6r5) {
+        info.vk_format = kVkR5G6B5UnormPack16;  // (which every device can sample)
+        info.swizzle[0] = kSwzB, info.swizzle[2] = kSwzR;
     } else if (f == 0x39 && !caps.a4b4g4r4) {
         // R4G4B4A4 holds R in the top nibble where A4B4G4R4 holds A: read the channels the other way round.
         info.vk_format = kVkR4G4B4A4UnormPack16;

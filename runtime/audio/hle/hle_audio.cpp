@@ -28,6 +28,7 @@
 #include "nx/audio/wav.h"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
+#include "qilin/rt/game_priority.hpp"
 #include "qilin/rt/options.hpp"
 
 namespace nx::audio::hle {
@@ -48,9 +49,7 @@ void ret_bool(CPU& c, bool v) { c.x[0] = v ? 1 : 0; }
 AudioRendererHandle handle(uint64_t v) { return AudioRendererHandle{{p<void>(v)}}; }
 
 // A guest function on this thread, the caller's registers kept.
-uint64_t guest(CPU& c, const char* symbol, std::initializer_list<uint64_t> args) {
-    const uint64_t target = nx::find_symbol(symbol);
-    if (!target) nx::fatal("audio: %s not found", symbol);
+uint64_t guest_at(CPU& c, uint64_t target, std::initializer_list<uint64_t> args) {
     uint64_t saved[31];
     std::memcpy(saved, c.x, sizeof saved);
     int k = 0;
@@ -59,6 +58,14 @@ uint64_t guest(CPU& c, const char* symbol, std::initializer_list<uint64_t> args)
     const uint64_t result = c.x[0];
     std::memcpy(c.x, saved, sizeof saved);
     return result;
+}
+uint64_t guest_function(const char* symbol) {
+    const uint64_t target = nx::find_symbol(symbol);
+    if (!target) nx::fatal("audio: %s not found", symbol);
+    return target;
+}
+uint64_t guest(CPU& c, const char* symbol, std::initializer_list<uint64_t> args) {
+    return guest_at(c, guest_function(symbol), args);
 }
 
 constexpr const char* kCreateSystemEvent = "_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb";
@@ -73,38 +80,38 @@ constexpr uint64_t kPumpPriority = 16;  // high, as the console's audio threads
 
 std::mutex g_lock;
 std::map<Renderer*, uint64_t> g_events;  // renderer -> the game's SystemEventType
-FramePump::Output g_output;
+std::shared_ptr<const FramePump::Output> g_output;  // (shared: taken each frame without copying the function)
 thread_local CPU* t_cpu = nullptr;  // the pump thread's context, for the event signals
 
 // TOAD_AUDIO_CAPTURE=<file.wav>: the final mix as the pump hands it to the output, every frame, also when no device
 // plays it (a headless replay). Opened at the first frame (its rate and channels), closed at exit.
+// The file is written by a thread of its own (WavRecorder): from the pump's, a slow disk held the sound up by a third of
+// a second and more, spoiling what the capture is there to measure.
 std::mutex g_capture_lock;
-WavWriter g_capture;
+WavRecorder g_capture([](const char* line) { nx::log("audio: %s", line); });
 std::filesystem::path g_capture_path;
 bool g_capture_tried = false;
+unsigned g_capture_rate = 0;
+int g_capture_channels = 0;
+std::atomic<bool> g_paced{false};  // a replay may run faster than time: the capture waits for the disk, nothing left out
 
 void capture(const int16_t* pcm, size_t frames, int channels, unsigned rate) {
     std::lock_guard lk(g_capture_lock);
     if (!g_capture_tried) {
         g_capture_tried = true;
-        const auto path = g_capture_path.empty() ? qilin::rt::environment_path("TOAD_AUDIO_CAPTURE") : g_capture_path;
+        auto path = g_capture_path.empty() ? qilin::rt::environment_path("TOAD_AUDIO_CAPTURE") : g_capture_path;
         if (!path.empty()) {
-            const std::string display = qilin::utf8_path(path);
-            if (g_capture.open(path, rate, channels)) {
-                nx::log("audio: capturing the final mix to %s (%u Hz, %d channels)", display.c_str(), rate, channels);
-            } else {
-                nx::log("audio: TOAD_AUDIO_CAPTURE: can't write %s", display.c_str());
-            }
+            g_capture_rate = rate, g_capture_channels = channels;
+            if (!g_capture.start(std::move(path), rate, channels)) nx::log("audio: TOAD_AUDIO_CAPTURE: couldn't be started");
         }
     }
-    if (!g_capture.is_open()) return;
-    if (g_capture.rate() == rate && g_capture.channels() == channels) {
-        if (!g_capture.write(pcm, frames))
-            nx::log("audio: TOAD_AUDIO_CAPTURE stopped: couldn't write the complete mix to the WAV file");
+    if (!g_capture.running()) return;
+    if (g_capture_rate == rate && g_capture_channels == channels) {
+        g_capture.push(pcm, frames, g_paced.load(std::memory_order_relaxed));
     } else {
         nx::log("audio: TOAD_AUDIO_CAPTURE stopped: the output is now %u Hz, %d channels (the file's: %u Hz, %d)",
-                rate, channels, g_capture.rate(), g_capture.channels());
-        if (!g_capture.close()) nx::log("audio: TOAD_AUDIO_CAPTURE: couldn't finalize the WAV file");
+                rate, channels, g_capture_rate, g_capture_channels);
+        g_capture.finish();
     }
 }
 
@@ -143,6 +150,8 @@ void log_stats(FramePump::Stats& total, uint64_t& logged) {
     total.starved += s.starved;
     total.resyncs += s.resyncs;
     total.late_us_max = std::max(total.late_us_max, s.late_us_max);
+    total.cut += s.cut;
+    total.cut_most = std::max(total.cut_most, s.cut_most);
     const double frame_us = 5000.0;  // 240 samples at 48 kHz, the game's frame
     const double avg = s.render_us / double(s.frames);
     const double peak_db = s.peak > 0 ? 20.0 * std::log10(double(s.peak) / 32768.0) : -999.0;
@@ -157,26 +166,28 @@ void log_stats(FramePump::Stats& total, uint64_t& logged) {
             static_cast<unsigned long long>(s.resyncs), static_cast<unsigned long long>(s.hurried));
     if (++logged % 10 == 0)
         nx::log("audio: so far %llu frames (%.1f s): render avg %.0f us max %.0f us, aux underruns %llu, starved voices "
-                "%llu, stalled %llu, late updates %llu, late by %.0f us at most, resyncs %llu",
+                "%llu, stalled %llu, late updates %llu, late by %.0f us at most, resyncs %llu, voices faded out in mid-wave "
+                "%llu (from %.0f at most)",
                 static_cast<unsigned long long>(total.frames), double(total.frames) * frame_us / 1e6,
                 total.render_us / double(total.frames), total.render_us_max,
                 static_cast<unsigned long long>(total.aux_underruns), static_cast<unsigned long long>(total.starved),
                 static_cast<unsigned long long>(total.stalled),
                 static_cast<unsigned long long>(total.late_updates), total.late_us_max,
-                static_cast<unsigned long long>(total.resyncs));
+                static_cast<unsigned long long>(total.resyncs), static_cast<unsigned long long>(total.cut),
+                double(total.cut_most));
 }
 
 FramePump& pump() {
     static FramePump instance(
         [](const int16_t* pcm, size_t frames, int channels, unsigned rate) {
-            FramePump::Output out;
+            std::shared_ptr<const FramePump::Output> out;
             {
                 std::lock_guard lk(g_lock);
                 out = g_output;
             }
             g_frames.fetch_add(1, std::memory_order_relaxed);
             capture(pcm, frames, channels, rate);
-            if (out) out(pcm, frames, channels, rate);
+            if (out && *out) (*out)(pcm, frames, channels, rate);
         },
         [](Renderer& r) {
             uint64_t event = 0;
@@ -184,7 +195,9 @@ FramePump& pump() {
                 std::lock_guard lk(g_lock);
                 if (auto it = g_events.find(&r); it != g_events.end()) event = it->second;
             }
-            if (event && t_cpu) guest(*t_cpu, kSignalSystemEvent, {event});
+            if (!event || !t_cpu) return;
+            static const uint64_t signal = guest_function(kSignalSystemEvent);  // (200 times a second)
+            guest_at(*t_cpu, signal, {event});
         });
     static const bool attached = (instance.attach(), true);
     (void)attached;
@@ -299,7 +312,11 @@ void hGetAudioRendererRenderingTimeLimit(CPU& c) { ret(c, uint64_t(uint32_t(GetA
 void hInitializeAudioRendererConfig(CPU& c) {
     ret(c, InitializeAudioRendererConfig(p<AudioRendererConfig>(c.x[0]), *p<AudioRendererParameter>(c.x[1]), p<void>(c.x[2]), c.x[3]));
 }
-void hRequestUpdateAudioRenderer(CPU& c) { ret(c, RequestUpdateAudioRenderer(handle(c.x[0]), p<AudioRendererConfig>(c.x[2]))); }
+// (Each few milliseconds, from the thread of the game's that makes its sound.)
+void hRequestUpdateAudioRenderer(CPU& c) {
+    qilin::rt::sound_needs_this_thread();
+    ret(c, RequestUpdateAudioRenderer(handle(c.x[0]), p<AudioRendererConfig>(c.x[2])));
+}
 void hSetPerformanceFrameBuffer(CPU& c) { ret(c, SetPerformanceFrameBuffer(p<AudioRendererConfig>(c.x[0]), p<void>(c.x[1]), c.x[2])); }
 
 // ---- memory pools ----
@@ -371,7 +388,10 @@ void hReceiveMessageQueue(CPU& c) {
 void hGetMemoryPoolState(CPU& c) {
     const auto* pool = p<MemoryPoolType>(c.x[0]);
     const MemoryPoolState state = GetMemoryPoolState(pool);
-    if (pending(pool)) yield_turn(c);
+    if (pending(pool)) {  // (asked in a loop as IsMemoryPoolAttached is: it waited out the pump's whole period)
+        pump().hurry_pulse();
+        yield_turn(c);
+    }
     ret(c, uint64_t(uint32_t(state)));
 }
 
@@ -463,6 +483,17 @@ void hGetVoicePlayedSampleCount(CPU& c) { ret(c, uint64_t(GetVoicePlayedSampleCo
 void hIsVoiceDroppedFlagOn(CPU& c) { ret_bool(c, IsVoiceDroppedFlagOn(p<VoiceType>(c.x[0]))); }
 void hGetVoiceNodeId(CPU& c) { ret(c, GetVoiceNodeId(p<VoiceType>(c.x[0]))); }
 
+// An effect is removable once the renderer has left it, with its next update; nn::atk's effects spin on the question (with
+// no wait at all, each holding its lock as it asks) when a scene ends. Not yet: the pump is hurried, and in a replay whose
+// threads take turns the others get theirs (else it was asked for 30 s, until the watch let it run loose).
+void ret_removable(CPU& c, bool removable) {
+    if (!removable) {
+        pump().hurry_pulse();
+        yield_turn(c);
+    }
+    ret_bool(c, removable);
+}
+
 // ---- aux ----
 void hGetRequiredBufferSizeForAuxSendReturnBuffer(CPU& c) {
     ret(c, GetRequiredBufferSizeForAuxSendReturnBuffer(p<AudioRendererParameter>(c.x[0]), int(c.x[1]), int(c.x[2])));
@@ -475,7 +506,7 @@ void hAddAuxSub(CPU& c) {
 }
 void hRemoveAuxFinal(CPU& c) { RemoveAux(p<AudioRendererConfig>(c.x[0]), p<AuxType>(c.x[1]), p<FinalMixType>(c.x[2])); }
 void hRemoveAuxSub(CPU& c) { RemoveAux(p<AudioRendererConfig>(c.x[0]), p<AuxType>(c.x[1]), p<SubMixType>(c.x[2])); }
-void hIsAuxRemovable(CPU& c) { ret_bool(c, IsAuxRemovable(p<AuxType>(c.x[0]))); }
+void hIsAuxRemovable(CPU& c) { ret_removable(c, IsAuxRemovable(p<AuxType>(c.x[0]))); }
 void hSetAuxEnabled(CPU& c) { SetAuxEnabled(p<AuxType>(c.x[0]), (c.x[1] & 0xFF) != 0); }
 void hSetAuxInputOutput(CPU& c) { SetAuxInputOutput(p<AuxType>(c.x[0]), p<const int8_t>(c.x[1]), p<const int8_t>(c.x[2]), int(c.x[3])); }
 void hGetAuxSampleCount(CPU& c) { ret(c, uint64_t(uint32_t(GetAuxSampleCount(p<AuxType>(c.x[0]))))); }
@@ -533,19 +564,27 @@ void set_capture_path(std::filesystem::path path) { g_capture_path = std::move(p
 void finish_capture() {
     std::lock_guard lk(g_capture_lock);
     g_capture_tried = true;
-    if (!g_capture.close()) nx::log("audio: TOAD_AUDIO_CAPTURE: couldn't finalize the WAV file");
+    g_capture.finish();  // (it says itself what went wrong)
 }
 
 void set_output(FramePump::Output output) {
+    auto next = std::make_shared<const FramePump::Output>(std::move(output));
     std::lock_guard lk(g_lock);
-    g_output = std::move(output);
+    g_output.swap(next);
 }
 
-void set_pace(FramePump::Pace pace) { pump().set_pace(std::move(pace)); }
-void set_guest_timed(bool on) { g_guest_timed.store(on); }
+void set_pace(FramePump::Pace pace) {
+    g_paced.store(pace != nullptr || g_guest_timed.load());
+    pump().set_pace(std::move(pace));
+}
+void set_guest_timed(bool on) {
+    g_guest_timed.store(on);
+    if (on) g_paced.store(true);
+}
 
 void set_lead(std::chrono::milliseconds lead) { pump().set_lead(lead); }
 void set_paused(bool paused) { pump().set_paused(paused); }
+void set_speed(double speed) { pump().set_speed(speed); }
 
 // The 80 imports, by their mangled names in main's import table.
 NX_HLE("__toad_audio_pump", pump_thread);

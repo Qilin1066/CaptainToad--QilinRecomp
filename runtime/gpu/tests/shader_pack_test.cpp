@@ -1,10 +1,12 @@
 // The shader pack reader on packs built here in the layout tools/gpu/shader_xlate/Pack.cs writes, SHA-256 on the
 // FIPS 180-4 examples, lookup through a control section and a code block, and refusal of damaged packs.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <thread>
 #include <vector>
@@ -81,6 +83,17 @@ int main(int argc, char** argv) {
           "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
     std::vector<uint8_t> million(1000000, 'a');
     CHECK(hex(sha256(million)) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    Sha256 pieces;  // of every size around a chunk's
+    for (size_t at = 0, n = 0; at < std::size(million); at += n, n = (n + 1) % 200)
+        pieces.update(std::span<const uint8_t>(million).subspan(at, std::min(n, std::size(million) - at)));
+    CHECK(pieces.finish() == sha256(million));
+    for (size_t n = 0; n < 400; ++n) {  // the processor's own instructions, where it has them, against the plain rounds
+        std::vector<uint8_t> some(n);
+        for (size_t k = 0; k < n; ++k) some[k] = uint8_t(k * 37 + n * 101 + (k >> 3));
+        Sha256 plain(true);
+        plain.update(some);
+        CHECK(plain.finish() == sha256(some));
+    }
     for (size_t n : {55u, 56u, 63u, 64u, 119u, 120u}) {  // the padding boundaries: no crash, distinct digests
         std::vector<uint8_t> a(n, 1), b(n, 1);
         b.back() = 2;
@@ -198,6 +211,94 @@ int main(int argc, char** argv) {
             for (auto& reader : readers) reader.join();
             for (const auto* info : lookup) CHECK(info && info == lookup[0] && info->spirv.back() == 2504);
         }
+    }
+    {
+        // What is noted of a pack read whole (keep): the next start's shaders described without reading them.
+        const auto kept = directory / "more" / std::filesystem::path(u8"notes-\u00e9.index");
+        const auto note = [](const ShaderKey& k) { return std::pair(uint64_t(k[0]) << 8 | k[1], uint64_t(k[15]) + 7); };
+        std::atomic<bool> stop{false};
+        {
+            auto first = ShaderPack::open(path, kept);
+            CHECK(first && !first->from_kept() && !first->keep());  // (nothing was looked at)
+            if (!first) return 1;
+            for (const auto& k : first->keys()) {
+                const auto info = first->find(k);
+                // (From a drive that can go away its code isn't held even now.)
+                CHECK(info && ((*info)->late ? (*info)->spirv.empty() && (*info)->code().words.back() == uint32_t(k[0] << 8 | k[1]) + 5
+                                             : (*info)->code().words.data() == (*info)->spirv.data()));
+                if (k == first->keys().back()) CHECK(!first->keep());  // (one without its hash)
+                if (info) (*info)->kept_hash.set(note(k).first, note(k).second);
+            }
+            CHECK(first->keep() && std::filesystem::exists(kept));
+        }
+        {
+            // With the hash asked for at the first look: the code is there for it, and nothing is left to ask before keep.
+            static size_t asked, without_code;
+            asked = without_code = 0;
+            const auto hash = [](const ShaderInfo& i) {
+                ++asked, without_code += i.late || i.spirv.empty();
+                i.kept_hash.set(i.spirv.back(), 1);
+            };
+            const auto other = directory / "more" / "hashed.index";
+            const auto pack = ShaderPack::open(path, other, hash);
+            CHECK(pack);
+            if (!pack) return 1;
+            for (int again = 0; again < 2; ++again)
+                for (const auto& k : pack->keys()) {
+                    uint64_t lo = 0, hi = 0;
+                    const auto info = pack->find(k);
+                    CHECK(info && (*info)->kept_hash.get(lo, hi) && lo == uint32_t(k[0] << 8 | k[1]) + 5);
+                }
+            CHECK(asked == pack->size() && !without_code && pack->keep());
+            std::filesystem::remove(other);
+        }
+        const auto same = [&](const ShaderPack& a, const ShaderPack& b) {
+            size_t wrong = 0;
+            for (const auto& k : a.keys()) {
+                const auto x = a.find(k), y = b.find(k);
+                uint64_t lo = 0, hi = 0;
+                if (!x || !y) { ++wrong; continue; }
+                const ShaderInfo &i = **x, &j = **y;
+                const auto words = j.code();
+                wrong += !j.late || !j.spirv.empty() || !j.kept_hash.get(lo, hi) || std::pair(lo, hi) != note(k) || i.stage != j.stage ||
+                         i.flags != j.flags || i.input_mask != j.input_mask || i.uniform_buffers.size() != j.uniform_buffers.size() ||
+                         i.textures.size() != j.textures.size() || !std::ranges::equal(i.spirv, words.words);
+            }
+            return wrong == 0;
+        };
+        const auto plain = ShaderPack::open(path);
+        {
+            const auto second = ShaderPack::open(path, kept);
+            CHECK(second && second->from_kept() && plain && same(*plain, *second) && !second->keep());
+            const auto keys = plain->keys();
+            CHECK(second->read_ahead(keys, stop) >= 2500u * 26 * 4);
+            CHECK(second->read_ahead({}, stop) == 0 && second->read_ahead(std::array<ShaderKey, 1>{ShaderKey{0xEE}}, stop) == 0);
+        }
+        // Damaged or cut short: as if it weren't there. Of a pack with another date: the same.
+        const auto bytes_of = [](const std::filesystem::path& from) {
+            std::ifstream in(from, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+        const auto put = [](const std::filesystem::path& to, const std::string& all) { std::ofstream(to, std::ios::binary | std::ios::trunc) << all; };
+        const std::string good = bytes_of(kept);
+        for (const size_t at : {size_t{0}, size_t{20}, size_t{41}, size_t{60}, good.size() / 2, good.size() - 1}) {
+            std::string bad = good;
+            bad[at] = char(bad[at] ^ 1);
+            put(kept, bad);
+            const auto again = ShaderPack::open(path, kept);
+            CHECK(again && !again->from_kept());
+            put(kept, good.substr(0, at));
+            const auto cut = ShaderPack::open(path, kept);
+            CHECK(cut && !cut->from_kept());
+        }
+        put(kept, good);
+        CHECK(ShaderPack::open(path, kept)->from_kept());
+        const auto date = std::filesystem::last_write_time(path);
+        std::filesystem::last_write_time(path, date + std::chrono::seconds(4));
+        CHECK(!ShaderPack::open(path, kept)->from_kept());
+        std::filesystem::last_write_time(path, date);
+        CHECK(ShaderPack::open(path, kept)->from_kept());
+        std::filesystem::remove_all(directory / "more");
     }
     std::filesystem::remove(path);
     auto missing = ShaderPack::open(path);

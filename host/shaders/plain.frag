@@ -6,4 +6,4 @@
 layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 colour;
 
-void main() { colour = vec4(texture(frame, uv).rgb, 1.0); }
+void main() { colour = shown(texture(frame, uv).rgb); }

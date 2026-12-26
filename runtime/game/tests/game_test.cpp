@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <nx/cpu.h>
@@ -26,8 +27,11 @@
 #include "nx/game/overrides.h"
 #include "nx/game/pacing.h"
 #include "nx/game/start_stage.h"
+#include "nx/game/native.h"
 #include "nx/game/samplers.h"
+#include "nx/game/szs.h"
 #include "nx/game/view.h"
+#include "../src/widened_panes.hpp"
 
 using namespace nx::game;
 
@@ -57,7 +61,10 @@ void log(const char* fmt, ...) {
     va_end(ap);
     std::printf("\n");
 }
+alignas(8) uint8_t g_vr_director[0x28]{};  // VRDirector: for the goggles (+0x20)
+uint64_t g_vr_instance_at = 0;
 uint64_t find_symbol(const char* name) {
+    if (!std::strcmp(name, "_ZN10VRDirector9sInstanceE")) return reinterpret_cast<uint64_t>(&g_vr_instance_at);
     if (!g_v130) return 0;
     for (const HookSite& s : g_v130->sites)
         if (std::strcmp(s.symbol, name) == 0) return kModuleBase + s.offset;
@@ -67,7 +74,10 @@ const LoadedModule* module_at(uint64_t addr) { return addr == kModuleBase ? &g_m
 void flush_log() {}
 // Only the registerSampler_ override calls game code by address, and nothing here runs it (it needs the game's
 // memory; TOAD_SAMPLER_HOOK=verify checks it against the game's own).
-void call(CPU&, uint64_t target) { std::fprintf(stderr, "FAIL: nx::call(%#llx)\n", static_cast<unsigned long long>(target)); std::abort(); }
+void call(CPU&, uint64_t target) {
+    std::fprintf(stderr, "FAIL: nx::call(%#llx)\n", static_cast<unsigned long long>(target));
+    std::abort();
+}
 }  // namespace nx
 
 // ---- a game in miniature ----------------------------------------------------------------------------------------
@@ -87,13 +97,45 @@ struct GuestCamera {  // sead::LookAtCamera's layout
 struct GuestUpdater {
     uint8_t pad[0x28];
     GuestCamera cam;
+    uint8_t between[0x178 - 0x28 - sizeof(GuestCamera)]{};
+    struct GuestShaker* shaker = nullptr;
 };
-static_assert(offsetof(GuestUpdater, cam) == 0x28 && offsetof(GuestCamera, pos) == 0x38 &&
+struct GuestShake {
+    const char* name = "";
+    int32_t frames = 0;
+    float more[3]{};
+};
+struct GuestShaker {
+    int32_t frame = 0;
+    const GuestShake* shake = nullptr;
+};
+static_assert(offsetof(GuestUpdater, cam) == 0x28 && offsetof(GuestUpdater, shaker) == 0x178 && offsetof(GuestShake, frames) == 8 && offsetof(GuestCamera, pos) == 0x38 &&
               offsetof(GuestCamera, at) == 0x44 && offsetof(GuestCamera, up) == 0x50);
 struct GuestDirector {
     const int32_t* views;
     GuestUpdater* const* updaters;
+    void* more[4]{};
+    struct GuestTargets* targets = nullptr;
 };
+struct GuestPose {
+    void* vtable = nullptr;
+    Vec3 trans{};
+};
+struct GuestActor {  // al::LiveActor, and al::CameraAverageTarget's own
+    void* more[9]{};
+    GuestPose* pose = nullptr;
+    uint8_t rest[0x108 - 0x50]{};
+    bool any = false;
+};
+struct GuestTargets {  // al::CameraTargetHolder
+    int32_t count = 0, room = 32;
+    GuestActor** list = nullptr;
+    void* more[5]{};
+    GuestActor* average = nullptr;
+    void* left_out = nullptr;
+};
+static_assert(offsetof(GuestDirector, targets) == 0x30 && offsetof(GuestActor, pose) == 0x48 && offsetof(GuestActor, any) == 0x108 &&
+              offsetof(GuestTargets, average) == 0x38 && offsetof(GuestTargets, left_out) == 0x40);
 
 int32_t g_view_count = 1;
 GuestUpdater g_updater{};
@@ -145,25 +187,115 @@ bool g_ae_reset = false;  // made new at the next step (a scene's start)
 uint64_t g_kit_obj = reinterpret_cast<uint64_t>(g_ae.kit);
 float drawn_exposure = 0.0f;
 
+// The game's sound as far as its players' volumes: GameSystem +0x20 AudioSystem, its +0x38 the info ([0] the AudioMgr,
+// whose +0x38 is the effects' player; +0x40 the music's), a player's count at +0x48 and its table at +0x50.
+struct GuestSound {
+    struct Player {
+        uint64_t pad[9]{};
+        int32_t count = 0;
+        uint64_t table = 0;
+        alignas(8) uint8_t players[3 * 0x88]{};
+        float& volume(int k) { return *reinterpret_cast<float*>(players + k * 0x88 + 0x4c); }
+        explicit Player(int n) : count(n), table(reinterpret_cast<uint64_t>(players)) { for (int k = 0; k < 3; ++k) volume(k) = 1.0f; }
+    } effects{3}, music{2};
+    uint64_t mgr[8]{}, info[9]{}, audio[8]{}, system[5]{};
+    void ready() {
+        mgr[7] = reinterpret_cast<uint64_t>(&effects);
+        info[0] = reinterpret_cast<uint64_t>(mgr), info[8] = reinterpret_cast<uint64_t>(&music);
+        audio[7] = reinterpret_cast<uint64_t>(info);
+        system[4] = reinterpret_cast<uint64_t>(audio);
+    }
+};
+GuestSound g_sound;
+const uint64_t kGuestSystem = reinterpret_cast<uint64_t>(g_sound.system);
+
+// A model of two bones: alModelCafe -> SimpleModelG3D -> ModelObj -> SkeletonObj, and the two halves of the buffer its
+// bones are drawn from. Its uniform block turns with it. Each step moves it 6 units in x and turns its second bone.
+struct GuestModel {
+    alignas(8) uint8_t cafe[0x98]{}, model[0x50]{}, obj[0x90]{}, skeleton[0x60]{}, block[0x80]{};
+    Bone world[2]{};
+    int32_t half = 0;
+    Bone gpu[2][2]{};
+    float x = 0.0f, angle = 0.0f;
+    bool alive = true;    // calculated by the steps
+    int drawn_half = -1;  // what the last frame drew from: the renderer may still read it
+    bool overwritten = false;
+    int turns = 0;        // of the block
+    template <class V>
+    static void put(uint8_t* b, size_t at, V v) { std::memcpy(b + at, &v, sizeof v); }
+    static uint64_t at(const void* p) { return reinterpret_cast<uint64_t>(p); }
+    void ready() {
+        put(cafe, 0x18, at(model));
+        put(model, 0x08, at(obj));
+        put(model, 0x38, at(&half));
+        put(model, 0x40, int32_t(2));
+        put(obj, 0x38, at(skeleton));
+        put(skeleton, 0x20, at(world));
+        put(skeleton, 0x50, uint16_t(2));
+        for (Bone& b : world)
+            for (int i = 0; i < 4; ++i) b.m[i][i] = 1.0f;
+    }
+    void step() {
+        x += 6.0f, angle += 0.4f;
+        world[0].m[3][0] = world[1].m[3][0] = x;
+        world[1].m[0][0] = world[1].m[1][1] = std::cos(angle);
+        world[1].m[0][1] = std::sin(angle), world[1].m[1][0] = -std::sin(angle);
+    }
+    const Bone& drawn(int bone) const { return gpu[half][bone]; }
+};
+GuestModel g_model;
+void game_model_swap(nx::CPU& c) {
+    g_model.half = 1 - g_model.half;
+    c.x[0] = GuestModel::at(g_model.block);
+    call("uniformBlockSwap", c);
+}
+void game_uniform_swap(nx::CPU&) { ++g_model.turns; }
+alignas(8) uint8_t g_effects[8]{};  // the scene's nn::vfx::System
+int effect_turns = 0;
+void game_vfx_swap(nx::CPU& c) {
+    check(c.x[0] == GuestModel::at(g_effects), "the effects' buffers: their system");
+    ++effect_turns;
+}
+void game_model_fill(nx::CPU& c) {
+    check(c.x[0] == GuestModel::at(g_model.model), "updateGPUBuffer gets its model");
+    if (g_model.half == g_model.drawn_half) g_model.overwritten = true;
+    std::memcpy(g_model.gpu[g_model.half], g_model.world, sizeof g_model.world);
+}
+void game_model_calc(nx::CPU& c) {
+    g_model.step();
+    c.x[0] = GuestModel::at(g_model.model);
+    entry("modelUpdateBuffer")(c);
+}
+
 int n_frames = 0, n_calc = 0, n_move = 0, n_predraw = 0, n_agl = 0, n_proj = 0;
 float drawn_x = 0.0f;          // the camera's x when the frame was drawn
 float true_x = 0.0f;           // the camera's x as the game last stepped it
 uint32_t agl_w = 0, agl_h = 0, agl_hw = 0, agl_hh = 0;  // what initAgl was given: docked, handheld
 float proj_aspect = 0.0f, proj_fovy = 0.0f;
 float stick_seen = 0.0f, stick_seen_y = 0.0f, stick_input_y = 0.0f;
+float stick_input_x = 0.25f, stick_alone = 0;
+bool camera_held = false, camera_may_turn = true;
+bool g_between_scenes = false;  // no scene steps: no director, model or kit
+alignas(8) uint8_t g_poser[0x240]{};
+float& poser_at(size_t at) { return *reinterpret_cast<float*>(g_poser + at); }
 
+void hud_step(nx::CPU& c);
+void hud_draw(nx::CPU& c);
 void game_proc_frame(nx::CPU& c) {
     ++n_frames;
     call("controllerMgrCalc", c);
-    c.x[0] = 0x5000;  // GameSystem*
+    c.x[0] = kGuestSystem;
     call("gameSystemMovement", c);
+    hud_draw(c);
     drawn_x = g_updater.cam.pos.x;
     drawn_exposure = g_ae.draw();
+    g_model.drawn_half = g_model.half;
 }
 void game_controller_calc(nx::CPU&) { ++n_calc; }
 void game_movement(nx::CPU& c) {
     ++n_move;
-    check(c.x[0] == 0x5000, "movement gets its GameSystem every step");
+    check(c.x[0] == kGuestSystem, "movement gets its GameSystem every step");
+    if (g_between_scenes) return;
     if (g_ae_reset) g_ae.reset(), g_ae_reset = false;
     g_ae.movement();
     g_updater.cam.pos.x += 10.0f;
@@ -173,13 +305,55 @@ void game_movement(nx::CPU& c) {
     std::memcpy(g_updater.cam.matrix, vm.m, sizeof vm.m);  // as sead::LookAtCamera::doUpdateMatrix
     c.x[0] = reinterpret_cast<uint64_t>(&g_director);
     call("cameraDirectorUpdate", c);
+    if (g_model.alive) {
+        c.x[0] = GuestModel::at(g_model.model);
+        call("modelSwapBuffer", c);
+        c.x[0] = GuestModel::at(g_model.cafe);
+        call("modelCafeCalc", c);
+    }
+    c.x[0] = GuestModel::at(g_effects);
+    call("vfxSwapBuffer", c);
     c.x[0] = g_kit_obj;
     call("kitPreDrawGraphics", c);
+    const uint64_t x0 = c.x[0];
+    c.x[0] = 0;
+    call("getRightStick", c);
+    stick_alone = c.v[0].f32[0];
+    c.x[0] = reinterpret_cast<uint64_t>(g_poser);
+    call("subjectiveUpdate", c);
+    c.x[0] = reinterpret_cast<uint64_t>(g_poser);
+    call("brigadeCalcBaseAngle", c);
+    c.x[0] = x0;
+    hud_step(c);
+}
+// The two cameras that turn with the right stick, as far as the hooks look: held first, then the stick.
+void game_subjective(nx::CPU& c) {
+    c.x[0] = 0;
+    call("padHoldRightStick", c);
+    camera_held = c.x[0] != 0;
     call("getRightStick", c);
     stick_seen = c.v[0].f32[0];
     stick_seen_y = c.v[1].f32[0];
 }
-void game_director_update(nx::CPU&) {}
+void game_calc_base_angle(nx::CPU& c) {
+    c.x[0] = 0;
+    call("padHoldRightStick", c);
+    if (!c.x[0]) return;
+    call("getRightStick", c);
+    const float x = c.v[0].f32[0], y = c.v[1].f32[0];
+    if (std::max(std::fabs(x), std::fabs(y)) <= 0.3f || !camera_may_turn) return;
+    if (std::fabs(x) < std::fabs(y)) poser_at(0xf0) += y * -1.5f;
+    else poser_at(0xf4) += x * -1.5f;
+}
+// As al::CameraShaker::update: the picture's middle off its place while a shake lasts, back after its last frame.
+float g_shaken = 0.0f, g_most_shaken = 0.0f;
+void game_director_update(nx::CPU&) {
+    if (GuestShaker* const s = g_updater.shaker; s && s->shake) {
+        if (s->shake->frames <= s->frame++) *s = {}, g_shaken = 0.0f;
+        else g_shaken = float(s->shake->frames - s->frame + 1);
+    }
+    g_most_shaken = std::max(g_most_shaken, g_shaken);
+}
 void game_pre_draw(nx::CPU& c) {
     ++n_predraw;
     check(c.x[0] == g_kit_obj, "preDrawGraphics gets the kit");
@@ -198,7 +372,7 @@ void game_proj_set(nx::CPU& c) {
     proj_aspect = c.v[3].f32[0];
 }
 void game_right_stick(nx::CPU& c) {
-    c.v[0].f32[0] = 0.25f;
+    c.v[0].f32[0] = stick_input_x;
     c.v[1].f32[0] = stick_input_y;
 }
 void game_other(nx::CPU&) {}
@@ -235,15 +409,16 @@ void game_shadow_set_size(nx::CPU& c) {
 
 // A made-up nn::ui2d layout (1.3.0's offsets): a root and its panes, linked as the game links them.
 struct alignas(16) GuestPane {
-    uint8_t b[0x100] = {};
+    uint8_t b[0x140] = {};
     uint64_t addr() const { return reinterpret_cast<uint64_t>(b); }
     template <class T> T get(size_t o) const { T v; std::memcpy(&v, b + o, sizeof v); return v; }
     template <class T> void set(size_t o, T v) { std::memcpy(b + o, &v, sizeof v); }
-    void init(float x, float w, float h, int origin_h = 0) {
+    void init(float x, float w, float h, const char* name = "", uint64_t vtable = 0x102f5f8) {
+        std::strncpy(reinterpret_cast<char*>(b + 0xb0), name, 24);
+        set<uint64_t>(0, nx::kModuleBase + vtable + 0x10);
         set<float>(0x30, x);
         set<float>(0x48, 1.0f), set<float>(0x4c, 1.0f);
         set<float>(0x50, w), set<float>(0x54, h);
-        set<uint8_t>(0x5b, uint8_t(origin_h << 4));
         set<uint64_t>(0x20, addr() + 0x20), set<uint64_t>(0x28, addr() + 0x20);  // no children
     }
 };
@@ -261,29 +436,122 @@ void link_children(GuestPane& parent, std::initializer_list<GuestPane*> kids) {
 struct alignas(16) GuestLayout {
     uint8_t b[0x40] = {};
 };
-GuestPane g_root, g_corner, g_middle, g_anchored, g_fade, g_frame, g_frame_corner;
+// What a picture or a window is drawn with: one texture (what comes past its edge across), one matrix (its translation
+// first), and the corners' places in the texture.
+struct alignas(16) GuestMaterial {
+    uint8_t b[0x40] = {}, memory[0x40] = {};
+    float corners[8] = {0, 0, 1, 0, 0, 1, 1, 1};
+    uint64_t frame[2] = {};
+    float& moved() { return *reinterpret_cast<float*>(memory + 16); }
+    void init(GuestPane& pane, bool window, uint8_t wrap) {
+        const uint64_t material = reinterpret_cast<uint64_t>(b), at = reinterpret_cast<uint64_t>(memory);
+        b[0x10] = 1 | 1 << 2, memory[0] = uint8_t(0x50 | wrap);
+        std::memcpy(b + 0x18, &at, 8);
+        frame[1] = material;
+        if (window) return pane.set<uint64_t>(0x110, reinterpret_cast<uint64_t>(frame)), pane.set<uint32_t>(0xda, 256 | 256u << 16);
+        pane.set<uint64_t>(0xd8, material), pane.set<uint8_t>(0xf0, 1), pane.set<uint8_t>(0xf1, 1);
+        pane.set<uint64_t>(0xf8, reinterpret_cast<uint64_t>(corners));
+    }
+} g_holes, g_sky, g_dim_frame;
+GuestPane g_root, g_scene, g_corner, g_middle, g_wipe, g_fade, g_iris, g_perforations, g_boot, g_drawing, g_focus, g_dim;
+float calc_holes[2] = {}, calc_sky[2] = {}, calc_dim_width = 0, calc_dim_moved = 0;
+uint32_t calc_dim_frame = 0;
 GuestLayout g_layout;
-float calc_corner_x = 0, calc_middle_x = 0, calc_frame_corner_x = 0;
+float calc_corner_x = 0, calc_middle_x = 0, calc_iris = 0;
+uint8_t calc_flags = 0;
 int n_layout_calc = 0;
+int n_layout_draw = 0;
+void game_layout_draw(nx::CPU&) { ++n_layout_draw; }
+// A coin's number (moved with the scene, 12 units a step) and a player's cursor (TouchEffect), drawn every frame.
+#if defined(_MSC_VER)
+#pragma warning(disable : 4324)  // padded for the guest's alignment: that's what alignas asks for
+#endif
+struct Hud {
+    bool on = false, fade_on = false;
+    GuestPane number, cursor;
+    GuestLayout number_layout, cursor_layout;
+    alignas(16) uint8_t keeper[0x20] = {}, effect[0x160] = {};
+    float number_step = 12, target_x = 0, target_step = 0;
+    float number_x = 0, cursor_x = 0;  // as the frame has them
+    int32_t faded = 0;
+    float cut = 0, jump = 0;  // of the camera, of the number: once, in the next step
+    float& target(int k) { return *reinterpret_cast<float*>(effect + 0x12c + 4 * k); }
+    void ready() {
+        const float size[2] = {1920.0f, 1080.0f};
+        const auto put = [](uint8_t* at, uint64_t v) { std::memcpy(at, &v, 8); };
+        for (auto [pane, layout] : {std::pair{&number, &number_layout}, std::pair{&cursor, &cursor_layout}}) {
+            pane->init(0, 1920, 1080);
+            put(layout->b + 0x18, pane->addr());
+            std::memcpy(layout->b + 0x28, size, 8);
+        }
+        put(keeper + 0x10, reinterpret_cast<uint64_t>(cursor_layout.b));
+        put(effect + 0xe0, reinterpret_cast<uint64_t>(keeper));
+    }
+    void step(nx::CPU& c) {
+        if (!on) return;
+        const uint64_t x0 = c.x[0], x1 = c.x[1];
+        number.set<float>(0x30, number.get<float>(0x30) + number_step + std::exchange(jump, 0.0f));
+        g_updater.cam.pos.x += cut, g_updater.cam.at.x += cut, cut = 0;
+        target_x += target_step;
+        c.x[0] = reinterpret_cast<uint64_t>(effect), c.x[1] = 0;
+        call("touchEffectShow", c);
+        const float at = cursor.get<float>(0x30), way = target_x - at;  // TouchEffect::movement
+        cursor.set<float>(0x30, effect[0x139] && std::fabs(way) > 1.0f ? at + way * 0.6f : target_x);
+        effect[0x139] = 1;
+        c.x[0] = x0, c.x[1] = x1;
+    }
+    void draw(nx::CPU& c) {
+        const uint64_t x0 = c.x[0];
+        if (fade_on) c.x[0] = reinterpret_cast<uint64_t>(&faded), call("screenFaderUpdate", c);
+        if (on)
+            for (GuestLayout* l : {&number_layout, &cursor_layout}) c.x[0] = reinterpret_cast<uint64_t>(l->b), call("ui2dLayoutCalculateImpl", c);
+        c.x[0] = x0;
+    }
+} g_hud;
 void game_layout_calc(nx::CPU& c) {
+    if (c.x[0] == reinterpret_cast<uint64_t>(g_hud.number_layout.b)) {
+        g_hud.number_x = g_hud.number.get<float>(0x30);
+        return;
+    }
+    if (c.x[0] == reinterpret_cast<uint64_t>(g_hud.cursor_layout.b)) {
+        g_hud.cursor_x = g_hud.cursor.get<float>(0x30);
+        return;
+    }
     ++n_layout_calc;
     check(c.x[0] == reinterpret_cast<uint64_t>(g_layout.b), "CalculateImpl gets its layout");
     calc_corner_x = g_corner.get<float>(0x30);
     calc_middle_x = g_middle.get<float>(0x30);
-    calc_frame_corner_x = g_frame_corner.get<float>(0x30);
+    calc_iris = g_iris.get<float>(0x48);
+    calc_flags = g_root.get<uint8_t>(0x58);
+    calc_holes[0] = g_holes.corners[0], calc_holes[1] = g_holes.corners[6];
+    calc_sky[0] = g_sky.corners[4], calc_sky[1] = g_sky.corners[2];
+    calc_dim_width = g_dim.get<float>(0x50), calc_dim_frame = g_dim.get<uint32_t>(0xda), calc_dim_moved = g_dim_frame.moved();
+    g_root.set<uint8_t>(0x58, 0);
 }
-void set_up_layout() {
-    g_root.init(0, 1920, 1080);
-    g_corner.init(-800, 200, 100);        // a counter in the top-left corner, measured from the centre
-    g_middle.init(100, 300, 100);         // a message near the middle
-    g_anchored.init(120, 200, 100, 2);    // anchored to the right edge by the layout itself
-    g_fade.init(0, 1920, 1080);           // a full-screen fade
-    g_frame.init(0, 1920, 1080);          // a full-screen container ...
-    g_frame_corner.init(700, 300, 100);   // ... with a pane at its right side
-    link_children(g_root, {&g_corner, &g_middle, &g_anchored, &g_fade, &g_frame});
-    link_children(g_frame, {&g_frame_corner});
+void hud_step(nx::CPU& c) { g_hud.step(c); }
+void hud_draw(nx::CPU& c) { g_hud.draw(c); }
+void set_up_layout() {  // (as the game's are: everything hangs from small empty panes in the middle)
+    g_root.init(0, 1280, 720, "RootPane", 0x10631f8);
+    g_scene.init(0, 30, 40, "StageSceneLayout");
+    g_corner.init(-594, 30, 40, "CounterCoin");
+    g_middle.init(490, 32, 32, "IconA");  // the button of a message
+    g_wipe.init(0, 30, 40, "WipeFade");
+    g_fade.init(0, 1280, 720, "PicWipeFade", 0x1061278);
+    g_iris.init(0, 512, 512, "WinCircle", 0x1061470);
+    g_iris.set<float>(0x48, 3.0f), g_iris.set<float>(0x4c, 3.0f);
+    g_perforations.init(0, 1312, 8, "PicPerforationsT", 0x1061278);
+    g_boot.init(0, 30, 40, "WindowBoot"), g_drawing.init(0, 1280, 720, "PicWindowBoot", 0x1061278);
+    g_focus.init(0, 30, 40, "Focus"), g_dim.init(480, 750, 750, "WinCircle", 0x1061470);
+    g_dim.set<float>(0x48, 3.0f), g_dim.set<float>(0x4c, 3.0f);
+    g_holes.init(g_perforations, false, 1), g_sky.init(g_drawing, false, 0), g_dim_frame.init(g_dim, true, 0);
+    g_dim_frame.moved() = -1;
+    link_children(g_root, {&g_scene, &g_wipe, &g_boot, &g_focus});
+    link_children(g_boot, {&g_drawing, &g_perforations});
+    link_children(g_focus, {&g_dim});
+    link_children(g_scene, {&g_corner, &g_middle});
+    link_children(g_wipe, {&g_fade, &g_iris});
     const uint64_t root = g_root.addr();
-    const float size[2] = {1920.0f, 1080.0f};
+    const float size[2] = {1280.0f, 720.0f};
     std::memcpy(g_layout.b + 0x18, &root, 8);
     std::memcpy(g_layout.b + 0x28, size, 8);
 }
@@ -292,6 +560,10 @@ alignas(16) uint8_t g_guest_stack[4096];
 // The root heap's size and the effect textures' pool, as the game's own functions were given them.
 uint64_t framework_root_size = 0, dta_size = 0, dta_heap = 0;
 void game_framework_initialize(nx::CPU& c) { framework_root_size = *reinterpret_cast<const uint64_t*>(c.x[0]); }
+float touch_effect_x = 0;
+alignas(8) uint8_t g_rays[0x300]{}, g_edges[2][0x130]{};
+float rays_reach = 0;
+uint32_t edge_size[2]{};
 struct GuestBloom {  // agl::pfx::Bloom's per-view contexts: count +0x580, array +0x588
     alignas(8) uint8_t b[0x590]{};
     alignas(8) uint8_t views[2][0xc98]{};
@@ -299,6 +571,32 @@ struct GuestBloom {  // agl::pfx::Bloom's per-view contexts: count +0x580, array
 } g_bloom;
 float bloom_scale[2] = {};
 void game_bloom_draw(nx::CPU&) { bloom_scale[0] = g_bloom.scale(0), bloom_scale[1] = g_bloom.scale(1); }
+struct GuestDof {  // agl::pfx::DepthOfField's parameters: mask +0x18, count +0x5b0, array +0x5b8
+    alignas(8) uint8_t b[0x5c0]{};
+    alignas(8) uint8_t param[0x548]{};
+    uint64_t list[1]{};
+    float& level() { return *reinterpret_cast<float*>(param + 0x238); }
+} g_dof;
+float dof_level = 0;
+void game_dof_draw(nx::CPU&) { dof_level = g_dof.level(); }
+// al::RenderVariables's constructor: the smaller of the view and what the stress director says (the game's level: 1080).
+struct GuestVariables {
+    alignas(8) uint8_t b[0x700]{};
+} g_variables;
+uint32_t game_level = 1080;
+alignas(8) uint8_t g_stress[0x950]{};  // al::GraphicsStressDirector: docked at +0x948
+void game_stress_y(nx::CPU& c) { c.x[0] = game_level; }
+void game_render_variables(nx::CPU& c) {
+    const uint32_t view = uint32_t(c.x[4]);
+    uint32_t size[2] = {uint32_t(c.x[5]), uint32_t(c.x[6])};
+    if (view == 0) {
+        nx::CPU ask = c;
+        ask.x[0] = reinterpret_cast<uint64_t>(g_stress);
+        call("stressBufferSizeY", ask);
+        size[1] = std::min(size[1], uint32_t(ask.x[0]));
+    }
+    std::memcpy(g_variables.b, size, sizeof size);
+}
 void game_dta_initialize(nx::CPU& c) { dta_size = c.x[2], dta_heap = c.x[4]; }
 
 uint64_t g_now = 0;
@@ -322,15 +620,39 @@ void set_up_module() {
     entry("initAgl") = &game_init_agl;
     entry("perspectiveSet") = &game_proj_set;
     entry("getRightStick") = &game_right_stick;
+    entry("padHoldRightStick") = +[](nx::CPU& c) { c.x[0] = std::max(std::fabs(stick_input_x), std::fabs(stick_input_y)) > 0.5f; };
+    entry("subjectiveUpdate") = &game_subjective;
+    entry("brigadeCalcBaseAngle") = &game_calc_base_angle;
+    entry("screenFaderUpdate") = +[](nx::CPU& c) { ++*reinterpret_cast<int32_t*>(c.x[0]); };
     entry("initializeGraphicsSystem") = &game_init_graphics;
     entry("alInitDrawInfo") = &game_init_draw_info;
+    entry("layoutPosFromWorld") = +[](nx::CPU& c) { *reinterpret_cast<float*>(c.x[0]) = 480.0f; };
+    entry("layoutDisplayWidth") = +[](nx::CPU& c) { c.x[0] = 1280; };
+    entry("touchEffectShow") = +[](nx::CPU& c) {
+        if (c.x[1]) touch_effect_x = *reinterpret_cast<const float*>(c.x[1]);
+        else g_hud.target(0) = g_hud.target_x;
+    };
     entry("euiSetupDrawInfoOrtho") = &game_setup_ortho;
     entry("shadowMapSetSize") = &game_shadow_set_size;
     entry("ui2dLayoutCalculateImpl") = &game_layout_calc;
     entry("euiLayoutCalculateImpl") = &game_layout_calc;
+    entry("ui2dLayoutDraw") = &game_layout_draw;
     entry("frameworkInitialize") = &game_framework_initialize;
     entry("dynamicTextureAllocatorInit") = &game_dta_initialize;
     entry("bloomDraw") = &game_bloom_draw;
+    entry("pfxDofDraw") = &game_dof_draw;
+    entry("godRayDraw") = +[](nx::CPU& c) { rays_reach = *reinterpret_cast<const float*>(c.x[0] + 0x248); };
+    entry("edgeDrawerDraw") = +[](nx::CPU& c) {
+        for (const int i : {0, 1}) edge_size[i] = *reinterpret_cast<const uint32_t*>(c.x[3 + i] + 0x30);
+    };
+    entry("stressBufferSizeY") = &game_stress_y;
+    entry("renderVariablesCtor") = &game_render_variables;
+    entry("modelCafeCalc") = &game_model_calc;
+    entry("modelSwapBuffer") = &game_model_swap;
+    entry("modelUpdateBuffer") = &game_model_fill;
+    entry("uniformBlockSwap") = &game_uniform_swap;
+    entry("vfxSwapBuffer") = &game_vfx_swap;
+    g_model.ready();
     g_updater.cam.pos = {0, 100, 500};
     g_updater.cam.at = {0, 0, 0};
     g_updater.cam.up = {0, 1, 0};
@@ -354,7 +676,7 @@ static void test_table() {
         check(s.size > 0, "sites have a size");
         if (s.use == Use::Override) ++overrides;
     }
-    check(overrides == 23, "twenty-three overrides");
+    check(overrides == 51, "fifty-one overrides");
     for (const char* id : {"procFrame", "gameSystemMovement", "controllerMgrCalc", "initAgl", "perspectiveSet",
                            "initializeGraphicsSystem", "alInitDrawInfo", "euiSetupDrawInfoOrtho", "ui2dLayoutCalculateImpl",
                            "euiLayoutCalculateImpl", "shadowMapSetSize"})
@@ -384,11 +706,108 @@ static void test_dispatched_list() {
         bool found = false;
         for (const HookSite& s : v->sites)
             if (s.offset == offset && std::strcmp(s.symbol, symbol) == 0 && s.use == Use::Override) found = true;
+        for (const native::Function& n : native::functions())
+            if (n.offset == offset && std::strcmp(n.symbol, symbol) == 0) found = true;
         check(found, "dispatched: an override of the table");
         ++rows;
     }
-    check(rows == 18, "dispatched: the eighteen directly called overrides");
+    check(rows == 45, "dispatched: the forty-five directly called overrides");
 #endif
+}
+
+// nx/game/native.h against the game's own way: pair by pair.
+namespace {
+struct Sensor {
+    uint64_t vtable;
+    uint32_t kind;
+    float place[3], radius;
+    uint16_t most, hits;
+    uint64_t array;
+    uint8_t between[0x18];
+    uint64_t host;
+    uint64_t told[8];
+};
+static_assert(offsetof(Sensor, place) == 0xc && offsetof(Sensor, most) == 0x1c && offsetof(Sensor, array) == 0x20 &&
+              offsetof(Sensor, host) == 0x40);
+struct Group {
+    int32_t most, count;
+    uint64_t array;
+};
+
+void plain_hits(nx::CPU& c) {
+    const auto* a = reinterpret_cast<const Group*>(c.x[1]);
+    const auto* b = reinterpret_cast<const Group*>(c.x[2]);
+    const auto tell = [](Sensor& s, Sensor& other) {
+        if (s.hits < s.most) reinterpret_cast<uint64_t*>(s.array)[s.hits++] = reinterpret_cast<uint64_t>(&other);
+    };
+    for (int32_t i = 0; i < a->count; ++i)
+        for (int32_t j = 0; j < b->count; ++j) {
+            Sensor& p = *reinterpret_cast<Sensor**>(a->array)[i];
+            Sensor& q = *reinterpret_cast<Sensor**>(b->array)[j];
+            if (p.host == q.host) continue;
+            const float x = p.place[0] - q.place[0], y = p.place[1] - q.place[1], z = p.place[2] - q.place[2];
+            const float r = p.radius + q.radius;
+            if ((x * x + y * y) + z * z >= r * r) continue;
+            if ((q.kind | 2) != 2) tell(p, q);
+            if ((p.kind | 2) != 2) tell(q, p);
+        }
+}
+
+void other_hits(nx::CPU& c) {
+    plain_hits(c);
+    ++(*reinterpret_cast<Sensor**>(reinterpret_cast<const Group*>(c.x[1])->array))->hits;
+}
+}  // namespace
+
+static void test_native() {
+    const auto functions = native::functions();
+    check(functions.size() == 1, "native: the sensors");
+    std::minstd_rand random(3);
+    const auto to = [&](float most) { return float(random() % 20001) / 10000.0f * most - most; };
+    // Groups of every size, places that touch and that don't, some not numbers, arrays that fill up.
+    int different = 0, told = 0;
+    for (int round = 0; round < 400; ++round) {
+        std::vector<Sensor> sensors(random() % 40 + (round % 50 == 0 ? 300 : 1));
+        std::array<std::vector<uint64_t>, 2> lists;
+        for (Sensor& s : sensors) {
+            s = {};
+            s.kind = random() % 4;
+            for (float& f : s.place) f = to(round % 2 ? 60.0f : 400.0f);
+            s.radius = 20 + to(20);
+            if (random() % 20 == 0) s.place[random() % 3] = std::numeric_limits<float>::quiet_NaN();
+            if (random() % 20 == 0) s.radius = std::numeric_limits<float>::infinity();
+            s.most = uint16_t(random() % 9);
+            s.array = reinterpret_cast<uint64_t>(s.told);
+            s.host = random() % 8;
+            lists[random() % 2].push_back(reinterpret_cast<uint64_t>(&s));
+        }
+        Group groups[2];
+        for (size_t k = 0; k < 2; ++k)
+            groups[k] = {512, int32_t(lists[k].size()), reinterpret_cast<uint64_t>(lists[k].data())};
+        const bool one = random() % 4 == 0;  // (a group against itself)
+        nx::CPU c{};
+        c.x[1] = reinterpret_cast<uint64_t>(&groups[0]), c.x[2] = reinterpret_cast<uint64_t>(&groups[one ? 0 : 1]);
+        const std::vector<Sensor> before = sensors;
+        plain_hits(c);
+        const std::vector<Sensor> wanted = sensors;
+        std::copy(before.begin(), before.end(), sensors.begin());
+        functions[0].fn(c);
+        if (!sensors.empty()) different += std::memcmp(sensors.data(), wanted.data(), sensors.size() * sizeof(Sensor)) != 0;
+        for (const Sensor& s : sensors) told += s.hits;
+        std::copy(before.begin(), before.end(), sensors.begin());
+        native::set_original(0, plain_hits);
+        functions[0].check(c);
+    }
+    check(!different && told > 1000, "native: the sensors are told of the same others in the same order");
+    check(native::checked().calls == 400 && !native::checked().different, "native: the check finds them the same");
+    Sensor alone{};
+    uint64_t list = reinterpret_cast<uint64_t>(&alone);
+    Group group{1, 1, reinterpret_cast<uint64_t>(&list)};
+    nx::CPU c{};
+    c.x[1] = c.x[2] = reinterpret_cast<uint64_t>(&group);
+    native::set_original(0, other_hits);
+    functions[0].check(c);
+    check(native::checked().different == 1 && alone.hits == 1, "native: the check reports a difference, and the game's stands");
 }
 
 static void test_fixed_step() {
@@ -444,6 +863,9 @@ static void test_camera_math() {
     check(!lerp_camera(a, far, 0.5f, out) && near(out.pos.x, 5000), "a cut is not interpolated");
     const LookAt turned{{0, 0, 10}, {10, 0, 10}, {0, 1, 0}};  // 90 degrees
     check(!lerp_camera(a, turned, 0.5f, out), "a sharp turn is a cut");
+    check(near(lerp_fovy(0.60f, 0.64f, 0.25f), 0.61f), "a zoom goes between the steps");
+    check(lerp_fovy(0.60f, 0.90f, 0.25f) == 0.90f && lerp_fovy(0.0f, 0.64f, 0.25f) == 0.64f && lerp_fovy(0.60f, 0.64f, NAN) == 0.64f,
+          "a cut's field of view, or an unknown one, is the newer");
     auto rolled = b;
     rolled.up = {0, -1, 0};
     check(!lerp_camera(a, rolled, 0.5f, out) && near(out.up.y, -1.0f), "opposite up vectors do not collapse at the midpoint");
@@ -452,6 +874,253 @@ static void test_camera_math() {
     auto collapsed = b;
     collapsed.at = collapsed.pos;
     check(!lerp_camera(a, collapsed, 0.5f, out), "a camera with no viewing direction is not interpolated");
+}
+
+static void test_bones() {
+    const auto bone = [](float angle, float scale, float x) {
+        Bone b{};
+        b.m[0][0] = b.m[1][1] = std::cos(angle) * scale;
+        b.m[0][1] = std::sin(angle) * scale, b.m[1][0] = -std::sin(angle) * scale;
+        b.m[2][2] = scale, b.m[3][0] = x, b.m[3][3] = 1.0f;
+        return b;
+    };
+    const auto length = [](const Bone& b) { return std::hypot(b.m[0][0], b.m[0][1], b.m[0][2]); };
+    Bone out[2]{};
+    const Bone a[2] = {bone(0.0f, 1.0f, 0.0f), bone(0.0f, 2.0f, 10.0f)};
+    const Bone b[2] = {bone(0.0f, 1.0f, 8.0f), bone(1.2f, 2.0f, 30.0f)};
+    check(lerp_bones(a, b, 2, 0.5f, out) && near(out[0].m[3][0], 4) && near(out[1].m[3][0], 20), "bones: halfway");
+    check(near(length(out[1]), 2.0f) && near(std::atan2(out[1].m[0][1], out[1].m[0][0]), 0.6f),
+          "bones: a turning bone keeps its size");
+    check(lerp_bones(a, b, 2, 0.0f, out) && near(out[1].m[3][0], 10) && near(out[1].m[0][0], 2) && near(out[1].m[0][1], 0), "bones: at the older step");
+    const Bone back[2] = {bone(0.0f, 1.0f, 8.0f), bone(3.0f, 2.0f, 30.0f)};
+    check(lerp_bones(a, back, 2, 0.5f, out) && std::memcmp(&out[1], &back[1], 48) == 0 && near(out[1].m[3][0], 20),
+          "bones: one that turned round has the newer step's axes and still moves on");
+    const Bone gone[2] = {bone(0.0f, 1.0f, 8.0f), bone(0.0f, 0.0f, 30.0f)};
+    check(lerp_bones(a, gone, 2, 0.5f, out) && length(out[1]) == 0.0f, "bones: one scaled away is away");
+    const Bone far[2] = {bone(0.0f, 1.0f, 900.0f), bone(0.0f, 2.0f, 910.0f)};
+    check(!lerp_bones(a, far, 2, 0.5f, out), "bones: a jump is not a movement");
+    check(!lerp_bones(a, b, 2, NAN, out) && !lerp_bones(a, b, 0, 0.5f, out), "bones: nothing to go by");
+}
+
+// Photo mode's camera, and the game standing for it; the shakes left out.
+static void test_photo(nx::CPU& c) {
+    const LookAt game{{0, 300, 400}, {0, 0, 0}, {0, 1, 0}};
+    const auto between = [](Vec3 a, Vec3 b) { const Vec3 d = a - b; return std::sqrt(dot(d, d)); };
+    PhotoPose pose;
+    LookAt seen;
+    check(photo_camera(game, game.at, pose, seen) && between(seen.pos, game.pos) < 0.01f && between(seen.at, game.at) < 0.01f, "photo: begun as the game had it");
+    pose.turn = 1.5707963f;
+    check(photo_camera(game, game.at, pose, seen) && near(seen.pos.x, 400, 0.01) && near(seen.pos.z, 0, 0.01) && near(seen.pos.y, 300, 0.01), "photo: a quarter round it, as far off and as high");
+    pose = {.tilt = 3.0f};
+    check(photo_camera(game, game.at, pose, seen) && pose.tilt < 1.0f && seen.pos.y < 500 && seen.pos.z > 0 && near(between(seen.pos, seen.at), 500, 0.01), "photo: up to nearly straight above, not over");
+    pose = {.side = 0.5f};
+    check(photo_camera(game, game.at, pose, seen) && near(seen.pos.x, 250, 0.01) && near(seen.at.x, 250, 0.01) && near(seen.at.y, 0, 0.01), "photo: moved to the side, the same way it looks");
+    pose = {};
+    for (int i = 0; i < 1000; ++i) pose = photo_moved(pose, {.turn = 1, .nearer = 1, .up = 5}, 0.05f);
+    check(near(pose.distance, 0.15f) && pose.up <= 1.5f && std::abs(pose.turn) <= 3.15f, "photo: within its limits");
+    const PhotoPose kept = photo_moved(pose, {.turn = NAN}, 0.05f);
+    check(kept.turn == pose.turn && photo_moved(pose, {.turn = 1}, NAN).turn == pose.turn, "photo: no number, no movement");
+    pose = {};
+    check(photo_camera({{0, 100, 0}, {0, 0, 0}, {0, 0, -1}}, {0, 0, 0}, pose, seen) && near(seen.up.z, -1, 0.001) && near(seen.pos.y, 100, 0.01), "photo: from straight above the same side stays up");
+    check(!photo_camera({{1, 1, 1}, {1, 1, 1}, {0, 1, 0}}, {0, 0, 0}, pose, seen), "photo: a camera without a direction");
+
+    // A course's first view: the camera looks at a point right before it, the captain stands far off at the picture's edge.
+    // However the player turns, tilts and nears it, he stays where he was in the picture.
+    const LookAt start{{0, 500, 0}, {0, 500, -30}, {0, 1, 0}};
+    const Vec3 toad{900, 100, -3000};
+    const auto place = [](const LookAt& l, Vec3 p) {  // right, up and depth from the camera
+        const Vec3 to = normalize(l.at - l.pos), right = normalize(cross(to, l.up)), d = p - l.pos;
+        return Vec3{dot(d, right) / dot(d, to), dot(d, cross(right, to)) / dot(d, to), dot(d, to)};
+    };
+    const Vec3 round = photo_pivot(start, &toad), was = place(start, toad);
+    check(between(round, toad) == 0, "photo: walked round the captain");
+    pose = {};
+    check(photo_camera(start, round, pose, seen) && between(seen.pos, start.pos) < 0.01f && between(seen.at, start.at) < 0.01f && between(seen.up, start.up) < 1e-5f, "photo: begun as the course's first view");
+    for (const PhotoPose p : {PhotoPose{.turn = 1.2f}, PhotoPose{.turn = -2.5f, .tilt = 0.7f}, PhotoPose{.tilt = -0.3f, .distance = 0.4f}}) {
+        pose = p;
+        const bool ok = photo_camera(start, round, pose, seen);
+        const Vec3 now = place(seen, toad);
+        check(ok && near(now.x, was.x, 1e-3) && near(now.y, was.y, 1e-3) && near(now.z, was.z * p.distance, 0.5), "photo: the captain keeps his place in the picture");
+    }
+    const Vec3 behind{0, 500, 2000}, here{0, 480, 10};
+    check(near(photo_pivot(start, &behind).z, -2000, 0.01) && photo_pivot(start, &here).z == -30 && photo_pivot(start, nullptr).z == -30, "photo: the pivot without the captain in the picture");
+    const LookAt rolled{{0, 0, 1000}, {0, 0, 0}, {0.6f, 0.8f, 0}};
+    pose = {};
+    check(photo_camera(rolled, {0, 0, 0}, pose, seen) && between(seen.up, rolled.up) < 1e-4f, "photo: a camera on its side stays so");
+
+    for (const int rate : {60, 120}) {
+        Settings s;
+        s.frame_rate = rate;
+        set_settings(s);
+        const auto frame = [&] { g_now += 1'000'000'000 / uint64_t(rate), call("procFrame", c); };
+        for (int i = 0; i < 4; ++i) frame();
+        const int moves = n_move, prepared = n_predraw, layouts = n_layout_draw, turned = effect_turns;
+        const LookAt own{{true_x, g_updater.cam.pos.y, g_updater.cam.pos.z}, {g_updater.cam.at.x - g_updater.cam.pos.x + true_x, g_updater.cam.at.y, g_updater.cam.at.z}, {0, 1, 0}};
+        set_photo(true);
+        photo_input({.side = 1});
+        for (int i = 0; i < 30; ++i) frame();
+        call("ui2dLayoutDraw", c);
+        PhotoPose there;
+        LookAt first;
+        photo_camera(own, own.at, there, first);
+        check(photo() && n_move == moves && n_predraw == prepared + 30 && n_layout_draw == layouts, "photo: the game stands, each picture is prepared once, without layouts");
+        check(effect_turns == turned + 30, "photo: each picture has a buffer of its own for the effects");
+        check(std::abs(drawn_x - first.pos.x) + std::abs(g_updater.cam.pos.z - first.pos.z) > 0.01f, "photo: the picture is seen from where the player went");
+        set_photo(false);
+        frame(), frame(), frame(), frame();
+        call("ui2dLayoutDraw", c);
+        check(n_move > moves && n_layout_draw == layouts + 1 && near(true_x, own.pos.x + 10.0f * float(n_move - moves), 0.01), "photo: the game goes on from its own camera");
+        check(n_move - moves <= 4, "photo: without catching up the time it stood");
+    }
+    // Round the captain, or round the middle of two; a camera that follows nobody turns about what it looks at.
+    {
+        Settings s;
+        set_settings(s);
+        GuestPose alone{}, middle{};
+        GuestActor captain{}, average{};
+        GuestActor* list[1] = {&captain};
+        captain.pose = &alone, average.pose = &middle, average.any = true;
+        GuestTargets targets;
+        targets.list = list, targets.average = &average;
+        g_director.targets = &targets;
+        const auto frame = [&] { g_now += 16'666'667, call("procFrame", c); };
+        for (const int who : {0, 1, 2, 3}) {
+            for (int i = 0; i < 3; ++i) frame();
+            const LookAt own{g_updater.cam.pos, g_updater.cam.at, g_updater.cam.up};
+            alone.trans = {own.at.x + 100, own.at.y + 20, own.at.z - 700}, middle.trans = {own.at.x - 90, own.at.y, own.at.z - 1500};
+            targets.count = who ? 1 : 0, targets.left_out = who >= 2 ? &targets : nullptr, average.any = who == 2;
+            const Vec3 pivot = who == 1 ? alone.trans : who == 2 ? middle.trans : own.at;
+            const auto off = [&](Vec3 p) { const Vec3 d = p - pivot; return std::sqrt(dot(d, d)); };
+            set_photo(true);
+            photo_input({.turn = 1});
+            for (int i = 0; i < 40; ++i) frame();
+            const Vec3 seen_from{drawn_x, g_updater.cam.pos.y, g_updater.cam.pos.z};
+            check(near(off(seen_from), off(own.pos), 0.5) && between(seen_from, own.pos) > 100, "photo: turned about whom the camera follows");
+            set_photo(false);
+        }
+        g_director.targets = nullptr;
+        for (int i = 0; i < 3; ++i) frame();
+    }
+    // No scene to look at, or the goggles: it ends.
+    Settings s;
+    set_settings(s);
+    g_between_scenes = true;
+    g_now += 16'666'667, call("procFrame", c);
+    set_photo(true);
+    g_now += 16'666'667, call("procFrame", c);
+    check(!photo(), "photo: nothing between two scenes");
+    g_between_scenes = false;
+
+    // Shakes: seen as they are, or not at all, and then the middle is where it belongs.
+    static const GuestShake blow{"blow", 20, {}};
+    static GuestShaker shaker;
+    g_updater.shaker = &shaker;
+    for (const bool shake : {true, false}) {
+        s.camera_shake = shake;
+        set_settings(s);
+        g_most_shaken = 0;
+        shaker = {0, &blow};
+        for (int i = 0; i < 30; ++i) g_now += 16'666'667, call("procFrame", c);
+        check((g_most_shaken > 0) == shake && g_shaken == 0 && !shaker.shake, shake ? "a shake is the game's" : "shakes left out");
+    }
+    shaker = {0, &blow};
+    s.camera_shake = true;
+    set_settings(s);
+    for (int i = 0; i < 5; ++i) g_now += 16'666'667, call("procFrame", c);
+    s.camera_shake = false;
+    set_settings(s);
+    for (int i = 0; i < 2; ++i) g_now += 16'666'667, call("procFrame", c);
+    check(g_shaken == 0, "one going on ends, and the picture's middle is put back");
+    g_updater.shaker = nullptr;
+}
+
+// Models between steps, and the halves of their buffers in frames of one, none and several steps.
+static void test_models(nx::CPU& c) {
+    const auto frame = [&](int fps) {
+        g_now += 1'000'000'000 / uint64_t(fps);
+        const int moves = n_move;
+        call("procFrame", c);
+        return n_move - moves;
+    };
+    Settings s;
+    s.frame_rate = 120;
+    set_settings(s);
+    frame(120);
+    g_model.overwritten = false;
+    bool steps_only = true;
+    for (int i = 0; i < 40; ++i) frame(120), steps_only = steps_only && near(g_model.drawn(0).m[3][0], g_model.x);
+    check(steps_only && !g_model.overwritten, "120 fps: the models stand between steps unless asked for");
+
+    s.interpolate_models = true;
+    set_settings(s);
+    for (int i = 0; i < 4; ++i) frame(120);
+    float last = g_model.drawn(0).m[3][0];
+    bool even = true, own = true, sized = true;
+    for (int i = 0; i < 60; ++i) {
+        frame(120);
+        const Bone &b0 = g_model.drawn(0), &b1 = g_model.drawn(1);
+        even = even && near(b0.m[3][0] - last, 3.0f, 0.05);
+        sized = sized && near(std::hypot(b1.m[0][0], b1.m[0][1]), 1.0f);
+        own = own && g_model.world[0].m[3][0] == g_model.x;
+        last = b0.m[3][0];
+    }
+    check(even, "models interpolated: half a step's way in every frame of two");
+    check(sized && own, "models interpolated: turning bones keep their size, the game's own bones stay the game's");
+    check(!g_model.overwritten, "models interpolated: a frame never writes what the last one is drawn from");
+    // One the game stops calculating is left in its last pose, and then alone.
+    g_model.alive = false;
+    for (int i = 0; i < 4; ++i) frame(120);
+    check(near(g_model.drawn(0).m[3][0], g_model.x) && !g_model.overwritten, "a model that stops ends in its last pose");
+    const int32_t half = g_model.half;
+    g_model.world[0].m[3][0] = -5.0f;  // (its memory is something else's now)
+    for (int i = 0; i < 4; ++i) frame(120);
+    check(g_model.half == half && g_model.world[0].m[3][0] == -5.0f, "a model that is gone is not touched");
+    g_model.world[0].m[3][0] = g_model.x;
+    g_model.alive = true;
+    for (int i = 0; i < 5; ++i) frame(120);
+    // The scene is left: its memory is another's now, full of numbers that are no pointers. None is followed.
+    {
+        const GuestDirector director = g_director;
+        const auto numbers = [](uint8_t* b, size_t n) { for (size_t i = 0; i + 8 <= n; i += 8) GuestModel::put(b, i, uint64_t(0x3f80000000000008)); };
+        g_between_scenes = true;
+        g_director = {reinterpret_cast<const int32_t*>(uintptr_t(0x3f80000000000008)), reinterpret_cast<GuestUpdater* const*>(uintptr_t(0x3f80000000000008))};
+        numbers(g_model.cafe, sizeof g_model.cafe);
+        const int prepared = n_predraw, turned = g_model.half, effects = effect_turns;
+        for (int i = 0; i < 6; ++i) frame(120);
+        check(n_predraw <= prepared + 1 && g_model.half == turned && effect_turns <= effects + 1, "a scene that was left is neither read nor prepared again");
+        g_director = director;
+        numbers(g_model.model, sizeof g_model.model), numbers(g_model.obj, sizeof g_model.obj), numbers(g_model.skeleton, sizeof g_model.skeleton);
+        g_model.ready();
+        g_between_scenes = false;
+        for (uint8_t* part : {g_model.model, g_model.obj, g_model.skeleton}) {  // one that goes later on the way
+            for (int i = 0; i < 4; ++i) frame(120);
+            g_between_scenes = true;
+            numbers(part, 0x40);
+            for (int i = 0; i < 4; ++i) frame(120);
+            g_model.ready();
+            g_between_scenes = false;
+        }
+        for (int i = 0; i < 5; ++i) frame(120);
+    }
+    // Switched off between steps: the last pose at once.
+    s.interpolate_models = false;
+    set_settings(s);
+    frame(120);
+    check(near(g_model.drawn(0).m[3][0], g_model.x) && !g_model.overwritten, "switched off: the models at their steps");
+
+    // Two steps in a frame turn the buffers once.
+    s.frame_rate = 30;
+    set_settings(s);
+    frame(30);
+    g_model.overwritten = false;
+    g_model.turns = effect_turns = 0;
+    int steps = 0;
+    for (int i = 0; i < 20; ++i) steps += frame(30);
+    check(steps == 40 && g_model.turns == 20 && effect_turns == 20 && !g_model.overwritten,
+          "30 fps: a frame's second step writes the half its first one did, not the last frame's");
+    check(near(g_model.drawn(0).m[3][0], g_model.x), "30 fps: the newest pose is drawn");
+    set_settings({});
+    frame(60);
 }
 
 static void test_display() {
@@ -471,6 +1140,9 @@ static void test_display() {
     check(p.width == 2560 && p.height == 1440, "handheld scale 2: 2560x1440");
     p = plan_display(0.0f, 1.5f, kHandheldHeight);
     check(p.width == 1920 && p.height == 1080, "handheld scale 1.5: 1920x1080");
+    p = plan_display(0.0f, 1701.0f / 1080.0f);
+    check(p.width == 3024 && p.height == 1700 && scene_buffer_size(1920, 1920, p.width) == 3024 &&
+              scene_buffer_size(1080, 1080, p.height) == 1700, "a 3024x1701 picture and its scene lose no column");
     p = plan_display(21.0f / 9.0f, 1.0f, kHandheldHeight);
     check(p.width == 1680 && p.height == 720 && p.wide, "handheld 21:9: 1680x720");
     const DisplayPlan uw = plan_display(21.0f / 9.0f);
@@ -509,28 +1181,65 @@ static void test_display() {
     check(widen_layout_size(lw, 1080.0f, 2.0f) && near(lw, 3840.0f), "an eui screen's size widened");
     lw = 800.0f;
     check(!widen_layout_size(lw, 600.0f, 2.0f) && near(lw, 800.0f), "an eui size of another shape is left");
-    // The panes: on a screen 1.3125 times as wide (21:9) the extra is 600 units, 300 at each side.
+    // The panes of a 1280x720 layout on a screen 1.3125 times as wide (21:9): 200 units more at each side.
     const float k = 1.3125f;
-    PaneAction a = layout_pane({-800, 200, 100, 0, false}, 1920, 1080, k, HudPlace::edges);
-    check(near(a.shift, -300.0f) && !a.widen, "edges: a pane at the left moves 300 to the left");
-    a = layout_pane({700, 200, 100, 0, false}, 1920, 1080, k, HudPlace::edges);
-    check(near(a.shift, 300.0f), "edges: a pane at the right moves right");
-    a = layout_pane({100, 300, 100, 0, false}, 1920, 1080, k, HudPlace::edges);
-    check(a.shift == 0.0f, "edges: a pane near the middle stays");
-    a = layout_pane({-700, 1200, 100, 0, false}, 1920, 1080, k, HudPlace::edges);
-    check(a.shift == 0.0f, "edges: a bar wider than half the screen stays");
-    a = layout_pane({-800, 200, 100, 1, false}, 1920, 1080, k, HudPlace::edges);
-    check(a.shift == 0.0f, "edges: a pane anchored to a side follows its parent instead");
-    a = layout_pane({-800, 200, 100, 0, false}, 1920, 1080, k, HudPlace::centre);
-    check(a.shift == 0.0f, "centre: nothing moves");
-    a = layout_pane({0, 1920, 1080, 0, false}, 1920, 1080, k, HudPlace::centre);
-    check(a.widen && !a.descend, "centre: a full-screen overlay still covers the screen");
-    a = layout_pane({0, 1920, 1080, 0, true}, 1920, 1080, k, HudPlace::centre);
-    check(!a.widen && !a.descend, "centre: a full-screen container keeps its panes in the middle");
-    a = layout_pane({0, 1920, 1080, 0, true}, 1920, 1080, k, HudPlace::edges);
-    check(a.widen && a.descend, "edges: a full-screen container widens and its panes are looked at");
-    a = layout_pane({-800, 200, 100, 0, false}, 1920, 1080, 1.0f, HudPlace::edges);
-    check(a.shift == 0.0f && !a.widen, "16:9: nothing");
+    const auto plan = [](PaneView v, float widen, HudPlace place = HudPlace::edges) { return plan_pane(v, 1280, 720, widen, place); };
+    constexpr PaneKind pic = PaneKind::picture, win = PaneKind::window;
+    const PaneView coins{"StageSceneLayout", "CounterCoin", PaneKind::other, -594, 30, 40}, clock{"StageSceneLayout", "CounterTime", PaneKind::other, 596, 30, 40};
+    check(near(plan(coins, k).move, -200) && near(plan(clock, k).move, 200), "edges: the coins and the clock go to theirs");
+    check(near(plan(coins, 2).move, -640) && plan(coins, k, HudPlace::centre).move == 0 && plan(coins, 1).move == 0,
+          "32:9; in the middle; 16:9");
+    check(near(plan({"RootPane", "Item", PaneKind::other, -224, 30, 40}, k).move, -100), "edges: one that comes flying in, by and by");
+    check(plan({"RootPane", "Hit", PaneKind::other, -446, 400, 580, 0, 1}, k).move == 0, "the book's pages stay where they can be hit");
+    check(plan({"SeasonSelect", "VRIntro", PaneKind::other, -336, 30, 40}, k).move == 0, "a word stays with its button");
+    PaneAction a = plan({"WipeFade", "PicWipeFade", pic, 0, 1280, 720}, k, HudPlace::centre);
+    check(near(a.width, k) && a.move == 0 && a.scale == 1, "a fade covers the screen, wherever the HUD is");
+    a = plan({"RootPane", "PicBaseT", pic, -650, 1300, 300, 0, 1}, k);
+    check(near(a.width, k) && near(a.move, -650 * 0.3125f), "a bar measured from its left end widens to both sides");
+    check(near(plan({"PauseMenu", "PicFrameB", pic, 0, 1280, 80}, k).width, k), "a bar at the bottom");
+    check(plan({"Spotlight_00", "PicLight_00", pic, 0, 1300, 1300}, k).width == 1, "a spotlight stays round");
+    a = plan({"Master", "img_bg2P", pic, 400, 800, 900}, k);
+    check(near(a.width, k) && near(a.move, 125), "two halves: from the middle to the edge");
+    check(plan({"Book", "PicPage", pic, 320, 640, 500}, k).width == 1, "a picture that only happens to be there");
+    a = plan({"RootPane", "Curtain", PaneKind::other, 680, 30, 40}, k);
+    check(near(a.move, 212.5f) && a.descend, "the curtain comes from beyond the edge");
+    a = plan({"CurtainSubOrig", "PicCurtainBase", pic, 300, 1280, 720, 300 * (k - 1), 1}, k);
+    check(near(a.width, k) && a.move == 0, "and is as wide as the screen on its way");
+    // The pages of the controls while they slide by half a page: each a screen's width from the next, and in its own shape.
+    a = plan({"WindowControlInfo", "Mover", PaneKind::other, -640, 32, 32}, k);
+    check(near(a.move, -200), "the pages slide by the screen's width");
+    check(near(plan({"Mover", "Page_1PHandheld", PaneKind::other, 640, 32, 32, a.move}, k).move, 400), "the next page is beyond the edge");
+    check(plan({"Page_1PTV", "img_1PTV", pic, 0, 1280, 720}, k).width == 1, "a drawing with words beside it isn't stretched");
+    a = plan({"BorderPane", "BorderWindow", win, 0, 1280, 720}, k);
+    check(near(a.width, k) && a.scale == 1, "the frame about the screen");
+    for (const float wide : {1.25f, 1.3125f, 2.0f}) {
+        a = plan({"WipeContinue", "WinCircle", win, 0, 1536, 1536}, wide);
+        check(a.width == 1 && 1536 * a.scale >= 1280 * wide - 0.1f && !a.descend, "a closed round hole covers the screen");
+    }
+    a = plan({"Focus", "WinCircle", win, 480, 2250, 2250}, k);
+    check(a.scale == 1 && a.width == 1 && a.move == 0, "the ring about a page of the book stays its size, at its page");
+    check(near(480 - 1125 - a.frame, -840) && plan({"Focus", "WinCircle", win, 480, 2250, 2250}, 1).frame == 0,
+          "and the dim about it reaches the screen's other edge");
+    // What lies on a picture that covers the screen: a pattern goes on, a drawing goes on mirrored, a round hole stays round.
+    PaneView holes{"PauseMenu", "PicPerforationsT", pic, 0, 1312, 8};
+    check(plan(holes, k).shown == 1, "a plain ground's texture is as wide as the ground");
+    holes.tiled = true;
+    a = plan(holes, k);
+    check(near(a.width, k) && near(a.shown, k) && !a.mirror, "perforations: more of them, not wider ones");
+    a = plan({"WindowBoot", "PicWindowBoot", pic, 0, 1280, 720}, k);
+    check(near(a.width, k) && near(a.shown, k) && a.mirror, "the picture at the start covers the screen in its own shape");
+    a = plan({"Sky", "PicBGSky", pic, 0, 1280, 720}, 2);
+    check(near(a.width, 2) && near(a.shown, kMostMirrored) && a.mirror, "32:9: the castle isn't seen twice");
+    a = plan({"Canon", "PicCAiming", pic, 0, 1440, 720}, k);
+    check(near(a.shown, k) && !a.mirror, "the cannon's sight stays round");
+    {
+        float plain[8] = {0, 0, 1, 0, 0, 1, 1, 1}, turned[8] = {1, 1, 0, 1, 1, 0, 0, 0}, side[8] = {1, 0, 1, 1, 0, 0, 0, 1};
+        widen_corners(plain, 1.5f), widen_corners(turned, 1.5f), widen_corners(side, 1.5f);
+        const auto same = [&](const float (&x)[8], std::array<float, 8> y) { return std::equal(x, x + 8, y.begin(), [&](float one, float other) { return near(one, other); }); };
+        check(same(plain, {-0.25f, 0, 1.25f, 0, -0.25f, 1, 1.25f, 1}), "corners: half as much again across, none down");
+        check(same(turned, {1.25f, 1, -0.25f, 1, 1.25f, 0, -0.25f, 0}), "corners: a picture drawn the other way round");
+        check(same(side, {1, -0.25f, 1, 1.25f, 0, -0.25f, 0, 1.25f}), "corners: a picture lying on its side");
+    }
     // The effect textures' pool: the game's 100 MiB at its own area, its measured use (66 MiB) times the area above,
     // limited past the most.
     check(texture_pool_for(1920, 1080) == kGameTexturePool && texture_pool_for(1280, 720) == kGameTexturePool,
@@ -604,14 +1313,90 @@ static void test_display() {
     check(sub_native.limited && sub_native.factor < 1.0f && plan_display(0.0f, sub_native.scale).width <= 1000,
           "pick: fall back to a safe fractional size when a whole factor cannot fit");
     // The 3D scene's buffers follow the frame buffer, the game's dynamic resolution kept.
-    check(scene_buffer_size(1920, 1920, 1920) == 1920 && scene_buffer_size(1080, 1080, 720) == 1080,
-          "scene: the game's own at its frame buffer or below");
+    check(scene_buffer_size(1920, 1920, 1920) == 1920 && scene_buffer_size(752, 1080, 1080) == 752,
+          "scene: the game's own at its frame buffer");
+    check(scene_buffer_size(1080, 1080, 720) == 1080, "scene: a small window's in the game's own lines");
+    check(scene_buffer_size(1920, 1920, 960, true) == 960 && scene_buffer_size(1080, 1080, 540, true) == 540 &&
+              scene_buffer_size(1344, 1920, 960, true) == 672 && scene_buffer_size(8, 1920, 2, true) == 8,
+          "scene: smaller with a smaller internal resolution, the game's 70% kept");
+    check(scene_buffer_size(1920, 1920, 2560) == 2560 && scene_buffer_size(1080, 1080, 1080) == 1080, "scene: 2560x1080 is only wider");
+    // The shadow maps' room in the effect textures' pool.
+    check(pool_with_shadows(1920, 1080, 1) == kGameTexturePool, "pool: the game's own shadows need no more");
+    for (const auto& [wide, high] : {std::pair{1280u, 720u}, {1920u, 1080u}, {2560u, 1080u}, {3840u, 2160u}, {5760u, 3240u}})
+        for (const int scale : {2, 4}) {
+            const uint64_t pool = pool_with_shadows(wide, high, scale);
+            check(pool <= kMaxTexturePool && shadow_size(2048, scale, shadow_room(pool, wide, high)) == 2048 * scale,
+                  "pool: made for the shadows the player chose at the start");
+        }
+    check(shadow_size(1024, 2, shadow_room(kGameTexturePool, 1920, 1080)) == 2048, "shadows doubled while playing fit the game's pool");
+    for (const int game : {1024, 2048})
+        for (const int scale : {2, 4}) {
+            const uint64_t side = uint64_t(shadow_size(game, scale, shadow_room(kGameTexturePool, 1920, 1080)));
+            check(side >= uint64_t(game) && (side == uint64_t(game) || side * side * kShadowBytes + kGameSceneUse <= kGameTexturePool),
+                  "shadows chosen while playing stay within the pool there is");
+        }
+    check(shadow_size(2048, 4, 4096) == 4096 && shadow_size(1024, 4, 0) == 1024, "shadows: the card's largest image, and never under the game's");
     check(scene_buffer_size(1920, 1920, 10320) == 10320 && scene_buffer_size(1080, 1080, 4320) == 4320,
           "scene: x3 at 21:9 is the frame buffer");
     check(scene_buffer_size(1344, 1920, 5760) == 4032 && scene_buffer_size(752, 1080, 3240) == 2256,
           "scene: the game's 70% stays 70%");
     check(scene_buffer_size(1336, 1920, 3440) % 8 == 0 && scene_buffer_size(0, 1920, 3440) == 0,
           "scene: whole 8-pixel blocks, nothing stays nothing");
+    {
+        // A card that needs 30 ms for a picture of 16.7: down to where it fits, and it stays there.
+        SceneShare s;
+        const double budget = 1000.0 / 60;
+        const auto cost = [&](double whole) { return whole * double(s.value()) * double(s.value()); };
+        int changes = 0;
+        for (int picture = 0; picture < 6000; ++picture) s.update(cost(30), budget);
+        check(cost(30) < 0.9 * budget && s.value() >= 0.6f && s.value() < 0.75f, "adaptive: as small as it has to be");
+        const float at = s.value();
+        for (int picture = 0; picture < 6000; ++picture) changes += s.update(cost(30), budget) != at ? 1 : 0;
+        check(!changes, "adaptive: and no back and forth there");
+        for (int picture = 0; picture < 6000; ++picture) s.update(cost(100), budget);
+        check(near(s.value(), SceneShare::kLeast), "adaptive: at most half the lines go");
+        for (int picture = 0; picture < 6000; ++picture) s.update(cost(5), budget);
+        check(near(s.value(), 1.0f), "adaptive: whole again once there is time");
+        for (int picture = 0; picture < 600; ++picture) s.update(0, budget);
+        check(near(s.value(), 1.0f), "adaptive: a card without timestamps changes nothing");
+        // A card whose time jumps between two sizes (no size gives three quarters): it is tried ever more seldom.
+        s.reset();
+        int moves = 0;
+        for (int picture = 0; picture < 60000; ++picture) {
+            const float was = s.value();
+            moves += s.update(was > 0.75f ? 16.0 : 9.0, budget) != was ? 1 : 0;
+        }
+        check(moves >= 3 && moves <= 16, "adaptive: a size that didn't last is tried again seldom");
+        check(shared_size(1920, 0.7f) == 1344 && shared_size(1080, 0.7f) == 752 && shared_size(1080, 1.0f) == 1080 &&
+                  shared_size(8, 0.5f) == 8 && shared_size(0, 0.5f) == 0, "adaptive: whole blocks");
+    }
+    {
+        // Seconds until the player is told that the card is too slow (-1: not in two minutes). `asked`: the card's time.
+        const double budget = 1000.0 / 60;
+        const auto told = [&](auto&& since, double gpu, bool& asked, int stop_every = 0) {
+            CardTooSlow card;
+            double ms = 0;
+            asked = false;
+            for (int picture = 0; ms < 120000; ++picture) {
+                const double now = since(picture);
+                ms += now;
+                if (stop_every && picture % stop_every == 0) card.pause();
+                const bool tell = card.look(now, card.asks_card() ? gpu : 0, budget);
+                asked = asked || card.asks_card();
+                if (tell) return card.asks_card() || card.look(now, gpu, budget) ? -2 : int(ms / 1000);
+            }
+            return -1;
+        };
+        bool asked = false;
+        const auto steady = [&](double ms) { return [ms](int) { return ms; }; };
+        check(told([&](int k) { return k % 5 ? budget : 2 * budget; }, 20, asked) >= 15, "slow card: 20 ms on a 60 Hz display is told");
+        check(told(steady(budget), 16.5, asked) == -1 && !asked, "slow card: pictures in time: nothing, and the card isn't asked");
+        check(told(steady(30), 5, asked) == -1 && asked, "slow card: late for another reason: nothing");
+        check(told(steady(30), 0, asked) == -1, "slow card: its time isn't known: nothing");
+        check(told([&](int k) { return k % 600 < 200 ? 30.0 : budget; }, 28, asked) == -1, "slow card: a slow place now and then: nothing");
+        check(told([&](int k) { return k % 40 ? budget : 900.0; }, 30, asked) == -1, "slow card: loading isn't counted");
+        check(told(steady(25), 24, asked, 200) >= 15, "slow card: told with pauses in between too");
+    }
     // The game's pointer: its flag found from kp::isGyroCursorAlwaysOn's code (adrp x8, #0x1006000 at main+0x27dd90;
     // ldrb w0, [x8, #0xe68]), shown for a while after the player points.
     check(gyro_cursor_flag_at(0x27dd90, 0xB0006C48u, 0x3979A100u) == 0x1006e68, "pointer: the flag's address");
@@ -632,12 +1417,128 @@ static void test_display() {
     check(near(sx, 1.0f) && near(sy, 1.0f), "the stick is clamped");
 }
 
+// What is drawn between two steps, and what counts in a draw.
+static void test_between_steps(nx::CPU& c) {
+    const auto rate = [&](int fps) {
+        Settings s;
+        s.frame_rate = fps;
+        set_settings(s);
+        g_now += 200'000'000;
+        call("procFrame", c);
+    };
+    const auto frame = [&](int fps) {
+        g_now += 1'000'000'000 / uint64_t(fps) + 1;
+        const int before = n_move;
+        call("procFrame", c);
+        return n_move - before;
+    };
+
+    // The black over a lost try: a count for each step, in frames of two steps and in frames of none.
+    for (const int fps : {30, 60, 120, 144}) {
+        rate(fps);
+        g_hud.fade_on = true;
+        g_hud.faded = 0;
+        int steps = 0, most = 0, least = 9;
+        for (int i = 0; i < fps; ++i) {
+            const int n = frame(fps), was = g_hud.faded - steps;
+            steps += n;
+            most = std::max(most, n), least = std::min(least, n);
+            check(was == n, "screen fade: as many counts as the frame has steps");
+        }
+        check(steps >= 58 && steps <= 61, "screen fade: a second is a second at every rate");
+        check(fps != 30 || most == 2, "screen fade: frames of two steps were among them");
+        check(fps < 120 || least == 0, "screen fade: frames of no step were among them");
+        g_hud.fade_on = false;
+    }
+
+    g_hud.ready();
+    g_hud.on = true;
+    // 60: where the step put them.
+    rate(60);
+    frame(60);
+    frame(60);
+    check(g_hud.number_x == g_hud.number.get<float>(0x30), "60 fps: a coin's number where the game has it");
+
+    // 240: the number with the scene, between its places at the last two steps; the cursor ahead of its newest place.
+    rate(240);
+    g_hud.target_step = 20;
+    for (int i = 0; i < 40; ++i) frame(240);
+    bool with_scene = true, own = true, smooth = true, ahead = true;
+    float last = g_hud.cursor_x;
+    for (int i = 0; i < 40; ++i) {
+        frame(240);
+        const float at = g_hud.number.get<float>(0x30), alpha = last_step().alpha;
+        with_scene = with_scene && near(g_hud.number_x, at - g_hud.number_step * (1 - alpha), 0.01) && near(drawn_x, true_x - 10 * (1 - alpha), 0.01);
+        own = own && near(std::remainder(at, 12.0f), 0, 0.01);
+        smooth = smooth && near(g_hud.cursor_x - last, 5.0f, 0.1);
+        ahead = ahead && g_hud.cursor_x >= g_hud.cursor.get<float>(0x30) - 0.01f;
+        last = g_hud.cursor_x;
+    }
+    check(with_scene, "240 fps: a coin's number moves with the scene's camera");
+    check(own, "240 fps: the number's own place stays the game's");
+    check(smooth, "240 fps: the cursor moves evenly in every frame");
+    check(ahead, "240 fps: the cursor is never behind its newest place");
+    // The hand stops: the cursor comes to rest.
+    g_hud.target_step = 0;
+    float furthest = 0;
+    for (int i = 0; i < 40; ++i) frame(240), furthest = std::max(furthest, g_hud.cursor_x);
+    check(near(g_hud.cursor_x, g_hud.target_x, 0.01) && furthest < g_hud.target_x + 20 / 3.0f,
+          "240 fps: the cursor stops where it points, past it by less than a third of a step");
+
+    // A cut, and a jump of the number alone: at once at the new place, with none of the frames between on the way.
+    const auto no_way_between = [&](auto&& jump) {
+        while (frame(240) == 0) {}
+        jump();
+        bool there = true;
+        while (frame(240) == 0) {}
+        do there = there && near(g_hud.number_x, g_hud.number.get<float>(0x30), 0.01);
+        while (frame(240) == 0);
+        return there;
+    };
+    check(no_way_between([] { g_hud.cut = 5000; }), "a cut: the number isn't drawn on the way");
+    check(no_way_between([] { g_hud.jump = 900; }), "a jump: the number isn't drawn on the way");
+
+    // Without interpolation it stays with the steps.
+    Settings s;
+    s.frame_rate = 240, s.interpolate = false;
+    set_settings(s);
+    bool stays = true;
+    for (int i = 0; i < 20; ++i) frame(240), stays = stays && g_hud.number_x == g_hud.number.get<float>(0x30);
+    check(stays, "240 fps without interpolation: the number where the game has it");
+    g_hud.on = false;
+    set_settings(Settings{});
+    g_now += 16'666'667;
+    call("procFrame", c);
+
+    check(near(cursor_next(0, 10, 0, 0), 6) && near(cursor_next(9.5f, 10, 0, 0), 10) && near(cursor_next(0, 10, 5, 10), 9) &&
+              near(cursor_next(0, 10, 5, -5), 6),
+          "the cursor's next place");
+}
+
 static void test_overrides() {
     nx::CPU c_pool{};
     set_up_module();
     const nx::Fn before = entry("procFrame");
+    {
+        // Another build: nothing taken over, no setting works, and the game keeps its speed whatever the frame rate is.
+        check(option_works(Option::hud), "before the start: every setting");
+        g_info.ro_size -= 4;
+        Settings fast;
+        fast.frame_rate = 120;
+        set_settings(fast);
+        const InstallReport none = install_hooks(&fake_clock);
+        check(!none.version && !none.installed && entry("procFrame") == before, "another build: nothing taken over");
+        for (int o = 0; o < int(Option::count); ++o) check(!option_works(Option(o)), "another build: the setting is said not to work");
+        check(nx::pacing::step_config().grid.num == 60, "another build: 60 frames, the game's speed");
+        set_fast_forward(true);
+        check(nx::pacing::step_config().grid.num == 60 && !nx::pacing::step_config().fast_forward, "another build: no fast forward");
+        g_info.ro_size += 4;
+        set_settings({});
+    }
     const InstallReport r = install_hooks(&fake_clock);
-    check(r.version == g_v130 && r.installed == 23 && r.missing == 0 && r.moved == 0, "all overrides installed");
+    check(r.version == g_v130 && r.installed == 51 && r.missing == 0 && r.moved == 0, "all overrides installed");
+    // (The course card's place is found in main's data, which this one hasn't: test_course_card.)
+    for (int o = 0; o < int(Option::count); ++o) check(option_works(Option(o)) == (Option(o) != Option::course_card), "1.3.0: every setting works");
     // Without the heaps' functions (nothing here has sead's ExpHeap::create) the pool is the game's own.
     {
         uint64_t arg[2] = {0x94b00000, 0};
@@ -753,6 +1654,29 @@ static void test_overrides() {
     call("procFrame", *c);
     check(near(g_updater.cam.pos.x, x_after + 10.0f), "60 fps again: no interpolation left behind");
 
+    // ---- the music's and the effects' volumes, once the game's sound is there
+    {
+        Settings quiet;
+        quiet.music_gain = 0.25f, quiet.effects_gain = 0.5f;
+        set_settings(quiet);
+        g_now += 16'666'667;
+        call("procFrame", *c);
+        g_sound.ready();
+        const uint64_t table = std::exchange(g_sound.music.table, 0);  // the music's archive a step later than the effects'
+        g_now += 16'666'667;
+        call("procFrame", *c);
+        g_sound.music.table = table;
+        g_now += 16'666'667;
+        call("procFrame", *c);
+        check(g_sound.effects.volume(0) == 0.5f && g_sound.effects.volume(2) == 0.5f && g_sound.music.volume(0) == 0.25f &&
+                  g_sound.music.volume(1) == 0.25f && g_sound.music.volume(2) == 1.0f,
+              "each archive's players have their own volume, and only those there are");
+        set_settings(Settings{});
+        g_now += 16'666'667;
+        call("procFrame", *c);
+        check(g_sound.effects.volume(1) == 1.0f && g_sound.music.volume(1) == 1.0f, "and the game's own again");
+    }
+
     // Ultrawide: the frame buffer and the 3D projections.
     s = Settings{};
     s.display_aspect = 21.0f / 9.0f;
@@ -769,24 +1693,62 @@ static void test_overrides() {
     call("initAgl", *c);
     check(n_agl == 2 && agl_w == 3840 && agl_h == 2160, "initAgl: docked at scale 2");
     check(agl_hw == 2560 && agl_hh == 1440, "initAgl: handheld at scale 2");
-    // The glow's samples as far apart on the screen as on the console, for the call and in its view only.
+    // The glow and the depth of field as wide on the screen as on the console, for the call and in their view only.
     const uint32_t bloom_views = 2;
     const uint64_t bloom_array = reinterpret_cast<uint64_t>(g_bloom.views);
     std::memcpy(g_bloom.b + 0x580, &bloom_views, 4);
     std::memcpy(g_bloom.b + 0x588, &bloom_array, 8);
     g_bloom.scale(0) = g_bloom.scale(1) = 1.0f;
-    c->x[0] = reinterpret_cast<uint64_t>(g_bloom.b), c->x[2] = 1;
-    call("bloomDraw", *c);
-    check(near(bloom_scale[0], 1.0f) && near(bloom_scale[1], 0.5f), "glow: measured in the console's lines at scale 2");
-    check(near(g_bloom.scale(1), 1.0f), "glow: the view's scale is the game's again");
+    g_stress[0x948] = 1;
+    const uint32_t dof_count = 1;
+    const uint64_t dof_list = reinterpret_cast<uint64_t>(g_dof.list);
+    g_dof.list[0] = reinterpret_cast<uint64_t>(g_dof.param);
+    std::memcpy(g_dof.b + 0x5b0, &dof_count, 4);
+    std::memcpy(g_dof.b + 0x5b8, &dof_list, 8);
+    g_dof.level() = 1.5f;
+    const auto view_effects = [&](uint32_t view, uint32_t w, uint32_t h) {
+        c->x[0] = reinterpret_cast<uint64_t>(g_variables.b), c->x[4] = view, c->x[5] = w, c->x[6] = h;
+        call("renderVariablesCtor", *c);
+        c->x[0] = reinterpret_cast<uint64_t>(g_bloom.b), c->x[2] = view;
+        call("bloomDraw", *c);
+        c->x[0] = reinterpret_cast<uint64_t>(g_dof.b), c->x[2] = view;
+        call("pfxDofDraw", *c);
+    };
+    view_effects(1, 1920, 1080);
+    check(near(bloom_scale[0], 1.0f) && near(bloom_scale[1], 0.5f) && near(dof_level, 2.5f), "effects: as wide at scale 2");
+    float& reach = *reinterpret_cast<float*>(g_rays + 0x248);
+    reach = 3.0f;
+    c->x[0] = reinterpret_cast<uint64_t>(g_rays), c->x[1] = 1;
+    call("godRayDraw", *c);
+    for (auto& e : g_edges) *reinterpret_cast<uint32_t*>(e + 0x30) = 3840 | 2160 << 16;
+    c->x[3] = reinterpret_cast<uint64_t>(g_edges[0]), c->x[4] = reinterpret_cast<uint64_t>(g_edges[1]), c->x[6] = 1;
+    c->x[31] = reinterpret_cast<uint64_t>(g_guest_stack + sizeof g_guest_stack);
+    call("edgeDrawerDraw", *c);
+    constexpr uint32_t kConsole = 1920 | 1080 << 16;
+    check(near(rays_reach, 6.0f) && near(reach, 3.0f) && edge_size[0] == kConsole && edge_size[1] == kConsole,
+          "effects: rays as long, outlines as wide at scale 2");
+    check(vr_eye_size(720) == 680 && vr_eye_size(1080) == 680 && vr_eye_size(2160) == 1360 && !vr_eyes_bytes(680),
+          "the goggles' pictures follow the internal resolution, the console's at 100 %");
+    view_effects(0, 1920, 1080);
+    check(near(bloom_scale[0], 0.5f) && near(dof_level, 2.5f), "effects: the first view by the scene's own lines");
+    game_level = 752;
+    view_effects(0, 1920, 1080);
+    check(near(bloom_scale[0], 0.5f) && near(dof_level, 2.5f), "effects: and by the lines the console has just then");
+    game_level = 1080;
+    view_effects(1, 680, 680);
+    check(near(bloom_scale[1], 1.0f) && near(dof_level, 1.5f), "effects: a picture of another size has the console's lines");
+    check(near(g_bloom.scale(0), 1.0f) && near(g_bloom.scale(1), 1.0f) && near(g_dof.level(), 1.5f), "effects: the game's own again");
+    check(near(dof_blur_level(1.5f, 0.5f, false), 0.5f) && near(dof_blur_level(0.1f, 0.5f, false), 0.01f) &&
+              dof_blur_level(0.0f, 2.0f, false) == 0.0f && dof_blur_level(0.5f, 4.0f, true) < 1.0f &&
+              dof_blur_level(1.2f, 0.5f, true) == 1.0f && near(effect_lines(540, 1080), 0.5f) && effect_lines(0, 1080) == 1.0f,
+          "effects: a scene of fewer lines, and the levels' limits");
     // At the game's own scale and shape nothing is rewritten; sizes other than the game's own are left alone.
     set_settings(Settings{});
     c->x[4] = 1920, c->x[5] = 1080, c->x[6] = 1280, c->x[7] = 720;
     call("initAgl", *c);
     check(agl_w == 1920 && agl_h == 1080 && agl_hw == 1280 && agl_hh == 720, "initAgl: the game's own at scale 1");
-    c->x[0] = reinterpret_cast<uint64_t>(g_bloom.b), c->x[2] = 1;
-    call("bloomDraw", *c);
-    check(near(bloom_scale[1], 1.0f), "glow: the game's own at scale 1");
+    view_effects(0, 1920, 1080);
+    check(near(bloom_scale[0], 1.0f) && near(dof_level, 1.5f), "effects: the game's own at scale 1");
     s.render_scale = 2.0f;
     set_settings(s);
     c->x[4] = 1600, c->x[5] = 900, c->x[6] = 1024, c->x[7] = 576;
@@ -802,6 +1764,20 @@ static void test_overrides() {
     call("procFrame", *c);  // takes the settings
     call("perspectiveSet", *c);
     check(n_proj == 1 && near(proj_aspect, 21.0f / 9.0f) && near(proj_fovy, 0.7f), "the projection is 21:9, Hor+");
+    // For the goggles: the lenses' own field of view and shape, whatever the settings say.
+    s.fov_scale = 1.2f;
+    set_settings(s);
+    g_now += 16'666'667;
+    call("procFrame", *c);
+    nx::g_vr_instance_at = reinterpret_cast<uint64_t>(nx::g_vr_director);
+    nx::g_vr_director[0x20] = 1;
+    c->v[2].f32[0] = 0.7f, c->v[3].f32[0] = kAspect169;
+    call("perspectiveSet", *c);
+    check(near(proj_aspect, kAspect169) && near(proj_fovy, 0.7f), "VR: the game's own projection");
+    nx::g_vr_director[0x20] = 0;
+    c->v[2].f32[0] = 0.7f, c->v[3].f32[0] = kAspect169;
+    call("perspectiveSet", *c);
+    check(near(proj_aspect, 21.0f / 9.0f) && near(proj_fovy, 0.84f), "and the player's again after it");
 
     // 16:9: the display buffers, layouts and shadow maps are the game's own.
     const float game_size[2] = {1920.0f, 1080.0f};
@@ -817,8 +1793,18 @@ static void test_overrides() {
     call("procFrame", *c);
     c->x[0] = reinterpret_cast<uint64_t>(g_layout.b);
     call("ui2dLayoutCalculateImpl", *c);
-    check(n_layout_calc == 1 && near(calc_corner_x, -800) && near(g_root.get<float>(0x50), 1920),
+    check(n_layout_calc == 1 && near(calc_corner_x, -594) && near(g_fade.get<float>(0x50), 1280) && calc_iris == 3 && calc_flags == 0,
           "16:9: the layout as it is");
+    check(calc_holes[0] == 0 && calc_holes[1] == 1 && calc_sky[1] == 1 && calc_dim_width == 750 && calc_dim_frame == (256 | 256u << 16) &&
+              (g_sky.memory[0] & 3) == 0, "16:9: its pictures and windows too");
+    call("ui2dLayoutDraw", *c);
+    check(n_layout_draw == 1, "the layouts are drawn");
+    hide_hud(true);
+    call("ui2dLayoutDraw", *c);
+    check(n_layout_draw == 1, "the HUD hidden: they aren't");
+    hide_hud(false);
+    call("ui2dLayoutDraw", *c);
+    check(n_layout_draw == 2, "let go: drawn again");
     // 21:9, the HUD at the edges.
     s = Settings{};
     s.display_aspect = 21.0f / 9.0f;
@@ -834,6 +1820,23 @@ static void test_overrides() {
     check(near(screen.left, -960), "the game's own rectangle is untouched");
     check(near(drawn_rect.left, -1260) && near(drawn_rect.right, 1260) && near(drawn_rect.top, 540),
           "al layouts: a 21:9 projection");
+    // Things beside a place in the scene, the cursor and the screen's edges follow it (21:9 is 1.3125 times 16:9).
+    float at[2] = {0, 0};
+    c->x[0] = reinterpret_cast<uint64_t>(at);
+    call("layoutPosFromWorld", *c);
+    check(near(at[0], 630.0f), "a number stands at its coin on a wide screen");
+    at[0] = 1280.0f;
+    c->x[1] = reinterpret_cast<uint64_t>(at);
+    g_hud.ready();
+    c->x[0] = reinterpret_cast<uint64_t>(g_hud.effect);
+    call("touchEffectShow", *c);
+    check(near(touch_effect_x, 1480.0f) && at[0] == 1280.0f, "the cursor at the picture's right edge is drawn there");
+    c->x[30] = nx::kModuleBase + 0xd5900;
+    call("layoutDisplayWidth", *c);
+    const uint64_t edge = c->x[0];
+    c->x[30] = nx::kModuleBase + 0x127f40;
+    call("layoutDisplayWidth", *c);
+    check(edge == 1680 && c->x[0] == 1280, "the edges for a player's sign, the game's own width for the cursor");
     c->x[1] = reinterpret_cast<uint64_t>(game_size);
     call("euiSetupDrawInfoOrtho", *c);
     check(near(ortho_w, 2520) && near(ortho_h, 1080), "eui screens: a 21:9 projection");
@@ -841,45 +1844,39 @@ static void test_overrides() {
     call("procFrame", *c);
     c->x[0] = reinterpret_cast<uint64_t>(g_layout.b);
     call("euiLayoutCalculateImpl", *c);
-    check(near(calc_corner_x, -1100) && near(calc_middle_x, 100), "edges: the corner moved out, the middle stayed");
-    check(near(g_root.get<float>(0x50), 2520) && near(g_frame.get<float>(0x50), 2520) &&
-              near(g_fade.get<float>(0x50), 2520),
-          "edges: the root, the container and the fade as wide as the screen");
-    check(near(calc_frame_corner_x, 1000), "edges: a container's side pane moved out too");
-    check(near(g_corner.get<float>(0x30), -800) && near(g_frame_corner.get<float>(0x30), 700),
-          "the translations are the game's again after the calculation");
+    check(near(calc_corner_x, -794) && near(calc_middle_x, 490), "edges: the coins moved out, a message's button stayed with it");
+    check(near(g_fade.get<float>(0x50), 1680), "edges: a fade as wide as the screen");
+    check(near(calc_iris, 3 * 1.09375f), "the round hole that closes: large enough to cover the sides");
+    check(calc_flags == 0x10, "all matrices calculated anew");
+    // 1.3125 times as wide: 0.15625 more at each side. The dim about a page from -840: 65 units (of three each) more a side.
+    for (int again = 0; again < 2; ++again) {
+        check(near(calc_holes[0], -0.15625f) && near(calc_holes[1], 1.15625f) && (g_holes.memory[0] & 3) == 1, "more perforations, not wider ones");
+        check(near(calc_sky[0], -0.15625f) && near(calc_sky[1], 1.15625f) && g_sky.memory[0] == 0x52, "the first picture goes on mirrored");
+        check(near(calc_dim_width, 750 + 2 * 65) && calc_dim_frame == (321 | 321u << 16) && near(calc_dim_moved, -1 - 65.0f / 256),
+              "the dim's frame reaches the screen's edge, its hole as it was");
+        check(g_holes.corners[0] == 0 && g_holes.corners[6] == 1 && g_dim.get<float>(0x50) == 750 && g_dim_frame.moved() == -1 &&
+                  g_dim.get<uint32_t>(0xda) == (256 | 256u << 16), "all of it the game's again after the calculation");
+        call("ui2dLayoutCalculateImpl", *c);
+    }
+
+    check(near(g_corner.get<float>(0x30), -594) && g_iris.get<float>(0x48) == 3 && g_iris.get<float>(0x4c) == 3,
+          "the translations and scales are the game's again after the calculation");
     call("ui2dLayoutCalculateImpl", *c);
-    check(near(calc_corner_x, -1100) && near(g_root.get<float>(0x50), 2520), "the next frame the same, not twice");
-    // The HUD moved to the middle in the menu, on the same layout: the edges' widths go back, the fade stays wide.
-    s.hud = HudPlace::centre;
-    set_settings(s);
-    g_now += 16'666'667;
-    call("procFrame", *c);
-    c->x[0] = reinterpret_cast<uint64_t>(g_layout.b);
+    check(near(calc_corner_x, -794) && near(g_fade.get<float>(0x50), 1680), "the next frame the same, not twice");
+    g_fade.set<float>(0x50, 1280);  // (an animation of its size)
     call("ui2dLayoutCalculateImpl", *c);
-    check(near(calc_corner_x, -800) && near(g_root.get<float>(0x50), 1920) && near(g_frame.get<float>(0x50), 1920) &&
-              near(g_fade.get<float>(0x50), 2520),
-          "edges to centre while playing: the layout as centred");
-    s.hud = HudPlace::edges;
-    set_settings(s);
-    g_now += 16'666'667;
-    call("procFrame", *c);
-    c->x[0] = reinterpret_cast<uint64_t>(g_layout.b);
-    call("ui2dLayoutCalculateImpl", *c);
-    check(near(calc_corner_x, -1100) && near(g_root.get<float>(0x50), 2520) && near(g_frame.get<float>(0x50), 2520),
-          "and back to the edges");
-    // Centred: nothing moves; a fresh layout's fade still covers the screen, its container does not widen.
-    s.hud = HudPlace::centre;
-    set_settings(s);
-    set_up_layout();
-    g_now += 16'666'667;
-    call("procFrame", *c);
-    c->x[0] = reinterpret_cast<uint64_t>(g_layout.b);
-    call("ui2dLayoutCalculateImpl", *c);
-    check(near(calc_corner_x, -800) && near(calc_frame_corner_x, 700), "centre: the HUD stays in the middle");
-    check(near(g_root.get<float>(0x50), 1920) && near(g_frame.get<float>(0x50), 1920) &&
-              near(g_fade.get<float>(0x50), 2520),
-          "centre: only the fade widens");
+    check(near(g_fade.get<float>(0x50), 1680), "a width the game set anew is widened anew");
+    // The HUD moved to the middle in the menu and back, on the same layout.
+    for (const HudPlace place : {HudPlace::centre, HudPlace::edges, HudPlace::centre}) {
+        s.hud = place;
+        set_settings(s);
+        g_now += 16'666'667;
+        call("procFrame", *c);
+        c->x[0] = reinterpret_cast<uint64_t>(g_layout.b);
+        call("ui2dLayoutCalculateImpl", *c);
+        check(near(calc_corner_x, place == HudPlace::centre ? -594 : -794) && calc_flags == 0x10 && near(g_fade.get<float>(0x50), 1680),
+              "the HUD's place changed while playing; the fade stays wide");
+    }
     // Shadow maps: the game's own, or twice.
     const int32_t game_shadow[2] = {1024, 1024};
     c->x[1] = reinterpret_cast<uint64_t>(game_shadow);
@@ -891,7 +1888,9 @@ static void test_overrides() {
     call("procFrame", *c);
     c->x[1] = reinterpret_cast<uint64_t>(game_shadow);
     call("shadowMapSetSize", *c);
-    check(shadow_w == 2048 && shadow_h == 2048 && game_shadow[0] == 1024, "shadow map: twice the size");
+    const int room = shadow_size(1024, 2, shadow_room(kGameTexturePool, 2520, 1080));
+    check(room > 1700 && shadow_w == room && shadow_h == room && game_shadow[0] == 1024,
+          "shadow map: twice the size, as far as the game's own pool goes beside a 21:9 frame buffer");
     s.shadow_scale = 1;
     s.hud = HudPlace::edges;
     set_settings(s);
@@ -903,6 +1902,7 @@ static void test_overrides() {
     g_now += 16'666'667;
     call("procFrame", *c);
     check(near(stick_seen, 0.75f), "mouse motion adds to the right stick");
+    check(camera_held && near(stick_alone, 0.25f), "and counts as held, for the cameras alone");
     g_now += 16'666'667;
     call("procFrame", *c);
     check(near(stick_seen, 0.25f), "and is used up");
@@ -929,6 +1929,45 @@ static void test_overrides() {
     g_now += 16'666'667;
     call("procFrame", *c);
     check(near(stick_seen, 0.5f) && near(stick_seen_y, 0.5f), "clearing pending mouse motion removes both deltas");
+
+    // The courses' camera: any motion of the mouse, both ways at once, and a stick of any sensitivity.
+    s.camera_stick_gain = 1.0f;
+    s.invert_camera_y = false;
+    set_settings(s);
+    stick_input_x = stick_input_y = 0;
+    const auto turned = [&](float dx, float dy) {
+        poser_at(0xf0) = 10, poser_at(0xf4) = 100, poser_at(0x100) = 20, poser_at(0xe8) = 0, poser_at(0xec) = 60;
+        add_mouse_motion(dx, dy);
+        g_now += 16'666'667;
+        call("procFrame", *c);
+        return std::array<float, 2>{poser_at(0xf4) - 100, poser_at(0xf0) - 10};
+    };
+    auto turn = turned(4, 8);
+    check(near(turn[0], -0.15f) && near(turn[1], 0.3f), "mouse camera: a slow motion turns it, both ways at once");
+    turn = turned(400, 0);
+    check(near(turn[0], -3.0f) && turn[1] == 0, "mouse camera: at most what the picture follows");
+    camera_may_turn = false;
+    turn = turned(40, 40);
+    check(turn[0] == 0 && turn[1] == 0, "mouse camera: not while the game doesn't let it turn");
+    camera_may_turn = true;
+    turn = turned(0, 0);
+    check(turn[0] == 0 && turn[1] == 0, "mouse camera: at rest");
+    stick_input_x = 0.8f;
+    turn = turned(0, 0);
+    check(near(turn[0], -1.2f), "camera stick: the game's own at 100 %");
+    s.camera_stick_gain = 0.25f;
+    set_settings(s);
+    turn = turned(0, 0);
+    check(near(turn[0], -0.3f), "camera stick: a quarter as fast at 25 %");
+    check(near(camera_pitch(35, 8, 20, 0, 60), 40) && near(camera_pitch(45, 8, 20, 0, 60), 45) && near(camera_pitch(45, -3, 20, 0, 60), 42),
+          "camera pitch: the game's limits");
+    stick_input_x = 0.25f;
+
+    // The black that closes when a try is lost counts the frames drawn: once for each step.
+    int32_t faded = 0;
+    c->x[0] = reinterpret_cast<uint64_t>(&faded);
+    call("screenFaderUpdate", *c);
+    check(faded == 1, "screen fade: one count in a frame of one step");
     stick_input_y = 0.0f;
 
     s.frame_rate = 30;
@@ -938,7 +1977,7 @@ static void test_overrides() {
     const int frames_before_pause = n_frames;
     pause_frames(true);
     std::thread guest([&] { call("procFrame", *c); });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (!frames_parked() && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const bool parked = frames_parked();
@@ -951,6 +1990,9 @@ static void test_overrides() {
     guest.join();
     check(!frames_parked() && n_frames == frames_before_pause + 1, "resuming releases the parked frame");
     check(last_step().ticks == 1, "resuming starts a fresh game clock without catching up menu time");
+    test_photo(*c);
+    test_models(*c);
+    test_between_steps(*c);
 }
 
 static void test_start_stage_request() {
@@ -1069,15 +2111,209 @@ static void test_sampler_order() {
     check(cases > 0 && differ == 0, "sampler list: the game's order on every recorded list");
 }
 
+// The unpacking of the game's files against the same done a byte at a time, as the game's streamDecomp does it.
+static int32_t plain_stream(nx::game::szs::Context& c, const uint8_t* from, uint32_t size) {
+    while (c.left > 0 && size) {
+        uint32_t n = 0;
+        if (c.step == 0) {
+            if (!c.mask) {
+                c.flags = *from++, c.mask = 0x80;
+                if (!--size) break;
+            }
+            const bool plain = c.flags & c.mask;
+            c.mask = uint8_t(c.mask >> 1), --size;
+            if (plain) *c.to++ = *from++, --c.left;
+            else c.high = *from++, c.step = 1;
+            continue;
+        }
+        if (c.step == 1) {
+            c.distance = uint16_t(((c.high & 0xF) << 8 | *from++) + 1), --size;
+            if (!(c.high >> 4)) {
+                c.step = 2;
+                continue;
+            }
+            n = (c.high >> 4) + 2u;
+        } else {
+            n = *from++ + 0x12u, --size;
+        }
+        if (n > uint32_t(c.left)) {
+            if (!c.limit) return -2;
+            n = uint32_t(c.left);
+        }
+        c.step = 0, c.left -= int32_t(n);
+        for (; n; --n, ++c.to) *c.to = *(c.to - c.distance);
+    }
+    return c.left == 0 && size > 0x20 && !c.limit ? -1 : c.left;
+}
+
+static void test_szs() {
+    using namespace nx::game;
+    std::mt19937 rng(196608);
+    int bad = 0, whole = 0, past = 0;
+    for (int t = 0; t < 400; ++t) {
+        // Made-up data: runs of bytes as they are and copies of every length and distance.
+        std::vector<uint8_t> packed = {'Y', 'a', 'z', '0', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        size_t out = 0;
+        const size_t want = t < 40 ? size_t(t) : rng() % 60000;
+        const unsigned plain = t % 3 == 0 ? 50 : t % 3 == 1 ? 90 : 15;
+        while (out < want) {
+            const size_t at = packed.size();
+            packed.push_back(0);
+            for (int k = 0; k < 8 && out < want; ++k) {
+                if (out == 0 || rng() % 100 < plain) {
+                    packed[at] |= uint8_t(0x80 >> k);
+                    packed.push_back(uint8_t(rng()));
+                    ++out;
+                    continue;
+                }
+                const size_t distance = 1 + rng() % std::min<size_t>(out, rng() % 2 ? 20 : 4096);
+                const size_t n = rng() % 3 ? 3 + rng() % 15 : 18 + rng() % 256;
+                packed.push_back(uint8_t((n < 18 ? n - 2 : 0) << 4 | (distance - 1) >> 8));
+                packed.push_back(uint8_t(distance - 1));
+                if (n >= 18) packed.push_back(uint8_t(n - 18));
+                out += n;
+            }
+        }
+        for (int k = 0; k < 4; ++k) packed[size_t(4 + k)] = uint8_t(out >> (24 - 8 * k));
+        const size_t limit = t % 5 == 0 && out ? 1 + rng() % out : 0, size = limit ? limit : out;
+        std::vector<uint8_t> a(size + 64, 0xAA), b = a;
+        szs::Context x{a.data(), int32_t(size), int32_t(limit), 0, 0, 0, 0, 0, 0}, y = x;
+        y.to = b.data();
+        const uint32_t most = t % 4 == 0 ? 7 : t % 4 == 1 ? 300 : 70000;
+        for (size_t at = 16; at < packed.size();) {  // in pieces, cut anywhere; the piece alone in its memory
+            const auto n = uint32_t(std::min<size_t>(1 + rng() % most, packed.size() - at));
+            const std::vector<uint8_t> piece(packed.begin() + ptrdiff_t(at), packed.begin() + ptrdiff_t(at + n));
+            const int32_t r = szs::stream(x, piece.data(), n), s = plain_stream(y, piece.data(), n);
+            if (r != s || x.to - a.data() != y.to - b.data() || x.left != y.left || x.mask != y.mask || x.step != y.step ||
+                (x.mask && x.flags != y.flags) || (x.step && x.high != y.high) || (x.step == 2 && x.distance != y.distance))
+                ++bad;
+            at += n;
+            if (r <= 0) break;
+        }
+        if (a != b) ++bad;
+        if (!limit) {
+            std::vector<uint8_t> d(size + 64, 0xAA);
+            const std::vector<uint8_t> alone(packed);
+            if (szs::decode(d.data(), alone.data()) != size || d != b) ++whole;
+        }
+        // A size smaller than the data says: nothing past it.
+        if (size > 1) {
+            std::vector<uint8_t> cut(packed), d(size + 64, 0xAA);
+            const size_t less = 1 + rng() % (size - 1);
+            for (int k = 0; k < 4; ++k) cut[size_t(4 + k)] = uint8_t(less >> (24 - 8 * k));
+            szs::decode(d.data(), cut.data());
+            if (!std::equal(d.begin(), d.begin() + ptrdiff_t(less), b.begin()) ||
+                std::any_of(d.begin() + ptrdiff_t(less), d.end(), [](uint8_t v) { return v != 0xAA; }))
+                ++past;
+        }
+    }
+    check(bad == 0, "packed files: pieces unpacked as a byte at a time");
+    check(whole == 0, "packed files: whole, the same");
+    check(past == 0, "packed files: nothing past the size a file says");
+    uint8_t to[8] = {1, 2};
+    const uint8_t over[] = {0x00, 0xF0, 0x00};
+    szs::Context c{to + 2, 6, 0, 0, 0, 0, 0, 0, 0};
+    check(szs::stream(c, over, 3) == -2, "packed files: a copy past the end refused");
+    std::vector<uint8_t> tail(40, 0xFF);
+    c = {to, 2, 0, 0, 0, 0, 0, 0, 0};
+    check(szs::stream(c, tail.data(), 40) == -1, "packed files: more after the end than padding");
+}
+
+// The card with a course's name: the nerve's count set on, only where asked for and only once it stood a while.
+static void test_course_card() {
+    constexpr uint64_t kNerve = 0xfafa78, kExecute = 0xf18a0;
+    std::vector<uint8_t> image(kNerve + 0x100);
+    std::vector<nx::Fn> table(kExecute / 4 + 1);
+    nx::ModuleInfo info{};
+    nx::LoadedModule m{};
+    m.info = &info, m.base = reinterpret_cast<uint64_t>(image.data()), m.size = image.size(), m.table = table.data();
+    static int runs = 0;
+    const nx::Fn own = +[](nx::CPU&) { ++runs; };
+    table.back() = own;
+    const auto put = [&](uint64_t at, uint64_t v) { std::memcpy(image.data() + at, &v, 8); };
+    put(kNerve, m.base + kNerve - 0x10), put(kNerve - 0x10, m.base + kExecute + 4);
+    check(!install_course_card(m) && table.back() == own, "course card: another function there: left alone");
+    put(kNerve - 0x10, m.base + kExecute);
+    check(install_course_card(m) && table.back() != own, "course card: taken over");
+    const nx::Fn taken = table.back();
+    check(install_course_card(m) && table.back() == taken, "course card: once");
+    m.size = kNerve;
+    check(!install_course_card(m), "course card: a smaller main: not read");
+    m.size = image.size(), table.back() = own, install_course_card(m);
+
+    alignas(8) uint8_t keeper[0x28];
+    const auto stands = [&](int frames) {  // al::NerveKeeper::update: the nerve, then the count
+        std::memset(keeper, 0, sizeof keeper);
+        int32_t step = 0;
+        for (int k = 0; k < frames; ++k) {
+            nx::CPU c{};
+            c.x[1] = reinterpret_cast<uint64_t>(keeper);
+            table.back()(c);
+            std::memcpy(&step, keeper + 0x18, 4);
+            ++step;
+            std::memcpy(keeper + 0x18, &step, 4);
+        }
+        return step;
+    };
+    const auto choose = [](bool on) {
+        Settings s;
+        s.short_course_card = on;
+        set_settings(s);
+        g_now += 16'666'667;
+        nx::CPU c{};
+        call("procFrame", c);
+    };
+    runs = 0;
+    choose(false);
+    check(stands(149) == 149 && runs == 149, "course card: the game's own time unless asked");
+    choose(true);
+    check(stands(30) == 30, "course card: half a second at least");
+    check(stands(31) >= 210 && stands(400) < 700, "course card: then the course may begin");
+    choose(false);
+}
+
+// The panes a wide screen widened: none twice, one set anew again, and hours of new layouts cost no more than their own panes.
+void test_widened_panes() {
+    WidenedPanes panes;
+    std::unordered_map<uint64_t, float> memory;
+    size_t looks = 0;
+    const auto width_of = [&](uint64_t p) { return ++looks, memory[p]; };
+    const auto draw = [&](uint64_t p) {
+        const float there = memory[p];
+        if (panes.was(p, there)) return false;
+        panes.remember(p, there, there * 1.5f, width_of);
+        memory[p] = there * 1.5f;
+        return true;
+    };
+    memory[1] = 100;
+    check(draw(1) && !draw(1) && memory[1] == 150 && panes.was(1, 150) == 100.0f, "panes: widened once");
+    memory[1] = 90;
+    check(draw(1) && memory[1] == 135 && panes.was(1, 135) == 90.0f, "panes: a width set anew is widened anew");
+    // Layouts that went and whose memory nothing uses again.
+    constexpr size_t kGone = 3 * WidenedPanes::kMost;
+    size_t widened = 0;
+    for (uint64_t p = 2; p < 2 + kGone; ++p) memory[p] = 64, widened += draw(p);
+    check(widened == kGone && looks <= 2 * kGone && !draw(1) && !draw(kGone), "panes: remembering many costs little for each");
+    // And once it is used again, they are forgotten.
+    for (auto& [p, w] : memory) w = p == 1 ? w : 7;
+    for (uint64_t p = 1; p <= 4 * WidenedPanes::kMost; ++p) memory[kGone + 100 + p] = 64, draw(kGone + 100 + p);
+    check(panes.size() < 5 * WidenedPanes::kMost && panes.was(1, 135) == 90.0f && !panes.was(5, 7), "panes: those gone are forgotten, those there kept");
+}
+
 int main() {
+    test_szs();
+    test_widened_panes();
     test_table();
     test_start_stage_request();
     test_sampler_order();
     test_dispatched_list();
+    test_native();
     test_fixed_step();
     test_camera_math();
+    test_bones();
     test_display();
     test_overrides();
+    test_course_card();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

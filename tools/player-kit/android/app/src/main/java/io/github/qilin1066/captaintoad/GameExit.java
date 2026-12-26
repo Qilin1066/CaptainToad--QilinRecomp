@@ -11,6 +11,8 @@ import java.util.List;
 final class GameExit {
     private static final int RUNS = 5;
 
+    static final String LACKED_CODE = "The game stopped because this build lacks a part of its code. Tap Build game: the new one has all of it. Please also send the troubleshooting log.";
+
     private GameExit() {}
 
     // For the player; "" where there's nothing to say: the game was left (GameActivity ends its own process, which

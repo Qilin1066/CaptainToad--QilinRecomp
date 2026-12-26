@@ -22,8 +22,17 @@
 #include <csignal>
 #else
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#include <unwind.h>
+#if !defined(__ANDROID__)
+#include <spawn.h>
+extern char** environ;
+#endif
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <sys/ucontext.h>
 #elif defined(__linux__)
 #include <ucontext.h>
@@ -57,14 +66,17 @@ void begin_crash_report() {
 
 void describe_code_address(const void* address, char* out, std::size_t size) {
     HMODULE module = nullptr;
-    char path[MAX_PATH];
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           static_cast<LPCSTR>(address), &module) &&
-        module && GetModuleFileNameA(module, path, sizeof path) > 0) {
-        path[sizeof path - 1] = 0;
-        const char* name = path;  // (its folder can hold the player's name: left out)
-        for (const char* p = path; *p; ++p)
-            if (*p == '\\' || *p == '/') name = p + 1;
+    // (As long as a path can be: one cut short ends inside a folder's name, and it was that, the player's own perhaps,
+    // which the report then gave as the program's.)
+    static wchar_t path[32768];
+    static char name[512];
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCWSTR>(address), &module) &&
+        module && GetModuleFileNameW(module, path, 32768) > 0) {
+        const wchar_t* file = path;  // (its folder can hold the player's name: left out)
+        for (const wchar_t* p = path; *p; ++p)
+            if (*p == L'\\' || *p == L'/') file = p + 1;
+        if (!WideCharToMultiByte(CP_UTF8, 0, file, -1, name, sizeof name, nullptr, nullptr)) name[0] = 0;
         std::snprintf(out, size, "%s+0x%llX (%p)", name,
                       static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(module)), address);
     } else {
@@ -139,12 +151,102 @@ void __cdecl on_invalid_parameter(const wchar_t*, const wchar_t*, const wchar_t*
 void __cdecl on_purecall() { c_library_stop("a pure virtual function called (an object used while it was being made or destroyed)"); }
 }  // namespace
 
+namespace {
+char g_callers[1600];
+const CONTEXT* g_crash = nullptr;  // what describe_exception was told of
+const void* g_exception = nullptr;  // (whole)
+
+// By the unwind data every module carries, from the registers as they were at the fault.
+void find_callers(const CONTEXT& at) {
+    g_callers[0] = 0;
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_ARM64) || defined(__aarch64__)
+    static CONTEXT c;  // (one report at a time; not on what is left of the stack)
+    c = at;
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    std::size_t used = 0;
+    for (int depth = 0; depth < 20; ++depth) {
+#if defined(_M_X64) || defined(__x86_64__)
+        DWORD64 &pc = c.Rip, &sp = c.Rsp;
+#else
+        DWORD64 &pc = c.Pc, &sp = c.Sp;
+#endif
+        const DWORD64 from = sp;
+        if (sp < low || sp + sizeof(DWORD64) > high || sp % sizeof(DWORD64)) return;
+        DWORD64 base = 0;
+        // (A return address is past its call, which may be the last instruction of its function.)
+        const PRUNTIME_FUNCTION function = pc ? RtlLookupFunctionEntry(depth ? pc - 1 : pc, &base, nullptr) : nullptr;
+        if (function) {
+            void* handler = nullptr;
+            DWORD64 frame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, pc, function, &c, &handler, &frame, nullptr);
+        } else {
+            if (depth) return;  // only the function that faulted may have none (a leaf, or a call to nowhere)
+#if defined(_M_X64) || defined(__x86_64__)
+            std::memcpy(&pc, reinterpret_cast<const void*>(sp), sizeof pc);
+            sp += sizeof pc;
+#else
+            if (pc == c.Lr) return;
+            pc = c.Lr;
+#endif
+        }
+        if (!pc || sp < from || (depth && sp == from)) return;
+        static char one[MAX_PATH + 64];
+        describe_code_address(reinterpret_cast<const void*>(pc), one, sizeof one);
+        if (char* bare = std::strstr(one, " (")) *bare = 0;
+        const int n = std::snprintf(g_callers + used, sizeof g_callers - used, "%s%s", used ? " < " : "", one);
+        if (n < 0 || used + static_cast<std::size_t>(n) >= sizeof g_callers) {
+            g_callers[used] = 0;  // (no half an address)
+            return;
+        }
+        used += static_cast<std::size_t>(n);
+    }
+#else
+    (void)at;
+#endif
+}
+}  // namespace
+
+const char* crash_callers() {
+    g_callers[0] = 0;
+    if (g_crash) find_callers(*g_crash);
+    return g_callers;
+}
+
+bool write_crash_dump(const char* path) {
+    static wchar_t file[32768];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, file, 32768)) return false;
+    const HMODULE lib = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!lib) return false;
+    using Write = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, int, const void*, const void*, const void*);
+    const auto write = reinterpret_cast<Write>(reinterpret_cast<void*>(GetProcAddress(lib, "MiniDumpWriteDump")));
+    if (!write) return false;
+    const HANDLE out = CreateFileW(file, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out == INVALID_HANDLE_VALUE) return false;
+#pragma pack(push, 4)  // (as its header has it)
+    struct ExceptionInformation {
+        DWORD thread;
+        const void* pointers;
+        BOOL client;
+    } const about{GetCurrentThreadId(), g_exception, FALSE};
+#pragma pack(pop)
+    static_assert(sizeof about == sizeof(DWORD) + sizeof(void*) + sizeof(BOOL));
+    constexpr int kThreadInfo = 0x1000, kUnloadedModules = 0x20;
+    const bool ok = write(GetCurrentProcess(), GetCurrentProcessId(), out, kThreadInfo | kUnloadedModules,
+                          g_exception ? &about : nullptr, nullptr, nullptr) != 0;
+    CloseHandle(out);
+    if (!ok) DeleteFileW(file);
+    return ok;
+}
+
 bool is_cxx_exception(const void* e) {
     return static_cast<const EXCEPTION_POINTERS*>(e)->ExceptionRecord->ExceptionCode == kCxxException;
 }
 
 void describe_exception(const void* e, char* out, std::size_t size) {
     const EXCEPTION_RECORD& r = *static_cast<const EXCEPTION_POINTERS*>(e)->ExceptionRecord;
+    g_crash = static_cast<const EXCEPTION_POINTERS*>(e)->ContextRecord;
+    g_exception = e;
     if (describe_cxx(r, out, size)) return;
     static char where[MAX_PATH + 64];  // (one report at a time; not on what is left of the stack)
     describe_code_address(r.ExceptionAddress, where, sizeof where);
@@ -217,6 +319,8 @@ void show_stop_reason(const char* title, const char* text) {
 
 namespace {
 uintptr_t g_program_base = 0;
+uintptr_t g_fault_pc = 0;  // describe_signal's last (a real fault's)
+char g_callers[1600];
 
 const char* signal_detail(int signal_number, int code) {
     switch (signal_number) {
@@ -291,7 +395,8 @@ void describe_signal(int signal_number, const siginfo_t* info, const void* conte
             hex(reinterpret_cast<uintptr_t>(info->si_addr));
             text(")");
         }
-        if (const uintptr_t pc = fault_pc(context)) {
+        g_fault_pc = fault_pc(context);
+        if (const uintptr_t pc = g_fault_pc) {
             text(" at ");
             hex(pc);
             // (Which module that is in can't be asked here; the program's own is told by this.)
@@ -306,8 +411,121 @@ void end_with_signal(int signal_number) {
     raise(signal_number);  // (blocked while its handler runs: it comes as the handler returns)
 }
 
-bool messages_are_seen() { return true; }
+// ---- The callers ----
+// By the unwind tables the exceptions use. Neither those nor dladdr are for a signal handler by the letter: another
+// thread may hold what they lock. The report itself is written by then, and an alarm ends the program should this hang.
+namespace {
+struct Walk {
+    std::size_t used = 0;
+    int listed = 0;
+    bool reached = false;  // the place that faulted, below the handler's own functions
+};
+
+void name_frame(Walk& walk, uintptr_t pc) {
+    char one[320];
+    std::size_t n = 0;
+    const auto text = [&](const char* t) {
+        while (*t && n + 1 < sizeof one) one[n++] = *t++;
+    };
+    const auto hex = [&](uintptr_t v) {
+        int digits = 1;
+        while (digits < 16 && v >> (4 * digits)) ++digits;
+        for (int k = digits - 1; k >= 0 && n + 1 < sizeof one; --k) one[n++] = "0123456789ABCDEF"[(v >> (4 * k)) & 15u];
+    };
+    if (walk.used) text(" < ");
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<const void*>(pc), &info) != 0 && info.dli_fname && info.dli_fbase) {
+        const char* name = info.dli_fname;  // (its folder can hold the player's name: left out)
+        for (const char* p = name; *p; ++p)
+            if (*p == '/') name = p + 1;
+        text(name), text("+0x"), hex(pc - reinterpret_cast<uintptr_t>(info.dli_fbase));
+    } else {
+        text("0x"), hex(pc);
+    }
+    if (walk.used + n >= sizeof g_callers) return;  // (no half an address)
+    std::memcpy(g_callers + walk.used, one, n);
+    walk.used += n;
+    g_callers[walk.used] = 0;
+    ++walk.listed;
+}
+
+_Unwind_Reason_Code on_frame(_Unwind_Context* context, void* user) {
+    Walk& walk = *static_cast<Walk*>(user);
+    const uintptr_t pc = static_cast<uintptr_t>(_Unwind_GetIP(context));
+    if (!pc) return _URC_END_OF_STACK;
+    if (!walk.reached) {
+        // (The fault's own place is in the report already.)
+        walk.reached = pc == g_fault_pc;
+        return _URC_NO_REASON;
+    }
+    name_frame(walk, pc);
+    return walk.listed < 20 ? _URC_NO_REASON : _URC_END_OF_STACK;
+}
+}  // namespace
+
+const char* crash_callers() {
+    g_callers[0] = 0;
+    if (!g_fault_pc) return g_callers;
+    signal(SIGALRM, SIG_DFL);
+    alarm(5);
+    Walk walk;
+    _Unwind_Backtrace(on_frame, &walk);
+    alarm(0);
+    return g_callers;
+}
+
+// ---- The last word ----
+#if defined(__ANDROID__) || (defined(__APPLE__) && !TARGET_OS_OSX)
+bool messages_are_seen() { return true; }  // (their own ways: the launcher's page, ios::show_fatal)
 void show_stop_reason(const char*, const char*) {}
+#else
+bool messages_are_seen() {
+    if (const char* off = std::getenv("QILIN_NO_STOP_BOX"); off && *off && *off != '0') return true;
+#if !defined(__APPLE__)
+    const auto set = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value && *value;
+    };
+    if (!set("DISPLAY") && !set("WAYLAND_DISPLAY")) return true;  // (nowhere to show one)
+#endif
+    struct stat to{};
+    if (fstat(2, &to) != 0) return false;
+    // A terminal, a file or a pipe is read by somebody. A program started from the desktop has /dev/null there, or
+    // the system journal's socket.
+    return S_ISCHR(to.st_mode) ? isatty(2) == 1 : !S_ISSOCK(to.st_mode);
+}
+
+void show_stop_reason(const char* title, const char* text) {
+    if (messages_are_seen()) return;
+    static std::atomic<bool> shown{false};
+    if (shown.exchange(true)) return;
+    // The dialog is a program of its own, which stays when this one ends: waited for, the stopped game's window would
+    // stand before it. It must not keep this one's files open (the data folder's lock: the next start would be refused).
+    for (int fd = 3; fd < 4096; ++fd)
+        if (const int flags = fcntl(fd, F_GETFD); flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    const auto run = [](const char* const* arguments) {
+        pid_t child = 0;
+        if (posix_spawnp(&child, arguments[0], nullptr, nullptr, const_cast<char* const*>(arguments), environ) != 0) return false;
+        for (int tenths = 0; tenths < 5; ++tenths) {  // (one that can't show anything ends at once)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            int status = 0;
+            if (waitpid(child, &status, WNOHANG) == child) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        }
+        return true;
+    };
+#if defined(__APPLE__)
+    const char* const alert[] = {"/usr/bin/osascript", "-e", "on run argv", "-e",
+                                 "display dialog (item 2 of argv) with title (item 1 of argv) buttons {\"OK\"} default button 1 with icon stop",
+                                 "-e", "end run", title, text, nullptr};
+    (void)run(alert);
+#else
+    const char* const zenity[] = {"zenity", "--error", "--no-markup", "--width=480", "--title", title, "--text", text, nullptr};
+    const char* const kdialog[] = {"kdialog", "--title", title, "--error", text, nullptr};
+    const char* const xmessage[] = {"xmessage", "-center", "-title", title, text, nullptr};
+    (void)(run(zenity) || run(kdialog) || run(xmessage));
+#endif
+}
+#endif
 
 #endif
 

@@ -13,6 +13,7 @@ from . import ehframe, nso
 
 BRANCH_OUT = {"b", "bl", "cbz", "cbnz", "tbz", "tbnz"}
 IMM = re.compile(r"#(-?0x[0-9a-f]+|-?\d+)")
+LOW_BITS = ("#0xff", "#0xffff")
 TABLE_EXTEND = re.compile(r"(lsl|sxtw|uxtw)(?: #(\d+))?")
 FUNCTION_START = attrgetter("start")
 
@@ -89,9 +90,14 @@ def analyze(m, log=print):
     cs.skipdata = True
     t0, tn = m.text
     insns = {}
-    for a, _, mn, op in cs.disasm_lite(bytes(m.image[t0:t0 + tn]), t0):
-        if mn != ".byte":
-            insns[a] = (mn, op)
+    one = {}  # the same text again is the same object: most of it is, and it is most of the memory
+    # A piece at a time: capstone holds some 250 bytes for each instruction of what it is given, until the last is read.
+    for piece in range(t0, t0 + tn, 0x10000):
+        for a, _, mn, op in cs.disasm_lite(bytes(m.image[piece:min(piece + 0x10000, t0 + tn)]), piece):
+            if mn != ".byte":
+                text = (mn, op)
+                insns[a] = one.setdefault(text, text)
+    del one
     an = Analysis(m, insns)
     text_end = t0 + tn
 
@@ -185,6 +191,24 @@ def analyze(m, log=print):
 
     an.unresolved_br = [a for a in indirect if a not in an.jump_tables and not _in_plt(an, a)]
     return an
+
+
+def unresolved_tables(an):
+    """The indirect branches to an address computed as a jump table's is (a loaded entry added to an anchor) whose cases
+    were not found: (branch, function), for the lift to name. Their cases are called as if they were functions, which
+    stops the game there; the other unresolved branches are calls through a pointer, and right as they are."""
+    found = []
+    for br in an.unresolved_br:
+        f = an.function_at(br)
+        d = _find_def(an, f, br, _regno(an.insns[br][1])) if f else None
+        if not d or d[1] != "add":
+            continue
+        for operand in d[2][1:3]:
+            entry = None if operand.startswith("#") else _find_def(an, f, d[0], _regno(operand))
+            if entry and entry[1].startswith("ldr") and len(entry[2]) > 1 and re.match(r"\[\w+, [xw]\d", entry[2][1]):
+                found.append((br, f))
+                break
+    return found
 
 
 def _in_plt(an, a):
@@ -282,7 +306,7 @@ def _jump_table(an, f, br):
         extension, amount = modifier.groups()
         shift = int(amount) if amount else 0
     # Either operand can be the loaded entry; the other one is the anchor (anchor + entry << shift).
-    ld = anchor = None
+    ld = anchor = near = None
     for entry_index, anchor_index in ((2, 1), (1, 2)):
         if anchor_index == 2 and (shift or extension in ("sxtw", "uxtw")):
             continue
@@ -293,8 +317,12 @@ def _jump_table(an, f, br):
         if anchor is not None:
             ld = cand
             break
-    if ld is None or anchor is None:
-        return None
+        near = near or (cand, _regno(ops[anchor_index]))
+    if ld is None:
+        # The entries are distances from the table itself, and its address was taken further away than _const looks.
+        if near is None or not re.match(rf"\[[xw]{near[1]},", near[0][2][1]):
+            return None
+        ld = near[0]
     a_ld, ld_mn, ld_ops = ld
     size = {"ldrb": 1, "ldrh": 2, "ldrsb": 1, "ldrsh": 2, "ldrsw": 4, "ldr": 4}.get(ld_mn)
     if ld_mn == "ldr" and ld_ops[0].startswith("x"):
@@ -309,6 +337,7 @@ def _jump_table(an, f, br):
 
     def entries(table):
         """(targets, misses) of the table at `table`."""
+        start = table if anchor is None else anchor
         # Without a bound, take every entry that lands on an instruction of this function (up to 256): a superset
         # only adds labels, while a missing target would be a call into the middle of the function at run time.
         limit = count if count is not None else 256
@@ -324,7 +353,7 @@ def _jump_table(an, f, br):
                 v &= 0xffffffff
                 if extension == "sxtw" and v >= 0x80000000:
                     v -= 0x100000000
-            t = anchor + (v << shift)
+            t = start + (v << shift)
             if not (f.start <= t < f.end) or t not in an.insns:
                 misses += 1
                 if count is None and misses > 4:
@@ -366,8 +395,10 @@ def _jump_table(an, f, br):
 
 def _bound(an, f, before, idx):
     """Number of table entries from `cmp idx, #N` + b.hi/b.hs before the load. The index may be a zero/sign
-    extended copy of the compared register (and x8, x22, #0xffffffff / mov / uxtw / sxtw)."""
+    extended copy of the compared register (and x8, x22, #0xffffffff / mov / uxtw / sxtw), or both may be the same
+    low bits of a third (and w6, w5, #0xff; cmp w6, #5; b.hi; and x5, x5, #0xff)."""
     regs = {idx}
+    low_bits = None  # the mask the index was taken through on the way back
     a = before - 4
     while a >= max(f.start, before - 4 * 40):
         mn, op = an.insns.get(a, ("", ""))
@@ -381,7 +412,19 @@ def _bound(an, f, before, idx):
             regs.add(_regno(ops[1]))
             a -= 4
             continue
-        if mn == "cmp" and len(ops) == 2 and _regno(ops[0]) in regs and ops[1].startswith("#"):
+        if mn == "and" and low_bits is None and len(ops) == 3 and ops[2] in LOW_BITS and _regno(ops[0]) in regs:
+            regs = {_regno(ops[1])}
+            low_bits = ops[2]
+            a -= 4
+            continue
+        if low_bits and mn == "cmp" and len(ops) == 2 and ops[1].startswith("#"):
+            # The same bits of the same register, taken right before: this compares the index.
+            before_mn, before_op = an.insns.get(a - 4, ("", ""))
+            taken = _ops(before_op)
+            if (before_mn != "and" or len(taken) != 3 or taken[2] != low_bits or _regno(taken[0]) != _regno(ops[0]) or
+                    _regno(taken[1]) not in regs):
+                return None
+        if mn == "cmp" and len(ops) == 2 and (low_bits or _regno(ops[0]) in regs) and ops[1].startswith("#"):
             n = _imm(ops[1][1:])
             # Find the branch that uses these flags; a cmp guarding anything else (b.ne, ...) is no bound.
             for site in range(a + 4, min(a + 24, before), 4):

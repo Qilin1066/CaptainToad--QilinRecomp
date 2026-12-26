@@ -13,6 +13,9 @@
 
 #include "pipeline_store.hpp"
 #include "qilin/host/short_memory.hpp"
+#include "qilin/host/vulkan.hpp"
+#include "qilin/rt/game_priority.hpp"
+#include "qilin/rt/long_frame.hpp"
 #include "spirv_patch.hpp"
 
 namespace nx::render::detail {
@@ -20,6 +23,9 @@ namespace nx::render::detail {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+// Why the last module or pipeline this thread asked for wasn't made (build() reads it).
+thread_local VkResult t_refused = VK_SUCCESS;
 
 uint64_t ns_since(Clock::time_point t) {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count());
@@ -133,7 +139,7 @@ struct GraphicsBuild {
 
     GraphicsBuild(const GraphicsBuild&) = delete;
     GraphicsBuild& operator=(const GraphicsBuild&) = delete;
-    GraphicsBuild(const ProgramTemplate& p, const PipelineKey& key, VkShaderModule vertex) {
+    GraphicsBuild(const ProgramTemplate& p, const PipelineKey& key, VkShaderModule vertex, VkShaderModule fragment) {
         // The depth remap goes in the last stage before the rasterizer only.
         size_t last = size_t(Stage::vertex);
         for (Stage s : {Stage::tess_eval, Stage::geometry})
@@ -142,7 +148,7 @@ struct GraphicsBuild {
             if (p.modules[s]) {
                 auto st = vk<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
                 st.stage = stage_bit(Stage(s));
-                st.module = s == size_t(Stage::vertex) ? vertex : p.modules[s];
+                st.module = s == size_t(Stage::vertex) ? vertex : s == size_t(Stage::fragment) ? fragment : p.modules[s];
                 st.pName = "main";
                 if (key.depth_remap && s == last) st.pSpecializationInfo = &spec;
                 stages[stage_count++] = st;
@@ -220,7 +226,7 @@ CompileQueue::CompileQueue(unsigned threads) {
             else threads_.emplace_back(run);
         } catch (const std::exception& e) {
             if (threads_.empty()) throw;
-            std::fprintf(stderr, "render: using %u pipeline workers: %s\n", k, e.what());
+            qilin::host::note("render: using %u pipeline workers: %s", k, e.what());
             break;
         }
     }
@@ -239,18 +245,30 @@ bool CompileQueue::push(std::function<void()> job, Priority priority) {
 }
 
 void CompileQueue::work() {
+    bool raised = false;
     for (;;) {
         std::function<void()> job;
+        bool urgent;
         {
             std::unique_lock lock(mutex_);
             wake_.wait(lock, [&] { return stopping_ || !now_.empty() || !later_.empty(); });
             if (stopping_) return;
-            auto& q = now_.empty() ? later_ : now_;
+            urgent = !now_.empty();
+            auto& q = urgent ? now_ : later_;
             job = std::move(q.front());
             q.pop_front();
             ++running_;
         }
-        job();
+        if (urgent != raised) {  // (a draw waits for it: not behind the computer's other work)
+            if (urgent) qilin::rt::raise_game_thread();
+            else qilin::rt::lower_game_thread();
+            raised = urgent;
+        }
+        try {
+            job();
+        } catch (const std::exception& e) {  // (no memory for it: that job isn't done, the game goes on)
+            qilin::host::note("render: a pipeline worker's job stopped: %s", e.what());
+        }
         done_.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard lock(mutex_);
         if (--running_ == 0 && now_.empty() && later_.empty()) idle_.notify_all();
@@ -327,28 +345,29 @@ void PipelineStore::dynamic_lists() {
 
 PipelineStore::~PipelineStore() { shutdown(); }
 
-void PipelineStore::shutdown() {
+void PipelineStore::shutdown(bool save) {
     if (shut_) return;
     detach_store(this);  // first: no other thread comes in from now on (and none is still in)
     shut_ = true;
     if (prebuild_.joinable()) prebuild_.join();  // (it stops between jobs)
+    if (quiet_.joinable()) quiet_.join();        // (it too)
     queue_->stop();  // (builds running finish; the queued ones are dropped)
     if (recording_) write_manifest();
     {
         const PipelineStats s = stats();
-        std::fprintf(stderr,
-                     "render: pipelines: %llu frames; waits: %llu while loading, %llu in play (%llu frames, worst %.2f "
-                     "ms); worst frame in play %.1f ms; skipped %llu draws, stood in %llu, linked at the draw %llu; "
-                     "built %llu; programs created %llu (%llu new, %llu built as they loaded); built ahead %llu of %llu in %.2f "
-                     "s; dynamic states %#x\n",
+        qilin::host::note("render: pipelines: %llu frames; waits: %llu while loading, %llu in play (%llu frames, worst %.2f "
+                     "ms); worst frame in play %.1f ms (frame %llu); skipped %llu draws, stood in %llu, linked at the draw %llu, "
+                     "looked ahead for %llu; built %llu; programs created %llu (%llu new, %llu built as they loaded, %llu undrawn ones made ready); built ahead %llu of %llu in %.2f "
+                     "s; dynamic states %#x",
                      static_cast<unsigned long long>(s.frames),
                      static_cast<unsigned long long>(s.waited - s.gameplay_waits),
                      static_cast<unsigned long long>(s.gameplay_waits),
                      static_cast<unsigned long long>(s.gameplay_waited_frames), s.worst_gameplay_stall_ms,
-                     s.worst_gameplay_frame_ms, static_cast<unsigned long long>(s.skipped),
+                     s.worst_gameplay_frame_ms, static_cast<unsigned long long>(s.worst_gameplay_frame), static_cast<unsigned long long>(s.skipped),
                      static_cast<unsigned long long>(s.substituted), static_cast<unsigned long long>(s.inline_links),
-                     static_cast<unsigned long long>(s.graphics), static_cast<unsigned long long>(s.programs_created),
+                     static_cast<unsigned long long>(s.looked_ahead), static_cast<unsigned long long>(s.graphics), static_cast<unsigned long long>(s.programs_created),
                      static_cast<unsigned long long>(s.programs_new), static_cast<unsigned long long>(s.built_at_load),
+                     static_cast<unsigned long long>(s.undrawn_built),
                      static_cast<unsigned long long>(s.prebuild_done), static_cast<unsigned long long>(s.prebuild_jobs),
                      s.prebuild_ms / 1000.0, s.dynamic_caps);
     }
@@ -358,7 +377,7 @@ void PipelineStore::shutdown() {
     }
     save_wake_.notify_all();
     if (saver_.joinable()) saver_.join();
-    write_files(true);
+    if (save) write_files(true);
 
     const VkDevice dev = gpu_.device;
     for (auto& [k, e] : graphics_) {
@@ -374,15 +393,14 @@ void PipelineStore::shutdown() {
     for (auto& [k, l] : libraries_)
         if (l) vkDestroyPipeline(dev, l, nullptr);
     libraries_.clear();
-    for (auto& [h, t] : templates_) {
-        for (VkDescriptorSetLayout l : t->set_layouts)
-            if (l) vkDestroyDescriptorSetLayout(dev, l, nullptr);
-        if (t->layout) vkDestroyPipelineLayout(dev, t->layout, nullptr);
-    }
+    for (const auto& [sets, l] : layouts_) vkDestroyPipelineLayout(dev, l, nullptr);
+    layouts_.clear();
+    for (const auto& [bindings, l] : set_layouts_) vkDestroyDescriptorSetLayout(dev, l, nullptr);
+    set_layouts_.clear();
     templates_.clear();
     for (auto& [h, m] : modules_)
         if (m) vkDestroyShaderModule(dev, m, nullptr);
-    modules_.clear();
+    modules_.clear(), taken_.clear();
     if (cache_) vkDestroyPipelineCache(dev, cache_, nullptr);
     cache_ = VK_NULL_HANDLE;
 }
@@ -394,8 +412,21 @@ void PipelineStore::wait_idle() {
 
 // ---- modules and programs ---------------------------------------------------------------------------------------
 
+std::vector<UniformReach> PipelineStore::reach(const nx::gpu::ShaderInfo& info, const Hash128& stage_hash) {
+    {
+        std::lock_guard lock(mutex_);
+        if (auto it = reaches_.find(stage_hash); it != reaches_.end()) return it->second;
+    }
+    const nx::gpu::ShaderCode code = info.code();
+    if (code.words.empty()) return {};  // (couldn't be read just now: not kept)
+    auto found = uniform_reach(code.words);
+    std::lock_guard lock(mutex_);
+    return reaches_.try_emplace(stage_hash, std::move(found)).first->second;
+}
+
 VkShaderModule PipelineStore::module(const nx::gpu::ShaderInfo& info, const Hash128& stage_hash, uint32_t uint_inputs,
-                                     uint32_t sint_inputs, uint32_t float_inputs) {
+                                     uint32_t sint_inputs, uint32_t float_inputs, uint32_t unwritten_inputs, bool late_tests,
+                                     uint8_t* taken) {
     // A variant goes in by its stage hash mixed with its masks (none: the stage hash itself).
     Hash128 hash = stage_hash;
     if (uint_inputs | sint_inputs) {
@@ -405,26 +436,59 @@ VkShaderModule PipelineStore::module(const nx::gpu::ShaderInfo& info, const Hash
         hash.lo ^= x ^ (x >> 31), hash.hi ^= 0x5bd1e9955bd1e995ull;
         if (float_inputs) hash.hi ^= (uint64_t(float_inputs) * 0x9e3779b97f4a7c15ull) | 1;
     }
+    if (unwritten_inputs) {
+        uint64_t x = unwritten_inputs * 0xd6e8feb86659fd93ull;
+        x = (x ^ (x >> 32)) * 0xd6e8feb86659fd93ull;
+        hash.lo ^= x ^ (x >> 32), hash.hi ^= 0xa0761d6478bd642full;
+    }
+    if (late_tests) hash.hi ^= 0x8ebc6af09c88c6e3ull;
     {
         std::lock_guard lock(mutex_);
+        if (taken)
+            if (auto it = taken_.find(hash); it != taken_.end()) *taken = it->second;
         if (auto it = modules_.find(hash); it != modules_.end()) return it->second;
     }
-    // The pack's code made valid for this device (spirv_patch.hpp).
-    const VkPhysicalDeviceLimits& l = gpu_.properties.limits;
-    const SpirvPatch fixed =
-        patch_spirv(info.spirv, info.stage == Stage::vertex,
-                    {l.maxClipDistances, l.maxCullDistances, l.maxCombinedClipAndCullDistances}, uint_inputs, sint_inputs,
-                    float_inputs);
-    const std::span<const uint32_t> code = fixed.words.empty() ? info.spirv : std::span<const uint32_t>(fixed.words);
-    auto ci = vk<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
-    ci.codeSize = code.size() * 4;
-    ci.pCode = code.data();
     VkShaderModule m = VK_NULL_HANDLE;
-    if (vkCreateShaderModule(gpu_.device, &ci, nullptr, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
+    uint8_t out = 0;
+    if (!make_module(info, uint_inputs, sint_inputs, float_inputs, unwritten_inputs, late_tests, m, out)) return VK_NULL_HANDLE;
+    if (taken) *taken = out;
     std::lock_guard lock(mutex_);
+    if (out) taken_.emplace(hash, out);
     const auto [it, fresh] = modules_.emplace(hash, m);
     if (!fresh && m) vkDestroyShaderModule(gpu_.device, m, nullptr);  // another thread made it meanwhile
     return it->second;
+}
+
+// The module alone (null: the code is damaged or the driver refuses it for good). False: worth asking for again.
+bool PipelineStore::make_module(const nx::gpu::ShaderInfo& info, uint32_t uint_inputs, uint32_t sint_inputs, uint32_t float_inputs,
+                                uint32_t unwritten_inputs, bool late_tests, VkShaderModule& m, uint8_t& taken) {
+    m = VK_NULL_HANDLE;
+    const CheckedCode given = checked_code(info);
+    if (given.state == CheckedCode::State::unreadable) {
+        t_refused = VK_ERROR_OUT_OF_HOST_MEMORY;  // (as without memory: not kept, the next that needs it tries again)
+        return false;
+    }
+    if (given.state == CheckedCode::State::damaged) return true;  // never the driver's: what it draws is left out
+    const std::span<const uint32_t> words = given.code.words;
+    // The pack's code made valid for this device (spirv_patch.hpp).
+    const VkPhysicalDeviceLimits& l = gpu_.properties.limits;
+    const SpirvPatch fixed =
+        patch_spirv(words, info.stage == Stage::vertex,
+                    {l.maxClipDistances, l.maxCullDistances, l.maxCombinedClipAndCullDistances}, uint_inputs, sint_inputs,
+                    float_inputs, unwritten_inputs, info.stage == Stage::fragment && !late_tests);
+    taken = uint8_t(int(fixed.no_alpha_test) | int(fixed.own_depth) << 1);
+    const std::span<const uint32_t> code = fixed.words.empty() ? words : std::span<const uint32_t>(fixed.words);
+    if (info.stage == Stage::fragment && leaves_samples_out(code)) taken |= 4;
+    if (info.stage == Stage::fragment && samples_only(code)) taken |= 8;
+    auto ci = vk<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+    ci.codeSize = code.size() * 4;
+    ci.pCode = code.data();
+    if (const VkResult made = vkCreateShaderModule(gpu_.device, &ci, nullptr, &m); made != VK_SUCCESS) {
+        t_refused = made;
+        m = VK_NULL_HANDLE;
+        if (qilin::host::out_of_memory(made)) return false;  // (not kept: the next that needs it tries again)
+    }
+    return true;
 }
 
 const ProgramTemplate* PipelineStore::program(std::span<const ShaderStage> stages) {
@@ -444,7 +508,8 @@ const ProgramTemplate* PipelineStore::program(std::span<const ShaderStage> stage
     return program_from(infos);
 }
 
-const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gpu::ShaderInfo*, 6>& infos) {
+const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gpu::ShaderInfo*, 6>& infos,
+                                                   std::unique_ptr<ProgramTemplate>* passing) {
     auto t = std::make_unique<ProgramTemplate>();
     KeyRecord r;
     for (size_t s = 0; s < 6; ++s)
@@ -456,16 +521,42 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
     t->stage_mask = r.stage_mask;
     t->stage_hashes = r.stages;
     t->infos = infos;
+    if (const auto* const last = infos[size_t(Stage::fragment)])
+        t->in_place = std::ranges::any_of(last->textures, [](const auto& x) { return (x.flags & kReadInPlace) != 0; });
     {
         std::lock_guard lock(mutex_);
-        if (auto it = templates_.find(t->content); it != templates_.end()) return it->second.get();
+        if (auto it = templates_.find(t->content); it != templates_.end()) return passing ? nullptr : it->second.get();
     }
     t->valid = t->stage_mask != 0;
+    static const ProgramTemplate no_memory = [] {
+        ProgramTemplate p;
+        p.again = true;
+        return p;
+    }();
+    t_refused = VK_SUCCESS;
+    // What the fragment stage reads and the stage before it doesn't write.
+    uint32_t& unwritten = t->unwritten_inputs;
+    if (const auto* const last = infos[size_t(Stage::fragment)]) {
+        for (const Stage s : {Stage::geometry, Stage::tess_eval, Stage::vertex})
+            if (const auto* const before = infos[size_t(s)]) {
+                unwritten = last->input_mask & ~before->output_mask;
+                break;
+            }
+    }
     for (size_t s = 0; s < 6; ++s) {
         if (!infos[s]) continue;
         const nx::gpu::ShaderInfo& info = *infos[s];
         t->compute = t->compute || info.stage == Stage::compute;
-        t->modules[s] = module(info, t->stage_hashes[s]);
+        const uint32_t fixed = s == size_t(Stage::fragment) ? unwritten : 0;
+        uint8_t taken = 0;
+        if (passing) {  // (its modules go with it)
+            make_module(info, 0, 0, 0, fixed, false, t->modules[s], taken);
+        } else {
+            t->reach[s] = reach(info, t->stage_hashes[s]);
+            t->modules[s] = module(info, t->stage_hashes[s], 0, 0, 0, fixed, false, &taken);
+        }
+        if (s == size_t(Stage::fragment)) t->alpha_tested = taken & 1, t->own_depth = taken & 2, t->discards = taken & 4, t->samples_only = taken & 8;
+        if (!passing && !t->modules[s] && qilin::host::out_of_memory(t_refused)) return &no_memory;
         t->valid = t->valid && t->modules[s];
         const VkShaderStageFlags bit = stage_bit(info.stage);
         add(t->sets[0], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, bit);  // the support buffer: one for every stage
@@ -477,6 +568,7 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
             if (x.set < 4)
                 add(t->sets[x.set], x.binding,
                     is_buffer_texture(x.sampler_type) ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                    : x.flags & kReadInPlace          ? VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
                                                       : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                     x.array_length, bit);
         for (const auto& x : info.images)
@@ -489,43 +581,78 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
     // A layout the driver refuses (out of memory, say) fails this program only, on whichever thread made it (often a
     // worker building ahead): its draws are skipped, as a failed pipeline's are, and it is not kept, so the next
     // program() for the same code tries again.
-    VkResult made = VK_SUCCESS;
-    for (size_t s = 0; s < 4 && made == VK_SUCCESS; ++s) {
+    uint32_t uniforms = 0;
+    for (const auto& set : t->sets)
+        for (const SetBinding& b : set)
+            if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) uniforms += b.count;
+    const bool offsets = uniforms <= gpu_.properties.limits.maxDescriptorSetUniformBuffersDynamic;
+    for (size_t s = 0; s < 4; ++s) {
+        std::ranges::sort(t->sets[s], {}, &SetBinding::binding);
+        const auto all = [&](VkDescriptorType x, VkDescriptorType y) {
+            return std::ranges::all_of(t->sets[s], [&](const SetBinding& b) { return b.type == x || b.type == y; });
+        };
+        if (all(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) ||
+            all(VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)) {
+            t->set_kinds[s] = SetKind::kept;
+        } else if (offsets && all(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)) {
+            t->set_kinds[s] = SetKind::offsets;
+            for (SetBinding& b : t->sets[s]) b.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        }
+    }
+    if (const VkResult made = layouts_for(*t); made != VK_SUCCESS) {
+        if (passing) {
+            t->valid = false;
+            return (*passing = std::move(t)).get();
+        }
+        failed_.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1) < 10) qilin::host::note("render: a program's layout failed (%d)", int(made));
+        static const ProgramTemplate invalid;
+        return qilin::host::out_of_memory(made) ? &no_memory : &invalid;
+    }
+
+    if (passing) return (*passing = std::move(t)).get();
+    std::lock_guard lock(mutex_);
+    const Hash128 content = t->content;
+    const auto it = templates_.try_emplace(content, std::move(t)).first;  // (or another thread's, made meanwhile)
+    return it->second.get();
+}
+
+VkResult PipelineStore::layouts_for(ProgramTemplate& t) {
+    std::lock_guard lock(mutex_);
+    for (size_t s = 0; s < 4; ++s) {
+        const auto known = std::ranges::find(set_layouts_, t.sets[s], [](const auto& l) -> const auto& { return l.first; });
+        if (known != set_layouts_.end()) {
+            t.set_layouts[s] = known->second;
+            continue;
+        }
         std::vector<VkDescriptorSetLayoutBinding> b;
-        for (const SetBinding& sb : t->sets[s]) b.push_back({sb.binding, sb.type, sb.count, sb.stages, nullptr});
+        for (const SetBinding& sb : t.sets[s]) b.push_back({sb.binding, sb.type, sb.count, sb.stages, nullptr});
         auto ci = vk<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
         ci.bindingCount = uint32_t(b.size());
         ci.pBindings = b.data();
-        made = injected_failure() ? VK_ERROR_OUT_OF_DEVICE_MEMORY
-                                  : vkCreateDescriptorSetLayout(gpu_.device, &ci, nullptr, &t->set_layouts[s]);
-        if (made != VK_SUCCESS) t->set_layouts[s] = VK_NULL_HANDLE;
+        VkDescriptorSetLayout made = VK_NULL_HANDLE;
+        const VkResult r = injected_failure() ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                                              : vkCreateDescriptorSetLayout(gpu_.device, &ci, nullptr, &made);
+        if (r != VK_SUCCESS) return r;
+        set_layouts_.emplace_back(t.sets[s], made);
+        t.set_layouts[s] = made;
     }
-    if (made == VK_SUCCESS) {
-        auto li = vk<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
-        li.setLayoutCount = 4;
-        li.pSetLayouts = t->set_layouts.data();
-        made = injected_failure() ? VK_ERROR_OUT_OF_DEVICE_MEMORY
-                                  : vkCreatePipelineLayout(gpu_.device, &li, nullptr, &t->layout);
-        if (made != VK_SUCCESS) t->layout = VK_NULL_HANDLE;
+    const auto known = std::ranges::find(layouts_, t.set_layouts, [](const auto& l) -> const auto& { return l.first; });
+    if (known != layouts_.end()) {
+        t.layout = known->second;
+        return VK_SUCCESS;
     }
-    if (made != VK_SUCCESS) {
-        for (VkDescriptorSetLayout l : t->set_layouts)
-            if (l) vkDestroyDescriptorSetLayout(gpu_.device, l, nullptr);
-        failed_.fetch_add(1, std::memory_order_relaxed);
-        static std::atomic<int> told{0};
-        if (told.fetch_add(1) < 10) std::fprintf(stderr, "render: a program's layout failed (%d)\n", int(made));
-        static const ProgramTemplate invalid;
-        return &invalid;
-    }
-
-    std::lock_guard lock(mutex_);
-    const Hash128 content = t->content;
-    const auto [it, fresh] = templates_.try_emplace(content, std::move(t));
-    if (!fresh) {  // another thread made it meanwhile: ours goes
-        for (VkDescriptorSetLayout l : t->set_layouts) vkDestroyDescriptorSetLayout(gpu_.device, l, nullptr);
-        vkDestroyPipelineLayout(gpu_.device, t->layout, nullptr);
-    }
-    return it->second.get();
+    auto li = vk<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+    li.setLayoutCount = 4;
+    li.pSetLayouts = t.set_layouts.data();
+    VkPipelineLayout made = VK_NULL_HANDLE;
+    const VkResult r = injected_failure() ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                                          : vkCreatePipelineLayout(gpu_.device, &li, nullptr, &made);
+    if (r != VK_SUCCESS) return r;
+    layouts_.emplace_back(t.set_layouts, made);
+    t.layout = made;
+    return VK_SUCCESS;
 }
 
 void PipelineStore::announce(std::span<const ShaderStage> stages) {
@@ -543,11 +670,26 @@ void PipelineStore::announce(std::span<const ShaderStage> stages) {
     const Hash128 content = program_hash(r);
     if (!seen_programs_.insert(content).second) return;
     programs_new_.fetch_add(1, std::memory_order_relaxed);
+    if (created_any_ && frames_ - last_created_frame_ >= kCourseFrames) course_ = true, course_asked_ = 0;
     last_created_frame_ = frames_, created_any_ = true;
     if (!options_.prewarm) return;
+    bool recorded, made;
     {
         std::lock_guard lock(mutex_);
-        if (!recorded_.contains(content)) return;
+        recorded = recorded_.contains(content);
+        made = by_program_.contains(content);
+    }
+    if (!recorded) {
+        // A course's program that nothing built ahead: its shaders now, behind the loading screen.
+        if (made || !course_ || !library_ || !options_.undrawn || course_asked_ >= kMostOfCourse) return;
+        ++course_asked_;
+        queue_->push(
+            [this, copy = std::vector<ShaderStage>(stages.begin(), stages.end())] {
+                const ProgramTemplate* const t = program(copy);
+                if (t->valid && drawable(*t) && build_parts(*t)) parts_ahead_.fetch_add(1, std::memory_order_relaxed);
+            },
+            CompileQueue::Priority::later);
+        return;
     }
     // Built at once on a worker while the game loads (its draws come after the load, which waits for them: loading()).
     std::vector<ShaderStage> owned(stages.begin(), stages.end());
@@ -585,12 +727,51 @@ PipelineStore::GraphicsEntry* PipelineStore::entry(const ProgramTemplate& t, con
     return e.get();
 }
 
+bool PipelineStore::ready(const ProgramTemplate& t, const PipelineKey& key) {
+    if (const auto it = hot_.find(key); it != hot_.end()) return it->second->state.load(std::memory_order_acquire) == 2 && it->second->pipeline;
+    bool created = false;
+    GraphicsEntry* const e = entry(t, key, created);
+    if (e->state.load(std::memory_order_acquire) == 2) return e->pipeline != VK_NULL_HANDLE;
+    if (!e->queued) e->queued = true, queue_build(*e, CompileQueue::Priority::now);
+    return false;
+}
+
+const PipelineStore::InPlace* PipelineStore::in_place(const nx::gpu::ShaderInfo& fragment, uint32_t attachment) {
+    const auto [it, fresh] = in_place_.try_emplace({&fragment, attachment});
+    if (!fresh) return it->second.get();
+    if (fragment.textures.size() != 1 || !fragment.images.empty() || !fragment.storage_buffers.empty()) return nullptr;
+    const nx::gpu::TextureBinding& t = fragment.textures[0];
+    if (t.array_length != 1 || t.sampler_type != nx::gpu::kSampler2D) return nullptr;
+    const CheckedCode given = checked_code(fragment);
+    if (given.state != CheckedCode::State::good) return nullptr;
+    auto made = std::make_unique<InPlace>();
+    made->read = read_in_place(given.code.words, t.set, t.binding, attachment);
+    if (made->read.words.empty()) return nullptr;
+    made->textures = {t};
+    made->textures[0].flags |= kReadInPlace;
+    made->info = fragment;
+    made->info.late = nullptr, made->info.spirv = made->read.words, made->info.textures = made->textures;
+    return (it->second = std::move(made)).get();
+}
+
+void PipelineStore::expect(const ProgramTemplate& t, const PipelineKey& key) {
+    if (options_.missing == MissingPipeline::skip || hot_.contains(key)) return;
+    bool created = false;
+    GraphicsEntry* e = entry(t, key, created);
+    if (e->queued || e->state.load(std::memory_order_acquire) != 0) return;
+    e->queued = true;
+    ++expected_;
+    queue_build(*e, CompileQueue::Priority::now);
+}
+
 VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& key, bool& waiting,
-                                   VkPipeline& retired, bool must) {
+                                   VkPipeline& retired, bool must, GraphicsEntry** known) {
     waiting = false;
     retired = VK_NULL_HANDLE;
     GraphicsEntry* e = nullptr;
-    if (auto it = hot_.find(key); it != hot_.end()) {
+    if (known && *known) {
+        e = *known;
+    } else if (auto it = hot_.find(key); it != hot_.end()) {
         e = it->second;
     } else {
         bool created = false;
@@ -598,8 +779,24 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
         hot_.emplace(key, e);
         record(t, &key);
     }
+    if (known) *known = e;
     if (e->state.load(std::memory_order_acquire) == 2) {
-        if (VkPipeline o = e->optimized.exchange(VK_NULL_HANDLE)) retired = e->pipeline, e->pipeline = o;
+        if (!e->pipeline && due_again(*e)) {
+            e->retrying = true;
+            e->state.store(0, std::memory_order_release);
+            queue_build(*e, CompileQueue::Priority::now);
+        }
+    }
+    if (e->retrying && !must) {
+        if (e->state.load(std::memory_order_acquire) != 2) {  // (its draws were skipped until now: a moment longer)
+            waiting = true;
+            return VK_NULL_HANDLE;
+        }
+        e->retrying = false;
+    }
+    if (e->state.load(std::memory_order_acquire) == 2) {
+        if (e->optimized.load(std::memory_order_relaxed)) [[unlikely]]
+            if (VkPipeline o = e->optimized.exchange(VK_NULL_HANDLE)) retired = e->pipeline, e->pipeline = o;
         optimize_later(*e);
         return e->pipeline;
     }
@@ -638,7 +835,12 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
             // Nothing to stand in: drawn after all, waiting for it (the record has it built ahead next time).
         }
     }
+    // Its fragment shader by a worker while the rest is compiled here: one after the other they add up in the frame.
+    if (library_ && e->state.load(std::memory_order_acquire) == 0 && !shader_parts_built(t, key))
+        queue_->push([this, &program = *e->program, &k = e->key] { library_part(2, program, k); }, CompileQueue::Priority::now);
+    if (on_missing_) on_missing_();  // (others the frame will want are built beside it)
     const auto t0 = Clock::now();
+    const qilin::rt::Waiting held_up(qilin::rt::WaitFor::pipeline);
     if (!claim_and_build(*e)) {  // a worker has it: wait for it
         std::unique_lock lock(mutex_);
         built_.wait(lock, [&] { return e->state.load(std::memory_order_acquire) == 2; });
@@ -651,14 +853,15 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
 }
 
 // A fast link's optimized replacement, asked for once a draw uses the state (main thread), not when it is built:
-// states built ahead that no draw uses keep one pipeline, not two, all session.
+// states built ahead that no draw uses keep one pipeline, not two, all session. Built whole, not linked once more with
+// link-time optimization: such a pipeline costs NVIDIA's driver more at every bind.
 void PipelineStore::optimize_later(GraphicsEntry& e) {
     if (!e.linked || e.optimize_queued || !options_.optimize_linked) return;
     e.optimize_queued = true;
     queue_->push(
         [this, &e] {
             const auto t1 = Clock::now();
-            if (VkPipeline o = build_linked(*e.program, e.key, true)) {
+            if (VkPipeline o = build_plain(*e.program, e.key)) {
                 optimized_.add(ns_since(t1));
                 e.optimized.store(o, std::memory_order_release);
                 cache_dirty_.store(true, std::memory_order_relaxed);
@@ -683,7 +886,7 @@ VkPipeline PipelineStore::closest(const ProgramTemplate& t, const PipelineKey& k
             k.depth_format != key.depth_format || k.samples != key.samples ||
             k.topology_class != key.topology_class || k.polygon_mode != key.polygon_mode ||
             k.negative_one_to_one != key.negative_one_to_one || k.depth_remap != key.depth_remap ||
-            k.depth_clamp != key.depth_clamp ||
+            k.depth_clamp != key.depth_clamp || k.late_tests != key.late_tests ||
             std::memcmp(k.attribs, key.attribs, sizeof k.attribs) || k.binding_rates != key.binding_rates)
             continue;
         int score = int(k.logic_op_enable != key.logic_op_enable || k.logic_op != key.logic_op) +
@@ -726,12 +929,20 @@ void PipelineStore::queue_build(GraphicsEntry& e, CompileQueue::Priority priorit
 void PipelineStore::build(GraphicsEntry& e) {
     const auto t0 = Clock::now();
     VkPipeline p = VK_NULL_HANDLE;
-    if (library_) {
-        p = build_linked(*e.program, e.key, false);
-        e.linked = p != VK_NULL_HANDLE;
-    } else {
-        p = build_plain(*e.program, e.key);
+    t_refused = VK_SUCCESS;
+    try {  // (an exception here left the pipeline "being built", and a draw waiting for it for good)
+        if (injected_failure()) {
+            t_refused = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        } else if (library_ && !e.program->in_place) {  // (a shader part alone doesn't know the targets it reads)
+            p = build_linked(*e.program, e.key);
+            e.linked = p != VK_NULL_HANDLE;
+        } else {
+            p = build_plain(*e.program, e.key);
+        }
+    } catch (const std::exception&) {
+        t_refused = VK_ERROR_OUT_OF_HOST_MEMORY;
     }
+    e.no_memory = !p && qilin::host::out_of_memory(t_refused);
     const uint64_t ns = ns_since(t0);
     if (p) {
         graphics_built_.add(ns);
@@ -741,7 +952,7 @@ void PipelineStore::build(GraphicsEntry& e) {
     } else {
         failed_.fetch_add(1, std::memory_order_relaxed);
         static std::atomic<int> told{0};
-        if (told.fetch_add(1) < 10) std::fprintf(stderr, "render: a graphics pipeline failed\n");
+        if (told.fetch_add(1) < 10) qilin::host::note("render: a graphics pipeline failed");
     }
     cache_dirty_.store(true, std::memory_order_relaxed);
     {
@@ -758,8 +969,16 @@ VkShaderModule PipelineStore::vertex_module(const ProgramTemplate& t, const Pipe
     return module(*t.infos[v], t.stage_hashes[v], key.vs_uint_inputs, key.vs_sint_inputs, key.vs_float_inputs);
 }
 
+VkShaderModule PipelineStore::fragment_module(const ProgramTemplate& t, const PipelineKey& key) {
+    const size_t f = size_t(Stage::fragment);
+    if (!key.late_tests || !t.infos[f]) return t.modules[f];
+    return module(*t.infos[f], t.stage_hashes[f], 0, 0, 0, t.unwritten_inputs, true);
+}
+
 VkPipeline PipelineStore::build_plain(const ProgramTemplate& t, const PipelineKey& key) {
-    GraphicsBuild b(t, key, vertex_module(t, key));
+    const VkShaderModule vertex = vertex_module(t, key), fragment = fragment_module(t, key);
+    if (!vertex || (t.infos[size_t(Stage::fragment)] && !fragment)) return VK_NULL_HANDLE;
+    GraphicsBuild b(t, key, vertex, fragment);
     b.dynamic_states(whole_dynamic_);
     auto gi = vk<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
     gi.pNext = &b.ri;
@@ -775,7 +994,8 @@ VkPipeline PipelineStore::build_plain(const ProgramTemplate& t, const PipelineKe
     gi.pDynamicState = &b.dyn;
     gi.layout = t.layout;
     VkPipeline pl = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(gpu_.device, cache_, 1, &gi, nullptr, &pl) != VK_SUCCESS) return VK_NULL_HANDLE;
+    t_refused = vkCreateGraphicsPipelines(gpu_.device, cache_, 1, &gi, nullptr, &pl);
+    if (t_refused != VK_SUCCESS) return VK_NULL_HANDLE;
     return pl;
 }
 
@@ -790,7 +1010,7 @@ std::string PipelineStore::library_id(int part, const ProgramTemplate& t, const 
             take(t.content), take(key.depth_remap), take(key.negative_one_to_one), take(key.polygon_mode);
             take(key.depth_clamp), take(key.vs_uint_inputs), take(key.vs_sint_inputs), take(key.vs_float_inputs);
             break;
-        case 2: take(t.content), take(key.samples), take(key.alpha_to_coverage); break;
+        case 2: take(t.content), take(key.samples), take(key.alpha_to_coverage), take(key.late_tests); break;
         default:
             take(key.color_formats), take(key.depth_format), take(key.samples), take(key.alpha_to_coverage);
             take(key.logic_op_enable), take(key.logic_op), take(key.blend);
@@ -810,11 +1030,41 @@ bool PipelineStore::shader_parts_built(const ProgramTemplate& t, const PipelineK
 VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const PipelineKey& key) {
     const std::string id = library_id(part, t, key);
     {
-        std::lock_guard lock(mutex_);
-        if (auto it = libraries_.find(id); it != libraries_.end()) return it->second;
+        // (One that another thread is at: waited for, not compiled twice. If it fails there, tried here.)
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            if (auto it = libraries_.find(id); it != libraries_.end()) return it->second;
+            if (making_.insert(id).second) break;
+            built_.wait(lock);
+        }
     }
+    struct Made {
+        PipelineStore& s;
+        const std::string& id;
+        ~Made() {
+            {
+                std::lock_guard lock(s.mutex_);
+                s.making_.erase(id);
+            }
+            s.built_.notify_all();
+        }
+    } made{*this, id};
     const auto t0 = Clock::now();
-    GraphicsBuild b(t, key, part == 1 ? vertex_module(t, key) : t.modules[size_t(Stage::vertex)]);
+    const VkShaderModule vertex = part == 1 ? vertex_module(t, key) : t.modules[size_t(Stage::vertex)];
+    const VkShaderModule fragment = part == 2 ? fragment_module(t, key) : t.modules[size_t(Stage::fragment)];
+    const bool whole = vertex && (fragment || !t.infos[size_t(Stage::fragment)]);
+    const VkPipeline pl = whole ? make_part(part, t, key, vertex, fragment) : VK_NULL_HANDLE;
+    if (!pl) return VK_NULL_HANDLE;
+    libraries_built_.add(ns_since(t0));
+    std::lock_guard lock(mutex_);
+    const auto [it, fresh] = libraries_.emplace(id, pl);
+    if (!fresh) vkDestroyPipeline(gpu_.device, pl, nullptr);  // another thread made it meanwhile
+    return it->second;
+}
+
+VkPipeline PipelineStore::make_part(int part, const ProgramTemplate& t, const PipelineKey& key, VkShaderModule vertex,
+                                    VkShaderModule fragment) {
+    GraphicsBuild b(t, key, vertex, fragment);
     static constexpr VkGraphicsPipelineLibraryFlagsEXT kPart[4] = {
         VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT,
         VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,
@@ -825,7 +1075,6 @@ VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const
     auto gi = vk<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
     gi.pNext = &li;
     gi.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
-    if (options_.optimize_linked) gi.flags |= VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
     switch (part) {
         case 0:
             b.dynamic_states(dynamic_[0]);
@@ -857,15 +1106,11 @@ VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const
     }
     gi.pDynamicState = &b.dyn;
     VkPipeline pl = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(gpu_.device, cache_, 1, &gi, nullptr, &pl) != VK_SUCCESS) return VK_NULL_HANDLE;
-    libraries_built_.add(ns_since(t0));
-    std::lock_guard lock(mutex_);
-    const auto [it, fresh] = libraries_.emplace(id, pl);
-    if (!fresh) vkDestroyPipeline(gpu_.device, pl, nullptr);  // another thread made it meanwhile
-    return it->second;
+    t_refused = vkCreateGraphicsPipelines(gpu_.device, cache_, 1, &gi, nullptr, &pl);
+    return t_refused == VK_SUCCESS ? pl : VK_NULL_HANDLE;
 }
 
-VkPipeline PipelineStore::build_linked(const ProgramTemplate& t, const PipelineKey& key, bool optimize) {
+VkPipeline PipelineStore::build_linked(const ProgramTemplate& t, const PipelineKey& key) {
     std::array<VkPipeline, 4> parts{};
     for (int k = 0; k < 4; ++k)
         if (!(parts[size_t(k)] = library_part(k, t, key))) return VK_NULL_HANDLE;
@@ -875,14 +1120,13 @@ VkPipeline PipelineStore::build_linked(const ProgramTemplate& t, const PipelineK
     lib.pLibraries = parts.data();
     auto gi = vk<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
     gi.pNext = &lib;
-    gi.flags = optimize ? VkPipelineCreateFlags(VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT) : 0u;
     gi.layout = t.layout;
     // A fast link (often on the draw thread) takes no pipeline cache: it gains nothing from one, and a driver may
     // hold the cache's lock through another thread's long compile with it.
     VkPipeline pl = VK_NULL_HANDLE;
-    if (vkCreateGraphicsPipelines(gpu_.device, optimize ? cache_ : VK_NULL_HANDLE, 1, &gi, nullptr, &pl) != VK_SUCCESS)
-        return VK_NULL_HANDLE;
-    if (!optimize) links_.add(ns_since(t0));
+    t_refused = vkCreateGraphicsPipelines(gpu_.device, VK_NULL_HANDLE, 1, &gi, nullptr, &pl);
+    if (t_refused != VK_SUCCESS) return VK_NULL_HANDLE;
+    links_.add(ns_since(t0));
     return pl;
 }
 
@@ -899,10 +1143,14 @@ VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
         e = slot.get();
     }
     if (created) record(t, nullptr);
-    if (e->state.load(std::memory_order_acquire) == 2) return e->pipeline;
+    if (e->state.load(std::memory_order_acquire) == 2) {
+        if (e->pipeline || !draw || !due_again(*e)) return e->pipeline;
+        e->state.store(0, std::memory_order_release);
+    }
     // A dispatch can't be skipped or drawn with a stand-in: its pipeline is built (or waited for) here. Building ahead
     // does every compute program first, so this is only a dispatch in the first moments of a first start.
     const auto t_wait = Clock::now();
+    const qilin::rt::Waiting held_up(qilin::rt::WaitFor::pipeline);
     struct Waited {
         PipelineStore& s;
         bool on, in_play;
@@ -925,7 +1173,9 @@ VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
         ci.stage = st;
         ci.layout = t.layout;
         VkPipeline pl = VK_NULL_HANDLE;
-        if (vkCreateComputePipelines(gpu_.device, cache_, 1, &ci, nullptr, &pl) != VK_SUCCESS) {
+        const VkResult made = vkCreateComputePipelines(gpu_.device, cache_, 1, &ci, nullptr, &pl);
+        e->no_memory = qilin::host::out_of_memory(made);
+        if (made != VK_SUCCESS) {
             pl = VK_NULL_HANDLE;
             failed_.fetch_add(1, std::memory_order_relaxed);
         } else {

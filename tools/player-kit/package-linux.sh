@@ -11,13 +11,13 @@
 # glibc 2.35), and finds the system's X11, Wayland and sound headers for
 # SDL3. Everything is compiled for the processor family's baseline
 # (-mcpu=baseline), not this computer's. Then lays out:
-#   <Package>/Play <Title>, README.txt, LICENSES/
+#   <Package>/Play <Title>, If nothing opens.sh, README.txt, LICENSES/
 #   <Package>/kit/  qilin, lib/lib<game>_kit.a, include/, build-flags.txt,
 #                   game.txt, files.txt, VERSION, icon.png,
 #                   python/ and lift/ (the lifter on its Python: kit-python.sh),
 #                   bin/shader_xlate, gpu/, switch/ (the shader translator:
 #                   kit-shaders.sh),
-#                   toolchain/zig/ (the zig release, less other systems' C libraries)
+#                   toolchain/zig/ (the zig release, less what other systems need: trim-zig.sh)
 # Nothing in it is made from the game: the player's computer extracts the
 # game from their own NSP files with their own keys, lifts its code and
 # compiles that with the bundled zig (Play <Title>, the launcher,
@@ -41,7 +41,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=$(package_archive_path "$3")
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
-zig_dir=$(cd "${ZIG_DIR:?set ZIG_DIR to the unpacked zig release}" && pwd)
+zig_dir=$(cd "${ZIG_DIR:?set ZIG_DIR to the unpacked zig release}" && pwd -P)
+[ -x "$zig_dir/zig" ] && [ -d "$zig_dir/lib" ] && [ -s "$zig_dir/LICENSE" ] ||
+    { echo "package-linux.sh: $zig_dir isn't an unpacked zig release (zig, lib/, LICENSE)" >&2; exit 2; }
 build=${BUILD_DIR:-$root/build-player-kit-linux}
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"; if [ -n "${archive_stage:-}" ]; then rm -rf "$archive_stage"; fi' EXIT
@@ -49,10 +51,16 @@ pkg="$stage/$PACKAGE"
 exe=${EXE%.exe}   # no .exe on Linux
 
 # zig as CMake's compilers and archiver, through wrappers (CMake wants one
-# program per tool).
+# program per tool). In a folder named after the zig they run: under one name for all, a build folder made with another
+# release kept its objects, and the library in the download was another compiler's than the one beside it.
 mkdir -p "$build"
 build=$(cd "$build" && pwd -P)
-tools="$build/zig-tools"
+zig_identity=$(printf '%s\n%s\n' "$zig_dir" "$(sha256sum < "$zig_dir/zig")" | sha256sum | cut -c1-16)
+tools="$build/zig-tools/$zig_identity"
+fresh=
+if [ -f "$build/CMakeCache.txt" ] && [ "$(sed -n 's/^CMAKE_C_COMPILER:[^=]*=//p' "$build/CMakeCache.txt")" != "$tools/zig-cc" ]; then
+    fresh=--fresh  # (CMake on its own drops the options given when the compiler changes)
+fi
 mkdir -p "$tools"
 zig_program=$(printf '%s' "$zig_dir/zig" | sed "s/'/'\\\\''/g")
 wrap() {
@@ -65,7 +73,7 @@ wrap zig-ar ar
 wrap zig-ranlib ranlib
 
 # shellcheck disable=SC2086
-"$here/try-again.sh" cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+"$here/try-again.sh" cmake $fresh -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER="$tools/zig-cc" -DCMAKE_CXX_COMPILER="$tools/zig-c++" \
       -DCMAKE_AR="$tools/zig-ar" -DCMAKE_RANLIB="$tools/zig-ranlib" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON $KIT_CMAKE_ARGS ${CMAKE_EXTRA:-}
@@ -80,23 +88,19 @@ cp "$build/qilin_launcher" "$pkg/Play $TITLE"
 cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"
 chmod 755 "$pkg/Play $TITLE" "$pkg/kit/qilin"
 
-# zig, without the C libraries and headers of systems it won't compile for
-# here (Windows, macOS, the BSDs, WebAssembly): about 130 MB of 300.
+# zig, without what compiling for this system doesn't read (trim-zig.sh).
 mkdir -p "$pkg/kit/toolchain"
-cp -Rp "$zig_dir" "$pkg/kit/toolchain/zig"
+cp -RLp "$zig_dir" "$pkg/kit/toolchain/zig"  # (-L: a zig installed through links would be links to this computer)
 z="$pkg/kit/toolchain/zig"
-rm -rf "$z/doc" "$z/lib/libc/mingw" "$z/lib/libc/darwin" "$z/lib/libc/wasi" \
-       "$z/lib/libc/freebsd" "$z/lib/libc/netbsd" "$z/lib/libc/openbsd"
-for d in "$z"/lib/libc/include/*; do
-    case $(basename "$d") in
-    *-windows-*|*-darwin-*|*-freebsd*|*-netbsd*|*-openbsd*|generic-freebsd|generic-netbsd|generic-openbsd|wasm*) rm -rf "$d" ;;
-    esac
-done
+case "$(uname -m)" in aarch64 | arm64) zig_arch=aarch64 ;; *) zig_arch=x86_64 ;; esac
+sh "$here/trim-zig.sh" "$z" "$zig_arch"
 
 # What the launcher needs to know about the game (games.sh), and the
 # compiler: the bundled zig, run as `zig c++`.
 write_game_txt "$pkg/kit/game.txt" "$exe" "toolchain/zig/zig" "c++"
 fill "$here/README-linux.txt.in" > "$pkg/README.txt"
+fill "$here/nothing-opens.sh.in" > "$pkg/If nothing opens.sh"   # (an older glibc: only a terminal would say so)
+chmod 755 "$pkg/If nothing opens.sh"
 printf '%s\n' "$version" > "$pkg/kit/VERSION"
 python3 "$here/launcher/make_icon.py" --png "$pkg/kit/icon.png"   # the menu entry's
 
@@ -106,7 +110,7 @@ add_licences "$lic" "$build" "$root"
 mkdir -p "$lic/zig"
 # zig's (MIT) and those of what it bundles, as zig ships them, at their
 # places in its folder: libc++, libc++abi and libunwind (the LLVM
-# licence), glibc's and musl's notices for their headers and stubs.
+# licence), and glibc's notices for its headers and stubs.
 (cd "$z" && find . -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'COPYRIGHT*' -o -iname 'NOTICE*' \)) > "$stage/zig-licenses.raw"
 LC_ALL=C sort "$stage/zig-licenses.raw" > "$stage/zig-licenses.txt"
 while IFS= read -r f; do   # IFS=: a name's leading or trailing spaces kept
@@ -119,19 +123,21 @@ zig (kit/toolchain/zig) is under the MIT licence: LICENSE.
 The zig program contains LLVM, Clang and LLD, under the Apache License 2.0
 with LLVM Exceptions: the same text as lib/libcxx/LICENSE.TXT, which also
 covers libc++, libc++abi (lib/libcxxabi) and libunwind (lib/libunwind).
-lib/libc/glibc/LICENSES and lib/libc/musl/COPYRIGHT cover the C library
-headers and sources zig bundles (the game links with this system's glibc).
+lib/libc/glibc/LICENSES covers the C library headers and sources zig bundles
+(the game links with this system's glibc).
 The other files keep their places in zig's folder.
 EOF
 
 # Every file the release holds (itself too): the launcher removes anything
 # else from kit/ and LICENSES/, which an older version unpacked over this
 # one left behind (tools/player-kit/launcher/tidy.hpp).
+# Not recomplauncher.json and "If nothing opens.sh": the launcher's own update brings no new one of them (those before
+# 0.5.0) or not every one, and a name without its file is said to have been taken by an antivirus.
 # Build the manifest only after a complete file scan.
 (cd "$pkg" && find . -type f) > "$stage/files.raw"
 printf '%s\n' './kit/files.txt' >> "$stage/files.raw"
 LC_ALL=C sort -u "$stage/files.raw" > "$stage/files.sorted"
-sed -e 's|^\./||' "$stage/files.sorted" > "$pkg/kit/files.txt"
+sed -e '\|^\./recomplauncher\.json$|d' -e '\|^\./If nothing opens\.sh$|d' -e 's|^\./||' "$stage/files.sorted" > "$pkg/kit/files.txt"
 
 # Readable by everyone, writable by the owner; programs stay runnable.
 chmod -R u+rwX,go+rX,go-w "$pkg"

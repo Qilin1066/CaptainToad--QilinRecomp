@@ -3,12 +3,15 @@
 x86_64 (CI's self-test APK, which the emulator runs natively): --abi."""
 import argparse
 import hashlib
+import http.client
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,6 +38,27 @@ ARCHIVES = {
 }
 
 
+def download(url, out, attempts=4, wait=10):
+    """The file at `url` into the open file `out`. A server or line that is down for a moment is asked again: the
+    build around this has taken half an hour by then. (A file that isn't there is said at once.)"""
+    for attempt in range(1, attempts + 1):
+        out.seek(0)
+        out.truncate()
+        try:
+            with urllib.request.urlopen(url, timeout=60) as downloaded:
+                shutil.copyfileobj(downloaded, out)
+                expected = getattr(downloaded, "headers", {}).get("Content-Length")
+            if expected is not None and out.tell() != int(expected):
+                raise OSError(f"only {out.tell()} of {expected} bytes came")
+            return
+        except (OSError, http.client.HTTPException) as error:
+            lasting = isinstance(error, urllib.error.HTTPError) and error.code < 500 and error.code not in (408, 429)
+            if lasting or attempt == attempts:
+                raise ValueError(f"can't download {url}: {error}") from error
+            print(f"{url}: {error}; attempt {attempt} of {attempts}, trying again", file=sys.stderr)
+            time.sleep(wait * attempt)
+
+
 def fetch(output, name, archives):
     url, expected = archives[name]
     archive = output / (name + ".tar.gz")
@@ -52,8 +76,7 @@ def fetch(output, name, archives):
         try:
             with tempfile.NamedTemporaryFile(dir=output, prefix=f".{name}-", suffix=".part", delete=False) as out:
                 temporary = Path(out.name)
-                with urllib.request.urlopen(url, timeout=60) as downloaded:
-                    shutil.copyfileobj(downloaded, out)
+                download(url, out)
             if not matches(temporary):
                 raise ValueError(f"Unexpected SHA-256 for {name}")
             temporary.replace(archive)

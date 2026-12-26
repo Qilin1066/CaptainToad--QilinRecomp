@@ -38,7 +38,7 @@ has_file "$sites"/lz4/_version*.pyd || fail "the kit's Python has no lz4 version
 has_file "$sites"/lz4/block/_block*.pyd || fail "the kit's Python has no lz4 block module for Windows"
 for f in "Play $TITLE.exe" README.txt kit/qilin.exe "kit/lib/lib${game}_kit.a" kit/lib/icon.o \
          kit/build-flags.txt kit/game.txt kit/files.txt kit/VERSION kit/toolchain/bin/x86_64-w64-mingw32-clang++.exe \
-         "LICENSES/$PACKAGE/LICENSE.txt" LICENSES/SDL3/LICENSE.txt "LICENSES/Dear ImGui/LICENSE.txt" \
+         "LICENSES/$PACKAGE/LICENSE.txt" "LICENSES/$PACKAGE/THIRD-PARTY-NOTICES.txt" LICENSES/Vulkan-Headers/LICENSES/Apache-2.0.txt LICENSES/SDL3/LICENSE.txt "LICENSES/Dear ImGui/LICENSE.txt" \
          LICENSES/volk/LICENSE.md "LICENSES/AMD FidelityFX FSR 1/LICENSE.txt" "LICENSES/AMD FidelityFX FSR 3/LICENSE.txt" LICENSES/SMAA/LICENSE.txt \
          kit/python/python.exe kit/lift/recomp/__main__.py kit/lift/v130_dispatched.txt \
          kit/bin/shader_xlate.exe kit/gpu/build_shader_cache.py kit/gpu/shader_archives.py kit/switch/nso_info.py \
@@ -58,8 +58,8 @@ for line in "game=$game" "title=$TITLE" "exe=$EXE" "release_asset_prefix=$PACKAG
             "repo=$REPO" 'input=folder' "ios=$IOS" 'run_args=--game {work}/game' 'compiler=toolchain/bin/x86_64-w64-mingw32-clang++.exe'; do
     grep -qxF "$line" "$scratch/game.txt" || { cat "$scratch/game.txt" >&2; fail "kit/game.txt lacks the line: $line"; }
 done
-# files.txt names every file, and only those.
-(cd "$top" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$scratch/present.txt"
+# files.txt names every file, and only those (but recomplauncher.json: package.sh).
+(cd "$top" && find . -type f ! -path ./recomplauncher.json | sed 's|^\./||' | LC_ALL=C sort) > "$scratch/present.txt"
 tr -d '\r' < "$top/kit/files.txt" | LC_ALL=C sort > "$scratch/listed.txt"
 diff "$scratch/listed.txt" "$scratch/present.txt" || fail "kit/files.txt doesn't match the files"
 cat "$scratch/game.txt"

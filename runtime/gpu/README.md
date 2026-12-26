@@ -48,6 +48,9 @@ build_shader_cache.py --translator <kit translator> --romfs <romfs> --exefs <exe
 ```
 
 - It takes about 2 minutes on this 4-core PC (2 threads), and the pack is 164 MiB.
+- On Android `--part 500` is added: the translator is started for 500 programs at a time, and `shaders.pack.begun`
+  keeps what is translated, so that a build that was cut off goes on from there. The pack is the same to the byte.
+  Elsewhere each start of the translator costs more than that is worth.
 - It is skipped when `shaders.pack.stamp` shows the pack was already made from the same files with the same
   translator. A rebuild therefore costs a fraction of a second.
 

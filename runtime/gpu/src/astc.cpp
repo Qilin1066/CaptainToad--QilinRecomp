@@ -5,6 +5,7 @@
 // as do illegal encodings; the game's textures are LDR.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
 
@@ -438,7 +439,7 @@ bool decode_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, uint8
         for (int end = 0; end < 2; ++end)
             for (int c = 0; c < 4; ++c) {
                 const uint32_t value = ep[p][end][c];
-                expanded[p][end][c] = srgb ? value << 8 | 0x80 : value * 257;
+                expanded[p][end][c] = srgb && c < 3 ? value << 8 | 0x80 : value * 257;  // (alpha is never sRGB)
             }
     }
     const PartitionSelector select(seed, partitions, bw * bh < 31);
@@ -480,7 +481,7 @@ bool decode_astc_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, 
 }
 
 uint64_t decode_astc(std::span<const uint8_t> blocks, uint32_t width, uint32_t height, uint32_t slices,
-                     uint32_t bw, uint32_t bh, bool srgb, std::span<uint8_t> rgba) {
+                     uint32_t bw, uint32_t bh, bool srgb, std::span<uint8_t> rgba, const ShareRows& share) {
     if (!width || !height || !slices || bw < 4 || bh < 4 || bw > 12 || bh > 12) return 0;
     const auto bx = static_cast<uint32_t>(detail::div_up(width, bw)), by = static_cast<uint32_t>(detail::div_up(height, bh));
     const uint64_t rows = uint64_t(slices) * by;  // block rows over all slices
@@ -490,12 +491,14 @@ uint64_t decode_astc(std::span<const uint8_t> blocks, uint32_t width, uint32_t h
     const uint64_t pixels = detail::size_product({width, height, slices, 4});
     if (!compressed || !pixels || blocks.size() < compressed || rgba.size() < pixels ||
         detail::overlap(blocks.first(compressed), rgba.first(pixels))) return count;
-    uint64_t bad = 0;
-    uint8_t texels[12 * 12 * 4];
+    std::atomic<uint64_t> all_bad{0};
     const uint64_t pitch = uint64_t(width) * 4;
-    const uint8_t* source = blocks.data();
-    for (uint32_t z = 0; z < slices; ++z)
-        for (uint32_t y = 0; y < by; ++y) {
+    const auto part = [&](uint64_t first, uint64_t last) {
+        uint64_t bad = 0;
+        uint8_t texels[12 * 12 * 4];
+        const uint8_t* source = blocks.data() + first * bx * 16;
+        for (uint64_t at = first; at < last; ++at) {
+            const auto z = static_cast<uint32_t>(at / by), y = static_cast<uint32_t>(at % by);
             const uint32_t h = std::min(bh, height - y * bh);
             uint8_t* const row = rgba.data() + (uint64_t(z) * height + y * bh) * pitch;
             for (uint32_t x = 0; x < bx; ++x, source += 16) {
@@ -510,7 +513,12 @@ uint64_t decode_astc(std::span<const uint8_t> blocks, uint32_t width, uint32_t h
                     std::memcpy(destination + r * pitch, texels + r * bw * 4, w * 4);
             }
         }
-    return bad;
+        all_bad.fetch_add(bad, std::memory_order_relaxed);
+    };
+    constexpr uint64_t kWorthSharing = 1024;  // blocks
+    if (share && count >= kWorthSharing) share(rows, part);
+    else part(0, rows);
+    return all_bad.load(std::memory_order_relaxed);
 }
 
 }  // namespace nx::gpu

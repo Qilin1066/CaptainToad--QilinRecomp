@@ -58,6 +58,10 @@ public:
     // next frame's: that frame's picture is taken by then.
     std::vector<std::string> shots(uint64_t frame) const;
     bool has_shot(uint64_t frame) const;
+    // Whether the script holds that control of the program's (kControls) at this frame.
+    bool control_held(std::string_view name) const;
+    // How far the script moves the mouse in this frame, in counts. False: not at all.
+    bool mouse_motion(float& dx, float& dy) const;
     // Lines not started yet (a script that ends early waited for something that never came).
     size_t waiting() const;
 
@@ -89,7 +93,7 @@ private:
     uint64_t prev_start_ = 0;  // when the line before it started
     std::deque<Active> scheduled_;  // known start times after the current frame
     std::array<std::vector<Active>, kMaxPlayers> pads_, motions_;
-    std::vector<Active> touches_;
+    std::vector<Active> touches_, controls_;
     mutable std::array<std::optional<qilin::host::PadState>, kMaxPlayers> pad_cache_;
     std::map<std::string, MarkWait, std::less<>> mark_waits_;
     std::map<uint64_t, uint64_t> hashes_;                  // matching frame -> its picture's hash

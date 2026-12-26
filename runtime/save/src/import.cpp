@@ -19,8 +19,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <fstream>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <tuple>
@@ -37,10 +37,7 @@ std::optional<fs::path> env_path(const char* name) {
     return path;
 }
 
-std::string utf8(const fs::path& p) {
-    const std::u8string s = p.u8string();
-    return {s.begin(), s.end()};
-}
+std::string utf8(const fs::path& p) { return qilin::utf8_path(p); }
 
 bool is_dir(const fs::path& p) {
     std::error_code ec;
@@ -95,11 +92,14 @@ bool local_tm(std::time_t t, std::tm& tm) {
 // library can't convert.
 std::string time_text(fs::file_time_type t, const char* format) {
     if (t == fs::file_time_type{}) return {};
-    // file_clock to system_clock through "now" on both (clock_cast is not everywhere yet).
+    // file_clock to system_clock through "now" on both (clock_cast is not everywhere yet). Every library's file clock
+    // begins a whole number of days from 1970: rounded to that, the moment between the two readings, which made a whole
+    // minute the one before, and a clock set meanwhile don't count.
     using Clock = std::chrono::system_clock;
     using Seconds = std::chrono::duration<long double>;
-    const auto seconds = Seconds(Clock::now().time_since_epoch()) + Seconds(t.time_since_epoch()) -
-                         Seconds(fs::file_time_type::clock::now().time_since_epoch());
+    const auto epoch = std::chrono::round<std::chrono::days>(Seconds(Clock::now().time_since_epoch()) -
+                                                            Seconds(fs::file_time_type::clock::now().time_since_epoch()));
+    const auto seconds = Seconds(epoch) + Seconds(t.time_since_epoch());
     if (seconds <= Seconds(Clock::duration::min()) || seconds >= Seconds(Clock::duration::max())) return {};
     const Clock::time_point sys(std::chrono::duration_cast<Clock::duration>(seconds));
     std::tm tm{};
@@ -140,8 +140,9 @@ std::string_view trim_setting(std::string_view text) {
 // The NAND folder a yuzu-family emulator's qt-config.ini names (`nand_directory=`), if it moved it.
 std::optional<fs::path> configured_nand(const fs::path& ini) {
     if (!is_file(ini)) return std::nullopt;
-    std::ifstream f(ini);
-    if (!f) return std::nullopt;
+    std::string text;  // (waited for: the emulator may be writing it just now, and its saves elsewhere weren't found)
+    if (!qilin::rt::read_file(ini, text)) return std::nullopt;
+    std::istringstream f(std::move(text));
     std::string buffer(64u << 10, '\0');
     bool first_line = true;
     while (f) {
@@ -172,7 +173,8 @@ std::optional<fs::path> configured_nand(const fs::path& ini) {
         // runtime_errors; anything else, running out of memory say, isn't a bad setting and goes on.)
         try {
             const auto folder = qilin::native_path(line);
-            const auto candidate = folder.is_absolute() ? folder : ini.parent_path() / folder;
+            auto candidate = folder.is_absolute() ? folder : ini.parent_path() / folder;
+            candidate.make_preferred();  // (written with /, which is no separator after \\?\)
             if (is_dir(candidate)) return candidate;
         } catch (const std::runtime_error&) {
             continue;
@@ -181,9 +183,16 @@ std::optional<fs::path> configured_nand(const fs::path& ini) {
     return std::nullopt;
 }
 
+// The home folders of the installed Flatpaks, whatever their names: each has its own data/ and config/.
+std::vector<fs::path> flatpaks(const Environment& env) {
+    if (env.system != Environment::System::linux_like || env.home.empty()) return {};
+    return subfolders(env.home / ".var" / "app");
+}
+
 // (emulator, nand folder) for the yuzu family.
 std::vector<Root> yuzu_nands(const Environment& env) {
     std::vector<Root> out;
+    const auto apps = flatpaks(env);
     for (const auto& [name, folder] : kYuzuFamily) {
         std::vector<fs::path> data, configs;
         switch (env.system) {
@@ -204,9 +213,8 @@ std::vector<Root> yuzu_nands(const Environment& env) {
         case Environment::System::linux_like:
             if (!env.xdg_data.empty()) data.push_back(env.xdg_data / folder);
             if (!env.xdg_config.empty()) configs.push_back(env.xdg_config / folder / "qt-config.ini");
-            if (!env.home.empty() && std::string_view(folder) == "yuzu") {  // the flatpak
-                const fs::path app = env.home / ".var" / "app" / "org.yuzu_emu.yuzu";
-                data.push_back(app / "data" / folder);
+            for (const fs::path& app : apps) {
+                if (is_dir(app / "data" / folder)) data.push_back(app / "data" / folder);
                 configs.push_back(app / "config" / folder / "qt-config.ini");
             }
             break;
@@ -233,9 +241,12 @@ std::vector<Root> ryujinx_roots(const Environment& env) {
             break;
         }
     }
-    if (env.system == Environment::System::linux_like && !env.home.empty()) {  // the flatpaks
-        out.push_back({"Ryujinx", env.home / ".var" / "app" / "org.ryujinx.Ryujinx" / "config" / "Ryujinx"});
-        out.push_back({"Ryubing", env.home / ".var" / "app" / "io.github.ryubing.Ryujinx" / "config" / "Ryujinx"});
+    for (const fs::path& app : flatpaks(env)) {
+        const bool ryubing = utf8(app.filename()).find("ryubing") != std::string::npos;
+        for (const char* name : {"Ryujinx", "Ryubing"}) {
+            const fs::path folder = app / "config" / name;
+            if (is_dir(folder)) out.push_back({ryubing ? "Ryubing" : name, folder});
+        }
     }
     return out;
 }
@@ -244,7 +255,7 @@ Found make_found(std::string emulator, std::string user, const fs::path& folder,
     Found f;
     f.emulator = std::move(emulator);
     f.user = std::move(user);
-    f.folder = folder.lexically_normal();
+    f.folder = qilin::normal_path(folder);
     f.title_known = title_known;
     const fs::path file = folder / kSaveFile;
     std::error_code ec;
@@ -399,17 +410,24 @@ Environment Environment::current() {
     return e;
 }
 
-std::string Found::label() const {
+std::string current_save_time(const fs::path& data) {
+    std::error_code ec;
+    const auto written = fs::last_write_time(committed_folder(data) / kSaveFile, ec);
+    return ec ? std::string{} : time_text(written, "%Y-%m-%d %H:%M");
+}
+
+std::string Found::label(const char* (*say)(const char* text)) const {
+    const auto word = [&](const char* text) { return std::string(say ? say(text) : text); };
     std::string id = user;
     if (id.size() > 12 && id.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos)
         id = id.substr(0, 4) + "..." + id.substr(id.size() - 4);
-    std::string out = emulator;
+    std::string out = word(emulator.c_str());  // (an emulator's name is the same everywhere; "Local backup" isn't)
     if (!backup_label.empty()) out += " (" + backup_label + ")";
-    if (!id.empty()) out += ", " + (user.starts_with("save ") ? id : "user " + id);
+    if (!id.empty()) out += ", " + (user.starts_with("save ") ? id : word("user") + " " + id);
     const std::string when = time_text(modified, "%Y-%m-%d %H:%M");
     if (!when.empty()) out += ", " + when;
-    if (!title_known) out += " (not confirmed to be this game's)";
-    else if (!valid) out += " (damaged?)";
+    if (!title_known) out += " (" + word("not confirmed to be this game's") + ")";
+    else if (!valid) out += " (" + word("damaged?") + ")";
     return out;
 }
 
@@ -614,8 +632,8 @@ static BackupOrder made_order(const fs::path& backup) {
     return made_order(utf8(backup.filename()), ec ? std::string{} : time_text(time, "%Y%m%d-%H%M%S"));
 }
 
-static fs::path copy_save_to_backup(const fs::path& data, const fs::path& source, std::string& error,
-                                   std::string_view label = {}) {
+// The next backup's folder, not made yet; empty: none can be, with `error`.
+fs::path detail::next_backup(const fs::path& data, std::string& error, std::string_view label) {
     std::error_code ec;
     const fs::path base = data / ("save-backup-" + now_text());
     fs::path suffix;
@@ -653,6 +671,21 @@ static fs::path copy_save_to_backup(const fs::path& data, const fs::path& source
         error = "can't choose a name for the save backup: " + ec.message();
         return {};
     }
+    return backup;
+}
+
+bool detail::set_aside(const fs::path& data, const fs::path& folder, std::string& error, fs::path* backup) {
+    const fs::path to = next_backup(data, error);
+    if (to.empty() || !move_folder(folder, to, error)) return false;
+    if (backup) *backup = to;
+    return true;
+}
+
+static fs::path copy_save_to_backup(const fs::path& data, const fs::path& source, std::string& error,
+                                   std::string_view label = {}) {
+    const fs::path backup = detail::next_backup(data, error, label);
+    if (backup.empty()) return {};
+    std::error_code ec;
     const fs::path incoming = data / "save-backup.incoming";
     if (!detail::remove_folder(incoming, error)) return {};
     if (detail::copy_tree(source, incoming, true, error) != detail::Copied::ok ||
@@ -663,7 +696,7 @@ static fs::path copy_save_to_backup(const fs::path& data, const fs::path& source
     return backup;
 }
 
-Result backup_current_save(const fs::path& data, std::string_view label) {
+static Result backup_save(const fs::path& data, std::string_view label, bool in_use) {
     Result r;
     if (!label.empty() && (label.size() > 64 || label.front() == ' ' || label.back() == ' ' || label.back() == '.' ||
         label.find_first_of("\\/:*?\"<>|") != label.npos ||
@@ -671,8 +704,8 @@ Result backup_current_save(const fs::path& data, std::string_view label) {
         r.message = "the backup label must be at most 64 bytes and use filename-safe text";
         return r;
     }
-    if (!recover(data, r.message)) return r;
-    const auto source = save_folder(data);
+    if (!in_use && !recover(data, r.message)) return r;
+    const auto source = committed_folder(data);
     std::error_code ec;
     if (!fs::is_regular_file(fs::symlink_status(source / kSaveFile, ec))) {
         r.message = "no committed save to back up";
@@ -684,10 +717,13 @@ Result backup_current_save(const fs::path& data, std::string_view label) {
     return r;
 }
 
+Result backup_current_save(const fs::path& data, std::string_view label) { return backup_save(data, label, false); }
+Result backup_save_in_use(const fs::path& data, std::string_view label) { return backup_save(data, label, true); }
+
 Result export_current_save(const fs::path& data, const fs::path& destination) {
     Result result;
     std::string bytes;
-    if (const auto checked = read_save_info(save_folder(data) / kSaveFile, bytes); !checked.ok()) {
+    if (const auto checked = read_save_info(committed_folder(data) / kSaveFile, bytes); !checked.ok()) {
         result.message = "cannot export the committed save (" + std::string(save_issue_text(checked.issue)) + ")";
         return result;
     }
@@ -699,21 +735,24 @@ Result export_current_save(const fs::path& data, const fs::path& destination) {
     return result;
 }
 
-// Newest first, by their names (made_order).
+// Newest first, by their names (made_order): the folders' own times are those of the last copy of the data folder (to
+// another computer, out of a backup), and the oldest copy could then count as the newest and the newest be cleared away.
 std::vector<fs::path> list_save_backups(const fs::path& data, std::error_code& error) {
-    std::vector<std::tuple<BackupOrder, fs::path>> ordered;
+    std::vector<std::tuple<BackupOrder, fs::file_time_type, fs::path>> ordered;
     for (fs::directory_iterator it(data, error), end; !error && it != end; it.increment(error)) {
         std::error_code entry_error;
         const auto& path = it->path();
         const auto name = utf8(path.filename());
         if (!name.starts_with("save-backup-") || !fs::is_directory(it->symlink_status(entry_error)) ||
             !fs::is_regular_file(fs::symlink_status(path / kSaveFile, entry_error))) continue;
-        ordered.emplace_back(made_order(path), path);
+        auto time = fs::last_write_time(path, entry_error);
+        if (entry_error) time = fs::file_time_type::min();
+        ordered.emplace_back(made_order(path), time, path);
     }
     std::ranges::sort(ordered, std::ranges::greater{});
     std::vector<fs::path> backups;
     backups.reserve(ordered.size());
-    for (auto& entry : ordered) backups.push_back(std::move(std::get<1>(entry)));
+    for (auto& entry : ordered) backups.push_back(std::move(std::get<2>(entry)));
     return backups;
 }
 
@@ -731,7 +770,7 @@ std::vector<Found> find_save_backups(const fs::path& data, std::error_code& erro
     return backups;
 }
 
-Result keep_start_backup(const fs::path& data, size_t keep) {
+Result keep_start_backup(const fs::path& data, size_t keep, size_t older_days) {
     constexpr std::string_view label = "auto";
     Result r;
     r.ok = true;
@@ -742,11 +781,25 @@ Result keep_start_backup(const fs::path& data, size_t keep) {
     if (!before.empty() && detail::equal_trees(before.front(), save_folder(data))) return r;
     r = backup_current_save(data, label);
     if (!r.ok) return r;
+    // The newest ones, and the last of each of the days before: ten starts in one evening don't push out the copy of
+    // last week that has what was lost since.
     size_t kept = 0;
+    std::vector<std::string> days;
     for (const fs::path& backup : list_save_backups(data, error)) {
         const std::string name = utf8(backup.filename());
         const size_t suffix = name.find("--");
-        if (suffix == name.npos || std::string_view(name).substr(suffix + 2) != label || ++kept <= keep) continue;
+        if (suffix == name.npos || std::string_view(name).substr(suffix + 2) != label) continue;
+        const std::string day = backup_order(name).first.substr(0, 8);
+        const bool new_day = std::ranges::find(days, day) == days.end();
+        if (++kept <= keep) {
+            if (new_day) days.push_back(day);
+            continue;
+        }
+        if (new_day && older_days) {
+            days.push_back(day), --older_days;
+            continue;
+        }
+        if (backup == r.backup) continue;  // (the computer's clock set back: the copy just made isn't the oldest)
         std::string ignored;
         detail::remove_folder(backup, ignored);
     }
@@ -756,22 +809,33 @@ Result keep_start_backup(const fs::path& data, size_t keep) {
 // The committed save is there but broken (a failing disk, a power cut, a half-synced folder): the game would start from
 // nothing and save over it. The newest whole backup takes its place; the broken one is kept as a backup itself.
 static std::optional<Result> restore_damaged(const fs::path& data) {
-    const auto checked = check_save_file(save_folder(data) / kSaveFile);
+    if (!unread(data).apart.empty()) return std::nullopt;  // (the save is another folder, and whole)
+    const fs::path committed = save_folder(data);
+    const auto checked = check_save_file(committed / kSaveFile);
+    // The save a commit had just replaced when the computer went down is newer than any backup (recover leaves it). With
+    // it there, a save that is missing was lost, not removed by the player.
+    const bool before = valid_save_file(data / "save.old" / kSaveFile);
     if (checked.issue != SaveIssue::short_header && checked.issue != SaveIssue::invalid_size &&
-        checked.issue != SaveIssue::truncated && checked.issue != SaveIssue::checksum) return std::nullopt;
+        checked.issue != SaveIssue::truncated && checked.issue != SaveIssue::checksum &&
+        !(before && checked.issue == SaveIssue::missing)) return std::nullopt;
     // A file as long as the game's own whose header declares less: the game reads it without looking at the checksum
     // (al::SaveDataSequenceRead), so to the player it is a good save (one another program wrote). It stays.
     if (checked.header && checked.header->stored_size >= kMaxSaveSize && checked.header->data_size >= 4 &&
         checked.header->data_size < kMaxSaveSize) return std::nullopt;
+    if (before) {  // (put in place by renaming alone: a full disk doesn't stop it)
+        Result r;
+        r.ok = (empty_dir(committed) ? detail::remove_folder(committed, r.message) : detail::set_aside(data, committed, r.message, &r.backup)) &&
+               recover(data, r.message);
+        tell(r.ok ? Trouble::restored : Trouble::not_restored);
+        r.message = "the save was damaged (" + std::string(save_issue_text(checked.issue)) + "): " +
+                    (r.ok ? "the one before is in its place" : r.message);
+        return r;
+    }
     std::error_code error;
-    auto copies = find_save_backups(data, error);
-    // The save a commit had just replaced when the computer went down is newer than any backup (recover leaves it).
-    if (const auto before = data / "save.old"; is_file(before / kSaveFile))
-        copies.insert(copies.begin(), make_found("The save before", {}, before, true));
-    for (const Found& backup : copies) {
+    for (const Found& backup : find_save_backups(data, error)) {
         if (!backup.valid) continue;
         Result r = import_save(backup, data);
-        if (r.ok) tell(Trouble::restored);
+        tell(r.ok ? Trouble::restored : Trouble::not_restored);
         r.message = "the save was damaged (" + std::string(save_issue_text(checked.issue)) + "): " + r.message;
         return r;
     }
@@ -809,6 +873,7 @@ Result import_save(const Found& from, const fs::path& data) {
             return r;
         }
     }
+    forget_apart(data);  // (it stays among the backups, and doesn't come back over this one)
     r.ok = detail::publish_prepared(data, incoming, r.message);
     if (!r.ok) return r;
     if (r.message.empty()) r.message = "brought in the save from " + from.label();
@@ -827,7 +892,14 @@ static Result enqueue_prepared_save(const fs::path& data, const fs::path& incomi
         fs::remove_all(incoming, ec);
         return r;
     }
-    if (had_staged) {
+    if (had_staged && !valid_save_file(staged / kSaveFile) && !valid_save_file(previous / kSaveFile)) {
+        // Nothing usable is queued (a copy cut short, a failing disk): the new choice simply takes its place. It was
+        // refused, though the start's message says to choose a new save.
+        if (!detail::remove_folder(staged, r.message)) {
+            fs::remove_all(incoming, ec);
+            return r;
+        }
+    } else if (had_staged) {
         if (!valid_save_file(staged / kSaveFile)) {
             r.message = "the queued save import is damaged or incomplete";
             fs::remove_all(incoming, ec);
@@ -871,7 +943,7 @@ Result stage_save_file(const fs::path& file, const fs::path& data) {
     if (qilin::path_within(incoming, source))
         return {false, "the selected file is inside the import staging folder", {}};
     std::string bytes;
-    if (!qilin::rt::read_file(source, bytes, kSaveReadLimit))
+    if (!qilin::rt::read_file(file, bytes, kSaveReadLimit))  // (not `source`: resolved, a deep folder has lost what lets Windows open it)
         return {false, "can't read the complete save file at " + utf8(file), {}};
     return stage_save_contents(bytes, utf8(file.filename()), data);
 }
@@ -951,25 +1023,43 @@ Result at_startup(const fs::path& data, const Environment& env, const Chooser& c
     Result r;
     r.ok = true;
     std::error_code ec;
+    // The last save of the run before, which its disk had no room for.
+    if (std::string error; !keep_due(data, error)) std::fprintf(stderr, "save: the last one still can't be kept: %s\n", error.c_str());
     // A commit cut short by a crash: finished or dropped (commit.hpp) before anything looks for the save.
     if (std::string error; !recover(data, error)) {
         r.ok = false;
         r.message = error;
         return r;
     }
+    // Only the unfinished copy of a choice (the game was closed or fell while it was made): nothing was queued yet, so
+    // it is dropped. Every start said the queue was incomplete, and offered no emulator's save, until it was cleared.
+    if (const auto left = inspect_import_queue(data); left.state == ImportQueue::incomplete &&
+        left.candidates[0].entry == ImportEntry::missing && left.candidates[1].entry == ImportEntry::missing) {
+        std::string ignored;
+        detail::remove_folder(incoming_staged_folder(data), ignored);
+    }
     const auto pending = inspect_import_queue(data);
     if (pending.state == ImportQueue::incomplete) {
+        const std::string incomplete = "The queued import is incomplete. Open Settings > Console to clear it or choose a new save.";
+        if (auto restored = restore_damaged(data)) {  // (told of first; the queue is still there at the next start)
+            r = *restored;
+            r.message += ". " + incomplete;
+        } else {
+            tell(Trouble::not_imported);
+            r.message = incomplete;
+        }
         r.ok = false;
-        r.message = "The queued import is incomplete. Open Settings > Console to clear it or choose a new save.";
         return r;
     }
     if (pending.state == ImportQueue::ready) {
         Found staged;
         staged.emulator = "the queued import";
         staged.folder = pending.selected;
+        staged.valid = true;  // (ready: it was read and is whole)
         staged.modified = fs::last_write_time(staged.folder / kSaveFile, ec);
         if (ec) staged.modified = {};
         r = import_save(staged, data);
+        if (!r.ok) tell(Trouble::not_imported);
         std::string cleanup_error;
         if (r.ok && !cancel_staged(data, cleanup_error)) r.message += "; couldn't clear the import queue: " + cleanup_error;
         return r;

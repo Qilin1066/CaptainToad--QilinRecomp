@@ -390,6 +390,22 @@ def open_blob(d, base, size, path):
     return c
 
 
+def _literal_runs(flags):
+    """A flag byte as steps: a number of literal bytes, or 0 for a back reference."""
+    steps = []
+    for bit in range(7, -1, -1):
+        if not flags >> bit & 1:
+            steps.append(0)
+        elif steps and steps[-1]:
+            steps[-1] += 1
+        else:
+            steps.append(1)
+    return tuple(steps)
+
+
+YAZ0_STEPS = tuple(_literal_runs(flags) for flags in range(256))
+
+
 def yaz0(data):
     """Yaz0 (.szs): u32 "Yaz0", u32 BE size, 8 reserved; groups of 8 chunks led by a flag byte (1 = literal byte,
     0 = back reference: 4-bit length + 12-bit distance, length 0 meaning an extra byte + 0x12)."""
@@ -399,48 +415,52 @@ def yaz0(data):
     # A three-byte back reference produces at most 273 bytes.
     if size > (len(data) - 16) * 91:
         raise ValueError("Yaz0 output size exceeds what this stream can encode")
+    # (Most of the shader step's time was here, a call for each byte: literals by the run, and the end of the output
+    # looked for only once a group could reach it.)
     out = bytearray()
     src = 16
-
-    def take():
-        nonlocal src
-        if src == len(data):
-            raise ValueError("truncated Yaz0 stream")
-        byte = data[src]
-        src += 1
-        return byte
-
-    while len(out) < size:
-        flags = take()
-        if flags == 0xFF and size - len(out) >= 8:
-            end = src + 8
-            if end > len(data):
-                raise ValueError("truncated Yaz0 stream")
-            out.extend(data[src:end])
-            src = end
-            continue
-        for _ in range(8):
-            if len(out) == size:
-                break
-            if flags & 0x80:
-                out.append(take())
-            else:
-                b1, b2 = take(), take()
-                dst = len(out)
-                back = dst - (((b1 & 0x0F) << 8) | b2) - 1
-                n = (b1 >> 4) + 2 if b1 >> 4 else take() + 0x12
+    dst = 0
+    steps_of = YAZ0_STEPS
+    try:
+        while dst < size:
+            near_end = size - dst < 8 * 273
+            flags = data[src]
+            src += 1
+            for literals in steps_of[flags]:
+                if literals:
+                    if near_end and literals > size - dst:
+                        literals = size - dst
+                        if not literals:
+                            break
+                    out += data[src:src + literals]
+                    src += literals
+                    dst += literals
+                    continue
+                if near_end and dst == size:
+                    break
+                b1 = data[src]
+                back = dst - ((b1 & 0x0F) << 8 | data[src + 1]) - 1
+                if b1 >= 0x10:
+                    n = (b1 >> 4) + 2
+                    src += 2
+                else:
+                    n = data[src + 2] + 0x12
+                    src += 3
                 if back < 0:
                     raise ValueError("Yaz0 back reference precedes decoded data")
-                if n > size - dst:
+                if near_end and n > size - dst:
                     raise ValueError("Yaz0 back reference exceeds declared output size")
                 if back + n <= dst:
-                    out.extend(out[back:back + n])
+                    out += out[back:back + n]
                 else:
                     # Overlap repeats the bytes between the reference and the current output position.
                     period = out[back:dst]
-                    repeats = (n + len(period) - 1) // len(period)
-                    out.extend((period * repeats)[:n])
-            flags <<= 1
+                    out += (period * (n // len(period) + 1))[:n]
+                dst += n
+    except IndexError:
+        raise ValueError("truncated Yaz0 stream") from None
+    if len(out) != size:  # (a slice past the end is short, not an error)
+        raise ValueError("truncated Yaz0 stream")
     return bytes(out)
 
 
@@ -472,7 +492,7 @@ def scan_file(data, name):
     """The container tree of one file, with a sweep over what the structures did not claim."""
     try:
         root = open_blob(data, 0, len(data), name)
-    except (ValueError, struct.error, IndexError) as e:
+    except (ValueError, struct.error, IndexError, RecursionError) as e:
         print(f"{name}: {e}", file=sys.stderr)
         root = None
     claimed_code = {s.code_off for x in walk(root) for s in x.stages} if root else set()
@@ -529,22 +549,62 @@ def game_files(romfs, exefs, everything=False):
             yield name, (lambda path=path: read_file(path))
 
 
+def shader_bytes(task):
+    """One file's bytes, unpacked, or None where they hold no shaders; or what is wrong with it. (In a worker process:
+    the many files without any don't come back to be looked through.)"""
+    tree, path = task
+    try:
+        data = exefs_image(path) if tree == "exefs" else read_file(path)
+    except (OSError, ValueError, struct.error, IndexError) as e:
+        return None, str(e)
+    return (data if struct.pack("<I", CONTROL_MAGIC) in data or data[:4] == b"Yaz0" else None), None
+
+
+def loaded_files(paths):
+    """(name, bytes or None, error or None) of each file, in order: unpacked by up to four processes when there is
+    enough to unpack to be worth their start."""
+    tasks = [(tree, path) for tree, _, path in paths]
+    names = [f"exefs/{name}" if tree == "exefs" else name for tree, name, _ in paths]
+    jobs = min(4, (os.cpu_count() or 1), len(tasks))
+    done = 0
+    if jobs > 1 and sum(os.path.getsize(path) for _, path in tasks) > 8 << 20:
+        # (Not multiprocessing's Pool: that one waits for ever for a process that was ended from outside.)
+        try:
+            import multiprocessing
+            from concurrent.futures import ProcessPoolExecutor
+            from concurrent.futures.process import BrokenProcessPool
+            pool = ProcessPoolExecutor(jobs, multiprocessing.get_context("spawn"))
+            waiting = collections.deque(pool.submit(shader_bytes, task) for task in tasks)
+        except (ImportError, OSError, NotImplementedError, RuntimeError) as e:  # (Android's Python has no semaphores for it)
+            print(f"  one process: {e}")
+        else:
+            with pool:
+                while waiting:
+                    try:
+                        result = waiting.popleft().result()
+                    except BrokenProcessPool:
+                        print("  a process was ended from outside (memory ran short?): one reads the files left")
+                        break
+                    yield (names[done], *result)
+                    done += 1
+    for name, task in zip(names[done:], tasks[done:]):
+        yield (name, *shader_bytes(task))
+
+
 def collect(romfs, exefs, everything=False):
     """{key: (stage, code bytes, ctrl bytes, first id, uses)} and per-group statistics."""
     blocks = {}
     groups = collections.OrderedDict()
     issues = []
     programs = {}  # the stages' keys in nn::gfx order (vertex, hull, domain, geometry, pixel): first id
-    for name, load in game_files(romfs, exefs, everything):
-        try:
-            data = load()
-        except (OSError, ValueError, struct.error, IndexError) as e:
+    for name, data, e in loaded_files(list(shader_paths(romfs, exefs, everything))):
+        if e is not None:
             # One damaged or unreadable archive: said (with its name) and passed over, not a traceback for the step.
             print(f"{name}: can't read it ({e}): its shaders are left out; extract the game again if it is damaged",
                   file=sys.stderr)
             issues.append(f"{name}: unreadable ({e})")
             continue
-        if struct.pack("<I", CONTROL_MAGIC) not in data and b"Yaz0" != data[:4]:
+        if data is None:
             continue
         root = scan_file(data, name)
         if not root:
@@ -624,9 +684,9 @@ def report(blocks, groups, issues):
 
 
 def main():
-    for stream in (sys.stdout, sys.stderr):  # (names printed to a cp1252 pipe: escaped, not an exception)
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(errors="backslashreplace")
+    for stream in (sys.stdout, sys.stderr):  # (a pipe on Windows takes the PC's code page: a folder named in other
+        if hasattr(stream, "reconfigure"):   # letters ended the program. Its reader, the launcher, takes UTF-8.)
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=("census", "extract", "programs"))
     ap.add_argument("romfs")

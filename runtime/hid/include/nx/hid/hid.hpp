@@ -5,6 +5,7 @@
 // it's tested without the game.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -57,8 +58,8 @@ struct Config {
     uint32_t pointer_toggle = qilin::host::kPadR3;
     uint32_t pointer_touch = qilin::host::kPadRB;
     float stick_pointer_speed = 0.75f;
-    // Without a motion controller the mouse turns the first player's six-axis sensor while its right button is
-    // held (mouse_gyro_turns: turns for the mouse moved across the whole picture).
+    // The mouse turns the first player's six-axis sensor while its right button is held (mouse_gyro_turns: turns for the
+    // mouse moved across the whole picture), beside a controller's own motion and the stick pointer.
     bool mouse_gyro = true;
     float mouse_gyro_turns = 0.25f;
     // Rumble on the host's controllers.
@@ -70,6 +71,11 @@ struct Config {
     // stick_motion_turns turns a second at full tilt.
     bool stick_motion = true;
     float stick_motion_turns = 0.5f;
+    float stick_press = 0.5f;  // of a stick's way: past it the game is told of the stick pushed that way as of a button
+    // A button of the player's (a PadButton bit, 0: none) that stays pressed: pressed once it is held, once more let go.
+    uint32_t kept_button = 0;
+    // While this button is held (0: none) the left stick is the right one, for a player with one stick to use.
+    uint32_t camera_button = 0;
     // Two players wanted with one controller: the keyboard plays the first and the controller the second.
     bool keyboard_player = true;
 };
@@ -84,6 +90,11 @@ bool stick_pointer_on();
 // A player's six-axis sensor recentred (-1: everyone's): a real sensor keeps its tilt (gravity says it) and faces
 // ahead again; an emulated one is level and ahead.
 void recentre_motion(int player = -1);
+// Whether the first player's motion is this device's own (a phone, which can sit in goggles): the console's own sensor
+// (VR's, for the head) then turns as the device does. A controller in the hands is level when the head is upright.
+void motion_of_this_device(bool own);
+// The game's assist mode: player two points at the screen (its cursor belongs there all the time) and player one plays.
+bool assisted();
 
 // How the players sit now, for the log and the menu: how many the game wants (2 in its two-player mode), and
 // whether the keyboard is the first player and the controller the second (Config::keyboard_player).
@@ -103,7 +114,9 @@ struct NpadInput {
     uint64_t buttons = 0;
     AnalogStickState left{}, right{};
 };
-NpadInput map_pad(const qilin::host::PadState& pad, uint32_t style, NpadJoyHoldType hold, bool by_position);
+// `press`: how far (of kStickMax) a stick counts as pressed that way, as the console says beside its angle.
+NpadInput map_pad(const qilin::host::PadState& pad, uint32_t style, NpadJoyHoldType hold, bool by_position,
+                  int32_t press = kStickMax / 2);
 int32_t stick_axis(float v);  // -1..1 to -kStickMax..kStickMax
 
 // A screen point to touch screen pixels (0..1279, 0..719, y down). False when it's off the picture.
@@ -125,6 +138,26 @@ MotionSample from_mouse(float dx, float dy, float dt, float turns_per_width);
 MotionSample sideways_joycon(const MotionSample& s, bool right);
 
 // The sensor's orientation: gyro integrated, drift pulled towards the accelerometer's gravity.
+// A gyroscope lying still still reports a slow turn, different on every controller and with its temperature: the aim
+// crept to one side, as nothing else corrects a turn about the vertical. While the controller lies untouched (every
+// axis steady for a while, the accelerometer too: a hand is never that still) what it reports is that error, taken off
+// from then on, as the console's own zero drift correction does.
+class GyroRest {
+public:
+    void reset() { *this = GyroRest{}; }
+    // One reading, corrected.
+    MotionSample correct(MotionSample s, float dt);
+    Float3 error() const { return error_; }
+private:
+    void begin();
+    float low_[6] = {}, high_[6] = {};
+    double sum_[3] = {};
+    double seconds_ = 0;
+    unsigned count_ = 0;
+    bool known_ = false;
+    Float3 error_{0, 0, 0};
+};
+
 class MotionFusion {
 public:
     // `correct`: the sample's acceleration is a real reading (the mouse's isn't), so drift is pulled towards it.
@@ -133,13 +166,27 @@ public:
     Float3 angle() const { return angle_; }
     void direction(Float3 out[3]) const;
     Float3 gravity() const;  // gravity's direction in the sensor's frame, as its accelerometer would report it
-    const float* quaternion() const { return q_; }  // w x y z
+    std::array<float, 4> quaternion() const;  // w x y z
+    // The aim turned by hand (the mouse, a stick) on top of the sensor's own: `yaw` turns about the world's vertical, so that
+    // it never tips over however often the aim goes round in circles, and `pitch` about the sensor's own side (`side`: its
+    // x, or what is that in a sideways Joy-Con). The pitch is kept apart, as the pull towards gravity would take it back,
+    // and ends short of straight up and down, where left and right change places.
+    // Returns the pitch it did turn by.
+    float aim(float yaw, float pitch, Float3 side = {1, 0, 0});
+    // What the sensor felt or turned by (its own frame, without the aim's pitch), as the sensor aimed that way would.
+    Float3 pitched(Float3 v) const;
     // Facing ahead again: the turn about the world's vertical taken out (and the angle's z), the tilt kept. `level`:
     // everything taken out (a sensor without a real accelerometer, whose tilt nothing corrects).
     void recentre(bool level);
 private:
+    void settle(Float3 down);
+    void directions(const std::array<float, 4>& q, Float3 out[3]) const;
+    Float3 felt() const;  // gravity in the sensor's frame without the aim's pitch
     float q_[4] = {1, 0, 0, 0};
     Float3 angle_{0, 0, 0};
+    float pitch_ = 0;  // the aim's, in turns, about side_
+    Float3 side_{1, 0, 0};
+    bool settled_ = false;  // begun from a real reading
 };
 
 }  // namespace nx::hid

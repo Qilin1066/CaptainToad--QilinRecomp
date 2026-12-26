@@ -346,8 +346,8 @@ uint decode(uvec4 b, uint s, uint t) {
     uint o = 0u;
     for (int c = 0; c < 4; c++) {
         const uint wt = uint(dual && uint(c) == ccs ? pw[1] : pw[0]);
-        const uint c0 = pc.srgb != 0u ? uint(e0[c]) << 8 | 0x80u : uint(e0[c]) * 257u;
-        const uint c1 = pc.srgb != 0u ? uint(e1[c]) << 8 | 0x80u : uint(e1[c]) * 257u;
+        const uint c0 = pc.srgb != 0u && c < 3 ? uint(e0[c]) << 8 | 0x80u : uint(e0[c]) * 257u;
+        const uint c1 = pc.srgb != 0u && c < 3 ? uint(e1[c]) << 8 | 0x80u : uint(e1[c]) * 257u;
         o |= (((c0 * (64u - wt) + c1 * wt + 32u) >> 6) >> 8) << (8 * c);
     }
     return o;

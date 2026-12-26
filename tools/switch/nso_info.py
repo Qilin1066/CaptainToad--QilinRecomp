@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import json
 import re
 import struct
@@ -118,6 +119,9 @@ def load_nso(path: str) -> Nso:
         blob = raw[foff:foff + fsize]
         if flags & (1 << i):
             blob = lz4_block_decompress(blob, size)
+        if flags & (8 << i) and hashlib.sha256(blob).digest() != raw[0xA0 + 0x20 * i:0xC0 + 0x20 * i]:
+            raise ValueError(f"{path}: its {('code', 'read-only data', 'data')[i]} isn't as the file's own checksum says: "
+                             "the copy is damaged; extract or dump it again")
         segs.append((moff, size, blob))
     bss = struct.unpack_from("<I", raw, 0x3C)[0]
     end = max(m + s for m, s, _ in segs)

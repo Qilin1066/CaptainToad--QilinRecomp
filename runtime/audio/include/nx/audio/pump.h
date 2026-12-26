@@ -22,7 +22,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -31,6 +30,7 @@
 #include <vector>
 
 #include "nx/audio/client.h"
+#include "qilin/rt/fine_condition.hpp"
 
 namespace nx::audio {
 
@@ -72,6 +72,8 @@ public:
         double late_us_max = 0;
         uint64_t resyncs = 0;
         float peak = 0;
+        uint64_t cut = 0;    // voices ended in mid-wave (Renderer::Stats), and the largest step that would have been
+        float cut_most = 0;
     };
 
     FramePump(Output output, FrameDone frame_done);
@@ -94,6 +96,8 @@ public:
     void set_pace(Pace pace, std::chrono::milliseconds stall = kPaceStall);
     // How much is rendered at once after falling too far behind (kResync), at most kResync.
     void set_lead(std::chrono::milliseconds lead);
+    // How fast the game runs against the console (1: as fast): by the host's clock, frames come that much closer together.
+    void set_speed(double speed);
     // Suspend automatic rendering until resumed. A resumed pump starts a fresh wall-clock schedule.
     void set_paused(bool paused);
     // See above: any thread, any time.
@@ -118,6 +122,14 @@ public:
     void closing(Renderer&) override;
     void rendered(Renderer&, const int16_t* pcm, size_t frames, int channels) override;
 
+    // How long a short wait sleeps before it looks again, `waited` after it began; 0: it only yields. Windows' timers can be
+    // coarse (15 ms), so there the first 2 ms yield; elsewhere a sleep of a quarter of a millisecond ends in time, and
+    // yielding would keep a core busy (a phone's battery) for nothing.
+    static constexpr std::chrono::microseconds nap_length(std::chrono::nanoseconds waited, bool coarse_timers) {
+        if (waited >= std::chrono::milliseconds(2)) return std::chrono::milliseconds(1);
+        return std::chrono::microseconds(coarse_timers ? 0 : 250);
+    }
+
 private:
     static constexpr uint64_t kNoUpdate = ~uint64_t{0};
     struct Entry {
@@ -126,6 +138,7 @@ private:
         uint64_t rendered_after = kNoUpdate;  // the renderer's update count when the pump last rendered it
         std::array<int16_t, wire::kMaxChannels> last_sample{};
         int last_channels = 0;
+        bool playing = false;  // rendered in the frame under way (decided once: a start or stop meanwhile is the next one's)
     };
     struct FrameFormat {
         unsigned rate = 0, samples = 0;
@@ -148,7 +161,7 @@ private:
     std::thread thread_;
     std::mutex lifecycle_lock_;  // start and stop, including ownership of the thread while joining
     std::mutex run_lock_;
-    std::condition_variable run_cv_;
+    qilin::rt::FineCondition run_cv_;  // (waited on for parts of a sound frame, 5 ms)
     bool running_ = false;
     bool stop_requested_ = false;
     bool paused_ = false;  // written with both lock_ and run_lock_ held
@@ -165,10 +178,11 @@ private:
     uint64_t pace_ticks_ = 0;
     Stats stats_;
     Clock* clock_ = nullptr;
+    std::atomic<double> speed_{1.0};
     std::atomic<int> hurry_waiters_{0};
     std::atomic<int64_t> hurry_until_{0};  // steady_clock ticks
     std::vector<int16_t> frame_, sum_;
-    std::vector<int64_t> acc_;
+    std::vector<int32_t> acc_;
 };
 
 }  // namespace nx::audio

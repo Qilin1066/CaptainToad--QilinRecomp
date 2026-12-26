@@ -121,6 +121,12 @@ void script_tests() {
           "mixed line endings keep the original input line numbers");
     check(!rp::load_script(std::filesystem::temp_directory_path(), s, error) && s.lines.size() == 3,
           "a directory cannot be loaded as a replay script");
+    {
+        const auto file = std::filesystem::temp_directory_path() / ("qilin-replay-utf16-" + std::to_string(std::random_device{}()) + ".txt");  // (PowerShell's > writes so)
+        std::ofstream(file, std::ios::binary).write("\xFF\xFE" "1\0 \0A\0\n\0", 10);
+        check(rp::load_script(file, s, error) && s.lines.size() == 1 && s.lines[0].buttons == rp::kSwA, "a script in UTF-16");
+        std::filesystem::remove(file);
+    }
 
     uint64_t f = 0;
     check(rp::parse_time("2.5s", f) && f == 150, "2.5 s is 150 frames");
@@ -315,6 +321,19 @@ void player_tests() {
     at(30);
     check(p.connected(1) && !p.connected(0), "players connect and go at 30");
 
+    rp::Player controls(parse("2 control Hide_HUD for 2\n"));
+    bool held[6]{};
+    for (bool& h : held) {
+        h = controls.control_held("hide_hud");
+        check(!controls.control_held("fast_forward"), "a control the script doesn't name stays up");
+        controls.on_present();
+    }
+    check(!held[1] && held[2] && held[3] && !held[4], "a program's control is held for its frames");
+    check(controls.pad(0).buttons == 0, "and is none of the pad's buttons");
+    rp::Player mouse(parse("1 mouse 3,-2 for 2\n+1 mouse 1,0 for 1\n"));
+    float moved[4][2];
+    for (auto& m : moved) (void)mouse.mouse_motion(m[0], m[1]), mouse.on_present();
+    check(moved[0][0] == 0 && moved[1][0] == 3 && moved[1][1] == -2 && moved[2][0] == 4 && moved[3][0] == 0, "the mouse moves in its frames");
     rp::Player connections(parse("0 p2 connect\n1 p2 disconnect\n+0 p2 connect\n+0 p8 connect\n2 p2 disconnect\n"));
     check(connections.connected(1) && !connections.connected(7), "only frame-zero connections apply at startup");
     connections.on_present();

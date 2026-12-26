@@ -69,6 +69,8 @@ public:
         uint64_t frames = 0, voices_played = 0, buffers_released = 0, aux_underruns = 0;
         uint64_t starved = 0;  // voice frames cut short by an empty queue (not an end of stream)
         float peak = 0;  // largest device sink sample, PCM16 scale
+        uint64_t cut = 0;     // voices that stopped, paused or changed mixes with their wave away from zero
+        float cut_most = 0;   // the largest such step in a mix buffer, PCM16 scale
     };
     // Everything since the last take (then counted afresh).
     Stats take_stats();
@@ -94,7 +96,12 @@ private:
         bool biquad_on[2]{};  // each filter's state as of the last frame: switched on, it starts from rest
         int32_t last_mix = -1;  // the mix the ramps' previous volumes were for (another: they start from 0)
         float previous_volume = 0;
-        bool fresh = true;  // no frame played yet: volumes ramp from 0
+        wire::BiquadIn filter[2]{};  // each filter as it last ran (one switched off is faded out with it)
+        bool gap = false;            // the queue ran dry in mid-stream: silence until the game's next buffer
+        float source_last[wire::kMaxChannels]{};  // the last decoded sample
+        float bridge[wire::kMaxChannels]{};       // what is still added to smooth the gap's edges
+        float last[wire::kMaxChannels]{};  // the last frame's last sample, before the volumes
+        bool sounding = false;             // it was mixed in the last frame (else its volumes start from 0)
     };
     struct Mix {
         wire::MixIn in{};
@@ -114,12 +121,22 @@ private:
     void prepare_voice(Voice&);
     void skip_empty(Voice&);
     void finish_buffer(Voice&);
-    uint64_t decode(Voice&, uint64_t count, float* const* dst);
+    void decode(Voice&, uint64_t count, float* const* dst);
+    void bridge_gap(Voice&, uint64_t produced, uint64_t count, bool starved, float* const* dst);
     void render_voice(Voice&);
+    // A voice that was heard up to the last frame and isn't any more: what it left each buffer of its mix at fades
+    // out from there (fade_ends), where it would have dropped to nothing from one sample to the next, a click.
+    void let_end(Voice&);
+    void fade_ends(const Mix&);
     void rebuild_mix_order();
     void rebuild_effect_order();
+    // An aux effect's return, for the frames the game sends none in time: where it stopped, faded out, and in again.
+    struct AuxReturn {
+        std::array<float, wire::kMaxMixBuffers> last{};
+        bool playing = false, missed = false;
+    };
     void apply_effects(int mix);
-    void apply_aux(Mix& mix, const wire::EffectIn&);
+    void apply_aux(Mix& mix, const wire::EffectIn& e, AuxReturn& back);
     void write_circular(Sink&);
     float* buffer(int index) { return mix_buffers_.data() + static_cast<size_t>(index) * sample_count(); }
     bool mix_used(int32_t id) const { return id >= 0 && id < static_cast<int32_t>(mixes_.size()) && mixes_[id].in.in_use; }
@@ -137,15 +154,18 @@ private:
     std::vector<std::array<float, wire::kMaxMixBuffers>> previous_channel_mix_;
     std::vector<Mix> mixes_;
     std::vector<wire::EffectIn> effects_;
+    std::vector<AuxReturn> aux_returns_;
     std::vector<Sink> sinks_;
     std::vector<wire::MemoryPoolIn> pools_;
     std::vector<wire::ChannelResourceIn> update_channels_;
     std::vector<wire::VoiceIn> update_voices_;
     std::vector<wire::MixIn> update_mixes_;
     std::vector<float> mix_buffers_;
+    std::vector<float> ends_;  // a mix buffer: the level its ended voices are fading out from
     // scratch: decoded source with history, per channel; one frame per channel
     std::vector<float> source_[wire::kMaxChannels];
     std::vector<float> voice_out_[wire::kMaxChannels];
+    std::vector<float> unfiltered_;  // a voice before a filter being switched on or off
     std::vector<int> mix_order_, mix_depth_;
     std::vector<int> effect_order_;
     std::vector<std::size_t> effect_offsets_;

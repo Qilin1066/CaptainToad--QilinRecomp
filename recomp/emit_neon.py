@@ -6,6 +6,12 @@ from capstone import arm64_const as A
 from .emit import VAS, Unhandled, subst, u, s  # noqa: F401
 
 
+# (a + 2^(n-1)) >> n without the sum overflowing 64-bit lanes; n is 1 to the lane's bits.
+ROUNDED_SHIFT = "(({n} >= 64 ? 0 : {a} >> ({n} >= 64 ? 0 : {n})) + (({a} >> ({n} - 1)) & 1))"
+# Signed, a shift by the whole 64 bits leaves the sign (-1), which the rounding bit takes to 0.
+ROUNDED_SHIFT_SIGNED = "(({a} >> ({n} >= 64 ? 63 : {n})) + (({a} >> ({n} - 1)) & 1))"
+
+
 class NeonOps:
     # ---- NEON ---------------------------------------------------------------------------------------------
 
@@ -88,11 +94,11 @@ class NeonOps:
                 return dr.w(f"c.v[{nr.n}].u{bits}[{n.vector_index}]")
             if not dr.gp and n.vector_index != -1:  # mov s0, v1.s[1]  (dup scalar)
                 bits = VAS[n.vas][0] if n.vas else dr.bits
-                return f"{{ nx::V128 t_ = nx::vzero(); t_.u{bits}[0] = c.v[{nr.n}].u{bits}[{n.vector_index}]; c.v[{dr.n}] = t_; }}"
+                return f"c.v[{dr.n}] = nx::vu{bits}(c.v[{nr.n}].u{bits}[{n.vector_index}]);"
             if d.vas and n.vas:  # mov v0.16b, v1.16b
                 bits, lanes = VAS[d.vas]
                 if bits * lanes == 64:
-                    return f"{{ nx::V128 t_ = nx::vzero(); t_.u64[0] = c.v[{nr.n}].u64[0]; c.v[{dr.n}] = t_; }}"
+                    return f"c.v[{dr.n}] = nx::vu64(c.v[{nr.n}].u64[0]);"
                 return f"c.v[{dr.n}] = c.v[{nr.n}];"
         raise Unhandled("mov vector form")
 
@@ -259,8 +265,7 @@ class NeonOps:
         if not ops[0].vas:  # cmeq d0, d1, d2 / cmeq d0, d1, #0
             d, n = self.regop(i, ops[0]), self.regop(i, ops[1])
             b = "0" if ops[2].type != A.ARM64_OP_REG else f"c.v[{self.regop(i, ops[2]).n}].u64[0]"
-            return (f"{{ uint64_t r_ = c.v[{n.n}].u64[0] == {b} ? ~0ull : 0; nx::V128 t_ = nx::vzero(); "
-                    f"t_.u64[0] = r_; c.v[{d.n}] = t_; }}")
+            return f"c.v[{d.n}] = nx::vu64(c.v[{n.n}].u64[0] == {b} ? ~0ull : 0);"
         return self.cmp_mask(i, ops, "==", "u")
 
     def i_cmgt(self, f, i, ops):
@@ -322,10 +327,10 @@ class NeonOps:
         return self.v_shift_imm(i, ops, "{a} >> ({n} >= {bits} ? {bits} - 1 : {n})", signed=True)
 
     def i_srshr(self, f, i, ops):
-        return self.v_shift_imm(i, ops, "({a} + (int64_t(1) << ({n} - 1))) >> {n}", signed=True)
+        return self.v_shift_imm(i, ops, ROUNDED_SHIFT_SIGNED, signed=True)
 
     def i_urshr(self, f, i, ops):
-        return self.v_shift_imm(i, ops, "({a} + (uint64_t(1) << ({n} - 1))) >> {n}")
+        return self.v_shift_imm(i, ops, ROUNDED_SHIFT)
 
     def i_ssra(self, f, i, ops):
         return self.v_shift_imm(i, ops, "{o} + ({a} >> ({n} >= {bits} ? {bits} - 1 : {n}))", signed=True, acc=True)
@@ -334,7 +339,7 @@ class NeonOps:
         return self.v_shift_imm(i, ops, "{o} + (({n} >= {bits}) ? 0 : ({a} >> {n}))", acc=True)
 
     def i_srsra(self, f, i, ops):
-        return self.v_shift_imm(i, ops, "{o} + (({a} + (int64_t(1) << ({n} - 1))) >> {n})", signed=True, acc=True)
+        return self.v_shift_imm(i, ops, "{o} + " + ROUNDED_SHIFT_SIGNED, signed=True, acc=True)
 
     def i_ursra(self, f, i, ops):
-        return self.v_shift_imm(i, ops, "{o} + (({a} + (uint64_t(1) << ({n} - 1))) >> {n})", acc=True)
+        return self.v_shift_imm(i, ops, "{o} + " + ROUNDED_SHIFT, acc=True)

@@ -147,6 +147,7 @@ constexpr Keyword kKeywords[] = {
     {"lstick", Action::kLeftStick}, {"rstick", Action::kRightStick}, {"touch", Action::kTouch},
     {"gyro", Action::kGyro},        {"accel", Action::kAccel},       {"shot", Action::kShot},
     {"end", Action::kEnd},          {"connect", Action::kConnect},   {"disconnect", Action::kDisconnect},
+    {"control", Action::kControl},  {"mouse", Action::kMouse},
 };
 
 bool parse_line(std::string_view text, Line& line, std::string& why) {
@@ -200,11 +201,22 @@ bool parse_line(std::string_view text, Line& line, std::string& why) {
                 if (!parse_floats(values, line.value, 3, 100, in_range)) return why = std::string(k.name) + " takes x,y,z", false;
                 if (!in_range) return why = std::string(k.name) + " is out of range", false;
                 return true;
+            case Action::kMouse:
+                if (!parse_floats(values, line.value, 2, 1000, in_range)) return why = "mouse takes x,y", false;
+                if (!in_range) return why = "mouse is out of range", false;
+                return true;
             case Action::kShot:
                 if (has_for) return why = "shot isn't held", false;
                 if (args > 1 || (args == 1 && !valid_script_name(w[i]))) return why = "shot takes a file name (letters, digits, _ - .)", false;
                 if (args == 1) line.name = std::string(w[i]);
                 return true;
+            case Action::kControl:
+                if (args == 1)
+                    for (const std::string_view c : kControls)
+                        if (same(w[i], c)) return line.name = std::string(c), true;
+                why = "control takes one of";
+                for (const std::string_view c : kControls) why += ' ' + std::string(c);
+                return false;
             default:
                 if (has_for) return why = std::string(k.name) + " isn't held", false;
                 if (args) return why = std::string(k.name) + " takes nothing", false;
@@ -288,7 +300,7 @@ bool load_script(const std::filesystem::path& file, Script& out, std::string& er
         error = "cannot read the script";
         return false;
     }
-    return parse_script(text, out, error);
+    return parse_script(qilin::rt::player_text(text), out, error);
 }
 
 bool FrameSet::contains(uint64_t frame) const {

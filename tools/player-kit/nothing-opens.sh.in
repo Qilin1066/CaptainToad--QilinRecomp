@@ -1,0 +1,72 @@
+#!/bin/sh
+# DOES NOTHING HAPPEN when you open "Play @TITLE@"?
+#
+# Run this file: it says why, in a window or in the terminal. If it opened in
+# a text editor instead, close that, right-click in the folder, choose "Open
+# in Terminal" and type:   sh "If nothing opens.sh"
+#
+# The usual reasons:
+# - The Linux system is older than this download is made for: it needs glibc
+#   2.35 (Ubuntu 22.04, Debian 12, Fedora 36, SteamOS 3, or newer).
+# - The download is for the other kind of processor (x86-64 or ARM64).
+# - It is on a drive that starts no programs (FAT, exFAT, NTFS, "noexec").
+#
+# It changes nothing and sends nothing: it looks at the system, and if nothing
+# is in the way it starts "Play @TITLE@".
+needs=2.35
+here=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || here=.
+play="$here/Play @TITLE@"
+
+say() {
+    printf '%s\n' "$1" >&2
+    [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 0
+    if command -v zenity >/dev/null 2>&1; then
+        zenity --error --no-markup --title="@TITLE@" --text="$1" 2>/dev/null && return 0
+        [ $? -eq 1 ] && return 0  # (closed)
+    fi
+    if command -v kdialog >/dev/null 2>&1; then kdialog --title "@TITLE@" --error "$1" 2>/dev/null && return 0; fi
+    if command -v xmessage >/dev/null 2>&1; then xmessage -center "$1" 2>/dev/null && return 0; fi
+    if command -v notify-send >/dev/null 2>&1; then notify-send "@TITLE@" "$1" 2>/dev/null; fi
+    return 0
+}
+stop() { say "$1"; exit 1; }
+
+[ -f "$play" ] || stop "\"Play @TITLE@\" isn't in this folder. Unpack the whole download again and keep its files together."
+
+# The program's processor, from its header (62: x86-64, 183: ARM64), and this computer's.
+case $(od -An -tu1 -j18 -N1 "$play" 2>/dev/null | tr -d ' ') in
+62) made=x86_64 ;;
+183) made=aarch64 ;;
+*) stop "\"Play @TITLE@\" is damaged. Download it and unpack it again." ;;
+esac
+processor=$(uname -m)
+case $processor in amd64) processor=x86_64 ;; arm64) processor=aarch64 ;; esac
+if [ "$processor" != "$made" ]; then
+    case $processor in
+    x86_64) stop "This download is for ARM64 processors, and this computer has an x86-64 one. Download the file whose name says linux-x86_64." ;;
+    aarch64) stop "This download is for x86-64 processors, and this computer has an ARM64 one. Download the file whose name says linux-arm64." ;;
+    *) stop "This computer's system is $processor. The game runs on 64-bit Linux only: x86-64 or ARM64." ;;
+    esac
+fi
+
+libc=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed -n 's/^glibc //p')
+[ -n "$libc" ] || stop "This Linux system has no glibc (Alpine and other musl systems are like that), and the game needs glibc $needs or newer."
+major=${libc%%.*} minor=${libc#*.}
+minor=${minor%%.*}
+if [ "$major" -lt "${needs%%.*}" ] || { [ "$major" -eq "${needs%%.*}" ] && [ "$minor" -lt "${needs#*.}" ]; }; then
+    stop "This Linux system is too old for the game: it has glibc $libc, and the game needs $needs or newer. Ubuntu 22.04, Debian 12, Fedora 36, SteamOS 3 and later ones have it: update the system, then open \"Play @TITLE@\" again."
+fi
+
+[ -x "$play" ] || stop "\"Play @TITLE@\" may not be started as a program here. On a FAT, exFAT or NTFS drive, or one mounted noexec, no program can be: unpack the download again in your home folder. Elsewhere, type this in a terminal in the download's folder: chmod -R u+x ."
+
+# Its own words, if it stops at once: only a terminal would have shown them.
+words=$("$play" 2>&1)
+code=$?
+[ "$code" -eq 0 ] && exit 0
+case $code in
+126) why="The system refused to start it: is the drive mounted noexec? Then unpack the download again in your home folder." ;;
+127) why="The system lacks what starts programs made for other Linux systems. On NixOS, start it in steam-run or set up nix-ld." ;;
+*) why="It stopped with code $code." ;;
+esac
+stop "\"Play @TITLE@\" didn't start. $why
+$(printf '%s\n' "$words" | tail -n 8)"

@@ -5,12 +5,17 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 
 #include <qilin/path.hpp>
 #include <qilin/rt/layout_text.hpp>
 
+#include "last_stop.hpp"
+#include "layout_inventory.hpp"
+#include "left_out.hpp"
 #include "process.hpp"
+#include "start_times.hpp"
 
 namespace fs = std::filesystem;
 
@@ -66,7 +71,7 @@ int main() {
     check(p.exefs == qilin::utf8_path(game / "exefs"), "exefs relative to the game folder: " + p.exefs);
     check(p.romfs == qilin::utf8_path(game / "romfs"), "romfs, spaces trimmed: " + p.romfs);
     check(p.aoc.size() == 2, "two add-on contents");
-    check(p.aoc.count(0x01009BF0072D5001ull) && p.aoc[0x01009BF0072D5001ull] == qilin::utf8_path(game / "aoc/01009BF0072D5001"),
+    check(p.aoc.count(0x01009BF0072D5001ull) && p.aoc[0x01009BF0072D5001ull] == qilin::utf8_path(game / "aoc" / "01009BF0072D5001"),
           "add-on content by title id, 0x or not");
     check(p.aoc.count(0x01009BF0072D5002ull) && p.aoc[0x01009BF0072D5002ull] == qilin::utf8_path(game / "aoc" / "other"),
           "an absolute path kept as it is");
@@ -205,7 +210,84 @@ int main() {
     e = read(installed, "exefs=Q:custom-exefs\nromfs=custom-romfs\n", p);
     check(e.find("ambiguous path for exefs") != std::string::npos, "drive-relative layout paths produce a specific diagnosis");
 #endif
+    // The RomFS (and an add-on's) one folder deeper than layout.txt says, and one that isn't whole.
+    fs::create_directories(installed / "custom-romfs" / "romfs" / "StageData");
+    fs::create_directories(installed / "addon" / "romfs" / "ObjectData");
+    e = read(installed, "exefs=custom-exefs\nromfs=custom-romfs\naoc.01009BF0072D5001=addon\n", p);
+    check(e.empty() && qilin::native_path(p.romfs) == installed / "custom-romfs" / "romfs" && p.aoc.size() == 1 &&
+              qilin::native_path(p.aoc.begin()->second) == installed / "addon" / "romfs",
+          "the RomFS in a folder named romfs inside the one named is found");
+    check(nx::romfs_problem(p.romfs).find("empty: EffectData, FontData, ") != std::string::npos &&
+              nx::romfs_problem(p.romfs).find("StageData") != std::string::npos, "a RomFS that isn't whole says what is missing");
+    for (const char* name : {"EffectData", "FontData", "LayoutData", "LocalizedData", "ObjectData", "ShaderData", "SoundData", "StageData", "SystemData"})
+        fs::create_directories(qilin::native_path(p.romfs) / name), write(qilin::native_path(p.romfs) / name / "a.szs", "x");
+    check(nx::romfs_problem(p.romfs).empty(), "a whole one");
+    // A game folder so deep that the RomFS's longest names lie past the 260 characters which Windows opens otherwise.
+    {
+        const fs::path deep = game / std::string(100, 'd') / std::string(200 - std::min<size_t>(game.native().size() + 102, 190), 'e');
+        const fs::path far = qilin::deep_path(deep);
+        fs::create_directories(far / "exefs"), fs::create_directories(far / "romfs");
+        write(far / "exefs" / "main", "NSO0"), write(far / "exefs" / "sdk", "NSO0");
+        const std::string longest = std::string(57, 'n') + ".szs";
+        write(far / "romfs" / longest, "x");
+        nx::Process d;
+        const std::string said = read(deep, "exefs = exefs\nromfs = romfs\n", d);
+        check(said.empty() && fs::is_regular_file(qilin::native_path(d.romfs) / longest), "a file far down in a deep RomFS is found: " + said);
+        check(nx::romfs_problem(d.romfs).find(qilin::utf8_path(deep / "romfs") + " are not complete") != std::string::npos,
+              "a deep folder is named as it was given: " + nx::romfs_problem(d.romfs));
+        // The same folder named in the form without that limit, with what lies further down, counted and checked too.
+        fs::create_directories(far / "own" / "exefs"), fs::create_directories(far / "own" / "romfs" / "StageData");
+        write(far / "own" / "exefs" / "main", "NSO0"), write(far / "own" / "exefs" / "sdk", "NSO0");
+        write(far / "own" / "romfs" / "StageData" / longest, "abc");
+        const std::string there = read(far, "exefs = own/exefs\nromfs = own/romfs\n", d);
+        check(there.empty() && fs::is_regular_file(qilin::native_path(d.exefs) / "main") &&
+                  fs::is_regular_file(qilin::native_path(d.romfs) / "StageData" / longest), "a deep folder in its long form: " + there);
+        for (const fs::path& romfs : {qilin::native_path(d.romfs), fs::canonical(far / "own" / "romfs")}) {
+            const auto all = nx::inventory_layout_root(romfs);
+            check(all.problem.empty() && all.files == 1 && all.folders == 1 && all.bytes == 3 && all.redirects == 0, "a deep folder is counted: " + all.problem);
+        }
+        const auto one = nx::check_layout_resource(qilin::native_path(d.romfs), fs::path("StageData") / longest);
+        check(!one.problem && one.bytes == 3, std::string("a file in a deep folder is checked: ") + (one.problem ? one.problem : ""));
+        fs::remove_all(qilin::deep_path(game / std::string(100, 'd')));
+    }
+    // The start's line in the log: each part once, what took nothing left out.
+    {
+        using namespace std::chrono_literals;
+        const nx::StartTimes::Clock::time_point began{};
+        nx::StartTimes times(began);
+        times.done("settings", began + 4ms), times.done("nothing", began + 4ms), times.done("window", began + 304ms);
+        times.done("settings", began + 310ms);
+        check(times.line("the game", began + 2310ms) == "2.31 s: settings 10 ms, window 300 ms, the game 2000 ms", "the start's times");
+    }
+    // What the last session's log says of its end.
+    check(nx::stop_said_in("").empty() && nx::stop_said_in("host: closed\nmemory: fine\n").empty(), "a session that ended well");
+    check(nx::stop_said_in("a\nFAULT: first\n  build: x\nFATAL: no memory\r\n  build: x\n") == "no memory",
+          "the last stop, on its own line, without the line's end");
+    check(nx::stop_said_in("said FATAL: in the middle\n FAULT: indented").empty(), "a line that only mentions one isn't a stop");
+    check(nx::stop_said_in("FAULT: cut off by the crash") == "cut off by the crash", "a line without its end");
+    const std::string long_stop = nx::stop_said_in("FATAL: " + std::string(299, 'x') + "\xC3\xA9" + std::string(50, 'y'));
+    check(long_stop == std::string(299, 'x') + "...", "a long one is cut before a letter, not inside it");
     std::error_code ec;
+    {  // A function called that the lift left out: noted for the next one, and the build that ran is a finished one no more.
+        const fs::path work = game / "work", in = work / "game", note = in / nx::kLiftFull;
+        fs::create_directories(in);
+        const std::string folder = qilin::utf8_path(in);
+        const auto text = [&] {
+            std::ifstream file(note, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(file), {});
+        };
+        check(!nx::lift_full_next(folder, "main+10") && text() == "main+10\n", "noted; a folder nobody's build is in asks for one by hand");
+        for (const char* record : {"built-with.txt", "complete"}) {
+            write(work / record, "x");
+            check(nx::lift_full_next(folder, record) && !fs::exists(work / record), "a build's record goes");
+        }
+        check(text() == "main+10\nbuilt-with.txt\ncomplete\n", "each on a line of its own");
+        check(!nx::lift_full_next("", "x"), "no game folder");
+        write(work / "complete", "x");
+        fs::remove(note, ec);
+        fs::create_directories(note);  // (it can't be written)
+        check(!nx::lift_full_next(folder, "x") && fs::exists(work / "complete"), "without a note the build stays: the next would be as short");
+    }
     fs::remove_all(game, ec);
     if (failures) return 1;
     std::puts("layout_test: ok");

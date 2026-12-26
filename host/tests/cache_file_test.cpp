@@ -87,6 +87,8 @@ int main() {
     check(cache::append(path, "tail") && read(path) == "newtail", "append a whole key batch");
     const std::string_view parts[] = {"new", {}, "tail"};
     check(cache::write_parts(path, parts) && read(path) == "newtail", "segmented cache write preserves exact bytes");
+    const std::string_view other[] = {"new", "tail"};
+    check(cache::write_parts(path, other, false) && read(path) == "newtail", "a write that isn't forced to the disk is whole");
     std::string bytes = "previous";
     check(!qilin::rt::read_file(path, bytes, 6) && bytes == "previous", "a size limit rejects a partial file without replacing bytes");
     check(qilin::rt::read_file(path, bytes, 7) && bytes == "newtail", "a file exactly at the size limit is read in full");

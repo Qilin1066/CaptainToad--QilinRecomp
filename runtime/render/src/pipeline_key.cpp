@@ -134,16 +134,27 @@ TargetFormats predict_targets(const PipelineDesc& d, const qilin::host::Gpu& g) 
     return t;
 }
 
+uint32_t written_targets(uint32_t masks, uint32_t outputs) {
+    uint32_t targets = 0;
+    for (uint32_t k = 0; k < 8; ++k)
+        if ((masks >> (4 * k) & 0xF) && (!outputs || (outputs >> (4 * k) & 0xF))) targets |= 1u << k;
+    return targets;
+}
+
 KeyResult make_key(const PipelineDesc& d, const TargetFormats& t, uint64_t program_lo, uint64_t program_hi,
-                   uint32_t vs_input_mask, const qilin::host::Gpu& g) {
+                   uint32_t vs_input_mask, uint32_t outputs, const qilin::host::Gpu& g) {
     KeyResult r;
     PipelineKey& key = r.key;
     std::memset(static_cast<void*>(&key), 0, sizeof key);
     key.program = program_lo, key.program_hi = program_hi;
     // Without independentBlend every target takes the first one's blend state and mask (Vulkan's rule).
+    const uint32_t written = g.independent_blend ? written_targets(d.masks, outputs) : 0xFF;
     int first_target = -1;
     for (uint32_t k = 0; k < 8; ++k) {
-        if (!t.has[k]) continue;
+        if (!t.has[k]) {
+            if (!g.independent_blend && first_target >= 0) key.blend[k] = key.blend[first_target];
+            continue;
+        }
         const VkFormat f = t.formats[k];
         key.color_formats[k] = uint32_t(f);
         if (!g.independent_blend && first_target >= 0) {
@@ -152,13 +163,15 @@ KeyResult make_key(const PipelineDesc& d, const TargetFormats& t, uint64_t progr
         }
         // A target that doesn't blend has no factors or equations (whatever the game left set: no pipeline of its own).
         const PipelineDesc::Blend& b = d.blend[k];
-        const uint32_t mask = d.masks >> (4 * k) & 0xF;
-        if ((d.blend_enable >> k & 1) && (optimal_features(g, f) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT))
+        const uint32_t mask = written >> k & 1 ? d.masks >> (4 * k) & 0xF : 0;
+        if (mask && (d.blend_enable >> k & 1) && (optimal_features(g, f) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT))
             key.blend[k] = {1, b.src_rgb, b.dst_rgb, b.src_a, b.dst_a, b.eq_rgb, b.eq_a, mask};
         else
             key.blend[k] = {0, 0, 0, 0, 0, 0, 0, mask};
         if (first_target < 0) first_target = int(k);
     }
+    if (!g.independent_blend && first_target > 0)
+        for (int k = 0; k < first_target; ++k) key.blend[k] = key.blend[first_target];  // (the rule counts empty slots too)
     key.depth_format = t.has[8] ? uint32_t(t.formats[8]) : 0;
     key.samples = uint32_t(t.samples);
     key.topology_class = uint32_t(topology_class(VkPrimitiveTopology(d.topology)));

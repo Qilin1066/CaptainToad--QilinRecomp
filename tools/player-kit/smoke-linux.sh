@@ -25,12 +25,14 @@ tarball=$(package_path "$1")
 fail() { echo "smoke test: $*" >&2; exit 1; }
 [ -f "$tarball" ] || fail "no download archive at $tarball"
 scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
+trap 'chmod -R u+w "$scratch"; rm -rf "$scratch"' EXIT
 
-mkdir "$scratch/unpacked"
-tar -xzf "$tarball" -C "$scratch/unpacked"
+# A folder as players have them: spaces, brackets, an apostrophe, a dollar sign and letters outside ASCII.
+unpacked="$scratch/Downloads [new] d'été, Käfer \$1"
+mkdir "$unpacked"
+tar -xzf "$tarball" -C "$unpacked"
 top=
-for entry in "$scratch/unpacked/"* "$scratch/unpacked/".[!.]* "$scratch/unpacked/"..?*; do
+for entry in "$unpacked/"* "$unpacked/".[!.]* "$unpacked/"..?*; do
     if [ -e "$entry" ] || [ -L "$entry" ]; then
         [ -z "$top" ] && [ -d "$entry" ] && [ ! -L "$entry" ] || fail "the download should hold one folder"
         top=$entry
@@ -48,18 +50,19 @@ game=$(setting game)
 . "$here/games.sh"
 case $exe in *.exe) fail "game.txt's exe is $exe: no .exe on Linux" ;; esac
 grep -qx 'compiler=toolchain/zig/zig' "$kit/game.txt" && grep -qx 'compiler_args=c++' "$kit/game.txt" || fail "game.txt doesn't name zig as the compiler"
-for f in "Play $title" README.txt kit/qilin kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png kit/toolchain/zig/zig \
+for f in "Play $title" "If nothing opens.sh" README.txt kit/qilin kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png kit/toolchain/zig/zig \
          kit/python/bin/python3 kit/lift/recomp/__main__.py kit/lift/v130_dispatched.txt \
          kit/bin/shader_xlate kit/gpu/build_shader_cache.py kit/gpu/shader_archives.py kit/switch/nso_info.py \
          kit/tools/staged_output.py; do
     [ -f "$top/$f" ] || fail "no $f"
 done
-for f in "Play $title" kit/qilin kit/toolchain/zig/zig kit/bin/shader_xlate; do [ -x "$top/$f" ] || fail "$f isn't executable"; done
+for f in "Play $title" "If nothing opens.sh" kit/qilin kit/toolchain/zig/zig kit/bin/shader_xlate; do [ -x "$top/$f" ] || fail "$f isn't executable"; done
+grep -qx "needs=$floor" "$top/If nothing opens.sh" || fail "If nothing opens.sh names another glibc than $floor"
 [ -f "$kit/lib/lib${game}_kit.a" ] || fail "no kit/lib/lib${game}_kit.a"
 for h in $KIT_HEADERS; do [ -f "$kit/include/$h" ] || fail "kit/include lacks the runtime's $h"; done
 [ -n "$(ls "$kit/include")" ] || fail "kit/include is empty"
 [ -n "$(ls "$top/LICENSES")" ] || fail "LICENSES is empty"
-for f in zig/LICENSE zig/lib/libcxx/LICENSE.TXT SDL3/LICENSE.txt "Dear ImGui/LICENSE.txt" volk/LICENSE.md \
+for f in "$PACKAGE/LICENSE.txt" "$PACKAGE/THIRD-PARTY-NOTICES.txt" Vulkan-Headers/LICENSES/Apache-2.0.txt zig/LICENSE zig/lib/libcxx/LICENSE.TXT SDL3/LICENSE.txt "Dear ImGui/LICENSE.txt" volk/LICENSE.md \
          "AMD FidelityFX FSR 1/LICENSE.txt" "AMD FidelityFX FSR 3/LICENSE.txt" SMAA/LICENSE.txt; do
     [ -s "$top/LICENSES/$f" ] || fail "no LICENSES/$f"
 done
@@ -67,11 +70,14 @@ printf '%s\n' "$EXTRA_LICENCES" | while IFS= read -r f; do
     [ -z "$f" ] || [ -s "$top/LICENSES/$f" ] || fail "no LICENSES/$f"
 done || exit 1
 head -c 8 "$kit/icon.png" | od -An -tx1 | tr -d ' \n' | grep -q '^89504e470d0a1a0a$' || fail "kit/icon.png isn't a PNG"
-# files.txt names every file, and only those.
-(cd "$top" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$scratch/present.txt"
+# files.txt names every file, and only those (but the two beside the launcher that its own update may not bring: package-linux.sh).
+(cd "$top" && find . -type f ! -path ./recomplauncher.json ! -path "./If nothing opens.sh" | sed 's|^\./||' | LC_ALL=C sort) > "$scratch/present.txt"
 LC_ALL=C sort "$kit/files.txt" > "$scratch/listed.txt"
 cmp -s "$scratch/present.txt" "$scratch/listed.txt" || { diff "$scratch/listed.txt" "$scratch/present.txt" | head -20; fail "kit/files.txt doesn't match the files"; }
 echo "layout: ok ($(wc -l < "$kit/files.txt") files)"
+# From here on the download can only be read, as from another account's folder or a read-only drive: nothing of the kit
+# may want to write beside itself.
+chmod -R a-w "$top"
 
 # zig, with a cache of its own, as on a player's computer the first time.
 export ZIG_GLOBAL_CACHE_DIR="$scratch/zig-cache" ZIG_LOCAL_CACHE_DIR="$scratch/zig-cache"
@@ -195,6 +201,14 @@ DOTNET_ROOT=/nonexistent "$kit/bin/shader_xlate" > xlate.log 2>&1
 code=$?
 set -e
 [ "$code" -eq 2 ] && grep -q '^usage: shader_xlate' xlate.log || { cat xlate.log; fail "the kit's shader translator didn't start (exit $code)"; }
+# ... nor needs a home folder or a language set (a service, a frontend, a container start programs with neither).
+set +e
+env -i PATH="$PATH" TMPDIR=/nonexistent "$kit/bin/shader_xlate" > xlate.log 2>&1
+code=$?
+set -e
+[ "$code" -eq 2 ] && grep -q '^usage: shader_xlate' xlate.log || { cat xlate.log; fail "the kit's shader translator didn't start without HOME (exit $code)"; }
+env -i PATH="$PATH" LC_ALL=C "$kit/python/bin/python3" -I -B "$kit/gpu/build_shader_cache.py" --romfs "$kit/missing" --work . > python.log 2>&1 || true
+grep -q "no RomFS directory at .*d'été, Käfer" python.log || { cat python.log; fail "the kit's Python can't name a folder with accents in the C locale"; }
 "$kit/python/bin/python3" -I -B "$kit/gpu/build_shader_cache.py" --help > /dev/null || fail "the kit's Python can't run the shader scripts"
 "$kit/python/bin/python3" -I -c "import sys; sys.path[:0] = sys.argv[1:]; import shader_archives, nso_info" "$kit/gpu" "$kit/switch" ||
     fail "the kit's Python can't load the shader scripts"

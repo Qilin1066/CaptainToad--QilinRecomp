@@ -8,7 +8,7 @@
 // The file carries its format's version (version = 4, before the first section). A file without one is read as
 // version 1, the first. A newer file is read for the settings this build understands and left on disk as it was.
 // An older file is read as it was meant and written again in this version (load_settings). Version 2:
-// [display] anti_aliasing (off, fxaa, smaa) replaces version 1's smaa (true: smaa), with aa_ui,
+// [display] anti_aliasing (off, fxaa, smaa) replaces version 1's smaa (true: smaa), with
 // anisotropic_filtering and area_downscale.
 //
 // Pure: no window, no game. Runtime code: no std::format (macOS 10.15).
@@ -49,6 +49,8 @@ enum class Mode : uint8_t { docked, handheld };
 enum class Channels : uint8_t { stereo, surround };  // surround: 5.1
 // Anti-aliasing of the picture, one at most: FXAA (cheap) or SMAA 1x.
 enum class AntiAliasing : uint8_t { off, fxaa, smaa };
+// The controller drawn over the picture for a touch screen: automatic is on a phone or tablet without a controller.
+enum class TouchPad : uint8_t { automatic, on, off };
 
 inline constexpr unsigned kMenuScaleMin = 75, kMenuScaleMax = 200;
 inline constexpr int kWindowCentered = -32768;
@@ -57,7 +59,11 @@ struct Settings {
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     // [display]
     bool fullscreen = false;   // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
+#if defined(__ANDROID__) || defined(QILIN_IOS)  // (a call, a message over the game: it played on behind them)
+    bool pause_unfocused = true;
+#else
     bool pause_unfocused = false;
+#endif
     bool pause_on_disconnect = false;  // a controller that played is gone: the menu opens, the game paused
     bool pause_asleep = true;          // the same after the computer slept
     // The window as last left (never in full screen): 0 x 0, 1280x720; kWindowCentered, centred.
@@ -66,42 +72,66 @@ struct Settings {
     bool window_maximized = false;
     std::string monitor;       // the display's name (empty: the main one)
     Aspect aspect = Aspect::r16_9;
-    // The frame buffers' height in percent of the game's own (docked 1080, handheld 720); 0: auto, the window's height.
-    // One of kScales (or 0).
+    // The frame buffers' size in percent of the picture's on the display (100: the display's own). One of kScales, or 0:
+    // auto, which is 100.
     unsigned internal_scale = 100;
+    bool adaptive_resolution = false;  // the 3D scene smaller while the graphics card can't keep up
     unsigned draw_distance = 1;    // 3D camera far-clip multiplier
     unsigned field_of_view = 100;  // the 3D cameras' vertical field of view, percent of the game's (70-130)
+    bool camera_shake = true;      // off: the picture doesn't shake with a blow or a fall
     Hud hud = Hud::edges;          // wider than 16:9 only; at 16:9 both are the game's own
     // The shadow maps' resolution in percent of the game's own: 100, 200 or 400.
     unsigned shadow_resolution = 100;
     FrameCap frame_rate = FrameCap::fps60;
     bool interpolate = true;   // above 60: cameras drawn between the game's steps
+    bool interpolate_models = false;  // and the characters and objects
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
     bool smooth = true;        // bilinear; off: nearest pixel
     qilin::host::Look look = qilin::host::Look::plain;  // plain, or a CRT television's lines and stripes
     unsigned scanlines = 60, mask = 30;  // crt: the gaps' darkness and the stripes' strength, percent
+    // The picture's colours (qilin/host/picture.hpp), 100 the game's own: percent.
+    unsigned brightness = 100, contrast = 100, gamma = 100, saturation = 100;
+    qilin::host::ColourAid colour_aid = qilin::host::ColourAid::off;
     AntiAliasing anti_aliasing = AntiAliasing::off;
-    bool aa_ui = false;        // the anti-aliasing over the HUD and menus too (off: the 3D scene only)
     // Texture filtering at an angle: 0, the game's own; else 2, 4, 8 or 16 times.
     unsigned anisotropic_filtering = 0;
     // A frame buffer larger than the window shrunk by averaging each pixel's area (off: bilinear).
     bool area_downscale = true;
+    bool read_in_place = true;  // ground shadows in one pass with the scene, where the GPU can and gains by it (a phone's)
+    bool one_step = false;     // the picture enlarged to the display's size at once, not to the console's first
     bool fsr = false;          // AMD FSR 1 where the picture is shown larger than it's drawn
     unsigned sharpness = 80;   // FSR's sharpening, 0-100
     Fsr3Mode fsr3_mode = Fsr3Mode::off;
     bool fsr3_frame_generation = false;
     bool vsync = true;
     bool low_latency = true;   // with vsync: at most one frame waiting for the display
+    bool late_start = false;   // each frame begun as late as it can be finished: newer controls in it (nx::pacing::LateStart). Not with a fixed vsync
     bool match_refresh = true; // fullscreen: a refresh that's a multiple of 60 Hz where the desktop's isn't
     bool variable_refresh = false;
+    // The game's 60 goes by a display that is within half a percent of it (or of 120, 180, 240), its sound with it.
+    bool follow_display = false;
+    // At the start, in the background, also the effects no recorded run of the game has met: fewer hitches on a first
+    // visit, for a minute of work on every core and more of the card's memory.
+    bool prepare_all = false;
+    bool game_first = true;    // the threads that make the pictures go ahead of other programs' (qilin/rt/game_priority.hpp)
     std::string gpu;           // the graphics device's name (empty: the best one)
     bool performance_overlay = false;  // frame rate and frame times in a corner (F3 switches it)
+    bool overlay_simple = false;        // of it the frame rate alone
     unsigned menu_scale = 100;          // settings and runtime overlays, percent of their default scale
+    bool menu_contrast = false;         // the menu white on black, with borders
     // [console]: what the game is told about the console
     Mode mode = Mode::handheld;
+    // The game's VR mode (goggles; a picture for each eye) may be entered from its menu.
+    bool vr_mode = false;
+    // The card with a course's name goes as soon as the course is loaded, not after the game's 2.5 seconds.
+    bool short_course_card = false;
     // The console's language, as nn::settings answers it (the region follows): "auto" (the computer's), or one of
     // kLanguages' codes. From the next start.
     std::string language = "auto";
+    // The mods (<data>/mods) left out, their folders' names one after another with a / between (no name has one). From
+    // the next start.
+    std::string mods_off;
+    std::string mods_order;    // the mods' names in the order they are laid over each other; one not named comes before
     // [controls]
     std::string controller1, controller2;  // device identities (Display::controllers); empty: automatic
     unsigned stick_threshold = 50, trigger_threshold = 50;  // percent, 5-95: past this a stick or trigger presses
@@ -109,7 +139,10 @@ struct Settings {
     bool circular_sticks = false;
     unsigned stick_curve = 100;
     bool swap_sticks = false;
+    TouchPad touch_controls = TouchPad::automatic;
+    unsigned touch_size = 100, touch_opacity = 45;  // percent
     unsigned rumble_strength = 100;  // percent; 0 is off
+    bool battery_warning = false;    // said over the game when a controller's battery is nearly empty
     bool motion_controls = true;     // a controller's own gyro and accelerometer are the six-axis sensor
     // A controller without motion sensors turns the six-axis sensor with its right stick while the game reads it as
     // one Joy-Con held sideways (the two-player mode: that has one stick, the host's left one).
@@ -122,6 +155,7 @@ struct Settings {
     bool stick_pointer = false;
     Control pointer_toggle = kCtlRStick, pointer_touch = kCtlR;
     unsigned pointer_speed = 75;     // 10-300
+    unsigned pointer_size = 100;     // percent, 100-400
     // Without a motion controller the mouse, its right button held, turns the six-axis sensor: gyro_sensitivity
     // hundredths of a turn for the mouse moved across the whole picture (5-100).
     bool mouse_gyro = true;
@@ -133,13 +167,25 @@ struct Settings {
     unsigned mouse_sensitivity = 100;
     unsigned camera_stick_sensitivity = 100;
     bool invert_camera_x = false, invert_camera_y = false;
+    unsigned fast_speed = 4;   // fast forward: 2 to 4 times the game's own speed
+    // Fast forward and the hidden HUD: pressed once for on and once more for off, instead of held.
+    bool switch_held = false;
+    // For hands that can't hold a button, or have one stick (kControlCount: none): a button that stays pressed until it is
+    // pressed again, and one that makes the left stick the right one while it is held.
+    Control kept_button = kControlCount, camera_button = kControlCount;
     std::vector<Binding> controls[kControlCount];
     // [sound]
     unsigned volume = 100;           // percent
+    bool muted = false;              // the sound off, the volume kept
+    unsigned music_volume = 100;     // of the game's own levels, percent
+    unsigned effects_volume = 100;   // everything that isn't music
     bool mute_unfocused = false;
+    bool mono = false;               // both ears the same sound
+    int balance = 0;                 // -100 (left only) to 100 (right only)
+    bool night_mode = false;         // loud moments quieter, quiet ones louder
     Channels channels = Channels::stereo;
-    std::string sound_device;        // a playback device by name; empty: the system's default. From the next start.
-    unsigned sound_latency_ms = 40;  // queued ahead of the device, 10-200. From the next start.
+    std::string sound_device;        // a playback device by name; empty: the system's default
+    unsigned sound_latency_ms = 40;  // queued ahead of the device, 10-200
 
     bool operator==(const Settings&) const = default;
 
@@ -159,10 +205,10 @@ struct Language {
 };
 inline constexpr Language kLanguages[] = {
     {"auto", "The computer's language"}, {"en-US", "English (US)"}, {"en-GB", "English (UK)"},
-    {"fr", "French"}, {"fr-CA", "French (Canada)"}, {"de", "German"}, {"it", "Italian"}, {"es", "Spanish"},
-    {"es-419", "Spanish (Latin America)"}, {"nl", "Dutch"}, {"pt", "Portuguese"}, {"pt-BR", "Portuguese (Brazil)"},
-    {"ru", "Russian"}, {"ko", "Korean"}, {"zh-Hans", "Chinese (Simplified)"}, {"zh-Hant", "Chinese (Traditional)"},
-    {"ja", "Japanese"}};
+    {"fr", "Français"}, {"fr-CA", "Français (Canada)"}, {"de", "Deutsch"}, {"it", "Italiano"}, {"es", "Español"},
+    {"es-419", "Español (Latinoamérica)"}, {"nl", "Nederlands"}, {"pt", "Português"}, {"pt-BR", "Português (Brasil)"},
+    {"ru", "Russkij (Russian)"}, {"ko", "Hangugeo (Korean)"}, {"zh-Hans", "Zhongwen (Simplified Chinese)"},
+    {"zh-Hant", "Zhongwen (Traditional Chinese)"}, {"ja", "Nihongo (Japanese)"}};
 // A language code as kLanguages spells it ("EN-us" -> "en-US"), or empty if it isn't one.
 std::string language_code(const std::string& text);
 
@@ -170,11 +216,28 @@ Settings default_settings();
 // The picture's settings alone at their defaults: the window, full screen, the monitor, the graphics card, the pauses
 // and the menu's own size stay as they are.
 void default_picture(Settings& s);
+// The sound's settings alone at their defaults, but for the device: that is the player's computer.
+void default_sound(Settings& s);
+// The sticks, triggers, rumble, touch, motion and camera at their defaults: not the bindings, nor who plays with which
+// controller.
+void default_handling(Settings& s);
+// The picture's quality in one choice: what costs the graphics card time, from little to much. The shape, frame rate,
+// colours and look stay as they are.
+enum class PicturePreset : uint8_t { light, balanced, best };
+void set_picture_preset(Settings& s, PicturePreset preset);
+// The names in mods_off, and one put into it or taken out.
+std::vector<std::string> mods_left_out(const Settings& s);
+void leave_mod_out(Settings& s, const std::string& name, bool out);
+// The names in mods_order, and the order kept in it.
+std::vector<std::string> mods_in_order(const Settings& s);
+void order_mods(Settings& s, const std::vector<std::string>& names);
 // The bindings alone at their defaults; `by_label`: the face buttons as their labels say (the pad's A is the
 // Switch's A) rather than by where they are (the pad's bottom button is the Switch's B, as on a Switch pad).
 // `labels`: what the player's pad prints on its {south, east, west, north} buttons (Display::face_labels); a pad
 // not lettered A, B, X and Y is taken as an Xbox pad. On a Nintendo pad the two come to the same.
 void default_controls(Settings& s, bool by_label = false, const std::array<qilin::host::FaceLabel, 4>& labels = {});
+// The bindings and sticks for one hand on a controller: one stick walks, and turns the camera while a trigger is held.
+void one_hand_controls(Settings& s, bool left);
 // Assign an input to one control, returning its previous control or kControlCount.
 Control assign_control_input(Settings& s, Control control, Binding input);
 // Restore one control's positional defaults and return how many inputs were taken from other controls.
@@ -234,14 +297,23 @@ std::string settings_text(const Settings& s);
 std::vector<std::string> changed_settings(const Settings& s);
 
 std::filesystem::path settings_file(const std::filesystem::path& folder);  // <folder>/captaintoad.ini
+// What went wrong, for the player: a text of the menu's (menu_text.hpp) with {0} and {1}.
+struct Problem {
+    const char* text;
+    std::string first, second;
+    std::string english() const;  // for the log
+    std::string said() const;     // in the language in use
+};
 struct Loaded {
     Settings settings;
-    std::vector<std::string> problems;  // for the player (the menu's banner): short
+    std::vector<Problem> problems;  // for the player (the menu's banner): short
     std::vector<std::string> log;       // for the log: everything
     bool writable = true;               // false: the file couldn't be read or written; the menu shouldn't save
     bool first_start = false;           // there was no file: the defaults were written
+    bool restored = false;              // the file was empty: read from the copy beside it
 };
-// Read <folder>/captaintoad.ini, or write the defaults there if it's missing.
+// Read <folder>/captaintoad.ini, or write the defaults there if it's missing. One that reads without a mistake is kept
+// beside it as captaintoad.ini.last, read in its place when a power cut or a full disk left the file empty.
 Loaded load_settings(const std::filesystem::path& folder);
 // Write it back (through a temporary file, so a failure leaves the old one); false if it can't be written. Not written
 // where nothing changed. A file changed by someone else since this program last read or wrote it is first kept beside
@@ -293,6 +365,7 @@ private:
 //   --language <code|auto>              TOAD_LANGUAGE
 //   --hud <edges|centre>                TOAD_HUD
 //   --shadows <100|200|400>             TOAD_SHADOWS (the shadow map's size, percent of the game's)
+//   --set <key>=<value>                 TOAD_SET="<key>=<value>;..." (any other key of the settings file)
 struct Overrides {
     std::vector<std::string> said;  // human-readable overrides in the order they were parsed, for the log
     bool has_fullscreen = false, fullscreen = false;
@@ -300,6 +373,7 @@ struct Overrides {
     std::optional<bool> vsync, pause_unfocused;
     std::optional<unsigned> sound_latency_ms;
     std::shared_ptr<const Settings> bindings;
+    std::vector<std::pair<std::string, std::string>> others;  // --set, in their order
     bool has_mode = false;
     Mode mode = Mode::handheld;
     bool has_frame_rate = false;

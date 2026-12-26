@@ -26,6 +26,8 @@ enum Control : unsigned {
     kCtlMoveUp, kCtlMoveDown, kCtlMoveLeft, kCtlMoveRight,          // the left stick, all the way
     kCtlCameraUp, kCtlCameraDown, kCtlCameraLeft, kCtlCameraRight,  // the right stick, all the way
     kCtlRecentre,  // the motion sensor faces ahead again (not a Switch button: runtime/hid's)
+    kCtlSettings, kCtlScreenshot, kCtlFastForward,
+    kCtlHideHud, kCtlVolumeDown, kCtlVolumeUp, kCtlMute,  // from kCtlSettings on, the program's own: nothing of them reaches the game's pad
     kControlCount
 };
 const char* control_name(Control c);   // as the file names it: "zl", "camera_left"
@@ -71,13 +73,14 @@ public:
     // The game's pad from the host's: `pad` the controller's state (Display::pad_state), `keys` the keyboard by code
     // (Display::keys_down; null: none held). The left stick's own D-pad bits don't press D-pad bindings (the stick
     // stays a stick); key directions push the sticks all the way.
-    qilin::host::PadState apply(const qilin::host::PadState& pad, const bool* keys, int key_count, bool circular = false) const;
+    qilin::host::PadState apply(const qilin::host::PadState& pad, const bool* keys, int key_count, bool circular = false,
+                                float press = 0.5f) const;  // `press`: how far a stick counts as pushed that way
     // Whether a control is held now, by the same rules (the menu's test of a binding).
     bool held(Control c, const qilin::host::PadState& pad, const bool* keys, int key_count) const;
-
-private:
+    // All that are held, a bit (1 << Control) each.
     uint32_t active_controls(const qilin::host::PadState& pad, const bool* keys, int key_count) const;
 
+private:
     struct KeyBinding {
         int code;
         uint32_t controls;

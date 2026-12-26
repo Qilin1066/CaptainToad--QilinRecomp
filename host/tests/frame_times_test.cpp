@@ -44,6 +44,8 @@ int main() {
         const auto scaled = picture_viewport(1920, 1080, 4.0f / 3, 240);
         check(scaled.x == 320 && scaled.y == 60 && scaled.w == 1280 && scaled.h == 960,
               "whole-number scale uses the largest console picture that fits");
+        const auto even = picture_viewport(2001, 1127, 2000.0f / 1126, 0, 1126);
+        check(even.w == 2000 && even.h == 1126, "a frame a line short of its place is shown pixel for pixel");
         const auto tiny = picture_viewport(1, 400, std::numeric_limits<float>::max(), UINT32_MAX);
         check(tiny.w == 1 && tiny.h == 1 && tiny.y == 199, "a narrow target gets a nonempty bounded viewport");
         const auto unknown = picture_aspect(std::numeric_limits<float>::quiet_NaN(), 400, 300);

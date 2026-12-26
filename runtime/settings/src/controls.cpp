@@ -16,13 +16,15 @@ constexpr const char* kControlNames[kControlCount] = {
     "a", "b", "x", "y", "l", "r", "zl", "zr", "plus", "minus",
     "up", "down", "left", "right", "lstick", "rstick",
     "move_up", "move_down", "move_left", "move_right",
-    "camera_up", "camera_down", "camera_left", "camera_right", "recentre"};
+    "camera_up", "camera_down", "camera_left", "camera_right", "recentre",
+    "settings", "screenshot", "fast_forward", "hide_hud", "volume_down", "volume_up", "mute"};
 constexpr const char* kControlLabels[kControlCount] = {
     "A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "-",
     "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Left stick press", "Right stick press",
     "Move up (left stick)", "Move down (left stick)", "Move left (left stick)", "Move right (left stick)",
     "Camera up (right stick)", "Camera down (right stick)", "Camera left (right stick)", "Camera right (right stick)",
-    "Recentre the motion sensor"};
+    "Recentre the motion sensor", "Open these settings", "Save a screenshot", "Fast forward (held)",
+    "Hide the HUD (held)", "Volume down", "Volume up", "Mute"};
 // What runtime/hid takes (by position) as each Switch button.
 constexpr uint32_t kHidBits[kControlCount] = {
     host::kPadB, host::kPadA, host::kPadY, host::kPadX, host::kPadLB, host::kPadRB, host::kPadLT, host::kPadRT,
@@ -43,6 +45,17 @@ constexpr PadName kPadNames[] = {
     {"RT", "Pad RT", host::kPadRT},          {"L3", "Pad L3", host::kPadL3},        {"R3", "Pad R3", host::kPadR3},
     {"Misc", "Pad Share", host::kPadMisc},   {"P1", "Pad paddle P1", host::kPadP1}, {"P2", "Pad paddle P2", host::kPadP2},
     {"P3", "Pad paddle P3", host::kPadP3},   {"P4", "Pad paddle P4", host::kPadP4}, {"Touchpad", "Pad touchpad", host::kPadTouchpad},
+};
+// The mouse's inputs beyond the two that play (the touch screen, the motion sensor): bound as keys of these names.
+struct MouseName {
+    const char* name;   // in the file, after "mouse:"
+    const char* key;    // Display's
+    const char* label;  // in the menu
+};
+constexpr MouseName kMouseNames[] = {
+    {"Middle", "Mouse Middle", "Middle mouse button"},      {"Back", "Mouse Back", "Mouse button Back"},
+    {"Forward", "Mouse Forward", "Mouse button Forward"},   {"WheelUp", "Mouse WheelUp", "Mouse wheel up"},
+    {"WheelDown", "Mouse WheelDown", "Mouse wheel down"},
 };
 constexpr uint32_t kDpad = host::kPadUp | host::kPadDown | host::kPadLeft | host::kPadRight;
 
@@ -106,13 +119,21 @@ bool same_input(const Binding& a, const Binding& b) {
 }
 
 std::string binding_text(const Binding& b) {
-    if (b.kind == Binding::kKey) return "key:" + b.key;
+    if (b.kind == Binding::kKey) {
+        for (const MouseName& m : kMouseNames)
+            if (same_name(b.key, m.key)) return std::string("mouse:") + m.name;
+        return "key:" + b.key;
+    }
     if (const char* n = pad_button_name(b.pad)) return std::string("pad:") + n;
     return "?";
 }
 
 std::string binding_label(const Binding& b) {
-    if (b.kind == Binding::kKey) return b.key;
+    if (b.kind == Binding::kKey) {
+        for (const MouseName& m : kMouseNames)
+            if (same_name(b.key, m.key)) return m.label;
+        return b.key;
+    }
     for (const PadName& p : kPadNames)
         if (p.bit == b.pad) return p.label;
     return "?";
@@ -154,10 +175,18 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
         why.clear();
         return true;
     }
-    if (kind == "mouse")
-        why = "the mouse is the touch screen (and its right button the motion sensor): it can't be bound";
-    else
-        why = "'" + kind + "' isn't a kind of input (pad, key)";
+    if (kind == "mouse") {
+        for (const MouseName& m : kMouseNames)
+            if (same_name(name, m.name)) {
+                b = {Binding::kKey, 0, m.key};
+                why.clear();
+                return true;
+            }
+        why = "'" + name + "' can't be bound: the mouse is the touch screen and its right button the motion sensor (free: "
+              "Middle Back Forward WheelUp WheelDown)";
+    } else {
+        why = "'" + kind + "' isn't a kind of input (pad, key, mouse)";
+    }
     return false;
 }
 
@@ -219,7 +248,8 @@ bool Remapper::held(Control c, const host::PadState& pad, const bool* keys, int 
     return c < kControlCount && (active_controls(pad, keys, key_count) & (1u << c)) != 0;
 }
 
-host::PadState Remapper::apply(const host::PadState& pad, const bool* keys, int key_count, bool circular) const {
+host::PadState Remapper::apply(const host::PadState& pad, const bool* keys, int key_count, bool circular,
+                               float press) const {
     host::PadState out;
     out.motion = pad.motion;
     out.left_x = pad.left_x, out.left_y = pad.left_y;
@@ -251,12 +281,11 @@ host::PadState Remapper::apply(const host::PadState& pad, const bool* keys, int 
         limit(out.right_x, out.right_y);
     }
     // The left stick past half way counts as the D-pad (pad.hpp's convention, which runtime/hid keeps apart again).
-    constexpr float kHalf = 0.5f;
     uint32_t stick = 0;
-    if (out.left_y > kHalf) stick |= host::kPadUp;
-    if (out.left_y < -kHalf) stick |= host::kPadDown;
-    if (out.left_x < -kHalf) stick |= host::kPadLeft;
-    if (out.left_x > kHalf) stick |= host::kPadRight;
+    if (out.left_y > press) stick |= host::kPadUp;
+    if (out.left_y < -press) stick |= host::kPadDown;
+    if (out.left_x < -press) stick |= host::kPadLeft;
+    if (out.left_x > press) stick |= host::kPadRight;
     out.stick_buttons = stick & ~out.buttons;
     out.buttons |= out.stick_buttons;
     // ZL and ZR are buttons on a Switch controller: pulled all the way or not at all.

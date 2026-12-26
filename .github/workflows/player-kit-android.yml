@@ -8,6 +8,7 @@ name: Android checks
 on:
   push:
     branches: ['**']
+    paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**']   # in nothing built here
   workflow_dispatch:
 
 permissions:
@@ -36,9 +37,9 @@ jobs:
           ndk="${ANDROID_NDK_LATEST_HOME:?no NDK on this runner}"
           cxx="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
           "$cxx" --version
-          flags="--target=aarch64-linux-android$ANDROID_API -std=c++23 -O2 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iruntime/include -Itools/player-kit/qilin"
+          flags="--target=aarch64-linux-android$ANDROID_API -std=c++23 -O2 -Wall -Wextra -Wpedantic -Wshadow -Werror -Iruntime/include -Iruntime/gpu/src -Itools/player-kit/qilin"
           src=tools/player-kit/qilin
-          lib="$src/aes.cpp $src/switch_keys.cpp $src/switch_fs.cpp $src/game.cpp $src/run.cpp runtime/src/file.cpp"
+          lib="$src/aes.cpp $src/switch_keys.cpp $src/switch_fs.cpp $src/game.cpp $src/run.cpp runtime/src/file.cpp runtime/gpu/src/sha256.cpp"
           mkdir -p out
           # shellcheck disable=SC2086
           "$cxx" $flags -DTOAD_VERSION='"android-check"' $lib "$src/main.cpp" -static -static-libstdc++ -o out/qilin
@@ -57,13 +58,16 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
             -DCMAKE_BUILD_TYPE=Release -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
-            -DQILIN_PLAYER_KIT=ON -DSDL_CAMERA=OFF -DSDL_OPENGLES=OFF
+            -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON -DSDL_CAMERA=OFF -DSDL_OPENGLES=OFF
           cmake --build out/android-runtime --target captaintoad_kit_link_check qilin
           elf=out/android-runtime/libcaptaintoad_kit_link_check.so
           readelf="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           "$readelf" --dyn-syms --wide "$elf" > out/android-runtime/symbols.txt
           grep -q -E 'GLOBAL +DEFAULT +[[:digit:]]+ +SDL_main$' out/android-runtime/symbols.txt
           python3 tools/player-kit/check-android-libs.py --ndk "$ndk" "$elf"
+      # The app's Java, which Gradle compiles for a release only: it compiles, and calls nothing newer than minSdk.
+      - name: Compile the app's Java
+        run: JAVA_HOME="${JAVA_HOME_17_X64:?no JDK 17 on this runner}" bash tools/player-kit/check-java.sh out/android-runtime/_deps/sdl3-src
       - uses: actions/upload-artifact@v4
         with:
           name: android-arm64-checks

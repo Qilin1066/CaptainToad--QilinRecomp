@@ -2,6 +2,7 @@
 #include "nx/settings/apply.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 
 #include "nx/audio/client.h"
@@ -23,11 +24,18 @@ float g_window_aspect = 0.0f, g_window_height = 0.0f;  // 0: not known yet
 unsigned g_window_w = 0, g_window_h = 0;
 unsigned g_largest_image = 0;  // 0: not known
 bool g_focused = true;
+bool g_hot = false;
+std::atomic<bool> g_switch_held{false}, g_adaptive_resolution{false};  // of g_applied
 
 // The engine's settings: what it has now (fast forward is the program's, not the file's) with ours over it.
 nx::game::Settings game_settings_of(const Settings& s, nx::game::Settings g) {
-    g.frame_rate = frame_rate_of(s);
+    g.frame_rate = g_hot ? std::min(frame_rate_of(s), 60) : frame_rate_of(s);
     g.interpolate = s.interpolate;
+    g.interpolate_models = s.interpolate_models;
+    g.fast_speed = int(s.fast_speed);
+    g.short_course_card = s.short_course_card;
+    g.camera_shake = s.camera_shake;
+    g.late_start = s.late_start;
     g.display_aspect = display_aspect_of(s, g_window_aspect);
     // With a window, the frame buffer from the picture's area on it (picture_area_of): 100% is the display's own
     // resolution, and integer scaling takes whole factors. Without one (headless), the game's 1080 lines.
@@ -50,6 +58,7 @@ nx::game::Settings game_settings_of(const Settings& s, nx::game::Settings g) {
     g.camera_stick_gain = float(s.camera_stick_sensitivity) / 100.0f;
     g.invert_camera_x = s.invert_camera_x;
     g.invert_camera_y = s.invert_camera_y;
+    g.music_gain = float(s.music_volume) / 100.0f, g.effects_gain = float(s.effects_volume) / 100.0f;
     return g;
 }
 
@@ -61,18 +70,21 @@ nx::hid::Config hid_config_of(const Settings& s, bool handheld) {
     c.stick_pointer = s.stick_pointer;
     c.pointer_toggle = hid_bit(s.pointer_toggle);
     c.pointer_touch = hid_bit(s.pointer_touch);
+    c.kept_button = hid_bit(s.kept_button);
+    c.camera_button = hid_bit(s.camera_button);
     c.stick_pointer_speed = float(s.pointer_speed) / 100.0f;
     c.mouse_gyro = s.mouse_gyro;
     c.mouse_gyro_turns = float(s.gyro_sensitivity) / 100.0f;
     c.rumble = s.rumble_strength > 0;
     c.motion = s.motion_controls;
     c.stick_motion = s.stick_motion;
+    c.stick_press = float(std::clamp(s.stick_threshold, 5u, 95u)) / 100.0f;
     c.keyboard_player = s.keyboard_player;
     return c;
 }
 
 void send_volume_locked() {
-    if (g_hooks.volume) g_hooks.volume(g_applied.volume, g_applied.mute_unfocused && !g_focused);
+    if (g_hooks.volume) g_hooks.volume(g_applied.volume, g_applied.muted || (g_applied.mute_unfocused && !g_focused));
 }
 
 }  // namespace
@@ -95,9 +107,12 @@ void apply_settings(const Settings& s, Apply when) {
     if (!startup && now == g_applied) return;
     const bool mode_changed = now.mode != g_applied.mode;
     const bool output_changed = now.sound_device != g_applied.sound_device || now.sound_latency_ms != g_applied.sound_latency_ms;
-    const bool volume_changed = now.volume != g_applied.volume ||
+    const bool volume_changed = now.volume != g_applied.volume || now.muted != g_applied.muted ||
                                 (!g_focused && now.mute_unfocused != g_applied.mute_unfocused);
+    const bool shape_changed = now.mono != g_applied.mono || now.balance != g_applied.balance ||
+                               now.night_mode != g_applied.night_mode;
     g_applied = now;
+    g_switch_held = now.switch_held, g_adaptive_resolution = now.adaptive_resolution;
     g_started = true;
     const bool handheld = now.mode == Mode::handheld;
     nx::game::set_settings(game_settings_of(now, nx::game::settings()));
@@ -107,8 +122,11 @@ void apply_settings(const Settings& s, Apply when) {
         if (g_hooks.language) g_hooks.language(now.language);
     }
     if ((startup || mode_changed) && g_hooks.operation_mode) g_hooks.operation_mode(handheld);
+    if (g_hooks.vr_mode) g_hooks.vr_mode(now.vr_mode);
     if (!startup && output_changed && g_hooks.sound_output) g_hooks.sound_output(now.sound_device, now.sound_latency_ms);
     if (startup || volume_changed || output_changed) send_volume_locked();
+    if ((startup || shape_changed || output_changed) && g_hooks.sound_shape)
+        g_hooks.sound_shape(now.mono, now.balance, now.night_mode);
     if (g_hooks.host) g_hooks.host(now);
 }
 
@@ -136,10 +154,26 @@ void set_focused(bool focused) {
     if (g_applied.mute_unfocused) send_volume_locked();
 }
 
+void set_hot(bool hot) {
+    std::lock_guard lock(g_lock);
+    if (hot == g_hot) return;
+    g_hot = hot;
+    if (g_started && frame_rate_of(g_applied) > 60)
+        nx::game::set_settings(game_settings_of(g_applied, nx::game::settings()));
+}
+
 Settings applied() {
     std::lock_guard lock(g_lock);
     return g_applied;
 }
+
+StickReading applied_sticks() {
+    std::lock_guard lock(g_lock);
+    return {g_applied.circular_sticks, float(g_applied.stick_threshold) / 100.0f};
+}
+
+bool applied_switch_held() { return g_switch_held.load(std::memory_order_relaxed); }
+bool applied_adaptive_resolution() { return g_adaptive_resolution.load(std::memory_order_relaxed); }
 
 std::vector<std::string> restart_needed(const Settings& started, const Settings& edited) {
     std::vector<std::string> r;
@@ -158,8 +192,12 @@ std::vector<std::string> restart_needed(const Settings& started, const Settings&
     // (Integer scaling sizes the frame buffers by whole factors of the picture: a change to or from it is theirs.)
     if ((started.scaling == qilin::host::Scaling::integer) != (edited.scaling == qilin::host::Scaling::integer))
         r.push_back("Scaling (the internal resolution's whole factor)");
+    // (The pool the shadow maps are taken from is made at the start: larger ones than then only as far as it goes.)
+    if (edited.shadow_resolution > started.shadow_resolution) r.push_back("Shadow resolution");
+    if (started.prepare_all != edited.prepare_all) r.push_back("Prepare every effect at the start");
     if (started.gpu != edited.gpu) r.push_back("Graphics device");
     if (started.channels != edited.channels) r.push_back("Speakers");
+    if (started.mods_off != edited.mods_off || started.mods_order != edited.mods_order) r.push_back("Mods");
     return r;
 }
 

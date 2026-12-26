@@ -24,10 +24,13 @@
 //   DispatchComputeIndirect(cmd, address)                   Barrier(cmd, int bits)
 // The Deferred binds read their arrays when recorded, like the others.
 #include <algorithm>
+#include <array>
 #include <atomic>
-#include <unordered_map>
+#include <map>
+#include <optional>
 #include <vector>
 
+#include "command_buffer.hpp"
 #include "objects.hpp"
 
 namespace nx::nvn {
@@ -38,7 +41,7 @@ namespace {
 
 // A driver getter, or `fallback` when the driver has none.
 uint64_t getter(CPU& c, const char* name, std::initializer_list<uint64_t> args, uint64_t fallback = 0) {
-    const uint64_t fn = real_proc(c, name);
+    const uint64_t fn = literal_proc(c, name);
     return fn ? guest_call(c, fn, args) : fallback;
 }
 
@@ -62,16 +65,64 @@ uint32_t index_bytes(uint64_t type) { return type == 0 ? 1 : type == 1 ? 2 : 4; 
 
 float sreg(CPU& c, int k) { return c.v[k].f32[0]; }
 
-// Decoded state objects by their raw bytes, per thread.
+// Decoded state objects by their raw bytes, per thread: a game has a few dozen of a kind. Two places for each, and what
+// finds neither is read through the driver again (into the one not used last).
 template <class Raw, class T>
 struct StateCache {
-    std::unordered_map<Raw, T> map;
+    struct Entry {
+        Raw raw{};
+        bool known = false;
+        T value;
+    };
+    struct Pair {
+        std::array<Entry, 2> of;
+        uint32_t last = 0;
+    };
+    std::array<Pair, 32> pairs;
     template <class Decode>
-    T get(uint64_t state, Decode&& decode) {
+    const T& get(uint64_t state, Decode&& decode) {
         const Raw raw = ld<Raw>(state);
-        if (const auto it = map.find(raw); it != map.end()) return it->second;
-        if (map.size() > 4096) map.clear();
-        return map[raw] = decode();
+        Pair& p = pairs[(uint64_t(raw) * 0x9e3779b97f4a7c15ull) >> 59];
+        for (uint32_t k = 0; k < 2; ++k)
+            if (Entry& e = p.of[k]; e.raw == raw && e.known) return p.last = k, e.value;
+        const T made = decode();
+        p.last ^= 1;
+        p.of[p.last] = {raw, true, made};
+        return p.of[p.last].value;
+    }
+};
+
+constexpr uint32_t kMaxVertexStates = 32;
+
+// A command made of a row of state objects, by their raw bytes, per thread: a game binds the same few vertex layouts
+// over and over, and the command made for one is given again (made once and kept for good: render::Boxed).
+template <class Raw, class Command>
+struct RowCache {
+    struct Entry {
+        std::array<Raw, kMaxVertexStates> raw{};
+        uint32_t count = 0;
+        std::optional<render::Boxed<Command>> command;
+    };
+    std::array<Entry, 64> entries;                              // the last ones, looked at first
+    std::map<std::vector<Raw>, render::Boxed<Command>> all;
+    template <class Make>
+    const render::Boxed<Command>& get(uint64_t states, uint32_t count, Make&& make) {
+        const auto raw = [states](uint32_t k) { return ld<Raw>(states + k * sizeof(Raw)); };
+        uint64_t h = count;
+        for (uint32_t k = 0; k < count; ++k) h = (h ^ raw(k)) * 0x9e3779b97f4a7c15ull, h ^= h >> 32;
+        Entry& e = entries[h % entries.size()];
+        bool same = e.command && e.count == count;
+        for (uint32_t k = 0; k < count && same; ++k) same = e.raw[k] == raw(k);
+        if (!same) [[unlikely]] {
+            std::vector<Raw> row(count);
+            for (uint32_t k = 0; k < count; ++k) row[k] = raw(k);
+            auto it = all.find(row);
+            if (it == all.end()) it = all.emplace(row, render::Boxed<Command>(make())).first;
+            e.command.emplace(it->second);
+            std::copy(row.begin(), row.end(), e.raw.begin());
+            e.count = count;
+        }
+        return *e.command;
     }
 };
 
@@ -151,36 +202,44 @@ void BindVertexBuffers(CPU& c) {
     }
 }
 
-constexpr uint32_t kMaxVertexStates = 32;
 
 void BindVertexAttribState(CPU& c) {
     thread_local StateCache<uint32_t, render::VertexAttrib> cache;
-    render::SetVertexAttribs attribs;
-    for (uint32_t k = 0; k < std::min<uint32_t>(uint32_t(c.x[1]), kMaxVertexStates) && c.x[2]; k++) {
-        const uint64_t state = c.x[2] + 4 * k;
-        attribs.attribs.push_back(cache.get(state, [&] {
-            const uint64_t tmp = scratch(16);
-            st<uint32_t>(tmp, 0), st<uint64_t>(tmp + 8, 0);
-            getter(c, "nvnVertexAttribStateGetFormat", {state, tmp, tmp + 8});  // (state, NVNformat*, ptrdiff_t*)
-            const uint32_t format = ld<uint32_t>(tmp), offset = uint32_t(ld<uint64_t>(tmp + 8));
-            const uint32_t stream = uint32_t(getter(c, "nvnVertexAttribStateGetStreamIndex", {state}));
-            return render::VertexAttrib{format, stream, offset};
-        }));
-    }
-    record(c.x[0], std::move(attribs));
+    thread_local RowCache<uint32_t, render::SetVertexAttribs> rows;
+    const uint64_t states = c.x[2];
+    const uint32_t count = states ? std::min<uint32_t>(uint32_t(c.x[1]), kMaxVertexStates) : 0;
+    record(c.x[0], rows.get(states, count, [&] {
+        render::SetVertexAttribs attribs;
+        for (uint32_t k = 0; k < count; k++) {
+            const uint64_t state = states + 4 * k;
+            attribs.attribs.push_back(cache.get(state, [&] {
+                const uint64_t tmp = scratch(16);
+                st<uint32_t>(tmp, 0), st<uint64_t>(tmp + 8, 0);
+                getter(c, "nvnVertexAttribStateGetFormat", {state, tmp, tmp + 8});  // (state, NVNformat*, ptrdiff_t*)
+                const uint32_t format = ld<uint32_t>(tmp), offset = uint32_t(ld<uint64_t>(tmp + 8));
+                const uint32_t stream = uint32_t(getter(c, "nvnVertexAttribStateGetStreamIndex", {state}));
+                return render::VertexAttrib{format, stream, offset};
+            }));
+        }
+        return attribs;
+    }));
 }
-
 void BindVertexStreamState(CPU& c) {
     thread_local StateCache<uint64_t, render::VertexStream> cache;
-    render::SetVertexStreams streams;
-    for (uint32_t k = 0; k < std::min<uint32_t>(uint32_t(c.x[1]), kMaxVertexStates) && c.x[2]; k++) {
-        const uint64_t state = c.x[2] + 8 * k;
-        streams.streams.push_back(cache.get(state, [&] {
-            return render::VertexStream{uint32_t(getter(c, "nvnVertexStreamStateGetStride", {state})),
-                                        uint32_t(getter(c, "nvnVertexStreamStateGetDivisor", {state}))};
-        }));
-    }
-    record(c.x[0], std::move(streams));
+    thread_local RowCache<uint64_t, render::SetVertexStreams> rows;
+    const uint64_t states = c.x[2];
+    const uint32_t count = states ? std::min<uint32_t>(uint32_t(c.x[1]), kMaxVertexStates) : 0;
+    record(c.x[0], rows.get(states, count, [&] {
+        render::SetVertexStreams streams;
+        for (uint32_t k = 0; k < count; k++) {
+            const uint64_t state = states + 8 * k;
+            streams.streams.push_back(cache.get(state, [&] {
+                return render::VertexStream{uint32_t(getter(c, "nvnVertexStreamStateGetStride", {state})),
+                                            uint32_t(getter(c, "nvnVertexStreamStateGetDivisor", {state}))};
+            }));
+        }
+        return streams;
+    }));
 }
 
 // ---- state objects ----------------------------------------------------------------------------------------------
@@ -250,14 +309,15 @@ void BindDepthStencilState(CPU& c) {
         const uint64_t tmp = scratch(16);
         d.depth_test = getter(c, "nvnDepthStencilStateGetDepthTestEnable", {state}) & 1;
         d.depth_write = getter(c, "nvnDepthStencilStateGetDepthWriteEnable", {state}, 1) & 1;
-        d.depth_func = uint32_t(getter(c, "nvnDepthStencilStateGetDepthFunc", {state}, d.depth_func));
+        d.depth_func = uint8_t(getter(c, "nvnDepthStencilStateGetDepthFunc", {state}, d.depth_func));
         d.stencil_test = getter(c, "nvnDepthStencilStateGetStencilTestEnable", {state}) & 1;
         for (uint64_t face : {1, 2}) {  // NVNface FRONT 1, BACK 2
             render::StencilFace& f = face == 1 ? d.front : d.back;
-            f.func = uint32_t(getter(c, "nvnDepthStencilStateGetStencilFunc", {state, face}, f.func));
+            f.func = uint8_t(getter(c, "nvnDepthStencilStateGetStencilFunc", {state, face}, f.func));
             for (int k = 0; k < 3; k++) st<uint32_t>(tmp + 4 * k, 1);
             getter(c, "nvnDepthStencilStateGetStencilOp", {state, face, tmp, tmp + 4, tmp + 8});
-            f.fail = ld<uint32_t>(tmp), f.depth_fail = ld<uint32_t>(tmp + 4), f.pass = ld<uint32_t>(tmp + 8);
+            f.fail = uint8_t(ld<uint32_t>(tmp)), f.depth_fail = uint8_t(ld<uint32_t>(tmp + 4));
+            f.pass = uint8_t(ld<uint32_t>(tmp + 8));
         }
         return d;
     }));
@@ -329,12 +389,15 @@ void DrawArraysInstanced(CPU& c) {
 
 void draw_elements(CPU& c, int32_t base_vertex, uint32_t first_instance, uint32_t instances) {
     render::DrawIndexed d;
-    d.topology = uint32_t(c.x[1]), d.index_type = uint32_t(c.x[2]), d.count = uint32_t(c.x[3]);
+    d.topology = uint16_t(std::min<uint32_t>(uint32_t(c.x[1]), 0xFFFF));
+    d.index_type = uint16_t(std::min<uint32_t>(uint32_t(c.x[2]), 0xFFFF));
+    d.count = uint32_t(c.x[3]);
     uint64_t available = 0;
     d.indices = host(c.x[4], &available);
-    d.size = uint64_t(d.count) * index_bytes(c.x[2]);
+    const uint64_t size = uint64_t(d.count) * index_bytes(c.x[2]);
+    d.size = uint32_t(size);
     d.base_vertex = base_vertex, d.first_instance = first_instance, d.instances = instances;
-    if (d.indices && d.size <= available) record(c.x[0], d);
+    if (d.indices && size <= available && size == d.size) record(c.x[0], d);
 }
 
 void DrawElements(CPU& c) { draw_elements(c, 0, 0, 1); }

@@ -25,9 +25,20 @@
 #include "qilin/host/frame_times.hpp"
 #include "qilin/host/picture.hpp"
 #include "qilin/host/refresh_rate.hpp"
+#include "qilin/host/touch_controls.hpp"
 #include "qilin/host/vulkan.hpp"
 
 namespace qilin::host {
+
+// The code of a key by SDL's name for it, or of "Mouse Middle", "Mouse Back", "Mouse Forward", "Mouse WheelUp" and
+// "Mouse WheelDown" (any case); -1: there is no such key.
+int key_code_of(std::string_view name);
+
+// What Display::present_image is to make of a picture first.
+struct Enlarged {
+    uint32_t width = 0, height = 0;  // 0: as it is
+    bool srgb = false;
+};
 
 class Display {
 public:
@@ -41,6 +52,7 @@ public:
         static constexpr int kCentered = -32768;
         int x = kCentered, y = kCentered;
         bool maximized = false;
+        bool first_size = false;              // the size is nobody's choice: made larger by the desktop's scale
         std::string monitor;                  // the display's name; empty or missing: the main one
         Picture picture;
         std::filesystem::path controller_history;
@@ -65,7 +77,12 @@ public:
     // leaves its slot reserved, so the other player does not change places). How many have joined, and one's
     // buttons now (0 for a place nobody has).
     int joined_pads() const;
-    struct Controller { std::string key, name; uint32_t id; };
+    struct Controller {
+        std::string key, name;
+        uint32_t id;
+        int battery = -1;       // percent; -1: it has none, or doesn't say
+        bool charging = false;  // on its cable
+    };
     std::vector<Controller> controllers() const;
     struct ControllerCapabilities {
         int touchpads = 0;
@@ -96,11 +113,25 @@ public:
     // Nothing is presented meanwhile (the system allows no GPU work there);
     // the caller should stop its own drawing too. Always false elsewhere.
     bool in_background() const;
+    // Whether a keyboard or mouse was used after the last touch of the screen (HandsAt).
+    bool keyboard_in_hand() const;
+    // Whether the system has said since the last call that it is short of memory (a phone or tablet): what isn't needed
+    // now should be given back, or it ends other apps, and in the background this one.
+    bool take_low_memory();
+    // The most pictures a second the game shows (0: as many as the screen does). An Android phone's screen can then run
+    // at that rate, or at a multiple of it (GameActivity.java). Nothing elsewhere.
+    void set_picture_rate(int rate);
     // Run as the app leaves the front, or the system ends it, before the system may stop it (which it does without
     // another word): what is only in memory is written there. Inside poll().
     void set_background_step(std::function<void()> step);
+    // Whether the menu is open and whether the game stands still, once a pass: the mouse pointer goes out of the
+    // picture while a controller is played, and the screen may go dark over a game left paused.
+    void set_attended(bool in_menu, bool paused);
     // The monitor's refresh rate, exact where the driver provides a fraction. Zero when unknown or headless.
     DisplayRefresh refresh_fraction() const;
+    // The same as the pictures' own times show it, once some seconds of them were seen (low latency, vsync and
+    // VK_KHR_present_wait); refresh_fraction() else.
+    DisplayRefresh measured_refresh() const;
     float refresh_rate() const;
     // The size a picture of this shape (and height in lines, for integer scaling) is shown at in the window (or the
     // headless target) as it is now, by the picture's scaling: what a pass before the present scales to.
@@ -133,6 +164,7 @@ public:
     // A key by its SDL name ("X", "Space", "Left Shift"): a code for key_down,
     // or -1 if there's no such key. Whether it's held, as of the last poll
     // (never, headless).
+    // (The mouse's middle and side buttons and the wheel's steps are keys here too: mouse_key.)
     int key_code(const char* name) const;
     bool key_down(int code) const;
     // Every key at once, by code: the keyboard as of the last poll, or null without the focus
@@ -147,6 +179,12 @@ public:
     bool mouse_moved(float& x, float& y) const;
     // The primary finger, projected into the same picture coordinates as the mouse.
     bool touch(float& x, float& y) const;
+    // The controller drawn over the picture (Options::native_touch): the fingers on it aren't touch()'s.
+    TouchControls& touch_controls();
+    // A phone's or tablet's own motion sensors, on while the controls on its
+    // screen are shown and no controller is connected: then take_motion(0)
+    // gives their readings. Called once a pass; false on a computer.
+    bool device_motion();
     // Relative motion in window coordinates from the current poll, consumed once.
     bool take_mouse_delta(float& x, float& y);
     void set_mouse_delta_middle_only(bool on);
@@ -170,7 +208,19 @@ public:
     // same queue before this call), the same way. It's left as it was given.
     // The display keeps the handles for present_again: the image must stay
     // alive, in that layout, until the next present, present_image, or release_present_image.
-    void present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines);
+    // `enlarged`: what the picture was to be enlarged to first, filtered (and its values written as an sRGB format writes
+    // them): that one's place in the window. Where enlarges_itself() is true it is drawn there in one step, else by way of
+    // such a picture.
+    void present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines,
+                       const Enlarged& enlarged = {});
+    // Whether a picture of this size, itself an enlarged one, needs nothing on its way to the window but to be drawn there: no
+    // anti-aliasing, upscaling or CRT, and no whole multiples of its pixels.
+    bool enlarges_itself(uint32_t width, uint32_t height, float aspect, uint32_t lines) const;
+    // An image as present_image takes them, enlarged: in the same layout, the display's own, until the next picture.
+    const Image& enlarge(VkImage image, VkImageView view, const Enlarged& to);
+    // Whether present_image would go through at once. With vsync's low latency mode it waits until the last picture is on
+    // the screen: that wait can be made here instead, `wait_us` of it at a time, and the controls read in between.
+    bool last_picture_shown(uint32_t wait_us);
     // Wait for the display to finish sampling a borrowed image and drop its handles before the owner destroys it.
     // Pass no image to release whichever borrowed image was shown last.
     void release_present_image(VkImage image = VK_NULL_HANDLE);
@@ -194,6 +244,10 @@ public:
     };
     PresentStats take_present_stats();
     Gpu& gpu();
+    // After host::DeviceLost: a new graphics device, and all the display draws with made again on it. The window, the
+    // controllers and the input stay. Everything made on gpu() must have been destroyed before; gpu() is then the new
+    // one. Ends the program with the reason where there is no device to be had.
+    void renew_device();
     // Headless: the last frame presented, as RGBA8 at the target's size.
     std::vector<uint8_t> read_back();
     const std::string& device_name() const;
@@ -208,8 +262,8 @@ public:
     // True once after the window entered or left full screen, however it did
     // (F11, Alt+Enter, the menu, the window manager): for saving the setting.
     bool take_fullscreen_changed();
-    // Where the window is, for the next start: false (and nothing changed) in full screen, minimised or headless.
-    // Maximized, only that is told: the place and size to come back to are the ones from before.
+    // Where the window is, for the next start: in full screen, minimised or maximized, the place and size it had
+    // before. False (and nothing changed) headless, or where it never stood on the desktop.
     bool window_geometry(int& x, int& y, uint32_t& width, uint32_t& height, bool& maximized) const;
     // Run `step` (one pass of the caller's loop, without polling) while the window is being moved or resized: Windows
     // holds poll() for as long as the mouse holds the title bar or an edge, and the game stood still with it.

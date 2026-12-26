@@ -28,7 +28,9 @@ inline double rounded_raster_width(uint32_t lines, float aspect) {
 
 // Fit a picture inside the target, optionally using the largest whole scale
 // that fits. Round the extent before centering the actual drawn pixels.
-inline PixelViewport picture_viewport(uint32_t width, uint32_t height, float aspect, uint32_t lines) {
+// `frame_lines`: the frame's lines, for a picture that is a line or two short of its place (a frame buffer's sides are even):
+// shown pixel for pixel, not stretched by a line.
+inline PixelViewport picture_viewport(uint32_t width, uint32_t height, float aspect, uint32_t lines, uint32_t frame_lines = 0) {
     if (!width || !height) return {};
     aspect = picture_aspect(aspect, width, height);
     if (lines && lines <= height) {
@@ -46,8 +48,11 @@ inline PixelViewport picture_viewport(uint32_t width, uint32_t height, float asp
         fitted_h = height;
         fitted_w = fitted_h * aspect;
     }
-    const auto w = static_cast<uint32_t>(std::clamp(std::round(fitted_w), 1.0, double(width)));
-    const auto h = static_cast<uint32_t>(std::clamp(std::round(fitted_h), 1.0, double(height)));
+    auto w = static_cast<uint32_t>(std::clamp(std::round(fitted_w), 1.0, double(width)));
+    auto h = static_cast<uint32_t>(std::clamp(std::round(fitted_h), 1.0, double(height)));
+    if (const double own = rounded_raster_width(frame_lines, aspect);
+        frame_lines > 2 && frame_lines <= h && h - frame_lines <= 2 && own >= 1.0 && own <= w && w - own <= 2.0)
+        w = static_cast<uint32_t>(own), h = frame_lines;
     return {(width - w) / 2, (height - h) / 2, w, h};
 }
 

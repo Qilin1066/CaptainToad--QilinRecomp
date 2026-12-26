@@ -70,11 +70,13 @@ rmdir "$pkg/kit/toolchain/licenses"
 # Every file the release holds (itself too): the launcher removes anything
 # else from kit\ and LICENSES\, which an older version unpacked over this
 # one left behind (tools/player-kit/launcher/tidy.hpp).
+# Not recomplauncher.json: the launcher's own update brings no new one of them (those before
+# 0.5.0) or not every one, and a name without its file is said to have been taken by an antivirus.
 # Build the manifest only after a complete file scan.
 (cd "$pkg" && find . -type f) > "$stage/files.raw"
 printf '%s\n' './kit/files.txt' >> "$stage/files.raw"
 LC_ALL=C sort -u "$stage/files.raw" > "$stage/files.sorted"
-sed -e 's|^\./||' -e 's/$/\r/' "$stage/files.sorted" > "$pkg/kit/files.txt"
+sed -e '\|^\./recomplauncher\.json$|d' -e 's|^\./||' -e 's/$/\r/' "$stage/files.sorted" > "$pkg/kit/files.txt"
 
 # Create beside the destination so a failed pack leaves its previous archive intact.
 archive_stage=$(mktemp -d "$(dirname "$out")/.qilin-package.XXXXXXXX")

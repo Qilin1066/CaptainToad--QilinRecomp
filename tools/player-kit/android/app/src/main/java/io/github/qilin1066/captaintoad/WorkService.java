@@ -17,7 +17,7 @@ import android.util.Log;
 // Android lets this start. Main thread only.
 public final class WorkService extends Service {
     private static final int NOTIFICATION = 1, DONE = 2;
-    private static final String CHANNEL = "work", DONE_CHANNEL = "done";
+    private static final String CHANNEL = "work", DONE_CHANNEL = "done", STOP = "stop";
     private static final long LONGEST = 6L * 60 * 60 * 1000;  // Android's own limit for this kind of service
 
     private static WorkService running;
@@ -32,6 +32,11 @@ public final class WorkService extends Service {
         } catch (RuntimeException e) {  // refused in the background, or this kind's hours used up
             Log.w("QilinWork", "Android refused the service", e);
         }
+    }
+
+    // Work goes on, but Android had ended the service or refused it.
+    static void again(Context app) {
+        if (text != null && running == null) begin(app, text);
     }
 
     static void say(String what) {
@@ -50,8 +55,10 @@ public final class WorkService extends Service {
     // How the work ended, for a player in another app: the notification of its progress went without a word, after
     // what may be an hour's build. (Android drops it where notifications aren't allowed.)
     static void done(Context app, String title, String what) {
+        title = Say.in(title);
+        what = Say.in(what);
         NotificationManager notifications = app.getSystemService(NotificationManager.class);
-        notifications.createNotificationChannel(new NotificationChannel(DONE_CHANNEL, "Finished", NotificationManager.IMPORTANCE_DEFAULT));
+        notifications.createNotificationChannel(new NotificationChannel(DONE_CHANNEL, Say.in("Finished"), NotificationManager.IMPORTANCE_DEFAULT));
         notifications.notify(DONE, new Notification.Builder(app, DONE_CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(title)
@@ -69,10 +76,14 @@ public final class WorkService extends Service {
     }
 
     private Notification notification() {
+        int part = ToolOutput.part(text);
+        PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, WorkService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL)
+            .setProgress(100, Math.max(part, 0), part < 0)
+            .addAction(new Notification.Action.Builder(null, Say.in("Stop"), stop).build())
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText(text == null ? "" : text)
+            .setContentText(text == null ? "" : Say.in(text))
             .setContentIntent(open(this))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -80,8 +91,9 @@ public final class WorkService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && STOP.equals(intent.getAction())) LauncherActivity.stopWork();
         getSystemService(NotificationManager.class).createNotificationChannel(
-            new NotificationChannel(CHANNEL, "Copying and building", NotificationManager.IMPORTANCE_LOW));
+            new NotificationChannel(CHANNEL, Say.in("Copying and building"), NotificationManager.IMPORTANCE_LOW));
         try {
             startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         } catch (RuntimeException e) {

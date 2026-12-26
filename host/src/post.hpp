@@ -32,7 +32,8 @@ public:
     Result prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa, bool fsr, uint32_t out_w, uint32_t out_h, float sharpness);
     // The passes, into `cmd`: the source must be in SHADER_READ_ONLY_OPTIMAL
     // layout; the result is left in it.
-    void record(VkCommandBuffer cmd);
+    // `change`: the transitions the passes begin with (the source's); left in it: those that come after the last pass.
+    void record(VkCommandBuffer cmd, Transitions& change);
 
 private:
     void make_shared();
@@ -49,7 +50,8 @@ private:
     VkPipeline smaa_pipelines_[3] = {};
     VkDescriptorSet smaa_sets_[3] = {};
     // A pass's images at this size: false where the graphics memory for them can't be had (the pass is left out).
-    bool make_images(std::span<Image> images, uint32_t w, uint32_t h, VkImageUsageFlags usage, const char* pass);
+    bool make_images(std::span<Image> images, uint32_t w, uint32_t h, VkImageUsageFlags usage, const char* pass, VkFormat first);
+    void drop_images(std::span<Image> images);
     Image smaa_images_[3];
     float smaa_metrics_[4] = {};
     Image area_, search_;  // its lookup tables
@@ -65,7 +67,9 @@ private:
     float fsr_sharpness_ = 0;
     uint32_t fsr_push_[2][20] = {};
     // The next record().
-    uint64_t too_big_ = UINT64_MAX;  // pixels: images this large or larger could not be had, and aren't asked for again
+    uint64_t too_big_ = UINT64_MAX;  // pixels: images this large or larger could not be had
+    static constexpr unsigned kRetryPresents = 1800;
+    unsigned until_retry_ = 0;  // presents until they are asked for again (another program may have ended)
     bool smaa_ = false, fsr_ = false;
 };
 

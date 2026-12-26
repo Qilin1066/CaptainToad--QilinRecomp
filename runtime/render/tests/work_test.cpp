@@ -1,0 +1,539 @@
+// What small scenes cost the graphics card, counted at Vulkan's door (vk_count.hpp): passes, targets loaded, cleared and
+// stored, copies, binds. Savings of that kind change no pixel, so nothing else notices when one is lost. The numbers are
+// exact: one that has gone up is a loss, one that has gone down is to be written here.
+// Exit 77 (skipped) where there's no Vulkan 1.3 device.
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <array>
+#include <iterator>
+#include <memory>
+#include <span>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "nx/render/pipelines.hpp"
+#include "nx/render/render.hpp"
+#include "qilin/host/display.hpp"
+#include "vk_count.hpp"
+
+namespace {
+
+#include "test_spv.inc"
+#include "../../gpu/tests/alpha_test_spv.inc"
+
+using namespace nx::render;
+
+constexpr uint32_t kSize = 64;
+constexpr TextureId kA = 0x100, kB = 0x200, kDepth = 0x300, kPicture = 0x400, kC = 0x500, kLevels = 0x600;
+constexpr ProgramId kFlat = 1, kTextured = 2, kTested = 3, kOwnDepth = 4, kKnown = 5, kReader = 6;
+const nx::gpu::UniformBuffer kTint[] = {{0, 22, 3, 0}};
+const nx::gpu::TextureBinding kTex[] = {{2, 256, nx::gpu::kSampler2D, 0, 0xFFFFFFFFu, 8, 1, 0}};
+
+alignas(16) const float g_vertices[4][8] = {
+    {-1, -1, 0, 1, 0, 0, 0.5f, 1}, {1, -1, 0, 1, 1, 0, 0.5f, 1}, {1, 1, 0, 1, 1, 1, 0.5f, 1}, {-1, 1, 0, 1, 0, 1, 0.5f, 1}};
+alignas(16) const float g_tint[4] = {1, 1, 1, 1};
+alignas(16) const uint16_t g_indices[] = {0, 1, 2, 0, 2, 3};
+alignas(16) uint8_t g_texels[32 * 32 * 4];
+
+int failures = 0;
+
+// What is alive in the driver now, by the calls that make and end it.
+int64_t g_alive[6];
+template <int Kind, auto Make, auto End>
+struct Alive {
+    static inline std::remove_pointer_t<decltype(Make)> make = nullptr;
+    static inline std::remove_pointer_t<decltype(End)> end = nullptr;
+    template <class Info, class Handle>
+    static VKAPI_ATTR VkResult VKAPI_CALL made(VkDevice d, const Info* info, const VkAllocationCallbacks* a, Handle* out) {
+        const VkResult r = make(d, info, a, out);
+        g_alive[Kind] += r == VK_SUCCESS;
+        return r;
+    }
+    template <class Handle>
+    static VKAPI_ATTR void VKAPI_CALL ended(VkDevice d, Handle h, const VkAllocationCallbacks* a) {
+        g_alive[Kind] -= h != VK_NULL_HANDLE;
+        end(d, h, a);
+    }
+    static void set() { make = *Make, end = *End, *Make = made, *End = ended; }
+    static void unset() { *Make = make, *End = end; }
+};
+using AliveMemory = Alive<0, &vkAllocateMemory, &vkFreeMemory>;
+using AliveImages = Alive<1, &vkCreateImage, &vkDestroyImage>;
+using AliveViews = Alive<2, &vkCreateImageView, &vkDestroyImageView>;
+using AliveBuffers = Alive<3, &vkCreateBuffer, &vkDestroyBuffer>;
+using AlivePools = Alive<4, &vkCreateDescriptorPool, &vkDestroyDescriptorPool>;
+using AliveSamplers = Alive<5, &vkCreateSampler, &vkDestroySampler>;
+
+struct Want {
+    uint64_t passes, empty_passes, loaded, cleared, stored;
+};
+
+vk_count::Counts replayed(const std::vector<Command>& commands) {
+    auto l = std::make_shared<CommandList>();
+    l->commands = {SetViewport{0, 0, kSize, kSize},
+                   SetScissor{{0, 0, kSize, kSize}},
+                   SetTexturePool{1},
+                   SetSamplerPool{2},
+                   BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(g_tint), sizeof g_tint},
+                   BindVertexBuffer{0, reinterpret_cast<const uint8_t*>(g_vertices), sizeof g_vertices},
+                   l->keep(SetVertexAttribs{{{0x2e, 0, 0}, {0x2e, 0, 16}}}),
+                   l->keep(SetVertexStreams{{{32, 0}}})};
+    l->commands.insert(l->commands.end(), commands.begin(), commands.end());
+    const std::shared_ptr<const CommandList> lists[] = {l};
+    vk_count::reset();
+    submit(lists);
+    pump();
+    finish();
+    return vk_count::counts();
+}
+
+void expect(bool ok, const char* scene, const char* what, uint64_t got, uint64_t wanted) {
+    if (ok) return;
+    std::printf("work_test: FAILED %s: %s: %llu, not %llu\n", scene, what, static_cast<unsigned long long>(got),
+                static_cast<unsigned long long>(wanted));
+    ++failures;
+}
+
+void same(const char* scene, const char* what, uint64_t got, uint64_t wanted) { expect(got == wanted, scene, what, got, wanted); }
+
+void check(const char* scene, const vk_count::Counts& c, const Want& w) {
+    const vk_count::Attachments t = c.all_targets();
+    same(scene, "passes", c.passes, w.passes);
+    same(scene, "passes with nothing drawn", c.empty_passes, w.empty_passes);
+    same(scene, "targets loaded", t.loaded, w.loaded);
+    same(scene, "targets cleared as a pass began", t.cleared, w.cleared);
+    same(scene, "targets stored", t.stored, w.stored);
+    same(scene, "depth writes lost", c.lost_writes, 0);
+}
+
+}  // namespace
+
+int main() {
+    if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) {
+        std::puts("work_test: no Vulkan 1.3 here, skipped");
+        return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
+    }
+    vk_count::set_environment("TOAD_VK_STATISTICS", "1");
+    vk_count::set_environment("TOAD_RENDER_TILES", "1");  // (as on a phone, whatever this card is)
+    PipelineOptions pipelines;
+    pipelines.missing = MissingPipeline::wait;
+    pipelines.disk_cache = pipelines.prewarm = pipelines.manifest = pipelines.progress_bar = false;
+    set_pipeline_options(pipelines);
+    qilin::host::Display::Options options;
+    options.headless = true;
+    options.width = options.height = kSize;
+    qilin::host::Display display(options);
+    attach(display);
+    set_window_origin(1), set_depth_mode(1);
+    vk_count::watch(display.gpu().device);
+
+    nx::gpu::ShaderInfo vs, flat, textured;
+    vs.stage = nx::gpu::Stage::vertex, vs.spirv = kFlatVert, vs.input_mask = 3;
+    flat.stage = nx::gpu::Stage::fragment, flat.spirv = kFlatFrag, flat.uniform_buffers = kTint;
+    textured.stage = nx::gpu::Stage::fragment, textured.spirv = kTexturedFrag, textured.textures = kTex;
+    const ShaderStage flat_stages[] = {{&vs, nullptr}, {&flat, nullptr}}, textured_stages[] = {{&vs, nullptr}, {&textured, nullptr}};
+    create_program(kFlat, flat_stages);
+    nx::gpu::ShaderInfo known = flat;
+    known.fragment_output_map = 0xF;  // (as the shader pack tells it: the first target's channels, all of them)
+    const ShaderStage known_stages[] = {{&vs, nullptr}, {&known, nullptr}};
+    create_program(kKnown, known_stages);
+    create_program(kTextured, textured_stages);
+    nx::gpu::ShaderInfo reader = textured;
+    reader.fragment_output_map = 0xF;
+    const ShaderStage reader_stages[] = {{&vs, nullptr}, {&reader, nullptr}};
+    create_program(kReader, reader_stages);
+    nx::gpu::ShaderInfo tested_fs, own_depth_fs;
+    tested_fs.stage = own_depth_fs.stage = nx::gpu::Stage::fragment;
+    tested_fs.spirv = kAlphaTestFrag, tested_fs.flags = nx::gpu::kHasAlphaTest, own_depth_fs.spirv = kOwnDepthFrag;
+    const ShaderStage tested_stages[] = {{&vs, nullptr}, {&tested_fs, nullptr}}, own_depth_stages[] = {{&vs, nullptr}, {&own_depth_fs, nullptr}};
+    create_program(kTested, tested_stages);
+    create_program(kOwnDepth, own_depth_stages);
+    TextureDesc target;
+    target.nvn_format = 0x25, target.width = target.height = kSize, target.render_target = true;
+    create_texture(kA, target), create_texture(kB, target), create_texture(kC, target);
+    target.nvn_format = 0x34;
+    create_texture(kDepth, target);
+    TextureDesc picture;
+    picture.nvn_format = 0x25, picture.width = picture.height = 32, picture.stride = 128, picture.memory = g_texels, picture.storage_size = sizeof g_texels;
+    create_texture(kPicture, picture);
+    register_texture(1, 0, kA, {}), register_texture(1, 1, kPicture, {});
+    register_sampler(2, 0, {});
+    target.nvn_format = 0x25, target.levels = 3;
+    create_texture(kLevels, target);
+    register_texture(1, 2, kLevels, {});
+    for (uint32_t level = 0; level < 3; ++level) {
+        SamplerDesc one;
+        one.min_filter = 5, one.min_lod = one.max_lod = float(level);
+        register_sampler(2, 1 + level, one);
+    }
+
+    // What the game draws into is made while nothing waits for a picture, not in the first one that draws there.
+    vk_count::reset();
+    for (int k = 0; k < 8; ++k) pump();
+    expect(vk_count::counts().held[vk_count::kImages] >= 5, "targets made ahead", "images", vk_count::counts().held[vk_count::kImages], 5);
+    {
+        CommandList first;
+        const auto drawn = replayed({first.keep(SetRenderTargets{{kA, kB}, kDepth, {}}), ClearColor{0, {1, 0, 0, 1}, 0xF}, ClearColor{1, {1, 0, 0, 1}, 0xF},
+                                     ClearDepthStencil{}, first.keep(SetRenderTargets{{}, 0, {}})});
+        same("targets drawn into for the first time", "images", drawn.held[vk_count::kImages], 0);
+        same("targets drawn into for the first time", "allocations", drawn.held[vk_count::kMemory], 0);
+    }
+
+    CommandList kept;
+    const Command on_a = kept.keep(SetRenderTargets{{kA}, 0, {}}), on_b = kept.keep(SetRenderTargets{{kB}, 0, {}});
+    const Command on_c = kept.keep(SetRenderTargets{{kC}, 0, {}}), on_both = kept.keep(SetRenderTargets{{kA, kB}, 0, {}});
+    const Command a_depth = kept.keep(SetRenderTargets{{kA}, kDepth, {}}), b_depth = kept.keep(SetRenderTargets{{kB}, kDepth, {}});
+    const Command clear = ClearColor{0, {0, 0, 0, 1}, 0xF};
+    const Command quad = DrawIndexed{4, 1, sizeof g_indices, reinterpret_cast<const uint8_t*>(g_indices), 0, 6, 0, 1};
+    const Command use_flat = BindProgram{kFlat}, use_textured = BindProgram{kTextured};
+    const Command read_a = BindTexture{nx::gpu::Stage::fragment, 0, 0}, read_picture = BindTexture{nx::gpu::Stage::fragment, 0, 1};
+    const Command depth_written = SetDepthStencil{true, true, 8, false, {}, {}}, depth_tested = SetDepthStencil{true, false, 4, false, {}, {}}, no_depth = SetDepthStencil{};
+
+    // Everything made and drawn once.
+    replayed({on_a, clear, use_flat, quad, on_b, clear, use_textured, read_a, quad, read_picture, quad});
+    replayed({a_depth, ClearDepthStencil{}, use_flat, depth_written, quad, no_depth});
+
+    check("a clear and what is drawn after it", replayed({on_a, clear, use_flat, quad}), {1, 0, 0, 1, 1});
+    // The clear waits while other targets are drawn into (render-44).
+    check("a clear, other targets, then the drawing", replayed({on_a, clear, on_b, use_flat, quad, on_a, quad}), {2, 0, 1, 1, 2});
+    check("a clear cleared again", replayed({on_a, clear, on_b, use_flat, quad, on_a, clear, quad}), {2, 0, 1, 1, 2});
+    check("a clear that is read", replayed({on_a, clear, on_b, use_textured, read_a, quad}), {2, 1, 1, 1, 2});
+    check("a clear alone", replayed({on_a, clear}), {1, 1, 0, 1, 1});
+    // Targets set and set back without a draw don't end the pass.
+    check("other targets set in between", replayed({on_a, use_flat, quad, on_b, on_a, quad}), {1, 0, 1, 0, 1});
+    // Drawn, then read in the middle of the next pass: from the second time on made ready before it (render-45).
+    const std::vector<Command> read_midway{on_a, use_flat, quad, on_b, quad, use_textured, read_a, quad};
+    replayed(read_midway);
+    check("a target read in the middle of the next pass", replayed(read_midway), {2, 0, 2, 0, 2});
+    // Depth that a pass only tests against isn't stored again; one written in the middle of it is.
+    const auto tested = replayed({a_depth, ClearDepthStencil{}, use_flat, depth_written, quad, b_depth, depth_tested, quad, quad, on_a, no_depth, quad});
+    check("depth only tested against", tested, {3, 0, 4, 1, 4});
+    same("depth only tested against", "passes that don't store it", tested.unstored, 1);
+    const auto written = replayed({a_depth, ClearDepthStencil{}, use_flat, depth_written, quad, b_depth, depth_tested, quad, depth_written, quad, on_a, no_depth, quad});
+    check("depth tested against, then written", written, {3, 0, 4, 1, 5});
+    same("depth tested against, then written", "passes that don't store it", written.unstored, 0);
+
+    // A target that is drawn into again before the pass that reads it midway is made ready for that one, not for the first.
+    const std::vector<Command> read_after_more{on_a, use_flat, quad, on_b, quad, on_a, quad, on_c, quad, use_textured, read_a, quad};
+    replayed(read_after_more);
+    check("a target drawn into again, then read in the middle of a pass", replayed(read_after_more), {4, 0, 4, 0, 4});
+    // Of two targets the one the program has no output for is neither loaded nor stored: Vulkan leaves undefined what an open
+    // mask lets through there.
+    SetColorState blended;
+    blended.blend_enable = 3;
+    const Command use_known = BindProgram{kKnown}, blending = blended, plain = SetColorState{}, adding = SetBlend{0, 2, 2, 2, 2, 1, 1}, copying = SetBlend{};
+    const auto one_of_two = replayed({on_both, use_known, blending, adding, quad, plain, copying, use_flat, on_c, quad});
+    check("a target without an output", one_of_two, {2, 0, display.gpu().load_none ? 2u : 3u, 0, 2});
+    same("a target without an output", "colour targets not stored", one_of_two.unstored_colors, 1);
+    // What the first draw hides altogether isn't loaded for it; what it blends with, or leaves a part of, is.
+    const auto covered = replayed({on_a, use_known, quad});
+    check("a target hidden by its first draw", covered, {1, 0, 0, 0, 1});
+    same("a target hidden by its first draw", "targets not loaded", covered.hidden, 1);
+    check("a target blended with", replayed({on_a, use_known, blending, adding, quad, plain, copying}), {1, 0, 1, 0, 1});
+    check("a target drawn into in part", replayed({on_a, use_known, SetScissor{{0, 0, kSize, kSize - 1}}, quad}), {1, 0, 1, 0, 1});
+    const Command half = DrawIndexed{4, 1, 6, reinterpret_cast<const uint8_t*>(g_indices), 0, 3, 0, 1};
+    check("half a target drawn into", replayed({on_a, use_known, half}), {1, 0, 1, 0, 1});
+
+    // A draw that samples its own target: two images by turns, and the copy only where the draw leaves some of it.
+    const Command use_reader = BindProgram{kReader};
+    const std::vector<Command> over_itself{on_a, use_known, quad, use_reader, read_a, quad};
+    replayed(over_itself);
+    const auto turned = replayed(over_itself);
+    check("a target drawn over by what it held", turned, {2, 0, 0, 0, 2});
+    same("a target drawn over by what it held", "copies", turned.copies, 0);
+    const auto partly = replayed({on_a, use_known, quad, use_reader, read_a, half});
+    same("a target drawn over in part by what it held", "copies", partly.copies, 1);
+    // Textures the game only samples share their memory: one that can be drawn into has its own, which the driver takes
+    // most of a millisecond for.
+    {
+        TextureDesc small = picture;
+        CommandList sampled;
+        std::vector<Command> reads{on_b, use_textured};
+        for (uint32_t k = 0; k < 16; ++k) {
+            create_texture(0x800 + k, small);
+            register_texture(1, 16 + k, 0x800 + k, {});
+            reads.push_back(BindTexture{nx::gpu::Stage::fragment, 0, 16 + k}), reads.push_back(quad);
+        }
+        const auto first = replayed(reads);
+        expect(first.held[vk_count::kMemory] <= 3, "sixteen small textures", "allocations", first.held[vk_count::kMemory], 3);
+        for (uint32_t k = 0; k < 16; ++k) destroy_texture(0x800 + k);
+    }
+    // One the processor may read is in its memory after each such frame, though its image is another then.
+    static std::vector<uint8_t> seen(size_t{kSize} * kSize * 4);
+    TextureDesc visible;
+    visible.nvn_format = 0x25, visible.width = visible.height = kSize, visible.stride = kSize * 4, visible.render_target = visible.cpu_visible = true;
+    visible.memory = seen.data(), visible.storage_size = seen.size();
+    constexpr TextureId kSeen = 0x700;
+    create_texture(kSeen, visible);
+    register_texture(1, 3, kSeen, {});
+    for (int k = 0; k < 3; ++k) {
+        std::fill(seen.begin(), seen.end(), uint8_t{0x6b});
+        const auto drawn = replayed({kept.keep(SetRenderTargets{{kSeen}, 0, {}}), use_known, quad, use_reader, BindTexture{nx::gpu::Stage::fragment, 0, 3}, quad});
+        same("a target the processor reads, drawn over by what it held", "copies of images", drawn.copies, 1);  // (into memory)
+        same("a target the processor reads, drawn over by what it held", "texels left out", uint64_t(std::ranges::count(seen, uint8_t{0x6b})), 0);
+    }
+    destroy_texture(kSeen);
+    // A chain of levels, each drawn from the one before it.
+    const auto level = [&](uint32_t l) { return kept.keep(SetRenderTargets{{kLevels}, 0, {TargetView{l, 0, 0}}}); };
+    const auto from_level = [](uint64_t l) { return BindTexture{nx::gpu::Stage::fragment, 0, 2 | (l + 1) << 20}; };
+    const std::vector<Command> chain{level(0), use_known, quad, use_reader, level(1), from_level(0), quad, level(2), from_level(1), quad, level(1), from_level(2), quad};
+    replayed(chain);
+    const auto levels = replayed(chain);
+    same("levels drawn from one another", "copies", levels.copies, 0);
+    same("levels drawn from one another", "barrier commands", levels.barriers, levels.passes + 1);  // (one before each, and one at the end)
+    same("a level drawn from itself", "copies", replayed({level(1), use_reader, from_level(1), quad}).copies, 1);
+
+    // What lies behind something drawn already isn't shaded, whatever the program: the alpha test and the depth that every
+    // program of the game's brings along would have the GPU shade first and look afterwards (render-63). (A processor
+    // drawing in the graphics card's place may count otherwise.)
+    if (display.gpu().properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) {
+        SetColorState greater;
+        greater.alpha_func = 5;
+        const Command hidden = SetDepthStencil{true, true, 2, false, {}, {}};  // (LESS than itself: never)
+        for (const ProgramId id : {kFlat, kTested, kOwnDepth}) {
+            const std::vector<Command> twice{a_depth, ClearDepthStencil{}, BindProgram{id}, depth_written, quad, hidden, quad, no_depth};
+            replayed(twice);
+            same("drawn behind itself", "pixels shaded", replayed(twice).fragments, vk_count::counts().fragments ? uint64_t{kSize} * kSize : 0);
+        }
+        // With an alpha test the discard has to be asked first.
+        const std::vector<Command> alpha{a_depth, ClearDepthStencil{}, BindProgram{kTested}, greater, SetAlphaRef{0.5f}, depth_written, quad, no_depth, SetColorState{}};
+        replayed(alpha);
+        expect(replayed(alpha).fragments <= uint64_t{kSize} * kSize, "an alpha test", "pixels shaded", vk_count::counts().fragments, kSize * kSize);
+    }
+
+    // The same again: nothing made, one bind of what stays the same.
+    const std::vector<Command> thrice{on_b, use_textured, read_picture, quad, quad, quad};
+    for (int k = 0; k < 4; ++k) replayed(thrice);  // (each of the frames in turn has its own sets)
+    const auto again = replayed(thrice);
+    same("three draws alike", "draws", again.draws, 3);
+    same("three draws alike", "pipelines bound", again.pipeline_binds, 1);
+    same("three draws alike", "descriptors written", again.descriptor_writes, 0);
+    same("three draws alike", "copies", again.copies, 0);
+    for (const auto held : {vk_count::kPipelines, vk_count::kShaders, vk_count::kMemory, vk_count::kImages, vk_count::kViews, vk_count::kBuffers})
+        same("three draws alike", vk_count::kHeldNames[held], again.held[held], 0);
+
+    // The game's ground shadows: between the scene's objects one draws into the first target alone and reads another where it
+    // draws. Read in place all of it is one pass, and the picture the same to the bit.
+    static std::vector<uint8_t> shown(size_t{kSize} * kSize * 4);
+    constexpr TextureId kShown = 0x900, kPlaces = 0x910;
+    constexpr ProgramId kPlace = 7;
+    nx::gpu::ShaderInfo place_vs, place_fs;
+    place_vs.stage = nx::gpu::Stage::vertex, place_vs.spirv = kPlaceVert, place_vs.input_mask = 1;
+    place_fs.stage = nx::gpu::Stage::fragment, place_fs.spirv = kPlaceFrag, place_fs.uniform_buffers = kTint, place_fs.textures = kTex, place_fs.fragment_output_map = 0xF;
+    const ShaderStage place_stages[] = {{&place_vs, nullptr}, {&place_fs, nullptr}};
+    create_program(kPlace, place_stages);
+    TextureDesc into = visible;
+    into.memory = shown.data();
+    create_texture(kShown, into);
+    TextureDesc places;
+    places.nvn_format = 0x25, places.width = places.height = kSize, places.render_target = true;
+    create_texture(kPlaces, places);
+    register_texture(1, 4, kPlaces, {});
+    SamplerDesc nearest;
+    nearest.min_filter = nearest.mag_filter = 0;
+    register_sampler(2, 5, nearest);
+    alignas(16) static float moved[8] = {};
+    alignas(16) static float slanted[4][8];
+    std::ranges::copy(std::as_bytes(std::span(g_vertices)), std::as_writable_bytes(std::span(slanted)).begin());
+    Command scene_targets = kept.keep(SetRenderTargets{{kShown, kPlaces}, kDepth, {}});
+    const Command shown_alone = kept.keep(SetRenderTargets{{kShown}, 0, {}});
+    const auto uniforms = [](const float* at, uint32_t size) { return BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(at), size}; };
+    const Command everywhere = SetScissor{{0, 0, kSize, kSize}}, left = SetScissor{{0, 0, kSize / 2, kSize}}, top = SetScissor{{0, 0, kSize, kSize / 3}};
+    const auto shadowed = [&](const Command& between, const float* from, const std::vector<Command>& last = {}) {
+        const std::vector<Command> shadow{shown_alone, BindProgram{kPlace}, uniforms(moved, sizeof moved), BindTexture{nx::gpu::Stage::fragment, 0, 4 | uint64_t{5} << 20},
+                                          BindVertexBuffer{0, reinterpret_cast<const uint8_t*>(from), sizeof slanted}, blending, adding, no_depth, quad};
+        const std::vector<Command> scene{scene_targets, plain, copying, BindVertexBuffer{0, reinterpret_cast<const uint8_t*>(g_vertices), sizeof g_vertices},
+                                         uniforms(g_tint, sizeof g_tint), use_known};
+        std::vector<Command> all{scene_targets, everywhere, ClearColor{0, {0.1f, 0.2f, 0.3f, 1}, 0xF}, ClearColor{1, {0.25f, 0, 0, 1}, 0xF}, ClearDepthStencil{}, use_known, half,
+                                 left, ClearColor{1, {0.5f, 0, 0, 1}, 0xF}, everywhere};
+        const auto more = [&](const std::vector<Command>& c) { all.insert(all.end(), c.begin(), c.end()); };
+        more(shadow), more(scene);
+        more({between, top, ClearColor{1, {0.75f, 0, 0, 1}, 0xF}, quad, everywhere});  // (drawn into again after it was read)
+        more(shadow), more(shadow), more(scene), more({half}), more(last);
+        std::ranges::fill(shown, uint8_t{0});
+        return replayed(all);
+    };
+    const bool can = display.gpu().local_read && display.gpu().independent_blend;
+    const auto settled = [&](const Command& between, const float* from, uint64_t passes) {  // (the pipeline is built by a worker)
+        vk_count::Counts c;
+        for (int k = 0; k < 500; ++k) {
+            c = shadowed(between, from);
+            if (c.passes == passes) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return c;
+    };
+    set_read_in_place(false);
+    shadowed(no_depth, g_vertices[0]);
+    const auto by_turns = shadowed(no_depth, g_vertices[0]);
+    const std::vector<uint8_t> right = shown;
+    same("ground shadows, not read in place", "passes", by_turns.passes, 5);
+    same("ground shadows, not read in place", "shades of grey", uint64_t(right[0] != right[4 * (kSize - 1)] && right[0] != right[size_t{4} * kSize * (kSize - 1)]), 1);
+    set_read_in_place(true);
+    if (can) {
+        const auto once = settled(no_depth, g_vertices[0], 1);
+        check("ground shadows read in place", once, {1, 0, 0, 3, 3});
+        same("ground shadows read in place", "the picture as it was", uint64_t(shown == right), 1);
+        shadowed(no_depth, g_vertices[0]);
+        same("ground shadows read in place", "descriptors written", shadowed(no_depth, g_vertices[0]).descriptor_writes, 0);
+    }
+    if (can) {  // (the same shadow in a pass with one more target: another pipeline)
+        const Command before = std::exchange(scene_targets, kept.keep(SetRenderTargets{{kShown, kPlaces, kC}, kDepth, {}}));
+        same("ground shadows with a third target", "passes", settled(no_depth, g_vertices[0], 1).passes, 1);
+        same("ground shadows with a third target", "the picture as it was", uint64_t(shown == right), 1);
+        scene_targets = before;
+        same("ground shadows with two again", "passes", settled(no_depth, g_vertices[0], 1).passes, 1);
+        same("ground shadows with two again", "the picture as it was", uint64_t(shown == right), 1);
+    }
+    // Read a little beside the pixel, or with a corner behind the camera, or over a part of the target: as ever.
+    const auto as_ever = [&](const char* what, const Command& between, const float* from) {
+        set_read_in_place(false);
+        shadowed(between, from);
+        const std::vector<uint8_t> wanted = shown;
+        set_read_in_place(true);
+        vk_count::Counts c;
+        for (int k = 0; k < 4; ++k) c = shadowed(between, from);
+        same(what, "passes", c.passes, 5);
+        same(what, "the picture as it was", uint64_t(shown == wanted), 1);
+    };
+    moved[4] = 0.25f;
+    as_ever("read beside the pixel", no_depth, g_vertices[0]);
+    moved[4] = 0;
+    slanted[1][3] = -1;
+    as_ever("a corner behind the camera", no_depth, slanted[0]);
+    {
+        set_read_in_place(false);
+        const Command small = SetViewport{0, 0, kSize / 2, kSize};
+        shadowed(small, g_vertices[0]);
+        const std::vector<uint8_t> wanted = shown;
+        set_read_in_place(true);
+        for (int k = 0; k < 4; ++k) shadowed(small, g_vertices[0]);
+        same("a viewport of half the target", "the picture as it was", uint64_t(shown == wanted), 1);
+    }
+
+    // Nor where the pass reads the depth it tests against, nor with more than one sample a pixel.
+    const auto either_way = [&](const char* what, const std::vector<Command>& commands, uint64_t least) {
+        set_read_in_place(false);
+        std::ranges::fill(shown, uint8_t{0});
+        replayed(commands);
+        const uint64_t passes = replayed(commands).passes;
+        const std::vector<uint8_t> wanted = shown;
+        set_read_in_place(true);
+        vk_count::Counts c;
+        for (int k = 0; k < 4; ++k) {
+            std::ranges::fill(shown, uint8_t{0});
+            c = replayed(commands);
+        }
+        expect(passes >= least, what, "passes, not read in place", passes, least);
+        same(what, "passes", c.passes, passes);
+        same(what, "the picture as it was", uint64_t(shown == wanted), 1);
+    };
+    const std::vector<Command> shadow_alone{BindProgram{kPlace}, uniforms(moved, sizeof moved), blending, adding, no_depth, quad};
+    const auto joined = [](std::vector<Command> a, const std::vector<Command>& b, const std::vector<Command>& c) {
+        a.insert(a.end(), b.begin(), b.end());
+        a.insert(a.end(), c.begin(), c.end());
+        return a;
+    };
+    const std::vector<Command> back{plain, copying, uniforms(g_tint, sizeof g_tint), use_known};
+    register_texture(1, 7, kDepth, {});
+    either_way("ground shadows in a pass that reads its depth",
+               joined({scene_targets, ClearColor{0, {0.1f, 0.2f, 0.3f, 1}, 0xF}, ClearColor{1, {0.25f, 0, 0, 1}, 0xF}, ClearDepthStencil{}, use_reader, depth_tested,
+                       BindTexture{nx::gpu::Stage::fragment, 0, 7}, half, shown_alone, BindTexture{nx::gpu::Stage::fragment, 0, 4 | uint64_t{5} << 20}},
+                      shadow_alone, joined({scene_targets}, back, {depth_tested, half, no_depth})),
+               3);
+    constexpr TextureId kManyA = 0x930, kManyB = 0x940;
+    TextureDesc many = places;
+    many.samples = 4;
+    create_texture(kManyA, many), create_texture(kManyB, many);
+    register_texture(1, 8, kManyB, {});
+    const Command many_targets = kept.keep(SetRenderTargets{{kManyA, kManyB}, 0, {}}), many_alone = kept.keep(SetRenderTargets{{kManyA}, 0, {}});
+    either_way("ground shadows with four samples a pixel",
+               joined({many_targets, ClearColor{0, {0.1f, 0.2f, 0.3f, 1}, 0xF}, ClearColor{1, {0.25f, 0, 0, 1}, 0xF}, use_known, half, many_alone,
+                       BindTexture{nx::gpu::Stage::fragment, 0, 8 | uint64_t{5} << 20}},
+                      shadow_alone, joined({many_targets}, back, {half})),
+               3);
+    destroy_texture(kManyA), destroy_texture(kManyB);
+
+    vk_count::unwatch();
+
+    // The device lost in the middle of such a pass: on the next one the picture is the same again.
+    if (can) {
+        static PFN_vkCmdBeginRendering begin = nullptr;
+        static PFN_vkCmdEndRendering end = nullptr;
+        static PFN_vkCreateSampler create_sampler = nullptr;
+        static bool in_pass = false, lost_in_pass = false;
+        static uint64_t passes = 0;
+        const auto counted = +[](VkCommandBuffer c, const VkRenderingInfo* i) { in_pass = true, ++passes, begin(c, i); };
+        begin = std::exchange(vkCmdBeginRendering, counted);
+        end = std::exchange(vkCmdEndRendering, +[](VkCommandBuffer c) { in_pass = false, end(c); });
+        create_sampler = std::exchange(vkCreateSampler, +[](VkDevice, const VkSamplerCreateInfo*, const VkAllocationCallbacks*, VkSampler*) -> VkResult {
+            lost_in_pass = in_pass;
+            return VK_ERROR_DEVICE_LOST;
+        });
+        SamplerDesc fresh;
+        fresh.min_lod = 0.125f;
+        register_sampler(2, 6, fresh);
+        const bool was = qilin::host::throw_lost(true);
+        bool lost = false;
+        try {
+            // (A shadow, and then a draw with a sampler that is made for it.)
+            shadowed(no_depth, g_vertices[0], {use_textured, BindTexture{nx::gpu::Stage::fragment, 0, 1 | uint64_t{6} << 20}, quad});
+        } catch (const qilin::host::DeviceLost&) {
+            lost = true;
+        }
+        vkCmdBeginRendering = begin, vkCmdEndRendering = end, vkCreateSampler = create_sampler;
+        qilin::host::throw_lost(was);
+        same("ground shadows, the device lost", "in the middle of the pass", uint64_t(lost && lost_in_pass && passes == 1), 1);
+        detach(true);
+        finish();
+        display.renew_device();
+        attach(display);
+        begin = std::exchange(vkCmdBeginRendering, counted);  // (loaded anew, for the new device: vk_count's are gone)
+        for (int k = 0; k < 500; ++k) {
+            passes = 0;
+            shadowed(no_depth, g_vertices[0]);
+            if (passes == 1) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        vkCmdBeginRendering = begin;
+        same("ground shadows on the next device", "passes", passes, 1);
+        same("ground shadows on the next device", "the picture as it was", uint64_t(shown == right), 1);
+    }
+
+    // Course after course, each with textures, targets and samplers of its own: no more is alive after 300 than after 60.
+    AliveMemory::set(), AliveImages::set(), AliveViews::set(), AliveBuffers::set(), AlivePools::set(), AliveSamplers::set();
+    std::array<int64_t, 6> early{};
+    for (uint32_t course = 1; course <= 300; ++course) {
+        const auto id = [&](uint32_t k) { return TextureId{0x10000} + (course % 7) * 0x100 + k; };  // (addresses come again)
+        TextureDesc own = picture, drawn_into;
+        drawn_into.nvn_format = 0x25, drawn_into.width = drawn_into.height = kSize, drawn_into.render_target = true;
+        std::vector<Command> play;
+        for (uint32_t k = 0; k < 12; ++k) {
+            create_texture(id(k), own), create_texture(id(0x40 + k), drawn_into);
+            register_texture(1, 32 + k, id(k), {}), register_texture(1, 64 + k, id(0x40 + k), {});
+            SamplerDesc sampler;
+            sampler.min_lod = float(course * 12 + k) / 256.0f;
+            register_sampler(2, 8 + k, sampler);
+        }
+        for (uint32_t k = 0; k < 12; ++k)
+            for (const Command& c : {Command(kept.keep(SetRenderTargets{{id(0x40 + k)}, 0, {}})), use_known, quad, use_reader,
+                                     Command(BindTexture{nx::gpu::Stage::fragment, 0, (32 + k) | uint64_t(8 + k) << 20}), quad,
+                                     Command(BindTexture{nx::gpu::Stage::fragment, 0, (64 + k) | uint64_t(8 + k) << 20}), quad})
+                play.push_back(c);
+        for (int frame = 0; frame < 3; ++frame) replayed(play);
+        for (uint32_t k = 0; k < 12; ++k) destroy_texture(id(k)), destroy_texture(id(0x40 + k));
+        if (course == 60) std::copy(std::begin(g_alive), std::end(g_alive), early.begin());
+    }
+    constexpr const char* kAlive[] = {"graphics memory", "images", "views", "buffers", "descriptor pools", "samplers"};
+    for (size_t k = 0; k < early.size(); ++k)
+        expect(g_alive[k] <= early[k], "240 more courses", kAlive[k], uint64_t(g_alive[k] - early[k]), 0);
+    AliveMemory::unset(), AliveImages::unset(), AliveViews::unset(), AliveBuffers::unset(), AlivePools::unset(), AliveSamplers::unset();
+    detach();
+    if (failures) return 1;
+    std::puts("work_test: all passed");
+    return 0;
+}

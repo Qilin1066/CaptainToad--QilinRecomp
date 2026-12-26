@@ -19,7 +19,7 @@ namespace nx::render::detail {
 // kReserve.
 struct UploadTrim {
     static constexpr size_t kReserve = 2;
-    static constexpr uint32_t kWindow = 300;  // uses of one slot (of three: some 15 seconds at 60 frames a second)
+    static constexpr uint32_t kWindow = 60;  // uses of one slot (of three: some 3 seconds at 60 frames a second)
     size_t peak = 0;                          // the most chunks one use needed in this window
     uint32_t uses = 0;
 

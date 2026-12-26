@@ -1,5 +1,6 @@
 // The hid library without the game: the pad, mouse and motion mapping, the vibration file player and graph, and
 // the game's hid and nfp functions called as the game calls them, on a fake pad source.
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -95,6 +96,15 @@ void mapping_tests() {
     check(in.buttons == (kNpadB | kNpadX | kNpadPlus), "face buttons by position: bottom is B, top is X");
     in = map_pad(p, kStyleFullKey, NpadJoyHoldType::Vertical, false);
     check(in.buttons == (kNpadA | kNpadY | kNpadPlus), "face buttons by label");
+
+    p = {};
+    p.left_x = 0.4f, p.right_y = 0.6f;
+    in = map_pad(p, kStyleFullKey, NpadJoyHoldType::Vertical, true);
+    check(in.buttons == kNpadStickRUp, "a stick past half way is pressed that way too");
+    in = map_pad(p, kStyleFullKey, NpadJoyHoldType::Vertical, true, kStickMax / 4);
+    check(in.buttons == (kNpadStickLRight | kNpadStickRUp), "or past where the player's setting says");
+    in = map_pad(p, kStyleFullKey, NpadJoyHoldType::Vertical, true, kStickMax * 3 / 4);
+    check(in.buttons == 0, "and not before it");
 
     p = {};
     p.buttons = qilin::host::kPadUp | qilin::host::kPadLeft | qilin::host::kPadLB | qilin::host::kPadRT;
@@ -237,6 +247,31 @@ void motion_tests() {
 
     // Recentre: turned a fifth of a turn about the vertical and tipped up an eighth about x, then recentred.
     {
+    for (const Float3 held : {Float3{0, -1, 0}, Float3{1, 0, 0}, Float3{0, 0, 1}, Float3{0.6f, 0, -0.8f}, Float3{0, 0, -1}}) {
+        MotionFusion first;  // however it is held when it connects: right from its first reading
+        MotionSample reading;
+        reading.acceleration = held;
+        first.update(reading, 0.005f);
+        const Float3 down = first.gravity();
+        check(std::abs(down.x - held.x) < 0.01f && std::abs(down.y - held.y) < 0.01f && std::abs(down.z - held.z) < 0.01f,
+              "a controller's first reading gives how it is held");
+    }
+    // The aim turned by hand: round in circles without tipping over, and never past straight up.
+    {
+        MotionFusion hand;
+        for (int k = 0; k < 36000; ++k) {
+            const float t = float(k) * 0.0174533f;
+            hand.aim(0.001f * std::cos(t), 0.001f * std::sin(t));
+        }
+        hand.direction(d);
+        check(std::abs(d[0].z) < 1e-3f && std::abs(d[1].x) < 0.01f && std::abs(d[1].z) < 0.01f, "a hundred circles of the mouse: level and ahead");
+        for (int k = 0; k < 100; ++k) hand.aim(0, 0.01f);
+        hand.direction(d);
+        check(near(d[1].z, std::sin(75 * 0.0174533f), 1e-3f) && d[1].y > 0, "up as far as it goes: not over the top");
+        hand.aim(0, -75.0f / 360.0f);
+        hand.direction(d);
+        check(near(d[1].z, 0, 1e-3f), "and back down at once");
+    }
     MotionFusion rc;
     MotionSample turn;
     turn.angular_velocity = {0, 0, 0.2f};
@@ -387,7 +422,16 @@ void npad_tests(Fake& fake) {
           "handheld attributes");
     check(nx::hid_buttons() == st[0].buttons, "hid_buttons is what the game read");
     // A read within 4 ms of the last sample with the same input takes no new one (the console samples every 5 ms).
-    check(hle(kGetHandheld, addr(st), 16, addr(&handheld)) == 1, "a quick read of the same input: the newest stands");
+    // (Tried again where the computer was too busy to read it that quickly.)
+    uint64_t quick = 0;
+    for (int tries = 0; tries < 200; ++tries) {
+        const auto began = std::chrono::steady_clock::now();
+        reset();
+        hle(kGetHandheld, addr(st), 16, addr(&handheld));
+        quick = hle(kGetHandheld, addr(st), 16, addr(&handheld));
+        if (std::chrono::steady_clock::now() - began < std::chrono::milliseconds(4)) break;
+    }
+    check(quick == 1, "a quick read of the same input: the newest stands");
     const auto later = [] { std::this_thread::sleep_for(std::chrono::milliseconds(5)); };
     later();
     hle(kGetHandheld, addr(st), 16, addr(&handheld));
@@ -446,6 +490,10 @@ void npad_tests(Fake& fake) {
     check(nx::hid_buttons() != 0, "the first player has a cached button press");
     hle("_ZN2nn3hid14DisconnectNpadERKj", addr(&no1));
     check(hle(kGetStyleSet, addr(&no1)) == 0 && nx::hid_buttons() == 0, "disconnect clears controller and cached buttons");
+    hle(kGetFullKey, addr(st), 1, addr(&no1));
+    check(hle(kGetStyleSet, addr(&no1)) == 0, "a button held since before doesn't connect it again");
+    fake.pads[0].buttons = 0;
+    hle(kGetFullKey, addr(st), 1, addr(&no1));
     fake.pads[0].buttons = qilin::host::kPadA;
     hle(kGetFullKey, addr(st), 1, addr(&no1));
     check(hle(kGetStyleSet, addr(&no1)) == kStyleFullKey, "a button connects it again");
@@ -566,6 +614,45 @@ void touch_tests(Fake& fake) {
     hle(kGetHandheld, addr(&st), 1, addr(&handheld));
     check(!stick_pointer(px, py) && (st.buttons & kNpadR), "R3 again: off, RB is R");
     fake.pads[0] = {};
+
+    // A button that stays pressed, and one that makes the left stick the right one: for hands that can't hold or have one stick.
+    Config own;
+    own.stick_pointer = false;
+    own.kept_button = own.camera_button = qilin::host::kPadLB;
+    set_config(own);
+    const auto read = [&](uint32_t buttons, float x) {
+        fake.pads[0].buttons = buttons, fake.pads[0].left_x = x;
+        hle(kGetHandheld, addr(&st), 1, addr(&handheld));
+    };
+    read(0, 1.0f);
+    check(st.left.x > 0 && st.right.x == 0, "one stick: it moves");
+    read(qilin::host::kPadLB, 1.0f);
+    check(st.left.x == 0 && st.right.x > 0 && !(st.buttons & kNpadL), "its button held: it turns the camera, and the button isn't the game's");
+    own.camera_button = 0;
+    own.kept_button = qilin::host::kPadX;
+    set_config(own);
+    read(0, 0);
+    check(!(st.buttons & kNpadY), "nothing pressed yet");
+    read(qilin::host::kPadX, 0), read(0, 0), read(0, 0);
+    check((st.buttons & kNpadY) != 0, "pressed once: it stays pressed");
+    fake.focus = false;
+    read(0, 0);
+    check(!(st.buttons & kNpadY), "not while the window is in the background");
+    fake.focus = true;
+    read(0, 0);
+    check((st.buttons & kNpadY) != 0, "back again: still pressed");
+    read(qilin::host::kPadX, 0);
+    check((st.buttons & kNpadY) != 0, "pressed again: held by the finger");
+    read(0, 0);
+    check(!(st.buttons & kNpadY), "and let go with it");
+    read(qilin::host::kPadX, 0), read(0, 0);
+    fake.present[0] = false;
+    read(0, 0);
+    fake.present[0] = true;
+    read(0, 0);
+    check(!(st.buttons & kNpadY), "a controller that went and came back has nothing pressed");
+    fake.pads[0] = {};
+    set_config(Config{});
 }
 
 void sixaxis_tests(Fake& fake) {
@@ -595,18 +682,25 @@ void sixaxis_tests(Fake& fake) {
     check(hle(get, addr(s), 32, addr(&handles[1])) == 2, "the other Joy-Con's handle reads the same controller");
     check(hle("_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", addr(&handles[0])) == 0, "turning isn't at rest");
 
+    MotionReading lying = a;
+    lying.ns = b.ns + 1'000'000;
+    fake.motion = {lying};
+    check(hle("_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", addr(&handles[0])) == 1,
+          "lying still again: at rest, without the states being read first");
+    fake.motion.clear();
+
     for (uint64_t k = 1; k <= 40; ++k) {
         a.ns = b.ns + k * 5'000'000;
         fake.motion.push_back(a);
     }
-    check(hle(get, addr(s), 32, addr(&handles[0])) == 32 && s[0].sampling_number == 42 && s[31].sampling_number == 11,
+    check(hle(get, addr(s), 32, addr(&handles[0])) == 32 && s[0].sampling_number == 43 && s[31].sampling_number == 12,
           "a sensor burst keeps the 32 newest samples across wraparound");
     MotionReading fresh = a;
     fresh.ns += 5'000'000;
     MotionReading invalid = fresh;
     invalid.gyro[0] = std::numeric_limits<float>::quiet_NaN();
     fake.motion = {b, a, invalid, fresh};
-    check(hle(get, addr(s), 32, addr(&handles[0])) == 32 && s[0].sampling_number == 43 &&
+    check(hle(get, addr(s), 32, addr(&handles[0])) == 32 && s[0].sampling_number == 44 &&
               s[0].delta_time_ns == 5'000'000 && near3(s[0].angular_velocity, 0, 0, 0),
           "stale, repeated and nonfinite sensor samples leave the good packet and its clock intact");
 
@@ -642,7 +736,7 @@ void sixaxis_tests(Fake& fake) {
     // An available sensor stays in control even while its readings are delayed.
     reset();
     fake.pads[0].motion = true;
-    fake.has_mouse = true, fake.right = true, fake.mx = 0, fake.my = 0;
+    fake.has_mouse = true, fake.right = false, fake.mx = 0, fake.my = 0;
     hle(get, addr(s), 1, addr(&handles[0]));
     std::this_thread::sleep_for(std::chrono::milliseconds(55));
     fake.mx = 0.7f;
@@ -652,6 +746,86 @@ void sixaxis_tests(Fake& fake) {
     fake.mx = -0.7f;
     check(hle(get, addr(s), 1, addr(&handles[0])) == 1 && near3(s[0].angular_velocity, 0, 0, 0),
           "a delayed hardware sensor does not hand orientation to the mouse");
+    // Its right button held, the mouse aims beside a controller that has sensors of its own (one lying on the desk).
+    fake.right = true, fake.mx = 0;
+    std::this_thread::sleep_for(std::chrono::milliseconds(55));
+    hle(get, addr(s), 1, addr(&handles[0]));
+    fake.mx = -0.2f, fake.my = 0.1f;
+    MotionReading desk;
+    desk.accel[1] = 9.80665f;
+    desk.ns = 5'000'000'000;
+    fake.motion = {desk};
+    desk.ns += 5'000'000;
+    fake.motion.push_back(desk);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    check(hle(get, addr(s), 2, addr(&handles[0])) == 2 && s[0].angular_velocity.z > 0 && s[1].angular_velocity.z > 0 &&
+              s[0].angular_velocity.x > 0 && near(s[0].angle.z, 0.025f, 1e-3f) && near(s[0].angle.x, 0.0125f, 1e-3f),
+          "the mouse turns the aim of a controller with sensors, by as much as without");
+    fake.right = false;
+    const float pointed = s[0].direction[1].z;
+    for (int k = 0; k < 1000; ++k) desk.ns += 5'000'000, fake.motion.push_back(desk);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    hle(get, addr(s), 1, addr(&handles[0]));
+    check(near(s[0].direction[1].z, pointed, 1e-3f) && near(s[0].angular_velocity.z, 0), "and it stays there when let go");
+    // Aimed far up by the mouse and turned by the player's hands: what the game is told of the turn and of gravity is what
+    // the orientation it is told does.
+    const auto feed = [&](int count, float gx, float gy, float gz) {
+        for (int k = 0; k < count; ++k) {
+            desk.ns += 5'000'000;
+            desk.gyro[0] = gx, desk.gyro[1] = gy, desk.gyro[2] = gz;
+            fake.motion.push_back(desk);
+        }
+    };
+    const auto turn_apart = [&] {  // the largest difference of a sample's turn from that between the orientations, turns/s
+        float most = 0;
+        const auto dot = [](const Float3& u, const Float3& w) { return u.x * w.x + u.y * w.y + u.z * w.z; };
+        for (int k = 0; k < 8; ++k) {
+            const Float3 *now = s[k].direction, *was = s[k + 1].direction;
+            const auto by = [&](int axis, int other) {  // how far one axis went towards another
+                const Float3 half{(now[other].x + was[other].x) / 2, (now[other].y + was[other].y) / 2, (now[other].z + was[other].z) / 2};
+                const Float3 moved{now[axis].x - was[axis].x, now[axis].y - was[axis].y, now[axis].z - was[axis].z};
+                return dot(moved, half) / (6.2831853f * 0.005f);
+            };
+            const Float3 told = s[k].angular_velocity;
+            most = std::max({most, std::abs(told.x - by(1, 2)), std::abs(told.y - by(2, 0)), std::abs(told.z - by(0, 1))});
+        }
+        return most;
+    };
+    const auto gravity_apart = [&] {
+        const Float3 pull = s[0].acceleration;
+        const Float3* axes = s[0].direction;
+        return std::max({std::abs(pull.x + axes[0].z), std::abs(pull.y + axes[1].z), std::abs(pull.z + axes[2].z)});
+    };
+    fake.right = true, fake.my = 0;
+    feed(10, 0, 0, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    hle(get, addr(s), 1, addr(&handles[0]));
+    fake.my = 1.2f;
+    feed(10, 0, 0, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    check(hle(get, addr(s), 9, addr(&handles[0])) == 9 && s[0].direction[1].z > 0.5f && turn_apart() < 0.02f && gravity_apart() < 0.01f,
+          "aimed up: the turn and gravity told are the orientation's");
+    fake.right = false;
+    feed(20, 0, 1.5f, 0);  // (the hands turn it to the left)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    check(hle(get, addr(s), 9, addr(&handles[0])) == 9 && std::abs(s[0].angular_velocity.z) > 0.05f && turn_apart() < 0.02f &&
+              gravity_apart() < 0.01f, "and so they are when the hands turn it as well");
+    // At the end of the way up nothing turns any more, however much further the mouse goes.
+    fake.right = true;
+    for (const float to : {0.0f, 2.0f, 0.0f, 2.0f, 4.0f}) {
+        if (to == 0.0f) {
+            fake.right = false, feed(10, 0, 0, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            hle(get, addr(s), 1, addr(&handles[0]));
+            fake.right = true;
+        }
+        fake.my = to;
+        feed(10, 0, 0, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        hle(get, addr(s), 9, addr(&handles[0]));
+    }
+    check(turn_apart() < 0.02f && std::abs(s[0].angular_velocity.x) < 0.01f, "as far up as it goes: no turn is told");
+    fake.right = false;
 
     // Mouse fallback: right button held, dragged left.
     reset();
@@ -679,9 +853,26 @@ void sixaxis_tests(Fake& fake) {
     uint32_t mode = 2;
     hle("_ZN2nn3hid25SetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleERKNS0_22GyroscopeZeroDriftModeE", addr(&handles[0]), addr(&mode));
     check(hle("_ZN2nn3hid25GetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleE", addr(&handles[0])) == 2, "zero drift mode kept");
+    static_assert(sizeof(SevenSixAxisSensorState) == 0x40 && offsetof(SevenSixAxisSensorState, sampling_number) == 8 &&
+                  offsetof(SevenSixAxisSensorState, acceleration) == 0x18 && offsetof(SevenSixAxisSensorState, quaternion) == 0x30);
+    recentre_motion();
     SevenSixAxisSensorState seven{};
     check(hle("_ZN2nn3hid27GetSevenSixAxisSensorStatesEPNS0_23SevenSixAxisSensorStateEi", addr(&seven), 1) == 1 &&
-              seven.quaternion[3] == 1.0f, "the console's sensor: level");
+              near(seven.quaternion[0], 0.7071f) && near(seven.quaternion[3], 0.7071f) &&
+              near3(seven.acceleration, 0, -1, 0), "the console's sensor: held upright with a level controller");
+    const int64_t sampled = seven.sampling_number;
+    motion_of_this_device(true);
+    check(hle("_ZN2nn3hid27GetSevenSixAxisSensorStatesEPNS0_23SevenSixAxisSensorStateEi", addr(&seven), 1) == 1 &&
+              seven.sampling_number > sampled && near(seven.quaternion[0], 0) && near(seven.quaternion[3], 1),
+          "the console's own sensor: as it lies");
+    for (const char* from : {"_ZN2nn3hid23StartSevenSixAxisSensorEv", "_ZN2nn3hid32ResetSevenSixAxisSensorTimestampEv"}) {
+        stub::tick() += 19'200'000ull * 86'400;  // (a day into the game)
+        hle(from);
+        stub::tick() += 19'200 * 5;
+        hle("_ZN2nn3hid27GetSevenSixAxisSensorStatesEPNS0_23SevenSixAxisSensorStateEi", addr(&seven), 1);
+        check(seven.timestamp == 5'000'000, "the console's own sensor: its time counts from its start, on the game's clock");
+    }
+    motion_of_this_device(false);
 }
 
 void vibration_tests(Fake& fake) {
@@ -713,6 +904,26 @@ void vibration_tests(Fake& fake) {
     const VibrationValue invalid{std::numeric_limits<float>::quiet_NaN(), 160, 2.0f, 320};
     hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&h[0]), addr(&invalid));
     check(near(fake.lo, 0.5f) && near(fake.hi, 1.0f), "invalid amplitude preserves the other motor and clamps the valid band");
+    {
+        // Player two's controller goes while it rumbles, and comes back: still.
+        reset();
+        cfg.handheld = false;
+        set_config(cfg);
+        fake.present[1] = true;
+        const uint32_t second = 1;
+        uint32_t motor[2]{};
+        NpadState seen{};
+        check(hle(get_handles, addr(motor), 2, addr(&second), kStyleFullKey) == 2, "player two's motors");
+        hle(kGetFullKey, addr(&seen), 1, addr(&second));
+        hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&motor[0]), addr(&v));
+        check(fake.rumble_player == 1 && near(fake.lo, 0.5f), "player two's controller rumbles");
+        fake.present[1] = false;
+        hle(kGetFullKey, addr(&seen), 1, addr(&second));
+        check(fake.rumble_player == 1 && near(fake.lo, 0) && near(fake.hi, 0), "its battery empty while it rumbles: it doesn't rumble on once it is back");
+        cfg.handheld = true;
+        set_config(cfg);
+        reset();
+    }
     cfg.rumble = false;
     set_config(cfg);
     check(near(fake.lo, 0) && near(fake.hi, 0), "turning rumble off stops host motors immediately");
@@ -945,18 +1156,36 @@ void coop_tests(Fake& fake) {
     fake.can_split = true;
     fake.keyboard = {}, fake.controller = {};
     fake.keyboard.buttons = qilin::host::kPadB;     // the keyboard's A
-    fake.controller.buttons = qilin::host::kPadA;   // the controller's bottom button
+    fake.controller.buttons = qilin::host::kPadB;   // the controller's right button
     fake.controller.right_x = 1.0f;
     hle(kSetStyles, kStyleJoyLeft | kStyleJoyRight | kStyleHandheld);
     check(hle(kApplet, addr(&res), addr(arg)) == 0 && res.player_count == 2, "applet: the keyboard and a controller are two");
     hle(kSetStyles, kStyleJoyLeft | kStyleJoyRight);
     check(seating().keyboard_split, "the keyboard is player one");
+    // Joining again: the game disconnects both as it starts sharing, and the applet brings them back unpressed.
+    hle("_ZN2nn3hid14DisconnectNpadERKj", addr(&no1));
+    hle("_ZN2nn3hid14DisconnectNpadERKj", addr(&no2));
+    check(hle(kGetStyleSet, addr(&no1)) == 0 && hle(kGetStyleSet, addr(&no2)) == 0, "both are disconnected");
+    hle(kSetStyles, kStyleJoyLeft | kStyleJoyRight | kStyleHandheld);
+    check(hle(kApplet, addr(&res), addr(arg)) == 0 && res.player_count == 2,
+          "applet: controllers the game disconnected are two players again");
+    hle(kSetStyles, kStyleJoyLeft | kStyleJoyRight);
+    check(hle(kGetStyleSet, addr(&no1)) == kStyleJoyLeft, "player one is back on No1");
     check(hle(kGetStyleSet, addr(&no2)) == kStyleJoyRight, "the controller is a right Joy-Con on No2");
     NpadState st[2]{};
     hle("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", addr(st), 1, addr(&no1));
     check(st[0].buttons == kNpadDown, "player one: the keyboard's A, on a sideways left Joy-Con, is its right button");
     hle("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", addr(st), 1, addr(&no2));
-    check(st[0].buttons == kNpadA && st[0].right.x == 0, "player two: the controller's bottom button is A; its right stick isn't the Joy-Con's");
+    check(st[0].buttons == kNpadA && st[0].right.x == 0, "player two: the controller's right button is A; its right stick isn't the Joy-Con's");
+    // Player two holds the Joy-Con upright, pointing at the screen, whatever the hold says.
+    fake.controller.buttons = qilin::host::kPadRT | qilin::host::kPadStart;
+    fake.controller.left_x = 1.0f;
+    hle("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", addr(st), 1, addr(&no2));
+    check(st[0].buttons == (kNpadZR | kNpadPlus | kNpadStickRRight) && st[0].right.x == kStickMax && st[0].right.y == 0,
+          "player two: ZR and + where they are, the left stick is the Joy-Con's, not turned");
+    fake.controller.buttons = qilin::host::kPadA;
+    fake.controller.left_x = 0;
+    check(assisted(), "the assist mode is seen");
 
     // Player two's right stick turns its sensor (the controller has no gyro).
     uint32_t h[2]{};
@@ -1002,7 +1231,30 @@ void coop_tests(Fake& fake) {
     fake.keyboard = {}, fake.controller = {};
 }
 
+// A gyroscope's own slow turn is taken off once the controller has lain still, and a slow turn by hand isn't.
+static void test_gyro_rest() {
+    GyroRest rest;
+    const auto reading = [](float turn, float shake, int i) {
+        MotionSample s;
+        s.acceleration = {0.0f, 0.0f, -1.0f + (i % 2 ? shake : -shake)};
+        s.angular_velocity = {0.0002f, -0.001f, turn};
+        return s;
+    };
+    MotionSample out;
+    for (int i = 0; i < 200; ++i) out = rest.correct(reading(0.002f, 0.002f, i), 0.005f);
+    check(out.angular_velocity.z == 0.002f, "less than the time asked for: nothing taken off yet");
+    for (int i = 0; i < 200; ++i) out = rest.correct(reading(0.002f, 0.002f, i), 0.005f);
+    check(std::abs(out.angular_velocity.z) < 1e-5f && std::abs(out.angular_velocity.y) < 1e-5f, "at rest: its error is gone");
+    for (int i = 0; i < 1000; ++i) out = rest.correct(reading(0.005f, 0.02f, i), 0.005f);
+    check(std::abs(out.angular_velocity.z - 0.003f) < 1e-5f, "a slow turn in a hand stays a turn");
+    for (int i = 0; i < 1000; ++i) out = rest.correct(reading(0.02f, 0.0f, i), 0.005f);
+    check(std::abs(out.angular_velocity.z - 0.018f) < 1e-5f, "and so does a faster steady one");
+    rest.reset();
+    check(rest.error().z == 0, "another controller starts without it");
+}
+
 int main() {
+    test_gyro_rest();
     Fake fake;
     set_pad_source(&fake);
     mapping_tests();

@@ -4,7 +4,6 @@
 // Both sides are little endian, so loads and stores are plain (unaligned-safe) memory accesses.
 #pragma once
 
-#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -14,6 +13,10 @@
 
 #if defined(_MSC_VER)
 #include <intrin.h>
+#elif defined(__x86_64__)
+#include <emmintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 // Where the modules are mapped. macOS on Apple silicon keeps 0x10_0000_0000..0x6F_FFFF_FFFF for itself (fixed
@@ -30,7 +33,7 @@
 
 namespace nx {
 
-#if !defined(_MSC_VER)
+#if !defined(_MSC_VER) || defined(__clang__)
 // 128-bit integers (exclusive pairs, the high half of a product). __extension__: GCC's -Wpedantic reports a plain
 // __int128 in the code built with the project's warnings, Clang's doesn't.
 __extension__ typedef __int128 int128;
@@ -64,6 +67,15 @@ using Fn = void (*)(CPU&);
 
 // Provided by the runtime.
 void call(CPU& c, uint64_t target);  // indirect call / tail call through the function table
+// The function nx::call would run, to be called with `c` at once (what the runtime notes of a host function is noted).
+Fn target_of(CPU& c, uint64_t target);
+// A function another module or the host has: the place the loader linked it in, and what was found there at the first call.
+struct Import {
+    uint64_t slot;
+    Fn fn = nullptr;             // a function of a module; null: not asked for yet, or the host's
+    const void* host = nullptr;  // the host's (the runtime's own record)
+};
+Fn import_of(CPU& c, Import& import);
 [[noreturn]] void unimpl(CPU& c, uint64_t pc, const char* what);
 void svc(CPU& c, uint32_t imm, uint64_t pc);
 uint64_t mrs(CPU& c, uint32_t sysreg);
@@ -118,6 +130,17 @@ struct JmpState {
 #define NX_RESTRICT __restrict
 #endif
 
+// An indirect call as the generated code makes it with --own-jumps: the look-up is the runtime's, the jump is the
+// caller's own. Processors foresee where a jump goes by its place, and from one place in nx::call they all looked alike.
+NX_INLINE void call_at(CPU& c, uint64_t target) { return target_of(c, target)(c); }
+
+// A call of an imported function (--bound-imports): looked up once.
+NX_INLINE void call_import(CPU& c, Import& import) {
+    Fn fn = __atomic_load_n(&import.fn, __ATOMIC_ACQUIRE);
+    if (!fn) fn = import_of(c, import);
+    return fn(c);
+}
+
 // An indirect call (blr, br, vtable calls) as the generated code makes it with --inline-dispatch: the first
 // module's table looked up in place, the runtime's nx::call for everything else (other modules, host functions).
 NX_INLINE void call_inline(CPU& c, uint64_t target) {
@@ -146,20 +169,22 @@ NX_INLINE void st(uint64_t a, T v) {
     std::memcpy(reinterpret_cast<void*>(a), &v, sizeof(T));
 }
 
+// LDAR / STLR. AArch64 keeps a store-release before a later load-acquire (C++'s acquire and release don't: x86 may
+// let the load pass the store, and arm64 hosts with RCPC would get LDAPR), so both are sequentially consistent.
 template <typename T>
 NX_INLINE T ld_acq(uint64_t a) {
-    return __atomic_load_n(reinterpret_cast<T*>(a), __ATOMIC_ACQUIRE);
+    return __atomic_load_n(reinterpret_cast<T*>(a), __ATOMIC_SEQ_CST);
 }
 
 template <typename T>
 NX_INLINE void st_rel(uint64_t a, T v) {
-    __atomic_store_n(reinterpret_cast<T*>(a), v, __ATOMIC_RELEASE);
+    __atomic_store_n(reinterpret_cast<T*>(a), v, __ATOMIC_SEQ_CST);
 }
 
 // Exclusive monitor: LDXR remembers (address, value); STXR succeeds if memory still holds that value.
 template <typename T>
 NX_INLINE T ldxr(CPU& c, uint64_t a) {
-    T v = __atomic_load_n(reinterpret_cast<T*>(a), __ATOMIC_ACQUIRE);
+    T v = __atomic_load_n(reinterpret_cast<T*>(a), __ATOMIC_SEQ_CST);
     c.excl_addr = a;
     c.excl_val = v;
     return v;
@@ -186,7 +211,7 @@ NX_INLINE void ldxp(CPU& c, uint64_t a, T& lo, T& hi) {
         uint64_t v = ldxr<uint64_t>(c, a);
         lo = T(v), hi = T(v >> 32);
     } else {
-        uint128 v = __atomic_load_n(reinterpret_cast<uint128*>(a), __ATOMIC_ACQUIRE);
+        uint128 v = __atomic_load_n(reinterpret_cast<uint128*>(a), __ATOMIC_SEQ_CST);
         c.excl_addr = a;
         c.excl_val = uint64_t(v), c.excl_val_hi = uint64_t(v >> 64);
         lo = T(v), hi = T(v >> 64);
@@ -221,6 +246,20 @@ NX_INLINE T amo_minmax(T* p, T v) {
 }
 
 NX_INLINE void barrier() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+
+// YIELD and WFE: a loop that waits for another thread. The host's own hint, which also makes the compiler read memory
+// again each time round (a loop of plain loads would otherwise be free to look once).
+NX_INLINE void relax() {
+#if defined(_MSC_VER)
+    _ReadWriteBarrier();
+#elif defined(__x86_64__)
+    __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    __asm__ __volatile__("" ::: "memory");
+#endif
+}
 
 // ---- flags ----------------------------------------------------------------------------------------------------
 // The flag helpers take the CPU, or a function's own nx::Flags when the lifter keeps NZCV in a local (--flags-locals):
@@ -301,13 +340,36 @@ NX_INLINE uint16_t bswap(uint16_t v) { return __builtin_bswap16(v); }
 NX_INLINE uint32_t bswap(uint32_t v) { return __builtin_bswap32(v); }
 NX_INLINE uint64_t bswap(uint64_t v) { return __builtin_bswap64(v); }
 
-// CRC32 / CRC32C (reflected polynomials), `size` bytes of `data` into `acc`.
-template <int size>
-inline uint32_t crc32(uint32_t acc, uint64_t data, uint32_t poly) {
-    for (int k = 0; k < size * 8; k++) {
-        uint32_t bit = (acc ^ uint32_t(data >> k)) & 1;
-        acc = (acc >> 1) ^ (bit ? poly : 0);
+// CRC32 / CRC32C (reflected polynomials), `size` bytes of `data` into `acc`, a byte at a time from a table.
+template <uint32_t poly>
+struct CrcTable {
+    uint32_t of[256];
+    constexpr CrcTable() : of{} {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t v = i;
+            for (int k = 0; k < 8; k++) v = (v >> 1) ^ (v & 1 ? poly : 0);
+            of[i] = v;
+        }
     }
+};
+template <uint32_t poly>
+inline constexpr CrcTable<poly> crc_table{};
+template <int size, uint32_t poly>
+inline uint32_t crc32(uint32_t acc, uint64_t data) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && defined(__clang__)
+    if constexpr (poly == 0xEDB88320u) {
+        if constexpr (size == 8) return __builtin_arm_crc32d(acc, data);
+        else if constexpr (size == 4) return __builtin_arm_crc32w(acc, uint32_t(data));
+        else if constexpr (size == 2) return __builtin_arm_crc32h(acc, uint16_t(data));
+        else return __builtin_arm_crc32b(acc, uint8_t(data));
+    } else if constexpr (poly == 0x82F63B78u) {
+        if constexpr (size == 8) return __builtin_arm_crc32cd(acc, data);
+        else if constexpr (size == 4) return __builtin_arm_crc32cw(acc, uint32_t(data));
+        else if constexpr (size == 2) return __builtin_arm_crc32ch(acc, uint16_t(data));
+        else return __builtin_arm_crc32cb(acc, uint8_t(data));
+    }
+#endif
+    for (int k = 0; k < size; k++) acc = (acc >> 8) ^ crc_table<poly>.of[(acc ^ uint32_t(data >> (k * 8))) & 0xFF];
     return acc;
 }
 
@@ -373,7 +435,7 @@ inline float f16_to_f32(uint16_t h) {
             bits = s | (e << 23) | ((m & 0x3FF) << 13);
         }
     } else if (e == 31) {
-        bits = s | 0x7F800000u | (m << 13);
+        bits = s | 0x7F800000u | (m ? 0x00400000u | (m << 13) : 0);  // (a signalling NaN comes out quiet)
     } else {
         bits = s | ((e + 127 - 15) << 23) | (m << 13);
     }
@@ -400,13 +462,60 @@ inline uint16_t f32_to_f16(float f) {
     return uint16_t(s | r);
 }
 
+// Out of line where they are the rare path, so the common one stays small at each of the many call sites.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define NX_COLD __declspec(noinline)
+#else
+#define NX_COLD __attribute__((noinline, cold))
+#endif
+
 // Float -> integer with AArch64 saturation (NaN -> 0). Rounding already applied by the caller.
 template <typename I, typename F>
-NX_INLINE I fcvt_sat(F v) {
+NX_INLINE I fcvt_sat_any(F v) {
     if (std::isnan(v)) return 0;
     if (v <= F(std::numeric_limits<I>::min())) return std::numeric_limits<I>::min();
     if (v >= F(std::numeric_limits<I>::max())) return std::numeric_limits<I>::max();
     return I(v);
+}
+template <typename I, typename F>
+NX_COLD I fcvt_sat_cold(F v) { return fcvt_sat_any<I>(v); }
+
+template <typename I, typename F>
+NX_INLINE I fcvt_sat(F v) {
+#if defined(__aarch64__) && !defined(_MSC_VER)
+    // The host's own instruction, which saturates the same way. (A float widens to double exactly.)
+    if constexpr (sizeof(I) == 8) {
+        if constexpr (std::is_signed_v<I>) return I(vcvtd_s64_f64(double(v)));
+        else return I(vcvtd_u64_f64(double(v)));
+    } else if constexpr (sizeof(I) == 4 && sizeof(F) == 4) {
+        if constexpr (std::is_signed_v<I>) return I(vcvts_s32_f32(v));
+        else return I(vcvts_u32_f32(v));
+    } else {
+        return fcvt_sat_any<I>(v);
+    }
+#elif defined(__x86_64__) && !defined(_MSC_VER)
+    // CVTTSS2SI / CVTTSD2SI give the lowest integer for whatever does not fit: only then the cases are told apart.
+    if constexpr (sizeof(I) == 4 && std::is_signed_v<I>) {
+        int32_t r;
+        if constexpr (sizeof(F) == 4) r = _mm_cvttss_si32(_mm_set_ss(v));
+        else r = _mm_cvttsd_si32(_mm_set_sd(v));
+        if (r != std::numeric_limits<int32_t>::min()) [[likely]] return I(r);
+    } else {
+        long long r;
+        if constexpr (sizeof(F) == 4) r = _mm_cvttss_si64(_mm_set_ss(v));
+        else r = _mm_cvttsd_si64(_mm_set_sd(v));
+        if constexpr (sizeof(I) == 4) {
+            if (r >= 0 && r <= 0xFFFFFFFFll) [[likely]] return I(r);
+        } else if constexpr (std::is_signed_v<I>) {
+            if (r != std::numeric_limits<long long>::min()) [[likely]] return I(r);
+        } else {
+            if (r >= 0) [[likely]] return I(r);
+        }
+    }
+    return fcvt_sat_cold<I>(v);
+#else
+    return fcvt_sat_any<I>(v);
+#endif
 }
 
 template <typename F>
@@ -430,45 +539,54 @@ NX_INLINE F quiet(F v) {
         return std::bit_cast<F>(std::bit_cast<uint64_t>(v) | 0x0008000000000000ull);
 }
 
-// FMAXNM/FMINNM: a quiet NaN is a missing value, a signaling NaN propagates (quieted); +0 > -0.
-template <typename F>
-NX_INLINE F fmaxnm(F a, F b) {
-    if (is_snan(a)) return quiet(a);
-    if (is_snan(b)) return quiet(b);
-    if (std::isnan(a)) return std::isnan(b) ? a : b;
-    if (std::isnan(b)) return a;
-    if (a == 0 && b == 0) return std::signbit(a) ? b : a;
-    return a > b ? a : b;
-}
-template <typename F>
-NX_INLINE F fminnm(F a, F b) {
-    if (is_snan(a)) return quiet(a);
-    if (is_snan(b)) return quiet(b);
-    if (std::isnan(a)) return std::isnan(b) ? a : b;
-    if (std::isnan(b)) return a;
-    if (a == 0 && b == 0) return std::signbit(a) ? a : b;
-    return a < b ? a : b;
-}
 // The NaN an operation on two operands returns (FPProcessNaNs, FPCR.DN = 0): the first signalling NaN quieted, else
 // the first quiet NaN. Only called when one of them is a NaN.
 template <typename F>
-NX_INLINE F nan2(F a, F b) {
+NX_COLD F nan2(F a, F b) {
     if (is_snan(a)) return quiet(a);
     if (is_snan(b)) return quiet(b);
     return std::isnan(a) ? a : b;
 }
+// FMAXNM/FMINNM: a quiet NaN is a missing value, a signalling NaN propagates (quieted).
+template <typename F>
+NX_COLD F number2(F a, F b) {
+    if (is_snan(a)) return quiet(a);
+    if (is_snan(b)) return quiet(b);
+    return std::isnan(a) && !std::isnan(b) ? b : a;
+}
+
+// The greater and the lesser of two numbers, +0 above -0. Both orders of the compare give the same bits but for two
+// zeros, whose sign bits the AND (the OR) settles: no branch on the values.
+template <typename F>
+NX_INLINE F greater(F a, F b) {
+    using U = std::conditional_t<sizeof(F) == 4, uint32_t, uint64_t>;
+    return std::bit_cast<F>(U(std::bit_cast<U>(a > b ? a : b) & std::bit_cast<U>(b > a ? b : a)));
+}
+template <typename F>
+NX_INLINE F lesser(F a, F b) {
+    using U = std::conditional_t<sizeof(F) == 4, uint32_t, uint64_t>;
+    return std::bit_cast<F>(U(std::bit_cast<U>(a < b ? a : b) | std::bit_cast<U>(b < a ? b : a)));
+}
 
 template <typename F>
+NX_INLINE F fmaxnm(F a, F b) {
+    if (a != a || b != b) [[unlikely]] return number2(a, b);
+    return greater(a, b);
+}
+template <typename F>
+NX_INLINE F fminnm(F a, F b) {
+    if (a != a || b != b) [[unlikely]] return number2(a, b);
+    return lesser(a, b);
+}
+template <typename F>
 NX_INLINE F fmax_(F a, F b) {
-    if (std::isnan(a) || std::isnan(b)) return nan2(a, b);
-    if (a == 0 && b == 0) return std::signbit(a) ? b : a;
-    return a > b ? a : b;
+    if (a != a || b != b) [[unlikely]] return nan2(a, b);
+    return greater(a, b);
 }
 template <typename F>
 NX_INLINE F fmin_(F a, F b) {
-    if (std::isnan(a) || std::isnan(b)) return nan2(a, b);
-    if (a == 0 && b == 0) return std::signbit(a) ? a : b;
-    return a < b ? a : b;
+    if (a != a || b != b) [[unlikely]] return nan2(a, b);
+    return lesser(a, b);
 }
 
 // Fused multiply-add as the generated code calls it (--fast-fp). Hosts with the instruction (arm64, x86 built with
@@ -507,6 +625,11 @@ NX_INLINE float fma(float x, float y, float z) {
 // FRSQRTS/FRECPS: (0 * inf) gives the exact step result instead of NaN.
 template <typename F>
 inline F frsqrts(F a, F b) {
+#if defined(__aarch64__) && !defined(_MSC_VER)
+    // The host's own instruction: the architecture lays its result down to the bit.
+    if constexpr (sizeof(F) == 4) return vrsqrtss_f32(a, b);
+    else return vrsqrtsd_f64(a, b);
+#else
     if ((std::isinf(a) && b == 0) || (a == 0 && std::isinf(b))) return F(1.5);
     // Fused on hardware, (3 - a * b) / 2 rounded once. Halving a normal operand is exact, so fold the / 2 into it
     // and the fma rounds once without overflowing in between.
@@ -514,29 +637,42 @@ inline F frsqrts(F a, F b) {
     if (std::fabs(a) >= lim) return nx::fma(-(a * F(0.5)), b, F(1.5));
     if (std::fabs(b) >= lim) return nx::fma(-a, b * F(0.5), F(1.5));
     return nx::fma(-a, b, F(3)) / F(2);
+#endif
 }
 
 template <typename F>
 inline F frecps(F a, F b) {
+#if defined(__aarch64__) && !defined(_MSC_VER)
+    // The host's own instruction: the architecture lays its result down to the bit.
+    if constexpr (sizeof(F) == 4) return vrecpss_f32(a, b);
+    else return vrecpsd_f64(a, b);
+#else
     if ((std::isinf(a) && b == 0) || (a == 0 && std::isinf(b))) return F(2);
     return nx::fma(-a, b, F(2));  // fused on hardware
+#endif
 }
 
 // FRECPE / FRSQRTE: the architecture's 8-bit estimates (RecipEstimate, RecipSqrtEstimate; FPCR = 0), not 1 / x. The
 // game refines them with FRECPS / FRSQRTS steps, whose result depends on where they start.
 namespace estimate_detail {
 // 1 / x for x = 0.5 + i / 512 (i < 256), as the 8 fraction bits of a result in [1, 2).
-inline constexpr std::array<uint8_t, 256> recip = [] {
-    std::array<uint8_t, 256> t{};
+struct Recip {
+    uint8_t of[256];
+};
+struct Rsqrt {
+    uint8_t of[384];
+};
+inline constexpr Recip recip = [] {
+    Recip t{};
     for (int i = 0; i < 256; i++) {
         const int a = (256 + i) * 2 + 1, b = (1 << 19) / a;
-        t[size_t(i)] = uint8_t((b + 1) / 2);
+        t.of[i] = uint8_t((b + 1) / 2);
     }
     return t;
 }();
 // 1 / sqrt(x) for x = (128 + i) / 512 (i < 384: 0.25 <= x < 1), the same way.
-inline constexpr std::array<uint8_t, 384> rsqrt = [] {
-    std::array<uint8_t, 384> t{};
+inline constexpr Rsqrt rsqrt = [] {
+    Rsqrt t{};
     for (int i = 0; i < 384; i++) {
         int a = 128 + i;
         a = a < 256 ? a * 2 + 1 : ((a >> 1) << 1) * 2 + 2;
@@ -546,7 +682,7 @@ inline constexpr std::array<uint8_t, 384> rsqrt = [] {
             if (int64_t(a) * (mid + 1) * (mid + 1) >= (int64_t(1) << 28)) hi = mid;
             else lo = mid + 1;
         }
-        t[size_t(i)] = uint8_t((lo + 1) / 2);
+        t.of[i] = uint8_t((lo + 1) / 2);
     }
     return t;
 }();
@@ -560,6 +696,11 @@ struct Bits {
 
 template <typename F>
 inline F frecpe(F x) {
+#if defined(__aarch64__) && !defined(_MSC_VER)
+    // The host's own instruction: the architecture lays its result down to the bit.
+    if constexpr (sizeof(F) == 4) return vrecpes_f32(x);
+    else return vrecped_f64(x);
+#else
     using B = estimate_detail::Bits<F>;
     using U = typename B::U;
     const U b = std::bit_cast<U>(x), sign = b & B::SIGN, ax = b & ~B::SIGN;
@@ -574,14 +715,20 @@ inline F frecpe(F x) {
         else frac = (frac << 1) & B::FRAC;
     }
     int rexp = 2 * B::BIAS - 1 - exp;
-    U rfrac = U(estimate_detail::recip[size_t(frac >> (B::M - 8))]) << (B::M - 8);
+    U rfrac = U(estimate_detail::recip.of[size_t(frac >> (B::M - 8))]) << (B::M - 8);
     if (rexp == 0) rfrac = (U(1) << (B::M - 1)) | (rfrac >> 1);
     else if (rexp == -1) rfrac = (U(1) << (B::M - 2)) | (rfrac >> 2), rexp = 0;
     return std::bit_cast<F>(sign | (U(rexp) << B::M) | rfrac);
+#endif
 }
 
 template <typename F>
 inline F frsqrte(F x) {
+#if defined(__aarch64__) && !defined(_MSC_VER)
+    // The host's own instruction: the architecture lays its result down to the bit.
+    if constexpr (sizeof(F) == 4) return vrsqrtes_f32(x);
+    else return vrsqrted_f64(x);
+#else
     using B = estimate_detail::Bits<F>;
     using U = typename B::U;
     const U b = std::bit_cast<U>(x), ax = b & ~B::SIGN;
@@ -598,7 +745,8 @@ inline F frsqrte(F x) {
     // Scaled to 0.25 <= x < 1 keeping the exponent's parity: an even exponent gives 0.5 <= x < 1.
     const size_t idx = (exp & 1) ? size_t(frac >> (B::M - 7)) : size_t(128 + (frac >> (B::M - 8)));
     const int rexp = (3 * B::BIAS - 1 - exp) / 2;
-    return std::bit_cast<F>((U(rexp) << B::M) | (U(estimate_detail::rsqrt[idx]) << (B::M - 8)));
+    return std::bit_cast<F>((U(rexp) << B::M) | (U(estimate_detail::rsqrt.of[idx]) << (B::M - 8)));
+#endif
 }
 
 // ---- vector helpers -----------------------------------------------------------------------------------------
@@ -609,6 +757,38 @@ NX_INLINE V128 vzero() {
     return r;
 }
 
+// A scalar in the lowest lane, the others zero: what writing a B, H, S or D register leaves in the vector one.
+NX_INLINE V128 vu8(uint8_t e) {
+    V128 r = vzero();
+    r.u8[0] = e;
+    return r;
+}
+NX_INLINE V128 vu16(uint16_t e) {
+    V128 r = vzero();
+    r.u16[0] = e;
+    return r;
+}
+NX_INLINE V128 vu32(uint32_t e) {
+    V128 r = vzero();
+    r.u32[0] = e;
+    return r;
+}
+NX_INLINE V128 vu64(uint64_t e) {
+    V128 r = vzero();
+    r.u64[0] = e;
+    return r;
+}
+NX_INLINE V128 vf32(float e) {
+    V128 r = vzero();
+    r.f32[0] = e;
+    return r;
+}
+NX_INLINE V128 vf64(double e) {
+    V128 r = vzero();
+    r.f64[0] = e;
+    return r;
+}
+
 template <typename T>
 NX_INLINE T sat(int64_t v) {
     if (v < int64_t(std::numeric_limits<T>::min())) return std::numeric_limits<T>::min();
@@ -616,15 +796,35 @@ NX_INLINE T sat(int64_t v) {
     return T(v);
 }
 
+// SQADD, SQSUB, UQADD, UQSUB of one lane, any size, without a branch or a wider type (so loops of them vectorise).
+template <typename T>
+NX_INLINE T sqadd(T a, T b) {
+    using U = std::make_unsigned_t<T>;
+    constexpr int top = sizeof(T) * 8 - 1;
+    const U r = U(U(a) + U(b)), limit = U(U(a >> top) ^ U(U(~U(0)) >> 1));
+    return T(T(U(a) ^ r) & T(U(b) ^ r)) < 0 ? T(limit) : T(r);
+}
+template <typename T>
+NX_INLINE T sqsub(T a, T b) {
+    using U = std::make_unsigned_t<T>;
+    constexpr int top = sizeof(T) * 8 - 1;
+    const U r = U(U(a) - U(b)), limit = U(U(a >> top) ^ U(U(~U(0)) >> 1));
+    return T(T(U(a) ^ U(b)) & T(U(a) ^ r)) < 0 ? T(limit) : T(r);
+}
+template <typename T>
+NX_INLINE T uqadd(T a, T b) {
+    const T r = T(a + b);
+    return r < a ? T(~T(0)) : r;
+}
+template <typename T>
+NX_INLINE T uqsub(T a, T b) { return a > b ? T(a - b) : T(0); }
+
 // ---- crypto extension (AES, SHA-1, SHA-256, PMULL.1Q) ----------------------------------------------------------
 // Used by the SDK (nn::crypto, ssl, fs). Hosts with the same instructions (arm64 built with +aes/+sha2) use them;
 // everywhere else, or with NX_SOFT_CRYPTO, the ARM pseudocode below. Only instantiated by modules that need it.
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_AES) && defined(__ARM_FEATURE_SHA2) && !defined(NX_SOFT_CRYPTO)
 #define NX_HW_CRYPTO 1
-}  // namespace nx
-#include <arm_neon.h>
-namespace nx {
 inline uint8x16_t to_neon(V128 v) { return vld1q_u8(v.u8); }
 inline V128 from_neon(uint8x16_t n) { V128 v; vst1q_u8(v.u8, n); return v; }
 #endif

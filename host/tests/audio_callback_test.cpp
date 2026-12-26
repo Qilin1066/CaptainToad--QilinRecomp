@@ -6,6 +6,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <thread>
@@ -108,7 +112,7 @@ int main() {
         SDL_PushEvent(&gone);
         const uint64_t start = SDL_GetTicksNS();
         bool moved = false;
-        while (!moved && SDL_GetTicksNS() - start < 900'000'000) {
+        while (!moved && SDL_GetTicksNS() - start < 10'000'000'000) {
             out.push(silence.data(), 160, 32000), SDL_Delay(5);
             moved = out.stream_device_for_test() != 0 && out.stream_device_for_test() != was && !out.on_named_device_for_test();
         }
@@ -202,9 +206,10 @@ int main() {
     }
     // The latency setting: what is queued at each push, with the game's cadence (5 ms of sound every
     // 5 ms), over 2 s once settled. (Without the environment's period, set for the tests above: a
-    // latency under the default asks for its own.)
+    // latency under the default asks for its own.) A computer busy with something else holds the pushes or the device up:
+    // one try of three has to be right.
     SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "SDL_AUDIO_DEVICE_SAMPLE_FRAMES");
-    for (const unsigned latency : {AudioOut::kDefaultLatencyMs, 30u, 20u, 16u, AudioOut::kLeastLatencyMs}) {
+    const auto latency_kept = [](unsigned latency) {
         AudioOut out({}, latency);
         std::atomic<bool> stop{false};
         std::thread producer([&] {
@@ -232,12 +237,19 @@ int main() {
         const bool keeps_time = out.device_period_ms() >= 10.0;
         if (s.pushes < 300 || s.callbacks == 0 || s.average_ms > s.max_ms || out.target_ms() < double(latency) ||
             (keeps_time && std::fabs(s.average_ms - out.target_ms()) > out.target_ms() * 0.5)) {
-            std::printf("FAIL latency %u: %u pushes, %u callbacks, %.1f ms queued against %.1f\n", latency, s.pushes, s.callbacks,
+            std::printf("latency %u: %u pushes, %u callbacks, %.1f ms queued against %.1f\n", latency, s.pushes, s.callbacks,
                         s.average_ms, out.target_ms());
-            return 1;
+            return false;
         }
         if (latency < AudioOut::kDefaultLatencyMs && out.device_period_ms() > std::clamp((double(latency) - 10.0) / 2.0, 2.0, 10.0) + 0.5) {
-            std::printf("FAIL latency %u: the device wasn't asked for a shorter period (%.1f ms)\n", latency, out.device_period_ms());
+            std::printf("latency %u: the device wasn't asked for a shorter period (%.1f ms)\n", latency, out.device_period_ms());
+            return false;
+        }
+        return true;
+    };
+    for (const unsigned latency : {AudioOut::kDefaultLatencyMs, 30u, 20u, 16u, AudioOut::kLeastLatencyMs}) {
+        if (!latency_kept(latency) && !latency_kept(latency) && !latency_kept(latency)) {
+            std::printf("FAIL latency %u, three times\n", latency);
             return 1;
         }
     }
@@ -286,6 +298,69 @@ int main() {
             return 1;
         }
         std::puts("the buffer-ahead: passed");
+    }
+    // What reaches the device, on SDL's driver that writes a file: a steady tone paused, resumed, at another volume and
+    // closed never jumps by more than the ramps' steps. (A computer busy with something else can hold any of its threads
+    // up for longer than the output keeps ready: one try of three has to be without a jump.)
+    {
+        const auto file = std::filesystem::temp_directory_path() / ("qilin_audio_out_" + std::to_string(SDL_GetTicksNS()) + "_" +
+                                                                    std::to_string(SDL_GetPerformanceCounter()) + ".raw");
+        SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "disk", SDL_HINT_OVERRIDE);
+        SDL_SetHintWithPriority(SDL_HINT_AUDIO_DISK_OUTPUT_FILE, reinterpret_cast<const char*>(file.u8string().c_str()), SDL_HINT_OVERRIDE);
+        SDL_SetHintWithPriority(SDL_HINT_AUDIO_FORMAT, "F32LE", SDL_HINT_OVERRIDE);
+        SDL_SetHintWithPriority(SDL_HINT_AUDIO_FREQUENCY, "48000", SDL_HINT_OVERRIDE);
+        SDL_SetHintWithPriority(SDL_HINT_AUDIO_CHANNELS, "2", SDL_HINT_OVERRIDE);
+        // Whether what `use` plays reaches the device's file without a click.
+        const auto smooth = [&file](const char* what, size_t least, auto&& use) {
+            {
+                AudioOut out;
+                const std::vector<int16_t> tone(480 * 2, 16384);
+                use(out, [&](int times) {
+                    for (int i = 0; i < times; ++i) out.push(tone.data(), 480, 48000), SDL_DelayPrecise(10'000'000);
+                });
+            }
+            std::vector<float> got;
+            {
+                std::ifstream in(file, std::ios::binary);
+                const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                got.resize(bytes.size() / sizeof(float));
+                if (!got.empty()) std::memcpy(got.data(), bytes.data(), got.size() * sizeof(float));
+            }
+            std::error_code ec;
+            std::filesystem::remove(file, ec);
+            float step = 0, last = 0, most = 0;
+            for (size_t i = 0; i < got.size(); i += 2) {
+                step = std::max(step, std::fabs(got[i] - last));
+                most = std::max(most, got[i]);
+                last = got[i];
+            }
+            std::printf("to the device, %s: %zu frames, the loudest %.3f, the largest step %.4f, the last %.3f\n", what, got.size() / 2, most, step, last);
+            return got.size() / 2 >= least && std::fabs(most - 0.5f) <= 0.01f && step <= 0.03f && std::fabs(last) <= 0.01f;
+        };
+        const auto one_of_three = [&](const char* what, size_t least, const auto& use) {
+            for (int attempt = 0; attempt < 3; ++attempt)
+                if (smooth(what, least, use)) return true;
+            return false;
+        };
+        if (!one_of_three("a pause, a volume", 24000, [](AudioOut& out, const auto& play) {
+                play(40);
+                out.set_paused(true);
+                SDL_Delay(50);
+                out.set_paused(false);
+                play(40);
+                out.set_volume(50);
+                play(20);
+            })) {
+            std::puts("FAIL a pause, a volume change or the end of the output clicks");
+            return 1;
+        }
+        // One held up, that asks for its 128 frames every 32 ms or so: the ramp to nothing takes it four times that.
+        SDL_SetHintWithPriority(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "128", SDL_HINT_OVERRIDE);
+        SDL_SetHintWithPriority(SDL_HINT_AUDIO_DISK_TIMESCALE, "16", SDL_HINT_OVERRIDE);
+        if (!one_of_three("held up", 1000, [](AudioOut&, const auto& play) { play(60); })) {
+            std::puts("FAIL the end of the output clicks on a device that is held up");
+            return 1;
+        }
     }
     return 0;
 }

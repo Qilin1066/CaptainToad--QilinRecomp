@@ -57,6 +57,10 @@ void read_key_file(const fs::path& file, const char* what, F&& line) {
         }
     }
     std::fclose(f);
+    if (text.starts_with("\xFF\xFE") || text.starts_with("\xFE\xFF")) {  // Notepad's "Unicode": the plain letters of its UTF-16
+        text.erase(0, 2);
+        std::erase(text, '\0');
+    }
     std::string_view rest(text);
     if (rest.starts_with("\xEF\xBB\xBF")) rest.remove_prefix(3);  // Notepad's "UTF-8 with BOM": not part of the first name
     while (!rest.empty()) {
@@ -189,6 +193,11 @@ std::vector<std::pair<fs::path, std::string>> standard_folders() {
         const fs::path config = env_path("XDG_CONFIG_HOME").value_or(*home / ".config");
         for (const char* e : emulators) out.emplace_back(data / e / "keys", std::string("in ") + e + "'s keys folder");
         out.emplace_back(config / "Ryujinx" / "system", "in Ryujinx's system folder");
+        // The emulators installed as Flatpaks (a Steam Deck's Discover has no others) keep a home of their own.
+        const fs::path apps = *home / ".var" / "app";
+        out.emplace_back(apps / "org.yuzu_emu.yuzu" / "data" / "yuzu" / "keys", "in yuzu's keys folder");
+        for (const char* id : {"org.ryujinx.Ryujinx", "io.github.ryubing.Ryujinx"})
+            out.emplace_back(apps / id / "config" / "Ryujinx" / "system", "in Ryujinx's system folder");
 #endif
     }
 #endif

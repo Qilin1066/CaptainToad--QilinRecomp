@@ -12,6 +12,10 @@
 #include "nx/game/view.h"
 #include "nx/scene_capture.hpp"
 
+namespace nx {
+struct LoadedModule;
+}
+
 namespace nx::game {
 
 struct Settings {
@@ -20,7 +24,10 @@ struct Settings {
     // draw, at 30 each frame runs two steps. nx::pacing paces the vsync event and the presents at this rate.
     int frame_rate = 60;
     bool interpolate = true;  // with frame_rate > 60: cameras drawn between the last two steps
+    bool interpolate_models = false;  // with interpolate: the models' bones too, not only the cameras
     bool fast_forward = false;
+    int fast_speed = 4;       // 2 to 4 times the game's own speed
+    bool late_start = false;  // each frame begun as late as it can be (nx::pacing::LateStart). Any time.
     // Read once, when the game sets up its frame buffers (al::GameFrameworkNx::initAgl).
     float display_aspect = 0.0f;  // the window's width / height; 0: the game's 16:9
     // The picture's lines on the display (its area: picture_height x display_aspect), 0 when unknown (no window).
@@ -40,8 +47,17 @@ struct Settings {
     float mouse_counts_full = 40.0f;  // counts in one logic step that make a full stick deflection
     float camera_stick_gain = 1.0f;
     bool invert_camera_x = false, invert_camera_y = false;
+    // The card with a course's name, before a course: the game shows it for 150 frames (210 before hide-and-seek) and
+    // longer only when loading does. On: for kShortCardFrames, or as long as loading lasts. Any time.
+    bool short_course_card = false;
+    bool camera_shake = true;  // off: the picture doesn't shake with a blow or a fall. Any time.
+    float music_gain = 1.0f, effects_gain = 1.0f;  // 0 to 1, on the game's own levels. Any time.
 };
 void set_settings(const Settings& s);  // any thread, any time
+void set_scene_share(float share);     // the 3D scene drawn smaller by this (view.h: SceneShare), 1: as it is
+void set_fast_forward(bool on);        // that one alone (a key held)
+// The HUD and every other layout of the screen's shape not drawn while on (a key held, for a picture without them).
+void hide_hud(bool on);  // any thread
 Settings settings();
 
 struct InstallReport {
@@ -50,10 +66,24 @@ struct InstallReport {
     int missing = 0;                       // symbol not found
     int moved = 0;                         // symbol somewhere other than the table says: left alone
 };
+inline constexpr int32_t kShortCardFrames = 30, kCourseCardFrames = 210;
 // Monotonic nanoseconds; steady_clock unless a test gives its own.
 using Clock = uint64_t (*)();
 InstallReport install_hooks(Clock clock = nullptr);
+// Part of it: Settings::short_course_card's place in main 1.3.0. False: main isn't as expected there, nothing is changed.
+bool install_course_card(const LoadedModule& main);
+// What a player can choose that rests on the game's own functions being taken over. In another build of the game, or where
+// one of its functions isn't where the table says, that choice does nothing: the menu says so (nx/settings/needs.hpp: which
+// setting needs which of these).
+enum class Option : uint8_t { frame_rate, interpolation, models, hud, view, shadows, camera, resolution, scene_size, scene_capture, hide_hud, sound,
+                              course_card, camera_shake, photo,
+                              count };
+bool option_works(Option o);  // any thread; before install_hooks: true
 void set_scene_capture(SceneCaptureFn capture);  // set on the game thread before boot
+// From now on this thread's viewports and scissors are made `scale` as large and moved `side` pixels to the right (1, 0:
+// as they are).
+using ViewportFitFn = void (*)(float scale, float side);
+void set_viewport_fit(ViewportFitFn fit);  // set before boot
 
 // Mouse motion in counts (the platform layer's relative motion), taken by the next logic step.
 void add_mouse_motion(float dx, float dy);
@@ -62,6 +92,13 @@ void clear_mouse_motion();
 // Park the game at its next frame boundary until the host releases it.
 void pause_frames(bool pause);
 bool frames_parked();
+
+// Photo mode: the game stands still, drawn on without its layouts, and the player moves the scene's camera. The frames go
+// the way of those between two steps (a frame that only draws). It ends by itself where there is no scene to look at, and
+// in the goggles, whose picture turns with the head. What the game had left out as outside its own picture stays out.
+void set_photo(bool on);  // any thread; on: from the game's own camera
+bool photo();
+void photo_input(const PhotoInput& in);  // held until the next call
 
 // The game's own pointer when docked (DrcAssistDirector's gyro cursor; kp::isGyroCursorAlwaysOn, a flag the game
 // sets to 1 and never changes, has it on screen all the time): shown while the player points (the platform layer

@@ -21,6 +21,8 @@
 #include <system_error>
 #include <utility>
 
+#include "nx/settings/menu_text.hpp"
+#include "qilin/fill.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/text.hpp"
@@ -52,6 +54,8 @@ constexpr const char* kFrameCaps[] = {"30", "60", "120", "144", "240", "unlocked
 constexpr int kFrameRates[] = {30, 60, 120, 144, 240, kUnlockedFps};
 constexpr const char* kAspects[] = {"16:9", "16:10", "21:9", "32:9", "auto"};
 constexpr const char* kAntiAliasing[] = {"off", "fxaa", "smaa"};
+constexpr const char* kTouchPads[] = {"auto", "on", "off"};
+constexpr const char* kColourAids[] = {"off", "red", "green", "blue"};
 constexpr float kAspectRatios[] = {16.0f / 9.0f, 16.0f / 10.0f, 21.0f / 9.0f, 32.0f / 9.0f, 0.0f};
 
 bool frame_cap_from(const std::string& v, FrameCap& out) {
@@ -141,12 +145,26 @@ void default_controls(Settings& s, bool by_label, const std::array<host::FaceLab
     s.controls[kCtlCameraLeft] = {key("Left")};
     s.controls[kCtlCameraRight] = {key("Right")};
     s.controls[kCtlRecentre] = {key("T")};
+    s.controls[kCtlSettings] = {};
+    s.controls[kCtlScreenshot] = {pad(host::kPadMisc)};  // (the Capture or Share button; F9 and F12 are always there)
+    for (const Control c : {kCtlFastForward, kCtlHideHud, kCtlVolumeDown, kCtlVolumeUp, kCtlMute}) s.controls[c] = {};
 }
 
 Settings default_settings() {
     Settings s;
     default_controls(s);
     return s;
+}
+
+void one_hand_controls(Settings& s, bool left) {
+    default_controls(s);
+    s.swap_sticks = !left;  // (the right hand's stick walks)
+    s.camera_button = left ? kCtlZL : kCtlZR;
+    if (!left) return;  // (the rest is under the right hand already)
+    // The D-pad's buttons are the face buttons, by place; the stick chooses in lists as the D-pad does.
+    for (const auto& [control, button] : {std::pair{kCtlX, host::kPadUp}, {kCtlY, host::kPadLeft}, {kCtlA, host::kPadRight},
+                                          {kCtlB, host::kPadDown}, {kCtlPlus, host::kPadBack}})
+        assign_control_input(s, control, pad(button));
 }
 
 Control assign_control_input(Settings& s, Control control, Binding input) {
@@ -202,7 +220,9 @@ PictureArea picture_area_of(const Settings& s, unsigned width, unsigned height) 
     if (!width || !height) return a;
     const double window = double(width) / height;
     double aspect = display_aspect_of(s, static_cast<float>(window));
-    if (!(aspect > 0.0)) aspect = 16.0 / 9.0;  // the game's own (16:10 draws 16:9 too)
+    // The game's own; a window narrower than that (4:3, 16:10) shows 16:9 too, with bars.
+    constexpr double kOwn = 16.0 / 9.0;
+    if (!(aspect > 0.0) || (s.scaling != host::Scaling::stretch && aspect <= kOwn * 1.01)) aspect = kOwn;
     a.width = width;
     a.height = height;
     if (std::fabs(aspect / window - 1.0) >= 0.001) {
@@ -222,11 +242,16 @@ host::Picture picture_of(const Settings& s) {
     host::Picture p;
     p.scaling = s.scaling;
     p.smooth = s.smooth;
-    p.smaa = s.anti_aliasing == AntiAliasing::smaa;  // (FXAA, aa_ui, anisotropy, area downscale: the post layer's)
+    p.smaa = s.anti_aliasing == AntiAliasing::smaa;  // (FXAA, anisotropy, area downscale: the post layer's)
     p.look = s.look;
     p.scanlines = float(s.scanlines) / 100.0f;
     p.mask = float(s.mask) / 100.0f;
     p.crt_lines = kCrtLines;
+    p.brightness = (float(s.brightness) - 100.0f) / 100.0f;
+    p.contrast = float(s.contrast) / 100.0f;
+    p.gamma = float(s.gamma) / 100.0f;
+    p.saturation = float(s.saturation) / 100.0f;
+    p.colour_aid = s.colour_aid;
     p.fsr = s.fsr;
     p.sharpness = float(s.sharpness) / 100.0f;
     p.vsync = s.vsync;
@@ -289,7 +314,28 @@ std::string_view readable_text(const std::string& raw, std::string& text, bool& 
     return raw;
 }
 
-// Every line; a bad one stops it, or with keep_going is said and skipped (the rest still read).
+// The section a setting belongs to; empty for a name no section has, or more than one.
+const std::string& home_of(const std::string& name) {
+    static const std::map<std::string, std::string> homes = [] {
+        std::map<std::string, std::string> found;
+        const std::string text = settings_text(default_settings());
+        std::string section;
+        for (std::string_view rest = text; !rest.empty();) {
+            const std::string_view line = qilin::rt::take_line(rest);
+            if (line.starts_with('[')) section = line.substr(1, line.find(']') - 1);
+            else if (const size_t eq = line.find(" ="); !section.empty() && !line.starts_with('#') && eq != line.npos)
+                if (const auto [at, first] = found.emplace(line.substr(0, eq), section); !first) at->second.clear();
+        }
+        return found;
+    }();
+    static const std::string none;
+    const auto at = homes.find(name);
+    return at == homes.end() ? none : at->second;
+}
+
+// Every line; a bad one stops it, or with keep_going is said and skipped (the rest still read). Then a setting under
+// another section's heading, a misspelt one or none (a heading deleted or mistyped by hand) counts where it belongs,
+// unless it stands there too.
 bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>& errors,
                  std::vector<std::string>* notes, bool keep_going, int* version_out = nullptr,
                  const Settings* base = nullptr) {
@@ -304,20 +350,22 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
     }
     std::string section;
     std::set<std::string> seen;
+    std::set<std::string> moved;  // (of these, read from the wrong section)
     int version = 1;  // without a version line: the first format
     // Version 1's smaa (true: SMAA), taken where the file doesn't say anti_aliasing itself.
     int legacy_smaa = -1;
     for (std::size_t n = 1; !text.empty(); ++n) {
         std::string line(qilin::rt::take_line(text));
-        if (section == "?" && !trim(line).starts_with('[')) continue;
+        if (section == "?" && !trim(line).starts_with('[') && version > kFormatVersion) continue;
         bool section_kept = false;
         auto new_key = seen.end();
+        std::string moved_key;
         const auto one = [&]() -> bool {
             const auto fail = [&](const std::string& why) {
                 errors.push_back("line " + std::to_string(n) + ": " + why);
                 return false;
             };
-            if (line.find('\0') != std::string::npos) return fail("a setting contains a NUL character");
+            if (line.find('\0') != std::string::npos) return section == "?" || fail("a setting contains a NUL character");
             // A # starts a comment, except inside a value written in double quotes (a display can be called
             // "Monitor #2"); there, "" is a quote.
             std::string value;
@@ -327,13 +375,13 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (!rest.empty() && rest.front() == '"') {
                     size_t at = 1;
                     for (;; ++at) {
-                        if (at >= rest.size()) return fail("a value that opens with a quote needs its closing quote");
+                        if (at >= rest.size()) return section == "?" || fail("a value that opens with a quote needs its closing quote");
                         if (rest[at] != '"') value += rest[at];
                         else if (at + 1 < rest.size() && rest[at + 1] == '"') value += '"', ++at;
                         else break;
                     }
                     const std::string after = trim(rest.substr(at + 1));
-                    if (!after.empty() && after.front() != '#') return fail("unexpected text after the closing quote");
+                    if (!after.empty() && after.front() != '#') return section == "?" || fail("unexpected text after the closing quote");
                 } else {
                     value = trim(rest.substr(0, rest.find('#')));
                 }
@@ -366,10 +414,14 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 return true;
             }
             const size_t eq = line.find('=');
-            if (eq == std::string::npos) return fail("expected name = value");
+            if (eq == std::string::npos) return section == "?" || fail("expected name = value");
             const std::string name = lower(trim(line.substr(0, eq)));
             const std::string v = lower(value);
-            if (section.empty()) {
+            std::string in = section;
+            if (keep_going && version <= kFormatVersion)
+                if (const std::string& home = home_of(name); !home.empty()) in = home;
+            if (in == "?") return true;  // (what follows a section that isn't one, said already)
+            if (in.empty()) {
                 if (name != "version") return fail("'" + name + "' comes before any [section]");
                 if (seen.contains("version")) return fail("'version' is set twice");
                 const auto x = qilin::rt::parse_integer<int>(v);
@@ -382,9 +434,15 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                                      std::to_string(kFormatVersion) + "): what this build doesn't know is skipped");
                 return true;
             }
-            const auto [key, inserted] = seen.insert(section + "." + name);
-            if (!inserted) return fail("'" + name + "' is set twice");
-            new_key = key;
+            if (in != section) {
+                if (seen.contains(in + "." + name)) return true;  // (it stands where it belongs)
+                if (!moved.insert(in + "." + name).second) return true;
+                moved_key = in + "." + name;
+            } else {
+                const auto [key, inserted] = seen.insert(in + "." + name);
+                if (!inserted) return fail("'" + name + "' is set twice" + (keep_going ? ": the first one counts" : ""));
+                new_key = key;
+            }
             bool ok = true;
             const auto boolean = [&](bool& to) {
                 // (as written, true or false; by hand, also any case and on/off, yes/no, 1/0)
@@ -392,9 +450,11 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 else ok = false;
                 return ok ? true : fail(name + " is true or false");
             };
-            const auto number = [&](unsigned& to, unsigned lo, unsigned hi, bool percent = false) {
+            // (With its unit too, as a player writes it: "80%", "80 %", "40 ms".)
+            const auto number = [&](unsigned& to, unsigned lo, unsigned hi, std::string_view unit = "%") {
                 auto digits = std::string_view(v);
-                if (percent && digits.ends_with('%')) digits.remove_suffix(1);
+                if (!unit.empty() && digits.ends_with(unit)) digits.remove_suffix(unit.size());
+                while (digits.ends_with(' ')) digits.remove_suffix(1);
                 const auto x = digits_only(digits, 4);
                 if (!x || *x < lo || *x > hi)
                     return fail(name + " is a whole number from " + std::to_string(lo) + " to " + std::to_string(hi));
@@ -407,9 +467,9 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                     if (notes) notes->push_back("line " + std::to_string(n) + ": '" + name + "' is a newer build's: skipped");
                     return true;
                 }
-                return fail("[" + section + "] has no '" + name + "' (" + known + ")");
+                return fail("[" + in + "] has no '" + name + "' (" + known + ")");
             };
-            if (section == "display") {
+            if (in == "display") {
                 if (name == "fullscreen") return boolean(s.fullscreen);
                 if (name == "pause_unfocused") return boolean(s.pause_unfocused);
                 if (name == "pause_on_disconnect") return boolean(s.pause_on_disconnect);
@@ -418,7 +478,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                     const bool width = name == "window_width";
                     unsigned& to = width ? s.window_width : s.window_height;
                     if (v == "0") return to = 0, true;
-                    return number(to, width ? 320 : 180, 9999);
+                    return number(to, width ? 320 : 180, 9999, "");
                 }
                 if (name == "window_x" || name == "window_y") {
                     int& to = name == "window_x" ? s.window_x : s.window_y;
@@ -440,9 +500,10 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                     if (!scale_from(v, s.internal_scale)) return fail("internal_scale is " + scales_list());
                     return true;
                 }
+                if (name == "adaptive_resolution") return boolean(s.adaptive_resolution);
                 if (name == "draw_distance") {
                     unsigned distance = 0;
-                    if (!number(distance, 1, 16)) return false;
+                    if (!number(distance, 1, 16, "x")) return false;
                     if (distance & (distance - 1)) return fail("draw_distance is 1, 2, 4, 8 or 16");
                     s.draw_distance = distance;
                     return true;
@@ -467,6 +528,7 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                     return true;
                 }
                 if (name == "interpolate") return boolean(s.interpolate);
+                if (name == "interpolate_models") return boolean(s.interpolate_models);
                 if (name == "scaling") {
                     if (v == "integer") s.scaling = host::Scaling::integer;
                     else if (v == "fit") s.scaling = host::Scaling::fit;
@@ -483,6 +545,17 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 }
                 if (name == "scanlines") return number(s.scanlines, 0, 100);
                 if (name == "mask") return number(s.mask, 0, 100);
+                if (name == "brightness") return number(s.brightness, 50, 150);
+                if (name == "contrast") return number(s.contrast, 50, 150);
+                if (name == "gamma") return number(s.gamma, 50, 200);
+                if (name == "saturation") return number(s.saturation, 0, 200);
+                if (name == "colour_aid") {
+                    unsigned pick = 0;
+                    while (pick < std::size(kColourAids) && v != kColourAids[pick]) ++pick;
+                    if (pick == std::size(kColourAids)) return fail("colour_aid is off, red, green or blue");
+                    s.colour_aid = host::ColourAid(pick);
+                    return true;
+                }
                 if (name == "anti_aliasing") {
                     unsigned pick = 0;
                     while (pick < 3 && v != kAntiAliasing[pick]) ++pick;
@@ -496,11 +569,14 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                     legacy_smaa = on;
                     return true;
                 }
-                if (name == "aa_ui") return boolean(s.aa_ui);
+                if (name == "aa_ui") {  // (earlier builds': it never did anything, the whole picture was smoothed)
+                    bool ignored = false;
+                    return boolean(ignored);
+                }
                 if (name == "anisotropic_filtering") {
                     unsigned level = 0;  // (number's own words replaced: this setting has its own)
                     const size_t said = errors.size();
-                    const bool whole = number(level, 0, 16);
+                    const bool whole = number(level, 0, 16, "x");
                     errors.resize(said);
                     if (!whole || level == 1 || (level & (level - 1)))
                         return fail("anisotropic_filtering is 0 (the game's own), 2, 4, 8 or 16");
@@ -508,6 +584,8 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                     return true;
                 }
                 if (name == "area_downscale") return boolean(s.area_downscale);
+                if (name == "read_in_place") return boolean(s.read_in_place);
+                if (name == "one_step") return boolean(s.one_step);
                 if (name == "fsr") return boolean(s.fsr);
                 if (name == "sharpness") return number(s.sharpness, 0, 100);
                 if (name == "fsr3_mode") {
@@ -517,19 +595,26 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 if (name == "fsr3_frame_generation") return boolean(s.fsr3_frame_generation);
                 if (name == "vsync") return boolean(s.vsync);
                 if (name == "low_latency") return boolean(s.low_latency);
+                if (name == "late_start") return boolean(s.late_start);
                 if (name == "match_refresh") return boolean(s.match_refresh);
                 if (name == "variable_refresh") return boolean(s.variable_refresh);
+                if (name == "follow_display") return boolean(s.follow_display);
+                if (name == "prepare_all") return boolean(s.prepare_all);
+                if (name == "game_first") return boolean(s.game_first);
                 if (name == "gpu") return s.gpu = value, true;
                 if (name == "performance_overlay") return boolean(s.performance_overlay);
-                if (name == "menu_scale") return number(s.menu_scale, kMenuScaleMin, kMenuScaleMax, true);
+                if (name == "overlay_simple") return boolean(s.overlay_simple);
+                if (name == "camera_shake") return boolean(s.camera_shake);
+                if (name == "menu_contrast") return boolean(s.menu_contrast);
+                if (name == "menu_scale") return number(s.menu_scale, kMenuScaleMin, kMenuScaleMax);
                 return unknown("fullscreen pause_unfocused pause_on_disconnect pause_asleep window_width window_height "
-                               "window_x window_y window_maximized monitor aspect internal_scale field_of_view draw_distance hud shadow_resolution frame_rate "
-                               "interpolate scaling smooth look scanlines mask "
-                               "anti_aliasing aa_ui anisotropic_filtering area_downscale fsr sharpness fsr3_mode "
-                               "fsr3_frame_generation vsync low_latency match_refresh "
-                               "variable_refresh gpu performance_overlay menu_scale");
+                               "window_x window_y window_maximized monitor aspect internal_scale adaptive_resolution field_of_view draw_distance hud shadow_resolution frame_rate "
+                               "interpolate interpolate_models scaling smooth look scanlines mask brightness contrast gamma saturation colour_aid "
+                               "anti_aliasing anisotropic_filtering area_downscale read_in_place one_step fsr sharpness fsr3_mode "
+                               "fsr3_frame_generation vsync low_latency late_start match_refresh "
+                               "variable_refresh follow_display prepare_all game_first gpu performance_overlay overlay_simple menu_scale menu_contrast camera_shake");
             }
-            if (section == "console") {
+            if (in == "console") {
                 if (name == "mode") {
                     if (v == "docked") s.mode = Mode::docked;
                     else if (v == "handheld") s.mode = Mode::handheld;
@@ -546,10 +631,17 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                     s.language = code;
                     return true;
                 }
-                return unknown("mode language");
+                if (name == "vr_mode") return boolean(s.vr_mode);
+                if (name == "short_course_card") return boolean(s.short_course_card);
+                if (name == "mods_off") return s.mods_off = value, true;
+                if (name == "mods_order") return s.mods_order = value, true;
+                return unknown("mode vr_mode short_course_card language mods_off mods_order");
             }
-            if (section == "sound") {
+            if (in == "sound") {
                 if (name == "volume") return number(s.volume, 0, 100);
+                if (name == "muted") return boolean(s.muted);
+                if (name == "music_volume") return number(s.music_volume, 0, 100);
+                if (name == "effects_volume") return number(s.effects_volume, 0, 100);
                 if (name == "mute_unfocused") return boolean(s.mute_unfocused);
                 if (name == "channels") {
                     if (v == "stereo") s.channels = Channels::stereo;
@@ -558,8 +650,17 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                     return true;
                 }
                 if (name == "sound_device") return s.sound_device = value, true;
-                if (name == "sound_latency") return number(s.sound_latency_ms, 10, 200);
-                return unknown("volume mute_unfocused channels sound_device sound_latency");
+                if (name == "sound_latency") return number(s.sound_latency_ms, 10, 200, "ms");
+                if (name == "mono") return boolean(s.mono);
+                if (name == "balance") {
+                    const bool left = v.starts_with('-');
+                    const auto x = digits_only(left || v.starts_with('+') ? v.substr(1) : v, 3);
+                    if (!x || *x > 100) return fail("balance is -100 (left only) to 100 (right only)");
+                    s.balance = left ? -int(*x) : int(*x);
+                    return true;
+                }
+                if (name == "night_mode") return boolean(s.night_mode);
+                return unknown("volume muted music_volume effects_volume mute_unfocused mono balance night_mode channels sound_device sound_latency");
             }
             // [controls]
             if (name == "controller1") return s.controller1 = value, true;
@@ -570,7 +671,16 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             if (name == "circular_sticks") return boolean(s.circular_sticks);
             if (name == "stick_curve") return number(s.stick_curve, 50, 300);
             if (name == "swap_sticks") return boolean(s.swap_sticks);
+            if (name == "touch_controls") {
+                if (v == "auto") s.touch_controls = TouchPad::automatic;
+                else if (const auto on = qilin::rt::parse_switch(v)) s.touch_controls = *on ? TouchPad::on : TouchPad::off;
+                else return fail("touch_controls is auto, on or off");
+                return true;
+            }
+            if (name == "touch_size") return number(s.touch_size, 50, 150);
+            if (name == "touch_opacity") return number(s.touch_opacity, 10, 100);
             if (name == "rumble_strength") return number(s.rumble_strength, 0, 100);
+            if (name == "battery_warning") return boolean(s.battery_warning);
             if (name == "motion_controls") return boolean(s.motion_controls);
             if (name == "stick_motion") return boolean(s.stick_motion);
             if (name == "keyboard_player") return boolean(s.keyboard_player);
@@ -582,19 +692,29 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
                 (name == "pointer_toggle" ? s.pointer_toggle : s.pointer_touch) = c;
                 return true;
             }
+            if (name == "kept_button" || name == "camera_button") {
+                const Control c = v == "off" ? kControlCount : control_by_name(v);
+                if (v != "off" && (c == kControlCount || !is_button(c)))
+                    return fail(name + " is off or one of the controller's buttons (a b x y l r zl zr plus minus up down left right lstick rstick)");
+                (name == "kept_button" ? s.kept_button : s.camera_button) = c;
+                return true;
+            }
+            if (name == "pointer_size") return number(s.pointer_size, 100, 400);
             if (name == "pointer_speed") return number(s.pointer_speed, 10, 300);
             if (name == "mouse_gyro") return boolean(s.mouse_gyro);
-            if (name == "gyro_sensitivity") return number(s.gyro_sensitivity, 5, 100);
+            if (name == "gyro_sensitivity") return number(s.gyro_sensitivity, 5, 100, "");
             if (name == "mouse_camera") return boolean(s.mouse_camera);
             if (name == "mouse_camera_hold_middle") return boolean(s.mouse_camera_hold_middle);
             if (name == "mouse_sensitivity") return number(s.mouse_sensitivity, 10, 400);
             if (name == "camera_stick_sensitivity") return number(s.camera_stick_sensitivity, 25, 200);
             if (name == "invert_camera_x") return boolean(s.invert_camera_x);
             if (name == "invert_camera_y") return boolean(s.invert_camera_y);
+            if (name == "switch_held") return boolean(s.switch_held);
+            if (name == "fast_speed") return number(s.fast_speed, 2, 4, "x");
             const Control c = control_by_name(name);
             if (c == kControlCount)
                 return unknown("a b x y l r zl zr plus minus up down left right lstick rstick, move_..., camera_..., "
-                               "recentre, or a setting of [controls]");
+                               "recentre, settings, screenshot, fast_forward, hide_hud, volume_down, volume_up, mute, or a setting of [controls]");
             std::vector<Binding> list;  // (built aside and moved in whole: a bad item leaves the control as it was)
             for (const std::string& item : input_items(value)) {
                 if (trim(item).empty()) continue;
@@ -607,16 +727,29 @@ bool parse_lines(const std::string& raw, Settings& out, std::vector<std::string>
             s.controls[c] = std::move(list);
             return true;
         };
-        if (!one()) {
+        const bool taken = one();
+        if (taken && !moved_key.empty() && notes)
+            notes->push_back("line " + std::to_string(n) + ": read as " + moved_key + ", where it belongs");
+        if (!taken) {
             if (!keep_going) return false;
+            moved.erase(moved_key);
+            if (section == "?" && !trim(line).starts_with('[')) errors.pop_back();  // (the section was said)
             if (new_key != seen.end()) seen.erase(new_key);  // a failed value does not block a valid later line
             // (A section that isn't one: what follows it belongs to none, until the next.)
             if (trim(line).starts_with('[') && !section_kept) section = "?";
         }
     }
+    seen.merge(moved);
     if (legacy_smaa >= 0 && !seen.contains("display.anti_aliasing"))
         s.anti_aliasing = legacy_smaa ? AntiAliasing::smaa : AntiAliasing::off;
     if (version_out) *version_out = version;
+    // A file from before the screenshot control may have its default input (the Share button) on another control:
+    // that one keeps it to itself.
+    if (!seen.contains("controls.screenshot"))
+        for (unsigned c = 0; c < kControlCount; ++c)
+            for (const Binding& there : s.controls[c])
+                if (c != kCtlScreenshot)
+                    std::erase_if(s.controls[kCtlScreenshot], [&](const Binding& b) { return same_input(b, there); });
     if (s.pointer_toggle == s.pointer_touch) {
         errors.push_back("pointer_toggle and pointer_touch can't be the same button");
         if (!keep_going) return false;
@@ -658,17 +791,88 @@ void default_picture(Settings& s) {
     const Settings d = default_settings();
     s.enhanced_display = nullptr;
     s.aspect = d.aspect, s.hud = d.hud;
+    s.adaptive_resolution = d.adaptive_resolution;
     s.internal_scale = d.internal_scale, s.draw_distance = d.draw_distance, s.field_of_view = d.field_of_view;
     s.shadow_resolution = d.shadow_resolution;
-    s.frame_rate = d.frame_rate, s.interpolate = d.interpolate;
+    s.camera_shake = d.camera_shake;
+    s.frame_rate = d.frame_rate, s.interpolate = d.interpolate, s.interpolate_models = d.interpolate_models;
     s.scaling = d.scaling, s.smooth = d.smooth;
     s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
-    s.anti_aliasing = d.anti_aliasing, s.aa_ui = d.aa_ui;
+    s.brightness = d.brightness, s.contrast = d.contrast, s.gamma = d.gamma, s.saturation = d.saturation;
+    s.colour_aid = d.colour_aid;
+    s.anti_aliasing = d.anti_aliasing;
     s.anisotropic_filtering = d.anisotropic_filtering, s.area_downscale = d.area_downscale;
+    s.read_in_place = d.read_in_place, s.one_step = d.one_step;
     s.fsr = d.fsr, s.sharpness = d.sharpness;
     s.fsr3_mode = d.fsr3_mode, s.fsr3_frame_generation = d.fsr3_frame_generation;
-    s.vsync = d.vsync, s.low_latency = d.low_latency;
-    s.match_refresh = d.match_refresh, s.variable_refresh = d.variable_refresh;
+    s.vsync = d.vsync, s.low_latency = d.low_latency, s.late_start = d.late_start;
+    s.match_refresh = d.match_refresh, s.variable_refresh = d.variable_refresh, s.follow_display = d.follow_display;
+}
+
+void default_sound(Settings& s) {
+    const Settings d = default_settings();
+    s.volume = d.volume, s.muted = d.muted, s.music_volume = d.music_volume, s.effects_volume = d.effects_volume;
+    s.mute_unfocused = d.mute_unfocused, s.mono = d.mono, s.balance = d.balance;
+    s.night_mode = d.night_mode, s.channels = d.channels, s.sound_latency_ms = d.sound_latency_ms;
+}
+
+void default_handling(Settings& s) {
+    const Settings d = default_settings();
+    s.stick_threshold = d.stick_threshold, s.trigger_threshold = d.trigger_threshold;
+    s.stick_deadzone = d.stick_deadzone, s.circular_sticks = d.circular_sticks, s.stick_curve = d.stick_curve;
+    s.fast_speed = d.fast_speed;
+    s.switch_held = d.switch_held, s.kept_button = d.kept_button, s.camera_button = d.camera_button;
+    s.swap_sticks = d.swap_sticks, s.rumble_strength = d.rumble_strength, s.battery_warning = d.battery_warning;
+    s.motion_controls = d.motion_controls, s.stick_motion = d.stick_motion, s.keyboard_player = d.keyboard_player;
+    s.touch_controls = d.touch_controls, s.touch_size = d.touch_size, s.touch_opacity = d.touch_opacity;
+    s.stick_pointer = d.stick_pointer, s.pointer_toggle = d.pointer_toggle, s.pointer_touch = d.pointer_touch;
+    s.pointer_speed = d.pointer_speed, s.pointer_size = d.pointer_size, s.mouse_gyro = d.mouse_gyro, s.gyro_sensitivity = d.gyro_sensitivity;
+    s.camera_stick_sensitivity = d.camera_stick_sensitivity;
+    s.invert_camera_x = d.invert_camera_x, s.invert_camera_y = d.invert_camera_y;
+    s.mouse_camera = d.mouse_camera, s.mouse_camera_hold_middle = d.mouse_camera_hold_middle;
+    s.mouse_sensitivity = d.mouse_sensitivity;
+}
+
+void set_picture_preset(Settings& s, PicturePreset preset) {
+    if (s.enhanced_display) set_original_display(s, false);
+    const bool light = preset == PicturePreset::light, best = preset == PicturePreset::best;
+    s.internal_scale = light ? 75 : best ? 200 : 100;
+    s.shadow_resolution = light ? 100 : best ? 400 : 200;
+    s.anisotropic_filtering = light ? 0 : best ? 16 : 8;
+    s.anti_aliasing = light ? AntiAliasing::off : AntiAliasing::smaa;
+    // (At whole multiples the picture isn't enlarged by less than one: neither fewer pixels nor FSR 1 would come of it.)
+    if (light && s.scaling == host::Scaling::integer) s.scaling = host::Scaling::fit;
+    s.fsr = light;  // (the picture is drawn smaller: shown larger with AMD's sharper upscaling)
+    s.fsr3_mode = Fsr3Mode::off, s.fsr3_frame_generation = false;
+    s.area_downscale = true;
+}
+
+// Mods' names with a / between them: the one thing no folder's name holds.
+static std::vector<std::string> names_in(const std::string& text) {
+    std::vector<std::string> names;
+    for (size_t at = 0; at < text.size();) {
+        const size_t end = std::min(text.find('/', at), text.size());
+        if (std::string name = trim(text.substr(at, end - at)); !name.empty()) names.push_back(std::move(name));
+        at = end + 1;
+    }
+    return names;
+}
+
+static std::string names_text(const std::vector<std::string>& names) {
+    std::string text;
+    for (const std::string& one : names) text += (text.empty() ? "" : "/") + one;
+    return text;
+}
+
+std::vector<std::string> mods_left_out(const Settings& s) { return names_in(s.mods_off); }
+std::vector<std::string> mods_in_order(const Settings& s) { return names_in(s.mods_order); }
+void order_mods(Settings& s, const std::vector<std::string>& names) { s.mods_order = names_text(names); }
+
+void leave_mod_out(Settings& s, const std::string& name, bool out) {
+    std::vector<std::string> names = mods_left_out(s);
+    std::erase(names, trim(name));
+    if (out) names.push_back(trim(name));
+    s.mods_off = names_text(names);
 }
 
 void set_original_display(Settings& s, bool original) {
@@ -678,14 +882,16 @@ void set_original_display(Settings& s, bool original) {
         if (s.scaling == host::Scaling::stretch) s.scaling = host::Scaling::fit;
         s.aspect = Aspect::r16_9;
         s.internal_scale = 100;
+        s.adaptive_resolution = false;
         s.field_of_view = 100;
+        s.draw_distance = 1;
+        s.brightness = s.contrast = s.gamma = s.saturation = 100;  // (the colour aid stays: the player can't do without)
         s.shadow_resolution = 100;
         s.frame_rate = FrameCap::fps60;
         s.interpolate = false;
         s.smooth = false;
         s.look = host::Look::plain;
         s.anti_aliasing = AntiAliasing::off;
-        s.aa_ui = false;
         s.anisotropic_filtering = 0;
         s.fsr = false;
         return;
@@ -694,14 +900,17 @@ void set_original_display(Settings& s, bool original) {
     s.scaling = enhanced->scaling;
     s.aspect = enhanced->aspect;
     s.internal_scale = enhanced->internal_scale;
+    s.adaptive_resolution = enhanced->adaptive_resolution;
     s.field_of_view = enhanced->field_of_view;
+    s.draw_distance = enhanced->draw_distance;
+    s.brightness = enhanced->brightness, s.contrast = enhanced->contrast;
+    s.gamma = enhanced->gamma, s.saturation = enhanced->saturation;
     s.shadow_resolution = enhanced->shadow_resolution;
     s.frame_rate = enhanced->frame_rate;
     s.interpolate = enhanced->interpolate;
     s.smooth = enhanced->smooth;
     s.look = enhanced->look;
     s.anti_aliasing = enhanced->anti_aliasing;
-    s.aa_ui = enhanced->aa_ui;
     s.anisotropic_filtering = enhanced->anisotropic_filtering;
     s.fsr = enhanced->fsr;
 }
@@ -766,6 +975,9 @@ std::string settings_text(const Settings& s) {
         "# memory: the largest are limited by the game's effect textures (the menu and the log say so). From the\n"
         "# next start.\n"
         "internal_scale = " + (s.internal_scale ? u(s.internal_scale) : std::string("auto")) + "\n"
+        "# The 3D scene drawn with fewer lines (down to half) while the graphics card can't keep up with the frame\n"
+        "# rate, and in full again once it can. The HUD and the menus stay as they are. Not with FSR 3.\n"
+        "adaptive_resolution = " + b(s.adaptive_resolution) + "\n"
         "# The 3D cameras' field of view, percent of the game's (70 to 130).\n"
         "field_of_view = " + u(s.field_of_view) + "\n"
         "# 3D camera far-clip multiplier: 1 (original), 2, 4, 8 or 16.\n"
@@ -773,12 +985,15 @@ std::string settings_text(const Settings& s) {
         "# Wider than 16:9, the HUD: edges (its sides at the screen's edges) or centre (all of it in the 16:9\n"
         "# middle). It is never stretched.\n"
         "hud = " + hud_text(s.hud) + "\n"
-        "# The shadows' resolution in percent of the game's own: 100, 200 (sharper) or 400.\n"
+        "# The shadows' resolution in percent of the game's own: 100, 200 (sharper) or 400. The memory for it is set aside\n"
+        "# at the start.\n"
         "shadow_resolution = " + u(s.shadow_resolution) + "\n"
         "# Frames a second: 30, 60 (the game's own), 120, 144, 240 or unlocked. The game still plays at its own\n"
-        "# speed; above 60, interpolate draws the cameras between its steps (off: each step shown as it comes).\n"
+        "# speed; above 60, interpolate draws the cameras between its steps (off: each step shown as it comes),\n"
+        "# and interpolate_models the characters and objects too.\n"
         "frame_rate = " + frame_cap_text(s.frame_rate) + "\n"
         "interpolate = " + b(s.interpolate) + "\n"
+        "interpolate_models = " + b(s.interpolate_models) + "\n"
         "# The picture's size: integer (whole multiples, the sharpest), fit (the largest that keeps its shape) or\n"
         "# stretch (the whole window). smooth: filtered; false: nearest pixel.\n"
         "scaling = " + scaling_name(s.scaling) + "\n"
@@ -788,15 +1003,28 @@ std::string settings_text(const Settings& s) {
         "look = " + (s.look == host::Look::crt ? "crt" : "plain") + "\n"
         "scanlines = " + u(s.scanlines) + "\n"
         "mask = " + u(s.mask) + "\n"
-        "# Anti-aliasing: off, fxaa (cheap, a little soft) or smaa (SMAA 1x, sharper). aa_ui: over the HUD and\n"
-        "# menus too (false: the 3D scene only).\n"
+        "# The picture's colours, in percent of the game's own: brightness and contrast 50 to 150, gamma 50 to 200\n"
+        "# (over 100 lightens the dark parts), saturation 0 (grey) to 200. colour_aid, for eyes that tell colours apart\n"
+        "# badly: red, green or blue (the weak one) shows what is lost in the other colours; or off.\n"
+        "brightness = " + u(s.brightness) + "\n"
+        "contrast = " + u(s.contrast) + "\n"
+        "gamma = " + u(s.gamma) + "\n"
+        "saturation = " + u(s.saturation) + "\n"
+        "colour_aid = " + setting_choice(kColourAids, s.colour_aid, host::ColourAid::off) + "\n"
+        "# Anti-aliasing of the whole picture: off, fxaa (cheap, a little soft) or smaa (SMAA 1x, sharper).\n"
         "anti_aliasing = " + anti_aliasing_text(s.anti_aliasing) + "\n"
-        "aa_ui = " + b(s.aa_ui) + "\n"
         "# Texture filtering at an angle: 0 (the game's own), 2, 4, 8 or 16.\n"
         "anisotropic_filtering = " + u(s.anisotropic_filtering) + "\n"
         "# A picture drawn larger than the window, shrunk by averaging (true) or bilinear (false).\n"
         "area_downscale = " + b(s.area_downscale) + "\n"
-        "# fsr: AMD FSR 1 upscaling where the picture is shown larger than it's drawn, with its sharpening, 0 to 100.\n"
+        "# Phones: the ground shadows are drawn without storing the whole picture in between. Off (false) if they flicker\n"
+        "# or look wrong. Nothing changes where the graphics chip can't do it or gains nothing by it.\n"
+        "read_in_place = " + b(s.read_in_place) + "\n"
+        "# The picture is enlarged to the display's size in one step, not to 1080 lines first: less work for the graphics\n"
+        "# chip, and sharper on a display of other than 1080 lines. Not with anti-aliasing, the CRT look or integer scaling.\n"
+        "one_step = " + b(s.one_step) + "\n"
+        "# fsr: AMD FSR 1 upscaling where the picture is shown larger than it's drawn (not with integer\n"
+        "# scaling), with its sharpening, 0 to 100.\n"
         "fsr = " + b(s.fsr) + "\n"
         "sharpness = " + u(s.sharpness) + "\n"
         "# AMD FSR 3 temporal anti-aliasing (native) or upscaling (quality, balanced or performance). From the next start.\n"
@@ -806,24 +1034,51 @@ std::string settings_text(const Settings& s) {
         "# vsync: no tearing; false, the lowest latency. low_latency: with vsync, at most one frame waiting.\n"
         "vsync = " + b(s.vsync) + "\n"
         "low_latency = " + b(s.low_latency) + "\n"
+        "# on: each picture is begun as late as it can be finished in time, with newer controls in it (with vsync\n"
+        "# off or variable_refresh on; else nothing changes). It rests by itself for a while when pictures come late.\n"
+        "late_start = " + b(s.late_start) + "\n"
         "# Fullscreen on a display whose refresh isn't a multiple of 60 Hz: switch to one that is, at the same\n"
-        "# resolution. variable_refresh: a G-Sync, FreeSync or VRR display (no switch, no locking to the refresh).\n"
+        "# resolution (with vsync). variable_refresh: a G-Sync, FreeSync or VRR display (no switch, no locking to the refresh).\n"
         "match_refresh = " + b(s.match_refresh) + "\n"
         "variable_refresh = " + b(s.variable_refresh) + "\n"
+        "# on: with vsync on a display within half a percent of 60 Hz, or of 120, 180 or 240, the game goes by the display's own\n"
+        "# rate: no picture shown twice or left out, and game and sound up to 0.5 % faster or slower than the original.\n"
+        "follow_display = " + b(s.follow_display) + "\n"
+        "# Also the effects no recorded run of the game has met, prepared in the background at the start: fewer hitches on\n"
+        "# a first visit, for a minute of work on every core and more of the card's memory. From the next start.\n"
+        "prepare_all = " + b(s.prepare_all) + "\n"
+        "# The game goes ahead of other programs, so it keeps its speed while they are busy. false: they get their turn\n"
+        "# as before, for recording or streaming on a computer with few cores. The sound always goes ahead.\n"
+        "game_first = " + b(s.game_first) + "\n"
         "# The graphics device, by name (empty: the best one). From the next start.\n"
         "gpu = " + q(s.gpu) + "\n"
         "# Frame rate and recent frame times in a corner (F3 switches it).\n"
         "performance_overlay = " + b(s.performance_overlay) + "\n"
+        "# overlay_simple: of that the frame rate alone.\n"
+        "overlay_simple = " + b(s.overlay_simple) + "\n"
         "# Size of the settings menu and runtime overlays, 75 to 200 percent.\n"
         "menu_scale = " + u(std::clamp(s.menu_scale, kMenuScaleMin, kMenuScaleMax)) + "\n"
+        "# menu_contrast: the menu white on black, with borders.\n"
+        "menu_contrast = " + b(s.menu_contrast) + "\n"
+        "# false: the picture doesn't shake with a blow or a fall.\n"
+        "camera_shake = " + b(s.camera_shake) + "\n"
         "\n"
         "[console]\n"
         "# docked (a 1920x1080 picture, a Pro Controller: the game aims with its motion sensor) or handheld\n"
         "# (1280x720, the touch screen: the mouse touches it). A change while playing docks or undocks the console.\n"
         "mode = " + (s.mode == Mode::docked ? "docked" : "handheld") + "\n"
+        "# on: the game's VR mode can be entered from its menu, for goggles that hold this screen (a picture for each eye).\n"
+        "# The first player's motion sensor turns the head.\n"
+        "vr_mode = " + b(s.vr_mode) + "\n"
+        "# on: the card with a course's name goes as soon as the course is loaded. The game itself leaves it for 2.5 seconds.\n"
+        "short_course_card = " + b(s.short_course_card) + "\n"
         "# The console's language (the region follows it): auto (the computer's), en-US, en-GB, fr, fr-CA, de, it,\n"
         "# es, es-419, nl, pt, pt-BR, ru, ko, zh-Hans, zh-Hant or ja. From the next start.\n"
         "language = " + (language.empty() ? "auto" : language) + "\n"
+        "# The mods in the data folder's mods folder that are left out: their names, with a / between them.\n"
+        "mods_off = " + q(s.mods_off) + "\n"
+        "# The order they are laid over each other in, the last one on top (the menu's arrows; others come before, by name).\n"
+        "mods_order = " + q(s.mods_order) + "\n"
         "\n"
         "[controls]\n"
         "# The controllers players one and two use (the menu picks them; empty: by the order each first has a\n"
@@ -839,7 +1094,14 @@ std::string settings_text(const Settings& s) {
         "# Stick response curve: 100 is linear, lower values respond more near centre, and higher values are gentler.\n"
         "stick_curve = " + u(s.stick_curve) + "\n"
         "swap_sticks = " + b(s.swap_sticks) + "\n"
+        "# Sticks and buttons over the picture for a touch screen: auto (a phone or tablet without a controller), on or\n"
+        "# off; their size, 50 to 150 percent, and how strongly they show, 10 to 100.\n"
+        "touch_controls = " + setting_choice(kTouchPads, s.touch_controls, TouchPad::automatic) + "\n"
+        "touch_size = " + u(s.touch_size) + "\n"
+        "touch_opacity = " + u(s.touch_opacity) + "\n"
         "rumble_strength = " + u(s.rumble_strength) + "\n"
+        "# Say it over the game when a controller's battery is nearly empty.\n"
+        "battery_warning = " + b(s.battery_warning) + "\n"
         "# A controller with motion sensors (DualSense, DualShock 4, Switch Pro, Joy-Con) is the motion sensor.\n"
         "motion_controls = " + b(s.motion_controls) + "\n"
         "# A controller without them turns the motion sensor with its right stick while the game reads it as one\n"
@@ -849,12 +1111,15 @@ std::string settings_text(const Settings& s) {
         "keyboard_player = " + b(s.keyboard_player) + "\n"
         "# The touch screen from the right stick: pointer_toggle's button turns the pointer on and off, the stick\n"
         "# moves it (pointer_speed: percent of the picture's width a second, 10 to 300) and pointer_touch's button\n"
-        "# touches. Buttons by the names below (a b x y l r zl zr plus minus up down left right lstick rstick).\n"
+        "# touches; docked, the stick turns the motion sensor instead. Buttons by the names below\n"
+        "# (a b x y l r zl zr plus minus up down left right lstick rstick).\n"
         "stick_pointer = " + b(s.stick_pointer) + "\n"
         "pointer_toggle = " + control_name(s.pointer_toggle) + "\n"
         "pointer_touch = " + control_name(s.pointer_touch) + "\n"
         "pointer_speed = " + u(s.pointer_speed) + "\n"
-        "# Without a motion controller, the mouse with its right button held turns the motion sensor:\n"
+        "# How large the pointer is drawn, 100 to 400 percent.\n"
+        "pointer_size = " + u(s.pointer_size) + "\n"
+        "# The mouse with its right button held turns the motion sensor, with a motion controller or without:\n"
         "# gyro_sensitivity hundredths of a turn across the whole picture (5 to 100).\n"
         "mouse_gyro = " + b(s.mouse_gyro) + "\n"
         "gyro_sensitivity = " + u(s.gyro_sensitivity) + "\n"
@@ -867,6 +1132,14 @@ std::string settings_text(const Settings& s) {
         "camera_stick_sensitivity = " + u(s.camera_stick_sensitivity) + "\n"
         "invert_camera_x = " + b(s.invert_camera_x) + "\n"
         "invert_camera_y = " + b(s.invert_camera_y) + "\n"
+        "# How fast fast forward is: 2, 3 or 4 times the game's own speed.\n"
+        "fast_speed = " + u(s.fast_speed) + "\n"
+        "# Fast forward and hiding the HUD: true, pressed once for on and once more for off; false, held.\n"
+        "switch_held = " + b(s.switch_held) + "\n"
+        "# kept_button: a button (its name below, or off) that stays pressed until it is pressed again. camera_button: while\n"
+        "# it is held, the left stick is the right one, for playing with one stick. The same for both: a press switches it.\n"
+        "kept_button = " + (is_button(s.kept_button) ? control_name(s.kept_button) : "off") + "\n"
+        "camera_button = " + (is_button(s.camera_button) ? control_name(s.camera_button) : "off") + "\n"
         "# The Switch controller's buttons, and the sticks' directions all the way. Each takes a list of inputs,\n"
         "# separated by commas; an empty list leaves it unused. The menu's Controls page sets them by pressing them.\n"
         "#   pad:<button>  a gamepad's button by an Xbox pad's names: Up Down Left Right A B X Y Start Back Guide\n"
@@ -874,7 +1147,10 @@ std::string settings_text(const Settings& s) {
         "#                 (the sticks are the Switch's sticks as they are)\n"
         "#   key:<name>    a key, as SDL names it: A-Z, 0-9, Up, Down, Left, Right, Space, Return, Backspace, Tab,\n"
         "#                 Left Shift, Right Ctrl, F2 ... (not Escape, F1, F3, F9 or F11: they're the program's)\n"
-        "# The mouse is the touch screen (and, docked, its right button the motion sensor): it isn't bound here.\n";
+        "#   mouse:<name>  Middle, Back, Forward, WheelUp or WheelDown (the left button is the touch screen and, docked,\n"
+        "#                 the right one the motion sensor)\n"
+        "# settings (opens the menu), screenshot, fast_forward and hide_hud (while held: a picture without the HUD),\n"
+        "# volume_down, volume_up and mute are the program's, not the Switch's.\n";
     for (unsigned c = 0; c < kControlCount; ++c) {
         std::string list;
         for (size_t i = 0; i < s.controls[c].size(); ++i) list += (i ? ", " : "") + binding_text(s.controls[c][i]);
@@ -884,9 +1160,19 @@ std::string settings_text(const Settings& s) {
     }
     t += "\n"
          "[sound]\n"
-         "# Volume, 0 to 100, and muting while another window has the focus.\n"
+         "# Volume, 0 to 100; muted: no sound, whatever the volume.\n"
          "volume = " + u(s.volume) + "\n"
+         "muted = " + b(s.muted) + "\n"
+         "# The music and the sound effects, each in percent of what the game gives them:\n"
+         "music_volume = " + u(s.music_volume) + "\n"
+         "effects_volume = " + u(s.effects_volume) + "\n"
+         "# No sound while another window has the focus.\n"
          "mute_unfocused = " + b(s.mute_unfocused) + "\n"
+         "# The same sound in both ears, the balance from -100 (left only) to 100 (right only), and a night mode:\n"
+         "# loud moments quieter, quiet ones louder.\n"
+         "mono = " + b(s.mono) + "\n"
+         "balance = " + std::to_string(std::clamp(s.balance, -100, 100)) + "\n"
+         "night_mode = " + b(s.night_mode) + "\n"
          "# What the game mixes for: stereo or 5.1 (folded to the device's speakers). From the next start.\n"
          "channels = " + (s.channels == Channels::surround ? "5.1" : "stereo") + "\n"
          "# The sound device by its name (empty: the system's default), and the sound queued ahead of it in\n"
@@ -1008,27 +1294,80 @@ std::optional<SettingsWriter::Done> SettingsWriter::poll(bool wait) {
 
 bool SettingsWriter::busy() const { return going_.valid() || next_.has_value(); }
 
+std::string Problem::english() const { return qilin::fill(text, first, second); }
+std::string Problem::said() const { return filled(text, first, second); }
+
+namespace {
+// Where a settings file this program wrote breaks off (a disk that filled up, a copy cut short): after its last whole
+// line, since of the value in the line it ends in some may be missing. npos: it's all there.
+size_t broken_off(const std::string& text) {
+    if (!text.starts_with("# Captain Toad: Treasure Tracker QilinRecomp settings.")) return text.npos;
+    const size_t end = text.find_last_not_of('\0') + 1;
+    if (text[end - 1] == '\n' && end == text.size()) return text.npos;
+    if (text.find("\nsound_latency = ") < end) return text.npos;  // (the last setting there is)
+    return text.rfind('\n', end - 1) + 1;  // (0: not even one line)
+}
+// What the log says of a line that didn't read. (Of a setting set twice the first value stays.)
+std::string line_lost(const std::string& error, bool kept) {
+    return error.ends_with("counts") ? error : error + (kept ? ": left as it was before" : ": left at its default");
+}
+}  // namespace
+
 Loaded load_settings(const std::filesystem::path& folder) {
     Loaded r;
     const std::filesystem::path file = settings_file(folder);
     const std::string where = qilin::utf8_path(file);
     std::string text;
     bool missing = false;
+    std::filesystem::path last = file;
+    last += ".last";
+    const auto blank = [](const std::string& t) { return t.find_first_not_of(std::string_view(" \t\r\n\0", 5)) == std::string::npos; };
     if (qilin::settings_io::read_text(file, text, missing)) {
         seen_file(file, text);
+        if (blank(text)) {  // (a power cut just after a write can leave a file empty, or all zeros)
+            std::string kept;
+            bool none = false;
+            if (qilin::settings_io::read_text(last, kept, none) && !blank(kept)) {
+                text = std::move(kept);
+                r.restored = true;
+                r.log.push_back("settings: " + where + " was empty; read from " + qilin::utf8_path(last.filename()));
+                r.problems.push_back({"{0} was empty (a power cut?): the settings of an earlier start are back.", kFileName, {}});
+            }
+        }
         std::vector<std::string> errors, notes;
         int version = kFormatVersion;
-        r.settings = parse_settings_keeping_going(text, errors, &notes, &version);
+        // One that breaks off has its rest from that copy too, not from the defaults.
+        std::optional<Settings> earlier;
+        const size_t broken = r.restored ? text.npos : broken_off(text);
+        if (broken != text.npos)
+            if (std::string kept; qilin::settings_io::read_text(last, kept, missing) && !blank(kept)) {
+                std::vector<std::string> theirs;
+                earlier = parse_settings_keeping_going(kept, theirs);
+            }
+        r.settings = parse_settings_keeping_going(broken == text.npos ? text : text.substr(0, broken), errors, &notes, &version,
+                                                  earlier ? &*earlier : nullptr);
+        if (broken != text.npos && version <= kFormatVersion) {
+            if (earlier) {
+                r.restored = true;
+                r.log.push_back("settings: " + where + " breaks off; the rest read from " + qilin::utf8_path(last.filename()));
+                r.problems.push_back({"The end of {0} was missing: those settings are from an earlier start.", kFileName, {}});
+            } else {
+                errors.push_back("the file breaks off");
+            }
+        }
         for (const std::string& note : notes) r.log.push_back("settings: " + where + ", " + note);
         if (version > kFormatVersion) {
             // Older builds cannot tell invalid values from values introduced by the newer format.
             r.settings.save_allowed = r.writable = false;
-            for (const std::string& e : errors) r.log.push_back("settings: " + where + ", " + e + ": left at its default");
-            r.problems.push_back(std::string(kFileName) + " is from a newer build. Changes last until the game closes.");
+            for (const std::string& e : errors) r.log.push_back("settings: " + where + ", " + line_lost(e, false));
+            r.problems.push_back({"{0} is from a newer build. Changes last until the game closes.", kFileName, {}});
             return r;
         }
         if (errors.empty()) {
             r.log.push_back("settings: read " + where);
+            if (r.restored) (void)save_settings(folder, r.settings);
+            else if (std::string before; !blank(text) && !(qilin::settings_io::read_text(last, before, missing) && before == text))
+                (void)qilin::rt::write_file_atomically(last, text);
             if (version < kFormatVersion) {
                 if (save_settings(folder, r.settings))
                     r.log.push_back("settings: " + where + " moved from version " + std::to_string(version) + " to " +
@@ -1044,16 +1383,15 @@ Loaded load_settings(const std::filesystem::path& folder) {
         const bool backed_up = !bad.empty();
         r.settings.save_allowed = r.writable = backed_up;
         const bool kept = save_settings(folder, r.settings);
-        for (const std::string& e : errors) r.log.push_back("settings: " + where + ", " + e + ": left at its default");
-        r.problems.push_back(std::string(kFileName) + ": " + std::to_string(errors.size()) +
-                             (errors.size() == 1 ? " line" : " lines") + " didn't read and went back to the default" +
-                             (backed_up ? std::string(" (the old file is ") + qilin::utf8_path(bad.filename()) + ")" : std::string()) + ":");
+        for (const std::string& e : errors) r.log.push_back("settings: " + where + ", " + line_lost(e, earlier.has_value()));
+        r.problems.push_back({"Settings in {0} that didn't read are back at their defaults:", kFileName, {}});
         if (!kept) {
             r.log.push_back("settings: could not repair " + where + " on disk");
-            r.problems.push_back("  The settings file could not be repaired on disk.");
         }
-        for (size_t i = 0; i < errors.size() && i < 3; ++i) r.problems.push_back("  " + errors[i]);
-        if (errors.size() > 3) r.problems.push_back("  ... (the log has the rest)");
+        for (size_t i = 0; i < errors.size() && i < 3; ++i) r.problems.push_back({"  {0}", errors[i], {}});
+        if (errors.size() > 3) r.problems.push_back({"  and {0} more (captaintoad.log lists them)", std::to_string(errors.size() - 3), {}});
+        if (backed_up) r.problems.push_back({"The file as it was: {0}", qilin::utf8_path(bad.filename()), {}});
+        if (!kept) r.problems.push_back({"{0} can't be written: changes last until the game closes.", kFileName, {}});
         return r;
     }
     if (!missing) {
@@ -1061,7 +1399,7 @@ Loaded load_settings(const std::filesystem::path& folder) {
         r.settings = default_settings();
         r.settings.save_allowed = r.writable = false;
         r.log.push_back("settings: can't read " + where + ": playing with the defaults; it is left as it is");
-        r.problems.push_back(std::string(kFileName) + " can't be read: playing with the defaults, and changes won't be saved");
+        r.problems.push_back({"{0} can't be read: the defaults are used, and changes last until the game closes.", kFileName, {}});
         return r;
     }
     r.settings = default_settings();
@@ -1070,7 +1408,7 @@ Loaded load_settings(const std::filesystem::path& folder) {
     if (!save_settings(folder, r.settings)) {
         r.writable = false;
         r.log.push_back("settings: " + where + " can't be written (a read-only or full folder?): playing with the defaults");
-        r.problems.push_back(std::string(kFileName) + " can't be written: changes made in the menu won't be kept");
+        r.problems.push_back({"{0} can't be written: changes last until the game closes.", kFileName, {}});
         return r;
     }
     r.first_start = true;
@@ -1079,6 +1417,34 @@ Loaded load_settings(const std::filesystem::path& folder) {
 }
 
 // ---- Overrides ----------------------------------------------------------------------------------------------------
+
+namespace {
+// `key`'s line in the settings' own text given `value`, and read again. False: there is no such key, or not that value.
+bool set_by_name(Settings& s, const std::string& key, const std::string& value, std::string& error) {
+    Settings plain = s;  // (the menu's comparison with the original picture goes on: settings_text would end it)
+    const auto compared = std::exchange(plain.enhanced_display, nullptr);
+    std::string text = settings_text(plain);
+    const std::string line = "\n" + key + " =";  // (nothing after it where a control has no input)
+    const size_t at = text.find(line);
+    if (key.empty() || key == "version" || at == std::string::npos) return error = "no setting of that name", false;
+    const size_t from = at + line.size();
+    text.replace(from, text.find('\n', from) - from, " " + value);
+    Settings out;
+    if (!parse_settings(text, out, error)) return false;
+    out.save_allowed = s.save_allowed;
+    out.enhanced_display = compared;
+    s = std::move(out);
+    return true;
+}
+// A name with a # in it, given bare as a shell hands it over: in quotes, or the rest would be a comment.
+std::string set_value(const std::string& key, std::string value) {
+    static constexpr std::string_view kNames[] = {"monitor", "gpu", "sound_device", "controller1", "controller2", "mods_off", "mods_order"};
+    if (value.find('#') == std::string::npos || value.starts_with('"') || std::ranges::find(kNames, key) == std::end(kNames)) return value;
+    std::string quoted = "\"";
+    for (const char ch : value) quoted += ch == '"' ? "\"\"" : std::string(1, ch);
+    return quoted + "\"";
+}
+}  // namespace
 
 Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, std::vector<std::string>& errors) {
     Overrides o;
@@ -1151,6 +1517,17 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
             const auto ms = digits_only(v, 3);
             if (!ms || *ms < 10 || *ms > 200) return bad("10 to 200 milliseconds");
             o.sound_latency_ms = *ms;
+        } else if (what == "set") {
+            const size_t eq = raw.find('=');
+            if (eq == std::string::npos) return bad("a setting's name in the settings file, = and its value");
+            const std::string key = lower(trim(raw.substr(0, eq))), value = set_value(key, trim(raw.substr(eq + 1)));
+            Settings tried = default_settings();
+            if (std::string why; value.find('\n') != std::string::npos || !set_by_name(tried, key, value, why))
+                return bad(why.empty() ? "one line" : why.c_str());
+            std::erase_if(o.others, [&](const auto& before) { return before.first == key; });
+            o.others.emplace_back(key, value);
+            remember(key, from);
+            return true;
         } else if (what == "bindings") {
             if (v.empty()) return bad("a settings file or data folder");
             auto file = qilin::native_path(raw);
@@ -1170,6 +1547,8 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
             }
             o.bindings = std::make_shared<Settings>(std::move(profile));
         }
+        // (The last word counts: --fps after a TOAD_SET of frame_rate.)
+        std::erase_if(o.others, [&](const auto& before) { return before.first == what; });
         remember(what, from);
         return true;
     };
@@ -1185,6 +1564,15 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
                                                    {"TOAD_BINDINGS", "bindings"}};
         for (const auto& var : kVars)
             if (const char* e = getenv(var[0]); e && *e) take(var[1], e, std::string(var[0]) + "=" + e);
+        if (const char* e = getenv("TOAD_SET"); e && *e) {
+            const std::string all = e;
+            for (size_t at = 0; at <= all.size();) {
+                const size_t end = std::min(all.find(';', at), all.size());
+                if (const std::string one = all.substr(at, end - at); one.find_first_not_of(' ') != std::string::npos)
+                    take("set", one, "TOAD_SET=" + one);
+                at = end + 1;
+            }
+        }
     }
     for (size_t i = 0; i < args.size(); ++i) {
         // --fps=60 as --fps 60 (a common way to write it, which did nothing and said nothing).
@@ -1223,6 +1611,7 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
                 continue;
             }
             o.has_fullscreen = true, o.fullscreen = a == "--fullscreen";
+            std::erase_if(o.others, [](const auto& before) { return before.first == "fullscreen"; });
             remember("fullscreen", a);
         } else if (a == "--handheld") flag("mode", "handheld");
         else if (a == "--docked") flag("mode", "docked");
@@ -1238,6 +1627,7 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
         else if (a == "--language") with_value("language");
         else if (a == "--hud") with_value("hud");
         else if (a == "--shadows") with_value("shadow_resolution");
+        else if (a == "--set") with_value("set");
         else if (a == "--monitor") with_value("monitor");
         else if (a == "--gpu") with_value("gpu");
         else if (a == "--sound-device") with_value("sound_device");
@@ -1254,12 +1644,10 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
 
 Overrides read_run_overrides(const std::vector<std::string>& args, std::vector<std::string>& errors) {
     return parse_overrides(args, [](const char* name) -> const char* {
-        if (std::string_view(name) == "TOAD_BINDINGS") {
-            thread_local std::string bindings;
-            bindings = qilin::utf8_path(qilin::rt::environment_path(name));
-            return bindings.empty() ? nullptr : bindings.c_str();
-        }
-        return std::getenv(name);
+        // (As Unicode: std::getenv gives Windows' old code page, and a display's or a mod's name lost its letters.)
+        thread_local std::string value;
+        value = qilin::utf8_path(qilin::rt::environment_path(name));
+        return value.empty() ? nullptr : value.c_str();
     }, errors);
 }
 
@@ -1285,6 +1673,8 @@ Settings effective(const Settings& base, const Overrides& o) {
     if (o.has_channels) s.channels = o.channels;
     if (o.has_hud) s.hud = o.hud;
     if (o.has_shadows) s.shadow_resolution = o.shadow_resolution;
+    std::string error;
+    for (const auto& [key, value] : o.others) (void)set_by_name(s, key, value, error);  // (looked at as they were read)
     return s;
 }
 
@@ -1297,7 +1687,8 @@ bool overridden(const Overrides& o, const char* key) {
            (k == "shadow_resolution" && o.has_shadows) || (k == "monitor" && o.monitor) ||
            (k == "gpu" && o.gpu) || (k == "sound_device" && o.sound_device) ||
            (k == "vsync" && o.vsync) || (k == "pause_unfocused" && o.pause_unfocused) ||
-           (k == "sound_latency" && o.sound_latency_ms) || (k == "bindings" && o.bindings);
+           (k == "sound_latency" && o.sound_latency_ms) || (k == "bindings" && o.bindings) ||
+           std::ranges::any_of(o.others, [k](const auto& set) { return set.first == k; });
 }
 
 const std::string* override_source(const Overrides& o, std::string_view key) {

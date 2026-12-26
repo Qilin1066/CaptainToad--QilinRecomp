@@ -3,10 +3,14 @@
 // SDL3 (the host layer); without it the program passes choose_from_environment.
 #pragma once
 
+#include <functional>
+#include <string>
+
 #include "nx/save/import.hpp"
 
 namespace nx::save {
 
-Chooser message_box_chooser();
+// `translate` gives a text in the player's language (its {0} kept); without it the question is in English.
+Chooser message_box_chooser(std::function<std::string(const char* english)> translate = {});
 
 }  // namespace nx::save

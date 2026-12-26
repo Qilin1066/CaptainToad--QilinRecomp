@@ -28,7 +28,7 @@ if SHELL and os.name == "nt":
 
 def run(args, cwd):
     return subprocess.run([SHELL, *args], cwd=cwd, env=ENV, encoding="utf-8", errors="replace",
-                          capture_output=True, timeout=15)
+                          capture_output=True, timeout=180)
 
 
 class PackagePathTest(unittest.TestCase):

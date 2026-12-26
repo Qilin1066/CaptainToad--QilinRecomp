@@ -29,6 +29,10 @@ inline const char* check_module_tables(const ModuleInfo& module, uint64_t mapped
         if (symbol && reloc.sym >= module.symbol_count)
             return "module has a relocation with a missing symbol";
     }
+    if (module.left_out_count && !module.left_out) return "module metadata is missing a table";
+    for (size_t i = 0; i < module.left_out_count; ++i)
+        if (module.left_out[i] % 4 || module.left_out[i] >= module.text_size || (i && module.left_out[i] <= module.left_out[i - 1]))
+            return "module has an invalid list of functions left out";
     return nullptr;
 }
 

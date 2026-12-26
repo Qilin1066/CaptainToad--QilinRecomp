@@ -15,6 +15,7 @@ or only in its payload is reported as a note; any other difference fails. Exit 0
 is skipped (and says so) without a compiler."""
 import os
 import platform
+import random
 import re
 import shutil
 import struct
@@ -31,7 +32,7 @@ RET = 0xD65F03C0
 FLAG_SETTERS = {"adds", "subs", "cmp", "cmn", "adcs", "sbcs", "ccmp", "ccmn", "negs", "ngcs", "ands", "bics", "tst",
                 "fcmp", "fcmpe", "fccmp", "fccmpe"}
 
-# One encoding of every operand shape of the floating point, AdvSIMD (crypto aside) and flag-setting instructions in
+# One encoding of every operand shape of the floating point, AdvSIMD (the crypto ones: crypto()) and flag-setting instructions in
 # Captain Toad: Treasure Tracker 1.3.0's main and sdk, with its disassembly. Instruction words only, no game code.
 FORMS = [
     (0x3a080084, 'adcs w4, w4, w8'),
@@ -547,12 +548,86 @@ def cset(rd, cond):
     return 0x1A9F07E0 | ((cond ^ 1) << 12) | rd
 
 
+def random_integers(count, seed):
+    """Integer instructions that don't set NZCV, each field anything the encoding allows (registers, shifts, rotated
+    masks, conditions): the forms above are the shapes one game uses. The same ones for a seed."""
+    r = random.Random(seed)
+    shapes = [  # (the fixed bits, how many of the low bits are free, how often)
+        (0x12000000, 23, 0x60000000, 3), (0x12800000, 23, 0x60000000, 2), (0x13000000, 23, 0x60000000, 4),
+        (0x13800000, 21, 0x00400000, 1), (0x0A000000, 24, 0x60000000, 3), (0x1A800000, 21, 0x40000000, 2),
+        (0x1B000000, 16, 0x40008000 & 0, 1), (0x1B008000, 15, 0, 1), (0x9B200000, 15, 0x00808000, 1),
+        (0x9B407C00, 10, 0x00800000, 1), (0x1AC00800, 10, 0x00000400, 1), (0x1AC02000, 10, 0x00000C00, 2),
+        (0x5AC00000, 10, 0x00001C00, 2), (0x1AC04000, 10, 0x00001C00, 1), (0x11000000, 23, 0x40000000, 1),
+        (0x0B000000, 24, 0x40000000, 2), (0x0B200000, 13, 0x4000E000, 1), (0x1A000000, 10, 0x40000000, 1)]
+    weights = [s[3] for s in shapes]
+    words = []
+    while len(words) < count:
+        fixed, free, also, _ = r.choices(shapes, weights)[0]
+        w = fixed | r.getrandbits(free) | (r.getrandbits(32) & also)
+        if not fixed >> 31:
+            w |= r.getrandbits(1) << 31
+        if (fixed & 0x1F000000) in (0x1A000000, 0x1B000000):  # (the second source, where the free bits don't reach it)
+            w |= r.getrandbits(5) << 16 if fixed != 0x5AC00000 else 0
+        if fixed in (0x13000000, 0x13800000):
+            w = w & ~(1 << 22) | (w >> 31) << 22
+        words.append(w)
+    return words
+
+
+def crypto(seed):
+    """Every instruction of the crypto extension, with registers at random out of six."""
+    r = random.Random(seed)
+    two = [0x4E284800, 0x4E285800, 0x4E286800, 0x4E287800, 0x5E280800, 0x5E281800, 0x5E282800]
+    three = [0x5E000000 | k << 12 for k in range(7)] + [0x0EE0E000, 0x4EE0E000]
+    return [w | r.randrange(6) | r.randrange(6) << 5 | (r.randrange(6) << 16 if w in three else 0)
+            for w in two + three for _ in range(4)]
+
+
+def rounded_shifts():
+    """SRSHR, SRSRA, URSHR and URSRA (this game has none): every lane size by one, by half and by the whole lane, where
+    only the rounding bit is left."""
+    words = []
+    for opcode in (0x0F002400, 0x0F003400, 0x2F002400, 0x2F003400):
+        for bits in (8, 16, 32, 64):
+            for shift in (1, bits // 2, bits):
+                word = opcode | (2 * bits - shift) << 16 | 1 << 5 | 2
+                words += [word | 1 << 30] + ([word | 0x50000000] if bits == 64 else [word])
+    return words
+
+
+def other_registers(cs, seed):
+    """Each form above that isn't a load or store, once more with registers at random out of four, so that the target
+    is often a source as well (a write before the last read of it shows)."""
+    r = random.Random(seed)
+    numbers = re.compile(r"\b([bhsdqvwx])\d+\b|\b[wx]zr\b|\bw?sp\b")
+    words = []
+    for w, _ in FORMS:
+        was = next(cs.disasm(struct.pack("<I", w), 0))
+        if was.mnemonic.startswith(("ld", "st", "prfm")):
+            continue
+        shape = lambda i: (i.mnemonic, re.sub(r"\[[0-3]?\d?\]$", "[]", numbers.sub(lambda m: m[1] or "x", i.op_str)))
+        for _ in range(8):  # (a field that is no register changes the shape: tried again with fewer)
+            now = w
+            for at in (0, 5, 16, 10):
+                if r.random() < 0.7 and (at != 10 or w & 0xFF000000 == 0x1F000000):
+                    now = now & ~(31 << at) | r.randrange(4) << at
+            ins = next(cs.disasm(struct.pack("<I", now), 0), None)
+            if now != w and ins and shape(ins) == shape(was):
+                words.append(now)
+                break
+    return words
+
+
 def build():
     import capstone
     cs = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
     words, funcs, info = [], [], []
-    for w, text in FORMS:
-        ins = next(cs.disasm(struct.pack("<I", w), 0))
+    seed = int(os.environ.get("CPU_SEMANTICS_SEED", "1"))
+    count = int(os.environ.get("CPU_SEMANTICS_RANDOM", "300"))
+    for w, text in FORMS + [(w, None) for w in random_integers(count, seed) + other_registers(cs, seed) + crypto(seed) + rounded_shifts()]:
+        ins = next(cs.disasm(struct.pack("<I", w), 0), None)
+        if not ins and text is None:  # no such instruction
+            continue
         op = ins.op_str
         xs = {int(n) for n in re.findall(r"\b[wx](\d+)\b", op)}
         vs = {int(n) for n in re.findall(r"\b[vqdshb](\d+)\b", op)}
@@ -569,7 +644,7 @@ def build():
         words += [0] * (-len(words) % 16)
         info.append(SimpleNamespace(words=seq, text=f"{ins.mnemonic} {op}", base=base, index=index,
                                     xin=sum(1 << r for r in xs if r < 32), vin=sum(1 << r for r in vs)))
-        if f"{ins.mnemonic} {op}".strip() != text:
+        if text is not None and f"{ins.mnemonic} {op}".strip() != text:
             print(f"FAIL: {w:#010x} disassembles as {ins.mnemonic} {op}, not {text}")
             return None
     code = b"".join(struct.pack("<I", w) for w in words)

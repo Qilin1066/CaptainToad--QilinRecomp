@@ -9,12 +9,15 @@
 // puts the process's own thread stacks and heaps at random below 1 TiB, now and then inside these ranges; that it is
 // so is checked first, from the program's own header.
 // Under AddressSanitizer, whose shadow memory covers Linux's NX_BASE, only the choice of layout is tested.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iterator>
 #include <string>
+#include <system_error>
 #include <vector>
 #if defined(__APPLE__)
 #include <spawn.h>
@@ -96,6 +99,33 @@ void check_choice(const char* what, const std::vector<Mapped>& used, unsigned bi
 void platform_tests() {
     nx::plat::fine_timer();
     nx::plat::fine_timer();
+    nx::plat::game_thread();
+    {
+        const uint64_t from = nx::plat::monotonic_ns();
+        for (int k = 0; k < 10; ++k) nx::plat::sleep_ns(1'000'000);
+        nx::plat::sleep_ns(0), nx::plat::sleep_ns(-5);
+        check(nx::plat::monotonic_ns() - from >= 9'900'000, "platform: a sleep isn't shorter than asked for");
+    }
+    {
+        // A file by a name in other alphabets, read at an offset, past its end, and with its own position kept.
+        const std::string name = "reserve_test_\xc3\xa9\xe5\xad\x97\xf0\x9f\x90\xa2.bin";
+        FILE* f = nx::plat::fopen_utf8(name, "wb+");
+        check(f != nullptr, "platform: a file with a name in other alphabets");
+        if (f) {
+            std::fwrite("0123456789", 1, 10, f), std::fflush(f), std::fseek(f, 3, SEEK_SET);
+            char got[16] = {};
+            std::error_code error;
+            const uint64_t n = nx::plat::read_at(f, 6, got, sizeof got, &error);
+            check(n == 4 && !error && std::strcmp(got, "6789") == 0, "platform: read at an offset, to the file's end");
+            check(std::fgetc(f) == '3', "platform: ... and the file's own position stays");
+            check(nx::plat::read_at(f, 100, got, 4, &error) == 0 && !error, "platform: past the end is nothing, not an error");
+            check(nx::plat::read_at(f, -1, got, 4, &error) == 0 && error, "platform: a negative offset is one");
+            check(nx::plat::file_size(f) == 10 && nx::plat::file_size(nullptr) == -1, "platform: a file's size");
+            std::fclose(f);
+            std::error_code ec;
+            check(std::filesystem::remove(std::filesystem::path(std::u8string(name.begin(), name.end())), ec), "platform: by its real name");
+        }
+    }
 #if defined(_WIN32)
     const char name[] = "worker \xc3\xa9 \xf0\x9f\x90\xa2";
     nx::plat::set_thread_name(name);
@@ -123,6 +153,53 @@ void vm_map_tests() {
     check(left.size == 0x1000 && gap.size == 0x1000 && gap.state == nx::kMemFree &&
               right.size == 0x1000 && right.state == nx::kMemHeap,
           "memory map: clearing the middle preserves neighboring pages");
+    nx::vm_set(base + 0x1000, 0x1000, nx::kMemHeap, 3);
+    const auto whole = nx::vm_query(base + 0x1000);
+    check(whole.addr == base && whole.size == 0x3000, "memory map: pages of one kind side by side are one block");
+    nx::vm_set(base + 0x1000, 0x1000, nx::kMemHeap, 1);
+    const auto apart = nx::vm_query(base + 0x1000);
+    check(apart.addr == base + 0x1000 && apart.size == 0x1000 && apart.perm == 1 && nx::vm_query(base).size == 0x1000 &&
+              nx::vm_query(base + 0x2000).addr == base + 0x2000,
+          "memory map: other rights are another block");
+    nx::vm_set(base, 0x3000, nx::kMemFree, 0);
+}
+
+// Changes at random against a plain map of single pages: every page's kind, and blocks that hold just the pages of that
+// kind side by side (free ones too, as svcQueryMemory reports them).
+void random_vm_tests() {
+    constexpr uint64_t base = nx::kAddressSpaceBase + 0x40000000, page = 0x1000;
+    constexpr size_t kPages = 96;
+    struct Kind {
+        uint32_t state = nx::kMemFree, perm = 0;
+        bool operator==(const Kind&) const = default;
+    };
+    std::vector<Kind> plain(kPages);
+    // Fences, so that the free pages at the ends are bounded.
+    nx::vm_set(base - page, page, nx::kMemInaccessible, 0);
+    nx::vm_set(base + kPages * page, page, nx::kMemInaccessible, 0);
+    uint32_t seed = 20261225;
+    const auto next = [&](uint32_t below) {
+        seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5;
+        return seed % below;
+    };
+    constexpr Kind kinds[] = {{nx::kMemFree, 0}, {nx::kMemHeap, 3}, {nx::kMemHeap, 1}, {nx::kMemStack, 3}};
+    int wrong = 0;
+    for (int step = 0; step < 4000; ++step) {
+        const size_t first = next(kPages), count = 1 + next(uint32_t(std::min<size_t>(kPages - first, 24)));
+        const Kind kind = kinds[next(4)];
+        nx::vm_set(base + first * page, count * page, kind.state, kind.perm);
+        for (size_t k = 0; k < count; ++k) plain[first + k] = kind;
+        for (size_t k = 0; k < kPages;) {
+            size_t end = k + 1;
+            while (end < kPages && plain[end] == plain[k]) ++end;
+            const auto block = nx::vm_query(base + (k + next(uint32_t(end - k))) * page + next(uint32_t(page)));
+            wrong += block.addr != base + k * page || block.size != (end - k) * page || block.state != plain[k].state ||
+                     block.perm != plain[k].perm;
+            k = end;
+        }
+    }
+    check(wrong == 0, "memory map: 4000 changes at random, every block as a plain map of pages has it");
+    nx::vm_set(base - page, (kPages + 2) * page, nx::kMemFree, 0);
 }
 
 void layout_tests() {
@@ -317,6 +394,7 @@ int main(int argc, char** argv) {
 #endif
     platform_tests();
     vm_map_tests();
+    random_vm_tests();
     layout_tests();
     if (failures) {
         std::printf("reserve_test: %d failure(s) in the choice of layout\n", failures);

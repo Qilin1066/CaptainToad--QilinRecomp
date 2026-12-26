@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "cover.hpp"
 #include "pipeline_store.hpp"
 #include "replayer.hpp"
 
@@ -76,7 +77,7 @@ Program* Replayer::program(ProgramId id) {
     auto it = programs_.find(id);
     if (it == programs_.end()) return nullptr;
     Program& p = it->second;
-    if (!p.made) make_program(p);
+    if (!p.made && presents_seen_ >= p.retry_at) make_program(p);
     return &p;
 }
 
@@ -87,6 +88,12 @@ void Replayer::make_program(Program& p) {
     const ProgramTemplate* t = store_->program(p.stages);
     p.shared = t;
     p.valid = t->valid;
+    if (t->again) {  // memory was short: tried again in a few seconds
+        note(missing, 20, "no memory for a program just now: tried again in a moment");
+        p.made = false;
+        p.retry_at = presents_seen_ + 180;
+        return;
+    }
     if (!t->stage_mask) {
         note(missing, 20, "a program with a stage the shader pack doesn't have: its draws are skipped");
         return;
@@ -96,7 +103,22 @@ void Replayer::make_program(Program& p) {
     p.modules = t->modules;
     p.set_layouts = t->set_layouts;
     p.sets = t->sets;
+    p.set_kinds = t->set_kinds;
     p.layout = t->layout;
+    const auto reach_of = [&](Stage stage, const nx::gpu::UniformBuffer& u) {
+        const auto& all = t->reach[std::min<size_t>(size_t(stage), 5)];
+        const auto it = std::ranges::find_if(all, [&](const UniformReach& r) { return r.set == u.set && r.binding == u.binding; });
+        return it == all.end() ? UINT32_MAX : it->bytes;
+    };
+    for (uint32_t s = 0; s < 4; ++s) {
+        p.uniform_places[s].clear();
+        if (p.set_kinds[s] != SetKind::offsets) continue;
+        if (!s) p.uniform_places[s].push_back({0, 0, Program::kSupport});
+        for (size_t k = 0; k < p.stages.size(); ++k)
+            for (const auto& u : p.stages[k].info->uniform_buffers)
+                if (u.set == s) p.uniform_places[s].push_back({u.binding, u.slot, k, reach_of(p.stages[k].info->stage, u)});
+        std::ranges::stable_sort(p.uniform_places[s], {}, &Program::UniformPlace::binding);
+    }
 }
 
 // The objects are the store's (shared by every program with the same code): only forgotten here.
@@ -105,6 +127,7 @@ void Replayer::destroy_program_objects(Program& p) {
     p.set_layouts = {};
     p.layout = VK_NULL_HANDLE;
     p.shared = nullptr;
+    p.in_place.reset();
     p.made = false;
 }
 
@@ -112,12 +135,12 @@ void Replayer::destroy_program_objects(Program& p) {
 
 // The store's (built, or a stand-in while a worker builds it, or none: MissingPipeline; `must`: built, waited for).
 // An optimized pipeline that replaces a fast-linked one retires that one with the frame.
-VkPipeline Replayer::graphics_pipeline(Program& p, const PipelineKey& key, bool& waiting, bool must) {
+VkPipeline Replayer::graphics_pipeline(Program& p, DrawKeyResult& state, bool& waiting, bool must) {
     const CostScope cost(*this, kCostPipeline);
     waiting = false;
     if (!p.shared) return VK_NULL_HANDLE;
     VkPipeline retired = VK_NULL_HANDLE;
-    const VkPipeline pl = store_->graphics(*p.shared, key, waiting, retired, must);
+    const VkPipeline pl = store_->graphics(*p.shared, state.key, waiting, retired, must, &state.entry);
     if (retired) cur_->retired_pipelines.push_back(retired);
     return pl;
 }
@@ -157,6 +180,18 @@ void Replayer::draw_progress(GpuImage& img) {
 void Replayer::destroy_sampler(VkSampler s) {
     custom_border_samplers_.erase(s);
     vkDestroySampler(gpu_.device, s, nullptr);
+    set_cache_.forget(s);
+}
+
+// A pool entry's sampler: looked up (its state worked out, and found among a thousand) once, not at every draw.
+VkSampler Replayer::sampler(SamplerEntry& e) {
+    const float forced = inbox().anisotropy.load(std::memory_order_relaxed);
+    if (forced != sampler_anisotropy_) sampler_anisotropy_ = forced, ++sampler_stamp_;
+    if (e.made && e.stamp == sampler_stamp_) return e.made;
+    const VkSampler s = sampler(e.desc);  // (may move the stamp on)
+    e.made = s;
+    e.stamp = sampler_stamp_;
+    return s;
 }
 
 VkSampler Replayer::sampler(const SamplerDesc& d) {
@@ -171,10 +206,11 @@ VkSampler Replayer::sampler(const SamplerDesc& d) {
     ci.addressModeW = wrap(d.wrap_r, mirror_clamp);
     const float max_bias = gpu_.properties.limits.maxSamplerLodBias;
     ci.mipLodBias = std::isnan(d.lod_bias) ? 0.0f : std::clamp(d.lod_bias, -max_bias, max_bias);
-    // The override raises mipmapped samplers' anisotropy (not depth-compare ones: shadow maps keep their own).
-    const bool mipmapped = m >= 2;
+    // The override raises mipmapped samplers' anisotropy (not depth-compare ones: shadow maps keep their own; nor
+    // point-sampled ones: which texels an anisotropic nearest filter mixes is the driver's choice, and some blur them).
+    const bool raised = (m == 3 || m == 5) && d.mag_filter == 1 && d.compare_mode != 1;
     const float anisotropy = std::isnan(d.max_anisotropy) ? 1.0f : d.max_anisotropy;
-    const float aniso = mipmapped && d.compare_mode != 1 ? std::max(anisotropy, forced) : anisotropy;
+    const float aniso = raised ? std::max(anisotropy, forced) : anisotropy;
     if (aniso > 1 && gpu_.max_anisotropy > 1) {
         ci.anisotropyEnable = VK_TRUE;
         ci.maxAnisotropy = std::min(aniso, gpu_.max_anisotropy);
@@ -222,11 +258,12 @@ VkSampler Replayer::sampler(const SamplerDesc& d) {
         ci.pNext = &custom;
     }
     VkSampler s = VK_NULL_HANDLE;
-    check(vkCreateSampler(gpu_.device, &ci, nullptr, &s), "vkCreateSampler");
+    with_room([&] { return vkCreateSampler(gpu_.device, &ci, nullptr, &s); }, "vkCreateSampler");
     if (is_custom) custom_border_samplers_.insert(s);
     // What the cache evicts may be in this frame's descriptor sets (and those of frames before it): destroyed with
     // the frame. Without a frame (the first samplers, before any work) there is nothing to evict.
     if (const VkSampler e = samplers_.add(key, s, dummy_sampler_)) {
+        ++sampler_stamp_;
         if (cur_) cur_->retired_samplers.push_back(e);
         else destroy_sampler(e);
     }
@@ -247,6 +284,41 @@ VkImageViewType view_type(uint32_t sampler_type) {
 }
 
 }  // namespace
+
+VkImageView Replayer::sample_view(Texture& t, const TexUse& u) {
+    if (!u.entry || !t.gpu) return sample_view(t, u.view, u.sampler_type, u.storage);
+    PoolEntry& e = *u.entry;
+    if (e.image != t.gpu.serial || e.sampler_type != u.sampler_type || e.storage != u.storage) {
+        e.made = sample_view(t, e.view, u.sampler_type, u.storage);
+        e.image = t.gpu.serial;
+        e.sampler_type = u.sampler_type;
+        e.storage = u.storage;
+    }
+    return e.made;
+}
+
+VkFormat Replayer::view_format(const Texture& t, const TextureView& view, bool storage, HostFormat& host) {
+    const GpuImage& img = t.gpu;
+    host = t.format;
+    if (!view.nvn_format || view.nvn_format == t.desc.nvn_format || img.format != t.format.vk ||
+        img.aspect != VK_IMAGE_ASPECT_COLOR_BIT)
+        return img.format;
+    const HostFormat f = host_format(view.nvn_format);
+    const VkFormatFeatureFlags need = storage ? VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT : VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if (f.bytes != t.format.bytes || f.block_width != t.format.block_width || f.block_height != t.format.block_height ||
+        f.aspect != t.format.aspect || f.upload != t.format.upload || !(optimal_features(gpu_, f.vk) & need))
+        return img.format;
+    host = f;
+    return f.vk;
+}
+
+void Replayer::fit_view(Texture& t, const TexUse& u) {
+    if (!t.gpu || t.gpu.open) return;
+    if (u.entry && u.entry->image == t.gpu.serial && u.entry->storage == u.storage) return;  // (as the last draw saw it)
+    HostFormat host;
+    const VkFormat format = view_format(t, u.view, u.storage, host);
+    if (u.storage || (format != t.gpu.format && format != srgb_twin(t.gpu.format))) open_image(t);
+}
 
 VkImageView Replayer::sample_view(Texture& t, const TextureView& view, uint32_t sampler_type, bool storage) {
     GpuImage& img = t.gpu;
@@ -273,18 +345,8 @@ VkImageView Replayer::sample_view(Texture& t, const TextureView& view, uint32_t 
     if (storage && !(img.usage & VK_IMAGE_USAGE_STORAGE_BIT)) return VK_NULL_HANDLE;
     if (!storage && !(img.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) return VK_NULL_HANDLE;
 
-    // Format: the view's when the image can show it (same element size, mutable), else the image's own.
-    VkFormat format = img.format;
-    HostFormat vf = t.format;
-    if (view.nvn_format && view.nvn_format != t.desc.nvn_format && img.format == t.format.vk &&
-        (img.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
-        const HostFormat f = host_format(view.nvn_format);
-        if (f.bytes == t.format.bytes && f.block_width == t.format.block_width &&
-            f.block_height == t.format.block_height && f.aspect == t.format.aspect && f.upload == t.format.upload) {
-            format = f.vk;
-            vf = f;
-        }
-    }
+    HostFormat vf;
+    const VkFormat format = view_format(t, view, storage, vf);
     VkImageAspectFlags aspect = img.aspect;
     if (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
 
@@ -330,8 +392,7 @@ VkImageView Replayer::sample_view(Texture& t, const TextureView& view, uint32_t 
     ci.format = format;
     ci.components = comps;
     ci.subresourceRange = {aspect, base_level, levels, base_layer, layers};
-    VkImageView v = VK_NULL_HANDLE;
-    if (vkCreateImageView(gpu_.device, &ci, nullptr, &v) != VK_SUCCESS) v = VK_NULL_HANDLE;
+    const VkImageView v = image_view(ci);
     img.views[key] = v;
     return v;
 }
@@ -349,10 +410,7 @@ VkImageView Replayer::dummy_view(uint32_t sampler_type, bool storage) {
     ci.format = img.format;
     const uint32_t layers = type == VK_IMAGE_VIEW_TYPE_CUBE || type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ? 6 : 1;
     ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
-    VkImageView v = VK_NULL_HANDLE;
-    check(vkCreateImageView(gpu_.device, &ci, nullptr, &v), "vkCreateImageView");
-    dummy_views_[key] = v;
-    return v;
+    return dummy_views_[key] = image_view(ci);
 }
 
 // ---- the renderer's own objects ---------------------------------------------------------------------------------
@@ -495,7 +553,7 @@ void Replayer::destroy_pipeline_objects() {
     for (VkShaderModule m : clear_fs_)
         if (m) vkDestroyShaderModule(dev, m, nullptr);
     if (clear_layout_) vkDestroyPipelineLayout(dev, clear_layout_, nullptr);
-    store_->shutdown();  // its pipelines, modules, layouts and cache (saved first)
+    store_->shutdown(!lost_);  // its pipelines, modules, layouts and cache (saved first)
     texture_pools_.clear();
     sampler_pools_.clear();
 }
@@ -523,17 +581,24 @@ VkPipeline clear_pipeline_for(const qilin::host::Gpu& gpu, VkPipelineLayout layo
     auto ms = vk<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
     ms.rasterizationSamples = samples;
     VkPipelineColorBlendAttachmentState blend{};
-    blend.colorWriteMask = mask;
+    blend.colorWriteMask = mask & 0xF;
     auto cb = vk<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
     cb.attachmentCount = 1;
     cb.pAttachments = &blend;
-    static constexpr VkDynamicState kDynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    const bool stencil = mask == kStencilClear;
+    auto ds = vk<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
+    ds.stencilTestEnable = VK_TRUE;
+    ds.front = {VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 0xFF, 0xFF, 0};
+    ds.back = ds.front;
+    static constexpr VkDynamicState kDynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                                                  VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
     auto dyn = vk<VkPipelineDynamicStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
-    dyn.dynamicStateCount = 2;
+    dyn.dynamicStateCount = stencil ? 4 : 2;
     dyn.pDynamicStates = kDynamic;
     auto ri = vk<VkPipelineRenderingCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
     ri.colorAttachmentCount = 1;
     ri.pColorAttachmentFormats = &format;
+    if (stencil) cb.attachmentCount = ri.colorAttachmentCount = 0, ri.stencilAttachmentFormat = format;
     auto gi = vk<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
     gi.pNext = &ri;
     gi.stageCount = 2;
@@ -544,6 +609,7 @@ VkPipeline clear_pipeline_for(const qilin::host::Gpu& gpu, VkPipelineLayout layo
     gi.pRasterizationState = &rs;
     gi.pMultisampleState = &ms;
     gi.pColorBlendState = &cb;
+    if (stencil) gi.pDepthStencilState = &ds;
     gi.pDynamicState = &dyn;
     gi.layout = layout;
     VkPipeline pl = VK_NULL_HANDLE;

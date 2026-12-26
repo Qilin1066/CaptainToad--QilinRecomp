@@ -37,6 +37,8 @@ public:
         return "the game has made no new picture for 10 s (stuck, or a long load)";
     }
 
+    bool told() const { return told_; }  // it said that no picture came, and none has since
+
 private:
     bool known_ = false, told_ = false;
     uint64_t pictures_ = 0;

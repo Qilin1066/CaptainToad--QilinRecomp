@@ -2,9 +2,12 @@
 // indirect calls.
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdarg>
 #include <iterator>
 #include <map>
+#include <memory>
+#include <new>
 #include <span>
 #include <cstdio>
 #include <cstdlib>
@@ -28,16 +31,23 @@
 #include <qilin/host/crash_report.hpp>
 #include <qilin/host/writes_under_way.hpp>
 #include <qilin/path.hpp>
+#include <qilin/rt/big_read.hpp>
 #include <qilin/rt/file.hpp>
 #include <qilin/rt/report.hpp>
 
+#include "before_end.hpp"
 #include "kernel.h"
 #include "hle_thunks.hpp"
+#include "last_stop.hpp"
+#include "left_out.hpp"
 #include "function_symbols.hpp"
 #include "module_tables.hpp"
 #include "qilin/rt/options.hpp"
 #include "nso_image.hpp"
 #include "platform.hpp"
+#if TOAD_GPU
+#include "../gpu/src/sha256.hpp"
+#endif
 
 namespace nx {
 
@@ -99,8 +109,8 @@ FILE* open_log(const std::string& name, const std::string& previous) {
     return file;
 }
 
-bool note_log_write(int count) {
-    if (count >= 0 && std::fflush(g_log_file) == 0) {
+bool note_log_write(int count, bool flush = true) {
+    if (count >= 0 && (!flush || std::fflush(g_log_file) == 0)) {
         g_log_bytes += static_cast<uint64_t>(count);
         return true;
     }
@@ -116,7 +126,7 @@ struct ModuleRecord {
     detail::FunctionSymbols symbols;
 };
 std::vector<ModuleRecord> g_modules;
-detail::NameMap<uint64_t> g_exports;
+std::unordered_map<std::string_view, uint64_t> g_exports;  // (the names are the modules' own: they stay)
 detail::HleThunks g_thunks;
 
 detail::NameMap<HleFn>& registry() {
@@ -133,12 +143,44 @@ struct FastModule {
 };
 FastModule g_fast[4];
 size_t g_fast_count = 0;
+// The game's own module's, once sealed: where each function is, by its place in the text / 16 (all but a handful begin
+// at a multiple of it), as a distance from `anchor`. An eighth of the table's size: a frame's calls go to thousands of
+// functions all over it, and most looks into the larger one missed the caches.
+struct PackedModule {
+    uint64_t base = 0, places = 0;
+    uintptr_t anchor = 0;
+    std::vector<int32_t> to;  // 0: not here (the table knows)
+};
+PackedModule g_packed;
+const int32_t* g_packed_to = nullptr;
+bool g_sealed = false;
+std::vector<std::pair<uint64_t, Fn>> g_odd;  // the handful of its functions that aren't in there, by offset
 
 }  // namespace
 
 // ---- logging ------------------------------------------------------------------------------------------------------
 
+namespace {
+std::string g_last_stop;  // written once, before the first line of this session
+void read_last_stop(const std::string& path) try {
+    constexpr long kEnd = 64 * 1024;  // (a report's registers and backtrace are a few KB)
+    const auto file = qilin::native_path(path);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec)) return;
+    const std::unique_ptr<FILE, int (*)(FILE*)> log(qilin::rt::open_file(file, "rb"), std::fclose);
+    if (!log) return;
+    if (std::fseek(log.get(), -kEnd, SEEK_END) != 0 && std::fseek(log.get(), 0, SEEK_SET) != 0) return;
+    std::string text(size_t(kEnd), '\0');
+    text.resize(std::fread(text.data(), 1, text.size(), log.get()));
+    g_last_stop = stop_said_in(text);
+} catch (const std::bad_alloc&) {
+}
+}  // namespace
+
+std::string last_stop() { return g_last_stop; }
+
 void set_log_file(const std::string& path) {
+    read_last_stop(path);
     std::lock_guard lk(g_log_lock);
     g_log_path = path;
 #if !defined(_WIN32)
@@ -175,7 +217,7 @@ constexpr size_t kLogQueueLines = 8192;
 thread_local bool t_log_writing = false;  // this thread is writing lines (g_log_lock held)
 
 // One line, console and file (g_log_lock held).
-void write_line(const std::string& line) {
+void write_line(const std::string& line, bool last = true) {
     if (!g_log_file && !g_log_path.empty()) {
         // The previous session's log is kept next to it: a problem report survives starting the game again.
         g_log_file = open_log(g_log_path, g_log_path + ".prev");
@@ -184,7 +226,8 @@ void write_line(const std::string& line) {
         g_log_bytes = 0;
     }
     plat::log_line(line.c_str());
-    if (g_log_file && note_log_write(std::fprintf(g_log_file, "%s\n", line.c_str())) &&
+    // (Flushed with the last line of a batch: write_waiting.)
+    if (g_log_file && note_log_write(std::fprintf(g_log_file, "%s\n", line.c_str()), last) &&
         g_log_bytes >= kLogRotateBytes) {
         std::fclose(g_log_file);
         const std::string older = g_log_open + ".1";
@@ -209,7 +252,7 @@ void write_waiting(bool crashing) {
     }
     q.room.notify_all();
     t_log_writing = true;
-    for (const std::string& line : batch) write_line(line);
+    for (size_t k = 0; k < batch.size(); ++k) write_line(batch[k], k + 1 == batch.size());
     t_log_writing = false;
 }
 
@@ -227,11 +270,20 @@ void log_writer() {
 }  // namespace
 
 void log(const char* fmt, ...) {
-    char buf[2048];
-    va_list ap;
+    char brief[1024];
+    va_list ap, again;
     va_start(ap, fmt);
-    std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_copy(again, ap);
+    const int length = std::vsnprintf(brief, sizeof brief, fmt, ap);
     va_end(ap);
+    std::string line;
+    if (length >= int(sizeof brief)) {  // (whole, however long)
+        line.resize(size_t(length));
+        std::vsnprintf(line.data(), line.size() + 1, fmt, again);
+    } else {
+        line = length < 0 ? fmt : brief;
+    }
+    va_end(again);
     LogQueue& q = log_queue();
     bool direct = false;
     {
@@ -247,7 +299,7 @@ void log(const char* fmt, ...) {
         }
         direct = q.no_writer || t_log_writing;
         if (!direct) q.room.wait(queue, [&] { return q.lines.size() < kLogQueueLines; });
-        q.lines.emplace_back(buf);
+        q.lines.push_back(std::move(line));
     }
     if (direct) write_waiting(false);
     else q.wake.notify_one();
@@ -275,10 +327,14 @@ void fatal(const char* fmt, ...) {
     va_end(ap);
     log("FATAL: %s", buf);
     if (const char* line = qilin::rt::build()) log("  build: %s", line);  // (a report sent on its own says which)
+    if (const auto used = plat::memory_used(); used.resident)
+        log("  memory: %llu MB in use, %llu at most", static_cast<unsigned long long>(used.resident >> 20),
+            static_cast<unsigned long long>(used.most >> 20));
     flush_log();
+    before_end();
     qilin::host::settle_writes();  // (a save or the settings another thread is writing: two seconds at most)
     // (Windows: a player who started the game by a double click sees no messages: the window simply vanished.)
-    qilin::host::show_stop_reason("Captain Toad: Treasure Tracker", buf);
+    qilin::host::show_stop_reason("Captain Toad: Treasure Tracker", (std::string(buf) + out_of_memory_advice()).c_str());
     plat::exit_process(1);
 }
 
@@ -508,52 +564,117 @@ void trace_return(const CPU& c, const char* name) {
         double(at[0]), double(at[1]), double(at[2]));
 }
 
-void dispatch(CPU& c, uint64_t t);
+Fn find_function(CPU& c, uint64_t t);
+
+thread_local uint64_t t_traced = 0;  // where call_traced goes
+void call_traced(CPU& c) {
+    const uint64_t t = t_traced;
+    const auto* m = module_record_at(t);
+    const char* name = m ? trace_call(c, t, *m) : nullptr;
+    find_function(c, t)(c);
+    if (name) trace_return(c, name);
+}
+
+// Every virtual call of the game's asks here: its own module's straight away.
+NX_INLINE Fn own_function(uint64_t t) {
+    const uint64_t place = std::rotr(t - g_packed.base, 4);  // (not a multiple of 16: past them all)
+    if (place < g_packed.places) [[likely]]
+        if (const int32_t to = g_packed_to[place]) [[likely]]
+            return reinterpret_cast<Fn>(g_packed.anchor + uintptr_t(intptr_t(to)));
+    return nullptr;
+}
+
+Fn other_function(CPU& c, uint64_t t) {
+    if (g_call_trace) [[unlikely]] return t_traced = t, call_traced;
+    return find_function(c, t);
+}
 
 }  // namespace
 
+Fn target_of(CPU& c, uint64_t t) {
+    if (const Fn fn = own_function(t)) [[likely]] return fn;
+    return other_function(c, t);
+}
+
 void call(CPU& c, uint64_t t) {
-    if (g_call_trace) [[unlikely]] {
-        const auto* m = module_record_at(t);
-        if (const char* name = m ? trace_call(c, t, *m) : nullptr) {
-            dispatch(c, t);
-            trace_return(c, name);
-            return;
+    if (const Fn fn = own_function(t)) [[likely]] return fn(c);
+    return other_function(c, t)(c);
+}
+
+void seal_functions() {
+    g_sealed = true;
+    if (g_call_trace || !g_fast_count) return;  // (a trace sees every call)
+    const FastModule& own = g_fast[0];
+    std::vector<int32_t> to(size_t(own.text_size / 16), 0);
+    const Fn* const first = std::find_if(own.table, own.table + own.text_size / 4, [](Fn fn) { return fn != nullptr; });
+    if (first == own.table + own.text_size / 4) return;
+    const uintptr_t anchor = reinterpret_cast<uintptr_t>(*first) - 1;
+    for (size_t k = 0; k < to.size(); ++k)
+        if (const Fn fn = own.table[k * 4]) {
+            const auto distance = int64_t(reinterpret_cast<uintptr_t>(fn) - anchor);
+            if (distance == int32_t(distance)) to[k] = int32_t(distance);
         }
-    }
-    dispatch(c, t);
+    g_packed.to = std::move(to);
+    g_packed.anchor = anchor;
+    g_packed.base = own.base;
+    g_packed_to = g_packed.to.data();
+    g_packed.places = g_packed.to.size();
+    // That is all of it but a handful: the table (two bytes for each of the code's) is let go.
+    for (uint64_t k = 0; k < own.text_size / 4; ++k)
+        if (own.table[k] && (k % 4 || !g_packed.to[size_t(k / 4)])) g_odd.emplace_back(k * 4, own.table[k]);
+    auto& game = g_modules.front().loaded;
+    if (game.table != own.table) return;
+    g_fast[0].table = nullptr;
+    delete[] std::exchange(game.table, nullptr);
 }
 
 namespace {
 
-void dispatch(CPU& c, uint64_t t) {
+Fn odd_function(uint64_t offset) {
+    const auto at = std::ranges::lower_bound(g_odd, offset, {}, &std::pair<uint64_t, Fn>::first);
+    return at != g_odd.end() && at->first == offset ? at->second : nullptr;
+}
+
+std::string g_game_folder;  // (load_modules)
+
+// A function that only a full lift has (left_out.hpp).
+[[noreturn]] void call_left_out(CPU& c, uint64_t t) {
+    static std::mutex once;  // (never let go: the first thread here ends the process)
+    once.lock();
+    const std::string what = describe(t) + ", called from " + describe(c.x[30]);
+    log("left out of this build: %s", what.c_str());
+    dump_registers(c);
+    backtrace(c);
+    if (lift_full_next(g_game_folder, what))
+        fatal("This build lacks a part of the game's code that is needed after all: %s. It was noted: close the launcher, open it "
+              "again and build the game again. The new build has all of the code.", what.c_str());
+    fatal("This build lacks a part of the game's code that is needed after all: %s. The game has to be built again with all of "
+          "its code (the lifter's --reach full).", what.c_str());
+}
+
+Fn host_function(CPU& c, const detail::HleThunks::Entry& thunk) {
+    if (g_trace) [[unlikely]] log("hle %s", thunk.name);
+    t_hle_name = thunk.name;  // (hle_current_name: good until the function calls into the guest)
+    if (KThread* const self = self_thread()) [[likely]] {
+        self->last_hle_return.store(c.x[30], std::memory_order_relaxed);
+        self->host_fn.store(thunk.name, std::memory_order_release);
+    }
+    return thunk.fn.load(std::memory_order_relaxed);
+}
+
+// What isn't the game's own module: the host functions first (thousands a frame, most of them NVN's), then the SDK.
+Fn find_function(CPU& c, uint64_t t) {
+    if (const auto* thunk = g_thunks.find(t)) [[likely]] return host_function(c, *thunk);
     for (size_t k = 0; k < g_fast_count; k++) {
         const FastModule& m = g_fast[k];
         const uint64_t off = t - m.base;
         if (off < m.text_size) [[likely]] {
-            const Fn fn = m.table[off >> 2];
-            if (!fn) [[unlikely]] {
-                dump_registers(c);
-                backtrace(c);
-                fatal("call into the middle of a function: %s (lr %s)", describe(t).c_str(),
-                      describe(c.x[30]).c_str());
-            }
-            fn(c);
-            return;
+            if (const Fn fn = m.table ? m.table[off >> 2] : odd_function(off)) [[likely]] return fn;
+            if (is_left_out(*g_modules[k].loaded.info, off)) call_left_out(c, t);  // (g_fast is g_modules' order)
+            dump_registers(c);
+            backtrace(c);
+            fatal("call to %s (lr %s): the middle of a function", describe(t).c_str(), describe(c.x[30]).c_str());
         }
-    }
-    if (const auto* thunk = g_thunks.find(t)) {
-        if (g_trace) log("hle %s", thunk->name);
-        struct HleName {
-            const char* previous;
-            ~HleName() { t_hle_name = previous; }
-        } restore{std::exchange(t_hle_name, thunk->name)};
-        if (KThread* const self = self_thread()) {
-            self->last_hle_return.store(c.x[30], std::memory_order_relaxed);
-            self->host_fn.store(t_hle_name, std::memory_order_release);
-        }
-        thunk->fn(c);
-        return;
     }
     dump_registers(c);
     backtrace(c);
@@ -561,6 +682,21 @@ void dispatch(CPU& c, uint64_t t) {
 }
 
 }  // namespace
+
+// The places of imports are written as the modules are linked, before anything runs, and never again.
+Fn import_of(CPU& c, Import& import) {
+    if (const void* host = __atomic_load_n(&import.host, __ATOMIC_ACQUIRE)) [[likely]]
+        return host_function(c, *static_cast<const detail::HleThunks::Entry*>(host));
+    const uint64_t t = ld<uint64_t>(import.slot);
+    if (!g_sealed || g_call_trace) return target_of(c, t);  // (hooks may still be put in; a trace sees every call)
+    if (const auto* thunk = g_thunks.find(t)) {
+        __atomic_store_n(&import.host, static_cast<const void*>(thunk), __ATOMIC_RELEASE);
+        return host_function(c, *thunk);
+    }
+    const Fn fn = target_of(c, t);
+    __atomic_store_n(&import.fn, fn, __ATOMIC_RELEASE);
+    return fn;
+}
 
 void trace_sp(CPU& c, uint64_t pc) {
     log("sp %llx at %s", (unsigned long long)c.x[31], describe(pc).c_str());
@@ -580,17 +716,27 @@ uint64_t find_symbol(const char* name) {
     return it == g_exports.end() ? 0 : it->second;
 }
 
-void load_modules(const ModuleInfo* const* mods, size_t count, const std::string& exefs_dir) {
+void load_modules(const ModuleInfo* const* mods, size_t count, const std::string& exefs_dir, const std::string& game) {
+    g_game_folder = game;
     // Map every module first, so the symbols of all of them are known before relocating.
     g_modules.reserve(g_modules.size() + count);
     for (size_t i = 0; i < count; i++) {
         const ModuleInfo* mi = mods[i];
-        const std::string path = exefs_dir + "/" + mi->name;
+        if (mi->left_out_count && lift_full_waits(game))
+            fatal("This build of the game stopped at a part of the code that it lacks, and would stop there again. Close the "
+                  "launcher, open it again and build the game: the new build has all of the code.");
+        const std::string path = qilin::utf8_path(qilin::native_path(exefs_dir) / mi->name);  // (after \\?\ a / is no separator)
         const auto close_file = [](FILE* handle) { std::fclose(handle); };
-        const std::unique_ptr<FILE, decltype(close_file)> file(plat::fopen_utf8(path, "rb"), close_file);
+        const std::unique_ptr<FILE, decltype(close_file)> file(qilin::rt::open_held_file(qilin::native_path(path), "rb"), close_file);
+        if (!file) {
+            const int why = errno;
+            fatal("cannot open %s (%s): extract or copy the game's files again, or connect the drive they are on",
+                  path.c_str(), std::strerror(why));
+        }
         const int64_t file_size = plat::file_size(file.get());
         std::array<uint8_t, nso::kHeaderBytes> bytes{};
         const auto read = [](void* handle, uint64_t offset, std::span<uint8_t> dst) {
+            const qilin::rt::UrgentRead now;
             std::error_code error;
             const uint64_t bytes_read = plat::read_at(static_cast<FILE*>(handle), int64_t(offset), dst.data(), dst.size(), &error);
             return bytes_read == dst.size() && !error;
@@ -622,7 +768,14 @@ void load_modules(const ModuleInfo* const* mods, size_t count, const std::string
             fatal("cannot commit module %s", mi->name);
         const std::string err = nso::load(h, uint64_t(file_size), std::span(reinterpret_cast<uint8_t*>(mi->base), image),
                                            read, file.get());
-        if (!err.empty()) fatal("%s: %s", path.c_str(), err.c_str());
+        if (!err.empty()) fatal("%s: %s: the file is damaged or can't be read; extract or copy it again", path.c_str(), err.c_str());
+#if TOAD_GPU
+        // Its data against the header's own hashes, before the relocations change it. (Not the code: the program has its
+        // own.) Said, not refused: a crash's report then has the reason.
+        for (const nso::Segment* s : {&h.ro, &h.data})
+            if (s->hashed && gpu::sha256({reinterpret_cast<const uint8_t*>(mi->base) + s->memory_offset, s->size}) != s->hash)
+                log("%s: its %s aren't what the file's header says: damaged or changed", path.c_str(), s == &h.ro ? "constants" : "variables");
+#endif
 
         vm_set(mi->base + mi->text, mi->text_size, kMemCode, 5);
         vm_set(mi->base + mi->ro, mi->ro_size, kMemCode, 1);
@@ -633,19 +786,27 @@ void load_modules(const ModuleInfo* const* mods, size_t count, const std::string
         g_modules.push_back({lm, detail::FunctionSymbols(std::span(mi->symbols, mi->symbol_count))});
         if (g_fast_count < std::size(g_fast)) g_fast[g_fast_count++] = {lm.base, mi->text_size, lm.table};
 
+        g_exports.reserve(g_exports.size() + mi->symbol_count);
         for (size_t k = 0; k < mi->symbol_count; k++) {
             const Symbol& s = mi->symbols[k];
             if (s.imported || !s.name[0] || s.bind == 0) continue;  // locals
             g_exports.try_emplace(s.name, mi->base + s.value);       // the first definition wins
         }
-        log("loaded %s at %llx (%zu functions, %zu relocations)", mi->name, (unsigned long long)mi->base,
-            mi->func_count, mi->reloc_count);
+        log("loaded %s at %llx (%zu functions, %zu left out, %zu relocations)", mi->name, (unsigned long long)mi->base,
+            mi->func_count, mi->left_out_count, mi->reloc_count);
     }
 
     size_t hle = 0, missing = 0, linked = 0;
+    // What each symbol resolved to: a virtual table's entries name the same few functions thousands of times.
+    struct Resolved {
+        uint64_t target = 0;
+        enum : uint8_t { kNot, kHost, kLinked, kOwn, kMissing } how = kNot;
+    };
+    std::vector<Resolved> resolved;
     for (const auto& record : g_modules) {
         const auto& lm = record.loaded;
         const ModuleInfo* mi = lm.info;
+        resolved.assign(mi->symbol_count, {});
         for (size_t k = 0; k < mi->reloc_count; k++) {
             const Reloc& r = mi->relocs[k];
             const uint64_t slot = lm.base + r.offset;
@@ -658,22 +819,27 @@ void load_modules(const ModuleInfo* const* mods, size_t count, const std::string
                 continue;
             }
             const Symbol& s = mi->symbols[r.sym];
-            uint64_t target = 0;
-            // A host function registered under the symbol's name takes the place of the guest's own definition.
-            if ((s.type == 2 || s.imported) && hle_lookup(s.name)) {
-                target = hle_address(s.name);
-                hle++;
+            Resolved& to = resolved[r.sym];
+            if (to.how == Resolved::kNot) {
+                // A host function registered under the symbol's name takes the place of the guest's own definition.
+                if ((s.type == 2 || s.imported) && hle_lookup(s.name) && (to.target = hle_address(s.name))) {
+                    to.how = Resolved::kHost;
+                } else if ((to.target = find_symbol(s.name))) {
+                    to.how = Resolved::kLinked;
+                } else if (!s.imported) {
+                    to = {lm.base + s.value, Resolved::kOwn};
+                } else {
+                    // Unresolved: functions get a logging stub; data stays null. A weak import stays null as rtld leaves
+                    // it (code that tests `if (&weak_fn)` must see it absent, not call a stub that answers 0).
+                    if (s.bind != 2 && (s.type == 2 || s.type == 0)) to.target = hle_address(s.name);
+                    to.how = Resolved::kMissing;
+                    if (g_trace) log("unresolved: %s", s.name);
+                }
             }
-            if (!target && (target = find_symbol(s.name))) linked++;
-            if (!target && !s.imported) target = lm.base + s.value;
-            if (!target) {
-                // Unresolved: functions get a logging stub; data stays null. A weak import stays null as rtld leaves it
-                // (code that tests `if (&weak_fn)` must see it absent, not call a stub that answers 0).
-                if (s.bind != 2 && (s.type == 2 || s.type == 0)) target = hle_address(s.name);
-                missing++;
-                if (g_trace) log("unresolved: %s", s.name);
-            }
-            st<uint64_t>(slot, target + uint64_t(r.addend));
+            hle += to.how == Resolved::kHost;
+            linked += to.how == Resolved::kLinked;
+            missing += to.how == Resolved::kMissing;
+            st<uint64_t>(slot, to.target + uint64_t(r.addend));
         }
     }
     log("linked: %zu to host functions, %zu across modules, %zu unresolved", hle, linked, missing);

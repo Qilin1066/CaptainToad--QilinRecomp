@@ -13,8 +13,11 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -23,16 +26,46 @@
 #include <nx/runtime.h>
 #include <nx/save/commit.hpp>
 #include <nx/save/import.hpp>
+#include <nx/save/players.hpp>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
 
 #include <qilin/host/writes_under_way.hpp>
 #include <qilin/path.hpp>
 #include <qilin/rt/file.hpp>
+#include <qilin/rt/long_frame.hpp>
+#include <qilin/rt/options.hpp>
 
+#include "free_memory.hpp"
 #include "fs_guest.hpp"
+#include "before_end.hpp"
+#include "load_order.hpp"
+#include "mod_files.hpp"
+#include "packed_file.hpp"
 #include "platform.hpp"
+#include "player_notices.hpp"
 #include "process.hpp"
+#include "read_ahead.hpp"
 
 namespace nx {
+
+// Whose save this run plays, the same from the first question to the end of the run.
+int fs_player() {
+    static const int player = [] {
+        const std::filesystem::path data = qilin::native_path(process().data);
+        const int asked = process().player;
+        if (asked <= 0) return save::chosen_player(data);
+        for (const save::Player& p : save::players(data))
+            if (p.number == asked) return asked;
+        const int chosen = save::chosen_player(data);
+        log("save: there is no player %d: player %d plays", asked, chosen);
+        return chosen;
+    }();
+    return player;
+}
 
 namespace {
 
@@ -59,6 +92,16 @@ struct File {
     int mode = 0;  // 1 read, 2 write, 4 append
     std::string guest;
     const Mount* mount = nullptr;
+    // A read-only mount's: its size when it was opened (it doesn't change), and where it is, to open it again.
+    int64_t size = -1;
+    stdfs::path path{};
+};
+
+// A read-only mount's file just opened, or what is there instead.
+struct Found {
+    std::shared_ptr<FILE> f;
+    int64_t size = -1;
+    bool directory = false;
 };
 
 struct Dir {
@@ -88,6 +131,12 @@ struct Mount {
     std::unordered_map<uint64_t, File> files;
     std::unordered_map<uint64_t, Dir> dirs;
     uint32_t next_handle = 1;
+    // The player's replacements for its files (the RomFS's and add-on content's; null: none). Never changed once made.
+    std::shared_ptr<const fs_guest::ModFiles> mods;
+    // The file asked about last (GetEntryType): the game opens it next, and it is open already.
+    stdfs::path probed;
+    Found probe;
+    uint32_t add_on = 0;  // the add-on content's index; 0: not one
 
     Mount(stdfs::path folder, bool write, bool working_save, uint64_t number)
         : root(std::move(folder)), writable(write), save(working_save), id(number) {}
@@ -103,6 +152,10 @@ struct ResolvedPath {
     bool writable = false;
     bool save = false;
     uint64_t mount_id = 0;
+    std::shared_ptr<const fs_guest::ModFiles> mods;  // (set where the mount has any)
+    std::string inside;                              // a read-only mount's: the path within the mount
+    stdfs::path games;  // where `path` is a mod's file: the game's own of that name (there may be none)
+    uint32_t add_on = 0;
     bool is_root() const { return path == root; }
     bool has_parent_in_mount() const {
         std::error_code ec;
@@ -176,6 +229,8 @@ std::optional<ResolvedPath> resolve(const char* guest) {
     auto it = g_mounts.find(std::string(p.substr(0, colon)));
     if (it == g_mounts.end()) return std::nullopt;
     stdfs::path out = it->second.root;
+    const auto& mods = it->second.mods;
+    std::string inside;
     std::string_view rest = p.substr(colon + 1);
     while (!rest.empty()) {
         const size_t slash = rest.find('/');
@@ -184,12 +239,20 @@ std::optional<ResolvedPath> resolve(const char* guest) {
             const std::optional<stdfs::path> name = fs_guest::component(part);
             if (!name) return std::nullopt;
             out /= *name;
+            if (!it->second.writable) inside.append(inside.empty() ? "" : "/").append(part);
         }
         if (slash == std::string_view::npos) break;
         rest = rest.substr(slash + 1);
     }
     const Mount& m = it->second;
-    return ResolvedPath{std::move(out), &m, it->first, m.root, m.writable, m.save, m.id};
+    stdfs::path games;
+    if (mods)
+        if (const auto* own = mods->find(inside)) {
+            // A mod's file. Its folder only where the game has none: the game's is listed with the mod's files in it.
+            std::error_code ec;
+            if (!own->directory || !stdfs::is_directory(out, ec)) games = std::exchange(out, own->path);
+        }
+    return ResolvedPath{std::move(out), &m, it->first, m.root, m.writable, m.save, m.id, mods, std::move(inside), std::move(games), m.add_on};
 }
 
 // The mount named `name`, if it is still the one numbered `id` (g_mounts_lock held).
@@ -233,19 +296,161 @@ bool with_read_only_dir(uint64_t handle, Fn&& fn) {
     return true;
 }
 
-uint32_t mount_locked(const char* name, stdfs::path root, bool writable, bool save = false) {
+uint32_t mount_locked(const char* name, stdfs::path root, bool writable, bool save = false,
+                      std::shared_ptr<const fs_guest::ModFiles> mods = {}, uint32_t add_on = 0) {
     if (!valid_mount_name(name)) return kPathNotFound;
     const std::unique_lock mounts(g_mounts_lock);
     if (g_mounts.contains(name)) return kMountNameAlreadyExists;
     log("fs: mount %s: -> %s%s", name, qilin::utf8_path(root).c_str(), writable ? " (writable)" : "");
-    g_mounts.try_emplace(name, std::move(root), writable, save, g_next_mount_id++);
+    Mount& made = g_mounts.try_emplace(name, std::move(root), writable, save, g_next_mount_id++).first->second;
+    made.mods = std::move(mods), made.add_on = add_on;
     return 0;
 }
 
-// The RomFS's and add-on content's mounts: only the table's lock (a save being written doesn't hold them up).
-uint32_t mount(const char* name, stdfs::path root, bool writable) { return mount_locked(name, std::move(root), writable); }
-
 stdfs::path data_root() { return qilin::native_path(process().data); }
+// The player's, fs_player's: chosen for the next start in the settings meanwhile changes nothing here.
+stdfs::path save_root() { return save::player_folder(data_root(), fs_player()); }
+
+// ---- the game's own files (read-only mounts) -------------------------------------------------------------------
+
+std::atomic<int> g_files_awaited{0};  // threads of the game's waiting for a drive to come back
+std::atomic<int> g_game_reads{0};     // reads of the game's own files under way: nothing for later is read meanwhile
+ReadAhead* g_read_ahead = nullptr;    // (set before the game's threads start; never ended: the program leaves with _Exit)
+
+// The files opened last, for a crash's report (which can take no lock): written whole before the count goes up.
+constexpr size_t kLastFiles = 4;
+char g_last_files[kLastFiles][96];
+std::atomic<uint32_t> g_last_files_count{0};
+std::mutex g_last_files_lock;
+void remember_opened(std::string_view guest) {
+    const std::lock_guard hold(g_last_files_lock);
+    const uint32_t n = g_last_files_count.load(std::memory_order_relaxed);
+    char* const to = g_last_files[n % kLastFiles];
+    const size_t size = std::min(guest.size(), sizeof g_last_files[0] - 1);
+    std::memcpy(to, guest.data(), size);
+    to[size] = 0;
+    g_last_files_count.store(n + 1, std::memory_order_release);
+}
+
+// The drive with the game's files was pulled out, went to sleep, or its network is gone: the game would take each of its
+// files for missing and stop. It waits here instead until they are back, however long that takes; the window goes on.
+// False: they are there (what failed has another reason).
+bool await_files(const stdfs::path& root) {
+    std::error_code ec;
+    if (stdfs::is_directory(root, ec)) return false;
+    log("fs: the game's files can't be reached (%s): waiting for %s", ec ? ec.message().c_str() : "no such folder",
+        qilin::utf8_path(root).c_str());
+    ++g_files_awaited;
+    for (unsigned turn = 0; !stdfs::is_directory(root, ec); ++turn) {
+        if (turn % 24 == 0)  // (every six seconds: the banner stays eight)
+            tell_player("The game's files can't be read. Is their drive still connected? The game goes on by itself as soon as they are back.");
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    --g_files_awaited;
+    log("fs: the game's files are back");
+    return true;
+}
+
+// Opens a read-only mount's file in one step: what it is and how large is asked of the open file, not of the disk again.
+Found open_found(const stdfs::path& path) {
+    Found found;
+    if (FILE* const opened = qilin::rt::open_held_file(path, "rb")) {
+        found.f.reset(opened, [](FILE* x) { std::fclose(x); });
+#if !defined(_WIN32)
+        struct stat is {};  // (a folder can be opened here too)
+        if (fstat(fileno(opened), &is) != 0 || !S_ISREG(is.st_mode)) {
+            found.directory = S_ISDIR(is.st_mode);
+            found.f.reset();
+            return found;
+        }
+#endif
+        found.size = plat::file_size(opened);
+        if (found.size < 0) found.f.reset();
+    } else {
+        std::error_code ec;
+        found.directory = stdfs::is_directory(path, ec);
+    }
+    return found;
+}
+
+// A mod's file the game can't use: gone or locked since the mods were looked through, damaged, or not packed as the game's
+// is (it would stop there). The game's own takes its place, and the log says so.
+const char* unusable(const Found& own, const stdfs::path& path) {
+    if (!own.f) return "it can't be opened";
+    char magic[4] = {};
+    if (fs_guest::same_name(qilin::utf8_path(path.extension()), ".szs") &&
+        (plat::read_at(own.f.get(), 0, magic, sizeof magic) != sizeof magic || std::memcmp(magic, "Yaz0", 4) != 0))
+        return "it isn't packed as the game's files are (Yaz0)";
+    // Whole and undamaged, looked at once: the game would stop over half a download.
+    static std::mutex lock;
+    static std::map<stdfs::path, const char*> known;
+    if (std::memcmp(magic, "Yaz0", 4) != 0) return nullptr;
+    const std::lock_guard hold(lock);
+    const auto [at, fresh] = known.try_emplace(path, nullptr);
+    if (fresh) {
+        std::vector<uint8_t> piece(size_t(std::clamp<int64_t>(own.size, 1, 1 << 20)));
+        PackedCheck check;
+        for (int64_t from = 0; from < own.size;) {
+            const uint64_t got = plat::read_at(own.f.get(), from, piece.data(), std::min<uint64_t>(piece.size(), uint64_t(own.size - from)));
+            if (!got) break;
+            check.feed({piece.data(), size_t(got)});
+            from += int64_t(got);
+        }
+        at->second = check.problem();
+    }
+    return at->second;
+}
+
+// What is at `p` in a read-only mount. (Waits while the drive is gone.)
+Found find_file(ResolvedPath& p) {
+    for (;;) {
+        {
+            const std::shared_lock mounts(g_mounts_lock);
+            if (Mount* m = same_mount(p.mount_name, p.mount_id)) {
+                const std::lock_guard handles(m->handles);
+                if (m->probe.f && m->probed == p.path) return std::exchange(m->probe, {});
+            }
+        }
+        Found found = open_found(p.path);
+        if (!p.games.empty() && !found.directory)
+            if (const char* why = unusable(found, p.path)) {
+                log("mods: %s is left out: %s", qilin::utf8_path(p.path).c_str(), why);
+                p.path = std::exchange(p.games, {});
+                continue;
+            }
+        if (found.f || found.directory || !await_files(p.root)) return found;
+    }
+}
+
+// The bytes of a read-only mount's file: all that was asked for, or an error. A failed read is tried again with the file
+// opened anew (a drive that woke up or was put back in gives the old handle nothing any more).
+bool read_found(uint64_t handle, std::shared_ptr<FILE>& f, const stdfs::path& root, const stdfs::path& path, int64_t offset,
+                void* to, uint64_t size) {
+    for (int failed = 0;;) {
+        std::error_code error;
+        if (plat::read_at(f.get(), offset, to, size, &error) == size && !error) return true;
+        if (await_files(root)) {
+            failed = 0;
+        } else if (++failed > 4) {
+            log("fs: %s can't be read at %lld (%s)", qilin::utf8_path(path).c_str(), static_cast<long long>(offset),
+                error ? error.message().c_str() : "it is shorter than it was");
+            tell_player("{0} can't be read: the game may stop. Check the drive, then copy or extract the game's files again.",
+                        qilin::utf8_path(path.filename()));
+            return false;
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(40 * failed));
+        }
+        if (Found again = open_found(path); again.f) {
+            f = again.f;
+            // (Only if the table is free: an unmount holding it waits for this read to end.)
+            if (const std::shared_lock mounts(g_mounts_lock, std::try_to_lock); mounts)
+                if (Mount* m = mount_by_id(handle >> 32)) {
+                    const std::lock_guard handles(m->handles);
+                    if (const auto it = m->files.find(handle); it != m->files.end()) it->second.f = std::move(again.f);
+                }
+        }
+    }
+}
 
 // What a write that failed (errno) tells the game: a full disk as the console says it (the game then says the save
 // couldn't be made, instead of believing it was), anything else as a locked target.
@@ -258,11 +463,51 @@ int flush_error(FILE* f, bool durable = false) {
     return errno ? errno : EIO;
 }
 
-void tell_save_failed() { save::tell_not_saved(data_root()); }
+// A save that failed is said on the player's screen (save::tell), and that the next one worked too (g_write_lock held).
+bool g_save_failed = false;
+void tell_save_failed() { g_save_failed = true, save::tell_not_saved(save_root()); }
 
 // The save couldn't be read (not: isn't there). The game plays on from nothing then, and its next save would take the
-// place of the player's: no commit until it has been read.
+// place of the player's: that one is put aside, or the new one kept beside it (save::Unread), and the player told.
+// (Only that file, read well before the game wrote anything, says that the save is there after all: what the game reads
+// back of its own new save doesn't, nor does another file of the save's.)
 std::atomic<bool> g_save_unread{false};
+std::mutex g_unread_lock;
+std::set<std::string> g_unread_files;
+bool g_unread_written = false;  // (under g_unread_lock)
+void save_unread(const std::string& guest) {
+    const std::lock_guard lock(g_unread_lock);
+    if (!g_save_unread.exchange(true)) g_unread_written = false;
+    g_unread_files.insert(guest);
+}
+void save_read(const std::string& guest) {
+    const std::lock_guard lock(g_unread_lock);
+    if (g_unread_written) return;
+    g_unread_files.erase(guest);
+    if (g_unread_files.empty()) g_save_unread = false;
+}
+void forget_unread() {
+    const std::lock_guard lock(g_unread_lock);
+    g_unread_files.clear(), g_unread_written = false, g_save_unread = false;
+}
+
+// Where the save that couldn't be read is, or the new one: said when it happens, and once more at the next start.
+std::string g_told_unread;  // (g_write_lock held)
+void tell_where_unread(bool start) {
+    const save::Unread now = save::unread(save_root());
+    const stdfs::path& where = now.apart.empty() ? now.aside : now.apart;
+    if (where.empty() || g_told_unread == qilin::utf8_path(where)) return;
+    g_told_unread = qilin::utf8_path(where);
+    const std::string name = qilin::utf8_path(where.filename());
+    if (!now.apart.empty()) {
+        log("fs: the save there can neither be read nor moved: the game goes on with %s", g_told_unread.c_str());
+        tell_player("Your old save can't be read or moved. The game goes on with the new one, kept in {0}.", name);
+        return;
+    }
+    log("fs: the save that couldn't be read is kept in %s", g_told_unread.c_str());
+    tell_player("Your old save couldn't be read. It is kept as {0}. Once it can be read, Import save in the settings brings it back.", name);
+    if (start) save::forget_aside(save_root());
+}
 
 // The save is mounted, but its working copy couldn't be made (a full disk, a folder that can't be written, a file held
 // too long): the game reads the committed save itself, and the copy is tried for again at each write. (Refused the
@@ -272,11 +517,11 @@ std::atomic<bool> g_save_uncopied{false};
 // The folder the save is kept in isn't there any more: its USB drive taken out, its network share gone.
 bool save_place_gone() {
     std::error_code ec;
-    return !stdfs::is_directory(data_root(), ec);
+    return !stdfs::is_directory(save_root(), ec);
 }
 // Said at the game's open and not only at a write or a commit: it gives the save up there, and nobody heard of it.
 void tell_save_place_gone() {
-    log("fs: the save's folder is gone (%s)", qilin::utf8_path(data_root()).c_str());
+    log("fs: the save's folder is gone (%s)", qilin::utf8_path(save_root()).c_str());
     tell_save_failed();
 }
 
@@ -288,7 +533,13 @@ bool copy_save_after_all() {
         return false;
     }
     std::string error;
-    if (!save::open_working(data_root(), error)) {
+    bool made = save::open_working(save_root(), error);
+    if (!made && g_save_unread) {  // (the game has gone on without it: what can't be read doesn't stop the new one)
+        made = save::open_working(save_root(), error, true);
+        const std::lock_guard unread(g_unread_lock);
+        g_unread_written = g_unread_written || made;
+    }
+    if (!made) {
         log("fs: the save still can't be written: %s", error.c_str());
         tell_save_failed();
         return false;
@@ -296,7 +547,7 @@ bool copy_save_after_all() {
     const std::lock_guard files(g_files_lock);
     const std::unique_lock mounts(g_mounts_lock);
     for (auto& [name, m] : g_mounts)
-        if (m.save) m.root = save::working_folder(data_root()), m.writable = true;
+        if (m.save) m.root = save::working_folder(save_root()), m.writable = true;
     g_lost_writes.clear();
     g_save_uncopied = false;
     log("fs: the save can be written now");
@@ -311,13 +562,116 @@ FILE* open_save_to_read(const stdfs::path& path) {
         if (f || errno != EBUSY) return f;
         if (turn % 24 == 8) {
             log("fs: %s is held by another program: waiting", qilin::utf8_path(path).c_str());
-            save::tell(save::Trouble::in_use);
+            tell_player("Another program is using your save. The game goes on by itself as soon as it is free.");
         }
     }
 }
 
+// ---- a save under way, and one that couldn't be kept
+// (Both under g_write_lock, but for g_begun_at, which a crash reads.)
+// The game asked for a commit, which failed though its working copy is whole (a full disk, a folder held by another
+// program, a drive taken out): tried again every few seconds, and on the way out, until it succeeds or the game writes
+// something else. It came to the disk only with the game's next save, a course later, or never if the player left.
+bool g_commit_due = false;
+bool g_commit_again_runs = false;  // the thread that does
+std::atomic<int> g_commit_again_ms{5000};  // 0: never (tests)
+// Since when the working copy holds what the game has written and not yet committed (steady ms; 0: nothing): the program
+// isn't ended between a save's write and its commit, a few ms later.
+std::atomic<int64_t> g_begun_at{0};
+constexpr int64_t kLongestBegun = 5000;  // (a save it gave up: not waited for any longer)
+
+int64_t steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() + 1;
+}
+// A working copy is about to be changed.
+void save_changes() {
+    if (g_save_unread && !save_place_gone()) {
+        const std::lock_guard lock(g_unread_lock);
+        g_unread_written = true;
+    }
+    if (std::exchange(g_commit_due, false)) save::forget_due(save_root());
+    if (!g_begun_at.load()) g_begun_at = steady_ms();
+}
+void save_settled() { g_begun_at = 0; }
+
+// Until the game has committed the save it began, `ms` at most. (Also from a signal handler: no lock, no allocation.)
+void await_begun_save(int ms) {
+    for (const int64_t until = steady_ms() + ms; steady_ms() < until; std::this_thread::sleep_for(std::chrono::milliseconds(5))) {
+        const int64_t since = g_begun_at.load();
+        if (!since || steady_ms() - since > kLongestBegun) return;
+    }
+}
+
+bool save_mounted();
+// (g_write_lock held.) True: nothing is left to do.
+bool commit_due_save() {
+    if (!g_commit_due) return true;
+    std::string error;
+    try {
+        if (!save::commit_again(save_root(), error, g_save_unread)) return false;
+    } catch (const std::exception&) {  // (no memory just now)
+        return false;
+    }
+    g_commit_due = false, g_save_failed = false;
+    save::forget_due(save_root());
+    forget_unread();
+    log("fs: the save is kept now%s%s", error.empty() ? "" : ": ", error.c_str());
+    if (!save_mounted()) {  // (the unmount left the working copy for this)
+        std::error_code ec;
+        stdfs::remove_all(save::working_folder(save_root()), ec);
+    }
+    return true;
+}
+
+void commit_again_later() {
+    const int ms = g_commit_again_ms.load();
+    if (!ms || g_commit_again_runs) return;
+    try {
+        std::thread([ms] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                const std::lock_guard<WritersTurn> wk(g_write_lock);
+                const bool due = g_commit_due;
+                if (commit_due_save()) {
+                    if (due) tell_player("The game was saved this time.");
+                    if (due) tell_where_unread(false);
+                    g_commit_again_runs = false;
+                    return;
+                }
+            }
+        }).detach();
+        g_commit_again_runs = true;
+    } catch (const std::system_error&) {  // (no thread to be had: at the game's next save, or on the way out)
+    }
+}
+
+// At the program's end. Still no room for a copy of the last save: the working copy itself, which the game has no more use for.
+void keep_last_save() {
+    if (commit_due_save()) return;
+    std::string error;
+    if (!save::keep_due(save_root(), error)) {
+        log("fs: the last save can't be kept now (%s): the next start tries again", error.c_str());
+        return;
+    }
+    g_commit_due = false;
+    log("fs: the last save is kept after all");
+}
+
+// Before a stop ends the program: the save another thread is in the middle of, and one that waits to be kept.
+[[maybe_unused]] const bool g_before_end_set = [] {
+    g_before_end = [](bool in_signal) {
+        await_begun_save(2000);
+        // (Without waiting: the thread that stopped may hold the lock.)
+        if (in_signal || !g_write_lock.try_lock_until(std::chrono::steady_clock::now())) return;
+        keep_last_save();
+        g_write_lock.unlock();
+    };
+    return true;
+}();
+
 // (Said here and not only at the commit: a game that gives a save up after a failed write never comes to that.)
 void remember_failed_write(const std::string& guest, int error) {
+    save_settled();
     g_lost_writes.try_emplace(guest, error);
     tell_save_failed();
 }
@@ -342,7 +696,71 @@ void query_mount_cache_size(CPU& c) {
 }
 NX_HLE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", query_mount_cache_size);
 
-void mount_rom(CPU& c) { c.x[0] = mount(str(c.x[0]), qilin::native_path(process().romfs), false); }
+struct ModsChosen {
+    std::vector<std::string> off, order;
+    std::atomic<bool> known{false};
+};
+ModsChosen& mods_chosen() {
+    static ModsChosen chosen;  // (set before the game's threads start)
+    return chosen;
+}
+
+// The player's mods, looked through once: from fs_choose_mods on, while the window is made; the game's mount waits for
+// what is left of it. TOAD_MODS=0 leaves them out for a run.
+std::shared_ptr<const fs_guest::ModFiles> mods_in_use() {
+    const auto read_them = [] {
+        std::shared_ptr<const fs_guest::ModFiles> found;
+        if (!qilin::rt::env_switch("TOAD_MODS", true)) return found;
+        auto read = std::make_shared<fs_guest::ModFiles>(fs_guest::read_mods(data_root() / "mods", mods_chosen().off,
+                                                                               qilin::native_path(process().romfs), mods_chosen().order));
+        for (const std::string& name : read->packed) {
+            log("mods: %s is still packed: unpack it into a folder of its own in the mods folder", name.c_str());
+            tell_player("The mod {0} is still packed: unpack it into a folder of its own in the mods folder.", name);
+        }
+        for (const auto& mod : read->mods)
+            log("mods: %s: %zu file%s, %zu of them in place of the game's%s%s", mod.name.c_str(), mod.files,
+                mod.files == 1 ? "" : "s", mod.replacing,
+                mod.files && !mod.replacing ? ": nothing will change (is it laid out as in the game, and for this game?)" : "",
+                mod.code ? "; its changes to the program (exefs) can't be used here" : "");
+        if (!read->entries.empty()) found = std::move(read);
+        return found;
+    };
+    static const std::shared_ptr<const fs_guest::ModFiles> mods = [&]() -> std::shared_ptr<const fs_guest::ModFiles> {
+        try {
+            return read_them();
+        } catch (const std::exception& e) {
+            log("mods: they can't be read (%s): the game runs without them", e.what());
+            return nullptr;
+        }
+    }();
+    return mods;
+}
+
+// The same for an add-on content's files: a mod's folder of that title id.
+std::shared_ptr<const fs_guest::ModFiles> add_on_mods(uint64_t title, const stdfs::path& root) {
+    static std::mutex lock;
+    static std::map<uint64_t, std::shared_ptr<const fs_guest::ModFiles>> known;
+    const std::lock_guard hold(lock);
+    const auto [at, fresh] = known.try_emplace(title);
+    if (!fresh || !qilin::rt::env_switch("TOAD_MODS", true)) return at->second;
+    std::shared_ptr<fs_guest::ModFiles> read;
+    try {
+        read = std::make_shared<fs_guest::ModFiles>(
+            fs_guest::read_mods(data_root() / "mods", mods_chosen().off, root, mods_chosen().order, title));
+    } catch (const std::exception& e) {
+        log("mods: those for the add-on content can't be read (%s): the game runs without them", e.what());
+        return nullptr;
+    }
+    for (const auto& mod : read->mods)
+        log("mods: %s: %zu file%s for the add-on content %s, %zu of them in place of its own", mod.name.c_str(), mod.files,
+            mod.files == 1 ? "" : "s", fs_guest::title_name(title).c_str(), mod.replacing);
+    if (!read->entries.empty()) at->second = std::move(read);
+    return at->second;
+}
+
+void mount_rom(CPU& c) {
+    c.x[0] = mount_locked(str(c.x[0]), qilin::native_path(process().romfs), false, false, mods_in_use());
+}
 NX_HLE("_ZN2nn2fs8MountRomEPKcPvm", mount_rom);
 
 // Makes the (empty) save data if there's none, after finishing or dropping a commit a crash cut short.
@@ -356,12 +774,12 @@ void ensure_save_data(CPU& c) {
         return;
     }
     std::string error;
-    if (!save_mounted() && !save::recover(data_root(), error)) {
+    if (!save_mounted() && !save::recover(save_root(), error)) {
         log("fs: EnsureSaveData: %s", error.c_str());
         c.x[0] = kTargetLocked;
         return;
     }
-    stdfs::create_directories(save::save_folder(data_root()), ec);
+    stdfs::create_directories(save::save_folder(save_root()), ec);
     c.x[0] = ec ? kTargetLocked : 0;
 }
 NX_HLE("_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE", ensure_save_data);
@@ -385,6 +803,12 @@ void mount_save_data(CPU& c) {
         c.x[0] = kMountNameAlreadyExists;
         return;
     }
+    if (!save_mounted() && !commit_due_save()) {
+        // Still not to be kept: the game reads what it wrote, not the save before it.
+        log("fs: MountSaveData(%s): the last save still can't be kept: the game goes on with its working copy", name);
+        c.x[0] = mount_locked(name, save::working_folder(save_root()), true, true);
+        return;
+    }
     if (!save_mounted()) {
         std::error_code ec;
         stdfs::create_directories(data_root(), ec);
@@ -395,32 +819,37 @@ void mount_save_data(CPU& c) {
         }
         std::string error;
         g_lost_writes.clear();  // (a fresh working copy: what was lost went with the old one)
-        g_save_unread = false;
+        forget_unread();
         g_save_uncopied = false;
-        if (!save::open_working(data_root(), error)) {
+        if (!save::open_working(save_root(), error)) {
             log("fs: MountSaveData(%s): %s", name, error.c_str());
             tell_save_failed();
-            const save::RecoveryPreview there = save::preview_recovery(data_root());
+            const save::RecoveryPreview there = save::preview_recovery(save_root());
             if (there.action == save::RecoveryPreview::Action::blocked) {
                 c.x[0] = kTargetLocked;
                 return;
             }
-            c.x[0] = mount_locked(name, there.source.empty() ? save::save_folder(data_root()) : there.source, false, true);
+            c.x[0] = mount_locked(name, there.source.empty() ? save::committed_folder(save_root()) : there.source, false, true);
             g_save_uncopied = c.x[0] == 0;
             return;
         }
+        tell_where_unread(true);
     } else if (!copy_save_after_all()) {
         c.x[0] = kTargetLocked;
         return;
     }
-    c.x[0] = mount_locked(name, save::working_folder(data_root()), true, true);
+    c.x[0] = mount_locked(name, save::working_folder(save_root()), true, true);
 }
 NX_HLE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", mount_save_data);
 
 // The working copy becomes the committed save, in one step (commit.hpp). Files still open for writing are taken
 // as they are now (the console refuses the commit; the game closes its file first).
 void commit_save_data(CPU& c) {
+    const qilin::rt::Waiting waiting(qilin::rt::WaitFor::save);
     const std::lock_guard<WritersTurn> wk(g_write_lock);  // (held to the end: no write, delete or unmount meanwhile)
+    struct Settled {
+        ~Settled() { save_settled(); }  // (kept or refused: nothing more comes of it by itself)
+    } const settled;
     std::unique_lock lk(g_lock);
     int found = 0;  // 0 none, 1 not the save's, 2 the save's
     {
@@ -436,9 +865,8 @@ void commit_save_data(CPU& c) {
         c.x[0] = kUnsupportedOperation;
         return;
     }
-    if (g_save_unread) {
-        log("fs: CommitSaveData(%s): the save there couldn't be read: it is left as it is", str(c.x[0]));
-        tell_save_failed();
+    if (g_save_unread && save_place_gone()) {
+        tell_save_place_gone();
         c.x[0] = kTargetLocked;
         return;
     }
@@ -475,8 +903,15 @@ void commit_save_data(CPU& c) {
     // The copy and its syncs without g_lock: other threads' reads go on (the writers wait for g_write_lock).
     lk.unlock();
     std::string error;
-    const bool ok = save::commit(data_root(), error);
+    const bool ok = save::commit(save_root(), error, {}, g_save_unread);
     if (!error.empty()) log("fs: CommitSaveData(%s): %s", str(c.x[0]), error.c_str());
+    if (ok && g_save_failed) tell_player("The game was saved this time.");
+    if (ok) forget_unread(), tell_where_unread(false);
+    g_save_failed = !ok;  // (save::commit has said it when it failed)
+    if (ok && g_commit_due) save::forget_due(save_root());
+    if (!ok) save::mark_due(save_root(), g_save_unread);
+    g_commit_due = !ok;
+    if (!ok) commit_again_later();
     c.x[0] = ok ? 0 : kTargetLocked;
 }
 NX_HLE("_ZN2nn2fs14CommitSaveDataEPKc", commit_save_data);
@@ -491,7 +926,8 @@ void mount_aoc(CPU& c) {
         c.x[0] = kTargetNotFound;
         return;
     }
-    c.x[0] = mount(str(c.x[0]), qilin::native_path(it->second), false);
+    const stdfs::path root = qilin::native_path(it->second);
+    c.x[0] = mount_locked(str(c.x[0]), root, false, false, add_on_mods(id, root), uint32_t(id - kAocTitleBase));
 }
 NX_HLE("_ZN2nn2fs17MountAddOnContentEPKciPvm", mount_aoc);
 
@@ -522,10 +958,10 @@ void unmount(CPU& c) {
     }
     closing.clear();  // (its files closed before its working copy is removed: Windows won't remove an open file)
     const bool was_save = gone.mapped().save;
-    if (was_save && !save_mounted()) {
-        g_save_uncopied = false;
+    if (was_save && !save_mounted()) g_save_uncopied = false, save_settled();
+    if (was_save && !save_mounted() && commit_due_save()) {
         std::error_code ec;
-        stdfs::remove_all(save::working_folder(data_root()), ec);
+        stdfs::remove_all(save::working_folder(save_root()), ec);
         if (ec) log("fs: Unmount(%s): could not remove the working copy: %s", str(c.x[0]), ec.message().c_str());
     }
 }
@@ -542,7 +978,29 @@ void get_entry_type(CPU& c) {
         return;
     }
     // The host's look at the entry without g_lock (only the host path is used: resolve copies it from the table).
-    const std::optional<ResolvedPath> p = resolve(str(c.x[1]));
+    std::optional<ResolvedPath> p = resolve(str(c.x[1]));
+    if (p && !p->writable) {
+        // The game asks this of each file just before it opens it: it is opened here, and kept for that. (Three
+        // questions to the disk, or to a network folder, are one so.)
+        Found found = find_file(*p);
+        if (!found.f && !found.directory) {
+            c.x[0] = kPathNotFound;
+            return;
+        }
+        st<uint32_t>(c.x[0], found.directory ? 0 : 1);
+        c.x[0] = 0;
+        // (Not the save's: open, its folder can't be moved aside for the next commit.)
+        if (found.f && !p->save) {
+            Found before;  // (closed after the locks)
+            const std::shared_lock mounts(g_mounts_lock);
+            if (Mount* m = same_mount(p->mount_name, p->mount_id)) {
+                const std::lock_guard handles(m->handles);
+                before = std::exchange(m->probe, std::move(found));
+                m->probed = std::move(p->path);
+            }
+        }
+        return;
+    }
     std::error_code ec;
     const stdfs::file_status s = p ? stdfs::status(p->path, ec) : stdfs::file_status{};
     if (!p || (!stdfs::is_regular_file(s) && !stdfs::is_directory(s))) {
@@ -611,6 +1069,7 @@ void create_file(CPU& c) {
         c.x[0] = kPathNotFound;
         return;
     }
+    save_changes();
     errno = 0;
     FILE* f = qilin::rt::open_file(p->path, "wbx");
     if (!f) {
@@ -651,6 +1110,7 @@ void delete_file(CPU& c) {
         return;
     }
     const std::string guest = str(c.x[0]);
+    if (p->mount->writable) save_changes();
     c.x[0] = !p->mount->writable ? kUnsupportedOperation : stdfs::remove(p->path, ec) ? 0 : kTargetLocked;
     if (c.x[0] == 0) forget_failed_write(guest);
 }
@@ -669,6 +1129,7 @@ void create_directory(CPU& c) {
         c.x[0] = kPathAlreadyExists;
         return;
     }
+    if (p->mount->writable) save_changes();
     c.x[0] = !p->mount->writable ? kUnsupportedOperation : stdfs::create_directory(p->path, ec) ? 0 : kTargetLocked;
 }
 NX_HLE("_ZN2nn2fs15CreateDirectoryEPKc", create_directory);
@@ -688,6 +1149,7 @@ void delete_directory(CPU& c) {
     }
     // A folder with something in it: DirectoryNotEmpty, as the console says it (not "locked").
     // (POSIX lets rmdir say EEXIST for it too.)
+    save_changes();
     if (stdfs::remove(p->path, ec)) {
         c.x[0] = 0;
         return;
@@ -727,6 +1189,7 @@ void rename_entry(CPU& c, stdfs::file_type type) {
         c.x[0] = kTargetLocked;
         return;
     }
+    save_changes();
     qilin::rt::rename_exclusive(source->path, target->path, ec);
     c.x[0] = !ec ? 0 : ec == std::errc::file_exists ? kPathAlreadyExists : kTargetLocked;
 }
@@ -745,7 +1208,44 @@ File* file(uint64_t handle) {
     return it == g_files.end() ? nullptr : &it->second;
 }
 
+void open_read_only(CPU& c, ResolvedPath& p, const char* guest, uint32_t mode) {
+    Found found = find_file(p);
+    if (!found.f) {
+        // (Always said: the game looks first whether a file is there, and stops over one that it needs and isn't.)
+        log("fs: the game's file %s can't be opened: %s", guest,
+            found.directory ? "it is a folder" : "it isn't there, or may not be read");
+        // One that is there, but another program keeps or that may not be read: the player can do something about it.
+        if (std::error_code none; !found.directory && stdfs::is_regular_file(p.path, none))
+            tell_player("{0} can't be read: the game may stop. Check the drive, then copy or extract the game's files again.",
+                        qilin::utf8_path(p.path.filename()));
+        c.x[0] = kPathNotFound;
+        return;
+    }
+    uint64_t h = 0;
+    {
+        const std::shared_lock mounts(g_mounts_lock);
+        if (Mount* m = same_mount(p.mount_name, p.mount_id)) {
+            const std::lock_guard handles(m->handles);
+            h = p.mount_id << 32 | m->next_handle++;
+            if (!uint32_t(h)) h = p.mount_id << 32 | m->next_handle++;  // (0 after 4 billion opens: skipped)
+            m->files[h] = File{std::move(found.f), int(mode), guest, m, found.size, std::move(p.path)};
+        }
+    }
+    if (!h) {  // unmounted meanwhile
+        c.x[0] = kPathNotFound;
+        return;
+    }
+    remember_opened(guest);
+    if (g_read_ahead) g_read_ahead->opened(load_name(p.add_on, p.inside));
+    if (g_trace) log("fs: OpenFile(%s, %u) -> %llx", guest, unsigned(mode), (unsigned long long)h);
+    st<uint64_t>(c.x[0], h);
+    c.x[0] = 0;
+}
+
 void open_file(CPU& c) {
+    stdfs::path opening;
+    qilin::rt::Waiting waiting(qilin::rt::WaitFor::file, "(being opened)");
+    waiting.about(opening);
     if (!guest_buffer_fits(c.x[0], sizeof(uint64_t))) {
         c.x[0] = kOutOfRange;
         return;
@@ -761,6 +1261,7 @@ void open_file(CPU& c) {
         return;
     }
     auto p = resolve(guest);
+    if (p) opening = p->path;
     if (p && p->save && !p->writable) {
         if (mode & 2) {
             const std::lock_guard<WritersTurn> wk(g_write_lock);  // (before g_lock)
@@ -769,7 +1270,7 @@ void open_file(CPU& c) {
         } else if (std::error_code none; stdfs::is_regular_file(p->path, none)) {
             FILE* const f = open_save_to_read(p->path);
             if (!f) {
-                g_save_unread = true;
+                save_unread(guest);
                 c.x[0] = kTargetLocked;
                 return;
             }
@@ -777,73 +1278,54 @@ void open_file(CPU& c) {
         }
     }
     // A read-only mount's file (the RomFS's, add-on content's) takes no g_lock at all: it goes in its mount's table.
-    const bool read_only = p && !p->writable;
+    if (p && !p->writable) {
+        if (mode & 2) {
+            std::error_code none;
+            c.x[0] = stdfs::is_regular_file(p->path, none) ? kUnsupportedOperation : kPathNotFound;
+            return;
+        }
+        open_read_only(c, *p, guest, mode);
+        return;
+    }
     // A file opened to read is looked for and opened without g_lock: every thread's ReadFile of a save file takes
     // it, and the host's open (a cold disk, a virus scanner looking at it first: tens of ms) held them up behind it.
     // Its mount is checked again after.
     const bool unlocked = p && !(mode & 2);
     std::unique_lock lk(g_lock, std::defer_lock);
-    if (!read_only && !unlocked) lk.lock();
+    if (!unlocked) lk.lock();
     std::error_code ec;
     const stdfs::file_status status = p ? stdfs::status(p->path, ec) : stdfs::file_status{};
-    // (One of the save's that can't even be asked about isn't missing: the game would begin a new save over it.)
-    const bool found = p && (stdfs::is_regular_file(status) || (p->save && status.type() == stdfs::file_type::none));
-    const bool allowed = found && (!(mode & 2) || p->writable);
+    // (One that can't even be asked about isn't missing: the game would begin a new save over it.)
+    const bool found = p && (stdfs::is_regular_file(status) || status.type() == stdfs::file_type::none);
     std::shared_ptr<FILE> f;
-    if (allowed)
-        if (FILE* opened = (mode & 2) ? qilin::rt::open_held_file(p->path, "r+b")
-                           : p->save  ? open_save_to_read(p->path)
-                                      : qilin::rt::open_file(p->path, "rb"))
+    if (found)
+        if (FILE* opened = (mode & 2) ? qilin::rt::open_held_file(p->path, "r+b") : open_save_to_read(p->path))
             f.reset(opened, [](FILE* x) { std::fclose(x); });
-    if (read_only && found && f) {
-        uint64_t h = 0;
-        {
-            const std::shared_lock mounts(g_mounts_lock);
-            if (Mount* m = same_mount(p->mount_name, p->mount_id)) {
-                const std::lock_guard handles(m->handles);
-                h = p->mount_id << 32 | m->next_handle++;
-                if (!uint32_t(h)) h = p->mount_id << 32 | m->next_handle++;  // (0 after 4 billion opens: skipped)
-                m->files[h] = File{std::move(f), int(mode), guest, m};
-            }
-        }
-        if (!h) {  // unmounted meanwhile
-            c.x[0] = kPathNotFound;
-            return;
-        }
-        if (g_trace) log("fs: OpenFile(%s, %u) -> %llx", guest, unsigned(mode), (unsigned long long)h);
-        st<uint64_t>(c.x[0], h);
-        c.x[0] = 0;
-        return;
-    }
     // A writable mount's, with the files' table locked now (and g_lock too for a file opened to write): still the
     // mount the path was resolved in (the path was resolved before the locks were taken). A file opened to read
     // goes in the table without g_lock: an unmount removes the mount and its files with g_files_lock held, so the
-    // mount found here keeps until the file is in. (A read-only mount's file comes here only refused or not opened.)
+    // mount found here keeps until the file is in.
     std::unique_lock files(g_files_lock, std::defer_lock);
     const Mount* where = nullptr;
-    if (p && !read_only) {
+    if (p) {
         files.lock();
         const std::shared_lock mounts(g_mounts_lock);
         where = same_mount(p->mount_name, p->mount_id);
     }
     if (!found && where && p->save && save_place_gone()) {  // not missing: the game would begin a new save
         if (mode & 2) tell_save_place_gone();
-        else g_save_unread = true;
+        else save_unread(guest);
         c.x[0] = kTargetLocked;
         return;
     }
-    if (!found || (!read_only && !where)) {
+    if (!found || !where) {
         if (g_trace) log("fs: OpenFile(%s): not found", guest);
         c.x[0] = kPathNotFound;
         return;
     }
-    if (!allowed) {
-        c.x[0] = kUnsupportedOperation;
-        return;
-    }
     if (!f) {
-        if (p->save && !(mode & 2)) {
-            g_save_unread = true;
+        if (!(mode & 2)) {
+            save_unread(guest);
         } else if (p->save) {
             log("fs: OpenFile(%s): the save can't be opened to write", guest);
             tell_save_failed();
@@ -852,7 +1334,7 @@ void open_file(CPU& c) {
         return;
     }
     const uint64_t h = g_next_handle++;
-    g_files[h] = {std::move(f), int(mode), guest, where};
+    g_files[h] = File{std::move(f), int(mode), guest, where};
     files.unlock();
     if (g_trace) log("fs: OpenFile(%s, %u) -> %llx", guest, unsigned(mode), (unsigned long long)h);
     st<uint64_t>(c.x[0], h);
@@ -890,6 +1372,13 @@ void close_file(CPU& c) {
 }
 NX_HLE("_ZN2nn2fs9CloseFileENS0_10FileHandleE", close_file);
 
+// The name the game opened a writable mount's file by.
+std::string name_of(uint64_t handle) {
+    const std::lock_guard files(g_files_lock);
+    const auto it = g_files.find(handle);
+    return it == g_files.end() ? std::string() : it->second.guest;
+}
+
 // ReadFile(size_t* read, FileHandle, int64 offset, void* buffer, size_t size[, const ReadOption&])
 void read_file(CPU& c) {
     std::shared_lock<std::shared_mutex> reader;
@@ -901,8 +1390,13 @@ void read_file(CPU& c) {
     }
     const int64_t offset = int64_t(c.x[2]);
     bool unlocked = false;  // the file taken without g_lock: its size asked of the host after
+    int64_t known_size = -1;    // a read-only mount's: as it was opened
+    stdfs::path root, path;
+    std::string of_save;  // the save's file, where that matters: in a read-only mount, or some of it couldn't be read
+    qilin::rt::Waiting waiting(qilin::rt::WaitFor::file);
+    waiting.about(path);
     if (read_only_handle(c.x[1])) {
-        // A read-only mount's file: its mount's lock only, and the size asked of the host after it.
+        // A read-only mount's file: its mount's lock only.
         unlocked = true;
         int mode = 0;
         if (!with_read_only_file(c.x[1], [&](const File& file_, const Mount& m) {
@@ -910,6 +1404,8 @@ void read_file(CPU& c) {
                 if (!(mode & 1) || (requested && !c.x[3])) return;
                 reader = std::shared_lock(m.readers);
                 f = file_.f;
+                known_size = file_.size, root = m.root, path = file_.path;
+                if (m.save) of_save = file_.guest;
             })) {
             c.x[0] = kTargetNotFound;
             return;
@@ -927,11 +1423,12 @@ void read_file(CPU& c) {
         if (it != g_files.end() && !(it->second.mode & 2) && (it->second.mode & 1) && (!requested || c.x[3])) {
             reader = std::shared_lock(it->second.mount->readers);
             f = it->second.f;
+            if (g_save_unread) of_save = it->second.guest;
             unlocked = true;
         }
     }
     if (unlocked) {
-        const int64_t size = plat::file_size(f.get());
+        const int64_t size = known_size >= 0 ? known_size : plat::file_size(f.get());
         if (size < 0 || !fs_guest::read_fits(offset, size)) {
             if (c.x[0]) st<uint64_t>(c.x[0], 0);
             c.x[0] = size < 0 ? kTargetLocked : kOutOfRange;
@@ -952,6 +1449,7 @@ void read_file(CPU& c) {
         }
         reader = std::shared_lock(file_->mount->readers);
         f = file_->f;
+        if (g_save_unread) of_save = file_->guest;
         if (const int e = (file_->mode & 2) ? flush_error(f.get()) : 0) {
             remember_failed_write(file_->guest, e);
             if (c.x[0]) st<uint64_t>(c.x[0], 0);
@@ -971,24 +1469,26 @@ void read_file(CPU& c) {
         c.x[0] = kOutOfRange;
         return;
     }
-    // Read to host storage first. Copying into watched guest memory then reaches the texture change tracker.
-    constexpr size_t kReadChunk = 65536;
-    uint64_t read = 0;
-    std::error_code error;
-    if (requested) {
-        thread_local std::vector<uint8_t> scratch;
-        scratch.resize(static_cast<size_t>(std::min<uint64_t>(requested, kReadChunk)));
-        auto* target = reinterpret_cast<uint8_t*>(c.x[3]);
-        while (read < requested) {
-            const uint64_t count = std::min<uint64_t>(requested - read, scratch.size());
-            const uint64_t got = plat::read_at(f.get(), offset + static_cast<int64_t>(read), scratch.data(), count, &error);
-            std::memcpy(target + read, scratch.data(), static_cast<size_t>(got));
-            read += got;
-            if (got < count || error) break;
-        }
+    // Straight into the game's buffer, in one go. (read_at opens pages the renderer watches.)
+    if (known_size >= 0) {
+        const bool whole = [&] {
+            const struct Reading {
+                Reading() { g_game_reads.fetch_add(1, std::memory_order_relaxed); }
+                ~Reading() { g_game_reads.fetch_sub(1, std::memory_order_relaxed); }
+            } reading;
+            return !requested || read_found(c.x[1], f, root, path, offset, reinterpret_cast<void*>(c.x[3]), requested);
+        }();
+        if (c.x[0]) st<uint64_t>(c.x[0], whole ? requested : 0);
+        c.x[0] = whole ? 0 : kTargetLocked;
+        if (!of_save.empty() && !whole) save_unread(of_save);
+        else if (!of_save.empty() && requested && g_save_unread) save_read(of_save);
+        return;
     }
     // (Only the save's mount can be written: this is one of its files.)
-    if (!read_only_handle(c.x[1]) && (error || read)) g_save_unread = bool(error);
+    std::error_code error;
+    const uint64_t read = requested ? plat::read_at(f.get(), offset, reinterpret_cast<void*>(c.x[3]), requested, &error) : 0;
+    if (error) save_unread(name_of(c.x[1]));
+    else if (read && !of_save.empty()) save_read(of_save);
     if (c.x[0]) st<uint64_t>(c.x[0], read);
     c.x[0] = error ? kTargetLocked : 0;
 }
@@ -998,6 +1498,7 @@ NX_HLE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", read_file);
 // WriteFile(FileHandle, int64 offset, const void* buffer, size_t size, const WriteOption&): bit 0 of the option
 // flushes.
 void write_file(CPU& c) {
+    const qilin::rt::Waiting waiting(qilin::rt::WaitFor::save);
     if (read_only_handle(c.x[0])) {  // a read-only mount's file (or none): no writers' lock to wait for
         c.x[0] = kUnsupportedOperation;
         return;
@@ -1021,6 +1522,7 @@ void write_file(CPU& c) {
         c.x[0] = kOutOfRange;  // a negative offset, or past the end without AllowAppend
         return;
     }
+    save_changes();
     // (64-bit: a long is 32 bits on Windows)
     int e = flush_error(f->f.get());
     if (!e && c.x[3]) {
@@ -1056,6 +1558,7 @@ void write_file(CPU& c) {
 NX_HLE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", write_file);
 
 void flush_file(CPU& c) {
+    const qilin::rt::Waiting waiting(qilin::rt::WaitFor::save);
     if (read_only_handle(c.x[0])) {  // a read-only mount's file has nothing to flush (and waits for no writer)
         c.x[0] = with_read_only_file(c.x[0], [](const File&, const Mount&) {}) ? 0 : kTargetNotFound;
         return;
@@ -1090,15 +1593,10 @@ void get_file_size(CPU& c) {
         c.x[0] = kOutOfRange;
         return;
     }
-    if (read_only_handle(c.x[1])) {  // a read-only mount's file: its mount's lock only, the host asked after it
-        std::shared_ptr<FILE> kept;
-        if (!with_read_only_file(c.x[1], [&](const File& file_, const Mount&) { kept = file_.f; })) {
+    if (read_only_handle(c.x[1])) {  // a read-only mount's file: its mount's lock only, its size as it was opened
+        int64_t size = -1;
+        if (!with_read_only_file(c.x[1], [&](const File& file_, const Mount&) { size = file_.size; })) {
             c.x[0] = kTargetNotFound;
-            return;
-        }
-        const int64_t size = plat::file_size(kept.get());
-        if (size < 0) {
-            c.x[0] = kTargetLocked;
             return;
         }
         st<int64_t>(c.x[0], size);
@@ -1161,6 +1659,7 @@ void set_file_size(CPU& c) {
         c.x[0] = kOutOfRange;
         return;
     }
+    save_changes();
     if (const int e = flush_error(f->f.get())) {
         remember_failed_write(f->guest, e);
         c.x[0] = write_error(e);
@@ -1189,7 +1688,9 @@ void open_directory(CPU& c) {
     std::unique_lock lk(g_lock, std::defer_lock);
     if (!unlocked) lk.lock();
     std::error_code ec;
-    if (!p || !stdfs::is_directory(p->path, ec)) {
+    bool there = p && stdfs::is_directory(p->path, ec);
+    if (!there && unlocked && await_files(p->root)) there = stdfs::is_directory(p->path, ec);
+    if (!there) {
         c.x[0] = kPathNotFound;
         return;
     }
@@ -1211,13 +1712,26 @@ void open_directory(CPU& c) {
         if (!directory && !with_sizes && !it->is_regular_file(entry_ec)) continue;
         const uintmax_t size = directory || !with_sizes ? 0 : it->file_size(entry_ec);
         if (entry_ec || size > INT64_MAX) continue;
-        d.entries.push_back({qilin::utf8_path(it->path().filename()), directory, int64_t(size)});
+        std::string name = qilin::utf8_path(it->path().filename());
+        if (unlocked && fs_guest::litter(name)) continue;  // (a Mac's "._Player.szs" beside each file on a stick, say)
+        d.entries.push_back({std::move(name), directory, int64_t(size)});
     }
     if (ec) {
         log("fs: OpenDirectory(%s): %s", str(c.x[1]), ec.message().c_str());
         c.x[0] = kTargetLocked;
         return;
     }
+    if (p->mods)
+        p->mods->each_in(p->inside, [&](std::string_view name, const fs_guest::ModFiles::Entry& entry) {
+            if (entry.directory ? !(mode & 1) : !(mode & 2)) return;
+            std::error_code entry_ec;
+            const uintmax_t size = entry.directory || !with_sizes ? 0 : stdfs::file_size(entry.path, entry_ec);
+            if (entry_ec || size > INT64_MAX) return;
+            // (In place of the game's own of that name, which keeps its spelling.)
+            const auto games = std::ranges::find_if(d.entries, [&](const Dir::Entry& e) { return fs_guest::same_name(e.name, name); });
+            if (games != d.entries.end()) games->directory = entry.directory, games->size = int64_t(size);
+            else d.entries.push_back({std::string(name), entry.directory, int64_t(size)});
+        });
     std::ranges::sort(d.entries, {}, &Dir::Entry::name);
     if (unlocked) {
         uint64_t h = 0;
@@ -1354,11 +1868,142 @@ bool fs_wait_idle(int ms) {
     return lock.try_lock_until(until);
 }
 
+// How often a save that couldn't be kept is tried again; 0: only at the game's next save and on the way out.
+void fs_commit_again_every(int ms) { g_commit_again_ms = ms; }
+
+// A copy of the save as the game last committed it, beside it in the data folder (the settings menu's button), with no
+// commit under way meanwhile. Any thread but the game's.
+save::Result fs_backup_save(int ms) {
+    std::unique_lock writers(g_write_lock, std::defer_lock);
+    if (!writers.try_lock_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(ms, 0))))
+        return {false, "the game is busy with its files", {}};
+    return save::backup_save_in_use(save::player_folder(data_root(), fs_player()), "menu");
+}
+
+// A new player (players.hpp) whose save is empty, or a copy of the one playing as the game last committed it.
+std::optional<int> fs_add_player(int ms, bool copy, std::string& error) {
+    std::unique_lock writers(g_write_lock, std::defer_lock);
+    if (!writers.try_lock_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(ms, 0)))) {
+        error = "the game is busy with its files";
+        return std::nullopt;
+    }
+    return save::add_player(data_root(), error, copy ? fs_player() : 0);
+}
+
+// The mods the player's settings leave out, and the order of the others, before the game starts.
+void fs_choose_mods(std::vector<std::string> off, std::vector<std::string> order) {
+    mods_chosen().off = std::move(off), mods_chosen().order = std::move(order);
+    mods_chosen().known.store(true, std::memory_order_release);
+    std::error_code ec;
+    if (!stdfs::is_directory(data_root() / "mods", ec)) return;
+    try {  // (many small files to look at: begun now, not when the game mounts its files)
+        std::thread([] { (void)mods_in_use(); }).detach();
+    } catch (const std::system_error&) {
+    }
+}
+
+// The mods there are, with how many files each has (none: it isn't laid out as the game's own files are).
+std::vector<fs_guest::ModFiles::Mod> fs_mods() {
+    const stdfs::path folder = data_root() / "mods";
+    std::vector<fs_guest::ModFiles::Mod> mods = fs_guest::read_mods(folder, {}, qilin::native_path(process().romfs)).mods;
+    for (const auto& [id, dir] : process().aoc)
+        if (valid_aoc_title(id))
+            for (const auto& more : fs_guest::read_mods(folder, {}, qilin::native_path(dir), {}, id).mods)
+                for (auto& mod : mods)
+                    if (mod.name == more.name) mod.files += more.files, mod.replacing += more.replacing;
+    return mods;
+}
+
+// What the last start loaded is read from the disk from now on, while the window and the graphics device are made
+// (read_ahead.hpp). Once, before the game starts. TOAD_READ_AHEAD=0: not in this run.
+void fs_read_ahead() {
+    if (g_read_ahead || !qilin::rt::env_switch("TOAD_READ_AHEAD", true)) return;
+    ReadAhead::Uses uses;
+    uses.order = data_root() / "loading-order.txt";
+    uses.log = [](const std::string& line) { log("%s", line.c_str()); };
+    uses.damaged = [](const stdfs::path& file, const char* problem) {
+        // (A mod's: the game gets its own file instead, and the log names the mod's: unusable().)
+        const auto mods = data_root() / "mods";
+        if (std::ranges::mismatch(mods, file).in1 == mods.end()) return;
+        log("fs: %s is damaged: %s. Copy or extract the game's files again.",
+            qilin::utf8_path(file).c_str(), problem);
+        tell_player("{0} is damaged: the game may stop. Copy or extract the game's files again.", qilin::utf8_path(file.filename()));
+    };
+    uses.find = [](std::string_view name) -> std::optional<stdfs::path> {
+        const size_t colon = name.find(':');
+        if (colon == name.npos) return std::nullopt;
+        const std::string_view inside = name.substr(colon + 1);
+        // Which mods there are is known only once the settings are read (fs_choose_mods). Not known in time: this file
+        // isn't read ahead. (Looked through before, the mods would be those of no choice for the whole run.)
+        static const bool any = [] {
+            std::error_code ec;
+            return stdfs::is_directory(data_root() / "mods", ec);
+        }();
+        if (any) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!mods_chosen().known.load(std::memory_order_acquire)) {
+                if (std::chrono::steady_clock::now() >= until) return std::nullopt;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        stdfs::path root;
+        std::shared_ptr<const fs_guest::ModFiles> mods;
+        if (name.starts_with("rom:")) {
+            root = qilin::native_path(process().romfs);
+            if (any) mods = mods_in_use();
+        } else {
+            const auto at = process().aoc.find(kAocTitleBase + uint64_t(std::strtoul(std::string(name.substr(3, colon - 3)).c_str(), nullptr, 10)));
+            if (at == process().aoc.end()) return std::nullopt;
+            root = qilin::native_path(at->second);
+            if (any) mods = add_on_mods(at->first, root);
+        }
+        if (mods)
+            if (const auto* own = mods->find(inside); own && !own->directory) return own->path;
+        return root / qilin::native_path(inside).make_preferred();  // (after \\?\ a / is no separator: qilin::deep_path)
+    };
+    // The next course is read while this one is played. (With half a gigabyte still free after it: on a small device the
+    // memory is the game's and the graphics driver's.)
+    uses.busy = [] { return g_game_reads.load(std::memory_order_relaxed) > 0; };
+    uses.room = [](uint64_t bytes) { return free_memory().value_or(0) >= bytes + (uint64_t{512} << 20); };
+    // The driver's own pipeline cache (tens of MB, one for each graphics device: the last used) and what the renderer noted:
+    // the graphics device is no sooner made than the window waits for them.
+    std::error_code ec;
+    stdfs::path cache;
+    stdfs::file_time_type newest{};
+    for (stdfs::directory_iterator it(data_root() / "pipelines", ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code none;
+        if (const auto date = it->last_write_time(none); !none && it->path().extension() == ".cache" && (cache.empty() || date > newest))
+            cache = it->path(), newest = date;
+    }
+    if (!cache.empty()) uses.first = {cache, stdfs::path(cache).replace_extension(".keys"), data_root() / "pipelines" / "shaders.index"};
+    g_read_ahead = ReadAhead::start(std::move(uses));
+}
+
+// Whether a thread of the game's waits for its files' drive to come back: no picture comes meanwhile, so the window
+// shows the last one again with what the player is told.
+bool fs_files_awaited() { return g_files_awaited.load(std::memory_order_relaxed) > 0; }
+
+// The files the game opened last, the newest first, for a crash's report. Takes no lock.
+const char* fs_last_files() {
+    static char text[kLastFiles * 100];
+    const uint32_t n = g_last_files_count.load(std::memory_order_acquire);
+    size_t at = 0;
+    for (uint32_t k = 0; k < std::min<uint32_t>(n, kLastFiles); ++k) {
+        const char* name = g_last_files[(n - 1 - k) % kLastFiles];
+        if (k) text[at++] = ',', text[at++] = ' ';
+        for (size_t i = 0; i < sizeof g_last_files[0] - 1 && name[i]; ++i) text[at++] = name[i];
+    }
+    text[at] = 0;
+    return text;
+}
+
 // fs_wait_idle for the way out: the lock is kept (never let go: the program ends with _Exit), so that no save begins
 // in the moment between the wait and the end and is cut short there.
 bool fs_hold_for_exit(int ms) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(ms, 0));
+    await_begun_save(std::min(ms, 1000));
     if (!g_write_lock.try_lock_until(until)) return false;
+    keep_last_save();
     g_write_lock.rest();
     return g_lock.try_lock_until(until);
 }
@@ -1369,7 +2014,15 @@ std::vector<int32_t> installed_aoc() {
     for (const auto& [id, dir] : process().aoc) {
         if (!valid_aoc_title(id)) continue;
         std::error_code ec;
-        if (stdfs::is_directory(qilin::native_path(dir), ec)) out.push_back(int32_t(id - kAocTitleBase));
+        if (stdfs::is_directory(qilin::native_path(dir), ec)) {
+            out.push_back(int32_t(id - kAocTitleBase));
+            continue;
+        }
+        static std::mutex lock;
+        static std::set<uint64_t> told;
+        const std::lock_guard hold(lock);
+        if (told.insert(id).second)
+            log("fs: the add-on content %s is left out: there is no folder %s (layout.txt)", fs_guest::title_name(id).c_str(), dir.c_str());
     }
     return out;
 }

@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -25,6 +26,7 @@
 #include "kernel.h"
 #include "language.hpp"
 #include <nx/guest_buffer.hpp>
+#include "player_notices.hpp"
 #include "process.hpp"
 
 namespace nx {
@@ -438,26 +440,57 @@ NX_HLE("_ZN2nn3aoc16ListAddOnContentEPiii", list_aoc);
 // ---- applets the PC has no counterpart for -----------------------------------------------------------------------
 
 void show_error(CPU& c) {
-    log("nn::err::ShowError(%#x)", uint32_t(c.x[0]));
+    const uint32_t result = uint32_t(c.x[0]);
+    char code[16];  // as the console's dialog writes it
+    std::snprintf(code, sizeof code, "%04u-%04u", 2000 + (result & 0x1FF), (result >> 9) & 0x1FFF);
+    log("nn::err::ShowError(%#x): %s", result, code);
+    tell_player("The game reports an error: {0}", code);
     stub_hit("applet", hle_current_name());
 }
 NX_HLE("_ZN2nn3err9ShowErrorENS_6ResultE", show_error);
 
 void show_aoc_version_error(CPU&) {
     log("nn::err::ShowUnacceptableAddOnContentVersionError");
+    tell_player("The game can't use this version of its add-on content.");
     stub_hit("applet", hle_current_name());
 }
 NX_HLE("_ZN2nn3err40ShowUnacceptableAddOnContentVersionErrorEv", show_aoc_version_error);
 
 void show_shop(CPU&) {
     log("nn::ec::ShowShopAddOnContentList: no shop on the PC");
+    tell_player("There is no shop here. Add-on content plays once your own copy of it is among the game's files.");
     stub_hit("applet", hle_current_name());
 }
 NX_HLE("_ZN2nn2ec24ShowShopAddOnContentListENS_13ApplicationIdE", show_shop);
 NX_HLE("_ZN2nn2ec24ShowShopAddOnContentListENS_13ApplicationIdERKNS_7account10UserHandleE", show_shop);
 
-void stereo_vision_permission(CPU& c) { c.x[0] = 0; }
+// The VR mode (Toy-Con goggles). Not allowed unless the player's settings do (set_vr_allowed), as a parent can forbid it on the
+// console: the game then says so and stays in its menu. Allowed, the game draws a picture for each eye by itself.
+std::atomic<bool> g_vr_allowed{false}, g_vr{false};
+constexpr uint32_t kStereoVisionDenied = 0xD08E;  // what the SDK's BeginVrMode answers when it isn't permitted
+
+void stereo_vision_permission(CPU& c) { c.x[0] = g_vr_allowed ? 1 : 0; }
 NX_HLE("_ZN2nn4pctl27CheckStereoVisionPermissionEb", stereo_vision_permission);
+void begin_vr_mode(CPU& c) {
+    if (!g_vr_allowed) {
+        log("nn::pl::BeginVrMode: the VR mode is off in the settings");
+        c.x[0] = kStereoVisionDenied;
+        return;
+    }
+    if (!g_vr.exchange(true)) log("nn::pl: the VR mode begins");
+    c.x[0] = 0;
+}
+NX_HLE("_ZN2nn2pl11BeginVrModeEv", begin_vr_mode);
+void end_vr_mode(CPU& c) {
+    if (g_vr.exchange(false)) log("nn::pl: the VR mode ends");
+    c.x[0] = 0;
+}
+NX_HLE("_ZN2nn2pl9EndVrModeEv", end_vr_mode);
+
+}  // namespace
+void set_vr_allowed(bool allowed) { g_vr_allowed = allowed; }
+bool vr_mode() { return g_vr; }
+namespace {
 
 // ---- nn::diag -------------------------------------------------------------------------------------------------
 

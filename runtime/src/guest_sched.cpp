@@ -207,9 +207,12 @@ uint64_t frames() {
 void report(State& s, const char* why) {
     const std::unique_lock kernel(g_k, std::try_to_lock);
     const std::lock_guard scheduler(s.m);
-    log("replay: %s: tick %llu, vsync %s at %llu, turn: %llx, %zu waiting for one, %zu on time", why,
-        (unsigned long long)now(), s.vsync ? "on" : "not yet", (unsigned long long)s.next_vsync,
-        s.owner ? (unsigned long long)s.owner->id : 0ull, s.queue.size(), s.timers.size());
+    if (on())
+        log("replay: %s: tick %llu, vsync %s at %llu, turn: %llx, %zu waiting for one, %zu on time", why,
+            (unsigned long long)now(), s.vsync ? "on" : "not yet", (unsigned long long)s.next_vsync,
+            s.owner ? (unsigned long long)s.owner->id : 0ull, s.queue.size(), s.timers.size());
+    else
+        log("%s%s", why, kernel ? "" : " (one of them holds the kernel's lock)");
     std::lock_guard al(kstate::g_all_lock);
     for (const std::weak_ptr<KThread>& w : kstate::g_all) {
         const std::shared_ptr<KThread> t = w.lock();
@@ -219,9 +222,10 @@ void report(State& s, const char* why) {
             for (uint32_t h : t->wait_handles) handles += " " + std::to_string(h);
         const std::string deadline = t->sched_timer ? std::to_string((*t->sched_timer)->first) : "none";
         const auto lr = describe(t->last_hle_return.load(std::memory_order_relaxed));
-        log("  thread %llx%s%s%s deadline %s, last HLE return %s",
+        const char* fn = t->host_fn.load(std::memory_order_acquire);
+        log("  thread %llx%s%s%s deadline %s, last host function %s, returned to %s",
             (unsigned long long)t->id, t->sched_parked ? " parked" : "", t->sched_queued ? " queued" : "",
-            t->sched_loose ? " loose" : "", deadline.c_str(), lr.c_str());
+            t->sched_loose ? " loose" : "", deadline.c_str(), fn ? fn : "none", lr.c_str());
         if (kernel) log("    prio %d, handles [%s ], addr %llx, mutex %llx key %llx",
             t->prio.load(std::memory_order_relaxed),
             handles.c_str(), (unsigned long long)t->wait_addr, (unsigned long long)t->wait_mutex,
@@ -296,6 +300,8 @@ bool on() {
     static const bool active = decide();
     return active;
 }
+
+void report_threads(const char* why) { report(state(), why); }
 
 void start_main(KThread& main) {
     if (!on()) return;

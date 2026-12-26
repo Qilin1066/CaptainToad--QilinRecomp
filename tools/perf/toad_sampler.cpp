@@ -59,6 +59,7 @@ int main() {
 #include <vector>
 
 #include "../../runtime/include/qilin/command_line.hpp"
+#include "../../runtime/include/qilin/path.hpp"
 #include "../../runtime/include/qilin/rt/file.hpp"
 #include "../../runtime/include/qilin/rt/options.hpp"
 
@@ -372,7 +373,7 @@ int main(int argc, char** argv) {
     for (std::size_t i = 0; i < outputs.size(); ++i) {
         if (outputs[i].empty()) continue;
         std::error_code ec;
-        outputs[i] = std::filesystem::absolute(outputs[i], ec).lexically_normal();
+        outputs[i] = qilin::normal_path(std::filesystem::absolute(outputs[i], ec));
         if (ec) argument_error("can't resolve an output path: " + ec.message());
         for (std::size_t j = 0; j < i; ++j) {
             if (outputs[j].empty()) continue;

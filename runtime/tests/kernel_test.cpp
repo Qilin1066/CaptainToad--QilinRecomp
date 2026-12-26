@@ -5,10 +5,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <random>
 #include <set>
 #include <vector>
 
+#include "core_mask.hpp"
 #include "guest_sched.h"
 #include "kernel_tls.hpp"
 #include "nvn/command_handles.hpp"
@@ -40,6 +43,17 @@ void test_wait_queues() {
     check(queues.pop(0x1000) == &first && queues.pop(0x1000) == &third && queues.pop(0x1000) == nullptr,
           "remaining waiters wake in registration order");
     check(queues.pop(0x2000) == &separate && queues.size(0x2000) == 0, "other addresses keep their waiters");
+
+    // As Horizon wakes them: by priority, the lowest number first, and in their order among equals.
+    int low = 5, high = 6, high2 = 7, middle = 8;
+    queues.push(0x3000, &low, 50);
+    queues.push(0x3000, &high, 20);
+    queues.push(0x3000, &middle, 44);
+    queues.push(0x3000, &high2, 20);
+    check(queues.pop(0x3000) == &high && queues.pop(0x3000) == &high2, "the highest priority wakes first, equals in their order");
+    check(queues.reprioritize(0x3000, &low, 10) && !queues.reprioritize(0x3000, &high, 1) && !queues.reprioritize(0x4000, &low, 1),
+          "a priority changed while waiting counts, for who waits there");
+    check(queues.pop(0x3000) == &low && queues.pop(0x3000) == &middle && !queues.pop(0x3000), "and moves the waiter");
 }
 
 // The kernel region: a bump allocator over an arena, as kernel_alloc is.
@@ -95,6 +109,8 @@ void test_tls() {
 
 struct List {
     std::vector<int> commands;
+    size_t called = 0;  // of the lists it calls
+    size_t entries() const { return commands.size() + called; }
 };
 
 void test_handles() {
@@ -135,6 +151,54 @@ void test_handles() {
     const auto final = h.counts();
     check(final.handles == 3 && final.regions == 2 && final.commands == 5,
           "handles: a ring of command memory counts only the live lists and commands");
+    List caller;  // with no command of its own
+    caller.called = 7;
+    const uint64_t calls = h.add(std::make_shared<const List>(caller), 0x20000, 0x20040);
+    check(calls != nx::nvn::CommandHandles<List>::kEmpty && h.get(calls)->called == 7 &&
+              h.counts().commands == 8, "handles: a list that only calls others has a handle of its own");
+    // Two pools' lists, then one pool goes (a course left): its lists only, a submission under way keeping its own.
+    const uint64_t in_pool = h.add(std::make_shared<List>(List{{1, 2}}), 0x100000, 0x100020);
+    const uint64_t in_next = h.add(std::make_shared<List>(List{{1}}), 0x200000, 0x200010);
+    const auto submitted_list = h.get(in_pool);
+    const auto before = h.counts();
+    h.forget(0x100000, 0x200000);
+    check(!h.get(in_pool) && h.get(in_next) && submitted_list->commands.size() == 2 &&
+              h.counts().handles == before.handles - 1 && h.counts().regions == before.regions - 1 &&
+              h.counts().commands == before.commands - 2, "handles: a memory pool's lists go with it");
+    // Many lists, recorded over one another and freed at random, against a plain map.
+    {
+        nx::nvn::CommandHandles<List> many;
+        std::map<uint64_t, std::pair<uint64_t, size_t>> plain;  // region -> (handle, commands)
+        std::vector<uint64_t> dropped;
+        std::mt19937_64 random(11);
+        bool same = true;
+        for (int k = 0; k < 60000 && same; ++k) {
+            const uint64_t region = (random() % (k % 20000 < 10000 ? 3000 : 90)) * 0x100;
+            const size_t length = 1 + random() % 3;
+            const uint64_t handle = many.add(list(length), 0x10000 + region, 0x10100 + region);
+            if (const auto it = plain.find(region); it != plain.end()) dropped.push_back(it->second.first);
+            plain[region] = {handle, length};
+            if (k % 5000 == 4999) {  // a pool goes
+                many.forget(0x10000 + 0x100 * 40, 0x10000 + 0x100 * 80);
+                for (uint64_t r = 40; r < 80; ++r)
+                    if (const auto it = plain.find(r * 0x100); it != plain.end()) {
+                        dropped.push_back(it->second.first);
+                        plain.erase(it);
+                    }
+            }
+            if (k % 997 && k % 5000 != 4999) continue;
+            size_t commands = 0;
+            for (const auto& [r, held] : plain) {
+                const auto l = many.get(held.first);
+                same &= l && l->commands.size() == held.second;
+                commands += held.second;
+            }
+            for (const uint64_t gone : dropped) same &= !many.get(gone);
+            const auto counts = many.counts();
+            same &= counts.handles == plain.size() && counts.regions == plain.size() && counts.commands == commands;
+        }
+        check(same, "handles: 60000 lists at random, as a plain map has them");
+    }
     using nx::nvn::command_memory_used;
     check(command_memory_used(256, 16, 2, 16) == 48 && command_memory_used(64, 16, 2, 16) == 0,
           "command usage leaves the reserve in full-sized and short buffers");
@@ -157,11 +221,27 @@ void test_replay_deadlines() {
 
 }  // namespace
 
+// svcSetThreadCoreMask as nn::os and the engine's threads use it.
+void test_core_mask() {
+    nx::Cores c{2, 2, 1ull << 2};  // made on core 2
+    constexpr uint32_t kCombination = 0xE801, kCore = 0xE201;
+    check(nx::change_cores(c, 1, 0b101) == kCombination && nx::change_cores(c, 1, 0) == kCombination && c.ideal == 2 && c.affinity == 4,
+          "cores: an ideal core outside the mask, or no core at all, is refused and changes nothing");
+    check(nx::change_cores(c, 4, 0b1111) == kCore && nx::change_cores(c, -4, 1) == kCore && nx::change_cores(c, 0, 0x10001) == kCore, "cores: no such core");
+    check(nx::change_cores(c, -1, 0b111) == 0 && c.ideal == -1 && c.running == 2 && c.affinity == 0b111, "cores: any core: it stays where it runs");
+    check(nx::change_cores(c, -1, 0b010) == 0 && c.ideal == -1 && c.running == 1 && c.affinity == 0b010, "cores: bound to one, it runs there");
+    check(nx::change_cores(c, 0, 0b011) == 0 && c.ideal == 0 && c.running == 0, "cores: its ideal core");
+    check(nx::change_cores(c, -3, 0b101) == 0 && c.ideal == 0 && c.affinity == 0b101, "cores: a new mask with the ideal core as it was");
+    check(nx::change_cores(c, -3, 0b110) == kCombination && c.affinity == 0b101, "cores: which has to be in it");
+    check(nx::change_cores(c, -2, 0b110) == 0 && c.ideal == 0 && c.affinity == 1, "cores: the process's own");
+}
+
 int main() {
     test_wait_queues();
     test_tls();
     test_handles();
     test_replay_deadlines();
+    test_core_mask();
     std::printf(failures ? "kernel_test: %d failure(s)\n" : "kernel_test: all passed\n", failures);
     return failures ? 1 : 0;
 }

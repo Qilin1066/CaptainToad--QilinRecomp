@@ -168,15 +168,15 @@ class NeonWideOps:
 
     def i_sqadd(self, f, i, ops):
         bits = self.vinfo(ops[0])[0]
-        return self.v_bin(i, ops, f"nx::sat<int{bits}_t>(int64_t(a) + int64_t(b))", signed=True)
+        return self.v_bin(i, ops, f"nx::sqadd<int{bits}_t>(a, b)", signed=True)
 
     def i_sqsub(self, f, i, ops):
         bits = self.vinfo(ops[0])[0]
-        return self.v_bin(i, ops, f"nx::sat<int{bits}_t>(int64_t(a) - int64_t(b))", signed=True)
+        return self.v_bin(i, ops, f"nx::sqsub<int{bits}_t>(a, b)", signed=True)
 
     def i_uqadd(self, f, i, ops):
         bits = self.vinfo(ops[0])[0]
-        return self.v_bin(i, ops, f"(uint64_t(a) + uint64_t(b)) > uint{bits}_t(~0ull) ? uint{bits}_t(~0ull) : a + b")
+        return self.v_bin(i, ops, f"nx::uqadd<uint{bits}_t>(a, b)")
 
     def i_uqsub(self, f, i, ops):
         return self.v_bin(i, ops, "a > b ? a - b : 0")
@@ -252,6 +252,8 @@ class NeonWideOps:
     def v_cvt_to_int(self, i, ops, rnd, signed):
         bits, n = self.vinfo(ops[0])
         d, a = self.regop(i, ops[0]), self.regop(i, ops[1])
+        if self.opts.simd and rnd == "z" and signed and bits == 32 and len(ops) == 2:
+            return f"c.v[{d.n}] = nx::vfcvtzs<{n}>(c.v[{a.n}]);"
         v = f"S.f{bits}[k]"
         if len(ops) > 2:
             v = f"({v}) * {float(2 ** ops[2].imm)!r}"

@@ -11,6 +11,8 @@ import struct
 import capstone
 from capstone import arm64_const as A
 
+from .frame import saved_registers
+
 B = "NXB"
 
 CC = {
@@ -43,6 +45,13 @@ SYSREG_NZCV = 0xDA10
 # Measured on the bench sample (tools/bench/sample.py): 12 left the fewest functions below 0.9x; 6 and 24 more.
 CALL_HEAVY = 12
 
+# --leaf-inline: at most this many instructions, the return with them.
+LEAF = 12
+_ENDS_LEAF = frozenset({"bl", "blr", "br", "svc", "brk", "udf", "hlt", "mrs", "msr"})
+
+_LABEL = re.compile(r"\bL_([0-9A-F]+)\b")
+_TARGET = re.compile(r"#(0x[0-9a-f]+|\d+)$")
+
 FLAG_WRITERS = frozenset({
     "adds", "subs", "cmp", "cmn", "tst", "ands", "bics", "adcs", "sbcs", "negs", "ngcs", "ccmp", "ccmn", "fcmp",
     "fcmpe", "fccmp", "fccmpe"})
@@ -62,10 +71,17 @@ class Options:
         "flags_locals": "NZCV in a local, not kept across calls and returns (the calling convention's rule)",
         "lazy_flags": "conditions straight from the compare's operands when the compare is in the same block",
         "trust_abi": "callees keep x19-x29, SP and d8-d15 (recomp/abi.py finds the ones that do not)",
+        "live_calls": "calls and returns store and read back only the registers somebody reads after them "
+                      "(recomp/liveness.py)",
         "fast_fp": "cheaper FP helpers: nx::fma for fused multiply-adds, float to integer without std::trunc",
         "call_heavy_plain": "functions that are mostly calls keep the registers in nx::CPU (locals there cost more "
                             "in host register saves around the calls than they gain)",
         "simd": "NEON vector forms on the host's vector unit (nx/simd.h: SSE2..AVX2, native NEON on arm64)",
+        "drop_saves": "the caller's registers aren't copied to the guest's stack where nx::CPU goes on holding them "
+                      "(recomp/frame.py)",
+        "leaf_inline": "a direct call of a function of a few instructions that calls nothing: its instructions in place",
+        "own_jumps": "indirect calls ask the runtime where to go and jump there from their own place (nx::call_at)",
+        "bound_imports": "a call of another module's or the host's function looks it up once (nx::call_import)",
         "inline_dispatch": "indirect calls look the main module's function table up in place (nx::call_inline)",
     }
 
@@ -88,6 +104,19 @@ class Options:
 
     def __repr__(self):
         return "Options(" + ", ".join(k for k in self.NAMES if getattr(self, k)) + ")"
+
+
+# Conversions of what has the type already, which the emitters leave behind: fewer nodes for the C++ compiler.
+_SAME64 = re.compile(r"\buint64_t\((c\.x\[\d+\]|rx\d+|0x[0-9a-f]+ull)\)")
+_SAME32 = re.compile(r"\buint32_t\((uint32_t\((?:c\.x\[\d+\]|rx\d+|0x[0-9a-f]+ull)\))\)")
+
+
+def tidy(text):
+    text = _SAME64.sub(r"\1", text)
+    while True:
+        text, n = _SAME32.subn(r"\1", text)
+        if not n:
+            return text
 
 
 def subst(expr, **vals):
@@ -163,9 +192,10 @@ from .emit_int import IntOps  # noqa: E402
 from .emit_fp import FpOps  # noqa: E402
 from .emit_neon import NeonOps  # noqa: E402
 from .emit_neon_wide import NeonWideOps  # noqa: E402
+from .emit_vector import VectorOps  # noqa: E402
 
 
-class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
+class Emitter(VectorOps, ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
     def __init__(self, an, prefix="sub", opts=None, abi=None):
         self.an = an
         self.opts = opts or Options()
@@ -179,6 +209,8 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
         # Functions the runtime may take over (its dispatch table): direct calls and tail calls to these go through
         # nx::call too, so whatever the table holds runs.
         self.dispatched = set()
+        self.by_start = {f.start: f for f in an.functions}
+        self.leaves = {}  # function start: its instructions, None where it isn't written in place
         # Debug: NX_TRACE_SP=0xADDR,... logs SP after every instruction that changes it in those functions.
         import os
         self.trace_sp = {int(x, 16) for x in os.environ.get("NX_TRACE_SP", "").split(",") if x}
@@ -336,24 +368,18 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
         self.lazy_uses = []
         self.lazy_decl = set()
         body = []
-        code = bytes(self.m.image[f.start:f.end])
-        # The function in runs: Capstone stops at a word it cannot decode, which stays None, and goes on after it.
-        # (One call per run rather than per instruction: the calls' own cost was about a tenth of the lift.)
-        insns = dict.fromkeys(range(f.start, f.end, 4))
-        a = f.start
-        while a < f.end:
-            for i in self.cs.disasm(code[a - f.start:], a):
-                insns[i.address] = i
-                a = i.address + 4
-            if a < f.end and insns[a] is None:
-                a += 4  # undecodable
+        insns = self.disassemble(f)
+        if self.opts.bound_imports and f.start in self.an.plt:
+            stub = self.import_stub(f, insns)
+            if stub:
+                return stub
         jt = self.an.jump_tables
         last_term = False
         ends = set()  # statements control never passes on from (for the localizer's flow)
         for a in range(f.start, f.end, 4):
             i = insns[a]
             if i is None:
-                word = struct.unpack_from("<I", code, a - f.start)[0]
+                word = struct.unpack_from("<I", self.m.image, a)[0]
                 body.append((a, f"nx::unimpl(c, {B} + {a:#x}ull, \"undecodable {word:#010x}\");"))
                 ends.add(a)
                 last_term = True
@@ -370,6 +396,12 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             if self.lazy is before and (i.mnemonic in FLAG_WRITERS or i.mnemonic in ("bl", "blr", "svc") or
                                         (i.mnemonic == "msr" and "nzcv" in i.op_str)):
                 self.lazy = None  # flags set in a way the lazy form does not follow
+            if isinstance(stmt, list):  # a leaf's own instructions
+                body.append((a, stmt))
+                last_term = i.mnemonic == "b"
+                if last_term:
+                    ends.add(a)
+                continue
             if f.start in self.trace_sp and ("sp" in i.op_str.split(",")[0] or "[sp" in i.op_str and i.writeback):
                 stmt += f" nx::trace_sp(c, {B} + {a:#x}ull);"
             body.append((a, f"{stmt} // {i.mnemonic} {i.op_str}"))
@@ -379,23 +411,39 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
         if self.lazy_uses:
             body = self.resolve_lazy(body)
         lines = []  # (is a label, text, control can go on to the next line)
+        line_of = {}
         for a, stmt in body:
             if a in self.labels:
                 lines.append((True, f"L_{a:X}:;", True))
-            lines.append((False, stmt, a not in ends))
+            line_of[a] = len(lines)
+            if isinstance(stmt, list):
+                lines += stmt
+            else:
+                lines.append((False, stmt, a not in ends))
         if not last_term:
             # Falls off the end: continue into whatever follows.
             lines.append((False, "{ " + (f"{self.fn(f.end)}(c);" if f.end in self.entries else
                                           f"nx::call(c, {B} + {f.end:#x}ull);") + " return; }", False))
         sj = self.setjmp_sites
         decl = []
-        calls = sum(1 for a in range(f.start, f.end, 4) if insns[a] is not None and insns[a].mnemonic in ("bl", "blr"))
-        n_insns = (f.end - f.start) // 4
+        calls = sum(1 for a, stmt in body if not isinstance(stmt, list) and insns[a] is not None and insns[a].mnemonic in ("bl", "blr"))
+        n_insns = sum(len(stmt) if isinstance(stmt, list) else 1 for _, stmt in body)
         call_heavy = self.opts.call_heavy_plain and calls and n_insns < CALL_HEAVY * calls
         if self.opts.localizing and not sj and not call_heavy:
             from .locals import localize
             lines.append((False, "return;", False))  # what reaches the closing brace leaves through a flush too
-            decl, lines = localize(self, f, lines)
+            saves = ()
+            if self.opts.drop_saves and self.opts.locals and self.opts.vlocals:
+                texts = {a: i and (i.mnemonic, i.op_str) for a, i in insns.items()}
+                saves = [(name, [(line_of[a], k) for a, k in stores], [(line_of[a], k) for a, k in loads])
+                         for name, stores, loads in saved_registers(f, texts, jt)]
+            decl, lines = localize(self, f, lines, saves=saves)
+        elif self.opts.flags_locals and not sj:
+            # The registers stay in nx::CPU, but not the flags: no callee and no caller reads them, and every compare
+            # stored four of them there.
+            from .locals import localize
+            lines.append((False, "return;", False))
+            decl, lines = localize(self, f, lines, flags_only=True)
         for t in sorted(self.lazy_decl, key=str):
             decl.append({"int": "uint64_t fa_ = 0, fb_ = 0;", "float": "float fxf_ = 0, fyf_ = 0;",
                          "double": "double fxd_ = 0, fyd_ = 0;"}[t])
@@ -418,7 +466,7 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             out.append("        js_[jr_].restore(c); c.x[0] = e_.val ? e_.val : 1;")
             out.append("    } }")
         out.append("}")
-        return "\n".join(out)
+        return tidy("\n".join(out))
 
     def resolve_lazy(self, body):
         """Lazy conditions whose setter reaches them without a label in between take the direct form."""
@@ -428,7 +476,98 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             ok = not any(a in labels for a in range(setter + 4, use + 4, 4))
             pick.append(f"({lz})" if ok else plain)
         rx = re.compile("\x01(\\d+)\x01")
-        return [(a, rx.sub(lambda m: pick[int(m.group(1))], stmt)) for a, stmt in body]
+        return [(a, stmt if isinstance(stmt, list) else rx.sub(lambda m: pick[int(m.group(1))], stmt)) for a, stmt in body]
+
+    def disassemble(self, f):
+        """{address: instruction} of the whole function, None for a word Capstone cannot decode: it stops there, and
+        goes on after it. (One call per run rather than per instruction: the calls' own cost was about a tenth of the
+        lift.)"""
+        code = bytes(self.m.image[f.start:f.end])
+        insns = dict.fromkeys(range(f.start, f.end, 4))
+        a = f.start
+        while a < f.end:
+            for i in self.cs.disasm(code[a - f.start:], a):
+                insns[i.address] = i
+                a = i.address + 4
+            if a < f.end and insns[a] is None:
+                a += 4
+        return insns
+
+    def import_stub(self, f, insns):
+        """An entry of the procedure linkage table (adrp x16; ldr x17, [x16, #..]; add x16; br x17). x16 and x17 stay as
+        they were: a linker may change them on any call, so nothing reads them after one."""
+        page, load, add, jump = (insns.get(f.start + 4 * k) for k in range(4))
+        if not (page and load and add and jump) or [i.mnemonic for i in (page, load, add, jump)] != ["adrp", "ldr", "add", "br"]:
+            return None
+        self.handled += 4
+        slot = page.operands[1].imm + load.operands[1].mem.disp
+        return (f"void {self.fn(f.start)}(nx::CPU& c) {{\n    static constinit nx::Import at{{{B} + {slot:#x}ull}};\n"
+                "    nx::call_import(c, at);\n}\n")
+
+    # ---- small functions in place of their calls (--leaf-inline) -------------------------------------------
+
+    def leaf(self, t):
+        """The instructions of the function at t if a call of it can be written as them: few, no call among them, and
+        the last one returns."""
+        if t in self.leaves:
+            return self.leaves[t]
+        self.leaves[t] = None
+        g = self.by_start.get(t)
+        if g is None or t in self.an.plt or t in self.dispatched or not 4 <= g.end - g.start <= 4 * LEAF:
+            return None
+        insns = self.disassemble(g)
+        for a, i in insns.items():
+            if i is None or i.mnemonic in _ENDS_LEAF or (i.mnemonic == "ret") > (i.op_str in ("", "x30")):
+                return None
+            if i.mnemonic in ("b", "cbz", "cbnz", "tbz", "tbnz") or i.mnemonic.startswith("b."):
+                to = _TARGET.search(i.op_str)
+                if to is None or not g.start <= int(to[1], 0) < g.end:
+                    return None
+        if insns[g.end - 4].mnemonic != "ret":
+            return None
+        self.leaves[t] = insns
+        return insns
+
+    def in_place(self, t, site):
+        """The statements of the leaf at t for the call at `site`, None where it stays a call."""
+        insns = self.leaf(t) if self.opts.leaf_inline else None
+        if insns is None:
+            return None
+        g = self.by_start[t]
+        kept = self.labels, self.lazy, self.lazy_uses, self.handled
+        self.labels, self.lazy, self.lazy_uses = set(), None, []
+        body, ends = [], set()
+        try:
+            for a, i in insns.items():
+                before = self.lazy
+                if i.mnemonic == "ret":
+                    stmt = ";"
+                    if a != g.end - 4:
+                        stmt = f"goto L_{g.end:X};"
+                        self.labels.add(g.end)
+                        ends.add(a)
+                else:
+                    stmt = self.insn(g, i, {})
+                if self.lazy is before and i.mnemonic in FLAG_WRITERS:
+                    self.lazy = None
+                if i.mnemonic == "b":
+                    ends.add(a)
+                body.append((a, f"{stmt} // {i.mnemonic} {i.op_str}"))
+            if self.lazy_uses:
+                body = self.resolve_lazy(body)
+            lines = []
+            for a, stmt in body:
+                if a in self.labels:
+                    lines.append((True, f"L_{a:X}:;", True))
+                lines.append((False, stmt, a not in ends))
+            if g.end in self.labels:
+                lines.append((True, f"L_{g.end:X}:;", True))
+        except Unhandled:
+            self.leaves[t] = None
+            return None
+        finally:
+            self.labels, self.lazy, self.lazy_uses, self.handled = kept
+        return [(label, _LABEL.sub(lambda m: f"L_{site:X}{int(m[1], 16):08X}", text), falls) for label, text, falls in lines]
 
     # ---- instruction dispatch -----------------------------------------------------------------------------
 
@@ -446,7 +585,12 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
 
     # branches
     def i_b(self, f, i, ops):
-        return self.goto_or_tail(f, self.target(ops[0]))
+        t = self.target(ops[0])
+        if not f.start <= t < f.end:
+            leaf = self.in_place(t, i.address)
+            if leaf is not None:
+                return leaf + [(False, f"return; // b {i.op_str}", False)]
+        return self.goto_or_tail(f, t)
 
     def i_bl(self, f, i, ops):
         t = self.target(ops[0])
@@ -456,12 +600,17 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             self.setjmp_sites.append(i.address + 4)
             self.labels.add(i.address + 4)
             return f"js_[{k}].save(c); c.x[0] = 0;"
+        leaf = self.in_place(t, i.address)
+        if leaf is not None:
+            return [(False, f"c.x[30] = {B} + {i.address + 4:#x}ull; // bl {i.op_str}", True), *leaf]
         direct = t in self.entries and t not in self.dispatched
         call = f"{self.fn(t)}(c);" if direct else f"nx::call(c, {B} + {t:#x}ull);"
         return f"c.x[30] = {B} + {i.address + 4:#x}ull; {call}"
 
     def icall(self):
-        return "nx::call_inline" if self.opts.inline_dispatch else "nx::call"
+        if self.opts.inline_dispatch:
+            return "nx::call_inline"
+        return "nx::call_at" if self.opts.own_jumps else "nx::call"
 
     def i_blr(self, f, i, ops):
         r = self.regop(i, ops[0])
@@ -500,9 +649,11 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
     i_hint = i_nop
     i_prfm = i_nop
     i_prfum = i_nop
-    i_yield = i_nop
 
-    i_wfe = i_nop
+    def i_yield(self, f, i, ops):
+        return "nx::relax();"
+
+    i_wfe = i_yield
     i_wfi = i_nop
     i_sev = i_nop
     i_sevl = i_nop
@@ -520,7 +671,7 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
 
     def crc(self, i, ops, poly, size):
         d, n, m = (self.regop(i, o) for o in ops[:3])
-        return d.w(f"nx::crc32<{size}>({n.r()}, {m.r()}, {poly:#x}u)")
+        return d.w(f"nx::crc32<{size}, {poly:#x}u>({n.r()}, {m.r()})")
 
     def i_crc32b(self, f, i, ops):
         return self.crc(i, ops, 0xEDB88320, 1)
@@ -613,7 +764,7 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
             return r.w(f"nx::ld<{u(size * 8)}>({addr})")
         if size == 16:
             return f"c.v[{r.n}] = nx::ld<nx::V128>({addr});"
-        return f"{{ nx::V128 t_ = nx::vzero(); t_.u{size * 8}[0] = nx::ld<{u(size * 8)}>({addr}); c.v[{r.n}] = t_; }}"
+        return f"c.v[{r.n}] = nx::vu{size * 8}(nx::ld<{u(size * 8)}>({addr}));"
 
     def store_from(self, r, addr, size):
         if r.gp:
@@ -652,7 +803,7 @@ class Emitter(ExtOps, VecLdSt, IntOps, FpOps, NeonOps, NeonWideOps):
                     elif sz == 16:
                         parts.append(f"c.v[{r.n}] = v{k};")
                     else:
-                        parts.append(f"{{ nx::V128 t_ = nx::vzero(); t_.u{sz * 8}[0] = v{k}; c.v[{r.n}] = t_; }}")
+                        parts.append(f"c.v[{r.n}] = nx::vu{sz * 8}(v{k});")
             else:
                 parts.append(wb)
                 parts.append(self.load_into(rs[0], "a", sz, signed))

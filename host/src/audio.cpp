@@ -102,6 +102,10 @@ bool SDLCALL removal_watch(void* self, SDL_Event* event) {
 }
 }  // namespace
 
+namespace {
+AudioShape unpack_shape(uint32_t bits) { return {(bits & 256) != 0, (bits & 512) != 0, int(bits & 255) - 100}; }
+}  // namespace
+
 struct AudioOut::Opening {
     bool default_first = false, named_only = false;
     unsigned rate = 0, channels = 2;
@@ -115,7 +119,7 @@ struct AudioOut::Opening {
 
 AudioOut::AudioOut(std::string device, unsigned latency_ms)
     : device_(std::move(device)), latency_ms_(std::clamp(latency_ms, kLeastLatencyMs, kMostLatencyMs)) {
-    rate_ = 32000;
+    rate_ = 48000;  // what the console's renderer makes: a stream opened at another rate was set again at the first sound
     (void)SDL_AddEventWatch(removal_watch, this);
     Opening first;
     first.rate = rate_, first.channels = channels_;
@@ -193,7 +197,7 @@ static std::vector<SDL_AudioDeviceID> playback_candidates(const std::string& wan
 }
 
 SDL_AudioStream* AudioOut::start_shared_stream(uint32_t on, unsigned channels, unsigned rate) {
-    const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels), static_cast<int>(rate)};
+    const SDL_AudioSpec spec{SDL_AUDIO_F32, static_cast<int>(channels), static_cast<int>(rate)};
     const SDL_AudioStreamCallback feed_it = [](void* self, SDL_AudioStream* stream, int additional, int) {
         static_cast<AudioOut*>(self)->feed(stream, additional);
     };
@@ -227,6 +231,7 @@ SDL_AudioStream* AudioOut::start_shared_stream(uint32_t on, unsigned channels, u
 }
 
 void AudioOut::adopt_shared_stream(SDL_AudioStream* stream) {
+    fade_out(60);  // (the old device may be gone)
     // Only the chosen stream can read the queue. Stop the old callback
     // before resetting it, after the replacement has started successfully.
     callback_stream_.store(nullptr, std::memory_order_release);
@@ -238,16 +243,19 @@ void AudioOut::adopt_shared_stream(SDL_AudioStream* stream) {
     queue_.clear();
     SDL_AudioSpec device{};
     int piece = 0;
-    device_period_ms_ = 0;
+    device_period_ms_ = 0, device_rate_ = 0;
     if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) && device.freq > 0 && piece > 0)
-        device_period_ms_ = double(piece) * 1000.0 / double(device.freq);
+        device_rate_ = unsigned(device.freq), device_period_ms_ = double(piece) * 1000.0 / double(device.freq);
     apply_limits();
-    smoothed_ms_ = target_ms_;
-    ratio_ = 1;
+    steering_.restart(target_ms_);
     transitions_.set_rate(rate_);
     gain_ramp_.set_rate(rate_);
+    shaper_.set_rate(rate_);
+    band_limit_.set(rate_, device_rate_);
     applied_gain_ = gain_.load(std::memory_order_relaxed);
     gain_ramp_.jump(applied_gain_);  // (no callback yet: nothing sounding)
+    applied_shape_ = shape_.load(std::memory_order_relaxed);
+    shaper_.jump(unpack_shape(applied_shape_));
     discontinuity_ = false;
     fed_at_ = pushed_at_ = opened_at_ = std::chrono::steady_clock::now();
     feeds_seen_ = feeds_.load(std::memory_order_relaxed);
@@ -377,6 +385,7 @@ AudioOut::~AudioOut() {
         if (opening_->started) quit_audio();
         opening_.reset();
     }
+    fade_out(250);
     close();
 }
 
@@ -385,7 +394,7 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     if (callback_stream_.load(std::memory_order_acquire) != stream) return;
     feeds_.fetch_add(1, std::memory_order_relaxed);  // (alive: push's look)
     if (bytes <= 0) return;
-    const size_t bytes_per_frame = channels_ * sizeof(int16_t);  // (channels_ changes only with the stream closed)
+    const size_t bytes_per_frame = channels_ * sizeof(float);  // (channels_ changes only with the stream closed)
     const size_t frames = (static_cast<size_t>(bytes) + bytes_per_frame - 1) / bytes_per_frame;
     if (frames > static_cast<size_t>(std::numeric_limits<int>::max()) / bytes_per_frame ||
         frames > feeding_.max_size() / channels_) {
@@ -395,6 +404,7 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     }
     try {
         feeding_.resize(frames * channels_);
+        mixing_.resize(frames * channels_);
     } catch (const std::bad_alloc&) {
         SDL_OutOfMemory();
         mark_failed("cannot allocate audio callback buffer");
@@ -409,8 +419,18 @@ void AudioOut::feed(SDL_AudioStream* stream, int bytes) {
     // runs on through the gap rather than keeping old sound for when it ends.
     transitions_.process(feeding_.data(), n, frames, discontinuity_, channels_);
     discontinuity_ = false;
-    gain_ramp_.process(feeding_.data(), frames, channels_);
-    if (!SDL_PutAudioStreamData(stream, feeding_.data(), static_cast<int>(frames * bytes_per_frame))) mark_failed("cannot queue samples");
+    if (const uint32_t shape = shape_.load(std::memory_order_relaxed); shape != applied_shape_) {
+        applied_shape_ = shape;
+        shaper_.set(unpack_shape(shape));
+    }
+    // In floating point from here to the device: rounded to 16 bits again after the volume, a game played at a tenth of
+    // it had the noise of a 12-bit recording. At full volume the samples are the game's own.
+    std::copy(feeding_.begin(), feeding_.end(), mixing_.begin());
+    shaper_.process(mixing_.data(), frames, channels_);
+    gain_ramp_.process(mixing_.data(), frames, channels_);
+    band_limit_.process(mixing_.data(), frames, channels_);
+    for (float& sample : mixing_) sample *= 1.0f / 32768.0f;
+    if (!SDL_PutAudioStreamData(stream, mixing_.data(), static_cast<int>(frames * bytes_per_frame))) mark_failed("cannot queue samples");
 }
 
 void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate, unsigned channels) {
@@ -475,18 +495,20 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate, unsigned ch
     // read again twice a second, so a longer one doesn't run it dry until a restart; what is queued
     // stays. (Read before the stream's lock: SDL takes the device's first. It was read only at open.)
     double period = 0;
+    unsigned device_rate = 0;
     if (now - period_read_at_ >= std::chrono::milliseconds(500)) {
         period_read_at_ = now;
         SDL_AudioSpec device{};
         int piece = 0;
         if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &piece) && device.freq > 0 && piece > 0)
-            period = double(piece) * 1000.0 / double(device.freq);
+            period = double(piece) * 1000.0 / double(device.freq), device_rate = unsigned(device.freq);
     }
     const StreamLock stream_lock(stream_);
     if (!stream_lock) {
         mark_failed("cannot lock the audio stream");
         return;
     }
+    if (device_rate && device_rate != device_rate_) band_limit_.set(rate_, device_rate_ = device_rate);
     if (period > 0 && std::fabs(period - device_period_ms_) >= 0.5) {
         const double was = device_period_ms_;
         set_device_period(period);
@@ -508,14 +530,16 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate, unsigned ch
     {
         if (rate != rate_) {  // what is queued was made for the old rate: it goes
             if (!SDL_ClearAudioStream(stream_)) { mark_failed("cannot clear old samples"); return; }
-            smoothed_ms_ = target_ms_;
-            const SDL_AudioSpec spec{SDL_AUDIO_S16, static_cast<int>(channels_), static_cast<int>(rate)};
+            steering_.refill(target_ms_);
+            const SDL_AudioSpec spec{SDL_AUDIO_F32, static_cast<int>(channels_), static_cast<int>(rate)};
             if (!SDL_SetAudioStreamFormat(stream_, &spec, nullptr)) { mark_failed("cannot change format"); return; }
             if (!SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f)) { mark_failed("cannot reset rate correction"); return; }
-            ratio_ = 1.0;
+            steering_.took(1.0);
             rate_ = rate;
             transitions_.set_rate(rate_);
             gain_ramp_.set_rate(rate_);
+            shaper_.set_rate(rate_);
+            band_limit_.set(rate_, device_rate_);
             discontinuity_ = false;
             queue_.clear();
             queue_.set_limits(frames_of(target_ms_, rate_), frames_of(cap_ms_, rate_));
@@ -534,15 +558,13 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate, unsigned ch
         discontinuity_ = true;  // (under the stream's lock, as feed is)
         ++dropped_;
         dropped_us_ += uint64_t(dropped) * 1'000'000u / rate;
-        smoothed_ms_ = target_ms_;
+        steering_.refill(target_ms_);
     }
     const double ms = double(before) * 1000.0 / double(rate);
-    // Smoothed over about 50 pushes (a quarter second at 5 ms each): the drift is slow.
-    smoothed_ms_ += ((dropped ? target_ms_ : ms) - smoothed_ms_) * 0.02;
-    const double ratio = audio_rate_ratio(smoothed_ms_, target_ms_);
-    if (std::fabs(ratio - ratio_) >= 0.0001) {  // SDL rebuilds its resampler: not for every push
+    double ratio;
+    if (steering_.pushed(dropped ? target_ms_ : ms, target_ms_, speed_.load(std::memory_order_relaxed), ratio)) {
         if (!SDL_SetAudioStreamFrequencyRatio(stream_, static_cast<float>(ratio))) { mark_failed("cannot change rate correction"); return; }
-        ratio_ = ratio;
+        steering_.took(ratio);
     }
     const auto us = static_cast<uint32_t>(std::min(ms * 1000.0, double(UINT32_MAX)));
     sum_us_ += us;
@@ -554,6 +576,11 @@ void AudioOut::set_volume(unsigned percent, bool muted) {
     gain_.store(muted ? 0.0f : float(std::min(percent, 100u)) / 100.0f, std::memory_order_relaxed);
     const std::unique_lock device_lock(device_mutex_, std::try_to_lock);
     if (device_lock) apply_gain();  // (held: the push holding it, or the next, takes the new volume)
+}
+
+void AudioOut::set_shape(const AudioShape& s) {
+    shape_.store(uint32_t(std::clamp(s.balance, -100, 100) + 100) | (s.mono ? 256u : 0u) | (s.night ? 512u : 0u),
+                 std::memory_order_relaxed);
 }
 
 // Under device_mutex_: the volume last asked for, on the samples over 10 ms (feed).
@@ -569,9 +596,28 @@ void AudioOut::apply_gain() {
     gain_ramp_.set(gain);
 }
 
+// Stopped or closed in the middle of a wave, the sound ends in a click: the volume goes to nothing first (10 ms, taken by
+// the device's next piece or two). A device that has stopped asking isn't waited for long. (60 ms for every device was too
+// little for one that takes its sound in large pieces, and on a busy computer.)
+void AudioOut::fade_out(double at_most_ms) {
+    if (!stream_ || paused_ || failed_.load(std::memory_order_acquire)) return;
+    {
+        const StreamLock stream_lock(stream_);
+        if (!stream_lock || !queue_.playing()) return;
+        gain_ramp_.set(0.0f);
+    }
+    const uint64_t until = SDL_GetTicksNS() + uint64_t(std::max(at_most_ms, std::min(3 * device_period_ms_, 500.0)) * 1e6);
+    for (;;) {
+        SDL_Delay(2);
+        const StreamLock stream_lock(stream_);
+        if (!stream_lock || gain_ramp_.now() == 0.0f || SDL_GetTicksNS() >= until) return;
+    }
+}
+
 void AudioOut::set_paused(bool paused) {
     const std::lock_guard device_lock(device_mutex_);
     if (paused == paused_) return;
+    if (paused) fade_out(250);
     paused_ = paused;  // a replacement opens in the same state
     fed_at_ = pushed_at_ = std::chrono::steady_clock::now();
     feeds_seen_ = feeds_.load(std::memory_order_relaxed);
@@ -599,8 +645,7 @@ void AudioOut::set_paused(bool paused) {
     }
     // A resumed game starts with fresh samples, including the SDL buffer.
     queue_.clear();
-    smoothed_ms_ = target_ms_;
-    ratio_ = 1.0;
+    steering_.restart(target_ms_);
     transitions_.set_rate(rate_);
     applied_gain_ = gain_.load(std::memory_order_relaxed);
     gain_ramp_.jump(applied_gain_);
@@ -624,7 +669,7 @@ void AudioOut::apply_limits() {
         discontinuity_ = true;
         ++dropped_;
         dropped_us_ += uint64_t(dropped) * 1'000'000u / rate_;
-        smoothed_ms_ = target_ms_;
+        steering_.refill(target_ms_);
     }
 }
 void AudioOut::set_device_period_for_test(double period_ms) {
@@ -658,7 +703,7 @@ AudioOut::Stats AudioOut::take_stats() {
     s.dropped = std::exchange(dropped_, 0);
     s.callbacks = callbacks_.exchange(0, std::memory_order_relaxed);
     s.dropped_ms = double(std::exchange(dropped_us_, 0)) / 1000.0;
-    s.ratio = ratio_;
+    s.ratio = steering_.ratio();
     return s;
 }
 

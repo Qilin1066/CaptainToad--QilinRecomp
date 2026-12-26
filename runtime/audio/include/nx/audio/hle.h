@@ -20,6 +20,8 @@ void set_pace(FramePump::Pace pace);
 // rendered at once, so the sound starts again at once (FramePump::set_lead).
 void set_lead(std::chrono::milliseconds lead);
 void set_paused(bool paused);
+// The game's speed against the console's (FramePump::set_speed).
+void set_speed(double speed);
 
 // A replay whose guest threads take turns (the core's scheduler): the pump renders a frame each time it has slept the
 // frame's length (svcSleepThread) on the guest's clock, so its frames fall at the same points of the game every run.

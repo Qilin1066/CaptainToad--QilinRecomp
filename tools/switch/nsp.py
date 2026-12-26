@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read the player's own Nintendo Switch NSP dumps: PFS0, NCA (header XTS, key area,
+"""Read the player's own Nintendo Switch dumps, NSP or cartridge image (XCI): PFS0, HFS0, NCA (header XTS, key area,
 title keys, AES-CTR, BKTR patches), ExeFS and RomFS.
 
 Written from public format documentation (switchbrew: NCA, PFS0, RomFS, Ticket pages).
@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import struct
 import sys
@@ -133,20 +134,34 @@ class PfsEntry:
     size: int
 
 
-def parse_pfs0(read, base: int = 0) -> list[PfsEntry]:
+def parse_pfs0(read, base: int = 0, magic: bytes = b"PFS0", entry_size: int = 0x18) -> list[PfsEntry]:
     hdr = read(base, 0x10)
-    if hdr[:4] != b"PFS0":
-        raise ValueError("not a PFS0")
+    if hdr[:4] != magic:
+        raise ValueError(f"not a {magic.decode()}")
     count, strsize = struct.unpack_from("<II", hdr, 4)
-    table = read(base + 0x10, count * 0x18 + strsize)
-    strings = table[count * 0x18:]
-    data_start = base + 0x10 + count * 0x18 + strsize
+    table = read(base + 0x10, count * entry_size + strsize)
+    strings = table[count * entry_size:]
+    data_start = base + 0x10 + count * entry_size + strsize
     out = []
     for i in range(count):
-        off, size, name_off = struct.unpack_from("<QQI", table, i * 0x18)
+        off, size, name_off = struct.unpack_from("<QQI", table, i * entry_size)
         end = strings.index(b"\0", name_off)
         out.append(PfsEntry(strings[name_off:end].decode("utf-8"), data_start + off, size))
     return out
+
+
+def container_entries(read) -> list[PfsEntry]:
+    """An NSP's files, or those of a game card image's (XCI's) secure partition, where its NCAs are: partitions are
+    HFS0, a PFS0 with 0x40-byte entries. The image may begin with the card's 0x1000-byte key area."""
+    for start in (0, 0x1000):
+        head = read(start + 0x100, 0x40)
+        if len(head) == 0x40 and head[:4] == b"HEAD":
+            root = start + struct.unpack_from("<Q", head, 0x30)[0]
+            for p in parse_pfs0(read, root, b"HFS0", 0x40):
+                if p.name == "secure":
+                    return parse_pfs0(read, p.offset, b"HFS0", 0x40)
+            raise ValueError("a cartridge image without its secure partition")
+    return parse_pfs0(read)
 
 
 _WINDOWS_DEVICES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
@@ -424,6 +439,20 @@ class RomFs:
 # ---------------------------------------------------------------------------------------------
 # NSP
 # ---------------------------------------------------------------------------------------------
+def content_records(cnmt: bytes) -> list[tuple[bytes, int]]:
+    """The (SHA-256, size) of each content a content meta names."""
+    extended, count = struct.unpack_from("<HH", cnmt, 0xE)
+    out = []
+    for i in range(count):
+        at = 0x20 + extended + i * 0x38
+        if at + 0x38 > len(cnmt):
+            raise ValueError("a content meta that ends early")
+        size = int.from_bytes(cnmt[at + 0x30:at + 0x36], "little")
+        if any(cnmt[at:at + 0x20]):
+            out.append((cnmt[at:at + 0x20], size))
+    return out
+
+
 class Nsp:
     def __init__(self, path: str, keys: Keys):
         self.path = path
@@ -433,7 +462,7 @@ class Nsp:
             self.f.seek(o)
             return self.f.read(n)
 
-        self.entries = parse_pfs0(read)
+        self.entries = container_entries(read)
         tik_keys: dict[bytes, bytes] = {}
         for e in self.entries:
             if e.name.endswith(".tik"):
@@ -474,6 +503,26 @@ class Nsp:
                     return kind, title, version
         return None
 
+    def intact(self, nca: Nca) -> bool | None:
+        """Whether the NCA is, byte for byte, what the NSP's content meta says of one of its contents (reads all of
+        it). None where the meta says nothing of a file of that size."""
+        sums = set()
+        for _, n in self.ncas:
+            sec = next((s for s in n.sections if s.fs_type == 1), None) if n.content_type == 1 else None
+            if sec is None:
+                continue
+            po, _ = pfs0_region(sec)
+            rd = lambda o, k, n=n, sec=sec: n.read_plain(sec, o, k)  # noqa: E731
+            for e in parse_pfs0(rd, po):
+                if e.name.endswith(".cnmt"):
+                    sums |= {h for h, size in content_records(rd(e.offset, e.size)) if size == nca.size}
+        if not sums:
+            return None
+        total = hashlib.sha256()
+        for at in range(0, nca.size, CHUNK):
+            total.update(nca.raw(at, min(CHUNK, nca.size - at)))
+        return total.digest() in sums
+
     def data_ncas(self) -> list[Nca]:
         return [n for _, n in self.ncas if n.content_type in (4, 5)]
 
@@ -499,6 +548,13 @@ def check_game_version(nsp: Nsp) -> None:
         print(f"warning: {os.path.basename(nsp.path)} is the {describe(nsp)}, not the 1.3.0 update "
               f"(version {GAME_VERSION}) this port is built from: its exefs is the base game's 32-bit code, "
               "and its RomFS isn't the one the game runs with", file=sys.stderr)
+
+
+def check_intact(nsp: Nsp, nca: Nca) -> None:
+    """A warning, no more: tools that repack a dump change its headers."""
+    if nsp.intact(nca) is False:
+        print(f"warning: {os.path.basename(nsp.path)} isn't as its own record says: it was changed after it was dumped, "
+              "or it is damaged. If the game stops or a course doesn't load, dump it again", file=sys.stderr)
 
 
 def romfs_reader(nca: Nca, base_nsp: Nsp | None):
@@ -535,15 +591,22 @@ def cmd_list(nsp: Nsp, _args) -> None:
 
 def _write_stream(out_path: str, read, off: int, size: int) -> None:
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    with open(out_path, "wb") as o:
-        done = 0
-        while done < size:
-            n = min(CHUNK, size - done)
-            chunk = read(off + done, n)
-            if len(chunk) != n:
-                raise UserError(f"{out_path}: the NSP ends inside this file: it is incomplete; copy or dump it again")
-            o.write(chunk)
-            done += n
+    part = out_path + ".part"  # (renamed when whole: a full disk or Ctrl+C leaves no cut-short file under the name)
+    try:
+        with open(part, "wb") as o:
+            done = 0
+            while done < size:
+                n = min(CHUNK, size - done)
+                chunk = read(off + done, n)
+                if len(chunk) != n:
+                    raise UserError(f"{out_path}: the NSP ends inside this file: it is incomplete; copy or dump it again")
+                o.write(chunk)
+                done += n
+        os.replace(part, out_path)
+    except BaseException:
+        if os.path.exists(part):
+            os.remove(part)
+        raise
 
 
 def _not_decrypting(ex: ValueError) -> UserError:
@@ -564,6 +627,7 @@ def cmd_exefs(nsp: Nsp, args) -> None:
     for e in entries:
         _write_stream(safe_join(args.out, e.name), rd, e.offset, e.size)
         print(f"{e.name}: {e.size:,}")
+    check_intact(nsp, nca)
 
 
 def _romfs_sources(nsp: Nsp, args):
@@ -599,6 +663,9 @@ def cmd_romfs(nsp: Nsp, args) -> None:
             if args.only and not any(path.lstrip("/").startswith(p.lstrip("/")) for p in args.only):
                 continue
             _write_stream(safe_join(args.out, path), rd, off, size)
+    for _, n in nsp.ncas:
+        if n.content_type in (0, 4, 5) and any(s.fs_type == 0 for s in n.sections):
+            check_intact(nsp, n)
 
 
 def main() -> int:
@@ -624,9 +691,9 @@ def main() -> int:
         print(f"nsp.py: {ex}", file=sys.stderr)
         return 1
     except (ValueError, struct.error, IndexError, StopIteration) as ex:
-        # A file that isn't an NSP (an XCI, an NSZ), or one cut short: one line, not a traceback.
-        what = "not an NSP file (an XCI cartridge image or a compressed NSZ isn't read)" if str(ex) == "not a PFS0" \
-            else f"the NSP is damaged or incomplete ({ex or type(ex).__name__})"
+        # A file that isn't an NSP or XCI (an NSZ), or one cut short: one line, not a traceback.
+        what = "not an NSP or XCI file (a compressed NSZ or XCZ isn't read)" if str(ex) == "not a PFS0" \
+            else f"the file is damaged or incomplete ({ex or type(ex).__name__})"
         print(f"nsp.py: {args.nsp}: {what}", file=sys.stderr)
         return 1
     except OSError as ex:

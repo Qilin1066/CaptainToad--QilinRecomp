@@ -70,6 +70,12 @@ bool capturing();  // pictures wanted (hashes, PNGs, or a script waiting for a h
 bool headless();   // no window wanted
 nx::hid::PadSource* pad_source();  // the script's controllers (null unless active)
 
+// Where the script's "control" lines go: called on the game's thread, once a control (script.hpp's kControls) goes down
+// or up. Set before the game starts.
+void set_control_sink(void (*sink)(std::string_view name, bool held));
+// And its "mouse" lines: once a frame while the script moves it.
+void set_mouse_sink(void (*sink)(float dx, float dy));
+
 // ---- the guest's clocks (active only) ----
 uint64_t system_tick();  // 19.2 MHz
 int64_t posix_seconds();

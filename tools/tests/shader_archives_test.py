@@ -1,11 +1,23 @@
+import contextlib
+import io
+import multiprocessing
+import os
 from pathlib import Path
 import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gpu"))
 import shader_archives as archives
+
+
+def ended_from_outside(task):
+    """shader_bytes, in a worker process that is ended at the third file."""
+    if multiprocessing.parent_process() is not None and task[1].endswith("3"):
+        os._exit(1)
+    return archives.read_file(task[1]), None
 
 
 def yaz(size, payload):
@@ -166,6 +178,20 @@ class ShaderArchivesTests(unittest.TestCase):
             names = [name for name, _ in archives.game_files(root, None)]
             self.assertEqual(names, ["LayoutData/a/program.bin", "LayoutData/z/program.bin", "SystemData/z/program.bin"])
             self.assertEqual(names, [name for name, _ in archives.game_files(root, None, True)])
+
+    def test_a_worker_ended_from_outside_costs_no_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            paths = []
+            for k in range(8):
+                path = Path(root, f"file{k}")
+                path.write_bytes(bytes([k]) * (2 << 20))
+                paths.append(("romfs", f"name{k}", str(path)))
+            said = io.StringIO()
+            with patch.object(archives, "shader_bytes", ended_from_outside), contextlib.redirect_stdout(said):
+                found = [(name, data[:1], error) for name, data, error in archives.loaded_files(paths)]
+            self.assertEqual(found, [(f"name{k}", bytes([k]), None) for k in range(8)])
+            if (os.cpu_count() or 1) > 1:
+                self.assertIn("ended from outside", said.getvalue())
 
 
 if __name__ == "__main__":

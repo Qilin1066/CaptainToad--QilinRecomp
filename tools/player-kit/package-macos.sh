@@ -59,6 +59,24 @@ EXE=${EXE%.exe}  # no .exe on macOS
 build=${BUILD_DIR:-$root/build-player-kit-macos}
 moltenvk="${MOLTENVK:?set MOLTENVK to the unpacked MoltenVK-macos.tar}/MoltenVK"
 notices=${MOLTENVK_NOTICES:?set MOLTENVK_NOTICES to the folder of MoltenVK contents licences}
+fail() { echo "package-macos.sh: $*" >&2; exit 1; }
+# What comes from outside, looked at before the build and not at the end of its hour: a MoltenVK release unpacked in part,
+# or for one processor only, and an iOS kit of another version.
+moltenvk_library="$moltenvk/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib"
+for f in "$moltenvk_library" "$moltenvk/LICENSE" "$notices/SPIRV-Cross-LICENSE" "$notices/SPIRV-Tools-LICENSE" \
+         "$notices/SPIRV-Headers-LICENSE" "$notices/cereal-LICENSE"; do
+    [ -s "$f" ] || fail "missing or empty: $f"
+done
+moltenvk_archs=$(lipo -archs "$moltenvk_library") || fail "can't read which processors $moltenvk_library is for"
+for arch in arm64 x86_64; do
+    case " $moltenvk_archs " in *" $arch "*) ;; *) fail "this MoltenVK isn't for $arch (only $moltenvk_archs)" ;; esac
+done
+check_ios_kit() {
+    [ -s "$1/lib/lib${game}_ios_kit.a" ] || fail "no iOS kit in $1"
+    [ -f "$1/VERSION" ] && [ "$(cat "$1/VERSION")" = "$version" ] || fail "the iOS kit in $1 isn't $version's"
+}
+ios_kit=${IOS_KIT:-}
+if [ -n "$ios_kit" ]; then check_ios_kit "$ios_kit"; fi
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"; if [ -n "${archive_stage:-}" ]; then rm -rf "$archive_stage"; fi' EXIT
 image="$stage/image"
@@ -70,7 +88,7 @@ launcher="Play $TITLE"
 # shellcheck disable=SC2086
 "$here/try-again.sh" cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON $KIT_CMAKE_ARGS ${CMAKE_EXTRA:-}
-cmake --build "$build" --target qilin qilin_launcher "${game}_kit" "${game}_kit_link_check" --parallel
+cmake --build "$build" --target qilin qilin_launcher "${game}_kit" "${game}_kit_link_check" --parallel "$(sysctl -n hw.ncpu)"  # (make starts all at once without a number)
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component "$game" --prefix "$contents/Resources"
 python3 "$here/check-kit-includes.py" "$contents/Resources/kit/include"
@@ -78,15 +96,14 @@ python3 "$here/check-kit-includes.py" "$contents/Resources/kit/include"
 "$here/kit-python.sh" "${PYTHON_ARCHIVE_X86_64:?set PYTHON_ARCHIVE_X86_64}" "$kit" python-x86_64 "$build" macosx_11_0_x86_64
 "$here/kit-shaders.sh" "${SHADER_XLATE:?set SHADER_XLATE}" "$kit" "$build" osx-arm64 osx-x64
 # The iOS kit: built for iPadOS and iOS (a CMake build of its own), as it is.
-ios_kit=${IOS_KIT:-}
 if [ -z "$ios_kit" ]; then
     ios_kit="$stage/ios-kit"
     "$here/package-ios-kit.sh" "$game" "$version" "$ios_kit" device
 fi
-[ -f "$ios_kit/lib/lib${game}_ios_kit.a" ] || { echo "no iOS kit in $ios_kit" >&2; exit 1; }
+check_ios_kit "$ios_kit"
 cp -R "$ios_kit" "$contents/Resources/ios-kit"
 cp "$build/qilin_launcher" "$contents/MacOS/$launcher"
-cp "$moltenvk/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" "$contents/Frameworks/"
+cp "$moltenvk_library" "$contents/Frameworks/"
 python3 "$here/launcher/make_icns.py" "$contents/Resources/AppIcon.icns"
 
 # The bundle's version: the release's X.Y.Z (an untagged build's describe

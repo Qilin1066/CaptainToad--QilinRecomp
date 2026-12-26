@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <map>
@@ -23,6 +24,7 @@
 
 #include <qilin/command_line.hpp>
 #include <qilin/host/crash_report.hpp>
+#include <qilin/host/start_again.hpp>
 #include <qilin/host/short_memory.hpp>
 #include <qilin/host/writes_under_way.hpp>
 #include <qilin/path.hpp>
@@ -55,6 +57,7 @@
 #include <nx/fsr3_config.hpp>
 #include "nvn/scene_capture.hpp"
 #endif
+#include "nvn/nvn.hpp"
 #if TOAD_GPU
 #include <nx/gpu/shader.hpp>
 #endif
@@ -70,6 +73,7 @@
 #if TOAD_SAVE
 #include <nx/save/commit.hpp>
 #include <nx/save/import.hpp>
+#include <nx/save/players.hpp>
 #endif
 #if TOAD_SETTINGS
 #include <nx/settings/settings.hpp>
@@ -77,11 +81,13 @@
 #endif
 #if TOAD_FONT
 #include <nx/font/hle.h>
+#include <nx/font/shared_font.h>
 #endif
 #if TOAD_AUDIO
 #include <nx/audio/hle.h>
 #endif
 
+#include "before_end.hpp"
 #include "guest_sched.h"
 #include "kernel.h"
 #include "nso_image.hpp"
@@ -100,6 +106,8 @@ namespace nx {
 
 void set_log_file(const std::string& path);
 bool fs_hold_for_exit(int ms);  // hle_fs.cpp
+void fs_read_ahead();
+const char* fs_last_files();
 #if !defined(_WIN32)
 const char* fault_log_path();
 void flush_log_for_fault();  // loader.cpp
@@ -250,17 +258,46 @@ NX_HLE("__rtld_init", rtld_init);
 NX_HLE("__rtld_fini", rtld_fini);
 NX_HLE("__process_return", process_return);
 
+void load_the_modules() {
+    const ModuleInfo* mods[] = {&main_module(), &sdk_module()};
+    load_modules(mods, std::size(mods), process().exefs, process().game);
+    // (Here, not before the window: nine folders to look into are nine waits for a slow disk.)
+    if (const std::string problem = romfs_problem(process().romfs); !problem.empty()) fatal("%s", problem.c_str());
+}
+
+// What the game needs before its first instruction and at its first picture, read while the window and the graphics
+// device are made: some 0.1 s of the start, and far more from a disk that has to be asked for it.
+std::thread* g_loading = nullptr;  // (never destroyed: a start that fails ends the program while it runs)
+void prepare() {
+    kernel_init();
+    fs_read_ahead();
+    try {
+        g_loading = new std::thread([] {
+            plat::set_thread_name("modules");
+            load_the_modules();
+            nvn::preload_shaders();  // (after them, not beside them: the same disk)
+        });
+    } catch (const std::system_error&) {  // (no thread to be had: boot does it)
+    }
+#if TOAD_FONT
+    font::read_ahead();
+#endif
+}
+
 void boot(void*) {
     plat::set_thread_name("game");  // the guest's main thread (its other threads are g<id>): named for profilers
+    plat::game_thread();
     kernel_init();
-    const ModuleInfo* mods[] = {&main_module(), &sdk_module()};
-    load_modules(mods, std::size(mods), process().exefs);
+    if (g_loading) g_loading->join();
+    else load_the_modules();
 #if TOAD_GAME
     // The engine's sites (runtime/game): in the dispatch table before any of the game's code runs.
+    game::set_viewport_fit(nvn::fit_viewports);
     game::install_hooks();
     const Fsr3Config fsr = fsr3_config();
     if (fsr.enabled() || fsr.trace) game::set_scene_capture(nvn::capture_scene);
 #endif
+    seal_functions();
 
     uint64_t tdata = 0, tdata_end = 0;
     if (tdata_range(main_module(), tdata, tdata_end) && tdata_end > tdata) {
@@ -287,7 +324,10 @@ constexpr const char* kTitle = "Captain Toad: Treasure Tracker";
 void on_fault(const char* what) {
 #if defined(_WIN32)
     log("FAULT: %s", what);
+    flush_log();
+    if (const char* callers = qilin::host::crash_callers(); *callers) log("  called from %s", callers);
     if (const char* line = qilin::rt::build()) log("  build: %s", line);
+    if (const char* files = fs_last_files(); *files) log("  the game's files opened last: %s", files);
     if (KThread* t = self_thread()) {
         const CPU& c = t->ctx;
         log("  guest thread %llx, lr %s, sp %llx", (unsigned long long)t->id, describe(c.x[30]).c_str(),
@@ -298,9 +338,15 @@ void on_fault(const char* what) {
         backtrace(t->ctx);
     }
     flush_log();
+    before_end();
     qilin::host::settle_writes();  // (a save or the settings another thread is writing: two seconds at most)
+    if (qilin::rt::env_switch("TOAD_CRASH_DUMP"))
+        log("  a dump of every thread: %s", qilin::host::write_crash_dump((process().data + "/captaintoad.dmp").c_str())
+                                                 ? "captaintoad.dmp in the data folder" : "couldn't be written");
+    flush_log();
     static char box[1400];
-    std::snprintf(box, sizeof box, "The game crashed: %s.\n\nThe log, captaintoad.log in the data folder, has more.", what);
+    std::snprintf(box, sizeof box, "The game crashed: %s.\n\nThe log, captaintoad.log in the data folder, has more.%s", what,
+                  out_of_memory_advice());
     qilin::host::show_stop_reason(kTitle, box);
     plat::exit_process(3);
 #else
@@ -311,6 +357,11 @@ void on_fault(const char* what) {
     if (const char* line = qilin::rt::build()) {
         text.append("  build: ");
         text.append(line);
+        text.append("\n");
+    }
+    if (const char* files = fs_last_files(); *files) {
+        text.append("  the game's files opened last: ");
+        text.append(files);
         text.append("\n");
     }
     if (const KThread* t = self_thread()) {
@@ -327,7 +378,14 @@ void on_fault(const char* what) {
     }
     flush_log_for_fault();  // the lines queued before the fault, first
     qilin::rt::write_fault_text(text.view(), fault_log_path());
+    before_end(true);
     qilin::host::settle_writes();  // (a save or the settings another thread is writing: two seconds at most)
+    // (Last: with the stack broken too, looking for the callers may be what ends the program.)
+    if (const char* callers = qilin::host::crash_callers(); *callers) {
+        qilin::rt::FaultText called;
+        called.append("  called from "), called.append(callers), called.append("\n");
+        qilin::rt::write_fault_text(called.view(), fault_log_path());
+    }
     std::_Exit(3);
 #endif
 }
@@ -358,9 +416,11 @@ void kernel_init() { plat::set_fault_handler(on_fault); }
     if (KThread* t = self_thread()) log("  guest thread %llx, lr %s", (unsigned long long)t->id, describe(t->ctx.x[30]).c_str());
     if (const char* line = qilin::rt::build()) log("  build: %s", line);
     flush_log();
+    before_end();
     qilin::host::settle_writes();  // (a save or the settings another thread is writing: two seconds at most)
     static char box[1400];
-    std::snprintf(box, sizeof box, "The game stopped: %s.\n\nThe log, captaintoad.log in the data folder, has more.", what);
+    std::snprintf(box, sizeof box, "The game stopped: %s.\n\nThe log, captaintoad.log in the data folder, has more.%s", what,
+                  out_of_memory_advice());
     qilin::host::show_stop_reason(kTitle, box);
     plat::exit_process(70);
 }
@@ -418,6 +478,7 @@ static void print_usage(FILE* to, bool game_without_folder) {
 #if TOAD_HAS_HOST && TOAD_SETTINGS_APPLY
                  "  --monitor <name|auto>, --gpu <name|auto>, --sound-device <name|auto> select devices for this run.\n"
                  "  --vsync | --no-vsync, --pause-unfocused | --no-pause-unfocused, --sound-latency <10-200>\n"
+                 "  --set <name>=<value>: any setting of the settings file, for this run\n"
                  "  --bindings <file or folder> chooses keyboard and controller bindings for this run.\n"
 #endif
 #if TOAD_HAS_HOST && TOAD_REPLAY
@@ -425,6 +486,9 @@ static void print_usage(FILE* to, bool game_without_folder) {
                  "  --hash-frames <frames> and --shot-frames <frames> select what to capture.\n"
                  "  --shot-index <on|off> records screenshot metadata in the capture folder.\n"
                  "  --shot-limit <count> and --shot-byte-limit <bytes> bound screenshot writes (0 for unlimited).\n"
+#endif
+#if TOAD_SAVE
+                 "  --player <1 to 8> plays that player's save for one run (added in the settings; TOAD_PLAYER too).\n"
 #endif
 #if TOAD_AUDIO
                  "  --audio-capture <file.wav> records the final audio mix.\n"
@@ -1096,7 +1160,7 @@ static int compare_settings_command(const qilin::CommandLine& args) {
 
 static bool known_keyboard_input(const nx::settings::Binding& input) {
 #if TOAD_HAS_HOST
-    return SDL_GetScancodeFromName(input.key.c_str()) != SDL_SCANCODE_UNKNOWN;
+    return qilin::host::key_code_of(input.key) >= 0;
 #else
     (void)input;
     return true;  // The hostless runtime has no SDL key-name table.
@@ -1106,8 +1170,8 @@ static bool known_keyboard_input(const nx::settings::Binding& input) {
 static bool equivalent_control_input(const nx::settings::Binding& a, const nx::settings::Binding& b) {
 #if TOAD_HAS_HOST
     if (a.kind == nx::settings::Binding::kKey && b.kind == nx::settings::Binding::kKey) {
-        const auto code = SDL_GetScancodeFromName(a.key.c_str());
-        if (code != SDL_SCANCODE_UNKNOWN) return code == SDL_GetScancodeFromName(b.key.c_str());
+        const int code = qilin::host::key_code_of(a.key);
+        if (code >= 0) return code == qilin::host::key_code_of(b.key);
     }
 #endif
     return nx::settings::same_input(a, b);
@@ -1542,7 +1606,7 @@ static int profile_status_command(const qilin::CommandLine& args) {
     if (!ini.readable) settings_state = missing_ini ? "missing" : "unreadable";
     else if (newer_ini) settings_state = "newer";
     else if (!ini.errors.empty()) settings_state = "invalid";
-    const auto save = nx::save::save_folder(folder) / nx::save::kSaveFile;
+    const auto save = nx::save::committed_folder(folder) / nx::save::kSaveFile;
     const auto save_check = nx::save::check_save_file(save);
     const bool has_save = save_check.issue != nx::save::SaveIssue::missing;
     const char* save_state = save_check.ok() ? "valid" : has_save ? "invalid" : "missing";
@@ -1725,7 +1789,9 @@ static SaveTransferArgs transfer_save_args(const qilin::CommandLine& args, std::
 
 static bool lock_save_data(const std::filesystem::path& data, qilin::rt::FileLock& lock, bool json) {
     std::error_code ec;
-    const auto locked = lock.acquire(data / "captaintoad.lock", 0, ec);
+    // (Another player's folder, <data>/players/<n>, is the game's while it runs with <data>.)
+    const auto parent = data.parent_path();
+    const auto locked = lock.acquire((parent.filename() == "players" ? parent.parent_path() : data) / "captaintoad.lock", 0, ec);
     if (locked == qilin::rt::FileLockResult::acquired) return true;
     std::string why = ec ? ec.message() : "the lock path must be a regular file";
     if (locked == qilin::rt::FileLockResult::busy) why = "another process is using the folder";
@@ -2191,6 +2257,16 @@ static int game_main(int argc, char** argv) {
 #if TOAD_AUDIO
     std::filesystem::path capture_path;
 #endif
+#if TOAD_SAVE
+    int player = 0;
+    if (const char* number = std::getenv("TOAD_PLAYER"); number && *number) {
+        player = qilin::rt::parse_integer<int>(number).value_or(0);
+        if (player < 1 || player > nx::save::kMostPlayers) {
+            std::fprintf(stderr, "captaintoad: TOAD_PLAYER=%s isn't a number from 1 to %d: left out\n", number, nx::save::kMostPlayers);
+            player = 0;
+        }
+    }
+#endif
     for (int k = 1; k < args.count(); k++) {
         const std::string a(args.values()[k]);
 #if !defined(QILIN_IOS)
@@ -2200,6 +2276,17 @@ static int game_main(int argc, char** argv) {
                 return 2;
             }
             data_override = qilin::native_path(*value);
+            continue;
+        }
+#endif
+#if TOAD_SAVE
+        if (const auto value = launch_value(args, k, "--player")) {
+            const auto number = qilin::rt::parse_integer<int>(*value);
+            if (!number || *number < 1 || *number > nx::save::kMostPlayers) {
+                std::fprintf(stderr, "captaintoad: --player needs a number from 1 to %d\n", nx::save::kMostPlayers);
+                return 2;
+            }
+            player = *number;
             continue;
         }
 #endif
@@ -2275,7 +2362,10 @@ static int game_main(int argc, char** argv) {
         if (!game.empty()) {
             nx::Process candidate;
             problem = nx::read_layout(game, candidate);
-            if (problem.empty()) break;
+            if (problem.empty()) {
+                qilin::host::ios::leave_out_of_backup(qilin::native_path(game));
+                break;
+            }
             game.clear();
         }
         if (qilin::host::ios::self_test()) {
@@ -2298,17 +2388,22 @@ static int game_main(int argc, char** argv) {
     }
     headless |= replay.headless;
 #endif
-#if defined(_WIN32)
     {
         // Nobody sits before a run without a window, or a replay: a stop there says so in the log and opens no box.
         bool unattended = headless;
 #if TOAD_HAS_HOST && TOAD_REPLAY
         unattended |= replay.active;
 #endif
+#if defined(_WIN32)
         if (unattended) _putenv("QILIN_NO_STOP_BOX=1");
-    }
+#else
+        if (unattended) setenv("QILIN_NO_STOP_BOX", "1", 1);
 #endif
+    }
     nx::Process& p = nx::process();
+#if TOAD_SAVE
+    p.player = player;
+#endif
 #if TOAD_HAS_HOST
     qilin::host::set_app("captaintoad", "Captain Toad: Treasure Tracker");
 #if !defined(QILIN_IOS)
@@ -2321,15 +2416,18 @@ static int game_main(int argc, char** argv) {
 #if !defined(QILIN_IOS)  // (an app runs once, in a container of its own)
     // One copy of the game to a data folder (paths.hpp), before the log is turned over: a second (the launcher's
     // Play pressed twice, a shortcut beside it) replaced the first's working save copy under it and emptied its log.
-    if (!qilin::host::lock_user_folder(3000)) {
-        const std::string text = "Could not lock the Captain Toad: Treasure Tracker data folder " + p.data +
-                                 ". Close any other copy using this folder and check that captaintoad.lock is a regular file.";
+    if (bool obstructed = false; !qilin::host::lock_user_folder(3000, &obstructed)) {
+        const std::string text = obstructed
+            ? "Something other than a file is in the way at " + p.data + "/captaintoad.lock. Move it away and start the game again."
+            : "The game is running already, with the data folder " + p.data +
+                  ".\n\nIf its window is nowhere to be seen, it hangs: end it in the system's list of running programs, or restart "
+                  "the computer.";
         std::fprintf(stderr, "%s\ncaptaintoad: %s\n", qilin::rt::build(), text.c_str());
         bool unattended = headless || qilin::rt::env_switch("TOAD_HEADLESS");
 #if TOAD_REPLAY
         unattended |= replay.active;
 #endif
-        if (!unattended)
+        if (!unattended && (obstructed || !qilin::host::show_running_copy("Captain Toad: Treasure Tracker")))
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Captain Toad: Treasure Tracker", text.c_str(), nullptr);
         return 3;
     }
@@ -2362,14 +2460,29 @@ static int game_main(int argc, char** argv) {
 #endif
     nx::set_log_file(p.data + "/captaintoad.log");
     nx::log("%s", qilin::rt::build());  // (the build, first in the log: a run with no game in --game's folder too)
+    {
+        const std::time_t now = std::time(nullptr);
+        std::tm at{};
+#if defined(_WIN32)
+        const bool known = localtime_s(&at, &now) == 0;
+#else
+        const bool known = localtime_r(&now, &at) != nullptr;
+#endif
+        char when[32];  // (which of several logs is the run a report is about)
+        if (known && std::strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", &at)) nx::log("started %s", when);
+    }
     nx::log("memory: %s", nx::memory_summary().c_str());  // (the guest's ranges: where memory_init put them)
     if (std::string err = nx::read_layout(game, p); !err.empty()) {
         nx::log("captaintoad: %s", err.c_str());
+        nx::flush_log();
+        // (Started by a double click with a game folder moved or taken away: a console window that came and went.)
+        qilin::host::show_stop_reason("Captain Toad: Treasure Tracker", ("The game can't start: " + err).c_str());
         return 2;
     }
 #if TOAD_FONT
     // The system fonts nn::pl shares: the player's own, put in the data folder (runtime/font).
-    nx::font::set_font_dirs({qilin::native_path(p.data) / "fonts"});
+    nx::font::set_font_dirs({qilin::native_path(p.data) / "fonts"}, &nx::language);
+    nx::font::set_fonts_needed(nx::font::fonts_needed(qilin::native_path(p.romfs), qilin::native_path(p.data) / "mods"));
 #endif
     nx::log("game: exefs %s, romfs %s, %zu add-on content, data %s", p.exefs.c_str(), p.romfs.c_str(), p.aoc.size(),
             p.data.c_str());
@@ -2382,6 +2495,13 @@ static int game_main(int argc, char** argv) {
             nx::log("captaintoad: no shader pack at %s: the game runs but draws nothing. Make it with "
                     "tools/gpu/build_shader_cache.py (README, \"Shader pack\").",
                     qilin::utf8_path(pack).c_str());
+#if TOAD_HAS_HOST
+            // (Not show_stop_reason, which is a program's last word.)
+            if (!headless && !qilin::host::messages_are_seen())
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Captain Toad: Treasure Tracker",
+                                         ("The game's shaders are missing (" + qilin::utf8_path(pack) + "): it runs, but its "
+                                          "picture stays black. Build the game again to make them.").c_str(), nullptr);
+#endif
         }
     }
 #if TOAD_AUDIO
@@ -2404,10 +2524,10 @@ static int game_main(int argc, char** argv) {
     const auto [window_w, window_h] = window_size.value_or(std::array{0u, 0u});
     nx::host_loop({.headless = headless, .width = window_w, .height = window_h, .data = p.data, .timing = std::move(timing),
                    .screenshot_directory = std::move(screenshot_directory), .args = std::move(host_args),
-                   .start = start});
+                   .prepare = nx::prepare, .start = start});
 #else
 #if TOAD_SAVE
-    const auto imported = nx::save::at_startup(qilin::native_path(p.data), nx::save::Environment::current(),
+    const auto imported = nx::save::at_startup(nx::save::player_folder(qilin::native_path(p.data), nx::fs_player()), nx::save::Environment::current(),
                                                nx::save::choose_from_environment);
     if (!imported.message.empty()) nx::log("save: %s", imported.message.c_str());
 #endif
@@ -2426,7 +2546,10 @@ constexpr int kReserveAttempts = 5;
 
 static void reserve_or_restart(char** argv) {
     char problem[2048];
-    if (nx::memory_try_init(problem, sizeof problem)) return;
+    if (nx::memory_try_init(problem, sizeof problem)) {
+        unsetenv("TOAD_RESERVE_ATTEMPT");  // (the menu's "start again" keeps the environment: it had fewer tries each time)
+        return;
+    }
     const int attempt = std::max(1, qilin::rt::env_integer<int>("TOAD_RESERVE_ATTEMPT").value_or(1));
     if (attempt >= kReserveAttempts) nx::fatal("%s (after %d starts)", problem, attempt);
     std::fprintf(stderr, "memory: %s; starting again (start %d of %d): the system's own memory was there\n", problem,

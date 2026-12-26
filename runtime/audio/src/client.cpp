@@ -172,7 +172,7 @@ int mix_buffers_used(const Config& c, const MixRec* except = nullptr) {
 
 void build_update(Config& c) {
     const wire::Parameter& p = c.params;
-    c.in.assign(update_in_size(p), 0);
+    c.in.resize(update_in_size(p));  // (every byte of it is written below)
     wire::UpdateHeader h{};
     h.revision = wire::revision_magic(wire::kRevision);
     h.behavior = sizeof(wire::BehaviorIn);
@@ -845,8 +845,11 @@ int ReadAuxSendBuffer(AuxType* aux, int32_t* buffer, int count) {
     uint64_t at = read.load(std::memory_order_relaxed);
     if (written - at > cap) at = written - cap;  // the game fell a whole ring behind: the oldest is gone
     const uint64_t n = std::min<uint64_t>(written - at, uint64_t(count));
-    for (uint64_t k = 0; k < n; k++)
-        buffer[k] = std::atomic_ref<int32_t>(data[(at + k) % cap]).load(std::memory_order_relaxed);
+    uint64_t slot = at % cap;
+    for (uint64_t k = 0; k < n; k++) {
+        buffer[k] = std::atomic_ref<int32_t>(data[slot]).load(std::memory_order_relaxed);
+        if (++slot == cap) slot = 0;
+    }
     read.store(at + n, std::memory_order_release);
     return int(n);
 }
@@ -862,7 +865,9 @@ int WriteAuxReturnBuffer(AuxType* aux, const int32_t* buffer, int count) {
     const uint64_t used = at - consumed;
     if (used >= cap) return 0;
     const uint64_t n = std::min<uint64_t>(cap - used, uint64_t(count));
-    for (uint64_t k = 0; k < n; k++) data[(at + k) % cap] = buffer[k];
+    const uint64_t slot = at % cap, first = std::min(n, cap - slot);  // up to the ring's end, the rest at its start
+    std::memcpy(data + slot, buffer, size_t(first) * sizeof(int32_t));
+    std::memcpy(data, buffer + first, size_t(n - first) * sizeof(int32_t));
     written.store(at + n, std::memory_order_release);
     return int(n);
 }

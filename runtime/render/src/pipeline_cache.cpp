@@ -6,13 +6,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <fstream>
+#include <memory>
 #include <new>
 #include <string_view>
 
 #include "pipeline_store.hpp"
 #include "qilin/host/cache_file.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/host/vulkan.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/options.hpp"
@@ -34,9 +35,11 @@ uint64_t fmix(uint64_t k) {
     return k;
 }
 
-// Bumped when what a hash covers or the files' layout changes: older files are then started again.
-constexpr uint32_t kHashVersion = 1;
-constexpr uint32_t kCacheVersion = 1, kJournalVersion = 3;
+// Bumped when what a hash covers or the files' layout changes: older files are then started again. The cache's also when
+// the renderer makes its pipelines or their layouts another way: none of the driver's old ones is found again then, and
+// they stayed in the file for good, read and kept in memory at every start (19 of 41 MB after the descriptors' change).
+constexpr uint32_t kHashVersion = nx::gpu::kStageHashVersion;
+constexpr uint32_t kCacheVersion = 2, kJournalVersion = 3;
 constexpr char kCacheMagic[8] = {'T', 'O', 'A', 'D', 'P', 'L', 'C', 0};
 constexpr char kJournalMagic[8] = {'T', 'O', 'A', 'D', 'P', 'L', 'K', 0};
 constexpr auto kSaveInterval = std::chrono::seconds(20);
@@ -120,6 +123,15 @@ uint64_t hash64(const void* p, size_t n) {
 }
 
 Hash128 stage_hash(const nx::gpu::ShaderInfo& i) {
+    Hash128 kept;
+    if (i.kept_hash.get(kept.lo, kept.hi)) return kept;
+    const nx::gpu::ShaderCode code = i.code();
+    kept = stage_hash(i, code.words);
+    if (!code.words.empty()) i.kept_hash.set(kept.lo, kept.hi);  // (not to be read just now: asked for again, and never noted)
+    return kept;
+}
+
+Hash128 stage_hash(const nx::gpu::ShaderInfo& i, std::span<const uint32_t> code) {
     Hasher h;
     h.value(kHashVersion);
     h.value(uint32_t(i.stage));
@@ -134,7 +146,7 @@ Hash128 stage_hash(const nx::gpu::ShaderInfo& i) {
     h.span(i.storage_buffers);
     h.span(i.textures);
     h.span(i.images);
-    h.span(i.spirv);
+    h.span(code);
     return h.done();
 }
 
@@ -286,16 +298,17 @@ bool read_file(const std::filesystem::path& path, std::vector<uint8_t>& out) {
     out.clear();
     std::error_code ec;
     if (!qilin::rt::valid_file_path(path) || !std::filesystem::is_regular_file(path, ec)) return false;
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) return false;
-    const std::streamoff n = in.tellg();
-    if (n < 0 || static_cast<uintmax_t>(n) > out.max_size() || !in.seekg(0)) return false;
+    // (A file a scanner holds for a moment is waited for: taken for missing, the whole cache was made and stored anew.)
+    const std::unique_ptr<FILE, int (*)(FILE*)> in(qilin::rt::open_held_file(path, "rb"), std::fclose);
+    if (!in || !qilin::rt::seek_file(in.get(), 0, SEEK_END)) return false;
+    const int64_t n = qilin::rt::tell_file(in.get());
+    if (n < 0 || static_cast<uint64_t>(n) > out.max_size() || !qilin::rt::seek_file(in.get(), 0, SEEK_SET)) return false;
     try {
         out.resize(static_cast<size_t>(n));
     } catch (const std::bad_alloc&) {
         return false;
     }
-    if (n && !in.read(reinterpret_cast<char*>(out.data()), n)) return out.clear(), false;
+    if (n && std::fread(out.data(), 1, out.size(), in.get()) != out.size()) return out.clear(), false;
     return true;
 }
 
@@ -329,12 +342,14 @@ void PipelineStore::open_files() {
         }
         if (folder.empty() || ec) {
             if (!name_for_error.empty())
-                std::fprintf(stderr, "render: no pipeline cache: can't prepare %s\n", name_for_error.c_str());
+                qilin::host::note("render: no pipeline cache: can't prepare %s", name_for_error.c_str());
             options_.disk_cache = false;
         } else {
             const std::string name = hex(ids_.device_uuid);
             cache_path_ = folder / (name + ".cache");
             journal_path_ = folder / (name + ".keys");
+            drawn_path_ = folder / "drawn.manifest";  // (every device's)
+            keep_drawn_ = true;
         }
     }
     if (options_.disk_cache) {
@@ -346,6 +361,11 @@ void PipelineStore::open_files() {
         cache_rejected_ = r != CacheRead::ok && r != CacheRead::missing;
         if (cache_rejected_) cache_dirty_ = true;  // written again at the first save
         cache_loaded_bytes_ = data.size();
+        if (r == CacheRead::ok) {
+            CacheHeader header;
+            std::memcpy(&header, cache_file.data(), sizeof header);
+            cache_on_disk_ = header.checksum;
+        }
 
         std::vector<KeyRecord> records;
         std::vector<uint8_t> file;
@@ -368,8 +388,7 @@ void PipelineStore::open_files() {
         if (j.header_ok) journal_base_.assign(reinterpret_cast<const char*>(file.data()), kept);
         else journal_base_ = encode_journal_header(caps_.bits());
         cache_load_ms_ = ms_since(t0);
-        std::fprintf(stderr,
-                     "render: pipeline cache %s (%llu bytes), %llu recorded states%s%s, %.1f ms\n", to_string(r),
+        qilin::host::note("render: pipeline cache %s (%llu bytes), %llu recorded states%s%s, %.1f ms", to_string(r),
                      static_cast<unsigned long long>(data.size()), static_cast<unsigned long long>(record_loaded_),
                      record_dropped_ ? " (damaged records dropped)" : "",
                      duplicates ? " (duplicate records dropped)" : "", cache_load_ms_);
@@ -389,13 +408,13 @@ void PipelineStore::open_files() {
         try {
             saver_ = std::thread([this] { saver(); });
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "render: pipeline cache background saves disabled: %s\n", e.what());
+            qilin::host::note("render: pipeline cache background saves disabled: %s", e.what());
         }
     }
 }
 
 void PipelineStore::record(const ProgramTemplate& t, const PipelineKey* key) {
-    if (!options_.disk_cache) return;
+    if (!options_.disk_cache || t.in_place) return;
     KeyRecord r;
     r.compute = key ? 0 : 1;
     r.stage_mask = t.stage_mask;
@@ -413,12 +432,27 @@ void PipelineStore::record(const ProgramTemplate& t, const PipelineKey* key) {
 
 void PipelineStore::tick() {
     if (const nx::gpu::ShaderPack* pack = shader_pack(); pack && !pack_started_) use_pack(pack);
-    if (prebuild_.joinable() && !prebuilding_.load(std::memory_order_acquire)) prebuild_.join();
+    // (Not as soon as it has built everything: what it notes for the next start is still to be written, half a second on a
+    // busy disk, which the picture stood still for.)
+    if (prebuild_.joinable() && prebuild_ended_.load(std::memory_order_acquire)) prebuild_.join();
+    hold_quiet_.store(loading(), std::memory_order_relaxed);
+    if (!quiet_started_ && library_ && options_.quietly && created_any_ && !prebuilding_.load(std::memory_order_acquire) && !loading()) {
+        quiet_started_ = true;
+        try {
+            quiet_ = std::thread([this, made = seen_programs_] {
+                try {
+                    build_quietly(made);
+                } catch (const std::exception& e) {  // (no memory: what is left is built at its first draw)
+                    qilin::host::note("render: the undrawn programs' building stopped: %s", e.what());
+                }
+            });
+        } catch (const std::exception&) {}  // (no thread to be had: the same)
+    }
     if (!options_.disk_cache) return;
     const auto now = std::chrono::steady_clock::now();
     if (now - last_save_ask_ < kSaveInterval) return;
     std::lock_guard lock(mutex_);
-    if (journal_new_.empty() && !journal_rewrite_ && !cache_dirty_.load(std::memory_order_relaxed)) return;
+    if (journal_new_.empty() && !journal_rewrite_ && (drawn_new_.empty() || !manifest_known_) && !cache_dirty_.load(std::memory_order_relaxed)) return;
     if (save_failures_.given_up()) return;
     last_save_ask_ = now;
     save_asked_ = true;
@@ -426,6 +460,7 @@ void PipelineStore::tick() {
 }
 
 void PipelineStore::saver() {
+    lower_this_thread();  // (tens of megabytes copied, summed and written while the game plays)
     for (;;) {
         {
             std::unique_lock lock(mutex_);
@@ -433,7 +468,11 @@ void PipelineStore::saver() {
             if (save_stop_) return;
             save_asked_ = false;
         }
-        write_files(false);
+        try {
+            write_files(false);
+        } catch (const std::exception& e) {  // (no memory for the copy: the next save tries again)
+            qilin::host::note("render: the pipelines' files weren't written: %s", e.what());
+        }
     }
 }
 
@@ -442,6 +481,16 @@ bool PipelineStore::save_now() { return write_files(true); }
 bool PipelineStore::write_files(bool final_save) {
     if (!options_.disk_cache || !cache_) return true;
     std::lock_guard save(save_mutex_);
+    if (forget_.load()) {
+        if (!final_save) return true;
+        std::error_code ec;
+        const bool cache_gone = std::filesystem::remove(cache_path_, ec) || !ec;
+        const bool keys_gone = std::filesystem::remove(journal_path_, ec) || !ec;
+        std::filesystem::remove(drawn_path_, ec);
+        qilin::host::note("render: the pipeline cache was %s, as asked in the settings",
+                     cache_gone && keys_gone ? "deleted" : "to be deleted and could not be");
+        return cache_gone && keys_gone;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     std::string fresh;
     bool rewrite = false;
@@ -453,12 +502,27 @@ bool PipelineStore::write_files(bool final_save) {
     bool keys_ok = true;
     if (rewrite || !fresh.empty()) {
         const size_t previous_size = journal_base_.size();
-        journal_base_ += fresh;
-        keys_ok = qilin::host::cache_file::write(journal_path_, journal_base_);
+        try {
+            journal_base_ += fresh;
+            keys_ok = qilin::host::cache_file::write(journal_path_, journal_base_);
+        } catch (const std::exception&) {  // (no memory: the records stay for the next save, not lost with this one)
+            keys_ok = false;
+        }
         if (!keys_ok) journal_base_.resize(previous_size);
         std::lock_guard lock(mutex_);
         if (keys_ok) journal_rewrite_ = false;
         else journal_new_.insert(0, fresh);  // tried again at the next save
+    }
+
+    bool drawn_ok = true;
+    if (take_drawn() || drawn_dirty_) {
+        std::string text;
+        {
+            std::lock_guard lock(mutex_);
+            text = encode_drawn(drawn_);
+        }
+        drawn_ok = qilin::host::cache_file::write(drawn_path_, text);
+        drawn_dirty_ = !drawn_ok;
     }
 
     bool cache_ok = true;
@@ -489,12 +553,19 @@ bool PipelineStore::write_files(bool final_save) {
                 {reinterpret_cast<const char*>(&header), sizeof header},
                 {reinterpret_cast<const char*>(data.data()), data.size()},
             };
-            cache_ok = qilin::host::cache_file::write_parts(cache_path_, parts);
-            if (cache_ok) bytes = sizeof header + data.size();
+            // (Not forced to the disk: the header's checksum finds a damaged one, and it is only built again.)
+            // What the file holds already (every pipeline came from it, as at any start but the first) isn't written again.
+            std::error_code ec;
+            if (header.checksum != cache_on_disk_ ||
+                std::filesystem::file_size(cache_path_, ec) != sizeof header + data.size() || ec) {
+                cache_on_disk_ = 0;
+                cache_ok = qilin::host::cache_file::write_parts(cache_path_, parts, false);
+                if (cache_ok) cache_on_disk_ = header.checksum, bytes = sizeof header + data.size();
+            }
         }
         if (!cache_ok) cache_dirty_ = true;
     }
-    const bool ok = keys_ok && cache_ok;
+    const bool ok = keys_ok && drawn_ok && cache_ok;
     if (bytes) cache_saved_bytes_ = bytes;
     saves_.fetch_add(1, std::memory_order_relaxed);
     save_ns_ = uint64_t(ms_since(t0) * 1e6);
@@ -504,10 +575,10 @@ bool PipelineStore::write_files(bool final_save) {
         gave_up = save_failures_.record(ok);
     }
     if (gave_up)
-        std::fprintf(stderr, "render: the pipeline cache can't be saved in %s: not tried again this session\n",
+        qilin::host::note("render: the pipeline cache can't be saved in %s: not tried again this session",
                      qilin::utf8_path(cache_path_.parent_path()).c_str());
     else if (final_save && bytes)
-        std::fprintf(stderr, "render: pipeline cache saved (%llu bytes, %.1f ms)\n",
+        qilin::host::note("render: pipeline cache saved (%llu bytes, %.1f ms)",
                      static_cast<unsigned long long>(bytes), ms_since(t0));
     return ok;
 }
@@ -526,15 +597,17 @@ PipelineStats PipelineStore::stats() const {
     s.inline_links = inline_links_.n, s.inline_links_ms = inline_links_.ms();
     s.frames = frames_, s.waited_frames = waited_frames_, s.incomplete_frames = incomplete_frames_;
     s.worst_frame_ms = worst_frame_ms_, s.worst_stall_ms = worst_stall_ms_;
+    s.looked_ahead = expected_;
     s.gameplay_waits = gameplay_waited_.n, s.gameplay_waits_ms = gameplay_waited_.ms();
     s.gameplay_waited_frames = gameplay_waited_frames_, s.worst_gameplay_stall_ms = worst_gameplay_stall_ms_;
-    s.worst_gameplay_frame_ms = worst_gameplay_frame_ms_;
+    s.worst_gameplay_frame_ms = worst_gameplay_frame_ms_, s.worst_gameplay_frame = worst_gameplay_frame_;
     s.programs_created = programs_created_, s.programs_new = programs_new_, s.built_at_load = built_at_load_;
     s.prebuild_jobs = prebuild_total_, s.prebuild_done = prebuild_done_;
     s.prebuild_ms = double(prebuild_ns_.load()) / 1e6;
     s.prebuild_threads = prebuild_threads_used_;
     if (!prebuilding_.load(std::memory_order_acquire))
         s.manifest_states = manifest_states_, s.manifest_resolved = manifest_resolved_, s.unseen_built = unseen_built_;
+    s.undrawn_built = parts_ahead_.load(std::memory_order_relaxed);
     s.prewarmed = prewarmed_;
     s.recorded = recorded_count_;
     s.record_loaded = record_loaded_, s.record_dropped = record_dropped_;
@@ -569,6 +642,8 @@ PipelineOptions effective_pipeline_options() {
     if (const auto path = qilin::rt::environment_path("TOAD_PIPELINE_MANIFEST_OUT"); !path.empty())
         o.manifest_out = qilin::utf8_path(path);
     o.unseen = qilin::rt::env_switch("TOAD_PIPELINE_UNSEEN", o.unseen);
+    o.undrawn = qilin::rt::env_switch("TOAD_PIPELINE_UNDRAWN", o.undrawn);
+    o.quietly = qilin::rt::env_switch("TOAD_PIPELINE_QUIETLY", o.quietly);
     o.load_frames = qilin::rt::env_integer<uint32_t>("TOAD_PIPELINE_LOAD_FRAMES").value_or(o.load_frames);
     if (env_off("TOAD_PIPELINE_PROGRESS")) o.progress_bar = false;
     o.prewarm_modules = qilin::rt::env_switch("TOAD_PIPELINE_MODULES", o.prewarm_modules);
@@ -582,6 +657,8 @@ const nx::gpu::ShaderPack* shader_pack() { return g_pack.load(std::memory_order_
 }  // namespace nx::render::detail
 
 namespace nx::render {
+
+void hash_stage(const nx::gpu::ShaderInfo& info) { (void)detail::stage_hash(info); }
 
 PipelineFileInfo inspect_pipeline_file(const std::filesystem::path& path) {
     using Kind = PipelineFileInfo::Kind;

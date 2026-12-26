@@ -2,6 +2,7 @@
 
 Addresses are module-relative (the module is linked at 0 and relocated by rtld).
 """
+import hashlib
 import struct
 from dataclasses import dataclass, field
 
@@ -120,7 +121,7 @@ def _load_image(f, name):
         raise ValueError("a segment extends beyond the runtime's initialized data range")
     image = bytearray(data_end)
     view = memoryview(image)
-    for label, file_offset, memory, size, stored, compressed in segments:
+    for number, (label, file_offset, memory, size, stored, compressed) in enumerate(segments):
         if not size and not stored:
             continue
         f.seek(file_offset)
@@ -138,6 +139,11 @@ def _load_image(f, name):
             target[:] = unpacked
         elif f.readinto(target) != size:
             raise ValueError(f"{label} segment is truncated")
+        # The file's own checksum, where it says to look at it: a damaged copy was lifted and compiled for half an hour
+        # into a game that crashes.
+        if flags & (8 << number) and hashlib.sha256(target).digest() != header[0xA0 + 0x20 * number:0xC0 + 0x20 * number]:
+            raise ValueError(f"the {label} segment isn't as the file's own checksum says: the copy is damaged. "
+                             "Extract or dump the game again")
 
     bss_size = struct.unpack_from("<I", header, 0x3C)[0]
     if data_end + bss_size > MODULE_SPACE:

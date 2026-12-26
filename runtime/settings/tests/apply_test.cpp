@@ -10,6 +10,7 @@
 #include "nx/game/overrides.h"
 #include "nx/hid/hid.hpp"
 #include "nx/settings/apply.hpp"
+#include "qilin/host/heat.hpp"
 
 // ---- the stand-ins -----------------------------------------------------------------------------------------------
 
@@ -67,6 +68,10 @@ int main() {
     hooks.volume = [&](unsigned percent, bool muted) { volumes.push_back({percent, muted}); };
     hooks.language = [&](const std::string& code) { languages.push_back(code); };
     std::vector<std::pair<std::string, unsigned>> outputs;
+    std::vector<std::string> shapes;
+    hooks.sound_shape = [&](bool mono, int balance, bool night) {
+        shapes.push_back(std::to_string(mono) + std::to_string(balance) + std::to_string(night));
+    };
     hooks.sound_output = [&](const std::string& device, unsigned ms) { outputs.push_back({device, ms}); };
     hooks.host = [&](const Settings& s) {
         host_seen = s, ++host_calls;
@@ -80,7 +85,7 @@ int main() {
     // ---- start: everything goes out
     Settings s = default_settings();
     s.frame_rate = FrameCap::fps144;
-    s.interpolate = false;
+    s.interpolate = false, s.interpolate_models = true;
     s.aspect = Aspect::r21_9;
     s.internal_scale = 200;
     s.field_of_view = 120;
@@ -89,19 +94,22 @@ int main() {
     s.camera_stick_sensitivity = 125, s.invert_camera_y = true;
     s.mode = Mode::docked;
     s.stick_pointer = false, s.pointer_toggle = kCtlMinus, s.pointer_touch = kCtlZR, s.pointer_speed = 150;
+    s.kept_button = kCtlY, s.camera_shake = false;
     s.mouse_gyro = false, s.gyro_sensitivity = 40;
     s.rumble_strength = 0;
     s.channels = Channels::surround;
     s.volume = 70;
+    s.stick_threshold = 30;
     s.language = "de";
     apply_settings(s, Apply::startup);
     check(languages.size() == 1 && languages[0] == "de", "the language goes out at the start");
 
     check(g_game_sets == 1, "the engine is told once");
-    check(g_game.frame_rate == 144 && !g_game.interpolate, "frame rate and interpolation");
+    check(g_game.frame_rate == 144 && !g_game.interpolate && g_game.interpolate_models, "frame rate and interpolation");
     check(near(g_game.display_aspect, 21.0 / 9.0), "aspect 21:9");
     check(near(g_game.render_scale, 2.0), "internal resolution 200%");
     check(near(g_game.fov_scale, 1.2), "field of view 120%");
+    check(!g_game.camera_shake, "no shakes");
     check(g_game.hud == nx::game::HudPlace::centre && g_game.shadow_scale == 2, "HUD centred, shadows twice");
     check(g_game.mouse_camera && near(g_game.mouse_counts_full, 20.0), "mouse camera at 200%");
     check(near(g_game.camera_stick_gain, 1.25) && !g_game.invert_camera_x && g_game.invert_camera_y,
@@ -114,6 +122,8 @@ int main() {
     check(!g_hid.stick_pointer && g_hid.pointer_toggle == host::kPadBack && g_hid.pointer_touch == host::kPadRT,
           "the stick pointer's buttons as runtime/hid reads them");
     check(near(g_hid.stick_pointer_speed, 1.5), "pointer speed");
+    check(g_hid.kept_button == host::kPadX && g_hid.camera_button == 0, "the button that stays pressed, and none for the camera");
+    check(near(g_hid.stick_press, 0.3), "how far a stick is pressed");
     check(!g_hid.mouse_gyro && near(g_hid.mouse_gyro_turns, 0.4), "mouse gyro");
     check(!g_hid.rumble, "rumble off at 0%");
 
@@ -164,7 +174,27 @@ int main() {
               later2[2] == "Graphics device",
           "the frame buffers' shape and size and the device wait");
     check(restart_needed(s, s).empty(), "nothing waits when nothing changed");
+    v = s, v.shadow_resolution = 400;
+    check(restart_needed(s, v) == std::vector<std::string>{"Shadow resolution"} && restart_needed(v, s).empty(),
+          "larger shadows wait for a pool made for them, smaller ones don't");
 
+    // ---- mono, balance and night mode: at the start, on a change, and to a new output
+    check(shapes.size() == 2 && shapes.back() == "000", "the shape is sent at the start and to the new sound device");
+    c.mono = true, c.balance = -20;
+    apply_settings(c, Apply::change);
+    check(shapes.size() == 3 && shapes.back() == "1-200", "a change of shape goes out");
+    c.volume = 21;
+    apply_settings(c, Apply::change);
+    check(shapes.size() == 3, "and only then");
+    c.volume = 20;
+    apply_settings(c, Apply::change);
+
+    c.muted = true;
+    apply_settings(c);
+    check(volumes.back() == std::make_pair(20u, true), "the sound off, the volume kept");
+    c.muted = false;
+    apply_settings(c);
+    check(volumes.back() == std::make_pair(20u, false), "and on again");
     // ---- the focus: muted while away, with mute_unfocused
     set_focused(false);
     check(volumes.back() == std::make_pair(20u, true), "muted while unfocused");
@@ -173,6 +203,14 @@ int main() {
     check(volumes.size() == before, "the same focus again: nothing sent");
     set_focused(true);
     check(volumes.back() == std::make_pair(20u, false), "back with the focus");
+
+    // ---- a hot device: the game's own 60, and the player's rate again after
+    set_hot(true);
+    check(g_game.frame_rate == 60, "hot: no pictures between the game's");
+    set_hot(false);
+    check(g_game.frame_rate == kUnlockedFps, "cooled: the player's rate again");
+    static_assert(!qilin::host::hot_after(false, 2) && qilin::host::hot_after(false, 3) && qilin::host::hot_after(true, 2) &&
+                  !qilin::host::hot_after(true, 1));
 
     // ---- the window: auto aspect and auto resolution follow it
     Settings w = c;

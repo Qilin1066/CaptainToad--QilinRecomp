@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstring>
 
 namespace nx::render::detail {
 
@@ -13,6 +15,30 @@ template <class T>
 bool differs(const T& a, const T& b) {
     return std::memcmp(&a, &b, sizeof a) != 0;
 }
+
+// The bytes [from, to) of both, in place: a word loop without a branch the compiler widens, where the C library's memcmp
+// may go byte by byte.
+template <size_t from, size_t to>
+bool same_words(const DynamicValues& a, const DynamicValues& b) {
+    static_assert(from % 4 == 0 && to % 4 == 0 && from < to && to <= sizeof(DynamicValues));
+    const char* x = reinterpret_cast<const char*>(&a) + from;
+    const char* y = reinterpret_cast<const char*>(&b) + from;
+    uint32_t d = 0;
+    for (size_t k = 0; k < to - from; k += 4) {
+        uint32_t p, q;
+        std::memcpy(&p, x + k, 4);
+        std::memcpy(&q, y + k, 4);
+        d |= p ^ q;
+    }
+    return d == 0;
+}
+template <size_t from, size_t to>
+void copy_words(DynamicValues& to_values, const DynamicValues& v) {
+    std::memcpy(reinterpret_cast<char*>(&to_values) + from, reinterpret_cast<const char*>(&v) + from, to - from);
+}
+// The values' three parts: Vulkan 1.3's states, those of the pipeline's key, the vertex streams'.
+constexpr size_t kKeyPart = offsetof(DynamicValues, color_count), kVertexPart = offsetof(DynamicValues, attribs),
+                 kEnd = sizeof(DynamicValues);
 
 }  // namespace
 
@@ -58,7 +84,7 @@ DepthBiasUnits depth_bias_units(float units, uint32_t guest_bits, bool host_floa
     return out;
 }
 
-uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v) {
+uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v, uint64_t key) {
     const bool all = !valid_;
     const DynamicValues& o = last_;
     uint32_t n = 0;
@@ -66,89 +92,100 @@ uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v) {
         if (all || differs(a, b)) return ++n, true;
         return false;
     };
-    if (changed(v.viewport, o.viewport)) vkCmdSetViewport(cmd, 0, 1, &v.viewport);
-    if (changed(v.scissor, o.scissor)) vkCmdSetScissor(cmd, 0, 1, &v.scissor);
-    if (changed(v.line_width, o.line_width)) vkCmdSetLineWidth(cmd, v.line_width);
-    if (all || differs(v.bias_constant, o.bias_constant) || differs(v.bias_clamp, o.bias_clamp) ||
-        differs(v.bias_slope, o.bias_slope) || v.bias_unorm != o.bias_unorm) {
-        ++n;
-        if (caps_.bias_unorm) {
-            // The representation is given with each constant: forced UNORM steps for a fallback float attachment,
-            // the format's own otherwise (the console's float depth counts in float steps too).
-            VkDepthBiasRepresentationInfoEXT representation{};
-            representation.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
-            representation.depthBiasRepresentation = v.bias_unorm
-                                                         ? VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT
-                                                         : VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
-            representation.depthBiasExact = v.bias_unorm && caps_.bias_exact ? VK_TRUE : VK_FALSE;
-            VkDepthBiasInfoEXT info{};
-            info.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT;
-            info.pNext = &representation;
-            info.depthBiasConstantFactor = v.bias_constant;
-            info.depthBiasClamp = v.bias_clamp;
-            info.depthBiasSlopeFactor = v.bias_slope;
-            vkCmdSetDepthBias2EXT(cmd, &info);
-        } else {
-            vkCmdSetDepthBias(cmd, v.bias_constant, v.bias_clamp, v.bias_slope);
+    // (Most draws in a row change none of these, and what isn't changed isn't written again.)
+    if (all || !same_words<0, kKeyPart>(v, o)) {
+        if (changed(v.viewport, o.viewport)) vkCmdSetViewport(cmd, 0, 1, &v.viewport);
+        if (changed(v.scissor, o.scissor)) vkCmdSetScissor(cmd, 0, 1, &v.scissor);
+        if (changed(v.line_width, o.line_width)) vkCmdSetLineWidth(cmd, v.line_width);
+        if (all || differs(v.bias_constant, o.bias_constant) || differs(v.bias_clamp, o.bias_clamp) ||
+            differs(v.bias_slope, o.bias_slope) || v.bias_unorm != o.bias_unorm) {
+            ++n;
+            if (caps_.bias_unorm) {
+                // The representation is given with each constant: forced UNORM steps for a fallback float attachment,
+                // the format's own otherwise (the console's float depth counts in float steps too).
+                VkDepthBiasRepresentationInfoEXT representation{};
+                representation.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT;
+                representation.depthBiasRepresentation = v.bias_unorm
+                                                             ? VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT
+                                                             : VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT;
+                representation.depthBiasExact = v.bias_unorm && caps_.bias_exact ? VK_TRUE : VK_FALSE;
+                VkDepthBiasInfoEXT info{};
+                info.sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT;
+                info.pNext = &representation;
+                info.depthBiasConstantFactor = v.bias_constant;
+                info.depthBiasClamp = v.bias_clamp;
+                info.depthBiasSlopeFactor = v.bias_slope;
+                vkCmdSetDepthBias2EXT(cmd, &info);
+            } else {
+                vkCmdSetDepthBias(cmd, v.bias_constant, v.bias_clamp, v.bias_slope);
+            }
         }
+        if (changed(v.blend_constants, o.blend_constants)) vkCmdSetBlendConstants(cmd, v.blend_constants);
+        static constexpr VkStencilFaceFlags kFace[2] = {VK_STENCIL_FACE_FRONT_BIT, VK_STENCIL_FACE_BACK_BIT};
+        for (int f = 0; f < 2; ++f) {
+            if (changed(v.compare_mask[f], o.compare_mask[f])) vkCmdSetStencilCompareMask(cmd, kFace[f], v.compare_mask[f]);
+            if (changed(v.write_mask[f], o.write_mask[f])) vkCmdSetStencilWriteMask(cmd, kFace[f], v.write_mask[f]);
+            if (changed(v.reference[f], o.reference[f])) vkCmdSetStencilReference(cmd, kFace[f], v.reference[f]);
+        }
+        if (changed(v.cull, o.cull)) vkCmdSetCullMode(cmd, VkCullModeFlags(v.cull));
+        if (changed(v.front_face, o.front_face)) vkCmdSetFrontFace(cmd, VkFrontFace(v.front_face));
+        if (changed(v.topology, o.topology)) vkCmdSetPrimitiveTopology(cmd, VkPrimitiveTopology(v.topology));
+        if (changed(v.depth_test, o.depth_test)) vkCmdSetDepthTestEnable(cmd, v.depth_test);
+        if (changed(v.depth_write, o.depth_write)) vkCmdSetDepthWriteEnable(cmd, v.depth_write);
+        if (changed(v.depth_compare, o.depth_compare)) vkCmdSetDepthCompareOp(cmd, VkCompareOp(v.depth_compare));
+        if (changed(v.bounds_test, o.bounds_test)) vkCmdSetDepthBoundsTestEnable(cmd, v.bounds_test);
+        if (changed(v.stencil_test, o.stencil_test)) vkCmdSetStencilTestEnable(cmd, v.stencil_test);
+        for (int f = 0; f < 2; ++f)
+            if (changed(v.stencil_op[f], o.stencil_op[f]))
+                vkCmdSetStencilOp(cmd, kFace[f], VkStencilOp(v.stencil_op[f][0]), VkStencilOp(v.stencil_op[f][1]),
+                                  VkStencilOp(v.stencil_op[f][2]), VkCompareOp(v.stencil_op[f][3]));
+        if (changed(v.bias_enable, o.bias_enable)) vkCmdSetDepthBiasEnable(cmd, v.bias_enable);
+        if (changed(v.discard, o.discard)) vkCmdSetRasterizerDiscardEnable(cmd, v.discard);
+        if (changed(v.restart, o.restart)) vkCmdSetPrimitiveRestartEnable(cmd, v.restart);
+        copy_words<0, kKeyPart>(last_, v);
     }
-    if (changed(v.blend_constants, o.blend_constants)) vkCmdSetBlendConstants(cmd, v.blend_constants);
-    static constexpr VkStencilFaceFlags kFace[2] = {VK_STENCIL_FACE_FRONT_BIT, VK_STENCIL_FACE_BACK_BIT};
-    for (int f = 0; f < 2; ++f) {
-        if (changed(v.compare_mask[f], o.compare_mask[f])) vkCmdSetStencilCompareMask(cmd, kFace[f], v.compare_mask[f]);
-        if (changed(v.write_mask[f], o.write_mask[f])) vkCmdSetStencilWriteMask(cmd, kFace[f], v.write_mask[f]);
-        if (changed(v.reference[f], o.reference[f])) vkCmdSetStencilReference(cmd, kFace[f], v.reference[f]);
-    }
-    if (changed(v.cull, o.cull)) vkCmdSetCullMode(cmd, VkCullModeFlags(v.cull));
-    if (changed(v.front_face, o.front_face)) vkCmdSetFrontFace(cmd, VkFrontFace(v.front_face));
-    if (changed(v.topology, o.topology)) vkCmdSetPrimitiveTopology(cmd, VkPrimitiveTopology(v.topology));
-    if (changed(v.depth_test, o.depth_test)) vkCmdSetDepthTestEnable(cmd, v.depth_test);
-    if (changed(v.depth_write, o.depth_write)) vkCmdSetDepthWriteEnable(cmd, v.depth_write);
-    if (changed(v.depth_compare, o.depth_compare)) vkCmdSetDepthCompareOp(cmd, VkCompareOp(v.depth_compare));
-    if (changed(v.bounds_test, o.bounds_test)) vkCmdSetDepthBoundsTestEnable(cmd, v.bounds_test);
-    if (changed(v.stencil_test, o.stencil_test)) vkCmdSetStencilTestEnable(cmd, v.stencil_test);
-    for (int f = 0; f < 2; ++f)
-        if (changed(v.stencil_op[f], o.stencil_op[f]))
-            vkCmdSetStencilOp(cmd, kFace[f], VkStencilOp(v.stencil_op[f][0]), VkStencilOp(v.stencil_op[f][1]),
-                              VkStencilOp(v.stencil_op[f][2]), VkCompareOp(v.stencil_op[f][3]));
-    if (changed(v.bias_enable, o.bias_enable)) vkCmdSetDepthBiasEnable(cmd, v.bias_enable);
-    if (changed(v.discard, o.discard)) vkCmdSetRasterizerDiscardEnable(cmd, v.discard);
-    if (changed(v.restart, o.restart)) vkCmdSetPrimitiveRestartEnable(cmd, v.restart);
 
-    // The device's further dynamic states.
-    const uint32_t count = std::min(v.color_count, 8u);
-    if (caps_.blend && count) {
-        std::array<VkBool32, 8> enables{};
-        std::array<VkColorBlendEquationEXT, 8> equations{};
-        std::array<VkColorComponentFlags, 8> masks{};
-        const bool count_changed = all || v.color_count != o.color_count;
-        bool enable_changed = count_changed, equation_changed = count_changed, mask_changed = count_changed;
-        for (uint32_t k = 0; k < count; ++k) {
-            const DynamicValues::Blend& b = v.blend[k];
-            const DynamicValues::Blend& p = o.blend[k];
-            enables[k] = b.enable;
-            equations[k] = {VkBlendFactor(b.src_rgb), VkBlendFactor(b.dst_rgb), VkBlendOp(b.op_rgb),
-                            VkBlendFactor(b.src_a),   VkBlendFactor(b.dst_a),   VkBlendOp(b.op_a)};
-            masks[k] = b.mask;
-            enable_changed = enable_changed || b.enable != p.enable;
-            equation_changed = equation_changed || b.src_rgb != p.src_rgb || b.dst_rgb != p.dst_rgb ||
-                               b.op_rgb != p.op_rgb || b.src_a != p.src_a || b.dst_a != p.dst_a || b.op_a != p.op_a;
-            mask_changed = mask_changed || b.mask != p.mask;
+    // The device's further dynamic states: what the pipeline's key holds, the same for most draws in a row.
+    const bool same_key = key && key == last_key_;
+    last_key_ = key;
+    if (!all && same_key) return n;
+    if (all || !same_words<kKeyPart, kVertexPart>(v, o)) {
+        const uint32_t count = std::min(v.color_count, 8u);
+        if (caps_.blend && count) {
+            std::array<VkBool32, 8> enables{};
+            std::array<VkColorBlendEquationEXT, 8> equations{};
+            std::array<VkColorComponentFlags, 8> masks{};
+            const bool count_changed = all || v.color_count != o.color_count;
+            bool enable_changed = count_changed, equation_changed = count_changed, mask_changed = count_changed;
+            for (uint32_t k = 0; k < count; ++k) {
+                const DynamicValues::Blend& b = v.blend[k];
+                const DynamicValues::Blend& p = o.blend[k];
+                enables[k] = b.enable;
+                equations[k] = {VkBlendFactor(b.src_rgb), VkBlendFactor(b.dst_rgb), VkBlendOp(b.op_rgb),
+                                VkBlendFactor(b.src_a),   VkBlendFactor(b.dst_a),   VkBlendOp(b.op_a)};
+                masks[k] = b.mask;
+                enable_changed = enable_changed || b.enable != p.enable;
+                equation_changed = equation_changed || b.src_rgb != p.src_rgb || b.dst_rgb != p.dst_rgb ||
+                                   b.op_rgb != p.op_rgb || b.src_a != p.src_a || b.dst_a != p.dst_a || b.op_a != p.op_a;
+                mask_changed = mask_changed || b.mask != p.mask;
+            }
+            if (enable_changed) ++n, vkCmdSetColorBlendEnableEXT(cmd, 0, count, enables.data());
+            if (equation_changed) ++n, vkCmdSetColorBlendEquationEXT(cmd, 0, count, equations.data());
+            if (mask_changed) ++n, vkCmdSetColorWriteMaskEXT(cmd, 0, count, masks.data());
         }
-        if (enable_changed) ++n, vkCmdSetColorBlendEnableEXT(cmd, 0, count, enables.data());
-        if (equation_changed) ++n, vkCmdSetColorBlendEquationEXT(cmd, 0, count, equations.data());
-        if (mask_changed) ++n, vkCmdSetColorWriteMaskEXT(cmd, 0, count, masks.data());
+        if (caps_.logic) {
+            if (changed(v.logic_enable, o.logic_enable)) vkCmdSetLogicOpEnableEXT(cmd, v.logic_enable);
+            if (changed(v.logic_op, o.logic_op)) vkCmdSetLogicOpEXT(cmd, VkLogicOp(v.logic_op));
+        }
+        if (caps_.polygon && changed(v.polygon_mode, o.polygon_mode))
+            vkCmdSetPolygonModeEXT(cmd, VkPolygonMode(v.polygon_mode));
+        if (caps_.alpha_to_coverage && changed(v.alpha_to_coverage, o.alpha_to_coverage))
+            vkCmdSetAlphaToCoverageEnableEXT(cmd, v.alpha_to_coverage);
+        if (caps_.clip && changed(v.negative_one_to_one, o.negative_one_to_one))
+            vkCmdSetDepthClipNegativeOneToOneEXT(cmd, v.negative_one_to_one);
+        copy_words<kKeyPart, kVertexPart>(last_, v);
     }
-    if (caps_.logic) {
-        if (changed(v.logic_enable, o.logic_enable)) vkCmdSetLogicOpEnableEXT(cmd, v.logic_enable);
-        if (changed(v.logic_op, o.logic_op)) vkCmdSetLogicOpEXT(cmd, VkLogicOp(v.logic_op));
-    }
-    if (caps_.polygon && changed(v.polygon_mode, o.polygon_mode))
-        vkCmdSetPolygonModeEXT(cmd, VkPolygonMode(v.polygon_mode));
-    if (caps_.alpha_to_coverage && changed(v.alpha_to_coverage, o.alpha_to_coverage))
-        vkCmdSetAlphaToCoverageEnableEXT(cmd, v.alpha_to_coverage);
-    if (caps_.clip && changed(v.negative_one_to_one, o.negative_one_to_one))
-        vkCmdSetDepthClipNegativeOneToOneEXT(cmd, v.negative_one_to_one);
+    if (!all && same_words<kVertexPart, kEnd>(v, o)) return n;
     if (caps_.vertex_input && (all || differs(v.attribs, o.attribs) || differs(v.strides, o.strides) ||
                                v.bindings != o.bindings || v.instanced != o.instanced)) {
         ++n;
@@ -176,7 +213,7 @@ uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v) {
         }
         vkCmdSetVertexInputEXT(cmd, nb, bindings.data(), na, attribs.data());
     }
-    last_ = v;
+    copy_words<kVertexPart, kEnd>(last_, v);
     valid_ = true;
     return n;
 }

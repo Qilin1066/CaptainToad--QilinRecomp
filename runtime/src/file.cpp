@@ -270,13 +270,8 @@ bool read_file(const std::filesystem::path& path, std::string& bytes, size_t max
     std::unique_ptr<std::FILE, decltype(close_file)> in(nullptr, close_file);
     uint64_t size = 0;
 #if defined(_WIN32)
-    in.reset(open_file(path, "rb"));
-    // Held by another program just now (a sync client, a backup, a virus scanner): waited for up to half a second. The
-    // settings, read once at the start, were left out for the whole run.
-    for (int tries = 0; !in && tries < 50 && (_doserrno == ERROR_SHARING_VIOLATION || _doserrno == ERROR_LOCK_VIOLATION); ++tries) {
-        Sleep(10);
-        in.reset(open_file(path, "rb"));
-    }
+    // (Waited for: the settings, or who plays, came back as though they weren't there, for a whole run.)
+    in.reset(open_held_file(path, "rb", 1000));
     if (!in) return false;
     const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(in.get())));
     LARGE_INTEGER length{};

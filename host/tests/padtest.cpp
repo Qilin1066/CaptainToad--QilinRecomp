@@ -237,6 +237,21 @@ int main(int argc, char** argv) {
     namespace h = qilin::host;
     check(reaches(d, 0), "connected before the window: nothing held");
     const auto window = SDL_GetWindowID(static_cast<SDL_Window*>(d.sdl_window()));
+    {
+        // A phone's app sent to the background: SDL tells only its event watches, which may be all the app still runs.
+        int kept = 0;
+        d.set_background_step([&] { ++kept; });
+        SDL_OnApplicationWillEnterBackground();
+        SDL_OnApplicationDidEnterBackground();
+        check(d.in_background() && kept == 1, "leaving the front: what is only in memory is kept at once, and once");
+        d.poll();
+        check(d.focus_interrupted(), "... and the controls are let go");
+        SDL_OnApplicationWillEnterForeground();
+        SDL_OnApplicationDidEnterForeground();
+        check(!d.in_background(), "in front again");
+        d.set_background_step({});
+        d.poll();
+    }
     const auto queue_focus = [&](SDL_EventType type) {
         SDL_Event event{};
         event.window.type = type;

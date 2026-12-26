@@ -5,12 +5,16 @@ import hashlib
 from io import BytesIO
 from importlib.util import module_from_spec, spec_from_file_location
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+
 
 def load_player_kit_script(name):
     path = Path(__file__).resolve().parents[1] / "player-kit" / (name + ".py")
@@ -23,6 +27,7 @@ def load_player_kit_script(name):
 package = load_player_kit_script("package-android")
 build_python = load_player_kit_script("build-android-python-tools")
 publish = load_player_kit_script("publish-android-apks")
+libraries = load_player_kit_script("check-android-libs")
 
 
 class AndroidPackageTest(unittest.TestCase):
@@ -71,6 +76,44 @@ class AndroidPackageTest(unittest.TestCase):
                 download.assert_called_once_with(url, timeout=60)
             self.assertEqual(cached.read_bytes(), encoded)
             self.assertEqual((root / "python-android/prefix/runtime.txt").read_bytes(), content)
+
+    def test_download_asks_again(self):
+        def answers(*said):
+            return patch.object(build_python.urllib.request, "urlopen", side_effect=said)
+
+        cut = BytesIO(b"half")
+        cut.headers = {"Content-Length": "8"}
+        gone = build_python.urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+        out = BytesIO()
+        with patch.object(build_python.time, "sleep"), patch.object(build_python.sys, "stderr"):
+            with answers(build_python.urllib.error.URLError("no route"), TimeoutError(), cut, BytesIO(b"the file")) as asked:
+                build_python.download("u", out)
+            self.assertEqual((out.getvalue(), asked.call_count), (b"the file", 4))
+            with answers(gone, BytesIO(b"never asked for")) as asked, self.assertRaisesRegex(ValueError, "can't download u: .*404"):
+                build_python.download("u", out)
+            self.assertEqual(asked.call_count, 1)
+
+    def test_library_check_finds_what_android_refuses(self):
+        good = """  Type:                              DYN (Shared object file)
+  Machine:                           AArch64
+  LOAD           0x000000 0x0000 0x0000 0x100 0x100 R E 0x4000
+  LOAD           0x004000 0x4000 0x4000 0x100 0x100 RW  0x4000
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so]
+     1: 0000000000000000     0 FUNC    GLOBAL DEFAULT   UND malloc
+     2: 0000000000001000    16 FUNC    GLOBAL DEFAULT    12 SDL_main
+     3: 0000000000002000    16 FUNC    GLOBAL DEFAULT    12 JNI_OnLoad
+"""
+        self.assertEqual(libraries.problems(good, "AArch64"), [])
+        for old, new, problem in (
+                ("DYN (Shared object file)", "EXEC (Executable file)", "not a shared library"),
+                ("RW  0x4000", "RW  0x1000", "not laid out for 16 KB pages"),
+                ("[libc.so]", "[libc++_shared.so]", "needs libc++_shared.so, which the app doesn't have"),
+                ("    12 SDL_main", "   UND SDL_main", "has no SDL_main"),
+                (" 0x0000000000000001 (NEEDED)", " 0x16 (TEXTREL) 0x0\n 0x1 (NEEDED)", "its code would have to be changed as it loads, which Android refuses")):
+            self.assertIn(old, good)
+            self.assertEqual(libraries.problems(good.replace(old, new), "AArch64"), [problem])
+        self.assertEqual(libraries.problems(good, "Advanced Micro Devices X86-64"), ["not for Advanced Micro Devices X86-64"])
+        self.assertIn("not laid out for 16 KB pages", libraries.problems("", "AArch64"))
 
     def test_compiler_failure_preserves_native_tools(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -149,16 +192,55 @@ class AndroidPackageTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in ("z.py", "encodings/utf_8.py", "encodings/__pycache__/utf_8.pyc",
-                         "site-packages/capstone/__init__.py", "test/fixture.py"):
+                         "site-packages/capstone/__init__.py", "test/fixture.py", "config-3.14-x/Makefile",
+                         "lib-dynload/_testcapi.cpython-314.so", "lib-dynload/_ssl.cpython-314.so", "lib-dynload/math.cpython-314.so"):
                 file = root / name
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.touch()
             self.assertEqual([member for _, member in package.python_assets(root)], [
                 "python/lib/python3.14/z.py",
                 "python/lib/python3.14/encodings/utf_8.py",
+                "python/lib/python3.14/lib-dynload/math.cpython-314.so",
             ])
             with self.assertRaises(FileNotFoundError):
                 list(package.python_assets(root / "missing"))
+
+    def test_the_phone_scripts_import_without_what_is_left_out(self):
+        # (None in sys.modules: importing it fails, as where it isn't there. unittest itself is this test's.)
+        left_out = sorted((package.UNUSED_FOLDERS | package.UNUSED_MODULES) - {"__pycache__", "site-packages"})
+        program = f"""
+import importlib.util, runpy, sys
+for name in {left_out!r}: sys.modules[name] = None
+class Outside:  # capstone and lz4 come with the app, whatever this computer has
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("capstone", "lz4"): return importlib.util.spec_from_loader(name, self)
+    def create_module(self, spec): return None
+    def exec_module(self, module): module.__path__, module.__getattr__ = [], lambda name: type(name, (), {{}})
+sys.meta_path.insert(0, Outside())
+root = {str(ROOT)!r}
+sys.path[:0] = [root, root + "/tools/gpu"]
+import recomp.files
+for script in ("build_shader_cache", "shader_archives"): runpy.run_path(root + "/tools/gpu/" + script + ".py")
+"""
+        done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_headers_for_one_processor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("stdio.h", "linux/types.h", "linux/netfilter/x_tables.h", "c++/v1/vector", "c++/v1/__cxx03/vector",
+                         "c++/v1/__vector/vector.h", "vulkan/vulkan.h", "aarch64-linux-android/asm/unistd.h", "i686-linux-android/asm/unistd.h"):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).touch()
+            self.assertEqual({name for _, name in package.system_headers(root, "aarch64-linux-android")},
+                             {"stdio.h", "linux/types.h", "c++/v1/vector", "c++/v1/__vector/vector.h", "aarch64-linux-android/asm/unistd.h"})
+            clang = root / "clang"
+            clang.mkdir()
+            for name in ("arm_neon.h", "arm_sve.h", "arm_vector_types.h", "emmintrin.h", "altivec.h", "__stddef_size_t.h", "stdatomic.h", "float.h"):
+                (clang / name).touch()
+            common = {"__stddef_size_t.h", "stdatomic.h", "float.h"}
+            self.assertEqual({name for _, name in package.clang_headers(clang, "aarch64")}, common | {"arm_neon.h", "arm_vector_types.h"})
+            self.assertEqual({name for _, name in package.clang_headers(clang, "x86_64")}, common | {"emmintrin.h"})
 
     def test_python_modules_are_needed_before_staging(self):
         with tempfile.TemporaryDirectory() as tmp:

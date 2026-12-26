@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -20,6 +21,7 @@
 #include <string_view>
 #include <vector>
 
+#include "aes.hpp"
 #include "switch_keys.hpp"
 
 namespace toad::nsp {
@@ -36,6 +38,8 @@ public:
     // Reads exactly out.size() bytes at `offset` or throws Error.
     virtual void read(uint64_t offset, std::span<uint8_t> out) const = 0;
     [[nodiscard]] std::vector<uint8_t> read(uint64_t offset, size_t size) const {
+        if (offset > this->size() || size > this->size() - offset)  // (before the memory for it: a damaged length)
+            throw Error("a table lies past the end of the data: the file is incomplete or damaged");
         std::vector<uint8_t> v(size);
         read(offset, v);
         return v;
@@ -55,8 +59,25 @@ public:
 
 private:
     std::FILE* file_ = nullptr;
+    mutable std::mutex mutex_;  // the file's position: several threads read (write_romfs)
     uint64_t size_ = 0;
     std::string name_;
+};
+
+// A dump that a tool cut into pieces (a FAT32 card takes no file of 4 GB): Game.xci/ holding 00, 01 ..., or Game.xc0,
+// Game.xc1 ... beside each other. The pieces of the one that `path` names, in order; empty for a file of its own.
+std::vector<std::filesystem::path> dump_pieces(const std::filesystem::path& path);
+
+class JoinedStorage final : public Storage {
+public:
+    explicit JoinedStorage(const std::vector<std::filesystem::path>& pieces);
+    [[nodiscard]] uint64_t size() const override { return size_; }
+    void read(uint64_t offset, std::span<uint8_t> out) const override;
+    using Storage::read;
+
+private:
+    std::vector<std::pair<uint64_t, std::shared_ptr<const FileStorage>>> pieces_;  // where each begins
+    uint64_t size_ = 0;
 };
 
 class MemoryStorage final : public Storage {
@@ -90,6 +111,11 @@ struct PfsEntry {
     uint64_t size = 0;
 };
 std::vector<PfsEntry> parse_pfs0(const Storage& s, uint64_t base = 0);
+// A game card's partition (HFS0: a PFS0 whose entries also carry a hash), and the entries of a card image's (XCI's)
+// secure partition, where the NCAs are. The image may begin with the card's 0x1000-byte key area, and be trimmed.
+std::vector<PfsEntry> parse_hfs0(const Storage& s, uint64_t base);
+std::vector<PfsEntry> card_entries(const Storage& xci);
+bool is_card(const Storage& s);
 
 // ---- Tickets ----
 struct Ticket {
@@ -170,7 +196,7 @@ private:
     StoragePtr file_;
     uint64_t start_;
     uint64_t size_;
-    Key16 key_;
+    crypto::Aes128 aes_;
     std::array<uint8_t, 8> upper_;
 };
 
@@ -223,6 +249,7 @@ struct ContentMeta {
     uint8_t type = 0;
     uint64_t application_id = 0;  // a patch's or add-on's game
     struct Content {
+        std::array<uint8_t, 32> hash{};  // SHA-256 of the content's file
         std::array<uint8_t, 16> id{};
         uint64_t size = 0;
         uint8_t type = 0;  // 0 Meta, 1 Program, 2 Data, 3 Control, 4 HtmlDocument, 5 LegalInformation
@@ -231,14 +258,30 @@ struct ContentMeta {
 };
 ContentMeta parse_cnmt(std::span<const uint8_t> bytes);
 
-// ---- NSP ----
+// ---- NSP, XCI ----
+// One title of a container: what its content meta says, and its NCAs.
+struct Title {
+    ContentMeta meta;
+    std::vector<const Nca*> ncas;
+    [[nodiscard]] const Nca* find(ContentType type) const;  // the first; nullptr if none
+    // Whether an NCA of it is, byte for byte, what the content meta says of its program or data (reads all of it);
+    // nullopt where the meta says nothing of a file of that size.
+    [[nodiscard]] std::optional<bool> intact(const Nca& nca) const;
+};
+
+// An NSP, or a game card's image (XCI). Either can hold several titles: a card with its update on it, a game packed
+// with its update and add-on content.
 class Nsp {
 public:
     Nsp(const std::filesystem::path& path, const KeySet& keys);
     [[nodiscard]] const std::filesystem::path& path() const { return path_; }
     [[nodiscard]] const std::vector<PfsEntry>& entries() const { return entries_; }
     // The content meta (the .cnmt.nca's): what title and version this is.
-    [[nodiscard]] ContentMeta meta() const;
+    [[nodiscard]] ContentMeta meta() const { return titles().front().meta; }
+    // All of them, at least one (else Error: the first's that can't be read).
+    [[nodiscard]] const std::vector<Title>& titles() const;
+    // The one with this ID (and version), or nullptr.
+    [[nodiscard]] const Title* title(uint64_t id, std::optional<uint32_t> version = std::nullopt) const;
     // The NCA of a content type (the first; nullptr if none).
     [[nodiscard]] const Nca* find(ContentType type) const;
     [[nodiscard]] const std::vector<std::pair<std::string, std::unique_ptr<Nca>>>& ncas() const { return ncas_; }
@@ -249,6 +292,7 @@ private:
     std::vector<PfsEntry> entries_;
     std::vector<Ticket> tickets_;
     std::vector<std::pair<std::string, std::unique_ptr<Nca>>> ncas_;
+    mutable std::vector<Title> titles_;
 };
 
 std::string hex(std::span<const uint8_t> bytes);
@@ -260,6 +304,10 @@ bool plain_entry_name(std::string_view name);
 
 // Writes `size` bytes from `src` at `offset` to `out` in 8 MiB pieces;
 // `progress` is told the bytes written so far.
+// Why a file couldn't be opened, read or written, and what to do about it, as the end of a sentence ("" or ": ..."):
+// `code` is errno, `windows` GetLastError's code where there is one.
+std::string file_trouble(int code, unsigned long windows, bool writing);
+
 void copy_to_file(const Storage& src, uint64_t offset, uint64_t size, const std::filesystem::path& out,
                   const std::function<void(uint64_t)>& progress = {});
 

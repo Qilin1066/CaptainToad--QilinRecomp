@@ -3,7 +3,7 @@
 
   python tools/gpu/build_shader_cache.py --romfs <dir> [--exefs <dir>] --work <dir> [--out <pack>]
          [--threads 2] [--translator <exe> | --dotnet <exe> [--ryubing <source dir>]] [--spirv-val <exe>]
-         [--all-romfs] [--clean] [--force | --plan [--json]]
+         [--all-romfs] [--clean] [--part <programs>] [--force | --plan [--json]]
 
 With --translator (the player kit's way): the self-contained executable tools/gpu/publish_translator.py makes,
 and only steps 4 and 5 below run, with no .NET on the machine. Without it, the translator is built from source:
@@ -21,6 +21,10 @@ The pack is not rebuilt when <out>.stamp says it was made from the same files by
 (sizes and times of the shader folders' files and the ExeFS, the translator's SHA-256, these scripts), so the
 player kit's step costs nothing on a rebuild. --clean removes the job directory once the pack is written.
 
+--part (the Android app's way): the translator is started for so many programs at a time, and what each start made
+is kept beside the pack (<out>.begun), so that a translation that was cut off goes on from there. The pack is the
+same to the byte; results.tsv and summary.txt aren't written.
+
 This runs where the game is installed (the player kit's build step), because the shaders are the player's game
 data: neither the jobs nor the pack ever enter the repository. The runtime reads the pack and needs no .NET.
 """
@@ -29,6 +33,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -38,6 +43,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.request
 
@@ -58,7 +64,13 @@ PROJECTS = ("Ryujinx.Graphics.Shader", "Ryujinx.Common", "Spv.Generator")
 ROOT_FILES = ("Directory.Build.props", "Directory.Packages.props", "nuget.config", "global.json", "LICENSE.txt")
 
 
-def run(cmd, **kw):
+def run(cmd, quiet=False, **kw):
+    if quiet:  # (one of many starts: only what a failed one said)
+        ended = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw)
+        if ended.returncode:
+            print(ended.stdout.decode("utf-8", "replace"), flush=True)
+            raise subprocess.CalledProcessError(ended.returncode, cmd)
+        return
     print("+ " + " ".join(f'"{c}"' if " " in c else c for c in cmd), flush=True)
     subprocess.run(cmd, check=True, **kw)
 
@@ -95,6 +107,21 @@ def archive_ryubing_commit(stage: Path) -> Path:
     return archive
 
 
+def download(url, target, pauses=(5, 15, 45)):
+    """`url` into the file `target`: a server that is busy or a broken line is asked again after each of the pauses (s)."""
+    for pause in (*pauses, None):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response, target.open("wb") as file:
+                shutil.copyfileobj(response, file)
+            return
+        except (OSError, http.client.HTTPException) as error:
+            lasting = isinstance(error, urllib.error.HTTPError) and error.code < 500 and error.code not in (408, 429)
+            if pause is None or lasting:
+                raise
+            print(f"{url}: {error}; trying again in {pause} s", file=sys.stderr, flush=True)
+            time.sleep(pause)
+
+
 def fetch_ryubing(work):
     work = Path(work).resolve()
     dest = work / "ryubing"
@@ -105,8 +132,7 @@ def fetch_ryubing(work):
         if not archive.is_file():
             print(f"downloading {RYUBING_URL}", flush=True)
             try:
-                with urllib.request.urlopen(RYUBING_URL, timeout=60) as response, (stage / "download").open("wb") as file:
-                    shutil.copyfileobj(response, file)
+                download(RYUBING_URL, stage / "download")
             except urllib.error.HTTPError as error:
                 if error.code not in (404, 410):
                     raise
@@ -277,6 +303,129 @@ def pack_inputs(a, translator_file, source, validator):
             "builder": sha256_of(__file__), "validator": sha256_of(validator) if validator else None, "retry": not a.no_retry}
 
 
+def jobs_digest(jobs, options):
+    """What the translator is given: the programs (each code block is named by its hash), their control sections and
+    the options. The same from another copy of the game, or through scripts an update changed elsewhere."""
+    digest = hashlib.sha256("\0".join(options).encode())
+    with open(os.path.join(jobs, "jobs.tsv"), "rb") as table:
+        for line in table:
+            digest.update(line)
+            control = os.path.join(jobs, "ctrl_" + line.split(b"\t", 1)[0].decode("ascii", "replace") + ".bin")
+            if os.path.isfile(control):
+                digest.update(bytes.fromhex(sha256_of(control)))
+    return digest.hexdigest()
+
+
+def write_whole(path, text):
+    """A small file that is there whole or not at all, a battery that ends just now included."""
+    with open(path + ".new", "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + ".new", path)
+
+
+def pack_index(path, count):
+    """A pack's index, as (key, record offset, record bytes)."""
+    with open(path, "rb") as f:
+        f.seek(struct.unpack("<8sIIQ", f.read(24))[3])
+        table = f.read(count * 32)
+    if len(table) != count * 32:
+        raise ValueError(f"{path} is cut short")
+    return [(key, at, size) for key, at, size, _ in struct.iter_unpack("<16sQII", table)]
+
+
+class BegunPack:
+    """A pack that is written part by part, and goes on after a cut: <out>.begun holds the header's place and the
+    records as the translator lays them out, <out>.begun.json how much of it is whole. The programs go in the order of
+    their keys, which is the pack's own, so the result is the one that a single start would have written."""
+
+    def __init__(self, out, made_from):
+        self.path, self.note, self.made_from = out + ".begun", out + ".begun.json", made_from
+        note = read_stamp(self.note)
+        whole = isinstance(note, dict) and note.get("made_from") == made_from and self.sound(note)
+        self.done, self.index, self.size = (note["done"], note["index"], note["size"]) if whole else (0, [], 24)
+        with open(self.path, "r+b" if whole else "wb") as f:
+            f.truncate(self.size)  # (a part that was cut off while it was added goes; a new file gets its header's place)
+
+    def sound(self, note):
+        try:
+            done, size, index = note["done"], note["size"], note["index"]
+            return (isinstance(done, int) and done > 0 and size >= 24 and os.path.getsize(self.path) >= size and
+                    all(len(bytes.fromhex(key)) == 16 and 24 <= at and at + length <= size for key, at, length in index))
+        except (KeyError, TypeError, ValueError, OSError):
+            return False
+
+    def add(self, pack, programs):
+        marker = pack_marker(pack)
+        if marker is None:
+            raise ValueError("shader translator completed without producing a valid pack")
+        with open(pack, "rb") as f:
+            count = struct.unpack("<8sIIQ", f.read(24))[2]
+        with open(pack, "rb") as part, open(self.path, "r+b") as f:
+            f.seek(self.size)
+            for key, at, size in pack_index(pack, count):
+                f.write(b"\0" * (-f.tell() % 8))
+                self.index.append([key.hex(), f.tell(), size])
+                part.seek(at)
+                f.write(part.read(size))
+            self.size = f.tell()
+            f.flush()
+            os.fsync(f.fileno())
+        self.done += programs
+        write_whole(self.note, json.dumps({"made_from": self.made_from, "done": self.done, "size": self.size, "index": self.index}))
+
+    def finish(self, staged):
+        with open(self.path, "r+b") as f:
+            f.seek(self.size)
+            f.write(b"\0" * (-self.size % 8))
+            index = f.tell()
+            for key, at, size in sorted(self.index):
+                f.write(struct.pack("<16sQII", bytes.fromhex(key), at, size, 0))
+            f.seek(0)
+            f.write(struct.pack("<8sIIQ", b"TOADSPV1", 1, len(self.index), index))
+        os.replace(self.path, staged)
+
+    def discard(self):
+        for path in (self.path, self.note, self.note + ".new"):
+            if os.path.exists(path):
+                os.remove(path)
+
+
+def translate_parts(translator, jobs, out, staged, folder, part, options, made_from, move):
+    """The jobs translated `part` programs at a time into `staged`, going on from what <out>.begun has. move: the job files are
+    nobody's after this, and needn't be copied for each start."""
+    with open(os.path.join(jobs, "jobs.tsv"), encoding="utf-8") as f:
+        head, *lines = f.read().splitlines()
+    lines.sort(key=lambda line: line.split("\t", 1)[0])
+    begun = BegunPack(out, made_from)
+    if begun.done:
+        print(f"going on after {begun.done} of {len(lines)} shaders", flush=True)
+    while begun.done < len(lines):
+        now = lines[begun.done:begun.done + part]
+        with tempfile.TemporaryDirectory(prefix="part-", dir=folder) as work:
+            these, made = os.path.join(work, "jobs"), os.path.join(work, "part.pack")
+            os.mkdir(these)
+            for key in (line.split("\t", 1)[0] for line in now):
+                for name in (f"code_{key}.bin", f"ctrl_{key}.bin"):
+                    (os.replace if move else shutil.copyfile)(os.path.join(jobs, name), os.path.join(these, name))
+            with open(os.path.join(these, "jobs.tsv"), "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join([head, *now]) + "\n")
+            run(translator + ["--jobs", these, "--out", made, "--report", work] + options, quiet=True)
+            begun.add(made, len(now))
+        print(f"  {begun.done}/{len(lines)}", flush=True)
+    begun.finish(staged)
+    return begun
+
+
+def same_translation(stamp, marker, inputs, jobs):
+    """Whether the pack there came from this translator and these very jobs, whatever files they were taken from."""
+    if marker is None or not isinstance(stamp, dict) or stamp.get("pack") != marker or stamp.get("jobs") != jobs:
+        return False
+    before = stamp.get("inputs")
+    return isinstance(before, dict) and all(before.get(k) == inputs[k] for k in ("translator", "validator", "retry"))
+
+
 def build_plan(a, work, out, translator_file, source):
     validator = validator_path(a)
     expected = pack_inputs(a, translator_file, source, validator)
@@ -312,35 +461,59 @@ def build_pack(a, work, out, translator, source):
     inputs = pack_inputs(a, translator[-1], source, validator)
     stamp_file = out + ".stamp"
     marker = pack_marker(out)
-    if not getattr(a, "force", False) and marker is not None and read_stamp(stamp_file) == {"inputs": inputs, "pack": marker}:
+    before = read_stamp(stamp_file)
+    force = getattr(a, "force", False)
+    if not force and marker is not None and isinstance(before, dict) and before.get("inputs") == inputs and before.get("pack") == marker:
         print(f"{out} is up to date")
         return
     parent = os.path.dirname(out)
     os.makedirs(parent, exist_ok=True)
     with shader_jobs(a, work, source) as jobs, output_stage(Path(parent), ".shader-pack-") as folder:
         staged = folder / "shaders.pack"
-        cmd = translator + ["--jobs", jobs, "--out", str(staged), "--threads", str(a.threads), "--report", work]
-        if validator:
-            cmd += ["--spirv-val", validator]
-        if a.no_retry:
-            cmd.append("--no-retry")
-        run(cmd)
+        options = (["--spirv-val", validator] if validator else []) + (["--no-retry"] if a.no_retry else [])
+        digest = jobs_digest(jobs, options)
+        if not force and same_translation(before, marker, inputs, digest):
+            check_source_stamp(a, source)
+            stamp = folder / "stamp.json"
+            with stamp.open("w", encoding="utf-8") as f:
+                json.dump({"inputs": inputs, "jobs": digest, "pack": marker}, f, sort_keys=True)
+            publish_staged(Path(parent).resolve(), folder, {os.path.basename(stamp_file): stamp})
+            print(f"{out} holds these very shaders already")
+            return
+        options += ["--threads", str(a.threads)]
+        begun = None
+        if getattr(a, "part", 0):
+            made_from = [digest, inputs["translator"], inputs["validator"]]
+            if force:
+                BegunPack(out, None).discard()
+            begun = translate_parts(translator, jobs, out, staged, folder, a.part, options, made_from, a.clean)
+        else:
+            run(translator + ["--jobs", jobs, "--out", str(staged), "--report", work] + options)
         marker = pack_marker(staged)
         if marker is None:
             raise ValueError("shader translator completed without producing a valid pack")
         check_source_stamp(a, source)
+        # On the storage itself before the stamp says so: the header alone is looked at later, and after a battery that
+        # ended just now the rest may never have been written.
+        with staged.open("r+b") as f:
+            os.fsync(f.fileno())
         stamp = folder / "stamp.json"
         with stamp.open("w", encoding="utf-8") as f:
-            json.dump({"inputs": inputs, "pack": marker}, f, sort_keys=True)
+            json.dump({"inputs": inputs, "jobs": digest, "pack": marker}, f, sort_keys=True)
         try:
             publish_staged(Path(parent).resolve(), folder,
                            {os.path.basename(out): staged, os.path.basename(stamp_file): stamp})
         except PermissionError:
             raise ValueError(f"can't replace {out}: the game is probably running and has it open; close it and "
                              "run this again") from None
+        if begun:
+            begun.discard()
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):  # (a pipe on Windows takes the PC's code page: a folder named in other
+        if hasattr(stream, "reconfigure"):   # letters ended the program. Its reader, the launcher, takes UTF-8.)
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--romfs", required=True)
     ap.add_argument("--exefs")
@@ -350,6 +523,8 @@ def main():
     ap.add_argument("--translator", help="a published shader_xlate executable: no .NET SDK, no build")
     ap.add_argument("--all-romfs", action="store_true", help="scan every RomFS file, not just the shader folders")
     ap.add_argument("--clean", action="store_true", help="remove the job directory once the pack is written")
+    ap.add_argument("--part", type=int, default=0, metavar="PROGRAMS",
+                    help="translate so many programs at a time and go on after a cut from what is done")
     ap.add_argument("--dotnet", default=shutil.which("dotnet") or "dotnet")
     ap.add_argument("--ryubing", help="an unpacked Ryubing source tree at the pinned commit, instead of downloading")
     ap.add_argument("--spirv-val")
@@ -364,6 +539,8 @@ def main():
         ap.error(f"no ExeFS directory at {a.exefs}")
     if not 1 <= a.threads <= (1 << 31) - 1:
         ap.error("--threads must be a positive 32-bit integer")
+    if a.part < 0:
+        ap.error("--part must be a number of programs")
     if a.json and not a.plan:
         ap.error("--json is available with --plan")
     work = os.path.realpath(a.work)
@@ -416,6 +593,8 @@ def main():
         sys.exit(f"{e.filename}: not found")
     except urllib.error.URLError as e:
         sys.exit(f"can't download the translator's source ({RYUBING_URL}): {e.reason}; or pass --translator")
+    except MemoryError:
+        sys.exit("out of memory while the game's shaders were read: close other programs and try again")
     except TimeoutError:
         sys.exit(f"downloading the translator's source ({RYUBING_URL}) stalled for a minute: try again, or pass --translator")
     except OSError as e:

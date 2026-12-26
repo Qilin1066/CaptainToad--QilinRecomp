@@ -19,6 +19,7 @@
 #endif
 #include <windows.h>
 #elif defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #else
@@ -29,7 +30,9 @@
 
 #include "pipeline_store.hpp"
 #include "qilin/host/cache_file.hpp"
+#include "qilin/host/vulkan.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/big_read.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/options.hpp"
 #include "qilin/rt/text.hpp"
@@ -44,6 +47,8 @@ uint64_t ns_since(Clock::time_point t) {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count());
 }
 
+}  // namespace
+
 // The building ahead's threads below the game's: they take only the time the game's threads leave (on all cores but
 // one at normal priority they starved the draw thread through a level load, frames of 100 ms and more).
 void lower_this_thread() {
@@ -55,6 +60,8 @@ void lower_this_thread() {
     setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), 10);  // (Linux: a thread's own nice value)
 #endif
 }
+
+namespace {
 
 constexpr std::string_view kManifestHeader = "toad-pipelines 1";
 
@@ -146,6 +153,7 @@ bool parse_state(const std::vector<std::string_view>& tokens, PipelineDesc& d) {
         else if (name == "a2c") ok = parse_hex(value, d.alpha_to_coverage);
         else if (name == "mw") ok = parse_hex(value, d.minus_w);
         else if (name == "dc") ok = parse_hex(value, d.depth_clamp);
+        else if (name == "lt") ok = parse_hex(value, d.late_tests) && d.late_tests <= 1;
         else if (name == "le") ok = parse_hex(value, d.logic_op_enable);
         else if (name == "lo") ok = parse_hex(value, d.logic_op);
         else if (name == "be") ok = parse_hex(value, d.blend_enable);
@@ -182,6 +190,7 @@ std::string encode_state(const PipelineDesc& d) {
     field("a2c", d.alpha_to_coverage, 0);
     field("mw", d.minus_w, 0);
     field("dc", d.depth_clamp, 0);
+    field("lt", d.late_tests, 0);
     field("le", d.logic_op_enable, 0);
     field("lo", d.logic_op, 0);
     field("be", d.blend_enable, 0);
@@ -274,6 +283,25 @@ std::string encode_manifest(const Manifest& m) {
     return s;
 }
 
+std::string encode_drawn(const Manifest& m) {
+    std::string s = encode_manifest(m);
+    const uint64_t sum = hash64(s.data(), s.size());
+    s += "# whole ";
+    hex_append(s, uint32_t(sum >> 32)), s += ' ', hex_append(s, uint32_t(sum)), s += '\n';
+    return s;
+}
+
+bool parse_drawn(std::string_view text, Manifest& out) {
+    out = {};
+    const size_t at = text.rfind("# whole ");
+    if (at == std::string_view::npos) return false;
+    const uint64_t sum = hash64(text.data(), at);
+    std::string expected;
+    hex_append(expected, uint32_t(sum >> 32)), expected += ' ', hex_append(expected, uint32_t(sum)), expected += '\n';
+    std::string error;
+    return text.substr(at + 8) == expected && parse_manifest(text.substr(0, at), out, error);
+}
+
 void merge_manifest(Manifest& into, const Manifest& more) {
     std::unordered_map<Manifest::Program, uint32_t, ProgramHasher> programs;
     std::unordered_map<PipelineDesc, uint32_t, DescHasher, DescEqual> states;
@@ -299,6 +327,24 @@ void merge_manifest(Manifest& into, const Manifest& more) {
 }
 
 // ---- building ahead ---------------------------------------------------------------------------------------------
+
+CheckedCode checked_code(const nx::gpu::ShaderInfo& info) {
+    using State = CheckedCode::State;
+    CheckedCode out{State::good, info.code()};
+    Hash128 known;
+    if (!info.late || !info.kept_hash.get(known.lo, known.hi)) return out;
+    static std::atomic<int> told{0};
+    if (out.code.words.empty()) {
+        out.state = State::unreadable;
+        if (told.fetch_add(1) < 10) qilin::host::note("render: a shader can't be read from shaders.pack (its drive is gone?); tried again when it is needed");
+    } else if (!(stage_hash(info, out.code.words) == known)) {
+        out.state = State::damaged;
+        if (told.fetch_add(1) < 10)
+            qilin::host::note("render: a shader in shaders.pack is damaged and left out (it was whole when the pack was first read): "
+                              "make shaders.pack again, or copy it anew");
+    }
+    return out;
+}
 
 bool PipelineStore::drawable(const ProgramTemplate& t) const {
     using nx::gpu::Stage;
@@ -337,8 +383,14 @@ bool PipelineStore::likeliest(const ProgramTemplate& t, PipelineDesc& out) const
 
 PipelineKey PipelineStore::key_for(const ProgramTemplate& t, const PipelineDesc& d) const {
     const nx::gpu::ShaderInfo* vs = t.infos[size_t(nx::gpu::Stage::vertex)];
-    const KeyResult r = make_key(d, predict_targets(d, gpu_), t.content.lo, t.content.hi, vs ? vs->input_mask : 0, gpu_);
-    return canonical(r.key, caps_);
+    const nx::gpu::ShaderInfo* fs = t.infos[size_t(nx::gpu::Stage::fragment)];
+    const TargetFormats targets = predict_targets(d, gpu_);
+    const KeyResult r = make_key(d, targets, t.content.lo, t.content.hi, vs ? vs->input_mask : 0,
+                                 fs ? fs->fragment_output_map : 0, gpu_);
+    PipelineKey key = canonical(r.key, caps_);
+    // As the draw will say (draw_tests_late); the state may be another program's, with an alpha test this one hasn't.
+    key.late_tests = (t.own_depth && targets.samples > VK_SAMPLE_COUNT_1_BIT) || (t.alpha_tested && d.late_tests);
+    return key;
 }
 
 void PipelineStore::use_pack(const nx::gpu::ShaderPack* pack) {
@@ -348,11 +400,19 @@ void PipelineStore::use_pack(const nx::gpu::ShaderPack* pack) {
     prebuilding_.store(true, std::memory_order_release);
     if (options_.prewarm) boot_.store(true, std::memory_order_release);
     try {
-        prebuild_ = std::thread([this, pack] { prebuild(pack); });
+        prebuild_ = std::thread([this, pack] {
+            // Only a head start: without the memory for it the pipelines are built as the game draws, and it goes on.
+            try {
+                prebuild(pack);
+            } catch (const std::exception& e) {
+                qilin::host::note("render: pipeline prebuild stopped: %s", e.what());
+            }
+            prebuild_ended_.store(true, std::memory_order_release);
+        });
     } catch (const std::exception& e) {
         boot_.store(false, std::memory_order_release);
         prebuilding_.store(false, std::memory_order_release);
-        std::fprintf(stderr, "render: pipeline prebuild could not start: %s\n", e.what());
+        qilin::host::note("render: pipeline prebuild could not start: %s", e.what());
     }
 }
 
@@ -360,11 +420,21 @@ void PipelineStore::prebuild(const nx::gpu::ShaderPack* pack) {
     std::vector<KeyedStage> stages;
     const auto keys = pack->keys();
     stages.reserve(keys.size());
+    // At the first start with a pack every record is looked at, by this thread and in the game's own order by the game's:
+    // the file from front to back first, so that neither waits for the disk at each.
+    if (!pack->from_kept()) {
+        const qilin::rt::BigRead turn;
+        const auto t0 = Clock::now();
+        const uint64_t bytes = pack->read_ahead(keys, shut_);
+        qilin::host::note("render: shaders.pack is new here: %.1f MB read in %.2f s", double(bytes) / 1e6, double(ns_since(t0)) / 1e9);
+    }
     for (const nx::gpu::ShaderKey& k : keys) {
         if (shut_ && !recording_) break;  // (a manifest being recorded needs every key, however short the run)
         if (auto info = pack->find(k); info && *info) stages.emplace_back(k, *info);
     }
-    prebuild_stages(stages);
+    prebuild_stages(stages, pack->from_kept() ? pack : nullptr);
+    // (Every record was read for this: from the next start on they are read as they are needed.)
+    if (!pack->from_kept() && pack->keep()) qilin::host::note("render: what shaders.pack holds is noted for the next start");
 }
 
 void PipelineStore::prebuild_now(std::span<const KeyedStage> stages) {
@@ -375,7 +445,7 @@ void PipelineStore::prebuild_now(std::span<const KeyedStage> stages) {
     prebuild_stages(stages);
 }
 
-void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
+void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages, const nx::gpu::ShaderPack* pack) {
     using nx::gpu::Stage;
     const auto t0 = Clock::now();
     struct Done {  // prebuilding_ false however this returns
@@ -420,28 +490,20 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
     // The jobs, in the order they're wanted: compute programs, the manifest's draws (in the order the game first drew
     // them), this machine's recorded states, then the manifest's programs nobody drew.
     struct Job {
-        enum Kind : uint8_t { graphics_job, compute_job, shaders_job } kind = graphics_job;
+        enum Kind : uint8_t { graphics_job, compute_job, unseen_job } kind = graphics_job;
         const ProgramTemplate* t = nullptr;
         GraphicsEntry* e = nullptr;
         PipelineKey key{};
+        size_t program = 0;  // (the manifest's, for unseen_job)
     };
     std::vector<Job> jobs;
-    uint64_t from_manifest = 0, from_record = 0, computes = 0, unseen = 0;
+    uint64_t from_manifest = 0, from_record = 0, computes = 0;
     auto add_graphics = [&](const ProgramTemplate* t, const PipelineKey& key) {
         bool created = false;
         GraphicsEntry* e = entry(*t, key, created);
-        if (created) jobs.push_back({Job::graphics_job, t, e, key});
+        if (created) jobs.push_back({Job::graphics_job, t, e, key, 0});
         return created;
     };
-    std::unordered_set<const ProgramTemplate*> compute_seen;
-    for (const auto& [h, info] : found) {
-        if (info->stage != Stage::compute) continue;
-        std::array<const nx::gpu::ShaderInfo*, 6> infos{};
-        infos[size_t(Stage::compute)] = info;
-        const ProgramTemplate* t = program_from(infos);
-        if (t->valid && compute_seen.insert(t).second) jobs.push_back({Job::compute_job, t, nullptr, {}}), ++computes;
-    }
-
     Manifest m;
     std::string error;
     if (manifest_overridden_) {
@@ -449,36 +511,91 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
     } else if (!options_.manifest_file.empty()) {
         std::vector<uint8_t> bytes;
         if (!read_file(qilin::native_path(options_.manifest_file), bytes))
-            std::fprintf(stderr, "render: no pipeline manifest at %s\n", options_.manifest_file.c_str());
+            qilin::host::note("render: no pipeline manifest at %s", options_.manifest_file.c_str());
         else if (!parse_manifest({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, m, error))
-            std::fprintf(stderr, "render: pipeline manifest %s: %s\n", options_.manifest_file.c_str(), error.c_str());
+            qilin::host::note("render: pipeline manifest %s: %s", options_.manifest_file.c_str(), error.c_str());
     } else if (options_.manifest && !parse_manifest(builtin_manifest(), m, error)) {
-        std::fprintf(stderr, "render: the built-in pipeline manifest: %s\n", error.c_str());
+        qilin::host::note("render: the built-in pipeline manifest: %s", error.c_str());
     }
-    // Its programs, those the pack has every stage of (and that are drawn here at all).
-    std::vector<const ProgramTemplate*> programs(m.programs.size());
-    for (size_t k = 0; k < m.programs.size() && !shut_; ++k) {
-        std::array<const nx::gpu::ShaderInfo*, 6> infos{};
-        bool all = true, any = false;
-        for (size_t s = 0; s < 5 && all; ++s) {
-            if (is_zero(m.programs[k][s])) continue;
-            auto it = by_key.find(m.programs[k][s]);
-            all = it != by_key.end();
-            if (all) infos[s] = it->second, any = true;
-        }
-        if (!all || !any) continue;
-        const ProgramTemplate* t = program_from(infos);
-        if (drawable(*t)) programs[k] = t;
+    // What was drawn on this machine beside those, whichever version of the program or its driver that was with.
+    if (keep_drawn_) {
+        std::vector<uint8_t> bytes;
+        Manifest mine;
+        if (read_file(drawn_path_, bytes) && !parse_drawn({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, mine))
+            qilin::host::note("render: drawn.manifest is damaged: started again");
+        merge_manifest(m, mine);
+        std::lock_guard lock(mutex_);
+        drawn_ = std::move(mine);
     }
     std::vector<bool> drawn(m.programs.size());
+    for (const auto& [p, s] : m.draws)
+        if (p < drawn.size() && s < m.states.size()) drawn[p] = true;
+
+    // The code all that takes, where it isn't read yet: once through the file, before the threads ask for it here and there.
+    if (pack) {
+        std::unordered_set<Hash128, Hash128Hasher> recorded;
+        {
+            std::lock_guard lock(mutex_);
+            for (const auto& [content, recs] : recorded_)
+                if (!recs.empty())
+                    for (uint32_t s = 0; s < 6; ++s)
+                        if (recs.front().stage_mask >> s & 1) recorded.insert(recs.front().stages[s]);
+        }
+        std::vector<nx::gpu::ShaderKey> wanted;
+        for (const auto& [k, info] : stages)
+            if (info && (info->stage == Stage::compute || recorded.contains(stage_hash(*info)))) wanted.push_back(k);
+        for (size_t p = 0; p < drawn.size(); ++p)
+            if (drawn[p])
+                for (const nx::gpu::ShaderKey& k : m.programs[p])
+                    if (!is_zero(k)) wanted.push_back(k);
+        const qilin::rt::BigRead turn;
+        const auto t1 = Clock::now();
+        const uint64_t bytes = pack->read_ahead(wanted, shut_);
+        qilin::host::note("render: %.1f MB of shaders.pack read ahead in %.2f s", double(bytes) / 1e6, double(ns_since(t1)) / 1e9);
+    }
+
+    std::unordered_set<const ProgramTemplate*> compute_seen;
+    for (const auto& [h, info] : found) {
+        if (info->stage != Stage::compute) continue;
+        std::array<const nx::gpu::ShaderInfo*, 6> infos{};
+        infos[size_t(Stage::compute)] = info;
+        const ProgramTemplate* t = program_from(infos);
+        if (t->valid && compute_seen.insert(t).second) jobs.push_back({Job::compute_job, t, nullptr, {}, 0}), ++computes;
+    }
+
+    // The manifest's programs, those the pack has every stage of (and that are drawn here at all). Those nobody drew only
+    // if they are to be built too, and then on the workers: they are two thirds of the pack's code.
+    const auto program_at = [&](size_t k) -> const ProgramTemplate* {
+        std::array<const nx::gpu::ShaderInfo*, 6> infos{};
+        bool any = false;
+        for (size_t s = 0; s < 5; ++s) {
+            if (is_zero(m.programs[k][s])) continue;
+            const auto it = by_key.find(m.programs[k][s]);
+            if (it == by_key.end()) return nullptr;
+            infos[s] = it->second, any = true;
+        }
+        if (!any) return nullptr;
+        const ProgramTemplate* t = program_from(infos);
+        return drawable(*t) ? t : nullptr;
+    };
+    std::vector<const ProgramTemplate*> programs(m.programs.size());
+    for (size_t k = 0; k < m.programs.size() && !shut_; ++k)
+        if (drawn[k]) programs[k] = program_at(k);
     uint64_t resolved = 0;
     for (const auto& [p, s] : m.draws) {
         if (shut_) return;
-        if (p >= programs.size() || s >= m.states.size()) continue;
-        drawn[p] = true;
-        if (!programs[p]) continue;
+        if (p >= programs.size() || s >= m.states.size() || !programs[p]) continue;
         ++resolved;
-        from_manifest += add_graphics(programs[p], key_for(*programs[p], m.states[s]));
+        const PipelineKey key = key_for(*programs[p], m.states[s]);
+        from_manifest += add_graphics(programs[p], key);
+        if (keep_drawn_) {
+            std::lock_guard lock(mutex_);
+            manifest_keys_.insert(key);
+        }
+    }
+    {
+        std::lock_guard lock(mutex_);
+        manifest_known_ = true;
     }
 
     // The journal's states (made under the same DynamicCaps), whose stages the pack has.
@@ -505,7 +622,7 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
         if (!t->valid) continue;
         for (const KeyRecord& r : recs) {
             if (r.compute) {
-                if (compute_seen.insert(t).second) jobs.push_back({Job::compute_job, t, nullptr, {}}), ++computes;
+                if (compute_seen.insert(t).second) jobs.push_back({Job::compute_job, t, nullptr, {}, 0}), ++computes;
             } else if (drawable(*t)) {
                 from_record += add_graphics(t, r.key);
             }
@@ -542,23 +659,59 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
         have_likeliest_ = !all.empty();
         if (have_likeliest_) likeliest_any_ = m.states[overall];
     }
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+    constexpr bool here = false;  // (minutes of compiling: a phone's battery is worth more)
+#else
+    constexpr bool here = true;
+#endif
+    if (here && library_ && options_.quietly && !options_.unseen) {
+        std::vector<std::array<const nx::gpu::ShaderInfo*, 6>> left;
+        for (size_t k = 0; k < m.programs.size(); ++k) {
+            if (drawn[k]) continue;
+            std::array<const nx::gpu::ShaderInfo*, 6> infos{};
+            bool all = true;
+            for (size_t s = 0; s < 5 && all; ++s) {
+                if (is_zero(m.programs[k][s])) continue;
+                const auto it = by_key.find(m.programs[k][s]);
+                all = it != by_key.end();
+                if (all) infos[s] = it->second;
+            }
+            if (all && infos[size_t(Stage::vertex)]) left.push_back(infos);
+        }
+        std::lock_guard lock(mutex_);
+        undrawn_ = std::move(left);
+    }
     const size_t first_unseen = jobs.size();
     if (options_.unseen) {
-        for (size_t k = 0; k < m.programs.size() && !shut_; ++k) {
-            if (drawn[k] || !programs[k]) continue;
+        for (size_t k = 0; k < m.programs.size(); ++k)
+            if (!drawn[k]) jobs.push_back({Job::unseen_job, nullptr, nullptr, {}, k});
+    }
+    std::atomic<uint64_t> unseen{0};
+    const auto build_unseen = [&](size_t k) {
+        const ProgramTemplate* const t = program_at(k);
+        if (!t) return;
+        bool built = false;
+        if (library_) {
+            built = build_parts(*t);
+            ++unseen;
+        } else {
             PipelineDesc d;
             {
                 std::lock_guard lock(mutex_);
-                if (!likeliest(*programs[k], d)) continue;
+                if (!likeliest(*t, d)) return;
             }
-            const PipelineKey key = key_for(*programs[k], d);
-            if (library_) jobs.push_back({Job::shaders_job, programs[k], nullptr, key}), ++unseen;
-            else unseen += add_graphics(programs[k], key);
+            const PipelineKey key = key_for(*t, d);
+            bool created = false;
+            GraphicsEntry* const e = entry(*t, key, created);
+            if (!created) return;
+            built = claim_and_build(*e) && e->pipeline;
+            ++unseen;
         }
-    }
+        if (built) prewarmed_.fetch_add(1, std::memory_order_relaxed);
+    };
     {
         std::lock_guard lock(mutex_);
-        manifest_states_ = m.draws.size(), manifest_resolved_ = resolved, unseen_built_ = unseen;
+        manifest_states_ = m.draws.size(), manifest_resolved_ = resolved, unseen_built_ = 0;
     }
     prebuild_total_ = jobs.size();
     prebuild_done_ = 0;
@@ -573,12 +726,17 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
     // draws for them. The rest (unseen) below the game's threads, which they'd starve through a level load.
     std::atomic<size_t> next{0}, boot_left{first_unseen};
     if (!first_unseen) boot_.store(false, std::memory_order_release);
-    auto work = [&] {
+    // Those are thousands, a quarter of a minute's work for every core: on a few cores only, or the game's frames come
+    // late for as long as it takes (99th percentile 25 ms instead of 20 with all of them).
+    const unsigned for_unseen = std::max(1u, n / 4);
+    auto work = [&](unsigned worker) {
         bool lowered = false;
         for (;;) {
             if (shut_) return;
-            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
-            if (i >= jobs.size()) return;
+            size_t i = next.load(std::memory_order_relaxed);
+            do {
+                if (i >= jobs.size() || (i >= first_unseen && worker >= for_unseen)) return;
+            } while (!next.compare_exchange_weak(i, i + 1, std::memory_order_relaxed));
             if (i >= first_unseen && !lowered) lower_this_thread(), lowered = true;
             const Job& j = jobs[i];
             switch (j.kind) {
@@ -588,9 +746,8 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
                 case Job::compute_job:
                     if (compute(*j.t)) prewarmed_.fetch_add(1, std::memory_order_relaxed);
                     break;
-                case Job::shaders_job:
-                    if (library_part(1, *j.t, j.key) && library_part(2, *j.t, j.key))
-                        prewarmed_.fetch_add(1, std::memory_order_relaxed);
+                case Job::unseen_job:
+                    build_unseen(j.program);
                     break;
             }
             prebuild_done_.fetch_add(1, std::memory_order_relaxed);
@@ -598,26 +755,107 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages) {
                 boot_.store(false, std::memory_order_release);
         }
     };
+    const auto guarded = [&work](unsigned worker) {  // (out of memory: this thread's part isn't built ahead, the others go on)
+        try {
+            work(worker);
+        } catch (const std::exception& e) {
+            qilin::host::note("render: a pipeline prebuild worker stopped: %s", e.what());
+        }
+    };
     std::vector<std::thread> threads;
     for (unsigned k = 1; k < n; ++k) {
         try {
-            threads.emplace_back(work);
+            threads.emplace_back(guarded, k);
         } catch (const std::exception& e) {
-            std::fprintf(stderr, "render: using %u pipeline prebuild workers: %s\n", k, e.what());
+            qilin::host::note("render: using %u pipeline prebuild workers: %s", k, e.what());
             n = k;
             break;
         }
     }
     prebuild_threads_used_ = n;
-    work();
+    guarded(0);
     for (std::thread& t : threads) t.join();
-    std::fprintf(stderr,
-                 "render: built ahead %llu of %llu (%llu of the manifest's %llu states, %llu recorded, %llu unseen "
-                 "programs, %llu compute) in %.2f s on %u threads\n",
+    {
+        std::lock_guard lock(mutex_);
+        unseen_built_ = unseen;
+    }
+    qilin::host::note("render: built ahead %llu of %llu (%llu of the manifest's %llu states, %llu recorded, %llu unseen "
+                 "programs, %llu compute) in %.2f s on %u threads",
                  static_cast<unsigned long long>(prebuild_done_.load()), static_cast<unsigned long long>(jobs.size()),
                  static_cast<unsigned long long>(from_manifest), static_cast<unsigned long long>(m.draws.size()),
-                 static_cast<unsigned long long>(from_record), static_cast<unsigned long long>(unseen),
+                 static_cast<unsigned long long>(from_record), static_cast<unsigned long long>(unseen.load()),
                  static_cast<unsigned long long>(computes), double(ns_since(t0)) / 1e9, n);
+}
+
+bool PipelineStore::build_parts(const ProgramTemplate& t) {
+    PipelineDesc d;
+    {
+        std::lock_guard lock(mutex_);
+        if (!likeliest(t, d)) return false;
+    }
+    const PipelineKey key = key_for(t, d);
+    return library_part(1, t, key) && library_part(2, t, key);
+}
+
+bool PipelineStore::warm(const std::array<const nx::gpu::ShaderInfo*, 6>& infos) {
+    std::unique_ptr<ProgramTemplate> t;
+    if (!program_from(infos, &t)) return false;  // (the game made it: built at its draws, or as its course loaded)
+    bool built = false;
+    PipelineDesc d;
+    bool known = false;
+    if (drawable(*t)) {
+        std::lock_guard lock(mutex_);
+        known = likeliest(*t, d);
+    }
+    if (known) {
+        const PipelineKey key = key_for(*t, d);
+        // (The vertex module as the program has it: an integer attribute's variant isn't known before the draw.)
+        const VkShaderModule vertex = t->modules[size_t(nx::gpu::Stage::vertex)];
+        const VkShaderModule fragment = t->modules[size_t(nx::gpu::Stage::fragment)];
+        const std::array parts{make_part(1, *t, key, vertex, fragment), make_part(2, *t, key, vertex, fragment)};
+        built = parts[0] && parts[1];
+        for (const VkPipeline p : parts)
+            if (p) vkDestroyPipeline(gpu_.device, p, nullptr);
+    }
+    for (const VkShaderModule m : t->modules)
+        if (m) vkDestroyShaderModule(gpu_.device, m, nullptr);
+    return built;
+}
+
+void PipelineStore::build_quietly(const std::unordered_set<Hash128, Hash128Hasher>& made) {
+    lower_this_thread();
+    std::vector<std::array<const nx::gpu::ShaderInfo*, 6>> programs;
+    {
+        std::lock_guard lock(mutex_);
+        programs.swap(undrawn_);
+    }
+    const auto t0 = Clock::now();
+    uint64_t built = 0;
+    struct Dirty {  // the driver's cache is saved once for all of it, not over and over as it grows
+        std::atomic<bool>& dirty;
+        uint64_t& built;
+        ~Dirty() {
+            if (built) dirty.store(true, std::memory_order_relaxed);
+        }
+    } dirty{cache_dirty_, built};
+    for (const auto& infos : programs) {
+        while (hold_quiet_.load(std::memory_order_relaxed) && !shut_) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (shut_) return;
+        const auto t1 = Clock::now();
+        // (The manifest pairs up more than the game makes: of 2,626 programs no run drew, 943 are made at every boot, a
+        // course adds up to 41, and 1,616 were in none of four recorded courses.)
+        KeyRecord r;
+        for (size_t s = 0; s < infos.size(); ++s)
+            if (infos[s]) r.stage_mask |= 1u << s, r.stages[s] = stage_hash(*infos[s]);
+        if (!made.contains(program_hash(r))) continue;
+        if (warm(infos)) ++built, parts_ahead_.fetch_add(1, std::memory_order_relaxed);
+        // As long a rest as the work took: half a core at most, and that only where the game leaves it.
+        const auto took = std::chrono::nanoseconds(ns_since(t1));
+        std::this_thread::sleep_for(std::min<std::chrono::nanoseconds>(took, std::chrono::milliseconds(100)));
+    }
+    if (built)
+        qilin::host::note("render: the shaders of %llu programs no recorded run drew made ready in %.1f s",
+                     static_cast<unsigned long long>(built), double(ns_since(t0)) / 1e9);
 }
 
 PipelinePrebuild PipelineStore::prebuild_progress() const {
@@ -636,6 +874,37 @@ void PipelineStore::note_draw(const ProgramTemplate& t, const PipelineDesc& desc
     h.value(desc);
     if (!noted_seen_.emplace(h.done(), true).second) return;
     noted_.push_back({t.infos, desc});
+}
+
+void PipelineStore::note_drawn(const ProgramTemplate& t, const PipelineDesc& desc, const PipelineKey& key) {
+    if (!keep_drawn_ || drawn_seen_.size() >= kMostDrawn || !drawn_seen_.insert(key).second) return;
+    std::lock_guard lock(mutex_);
+    if (!manifest_known_ || !manifest_keys_.contains(key)) drawn_new_.emplace_back(key, Noted{t.infos, desc});
+}
+
+bool PipelineStore::take_drawn() {
+    std::lock_guard lock(mutex_);
+    if (!manifest_known_ || drawn_new_.empty()) return false;
+    Manifest fresh;
+    for (const auto& [key, n] : drawn_new_) {
+        if (drawn_.draws.size() + fresh.draws.size() >= kMostDrawn) break;
+        if (!manifest_keys_.insert(key).second) continue;
+        Manifest::Program p{};
+        bool all = true;
+        for (size_t s = 0; s < 5 && all; ++s) {
+            if (!n.infos[s]) continue;
+            const auto it = pack_keys_.find(n.infos[s]);
+            all = it != pack_keys_.end();
+            if (all) p[s] = it->second;
+        }
+        if (!all) continue;  // (a shader the pack hasn't: nothing to build it from at a start)
+        fresh.programs.push_back(p), fresh.states.push_back(n.desc);
+        fresh.draws.emplace_back(uint32_t(fresh.programs.size() - 1), uint32_t(fresh.states.size() - 1));
+    }
+    drawn_new_.clear();
+    const size_t before = drawn_.draws.size();
+    merge_manifest(drawn_, fresh);
+    return drawn_.draws.size() != before;
 }
 
 bool PipelineStore::write_manifest() {
@@ -666,18 +935,18 @@ bool PipelineStore::write_manifest() {
     const auto status = std::filesystem::symlink_status(path, ec);
     if ((ec && ec != std::errc::no_such_file_or_directory) ||
         (std::filesystem::exists(status) && !read_file(path, bytes))) {
-        std::fprintf(stderr, "render: pipeline manifest %s: cannot read the existing file\n", options_.manifest_out.c_str());
+        qilin::host::note("render: pipeline manifest %s: cannot read the existing file", options_.manifest_out.c_str());
         return false;
     }
     if (!bytes.empty() && !parse_manifest({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, file, error)) {
-        std::fprintf(stderr, "render: pipeline manifest %s: %s (not written)\n", options_.manifest_out.c_str(),
+        qilin::host::note("render: pipeline manifest %s: %s (not written)", options_.manifest_out.c_str(),
                      error.c_str());
         return false;
     }
     const size_t before = file.draws.size();
     merge_manifest(file, run);
     const bool ok = qilin::host::cache_file::write(path, encode_manifest(file));
-    std::fprintf(stderr, "render: pipeline manifest %s%s: %zu programs, %zu states, %zu draws (%zu new)\n",
+    qilin::host::note("render: pipeline manifest %s%s: %zu programs, %zu states, %zu draws (%zu new)",
                  options_.manifest_out.c_str(), ok ? "" : " NOT written", file.programs.size(), file.states.size(),
                  file.draws.size(), file.draws.size() - before);
     return ok;
@@ -691,7 +960,7 @@ void PipelineStore::end_frame() {
     if (frames_++ > 0) {
         const double ms = std::chrono::duration<double, std::milli>(now - last_frame_).count();
         worst_frame_ms_ = std::max(worst_frame_ms_, ms);
-        if (!loading_now && !last_frame_loading_) worst_gameplay_frame_ms_ = std::max(worst_gameplay_frame_ms_, ms);
+        if (!loading_now && !last_frame_loading_ && ms > worst_gameplay_frame_ms_) worst_gameplay_frame_ms_ = ms, worst_gameplay_frame_ = frames_;
     }
     last_frame_ = now;
     last_frame_loading_ = loading_now;

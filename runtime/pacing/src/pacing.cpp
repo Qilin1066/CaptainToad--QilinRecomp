@@ -10,6 +10,7 @@
 #include <numeric>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -193,6 +194,12 @@ Step Stepper::advance(uint64_t now_ns, const StepConfig& config) {
         grid_.start(0);
     }
 
+    // The clock's time as the game's: the same, but at a display's own rate near 60 a step is one of its periods.
+    // (Rounded down each time: a frame that ends just short of a step stays there, and never goes to and fro.)
+    const Rate steps = config.steps.valid() ? config.steps : Rate{kGuestHz, 1};
+    const auto game_time = [&](uint64_t units) {
+        return steps == Rate{kGuestHz, 1} ? units : units * steps.num / (uint64_t(kGuestHz) * steps.den);
+    };
     uint64_t add = 0;  // game time this frame, in units
     if (config.fixed_time) {
         // A replay: one grid period a frame, and nothing from the clock.
@@ -233,21 +240,21 @@ Step Stepper::advance(uint64_t now_ns, const StepConfig& config) {
                 grid_.start(now);
                 w = now;
             }
-            add = w > last_ ? w - last_ : 0;
+            add = game_time(w > last_ ? w - last_ : 0);
             last_ = std::max(w, last_);
         } else {
             // Resuming this cap later must anchor its grid at the latest measured frame.
             if (grid_.rate().valid()) grid_ = Ticker(grid, kUnitsPerSecond);
-            add = elapsed;
+            add = game_time(elapsed);
             last_ = std::max(now, last_);
         }
     }
 
-    const uint64_t speed = config.fast_forward ? kFastForward : 1;
+    const uint64_t speed = config.fast_forward ? uint64_t(std::clamp(config.speed, 2, kFastForward)) : 1;
     const uint64_t fraction = accum_ + add % kTickUnits * speed;
     const uint64_t pending = add / kTickUnits * speed + fraction / kTickUnits;
     accum_ = fraction % kTickUnits;
-    const uint64_t max_ticks = uint64_t(config.fast_forward ? kMaxFastTicks : kMaxTicks);
+    const uint64_t max_ticks = config.fast_forward ? speed * 2 : uint64_t(kMaxTicks);
     const uint64_t ticks = std::min(pending, max_ticks);
     dropped_ = bounded_add(dropped_, bounded_multiply(pending - ticks, kTickUnits));
     ticks_ = bounded_add(ticks_, ticks);
@@ -276,6 +283,61 @@ int CatchUp::advance(uint64_t now, Rate grid) {
     return 1 + extra;
 }
 
+// ---- LateStart ---------------------------------------------------------------------------------------------------
+
+namespace {
+constexpr uint64_t kJust = 100'000;  // as good as in time
+}
+
+uint64_t LateStart::next(uint64_t flip, uint64_t period) {
+    if (period != period_) {  // (another rate: what was judged by the old one says nothing)
+        const uint64_t until = rest_until_, rest = rest_;
+        reset();
+        period_ = period, rest_until_ = until, rest_ = rest;
+    }
+    uint64_t want = 0;
+    if (count_ >= uint32_t(kFrames) && flip >= rest_until_) {
+        const uint64_t needed = *std::max_element(took_.begin(), took_.end()) + 2'000'000 + period / 16;
+        want = period > needed ? std::min(period - needed, period / 4 * 3) : 0;
+        if (want < 500'000) want = 0;  // (not worth a second wait)
+    }
+    delay_ = std::min(want, delay_ + period / 256);
+    return start_ = flip + delay_;
+}
+
+void LateStart::handed(uint64_t flip, uint64_t now) {
+    const Frame f{flip, start_, delay_};
+    under_way_[handed_++ % under_way_.size()] = f;
+    if (f.start && f.delay && now > due(f) + kJust) missed(f, now);
+}
+
+void LateStart::ready(uint64_t flip, uint64_t now) {
+    const auto frame = std::find_if(under_way_.begin(), under_way_.end(), [flip](const Frame& f) { return f.flip == flip; });
+    if (!flip || frame == under_way_.end()) return;
+    const Frame f = std::exchange(*frame, Frame{});
+    if (!f.start || now < f.start) return;
+    took_[count_++ % uint32_t(kFrames)] = now - f.start;
+    if (count_ == 2 * uint32_t(kFrames)) count_ = uint32_t(kFrames);
+    if (f.delay && now > due(f) + kJust) return missed(f, now);
+    if (!good_since_ || !delay_) good_since_ = now;
+    if (now - good_since_ > 30 * kSecondNs) good_since_ = now, rest_ = std::max(kRestNs, rest_ / 2);
+}
+
+void LateStart::missed(const Frame& f, uint64_t now) {
+    if (now < rest_until_) return;  // (one begun before that was known)
+    delay_ = 0, good_since_ = 0;
+    // Late without any delay too (a load, another program): no fault of it.
+    const bool own = now - f.delay > due(f);
+    rest_until_ = now + (own ? kRestNs : rest_);
+    if (!own) rest_ = std::min(rest_ * 2, kLongestRestNs);
+}
+
+// ---- SleepSlack --------------------------------------------------------------------------------------------------
+
+uint64_t SleepSlack::ns() const { return std::clamp(late_ + late_ / 4 + 20'000, std::min(kLeast, most_), most_); }
+
+void SleepSlack::woke(uint64_t late_ns) { late_ = std::max(std::min(late_ns, most_), late_ - late_ / 64); }
+
 // ---- Policies ----------------------------------------------------------------------------------------------------
 
 namespace {
@@ -291,8 +353,21 @@ bool stepping(const Inputs& in) {
     return (in.frame_rate > 0 && in.frame_rate != kGuestHz) || in.fast_forward;
 }
 
+Rate followed_rate(const Inputs& in) {
+    const Rate own{kGuestHz, 1}, display = reduced(in.display);
+    if (!in.follow_display || !in.host_vsync || in.variable_refresh || !display.valid()) return own;
+    for (uint32_t k = 1; k <= 8; ++k) {
+        const uint64_t want = uint64_t(kGuestHz) * display.den * k, is = display.num;
+        if ((is > want ? is - want : want - is) * 200 <= want) return reduced({display.num, display.den * k});
+    }
+    return own;
+}
+
 Rate guest_rate(const Inputs& in) {
-    if (!stepping(in)) return reduced({uint32_t(kGuestHz), uint32_t(std::max(1, in.present_interval))});
+    if (!stepping(in)) {
+        const Rate game = followed_rate(in);
+        return reduced({game.num, game.den * uint32_t(std::max(1, in.present_interval))});
+    }
     const uint32_t cap = cap_of(in);
     const Rate own{cap, 1};
     if (cap >= uint32_t(kUnlockedFps)) return own;
@@ -322,9 +397,13 @@ uint64_t PresentPacer::schedule(uint64_t now, const Inputs& in) {
     return present(now, guest_rate(in));
 }
 
-StepConfig step_config(const Inputs& in, bool fixed_time) {
+StepConfig step_config(const Inputs& inputs, bool fixed_time) {
+    Inputs in = inputs;
+    if (fixed_time) in.follow_display = false;  // (a replay's steps are the same on every display)
     StepConfig c;
+    c.steps = followed_rate(in);
     c.fast_forward = in.fast_forward;
+    c.speed = in.fast_speed;
     c.fixed_time = fixed_time;
     c.grid = stepping(in) && cap_of(in) >= uint32_t(kUnlockedFps) && !fixed_time ? Rate{0, 0} : guest_rate(in);
     return c;
@@ -342,13 +421,17 @@ std::atomic<bool> g_fixed_time{false};
 
 std::mutex g_present_lock;
 PresentPacer g_present;
+LateStart g_late_start;  // (g_present_lock's)
+std::atomic<bool> g_start_late{false};
+std::atomic<uint64_t> g_start_delay{0};
 
 }  // namespace
 
-void set_frame_rate(int frame_rate, bool fast_forward) {
+void set_frame_rate(int frame_rate, bool fast_forward, int fast_speed) {
     std::lock_guard lk(g_lock);
     g_inputs.frame_rate = frame_rate;
     g_inputs.fast_forward = fast_forward;
+    g_inputs.fast_speed = fast_speed;
 }
 
 void set_present_interval(int interval) {
@@ -363,12 +446,24 @@ void set_display(Rate refresh, bool host_vsync, bool variable_refresh) {
     g_inputs.variable_refresh = variable_refresh;
 }
 
+void set_follow_display(bool on) {
+    std::lock_guard lk(g_lock);
+    g_inputs.follow_display = on;
+}
+
+double followed_speed() {
+    const Rate game = followed_rate(inputs());
+    return game == Rate{kGuestHz, 1} ? 1.0 : game.hz() / kGuestHz;
+}
+
 void set_fixed_time(bool on) { g_fixed_time.store(on, std::memory_order_relaxed); }
 bool fixed_time() { return g_fixed_time.load(std::memory_order_relaxed); }
 
 Inputs inputs() {
     std::lock_guard lk(g_lock);
-    return g_inputs;
+    Inputs in = g_inputs;
+    in.follow_display = in.follow_display && !fixed_time();
+    return in;
 }
 
 StepConfig step_config() { return step_config(inputs(), fixed_time()); }
@@ -464,10 +559,12 @@ void sleep_until_impl(uint64_t deadline, bool precise) {
         return;
     }
     [[maybe_unused]] const Urgent urgent;
-    const uint64_t slack = coarse_slack_ns();
-    while (now < deadline && deadline - now > slack) {
-        coarse_sleep(deadline - now - slack);
+    thread_local SleepSlack slack(coarse_slack_ns());
+    while (now < deadline && deadline - now > slack.ns()) {
+        const uint64_t wake = deadline - slack.ns();
+        coarse_sleep(wake - now);
         now = now_ns();
+        slack.woke(now > wake ? now - wake : 0);
     }
     while (now < deadline) {
         spin_pause();
@@ -483,29 +580,77 @@ namespace {
 // run_vsync's signal, for unpaced presents to give.
 std::atomic<void (*)(void*)> g_vsync_signal{nullptr};
 std::atomic<void*> g_vsync_arg{nullptr};
+std::atomic<uint64_t> g_presents{0};  // scheduled so far
 }  // namespace
 
 bool unpaced() {
-    static const bool off = [] {
+    // "off", or "off@<present>": from that one on (a course loads by the clock, so a run without any pacing measures
+    // little but its loading screen).
+    static const uint64_t from = [] {
         const char* v = std::getenv("TOAD_PACING");
-        return v && (std::string_view(v) == "off" || std::string_view(v) == "0");
+        const std::string_view said = v ? v : "";
+        if (said == "off" || said == "0") return uint64_t{0};
+        return said.starts_with("off@") ? uint64_t{std::strtoull(v + 4, nullptr, 10)} : UINT64_MAX;
     }();
-    return off;
+    return from != UINT64_MAX && g_presents.load(std::memory_order_relaxed) >= from;
 }
 
 uint64_t schedule_present() {
+    g_presents.fetch_add(1, std::memory_order_relaxed);
     if (unpaced()) {
         if (const auto signal = g_vsync_signal.load(std::memory_order_acquire)) signal(g_vsync_arg.load(std::memory_order_relaxed));
         return 0;
     }
     const Inputs in = inputs();
     std::lock_guard lk(g_present_lock);
-    return g_present.schedule(now_ns(), in);
+    const uint64_t now = now_ns(), flip = g_present.schedule(now, in);
+    if (flip && late_start()) g_late_start.handed(flip, now);
+    return flip;
+}
+
+void set_late_start(bool on) {
+    if (g_start_late.exchange(on, std::memory_order_relaxed) == on) return;
+    std::lock_guard lk(g_present_lock);
+    g_late_start.reset();
+}
+
+bool late_start() { return g_start_late.load(std::memory_order_relaxed); }
+
+uint64_t next_start(uint64_t flip) {
+    uint64_t start = flip;
+    if (flip && late_start() && !fixed_time()) {
+        const Inputs in = inputs();
+        std::lock_guard lk(g_present_lock);
+        // (With vsync a picture isn't kept until its flip but shown at the display's next refresh: begun later it is
+        // as likely to miss one as to be newer.)
+        if (in.fast_forward || (in.host_vsync && !in.variable_refresh)) g_late_start.reset();
+        else start = g_late_start.next(flip, guest_rate(in).period_ns());
+    }
+    // (A game that waits for the vsync event next goes on when it is told to here, not at the vsync thread's tick, which
+    // may come later in the period.)
+    if (start != flip)
+        if (const auto signal = g_vsync_signal.load(std::memory_order_acquire)) signal(g_vsync_arg.load(std::memory_order_relaxed));
+    g_start_delay.store(start - flip, std::memory_order_relaxed);
+    return start;
+}
+
+uint64_t start_delay_ns() { return g_start_delay.load(std::memory_order_relaxed); }
+
+void frame_ready(uint64_t flip, uint64_t now) {
+    if (!late_start()) return;
+    std::lock_guard lk(g_present_lock);
+    g_late_start.ready(flip, now);
 }
 
 void pace_present() {
     if (const uint64_t flip = schedule_present()) sleep_until(flip);
 }
+
+namespace {
+std::atomic<bool> g_rest{false};
+}
+void rest(bool on) { g_rest.store(on, std::memory_order_relaxed); }
+bool precise_ticks(Rate rate) { return rate.period_ns() >= 4'000'000 && !g_rest.load(std::memory_order_relaxed); }
 
 void run_vsync(void (*signal)(void*), void* arg) {
     g_vsync_arg.store(arg, std::memory_order_relaxed);
@@ -515,8 +660,7 @@ void run_vsync(void (*signal)(void*), void* arg) {
     for (;;) {
         const Rate rate = guest_rate(inputs());
         const uint64_t tick = clock.next(now_ns(), rate);
-        // Above 250 Hz (unlocked's 1 ms) a tick's exact time matters less than the processor time spinning for it.
-        sleep_until_impl(tick, rate.period_ns() >= 4'000'000);
+        sleep_until_impl(tick, precise_ticks(rate));
         signal(arg);
     }
 }

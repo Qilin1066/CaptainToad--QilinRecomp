@@ -41,6 +41,9 @@ struct State {
     Settings settings;
     bool started = false;
     std::shared_ptr<Player> player;
+    void (*control_sink)(std::string_view, bool) = nullptr;
+    void (*mouse_sink)(float, float) = nullptr;
+    bool controls[std::size(kControls)]{};  // as the sink heard them last
     std::unique_ptr<Capture> capture;
     Clock clock;
     std::atomic<uint64_t> frames{0};  // presents (the guest's side)
@@ -371,6 +374,18 @@ int64_t posix_seconds() { return state().clock.posix_seconds(); }
 uint64_t clock_now() { return state().clock.peek(); }
 void clock_advance_to(uint64_t tick) { state().clock.advance_to(tick); }
 
+void set_control_sink(void (*sink)(std::string_view name, bool held)) {
+    State& s = state();
+    const std::lock_guard l(s.lock);
+    s.control_sink = sink;
+}
+
+void set_mouse_sink(void (*sink)(float dx, float dy)) {
+    State& s = state();
+    const std::lock_guard l(s.lock);
+    s.mouse_sink = sink;
+}
+
 void on_present() {
     State& s = state();
     std::unique_lock l(s.lock);
@@ -379,6 +394,11 @@ void on_present() {
     const uint64_t f = last == UINT64_MAX ? last : last + 1;
     if (s.settings.active) s.clock.next_frame();
     if (s.player) s.player->on_present();
+    if (float dx, dy; s.player && s.mouse_sink && s.player->mouse_motion(dx, dy)) s.mouse_sink(dx, dy);
+    if (s.player && s.control_sink)
+        for (size_t i = 0; i < std::size(kControls); ++i)
+            if (const bool held = s.player->control_held(kControls[i]); held != s.controls[i])
+                s.control_sink(kControls[i], s.controls[i] = held);
     s.frames.store(f, std::memory_order_relaxed);
     if (!s.attached) return;
     const bool script_hash = s.player && s.player->wants_hashes();

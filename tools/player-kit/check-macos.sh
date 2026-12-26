@@ -53,15 +53,17 @@ newest_minimum() {
 }
 
 mnt=$(mktemp -d)
-scratch=
+base=
 attached=false
 cleanup() {
     if $attached; then hdiutil detach "$mnt" -force >/dev/null 2>&1 || true; fi
     rmdir "$mnt" 2>/dev/null || true
-    if [ -n "$scratch" ]; then rm -rf "$scratch"; fi
+    if [ -n "$base" ]; then rm -rf "$base"; fi
 }
 trap cleanup EXIT
-scratch=$(mktemp -d)
+base=$(mktemp -d)
+scratch="$base/Käfer [1] d'été"  # (the game is built in a folder of the player's: any letters)
+mkdir "$scratch"
 hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" "$dmg" >/dev/null
 attached=true
 app="$mnt/$TITLE.app"
@@ -74,7 +76,7 @@ lic="$contents/Resources/LICENSES"
 for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" "$contents/Frameworks/libMoltenVK.dylib" \
          "$contents/Resources/AppIcon.icns" "$kit/qilin" "$kit/lib/lib${game}_kit.a" \
          "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
-         "$lic/$PACKAGE/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/MoltenVK/LICENSE.txt" "$lic/MoltenVK/SPIRV-Cross-LICENSE.txt" \
+         "$lic/$PACKAGE/LICENSE.txt" "$lic/$PACKAGE/THIRD-PARTY-NOTICES.txt" "$lic/Vulkan-Headers/LICENSES/Apache-2.0.txt" "$lic/SDL3/LICENSE.txt" "$lic/MoltenVK/LICENSE.txt" "$lic/MoltenVK/SPIRV-Cross-LICENSE.txt" \
          "$lic/MoltenVK/cereal-LICENSE.txt" "$kit/python-arm64/bin/python3" "$kit/python-x86_64/bin/python3" \
          "$kit/lift/recomp/__main__.py" "$kit/lift/v130_dispatched.txt" "$kit/bin/shader_xlate-arm64" "$kit/bin/shader_xlate-x86_64" \
          "$kit/gpu/build_shader_cache.py" "$kit/gpu/shader_archives.py" "$kit/switch/nso_info.py" "$kit/tools/staged_output.py" \
@@ -82,7 +84,7 @@ for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" 
          "$ios_kit/lib/lib${game}_ios_kit.a" "$ios_kit/build-flags.txt" \
          "$ios_kit/README-ios.txt" "$ios_kit/VERSION" "$ios_kit/xcode/QilinGame.xcodeproj/project.pbxproj" "$ios_kit/xcode/Info.plist" \
          "$ios_kit/xcode/Game.xcconfig" "$ios_kit/xcode/Assets.xcassets/AppIcon.appiconset/AppIcon.png"; do
-    [ -f "$f" ] || fail "missing: ${f#"$mnt/"}"
+    [ -s "$f" ] || fail "missing or empty: ${f#"$mnt/"}"
 done
 for h in $KIT_HEADERS; do
     [ -f "$kit/include/$h" ] && [ -f "$ios_kit/include/$h" ] || fail "missing: the kits' include/$h"
@@ -135,6 +137,15 @@ codesign -dv "$app" 2>&1 | grep -q 'Signature=adhoc' || fail "the app isn't sign
 (cd "$app" && find Contents/Resources/kit Contents/Resources/ios-kit Contents/Resources/LICENSES -type f | LC_ALL=C sort) > "$scratch/found.txt"
 grep -E '^Contents/Resources/(kit|ios-kit|LICENSES)/' "$kit/files.txt" > "$scratch/listed.txt"
 diff "$scratch/listed.txt" "$scratch/found.txt" || fail "files.txt and the app disagree"
+
+# The same app in the zip the launcher's own update downloads: unpacked, still sealed, and no other than the image's.
+zip="${dmg%-macos.dmg}-macos-universal.zip"
+[ -f "$zip" ] || fail "no ${zip##*/} beside the disk image"
+mkdir "$scratch/zip"
+ditto -x -k "$zip" "$scratch/zip"
+codesign --verify --deep --strict "$scratch/zip/$TITLE.app" || fail "the app in ${zip##*/} isn't as it was signed"
+diff -r "$app" "$scratch/zip/$TITLE.app" > /dev/null || fail "the app in ${zip##*/} isn't the disk image's"
+rm -rf "$scratch/zip"
 
 "$kit/qilin" --version
 # This Mac's shader translator starts on its own (self-contained, signed with

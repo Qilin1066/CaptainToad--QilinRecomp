@@ -1,7 +1,29 @@
-// SHA-256 as FIPS 180-4 defines it: 64-byte chunks, 64 rounds, big-endian words.
+// SHA-256 as FIPS 180-4 defines it: 64-byte chunks, 64 rounds, big-endian words. By the processor's own instructions
+// where it has them (five to eight times as fast), else as written.
 #include "sha256.hpp"
 
 #include <cstring>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#define TOAD_SHA_X86 1
+#include <immintrin.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#define TOAD_SHA_TARGET
+#else
+#include <cpuid.h>
+#define TOAD_SHA_TARGET __attribute__((target("sha,sse4.1")))
+#endif
+#elif defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__linux__))
+#define TOAD_SHA_ARM 1
+#include <arm_neon.h>
+#if defined(__ARM_FEATURE_SHA2)
+#define TOAD_SHA_TARGET
+#else
+#include <sys/auxv.h>
+#define TOAD_SHA_TARGET __attribute__((target("+sha2")))
+#endif
+#endif
 
 namespace nx::gpu {
 
@@ -39,25 +61,135 @@ void compress(uint32_t h[8], const uint8_t* chunk) {
     h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e, h[5] += f, h[6] += g, h[7] += k;
 }
 
+void compress_plain(uint32_t h[8], const uint8_t* chunk, size_t count) {
+    for (; count; --count, chunk += 64) compress(h, chunk);
+}
+
+#if defined(TOAD_SHA_X86)
+bool has_instructions() {
+#if defined(_MSC_VER) && !defined(__clang__)
+    int r[4] = {};
+    __cpuid(r, 0);
+    if (r[0] < 7) return false;
+    __cpuid(r, 1);
+    const auto c = unsigned(r[2]);
+    __cpuidex(r, 7, 0);
+    const auto b7 = unsigned(r[1]);
+#else
+    unsigned a = 0, b = 0, c = 0, d = 0, b7 = 0, c7 = 0;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !__get_cpuid_count(7, 0, &a, &b7, &c7, &d)) return false;
+#endif
+    return (c >> 19 & 1) != 0 && (c >> 9 & 1) != 0 && (b7 >> 29 & 1) != 0;  // SSE4.1, SSSE3, SHA
+}
+
+TOAD_SHA_TARGET void compress_fast(uint32_t h[8], const uint8_t* chunk, size_t count) {
+    const __m128i swap = _mm_set_epi64x(0x0c0d0e0f08090a0b, 0x0405060700010203);
+    // The instructions hold the eight words as (a b e f) and (c d g h), the first in the highest place.
+    const __m128i low = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(h)), 0xB1);
+    const __m128i high = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(h + 4)), 0x1B);
+    __m128i abef = _mm_alignr_epi8(low, high, 8);
+    __m128i cdgh = _mm_blend_epi16(high, low, 0xF0);
+    for (; count; --count, chunk += 64) {
+        const __m128i abef0 = abef, cdgh0 = cdgh;
+        __m128i w[4] = {};
+        for (int i = 0; i < 16; ++i) {
+            __m128i& now = w[i & 3];
+            if (i < 4) {
+                now = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(chunk + 16 * i)), swap);
+            } else {
+                const __m128i &b1 = w[(i + 3) & 3], &b2 = w[(i + 2) & 3], &b3 = w[(i + 1) & 3];
+                now = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(now, b3), _mm_alignr_epi8(b1, b2, 4)), b1);
+            }
+            const __m128i wk = _mm_add_epi32(now, _mm_loadu_si128(reinterpret_cast<const __m128i*>(kRound + 4 * i)));
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(wk, 0x0E));
+        }
+        abef = _mm_add_epi32(abef, abef0);
+        cdgh = _mm_add_epi32(cdgh, cdgh0);
+    }
+    const __m128i feba = _mm_shuffle_epi32(abef, 0x1B), dchg = _mm_shuffle_epi32(cdgh, 0xB1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(h), _mm_blend_epi16(feba, dchg, 0xF0));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(h + 4), _mm_alignr_epi8(dchg, feba, 8));
+}
+#elif defined(TOAD_SHA_ARM)
+bool has_instructions() {
+#if defined(__ARM_FEATURE_SHA2)
+    return true;
+#else
+    return (getauxval(AT_HWCAP) >> 6 & 1) != 0;  // HWCAP_SHA2
+#endif
+}
+
+TOAD_SHA_TARGET void compress_fast(uint32_t h[8], const uint8_t* chunk, size_t count) {
+    uint32x4_t abcd = vld1q_u32(h), efgh = vld1q_u32(h + 4);
+    for (; count; --count, chunk += 64) {
+        const uint32x4_t abcd0 = abcd, efgh0 = efgh;
+        uint32x4_t w[4] = {};
+        for (int i = 0; i < 16; ++i) {
+            uint32x4_t& now = w[i & 3];
+            if (i < 4) now = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(chunk + 16 * i)));
+            else now = vsha256su1q_u32(vsha256su0q_u32(now, w[(i + 1) & 3]), w[(i + 2) & 3], w[(i + 3) & 3]);
+            const uint32x4_t wk = vaddq_u32(now, vld1q_u32(kRound + 4 * i)), before = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, wk);
+            efgh = vsha256h2q_u32(efgh, before, wk);
+        }
+        abcd = vaddq_u32(abcd, abcd0);
+        efgh = vaddq_u32(efgh, efgh0);
+    }
+    vst1q_u32(h, abcd);
+    vst1q_u32(h + 4, efgh);
+}
+#endif
+
+using Compress = void (*)(uint32_t[8], const uint8_t*, size_t);
+Compress best() {
+#if defined(TOAD_SHA_X86) || defined(TOAD_SHA_ARM)
+    static const Compress found = has_instructions() ? compress_fast : compress_plain;
+    return found;
+#else
+    return compress_plain;
+#endif
+}
+
 }  // namespace
 
-std::array<uint8_t, 32> sha256(std::span<const uint8_t> data) {
-    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+Sha256::Sha256(bool plain) : compress_(plain ? compress_plain : best()) {}
+
+void Sha256::update(std::span<const uint8_t> data) {
+    if (data.empty()) return;
+    const size_t held = static_cast<size_t>(size_ % 64);
+    size_ += data.size();
     size_t at = 0;
-    for (; data.size() - at >= 64; at += 64) compress(h, data.data() + at);
+    if (held) {
+        at = data.size() < 64 - held ? data.size() : 64 - held;
+        std::memcpy(rest_.data() + held, data.data(), at);
+        if (held + at < 64) return;
+        compress_(h_.data(), rest_.data(), 1);
+    }
+    if (const size_t whole = (data.size() - at) / 64) {
+        compress_(h_.data(), data.data() + at, whole);
+        at += whole * 64;
+    }
+    if (at < data.size()) std::memcpy(rest_.data(), data.data() + at, data.size() - at);
+}
+
+std::array<uint8_t, 32> Sha256::finish() {
     // The tail, the 0x80 marker, zeros and the bit length (big endian) in one or two final chunks.
-    uint8_t last[128] = {};
-    const size_t rest = data.size() - at;
-    if (rest) std::memcpy(last, data.data() + at, rest);
-    last[rest] = 0x80;
-    const size_t chunks = rest < 56 ? 1 : 2;
-    const uint64_t bits = uint64_t(data.size()) * 8;
-    for (int i = 0; i < 8; i++) last[chunks * 64 - 1 - i] = uint8_t(bits >> (8 * i));
-    for (size_t c = 0; c < chunks; c++) compress(h, last + 64 * c);
+    const size_t rest = static_cast<size_t>(size_ % 64), chunks = rest < 56 ? 1 : 2;
+    std::memset(rest_.data() + rest, 0, rest_.size() - rest);
+    rest_[rest] = 0x80;
+    for (size_t i = 0; i < 8; i++) rest_[chunks * 64 - 1 - i] = uint8_t(size_ * 8 >> (8 * i));
+    compress_(h_.data(), rest_.data(), chunks);
     std::array<uint8_t, 32> out{};
-    for (int i = 0; i < 8; i++)
-        for (int j = 0; j < 4; j++) out[4 * i + j] = uint8_t(h[i] >> (24 - 8 * j));
+    for (size_t i = 0; i < 8; i++)
+        for (size_t j = 0; j < 4; j++) out[4 * i + j] = uint8_t(h_[i] >> (24 - 8 * j));
     return out;
+}
+
+std::array<uint8_t, 32> sha256(std::span<const uint8_t> data) {
+    Sha256 sum;
+    sum.update(data);
+    return sum.finish();
 }
 
 }  // namespace nx::gpu

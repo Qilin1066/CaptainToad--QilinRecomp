@@ -44,6 +44,9 @@ struct ModuleInfo {
     const uint64_t* fini_array;
     size_t fini_count;
     uint64_t frame_step_offset;  // optional aligned runtime-owned data page; 0 when unused
+    // The functions that the lift left out (recomp/reach.py, --reach short), by offset and in order; none in a full one.
+    const uint32_t* left_out = nullptr;
+    size_t left_out_count = 0;
 };
 
 constexpr uint32_t R_AARCH64_ABS64 = 257;

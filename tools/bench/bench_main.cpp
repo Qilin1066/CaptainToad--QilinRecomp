@@ -12,7 +12,7 @@
 //   bench <out dir> sample [ms] [i] the random sample from the differential test's state, from its i-th function
 //                                   (tools/bench/sample.py runs this and sums up)
 //
-// Guest memory: the image at its base, an arena of data at 0x50_0000_0000 (0xD_0000_0000 on macOS) and a stack
+// Guest memory: the image at its base, an arena of data at 0x50_0000_0000 (0x7A_0000_0000 on macOS) and a stack
 // 4 GiB above it. A function that faults (random inputs make some follow bad pointers) is caught; both variants
 // must then fault.
 //
@@ -155,8 +155,8 @@ LONG WINAPI on_fault(EXCEPTION_POINTERS* e) {
     const DWORD code = e->ExceptionRecord->ExceptionCode;
     if (!g_in_run) {
         if (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_STACK_OVERFLOW)
-            std::fprintf(stderr, "fault %08lx outside a run at %p (address %p, thread %lu, sp %p)\n",
-                         e->ExceptionRecord->ExceptionCode, e->ExceptionRecord->ExceptionAddress,
+            std::fprintf(stderr, "fault %08lx outside a run at image+%#llx (address %p, thread %lu, sp %p)\n", code,
+                         (unsigned long long)(uintptr_t(e->ExceptionRecord->ExceptionAddress) - uintptr_t(GetModuleHandleW(nullptr))),
                          reinterpret_cast<void*>(e->ExceptionRecord->ExceptionInformation[1]), GetCurrentThreadId(),
                          reinterpret_cast<void*>(e->ContextRecord->Rsp));
         return EXCEPTION_CONTINUE_SEARCH;
@@ -208,9 +208,16 @@ void on_fault(int sig) {
     recover();
 }
 void install_fault_handler() {
+    // A stack of its own: random inputs make some functions call themselves without end, and a handler can't run on
+    // the stack that overflowed.
+    static char handler_stack[64 << 10];
+    stack_t ss{};
+    ss.ss_sp = handler_stack;
+    ss.ss_size = sizeof handler_stack;
+    sigaltstack(&ss, nullptr);
     struct sigaction sa {};
     sa.sa_handler = on_fault;
-    sa.sa_flags = SA_NODEFER;
+    sa.sa_flags = SA_NODEFER | SA_ONSTACK;
     for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGUSR1}) sigaction(s, &sa, nullptr);
 }
 
@@ -407,17 +414,20 @@ bool same_words(const uint8_t* a, const uint8_t* b, size_t n, size_t* where) {
     return true;
 }
 
-bool same_cpu(const nx::CPU& a, const nx::CPU& b, bool flags, std::string& why) {
+bool same_cpu(const nx::CPU& a, const nx::CPU& b, uint64_t results, bool flags, std::string& why) {
     char buf[256];
     for (int k = 0; k < 32; k++)
-        if (a.x[k] != b.x[k]) {
+        if ((results >> k & 1) && a.x[k] != b.x[k]) {
             std::snprintf(buf, sizeof buf, "x%d %016" PRIx64 " vs %016" PRIx64, k, a.x[k], b.x[k]);
             why = buf;
             return false;
         }
     for (int k = 0; k < 32; k++) {
         size_t at = 0;
-        if (!same_words(a.v[k].u8, b.v[k].u8, 16, &at)) {
+        if (!(results >> (32 + k) & 1)) continue;
+        // (Only the low halves of v8-v15 are a callee's to keep; a function that has them restored may leave the rest.)
+        const size_t bytes = results != ~0ull && k >= 8 && k < 16 ? 8 : 16;
+        if (!same_words(a.v[k].u8, b.v[k].u8, bytes, &at)) {
             std::snprintf(buf, sizeof buf, "v%d %016" PRIx64 ":%016" PRIx64 " vs %016" PRIx64 ":%016" PRIx64, k,
                           a.v[k].u64[1], a.v[k].u64[0], b.v[k].u64[1], b.v[k].u64[0]);
             why = buf;
@@ -458,6 +468,10 @@ int diff(int runs) {
     int failures = 0, tested = 0, faults = 0, fault_runs = 0;
     nx::CPU c{};
     Snapshot init, plain, opt;
+    // Kept, with room for every text: random inputs let a function write into this program's heap, and the report of a
+    // difference must not need a new block of it.
+    std::string why;
+    why.reserve(512);
     for (const Image& im : g_images) {
         for (size_t n = 0; n < im.mod->count; n++) {
             const bench::Fn& fn = im.mod->fns[n];
@@ -479,13 +493,13 @@ int diff(int runs) {
                 const bool ok_o = run(fn.opt, c);
                 opt.take(c);
                 g_progress++;
-                std::string why;
+                why.clear();
                 if (ok_p != ok_o) {
                     why = ok_p ? "only the optimised variant faulted" : "only the plain variant faulted";
                 } else if (!ok_p) {
                     fn_faults++;
                     continue;
-                } else if (!same_cpu(plain.cpu, opt.cpu, im.mod->flags_exact, why) || !same_memory(plain, opt, init.cpu.x[31], why)) {
+                } else if (!same_cpu(plain.cpu, opt.cpu, fn.results, im.mod->flags_exact, why) || !same_memory(plain, opt, init.cpu.x[31], why)) {
                 } else {
                     continue;
                 }
@@ -696,9 +710,10 @@ int time_sample(double ms, size_t first) {
 
 bench::Register::Register(const bench::Module& m) { modules().push_back(&m); }
 
-void bench::stub(nx::CPU& c, uint64_t target) {
+void bench::stub(nx::CPU& c, uint64_t target, uint64_t reads) {
     uint64_t h = mix(target);
-    for (int k = 0; k < 8; k++) h = mix(h ^ c.x[k] ^ mix(c.v[k].u64[0]));
+    for (int k = 0; k < 8; k++)
+        h = mix(h ^ (reads >> k & 1 ? c.x[k] : 0) ^ (reads >> (32 + k) & 1 ? mix(c.v[k].u64[0]) : 0));
     c.x[0] = kArena + ((h % (kArenaSize / 2)) & ~uint64_t(15));
     for (int k = 1; k < 19; k++) c.x[k] = k == 1 ? (h & 0xFF) : mix(h + uint64_t(k));
     c.v[0] = nx::vzero();
@@ -725,6 +740,13 @@ void call(CPU& c, uint64_t target) {  // as the runtime's: the modules' tables, 
     }
     bench::stub(c, target);
 }
+
+static uint64_t g_target = 0;  // (one thread runs lifted code here)
+Fn target_of(CPU&, uint64_t target) {
+    g_target = target;
+    return [](CPU& c) { call(c, g_target); };
+}
+Fn import_of(CPU& c, Import& import) { return target_of(c, ld<uint64_t>(import.slot)); }
 
 [[noreturn]] void unimpl(CPU&, uint64_t pc, const char* what) {
     if (g_in_run) recover();

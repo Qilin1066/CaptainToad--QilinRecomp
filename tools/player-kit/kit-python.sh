@@ -62,11 +62,11 @@ fi
 
 # The lifter's packages: binary wheels only (no compiler on the player's side).
 if [ -z "$platform" ]; then
-    "$exe" -m pip install --quiet --disable-pip-version-check --no-cache-dir --only-binary=:all: \
+    "$exe" -m pip install --retries 8 --quiet --disable-pip-version-check --no-cache-dir --only-binary=:all: \
         "capstone==$CAPSTONE_VERSION" "lz4==$LZ4_VERSION"
 else
     # (Into a folder of its own: a system Python's "externally managed" guard doesn't apply.)
-    PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install --quiet --disable-pip-version-check --no-cache-dir --only-binary=:all: \
+    PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install --retries 8 --quiet --disable-pip-version-check --no-cache-dir --only-binary=:all: \
         --platform "$platform" --python-version 3.12 --implementation cp --target "$site" \
         "capstone==$CAPSTONE_VERSION" "lz4==$LZ4_VERSION"
 fi
@@ -74,17 +74,36 @@ fi
 # What the lifter doesn't need: about half the size, and the parts with
 # licences of their own (Tcl/Tk) or that install things (pip, ensurepip).
 rm -rf "$stdlib/tkinter" "$stdlib/idlelib" "$stdlib/turtledemo" "$stdlib/test" "$stdlib/ensurepip" \
-       "$stdlib/lib2to3" "$stdlib/turtle.py" "$site"/pip "$site"/pip-*.dist-info
-# Tcl/Tk: lib/tcl8.6, tk8.6, itcl4.*, thread2.* (Linux, macOS), tcl/ and DLLs (Windows).
+       "$stdlib/lib2to3" "$stdlib/turtle.py" "$stdlib/unittest" "$stdlib/pydoc_data" "$stdlib/sqlite3" "$stdlib/curses" \
+       "$stdlib/dbm" "$stdlib/venv" "$stdlib/wsgiref" "$stdlib/xmlrpc" "$stdlib/msilib" "$stdlib"/config-3.* "$site"/pip "$site"/pip-*.dist-info
+# Tcl/Tk: lib/tcl9, tcl9.0, tk9.0, itcl4.*, thread3.* (Linux, macOS), tcl/ and DLLs (Windows). By the names alone:
+# with their versions in the pattern, a newer Python's stayed in the kit, without its licence.
 # (Named exactly: on Windows, lib is the standard library's Lib.)
 if [ -f "$py/python.exe" ]; then
-    rm -rf "$py"/tcl "$py"/DLLs/_tkinter.pyd "$py"/DLLs/tcl8*.dll "$py"/DLLs/tk8*.dll
+    rm -rf "$py"/tcl "$py"/DLLs/tcl*.dll "$py"/DLLs/tk*.dll "$py"/DLLs/sqlite3.dll "$py"/DLLs/libssl-*.dll
 else
-    rm -rf "$py"/lib/tcl8* "$py"/lib/tk8* "$py"/lib/itcl4* "$py"/lib/thread2* "$py"/lib/libtcl* "$py"/lib/libtk*
+    rm -rf "$py"/lib/tcl* "$py"/lib/tk* "$py"/lib/itcl* "$py"/lib/thread* "$py"/lib/libtcl* "$py"/lib/libtk* \
+           "$py"/lib/pkgconfig "$py"/lib/libncurses*
+    # The interpreter whole a second time, as a library for programs that embed Python (python3.12 itself doesn't load it).
+    rm -f "$py"/lib/libpython3*
 fi
-find "$stdlib" -name '_tkinter*' -exec rm -f {} + 2>/dev/null || true
+# Extension modules of the parts above, and Python's tests of itself.
+for module in _tkinter _sqlite3 _ssl _dbm _gdbm _curses _curses_panel readline _msi '_test*' _ctypes_test '_xx*' 'xx*'; do
+    find "$py" \( -name "$module.pyd" -o -name "$module.*.so" -o -name "$module.so" \) -exec rm -f {} +
+done
 rm -rf "$py"/include "$py"/share "$py"/libs "$py"/Scripts "$py"/bin/pip* "$py"/bin/idle* "$py"/bin/pydoc* "$py"/bin/2to3*
 find "$py" -name '__pycache__' -type d -prune -exec rm -rf {} +
+if find "$py" -iname '*tcl*' -o -iname '*tkinter*' | grep .; then
+    echo "kit-python: these parts of Tcl/Tk are still there" >&2
+    exit 1
+fi
+# What is left still runs the lifter and the shader step's scripts, on this computer where it can.
+if [ -z "$platform" ]; then
+    "$exe" -I -B -c "import sys, runpy; sys.path[:0] = [sys.argv[1], sys.argv[1] + '/tools/gpu']
+import capstone, lz4.block, ctypes, hashlib, recomp.emit, recomp.files, recomp.reach
+for script in ('build_shader_cache', 'shader_archives'): runpy.run_path(sys.argv[1] + '/tools/gpu/' + script + '.py')" "$root" \
+        || { echo "kit-python: the trimmed Python doesn't run the lifter" >&2; exit 1; }
+fi
 
 # The lifter, as a package beside it.
 mkdir -p "$stage/lift/recomp"
@@ -100,13 +119,13 @@ cat > "$lic/Python/ABOUT.txt" <<'EOF'
 kit/python (or kit/python-arm64 and kit/python-x86_64 on macOS) is CPython 3.12
 from python-build-standalone (https://github.com/astral-sh/python-build-standalone,
 release 20261210), unchanged but for the parts removed (Tcl/Tk and tkinter,
-IDLE, the tests, ensurepip, lib2to3, pip). CPython is under the Python Software
+IDLE, the tests, ensurepip, lib2to3, pip, SQLite, SSL, curses and other modules
+the lifter has no use for). CPython is under the Python Software
 Foundation License: LICENSE.txt, which also lists the software CPython
-incorporates. The interpreter is built with OpenSSL (Apache-2.0), SQLite
-(public domain), XZ Utils' liblzma (0BSD), zlib (zlib), bzip2 (bzip2), libffi
-(MIT), mpdecimal (BSD-2-Clause), libexpat (MIT), libuuid (BSD-3-Clause) and, on
-Linux and macOS, ncurses (MIT-X11) and libedit (BSD-3-Clause); their licence
-texts are part of python-build-standalone's release (its "full" archives).
+incorporates. The interpreter is built with OpenSSL (Apache-2.0), XZ Utils'
+liblzma (0BSD), zlib (zlib), bzip2 (bzip2), libffi (MIT), mpdecimal
+(BSD-2-Clause), libexpat (MIT) and libuuid (BSD-3-Clause); their licence texts
+are part of python-build-standalone's release (its "full" archives).
 On Windows it comes with Microsoft's Visual C++ runtime (vcruntime140.dll,
 vcruntime140_1.dll), redistributable with programs built by Visual Studio.
 It runs the lifter (kit/lift/recomp) and nothing else.

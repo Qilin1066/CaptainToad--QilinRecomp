@@ -1,0 +1,67 @@
+// Textures the card can't sample (BCn on many phones, ASTC on a PC) decoded before a draw first needs them: a course's
+// come in by the dozen, each made a while before it is drawn, and decoding them at the draw held the picture up.
+//
+// A thread below the game's own takes them in the order they are made. The game may still change a texture's memory
+// afterwards, so what was decoded counts only if the memory reads the same at the draw (a hash, some twenty times
+// faster than decoding); else the renderer decodes as it always did. Textures the card samples as they are aren't
+// taken: laying one out costs about as much as making sure would.
+#pragma once
+
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <unordered_map>
+
+#include "nx/render/render.hpp"
+#include "texture_data.hpp"
+
+namespace nx::render::detail {
+
+class TextureAhead {
+public:
+    static constexpr size_t kMostBytes = size_t{64} << 20;  // decoded and waiting for their draws
+    struct Counts {
+        uint64_t decoded = 0, used = 0, changed = 0, late = 0;  // late: still to be decoded at the draw
+    };
+
+    // Any thread. A texture made, or written to anew: `desc` as create_texture's.
+    void want(TextureId id, const TextureDesc& desc);
+    void written(TextureId id);  // (one not known here: nothing)
+    void forget(TextureId id);
+    // The renderer, at the first draw: true with the texels in `out` if they were decoded and are still the memory's.
+    bool take(TextureId id, const TextureDesc& desc, LinearData& out);
+    // The guest is about to give [memory, memory + size) back to the system: nothing here reads it once this returns. What
+    // lies elsewhere goes on. (The caller may hold the kernel's lock: it waits only for a texture that lies in there.)
+    void leave_memory(const uint8_t* memory, uint64_t size);
+    void wait_idle();  // (tests)
+    Counts counts() const;
+
+private:
+    struct Entry {
+        TextureDesc desc;
+        HostFormat format;
+        uint64_t turn = 0;  // which wish for it this is: a later one makes the earlier's result nothing
+        bool ready = false;
+        uint64_t hash = 0;
+        LinearData data;
+    };
+    void work();
+    void drop(Entry& e);  // (locked)
+
+    mutable std::mutex mutex_;
+    std::condition_variable wake_, idle_;
+    std::unordered_map<TextureId, Entry> entries_;
+    std::deque<std::pair<TextureId, uint64_t>> queue_;  // with the turn it was put in at
+    std::deque<std::pair<TextureId, uint64_t>> held_;   // decoded, the oldest first
+    size_t bytes_ = 0;
+    uint64_t turns_ = 0;
+    bool started_ = false, refused_ = false, busy_ = false;
+    TextureDesc reading_;  // while busy_: the one being decoded
+    Counts counts_;
+};
+
+// The program's one, kept to its end (its thread sleeps on it).
+TextureAhead& texture_ahead();
+
+}  // namespace nx::render::detail

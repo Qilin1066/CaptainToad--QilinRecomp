@@ -45,6 +45,9 @@ void sleep_ns(int64_t ns);
 void fine_timer();
 void yield();
 void set_thread_name(const char* name);
+// The calling thread runs the game: ahead of the computer's other work (qilin/rt/game_priority.hpp); on a Mac the
+// program is also kept from being put to sleep in slices.
+void game_thread();
 int64_t current_thread_id();
 uint64_t monotonic_ns();
 
@@ -54,6 +57,20 @@ FILE* fopen_utf8(const std::string& path, const char* mode);
 // without an error. A failed read may have completed part of the request.
 uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size, std::error_code* error = nullptr);
 int64_t file_size(FILE* f);
+
+// This process's memory, in bytes: what of it is in the computer's memory now, the most that ever was, and what is its
+// own whether in memory or paged out (0: this system doesn't say).
+struct MemoryUsed {
+    uint64_t resident = 0, most = 0, own = 0;
+};
+MemoryUsed memory_used();
+// What of it is in memory now by kind: the pages from `from` up to `to` (the game's own memory), those of files and
+// programs (their code, mapped files), and the rest, which this program and the graphics driver asked for. A slow look
+// (every page). All 0: this system doesn't say.
+struct MemoryKinds {
+    uint64_t within = 0, files = 0, rest = 0;
+};
+MemoryKinds memory_kinds(uint64_t from, uint64_t to);
 
 // ---- faults ----
 // Called on what ends the program without its asking, in any thread: an access violation, any other exception nothing

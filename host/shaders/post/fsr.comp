@@ -3,7 +3,7 @@
 // picture is shown: EASU scales it up to the size it is shown at, RCAS sharpens
 // the result. 32-bit floats throughout (16-bit ones aren't everywhere, the
 // Raspberry Pi's V3D among them). Built with -DEASU or -DRCAS into
-// src/post_shaders.inc by tools/build_shaders.py; nothing compiles at run time.
+// src/post_shaders.inc by tools/gpu/gen_host_shaders.py; nothing compiles at run time.
 #extension GL_GOOGLE_include_directive : enable
 
 layout(push_constant) uniform Constants {

@@ -1,6 +1,6 @@
 #pragma once
 // The program's main thread with the host layer (TOAD_HAS_HOST): opens the window, attaches the renderer, hands the
-// controllers to nn::hid, calls `start` (which boots the game on a thread of its own), then polls the window and
+// controllers to nn::hid, calls `prepare` (what can be done while the window and the graphics device are made) and `start` (which boots the game on a thread of its own), then polls the window and
 // pumps the renderer until the player closes it, and ends the process.
 #include <cstdint>
 #include <filesystem>
@@ -17,6 +17,7 @@ struct HostOptions {
     std::string timing;               // the renderer's timing destination or switch (UTF-8)
     std::filesystem::path screenshot_directory;
     std::vector<std::string> args;    // the command line after the program's name: the settings' overrides
+    std::function<void()> prepare;    // once the settings are read, before the window opens
     std::function<void()> start;
 };
 

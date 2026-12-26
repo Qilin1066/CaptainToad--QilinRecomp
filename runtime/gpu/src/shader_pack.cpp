@@ -3,11 +3,43 @@
 // header of kHeaderWords, the bindings, then the SPIR-V (shader.hpp has the fields).
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <cwchar>
+#include <exception>
 #include <fstream>
+#include <iterator>
 #include <mutex>
+#include <new>
+#include <string>
+#include <string_view>
+#include <thread>
 #include <unordered_map>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/mount.h>
+#include <sys/param.h>
+#else
+#include <sys/sysmacros.h>
+#include <sys/vfs.h>
+#endif
+#endif
 
 #include "nx/gpu/shader.hpp"
 #include "sha256.hpp"
@@ -40,21 +72,179 @@ T load(const uint8_t* p) {
     return v;
 }
 
+// Whether the file's drive can go away while the game runs: pages of it that the system hasn't in memory would then end the
+// program where they are looked at, in the middle of anything. From those the pack is read.
+bool may_go_away(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    std::wstring root(path.native().size() + MAX_PATH, L'\0');
+    if (!GetVolumePathNameW(path.c_str(), root.data(), DWORD(root.size())) || GetDriveTypeW(root.c_str()) != DRIVE_FIXED) return true;
+    // (A disk on USB calls itself fixed.)
+    wchar_t volume[64];
+    if (!GetVolumeNameForVolumeMountPointW(root.c_str(), volume, DWORD(std::size(volume)))) return false;
+    if (const size_t n = std::wcslen(volume); n && volume[n - 1] == L'\\') volume[n - 1] = 0;
+    const HANDLE disk = CreateFileW(volume, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (disk == INVALID_HANDLE_VALUE) return false;
+    STORAGE_PROPERTY_QUERY query{};
+    query.PropertyId = StorageDeviceProperty, query.QueryType = PropertyStandardQuery;
+    alignas(STORAGE_DEVICE_DESCRIPTOR) uint8_t said[1024]{};
+    DWORD got = 0;
+    const bool known = DeviceIoControl(disk, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof query, said, sizeof said, &got, nullptr) &&
+                       got >= offsetof(STORAGE_DEVICE_DESCRIPTOR, RawPropertiesLength);
+    CloseHandle(disk);
+    if (!known) return false;
+    const auto bus = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(said)->BusType;
+    return bus == BusTypeUsb || bus == BusType1394 || bus == BusTypeSd || bus == BusTypeiScsi;
+#elif defined(__APPLE__)
+    struct statfs at {};
+    if (statfs(path.c_str(), &at) != 0) return false;
+    return !(at.f_flags & MNT_LOCAL) || std::string_view(at.f_mntonname).starts_with("/Volumes/");
+#elif defined(__ANDROID__)
+    // (The shared storage is a FUSE of the system's own; with a card taken out Android ends the app itself.)
+    return static_cast<void>(path), false;
+#else
+    struct statfs at {};
+    if (statfs(path.c_str(), &at) != 0) return false;
+    for (const uint32_t network : {0x6969u, 0x517Bu, 0xFF534D42u, 0xFE534D42u, 0x01021997u, 0x65735546u})  // NFS, SMB (3), 9P, FUSE
+        if (uint32_t(at.f_type) == network) return true;
+    struct stat file {};
+    if (stat(path.c_str(), &file) != 0) return false;
+    char device[64];
+    std::snprintf(device, sizeof device, "/sys/dev/block/%u:%u", unsigned(major(file.st_dev)), unsigned(minor(file.st_dev)));
+    std::error_code none;
+    return std::filesystem::canonical(device, none).native().contains("/usb");
+#endif
+}
+
+// The file read at places, by any number of threads at once.
+class OpenFile {
+public:
+    static std::shared_ptr<const OpenFile> open(const std::filesystem::path& path) {
+        auto made = std::make_shared<OpenFile>();
+#if defined(_WIN32)
+        // (Held alone by a scanner or a backup for a moment: waited for. Without the pack the game can't be drawn.)
+        for (int tries = 0;; ++tries) {
+            made->file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (made->file_ != INVALID_HANDLE_VALUE || tries == 200 ||
+                (GetLastError() != ERROR_SHARING_VIOLATION && GetLastError() != ERROR_LOCK_VIOLATION)) break;
+            Sleep(10);
+        }
+        LARGE_INTEGER size{};
+        if (made->file_ == INVALID_HANDLE_VALUE || !GetFileSizeEx(made->file_, &size)) return nullptr;
+        made->size_ = uint64_t(size.QuadPart);
+#else
+        made->file_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        struct stat now {};
+        if (made->file_ < 0 || fstat(made->file_, &now) != 0) return nullptr;
+        made->size_ = uint64_t(now.st_size);
+#endif
+        return made;
+    }
+    OpenFile() = default;
+    OpenFile(const OpenFile&) = delete;
+    OpenFile& operator=(const OpenFile&) = delete;
+    ~OpenFile() {
+#if defined(_WIN32)
+        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+#else
+        if (file_ >= 0) ::close(file_);
+#endif
+    }
+    uint64_t size() const { return size_; }
+    // All of it, or false.
+    bool read(uint64_t at, void* to, size_t size) const {
+        for (auto* out = static_cast<uint8_t*>(to); size;) {
+            const size_t most = std::min<size_t>(size, size_t{1} << 30);
+#if defined(_WIN32)
+            OVERLAPPED where{};
+            where.Offset = DWORD(at), where.OffsetHigh = DWORD(at >> 32);
+            DWORD got = 0;
+            if (!ReadFile(file_, out, DWORD(most), &got, &where) || !got) return false;
+#else
+            const ssize_t got = pread(file_, out, most, off_t(at));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return false;
+#endif
+            out += got, at += uint64_t(got), size -= size_t(got);
+        }
+        return true;
+    }
+
+private:
+#if defined(_WIN32)
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+#else
+    int file_ = -1;
+#endif
+    uint64_t size_ = 0;
+};
+
+// The file as the system's own cached pages: a pack of the whole game is some 180 MB, which the game would otherwise
+// hold in memory of its own from the start's first look at every record on. Pages like these the system drops and
+// reads again as it needs the room (a phone's, most of all).
+class FileView {
+public:
+    FileView() = default;
+    FileView(const FileView&) = delete;
+    FileView& operator=(const FileView&) = delete;
+    ~FileView() {
+        if (!data_) return;
+#if defined(_WIN32)
+        UnmapViewOfFile(data_);
+#else
+        munmap(const_cast<uint8_t*>(data_), size_);
+#endif
+    }
+    // False: can't be had here (a file system without it, no address space): the file is read instead.
+    bool open(const std::filesystem::path& path, uint64_t size) {
+        if (!size || size > SIZE_MAX || may_go_away(path)) return false;
+#if defined(_WIN32)
+        const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER now{};
+        if (GetFileSizeEx(file, &now) && uint64_t(now.QuadPart) == size)
+            if (const HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr)) {
+                data_ = static_cast<const uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+                CloseHandle(mapping);  // (the view keeps it)
+            }
+        CloseHandle(file);
+#else
+        const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (file < 0) return false;
+        struct stat now {};
+        if (fstat(file, &now) == 0 && uint64_t(now.st_size) == size) {
+            void* const at = mmap(nullptr, size_t(size), PROT_READ, MAP_PRIVATE, file, 0);
+            if (at != MAP_FAILED) data_ = static_cast<const uint8_t*>(at);
+        }
+        ::close(file);
+#endif
+        if (data_) size_ = size_t(size);
+        return data_ != nullptr;
+    }
+    std::span<const uint8_t> bytes() const { return {data_, size_}; }
+
+private:
+    const uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+};
+
 struct Loaded {
-    std::vector<uint32_t> words;
+    std::vector<uint32_t> words;  // the record, where it isn't read in place
     std::vector<UniformBuffer> uniforms;
     std::vector<StorageBuffer> storage;
     std::vector<TextureBinding> textures, images;
+    std::shared_ptr<const ShaderCodeSource> late;
     ShaderInfo info;
 };
 
-// A record's words into a ShaderInfo whose spans point into `out`.
-bool parse_record(std::vector<uint32_t> words, Loaded& out) {
+// A record's words into a ShaderInfo whose spans point into `out`, and its SPIR-V into the words. `total`: the words the
+// record has; `words` may end where its SPIR-V begins.
+bool parse_record(std::span<const uint32_t> words, size_t total, Loaded& out) {
     if (words.size() < kHeaderWords) return false;
     const uint32_t* w = words.data();
     const uint64_t n_cb = w[16], n_sb = w[17], n_tex = w[18], n_img = w[19], n_spv = w[20];
     const uint64_t need = kHeaderWords + 4 * n_cb + 6 * n_sb + 8 * (n_tex + n_img) + n_spv;
-    if (w[0] > uint32_t(Stage::compute) || need != words.size() || n_spv < 5 ||
+    if (w[0] > uint32_t(Stage::compute) || need != total || n_spv < 5 || (words.size() != need && words.size() != need - n_spv) ||
         n_cb > kUniformBindingsPerStage || n_sb > kStorageBindingsPerStage ||
         n_tex > kTextureBindingsPerStage || n_img > kImageBindingsPerStage) return false;
     out.uniforms.reserve(static_cast<size_t>(n_cb));
@@ -112,46 +302,158 @@ bool parse_record(std::vector<uint32_t> words, Loaded& out) {
     };
     if (!read_textures(out.textures, n_tex, kTextureSet, kTextureBindingsPerStage) ||
         !read_textures(out.images, n_img, kImageSet, kImageBindingsPerStage)) return false;
-    if (p[0] != kSpirvMagic) return false;
+    const bool with_code = words.size() == need;
+    if (with_code && p[0] != kSpirvMagic) return false;
     const size_t spirv_at = size_t(p - w);
-    out.words = std::move(words);
     i.uniform_buffers = out.uniforms;
     i.storage_buffers = out.storage;
     i.textures = out.textures;
     i.images = out.images;
-    i.spirv = std::span<const uint32_t>(out.words).subspan(spirv_at);
+    if (with_code) i.spirv = words.subspan(spirv_at);
     return true;
 }
 
 }  // namespace
 
+// What keep() writes: kKeptMagic, the pack's identity (32 bytes), u32 records, u32 words; for each record, in the index's
+// order, { u64 hash low, high, u32 words before its SPIR-V (0: a malformed record), u32 0 }; those words; SHA-256 of it all.
+constexpr char kKeptMagic[8] = {'T', 'O', 'A', 'D', 'K', 'P', 'T', '1'};
+constexpr size_t kKeptHead = 8 + 32 + 8, kKeptEntry = 24;
+struct KeptEntry {
+    uint64_t lo = 0, hi = 0;
+    uint32_t words = 0;
+    size_t at = 0;  // in the words
+};
+
 struct ShaderPack::State {
+    std::filesystem::path path, kept_path;
+    HashStage hash = nullptr;
+    std::array<uint8_t, 32> identity{};
+    std::vector<KeptEntry> kept;       // by index position; empty: nothing kept of this pack
+    std::vector<uint32_t> kept_words;
     std::vector<IndexEntry> index;
-    std::vector<uint8_t> bytes;  // the whole pack (from_bytes), or empty: read from `file`
-    mutable std::mutex file_mutex;    // a cold file read can block without holding up cached lookups
-    mutable std::ifstream file;
+    std::vector<uint8_t> bytes;  // the whole pack (from_bytes)
+    FileView view;               // or its file's pages (open)
+    std::span<const uint8_t> whole;  // either's; empty: read from `file`
+    mutable std::mutex file_mutex;  // (which file it is; not held while it is read)
+    mutable std::shared_ptr<const OpenFile> file;
     mutable std::mutex loaded_mutex;
     mutable std::unordered_map<size_t, std::unique_ptr<Loaded>> loaded;  // by index position
 
     enum class Record { ok, malformed, unreadable };
 
     bool read_at(uint64_t position, void* destination, size_t size) const {
-        if (bytes.empty()) {
-            const std::lock_guard lock(file_mutex);
-            file.clear();
-            const auto offset = static_cast<std::streamoff>(position);
-            if (file.tellg() != offset) file.seekg(offset);
-            return bool(file.read(static_cast<char*>(destination), std::streamsize(size)));
-        } else {
-            std::memcpy(destination, bytes.data() + position, size);
+        if (!whole.empty()) {
+            std::memcpy(destination, whole.data() + position, size);
             return true;
         }
+        const auto in_use = [this] {
+            const std::lock_guard lock(file_mutex);
+            return file;
+        };
+        const auto from = in_use();
+        if (from && from->read(position, destination, size)) return true;
+        // (A drive that was pulled out and put back: the file has to be opened anew.)
+        const auto again = path.empty() ? nullptr : OpenFile::open(path);
+        if (!again || !from || again->size() != from->size() || !again->read(position, destination, size)) return false;
+        const std::lock_guard lock(file_mutex);
+        file = again;
+        return true;
     }
 
-    Record read_record(const IndexEntry& entry, Loaded& out) const {
-        std::vector<uint32_t> words(entry.bytes / sizeof(uint32_t));
-        if (!read_at(entry.offset, words.data(), entry.bytes)) return Record::unreadable;
-        return parse_record(std::move(words), out) ? Record::ok : Record::malformed;
+    Record read_record(const IndexEntry& entry, Loaded& out, HashStage hash_it = nullptr) const {
+        const size_t count = entry.bytes / sizeof(uint32_t);
+        const uint8_t* const in_place = whole.empty() ? nullptr : whole.data() + entry.offset;
+        std::span<const uint32_t> words;
+        if (in_place && reinterpret_cast<uintptr_t>(in_place) % alignof(uint32_t) == 0) {
+            words = {reinterpret_cast<const uint32_t*>(in_place), count};
+        } else {
+            out.words.resize(count);
+            if (!read_at(entry.offset, out.words.data(), entry.bytes)) return Record::unreadable;
+            words = out.words;
+        }
+        if (!parse_record(words, count, out)) return Record::malformed;
+        if (hash_it) hash_it(out.info);
+        // (The game's, from a file that isn't mapped: its code isn't held, or a first start would hold the whole pack's.)
+        if (!kept_path.empty() && !out.words.empty()) let_code_go(entry.offset, out);
+        return Record::ok;
+    }
+
+    // A record's SPIR-V alone, when it is wanted.
+    struct Late final : ShaderCodeSource {
+        const State* from;
+        uint64_t offset;
+        size_t count;
+        Late(const State* f, uint64_t o, size_t n) : from(f), offset(o), count(n) {}
+        ShaderCode read() const override {
+            ShaderCode code;
+            const uint8_t* const in_place = from->whole.empty() ? nullptr : from->whole.data() + offset;
+            if (in_place && reinterpret_cast<uintptr_t>(in_place) % alignof(uint32_t) == 0) {
+                code.words = {reinterpret_cast<const uint32_t*>(in_place), count};
+            } else {
+                code.own.resize(count);
+                if (from->read_at(offset, code.own.data(), count * sizeof(uint32_t))) code.words = code.own;
+            }
+            return code;
+        }
+    };
+
+    void let_code_go(uint64_t offset, Loaded& out) const {
+        const size_t code = out.info.spirv.size(), before = out.words.size() - code;
+        out.words.resize(before), out.words.shrink_to_fit();
+        out.late = std::make_shared<Late>(this, offset + before * sizeof(uint32_t), code);
+        out.info.spirv = {};
+        out.info.late = out.late.get();
+    }
+
+    Record kept_record(size_t at, Loaded& out) const {
+        const KeptEntry& k = kept[at];
+        const size_t total = index[at].bytes / sizeof(uint32_t);
+        if (!k.words || k.words >= total || !parse_record(std::span(kept_words).subspan(k.at, k.words), total, out)) return Record::malformed;
+        out.late = std::make_shared<Late>(this, index[at].offset + k.words * sizeof(uint32_t), total - k.words);
+        out.info.late = out.late.get();
+        out.info.kept_hash.set(k.lo, k.hi);
+        return Record::ok;
+    }
+
+    // Which pack this is: where it lies, its size and date, and its index (each record's key, place and length).
+    void identify(uint64_t size) {
+        std::error_code none;
+        const auto where = std::filesystem::absolute(path, none).u8string();
+        const int64_t date = std::filesystem::last_write_time(path, none).time_since_epoch().count();
+        Sha256 all;
+        const auto add = [&all](const auto& v) { all.update({reinterpret_cast<const uint8_t*>(&v), sizeof v}); };
+        add(kVersion), add(kStageHashVersion), add(size), add(date);
+        all.update({reinterpret_cast<const uint8_t*>(where.data()), where.size()});
+        for (const IndexEntry& e : index) all.update(e.key), add(e.offset), add(e.bytes);
+        identity = all.finish();
+    }
+
+    bool load_kept() {
+        std::ifstream in(kept_path, std::ios::binary | std::ios::ate);
+        if (!in) return false;
+        const std::streamoff size = in.tellg();
+        if (size < std::streamoff(kKeptHead + 32) || size > (64 << 20)) return false;
+        std::vector<uint8_t> b(static_cast<size_t>(size));
+        if (!in.seekg(0) || !in.read(reinterpret_cast<char*>(b.data()), size)) return false;
+        const std::span all = std::span<const uint8_t>(b).first(b.size() - 32);
+        const uint32_t records = load<uint32_t>(b.data() + 40), words = load<uint32_t>(b.data() + 44);
+        if (std::memcmp(b.data(), kKeptMagic, 8) != 0 || std::memcmp(b.data() + 8, identity.data(), 32) != 0 || records != index.size() ||
+            all.size() != kKeptHead + uint64_t{records} * kKeptEntry + uint64_t{words} * 4 ||
+            std::memcmp(sha256(all).data(), b.data() + all.size(), 32) != 0)
+            return false;
+        std::vector<KeptEntry> entries(records);
+        size_t at = 0;
+        const uint8_t* e = b.data() + kKeptHead;
+        for (KeptEntry& k : entries) {
+            k = {load<uint64_t>(e), load<uint64_t>(e + 8), load<uint32_t>(e + 16), at};
+            at += k.words, e += kKeptEntry;
+        }
+        if (at != words) return false;
+        kept_words.resize(words);
+        if (words) std::memcpy(kept_words.data(), e, size_t{words} * 4);
+        kept = std::move(entries);
+        return true;
     }
 };
 
@@ -214,29 +516,30 @@ std::expected<std::vector<IndexEntry>, std::string> read_index(const uint8_t* he
 
 }  // namespace
 
-std::expected<ShaderPack, std::string> ShaderPack::open(const std::filesystem::path& path) {
+std::expected<ShaderPack, std::string> ShaderPack::open(const std::filesystem::path& path, const std::filesystem::path& kept,
+                                                         HashStage hash) {
     std::error_code error;
     if (!std::filesystem::is_regular_file(path, error))
         return std::unexpected("not a regular shader pack file: " + path_label(path));
     auto state = std::make_unique<State>();
-    state->file.open(path, std::ios::binary | std::ios::ate);
+    state->file = OpenFile::open(path);
     if (!state->file) return std::unexpected("cannot open " + path_label(path));
-    const std::streamoff end = state->file.tellg();
-    if (end < 0) return std::unexpected("cannot determine shader pack size: " + path_label(path));
-    const uint64_t size = static_cast<uint64_t>(end);
+    const uint64_t size = state->file->size();
     uint8_t header[kHeaderBytes] = {};
-    uint64_t next = size;
-    auto read_at = [&](uint64_t at, uint8_t* out, size_t n) {
-        if (at != next) state->file.seekg(std::streamoff(at));
-        state->file.read(reinterpret_cast<char*>(out), std::streamsize(n));
-        if (!state->file) return false;
-        next = at + n;
-        return true;
-    };
+    auto read_at = [&](uint64_t at, uint8_t* out, size_t n) { return state->file->read(at, out, n); };
     if (size < kHeaderBytes || !read_at(0, header, kHeaderBytes)) return std::unexpected("shader pack too short");
     auto index = read_index(header, size, read_at);
     if (!index) return std::unexpected(index.error() + ": " + path_label(path));
     state->index = std::move(*index);
+    state->path = path, state->kept_path = kept, state->hash = hash;
+    if (!kept.empty()) {
+        state->identify(size);
+        state->load_kept();
+    }
+    if (state->view.open(path, size)) {
+        state->whole = state->view.bytes();
+        state->file.reset();
+    }
     return ShaderPack(std::move(state));
 }
 
@@ -253,6 +556,7 @@ std::expected<ShaderPack, std::string> ShaderPack::from_bytes(std::vector<uint8_
     auto index = read_index(b.data(), b.size(), read_at);
     if (!index) return std::unexpected(index.error());
     state->index = std::move(*index);
+    state->whole = state->bytes;
     return ShaderPack(std::move(state));
 }
 
@@ -276,6 +580,98 @@ std::vector<ShaderKey> ShaderPack::keys() const {
         for (const IndexEntry& e : state_->index) out.push_back(e.key);
     }
     return out;
+}
+
+bool ShaderPack::from_kept() const { return state_ && !state_->kept.empty(); }
+
+bool ShaderPack::keep() const try {
+    if (!state_ || state_->kept_path.empty() || !state_->kept.empty() || state_->index.empty()) return false;
+    std::vector<uint8_t> out(kKeptHead + state_->index.size() * kKeptEntry);
+    size_t words = 0;
+    {
+        const std::lock_guard lock(state_->loaded_mutex);
+        for (size_t k = 0; k < state_->index.size(); ++k) {
+            const auto found = state_->loaded.find(k);
+            if (found == state_->loaded.end()) return false;  // (never looked at, or not to be read just then)
+            uint64_t hash[2] = {};
+            uint32_t before = 0;
+            if (found->second) {
+                const ShaderInfo& i = found->second->info;
+                if (!i.kept_hash.get(hash[0], hash[1])) return false;
+                const std::vector<uint32_t>& held = found->second->words;
+                const uint32_t* words_at = held.data();
+                if (i.late) before = uint32_t(held.size());
+                else before = uint32_t(state_->index[k].bytes / sizeof(uint32_t) - i.spirv.size()), words_at = i.spirv.data() - before;
+                const auto* const from = reinterpret_cast<const uint8_t*>(words_at);
+                out.insert(out.end(), from, from + before * sizeof(uint32_t));
+            }
+            uint8_t* const e = out.data() + kKeptHead + k * kKeptEntry;
+            std::memcpy(e, hash, sizeof hash), std::memcpy(e + 16, &before, 4);
+            words += before;
+        }
+    }
+    const uint32_t counts[2] = {uint32_t(state_->index.size()), uint32_t(words)};
+    std::memcpy(out.data(), kKeptMagic, 8);
+    std::memcpy(out.data() + 8, state_->identity.data(), 32);
+    std::memcpy(out.data() + 40, counts, sizeof counts);
+    const auto sum = sha256(out);
+    out.insert(out.end(), sum.begin(), sum.end());
+    // Beside it first, then over it: a start cut short leaves the old file or the new one.
+    std::error_code error;
+    std::filesystem::create_directories(state_->kept_path.parent_path(), error);
+    auto fresh = state_->kept_path;
+    fresh += ".new";
+    bool written = false;
+    if (std::ofstream file(fresh, std::ios::binary | std::ios::trunc); file) {
+        file.write(reinterpret_cast<const char*>(out.data()), std::streamsize(out.size()));
+        file.close();
+        written = bool(file);
+    }
+    if (written) std::filesystem::rename(fresh, state_->kept_path, error);
+    if (written && !error) return true;
+    std::filesystem::remove(fresh, error);
+    return false;
+} catch (const std::exception&) {  // (no memory, a name the system can't convert: the next start reads the pack again)
+    return false;
+}
+
+uint64_t ShaderPack::read_ahead(std::span<const ShaderKey> keys, const std::atomic<bool>& stop) const {
+    if (!state_ || state_->path.empty()) return 0;
+    std::vector<std::pair<uint64_t, uint64_t>> parts;
+    parts.reserve(keys.size());
+    for (const ShaderKey& key : keys)
+        if (const auto it = std::ranges::lower_bound(state_->index, key, {}, &IndexEntry::key); it != state_->index.end() && it->key == key)
+            parts.emplace_back(it->offset, it->offset + it->bytes);
+    std::ranges::sort(parts);
+    // Four requests under way at once, in the file's order: a solid-state drive answers them together, a hard disk picks
+    // them up in one go. (On a USB drive, 30 MB in 1100 places: half the time of one after the other.)
+    constexpr uint64_t kNear = 16 << 10, kPiece = 1 << 20;  // a small gap read over is quicker than one gone over
+    std::vector<std::pair<uint64_t, size_t>> pieces;
+    for (size_t k = 0; k < parts.size();) {
+        uint64_t at = parts[k].first, end = parts[k].second;
+        for (++k; k < parts.size() && parts[k].first <= end + kNear; ++k) end = std::max(end, parts[k].second);
+        for (; at < end; at += kPiece) pieces.emplace_back(at, size_t(std::min(kPiece, end - at)));
+    }
+    if (pieces.empty()) return 0;
+    const auto in = OpenFile::open(state_->path);
+    std::atomic<size_t> next{0};
+    std::atomic<uint64_t> done{0};
+    const auto read = [&]() noexcept {
+        const std::unique_ptr<uint8_t[]> room(new (std::nothrow) uint8_t[kPiece]);
+        for (size_t k; room && in && !stop && (k = next.fetch_add(1)) < pieces.size();) {
+            if (!in->read(pieces[k].first, room.get(), pieces[k].second)) return;
+            done += pieces[k].second;
+        }
+    };
+    std::vector<std::thread> more;
+    try {
+        more.reserve(3);
+        while (more.size() < 3 && more.size() + 1 < pieces.size()) more.emplace_back(read);
+    } catch (const std::exception&) {  // (fewer at once, then)
+    }
+    read();
+    for (std::thread& t : more) t.join();
+    return done;
 }
 
 ShaderPack::Audit ShaderPack::audit(size_t reported_errors) const {
@@ -313,7 +709,7 @@ std::expected<const ShaderInfo*, ShaderError> ShaderPack::find(const ShaderKey& 
         if (auto found = state_->loaded.find(at); found != state_->loaded.end()) return result(found->second);
     }
     auto loaded = std::make_unique<Loaded>();
-    const auto status = state_->read_record(*it, *loaded);
+    const auto status = state_->kept.empty() ? state_->read_record(*it, *loaded, state_->hash) : state_->kept_record(at, *loaded);
     if (status == State::Record::unreadable) return std::unexpected(ShaderError::bad_record);
     if (status == State::Record::malformed) loaded.reset();
     const std::lock_guard lock(state_->loaded_mutex);

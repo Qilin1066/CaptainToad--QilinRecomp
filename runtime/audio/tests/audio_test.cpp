@@ -12,6 +12,8 @@
 #include <future>
 #include <iterator>
 #include <limits>
+#include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -132,6 +134,25 @@ void test_adpcm() {
     CHECK(got[0] == 28672 && got[1] == 32767 && got[2] == -1, "clamp vector: %d %d %d", got[0], got[1], got[2]);
     CHECK(dsp::adpcm_bytes(14) == 8 && dsp::adpcm_bytes(15) == 10 && dsp::adpcm_bytes(28) == 16, "adpcm sizes");
 
+    // Any bytes, from any sample on, also a buffer cut short: a run at once gives what one sample after another does.
+    uint32_t seed = 1;
+    const auto random = [&] { return seed = seed * 1664525u + 1013904223u, seed >> 8; };
+    for (int round = 0; round < 2000; round++) {
+        uint8_t bytes[64];
+        for (auto& x : bytes) x = uint8_t(random());
+        dsp::AdpcmCoefficients any{};
+        for (auto& x : any.c) x = int16_t(random());
+        const uint64_t size = random() % (sizeof bytes + 1), first = random() % 130;
+        dsp::AdpcmHistory one{int16_t(random()), int16_t(random())}, run = one;
+        float out[70];
+        const size_t count = random() % 71;
+        dsp::adpcm_decode(bytes, size, first, any, run, std::span(out, count));
+        bool same = true;
+        for (size_t k = 0; k < count; k++) same &= out[k] == float(dsp::adpcm_sample(bytes, size, first + k, any, one));
+        CHECK(same && one.h1 == run.h1 && one.h2 == run.h2, "round %d: %zu samples from %d of %d bytes", round, count,
+              int(first), int(size));
+    }
+
     // Through the renderer: a 48 kHz ADPCM voice at pitch 1 comes out sample for sample, three samples late (the
     // resampler's history), from the second frame on (the first ramps its volume in).
     Fixture f;
@@ -175,6 +196,27 @@ void test_pcm_formats() {
     CHECK(dsp::pcm_sample(reinterpret_cast<const uint8_t*>(&s32), wire::SampleFormat::PcmInt32) == 16384.0f, "s32");
     const float f32 = -0.25f;
     CHECK(dsp::pcm_sample(reinterpret_cast<const uint8_t*>(&f32), wire::SampleFormat::PcmFloat) == -8192.0f, "f32");
+    // One channel of an interleaved buffer; what lies past its last byte is silence.
+    const int16_t pairs[6] = {1, -1, 2, -2, 3, -3};
+    const auto* bytes = reinterpret_cast<const uint8_t*>(pairs);
+    float out[4];
+    dsp::pcm_decode(bytes, sizeof pairs - 2, 1, wire::SampleFormat::PcmInt16, 2, 1, out);  // the last right one is cut off
+    CHECK(out[0] == -2 && out[1] == 0 && out[2] == 0, "right channel: %g %g %g", double(out[0]), double(out[1]), double(out[2]));
+    dsp::pcm_decode(bytes, sizeof pairs - 2, 1, wire::SampleFormat::PcmInt16, 2, 0, out);
+    CHECK(out[0] == 2 && out[1] == 3 && out[2] == 0, "left channel: %g %g %g", double(out[0]), double(out[1]), double(out[2]));
+    dsp::pcm_decode(bytes, sizeof pairs, 9, wire::SampleFormat::PcmInt16, 2, 0, out);
+    CHECK(out[0] == 0 && out[3] == 0, "from past the end");
+    // The output's rounding: as lrint's, held at the ends, and nothing for what is no number.
+    int wrong = 0;
+    for (int k = -33000 * 8; k <= 33000 * 8; k++) {
+        const float v = float(k) / 8;
+        wrong += dsp::mixed_pcm16(v) != std::lrint(std::clamp(v, -32768.0f, 32767.0f));
+    }
+    CHECK(wrong == 0, "rounding differs at %d values", wrong);
+    CHECK(dsp::mixed_pcm16(std::numeric_limits<float>::quiet_NaN()) == 0 && dsp::mixed_pcm16(1e30f) == 32767 &&
+              dsp::mixed_pcm16(-std::numeric_limits<float>::infinity()) == 0, "not a number");
+    const float loud[11] = {1, -5, 2, std::numeric_limits<float>::quiet_NaN(), 3, std::numeric_limits<float>::infinity(), 0, 1, 2, 4, -7};
+    CHECK(dsp::peak_of(loud, 0) == 7 && dsp::peak_of(std::span(loud, 9), 6) == 6, "peak");
     CHECK(dsp::sample_bytes(wire::SampleFormat::PcmInt24) == 3 && dsp::sample_bytes(wire::SampleFormat::Adpcm) == 0, "bytes");
 }
 
@@ -362,6 +404,94 @@ void test_update_roundtrip() {
           "large finite mixed samples saturate and nonfinite samples become silence");
 }
 
+// Queues made at random (sections of any length, the last one often a loop, one or two channels, any rate and pitch)
+// against the whole source written out beforehand and the curve between its samples from the formula: each sample in
+// its place, across every seam, and none too many or too few played over a long run.
+void test_random_queues() {
+    uint32_t seed = 11;
+    const auto random = [&](uint32_t below) { return seed = seed * 1664525u + 1013904223u, (seed >> 8) % below; };
+    int whole_rounds = 0;
+    for (int round = 0; round < 40; round++) {
+        const bool long_run = round == 0;
+        Fixture f(2, 8, round % 5 == 4 ? 32000 : 48000);
+        const int channels = 1 + int(random(2)), frame = f.param.sample_count;
+        const int rates[] = {48000, 32000, 24000, 44100, 22050, 8000, 11025};
+        const int rate = long_run ? 44100 : rates[random(7)];
+        const float pitch = long_run ? 1.0f : random(3) ? 1.0f : 0.25f + float(random(1000)) / 500.0f;
+        // Smooth enough to have no clipping, never twice the same.
+        std::vector<int16_t> pcm(size_t(channels) * 6000);
+        for (auto& x : pcm) x = int16_t(int(random(20001)) - 10000);
+        struct Section { int start, end; bool loop; };
+        std::vector<Section> queue;
+        for (int k = 0, n = 1 + int(random(6)); k < n; k++) {
+            const int start = int(random(5000)), end = start + 1 + int(random(k % 2 ? 900 : 12));
+            queue.push_back({start, end, k == n - 1});
+        }
+        VoiceType v{};
+        CHECK(AcquireVoiceSlot(&f.config, &v, rate, channels, int(wire::SampleFormat::PcmInt16), 0, nullptr, 0), "voice");
+        SetVoiceDestination(&f.config, &v, &f.final_mix);
+        for (int c = 0; c < channels; c++) SetVoiceMixVolume(&v, &f.final_mix, 1.0f, c, c);
+        SetVoicePitch(&v, pitch);
+        SetVoicePlayState(&v, PlayState_Start);
+        std::vector<WaveBuffer> waves(queue.size());
+        size_t sent = 0;
+        // The source position `at` of the voice as a sample of `pcm`.
+        std::vector<int> order;
+        for (const Section& s : queue)
+            for (int k = s.start; k < s.end; k++) order.push_back(k);
+        const Section last = queue.back();
+        const auto source = [&](int64_t at, int c) -> double {
+            if (at < 0) return 0;
+            const int64_t n = int64_t(order.size());
+            const int k = at < n ? order[size_t(at)] : last.start + int((at - n) % (last.end - last.start));
+            return pcm[size_t(k * channels + c)];
+        };
+        const double step = std::round(double(rate) * double(pitch) / f.param.sample_rate * 4294967296.0) / 4294967296.0;
+        const int frames = long_run ? 20000 : 80;  // (100 seconds)
+        double worst = 0;
+        int bad = 0;
+        bool starved = false;
+        for (int fr = 0; fr < frames; fr++) {
+            for (; sent < queue.size(); sent++) {
+                WaveBuffer& w = waves[sent];
+                w = wave(pcm.data(), pcm.size() * 2, queue[sent].end, false, queue[sent].loop);
+                w.start_sample_offset = queue[sent].start;
+                if (!AppendWaveBuffer(&v, &w)) break;
+            }
+            f.update();
+            f.frame();
+            // (Four short sections can be over before the frame is, and then the queue rightly ran dry.)
+            if ((starved = f.renderer().take_stats().starved > 0)) break;
+            while (GetReleasedWaveBuffer(&v)) {}
+            if (!fr || (long_run && fr % 97)) continue;  // (the first frame's volume ramps in)
+            for (int k = 0; k < frame; k++)
+                for (int c = 0; c < channels; c++) {
+                    const double at = (double(fr) * frame + k) * step;
+                    const auto whole = int64_t(std::floor(at));
+                    const double t = at - double(whole);
+                    // Catmull-Rom between p1 and p2; the newest sample of the four is the one at `whole` - 1.
+                    const double p0 = source(whole - 4, c), p1 = source(whole - 3, c), p2 = source(whole - 2, c),
+                                 p3 = source(whole - 1, c);
+                    const double want = 0.5 * (2 * p1 + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t +
+                                               (3 * p1 - p0 - 3 * p2 + p3) * t * t * t);
+                    const double off = std::fabs(f.at(k, c) - std::clamp(want, -32768.0, 32767.0));
+                    worst = std::max(worst, off), bad += off > 1.0;
+                }
+        }
+        CHECK(!bad, "round %d (%d Hz, pitch %g, %d channels, %zu sections): %d samples off, by %g at most", round, rate,
+              double(pitch), channels, queue.size(), bad, worst);
+        if (!starved) {
+            whole_rounds++;
+            f.update();
+            const auto want = int64_t(std::floor(double(frames) * frame * step));
+            CHECK(std::llabs(GetVoicePlayedSampleCount(&v) - want) <= 0, "round %d: played %lld, want %lld", round,
+                  (long long)GetVoicePlayedSampleCount(&v), (long long)want);
+        }
+        if (long_run) CHECK(!starved, "the long run ran dry");
+    }
+    CHECK(whole_rounds >= 20, "only %d rounds were compared to their end", whole_rounds);
+}
+
 void test_voice_lifecycle() {
     Fixture f;
     auto pcm = constant_pcm(480, {1000});
@@ -412,7 +542,9 @@ void test_voice_lifecycle() {
     f.update();
     f.frame();
     f.update();
-    CHECK(GetVoicePlayedSampleCount(&v) == 1200 && f.at(10, 0) == 0, "paused");
+    CHECK(GetVoicePlayedSampleCount(&v) == 1200, "paused");
+    f.frame();
+    CHECK(f.at(0, 0) == 0, "and silent by the second frame: %d", f.at(0, 0));
     SetVoicePlayState(&v, PlayState_Stop);
     f.update();
     f.frame();
@@ -428,6 +560,53 @@ void test_voice_lifecycle() {
     CHECK(appended == 4, "four slots: %d", appended);
     ReleaseVoiceSlot(&f.config, &v);
     CHECK(!IsVoiceValid(&v), "released");
+}
+
+// A voice cut off in mid-wave fades out within a frame, in every way it can be cut off; it never steps to silence.
+void test_ends() {
+    enum { kStop, kPause, kRelease, kElsewhere, kRestart };
+    for (const int how : {kStop, kPause, kRelease, kElsewhere, kRestart}) {
+        Fixture f;
+        auto pcm = constant_pcm(4800, {10000});
+        SubMixType sub{};
+        CHECK(AcquireSubMix(&f.config, &sub, 48000, 1), "sub mix");
+        SetSubMixDestination(&f.config, &sub, &f.final_mix);
+        SetSubMixMixVolume(&sub, &f.final_mix, 1.0f, 0, 1);
+        VoiceType v{};
+        AcquireVoiceSlot(&f.config, &v, 48000, 1, int(wire::SampleFormat::PcmInt16), 0, nullptr, 0);
+        SetVoiceDestination(&f.config, &v, &f.final_mix);
+        SetVoiceMixVolume(&v, &f.final_mix, 0.5f, 0, 0);
+        SetVoiceVolume(&v, 0.8f);
+        WaveBuffer b = wave(pcm.data(), pcm.size() * 2, 4800, false, true);
+        AppendWaveBuffer(&v, &b);
+        SetVoicePlayState(&v, PlayState_Start);
+        f.update();
+        for (int k = 0; k < 3; k++) f.frame();
+        CHECK(f.at(239, 0) == 4000 && f.renderer().take_stats().cut == 0, "end %d: playing: %d", how, f.at(239, 0));
+        if (how == kStop) SetVoicePlayState(&v, PlayState_Stop);
+        if (how == kPause) SetVoicePlayState(&v, PlayState_Pause);
+        if (how == kRelease || how == kRestart) ReleaseVoiceSlot(&f.config, &v);
+        if (how == kElsewhere) SetVoiceDestination(&f.config, &v, &sub);
+        if (how == kRestart) {  // the slot is another voice's before the renderer has seen it free
+            AcquireVoiceSlot(&f.config, &v, 48000, 1, int(wire::SampleFormat::PcmInt16), 0, nullptr, 0);
+            SetVoiceDestination(&f.config, &v, &f.final_mix);
+        }
+        f.update();
+        f.frame();
+        int step = 4000 - f.at(0, 0);
+        bool falling = true;
+        for (int k = 1; k < 240; k++) {
+            step = std::max(step, f.at(k - 1, 0) - f.at(k, 0));
+            falling = falling && f.at(k, 0) <= f.at(k - 1, 0);
+        }
+        CHECK(step > 0 && step < 200 && falling && f.at(239, 0) <= 1, "end %d: the largest step %d, last %d", how, step,
+              f.at(239, 0));
+        const Renderer::Stats stats = f.renderer().take_stats();
+        CHECK(stats.cut == 1 && near(stats.cut_most, 4000, 1), "end %d: %d cut, %.0f", how, int(stats.cut), stats.cut_most);
+        f.frame();
+        f.frame();
+        CHECK(f.at(0, 0) == 0 && f.at(239, 0) == 0 && f.renderer().take_stats().cut == 0, "end %d: silent after", how);
+    }
 }
 
 void test_mix_levels() {
@@ -627,7 +806,15 @@ void test_aux_rings() {
     f.frame();
     CHECK(f.at(7, 0) == 8000 && f.at(7, 1) == 4000, "return: %d %d", f.at(7, 0), f.at(7, 1));
     f.frame();
-    CHECK(f.at(7, 0) == 0, "underrun is silence: %d", f.at(7, 0));
+    // A frame that comes too late: faded out from where the last stopped, silent after, and faded in again.
+    CHECK(f.at(0, 0) > 7800 && f.at(47, 0) > 3900 && f.at(47, 0) < 4100 && f.at(47, 1) < 2100 && f.at(96, 0) == 0 &&
+              f.at(239, 0) == 0, "underrun fades out: %d %d %d", f.at(0, 0), f.at(47, 0), f.at(96, 0));
+    f.frame();
+    CHECK(f.at(0, 0) == 0, "and stays silent: %d", f.at(0, 0));
+    CHECK(WriteAuxReturnBuffer(&aux, got.data() + 480, 480) == 480, "returned again");
+    f.frame();
+    CHECK(f.at(0, 0) < 200 && f.at(47, 0) == 4000 && f.at(96, 0) == 8000, "and in again: %d %d %d", f.at(0, 0),
+          f.at(47, 0), f.at(96, 0));
     // The ring keeps only what fits: a game that never reads loses the oldest.
     for (int i = 0; i < 8; i++) f.frame();
     CHECK(ReadAuxSendBuffer(&aux, got.data(), 2000) <= int((size - 0x80) / 4), "bounded");
@@ -897,6 +1084,21 @@ void test_pump_resync() {
     CHECK(no_lead == 1, "no lead: %d frames at once", no_lead);
     CHECK(calls > 0, "rendered");
 
+    // The game half a percent fast with its display: ten minutes hold that many more frames, and as ever once it is over.
+    pump.tick(true);
+    const auto frames_in_ten_minutes = [&] {
+        const auto end = clock.t + std::chrono::minutes(10);
+        const int before = calls;
+        while (clock.t < end) pump.tick(true);
+        return calls - before;
+    };
+    pump.set_speed(1.005);
+    const int fast = frames_in_ten_minutes();
+    CHECK(std::abs(fast - 120600) <= 1, "0.5 %% fast: %d frames in ten minutes", fast);
+    pump.set_speed(1.0);
+    const int own = frames_in_ten_minutes();
+    CHECK(std::abs(own - 120000) <= 1, "at its own speed: %d frames in ten minutes", own);
+
     pump.take_stats();
     pump.set_lead(std::chrono::milliseconds(40));
     pump.set_paused(true);
@@ -942,6 +1144,81 @@ void test_starved() {
     f.update();
     f.frame();
     CHECK(f.renderer().take_stats().starved == 0, "end of stream");
+}
+
+// The largest step from one sample to the next on the left channel over `frames` frames, from `last` on.
+int largest_step(Fixture& f, int frames, int& last) {
+    int step = 0;
+    for (int n = 0; n < frames; n++) {
+        f.frame();
+        for (int k = 0; k < 240; k++) step = std::max(step, std::abs(f.at(k, 0) - last)), last = f.at(k, 0);
+    }
+    return step;
+}
+
+// What the game does to a voice in the middle of its wave is heard as that, not as a click: a pause and its end, a
+// queue run dry and filled again, a filter switched on and off.
+void test_joins() {
+    for (const int rate : {48000, 32000}) {
+        auto pcm = constant_pcm(4800, {10000});
+        const auto start = [&](Fixture& f, VoiceType& v, WaveBuffer& b) {
+            AcquireVoiceSlot(&f.config, &v, rate, 1, int(wire::SampleFormat::PcmInt16), 0, nullptr, 0);
+            SetVoiceDestination(&f.config, &v, &f.final_mix);
+            SetVoiceMixVolume(&v, &f.final_mix, 1.0f, 0, 0);
+            AppendWaveBuffer(&v, &b);
+            SetVoicePlayState(&v, PlayState_Start);
+            f.update();
+            for (int k = 0; k < 3; k++) f.frame();
+        };
+        {
+            Fixture f;
+            VoiceType v{};
+            WaveBuffer b = wave(pcm.data(), pcm.size() * 2, 4800, false, true);
+            start(f, v, b);
+            int last = f.at(239, 0);
+            CHECK(last == 10000, "playing: %d", last);
+            SetVoicePlayState(&v, PlayState_Pause);
+            f.update();
+            const int out = largest_step(f, 3, last);
+            CHECK(last == 0, "paused: %d", last);
+            SetVoicePlayState(&v, PlayState_Start);
+            f.update();
+            const int in = largest_step(f, 3, last);
+            CHECK(out < 600 && in < 600 && last == 10000, "pause and resume: steps %d and %d, then %d", out, in, last);
+        }
+        {
+            Fixture f;
+            VoiceType v{};
+            WaveBuffer b = wave(pcm.data(), pcm.size() * 2, 1000), late = wave(pcm.data(), pcm.size() * 2, 4800, false, true);
+            start(f, v, b);
+            int last = f.at(239, 0);
+            f.renderer().take_stats();
+            const int out = largest_step(f, 6, last);
+            CHECK(last == 0 && f.renderer().take_stats().starved >= 1, "the queue ran dry: %d", last);
+            AppendWaveBuffer(&v, &late);
+            f.update();
+            const int in = largest_step(f, 4, last);
+            CHECK(out < 1200 && in < 1200 && last == 10000, "a gap at %d Hz: steps %d and %d, then %d", rate, out, in, last);
+        }
+        {
+            Fixture f;
+            VoiceType v{};
+            WaveBuffer b = wave(pcm.data(), pcm.size() * 2, 4800, false, true);
+            start(f, v, b);
+            int last = f.at(239, 0);
+            // y = x/64 + 63/64 y1: a level of 1, from rest a hundred samples to get there.
+            BiquadFilterParameter low{true, 0, {256, 0, 0}, {16128, 0}};
+            SetVoiceBiquadFilterParameter(&v, 0, low);
+            f.update();
+            const int on = largest_step(f, 8, last);
+            CHECK(near(last, 10000, 3), "filtered: %d", last);
+            low.enable = false;
+            SetVoiceBiquadFilterParameter(&v, 0, low);
+            f.update();
+            const int off = largest_step(f, 3, last);
+            CHECK(on < 300 && off < 300 && last == 10000, "a filter on and off: steps %d and %d, then %d", on, off, last);
+        }
+    }
 }
 
 // A stream marked block by block (every buffer an end of stream, as the game's streams are) plays without a gap: the
@@ -1018,6 +1295,77 @@ void test_wav() {
         w.write(pcm, 1);
     }
     CHECK(std::filesystem::file_size(path) == 46, "the replacement header and samples use the new recording's length");
+    std::filesystem::remove(path);
+}
+
+// The capture's own thread: a disk that stands still holds up only that thread; what the queue can't take is silence of
+// the same length in the file and told; and a replay's frames, which wait, are all there.
+std::vector<std::string> g_said;
+std::mutex g_said_lock;
+std::atomic<bool> g_disk_stuck{false};
+void test_wav_recorder() {
+    auto path = std::filesystem::temp_directory_path() /
+                ("toad_audio_recorder_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".wav");
+    const WavRecorder::Say say = [](const char* line) {
+        std::lock_guard lk(g_said_lock);
+        g_said.emplace_back(line);
+    };
+    const auto stuck = [] {
+        while (g_disk_stuck.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    const auto samples = [&] {
+        std::ifstream f(path, std::ios::binary);
+        std::vector<char> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        std::vector<int16_t> s(b.size() > 44 ? (b.size() - 44) / 2 : 0);
+        if (!s.empty()) std::memcpy(s.data(), b.data() + 44, s.size() * 2);
+        return s;
+    };
+    std::vector<int16_t> frame(240 * 2);
+    int16_t next = 0;
+    const auto fill = [&] {
+        for (int k = 0; k < 240; k++) frame[size_t(2 * k)] = frame[size_t(2 * k + 1)] = next = int16_t(next % 30000 + 1);
+    };
+    {   // A tenth of a second of queue, the disk stuck for a second of sound.
+        WavRecorder r(say);
+        r.set_write_hook(stuck);
+        g_disk_stuck = true;
+        CHECK(r.start(path, 48000, 2, 0.1) && !r.start(path, 48000, 2), "one recording at a time");
+        const auto before = std::chrono::steady_clock::now();
+        for (int n = 0; n < 200; n++) fill(), r.push(frame.data(), 240);
+        const auto took = std::chrono::steady_clock::now() - before;
+        CHECK(took < std::chrono::seconds(10), "pushing doesn't wait for the disk");
+        CHECK(r.left_out() > 30000 && r.left_out() < 48000, "left out: %llu", static_cast<unsigned long long>(r.left_out()));
+        g_disk_stuck = false;
+        while (r.running() && samples().empty()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(!r.finish() && !r.running() && !r.finish(), "an incomplete recording says so");
+        const auto s = samples();
+        CHECK(s.size() == 48000 * 2, "the file has the sound's length: %zu", s.size() / 2);
+        size_t wrong = 0, silent = 0;
+        for (size_t k = 0; k < s.size() / 2; k++) {
+            if (s[2 * k] == 0) silent++;
+            else if (s[2 * k] != int16_t(k % 30000 + 1)) wrong++;
+        }
+        CHECK(!wrong && silent == r.left_out(), "every sample at its time: %zu wrong, %zu silent", wrong, silent);
+        std::lock_guard lk(g_said_lock);
+        CHECK(std::ranges::any_of(g_said, [](const std::string& l) { return l.find("left out") != std::string::npos; }), "told");
+    }
+    {   // The same with waiting: all of it, in order.
+        WavRecorder r(say);
+        CHECK(r.start(path, 48000, 2, 0.02), "start");
+        next = 0;
+        for (int n = 0; n < 200; n++) fill(), r.push(frame.data(), 240, true);
+        CHECK(r.finish() && r.left_out() == 0, "complete");
+        const auto s = samples();
+        bool right = s.size() == 48000 * 2;
+        for (size_t k = 0; right && k < s.size() / 2; k++) right = s[2 * k] == int16_t(k % 30000 + 1);
+        CHECK(right, "every sample there: %zu frames", s.size() / 2);
+    }
+    {   // No such folder: said, and a waiting push isn't left hanging.
+        WavRecorder r(say);
+        CHECK(r.start(path / "missing" / "x.wav", 48000, 2, 0.02), "start");
+        for (int n = 0; n < 50; n++) r.push(frame.data(), 240, true);
+        CHECK(!r.finish(), "nothing written");
+    }
     std::filesystem::remove(path);
 }
 
@@ -1172,6 +1520,9 @@ void test_pump_lifecycle() {
 
 void test_pump_hurry() {
     using ms = std::chrono::milliseconds;
+    using us = std::chrono::microseconds;
+    static_assert(FramePump::nap_length(us(100), true) == us(0) && FramePump::nap_length(us(100), false) == us(250), "only coarse timers yield");
+    static_assert(FramePump::nap_length(ms(2), true) == ms(1) && FramePump::nap_length(ms(2), false) == ms(1), "a longer wait sleeps everywhere");
     TestClock clock;
     FramePump pump([](const int16_t*, size_t, int, unsigned) {}, nullptr);
     pump.set_clock(&clock);
@@ -1217,6 +1568,81 @@ void test_pump_hurry() {
     pump.set_pace(nullptr);
 }
 
+// A slow tone (each buffer one swell from nothing and back) through anything a game may do to its voice, its mixes and the
+// device's volume, in random order and several at once: every sample stays near the one before it.
+void test_random_changes() {
+    std::mt19937 random(20261225);
+    const auto below = [&](unsigned n) { return unsigned(random() % n); };
+    const auto level = [&] { return float(below(11)) / 10.0f; };
+    int most = 0;
+    std::string worst;
+    for (int run = 0; run < 24; run++) {
+        const int rate = run % 3 ? 48000 : 32000;
+        std::vector<int16_t> swells[4];
+        for (int n = 0; n < 4; n++)
+            for (int k = 0, length = 1000 + 1200 * n; k < length; k++)
+                swells[n].push_back(int16_t(4000 - 4000 * std::cos(6.283185 * k / length)));
+        Fixture f;
+        SubMixType mixes[2]{};
+        for (SubMixType& m : mixes) {
+            AcquireSubMix(&f.config, &m, 48000, 1);
+            SetSubMixDestination(&f.config, &m, &f.final_mix);
+            SetSubMixMixVolume(&m, &f.final_mix, 1.0f, 0, 0);
+        }
+        VoiceType v{};
+        std::vector<WaveBuffer> buffers(4096);  // (the renderer keeps their addresses)
+        size_t used = 0;
+        bool held = false, on = false;
+        const auto acquire = [&] {
+            v = {};
+            held = AcquireVoiceSlot(&f.config, &v, rate, 1, int(wire::SampleFormat::PcmInt16), 0, nullptr, 0);
+            SetVoiceDestination(&f.config, &v, &f.final_mix);
+            SetVoiceMixVolume(&v, &f.final_mix, 1.0f, 0, 0);
+            for (SubMixType& m : mixes) SetVoiceMixVolume(&v, &m, 1.0f, 0, 0);
+            on = false;
+        };
+        acquire();
+        int last = 0;
+        std::string did;
+        for (int step = 0; step < 400; step++) {
+            for (unsigned n = below(3); n; n--) {
+                const unsigned what = below(11);
+                did += char('a' + what);
+                if (!held && what != 0) continue;
+                switch (what) {
+                case 0: if (held) ReleaseVoiceSlot(&f.config, &v), held = false; else acquire(); break;
+                case 1: SetVoicePlayState(&v, PlayState_Start); break;
+                case 2: SetVoicePlayState(&v, below(2) ? PlayState_Pause : PlayState_Stop); break;
+                case 3: case 4: {
+                    if (used == buffers.size()) break;
+                    WaveBuffer& b = buffers[used++];
+                    const auto& pcm = swells[below(4)];
+                    b = wave(pcm.data(), pcm.size() * 2, int(pcm.size()), below(4) == 0);
+                    AppendWaveBuffer(&v, &b);
+                    break;
+                }
+                case 5: SetVoicePitch(&v, 0.5f + 2 * level()); break;
+                case 6: SetVoiceVolume(&v, level()); break;
+                case 7: {
+                    on = !on;
+                    SetVoiceBiquadFilterParameter(&v, 0, BiquadFilterParameter{on, 0, {256, 0, 0}, {16128, 0}});
+                    break;
+                }
+                case 8: below(3) ? SetVoiceDestination(&f.config, &v, &mixes[below(2)]) : SetVoiceDestination(&f.config, &v, &f.final_mix); break;
+                case 9: SetSubMixVolume(&mixes[below(2)], level()); break;
+                case 10: f.renderer().set_device_volume(level()); break;
+                }
+            }
+            did += '|';
+            f.update();
+            const int was = last, now = largest_step(f, 1, last);
+            if (now > most) most = now, worst = did.substr(did.size() - std::min<size_t>(did.size(), 60)) + " from " + std::to_string(was);
+        }
+    }
+    printf("the largest step of a tone of 8000 through random changes: %d (after %s)\n", most, worst.c_str());
+    CHECK(most < 500, "a click of %d after %s", most, worst.c_str());
+}
+
 struct Test {
     const char* name;
     void (*fn)();
@@ -1227,7 +1653,9 @@ const Test kTests[] = {
     {"resample", test_resample},
     {"wire_layout", test_wire_layout},
     {"update_roundtrip", test_update_roundtrip},
+    {"random_queues", test_random_queues},
     {"voice_lifecycle", test_voice_lifecycle},
+    {"ends", test_ends},
     {"mix_levels", test_mix_levels},
     {"submix", test_submix},
     {"downmix", test_downmix},
@@ -1241,6 +1669,9 @@ const Test kTests[] = {
     {"starved", test_starved},
     {"stream_blocks", test_stream_blocks},
     {"wav", test_wav},
+    {"wav_recorder", test_wav_recorder},
+    {"joins", test_joins},
+    {"random_changes", test_random_changes},
     {"paced_pump", test_paced_pump},
     {"pump_lifecycle", test_pump_lifecycle},
     {"pump_hurry", test_pump_hurry},

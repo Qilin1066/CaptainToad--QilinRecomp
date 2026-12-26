@@ -10,11 +10,14 @@
 #include <cstring>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 #include <nx/runtime.h>
 #include <qilin/host/crash_report.hpp>
 #include <qilin/host/short_memory.hpp>
 #include <qilin/path.hpp>
+#include <qilin/rt/game_priority.hpp>
+#include <qilin/rt/page_watch.hpp>
 
 #include "layout.hpp"
 
@@ -27,10 +30,16 @@
 #endif
 #include <io.h>
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <pthread.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <dlfcn.h>
+#endif
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #endif
@@ -123,6 +132,7 @@ std::string mappings(uint64_t lo, uint64_t hi) {
 }
 
 void release(uint64_t addr, uint64_t size) {
+    qilin::rt::page_watch_open(reinterpret_cast<void*>(addr), size);
     (void)size;  // (MEM_RELEASE: the whole reservation, size 0)
     VirtualFree(reinterpret_cast<void*>(addr), 0, MEM_RELEASE);
 }
@@ -254,10 +264,12 @@ std::string address_space_advice(bool failed) {
 }
 
 bool commit(uint64_t addr, uint64_t size) {
+    qilin::rt::page_watch_open(reinterpret_cast<void*>(addr), size);
     return VirtualAlloc(reinterpret_cast<void*>(addr), size, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 }
 
 void decommit(uint64_t addr, uint64_t size) {
+    qilin::rt::page_watch_open(reinterpret_cast<void*>(addr), size);
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wcast-function-type"
@@ -316,6 +328,8 @@ void set_thread_name(const char* name) {
         SetThreadDescription(GetCurrentThread(), wide.c_str());
 }
 
+void game_thread() { qilin::rt::raise_game_thread(); }
+
 int64_t current_thread_id() { return int64_t(GetCurrentThreadId()); }
 
 FILE* fopen_utf8(const std::string& path, const char* mode) {
@@ -325,6 +339,7 @@ FILE* fopen_utf8(const std::string& path, const char* mode) {
 
 uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size, std::error_code* error) {
     if (!readable_file_range(f, offset, buffer, size, error) || !size) return 0;
+    const qilin::rt::SystemWrite written(buffer, size);  // (into memory whose pages may be watched)
     struct FileLock {
         FILE* file;
         explicit FileLock(FILE* input) : file(input) { _lock_file(file); }
@@ -365,6 +380,27 @@ int64_t file_size(FILE* f) {
     return s.QuadPart;
 }
 
+MemoryUsed memory_used() {
+    PROCESS_MEMORY_COUNTERS_EX m{};
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&m), sizeof m)) return {};
+    return {m.WorkingSetSize, m.PeakWorkingSetSize, m.PrivateUsage};
+}
+
+MemoryKinds memory_kinds(uint64_t from, uint64_t to) {
+    std::vector<ULONG_PTR> pages(1);  // the count, then a word a page
+    for (int tries = 0;; ++tries) {
+        if (K32QueryWorkingSet(GetCurrentProcess(), pages.data(), DWORD(pages.size() * sizeof pages[0]))) break;
+        if (tries == 4 || GetLastError() != ERROR_BAD_LENGTH) return {};
+        pages.resize(size_t(pages[0]) + 16384);  // (some more by the next look)
+    }
+    MemoryKinds kinds;
+    for (size_t k = 1; k <= pages[0] && k < pages.size(); ++k) {
+        const uint64_t at = uint64_t(pages[k]) & ~uint64_t(0xFFF);
+        (at >= from && at < to ? kinds.within : pages[k] >> 8 & 1 ? kinds.files : kinds.rest) += 4096;  // (bit 8: can be shared)
+    }
+    return kinds;
+}
+
 namespace {
 FaultFn g_fault = nullptr;
 LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
@@ -395,7 +431,9 @@ void set_fault_handler(FaultFn fn) {
 }
 
 void log_line(const char* line) {
-    std::fprintf(stderr, "%s\n", line);
+    // In one write: the C library's own printing to a redirected stderr writes a character at a time (4 ms for 800).
+    const std::string text = std::string(line) + '\n';
+    std::fwrite(text.data(), 1, text.size(), stderr);
     if (IsDebuggerPresent()) {
         OutputDebugStringA(line);
         OutputDebugStringA("\n");
@@ -456,6 +494,7 @@ bool reserve(uint64_t addr, uint64_t size) {
 #endif
 
 void release(uint64_t addr, uint64_t size) {
+    qilin::rt::page_watch_open(reinterpret_cast<void*>(addr), size);
 #if defined(__APPLE__)
     vm_deallocate(mach_task_self(), vm_address_t(addr), vm_size_t(size));
 #else
@@ -501,7 +540,19 @@ uint64_t address_top() {
 #endif
 }
 
-std::string address_space_advice(bool) { return {}; }
+std::string address_space_advice(bool failed) {
+    if (!failed) return {};
+#if defined(__APPLE__)
+    return "Restart the computer and start the game again.";
+#else
+    // (A limit is the only thing that keeps a program from addresses nobody uses: the ranges are only reserved.)
+    rlimit addresses{};
+    if (getrlimit(RLIMIT_AS, &addresses) == 0 && addresses.rlim_cur != RLIM_INFINITY)
+        return "This account or the program that started the game limits the memory a program may address (ulimit -v). Start it "
+               "where that is unlimited.";
+    return "Another library in the game's process may be in the way: start it without LD_PRELOAD and without other programs' overlays.";
+#endif
+}
 
 std::string mappings(uint64_t lo, uint64_t hi) {
     std::string out;
@@ -534,8 +585,8 @@ std::string mappings(uint64_t lo, uint64_t hi) {
 }
 
 namespace {
-// The system's page: 16 KB on Apple's processors (and some ARM64 Linux), where the game's are 4 KB. mprotect and mmap
-// refuse an address inside a page.
+// The system's page: 16 KB on Apple's processors (and some ARM64 Linux and Android), where the game's are 4 KB. mprotect
+// and mmap refuse an address inside a page.
 uint64_t host_page() {
     static const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
     return page;
@@ -545,24 +596,37 @@ uint64_t host_page() {
 // Every system page the range touches: a neighbour's part of the first or last becomes accessible with it.
 bool commit(uint64_t addr, uint64_t size) {
     const uint64_t mask = host_page() - 1, from = addr & ~mask, to = (addr + size + mask) & ~mask;
+    qilin::rt::page_watch_open(reinterpret_cast<void*>(from), to - from);
     return mprotect(reinterpret_cast<void*>(from), to - from, PROT_READ | PROT_WRITE) == 0;
 }
 
-// Fresh zero pages with no access, still reserved, for the system pages wholly in the range; its part of a page shared
-// with a neighbour stays accessible (the neighbour may be in use) and is zeroed, as memory committed again must be.
+// The system pages wholly in the range lose their access; its part of a page shared with a neighbour (who may use it)
+// stays accessible and is zeroed, as memory committed again must be.
 void decommit(uint64_t addr, uint64_t size) {
     if (size == 0) return;
-    const uint64_t mask = host_page() - 1, end = addr + size, from = (addr + mask) & ~mask, to = end & ~mask;
-    const auto zero = [](uint64_t at, uint64_t until) {
-        if (at < until && commit(at, until - at)) std::memset(reinterpret_cast<void*>(at), 0, until - at);
-    };
-    if (from >= to) {  // no whole page
-        zero(addr, end);
-        return;
+    {
+        const uint64_t mask = host_page() - 1, end = addr + size, from = (addr + mask) & ~mask, to = end & ~mask;
+        const auto zero = [](uint64_t at, uint64_t until) {
+            if (at < until && commit(at, until - at)) std::memset(reinterpret_cast<void*>(at), 0, until - at);
+        };
+        if (from >= to) return zero(addr, end);  // no whole page
+        zero(addr, from);
+        zero(to, end);
+        addr = from, size = to - from;
     }
-    zero(addr, from);
-    zero(to, end);
-    mmap(reinterpret_cast<void*>(from), to - from, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    qilin::rt::page_watch_open(reinterpret_cast<void*>(addr), size);
+    // Fresh zero pages with no access, still reserved.
+    if (mmap(reinterpret_cast<void*>(addr), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) !=
+        MAP_FAILED)
+        return;
+    // Refused (Linux: as many mappings as the system allows a program): the old bytes stood there for the next to use
+    // the memory, which counts on zeros. Cleared in place.
+    if (mprotect(reinterpret_cast<void*>(addr), size, PROT_READ | PROT_WRITE) != 0) return;
+#if !defined(__APPLE__)  // (Apple's MADV_DONTNEED keeps the contents)
+    if (madvise(reinterpret_cast<void*>(addr), size, MADV_DONTNEED) != 0)
+#endif
+        std::memset(reinterpret_cast<void*>(addr), 0, size);
+    (void)mprotect(reinterpret_cast<void*>(addr), size, PROT_NONE);
 }
 
 namespace {
@@ -635,6 +699,39 @@ void set_thread_name(const char* name) {
 #endif
 }
 
+#if defined(__APPLE__) && TARGET_OS_OSX
+// App Nap: a Mac puts a program whose window is covered, or on another desktop, to sleep in slices, its timers coming
+// late by up to seconds: the game's sound broke up behind a browser. NSProcessInfo is told that something the player
+// asked for is going on, whose timing matters (the Mac's own sleep stays allowed). By the Objective-C runtime found at
+// run time: this file is also part of tools without the system's frameworks.
+static void no_app_nap() {
+    using Id = void*;
+    const auto find = [](const char* name) { return dlsym(RTLD_DEFAULT, name); };
+    const auto class_of = reinterpret_cast<Id (*)(const char*)>(find("objc_getClass"));
+    const auto selector = reinterpret_cast<Id (*)(const char*)>(find("sel_registerName"));
+    void* const send = find("objc_msgSend");
+    if (!class_of || !selector || !send) return;
+    const Id info_class = class_of("NSProcessInfo"), string_class = class_of("NSString");
+    if (!info_class || !string_class) return;
+    const auto ask = reinterpret_cast<Id (*)(Id, Id)>(send);
+    const Id info = ask(info_class, selector("processInfo"));
+    const Id why = reinterpret_cast<Id (*)(Id, Id, const char*)>(send)(string_class, selector("stringWithUTF8String:"), "the game is running");
+    if (!info || !why) return;
+    constexpr uint64_t kUserInitiatedAllowingIdleSystemSleep = 0x00FFFFFFull & ~(1ull << 20), kLatencyCritical = 0xFF00000000ull;
+    const Id activity = reinterpret_cast<Id (*)(Id, Id, uint64_t, Id)>(send)(
+        info, selector("beginActivityWithOptions:reason:"), kUserInitiatedAllowingIdleSystemSleep | kLatencyCritical, why);
+    if (activity) ask(activity, selector("retain"));  // (for as long as the program runs)
+}
+#endif
+
+void game_thread() {
+    qilin::rt::raise_game_thread();
+#if defined(__APPLE__) && TARGET_OS_OSX
+    static const bool asked = (no_app_nap(), true);
+    (void)asked;
+#endif
+}
+
 int64_t current_thread_id() {
 #if defined(__APPLE__)
     uint64_t id = 0;
@@ -651,6 +748,7 @@ FILE* fopen_utf8(const std::string& path, const char* mode) { return std::fopen(
 
 uint64_t read_at(FILE* f, int64_t offset, void* buffer, uint64_t size, std::error_code* error) {
     if (!readable_file_range(f, offset, buffer, size, error) || !size) return 0;
+    const qilin::rt::SystemWrite written(buffer, size);  // (into memory whose pages may be watched)
     const int fd = fileno(f);
     uint64_t done = 0;
     while (done < size) {
@@ -675,9 +773,52 @@ int64_t file_size(FILE* f) {
     return int64_t(s.st_size);
 }
 
+MemoryUsed memory_used() {
+    MemoryUsed used;
+#if defined(__APPLE__)
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS)
+        used.resident = info.resident_size, used.own = info.phys_footprint;
+    struct rusage most {};
+    if (getrusage(RUSAGE_SELF, &most) == 0) used.most = uint64_t(most.ru_maxrss);
+#else
+    if (FILE* const f = std::fopen("/proc/self/status", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof line, f)) {
+            if (std::sscanf(line, "VmRSS: %llu", &kb) == 1) used.resident = kb << 10, used.own += kb << 10;
+            else if (std::sscanf(line, "VmHWM: %llu", &kb) == 1) used.most = kb << 10;
+            else if (std::sscanf(line, "VmSwap: %llu", &kb) == 1) used.own += kb << 10;
+        }
+        std::fclose(f);
+    }
+#endif
+    return used;
+}
+
+MemoryKinds memory_kinds([[maybe_unused]] uint64_t from, [[maybe_unused]] uint64_t to) {
+    MemoryKinds kinds;
+#if !defined(__APPLE__)
+    if (FILE* const f = std::fopen("/proc/self/smaps", "r")) {
+        char line[512];
+        uint64_t* kind = &kinds.rest;
+        while (std::fgets(line, sizeof line, f)) {
+            unsigned long long begin = 0, end = 0, inode = 0, kb = 0;
+            if (std::sscanf(line, "%llx-%llx %*s %*s %*s %llu", &begin, &end, &inode) == 3)
+                kind = begin >= from && begin < to ? &kinds.within : inode ? &kinds.files : &kinds.rest;
+            else if (std::sscanf(line, "Rss: %llu", &kb) == 1) *kind += kb << 10;
+        }
+        std::fclose(f);
+    }
+#endif
+    return kinds;
+}
+
 namespace {
 FaultFn g_fault = nullptr;
 void on_signal(int signal, siginfo_t* info, void* context) {
+    if ((signal == SIGSEGV || signal == SIGBUS) && info && qilin::rt::page_fault(info->si_addr)) return;
     qilin::host::begin_crash_report();
     char what[512];
     qilin::host::describe_signal(signal, info, context, what, sizeof what);
@@ -753,6 +894,20 @@ void fine_timer() {
         }
     };
     static const TimerPeriod period;
+    // Windows 11 takes that back from a program whose window is minimised or wholly covered: its waits then last the
+    // default timer's 15.6 ms again, and the game, playing on behind another window, falls behind with its sound.
+    // SetProcessInformation(ProcessPowerThrottling) asks it not to (Windows 10 doesn't know the flag, and doesn't do it).
+    static const bool kept = [] {
+        struct Throttling {
+            ULONG version, control, state;
+        } wanted{1, 4 /* IGNORE_TIMER_RESOLUTION */, 0};
+        using Set = BOOL(WINAPI*)(HANDLE, int, void*, DWORD);
+        const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+        const auto set = kernel ? reinterpret_cast<Set>(reinterpret_cast<void*>(GetProcAddress(kernel, "SetProcessInformation"))) : nullptr;
+        constexpr int kProcessPowerThrottling = 4;
+        return set && set(GetCurrentProcess(), kProcessPowerThrottling, &wanted, sizeof wanted);
+    }();
+    (void)kept;
 }
 #else
 void sleep_ns(int64_t ns) { std::this_thread::sleep_for(std::chrono::nanoseconds(ns)); }

@@ -10,6 +10,8 @@ there (a forward flow over the function's lines and gotos finds them):
   have changed are read back. With --trust-abi a callee keeps x19-x29, SP and d8-d15
   as the calling convention says (recomp/abi.py lists the functions that do not), so those stay in their locals.
 - before a tail call, a return and nx::unimpl: all of them.
+- With --live-calls (recomp/liveness.py) the caller-saved registers go to and from nx::CPU only where somebody reads
+  them after, and a callee-saved one is not stored at a return where nx::CPU still holds the value it came with.
 - NZCV is not kept across calls and returns (the calling convention does not preserve it); it is handed over only
   to a callee that reads it before setting it (recomp/abi.py) and to tail calls whose target is not known.
 
@@ -21,6 +23,8 @@ from functools import lru_cache
 CALLER_SAVED_X = frozenset(list(range(0, 19)) + [30])
 CALLEE_SAVED_X = frozenset(range(19, 30))  # with the frame pointer; SP is handled apart
 CALLEE_SAVED_V = frozenset(range(8, 16))
+CALLER_SAVED = sum(1 << n for n in CALLER_SAVED_X) | sum(1 << (32 + n) for n in range(32) if n not in CALLEE_SAVED_V)
+RESTORED = sum(1 << n for n in range(19, 29)) | sum(1 << (32 + n) for n in CALLEE_SAVED_V)  # (x29: the backtrace's)
 
 # Literal prefixes (no leading \b): Python's re scans for them quickly, and the generated statements hold these
 # names only as the registers they stand for.
@@ -39,7 +43,7 @@ _UV = re.compile(r"rv(\d+)")
 def _call_patterns(prefix):
     name = re.escape(prefix)
     calls = re.compile(
-        rf"(\b{name}_([0-9A-F]{{8}})\(c\)|nx::call(?:_inline)?\(c, [^;]*?\)|nx::svc\(c, [^;]*?\)|"
+        rf"(\b{name}_([0-9A-F]{{8}})\(c\)|nx::call(?:_inline|_at)?\(c, [^;]*?\)|nx::svc\(c, [^;]*?\)|"
         r'nx::unimpl\(c, [^"]*"(?:[^"\\]|\\.)*"\)|nx::trace_sp\(c, [^;]*?\));(\s*return;)?')
     return calls, re.compile(rf"(?P<call>{calls.pattern})|(?P<ret>\breturn;)")
 
@@ -52,18 +56,21 @@ def _registers(mask):
 
 
 class Localizer:
-    def __init__(self, emitter, f, lines):
+    def __init__(self, emitter, f, lines, flags_only=False, saves=()):
         self.e = emitter
         self.o = emitter.opts
         self.f = f
         self.lines = lines  # [(is_label, text)]
+        self.regs = not flags_only  # general and vector registers too
+        self.saves = saves  # frame.saved_registers', by line
+        self.live = getattr(emitter.abi, "live", None) if self.o.live_calls and self.o.trust_abi else None
         self.call_re, self.event_re = _call_patterns(emitter.prefix)
         self.nxb_re = re.compile(r"^nx::call\(c, NXB \+ (0x[0-9a-f]+)ull\)$")
 
     def rewrite(self, text):
-        if self.o.locals:
+        if self.o.locals and self.regs:
             text = _X.sub(r"rx\1", text)
-        if self.o.vlocals:
+        if self.o.vlocals and self.regs:
             text = _V.sub(r"rv\1", text)
         if self.o.flags_locals:
             text = _F.sub(r"fl_.\1", text)
@@ -85,7 +92,9 @@ class Localizer:
         self.wf = bool(_FH_SET.search(text))
         self.call_cache = {}
         events = [self.events(t) if not lab else None for lab, t, _ in body]
+        self.kept = self.untouched(events)
         dirty = self.flow(body, events)
+        self.drop_saves(body, dirty)
         out = []
         for k, (lab, t, falls) in enumerate(body):
             if not lab:
@@ -99,6 +108,43 @@ class Localizer:
         if self.uf:
             decl.append("nx::Flags fl_{c.nf, c.zf, c.cf, c.vf};")
         return decl, out
+
+    def untouched(self, events):
+        """The callee-saved registers nx::CPU holds as they were on entry wherever this function returns: it saves them
+        in its prologue and restores them, and no call in between had them stored or changed."""
+        if self.live is None or not getattr(self.f, "fde", False):
+            return 0
+        abi, start = self.e.abi, self.f.start
+        touched = sum(1 << n for n in {*abi.livein(start, "x"), *abi.clobbers(start, "x")})
+        touched |= sum(1 << (32 + n) for n in {*abi.livein(start, "v"), *abi.clobbers(start, "v")})
+        for ev in events:
+            for _, _, kind, m, _ in ev[0] if ev else ():
+                if kind == "call":
+                    mask, back, _, _ = self.call_sets(m)
+                    touched |= mask | back
+        return RESTORED & ~touched
+
+    def drop_saves(self, body, dirty):
+        """Takes out the stores of the caller's registers into the frame, where nx::CPU holds the same value for as long
+        as this function runs; what read them back takes them from there."""
+        for name, stores, loads in self.saves:
+            n = int(name[1:])
+            bit = 1 << (n if name[0] == "x" else 32 + n)
+            # Don't loosen this: frame.py also offers places that are the function's own variables, whose address it may
+            # pass on. Only that the register still holds the caller's value at every store tells a save from those.
+            if not self.kept & bit or any(dirty[k] & bit for k, _ in stores):
+                continue
+            local, own = (f"uint64_t(rx{n})", f"c.x[{n}]") if name[0] == "x" else (f"rv{n}.u64[0]", f"c.v[{n}].u64[0]")
+            changes = []
+            for k, place in stores:
+                changes.append((k, f"nx::st<uint64_t>(a{f' + {place * 8}' if place else ''}, {local});", ";"))
+            for k, place in loads:
+                pair = f"nx::ld<uint64_t>(a + {place * 8})"
+                changes.append((k, pair if pair in body[k][1] else "nx::ld<uint64_t>(a)", own))
+            if any(body[k][1].count(old) != 1 for k, old, _ in changes):
+                continue  # (not written as expected: it stays as it is)
+            for k, old, new in changes:
+                body[k] = (body[k][0], body[k][1].replace(old, new), body[k][2])
 
     # ---- which registers differ from their nx::CPU copy -------------------------------------------------------
     # A register is dirty from a write until a synchronisation stores it. Each sync point stores only the dirty
@@ -160,7 +206,17 @@ class Localizer:
         flags = self.wf and abi is not None and t is not None and abi.flags_in(t) and not call.startswith("nx::svc")
         mask = sum(1 << n for n in fx) | sum(1 << (32 + n) for n in fv) | (FLAGS if flags else 0)
         back = sum(1 << n for n in rx) | sum(1 << (32 + n) for n in rv)
+        if self.live is not None and not call.startswith(("nx::svc", "nx::trace_sp")):
+            mask &= ~CALLER_SAVED | self.live.before_call(self.f.start, t)
+            read = ~CALLER_SAVED | self.live.after_call(self.f.start, t)
+            rx = [n for n in rx if read >> n & 1]
+            rv = [n for n in rv if read >> (32 + n) & 1]
         return mask, back, rx, rv
+
+    def read_by(self, t):
+        """The callee-saved registers a tail call's target takes outside the convention."""
+        abi = self.e.abi
+        return sum(1 << n for n in abi.livein(t, "x")) | sum(1 << (32 + n) for n in abi.livein(t, "v"))
 
     def transfer(self, ev):
         """A line as (kill, gen): dirty after it = (dirty before & ~kill) | gen."""
@@ -228,7 +284,10 @@ class Localizer:
             out.append(text[pos:start])
             d |= w
             if kind == "return":
-                out.append(self.stores(d & ~FLAGS) + "return;")
+                keep = ~FLAGS & ~self.kept
+                if self.live is not None:
+                    keep &= ~CALLER_SAVED | self.live.at_return(self.f.start)
+                out.append(self.stores(d & keep) + "return;")
             elif kind == "tail":
                 flags = 0
                 if self.wf and not m.group(1).startswith("nx::unimpl"):
@@ -236,7 +295,13 @@ class Localizer:
                     flags = FLAGS if (abi.flags_in(t, unknown=True) if (abi and t is not None) else True) else 0
                 elif m.group(1).startswith("nx::unimpl"):
                     flags = FLAGS
-                out.append(self.stores(d & (~FLAGS | flags)) + m.group(0))
+                keep = ~FLAGS | flags
+                if self.live is not None and not m.group(1).startswith("nx::unimpl"):
+                    t = self.target(m)
+                    kept = self.kept & ~self.read_by(t)
+                    keep &= ~kept & (~CALLER_SAVED | self.live.before_call(self.f.start, t) |
+                                     self.live.at_return(self.f.start))
+                out.append(self.stores(d & keep) + m.group(0))
             else:
                 mask, back, rx, rv = self.call_sets(m)
                 after = " ".join([f"rx{n} = c.x[{n}];" for n in rx] + [f"rv{n} = c.v[{n}];" for n in rv])
@@ -251,6 +316,7 @@ FLAGS = 1 << 64
 _GOTO = re.compile(r"goto L_([0-9A-F]+);")
 
 
-def localize(emitter, f, lines):
-    """lines: [(is_label, text)] of one function. Returns (declarations, lines)."""
-    return Localizer(emitter, f, lines).run()
+def localize(emitter, f, lines, flags_only=False, saves=()):
+    """lines: [(is_label, text, control can go on)] of one function; saves: the stores and loads of its caller's
+    registers (frame.saved_registers), by line. Returns (declarations, lines)."""
+    return Localizer(emitter, f, lines, flags_only, saves).run()

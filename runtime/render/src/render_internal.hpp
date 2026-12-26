@@ -6,6 +6,9 @@
 
 namespace nx::render {
 
+// The last picture FSR 3 made to go between two of the game's; empty without one.
+Screenshot picture_between();
+
 // How many textures have a Vulkan image now (they are made on first use).
 uint64_t live_images();
 

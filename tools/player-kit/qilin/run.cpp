@@ -15,10 +15,16 @@
 #include <cstdio>
 #else
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+#include <fstream>
 extern char** environ;
 #endif
 
@@ -45,6 +51,89 @@ std::wstring quote_windows_argument(const std::wstring& arg) {
     return out + L"\"";
 }
 
+uint64_t free_memory() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof m;
+    return GlobalMemoryStatusEx(&m) ? m.ullAvailPhys : 0;
+#elif defined(__APPLE__)
+    uint64_t all = 0;
+    size_t size = sizeof all;
+    return sysctlbyname("hw.memsize", &all, &size, nullptr, 0) == 0 ? all / 3 : 0;
+#else
+    std::ifstream in("/proc/meminfo");
+    for (std::string line; std::getline(in, line);)
+        if (line.starts_with("MemAvailable:")) return std::strtoull(line.c_str() + 13, nullptr, 10) * 1024;
+    return 0;
+#endif
+}
+
+std::string lift_reach(const std::filesystem::path& game, const std::string& wanted) {
+    if (wanted.empty() || wanted == "full") return "full";
+    if (wanted != "short") return {};
+    std::error_code ec;
+    return std::filesystem::exists(game / "lift-full.txt", ec) || ec ? "full" : "short";
+}
+
+std::string start_advice(System system, int code) {
+    static constexpr const char* kUnpack = " Unpack the download again, all of it, and start from there.";
+    if (system == System::Windows) {
+        switch (code) {
+        case 2:    // ERROR_FILE_NOT_FOUND
+        case 3:    // ERROR_PATH_NOT_FOUND
+        case 126:  // ERROR_MOD_NOT_FOUND
+            return std::string("It isn't there any more: an antivirus program may have taken it away (its history says so).") + kUnpack;
+        case 5:    // ERROR_ACCESS_DENIED
+            return "Windows didn't allow it: an antivirus program or a rule on this PC blocks it. Look in the antivirus program's "
+                   "history and allow the download's folder there, or unpack the download in a folder of your own.";
+        case 8:     // ERROR_NOT_ENOUGH_MEMORY
+        case 14:    // ERROR_OUTOFMEMORY
+        case 1455:  // ERROR_COMMITMENT_LIMIT
+            return "The PC's memory and page file are used up: close other programs and try again.";
+        case 23:    // ERROR_CRC
+        case 1392:  // ERROR_FILE_CORRUPT
+            return std::string("The drive can't read it: the file or the drive is damaged.") + kUnpack;
+        case 32:  // ERROR_SHARING_VIOLATION
+            return "Another program holds it, an antivirus program for the most part: try again in a minute.";
+        case 193:  // ERROR_BAD_EXE_FORMAT
+        case 216:  // ERROR_EXE_MACHINE_TYPE_MISMATCH
+            return std::string("The file is damaged, or this Windows can't run it (the download is for 64-bit Windows 10 and 11).") + kUnpack;
+        case 206:  // ERROR_FILENAME_EXCED_RANGE
+            return "Its path is too long for Windows: move the download to a folder with a short path, C:\\Games for one.";
+        case 225:  // ERROR_VIRUS_INFECTED
+        case 226:  // ERROR_VIRUS_DELETED
+            return "The antivirus program took it for a virus and blocked it. If you trust the download, allow it in the antivirus "
+                   "program's history and unpack it again.";
+        case 1260:  // ERROR_ACCESS_DISABLED_BY_POLICY
+            return "A rule on this PC forbids it (a work or school PC, or parental controls): whoever looks after the PC can allow it.";
+        case 4551:  // ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION
+            return "Windows' Smart App Control or a rule on this PC blocks programs that nobody has signed (README.txt, \"Playing\").";
+        default: return {};
+        }
+    }
+    // (By number: the codes of Linux and macOS are the same but for the last few, and either is tested on any system.)
+    const bool mac = system == System::MacOS;
+    if (code == 2)  // ENOENT: also a program whose own loader isn't there
+        return mac ? "A part of the app is missing: download it again."
+                   : std::string("It isn't there, or this system can't start programs made for others (NixOS: start the launcher in "
+                                 "steam-run or with nix-ld).") + kUnpack;
+    if (code == 13 || code == 1)  // EACCES, EPERM
+        return mac ? "macOS didn't allow it: move the app to the Applications folder and open it once by hand (README.txt)."
+                   : "The system didn't allow it: the download is on a drive that no program may be started from (mounted "
+                     "\"noexec\", or FAT, exFAT or NTFS without the right to), its files lost their right to be started, or a security "
+                     "rule forbids it. Unpack the .tar.gz again in your home folder and start from there.";
+    if (code == 8 || (mac && code == 86))  // ENOEXEC, EBADARCH
+        return mac ? "The app is damaged: download it again."
+                   : std::string("The file is damaged, or it isn't for this processor (the download is for 64-bit PCs, x86-64).") + kUnpack;
+    if (code == 12 || code == (mac ? 35 : 11))  // ENOMEM, EAGAIN
+        return "The computer has no memory or no room for another program left: close other programs and try again.";
+    if (code == 5)  // EIO
+        return std::string("The drive can't read it: the file or the drive is damaged.") + kUnpack;
+    if (code == 26 && !mac)  // ETXTBSY
+        return "Another program is still writing it: try again in a minute.";
+    return {};
+}
+
 int run_program(const std::filesystem::path& program, const std::vector<std::string>& args, std::string& error) {
 #if defined(_WIN32)
     std::wstring command = quote_windows_argument(program.wstring());
@@ -53,7 +142,10 @@ int run_program(const std::filesystem::path& program, const std::vector<std::str
     si.cb = sizeof si;
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(program.c_str(), command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
-        error = "Can't start " + qilin::utf8_path(program) + " (Windows error " + std::to_string(GetLastError()) + ").";
+        const DWORD code = GetLastError();
+        const std::string advice = start_advice(System::Windows, static_cast<int>(code));
+        error = "Can't start " + qilin::utf8_path(program) + " (Windows error " + std::to_string(code) + ")." +
+                (advice.empty() ? "" : " " + advice);
         return -1;
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
@@ -87,7 +179,12 @@ int run_program(const std::filesystem::path& program, const std::vector<std::str
     pid_t pid = 0;
     const int rc = posix_spawn(&pid, owned[0].c_str(), nullptr, nullptr, argv.data(), environ);
     if (rc != 0) {
-        error = "Can't start " + owned[0] + ": " + std::strerror(rc) + ".";
+#if defined(__APPLE__)
+        const std::string advice = start_advice(System::MacOS, rc);
+#else
+        const std::string advice = start_advice(System::Linux, rc);
+#endif
+        error = "Can't start " + owned[0] + ": " + std::strerror(rc) + "." + (advice.empty() ? "" : " " + advice);
         return -1;
     }
     int status = 0;
@@ -98,7 +195,16 @@ int run_program(const std::filesystem::path& program, const std::vector<std::str
         }
     }
     if (WIFEXITED(status)) return WEXITSTATUS(status);
-    error = owned[0] + " ended by signal " + std::to_string(WIFSIGNALED(status) ? WTERMSIG(status) : 0) + ".";
+    const int signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+    error = owned[0] + " ended by signal " + std::to_string(signal) +
+            (signal == SIGKILL ?
+#if defined(__APPLE__)  // (a program whose signature no longer fits its file is ended so, with nothing said)
+                               " (macOS stopped it: memory ran out, and closing other programs helps, or the app was changed since it was "
+                               "downloaded: download it again)"
+#else
+                               " (the system stopped it: usually memory ran out; close other programs and try again)"
+#endif
+             : signal == SIGSEGV || signal == SIGABRT || signal == SIGBUS || signal == SIGILL ? " (it crashed)" : "") + ".";
     return -1;
 #endif
 }

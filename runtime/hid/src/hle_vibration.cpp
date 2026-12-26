@@ -50,6 +50,7 @@ struct Graph {
     std::vector<std::pair<uint32_t, VibrationValue>> sends;
     // Each player's two sides' last value (low and high amplitude), and what the host was last told.
     std::array<std::array<VibrationValue, 2>, kPlayers> sides{};
+    std::array<uint8_t, kPlayers> style{};  // the controller style those were for
     std::array<std::array<float, 2>, kPlayers> told{};
     // The host place each player's value went to (-1: none, rumble off or no controller).
     std::array<int, kPlayers> told_host = [] {
@@ -82,6 +83,9 @@ void vibrate(uint32_t handle, const VibrationValue& v) {
     const int player = player_of_slot(h.player);
     if (player < 0 || player >= kPlayers) return;
     auto& sides = g_graph.sides[size_t(player)];
+    // Held another way now (docked, undocked, one Joy-Con sideways): the side the new way doesn't have, or the game
+    // won't send for again, would keep its last value and the controller rumbling.
+    if (uint8_t& style = g_graph.style[size_t(player)]; style != h.style_index) style = uint8_t(h.style_index), sides = {};
     sides[h.device] = v;
     const float lo = std::max(motor_amplitude(sides[0].amplitude_low), motor_amplitude(sides[1].amplitude_low));
     const float hi = std::max(motor_amplitude(sides[0].amplitude_high), motor_amplitude(sides[1].amplitude_high));

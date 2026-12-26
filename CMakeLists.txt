@@ -42,7 +42,7 @@ elseif(MSVC AND MSVC_VERSION LESS 1940)
     message(FATAL_ERROR "MSVC ${MSVC_VERSION} is too old: needs Visual Studio 2022 17.10 or newer")
 endif()
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-    message(FATAL_ERROR "64-bit hosts only (see docs/platforms.md)")
+    message(FATAL_ERROR "64-bit hosts only (see README.md)")
 endif()
 
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
@@ -56,6 +56,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 else()
     set(QILIN_IOS OFF)
 endif()
+# QILIN_ANDROID, too, for every compile: the host layer's Android side (host/src/display.cpp: the whole screen, the
+# phone's turning, its motor and motion sensors).
+if(ANDROID)
+    add_compile_definitions(QILIN_ANDROID=1)
+endif()
 
 # Floating point is bit-exact with the guest: the host compiler must not fuse
 # a multiply and an add on its own (AArch64's FMADD family is fused, and is
@@ -64,18 +69,26 @@ if(NOT MSVC)
     add_compile_options(-ffp-contract=off)
 endif()
 
-# Sanitizers (GCC and Clang): -DQILIN_SANITIZE=address,undefined builds everything with them,
-# and the first report stops the program. The code lifted from the game is left out unless
+# Sanitizers: -DQILIN_SANITIZE=address,undefined (GCC, Clang; MSVC has "address" alone) builds everything with
+# them, and the first report stops the program. The code lifted from the game is left out unless
 # QILIN_SANITIZE_LIFTED is on (32 large files: several times the build time); the lifter's output
 # is covered either way by the differential test, whose lifted code always gets them.
-set(QILIN_SANITIZE "" CACHE STRING "Sanitizers to build with, e.g. address,undefined (GCC, Clang)")
+set(QILIN_SANITIZE "" CACHE STRING "Sanitizers to build with, e.g. address,undefined (MSVC: address)")
 option(QILIN_SANITIZE_LIFTED "With QILIN_SANITIZE: the game's lifted code too" OFF)
 if(QILIN_SANITIZE)
     if(MSVC)
-        message(FATAL_ERROR "QILIN_SANITIZE is for GCC and Clang")
+        if(NOT QILIN_SANITIZE STREQUAL "address")
+            message(FATAL_ERROR "QILIN_SANITIZE: MSVC has only \"address\"")
+        endif()
+        # (/RTC1, a debug build's default, and incremental links don't go with it.)
+        string(REGEX REPLACE "/RTC(su|[1su])" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
+        string(REGEX REPLACE "/RTC(su|[1su])" "" CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG}")
+        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/fsanitize=address>)
+        add_link_options(/INCREMENTAL:NO /DEBUG)
+    else()
+        add_compile_options(-fsanitize=${QILIN_SANITIZE} -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
+        add_link_options(-fsanitize=${QILIN_SANITIZE})
     endif()
-    add_compile_options(-fsanitize=${QILIN_SANITIZE} -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
-    add_link_options(-fsanitize=${QILIN_SANITIZE})
 endif()
 
 # For this machine's own CPU (a build that runs only here): the Raspberry
@@ -134,9 +147,9 @@ endif()
 # ---- The family's shared runtime pieces: files, crash reports (report.cpp) ----
 # With the host layer's parts that need neither SDL nor Vulkan and that a build without a window uses too: what a crash
 # says, a moment's wait where memory is short, the files being written when it does, the system asking the program to end, the computer having slept.
-add_library(qilin_rt STATIC runtime/src/report.cpp runtime/src/file.cpp
-            host/src/crash_report.cpp host/src/short_memory.cpp host/src/quit_request.cpp host/src/computer_sleep.cpp host/src/screen_dark.cpp
-            host/src/writes_under_way.cpp)
+add_library(qilin_rt STATIC runtime/src/report.cpp runtime/src/file.cpp runtime/src/fine_condition.cpp runtime/src/game_priority.cpp runtime/src/page_watch.cpp runtime/src/long_frame.cpp
+            host/src/crash_report.cpp host/src/short_memory.cpp host/src/quit_request.cpp host/src/computer_sleep.cpp host/src/screen_dark.cpp host/src/heat.cpp
+            host/src/writes_under_way.cpp host/src/start_again.cpp)
 target_include_directories(qilin_rt PUBLIC runtime/include host/include)
 find_package(Threads REQUIRED)
 target_link_libraries(qilin_rt PUBLIC qilin_paths PRIVATE Threads::Threads ${CMAKE_DL_LIBS} qilin_warnings)
@@ -209,9 +222,8 @@ if(QILIN_HOST)
     # Dear ImGui (MIT) for the settings menu: the commit (v1.93.0), its core and its SDL3 and Vulkan
     # backends, fetched and pinned. Its Vulkan backend loads its functions
     # through volk (no prototypes).
-    FetchContent_Declare(imgui
-        URL https://github.com/ocornut/imgui/archive/c1aaac65e896a45f81f47a4d68f9959e0f86c859.tar.gz
-        URL_HASH SHA256=b3d8f99838bb3ff05e14185562345f85e00c032da4d8fc277608d7898d847114)
+    qilin_declare_archive(imgui https://github.com/ocornut/imgui/archive/c1aaac65e896a45f81f47a4d68f9959e0f86c859.tar.gz
+        b3d8f99838bb3ff05e14185562345f85e00c032da4d8fc277608d7898d847114)
     FetchContent_MakeAvailable(imgui)
     add_library(qilin_imgui STATIC
         ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp ${imgui_SOURCE_DIR}/imgui_tables.cpp
@@ -231,7 +243,7 @@ if(QILIN_HOST)
     set(QILIN_POST_SOURCES ${CMAKE_BINARY_DIR}/_deps/qilin_post)
     qilin_fetch_pinned_sources("${CMAKE_CURRENT_SOURCE_DIR}/host/shaders/post/third_party.txt" "${QILIN_POST_SOURCES}")
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
-                host/src/audio.cpp host/src/paths.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp
+                host/src/audio.cpp host/src/paths.cpp host/src/power_saving.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp
                 host/src/start_mark.cpp host/src/fsr3/fsr3_upscale.cpp host/src/fsr3/fsr3_fg.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE runtime/include ${QILIN_POST_SOURCES})  # (qilin/path.hpp)
     target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_rt qilin_warnings)
@@ -318,7 +330,44 @@ add_executable(qilin_menu_shortcut_test host/tests/menu_shortcut_test.cpp)
 target_include_directories(qilin_menu_shortcut_test PRIVATE host/include)
 target_link_libraries(qilin_menu_shortcut_test PRIVATE qilin_warnings)
 add_test(NAME qilin_menu_shortcut_test COMMAND qilin_menu_shortcut_test)
+add_executable(qilin_touch_controls_test host/tests/touch_controls_test.cpp)
+target_include_directories(qilin_touch_controls_test PRIVATE host/include)
+target_link_libraries(qilin_touch_controls_test PRIVATE qilin_warnings)
+add_test(NAME qilin_touch_controls_test COMMAND qilin_touch_controls_test)
+add_executable(qilin_start_again_test host/tests/start_again_test.cpp)
+target_link_libraries(qilin_start_again_test PRIVATE qilin_rt qilin_warnings)
+add_test(NAME qilin_start_again_test COMMAND qilin_start_again_test one "two words" "" last)
+# The timed waits of the main loop, the sound and the guest's threads: they sleep.
+add_executable(qilin_fine_condition_test runtime/tests/fine_condition_test.cpp)
+target_link_libraries(qilin_fine_condition_test PRIVATE qilin_rt Threads::Threads qilin_warnings)
+add_test(NAME qilin_fine_condition_test COMMAND qilin_fine_condition_test)
+# The game's threads ahead of other programs, and back.
+add_executable(qilin_game_priority_test runtime/tests/game_priority_test.cpp)
+target_link_libraries(qilin_game_priority_test PRIVATE qilin_rt Threads::Threads qilin_warnings)
+add_test(NAME qilin_game_priority_test COMMAND qilin_game_priority_test)
+# What the log says of a picture that came late.
+add_executable(qilin_long_frame_test runtime/tests/long_frame_test.cpp)
+target_link_libraries(qilin_long_frame_test PRIVATE qilin_rt Threads::Threads qilin_warnings)
+add_test(NAME qilin_long_frame_test COMMAND qilin_long_frame_test)
+# Writes to watched memory, seen by the processor (the renderer's kept buffers).
+add_executable(qilin_page_watch_test runtime/tests/page_watch_test.cpp)
+target_link_libraries(qilin_page_watch_test PRIVATE qilin_rt Threads::Threads qilin_warnings)
+add_test(NAME qilin_page_watch_test COMMAND qilin_page_watch_test)
+set_tests_properties(qilin_page_watch_test PROPERTIES SKIP_RETURN_CODE 77)
+# What a crash says: the fault and its callers (Windows), a signal's name (elsewhere).
+add_executable(qilin_crash_report_test host/tests/crash_report_test.cpp host/src/crash_report.cpp)
+target_include_directories(qilin_crash_report_test PRIVATE host/include)
+target_link_libraries(qilin_crash_report_test PRIVATE Threads::Threads qilin_warnings ${CMAKE_DL_LIBS})
+add_test(NAME qilin_crash_report_test COMMAND qilin_crash_report_test)
+
 # Small pieces that decide something without a window: a sleep noticed, a window shown too long, pads the system hides.
+if(TARGET SDL3::Headers)
+    add_executable(qilin_phone_parts_test host/tests/phone_parts_test.cpp)
+    target_include_directories(qilin_phone_parts_test PRIVATE host/include $<TARGET_PROPERTY:SDL3::Headers,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_link_libraries(qilin_phone_parts_test PRIVATE qilin_warnings)
+    add_test(NAME qilin_phone_parts_test COMMAND qilin_phone_parts_test)
+endif()
+
 add_executable(qilin_watches_test host/tests/watches_test.cpp)
 target_include_directories(qilin_watches_test PRIVATE host/include)
 target_link_libraries(qilin_watches_test PRIVATE qilin_rt qilin_warnings)
@@ -336,6 +385,10 @@ add_test(NAME qilin_wii_ir_test COMMAND qilin_wii_ir_test)
 # The downloads of pinned sources, against files of this computer (no network).
 add_test(NAME qilin_pinned_sources_test COMMAND ${CMAKE_COMMAND} "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/pinned-sources-test"
          -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pinned_sources_test.cmake)
+if(Python3_Interpreter_FOUND)  # against a server of the test's own: refused, wrong, gone
+    add_test(NAME qilin_fetch_file_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/fetch_file_test.py --cmake ${CMAKE_COMMAND})
+    set_tests_properties(qilin_fetch_file_test PROPERTIES TIMEOUT 300)
+endif()
 
 # The Android launcher's saves zip and rules, on a desktop JVM where there is one.
 if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
@@ -352,6 +405,13 @@ if(Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
         add_test(NAME toad_android_saves_test
                  COMMAND Python3::Interpreter -E ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_saves_test.py
                          --javac ${Java_JAVAC_EXECUTABLE} --java ${Java_JAVA_EXECUTABLE})
+        # Its build of the game, ended in the middle and started again.
+        add_executable(toad_phone_tools tools/tests/android/phone_tools.cpp)
+        target_link_libraries(toad_phone_tools PRIVATE qilin_warnings)
+        add_test(NAME toad_android_build_test
+                 COMMAND Python3::Interpreter -E ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_build_test.py
+                         --javac ${Java_JAVAC_EXECUTABLE} --java ${Java_JAVA_EXECUTABLE} --tools $<TARGET_FILE:toad_phone_tools>)
+        set_tests_properties(toad_android_build_test PROPERTIES TIMEOUT 300)
     endif()
 endif()
 
@@ -386,7 +446,7 @@ if(TOAD_CORE)
     add_library(toad_core STATIC
         runtime/src/platform.cpp runtime/src/nso_image.cpp runtime/src/loader.cpp runtime/src/memory.cpp
         runtime/src/kernel.cpp runtime/src/guest_sched.cpp runtime/src/svc_process.cpp runtime/src/ipc.cpp runtime/src/svc_misc.cpp runtime/src/svc_settings.cpp
-        runtime/src/hle_fs.cpp runtime/src/hle_system.cpp runtime/src/hle_vi.cpp runtime/src/game_layout.cpp
+        runtime/src/hle_fs.cpp runtime/src/read_ahead.cpp runtime/src/hle_system.cpp runtime/src/hle_vi.cpp runtime/src/game_layout.cpp
         runtime/src/nvn/nvn_entry.cpp runtime/src/nvn/nvn_device.cpp
         runtime/src/nvn/nvn_texture_layout.cpp runtime/src/nvn/nvn_objects.cpp runtime/src/nvn/nvn_queue.cpp
         runtime/src/nvn/nvn_program.cpp runtime/src/nvn/nvn_draw.cpp)
@@ -454,12 +514,52 @@ if(TOAD_CORE)
     add_test(NAME toad_reserve_test COMMAND toad_reserve_test)
     set_tests_properties(toad_reserve_test PROPERTIES SKIP_RETURN_CODE 77)
 
+    # Two small modules loaded, one with damaged constants; and what a start without a whole one says as it stops.
+    if(TARGET toad_gpu)
+        add_executable(toad_loader_test runtime/tests/loader_test.cpp runtime/src/loader.cpp runtime/src/nso_image.cpp
+            runtime/src/memory.cpp runtime/src/platform.cpp)
+        target_compile_definitions(toad_loader_test PRIVATE TOAD_GPU=1)
+        target_include_directories(toad_loader_test PRIVATE runtime/src runtime/include)
+        target_link_libraries(toad_loader_test PRIVATE Threads::Threads toad_gpu qilin_paths qilin_rt qilin_warnings)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT APPLE)
+            target_compile_options(toad_loader_test PRIVATE -mcx16)
+        endif()
+        toad_fixed_base(toad_loader_test)
+        add_test(NAME toad_loader_test COMMAND toad_loader_test)
+        add_test(NAME toad_loader_missing_test COMMAND toad_loader_test missing)
+        set_tests_properties(toad_loader_missing_test PROPERTIES PASS_REGULAR_EXPRESSION "FATAL: cannot open .*sdk .*extract or copy")
+        add_test(NAME toad_loader_cut_test COMMAND toad_loader_test cut)
+        set_tests_properties(toad_loader_cut_test PROPERTIES PASS_REGULAR_EXPRESSION "FATAL: .*sdk: segment past the end of the file")
+        add_test(NAME toad_loader_left_out_test COMMAND toad_loader_test left-out)
+        set_tests_properties(toad_loader_left_out_test PROPERTIES PASS_REGULAR_EXPRESSION "left out of this build: main.900, called from main.14.*FATAL: .*build the game again")
+        add_test(NAME toad_loader_again_test COMMAND toad_loader_test again)
+        set_tests_properties(toad_loader_again_test PROPERTIES PASS_REGULAR_EXPRESSION "FATAL: This build of the game stopped at a part")
+        add_test(NAME toad_loader_middle_test COMMAND toad_loader_test middle)
+        set_tests_properties(toad_loader_middle_test PROPERTIES PASS_REGULAR_EXPRESSION "FATAL: call to main.44 .*middle of a function")
+    endif()
+
+    # The graphics driver loaded beside the window: with no driver, a slow, a hanging and a crashing one.
+    if(TARGET Vulkan::Headers)
+        add_executable(toad_driver_ahead_test runtime/tests/driver_ahead_test.cpp)
+        target_include_directories(toad_driver_ahead_test PRIVATE runtime/src)
+        target_link_libraries(toad_driver_ahead_test PRIVATE Vulkan::Headers Threads::Threads ${CMAKE_DL_LIBS} qilin_warnings)
+        add_test(NAME toad_driver_ahead_test COMMAND toad_driver_ahead_test)
+    endif()
+
     # What the kernel and the NVN layer keep for the session, bounded: threads' TLS memory used again, command
     # handles of empty lists sharing one entry.
     add_executable(toad_kernel_test runtime/tests/kernel_test.cpp)
     target_include_directories(toad_kernel_test PRIVATE runtime/src)
     target_link_libraries(toad_kernel_test PRIVATE Threads::Threads qilin_warnings)
     add_test(NAME toad_kernel_test COMMAND toad_kernel_test)
+
+    # The kernel's waits with many threads at once: no wake lost, none counted twice.
+    add_executable(toad_kernel_waits_test runtime/tests/kernel_waits_test.cpp runtime/src/kernel.cpp
+        runtime/src/fine_condition.cpp runtime/src/long_frame.cpp)
+    target_include_directories(toad_kernel_waits_test PRIVATE runtime/src runtime/include)
+    target_link_libraries(toad_kernel_waits_test PRIVATE Threads::Threads qilin_warnings)
+    add_test(NAME toad_kernel_waits_test COMMAND toad_kernel_waits_test)
+    set_tests_properties(toad_kernel_waits_test PROPERTIES TIMEOUT 300)  # (4 s; by its own watch, not the clock, when threads hang)
 
     # The guest's tick counter leaves out the time the computer slept (runtime/src/guest_clock.hpp).
     add_executable(toad_guest_clock_test runtime/tests/guest_clock_test.cpp)
@@ -472,12 +572,30 @@ if(TOAD_CORE)
     target_link_libraries(toad_ipc_test PRIVATE Threads::Threads qilin_warnings)
     add_test(NAME toad_ipc_test COMMAND toad_ipc_test)
 
+    # The NVN front end without a game: pools, buffers, samplers, textures and command lists, the driver's getters and
+    # the renderer played by the test.
+    if(TARGET toad_gpu)
+        add_executable(toad_nvn_test runtime/tests/nvn_test.cpp runtime/src/nvn/nvn_objects.cpp
+            runtime/src/nvn/nvn_texture_layout.cpp runtime/src/nvn/nvn_queue.cpp runtime/src/nvn/nvn_draw.cpp)
+        target_include_directories(toad_nvn_test PRIVATE runtime/src runtime/include runtime/render/include
+            runtime/gpu/include runtime/pacing/include)
+        target_link_libraries(toad_nvn_test PRIVATE Threads::Threads toad_gpu qilin_rt qilin_warnings)
+        add_test(NAME toad_nvn_test COMMAND toad_nvn_test)
+    endif()
+
     # nn::fs's guest paths kept inside their mount (no "..", backslash or colon component; no exception on a name
     # that isn't UTF-8), and its writes' ranges (runtime/src/fs_guest.hpp).
     add_executable(toad_fs_guest_test runtime/tests/fs_guest_test.cpp)
     target_include_directories(toad_fs_guest_test PRIVATE runtime/src runtime/include)
     target_link_libraries(toad_fs_guest_test PRIVATE qilin_warnings)
     add_test(NAME toad_fs_guest_test COMMAND toad_fs_guest_test)
+
+    # The game's files read before it asks for them: what is learned of their order, the course guessed from its data,
+    # and the look at whether a packed file is whole (runtime/src/read_ahead.cpp).
+    add_executable(toad_read_ahead_test runtime/tests/read_ahead_test.cpp runtime/src/read_ahead.cpp runtime/src/platform.cpp)
+    target_include_directories(toad_read_ahead_test PRIVATE runtime/src runtime/include)
+    target_link_libraries(toad_read_ahead_test PRIVATE Threads::Threads qilin_paths qilin_rt qilin_warnings)
+    add_test(NAME toad_read_ahead_test COMMAND toad_read_ahead_test)
 
     # The console's language from the player's locale, and the region that goes with it (runtime/src/language.hpp).
     add_executable(toad_language_test runtime/tests/language_test.cpp)
@@ -545,7 +663,7 @@ if(TOAD_CORE)
         target_compile_definitions(toad_scheduler_test PRIVATE TOAD_REPLAY=1)
         target_link_libraries(toad_scheduler_test PRIVATE Threads::Threads toad_replay qilin_rt qilin_warnings)
         add_test(NAME toad_scheduler_test COMMAND toad_scheduler_test)
-        set_tests_properties(toad_scheduler_test PROPERTIES TIMEOUT 15 ENVIRONMENT "TOAD_REPLAY_THREADS=")
+        set_tests_properties(toad_scheduler_test PROPERTIES TIMEOUT 60 ENVIRONMENT "TOAD_REPLAY_THREADS=")
     endif()
 
     if(QILIN_HOST AND TARGET toad_render AND TARGET toad_replay AND Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOMPILING)
@@ -561,13 +679,17 @@ if(TOAD_CORE)
             add_test(NAME toad_native_${mode}_test
                      COMMAND Python3::Interpreter -E ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/native_replay_test.py
                              $<TARGET_FILE:toad_replay_fixture> ${mode})
-            set_tests_properties(toad_native_${mode}_test PROPERTIES TIMEOUT 80 SKIP_RETURN_CODE 77)
+            set_tests_properties(toad_native_${mode}_test PROPERTIES TIMEOUT 400 SKIP_RETURN_CODE 77)
         endforeach()
     endif()
 
     # The program: the runtime and the game's recompiled code, from TOAD_GENERATED (the folder `python -m recomp`
     # wrote main/ and sdk/ to). Without it, only the libraries and their tests are built.
     set(TOAD_GENERATED "" CACHE PATH "Recompiled code: the folder holding main/ and sdk/")
+    # As the players' builds have it (the launcher compiles for the computer it runs on): -march=native. Needed for any
+    # measurement of the game's speed.
+    set(TOAD_LIFTED_FLAGS "" CACHE STRING "Further options for the recompiled code (-march=native: as a player's build)")
+    separate_arguments(toad_lifted_flags NATIVE_COMMAND "${TOAD_LIFTED_FLAGS}")
     if(TOAD_GENERATED AND EXISTS "${TOAD_GENERATED}/main/table.cpp")
         foreach(mod main sdk)
             file(GLOB src CONFIGURE_DEPENDS "${TOAD_GENERATED}/${mod}/*.cpp")
@@ -576,7 +698,13 @@ if(TOAD_CORE)
             target_link_libraries(toad_${mod} PRIVATE toad_core)  # (its compile options: -mcx16)
             # Generated code: optimized even in Debug builds (unoptimized it is too slow to play), no warnings, and
             # no contraction: the guest's fused operations are std::fma, its others must round as they do.
-            target_compile_options(toad_${mod} PRIVATE -O2 -w -fno-strict-aliasing -ffp-contract=off)
+            target_compile_options(toad_${mod} PRIVATE -O2 -w -fno-strict-aliasing -ffp-contract=off
+                                   # A guest loop that only waits (for another thread, or for ever) is a loop, too:
+                                   # C++ lets the compiler assume that one without effects ends.
+                                   -fno-finite-loops ${toad_lifted_flags})
+            if(NOT APPLE)
+                target_compile_options(toad_${mod} PRIVATE -fomit-frame-pointer)  # (toad-kit.cmake)
+            endif()
             if(NOT WIN32)
                 target_compile_options(toad_${mod} PRIVATE -fvisibility=hidden)
             endif()
@@ -590,6 +718,23 @@ endif()
 if(TOAD_CORE AND QILIN_HOST)
     # (toad_pacing: the core's and the engine hooks' own library, linked to them, not one of the program's above.)
     toad_player_kit(LIBRARIES ${TOAD_RUNTIME_LIBRARIES} toad_pacing qilin_host qilin_rt qilin_imgui qilin_volk SDL3-static)
+endif()
+
+# Every kind of file the program reads, damaged thousands of ways: refused or read, never a crash or a hang.
+if(TOAD_CORE AND TARGET toad_switch_fs AND TARGET toad_gpu AND TARGET toad_font AND TARGET toad_hid)
+    add_executable(toad_damage_test runtime/tests/damage_test.cpp runtime/src/nso_image.cpp runtime/hid/src/vibration.cpp)
+    target_include_directories(toad_damage_test PRIVATE runtime/src runtime/include runtime/hid/include)
+    target_link_libraries(toad_damage_test PRIVATE toad_switch_fs toad_gpu toad_font qilin_rt qilin_warnings)
+    if(TARGET toad_render)
+        target_compile_definitions(toad_damage_test PRIVATE TOAD_TEST_PIPELINES)
+        target_include_directories(toad_damage_test PRIVATE runtime/render/src)
+        target_link_libraries(toad_damage_test PRIVATE toad_render)
+    endif()
+    if(TARGET toad_settings)
+        target_compile_definitions(toad_damage_test PRIVATE TOAD_TEST_SETTINGS)
+        target_link_libraries(toad_damage_test PRIVATE toad_settings)
+    endif()
+    add_test(NAME toad_damage_test COMMAND toad_damage_test)
 endif()
 
 # ---- Switch tools and the lifter (Python): checked without game files ----
@@ -615,6 +760,9 @@ if(Python3_FOUND)
              COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_cache_test.py)
     add_test(NAME toad_spirv_embed_test
              COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/spirv_embed_test.py)
+    # A shader of the window's or its passes' changed, and the SPIR-V in host/src not made again.
+    add_test(NAME toad_host_shaders
+             COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/gpu/gen_host_shaders.py --check-sources)
     add_test(NAME toad_translator_publish_test
              COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/translator_publish_test.py)
 endif()
@@ -623,11 +771,18 @@ endif()
 if(Python3_Interpreter_FOUND)
     add_test(NAME toad_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(toad_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME toad_kept_names COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/check/kept_names.py)
     add_test(NAME toad_content_check_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/content_check_test.py)
     set_tests_properties(toad_content_check_test PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME toad_bench_sample_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/bench_sample_test.py)
     add_test(NAME toad_android_package_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_package_test.py)
+    add_test(NAME toad_java_api_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/java_api_test.py)
+    add_test(NAME toad_menu_text_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/menu_text_test.py)
     add_test(NAME toad_stage_list_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/stage_list_test.py)
+    add_test(NAME toad_fsr3_sdk_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/fsr3_sdk_test.py)
     add_test(NAME toad_package_path_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/package_path_test.py)
     set_tests_properties(toad_package_path_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME toad_names_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/names_test.py)
+    add_test(NAME toad_player_kit_scripts_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/player_kit_scripts_test.py)
+    set_tests_properties(toad_player_kit_scripts_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()

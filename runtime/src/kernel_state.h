@@ -20,7 +20,6 @@ extern std::atomic<uint64_t> g_next_thread_id;
 extern std::atomic<uint64_t> g_heap_size;
 
 
-extern thread_local KThread* t_self;
 
 extern std::mutex g_all_lock;  // every thread ever created, for the hang report
 extern std::vector<std::weak_ptr<KThread>> g_all;

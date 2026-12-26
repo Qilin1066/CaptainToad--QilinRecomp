@@ -64,7 +64,8 @@ struct DynamicValues {
     uint32_t bias_enable = 0, discard = 0, restart = 0;
     uint32_t bias_unorm = 0;  // the constant in forced UNORM steps (DepthBiasUnits; only with DynamicCaps::bias_unorm)
 
-    // DynamicCaps' (recorded only with them).
+    // DynamicCaps' (recorded only with them). From color_count on, all come from the pipeline's key and the vertex
+    // streams: apply compares them at once.
     struct Blend {
         uint32_t enable = 0;
         uint32_t src_rgb = 0, dst_rgb = 0, op_rgb = 0, src_a = 0, dst_a = 0, op_a = 0;  // VkColorBlendEquationEXT's
@@ -90,13 +91,16 @@ public:
     const DynamicCaps& caps() const { return caps_; }
     void invalidate() { valid_ = false; }
     // Records what differs from the last call's values (all of it after invalidate()). Returns the commands recorded.
-    uint32_t apply(VkCommandBuffer cmd, const DynamicValues& v);
+    // `key`: a number of the caller's for the values from color_count on, never given to others (0: none): the same one
+    // again and they aren't compared.
+    uint32_t apply(VkCommandBuffer cmd, const DynamicValues& v, uint64_t key = 0);
     uint32_t commands() const { return caps_.commands(); }  // a full set
     static constexpr uint32_t kCommands = 24;               // a full set of Vulkan 1.3's
 
 private:
     DynamicCaps caps_;
     bool valid_ = false;
+    uint64_t last_key_ = 0;
     DynamicValues last_{};
 };
 

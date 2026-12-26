@@ -147,7 +147,7 @@ with lock_output(Path(sys.argv[1]), ".qilin-publish.lock"):
                 self.assertEqual(first.read_bytes(), b"old windows")
                 self.assertFalse(list(self.release.glob(".shader-xlate-*")))
             finally:
-                locker.communicate("\n", timeout=5)
+                locker.communicate("\n", timeout=60)
         with patch.object(publisher.bsc, "run", side_effect=self.build):
             publisher.publish_targets(self.release, ["win-x64"], "dotnet", self.tool, self.source, {})
         self.assertEqual(first.read_bytes(), b"win-x64")

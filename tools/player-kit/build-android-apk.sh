@@ -92,10 +92,11 @@ build_apk() {
     cp "$python_tools/python-android/prefix/lib/python3.14/LICENSE.txt" "$lic/Python/LICENSE.txt"
     cat > "$lic/Python/ABOUT.txt" <<'EOF'
 The APK's Python is CPython 3.14.11's Android release from python.org,
-unchanged but for the parts left out (the tests, IDLE, tkinter, ensurepip).
+unchanged but for the parts left out (the tests, IDLE, tkinter, ensurepip,
+SQLite and other modules the build has no use for).
 CPython is under the Python Software Foundation License: LICENSE.txt, which
 also lists the software CPython incorporates. It comes with OpenSSL
-(Apache-2.0) and SQLite (public domain). It runs the lifter and nothing else.
+(Apache-2.0). It runs the lifter and nothing else.
 EOF
     cp "$python_tools/capstone-5.0.7/LICENSE.TXT" "$lic/capstone/LICENSE.txt"
     cp "$python_tools/lz4-4.4.5/LICENSE" "$lic/python-lz4/LICENSE.txt"
@@ -133,7 +134,8 @@ build_apk x86_64 "$DEVICE_ZIG_X86_64" assembleDebug
 selftest=$stage/project-x86_64/app/build/outputs/apk/debug/app-debug.apk
 # (As merged: a library's own manifest can bring permissions along.)
 asked=$("$build_tools/aapt2" dump permissions "$release" | tr -d '\r' | sed -n "s/^uses-permission: name='\(android\.permission\.\)\{0,1\}\(.*\)'\$/\2/p" | LC_ALL=C sort | tr '\n' ' ')
-[ "$asked" = "FOREGROUND_SERVICE FOREGROUND_SERVICE_DATA_SYNC POST_NOTIFICATIONS VIBRATE WAKE_LOCK " ] || { echo "the APK asks for other permissions than its manifest's: $asked" >&2; exit 1; }
+wanted=$(tr -d '\r' < "$here/android/app/src/main/AndroidManifest.xml" | sed -n 's/.*<uses-permission android:name="\(android\.permission\.\)\{0,1\}\([^"]*\)".*/\2/p' | LC_ALL=C sort | tr '\n' ' ')
+[ -n "$wanted" ] && [ "$asked" = "$wanted" ] || { echo "the APK asks for other permissions than its manifest's ($wanted): $asked" >&2; exit 1; }
 "$build_tools/zipalign" -c -P 16 4 "$release"
 "$build_tools/zipalign" -c -P 16 4 "$selftest"
 if [ -n "${QILIN_KEYSTORE:-}" ]; then

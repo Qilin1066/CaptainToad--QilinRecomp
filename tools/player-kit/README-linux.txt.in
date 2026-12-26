@@ -2,8 +2,10 @@
 ======================================================================
 
 @IF DEVELOPMENT@
-Development build. Identifying and extracting your game files, and building
-the game from them, are under test; the game itself is still in bring-up.
+An early version of @TITLE@ (@STUDIO@), recompiled to
+run natively: the game's own code translated into C++, compiled for your
+computer and drawn with Vulkan 1.3. It isn't finished: some things don't work
+as they do on the Switch yet. What each version adds is on the release's page.
 @ELSE@
 @TITLE@ (@STUDIO@), recompiled to run natively: the game's own code
 translated into C++ and compiled for your computer, drawn with Vulkan.
@@ -12,7 +14,8 @@ translated into C++ and compiled for your computer, drawn with Vulkan.
 No game data and no keys are included. You need:
 - your own copy of @RELEASE@,
   as NSP files dumped from your Nintendo Switch (the game, the update and,
-  if you have it, the add-on content);
+  if you have it, the add-on content), or the game as a cartridge image
+  (XCI) beside its update;
 - your own console's keys: prod.keys, and title.keys for eShop copies,
   dumped from the same console.
 Put the NSP files in one folder, with prod.keys and title.keys in it or in a
@@ -26,18 +29,13 @@ update's main, sdk, ...) with romfs beside it (the update's RomFS applied
 over the game's), and any add-on content in aoc/<title ID>.
 
 
-@IF DEVELOPMENT@
-Development launcher
---------------------
-@ELSE@
 Playing
 -------
-@END@
 1. Unpack the download anywhere (tar xzf, or your file manager). Building
-   the game needs about 12 GB free.
+   the game needs about 6 GB free; once it is built, it takes about 3 GB.
 2. Open the folder and double-click "Play @TITLE@" (or run it from a
    terminal: ./"Play @TITLE@").
-3. Click "Choose your game files" and pick the folder described above, or
+3. Click "Choose your game folder" and pick the folder described above, or
    drag it onto the window. It tells you straight away if something is
    missing: the update, the keys, or another version.
 4. Wait for the first build: the game is extracted, its code recompiled and
@@ -48,21 +46,32 @@ Playing
    applications menu" adds Play @TITLE@ to your desktop's menu.
 
 After that, the launcher remembers your folder, and Play starts the game
-straight away. After an update it builds the game again first, recompiling
-only what changed.
+straight away.
 
 The game's output is in work/run.log and work/run-errors.log, and the
 build's in work/build.log. Send them when reporting a problem.
+What the messages mean and what helps:
+https://github.com/@REPO@/blob/main/docs/troubleshooting.md
 
 Needs: 64-bit Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12,
 Fedora 36, SteamOS 3 and their like), x86-64 or ARM64, 8 GB of memory (16
 recommended), X11 or Wayland, and a Vulkan 1.3 driver (Mesa 23 or newer,
 or NVIDIA's).
 
+Nothing happens when you open Play @TITLE@: run "If nothing opens.sh"
+beside it. It says why, an older system for one.
+
 Unpack it on a Linux drive: a USB stick or SD card formatted as FAT doesn't
 keep which files are programs, and "Play @TITLE@" won't start from one.
 (Unpacked by a file manager that lost it: in a terminal, in the folder,
 chmod -R u+x .)
+
+Other drives that don't start programs: one mounted "noexec", and most NTFS
+and exFAT ones. On NixOS, start the launcher in steam-run or with nix-ld.
+
+A graphics card that the game doesn't find though its driver is installed:
+your account may need the groups render and video
+(sudo usermod -aG render,video $USER, then log in again).
 
 A controller that isn't found at all: your distribution's steam-devices
 package (or steam itself) has the rules that let your account read it. Then
@@ -70,7 +79,7 @@ connect it again.
 
 
 Steam Deck
---------------------------
+----------
 Set it up once in desktop mode (Steam button, Power, Switch to Desktop):
 download the linux-x86_64 file, unpack it in your home folder or on an SD
 card the Deck itself has formatted, open Play @TITLE@ and build the game
@@ -78,6 +87,11 @@ there, plugged in. Then press "Add to Steam" (or in Steam: Games, Add a
 Non-Steam Game), and play from the game mode, under Non-Steam. If the
 buttons do nothing, choose the "Gamepad" layout in Steam's controller
 settings.
+
+The game draws 60 pictures a second. On a Deck whose screen runs at 90, or
+with a frame limit set, movement looks uneven: in the Quick Access menu (the
+... button), Performance, set the frame limit or refresh rate to 60.
+To type a player's name in the game mode, press Steam and X for the keyboard.
 
 
 Settings and saves
@@ -94,10 +108,24 @@ That moves build-cache, now and from then on, into a
 Your saves and settings stay where they are. The game itself is built in
 this folder (work), so unpack the download on the drive you want it on.
 
+Updating
+--------
+The launcher says when there is a newer version, and its Update button gets
+and installs it. Or by hand: close the launcher and unpack the
+new download over this folder.
+Your saves, settings and mods stay either way, and so does the extracted game.
+Play then builds the game again. If the new version translates the game's
+code differently, all of it is compiled anew, which takes as long as the
+first time; otherwise only what changed. The game built before stays until
+the new one is ready.
+Unpacked beside this folder instead, the new version extracts and builds the
+game again there, with the same saves. Delete the old folder once it plays.
+
 
 What's in here
 --------------
 Play @TITLE@        chooses your game files, builds the game (once) and starts it
+If nothing opens.sh says why Play @TITLE@ doesn't start
 kit/qilin          reads your NSP files with your keys (identify, extract)
                     and runs the lifter
 kit/lift, python

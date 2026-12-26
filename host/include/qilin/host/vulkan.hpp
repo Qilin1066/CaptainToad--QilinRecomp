@@ -23,11 +23,29 @@ namespace qilin::host {
 
 [[noreturn]] void die(const char* format, ...);
 void check(VkResult r, const char* what);  // dies with the call's name and the error, by name
+// The graphics device is gone (the driver stopped or reset the GPU), or can't be drawn on as it is: a call failed (no
+// memory, most of all), the GPU doesn't get done, the window's surface is lost for good. check() and give_up_drawing()
+// throw it on a thread that asked for it, and only there: whoever draws can make everything again on a new device
+// (Display::renew_device). Elsewhere they die.
+struct DeviceLost {
+    const char* call;  // the Vulkan call that said so
+    VkResult result = VK_ERROR_DEVICE_LOST;
+    std::string why{};  // give_up_drawing's text; empty: `call` and `result` say it
+};
+bool throw_lost(bool on);  // for the calling thread; what it was before
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::format(printf, 2, 3)]]
+#endif
+[[noreturn]] void give_up_drawing(const char* call, const char* format, ...);
+[[noreturn]] void die_of(const DeviceLost& lost);  // with the words it would have died with where nobody catches it
+std::string describe(const DeviceLost& lost);      // the same, for the log
+// (Tests.) The next queue_submit answers with `result`, without submitting.
+void lose_next_submit(VkResult result = VK_ERROR_DEVICE_LOST);
 const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unknown result"
 // Where die's message goes instead of only stderr: the program's own fatal
 // path (its log), which doesn't return. Unset, die writes to stderr and exits.
 void set_fatal_handler(void (*handler)(const char* message));
-// Where note's lines go (the program's log); unset, to stderr. One line, without its newline.
+// Where note's lines go (the program's log), one by one; unset, to stderr. No newline at the end.
 void set_log_handler(void (*handler)(const char* line));
 #if defined(__GNUC__) || defined(__clang__)
 [[gnu::format(printf, 1, 2)]]
@@ -36,7 +54,7 @@ void note(const char* format, ...);
 // Waits for a fence the program submitted, as vkWaitForFences with no time limit would, but a GPU that never finishes
 // is said: in the log after 5 s, and after 30 s the program stops with a message naming the wait (`what`) and what to
 // do (a hung driver, or a Vulkan layer of another program's that holds the queue), instead of a window that never
-// changes again. A device lost stops it at once, as check does.
+// changes again (or it is thrown as DeviceLost, as check does). A device lost ends it at once.
 void wait_fence(VkDevice device, VkFence fence, const char* what);
 // The same limits for a wait that is made in slices of its own: call with the whole seconds waited so far, once each.
 void fence_waited(unsigned seconds, const char* what);
@@ -100,6 +118,16 @@ struct Gpu {
     // Depth clamp instead of clipping at near and far (console shadow-map passes use it).
     bool depth_clamp = false;
     bool depth_bias_clamp = false;  // depthBiasClamp: a polygon offset clamp other than 0 is valid
+    bool load_none = false;  // VK_ATTACHMENT_LOAD_OP_NONE (VK_KHR/EXT_load_store_op_none; the store operation is Vulkan 1.3's)
+    // VK_KHR_dynamic_rendering_local_read: a shader may read its own pixel of the pass's targets (as input attachments, in the
+    // layout RENDERING_LOCAL_READ), and memory barriers may stand in a pass. QILIN_NO_LOCAL_READ=1: off.
+    bool local_read = false;
+    // Whether it draws in tiles, as a phone's does: what a pass loads and stores costs it more than what it draws. (Told by its
+    // not being a card of its own, nor the part of a processor by AMD, Intel or NVIDIA: those keep their targets in memory.)
+    bool draws_in_tiles() const {
+        const uint32_t maker = properties.vendorID;
+        return properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && maker != 0x1002 && maker != 0x8086 && maker != 0x10DE;
+    }
     // VK_EXT_depth_bias_control's forced UNORM representation: a polygon offset's constant counted in steps of 2^-24 on
     // a float depth attachment too (where the console's 24-bit depth falls back to D32_SFLOAT), instead of steps
     // that follow each primitive's depth exponent (half the console's below 0.5, a quarter below 0.25...).
@@ -243,6 +271,18 @@ struct Image {
 // (and an execution and memory dependency on all earlier work on the queue).
 void transition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
                 VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT);
+// Several of them in one barrier command, which stops the GPU once: those that nothing recorded in between asks for.
+class Transitions {
+public:
+    void add(VkImage image, VkImageLayout from, VkImageLayout to, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT);
+    void record(VkCommandBuffer cmd);  // and empty again; nothing where there are none
+    bool full() const { return count_ == kMost; }
+
+private:
+    static constexpr uint32_t kMost = 8;
+    VkImageMemoryBarrier2 barriers_[kMost];
+    uint32_t count_ = 0;
+};
 bool is_depth(VkFormat format);
 // A 4-byte-a-pixel colour image in TRANSFER_SRC_OPTIMAL layout, read back as
 // its bytes, row by row with no padding. Waits for the GPU:

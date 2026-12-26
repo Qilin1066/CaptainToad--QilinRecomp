@@ -64,7 +64,8 @@ struct Found {
                                         // found by its file alone, its index unreadable)
     std::string backup_label{};         // optional name of a local backup
     SaveIssue issue = SaveIssue::none;
-    std::string label() const;          // "Citron, user 8C18...C5E0, 2026-12-11 14:02"
+    // "Citron, user 8C18...C5E0, 2026-12-11 14:02"; `say` puts its words into another language (null: English).
+    std::string label(const char* (*say)(const char* text) = nullptr) const;
 };
 
 // Saves of this game, best first: known to be this game's, valid, most recently written.
@@ -114,15 +115,22 @@ struct Result {
 
 // Make another copy of the committed save while the game is closed.
 Result backup_current_save(const std::filesystem::path& data, std::string_view label = {});
+// The same while the game runs: the committed save alone, its working copy left as it is. The caller keeps the game
+// from committing meanwhile (runtime/src's fs_backup_save).
+Result backup_save_in_use(const std::filesystem::path& data, std::string_view label = {});
 // At a start, before the game runs: a copy of the committed save, where it isn't the newest backup's already, as a
-// local backup labelled "auto" the import menu offers. The newest `keep` of those stay; other backups are never
+// local backup labelled "auto" the import menu offers. The newest `keep` of those stay, and the last one of each of the
+// `older_days` days of play before them; other backups are never
 // removed. Nothing to do (no save yet, or no change) is ok, with no message.
 inline constexpr size_t kStartBackups = 10;
-Result keep_start_backup(const std::filesystem::path& data, size_t keep = kStartBackups);
+Result keep_start_backup(const std::filesystem::path& data, size_t keep = kStartBackups, size_t older_days = 7);
 // Copy the validated committed save to a new file. The caller holds the data folder lock.
 Result export_current_save(const std::filesystem::path& data, const std::filesystem::path& destination);
 std::vector<std::filesystem::path> list_save_backups(const std::filesystem::path& data, std::error_code& error);
 std::vector<Found> find_save_backups(const std::filesystem::path& data, std::error_code& error);
+
+// When the save in the data folder was last written ("2026-12-11 14:02", the computer's time); empty: there is none.
+std::string current_save_time(const std::filesystem::path& data);
 
 // Imports a complete copy through the save recovery protocol. An existing save is backed up to
 // <data>/save-backup-<time> before publication. Only while the game isn't running.

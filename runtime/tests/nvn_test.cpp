@@ -1,0 +1,652 @@
+// The NVN front end (runtime/src/nvn) without a game: the test plays the SDK driver's part (the builders' getters) and
+// the renderer's (what is submitted is kept). Memory pools and buffers by address, samplers and textures made again,
+// command lists that call others, longer than the room made for them, or with nothing but counter reports.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <nx/pacing/pacing.hpp>
+#include <nx/render/render.hpp>
+
+#include "guest_sched.h"
+#include "kernel.h"
+#include "nvn/command_buffer.hpp"
+#include "nvn/gpu_addresses.hpp"
+#include "nvn/nvn.hpp"
+#include "nvn/objects.hpp"
+
+namespace {
+
+int g_failed = 0;
+void check(bool ok, const char* what) {
+    if (!ok) std::printf("nvn_test: FAILED: %s\n", what), ++g_failed;
+}
+
+std::map<std::string, nx::HleFn, std::less<>>& functions() {
+    static std::map<std::string, nx::HleFn, std::less<>> map;
+    return map;
+}
+
+// The driver's builders and states, as the test fills them (the runtime only reads them through the getters).
+struct PoolBuilder {
+    uint64_t memory = 0, size = 0;
+    uint32_t flags = 0;
+};
+struct BufferBuilder {
+    uint64_t pool = 0, offset = 0, size = 0;
+};
+struct SamplerBuilder {  // (0x60 bytes, as NVN's)
+    uint32_t min = 1, mag = 1, wrap[3]{}, compare[2]{}, reduction = 0;
+    float lod[2]{0, 1000}, border[4]{}, bias = 0, anisotropy = 1;
+    uint32_t rest[8]{};
+};
+static_assert(sizeof(SamplerBuilder) == 0x60);
+struct TextureBuilder {  // (0x80 bytes, as NVN's)
+    uint64_t pool = 0, offset = 0;
+    uint32_t flags = 0, target = 1, width = 64, height = 64, depth = 1, levels = 1, format = 0x25, samples = 1, stride = 0;
+    uint32_t rest[19]{};
+};
+static_assert(sizeof(TextureBuilder) == 0x80);
+
+constexpr const char* kGetters[] = {
+    "", "nvnMemoryPoolBuilderGetMemory", "nvnMemoryPoolBuilderGetSize", "nvnMemoryPoolBuilderGetFlags",
+    "nvnBufferBuilderGetMemoryPool", "nvnBufferBuilderGetMemoryOffset", "nvnBufferBuilderGetSize",
+    "nvnSamplerBuilderGetMinMagFilter", "nvnSamplerBuilderGetWrapMode", "nvnSamplerBuilderGetLodClamp",
+    "nvnSamplerBuilderGetCompare", "nvnSamplerBuilderGetBorderColor", "nvnSamplerBuilderGetReductionFilter",
+    "nvnSamplerBuilderGetLodBias", "nvnSamplerBuilderGetMaxAnisotropy", "nvnTextureBuilderGetFormat",
+    "nvnTextureBuilderGetTarget", "nvnTextureBuilderGetWidth", "nvnTextureBuilderGetHeight", "nvnTextureBuilderGetDepth",
+    "nvnTextureBuilderGetLevels", "nvnTextureBuilderGetSamples", "nvnTextureBuilderGetStride", "nvnTextureBuilderGetFlags",
+    "nvnTextureBuilderGetMemoryPool", "nvnTextureBuilderGetMemoryOffset", "nvnVertexAttribStateGetFormat",
+    "nvnVertexAttribStateGetStreamIndex", "nvnVertexStreamStateGetStride", "nvnVertexStreamStateGetDivisor"};
+uint64_t g_asked = 0;  // calls into the driver
+
+std::vector<nx::render::TextureId> g_made, g_gone;  // textures the renderer heard of
+std::vector<nx::render::Command> g_drawn;           // the commands submitted, in order
+
+template <class T>
+void put(uint64_t at, T v) {
+    std::memcpy(reinterpret_cast<void*>(at), &v, sizeof v);
+}
+
+uint64_t call(const char* name, std::initializer_list<uint64_t> args) {
+    static thread_local nx::CPU cpu{};
+    const auto it = functions().find(std::string_view(name));
+    if (it == functions().end()) {
+        std::printf("nvn_test: no function %s\n", name);
+        std::exit(2);
+    }
+    std::fill(std::begin(cpu.x), std::end(cpu.x), 0);
+    size_t k = 0;
+    for (const uint64_t a : args) cpu.x[k++] = a;
+    it->second(cpu);
+    return cpu.x[0];
+}
+template <class T>
+uint64_t at(T& v) {
+    return reinterpret_cast<uint64_t>(&v);
+}
+
+}  // namespace
+
+// ---- what the NVN layer uses of the runtime ----------------------------------------------------------------------
+
+namespace nx {
+bool g_trace = false;
+std::atomic<uint64_t> g_frame{0};
+HleRegistrar::HleRegistrar(const char* name, HleFn fn) { functions()[name] = fn; }
+void log(const char*, ...) {}
+void fatal(const char* format, ...) {
+    va_list list;
+    va_start(list, format);
+    std::vprintf(format, list);
+    va_end(list);
+    std::exit(3);
+}
+uint64_t find_symbol(const char*) { return 0; }
+const LoadedModule* module_at(uint64_t) { return nullptr; }
+constinit thread_local KThread* t_self = nullptr;
+uint64_t system_tick() { return 1000; }
+uint64_t heap_size() { return 0; }
+KernelCounts kernel_counts() { return {}; }
+bool stub_report_enabled() { return false; }
+void stub_hit(const char*, std::string_view) {}
+const char* hle_current_name() { return ""; }
+namespace sched {
+bool on() { return false; }
+void presented(KThread&) {}
+}  // namespace sched
+namespace pacing {
+void set_present_interval(int) {}
+uint64_t schedule_present() { return 0; }
+void sleep_until(uint64_t) {}
+uint64_t next_start(uint64_t flip) { return flip; }
+uint64_t now_ns() { return 0; }
+}  // namespace pacing
+
+namespace nvn {
+uint64_t literal_proc(CPU&, const char* name) {
+    for (size_t k = 1; k < std::size(kGetters); ++k)
+        if (!std::strcmp(kGetters[k], name)) return k;
+    return 0;
+}
+uint64_t real_proc(CPU& c, const char* name) { return literal_proc(c, name); }
+uint64_t scratch(size_t size) {
+    static thread_local std::array<uint64_t, 64> room;
+    return size <= sizeof room ? reinterpret_cast<uint64_t>(room.data()) : 0;
+}
+uint64_t guest_call(CPU& c, uint64_t fn, std::initializer_list<uint64_t> args) {
+    ++g_asked;
+    const uint64_t* a = args.begin();
+    const std::string_view n = kGetters[fn];
+    if (n.starts_with("nvnMemoryPoolBuilder")) {
+        const auto& b = *reinterpret_cast<const PoolBuilder*>(a[0]);
+        return n.ends_with("Memory") ? b.memory : n.ends_with("Size") ? b.size : b.flags;
+    }
+    if (n.starts_with("nvnBufferBuilder")) {
+        const auto& b = *reinterpret_cast<const BufferBuilder*>(a[0]);
+        return n.ends_with("Pool") ? b.pool : n.ends_with("Offset") ? b.offset : b.size;
+    }
+    if (n.starts_with("nvnSamplerBuilder")) {
+        const auto& b = *reinterpret_cast<const SamplerBuilder*>(a[0]);
+        if (n.ends_with("Filter") && args.size() == 3) put(a[1], b.min), put(a[2], b.mag);
+        else if (n.ends_with("WrapMode")) put(a[1], b.wrap[0]), put(a[2], b.wrap[1]), put(a[3], b.wrap[2]);
+        else if (n.ends_with("LodClamp")) put(a[1], b.lod[0]), put(a[2], b.lod[1]);
+        else if (n.ends_with("Compare")) put(a[1], b.compare[0]), put(a[2], b.compare[1]);
+        else if (n.ends_with("BorderColor")) std::memcpy(reinterpret_cast<void*>(a[1]), b.border, sizeof b.border);
+        else if (n.ends_with("LodBias")) c.v[0].f32[0] = b.bias;
+        else if (n.ends_with("MaxAnisotropy")) c.v[0].f32[0] = b.anisotropy;
+        else return b.reduction;
+        return 0;
+    }
+    if (n.starts_with("nvnTextureBuilder")) {
+        const auto& b = *reinterpret_cast<const TextureBuilder*>(a[0]);
+        return n.ends_with("Format")   ? b.format
+               : n.ends_with("Target") ? b.target
+               : n.ends_with("Width")  ? b.width
+               : n.ends_with("Height") ? b.height
+               : n.ends_with("Depth")  ? b.depth
+               : n.ends_with("Levels") ? b.levels
+               : n.ends_with("Samples") ? b.samples
+               : n.ends_with("Stride") ? b.stride
+               : n.ends_with("Flags")  ? b.flags
+               : n.ends_with("Pool")   ? b.pool
+                                       : b.offset;
+    }
+    // Vertex states: a word (format << 8 | stream), two words (stride, divisor).
+    if (n == "nvnVertexAttribStateGetFormat") {
+        put(a[1], ld<uint32_t>(a[0]) >> 8), put(a[2], uint64_t{0});
+        return 0;
+    }
+    if (n == "nvnVertexAttribStateGetStreamIndex") return ld<uint32_t>(a[0]) & 0xFF;
+    return ld<uint32_t>(a[0] + (n.ends_with("Divisor") ? 4 : 0));
+}
+}  // namespace nvn
+
+namespace render {
+void create_texture(TextureId id, const TextureDesc&) { g_made.push_back(id); }
+void destroy_texture(TextureId id) { g_gone.push_back(id); }
+void texture_written(TextureId) {}
+void register_texture(uint64_t, uint32_t, TextureId, const TextureView&) {}
+void register_sampler(uint64_t, uint32_t, const SamplerDesc&) {}
+void set_address_resolver(const uint8_t* (*)(uint64_t)) {}
+void set_window_origin(uint32_t) {}
+void set_depth_mode(uint32_t) {}
+void submit(std::vector<std::shared_ptr<const CommandList>>&& lists) {
+    std::vector<std::span<const Command>> stretches;
+    for (const auto& list : lists) append_stretches(*list, stretches);
+    for (const auto& s : stretches) g_drawn.insert(g_drawn.end(), s.begin(), s.end());
+}
+void submit(std::span<const std::shared_ptr<const CommandList>> lists) {
+    submit(std::vector<std::shared_ptr<const CommandList>>(lists.begin(), lists.end()));
+}
+void present(TextureId, uint64_t, Rect) {}
+void flipped(uint64_t) {}
+void finish() {}
+uint64_t fence() { return 0; }
+void finish_to(uint64_t) {}
+}  // namespace render
+#if TOAD_REPLAY
+namespace replay {
+void on_present() {}
+}  // namespace replay
+#endif
+}  // namespace nx
+
+// ---- the tests -----------------------------------------------------------------------------------------------------
+
+namespace {
+
+using nx::render::CommandList;
+using Opaque = std::array<uint64_t, 32>;  // an NVN object's memory in the game
+
+struct Pool {
+    std::unique_ptr<uint8_t[]> memory;
+    Opaque object{};
+    uint64_t size = 0;
+    explicit Pool(uint64_t bytes) : memory(new uint8_t[bytes]()), size(bytes) { make(); }
+    void make() {
+        PoolBuilder b{reinterpret_cast<uint64_t>(memory.get()), size, 0};
+        check(call("nvnMemoryPoolInitialize", {at(object), at(b)}) == 1, "a pool is made");
+    }
+    uint64_t gpu() { return call("nvnMemoryPoolGetBufferAddress", {at(object)}); }
+};
+
+uint64_t offset_in(const Pool& p, uint64_t gpu, uint64_t* available = nullptr) {
+    const uint64_t host = nx::nvn::gpu_host(gpu, available);
+    return host ? host - reinterpret_cast<uint64_t>(p.memory.get()) : UINT64_MAX;
+}
+
+void test_addresses() {
+    std::vector<std::unique_ptr<Pool>> pools;  // more than a thread remembers
+    for (int k = 0; k < 7; ++k) pools.push_back(std::make_unique<Pool>(0x1000u * unsigned(k + 1)));
+    bool right = true;
+    for (int round = 0; round < 3; ++round)
+        for (auto& p : pools) {
+            uint64_t available = 0;
+            const uint64_t gpu = p->gpu();
+            right = right && offset_in(*p, gpu + 0x123, &available) == 0x123 && available == p->size - 0x123;
+            right = right && offset_in(*p, gpu + p->size - 1, &available) == p->size - 1 && available == 1;
+            right = right && !nx::nvn::gpu_host(gpu + p->size, &available) && available == 0;
+        }
+    check(right && !nx::nvn::gpu_host(0) && !nx::nvn::gpu_host(0x1000), "addresses: each pool's, to its last byte");
+
+    // A pool that goes takes its addresses with it, on every thread that knew them; made again it has new ones.
+    Pool& gone = *pools[3];
+    const uint64_t before = gone.gpu();
+    bool knew = false, forgot = false;
+    std::atomic<int> step{0};
+    std::thread other([&] {
+        knew = offset_in(gone, before) == 0;
+        step = 1;
+        while (step != 2) std::this_thread::yield();
+        forgot = !nx::nvn::gpu_host(before);
+    });
+    while (step != 1) std::this_thread::yield();
+    check(offset_in(gone, before) == 0, "addresses: a pool's first byte");
+    call("nvnMemoryPoolFinalize", {at(gone.object)});
+    step = 2;
+    other.join();
+    check(knew && forgot && !nx::nvn::gpu_host(before), "addresses: gone with their pool on every thread");
+    gone.make();
+    check(gone.gpu() != before && offset_in(gone, gone.gpu()) == 0 && !nx::nvn::gpu_host(before),
+          "addresses: a pool made again has new ones");
+    for (auto& p : pools) call("nvnMemoryPoolFinalize", {at(p->object)});
+}
+
+// A range of twenty steps, gone round many times over with pools that stay, come and go: no two that live or rest ever
+// meet, a range that came back is given only after all the others, and nothing is lost for good.
+void test_address_range() {
+    using nx::nvn::GpuAddresses;
+    constexpr uint64_t kFirst = 0x100000, kStep = GpuAddresses::kAlign, kLimit = kFirst + 20 * kStep;
+    GpuAddresses addresses(kFirst, kLimit);
+    const uint64_t stays = addresses.give(kStep, 0);  // (two steps: the gap)
+    std::map<uint64_t, uint64_t> live{{stays, kStep}};
+    std::map<uint64_t, std::pair<uint64_t, uint64_t>> gone;  // -> (size, when)
+    uint64_t now = 0, wraps = 0, last = stays;
+    uint32_t random = 12345;
+    bool apart = stays == kFirst, rested = true, inside = true;
+    for (int k = 0; k < 20000; ++k) {
+        random = random * 1664525u + 1013904223u;
+        now += random >> 30;
+        if (random >> 16 & 1 && live.size() > 1) {
+            auto it = std::next(live.begin(), 1 + (random >> 17) % (live.size() - 1));
+            addresses.take_back(it->first, now);
+            gone[it->first] = {it->second, now};
+            live.erase(it);
+            continue;
+        }
+        const uint64_t size = 1 + (random >> 8) % (3 * kStep);
+        const uint64_t at = addresses.give(size, now);
+        if (!at) continue;
+        wraps += at < last;
+        last = at;
+        inside = inside && at >= kFirst && at % kStep == 0 && at + size + GpuAddresses::kGap <= kLimit;
+        for (const auto& [start, bytes] : live)
+            apart = apart && (at + size + GpuAddresses::kGap <= start || start + bytes + GpuAddresses::kGap <= at);
+        for (const auto& [start, left] : gone)
+            if (at < start + left.first && start < at + size) rested = rested && now - left.second >= GpuAddresses::kRest;
+        std::erase_if(gone, [&](const auto& g) { return at < g.first + g.second.first && g.first < at + size; });
+        live[at] = size;
+    }
+    check(apart && inside, "address range: pools never meet, and stay a gap apart");
+    check(rested, "address range: one that came back rests first");
+    check(wraps > 500, "address range: gone round many times");
+
+    GpuAddresses few(kFirst, kFirst + 6 * kStep);
+    const uint64_t a = few.give(kStep, 0), b = few.give(kStep, 0), c = few.give(kStep, 0);
+    few.take_back(b, 0);
+    few.take_back(b, 0);  // (twice: nothing)
+    check(a && b && c && !few.give(kStep, 1) && few.give(kStep, 1, true) == b && !few.give(1, 100),
+          "address range: full, the rest given early only when the GPU is done, and full again");
+    few.take_back(a, 100), few.take_back(c, 100);
+    check(few.give(kStep, 200) == c && few.give(kStep, 200) == a, "address range: upwards first, then from the bottom");
+    check(!few.give(UINT64_MAX, 300, true) && !few.give(6 * kStep, 300, true), "address range: more than there is");
+}
+
+// More buffers than a thread remembers, asked for in turns while some are made again, go, or become another object.
+void test_buffers() {
+    Pool pool(1 << 20);
+    const uint64_t gpu = pool.gpu(), memory = reinterpret_cast<uint64_t>(pool.memory.get());
+    constexpr size_t kCount = 5000;
+    std::vector<Opaque> buffers(kCount);
+    std::vector<uint64_t> offsets(kCount);
+    const auto make = [&](size_t k, uint64_t offset) {
+        BufferBuilder b{at(pool.object), offset, 16};
+        offsets[k] = offset;
+        call("nvnBufferInitialize", {at(buffers[k]), at(b)});
+    };
+    const auto right = [&] {
+        for (size_t k = 0; k < kCount; ++k) {
+            const bool there = offsets[k] != UINT64_MAX;
+            if (call("nvnBufferGetAddress", {at(buffers[k])}) != (there ? gpu + offsets[k] : 0)) return false;
+            if (call("nvnBufferMap", {at(buffers[k])}) != (there ? memory + offsets[k] : 0)) return false;
+        }
+        return true;
+    };
+    for (size_t k = 0; k < kCount; ++k) make(k, k * 16);
+    check(right() && right(), "buffers: each at its place");
+    bool other_right = true;
+    std::thread([&] { other_right = right(); }).join();
+    for (size_t k = 0; k < kCount; k += 7) make(k, k * 16 + 8);
+    check(other_right && right(), "buffers: made again elsewhere");
+    for (size_t k = 3; k < kCount; k += 11) call("nvnBufferFinalize", {at(buffers[k])}), offsets[k] = UINT64_MAX;
+    check(right() && right(), "buffers: gone after their finalize");
+    // One asked for a moment before (still remembered) goes, comes back elsewhere, and is made again in place.
+    bool near = true;
+    for (size_t k = 100; k < 200; ++k) {
+        const auto address = [&] { return call("nvnBufferGetAddress", {at(buffers[k])}); };
+        make(k, 32);
+        near = near && address() == gpu + 32 && address() == gpu + 32;
+        call("nvnBufferFinalize", {at(buffers[k])});
+        near = near && address() == 0;
+        make(k, 64);
+        near = near && address() == gpu + 64;
+        make(k, 128);
+        near = near && address() == gpu + 128;
+    }
+    check(near && right(), "buffers: what was just looked up is looked up again after a change");
+    call("nvnCommandBufferInitialize", {at(buffers[5]), 0});  // the same memory, another kind of object
+    offsets[5] = UINT64_MAX;
+    check(right(), "buffers: not found where another object was made");
+    for (const Opaque& b : buffers) call("nvnBufferFinalize", {at(b)});
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+}
+
+void test_samplers() {
+    SamplerBuilder a, b;
+    b.wrap[0] = 3, b.bias = 0.5f, b.border[2] = 1;
+    std::array<uint8_t, 0x60> first, again, other;
+    first.fill(1), again.fill(2), other.fill(3);
+    call("nvnSamplerInitialize", {at(first), at(a)});
+    const uint64_t asked = g_asked;
+    SamplerBuilder copy = a;  // (elsewhere, as a builder on the game's stack is)
+    call("nvnSamplerInitialize", {at(again), at(copy)});
+    check(asked && g_asked == asked, "samplers: the driver isn't asked again about the same builder");
+    call("nvnSamplerInitialize", {at(other), at(b)});
+    check(first == again && first != other, "samplers: the same state is the same bytes, another state isn't");
+    std::array<uint32_t, 3> wrap{9, 9, 9}, plain{9, 9, 9};
+    std::array<float, 4> border{};
+    call("nvnSamplerGetWrapMode", {at(other), at(wrap[0]), at(wrap[1]), at(wrap[2])});
+    call("nvnSamplerGetWrapMode", {at(again), at(plain[0]), at(plain[1]), at(plain[2])});
+    call("nvnSamplerGetBorderColor", {at(other), at(border)});
+    check(wrap[0] == 3 && plain[0] == 0 && border[2] == 1.0f, "samplers: each has its own state");
+}
+
+void test_textures() {
+    Pool pool(1 << 20);
+    TextureBuilder b;
+    b.pool = at(pool.object), b.offset = 0x2000;
+    Opaque first{}, again{}, other{};
+    g_made.clear(), g_gone.clear();
+    call("nvnTextureInitialize", {at(first), at(b)});
+    const uint64_t asked = g_asked;
+    call("nvnTextureInitialize", {at(again), at(b)});
+    const uint64_t second = g_asked;
+    call("nvnTextureInitialize", {at(again), at(b)});
+    check(second >= asked && g_asked == second && nx::nvn::object_id(at(first)) == nx::nvn::object_id(at(again)) &&
+              g_made.size() == 1, "textures: the same memory and shape is the same texture, not asked about again");
+    b.width = 128;
+    call("nvnTextureInitialize", {at(other), at(b)});
+    check(nx::nvn::object_id(at(other)) != nx::nvn::object_id(at(first)) && g_made.size() == 2 &&
+              call("nvnTextureGetWidth", {at(other)}) == 128 && call("nvnTextureGetWidth", {at(first)}) == 64,
+          "textures: another shape is another one");
+    // They go with their pool; the same builder afterwards makes the texture anew.
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+    check(g_gone.size() == 2, "textures: gone with their pool");
+    pool.make();
+    call("nvnTextureInitialize", {at(other), at(b)});
+    check(g_made.size() == 3 && call("nvnTextureGetWidth", {at(other)}) == 128, "textures: made anew in the pool made again");
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+}
+
+struct Recorder {
+    Opaque object{};
+    explicit Recorder(uint64_t memory) {
+        call("nvnCommandBufferInitialize", {at(object), 0});
+        call("nvnCommandBufferAddCommandMemory", {at(object), 0, memory, 1 << 24});
+        call("nvnCommandBufferAddControlMemory", {at(object), 0, 1 << 20});
+        begin();
+    }
+    ~Recorder() { call("nvnCommandBufferFinalize", {at(object)}); }
+    void begin() { call("nvnCommandBufferBeginRecording", {at(object)}); }
+    void draw(uint32_t first) { call("nvnCommandBufferDrawArrays", {at(object), 4, first, 3}); }
+    void calls(uint64_t handle) { call("nvnCommandBufferCallCommands", {at(object), 1, at(handle)}); }
+    uint64_t end() { return call("nvnCommandBufferEndRecording", {at(object)}); }
+};
+// The draws' first vertices, in the order submitted.
+std::vector<uint32_t> submitted(uint64_t handle) {
+    g_drawn.clear();
+    call("nvnQueueSubmitCommands", {0, 1, at(handle)});
+    std::vector<uint32_t> order;
+    for (const auto& c : g_drawn)
+        if (const auto* d = nx::render::command_if<nx::render::Draw>(&c)) order.push_back(d->first);
+    return order;
+}
+
+void test_lists() {
+    // Lists called in place, one of them with a call of its own.
+    Recorder inner(0x1000000), middle(0x3000000), outer(0x5000000);
+    inner.draw(1), inner.draw(2);
+    const uint64_t in = inner.end();
+    middle.draw(10), middle.calls(in), middle.draw(11);
+    const uint64_t mid = middle.end();
+    outer.calls(mid), outer.draw(20), outer.calls(in);
+    const uint64_t out = outer.end();
+    const std::vector<uint32_t> expected{10, 1, 2, 11, 20, 1, 2};
+    check(submitted(out) == expected, "lists: called ones run in their places");
+    // Recorded over, a list lives on where it was called, as the commands copied in would.
+    call("nvnCommandBufferAddCommandMemory", {at(inner.object), 0, 0x1000000, 1 << 24});
+    inner.begin(), inner.draw(99);
+    const uint64_t in2 = inner.end();
+    check(submitted(out) == expected && submitted(in2) == std::vector<uint32_t>{99} && submitted(in).empty(),
+          "lists: recorded over, still there where they were called");
+
+    // Far longer than the room made for it, with calls between: every command once and in order, twice (the second
+    // recording has the room).
+    Recorder longer(0x7000000);
+    for (int round = 0; round < 2; ++round) {
+        if (round) longer.begin();
+        std::vector<uint32_t> want;
+        for (uint32_t k = 0; k < 20000; ++k) {
+            longer.draw(1000 + k), want.push_back(1000 + k);
+            if (k % 777 == 5) longer.calls(in2), want.push_back(99);
+        }
+        check(submitted(longer.end()) == want, "lists: a long one keeps every command, in order");
+    }
+
+    // The command memory used grows with what is recorded; a list with nothing recorded is the empty one.
+    Recorder empty(0xB000000);
+    const auto used = [&] { return call("nvnCommandBufferGetCommandMemoryUsed", {at(empty.object)}); };
+    const uint64_t nothing = used(), none = empty.end();
+    empty.begin(), empty.calls(in2);
+    check(used() > nothing && submitted(none).empty() && submitted(empty.end()) == std::vector<uint32_t>{99},
+          "lists: one that only calls another isn't empty");
+}
+
+void test_counters() {
+    Pool pool(0x1000);
+    std::array<uint64_t, 2> value{7, 7};
+    const auto read = [&] { std::memcpy(value.data(), pool.memory.get() + 0x100, sizeof value); };
+    std::memset(pool.memory.get(), 7, 0x1000);
+    Recorder alone(0xD000000);
+    call("nvnCommandBufferReportCounter", {at(alone.object), 0, pool.gpu() + 0x100});
+    const uint64_t handle = alone.end();
+    submitted(handle);
+    read();
+    check(value[0] == 0 && value[1] == 32000, "counters: a list of a report alone writes it");
+    // Called from another list, the report is that list's.
+    std::memset(pool.memory.get(), 7, 0x1000);
+    Recorder caller(0xF000000);
+    caller.draw(1), caller.calls(handle);
+    check(submitted(caller.end()).size() == 1, "counters: a called list of a report alone draws nothing");
+    read();
+    check(value[1] == 32000, "counters: a called list's report is written");
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+}
+
+void test_vertex_layouts() {
+    Recorder r(0x11000000);
+    std::array<uint32_t, 3> attribs{0x1100, 0x2201, 0x3302};
+    std::array<uint32_t, 4> streams{32, 0, 16, 1};
+    const auto bind = [&] {
+        call("nvnCommandBufferBindVertexAttribState", {at(r.object), 3, at(attribs)});
+        call("nvnCommandBufferBindVertexStreamState", {at(r.object), 2, at(streams)});
+    };
+    bind();
+    const uint64_t asked = g_asked;
+    bind();
+    check(g_asked == asked, "vertex layouts: the driver isn't asked again about the same states");
+    attribs[1] = 0x4401;
+    bind();
+    call("nvnCommandBufferBindVertexAttribState", {at(r.object), 1, at(attribs)});
+    call("nvnCommandBufferBindVertexAttribState", {at(r.object), 0, 0});  // none at all
+    submitted(r.end());
+    std::vector<const nx::render::SetVertexAttribs*> a;
+    std::vector<const nx::render::SetVertexStreams*> s;
+    for (const auto& c : g_drawn) {
+        if (const auto* x = nx::render::command_if<nx::render::SetVertexAttribs>(&c)) a.push_back(x);
+        if (const auto* x = nx::render::command_if<nx::render::SetVertexStreams>(&c)) s.push_back(x);
+    }
+    const bool four = a.size() == 4 && s.size() == 1 && a[3]->attribs.empty();  // (the same again isn't recorded)
+    check(four && a[0]->attribs.size() == 3 && a[0]->attribs[1].nvn_format == 0x22 &&
+              a[0]->attribs[1].stream == 1 && a[1]->attribs[1].nvn_format == 0x44 && a[2]->attribs.size() == 1,
+          "vertex layouts: each bind has its own attributes");
+    check(four && s[0]->streams.size() == 2 && s[0]->streams[1].stride == 16 &&
+              s[0]->streams[1].divisor == 1, "vertex layouts: and its streams");
+}
+
+// State set again to what it is already is left out of a recording: at every draw the state must still be what it would
+// be with every command there. At random: few values (so that much is set again), other lists called in between (they
+// may set anything), recordings far longer than their room, one command buffer used over and over.
+void test_state_left_out() {
+    namespace render = nx::render;
+    uint32_t seed = 20261225;
+    const auto next = [&](uint32_t below) {
+        seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5;
+        return seed % below;
+    };
+    struct State {
+        render::SetViewport viewport;
+        render::SetPolygon polygon;
+        render::BindProgram program;
+        std::array<render::SetBlend, 8> blends{};
+        std::array<render::BindTexture, 3 * 40> textures{};
+        std::array<render::BindUniformBuffer, 3 * 20> uniforms{};
+        std::vector<uint32_t> attribs;
+        bool operator==(const State&) const = default;
+        void apply(const render::Command& c) {
+            if (const auto* v = render::command_if<render::SetViewport>(&c)) viewport = *v;
+            if (const auto* v = render::command_if<render::SetPolygon>(&c)) polygon = *v;
+            if (const auto* v = render::command_if<render::BindProgram>(&c)) program = *v;
+            if (const auto* v = render::command_if<render::SetBlend>(&c)) blends[v->target] = *v;
+            if (const auto* v = render::command_if<render::BindTexture>(&c)) textures[size_t(v->stage) * 40 + v->index] = *v;
+            if (const auto* v = render::command_if<render::BindUniformBuffer>(&c)) uniforms[size_t(v->stage) * 20 + v->index] = *v;
+            if (const auto* v = render::command_if<render::SetVertexAttribs>(&c)) {
+                attribs.clear();
+                for (const auto& a : v->attribs) attribs.push_back(a.nvn_format);
+            }
+        }
+    };
+    const auto buffer = std::make_unique<nx::nvn::CommandBuffer>();
+    std::vector<std::shared_ptr<const render::CommandList>> made, plain;  // the same lists, filtered and not
+    size_t written = 0, kept = 0;
+    bool same = true;
+    for (int round = 0; round < 400; ++round) {
+        buffer->recording = {};
+        buffer->forget_state();
+        auto all = std::make_shared<render::CommandList>();
+        const auto add = [&](auto command) {
+            all->commands.emplace_back(command);
+            buffer->add(command);
+        };
+        for (uint32_t n = next(4) ? next(200) : next(3000); n; --n) {
+            const auto stage = render::Stage(next(3));
+            switch (next(10)) {
+                case 0: add(render::SetViewport{0, 0, float(next(3)), 1}); break;
+                case 1: add(render::SetPolygon{.cull = next(3)}); break;
+                case 2: add(render::BindProgram{next(4)}); break;
+                case 3: add(render::SetBlend{.target = next(8), .src_rgb = 1 + next(2)}); break;
+                case 4: add(render::BindTexture{stage, next(40), next(3)}); break;
+                case 5: add(render::BindUniformBuffer{stage, next(20), nullptr, next(3)}); break;
+                case 6: {
+                    const render::SetVertexAttribs layout{{{.nvn_format = 0x22 + next(2)}}};
+                    all->commands.emplace_back(all->keep(layout));
+                    buffer->add(layout);
+                    break;
+                }
+                case 7:
+                    if (!made.empty() && !next(6)) {
+                        const size_t k = next(uint32_t(made.size()));
+                        buffer->recording.call(made[k]), all->call(plain[k]);
+                        buffer->forget_state();
+                    }
+                    break;
+                default: add(render::Draw{.first = n}); break;
+            }
+        }
+        auto list = std::make_shared<render::CommandList>(std::move(buffer->recording));
+        const auto draws = [&](const render::CommandList& l, size_t& count) {
+            std::vector<std::span<const render::Command>> parts;
+            render::append_stretches(l, parts);
+            std::vector<std::pair<uint32_t, State>> out;
+            State state;
+            for (const auto& part : parts)
+                for (const auto& c : part) {
+                    ++count;
+                    state.apply(c);
+                    if (const auto* d = render::command_if<render::Draw>(&c)) out.emplace_back(d->first, state);
+                }
+            return out;
+        };
+        same = same && draws(*list, kept) == draws(*all, written);
+        if (made.size() < 8) made.push_back(list), plain.push_back(all);
+    }
+    check(same, "state left out: at every draw the same state as with every command");
+    check(kept < written * 9 / 10, "state left out: some of it is");
+}
+
+}  // namespace
+
+int main() {
+    test_state_left_out();
+    test_addresses();
+    test_address_range();
+    test_buffers();
+    test_samplers();
+    test_textures();
+    test_lists();
+    test_counters();
+    test_vertex_layouts();
+    if (!g_failed) std::puts("nvn_test: passed");
+    return g_failed ? 1 : 0;
+}

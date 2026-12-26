@@ -36,6 +36,7 @@ struct Identity {
 
 struct Options {
     std::optional<std::filesystem::path> keys;  // --keys: a prod.keys file or its folder
+    uint64_t room = 0;  // --room: bytes to leave free after the extraction, for the build that follows it
 };
 
 // What was found, for extraction.

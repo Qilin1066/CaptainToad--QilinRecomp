@@ -10,6 +10,7 @@
 //    their pipelines build (from the main thread and from a game thread), and from damaged files; with the time of
 //    each first frame.
 // Exit 77 (skipped) without a Vulkan 1.3 device for parts 3 and 4.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -28,7 +29,9 @@
 #include <exception>
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
+#if !defined(NOMINMAX)
 #define NOMINMAX
+#endif
 #include <windows.h>
 #elif __has_include(<execinfo.h>)
 #include <execinfo.h>
@@ -46,6 +49,7 @@
 namespace {
 
 #include "test_spv.inc"
+#include "../../gpu/tests/alpha_test_spv.inc"
 
 using namespace nx::render;
 using namespace nx::render::detail;
@@ -90,6 +94,7 @@ void test_files() {
     i1.spirv = a, i2.spirv = a, i3.spirv = b;
     expect(stage_hash(i1) == stage_hash(i2), "hash: the same stage the same");
     expect(!(stage_hash(i1) == stage_hash(i3)), "hash: other SPIR-V another hash");
+    i2 = i1;  // (a copy has no hash kept: what is changed in it counts)
     i2.stage = nx::gpu::Stage::fragment;
     expect(!(stage_hash(i1) == stage_hash(i2)), "hash: another stage another hash");
 
@@ -174,7 +179,7 @@ void test_files() {
     d1.blend[0] = {5, 6, 5, 6, 1, 1};
     d1.attribs[0] = {0x2e, 0, 0}, d1.attribs[1] = {0x25, 1, 16}, d1.attribs[31] = {0x2e, 15, 0x40}, d1.instanced = 2;
     PipelineDesc d2 = d1;
-    d2.polygon_mode = 1, d2.samples = 4, d2.logic_op_enable = 1, d2.logic_op = 6, d2.alpha_to_coverage = 1;
+    d2.polygon_mode = 1, d2.samples = 4, d2.logic_op_enable = 1, d2.logic_op = 6, d2.alpha_to_coverage = 1, d2.late_tests = 1;
     d2.color_nvn[7] = 0x38;
     m.states = {d1, d2, PipelineDesc{}};
     m.draws = {{0, 0}, {1, 1}, {0, 1}, {1, 2}};  // program 2: named, never drawn
@@ -392,7 +397,7 @@ struct Offscreen {
             w[k].dstSet = set;
             w[k].dstBinding = k ? 22 : 0;
             w[k].descriptorCount = 1;
-            w[k].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            w[k].descriptorType = t.sets[0][0].type;
             w[k].pBufferInfo = k ? &tint : &support;
         }
         vkUpdateDescriptorSets(gpu.device, 2, w, 0, nullptr);
@@ -415,7 +420,9 @@ struct Offscreen {
         ri.pColorAttachments = &ca;
         vkCmdBeginRendering(cmd, &ri);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t.layout, 0, 1, &set, 0, nullptr);
+        constexpr uint32_t offsets[2] = {};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, t.layout, 0, 1, &set,
+                                t.set_kinds[0] == nx::render::detail::SetKind::offsets ? 2 : 0, offsets);
         const VkDeviceSize offset = 0, stride = 32;
         vkCmdBindVertexBuffers2(cmd, 0, 1, &vertices.buffer, &offset, nullptr, &stride);
         DynamicValues v;
@@ -503,6 +510,37 @@ void test_store(const std::filesystem::path& folder) {
     vs.stage = nx::gpu::Stage::vertex, vs.spirv = kFlatVert, vs.input_mask = 3;
     fs.stage = nx::gpu::Stage::fragment, fs.spirv = kFlatFrag, fs.uniform_buffers = kTint;
     const ShaderStage stages[] = {{&vs, nullptr}, {&fs, nullptr}};
+    {
+        // Code read only when it is wanted (ShaderInfo::late): compared with its hash first. Damaged, it never reaches the
+        // driver; not to be read just now, it is tried again.
+        struct Source final : nx::gpu::ShaderCodeSource {
+            std::vector<uint32_t> words;
+            nx::gpu::ShaderCode read() const override { return {words, {}}; }
+        } source;
+        PipelineOptions plain;
+        plain.disk_cache = false, plain.prewarm = false;
+        PipelineStore store(dev.gpu, plain, 0);
+        const auto late = [&](nx::gpu::ShaderInfo& i) {
+            const Hash128 h = stage_hash(fs);
+            i.stage = fs.stage, i.uniform_buffers = fs.uniform_buffers, i.late = &source, i.kept_hash.set(h.lo, h.hi);
+        };
+        nx::gpu::ShaderInfo gone, whole;
+        late(gone), late(whole);
+        const ShaderStage first[] = {{&vs, nullptr}, {&gone, nullptr}}, again[] = {{&vs, nullptr}, {&whole, nullptr}};
+        const ProgramTemplate* t = store.program(first);
+        expect(t && !t->valid && t->again && checked_code(gone).state == CheckedCode::State::unreadable, "late code: unreadable, to be tried again");
+        source.words.assign(std::begin(kFlatFrag), std::end(kFlatFrag));
+        t = store.program(again);
+        expect(t && t->valid && checked_code(whole).state == CheckedCode::State::good, "late code: whole once it can be read");
+        // How far it reads into its uniform buffers is known of it as of code that is there from the first: unknown, every
+        // copy for the card is of the whole buffer from the second start on, and no picture shows it.
+        const auto& reach = t->reach[size_t(nx::gpu::Stage::fragment)];
+        expect(reach.size() == 1 && reach[0].bytes == 16, "late code: how far it reads is known");
+        source.words[source.words.size() / 2] ^= 0x100;
+        PipelineStore other(dev.gpu, plain, 0);
+        t = other.program(again);
+        expect(t && !t->valid && !t->again && checked_code(whole).state == CheckedCode::State::damaged, "late code: damaged, never made a module");
+    }
     PipelineOptions o;
     const auto store_folder = folder / std::filesystem::path(u8"store-\u00e9-\u4fdd");
     o.folder = qilin::utf8_path(store_folder);
@@ -547,6 +585,15 @@ void test_store(const std::filesystem::path& folder) {
         expect(!incomplete && incomplete_cache_reads == 3 && read_file(cache, unchanged_cache) &&
                unchanged_cache == previous_cache, "store: incomplete cache reads keep the previous complete cache");
         expect(plain.save_now(), "store: a later save retries the driver cache");
+        // The same again: nothing new for the disk.
+        const auto long_ago = std::filesystem::last_write_time(cache) - std::chrono::hours(1);
+        std::filesystem::last_write_time(cache, long_ago);
+        if (PipelineStore restarted(dev.gpu, o, 0); true) {
+            const ProgramTemplate* t2 = restarted.program(stages);
+            expect(t2 && restarted.graphics(*t2, key, waiting, retired) && restarted.graphics(*t2, variant, waiting, retired) &&
+                   restarted.save_now() && std::filesystem::last_write_time(cache) == long_ago,
+               "store: pipelines that came from the cache file don't write it again");
+        }
         std::vector<uint8_t> bytes;
         std::vector<KeyRecord> records;
         expect(read_file(keys, bytes) && decode_journal(bytes, plain.caps().bits(), records).header_ok &&
@@ -576,7 +623,7 @@ void test_store(const std::filesystem::path& folder) {
             expect(fast && !retired, "store: a fast-linked pipeline");
             const auto fast_px = off.draw(*lt, fast, dyn, commands);
             expect(fast_px == reference, "store: the fast-linked pipeline draws the same pixels as a whole one");
-            linked.wait_idle();  // the optimized link
+            linked.wait_idle();  // the one built whole
             const VkPipeline best = linked.graphics(*lt, blended_key(*lt), waiting, retired);
             expect(best && best != fast && retired == fast, "store: the optimized pipeline replaces the fast one");
             if (retired) vkDestroyPipeline(dev.gpu.device, retired, nullptr);
@@ -654,7 +701,7 @@ void test_store(const std::filesystem::path& folder) {
         fail.fail_layout(1);
         const ProgramTemplate* refused = fail.program(stages);
         expect(refused && !refused->valid && fail.stats().failed == 1, "layout failure: the program invalid, counted");
-        fail.fail_layout(5);  // the pipeline layout, after the four set layouts (which go again)
+        fail.fail_layout(3);  // the pipeline layout, after the two set layouts (the buffers', and one for the empty sets)
         const ProgramTemplate* on_worker = nullptr;
         std::thread worker([&] { on_worker = fail.program(stages); });
         worker.join();
@@ -665,6 +712,19 @@ void test_store(const std::filesystem::path& folder) {
                "layout failure: not kept; made at the next try");
         expect(fail.graphics(*again, blended_key(*again), waiting, retired) != VK_NULL_HANDLE,
                "layout failure: the program draws once made");
+        // A pipeline refused for want of memory is built again a few seconds on, and no draw waits for it.
+        PipelineKey other = blended_key(*again);
+        other.samples = VK_SAMPLE_COUNT_4_BIT;
+        fail.fail_layout(1);
+        expect(fail.graphics(*again, other, waiting, retired) == VK_NULL_HANDLE && !waiting,
+               "pipeline without memory: its draw is skipped");
+        VkPipeline later = VK_NULL_HANDLE;
+        for (int frame = 0; frame < 400 && !later; ++frame) {
+            fail.end_frame();
+            later = fail.graphics(*again, other, waiting, retired);
+            if (!later && waiting) fail.wait_idle();
+        }
+        expect(later != VK_NULL_HANDLE, "pipeline without memory: made again later");
     }
 
     {
@@ -1021,8 +1081,10 @@ void test_renderer(const std::filesystem::path& folder) {
         expect(px[0] > 250 && px[1] >= 125 && px[1] <= 130 && px[2] < 5,
                "renderer: a draw after a texture clear gets its own viewport and scissor back");
     }
-    expect(cold.stats.graphics == kPipelines && cold.stats.waited == kPipelines,
-           "renderer: every pipeline built as its draw waited");
+    // The first draw waits for its own; those of the rest of the commands are asked for then, each once and none
+    // that no draw wants, and built beside it.
+    expect(cold.stats.graphics == kPipelines && cold.stats.waited >= 1 && cold.stats.looked_ahead == kPipelines - 1,
+           "renderer: the first draw's pipeline waited for, exactly the other draws' built meanwhile");
     expect(cold.stats.recorded == kPipelines, "renderer: every state recorded");
     expect(cold.stats.dynamic_skipped > cold.stats.dynamic_recorded,
            "renderer: the dynamic state delta left out most commands");
@@ -1053,7 +1115,9 @@ void test_renderer(const std::filesystem::path& folder) {
     const Run ref2 = run(display, fresh, none, false);
     const Run skipped = run(display, fresh, skip, false);
     report("skip while building (cold)", skipped);
-    expect(skipped.stats.skipped > 0 && skipped.stats.waited == 0, "renderer: skip mode skipped and never waited");
+    // (On a busy computer the workers can have every library ready before the first draw: linked there, none to skip.)
+    expect(skipped.stats.waited == 0 && (skipped.stats.skipped > 0 || skipped.stats.inline_links > 0),
+           "renderer: skip mode never waited, and skipped what was not ready");
     expect(skipped.pixels == ref2.pixels, "renderer: skip mode ends with the same pixels");
 
     // Skip mode with a game thread submitting while the main thread pumps.
@@ -1230,6 +1294,151 @@ void test_renderer(const std::filesystem::path& folder) {
                        loaded.pixels == loaded_ref.pixels,
                    "manifest: built at its first draw, nothing skipped, no wait in play, the reference picture");
         }
+
+        // The program no run drew: compiled into the driver's cache in play, or its shaders built as a course loads, so that
+        // its first draw only links. (Where the device has the library with fast links; else nothing, and nothing breaks.)
+        PipelineOptions ready = none;
+        ready.missing = MissingPipeline::closest;
+        ready.dynamic_state = true;
+        ready.manifest_file = qilin::utf8_path(file);
+        const Run plain = run(display, unseen, none, false);
+        for (const bool course : {false, true}) {
+            ready.quietly = !course;
+            ready.load_frames = course ? 1000000 : 1;  // (a load without an end)
+            set_pipeline_options(ready);
+            attach(display);
+            if (!course) unseen.create();  // (the quiet building takes what the boot made; the same id: replaced at once)
+            recorded.create();
+            pump();
+            wait_pipelines();
+            const bool library = pipeline_stats().library;
+            for (int k = 0; k < 125; ++k) recorded.frame();
+            if (course) {
+                expect(pipeline_stats().undrawn_built == 0, "undrawn programs: left alone while the game loads");
+                unseen.create();
+                pump();
+                wait_pipelines();
+            } else {
+                for (int k = 0; k < 1000 && library && !pipeline_stats().undrawn_built; ++k) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    recorded.frame();
+                }
+                unseen.create();
+                pump();
+            }
+            const PipelineStats before = pipeline_stats();
+            unseen.frame();
+            unseen.frame();
+            const std::vector<uint8_t> pixels = display.read_back();
+            const PipelineStats after = pipeline_stats();
+            detach();
+            std::printf("pipeline_test: undrawn programs, %s: %llu made ready, then waited %llu, skipped %llu, linked at once %llu\n",
+                        course ? "as a course loads" : "in play", static_cast<unsigned long long>(before.undrawn_built),
+                        static_cast<unsigned long long>(after.waited - before.waited),
+                        static_cast<unsigned long long>(after.skipped - before.skipped),
+                        static_cast<unsigned long long>(after.inline_links - before.inline_links));
+            if (library && !course) expect(before.undrawn_built == 1 && after.skipped == before.skipped, "undrawn programs: compiled in play");
+            if (library && course)
+                expect(before.undrawn_built == 1 && after.waited == before.waited && after.skipped == before.skipped &&
+                           after.inline_links > before.inline_links,
+                       "undrawn programs: made ready, the first draw links at once");
+            expect(pixels == plain.pixels, "undrawn programs: the reference picture");
+        }
+
+        // What this machine drew, kept apart from the record of its keys: another version's record is of no use, this is.
+        PipelineOptions mine = none;
+        mine.disk_cache = true;
+        mine.folder = qilin::utf8_path(folder / "drawn");
+        mine.manifest = false;
+        mine.undrawn = false;
+        const auto kept = folder / "drawn" / "drawn.manifest";
+        run(display, recorded, mine, true);
+        Manifest own;
+        expect(read_file(kept, bytes) && parse_drawn({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, own) &&
+                   own.programs.size() == 1 && own.draws.size() >= kPipelines && own.draws.size() <= m.draws.size(),
+               "drawn.manifest: the states this machine drew");
+        const auto forget_keys = [&] {
+            std::error_code ec;
+            std::filesystem::remove(only(folder / "drawn", ".keys"), ec);
+            std::filesystem::remove(only(folder / "drawn", ".cache"), ec);
+        };
+        forget_keys();
+        const Run updated = run(display, recorded, mine, true);
+        expect(updated.stats.record_loaded == 0 && updated.stats.manifest_resolved == own.draws.size() && updated.stats.waited == 0 &&
+                   updated.pixels == reference.pixels,
+               "drawn.manifest: built ahead without the record, nothing waits");
+        std::vector<uint8_t> after_again;
+        read_file(kept, after_again);
+        expect(after_again == bytes, "drawn.manifest: nothing new, the same file");
+        // Cut short, or a letter changed: not used, and written whole again.
+        for (const bool cut : {true, false}) {
+            std::vector<uint8_t> bad = bytes;
+            if (cut) bad.resize(bad.size() * 2 / 3);
+            else bad[bad.size() / 2] ^= 1;
+            std::ofstream(kept, std::ios::binary).write(reinterpret_cast<const char*>(bad.data()), std::streamsize(bad.size()));
+            forget_keys();
+            const Run hurt = run(display, recorded, mine, true);
+            Manifest mended;
+            expect(hurt.stats.manifest_resolved == 0 && hurt.stats.waited > 0 && hurt.pixels == reference.pixels,
+                   "drawn.manifest: a damaged one isn't used");
+            expect(read_file(kept, after_again) &&
+                       parse_drawn({reinterpret_cast<const char*>(after_again.data()), after_again.size()}, mended) &&
+                       mended.draws.size() == own.draws.size(),
+                   "drawn.manifest: a damaged one is written whole again");
+        }
+        use_shader_pack(nullptr);
+    }
+
+    // Draws with an alpha test ask for another fragment shader than those without: the manifest says which.
+    {
+        Scene tested(nonce + 60);
+        tested.frag = toad_test::with_nonce(kAlphaTestFrag, std::size(kAlphaTestFrag), nonce + 60);
+        for (Command& c : tested.commands)
+            if (auto* const s = std::get_if<SetColorState>(&c); s && s->blend_enable) s->alpha_func = 5;  // GREATER than 0
+        nx::gpu::ShaderKey vkey{}, fkey{};
+        vkey[0] = 0x20, fkey[0] = 0x21, vkey[15] = fkey[15] = uint8_t(nonce);
+        std::map<nx::gpu::ShaderKey, std::vector<uint32_t>> records;
+        records[vkey] = pack_record(nx::gpu::Stage::vertex, 3, 0, {}, tested.vert);
+        records[fkey] = pack_record(nx::gpu::Stage::fragment, 0, 0xF, {}, tested.frag);
+        records[fkey][1] = nx::gpu::kHasAlphaTest;
+        const auto pack = nx::gpu::ShaderPack::from_bytes(make_pack(records));
+        expect(pack.has_value(), "alpha test: the test's shader pack");
+        if (!pack) return;
+        tested.pack_vs = *pack->find(vkey), tested.pack_fs = *pack->find(fkey);
+        use_shader_pack(&*pack);
+        const auto file = folder / "tested.manifest";
+        PipelineOptions rec = none;
+        rec.manifest_out = qilin::utf8_path(file);
+        const Run reference = run(display, tested, rec, false);
+        std::vector<uint8_t> bytes;
+        Manifest m;
+        std::string error;
+        expect(read_file(file, bytes) && parse_manifest({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, m, error),
+               "alpha test: the manifest recorded");
+        const auto late = std::ranges::count_if(m.states, [](const PipelineDesc& d) { return d.late_tests == 1; });
+        expect(late > 0 && size_t(late) < m.states.size(), "alpha test: recorded with the states that have one, and only those");
+        const auto missing = [](const PipelineStats& s) { return s.waited + s.skipped + s.substituted + s.inline_links; };
+        for (const Class& c : kClasses) {
+            PipelineOptions pre = none;
+            pre.missing = MissingPipeline::closest;
+            pre.dynamic_state = c.dynamic, pre.pipeline_library = c.library;
+            pre.manifest_file = qilin::utf8_path(file);
+            const Run got = run(display, tested, pre, true);
+            expect(got.stats.manifest_resolved == m.draws.size() && missing(got.stats) == 0,
+                   "alpha test: every draw finds the pipeline built ahead");
+            expect(got.pixels == reference.pixels, "alpha test: built ahead, the reference picture");
+        }
+        // As manifests were before they told: still read, and those draws build theirs when they come.
+        std::string old(bytes.begin(), bytes.end());
+        for (size_t at; (at = old.find(" lt=1")) != std::string::npos;) old.erase(at, 5);
+        const auto before = folder / "before.manifest";
+        std::ofstream(before, std::ios::binary) << old;
+        PipelineOptions pre = none;
+        pre.missing = MissingPipeline::closest;
+        pre.manifest_file = qilin::utf8_path(before);
+        const Run got = run(display, tested, pre, true);
+        expect(got.stats.manifest_resolved == m.draws.size() && missing(got.stats) > 0 && got.pixels == reference.pixels,
+               "alpha test: a manifest that doesn't tell is read all the same");
         use_shader_pack(nullptr);
     }
 }
@@ -1359,9 +1568,26 @@ void catch_crashes() {}
 
 }  // namespace
 
+// Without independentBlend all of a pipeline's colour targets have one blend state, those it has no image for too.
+void test_one_blend() {
+    TargetFormats targets;
+    for (const size_t k : {1, 3}) targets.has[k] = true, targets.formats[k] = VK_FORMAT_R8G8B8A8_UNORM;
+    PipelineDesc desc;
+    desc.masks = 0x00007350;
+    qilin::host::Gpu gpu;
+    for (const bool each : {false, true}) {
+        gpu.independent_blend = each;
+        const PipelineKey key = make_key(desc, targets, 1, 2, 0, 0, gpu).key;
+        bool same = true;
+        for (size_t k = 0; k < 4; ++k) same = same && std::memcmp(&key.blend[k], &key.blend[1], sizeof key.blend[1]) == 0;
+        expect(key.blend[1].mask == 5 && same == !each && !key.color_formats[0] && !key.color_formats[2], "key: one blend state for all targets, empty ones too");
+    }
+}
+
 int main() {
     catch_crashes();
     test_files();
+    test_one_blend();
     test_queue();
     if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) {
         std::puts(failures ? "pipeline_test: failed" : "pipeline_test: no Vulkan 1.3: GPU parts skipped");

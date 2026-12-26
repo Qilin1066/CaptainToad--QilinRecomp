@@ -33,6 +33,7 @@
 #endif
 
 namespace qilin::host {
+void note(const char* format, ...);  // vulkan.hpp (whose Image is another one)
 namespace fsr3 {
 #include "fsr3_upscale_spirv.inc"
 #include "fsr3_upscale_resolve_spirv.inc"
@@ -310,7 +311,7 @@ struct Pipeline {
     VkDescriptorSet sets[kRing][kMaxSets] = {};
 };
 struct Variant {
-    bool made = false, failed = false;
+    bool made = false;
     Pipeline passes[kPassCount];
     VkDescriptorPool pool = VK_NULL_HANDLE;
 };
@@ -341,7 +342,7 @@ State g;
 constexpr VkDeviceSize kLutOffset = kRing * kCbBlocks * kCbSlot;
 
 void say(const char* what, VkResult r) {
-    std::fprintf(stderr, "qilin: FSR 3: %s failed (VkResult %d)\n", what, int(r));
+    qilin::host::note("qilin: FSR 3: %s failed (VkResult %d)", what, int(r));
 }
 
 uint32_t memory_type(uint32_t allowed, VkMemoryPropertyFlags wanted) {
@@ -404,7 +405,8 @@ bool make_image(Image& r, const ResDesc& d, uint32_t w, uint32_t h) {
     alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     res = vkAllocateMemory(g.dev.device, &alloc, nullptr, &r.memory);
     if (res != VK_SUCCESS) return say("vkAllocateMemory", res), false;
-    vkBindImageMemory(g.dev.device, r.image, r.memory, 0);
+    res = vkBindImageMemory(g.dev.device, r.image, r.memory, 0);
+    if (res != VK_SUCCESS) return say("vkBindImageMemory", res), false;
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = r.image;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -497,11 +499,7 @@ bool make_shared() {
     return true;
 }
 
-bool make_variant(bool hdr) {
-    Variant& v = g.variants[hdr];
-    if (v.made) return true;
-    if (v.failed) return false;
-    v.failed = true;  // until it's done
+bool build_variant(Variant& v, bool hdr) {
     uint32_t counts[4] = {};  // sampled, storage, uniform, sampler descriptors in a ring slot
     uint32_t sets = 0;
     for (uint32_t p = 0; p < kPassCount; ++p) {
@@ -515,7 +513,7 @@ bool make_variant(bool hdr) {
             for (const Name& n : kNames)
                 if (n.name == name) found = &n;
             if (!found || b.set >= kMaxSets || descriptor_type(b.kind) == VK_DESCRIPTOR_TYPE_MAX_ENUM) {
-                std::fprintf(stderr, "qilin: FSR 3: a pass names %.*s, which isn't known\n", int(name.size()), name.data());
+                qilin::host::note("qilin: FSR 3: a pass names %.*s, which isn't known", int(name.size()), name.data());
                 return false;
             }
             pl.srcs.push_back(found->src);
@@ -587,7 +585,6 @@ bool make_variant(bool hdr) {
         }
     }
     v.made = true;
-    v.failed = false;
     return true;
 }
 
@@ -601,6 +598,15 @@ void destroy_variant(Variant& v) {
     }
     if (v.pool) vkDestroyDescriptorPool(g.dev.device, v.pool, nullptr);
     v = Variant{};
+}
+
+// The passes' pipelines, made at the first use. Refused part way (memory short just then), what there is is undone,
+// for another try at a later call.
+bool make_variant(bool hdr) {
+    Variant& v = g.variants[hdr];
+    if (v.made || build_variant(v, hdr)) return true;
+    destroy_variant(v);
+    return false;
 }
 
 // What this frame's bindings are (the srvResources/uavResources swaps).
@@ -862,8 +868,8 @@ bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
     const uint32_t shading_y = (uint32_t(float(in.render_h) * 0.5f) + kRegion - 1) / kRegion;
 
     if (reset) {
-        clear(cmd, r[odd ? kAccumulation2 : kAccumulation1], 0.0f);
-        clear(cmd, r[kSpdMips], 0.0f);
+        // (Not twice in one batch, where two writes of an image have no order: new ones are cleared above, the mips below.)
+        if (!first) clear(cmd, r[odd ? kAccumulation2 : kAccumulation1], 0.0f);
         clear(cmd, r[kFrameInfo], -1.0f, 1.0f);
     }
     clear(cmd, r[kReconstructedDepth], 1.0f);  // the farthest depth, as float bits

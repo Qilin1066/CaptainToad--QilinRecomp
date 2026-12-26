@@ -79,6 +79,7 @@ MAX_FRAME = (1 << 64) - 1
 
 # ---- the script grammar (runtime/replay/src/script.cpp; both read runtime/replay/tests/script_corpus.txt) ----------
 
+CONTROLS = ("hide_hud", "fast_forward")  # (the program's own)
 BUTTONS = {b.lower() for b in ("A", "B", "X", "Y", "L", "R", "ZL", "ZR", "Plus", "Minus", "Up", "Down", "Left",
                                "Right", "LStick", "RStick")}
 _FRAMES = re.compile(r"[0-9]+")
@@ -186,6 +187,11 @@ def check_line(text: str) -> str | None:
         if v is None:
             return f"{verb} takes x,y,z"
         return None if all(abs(x) <= 100 for x in v) else f"{verb} is out of range"
+    if verb == "mouse":
+        v = _floats(values, 2)
+        if v is None:
+            return "mouse takes x,y"
+        return None if all(abs(x) <= 1000 for x in v) else "mouse is out of range"
     if verb == "shot":
         if held:
             return "shot isn't held"
@@ -194,6 +200,9 @@ def check_line(text: str) -> str | None:
         if held:
             return f"{verb} isn't held"
         return f"{verb} takes nothing" if args else None
+    if verb == "control":
+        known = len(args) == 1 and args[0].lower() in CONTROLS
+        return None if known else "control takes one of " + " ".join(CONTROLS)
     for b in w[i:]:
         if b.lower() not in BUTTONS:
             return f"no input called {b}"
@@ -1499,6 +1508,7 @@ def run_scene(command: list[str], name: str, scene: dict, out: Path, save: Path 
     target = out / f"{name}{tag}.txt"
     limit = scene_timeout(scene, timeout)
     problems = []
+    stopped = False
     recorded = None
     timing_result = None
     shot_count = None
@@ -1537,6 +1547,7 @@ def run_scene(command: list[str], name: str, scene: dict, out: Path, save: Path 
                 proc.kill()
                 proc.wait()
                 code = -1
+                stopped = True
                 problems.append(f"stopped after {limit:g} s")
             except (KeyboardInterrupt, InterruptedError):
                 proc.kill()
@@ -1584,8 +1595,8 @@ def run_scene(command: list[str], name: str, scene: dict, out: Path, save: Path 
         if cancelled is not None and cancelled.is_set():
             raise InterruptedError("replay cancelled")
         publish_staged(out.resolve(), stage, targets)
-    if code != 0 and not problems:
-        problems.append(f"the game exited with {code}")
+    if code != 0 and not stopped:  # first: what else is wrong mostly follows from it
+        problems.insert(0, f"the game exited with {code}")
     return Run(code=code, wall=wall, hashes=target, log=log, problems=problems, audio=recorded,
                shots=out / screenshots.name if screenshots is not None else None,
                shot_count=shot_count, timing=timing_result)

@@ -24,6 +24,10 @@ int g_wanted = 1;
 std::array<int, kIdSlots> g_slot_player = slots_for(Config{}.handheld);
 Pointer g_pointer;
 std::array<bool, kPlayers> g_recentre_held{};
+struct Kept {
+    bool on = false, pressed = false;
+};
+std::array<Kept, kPlayers> g_kept{};  // each player's Config::kept_button
 
 void reset_slots() {
     const auto slots = slots_for(g_config.handheld && g_console_allowed);
@@ -124,6 +128,21 @@ qilin::host::PadState poll_pad(int player) {
         g_recentre_held[size_t(player)] = press;
     }
     pad.buttons &= ~kPadRecentre;
+    if (g_config.kept_button && player >= 0 && player < kPlayers) {
+        Kept& k = g_kept[size_t(player)];
+        const bool press = (pad.buttons & g_config.kept_button) != 0;
+        if (!connected(player)) k.on = false;
+        else if (press && !k.pressed) k.on = !k.on;
+        k.pressed = press;
+        // (Not while nothing is read: the window in the background.)
+        if (k.on && g_source && g_source->focused()) pad.buttons |= g_config.kept_button;
+    }
+    if (pad.buttons & g_config.camera_button) {
+        if (pad.left_x != 0 || pad.left_y != 0) pad.right_x = pad.left_x, pad.right_y = pad.left_y;
+        pad.left_x = pad.left_y = 0;
+        pad.buttons &= ~(pad.stick_buttons | g_config.camera_button);
+        pad.stick_buttons = 0;
+    }
     if (player != 0 || !g_config.stick_pointer) return pad;
 
     Pointer& p = g_pointer;
@@ -165,6 +184,7 @@ void set_pad_source(PadSource* source) {
     detail::clear_npad_history();
     detail::reset_motion_inputs();
     detail::g_recentre_held = {};
+    detail::g_kept = {};
     detail::g_pointer.toggle_held = false;
     detail::g_pointer.last = {};
     detail::g_pointer.touching = false;
@@ -184,6 +204,7 @@ void set_config(const Config& config) {
         detail::g_pointer.toggle_held = false;
         detail::g_pointer.turn_x = detail::g_pointer.turn_z = 0;
     }
+    if (before.kept_button != config.kept_button) detail::g_kept = {};
     detail::g_config = config;
     if (remap) detail::reset_slots();
     if (!config.stick_pointer) detail::g_pointer.on = false;
@@ -225,6 +246,7 @@ void reset() {
     detail::g_console_allowed = true;
     detail::g_wanted = 1;
     detail::g_recentre_held = {};
+    detail::g_kept = {};
     detail::reset_slots();
     detail::g_pointer = {};
     detail::reset_npad();

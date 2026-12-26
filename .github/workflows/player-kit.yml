@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # to create the release and attach the download
+  contents: read   # (the release job alone may write)
 
 env:
   LLVM_MINGW: "20261104"
@@ -62,7 +62,7 @@ jobs:
       - name: The game (tools/game.conf)
         env:
           GAME: ${{ matrix.game }}
-        run: sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
+        run: sh tools/player-kit/game-info.sh env "$GAME" >> "$GITHUB_ENV"
       - name: Annotate compiler messages
         run: echo "::add-matcher::.github/matchers/compilers.json"
       - name: Ninja and zip (Linux, for the cross build)
@@ -71,11 +71,11 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
           base=https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW
-          curl -sSfL --retry 3 --retry-all-errors -o cross.tar.xz "$base/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
-          curl -sSfL --retry 3 --retry-all-errors -o windows.zip "$base/llvm-mingw-$LLVM_MINGW-ucrt-x86_64.zip"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o cross.tar.xz "$base/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o windows.zip "$base/llvm-mingw-$LLVM_MINGW-ucrt-x86_64.zip"
           echo "$LLVM_MINGW_CROSS_SHA256  cross.tar.xz" | sha256sum -c
           echo "$LLVM_MINGW_WINDOWS_SHA256  windows.zip" | sha256sum -c
-          curl -sSfL --retry 3 --retry-all-errors -o python.tar.gz \
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o python.tar.gz \
             "https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_RELEASE/cpython-$PBS_PYTHON%2B$PBS_RELEASE-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
           echo "$PBS_WINDOWS_SHA256  python.tar.gz" | sha256sum -c
           echo "PYTHON_ARCHIVE=$PWD/python.tar.gz" >> "$GITHUB_ENV"
@@ -133,7 +133,7 @@ jobs:
         env:
           GAME: ${{ matrix.game }}
         run: |
-          sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
+          sh tools/player-kit/game-info.sh env "$GAME" >> "$GITHUB_ENV"
           version="$(sh tools/player-kit/game-info.sh version "$GAME")"
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
@@ -157,6 +157,8 @@ jobs:
     name: ${{ matrix.game }} release
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: write   # to create the release and attach the download
     steps:
       - uses: actions/checkout@v5
         with:
@@ -165,38 +167,13 @@ jobs:
         env:
           GAME: ${{ matrix.game }}
         run: |
-          sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
+          sh tools/player-kit/game-info.sh env "$GAME" >> "$GITHUB_ENV"
           version="$(sh tools/player-kit/game-info.sh version "$GAME")"
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64
-      # The release may already be there (the Linux or macOS download's
-      # workflow made it), or be made by one of them at the same moment:
-      # upload if it exists, else create it, and once more after a pause if
-      # that lost the race.
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          zip="$PACKAGE-$VERSION-windows-x64.zip"
-          # The release's text, the same whichever workflow makes the release.
-          notes=$(cat <<EOF
-          You need your own copy of the game, $DISC, as NSP files (the game, its 1.3.0 update and any add-on content) in one folder with your own console's prod.keys and title.keys (in it or in a keys folder inside it); or the game already extracted. A single NSP file or an XCI cartridge image isn't read. The keys are only read where they are, never copied. Choose your game files in the launcher (or drag the folder onto the window); the first start extracts the game and builds it, which takes a while. No game data is in the downloads.
-
-          - Windows: $PACKAGE-$VERSION-windows-x64.zip. Unzip it, open the folder and double-click Play $TITLE.exe.
-          - Linux: $PACKAGE-$VERSION-linux-x86_64.tar.gz, or -linux-arm64.tar.gz for ARM computers such as a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS only). Unpack it and double-click Play $TITLE.
-          - Android (Android 13 or newer, an ARM64 phone with a Vulkan 1.3 driver, about 12 GB free for the build, and a controller to play): $PACKAGE-$VERSION-android.apk. It lifts and builds the game on the phone itself from your own game files, extracted on a computer into a folder (the one holding exefs/main, exefs/sdk and romfs) and copied to the phone: install the APK, Choose game folder, then Build game (it takes a long time on a phone; keep it plugged in), then Play.
-
-          Changes: $CHANGELOG.
-          EOF
-          )
-          attach() {
-            if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-              gh release upload "$GITHUB_REF_NAME" "$zip" --clobber
-            else
-              gh release create "$GITHUB_REF_NAME" "$zip" --title "$TITLE QilinRecomp $VERSION" \
-                --notes "$notes"
-            fi
-          }
-          attach || { sleep 20; attach; }
+        run: sh tools/player-kit/attach-release.sh "$GAME" "$VERSION" "$PACKAGE-$VERSION-windows-x64.zip"

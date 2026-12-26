@@ -146,6 +146,8 @@ void Player::resolve() {
         const Line& line = *input.line;
         if (line.action == Action::kTouch) {
             if (live(input, frame_)) touches_.push_back(input);
+        } else if (line.action == Action::kControl || line.action == Action::kMouse) {
+            if (live(input, frame_)) controls_.push_back(input);
         } else if (line.player >= 0 && line.player < kMaxPlayers) {
             if (line.action == Action::kGyro || line.action == Action::kAccel) {
                 const uint64_t oldest = oldest_motion_frame(frame_);
@@ -264,6 +266,7 @@ void Player::on_present() {
     frame_ = frame_offset(frame_, 1);
     const auto expired = [&](const Active& a) { return !live(a, frame_); };
     std::erase_if(touches_, expired);
+    std::erase_if(controls_, expired);
     const uint64_t oldest = oldest_motion_frame(frame_);
     for (size_t i = 0; i < pads_.size(); ++i) {
         if (std::erase_if(pads_[i], expired)) pad_cache_[i].reset();
@@ -321,6 +324,19 @@ std::vector<std::string> Player::shots(uint64_t frame) const {
 bool Player::has_shot(uint64_t frame) const {
     const std::lock_guard l(lock_);
     return shots_.contains(frame);
+}
+
+bool Player::control_held(std::string_view name) const {
+    const std::lock_guard l(lock_);
+    return std::ranges::any_of(controls_, [name](const Active& a) { return a.line->name == name; });
+}
+
+bool Player::mouse_motion(float& dx, float& dy) const {
+    const std::lock_guard l(lock_);
+    dx = dy = 0;
+    for (const Active& a : controls_)
+        if (a.line->action == Action::kMouse) dx += a.line->value[0], dy += a.line->value[1];
+    return dx != 0 || dy != 0;
 }
 
 size_t Player::waiting() const {

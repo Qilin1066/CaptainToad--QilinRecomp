@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -24,17 +25,58 @@ ABIS = {
                "triple": "x86_64-linux-android", "clang_arch": "x86_64"},
 }
 
+# What the generated code and the runtime's headers never reach, of the 3,900 headers a build would unpack and read
+# through on the phone: libc++ again for C++03, the libraries the game reaches by dlopen or not at all, the other
+# processors' folders and intrinsics. DeviceBuild.selfTest compiles with what is left.
+SYSTEM_HEADERS = {"c++", "bits", "linux", "asm-generic", "android", "sys", "arpa", "net", "netinet"}
+CLANG_HEADERS = {
+    "aarch64": r"arm_(neon|vector_types|bf16|fp16|acle|neon_sve_bridge)",
+    "x86_64": r".*intrin0?|cpuid|mm_malloc|mm3dnow|cet|vadefs|yvals_core",
+}
+COMMON_CLANG_HEADERS = r"(__)?(std|float|stddef|stdarg|limits|inttypes|iso646|tgmath|unwind|varargs|builtins|ptrauth).*"
+
+
+def system_headers(include, triple):
+    """The sysroot's headers the phone's compiler gets: (file, path below include)."""
+    for path in sorted(include.rglob("*")):
+        name = path.relative_to(include)
+        if not path.is_file():
+            continue
+        if len(name.parts) > 1 and name.parts[0] not in SYSTEM_HEADERS | {triple}:
+            continue
+        if name.parts[0] == "linux" and len(name.parts) > 2 or name.parts[:3] in (("c++", "v1", "__cxx03"), ("c++", "v1", "experimental")):
+            continue
+        yield path, name.as_posix()
+
+
+def clang_headers(include, arch):
+    """The same of the compiler's own headers."""
+    wanted = re.compile(rf"(?:{CLANG_HEADERS[arch]}|{COMMON_CLANG_HEADERS})\.h")
+    for path in sorted(include.iterdir()):
+        if path.is_file() and wanted.fullmatch(path.name):
+            yield path, path.name
+
+
+# Python's modules the lifter and the shader step have no use for (tools/tests/android_package_test.py runs their imports
+# without them), and the libraries only those need.
+UNUSED_FOLDERS = {"__pycache__", "ensurepip", "test", "idlelib", "tkinter", "turtledemo", "pydoc_data", "_pyrepl", "unittest",
+                  "sqlite3", "curses", "dbm", "wsgiref", "xmlrpc", "venv", "site-packages"}
+UNUSED_MODULES = {"_ssl", "_sqlite3", "_zstd", "_lsprof", "_curses", "_curses_panel", "_remote_debugging"}
+
+
 def python_assets(python):
-    excluded = {"__pycache__", "ensurepip", "test", "idlelib", "tkinter", "site-packages"}
+    def unused(path):
+        name = path.name.split(".")[0]
+        return path.parent.name == "lib-dynload" and (name in UNUSED_MODULES or name.startswith(("_test", "_xx", "xx", "_ctypes_test")))
 
     def inaccessible(error):
         raise error
 
     for folder, dirs, files in os.walk(python, onerror=inaccessible):
-        dirs[:] = sorted(name for name in dirs if name not in excluded)
+        dirs[:] = sorted(name for name in dirs if name not in UNUSED_FOLDERS and not name.startswith("config-"))
         for name in sorted(files):
             file = Path(folder) / name
-            if file.is_file():
+            if file.is_file() and not unused(file):
                 yield file, "python/lib/python3.14/" + file.relative_to(python).as_posix()
 
 
@@ -71,10 +113,8 @@ def package_device_builder(kit, build, compiler, ndk, args):
     native.mkdir(parents=True)
     shutil.copy2(compiler, native / "libqilin_clang.so")
     shutil.copy2(build / "qilin", native / "libqilin_lift.so")
-    for name in ("libpython3.14.so", "libssl_python.so", "libcrypto_python.so", "libsqlite3_python.so"):
+    for name in ("libpython3.14.so", "libcrypto_python.so"):  # (the second for hashlib)
         shutil.copy2(args.python_prefix / "lib" / name, native / name)
-    shutil.copy2(args.python_prefix / "lib/libcrypto.so", native / "libcrypto.so")
-    shutil.copy2(args.python_prefix / "lib/libssl.so", native / "libssl.so")
     shutil.copy2(args.python_tools / "libqilin_python.so", native / "libqilin_python.so")
     shutil.copy2(args.capstone_library, native / "libcapstone.so")
     # The self-test APK runs no shader translation (DeviceBuild.selfTest): it has none.
@@ -87,12 +127,13 @@ def package_device_builder(kit, build, compiler, ndk, args):
     shutil.copy2(compiler.with_name("LICENSE"), assets / "licenses/Zig.txt")
     shutil.copy2(ndk / "NOTICE.toolchain", assets / "licenses/NDK.txt")
     with zipfile.ZipFile(assets / "device-kit.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for source, prefix in ((kit / "include", "include"),
-                               (headers, "clang/include"),
-                               (sysroot / "usr/include", "sysroot/usr/include")):
-            for path in sorted(source.rglob("*")):
-                if path.is_file():
-                    archive.write(path, prefix + "/" + path.relative_to(source).as_posix())
+        for path in sorted((kit / "include").rglob("*")):
+            if path.is_file():
+                archive.write(path, "include/" + path.relative_to(kit / "include").as_posix())
+        for prefix, found in (("clang/include/", clang_headers(headers, spec["clang_arch"])),
+                              ("sysroot/usr/include/", system_headers(sysroot / "usr/include", triple))):
+            for path, name in found:
+                archive.write(path, prefix + name)
         archive.write(build / "kit/captaintoad/libcaptaintoad_kit.a", "runtime.a")
         for file, member in python_assets(python):
             archive.write(file, member)

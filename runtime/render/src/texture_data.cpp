@@ -10,6 +10,7 @@
 
 #include "nx/gpu/format.hpp"
 #include "nx/gpu/texture.hpp"
+#include "row_crew.hpp"
 
 namespace nx::render::detail {
 
@@ -33,10 +34,10 @@ namespace {
 
 nx::gpu::HostCaps g_caps;
 
-bool attachment(VkPhysicalDevice physical, VkFormat format) {
+bool can(VkPhysicalDevice physical, VkFormat format, VkFormatFeatureFlags all) {
     VkFormatProperties p{};
     vkGetPhysicalDeviceFormatProperties(physical, format, &p);
-    return (p.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    return (p.optimalTilingFeatures & all) == all;
 }
 
 // NVN's BC formats (0x41..0x50) as the decoder's.
@@ -50,6 +51,10 @@ bool bc_format(uint32_t nvn, nx::gpu::BcFormat& f) {
     return true;
 }
 
+// The channels a BC format has where they are fewer than RGBA8's: BC4 one, BC5 two. Decoded for a device without BC they
+// are kept as that many bytes a texel, a quarter or half of the memory for the same values (the rest reads 0, 0, 1).
+uint32_t bc_channels(uint32_t nvn) { return nvn == 0x49 || nvn == 0x4a ? 1 : nvn == 0x4b || nvn == 0x4c ? 2 : 4; }
+
 uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
 }  // namespace
@@ -58,8 +63,12 @@ void configure(VkPhysicalDevice physical, bool bc, bool astc) {
     // What the device lacks is decoded at upload.
     g_caps.astc_ldr = astc;
     g_caps.bc = bc;
-    g_caps.d24_unorm_s8 = attachment(physical, VK_FORMAT_D24_UNORM_S8_UINT);
-    g_caps.x8_d24 = attachment(physical, VK_FORMAT_X8_D24_UNORM_PACK32);
+    constexpr VkFormatFeatureFlags depth = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    constexpr VkFormatFeatureFlags sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    g_caps.d24_unorm_s8 = can(physical, VK_FORMAT_D24_UNORM_S8_UINT, depth);
+    g_caps.x8_d24 = can(physical, VK_FORMAT_X8_D24_UNORM_PACK32, depth);
+    g_caps.a4b4g4r4 = can(physical, VK_FORMAT_A4B4G4R4_UNORM_PACK16, sampled);
+    g_caps.b5g6r5 = can(physical, VK_FORMAT_B5G6R5_UNORM_PACK16, sampled | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
 }
 
 HostFormat host_format(uint32_t nvn_format) {
@@ -78,6 +87,12 @@ HostFormat host_format(uint32_t nvn_format) {
         case nx::gpu::Aspect::stencil: f.aspect = VK_IMAGE_ASPECT_STENCIL_BIT; break;
         case nx::gpu::Aspect::depth_stencil: f.aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT; break;
         default: f.aspect = VK_IMAGE_ASPECT_COLOR_BIT; break;
+    }
+    if (i.decode == nx::gpu::Decode::bc) {
+        if (nvn_format == 0x49) f.vk = VK_FORMAT_R8_UNORM;
+        if (nvn_format == 0x4a) f.vk = VK_FORMAT_R8_SNORM;
+        if (nvn_format == 0x4b) f.vk = VK_FORMAT_R8G8_UNORM;
+        if (nvn_format == 0x4c) f.vk = VK_FORMAT_R8G8_SNORM;
     }
     f.numeric = numeric_of(f.vk);
     for (int k = 0; k < 4; ++k) f.swizzle[k] = i.swizzle[k];
@@ -99,8 +114,10 @@ VkFormat fallback_format(VkFormat format) {
     }
 }
 
-bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& out) try {
-    out = {};
+bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& out,
+                 const std::function<uint8_t*(size_t bytes)>& place, bool shared) try {
+    out.bytes.clear();
+    out.regions.clear();
     if (!format.upload || !desc.memory || format.bytes == 0) return false;
     const bool is3d = desc.dim == Dim::D3;
     const bool arrayed = desc.dim == Dim::D1Array || desc.dim == Dim::D2Array || desc.dim == Dim::Cube ||
@@ -116,7 +133,7 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
     const nx::gpu::TextureLayout layout = nx::gpu::describe_texture(t);
     if (layout.levels.empty()) return false;
 
-    std::vector<uint8_t> elements;
+    std::vector<uint8_t>& elements = out.elements;
     if (layout.linear_size > elements.max_size()) return false;
 
     // Validate the guest storage before allocating the intermediate buffer.
@@ -143,7 +160,18 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
         case nx::gpu::Decode::astc: break;
         default: return false;
     }
-    LinearData result;
+    LinearData& result = out;
+    // In pieces of an eighth of what each thread would get, for the threads that are held up.
+    static const nx::gpu::ShareRows with_crew = [](uint64_t count, const std::function<void(uint64_t, uint64_t)>& part) {
+        row_crew().run(count, std::max<uint64_t>(count / 32, 1), part);
+    };
+    static const nx::gpu::ShareRows alone;
+    const nx::gpu::ShareRows& share = shared ? with_crew : alone;
+    const auto fail = [&] {
+        out.bytes.clear();
+        out.regions.clear();
+        return false;
+    };
     result.regions.reserve(layout.levels.size());
     uint64_t decoded_end = 0;
     const uint64_t max_bytes = result.bytes.max_size();
@@ -157,9 +185,9 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
             const uint64_t texel = decode == nx::gpu::Decode::bc6h ? 8 : 4;
             const uint64_t slices = uint64_t(layout.layers) * l.depth;
             const uint64_t area = uint64_t(l.width) * l.height;
-            if (slices > UINT32_MAX || decoded_end > max_bytes - 15) return false;
+            if (slices > UINT32_MAX || decoded_end > max_bytes - 15) return fail();
             r.bufferOffset = align(decoded_end, 16);
-            if (area > (max_bytes - r.bufferOffset) / slices / texel) return false;
+            if (area > (max_bytes - r.bufferOffset) / slices / texel) return fail();
             decoded_end = r.bufferOffset + area * slices * texel;
         }
         result.regions.push_back(r);
@@ -167,24 +195,33 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
 
     const size_t input_size = static_cast<size_t>(layout.linear_size);
     const bool tight = desc.stride && desc.stride == row_bytes;
+    const bool placing = place && decode == nx::gpu::Decode::none;
     std::span<const uint8_t> input;
     if (tight) {
         // All rows and layers are already packed. Software decoders can read them directly.
         input = {desc.memory, input_size};
     } else {
-        elements.resize(input_size);
+        std::span<uint8_t> into;
+        if (placing) {
+            into = {place(input_size), input_size};
+        } else {
+            elements.resize(input_size);
+            into = elements;
+        }
         if (desc.stride) {
             for (uint64_t y = 0; y < rows; ++y)
-                std::memcpy(elements.data() + y * row_bytes, desc.memory + y * desc.stride, static_cast<size_t>(row_bytes));
-        } else if (!nx::gpu::deswizzle_texture(layout, {desc.memory, size_t(layout.tiled_size)}, elements)) {
-            return false;
+                std::memcpy(into.data() + y * row_bytes, desc.memory + y * desc.stride, static_cast<size_t>(row_bytes));
+        } else if (!nx::gpu::deswizzle_texture(layout, {desc.memory, size_t(layout.tiled_size)}, into, share)) {
+            return fail();
         }
-        input = elements;
+        input = into;
     }
 
-    if (decode == nx::gpu::Decode::none) {
+    if (placing) {
+        if (tight) std::memcpy(place(input_size), input.data(), input_size);
+    } else if (decode == nx::gpu::Decode::none) {
         if (tight) result.bytes.assign(input.begin(), input.end());
-        else result.bytes = std::move(elements);
+        else result.bytes.swap(elements);
     } else {
         result.bytes.resize(static_cast<size_t>(decoded_end));
         for (size_t level = 0; level < layout.levels.size(); ++level) {
@@ -193,14 +230,31 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
             const auto src = input.subspan(l.linear_offset, l.linear_layer_size * layout.layers);
             const auto dst = std::span<uint8_t>(result.bytes).subspan(result.regions[level].bufferOffset);
             if (decode == nx::gpu::Decode::astc)
-                nx::gpu::decode_astc(src, l.width, l.height, slices, format.block_width, format.block_height, format.srgb, dst);
-            else if (!nx::gpu::decode_bc(bc, src, l.width, l.height, slices, dst))
-                return false;
+                nx::gpu::decode_astc(src, l.width, l.height, slices, format.block_width, format.block_height, format.srgb,
+                                     dst, share);
+            else if (!nx::gpu::decode_bc(bc, src, l.width, l.height, slices, dst, share))
+                return fail();
+        }
+        // Moved together to the channels the format has, from the front on: nothing is written before it was read.
+        if (const uint32_t channels = decode == nx::gpu::Decode::bc ? bc_channels(format.nvn) : 4; channels < 4) {
+            uint64_t end = 0;
+            for (VkBufferImageCopy& r : result.regions) {
+                const uint8_t* from = result.bytes.data() + r.bufferOffset;
+                r.bufferOffset = align(end, 16);
+                uint8_t* to = result.bytes.data() + r.bufferOffset;
+                const uint64_t texels = uint64_t(r.imageExtent.width) * r.imageExtent.height * r.imageExtent.depth * r.imageSubresource.layerCount;
+                if (channels == 1)
+                    for (uint64_t k = 0; k < texels; ++k) to[k] = from[4 * k];
+                else
+                    for (uint64_t k = 0; k < texels; ++k) to[2 * k] = from[4 * k], to[2 * k + 1] = from[4 * k + 1];
+                end = r.bufferOffset + texels * channels;
+            }
+            result.bytes.resize(size_t(end));
         }
     }
-    out = std::move(result);
     return true;
 } catch (const std::bad_alloc&) {
+    out = {};
     return false;
 }
 

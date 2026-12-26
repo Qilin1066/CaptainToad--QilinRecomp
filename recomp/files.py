@@ -10,19 +10,26 @@ writes.
 --stamp FILE: after a lift, FILE records what it was made from (the module, this package's sources, the options,
 the Python) and the SHA-256 of every file written. A lift with the same inputs, whose files are all still there and
 unchanged, does nothing. That is the player kit's rebuild after an update that leaves the lifter alone. The stamp
-lives outside the output folder: the launcher keys every object on that folder's other files.
+lives outside the output folder: the launcher keys every object on that folder's other files. While a lift is at
+work, FILE.part names the files it has written, so that one that was cut off (a phone that ended it) goes on from
+there instead of emitting every file again.
 """
 import collections
+import copy
 import hashlib
 import io
 import json
-import multiprocessing
 import os
 import pickle
+import queue
 import re
+import signal
+import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 
 INSNS_PER_FILE = 12000
 
@@ -104,15 +111,19 @@ def file_name(k):
 def write_code(e, funcs, out, k, members):
     """Emits one file's functions with the emitter e and writes it; returns (handled, unhandled) of its own."""
     e.handled, e.unhandled = 0, collections.Counter()
-    text = '#include "funcs.h"\n\n' + "\n\n".join(e.function(funcs[i]) for i in members) + "\n"
+    code = "\n\n".join(e.function(funcs[i]) for i in members)
+    # Only the functions this file calls or holds: the module's 40,000 declarations took the C++ compiler half a second
+    # in each of its files, and one function more or less would have made every file new.
+    names = sorted(set(re.findall(rf"\b{re.escape(e.prefix)}_[0-9A-F]{{8}}(?=\()", code)))
+    text = '#include "funcs.h"\n\n' + "".join(f"void {n}(nx::CPU& c);\n" for n in names) + "\n" + code + "\n"
     write_if_changed(os.path.join(out, file_name(k)), text)
     return e.handled, e.unhandled
 
 
-# A worker's peak (it holds the module's analysis: about 650 MB for Captain Toad's main), and the lifting process's
-# own while it hands the analysis over (about 1 GB).
-WORKER_MB = 800
-PARENT_MB = 1200
+# A worker's peak (about 180 MB for Captain Toad's main, and half as much again to be safe), and the lifting process's
+# own while it hands the analysis over (about 440 MB).
+WORKER_MB = 270
+PARENT_MB = 700
 
 
 def available_memory():
@@ -138,7 +149,7 @@ def available_memory():
 
 
 def default_jobs():
-    """QILIN_LIFT_JOBS, else the processors, at most 8 and as many as the free memory holds."""
+    """QILIN_LIFT_JOBS, else the processors, at most 8 and as many as the free memory (or its half) holds."""
     text = os.environ.get("QILIN_LIFT_JOBS", "").strip()
     if text.isascii() and text.isdecimal():
         try:
@@ -158,35 +169,98 @@ def default_jobs():
     jobs = max(1, min(cpus or 1, 8))
     free = available_memory()
     if free is not None:
+        if os.environ.get("QILIN_LIFT_BESIDE") == "1":  # another module's lift runs beside this one (qilin lift)
+            free //= 2
         jobs = min(jobs, max(1, (free // (1 << 20) - PARENT_MB) // WORKER_MB))
     return jobs
 
 
 class Workers:
     """The worker processes, started before the module's analysis so that their start (a Python each, capstone) runs
-    while the analysis does. jobs 1, or a Python without working multiprocessing: none, and the files are written by
-    this process."""
+    while the analysis does. jobs 1, or a system that starts none: none, and the files are written by this process.
+
+    Plain processes on two pipes each, not multiprocessing's: Android's Python is made without it (a phone lifted on
+    one of its eight cores), and its Pool waits for ever for the file of a worker the system has ended."""
 
     def __init__(self, jobs):
-        self.pool = None
+        self.running = []
         self.jobs = 1
         if jobs > 1:
+            command = [sys.executable or "python3", "-I"] + (["-B"] if sys.dont_write_bytecode else []) + ["-c", SERVE, json.dumps(sys.path)]
             try:
-                # spawn everywhere: the same behaviour on Windows, macOS and Linux (no fork of a process with threads).
-                self.pool = multiprocessing.get_context("spawn").Pool(jobs)
-                self.jobs = jobs
-            except (ImportError, OSError, NotImplementedError) as err:
-                print(f"  one process: {err}")
+                for _ in range(jobs):
+                    self.running.append(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+            except OSError as err:
+                print(f"  {len(self.running) or 'one'} process{'es' if len(self.running) > 1 else ''}: {err}")
+            self.jobs = max(1, len(self.running))
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
-        if self.pool is not None:
-            self.pool.terminate()
-            self.pool.join()
-            self.pool = None
+        for process in self.running:
+            process.kill()
+        for process in self.running:
+            process.wait()
+            for pipe in (process.stdin, process.stdout):
+                try:
+                    pipe.close()
+                except OSError:  # (what was still to be sent)
+                    pass
+        self.running = []
         return False
+
+    def results(self, tasks):
+        """Each task's number and _run's result, as they come. Those left over when every worker has been ended stay in tasks."""
+        answers = queue.SimpleQueue()
+
+        def feed(process):
+            while True:
+                try:
+                    task = tasks.popleft()
+                except IndexError:
+                    break
+                try:
+                    pickle.dump(task, process.stdin)
+                    process.stdin.flush()
+                    answer = pickle.load(process.stdout)
+                    answers.put(answer if isinstance(answer, BaseException) else (task[1], answer))
+                except (OSError, EOFError, ValueError, pickle.UnpicklingError):  # it was ended: another writes the file
+                    tasks.appendleft(task)
+                    break
+            answers.put(None)
+
+        for process in self.running:
+            threading.Thread(target=feed, args=(process,), daemon=True).start()
+        for _ in self.running:
+            while (answer := answers.get()) is not None:
+                if isinstance(answer, BaseException):
+                    raise answer
+                yield answer
+
+
+SERVE = "import json, sys; sys.path[:] = json.loads(sys.argv[1]); from recomp import files; files.serve()"
+
+
+def serve():
+    """A worker process: a task at a time from its input, each one's result or exception to its output."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C reaches the parent too, which ends the workers
+    answers, sys.stdout = sys.stdout.buffer, sys.stderr
+    from . import emit  # noqa: F401 (now, while the parent analyses)
+    while True:
+        try:
+            task = pickle.load(sys.stdin.buffer)
+        except EOFError:
+            return
+        try:
+            answer = pickle.dumps(_run(task))
+        except (OSError, ValueError) as err:
+            answer = pickle.dumps(err)
+        except Exception as err:
+            traceback.print_exc()
+            answer = pickle.dumps(RuntimeError(f"{type(err).__name__}: {err}"))
+        answers.write(answer)
+        answers.flush()
 
 
 _worker = (None, None)  # in a worker process: (the state file it was loaded from, (emitter, functions, out))
@@ -206,12 +280,58 @@ def _run(task):
     return write_code(e, funcs, out, k, members)
 
 
-def write_all(e, funcs, out, workers=None, progress=None):
+class Written:
+    """FILE.part: a first line for what the lift is made from, then a line for each file with its SHA-256 and its counts.
+    A file counts only while it still has that SHA-256: nothing is lost by a line or a file that was cut short."""
+
+    def __init__(self, stamp, made_from):
+        self.path = stamp + ".part"
+        self.known = {}
+        key = hashlib.sha256(json.dumps(made_from, sort_keys=True).encode()).hexdigest()
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                lines = f.read().split("\n")
+        except (OSError, UnicodeError):
+            lines = []
+        if lines and lines[0] == key:
+            for line in lines[1:]:
+                try:
+                    name, digest, handled, unhandled = json.loads(line)
+                    self.known[name] = (digest, handled, collections.Counter(unhandled))
+                except (ValueError, TypeError):  # (cut short)
+                    pass
+        self.file = open(self.path, "w", encoding="utf-8")
+        self.file.write(key + "\n")
+
+    def take(self, out, name):
+        """The counts of a file an earlier lift wrote, or None: it is to be written."""
+        digest, handled, unhandled = self.known.get(name, (None, 0, None))
+        try:
+            if digest is None or _sha256(os.path.join(out, name)) != digest:
+                return None
+        except OSError:
+            return None
+        self._add(name, digest, handled, unhandled)
+        return handled, unhandled
+
+    def add(self, out, name, result):
+        self._add(name, _sha256(os.path.join(out, name)), *result)
+
+    def _add(self, name, digest, handled, unhandled):
+        self.file.write(json.dumps([name, digest, handled, dict(unhandled)]) + "\n")
+        self.file.flush()
+
+    def close(self):
+        self.file.close()
+
+
+def write_all(e, funcs, out, workers=None, progress=None, written=None):
     """Writes every file of funcs (plan's split) into out, on the workers (a Workers) or this process; returns the
     file names. The emitter's handled and unhandled counts end up those of the whole module, as one process leaves
-    them."""
+    them. written: a Written, for the files of a lift that was cut off."""
     files = plan(funcs)
     tasks = list(enumerate(files))
+    total = len(tasks)
     handled, unhandled = 0, collections.Counter()
     done = 0
 
@@ -221,20 +341,45 @@ def write_all(e, funcs, out, workers=None, progress=None):
         unhandled.update(result[1])
         done += 1
         if progress:
-            progress(done, len(tasks))
+            progress(done, total)
 
-    pool = workers.pool if workers is not None and len(tasks) > 1 else None
-    if pool is not None:
+    def new(k, result):
+        if written is not None:
+            written.add(out, file_name(k), result)
+        add(result)
+
+    if written is not None:
+        left = []
+        for task in tasks:
+            before = written.take(out, file_name(task[0]))
+            if before is None:
+                left.append(task)
+            else:
+                add(before)
+        if done:
+            print(f"  {done} of {total} files are there from a lift that was cut off", flush=True)
+        tasks = left
+
+    if workers is not None and workers.running and len(tasks) > 1:
         # The analysis goes to the workers through a file (in the system's temporary folder: not beside the output,
-        # whose other files the launcher keys its objects on), each loading it once.
+        # whose other files the launcher keys its objects on), each loading it once. Without the instructions' text: the
+        # emitter reads the module itself, and they were two thirds of what each worker held.
+        analysis = copy.copy(e.an)
+        analysis.insns = {}
         handle, state = tempfile.mkstemp(prefix="recomp-", suffix=".pickle")
         try:
             with os.fdopen(handle, "wb") as f:
-                pickle.dump((e.an, e.abi, e.opts, e.prefix, e.dispatched, funcs, out), f, protocol=pickle.HIGHEST_PROTOCOL)
+                pickle.dump((analysis, e.abi, e.opts, e.prefix, e.dispatched, funcs, out), f, protocol=pickle.HIGHEST_PROTOCOL)
             # Largest first: the longest files don't start last.
             order = sorted(tasks, key=lambda t: -sum(funcs[i].end - funcs[i].start for i in t[1]))
-            for result in pool.imap_unordered(_run, [(state, k, members) for k, members in order]):
-                add(result)
+            left = collections.deque((state, k, members) for k, members in order)
+            for k, result in workers.results(left):
+                new(k, result)
+            if left:
+                print(f"  the worker processes were ended from outside (memory ran short?): one writes the {len(left)} "
+                      "files left", flush=True)
+                for _, k, members in left:
+                    new(k, write_code(e, funcs, out, k, members))
         finally:
             try:
                 os.remove(state)
@@ -242,7 +387,7 @@ def write_all(e, funcs, out, workers=None, progress=None):
                 pass
     else:
         for task in tasks:
-            add(write_code(e, funcs, out, *task))
+            new(task[0], write_code(e, funcs, out, *task))
     e.handled, e.unhandled = handled, unhandled
     names = [file_name(k) for k in range(len(files))]
     # Files an earlier lift wrote that this one didn't (a lifter that splits the module differently): left there,
@@ -318,6 +463,7 @@ def up_to_date(stamp, made_from, out):
 
 def write_stamp(stamp, made_from, out):
     _replace_text(stamp, json.dumps({"inputs": made_from, "outputs": outputs(out)}, indent=1, sort_keys=True))
+    remove_stamp(stamp + ".part")
 
 
 def remove_stamp(stamp):

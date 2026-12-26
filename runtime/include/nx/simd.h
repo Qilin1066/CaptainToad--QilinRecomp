@@ -106,11 +106,6 @@ NX_INLINE V128 st(float32x4_t x) {
 
 // The lane forms through the scalar helpers. Out of line where they are the rare path, so the common one stays small
 // at each of the many call sites.
-#if defined(_MSC_VER) && !defined(__clang__)
-#define NX_SIMD_COLD __declspec(noinline)
-#else
-#define NX_SIMD_COLD __attribute__((noinline, cold))
-#endif
 template <int N>
 NX_INLINE V128 fma_lanes(V128 o, V128 a, V128 b) {
     V128 r = vzero();
@@ -130,11 +125,11 @@ NX_INLINE V128 frecps_lanes(V128 a, V128 b) {
     return r;
 }
 template <int N>
-NX_SIMD_COLD V128 fma_lanes_cold(V128 o, V128 a, V128 b) { return fma_lanes<N>(o, a, b); }
+NX_COLD V128 fma_lanes_cold(V128 o, V128 a, V128 b) { return fma_lanes<N>(o, a, b); }
 template <int N>
-NX_SIMD_COLD V128 frsqrts_lanes_cold(V128 a, V128 b) { return frsqrts_lanes<N>(a, b); }
+NX_COLD V128 frsqrts_lanes_cold(V128 a, V128 b) { return frsqrts_lanes<N>(a, b); }
 template <int N>
-NX_SIMD_COLD V128 frecps_lanes_cold(V128 a, V128 b) { return frecps_lanes<N>(a, b); }
+NX_COLD V128 frecps_lanes_cold(V128 a, V128 b) { return frecps_lanes<N>(a, b); }
 
 }  // namespace simd_detail
 
@@ -173,6 +168,23 @@ NX_INLINE V128 vfmls(V128 o, V128 a, V128 b) {
     return vfmla<N>(o, na, b);
 }
 
+#if defined(NX_SIMD_SSE) && defined(__FMA__)
+namespace simd_detail {
+// Whether FRSQRTS / FRECPS can be computed in one go: b finite, a finite and no smaller than twice the least normal
+// number (halving it is exact). The rest (0 * infinity, NaNs, tiny numbers) goes lane by lane.
+template <int N>
+NX_INLINE bool plain_step(__m128 a, __m128 b) {
+    const __m128i inf = _mm_set1_epi32(0x7F800000);
+    const __m128i ea = _mm_and_si128(_mm_castps_si128(a), inf), eb = _mm_and_si128(_mm_castps_si128(b), inf);
+    const __m128i ok = _mm_and_si128(_mm_cmpgt_epi32(ea, _mm_set1_epi32(0x00800000)),
+                                     _mm_and_si128(_mm_cmplt_epi32(ea, inf), _mm_cmplt_epi32(eb, inf)));
+    constexpr int all = (1 << N) - 1;
+    return (_mm_movemask_ps(_mm_castsi128_ps(ok)) & all) == all;
+}
+NX_INLINE __m128 negated(__m128 a) { return _mm_xor_ps(a, _mm_set1_ps(-0.0f)); }
+}  // namespace simd_detail
+#endif
+
 // FRSQRTS / FRECPS (vector, single precision): (3 - a * b) / 2 and 2 - a * b, fused, as nx::frsqrts / nx::frecps.
 template <int N>
 NX_INLINE V128 vfrsqrts(V128 a, V128 b) {
@@ -183,6 +195,13 @@ NX_INLINE V128 vfrsqrts(V128 a, V128 b) {
     if (fused_in_double<N>(ld(a), ld(b), c3, c3, -0.5, r)) [[likely]]
         return clear_upper<N>(st(r));
     return frsqrts_lanes_cold<N>(a, b);
+#elif defined(NX_SIMD_SSE)
+    const __m128 x = ld(a), y = ld(b);
+    if (plain_step<N>(x, y)) [[likely]]
+        return clear_upper<N>(st(fmadd(negated(_mm_mul_ps(x, _mm_set1_ps(0.5f))), y, _mm_set1_ps(1.5f))));
+    return frsqrts_lanes_cold<N>(a, b);
+#elif defined(NX_SIMD_NEON)
+    return clear_upper<N>(st(vrsqrtsq_f32(ld(a), ld(b))));
 #else
     return frsqrts_lanes<N>(a, b);
 #endif
@@ -197,6 +216,13 @@ NX_INLINE V128 vfrecps(V128 a, V128 b) {
     if (fused_in_double<N>(ld(a), ld(b), c3, c3, -1.0, r)) [[likely]]
         return clear_upper<N>(st(r));
     return frecps_lanes_cold<N>(a, b);
+#elif defined(NX_SIMD_SSE)
+    const __m128 x = ld(a), y = ld(b);
+    if (plain_step<N>(x, y)) [[likely]]
+        return clear_upper<N>(st(fmadd(negated(x), y, _mm_set1_ps(2.0f))));
+    return frecps_lanes_cold<N>(a, b);
+#elif defined(NX_SIMD_NEON)
+    return clear_upper<N>(st(vrecpsq_f32(ld(a), ld(b))));
 #else
     return frecps_lanes<N>(a, b);
 #endif
@@ -217,7 +243,164 @@ NX_INLINE V128 vfsqrt(V128 a) {
 #endif
 }
 
-// TBL with one table register: byte k of t at each index, 0 for indexes past 15. N is 8 or 16 bytes.
+// ---- whole vectors as the compiler's own vector types ------------------------------------------------------------
+// What the lifter writes for the plain lane operations (recomp/emit_vector.py): `c.v[0] = vp<16>(vl<float>(c.v[1]) +
+// vl<float>(c.v[2]))` is one instruction on any host. (Not for MSVC, which has no such types and compiles no lifted code.)
+#if defined(__GNUC__) || defined(__clang__)
+template <typename T>
+struct LanesOf {
+    typedef T full __attribute__((vector_size(16)));
+    typedef T half __attribute__((vector_size(8)));
+};
+template <typename T>
+using Lanes = typename LanesOf<T>::full;
+
+// A register as lanes of T.
+template <typename T>
+NX_INLINE Lanes<T> vl(const V128& v) {
+    Lanes<T> r;
+    std::memcpy(&r, &v, 16);
+    return r;
+}
+
+// Lanes as a register; the 64-bit forms (size 8) clear its upper half.
+template <int size, typename L>
+NX_INLINE V128 vp(L x) {
+    V128 r;
+    if constexpr (size == 8) {
+        Lanes<uint64_t> y;
+        std::memcpy(&y, &x, 16);
+        y = __builtin_shufflevector(y, Lanes<uint64_t>{0, 0}, 0, 2);
+        std::memcpy(&r, &y, 16);
+    } else {
+        std::memcpy(&r, &x, 16);
+    }
+    return r;
+}
+
+// e in every lane.
+template <typename T>
+NX_INLINE Lanes<T> vs(T e) {
+    if constexpr (sizeof(T) == 8) return Lanes<T>{e, e};
+    else if constexpr (sizeof(T) == 4) return Lanes<T>{e, e, e, e};
+    else if constexpr (sizeof(T) == 2) return Lanes<T>{e, e, e, e, e, e, e, e};
+    else return Lanes<T>{e, e, e, e, e, e, e, e, e, e, e, e, e, e, e, e};
+}
+
+NX_INLINE V128 vk(uint64_t low, uint64_t high) {
+    V128 r;
+    r.u64[0] = low, r.u64[1] = high;
+    return r;
+}
+
+// Integer lanes to floating-point ones of their size.
+template <typename F, typename L>
+NX_INLINE Lanes<F> vc(L x) {
+    return __builtin_convertvector(x, Lanes<F>);
+}
+
+// Eight bytes of a register (from byte `from`) as lanes of T, each widened to W.
+template <typename W, typename T, int from>
+NX_INLINE Lanes<W> vw(const V128& v) {
+    typename LanesOf<T>::half h;
+    std::memcpy(&h, v.u8 + from, 8);
+    return __builtin_convertvector(h, Lanes<W>);
+}
+
+// Lanes narrowed to T: the lower half of a register, the upper one zero; or the upper half of `low`.
+template <typename T, typename L>
+NX_INLINE V128 vn(L x) {
+    const typename LanesOf<T>::half h = __builtin_convertvector(x, typename LanesOf<T>::half);
+    uint64_t e;
+    std::memcpy(&e, &h, 8);
+    return vu64(e);
+}
+template <typename T, typename L>
+NX_INLINE V128 vn_high(V128 low, L x) {
+    low.u64[1] = vn<T>(x).u64[0];
+    return low;
+}
+
+// Lanes kept within the range of T.
+template <typename T, typename L>
+NX_INLINE L vsat(L x) {
+    using W = std::remove_cvref_t<decltype(x[0])>;
+    const L high = vs<W>(W(std::numeric_limits<T>::max()));
+    x = x > high ? high : x;
+    if constexpr (std::is_signed_v<W>) {
+        const L low = vs<W>(W(std::numeric_limits<T>::min()));
+        x = x < low ? low : x;
+    }
+    return x;
+}
+
+template <typename T>
+NX_INLINE Lanes<T> vsqadd(Lanes<T> a, Lanes<T> b) {
+    using U = std::make_unsigned_t<T>;
+    const Lanes<U> x = (Lanes<U>)a, y = (Lanes<U>)b, r = x + y;
+    const Lanes<U> limit = (Lanes<U>)(a >> int(sizeof(T) * 8 - 1)) ^ vs<U>(U(std::numeric_limits<T>::max()));
+    return (Lanes<T>)((x ^ r) & (y ^ r)) < vs<T>(0) ? (Lanes<T>)limit : (Lanes<T>)r;
+}
+template <typename T>
+NX_INLINE Lanes<T> vsqsub(Lanes<T> a, Lanes<T> b) {
+    using U = std::make_unsigned_t<T>;
+    const Lanes<U> x = (Lanes<U>)a, y = (Lanes<U>)b, r = x - y;
+    const Lanes<U> limit = (Lanes<U>)(a >> int(sizeof(T) * 8 - 1)) ^ vs<U>(U(std::numeric_limits<T>::max()));
+    return (Lanes<T>)((x ^ y) & (x ^ r)) < vs<T>(0) ? (Lanes<T>)limit : (Lanes<T>)r;
+}
+template <typename T>
+NX_INLINE Lanes<T> vuqadd(Lanes<T> a, Lanes<T> b) {
+    const Lanes<T> r = a + b;
+    return r | (Lanes<T>)(r < a);
+}
+template <typename T>
+NX_INLINE Lanes<T> vuqsub(Lanes<T> a, Lanes<T> b) {
+    return (a - b) & (Lanes<T>)(a > b);
+}
+
+// The lanes of a and b (counted on from a's) named by I.
+template <int size, typename T, int... I>
+NX_INLINE V128 vshuf(const V128& a, const V128& b) {
+    return vp<size>(__builtin_shufflevector(vl<T>(a), vl<T>(b), I...));
+}
+
+// CNT: the bits set in each byte.
+NX_INLINE Lanes<uint64_t> vcnt(const V128& v) {
+    Lanes<uint64_t> x = vl<uint64_t>(v);
+    x = x - ((x >> 1) & vs<uint64_t>(0x5555555555555555ull));
+    x = (x & vs<uint64_t>(0x3333333333333333ull)) + ((x >> 2) & vs<uint64_t>(0x3333333333333333ull));
+    return (x + (x >> 4)) & vs<uint64_t>(0x0F0F0F0F0F0F0F0Full);
+}
+#endif
+
+// The sum of eight bytes, modulo 256.
+NX_INLINE uint8_t sum_bytes(uint64_t v) {
+    // Pairs first: the bytes' carries must not reach their neighbours.
+    v = (v & 0x00FF00FF00FF00FFull) + (v >> 8 & 0x00FF00FF00FF00FFull);
+    return uint8_t(v * 0x0001000100010001ull >> 48);
+}
+
+// FCVTZS (vector, single precision to int32): towards zero, saturating, NaN to 0.
+template <int N>
+NX_INLINE V128 vfcvtzs(V128 a) {
+    using namespace simd_detail;
+#if defined(NX_SIMD_SSE)
+    // CVTTPS2DQ gives 0x80000000 for what does not fit: right for the negative ones, one more than INT32_MAX (all bits
+    // flipped below) for the positive ones, and NaNs are masked out.
+    const __m128 x = ld(a);
+    const __m128i high = _mm_castps_si128(_mm_cmpge_ps(x, _mm_set1_ps(2147483648.0f)));
+    const __m128i r = _mm_and_si128(_mm_xor_si128(_mm_cvttps_epi32(x), high), _mm_castps_si128(_mm_cmpord_ps(x, x)));
+    return clear_upper<N>(st(_mm_castsi128_ps(r)));
+#elif defined(NX_SIMD_NEON)
+    return clear_upper<N>(st(vreinterpretq_f32_s32(vcvtq_s32_f32(ld(a)))));
+#else
+    V128 r = vzero();
+    for (int k = 0; k < N; k++) r.s32[k] = nx::fcvt_sat<int32_t>(a.f32[k]);
+    return r;
+#endif
+}
+
+// TBL: byte k of the table at each index, 0 for indexes past its end. N is 8 or 16 bytes.
 template <int N>
 NX_INLINE V128 vtbl1(V128 t, V128 idx) {
 #if defined(NX_SIMD_NEON)
@@ -226,16 +409,40 @@ NX_INLINE V128 vtbl1(V128 t, V128 idx) {
     if constexpr (N == 8) r.u64[1] = 0;
     return r;
 #elif defined(NX_SIMD_SSE) && defined(__SSSE3__)
-    const __m128i i = _mm_load_si128(reinterpret_cast<const __m128i*>(idx.u8));
-    const __m128i in = _mm_cmpeq_epi8(_mm_min_epu8(i, _mm_set1_epi8(15)), i);
+    // PSHUFB gives 0 where an index's top bit is set: added 0x70 (saturating), any index past 15 has it.
+    const __m128i i = _mm_adds_epu8(_mm_load_si128(reinterpret_cast<const __m128i*>(idx.u8)), _mm_set1_epi8(0x70));
     V128 r;
     _mm_store_si128(reinterpret_cast<__m128i*>(r.u8),
-                    _mm_and_si128(_mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(t.u8)), i), in));
+                    _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(t.u8)), i));
     if constexpr (N == 8) r.u64[1] = 0;
     return r;
 #else
     V128 r = vzero();
     for (int k = 0; k < N; k++) r.u8[k] = idx.u8[k] < 16 ? t.u8[idx.u8[k]] : 0;
+    return r;
+#endif
+}
+
+// ... with two registers, t0 and t1.
+template <int N>
+NX_INLINE V128 vtbl2(V128 t0, V128 t1, V128 idx) {
+#if defined(NX_SIMD_NEON)
+    V128 r;
+    vst1q_u8(r.u8, vqtbl2q_u8(uint8x16x2_t{{vld1q_u8(t0.u8), vld1q_u8(t1.u8)}}, vld1q_u8(idx.u8)));
+    if constexpr (N == 8) r.u64[1] = 0;
+    return r;
+#elif defined(NX_SIMD_SSE) && defined(__SSSE3__)
+    const __m128i i = _mm_load_si128(reinterpret_cast<const __m128i*>(idx.u8)), past = _mm_set1_epi8(0x70);
+    const __m128i low = _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(t0.u8)), _mm_adds_epu8(i, past));
+    const __m128i high = _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(t1.u8)),
+                                          _mm_adds_epu8(_mm_sub_epi8(i, _mm_set1_epi8(16)), past));
+    V128 r;
+    _mm_store_si128(reinterpret_cast<__m128i*>(r.u8), _mm_or_si128(low, high));
+    if constexpr (N == 8) r.u64[1] = 0;
+    return r;
+#else
+    V128 r = vzero();
+    for (int k = 0; k < N; k++) r.u8[k] = idx.u8[k] < 16 ? t0.u8[idx.u8[k]] : idx.u8[k] < 32 ? t1.u8[idx.u8[k] - 16] : 0;
     return r;
 #endif
 }

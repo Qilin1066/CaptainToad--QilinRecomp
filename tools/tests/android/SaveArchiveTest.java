@@ -54,6 +54,27 @@ public final class SaveArchiveTest {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         check(SaveArchive.write(phone, out) == 3, "the save, the earlier copy and the settings, nothing else");
 
+        // A family's: the others' saves and names come along.
+        Path family = root.resolve("family"), tablet = root.resolve("tablet");
+        put(family.resolve("players/3/save/GameData.bin"), "Mia's");
+        put(family.resolve("players/3/save-backup-20261224-120000/GameData.bin"), "Mia's before");
+        put(family.resolve("players/3/save.work/GameData.bin"), "half written");
+        put(family.resolve("players/3/name.txt"), "Mia");
+        put(family.resolve("players/1/name.txt"), "Papa");
+        put(family.resolve("players/removed-2-20261224/save/GameData.bin"), "gone");
+        ByteArrayOutputStream all = new ByteArrayOutputStream();
+        check(SaveArchive.saves(family).size() == 2 && SaveArchive.write(family, all) == 4, "another player's save is enough for a backup");
+        put(tablet.resolve("players/3/save/GameData.bin"), "Mia's older");
+        check(SaveArchive.restore(new ByteArrayInputStream(all.toByteArray()), tablet)
+              && read(tablet.resolve("players/3/save-import/GameData.bin")).equals("Mia's")
+              && read(tablet.resolve("players/3/save/GameData.bin")).equals("Mia's older")
+              && read(tablet.resolve("players/3/save-backup-20261224-120000/GameData.bin")).equals("Mia's before")
+              && read(tablet.resolve("players/3/name.txt")).equals("Mia") && read(tablet.resolve("players/1/name.txt")).equals("Papa")
+              && !Files.exists(tablet.resolve("save-import")), "each player's save goes back to that player");
+        check(refused(zip("captaintoad/players/9/save/GameData.bin", "x"), tablet) && refused(zip("captaintoad/players/1/save/GameData.bin", "x"), tablet)
+              && refused(zip("captaintoad/players/2/../../evil/GameData.bin", "x"), tablet)
+              && refused(zip("captaintoad/players/2/save-backup-../GameData.bin", "x"), tablet), "no player's folder but those the game knows");
+
         put(other.resolve("save/GameData.bin"), "older");
         put(other.resolve("save-import/GameData.bin"), "queued before");
         check(SaveArchive.restore(new ByteArrayInputStream(out.toByteArray()), other), "the backup holds a save");
@@ -73,6 +94,24 @@ public final class SaveArchiveTest {
         check(refused(zip("captaintoad/save/GameData.bin", "new", "other", "y"), other)
               && read(other.resolve("save-import/GameData.bin")).equals("chapter 3"), "a refused file changes nothing");
         check(refused(zip(), other) && refused("not a zip".getBytes(StandardCharsets.UTF_8), other), "an empty zip, or none, is refused");
+        // One cut short anywhere, also just between two of its files: nothing changes, and it is said as such.
+        byte[] whole = out.toByteArray();
+        int list = 0;  // (where the zip's own list of its files begins)
+        while (!(whole[list] == 'P' && whole[list + 1] == 'K' && whole[list + 2] == 1 && whole[list + 3] == 2)) ++list;
+        put(other.resolve("captaintoad.ini"), "mine");
+        int taken = 0, unclear = 0;
+        for (int n = 40; n <= list; ++n)
+            try {
+                SaveArchive.restore(new ByteArrayInputStream(java.util.Arrays.copyOf(whole, n)), other);
+                ++taken;
+            } catch (IOException e) {
+                if (!e.getMessage().startsWith("The saves file can't be read")) ++unclear;
+            }
+        check(taken == 0 && unclear == 0 && read(other.resolve("captaintoad.ini")).equals("mine"), "a backup cut short is refused, wherever the cut (" + taken + ", " + unclear + ")");
+        byte[] letters = zip("captaintoad/save/GameData.bin", "x");
+        letters[35] = (byte) 0xFF;  // (in the first file's name)
+        letters[7] |= 8;            // (whose letters are UTF-8)
+        check(refused(letters, other), "a name in no known letters is refused");
         if (failures != 0) throw new AssertionError(failures + " save archive checks failed");
     }
 }

@@ -2,6 +2,7 @@
 // command; nvnCommandBufferEndRecording makes the list an NVNcommandHandle, which the game submits (often many times)
 // or calls from other lists. Submits and presents go to the renderer in order; fences pass once the renderer has
 // replayed the work before them.
+#include <cmath>
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -19,6 +20,7 @@
 #include <utility>
 
 #include <nx/pacing/pacing.hpp>
+#include <qilin/rt/long_frame.hpp>
 #include <qilin/rt/options.hpp>
 #include <nx/render/render.hpp>
 
@@ -28,16 +30,18 @@
 
 #include "../guest_sched.h"
 #include "../kernel.h"
+#include "command_buffer.hpp"
 #include "command_handles.hpp"
 #include "objects.hpp"
 #include "scene_capture.hpp"
 
 namespace nx::nvn {
 
+const bool g_count_commands = qilin::rt::env_switch("TOAD_NVN_STATS");
+
 namespace {
 std::atomic<uint64_t> g_presents{0};
 
-const bool g_stats = qilin::rt::env_switch("TOAD_NVN_STATS");
 std::array<std::atomic<uint64_t>, std::variant_size_v<render::Command>> g_recorded{};
 std::atomic<uint64_t> g_program_stages{0}, g_program_translated{0}, g_programs{0};
 thread_local render::TextureId g_scene_color = 0;
@@ -62,6 +66,13 @@ bool is_window_texture(uint64_t texture) {
     return t && (t->flags & 1);  // NVN_TEXTURE_FLAGS_DISPLAY
 }
 
+std::vector<std::span<const render::Command>> stretches_of(
+    std::span<const std::shared_ptr<const render::CommandList>> lists) {
+    std::vector<std::span<const render::Command>> all;
+    for (const auto& l : lists) render::append_stretches(*l, all);
+    return all;
+}
+
 // The state a window draw sees, once (at the 300th present).
 void dump_window_draw(std::span<const std::shared_ptr<const render::CommandList>> lists) {
     static std::atomic<bool> done{false};
@@ -77,25 +88,25 @@ void dump_window_draw(std::span<const std::shared_ptr<const render::CommandList>
     render::SetRenderTargets rt{};
     uint64_t program = 0;
     int textures = 0;
-    for (const auto& l : lists)
-        for (const render::Command& cmd : l->commands) {
-            if (auto* x = std::get_if<render::SetViewport>(&cmd)) vp = *x;
-            else if (auto* a = std::get_if<render::SetScissor>(&cmd)) sc = *a;
-            else if (auto* b = std::get_if<render::SetChannelMasks>(&cmd)) cm = *b;
-            else if (auto* d = std::get_if<render::SetColorState>(&cmd)) cs = *d;
-            else if (auto* e = std::get_if<render::SetBlend>(&cmd)) { if (e->target == 0) bl = *e; }
-            else if (auto* f = std::get_if<render::SetDepthStencil>(&cmd)) ds = *f;
-            else if (auto* g = std::get_if<render::SetPolygon>(&cmd)) po = *g;
-            else if (auto* h = std::get_if<render::SetMultisample>(&cmd)) ms = *h;
-            else if (auto* i = std::get_if<render::SetRenderTargets>(&cmd)) rt = *i, textures = 0;
-            else if (auto* j = std::get_if<render::BindProgram>(&cmd)) program = j->program;
-            else if (auto* bt = std::get_if<render::BindTexture>(&cmd)) {
+    for (const std::span<const render::Command> stretch : stretches_of(lists))
+        for (const render::Command& cmd : stretch) {
+            if (auto* x = render::command_if<render::SetViewport>(&cmd)) vp = *x;
+            else if (auto* a = render::command_if<render::SetScissor>(&cmd)) sc = *a;
+            else if (auto* b = render::command_if<render::SetChannelMasks>(&cmd)) cm = *b;
+            else if (auto* d = render::command_if<render::SetColorState>(&cmd)) cs = *d;
+            else if (auto* e = render::command_if<render::SetBlend>(&cmd)) { if (e->target == 0) bl = *e; }
+            else if (auto* f = render::command_if<render::SetDepthStencil>(&cmd)) ds = *f;
+            else if (auto* g = render::command_if<render::SetPolygon>(&cmd)) po = *g;
+            else if (auto* h = render::command_if<render::SetMultisample>(&cmd)) ms = *h;
+            else if (auto* i = render::command_if<render::SetRenderTargets>(&cmd)) rt = *i, textures = 0;
+            else if (auto* j = render::command_if<render::BindProgram>(&cmd)) program = j->program;
+            else if (auto* bt = render::command_if<render::BindTexture>(&cmd)) {
                 textures++;
                 if (std::any_of(rt.colors.begin(), rt.colors.end(), is_window_texture))
                     log("nvn window draw: BindTexture stage %u index %u handle %llx", unsigned(bt->stage), bt->index,
                         static_cast<unsigned long long>(bt->handle));
             }
-            if (auto* u = std::get_if<render::BindUniformBuffer>(&cmd); u && u->memory && u->size >= 64 &&
+            if (auto* u = render::command_if<render::BindUniformBuffer>(&cmd); u && u->memory && u->size >= 64 &&
                                                                        std::any_of(rt.colors.begin(), rt.colors.end(), is_window_texture)) {
                 const float* f = reinterpret_cast<const float*>(u->memory);
                 log("nvn window draw: ubo stage %u index %u size %llu: %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g",
@@ -105,8 +116,8 @@ void dump_window_draw(std::span<const std::shared_ptr<const render::CommandList>
                     double(f[15]));
             }
             const bool window = std::any_of(rt.colors.begin(), rt.colors.end(), is_window_texture);
-            const auto* dr = std::get_if<render::Draw>(&cmd);
-            const auto* di = std::get_if<render::DrawIndexed>(&cmd);
+            const auto* dr = render::command_if<render::Draw>(&cmd);
+            const auto* di = render::command_if<render::DrawIndexed>(&cmd);
             if (!window || (!dr && !di)) continue;
             log("nvn window draw: targets %zu (%llx) depth %llx; program %llx; textures bound since %d", rt.colors.size(),
                 static_cast<unsigned long long>(rt.colors.empty() ? 0 : rt.colors[0]),
@@ -129,13 +140,13 @@ void dump_window_draw(std::span<const std::shared_ptr<const render::CommandList>
 void stat_submitted(std::span<const std::shared_ptr<const render::CommandList>> lists) {
     dump_window_draw(lists);
     uint64_t draws = 0, window_draws = 0, window_targets = 0, window_copies = 0;
-    for (const auto& l : lists) {
-        bool window = false;
-        for (const render::Command& cmd : l->commands) {
-            if (const auto* t = std::get_if<render::SetRenderTargets>(&cmd)) {
+    bool window = false;
+    for (const std::span<const render::Command> stretch : stretches_of(lists)) {
+        for (const render::Command& cmd : stretch) {
+            if (const auto* t = render::command_if<render::SetRenderTargets>(&cmd)) {
                 window = std::any_of(t->colors.begin(), t->colors.end(), is_window_texture);
                 window_targets += window;
-            } else if (const auto* cp = std::get_if<render::CopyTexture>(&cmd)) {
+            } else if (const auto* cp = render::command_if<render::CopyTexture>(&cmd)) {
                 window_copies += is_window_texture(cp->dst);
             } else if (std::holds_alternative<render::Draw>(cmd) || std::holds_alternative<render::DrawIndexed>(cmd)) {
                 ++draws;
@@ -149,7 +160,7 @@ void stat_submitted(std::span<const std::shared_ptr<const render::CommandList>> 
     g_window_targets.fetch_add(window_targets, std::memory_order_relaxed);
 }
 
-void log_stats(uint64_t present) {
+void log_count_commands(uint64_t present) {
     log("nvn stats @%llu: submitted draws %llu, to a window %llu; window targets %llu, copies to a window %llu",
         static_cast<unsigned long long>(present), static_cast<unsigned long long>(g_submitted_draws.exchange(0)),
         static_cast<unsigned long long>(g_window_draws.exchange(0)),
@@ -170,25 +181,18 @@ void log_stats(uint64_t present) {
 
 // ---- command buffers --------------------------------------------------------------------------------------------
 
-struct CommandBuffer : Object {
-    std::mutex lock;
-    render::CommandList recording;
-    // The memory the game hands over, and what recording "uses" of it. Engines read the used amount after
-    // EndRecording (a list that used nothing is not submitted) and the free amount (to add memory in time): usage
-    // grows with the commands recorded, survives recordings like real usage, and starts again when memory is added.
-    // It never reaches the total, so the out-of-memory callback is never needed.
-    uint64_t command_size = 0, control_size = 0;
-    uint64_t command_base = 0, control_base = 0;  // usage before this recording
-    uint64_t command_memory = 0;                  // GPU address of the memory added last
-    render::SetStencilValues stencil;             // SetStencilRef / ValueMask / Mask, both faces
-};
-
 constexpr uint64_t kCommandBytes = 16, kControlBytes = 4;  // per recorded command
 
 // The command handles and the lists they name (command_handles.hpp).
 CommandHandles<render::CommandList> g_handles;
 
+}  // namespace
+uint64_t presents_so_far() { return g_presents.load(std::memory_order_relaxed); }
+void forget_command_memory(uint64_t gpu, uint64_t size) { g_handles.forget(gpu, gpu + size); }
+namespace {
+
 void CommandBufferInitialize(CPU& c) {  // NVNboolean (NVNcommandBuffer*, NVNdevice*)
+    forget_buffer(c.x[0]);
     make<CommandBuffer>(c.x[0]);
     c.x[0] = 1;
 }
@@ -197,9 +201,16 @@ void CommandBufferFinalize(CPU& c) { destroy(c.x[0]); }
 
 void CommandBufferBeginRecording(CPU& c) {
     if (auto* cb = get<CommandBuffer>(c.x[0])) {
-        std::lock_guard lk(cb->lock);
         cb->recording.commands.clear();
+        cb->forget_state();
+        cb->recording.calls.clear();
+        cb->recording.called = 0;
+        cb->set_aside = 0;
         cb->recording.counters.clear();
+        cb->recording.kept.clear();
+        cb->recording.commands.reserve(cb->usual_commands);
+        cb->recording.kept.reserve(cb->usual_kept);
+        cb->recording.calls.reserve(cb->usual_calls);
     }
 }
 
@@ -210,13 +221,23 @@ void CommandBufferEndRecording(CPU& c) {
         c.x[0] = 0;
         return;
     }
-    std::lock_guard lk(cb->lock);
-    const size_t count = cb->recording.commands.size();
+    const size_t count = cb->recording.entries(), own = cb->recording.commands.size();
+    cb->usual_commands = std::max(own + std::exchange(cb->set_aside, 0), cb->usual_commands - cb->usual_commands / 4);
+    const auto usual = [](size_t now, size_t before) { return std::max(now, before - before / 4 - (before % 4 != 0)); };
+    cb->usual_kept = usual(cb->recording.kept.size(), cb->usual_kept);
+    cb->usual_calls = usual(cb->recording.calls.size(), cb->usual_calls);
     std::shared_ptr<render::CommandList> list;
-    if (count || !cb->recording.counters.empty()) {
+    if (count) {
         list = std::make_shared<render::CommandList>();
         list->commands.swap(cb->recording.commands);
+        // A list the game keeps shouldn't hold room for one much longer.
+        if (list->commands.capacity() > 2 * own + 64) list->commands.shrink_to_fit();
+        list->calls.swap(cb->recording.calls);
+        list->called = std::exchange(cb->recording.called, 0);
         list->counters.swap(cb->recording.counters);
+        list->kept.swap(cb->recording.kept);
+        if (list->kept.capacity() > 2 * list->kept.size() + 16) list->kept.shrink_to_fit();
+        if (list->calls.capacity() > 2 * list->calls.size() + 16) list->calls.shrink_to_fit();
     }
     const uint64_t used = command_memory_used(cb->command_size, cb->command_base, count, kCommandBytes);
     uint64_t start = 0, end = 0;
@@ -232,7 +253,6 @@ void CommandBufferEndRecording(CPU& c) {
 void AddCommandMemory(CPU& c) {  // (NVNcommandBuffer*, const NVNmemoryPool*, ptrdiff_t offset, size_t size)
     if (auto* cb = get<CommandBuffer>(c.x[0])) {
         const auto* pool = get<MemoryPool>(c.x[1]);
-        std::lock_guard lk(cb->lock);
         cb->command_size = c.x[3], cb->command_base = 0;
         cb->command_memory = (pool ? pool->gpu : c.x[1]) + c.x[2];
     }
@@ -240,7 +260,6 @@ void AddCommandMemory(CPU& c) {  // (NVNcommandBuffer*, const NVNmemoryPool*, pt
 
 void AddControlMemory(CPU& c) {  // (NVNcommandBuffer*, void* memory, size_t size)
     if (auto* cb = get<CommandBuffer>(c.x[0])) {
-        std::lock_guard lk(cb->lock);
         cb->control_size = c.x[2], cb->control_base = 0;
     }
 }
@@ -252,14 +271,16 @@ void memory_query(CPU& c) {
         c.x[0] = 0;
         return;
     }
-    std::lock_guard lk(cb->lock);
     const uint64_t size = Command ? cb->command_size : cb->control_size;
     const uint64_t u = command_memory_used(size, Command ? cb->command_base : cb->control_base,
-                                           cb->recording.commands.size(), Command ? kCommandBytes : kControlBytes);
+                                           cb->recording.entries(), Command ? kCommandBytes : kControlBytes);
     c.x[0] = What == 0 ? u : What == 1 ? size : size - u;
 }
 
-void record(CPU& c, render::Command command) { nvn::record(c.x[0], std::move(command)); }
+template <class T>
+void record(CPU& c, T&& command) {
+    nvn::record(c.x[0], std::forward<T>(command));
+}
 
 // (cmd, int count, const NVNtexture* const* colors, const NVNtextureView* const* views, const NVNtexture* depth,
 // const NVNtextureView* depthView)
@@ -327,31 +348,32 @@ void ClearDepthStencil(CPU& c) {  // (cmd, float depth, NVNboolean depthMask, in
     record(c, clear);
 }
 
+thread_local float t_fit_scale = 1, t_fit_side = 0;  // fit_viewports
+render::SetViewport fitted(float x, float y, float w, float h) {
+    return {x * t_fit_scale + t_fit_side, y * t_fit_scale, w * t_fit_scale, h * t_fit_scale};
+}
+render::SetScissor fitted(int32_t x, int32_t y, uint32_t w, uint32_t h) {
+    if (t_fit_scale == 1 && t_fit_side == 0) return {{x, y, w, h}};
+    return {{int32_t(std::lround(float(x) * t_fit_scale + t_fit_side)), int32_t(std::lround(float(y) * t_fit_scale)),
+             uint32_t(std::lround(float(w) * t_fit_scale)), uint32_t(std::lround(float(h) * t_fit_scale))}};
+}
+
 void SetViewport(CPU& c) {  // (cmd, int x, int y, int w, int h)
-    record(c, render::SetViewport{float(int32_t(c.x[1])), float(int32_t(c.x[2])), float(int32_t(c.x[3])),
-                                  float(int32_t(c.x[4]))});
+    record(c, fitted(float(int32_t(c.x[1])), float(int32_t(c.x[2])), float(int32_t(c.x[3])), float(int32_t(c.x[4]))));
 }
 
 void SetViewports(CPU& c) {  // (cmd, int first, int count, const float* xywh): viewport 0 only for now
     if (int32_t(c.x[1]) == 0 && int32_t(c.x[2]) > 0 && c.x[3])  // (int first: x1's upper half isn't it)
-        record(c, render::SetViewport{ld<float>(c.x[3]), ld<float>(c.x[3] + 4), ld<float>(c.x[3] + 8),
-                                      ld<float>(c.x[3] + 12)});
+        record(c, fitted(ld<float>(c.x[3]), ld<float>(c.x[3] + 4), ld<float>(c.x[3] + 8), ld<float>(c.x[3] + 12)));
 }
 
 void SetScissor(CPU& c) {  // (cmd, int x, int y, int w, int h)
-    record(c, render::SetScissor{{int32_t(c.x[1]), int32_t(c.x[2]), uint32_t(c.x[3]), uint32_t(c.x[4])}});
+    record(c, fitted(int32_t(c.x[1]), int32_t(c.x[2]), uint32_t(c.x[3]), uint32_t(c.x[4])));
 }
 
 void SetScissors(CPU& c) {  // (cmd, int first, int count, const int* xywh)
     if (int32_t(c.x[1]) == 0 && int32_t(c.x[2]) > 0 && c.x[3])  // (int first: x1's upper half isn't it)
-        record(c, render::SetScissor{{ld<int32_t>(c.x[3]), ld<int32_t>(c.x[3] + 4), ld<uint32_t>(c.x[3] + 8),
-                                      ld<uint32_t>(c.x[3] + 12)}});
-}
-
-uint32_t view_level(CPU& c, uint64_t view) {
-    if (!view) return 0;
-    const uint64_t tmp = scratch(8);
-    return driver(c, "nvnTextureViewGetLevels", {view, tmp, tmp + 4}) & 1 ? ld<uint32_t>(tmp) : 0;
+        record(c, fitted(ld<int32_t>(c.x[3]), ld<int32_t>(c.x[3] + 4), ld<uint32_t>(c.x[3] + 8), ld<uint32_t>(c.x[3] + 12)));
 }
 
 // (cmd, const NVNtexture* src, const NVNtextureView* srcView, const NVNcopyRegion* srcRegion, const NVNtexture* dst,
@@ -361,15 +383,17 @@ void CopyTextureToTexture(CPU& c) {
         return render::Rect{ld<int32_t>(r), ld<int32_t>(r + 4), ld<uint32_t>(r + 12), ld<uint32_t>(r + 16)};
     };
     if (!c.x[3] || !c.x[6]) return;
-    render::CopyTexture copy{render_texture(c.x[1]), render_texture(c.x[4]), view_level(c, c.x[2]),
-                             view_level(c, c.x[5]), region(c.x[3]), region(c.x[6]), 0, 1, 0, 1, 0};
-    // The regions' z ranges (layers or slices) and the flags: only layer 0 and a nearest filter were copied.
-    const auto z_range = [](uint64_t r, uint32_t& z, uint32_t& depth) {
-        z = uint32_t(std::max(ld<int32_t>(r + 8), 0));
+    const render::TextureView from = read_view(c, c.x[2]), to = read_view(c, c.x[5]);
+    render::CopyTexture copy{render_texture(c.x[1]), render_texture(c.x[4]), from.base_level,
+                             to.base_level, region(c.x[3]), region(c.x[6]), 0, 1, 0, 1, 0};
+    // The regions' z ranges (layers, counted from the view's first, or slices) and the flags. The view's layer was
+    // left out: a copy into one layer of an array through a view of it went to layer 0.
+    const auto z_range = [](uint64_t r, uint32_t base, uint32_t& z, uint32_t& depth) {
+        z = base + uint32_t(std::max(ld<int32_t>(r + 8), 0));
         depth = uint32_t(std::max(ld<int32_t>(r + 20), 1));
     };
-    z_range(c.x[3], copy.src_z, copy.src_depth);
-    z_range(c.x[6], copy.dst_z, copy.dst_depth);
+    z_range(c.x[3], from.base_layer, copy.src_z, copy.src_depth);
+    z_range(c.x[6], to.base_layer, copy.dst_z, copy.dst_depth);
     copy.flags = uint32_t(c.x[7]);
     record(c, copy);
 }
@@ -381,10 +405,11 @@ void ClearTexture(CPU& c) {
     if (!c.x[1] || !c.x[3] || !c.x[4]) return;
     render::ClearTexture clear;
     clear.texture = render_texture(c.x[1]);
-    clear.level = view_level(c, c.x[2]);
+    const render::TextureView view = read_view(c, c.x[2]);
+    clear.level = view.base_level;
     const uint64_t r = c.x[3];
     clear.rect = render::Rect{ld<int32_t>(r), ld<int32_t>(r + 4), ld<uint32_t>(r + 12), ld<uint32_t>(r + 16)};
-    clear.layer = ld<uint32_t>(r + 8);
+    clear.layer = view.base_layer + ld<uint32_t>(r + 8);
     clear.layers = std::max<uint32_t>(ld<uint32_t>(r + 20), 1);
     clear.kind = Kind;
     for (int k = 0; k < 4; k++) clear.value[k] = ld<uint32_t>(c.x[4] + 4 * k);
@@ -397,14 +422,16 @@ void CallCommands(CPU& c) {  // (cmd, int count, const NVNcommandHandle*): the l
     if (count <= 0 || !c.x[2]) return;
     auto* cb = get<CommandBuffer>(c.x[0]);
     if (!cb) return;
-    const auto lists = g_handles.resolve(size_t(count),
-                                         [&](size_t i) { return ld<uint64_t>(c.x[2] + sizeof(uint64_t) * i); },
-                                         [](uint64_t) {});
-    std::lock_guard lk(cb->lock);
-    for (const auto& l : lists) {
-        cb->recording.commands.insert(cb->recording.commands.end(), l->commands.begin(), l->commands.end());
-        cb->recording.counters.insert(cb->recording.counters.end(), l->counters.begin(), l->counters.end());
-    }
+    auto& into = cb->recording;
+    g_handles.each(size_t(count), [&](size_t i) { return ld<uint64_t>(c.x[2] + sizeof(uint64_t) * i); }, [](uint64_t) {},
+                   [&](const std::shared_ptr<const render::CommandList>& l, uint32_t length, uint32_t counters) {
+                       // (thousands a frame, few of them in the processor's cache: no look into the list itself)
+                       if (counters) into.counters.insert(into.counters.end(), l->counters.begin(), l->counters.end());
+                       if (!length) return;
+                       into.calls.push_back({into.commands.size(), l});
+                       into.called += length;
+                   });
+    cb->forget_state();
 }
 
 // The counter reports of the lists submitted, in order: NVNcounterData {counter, GPU timestamp}, the timestamp in
@@ -473,7 +500,7 @@ void QueueSubmitCommands(CPU& c) {  // (NVNqueue*, int count, const NVNcommandHa
                                    });
     for (size_t i = 0; i < reported; ++i)
         log("nvn: submitted handle %llx is unknown", static_cast<unsigned long long>(missing[i]));
-    if (g_stats) stat_submitted(lists);
+    if (g_count_commands) stat_submitted(lists);
     write_counters(lists);
     if (!lists.empty()) render::submit(std::move(lists));
 }
@@ -531,10 +558,12 @@ void log_memstats(uint64_t present) {
         syncs = g_syncs.size();
     }
     const KernelCounts k = kernel_counts();
-    log("nvn memstats @%llu: objects %zu:%s | command handles %zu regions %zu commands %zu | syncs %zu | texture keys "
-        "%zu | guest heap %.2f GiB | kernel region %.1f MiB, threads %llu live of %llu made, handles %llu",
+    const BufferCounts buffers = buffer_counts();
+    log("nvn memstats @%llu: objects %zu:%s | command handles %zu regions %zu commands %zu | syncs %zu | buffers %zu of "
+        "%zu | texture keys %zu | guest heap %.2f GiB | GPU addresses %.1f GiB | kernel region %.1f MiB, threads %llu live of %llu made, handles %llu",
         static_cast<unsigned long long>(present), objects_total, line.c_str(), handles, regions, list_commands, syncs,
-        texture_key_count(), double(heap_size()) / double(1ull << 30), double(k.region_bytes) / (1024.0 * 1024.0),
+        buffers.used, buffers.places, texture_key_count(), double(heap_size()) / double(1ull << 30),
+        double(gpu_addresses_given()) / double(1ull << 30), double(k.region_bytes) / (1024.0 * 1024.0),
         static_cast<unsigned long long>(k.threads_live), static_cast<unsigned long long>(k.threads_made),
         static_cast<unsigned long long>(k.handles));
 }
@@ -557,7 +586,7 @@ void WindowInitialize(CPU& c) {  // NVNboolean (NVNwindow*, const NVNwindowBuild
     w.interval = int(driver(c, "nvnWindowBuilderGetPresentInterval", {builder}));
     // The crop starts as the whole texture (what nvnWindowGetCrop answers before any SetCrop).
     if (n > 0)
-        if (const auto* t = get<Texture>(driver(c, "nvnWindowBuilderGetTexture", {builder, 0})))
+        if (const auto* t = get<Texture>(w.textures[0]))
             w.crop[2] = int32_t(t->layout.width), w.crop[3] = int32_t(t->layout.height);
     pacing::set_present_interval(w.interval);
     window_textures(w.textures);
@@ -646,6 +675,7 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
     // The display's flip: the game goes on once its frame would be shown (on the console, it waits for the next
     // texture or the vsync event), at 60 Hz over the present interval, or at the player's frame cap. The renderer
     // gets the flip's time with the frame, to show it then.
+    qilin::rt::game_frame_ends();
     const uint64_t flip = pacing::schedule_present();
     static const bool red = [] {  // TOAD_DEBUG_PRESENT_RED=1: a red window texture, to test the present path
         const char* v = std::getenv("TOAD_DEBUG_PRESENT_RED");
@@ -656,7 +686,7 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
     if (red) {  // after the present: the game's next frames draw over it
         auto list = std::make_shared<render::CommandList>();
         for (uint64_t t : w->textures) {
-            list->commands.push_back(render::SetRenderTargets{{t}, 0, {}});
+            list->commands.push_back(list->keep(render::SetRenderTargets{{t}, 0, {}}));
             list->commands.push_back(render::ClearColor{0, {1, 0, 0, 1}, 0xF});
         }
         const std::shared_ptr<const render::CommandList> lists[] = {list};
@@ -665,7 +695,10 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
 #if TOAD_REPLAY
     replay::on_present();  // a capture waits here until the main thread has the picture
 #endif
-    if (flip) pacing::sleep_until(flip);
+    if (flip) {
+        const qilin::rt::Waiting waiting(qilin::rt::WaitFor::pace);
+        pacing::sleep_until(pacing::next_start(flip));  // (its flip, or as late as the next frame can begin)
+    }
     render::flipped(pacing::now_ns());
     // A replay whose threads take turns: all the GPU work so far is done first, so what its shaders wrote back to
     // guest memory (a luminance the game reads for its exposure) is there from the next frame on, never sooner or
@@ -679,12 +712,14 @@ void QueuePresentTexture(CPU& c) {  // (NVNqueue*, NVNwindow*, int textureIndex)
     g_frame.store(n, std::memory_order_relaxed);
     if ((n & (n - 1)) == 0) {
         log("nvn: present #%llu", static_cast<unsigned long long>(n));
-        if (g_stats) log_stats(n);
+        if (g_count_commands) log_count_commands(n);
     }
     if (g_memstats_every && n % g_memstats_every == 0) log_memstats(n);
 }
 
 }  // namespace
+
+void fit_viewports(float scale, float side) { t_fit_scale = scale, t_fit_side = side; }
 
 
 void capture_scene(const SceneCapture& scene, ScenePhase phase) {
@@ -714,33 +749,25 @@ void capture_scene(const SceneCapture& scene, ScenePhase phase) {
 }
 
 void stat_program(uint32_t stages, uint32_t translated) {
-    if (!g_stats) return;
+    if (!g_count_commands) return;
     g_programs++;
     g_program_stages += stages;
     g_program_translated += translated;
 }
 
-void record(uint64_t command_buffer, render::Command command) {
-    if (g_stats) g_recorded[command.index()]++;
-    if (auto* cb = get<CommandBuffer>(command_buffer)) {
-        std::lock_guard lk(cb->lock);
-        cb->recording.commands.push_back(std::move(command));
-    }
-}
+void count_command(size_t index) { g_recorded[index]++; }
 
 void record_counter(uint64_t command_buffer, render::CounterReport report) {
     if (auto* cb = get<CommandBuffer>(command_buffer)) {
-        std::lock_guard lk(cb->lock);
         cb->recording.counters.push_back(report);
     }
 }
 
 void record_stencil(uint64_t command_buffer, uint32_t faces, uint32_t render::StencilValues::* field, uint32_t value) {
     if (auto* cb = get<CommandBuffer>(command_buffer)) {
-        std::lock_guard lk(cb->lock);
         if (faces & 1) cb->stencil.front.*field = value;
         if (faces & 2) cb->stencil.back.*field = value;
-        cb->recording.commands.push_back(cb->stencil);
+        cb->add(cb->stencil);
     }
 }
 

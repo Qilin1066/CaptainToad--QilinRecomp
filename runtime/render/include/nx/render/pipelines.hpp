@@ -36,13 +36,17 @@ struct PipelineOptions {
     bool disk_cache = true;         // the VkPipelineCache and the record of states, in `folder`
     std::string folder;             // empty: <data folder>/pipelines
     bool pipeline_library = true;   // VK_EXT_graphics_pipeline_library where the device has it
-    bool optimize_linked = true;    // with it: a link-time optimized pipeline replaces the fast-linked one later
+    bool optimize_linked = true;    // with it: a pipeline built whole replaces the fast-linked one later
     bool dynamic_state = true;      // the device's optional dynamic states (fewer pipelines; pipeline_key.hpp)
     bool prewarm = true;            // build ahead at start: the manifest's states and the recorded ones
     bool manifest = true;           // the built-in pipeline manifest (with prewarm)
     std::string manifest_file;      // another manifest to build ahead from instead (empty: the built-in one)
     bool unseen = false;            // with it: every program the manifest names but no replay drew, in its likeliest
                                     // state, at start (else a state no replay drew is built at its first draw)
+    bool undrawn = true;            // those of them a course creates as it loads: their shaders built then (needs the pipeline
+                                    // library: a state is then only linked at its first draw)
+    bool quietly = true;            // those of them the game made as it booted: compiled into the driver's cache in play, on
+                                    // one thread that keeps out of the way (needs the library too; not on phones)
     uint32_t load_frames = 60;      // frames after the game last created a program that are still its load
     bool prewarm_modules = false;   // a shader module for every program of the shader pack, in the background
     bool progress_bar = true;       // a bar along the bottom of the picture while building ahead
@@ -98,13 +102,16 @@ struct PipelineStats {
     double worst_frame_ms = 0, worst_stall_ms = 0;
     // The same in play (not while the game loads): waits, frames with one, the most a frame waited; the longest frame.
     uint64_t gameplay_waits = 0, gameplay_waited_frames = 0;
+    uint64_t looked_ahead = 0;  // built for draws further on in the same commands, when one was found missing
     double gameplay_waits_ms = 0, worst_gameplay_stall_ms = 0, worst_gameplay_frame_ms = 0;
+    uint64_t worst_gameplay_frame = 0;  // (which one it was)
     // Programs the game created (the game makes all of its programs as it boots, many of them more than once), those
     // with stages not seen before, and this machine's recorded states of them built as they were created.
     uint64_t programs_created = 0, programs_new = 0, built_at_load = 0;
     // Building ahead: jobs and time (to the end of the last); the manifest's states, those whose programs the shader
     // pack has; the programs built in their likeliest state.
     uint64_t prebuild_jobs = 0, prebuild_done = 0, manifest_states = 0, manifest_resolved = 0, unseen_built = 0;
+    uint64_t undrawn_built = 0;  // programs no recorded run drew, their shaders made ready in play or as a course loaded
     double prebuild_ms = 0;
     uint32_t prebuild_threads = 0;
     // Built ahead of use from the record, and the record itself.

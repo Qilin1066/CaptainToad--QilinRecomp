@@ -25,6 +25,17 @@ ok 10 p8 disconnect
 ok 2000 shot title
 ok 2000 shot
 ok 3600 end
+ok 60 control hide_hud for 30
+ok 60 control Fast_Forward
+ok 60 mouse 4,-1.5 for 30
+ok 60 mouse -1000 , 0
+bad 60 mouse
+bad 60 mouse 4
+bad 60 mouse 1000.5,0
+bad 60 mouse 1,2,3
+bad 60 control
+bad 60 control jump
+bad 60 control hide_hud fast_forward
 ok 60 gyro 0,0.25,-1
 ok 60 accel 0,0,-1 for 120
 ok 1 Plus Minus Up Down Left Right LStick RStick

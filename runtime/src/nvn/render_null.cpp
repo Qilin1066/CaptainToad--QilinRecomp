@@ -37,7 +37,11 @@ void attach(qilin::host::Display&, std::string_view) {}
 void pump() {}
 void set_frames_ahead(uint32_t) {}
 void pump_wait(uint32_t) {}
+void set_keep_buffers(const void*, const void*) {}
+uint64_t kept_buffers() { return 0; }
 void set_anisotropy(float) {}
+void set_read_in_place(bool) {}
+void set_one_step(bool) {}
 void use_shader_pack(const nx::gpu::ShaderPack*) {}
 void set_pipeline_options(const PipelineOptions&) {}
 

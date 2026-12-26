@@ -13,6 +13,8 @@
 #include <string_view>
 #include <utility>
 
+#include "qilin/path.hpp"
+
 namespace qilin::host {
 
 using ControllerPaths = std::map<std::string, std::string>;
@@ -100,9 +102,17 @@ inline ControllerPaths load_controller_paths(const std::filesystem::path& direct
     ControllerPaths paths;
     if (directory.empty()) return paths;
     std::error_code ec;
-    // Leftover staging files and invalid records do not occupy history slots.
+    // Leftover staging files and invalid records do not occupy history slots. A staging file of days ago is one whose
+    // program ended while writing it, and goes.
     for (std::filesystem::directory_iterator it(directory, ec), end;
          !ec && it != end && paths.size() < 1024; it.increment(ec)) {
+        if (utf8_path(it->path().filename()).starts_with(".pending-")) {
+            std::error_code gone;
+            const auto written = it->last_write_time(gone);
+            if (!gone && std::filesystem::file_time_type::clock::now() - written > std::chrono::hours(48))
+                std::filesystem::remove(it->path(), gone);
+            continue;
+        }
         if (it->path().extension() != ".txt") continue;
         if (auto entry = controller_history_detail::read_entry(it->path()))
             paths.insert(std::move(*entry));

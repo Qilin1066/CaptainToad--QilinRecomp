@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace nx::audio {
 
@@ -72,16 +73,19 @@ Renderer::Renderer(const RendererParams& p) : params_(p) {
     mix_order_.reserve(mixes_.size());
     mix_depth_.resize(mixes_.size());
     effects_.resize(size_t(std::max(p.effect_count, 0)));
+    aux_returns_.resize(effects_.size());
     effect_order_.reserve(effects_.size());
     effect_offsets_.resize(mixes_.size() + 1);
     sinks_.resize(size_t(std::max(p.sink_count, 0)));
     pools_.resize(memory_pool_count(p));
     mix_buffers_.resize(size_t(std::max(p.mix_buffer_count, 0)) * sample_count());
+    ends_.resize(size_t(std::max(p.mix_buffer_count, 0)));
     const size_t frame = sample_count();
     for (int c = 0; c < wire::kMaxChannels; c++) {
         source_[c].resize(frame * (kMaxStep >> 32) + dsp::kResampleHistory + 2);
         voice_out_[c].resize(frame);
     }
+    unfiltered_.resize(frame);
     for (auto& m : previous_channel_mix_) m.fill(0);
 }
 
@@ -127,6 +131,7 @@ Renderer::Stats Renderer::take_stats() {
 // ---- update ------------------------------------------------------------------------------------------------------
 
 void Renderer::reset_voice(Voice& v) {
+    let_end(v);
     const wire::VoiceIn in = v.in;
     v = Voice{};
     v.in = in;
@@ -134,7 +139,12 @@ void Renderer::reset_voice(Voice& v) {
 
 void Renderer::update_voice(const wire::VoiceIn& in) {
     Voice& v = voices_[in.id];
+    if (!in.in_use && !v.in.in_use && !in.is_new) {  // a slot nobody uses, as most are: nothing of it to reset again
+        v.in = in;
+        return;
+    }
     if (in.is_new || !in.in_use) reset_voice(v);
+    else if (v.sounding && std::memcmp(v.in.channel_ids, in.channel_ids, sizeof in.channel_ids) != 0) let_end(v);
     const uint64_t old_extra = v.in.extra_address;
     v.in = in;
     if (!in.in_use) return;
@@ -237,10 +247,11 @@ uint32_t Renderer::request_update(std::span<const uint8_t> in, std::span<uint8_t
         auto& previous = effects_[i];
         if (x.type != previous.type || x.mix_id != previous.mix_id || x.order != previous.order)
             effect_routing_changed = true;
+        if (x.is_new || x.type != previous.type || !x.enabled) aux_returns_[i] = {};
         previous = x;
     }
     if (effect_routing_changed) rebuild_effect_order();
-    bool mix_routing_changed = false;
+    bool mix_routing_changed = false, mixes_moved = false;
     int offset = 0;
     for (size_t i = 0; i < mc; ++i) {
         auto& mix = mixes_[i];
@@ -248,10 +259,12 @@ uint32_t Renderer::request_update(std::span<const uint8_t> in, std::span<uint8_t
         if (x.in_use != mix.in.in_use || x.dest_mix_id != mix.in.dest_mix_id) mix_routing_changed = true;
         if (x.in_use && !mix.in.in_use) mix.fresh = true;
         mix.in = x;
+        if (mix.offset != offset) mixes_moved = true;
         mix.offset = offset;
         if (x.in_use) offset += x.buffer_count;
     }
     if (mix_routing_changed) rebuild_mix_order();
+    if (mixes_moved) std::ranges::fill(ends_, 0.0f);  // (the levels are kept by buffer: other mixes' now)
     for (size_t i = 0; i < sc; ++i) {
         const auto s = read<wire::SinkIn>(sinks + i * sizeof(wire::SinkIn));
         Sink& k = sinks_[i];
@@ -364,6 +377,7 @@ void Renderer::prepare_voice(Voice& v) {
         }
         v.flush = 0;
     }
+    if (v.state != Voice::State::Started) let_end(v);
     if (v.state == Voice::State::Stopping) {  // every queued buffer counts as played
         for (unsigned i = 0; i < wire::kWaveBuffers; i++) {
             if (v.valid[i] || v.pending[i]) {  // sent while stopped: given back unplayed
@@ -381,7 +395,8 @@ void Renderer::prepare_voice(Voice& v) {
         v.adpcm = {};
         std::memset(v.history, 0, sizeof v.history);
         std::memset(v.biquad, 0, sizeof v.biquad);
-        v.fresh = true;
+        v.gap = false;
+        std::ranges::fill(v.bridge, 0.0f);
         v.state = Voice::State::Stopped;
         return;
     }
@@ -401,8 +416,8 @@ void Renderer::prepare_voice(Voice& v) {
 }
 
 // Decodes up to `count` source samples per channel from the voice's queued buffers, moving it on (buffers finished,
-// looped and given back, the played count). Returns how many were decoded; the rest of the frame is silence.
-uint64_t Renderer::decode(Voice& v, uint64_t count, float* const* dst) {
+// looped and given back, the played count); the rest of the frame is silence.
+void Renderer::decode(Voice& v, uint64_t count, float* const* dst) {
     const unsigned channels = v.in.channel_count;
     const wire::SampleFormat fmt = v.in.sample_format;
     uint64_t produced = 0;
@@ -428,18 +443,10 @@ uint64_t Renderer::decode(Voice& v, uint64_t count, float* const* dst) {
         const uint64_t n = std::min(count - produced, length - v.offset);
         const uint64_t first = static_cast<uint64_t>(b.start) + v.offset;
         if (fmt == wire::SampleFormat::Adpcm) {
-            for (uint64_t k = 0; k < n; k++)
-                dst[0][produced + k] = dsp::adpcm_sample(data, b.size, first + k, v.coef, v.adpcm);
+            dsp::adpcm_decode(data, b.size, first, v.coef, v.adpcm, std::span(dst[0] + produced, size_t(n)));
         } else {
-            const uint32_t bytes = dsp::sample_bytes(fmt);
-            const uint64_t stride = uint64_t{bytes} * channels;
-            for (uint64_t k = 0; k < n; k++) {
-                const uint64_t at = (first + k) * stride;
-                for (unsigned c = 0; c < channels; c++) {
-                    const uint64_t pos = at + uint64_t{c} * bytes;
-                    dst[c][produced + k] = bytes && pos + bytes <= b.size ? dsp::pcm_sample(data + pos, fmt) : 0.0f;
-                }
-            }
+            for (unsigned c = 0; c < channels; c++)
+                dsp::pcm_decode(data, b.size, first, fmt, channels, c, std::span(dst[c] + produced, size_t(n)));
         }
         v.offset += n;
         v.played += n;
@@ -460,8 +467,67 @@ uint64_t Renderer::decode(Voice& v, uint64_t count, float* const* dst) {
         }
     }
     // The client's queue ran dry mid-stream: a gap in the sound (the game was late with its next buffer).
-    if (produced < count && !ended && was_playing) stats_.starved++;
-    return produced;
+    const bool starved = produced < count && !ended && was_playing;
+    if (starved) stats_.starved++;
+    bridge_gap(v, produced, count, starved, dst);
+}
+
+// The rest of the frame filled with silence. Where the queue ran dry in the middle of a wave the sound goes to silence,
+// and from it into the late buffer's first sample, over a millisecond or so: each was a step to or from nothing, a click.
+void Renderer::bridge_gap(Voice& v, uint64_t produced, uint64_t count, bool starved, float* const* dst) {
+    if (!count) return;
+    const bool closes = v.gap && produced, opens = starved && (!v.gap || produced);
+    for (unsigned c = 0; c < v.in.channel_count; c++) {
+        float* const out = dst[c];
+        const float last = produced ? out[produced - 1] : v.gap ? 0.0f : v.source_last[c];
+        std::fill(out + produced, out + count, 0.0f);
+        float left = v.bridge[c];
+        if (closes) left -= out[0];
+        const auto carry = [&](uint64_t from, uint64_t to) {
+            for (uint64_t k = from; k < to && left != 0.0f; k++) {
+                out[k] += left;
+                left *= 0.93f;  // to a half every ten samples of the source
+                if (std::fabs(left) < 0.01f) left = 0.0f;
+            }
+        };
+        carry(0, produced);
+        if (opens) left += last;
+        carry(produced, count);
+        v.bridge[c] = std::isfinite(left) ? left : 0.0f;
+        v.source_last[c] = produced ? last : 0.0f;
+    }
+    v.gap = produced < count && starved;
+}
+
+void Renderer::let_end(Voice& v) {
+    if (!std::exchange(v.sounding, false)) return;
+    if (!mix_used(v.last_mix)) return;
+    const Mix& m = mixes_[v.last_mix];
+    float most = 0;
+    for (unsigned c = 0; c < std::min<unsigned>(v.in.channel_count, wire::kMaxChannels); c++) {
+        const int32_t id = v.in.channel_ids[c];
+        if (id < 0 || static_cast<size_t>(id) >= channels_.size() || !std::isfinite(v.last[c])) continue;
+        const auto& mix = previous_channel_mix_[id];
+        for (int b = 0; b < m.in.buffer_count; b++) {
+            const float left = v.last[c] * mix[b] * v.previous_volume;
+            if (!std::isfinite(left)) continue;
+            ends_[size_t(m.offset + b)] += left;
+            most = std::max(most, std::fabs(left));
+        }
+    }
+    if (most >= 1.0f) stats_.cut++, stats_.cut_most = std::max(stats_.cut_most, most);
+}
+
+void Renderer::fade_ends(const Mix& m) {
+    // To a half every 18 samples at 48 kHz (every 12 at 32 kHz): below one step of 16 bits within two frames.
+    const float keep = params_.sample_rate == 48000 ? 0.9622f : 0.9438f;
+    for (int b = 0; b < m.in.buffer_count; b++) {
+        float& left = ends_[size_t(m.offset + b)];
+        if (left == 0.0f) continue;
+        float* const out = buffer(m.offset + b);
+        for (uint32_t k = 0; k < sample_count(); k++) out[k] += left *= keep;
+        if (std::fabs(left) < 0.01f) left = 0.0f;
+    }
 }
 
 void Renderer::render_voice(Voice& v) {
@@ -481,32 +547,46 @@ void Renderer::render_voice(Voice& v) {
         std::memcpy(src[c], v.history[c], sizeof v.history[c]);
         src[c] += dsp::kResampleHistory;
     }
-    const uint64_t got = decode(v, need, src);
+    decode(v, need, src);
     for (unsigned c = 0; c < channels; c++) {
-        std::fill(src[c] + got, src[c] + need, 0.0f);
         const std::span<const float> all(source_[c].data(), need + dsp::kResampleHistory);
         dsp::resample(all, v.fraction, step, voice_out_[c]);
         std::memcpy(v.history[c], all.data() + need, sizeof v.history[c]);
     }
     v.fraction = (v.fraction + step * frame) & 0xFFFFFFFFu;
     for (unsigned f = 0; f < 2; f++) {
-        if (!v.in.biquads[f].enable) {
-            v.biquad_on[f] = false;
-            continue;
-        }
+        const bool on = v.in.biquads[f].enable != 0, was_on = std::exchange(v.biquad_on[f], on);
+        if (on) v.filter[f] = v.in.biquads[f];
+        if (!on && (!was_on || !v.sounding)) continue;
         // Switched on (again, often with new coefficients): from rest, as the console's renderer initialises it,
         // not from the state the filter was left in when it was switched off (a click or a burst).
-        if (!v.biquad_on[f]) std::ranges::fill(v.biquad[f], dsp::BiquadState{});
-        v.biquad_on[f] = true;
-        for (unsigned c = 0; c < channels; c++) dsp::biquad(v.in.biquads[f], v.biquad[f][c], voice_out_[c]);
+        if (!was_on) std::ranges::fill(v.biquad[f], dsp::BiquadState{});
+        // Switched on or off while it is heard: over the frame from the one sound to the other. At once, a filter from
+        // rest starts near nothing in the middle of the wave, and one taken away leaves its delay behind: clicks.
+        const bool turning = on != was_on && v.sounding;
+        for (unsigned c = 0; c < channels; c++) {
+            const std::span<float> out(voice_out_[c]);
+            if (turning) std::ranges::copy(out, unfiltered_.begin());
+            dsp::biquad(v.filter[f], v.biquad[f][c], out);
+            if (!turning) continue;
+            const float by = 1.0f / float(frame);
+            for (uint32_t k = 0; k < frame; k++) {
+                const float t = float(int32_t(k + 1)) * by, filtered = on ? t : 1.0f - t;
+                out[k] = unfiltered_[k] + (out[k] - unfiltered_[k]) * filtered;
+            }
+        }
     }
     stats_.voices_played++;
 
     // Sent to another mix since the last frame: the old mix's per-buffer volumes say nothing of the new one's
     // buffers, so its ramps start from silence (not from the old mix's levels, a click on the first frame).
     const bool moved = v.last_mix != int32_t(v.in.mix_id);
+    if (moved) let_end(v);  // (the old mix hears it no more)
     v.last_mix = int32_t(v.in.mix_id);
-    const float volume = v.in.volume, from_volume = v.fresh ? 0.0f : v.previous_volume;
+    // Not heard in the last frame (new, resumed after a pause, on other channels): from silence too. A resumed voice
+    // came back at its full level in the middle of its wave, a click.
+    const bool joins = !v.sounding;
+    const float volume = v.in.volume, from_volume = v.previous_volume;
     if (mix_used(v.in.mix_id)) {
         const Mix& m = mixes_[v.in.mix_id];
         for (unsigned c = 0; c < channels; c++) {
@@ -515,19 +595,20 @@ void Renderer::render_voice(Voice& v) {
             const auto& ch = channels_[id];
             auto& prev = previous_channel_mix_[id];
             for (int b = 0; b < m.in.buffer_count; b++) {
-                const float to = ch.mix[b] * volume, from = (v.fresh || moved ? 0.0f : prev[b]) * from_volume;
+                const float to = ch.mix[b] * volume, from = joins ? 0.0f : prev[b] * from_volume;
                 dsp::mix_ramp({buffer(m.offset + b), frame}, voice_out_[c], from, to);
                 prev[b] = ch.mix[b];
             }
         }
     }
     v.previous_volume = volume;
-    v.fresh = false;
+    for (unsigned c = 0; c < channels; c++) v.last[c] = voice_out_[c][frame - 1];
+    v.sounding = true;
 }
 
 // ---- effects -----------------------------------------------------------------------------------------------------
 
-void Renderer::apply_aux(Mix& m, const wire::EffectIn& e) {
+void Renderer::apply_aux(Mix& m, const wire::EffectIn& e, AuxReturn& back) {
     const wire::AuxParam& a = e.aux;
     const uint32_t frame = sample_count();
     const unsigned channels = std::min<uint32_t>(a.channel_count, wire::kMaxMixBuffers);
@@ -550,28 +631,53 @@ void Renderer::apply_aux(Mix& m, const wire::EffectIn& e) {
     if (total > cap) return;
     // Out to the game: the frame's input buffers, one channel after another.
     std::atomic_ref<uint64_t> send_write(send->dsp.write_count);
-    uint64_t wpos = send_write.load(std::memory_order_relaxed);
+    const uint64_t wpos = send_write.load(std::memory_order_relaxed);
+    uint64_t slot = wpos % cap;  // (counted on, not divided for every sample)
     for (unsigned c = 0; c < channels; c++) {
         const float* in = buffer(m.offset + a.inputs[c]);
-        for (uint32_t k = 0; k < frame; k++, wpos++) {
+        for (uint32_t k = 0; k < frame; k++) {
             const float s = std::isfinite(in[k]) ? std::clamp(in[k], -2147483648.0f, 2147483520.0f) : 0.0f;
-            std::atomic_ref<int32_t>(send_data[wpos % cap]).store(static_cast<int32_t>(std::lrint(s)), std::memory_order_relaxed);
+            // Whole numbers from 2^23 up; below that, rounded as lrint does without calling it.
+            const int32_t rounded = std::fabs(s) < 4194304.0f ? std::bit_cast<int32_t>(s + 12582912.0f) - 0x4B400000
+                                                              : static_cast<int32_t>(std::lrint(s));
+            std::atomic_ref<int32_t>(send_data[slot]).store(rounded, std::memory_order_relaxed);
+            if (++slot == cap) slot = 0;
         }
     }
-    send_write.store(wpos, std::memory_order_release);
-    // Back from the game: a whole frame or silence.
+    send_write.store(wpos + total, std::memory_order_release);
+    // Back from the game: a whole frame or silence. A frame that is late (the game's sound thread was held up) fades
+    // out from where the last one stopped, and the next fades in: both ends of the gap clicked.
     std::atomic_ref<uint64_t> ret_written(ret->cpu.write_count);
     std::atomic_ref<uint64_t> ret_read(ret->dsp.read_count);
-    uint64_t rpos = ret_read.load(std::memory_order_relaxed);
+    const uint64_t rpos = ret_read.load(std::memory_order_relaxed);
     const auto available = ret_written.load(std::memory_order_acquire) - rpos;
     const bool ready = available >= total && available <= cap;
     if (!ready) stats_.aux_underruns++;
+    const uint32_t fade = std::min<uint32_t>(frame, 96);
+    slot = rpos % cap;
     for (unsigned c = 0; c < channels; c++) {
         float* out = buffer(m.offset + a.outputs[c]);
-        for (uint32_t k = 0; k < frame; k++) out[k] = ready ? static_cast<float>(ret_data[(rpos + k) % cap]) : 0.0f;
-        if (ready) rpos += frame;
+        if (!ready) {
+            std::fill_n(out, frame, 0.0f);
+            const float from = std::exchange(back.last[c], 0.0f);
+            if (from != 0.0f)
+                for (uint32_t k = 0; k < fade; k++) out[k] = from * (1.0f - float(k + 1) / float(fade));
+            continue;
+        }
+        for (uint32_t k = 0; k < frame;) {  // up to the ring's end, then on from its start
+            const auto n = static_cast<uint32_t>(std::min<uint64_t>(frame - k, cap - slot));
+            const int32_t* const from = ret_data + slot;
+            for (uint32_t j = 0; j < n; j++) out[k + j] = static_cast<float>(from[j]);
+            k += n;
+            slot = slot + n == cap ? 0 : slot + n;
+        }
+        back.last[c] = out[frame - 1];
+        if (back.missed)
+            for (uint32_t k = 0; k < fade; k++) out[k] *= float(k + 1) / float(fade);
     }
-    if (ready) ret_read.store(rpos, std::memory_order_release);
+    back.missed = !ready && (back.playing || back.missed);
+    back.playing = ready;
+    if (ready) ret_read.store(rpos + total, std::memory_order_release);
 }
 
 void Renderer::rebuild_mix_order() {
@@ -612,7 +718,7 @@ void Renderer::rebuild_effect_order() {
 
 void Renderer::apply_effects(int mix) {
     for (size_t i = effect_offsets_[mix]; i < effect_offsets_[mix + 1]; ++i)
-        apply_aux(mixes_[mix], effects_[effect_order_[i]]);
+        apply_aux(mixes_[mix], effects_[effect_order_[i]], aux_returns_[effect_order_[i]]);
 }
 
 // ---- sinks and the frame -----------------------------------------------------------------------------------------
@@ -633,7 +739,7 @@ void Renderer::write_circular(Sink& s) {
         for (uint32_t k = 0; k < frame; k++) {
             const int16_t v = dsp::mixed_pcm16(in[k]);
             std::memcpy(data + at, &v, 2);
-            at = (at + 2) % size;
+            if ((at += 2) == size) at = 0;
         }
     }
     s.write_offset = at;
@@ -645,6 +751,7 @@ void Renderer::render(std::span<int16_t> out, int channels) {
 }
 
 void Renderer::render_locked(std::span<int16_t> out, int channels) {
+    const dsp::FlushDenormals flush;
     const uint32_t frame = sample_count();
     const size_t want = size_t{frame} * size_t(std::max(channels, 0));
     std::fill(out.begin(), out.begin() + std::min(want, out.size()), int16_t{0});
@@ -661,6 +768,7 @@ void Renderer::render_locked(std::span<int16_t> out, int channels) {
 
     for (int id : mix_order_) {
         Mix& m = mixes_[id];
+        fade_ends(m);
         apply_effects(id);
         const int32_t dest = m.in.dest_mix_id;
         if (dest != id && mix_used(dest)) {
@@ -681,13 +789,10 @@ void Renderer::render_locked(std::span<int16_t> out, int channels) {
     // The final mix: its effects, then its volume.
     if (mix_used(wire::kFinalMixId)) {
         Mix& f = mixes_[wire::kFinalMixId];
+        fade_ends(f);
         apply_effects(wire::kFinalMixId);
         const float from = f.fresh ? f.in.volume : f.previous_volume;
-        for (int b = 0; b < f.in.buffer_count; b++) {
-            float* x = buffer(f.offset + b);
-            const float delta = (f.in.volume - from) / float(frame);
-            for (uint32_t k = 0; k < frame; k++) x[k] *= from + delta * float(k);
-        }
+        for (int b = 0; b < f.in.buffer_count; b++) dsp::volume_ramp({buffer(f.offset + b), frame}, from, f.in.volume);
         f.previous_volume = f.in.volume;
         f.fresh = false;
     }
@@ -702,41 +807,43 @@ void Renderer::render_locked(std::span<int16_t> out, int channels) {
     if (device && device->in.device.input_count >= 1) {
         const wire::DeviceSinkIn& d = device->in.device;
         const uint32_t inputs = std::min<uint32_t>(d.input_count, wire::kMaxChannels);
-        const float* ch[wire::kMaxChannels] = {};
+        const float* ch[wire::kMaxChannels] = {};  // null: silent
         for (uint32_t c = 0; c < inputs; c++)
             if (d.inputs[c] >= 0 && d.inputs[c] < params_.mix_buffer_count) ch[c] = buffer(d.inputs[c]);
-        auto at = [&](uint32_t c, uint32_t k) { return c < inputs && ch[c] ? ch[c][k] : 0.0f; };
         // 5.1 (FL FR FC LFE RL RR) to stereo: the sink's coefficients (front, centre, LFE, rear) when enabled.
         const float c0 = d.downmix_enabled ? d.downmix[0] : 1.0f, c1 = d.downmix_enabled ? d.downmix[1] : 0.707f,
                     c2 = d.downmix_enabled ? d.downmix[2] : 0.251f, c3 = d.downmix_enabled ? d.downmix[3] : 0.707f;
         const float gain = device_volume_;
         const float from_gain = device->previous_volume;
-        float peak = stats_.peak;
-        for (uint32_t k = 0; k < frame; k++) {
-            float s[wire::kMaxChannels] = {};
+        // One output channel after another, each step over the whole frame (voice_out_[0] is free by now).
+        const std::span<float> line(voice_out_[0].data(), frame);
+        const auto add = [&](uint32_t c, float volume) {
+            if (c < inputs && ch[c]) dsp::mix_ramp(line, {ch[c], frame}, volume, volume);
+        };
+        for (int c = 0; c < channels; c++) {
+            std::fill(line.begin(), line.end(), 0.0f);
+            const auto side = uint32_t(c);
             if (channels == 6) {
-                if (inputs >= 6) {
-                    for (int c = 0; c < 6; c++) s[c] = at(uint32_t(c), k);
-                } else {
-                    s[0] = at(0, k);
-                    s[1] = inputs >= 2 ? at(1, k) : s[0];
-                }
-            } else if (inputs >= 6) {
-                s[0] = at(0, k) * c0 + at(2, k) * c1 + at(3, k) * c2 + at(4, k) * c3;
-                s[1] = at(1, k) * c0 + at(2, k) * c1 + at(3, k) * c2 + at(5, k) * c3;
+                if (inputs >= 6) add(side, 1.0f);
+                else if (c < 2) add(inputs >= 2 ? side : 0, 1.0f);
             } else {
-                s[0] = at(0, k);
-                s[1] = inputs >= 2 ? at(1, k) : s[0];
+                const float half = channels == 1 ? 0.5f : 1.0f;  // one speaker: both sides, half of each
+                for (uint32_t s = side; s < (channels == 1 ? 2u : side + 1); s++) {
+                    if (inputs >= 6) {
+                        add(s, c0 * half);
+                        add(2, c1 * half);
+                        add(3, c2 * half);
+                        add(4 + s, c3 * half);
+                    } else {
+                        add(inputs >= 2 ? s : 0, half);
+                    }
+                }
             }
-            if (channels == 1) s[0] = (s[0] + s[1]) * 0.5f;
-            const float g = from_gain + (gain - from_gain) * float(k) / float(frame);
-            for (int c = 0; c < channels; c++) {
-                const float v = std::isfinite(s[c]) ? s[c] * g : 0.0f;
-                if (std::isfinite(v)) peak = std::max(peak, std::fabs(v));
-                out[size_t(k) * size_t(channels) + size_t(c)] = dsp::mixed_pcm16(v);
-            }
+            dsp::volume_ramp(line, from_gain, gain);
+            stats_.peak = dsp::peak_of(line, stats_.peak);
+            int16_t* to = out.data() + c;
+            for (uint32_t k = 0; k < frame; k++, to += channels) *to = dsp::mixed_pcm16(line[k]);
         }
-        stats_.peak = peak;
         device->previous_volume = gain;
     }
     elapsed_++;

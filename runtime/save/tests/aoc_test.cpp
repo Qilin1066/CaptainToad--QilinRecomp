@@ -18,7 +18,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
-#include <random>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -36,13 +36,23 @@
 #include <qilin/path.hpp>
 
 #include "process.hpp"
+#include "../../tests/own_folder.hpp"
 #include "platform.hpp"
+#include "before_end.hpp"
+#include "player_notices.hpp"
+#include "nx/save/import.hpp"
+#include "../src/save_tree.hpp"
 
 namespace fs = std::filesystem;
 
 namespace nx {
 bool fs_wait_idle(int ms);  // hle_fs.cpp
 bool fs_hold_for_exit(int ms);
+void fs_commit_again_every(int ms);
+bool fs_files_awaited();
+const char* fs_last_files();
+void fs_read_ahead();
+void fs_choose_mods(std::vector<std::string> off, std::vector<std::string> order);
 }
 
 namespace {
@@ -484,6 +494,21 @@ std::string host_save(const fs::path& data) {
     return f ? std::string(std::istreambuf_iterator<char>(f), {}) : "(none)";
 }
 
+// The backups in `data` that hold `text` (nothing: all), as their names, and the last thing the player was told.
+std::vector<std::string> kept_saves(const fs::path& data, const std::string& text = {}) {
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (const fs::path& one : nx::save::list_save_backups(data, ec)) {
+        std::ifstream f(one / "GameData.bin", std::ios::binary);
+        if (text.empty() || std::string(std::istreambuf_iterator<char>(f), {}) == text) names.push_back(one.filename().string());
+    }
+    return names;
+}
+bool told_of(const std::string& start, const std::string& name) {
+    const auto said = nx::player_notices().take();
+    return said && std::string_view(said->text).starts_with(start) && said->value == name;
+}
+
 bool write_save(const std::string& text) {
     uint64_t handle = 0;
     const char* path = "save:/GameData.bin";
@@ -577,6 +602,61 @@ void saves(const fs::path& root) {
     hle(kUnmount, {addr("save")});
     check(host_save(data) == "third!", "save: on disk");
 
+    // A commit that fails (a full disk): what the game wrote stays its save's working copy, over an unmount too, and is
+    // committed once there is room, without the game asking again. Once it writes something else it isn't: that may be
+    // half a save.
+    const auto full = [](bool yes) { nx::save::detail::room_for_test = yes ? 0 : -1; };
+    nx::fs_commit_again_every(0);
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0 && write_save("fourth"), "save: written for the full disk");
+    full(true);
+    check(hle(kCommit, {addr("save")}) != 0 && host_save(data) == "third!", "save: a full disk: the commit fails, the save before stays");
+    hle(kUnmount, {addr("save")});
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0 && read_file("save:/GameData.bin") == "fourth" && host_save(data) == "third!",
+          "save: mounted anew the game reads what it wrote");
+    full(false);
+    hle(kUnmount, {addr("save")});
+    check(host_save(data) == "fourth" && !fs::exists(data / "save.work"), "save: kept once there is room");
+    nx::fs_commit_again_every(20);
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0 && write_save("fifth!"), "save: written again");
+    full(true);
+    check(hle(kCommit, {addr("save")}) != 0, "save: the disk is full again");
+    full(false);
+    for (int k = 0; k < 500 && host_save(data) != "fifth!"; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    check(host_save(data) == "fifth!", "save: kept by itself while the game goes on");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // (the thread that did has ended)
+    nx::fs_commit_again_every(0);
+    full(true);
+    check(write_save("sixth!") && hle(kCommit, {addr("save")}) != 0, "save: a third time");
+    full(false);
+    check(write_save("half a"), "save: something else begun");
+    hle(kUnmount, {addr("save")});
+    check(host_save(data) == "fifth!" && !fs::exists(data / "save.work"), "save: what was begun since isn't kept in its place");
+    // The disk still full when the player leaves: the last save is kept all the same, by the end's own hand or the next start's.
+    const nx::BeforeEnd at_end = nx::g_before_end.load();
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0 && write_save("sixth!"), "end: written");
+    full(true);
+    check(hle(kCommit, {addr("save")}) != 0 && host_save(data) == "fifth!", "end: no room for it");
+    if (at_end) at_end(false);
+    check(host_save(data) == "sixth!" && !fs::exists(data / "save.due"), "end: kept as the program ends, without any room");
+    full(false);
+    hle(kUnmount, {addr("save")});
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0 && write_save("sevens"), "end: written again");
+    full(true);
+    check(hle(kCommit, {addr("save")}) != 0 && host_save(data) == "sixth!" && fs::exists(data / "save.due"), "end: no room again");
+    const fs::path killed = root / "killed";
+    fs::copy(data, killed, fs::copy_options::recursive);  // (as a kill here leaves it)
+    check(write_save("half b") && !fs::exists(data / "save.due"), "end: something else begun: no longer the last save");
+    std::error_code gone;
+    fs::copy(data, root / "killed-2", fs::copy_options::recursive);
+    (void)nx::save::at_startup(killed, nx::save::Environment{}, {});
+    (void)nx::save::at_startup(root / "killed-2", nx::save::Environment{}, {});
+    check(host_save(killed) == "sevens" && host_save(root / "killed-2") == "sixth!", "end: a killed game's last save is there at the next start, and never half of one");
+    full(false);
+    fs::remove_all(killed, gone), fs::remove_all(root / "killed-2", gone);
+    hle(kUnmount, {addr("save")});
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0 && write_save("third!") && hle(kCommit, {addr("save")}) == 0, "save: as before");
+    hle(kUnmount, {addr("save")});
+
     // A write with the flush option, FlushFile and SetFileSize answer success when the disk takes them; a negative
     // size is out of range (not a huge file); and nothing is left mid-call for the window's close to wait on.
     check(hle(kMountSave, {addr("save"), addr(uid)}) == 0, "save: mounted for the flushes");
@@ -663,6 +743,213 @@ int real(const fs::path& folder) {
 // save's mount, its writes and its working copy's removal; fs_hold_for_exit keeps them to the end), a read-only
 // mount is mounted, its file opened, measured, read and closed, its folder listed; and a save file is opened to read,
 // measured and read. Last: the locks are never let go.
+// A packed file (Yaz0) with `text` in it, as it is.
+std::string packed(const std::string& text) {
+    std::string out = "Yaz0" + std::string(3, '\0') + char(text.size()) + std::string(8, '\0');
+    for (size_t k = 0; k < text.size(); ++k) out += k % 8 ? "" : "\xFF", out += text[k];
+    return out;
+}
+
+// The game's files while their drive is pulled out, or cut short under it: the game's thread waits and goes on once they
+// are back; what can't be read is an error, never fewer bytes than the file has.
+void files_that_go(const fs::path& root) {
+    const fs::path packs = root / "packs", away = root / "packs-away";
+    write(packs / "ObjectData" / "Here.szs", "here");
+    write(packs / "ObjectData" / "Short.bin", std::string(200000, 's'));
+    set_aoc({{kAocBase + 1, packs}});
+    std::vector<uint8_t> cache(0x1000);
+    check(hle(kMount, {addr("gone"), 1, addr(cache.data()), cache.size()}) == 0, "gone: mounted");
+    uint32_t type = 9;
+    check(exists("gone:/ObjectData/Here.szs", &type) && type == 1 && read_file("gone:/ObjectData/Here.szs") == "here" &&
+              exists("gone:/ObjectData", &type) && type == 0 && !exists("gone:/ObjectData/Missing.szs") && !nx::fs_files_awaited(),
+          "gone: a file asked about and then opened, a folder, and one that isn't there (no waiting for it)");
+    check(std::string(nx::fs_last_files()).starts_with("gone:/ObjectData/Here.szs, "), "gone: a crash's report names the last file");
+    std::error_code ec;
+    fs::rename(packs, away, ec);
+    check(!ec, "gone: no file of theirs is still open");
+    auto open = std::async(std::launch::async, [] { return exists("gone:/ObjectData/Here.szs") && read_file("gone:/ObjectData/Here.szs") == "here"; });
+    // (Up to 5 s: a busy machine may let the thread come to its wait late.)
+    for (int k = 0; k < 500 && !nx::fs_files_awaited(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    check(nx::fs_files_awaited() && open.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout, "gone: the game waits");
+    fs::rename(away, packs, ec);
+    check(open.wait_for(std::chrono::seconds(5)) == std::future_status::ready && open.get() && !nx::fs_files_awaited(), "gone: and goes on");
+
+    uint64_t handle = 0, count = 7;
+    std::string buffer(200000, '-');
+    check(hle(kOpen, {addr(&handle), addr("gone:/ObjectData/Short.bin"), 1}) == 0, "short: opened");
+    fs::resize_file(packs / "ObjectData" / "Short.bin", 1000, ec);
+    check(ec || (hle(kRead, {addr(&count), handle, 0, addr(buffer.data()), buffer.size()}) == kTargetLocked && count == 0),
+          "short: a file cut under the game is an error, not a shorter read");
+    write(packs / "ObjectData" / "Short.bin", std::string(200000, 't'));
+    check(ec || (hle(kRead, {addr(&count), handle, 0, addr(buffer.data()), buffer.size()}) == 0 && count == 200000 && buffer.back() == 't'),
+          "short: whole again, it is read");
+    // Eight threads on one open file, each its own part.
+    std::string large(3000000, '\0');
+    for (size_t k = 0; k < large.size(); ++k) large[k] = char(k * 31 >> 7);
+    write(packs / "ObjectData" / "Large.bin", large);
+    uint64_t shared = 0;
+    check(hle(kOpen, {addr(&shared), addr("gone:/ObjectData/Large.bin"), 1}) == 0, "shared: opened");
+    std::vector<std::future<bool>> readers;
+    for (uint64_t t = 0; t < 8; ++t)
+        readers.push_back(std::async(std::launch::async, [&large, shared, t] {
+            std::string part(70001, '\0');
+            bool ok = true;
+            for (uint64_t k = 0; k < 60; ++k) {
+                const uint64_t from = (t * 500009 + k * 104729) % large.size();
+                uint64_t got = 0;
+                ok = ok && hle(kRead, {addr(&got), shared, from, addr(part.data()), part.size()}) == 0 &&
+                     std::string_view(large).substr(from, part.size()) == std::string_view(part).substr(0, size_t(got));
+            }
+            return ok;
+        }));
+    bool all = true;
+    for (auto& one : readers) all = one.get() && all;
+    check(all, "shared: eight threads read one open file");
+    hle(kClose, {shared}), hle(kClose, {handle});
+    hle(kUnmount, {addr("gone")});
+}
+
+// The save when its working copy can't be made at the start, and when it can't be read: never taken for missing (the game
+// would begin from nothing and keep that over it).
+void save_out_of_reach(const fs::path& root) {
+    const uint64_t uid[2] = {1, 2};
+    fs::path data = root / "data";
+    write(data / "save" / "GameData.bin", "progress");
+    write(data / "save.work", "in the way");
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0 && read_file("save:/GameData.bin") == "progress",
+          "uncopied: the game reads the save itself");
+    check(!write_save("lost") && hle(kCommit, {addr("save")}) == kTargetLocked && host_save(data) == "progress",
+          "uncopied: a write is refused, and the save as it was");
+    fs::remove(data / "save.work");
+    check(write_save("progress and more") && hle(kCommit, {addr("save")}) == 0 && host_save(data) == "progress and more",
+          "uncopied: once the copy can be made the game saves again");
+    check(read_file("save:/GameData.bin") == "progress and more", "uncopied: and reads it back");
+    // The data folder gone while the game runs (its USB drive taken out, its network share lost), and there again.
+    const fs::path away = root / "away";
+    (void)nx::save::take_trouble();
+    fs::rename(data, away);
+    check(!write_save("lost") && nx::save::take_trouble() == nx::save::Trouble::not_saved,
+          "gone: the player is told at once that nothing is saved");
+    check(!fs::exists(data), "gone: no new folder is made in its place");
+    uint64_t opened = 0;
+    check(hle(kOpen, {addr(&opened), addr("save:/GameData.bin"), 1}) == kTargetLocked, "gone: the save isn't taken for missing");
+    fs::rename(away, data);
+    (void)nx::player_notices().take();
+    const size_t backups = kept_saves(data).size();
+    check(write_save("begun without it.") && hle(kCommit, {addr("save")}) == 0 && host_save(data) == "begun without it.",
+          "gone: back again, what was begun without the save is kept");
+    auto old = kept_saves(data, "progress and more");
+    check(old.size() == 1 && told_of("Your old save couldn't be read.", old.empty() ? "" : old[0]),
+          "gone: the save there before is put aside whole, and the player told its name");
+    check(write_save("begun and further") && hle(kCommit, {addr("save")}) == 0 && host_save(data) == "begun and further" &&
+              kept_saves(data).size() == backups + 1 && !nx::player_notices().take(), "gone: once: the next save is one like any other");
+    hle(kUnmount, {addr("save")});
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0 && read_file("save:/GameData.bin") == "begun and further" && write_save("progress and more") && hle(kCommit, {addr("save")}) == 0,
+          "gone: mounted anew, the game has the new one and saves as before");
+    // The next start (the folder elsewhere: what this run has said already doesn't count): the new one, and told once more.
+    const auto start_again = [&](const char* name) {
+        hle(kUnmount, {addr("save")});
+        fs::rename(data, root / name);
+        data = root / name;
+        nx::process().data = qilin::utf8_path(data);
+        (void)nx::player_notices().take();
+        (void)nx::save::at_startup(data, nx::save::Environment{}, {});
+        return hle(kMountSave, {addr("save"), addr(uid)}) == 0;
+    };
+    check(start_again("data-2") && read_file("save:/GameData.bin") == "progress and more" && !old.empty() &&
+              told_of("Your old save couldn't be read.", old[0]), "gone: the next start has the new save, and says where the old one is");
+    check(start_again("data-3") && !nx::player_notices().take(), "gone: the start after that says nothing more");
+#if defined(_WIN32)
+    const auto hold = [](const fs::path& file, DWORD share) {
+        return CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    };
+    const auto let_go = [](HANDLE file, int ms) {
+        return std::async(std::launch::async, [file, ms] { std::this_thread::sleep_for(std::chrono::milliseconds(ms)), CloseHandle(file); });
+    };
+    const fs::path work = data / "save.work" / "GameData.bin";
+    HANDLE file = hold(work, 0);
+    check(file != INVALID_HANDLE_VALUE, "reach: the save's file held alone");
+    {
+        const auto end = let_go(file, 600);
+        check(read_file("save:/GameData.bin") == "progress and more", "reach: a read waits until it is free");
+    }
+    file = hold(work, 0);
+    {
+        const auto end = let_go(file, 200);
+        check(write_save("waited"), "reach: so does a write");
+    }
+    file = hold(work, 0);
+    (void)nx::save::take_trouble();
+    check(!write_save("lost") && nx::save::take_trouble() == nx::save::Trouble::not_saved, "reach: held for good, the player is told");
+    CloseHandle(file);
+    write(root / "scanned" / "ObjectData" / "Scanned.szs", "whole");
+    set_aoc({{kAocBase + 9, root / "scanned"}});
+    std::array<uint8_t, 0x1000> cache{};
+    check(hle(kMount, {addr("scan"), 9, addr(cache.data()), cache.size()}) == 0, "reach: the game's files mounted");
+    file = hold(root / "scanned" / "ObjectData" / "Scanned.szs", 0);
+    {
+        const auto end = let_go(file, 200);
+        uint32_t type = 9;
+        check(exists("scan:/ObjectData/Scanned.szs", &type) && type == 1 && read_file("scan:/ObjectData/Scanned.szs") == "whole",
+              "reach: a file of the game's held for a moment isn't missing");
+    }
+    hle(kUnmount, {addr("scan")});
+    // Bytes that can't be read (locked here; a bad sector does the same).
+    file = hold(work, FILE_SHARE_READ | FILE_SHARE_WRITE);
+    OVERLAPPED at{};
+    check(LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &at) != 0, "unread: its bytes locked");
+    read_file("save:/GameData.bin");
+    UnlockFileEx(file, 0, 1, 0, &at);
+    CloseHandle(file);
+    // (A disk with no room for the new save: the old one hasn't moved.)
+    (void)nx::player_notices().take();
+    nx::save::detail::room_for_test = 3;
+    const bool full = write_save("from nothing, now") && read_file("save:/GameData.bin").starts_with("from nothing, now") &&
+                      hle(kCommit, {addr("save")}) == kTargetLocked;
+    nx::save::detail::room_for_test = -1;
+    check(full && host_save(data) == "progress and more" && kept_saves(data, "progress and more").size() == 1,
+          "unread: a new save that can't be kept leaves the old one in its place");
+    check(hle(kCommit, {addr("save")}) == 0 && host_save(data).starts_with("from nothing, now"), "unread: what the game begins from nothing is kept");
+    old = kept_saves(data, "progress and more");
+    check(old.size() == 2 && told_of("Your old save couldn't be read.", old.empty() ? "" : old[0]), "unread: and so is the old one, which the player is told");
+    // The save in its place can't be read, copied or moved: the new one beside it.
+    hle(kUnmount, {addr("save")});
+    write(data / "save" / "GameData.bin", "out of reach");
+    const auto lock = [&] {
+        file = hold(data / "save" / "GameData.bin", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        at = {};
+        return file != INVALID_HANDLE_VALUE && LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &at);
+    };
+    check(lock() && hle(kMountSave, {addr("save"), addr(uid)}) == 0, "stuck: mounted");
+    read_file("save:/GameData.bin");
+    check(write_save("beside it, 1") && hle(kCommit, {addr("save")}) == 0, "stuck: the game saves all the same");
+    auto fresh = kept_saves(data, "beside it, 1");
+    check(fresh.size() == 1 && fresh[0].ends_with("--new") && told_of("Your old save can't be read or moved.", fresh.empty() ? "" : fresh[0]),
+          "stuck: in a folder of its own, and the player is told its name");
+    check(write_save("beside it, 2") && hle(kCommit, {addr("save")}) == 0 && kept_saves(data, "beside it, 1").empty() &&
+              (fresh = kept_saves(data, "beside it, 2")).size() == 1, "stuck: the next save takes its place there");
+    hle(kUnmount, {addr("save")});
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0 && read_file("save:/GameData.bin") == "beside it, 2", "stuck: and is what the game reads");
+    // The next start, the old one as it was; then one that can move it.
+    UnlockFileEx(file, 0, 1, 0, &at), CloseHandle(file);
+    hle(kUnmount, {addr("save")});
+    fs::rename(data, root / "data-4");
+    data = root / "data-4";
+    nx::process().data = qilin::utf8_path(data);
+    (void)nx::player_notices().take();
+    check(lock(), "stuck: still out of reach");
+    (void)nx::save::at_startup(data, nx::save::Environment{}, {});
+    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0 && read_file("save:/GameData.bin") == "beside it, 2" && !fresh.empty() &&
+              told_of("Your old save can't be read or moved.", fresh[0]), "stuck: the next start has the new save and says so");
+    UnlockFileEx(file, 0, 1, 0, &at), CloseHandle(file);
+    check(start_again("data-5") && read_file("save:/GameData.bin") == "beside it, 2" && host_save(data) == "beside it, 2", "stuck: once the old one can be moved, the new one takes its place");
+    old = kept_saves(data, "out of reach");
+    check(old.size() == 1 && told_of("Your old save couldn't be read.", old.empty() ? "" : old[0]) && kept_saves(data, "beside it, 2").empty(),
+          "stuck: the old one is kept whole, and the player told");
+#endif
+    hle(kUnmount, {addr("save")});
+}
+
 void read_only_beside_writers(const fs::path& root) {
     write(root / "romfs" / "ObjectData" / "Held.szs", "held");
     nx::process().romfs = qilin::utf8_path(root / "romfs");
@@ -679,6 +966,26 @@ void read_only_beside_writers(const fs::path& root) {
               "held: a save file written");
         hle(kClose, {handle});
     }
+    // The player's mods, over the RomFS's files: the last by name wins, one whose name ends in .off is left out.
+    const fs::path mods = qilin::native_path(nx::process().data) / "mods";
+    write(root / "romfs" / "ObjectData" / "Swapped.szs", "the game's");
+    write(mods / "a" / "romfs" / "ObjectData" / "Swapped.szs", packed("a's"));
+    write(mods / "a" / "romfs" / "ObjectData" / "OnlyA.szs", packed("a's own"));
+    write(mods / "b" / "ObjectData" / "Swapped.szs", packed("b's, no romfs folder"));
+    write(mods / "b" / "NewData" / "New.szs", packed("a new folder's"));
+    // Capitals as the player's system wrote them, a file that isn't packed as the game's are, an add-on content's own.
+    write(root / "romfs" / "ObjectData" / "Small.szs", "the game's Small");
+    write(root / "romfs" / "ObjectData" / "Loose.szs", "the game's Loose");
+    write(mods / "b" / "objectdata" / "small.SZS", packed("b's small"));
+    write(mods / "b" / "ObjectData" / "Loose.szs", "SARC as it is");
+    write(root / "romfs" / "ObjectData" / "Half.szs", "the game's Half");
+    write(mods / "b" / "ObjectData" / "Half.szs", packed("half of a download").substr(0, 24));
+    write(mods / "b" / "ObjectData" / "._Small.szs", "a Mac's note");
+    write(root / "romfs" / "ObjectData" / "._Base.szs", "a Mac's note");
+    write(root / "addon" / "StageData" / "Course.szs", "the add-on's");
+    write(mods / "d" / "atmosphere" / "contents" / "01009bf0072d5007" / "romfs" / "StageData" / "Course.szs", packed("d's course"));
+    set_aoc({{kAocBase + 7, root / "addon"}});
+    write(mods / "c.off" / "romfs" / "ObjectData" / "Swapped.szs", "turned off");
     check(nx::fs_hold_for_exit(1000), "held: the save's locks taken");
     auto work = std::async(std::launch::async, [] {
         std::vector<uint8_t> cache(0x1000);
@@ -686,6 +993,18 @@ void read_only_beside_writers(const fs::path& root) {
         ok = ok && read_file("heldrom:/ObjectData/Held.szs") == "held";
         const std::vector<std::string> names = list_dir("heldrom:/ObjectData");
         ok = ok && std::find(names.begin(), names.end(), "Held.szs") != names.end();
+        ok = ok && names == std::vector<std::string>{"Base.szs", "Half.szs", "Held.szs", "Loose.szs", "OnlyA.szs", "Small.szs", "Swapped.szs"};
+        ok = ok && read_file("heldrom:/ObjectData/Swapped.szs") == packed("b's, no romfs folder");
+        ok = ok && read_file("heldrom:/ObjectData//OnlyA.szs") == packed("a's own");
+        ok = ok && read_file("heldrom:/NewData/New.szs") == packed("a new folder's");
+        ok = ok && read_file("heldrom:/ObjectData/Small.szs") == packed("b's small");
+        ok = ok && read_file("heldrom:/ObjectData/Loose.szs") == "the game's Loose";
+        ok = ok && read_file("heldrom:/ObjectData/Half.szs") == "the game's Half";
+        ok = ok && hle(kMount, {addr("heldaoc"), 7, addr(cache.data()), cache.size()}) == 0 &&
+             read_file("heldaoc:/StageData/Course.szs") == packed("d's course");
+        ok = ok && list_dir("heldrom:/NewData") == std::vector<std::string>{"New.szs"};
+        const std::vector<std::string> top = list_dir("heldrom:/");
+        ok = ok && top == std::vector<std::string>{"NewData", "ObjectData"};
         uint64_t handle = 0;
         ok = ok && hle(kOpen, {addr(&handle), addr("heldrom:/ObjectData/Held.szs"), 1}) == 0 && (handle >> 32) != 0;
         ok = ok && hle(kFlush, {handle}) == 0;  // (nothing to flush, as before)
@@ -718,87 +1037,79 @@ void read_only_beside_writers(const fs::path& root) {
                       "size and read went on");
 }
 
-// The save when its working copy can't be made at the start, and when it can't be read: never taken for missing (the game
-// would begin from nothing and keep that over it).
-void save_out_of_reach(const fs::path& root) {
-    const uint64_t uid[2] = {1, 2};
-    const fs::path data = root / "data";
-    write(data / "save" / "GameData.bin", "progress");
-    write(data / "save.work", "in the way");
-    check(hle(kMountSave, {addr("save"), addr(uid)}) == 0 && read_file("save:/GameData.bin") == "progress",
-          "uncopied: the game reads the save itself");
-    check(!write_save("lost") && hle(kCommit, {addr("save")}) == kTargetLocked && host_save(data) == "progress",
-          "uncopied: a write is refused, and the save as it was");
-    fs::remove(data / "save.work");
-    check(write_save("progress and more") && hle(kCommit, {addr("save")}) == 0 && host_save(data) == "progress and more",
-          "uncopied: once the copy can be made the game saves again");
-    check(read_file("save:/GameData.bin") == "progress and more", "uncopied: and reads it back");
-    // The data folder gone while the game runs (its USB drive taken out, its network share lost), and there again.
-    const fs::path away = root / "away";
-    (void)nx::save::take_trouble();
-    fs::rename(data, away);
-    check(!write_save("lost") && nx::save::take_trouble() == nx::save::Trouble::not_saved,
-          "gone: the player is told at once that nothing is saved");
-    check(!fs::exists(data), "gone: no new folder is made in its place");
-    uint64_t opened = 0;
-    check(hle(kOpen, {addr(&opened), addr("save:/GameData.bin"), 1}) == kTargetLocked, "gone: the save isn't taken for missing");
-    fs::rename(away, data);
-    check(write_save("begun anew") && hle(kCommit, {addr("save")}) == kTargetLocked && host_save(data) == "progress and more",
-          "gone: back again, what was begun without the save isn't kept over it");
-    write(data / "save.work" / "GameData.bin", "progress and more");
-    check(read_file("save:/GameData.bin") == "progress and more" && write_save("progress and more") && hle(kCommit, {addr("save")}) == 0,
-          "gone: read again, the game saves as before");
+// The mods at a start, each in a run of its own (they are looked through once). `late`: the settings are read only after
+// the read-ahead gave up waiting for them; a mod turned off stays off, the game's and an add-on content's. Else: a mod's
+// file that was cut short; the game gets its own, and the player isn't told that the game's files are damaged.
+void mods_at_a_start(const fs::path& root, bool late) {
+    const fs::path mods = root / "data" / "mods", pack = root / "pack";
+    const std::string games = packed("the game's hat"), mod = packed("a mod's hat");
+    nx::process().romfs = qilin::utf8_path(root / "romfs");
+    nx::process().data = qilin::utf8_path(root / "data");
+    write(root / "romfs" / "ObjectData" / "Hat.szs", games);
+    write(pack / "ObjectData" / "Hat.szs", games);
+    set_aoc({{kAocBase + 1, pack}});
+    write(mods / "One" / "romfs" / "ObjectData" / "Hat.szs", late ? mod : mod.substr(0, 20));
+    if (late) write(mods / "One" / "01009BF0072D5001" / "romfs" / "ObjectData" / "Hat.szs", mod);
+    write(root / "data" / "loading-order.txt", late ? "[start]\naoc1:ObjectData/Hat.szs\nrom:ObjectData/Hat.szs\n" : "[start]\nrom:ObjectData/Hat.szs\n");
+    nx::fs_read_ahead();
+    if (late) std::this_thread::sleep_for(std::chrono::milliseconds(5500));
+    nx::fs_choose_mods(late ? std::vector<std::string>{"One"} : std::vector<std::string>{}, {});
+    std::vector<uint8_t> cache(0x1000);
+    check(hle("_ZN2nn2fs8MountRomEPKcPvm", {addr("rom"), addr(cache.data()), cache.size()}) == 0, "mods: the game's files mounted");
+    check(read_file("rom:/ObjectData/Hat.szs") == games, late ? "mods: one turned off stays off after a slow start" : "mods: a damaged one's file is left out");
+    if (late) {
+        check(hle(kMount, {addr("pack"), 1, addr(cache.data()), cache.size()}) == 0, "mods: the add-on content mounted");
+        check(read_file("pack:/ObjectData/Hat.szs") == games, "mods: one turned off stays off for the add-on content");
+    } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));  // (the read-ahead's look at the file)
+        const auto said = nx::player_notices().take();
+        check(!said, "mods: a damaged one isn't told as damage to the game" + (said ? ": " + said->value : std::string()));
+    }
+}
+
+// The game in a deep folder, written as Windows wants it there: what the last start loaded is read and looked at all the
+// same (the path was put together with a '/', which is no separator in that form: every file was missing).
+void a_deep_folder(const fs::path& root) {
+    const std::string whole = packed("the game's hat");
+    write(root / "romfs" / "ObjectData" / "Hat.szs", whole.substr(0, 20));
+    write(root / "data" / "loading-order.txt", "[start]\nrom:ObjectData/Hat.szs\n");
+    fs::path romfs = root / "romfs";
 #if defined(_WIN32)
-    const auto hold = [](const fs::path& file, DWORD share) {
-        return CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    };
-    const auto let_go = [](HANDLE file, int ms) {
-        return std::async(std::launch::async, [file, ms] { std::this_thread::sleep_for(std::chrono::milliseconds(ms)), CloseHandle(file); });
-    };
-    const fs::path work = data / "save.work" / "GameData.bin";
-    HANDLE file = hold(work, 0);
-    check(file != INVALID_HANDLE_VALUE, "reach: the save's file held alone");
-    {
-        const auto end = let_go(file, 600);
-        check(read_file("save:/GameData.bin") == "progress and more", "reach: a read waits until it is free");
-    }
-    file = hold(work, 0);
-    {
-        const auto end = let_go(file, 200);
-        check(write_save("waited"), "reach: so does a write");
-    }
-    file = hold(work, 0);
-    (void)nx::save::take_trouble();
-    check(!write_save("lost") && nx::save::take_trouble() == nx::save::Trouble::not_saved, "reach: held for good, the player is told");
-    CloseHandle(file);
-    // Bytes that can't be read (locked here; a bad sector does the same).
-    file = hold(work, FILE_SHARE_READ | FILE_SHARE_WRITE);
-    OVERLAPPED at{};
-    check(LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &at) != 0, "unread: its bytes locked");
-    read_file("save:/GameData.bin");
-    UnlockFileEx(file, 0, 1, 0, &at);
-    CloseHandle(file);
-    check(write_save("from nothing") && hle(kCommit, {addr("save")}) == kTargetLocked && host_save(data) == "progress and more",
-          "unread: what the game begins from nothing isn't kept over the save");
-    check(read_file("save:/GameData.bin").starts_with("from nothing") && hle(kCommit, {addr("save")}) == 0, "unread: read again, saves are kept again");
+    romfs = L"\\\\?\\" + fs::absolute(romfs).make_preferred().wstring();
 #endif
-    hle(kUnmount, {addr("save")});
+    nx::process().romfs = qilin::utf8_path(romfs);
+    nx::process().data = qilin::utf8_path(root / "data");
+    nx::fs_read_ahead();
+    for (int k = 0; k < 6000; ++k, std::this_thread::sleep_for(std::chrono::milliseconds(10)))
+        if (nx::player_notices().take()) return;
+    check(false, "deep: the file cut short was never looked at");
 }
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--real") == 0) return real(qilin::native_path(argv[2]));
-    std::error_code ec;
-    const fs::path root = fs::temp_directory_path() / ("toad_aoc_test_" + std::to_string(std::random_device{}()));
-    fs::remove_all(root, ec);
+    fs::path root;
+    if (const std::optional<int> answer = test::in_own_folder("toad_aoc_test", argc, argv, root)) return *answer;
+    if (argc == 3 && std::strcmp(argv[1], "--mods") == 0) {
+        mods_at_a_start(root, std::strcmp(argv[2], "late") == 0);
+        if (!failures) std::printf("toad_aoc_test --mods %s: ok\n", argv[2]);
+        std::fflush(stdout);
+        std::_Exit(failures ? 1 : 0);  // (the read-ahead's thread runs to the program's end)
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--deep") == 0) {
+        a_deep_folder(root);
+        if (!failures) std::printf("toad_aoc_test --deep: ok\n");
+        std::fflush(stdout);
+        std::_Exit(failures ? 1 : 0);
+    }
     account_test();
     calendar_test();
     mode_messages_test();
     positional_reads(root / "read-test.bin");
     synthetic(root);
     saves(root);
+    files_that_go(root);
     save_out_of_reach(root);
-    read_only_beside_writers(root);  // (takes the save's locks for good)
-    fs::remove_all(root, ec);
+    read_only_beside_writers(root);
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # to create the release and attach the downloads
+  contents: read   # (the release job alone may write)
 
 env:
   ZIG_VERSION: "0.17.1"   # the compiler the downloads bundle (MIT), checked against ziglang.org's index
@@ -73,7 +73,7 @@ jobs:
       - name: The game (tools/game.conf)
         env:
           GAME: ${{ matrix.game }}
-        run: sh tools/player-kit/game-info.sh env "$GAME" | tee -a "$GITHUB_ENV"
+        run: sh tools/player-kit/game-info.sh env "$GAME" >> "$GITHUB_ENV"
       - name: Annotate compiler messages
         run: echo "::add-matcher::.github/matchers/compilers.json"
       - name: Build tools and SDL3's headers
@@ -85,7 +85,7 @@ jobs:
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
             libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
           # CMake 3.25 or later (22.04's own is 3.22), the same on both processors.
-          python3 -m pip install --user --quiet cmake==3.31.6
+          python3 -m pip install --retries 8 --user --quiet cmake==3.31.6
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Get zig (pinned, checked)
         env:
@@ -93,18 +93,18 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
           name="zig-$ZIG_ARCH-linux-$ZIG_VERSION"
-          curl -sSfL --retry 3 --retry-all-errors -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
           if [ "$ZIG_ARCH" = x86_64 ]; then sum=$ZIG_X86_64_SHA256; else sum=$ZIG_AARCH64_SHA256; fi
           echo "$sum  zig.tar.xz" | sha256sum -c
           tar xJf zig.tar.xz
           echo "ZIG_DIR=$PWD/$name" >> "$GITHUB_ENV"
           if [ "$ZIG_ARCH" = x86_64 ]; then sum=$PBS_X86_64_SHA256; else sum=$PBS_AARCH64_SHA256; fi
-          curl -sSfL --retry 3 --retry-all-errors -o python.tar.gz \
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o python.tar.gz \
             "https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_RELEASE/cpython-$PBS_PYTHON%2B$PBS_RELEASE-$ZIG_ARCH-unknown-linux-gnu-install_only_stripped.tar.gz"
           echo "$sum  python.tar.gz" | sha256sum -c
           echo "PYTHON_ARCHIVE=$PWD/python.tar.gz" >> "$GITHUB_ENV"
           "$PWD/$name/zig" version
-          ldd --version | head -1
+          ldd --version > glibc.txt && sed -n 1p glibc.txt
       # The shader translator, self-contained (the player needs no .NET): built
       # from the pinned Ryubing source with this project's patches.
       - uses: actions/setup-dotnet@v4
@@ -147,33 +147,38 @@ jobs:
           path: ${{ env.TARBALL }}
           retention-days: 14
           if-no-files-found: error   # a missing download fails the run, not a warning
-      # The release may already be there (the Windows or macOS download's
-      # workflow made it), or be made by one of them at the same moment:
-      # upload if it exists, else create it, and once more after a pause if
-      # that lost the race.
+
+  # On a game's tag: both downloads attached to its release, once both are built and checked.
+  release:
+    needs: [games, package]
+    if: startsWith(github.ref, 'refs/tags/')
+    strategy:
+      fail-fast: false
+      matrix:
+        game: ${{ fromJSON(needs.games.outputs.games) }}
+    name: ${{ matrix.game }} release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write   # to create the release and attach the downloads
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: The game (tools/game.conf)
+        env:
+          GAME: ${{ matrix.game }}
+        run: |
+          sh tools/player-kit/game-info.sh env "$GAME" >> "$GITHUB_ENV"
+          version="$(sh tools/player-kit/game-info.sh version "$GAME")"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PACKAGE }}-${{ env.VERSION }}-linux-*
+          merge-multiple: true
       - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          command -v gh > /dev/null || sudo apt-get install -y -qq gh
-          # The release's text, the same whichever workflow makes the release.
-          notes=$(cat <<EOF
-          You need your own copy of the game, $DISC, as NSP files (the game, its 1.3.0 update and any add-on content) in one folder with your own console's prod.keys and title.keys (in it or in a keys folder inside it); or the game already extracted. A single NSP file or an XCI cartridge image isn't read. The keys are only read where they are, never copied. Choose your game files in the launcher (or drag the folder onto the window); the first start extracts the game and builds it, which takes a while. No game data is in the downloads.
-
-          - Windows: $PACKAGE-$VERSION-windows-x64.zip. Unzip it, open the folder and double-click Play $TITLE.exe.
-          - Linux: $PACKAGE-$VERSION-linux-x86_64.tar.gz, or -linux-arm64.tar.gz for ARM computers such as a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS only). Unpack it and double-click Play $TITLE.
-          - Android (Android 13 or newer, an ARM64 phone with a Vulkan 1.3 driver, about 12 GB free for the build, and a controller to play): $PACKAGE-$VERSION-android.apk. It lifts and builds the game on the phone itself from your own game files, extracted on a computer into a folder (the one holding exefs/main, exefs/sdk and romfs) and copied to the phone: install the APK, Choose game folder, then Build game (it takes a long time on a phone; keep it plugged in), then Play.
-
-          Changes: $CHANGELOG.
-          EOF
-          )
-          attach() {
-            if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-              gh release upload "$GITHUB_REF_NAME" "$TARBALL" --clobber
-            else
-              gh release create "$GITHUB_REF_NAME" "$TARBALL" --title "$TITLE QilinRecomp $VERSION" \
-                --notes "$notes"
-            fi
-          }
-          attach || { sleep 20; attach; }
+          sh tools/player-kit/attach-release.sh "$GAME" "$VERSION" \
+            "$PACKAGE-$VERSION-linux-x86_64.tar.gz" "$PACKAGE-$VERSION-linux-arm64.tar.gz"

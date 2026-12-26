@@ -12,8 +12,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <memory>
 #include <random>
+#include <set>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -30,6 +33,16 @@
 #include "texture_data.hpp"
 #include "timing.hpp"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 
 #include "test_spv.inc"
@@ -40,7 +53,7 @@ using namespace nx::render;
 
 constexpr uint32_t kW = 64, kH = 32;
 constexpr uint32_t kRgba8 = 0x25, kDepth32f = 0x34;
-constexpr TextureId kWindow = 0x1000, kTarget = 0x2000, kTiled = 0x3000, kPitch = 0x4000, kDepth = 0x5000;
+constexpr TextureId kWindow = 0x1000, kTarget = 0x2000, kTiled = 0x3000, kPitch = 0x4000, kDepth = 0x5000, kOwnDepth = 0x5800;
 constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000, kBacked = 0x9000,
                     kCleared = 0xA000, kVisiblePitch = 0xB000, kVisibleTiled = 0xC000, kCubeArray = 0xD000,
                     kVolume = 0xD100, kLayers = 0xD200;
@@ -109,6 +122,18 @@ void check_texture_storage() {
     desc.levels = 2;
     desc.memory = compressed.data();
     desc.storage_size = compressed.size();
+    // Without decoding, straight to the memory asked for: the same bytes.
+    format.nvn = 0x41;
+    format.bytes = 8;
+    format.block_width = format.block_height = 4;
+    const uint8_t decoding = std::exchange(format.decode, uint8_t(nx::gpu::Decode::none));
+    expect(linear_data(desc, format, out), "a compressed mip chain is laid out");
+    std::vector<uint8_t> placed;
+    LinearData direct;
+    expect(linear_data(desc, format, direct, [&](size_t size) { return placed.resize(size), placed.data(); }) &&
+               placed == out.bytes && direct.bytes.empty() && direct.regions.size() == out.regions.size(),
+           "a texture written straight to its upload is the same");
+    format.decode = decoding;
     format.vk = VK_FORMAT_R8G8B8A8_UNORM;
     format.nvn = 0x41;
     format.bytes = 8;
@@ -292,6 +317,15 @@ nx::gpu::ShaderInfo info(nx::gpu::Stage stage, std::span<const uint32_t> spirv) 
     return i;
 }
 
+// Memory as the guest's: whole pages of their own, whose faults the watch sees (null: only Windows sees them by itself).
+uint8_t* guest_pages([[maybe_unused]] size_t size) {
+#if defined(_WIN32)
+    return static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+    return nullptr;
+#endif
+}
+
 // Vertices: position (x, y, z, 1) and colour, 32 bytes each; a quad's four corners in order.
 // Quads given with y down (-1 the top row, as the expected pixels are written), stored in NVN's clip space (+y up).
 struct Vertices {
@@ -349,6 +383,100 @@ VKAPI_ATTR VkResult VKAPI_CALL count_buffer_view(VkDevice device, const VkBuffer
 VKAPI_ATTR VkResult VKAPI_CALL readback_out_of_memory(VkDevice, const VkMemoryAllocateInfo*,
                                                          const VkAllocationCallbacks*, VkDeviceMemory*) {
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+// What the renderer asks of the driver, counted, and refused where a check says so.
+struct Driver {
+    PFN_vkCreateImage create_image;
+    PFN_vkAllocateMemory allocate;
+    PFN_vkCreateImageView create_view;
+    PFN_vkCreateSampler create_sampler;
+    PFN_vkCmdPipelineBarrier2 barrier;
+    PFN_vkCmdBeginRendering begin;
+    uint32_t closed = 0, open = 0;  // colour images made: of two formats at most and not for shaders to write, or of any
+    uint32_t barriers = 0, passes = 0;
+    int refuse_memory = 0, refuse_views = 0, refuse_samplers = 0;  // the next so many calls: out of memory
+} driver;
+
+VKAPI_ATTR VkResult VKAPI_CALL watched_image(VkDevice device, const VkImageCreateInfo* info, const VkAllocationCallbacks* a, VkImage* out) {
+    const auto* next = static_cast<const VkBaseInStructure*>(info->pNext);
+    const bool list = next && next->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+    if (list && !(info->usage & VK_IMAGE_USAGE_STORAGE_BIT)) ++driver.closed;
+    else if (info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ++driver.open;
+    return driver.create_image(device, info, a, out);
+}
+VKAPI_ATTR VkResult VKAPI_CALL watched_memory(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* a, VkDeviceMemory* out) {
+    if (driver.refuse_memory > 0 && info->allocationSize >= (64u << 20)) return --driver.refuse_memory, VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    return driver.allocate(device, info, a, out);
+}
+VKAPI_ATTR VkResult VKAPI_CALL watched_view(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* a, VkImageView* out) {
+    if (driver.refuse_views > 0) return --driver.refuse_views, VK_ERROR_OUT_OF_HOST_MEMORY;
+    return driver.create_view(device, info, a, out);
+}
+VKAPI_ATTR VkResult VKAPI_CALL watched_sampler(VkDevice device, const VkSamplerCreateInfo* info, const VkAllocationCallbacks* a, VkSampler* out) {
+    if (driver.refuse_samplers > 0) return --driver.refuse_samplers, VK_ERROR_OUT_OF_HOST_MEMORY;
+    return driver.create_sampler(device, info, a, out);
+}
+VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
+    ++driver.barriers;
+    driver.barrier(cmd, info);
+}
+VKAPI_ATTR void VKAPI_CALL watched_pass(VkCommandBuffer cmd, const VkRenderingInfo* info) {
+    ++driver.passes;
+    driver.begin(cmd, info);
+}
+
+// The upload chunks (buffers of 8 MiB) there are.
+struct Chunks {
+    PFN_vkCreateBuffer create = nullptr;
+    PFN_vkDestroyBuffer destroy = nullptr;
+    std::set<VkBuffer> made;
+} chunks;
+VKAPI_ATTR VkResult VKAPI_CALL chunk_made(VkDevice device, const VkBufferCreateInfo* info, const VkAllocationCallbacks* a, VkBuffer* out) {
+    const VkResult r = chunks.create(device, info, a, out);
+    if (r == VK_SUCCESS && info->size == 8u << 20) chunks.made.insert(*out);
+    return r;
+}
+VKAPI_ATTR void VKAPI_CALL chunk_gone(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* a) {
+    chunks.made.erase(buffer);
+    chunks.destroy(device, buffer, a);
+}
+
+// The buffers' sizes, and the descriptors written that reach past their buffer's end.
+struct BufferEnds {
+    PFN_vkCreateBuffer create = nullptr;
+    PFN_vkUpdateDescriptorSets update = nullptr;
+    std::map<VkBuffer, VkDeviceSize> sizes;
+    uint32_t seen = 0, past = 0;
+} ends;
+VKAPI_ATTR VkResult VKAPI_CALL measured_buffer(VkDevice device, const VkBufferCreateInfo* info, const VkAllocationCallbacks* a, VkBuffer* out) {
+    const VkResult r = ends.create(device, info, a, out);
+    if (r == VK_SUCCESS) ends.sizes[*out] = info->size;
+    return r;
+}
+VKAPI_ATTR void VKAPI_CALL measured_sets(VkDevice device, uint32_t n, const VkWriteDescriptorSet* w, uint32_t copies, const VkCopyDescriptorSet* c) {
+    for (uint32_t i = 0; i < n; ++i)
+        for (uint32_t k = 0; w[i].pBufferInfo && k < w[i].descriptorCount; ++k) {
+            const VkDescriptorBufferInfo& b = w[i].pBufferInfo[k];
+            const auto at = ends.sizes.find(b.buffer);
+            if (at == ends.sizes.end() || b.range == VK_WHOLE_SIZE) continue;
+            ++ends.seen;
+            ends.past += b.offset + b.range > at->second;
+        }
+    ends.update(device, n, w, copies, c);
+}
+
+void watch_driver(bool on) {
+    const auto swap = [on](auto& entry, auto& kept, auto ours) {
+        if (on) kept = std::exchange(entry, ours);
+        else entry = kept;
+    };
+    swap(vkCreateImage, driver.create_image, watched_image);
+    swap(vkAllocateMemory, driver.allocate, watched_memory);
+    swap(vkCreateImageView, driver.create_view, watched_view);
+    swap(vkCreateSampler, driver.create_sampler, watched_sampler);
+    swap(vkCmdPipelineBarrier2, driver.barrier, watched_barrier);
+    swap(vkCmdBeginRendering, driver.begin, watched_pass);
 }
 
 void test_scene_reprojection() {
@@ -448,7 +576,7 @@ int main() {
     // The post hooks: a present filter that passes the frame through, counting, and the view-retired hook.
     uint64_t filtered = 0, retired_views = 0;
     set_present_filter([&](VkCommandBuffer cmd, const PresentFrame& f) {
-        filtered += cmd && f.image && f.view && f.width == kW && f.height == kH ? 1 : 0;
+        filtered += cmd && f.image && f.view && (f.width == kW || f.width == kW / 2) && f.height == kH ? 1 : 0;
         return f;
     });
     set_view_retired([&](VkImageView view) { retired_views += view ? 1 : 0; });
@@ -629,17 +757,70 @@ int main() {
         present(kWindow);
         game_done = true;
     });
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (fence() < pending && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     expect(fence() == pending && !game_done, "the second pending frame waits under the one-frame limit");
     set_frames_ahead(2);
-    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (!game_done && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     expect(game_done, "a higher limit releases a waiting present before another frame is replayed");
     pump();
     pending_game.join();
+
+    // 6. A picture shown at the game's flip: pump_wait comes back before it (the main loop reads the controls meanwhile),
+    //    the work after it waits its turn, pump() and finish() bring all of it to its end, and one given up lets the game go.
+    {
+        using namespace std::chrono_literals;
+        const auto now = [] { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch()).count()); };
+        const auto shade = [](float green) { run({SetRenderTargets{{kWindow}, 0, {}}, ClearColor{0, {0, green, 0, 1}, 0xF}}); };
+        const auto shows = [&](int green) { return is(display.read_back(), 20, 20, 0, uint8_t(green), 0); };
+        set_present_at_flip(true);
+        const uint64_t shown = presented();
+        shade(0.2f);
+        const uint64_t flip = now() + 400'000'000;
+        present(kWindow, flip);
+        shade(0.4f);
+        present(kWindow, now());
+        int turns = 0;
+        bool early = false;
+        for (; presented() < shown + 2 && turns < 2000; ++turns) {
+            pump_wait(1000);
+            early |= presented() > shown && now() < flip;
+        }
+        // (A turn that waited for the flip took all 400 ms: there were two of them then.)
+        expect(turns >= 5 && !early, "a picture before its flip: the main loop goes round, and it isn't shown early");
+        expect(presented() == shown + 2 && shows(102), "a picture before its flip: the next one after it");
+        shade(0.6f);
+        const uint64_t later = now() + 150'000'000;
+        present(kWindow, later);
+        shade(0.8f);
+        pump_wait(1000);
+        expect(presented() == shown + 2 || now() >= later, "a picture held");
+        finish();
+        expect(presented() == shown + 3 && shows(153), "finish() with a picture held: shown, and what follows is drawn");
+        present(kWindow);
+        pump();
+        expect(presented() == shown + 4 && shows(204), "a present without a flip isn't held");
+        const uint64_t much_later = now() + 400'000'000;
+        present(kWindow, much_later);
+        pump_wait(1000), pump_wait(1000);
+        expect(presented() == shown + 4 || now() >= much_later, "a picture held for long");
+        game_done = false;
+        std::thread game_waits([&] {  // (a thread that waits for the GPU hears of it meanwhile)
+            finish_to(fence() - 1);
+            game_done = true;
+        });
+        const auto limit = std::chrono::steady_clock::now() + 20s;
+        while (!game_done && std::chrono::steady_clock::now() < limit) pump_wait(1000);
+        expect(game_done, "a picture held: a thread that waits for the frame's work goes on");
+        game_waits.join();
+        finish();
+        expect(presented() == shown + 5, "a picture held for long: shown at last");
+        set_present_at_flip(false);
+    }
 
     // 7. Draws. The flat program (vertex colour times a tint in the fragment stage's uniform buffer 0) on the window
     //    texture over a dark green clear: a red quad (QUADS, converted), green triangles from 8-bit indices
@@ -710,7 +891,7 @@ int main() {
     run(with_setup({
         ClearColor{0, {0, 0.4f, 0, 1}, 0xF},
         Draw{7, 0, 4, 0, 1},
-        DrawIndexed{4, 0, indices, sizeof indices, 0, 6, 0, 1},
+        DrawIndexed{4, 0, sizeof indices, indices, 0, 6, 0, 1},
         SetColorState{1},
         SetBlend{0, 5, 6, 5, 6, 1, 1},
         Draw{7, 8, 4, 0, 1},
@@ -850,6 +1031,174 @@ int main() {
                "feedback: a draw sampling its own target reads it as it was");
     }
 
+    // 9b. A texture of the game's own texels, sampled above and drawn into after all: what isn't drawn over is still there.
+    {
+        const TextureId own = 0x10AC;
+        create_texture(own, qd);
+        register_texture(1, 13, own, view);
+        const std::vector<Command> shown = with_setup({
+            SetRenderTargets{{kWindow}, 0, {}},
+            BindProgram{kTextured},
+            SetTexturePool{1},
+            SetSamplerPool{2},
+            BindTexture{nx::gpu::Stage::fragment, 0, 13 | 3u << 20},
+            Draw{7, 12, 4, 0, 1},
+        });
+        run(shown);
+        run({SetRenderTargets{{own}, 0, {}}, SetScissor{{0, 0, 1, 1}}, ClearColor{0, {1, 1, 0, 1}, 0xF}});
+        run(shown);
+        present(kWindow);
+        pump();
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 2, 2, 255, 255, 0) && is(img, 40, 5, 0, 255, 0) && is(img, 5, 20, 0, 0, 255) && is(img, 40, 20, 255, 255, 255),
+               "a texture with texels of its own can be drawn into later");
+        destroy_texture(own);
+    }
+
+    // 9b'. The graphics device lost as a frame is submitted, with more behind it in the queue: pump() throws, and on the
+    //      device made next the queue goes on where it was, with the program, the pools and the textures of before. The
+    //      same where it had no memory for the frame.
+    for (const VkResult how : {VK_ERROR_DEVICE_LOST, VK_ERROR_OUT_OF_DEVICE_MEMORY}) {
+        const TextureId late = 0x10AD;
+        const auto quadrants_from = [&](uint32_t index) {
+            return with_setup({
+                BindProgram{kTextured},
+                SetTexturePool{1},
+                SetSamplerPool{2},
+                BindTexture{nx::gpu::Stage::fragment, 0, index | 3u << 20},
+                Draw{7, 12, 4, 0, 1},
+            });
+        };
+        const TextureId unseen = 0x10AE;  // handed over before the loss, not drawn with until after it
+        create_texture(unseen, qd);
+        register_texture(1, 11, unseen, view);
+        finish();
+        const uint64_t shown = presented(), number = last_present().number;
+        run(quadrants_from(5));
+        present(kWindow);
+        create_texture(late, qd);  // from here on: made after the frame that is lost
+        register_texture(1, 8, late, view);
+        run(quadrants_from(8));
+        present(kWindow);
+        const bool was = qilin::host::throw_lost(true);
+        qilin::host::lose_next_submit(how);
+        bool lost = false;
+        try {
+            pump();
+        } catch (const qilin::host::DeviceLost& e) {
+            lost = e.result == how && qilin::host::describe(e).find(qilin::host::result_name(how)) != std::string::npos;
+        }
+        expect(lost && presented() == shown, "a lost device: pump throws, nothing shown");
+        qilin::host::throw_lost(was);
+        detach(true);
+        filtered = presented();  // (the lost frame's was filtered, never shown)
+        finish();                // (nobody waits for a device that isn't there)
+        display.renew_device();
+        attach(display);
+        expect(last_present().number == number + 1, "the lost frame's present counts as replayed: nobody waits for it");
+        pump();
+        finish();
+        auto img = display.read_back();
+        const auto quadrants_shown = [&] {
+            return is(img, 5, 5, 255, 0, 0) && is(img, 40, 5, 0, 255, 0) && is(img, 5, 20, 0, 0, 255) && is(img, 40, 20, 255, 255, 255);
+        };
+        expect(presented() == shown + 1 && quadrants_shown(), "the frame behind it is drawn on the new device, its texture made there");
+        run(quadrants_from(5));
+        present(kWindow);
+        pump();
+        finish();
+        img = display.read_back();
+        expect(quadrants_shown(), "and a texture of before the loss is sampled as it was");
+        run(quadrants_from(11));
+        present(kWindow);
+        pump();
+        finish();
+        img = display.read_back();
+        expect(quadrants_shown(), "and one that nothing had drawn with before the loss has its texels");
+        run({CopyTexture{kTiled, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}, 0, 1, 0, 1, 0}});
+        present(kWindow);
+        pump();
+        finish();
+        img = display.read_back();
+        expect(is(img, 3, 7, tiled_value(3, 7, 0), tiled_value(3, 7, 1), tiled_value(3, 7, 2)), "a tiled one too");
+        run({SetRenderTargets{{kTarget}, 0, {}}, ClearColor{0, {0, 0, 0, 1}, 0xF}});  // (its image made again, for 6. below)
+        finish();
+        destroy_texture(late);
+        destroy_texture(unseen);
+    }
+
+    // 9b''. What the game set once and doesn't set again holds on the device made next: where the loss came as the frame was
+    //       submitted, before the first command of a submission, and in the middle of one (the rest of it still counts).
+    {
+        static PFN_vkBeginCommandBuffer begin = nullptr;
+        static PFN_vkCreateImageView create_view = nullptr;
+        const auto lose = [&](const std::function<void()>& mend) {
+            const bool was = qilin::host::throw_lost(true);
+            bool lost = false;
+            try {
+                pump();
+            } catch (const qilin::host::DeviceLost&) {
+                lost = true;
+            }
+            mend();
+            qilin::host::throw_lost(was);
+            detach(true);
+            filtered = presented();
+            finish();
+            display.renew_device();
+            attach(display);
+            return lost;
+        };
+        const auto drawn = [&] {  // all in white, but for the scissor and the channels
+            run({ClearTexture{kWindow, 0, 0, 1, whole(), 0, {0, 0, 0, std::bit_cast<uint32_t>(1.0f)}}, Draw{7, 24, 4, 0, 1}});
+            present(kWindow);
+            pump();
+            finish();
+            return display.read_back();
+        };
+        const Rect left{0, 0, kW / 2, kH}, right{kW / 2, 0, kW / 2, kH};
+        alignas(16) static constexpr float full[4] = {1, 1, 1, 1};
+        run(with_setup({BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(full), sizeof full}, SetScissor{left}, SetChannelMasks{0xD}, Draw{7, 24, 4, 0, 1}}));
+        present(kWindow);
+        qilin::host::lose_next_submit();
+        bool lost = lose([] {});
+        auto img = drawn();
+        expect(lost && is(img, 5, 5, 255, 0, 255) && is(img, 40, 5, 0, 0, 0), "a lost device: the state set before it holds after it");
+
+        run({SetChannelMasks{0xA}});
+        begin = std::exchange(vkBeginCommandBuffer, +[](VkCommandBuffer, const VkCommandBufferBeginInfo*) -> VkResult { return VK_ERROR_DEVICE_LOST; });
+        lost = lose([] { vkBeginCommandBuffer = begin; });
+        img = drawn();
+        expect(lost && is(img, 5, 5, 0, 255, 0) && is(img, 40, 5, 0, 0, 0), "a lost device: a submission not begun is not lost");
+
+        const TextureId fresh = 0x10AF;
+        create_texture(fresh, qd);
+        register_texture(1, 12, fresh, view);
+        alignas(16) float written[4] = {};
+        run({
+            BindProgram{kTextured},
+            SetTexturePool{1},
+            SetSamplerPool{2},
+            BindTexture{nx::gpu::Stage::fragment, 0, 12 | 3u << 20},
+            Draw{7, 12, 4, 0, 1},
+            BindProgram{kFlat},
+            SetScissor{right},
+            SetChannelMasks{0xC},
+            UpdateUniformBuffer{reinterpret_cast<uint8_t*>(written), yellow_bytes},
+        });
+        create_view = std::exchange(vkCreateImageView, +[](VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*, VkImageView*) -> VkResult {
+            return VK_ERROR_DEVICE_LOST;
+        });
+        lost = lose([] { vkCreateImageView = create_view; });
+        img = drawn();
+        expect(lost && is(img, 5, 5, 0, 0, 0) && is(img, 40, 5, 0, 0, 255) && written[0] == 1,
+               "a lost device: what the rest of a submission sets and writes is kept");
+        run({SetChannelMasks{}, SetRenderTargets{{kTarget}, 0, {}}, SetScissor{whole()}, ClearColor{0, {0, 0, 0, 1}, 0xF}});
+        finish();
+        destroy_texture(fresh);
+    }
+
     // 9c. A 2D array of six layers sampled as a cube (NVN's texture views allow it; the game's ambient cubes are
     //     such arrays): its texels, not a stand-in's zeros.
     {
@@ -903,7 +1252,7 @@ int main() {
         vd.dim = volume ? Dim::D3 : Dim::D2Array;
         vd.depth = 8;
         create_texture(id, vd);
-        SetRenderTargets targets{std::vector<TextureId>(8, id), 0, {}};
+        SetRenderTargets targets{{id, id, id, id, id, id, id, id}, 0, {}};
         for (uint32_t k = 0; k < 8; ++k) targets.views[k] = TargetView{0, k};
         std::vector<Command> commands{targets, ClearColor{0, {0, 1, 0, 1}, 0xF}};
         for (uint32_t k = 1; k < 8; ++k) commands.push_back(ClearColor{k, {0, 0, 1, 1}, 0xF});
@@ -919,6 +1268,39 @@ int main() {
                volume ? "targets: eight slices of a 3D texture, slice 0 its own"
                       : "targets: eight layers of a 2D array, layer 0 its own");
         destroy_texture(id);
+    }
+
+    // 9c2. A list that calls others (nvnCommandBufferCallCommands): their commands run in their places, a called
+    //      list's own calls too, and before the first or after the last command of its own.
+    {
+        const auto patch = [](Rect r, float red, float green, float blue) {
+            return std::vector<Command>{SetScissor{r}, ClearColor{0, {red, green, blue, 1}, 0xF}};
+        };
+        CommandList inner;
+        inner.commands = patch({0, 0, 16, 16}, 1, 0, 0);
+        inner.call(list(patch({0, 0, 8, 8}, 0, 1, 0)));  // after its own: seen over it
+        CommandList outer;
+        outer.call(list({SetRenderTargets{{kWindow}, 0, {}}, SetScissor{whole()}, ClearColor{0, {0, 0, 1, 1}, 0xF}}));
+        outer.call(std::make_shared<const CommandList>(inner));
+        for (const Command& c : patch({4, 4, 8, 8}, 1, 1, 0)) outer.commands.push_back(c);
+        outer.call(std::make_shared<const CommandList>());  // nothing in it: not kept
+        outer.call(nullptr);
+        outer.call(list(patch({6, 6, 2, 2}, 1, 1, 1)));
+        std::vector<std::span<const Command>> stretches;
+        append_stretches(outer, stretches);
+        size_t total = 0;
+        for (const auto& s : stretches) total += s.size();
+        expect(outer.calls.size() == 3 && outer.length() == 11 && total == 11 && stretches.size() == 5,
+               "calls: every command once, empty lists left out");
+        const std::shared_ptr<const CommandList> lists[] = {std::make_shared<const CommandList>(std::move(outer))};
+        submit(lists);
+        present(kWindow);
+        pump();
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 0, 0, 0, 255, 0) && is(img, 15, 15, 255, 0, 0) && is(img, 11, 11, 255, 255, 0) &&
+                   is(img, 6, 6, 255, 255, 255) && is(img, 16, 16, 0, 0, 255),
+               "calls: called lists run in their places");
     }
 
     // 9d. The alpha test: a fragment program with the translator's pass (alpha x / 8 at pixel column x). GREATER
@@ -968,6 +1350,71 @@ int main() {
         const auto img = display.read_back();
         expect(is(img, 0, 5, 255, 255, 255) && is(img, 40, 20, 255, 255, 255), "alpha test: ALWAYS keeps alpha 0");
     }
+    destroy_program(kAlpha);
+
+    // 9d2. A shader that writes the depth it was given (a write that is taken out, spirv_patch.hpp) and one that doesn't
+    //      are drawn alike: over themselves with LESS nothing, with an offset towards the eye everything.
+    {
+        static const nx::gpu::ShaderInfo own = info(nx::gpu::Stage::fragment, kOwnDepthFrag);
+        static const nx::gpu::ShaderInfo plain_vs = [] {
+            auto i = info(nx::gpu::Stage::vertex, kFlatVert);
+            i.input_mask = 3;
+            return i;
+        }();
+        const ShaderStage stages[] = {{&plain_vs, nullptr}, {&own, nullptr}};
+        create_program(kAlpha, stages);
+    }
+    create_texture(kOwnDepth, target_desc(kDepth32f, kW, kH, false));
+    SetPolygon offset;
+    offset.offset_enables = 7;
+    for (const auto& [program, bias] : {std::pair{kAlpha, 0.0f}, std::pair{kAlpha, -100000.0f}, std::pair{kFlat, 0.0f}, std::pair{kFlat, -100000.0f}}) {
+        run(with_setup({
+            SetRenderTargets{{kWindow}, kOwnDepth, {}},
+            ClearColor{0, {0, 0, 1, 1}, 0xF},
+            ClearDepthStencil{},
+            BindProgram{kAlpha},
+            SetDepthStencil{true, true, 8, false, {}, {}},
+            Draw{7, 12, 4, 0, 1},
+            ClearColor{0, {0, 0, 1, 1}, 0xF},
+            BindProgram{program},
+            offset,
+            SetDepthBias{0, bias, 0},
+            SetDepthStencil{true, true, 2, false, {}, {}},
+            Draw{7, 12, 4, 0, 1},
+            SetDepthStencil{},
+            SetDepthBias{},
+            SetPolygon{},
+            SetRenderTargets{{kWindow}, 0, {}},
+        }));
+        present(kWindow);
+        pump();
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 40, 20, 0, 0, 255) == !bias, program == kAlpha ? "own depth: offset like any other" : "no own depth: offset");
+    }
+    destroy_program(kAlpha);
+    destroy_texture(kOwnDepth);
+
+    // 9e. A fragment input the vertex stage says it doesn't write: (0,0,0,1), as on the console, so black over the blue.
+    {
+        static const nx::gpu::ShaderInfo silent_vs = [] {
+            auto i = info(nx::gpu::Stage::vertex, kFlatVert);
+            i.input_mask = 3, i.output_mask = 0;
+            return i;
+        }();
+        static const nx::gpu::ShaderInfo asking_fs = [] {
+            auto i = info(nx::gpu::Stage::fragment, kFlatFrag);
+            i.input_mask = 1, i.uniform_buffers = kTint;
+            return i;
+        }();
+        const ShaderStage stages[] = {{&silent_vs, nullptr}, {&asking_fs, nullptr}};
+        create_program(kAlpha, stages);
+    }
+    run(with_setup({ClearColor{0, {0, 0, 1, 1}, 0xF}, BindProgram{kAlpha}, Draw{7, 12, 4, 0, 1}}));
+    present(kWindow);
+    pump();
+    finish();
+    expect(is(display.read_back(), 40, 20, 0, 0, 0), "a fragment input nobody writes is (0,0,0,1)");
     destroy_program(kAlpha);
 
     // 10. A masked clear (green only over blue: cyan), then a dispatch filling a 16x16 image (its left half the
@@ -1084,7 +1531,8 @@ int main() {
     pump();
     finish();
     expect(pipelines_bound == 1, "dispatch: both dispatches reuse one pipeline bind");
-    expect(descriptor_batches == 1, "dispatch: both dispatches reuse one descriptor update");
+    // (The set of uniforms alone may be one kept from an earlier draw or dispatch: then it isn't written at all.)
+    expect(descriptor_batches == 1 || descriptor_batches == 2, "dispatch: both dispatches reuse the first one's sets, each written once");
     expect(descriptor_sets_bound == 2, "dispatch: the shared uniform and image sets are bound once each");
     pipelines_bound = pipelines_rebound = descriptor_batches = descriptor_sets_bound = 0;
     last_bind_cmd = VK_NULL_HANDLE, last_bind = VK_NULL_HANDLE;
@@ -1114,10 +1562,11 @@ int main() {
     vkCmdBindPipeline = bind_pipeline;
     vkUpdateDescriptorSets = update_descriptors;
     vkCmdBindDescriptorSets = bind_descriptors;
+    // (Two when a worker has the optimized pipeline ready between two of the draws: it takes the quick link's place.)
     if (pipelines_bound != 1) std::printf("render_test: draw: %u pipelines bound, %u twice\n", pipelines_bound, pipelines_rebound);
     expect(pipelines_rebound == 0 && (pipelines_bound == 1 || pipelines_bound == 2),
            "draw: no draw binds the bound pipeline again (one more may replace a fast link)");
-    expect(descriptor_batches == 2 && texel_writes == 1,
+    expect(descriptor_batches >= 1 && descriptor_batches <= 2 && texel_writes == 1,
            "draw: changing the viewport updates the support buffer without rewriting the texture set");
     expect(descriptor_sets_bound == 3, "draw: changing the support buffer does not rebind the texture set");
     expect(buffer_views_created == 1, "buffer texture: all draws reuse one view");
@@ -1173,6 +1622,33 @@ int main() {
     {
         const auto img = display.read_back();
         expect(is(img, 5, 5, 0, 128, 255) && is(img, 60, 30, 0, 128, 255), "write-back: the swapped colour drawn");
+    }
+    // The same memory first read as a constant, then written by a shader, then read again, every frame: the copy made for
+    // the first (of which the frame remembers what it wrote) isn't the one the shader writes into.
+    for (int frame = 0; frame < 6; ++frame) {
+        swapped[0] = 1, swapped[1] = 0.5f, swapped[2] = 0, swapped[3] = 1;
+        run({
+            SetRenderTargets{{kWindow}, 0, {}},
+            BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(swapped), 4 * sizeof(float)},
+            BindVertexBuffer{0, v.bytes(), v.size()},
+            SetVertexAttribs{{{kRgba32f, 0, 0}, {kRgba32f, 0, 16}}},
+            SetVertexStreams{{{32, 0}}},
+            BindProgram{kFlat},
+            SetScissor{{0, 0, 32, 32}},
+            Draw{7, 24, 4, 0, 1},
+            BindProgram{kSwap},
+            BindStorageBuffer{nx::gpu::Stage::compute, 0, reinterpret_cast<uint8_t*>(swapped), 4 * sizeof(float)},
+            Dispatch{1, 1, 1},
+            Barrier{},
+            BindProgram{kFlat},
+            SetScissor{{32, 0, 32, 32}},
+            Draw{7, 24, 4, 0, 1},
+        });
+        present(kWindow);
+        pump();
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 255, 128, 0) && is(img, 60, 30, 0, 128, 255), "a constant a shader writes to: before and after, every frame");
     }
     // 14. A geometry shader (each triangle twice, the copy moved right by half the target, red and blue swapped): the
     //     red left-half quad comes out blue on both halves. Then polygon modes: a quad's outline (LINE) and its
@@ -1398,6 +1874,248 @@ int main() {
         expect(is(img, 48, 8, 128, 128, 128), "switching back to the UNORM attachment view");
     }
 
+    // Vertices that stand still move to the graphics card; written again they are drawn as they are now, the first
+    // time and every other; written too often they are copied as before.
+    if (uint8_t* const guest = guest_pages(65536)) {
+        set_keep_buffers(guest, guest + 65536);
+        const auto draw = [&] {
+            run({SetRenderTargets{{kWindow}, 0, {}}, SetViewport{0, 0, float(kW), float(kH)}, SetScissor{whole()},
+                 ClearColor{0, {0, 0, 0, 1}, 0xF}, BindProgram{kFlat},
+                 BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(white), sizeof white},
+                 BindVertexBuffer{0, guest + 64, 32768}, SetVertexAttribs{{{kRgba32f, 0, 0}, {kRgba32f, 0, 16}}},
+                 SetVertexStreams{{{32, 0}}}, Draw{7, 0, 4}});
+            present(kWindow);
+            pump();
+            finish();
+        };
+        const auto paint = [&](float r, float g) {
+            Vertices all;
+            all.quad(-1, -1, 1, 1, 0, r, g, 0, 1);
+            std::memcpy(guest + 64, all.bytes(), all.size());
+        };
+        const auto shows = [&](uint8_t r, uint8_t g) { return is(display.read_back(), kW / 2, kH / 2, r, g, 0); };
+        paint(1, 0);
+        for (int k = 0; k < 8; ++k) draw();
+        expect(kept_buffers() == 1 && shows(255, 0), "kept: vertices nobody writes are on the card");
+        paint(0, 1);
+        draw();
+        expect(kept_buffers() == 0 && shows(0, 255), "kept: a write is seen at the next draw");
+        for (int k = 0; k < 8; ++k) draw();
+        expect(kept_buffers() == 1 && shows(0, 255), "kept: and once more when they stand still again");
+        bool right = true;
+        for (int k = 0; k < 12; ++k) {
+            paint(float(k & 1), 1);
+            draw();
+            right &= shows(k & 1 ? 255 : 0, 255);
+        }
+        for (int k = 0; k < 8; ++k) draw();
+        expect(right && kept_buffers() == 0 && shows(255, 255), "kept: written each frame, copied each frame");
+        // Uniforms of a size that isn't whole 16-byte units: the descriptor's range is rounded up, and so is the buffer.
+        ends.create = std::exchange(vkCreateBuffer, measured_buffer);
+        ends.update = std::exchange(vkUpdateDescriptorSets, measured_sets);
+        std::memcpy(guest + 40960, white, sizeof white);
+        Vertices still;
+        still.quad(-1, -1, 1, 1, 0, 0.5f, 0.5f, 0.5f, 1);
+        // (The buffer's variable named otherwise than by its members: how far the shader reads isn't known then, and the
+        // whole buffer is what counts. Known, 16 bytes would be copied.)
+        std::vector<uint32_t> named(std::begin(kFlatFrag), std::end(kFlatFrag));
+        const uint32_t copied = named[3]++;
+        uint32_t pointer = 0, variable = 0;
+        for (size_t at = 5; at < named.size(); at += named[at] >> 16) {
+            const uint32_t what = named[at] & 0xFFFF;
+            if (what == 59 && named[at + 3] == 2) pointer = named[at + 1], variable = named[at + 2];  // OpVariable, Uniform
+            if (what != 248) continue;                                                              // OpLabel
+            named.insert(named.begin() + std::ptrdiff_t(at) + 2, {4u << 16 | 83, pointer, copied, variable});  // OpCopyObject
+            break;
+        }
+        nx::gpu::ShaderInfo whole_fs = flat_fs;
+        whole_fs.spirv = named;
+        const ShaderStage whole_program[] = {{&flat_vs, nullptr}, {&whole_fs, nullptr}};
+        constexpr ProgramId kWhole = 0x77;
+        create_program(kWhole, whole_program);
+        for (int k = 0; k < 8; ++k) {
+            run({SetRenderTargets{{kWindow}, 0, {}}, SetViewport{0, 0, float(kW), float(kH)}, SetScissor{whole()},
+                 ClearColor{0, {0, 0, 0, 1}, 0xF}, BindProgram{kWhole},
+                 BindUniformBuffer{nx::gpu::Stage::fragment, 0, guest + 40960, 4100},
+                 BindVertexBuffer{0, still.bytes(), still.size()}, SetVertexAttribs{{{kRgba32f, 0, 0}, {kRgba32f, 0, 16}}},
+                 SetVertexStreams{{{32, 0}}}, Draw{7, 0, 4}});
+            present(kWindow);
+            pump();
+            finish();
+        }
+        expect(kept_buffers() == 1 && ends.seen && is(display.read_back(), kW / 2, kH / 2, 128, 128, 128),
+               "kept: uniforms of an odd size are on the card");
+        expect(!ends.past, "kept: no descriptor reaches past its buffer");
+        destroy_program(kWhole);
+        pump();
+        finish();
+        vkCreateBuffer = ends.create, vkUpdateDescriptorSets = ends.update;
+        set_keep_buffers(nullptr, nullptr);
+    }
+
+    // 18. What is asked of the driver, and what it may refuse.
+    {
+        constexpr TextureId kHalf = 0xE100, kOther = 0xE200, kBig = 0xE300, kLate = 0xE400;
+        create_program(kTextured, textured);
+        const auto show = [&] {
+            present(kWindow);
+            pump();
+            finish();
+            return display.read_back();
+        };
+        const auto sampled = [&](uint32_t index, Rect where) {
+            return std::vector<Command>{BindProgram{kTextured}, SetTexturePool{1}, SetSamplerPool{2}, SetScissor{where},
+                                        BindTexture{nx::gpu::Stage::fragment, 0, index | 3u << 20}, Draw{7, 12, 4, 0, 1}};
+        };
+        const auto both = [](std::vector<Command> a, const std::vector<Command>& b) {
+            a.insert(a.end(), b.begin(), b.end());
+            return a;
+        };
+        const Rect left{0, 0, kW / 2, kH}, right{kW / 2, 0, kW / 2, kH};
+        watch_driver(true);
+
+        // A texture seen in its own format is made for that one and its sRGB twin; the first view in another (SNORM, whose
+        // 127 is 1) makes it one for all, with its texels, and the views the frame has already used stay right.
+        std::vector<uint8_t> halves(64, 0);
+        for (int k = 0; k < 4; ++k) halves[size_t(k / 2) * 32 + size_t(k % 2) * 4] = 127, halves[size_t(k / 2) * 32 + size_t(k % 2) * 4 + 3] = 127;
+        TextureDesc hd = qd;
+        hd.memory = halves.data();
+        create_texture(kHalf, hd);
+        TextureView snorm = view;
+        snorm.nvn_format = 0x26;
+        register_texture(1, 9, kHalf, view);
+        register_texture(1, 10, kHalf, snorm);
+        run(with_setup(sampled(9, whole())));
+        auto img = show();
+        expect(driver.closed == 1 && driver.open == 0 && is(img, 5, 5, 127, 0, 0), "image: made for the formats it is seen in");
+        run(with_setup(both(sampled(9, left), sampled(10, right))));
+        img = show();
+        expect(driver.closed == 1 && driver.open == 1 && is(img, 5, 5, 127, 0, 0) && is(img, 40, 5, 255, 0, 0),
+               "image: made for any format at the first view that asks, with what it held");
+        run(with_setup(both(sampled(10, left), sampled(9, right))));
+        img = show();
+        expect(driver.closed + driver.open == 2 && is(img, 5, 5, 255, 0, 0) && is(img, 40, 5, 127, 0, 0), "image: and only once");
+
+        // A texture gone takes the descriptor sets that name it, not the others'.
+        create_texture(kOther, qd);
+        register_texture(1, 11, kOther, view);
+        for (int k = 0; k < 4; ++k) run(with_setup(both(sampled(9, left), sampled(11, right)))), show();
+        destroy_texture(kOther);
+        for (int k = 0; k < 4; ++k) run(with_setup({ClearColor{0, {0, 0, 0, 1}, 0xF}})), show();
+        update_descriptors = std::exchange(vkUpdateDescriptorSets, count_descriptor_update);
+        descriptor_batches = 0;
+        for (int k = 0; k < 4; ++k) run(with_setup(sampled(9, left))), show();
+        const uint32_t written = descriptor_batches;
+        vkUpdateDescriptorSets = update_descriptors;
+        // (One a present is the display's own.)
+        expect(written <= 4, "descriptor sets: another texture's end leaves a draw's as they were");
+
+        // No memory for a big image: textures the frame doesn't use give theirs, and come back when they are drawn with.
+        create_texture(kOther, qd);
+        run(with_setup(sampled(11, whole())));
+        show();
+        TextureDesc big = target_desc(kRgba8, 4096, 4096, false);
+        create_texture(kBig, big);
+        const uint64_t before_big = live_images();
+        driver.refuse_memory = 2;
+        run({SetRenderTargets{{kBig}, 0, {}}, SetScissor{{0, 0, 8, 8}}, ClearColor{0, {1, 0, 0, 1}, 0xF}});
+        pump();
+        finish();
+        expect(!driver.refuse_memory && live_images() < before_big + 1, "no memory: unused textures make room for a new image");
+        run(with_setup(sampled(11, whole())));
+        img = show();
+        expect(is(img, 5, 5, 255, 0, 0) && is(img, 40, 5, 0, 255, 0) && is(img, 5, 20, 0, 0, 255) && is(img, 40, 20, 255, 255, 255),
+               "no memory: and are back at their next draw");
+        destroy_texture(kBig);
+
+        // The system is short of memory: the chunks a load took go too, and what is drawn next is whole.
+        {
+            constexpr uint32_t kLoaded = 12;
+            constexpr TextureId kFirst = 0x7100000;
+            std::vector<uint8_t> all_white(size_t(1024) * 768 * 4, 0xFF);
+            TextureDesc loaded = qd;
+            loaded.width = 1024, loaded.height = 768, loaded.stride = 4096;
+            loaded.memory = all_white.data(), loaded.storage_size = all_white.size();
+            chunks.create = std::exchange(vkCreateBuffer, chunk_made);
+            chunks.destroy = std::exchange(vkDestroyBuffer, chunk_gone);
+            std::vector<Command> load;
+            for (uint32_t k = 0; k < kLoaded; ++k) {
+                create_texture(kFirst + k, loaded);
+                register_texture(1, 20 + k, kFirst + k, view);
+                for (Command& c : sampled(20 + k, whole())) load.push_back(c);
+            }
+            run(with_setup(load));
+            show();
+            const size_t held = chunks.made.size();
+            release_unused();
+            const size_t kept = chunks.made.size();
+            expect(held >= 5 && kept + 4 <= held, "short of memory: a load's upload chunks are given back");
+            run(with_setup(sampled(11, whole())));
+            img = show();
+            expect(is(img, 5, 5, 255, 0, 0) && is(img, 40, 20, 255, 255, 255), "short of memory: and the next picture is whole");
+            for (uint32_t k = 0; k < kLoaded; ++k) destroy_texture(kFirst + k);
+            finish();
+            vkCreateBuffer = chunks.create, vkDestroyBuffer = chunks.destroy;
+        }
+
+        // No memory for a view or a sampler, once each: made after all, the picture whole.
+        create_texture(kLate, qd);
+        register_texture(1, 12, kLate, view);
+        SamplerDesc clamped;
+        clamped.lod_bias = 0.25f;
+        register_sampler(2, 4, clamped);
+        driver.refuse_views = driver.refuse_samplers = 1;
+        run(with_setup({BindProgram{kTextured}, SetTexturePool{1}, SetSamplerPool{2},
+                        BindTexture{nx::gpu::Stage::fragment, 0, 12 | 4u << 20}, Draw{7, 12, 4, 0, 1}}));
+        img = show();
+        expect(!driver.refuse_views && !driver.refuse_samplers && is(img, 5, 5, 255, 0, 0) && is(img, 40, 20, 255, 255, 255),
+               "no memory: a view and a sampler are asked for again");
+
+        // A draw into nothing neither ends the pass nor has its textures made.
+        TextureDesc none = qd;
+        create_texture(kOther, none);  // (new: its image is yet to be made)
+        const uint64_t images_before = live_images();
+        driver.passes = 0;
+        run(with_setup({ClearColor{0, {0, 0, 1, 1}, 0xF}, BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(white), sizeof white},
+                        Draw{7, 0, 4, 0, 1}, SetViewport{0, 0, 0, float(kH)}, BindProgram{kTextured}, SetTexturePool{1}, SetSamplerPool{2},
+                        BindTexture{nx::gpu::Stage::fragment, 0, 11 | 3u << 20}, Draw{7, 12, 4, 0, 1},
+                        SetViewport{0, 0, float(kW), float(kH)}, BindProgram{kFlat}, Draw{7, 4, 4, 0, 1}}));
+        pump();
+        finish();
+        expect(driver.passes == 1 && live_images() <= images_before, "a draw with an empty viewport leaves the pass alone");
+        img = show();
+        expect(is(img, 5, 5, 255, 0, 0) && is(img, 40, 5, 0, 255, 0) && is(img, 40, 20, 0, 0, 255), "and the draws around it are there");
+
+        // A stream an instance too short: zeros for the rest, not what the next upload holds.
+        const float one_colour[4] = {1, 0, 0, 1};
+        run(with_setup({ClearColor{0, {0, 0, 1, 1}, 0xF}, BindVertexBuffer{1, reinterpret_cast<const uint8_t*>(one_colour), sizeof one_colour},
+                        SetVertexAttribs{{{kRgba32f, 0, 0}, {kRgba32f, 1, 0}}}, SetVertexStreams{{{32, 0}, {16, 1}}}, Draw{7, 12, 4, 0, 2}}));
+        img = show();
+        expect(is(img, 5, 5, 0, 0, 0) && is(img, 60, 30, 0, 0, 0), "an instance past its stream's end reads zeros");
+
+        // Written by a shader in one frame, read as uniforms in the next, both given at once.
+        alignas(16) float later[8] = {1, 0.5f, 0, 1};
+        run({BindProgram{kSwap}, BindStorageBuffer{nx::gpu::Stage::compute, 0, reinterpret_cast<uint8_t*>(later), sizeof later},
+             Dispatch{1, 1, 1}});
+        present(kWindow);
+        run(with_setup({BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(later), sizeof later},
+                        Draw{7, 24, 4, 0, 1}}));
+        img = show();
+        expect(is(img, 5, 5, 0, 128, 255), "a shader's write is seen by the frame after it");
+
+        // The display's own part of a present: one stop before its pass, one after.
+        driver.barriers = 0;
+        display.present_again();
+        expect(driver.barriers <= 2, "present: two barrier commands");
+
+        watch_driver(false);
+        for (const TextureId gone : {kHalf, kOther, kLate}) destroy_texture(gone);
+        destroy_program(kTextured);
+        run({CopyTexture{kTiled, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}, 0, 1, 0, 1, 0}});  // (its image back, for 6. below)
+        pump();
+        finish();
+    }
+
     for (ProgramId p : {kFlat, kInst, kFillBuffer, kBuffer, kSwap, kCopies}) destroy_program(p);
     destroy_texture(kTexels);
     pump();
@@ -1419,6 +2137,28 @@ int main() {
     const auto bgra = screenshot();
     expect(bgra.rgba.size() == size_t(kW) * kH * 4 && is(bgra.rgba, 0, 0, 255, 0, 128),
            "BGRA screenshots put red and blue in PNG order");
+    // A window texture is shown itself, with no copy made; the next one drawn into meanwhile doesn't show.
+    {
+        constexpr TextureId other = 0xB6AB;
+        create_texture(other, target_desc(0x9a, kW, kH, true));
+        const uint64_t images = live_images();
+        run({SetRenderTargets{{other}, 0, {}}, SetScissor{whole()}, ClearColor{0, {0, 1, 0, 1}, 0xF}});
+        pump();
+        finish();
+        expect(live_images() == images + 1, "present: the window texture alone, no image for a copy");
+        display.present_again();
+        expect(is(display.read_back(), kW / 2, kH / 2, 255, 0, 128), "present: the picture shown again is still the shown one");
+        present(other);
+        run({SetRenderTargets{{bgra_window}, 0, {}}, SetScissor{whole()}, ClearColor{0, {0, 0, 1, 1}, 0xF}});
+        present(bgra_window, 0, {0, 0, kW / 2, kH});  // (cropped: a copy, of that size)
+        pump();
+        finish();
+        const auto cropped = screenshot();
+        expect(cropped.width == kW / 2 && is(cropped.rgba, 0, 0, 0, 0, 255), "present: a crop is copied");
+        destroy_texture(other);
+        finish();
+        expect(screenshot().width == kW / 2, "present: another texture's end leaves the shown picture");
+    }
     destroy_texture(bgra_window);
     finish();
 

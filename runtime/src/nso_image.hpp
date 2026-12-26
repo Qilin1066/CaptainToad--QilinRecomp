@@ -1,5 +1,6 @@
 #pragma once
 // Reading an NSO module (the ExeFS's main, sdk) into memory: header, LZ4 segments.
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -14,6 +15,8 @@ inline constexpr std::size_t kHeaderBytes = 0x100;
 struct Segment {
     uint32_t file_offset = 0, memory_offset = 0, size = 0, compressed_size = 0;
     bool compressed = false;
+    bool hashed = false;                // the header gives the SHA-256 of what it unpacks to:
+    std::array<uint8_t, 32> hash{};
 };
 
 struct Header {

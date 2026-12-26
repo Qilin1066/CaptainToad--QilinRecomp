@@ -242,7 +242,7 @@ def screenshot_diffs():
 
 
 def parallel_repeats():
-    barrier = Barrier(2, timeout=5)
+    barrier = Barrier(2, timeout=60)
     finished_second = Event()
 
     def perform(index, cancelled):

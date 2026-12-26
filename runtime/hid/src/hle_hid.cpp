@@ -55,6 +55,7 @@ struct Npad {
     NpadJoyAssignmentMode assignment = NpadJoyAssignmentMode::Dual;
     NpadJoyDeviceType single_device = NpadJoyDeviceType::Right;
     bool disconnected = false;  // DisconnectNpad: until a button is pressed
+    uint32_t held_since = 0;    // (the buttons held as it was disconnected, and since: they are no new press)
     SampleHistory<Sample, kNpadStateCountMax> history;
     int64_t sampling = 0;
     uint64_t sampled_ns = 0;  // when the newest sample was taken (fresh_sample)
@@ -100,19 +101,39 @@ uint32_t attributes_for(uint32_t style) {
     }
 }
 
+// The game's assist mode, two sharing a pair: it takes single Joy-Con alone, player one's (L) sideways and player two's
+// (R) upright, pointing at the screen, though the hold it sets says sideways for both.
+bool pair_shared() {
+    return g_npad.supported_styles == (kStyleJoyLeft | kStyleJoyRight) && g_npad.hold == NpadJoyHoldType::Horizontal;
+}
+NpadJoyHoldType hold_of(uint32_t style) {
+    return style == kStyleJoyRight && pair_shared() ? NpadJoyHoldType::Vertical : g_npad.hold;
+}
+
+// Until one of its buttons is pressed anew: one still held (the press that closed the applet, say) brought it back at once.
+void disconnect(int slot) {
+    Npad& n = g_npad.npads[size_t(slot)];
+    n.disconnected = true;
+    n.held_since = poll_pad(player_of_slot(slot)).buttons;
+}
+
 // A new sample for an npad id: the controller as it is now. With `unless_same_within_ns`, none is made when the
 // newest is younger than that and the controller reads the same (fresh_sample).
 void sample(int slot, uint64_t unless_same_within_ns = 0) {
     Npad& n = g_npad.npads[size_t(slot)];
     const int player = player_of_slot(slot);
     PadState pad = poll_pad(player);
-    if (n.disconnected && pad.buttons) n.disconnected = false;  // a button press connects it again
+    n.held_since &= pad.buttons;
+    if (n.disconnected && (pad.buttons & ~n.held_since)) n.disconnected = false;  // a button press connects it again
     Sample s;
     s.style = style_of_slot(slot);
+    // Gone (its battery empty, say) while it rumbled: the game sends such a controller nothing more, and it rumbled on
+    // with the last value as soon as it was back.
+    if (!s.style && !n.history.empty() && n.history.front().style) stop_player_vibration(player);
     if (unless_same_within_ns && !n.history.empty() && n.history.front().style == s.style) {
         const uint64_t now = now_ns();
         if (now >= n.sampled_ns && now - n.sampled_ns < unless_same_within_ns && s.style) {
-            const NpadInput input = map_pad(pad, s.style, g_npad.hold, cfg().by_position);
+            const NpadInput input = map_pad(pad, s.style, hold_of(s.style), cfg().by_position, int32_t(cfg().stick_press * float(kStickMax)));
             const NpadState& newest = n.history.front().state;
             if (newest.buttons == input.buttons && std::memcmp(&newest.left, &input.left, sizeof newest.left) == 0 &&
                 std::memcmp(&newest.right, &input.right, sizeof newest.right) == 0)
@@ -122,7 +143,7 @@ void sample(int slot, uint64_t unless_same_within_ns = 0) {
     n.sampled_ns = now_ns();
     s.state.sampling_number = ++n.sampling;
     if (s.style) {
-        const NpadInput input = map_pad(pad, s.style, g_npad.hold, cfg().by_position);
+        const NpadInput input = map_pad(pad, s.style, hold_of(s.style), cfg().by_position, int32_t(cfg().stick_press * float(kStickMax)));
         s.state.buttons = input.buttons;
         s.state.left = input.left;
         s.state.right = input.right;
@@ -180,6 +201,18 @@ int players_wanted() {
     return std::max(n, 1);
 }
 void styles_or_assignment_changed() {
+    // What the game asks for says which of its modes it plays (one, two sharing a pair of Joy-Con, two): worth a line.
+    std::array<char, 9> singles{};
+    for (size_t s = 0; s < 8; ++s)
+        singles[s] = g_npad.npads[s].assignment != NpadJoyAssignmentMode::Single                 ? '-'
+                     : g_npad.npads[s].single_device == NpadJoyDeviceType::Left ? 'L'
+                                                                                : 'R';
+    static uint32_t said_styles = ~0u;
+    static std::array<char, 9> said_singles{};
+    if (g_npad.supported_styles != said_styles || singles != said_singles) {
+        said_styles = g_npad.supported_styles, said_singles = singles;
+        nx::log("hid: the game takes styles %#x, single Joy-Con %s, %d player(s)", said_styles, singles.data(), players_wanted());
+    }
     set_console_allowed((g_npad.supported_styles & kStyleHandheld) != 0);
     set_wanted(players_wanted());
 }
@@ -244,7 +277,7 @@ void MergeSingleJoyAsDualJoy(CPU& c) {  // (const NpadIdType& a, const NpadIdTyp
     std::lock_guard lk(lock());
     const int a = id_slot(id_at(c.x[0])), b = id_slot(id_at(c.x[1]));
     if (a >= 0) g_npad.npads[size_t(a)].assignment = NpadJoyAssignmentMode::Dual;
-    if (b >= 0 && b != a) g_npad.npads[size_t(b)].disconnected = true;
+    if (b >= 0 && b != a) disconnect(b), stop_player_vibration(player_of_slot(b));
     styles_or_assignment_changed();
     c.x[0] = kResultSuccess;
 }
@@ -266,7 +299,7 @@ void DisconnectNpad(CPU& c) {
     std::lock_guard lk(lock());
     const int slot = id_slot(id_at(c.x[0]));
     if (slot >= 0) {
-        g_npad.npads[size_t(slot)].disconnected = true;
+        disconnect(slot);
         stop_player_vibration(player_of_slot(slot));
     }
     if (player_of_slot(slot) == 0) g_first_player_buttons.store(0, std::memory_order_relaxed);
@@ -311,6 +344,8 @@ void ControllerSupportArgSetDefault(CPU& c) {  // ControllerSupportArg::SetDefau
 // back to one player. (ControllerSupportArg: players min, max, take over, left justify, permit pair, single mode.)
 // In single mode the console's applet ignores the player counts and keeps one controller, player one's (on the
 // console in handheld if it is allowed); every other controller is disconnected until it is pressed again.
+// The game disconnects both controllers as it starts sharing (SharedPlayDirector::setEnableSharedPlay) and has the
+// applet ask for a press on each; here nothing asks, so as many as it needs are connected again, player one's first.
 void ShowControllerSupport(CPU& c) {  // (ControllerSupportResultInfo*, const ControllerSupportArg&) -> Result
     std::lock_guard lk(lock());
     const bool specified = guest_buffer_fits(c.x[1], 6);
@@ -321,6 +356,17 @@ void ShowControllerSupport(CPU& c) {  // (ControllerSupportResultInfo*, const Co
     max = std::clamp(max, 1, 4);
     min = std::clamp(min, 0, max);
     set_wanted(single ? 1 : std::max(players_wanted(), min));  // (the keyboard split counts)
+    int there = 0;
+    for (int player = 0; player < kPlayers; ++player) there += style_of_slot(slot_of_player(player)) != 0;
+    for (int player = 0; player < kPlayers && there < min; ++player) {
+        const int slot = slot_of_player(player);
+        if (slot < 0 || !g_npad.npads[size_t(slot)].disconnected) continue;
+        g_npad.npads[size_t(slot)].disconnected = false;
+        if (style_of_slot(slot)) ++there;
+        else g_npad.npads[size_t(slot)].disconnected = true;  // (no controller there)
+    }
+    // Two or more play from No1 on, off the console the applet's time allows.
+    for (int slot = 0; slot < min && min >= 2; ++slot) g_npad.npads[size_t(slot)].disconnected = false;
     int count = 0;
     int kept = -1;
     uint32_t selected = kNpadNo1;
@@ -338,7 +384,7 @@ void ShowControllerSupport(CPU& c) {  // (ControllerSupportResultInfo*, const Co
     if (single) {
         for (int slot = 0; slot < kIdSlots; ++slot) {
             if (slot == kept || !style_of_slot(slot)) continue;
-            g_npad.npads[size_t(slot)].disconnected = true;
+            disconnect(slot);
             stop_player_vibration(player_of_slot(slot));
         }
     }
@@ -416,6 +462,7 @@ void GetTouchScreenState1(CPU& c) {  // GetTouchScreenState<1>(TouchScreenState<
 
 struct Motion {
     MotionFusion fusion;
+    GyroRest rest;
     SampleHistory<SixAxisSensorState, kSixAxisStateCountMax> history;
     std::vector<qilin::host::MotionReading> readings;
     int host = -1;
@@ -430,26 +477,76 @@ struct Motion {
 };
 std::array<Motion, kPlayers> g_motion;
 int64_t g_seven_sampling = 0;
+uint64_t g_seven_start = 0;  // the game's tick its timestamps are counted from
+bool g_own_motion = false;  // motion_of_this_device
 
-// `style`: the player's npad style. A single Joy-Con held sideways gets its samples in its own frame
+// How the player turns the aim by hand now, in turns a second.
+struct Aim {
+    float yaw = 0, pitch = 0;
+};
+
+// `aim`: turned by hand on top of the sample. `style`: the player's npad style. A single Joy-Con held sideways gets its samples in its own frame
 // (sideways_joycon): the host's are a sideways pad's, and the game turns them back by the hold itself.
-void push(Motion& m, const MotionSample& raw, float dt, bool real_accel, bool attached, uint32_t style) {
-    const bool sideways = g_npad.hold == NpadJoyHoldType::Horizontal && (style == kStyleJoyLeft || style == kStyleJoyRight);
+void push(Motion& m, const MotionSample& raw, const Aim& aim, float dt, bool real_accel, bool attached, uint32_t style) {
+    const bool sideways = hold_of(style) == NpadJoyHoldType::Horizontal && (style == kStyleJoyLeft || style == kStyleJoyRight);
     const MotionSample s = sideways ? sideways_joycon(raw, style == kStyleJoyRight) : raw;
     m.fusion.update(s, dt, real_accel);
+    Float3 angular = s.angular_velocity;
+    if (aim.yaw != 0 || aim.pitch != 0) {
+        MotionSample side;
+        side.angular_velocity = {1, 0, 0};
+        if (sideways) side = sideways_joycon(side, style == kStyleJoyRight);
+        const Float3 about = side.angular_velocity;
+        const float pitch = m.fusion.aim(aim.yaw * dt, aim.pitch * dt, about) / dt;  // (less at its end)
+        const Float3 down = m.fusion.gravity();
+        angular = m.fusion.pitched(angular);
+        angular.x += about.x * pitch - down.x * aim.yaw;
+        angular.y += about.y * pitch - down.y * aim.yaw;
+        angular.z += about.z * pitch - down.z * aim.yaw;
+    } else {
+        angular = m.fusion.pitched(angular);
+    }
     SixAxisSensorState st{};
     st.delta_time_ns = std::llround(double(dt) * 1e9);
     st.sampling_number = ++m.sampling;
-    st.acceleration = real_accel ? s.acceleration : m.fusion.gravity();
-    st.angular_velocity = s.angular_velocity;
+    st.acceleration = real_accel ? m.fusion.pitched(s.acceleration) : m.fusion.gravity();
+    st.angular_velocity = angular;
     st.angle = m.fusion.angle();
     m.fusion.direction(st.direction);
     st.attributes = attached ? 1u : 0u;
     m.history.push_front(st);
 }
 
-// New samples for a player: the controller's readings, else (no motion sensors) the mouse or the stick pointer
-// turning it, or at rest.
+// The stick (one Joy-Con's own, or the stick pointer's) and the mouse, together, over the `dt` seconds since the last.
+Aim aim_by_hand(Motion& m, int player, uint32_t style, const qilin::host::PadState& pad, bool sensors, bool focused, float dt) {
+    Aim aim;
+    if (!sensors && cfg().stick_motion && (style == kStyleJoyLeft || style == kStyleJoyRight)) {
+        // One Joy-Con sideways has one stick (the host's left): the right one turns the sensor, as if pointing.
+        aim.yaw = -pad.right_x * cfg().stick_motion_turns;
+        aim.pitch = pad.right_y * cfg().stick_motion_turns;
+    }
+    // (The mouse is player one's, but in the assist mode player two's, who has the cursor.)
+    bool held = false;
+    if (focused && player == (pair_shared() ? 1 : 0)) {
+        if (const Pointer& p = pointer(); player == 0 && p.on && !cfg().handheld) aim.yaw += p.turn_z, aim.pitch += p.turn_x;
+        PadSource* src = source();
+        float x, y;
+        bool left = false, right = false;
+        if (cfg().mouse_gyro && src && src->mouse(x, y, left, right) && right && std::isfinite(x) && std::isfinite(y)) {
+            if (m.mouse_held) {
+                const Float3 by = from_mouse(x - m.mouse_x, y - m.mouse_y, dt, cfg().mouse_gyro_turns).angular_velocity;
+                aim.yaw += by.z, aim.pitch += by.x;
+            }
+            held = true;
+            m.mouse_x = x, m.mouse_y = y;
+        }
+    }
+    m.mouse_held = held;
+    return aim;
+}
+
+// New samples for a player: the controller's readings, or one at rest (no motion sensors), and what the mouse and the
+// sticks turn it by on top.
 void update_motion(int player) {
     Motion& m = g_motion[size_t(player)];
     PadSource* src = source();
@@ -465,9 +562,14 @@ void update_motion(int player) {
     else readings.clear();
     const bool focused = !src || src->focused();
     if (!cfg().motion || !focused) readings.clear();
+    const qilin::host::PadState pad = poll_pad(player);
+    const bool sensors = src && cfg().motion && host >= 0 && pad.motion;
+    const uint64_t since = m.last_push_ns ? now - m.last_push_ns : 5'000'000;
+    const float passed = std::clamp(float(double(since) * 1e-9), 0.001f, 0.1f);
+    const uint32_t style = style_of_slot(slot_of_player(player));
     if (!readings.empty()) {
         const bool attached = connected(player);
-        const uint32_t style = style_of_slot(slot_of_player(player));
+        std::optional<Aim> aim;  // what the hand turned since the last samples, in equal parts on these
         bool sampled = false;
         const auto finite = [](const float (&axis)[3]) {
             return std::ranges::all_of(axis, [](float value) { return std::isfinite(value); });
@@ -478,65 +580,39 @@ void update_motion(int player) {
                 m.device = r.device;
                 m.last_reading_ns.reset();
                 m.fusion.reset();
+                m.rest.reset();
                 m.history.clear();
             }
             if (m.last_reading_ns && r.ns <= *m.last_reading_ns) continue;
             const float dt = m.last_reading_ns ? float(double(r.ns - *m.last_reading_ns) * 1e-9) : 0.005f;
             m.last_reading_ns = r.ns;
-            push(m, from_host(r), std::clamp(dt, 0.0005f, 0.1f), true, attached, style);
+            const float step = std::clamp(dt, 0.0005f, 0.1f);
+            const MotionSample raw = from_host(r);
+            if (!aim) {
+                aim = Aim{};
+                if (m.last_push_ns && since >= 4'000'000) aim = aim_by_hand(m, player, style, pad, true, focused, passed);
+                const float part = passed / float(readings.size());
+                aim->yaw *= part, aim->pitch *= part;
+            }
+            push(m, m.drift == GyroscopeZeroDriftMode::Loose ? raw : m.rest.correct(raw, step), {aim->yaw / step, aim->pitch / step}, step, true, attached, style);
             sampled = true;
         }
         if (sampled) {
             m.real = true;
-            m.mouse_held = false;
             m.last_push_ns = now;
             return;
         }
     }
-    const qilin::host::PadState pad = poll_pad(player);
-    const bool sensors = src && cfg().motion && host >= 0 && pad.motion;
     if (sensors && !m.last_push_ns) {
         m.last_push_ns = now;
         return;
     }
     if (!sensors) m.last_reading_ns.reset();
-    const uint64_t since = m.last_push_ns ? now - m.last_push_ns : 5'000'000;
     if (sensors && since < 50'000'000) return;  // the controller's next readings are on their way
     if (since < 4'000'000) return;              // already sampled this frame (both Joy-Con's handles)
-    const float dt = std::clamp(float(double(since) * 1e-9), 0.001f, 0.1f);
     m.last_push_ns = now;
     m.real = sensors;  // (a controller's readings late: still its own orientation)
-
-    MotionSample s;
-    const uint32_t style = style_of_slot(slot_of_player(player));
-    if (!sensors && cfg().stick_motion && (style == kStyleJoyLeft || style == kStyleJoyRight)) {
-        // One Joy-Con sideways has one stick (the host's left): the right one turns the sensor, as if pointing.
-        const float k = cfg().stick_motion_turns;
-        s.angular_velocity = {pad.right_y * k, 0.0f, -pad.right_x * k};
-    }
-    if (!sensors && focused && player == 0 && s.angular_velocity.x == 0 && s.angular_velocity.z == 0) {
-        const Pointer& p = pointer();
-        if (p.on && !cfg().handheld) {
-            m.mouse_held = false;
-            s.angular_velocity = {p.turn_x, 0.0f, p.turn_z};
-        } else if (cfg().mouse_gyro && src) {
-            float x, y;
-            bool left = false, right = false;
-            if (src->mouse(x, y, left, right) && right && std::isfinite(x) && std::isfinite(y)) {
-                if (m.mouse_held) s = from_mouse(x - m.mouse_x, y - m.mouse_y, dt, cfg().mouse_gyro_turns);
-                m.mouse_held = true;
-                m.mouse_x = x;
-                m.mouse_y = y;
-            } else {
-                m.mouse_held = false;
-            }
-        } else {
-            m.mouse_held = false;
-        }
-    } else {
-        m.mouse_held = false;
-    }
-    push(m, s, dt, false, connected(player), style);
+    push(m, MotionSample{}, aim_by_hand(m, player, style, pad, sensors, focused, passed), passed, false, connected(player), style);
 }
 
 int handle_player(uint64_t handle_ref) {
@@ -592,6 +668,7 @@ void IsSixAxisSensorAtRest(CPU& c) {
     std::lock_guard lk(lock());
     const int player = handle_player(c.x[0]);
     bool rest = true;
+    if (player >= 0) update_motion(player);  // (asked by itself, it answered from the last reading of the states for good)
     if (player >= 0 && !g_motion[size_t(player)].history.empty()) {
         const Float3 w = g_motion[size_t(player)].history[0].angular_velocity;
         rest = std::sqrt(w.x * w.x + w.y * w.y + w.z * w.z) < 0.01f;
@@ -611,22 +688,49 @@ void SetGyroscopeZeroDriftMode(CPU& c) {  // (const SixAxisSensorHandle&, const 
         g_motion[size_t(player)].drift = GyroscopeZeroDriftMode(ld<uint32_t>(c.x[1]) % 3);
 }
 
-// The console's own seven-six-axis sensor: at rest, level.
+// The console's own seven-six-axis sensor (VR's goggles: where the head looks): the first player's motion. Its timestamps
+// count from its start, or the last reset, on the game's own clock: vr::sixaxis::GetStateCandidate turns the head on by
+// the time since a sample, the tick now less the tick it started at less the timestamp. With the host's clock in it that
+// was the time since the computer started, backwards, and the view spun with the smallest movement.
+void RestartSevenSixAxisSensorTimestamp(CPU& c) {
+    std::lock_guard lk(lock());
+    g_seven_start = system_tick();
+    c.x[0] = 0;
+}
 void GetSevenSixAxisSensorStates(CPU& c) {  // (SevenSixAxisSensorState* out, int count) -> int
     if (int(c.x[1]) < 1 || !guest_buffer_fits(c.x[0], sizeof(SevenSixAxisSensorState))) {
         c.x[0] = 0;
         return;
     }
     std::lock_guard lk(lock());
+    update_motion(0);
+    const Motion& m = g_motion[0];
     SevenSixAxisSensorState s{};
-    s.timestamp0 = s.timestamp1 = int64_t(now_ns());
+    s.timestamp = int64_t((system_tick() - g_seven_start) * 625 / 12);  // 19.2 MHz to ns
     s.sampling_number = ++g_seven_sampling;
-    s.quaternion[3] = 1.0f;  // x y z w
-    s.acceleration = {0, 0, -1};
+    const std::array<float, 4> q = m.fusion.quaternion();  // w x y z
+    float w = q[0], x = q[1], y = q[2], z = q[3];
+    Float3 a = m.fusion.gravity(), turn = m.history.empty() ? Float3{0, 0, 0} : m.history[0].angular_velocity;
+    if (!g_own_motion) {
+        // A controller lying level: a head held upright, so the console's top points where the controller's face does.
+        constexpr float k = 0.70710678f;  // a quarter turn about x, first
+        const float w0 = w, x0 = x, y0 = y, z0 = z;
+        w = k * (w0 - x0), x = k * (x0 + w0), y = k * (y0 + z0), z = k * (z0 - y0);
+        const auto stood = [](Float3 v) { return Float3{v.x, v.z, -v.y}; };
+        a = stood(a), turn = stood(turn);
+    }
+    s.quaternion[0] = x, s.quaternion[1] = y, s.quaternion[2] = z, s.quaternion[3] = w;
+    s.acceleration = a, s.angular_velocity = turn;
     std::memcpy(guest<void>(c.x[0]), &s, sizeof s);
     c.x[0] = 1;
 }
-void one(CPU& c) { c.x[0] = 1; }
+void IsSevenSixAxisSensorAtRest(CPU& c) {
+    std::lock_guard lk(lock());
+    update_motion(0);
+    const Motion& m = g_motion[0];
+    const Float3 w = m.history.empty() ? Float3{0, 0, 0} : m.history[0].angular_velocity;
+    c.x[0] = std::sqrt(w.x * w.x + w.y * w.y + w.z * w.z) < 0.01f;
+}
 
 }  // namespace
 
@@ -658,6 +762,7 @@ void clear_npad_history() {
 void reset_motion() {
     for (Motion& m : g_motion) m = Motion{};
     g_seven_sampling = 0;
+    g_seven_start = 0;
 }
 
 void reset_motion_inputs() {
@@ -670,6 +775,16 @@ void reset_motion_inputs() {
 }  // namespace nx::hid::detail
 
 namespace nx {
+
+bool hid::assisted() {
+    std::lock_guard lk(hid::detail::lock());
+    return hid::detail::pair_shared();
+}
+
+void hid::motion_of_this_device(bool own) {
+    std::lock_guard lk(hid::detail::lock());
+    hid::detail::g_own_motion = own;
+}
 
 uint64_t hid_buttons() { return hid::detail::g_first_player_buttons.load(std::memory_order_relaxed); }
 
@@ -708,10 +823,10 @@ NX_HLE("_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", IsSixAx
 NX_HLE("_ZN2nn3hid25GetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleE", GetGyroscopeZeroDriftMode);
 NX_HLE("_ZN2nn3hid25SetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleERKNS0_22GyroscopeZeroDriftModeE", SetGyroscopeZeroDriftMode);
 NX_HLE("_ZN2nn3hid28InitializeSevenSixAxisSensorEPvm", nothing);
-NX_HLE("_ZN2nn3hid23StartSevenSixAxisSensorEv", nothing);
+NX_HLE("_ZN2nn3hid23StartSevenSixAxisSensorEv", RestartSevenSixAxisSensorTimestamp);
 NX_HLE("_ZN2nn3hid22StopSevenSixAxisSensorEv", nothing);
-NX_HLE("_ZN2nn3hid32ResetSevenSixAxisSensorTimestampEv", nothing);
+NX_HLE("_ZN2nn3hid32ResetSevenSixAxisSensorTimestampEv", RestartSevenSixAxisSensorTimestamp);
 NX_HLE("_ZN2nn3hid27GetSevenSixAxisSensorStatesEPNS0_23SevenSixAxisSensorStateEi", GetSevenSixAxisSensorStates);
-NX_HLE("_ZN2nn3hid26IsSevenSixAxisSensorAtRestEv", one);
+NX_HLE("_ZN2nn3hid26IsSevenSixAxisSensorAtRestEv", IsSevenSixAxisSensorAtRest);
 
 }  // namespace nx

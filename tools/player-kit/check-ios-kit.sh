@@ -41,12 +41,16 @@ layout() {  # <kit>
     for h in $KIT_HEADERS; do [ -f "$1/include/$h" ] || fail "missing: $1/include/$h"; done
     for f in lib/lib${game}_ios_kit.a build-flags.txt README-ios.txt VERSION \
              xcode/QilinGame.xcodeproj/project.pbxproj xcode/QilinGame.xcodeproj/xcshareddata/xcschemes/QilinGame.xcscheme \
-             xcode/Info.plist xcode/Game.xcconfig xcode/QilinGame.xcconfig xcode/app.c \
+             xcode/Info.plist xcode/QilinGame.entitlements xcode/Game.xcconfig xcode/QilinGame.xcconfig xcode/app.c \
              xcode/Assets.xcassets/Contents.json xcode/Assets.xcassets/AppIcon.appiconset/Contents.json \
              xcode/Assets.xcassets/AppIcon.appiconset/AppIcon.png; do
         [ -f "$1/$f" ] || fail "missing: $1/$f"
     done
     plutil -lint "$1/xcode/Info.plist" >/dev/null
+    # Without the larger address space the game can't start on an iPad: the launcher must be told, and the app ask for it.
+    grep -qx 'entitlements_required = 1' "$1/build-flags.txt" || fail "build-flags.txt doesn't say that the entitlements are required"
+    [ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.extended-virtual-addressing' "$1/xcode/QilinGame.entitlements")" = true ] ||
+        fail "QilinGame.entitlements doesn't ask for Extended Virtual Addressing"
     if grep -q '^native' "$1/build-flags.txt"; then fail "build-flags.txt has a native line"; fi
     grep -q '^cxxflags = -target arm64-apple-ios16.0' "$1/build-flags.txt" || fail "build-flags.txt: no iOS 16 target"
     archs=$(lipo -archs "$1/lib/lib${game}_ios_kit.a")

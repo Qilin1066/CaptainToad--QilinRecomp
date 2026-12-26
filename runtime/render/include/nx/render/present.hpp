@@ -18,7 +18,10 @@ struct PresentFrame {
     VkFormat format = VK_FORMAT_UNDEFINED;
 };
 using PresentFilter = std::function<PresentFrame(VkCommandBuffer cmd, const PresentFrame& frame)>;
-void set_present_filter(PresentFilter filter);  // main thread; may be set before attach
+// `idle`: whether the filter would give back a frame of this size as it is, shown as one of `lines` lines (none given: it is
+// taken to change them all).
+using FilterIdle = std::function<bool(uint32_t width, uint32_t height, uint32_t lines)>;
+void set_present_filter(PresentFilter filter, FilterIdle idle = {});  // main thread; may be set before attach
 
 // Called (main thread) when a frame view the filter was given is destroyed, after the GPU is done with it: a filter
 // keeping descriptor sets per view drops that one. Empty: none.

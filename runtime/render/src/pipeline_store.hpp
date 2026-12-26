@@ -18,6 +18,10 @@
 //   same program and targets that differs only in blend state (closest()), or is skipped; either way the exact one is
 //   queued first on the workers and used from the next draw it's ready for.
 //
+// - What this machine drew beyond the manifest, in the manifest's own terms (<folder>/drawn.manifest). The journal's keys hold
+//   for one translation of the shaders, one device and one set of dynamic states: a new shader pack, renderer or driver
+//   drops it. These don't, so what was once seen on this machine is built ahead after an update as well.
+//
 // - Content keys. A stage is known by a 128-bit hash of its SPIR-V and bindings, a program by the hash of its stages'
 //   (PipelineKey::program, program_hi). Unlike the program's address they are the same from run to run.
 // - The disk cache (pipeline_cache.cpp): the VkPipelineCache in <folder>/<device UUID>.cache under a header that names
@@ -41,6 +45,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -54,6 +59,7 @@
 #include "nx/render/pipelines.hpp"
 #include "pipeline_key.hpp"
 #include "replayer.hpp"
+#include "spirv_patch.hpp"
 
 namespace nx::render::detail {
 
@@ -87,9 +93,18 @@ private:
     uint64_t a_ = 0x243f6a8885a308d3ull, b_ = 0x13198a2e03707344ull, n_ = 0;
 };
 uint64_t hash64(const void* p, size_t n);
+void lower_this_thread();  // below the game's threads
 
 // A stage: its kind, SPIR-V and bindings (everything a module and a layout are made from).
 Hash128 stage_hash(const nx::gpu::ShaderInfo& info);
+Hash128 stage_hash(const nx::gpu::ShaderInfo& info, std::span<const uint32_t> code);  // of this code, whatever it kept
+// A stage's SPIR-V for the driver: code read only now (ShaderInfo::late) is first compared with the hash it had when the
+// whole pack was read. Any thread; pipeline_prebuild.cpp.
+struct CheckedCode {
+    enum class State : uint8_t { good, unreadable, damaged } state = State::good;
+    nx::gpu::ShaderCode code;
+};
+CheckedCode checked_code(const nx::gpu::ShaderInfo& info);
 
 // ---- the files (pipeline_cache.cpp; no Vulkan, for the tests) ---------------------------------------------------
 
@@ -144,6 +159,9 @@ struct Manifest {
 };
 bool parse_manifest(std::string_view text, Manifest& out, std::string& error);
 std::string encode_manifest(const Manifest& m);
+// The same with a last line that proves it whole (a machine's own file: its states go to the driver unseen by anyone).
+std::string encode_drawn(const Manifest& m);
+bool parse_drawn(std::string_view text, Manifest& out);
 // Adds what `more` has that `into` hasn't (programs, states and draws; the order kept, `more`'s new ones after).
 void merge_manifest(Manifest& into, const Manifest& more);
 // The manifest built into the program (runtime/render/data/pipelines.manifest; empty if there was none).
@@ -181,6 +199,9 @@ private:
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
 
+// TextureBinding::flags of a shader made by PipelineStore::in_place(): the texture is an input attachment.
+inline constexpr uint32_t kReadInPlace = 1u << 31;
+
 // What a program's draws need from Vulkan: modules and layouts, shared by every program with the same code.
 struct ProgramTemplate {
     Hash128 content;
@@ -188,14 +209,39 @@ struct ProgramTemplate {
     std::array<Hash128, 6> stage_hashes{};
     std::array<const nx::gpu::ShaderInfo*, 6> infos{};
     bool valid = false, compute = false;
+    bool discards = false;  // its fragment module, without the alpha test, may leave samples out all the same
+    bool alpha_tested = false, own_depth = false;  // what its fragment module lacks (PipelineKey::late_tests: has)
+    bool samples_only = false;  // its fragment stage reads textures by their samplers alone
+    bool in_place = false;      // its fragment stage is in_place()'s: no shader of the pack's, so not one to be recorded
+    uint32_t unwritten_inputs = 0;                 // of the fragment stage
+    bool again = false;  // refused for want of memory: worth asking for again later
     std::array<VkShaderModule, 6> modules{};  // the store's (shared with other templates by stage)
     std::array<std::vector<SetBinding>, 4> sets;
+    std::array<SetKind, 4> set_kinds{};
+    std::array<std::vector<UniformReach>, 6> reach;  // by stage: how far it reads into its uniform buffers
+    // The store's too: programs whose sets hold the same share them, so that going from one to the next leaves bound
+    // what both read.
     std::array<VkDescriptorSetLayout, 4> set_layouts{};
     VkPipelineLayout layout = VK_NULL_HANDLE;
 };
 
 class PipelineStore {
 public:
+    struct GraphicsEntry {
+        PipelineKey key{};
+        const ProgramTemplate* program = nullptr;
+        std::atomic<int> state{0};                  // 0 not claimed, 1 building, 2 done
+        VkPipeline pipeline = VK_NULL_HANDLE;       // when done (null: failed); main thread after
+        std::atomic<VkPipeline> optimized{VK_NULL_HANDLE};  // an optimized link waiting to replace it
+        bool linked = false;                        // a fast link (an optimized one is to come)
+        bool queued = false;                        // a `now` job was pushed (main thread)
+        bool optimize_queued = false;               // its optimized link was asked for (main thread)
+        bool no_memory = false;                     // when done: failed only for want of memory
+        bool retrying = false;                      // being built again: no draw waits for it (main thread)
+        unsigned retries = 0;                       // (main thread)
+        uint64_t retry_frame = 0;                   // (main thread)
+    };
+
     // force_library: -1 as the device and options say, 0 never, 1 always (a test's own device that enabled it).
     PipelineStore(qilin::host::Gpu& gpu, const PipelineOptions& options, int force_library = -1);
     ~PipelineStore();  // shutdown() if not yet
@@ -209,6 +255,16 @@ public:
 
     // A program's objects for these stages (made once per content; null stages give an invalid one). Any thread.
     const ProgramTemplate* program(std::span<const ShaderStage> stages);
+    // A fragment shader's variant that reads its one texture as the pass's target `attachment` (read_in_place()), for a
+    // program of its own. Null: it isn't of that kind. The store's (main thread).
+    struct InPlace {
+        nx::gpu::ShaderInfo info;
+        InPlaceRead read;
+        std::vector<nx::gpu::TextureBinding> textures;
+    };
+    const InPlace* in_place(const nx::gpu::ShaderInfo& fragment, uint32_t attachment);
+    // Whether this pipeline is built; if not, a worker is asked to (main thread).
+    bool ready(const ProgramTemplate& t, const PipelineKey& key);
     // The game created a program: the recorded states of its code are queued for building (without a shader pack).
     void announce(std::span<const ShaderStage> stages);
 
@@ -216,7 +272,12 @@ public:
     // (`waiting`). `retired`: a pipeline this call replaced (an optimized link), to be destroyed once the GPU is done
     // with it. `must`: built (or waited for) whatever MissingPipeline says, for a draw that won't come again.
     VkPipeline graphics(const ProgramTemplate& t, const PipelineKey& key, bool& waiting, VkPipeline& retired,
-                        bool must = false);
+                        bool must = false, GraphicsEntry** known = nullptr);
+    // (known: where the caller keeps what the key was found as, null until it is; asked with it, nothing is looked up)
+    // A draw soon to come wants this pipeline: a worker builds it unless it's built or being built (main thread).
+    void expect(const ProgramTemplate& t, const PipelineKey& key);
+    // Called (main thread) each time a draw finds its pipeline missing, before the draw waits for it.
+    void on_missing(std::function<void()> f) { on_missing_ = std::move(f); }
     // `draw`: for a dispatch (the draw thread), which counts as a wait when it isn't built yet.
     VkPipeline compute(const ProgramTemplate& t, bool draw = false);
 
@@ -227,11 +288,15 @@ public:
     // Waits for every queued build and the prebuild (tests, benchmarks).
     void wait_idle();
     // Stops the workers, saves, destroys everything (main thread, the GPU idle).
-    void shutdown();
+    void shutdown(bool save = true);  // `save` false: the device is gone, and its driver isn't asked for the cache
     // Writes the cache and the new records now (the saver's work; tests and benchmarks).
     bool save_now();
-    // Tests: the nth layout made from now (descriptor set or pipeline layout, counted from 1) fails as if the driver
-    // were out of memory, on whichever thread makes it.
+    // From here on nothing is saved, and shutdown() deletes the cache and the recorded states of this device.
+    void forget_files() { forget_.store(true); }
+    // The start's own states aren't all built yet (any thread).
+    bool in_boot() const { return boot_.load(std::memory_order_acquire); }
+    // Tests: the nth layout (descriptor set or pipeline layout) or graphics pipeline made from now, counted from 1,
+    // fails as if the driver were out of memory, on whichever thread makes it.
     void fail_layout(int nth) { fail_at_.store(nth, std::memory_order_relaxed); }
 
     PipelineStats stats() const;
@@ -255,25 +320,33 @@ public:
     // The pipeline manifest of this run (PipelineOptions::manifest_out): a draw's state (main thread).
     bool recording() const { return recording_; }
     void note_draw(const ProgramTemplate& t, const PipelineDesc& desc);
+    // A state's first draw of the session (main thread; `key` canonical): kept for drawn.manifest if nothing built it ahead.
+    void note_drawn(const ProgramTemplate& t, const PipelineDesc& desc, const PipelineKey& key);
     // This run's manifest, merged into the file's (at shutdown; tests).
     bool write_manifest();
 
 private:
-    struct GraphicsEntry {
-        PipelineKey key{};
-        const ProgramTemplate* program = nullptr;
-        std::atomic<int> state{0};                  // 0 not claimed, 1 building, 2 done
-        VkPipeline pipeline = VK_NULL_HANDLE;       // when done (null: failed); main thread after
-        std::atomic<VkPipeline> optimized{VK_NULL_HANDLE};  // an optimized link waiting to replace it
-        bool linked = false;                        // a fast link (an optimized one is to come)
-        bool queued = false;                        // a `now` job was pushed (main thread)
-        bool optimize_queued = false;               // its optimized link was asked for (main thread)
-    };
     struct ComputeEntry {
         const ProgramTemplate* program = nullptr;
         std::atomic<int> state{0};
         VkPipeline pipeline = VK_NULL_HANDLE;
+        bool no_memory = false;    // when done: failed only for want of memory
+        unsigned retries = 0;      // (main thread)
+        uint64_t retry_frame = 0;  // (main thread)
     };
+    // A pipeline that failed for want of memory (another program's for a moment, say) is made again, a few times and
+    // seconds apart: what it draws came back only at the next start (main thread; the entry done, without a pipeline).
+    template <class Entry>
+    bool due_again(Entry& e) {
+        if (!e.no_memory || e.retries >= kRetries) return false;
+        if (!e.retry_frame) e.retry_frame = frames_ + kRetryFrames;
+        if (frames_ < e.retry_frame) return false;
+        e.retry_frame = 0;
+        ++e.retries;
+        return true;
+    }
+    static constexpr unsigned kRetries = 5;
+    static constexpr uint64_t kRetryFrames = 180;
     struct KeyBytesHash {
         size_t operator()(const PipelineKey& k) const { return size_t(hash64(&k, sizeof k)); }
     };
@@ -289,18 +362,28 @@ private:
 
     // pipeline_async.cpp
     // The stage's module, made valid for this device (spirv_patch.hpp); for a vertex shader, the variant with the
-    // `uint_inputs` / `sint_inputs` locations integers (PipelineKey::vs_uint_inputs).
+    // `uint_inputs` / `sint_inputs` locations integers (PipelineKey::vs_uint_inputs); for a fragment shader, the one whose
+    // `unwritten_inputs` hold what the console gives an attribute the stage before didn't write.
     VkShaderModule module(const nx::gpu::ShaderInfo& info, const Hash128& hash, uint32_t uint_inputs = 0,
-                          uint32_t sint_inputs = 0, uint32_t float_inputs = 0);
+                          uint32_t sint_inputs = 0, uint32_t float_inputs = 0, uint32_t unwritten_inputs = 0,
+                          bool late_tests = false, uint8_t* taken = nullptr);
+    // How far the stage reads into its uniform buffers: found once per stage, which many programs share.
+    std::vector<UniformReach> reach(const nx::gpu::ShaderInfo& info, const Hash128& stage_hash);
     // The vertex module a key's pipeline uses (the program's own, or its integer-input variant).
     VkShaderModule vertex_module(const ProgramTemplate& t, const PipelineKey& key);
-    const ProgramTemplate* program_from(const std::array<const nx::gpu::ShaderInfo*, 6>& infos);
+    bool make_module(const nx::gpu::ShaderInfo& info, uint32_t uint_inputs, uint32_t sint_inputs, uint32_t float_inputs,
+                     uint32_t unwritten_inputs, bool late_tests, VkShaderModule& m, uint8_t& taken);
+    // `passing`: made for the caller alone, its modules too (which the caller destroys), and null if the program is known.
+    const ProgramTemplate* program_from(const std::array<const nx::gpu::ShaderInfo*, 6>& infos,
+                                        std::unique_ptr<ProgramTemplate>* passing = nullptr);
     GraphicsEntry* entry(const ProgramTemplate& t, const PipelineKey& key, bool& created);
     bool claim_and_build(GraphicsEntry& e);
     void build(GraphicsEntry& e);
     VkPipeline build_plain(const ProgramTemplate& t, const PipelineKey& key);
-    VkPipeline build_linked(const ProgramTemplate& t, const PipelineKey& key, bool optimize);
+    VkPipeline build_linked(const ProgramTemplate& t, const PipelineKey& key);
     VkPipeline library_part(int part, const ProgramTemplate& t, const PipelineKey& key);
+    VkPipeline make_part(int part, const ProgramTemplate& t, const PipelineKey& key, VkShaderModule vertex, VkShaderModule fragment);
+    VkShaderModule fragment_module(const ProgramTemplate& t, const PipelineKey& key);
     std::string library_id(int part, const ProgramTemplate& t, const PipelineKey& key) const;
     bool shader_parts_built(const ProgramTemplate& t, const PipelineKey& key);
     // The built pipeline of the program nearest `key` (not `self`'s: that one is the draw's own, finished meanwhile).
@@ -316,7 +399,8 @@ private:
 
     // pipeline_prebuild.cpp
     void prebuild(const nx::gpu::ShaderPack* pack);
-    void prebuild_stages(std::span<const KeyedStage> stages);
+    // `pack`: where the stages are from, if their code is still to be read.
+    void prebuild_stages(std::span<const KeyedStage> stages, const nx::gpu::ShaderPack* pack = nullptr);
     std::atomic<unsigned> prebuild_threads_used_{0};  // (the prebuild thread's; stats() reads it any time)
     bool drawable(const ProgramTemplate& t) const;  // as the draws take it (draw.cpp): else not built ahead
     // The state a program is likeliest drawn in: the one drawn most by the manifest's programs whose fragment stage
@@ -324,6 +408,13 @@ private:
     // most). Set by the prebuild (under mutex_).
     static uint64_t shape(const ProgramTemplate& t, bool with_inputs);
     bool likeliest(const ProgramTemplate& t, PipelineDesc& out) const;  // under mutex_
+    // The program's shaders built as library parts for its likeliest state: any other of its states is then a link.
+    bool build_parts(const ProgramTemplate& t);
+    // The programs no recorded run drew and the game has made (`made`), one after the other, with a rest between them (its own thread; `quietly`): compiled
+    // for the driver's cache alone. Kept, their parts and modules would take some 700 MB; from the cache they come in about
+    // a millisecond at the first draw.
+    void build_quietly(const std::unordered_set<Hash128, Hash128Hasher>& made);
+    bool warm(const std::array<const nx::gpu::ShaderInfo*, 6>& infos);
     PipelineKey key_for(const ProgramTemplate& t, const PipelineDesc& d) const;
     std::unordered_map<uint64_t, PipelineDesc> likeliest_[2];
     PipelineDesc likeliest_any_;
@@ -344,14 +435,23 @@ private:
     // Objects, under mutex_ (built outside it; a lost race destroys its own copy).
     mutable std::mutex mutex_;
     std::condition_variable built_;  // a graphics or compute entry finished (under mutex_)
+    std::unordered_map<Hash128, std::vector<UniformReach>, Hash128Hasher> reaches_;  // by stage hash
     std::unordered_map<Hash128, VkShaderModule, Hash128Hasher> modules_;  // by stage hash (variants: module())
+    std::map<std::pair<const nx::gpu::ShaderInfo*, uint32_t>, std::unique_ptr<InPlace>> in_place_;  // (main thread)
+    std::unordered_map<Hash128, uint8_t, Hash128Hasher> taken_;  // what was taken out of them: 4 it discards all the same; 8 samples_only(); 1 an alpha test, 2 a depth
     std::unordered_map<Hash128, std::unique_ptr<ProgramTemplate>, Hash128Hasher> templates_;
     std::unordered_map<PipelineKey, std::unique_ptr<GraphicsEntry>, KeyBytesHash, KeyBytesEqual> graphics_;
     std::unordered_map<Hash128, std::vector<GraphicsEntry*>, Hash128Hasher> by_program_;  // graphics_ by program
     std::unordered_map<Hash128, std::unique_ptr<ComputeEntry>, Hash128Hasher> compute_;
     std::unordered_map<std::string, VkPipeline> libraries_;  // by part and the bytes of what it's made from
+    std::unordered_set<std::string> making_;  // the parts being compiled now (built_ says when one is through)
+    std::vector<std::pair<std::vector<SetBinding>, VkDescriptorSetLayout>> set_layouts_;  // (a few dozen)
+    std::vector<std::pair<std::array<VkDescriptorSetLayout, 4>, VkPipelineLayout>> layouts_;
+    VkResult layouts_for(ProgramTemplate& t);  // (locks)
     // The main thread's view of graphics_ (no lock).
     std::unordered_map<PipelineKey, GraphicsEntry*, KeyBytesHash, KeyBytesEqual> hot_;
+    std::function<void()> on_missing_;
+    uint64_t expected_ = 0;  // builds expect() asked for
 
     // The record, under mutex_: the states of the journal by program (to prewarm) and the ones known; new records.
     std::unordered_map<Hash128, std::vector<KeyRecord>, Hash128Hasher> recorded_;
@@ -363,6 +463,7 @@ private:
     std::filesystem::path cache_path_, journal_path_;
     DeviceIds ids_;
     std::atomic<bool> cache_dirty_{false};
+    std::atomic<bool> forget_{false};
 
     // The saver: a thread that writes the files when tick() asks, at most every kSaveSeconds.
     std::thread saver_;
@@ -383,6 +484,7 @@ private:
     std::thread prebuild_;
     std::atomic<uint64_t> prebuild_total_{0}, prebuild_done_{0}, prebuild_ns_{0};
     std::atomic<bool> prebuilding_{false};
+    std::atomic<bool> prebuild_ended_{false};  // prebuild_ has nothing left to do
     std::atomic<bool> boot_{false};  // the start's own states (compute, the manifest's, the record's) not all built
     std::atomic<int64_t> load_pending_{0};  // build_for_load jobs not done
     uint64_t last_created_frame_ = 0;       // main thread: the last program created with new stages
@@ -398,6 +500,27 @@ private:
         PipelineDesc desc;
     };
     std::vector<Noted> noted_;
+    // PipelineOptions::quietly: the manifest's programs nobody drew (under mutex_, until quiet_ takes them).
+    std::vector<std::array<const nx::gpu::ShaderInfo*, 6>> undrawn_;
+    std::thread quiet_;
+    bool quiet_started_ = false;               // (main thread)
+    std::atomic<bool> hold_quiet_{false};      // the game loads
+    std::atomic<uint64_t> parts_ahead_{0};     // programs whose shaders were built that way or as a course loaded
+    bool course_ = false;                      // main thread: the programs being made are a course's, not the boot's
+    unsigned course_asked_ = 0;
+    static constexpr uint64_t kCourseFrames = 120;  // without a new program before a course's first
+    static constexpr unsigned kMostOfCourse = 256;
+    // drawn.manifest (under mutex_, but its first two: main thread).
+    bool keep_drawn_ = false;
+    std::unordered_set<PipelineKey, KeyBytesHash, KeyBytesEqual> drawn_seen_;
+    std::vector<std::pair<PipelineKey, Noted>> drawn_new_;  // not looked at by the saver yet
+    std::unordered_set<PipelineKey, KeyBytesHash, KeyBytesEqual> manifest_keys_;  // built ahead from a manifest
+    bool manifest_known_ = false;  // manifest_keys_ and pack_keys_ are complete
+    Manifest drawn_;
+    std::filesystem::path drawn_path_;
+    static constexpr size_t kMostDrawn = 4096;
+    bool take_drawn();            // drawn_new_ into drawn_: whether that changed it
+    bool drawn_dirty_ = false;    // (the saver's, under save_mutex_)
     std::unordered_map<Hash128, bool, Hash128Hasher> noted_seen_;
 
     // Counts (any thread).
@@ -413,6 +536,7 @@ private:
         pack_indexed_, inline_links_, gameplay_waited_;
     std::atomic<uint64_t> failed_{0}, skipped_{0}, substituted_{0}, prewarmed_{0}, recorded_count_{0}, slowest_ns_{0};
     uint64_t record_loaded_ = 0, record_dropped_ = 0, cache_loaded_bytes_ = 0;
+    uint64_t cache_on_disk_ = 0;  // the checksum of what the cache file holds (0: not known); the saves' (save_mutex_)
     std::atomic<uint64_t> cache_saved_bytes_{0}, saves_{0}, save_ns_{0};
     double cache_load_ms_ = 0;
     bool cache_rejected_ = false;
@@ -423,6 +547,7 @@ private:
     double worst_frame_ms_ = 0, worst_stall_ms_ = 0;
     uint64_t gameplay_waited_frames_ = 0, last_gameplay_waited_ = 0, last_gameplay_ns_ = 0;
     double worst_gameplay_stall_ms_ = 0, worst_gameplay_frame_ms_ = 0;
+    uint64_t worst_gameplay_frame_ = 0;
     bool last_frame_loading_ = true;
     std::chrono::steady_clock::time_point last_frame_{};
 };
@@ -434,5 +559,19 @@ void attach_store(PipelineStore* store);
 PipelineOptions effective_pipeline_options();
 // The shader pack use_shader_pack was given.
 const nx::gpu::ShaderPack* shader_pack();
+
+// What a program's draws in one state come to: the pipeline and the dynamic state its key holds. Kept with the program
+// (Program::drawn), found again by the state's hash (Replayer::state_sum_): a game goes round the same few states of
+// each program every frame, and working the key out and looking it up cost more than the rest of the draw.
+struct DrawKeyResult {
+    uint64_t state = 0;
+    uint32_t topology = 0;
+    uint16_t minus_w = 0, late_tests = 0;
+    uint64_t id = 0;  // of its own (DynamicStates::apply)
+    KeyResult made;
+    PipelineKey key;       // canonical
+    DynamicValues values;  // from color_count on the key's and the strides; before that the last draw's
+    PipelineStore::GraphicsEntry* entry = nullptr;
+};
 
 }  // namespace nx::render::detail
