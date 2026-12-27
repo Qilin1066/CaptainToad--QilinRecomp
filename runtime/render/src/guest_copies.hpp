@@ -31,14 +31,18 @@ public:
 
     // The newest copy of what starts at `copy.source` (a shorter one before it is forgotten): whether it took one's place.
     bool add(const Slice& copy) {
-        if ((copies_.size() + 1) * 2 > slots_.size()) grow();
-        uint32_t& slot = slots_[probe(copy.source)];
-        const bool replaced = slot != 0;
-        if (slot) {
-            copies_[slot - 1] = copy;
+        if (slots_.empty()) grow();
+        size_t at = probe(copy.source);
+        const bool replaced = slots_[at] != 0;
+        if (replaced) {
+            copies_[slots_[at] - 1] = copy;
         } else {
+            if ((copies_.size() + 1) * 2 > slots_.size()) {
+                grow();
+                at = probe(copy.source);
+            }
             copies_.push_back(copy);
-            slot = uint32_t(copies_.size());
+            slots_[at] = uint32_t(copies_.size());
         }
         mark(copy);
         return replaced;
@@ -52,7 +56,7 @@ public:
         bool any = false;
         for (Slice& c : copies_) {
             const uintptr_t start = address(c.source);
-            if (start < to && from < start + c.size) c.size = 0, any = true;
+            if (c.size && start < to && (from <= start || from - start < c.size)) c.size = 0, any = true;
         }
         return any;
     }

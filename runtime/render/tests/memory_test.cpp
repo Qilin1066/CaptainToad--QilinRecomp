@@ -175,6 +175,13 @@ void test_guest_copies() {
     expect(right, "guest copies: found, forgotten and cleared as a plain list of them");
     copies.clear();
     expect(!copies.size() && !copies.find(guest.data(), 1), "guest copies: none after a clear");
+    Slice s;
+    s.source = guest.data() + 4;
+    s.size = 12;
+    expect(!copies.add(s), "guest copies: first copy has no previous slot");
+    expect(copies.forget(guest.data(), guest.data() + 8), "guest copies: overlap invalidates a live copy");
+    expect(!copies.forget(guest.data(), guest.data() + 8), "guest copies: an invalidated slot does not invalidate again");
+    expect(copies.add(s) && copies.find(s.source, s.size), "guest copies: an invalidated slot can be used again");
 }
 
 VkSampler fake(uintptr_t n) { return reinterpret_cast<VkSampler>(n); }
