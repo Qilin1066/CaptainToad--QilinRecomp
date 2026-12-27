@@ -52,15 +52,20 @@ void RowCrew::help() {
 
 void RowCrew::run(uint64_t rows, uint64_t step, const Part& part) {
     if (!rows) return;
+    step = std::max<uint64_t>(step, 1);
+    if (rows <= step) {
+        part(0, rows);
+        return;
+    }
     const std::unique_lock turn(turn_, std::try_to_lock);
     if (turn && !started_) start();
-    if (!turn || !helpers_ || rows <= step) {
+    if (!turn || !helpers_) {
         part(0, rows);
         return;
     }
     {
         const std::lock_guard lock(mutex_);
-        part_ = &part, rows_ = rows, step_ = std::max<uint64_t>(step, 1);
+        part_ = &part, rows_ = rows, step_ = step;
         next_.store(0, std::memory_order_relaxed);
         ++job_;
     }

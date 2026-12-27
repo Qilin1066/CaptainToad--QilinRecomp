@@ -580,6 +580,10 @@ void test_row_crew() {
     using namespace nx::render::detail;
     namespace gpu = nx::gpu;
     RowCrew& crew = row_crew();
+    uint64_t single_rows = 0;
+    crew.run(1, 0, [&](uint64_t first, uint64_t last) { single_rows += last - first; });
+    crew.run(4, 4, [&](uint64_t first, uint64_t last) { single_rows += last - first; });
+    expect(single_rows == 5 && crew.helpers() == 0, "row crew: single pieces run without starting helpers");
     for (unsigned round = 0; round < 2000; ++round) {
         const uint64_t rows = 1 + round % 97;
         std::vector<std::atomic<int>> seen(rows);

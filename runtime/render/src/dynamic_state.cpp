@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -185,15 +186,20 @@ uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v, uint6
             vkCmdSetDepthClipNegativeOneToOneEXT(cmd, v.negative_one_to_one);
         copy_words<kKeyPart, kVertexPart>(last_, v);
     }
+    if (!caps_.vertex_input) {
+        valid_ = true;
+        return n;
+    }
     if (!all && same_words<kVertexPart, kEnd>(v, o)) return n;
-    if (caps_.vertex_input && (all || differs(v.attribs, o.attribs) || differs(v.strides, o.strides) ||
-                               v.bindings != o.bindings || v.instanced != o.instanced)) {
+    if (all || differs(v.attribs, o.attribs) || differs(v.strides, o.strides) ||
+        v.bindings != o.bindings || v.instanced != o.instanced) {
         ++n;
         std::array<VkVertexInputBindingDescription2EXT, 17> bindings{};
         std::array<VkVertexInputAttributeDescription2EXT, 32> attribs{};
         uint32_t nb = 0, na = 0;
-        for (uint32_t b = 0; b < 17; ++b) {
-            if (!(v.bindings >> b & 1)) continue;
+        const uint32_t binding_mask = (1u << bindings.size()) - 1;
+        for (uint32_t remaining = v.bindings & binding_mask; remaining; remaining &= remaining - 1) {
+            const uint32_t b = std::countr_zero(remaining);
             VkVertexInputBindingDescription2EXT& d = bindings[nb++];
             d.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
             d.binding = b;
