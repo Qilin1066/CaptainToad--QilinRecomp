@@ -176,6 +176,13 @@ int main(int argc, char** argv) {
     for (const auto& k : kRsqrte)
         if (ref::fp_rsqrte(k[0], 32) != k[1] || std::bit_cast<uint32_t>(nx::frsqrte(std::bit_cast<float>(k[0]))) != k[1])
             std::printf("FAIL   frsqrte(%08x) is not %08x\n", k[0], k[1]), bad++;
+    // Older generated files pass the CRC polynomial as an argument. Check both instruction families.
+    constexpr uint64_t first_eight = 0x3837363534333231ull;  // "12345678" in the instruction's byte order
+    const auto ieee = nx::crc32<8>(0xFFFFFFFFu, first_eight, 0xEDB88320u);
+    const auto castagnoli = nx::crc32<8>(0xFFFFFFFFu, first_eight, 0x82F63B78u);
+    if (~nx::crc32<1>(ieee, '9', 0xEDB88320u) != 0xCBF43926u ||
+        ~nx::crc32<1>(castagnoli, '9', 0x82F63B78u) != 0xE3069283u)
+        std::printf("FAIL   old CRC calls disagree with the standard check values\n"), bad++;
     for (size_t i = 0; i < sem::count; i++) {
         const sem::Form& f = sem::forms[i];
         for (int variant = 0; variant < 2; variant++) {

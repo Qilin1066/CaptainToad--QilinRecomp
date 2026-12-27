@@ -373,6 +373,18 @@ inline uint32_t crc32(uint32_t acc, uint64_t data) {
     return acc;
 }
 
+// The older lifter passed the polynomial as a third argument.
+template <int size>
+inline uint32_t crc32(uint32_t acc, uint64_t data, uint32_t poly) {
+    if (poly == 0xEDB88320u) return crc32<size, 0xEDB88320u>(acc, data);
+    if (poly == 0x82F63B78u) return crc32<size, 0x82F63B78u>(acc, data);
+    for (int k = 0; k < size * 8; ++k) {
+        const uint32_t bit = (acc ^ uint32_t(data >> k)) & 1;
+        acc = (acc >> 1) ^ (bit ? poly : 0);
+    }
+    return acc;
+}
+
 NX_INLINE uint64_t ror64(uint64_t v, unsigned s) { return std::rotr(v, int(s & 63)); }
 NX_INLINE uint32_t ror32(uint32_t v, unsigned s) { return std::rotr(v, int(s & 31)); }
 NX_INLINE uint64_t asr64(uint64_t v, unsigned s) { return uint64_t(int64_t(v) >> (s & 63)); }
