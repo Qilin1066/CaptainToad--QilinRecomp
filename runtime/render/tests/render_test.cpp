@@ -94,10 +94,35 @@ void check_texture_storage() {
     desc.storage_size -= 1;
     expect(!linear_data(desc, format, out) && out.bytes.empty() && out.regions.empty(),
            "short pitched storage leaves no partially prepared upload");
+    const auto refuse = [](size_t) -> uint8_t* { return nullptr; };
+    desc.storage_size = pitched.size();
+    expect(!linear_data(desc, format, out, refuse) && out.regions.empty(),
+           "repacked pitched upload handles a declined allocation");
+    std::array<uint8_t, 35> padded{};
+    for (size_t i = 0; i < padded.size(); ++i) padded[i] = uint8_t(i + 1);
+    desc.width = 8, desc.stride = 9;
+    desc.memory = padded.data(), desc.storage_size = padded.size();
+    std::vector<uint8_t> staged;
+    const auto place = [&](size_t size) { return staged.resize(size), staged.data(); };
+    expect(linear_data(desc, format, out, place) && std::ranges::equal(staged, padded) && out.bytes.empty() &&
+               out.regions.size() == 1 && out.regions.front().bufferRowLength == 9 &&
+               out.regions.front().imageSubresource.layerCount == 2,
+           "light padding can be kept in the staging copy across both layers");
+    expect(!linear_data(desc, format, out, refuse) && out.regions.empty(),
+           "direct pitched upload handles a declined allocation");
+    desc.width = 3, desc.depth = 1, desc.stride = 10;
+    format.bytes = 3;  // ten bytes is not a whole number of RGB texels
+    expect(linear_data(desc, format, out, place) && out.regions.size() == 1 && out.regions.front().bufferRowLength == 0 &&
+               staged.size() == 18 && staged[8] == 9 && staged[9] == 11 && staged.back() == 19,
+           "pitch that does not contain whole texels still repacks the rows");
+    desc.depth = 2;
+    format.bytes = 1;
     desc.stride = 3;
     desc.memory = expected.data();
     desc.storage_size = expected.size();
     expect(linear_data(desc, format, out) && out.bytes == expected, "tight pitched storage copies both layers in one range");
+    expect(!linear_data(desc, format, out, refuse) && out.regions.empty(),
+           "tight upload handles a declined allocation");
     desc.width = 1u << 30;
     desc.height = 1u << 29;
     desc.depth = 1;
@@ -679,11 +704,11 @@ int main() {
     td.storage_size = tiled.size();
     td.block_height_log2 = 1;
     create_texture(kTiled, td);
-    std::vector<uint8_t> pitch(4 * 48, 0xEE);  // 8x4 texels, rows of 48 bytes (32 used)
+    std::vector<uint8_t> pitch(3 * 36 + 32, 0xEE);  // 8x4 texels, 36-byte pitch, no padding after the last row
     auto fill_pitch = [&](uint8_t base) {
         for (uint32_t y = 0; y < 4; ++y)
             for (uint32_t x = 0; x < 8; ++x) {
-                uint8_t* p = pitch.data() + y * 48 + x * 4;
+                uint8_t* p = pitch.data() + y * 36 + x * 4;
                 p[0] = uint8_t(base + x * 20), p[1] = uint8_t(base + y * 40), p[2] = 77, p[3] = 255;
             }
     };
@@ -693,7 +718,7 @@ int main() {
     pd.width = 8, pd.height = 4;
     pd.memory = pitch.data();
     pd.storage_size = pitch.size();
-    pd.stride = 48;
+    pd.stride = 36;
     create_texture(kPitch, pd);
     run({
         CopyTexture{kTiled, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}, 0, 1, 0, 1, 0},

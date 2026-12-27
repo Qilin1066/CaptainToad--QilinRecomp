@@ -51,6 +51,7 @@ struct LinearData {
 // `out`'s memory is used again: one LinearData for texture after texture spares making it each time.
 // `place`: memory for a texture that needs no decoding (its size given), written there at once instead of in
 // `out.bytes`, which stays empty: the upload's, so that it isn't copied a second time. Only written, never read.
+// The regions describe any source row padding retained in that staging memory. A null allocation fails cleanly.
 // `shared`: with the row crew's help (the renderer's thread, which a picture waits for).
 bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& out,
                  const std::function<uint8_t*(size_t bytes)>& place = {}, bool shared = true);

@@ -220,6 +220,19 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
     const size_t input_size = static_cast<size_t>(layout.linear_size);
     const bool tight = desc.stride && desc.stride == row_bytes;
     const bool placing = place && decode == nx::gpu::Decode::none;
+    if (placing && desc.stride && !tight && desc.stride - row_bytes <= row_bytes / 8 &&
+        desc.stride <= INT32_MAX && desc.stride % format.bytes == 0) {
+        const uint64_t row_texels = uint64_t(desc.stride / format.bytes) * format.block_width;
+        if (row_texels <= UINT32_MAX) {
+            // Vulkan skips the padding itself. The last row needs only its texels, as validated above.
+            const size_t bytes = size_t((rows - 1) * desc.stride + row_bytes);
+            auto* const staged = place(bytes);
+            if (!staged) return fail();
+            std::memcpy(staged, desc.memory, bytes);
+            result.regions.front().bufferRowLength = uint32_t(row_texels);
+            return true;
+        }
+    }
     std::span<const uint8_t> input;
     if (tight) {
         // All rows and layers are already packed. Software decoders can read them directly.
@@ -227,7 +240,9 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
     } else {
         std::span<uint8_t> into;
         if (placing) {
-            into = {place(input_size), input_size};
+            auto* const staged = place(input_size);
+            if (!staged) return fail();
+            into = {staged, input_size};
         } else {
             elements.resize(input_size);
             into = elements;
@@ -242,7 +257,11 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
     }
 
     if (placing) {
-        if (tight) std::memcpy(place(input_size), input.data(), input_size);
+        if (tight) {
+            auto* const staged = place(input_size);
+            if (!staged) return fail();
+            std::memcpy(staged, input.data(), input_size);
+        }
     } else if (decode == nx::gpu::Decode::none) {
         if (tight) result.bytes.assign(input.begin(), input.end());
         else result.bytes.swap(elements);
