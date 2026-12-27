@@ -1334,7 +1334,8 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
     const VkDeviceSize max_ubo = gpu_.properties.limits.maxUniformBufferRange;
     const auto by_offsets = [&](uint32_t set) { return set < 4 && p.set_kinds[set] == SetKind::offsets; };
     if (!by_offsets(0)) write_buffer(0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, support, max_ubo);  // the support buffer, every stage's
-    for (const ShaderStage& st : p.stages) {
+    for (const size_t stage : p.buffer_stages) {
+        const ShaderStage& st = p.stages[stage];
         const nx::gpu::ShaderInfo& info = *st.info;
         for (const auto& u : info.uniform_buffers)
             if (!by_offsets(u.set)) write_buffer(u.set, u.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniform_slice(p, st, u.slot), max_ubo);

@@ -105,6 +105,14 @@ void Replayer::make_program(Program& p) {
     p.sets = t->sets;
     p.set_kinds = t->set_kinds;
     p.layout = t->layout;
+    p.buffer_stages.clear();
+    for (size_t k = 0; k < p.stages.size(); ++k) {
+        const auto& info = *p.stages[k].info;
+        const bool static_uniform = std::ranges::any_of(info.uniform_buffers, [&](const auto& u) {
+            return u.set >= p.set_kinds.size() || p.set_kinds[u.set] != SetKind::offsets;
+        });
+        if (static_uniform || !info.storage_buffers.empty()) p.buffer_stages.push_back(k);
+    }
     const auto reach_of = [&](Stage stage, const nx::gpu::UniformBuffer& u) {
         const auto& all = t->reach[std::min<size_t>(size_t(stage), 5)];
         const auto it = std::ranges::find_if(all, [&](const UniformReach& r) { return r.set == u.set && r.binding == u.binding; });
