@@ -678,29 +678,28 @@ uint64_t Replayer::handle(Stage s, uint32_t bank, uint32_t word, uint32_t elemen
 
 void Replayer::resolve_textures(const Program& p, std::vector<TexUse>& uses) {
     uses.clear();
+    if (p.texture_uses.empty()) return;
     const auto pool = texture_pools_.find(draw_.texture_pool);
-    const auto spool = sampler_pools_.find(draw_.sampler_pool);
-    for (const ShaderStage& st : p.stages) {
-        const nx::gpu::ShaderInfo& info = *st.info;
-        for (int pass = 0; pass < 2; ++pass) {
-            const bool storage = pass == 1;
-            for (const nx::gpu::TextureBinding& tb : storage ? info.images : info.textures)
-                for (uint32_t e = 0; e < std::max(tb.array_length, 1u); ++e) {
-                    TexUse u;
-                    u.set = tb.set, u.binding = tb.binding, u.element = e;
-                    u.sampler_type = tb.sampler_type, u.storage = storage, u.flags = tb.flags;
-                    u.vertex = info.stage != Stage::fragment && info.stage != Stage::compute;
-                    u.buffer = (tb.sampler_type & nx::gpu::kSamplerDimMask) == nx::gpu::kSamplerBuffer;
-                    const uint64_t h = handle(info.stage, tb.handle_bank, tb.handle_word, e, storage);
-                    const uint32_t ti = uint32_t(h & 0xFFFFF), si = uint32_t(h >> 20 & 0xFFF);
-                    if (pool != texture_pools_.end() && ti < pool->second.size()) {
-                        u.id = pool->second[ti].texture;
-                        u.view = pool->second[ti].view;
-                        u.entry = &pool->second[ti];
-                    }
-                    if (spool != sampler_pools_.end() && si < spool->second.size()) u.sampler = &spool->second[si];
-                    uses.push_back(u);
-                }
+    const auto spool = p.sampled_images ? sampler_pools_.find(draw_.sampler_pool) : sampler_pools_.end();
+    for (const Program::TextureUse& binding : p.texture_uses) {
+        const auto& tb = *binding.binding;
+        for (uint32_t e = 0; e < binding.elements; ++e) {
+            TexUse u;
+            u.set = tb.set, u.binding = tb.binding, u.element = e;
+            u.sampler_type = tb.sampler_type, u.storage = binding.storage, u.flags = tb.flags;
+            u.vertex = binding.vertex, u.buffer = binding.buffer;
+            const uint64_t h = handle(binding.stage, tb.handle_bank, tb.handle_word, e, binding.storage);
+            const uint32_t ti = uint32_t(h & 0xFFFFF);
+            if (pool != texture_pools_.end() && ti < pool->second.size()) {
+                u.id = pool->second[ti].texture;
+                u.view = pool->second[ti].view;
+                u.entry = &pool->second[ti];
+            }
+            if (!binding.storage && !binding.buffer && spool != sampler_pools_.end()) {
+                const uint32_t si = uint32_t(h >> 20 & 0xFFF);
+                if (si < spool->second.size()) u.sampler = &spool->second[si];
+            }
+            uses.push_back(u);
         }
     }
 }

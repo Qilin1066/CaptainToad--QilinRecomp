@@ -259,6 +259,14 @@ struct Program {
     static constexpr size_t kSupport = ~size_t{0};
     std::array<std::vector<UniformPlace>, 4> uniform_places;
     std::vector<size_t> buffer_stages;  // stages with buffers outside the dynamic-offset sets
+    struct TextureUse {
+        const nx::gpu::TextureBinding* binding;
+        Stage stage;
+        uint32_t elements;
+        bool storage, buffer, vertex;
+    };
+    std::vector<TextureUse> texture_uses;  // declarations in the order draws bind them
+    bool sampled_images = false;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     std::shared_ptr<class PositionCode> position;  // of its vertex shader (cover.hpp), once asked for
     // A program that puts a texture on its target as it is (Replayer::put_off), once asked for.

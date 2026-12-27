@@ -106,12 +106,22 @@ void Replayer::make_program(Program& p) {
     p.set_kinds = t->set_kinds;
     p.layout = t->layout;
     p.buffer_stages.clear();
+    p.texture_uses.clear();
+    p.sampled_images = false;
     for (size_t k = 0; k < p.stages.size(); ++k) {
         const auto& info = *p.stages[k].info;
         const bool static_uniform = std::ranges::any_of(info.uniform_buffers, [&](const auto& u) {
             return u.set >= p.set_kinds.size() || p.set_kinds[u.set] != SetKind::offsets;
         });
         if (static_uniform || !info.storage_buffers.empty()) p.buffer_stages.push_back(k);
+        const bool vertex = info.stage != Stage::fragment && info.stage != Stage::compute;
+        const auto add_texture = [&](const nx::gpu::TextureBinding& binding, bool storage) {
+            const bool buffer = (binding.sampler_type & nx::gpu::kSamplerDimMask) == nx::gpu::kSamplerBuffer;
+            p.texture_uses.push_back({&binding, info.stage, std::max(binding.array_length, 1u), storage, buffer, vertex});
+            p.sampled_images |= !storage && !buffer;
+        };
+        for (const auto& binding : info.textures) add_texture(binding, false);
+        for (const auto& binding : info.images) add_texture(binding, true);
     }
     const auto reach_of = [&](Stage stage, const nx::gpu::UniformBuffer& u) {
         const auto& all = t->reach[std::min<size_t>(size_t(stage), 5)];
