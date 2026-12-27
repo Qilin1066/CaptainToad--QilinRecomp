@@ -363,11 +363,12 @@ Replayer::~Replayer() {
         destroy_image(t.gpu);
         destroy_image(t.ahead);
         t.readback_queued = false;
-        if (!lost_) t.readback_complete = false;
+        if (!lost_) t.readback_complete = false, t.recovery = {};
+        t.recovery_read_present = t.recovery_write_present = t.recovery_write = 0;
         // A completed readback can restore the whole image of a single-level target. Pending writes from the lost device
         // were dropped above, so guest memory still holds the last completed copy.
         const bool restore = t.readback_complete && t.desc.levels == 1 && !t.desc.window;
-        t.drawn = restore;
+        t.drawn = restore || !t.recovery.bytes.empty();
         t.dirty = t.desc.memory && !t.desc.window && (!t.desc.render_target || restore);
         t.image_unsupported = false;
     }
@@ -586,7 +587,7 @@ void Replayer::submit_frame(uint64_t ticket) {
     flush_barriers();
     Frame& f = *cur_;
     copy_back_targets();
-    if (!f.write_backs.empty() || !f.target_backs.empty() || f.camera_motion_probe) {
+    if (!f.write_backs.empty() || !f.target_backs.empty() || f.recovery_back.size || f.camera_motion_probe) {
         auto mb = vk<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
         mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -639,6 +640,7 @@ void Replayer::reap(Frame& f) {
         it->second.readback_complete = true;
     }
     f.target_backs.clear();
+    complete_recovery_copy(f);
     for (const auto& entry : f.buffer_views) vkDestroyBufferView(gpu_.device, entry.second, nullptr);
     f.buffer_views.clear();
     // Kept for the slot's next use; what that use did not take goes.
@@ -1269,7 +1271,7 @@ Texture* Replayer::use(TextureId id) {
                 return nullptr;
             }
         }
-        if (!t.dirty || !t.uploadable) zero_image(t.gpu);
+        if (!restore_recovery_image(t) && (!t.dirty || !t.uploadable)) zero_image(t.gpu);
     }
     if (t.dirty) upload(id, t);
     return &t;
@@ -1980,7 +1982,7 @@ bool Replayer::begin_pass() {
             queue_barrier(t->gpu, pass_local_ == k ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
         }
         t->gpu.changed_levels = changed | 1u << std::min(at.level, 31u);
-        t->drawn = true;
+        note_target_write(*t);
         if (!at.level && !at.layer) mark_written(targets_.colors[k], *t);
         ca.imageView = at.view;
         ca.imageLayout = pass_local_ == k ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
@@ -2000,7 +2002,7 @@ bool Replayer::begin_pass() {
         forget_early(*depth);
         if ((pass_depth_read_ || !take(8, depth->gpu, dat)) && (!pass_depth_read_ || depth->gpu.layout != layout))
             queue_barrier(depth->gpu, layout);
-        depth->drawn = true;
+        note_target_write(*depth);
         pass_depth_ = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
         pass_depth_.imageView = dat.view;
         pass_depth_.imageLayout = layout;
@@ -2464,7 +2466,8 @@ void Replayer::copy(const CopyTexture& c) {
                             (optimal_features(gpu_, si.format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
         vkCmdBlitImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
-    d->drawn = true;
+    if (s != d && s->drawn && !s->desc.window) s->recovery_read_present = presents_seen_ + 1;
+    note_target_write(*d);
     if (dl == 0) mark_written(c.dst, *d);
 }
 
@@ -2652,6 +2655,7 @@ bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop, 
     }
     if (g_present_filter && !direct) shown = g_present_filter(cur_->cmd, shown);  // (FXAA, the area downscale: runtime/post)
     restore_fsr3_target();
+    copy_recovery_target(id);
     cur_->flip = flip;
     submit_frame(ticket);
     if (generated.image) {

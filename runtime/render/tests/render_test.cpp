@@ -372,6 +372,17 @@ uint32_t pipelines_bound = 0;
 uint32_t pipelines_rebound = 0;
 VkCommandBuffer last_bind_cmd = VK_NULL_HANDLE;
 VkPipeline last_bind = VK_NULL_HANDLE;
+PFN_vkCmdCopyImageToBuffer copy_image_to_buffer;
+uint32_t recovery_copies = 0;
+VKAPI_ATTR void VKAPI_CALL count_recovery_copy(VkCommandBuffer cmd, VkImage image, VkImageLayout layout,
+                                               VkBuffer buffer, uint32_t count, const VkBufferImageCopy* regions) {
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto extent = regions[i].imageExtent;
+        if (extent.width == 8 && extent.height == 8 && extent.depth == 1) ++recovery_copies;
+    }
+    copy_image_to_buffer(cmd, image, layout, buffer, count, regions);
+}
+
 PFN_vkUpdateDescriptorSets update_descriptors;
 PFN_vkCmdBindDescriptorSets bind_descriptors;
 uint32_t descriptor_batches = 0, texel_writes = 0, descriptor_sets_bound = 0;
@@ -2275,6 +2286,47 @@ int main() {
     finish();
     detach();
     dynamic_limit = previous_limit;
+
+    attach(display);
+    constexpr TextureId stable = 0xA850, changed = 0xA851;
+    create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
+    create_texture(stable, target_desc(kRgba8, 8, 8, false));
+    create_texture(changed, target_desc(kRgba8, 8, 8, false));
+    const CopyTexture stable_sample{stable, kWindow, 0, 0, {0, 0, 8, 8}, {0, 0, 8, 8}};
+    const CopyTexture changed_sample{changed, kWindow, 0, 0, {0, 0, 8, 8}, {16, 0, 8, 8}};
+    run({SetRenderTargets{{stable}, 0, {}}, SetScissor{whole()}, ClearColor{0, {0, 1, 0, 1}, 0xF},
+         SetRenderTargets{{changed}, 0, {}}, ClearColor{0, {1, 0, 0, 1}, 0xF}, stable_sample, changed_sample});
+    copy_image_to_buffer = std::exchange(vkCmdCopyImageToBuffer, count_recovery_copy);
+    for (int frame = 0; frame < 91; ++frame) present(kWindow);
+    finish();
+    vkCmdCopyImageToBuffer = copy_image_to_buffer;
+    expect(recovery_copies == 2, "each stable, sampled target is captured once");
+
+    run({SetRenderTargets{{changed}, 0, {}}, ClearColor{0, {0, 0, 1, 1}, 0xF}});
+    finish();
+    present(kWindow);
+    const bool was_throwing = qilin::host::throw_lost(true);
+    qilin::host::lose_next_submit(VK_ERROR_DEVICE_LOST);
+    bool lost = false;
+    try {
+        pump();
+    } catch (const qilin::host::DeviceLost& error) {
+        lost = error.result == VK_ERROR_DEVICE_LOST;
+    }
+    qilin::host::throw_lost(was_throwing);
+    expect(lost, "GPU-only snapshots: the device was lost");
+    detach(true);
+    display.renew_device();
+    attach(display);
+    run({stable_sample, changed_sample});
+    present(kWindow);
+    finish();
+    const auto snapshot_picture = display.read_back();
+    expect(is(snapshot_picture, 7, 7, 0, 255, 0), "a stable GPU-only target is restored from the completed snapshot");
+    expect(is(snapshot_picture, 23, 7, 0, 0, 0), "rewriting a target invalidates the previous snapshot");
+    for (TextureId snapshot_id : {stable, changed, kWindow}) destroy_texture(snapshot_id);
+    finish();
+    detach();
     if (failures) {
         std::printf("render_test: %d failed\n", failures);
         return 1;

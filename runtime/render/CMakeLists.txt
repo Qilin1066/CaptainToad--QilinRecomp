@@ -16,7 +16,7 @@ add_custom_command(OUTPUT ${TOAD_PIPELINE_MANIFEST_CPP}
 add_library(toad_render STATIC src/renderer.cpp src/draw.cpp src/debug.cpp src/pipeline.cpp src/texture_data.cpp
             src/pipeline_cache.cpp src/pipeline_async.cpp src/pipeline_key.cpp src/pipeline_prebuild.cpp
             src/dynamic_state.cpp src/timing.cpp src/memstats.cpp src/memory_pool.cpp src/memory_ahead.cpp src/scene_motion.cpp src/spirv_patch.cpp src/cover.cpp src/row_crew.cpp
-            src/texture_ahead.cpp src/kept_buffers.cpp src/recorder.cpp
+            src/texture_ahead.cpp src/kept_buffers.cpp src/recorder.cpp src/target_recovery.cpp
             ${TOAD_PIPELINE_MANIFEST_CPP})
 target_include_directories(toad_render PUBLIC include ${PROJECT_SOURCE_DIR}/runtime/include
     PRIVATE src ${PROJECT_SOURCE_DIR}/host/src)

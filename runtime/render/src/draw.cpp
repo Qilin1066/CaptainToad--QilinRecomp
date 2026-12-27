@@ -1195,7 +1195,15 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses) {
             continue;
         }
         u.view_handle = sample_view(*t, u);
-        if (u.storage) t->drawn = true, mark_written(u.id, *t), stores_pending_ = true;
+        if (u.view_handle) {
+            if (u.storage) {
+                note_target_write(*t);
+                if (!u.view.base_level) mark_written(u.id, *t);
+                stores_pending_ = true;
+            } else if (t->drawn && !t->desc.window) {
+                t->recovery_read_present = presents_seen_ + 1;
+            }
+        }
         u.layout = want;
     }
     // (A pass ended for another texture, after the depth was found to be read in place, forgot that.)
@@ -2152,7 +2160,7 @@ void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) 
     const HostFormat format = host_format(at.nvn_format);
     const Numeric numeric = at.format == format.vk ? format.numeric : Numeric::float_;
     barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
-    t->drawn = true;
+    note_target_write(*t);
     if (!at.level && !at.layer) mark_written(targets_.colors[index], *t);
     trace_event("masked clear", targets_.colors[index]);
     draw_clear(at.view, at.format, img.samples, numeric, {at.width, at.height}, rect, rgba, mask);
@@ -2174,7 +2182,7 @@ void Replayer::masked_stencil_clear(uint32_t value, uint32_t mask) {
         pipeline = clear_pipeline_for(gpu_, clear_layout_, clear_vs_, clear_fs_[0], format, kStencilClear, t->gpu.samples, store_->cache());
     if (!pipeline) return;
     barrier(t->gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
-    t->drawn = true;
+    note_target_write(*t);
     auto stencil = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
     stencil.imageView = at.view;
     stencil.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
@@ -2271,7 +2279,7 @@ void Replayer::clear_texture(const ClearTexture& c) {
     const bool whole = x0 == 0 && y0 == 0 && x1 == lw && y1 == lh && (c.mask & 0xF) == 0xF;
     const auto wrote = [&] {
         ++stats_[kClears];
-        t->drawn = true;
+        note_target_write(*t);
         if (!c.level && !c.layer) mark_written(c.texture, *t);
         trace_event("clear texture", c.texture);
     };

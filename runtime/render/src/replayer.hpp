@@ -193,6 +193,12 @@ constexpr VkBufferUsageFlags kUploadUsage =
     VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
     VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
 
+struct RecoveryImage {
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkExtent3D extent{};
+    std::vector<uint8_t> bytes;
+};
+
 struct Texture {
     TextureDesc desc;
     HostFormat format;
@@ -203,6 +209,9 @@ struct Texture {
     bool drawn = false;       // the GPU wrote it (target, copy destination, storage image): newer than guest memory
     bool readback_queued = false;
     bool readback_complete = false;  // the base image has a completed GPU copy in guest memory
+    RecoveryImage recovery;
+    uint64_t recovery_write = 0;        // command buffer that last wrote the contents
+    uint64_t recovery_write_present = 0, recovery_read_present = 0;
     uint64_t made = 0;        // which CreateWork it is of (Replayer::textures_epoch_ then)
     uint64_t copied_from = 0;  // of a feedback copy: the image (GpuImage::serial) it holds the levels of
     uint64_t draws = 0;       // TOAD_RENDER_TRACE: draws into it since it was last presented
@@ -477,6 +486,14 @@ struct Frame {
         uint32_t stride;           // pitch linear: bytes per row in guest memory; 0: block linear
     };
     std::vector<TargetBack> target_backs;
+    struct RecoveryBack {
+        TextureId id = 0;
+        uint64_t made = 0, write = 0;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        VkExtent3D extent{};
+        size_t size = 0;
+        PoolBuffer buffer;
+    } recovery_back;
     // Buffer texture views by immutable upload address, size and format. Destroyed before reusing uploads.
     std::map<std::tuple<uintptr_t, uint64_t, VkFormat>, VkBufferView> buffer_views;
 };
@@ -584,6 +601,10 @@ private:
     void submit_frame(uint64_t ticket);
     void mark_written(TextureId id, Texture& t);  // a CPU-visible texture to copy back at the frame's end
     void copy_back_targets();
+    void note_target_write(Texture& t);
+    void copy_recovery_target(TextureId presented);
+    void complete_recovery_copy(Frame& f);
+    bool restore_recovery_image(Texture& t);
     void reap(Frame& f);
     void reap_finished(bool wait);
     void wait_fence(Frame& f);  // dies once the GPU has stopped (a hang the driver didn't report)
