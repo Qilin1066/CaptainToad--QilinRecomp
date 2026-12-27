@@ -1592,7 +1592,7 @@ void Display::Impl::drop_device(bool lost) {
     if (g_metal_view) SDL_Metal_DestroyView(g_metal_view);
     g_metal_view = nullptr;
 #endif
-    if (lost) lost_instance = std::exchange(gpu.instance, VK_NULL_HANDLE);
+    if (lost && gpu.instance) lost_instance = std::exchange(gpu.instance, VK_NULL_HANDLE);  // (kept at a second call: wait_for_card's was the first)
     gpu.destroy();
     // What make_device() makes anew, and what was shown with it.
     for (VkShaderModule* m : {&vert, &fragments[0], &fragments[1]}) *m = VK_NULL_HANDLE;
@@ -3042,6 +3042,34 @@ Display::PresentStats Display::take_present_stats() {
 }
 const FrameTimes& Display::frame_times() const { return impl_->times; }
 void Display::break_frame_interval() { impl_->counting = false; }
+
+Display::CardWait Display::wait_for_card(const std::function<bool(unsigned none_yet)>& step) {
+    using clock = std::chrono::steady_clock;
+    Impl& d = *impl_;
+    d.drop_device(true);
+    const std::string title = d.window ? SDL_GetWindowTitle(d.window) : "";
+    const auto from = clock::now();
+    auto look = from;
+    CardWait end = CardWait::Back;
+    for (unsigned none = 0;;) {
+        if (!poll() || !step(none)) {
+            end = CardWait::Closed;
+            break;
+        }
+        if (clock::now() >= look) {
+            if (Gpu::card_there()) break;
+            if (++none == 1 && d.window) SDL_SetWindowTitle(d.window, (title + " (waiting for the graphics driver)").c_str());
+            if (!d.window && clock::now() - from > std::chrono::seconds(90)) {
+                end = CardWait::None;
+                break;
+            }
+            look = clock::now() + std::chrono::milliseconds(500);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (d.window) SDL_SetWindowTitle(d.window, title.c_str());
+    return end;
+}
 
 void Display::renew_device() {
     Impl& d = *impl_;

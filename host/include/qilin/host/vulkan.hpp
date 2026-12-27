@@ -205,6 +205,10 @@ struct Gpu {
     static bool overlays_left_out();
     // Whether a layer's name is one of those (any case).
     static bool overlay_layer(const std::string& name);
+    // Whether a graphics card with Vulkan 1.3 is there just now (a driver being updated is away for a while; the
+    // processor's own renderer counts only where the game drew with it). For after a lost device.
+    // QILIN_TEST_NO_CARD=<n> (tests): the first n answers are no.
+    static bool card_there();
     // Tests: create refuses this many devices as if their driver couldn't start.
     static void refuse_devices_for_test(unsigned count);
 

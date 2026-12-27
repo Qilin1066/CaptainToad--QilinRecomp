@@ -929,11 +929,12 @@ void host_loop(const HostOptions& options) {
 #endif
 #endif
     std::optional<qilin::host::DeviceLost> lost_while_held;  // the graphics device lost during the step below
+    bool card_away = false;  // draw_again waits for a card: there is nothing to draw with
     if (!o.headless && !replaying) {
         // The game goes on while its window is moved or resized (Windows keeps the poll below for as long).
         display.set_live_resize([&] {
             // (Called from inside the system's own window handling, which nothing may be thrown through.)
-            if (lost_while_held) return;
+            if (lost_while_held || card_away) return;
 #if TOAD_HID
             // Nothing reads the controls meanwhile: what was held when the window was taken stayed held, and Toad ran on.
             pads.let_go();
@@ -998,14 +999,16 @@ void host_loop(const HostOptions& options) {
     // textures come from its own memory again; a picture it had drawn once to keep is black until it draws it anew. Lost
     // three times in two minutes, or no device to be had: the program ends with the reason, as it did at the first.
     std::vector<std::chrono::steady_clock::time_point> losses;
+    // While no card is there (the driver being updated) the window waits for one, and can be closed: false then.
     const auto draw_again = [&](const qilin::host::DeviceLost& lost) {
         qilin::host::throw_lost(false);  // (one more while this one is cleared ends the program)
         // (A driver that hangs may never come back from what follows: then the program ends with the reason too.)
-        const LongestWait longest(90, qilin::host::describe(lost));
+        std::optional<LongestWait> longest(std::in_place, 90, qilin::host::describe(lost));
         const auto began = std::chrono::steady_clock::now();
         std::erase_if(losses, [began](auto t) { return began - t > std::chrono::minutes(2); });
         losses.push_back(began);
         const bool stopped = lost.result == VK_ERROR_DEVICE_LOST;
+        bool waiting_told = false;
         if (stopped) log("host: %s: the graphics driver stopped or reset the GPU (%zu in the last two minutes)", lost.call, losses.size());
         else log("host: %s: the picture is begun anew (%zu in the last two minutes)", qilin::host::describe(lost).c_str(), losses.size());
         if (losses.size() >= 3) qilin::host::die_of(lost);
@@ -1035,6 +1038,21 @@ void host_loop(const HostOptions& options) {
         }
 #endif
         std::this_thread::sleep_for(std::chrono::milliseconds(losses.size() * 500));  // (a driver starting again needs a moment)
+        if (stopped) {
+            longest.reset();  // (a wait the player sees and can end)
+            card_away = true;
+            const auto waited = display.wait_for_card([&](unsigned none_yet) {
+                if (none_yet == 1 && !std::exchange(waiting_told, true)) log("host: no graphics card can be drawn with just now: the game waits until one can"), flush_log();
+                return !qilin::host::quit_requested(&end_soon);
+            });
+            card_away = false;
+            if (waited == qilin::host::Display::CardWait::Closed) {
+                log("host: closed, or asked to end, while waiting for the graphics driver");
+                return false;
+            }
+            if (waited == qilin::host::Display::CardWait::None) log("host: no graphics card in 90 seconds");
+            longest.emplace(90, qilin::host::describe(lost));
+        }
         display.renew_device();
 #if TOAD_POST
         post_passes = std::make_unique<post::Post>(display.gpu());
@@ -1066,6 +1084,7 @@ void host_loop(const HostOptions& options) {
 #endif
         log("host: drawing again on %s after the lost device, %.1f s later", display.gpu().name.c_str(),
             std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
+        return true;
     };
     // (Tests.) TOAD_TEST_DEVICE_LOST=<pictures>: once that many were shown, the driver answers as if the device were lost.
     auto lose_at = qilin::rt::env_integer<uint64_t>("TOAD_TEST_DEVICE_LOST");
@@ -1340,9 +1359,9 @@ void host_loop(const HostOptions& options) {
         if (replay::finished()) break;
 #endif
         } catch (const qilin::host::DeviceLost& lost) {
-            draw_again(lost);
+            if (!draw_again(lost)) break;
         } catch (const std::bad_alloc&) {
-            draw_again(kNoMemory);
+            if (!draw_again(kNoMemory)) break;
         }
         qilin::host::throw_lost(false);  // (only around what draws: elsewhere a lost device ends the program, with the reason)
     }

@@ -532,6 +532,52 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     return g;
 }
 
+bool Gpu::card_there() {
+    static int refused = [] {
+        const char* const n = std::getenv("QILIN_TEST_NO_CARD");
+        return n ? std::atoi(n) : 0;
+    }();
+    if (refused > 0) return --refused, false;
+#if defined(QILIN_IOS)
+    volkInitializeCustom(moltenvk_loader());
+#else
+    if (volkInitialize() != VK_SUCCESS) return false;
+#endif
+    if (volkGetInstanceVersion() < VK_API_VERSION_1_3) return false;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &app;
+#if defined(__APPLE__) || defined(QILIN_IOS)
+    std::vector<VkExtensionProperties> offered;
+    if (detail::enumerate(offered, [](uint32_t* count, VkExtensionProperties* entries) {
+            return vkEnumerateInstanceExtensionProperties(nullptr, count, entries);
+        }) != VK_SUCCESS) return false;
+    const char* const portability = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+    if (has_extension(offered, portability)) {
+        ici.enabledExtensionCount = 1, ici.ppEnabledExtensionNames = &portability;
+        ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
+#endif
+    VkInstance instance = VK_NULL_HANDLE;
+    if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS) return false;
+    const auto get = [&](const char* name) { return vkGetInstanceProcAddr(instance, name); };
+    const auto list = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get("vkEnumeratePhysicalDevices"));
+    const auto ask = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(get("vkGetPhysicalDeviceProperties"));
+    const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(get("vkDestroyInstance"));
+    bool there = false;
+    std::vector<VkPhysicalDevice> devices;
+    if (list && ask && detail::enumerate(devices, [&](uint32_t* n, VkPhysicalDevice* entries) { return list(instance, n, entries); }) == VK_SUCCESS)
+        for (const VkPhysicalDevice d : devices) {
+            VkPhysicalDeviceProperties p;
+            ask(d, &p);
+            there = there || (p.apiVersion >= VK_API_VERSION_1_3 &&
+                              (p.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU || g_software.load(std::memory_order_relaxed)));
+        }
+    if (destroy) destroy(instance, nullptr);
+    return there;
+}
+
 namespace {
 VkResult open_device(Gpu& g, const std::vector<VkExtensionProperties>& selected_extensions, bool want_swapchain, bool surface_maintenance) {
     vkGetPhysicalDeviceMemoryProperties(g.physical, &g.memory);

@@ -248,6 +248,12 @@ public:
     // controllers and the input stay. Everything made on gpu() must have been destroyed before; gpu() is then the new
     // one. Ends the program with the reason where there is no device to be had.
     void renew_device();
+    // Before renew_device, where the driver may be away for longer (being updated): lets go of the lost device and waits
+    // until a card can be drawn with again. The window stays, answers, and can be closed. `step` is run some hundred times
+    // a second, with how often no card was there yet, and ends the wait by giving false. Without a window, which nobody
+    // could close, 90 seconds at most.
+    enum class CardWait { Back, Closed, None };
+    CardWait wait_for_card(const std::function<bool(unsigned none_yet)>& step);
     // Headless: the last frame presented, as RGBA8 at the target's size.
     std::vector<uint8_t> read_back();
     const std::string& device_name() const;
