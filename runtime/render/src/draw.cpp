@@ -1999,8 +1999,10 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         vb_size[vb_count] = sl.size;
         ++vb_count;
     };
-    for (uint32_t s = 0; s < 16; ++s) {
-        if (!(streams >> s & 1)) continue;
+    const uint64_t vertices = indices ? 0 : uint64_t(first) + count;
+    const uint64_t instance_end = uint64_t(first_instance) + instances;
+    for (uint32_t remaining = streams & 0xFFFFu; remaining; remaining &= remaining - 1) {
+        const auto s = uint32_t(std::countr_zero(remaining));
         const DrawState::Buffer& b = draw_.vertex_buffers[s];
         const VkDeviceSize stride = s < draw_.streams.size() ? draw_.streams[s].stride : 0;
         const uint32_t divisor = s < draw_.streams.size() ? draw_.streams[s].divisor : 0;
@@ -2008,11 +2010,12 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         if (recorder_ && b.memory && b.size) [[unlikely]] reads_guest(b.memory, b.size);
         // What the draw fetches of it (an indexed one: not known), where the game gave less: more than any stream holds
         // comes from a draw count that is no count.
-        const uint64_t fetched = divisor ? uint64_t(first_instance) + instances : indices ? 0 : uint64_t(first) + count;
-        const bool sane = fetched <= kMostFetched / std::max<VkDeviceSize>(stride, 1);
+        const uint64_t fetched = divisor ? instance_end : vertices;
+        // Check the count first, so multiplying by the 32-bit stride cannot overflow.
+        const bool sane = fetched <= kMostFetched && fetched * std::max<VkDeviceSize>(stride, 1) <= kMostFetched;
         if (b.memory && b.size && divisor > 1 && stride && sane) {
             // Per n instances: the stream repeated, element first_instance + i / n at first_instance + i.
-            const uint64_t have = b.size / stride, total = uint64_t(first_instance) + instances;
+            const uint64_t have = b.size / stride, total = instance_end;
             sl = upload_memory(total * stride, 16);
             for (uint64_t i = 0; i < total; ++i) {
                 const uint64_t from = i < first_instance ? i : first_instance + (i - first_instance) / divisor;
