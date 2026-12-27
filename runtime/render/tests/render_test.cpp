@@ -426,6 +426,7 @@ struct Driver {
     uint32_t closed = 0, open = 0;  // colour images made: of two formats at most and not for shaders to write, or of any
     uint32_t barriers = 0, passes = 0;
     int refuse_memory = 0, refuse_views = 0, refuse_samplers = 0;  // the next so many calls: out of memory
+    int unsupported_views = 0;
 } driver;
 
 VKAPI_ATTR VkResult VKAPI_CALL watched_image(VkDevice device, const VkImageCreateInfo* info, const VkAllocationCallbacks* a, VkImage* out) {
@@ -440,6 +441,7 @@ VKAPI_ATTR VkResult VKAPI_CALL watched_memory(VkDevice device, const VkMemoryAll
     return driver.allocate(device, info, a, out);
 }
 VKAPI_ATTR VkResult VKAPI_CALL watched_view(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* a, VkImageView* out) {
+    if (driver.unsupported_views > 0) return --driver.unsupported_views, VK_ERROR_FORMAT_NOT_SUPPORTED;
     if (driver.refuse_views > 0) return --driver.refuse_views, VK_ERROR_OUT_OF_HOST_MEMORY;
     return driver.create_view(device, info, a, out);
 }
@@ -1845,11 +1847,48 @@ int main() {
         expect(texel(vis_tiled, 0, 255, 0, 255) && texel(vis_tiled, 512 + gob_bits(76 - 64, 3), 255, 0, 255),
                "CPU-visible block-linear target: drawn texels vis_tiled into its memory");
 
+        run({SetRenderTargets{{kVisiblePitch}, 0}, SetScissor{whole()}, ClearColor{0, {1, 0, 0, 1}, 0xF}});
+        present(kWindow);
+        const bool was_throwing = qilin::host::throw_lost(true);
+        qilin::host::lose_next_submit(VK_ERROR_DEVICE_LOST);
+        bool lost = false;
+        try {
+            pump();
+        } catch (const qilin::host::DeviceLost& error) {
+            lost = error.result == VK_ERROR_DEVICE_LOST;
+        }
+        qilin::host::throw_lost(was_throwing);
+        expect(lost, "CPU-visible targets: the newer write is interrupted by device loss");
+        detach(true);
+        filtered = presented();
+        display.renew_device();
+        attach(display);
+        run({CopyTexture{kVisiblePitch, kWindow, 0, 0, {0, 0, 8, 8}, {0, 0, 8, 8}},
+             CopyTexture{kVisibleTiled, kWindow, 0, 0, {0, 0, 20, 4}, {16, 0, 20, 4}}});
+        present(kWindow);
+        finish();
+        const auto restored = display.read_back();
+        expect(is(restored, 7, 7, 0, 255, 0) && is(restored, 35, 3, 255, 0, 255),
+               "device recovery restores the last completed pitched and block-linear readbacks");
+        // The later destruction check expects this earlier render target to have a live image.
+        run({SetRenderTargets{{kTarget}, 0, {}}, ClearColor{0, {0, 0, 0, 1}, 0xF}});
+
         std::fill(vis_pitch.begin(), vis_pitch.end(), uint8_t{0x6b});
         run({CopyTexture{0, kVisiblePitch, 0, 0, whole(), whole()}});
         finish();
         expect(std::ranges::all_of(vis_pitch, [](uint8_t byte) { return byte == 0x6b; }),
                "a dropped texture copy does not overwrite guest-visible memory");
+
+        watch_driver(true);
+        driver.unsupported_views = 1;
+        ClearTexture dropped;
+        dropped.texture = kVisiblePitch;
+        dropped.rect = {0, 0, 1, 1};
+        run({dropped});
+        finish();
+        watch_driver(false);
+        expect(!driver.unsupported_views && std::ranges::all_of(vis_pitch, [](uint8_t byte) { return byte == 0x6b; }),
+               "a partial clear without an attachment view does not publish a readback");
 
         std::vector<uint8_t> replacement(vis_pitch.size(), 0x72);
         run({SetRenderTargets{{kVisiblePitch}, 0}, SetScissor{whole()}, ClearColor{0, {1, 0, 0, 1}, 0xF}});
@@ -1869,6 +1908,12 @@ int main() {
         finish();
         expect(std::ranges::all_of(replacement, [](uint8_t byte) { return byte == 0x72; }),
                "clearing a lower mip leaves the base image's guest backing alone");
+        SetRenderTargets lower_mip{{kVisiblePitch}, 0, {}};
+        lower_mip.views[0].level = 1;
+        run({lower_mip, SetScissor{whole()}, ClearColor{0, {0, 1, 0, 1}, 0xF}, ClearColor{0, {1, 0, 0, 1}, 1}});
+        finish();
+        expect(std::ranges::all_of(replacement, [](uint8_t byte) { return byte == 0x72; }),
+               "rendering or masking a clear on a lower attachment mip does not read back level zero");
         destroy_texture(kVisiblePitch);
         destroy_texture(kVisibleTiled);
     }

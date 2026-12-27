@@ -202,6 +202,7 @@ struct Texture {
     bool image_unsupported = false;
     bool drawn = false;       // the GPU wrote it (target, copy destination, storage image): newer than guest memory
     bool readback_queued = false;
+    bool readback_complete = false;  // the base image has a completed GPU copy in guest memory
     uint64_t made = 0;        // which CreateWork it is of (Replayer::textures_epoch_ then)
     uint64_t copied_from = 0;  // of a feedback copy: the image (GpuImage::serial) it holds the levels of
     uint64_t draws = 0;       // TOAD_RENDER_TRACE: draws into it since it was last presented
@@ -757,6 +758,7 @@ private:
         uint32_t width = 0, height = 0;
         VkFormat format = VK_FORMAT_UNDEFINED;
         uint32_t nvn_format = 0;
+        uint32_t level = 0, layer = 0;
     };
     TargetExtent target_view(Texture& texture, TargetView where);  // what a pass draws into (renderer.cpp)
     // The clear triangle over `rect` of one attachment view, only `mask`'s channels written.

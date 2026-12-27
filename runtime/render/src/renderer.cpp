@@ -362,10 +362,13 @@ Replayer::~Replayer() {
     for (auto& [id, t] : textures()) {
         destroy_image(t.gpu);
         destroy_image(t.ahead);
-        t.readback_queued = t.drawn = false;
-        // Made again, from guest memory, after the next attach: as in CreateWork. (Not by `uploadable`: one that nothing
-        // has drawn with yet doesn't know that.)
-        t.dirty = t.desc.memory && !t.desc.render_target && !t.desc.window;
+        t.readback_queued = false;
+        if (!lost_) t.readback_complete = false;
+        // A completed readback can restore the whole image of a single-level target. Pending writes from the lost device
+        // were dropped above, so guest memory still holds the last completed copy.
+        const bool restore = t.readback_complete && t.desc.levels == 1 && !t.desc.window;
+        t.drawn = restore;
+        t.dirty = t.desc.memory && !t.desc.window && (!t.desc.render_target || restore);
         t.image_unsupported = false;
     }
     for (GpuImage& img : shown_) destroy_image(img);
@@ -631,8 +634,9 @@ void Replayer::reap(Frame& f) {
             std::memcpy(b.guest, b.data, size_t(row * b.surface.height));
         else if (b.stride)
             for (uint32_t y = 0; y < b.surface.height; ++y) std::memcpy(b.guest + uint64_t(y) * b.stride, b.data + y * row, row);
-        else
-            nx::gpu::swizzle({b.data, size_t(row * b.surface.height)}, {b.guest, size_t(b.guest_size)}, b.surface);
+        else if (!nx::gpu::swizzle({b.data, size_t(row * b.surface.height)}, {b.guest, size_t(b.guest_size)}, b.surface))
+            continue;
+        it->second.readback_complete = true;
     }
     f.target_backs.clear();
     for (const auto& entry : f.buffer_views) vkDestroyBufferView(gpu_.device, entry.second, nullptr);
@@ -1911,14 +1915,14 @@ Replayer::TargetExtent Replayer::target_view(Texture& texture, TargetView where)
             !texture.format.decode && (optimal_features(gpu_, view_format.vk) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
             if (!shows(img, view_format.vk, false)) open_image(texture);  // (img: the new one)
             if (const VkImageView view = level_view(img, where.level, where.layer, view_format.vk))
-                return {view, width, height, view_format.vk, where.nvn_format};
+                return {view, width, height, view_format.vk, where.nvn_format, where.level, where.layer};
         }
     }
 
     const VkImageView view = img.type != VK_IMAGE_TYPE_3D && !where.level && !where.layer
                                  ? img.view
                                  : level_view(img, where.level, where.layer);
-    return {view, width, height, img.format, base_nvn};
+    return {view, width, height, img.format, base_nvn, where.level, where.layer};
 }
 
 // A pass on the current render targets, every attachment loaded (or cleared) and stored, over the area they all cover.
@@ -1970,14 +1974,14 @@ bool Replayer::begin_pass() {
         if (!at.view) continue;
         const uint32_t changed = t->gpu.changed_levels;
         forget_early(*t);
-        if (split && targets_.colors[k] == split && !t->gpu.held.aspects) pass_extents_[k] = {at.width, at.height}, split_levels(t->gpu, targets_.views[k].level);
+        if (split && targets_.colors[k] == split && !t->gpu.held.aspects) pass_extents_[k] = {at.width, at.height}, split_levels(t->gpu, at.level);
         else if (!take(k, t->gpu, at)) {
             if (k == local && (t->gpu.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) pass_local_ = local;
             queue_barrier(t->gpu, pass_local_ == k ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
         }
-        t->gpu.changed_levels = changed | 1u << std::min(targets_.views[k].level, 31u);
+        t->gpu.changed_levels = changed | 1u << std::min(at.level, 31u);
         t->drawn = true;
-        mark_written(targets_.colors[k], *t);
+        if (!at.level && !at.layer) mark_written(targets_.colors[k], *t);
         ca.imageView = at.view;
         ca.imageLayout = pass_local_ == k ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
         ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;

@@ -2153,7 +2153,7 @@ void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) 
     const Numeric numeric = at.format == format.vk ? format.numeric : Numeric::float_;
     barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
     t->drawn = true;
-    mark_written(targets_.colors[index], *t);
+    if (!at.level && !at.layer) mark_written(targets_.colors[index], *t);
     trace_event("masked clear", targets_.colors[index]);
     draw_clear(at.view, at.format, img.samples, numeric, {at.width, at.height}, rect, rgba, mask);
 }
@@ -2269,16 +2269,19 @@ void Replayer::clear_texture(const ClearTexture& c) {
     if (x1 <= x0 || y1 <= y0) return;
     const uint32_t layers = std::min(c.layers, img.layers - c.layer);
     const bool whole = x0 == 0 && y0 == 0 && x1 == lw && y1 == lh && (c.mask & 0xF) == 0xF;
-    ++stats_[kClears];
-    t->drawn = true;
-    if (c.level == 0 && c.layer == 0) mark_written(c.texture, *t);
-    trace_event("clear texture", c.texture);
+    const auto wrote = [&] {
+        ++stats_[kClears];
+        t->drawn = true;
+        if (!c.level && !c.layer) mark_written(c.texture, *t);
+        trace_event("clear texture", c.texture);
+    };
     if (whole) {
         VkClearColorValue v;
         std::memcpy(v.uint32, c.value, sizeof c.value);  // (the image's numeric type reads the words)
         barrier(img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, c.level, 1, c.layer, layers};
         vkCmdClearColorImage(cur_->cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &range);
+        wrote();
         return;
     }
     if (!(img.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || img.type != VK_IMAGE_TYPE_2D) {
@@ -2294,9 +2297,14 @@ void Replayer::clear_texture(const ClearTexture& c) {
     const Numeric numeric = img.format == t->format.vk ? t->format.numeric : Numeric::float_;
     const VkRect2D rect{{int32_t(x0), int32_t(y0)}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
     barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
-    for (uint32_t l = 0; l < layers; ++l)
-        if (const VkImageView view = level_view(img, c.level, c.layer + l))
+    bool cleared = false;
+    for (uint32_t l = 0; l < layers; ++l) {
+        if (const VkImageView view = level_view(img, c.level, c.layer + l)) {
             draw_clear(view, img.format, img.samples, numeric, {lw, lh}, rect, rgba, c.mask & 0xF);
+            cleared = true;
+        }
+    }
+    if (cleared) wrote();
 }
 
 }  // namespace nx::render::detail

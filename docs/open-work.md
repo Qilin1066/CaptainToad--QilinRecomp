@@ -4,7 +4,7 @@ Known gaps, each with what it takes. Nothing here stops the game from being play
 
 ## For players
 
-- **A lost graphics card** (a driver restarted or updated while the game runs): the game goes on with a new device, but what it draws only once (baked shadows, the colour grading) stays wrong until the next course is loaded.
+- **A lost graphics card** (a driver restarted or updated while the game runs): the game goes on with a new device and restores single-level targets with completed copies in guest memory. GPU-only images drawn once, such as baked shadows and colour grading, can stay wrong until the next course loads.
 
 ## For the code
 
