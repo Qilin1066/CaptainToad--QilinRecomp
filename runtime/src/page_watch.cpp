@@ -17,7 +17,6 @@
 #include <windows.h>
 #else
 #include <cerrno>
-#include <ctime>
 #include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -36,7 +35,7 @@ struct Page {
     std::atomic<uint32_t> writes{0};
     std::atomic<bool> closed{false};
 #if !defined(_WIN32)
-    std::atomic<uint64_t> opened{0};  // when, monotonic_ns
+    std::atomic<uint32_t> late{0};  // faults since it was opened
 #endif
 };
 std::unique_ptr<Page[]> g_pages;
@@ -77,11 +76,9 @@ bool protect(uint64_t first, uint64_t count, bool writable) {
 }
 
 #if !defined(_WIN32)
-uint64_t monotonic_ns() {  // (allowed in a signal's handler)
-    timespec t{};
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return uint64_t(t.tv_sec) * 1'000'000'000u + uint64_t(t.tv_nsec);
-}
+// How many faults an open page may still have before they are taken for something else's. Each thread can have one, from
+// before the page was opened, however late it comes to tell (no time limit: a busy computer can keep a thread waiting for long).
+constexpr uint32_t kLate = 4096;
 #endif
 
 struct Range {
@@ -113,7 +110,7 @@ void count_write(Page& p) {
     if (!p.closed.load(std::memory_order_relaxed)) return;
     p.writes.fetch_add(1, std::memory_order_relaxed);
 #if !defined(_WIN32)
-    p.opened.store(monotonic_ns(), std::memory_order_relaxed);
+    p.late.store(0, std::memory_order_relaxed);
 #endif
     p.closed.store(false, std::memory_order_release);
     g_closed.fetch_sub(1, std::memory_order_relaxed);
@@ -294,9 +291,12 @@ bool page_fault(const void* address) {
         MEMORY_BASIC_INFORMATION info{};
         return VirtualQuery(address, &info, sizeof info) && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE;
 #else
-        // The system can't be asked here: a page opened just now is taken for the first, and a fault of the other kind
-        // comes again until that is no longer so.
-        return monotonic_ns() - p->opened.load(std::memory_order_relaxed) < 100'000'000;
+        // The system can't be asked here: it is taken for the first, and a fault of the other kind comes again until there
+        // have been too many. (The count stops there: under Busy, so that no two threads pass it.)
+        const uint32_t late = p->late.load(std::memory_order_relaxed);
+        if (late >= kLate) return false;
+        p->late.store(late + 1, std::memory_order_relaxed);
+        return true;
 #endif
     }
     // Data is mostly written upwards: the pages after this one that are watched too come with it, or each would fault.

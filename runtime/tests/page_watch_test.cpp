@@ -1,5 +1,6 @@
 // qilin/rt/page_watch.hpp: every write to a watched page is seen, whoever makes it, and goes through.
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -97,6 +98,29 @@ int main() {
                "nobody watches what the system writes to meanwhile");
     }
     expect(page_watch(memory, 2 * kPage) != 0, "and afterwards again");
+
+    // Two threads write to a page at once: the first opens it, and the second's fault may be told long after, on a busy
+    // computer. It is still one of ours. A page that something else has closed isn't, however often it faults.
+    {
+        const uint64_t late = page_watch(memory, kPage);
+        bytes[3] = 1;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        expect(late && page_fault(memory + 3), "a fault told late is known");
+#if defined(_WIN32)
+        DWORD was = 0;
+        expect(VirtualProtect(memory, kPage, PAGE_READONLY, &was) != 0, "closed by something else");
+#else
+        expect(mprotect(memory, kPage, PROT_READ) == 0, "closed by something else");
+#endif
+        int told = 0;
+        while (told < 100000 && page_fault(memory + 3)) ++told;
+        expect(told < 100000, "a page closed by something else is a fault in the end");
+#if defined(_WIN32)
+        expect(VirtualProtect(memory, kPage, PAGE_READWRITE, &was) != 0, "open again");
+#else
+        expect(mprotect(memory, kPage, PROT_READ | PROT_WRITE) == 0, "open again");
+#endif
+    }
 
     // Every second page closed and open again, over a stretch the system must keep in many pieces: writes still go through.
     {

@@ -11,6 +11,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-27
+
+- Linux, Mac, Android and iPad: the game could end, rarely and on a busy device, when two of its threads wrote to the same piece of memory at the same moment and one of them was held up for more than a tenth of a second.
+
 ## [0.6.0] - 2026-12-27
 
 - The game needs less of the processor: calls inside it and into its libraries find their target sooner, and registers that are kept anyway are no longer copied. The busiest thread took about 8 % less time in a boss course.
