@@ -674,7 +674,7 @@ int main() {
         // A display lets go of its device and waits for a card, here one that isn't there at the first look; a wait can be
         // ended; and after either the same display draws on a new device.
         using qilin::host::Display;
-        const auto expect = [&](bool ok, const char* what) {
+        const auto holds = [&](bool ok, const char* what) {
             if (!ok) std::printf("vktest: the wait for a card: %s\n", what), ++failures;
         };
 #if defined(_WIN32)
@@ -682,10 +682,10 @@ int main() {
 #else
         setenv("QILIN_TEST_NO_CARD", "1", 1);
 #endif
-        Display::Options o;
-        o.headless = true;
-        o.width = 64, o.height = 36;
-        Display w(o);
+        Display::Options tiny;
+        tiny.headless = true;
+        tiny.width = 64, tiny.height = 36;
+        Display w(tiny);
         const uint8_t white[4] = {255, 255, 255, 255};
         const auto draws = [&] {
             w.present(1, 1, white, 16.0f / 9.0f, 1);
@@ -697,12 +697,12 @@ int main() {
             ++steps, missing = std::max(missing, none_yet);
             return true;
         });
-        expect(end == Display::CardWait::Back && missing == 1 && steps > 5, "it goes on once there is one, having asked again");
+        holds(end == Display::CardWait::Back && missing == 1 && steps > 5, "it goes on once there is one, having asked again");
         w.renew_device();
-        expect(draws(), "a picture on the new device");
-        expect(w.wait_for_card([](unsigned) { return false; }) == Display::CardWait::Closed, "it ends when it is told to");
+        holds(draws(), "a picture on the new device");
+        holds(w.wait_for_card([](unsigned) { return false; }) == Display::CardWait::Closed, "it ends when it is told to");
         w.renew_device();
-        expect(draws(), "and a picture after that");
+        holds(draws(), "and a picture after that");
     }
     {
         // An image no memory can hold is refused, and one that fits is made.
