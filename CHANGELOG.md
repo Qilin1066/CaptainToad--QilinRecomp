@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-27
+
 - The game needs less of the processor: calls inside it and into its libraries find their target sooner, and registers that are kept anyway are no longer copied. The busiest thread took about 8 % less time in a boss course.
 - The graphics card has 3 to 17 % less to do for the same picture (measured in four courses on a GTX 1080 Ti).
 - What the draws read most often lies in the graphics card's own memory now: another 10 to 14 % less for it to do at 720p (the same four courses and card), and 11 % with FSR 3.
