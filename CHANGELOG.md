@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- The common PNG texture formats use the shared decoder, and PNG files work in long Windows paths.
+
 - After a graphics driver update or crash while you play, the game waits until the card can be used again instead of ending with an error, and its window can be closed meanwhile.
 
 ## [0.6.1] - 2026-12-27

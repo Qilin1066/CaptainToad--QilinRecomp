@@ -59,6 +59,26 @@ int main() {
         check(!load_png(file, width, height, pixels, error) && width == 3 && height == 2 &&
                   pixels == std::vector<uint8_t>(opaque.begin(), opaque.end()), "a truncated header leaves the previous image intact");
     }
+#if defined(_WIN32)
+    {
+        const auto deep = folder / std::wstring(180, L'a') / std::wstring(180, L'b');
+        auto native_dir = deep;
+        native_dir.make_preferred();
+        const fs::path extended(L"\\\\?\\" + native_dir.native());
+        const auto image = deep / fs::path(u8"long-\u4fdd\u5b58.png");
+        std::error_code setup;
+        fs::create_directories(extended, setup);
+        const std::vector<uint8_t> sample{17, 34, 51, 127};
+        std::vector<uint8_t> came;
+        std::string why;
+        uint32_t w = 0, h = 0;
+        const bool roundtrip = !setup && save_png(image, 1, 1, sample.data(), why) &&
+            load_png(image, w, h, came, why) && w == 1 && h == 1 && came == sample;
+        if (!roundtrip) std::fprintf(stderr, "long PNG: %s\n", why.c_str());
+        check(roundtrip, "PNG round trip past the Windows path limit");
+        fs::remove_all(extended.parent_path(), setup);
+    }
+#endif
     std::error_code ignored;
     fs::remove(file, ignored);
     fs::remove(folder, ignored);

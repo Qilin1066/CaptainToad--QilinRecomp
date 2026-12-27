@@ -2,6 +2,7 @@
 #include "qilin/host/image.hpp"
 #include "qilin/host/capture.hpp"
 #include "qilin/rt/file.hpp"
+#include "png_read.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -23,6 +24,21 @@ std::string utf8(const std::filesystem::path& p) {
 }
 
 constexpr uint32_t kLargest = 16384;
+
+std::filesystem::path png_path(const std::filesystem::path& file) {
+#if defined(_WIN32)
+    const auto& name = file.native();
+    if (name.starts_with(L"\\\\?\\") || name.starts_with(L"\\\\.\\")) return file;
+    std::error_code ec;
+    auto absolute = std::filesystem::absolute(file, ec).lexically_normal().make_preferred();
+    if (ec || absolute.native().size() < 248) return file;
+    const auto& full = absolute.native();
+    if (full.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + full.substr(2);
+    return L"\\\\?\\" + full;
+#else
+    return file;
+#endif
+}
 
 bool valid_size(uint32_t width, uint32_t height) {
     return width != 0 && height != 0 && width <= kLargest && height <= kLargest;
@@ -53,7 +69,7 @@ bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height
                                            const_cast<uint8_t*>(rgba.data()), static_cast<int>(width * 4)), SDL_DestroySurface);
     if (!s) return error = SDL_GetError(), false;
     error.clear();
-    const bool ok = replace_capture(file, [&](std::FILE* staged) {
+    const bool ok = replace_capture(png_path(file), [&](std::FILE* staged) {
         SDL_IOStreamInterface writer;
         SDL_INIT_INTERFACE(&writer);
         writer.write = write_staged_png;
@@ -66,28 +82,57 @@ bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height
     return ok;
 }
 
-bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba, std::string& error) {
-    if (!rt::valid_file_path(file)) return error = "invalid PNG path", false;
+bool load_png(const std::filesystem::path& path, uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba, std::string& error) {
+    if (!rt::valid_file_path(path)) return error = "Invalid PNG path", false;
+    const auto file = png_path(path);
     std::error_code file_error;
     if (!std::filesystem::is_regular_file(file, file_error))
         return error = "Cannot read PNG file: " + utf8(file), false;
-    const std::unique_ptr<SDL_IOStream, decltype(&SDL_CloseIO)> stream(SDL_IOFromFile(utf8(file).c_str(), "rb"), SDL_CloseIO);
-    if (!stream) return error = SDL_GetError(), false;
-    const auto size = SDL_GetIOSize(stream.get());
-    if (size < 33) return error = "incomplete PNG header", false;
-    uint8_t header[24];
+    const auto close_file = [](std::FILE* stream) { std::fclose(stream); };
+    const std::unique_ptr<std::FILE, decltype(close_file)> input(rt::open_file(file, "rb"), close_file);
+    if (!input) return error = "Cannot open PNG file: " + utf8(file), false;
+    // The whole file in one go (a stream of small reads and seeks took a system call each).
+    std::vector<uint8_t> bytes;
+    size_t size = 0;
+    try {
+        const int64_t there = rt::seek_file(input.get(), 0, SEEK_END) ? rt::tell_file(input.get()) : -1;
+        if (there < 24 || !rt::seek_file(input.get(), 0, SEEK_SET)) return error = "invalid PNG file", false;
+        if (there > std::numeric_limits<int32_t>::max()) return error = "a PNG file of more than 2 GB", false;
+        size = static_cast<size_t>(there);
+        bytes.resize(size + kPngPadding);
+    } catch (const std::bad_alloc&) {
+        return error = "no memory for the PNG file", false;
+    }
+    if (std::fread(bytes.data(), 1, size, input.get()) != size) return error = "Could not read PNG data", false;
+    const uint8_t* const header = bytes.data();
     constexpr uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
-    if (SDL_ReadIO(stream.get(), header, sizeof header) != sizeof header || std::memcmp(header, signature, sizeof signature))
-        return error = "invalid PNG header", false;
+    if (std::memcmp(header, signature, sizeof signature) != 0) return error = "invalid PNG header", false;
     const auto be32 = [&](size_t i) {
         return uint32_t{header[i]} << 24 | uint32_t{header[i + 1]} << 16 | uint32_t{header[i + 2]} << 8 | header[i + 3];
     };
     const auto w = be32(16), h = be32(20);
-    if (!valid_size(w, h)) return error = "an empty or too large picture", false;
+    if (!w || !h || w > kLargest || h > kLargest) {
+        error = "an empty or too large picture (" + std::to_string(w) + "x" + std::to_string(h) +
+                "; at most " + std::to_string(kLargest) + " pixels each way)";
+        return false;
+    }
     if (w > static_cast<uint32_t>(std::numeric_limits<int>::max() / 4) ||
         h > static_cast<uint32_t>(std::numeric_limits<int>::max()) || uint64_t{w} * h * 4 > rgba.max_size())
         return error = "PNG dimensions exceed the pixel buffer limits", false;
-    if (SDL_SeekIO(stream.get(), 0, SDL_IO_SEEK_SET) != 0) return error = SDL_GetError(), false;
+    try {
+        std::vector<uint8_t> pixels;
+        if (png_pixels({bytes.data(), size}, w, h, pixels)) {
+            rgba = std::move(pixels);
+            width = w;
+            height = h;
+            error.clear();
+            return true;
+        }
+    } catch (const std::bad_alloc&) {
+        return error = "Cannot allocate PNG pixels", false;
+    }
+    const std::unique_ptr<SDL_IOStream, decltype(&SDL_CloseIO)> stream(SDL_IOFromConstMem(bytes.data(), size), SDL_CloseIO);
+    if (!stream) return error = SDL_GetError(), false;
     using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
     Surface loaded(SDL_LoadPNG_IO(stream.get(), false), SDL_DestroySurface);
     if (!loaded) return error = SDL_GetError(), false;
@@ -110,18 +155,12 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
         return error = "Cannot allocate PNG pixels", false;
     }
     const auto* row = static_cast<const uint8_t*>(loaded->pixels);
-    const size_t pitch = static_cast<size_t>(loaded->pitch);
-    if (pitch == row_bytes) {
-        std::memcpy(rgba.data(), row, rgba.size());
-    } else {
-        for (uint32_t y = 0; y < h; ++y)
-            std::memcpy(rgba.data() + size_t{y} * row_bytes, row + size_t{y} * pitch, row_bytes);
-    }
+    for (uint32_t y = 0; y < h; ++y)
+        std::memcpy(rgba.data() + size_t{y} * row_bytes, row + size_t{y} * static_cast<size_t>(loaded->pitch), row_bytes);
     width = w;
     height = h;
     error.clear();
     return true;
 }
-
 
 }  // namespace qilin::host

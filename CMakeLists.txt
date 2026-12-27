@@ -243,7 +243,7 @@ if(QILIN_HOST)
     set(QILIN_POST_SOURCES ${CMAKE_BINARY_DIR}/_deps/qilin_post)
     qilin_fetch_pinned_sources("${CMAKE_CURRENT_SOURCE_DIR}/host/shaders/post/third_party.txt" "${QILIN_POST_SOURCES}")
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp
-                host/src/audio.cpp host/src/paths.cpp host/src/power_saving.cpp host/src/image.cpp host/src/capture.cpp host/src/cache_file.cpp
+                host/src/audio.cpp host/src/paths.cpp host/src/power_saving.cpp host/src/image.cpp host/src/png_read.cpp host/src/capture.cpp host/src/cache_file.cpp
                 host/src/start_mark.cpp host/src/fsr3/fsr3_upscale.cpp host/src/fsr3/fsr3_fg.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE runtime/include ${QILIN_POST_SOURCES})  # (qilin/path.hpp)
     target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_rt qilin_warnings)
