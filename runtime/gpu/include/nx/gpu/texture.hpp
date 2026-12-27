@@ -111,9 +111,11 @@ bool decode_astc_block(const uint8_t* block, uint32_t block_w, uint32_t block_h,
 // BCn, 4x4 blocks (8 bytes for BC1 and BC4, else 16), rows of ceil(width / 4). Output: RGBA8 for BC1-BC5 and BC7
 // (BC4: r,0,0,1; BC5: r,g,0,1; signed BC4/BC5 as SNORM bytes), RGBA16F for BC6H. Returns false for a size mismatch.
 enum class BcFormat : uint8_t { bc1, bc1_alpha, bc2, bc3, bc4, bc4_signed, bc5, bc5_signed, bc6h_unsigned, bc6h_signed, bc7 };
+// Packed output emits one channel for BC4 and two for BC5. Other formats keep their RGBA layout.
+enum class BcOutput : uint8_t { rgba, packed };
 uint32_t bc_block_bytes(BcFormat f);
-uint32_t bc_decoded_bytes(BcFormat f);  // 4, or 8 for BC6H
+uint32_t bc_decoded_bytes(BcFormat f, BcOutput output = BcOutput::rgba);
 bool decode_bc(BcFormat f, std::span<const uint8_t> blocks, uint32_t width, uint32_t height, uint32_t slices,
-               std::span<uint8_t> out, const ShareRows& share = {});
+               std::span<uint8_t> out, const ShareRows& share = {}, BcOutput output = BcOutput::rgba);
 
 }  // namespace nx::gpu

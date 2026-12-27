@@ -75,10 +75,6 @@ bool bc_format(uint32_t nvn, nx::gpu::BcFormat& f) {
     return true;
 }
 
-// The channels a BC format has where they are fewer than RGBA8's: BC4 one, BC5 two. Decoded for a device without BC they
-// are kept as that many bytes a texel, a quarter or half of the memory for the same values (the rest reads 0, 0, 1).
-uint32_t bc_channels(uint32_t nvn) { return nvn == 0x49 || nvn == 0x4a ? 1 : nvn == 0x4b || nvn == 0x4c ? 2 : 4; }
-
 uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
 }  // namespace
@@ -201,6 +197,8 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
     };
     result.regions.reserve(layout.levels.size());
     uint64_t decoded_end = 0;
+    constexpr auto bc_output = nx::gpu::BcOutput::packed;
+    const uint64_t decoded_texel = decode == nx::gpu::Decode::astc ? 4 : nx::gpu::bc_decoded_bytes(bc, bc_output);
     const uint64_t max_bytes = result.bytes.max_size();
     for (uint32_t level = 0; level < layout.levels.size(); ++level) {
         const nx::gpu::LevelLayout& l = layout.levels[level];
@@ -209,13 +207,12 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
         r.imageExtent = {l.width, l.height, l.depth};
         r.bufferOffset = l.linear_offset;
         if (decode != nx::gpu::Decode::none) {
-            const uint64_t texel = decode == nx::gpu::Decode::bc6h ? 8 : 4;
             const uint64_t slices = uint64_t(layout.layers) * l.depth;
             const uint64_t area = uint64_t(l.width) * l.height;
             if (slices > UINT32_MAX || decoded_end > max_bytes - 15) return fail();
             r.bufferOffset = align(decoded_end, 16);
-            if (area > (max_bytes - r.bufferOffset) / slices / texel) return fail();
-            decoded_end = r.bufferOffset + area * slices * texel;
+            if (area > (max_bytes - r.bufferOffset) / slices / decoded_texel) return fail();
+            decoded_end = r.bufferOffset + area * slices * decoded_texel;
         }
         result.regions.push_back(r);
     }
@@ -259,24 +256,8 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
             if (decode == nx::gpu::Decode::astc)
                 nx::gpu::decode_astc(src, l.width, l.height, slices, format.block_width, format.block_height, format.srgb,
                                      dst, share);
-            else if (!nx::gpu::decode_bc(bc, src, l.width, l.height, slices, dst, share))
+            else if (!nx::gpu::decode_bc(bc, src, l.width, l.height, slices, dst, share, bc_output))
                 return fail();
-        }
-        // Moved together to the channels the format has, from the front on: nothing is written before it was read.
-        if (const uint32_t channels = decode == nx::gpu::Decode::bc ? bc_channels(format.nvn) : 4; channels < 4) {
-            uint64_t end = 0;
-            for (VkBufferImageCopy& r : result.regions) {
-                const uint8_t* from = result.bytes.data() + r.bufferOffset;
-                r.bufferOffset = align(end, 16);
-                uint8_t* to = result.bytes.data() + r.bufferOffset;
-                const uint64_t texels = uint64_t(r.imageExtent.width) * r.imageExtent.height * r.imageExtent.depth * r.imageSubresource.layerCount;
-                if (channels == 1)
-                    for (uint64_t k = 0; k < texels; ++k) to[k] = from[4 * k];
-                else
-                    for (uint64_t k = 0; k < texels; ++k) to[2 * k] = from[4 * k], to[2 * k + 1] = from[4 * k + 1];
-                end = r.bufferOffset + texels * channels;
-            }
-            result.bytes.resize(size_t(end));
         }
     }
     return true;

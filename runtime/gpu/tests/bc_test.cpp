@@ -216,6 +216,27 @@ int main() {
                                       reference.data() + ((y % 4) * 4 + x % 4) * pixel, pixel) == 0);
     }
 
+    for (const auto& [format, block] : {std::pair{BcFormat::bc4_signed, &bc4s}, std::pair{BcFormat::bc5, &bc5}}) {
+        constexpr uint32_t width = 7, height = 6, slices = 2;
+        constexpr auto packed = BcOutput::packed;
+        const size_t stride = bc_decoded_bytes(format, packed);
+        const size_t pixels = width * height * slices;
+        std::vector<uint8_t> input(1, 0);
+        for (int i = 0; i < 8; ++i) input.insert(input.end(), block->begin(), block->end());
+        const auto unaligned = std::span<const uint8_t>(input).subspan(1);
+        std::vector<uint8_t> rgba(pixels * 4), output(pixels * stride + 2, 0xBC);
+        const auto narrow = std::span(output).subspan(1, pixels * stride);
+        CHECK(decode_bc(format, unaligned, width, height, slices, rgba));
+        CHECK(!decode_bc(format, unaligned, width, height, slices, narrow.first(narrow.size() - 1), {}, packed));
+        CHECK(std::ranges::all_of(output, [](uint8_t value) { return value == 0xBC; }));
+        CHECK(decode_bc(format, unaligned, width, height, slices, narrow, {}, packed));
+        CHECK(output.front() == 0xBC && output.back() == 0xBC);
+        bool equal = true;
+        for (size_t i = 0; i < pixels; ++i)
+            equal &= std::memcmp(rgba.data() + i * 4, narrow.data() + i * stride, stride) == 0;
+        CHECK(equal);
+    }
+
     // A 6x5 image: 2x2 blocks, edges clipped; and refusals.
     std::vector<uint8_t> four;
     for (int k = 0; k < 4; k++) four.insert(four.end(), bc4.begin(), bc4.end());

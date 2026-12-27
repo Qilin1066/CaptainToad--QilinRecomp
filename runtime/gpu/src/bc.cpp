@@ -23,7 +23,11 @@ uint32_t bc_block_bytes(BcFormat f) {
     return 0;
 }
 
-uint32_t bc_decoded_bytes(BcFormat f) {
+uint32_t bc_decoded_bytes(BcFormat f, BcOutput output) {
+    if (output == BcOutput::packed) {
+        if (f == BcFormat::bc4 || f == BcFormat::bc4_signed) return 1;
+        if (f == BcFormat::bc5 || f == BcFormat::bc5_signed) return 2;
+    }
     if (f == BcFormat::bc6h_unsigned || f == BcFormat::bc6h_signed) return 8;
     return bc_block_bytes(f) ? 4 : 0;
 }
@@ -31,7 +35,7 @@ uint32_t bc_decoded_bytes(BcFormat f) {
 namespace {
 
 // One block into 16 texels of `out_bytes` each, rows of 4.
-void decode_block(BcFormat f, const uint8_t* b, uint8_t* out, int pitch) {
+void decode_block(BcFormat f, const uint8_t* b, uint8_t* out, int pitch, uint32_t pixel_bytes) {
     switch (f) {
         case BcFormat::bc1: qilin_bcdec_bc1_rgb(b, out, pitch); break;
         case BcFormat::bc1_alpha: bcdec_bc1(b, out, pitch); break;
@@ -40,6 +44,10 @@ void decode_block(BcFormat f, const uint8_t* b, uint8_t* out, int pitch) {
         case BcFormat::bc7: bcdec_bc7(b, out, pitch); break;
         case BcFormat::bc4:
         case BcFormat::bc4_signed: {
+            if (pixel_bytes == 1) {
+                bcdec_bc4(b, out, pitch, f == BcFormat::bc4_signed);
+                break;
+            }
             uint8_t r[16];
             bcdec_bc4(b, r, 4, f == BcFormat::bc4_signed);
             const uint8_t one = f == BcFormat::bc4_signed ? 0x7F : 0xFF;
@@ -54,6 +62,10 @@ void decode_block(BcFormat f, const uint8_t* b, uint8_t* out, int pitch) {
         }
         case BcFormat::bc5:
         case BcFormat::bc5_signed: {
+            if (pixel_bytes == 2) {
+                bcdec_bc5(b, out, pitch, f == BcFormat::bc5_signed);
+                break;
+            }
             uint8_t rg[33];  // the vendor advances both channel pointers after the last row
             bcdec_bc5(b, rg, 8, f == BcFormat::bc5_signed);
             const uint8_t one = f == BcFormat::bc5_signed ? 0x7F : 0xFF;
@@ -86,9 +98,9 @@ void decode_block(BcFormat f, const uint8_t* b, uint8_t* out, int pitch) {
 }  // namespace
 
 bool decode_bc(BcFormat f, std::span<const uint8_t> blocks, uint32_t width, uint32_t height, uint32_t slices,
-               std::span<uint8_t> out, const ShareRows& share) {
+               std::span<uint8_t> out, const ShareRows& share, BcOutput output) {
     const auto bw = static_cast<uint32_t>(detail::div_up(width, 4)), bh = static_cast<uint32_t>(detail::div_up(height, 4));
-    const uint32_t in = bc_block_bytes(f), px = bc_decoded_bytes(f);
+    const uint32_t in = bc_block_bytes(f), px = bc_decoded_bytes(f, output);
     const uint64_t compressed = detail::size_product({bw, bh, slices, in});
     const uint64_t pixels = detail::size_product({width, height, slices, px});
     if (!compressed || !pixels || blocks.size() < compressed || out.size() < pixels ||
@@ -97,8 +109,8 @@ bool decode_bc(BcFormat f, std::span<const uint8_t> blocks, uint32_t width, uint
     const bool copy_blocks = reinterpret_cast<uintptr_t>(blocks.data()) % alignof(uint64_t) != 0;
     const uint64_t row_bytes = uint64_t(width) * px;
     // The vendor decoder uses aligned pixel stores and takes the pitch as int.
-    const bool direct = reinterpret_cast<uintptr_t>(out.data()) % alignof(uint32_t) == 0 &&
-                        row_bytes <= std::numeric_limits<int>::max();
+    const bool aligned_pixels = px < 4 || reinterpret_cast<uintptr_t>(out.data()) % alignof(uint32_t) == 0;
+    const bool direct = aligned_pixels && row_bytes <= std::numeric_limits<int>::max();
     const int block_pitch = static_cast<int>(4 * px);
     const auto rows = [&](uint64_t first, uint64_t last) {  // rows of blocks, counted through the slices
         alignas(uint64_t) uint8_t texels[16 * 8], aligned[16];
@@ -119,10 +131,10 @@ bool decode_bc(BcFormat f, std::span<const uint8_t> blocks, uint32_t width, uint
                 const uint32_t w = std::min(4u, width - bx * 4);
                 uint8_t* const destination = row + uint64_t(bx) * 4 * px;
                 if (direct && row_after_block && w == 4 && h == 4) {
-                    decode_block(f, source, destination, static_cast<int>(row_bytes));
+                    decode_block(f, source, destination, static_cast<int>(row_bytes), px);
                     continue;
                 }
-                decode_block(f, source, texels, block_pitch);
+                decode_block(f, source, texels, block_pitch, px);
                 for (uint32_t y = 0; y < h; ++y)
                     std::memcpy(destination + y * row_bytes, texels + y * size_t(block_pitch), w * px);
             }
