@@ -14,7 +14,8 @@ namespace nx::render::detail {
 namespace {
 
 bool worth_it(const TextureDesc& d, const HostFormat& f) {
-    return f.decode && f.upload && d.memory && !d.render_target && !d.window && d.samples <= 1;
+    return f.decode && f.upload && d.memory && d.storage_size && d.storage_size <= TextureAhead::kMostBytes &&
+           !d.render_target && !d.window && d.samples <= 1;
 }
 
 uint64_t memory_hash(const TextureDesc& d) { return hash64(d.memory, static_cast<size_t>(d.storage_size)); }
@@ -113,15 +114,24 @@ bool TextureAhead::take(TextureId id, const TextureDesc& desc, LinearData& out) 
 }
 
 void TextureAhead::leave_memory(const uint8_t* memory, uint64_t size) {
+    if (!size) return;
     const auto lies_there = [&](const TextureDesc& d) {
         const auto at = reinterpret_cast<uintptr_t>(d.memory), from = reinterpret_cast<uintptr_t>(memory);
         return at < from ? from - at < d.storage_size : at - from < size;
     };
     std::unique_lock lock(mutex_);
-    std::erase_if(queue_, [&](const auto& wish) {
-        const auto it = entries_.find(wish.first);
-        return it == entries_.end() || lies_there(it->second.desc);
-    });
+    // Remove ready and in-flight entries too, so an old decode or written() cannot revive them.
+    for (auto it = entries_.begin(); it != entries_.end();) {
+        if (lies_there(it->second.desc)) {
+            drop(it->second);
+            it = entries_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    std::erase_if(queue_, [&](const auto& wish) { return !entries_.contains(wish.first); });
+    std::erase_if(held_, [&](const auto& saved) { return !entries_.contains(saved.first); });
+    idle_.notify_all();
     idle_.wait(lock, [&] { return !busy_ || !lies_there(reading_); });
 }
 
@@ -153,9 +163,8 @@ void TextureAhead::work() {
             LinearData data;
             data.elements.swap(elements.elements);
             // The hash first: memory changed while it is read then can't pass for what was decoded.
-            const bool readable = desc.storage_size && desc.storage_size <= kMostBytes;
-            const uint64_t hash = readable ? memory_hash(desc) : 0;
-            const bool decoded = readable && [&] {
+            const uint64_t hash = memory_hash(desc);
+            const bool decoded = [&] {
                 const qilin::host::MayFail spare;  // (a head start isn't worth waiting for memory)
                 return linear_data(desc, format, data, {}, false);
             }();

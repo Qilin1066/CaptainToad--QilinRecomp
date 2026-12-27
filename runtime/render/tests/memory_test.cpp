@@ -554,8 +554,19 @@ void test_texture_ahead(const qilin::host::Gpu& gpu) {
     TextureDesc plain = d;
     plain.nvn_format = 0x25;  // RGBA8: the card samples it
     ahead.want(5, plain);
+    ahead.want(6, d);
+    ahead.wait_idle();
+    ahead.leave_memory(memory.data(), 0);
+    expect(ahead.take(6, d, there), "texture ahead: an empty release leaves a ready texture alone");
+    ahead.written(6);
+    ahead.wait_idle();
     ahead.leave_memory(memory.data(), memory.size());
-    expect(ahead.counts().used == 2 && ahead.counts().changed == 1, "texture ahead: the counts");
+    const uint64_t decoded = ahead.counts().decoded;
+    expect(!ahead.take(6, d, there), "texture ahead: a ready texture is removed when its memory goes");
+    ahead.written(6);
+    ahead.wait_idle();
+    expect(ahead.counts().decoded == decoded, "texture ahead: a write cannot restart a decode after its memory goes");
+    expect(ahead.counts().used == 3 && ahead.counts().changed == 1, "texture ahead: the counts");
     // More than may wait at once: the oldest make room, the newest stay.
     std::vector<uint8_t> large(size_t{2048} * 2048);
     d.width = d.height = 2048, d.memory = large.data(), d.storage_size = large.size(), d.stride = 2048 * 4;
