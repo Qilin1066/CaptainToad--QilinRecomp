@@ -4,6 +4,7 @@
 #include "texture_data.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <new>
 #include <span>
@@ -32,7 +33,30 @@ Numeric numeric_of(VkFormat f) {
 
 namespace {
 
-nx::gpu::HostCaps g_caps;
+enum Cap : uint32_t {
+    kAstc = 1u << 0,
+    kBc = 1u << 1,
+    kD24Stencil = 1u << 2,
+    kX8D24 = 1u << 3,
+    kA4B4G4R4 = 1u << 4,
+    kB5G6R5 = 1u << 5,
+};
+
+constexpr uint32_t cap_bits(const nx::gpu::HostCaps& caps) {
+    return (caps.astc_ldr ? kAstc : 0u) | (caps.bc ? kBc : 0u) |
+           (caps.d24_unorm_s8 ? kD24Stencil : 0u) | (caps.x8_d24 ? kX8D24 : 0u) |
+           (caps.a4b4g4r4 ? kA4B4G4R4 : 0u) | (caps.b5g6r5 ? kB5G6R5 : 0u);
+}
+
+// Game threads ask about formats when submitting texture work, including during a device change.
+std::atomic<uint32_t> g_cap_bits{cap_bits({})};
+
+nx::gpu::HostCaps format_caps() {
+    const uint32_t bits = g_cap_bits.load(std::memory_order_relaxed);
+    return {.astc_ldr = bool(bits & kAstc), .bc = bool(bits & kBc),
+            .d24_unorm_s8 = bool(bits & kD24Stencil), .x8_d24 = bool(bits & kX8D24),
+            .a4b4g4r4 = bool(bits & kA4B4G4R4), .b5g6r5 = bool(bits & kB5G6R5)};
+}
 
 bool can(VkPhysicalDevice physical, VkFormat format, VkFormatFeatureFlags all) {
     VkFormatProperties p{};
@@ -61,18 +85,21 @@ uint64_t align(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
 void configure(VkPhysicalDevice physical, bool bc, bool astc) {
     // What the device lacks is decoded at upload.
-    g_caps.astc_ldr = astc;
-    g_caps.bc = bc;
     constexpr VkFormatFeatureFlags depth = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
     constexpr VkFormatFeatureFlags sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-    g_caps.d24_unorm_s8 = can(physical, VK_FORMAT_D24_UNORM_S8_UINT, depth);
-    g_caps.x8_d24 = can(physical, VK_FORMAT_X8_D24_UNORM_PACK32, depth);
-    g_caps.a4b4g4r4 = can(physical, VK_FORMAT_A4B4G4R4_UNORM_PACK16, sampled);
-    g_caps.b5g6r5 = can(physical, VK_FORMAT_B5G6R5_UNORM_PACK16, sampled | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+    const nx::gpu::HostCaps caps{
+        .astc_ldr = astc,
+        .bc = bc,
+        .d24_unorm_s8 = can(physical, VK_FORMAT_D24_UNORM_S8_UINT, depth),
+        .x8_d24 = can(physical, VK_FORMAT_X8_D24_UNORM_PACK32, depth),
+        .a4b4g4r4 = can(physical, VK_FORMAT_A4B4G4R4_UNORM_PACK16, sampled),
+        .b5g6r5 = can(physical, VK_FORMAT_B5G6R5_UNORM_PACK16, sampled | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT),
+    };
+    g_cap_bits.store(cap_bits(caps), std::memory_order_relaxed);
 }
 
 HostFormat host_format(uint32_t nvn_format) {
-    const nx::gpu::FormatInfo i = nx::gpu::vk_format(nvn_format, g_caps);
+    const nx::gpu::FormatInfo i = nx::gpu::vk_format(nvn_format, format_caps());
     HostFormat f;
     if (i.vk_format == 0 || i.vertex_only) {  // an RGBA8 image without texels
         f.vk = VK_FORMAT_R8G8B8A8_UNORM;
@@ -103,7 +130,7 @@ HostFormat host_format(uint32_t nvn_format) {
     return f;
 }
 
-VkFormat vertex_format(uint32_t nvn_format) { return VkFormat(nx::gpu::vk_format(nvn_format, g_caps).vk_format); }
+VkFormat vertex_format(uint32_t nvn_format) { return VkFormat(nx::gpu::vk_format(nvn_format, format_caps()).vk_format); }
 
 VkFormat fallback_format(VkFormat format) {
     switch (format) {
