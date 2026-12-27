@@ -164,6 +164,11 @@ void test_policies() {
     in.frame_rate = 240;
     in.display = {144, 1};
     check(pc::guest_rate(in) == Rate{144, 1}, "cap 240 on a 144 Hz display with vsync: 144");
+    check(pc::step_config(in, false).grid == Rate{144, 1} && pc::step_config(in, true).grid == Rate{240, 1},
+          "a replay's 240 Hz simulation grid is independent of live vsync");
+    in.frame_rate = 144;
+    in.display = {144000, 1001};
+    check(pc::step_config(in, true).grid == Rate{144, 1}, "a fractional display refresh cannot skew a replay grid");
     in.frame_rate = 120;
     in.display = {240, 1};
     check(pc::guest_rate(in) == Rate{120, 1}, "cap 120 on 240 Hz: every other refresh");

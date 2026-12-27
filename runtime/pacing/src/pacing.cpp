@@ -354,8 +354,9 @@ bool stepping(const Inputs& in) {
 }
 
 Rate followed_rate(const Inputs& in) {
-    const Rate own{kGuestHz, 1}, display = reduced(in.display);
-    if (!in.follow_display || !in.host_vsync || in.variable_refresh || !display.valid()) return own;
+    const Rate own{kGuestHz, 1};
+    if (!in.follow_display || !in.host_vsync || in.variable_refresh || !in.display.valid()) return own;
+    const Rate display = reduced(in.display);
     for (uint32_t k = 1; k <= 8; ++k) {
         const uint64_t want = uint64_t(kGuestHz) * display.den * k, is = display.num;
         if ((is > want ? is - want : want - is) * 200 <= want) return reduced({display.num, display.den * k});
@@ -371,8 +372,8 @@ Rate guest_rate(const Inputs& in) {
     const uint32_t cap = cap_of(in);
     const Rate own{cap, 1};
     if (cap >= uint32_t(kUnlockedFps)) return own;
+    if (!in.host_vsync || in.variable_refresh || !in.display.valid()) return own;
     const Rate display = reduced(in.display);
-    if (!in.host_vsync || in.variable_refresh || !display.valid()) return own;
     const double hz = display.hz();
     // Above the display's refresh nothing more is shown: the display's rate.
     if (double(cap) > hz * 1.005) return display;
@@ -399,7 +400,7 @@ uint64_t PresentPacer::schedule(uint64_t now, const Inputs& in) {
 
 StepConfig step_config(const Inputs& inputs, bool fixed_time) {
     Inputs in = inputs;
-    if (fixed_time) in.follow_display = false;  // (a replay's steps are the same on every display)
+    if (fixed_time) in.display = {0, 0};  // the replay's simulation grid is independent of the display
     StepConfig c;
     c.steps = followed_rate(in);
     c.fast_forward = in.fast_forward;
