@@ -2,6 +2,7 @@
 // store builds them), samplers, the views textures are sampled through, and the renderer's own objects (stand-ins for
 // unbound resources, the masked clear's pipeline).
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -105,15 +106,33 @@ void Replayer::make_program(Program& p) {
     p.sets = t->sets;
     p.set_kinds = t->set_kinds;
     p.layout = t->layout;
-    p.buffer_stages.clear();
+    p.buffer_places.clear();
     p.texture_uses.clear();
     p.sampled_images = false;
+    for (auto& places : p.uniform_places) places.clear();
+    if (p.set_kinds[0] == SetKind::offsets) p.uniform_places[0].push_back({0, 0, Program::kSupport});
+    const auto reach_of = [&](Stage stage, const nx::gpu::UniformBuffer& u) {
+        const auto& all = t->reach[std::min<size_t>(size_t(stage), 5)];
+        const auto it = std::ranges::find_if(all, [&](const UniformReach& r) { return r.set == u.set && r.binding == u.binding; });
+        return it == all.end() ? UINT32_MAX : it->bytes;
+    };
     for (size_t k = 0; k < p.stages.size(); ++k) {
         const auto& info = *p.stages[k].info;
-        const bool static_uniform = std::ranges::any_of(info.uniform_buffers, [&](const auto& u) {
-            return u.set >= p.set_kinds.size() || p.set_kinds[u.set] != SetKind::offsets;
-        });
-        if (static_uniform || !info.storage_buffers.empty()) p.buffer_stages.push_back(k);
+        for (const auto& u : info.uniform_buffers) {
+            if (u.set >= p.sets.size()) continue;
+            const uint32_t reach = reach_of(info.stage, u);
+            if (p.set_kinds[u.set] == SetKind::offsets) {
+                p.uniform_places[u.set].push_back({u.binding, u.slot, k, reach});
+            } else {
+                // A shared descriptor may be used farther into the buffer by another stage.
+                const auto& set = p.sets[u.set];
+                const auto b = std::ranges::find(set, u.binding, &SetBinding::binding);
+                const uint32_t extent = b != set.end() && std::has_single_bit(b->stages) ? reach : UINT32_MAX;
+                p.buffer_places.push_back({k, u.set, u.binding, u.slot, extent});
+            }
+        }
+        for (const auto& b : info.storage_buffers)
+            if (b.set < p.sets.size()) p.buffer_places.push_back({k, b.set, b.binding, 0, 0, &b});
         const bool vertex = info.stage != Stage::fragment && info.stage != Stage::compute;
         const auto add_texture = [&](const nx::gpu::TextureBinding& binding, bool storage) {
             const bool buffer = (binding.sampler_type & nx::gpu::kSamplerDimMask) == nx::gpu::kSamplerBuffer;
@@ -123,20 +142,8 @@ void Replayer::make_program(Program& p) {
         for (const auto& binding : info.textures) add_texture(binding, false);
         for (const auto& binding : info.images) add_texture(binding, true);
     }
-    const auto reach_of = [&](Stage stage, const nx::gpu::UniformBuffer& u) {
-        const auto& all = t->reach[std::min<size_t>(size_t(stage), 5)];
-        const auto it = std::ranges::find_if(all, [&](const UniformReach& r) { return r.set == u.set && r.binding == u.binding; });
-        return it == all.end() ? UINT32_MAX : it->bytes;
-    };
-    for (uint32_t s = 0; s < 4; ++s) {
-        p.uniform_places[s].clear();
-        if (p.set_kinds[s] != SetKind::offsets) continue;
-        if (!s) p.uniform_places[s].push_back({0, 0, Program::kSupport});
-        for (size_t k = 0; k < p.stages.size(); ++k)
-            for (const auto& u : p.stages[k].info->uniform_buffers)
-                if (u.set == s) p.uniform_places[s].push_back({u.binding, u.slot, k, reach_of(p.stages[k].info->stage, u)});
-        std::ranges::stable_sort(p.uniform_places[s], {}, &Program::UniformPlace::binding);
-    }
+    for (auto& places : p.uniform_places)
+        std::ranges::stable_sort(places, {}, &Program::UniformPlace::binding);
 }
 
 // The objects are the store's (shared by every program with the same code): only forgotten here.

@@ -258,7 +258,12 @@ struct Program {
     };
     static constexpr size_t kSupport = ~size_t{0};
     std::array<std::vector<UniformPlace>, 4> uniform_places;
-    std::vector<size_t> buffer_stages;  // stages with buffers outside the dynamic-offset sets
+    struct BufferPlace {
+        size_t stage;
+        uint32_t set, binding, slot, reach;
+        const nx::gpu::StorageBuffer* storage = nullptr;
+    };
+    std::vector<BufferPlace> buffer_places;  // bindings outside the dynamic-offset sets
     struct TextureUse {
         const nx::gpu::TextureBinding* binding;
         Stage stage;
@@ -845,6 +850,7 @@ private:
     VkCommandPool pool_ = VK_NULL_HANDLE;
     std::array<Frame, 3> frames_{};
     uint32_t next_frame_ = 0;
+    uint32_t pending_buffer_writes_ = 0;  // frame slots whose storage buffer writes still need to be copied back
     Frame* cur_ = nullptr;
     std::vector<Work> replay_work_;  // the empty batch returned to the producers on the next drain
     // The open command buffer: the last work item replayed into it since it was submitted (0: none), since when, and

@@ -496,13 +496,15 @@ Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size, bool ours, bool
         }
     }
     // What shaders of an earlier frame wrote there comes into guest memory only once the GPU is done with that frame.
-    for (const Frame& f : frames_)
-        if (f.pending && std::ranges::any_of(f.write_backs, [&](const Frame::WriteBack& w) {
+    for (uint32_t pending = pending_buffer_writes_; pending; pending &= pending - 1) {
+        const auto& writes = frames_[std::countr_zero(pending)].write_backs;
+        if (std::ranges::any_of(writes, [&](const Frame::WriteBack& w) {
                 return w.guest < memory + size && memory < w.guest + w.size;
             })) {
             wait_all();
             break;
         }
+    }
     Slice s;
     if (size <= kCardMost && !written) {
         s = card_copy(memory, size, guest_copy_alignment_);
@@ -1333,14 +1335,14 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
     const VkDeviceSize max_ubo = gpu_.properties.limits.maxUniformBufferRange;
     const auto by_offsets = [&](uint32_t set) { return set < 4 && p.set_kinds[set] == SetKind::offsets; };
     if (!by_offsets(0)) write_buffer(0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, support, max_ubo);  // the support buffer, every stage's
-    for (const size_t stage : p.buffer_stages) {
-        const ShaderStage& st = p.stages[stage];
-        const nx::gpu::ShaderInfo& info = *st.info;
-        for (const auto& u : info.uniform_buffers)
-            if (!by_offsets(u.set)) write_buffer(u.set, u.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniform_slice(p, st, u.slot), max_ubo);
-        for (const auto& b : info.storage_buffers)
-            write_buffer(b.set, b.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storage_slice(p, info, b),
+    for (const Program::BufferPlace& at : p.buffer_places) {
+        const ShaderStage& st = p.stages[at.stage];
+        if (at.storage) {
+            write_buffer(at.set, at.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storage_slice(p, *st.info, *at.storage),
                          gpu_.properties.limits.maxStorageBufferRange);
+        } else {
+            write_buffer(at.set, at.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniform_slice(p, st, at.slot, at.reach), max_ubo);
+        }
     }
     for (const TexUse& u : uses) {
         if (u.set >= p.sets.size() || p.sets[u.set].empty()) continue;

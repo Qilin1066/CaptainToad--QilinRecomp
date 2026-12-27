@@ -605,6 +605,7 @@ void Replayer::submit_frame(uint64_t ticket) {
     si.pCommandBufferInfos = &cbi;
     qilin::host::queue_submit(gpu_, si, f.fence, [this] { make_room(); });
     f.pending = true;
+    if (!f.write_backs.empty()) pending_buffer_writes_ |= 1u << next_frame_;
     f.ticket = ticket;
     cur_ticket_ = ticket, open_work_ = 0;
     next_frame_ = (next_frame_ + 1) % frames_.size();
@@ -613,12 +614,14 @@ void Replayer::submit_frame(uint64_t ticket) {
 
 void Replayer::reap(Frame& f) {
     if (const uint64_t flip = std::exchange(f.flip, 0)) pacing::frame_ready(flip, steady_ns());
-    timing_->reaped(size_t(&f - frames_.data()));
-    passes_->reaped(size_t(&f - frames_.data()));
+    const auto slot = size_t(&f - frames_.data());
+    timing_->reaped(slot);
+    passes_->reaped(slot);
     if (f.camera_motion_probe) report_camera_motion(f);
     // What the shaders wrote, into guest memory before anyone waiting on the frame goes on (in recorded order).
     for (const Frame::WriteBack& w : f.write_backs) std::memcpy(w.guest, w.data, w.size);
     f.write_backs.clear();
+    pending_buffer_writes_ &= ~(1u << slot);
     for (const Frame::TargetBack& b : f.target_backs) {
         // Destroyed, made again or its memory moved since the copy: that memory may be something else's now.
         const auto it = textures().find(b.id);

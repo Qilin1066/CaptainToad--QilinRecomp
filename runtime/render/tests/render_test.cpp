@@ -350,6 +350,7 @@ VkPipeline last_bind = VK_NULL_HANDLE;
 PFN_vkUpdateDescriptorSets update_descriptors;
 PFN_vkCmdBindDescriptorSets bind_descriptors;
 uint32_t descriptor_batches = 0, texel_writes = 0, descriptor_sets_bound = 0;
+VkDeviceSize static_tint_range = 0;
 
 VKAPI_ATTR void VKAPI_CALL count_descriptor_binds(VkCommandBuffer cmd, VkPipelineBindPoint point,
                                                   VkPipelineLayout layout, uint32_t first, uint32_t count,
@@ -362,8 +363,12 @@ VKAPI_ATTR void VKAPI_CALL count_descriptor_binds(VkCommandBuffer cmd, VkPipelin
 VKAPI_ATTR void VKAPI_CALL count_descriptor_update(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes,
                                                    uint32_t copies, const VkCopyDescriptorSet* copy_info) {
     ++descriptor_batches;
-    for (uint32_t i = 0; i < count; ++i)
-        if (writes[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) ++texel_writes;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& write = writes[i];
+        if (write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) ++texel_writes;
+        if (write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && write.dstBinding == 22)
+            static_tint_range = write.pBufferInfo->range;
+    }
     update_descriptors(device, count, writes, copies, copy_info);
 }
 
@@ -2177,6 +2182,29 @@ int main() {
     set_present_filter({});
     set_view_retired({});
     finish();  // detached: returns at once
+
+    auto& dynamic_limit = display.gpu().properties.limits.maxDescriptorSetUniformBuffersDynamic;
+    const auto previous_limit = std::exchange(dynamic_limit, 0);
+    attach(display);
+    create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
+    create_program(kFlat, flat);
+    alignas(16) const float wide_tint[1024] = {0, 0, 1, 1};
+    static_tint_range = 0;
+    update_descriptors = std::exchange(vkUpdateDescriptorSets, count_descriptor_update);
+    run(with_setup({
+        BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(wide_tint), sizeof wide_tint},
+        Draw{7, 24, 4, 0, 1},
+    }));
+    present(kWindow);
+    finish();
+    vkUpdateDescriptorSets = update_descriptors;
+    expect(static_tint_range == 4 * sizeof(float) && is(display.read_back(), kW / 2, kH / 2, 0, 0, 255),
+           "static uniforms: the range ends at the shader's read and the draw uses its tint");
+    destroy_program(kFlat);
+    destroy_texture(kWindow);
+    finish();
+    detach();
+    dynamic_limit = previous_limit;
     if (failures) {
         std::printf("render_test: %d failed\n", failures);
         return 1;
