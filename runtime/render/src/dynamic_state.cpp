@@ -191,37 +191,24 @@ uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v, uint6
         return n;
     }
     if (!all && same_words<kVertexPart, kEnd>(v, o)) return n;
-    if (all || differs(v.attribs, o.attribs) || differs(v.strides, o.strides) ||
-        v.bindings != o.bindings || v.instanced != o.instanced) {
-        ++n;
-        std::array<VkVertexInputBindingDescription2EXT, 17> bindings{};
-        std::array<VkVertexInputAttributeDescription2EXT, 32> attribs{};
-        uint32_t nb = 0, na = 0;
-        const uint32_t binding_mask = (1u << bindings.size()) - 1;
-        for (uint32_t remaining = v.bindings & binding_mask; remaining; remaining &= remaining - 1) {
-            const uint32_t b = std::countr_zero(remaining);
-            VkVertexInputBindingDescription2EXT& d = bindings[nb++];
-            d.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
-            d.binding = b;
-            d.stride = v.strides[b];
-            d.inputRate = (v.instanced >> b & 1) ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
-            d.divisor = 1;
-        }
-        for (uint32_t l = 0; l < 32; ++l) {
-            const DynamicValues::Attrib& a = v.attribs[l];
-            if (!a.format) continue;
-            VkVertexInputAttributeDescription2EXT& d = attribs[na++];
-            d.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
-            d.location = l;
-            d.binding = a.binding;
-            d.format = VkFormat(a.format);
-            d.offset = a.offset;
-        }
-        vkCmdSetVertexInputEXT(cmd, nb, bindings.data(), na, attribs.data());
+    std::array<VkVertexInputBindingDescription2EXT, 17> bindings;
+    std::array<VkVertexInputAttributeDescription2EXT, 32> attribs;
+    uint32_t nb = 0, na = 0;
+    const uint32_t binding_mask = (1u << bindings.size()) - 1;
+    for (uint32_t remaining = v.bindings & binding_mask; remaining; remaining &= remaining - 1) {
+        const uint32_t b = std::countr_zero(remaining);
+        const VkVertexInputRate rate = (v.instanced >> b & 1) ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
+        bindings[nb++] = {VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, nullptr, b, v.strides[b], rate, 1};
     }
+    for (uint32_t l = 0; l < 32; ++l) {
+        const DynamicValues::Attrib& a = v.attribs[l];
+        if (!a.format) continue;
+        attribs[na++] = {VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, nullptr, l, a.binding, VkFormat(a.format), a.offset};
+    }
+    vkCmdSetVertexInputEXT(cmd, nb, bindings.data(), na, attribs.data());
     copy_words<kVertexPart, kEnd>(last_, v);
     valid_ = true;
-    return n;
+    return n + 1;
 }
 
 }  // namespace nx::render::detail

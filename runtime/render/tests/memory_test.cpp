@@ -567,6 +567,12 @@ void test_texture_ahead(const qilin::host::Gpu& gpu) {
     ahead.wait_idle();
     expect(ahead.counts().decoded == decoded, "texture ahead: a write cannot restart a decode after its memory goes");
     expect(ahead.counts().used == 3 && ahead.counts().changed == 1, "texture ahead: the counts");
+    ahead.want(7, d);
+    for (unsigned rewrite = 0; rewrite < 4096; ++rewrite) ahead.written(7);
+    ahead.wait_idle();
+    expect(ahead.take(7, d, there) && decoded_here() && here.bytes == there.bytes,
+           "texture ahead: repeated writes still decode the latest requested contents");
+    ahead.forget(7);
     // More than may wait at once: the oldest make room, the newest stay.
     std::vector<uint8_t> large(size_t{2048} * 2048);
     d.width = d.height = 2048, d.memory = large.data(), d.storage_size = large.size(), d.stride = 2048 * 4;

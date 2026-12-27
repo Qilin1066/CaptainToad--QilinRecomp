@@ -10,7 +10,9 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <list>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 
 #include "nx/render/render.hpp"
@@ -38,9 +40,11 @@ public:
     Counts counts() const;
 
 private:
+    using Queue = std::list<TextureId>;
     struct Entry {
         TextureDesc desc;
         HostFormat format;
+        std::optional<Queue::iterator> queued;
         uint64_t turn = 0;  // which wish for it this is: a later one makes the earlier's result nothing
         bool ready = false;
         uint64_t hash = 0;
@@ -48,11 +52,13 @@ private:
     };
     void work();
     void drop(Entry& e);  // (locked)
+    void enqueue(TextureId id, Entry& e);
+    void cancel(Entry& e);
 
     mutable std::mutex mutex_;
     std::condition_variable wake_, idle_;
     std::unordered_map<TextureId, Entry> entries_;
-    std::deque<std::pair<TextureId, uint64_t>> queue_;  // with the turn it was put in at
+    Queue queue_;  // at most one job queued per texture
     std::deque<std::pair<TextureId, uint64_t>> held_;   // decoded, the oldest first
     size_t bytes_ = 0;
     uint64_t turns_ = 0;

@@ -39,11 +39,29 @@ void TextureAhead::drop(Entry& e) {
     e.data = {};
 }
 
+void TextureAhead::enqueue(TextureId id, Entry& e) {
+    e.turn = ++turns_;
+    if (e.queued) {
+        queue_.splice(queue_.end(), queue_, *e.queued);
+    } else {
+        e.queued = queue_.insert(queue_.end(), id);
+    }
+    wake_.notify_one();
+}
+
+void TextureAhead::cancel(Entry& e) {
+    if (!e.queued) return;
+    queue_.erase(*e.queued);
+    e.queued.reset();
+    if (queue_.empty()) idle_.notify_all();
+}
+
 void TextureAhead::want(TextureId id, const TextureDesc& desc) try {
     const HostFormat format = host_format(desc.nvn_format);
     const std::lock_guard lock(mutex_);
     const auto known = entries_.find(id);
     if (known != entries_.end()) {  // (another texture at the same address)
+        cancel(known->second);
         drop(known->second);
         entries_.erase(known);
     }
@@ -59,11 +77,9 @@ void TextureAhead::want(TextureId id, const TextureDesc& desc) try {
         }
         started_ = true;
     }
-    Entry e;
-    e.desc = desc, e.format = format, e.turn = ++turns_;
-    queue_.emplace_back(id, e.turn);
-    entries_.emplace(id, std::move(e));
-    wake_.notify_one();
+    Entry& e = entries_.try_emplace(id).first->second;
+    e.desc = desc, e.format = format;
+    enqueue(id, e);
 } catch (const std::bad_alloc&) {  // (then it is decoded at its draw)
 }
 
@@ -72,9 +88,7 @@ void TextureAhead::written(TextureId id) try {
     const auto it = entries_.find(id);
     if (it == entries_.end()) return;
     drop(it->second);
-    it->second.turn = ++turns_;
-    queue_.emplace_back(id, turns_);
-    wake_.notify_one();
+    enqueue(id, it->second);
 } catch (const std::bad_alloc&) {
 }
 
@@ -82,6 +96,7 @@ void TextureAhead::forget(TextureId id) {
     const std::lock_guard lock(mutex_);
     const auto it = entries_.find(id);
     if (it == entries_.end()) return;
+    cancel(it->second);
     drop(it->second);
     entries_.erase(it);
 }
@@ -104,7 +119,8 @@ bool TextureAhead::take(TextureId id, const TextureDesc& desc, LinearData& out) 
         }
         e.ready = false;
         e.data = {};
-        e.turn = ++turns_;  // (what is still in the queue or at work for it is for nothing now; written() asks anew)
+        cancel(e);
+        e.turn = ++turns_;  // discard any in-flight result; written() can queue a new decode
         if (!ready) return false;
     }
     const bool unchanged = memory_hash(desc) == hash;
@@ -123,13 +139,13 @@ void TextureAhead::leave_memory(const uint8_t* memory, uint64_t size) {
     // Remove ready and in-flight entries too, so an old decode or written() cannot revive them.
     for (auto it = entries_.begin(); it != entries_.end();) {
         if (lies_there(it->second.desc)) {
+            cancel(it->second);
             drop(it->second);
             it = entries_.erase(it);
         } else {
             ++it;
         }
     }
-    std::erase_if(queue_, [&](const auto& wish) { return !entries_.contains(wish.first); });
     std::erase_if(held_, [&](const auto& saved) { return !entries_.contains(saved.first); });
     idle_.notify_all();
     idle_.wait(lock, [&] { return !busy_ || !lies_there(reading_); });
@@ -151,52 +167,52 @@ void TextureAhead::work() {
     std::unique_lock lock(mutex_);
     for (;;) {
         wake_.wait(lock, [&] { return !queue_.empty(); });
-        const auto [id, turn] = queue_.front();
+        const TextureId id = queue_.front();
+        Entry& job = entries_.find(id)->second;
+        job.queued.reset();
         queue_.pop_front();
-        const auto it = entries_.find(id);
-        if (it != entries_.end() && it->second.turn == turn) {
-            const TextureDesc desc = it->second.desc;
-            const HostFormat format = it->second.format;
-            busy_ = true;
-            reading_ = desc;
-            lock.unlock();
-            LinearData data;
-            data.elements.swap(elements.elements);
-            // The hash first: memory changed while it is read then can't pass for what was decoded.
-            const uint64_t hash = memory_hash(desc);
-            const bool decoded = [&] {
-                const qilin::host::MayFail spare;  // (a head start isn't worth waiting for memory)
-                return linear_data(desc, format, data, {}, false);
-            }();
-            elements.elements.swap(data.elements);
-            data.elements = {};
-            lock.lock();
-            busy_ = false;
-            const auto now = entries_.find(id);
-            if (decoded && now != entries_.end() && now->second.turn == turn) {
-                Entry& e = now->second;
-                bool kept = true;
-                try {
-                    held_.emplace_back(id, turn);
-                } catch (const std::bad_alloc&) {
-                    kept = false;
-                }
-                if (kept) {
-                    e.data = std::move(data);
-                    e.hash = hash, e.ready = true;
-                    bytes_ += e.data.bytes.capacity();
-                    ++counts_.decoded;
-                }
+        const uint64_t turn = job.turn;
+        const TextureDesc desc = job.desc;
+        const HostFormat format = job.format;
+        busy_ = true;
+        reading_ = desc;
+        lock.unlock();
+        LinearData data;
+        data.elements.swap(elements.elements);
+        // The hash first: memory changed while it is read then can't pass for what was decoded.
+        const uint64_t hash = memory_hash(desc);
+        const bool decoded = [&] {
+            const qilin::host::MayFail spare;  // (a head start isn't worth waiting for memory)
+            return linear_data(desc, format, data, {}, false);
+        }();
+        elements.elements.swap(data.elements);
+        data.elements = {};
+        lock.lock();
+        busy_ = false;
+        const auto now = entries_.find(id);
+        if (decoded && now != entries_.end() && now->second.turn == turn) {
+            Entry& e = now->second;
+            bool kept = true;
+            try {
+                held_.emplace_back(id, turn);
+            } catch (const std::bad_alloc&) {
+                kept = false;
             }
-            // The oldest that nothing has drawn make room.
-            while (!held_.empty()) {
-                const auto [old, old_turn] = held_.front();
-                const auto entry = entries_.find(old);
-                const bool there = entry != entries_.end() && entry->second.turn == old_turn && entry->second.ready;
-                if (there && bytes_ <= kMostBytes) break;
-                if (there) drop(entry->second);
-                held_.pop_front();
+            if (kept) {
+                e.data = std::move(data);
+                e.hash = hash, e.ready = true;
+                bytes_ += e.data.bytes.capacity();
+                ++counts_.decoded;
             }
+        }
+        // The oldest that nothing has drawn make room.
+        while (!held_.empty()) {
+            const auto [old, old_turn] = held_.front();
+            const auto entry = entries_.find(old);
+            const bool there = entry != entries_.end() && entry->second.turn == old_turn && entry->second.ready;
+            if (there && bytes_ <= kMostBytes) break;
+            if (there) drop(entry->second);
+            held_.pop_front();
         }
         if (elements.elements.capacity() > (size_t{16} << 20)) elements = {};
         idle_.notify_all();
