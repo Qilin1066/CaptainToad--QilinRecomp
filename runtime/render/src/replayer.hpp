@@ -818,7 +818,7 @@ private:
     void complete_recovery_copy(Frame& f);
     bool restore_recovery_image(Texture& t);
     void reap(Frame& f);
-    void reap_finished(bool wait, const Frame* through = nullptr);
+    void reap_finished(const Frame* through = nullptr);
     void wait_fence(const Frame& f);  // dies once the GPU has stopped (a hang the driver didn't report)
 
     // Images (renderer.cpp)

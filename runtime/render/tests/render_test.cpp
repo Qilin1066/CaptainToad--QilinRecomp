@@ -2920,6 +2920,28 @@ int main() {
                "kept: a draw waits for both earlier writes that overlap its uniform");
         vkGetFenceStatus = fence_status;
         finish();
+
+        vkGetFenceStatus = hold_recovery_fence;
+        swap_and_present(uniform + 64);
+        swap_and_present(uniform + 80);
+        pump();
+        expect(std::memcmp(uniform + 64, blue_tint, sizeof blue_tint) == 0 &&
+                   std::memcmp(uniform + 80, blue_tint, sizeof blue_tint) == 0,
+               "finish: both frames still have pending shader writes");
+        static PFN_vkWaitForFences wait_for_fences = nullptr;
+        static std::set<VkFence> waited;
+        wait_for_fences = std::exchange(vkWaitForFences, +[](VkDevice device, uint32_t count, const VkFence* fences,
+                                                            VkBool32 all, uint64_t timeout) {
+            waited.insert(fences, fences + count);
+            return wait_for_fences(device, count, fences, all, timeout);
+        });
+        finish();
+        vkWaitForFences = wait_for_fences;
+        vkGetFenceStatus = fence_status;
+        expect(waited.size() == 1 && std::memcmp(uniform + 64, red_tint, sizeof red_tint) == 0 &&
+                   std::memcmp(uniform + 80, red_tint, sizeof red_tint) == 0,
+               "finish: one fence completes both queued frames and publishes their writes");
+        waited.clear();
         expect(!ends.past, "kept: no descriptor reaches past its buffer");
         destroy_program(kWhole);
         pump();

@@ -709,26 +709,27 @@ void Replayer::reap(Frame& f) {
 void Replayer::wait_fence(const Frame& f) { qilin::host::wait_fence(gpu_.device, f.fence, "a frame"); }
 
 // Frames complete in the order they were submitted (one queue): oldest first.
-void Replayer::reap_finished(bool wait, const Frame* through) {
+void Replayer::reap_finished(const Frame* through) {
     if (through) wait_fence(*through);  // its fence also covers every older submission on this queue
     for (size_t k = 0; k < frames_.size(); ++k) {
         Frame& f = frames_[(next_frame_ + k) % frames_.size()];
         if (!f.pending) continue;
         if (!through) {
-            if (wait) {
-                wait_fence(f);
-            } else {
-                const VkResult status = vkGetFenceStatus(gpu_.device, f.fence);
-                if (status == VK_NOT_READY) return;
-                check(status, "vkGetFenceStatus");
-            }
+            const VkResult status = vkGetFenceStatus(gpu_.device, f.fence);
+            if (status == VK_NOT_READY) return;
+            check(status, "vkGetFenceStatus");
         }
         reap(f);
         if (&f == through) return;
     }
 }
 
-void Replayer::wait_all() { reap_finished(true); }
+void Replayer::wait_all() {
+    for (size_t offset = frames_.size(); offset > 0; --offset) {
+        const Frame& frame = frames_[(next_frame_ + offset - 1) % frames_.size()];
+        if (frame.pending) return reap_finished(&frame);
+    }
+}
 
 void Replayer::log_stats(uint64_t presents) {
     static constexpr const char* kNames[kStatCount] = {
@@ -838,7 +839,7 @@ void Replayer::keep_state(const SubmitWork& s) {
 
 void Replayer::pump(bool may_hold) {
     pump_may_hold_ = may_hold;
-    reap_finished(false);
+    reap_finished();
     store_->tick();
     if (!targets_to_make_.empty()) make_targets();
     if (held_present_) {

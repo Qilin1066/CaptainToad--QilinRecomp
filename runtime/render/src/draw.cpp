@@ -704,7 +704,7 @@ void Replayer::wait_for_guest_writes(const uint8_t* memory, uint64_t size) {
                 const auto at = reinterpret_cast<uintptr_t>(w.guest);
                 return at <= start ? start - at < w.size : at - start < size;
             })) {
-            reap_finished(true, &frame);
+            reap_finished(&frame);
             return;
         }
     }
