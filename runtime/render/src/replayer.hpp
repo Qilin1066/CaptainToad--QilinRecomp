@@ -262,7 +262,7 @@ enum Stat : uint32_t {
     kTargetMapLookupsSkipped, kBaseTargetViews, kDepthStencilPlans, kTileProgramLookupsSkipped,
     kViewportsReused, kPolygonPlans, kPaddedVertexUploadsReused, kCompactIndexBytesSaved, kPreviousIndexUploadsReused,
     kVertexFetchLimitsReused, kInstanceDivisionsSkipped, kVertexSetupsReused,
-    kPassFormatsReused, kEmptyHeldClearsSkipped, kAlphaTestPlans, kDepthBiasPlans, kDepthBiasPlansUsed, kStatCount
+    kPassFormatsReused, kEmptyHeldClearsSkipped, kAlphaTestPlans, kDepthBiasPlans, kDepthBiasPlansUsed, kReadySampledViews, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -400,9 +400,13 @@ struct PoolEntry {
     Texture* found = nullptr;  // the texture, while `found_at` is Replayer::textures_epoch_
     uint64_t found_at = 0;
     struct ImageView {
+        static constexpr uint32_t kShapeBits = nx::gpu::kSamplerDimMask | nx::gpu::kSamplerArray | nx::gpu::kSamplerMultisample;
         uint64_t image = 0;  // the GpuImage::serial the view belongs to
         VkImageView made = VK_NULL_HANDLE;
-        uint32_t sampler_type = 0;
+        uint32_t shape = 0;
+        bool matches(uint64_t serial, uint32_t sampler_type) const {
+            return image == serial && shape == (sampler_type & kShapeBits);
+        }
     };
     std::array<ImageView, 2> image_views{};  // sampled and storage views carry different usage bits
     uint64_t target_epoch = 0;

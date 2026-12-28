@@ -335,10 +335,8 @@ VkImageView Replayer::sample_view(Texture& t, const TexUse& u) {
     if (!u.entry || !t.gpu) return sample_view(t, u.view, u.sampler_type, u.storage);
     PoolEntry& e = *u.entry;
     auto& cached = e.image_views[u.storage];
-    constexpr uint32_t view_bits = nx::gpu::kSamplerDimMask | nx::gpu::kSamplerArray | nx::gpu::kSamplerMultisample;
-    const uint32_t shape = u.sampler_type & view_bits;
-    if (cached.image != t.gpu.serial || cached.sampler_type != shape)
-        cached = {t.gpu.serial, sample_view(t, e.view, u.sampler_type, u.storage), shape};
+    if (!cached.matches(t.gpu.serial, u.sampler_type))
+        cached = {t.gpu.serial, sample_view(t, e.view, u.sampler_type, u.storage), u.sampler_type & PoolEntry::ImageView::kShapeBits};
     return cached.made;
 }
 

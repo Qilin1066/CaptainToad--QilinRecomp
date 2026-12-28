@@ -1427,7 +1427,23 @@ void Replayer::prepare_textures(const Program& program, std::vector<TexUse>& use
         const VkImageLayout want = u.storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         Texture* t = find_texture(u);
         const bool made = t && t->gpu;
-        if (made) t->used = recorded_, t->gpu.early = 0, fit(*t, u, true);
+        if (made) {
+            t->used = recorded_;
+            t->gpu.early = 0;
+            // A fitted sampled view of this image can go straight into the descriptor. The read still
+            // counts for recovery, and a vertex read must have the matching visibility barrier.
+            if (!u.storage && u.entry && !t->dirty && t->gpu.layout == want && (!u.vertex || t->gpu.vertex_reads)) {
+                const auto& view = u.entry->image_views[0];
+                if (view.made && view.matches(t->gpu.serial, u.sampler_type)) {
+                    u.view_handle = view.made;
+                    u.layout = want;
+                    t->note_gpu_read(presents_seen_ + 1);
+                    if (stats_on_) ++stats_[kReadySampledViews], ++stats_[kViewFitsSkipped];
+                    continue;
+                }
+            }
+            fit(*t, u, true);
+        }
         const bool readable = t && t->gpu && !t->dirty && t->gpu.layout == want &&
                               (u.storage || !u.vertex || t->gpu.vertex_reads);
         if (!readable) {
