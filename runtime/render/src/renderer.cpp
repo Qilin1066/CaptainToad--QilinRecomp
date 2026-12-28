@@ -2713,7 +2713,8 @@ void Replayer::copy(const CopyTexture& c) {
     // A resolve is colour only. For blits, use the actual Vulkan formats in case
     // either image fell back to a different format at allocation time.
     const bool resolve = si.samples != VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT &&
-                         si.format == di.format && same_size && si.aspect == VK_IMAGE_ASPECT_COLOR_BIT;
+                         si.format == di.format && same_size && si.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+                         (optimal_features(gpu_, di.format) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
     // Core Vulkan allows a direct copy between different image types only for 2D layers and 3D slices.
     const bool copy_types = si.type == di.type ||
                             (s3d && di.type == VK_IMAGE_TYPE_2D) || (d3d && si.type == VK_IMAGE_TYPE_2D);
@@ -2738,6 +2739,18 @@ void Replayer::copy(const CopyTexture& c) {
     const auto copied_height = static_cast<uint32_t>(blit ? dh : std::min(sh, dh));
     const bool whole_level = !dx && !dy && copied_width == dst_width && copied_height == dst_height;
     const bool all = whole_level && di.levels == 1 && zn == d_count;
+    std::optional<GpuImage> resolved_layers;
+    if (resolve && d3d) {
+        // Some drivers fail to resolve directly into a volume. Resolve array
+        // layers to an ordinary 2D array, then copy those layers to the slices.
+        resolved_layers.emplace(make_image(di.format, di.aspect, Dim::D2Array, copied_width, copied_height, zn, 1, 1, false));
+        if (!*resolved_layers || resolved_layers->layers != zn) {
+            retire(*resolved_layers);
+            note(failed, 10, "could not allocate the array for a 3D multisample resolve");
+            return;
+        }
+        queue_barrier(*resolved_layers, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    }
     queue_barrier(si, slay);
     if (!same) {
         if (whole_level && di.held.aspects) discard_held_color(di, dl, c.dst_z, zn);
@@ -2750,11 +2763,18 @@ void Replayer::copy(const CopyTexture& c) {
     const int32_t sz = s3d ? int32_t(c.src_z) : 0, dz = d3d ? int32_t(c.dst_z) : 0;
     const uint32_t ze = s3d || d3d ? zn : 1;
     if (resolve) {
-        VkImageResolve r{};
-        r.srcSubresource = ss, r.dstSubresource = ds;
-        r.srcOffset = {sx, sy, sz}, r.dstOffset = {dx, dy, dz};
-        r.extent = {copied_width, copied_height, ze};
-        vkCmdResolveImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &r);
+        if (resolved_layers) {
+            const VkImageSubresourceLayers layers{di.aspect, 0, 0, zn};
+            const VkImageResolve region{ss, {sx, sy, 0}, layers, {}, {copied_width, copied_height, 1}};
+            vkCmdResolveImage(cur_->cmd, si.image, slay, resolved_layers->image, resolved_layers->layout, 1, &region);
+            barrier(*resolved_layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            const VkImageCopy slices{layers, {}, ds, {dx, dy, dz}, {copied_width, copied_height, zn}};
+            vkCmdCopyImage(cur_->cmd, resolved_layers->image, resolved_layers->layout, di.image, dlay, 1, &slices);
+            retire(*resolved_layers);
+        } else {
+            const VkImageResolve region{ss, {sx, sy, 0}, ds, {dx, dy, 0}, {copied_width, copied_height, 1}};
+            vkCmdResolveImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &region);
+        }
     } else if (direct) {
         VkImageCopy r{};
         r.srcSubresource = ss, r.dstSubresource = ds;

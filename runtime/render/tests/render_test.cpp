@@ -945,6 +945,43 @@ int main() {
         }
     }
 
+    // Resolve a subrange of a multisampled array into an offset in a 3D image.
+    {
+        constexpr VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+        constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        VkImageFormatProperties limits{};
+        if (vkGetPhysicalDeviceImageFormatProperties(display.gpu().physical, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                     usage, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, &limits) == VK_SUCCESS &&
+            (limits.sampleCounts & VK_SAMPLE_COUNT_4_BIT) && limits.maxArrayLayers >= 3) {
+            constexpr TextureId msaa = 0x22303, volume = 0x22304;
+            TextureDesc desc = target_desc(kRgba8, 8, 8, false);
+            desc.depth = 3;
+            desc.dim = Dim::D2MultisampleArray;
+            desc.samples = 4;
+            create_texture(msaa, desc);
+            desc.dim = Dim::D3;
+            desc.samples = 1;
+            create_texture(volume, desc);
+            SetRenderTargets first{{msaa}, 0, {}}, second = first;
+            first.views[0].layer = 1;
+            second.views[0].layer = 2;
+            const CopyTexture resolve{msaa, volume, 0, 0, {0, 0, 8, 8}, {0, 0, 8, 8}, 1, 2, 1, 2};
+            run({SetScissor{whole()}, first, ClearColor{0, {1, 0, 0, 1}, 0xF},
+                 second, ClearColor{0, {0, 1, 0, 1}, 0xF}, resolve,
+                 CopyTexture{volume, kWindow, 0, 0, {0, 0, 8, 8}, {0, 0, 8, 8}, 1, 1},
+                 CopyTexture{volume, kWindow, 0, 0, {0, 0, 8, 8}, {8, 0, 8, 8}, 2, 1},
+                 CopyTexture{volume, kWindow, 0, 0, {0, 0, 8, 8}, {16, 0, 8, 8}, 0, 1}});
+            present(kWindow);
+            pump();
+            finish();
+            const auto img = display.read_back();
+            expect(is(img, 7, 7, 255, 0, 0) && is(img, 15, 7, 0, 255, 0) && is(img, 23, 7, 0, 0, 0),
+                   "resolve: each selected multisampled layer reaches its own 3D slice");
+            destroy_texture(msaa), destroy_texture(volume);
+        }
+    }
+
     // 3. Uploads: a 16x16 block-linear texture (blocks of 2 GOBs) and a pitch texture with padded rows, copied in.
     std::vector<uint8_t> tiled(2 * 512);  // 64 bytes (16 texels) wide, 16 rows: one block of 2 GOBs
     for (uint32_t y = 0; y < 16; ++y)
