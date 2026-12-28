@@ -2988,6 +2988,36 @@ int main() {
     }
     detach();
 
+    // An inline update also reaches vertex data whose binding stays the same.
+    attach(display);
+    {
+        Vertices red, green;
+        red.quad(-1, -1, 1, 1, 0, 1, 0, 0, 1);
+        green.quad(-1, -1, 1, 1, 0, 0, 1, 0, 1);
+        const float vertex_tint[]{1, 1, 1, 1};
+        const std::vector<uint8_t> update(green.bytes(), green.bytes() + green.size());
+        create_program(kFlat, flat);
+        create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
+        run(with_setup({
+            BindVertexBuffer{0, red.bytes(), red.size()},
+            BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(vertex_tint), sizeof vertex_tint},
+            SetScissor{{0, 0, kW / 2, kH}}, Draw{7, 0, 4, 0, 1},
+            Draw{7, 0, 4, 0, 1},
+            UpdateUniformBuffer{reinterpret_cast<uint8_t*>(red.data.data()), update},
+            SetScissor{{int32_t(kW / 2), 0, kW / 2, kH}}, Draw{7, 0, 4, 0, 1},
+        }));
+        present(kWindow);
+        pump();
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 255, 0, 0) && is(img, kW - 5, 5, 0, 255, 0),
+               "draw: a vertex update replaces the input slice without a new bind");
+        destroy_program(kFlat);
+        destroy_texture(kWindow);
+        finish();
+    }
+    detach();
+
     // Select absent pools, then register them without rebinding. Grow those pools and
     // add other pools before using the same draw state again.
     attach(display);

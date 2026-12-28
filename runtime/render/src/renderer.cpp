@@ -352,7 +352,8 @@ Replayer::~Replayer() {
             for (SamplerEntry& e : pool) e = {e.desc};
         // The state the game set, which it may never set again. (Not where its uniforms were copied to.)
         for (auto& stage : draw_.uniforms)
-            for (DrawState::UniformBuffer& u : stage) u.copy = {}, u.epoch = 0;
+            for (auto& u : stage) u.copy = {}, u.epoch = 0;
+        for (auto& v : draw_.vertex_buffers) v.copy = {}, v.epoch = 0;
         kept.state = std::move(static_cast<KeptState&>(*this));
     }
     for (auto& dump : pending_dumps_) dump.buffer.destroy(gpu_);
@@ -715,7 +716,7 @@ void Replayer::log_stats(uint64_t presents) {
     static constexpr const char* kNames[kStatCount] = {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
         "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
-        "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused"};
+        "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused", "vertex-copies-reused"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);

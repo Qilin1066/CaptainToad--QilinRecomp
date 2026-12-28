@@ -247,7 +247,7 @@ struct Texture {
 enum Stat : uint32_t {
     kDraws, kDrawn, kNoProgram, kInvalidProgram, kUnsupportedStage, kNoVertexStage, kNoTargets, kEmptyViewport,
     kEmptyScissor, kNoPipeline, kPipelineBuilding, kPasses, kClears, kCopies, kDispatches, kUploads, kGuestWritesIgnored, kShownDirectly,
-    kSupportUploads, kSupportReused, kPoolLookups, kPoolReused, kQuadIndicesReused, kStatCount
+    kSupportUploads, kSupportReused, kPoolLookups, kPoolReused, kQuadIndicesReused, kVertexCopiesReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -560,19 +560,19 @@ struct DrawState {
         const uint8_t* memory = nullptr;
         uint64_t size = 0;
     };
-    struct UniformBuffer : Buffer {
+    struct CachedBuffer : Buffer {
         Slice copy;          // the copy its draws read, while `epoch` is Replayer::copies_epoch_
         uint64_t epoch = 0;
         void bind(const uint8_t* at, uint64_t bytes) {
             if (memory != at || size != bytes) memory = at, size = bytes, epoch = 0;
         }
     };
-    std::array<std::array<UniformBuffer, 18>, 6> uniforms{};  // c[3 + n] per stage
+    std::array<std::array<CachedBuffer, 18>, 6> uniforms{};  // c[3 + n] per stage
     std::array<std::array<Buffer, 16>, 6> storage{};
     std::array<std::array<uint64_t, 32>, 6> textures{};  // handles, by binding n (c[2] word 8 + 2n)
     std::array<std::array<uint64_t, 8>, 6> images{};
     uint64_t texture_pool = 0, sampler_pool = 0;
-    std::array<Buffer, 16> vertex_buffers{};
+    std::array<CachedBuffer, 16> vertex_buffers{};
     std::vector<VertexAttrib> attribs;
     std::vector<VertexStream> streams;
     std::array<SetBlend, 8> blend{};

@@ -308,7 +308,7 @@ void Replayer::state(const Command& c) {
                 if (b.index < 8) d.images[stage(b.stage)][b.index] = b.handle;
             },
             [&](const BindVertexBuffer& b) {
-                if (b.index < 16) d.vertex_buffers[b.index] = {b.memory, b.size};
+                if (b.index < 16) d.vertex_buffers[b.index].bind(b.memory, b.size);
             },
             [&](const Boxed<SetVertexAttribs>& a) { keyed(kPartAttribs, d.attribs, a->attribs); },
             [&](const Boxed<SetVertexStreams>& s) { keyed(kPartStreams, d.streams, s->streams); },
@@ -493,7 +493,7 @@ Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size, bool ours, bool
     }
     if (!ours) {
         if (const Slice kept = kept_copy(memory, size); kept.buffer) {
-            cur_->copied.add(kept);
+            if (cur_->copied.add(kept)) ++copies_epoch_;
             return kept;
         }
     }
@@ -516,8 +516,8 @@ Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size, bool ours, bool
     }
     s.size = size;
     s.source = memory;
-    // (In place of a shorter one, or of one shaders can't write: only where shaders write may the two say different things.)
-    if (cur_->copied.add(s) && (ours || !cur_->write_backs.empty())) ++copies_epoch_;
+    // A bind can hold the earlier slice. Revalidate it if the table now prefers another copy.
+    if (cur_->copied.add(s)) ++copies_epoch_;
     return s;
 }
 
@@ -1271,7 +1271,7 @@ Slice Replayer::uniform_slice(const Program& p, const ShaderStage& st, uint32_t 
         }
         default: {
             if (slot - 3 >= 18) return zeros();
-            DrawState::UniformBuffer& u = draw_.uniforms[s][slot - 3];
+            auto& u = draw_.uniforms[s][slot - 3];
             if (!u.memory || !u.size) return zeros();
             // (What the shader reads of it: the game binds one of 64 KiB, writes a few words into it a score of times a
             // frame, and every copy was of the whole.)
@@ -2047,7 +2047,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     const uint64_t instance_end = uint64_t(first_instance) + instances;
     for (uint32_t remaining = streams & 0xFFFFu; remaining; remaining &= remaining - 1) {
         const auto s = uint32_t(std::countr_zero(remaining));
-        const DrawState::Buffer& b = draw_.vertex_buffers[s];
+        auto& b = draw_.vertex_buffers[s];
         const VkDeviceSize stride = s < draw_.streams.size() ? draw_.streams[s].stride : 0;
         const uint32_t divisor = s < draw_.streams.size() ? draw_.streams[s].divisor : 0;
         Slice sl = zeros();
@@ -2075,7 +2075,13 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
                 std::memcpy(sl.data, b.memory, b.size);
                 std::memset(sl.data + b.size, 0, end - b.size);
             } else {
-                sl = copy_guest(b.memory, b.size);
+                if (b.epoch != copies_epoch_) {
+                    b.copy = copy_guest(b.memory, b.size);
+                    b.epoch = copies_epoch_;
+                } else {
+                    ++stats_[kVertexCopiesReused];
+                }
+                sl = b.copy;
             }
         }
         bind_stream(s, sl, stride);
