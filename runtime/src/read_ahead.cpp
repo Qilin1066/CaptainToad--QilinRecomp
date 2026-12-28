@@ -122,7 +122,7 @@ struct ReadAhead::Work {
         bool look = false;
         {
             const std::lock_guard hold(lock);
-            look = is_packed(name) && checked.insert(name).second;
+            look = is_packed(name) && !checked.contains(name);
         }
         PackedCheck check;
         std::error_code error;
@@ -141,9 +141,10 @@ struct ReadAhead::Work {
             if (stop) return;
         }
         // (A file that couldn't be read to its end says nothing of its contents: the game's own reads tell of the drive.)
-        if (look && at == size) {
+        if (look && at == size && !error) {
             if (const char* problem = check.problem()) uses.damaged(*path, problem);
             const std::lock_guard hold(lock);
+            checked.insert(name);
             ++counts.checked;
         }
     }

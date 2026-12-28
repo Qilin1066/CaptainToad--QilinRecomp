@@ -358,6 +358,46 @@ void packed_check_queue() {
     fs::remove_all(root, ec);
 }
 
+void packed_check_retry() {
+    const fs::path root = fs::temp_directory_path() / ("toad_read_ahead_retry_" + std::to_string(std::random_device{}()));
+    const fs::path file = root / "Interrupted.szs";
+    put(file, packed_text("a file shortened before its first read"));
+    std::atomic<bool> shorten{false}, shortened{false}, warned{false};
+    unsigned lookups = 0;  // only the reader thread
+    nx::ReadAhead::Uses uses;
+    uses.order = root / "loading-order.txt";
+    uses.log = [](const std::string&) {};
+    uses.damaged = [&](const fs::path&, const char*) { warned = true; };
+    uses.find = [&](std::string_view) -> std::optional<fs::path> {
+        shorten = ++lookups == 1;
+        return file;
+    };
+    uses.now = [&] {
+        if (shorten.exchange(false)) {
+            std::error_code ec;
+            fs::resize_file(file, 0, ec);
+            shortened = !ec;
+        }
+        return nx::LoadOrder::Clock::now();
+    };
+    {
+        const std::unique_ptr<nx::ReadAhead> game(nx::ReadAhead::start(uses));
+        check(game != nullptr, "packed check retry: worker starts");
+        if (game) {
+            game->opened("rom:Interrupted.szs");
+            for (int wait = 0; wait < 100 && !(shortened && game->counts().idle); ++wait) std::this_thread::sleep_for(5ms);
+            check(shortened && game->counts().idle && game->counts().checked == 0 && !warned,
+                  "a file shortened mid-read has not been checked");
+            put(file, {'Y', 'a', 'z', '0'});
+            game->opened("rom:Interrupted.szs");
+            for (int wait = 0; wait < 100 && game->counts().checked != 1; ++wait) std::this_thread::sleep_for(5ms);
+            check(warned && game->counts().checked == 1, "a subsequent open retries the incomplete packed-file check");
+        }
+    }
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
 // The course after the one played is read while the game reads nothing, and only with memory to spare for it.
 void next_course() {
     const fs::path root = fs::temp_directory_path() / ("toad_read_ahead_next_" + std::to_string(std::random_device{}()));
@@ -466,6 +506,7 @@ int main() {
     order();
     reading();
     packed_check_queue();
+    packed_check_retry();
     courses();
     next_course();
     if (failures) return 1;
