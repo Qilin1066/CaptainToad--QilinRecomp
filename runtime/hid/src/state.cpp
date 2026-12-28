@@ -113,13 +113,16 @@ bool connected(int player) {
 qilin::host::PadState poll_pad(int player) {
     using namespace qilin::host;
     PadState pad;
-    if (g_source && player >= 0 && player < kPlayers && g_source->focused()) {
+    const bool valid_player = player >= 0 && player < kPlayers;
+    const bool focused = valid_player && g_source && g_source->focused();
+    if (focused) {
         PadState keyboard, controller;
         if (split_pads(keyboard, controller)) pad = player == 0 ? keyboard : player == 1 ? controller : PadState{};
         else pad = g_source->pad(player);
     }
     pad.buttons &= ~uint32_t(kPadClick | kPadMouseRight | kPadMouseMiddle);  // the mouse is the touch screen
-    if (player >= 0 && player < kPlayers) {
+    // Background polls suppress input, but are not physical button releases for edge-triggered actions.
+    if (focused) {
         const bool press = (pad.buttons & kPadRecentre) != 0;
         if (press && !g_recentre_held[size_t(player)]) {
             recentre(player);
@@ -128,14 +131,15 @@ qilin::host::PadState poll_pad(int player) {
         g_recentre_held[size_t(player)] = press;
     }
     pad.buttons &= ~kPadRecentre;
-    if (g_config.kept_button && player >= 0 && player < kPlayers) {
+    if (g_config.kept_button && valid_player) {
         Kept& k = g_kept[size_t(player)];
-        const bool press = (pad.buttons & g_config.kept_button) != 0;
-        if (!connected(player)) k.on = false;
-        else if (press && !k.pressed) k.on = !k.on;
-        k.pressed = press;
-        // (Not while nothing is read: the window in the background.)
-        if (k.on && g_source && g_source->focused()) pad.buttons |= g_config.kept_button;
+        if (!connected(player)) k = {};
+        else if (focused) {
+            const bool press = (pad.buttons & g_config.kept_button) != 0;
+            if (press && !k.pressed) k.on = !k.on;
+            k.pressed = press;
+            if (k.on) pad.buttons |= g_config.kept_button;
+        }
     }
     if (pad.buttons & g_config.camera_button) {
         if (pad.left_x != 0 || pad.left_y != 0) pad.right_x = pad.left_x, pad.right_y = pad.left_y;
@@ -151,9 +155,11 @@ qilin::host::PadState poll_pad(int player) {
                                                                   : std::chrono::duration<float>(now - p.last).count();
     dt = std::clamp(dt, 0.0f, 0.1f);
     p.last = now;
-    const bool toggle = (pad.buttons & g_config.pointer_toggle) != 0;
-    if (toggle && !p.toggle_held) p.on = !p.on;
-    p.toggle_held = toggle;
+    if (focused) {
+        const bool toggle = (pad.buttons & g_config.pointer_toggle) != 0;
+        if (toggle && !p.toggle_held) p.on = !p.on;
+        p.toggle_held = toggle;
+    }
     pad.buttons &= ~g_config.pointer_toggle;
     p.touching = false;
     p.turn_x = p.turn_z = 0;

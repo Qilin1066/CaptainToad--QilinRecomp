@@ -655,6 +655,57 @@ void touch_tests(Fake& fake) {
     set_config(Config{});
 }
 
+void focus_edge_tests(Fake& fake) {
+    Config cfg;
+    cfg.kept_button = qilin::host::kPadX;
+    set_config(cfg);
+    reset();
+    const uint32_t handheld = kNpadHandheld;
+    NpadState state{};
+    const auto read = [&] { hle(kGetHandheld, addr(&state), 1, addr(&handheld)); };
+
+    fake.pads[0].buttons = qilin::host::kPadR3 | qilin::host::kPadX;
+    read();
+    check(stick_pointer_on() && (state.buttons & kNpadY), "a press enables the pointer and the kept button");
+    fake.focus = false;
+    read();
+    check(!(state.buttons & kNpadY), "the kept button is suppressed in the background");
+    fake.focus = true;
+    read();
+    check(stick_pointer_on(), "holding the pointer toggle through focus loss does not toggle it again");
+    fake.pads[0].buttons = 0;
+    read();
+    check((state.buttons & kNpadY) != 0, "holding the kept button through focus loss leaves its latch set");
+
+    fake.pads[0].buttons = qilin::host::kPadR3 | qilin::host::kPadX;
+    read();
+    fake.pads[0].buttons = 0;
+    read();
+    check(!stick_pointer_on() && !(state.buttons & kNpadY), "releasing and pressing again still toggles both features");
+
+    cfg.handheld = false;
+    set_config(cfg);
+    const uint32_t second = 1;
+    const auto read_second = [&] { hle(kGetFullKey, addr(&state), 1, addr(&second)); };
+    fake.present[1] = true;
+    fake.pads[1].buttons = qilin::host::kPadX;
+    read_second();
+    check((state.buttons & kNpadY) != 0, "the second player presses the kept button before disconnecting");
+    fake.focus = false;
+    fake.present[1] = false;
+    read_second();
+    check(state.attributes == 0, "the disconnected second player is unavailable while unfocused");
+    fake.focus = true;
+    fake.present[1] = true;
+    read_second();
+    fake.pads[1].buttons = 0;
+    read_second();
+    check((state.buttons & kNpadY) != 0, "the replacement controller's first press sets its kept button");
+    fake.present[1] = false;
+    set_config(Config{});
+    reset();
+}
+
 void sixaxis_tests(Fake& fake) {
     Config cfg;
     set_config(cfg);
@@ -1289,6 +1340,7 @@ int main() {
     vibration_file_tests();
     npad_tests(fake);
     touch_tests(fake);
+    focus_edge_tests(fake);
     sixaxis_tests(fake);
     vibration_tests(fake);
     coop_tests(fake);
