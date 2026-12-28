@@ -185,6 +185,7 @@ struct GpuImage {
         VkImageAspectFlags aspects = 0;  // 0: none
         VkImageView view = VK_NULL_HANDLE;
         VkExtent2D extent{};
+        uint32_t level = 0, layer = 0;
         VkClearValue color{}, depth{}, stencil{};
     } held;
     uint64_t early = 0;  // made readable ahead of being read, for the pass on these targets (Replayer::read_later_), and not read since
@@ -276,7 +277,7 @@ enum Stat : uint32_t {
     kWriteBackIndexHits, kPendingWriteScansSkipped, kGuestCopyEntriesSkipped, kGuestCopySlotsClearedDirectly,
     kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kReadHintRangesReused, kTargetLocationsReused,
     kFixedFeedbackLodsUsed, kFeedbackPoolSourcesReused, kSameDrawFeedbackCopiesReused,
-    kCleanCopyMipsSkipped, kJoinBarrierEntriesSkipped, kIndexedMipBarriers, kStatCount
+    kCleanCopyMipsSkipped, kJoinBarrierEntriesSkipped, kIndexedMipBarriers, kOverwrittenColorClearsSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -842,6 +843,7 @@ private:
     void end_pass();     // ended (the clears it holds done), if it was open
     bool hold_clears();                 // a pass nothing was drawn in: its clears left to the next on those targets
     void clear_held(GpuImage& img);     // done now
+    void discard_held_color(GpuImage& img, uint32_t level, uint32_t layer, uint32_t layers);
     void clear_all_held();
     void forget_early(Texture& t);
     void forget_read_hints(TextureId id);

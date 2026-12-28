@@ -2273,6 +2273,49 @@ int main() {
         expect(is(img, 0, 0, 0, 255, 255) && is(img, 3, 3, 0, 255, 255), "clear texture: green only, clipped");
         expect(is(img, 16, 0, 0, 0, 0), "clear texture: nothing outside");
     }
+    {
+        constexpr TextureId mip_cleared = 0xA001, clipped_dst = 0xA002;
+        auto array = target_desc(kRgba8, 16, 16, false);
+        array.dim = Dim::D2Array;
+        array.levels = array.depth = 2;
+        create_texture(mip_cleared, array);
+        create_texture(clipped_dst, target_desc(kRgba8, 16, 16, false));
+        SetRenderTargets mip_attachment{{mip_cleared}, 0, {}};
+        mip_attachment.views[0].level = mip_attachment.views[0].layer = 1;
+        const Rect small{0, 0, 8, 8}, large{0, 0, 16, 16};
+        ClearTexture blue{mip_cleared, 1, 1, 1, small};
+        const auto blue_words = words(0, 0, 1, 1);
+        std::memcpy(blue.value, blue_words.data(), sizeof blue.value);
+        driver.begin = std::exchange(vkCmdBeginRendering, watched_pass);
+        const uint32_t passes_before = driver.passes;
+        run({SetScissor{whole()}, mip_attachment, ClearColor{0, {0, 1, 0, 1}, 0xF}, blue,
+             CopyTexture{mip_cleared, kWindow, 1, 0, small, small, 1, 1, 0, 1}});
+        finish();
+        expect(driver.passes == passes_before, "a transfer clear replaces the held clear of exactly the same mip and layer");
+
+        run({clear_texture(large, words(1, 0, 0, 1), 0xF), mip_attachment, ClearColor{0, {0, 1, 0, 1}, 0xF},
+             CopyTexture{kCleared, mip_cleared, 0, 1, small, small, 0, 1, 1, 1},
+             CopyTexture{mip_cleared, kWindow, 1, 0, small, {8, 0, 8, 8}, 1, 1, 0, 1}});
+        finish();
+        expect(driver.passes == passes_before, "a transfer copy replaces the held clear of exactly the same mip and layer");
+        vkCmdBeginRendering = driver.begin;
+
+        blue.layer = 0;
+        run({mip_attachment, ClearColor{0, {0, 1, 0, 1}, 0xF}, blue,
+             CopyTexture{mip_cleared, kWindow, 1, 0, small, {16, 0, 8, 8}, 1, 1, 0, 1},
+             SetRenderTargets{{clipped_dst}, 0, {}}, ClearColor{0, {0, 1, 0, 1}, 0xF},
+             CopyTexture{kCleared, clipped_dst, 0, 0, {8, 0, 16, 16}, large},
+             CopyTexture{clipped_dst, kWindow, 0, 0, large, {24, 0, 16, 16}}});
+        present(kWindow);
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 3, 3, 0, 0, 255) && is(img, 11, 3, 255, 0, 0), "the replacement clear and copy reach the window");
+        expect(is(img, 19, 3, 0, 255, 0), "clearing a sibling layer preserves the target's held clear");
+        expect(is(img, 27, 3, 255, 0, 0) && is(img, 35, 3, 0, 255, 0),
+               "a clipped source copy preserves the uncovered part of its destination");
+        destroy_texture(mip_cleared);
+        destroy_texture(clipped_dst);
+    }
     destroy_texture(kCleared);
     pump();
     finish();

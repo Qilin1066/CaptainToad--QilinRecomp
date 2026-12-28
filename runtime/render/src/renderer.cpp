@@ -743,7 +743,7 @@ void Replayer::log_stats(uint64_t presents) {
         "write-back-index-hits", "pending-write-scans-skipped", "guest-copy-entries-skipped", "guest-copy-slots-cleared-directly",
         "uniform-sets-after-unrelated-bind", "uniform-places-kept-with-new-support", "read-hint-ranges-reused", "target-locations-reused",
         "fixed-feedback-lods-used", "feedback-pool-sources-reused", "same-draw-feedback-copies-reused",
-        "clean-copy-mips-skipped", "join-barrier-entries-skipped", "indexed-mip-barriers"};
+        "clean-copy-mips-skipped", "join-barrier-entries-skipped", "indexed-mip-barriers", "overwritten-color-clears-skipped"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -2379,6 +2379,7 @@ bool Replayer::hold_clears() {
         h.extent = pass_extents_[k];
         if (k < 8) {
             h.aspects = VK_IMAGE_ASPECT_COLOR_BIT, h.view = pass_color_[k].imageView, h.color = pass_color_[k].clearValue;
+            h.level = pass_write_levels_[k], h.layer = pass_write_layers_[k];
         } else {
             h.view = pass_depth_.imageView, h.depth = pass_depth_.clearValue, h.stencil = pass_stencil_.clearValue;
             if (pass_depth_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) h.aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -2389,6 +2390,15 @@ bool Replayer::hold_clears() {
     }
     pass_clears_ = false;
     return true;
+}
+
+// A transfer writing the entire selected level and layers makes an earlier attachment clear unnecessary.
+void Replayer::discard_held_color(GpuImage& img, uint32_t level, uint32_t layer, uint32_t layers) {
+    const auto& held = img.held;
+    if (held.aspects != VK_IMAGE_ASPECT_COLOR_BIT || held.level != level || held.layer < layer || held.layer - layer >= layers)
+        return;
+    img.held = {};
+    if (stats_on_) ++stats_[kOverwrittenColorClearsSkipped];
 }
 
 void Replayer::clear_held(GpuImage& img) {
@@ -2624,8 +2634,9 @@ void Replayer::copy(const CopyTexture& c) {
     on_upscaled(c.src, sl, sx, sy, sw, sh);
     on_upscaled(c.dst, dl, dx, dy, dw, dh);
     const bool same_size = sw == dw && sh == dh;
+    const uint32_t dst_width = std::max(di.width >> dl, 1u), dst_height = std::max(di.height >> dl, 1u);
     if (!clip(sx, sy, sw, sh, std::max(si.width >> sl, 1u), std::max(si.height >> sl, 1u)) ||
-        !clip(dx, dy, dw, dh, std::max(di.width >> dl, 1u), std::max(di.height >> dl, 1u)))
+        !clip(dx, dy, dw, dh, dst_width, dst_height))
         return;
     // The z ranges: layers of an array image, slices of a 3D one (at the level), as many as both have.
     const auto z_extent = [](const GpuImage& g, uint32_t level) {
@@ -2661,9 +2672,15 @@ void Replayer::copy(const CopyTexture& c) {
 
     const VkImageLayout slay = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     const VkImageLayout dlay = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    const bool all = di.levels == 1 && zn == z_extent(di, 0) && !dx && !dy && dw == di.width && dh == di.height;
+    const auto copied_width = static_cast<uint32_t>(blit ? dw : std::min(sw, dw));
+    const auto copied_height = static_cast<uint32_t>(blit ? dh : std::min(sh, dh));
+    const bool whole_level = !dx && !dy && copied_width == dst_width && copied_height == dst_height;
+    const bool all = whole_level && di.levels == 1 && zn == d_count;
     queue_barrier(si, slay);
-    if (!same) queue_barrier(di, dlay, true, all);
+    if (!same) {
+        if (whole_level && di.held.aspects) discard_held_color(di, dl, c.dst_z, zn);
+        queue_barrier(di, dlay, true, all);
+    }
     flush_barriers();
     // (A 3D image's slices are its z, an array's layers its subresources; a 2D-to-3D copy's counts must match.)
     const VkImageSubresourceLayers ss{si.aspect, sl, s3d ? 0 : c.src_z, s3d ? 1 : zn},
@@ -2674,13 +2691,13 @@ void Replayer::copy(const CopyTexture& c) {
         VkImageResolve r{};
         r.srcSubresource = ss, r.dstSubresource = ds;
         r.srcOffset = {sx, sy, sz}, r.dstOffset = {dx, dy, dz};
-        r.extent = {uint32_t(std::min(sw, dw)), uint32_t(std::min(sh, dh)), ze};
+        r.extent = {copied_width, copied_height, ze};
         vkCmdResolveImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &r);
     } else if (direct) {
         VkImageCopy r{};
         r.srcSubresource = ss, r.dstSubresource = ds;
         r.srcOffset = {sx, sy, sz}, r.dstOffset = {dx, dy, dz};
-        r.extent = {uint32_t(std::min(sw, dw)), uint32_t(std::min(sh, dh)), ze};
+        r.extent = {copied_width, copied_height, ze};
         vkCmdCopyImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &r);
     } else {
         VkImageBlit b{};

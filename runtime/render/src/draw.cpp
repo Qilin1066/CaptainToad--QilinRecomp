@@ -2844,7 +2844,13 @@ void Replayer::clear_texture(const ClearTexture& c) {
     if (whole) {
         VkClearColorValue v;
         std::memcpy(v.uint32, c.value, sizeof c.value);  // (the image's numeric type reads the words)
-        barrier(img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        if (img.held.aspects) {
+            const uint32_t cleared_layers = img.type == VK_IMAGE_TYPE_3D ? std::max(img.depth >> c.level, 1u) : layers;
+            discard_held_color(img, c.level, c.layer, cleared_layers);
+        }
+        const bool all = img.levels == 1 && layers == img.layers;
+        queue_barrier(img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, false, all);
+        flush_barriers();
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, c.level, 1, c.layer, layers};
         vkCmdClearColorImage(cur_->cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &range);
         wrote();
