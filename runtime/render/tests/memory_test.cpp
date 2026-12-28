@@ -26,6 +26,7 @@
 #include "nx/gpu/format.hpp"
 #include "nx/gpu/texture.hpp"
 #include "own_device.hpp"
+#include "pipeline_store.hpp"
 #include "row_crew.hpp"
 #include "texture_ahead.hpp"
 #include "write_lines.hpp"
@@ -1115,6 +1116,68 @@ void test_card_memory(const qilin::host::Gpu* gpu) {
     pool.destroy(b);
 }
 
+void test_texture_upload_scratch() {
+    TextureScratch scratch;
+    size_t growths = 0;
+    for (size_t size = 1; size <= 4097; ++size) {
+        const size_t old_capacity = scratch.capacity();
+        const auto bytes = scratch.for_write(size);
+        expect(bytes.size() == size && scratch.capacity() >= size, "texture scratch: fits the requested span");
+        growths += scratch.capacity() != old_capacity;
+    }
+    expect(growths == 14, "texture scratch: incremental growth reuses storage");
+    const size_t large = TextureScratch::kKeepBytes + 1;
+    expect(scratch.for_write(large).size() == large && scratch.capacity() == large,
+           "texture scratch: oversized one-off uploads have no reserve");
+
+    constexpr size_t rows = 17;
+    std::array<uint8_t, rows * 40> input{};
+    for (size_t i = 0; i < input.size(); ++i) input[i] = uint8_t(i * 7 + i / 5);
+    for (const auto& [row_bytes, stride] : {std::pair{24u, 24u}, {23u, 23u}, {24u, 40u}}) {
+        Hasher reference;
+        for (size_t row = 0; row < rows; ++row) reference.bytes(input.data() + row * stride, row_bytes);
+        const TextureSourceCheck check{row_bytes, rows, stride};
+        expect(check.fingerprint(input.data()) == reference.done().lo,
+               "texture fingerprint: contiguous batching preserves the row-by-row digest");
+    }
+}
+
+void test_pitched_upload_rows() {
+    using nx::render::TextureDesc;
+    constexpr uint32_t width = 1024, height = 1025, stride = 4736;
+    constexpr size_t row_bytes = width * 4;
+    std::vector<uint8_t> source(size_t{height - 1} * stride + row_bytes, 0xea);
+    std::vector<uint8_t> serial(row_bytes * height), shared(serial.size());
+    for (size_t row = 0; row < height; ++row)
+        std::fill_n(source.data() + row * stride, row_bytes, uint8_t(row));
+    HostFormat format;
+    format.upload = true;
+    format.bytes = 4;
+    TextureDesc desc;
+    desc.width = width;
+    desc.height = height;
+    desc.stride = stride;
+    desc.memory = source.data();
+    desc.storage_size = source.size();
+    LinearData data;
+    const bool copied_serial = linear_data(desc, format, data,
+        [&](size_t size) -> uint8_t* { return size == serial.size() ? serial.data() : nullptr; }, false);
+    TextureSourceCheck check;
+    bool captured = false;
+    const bool copied_shared = linear_data(desc, format, data,
+        [&](size_t size) -> uint8_t* { return size == shared.size() ? shared.data() : nullptr; }, true, shared.size(),
+        &check, [&] {
+            captured = shared == serial;
+            return true;
+        });
+    bool matched = copied_serial && copied_shared && captured && shared == serial;
+    for (size_t row = 0; matched && row < height; ++row)
+        matched = std::ranges::all_of(std::span(shared).subspan(row * row_bytes, row_bytes),
+                                     [=](uint8_t byte) { return byte == uint8_t(row); });
+    expect(matched && check.fingerprint(source.data()) == check.hash,
+           "pitched upload: the shared copy skips padding and finishes before releasing the source");
+}
+
 int main() {
     test_row_crew();
     test_card_memory(nullptr);
@@ -1124,6 +1187,8 @@ int main() {
     test_sampler_cache();
     test_border_color();
     test_depth_bias_units();
+    test_texture_upload_scratch();
+    test_pitched_upload_rows();
     toad_test::OwnDevice dev;
     if (!dev.create(false)) {
         std::printf("memory_test: no Vulkan 1.3 device: the pool's own tests skipped (%d failure(s) before)\n", failures);

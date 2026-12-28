@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <new>
 #include <span>
@@ -138,14 +139,19 @@ VkFormat fallback_format(VkFormat format) {
 
 uint64_t TextureSourceCheck::fingerprint(const uint8_t* memory) const {
     Hasher hasher;
-    for (size_t row = 0; row < rows; ++row) hasher.bytes(memory + row * stride, row_bytes);
+    // Aligned contiguous rows have the same word boundaries as one large input.
+    if (stride == row_bytes && row_bytes % sizeof(uint64_t) == 0)
+        hasher.bytes(memory, rows * row_bytes);
+    else
+        for (size_t row = 0; row < rows; ++row) hasher.bytes(memory + row * stride, row_bytes);
     return hasher.done().lo;
 }
 
 std::span<uint8_t> TextureScratch::for_write(size_t size) {
     if (size > capacity()) {
-        data_ = std::make_unique_for_overwrite<uint8_t[]>(size);
-        capacity_ = size;
+        const size_t next = size <= kKeepBytes ? std::bit_ceil(size) : size;
+        data_ = std::make_unique_for_overwrite<uint8_t[]>(next);
+        capacity_ = next;
     }
     return {data_.get(), size};
 }
@@ -285,8 +291,13 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
         if (tight) {
             std::memcpy(into.data(), storage, input_size);
         } else if (desc.stride) {
-            for (uint64_t y = 0; y < rows; ++y)
-                std::memcpy(into.data() + y * row_bytes, storage + y * desc.stride, static_cast<size_t>(row_bytes));
+            const auto pack = [&](uint64_t first, uint64_t last) {
+                for (uint64_t y = first; y < last; ++y)
+                    std::memcpy(into.data() + y * row_bytes, storage + y * desc.stride, size_t(row_bytes));
+            };
+            // Keep narrow or small uploads on the render thread and leave speculative snapshots on their own worker.
+            if (share && rows >= 64 && input_size >= (size_t{4} << 20)) share(rows, pack);
+            else pack(0, rows);
         } else if (!nx::gpu::deswizzle_texture(layout, {storage, size_t(layout.tiled_size)}, into, share)) {
             return fail();
         }

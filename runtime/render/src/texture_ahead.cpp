@@ -255,7 +255,7 @@ void TextureAhead::work() {
         }
         // The oldest that nothing has drawn make room.
         while (bytes_ > kMostBytes) drop(entries_.find(held_.front())->second);
-        if (scratch.capacity() > (size_t{16} << 20)) scratch = {};
+        if (scratch.capacity() > TextureScratch::kKeepBytes) scratch = {};
         idle_.notify_all();
     }
 }

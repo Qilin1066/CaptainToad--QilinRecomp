@@ -62,6 +62,7 @@ struct TextureSourceCheck {
 // Repacking writes every byte a decoder reads. Alignment gaps between mips are never read.
 class TextureScratch {
 public:
+    static constexpr size_t kKeepBytes = size_t{16} << 20;
     std::span<uint8_t> for_write(size_t size);
     size_t capacity() const { return data_ ? capacity_ : 0; }
     nx::gpu::TextureLayout layout;

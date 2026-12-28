@@ -1698,7 +1698,8 @@ void Replayer::upload(TextureId id, Texture& t) {
     vkCmdCopyBufferToImage(cur_->cmd, staging.buffer, t.gpu.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            static_cast<uint32_t>(data.regions.size()), data.regions.data());
     // (Memory of this size comes from the system page by page: kept for the next texture, a huge one's not.)
-    if (data.bytes.capacity() > (size_t{16} << 20) || data.scratch.capacity() > (size_t{16} << 20)) data = {};
+    if (data.bytes.capacity() > TextureScratch::kKeepBytes || data.scratch.capacity() > TextureScratch::kKeepBytes)
+        data = {};
 }
 
 // ---- replay -----------------------------------------------------------------------------------------------------
