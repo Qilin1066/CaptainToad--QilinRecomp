@@ -2496,7 +2496,8 @@ int main() {
     run({SetRenderTargets{{stable}, 0, {}}, SetScissor{whole()}, ClearColor{0, {0, 1, 0, 1}, 0xF},
          SetRenderTargets{{changed}, 0, {}}, ClearColor{0, {1, 0, 0, 1}, 0xF}, stable_sample, changed_sample,
          base_mip, lower_mip, array_base, array_lower, SetRenderTargets{{}, snapshots_depth, {}},
-         ClearDepthStencil{0.75f, true, 7, 0xFF}});
+         ClearDepthStencil{1.0f, false, 3, 0xFF},
+         ClearDepthStencil{0.75f, true, 4, 0x04}});  // stencil becomes 7 through a masked clear before the depth clear
     SetDepthStencil read_only_depth;
     read_only_depth.depth_test = true;
     read_only_depth.depth_write = false;

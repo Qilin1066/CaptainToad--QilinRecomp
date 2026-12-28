@@ -255,7 +255,7 @@ enum Stat : uint32_t {
     kTargetChecks, kTargetChecksReused, kTargetsRepeated, kTextureLookupsReused, kAttachmentViewsReused, kViewFitsSkipped,
     kDescriptorBindSkips, kDescriptorOffsetsReused, kUniformSetsReused, kScissorRectsReused, kPassKeysSkipped,
     kPassKeysReused, kReadHintsSkipped, kReadHintLookupsReused, kEarlyHintsSkipped, kBarrierEntriesSkipped, kBarrierMerges,
-    kHeldClearLookupsSkipped, kStatCount
+    kHeldClearLookupsSkipped, kAttachmentWriteLookupsSkipped, kDepthClearLookupsSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -989,6 +989,7 @@ private:
     bool pass_left_ = false;         // begun, and other targets are set since: pass_targets_ are the pass's
     SetRenderTargets pass_targets_;
     uint32_t pass_write_pending_ = 0;  // attachments whose first write has not been recorded
+    std::array<Texture*, 9> pass_textures_{};  // valid for occupied slots until end_pass, including while pass_left_
     std::array<uint32_t, 9> pass_write_levels_{}, pass_write_layers_{};  // actual subresource at each slot
     uint32_t pass_base_readback_ = 0;     // CPU-visible colour attachments bound at base mip and layer
     uint32_t pass_kept_ = 0;         // what it leaves alone and so neither loads nor stores (used_ahead()'s bits)

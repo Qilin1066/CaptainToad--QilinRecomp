@@ -718,7 +718,8 @@ void Replayer::log_stats(uint64_t presents) {
         "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
         "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused", "vertex-copies-reused", "index-copies-reused",
         "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused", "uniform-sets-reused", "scissor-rects-reused", "pass-keys-skipped", "pass-keys-reused", "read-hints-skipped", "read-hint-lookups-reused", "early-hints-skipped",
-        "barrier-entries-skipped", "barrier-merges", "held-clear-lookups-skipped"};
+        "barrier-entries-skipped", "barrier-merges", "held-clear-lookups-skipped", "attachment-write-lookups-skipped",
+        "depth-clear-lookups-skipped"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -2040,6 +2041,7 @@ bool Replayer::begin_pass() {
             queue_barrier(t->gpu, pass_local_ == k ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
         }
         pass_write_pending_ |= 1u << k;
+        pass_textures_[k] = t;
         pass_write_levels_[k] = at.level;
         pass_write_layers_[k] = at.layer;
         if (t->desc.window) {
@@ -2066,6 +2068,7 @@ bool Replayer::begin_pass() {
         forget_early(*depth);
         if ((pass_depth_read_ || !take(8, depth->gpu, dat)) && (!pass_depth_read_ || depth->gpu.layout != layout))
             queue_barrier(depth->gpu, layout);
+        pass_textures_[8] = depth;
         if (!pass_depth_read_) {
             if (depth->desc.window) depth->drawn = true;
             pass_write_pending_ |= kDepthWritten;
@@ -2260,14 +2263,13 @@ bool Replayer::hold_clears() {
         if (k < 8) return pass_color_[k].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
         return pass_depth_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || pass_stencil_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
     };
-    std::array<GpuImage*, 9> images{};
+    uint32_t deferred = 0;
     for (size_t k = 0; k < pass_has_.size(); ++k) {
         if (!cleared(k)) continue;
         const TextureId id = k == 8 ? targets_.depth : targets_.colors[k];
-        const auto it = textures().find(id);
-        if (it == textures().end() || !it->second.gpu) return false;
-        auto& img = it->second.gpu;
-        if (img.held.aspects || img.layout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ||
+        const auto& img = pass_textures_[k]->gpu;
+        if (stats_on_) ++stats_[kHeldClearLookupsSkipped];
+        if (!img || img.held.aspects || img.layout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ||
             pass_extents_[k].width != pass_area_.extent.width || pass_extents_[k].height != pass_area_.extent.height)
             return false;
         for (size_t j = 0; j < k; ++j) {
@@ -2275,12 +2277,12 @@ bool Replayer::hold_clears() {
             if (stats_on_) ++stats_[kHeldClearLookupsSkipped];
             if (targets_.colors[j] == id) return false;  // two slices of one image cannot share a held clear
         }
-        images[k] = &img;
+        deferred |= 1u << k;
     }
-    for (size_t k = 0; k < images.size(); ++k) {
-        if (!images[k]) continue;
+    for (; deferred; deferred &= deferred - 1) {
+        const auto k = std::countr_zero(deferred);
         if (stats_on_) ++stats_[kHeldClearLookupsSkipped];
-        GpuImage::Held& h = images[k]->held;
+        GpuImage::Held& h = pass_textures_[k]->gpu.held;
         h.extent = pass_extents_[k];
         if (k < 8) {
             h.aspects = VK_IMAGE_ASPECT_COLOR_BIT, h.view = pass_color_[k].imageView, h.color = pass_color_[k].clearValue;
@@ -2426,16 +2428,16 @@ void Replayer::clear_depth_stencil(const ClearDepthStencil& c) {
     if (!targets_.depth || !begin_pass() || !pass_has_[8]) return;
     ++stats_[kClears];
     trace_event("clear depth", targets_.depth);
-    const Texture& t = textures().at(targets_.depth);
+    if (stats_on_) ++stats_[kDepthClearLookupsSkipped];
     VkImageAspectFlags aspect = 0;
     if (c.clear_depth) aspect |= VK_IMAGE_ASPECT_DEPTH_BIT;
     if (const uint32_t bits = c.stencil_mask & 0xFF; bits == 0xFF) {
         aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
-    } else if (bits && (t.gpu.aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) {
+    } else if (bits && (pass_depth_aspect_ & VK_IMAGE_ASPECT_STENCIL_BIT)) {
         masked_stencil_clear(c.stencil & 0xFF, bits);
-        if (!c.clear_depth || !begin_pass()) return;
+        if (!c.clear_depth || !begin_pass() || !pass_has_[8]) return;
     }
-    aspect &= t.gpu.aspect;
+    aspect &= pass_depth_aspect_;
     const VkRect2D rect = clear_rect();
     if (!aspect || rect.extent.width == 0) return;
     note_attachment_writes(kDepthWritten);

@@ -181,13 +181,14 @@ void Replayer::note_target_write(Texture& t, uint32_t level, uint32_t layer, uin
 void Replayer::note_attachment_writes(uint32_t mask) {
     uint32_t pending = mask & pass_write_pending_;
     pass_write_pending_ &= ~pending;
-    const auto& attached = pass_left_ ? pass_targets_ : targets_;
     for (; pending; pending &= pending - 1) {
         const auto slot = std::countr_zero(pending);
-        const TextureId id = slot == 8 ? attached.depth : attached.colors[slot];
-        if (auto it = textures().find(id); it != textures().end()) {
-            note_target_write(it->second, pass_write_levels_[slot], pass_write_layers_[slot], 1);
-            if (pass_base_readback_ & (1u << slot)) mark_written(id, it->second);
+        Texture& texture = *pass_textures_[slot];
+        if (stats_on_) ++stats_[kAttachmentWriteLookupsSkipped];
+        note_target_write(texture, pass_write_levels_[slot], pass_write_layers_[slot], 1);
+        if (pass_base_readback_ & (1u << slot)) {
+            const auto& attached = pass_left_ ? pass_targets_ : targets_;
+            mark_written(attached.colors[slot], texture);
         }
     }
 }
