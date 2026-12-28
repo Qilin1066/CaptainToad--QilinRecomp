@@ -141,6 +141,7 @@ struct Inbox {
     void enqueue(Work&& item);
     void reserve_work(size_t count);
     void retire_detached_texture_memory(uint64_t address, uint64_t size);
+    void retire_detached_texture_memory(std::span<const MemoryRange> ranges);  // sorted and coalesced
     void discard_retired_texture_backing();
     uint64_t take(std::vector<Work>& batch, uint64_t through);  // last ticket moved, or zero
     void requeue(std::span<Work> items);  // keep existing tickets, ahead of newer posts
@@ -182,7 +183,7 @@ private:
     std::vector<Work> work_;
     std::vector<size_t> queued_texture_creates_;
     size_t indexed_texture_work_ = 0;
-    std::vector<std::pair<uint64_t, uint64_t>> retired_texture_memory_;  // Inclusive address ranges.
+    std::vector<MemoryRange> retired_texture_memory_;
     size_t work_head_ = 0;
     uint64_t last_present_ticket_ = 0;
 };

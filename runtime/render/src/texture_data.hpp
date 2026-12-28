@@ -15,10 +15,12 @@
 
 namespace nx::render::detail {
 
-inline bool texture_memory_overlaps(const TextureDesc& desc, uint64_t address, uint64_t size) {
-    if (!desc.memory || !desc.storage_size || !size) return false;
+// The ranges are sorted and coalesced, so their endpoints are also in order.
+inline bool texture_memory_overlaps(const TextureDesc& desc, std::span<const MemoryRange> ranges) {
+    if (!desc.memory || !desc.storage_size) return false;
     const auto start = reinterpret_cast<uintptr_t>(desc.memory);
-    return start < address ? address - start < desc.storage_size : start - address < size;
+    const auto hit = std::ranges::lower_bound(ranges, start, {}, &MemoryRange::last);
+    return hit != ranges.end() && (hit->first <= start || hit->first - start < desc.storage_size);
 }
 
 // How a colour format's clear values are given: as floats, or as integers.

@@ -152,8 +152,14 @@ bool TextureAhead::take(TextureId id, const TextureDesc& desc, LinearData& out, 
 
 void TextureAhead::leave_memory(const uint8_t* memory, uint64_t size) {
     if (!size) return;
+    const MemoryRange range = MemoryRange::from_size(reinterpret_cast<uintptr_t>(memory), size);
+    leave_memory(std::span(&range, 1));
+}
+
+void TextureAhead::leave_memory(std::span<const MemoryRange> ranges) {
+    if (ranges.empty()) return;
     const auto lies_there = [&](const TextureDesc& d) {
-        return texture_memory_overlaps(d, reinterpret_cast<uintptr_t>(memory), size);
+        return texture_memory_overlaps(d, ranges);
     };
     std::unique_lock lock(mutex_);
     // Remove ready and in-flight entries too, so an old decode or written() cannot revive them.

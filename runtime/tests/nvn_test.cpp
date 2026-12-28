@@ -96,6 +96,7 @@ std::vector<nx::render::TextureId> g_made, g_gone;  // textures the renderer hea
 std::vector<nx::render::TextureId> g_written;
 std::vector<nx::render::TextureCreation> g_rebound;
 std::vector<std::pair<uint64_t, uint64_t>> g_leaving;
+size_t g_retirement_batches = 0;
 size_t g_finished_tickets = 0;
 size_t g_destroyed_at_finish = 0;
 bool g_refuse_texture_batch = false;
@@ -267,6 +268,11 @@ void replace_texture_backings(std::span<const TextureCreation> textures) {
     g_rebound.insert(g_rebound.end(), textures.begin(), textures.end());
 }
 void memory_leaving(uint64_t address, uint64_t size) { g_leaving.emplace_back(address, size); }
+void memory_leaving(std::span<MemoryRange> ranges) {
+    ranges = coalesce_memory_ranges(ranges);
+    if (!ranges.empty()) ++g_retirement_batches;
+    for (const auto range : ranges) memory_leaving(range.first, range.last - range.first + 1);
+}
 void destroy_texture(TextureId id) { g_gone.push_back(id); }
 void texture_written(TextureId id) { g_written.push_back(id); }
 void register_texture(uint64_t, uint32_t, TextureId, const TextureView&) {}
@@ -1091,12 +1097,18 @@ void test_texture_copy_tracks_virtual_backing() {
     call("nvnMemoryPoolFinalize", {at(second.object)});
     check(g_rebound.size() == 2 && read() == UINT32_MAX,
           "virtual texels: finalizing a physical pool also withdraws renderer backing");
+    Opaque neighbor{};
+    builder.offset = page + 128;
+    check(call("nvnTextureInitialize", {at(neighbor), at(builder)}) == 1,
+          "virtual texels: create a second texture on the still-mapped page");
     g_leaving.clear();
     const size_t before_virtual_retirement = g_finished_tickets;
+    const size_t before_batches = g_retirement_batches;
     call("nvnMemoryPoolFinalize", {at(virtual_pool)});
-    check(g_leaving == std::vector<std::pair<uint64_t, uint64_t>>{{a, builder.stride}} &&
+    check(g_leaving == std::vector<std::pair<uint64_t, uint64_t>>{{a, builder.stride}, {a + 128, builder.stride}} &&
+              g_retirement_batches == before_batches + 1 &&
               g_finished_tickets == before_virtual_retirement + 1 && g_destroyed_at_finish == g_gone.size(),
-          "virtual texels: retiring the virtual pool drains the still-mapped backing range");
+          "virtual texels: retiring a virtual pool drains scattered backing ranges in one batch");
     call("nvnMemoryPoolFinalize", {at(first.object)});
 }
 

@@ -273,14 +273,7 @@ namespace {
 
 const uint8_t* resolve_gpu(uint64_t gpu) { return reinterpret_cast<const uint8_t*>(gpu_host(gpu)); }
 bool retire_virtual_backings(const MemoryPool& physical);
-using HostRanges = std::vector<std::pair<uint64_t, uint64_t>>;
-
-void forget_texture_reads(HostRanges& ranges) {
-    if (ranges.empty()) return;
-    std::sort(ranges.begin(), ranges.end());
-    const auto end = std::unique(ranges.begin(), ranges.end());
-    for (auto it = ranges.begin(); it != end; ++it) render::memory_leaving(it->first, it->second);
-}
+using HostRanges = std::vector<render::MemoryRange>;
 
 // The texture registration lock is held until the old pool is removed or replaced.
 bool retire_pool_textures(uint64_t pool, HostRanges* virtual_ranges) {
@@ -294,7 +287,7 @@ bool retire_pool_textures(uint64_t pool, HostRanges* virtual_ranges) {
             for (const PoolTexture& member : it->second) {
                 const auto* t = find_texture(member.guest);
                 if (t && t->memory && (member.guest == member.render || t->window))
-                    virtual_ranges->emplace_back(t->memory, t->backed_size);
+                    virtual_ranges->push_back(render::MemoryRange::from_size(t->memory, t->backed_size));
             }
         }
         // Detach the whole list so destroy() doesn't search it once per texture.
@@ -322,7 +315,7 @@ void retire_pool_backing(uint64_t guest, const MemoryPool* pool) {
     const bool direct = retire_pool_textures(guest, pool && !pool->memory ? &virtual_ranges : nullptr);
     const bool physical = pool && pool->memory && (direct || dependents);
     if (physical) render::memory_leaving(pool->memory, pool->size);
-    forget_texture_reads(virtual_ranges);
+    render::memory_leaving(virtual_ranges);
     // All invalidations and removals precede this ticket. Drain once per pool before its bytes can be reused.
     if (physical || !virtual_ranges.empty()) render::finish_to(render::fence());
 }
@@ -508,7 +501,7 @@ void MemoryPoolMapVirtual(CPU& c) {
     if (!previous.empty()) {
         // The replacement is queued and the object lock is free. Old texels can be returned to the
         // game only after prefetch and queued draws have finished using the previous host ranges.
-        forget_texture_reads(previous);
+        render::memory_leaving(previous);
         render::finish_to(render::fence());
     }
     c.x[0] = 1;
@@ -806,7 +799,7 @@ void refresh_virtual_textures(uint64_t guest, const MemoryPool& pool, HostRanges
         if (memory == t->memory && bytes == t->backed_size && lifetime == t->backing_lifetime) continue;
         changes.push_back({t, memory, bytes, lifetime});
         if (member.guest == member.render || t->window) {
-            if (t->memory) previous.emplace_back(t->memory, t->backed_size);
+            if (t->memory) previous.push_back(render::MemoryRange::from_size(t->memory, t->backed_size));
             auto desc = texture_desc(*t, pool.flags);
             desc.memory = reinterpret_cast<const uint8_t*>(memory);
             desc.storage_size = bytes;

@@ -5,6 +5,7 @@
 //
 // Threads: the game's threads call the Recorder side (any thread, the renderer locks); the program's main thread
 // owns the Display and calls Renderer::pump() in its loop, which replays what was submitted, in order, and presents.
+#include <algorithm>
 #include <array>
 #include <cstdint>
 
@@ -71,6 +72,31 @@ void texture_written(TextureId id);
 // The guest is about to give [addr, addr + size) back to the system: no thread of the renderer's reads textures ahead of
 // their draws from it once this returns (what commands still use, the game itself waits for).
 void memory_leaving(uint64_t addr, uint64_t size);
+struct MemoryRange {
+    uint64_t first = 1, last = 0;  // inclusive; last < first denotes an empty range
+    static constexpr MemoryRange from_size(uint64_t address, uint64_t size) {
+        if (!size) return {};
+        return {address, address + std::min(size - 1, UINT64_MAX - address)};
+    }
+};
+inline std::span<MemoryRange> coalesce_memory_ranges(std::span<MemoryRange> ranges) {
+    std::ranges::sort(ranges, {}, &MemoryRange::first);
+    size_t used = 0;
+    for (const auto range : ranges) {
+        if (range.last < range.first) continue;
+        if (used) {
+            auto& previous = ranges[used - 1];
+            if (range.first <= previous.last || range.first - previous.last == 1) {
+                previous.last = std::max(previous.last, range.last);
+                continue;
+            }
+        }
+        ranges[used++] = range;
+    }
+    return ranges.first(used);
+}
+// Retire all ranges as one operation. The input is sorted and coalesced in place.
+void memory_leaving(std::span<MemoryRange> ranges);
 
 // ---- programs, texture and sampler pools -------------------------------------------------------------------------
 // NVN state crosses as NVN's own enum numbers (uint32_t, named in the comments); the renderer maps them to Vulkan.

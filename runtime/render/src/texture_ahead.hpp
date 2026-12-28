@@ -37,6 +37,7 @@ public:
     // The guest is about to give [memory, memory + size) back to the system: nothing here reads it once this returns. What
     // lies elsewhere goes on. (The caller may hold the kernel's lock: it waits only for a texture that lies in there.)
     void leave_memory(const uint8_t* memory, uint64_t size);
+    void leave_memory(std::span<const MemoryRange> ranges);  // sorted and coalesced
     void wait_idle();  // (tests)
     Counts counts() const;
 

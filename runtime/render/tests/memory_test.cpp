@@ -883,7 +883,13 @@ void test_texture_ahead(const qilin::host::Gpu& gpu) {
     }
     auto unrelated = std::async(std::launch::async, [&] { ahead.leave_memory(pitched.memory + pitched.storage_size, 1); });
     expect(unrelated.wait_for(wait) == std::future_status::ready, "texture ahead: a disjoint retirement can finish during validation");
-    auto overlapping = std::async(std::launch::async, [&] { ahead.leave_memory(pitched.memory + 1, 1); });
+    auto overlapping = std::async(std::launch::async, [&] {
+        using nx::render::MemoryRange;
+        const auto start = reinterpret_cast<uintptr_t>(pitched.memory);
+        std::array ranges{MemoryRange::from_size(start + pitched.storage_size, 1),
+                          MemoryRange::from_size(start + 1, 1), MemoryRange::from_size(start + 1, 0)};
+        ahead.leave_memory(nx::render::coalesce_memory_ranges(ranges));
+    });
     const auto deadline = std::chrono::steady_clock::now() + wait;
     while (TextureAheadTest::contains(ahead, checking) && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();

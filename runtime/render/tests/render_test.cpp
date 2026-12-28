@@ -834,7 +834,9 @@ void check_retired_detached_textures(qilin::host::Display& display) {
            "detached retirement: queued old memory is withdrawn while its newly mapped replacement renders");
 
     detach();
-    memory_leaving(address, pages.size());
+    std::array retiring{MemoryRange::from_size(address + pages.size(), 1), MemoryRange::from_size(address + 17, 4),
+                        MemoryRange::from_size(address, 32), MemoryRange::from_size(address + 20, 0)};
+    memory_leaving(retiring);
     fill(255, 0);
     create_texture(replacement, source);
     attach(display);

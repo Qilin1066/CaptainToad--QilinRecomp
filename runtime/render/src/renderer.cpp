@@ -158,10 +158,6 @@ std::unordered_map<TextureId, Texture>& textures() {
 }
 
 namespace {
-uint64_t last_address(uint64_t address, uint64_t size) {
-    return address + std::min(size - 1, UINT64_MAX - address);
-}
-
 void forget_texture_backing(TextureDesc& desc) {
     desc.memory = nullptr;
     desc.storage_size = 0;
@@ -170,8 +166,14 @@ void forget_texture_backing(TextureDesc& desc) {
 }  // namespace
 
 void Inbox::retire_detached_texture_memory(uint64_t address, uint64_t size) {
-    if (attached || !size) return;
-    if (attachment_epoch) retired_texture_memory_.emplace_back(address, last_address(address, size));
+    if (!size) return;
+    const MemoryRange range = MemoryRange::from_size(address, size);
+    retire_detached_texture_memory(std::span(&range, 1));
+}
+
+void Inbox::retire_detached_texture_memory(std::span<const MemoryRange> ranges) {
+    if (attached || ranges.empty()) return;
+    if (attachment_epoch) retired_texture_memory_.insert(retired_texture_memory_.end(), ranges.begin(), ranges.end());
     // Index only queued texture snapshots with backing memory. Normal posting and playback need no index.
     indexed_texture_work_ = std::max(indexed_texture_work_, work_head_);
     for (; indexed_texture_work_ < work_.size(); ++indexed_texture_work_) {
@@ -183,7 +185,7 @@ void Inbox::retire_detached_texture_memory(uint64_t address, uint64_t size) {
     std::erase_if(queued_texture_creates_, [&](size_t index) {
         if (index < work_head_) return true;
         auto& desc = std::get<CreateWork>(work_[index]).desc;
-        if (!texture_memory_overlaps(desc, address, size)) return false;
+        if (!texture_memory_overlaps(desc, ranges)) return false;
         forget_texture_backing(desc);
         return true;
     });
@@ -191,26 +193,9 @@ void Inbox::retire_detached_texture_memory(uint64_t address, uint64_t size) {
 
 void Inbox::discard_retired_texture_backing() {
     if (retired_texture_memory_.empty()) return;
-    // Coalesce overlapping and adjacent retirements once, then look up each carried texture by address.
-    std::sort(retired_texture_memory_.begin(), retired_texture_memory_.end());
-    size_t merged = 0;
-    for (const auto range : retired_texture_memory_) {
-        if (merged) {
-            auto& previous = retired_texture_memory_[merged - 1];
-            if (range.first <= previous.second || range.first - previous.second == 1) {
-                previous.second = std::max(previous.second, range.second);
-                continue;
-            }
-        }
-        retired_texture_memory_[merged++] = range;
-    }
-    retired_texture_memory_.resize(merged);
+    const auto ranges = coalesce_memory_ranges(retired_texture_memory_);
     for (auto& [id, texture] : textures()) {
-        if (!texture.desc.memory || !texture.desc.storage_size) continue;
-        const auto start = reinterpret_cast<uintptr_t>(texture.desc.memory);
-        const auto after = std::ranges::upper_bound(retired_texture_memory_, last_address(start, texture.desc.storage_size),
-                                                    {}, [](const auto& range) { return range.first; });
-        if (after == retired_texture_memory_.begin() || std::prev(after)->second < start) continue;
+        if (!texture_memory_overlaps(texture.desc, ranges)) continue;
         forget_texture_backing(texture.desc);
         texture.dirty = texture.drawn = texture.readback_complete = false;
         texture.recovery = {};
@@ -3455,10 +3440,17 @@ void texture_written(TextureId id) {
 }
 void memory_leaving(uint64_t addr, uint64_t size) {
     if (!size) return;
-    texture_ahead().leave_memory(reinterpret_cast<const uint8_t*>(addr), size);
+    MemoryRange range = MemoryRange::from_size(addr, size);
+    memory_leaving(std::span(&range, 1));
+}
+
+void memory_leaving(std::span<MemoryRange> ranges) {
+    ranges = coalesce_memory_ranges(ranges);
+    if (ranges.empty()) return;
+    texture_ahead().leave_memory(ranges);
     Inbox& in = inbox();
     const std::lock_guard lock(in.mutex);
-    in.retire_detached_texture_memory(addr, size);
+    in.retire_detached_texture_memory(ranges);
 }
 
 void submit(std::span<const std::shared_ptr<const CommandList>> lists) {
