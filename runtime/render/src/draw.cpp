@@ -2293,9 +2293,23 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
             if (end > b.size) {
                 // The lighting quad requests 18 vertices from a six-vertex stream.
                 // Zero-fill the excess fetches so they cannot read the next upload.
-                sl = upload_memory(end, 16);
-                std::memcpy(sl.data, b.memory, b.size);
-                std::memset(sl.data + b.size, 0, end - b.size);
+                auto& padded = cur_->padded_vertices;
+                if (padded.prefix_size == b.size && padded.end == end && std::memcmp(padded.prefix.data(), b.memory, b.size) == 0) {
+                    sl = padded.slice;
+                    if (stats_on_) ++stats_[kPaddedVertexUploadsReused];
+                } else {
+                    sl = upload_memory(end, 16);
+                    if (b.size <= padded.prefix.size()) {
+                        std::memcpy(padded.prefix.data(), b.memory, b.size);
+                        std::memcpy(sl.data, padded.prefix.data(), b.size);
+                        padded.prefix_size = size_t(b.size);
+                        padded.end = end;
+                        padded.slice = sl;
+                    } else {
+                        std::memcpy(sl.data, b.memory, b.size);
+                    }
+                    std::memset(sl.data + b.size, 0, end - b.size);
+                }
             } else {
                 if (b.epoch != copies_epoch_) {
                     b.copy = copy_guest(b.memory, b.size);
@@ -2317,7 +2331,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         vkCmdBindIndexBuffer(cmd, sl.buffer, sl.offset, type);
     };
 
-    // Indices: the game's as they are where Vulkan takes them, else rewritten as 32-bit ones.
+    // Indices: use the game's layout where Vulkan takes it, otherwise convert the stream.
     const uint32_t isize = index_type == 0 ? 1 : index_type == 1 ? 2 : 4;
     const uint32_t all_ones = isize == 2 ? 0xFFFF : 0xFFFFFFFF;
     const bool last = !in_place && instances == 1 && !pass_begun_ && may_put_off(uses);
@@ -2391,37 +2405,48 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         return "drawn";
     }
     if (recorder_ && indices) [[unlikely]] reads_guest(indices, uint64_t(count) * isize);
-    const Slice sl = upload_memory(converted * sizeof(uint32_t), alignof(uint32_t));
+    // Eight-bit source indices, including a translated restart marker, always fit in UINT16.
+    const bool compact = indices && isize == 1;
+    const uint32_t converted_size = compact ? sizeof(uint16_t) : sizeof(uint32_t);
+    const Slice sl = upload_memory(converted * converted_size, converted_size);
     const auto index = [&](uint32_t k) -> uint32_t {
         if (!indices) return first + k;
         const uint8_t* source = indices + uint64_t(k) * isize;
         const uint32_t i = isize == 1 ? *source : isize == 2 ? ld<uint16_t>(source) : ld<uint32_t>(source);
         return restart && i == draw_.restart.index ? UINT32_MAX : i;
     };
-    std::array<uint32_t, 6> few;
+    std::array<uint8_t, 6 * sizeof(uint32_t)> few;
     // Hidden-load detection can inspect a small indexed draw from cached CPU
     // memory. Other conversions need just the upload copy.
-    const bool inspect = (tiles_ || owed_) && !pass_begun_ && indices && converted <= few.size() && own();
-    uint8_t* out = inspect ? reinterpret_cast<uint8_t*>(few.data()) : sl.data;
-    const auto emit = [&](uint32_t i) {
-        std::memcpy(out, &i, sizeof i);
-        out += sizeof i;
-    };
-    if (convert == Convert::quads) {
-        for (uint32_t q = 0; q < count / 4; ++q) {
-            const uint32_t a = index(4 * q), b = index(4 * q + 1), c = index(4 * q + 2), d = index(4 * q + 3);
-            emit(a), emit(b), emit(c), emit(a), emit(c), emit(d);
+    const bool inspect = (tiles_ || owed_) && !pass_begun_ && indices && converted <= 6 && own();
+    uint8_t* out = inspect ? few.data() : sl.data;
+    const auto rewrite = [&]<class Index>() {
+        const auto emit = [&](uint32_t i) {
+            const Index value = static_cast<Index>(i);
+            std::memcpy(out, &value, sizeof value);
+            out += sizeof value;
+        };
+        if (convert == Convert::quads) {
+            for (uint32_t q = 0; q < count / 4; ++q) {
+                const uint32_t a = index(4 * q), b = index(4 * q + 1), c = index(4 * q + 2), d = index(4 * q + 3);
+                emit(a), emit(b), emit(c), emit(a), emit(c), emit(d);
+            }
+        } else {
+            for (uint32_t k = 0; k < count; ++k) emit(index(k));
+            if (convert == Convert::line_loop) emit(index(0));
         }
+    };
+    if (compact) {
+        rewrite.operator()<uint16_t>();
+        if (stats_on_) stats_[kCompactIndexBytesSaved] += converted * sizeof(uint16_t);
     } else {
-        for (uint32_t k = 0; k < count; ++k) emit(index(k));
-        if (convert == Convert::line_loop) emit(index(0));
+        rewrite.operator()<uint32_t>();
     }
     if (inspect) {
-        const auto* data = reinterpret_cast<const uint8_t*>(few.data());
-        std::memcpy(sl.data, data, size_t(converted) * sizeof(uint32_t));
-        drop_hidden_loads(*p, *found, uint32_t(converted), 0, data, 4, base_vertex);
+        std::memcpy(sl.data, few.data(), size_t(converted) * converted_size);
+        drop_hidden_loads(*p, *found, uint32_t(converted), 0, few.data(), converted_size, base_vertex);
     }
-    bind_indices(sl, VK_INDEX_TYPE_UINT32);
+    bind_indices(sl, compact ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
     start_draw();
     vkCmdDrawIndexed(cmd, static_cast<uint32_t>(converted), instances, 0, indices ? base_vertex : 0, first_instance);
     return "drawn";

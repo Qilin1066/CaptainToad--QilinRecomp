@@ -1117,12 +1117,46 @@ int main() {
     finish();
     {
         vkCmdBindIndexBuffer = bind_test_index_buffer;
-        expect(test_u16_index_binds.size() == 2 && test_u16_index_binds[0] == test_u16_index_binds[1],
-               "draw: both sequential quads reuse one index upload across an intervening indexed draw");
+        expect(test_u16_index_binds.size() == 3 && test_u16_index_binds[0] == test_u16_index_binds[2] &&
+                   test_u16_index_binds[0] != test_u16_index_binds[1],
+               "draw: the eight-bit draw uses a separate 16-bit upload between two draws sharing the quad pattern");
         const auto img = display.read_back();
         expect(is(img, 5, 5, 255, 0, 0) && is(img, 31, 31, 255, 0, 0), "draw: red quad on the left half");
         expect(is(img, 32, 0, 0, 255, 0) && is(img, 63, 15, 0, 255, 0), "draw: indexed 8-bit triangles, top right");
         expect(is(img, 32, 16, 0, 51, 128) && is(img, 63, 31, 0, 51, 128), "draw: blended blue over dark green");
+    }
+
+    const uint8_t strip_indices[] = {0, 1, 3, 2, 127, 4, 5, 7, 6};
+    run(with_setup({
+        ClearColor{0, {0, 0, 0, 1}, 0xF}, SetPrimitiveRestart{true, 127},
+        DrawIndexed{5, 0, sizeof strip_indices, strip_indices, 0, uint32_t(sizeof strip_indices), 0, 1},
+        SetPrimitiveRestart{},
+    }));
+    present(kWindow);
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 255, 0, 0) && is(img, kW - 5, 5, 0, 255, 0) && is(img, kW - 5, kH - 5, 0, 0, 0),
+               "draw: widening an eight-bit strip preserves its custom restart marker");
+    }
+
+    Vertices short_stream, changed_stream;
+    short_stream.quad(-1, -1, 1, 1, 0, 1, 0, 0, 1);
+    changed_stream.quad(-1, -1, 1, 1, 0, 0, 1, 0, 1);
+    const std::vector<uint8_t> changed_vertices(changed_stream.bytes(), changed_stream.bytes() + changed_stream.size());
+    const Draw padded_quad{7, 0, 8, 0, 1};
+    run(with_setup({
+        ClearColor{0, {0, 0, 1, 1}, 0xF}, BindVertexBuffer{0, short_stream.bytes(), short_stream.size()},
+        SetScissor{{0, 0, kW / 2, kH}}, padded_quad, padded_quad,
+        UpdateUniformBuffer{reinterpret_cast<uint8_t*>(short_stream.data.data()), changed_vertices},
+        SetScissor{{int32_t(kW / 2), 0, kW / 2, kH}}, padded_quad,
+    }));
+    present(kWindow);
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 255, 0, 0) && is(img, kW - 5, 5, 0, 255, 0),
+               "draw: a repeated padded vertex stream follows a guest write to the same address");
     }
 
     {

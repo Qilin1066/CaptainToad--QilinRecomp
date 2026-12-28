@@ -260,7 +260,7 @@ enum Stat : uint32_t {
     kDrawStateChecks, kDrawStateChecksInInsertionOrder, kRepeatedShaderSets, kStencilCommandsMerged,
     kTextureBindingsReused, kSamplerOverrideReads, kSamplerPoolUses, kMixedBarrierEntriesSkipped,
     kTargetMapLookupsSkipped, kBaseTargetViews, kDepthStencilPlans, kTileProgramLookupsSkipped,
-    kViewportsReused, kPolygonPlans, kStatCount
+    kViewportsReused, kPolygonPlans, kPaddedVertexUploadsReused, kCompactIndexBytesSaved, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -539,6 +539,12 @@ struct Frame {
     Slice quad_indices;                            // immutable sequential quad indices for this command buffer
     Slice guest_indices;                           // last direct index upload, while its guest copy is current
     uint64_t guest_indices_epoch = 0;
+    struct PaddedVertices {
+        std::array<uint8_t, 256> prefix{};  // a CPU-readable snapshot, even when the upload is write-combined
+        size_t prefix_size = 0;
+        VkDeviceSize end = 0;
+        Slice slice;
+    } padded_vertices;
     struct Support {
         std::array<uint32_t, 3> key{};  // viewport dimensions and alpha test word
         Slice slice{};
