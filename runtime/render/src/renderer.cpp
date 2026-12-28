@@ -148,6 +148,39 @@ std::unordered_map<TextureId, Texture>& textures() {
     return *t;
 }
 
+namespace {
+void forget_texture_backing(TextureDesc& desc) {
+    desc.memory = nullptr;
+    desc.storage_size = 0;
+    desc.cpu_visible = false;
+}
+}  // namespace
+
+void Inbox::retire_detached_texture_memory(uint64_t address, uint64_t size) {
+    if (attached || !size) return;
+    if (attachment_epoch) retired_texture_memory_.emplace_back(address, size);
+    // Queued creates can be followed by draws before the later destroy or replacement reaches the GPU.
+    // Invalidate only snapshots already in the queue. A later create can legitimately use the same address.
+    for (size_t i = work_head_; i < work_.size(); ++i)
+        if (auto* create = std::get_if<CreateWork>(&work_[i]);
+            create && texture_memory_overlaps(create->desc, address, size))
+            forget_texture_backing(create->desc);
+}
+
+void Inbox::discard_retired_texture_backing() {
+    if (retired_texture_memory_.empty()) return;
+    for (auto& [id, texture] : textures()) {
+        const auto overlaps = [&](const auto& range) {
+            return texture_memory_overlaps(texture.desc, range.first, range.second);
+        };
+        if (!std::ranges::any_of(retired_texture_memory_, overlaps)) continue;
+        forget_texture_backing(texture.desc);
+        texture.dirty = texture.drawn = texture.readback_complete = false;
+        texture.recovery = {};
+    }
+    retired_texture_memory_.clear();
+}
+
 VkSampleCountFlagBits sample_bits(uint32_t samples) {
     switch (samples) {
         case 2: return VK_SAMPLE_COUNT_2_BIT;
@@ -3383,7 +3416,13 @@ void texture_written(TextureId id) {
     texture_ahead().written(id);
     post(WrittenWork{id});
 }
-void memory_leaving(uint64_t addr, uint64_t size) { texture_ahead().leave_memory(reinterpret_cast<const uint8_t*>(addr), size); }
+void memory_leaving(uint64_t addr, uint64_t size) {
+    if (!size) return;
+    texture_ahead().leave_memory(reinterpret_cast<const uint8_t*>(addr), size);
+    Inbox& in = inbox();
+    const std::lock_guard lock(in.mutex);
+    in.retire_detached_texture_memory(addr, size);
+}
 
 void submit(std::span<const std::shared_ptr<const CommandList>> lists) {
     submit(std::vector<std::shared_ptr<const CommandList>>(lists.begin(), lists.end()));
@@ -3528,6 +3567,7 @@ void attach(qilin::host::Display& display, std::string_view timing) {
     g_replayer->keep_buffers(g_keep_from, g_keep_to);
     Inbox& in = inbox();
     std::lock_guard lock(in.mutex);
+    in.discard_retired_texture_backing();
     in.main_thread = std::this_thread::get_id();
     in.attached = true;
 }

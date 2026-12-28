@@ -15,6 +15,12 @@
 
 namespace nx::render::detail {
 
+inline bool texture_memory_overlaps(const TextureDesc& desc, uint64_t address, uint64_t size) {
+    if (!desc.memory || !desc.storage_size || !size) return false;
+    const auto start = reinterpret_cast<uintptr_t>(desc.memory);
+    return start < address ? address - start < desc.storage_size : start - address < size;
+}
+
 // How a colour format's clear values are given: as floats, or as integers.
 enum class Numeric : uint8_t { float_, uint, sint };
 Numeric numeric_of(VkFormat format);

@@ -795,6 +795,56 @@ void test_scene_reprojection() {
            "camera motion: missing projection cannot use history");
 }
 
+void check_retired_detached_textures(qilin::host::Display& display) {
+    constexpr TextureId window = 0xE700, queued = 0xE701, carried = 0xE702, replacement = 0xE703;
+    std::array<uint8_t, 4 * 4 * 4> pages{};
+    const auto fill = [&](uint8_t r, uint8_t g) {
+        for (size_t i = 0; i < pages.size(); i += 4) {
+            pages[i] = r;
+            pages[i + 1] = g;
+            pages[i + 3] = 255;
+        }
+    };
+    const auto draw = [&](TextureId old, TextureId fresh) {
+        run({SetRenderTargets{{window}, 0, {}}, SetScissor{whole()}, ClearColor{0, {0, 0, 0, 1}, 0xF},
+             CopyTexture{old, window, 0, 0, {0, 0, 4, 4}, {0, 0, 4, 4}},
+             CopyTexture{fresh, window, 0, 0, {0, 0, 4, 4}, {4, 0, 4, 4}}});
+        present(window);
+        finish();
+        return display.read_back();
+    };
+    const auto address = reinterpret_cast<uint64_t>(pages.data());
+    TextureDesc source;
+    source.nvn_format = kRgba8;
+    source.width = source.height = 4;
+    source.memory = pages.data();
+    source.storage_size = pages.size();
+    source.stride = 16;
+
+    detach();
+    create_texture(window, target_desc(kRgba8, kW, kH, true));
+    fill(255, 0);
+    create_texture(queued, source);
+    memory_leaving(address + pages.size() - 1, 1);  // Even partial loss makes this snapshot unreadable.
+    fill(0, 255);
+    create_texture(carried, source);  // Same host address, a new texture posted after retirement.
+    attach(display);
+    const auto after_queue = draw(queued, carried);
+    expect(is(after_queue, 0, 0, 0, 0, 0) && is(after_queue, 4, 0, 0, 255, 0),
+           "detached retirement: queued old memory is withdrawn while its newly mapped replacement renders");
+
+    detach();
+    memory_leaving(address, pages.size());
+    fill(255, 0);
+    create_texture(replacement, source);
+    attach(display);
+    const auto after_reattach = draw(carried, replacement);
+    expect(is(after_reattach, 0, 0, 0, 0, 0) && is(after_reattach, 4, 0, 255, 0, 0),
+           "detached retirement: carried textures cannot reuse the retired pointer after attachment");
+    for (const TextureId id : {queued, carried, replacement, window}) destroy_texture(id);
+    finish();
+}
+
 }  // namespace
 
 int main() {
@@ -4571,6 +4621,7 @@ int main() {
         destroy_texture(kWindow);
         finish();
     }
+    check_retired_detached_textures(display);
     detach();
     if (failures) {
         std::printf("render_test: %d failed\n", failures);

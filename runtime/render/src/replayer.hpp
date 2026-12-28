@@ -140,6 +140,8 @@ struct Inbox {
     // The caller holds mutex for every mailbox operation.
     void enqueue(Work&& item);
     void reserve_work(size_t count);
+    void retire_detached_texture_memory(uint64_t address, uint64_t size);
+    void discard_retired_texture_backing();
     uint64_t take(std::vector<Work>& batch, uint64_t through);  // last ticket moved, or zero
     void requeue(std::span<Work> items);  // keep existing tickets, ahead of newer posts
     void disconnect();  // end the attachment and release its waiters
@@ -177,6 +179,7 @@ struct Inbox {
 private:
     void compact_work();
     std::vector<Work> work_;
+    std::vector<std::pair<uint64_t, uint64_t>> retired_texture_memory_;
     size_t work_head_ = 0;
     uint64_t last_present_ticket_ = 0;
 };
