@@ -1634,7 +1634,15 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
     const CostScope cost(*this, kCostBind);
     auto& batch = point == VK_PIPELINE_BIND_POINT_GRAPHICS ? cur_->graphics_descriptors : cur_->compute_descriptors;
     auto& bindings = descriptor_bindings_;
-    for (auto& set : bindings) set.clear();
+    const uint32_t retired = std::exchange(batch.used_sets, p.used_sets) & ~p.used_sets;
+    for (uint32_t remaining = retired; remaining; remaining &= remaining - 1) {
+        const auto s = uint32_t(std::countr_zero(remaining));
+        batch.sets[s] = VK_NULL_HANDLE;
+        batch.set_layouts[s] = VK_NULL_HANDLE;
+    }
+    for (uint32_t remaining = p.used_sets; remaining; remaining &= remaining - 1)
+        bindings[std::countr_zero(remaining)].clear();
+    if (stats_on_) stats_[kInactiveDescriptorSlotsSkipped] += bindings.size() - std::popcount(p.used_sets | retired);
     auto write_buffer = [&](uint32_t set, uint32_t binding, VkDescriptorType type, const Slice& sl, VkDeviceSize max) {
         if (!p.uses_set(set)) return;
         bindings[set].push_back({binding, 0, type, 0, std::bit_cast<uint64_t>(sl.buffer), sl.offset, range_of(sl, max)});
@@ -1693,12 +1701,9 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
 
     // A set is never written again once commands may use it: what changed gets another, kept from before or new.
     uint32_t to_bind = 0;
-    for (uint32_t s = 0; s < 4; ++s) {
+    for (uint32_t remaining = p.used_sets; remaining; remaining &= remaining - 1) {
+        const auto s = uint32_t(std::countr_zero(remaining));
         std::vector<ResourceBinding>& now = bindings[s];
-        if (!p.uses_set(s)) {
-            batch.sets[s] = VK_NULL_HANDLE, batch.set_layouts[s] = p.set_layouts[s];
-            continue;
-        }
         if (by_offsets(s)) {
             if (bind_uniform_set(p, s, support, batch)) to_bind |= 1u << s;
             continue;
@@ -1717,19 +1722,18 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
         if (stats_on_) ++stats_[kDescriptorBindSkips];
         return;
     }
-    const auto needs_bind = [&](uint32_t s) { return batch.sets[s] && (to_bind >> s & 1u); };
-    for (uint32_t s = 0; s < 4;) {
-        if (!needs_bind(s)) {
-            ++s;
-            continue;
-        }
-        const uint32_t first = s;
+    if (stats_on_) stats_[kDescriptorBindSlotsSkipped] += batch.sets.size() - std::popcount(to_bind);
+    // Each live set above already has an allocation. A gap in the mask breaks the Vulkan bind.
+    for (uint32_t remaining = to_bind; remaining;) {
+        const auto first = uint32_t(std::countr_zero(remaining));
+        const auto count = uint32_t(std::countr_one(remaining >> first));
+        remaining &= ~(((1u << count) - 1u) << first);
         // One dynamic set can pass its offsets directly. Only a bind spanning
         // multiple dynamic sets needs an ordered copy of their offsets.
         std::span<const uint32_t> offsets;
         auto& combined_offsets = descriptor_offsets_;
         bool combined = false;
-        for (; s < 4 && needs_bind(s); ++s) {
+        for (uint32_t s = first; s < first + count; ++s) {
             if (p.set_kinds[s] != SetKind::offsets || batch.offsets[s].empty()) continue;
             const auto& next = batch.offsets[s];
             if (offsets.empty()) {
@@ -1744,7 +1748,7 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
         }
         if (combined) offsets = combined_offsets;
         else if (stats_on_) stats_[kDescriptorOffsetsReused] += offsets.size();
-        vkCmdBindDescriptorSets(cur_->cmd, point, p.layout, first, s - first, &batch.sets[first], uint32_t(offsets.size()),
+        vkCmdBindDescriptorSets(cur_->cmd, point, p.layout, first, count, &batch.sets[first], uint32_t(offsets.size()),
                                 offsets.data());
     }
 }

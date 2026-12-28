@@ -492,6 +492,8 @@ PFN_vkCmdBindDescriptorSets bind_descriptors;
 uint32_t descriptor_batches = 0, texel_writes = 0, descriptor_sets_bound = 0;
 bool capture_support_offsets = false;
 bool capture_split_offsets = false, split_offsets_bound = false;
+bool capture_set_ranges = false;
+std::vector<std::pair<uint32_t, uint32_t>> set_ranges;
 std::vector<uint32_t> support_offsets;
 VkDeviceSize static_tint_range = 0;
 PFN_vkCmdSetViewport set_test_viewport;
@@ -507,6 +509,7 @@ VKAPI_ATTR void VKAPI_CALL count_descriptor_binds(VkCommandBuffer cmd, VkPipelin
                                                   const VkDescriptorSet* sets, uint32_t offsets,
                                                   const uint32_t* dynamic_offsets) {
     descriptor_sets_bound += count;
+    if (capture_set_ranges && point == VK_PIPELINE_BIND_POINT_GRAPHICS) set_ranges.emplace_back(first, count);
     if (capture_split_offsets && point == VK_PIPELINE_BIND_POINT_GRAPHICS && first == 0 && count == 2 && offsets == 3)
         split_offsets_bound = true;
     if (capture_support_offsets && point == VK_PIPELINE_BIND_POINT_GRAPHICS && !first && offsets)
@@ -1941,6 +1944,20 @@ int main() {
                    is(img, 32, 5, 0, 255, 255) && is(img, 63, 25, 255, 0, 255),
                "buffer texture: four texels across");
     }
+    // The buffer program has sets 0 and 2. Switching away retires slot 2 for the
+    // flat program, and switching back must bind both sets without crossing the gap.
+    create_program(kFlat, flat);
+    set_ranges.clear();
+    capture_set_ranges = true;
+    vkCmdBindDescriptorSets = count_descriptor_binds;
+    const Draw sparse_sets_quad{7, 12, 4, 0, 1};
+    run({sparse_sets_quad, BindProgram{kFlat}, sparse_sets_quad, BindProgram{kBuffer}, sparse_sets_quad});
+    finish();
+    vkCmdBindDescriptorSets = bind_descriptors;
+    capture_set_ranges = false;
+    expect(set_ranges == std::vector<std::pair<uint32_t, uint32_t>>{{0, 1}, {2, 1}, {0, 1}, {0, 1}, {2, 1}},
+           "draw: layout changes bind consecutive sets without crossing an empty slot");
+    destroy_program(kFlat);
     set_test_viewport = std::exchange(vkCmdSetViewport, capture_viewport);
     const SetViewport inset{1, 4, float(kW - 2), float(kH - 10)};
     const Draw viewport_quad{7, 12, 4, 0, 1};

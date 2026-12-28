@@ -263,7 +263,7 @@ enum Stat : uint32_t {
     kViewportsReused, kPolygonPlans, kPaddedVertexUploadsReused, kCompactIndexBytesSaved, kPreviousIndexUploadsReused,
     kVertexFetchLimitsReused, kInstanceDivisionsSkipped, kVertexSetupsReused,
     kPassFormatsReused, kEmptyHeldClearsSkipped, kAlphaTestPlans, kDepthBiasPlans, kDepthBiasPlansUsed, kReadySampledViews,
-    kSamplerEntryHits, kStatCount
+    kSamplerEntryHits, kInactiveDescriptorSlotsSkipped, kDescriptorBindSlotsSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -461,6 +461,7 @@ struct ResourceBinding {
 
 struct DescriptorBatch {
     VkPipelineLayout layout = VK_NULL_HANDLE;  // the sets below were bound with it (null: none are)
+    uint32_t used_sets = 0;
     std::array<VkDescriptorSet, 4> sets{};
     std::array<VkDescriptorSetLayout, 4> set_layouts{};  // what `sets` and `bindings` belong to
     std::array<std::vector<ResourceBinding>, 4> bindings;
@@ -472,7 +473,7 @@ struct DescriptorBatch {
         bool operator==(const UniformState&) const = default;
     };
     std::array<UniformState, 4> uniform_states{};
-    void forget() { layout = VK_NULL_HANDLE, sets = {}, set_layouts = {}, uniform_states = {}; }
+    void forget() { layout = VK_NULL_HANDLE, used_sets = 0, sets = {}, set_layouts = {}, uniform_states = {}; }
 };
 
 // Descriptor sets that stay as they are for as long as what they name exists: the textures a material reads, and the
