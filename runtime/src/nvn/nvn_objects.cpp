@@ -433,8 +433,8 @@ void coalesce_mappings(MemoryPool& pool, std::span<const render::MemoryRange> ch
 void refresh_virtual_textures(uint64_t guest, const MemoryPool& pool, std::span<const render::MemoryRange> changed,
                               HostRanges& previous);
 
-// Update one interval while retaining the portions of existing mappings outside it.
-void replace_mapping(MemoryPool& pool, uint64_t start, const MemoryPool::Mapping& mapping,
+// Update one interval while retaining the portions of existing mappings outside it. Return whether it changed.
+bool replace_mapping(MemoryPool& pool, uint64_t start, const MemoryPool::Mapping& mapping,
                      std::vector<MappingUndo>* undo) {
     const uint64_t end = start + mapping.size;
     auto first = pool.mappings.upper_bound(start);
@@ -442,7 +442,15 @@ void replace_mapping(MemoryPool& pool, uint64_t start, const MemoryPool::Mapping
         const auto previous = std::prev(first);
         if (previous->second.size > start - previous->first) first = previous;
     }
+    if (mapping.physical && first != pool.mappings.end() && first->first <= start) {
+        const auto& current = first->second;
+        const uint64_t within = start - first->first;
+        if (mapping.size <= current.size - within && mapping.physical == current.physical &&
+            mapping.physical_lifetime == current.physical_lifetime &&
+            mapping.physical_offset == current.physical_offset + within) return false;
+    }
     const auto last = pool.mappings.lower_bound(end);
+    if (!mapping.physical && first == last) return false;
     decltype(pool.mappings) replacement;
     if (first != last) {
         if (first->first < start) {
@@ -463,7 +471,7 @@ void replace_mapping(MemoryPool& pool, uint64_t start, const MemoryPool::Mapping
     if (!undo) {
         pool.mappings.erase(first, last);
         pool.mappings.merge(replacement);
-        return;
+        return true;
     }
 
     // Journal each change before making it. The detached nodes can be restored without allocating.
@@ -476,6 +484,7 @@ void replace_mapping(MemoryPool& pool, uint64_t start, const MemoryPool::Mapping
         undo->push_back({next->first, {}});
         pool.mappings.insert(replacement.extract(next));
     }
+    return true;
 }
 
 bool remap_virtual_pool(uint64_t target, int32_t count, uint64_t requests, HostRanges& previous) try {
@@ -506,23 +515,17 @@ bool remap_virtual_pool(uint64_t target, int32_t count, uint64_t requests, HostR
     }
     std::vector<MappingUndo> undo;
     const bool refresh = !updates.empty() && pool_textures(target);
-    render::MemoryRange single;
-    std::vector<render::MemoryRange> changed;
-    std::span<const render::MemoryRange> changed_offsets;
-    if (updates.size() == 1) {
-        const auto& [start, mapping] = updates.front();
-        single = render::MemoryRange::from_size(start, mapping.size);
-        changed_offsets = std::span(&single, 1);
-    } else if (!updates.empty()) {
-        changed.reserve(updates.size());
-        for (const auto& [start, mapping] : updates)
-            changed.push_back(render::MemoryRange::from_size(start, mapping.size));
-        changed_offsets = render::coalesce_memory_ranges(changed);
-    }
+    std::array<render::MemoryRange, 1> single;
+    std::vector<render::MemoryRange> many(updates.size() > 1 ? updates.size() : 0);
+    std::span<render::MemoryRange> changed_offsets =
+        many.empty() ? std::span<render::MemoryRange>(single) : std::span<render::MemoryRange>(many);
+    size_t changed = 0;
     try {
         for (const auto& [start, mapping] : updates)
-            replace_mapping(*v, start, mapping, refresh || updates.size() > 1 ? &undo : nullptr);
-        if (refresh) refresh_virtual_textures(target, *v, changed_offsets, previous);
+            if (replace_mapping(*v, start, mapping, refresh || updates.size() > 1 ? &undo : nullptr))
+                changed_offsets[changed++] = render::MemoryRange::from_size(start, mapping.size);
+        changed_offsets = render::coalesce_memory_ranges(changed_offsets.first(changed));
+        if (refresh && !changed_offsets.empty()) refresh_virtual_textures(target, *v, changed_offsets, previous);
     } catch (const std::bad_alloc&) {
         // Rewind overlapping requests in reverse order under the same lock.
         for (auto it = undo.rbegin(); it != undo.rend(); ++it) {

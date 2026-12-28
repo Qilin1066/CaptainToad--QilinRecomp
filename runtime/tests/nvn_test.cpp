@@ -617,6 +617,14 @@ void test_virtual_mapping_coalescing() {
     check(map(std::span(&middle, 1)) && state && state->mappings.size() == 1 &&
               nx::nvn::gpu_host(gpu, &bytes) && bytes == 3 * page,
           "virtual merge: restoring a contiguous middle joins both neighbors");
+    fail_allocation_after = 1;  // Allow validation's request list, but no replacement mapping nodes.
+    const bool repeated = map(std::span(&middle, 1));
+    fail_allocation_after = -1;
+    check(repeated && state && state->mappings.size() == 1 && nx::nvn::gpu_host(gpu, &bytes) && bytes == 3 * page,
+          "virtual merge: repeating an identical slice leaves its mapping untouched");
+    const Request already_unmapped{0, 0, 4 * page, page, 0};
+    check(map(std::span(&already_unmapped, 1)) && state && state->mappings.size() == 1,
+          "virtual merge: unmapping an empty interval leaves existing mappings untouched");
     call("nvnMemoryPoolFinalize", {at(virtual_pool)});
     call("nvnMemoryPoolFinalize", {backing});
 }
