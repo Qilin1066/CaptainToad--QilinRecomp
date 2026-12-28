@@ -171,6 +171,7 @@ public:
     }
 
 private:
+    friend class FileView;
 #if defined(_WIN32)
     HANDLE file_ = INVALID_HANDLE_VALUE;
 #else
@@ -196,28 +197,21 @@ public:
 #endif
     }
     // False: can't be had here (a file system without it, no address space): the file is read instead.
-    bool open(const std::filesystem::path& path, uint64_t size) {
+    bool open(const OpenFile& file, const std::filesystem::path& path) {
+        const uint64_t size = file.size();
         if (!size || size > SIZE_MAX || may_go_away(path)) return false;
+        // The header and index came from this handle. Opening the path again
+        // can pick up a replacement pack with the same length and different records.
 #if defined(_WIN32)
-        const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                        FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) return false;
-        LARGE_INTEGER now{};
-        if (GetFileSizeEx(file, &now) && uint64_t(now.QuadPart) == size)
-            if (const HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr)) {
-                data_ = static_cast<const uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
-                CloseHandle(mapping);  // (the view keeps it)
-            }
-        CloseHandle(file);
-#else
-        const int file = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (file < 0) return false;
-        struct stat now {};
-        if (fstat(file, &now) == 0 && uint64_t(now.st_size) == size) {
-            void* const at = mmap(nullptr, size_t(size), PROT_READ, MAP_PRIVATE, file, 0);
-            if (at != MAP_FAILED) data_ = static_cast<const uint8_t*>(at);
+        if (const HANDLE mapping = CreateFileMappingW(file.file_, nullptr, PAGE_READONLY, 0, 0, nullptr)) {
+            data_ = static_cast<const uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size_t(size)));
+            CloseHandle(mapping);  // (the view keeps it)
         }
-        ::close(file);
+#else
+        struct stat now {};
+        if (fstat(file.file_, &now) != 0 || uint64_t(now.st_size) != size) return false;
+        void* const at = mmap(nullptr, size_t(size), PROT_READ, MAP_PRIVATE, file.file_, 0);
+        if (at != MAP_FAILED) data_ = static_cast<const uint8_t*>(at);
 #endif
         if (data_) size_ = size_t(size);
         return data_ != nullptr;
@@ -565,7 +559,7 @@ std::expected<ShaderPack, std::string> ShaderPack::open(const std::filesystem::p
         state->identify(size);
         state->load_kept();
     }
-    if (state->view.open(path, size)) {
+    if (state->view.open(*state->file, path)) {
         state->whole = state->view.bytes();
         state->file.reset();
     }
