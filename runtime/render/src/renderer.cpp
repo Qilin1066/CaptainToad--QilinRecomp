@@ -1953,6 +1953,7 @@ bool Replayer::begin_pass() {
     pass_used_ = 0;
     pass_clears_ = false;
     pass_has_ = {};
+    pass_recovery_pending_ = 0;
     pass_formats_ = {};
     pass_nvn_ = {};
     pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
@@ -1982,7 +1983,8 @@ bool Replayer::begin_pass() {
             queue_barrier(t->gpu, pass_local_ == k ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
         }
         t->gpu.changed_levels = changed | 1u << std::min(at.level, 31u);
-        note_target_write(*t);
+        t->drawn = true;
+        if (!t->desc.window) pass_recovery_pending_ |= 1u << k;
         if (!at.level && !at.layer) mark_written(targets_.colors[k], *t);
         ca.imageView = at.view;
         ca.imageLayout = pass_local_ == k ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
@@ -2002,7 +2004,10 @@ bool Replayer::begin_pass() {
         forget_early(*depth);
         if ((pass_depth_read_ || !take(8, depth->gpu, dat)) && (!pass_depth_read_ || depth->gpu.layout != layout))
             queue_barrier(depth->gpu, layout);
-        note_target_write(*depth);
+        if (!pass_depth_read_) {
+            depth->drawn = true;
+            if (!depth->desc.window) pass_recovery_pending_ |= kDepthWritten;
+        }
         pass_depth_ = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
         pass_depth_.imageView = dat.view;
         pass_depth_.imageLayout = layout;
@@ -2304,6 +2309,7 @@ void Replayer::clear_color(const ClearColor& c) {
     trace_event("clear colour", targets_.colors[c.index]);
     const VkRect2D rect = clear_rect();
     if (rect.extent.width == 0) return;
+    note_attachment_writes(1u << c.index);
     const HostFormat format = host_format(pass_nvn_[c.index]);
     VkClearAttachment a{};
     a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -2343,6 +2349,7 @@ void Replayer::clear_depth_stencil(const ClearDepthStencil& c) {
     aspect &= t.gpu.aspect;
     const VkRect2D rect = clear_rect();
     if (!aspect || rect.extent.width == 0) return;
+    note_attachment_writes(kDepthWritten);
     VkClearAttachment a{};
     a.aspectMask = aspect;
     a.clearValue.depthStencil = {std::clamp(c.depth, 0.0f, 1.0f), c.stencil & 0xFF};

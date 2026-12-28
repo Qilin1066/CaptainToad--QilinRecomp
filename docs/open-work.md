@@ -4,7 +4,7 @@ Known gaps, each with what it takes. Nothing here stops the game from being play
 
 ## For players
 
-- **A lost graphics card** (a driver restarted or updated while the game runs): the game goes on with a new device and restores single-level targets with completed copies in guest memory. It also keeps a bounded set of snapshots of stable, recently sampled GPU-only targets. Targets without a completed compatible snapshot can still be wrong until the next course loads.
+- **A lost graphics card** (a driver restarted or updated while the game runs): the game goes on with a new device and restores single-level targets with completed copies in guest memory. It also keeps a bounded set of snapshots of stable, recently sampled GPU-only targets, including their mip levels, array layers, and separate depth and stencil planes. Targets without a completed compatible snapshot can still be wrong until the next course loads.
 
 ## For the code
 

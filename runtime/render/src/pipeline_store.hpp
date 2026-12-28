@@ -567,6 +567,7 @@ struct DrawKeyResult {
     uint64_t state = 0;
     uint32_t topology = 0;
     uint16_t minus_w = 0, late_tests = 0;
+    uint32_t color_writes = 0;  // the pipeline's effective color attachment masks
     uint64_t id = 0;  // of its own (DynamicStates::apply)
     KeyResult made;
     PipelineKey key;       // canonical

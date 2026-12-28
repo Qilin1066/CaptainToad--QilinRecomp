@@ -196,6 +196,7 @@ constexpr VkBufferUsageFlags kUploadUsage =
 struct RecoveryImage {
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent3D extent{};
+    uint32_t levels = 0, layers = 0;
     std::vector<uint8_t> bytes;
 };
 
@@ -491,6 +492,7 @@ struct Frame {
         uint64_t made = 0, write = 0;
         VkFormat format = VK_FORMAT_UNDEFINED;
         VkExtent3D extent{};
+        uint32_t levels = 0, layers = 0;
         size_t size = 0;
         PoolBuffer buffer;
     } recovery_back;
@@ -602,6 +604,7 @@ private:
     void mark_written(TextureId id, Texture& t);  // a CPU-visible texture to copy back at the frame's end
     void copy_back_targets();
     void note_target_write(Texture& t);
+    void note_attachment_writes(uint32_t mask);
     void copy_recovery_target(TextureId presented);
     void complete_recovery_copy(Frame& f);
     bool restore_recovery_image(Texture& t);
@@ -891,6 +894,7 @@ private:
     bool pass_open_ = false, pass_begun_ = false;
     bool pass_left_ = false;         // begun, and other targets are set since: pass_targets_ are the pass's
     SetRenderTargets pass_targets_;
+    uint32_t pass_recovery_pending_ = 0;  // non-window attachments whose first write has not been recorded
     uint32_t pass_kept_ = 0;         // what it leaves alone and so neither loads nor stores (used_ahead()'s bits)
     bool pass_depth_read_ = false;   // its depth target is only read, by the depth test and by shaders
     bool pass_clears_ = false;  // opened, not begun: a clear waits to be its load operation

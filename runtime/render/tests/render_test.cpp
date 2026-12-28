@@ -373,12 +373,20 @@ uint32_t pipelines_rebound = 0;
 VkCommandBuffer last_bind_cmd = VK_NULL_HANDLE;
 VkPipeline last_bind = VK_NULL_HANDLE;
 PFN_vkCmdCopyImageToBuffer copy_image_to_buffer;
-uint32_t recovery_copies = 0;
+uint32_t recovery_copies = 0, recovery_array_mips = 0;
+VkImageAspectFlags recovery_depth_planes = 0;
 VKAPI_ATTR void VKAPI_CALL count_recovery_copy(VkCommandBuffer cmd, VkImage image, VkImageLayout layout,
                                                VkBuffer buffer, uint32_t count, const VkBufferImageCopy* regions) {
     for (uint32_t i = 0; i < count; ++i) {
         const auto extent = regions[i].imageExtent;
-        if (extent.width == 8 && extent.height == 8 && extent.depth == 1) ++recovery_copies;
+        const auto& subresource = regions[i].imageSubresource;
+        if (extent.width == 8 && extent.height == 8 && extent.depth == 1 && subresource.layerCount == 1) {
+            if (subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) ++recovery_copies;
+            else recovery_depth_planes |= subresource.aspectMask;
+        }
+        if (subresource.layerCount == 2 && extent.depth == 1 && subresource.mipLevel < 2 &&
+            extent.width == (8u >> subresource.mipLevel))
+            recovery_array_mips |= 1u << subresource.mipLevel;
     }
     copy_image_to_buffer(cmd, image, layout, buffer, count, regions);
 }
@@ -2288,20 +2296,49 @@ int main() {
     dynamic_limit = previous_limit;
 
     attach(display);
-    constexpr TextureId stable = 0xA850, changed = 0xA851;
+    constexpr TextureId stable = 0xA850, changed = 0xA851, snapshots_array = 0xA852, snapshots_depth = 0xA853;
     create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
     create_texture(stable, target_desc(kRgba8, 8, 8, false));
     create_texture(changed, target_desc(kRgba8, 8, 8, false));
-    const CopyTexture stable_sample{stable, kWindow, 0, 0, {0, 0, 8, 8}, {0, 0, 8, 8}};
+    TextureDesc array_desc = target_desc(kRgba8, 8, 8, false);
+    array_desc.dim = Dim::D2Array, array_desc.depth = array_desc.levels = 2;
+    create_texture(snapshots_array, array_desc);
+    create_texture(snapshots_depth, target_desc(0x35, 8, 8, false));  // DEPTH24_STENCIL8 or the device's fallback
+    create_program(kFlat, flat);
+    create_program(kTextured, textured);
+    register_texture(1, 2, snapshots_depth, {});
+    register_sampler(1, 2, SamplerDesc{});
+    const CopyTexture stable_sample{stable, kWindow, 0, 0, {0, 0, 8, 8}, {8, 0, 8, 8}};
     const CopyTexture changed_sample{changed, kWindow, 0, 0, {0, 0, 8, 8}, {16, 0, 8, 8}};
+    const CopyTexture array_base{snapshots_array, kWindow, 0, 0, {0, 0, 8, 8}, {24, 0, 8, 8}};
+    const CopyTexture array_lower{snapshots_array, kWindow, 1, 0, {0, 0, 4, 4}, {32, 0, 4, 4}, 1, 1};
+    constexpr uint32_t one_bits = std::bit_cast<uint32_t>(1.0f);
+    const ClearTexture base_mip{snapshots_array, 0, 0, 1, {0, 0, 8, 8}, 0, {one_bits, one_bits, 0, one_bits}};
+    const ClearTexture lower_mip{snapshots_array, 1, 1, 1, {0, 0, 4, 4}, 0, {0, 0, one_bits, one_bits}};
     run({SetRenderTargets{{stable}, 0, {}}, SetScissor{whole()}, ClearColor{0, {0, 1, 0, 1}, 0xF},
-         SetRenderTargets{{changed}, 0, {}}, ClearColor{0, {1, 0, 0, 1}, 0xF}, stable_sample, changed_sample});
+         SetRenderTargets{{changed}, 0, {}}, ClearColor{0, {1, 0, 0, 1}, 0xF}, stable_sample, changed_sample,
+         base_mip, lower_mip, array_base, array_lower, SetRenderTargets{{}, snapshots_depth, {}},
+         ClearDepthStencil{0.75f, true, 7, 0xFF}});
+    SetDepthStencil read_only_depth;
+    read_only_depth.depth_test = true;
+    read_only_depth.depth_write = false;
+    const auto sample_depth_in_place = with_setup({
+        SetRenderTargets{{kWindow}, snapshots_depth, {}}, read_only_depth, BindProgram{kTextured},
+        SetTexturePool{1}, SetSamplerPool{1}, BindTexture{nx::gpu::Stage::fragment, 0, 2 | 2u << 20},
+        Draw{7, 24, 4, 0, 1},
+    });
+    run(sample_depth_in_place);
     copy_image_to_buffer = std::exchange(vkCmdCopyImageToBuffer, count_recovery_copy);
-    for (int frame = 0; frame < 91; ++frame) present(kWindow);
+    for (int frame = 0; frame < 121; ++frame) present(kWindow);
     finish();
     vkCmdCopyImageToBuffer = copy_image_to_buffer;
-    expect(recovery_copies == 2, "each stable, sampled target is captured once");
+    expect(recovery_copies == 2 && recovery_array_mips == 3, "the cache captures stable targets and all array mips");
+    expect(recovery_depth_planes == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT),
+           "the cache captures depth and stencil as separate planes");
 
+    run(sample_depth_in_place);  // read-only binding after the snapshot must leave it usable
+    run(with_setup({SetRenderTargets{{stable}, 0, {}}, SetChannelMasks{0}, Draw{7, 24, 4, 0, 1},
+                    SetChannelMasks{0xFFFFFFFF}}));
     run({SetRenderTargets{{changed}, 0, {}}, ClearColor{0, {0, 0, 1, 1}, 0xF}});
     finish();
     present(kWindow);
@@ -2318,13 +2355,22 @@ int main() {
     detach(true);
     display.renew_device();
     attach(display);
-    run({stable_sample, changed_sample});
+    SetDepthStencil restored_depth;
+    restored_depth.depth_test = true, restored_depth.depth_write = false, restored_depth.stencil_test = true;
+    restored_depth.front.func = restored_depth.back.func = 3;  // EQUAL (stencil)
+    SetStencilValues restored_stencil;
+    restored_stencil.front.ref = restored_stencil.back.ref = 7;
+    run(with_setup({SetRenderTargets{{kWindow}, snapshots_depth, {}}, SetDepthStencil{restored_depth},
+                    restored_stencil, Draw{7, 12, 4, 0, 1}, stable_sample, changed_sample, array_base, array_lower}));
     present(kWindow);
     finish();
     const auto snapshot_picture = display.read_back();
-    expect(is(snapshot_picture, 7, 7, 0, 255, 0), "a stable GPU-only target is restored from the completed snapshot");
+    expect(is(snapshot_picture, 5, 5, 255, 0, 0), "restored depth and stencil both accept the red draw");
+    expect(is(snapshot_picture, 15, 7, 0, 255, 0), "a stable GPU-only target is restored from the completed snapshot");
     expect(is(snapshot_picture, 23, 7, 0, 0, 0), "rewriting a target invalidates the previous snapshot");
-    for (TextureId snapshot_id : {stable, changed, kWindow}) destroy_texture(snapshot_id);
+    expect(is(snapshot_picture, 31, 7, 255, 255, 0) && is(snapshot_picture, 35, 3, 0, 0, 255),
+           "the restored snapshot preserves different array layers and mip colours");
+    for (TextureId snapshot_id : {stable, changed, snapshots_array, snapshots_depth, kWindow}) destroy_texture(snapshot_id);
     finish();
     detach();
     if (failures) {

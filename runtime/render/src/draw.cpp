@@ -1129,6 +1129,7 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses) {
                 if (t->gpu.layout != VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL) queue_barrier(t->gpu, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL);
                 pass_depth_read_ = depth_in_place = true;
                 u.view_handle = sample_view(*t, u);
+                if (u.view_handle && t->drawn && !t->desc.window) t->recovery_read_present = presents_seen_ + 1;
                 u.layout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
                 continue;
             }
@@ -1709,6 +1710,9 @@ DrawKeyResult& Replayer::drawn_state(Program& p, VkPrimitiveTopology vt, bool mi
         const nx::gpu::ShaderInfo *const vs = p.stage(Stage::vertex), *const fs = p.stage(Stage::fragment);
         found->made = make_key(desc, targets, p.shared->content.lo, p.shared->content.hi, vs ? vs->input_mask : 0, fs ? fs->fragment_output_map : 0, gpu_);
         const KeyResult& made = found->made;
+        if (fs)
+            for (uint32_t k = 0; k < 8; ++k)
+                if (made.key.blend[k].mask) found->color_writes |= 1u << k;
         if (made.filled) note(modes, 3, "point and line polygon modes on a device without them: drawn filled");
         if (draw_.depth_clamp && !gpu_.depth_clamp) {
             static int no_clamp = 0;
@@ -2064,9 +2068,17 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         drop_hidden_loads(*p, *found, count, from, indices, index_size, base_vertex);
         return last && pass_color_[0].loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE && put_off(*p, *found, uses[0], count, from, indices, index_size, base_vertex);
     };
+    const auto start_draw = [&] {
+        start_pass();
+        if (!pass_recovery_pending_ || dv.discard) return;
+        // A stand-in pipeline may have a different baked color mask. Treat all its color attachments conservatively.
+        const uint32_t colors = dyn_.caps().blend || own() ? found->color_writes : 0xFF;
+        const bool depth_write = (pass_recovery_pending_ & kDepthWritten) && depth && writes_depth_stencil();
+        note_attachment_writes(colors | (depth_write ? kDepthWritten : 0));
+    };
     if (!indices && convert == Convert::none) {
         if (left_out(first, 0)) return "put off";
-        start_pass();
+        start_draw();
         vkCmdDraw(cmd, count, instances, first, first_instance);
         return "drawn";
     }
@@ -2074,7 +2086,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         const Slice sl = copy_guest(indices, uint64_t(count) * isize);
         bind_indices(sl, isize == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
         if (left_out(0, isize)) return "put off";
-        start_pass();
+        start_draw();
         vkCmdDrawIndexed(cmd, count, instances, 0, base_vertex, first_instance);
         return "drawn";
     }
@@ -2110,7 +2122,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     bind_indices(sl, VK_INDEX_TYPE_UINT32);
     if ((tiles_ || owed_) && !pass_begun_ && indices && converted <= few.size() && own())
         drop_hidden_loads(*p, *found, uint32_t(converted), 0, reinterpret_cast<const uint8_t*>(few.data()), 4, base_vertex);
-    start_pass();
+    start_draw();
     vkCmdDrawIndexed(cmd, static_cast<uint32_t>(converted), instances, 0, indices ? base_vertex : 0, first_instance);
     return "drawn";
 }
