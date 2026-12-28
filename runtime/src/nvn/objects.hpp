@@ -64,7 +64,8 @@ std::map<uint64_t, std::unique_ptr<Object>>& objects();  // under objects_lock
 // The textures in each memory pool (under objects_lock), kept by make and destroy: what a pool's finalize and its
 // flushes look at.
 struct PoolTexture {
-    uint64_t guest = 0, render = 0, offset = 0, size = 0;  // (a flush looks at every one: no object looked up for it)
+    uint64_t guest = 0, render = 0, offset = 0, size = 0;  // Texel bytes, for overlap with a write.
+    uint64_t layout_size = 0;  // Including trailing padding that can affect the available backing size.
 };
 const std::vector<PoolTexture>* pool_textures(uint64_t pool);
 // make and destroy (objects_lock held exclusively): `old` leaves the map at `guest`, `now` (or nothing) takes its place.

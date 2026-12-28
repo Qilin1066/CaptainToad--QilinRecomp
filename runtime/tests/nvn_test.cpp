@@ -1112,6 +1112,48 @@ void test_texture_copy_tracks_virtual_backing() {
     call("nvnMemoryPoolFinalize", {at(first.object)});
 }
 
+void test_scattered_virtual_texture_remap() {
+    constexpr uint64_t page = 4096;
+    Pool backing(3 * page), replacement(page);
+    Opaque virtual_pool{};
+    PoolBuilder reservation{0, 3 * page, 0x200};
+    check(call("nvnMemoryPoolInitialize", {at(virtual_pool), at(reservation)}) == 1, "virtual remap: reserve the pool");
+    using Request = std::array<uint64_t, 5>;
+    const auto map = [&](std::span<const Request> requests) {
+        return call("nvnMemoryPoolMapVirtual", {at(virtual_pool), requests.size(), at(requests.front())}) == 1;
+    };
+    const Request original{at(backing.object), 0, 0, 3 * page, 0};
+    check(map(std::span(&original, 1)), "virtual remap: establish backing");
+    std::array<Opaque, 3> textures{};
+    TextureBuilder builder;
+    builder.pool = at(virtual_pool);
+    builder.width = builder.height = 1;
+    builder.stride = 32;
+    for (size_t i = 0; i < textures.size(); ++i) {
+        builder.offset = i * page;
+        check(call("nvnTextureInitialize", {at(textures[i]), at(builder)}) == 1, "virtual remap: create a texture on each page");
+    }
+    const auto first = nx::nvn::render_texture(at(textures.front()));
+    const auto last = nx::nvn::render_texture(at(textures.back()));
+    g_rebound.clear();
+    const Request padding{0, 0, 4, builder.stride - 4, 0};
+    check(map(std::span(&padding, 1)) && g_rebound.size() == 1 && g_rebound.front().id == first &&
+              g_rebound.front().desc.memory == backing.memory.get() && g_rebound.front().desc.storage_size == 4,
+          "virtual remap: unmapping only trailing padding updates the full backing size");
+    g_rebound.clear();
+    const std::array updates{Request{at(replacement.object), 0, 2 * page, page, 0},
+                             Request{at(backing.object), 4, 4, builder.stride - 4, 0}};
+    check(map(updates) && g_rebound.size() == 2 &&
+              std::ranges::any_of(g_rebound, [&](const auto& image) {
+                  return image.id == first && image.desc.storage_size == builder.stride;
+              }) && std::ranges::any_of(g_rebound, [&](const auto& image) {
+                  return image.id == last && image.desc.memory == replacement.memory.get();
+              }), "virtual remap: scattered changes update both affected textures and preserve the middle one");
+    call("nvnMemoryPoolFinalize", {at(virtual_pool)});
+    call("nvnMemoryPoolFinalize", {at(backing.object)});
+    call("nvnMemoryPoolFinalize", {at(replacement.object)});
+}
+
 void test_texture_pool_bounds() {
     Pool pool(1 << 16);
     TextureBuilder builder;
@@ -1392,6 +1434,7 @@ int main() {
     test_texture_copy_compressed_edges();
     test_texture_copy_overlapping_memory();
     test_texture_copy_tracks_virtual_backing();
+    test_scattered_virtual_texture_remap();
     test_texture_pool_bounds();
     test_lists();
     test_counters();
