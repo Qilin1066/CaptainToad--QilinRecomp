@@ -1955,7 +1955,7 @@ bool Replayer::begin_pass() {
     pass_used_ = 0;
     pass_clears_ = false;
     pass_has_ = {};
-    pass_recovery_pending_ = 0;
+    pass_recovery_pending_ = pass_base_readback_ = 0;
     pass_formats_ = {};
     pass_nvn_ = {};
     pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
@@ -1985,9 +1985,13 @@ bool Replayer::begin_pass() {
             queue_barrier(t->gpu, pass_local_ == k ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
         }
         t->gpu.changed_levels = changed | 1u << std::min(at.level, 31u);
-        t->drawn = true;
-        if (!t->desc.window) pass_recovery_pending_ |= 1u << k;
-        if (!at.level && !at.layer) mark_written(targets_.colors[k], *t);
+        if (t->desc.window) {
+            t->drawn = true;
+            if (!at.level && !at.layer) mark_written(targets_.colors[k], *t);
+        } else {
+            pass_recovery_pending_ |= 1u << k;
+            if (t->desc.cpu_visible && !at.level && !at.layer) pass_base_readback_ |= 1u << k;
+        }
         ca.imageView = at.view;
         ca.imageLayout = pass_local_ == k ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
         ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -2007,8 +2011,8 @@ bool Replayer::begin_pass() {
         if ((pass_depth_read_ || !take(8, depth->gpu, dat)) && (!pass_depth_read_ || depth->gpu.layout != layout))
             queue_barrier(depth->gpu, layout);
         if (!pass_depth_read_) {
-            depth->drawn = true;
-            if (!depth->desc.window) pass_recovery_pending_ |= kDepthWritten;
+            if (depth->desc.window) depth->drawn = true;
+            else pass_recovery_pending_ |= kDepthWritten;
         }
         pass_depth_ = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
         pass_depth_.imageView = dat.view;

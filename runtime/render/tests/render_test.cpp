@@ -2448,6 +2448,50 @@ int main() {
     finish();
     detach();
 
+    // Binding a texture as a target with every colour channel masked cannot overwrite it.
+    // A guest-written texture remains uploadable, and the pass owes no readback.
+    attach(display);
+    {
+        constexpr TextureId read_only_target = 0xA865;
+        std::array<uint8_t, 8 * 8 * 4> guest_color{};
+        for (size_t i = 0; i < guest_color.size(); i += 4) guest_color[i + 1] = guest_color[i + 3] = 255;
+        TextureDesc cpu_target = target_desc(kRgba8, 8, 8, false);
+        cpu_target.render_target = false;
+        cpu_target.cpu_visible = true;
+        cpu_target.memory = guest_color.data();
+        cpu_target.storage_size = guest_color.size();
+        cpu_target.stride = 32;
+        create_texture(read_only_target, cpu_target);
+        create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
+        create_program(kFlat, flat);
+        const uint32_t copies_before = recovery_copies;
+        copy_image_to_buffer = std::exchange(vkCmdCopyImageToBuffer, count_recovery_copy);
+        run(with_setup({SetRenderTargets{{read_only_target}, 0, {}}, SetChannelMasks{0}, Draw{7, 24, 4, 0, 1},
+                        SetChannelMasks{0xFFFFFFFF}}));
+        pump();
+        for (size_t i = 0; i < guest_color.size(); i += 4) {
+            guest_color[i + 1] = 0;
+            guest_color[i + 2] = 255;
+        }
+        finish();
+        vkCmdCopyImageToBuffer = copy_image_to_buffer;
+        expect(recovery_copies == copies_before && guest_color[2] == 255, "masked-off attachments don't schedule a guest readback");
+        for (size_t i = 0; i < guest_color.size(); i += 4) {
+            guest_color[i + 1] = 0;
+            guest_color[i + 2] = 255;
+        }
+        texture_written(read_only_target);
+        run({CopyTexture{read_only_target, kWindow, 0, 0, recovery_corner, recovery_corner}});
+        present(kWindow);
+        finish();
+        expect(is(display.read_back(), 3, 3, 0, 0, 255), "guest writes still upload after a masked-off attachment draw");
+        destroy_texture(read_only_target);
+        destroy_texture(kWindow);
+        destroy_program(kFlat);
+        finish();
+    }
+    detach();
+
     // Storage descriptors may be read-only. Guest writes after the reads have been recorded
     // must survive, since the dispatch only writes its output SSBO.
     attach(display);

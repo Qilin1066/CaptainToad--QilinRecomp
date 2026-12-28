@@ -83,7 +83,8 @@ void Replayer::note_target_write(Texture& t) {
     if (!t.recovery.bytes.empty()) t.recovery = {};
 }
 
-// A pass can bind a target for testing or a draw with its channels masked off. Only writes invalidate its snapshot.
+// A pass can test an attachment or mask every write. Only a write takes ownership,
+// invalidates its snapshot or makes a CPU-visible image need copying back.
 void Replayer::note_attachment_writes(uint32_t mask) {
     uint32_t pending = mask & pass_recovery_pending_;
     pass_recovery_pending_ &= ~pending;
@@ -91,7 +92,10 @@ void Replayer::note_attachment_writes(uint32_t mask) {
     for (; pending; pending &= pending - 1) {
         const auto slot = std::countr_zero(pending);
         const TextureId id = slot == 8 ? attached.depth : attached.colors[slot];
-        if (auto it = textures().find(id); it != textures().end()) note_target_write(it->second);
+        if (auto it = textures().find(id); it != textures().end()) {
+            note_target_write(it->second);
+            if (pass_base_readback_ & (1u << slot)) mark_written(id, it->second);
+        }
     }
 }
 

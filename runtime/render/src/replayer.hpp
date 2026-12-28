@@ -909,6 +909,7 @@ private:
     bool pass_left_ = false;         // begun, and other targets are set since: pass_targets_ are the pass's
     SetRenderTargets pass_targets_;
     uint32_t pass_recovery_pending_ = 0;  // non-window attachments whose first write has not been recorded
+    uint32_t pass_base_readback_ = 0;     // CPU-visible colour attachments bound at base mip and layer
     uint32_t pass_kept_ = 0;         // what it leaves alone and so neither loads nor stores (used_ahead()'s bits)
     bool pass_depth_read_ = false;   // its depth target is only read, by the depth test and by shaders
     bool pass_clears_ = false;  // opened, not begun: a clear waits to be its load operation
