@@ -389,6 +389,7 @@ Replayer::~Replayer() {
     if (fsr3_initialized_) qilin::host::fsr3_upscale_shutdown();
     for (GpuImage* img : {&fsr3_input_, &fsr3_output_, &fsr3_hudless_, &fsr3_generated_, &fsr3_original_, &fsr3_composite_})
         destroy_image(*img);
+    destroy_image(copy_staging_);
     for (auto& [id, t] : feedback_copies_) destroy_image(t.gpu);
     feedback_copies_.clear();
     destroy_pipeline_objects();
@@ -411,6 +412,7 @@ Replayer::~Replayer() {
 // back from guest memory when they are next drawn with.
 void Replayer::make_room(bool all) {
     wait_all();
+    if (!cur_ || copy_staging_used_ != recorded_) destroy_image(copy_staging_);
     memory_->destroy(recovery_spare_);
     memory_ahead_->release();
     if (targets_ahead_) drop_targets();
@@ -748,7 +750,7 @@ void Replayer::log_stats(uint64_t presents) {
         "held-drain-lookups-skipped", "held-queue-duplicates-skipped", "held-uncleared-slots-skipped", "held-empty-alias-slots-skipped",
         "clear-format-lookups-skipped", "float-clear-colors-copied", "tile-load-slots-skipped", "tile-store-slots-skipped",
         "hidden-load-slots-skipped", "tile-color-plans-reused", "tile-color-plans-skipped", "baked-blend-slots-skipped", "dynamic-attrib-slots-skipped",
-        "dynamic-vertex-compare-slots-skipped", "dynamic-blend-payload-slots-skipped", "draw-state-evictions"};
+        "dynamic-vertex-compare-slots-skipped", "dynamic-blend-payload-slots-skipped", "draw-state-evictions", "copy-staging-reused"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -2741,19 +2743,36 @@ void Replayer::copy(const CopyTexture& c) {
     const bool all = whole_level && di.levels == 1 && zn == d_count;
     const bool staged_blit = blit && !blit_layers;
     const bool stage_source = staged_blit && s3d;
-    std::optional<GpuImage> staging;
+    std::optional<GpuImage> temporary;
+    GpuImage* staging = nullptr;
     if ((resolve && d3d) || staged_blit) {
         // Blit or resolve between array layers. The direct copy then transfers
         // between those layers and the volume slices (or in the opposite order).
         const GpuImage& volume = stage_source ? si : di;
         const uint32_t width = stage_source ? uint32_t(sw) : copied_width;
         const uint32_t height = stage_source ? uint32_t(sh) : copied_height;
-        staging.emplace(make_image(volume.format, volume.aspect, Dim::D2Array, width, height, zn, 1, 1, false));
-        if (!*staging || staging->layers != zn) {
-            retire(*staging);
-            note(failed, 10, "could not allocate the array for a 3D texture transfer");
-            return;
+        if (copy_staging_ && copy_staging_.format == volume.format && copy_staging_.aspect == volume.aspect &&
+            copy_staging_.width == width && copy_staging_.height == height && copy_staging_.layers == zn) {
+            staging = &copy_staging_;
+            if (stats_on_) ++stats_[kCopyStagingReused];
+        } else {
+            temporary.emplace(make_image(volume.format, volume.aspect, Dim::D2Array, width, height, zn, 1, 1, false));
+            if (!*temporary || temporary->layers != zn) {
+                retire(*temporary);
+                note(failed, 10, "could not allocate the array for a 3D texture transfer");
+                return;
+            }
+            staging = &*temporary;
+            // Keep a single modest image. Large transfers still release their staging at the frame fence.
+            if (temporary->bytes <= 16 * 1024 * 1024) {
+                retire(copy_staging_);
+                copy_staging_ = std::move(*temporary);
+                temporary.reset();
+                staging = &copy_staging_;
+            }
         }
+        if (staging == &copy_staging_) copy_staging_used_ = recorded_;
+        // This layout transition waits for the last transfer's reads, even across submissions.
         queue_barrier(*staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     }
     queue_barrier(si, slay);
@@ -2814,7 +2833,7 @@ void Replayer::copy(const CopyTexture& c) {
             vkCmdBlitImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &b, filter);
         }
     }
-    if (staging) retire(*staging);
+    if (temporary) retire(*temporary);
     trace_event("copy", c.dst);
     ++stats_[kCopies];
     if (s != d) s->note_gpu_read(presents_seen_ + 1);

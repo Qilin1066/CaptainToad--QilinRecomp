@@ -953,6 +953,21 @@ int main() {
                    "copy: scaled array layers update only the selected volume slices and rectangle");
             expect(is(img, 27, 11, 0, 255, 0) && is(img, 24, 8, 0, 0, 255),
                    "copy: a direct multislice copy preserves the staged blit's result");
+            // Reuse the prior submission's staging, then replace it and reuse
+            // the replacement in the same submission with different pixels.
+            run({SetRenderTargets{{kWindow}, 0, {}}, SetScissor{whole()}, ClearColor{0, {0, 0, 0, 1}, 0xF},
+                 CopyTexture{volume, layers, 0, 0, {0, 0, 4, 4}, {0, 0, 8, 8}, 1, 2, 1, 2},
+                 CopyTexture{layers, kWindow, 0, 0, {0, 0, 8, 8}, {0, 0, 8, 8}, 2, 1},
+                 CopyTexture{volume, layers, 0, 0, {0, 0, 2, 2}, {0, 0, 8, 8}, 0, 1, 1, 1},
+                 CopyTexture{layers, kWindow, 0, 0, {0, 0, 8, 8}, {8, 0, 8, 8}, 1, 1},
+                 CopyTexture{volume, layers, 0, 0, {0, 0, 2, 2}, {0, 0, 8, 8}, 1, 1, 1, 1},
+                 CopyTexture{layers, kWindow, 0, 0, {0, 0, 8, 8}, {16, 0, 8, 8}, 1, 1}});
+            present(kWindow);
+            pump();
+            finish();
+            const auto repeated = display.read_back();
+            expect(is(repeated, 3, 3, 0, 255, 0) && is(repeated, 11, 3, 0, 0, 255) && is(repeated, 19, 3, 0, 255, 0),
+                   "copy: reused and replaced staging preserves each transfer's pixels");
             destroy_texture(line), destroy_texture(volume), destroy_texture(layers);
         }
     }

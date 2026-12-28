@@ -302,7 +302,7 @@ enum Stat : uint32_t {
     kHeldDrainLookupsSkipped, kHeldQueueDuplicatesSkipped, kHeldUnclearedSlotsSkipped, kHeldEmptyAliasSlotsSkipped,
     kClearFormatLookupsSkipped, kFloatClearColorsCopied, kTileLoadSlotsSkipped, kTileStoreSlotsSkipped,
     kHiddenLoadSlotsSkipped, kTileColorPlansReused, kTileColorPlansSkipped, kBakedBlendSlotsSkipped, kDynamicAttribSlotsSkipped,
-    kDynamicVertexCompareSlotsSkipped, kDynamicBlendPayloadSlotsSkipped, kDrawStateEvictions, kStatCount
+    kDynamicVertexCompareSlotsSkipped, kDynamicBlendPayloadSlotsSkipped, kDrawStateEvictions, kCopyStagingReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -1240,6 +1240,8 @@ private:
     VkPipelineLayout object_motion_layout_ = VK_NULL_HANDLE;
     VkPipeline object_motion_pipeline_ = VK_NULL_HANDLE;
     bool object_motion_checked_ = false;
+    GpuImage copy_staging_;          // reused by ordered transfers on the renderer's queue
+    uint64_t copy_staging_used_ = 0;  // recorded command buffer owning the last use
     std::unordered_map<TextureId, Texture> feedback_copies_;  // by target: what draws sampling their target read
     Texture* feedback_copy(TextureId id, Texture& source);
     // A draw that samples its target, without a copy where that can be. A target of one level: the image it was drawn into

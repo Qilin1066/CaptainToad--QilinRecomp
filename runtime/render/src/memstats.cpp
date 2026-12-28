@@ -78,6 +78,7 @@ void Replayer::log_memstats(uint64_t presents) {
     }
     for (const auto& [id, t] : feedback_copies_)
         if (image(t.gpu); t.gpu) copies.add(t.gpu.bytes);
+    image(copy_staging_);
     for (const GpuImage& img : shown_)
         if (image(img); img) shown.add(img.bytes);
     for (const GpuImage* img : {&dummy_1d_, &dummy_2d_, &dummy_3d_}) image(*img);
