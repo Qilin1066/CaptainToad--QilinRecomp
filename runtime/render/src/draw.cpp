@@ -428,8 +428,12 @@ VkRect2D Replayer::target_rect(int32_t x, int32_t y, uint32_t w, uint32_t h) con
 
 // ---- upload memory and descriptor sets ----------------------------------------------------------------------------
 
-Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align) {
+Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align, bool* host_cached) {
     Frame& f = *cur_;
+    const auto slice = [&](const PoolBuffer& buffer, VkDeviceSize offset) {
+        if (host_cached) *host_cached = (gpu_.memory.memoryTypes[buffer.memory.type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+        return Slice{buffer.buffer, offset, size, static_cast<uint8_t*>(buffer.mapped) + offset, nullptr};
+    };
     // Whole 16-byte units: a descriptor's range is the slice's size rounded up to 16 (write_buffer), which must stay
     // within the buffer (VUID-VkDescriptorBufferInfo-range-00342) at a chunk's end or in a buffer of its own.
     size = std::max<VkDeviceSize>((size + 15) / 16 * 16, 16);
@@ -437,8 +441,7 @@ Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align) {
         PoolBuffer ready;
         if (size <= kChunk && f.big_spare.empty() && memory_ahead_->take(ready)) f.big.push_back(ready);
         else f.big.push_back(spare_buffer(f.big_spare, size, kUploadUsage));
-        const PoolBuffer& b = f.big.back();
-        return {b.buffer, 0, size, static_cast<uint8_t*>(b.mapped), nullptr};
+        return slice(f.big.back(), 0);
     }
     for (;;) {
         if (f.chunk == f.chunks.size()) {
@@ -449,8 +452,7 @@ Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align) {
         const VkDeviceSize at = std::has_single_bit(align) ? next & ~(align - 1) : next / align * align;
         if (at + size <= kChunkUsed) {
             f.chunk_used = at + size;
-            const PoolBuffer& b = f.chunks[f.chunk];
-            return {b.buffer, at, size, static_cast<uint8_t*>(b.mapped) + at, nullptr};
+            return slice(f.chunks[f.chunk], at);
         }
         ++f.chunk, f.chunk_used = 0;
     }

@@ -1381,7 +1381,14 @@ void Replayer::upload(TextureId id, Texture& t) {
     Slice staging{};
     const auto before = std::chrono::steady_clock::now();
     const bool ahead = t.format.decode && texture_ahead().take(id, t.desc, data);
-    if (!ahead && !linear_data(t.desc, t.format, data, [&](size_t bytes) { return (staging = upload_memory(bytes, 192)).data; })) {
+    const auto place = [&](size_t bytes) -> uint8_t* {
+        bool host_cached = false;
+        staging = upload_memory(bytes, 192, t.format.decode ? &host_cached : nullptr);
+        // Decoders scatter stores across each block's rows. Keep those writes in
+        // cached memory and bulk-copy if the upload allocation is write-combined.
+        return !t.format.decode || host_cached ? staging.data : nullptr;
+    };
+    if (!ahead && !linear_data(t.desc, t.format, data, place)) {
         static int short_storage = 0;
         note(short_storage, 10, "texture of NVN format 0x%x (%ux%u): its storage is missing or too small",
              t.desc.nvn_format, t.desc.width, t.desc.height);
@@ -1393,8 +1400,8 @@ void Replayer::upload(TextureId id, Texture& t) {
         return r.imageSubresource.mipLevel >= t.gpu.levels || r.imageSubresource.layerCount > t.gpu.layers;
     });
     if (data.regions.empty()) return;
-    if (!staging.data) {
-        staging = upload_memory(data.bytes.size(), 192);
+    if (!data.bytes.empty()) {
+        if (!staging.data) staging = upload_memory(data.bytes.size(), 192);
         std::memcpy(staging.data, data.bytes.data(), data.bytes.size());
     }
     for (VkBufferImageCopy& r : data.regions) {

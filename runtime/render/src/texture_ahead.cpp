@@ -183,7 +183,7 @@ void TextureAhead::work() {
         const uint64_t hash = memory_hash(desc);
         const bool decoded = [&] {
             const qilin::host::MayFail spare;  // (a head start isn't worth waiting for memory)
-            return linear_data(desc, format, data, {}, false);
+            return linear_data(desc, format, data, {}, false, kMostBytes);
         }();
         elements.elements.swap(data.elements);
         data.elements = {};

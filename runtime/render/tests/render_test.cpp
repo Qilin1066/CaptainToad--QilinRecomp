@@ -172,6 +172,14 @@ void check_texture_storage() {
         red &= out.bytes[i] == 255 && out.bytes[i + 1] == 0 && out.bytes[i + 2] == 0 && out.bytes[i + 3] == 255;
     expect(red, "both compressed levels decode into their planned byte ranges");
 
+    placed.clear();
+    expect(linear_data(desc, format, direct, [&](size_t size) { return placed.resize(size), placed.data(); }) &&
+               direct.bytes.empty() && placed == out.bytes && direct.regions.size() == 2 &&
+               direct.regions[1].bufferOffset == out.regions[1].bufferOffset,
+           "software BC decoding writes both mips directly to the requested upload memory");
+    expect(linear_data(desc, format, direct, refuse) && direct.bytes == out.bytes && direct.regions.size() == 2,
+           "declined decoded placement falls back to ordinary CPU memory");
+
     // Tight BC1 data can be decoded straight from guest storage, including the last array layer.
     const std::array<uint8_t, 16> two_blocks{0, 0xF8, 0, 0, 0, 0, 0, 0, 0x1F, 0, 0, 0, 0, 0, 0, 0};
     desc = {};
@@ -186,6 +194,28 @@ void check_texture_storage() {
                out.bytes[64] == 0 && out.bytes[66] == 255 &&
                out.regions.size() == 1 && out.regions[0].imageSubresource.layerCount == 2,
            "tight compressed storage decodes both layers directly");
+
+    // LDR void-extent block with a constant green colour.
+    const std::array<uint8_t, 16> astc_block{0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                               0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff};
+    desc = {};
+    desc.width = desc.height = 4;
+    desc.stride = 16;
+    desc.memory = astc_block.data();
+    desc.storage_size = astc_block.size();
+    format.bytes = 16;
+    format.decode = uint8_t(nx::gpu::Decode::astc);
+    placed.clear();
+    expect(linear_data(desc, format, direct, [&](size_t size) { return placed.resize(size), placed.data(); }) &&
+               direct.bytes.empty() && placed.size() == 64 && placed[0] == 0 && placed[1] == 255 && placed[3] == 255,
+           "software ASTC decoding writes the requested upload memory");
+    bool allocated = false;
+    expect(!linear_data(desc, format, direct, [&](size_t) { allocated = true; return placed.data(); }, false, 63) &&
+               !allocated && direct.bytes.empty() && direct.regions.empty(),
+           "over-budget decoded texels are rejected before allocating output");
+    format.block_width = 2;
+    expect(!linear_data(desc, format, direct, [&](size_t) { allocated = true; return placed.data(); }) && !allocated,
+           "a malformed ASTC footprint never exposes unwritten staging bytes");
 }
 
 void check_timing() {

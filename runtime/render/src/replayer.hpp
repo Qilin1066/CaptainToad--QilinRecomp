@@ -825,7 +825,7 @@ private:
     void draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBits samples, Numeric numeric,
                     VkExtent2D extent, VkRect2D rect, const float rgba[4], uint32_t mask);
     void memory_barrier();
-    Slice upload_memory(VkDeviceSize size, VkDeviceSize align);
+    Slice upload_memory(VkDeviceSize size, VkDeviceSize align, bool* host_cached = nullptr);
     // A copy of a little that shaders only read: in the card's own memory if there is room in what the frame has of it.
     // (Nothing on the card may write to it: what it holds is remembered, and not written when it comes again.)
     Slice card_copy(const uint8_t* bytes, VkDeviceSize size, VkDeviceSize align);

@@ -598,6 +598,21 @@ void test_texture_ahead(const qilin::host::Gpu& gpu) {
            "texture ahead: memory given back elsewhere leaves the others in the queue");
     expect(!decoded_after(50, large.data() - 64, 65) && !decoded_after(60, large.data() + large.size() - 1, 4096),
            "texture ahead: a texture whose memory goes isn't read any more");
+
+    TextureDesc oversized;
+    oversized.nvn_format = 0x50;  // BC6H expands to eight bytes per texel
+    oversized.width = 4096;
+    oversized.height = 2049;
+    oversized.stride = 4096;
+    std::vector<uint8_t> giant_blocks(size_t{oversized.stride} * 513);
+    oversized.memory = giant_blocks.data();
+    oversized.storage_size = giant_blocks.size();
+    const uint64_t before_oversized = ahead.counts().decoded;
+    ahead.want(70, oversized);
+    ahead.wait_idle();
+    expect(ahead.counts().decoded == before_oversized && !ahead.take(70, oversized, there),
+           "texture ahead: skip decoding output that cannot fit the ready-byte budget");
+    ahead.forget(70);
 }
 
 void test_row_crew() {
