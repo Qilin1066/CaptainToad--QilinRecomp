@@ -18,19 +18,35 @@ constexpr uint32_t kAutoClear = 1;
 constexpr uint32_t kNoReader = 0xffffffffu;
 constexpr uint32_t kNfcStyles = kStyleFullKey | kStyleHandheld | kStyleJoyDual | kStyleJoyRight;
 
+struct Reader {
+    uint32_t id = kNoReader;
+    int host = -1;
+    bool operator==(const Reader&) const = default;
+};
+
 struct Nfp {
     bool initialized = false;
+    Reader reader;
     NfpDeviceState state = NfpDeviceState::Initialized;
 };
 Nfp g_nfp;
 
-// The npad id of the reader now (kNoReader: no controller with one).
-uint32_t reader_id() {
+Reader find_reader() {
     for (int player = 0; player < kPlayers; ++player) {
         const int slot = slot_of_player(player);
-        if (slot >= 0 && (npad_style(slot) & kNfcStyles) != 0) return slot_id(slot);
+        if (slot >= 0 && (npad_style(slot) & kNfcStyles) != 0) return {slot_id(slot), host_of(player)};
     }
-    return kNoReader;
+    return {};
+}
+
+// A search belongs to its current reader, including when a different controller takes over the same Npad ID.
+uint32_t reader_id() {
+    const Reader reader = find_reader();
+    if (reader != g_nfp.reader) {
+        g_nfp.reader = reader;
+        g_nfp.state = NfpDeviceState::Initialized;
+    }
+    return reader.id;
 }
 
 // The reader's handle: {npad id, 0}.

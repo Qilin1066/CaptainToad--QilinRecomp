@@ -1011,7 +1011,7 @@ void vibration_tests(Fake& fake) {
     check(near(cur.amplitude_low, 0), "disconnecting a feedback edge refreshes the schedule");
 }
 
-void nfp_tests() {
+void nfp_tests(Fake& fake) {
     Config cfg;
     set_config(cfg);
     reset();
@@ -1051,6 +1051,27 @@ void nfp_tests() {
           "nfp: stopped, finalised");
     check(hle("_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE", addr(dev)) == kResultNfpNfcDisabled,
           "nfp: after Finalize, NfcDisabled again");
+
+    constexpr const char* kList = "_ZN2nn3nfp11ListDevicesEPNS0_12DeviceHandleEPii";
+    constexpr const char* kStart = "_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE";
+    constexpr const char* kState = "_ZN2nn3nfp14GetDeviceStateERKNS0_12DeviceHandleE";
+    hle("_ZN2nn3nfp10InitializeEv");
+    check(hle(kStart, addr(handheld_dev)) == 0, "nfp: start searching on the first controller");
+    fake.present[0] = false;
+    fake.present[1] = true;
+    check(hle(kList, addr(dev), addr(&count), 4) == 0 && count == 1 && dev[0] == kNpadNo1 &&
+              hle(kState, addr(handheld_dev)) == uint32_t(NfpDeviceState::Unavailable),
+          "nfp: the second controller replaces the disconnected first controller");
+    check(hle(kState, addr(dev)) == uint32_t(NfpDeviceState::Initialized) && hle(kStart, addr(dev)) == 0,
+          "nfp: the replacement reader can start its own search");
+    fake.present[1] = false;
+    check(hle(kList, addr(dev), addr(&count), 4) == kResultNfpDeviceNotFound && count == 0,
+          "nfp: no readers while both controllers are disconnected");
+    fake.present[1] = true;
+    check(hle(kStart, addr(dev)) == 0, "nfp: the same reader can start fresh after reconnecting");
+    fake.present[0] = true;
+    fake.present[1] = false;
+    hle("_ZN2nn3nfp8FinalizeEv");
 
     // A left Joy-Con alone has no NFC reader.
     const uint32_t no1 = kNpadNo1;
@@ -1218,9 +1239,15 @@ void coop_tests(Fake& fake) {
     check(fake.rumble_player == 0, "player two's rumble on the controller");
 
     // A second controller arrives: no split, the controllers are the players again.
+    constexpr const char* kNfpStart = "_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE";
+    const uint32_t reader[2] = {no2, 0};
+    hle("_ZN2nn3nfp10InitializeEv");
+    check(hle(kNfpStart, addr(reader)) == 0, "nfp: start searching on the shared controller");
     fake.can_split = false;
     fake.present[1] = true;
     check(!seating().keyboard_split && hle(kGetStyleSet, addr(&no2)) == kStyleJoyRight, "two controllers: no split");
+    check(hle(kNfpStart, addr(reader)) == 0, "nfp: the same Npad with a different host controller can search");
+    hle("_ZN2nn3nfp8FinalizeEv");
     fake.present[1] = false;
 
     // Back to one player: the console's npad again.
@@ -1265,7 +1292,7 @@ int main() {
     sixaxis_tests(fake);
     vibration_tests(fake);
     coop_tests(fake);
-    nfp_tests();
+    nfp_tests(fake);
     coverage_test();
     set_pad_source(nullptr);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
