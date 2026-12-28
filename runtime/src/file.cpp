@@ -296,9 +296,14 @@ bool read_file(const std::filesystem::path& path, std::string& bytes, size_t max
     max_bytes = std::min(max_bytes, text.max_size());
     if (size > max_bytes) return false;
     try {
-        text.reserve(size_t(size));
+        if (size) {
+            text.resize_and_overwrite(size_t(size), [&](char* data, size_t length) noexcept {
+                return std::fread(data, 1, length, in.get());
+            });
+        }
+        // The file may have grown since its length was measured, or may report zero length despite having data.
         char buffer[16 * 1024];
-        for (;;) {
+        while (!std::feof(in.get()) && !std::ferror(in.get())) {
             const size_t remaining = max_bytes - text.size();
             const size_t requested = remaining < sizeof buffer ? remaining + 1 : sizeof buffer;
             const size_t count = std::fread(buffer, 1, requested, in.get());
