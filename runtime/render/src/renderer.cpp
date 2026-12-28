@@ -741,7 +741,7 @@ void Replayer::log_stats(uint64_t presents) {
         "texture-descriptor-plans-used", "texel-plans-reused", "texture-handle-ranges-used", "uniform-texture-handles-read",
         "shader-constant-copies-reused", "generated-uniform-bytes-skipped", "storage-locations-used", "read-only-storage-copies-reused",
         "write-back-index-hits", "pending-write-scans-skipped", "guest-copy-entries-skipped", "guest-copy-slots-cleared-directly",
-        "uniform-sets-after-unrelated-bind", "uniform-places-kept-with-new-support"};
+        "uniform-sets-after-unrelated-bind", "uniform-places-kept-with-new-support", "read-hint-ranges-reused"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -2167,7 +2167,8 @@ bool Replayer::begin_pass() {
     // What was drawn into before this pass and is read during it, by the last frames' account.
     if (!read_later_.empty() && !pass_key) pass_key = targets_key();
     if (!pass_key && stats_on_) ++stats_[kPassKeysSkipped];
-    const auto hints = std::ranges::equal_range(read_later_, pass_key, {}, &ReadLater::pass);
+    const auto range = read_hint_range(pass_key);
+    const auto hints = std::span(read_later_).subspan(range.first, range.count);
     if (stats_on_) stats_[kReadHintsSkipped] += read_later_.size() - hints.size();
     for (const ReadLater& later : hints) {
         if (stats_on_) ++stats_[kReadHintLookupsReused];
@@ -2407,16 +2408,49 @@ void Replayer::clear_all_held() {
 }
 
 // A target again. Made readable ahead of a read that never came: the next time it is left as it was.
+Replayer::ReadHintRange Replayer::read_hint_range(uint64_t pass) {
+    if (!pass || read_later_.empty()) return {};
+    auto& cached = read_hint_ranges_[(pass >> 1) % read_hint_ranges_.size()];
+    if (cached.pass == pass && cached.epoch == read_hint_epoch_) {
+        if (stats_on_) ++stats_[kReadHintRangesReused];
+        return cached;
+    }
+    const auto hints = std::ranges::equal_range(read_later_, pass, {}, &ReadLater::pass);
+    cached = {pass, read_hint_epoch_, size_t(hints.begin() - read_later_.begin()), size_t(hints.size())};
+    return cached;
+}
+
+void Replayer::learn_read_hint(TextureId id, Texture& texture) {
+    const uint64_t pass = targets_key();
+    const auto range = read_hint_range(pass);
+    const auto first = read_later_.begin() + range.first;
+    const auto end = first + range.count;
+    if (std::ranges::find(first, end, id, &ReadLater::id) != end) return;
+    if (read_later_.size() >= 128) {
+        read_later_.clear();  // targets that come and go
+        read_later_.push_back({id, pass, &texture});
+    } else {
+        read_later_.insert(end, {id, pass, &texture});
+    }
+    ++read_hint_epoch_;
+}
+
 void Replayer::forget_early(Texture& t) {
     const uint64_t pass = std::exchange(t.gpu.early, 0);
     if (!pass) return;
-    const auto hints = std::ranges::equal_range(read_later_, pass, {}, &ReadLater::pass);
-    if (stats_on_) stats_[kEarlyHintsSkipped] += read_later_.size() - hints.size();
-    if (auto it = std::ranges::find(hints, &t, &ReadLater::texture); it != hints.end()) read_later_.erase(it);
+    const auto range = read_hint_range(pass);
+    if (stats_on_) stats_[kEarlyHintsSkipped] += read_later_.size() - range.count;
+    const auto first = read_later_.begin() + range.first;
+    const auto end = first + range.count;
+    if (auto it = std::ranges::find(first, end, &t, &ReadLater::texture); it != end) {
+        read_later_.erase(it);
+        ++read_hint_epoch_;
+    }
 }
 
 void Replayer::forget_read_hints(TextureId id) {
-    std::erase_if(read_later_, [id](const ReadLater& later) { return later.id == id; });
+    if (std::erase_if(read_later_, [id](const ReadLater& later) { return later.id == id; }))
+        ++read_hint_epoch_;
 }
 
 uint64_t Replayer::targets_key() {

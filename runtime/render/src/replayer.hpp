@@ -273,7 +273,7 @@ enum Stat : uint32_t {
     kTextureDescriptorPlansUsed, kTexelPlansReused, kTextureHandleRangesUsed, kUniformTextureHandlesRead,
     kShaderConstantCopiesReused, kGeneratedUniformBytesSkipped, kStorageLocationsUsed, kReadOnlyStorageCopiesReused,
     kWriteBackIndexHits, kPendingWriteScansSkipped, kGuestCopyEntriesSkipped, kGuestCopySlotsClearedDirectly,
-    kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kStatCount
+    kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kReadHintRangesReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -841,6 +841,14 @@ private:
         Texture* texture = nullptr;  // removed before the texture is replaced or destroyed
     };
     std::vector<ReadLater> read_later_;  // sorted by pass, in discovery order within each pass
+    struct ReadHintRange {
+        uint64_t pass = 0, epoch = 0;
+        size_t first = 0, count = 0;
+    };
+    std::array<ReadHintRange, 32> read_hint_ranges_{};
+    uint64_t read_hint_epoch_ = 1;  // offsets into the sorted list change on insertion and erasure
+    ReadHintRange read_hint_range(uint64_t pass);
+    void learn_read_hint(TextureId id, Texture& texture);
     static uint64_t targets_key(const SetRenderTargets& t);  // never 0
     uint64_t targets_key();
     // What a pass does with its targets: a bit for each colour one written, then these two of the depth and stencil.

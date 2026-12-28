@@ -1488,18 +1488,8 @@ void Replayer::prepare_textures(const Program& program, std::vector<TexUse>& use
                               (u.storage || !u.vertex || t->gpu.vertex_reads);
         if (!readable) {
             if (made && pass_begun_ && !t->dirty && !u.storage &&
-                (t->gpu.layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL || t->gpu.layout == VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR)) {
-                const ReadLater later{u.id, targets_key(), t};
-                const auto hints = std::ranges::equal_range(read_later_, later.pass, {}, &ReadLater::pass);
-                if (std::ranges::find(hints, later.id, &ReadLater::id) == hints.end()) {
-                    if (read_later_.size() >= 128) {
-                        read_later_.clear();  // targets that come and go
-                        read_later_.push_back(later);
-                    } else {
-                        read_later_.insert(hints.end(), later);
-                    }
-                }
-            }
+                (t->gpu.layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL || t->gpu.layout == VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR))
+                learn_read_hint(u.id, *t);
             outside_pass();
             if (stats_on_) ++stats_[kTextureLookupsReused];
             t = use(u.id, t);
