@@ -559,6 +559,8 @@ struct Driver {
     PFN_vkCmdPipelineBarrier2 barrier;
     PFN_vkCmdBeginRendering begin;
     uint32_t closed = 0, open = 0;  // colour images made: of two formats at most and not for shaders to write, or of any
+    std::vector<VkImage> transfer_images;
+    uint32_t transfer_views = 0;
     uint32_t barriers = 0, passes = 0, graphics_compute_waits = 0, split_mip_transitions = 0;
     uint32_t shader_read_rebarriers = 0, attachment_reads = 0;
     uint32_t mixed_mip_batches = 0, overlapping_mip_batches = 0, opposing_mip_batches = 0;
@@ -576,13 +578,18 @@ VKAPI_ATTR VkResult VKAPI_CALL watched_image(VkDevice device, const VkImageCreat
     const bool list = next && next->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
     if (list && !(info->usage & VK_IMAGE_USAGE_STORAGE_BIT)) ++driver.closed;
     else if (info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ++driver.open;
-    return driver.create_image(device, info, a, out);
+    const VkResult result = driver.create_image(device, info, a, out);
+    constexpr VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (result == VK_SUCCESS && info->usage == transfer && !info->flags && !info->pNext)
+        driver.transfer_images.push_back(*out);
+    return result;
 }
 VKAPI_ATTR VkResult VKAPI_CALL watched_memory(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* a, VkDeviceMemory* out) {
     if (driver.refuse_memory > 0 && info->allocationSize >= (64u << 20)) return --driver.refuse_memory, VK_ERROR_OUT_OF_DEVICE_MEMORY;
     return driver.allocate(device, info, a, out);
 }
 VKAPI_ATTR VkResult VKAPI_CALL watched_view(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* a, VkImageView* out) {
+    if (std::ranges::find(driver.transfer_images, info->image) != driver.transfer_images.end()) ++driver.transfer_views;
     if (driver.unsupported_views > 0) return --driver.unsupported_views, VK_ERROR_FORMAT_NOT_SUPPORTED;
     if (driver.refuse_views > 0) return --driver.refuse_views, VK_ERROR_OUT_OF_HOST_MEMORY;
     return driver.create_view(device, info, a, out);
@@ -924,6 +931,7 @@ int main() {
             blue.texture = volume; blue.rect = {0, 0, 8, 8}; blue.value[2] = blue.value[3] = std::bit_cast<uint32_t>(1.0f);
             green.texture = layers; green.rect = blue.rect; green.layers = 3;
             green.value[1] = green.value[3] = std::bit_cast<uint32_t>(1.0f);
+            watch_driver(true);
             run({red, blue, green,
                  SetRenderTargets{{kWindow}, 0, {}}, SetScissor{whole()}, ClearColor{0, {0, 0, 0, 1}, 0xF},
                  CopyTexture{layers, volume, 0, 0, {0, 0, 8, 8}, {0, 0, 8, 8}, 0, 1, 2, 1},
@@ -968,6 +976,10 @@ int main() {
             const auto repeated = display.read_back();
             expect(is(repeated, 3, 3, 0, 255, 0) && is(repeated, 11, 3, 0, 0, 255) && is(repeated, 19, 3, 0, 255, 0),
                    "copy: reused and replaced staging preserves each transfer's pixels");
+            watch_driver(false);
+            expect(driver.transfer_images.size() == 2 && !driver.transfer_views,
+                   "copy: staging allocates two transfer-only images without creating views");
+            driver = {};
             destroy_texture(line), destroy_texture(volume), destroy_texture(layers);
         }
     }

@@ -821,8 +821,10 @@ private:
     void wait_fence(Frame& f);  // dies once the GPU has stopped (a hang the driver didn't report)
 
     // Images (renderer.cpp)
+    enum class ImageUse { Texture, TransferOnly };
     GpuImage make_image(VkFormat format, VkImageAspectFlags aspect, Dim dim, uint32_t width, uint32_t height,
-                        uint32_t depth, uint32_t levels, uint32_t samples, bool want_attachment, bool open = true);
+                        uint32_t depth, uint32_t levels, uint32_t samples, bool want_attachment, bool open = true,
+                        ImageUse use = ImageUse::Texture);
     void open_image(Texture& t);  // its image made again, open, with what it holds
     void remake_image(Texture& t, bool open);
     // As use(), of what is about to be drawn into. Most textures never are, and are made without that: an image that can

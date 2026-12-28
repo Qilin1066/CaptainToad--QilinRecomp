@@ -965,8 +965,9 @@ void Replayer::flush() {
 // ---- images -----------------------------------------------------------------------------------------------------
 
 GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim dim, uint32_t width, uint32_t height,
-                              uint32_t depth, uint32_t levels, uint32_t samples, bool want_attachment, bool open) {
+                              uint32_t depth, uint32_t levels, uint32_t samples, bool want_attachment, bool open, ImageUse use) {
     const CostScope cost(*this, kCostImage);
+    const bool transfer_only = use == ImageUse::TransferOnly;
     GpuImage img;
     img.open = open;
     img.format = format;
@@ -983,7 +984,7 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
     const uint32_t max_levels = std::bit_width(std::max({img.width, img.height, img.depth}));
     img.levels = img.samples == VK_SAMPLE_COUNT_1_BIT ? std::clamp(levels, 1u, max_levels) : 1;
 
-    const VkFormatFeatureFlags features = optimal_features(gpu_, format);
+    const VkFormatFeatureFlags features = transfer_only ? 0 : optimal_features(gpu_, format);
     img.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) img.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     // Shaders may write any texture with a format that allows it (NVN's image flag isn't known here): the image is made
@@ -1005,7 +1006,7 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
     ici.imageType = is3d ? VK_IMAGE_TYPE_3D : is1d ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D;
     // NVN samples a 2D array as a cube through a texture view (the ambient cubes are arrays of six), so any square
     // array of six layers or more can be one.
-    if ((dim == Dim::Cube || dim == Dim::CubeArray || dim == Dim::D2Array) && img.width == img.height &&
+    if (!transfer_only && (dim == Dim::Cube || dim == Dim::CubeArray || dim == Dim::D2Array) && img.width == img.height &&
         img.layers >= 6)
         ici.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     if (is3d && (img.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
@@ -1013,11 +1014,11 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
     // Texture views may read a colour texture in another format of its size. Which ones is said where it is only the sRGB
     // or plain form of its own: with any of them possible, AMD's, Intel's, Qualcomm's and Arm's GPUs leave it
     // uncompressed.
-    const VkFormat formats[] = {format, srgb_twin(format)};
+    const VkFormat formats[] = {format, transfer_only ? VK_FORMAT_UNDEFINED : srgb_twin(format)};
     auto list = vk<VkImageFormatListCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO);
     list.viewFormatCount = 2;
     list.pViewFormats = formats;
-    if (aspect == VK_IMAGE_ASPECT_COLOR_BIT && (open || formats[1])) ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    if (!transfer_only && aspect == VK_IMAGE_ASPECT_COLOR_BIT && (open || formats[1])) ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     if (!open && formats[1]) ici.pNext = &list;
     ici.format = format;
     ici.extent = {img.width, img.height, img.depth};
@@ -1086,6 +1087,7 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
     img.bytes = img.memory.size;
     img.heap = gpu_.memory.memoryTypes[img.memory.type].heapIndex;
     img.serial = ++image_serial_;
+    if (transfer_only) return img;
 
     auto vci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
     vci.image = img.image;
@@ -2756,7 +2758,8 @@ void Replayer::copy(const CopyTexture& c) {
             staging = &copy_staging_;
             if (stats_on_) ++stats_[kCopyStagingReused];
         } else {
-            temporary.emplace(make_image(volume.format, volume.aspect, Dim::D2Array, width, height, zn, 1, 1, false));
+            temporary.emplace(make_image(volume.format, volume.aspect, Dim::D2Array, width, height, zn, 1, 1, false, false,
+                                         ImageUse::TransferOnly));
             if (!*temporary || temporary->layers != zn) {
                 retire(*temporary);
                 note(failed, 10, "could not allocate the array for a 3D texture transfer");
