@@ -298,6 +298,13 @@ void test_recovery(Gpu& g, qilin::host::Display& display, const Picture& filtere
             ++allocations;
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         });
+    static PFN_vkDestroyDescriptorPool destroy_pool;
+    static unsigned pools_destroyed = 0;
+    destroy_pool = std::exchange(vkDestroyDescriptorPool,
+        +[](VkDevice device, VkDescriptorPool pool, const VkAllocationCallbacks* callbacks) {
+            if (pool) ++pools_destroyed;
+            destroy_pool(device, pool, callbacks);
+        });
     const auto fails_with_oom = [&] {
         try {
             g.run(draw);
@@ -307,8 +314,10 @@ void test_recovery(Gpu& g, qilin::host::Display& display, const Picture& filtere
         return false;
     };
     const bool first = fails_with_oom(), second = fails_with_oom();
+    vkDestroyDescriptorPool = destroy_pool;
     vkAllocateDescriptorSets = allocate_sets;
     expect(first && second && allocations == 2 && begins == 0, "a failed source descriptor is allocated again on retry");
+    expect(pools_destroyed == 2, "a new post descriptor pool is released if its first allocation fails");
 
     begins = 0;
     const auto make_pipeline = std::exchange(vkCreateGraphicsPipelines,

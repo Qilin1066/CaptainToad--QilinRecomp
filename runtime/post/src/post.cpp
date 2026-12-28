@@ -149,15 +149,16 @@ Post::Descriptor Post::allocate_set(VkImageView view) {
         break;
     }
     if (!descriptor.set) {
-        pools_.emplace_back();
+        Pool& added = pools_.emplace_back();
         try {
-            pools_.back().handle = make_pool();
+            added.handle = make_pool();
+            ai.descriptorPool = added.handle;
+            check(vkAllocateDescriptorSets(gpu_.device, &ai, &descriptor.set), "vkAllocateDescriptorSets");
         } catch (...) {
+            if (added.handle) vkDestroyDescriptorPool(gpu_.device, added.handle, nullptr);
             pools_.pop_back();
             throw;
         }
-        ai.descriptorPool = pools_.back().handle;
-        check(vkAllocateDescriptorSets(gpu_.device, &ai, &descriptor.set), "vkAllocateDescriptorSets");
     }
     ++pools_[descriptor.pool].used;
     VkDescriptorImageInfo ii{linear_, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
