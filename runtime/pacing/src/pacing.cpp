@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -605,23 +606,33 @@ namespace {
 std::atomic<void (*)(void*)> g_vsync_signal{nullptr};
 std::atomic<void*> g_vsync_arg{nullptr};
 std::atomic<uint64_t> g_presents{0};  // scheduled so far
+
+uint64_t unpaced_from() {
+    // "off", or "off@<present>": from that one on (a course loads by the clock, so a run without any pacing measures
+    // little but its loading screen).
+    static const uint64_t from = []() -> uint64_t {
+        const char* v = std::getenv("TOAD_PACING");
+        std::string_view said = v ? v : "";
+        if (said == "off" || said == "0") return uint64_t{0};
+        if (!said.starts_with("off@")) return UINT64_MAX;
+        said.remove_prefix(4);
+        uint64_t present = 0;
+        const char* end = said.data() + said.size();
+        const auto parsed = std::from_chars(said.data(), end, present);
+        return parsed.ec == std::errc{} && parsed.ptr == end ? present : UINT64_MAX;
+    }();
+    return from;
+}
 }  // namespace
 
 bool unpaced() {
-    // "off", or "off@<present>": from that one on (a course loads by the clock, so a run without any pacing measures
-    // little but its loading screen).
-    static const uint64_t from = [] {
-        const char* v = std::getenv("TOAD_PACING");
-        const std::string_view said = v ? v : "";
-        if (said == "off" || said == "0") return uint64_t{0};
-        return said.starts_with("off@") ? uint64_t{std::strtoull(v + 4, nullptr, 10)} : UINT64_MAX;
-    }();
-    return from != UINT64_MAX && g_presents.load(std::memory_order_relaxed) >= from;
+    const uint64_t from = unpaced_from();
+    return from == 0 || (from != UINT64_MAX && g_presents.load(std::memory_order_relaxed) >= from);
 }
 
 uint64_t schedule_present() {
-    g_presents.fetch_add(1, std::memory_order_relaxed);
-    if (unpaced()) {
+    const uint64_t from = unpaced_from();
+    if (from == 0 || (from != UINT64_MAX && g_presents.fetch_add(1, std::memory_order_relaxed) >= from - 1)) {
         if (const auto signal = g_vsync_signal.load(std::memory_order_acquire)) signal(g_vsync_arg.load(std::memory_order_relaxed));
         return 0;
     }

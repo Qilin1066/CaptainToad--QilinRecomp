@@ -6,8 +6,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "nx/pacing/pacing.hpp"
@@ -794,7 +796,16 @@ void test_follow_display() {
     check(total == 1800, "follow: a step a frame all along");
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--unpaced-after") {
+        const int first = std::string_view(argv[2]) == "never" ? 5 : std::atoi(argv[2]);
+        check(pc::unpaced() == (first == 0), "expected pacing state before the first present");
+        for (int frame = 1; frame <= 4; ++frame) {
+            const bool unpaced = pc::schedule_present() == 0;
+            check(unpaced == (frame >= first) && unpaced == pc::unpaced(), "expected pacing state at present " + std::to_string(frame));
+        }
+        return failures ? 1 : 0;
+    }
     test_follow_display();
     test_late_start();
     test_late_start_where();

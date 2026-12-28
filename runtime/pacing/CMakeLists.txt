@@ -11,3 +11,13 @@ target_link_libraries(toad_pacing PUBLIC Threads::Threads)
 add_executable(toad_pacing_test tests/pacing_test.cpp)
 target_link_libraries(toad_pacing_test PRIVATE toad_pacing qilin_warnings)
 add_test(NAME toad_pacing_test COMMAND toad_pacing_test)
+
+function(toad_pacing_env_test name value first_unpaced)
+    add_test(NAME toad_pacing_env_${name}
+             COMMAND ${CMAKE_COMMAND} -E env "TOAD_PACING=${value}" $<TARGET_FILE:toad_pacing_test>
+                     --unpaced-after ${first_unpaced})
+endfunction()
+toad_pacing_env_test(off off 0)
+toad_pacing_env_test(from_present off@3 3)
+toad_pacing_env_test(missing_present off@ never)
+toad_pacing_env_test(invalid_present off@2extra never)
