@@ -312,6 +312,8 @@ void MemoryPoolInitialize(CPU& c) {  // NVNboolean (NVNmemoryPool*, const NVNmem
             forget_command_memory(old->gpu, old->size);
             leave_addresses(*old);
         }
+        static uint64_t next_pool_lifetime = 1;  // g_gpu_lock held
+        made.lifetime = next_pool_lifetime++;
         pool = &make<MemoryPool>(guest, std::move(made));
         g_pools_by_gpu[pool->gpu] = pool;
     }
@@ -417,15 +419,15 @@ void MemoryPoolMapVirtual(CPU& c) {
 
 // Guest memory is host memory: buffers need nothing on a flush. A flush over a texture means the CPU wrote its
 // texels (a glyph cache does): the renderer uploads it again.
-void flush_pool_textures(uint64_t pool, uint64_t off, uint64_t size, uint64_t expected_gpu = 0) {
+void flush_pool_textures(uint64_t pool, uint64_t off, uint64_t size, uint64_t expected_lifetime = 0) {
     if (!size) return;
     uint64_t first = 0;
     std::vector<uint64_t> written;
     {
         std::shared_lock lk(objects_lock());
-        if (expected_gpu) {
+        if (expected_lifetime) {
             const auto* p = find_pool(pool);
-            if (!p || p->gpu != expected_gpu) return;
+            if (!p || p->lifetime != expected_lifetime) return;
         }
         if (const auto* in_pool = pool_textures(pool))
             for (const PoolTexture& t : *in_pool) {
@@ -458,9 +460,12 @@ void MemoryPoolInvalidateMappedRange(CPU&) { render::finish(); }  // the CPU rea
 struct Buffer {
     uint64_t pool = 0, offset = 0, size = 0;
     uint64_t memory = 0, gpu = 0;
+    uint64_t pool_lifetime = 0;
 };
 struct BufferSlot {
     std::atomic<uint64_t> lifetime{0};
+    std::atomic<const std::atomic<uint64_t>*> pool_changes{nullptr};
+    std::atomic<uint64_t> pool_snapshot{0};
     Buffer buffer;
 };
 // Asked for thousands of times a frame (each model's address, map and size), so not in the map of objects: the struct
@@ -501,12 +506,31 @@ Buffer buffer_snapshot(uint64_t guest) {
     return slot && live_buffer(guest, *slot) ? slot->buffer : Buffer{};
 }
 
+bool buffer_backing_current(uint64_t guest, BufferSlot& slot) {
+    // Most queries hit the unchanged pool's counter. A collision only forces a lookup;
+    // the pool's own lifetime decides whether the backing is still valid.
+    const auto* changes = slot.pool_changes.load(std::memory_order_relaxed);
+    const uint64_t snapshot = slot.pool_snapshot.load(std::memory_order_acquire);
+    if (changes && changes->load(std::memory_order_acquire) == snapshot)
+        return live_buffer(guest, slot);
+
+    const std::lock_guard buffers_lock(g_buffers.lock);
+    if (!live_buffer(guest, slot)) return false;
+    const std::shared_lock pool_lock(objects_lock());
+    const auto* pool = find_pool(slot.buffer.pool);
+    if (!pool || pool->lifetime != slot.buffer.pool_lifetime) return false;
+    slot.pool_snapshot.store(made_at(slot.buffer.pool).load(std::memory_order_relaxed), std::memory_order_release);
+    return true;
+}
+
 void BufferInitialize(CPU& c) {  // NVNboolean (NVNbuffer*, const NVNbufferBuilder*)
     const uint64_t guest = c.x[0], builder = c.x[1];
     Buffer b;
     b.pool = driver(c, "nvnBufferBuilderGetMemoryPool", {builder});
     b.offset = driver(c, "nvnBufferBuilderGetMemoryOffset", {builder});
     b.size = driver(c, "nvnBufferBuilderGetSize", {builder});
+    const auto& pool_changes = made_at(b.pool);
+    uint64_t pool_snapshot;
     {
         std::shared_lock lk(objects_lock());
         const auto* p = find_pool(b.pool);
@@ -515,6 +539,8 @@ void BufferInitialize(CPU& c) {  // NVNboolean (NVNbuffer*, const NVNbufferBuild
             return;
         }
         b.gpu = p->gpu + b.offset;
+        b.pool_lifetime = p->lifetime;
+        pool_snapshot = pool_changes.load(std::memory_order_relaxed);
         if (const uint64_t cpu = cpu_mapping(*p)) b.memory = cpu + b.offset;
     }
     const std::lock_guard lk(g_buffers.lock);
@@ -528,6 +554,8 @@ void BufferInitialize(CPU& c) {  // NVNboolean (NVNbuffer*, const NVNbufferBuild
     }
     const uint64_t lifetime = g_buffers.next_lifetime++;
     place->buffer = b;
+    place->pool_changes.store(&pool_changes, std::memory_order_relaxed);
+    place->pool_snapshot.store(pool_snapshot, std::memory_order_relaxed);
     place->lifetime.store(lifetime, std::memory_order_release);
     st<uint64_t>(guest + 8, reinterpret_cast<uintptr_t>(place));
     st<uint64_t>(guest + 16, b.gpu);
@@ -562,8 +590,9 @@ void buffer_get(CPU& c) {
 
 template <uint64_t Word>
 void buffer_word(CPU& c) {
-    const auto* slot = buffer_slot(c.x[0]);
-    c.x[0] = slot && live_buffer(c.x[0], *slot) ? ld<uint64_t>(c.x[0] + 8 * Word) : 0;
+    auto* slot = buffer_slot(c.x[0]);
+    const bool current = slot && (Word == 5 ? live_buffer(c.x[0], *slot) : buffer_backing_current(c.x[0], *slot));
+    c.x[0] = current ? ld<uint64_t>(c.x[0] + 8 * Word) : 0;
 }
 
 void BufferFlushMappedRange(CPU& c) {
@@ -571,7 +600,7 @@ void BufferFlushMappedRange(CPU& c) {
     const uint64_t off = c.x[1], size = c.x[2];
     if (!b.memory || off > b.size || size > b.size - off) return;
     // A buffer write can also change a texture backed by the same pool bytes.
-    flush_pool_textures(b.pool, b.offset + off, size, b.gpu - b.offset);
+    flush_pool_textures(b.pool, b.offset + off, size, b.pool_lifetime);
 }
 void BufferInvalidateMappedRange(CPU&) { render::finish(); }
 

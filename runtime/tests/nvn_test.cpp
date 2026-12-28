@@ -422,6 +422,46 @@ void test_buffer_slot_lifetime() {
     call("nvnMemoryPoolFinalize", {at(pool.object)});
 }
 
+void test_buffer_backing_lifetime() {
+    Pool pool(4096);
+    const BufferBuilder builder{at(pool.object), 32, 64};
+    Opaque buffer{};
+    check(call("nvnBufferInitialize", {at(buffer), at(builder)}) == 1, "buffer backing: initialize a live view");
+    const uint64_t address = call("nvnBufferGetAddress", {at(buffer)});
+    const uint64_t mapping = call("nvnBufferMap", {at(buffer)});
+    check(address == pool.gpu() + 32 && mapping == reinterpret_cast<uint64_t>(pool.memory.get()) + 32,
+          "buffer backing: expose the current pool addresses");
+
+    // Find another pool address sharing the same change counter. Its creation must not invalidate the live buffer.
+    std::vector<Opaque> addresses(2048);
+    const auto colliding = std::find_if(addresses.begin(), addresses.end(), [&](const Opaque& candidate) {
+        return &nx::nvn::made_at(at(candidate)) == &nx::nvn::made_at(at(pool.object));
+    });
+    check(colliding != addresses.end(), "buffer backing: choose a colliding pool counter");
+    if (colliding != addresses.end()) {
+        PoolBuilder other{reinterpret_cast<uint64_t>(pool.memory.get()), pool.size, 0};
+        call("nvnMemoryPoolInitialize", {at(*colliding), at(other)});
+        check(call("nvnBufferGetAddress", {at(buffer)}) == address && call("nvnBufferMap", {at(buffer)}) == mapping,
+              "buffer backing: a different pool changing the same counter preserves the live view");
+        call("nvnMemoryPoolFinalize", {at(*colliding)});
+    }
+
+    Opaque alias = buffer;
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+    check(call("nvnBufferGetAddress", {at(buffer)}) == 0 && call("nvnBufferMap", {at(alias)}) == 0,
+          "buffer backing: finalizing the pool invalidates addresses in every buffer copy");
+    pool.make();
+    check(call("nvnBufferGetAddress", {at(alias)}) == 0 && call("nvnBufferMap", {at(buffer)}) == 0,
+          "buffer backing: reusing the pool object and host address does not revive an old view");
+    check(call("nvnBufferInitialize", {at(buffer), at(builder)}) == 1 &&
+              call("nvnBufferGetAddress", {at(buffer)}) == pool.gpu() + 32 &&
+              call("nvnBufferMap", {at(buffer)}) == mapping,
+          "buffer backing: an explicitly recreated view sees the new pool");
+    call("nvnBufferFinalize", {at(alias)});
+    call("nvnBufferFinalize", {at(buffer)});
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+}
+
 void test_buffer_pool_storage() {
     Pool pool(4096);
     BufferBuilder builder{at(pool.object), 4096 - 64, 64};
@@ -953,6 +993,7 @@ int main() {
     test_address_range();
     test_buffers();
     test_buffer_slot_lifetime();
+    test_buffer_backing_lifetime();
     test_buffer_pool_storage();
     test_samplers();
     test_textures();

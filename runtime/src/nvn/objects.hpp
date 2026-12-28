@@ -164,6 +164,7 @@ struct MemoryPool : Object {
     static constexpr uint64_t kLookups = 16;  // (one alone was another pool's most times)
     uint64_t memory = 0;  // host (= guest) address; 0 for a virtual pool
     uint64_t size = 0, gpu = 0;
+    uint64_t lifetime = 0;
     uint32_t flags = 0;
     struct Mapping {
         uint64_t physical = 0, physical_gpu = 0, physical_offset = 0, size = 0;  // the physical NVNmemoryPool*
