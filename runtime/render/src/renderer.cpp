@@ -717,7 +717,7 @@ void Replayer::log_stats(uint64_t presents) {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
         "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
         "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused", "vertex-copies-reused", "index-copies-reused",
-        "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused", "uniform-sets-reused", "scissor-rects-reused", "pass-keys-skipped", "pass-keys-reused", "read-hints-skipped"};
+        "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused", "uniform-sets-reused", "scissor-rects-reused", "pass-keys-skipped", "pass-keys-reused", "read-hints-skipped", "read-hint-lookups-reused", "early-hints-skipped"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -1434,7 +1434,9 @@ void Replayer::run(const Work& w, uint64_t ticket) {
     if (recorder_) recorder_->before(*this, w);
     std::visit(Overloaded{
                    [&](const CreateWork& c) {
-                       Texture& t = textures()[c.id];
+                       auto [entry, inserted] = textures().try_emplace(c.id);
+                       Texture& t = entry->second;
+                       if (!inserted) forget_read_hints(c.id);
                        ++textures_epoch_;
                        if (c.id == lent_) lent_ = 0;
                        if (t.gpu) {  // the guest made a new texture at the same address without destroying the old
@@ -1465,6 +1467,7 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                        }
                        ++textures_epoch_;
                        if (d.id == lent_) lent_ = 0;
+                       forget_read_hints(d.id);
                        textures().erase(it);
                        if (auto f = feedback_copies_.find(d.id); f != feedback_copies_.end()) {
                            retire(f->second.gpu);
@@ -2091,9 +2094,9 @@ bool Replayer::begin_pass() {
     const auto hints = std::ranges::equal_range(read_later_, pass_key, {}, &ReadLater::pass);
     if (stats_on_) stats_[kReadHintsSkipped] += read_later_.size() - hints.size();
     for (const ReadLater& later : hints) {
-        const auto it = textures().find(later.id);
-        if (it == textures().end() || is_target(later.id)) continue;
-        GpuImage& img = it->second.gpu;
+        if (stats_on_) ++stats_[kReadHintLookupsReused];
+        if (is_target(later.id)) continue;
+        GpuImage& img = later.texture->gpu;
         if (!img || (img.layout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL && img.layout != VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR) || img.held.aspects) continue;
         queue_barrier(img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         img.early = pass_key;
@@ -2305,10 +2308,13 @@ void Replayer::clear_all_held() {
 void Replayer::forget_early(Texture& t) {
     const uint64_t pass = std::exchange(t.gpu.early, 0);
     if (!pass) return;
-    std::erase_if(read_later_, [&](const ReadLater& later) {
-        const auto it = textures().find(later.id);
-        return it == textures().end() || (later.pass == pass && &it->second == &t);
-    });
+    const auto hints = std::ranges::equal_range(read_later_, pass, {}, &ReadLater::pass);
+    if (stats_on_) stats_[kEarlyHintsSkipped] += read_later_.size() - hints.size();
+    if (auto it = std::ranges::find(hints, &t, &ReadLater::texture); it != hints.end()) read_later_.erase(it);
+}
+
+void Replayer::forget_read_hints(TextureId id) {
+    std::erase_if(read_later_, [id](const ReadLater& later) { return later.id == id; });
 }
 
 uint64_t Replayer::targets_key() {

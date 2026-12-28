@@ -252,7 +252,7 @@ enum Stat : uint32_t {
     kSupportUploads, kSupportReused, kPoolLookups, kPoolReused, kQuadIndicesReused, kVertexCopiesReused, kIndexCopiesReused,
     kTargetChecks, kTargetChecksReused, kTargetsRepeated, kTextureLookupsReused, kAttachmentViewsReused, kViewFitsSkipped,
     kDescriptorBindSkips, kDescriptorOffsetsReused, kUniformSetsReused, kScissorRectsReused, kPassKeysSkipped,
-    kPassKeysReused, kReadHintsSkipped, kStatCount
+    kPassKeysReused, kReadHintsSkipped, kReadHintLookupsReused, kEarlyHintsSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -732,12 +732,14 @@ private:
     void clear_held(GpuImage& img);     // done now
     void clear_all_held();
     void forget_early(Texture& t);
+    void forget_read_hints(TextureId id);
     std::vector<TextureId> held_;
     // Drawn into, then first read in the middle of another pass, which had to end for that: from then on made readable
     // before a pass on those targets (targets_key()) begins. By pass: a target may be drawn into again before another.
     struct ReadLater {
         TextureId id = 0;
         uint64_t pass = 0;
+        Texture* texture = nullptr;  // removed before the texture is replaced or destroyed
     };
     std::vector<ReadLater> read_later_;  // sorted by pass, in discovery order within each pass
     static uint64_t targets_key(const SetRenderTargets& t);  // never 0

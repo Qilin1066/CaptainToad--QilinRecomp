@@ -547,7 +547,7 @@ struct Driver {
     PFN_vkCmdBeginRendering begin;
     uint32_t closed = 0, open = 0;  // colour images made: of two formats at most and not for shaders to write, or of any
     uint32_t barriers = 0, passes = 0, graphics_compute_waits = 0, split_mip_transitions = 0;
-    uint32_t shader_read_rebarriers = 0;
+    uint32_t shader_read_rebarriers = 0, attachment_reads = 0;
     int refuse_memory = 0, refuse_views = 0, refuse_samplers = 0;  // the next so many calls: out of memory
     int unsupported_views = 0;
 } driver;
@@ -579,6 +579,9 @@ VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependen
         if (barrier.oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
             barrier.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             ++driver.shader_read_rebarriers;
+        if (barrier.oldLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL &&
+            barrier.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            ++driver.attachment_reads;
         if (barrier.subresourceRange.levelCount == 1 && barrier.oldLayout != barrier.newLayout &&
             (barrier.oldLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL || barrier.newLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL))
             ++driver.split_mip_transitions;
@@ -3162,6 +3165,59 @@ int main() {
         destroy_program(kTextured);
         destroy_texture(kQuadrants);
         destroy_texture(kWindow);
+        finish();
+    }
+    detach();
+
+    // A pass learns to transition a previously drawn target ahead of sampling it.
+    // Reusing the guest ID for a new texture must not move the new image early.
+    attach(display);
+    {
+        constexpr TextureId hinted = 0xA877;
+        const auto desc = target_desc(kRgba8, kW, kH, false);
+        create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
+        create_texture(hinted, desc);
+        create_program(kFlat, flat);
+        create_program(kTextured, textured);
+        register_texture(59, 5, hinted, {});
+        register_sampler(59, 3, {});
+        const auto write_hinted = with_setup({SetRenderTargets{{hinted}, 0, {}}, Draw{7, 12, 4}});
+        const auto write_window = with_setup({Draw{7, 12, 4}});
+        const std::vector<Command> sample_hinted{
+            BindProgram{kTextured}, SetTexturePool{59}, SetSamplerPool{59},
+            BindTexture{nx::gpu::Stage::fragment, 0, 5 | 3u << 20}, Draw{7, 12, 4},
+        };
+        for (bool destroy_first : {false, true}) {
+            run(write_hinted);
+            run(write_window);
+            run(sample_hinted);
+            finish();
+            run(write_hinted);
+            finish();
+            watch_driver(true);
+            const auto prior = driver.attachment_reads;
+            run(write_window);
+            finish();
+            expect(driver.attachment_reads > prior, "read-ahead: a pass transitions the previously sampled target");
+            watch_driver(false);
+            run(sample_hinted);
+            finish();
+
+            if (destroy_first) destroy_texture(hinted);
+            create_texture(hinted, desc);
+            run(write_hinted);
+            finish();
+            watch_driver(true);
+            const auto replaced = driver.attachment_reads;
+            run(write_window);
+            finish();
+            expect(driver.attachment_reads == replaced, "read-ahead: a new texture does not inherit its old lifetime's hint");
+            watch_driver(false);
+        }
+        destroy_program(kFlat);
+        destroy_program(kTextured);
+        destroy_texture(kWindow);
+        destroy_texture(hinted);
         finish();
     }
     detach();

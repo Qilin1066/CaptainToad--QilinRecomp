@@ -1244,7 +1244,7 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
         if (!readable) {
             if (made && pass_begun_ && !t->dirty && !u.storage &&
                 (t->gpu.layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL || t->gpu.layout == VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR)) {
-                const ReadLater later{u.id, targets_key()};
+                const ReadLater later{u.id, targets_key(), t};
                 const auto hints = std::ranges::equal_range(read_later_, later.pass, {}, &ReadLater::pass);
                 if (std::ranges::find(hints, later.id, &ReadLater::id) == hints.end()) {
                     if (read_later_.size() >= 128) {
