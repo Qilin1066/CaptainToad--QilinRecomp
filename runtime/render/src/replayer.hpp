@@ -788,6 +788,7 @@ class Recorder;  // recording.hpp
 
 class Replayer : KeptState {
     friend class Recorder;
+    friend struct DescriptorCacheTest;
 
 public:
     Replayer(qilin::host::Display& display, std::string_view timing);

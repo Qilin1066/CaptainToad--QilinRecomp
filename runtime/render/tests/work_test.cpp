@@ -9,6 +9,7 @@
 #include <array>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <span>
 #include <thread>
 #include <type_traits>
@@ -300,6 +301,83 @@ void check_mailbox_prefixes() {
 
 }  // namespace
 
+namespace nx::render::detail {
+
+struct DescriptorCacheTest {
+    static void run(qilin::host::Display& display) {
+        auto& gpu = display.gpu();
+        const VkDescriptorSetLayoutBinding uniform{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        info.bindingCount = 1;
+        info.pBindings = &uniform;
+        VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+        const VkResult created = vkCreateDescriptorSetLayout(gpu.device, &info, nullptr, &layout);
+        same("descriptor cache", "test layout created", created == VK_SUCCESS, true);
+        if (created != VK_SUCCESS) return;
+        {
+            Replayer renderer(display, "0");
+            PoolBuffer buffer;
+            const VkResult allocated = renderer.memory_->host_buffer(256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false, buffer);
+            same("descriptor cache", "test uniform buffer created", allocated == VK_SUCCESS, true);
+            if (allocated == VK_SUCCESS) {
+                renderer.begin_frame();
+                check(renderer, layout, buffer.buffer);
+            }
+            renderer.memory_->destroy(buffer);
+        }
+        vkDestroyDescriptorSetLayout(gpu.device, layout, nullptr);
+    }
+
+    static void check(Replayer& renderer, VkDescriptorSetLayout layout, VkBuffer buffer) {
+        static PFN_vkUpdateDescriptorSets update = nullptr;
+        static bool fail_write = false;
+        static unsigned writes = 0;
+        writes = 0;
+        fail_write = true;
+        update = std::exchange(vkUpdateDescriptorSets,
+            +[](VkDevice device, uint32_t count, const VkWriteDescriptorSet* sets, uint32_t copies, const VkCopyDescriptorSet* copy) {
+                ++writes;
+                if (std::exchange(fail_write, false)) throw std::bad_alloc{};
+                update(device, count, sets, copies, copy);
+            });
+        auto& cache = renderer.set_cache_;
+        std::vector<ResourceBinding> bindings{{0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 0,
+                                              std::bit_cast<uint64_t>(buffer), 0, 64}};
+        bool interrupted = false;
+        try {
+            renderer.kept_set(layout, bindings);
+        } catch (const std::bad_alloc&) {
+            interrupted = true;
+        }
+        same("descriptor cache publication", "the interrupted write propagated", interrupted, true);
+        same("descriptor cache publication", "no entry published for the interrupted write",
+             std::ranges::any_of(cache.entries, [](const auto& item) { return item.second.set != VK_NULL_HANDLE; }), false);
+        const VkDescriptorSet first = renderer.kept_set(layout, bindings);
+        same("descriptor cache publication", "retry wrote the bindings", writes, 2);
+
+        // Fill only the bookkeeping. A hit on the real set must work even when
+        // the other keys bring the cache exactly to its production limit.
+        for (uint64_t key = 0; cache.entries.size() < SetCache::kMost; ++key) cache.entries.try_emplace(key);
+        const VkDescriptorPool old_pool = cache.pools.back();
+        const auto hit = renderer.kept_set(layout, bindings);
+        same("descriptor cache capacity", "a full cache still returns the existing set", hit == first, true);
+        same("descriptor cache capacity", "the hit did not write any bindings", writes, 2);
+        same("descriptor cache capacity", "the hit did not retire its pool", renderer.cur_->retired_pools.size(), 0);
+
+        bindings[0].c = 128;
+        const auto next = renderer.kept_set(layout, bindings);
+        expect(next && next != first, "descriptor cache capacity", "a miss allocates a new set", next != first, 1);
+        same("descriptor cache capacity", "the miss starts a fresh table", cache.entries.size(), 1);
+        const auto& retired = renderer.cur_->retired_pools;
+        same("descriptor cache capacity", "the previous pool is retired with the frame",
+             retired.size() == 1 && retired.front() == old_pool, true);
+        vkUpdateDescriptorSets = update;
+    }
+};
+
+}  // namespace nx::render::detail
+
 int main() {
     check_mailbox_prefixes();
     if (failures) return 1;
@@ -319,6 +397,7 @@ int main() {
     qilin::host::Display display(options);
     check_interrupted_attach(display);
     check_timing_device_loss(display.gpu());
+    nx::render::detail::DescriptorCacheTest::run(display);
     attach(display);
     set_window_origin(1), set_depth_mode(1);
     vk_count::watch(display.gpu().device);
