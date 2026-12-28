@@ -272,7 +272,8 @@ enum Stat : uint32_t {
     kSamplerEntryHits, kInactiveDescriptorSlotsSkipped, kDescriptorBindSlotsSkipped,
     kTextureDescriptorPlansUsed, kTexelPlansReused, kTextureHandleRangesUsed, kUniformTextureHandlesRead,
     kShaderConstantCopiesReused, kGeneratedUniformBytesSkipped, kStorageLocationsUsed, kReadOnlyStorageCopiesReused,
-    kWriteBackIndexHits, kPendingWriteScansSkipped, kGuestCopyEntriesSkipped, kGuestCopySlotsClearedDirectly, kStatCount
+    kWriteBackIndexHits, kPendingWriteScansSkipped, kGuestCopyEntriesSkipped, kGuestCopySlotsClearedDirectly,
+    kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -316,8 +317,13 @@ struct Program {
     };
     static constexpr size_t kSupport = ~size_t{0};
     std::array<std::vector<UniformPlace>, 4> uniform_places;
-    enum UniformInput : uint8_t { kUniformCopies = 1, kUniformBindings = 2 };
-    std::array<uint8_t, 4> uniform_inputs{};
+    static constexpr uint32_t kUniformSlots = 21;
+    static constexpr size_t uniform_input(size_t stage, uint32_t slot) { return stage * kUniformSlots + slot; }
+    struct UniformInputs {
+        std::vector<uint8_t> slots;
+        bool guest_copies = false;
+    };
+    std::array<UniformInputs, 4> uniform_inputs{};
     struct StorageLocation {
         enum Kind : uint8_t { missing, bound, uniform, indirect };
         uint32_t offset = 0;  // the pointer's offset within the uniform, for indirect storage
@@ -1024,8 +1030,12 @@ private:
     VkDescriptorPool new_pool(uint32_t sets, std::span<const VkDescriptorPoolSize> sizes);
     VkDescriptorSet allocate_set(VkDescriptorSetLayout layout);  // for this frame
     void bind_uniform(const BindUniformBuffer& b) {
-        if (b.index < 18 && draw_.uniforms[std::min<size_t>(size_t(b.stage), 5)][b.index].bind(b.memory, b.size))
-            ++uniform_bindings_epoch_;
+        const size_t stage = std::min<size_t>(size_t(b.stage), 5);
+        if (b.index < 18 && draw_.uniforms[stage][b.index].bind(b.memory, b.size))
+            uniform_binding_changed(stage, b.index + 3);
+    }
+    void uniform_binding_changed(size_t stage, uint32_t slot) {
+        uniform_versions_[Program::uniform_input(stage, slot)] = ++uniform_bindings_epoch_;
     }
     bool bind_uniform_set(Program& p, uint32_t set, const Slice& support, DescriptorBatch& batch);
     VkDescriptorSet kept_set(VkDescriptorSetLayout layout, const std::vector<ResourceBinding>& bindings);
@@ -1063,6 +1073,7 @@ private:
     uint64_t targets_epoch_ = 1;   // pool entries check target membership again when bindings change
     uint64_t textures_epoch_ = 1;  // another when a texture comes or goes (PoolEntry::found)
     uint64_t uniform_bindings_epoch_ = 1;  // guest uniforms and the inputs to generated uniform banks
+    std::array<uint64_t, Program::kUniformSlots * 6> uniform_versions_{};
     uint64_t vertex_bindings_epoch_ = 1;
     uint64_t copies_epoch_ = 1;  // another whenever a guest copy found before may not be the one to read now
     using ImageLimitsKey = std::tuple<VkFormat, VkImageType, VkImageUsageFlags, VkImageCreateFlags>;

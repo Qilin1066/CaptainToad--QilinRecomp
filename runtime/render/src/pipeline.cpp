@@ -139,9 +139,10 @@ void Replayer::make_program(Program& p) {
                 p.uniform_places[u.set].push_back({u.binding, u.slot, k, reach});
                 // The generated storage and texture banks follow bindings. Constants only
                 // follow guest copies. An application uniform depends on both.
-                if (u.slot == 0 || u.slot == 2) p.uniform_inputs[u.set] |= Program::kUniformBindings;
-                else if (u.slot == 1) p.uniform_inputs[u.set] |= Program::kUniformCopies;
-                else if (u.slot < 21) p.uniform_inputs[u.set] |= Program::kUniformCopies | Program::kUniformBindings;
+                auto& inputs = p.uniform_inputs[u.set];
+                if (u.slot < Program::kUniformSlots && u.slot != 1)
+                    inputs.slots.push_back(uint8_t(Program::uniform_input(std::min<size_t>(size_t(info.stage), 5), u.slot)));
+                inputs.guest_copies |= u.slot == 1 || (u.slot >= 3 && u.slot < Program::kUniformSlots);
             } else {
                 // A shared descriptor may be used farther into the buffer by another stage.
                 const auto& set = t->sets[u.set];

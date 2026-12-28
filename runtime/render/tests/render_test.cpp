@@ -3345,6 +3345,7 @@ int main() {
         red.quad(-1, -1, 1, 1, 0, 1, 0, 0, 1);
         green.quad(-1, -1, 1, 1, 0, 0, 1, 0, 1);
         const float vertex_tint[]{1, 1, 1, 1}, dim_vertex_tint[]{1, 0.5f, 1, 1};
+        const float unused_tint[]{0, 1, 1, 1};
         const std::vector<uint8_t> update(green.bytes(), green.bytes() + green.size());
         create_program(kFlat, flat);
         create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
@@ -3352,7 +3353,9 @@ int main() {
             BindVertexBuffer{0, red.bytes(), red.size()},
             BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(vertex_tint), sizeof vertex_tint},
             SetScissor{{0, 0, kW / 4, kH}}, Draw{7, 0, 4, 0, 1},
+            BindUniformBuffer{nx::gpu::Stage::fragment, 1, reinterpret_cast<const uint8_t*>(unused_tint), sizeof unused_tint},
             SetScissor{{int32_t(kW / 4), 0, kW / 4, kH}}, Draw{7, 0, 4, 0, 1},
+            SetViewport{0, 0, float(kW), float(kH - 1)}, Draw{7, 0, 4, 0, 1},
             UpdateUniformBuffer{reinterpret_cast<uint8_t*>(red.data.data()), update},
             SetScissor{{int32_t(kW / 2), 0, kW / 2, kH}}, Draw{7, 0, 4, 0, 1},
             BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(dim_vertex_tint), sizeof dim_vertex_tint},
@@ -3364,7 +3367,7 @@ int main() {
         const auto img = display.read_back();
         expect(is(img, 5, 5, 255, 0, 0) && is(img, kW / 2 + 5, 5, 0, 255, 0),
                "draw: a vertex update replaces the input slice without a new bind");
-        expect(is(img, kW / 4 + 5, 5, 255, 0, 0), "draw: reused vertex bindings still draw through the new scissor");
+        expect(is(img, kW / 4 + 5, 5, 255, 0, 0), "draw: an unused uniform bind and a viewport change preserve the active tint");
         expect(is(img, kW - 5, 5, 0, 128, 0), "draw: a fast uniform bind refreshes the descriptor set");
         destroy_program(kFlat);
         destroy_texture(kWindow);

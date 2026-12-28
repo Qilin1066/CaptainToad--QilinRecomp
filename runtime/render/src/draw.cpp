@@ -349,7 +349,7 @@ void Replayer::state(const Command& c) {
                 auto& bound = d.storage[s][b.index];
                 if (!bound.bind(b.memory, b.size)) return;
                 cur_->storage_uniforms[s] = {};
-                ++uniform_bindings_epoch_;
+                uniform_binding_changed(s, 0);
             },
             [&](const Boxed<UpdateUniformBuffer>& boxed) {
                 const UpdateUniformBuffer& u = *boxed;
@@ -374,7 +374,7 @@ void Replayer::state(const Command& c) {
                 bound = b.handle;
                 texture_binding_program_ = 0;
                 cur_->texture_uniforms[s] = {};
-                ++uniform_bindings_epoch_;
+                uniform_binding_changed(s, 2);
             },
             [&](const BindImage& b) {
                 if (b.index < 8 && std::exchange(d.images[stage(b.stage)][b.index], b.handle) != b.handle)
@@ -1674,19 +1674,36 @@ bool Replayer::bind_uniform_set(Program& p, uint32_t set, const Slice& support, 
     auto& previous = batch.uniform_states[set];
     bool same = batch.sets[set] && batch.set_layouts[set] == p.set_layouts[set] && held.size() == places.size();
     const bool reusable = !recorder_ && p.generation != 0;
-    const uint8_t inputs = p.uniform_inputs[set];
+    const auto& inputs = p.uniform_inputs[set];
     DescriptorBatch::UniformState current{};
+    size_t resolve_count = places.size();
     if (reusable) {
-        current = {p.generation, inputs & Program::kUniformCopies ? copies_epoch_ : 0,
-                   inputs & Program::kUniformBindings ? uniform_bindings_epoch_ : 0};
+        current = {p.generation, inputs.guest_copies ? copies_epoch_ : 0, inputs.slots.empty() ? 0 : uniform_bindings_epoch_};
         if (set == 0) {
             current.support = support.buffer;
             current.support_offset = support.offset;
             current.support_size = support.size;
         }
-        if (same && previous == current) {
-            if (stats_on_) ++stats_[kUniformSetsReused];
-            return false;
+        if (same && previous.generation == current.generation && previous.copies == current.copies) {
+            // If no binding reached by this set was touched since it was resolved, all of its guest slices still apply.
+            const bool unrelated = previous.bindings != current.bindings;
+            if (!unrelated || std::ranges::none_of(inputs.slots, [&](uint8_t slot) {
+                    return uniform_versions_[slot] > previous.bindings;
+                })) {
+                if (previous.support == current.support && previous.support_offset == current.support_offset &&
+                    previous.support_size == current.support_size) {
+                    previous.bindings = current.bindings;
+                    if (stats_on_) {
+                        ++stats_[kUniformSetsReused];
+                        if (unrelated) ++stats_[kUniformSetsAfterUnrelatedBind];
+                    }
+                    return false;
+                }
+                if (!places.empty() && places.front().stage == Program::kSupport) {
+                    resolve_count = 1;
+                    if (stats_on_) stats_[kUniformPlacesKeptWithNewSupport] += places.size() - resolve_count;
+                }
+            }
         }
     }
     bool moved = !same;
@@ -1694,7 +1711,7 @@ bool Replayer::bind_uniform_set(Program& p, uint32_t set, const Slice& support, 
     offsets.resize(places.size());
     const VkDeviceSize max = gpu_.properties.limits.maxUniformBufferRange;
     const VkDeviceSize common = std::min(kUniformRange, max);
-    for (size_t k = 0; k < places.size(); ++k) {
+    for (size_t k = 0; k < resolve_count; ++k) {
         const Program::UniformPlace& at = places[k];
         const Slice sl = at.stage == Program::kSupport ? support : uniform_slice(p, p.stages[at.stage], at.slot, at.reach);
         // Where the shader can't read past the slice, the same range for all in a chunk: from draw to draw only the
@@ -1707,7 +1724,7 @@ bool Replayer::bind_uniform_set(Program& p, uint32_t set, const Slice& support, 
     }
     // Resolving a later uniform can replace an earlier guest slice in the table.
     // Only keep the stamp if the guest-copy generation stayed stable.
-    previous = reusable && (!(inputs & Program::kUniformCopies) || current.copies == copies_epoch_)
+    previous = reusable && (!inputs.guest_copies || current.copies == copies_epoch_)
                    ? current : DescriptorBatch::UniformState{};
     if (same) return moved;
     batch.sets[set] = kept_set(p.set_layouts[set], held);
