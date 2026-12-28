@@ -2847,7 +2847,9 @@ int main() {
         // Uniforms of a size that isn't whole 16-byte units: the descriptor's range is rounded up, and so is the buffer.
         ends.create = std::exchange(vkCreateBuffer, measured_buffer);
         ends.update = std::exchange(vkUpdateDescriptorSets, measured_sets);
-        std::memcpy(guest + 40960, white, sizeof white);
+        const float red_tint[] = {1, 0, 0, 1};
+        auto* const uniform = guest + 40960;
+        std::memcpy(uniform, red_tint, sizeof red_tint);
         Vertices still;
         still.quad(-1, -1, 1, 1, 0, 0.5f, 0.5f, 0.5f, 1);
         // (The buffer's variable named otherwise than by its members: how far the shader reads isn't known then, and the
@@ -2867,18 +2869,33 @@ int main() {
         const ShaderStage whole_program[] = {{&flat_vs, nullptr}, {&whole_fs, nullptr}};
         constexpr ProgramId kWhole = 0x77;
         create_program(kWhole, whole_program);
-        for (int k = 0; k < 8; ++k) {
+        const auto draw_whole = [&] {
             run({SetRenderTargets{{kWindow}, 0, {}}, SetViewport{0, 0, float(kW), float(kH)}, SetScissor{whole()},
                  ClearColor{0, {0, 0, 0, 1}, 0xF}, BindProgram{kWhole},
-                 BindUniformBuffer{nx::gpu::Stage::fragment, 0, guest + 40960, 4100},
+                 BindUniformBuffer{nx::gpu::Stage::fragment, 0, uniform, 4100},
                  BindVertexBuffer{0, still.bytes(), still.size()}, SetVertexAttribs{{{kRgba32f, 0, 0}, {kRgba32f, 0, 16}}},
                  SetVertexStreams{{{32, 0}}}, Draw{7, 0, 4}});
             present(kWindow);
+        };
+        for (int k = 0; k < 8; ++k) {
+            draw_whole();
             pump();
             finish();
         }
-        expect(kept_buffers() == 1 && ends.seen && is(display.read_back(), kW / 2, kH / 2, 128, 128, 128),
+        expect(kept_buffers() == 1 && ends.seen && is(display.read_back(), kW / 2, kH / 2, 128, 0, 0),
                "kept: uniforms of an odd size are on the card");
+        // Leave the earlier frame's shader write pending until the draw actually needs it.
+        const auto fence_status = std::exchange(vkGetFenceStatus, hold_recovery_fence);
+        run({BindProgram{kSwap}, BindStorageBuffer{nx::gpu::Stage::compute, 0, uniform, sizeof red_tint}, Dispatch{1, 1, 1}});
+        present(kWindow);
+        pump();
+        expect(std::memcmp(uniform, red_tint, sizeof red_tint) == 0, "kept: the shader result is not yet in guest memory");
+        draw_whole();
+        pump();
+        vkGetFenceStatus = fence_status;
+        finish();
+        expect(kept_buffers() == 0 && is(display.read_back(), kW / 2, kH / 2, 0, 0, 128),
+               "kept: a draw sees an earlier frame's shader write instead of the old cached uniform");
         expect(!ends.past, "kept: no descriptor reaches past its buffer");
         destroy_program(kWhole);
         pump();

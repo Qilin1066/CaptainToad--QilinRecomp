@@ -666,13 +666,8 @@ Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size, bool ours, bool
         return s;
     }
     auto* const probes_reused = stats_on_ ? &stats_[kGuestCopyProbesReused] : nullptr;
-    if (!ours) {
-        if (const Slice kept = kept_copy(memory, size); kept.buffer) {
-            if (cur_->copied.add(kept, probes_reused)) ++copies_epoch_;
-            return kept;
-        }
-    }
     // What shaders of an earlier frame wrote there comes into guest memory only once the GPU is done with that frame.
+    // Reap overlapping writes before checking the page stamps on a kept copy.
     for (uint32_t pending = pending_buffer_writes_; pending; pending &= pending - 1) {
         const Frame& frame = frames_[std::countr_zero(pending)];
         const auto start = reinterpret_cast<uintptr_t>(memory);
@@ -686,6 +681,12 @@ Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size, bool ours, bool
             })) {
             wait_all();
             break;
+        }
+    }
+    if (!ours) {
+        if (const Slice kept = kept_copy(memory, size); kept.buffer) {
+            if (cur_->copied.add(kept, probes_reused)) ++copies_epoch_;
+            return kept;
         }
     }
     Slice s;
