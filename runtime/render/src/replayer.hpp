@@ -171,6 +171,8 @@ struct GpuImage {
     bool vertex_read = false;   // vertices have read it: it is made visible to them each time from then on
     uint32_t changed_levels = ~0u;  // a bit a level: written since feedback_copy() last copied it
     std::map<uint64_t, VkImageView> views;  // by view_key()
+    uint64_t last_attachment_key = 0;
+    VkImageView last_attachment_view = VK_NULL_HANDLE;  // owned by views
     // Whether any format of its texels' size may view it, and shaders write it. Else only its own format and that one's
     // sRGB or plain twin, told to the driver, which can then keep it compressed (open_image() makes it another).
     bool open = true;
@@ -248,7 +250,7 @@ enum Stat : uint32_t {
     kDraws, kDrawn, kNoProgram, kInvalidProgram, kUnsupportedStage, kNoVertexStage, kNoTargets, kEmptyViewport,
     kEmptyScissor, kNoPipeline, kPipelineBuilding, kPasses, kClears, kCopies, kDispatches, kUploads, kGuestWritesIgnored, kShownDirectly,
     kSupportUploads, kSupportReused, kPoolLookups, kPoolReused, kQuadIndicesReused, kVertexCopiesReused, kIndexCopiesReused,
-    kTargetChecks, kTargetChecksReused, kTargetsRepeated, kStatCount
+    kTargetChecks, kTargetChecksReused, kTargetsRepeated, kTextureLookupsReused, kAttachmentViewsReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -691,6 +693,7 @@ private:
     void zero_image(GpuImage& img);
     void clear_image_ranges(GpuImage& img, std::span<const VkImageSubresourceRange> ranges);  // in transfer-destination layout
     Texture* use(TextureId id);  // made and uploaded: outside a pass only
+    Texture* use(TextureId id, Texture* known);  // an already resolved texture, or null if it is missing
     void upload(TextureId id, Texture& t);
 
     // Replay (renderer.cpp)

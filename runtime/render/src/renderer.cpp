@@ -717,7 +717,7 @@ void Replayer::log_stats(uint64_t presents) {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
         "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
         "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused", "vertex-copies-reused", "index-copies-reused",
-        "target-checks", "target-checks-reused", "targets-repeated"};
+        "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -1243,14 +1243,19 @@ void Replayer::barrier(GpuImage& img, VkImageLayout to, bool vertex) {
 
 Texture* Replayer::use(TextureId id) {
     if (!id) return nullptr;
-    auto it = textures().find(id);
-    if (it == textures().end()) {
+    const auto it = textures().find(id);
+    return use(id, it == textures().end() ? nullptr : &it->second);
+}
+
+Texture* Replayer::use(TextureId id, Texture* known) {
+    if (!known) {
+        if (!id) return nullptr;
         static int unknown = 0;
         note(unknown, 10, "texture %llx used but never created", static_cast<unsigned long long>(id));
         return nullptr;
     }
     if (id == lent_) [[unlikely]] give_back();
-    Texture& t = it->second;
+    Texture& t = *known;
     if (t.image_unsupported) return nullptr;
     t.used = recorded_;
     if (!t.gpu) {
@@ -1295,7 +1300,8 @@ Texture* Replayer::use_target(TextureId id) {
         const VkFormatFeatureFlags features = t.gpu ? optimal_features(gpu_, t.gpu.format) : 0;
         if (features & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) remake_image(t, t.gpu.open);
     }
-    return use(id);
+    if (stats_on_ && id) ++stats_[kTextureLookupsReused];
+    return use(id, it != textures().end() ? &it->second : nullptr);
 }
 
 // A new image holds whatever its memory held before (another image's texels: images share MemoryPool blocks), so

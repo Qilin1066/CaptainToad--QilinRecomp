@@ -1227,7 +1227,8 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
                 }
             }
             outside_pass();
-            t = use(u.id);
+            if (stats_on_) ++stats_[kTextureLookupsReused];
+            t = use(u.id, t);
             if (t && !made) fit(*t, u, true);
             if (t) queue_barrier(t->gpu, want, u.vertex);
         }
@@ -2348,7 +2349,14 @@ VkImageView Replayer::level_view(GpuImage& img, uint32_t level, uint32_t layer, 
     if (format == VK_FORMAT_UNDEFINED) format = img.format;
     // Texture levels fit in five bits. The highest bit distinguishes attachment views from sampled views.
     const uint64_t key = (uint64_t{1} << 63) | uint64_t(format) << 37 | uint64_t(level) << 32 | layer;
-    if (auto it = img.views.find(key); it != img.views.end()) return it->second;
+    if (img.last_attachment_key == key) {
+        if (stats_on_) ++stats_[kAttachmentViewsReused];
+        return img.last_attachment_view;
+    }
+    if (auto it = img.views.find(key); it != img.views.end()) {
+        img.last_attachment_key = key;
+        return img.last_attachment_view = it->second;
+    }
     auto ci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
     auto usage = vk<VkImageViewUsageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);
     if (format != img.format) {
@@ -2362,7 +2370,8 @@ VkImageView Replayer::level_view(GpuImage& img, uint32_t level, uint32_t layer, 
     ci.subresourceRange = {img.aspect, level, 1, layer, 1};  // (a depth target's: depth and stencil)
     const VkImageView v = image_view(ci);
     img.views[key] = v;
-    return v;
+    img.last_attachment_key = key;
+    return img.last_attachment_view = v;
 }
 
 // A region of a texture level cleared: the whole of each layer's level by a transfer clear, a part (or some
