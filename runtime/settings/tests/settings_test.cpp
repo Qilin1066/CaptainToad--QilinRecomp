@@ -780,6 +780,35 @@ static void test_overrides() {
         check(wrong.size() == 3 && overridden(any, "night_mode") && !overridden(any, "volume"), "a name or a value there isn't is said");
     }
     {
+        const auto env = [](const char* name) {
+            return std::string_view(name) == "TOAD_SET"
+                       ? R"(monitor = "Display ""A; B"" #2"; mods_off = "Two; Toads/Other"; gpu = Board"X; volume=15)"
+                       : nullptr;
+        };
+        std::vector<std::string> quoted_errors;
+        const Overrides options = parse_overrides({}, env, quoted_errors);
+        const Settings run = effective(default_settings(), options);
+        check(quoted_errors.empty() && run.monitor == "Display \"A; B\" #2" && run.mods_off == "Two; Toads/Other" &&
+                  run.gpu == "Board\"X" && run.volume == 15,
+              "TOAD_SET preserves semicolons and doubled quotes inside quoted values before reading the next assignment");
+        const auto unclosed = [](const char* name) {
+            return std::string_view(name) == "TOAD_SET" ? "monitor = \"Unclosed; volume=15" : nullptr;
+        };
+        const Overrides recovered = parse_overrides({}, unclosed, quoted_errors);
+        check(quoted_errors.size() == 1 && !overridden(recovered, "monitor") && effective(default_settings(), recovered).volume == 15,
+              "an unclosed TOAD_SET value is reported and the next assignment is read");
+        const auto quoted_next = [](const char* name) {
+            static const std::string settings = std::string(4096, ';') + R"(monitor="Unclosed; mods_off="Two Toads" # comment; volume=15)";
+            return std::string_view(name) == "TOAD_SET" ? settings.c_str() : nullptr;
+        };
+        quoted_errors.clear();
+        const Overrides next = parse_overrides({}, quoted_next, quoted_errors);
+        const Settings recovered_next = effective(default_settings(), next);
+        check(quoted_errors.size() == 1 && !overridden(next, "monitor") && recovered_next.mods_off == "Two Toads" &&
+                  recovered_next.volume == 15,
+              "a broken quote does not swallow the next quoted TOAD_SET assignment");
+    }
+    {
         std::vector<std::string> wrong;
         const auto env = [](const char* n) { return std::string_view(n) == "TOAD_SET" ? "frame_rate=30; volume=5" : nullptr; };
         const Overrides later = parse_overrides({"--fps", "120", "--set", "volume=7"}, env, wrong);

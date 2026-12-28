@@ -1446,6 +1446,26 @@ std::string set_value(const std::string& key, std::string value) {
     for (const char ch : value) quoted += ch == '"' ? "\"\"" : std::string(1, ch);
     return quoted + "\"";
 }
+
+// Find the next TOAD_SET separator. As in the settings file, only an opening quote at the start of a value is special.
+size_t override_separator(std::string_view text) {
+    constexpr std::string_view spaces = " \t\r\n\f\v";
+    const size_t separator = text.find(';');
+    const auto first = text.substr(0, separator);
+    const size_t equals = first.find('=');
+    if (equals == first.npos) return separator;
+    const size_t value = first.find_first_not_of(spaces, equals + 1);
+    if (value == first.npos || first[value] != '"') return separator;
+    for (size_t quote = text.find('"', value + 1); quote != text.npos; quote = text.find('"', quote + 2)) {
+        if (quote + 1 < text.size() && text[quote + 1] == '"') continue;
+        const size_t after = text.find_first_not_of(spaces, quote + 1);
+        if (after == text.npos || text[after] == ';') return after;
+        if (text[after] == '#') return text.find(';', after + 1);
+        break;
+    }
+    // Let the settings parser report a broken quote and continue at the first separator.
+    return separator;
+}
 }  // namespace
 
 Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, std::vector<std::string>& errors) {
@@ -1568,11 +1588,12 @@ Overrides parse_overrides(const std::vector<std::string>& args, GetEnv getenv, s
             if (const char* e = getenv(var[0]); e && *e) take(var[1], e, std::string(var[0]) + "=" + e);
         if (const char* e = getenv("TOAD_SET"); e && *e) {
             const std::string all = e;
-            for (size_t at = 0; at <= all.size();) {
-                const size_t end = std::min(all.find(';', at), all.size());
-                if (const std::string one = all.substr(at, end - at); one.find_first_not_of(' ') != std::string::npos)
+            for (std::string_view rest = all; !rest.empty();) {
+                const size_t end = override_separator(rest);
+                if (const std::string one(rest.substr(0, end)); one.find_first_not_of(' ') != std::string::npos)
                     take("set", one, "TOAD_SET=" + one);
-                at = end + 1;
+                if (end == rest.npos) break;
+                rest.remove_prefix(end + 1);
             }
         }
     }
