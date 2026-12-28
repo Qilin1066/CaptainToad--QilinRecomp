@@ -548,6 +548,7 @@ struct Driver {
     uint32_t closed = 0, open = 0;  // colour images made: of two formats at most and not for shaders to write, or of any
     uint32_t barriers = 0, passes = 0, graphics_compute_waits = 0, split_mip_transitions = 0;
     uint32_t shader_read_rebarriers = 0, attachment_reads = 0;
+    uint32_t anisotropic_samplers = 0;
     int refuse_memory = 0, refuse_views = 0, refuse_samplers = 0;  // the next so many calls: out of memory
     int unsupported_views = 0;
 } driver;
@@ -570,6 +571,7 @@ VKAPI_ATTR VkResult VKAPI_CALL watched_view(VkDevice device, const VkImageViewCr
 }
 VKAPI_ATTR VkResult VKAPI_CALL watched_sampler(VkDevice device, const VkSamplerCreateInfo* info, const VkAllocationCallbacks* a, VkSampler* out) {
     if (driver.refuse_samplers > 0) return --driver.refuse_samplers, VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (info->anisotropyEnable) ++driver.anisotropic_samplers;
     return driver.create_sampler(device, info, a, out);
 }
 VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
@@ -3223,6 +3225,23 @@ int main() {
         pump();
         finish();
         expect(is(display.read_back(), 5, 5, 0, 0, 255), "growing the texture pool and replacing a view refreshes cached bindings");
+        if (display.gpu().max_anisotropy > 1) {
+            const auto initial_anisotropic = driver.anisotropic_samplers;
+            watch_driver(true);
+            SamplerDesc mip = linear;
+            mip.min_filter = 5;
+            set_anisotropy(1);
+            register_sampler(64, 3, mip);
+            run({quad, quad, quad});
+            finish();
+            expect(driver.anisotropic_samplers == initial_anisotropic, "the sampler keeps its own anisotropy with override off");
+            set_anisotropy(8);
+            run({quad, quad, quad});
+            finish();
+            expect(driver.anisotropic_samplers == initial_anisotropic + 1, "the live override updates a mipmapped sampler without rebinding");
+            watch_driver(false);
+            set_anisotropy(16);
+        }
         destroy_program(kTextured);
         destroy_texture(kQuadrants);
         destroy_texture(kWindow);

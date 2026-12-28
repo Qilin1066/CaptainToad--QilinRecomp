@@ -230,18 +230,18 @@ void Replayer::destroy_sampler(VkSampler s) {
 }
 
 // A pool entry's sampler: looked up (its state worked out, and found among a thousand) once, not at every draw.
-VkSampler Replayer::sampler(SamplerEntry& e) {
-    const float forced = inbox().anisotropy.load(std::memory_order_relaxed);
-    if (forced != sampler_anisotropy_) sampler_anisotropy_ = forced, ++sampler_stamp_;
-    if (e.made && e.stamp == sampler_stamp_) return e.made;
-    const VkSampler s = sampler(e.desc);  // (may move the stamp on)
+VkSampler Replayer::sampler(SamplerEntry& e, float forced) {
+    if (stats_on_) ++stats_[kSamplerPoolUses];
+    const float relevant = e.can_override ? forced : 1.0f;
+    if (e.made && e.stamp == sampler_stamp_ && e.override_used == relevant) return e.made;
+    const VkSampler s = sampler(e.desc, relevant);  // (may move the eviction stamp on)
     e.made = s;
     e.stamp = sampler_stamp_;
+    e.override_used = relevant;
     return s;
 }
 
-VkSampler Replayer::sampler(const SamplerDesc& d) {
-    const float forced = inbox().anisotropy.load(std::memory_order_relaxed);
+VkSampler Replayer::sampler(const SamplerDesc& d, float forced) {
     auto ci = vk<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
     const uint32_t m = d.min_filter;
     ci.magFilter = d.mag_filter == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
@@ -254,7 +254,7 @@ VkSampler Replayer::sampler(const SamplerDesc& d) {
     ci.mipLodBias = std::isnan(d.lod_bias) ? 0.0f : std::clamp(d.lod_bias, -max_bias, max_bias);
     // The override raises mipmapped samplers' anisotropy (not depth-compare ones: shadow maps keep their own; nor
     // point-sampled ones: which texels an anisotropic nearest filter mixes is the driver's choice, and some blur them).
-    const bool raised = (m == 3 || m == 5) && d.mag_filter == 1 && d.compare_mode != 1;
+    const bool raised = SamplerEntry::honors_override(d);
     const float anisotropy = std::isnan(d.max_anisotropy) ? 1.0f : d.max_anisotropy;
     const float aniso = raised ? std::max(anisotropy, forced) : anisotropy;
     if (aniso > 1 && gpu_.max_anisotropy > 1) {

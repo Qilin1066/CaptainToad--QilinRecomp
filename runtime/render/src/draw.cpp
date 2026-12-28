@@ -1481,6 +1481,8 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
             write_buffer(at.set, at.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniform_slice(p, st, at.slot, at.reach), max_ubo);
         }
     }
+    const float anisotropy = p.sampled_images ? inbox().anisotropy.load(std::memory_order_relaxed) : 1.0f;
+    if (stats_on_ && p.sampled_images) ++stats_[kSamplerOverrideReads];
     for (const TexUse& u : uses) {
         if (!p.uses_set(u.set)) continue;
         if (u.buffer) {
@@ -1494,7 +1496,7 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
                 bindings[u.set].push_back({u.binding, u.element, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 0, 0, std::bit_cast<uint64_t>(view), uint64_t(layout)});
                 continue;
             }
-            const VkSampler samp = u.storage ? VK_NULL_HANDLE : (u.sampler ? sampler(*u.sampler) : dummy_sampler_);
+            const VkSampler samp = u.storage ? VK_NULL_HANDLE : (u.sampler ? sampler(*u.sampler, anisotropy) : dummy_sampler_);
             const auto type = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             bindings[u.set].push_back({u.binding, u.element, type, 0, std::bit_cast<uint64_t>(samp), std::bit_cast<uint64_t>(view), uint64_t(layout)});
         }

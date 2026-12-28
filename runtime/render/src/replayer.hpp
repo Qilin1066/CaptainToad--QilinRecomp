@@ -258,7 +258,7 @@ enum Stat : uint32_t {
     kHeldClearLookupsSkipped, kAttachmentWriteLookupsSkipped, kDepthClearLookupsSkipped, kHeldClearListsReused,
     kFeedbackSlotScansSkipped, kFeedbackMipLookupsSkipped, kProgramLookupsReused, kFeedbackProgramLookupsSkipped,
     kDrawStateChecks, kDrawStateChecksInInsertionOrder, kRepeatedShaderSets, kStencilCommandsMerged,
-    kTextureBindingsReused, kStatCount
+    kTextureBindingsReused, kSamplerOverrideReads, kSamplerPoolUses, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -406,9 +406,14 @@ struct PoolEntry {
 };
 // A sampler pool's entry, and the sampler made of it (good while `stamp` is the renderer's).
 struct SamplerEntry {
+    static bool honors_override(const SamplerDesc& d) {
+        return (d.min_filter == 3 || d.min_filter == 5) && d.mag_filter == 1 && d.compare_mode != 1;
+    }
     SamplerDesc desc;
     VkSampler made = VK_NULL_HANDLE;
     uint64_t stamp = 0;
+    float override_used = 1.0f;
+    bool can_override = honors_override(desc);
 };
 
 // Remember the vector object, whose address survives map rehashes and vector growth.
@@ -948,8 +953,8 @@ private:
     // building: none to draw with yet (the draw is skipped).
     VkPipeline graphics_pipeline(Program& p, struct DrawKeyResult& state, bool& building, bool must = false);
     VkPipeline compute_pipeline(Program& p);
-    VkSampler sampler(const SamplerDesc& d);
-    VkSampler sampler(SamplerEntry& e);
+    VkSampler sampler(const SamplerDesc& d, float forced = 1.0f);
+    VkSampler sampler(SamplerEntry& e, float forced);
     void destroy_sampler(VkSampler s);  // (and counts a custom border colour's out)
     VkImageView sample_view(Texture& t, const TextureView& view, uint32_t sampler_type, bool storage);
     VkImageView sample_view(Texture& t, const TexUse& u);  // the pool entry's, if it is still that
@@ -1013,7 +1018,6 @@ private:
     bool stores_pending_ = false;
     uint64_t image_serial_ = 0;
     uint64_t sampler_stamp_ = 1;     // SamplerEntry::stamp: moves on when a cached sampler may be gone
-    float sampler_anisotropy_ = 0;   // the override those samplers were made with
     uint64_t draw_ids_ = 0;
     double decode_ms_ = 0;    // the renderer's time for textures the card can't sample
     LinearData upload_data_;  // upload()'s, its memory kept for the next

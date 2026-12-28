@@ -721,7 +721,7 @@ void Replayer::log_stats(uint64_t presents) {
         "barrier-entries-skipped", "barrier-merges", "held-clear-lookups-skipped", "attachment-write-lookups-skipped",
         "depth-clear-lookups-skipped", "held-clear-lists-reused", "feedback-slot-scans-skipped", "feedback-mip-lookups-skipped",
         "program-lookups-reused", "feedback-program-lookups-skipped", "draw-state-checks", "draw-state-checks-in-insertion-order",
-        "shader-sets-repeated", "stencil-commands-merged", "texture-bindings-reused"};
+        "shader-sets-repeated", "stencil-commands-merged", "texture-bindings-reused", "sampler-override-reads", "sampler-pool-uses"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
