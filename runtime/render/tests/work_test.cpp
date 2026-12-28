@@ -485,7 +485,46 @@ int main() {
                        BindTexture{nx::gpu::Stage::fragment, 0, 8 | uint64_t{5} << 20}},
                       shadow_alone, joined({many_targets}, back, {half})),
                3);
+    constexpr VkImageUsageFlags attachment_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImageFormatProperties limits{};
+    if (vkGetPhysicalDeviceImageFormatProperties(display.gpu().physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+                                                 VK_IMAGE_TILING_OPTIMAL, attachment_usage, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, &limits) == VK_SUCCESS &&
+        (limits.sampleCounts & VK_SAMPLE_COUNT_4_BIT)) {
+        const Command mixed_colors = kept.keep(SetRenderTargets{{kManyA, kB}, 0, {}});
+        const Command mixed_depth = kept.keep(SetRenderTargets{{kManyA}, kDepth, {}});
+        const auto rejected = replayed({mixed_colors, clear, use_flat, quad, mixed_depth, ClearDepthStencil{}, quad});
+        same("mixed attachment sample counts", "Vulkan rendering passes submitted", rejected.passes, 0);
+        const auto restored = replayed({many_alone, clear, use_flat, quad});
+        same("matching samples again after a refused pass", "Vulkan rendering passes submitted", restored.passes, 1);
+    }
     destroy_texture(kManyA), destroy_texture(kManyB);
+
+    VkImageFormatProperties one_dimensional{};
+    if (vkGetPhysicalDeviceImageFormatProperties(display.gpu().physical, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
+                                                VK_IMAGE_TILING_OPTIMAL, attachment_usage, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+                                                &one_dimensional) == VK_SUCCESS && one_dimensional.maxMipLevels >= 2) {
+        static PFN_vkCreateImageView make_view = nullptr;
+        static uint32_t mip_views = 0;
+        mip_views = 0;
+        make_view = std::exchange(vkCreateImageView, +[](VkDevice device, const VkImageViewCreateInfo* view,
+                                                        const VkAllocationCallbacks* allocator, VkImageView* handle) {
+            const VkResult result = make_view(device, view, allocator, handle);
+            if (result == VK_SUCCESS && view->viewType == VK_IMAGE_VIEW_TYPE_1D && view->subresourceRange.baseMipLevel == 1) ++mip_views;
+            return result;
+        });
+        constexpr TextureId kStrip = 0x950;
+        TextureDesc strip = places;
+        strip.dim = Dim::D1, strip.height = 1, strip.levels = 2;
+        create_texture(kStrip, strip);
+        SetRenderTargets lower{{kStrip}, 0, {}};
+        lower.views[0].level = 1;
+        const auto cleared = replayed({kept.keep(lower), clear});
+        vkCreateImageView = make_view;
+        same("one-dimensional attachment mip", "typed Vulkan mip views", mip_views, 1);
+        same("one-dimensional attachment mip", "passes with a clear", cleared.all_targets().cleared, 1);
+        destroy_texture(kStrip);
+    }
 
     vk_count::unwatch();
 

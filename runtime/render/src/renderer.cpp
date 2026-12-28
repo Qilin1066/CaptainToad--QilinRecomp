@@ -2000,19 +2000,23 @@ bool Replayer::record_camera_motion(Texture& depth, const float* reprojection) {
     return true;
 }
 
+namespace {
+bool target_subresource_exists(const GpuImage& img, TargetView where) {
+    if (where.level >= img.levels) return false;
+    const uint32_t layers = img.type == VK_IMAGE_TYPE_3D ? std::max(img.depth >> where.level, 1u) : img.layers;
+    return where.layer < layers;
+}
+}  // namespace
+
 Replayer::TargetExtent Replayer::target_view(Texture& texture, TargetView where) {
     GpuImage& img = texture.gpu;
     const uint32_t base_nvn = texture.desc.nvn_format;
-    if (img.type == VK_IMAGE_TYPE_2D && !where.level && !where.layer &&
+    if (img.type != VK_IMAGE_TYPE_3D && !where.level && !where.layer &&
         (!where.nvn_format || where.nvn_format == base_nvn)) {
         if (stats_on_) ++stats_[kBaseTargetViews];
         return {img.view, img.width, img.height, img.format, base_nvn};
     }
-    if (img.type == VK_IMAGE_TYPE_3D) {
-        if (where.level >= img.levels || where.layer >= std::max(img.depth >> where.level, 1u)) return {};
-    } else if (img.type != VK_IMAGE_TYPE_2D || where.level >= img.levels || where.layer >= img.layers) {
-        return {img.view, img.width, img.height, img.format, base_nvn};
-    }
+    if (!target_subresource_exists(img, where)) return {};
 
     const uint32_t width = std::max(img.width >> where.level, 1u);
     const uint32_t height = std::max(img.height >> where.level, 1u);
@@ -2057,8 +2061,29 @@ bool Replayer::begin_pass() {
         }
         return use_target(id, lookup.texture);
     };
-    for (size_t k = 0; k < count; ++k) colors[k] = use_slot(k, targets_.colors[k]);
+    // Reject incompatible attachments before consuming held clears or preparing any writes.
+    // The host can fall back to fewer samples when allocating a format on this device.
+    VkSampleCountFlagBits samples{};
+    const auto matches_samples = [&](const Texture* texture, size_t slot, VkImageUsageFlags usage) {
+        if (!texture || !(texture->gpu.usage & usage) || !target_subresource_exists(texture->gpu, targets_.views[slot]))
+            return true;
+        const auto attachment_samples = texture->gpu.samples;
+        if (samples && samples != attachment_samples) {
+            static int mixed_samples = 0;
+            note(mixed_samples, 10, "target slot %zu has %u samples while the pass has %u: skipped", slot,
+                 unsigned(attachment_samples), unsigned(samples));
+            if (owed_) settle();
+            return false;
+        }
+        samples = attachment_samples;
+        return true;
+    };
+    for (size_t k = 0; k < count; ++k) {
+        colors[k] = use_slot(k, targets_.colors[k]);
+        if (!matches_samples(colors[k], k, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return false;
+    }
     Texture* depth = use_slot(8, targets_.depth);
+    if (!matches_samples(depth, 8, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return false;
     uint32_t width = UINT32_MAX, height = UINT32_MAX;
     const auto previous_samples = pass_samples_;
     uint32_t format_slots = 0;

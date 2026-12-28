@@ -2881,7 +2881,7 @@ VkImageView Replayer::level_view(GpuImage& img, uint32_t level, uint32_t layer, 
         ci.pNext = &usage;
     }
     ci.image = img.image;
-    ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ci.viewType = img.type == VK_IMAGE_TYPE_1D ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D;
     ci.format = format;
     ci.subresourceRange = {img.aspect, level, 1, layer, 1};  // (a depth target's: depth and stencil)
     const VkImageView v = image_view(ci);

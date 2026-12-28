@@ -2558,6 +2558,21 @@ int main() {
         destroy_texture(kVisibleTiled);
     }
 
+    // Invalid views must not redirect writes into mip zero or the first layer of the window image.
+    {
+        SetRenderTargets base{{kWindow}, 0, {}}, missing_mip = base, missing_layer = base;
+        missing_mip.views[0].level = 99;
+        missing_layer.views[0].layer = 99;
+        run({base, SetScissor{whole()}, ClearColor{0, {0, 0, 1, 1}, 0xF},
+             missing_mip, ClearColor{0, {1, 0, 0, 1}, 0xF},
+             missing_layer, ClearColor{0, {0, 1, 0, 1}, 0x2}});
+        present(kWindow);
+        pump();
+        finish();
+        expect(is(display.read_back(), 8, 8, 0, 0, 255),
+               "invalid mip and layer clears leave the window's base image intact");
+    }
+
     // Draw through an sRGB view, then switch to the same image's base format and draw on the right half.
     // The display reads stored values: 0.5 becomes 188 through sRGB and 128 through UNORM.
     {
