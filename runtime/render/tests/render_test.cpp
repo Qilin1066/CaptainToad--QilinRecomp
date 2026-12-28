@@ -3368,6 +3368,13 @@ int main() {
             run({quad, quad, quad});
             finish();
             expect(driver.anisotropic_samplers == initial_anisotropic + 1, "the live override updates a mipmapped sampler without rebinding");
+            register_sampler(64, 3, {});
+            run({quad, quad, quad});
+            present(kWindow);
+            pump();
+            finish();
+            expect(driver.anisotropic_samplers == initial_anisotropic + 1 && is(display.read_back(), 31, 5, 0, 0, 255),
+                   "a nearest sampler replaces the anisotropic sampler while the override stays on");
             watch_driver(false);
             set_anisotropy(16);
         }

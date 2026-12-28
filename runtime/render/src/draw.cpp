@@ -1651,8 +1651,27 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
             write_buffer(at.set, at.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniform_slice(p, st, at.slot, at.reach), max_ubo);
         }
     }
-    const float anisotropy = p.sampled_images ? inbox().anisotropy.load(std::memory_order_relaxed) : 1.0f;
-    if (stats_on_ && p.sampled_images) ++stats_[kSamplerOverrideReads];
+    std::optional<float> anisotropy;
+    const bool can_raise_anisotropy = gpu_.max_anisotropy > 1.0f;
+    const auto sampler_for = [&](SamplerEntry& entry) {
+        if (stats_on_) ++stats_[kSamplerPoolUses];
+        float relevant = 1.0f;
+        if (can_raise_anisotropy && entry.can_override) {
+            if (!anisotropy) {
+                anisotropy = inbox().anisotropy.load(std::memory_order_relaxed);
+                if (stats_on_) ++stats_[kSamplerOverrideReads];
+            }
+            relevant = *anisotropy;
+        }
+        if (entry.made && entry.stamp == sampler_stamp_ && entry.override_used == relevant) {
+            if (stats_on_) ++stats_[kSamplerEntryHits];
+            return entry.made;
+        }
+        entry.made = sampler(entry.desc, relevant);
+        entry.stamp = sampler_stamp_;  // a sampler creation can advance the eviction stamp
+        entry.override_used = relevant;
+        return entry.made;
+    };
     for (const TexUse& u : uses) {
         if (!p.uses_set(u.set)) continue;
         if (u.buffer) {
@@ -1666,7 +1685,7 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
                 bindings[u.set].push_back({u.binding, u.element, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 0, 0, std::bit_cast<uint64_t>(view), uint64_t(layout)});
                 continue;
             }
-            const VkSampler samp = u.storage ? VK_NULL_HANDLE : (u.sampler ? sampler(*u.sampler, anisotropy) : dummy_sampler_);
+            const VkSampler samp = u.storage ? VK_NULL_HANDLE : (u.sampler ? sampler_for(*u.sampler) : dummy_sampler_);
             const auto type = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             bindings[u.set].push_back({u.binding, u.element, type, 0, std::bit_cast<uint64_t>(samp), std::bit_cast<uint64_t>(view), uint64_t(layout)});
         }

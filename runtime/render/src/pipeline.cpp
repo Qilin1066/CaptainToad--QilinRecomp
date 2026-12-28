@@ -229,18 +229,6 @@ void Replayer::destroy_sampler(VkSampler s) {
     set_cache_.forget(s);
 }
 
-// A pool entry's sampler: looked up (its state worked out, and found among a thousand) once, not at every draw.
-VkSampler Replayer::sampler(SamplerEntry& e, float forced) {
-    if (stats_on_) ++stats_[kSamplerPoolUses];
-    const float relevant = e.can_override ? forced : 1.0f;
-    if (e.made && e.stamp == sampler_stamp_ && e.override_used == relevant) return e.made;
-    const VkSampler s = sampler(e.desc, relevant);  // (may move the eviction stamp on)
-    e.made = s;
-    e.stamp = sampler_stamp_;
-    e.override_used = relevant;
-    return s;
-}
-
 VkSampler Replayer::sampler(const SamplerDesc& d, float forced) {
     auto ci = vk<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
     const uint32_t m = d.min_filter;

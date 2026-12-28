@@ -262,7 +262,8 @@ enum Stat : uint32_t {
     kTargetMapLookupsSkipped, kBaseTargetViews, kDepthStencilPlans, kTileProgramLookupsSkipped,
     kViewportsReused, kPolygonPlans, kPaddedVertexUploadsReused, kCompactIndexBytesSaved, kPreviousIndexUploadsReused,
     kVertexFetchLimitsReused, kInstanceDivisionsSkipped, kVertexSetupsReused,
-    kPassFormatsReused, kEmptyHeldClearsSkipped, kAlphaTestPlans, kDepthBiasPlans, kDepthBiasPlansUsed, kReadySampledViews, kStatCount
+    kPassFormatsReused, kEmptyHeldClearsSkipped, kAlphaTestPlans, kDepthBiasPlans, kDepthBiasPlansUsed, kReadySampledViews,
+    kSamplerEntryHits, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -991,7 +992,6 @@ private:
     VkPipeline graphics_pipeline(Program& p, struct DrawKeyResult& state, bool& building, bool must = false);
     VkPipeline compute_pipeline(Program& p);
     VkSampler sampler(const SamplerDesc& d, float forced = 1.0f);
-    VkSampler sampler(SamplerEntry& e, float forced);
     void destroy_sampler(VkSampler s);  // (and counts a custom border colour's out)
     VkImageView sample_view(Texture& t, const TextureView& view, uint32_t sampler_type, bool storage);
     VkImageView sample_view(Texture& t, const TexUse& u);  // the pool entry's, if it is still that
