@@ -602,8 +602,9 @@ void MemoryPoolMapVirtual(CPU& c) {
 // texels (a glyph cache does): the renderer uploads it again.
 void flush_pool_textures(uint64_t pool, uint64_t off, uint64_t size, uint64_t expected_lifetime = 0) {
     if (!size) return;
-    uint64_t first = 0;
-    std::vector<uint64_t> written;
+    std::array<uint64_t, 8> local;
+    size_t used = 0;
+    std::vector<uint64_t> overflow;
     const auto find_list = [&]() -> PoolTextures* {
         if (expected_lifetime) {
             const auto* p = find_pool(pool);
@@ -637,20 +638,26 @@ void flush_pool_textures(uint64_t pool, uint64_t off, uint64_t size, uint64_t ex
         for (const PoolTexture& t : candidates) {
             if (!t.size) continue;
             const bool overlaps = t.offset < off ? off - t.offset < t.size : t.offset - off < size;
-            if (!overlaps || t.render == first) continue;
-            // Flushing one image, including through several alias views, needs no allocation.
-            if (!first) first = t.render;
-            else written.push_back(t.render);
+            if (!overlaps) continue;
+            if (overflow.empty()) {
+                const auto known = std::span(local).first(used);
+                if (std::ranges::find(known, t.render) != known.end()) continue;
+                if (used < local.size()) {
+                    local[used++] = t.render;
+                    continue;
+                }
+                overflow.reserve(local.size() * 2);
+                overflow.insert(overflow.end(), local.begin(), local.end());
+            }
+            if (t.render != local.front()) overflow.push_back(t.render);
         }
     }
-    if (written.empty()) {
-        if (first) render::texture_written(first);
-        return;
-    }
-    written.push_back(first);
-    std::sort(written.begin(), written.end());
-    written.erase(std::unique(written.begin(), written.end()), written.end());
-    render::textures_written(written);
+    if (!used) return;
+    if (used == 1) return render::texture_written(local.front());
+    std::span<uint64_t> written = overflow.empty() ? std::span<uint64_t>(local).first(used) : std::span<uint64_t>(overflow);
+    std::ranges::sort(written);
+    const auto end = std::ranges::unique(written).begin();
+    render::textures_written(std::span(written.begin(), end));
 }
 
 void MemoryPoolFlushMappedRange(CPU& c) {  // (NVNmemoryPool*, ptrdiff_t offset, size_t size)

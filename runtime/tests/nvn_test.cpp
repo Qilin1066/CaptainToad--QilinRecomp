@@ -1083,6 +1083,48 @@ void test_indexed_texture_pool_flush() {
     call("nvnMemoryPoolFinalize", {at(pool.object)});
 }
 
+void test_inline_texture_flush() {
+    constexpr uint64_t spacing = 64;
+    Pool pool(12 * spacing);
+    std::array<Opaque, 12> textures{};
+    std::array<uint64_t, 12> images{};
+    TextureBuilder builder;
+    builder.pool = at(pool.object);
+    builder.width = builder.height = 1;
+    builder.stride = 32;
+    for (size_t i = 0; i < textures.size(); ++i) {
+        builder.offset = i * spacing;
+        check(call("nvnTextureInitialize", {at(textures[i]), at(builder)}) == 1, "inline flush: register a texture");
+        images[i] = nx::nvn::render_texture(at(textures[i]));
+    }
+    constexpr size_t inline_images = 6;
+    std::array<Opaque, inline_images> aliases{};
+    builder.target = 4;
+    for (size_t i = 0; i < aliases.size(); ++i) {
+        builder.offset = i * spacing;
+        check(call("nvnTextureInitialize", {at(aliases[i]), at(builder)}) == 1 &&
+                  nx::nvn::render_texture(at(aliases[i])) == images[i], "inline flush: register an overlapping alias");
+    }
+    std::vector<uint64_t> small(images.begin(), images.begin() + inline_images);
+    std::ranges::sort(small);
+    g_written.clear();
+    g_written.reserve(images.size());
+    bool allocated = false;
+    fail_allocation_after = 0;
+    try {
+        call("nvnMemoryPoolFlushMappedRange", {at(pool.object), 0, inline_images * spacing});
+    } catch (const std::bad_alloc&) {
+        allocated = true;
+    }
+    fail_allocation_after = -1;
+    check(!allocated && g_written == small, "inline flush: a small multi-image flush needs no allocation and coalesces aliases");
+    g_written.clear();
+    call("nvnMemoryPoolFlushMappedRange", {at(pool.object), 0, pool.size});
+    std::ranges::sort(images);
+    check(std::ranges::equal(g_written, images), "inline flush: spilling preserves every image and still coalesces aliases");
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+}
+
 void test_texture_layout_identity() {
     Pool pool(1 << 20);
     TextureBuilder builder;
@@ -1694,6 +1736,7 @@ int main() {
     test_texture_pool_replacement();
     test_texture_pool_flush();
     test_indexed_texture_pool_flush();
+    test_inline_texture_flush();
     test_texture_layout_identity();
     test_texture_copy_view_layers();
     test_texture_copy_compressed_edges();
