@@ -722,7 +722,7 @@ void Replayer::log_stats(uint64_t presents) {
         "depth-clear-lookups-skipped", "held-clear-lists-reused", "feedback-slot-scans-skipped", "feedback-mip-lookups-skipped",
         "program-lookups-reused", "feedback-program-lookups-skipped", "draw-state-checks", "draw-state-checks-in-insertion-order",
         "shader-sets-repeated", "stencil-commands-merged", "texture-bindings-reused", "sampler-override-reads", "sampler-pool-uses",
-        "mixed-barrier-entries-skipped"};
+        "mixed-barrier-entries-skipped", "target-map-lookups-skipped", "base-target-views"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -1311,14 +1311,18 @@ Texture* Replayer::use(TextureId id, Texture* known) {
 
 Texture* Replayer::use_target(TextureId id) {
     const auto it = id ? textures().find(id) : textures().end();
-    if (it != textures().end() && !drawable(it->second)) {
-        Texture& t = it->second;
+    return use_target(id, it != textures().end() ? &it->second : nullptr);
+}
+
+Texture* Replayer::use_target(TextureId id, Texture* known) {
+    if (known && !drawable(*known)) {
+        Texture& t = *known;
         t.target = true;
         const VkFormatFeatureFlags features = t.gpu ? optimal_features(gpu_, t.gpu.format) : 0;
         if (features & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) remake_image(t, t.gpu.open);
     }
     if (stats_on_ && id) ++stats_[kTextureLookupsReused];
-    return use(id, it != textures().end() ? &it->second : nullptr);
+    return use(id, known);
 }
 
 // A new image holds whatever its memory held before (another image's texels: images share MemoryPool blocks), so
@@ -1966,6 +1970,11 @@ bool Replayer::record_camera_motion(Texture& depth, const float* reprojection) {
 Replayer::TargetExtent Replayer::target_view(Texture& texture, TargetView where) {
     GpuImage& img = texture.gpu;
     const uint32_t base_nvn = texture.desc.nvn_format;
+    if (img.type == VK_IMAGE_TYPE_2D && !where.level && !where.layer &&
+        (!where.nvn_format || where.nvn_format == base_nvn)) {
+        if (stats_on_) ++stats_[kBaseTargetViews];
+        return {img.view, img.width, img.height, img.format, base_nvn};
+    }
     if (img.type == VK_IMAGE_TYPE_3D) {
         if (where.level >= img.levels || where.layer >= std::max(img.depth >> where.level, 1u)) return {};
     } else if (img.type != VK_IMAGE_TYPE_2D || where.level >= img.levels || where.layer >= img.layers) {
@@ -2004,8 +2013,19 @@ bool Replayer::begin_pass() {
     // (Drawn over from edge to edge, as a frame's first draw into it is, it isn't owed a thing: drop_hidden_loads().)
     if (lent_ && !owed_ && targets_.depth != lent_ && std::ranges::count(targets_.colors, lent_) == 1)
         owed_ = std::exchange(lent_, 0), owed_shown_ = true;
-    for (size_t k = 0; k < count; ++k) colors[k] = use_target(targets_.colors[k]);
-    Texture* depth = use_target(targets_.depth);
+    const auto use_slot = [&](size_t slot, TextureId id) -> Texture* {
+        if (!id) return nullptr;
+        TargetLookup& lookup = target_lookups_[slot];
+        if (lookup.id != id || lookup.epoch != textures_epoch_) {
+            const auto at = textures().find(id);
+            lookup = {id, at != textures().end() ? &at->second : nullptr, textures_epoch_};
+        } else if (stats_on_) {
+            ++stats_[kTargetMapLookupsSkipped];
+        }
+        return use_target(id, lookup.texture);
+    };
+    for (size_t k = 0; k < count; ++k) colors[k] = use_slot(k, targets_.colors[k]);
+    Texture* depth = use_slot(8, targets_.depth);
     uint32_t width = UINT32_MAX, height = UINT32_MAX;
     const auto had = std::tuple(pass_has_, pass_formats_, pass_nvn_, pass_samples_);
     std::array<GpuImage::Held, 9> held{};

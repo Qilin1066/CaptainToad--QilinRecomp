@@ -258,7 +258,8 @@ enum Stat : uint32_t {
     kHeldClearLookupsSkipped, kAttachmentWriteLookupsSkipped, kDepthClearLookupsSkipped, kHeldClearListsReused,
     kFeedbackSlotScansSkipped, kFeedbackMipLookupsSkipped, kProgramLookupsReused, kFeedbackProgramLookupsSkipped,
     kDrawStateChecks, kDrawStateChecksInInsertionOrder, kRepeatedShaderSets, kStencilCommandsMerged,
-    kTextureBindingsReused, kSamplerOverrideReads, kSamplerPoolUses, kMixedBarrierEntriesSkipped, kStatCount
+    kTextureBindingsReused, kSamplerOverrideReads, kSamplerPoolUses, kMixedBarrierEntriesSkipped,
+    kTargetMapLookupsSkipped, kBaseTargetViews, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -705,6 +706,7 @@ private:
     // As use(), of what is about to be drawn into. Most textures never are, and are made without that: an image that can
     // be has memory of its own (memory_pool.hpp), and a course samples dozens of a few texels.
     Texture* use_target(TextureId id);
+    Texture* use_target(TextureId id, Texture* known);
     void copy_levels(GpuImage& from, GpuImage& to, uint32_t levels);  // a bit a level; the same size and format
     VkImageView image_view(const VkImageViewCreateInfo& info);  // null where the device refuses it
     void drop_unused(uint64_t since, VkDeviceSize enough, bool now);  // images not used since command buffer `since`
@@ -1008,6 +1010,12 @@ private:
     bool pass_clears_ = false;  // opened, not begun: a clear waits to be its load operation
     std::array<VkRenderingAttachmentInfo, 8> pass_color_{};
     std::array<VkExtent2D, 9> pass_extents_{};  // of each target's view
+    struct TargetLookup {
+        TextureId id = 0;
+        Texture* texture = nullptr;
+        uint64_t epoch = 0;
+    };
+    std::array<TargetLookup, 9> target_lookups_{};
     VkRenderingAttachmentInfo pass_depth_{}, pass_stencil_{};
     uint32_t pass_used_ = 0;  // colour attachments
     VkImageAspectFlags pass_depth_aspect_ = 0;

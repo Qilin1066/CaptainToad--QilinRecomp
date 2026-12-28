@@ -549,6 +549,7 @@ struct Driver {
     uint32_t barriers = 0, passes = 0, graphics_compute_waits = 0, split_mip_transitions = 0;
     uint32_t shader_read_rebarriers = 0, attachment_reads = 0;
     uint32_t mixed_mip_batches = 0, overlapping_mip_batches = 0;
+    VkExtent2D last_render_extent{};
     uint32_t anisotropic_samplers = 0;
     int refuse_memory = 0, refuse_views = 0, refuse_samplers = 0;  // the next so many calls: out of memory
     int unsupported_views = 0;
@@ -611,6 +612,7 @@ VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependen
 }
 VKAPI_ATTR void VKAPI_CALL watched_pass(VkCommandBuffer cmd, const VkRenderingInfo* info) {
     ++driver.passes;
+    driver.last_render_extent = info->renderArea.extent;
     driver.begin(cmd, info);
 }
 
@@ -3299,11 +3301,17 @@ int main() {
             run(sample_hinted);
             finish();
 
-            if (destroy_first) destroy_texture(hinted);
-            create_texture(hinted, desc);
             run(write_hinted);
             finish();
+            if (destroy_first) destroy_texture(hinted);
+            TextureDesc replacement = desc;
+            replacement.width = destroy_first ? kW : kW / 2;
+            create_texture(hinted, replacement);
             watch_driver(true);
+            run(write_hinted);
+            finish();
+            expect(driver.last_render_extent.width == replacement.width,
+                   "a recreated target uses its new extent after the old target was cached in the same slot");
             const auto replaced = driver.attachment_reads;
             run(write_window);
             finish();
