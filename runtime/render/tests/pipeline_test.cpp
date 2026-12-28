@@ -643,6 +643,34 @@ void test_store(const std::filesystem::path& folder) {
     std::printf("pipeline_test: own device %s, graphics pipeline library %s\n", dev.gpu.name.c_str(),
                 dev.library ? "yes" : "no");
     {
+        // Model a low dynamic-descriptor limit without requiring a second GPU.
+        using nx::render::detail::SetKind;
+        const nx::gpu::StorageBuffer storage[] = {{1, 0, 0, 0, 0x310, 0}};
+        const nx::gpu::UniformBuffer uniforms[] = {{1, 1, 3, 0}, {2, 0, 4, 0}};
+        nx::gpu::ShaderInfo shader;
+        shader.stage = nx::gpu::Stage::compute;
+        shader.spirv = kFillComp;
+        shader.storage_buffers = storage;
+        shader.uniform_buffers = uniforms;
+        const ShaderStage stages[] = {{&shader, nullptr}};
+        PipelineOptions options;
+        options.disk_cache = false;
+        auto& limit = dev.gpu.properties.limits.maxDescriptorSetUniformBuffersDynamic;
+        const auto original = limit;
+        for (uint32_t budget : {1u, 2u}) {
+            limit = budget;
+            PipelineStore store(dev.gpu, options, 0);
+            const auto* program = store.program(stages);
+            expect(program && program->valid && program->set_kinds[0] == SetKind::offsets &&
+                       program->set_kinds[1] == SetKind::frame && program->sets[1].size() == 2 &&
+                       program->sets[1][1].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                   "dynamic uniform budget: mixed sets leave the support set eligible");
+            expect(program && program->valid && program->set_kinds[2] == (budget == 1 ? SetKind::frame : SetKind::offsets),
+                   "dynamic uniform budget: each pure set takes only the remaining slots");
+        }
+        limit = original;
+    }
+    {
         const nx::gpu::StorageBuffer buffers[] = {{1, 0, 0, 0, 0x310, 0}};
         const nx::gpu::TextureBinding images[] = {{3, 0, nx::gpu::kSampler2D, 0, 2, 8, 1, nx::gpu::kImageStore}};
         nx::gpu::ShaderInfo shader;

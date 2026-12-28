@@ -609,11 +609,7 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
     // A layout the driver refuses (out of memory, say) fails this program only, on whichever thread made it (often a
     // worker building ahead): its draws are skipped, as a failed pipeline's are, and it is not kept, so the next
     // program() for the same code tries again.
-    uint32_t uniforms = 0;
-    for (const auto& set : t->sets)
-        for (const SetBinding& b : set)
-            if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) uniforms += b.count;
-    const bool offsets = uniforms <= gpu_.properties.limits.maxDescriptorSetUniformBuffersDynamic;
+    uint32_t dynamic_uniforms_left = gpu_.properties.limits.maxDescriptorSetUniformBuffersDynamic;
     for (size_t s = 0; s < 4; ++s) {
         std::ranges::sort(t->sets[s], {}, &SetBinding::binding);
         const auto all = [&](VkDescriptorType x, VkDescriptorType y) {
@@ -622,9 +618,14 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
         if (all(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) ||
             all(VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)) {
             t->set_kinds[s] = SetKind::kept;
-        } else if (offsets && all(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)) {
-            t->set_kinds[s] = SetKind::offsets;
-            for (SetBinding& b : t->sets[s]) b.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        } else if (all(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)) {
+            uint64_t count = 0;
+            for (const SetBinding& b : t->sets[s]) count += b.count;
+            if (count <= dynamic_uniforms_left) {
+                dynamic_uniforms_left -= uint32_t(count);
+                t->set_kinds[s] = SetKind::offsets;
+                for (SetBinding& b : t->sets[s]) b.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            }
         }
     }
     if (const VkResult made = layouts_for(*t); made != VK_SUCCESS) {

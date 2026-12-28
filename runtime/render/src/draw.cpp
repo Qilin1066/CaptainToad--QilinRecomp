@@ -816,36 +816,43 @@ VkDescriptorSet Replayer::kept_set(VkDescriptorSetLayout layout, const std::vect
                                                       {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 64}};
     SetCache& c = set_cache_;
     c.sweep();
-    if (c.entries.size() >= SetCache::kMost) {
+    uint64_t h = std::bit_cast<uint64_t>(layout);
+    for (const ResourceBinding& b : bindings)
+        h = mixed(mixed(mixed(h, uint64_t(b.binding) << 32 | b.element), b.a), b.b ^ std::rotl(b.c, 32));
+    const auto existing = c.entries.find(h);
+    const bool missing = existing == c.entries.end();
+    if (!missing && existing->second.set && existing->second.layout == layout && existing->second.bindings == bindings)
+        return existing->second.set;
+    if (missing && c.entries.size() >= SetCache::kMost) {
         // The commands recorded so far may use them: gone with this frame, the newest there is.
         cur_->retired_pools.insert(cur_->retired_pools.end(), c.pools.begin(), c.pools.end());
         c.pools.clear();
         c.entries.clear();
         c.spare.clear();
     }
-    uint64_t h = std::bit_cast<uint64_t>(layout);
-    for (const ResourceBinding& b : bindings)
-        h = mixed(mixed(mixed(h, uint64_t(b.binding) << 32 | b.element), b.a), b.b ^ std::rotl(b.c, 32));
-    SetCache::Entry& e = c.entries[h];
-    if (e.set && e.layout == layout && e.bindings == bindings) return e.set;
+    SetCache::Entry& e = missing ? c.entries.try_emplace(h).first->second : existing->second;
     e.set = VK_NULL_HANDLE;
+    e.bindings = bindings;
+    VkDescriptorSet set = VK_NULL_HANDLE;
     if (const auto s = c.spare.find(layout); s != c.spare.end() && !s->second.empty()) {
-        e.set = s->second.back();
+        set = s->second.back();
         s->second.pop_back();
     }
-    if (!e.set && !c.pools.empty()) e.set = set_from(gpu_.device, c.pools.back(), layout);
-    if (!e.set) {
+    if (!set && !c.pools.empty()) set = set_from(gpu_.device, c.pools.back(), layout);
+    if (!set) {
         append_pool(c.pools, 1024, kSizes);
-        e.set = set_from(gpu_.device, c.pools.back(), layout);
-        if (!e.set) {
+        set = set_from(gpu_.device, c.pools.back(), layout);
+        if (!set) {
+            c.entries.erase(h);
             const VkDescriptorSet transient = allocate_set(layout);
             write_set(transient, bindings);
             return transient;
         }
     }
-    e.layout = layout, e.bindings = bindings;
-    write_set(e.set, bindings);
-    return e.set;
+    write_set(set, bindings);
+    e.layout = layout;
+    e.set = set;
+    return set;
 }
 
 void Replayer::write_set(VkDescriptorSet set, const std::vector<ResourceBinding>& bindings) {
