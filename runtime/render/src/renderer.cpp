@@ -74,10 +74,42 @@ Inbox& inbox() {
 }
 
 void Inbox::enqueue(Work&& item) {
-    const bool wake = work.empty();
-    work.push_back(std::move(item));
+    const size_t pending = pending_work();
+    if (work_.size() == work_.capacity() && work_head_ >= pending) compact_work();
+    work_.push_back(std::move(item));
     ++queued;
-    if (wake) work_ready.notify_one();
+    if (!pending) work_ready.notify_one();
+}
+
+void Inbox::compact_work() {
+    if (!work_head_) return;
+    work_.erase(work_.begin(), work_.begin() + std::ptrdiff_t(work_head_));
+    work_head_ = 0;
+}
+
+uint64_t Inbox::take(std::vector<Work>& batch, uint64_t through) {
+    const uint64_t before = queued - pending_work();
+    if (through <= before || before == queued) return 0;
+    if (through >= queued) {
+        compact_work();
+        batch.swap(work_);
+        return queued;
+    }
+    const auto first = work_.begin() + std::ptrdiff_t(work_head_);
+    const auto count = std::ptrdiff_t(through - before);
+    batch.assign(std::make_move_iterator(first), std::make_move_iterator(first + count));
+    work_head_ += size_t(count);
+    return through;
+}
+
+void Inbox::requeue(std::span<Work> items) {
+    if (items.size() <= work_head_) {
+        work_head_ -= items.size();
+        std::ranges::move(items, work_.begin() + std::ptrdiff_t(work_head_));
+    } else {
+        compact_work();
+        work_.insert(work_.begin(), std::make_move_iterator(items.begin()), std::make_move_iterator(items.end()));
+    }
 }
 
 void post(Work w) {
@@ -818,8 +850,7 @@ void Replayer::keep_unreplayed(std::vector<Work>& work, size_t at) {
         // (Of a submission whose first command wasn't reached nothing is lost.)
         if (const auto* s = std::get_if<SubmitWork>(&work[at]); s && ahead_.work == s) keep_state(*s), ++at;
         else if (std::holds_alternative<PresentWork>(work[at])) ++at;
-        in.work.insert(in.work.begin(), std::make_move_iterator(work.begin() + std::ptrdiff_t(at)),
-                       std::make_move_iterator(work.end()));
+        in.requeue(std::span(work).subspan(at));
     }
     in.done.notify_all();
 }
@@ -870,20 +901,8 @@ void Replayer::pump(bool may_hold, uint64_t through) {
         // Flush at the earliest pending game-thread fence. Keep later work in
         // the mailbox so it cannot delay that waiter in the same submission.
         if (may_hold) through = std::min(through, in.next_wait());
-        if (!in.work.empty() && through >= in.queued) {
-            replay_work_.swap(in.work);
-            work.swap(replay_work_);
-            last = in.queued;
-        } else if (!in.work.empty()) {
-            const uint64_t first = in.queued - in.work.size() + 1;
-            if (through >= first) {
-                const auto end = in.work.begin() + std::ptrdiff_t(through - first + 1);
-                work.swap(replay_work_);
-                work.assign(std::make_move_iterator(in.work.begin()), std::make_move_iterator(end));
-                in.work.erase(in.work.begin(), end);
-                last = through;
-            }
-        }
+        last = in.take(replay_work_, through);
+        if (last) work.swap(replay_work_);
     }
     if (!work.empty()) {
         const uint64_t first = last - work.size() + 1;
@@ -922,7 +941,7 @@ void Replayer::pump(bool may_hold, uint64_t through) {
             last = first + k - 1;
             const auto rest = work.begin() + std::ptrdiff_t(k);
             std::lock_guard lock(in.mutex);
-            in.work.insert(in.work.begin(), std::make_move_iterator(rest), std::make_move_iterator(work.end()));
+            in.requeue(std::span(work).subspan(k));
             work.erase(rest, work.end());
         }
         ask_ahead();
@@ -1432,7 +1451,7 @@ void Replayer::make_targets() {
     } else {
         Inbox& in = inbox();
         const std::lock_guard lock(in.mutex);
-        if (!in.work.empty()) return;
+        if (in.pending_work()) return;
     }
     if (over_budget()) return targets_to_make_.clear();
     const TextureId id = targets_to_make_.back();
@@ -3410,7 +3429,7 @@ void detach(bool lost) {
     {
         std::lock_guard lock(in.mutex);
         in.attached = false;
-        in.completed = std::max(in.completed, in.queued - in.work.size());  // what was replayed is as done as it gets
+        in.completed = std::max(in.completed, in.queued - in.pending_work());  // what was replayed is as done as it gets
     }
     in.done.notify_all();
 }

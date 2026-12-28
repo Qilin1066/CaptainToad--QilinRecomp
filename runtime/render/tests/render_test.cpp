@@ -2332,7 +2332,7 @@ int main() {
         const auto mailbox = [] {
             auto& inbox = nx::render::detail::inbox();
             std::lock_guard lock(inbox.mutex);
-            return std::pair{inbox.wait_targets.size(), inbox.work.size()};
+            return std::pair{inbox.wait_targets.size(), inbox.pending_work()};
         };
         const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (mailbox().first != 2 && std::chrono::steady_clock::now() < limit) std::this_thread::yield();

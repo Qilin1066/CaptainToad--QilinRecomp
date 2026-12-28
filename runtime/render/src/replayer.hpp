@@ -137,8 +137,11 @@ using Work = std::variant<CreateWork, DestroyWork, WrittenWork, SubmitWork, Pres
 struct Inbox {
     std::mutex mutex;
     std::condition_variable done;
-    std::vector<Work> work;
-    void enqueue(Work&& item);  // mutex held by the caller
+    // The caller holds mutex for every mailbox operation.
+    void enqueue(Work&& item);
+    uint64_t take(std::vector<Work>& batch, uint64_t through);  // last ticket moved, or zero
+    void requeue(std::span<Work> items);  // keep existing tickets, ahead of newer posts
+    size_t pending_work() const { return work_.size() - work_head_; }
     uint64_t queued = 0;     // work items handed over so far (each item's number is its place in this count)
     uint64_t completed = 0;  // the items up to this one are replayed and done on the GPU
     std::vector<uint64_t> wait_targets;  // sorted, including waiters that have just been released
@@ -147,7 +150,7 @@ struct Inbox {
         const auto first = std::ranges::upper_bound(wait_targets, completed);
         return first == wait_targets.end() ? UINT64_MAX : *first;
     }
-    bool has_ready_work() const { return !work.empty() && queued - work.size() < next_wait(); }
+    bool has_ready_work() const { return pending_work() && queued - pending_work() < next_wait(); }
     bool attached = false;
     std::thread::id main_thread;
     std::atomic<uint64_t> presents{0};  // shown
@@ -166,6 +169,11 @@ struct Inbox {
     std::atomic<uint64_t> ahead_ns{0}, sync_ns{0}, syncs{0};
     std::atomic<uint64_t> flipped_ns{0};       // render::flipped
     std::atomic<bool> present_at_flip{false};  // set_present_at_flip
+
+private:
+    void compact_work();
+    std::vector<Work> work_;
+    size_t work_head_ = 0;
 };
 Inbox& inbox();
 void post(Work w);

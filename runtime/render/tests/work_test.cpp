@@ -18,6 +18,7 @@
 #include "nx/render/pipelines.hpp"
 #include "nx/render/render.hpp"
 #include "qilin/host/display.hpp"
+#include "replayer.hpp"
 #include "vk_count.hpp"
 
 namespace {
@@ -110,9 +111,39 @@ void check(const char* scene, const vk_count::Counts& c, const Want& w) {
     same(scene, "depth writes lost", c.lost_writes, 0);
 }
 
+void check_mailbox_prefixes() {
+    using nx::render::detail::DestroyWork;
+    using nx::render::detail::Inbox;
+    using nx::render::detail::Work;
+    Inbox inbox;
+    std::vector<Work> batch;
+    const auto take = [&](uint64_t through, uint64_t first, uint64_t last) {
+        batch.clear();
+        same("mailbox", "last ticket", inbox.take(batch, through), last);
+        same("mailbox", "batch size", batch.size(), last ? last - first + 1 : 0);
+        for (size_t i = 0; i < batch.size(); ++i)
+            same("mailbox", "ordered item", std::get<DestroyWork>(batch[i]).id, first + i);
+    };
+    for (uint64_t id = 1; id <= 256; ++id) inbox.enqueue(DestroyWork{id});
+    for (uint64_t id = 1; id <= 190; ++id) take(id, id, id);
+    take(193, 191, 193);
+    inbox.requeue(batch);  // a held present returned the chunk before new posts arrived
+    for (uint64_t id = 257; id <= 512; ++id) inbox.enqueue(DestroyWork{id});
+    take(190, 0, 0);
+    take(194, 191, 194);
+    take(UINT64_MAX, 195, 512);
+    inbox.requeue(std::span(batch).last(2));  // full drain left no prefix space
+    inbox.enqueue(DestroyWork{513});
+    take(511, 511, 511);
+    take(UINT64_MAX, 512, 513);
+    same("mailbox", "pending after drain", inbox.pending_work(), 0);
+}
+
 }  // namespace
 
 int main() {
+    check_mailbox_prefixes();
+    if (failures) return 1;
     if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) {
         std::puts("work_test: no Vulkan 1.3 here, skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;
