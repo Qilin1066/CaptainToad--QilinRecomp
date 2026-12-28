@@ -706,21 +706,25 @@ void Replayer::reap(Frame& f) {
 
 // A frame's fence. A GPU that stops without the driver noticing (no device loss) would otherwise hold the main thread,
 // and with it the game, for good and without a word: past a limit the program ends with the reason in the log.
-void Replayer::wait_fence(Frame& f) { qilin::host::wait_fence(gpu_.device, f.fence, "a frame"); }
+void Replayer::wait_fence(const Frame& f) { qilin::host::wait_fence(gpu_.device, f.fence, "a frame"); }
 
 // Frames complete in the order they were submitted (one queue): oldest first.
-void Replayer::reap_finished(bool wait) {
+void Replayer::reap_finished(bool wait, const Frame* through) {
+    if (through) wait_fence(*through);  // its fence also covers every older submission on this queue
     for (size_t k = 0; k < frames_.size(); ++k) {
         Frame& f = frames_[(next_frame_ + k) % frames_.size()];
         if (!f.pending) continue;
-        if (wait) {
-            wait_fence(f);
-        } else {
-            const VkResult status = vkGetFenceStatus(gpu_.device, f.fence);
-            if (status == VK_NOT_READY) return;
-            check(status, "vkGetFenceStatus");
+        if (!through) {
+            if (wait) {
+                wait_fence(f);
+            } else {
+                const VkResult status = vkGetFenceStatus(gpu_.device, f.fence);
+                if (status == VK_NOT_READY) return;
+                check(status, "vkGetFenceStatus");
+            }
         }
         reap(f);
+        if (&f == through) return;
     }
 }
 

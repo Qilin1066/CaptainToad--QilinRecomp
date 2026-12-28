@@ -2886,16 +2886,40 @@ int main() {
                "kept: uniforms of an odd size are on the card");
         // Leave the earlier frame's shader write pending until the draw actually needs it.
         const auto fence_status = std::exchange(vkGetFenceStatus, hold_recovery_fence);
-        run({BindProgram{kSwap}, BindStorageBuffer{nx::gpu::Stage::compute, 0, uniform, sizeof red_tint}, Dispatch{1, 1, 1}});
-        present(kWindow);
+        const auto swap_and_present = [&](uint8_t* address) {
+            run({BindProgram{kSwap}, BindStorageBuffer{nx::gpu::Stage::compute, 0, address, sizeof red_tint}, Dispatch{1, 1, 1}});
+            present(kWindow);
+        };
+        alignas(16) float unrelated[] = {1, 0, 0, 1};
+        swap_and_present(uniform);
+        swap_and_present(reinterpret_cast<uint8_t*>(unrelated));
         pump();
         expect(std::memcmp(uniform, red_tint, sizeof red_tint) == 0, "kept: the shader result is not yet in guest memory");
         draw_whole();
         pump();
+        expect(unrelated[0] == 1 && unrelated[2] == 0, "kept: a draw leaves a newer unrelated write pending");
         vkGetFenceStatus = fence_status;
         finish();
+        expect(unrelated[0] == 0 && unrelated[2] == 1, "kept: the unrelated write still completes when explicitly waited for");
         expect(kept_buffers() == 0 && is(display.read_back(), kW / 2, kH / 2, 0, 0, 128),
                "kept: a draw sees an earlier frame's shader write instead of the old cached uniform");
+
+        // Two disjoint writes both belong to the wider uniform read. Their slot
+        // numbers can wrap, so select the latest one in submission order.
+        const float blue_tint[] = {0, 0, 1, 1};
+        std::memcpy(uniform + 64, red_tint, sizeof red_tint);
+        std::memcpy(uniform + 80, red_tint, sizeof red_tint);
+        vkGetFenceStatus = hold_recovery_fence;
+        swap_and_present(uniform + 64);
+        swap_and_present(uniform + 80);
+        pump();
+        draw_whole();
+        pump();
+        expect(std::memcmp(uniform + 64, blue_tint, sizeof blue_tint) == 0 &&
+                   std::memcmp(uniform + 80, blue_tint, sizeof blue_tint) == 0,
+               "kept: a draw waits for both earlier writes that overlap its uniform");
+        vkGetFenceStatus = fence_status;
+        finish();
         expect(!ends.past, "kept: no descriptor reaches past its buffer");
         destroy_program(kWhole);
         pump();

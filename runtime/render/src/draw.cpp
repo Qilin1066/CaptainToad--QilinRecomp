@@ -666,23 +666,8 @@ Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size, bool ours, bool
         return s;
     }
     auto* const probes_reused = stats_on_ ? &stats_[kGuestCopyProbesReused] : nullptr;
-    // What shaders of an earlier frame wrote there comes into guest memory only once the GPU is done with that frame.
     // Reap overlapping writes before checking the page stamps on a kept copy.
-    for (uint32_t pending = pending_buffer_writes_; pending; pending &= pending - 1) {
-        const Frame& frame = frames_[std::countr_zero(pending)];
-        const auto start = reinterpret_cast<uintptr_t>(memory);
-        if (!frame.write_back_pages.may_touch(start, size)) {
-            if (stats_on_) stats_[kPendingWriteScansSkipped] += frame.write_backs.size();
-            continue;
-        }
-        if (std::ranges::any_of(frame.write_backs, [&](const Frame::WriteBack& w) {
-                const auto at = reinterpret_cast<uintptr_t>(w.guest);
-                return at <= start ? start - at < w.size : at - start < size;
-            })) {
-            wait_all();
-            break;
-        }
-    }
+    if (pending_buffer_writes_) wait_for_guest_writes(memory, size);
     if (!ours) {
         if (const Slice kept = kept_copy(memory, size); kept.buffer) {
             if (cur_->copied.add(kept, probes_reused)) ++copies_epoch_;
@@ -701,6 +686,28 @@ Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size, bool ours, bool
     // A bind can hold the earlier slice. Revalidate it if the table now prefers another copy.
     if (cur_->copied.add(s, probes_reused)) ++copies_epoch_;
     return s;
+}
+
+void Replayer::wait_for_guest_writes(const uint8_t* memory, uint64_t size) {
+    const auto start = reinterpret_cast<uintptr_t>(memory);
+    // Find the newest overlapping submission. Reap through it in queue order
+    // so that later unrelated work can remain in flight.
+    for (size_t offset = frames_.size(); offset > 0; --offset) {
+        const size_t slot = (next_frame_ + offset - 1) % frames_.size();
+        if (!(pending_buffer_writes_ & (1u << slot))) continue;
+        const Frame& frame = frames_[slot];
+        if (!frame.write_back_pages.may_touch(start, size)) {
+            if (stats_on_) stats_[kPendingWriteScansSkipped] += frame.write_backs.size();
+            continue;
+        }
+        if (std::ranges::any_of(frame.write_backs, [&](const Frame::WriteBack& w) {
+                const auto at = reinterpret_cast<uintptr_t>(w.guest);
+                return at <= start ? start - at < w.size : at - start < size;
+            })) {
+            reap_finished(true, &frame);
+            return;
+        }
+    }
 }
 
 void Replayer::write_back(const Slice& copy) {

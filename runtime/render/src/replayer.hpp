@@ -818,8 +818,8 @@ private:
     void complete_recovery_copy(Frame& f);
     bool restore_recovery_image(Texture& t);
     void reap(Frame& f);
-    void reap_finished(bool wait);
-    void wait_fence(Frame& f);  // dies once the GPU has stopped (a hang the driver didn't report)
+    void reap_finished(bool wait, const Frame* through = nullptr);
+    void wait_fence(const Frame& f);  // dies once the GPU has stopped (a hang the driver didn't report)
 
     // Images (renderer.cpp)
     enum class ImageUse { Texture, TransferOnly };
@@ -1050,6 +1050,7 @@ private:
     void forget_kept();
     KeptBuffers kept_;
     void write_back(const Slice& copy);  // the copy goes back to its guest memory when the frame completes
+    void wait_for_guest_writes(const uint8_t* memory, uint64_t size);
     VkBufferView texel_view(const TexUse& u);  // a buffer texture's view of its copy (or a stand-in)
     Slice zeros() const;
     Slice support_buffer(float w, float h, uint32_t alpha_test = 0);  // alpha_test: nx::gpu::alpha_test_word
