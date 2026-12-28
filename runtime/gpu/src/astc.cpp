@@ -453,13 +453,16 @@ bool decode_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, uint8
     const PartitionSelector select(seed, partitions, bw * bh < 31);
     for (uint32_t t = 0; t < bh; ++t) {
         const auto [jt, t1, ft] = vertical[t];
+        const uint8_t* const upper = w + jt * wx * planes;
+        const uint8_t* const lower = w + t1 * wx * planes;
         for (uint32_t s = 0; s < bw; ++s) {
             const auto [js, s1, fs] = horizontal[s];
             const int w11 = (fs * ft + 8) >> 4, w10 = ft - w11, w01 = fs - w11, w00 = 16 - fs - ft + w11;
+            const int left = js * planes, right = s1 * planes;
             int pw[2];
             for (int pl = 0; pl < planes; ++pl) {
-                auto at = [&](int x, int y) { return int(w[(y * wx + x) * planes + pl]); };
-                pw[pl] = (at(js, jt) * w00 + at(s1, jt) * w01 + at(js, t1) * w10 + at(s1, t1) * w11 + 8) >> 4;
+                pw[pl] = (upper[left + pl] * w00 + upper[right + pl] * w01 +
+                          lower[left + pl] * w10 + lower[right + pl] * w11 + 8) >> 4;
             }
             const int part = select(s, t);
             uint8_t* o = rgba + t * pitch + 4 * s;
