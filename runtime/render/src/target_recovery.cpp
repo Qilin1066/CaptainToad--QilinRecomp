@@ -98,20 +98,26 @@ void Replayer::note_attachment_writes(uint32_t mask) {
 // Snapshot one recently sampled, stable target per interval. Frames can keep rendering while its copy is in flight.
 void Replayer::copy_recovery_target(TextureId presented) {
     if (!presents_seen_ || presents_seen_ % kCopyEvery) return;
-    size_t used = 0;
+    size_t used = 0, reclaimable = 0;
+    const uint64_t oldest = presents_seen_ - std::min(presents_seen_, kRecentPresents);
+    const auto cold = [oldest](const Texture& t) { return t.recovery_read_present < oldest; };
     RecoveryLayout chosen_layout{};
     RecoveryLayout layout;
     Texture* chosen = nullptr;
     TextureId chosen_id = 0;
     uint32_t recent = 0, stable = 0, eligible = 0;
     for (const Frame& f : frames_) used += f.recovery_back.size;
-    for (const auto& item : textures()) used += item.second.recovery.bytes.size();
-    if (used >= kMaxTotalBytes) return;
-    const size_t available = std::min(kMaxImageBytes, kMaxTotalBytes - used);
+    for (const auto& [id, t] : textures()) {
+        used += t.recovery.bytes.size();
+        if (cold(t)) reclaimable += t.recovery.bytes.size();
+    }
+    const size_t retained = used - reclaimable;
+    if (retained >= kMaxTotalBytes) return;
+    const size_t available = std::min(kMaxImageBytes, kMaxTotalBytes - retained);
     for (auto& [id, t] : textures()) {
         if (id == presented || !t.recovery_write || !t.recovery.bytes.empty() || t.desc.window ||
             (t.readback_complete && t.gpu.levels == 1) || !t.recovery_read_present ||
-            t.recovery_read_present + kRecentPresents < presents_seen_) continue;
+            cold(t)) continue;
         ++recent;
         if (t.recovery_write_present + kQuietPresents > presents_seen_) continue;
         ++stable;
@@ -135,12 +141,25 @@ void Replayer::copy_recovery_target(TextureId presented) {
     if (!chosen || over_budget()) return;
 
     PoolBuffer readback;
-    // Recovery is opportunistic. A failed staging allocation should never stall a frame to free graphics memory.
-    const VkResult result = memory_->host_buffer(chosen_layout.size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, readback);
-    if (result == VK_ERROR_DEVICE_LOST) qilin::host::check(result, "allocating a recovery copy");
-    if (result != VK_SUCCESS || !readback.mapped) {
-        memory_->destroy(readback);
-        return;
+    if (recovery_spare_.size >= chosen_layout.size) {
+        readback = std::exchange(recovery_spare_, {});
+    } else {
+        // Recovery is opportunistic. Never wait for room to allocate a readback.
+        const VkResult result = memory_->host_buffer(chosen_layout.size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, readback);
+        if (result == VK_ERROR_DEVICE_LOST) qilin::host::check(result, "allocating a recovery copy");
+        if (result != VK_SUCCESS || !readback.mapped) {
+            memory_->destroy(readback);
+            return;
+        }
+    }
+    // Keep recent targets and leave existing snapshots alone if staging could not be acquired.
+    if (used + chosen_layout.size > kMaxTotalBytes) {
+        for (auto& [id, t] : textures()) {
+            if (t.recovery.bytes.empty() || !cold(t)) continue;
+            used -= t.recovery.bytes.size();
+            t.recovery = {};
+            if (used + chosen_layout.size <= kMaxTotalBytes) break;
+        }
     }
     auto& img = chosen->gpu;
     auto& saved = cur_->recovery_back;
@@ -166,6 +185,7 @@ void Replayer::complete_recovery_copy(Frame& f) {
             }
         }
     }
+    if (!lost_ && saved.buffer.size >= recovery_spare_.size) std::swap(saved.buffer, recovery_spare_);
     memory_->destroy(saved.buffer);
     saved = {};
 }

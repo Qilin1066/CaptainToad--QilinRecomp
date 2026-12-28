@@ -888,6 +888,7 @@ private:
     std::map<ImageLimitsKey, std::optional<VkImageFormatProperties>> image_limits_;
     VkCommandPool pool_ = VK_NULL_HANDLE;
     std::array<Frame, 3> frames_{};
+    PoolBuffer recovery_spare_;  // one completed recovery staging allocation, reusable after its fence
     uint32_t next_frame_ = 0;
     uint32_t pending_buffer_writes_ = 0;  // frame slots whose storage buffer writes still need to be copied back
     Frame* cur_ = nullptr;

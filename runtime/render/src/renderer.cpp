@@ -389,6 +389,7 @@ Replayer::~Replayer() {
             for (VkDescriptorPool dp : *pools) vkDestroyDescriptorPool(gpu_.device, dp, nullptr);
         vkDestroyFence(gpu_.device, f.fence, nullptr);
     }
+    memory_->destroy(recovery_spare_);
     for (VkDescriptorPool dp : set_cache_.pools) vkDestroyDescriptorPool(gpu_.device, dp, nullptr);
     vkDestroyCommandPool(gpu_.device, pool_, nullptr);
 }
@@ -398,6 +399,7 @@ Replayer::~Replayer() {
 // back from guest memory when they are next drawn with.
 void Replayer::make_room(bool all) {
     wait_all();
+    memory_->destroy(recovery_spare_);
     memory_ahead_->release();
     if (targets_ahead_) drop_targets();
     drop_unused(all ? recorded_ : recorded_ - std::min<uint64_t>(recorded_, 300), UINT64_MAX, true);

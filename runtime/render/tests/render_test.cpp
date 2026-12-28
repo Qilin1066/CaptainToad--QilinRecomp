@@ -373,6 +373,13 @@ uint32_t pipelines_rebound = 0;
 VkCommandBuffer last_bind_cmd = VK_NULL_HANDLE;
 VkPipeline last_bind = VK_NULL_HANDLE;
 PFN_vkCmdCopyImageToBuffer copy_image_to_buffer;
+PFN_vkCreateBuffer create_recovery_buffer;
+uint32_t large_recovery_buffers = 0, large_recovery_copies = 0;
+VKAPI_ATTR VkResult VKAPI_CALL count_large_recovery_buffers(VkDevice device, const VkBufferCreateInfo* info,
+                                                            const VkAllocationCallbacks* allocator, VkBuffer* buffer) {
+    if (info->usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT && info->size == 4u * 1024 * 1024) ++large_recovery_buffers;
+    return create_recovery_buffer(device, info, allocator, buffer);
+}
 uint32_t recovery_copies = 0, recovery_array_mips = 0;
 VkImageAspectFlags recovery_depth_planes = 0;
 VKAPI_ATTR void VKAPI_CALL count_recovery_copy(VkCommandBuffer cmd, VkImage image, VkImageLayout layout,
@@ -380,6 +387,8 @@ VKAPI_ATTR void VKAPI_CALL count_recovery_copy(VkCommandBuffer cmd, VkImage imag
     for (uint32_t i = 0; i < count; ++i) {
         const auto extent = regions[i].imageExtent;
         const auto& subresource = regions[i].imageSubresource;
+        if (extent.width == 1024 && extent.height == 1024 && subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT)
+            ++large_recovery_copies;
         if (extent.width == 8 && extent.height == 8 && extent.depth == 1 && subresource.layerCount == 1) {
             if (subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) ++recovery_copies;
             else recovery_depth_planes |= subresource.aspectMask;
@@ -2384,6 +2393,61 @@ int main() {
     for (TextureId snapshot_id : {stable, changed, snapshots_array, snapshots_depth, kWindow}) destroy_texture(snapshot_id);
     finish();
     detach();
+    // Fill the recovery cache, then use a new target after three of those snapshots go cold.
+    // The recently used red target should remain recoverable alongside the new green one.
+    attach(display);
+    constexpr std::array<TextureId, 4> old_snapshots{0xA860, 0xA861, 0xA862, 0xA863};
+    constexpr TextureId new_snapshot = 0xA864;
+    create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
+    constexpr Rect recovery_corner{0, 0, 8, 8};
+    const CopyTexture warm_snapshot{old_snapshots[0], kWindow, 0, 0, recovery_corner, {16, 0, 8, 8}};
+    const CopyTexture new_sample{new_snapshot, kWindow, 0, 0, recovery_corner, {24, 0, 8, 8}};
+    for (TextureId old_snapshot : old_snapshots) {
+        create_texture(old_snapshot, target_desc(kRgba8, 1024, 1024, false));
+        run({SetRenderTargets{{old_snapshot}, 0, {}}, SetScissor{whole()}, ClearColor{0, {1, 0, 0, 1}, 0xF},
+             CopyTexture{old_snapshot, kWindow, 0, 0, recovery_corner, recovery_corner}});
+    }
+    large_recovery_buffers = large_recovery_copies = 0;
+    create_recovery_buffer = std::exchange(vkCreateBuffer, count_large_recovery_buffers);
+    copy_image_to_buffer = std::exchange(vkCmdCopyImageToBuffer, count_recovery_copy);
+    for (int frame = 0; frame < 121; ++frame) present(kWindow);
+    finish();
+    vkCreateBuffer = create_recovery_buffer;
+    vkCmdCopyImageToBuffer = copy_image_to_buffer;
+    expect(large_recovery_copies == old_snapshots.size(), "four large snapshots fill the recovery cache");
+    expect(large_recovery_buffers == 1, "completed recovery copies reuse the large staging buffer");
+
+    create_texture(new_snapshot, target_desc(kRgba8, 16, 16, false));
+    run({SetRenderTargets{{new_snapshot}, 0, {}}, SetScissor{whole()}, ClearColor{0, {0, 1, 0, 1}, 0xF},
+         warm_snapshot, new_sample});
+    for (int frame = 0; frame < 30; ++frame) present(kWindow);
+    finish();
+    present(kWindow);
+    const bool cache_test_throwing = qilin::host::throw_lost(true);
+    qilin::host::lose_next_submit(VK_ERROR_DEVICE_LOST);
+    bool cache_test_lost = false;
+    try {
+        pump();
+    } catch (const qilin::host::DeviceLost& error) {
+        cache_test_lost = error.result == VK_ERROR_DEVICE_LOST;
+    }
+    qilin::host::throw_lost(cache_test_throwing);
+    expect(cache_test_lost, "full recovery cache: the device was lost");
+    detach(true);
+    display.renew_device();
+    attach(display);
+    run({warm_snapshot, new_sample});
+    present(kWindow);
+    finish();
+    const auto rotated_snapshots = display.read_back();
+    expect(is(rotated_snapshots, 19, 3, 255, 0, 0), "a recently used snapshot survives cache pressure");
+    expect(is(rotated_snapshots, 27, 3, 0, 255, 0), "a cold snapshot makes room for a newly used render target");
+    for (TextureId old_snapshot : old_snapshots) destroy_texture(old_snapshot);
+    destroy_texture(new_snapshot);
+    destroy_texture(kWindow);
+    finish();
+    detach();
+
     // Storage descriptors may be read-only. Guest writes after the reads have been recorded
     // must survive, since the dispatch only writes its output SSBO.
     attach(display);
