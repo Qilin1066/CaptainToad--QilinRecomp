@@ -867,6 +867,9 @@ void Replayer::pump(bool may_hold, uint64_t through) {
     size_t k = 0;  // the item being replayed
     {
         std::lock_guard lock(in.mutex);
+        // Flush at the earliest pending game-thread fence. Keep later work in
+        // the mailbox so it cannot delay that waiter in the same submission.
+        if (may_hold) through = std::min(through, in.next_wait());
         if (!in.work.empty() && through >= in.queued) {
             replay_work_.swap(in.work);
             work.swap(replay_work_);
@@ -3307,11 +3310,10 @@ void finish_to(uint64_t point) {
     if (in.completed >= target) return;
     const uint64_t t0 = steady_ns();
     const qilin::rt::Waiting waiting(qilin::rt::WaitFor::gpu);
-    ++in.waiting;
-    in.wanted = std::max(in.wanted, target);
+    in.wait_targets.insert(std::ranges::lower_bound(in.wait_targets, target), target);
     in.work_ready.notify_one();
     in.done.wait(lock, [&] { return in.completed >= target || !in.attached; });
-    --in.waiting;
+    in.wait_targets.erase(std::ranges::lower_bound(in.wait_targets, target));
     in.sync_ns.fetch_add(steady_ns() - t0, std::memory_order_relaxed);
 }
 
@@ -3375,11 +3377,11 @@ void pump_wait(uint32_t max_wait_us) {
         std::unique_lock lock(in.mutex);
         const bool already_waiting = in.held();
         const uint32_t wait = g_replayer->wait_for_work_us(max_wait_us, already_waiting);
-        if (wait && already_waiting && in.work.empty() && g_replayer->busy()) gpu_wait = std::min(wait, 1000u);
+        if (wait && already_waiting && !in.has_ready_work() && g_replayer->busy()) gpu_wait = std::min(wait, 1000u);
         else if (wait) {
             const qilin::rt::Waiting waiting(qilin::rt::WaitFor::work);
             in.work_ready.wait_for(lock, std::chrono::microseconds(wait), [&] {
-                return !in.work.empty() ||
+                return in.has_ready_work() ||
                        (!already_waiting && in.held() && (g_replayer->has_unsubmitted_work() || g_replayer->busy()));
             });
         }

@@ -141,9 +141,13 @@ struct Inbox {
     void enqueue(Work&& item);  // mutex held by the caller
     uint64_t queued = 0;     // work items handed over so far (each item's number is its place in this count)
     uint64_t completed = 0;  // the items up to this one are replayed and done on the GPU
-    uint32_t waiting = 0;    // threads in finish()
-    uint64_t wanted = 0;     // the last item any of them waited for
-    bool held() const { return waiting && completed < wanted; }  // (one let go counts in `waiting` until it runs)
+    std::vector<uint64_t> wait_targets;  // sorted, including waiters that have just been released
+    bool held() const { return !wait_targets.empty() && wait_targets.back() > completed; }
+    uint64_t next_wait() const {
+        const auto first = std::ranges::upper_bound(wait_targets, completed);
+        return first == wait_targets.end() ? UINT64_MAX : *first;
+    }
+    bool has_ready_work() const { return !work.empty() && queued - work.size() < next_wait(); }
     bool attached = false;
     std::thread::id main_thread;
     std::atomic<uint64_t> presents{0};  // shown

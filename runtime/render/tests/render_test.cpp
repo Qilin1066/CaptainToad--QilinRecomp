@@ -30,6 +30,7 @@
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "render_internal.hpp"
+#include "replayer.hpp"
 #include "scene_motion.hpp"
 #include "texture_ahead.hpp"
 #include "texture_data.hpp"
@@ -2319,6 +2320,36 @@ int main() {
         vkGetFenceStatus = fence_status;
         finish();
         expect(second[0] == 1, "finish to fence: the later submission completes on the full wait");
+
+        alignas(16) float unfenced[] = {1, 0, 0, 1};
+        dispatch_swap(first);
+        const uint64_t early = fence();
+        dispatch_swap(second);
+        const uint64_t late = fence();
+        dispatch_swap(unfenced);
+        std::thread early_waiter([&] { finish_to(early); });
+        std::thread late_waiter([&] { finish_to(late); });
+        const auto mailbox = [] {
+            auto& inbox = nx::render::detail::inbox();
+            std::lock_guard lock(inbox.mutex);
+            return std::pair{inbox.wait_targets.size(), inbox.work.size()};
+        };
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (mailbox().first != 2 && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+        expect(mailbox().first == 2, "game-thread fences: both waits reached the mailbox");
+        pump_wait(1000);
+        expect(mailbox().second == 2, "game-thread fences: replay stops at the earliest pending fence");
+        finish_to(early);
+        expect(first[2] == 1 && second[0] == 1 && unfenced[0] == 1,
+               "game-thread fences: the early wait completes its work alone");
+        pump_wait(1000);
+        expect(mailbox().second == 1, "game-thread fences: the next wait leaves unfenced work queued");
+        finish_to(late);
+        expect(second[2] == 1 && unfenced[0] == 1, "game-thread fences: the late wait also completes its work alone");
+        finish();
+        early_waiter.join();
+        late_waiter.join();
+        expect(unfenced[2] == 1, "game-thread fences: unfenced work remains available for full completion");
     }
     auto& storage_limit = display.gpu().properties.limits.maxStorageBufferRange;
     const uint32_t saved_storage_limit = std::exchange(storage_limit, uint32_t(4 * sizeof(float)));
