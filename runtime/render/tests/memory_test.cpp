@@ -614,6 +614,41 @@ void test_texture_ahead(const qilin::host::Gpu& gpu) {
     expect(!decoded_after(50, large.data() - 64, 65) && !decoded_after(60, large.data() + large.size() - 1, 4096),
            "texture ahead: a texture whose memory goes isn't read any more");
 
+    // A texture may share a backing allocation with data that never reaches the decoder.
+    TextureDesc pitched;
+    pitched.nvn_format = 0x4d;
+    pitched.width = pitched.height = 8;
+    pitched.stride = 64;  // two 32-byte BC7 block rows
+    std::vector<uint8_t> padding(1u << 20);
+    pitched.memory = padding.data();
+    pitched.storage_size = padding.size();
+    ahead.want(65, pitched);
+    ahead.wait_idle();
+    padding[32] = 0xff;
+    padding.back() = 0xff;
+    expect(ahead.take(65, pitched, there) &&
+               linear_data(pitched, host_format(pitched.nvn_format), here) && here.bytes == there.bytes,
+           "texture ahead: row and allocation padding do not invalidate a pitched decode");
+    ahead.written(65);
+    ahead.wait_idle();
+    padding[95] = 0xff;  // final byte of the second block row
+    expect(!ahead.take(65, pitched, there), "texture ahead: the last pitched block byte is checked");
+    ahead.forget(65);
+
+    TextureDesc tiled = pitched;
+    tiled.stride = 0;
+    ahead.want(66, tiled);
+    ahead.wait_idle();
+    padding.back() = 0;
+    expect(ahead.take(66, tiled, there) &&
+               linear_data(tiled, host_format(tiled.nvn_format), here) && here.bytes == there.bytes,
+           "texture ahead: block-linear textures ignore bytes past the tiled footprint");
+    ahead.written(66);
+    ahead.wait_idle();
+    padding[0] = 1;
+    expect(!ahead.take(66, tiled, there), "texture ahead: a modified tiled block invalidates its decode");
+    ahead.forget(66);
+
     TextureDesc oversized;
     oversized.nvn_format = 0x50;  // BC6H expands to eight bytes per texel
     oversized.width = 4096;
@@ -628,6 +663,10 @@ void test_texture_ahead(const qilin::host::Gpu& gpu) {
     expect(ahead.counts().decoded == before_oversized && !ahead.take(70, oversized, there),
            "texture ahead: skip decoding output that cannot fit the ready-byte budget");
     ahead.forget(70);
+    TextureSourceCheck source;
+    expect(!linear_data(oversized, host_format(oversized.nvn_format), here, {}, false, TextureAhead::kMostBytes, &source) &&
+               source.rows == 0,
+           "texture ahead: a rejected output is not fingerprinted");
 }
 
 void test_row_crew() {

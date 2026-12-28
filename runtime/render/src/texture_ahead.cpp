@@ -6,7 +6,7 @@
 #include <thread>
 #include <utility>
 
-#include "pipeline_store.hpp"  // hash64, lower_this_thread
+#include "pipeline_store.hpp"  // lower_this_thread
 #include "qilin/host/short_memory.hpp"
 
 namespace nx::render::detail {
@@ -17,8 +17,6 @@ bool worth_it(const TextureDesc& d, const HostFormat& f) {
     return f.decode && f.upload && d.memory && d.storage_size && d.storage_size <= TextureAhead::kMostBytes &&
            !d.render_target && !d.window && d.samples <= 1;
 }
-
-uint64_t memory_hash(const TextureDesc& d) { return hash64(d.memory, static_cast<size_t>(d.storage_size)); }
 
 bool same(const TextureDesc& a, const TextureDesc& b) {
     return a.nvn_format == b.nvn_format && a.dim == b.dim && a.width == b.width && a.height == b.height &&
@@ -113,7 +111,7 @@ void TextureAhead::forget(TextureId id) {
 
 bool TextureAhead::take(TextureId id, const TextureDesc& desc, LinearData& out) {
     if (!tracked_.load(std::memory_order_acquire)) return false;
-    uint64_t hash = 0;
+    TextureSourceCheck source;
     LinearData decoded;
     {
         const std::lock_guard lock(mutex_);
@@ -124,7 +122,7 @@ bool TextureAhead::take(TextureId id, const TextureDesc& desc, LinearData& out) 
         if (ready) {
             unlink_ready(e);
             decoded = std::move(e.data);
-            hash = e.hash;
+            source = e.source;
         } else {
             ++counts_.late;
         }
@@ -133,7 +131,7 @@ bool TextureAhead::take(TextureId id, const TextureDesc& desc, LinearData& out) 
         e.turn = ++turns_;  // discard any in-flight result; written() can queue a new decode
         if (!ready) return false;
     }
-    const bool unchanged = memory_hash(desc) == hash;
+    const bool unchanged = source.fingerprint(desc.memory) == source.hash;
     if (unchanged) {
         out.bytes.swap(decoded.bytes);
         out.regions.swap(decoded.regions);
@@ -189,11 +187,10 @@ void TextureAhead::work() {
         lock.unlock();
         LinearData data;
         data.elements.swap(elements.elements);
-        // The hash first: memory changed while it is read then can't pass for what was decoded.
-        const uint64_t hash = memory_hash(desc);
+        TextureSourceCheck source;
         const bool decoded = [&] {
             const qilin::host::MayFail spare;  // (a head start isn't worth waiting for memory)
-            return linear_data(desc, format, data, {}, false, kMostBytes);
+            return linear_data(desc, format, data, {}, false, kMostBytes, &source);
         }();
         elements.elements.swap(data.elements);
         data.elements = {};
@@ -205,7 +202,7 @@ void TextureAhead::work() {
             try {
                 e.ready = held_.insert(held_.end(), id);
                 e.data = std::move(data);
-                e.hash = hash;
+                e.source = source;
                 bytes_ += e.data.bytes.capacity();
                 ++counts_.decoded;
             } catch (const std::bad_alloc&) {

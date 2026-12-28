@@ -48,7 +48,7 @@ private:
         std::optional<Queue::iterator> queued;
         uint64_t turn = 0;  // which wish for it this is: a later one makes the earlier's result nothing
         std::optional<Queue::iterator> ready;
-        uint64_t hash = 0;
+        TextureSourceCheck source;
         LinearData data;
     };
     using Entries = std::unordered_map<TextureId, Entry>;

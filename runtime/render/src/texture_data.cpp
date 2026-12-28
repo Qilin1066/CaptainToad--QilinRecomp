@@ -11,6 +11,7 @@
 
 #include "nx/gpu/format.hpp"
 #include "nx/gpu/texture.hpp"
+#include "pipeline_store.hpp"  // Hasher
 #include "row_crew.hpp"
 
 namespace nx::render::detail {
@@ -135,8 +136,15 @@ VkFormat fallback_format(VkFormat format) {
     }
 }
 
+uint64_t TextureSourceCheck::fingerprint(const uint8_t* memory) const {
+    Hasher hasher;
+    for (size_t row = 0; row < rows; ++row) hasher.bytes(memory + row * stride, row_bytes);
+    return hasher.done().lo;
+}
+
 bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& out,
-                 const std::function<uint8_t*(size_t bytes)>& place, bool shared, size_t max_output) try {
+                 const std::function<uint8_t*(size_t bytes)>& place, bool shared, size_t max_output,
+                 TextureSourceCheck* source_check) try {
     out.bytes.clear();
     out.regions.clear();
     if (!format.upload || !desc.memory || format.bytes == 0) return false;
@@ -223,6 +231,13 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
 
     const size_t input_size = static_cast<size_t>(layout.linear_size);
     const bool tight = desc.stride && desc.stride == row_bytes;
+    if (source_check) {
+        if (desc.stride && !tight)
+            *source_check = {size_t(row_bytes), size_t(rows), desc.stride};
+        else
+            *source_check = {tight ? input_size : size_t(layout.tiled_size), 1, 0};
+        source_check->hash = source_check->fingerprint(desc.memory);
+    }
     const bool placing = place && decode == nx::gpu::Decode::none;
     if (placing && desc.stride && !tight && desc.stride - row_bytes <= row_bytes / 8 &&
         (rows - 1) * desc.stride + row_bytes <= max_bytes &&
