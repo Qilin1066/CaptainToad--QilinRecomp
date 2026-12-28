@@ -58,12 +58,13 @@ void check_surface(const Surface& s, std::mt19937& rng) {
 }
 
 // A box written into a surface lands at the reference addresses and nothing else changes; read back it is the same,
-// through padded rows and slices.
-void check_box(const Surface& s, const Box& b, std::mt19937& rng) {
+// through either packed or padded rows and slices.
+void check_box(const Surface& s, const Box& b, std::mt19937& rng, bool padded = true) {
     std::vector<uint8_t> tiled(block_linear_size(s));
     for (auto& v : tiled) v = uint8_t(rng());
     const std::vector<uint8_t> before = tiled;
-    const uint64_t row = uint64_t(b.width) * s.bytes_per_element, row_pitch = row + 3, slice_pitch = row_pitch * b.height + 5;
+    const uint64_t row = uint64_t(b.width) * s.bytes_per_element;
+    const uint64_t row_pitch = row + (padded ? 3 : 0), slice_pitch = row_pitch * b.height + (padded ? 5 : 0);
     std::vector<uint8_t> src(slice_pitch * b.depth);
     for (auto& v : src) v = uint8_t(rng());
     CHECK(swizzle_box(tiled, s, b, src, row_pitch, slice_pitch));
@@ -260,9 +261,11 @@ int main() {
     for (uint32_t b : bpe) {
         check_box(Surface{37, 21, 1, b, 2, 0}, Box{3, 5, 0, 20, 11, 1}, rng);
         check_box(Surface{37, 21, 1, b, 0, 0}, Box{0, 0, 0, 37, 21, 1}, rng);  // the whole surface
+        check_box(Surface{37, 21, 1, b, 0, 0}, Box{0, 0, 0, 37, 21, 1}, rng, false);
         check_box(Surface{70, 40, 1, b, 5, 0}, Box{17, 9, 0, 1, 1, 1}, rng);    // one element
     }
     check_box(Surface{19, 13, 9, 4, 1, 2}, Box{2, 3, 4, 10, 7, 5}, rng);  // 3D slices
+    check_box(Surface{19, 13, 9, 4, 1, 2}, Box{0, 0, 0, 19, 13, 9}, rng, false);
     check_layouts();
     check_packaged();
     check_invalid_geometry();

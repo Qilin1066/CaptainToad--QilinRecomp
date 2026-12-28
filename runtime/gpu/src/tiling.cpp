@@ -170,6 +170,12 @@ BoxSizes box_sizes(const Surface& s, const Box& b, uint64_t row_pitch, uint64_t 
 // Interior GOB rows use the fixed-size copies from the whole-surface walk.
 template <bool kToLinear>
 void walk_box(uint8_t* tiled, const Surface& s, const Box& b, uint8_t* lin, uint64_t row_pitch, uint64_t slice_pitch) {
+    // A packed subresource can copy all rows of a GOB together, keeping its tiled bytes close in memory.
+    if (b.x == 0 && b.y == 0 && b.z == 0 && b.width == s.width && b.height == s.height && b.depth == s.depth &&
+        row_pitch == uint64_t(s.width) * s.bytes_per_element && (s.depth == 1 || slice_pitch == row_pitch * s.height)) {
+        walk<kToLinear>(tiled, lin, s);
+        return;
+    }
     const Addresser at(s);
     const uint64_t x0 = uint64_t(b.x) * s.bytes_per_element, x1 = x0 + uint64_t(b.width) * s.bytes_per_element;
     for (uint32_t k = 0; k < b.depth; ++k) {
