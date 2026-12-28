@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <bitset>
 #include <cstring>
 #include <fstream>
 #include <set>
@@ -48,22 +49,28 @@ uint32_t count_colors(std::span<const uint8_t> rgba, uint32_t cap) {
         }
         return static_cast<uint32_t>(seen.size());
     }
-    std::array<uint32_t, inline_colors> seen;
-    auto end = seen.begin();
-    *end++ = previous;
+    // The usual 256-colour bound keeps a fixed lookup table at most half full.
+    // Occupancy is separate so all 32 bits of a pixel are usable as the key.
+    constexpr size_t slots = inline_colors * 2;
+    std::array<uint32_t, slots> seen;
+    std::bitset<slots> occupied;
+    const auto home = [](uint32_t color) { return size_t((color * 0x9E3779B9u) >> 23); };
+    seen[home(previous)] = previous;
+    occupied[home(previous)] = true;
+    uint32_t count = 1;
     for (size_t i = 4; i + 4 <= rgba.size(); i += 4) {
         uint32_t c;
         std::memcpy(&c, rgba.data() + i, 4);
         if (c == previous) continue;
         previous = c;
-        const auto at = std::lower_bound(seen.begin(), end, c);
-        if (at != end && *at == c) continue;
-        std::move_backward(at, end, end + 1);
-        *at = c;
-        ++end;
-        if (static_cast<size_t>(end - seen.begin()) >= cap) break;
+        size_t at = home(c);
+        while (occupied[at] && seen[at] != c) at = (at + 1) & (slots - 1);
+        if (occupied[at]) continue;
+        seen[at] = c;
+        occupied[at] = true;
+        if (++count == cap) break;
     }
-    return static_cast<uint32_t>(end - seen.begin());
+    return count;
 }
 
 std::string hash_line(uint64_t frame, uint64_t hash, uint32_t width, uint32_t height, uint32_t colors) {

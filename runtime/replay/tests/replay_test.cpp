@@ -424,6 +424,14 @@ void capture_tests() {
     std::vector<uint8_t> many(4 * 1000);
     for (size_t i = 0; i < 1000; ++i) many[i * 4] = uint8_t(i), many[i * 4 + 1] = uint8_t(i >> 8);
     check(rp::count_colors(many) == 256, "colours counted up to 256");
+    std::vector<uint8_t> colliding;
+    for (uint32_t i = 0; i < 96; ++i) {
+        // The inverse of the lookup multiplier places these colours in the last bucket.
+        const uint32_t color = ((511u << 23) + i % 48) * 0x144CBC89u;
+        for (unsigned shift = 0; shift < 32; shift += 8) colliding.push_back(uint8_t(color >> shift));
+    }
+    check(rp::count_colors(colliding) == 48 && rp::count_colors(colliding, 17) == 17,
+          "repeated colours sharing a bucket count once when probing wraps around");
     std::vector<uint8_t> wide_colors;
     for (uint32_t i = 0; i < 16000; ++i) {
         const uint32_t color = (i % 8000) * 2654435761u;
