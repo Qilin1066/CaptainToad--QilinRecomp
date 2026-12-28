@@ -10,6 +10,7 @@
 #include <array>
 #include <bit>
 #include <mutex>
+#include <new>
 #include <span>
 #include <unordered_map>
 
@@ -359,8 +360,14 @@ void MemoryPoolGetFlags(CPU& c) {
 // NVNboolean (NVNmemoryPool* virtualPool, int count, const NVNmappingRequest* requests). A request (0x28 bytes):
 // {NVNmemoryPool* physicalPool; s64 physicalOffset; s64 virtualOffset; u64 size; NVNstorageClass storageClass}; a
 // null physical pool unmaps.
+struct MappingUndo {
+    uint64_t offset;
+    decltype(MemoryPool::mappings)::node_type previous;  // Empty for a newly inserted node.
+};
+
 // Update one interval while retaining the portions of existing mappings outside it.
-void replace_mapping(MemoryPool& pool, uint64_t start, const MemoryPool::Mapping& mapping) {
+void replace_mapping(MemoryPool& pool, uint64_t start, const MemoryPool::Mapping& mapping,
+                     std::vector<MappingUndo>* undo) {
     const uint64_t end = start + mapping.size;
     auto first = pool.mappings.upper_bound(start);
     if (first != pool.mappings.begin()) {
@@ -385,11 +392,25 @@ void replace_mapping(MemoryPool& pool, uint64_t start, const MemoryPool::Mapping
         }
     }
     if (mapping.physical) replacement.emplace(start, mapping);
-    pool.mappings.erase(first, last);
-    pool.mappings.merge(replacement);
+    if (!undo) {
+        pool.mappings.erase(first, last);
+        pool.mappings.merge(replacement);
+        return;
+    }
+
+    // Journal each change before making it. The detached nodes can be restored without allocating.
+    while (first != last) {
+        undo->push_back({first->first, {}});
+        undo->back().previous = pool.mappings.extract(first++);
+    }
+    while (!replacement.empty()) {
+        const auto next = replacement.begin();
+        undo->push_back({next->first, {}});
+        pool.mappings.insert(replacement.extract(next));
+    }
 }
 
-void MemoryPoolMapVirtual(CPU& c) {
+void MemoryPoolMapVirtual(CPU& c) try {
     const uint64_t target = c.x[0], requests = c.x[2];
     const int32_t count = int32_t(c.x[1]);
     c.x[0] = 0;
@@ -414,8 +435,21 @@ void MemoryPoolMapVirtual(CPU& c) {
         }
         updates.emplace_back(start, MemoryPool::Mapping{physical, lifetime, offset, size});
     }
-    for (const auto& [start, mapping] : updates) replace_mapping(*v, start, mapping);
+    std::vector<MappingUndo> undo;
+    try {
+        for (const auto& [start, mapping] : updates)
+            replace_mapping(*v, start, mapping, updates.size() > 1 ? &undo : nullptr);
+    } catch (const std::bad_alloc&) {
+        // Rewind overlapping requests in reverse order under the same lock.
+        for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
+            if (it->previous.empty()) v->mappings.erase(it->offset);
+            else v->mappings.insert(std::move(it->previous));
+        }
+        return;
+    }
     c.x[0] = 1;
+} catch (const std::bad_alloc&) {
+    // Validation and staging of the request list have no mapping side effects.
 }
 
 // Guest memory is host memory: buffers need nothing on a flush. A flush over a texture means the CPU wrote its

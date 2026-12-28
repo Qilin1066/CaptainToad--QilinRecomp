@@ -10,6 +10,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <new>
 #include <span>
 #include <string>
 #include <thread>
@@ -24,6 +25,25 @@
 #include "nvn/gpu_addresses.hpp"
 #include "nvn/nvn.hpp"
 #include "nvn/objects.hpp"
+
+namespace {
+thread_local int fail_allocation_after = -1;
+}
+
+#if defined(__GNUC__)  // Avoid inlining malloc/free across the replacement allocation functions.
+#define QILIN_APART __attribute__((noinline))
+#else
+#define QILIN_APART
+#endif
+QILIN_APART void* operator new(size_t size) {
+    if (fail_allocation_after == 0) throw std::bad_alloc{};
+    if (fail_allocation_after > 0) --fail_allocation_after;
+    if (void* p = std::malloc(size ? size : 1)) return p;
+    throw std::bad_alloc{};
+}
+QILIN_APART void operator delete(void* p) noexcept { std::free(p); }
+QILIN_APART void operator delete(void* p, size_t) noexcept { std::free(p); }
+#undef QILIN_APART
 
 namespace {
 
@@ -498,6 +518,49 @@ void test_virtual_pool_recycled_backing() {
     check(map_page(page) && nx::nvn::gpu_host(virtual_gpu, &available) == new_memory && available == 2 * page,
           "virtual backing: adjacent refreshed pages can coalesce again");
     call("nvnMemoryPoolFinalize", {at(reservation)});
+    call("nvnMemoryPoolFinalize", {at(virtual_pool)});
+    call("nvnMemoryPoolFinalize", {at(physical.object)});
+}
+
+void test_virtual_pool_mapping_allocation_failure() {
+    constexpr uint64_t page = nx::nvn::GpuAddresses::kAlign;
+    Pool physical(8 * page);
+    Opaque virtual_pool{};
+    PoolBuilder reservation{0, physical.size, 0x200};
+    call("nvnMemoryPoolInitialize", {at(virtual_pool), at(reservation)});
+    const uint64_t gpu = call("nvnMemoryPoolGetBufferAddress", {at(virtual_pool)});
+    const uint64_t host = reinterpret_cast<uint64_t>(physical.memory.get());
+    using Request = std::array<uint64_t, 5>;
+    const Request original{at(physical.object), 0, 0, physical.size, 0};
+    const std::array<Request, 3> requests{{{at(physical.object), 5 * page, page, 3 * page, 0},
+                                            {0, 0, 2 * page, 3 * page, 0},
+                                            {at(physical.object), 0, 3 * page, 2 * page, 0}}};
+    const auto matches = [&](const std::array<int, 8>& expected) {
+        for (size_t k = 0; k < expected.size(); ++k) {
+            const uint64_t wanted = expected[k] < 0 ? 0 : host + uint64_t(expected[k]) * page;
+            if (nx::nvn::gpu_host(gpu + k * page) != wanted) return false;
+        }
+        return true;
+    };
+    bool success = false, rollback = true, caught_in_runtime = true;
+    int failures = 0;
+    for (int fail = 0; fail < 64 && !success; ++fail) {
+        call("nvnMemoryPoolMapVirtual", {at(virtual_pool), 1, at(original)});
+        fail_allocation_after = fail;
+        try {
+            success = call("nvnMemoryPoolMapVirtual", {at(virtual_pool), requests.size(), at(requests)}) == 1;
+        } catch (const std::bad_alloc&) {
+            caught_in_runtime = false;
+        }
+        fail_allocation_after = -1;
+        if (!success) {
+            ++failures;
+            rollback &= matches({0, 1, 2, 3, 4, 5, 6, 7});
+        }
+    }
+    check(failures >= 3 && caught_in_runtime, "virtual mapping batch: report allocation failure through the API");
+    check(rollback, "virtual mapping batch: allocation failure leaves every original page mapped");
+    check(success && matches({0, 5, -1, 0, 1, 5, 6, 7}), "virtual mapping batch: retry applies overlapping requests in order");
     call("nvnMemoryPoolFinalize", {at(virtual_pool)});
     call("nvnMemoryPoolFinalize", {at(physical.object)});
 }
@@ -1029,6 +1092,7 @@ void test_state_left_out() {
 
 int main() {
     test_virtual_pool_recycled_backing();
+    test_virtual_pool_mapping_allocation_failure();
     test_state_left_out();
     test_addresses();
     test_address_range();
