@@ -125,10 +125,13 @@ std::optional<int> add_player(const fs::path& data, std::string& error, int copy
         drop();
         return std::nullopt;
     }
-    if (copy_of && has_save(player_folder(data, copy_of)) &&
-        detail::copy_tree(committed_folder(player_folder(data, copy_of)), incoming / "save", true, error) != detail::Copied::ok) {
-        drop();
-        return std::nullopt;
+    if (copy_of) {
+        const fs::path source = committed_folder(player_folder(data, copy_of));
+        if (fs::is_regular_file(source / kSaveFile, ec) &&
+            detail::copy_tree(source, incoming / "save", true, error) != detail::Copied::ok) {
+            drop();
+            return std::nullopt;
+        }
     }
     if (!detail::move_folder(incoming, own_folder(data, number), error)) {
         drop();

@@ -345,6 +345,16 @@ void test_players(const fs::path& root) {
     check(fresh == 2 && !has_save(player_folder(data, 2)), "players: a new one starts empty");
     const auto copy = add_player(data, error, 1);
     check(copy == 3 && read_tree(save_folder(player_folder(data, 3))) == first, "players: or with a copy");
+    {
+        const fs::path apart = root / "players-with-save-kept-beside";
+        const fs::path source = apart / "save-backup-20261201-120000";
+        write_tree(source, first);
+        std::ofstream(apart / "save-unread.txt") << "apart=" << source.filename().string() << '\n';
+        check(committed_folder(apart) == source && !fs::exists(save_folder(apart)), "players: fallback-save fixture");
+        const auto copied = add_player(apart, error, 1);
+        check(copied == 2 && read_tree(save_folder(player_folder(apart, 2))) == first && read_tree(source) == first,
+              "players: copy the active committed save kept beside the usual folder");
+    }
     check(!add_player(data, error, 7) && !error.empty(), "players: nobody's save can't be copied");
     check(choose_player(data, 2, error) && chosen_player(data) == 2, "players: chosen");
     // Their folder is a data folder: the game's mount and commit, a backup, and no offer of an emulator's save.
