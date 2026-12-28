@@ -88,7 +88,8 @@ constexpr const char* kGetters[] = {
     "nvnTextureBuilderGetLevels", "nvnTextureBuilderGetSamples", "nvnTextureBuilderGetStride", "nvnTextureBuilderGetFlags",
     "nvnTextureBuilderGetMemoryPool", "nvnTextureBuilderGetMemoryOffset", "nvnVertexAttribStateGetFormat",
     "nvnVertexAttribStateGetStreamIndex", "nvnVertexStreamStateGetStride", "nvnVertexStreamStateGetDivisor",
-    "nvnTextureBuilderGetPackagedTextureLayout"};
+    "nvnTextureBuilderGetPackagedTextureLayout", "nvnTextureViewGetLayers", "nvnTextureViewGetLevels",
+    "nvnTextureViewGetSwizzle", "nvnTextureViewGetFormat"};
 uint64_t g_asked = 0;  // calls into the driver
 
 std::vector<nx::render::TextureId> g_made, g_gone;  // textures the renderer heard of
@@ -190,6 +191,12 @@ uint64_t guest_call(CPU& c, uint64_t fn, std::initializer_list<uint64_t> args) {
         else return b.reduction;
         return 0;
     }
+    if (n == "nvnTextureViewGetLayers") {
+        put(a[1], ld<uint32_t>(a[0]));
+        put(a[2], ld<uint32_t>(a[0] + 4));
+        return 1;
+    }
+    if (n.starts_with("nvnTextureView")) return 0;
     if (n.starts_with("nvnTextureBuilder")) {
         const auto& b = *reinterpret_cast<const TextureBuilder*>(a[0]);
         if (n.ends_with("PackagedTextureLayout")) {
@@ -830,6 +837,40 @@ void test_texture_layout_identity() {
     call("nvnMemoryPoolFinalize", {at(pool.object)});
 }
 
+void test_texture_copy_view_layers() {
+    Pool pool(1 << 16);
+    for (const uint32_t stride : {32u, 0u}) {
+        TextureBuilder builder;
+        builder.pool = at(pool.object);
+        builder.offset = stride ? 0 : 4096;
+        builder.width = 4;
+        builder.height = 2;
+        builder.depth = 3;
+        builder.target = 4;
+        builder.stride = stride;
+        Opaque texture{};
+        check(call("nvnTextureInitialize", {at(texture), at(builder)}) == 1, "texture views: create a layered texture");
+        const std::array<uint32_t, 8> view{1, 1};  // Base layer 1, one layer visible.
+        const uint32_t rgba = 0x80706050;
+        std::array<int32_t, 6> region{0, 0, 0, 1, 1, 1};
+        call("nvnTextureWriteTexels", {at(texture), at(view), at(region), at(rgba)});
+        const auto read = [&](uint64_t source_view, int32_t layer) {
+            uint32_t value = UINT32_MAX;
+            region[2] = layer;
+            call("nvnTextureReadTexels", {at(texture), source_view, at(region), at(value)});
+            return value;
+        };
+        check(read(0, 0) == 0 && read(0, 1) == rgba && read(at(view), 0) == rgba,
+              "texture views: writes target the view's base layer in either storage layout");
+        g_written.clear();
+        region[2] = 1;
+        call("nvnTextureWriteTexels", {at(texture), at(view), at(region), at(rgba)});
+        check(g_written.empty() && read(at(view), 1) == UINT32_MAX && read(0, 2) == 0,
+              "texture views: a region cannot cross the view into a neighboring layer");
+    }
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+}
+
 void test_texture_pool_bounds() {
     Pool pool(1 << 16);
     TextureBuilder builder;
@@ -1106,6 +1147,7 @@ int main() {
     test_texture_pool_replacement();
     test_texture_pool_flush();
     test_texture_layout_identity();
+    test_texture_copy_view_layers();
     test_texture_pool_bounds();
     test_lists();
     test_counters();

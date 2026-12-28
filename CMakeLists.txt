@@ -582,6 +582,7 @@ if(TOAD_CORE)
             runtime/src/nvn/nvn_texture_layout.cpp runtime/src/nvn/nvn_queue.cpp runtime/src/nvn/nvn_draw.cpp)
         target_include_directories(toad_nvn_test PRIVATE runtime/src runtime/include runtime/render/include
             runtime/gpu/include runtime/pacing/include)
+        target_compile_definitions(toad_nvn_test PRIVATE TOAD_GPU=1)
         target_link_libraries(toad_nvn_test PRIVATE Threads::Threads toad_gpu qilin_rt qilin_warnings)
         add_test(NAME toad_nvn_test COMMAND toad_nvn_test)
     endif()

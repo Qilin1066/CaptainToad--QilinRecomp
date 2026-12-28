@@ -854,13 +854,18 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
     if (uint32_t(r[0]) % fb.width || uint32_t(r[1]) % fb.height) return false;  // compressed: whole blocks only
     const uint32_t level = view.base_level;
     if (level >= t->layout.levels) return false;
+    const uint32_t target = t->layout.target;
+    const bool is3d = target == 2;
+    const uint32_t slices = uint32_t(r[5]);
+    const uint64_t relative_slice = uint32_t(r[2]);
+    const uint64_t first_slice = relative_slice + (is3d ? 0 : view.base_layer);
+    if (!is3d && view.layers && relative_slice + slices > view.layers) return false;
     const uint32_t ew = (uint32_t(r[3]) + fb.width - 1) / fb.width, eh = (uint32_t(r[4]) + fb.height - 1) / fb.height;
     const uint64_t row = uint64_t(ew) * fb.bytes;
     const uint64_t row_pitch = row_stride ? row_stride : row;
     if (!row || row > SIZE_MAX || row_pitch < row || eh - 1 > (SIZE_MAX - row) / row_pitch) return false;
     const uint64_t image_bytes = row_pitch * (eh - 1) + row;
     uint64_t slice_pitch = image_stride;
-    const uint32_t slices = uint32_t(r[5]);
     if (slices > 1) {
         if (!slice_pitch) {
             if (eh > SIZE_MAX / row_pitch) return false;
@@ -874,16 +879,16 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
         const uint64_t rows = (uint64_t(t->layout.height) + fb.height - 1) / fb.height;
         const uint64_t cols = (uint64_t(t->layout.width) + fb.width - 1) / fb.width;
         const uint32_t ex = uint32_t(r[0]) / fb.width, ey = uint32_t(r[1]) / fb.height;
-        if (level || uint64_t(ex) + ew > cols || uint64_t(ey) + eh > rows ||
-            uint64_t(r[2]) + slices > t->layout.depth) return false;
+        if (level || uint64_t(ex) + ew > cols || uint64_t(ey) + eh > rows || first_slice + slices > t->layout.depth)
+            return false;
         const uint64_t col = uint64_t(ex) * fb.bytes;
         const uint64_t stride = t->layout.stride;
         if (col > stride || row > stride - col || col + row > t->backed_size) return false;
-        const uint64_t last_row = (uint64_t(r[2]) + slices - 1) * rows + ey + eh - 1;
+        const uint64_t last_row = (first_slice + slices - 1) * rows + ey + eh - 1;
         if (last_row > (t->backed_size - col - row) / stride) return false;
         for (uint32_t z = 0; z < slices; z++)
             for (uint32_t y = 0; y < eh; y++) {
-                const uint64_t at = ((uint64_t(r[2]) + z) * rows + ey + y) * stride + col;
+                const uint64_t at = ((first_slice + z) * rows + ey + y) * stride + col;
                 uint8_t* l = lin + z * slice_pitch + y * row_pitch;
                 if (write) std::memcpy(mem + at, l, row);
                 else std::memcpy(l, mem + at, row);
@@ -892,8 +897,6 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
     }
 #if TOAD_GPU
     // The texture's layout as the renderer reads it (render/src/texture_data.cpp).
-    const uint32_t target = t->layout.target;
-    const bool is3d = target == 2;
     const bool arrayed = target == 3 || target == 4 || target == 8 || target == 9;
     gpu::TextureDesc d;
     d.width = t->layout.width, d.height = t->layout.height;
@@ -907,7 +910,7 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
     const gpu::LevelLayout& l = layout.levels[level];
     const gpu::Box box{uint32_t(r[0]) / fb.width, uint32_t(r[1]) / fb.height, is3d ? uint32_t(r[2]) : 0, ew, eh,
                        is3d ? uint32_t(r[5]) : 1};
-    const uint64_t first_layer = is3d ? 0 : uint64_t(view.base_layer) + uint32_t(r[2]);
+    const uint64_t first_layer = is3d ? 0 : first_slice;
     const uint32_t layers = is3d ? 1 : slices;
     if (first_layer + layers > layout.layers) return false;
     for (uint32_t k = 0; k < layers; k++) {
