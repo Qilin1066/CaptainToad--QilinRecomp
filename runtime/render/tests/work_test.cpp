@@ -788,6 +788,56 @@ int main() {
         destroy_texture(interrupted);
         finish();
     }
+    {
+        // Force the uniform sets for this fresh store to use frame-local pools.
+        auto& limit = display.gpu().properties.limits.maxDescriptorSetUniformBuffersDynamic;
+        const uint32_t original_limit = std::exchange(limit, 0);
+        const std::vector<Command> draw{on_a, clear, use_flat, quad};
+        static PFN_vkResetDescriptorPool real_reset = nullptr;
+        static PFN_vkDestroyDescriptorPool real_destroy = nullptr;
+        static VkDescriptorPool failed_pool = VK_NULL_HANDLE;
+        static VkResult injected = VK_SUCCESS;
+        static unsigned resets = 0, failed_pool_destroys = 0;
+        real_reset = std::exchange(vkResetDescriptorPool, +[](VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags) {
+            ++resets;
+            if (injected != VK_SUCCESS) {
+                failed_pool = pool;
+                return std::exchange(injected, VK_SUCCESS);
+            }
+            return real_reset(device, pool, flags);
+        });
+        real_destroy = std::exchange(vkDestroyDescriptorPool,
+            +[](VkDevice device, VkDescriptorPool pool, const VkAllocationCallbacks* callbacks) {
+                if (pool && pool == failed_pool) ++failed_pool_destroys;
+                real_destroy(device, pool, callbacks);
+            });
+        injected = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        replayed(draw);
+        same("descriptor pool out of memory", "failed pool discarded", failed_pool_destroys, 1);
+        resets = 0;
+        for (int i = 0; i < 3; ++i) replayed(draw);
+        expect(resets >= 3, "descriptor pool out of memory", "subsequent frames reset their pools", resets, 3);
+        limit = original_limit;
+
+        injected = VK_ERROR_DEVICE_LOST;
+        const bool was = qilin::host::throw_lost(true);
+        bool lost = false;
+        try {
+            replayed(draw);
+        } catch (const qilin::host::DeviceLost& error) {
+            lost = error.result == VK_ERROR_DEVICE_LOST && std::string_view(error.call) == "vkResetDescriptorPool";
+        }
+        qilin::host::throw_lost(was);
+        same("descriptor pool device loss", "reset reports the loss", lost, true);
+        const auto before_detach = resets;
+        detach(true);
+        same("descriptor pool device loss", "no resets during lost-device cleanup", resets, before_detach);
+        vkResetDescriptorPool = real_reset;
+        vkDestroyDescriptorPool = real_destroy;
+        display.renew_device();
+        attach(display);
+        replayed(draw);
+    }
     detach();
     if (failures) return 1;
     std::puts("work_test: all passed");

@@ -758,8 +758,23 @@ void Replayer::reap(Frame& f) {
         f.chunks.pop_back();
     }
     f.chunk = 0, f.chunk_used = 0, f.card_used = 0;
-    if (f.pool_used)
-        for (size_t k = 0; k <= f.pool && k < f.pools.size(); ++k) vkResetDescriptorPool(gpu_.device, f.pools[k], 0);
+    if (!lost_ && f.pool_used) {
+        // These sets are private to the completed slot. A pool short of memory
+        // can be destroyed and replaced when the slot next allocates a set.
+        const size_t used = std::min(f.pool + 1, f.pools.size());
+        bool discarded = false;
+        for (size_t k = 0; k < used; ++k) {
+            VkDescriptorPool& pool = f.pools[k];
+            const VkResult result = vkResetDescriptorPool(gpu_.device, pool, 0);
+            if (qilin::host::out_of_memory(result)) {
+                vkDestroyDescriptorPool(gpu_.device, std::exchange(pool, VK_NULL_HANDLE), nullptr);
+                discarded = true;
+            } else {
+                check(result, "vkResetDescriptorPool");
+            }
+        }
+        if (discarded) std::erase(f.pools, VK_NULL_HANDLE);
+    }
     f.pool = 0, f.pool_used = false;
     for (VkDescriptorPool dp : f.retired_pools) vkDestroyDescriptorPool(gpu_.device, dp, nullptr);
     f.retired_pools.clear();
