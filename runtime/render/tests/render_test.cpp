@@ -1010,15 +1010,18 @@ int main() {
         });
         run({CopyTexture{src, dst, 0, 0, {0, 0, 4, 4}, {0, 0, 4, 4}},
              CopyTexture{src, dst, 0, 0, {4, 4, 4, 4}, {8, 4, 4, 4}},  // clips to both mip edges
+             CopyTexture{src, dst, 0, 0, {4, 4, 4, 4}, {8, 4, 2, 2}},  // different requests, equal clipped sizes
              CopyTexture{src, dst, 0, 0, {1, 0, 4, 4}, {4, 0, 4, 4}},  // source offset inside a block
              CopyTexture{src, dst, 0, 0, {0, 0, 4, 4}, {4, 1, 4, 4}},  // destination offset inside a block
              CopyTexture{src, dst, 0, 0, {4, 4, 2, 2}, {4, 4, 2, 2}},  // destination width ends inside the mip
              CopyTexture{src, dst, 0, 0, {0, 0, 4, 2}, {4, 4, 4, 2}}});  // source height ends inside the mip
         finish();
         vkCmdCopyImage = copy;
-        expect(regions.size() == 2 && regions[0].extent.width == 4 && regions[0].extent.height == 4 &&
-                   regions[1].srcOffset.x == 4 && regions[1].dstOffset.x == 8 &&
-                   regions[1].extent.width == 2 && regions[1].extent.height == 2,
+        const auto edge_copy = [](const VkImageCopy& region) {
+            return region.srcOffset.x == 4 && region.dstOffset.x == 8 && region.extent.width == 2 && region.extent.height == 2;
+        };
+        expect(regions.size() == 3 && regions[0].extent.width == 4 && regions[0].extent.height == 4 &&
+                   edge_copy(regions[1]) && edge_copy(regions[2]),
                "copy: native BC permits full and edge blocks and drops interior partial blocks");
         destroy_texture(src), destroy_texture(dst);
     }
@@ -1044,7 +1047,7 @@ int main() {
             SetRenderTargets first{{msaa}, 0, {}}, second = first;
             first.views[0].layer = 1;
             second.views[0].layer = 2;
-            const CopyTexture resolve{msaa, volume, 0, 0, {0, 0, 8, 8}, {0, 0, 8, 8}, 1, 2, 1, 2};
+            const CopyTexture resolve{msaa, volume, 0, 0, {0, 0, 12, 8}, {0, 0, 8, 8}, 1, 2, 1, 2};
             run({SetScissor{whole()}, first, ClearColor{0, {1, 0, 0, 1}, 0xF},
                  second, ClearColor{0, {0, 1, 0, 1}, 0xF}, resolve,
                  CopyTexture{volume, kWindow, 0, 0, {0, 0, 8, 8}, {0, 0, 8, 8}, 1, 1},
@@ -1055,7 +1058,7 @@ int main() {
             finish();
             const auto img = display.read_back();
             expect(is(img, 7, 7, 255, 0, 0) && is(img, 15, 7, 0, 255, 0) && is(img, 23, 7, 0, 0, 0),
-                   "resolve: each selected multisampled layer reaches its own 3D slice");
+                   "resolve: matching clipped rectangles transfer each multisampled layer to its own 3D slice");
             destroy_texture(msaa), destroy_texture(volume);
         }
     }

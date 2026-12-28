@@ -2703,12 +2703,15 @@ void Replayer::copy(const CopyTexture& c) {
     };
     on_upscaled(c.src, sl, sx, sy, sw, sh);
     on_upscaled(c.dst, dl, dx, dy, dw, dh);
-    const bool same_size = sw == dw && sh == dh;
+    const bool requested_same_size = sw == dw && sh == dh;
     const uint32_t src_width = std::max(si.width >> sl, 1u), src_height = std::max(si.height >> sl, 1u);
     const uint32_t dst_width = std::max(di.width >> dl, 1u), dst_height = std::max(di.height >> dl, 1u);
     if (!clip(sx, sy, sw, sh, src_width, src_height) ||
         !clip(dx, dy, dw, dh, dst_width, dst_height))
         return;
+    // Equal-size requests keep their copy extent even if one side clips first.
+    // Different requests need no scaling if their clipped rectangles now match.
+    const bool same_size = requested_same_size || (sw == dw && sh == dh);
     // The z ranges: layers of an array image, slices of a 3D one (at the level), as many as both have.
     const auto z_extent = [](const GpuImage& g, uint32_t level) {
         return g.type == VK_IMAGE_TYPE_3D ? std::max(g.depth >> level, 1u) : g.layers;
