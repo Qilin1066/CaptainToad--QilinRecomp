@@ -95,6 +95,8 @@ uint64_t g_asked = 0;  // calls into the driver
 std::vector<nx::render::TextureId> g_made, g_gone;  // textures the renderer heard of
 std::vector<nx::render::TextureId> g_written;
 std::vector<nx::render::TextureCreation> g_rebound;
+std::vector<std::pair<uint64_t, uint64_t>> g_leaving;
+size_t g_finished_tickets = 0;
 bool g_refuse_texture_batch = false;
 std::vector<nx::render::Command> g_drawn;           // the commands submitted, in order
 
@@ -263,6 +265,7 @@ void replace_texture_backings(std::span<const TextureCreation> textures) {
     if (!textures.empty() && g_refuse_texture_batch) throw std::bad_alloc{};
     g_rebound.insert(g_rebound.end(), textures.begin(), textures.end());
 }
+void memory_leaving(uint64_t address, uint64_t size) { g_leaving.emplace_back(address, size); }
 void destroy_texture(TextureId id) { g_gone.push_back(id); }
 void texture_written(TextureId id) { g_written.push_back(id); }
 void register_texture(uint64_t, uint32_t, TextureId, const TextureView&) {}
@@ -282,7 +285,7 @@ void present(TextureId, uint64_t, Rect) {}
 void flipped(uint64_t) {}
 void finish() {}
 uint64_t fence() { return 0; }
-void finish_to(uint64_t) {}
+void finish_to(uint64_t) { ++g_finished_tickets; }
 }  // namespace render
 #if TOAD_REPLAY
 namespace replay {
@@ -1000,8 +1003,8 @@ void test_texture_copy_tracks_virtual_backing() {
     check(nx::nvn::render_texture(at(alias)) == image, "virtual texels: both views use the same renderer image");
     uint64_t active = at(texture);
     const std::array<int32_t, 6> region{0, 0, 0, 1, 1, 1};
-    const auto map = [&](uint64_t backing) {
-        const std::array<uint64_t, 5> request{backing, 0, 0, page, 0};
+    const auto map = [&](uint64_t backing, uint64_t offset = 0) {
+        const std::array<uint64_t, 5> request{backing, 0, offset, page, 0};
         return call("nvnMemoryPoolMapVirtual", {at(virtual_pool), 1, at(request)}) == 1;
     };
     const auto read = [&] {
@@ -1050,10 +1053,23 @@ void test_texture_copy_tracks_virtual_backing() {
     write(55);
     check(nx::nvn::ld<uint32_t>(b) == 44, "virtual texels: unmapping suppresses CPU writes");
     check(map(at(second.object)), "virtual texels: restore a mapping");
+    check(map(at(first.object), page), "virtual texels: use a different physical pool for the neighboring texture");
+    g_rebound.clear();
+    g_leaving.clear();
+    const size_t finished = g_finished_tickets;
     second.make();
     check(read() == UINT32_MAX, "virtual texels: replacing the physical pool invalidates unrefreshed mappings");
-    call("nvnMemoryPoolFinalize", {at(virtual_pool)});
+    check(g_rebound.size() == 2 && std::ranges::all_of(g_rebound, [](const auto& update) {
+              return update.desc.memory == nullptr && update.desc.storage_size == 0;
+          }), "virtual texels: replacing a physical pool removes only its backing from the renderer");
+    check(g_leaving == std::vector<std::pair<uint64_t, uint64_t>>{{b, page}} && g_finished_tickets == finished + 1,
+          "virtual texels: retiring backing drains prefetch reads and queued renderer work");
+    check(map(at(second.object)), "virtual texels: explicitly map the new physical pool");
+    g_rebound.clear();
     call("nvnMemoryPoolFinalize", {at(second.object)});
+    check(g_rebound.size() == 2 && read() == UINT32_MAX,
+          "virtual texels: finalizing a physical pool also withdraws renderer backing");
+    call("nvnMemoryPoolFinalize", {at(virtual_pool)});
     call("nvnMemoryPoolFinalize", {at(first.object)});
 }
 

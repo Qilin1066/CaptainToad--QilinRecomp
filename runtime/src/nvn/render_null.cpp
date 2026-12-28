@@ -13,6 +13,7 @@ std::atomic<uint64_t> g_presented{0};
 
 void create_texture(TextureId, const TextureDesc&) {}
 void replace_texture_backings(std::span<const TextureCreation>) {}
+void memory_leaving(uint64_t, uint64_t) {}
 void destroy_texture(TextureId) {}
 void texture_written(TextureId) {}
 void create_program(ProgramId, std::span<const ShaderStage>) {}

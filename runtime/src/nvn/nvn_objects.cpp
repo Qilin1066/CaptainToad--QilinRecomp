@@ -11,6 +11,7 @@
 #include <bit>
 #include <mutex>
 #include <new>
+#include <set>
 #include <span>
 #include <unordered_map>
 
@@ -39,6 +40,8 @@ std::unordered_map<uint64_t, std::vector<PoolTexture>>& textures_by_pool() {
     static std::unordered_map<uint64_t, std::vector<PoolTexture>> map;
     return map;
 }
+// Only virtual-pool textures can depend on another pool's lifetime. Access under objects_lock.
+std::set<uint64_t> virtual_pool_textures;
 }  // namespace
 
 const std::vector<PoolTexture>* pool_textures(uint64_t pool) {
@@ -48,13 +51,17 @@ const std::vector<PoolTexture>* pool_textures(uint64_t pool) {
 
 void objects_replaced(uint64_t guest, const Object* old, const Object* now) {
     if (const auto* t = as<Texture>(old)) {
+        if (t->virtual_pool) virtual_pool_textures.erase(guest);
         const auto it = textures_by_pool().find(t->pool);
         if (it != textures_by_pool().end()) {
             std::erase_if(it->second, [&](const PoolTexture& p) { return p.guest == guest; });
             if (it->second.empty()) textures_by_pool().erase(it);
         }
     }
-    if (const auto* t = as<Texture>(now)) textures_by_pool()[t->pool].push_back({guest, t->render, t->offset, t->layout.used_size});
+    if (const auto* t = as<Texture>(now)) {
+        textures_by_pool()[t->pool].push_back({guest, t->render, t->offset, t->layout.used_size});
+        if (t->virtual_pool) virtual_pool_textures.insert(guest);
+    }
 }
 
 namespace {
@@ -265,6 +272,7 @@ namespace {
 // ---- memory pools -----------------------------------------------------------------------------------------------
 
 const uint8_t* resolve_gpu(uint64_t gpu) { return reinterpret_cast<const uint8_t*>(gpu_host(gpu)); }
+void retire_virtual_backings(const MemoryPool& physical);
 
 // The texture registration lock is held until the old pool is removed or replaced.
 void retire_pool_textures(uint64_t pool) {
@@ -314,10 +322,12 @@ void MemoryPoolInitialize(CPU& c) {  // NVNboolean (NVNmemoryPool*, const NVNmem
     MemoryPool* pool = nullptr;
     {
         const std::lock_guard texture_lock(g_texture_keys_lock);
+        const auto* old = get<MemoryPool>(guest);
+        if (old) retire_virtual_backings(*old);
         // Reinitialization retires the old textures before new ones can see the replacement pool.
         retire_pool_textures(guest);
         std::lock_guard lk(g_gpu_lock);
-        if (const auto* old = get<MemoryPool>(guest)) {
+        if (old) {
             forget_command_memory(old->gpu, old->size);
             leave_addresses(*old);
         }
@@ -336,8 +346,10 @@ void MemoryPoolInitialize(CPU& c) {  // NVNboolean (NVNmemoryPool*, const NVNmem
 
 void MemoryPoolFinalize(CPU& c) {
     const std::lock_guard texture_lock(g_texture_keys_lock);
+    const auto* p = get<MemoryPool>(c.x[0]);
+    if (p) retire_virtual_backings(*p);
     retire_pool_textures(c.x[0]);
-    if (auto* p = get<MemoryPool>(c.x[0])) {
+    if (p) {
         forget_command_memory(p->gpu, p->size);  // (first: its range may be another pool's right after)
         std::lock_guard lk(g_gpu_lock);
         leave_addresses(*p);
@@ -771,6 +783,35 @@ void refresh_virtual_textures(uint64_t guest, const MemoryPool& pool) {
     }
 }
 
+void retire_virtual_backings(const MemoryPool& physical) {
+    if (!physical.memory) return;
+    std::vector<render::TextureCreation> images;
+    {
+        const std::unique_lock lock(objects_lock());
+        std::vector<Texture*> affected;
+        for (uint64_t id : virtual_pool_textures) {
+            auto* t = find_texture(id);
+            if (!t || t->backing_lifetime != physical.lifetime) continue;
+            affected.push_back(t);
+            if (id == t->render || t->window) {
+                const auto* virtual_pool = find_pool(t->pool);
+                auto desc = texture_desc(*t, virtual_pool ? virtual_pool->flags : 0);
+                desc.memory = nullptr;
+                desc.storage_size = 0;
+                images.push_back({id, desc});
+            }
+        }
+        render::replace_texture_backings(images);
+        for (auto* t : affected) t->memory = t->backed_size = t->backing_lifetime = 0;
+    }
+    if (!images.empty()) {
+        // The game can reuse the old physical bytes after retirement. Finish both prefetch reads
+        // and queued work that still names the old host pointer before returning to it.
+        render::memory_leaving(physical.memory, physical.size);
+        render::finish_to(render::fence());
+    }
+}
+
 bool bind_texture_memory(Texture& t) {
     if (!t.pool) return true;
     std::shared_lock lk(objects_lock());
@@ -785,6 +826,7 @@ bool bind_texture_memory(Texture& t) {
         return false;
     }
     t.gpu = p->gpu + t.offset;
+    t.virtual_pool = !p->memory;
     t.memory = texture_memory(*p, t, t.backed_size, &t.backing_lifetime);
     return true;
 }

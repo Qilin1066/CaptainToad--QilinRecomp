@@ -185,6 +185,7 @@ struct Texture : Object {
     uint64_t memory = 0, gpu = 0;
     uint64_t backed_size = 0;  // Contiguous host storage, capped to the texture's allocation size.
     uint64_t backing_lifetime = 0;
+    bool virtual_pool = false;
     bool window = false;
     std::array<uint8_t, 4> swizzle{2, 3, 4, 5};  // what a view that sets none reads each channel as (NVNtextureSwizzle)
     uint64_t render = 0;  // the renderer's texture: its own id, or another's over the same memory and shape
