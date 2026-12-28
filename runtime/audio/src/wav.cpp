@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
@@ -21,6 +22,11 @@ namespace {
 constexpr uint64_t kHeaderBytes = 44;
 constexpr uint64_t kMaxData = UINT32_MAX - (kHeaderBytes - 8);
 
+bool valid_pcm16_format(unsigned rate, int channels) {
+    // The PCM block size is 16-bit and the byte rate is 32-bit in the WAV header.
+    return channels > 0 && channels <= UINT16_MAX / 2 && rate && rate <= UINT32_MAX / (uint32_t(channels) * 2);
+}
+
 void put16(uint8_t* p, uint32_t v) {
     p[0] = uint8_t(v);
     p[1] = uint8_t(v >> 8);
@@ -33,9 +39,7 @@ void put32(uint8_t* p, uint32_t v) {
 }  // namespace
 
 bool WavWriter::open(const std::filesystem::path& path, unsigned rate, int channels) {
-    if (!rate || channels < 1 || channels > UINT16_MAX / 2) return false;
-    const auto block = static_cast<uint32_t>(channels) * 2;
-    if (rate > UINT32_MAX / block) return false;
+    if (!valid_pcm16_format(rate, channels)) return false;
     if (!qilin::rt::valid_file_path(path)) return false;
     std::error_code ec;
     auto destination = std::filesystem::absolute(path, ec);
@@ -205,13 +209,17 @@ WavRecorder::~WavRecorder() { finish(); }
 
 bool WavRecorder::start(std::filesystem::path path, unsigned rate, int channels, double queue_seconds) {
     State& s = *s_;
-    if (s.thread.joinable() || !rate || channels < 1 || !(queue_seconds > 0) || queue_seconds > 600) return false;
-    const auto capacity = std::max<size_t>(1, size_t(queue_seconds * rate));
+    if (s.thread.joinable() || !valid_pcm16_format(rate, channels) || !(queue_seconds > 0) || queue_seconds > 600)
+        return false;
+    const auto channel_count = size_t(channels);
+    const double queue_frames = std::max(1.0, std::floor(queue_seconds * rate));
+    if (queue_frames > static_cast<double>(s.ring.max_size() / channel_count)) return false;
+    const auto capacity = size_t(queue_frames);
     try {
-        s.ring.resize(capacity * size_t(channels));
+        s.ring.resize(capacity * channel_count);
         s.path = std::move(path);
         s.capacity = capacity, s.head = s.queued = 0, s.gap = s.left_out = 0;
-        s.rate = rate, s.channels = size_t(channels);
+        s.rate = rate, s.channels = channel_count;
         s.ending = s.failed = false, s.complete = true, s.started = true;
         s.thread = std::thread([&s] { s.run(); });
     } catch (const std::bad_alloc&) {

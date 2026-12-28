@@ -53,8 +53,8 @@ public:
     WavRecorder(const WavRecorder&) = delete;
     WavRecorder& operator=(const WavRecorder&) = delete;
 
-    // The file is created by the writer's thread. `queue_seconds`: the sound the queue holds. False with no thread or
-    // memory to be had, or while one is running.
+    // The file is created by the writer's thread. `queue_seconds`: the sound the queue holds. Invalid WAV formats and
+    // queue sizes are rejected before starting a thread. Also false if there is no memory or thread, or one is running.
     bool start(std::filesystem::path path, unsigned rate, int channels, double queue_seconds = 20);
     bool running() const;
     // One thread at a time. With `wait` (a replay that runs faster than time) a full queue is waited for instead.

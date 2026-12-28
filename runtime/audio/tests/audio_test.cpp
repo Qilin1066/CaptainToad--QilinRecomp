@@ -1472,6 +1472,26 @@ void test_wav_recorder() {
         for (int n = 0; n < 50; n++) r.push(frame.data(), 240, true);
         CHECK(!r.finish(), "nothing written");
     }
+    {   // Invalid capture formats never replace the result of a recording.
+        WavRecorder r(say);
+        const std::vector<int16_t> previous{11, -12};
+        CHECK(r.start(path, 48000, 1, 0.01), "start a valid recording before an invalid request");
+        r.push(previous.data(), previous.size(), true);
+        CHECK(r.finish() && samples() == previous, "the first recording is complete");
+
+        const auto reject = [&](unsigned rate, int channels, const char* reason) {
+            CHECK(!r.start(path, rate, channels, 1e-9), "%s", reason);
+            CHECK(r.finish() && !r.running() && r.left_out() == 0 && samples() == previous,
+                  "the rejected format preserves the previous recording and its status");
+        };
+        reject(48000, 32768, "the recorder rejects a block size that cannot fit the WAV header");
+        reject(UINT32_MAX, 2, "the recorder rejects a byte rate that cannot fit the WAV header");
+
+        const std::vector<int16_t> replacement{25, -25};
+        CHECK(r.start(path, 44100, 2, 0.01), "the recorder can start again with a valid format");
+        r.push(replacement.data(), 1, true);
+        CHECK(r.finish() && samples() == replacement, "the next valid recording replaces the earlier one");
+    }
     std::filesystem::remove(path);
 }
 
