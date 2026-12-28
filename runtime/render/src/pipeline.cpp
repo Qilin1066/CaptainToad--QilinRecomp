@@ -204,6 +204,7 @@ void Replayer::draw_progress(GpuImage& img) {
     r.imageExtent = {w, h, 1};
     barrier(img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);  // after the picture's copy into it (a write after a write)
     vkCmdCopyBufferToImage(cur_->cmd, sl.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    img.changed_levels |= 1u;
 }
 
 // ---- samplers and views -----------------------------------------------------------------------------------------

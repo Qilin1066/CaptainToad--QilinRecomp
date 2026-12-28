@@ -758,8 +758,10 @@ Texture* Replayer::feedback_copy(TextureId id) {
     // others' picture, and copied all of them at every step.
     const uint32_t changed = made || copy.copied_from != src.serial ? ~0u : src.changed_levels;
     copy.copied_from = src.serial, src.changed_levels = 0;
-    copy_levels(src, dst, changed);
-    ++stats_[kCopies];
+    if (changed) {
+        copy_levels(src, dst, changed);
+        ++stats_[kCopies];
+    }
     return &copy;
 }
 
@@ -1095,7 +1097,7 @@ void Replayer::draw_put_off() {
 // Textures made, uploaded and in the layout the draw reads them in: outside a pass, so this may end the begun one.
 void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
     if (owed_) [[unlikely]] settle();
-    split_ = 0;
+    split_targets_ = 0;
     TextureId copied[9]{};  // this draw's targets copied (each once a draw)
     uint32_t ncopied = 0;
     bool depth_in_place = false;
@@ -1143,7 +1145,8 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
                 TexUse of_level = u;
                 of_level.entry = nullptr, of_level.view = *view;
                 if (const VkImageView handle = sample_view(*use(u.id), of_level)) {
-                    split_ = u.id;
+                    const auto slot = std::ranges::find(targets_.colors, u.id) - targets_.colors.begin();
+                    split_targets_ |= 1u << slot;
                     u.view_handle = handle;
                     u.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                     continue;
@@ -1200,8 +1203,9 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
         u.view_handle = sample_view(*t, u);
         if (u.view_handle) {
             if (u.storage && (u.flags & nx::gpu::kImageStore)) {
-                note_target_write(*t);
-                if (!u.view.base_level) mark_written(u.id, *t);
+                const uint32_t level = std::min(u.view.base_level, t->gpu.levels - 1);
+                note_target_write(*t, level);
+                if (!level) mark_written(u.id, *t);
                 stores_pending_ = true;
             } else if (t->drawn && !t->desc.window) {
                 t->recovery_read_present = presents_seen_ + 1;
@@ -2067,10 +2071,10 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     };
     const auto start_draw = [&] {
         start_pass();
-        if (!pass_recovery_pending_ || dv.discard) return;
+        if (!pass_write_pending_ || dv.discard) return;
         // A stand-in pipeline may have a different baked color mask. Treat all its color attachments conservatively.
         const uint32_t colors = dyn_.caps().blend || own() ? found->color_writes : 0xFF;
-        const bool depth_write = (pass_recovery_pending_ & kDepthWritten) && depth && writes_depth_stencil();
+        const bool depth_write = (pass_write_pending_ & kDepthWritten) && depth && writes_depth_stencil();
         note_attachment_writes(colors | (depth_write ? kDepthWritten : 0));
     };
     if (!indices && convert == Convert::none) {
@@ -2167,7 +2171,7 @@ void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) 
     const HostFormat format = host_format(at.nvn_format);
     const Numeric numeric = at.format == format.vk ? format.numeric : Numeric::float_;
     barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
-    note_target_write(*t);
+    note_target_write(*t, at.level);
     if (!at.level && !at.layer) mark_written(targets_.colors[index], *t);
     trace_event("masked clear", targets_.colors[index]);
     draw_clear(at.view, at.format, img.samples, numeric, {at.width, at.height}, rect, rgba, mask);
@@ -2189,7 +2193,7 @@ void Replayer::masked_stencil_clear(uint32_t value, uint32_t mask) {
         pipeline = clear_pipeline_for(gpu_, clear_layout_, clear_vs_, clear_fs_[0], format, kStencilClear, t->gpu.samples, store_->cache());
     if (!pipeline) return;
     barrier(t->gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
-    note_target_write(*t);
+    note_target_write(*t, at.level);
     auto stencil = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
     stencil.imageView = at.view;
     stencil.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
@@ -2286,7 +2290,7 @@ void Replayer::clear_texture(const ClearTexture& c) {
     const bool whole = x0 == 0 && y0 == 0 && x1 == lw && y1 == lh && (c.mask & 0xF) == 0xF;
     const auto wrote = [&] {
         ++stats_[kClears];
-        note_target_write(*t);
+        note_target_write(*t, c.level);
         if (!c.level && !c.layer) mark_written(c.texture, *t);
         trace_event("clear texture", c.texture);
     };

@@ -616,7 +616,7 @@ private:
     void submit_frame(uint64_t ticket);
     void mark_written(TextureId id, Texture& t);  // a CPU-visible texture to copy back at the frame's end
     void copy_back_targets();
-    void note_target_write(Texture& t);
+    void note_target_write(Texture& t, uint32_t level);
     void note_attachment_writes(uint32_t mask);
     void copy_recovery_target(TextureId presented);
     void complete_recovery_copy(Frame& f);
@@ -908,7 +908,8 @@ private:
     bool pass_open_ = false, pass_begun_ = false;
     bool pass_left_ = false;         // begun, and other targets are set since: pass_targets_ are the pass's
     SetRenderTargets pass_targets_;
-    uint32_t pass_recovery_pending_ = 0;  // non-window attachments whose first write has not been recorded
+    uint32_t pass_write_pending_ = 0;  // attachments whose first write has not been recorded
+    std::array<uint32_t, 9> pass_write_levels_{};  // actual mip attached at each slot
     uint32_t pass_base_readback_ = 0;     // CPU-visible colour attachments bound at base mip and layer
     uint32_t pass_kept_ = 0;         // what it leaves alone and so neither loads nor stores (used_ahead()'s bits)
     bool pass_depth_read_ = false;   // its depth target is only read, by the depth test and by shaders
@@ -987,11 +988,13 @@ private:
     // One of several levels, and the sampler reaches another one: those stay readable while one is drawn into. The view to
     // read; the pass that begins next, or the one begun, has the target so (0: none).
     std::optional<TextureView> other_levels(const TexUse& u, const Program* p);
-    TextureId split_ = 0;
-    struct SplitPass {
-        VkImage image = VK_NULL_HANDLE;  // (null: none)
+    uint32_t split_targets_ = 0;  // colour slots whose other mips are sampled by the draw
+    struct SplitMip {
+        VkImage image = VK_NULL_HANDLE;
         uint32_t level = 0;
-    } pass_split_;
+    };
+    std::array<SplitMip, 8> pass_splits_{};
+    size_t pass_split_count_ = 0;
     void split_levels(GpuImage& img, uint32_t level);
     void join_levels();
     std::vector<TextureId> watch_;  // TOAD_RENDER_WATCH

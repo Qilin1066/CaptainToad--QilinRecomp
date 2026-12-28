@@ -1073,8 +1073,11 @@ VkImageView Replayer::image_view(const VkImageViewCreateInfo& info) {
 }
 
 void Replayer::copy_levels(GpuImage& from, GpuImage& to, uint32_t levels) {
+    const uint32_t all_levels = uint32_t((uint64_t{1} << from.levels) - 1);
+    levels &= all_levels;
+    if (!levels) return;
     queue_barrier(from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    queue_barrier(to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true, (~uint64_t{levels} & ((uint64_t{1} << from.levels) - 1)) == 0);
+    queue_barrier(to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true, levels == all_levels);
     flush_barriers();
     // A uint32_t image extent has at most 32 mip levels.
     std::array<VkImageCopy, std::numeric_limits<uint32_t>::digits> regions;
@@ -1086,9 +1089,9 @@ void Replayer::copy_levels(GpuImage& from, GpuImage& to, uint32_t levels) {
         r.srcSubresource = r.dstSubresource = {from.aspect, l, 0, from.layers};
         r.extent = {std::max(from.width >> l, 1u), std::max(from.height >> l, 1u), std::max(from.depth >> l, 1u)};
     }
-    if (count)
-        vkCmdCopyImage(cur_->cmd, from.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.image,
-                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions.data());
+    vkCmdCopyImage(cur_->cmd, from.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.image,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions.data());
+    to.changed_levels |= levels;
 }
 
 namespace {
@@ -1189,7 +1192,6 @@ void Replayer::queue_barrier(GpuImage& img, VkImageLayout to, bool vertex, bool 
     }
     // (Read by pixels first and by vertices some draws later, every frame: the second barrier would split a pass.)
     if (to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) vertex = img.vertex_read |= vertex;
-    else if (to != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && to != VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL) img.changed_levels = ~0u;
     // An image made readable for pixels alone and now read by vertices: whatever wrote it, once more, for them.
     const bool widen = img.layout == to && to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     const Access from = access_of(widen ? VK_IMAGE_LAYOUT_GENERAL : img.layout, img.aspect, img.vertex_reads);
@@ -1302,6 +1304,7 @@ void Replayer::zero_image(GpuImage& img) {
     outside_pass();
     barrier(img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const VkImageSubresourceRange range{img.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+    img.changed_levels = ~0u;
     if (depth) {
         const VkClearDepthStencilValue zero{0.0f, 0};
         vkCmdClearDepthStencilImage(cur_->cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
@@ -1387,7 +1390,10 @@ void Replayer::upload(TextureId id, Texture& t) {
         staging = upload_memory(data.bytes.size(), 192);
         std::memcpy(staging.data, data.bytes.data(), data.bytes.size());
     }
-    for (VkBufferImageCopy& r : data.regions) r.bufferOffset += staging.offset;
+    for (VkBufferImageCopy& r : data.regions) {
+        r.bufferOffset += staging.offset;
+        t.gpu.changed_levels |= 1u << r.imageSubresource.mipLevel;
+    }
     barrier(t.gpu, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     vkCmdCopyBufferToImage(cur_->cmd, staging.buffer, t.gpu.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            static_cast<uint32_t>(data.regions.size()), data.regions.data());
@@ -1663,6 +1669,7 @@ void Replayer::apply_fsr3(const SceneCapture& scene, Texture& color, Texture& de
         blit.srcOffsets[1] = blit.dstOffsets[1] = {int32_t(w), int32_t(h), 1};
         vkCmdBlitImage(cur_->cmd, fsr3_output_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        dst.changed_levels |= 1u;
         fsr3_last_ns_ = now;
         fsr3_frame_ = presents_seen_ + 1;
         fsr3_scene_ = scene;
@@ -1934,7 +1941,7 @@ bool Replayer::begin_pass() {
     if (pass_left_) end_pass();  // (its targets aren't the ones set now)
     if (pass_reading_) turn_local(false);
     if (pass_open_) return true;
-    const TextureId split = std::exchange(split_, 0);
+    const uint32_t splits = std::exchange(split_targets_, 0);
     const size_t count = std::min<size_t>(targets_.colors.size(), 8);
     Texture* colors[8] = {};
     // (Drawn over from edge to edge, as a frame's first draw into it is, it isn't owed a thing: drop_hidden_loads().)
@@ -1955,7 +1962,7 @@ bool Replayer::begin_pass() {
     pass_used_ = 0;
     pass_clears_ = false;
     pass_has_ = {};
-    pass_recovery_pending_ = pass_base_readback_ = 0;
+    pass_write_pending_ = pass_base_readback_ = 0;
     pass_formats_ = {};
     pass_nvn_ = {};
     pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
@@ -1977,20 +1984,21 @@ bool Replayer::begin_pass() {
         }
         const TargetExtent at = target_view(*t, targets_.views[k]);
         if (!at.view) continue;
-        const uint32_t changed = t->gpu.changed_levels;
         forget_early(*t);
-        if (split && targets_.colors[k] == split && !t->gpu.held.aspects) pass_extents_[k] = {at.width, at.height}, split_levels(t->gpu, at.level);
-        else if (!take(k, t->gpu, at)) {
+        if ((splits & (1u << k)) && !t->gpu.held.aspects) {
+            pass_extents_[k] = {at.width, at.height};
+            split_levels(t->gpu, at.level);
+        } else if (!take(k, t->gpu, at)) {
             if (k == local && (t->gpu.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) pass_local_ = local;
             queue_barrier(t->gpu, pass_local_ == k ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
         }
-        t->gpu.changed_levels = changed | 1u << std::min(at.level, 31u);
+        pass_write_pending_ |= 1u << k;
+        pass_write_levels_[k] = at.level;
         if (t->desc.window) {
             t->drawn = true;
             if (!at.level && !at.layer) mark_written(targets_.colors[k], *t);
-        } else {
-            pass_recovery_pending_ |= 1u << k;
-            if (t->desc.cpu_visible && !at.level && !at.layer) pass_base_readback_ |= 1u << k;
+        } else if (t->desc.cpu_visible && !at.level && !at.layer) {
+            pass_base_readback_ |= 1u << k;
         }
         ca.imageView = at.view;
         ca.imageLayout = pass_local_ == k ? VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
@@ -2012,7 +2020,8 @@ bool Replayer::begin_pass() {
             queue_barrier(depth->gpu, layout);
         if (!pass_depth_read_) {
             if (depth->desc.window) depth->drawn = true;
-            else pass_recovery_pending_ |= kDepthWritten;
+            pass_write_pending_ |= kDepthWritten;
+            pass_write_levels_[8] = dat.level;
         }
         pass_depth_ = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
         pass_depth_.imageView = dat.view;
@@ -2033,9 +2042,7 @@ bool Replayer::begin_pass() {
         if (width != h.extent.width || height != h.extent.height) {  // (a smaller target beside it: this pass covers less)
             Texture& t = k == 8 ? *depth : *colors[k];
             t.gpu.held = h;
-            const uint32_t changed = t.gpu.changed_levels;
             queue_barrier(t.gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
-            t.gpu.changed_levels = changed;
             continue;
         }
         const auto clear = [&](VkRenderingAttachmentInfo& a, const VkClearValue& value) {
@@ -2152,12 +2159,16 @@ void Replayer::split_levels(GpuImage& img, uint32_t level) {
     }
     // Readable, as far as anything after the pass is concerned: join_levels() sees to the one level as it ends.
     img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, img.vertex_reads = false;
-    pass_split_ = {img.image, level};
+    pass_splits_[pass_split_count_++] = {img.image, level};
 }
 
 void Replayer::join_levels() {
-    const SplitPass s = std::exchange(pass_split_, {});
-    if (std::ranges::find(barriers_, s.image, &VkImageMemoryBarrier2::image) != barriers_.end()) flush_barriers();
+    const size_t count = std::exchange(pass_split_count_, 0);
+    const std::span<const SplitMip> splits(pass_splits_.data(), count);
+    if (std::ranges::any_of(barriers_, [&](const VkImageMemoryBarrier2& barrier) {
+            return std::ranges::find(splits, barrier.image, &SplitMip::image) != splits.end();
+        }))
+        flush_barriers();
     const Access from = access_of(VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, false);
     const Access next = access_of(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, false);
     auto b = vk<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
@@ -2165,9 +2176,11 @@ void Replayer::join_levels() {
     b.dstStageMask = next.stages, b.dstAccessMask = next.all;
     b.oldLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = s.image;
-    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, s.level, 1, 0, VK_REMAINING_ARRAY_LAYERS};
-    barriers_.push_back(b);
+    for (const SplitMip& split : splits) {
+        b.image = split.image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, split.level, 1, 0, VK_REMAINING_ARRAY_LAYERS};
+        barriers_.push_back(b);
+    }
 }
 
 void Replayer::end_pass() {
@@ -2185,7 +2198,7 @@ void Replayer::end_pass() {
     pass_open_ = pass_begun_ = pass_depth_read_ = pass_reading_ = false;
     pass_local_ = kNoSlot;
     pass_kept_ = 0;
-    if (pass_split_.image) join_levels();
+    if (pass_split_count_) join_levels();
 }
 
 bool Replayer::hold_clears() {
@@ -2480,7 +2493,7 @@ void Replayer::copy(const CopyTexture& c) {
         vkCmdBlitImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     if (s != d && s->drawn && !s->desc.window) s->recovery_read_present = presents_seen_ + 1;
-    note_target_write(*d);
+    note_target_write(*d, dl);
     if (dl == 0) mark_written(c.dst, *d);
 }
 

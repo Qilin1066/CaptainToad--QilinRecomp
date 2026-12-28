@@ -373,6 +373,14 @@ uint32_t pipelines_rebound = 0;
 VkCommandBuffer last_bind_cmd = VK_NULL_HANDLE;
 VkPipeline last_bind = VK_NULL_HANDLE;
 PFN_vkCmdCopyImageToBuffer copy_image_to_buffer;
+PFN_vkCmdCopyImage copy_image;
+uint32_t feedback_copy_calls = 0, feedback_copy_levels = 0;
+VKAPI_ATTR void VKAPI_CALL count_feedback_copies(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout,
+                                                VkImage dst, VkImageLayout dst_layout, uint32_t count, const VkImageCopy* regions) {
+    ++feedback_copy_calls;
+    for (uint32_t i = 0; i < count; ++i) feedback_copy_levels |= 1u << regions[i].srcSubresource.mipLevel;
+    copy_image(cmd, src, src_layout, dst, dst_layout, count, regions);
+}
 PFN_vkCreateBuffer create_recovery_buffer;
 uint32_t large_recovery_buffers = 0, large_recovery_copies = 0;
 VKAPI_ATTR VkResult VKAPI_CALL count_large_recovery_buffers(VkDevice device, const VkBufferCreateInfo* info,
@@ -452,7 +460,7 @@ struct Driver {
     PFN_vkCmdPipelineBarrier2 barrier;
     PFN_vkCmdBeginRendering begin;
     uint32_t closed = 0, open = 0;  // colour images made: of two formats at most and not for shaders to write, or of any
-    uint32_t barriers = 0, passes = 0, graphics_compute_waits = 0;
+    uint32_t barriers = 0, passes = 0, graphics_compute_waits = 0, split_mip_transitions = 0;
     int refuse_memory = 0, refuse_views = 0, refuse_samplers = 0;  // the next so many calls: out of memory
     int unsupported_views = 0;
 } driver;
@@ -479,6 +487,12 @@ VKAPI_ATTR VkResult VKAPI_CALL watched_sampler(VkDevice device, const VkSamplerC
 }
 VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
     ++driver.barriers;
+    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+        const auto& barrier = info->pImageMemoryBarriers[i];
+        if (barrier.subresourceRange.levelCount == 1 && barrier.oldLayout != barrier.newLayout &&
+            (barrier.oldLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL || barrier.newLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL))
+            ++driver.split_mip_transitions;
+    }
     for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
         const auto& barrier = info->pMemoryBarriers[i];
         if (barrier.srcStageMask == VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT &&
@@ -2487,6 +2501,103 @@ int main() {
         expect(is(display.read_back(), 3, 3, 0, 0, 255), "guest writes still upload after a masked-off attachment draw");
         destroy_texture(read_only_target);
         destroy_texture(kWindow);
+        destroy_program(kFlat);
+        finish();
+    }
+    detach();
+
+    // Sampling another mip from two attachments still needs two legal image layouts.
+    // After a feedback copy, only real writes should dirty the cached mip levels.
+    attach(display);
+    {
+        constexpr TextureId first_mips = 0xA866, second_mips = 0xA867;
+        constexpr ProgramId both_mips = 0xA866;
+        auto mip_desc = target_desc(kRgba8, 16, 16, false);
+        mip_desc.levels = 3;
+        create_texture(first_mips, mip_desc);
+        create_texture(second_mips, mip_desc);
+        create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
+        create_program(kTextured, textured);
+        static const nx::gpu::TextureBinding both_bindings[] = {
+            {2, 256, nx::gpu::kSampler2D, 0, 2, 8, 1, 0},
+            {2, 257, nx::gpu::kSampler2D, 0, 2, 10, 1, 0},
+        };
+        static const nx::gpu::ShaderInfo both_fs = [] {
+            auto i = info(nx::gpu::Stage::fragment, kTwoMipsFrag);
+            i.textures = both_bindings;
+            i.fragment_output_map = 0xF;
+            return i;
+        }();
+        const ShaderStage both_stages[] = {{&flat_vs, nullptr}, {&both_fs, nullptr}};
+        create_program(both_mips, both_stages);
+
+        SamplerDesc lod_one;
+        lod_one.min_filter = 2;
+        lod_one.min_lod = lod_one.max_lod = 1;
+        register_sampler(3, 1, lod_one);
+        register_sampler(3, 2, SamplerDesc{});
+        register_texture(3, 1, first_mips, {});
+        register_texture(3, 2, second_mips, {});
+        run({ClearTexture{first_mips, 1, 0, 1, {0, 0, 8, 8}, 0, {one_bits, 0, 0, 0}},
+             ClearTexture{second_mips, 1, 0, 1, {0, 0, 8, 8}, 0, {0, one_bits, 0, one_bits}}});
+        finish();
+
+        copy_image = std::exchange(vkCmdCopyImage, count_feedback_copies);
+        feedback_copy_calls = feedback_copy_levels = 0;
+        const uint32_t split_before = driver.split_mip_transitions;
+        watch_driver(true);
+        run(with_setup({SetRenderTargets{{first_mips, second_mips}, 0, {}}, SetViewport{0, 0, 16, 16},
+                        BindProgram{both_mips}, SetTexturePool{3}, SetSamplerPool{3},
+                        BindTexture{nx::gpu::Stage::fragment, 0, 1 | 1u << 20},
+                        BindTexture{nx::gpu::Stage::fragment, 1, 2 | 1u << 20},
+                        Draw{7, 24, 4, 0, 1}}));
+        finish();
+        watch_driver(false);
+        expect(driver.split_mip_transitions - split_before == 4,
+               "both feedback images transition their attachment mip in and out of the pass");
+        expect(feedback_copy_calls == 0, "two disjoint feedback mips can be sampled without any image copy");
+
+        const auto masked_feedback = with_setup({
+            SetRenderTargets{{first_mips}, 0, {}}, SetViewport{0, 0, 16, 16}, BindProgram{kTextured},
+            SetTexturePool{3}, SetSamplerPool{3}, BindTexture{nx::gpu::Stage::fragment, 0, 1 | 2u << 20},
+            SetChannelMasks{0}, Draw{7, 24, 4, 0, 1}, SetChannelMasks{0xFFFFFFFF},
+        });
+        run(masked_feedback);
+        finish();
+        feedback_copy_calls = feedback_copy_levels = 0;
+        run(masked_feedback);
+        finish();
+        expect(feedback_copy_calls == 0, "a masked-off feedback draw reuses the existing copy");
+
+        run({ClearTexture{first_mips, 2, 0, 1, {0, 0, 4, 4}, 0, {0, 0, one_bits, one_bits}}});
+        run(masked_feedback);
+        finish();
+        expect(feedback_copy_calls == 1 && feedback_copy_levels == 4, "clearing one mip updates only that mip in the feedback copy");
+
+        create_program(kFlat, flat);
+        SetRenderTargets lower_level{{first_mips}, 0, {}};
+        lower_level.views[0].level = 1;
+        feedback_copy_calls = feedback_copy_levels = 0;
+        run(with_setup({lower_level, SetViewport{0, 0, 8, 8}, Draw{7, 24, 4, 0, 1}}));
+        run(masked_feedback);
+        finish();
+        expect(feedback_copy_calls == 1 && feedback_copy_levels == 2, "drawing into a lower mip updates only that mip");
+
+        run({CopyTexture{first_mips, first_mips, 0, 2, {0, 0, 4, 4}, {0, 0, 4, 4}}});
+        finish();
+        feedback_copy_calls = feedback_copy_levels = 0;
+        run(masked_feedback);
+        finish();
+        expect(feedback_copy_calls == 1 && feedback_copy_levels == 4, "a same-image copy dirties its destination mip only");
+        vkCmdCopyImage = copy_image;
+
+        run({CopyTexture{first_mips, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}}});
+        present(kWindow);
+        finish();
+        expect(is(display.read_back(), 4, 4, 255, 255, 0), "the two independently sampled mip colours reach the draw");
+        for (TextureId mip_target : {first_mips, second_mips, kWindow}) destroy_texture(mip_target);
+        destroy_program(both_mips);
+        destroy_program(kTextured);
         destroy_program(kFlat);
         finish();
     }
