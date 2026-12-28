@@ -719,6 +719,15 @@ private:
     std::unique_ptr<std::array<Entry, Places>> entries_;
 };
 
+// The caller holds objects_lock. Virtual backing may change between CPU transfers.
+uint64_t texture_memory(const MemoryPool& pool, const Texture& texture, uint64_t& bytes) {
+    uint64_t available = 0;
+    const uint64_t memory = host_of(pool, texture.offset, &available);
+    // Expose a CPU pointer only when the entire image is accessible through it.
+    bytes = available >= texture.layout.used_size ? std::min(available, texture.layout.size) : 0;
+    return bytes ? memory : 0;
+}
+
 bool bind_texture_memory(Texture& t) {
     if (!t.pool) return true;
     std::shared_lock lk(objects_lock());
@@ -733,14 +742,7 @@ bool bind_texture_memory(Texture& t) {
         return false;
     }
     t.gpu = p->gpu + t.offset;
-    uint64_t available = 0;
-    const uint64_t memory = host_of(*p, t.offset, &available);
-    // A reserved virtual texture can exist without all its pages. Only expose
-    // a CPU pointer when the entire image is accessible through that pointer.
-    if (available >= t.layout.used_size) {
-        t.memory = memory;
-        t.backed_size = std::min(available, t.layout.size);
-    }
+    t.memory = texture_memory(*p, t, t.backed_size);
     return true;
 }
 
@@ -843,10 +845,19 @@ void TextureFinalize(CPU&) {}
 // reads textures from that memory. NVNcopyRegion {x, y, z, width, height, depth} is in texels of the view's base
 // level; z is the slice of a 3D texture, or the layer (from the view's base layer) of an array or cube.
 bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride) try {
-    const auto* t = get<Texture>(object_id(c.x[0]));
+    const uint64_t id = object_id(c.x[0]);
     const uint64_t region = c.x[2], data = c.x[3];
-    if (!t || !t->memory || !region || !data) return false;
+    if (!region || !data || (c.x[1] && !get<Texture>(id))) return false;
     const render::TextureView view = read_view(c, c.x[1]);
+    // Hold the mapping stable until the copy completes, including when a physical pool is retired.
+    const std::shared_lock backing_lock(objects_lock());
+    const auto entry = objects().find(id);
+    const auto* t = entry == objects().end() ? nullptr : as<Texture>(entry->second.get());
+    if (!t) return false;
+    uint64_t memory = t->memory, backed = t->backed_size;
+    if (const auto* pool = find_pool(t->pool); pool && !pool->memory)
+        memory = texture_memory(*pool, *t, backed);
+    if (!memory) return false;
     const FormatBlock fb = format_block(t->layout.format);
     const int32_t r[6] = {ld<int32_t>(region),      ld<int32_t>(region + 4),  ld<int32_t>(region + 8),
                           ld<int32_t>(region + 12), ld<int32_t>(region + 16), ld<int32_t>(region + 20)};
@@ -877,11 +888,11 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
         }
         if (slice_pitch < image_bytes || slices - 1 > (SIZE_MAX - image_bytes) / slice_pitch) return false;
     }
-    auto* mem = reinterpret_cast<uint8_t*>(t->memory);
+    auto* mem = reinterpret_cast<uint8_t*>(memory);
     auto* lin = reinterpret_cast<uint8_t*>(data);
     const uint64_t linear_size = (slices - 1) * slice_pitch + image_bytes;
     if (data > UINT64_MAX - (linear_size - 1)) return false;
-    const bool aliases = t->memory <= data ? data - t->memory < t->backed_size : t->memory - data < linear_size;
+    const bool aliases = memory <= data ? data - memory < backed : memory - data < linear_size;
     const auto copy_rows = [&](uint8_t* dst, uint64_t dst_row, uint64_t dst_slice,
                               const uint8_t* src, uint64_t src_row, uint64_t src_slice) {
         for (uint32_t z = 0; z < slices; ++z)
@@ -908,9 +919,9 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
         if (level || first_slice + slices > t->layout.depth) return false;
         const uint64_t col = uint64_t(ex) * fb.bytes;
         const uint64_t stride = t->layout.stride;
-        if (col > stride || row > stride - col || col + row > t->backed_size) return false;
+        if (col > stride || row > stride - col || col + row > backed) return false;
         const uint64_t last_row = (first_slice + slices - 1) * rows + ey + eh - 1;
-        if (last_row > (t->backed_size - col - row) / stride) return false;
+        if (last_row > (backed - col - row) / stride) return false;
         auto* box = mem + (first_slice * rows + ey) * stride + col;
         return transfer([&](uint8_t* linear, uint64_t pitch, uint64_t image) {
             if (write) copy_rows(box, stride, rows * stride, linear, pitch, image);
@@ -929,7 +940,7 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
     d.block_width = fb.width, d.block_height = fb.height, d.bytes_per_element = fb.bytes;
     d.block_height_log2 = t->layout.block_height_log2;
     const gpu::TextureLayout layout = gpu::describe_texture(d);
-    if (level >= layout.levels.size() || layout.tiled_size > t->backed_size) return false;
+    if (level >= layout.levels.size() || layout.tiled_size > backed) return false;
     const gpu::LevelLayout& l = layout.levels[level];
     const gpu::Box box{uint32_t(r[0]) / fb.width, uint32_t(r[1]) / fb.height, is3d ? uint32_t(r[2]) : 0, ew, eh,
                        is3d ? uint32_t(r[5]) : 1};

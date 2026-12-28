@@ -972,6 +972,58 @@ void test_texture_copy_overlapping_memory() {
     call("nvnMemoryPoolFinalize", {at(pool.object)});
 }
 
+void test_texture_copy_tracks_virtual_backing() {
+    constexpr size_t page = nx::nvn::GpuAddresses::kAlign;
+    Pool first(page), second(page);
+    Opaque virtual_pool{}, texture{};
+    PoolBuilder reservation{0, page, 0x200};
+    call("nvnMemoryPoolInitialize", {at(virtual_pool), at(reservation)});
+    TextureBuilder builder;
+    builder.pool = at(virtual_pool);
+    builder.width = builder.height = 1;
+    builder.stride = 32;
+    check(call("nvnTextureInitialize", {at(texture), at(builder)}) == 1, "virtual texels: create before mapping");
+    uint64_t active = at(texture);
+    const std::array<int32_t, 6> region{0, 0, 0, 1, 1, 1};
+    const auto map = [&](uint64_t backing) {
+        const std::array<uint64_t, 5> request{backing, 0, 0, page, 0};
+        return call("nvnMemoryPoolMapVirtual", {at(virtual_pool), 1, at(request)}) == 1;
+    };
+    const auto read = [&] {
+        uint32_t value = UINT32_MAX;
+        call("nvnTextureReadTexels", {active, 0, at(region), at(value)});
+        return value;
+    };
+    const auto write = [&](uint32_t value) {
+        call("nvnTextureWriteTexels", {active, 0, at(region), at(value)});
+    };
+    const uint64_t a = reinterpret_cast<uint64_t>(first.memory.get());
+    const uint64_t b = reinterpret_cast<uint64_t>(second.memory.get());
+    put(a, uint32_t{11});
+    put(b, uint32_t{22});
+    check(read() == UINT32_MAX, "virtual texels: an unmapped texture cannot be read");
+    check(map(at(first.object)) && read() == 11, "virtual texels: a texture created before residency sees its first mapping");
+    write(33);
+    check(nx::nvn::ld<uint32_t>(a) == 33, "virtual texels: a CPU write reaches the mapped page");
+    Opaque resident{};
+    builder.flags = 8;  // Separate texture created with an already resident page.
+    check(call("nvnTextureInitialize", {at(resident), at(builder)}) == 1, "virtual texels: create after mapping");
+    active = at(resident);
+    check(map(at(second.object)) && read() == 22, "virtual texels: remapped reads see the replacement page");
+    write(44);
+    check(nx::nvn::ld<uint32_t>(a) == 33 && nx::nvn::ld<uint32_t>(b) == 44,
+          "virtual texels: remapped writes avoid the old backing");
+    check(map(0) && read() == UINT32_MAX, "virtual texels: unmapping suppresses CPU reads");
+    write(55);
+    check(nx::nvn::ld<uint32_t>(b) == 44, "virtual texels: unmapping suppresses CPU writes");
+    check(map(at(second.object)), "virtual texels: restore a mapping");
+    second.make();
+    check(read() == UINT32_MAX, "virtual texels: replacing the physical pool invalidates unrefreshed mappings");
+    call("nvnMemoryPoolFinalize", {at(virtual_pool)});
+    call("nvnMemoryPoolFinalize", {at(second.object)});
+    call("nvnMemoryPoolFinalize", {at(first.object)});
+}
+
 void test_texture_pool_bounds() {
     Pool pool(1 << 16);
     TextureBuilder builder;
@@ -1251,6 +1303,7 @@ int main() {
     test_texture_copy_view_layers();
     test_texture_copy_compressed_edges();
     test_texture_copy_overlapping_memory();
+    test_texture_copy_tracks_virtual_backing();
     test_texture_pool_bounds();
     test_lists();
     test_counters();
