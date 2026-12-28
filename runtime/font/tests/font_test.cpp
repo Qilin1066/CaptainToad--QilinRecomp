@@ -259,6 +259,17 @@ int main() {
                       !font_has(one, 'A') && !font_has(one, 0x10FFFF), "a font's character map is read");
             for (size_t cut = 0; cut < one.size(); ++cut) (void)font_has(std::span(one).first(cut), 0xD55C);
         }
+        auto indexed = font_with(1, U"A", false);
+        constexpr size_t format4 = 48 + 12;
+        indexed[format4 + 3] += 6;
+        indexed[27] += 6;                         // the cmap table length
+        indexed[format4 + 15] = 'C';              // the first segment covers A through C
+        indexed[format4 + 24] = 0xff;
+        indexed[format4 + 25] = 0xff;             // idDelta = -1
+        indexed[format4 + 29] = 4;                // idRangeOffset points to the appended glyph array
+        indexed.insert(indexed.end(), {0, 1, 0, 2, 0, 0});
+        check(is_sfnt(indexed) && !font_has(indexed, 'A') && font_has(indexed, 'B') && !font_has(indexed, 'C'),
+              "format 4 counts a glyph only after applying idDelta and leaves zero entries missing");
         check(!font_has(tiny_font(1), 'A'), "a font without a map has no characters");
         const auto fonts = dir / "Some System" / "fonts";
         std::filesystem::create_directories(fonts / "deep" / "er");

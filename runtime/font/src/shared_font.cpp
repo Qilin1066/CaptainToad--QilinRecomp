@@ -210,9 +210,13 @@ bool map_has(std::span<const uint8_t> map, char32_t character) {
         const uint32_t start = be16(starts + 2 * i);
         if (c < start) return false;
         const uint32_t offset = be16(offsets + 2 * i);
-        if (!offset) return uint16_t(c + be16(deltas + 2 * i)) != 0;
+        const uint32_t delta = be16(deltas + 2 * i);
+        if (!offset) return uint16_t(c + delta) != 0;
         const size_t place = size_t(offsets - map.data()) + 2 * i + offset + size_t{2} * (c - start);
-        return place + 2 <= map.size() && be16(map.data() + place) != 0;
+        if (place + 2 > map.size()) return false;
+        const uint32_t glyph = be16(map.data() + place);
+        // A zero array entry stays missing. Other entries are adjusted modulo 65536.
+        return glyph != 0 && uint16_t(glyph + delta) != 0;
     }
     return false;
 }
