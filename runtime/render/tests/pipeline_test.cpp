@@ -1584,10 +1584,53 @@ void test_one_blend() {
     }
 }
 
+void test_substitution_keys() {
+    PipelineKey wanted;
+    wanted.samples = VK_SAMPLE_COUNT_4_BIT;
+    wanted.blend[0].enable = 1;
+    wanted.blend[0].mask = 0xF;
+    PipelineKey candidate = wanted;
+    candidate.blend[0].src_rgb = 2;
+    expect(substitution_distance(candidate, wanted) == 1u, "closest key: a different blend factor is still eligible");
+    candidate.blend[0].mask = 0x7;
+    expect(!substitution_distance(candidate, wanted), "closest key: a different write mask is ineligible");
+
+    DynamicCaps dynamic;
+    dynamic.vertex_input = true;
+    for (auto mask : {&PipelineKey::vs_uint_inputs, &PipelineKey::vs_sint_inputs}) {
+        candidate = wanted;
+        candidate.*mask = 1;
+        expect(!substitution_distance(canonical(candidate, dynamic), canonical(wanted, dynamic)),
+               "closest key: dynamic vertex input still requires the same shader input variant");
+    }
+    PipelineKey integer_vertex = wanted;
+    integer_vertex.vs_uint_inputs = 1;
+    candidate = integer_vertex;
+    candidate.vs_float_inputs = 1;
+    expect(!substitution_distance(canonical(candidate, dynamic), canonical(integer_vertex, dynamic)),
+           "closest key: vertex input conversion must match even with dynamic bindings");
+
+    candidate = wanted;
+    candidate.alpha_to_coverage = 1;
+    expect(!substitution_distance(candidate, wanted), "closest key: a different static sample coverage is ineligible");
+    dynamic.alpha_to_coverage = true;
+    expect(substitution_distance(canonical(candidate, dynamic), canonical(wanted, dynamic)) == 0u,
+           "closest key: dynamic sample coverage is set at the draw");
+    wanted.logic_op_enable = candidate.logic_op_enable = 1;
+    wanted.logic_op = VK_LOGIC_OP_COPY;
+    candidate.logic_op = VK_LOGIC_OP_XOR;
+    candidate.alpha_to_coverage = wanted.alpha_to_coverage;
+    expect(!substitution_distance(candidate, wanted), "closest key: a different static logic operation is ineligible");
+    dynamic.logic = true;
+    expect(substitution_distance(canonical(candidate, dynamic), canonical(wanted, dynamic)) == 0u,
+           "closest key: a dynamic logic operation is set at the draw");
+}
+
 int main() {
     catch_crashes();
     test_files();
     test_one_blend();
+    test_substitution_keys();
     test_queue();
     if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) {
         std::puts(failures ? "pipeline_test: failed" : "pipeline_test: no Vulkan 1.3: GPU parts skipped");

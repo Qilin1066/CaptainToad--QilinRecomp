@@ -5,6 +5,7 @@
 // then takes out what the device sets per draw (DynamicCaps), so one pipeline serves every value of that.
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 
 #include "replayer.hpp"
@@ -61,6 +62,8 @@ uint32_t written_targets(uint32_t masks, uint32_t outputs);
 
 // The key with what the device sets per draw taken out (left as in a default state).
 PipelineKey canonical(const PipelineKey& full, const DynamicCaps& caps);
+// A temporary pipeline may differ in blend factors and equations. Both keys are canonical for the same device.
+std::optional<uint32_t> substitution_distance(const PipelineKey& built, const PipelineKey& wanted);
 // The DynamicCaps' values of a full key, into `v` (blend, logic op, polygon mode, coverage, clip, vertex input; the
 // strides are the draw's).
 void dynamic_from_key(const PipelineKey& full, DynamicValues& v);

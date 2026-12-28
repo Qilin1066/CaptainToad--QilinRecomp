@@ -884,35 +884,17 @@ void PipelineStore::optimize_later(GraphicsEntry& e) {
         CompileQueue::Priority::later);
 }
 
-// A built pipeline of the same program that draws the same way but for its blend factors and equations, logic op or
-// alpha to coverage (whatever the device sets per draw is the same already: canonical keys); the one with fewest of
-// those different. Null: none.
+// Use only pipelines with compatible shader inputs and raster state. Prefer the fewest differing blend attachments.
 VkPipeline PipelineStore::closest(const ProgramTemplate& t, const PipelineKey& key, const GraphicsEntry* self) {
     std::lock_guard lock(mutex_);
     auto it = by_program_.find(t.content);
     if (it == by_program_.end()) return VK_NULL_HANDLE;
     VkPipeline best = VK_NULL_HANDLE;
-    int best_score = 1 << 30;
+    uint32_t best_score = UINT32_MAX;
     for (const GraphicsEntry* e : it->second) {
         if (e == self || e->state.load(std::memory_order_acquire) != 2 || !e->pipeline) continue;
-        const PipelineKey& k = e->key;
-        if (std::memcmp(k.color_formats, key.color_formats, sizeof k.color_formats) ||
-            k.depth_format != key.depth_format || k.samples != key.samples ||
-            k.topology_class != key.topology_class || k.polygon_mode != key.polygon_mode ||
-            k.negative_one_to_one != key.negative_one_to_one || k.depth_remap != key.depth_remap ||
-            k.depth_clamp != key.depth_clamp || k.late_tests != key.late_tests ||
-            std::memcmp(k.attribs, key.attribs, sizeof k.attribs) || k.binding_rates != key.binding_rates)
-            continue;
-        int score = int(k.logic_op_enable != key.logic_op_enable || k.logic_op != key.logic_op) +
-                    int(k.alpha_to_coverage != key.alpha_to_coverage);
-        bool same_coverage = true;  // which targets blend and which channels are written: never stood in for
-        for (int b = 0; b < 8; ++b) {
-            const PipelineKey::Blend& x = k.blend[b];
-            const PipelineKey::Blend& y = key.blend[b];
-            same_coverage = same_coverage && x.enable == y.enable && x.mask == y.mask;
-            score += int(std::memcmp(&x, &y, sizeof x) != 0);
-        }
-        if (same_coverage && score < best_score) best = e->pipeline, best_score = score;
+        const auto score = substitution_distance(e->key, key);
+        if (score && *score < best_score) best = e->pipeline, best_score = *score;
     }
     return best;
 }

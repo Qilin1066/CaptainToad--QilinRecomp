@@ -240,6 +240,30 @@ PipelineKey canonical(const PipelineKey& full, const DynamicCaps& c) {
     return k;
 }
 
+std::optional<uint32_t> substitution_distance(const PipelineKey& built, const PipelineKey& wanted) {
+    if (built.program != wanted.program || built.program_hi != wanted.program_hi ||
+        std::memcmp(built.color_formats, wanted.color_formats, sizeof built.color_formats) ||
+        built.depth_format != wanted.depth_format || built.samples != wanted.samples ||
+        built.topology_class != wanted.topology_class || built.polygon_mode != wanted.polygon_mode ||
+        built.negative_one_to_one != wanted.negative_one_to_one || built.depth_remap != wanted.depth_remap ||
+        built.depth_clamp != wanted.depth_clamp || built.late_tests != wanted.late_tests ||
+        built.vs_uint_inputs != wanted.vs_uint_inputs || built.vs_sint_inputs != wanted.vs_sint_inputs ||
+        built.vs_float_inputs != wanted.vs_float_inputs ||
+        std::memcmp(built.attribs, wanted.attribs, sizeof built.attribs) || built.binding_rates != wanted.binding_rates ||
+        built.alpha_to_coverage != wanted.alpha_to_coverage || built.logic_op_enable != wanted.logic_op_enable ||
+        (wanted.logic_op_enable && built.logic_op != wanted.logic_op))
+        return std::nullopt;
+
+    uint32_t score = 0;
+    for (size_t b = 0; b < std::size(built.blend); ++b) {
+        const auto& x = built.blend[b];
+        const auto& y = wanted.blend[b];
+        if (x.enable != y.enable || x.mask != y.mask) return std::nullopt;
+        score += uint32_t(std::memcmp(&x, &y, sizeof x) != 0);
+    }
+    return score;
+}
+
 void dynamic_from_key(const PipelineKey& full, DynamicValues& v) {
     uint32_t count = 0;
     for (uint32_t k = 0; k < 8; ++k)
