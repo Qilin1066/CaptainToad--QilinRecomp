@@ -372,12 +372,14 @@ void Replayer::state(const Command& c) {
                 auto& bound = d.textures[s][b.index];
                 if (bound == b.handle) return;
                 bound = b.handle;
-                texture_binding_program_ = 0;
+                if (cached_texture_slots_[s] & (1u << b.index)) texture_binding_program_ = 0;
                 cur_->texture_uniforms[s] = {};
                 uniform_binding_changed(s, 2);
             },
             [&](const BindImage& b) {
-                if (b.index < 8 && std::exchange(d.images[stage(b.stage)][b.index], b.handle) != b.handle)
+                const size_t s = stage(b.stage);
+                if (b.index < 8 && std::exchange(d.images[s][b.index], b.handle) != b.handle &&
+                    (cached_image_slots_[s] & (1u << b.index)))
                     texture_binding_program_ = 0;
             },
             [&](const BindVertexBuffer& b) {
@@ -945,6 +947,7 @@ void Replayer::resolve_textures(const Program& p, std::vector<TexUse>& uses) {
     if (!same) {
         cached_texture_bindings_.clear();
         texture_binding_program_ = cacheable ? p.generation : 0;
+        if (cacheable) cached_texture_slots_.fill(0), cached_image_slots_.fill(0);
     }
     uses.clear();
     const auto select = [&](auto& pools, auto& selected, uint64_t id) {
@@ -961,6 +964,11 @@ void Replayer::resolve_textures(const Program& p, std::vector<TexUse>& uses) {
     for (const Program::TextureUse& binding : p.texture_uses) {
         const auto& tb = *binding.binding;
         const TextureHandles handles = texture_handles(binding.handle, binding.elements, binding.storage);
+        if (cacheable && handles.bound && handles.count) {
+            // The available bound range is clipped to 32 texture slots or 8 image slots.
+            auto& slots = binding.storage ? cached_image_slots_ : cached_texture_slots_;
+            slots[binding.handle.stage] |= uint32_t((uint64_t{1} << handles.count) - 1) << binding.handle.first;
+        }
         if (stats_on_) {
             ++stats_[kTextureHandleRangesUsed];
             if (handles.uniform) stats_[kUniformTextureHandlesRead] += handles.count;

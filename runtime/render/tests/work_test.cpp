@@ -324,6 +324,7 @@ struct DescriptorCacheTest {
                 renderer.begin_frame();
                 check(renderer, layout, buffer.buffer);
                 check_writes(renderer, buffer.buffer);
+                check_texture_slots(renderer);
             }
             renderer.memory_->destroy(buffer);
         }
@@ -425,6 +426,63 @@ struct DescriptorCacheTest {
         same("descriptor arrays", "only adjacent elements share a write",
              counts == std::vector<uint32_t>({2, 1, 1, 2, 2, 1, 1, 1}), true);
         same("descriptor arrays", "payloads and update order are preserved", recorded == bindings, true);
+    }
+
+    static void check_texture_slots(Replayer& renderer) {
+        constexpr auto fragment = Stage::fragment;
+        constexpr auto compute = Stage::compute;
+        const nx::gpu::TextureBinding texture{1, 2, nx::gpu::kSampler2D, 0, 2, 68, 4, 0};
+        const nx::gpu::TextureBinding image{2, 3, nx::gpu::kSampler2D, 0, 2, 20, 4, nx::gpu::kImageStore};
+        Program program;
+        program.generation = 1;
+        program.sampled_images = true;
+        program.texture_uses = {
+            {&texture, Program::HandleLocation::decode(fragment, 2, 68), 4, false, false, false,
+             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER},
+            {&image, Program::HandleLocation::decode(compute, 2, 20), 4, true, false, false, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+        };
+        renderer.stats_on_ = true;
+        renderer.state(SetTexturePool{8});
+        renderer.run(TextureEntryWork{8, 1, 101, {}}, 0);
+        renderer.run(TextureEntryWork{8, 2, 102, {}}, 0);
+        renderer.state(BindTexture{fragment, 31, 1});
+        renderer.state(BindImage{compute, 7, 2});
+        std::vector<TexUse> uses;
+        const auto resolve = [&] { renderer.resolve_textures(program, uses); };
+        const auto reused = [&] { return renderer.stats_[kTextureBindingsReused]; };
+        const auto warm = [&] { resolve(); resolve(); };
+        warm();
+        same("bound texture arrays", "last texture slot resolved", uses[1].id, 101);
+        same("bound texture arrays", "last image slot resolved", uses[5].id, 102);
+        same("bound texture arrays", "texture tail is unbound", uses[2].id, 0);
+        same("bound texture arrays", "image tail is unbound", uses[6].id, 0);
+
+        auto before = reused();
+        renderer.state(BindTexture{fragment, 29, 2});
+        renderer.state(BindTexture{Stage::vertex, 31, 2});
+        resolve();
+        same("bound texture arrays", "unrelated texture slots keep the cached bindings", reused() - before, 8);
+        before = reused();
+        renderer.state(BindImage{compute, 5, 1});
+        renderer.state(BindImage{fragment, 7, 1});
+        resolve();
+        same("bound texture arrays", "unrelated image slots keep the cached bindings", reused() - before, 8);
+
+        before = reused();
+        renderer.state(BindTexture{fragment, 31, 2});
+        resolve();
+        same("bound texture arrays", "a reachable texture slot refreshes its binding", uses[1].id, 102);
+        same("bound texture arrays", "the old texture binding was not reused", reused(), before);
+        warm();
+        before = reused();
+        renderer.state(BindImage{compute, 7, 1});
+        resolve();
+        same("bound texture arrays", "a reachable image slot refreshes its binding", uses[5].id, 101);
+        same("bound texture arrays", "the old image binding was not reused", reused(), before);
+        warm();
+        renderer.run(TextureEntryWork{8, 1, 103, {}}, 0);
+        resolve();
+        same("bound texture arrays", "a pool update refreshes cached entries", uses[5].id, 103);
     }
 };
 

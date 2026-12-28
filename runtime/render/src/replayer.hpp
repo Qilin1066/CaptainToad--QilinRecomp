@@ -1226,6 +1226,8 @@ private:
     std::vector<TexUse> resolved_textures_;
     // Before image preparation rewrites layouts or substitutes a feedback copy.
     std::vector<TexUse> cached_texture_bindings_;
+    std::array<uint32_t, 6> cached_texture_slots_{};
+    std::array<uint32_t, 6> cached_image_slots_{};
     uint64_t texture_binding_program_ = 0;  // program generation with the current bound handles and pool entries
     std::vector<VkWriteDescriptorSet> descriptor_writes_;
     std::vector<VkDescriptorBufferInfo> descriptor_buffers_;
