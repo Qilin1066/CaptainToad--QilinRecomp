@@ -479,6 +479,14 @@ VKAPI_ATTR void VKAPI_CALL count_recovery_copy(VkCommandBuffer cmd, VkImage imag
     copy_image_to_buffer(cmd, image, layout, buffer, count, regions);
 }
 
+PFN_vkCmdBindIndexBuffer bind_test_index_buffer;
+std::vector<std::pair<VkBuffer, VkDeviceSize>> test_quad_binds;
+
+VKAPI_ATTR void VKAPI_CALL capture_quad_binds(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
+    if (type == VK_INDEX_TYPE_UINT16) test_quad_binds.emplace_back(buffer, offset);
+    bind_test_index_buffer(cmd, buffer, offset, type);
+}
+
 PFN_vkUpdateDescriptorSets update_descriptors;
 PFN_vkCmdBindDescriptorSets bind_descriptors;
 uint32_t descriptor_batches = 0, texel_writes = 0, descriptor_sets_bound = 0;
@@ -1048,6 +1056,8 @@ int main() {
         all.insert(all.end(), commands.begin(), commands.end());
         return all;
     };
+    bind_test_index_buffer = vkCmdBindIndexBuffer;
+    vkCmdBindIndexBuffer = capture_quad_binds;
     run(with_setup({
         ClearColor{0, {0, 0.4f, 0, 1}, 0xF},
         Draw{7, 0, 4, 0, 1},
@@ -1061,6 +1071,9 @@ int main() {
     pump();
     finish();
     {
+        vkCmdBindIndexBuffer = bind_test_index_buffer;
+        expect(test_quad_binds.size() == 2 && test_quad_binds[0] == test_quad_binds[1],
+               "draw: both sequential quads reuse one index upload across an intervening indexed draw");
         const auto img = display.read_back();
         expect(is(img, 5, 5, 255, 0, 0) && is(img, 31, 31, 255, 0, 0), "draw: red quad on the left half");
         expect(is(img, 32, 0, 0, 255, 0) && is(img, 63, 15, 0, 255, 0), "draw: indexed 8-bit triangles, top right");

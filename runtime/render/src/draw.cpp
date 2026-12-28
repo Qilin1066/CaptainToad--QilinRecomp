@@ -2123,6 +2123,37 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     const uint64_t converted = convert == Convert::quads ? uint64_t(count / 4) * 6
                                                          : uint64_t(count) + (convert == Convert::line_loop);
     if (!converted || converted > kMostFetched / sizeof(uint32_t)) return "nothing";
+    // A sequential quad draw can use a prefix of the same index data. The signed
+    // base vertex restores firstVertex without changing the shader's vertex index.
+    constexpr size_t kCachedQuads = 64;
+    if (!indices && convert == Convert::quads && converted <= kCachedQuads * 6 &&
+        uint64_t(first) + count - 1 <= INT32_MAX) {
+        const size_t bytes = size_t(converted) * sizeof(uint16_t);
+        if (cur_->quad_indices.size < bytes) {
+            static constexpr auto pattern = [] {
+                std::array<uint16_t, kCachedQuads * 6> data{};
+                for (size_t q = 0; q < kCachedQuads; ++q) {
+                    const auto a = uint16_t(4 * q);
+                    data[6 * q + 0] = a;
+                    data[6 * q + 1] = uint16_t(a + 1);
+                    data[6 * q + 2] = uint16_t(a + 2);
+                    data[6 * q + 3] = a;
+                    data[6 * q + 4] = uint16_t(a + 2);
+                    data[6 * q + 5] = uint16_t(a + 3);
+                }
+                return data;
+            }();
+            cur_->quad_indices = upload_memory(bytes, alignof(uint16_t));
+            std::memcpy(cur_->quad_indices.data, pattern.data(), bytes);
+            cur_->quad_indices.size = bytes;
+        } else {
+            ++stats_[kQuadIndicesReused];
+        }
+        bind_indices(cur_->quad_indices, VK_INDEX_TYPE_UINT16);
+        start_draw();
+        vkCmdDrawIndexed(cmd, uint32_t(converted), instances, 0, int32_t(first), first_instance);
+        return "drawn";
+    }
     if (recorder_ && indices) [[unlikely]] reads_guest(indices, uint64_t(count) * isize);
     const Slice sl = upload_memory(converted * sizeof(uint32_t), alignof(uint32_t));
     const auto index = [&](uint32_t k) -> uint32_t {
@@ -2131,14 +2162,14 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         const uint32_t i = isize == 1 ? *source : isize == 2 ? ld<uint16_t>(source) : ld<uint32_t>(source);
         return restart && i == draw_.restart.index ? UINT32_MAX : i;
     };
-    uint8_t* out = sl.data;
-    std::array<uint32_t, 6> few{};  // the first of them, for drop_hidden_loads(): what is written to `out` is slow to read
-    size_t emitted = 0;
+    std::array<uint32_t, 6> few;
+    // Hidden-load detection can inspect a small indexed draw from cached CPU
+    // memory. Other conversions need just the upload copy.
+    const bool inspect = (tiles_ || owed_) && !pass_begun_ && indices && converted <= few.size() && own();
+    uint8_t* out = inspect ? reinterpret_cast<uint8_t*>(few.data()) : sl.data;
     const auto emit = [&](uint32_t i) {
         std::memcpy(out, &i, sizeof i);
         out += sizeof i;
-        if (emitted < few.size()) few[emitted] = i;
-        ++emitted;
     };
     if (convert == Convert::quads) {
         for (uint32_t q = 0; q < count / 4; ++q) {
@@ -2149,9 +2180,12 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         for (uint32_t k = 0; k < count; ++k) emit(index(k));
         if (convert == Convert::line_loop) emit(index(0));
     }
+    if (inspect) {
+        const auto* data = reinterpret_cast<const uint8_t*>(few.data());
+        std::memcpy(sl.data, data, size_t(converted) * sizeof(uint32_t));
+        drop_hidden_loads(*p, *found, uint32_t(converted), 0, data, 4, base_vertex);
+    }
     bind_indices(sl, VK_INDEX_TYPE_UINT32);
-    if ((tiles_ || owed_) && !pass_begun_ && indices && converted <= few.size() && own())
-        drop_hidden_loads(*p, *found, uint32_t(converted), 0, reinterpret_cast<const uint8_t*>(few.data()), 4, base_vertex);
     start_draw();
     vkCmdDrawIndexed(cmd, static_cast<uint32_t>(converted), instances, 0, indices ? base_vertex : 0, first_instance);
     return "drawn";
