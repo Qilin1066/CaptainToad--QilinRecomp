@@ -1,5 +1,4 @@
 #include "qilin/host/cache_file.hpp"
-#include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 
 #include <array>
@@ -9,6 +8,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,16 +42,27 @@ std::filesystem::path cache_target(const std::filesystem::path& path) {
     return target;
 }
 
-// Whether a file's name is one replace() gives a temporary: ".qilin.tmp.cache.<process>.<number>".
-bool is_temporary_name(std::string_view name) {
-    constexpr std::string_view prefix = ".qilin.tmp.cache.";
-    if (!name.starts_with(prefix)) return false;
-    name.remove_prefix(prefix.size());
+using NativeName = std::basic_string_view<std::filesystem::path::value_type>;
+
+// Both generations of temporary filenames end in "<process>.<number>".
+unsigned long temporary_process(NativeName name, size_t max_digits) {
+#ifdef _WIN32
+    constexpr auto max_pid = std::numeric_limits<DWORD>::max();
+#else
+    constexpr auto max_pid = static_cast<unsigned long>(std::numeric_limits<pid_t>::max());
+#endif
     const size_t dot = name.find('.');
-    if (dot == 0 || dot == name.npos || dot + 1 == name.size()) return false;
-    for (size_t k = 0; k < name.size(); ++k)
-        if (k != dot && (name[k] < '0' || name[k] > '9')) return false;
-    return true;
+    if (dot == 0 || dot > max_digits || dot + 1 == name.size()) return 0;
+    unsigned long process = 0;
+    for (const auto digit : name.substr(0, dot)) {
+        if (digit < '0' || digit > '9') return 0;
+        const auto next = static_cast<unsigned long>(digit - '0');
+        if (process > (max_pid - next) / 10) return 0;
+        process = process * 10 + next;
+    }
+    for (const auto digit : name.substr(dot + 1))
+        if (digit < '0' || digit > '9') return 0;
+    return process;
 }
 
 // Whether the process of that number runs still (or another has its number now).
@@ -68,57 +79,28 @@ bool process_running(unsigned long id) {
 #endif
 }
 
-// The process that wrote a cache's temporary as the versions before 14 December 2026 named it,
-// "pipelines<...>.tmp.<process>.<number>", or 0: another file. (Compared as the system has the name:
-// u8string() throws at half a UTF-16 pair, which Windows allows in one.)
-unsigned long old_temporary(const std::filesystem::path& path) {
-    const std::filesystem::path file = path.filename(), begins("pipelines"), mark(".tmp.");
-    const auto& name = file.native();
-    const size_t at = name.find(mark.native());
-    if (!name.starts_with(begins.native()) || at == name.npos) return 0;
-    size_t k = at + mark.native().size();
-    unsigned long process = 0;
-    const size_t first = k;
-    for (; k < name.size() && name[k] >= '0' && name[k] <= '9'; ++k) {
-        if (k - first == 9) return 0;  // (no process's number)
-        process = process * 10 + static_cast<unsigned long>(name[k] - '0');
-    }
-    if (k == name.size() || name[k] != '.' || ++k == name.size()) return 0;
-    for (; k < name.size(); ++k)
-        if (name[k] < '0' || name[k] > '9') return 0;
-    return process;
-}
-
-// Those of programs that ended while they wrote one: nothing has taken them away since the name changed
-// (249 MB of them were found in one data folder). Once a day old, and that program not running.
-void remove_old_temporaries(const std::filesystem::path& folder) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const auto now = fs::file_time_type::clock::now();
-    for (fs::directory_iterator it(folder.empty() ? fs::path(".") : folder, ec), end; !ec && it != end; it.increment(ec)) {
-        const unsigned long process = old_temporary(it->path());
-        std::error_code each;
-        if (!process || !fs::is_regular_file(it->symlink_status(each)) || each) continue;
-        const auto written = fs::last_write_time(it->path(), each);
-        if (!each && now - written > std::chrono::hours(24) && !process_running(process)) fs::remove(it->path(), each);
-    }
-}
-
-// The temporaries a crash or a power cut left beside `path` (a pipeline cache's can be tens of
-// megabytes, and nothing else ever took them away): removed once they are ten minutes old, so a
-// second copy of the game writing one now keeps its own.
+// Purge abandoned current and legacy pipeline cache temporaries in a single scan. A live process may be stalled
+// in a write for longer than the age threshold. Compare native filenames to avoid failing on unrelated entries.
 void remove_stale_temporaries(const std::filesystem::path& path) {
-    remove_old_temporaries(path.parent_path());
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path folder = path.has_parent_path() ? path.parent_path() : fs::path(".");
+    const fs::path prefix(".qilin.tmp.cache."), legacy("pipelines"), marker(".tmp.");
     const auto now = fs::file_time_type::clock::now();
     std::vector<fs::path> stale;
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!is_temporary_name(utf8_path(it->path().filename()))) continue;
+        const fs::path filename = it->path().filename();
+        const NativeName name = filename.native();
+        const bool modern = name.starts_with(prefix.native());
+        const size_t legacy_marker = name.starts_with(legacy.native()) ? name.find(marker.native()) : name.npos;
+        if (!modern && legacy_marker == name.npos) continue;
+        const size_t suffix = modern ? prefix.native().size() : legacy_marker + marker.native().size();
+        const unsigned long process = temporary_process(name.substr(suffix), modern ? 10 : 9);
+        if (!process) continue;
         std::error_code status;
         const auto written = fs::last_write_time(it->path(), status);
-        if (!status && fs::is_regular_file(it->symlink_status(status)) && now - written > std::chrono::minutes(10))
+        const auto age = modern ? std::chrono::minutes(10) : std::chrono::hours(24);
+        if (!status && now - written > age && fs::is_regular_file(it->symlink_status(status)) && !process_running(process))
             stale.push_back(it->path());
     }
     for (const fs::path& file : stale) fs::remove(file, ec);
