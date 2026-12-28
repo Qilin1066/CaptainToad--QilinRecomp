@@ -557,6 +557,8 @@ void test_virtual_pool_recycled_backing() {
         return call("nvnMemoryPoolMapVirtual", {at(virtual_pool), 1, at(request)}) == 1;
     };
     check(map_page(0) && map_page(page) && map_page(2 * page), "virtual backing: map three adjacent pages");
+    const auto* mapped_pool = nx::nvn::get<nx::nvn::MemoryPool>(at(virtual_pool));
+    check(mapped_pool && mapped_pool->mappings.size() == 1, "virtual backing: adjacent edits coalesce into one mapping");
     uint64_t available = 0;
     check(nx::nvn::gpu_host(virtual_gpu, &available) && available == bytes,
           "virtual backing: coalesce mappings of the same live physical pool");
@@ -578,9 +580,45 @@ void test_virtual_pool_recycled_backing() {
           "virtual backing: a refreshed page cannot extend into stale adjacent pages");
     check(map_page(page) && nx::nvn::gpu_host(virtual_gpu, &available) == new_memory && available == 2 * page,
           "virtual backing: adjacent refreshed pages can coalesce again");
+    check(mapped_pool && mapped_pool->mappings.size() == 2,
+          "virtual backing: coalescing preserves the boundary between physical pool lifetimes");
     call("nvnMemoryPoolFinalize", {at(reservation)});
     call("nvnMemoryPoolFinalize", {at(virtual_pool)});
     call("nvnMemoryPoolFinalize", {at(physical.object)});
+}
+
+void test_virtual_mapping_coalescing() {
+    constexpr uint64_t page = 4096;
+    Pool physical(5 * page);
+    Opaque virtual_pool{};
+    PoolBuilder reservation{0, physical.size, 0x200};
+    check(call("nvnMemoryPoolInitialize", {at(virtual_pool), at(reservation)}) == 1, "virtual merge: reserve the address range");
+    const auto* state = nx::nvn::get<nx::nvn::MemoryPool>(at(virtual_pool));
+    const uint64_t gpu = call("nvnMemoryPoolGetBufferAddress", {at(virtual_pool)});
+    using Request = std::array<uint64_t, 5>;
+    const auto map = [&](std::span<const Request> requests) {
+        return call("nvnMemoryPoolMapVirtual", {at(virtual_pool), requests.size(), at(requests.front())}) == 1;
+    };
+    const uint64_t backing = at(physical.object);
+    const Request middle{backing, page, page, page, 0};
+    const std::array reverse{Request{backing, 2 * page, 2 * page, page, 0}, middle,
+                             Request{backing, 0, 0, page, 0}};
+    check(map(reverse) && state && state->mappings.size() == 1,
+          "virtual merge: out-of-order adjacent ranges compact once the batch succeeds");
+    const Request hole{0, 0, page, page, 0};
+    uint64_t bytes = 0;
+    check(map(std::span(&hole, 1)) && state && state->mappings.size() == 2 &&
+              nx::nvn::gpu_host(gpu, &bytes) && bytes == page && !nx::nvn::gpu_host(gpu + page),
+          "virtual merge: a partial unmap splits the combined mapping");
+    const Request shifted{backing, 4 * page, page, page, 0};
+    check(map(std::span(&shifted, 1)) && state && state->mappings.size() == 3 &&
+              nx::nvn::gpu_host(gpu, &bytes) && bytes == page,
+          "virtual merge: adjacent virtual pages with different physical offsets stay separate");
+    check(map(std::span(&middle, 1)) && state && state->mappings.size() == 1 &&
+              nx::nvn::gpu_host(gpu, &bytes) && bytes == 3 * page,
+          "virtual merge: restoring a contiguous middle joins both neighbors");
+    call("nvnMemoryPoolFinalize", {at(virtual_pool)});
+    call("nvnMemoryPoolFinalize", {backing});
 }
 
 void test_virtual_pool_mapping_allocation_failure() {
@@ -1461,6 +1499,7 @@ void test_state_left_out() {
 
 int main() {
     test_virtual_pool_recycled_backing();
+    test_virtual_mapping_coalescing();
     test_virtual_pool_mapping_allocation_failure();
     test_state_left_out();
     test_addresses();

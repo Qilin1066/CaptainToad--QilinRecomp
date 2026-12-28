@@ -404,6 +404,31 @@ struct MappingUndo {
     decltype(MemoryPool::mappings)::node_type previous;  // Empty for a newly inserted node.
 };
 
+bool consecutive_mappings(uint64_t left_start, const MemoryPool::Mapping& left,
+                          uint64_t right_start, const MemoryPool::Mapping& right) {
+    return left_start + left.size == right_start && left.physical == right.physical &&
+           (!left.physical || (left.physical_lifetime == right.physical_lifetime &&
+                               left.physical_offset + left.size == right.physical_offset));
+}
+
+// Restore a compact map over the changed intervals and their immediate neighbors. Erasing a merged node cannot allocate.
+void coalesce_mappings(MemoryPool& pool, std::span<const render::MemoryRange> changed) {
+    for (const auto range : changed) {
+        auto first = pool.mappings.lower_bound(range.first);
+        if (first != pool.mappings.begin()) --first;
+        if (first == pool.mappings.end()) continue;
+        auto next = std::next(first);
+        while (next != pool.mappings.end() && first->first <= range.last) {
+            if (consecutive_mappings(first->first, first->second, next->first, next->second)) {
+                first->second.size += next->second.size;
+                next = pool.mappings.erase(next);
+            } else {
+                first = next++;
+            }
+        }
+    }
+}
+
 // objects_lock held exclusively; changed offsets are sorted and coalesced.
 void refresh_virtual_textures(uint64_t guest, const MemoryPool& pool, std::span<const render::MemoryRange> changed,
                               HostRanges& previous);
@@ -472,18 +497,23 @@ bool remap_virtual_pool(uint64_t target, int32_t count, uint64_t requests, HostR
             // Both the guest pool address and its GPU address can be reused.
             lifetime = backing->lifetime;
         }
-        updates.emplace_back(start, MemoryPool::Mapping{physical, lifetime, offset, size});
+        const MemoryPool::Mapping mapping{physical, lifetime, offset, size};
+        // Consecutive requests that touch without overlapping can share one edit.
+        if (!updates.empty() && consecutive_mappings(updates.back().first, updates.back().second, start, mapping))
+            updates.back().second.size += size;
+        else
+            updates.emplace_back(start, mapping);
     }
     std::vector<MappingUndo> undo;
     const bool refresh = !updates.empty() && pool_textures(target);
     render::MemoryRange single;
     std::vector<render::MemoryRange> changed;
     std::span<const render::MemoryRange> changed_offsets;
-    if (refresh && updates.size() == 1) {
+    if (updates.size() == 1) {
         const auto& [start, mapping] = updates.front();
         single = render::MemoryRange::from_size(start, mapping.size);
         changed_offsets = std::span(&single, 1);
-    } else if (refresh) {
+    } else if (!updates.empty()) {
         changed.reserve(updates.size());
         for (const auto& [start, mapping] : updates)
             changed.push_back(render::MemoryRange::from_size(start, mapping.size));
@@ -501,6 +531,8 @@ bool remap_virtual_pool(uint64_t target, int32_t count, uint64_t requests, HostR
         }
         return false;
     }
+    // Joining equivalent nodes cannot affect the texture descriptors just published or the backing they point to.
+    coalesce_mappings(*v, changed_offsets);
     return true;
 } catch (const std::bad_alloc&) {
     // Validation and staging of the request list have no mapping side effects.
