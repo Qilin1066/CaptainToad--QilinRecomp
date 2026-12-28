@@ -3438,6 +3438,15 @@ void texture_written(TextureId id) {
     texture_ahead().written(id);
     post(WrittenWork{id});
 }
+void textures_written(std::span<const TextureId> ids) {
+    if (ids.empty()) return;
+    if (ids.size() == 1) return texture_written(ids.front());
+    Inbox& in = inbox();
+    const std::lock_guard lock(in.mutex);
+    in.reserve_work(ids.size());
+    texture_ahead().written(ids);
+    for (TextureId id : ids) in.enqueue(WrittenWork{id});
+}
 void memory_leaving(uint64_t addr, uint64_t size) {
     if (!size) return;
     MemoryRange range = MemoryRange::from_size(addr, size);

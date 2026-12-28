@@ -901,6 +901,21 @@ void test_texture_ahead(const qilin::host::Gpu& gpu) {
     overlapping.get();
     unrelated.get();
     expect(!ahead.take(checking, pitched, there), "texture ahead: a retired entry stays removed after validation");
+
+    constexpr nx::render::TextureId written_a = 72, written_b = 73;
+    ahead.want(written_a, pitched);
+    ahead.want(written_b, pitched);
+    ahead.wait_idle();
+    padding[0] ^= 0x40;
+    const std::array<nx::render::TextureId, 3> writes{written_a, 9998, written_b};
+    ahead.written(writes);
+    ahead.wait_idle();
+    expect(linear_data(pitched, host_format(pitched.nvn_format), here) &&
+               ahead.take(written_a, pitched, there) && here.bytes == there.bytes &&
+               ahead.take(written_b, pitched, there) && here.bytes == there.bytes,
+           "texture ahead: a batch refreshes every known image even with an unknown image between them");
+    ahead.forget(written_a);
+    ahead.forget(written_b);
 }
 
 void test_row_crew() {

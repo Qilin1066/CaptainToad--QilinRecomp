@@ -69,6 +69,8 @@ void destroy_texture(TextureId id);
 // The game wrote texels into the texture's memory (nvnTextureWriteTexels, a copy into its pool): upload them before
 // the next replayed use.
 void texture_written(TextureId id);
+// Publish the images changed by one pool flush together, in the supplied order.
+void textures_written(std::span<const TextureId> ids);
 // The guest is about to give [addr, addr + size) back to the system: no thread of the renderer's reads textures ahead of
 // their draws from it once this returns (what commands still use, the game itself waits for).
 void memory_leaving(uint64_t addr, uint64_t size);

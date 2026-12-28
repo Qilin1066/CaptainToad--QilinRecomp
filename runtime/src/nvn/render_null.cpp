@@ -17,6 +17,7 @@ void memory_leaving(uint64_t, uint64_t) {}
 void memory_leaving(std::span<MemoryRange>) {}
 void destroy_texture(TextureId) {}
 void texture_written(TextureId) {}
+void textures_written(std::span<const TextureId>) {}
 void create_program(ProgramId, std::span<const ShaderStage>) {}
 void destroy_program(ProgramId) {}
 void register_texture(uint64_t, uint32_t, TextureId, const TextureView&) {}

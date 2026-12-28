@@ -53,12 +53,13 @@ TextureAhead::Entries::iterator TextureAhead::erase(Entries::iterator e) {
 
 void TextureAhead::enqueue(TextureId id, Entry& e) {
     e.turn = ++turns_;
+    const bool wake = queue_.empty();
     if (e.queued) {
         queue_.splice(queue_.end(), queue_, *e.queued);
     } else {
         e.queued = queue_.insert(queue_.end(), id);
     }
-    wake_.notify_one();
+    if (wake) wake_.notify_one();
 }
 
 void TextureAhead::cancel(Entry& e) {
@@ -93,14 +94,23 @@ void TextureAhead::want(TextureId id, const TextureDesc& desc) try {
 } catch (const std::bad_alloc&) {  // (then it is decoded at its draw)
 }
 
-void TextureAhead::written(TextureId id) try {
-    if (!tracked_.load(std::memory_order_acquire)) return;
+void TextureAhead::written(TextureId id) {
+    written(std::span(&id, 1));
+}
+
+void TextureAhead::written(std::span<const TextureId> ids) {
+    if (ids.empty() || !tracked_.load(std::memory_order_acquire)) return;
     const std::lock_guard lock(mutex_);
-    const auto it = entries_.find(id);
-    if (it == entries_.end()) return;
-    drop(it->second);
-    enqueue(id, it->second);
-} catch (const std::bad_alloc&) {
+    for (TextureId id : ids) {
+        const auto it = entries_.find(id);
+        if (it == entries_.end()) continue;
+        drop(it->second);
+        try {
+            enqueue(id, it->second);
+        } catch (const std::bad_alloc&) {
+            // An image that cannot be queued will be decoded at its draw. Invalidate the rest of the batch too.
+        }
+    }
 }
 
 void TextureAhead::forget(TextureId id) {

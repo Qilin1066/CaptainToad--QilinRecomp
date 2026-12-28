@@ -94,6 +94,7 @@ uint64_t g_asked = 0;  // calls into the driver
 
 std::vector<nx::render::TextureId> g_made, g_gone;  // textures the renderer heard of
 std::vector<nx::render::TextureId> g_written;
+size_t g_write_batches = 0;
 std::vector<nx::render::TextureCreation> g_rebound;
 std::vector<std::pair<uint64_t, uint64_t>> g_leaving;
 size_t g_retirement_batches = 0;
@@ -275,6 +276,10 @@ void memory_leaving(std::span<MemoryRange> ranges) {
 }
 void destroy_texture(TextureId id) { g_gone.push_back(id); }
 void texture_written(TextureId id) { g_written.push_back(id); }
+void textures_written(std::span<const TextureId> ids) {
+    ++g_write_batches;
+    g_written.insert(g_written.end(), ids.begin(), ids.end());
+}
 void register_texture(uint64_t, uint32_t, TextureId, const TextureView&) {}
 void register_sampler(uint64_t, uint32_t, const SamplerDesc&) {}
 void set_address_resolver(const uint8_t* (*)(uint64_t)) {}
@@ -1007,9 +1012,11 @@ void test_texture_pool_flush() {
     check(g_written == std::vector<uint64_t>{first_image}, "texture flush: notify an aliased image once");
     flush(1024, 1);
     check(g_written == std::vector<uint64_t>{second_image}, "texture flush: notify just the later image");
+    const auto before_batch = g_write_batches;
     flush(0, pool.size);
-    check(g_written == std::vector<uint64_t>{std::min(first_image, second_image), std::max(first_image, second_image)},
-          "texture flush: notify all distinct overlapping images without touching another pool");
+    check(g_written == std::vector<uint64_t>{std::min(first_image, second_image), std::max(first_image, second_image)} &&
+              g_write_batches == before_batch + 1,
+          "texture flush: batch the distinct overlapping images without touching another pool");
 
     Opaque buffer{};
     BufferBuilder buffer_builder{at(pool.object), 768, 512};

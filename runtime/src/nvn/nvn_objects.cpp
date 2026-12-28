@@ -650,7 +650,7 @@ void flush_pool_textures(uint64_t pool, uint64_t off, uint64_t size, uint64_t ex
     written.push_back(first);
     std::sort(written.begin(), written.end());
     written.erase(std::unique(written.begin(), written.end()), written.end());
-    for (uint64_t id : written) render::texture_written(id);
+    render::textures_written(written);
 }
 
 void MemoryPoolFlushMappedRange(CPU& c) {  // (NVNmemoryPool*, ptrdiff_t offset, size_t size)

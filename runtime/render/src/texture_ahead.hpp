@@ -31,6 +31,7 @@ public:
     // Any thread. A texture made, or written to anew: `desc` as create_texture's.
     void want(TextureId id, const TextureDesc& desc);
     void written(TextureId id);  // (one not known here: nothing)
+    void written(std::span<const TextureId> ids);
     void forget(TextureId id);
     // The renderer, at the first draw: true with the texels in `out` if they were decoded and are still the memory's.
     bool take(TextureId id, const TextureDesc& desc, LinearData& out);
