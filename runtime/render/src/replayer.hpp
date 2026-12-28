@@ -279,7 +279,8 @@ enum Stat : uint32_t {
     kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kReadHintRangesReused, kTargetLocationsReused,
     kFixedFeedbackLodsUsed, kFeedbackPoolSourcesReused, kSameDrawFeedbackCopiesReused,
     kCleanCopyMipsSkipped, kJoinBarrierEntriesSkipped, kIndexedMipBarriers, kOverwrittenColorClearsSkipped,
-    kHeldDrainLookupsSkipped, kHeldQueueDuplicatesSkipped, kHeldUnclearedSlotsSkipped, kHeldEmptyAliasSlotsSkipped, kStatCount
+    kHeldDrainLookupsSkipped, kHeldQueueDuplicatesSkipped, kHeldUnclearedSlotsSkipped, kHeldEmptyAliasSlotsSkipped,
+    kClearFormatLookupsSkipped, kFloatClearColorsCopied, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -1168,6 +1169,7 @@ private:
     uint32_t pass_format_slots_ = 0;
     std::array<VkFormat, 9> pass_formats_{};
     std::array<uint32_t, 9> pass_nvn_{};  // the targets' NVN formats (the pipeline manifest's)
+    std::array<Numeric, 8> pass_color_numeric_{};  // the resolved Vulkan colour attachments' clear types
     bool point_size_told_ = false;     // the log told once: a point draw whose size isn't applied
     bool bias_fallback_told_ = false;  // the log told once: polygon offset on a float depth buffer without depth bias control
     uint32_t depth_bias_guest_bits_ = 0;

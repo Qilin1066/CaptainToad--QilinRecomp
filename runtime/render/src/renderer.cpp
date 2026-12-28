@@ -745,7 +745,8 @@ void Replayer::log_stats(uint64_t presents) {
         "uniform-sets-after-unrelated-bind", "uniform-places-kept-with-new-support", "read-hint-ranges-reused", "target-locations-reused",
         "fixed-feedback-lods-used", "feedback-pool-sources-reused", "same-draw-feedback-copies-reused",
         "clean-copy-mips-skipped", "join-barrier-entries-skipped", "indexed-mip-barriers", "overwritten-color-clears-skipped",
-        "held-drain-lookups-skipped", "held-queue-duplicates-skipped", "held-uncleared-slots-skipped", "held-empty-alias-slots-skipped"};
+        "held-drain-lookups-skipped", "held-queue-duplicates-skipped", "held-uncleared-slots-skipped", "held-empty-alias-slots-skipped",
+        "clear-format-lookups-skipped", "float-clear-colors-copied"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -2063,7 +2064,9 @@ bool Replayer::begin_pass() {
     const auto set_format = [&](size_t slot, VkFormat format, uint32_t nvn) {
         format_slots |= 1u << slot;
         pass_has_[slot] = true;
-        if (pass_formats_[slot] == format && pass_nvn_[slot] == nvn) return;
+        const bool format_changed = pass_formats_[slot] != format;
+        if (!format_changed && pass_nvn_[slot] == nvn) return;
+        if (format_changed && slot < pass_color_numeric_.size()) pass_color_numeric_[slot] = numeric_of(format);
         pass_formats_[slot] = format;
         pass_nvn_[slot] = nvn;
         formats_changed = true;
@@ -2559,24 +2562,28 @@ void Replayer::clear_color(const ClearColor& c) {
     const VkRect2D rect = clear_rect();
     if (rect.extent.width == 0) return;
     note_attachment_writes(1u << c.index);
-    const HostFormat format = host_format(pass_nvn_[c.index]);
-    VkClearAttachment a{};
-    a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    a.colorAttachment = c.index;
-    for (int k = 0; k < 4; ++k) {
-        switch (pass_formats_[c.index] == format.vk ? format.numeric : Numeric::float_) {
-            case Numeric::uint: a.clearValue.color.uint32[k] = clear_integer<uint32_t>(c.rgba[k]); break;
-            case Numeric::sint: a.clearValue.color.int32[k] = clear_integer<int32_t>(c.rgba[k]); break;
-            default: a.clearValue.color.float32[k] = c.rgba[k]; break;
-        }
+    VkClearValue value{};
+    if (stats_on_) ++stats_[kClearFormatLookupsSkipped];
+    switch (pass_color_numeric_[c.index]) {
+        case Numeric::uint:
+            for (size_t k = 0; k < std::size(c.rgba); ++k) value.color.uint32[k] = clear_integer<uint32_t>(c.rgba[k]);
+            break;
+        case Numeric::sint:
+            for (size_t k = 0; k < std::size(c.rgba); ++k) value.color.int32[k] = clear_integer<int32_t>(c.rgba[k]);
+            break;
+        case Numeric::float_:
+            std::memcpy(value.color.float32, c.rgba, sizeof c.rgba);
+            if (stats_on_) ++stats_[kFloatClearColorsCopied];
+            break;
     }
     if (!pass_begun_ && whole_pass(rect)) {  // nothing drawn yet: the target needn't be read first
         pass_color_[c.index].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        pass_color_[c.index].clearValue = a.clearValue;
+        pass_color_[c.index].clearValue = value;
         pass_clear_slots_ |= 1u << c.index;
         return;
     }
     start_pass();
+    const VkClearAttachment a{VK_IMAGE_ASPECT_COLOR_BIT, c.index, value};
     const VkClearRect r{rect, 0, 1};
     vkCmdClearAttachments(cur_->cmd, 1, &a, 1, &r);
 }

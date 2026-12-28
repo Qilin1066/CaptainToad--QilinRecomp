@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <random>
@@ -2414,6 +2415,50 @@ int main() {
         expect(is(img, 16, 0, 255, 255, 255), "new texture: nothing outside");
     }
     destroy_texture(kCleared);
+
+    // A bound view changes the clear type without changing the texture's backing bytes.
+    {
+        VkFormatProperties uint_props{}, sint_props{};
+        vkGetPhysicalDeviceFormatProperties(display.gpu().physical, VK_FORMAT_R8G8B8A8_UINT, &uint_props);
+        vkGetPhysicalDeviceFormatProperties(display.gpu().physical, VK_FORMAT_R8G8B8A8_SINT, &sint_props);
+        if (uint_props.optimalTilingFeatures & sint_props.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
+            constexpr TextureId integer_cleared = 0xA008;
+            std::array<uint8_t, 8 * 8 * 4> pixels{};
+            auto desc = target_desc(kRgba8, 8, 8, false);
+            desc.cpu_visible = true;
+            desc.memory = pixels.data();
+            desc.storage_size = pixels.size();
+            desc.stride = 8 * 4;
+            create_texture(integer_cleared, desc);
+            SetRenderTargets unsigned_view{{integer_cleared}, 0, {}};
+            unsigned_view.views[0].nvn_format = 0x27;  // RGBA8_UINT
+            auto signed_view = unsigned_view;
+            signed_view.views[0].nvn_format = 0x28;  // RGBA8_SINT
+            const auto has_pixel = [&](size_t x, std::array<uint8_t, 4> value) {
+                return std::equal(value.begin(), value.end(), pixels.begin() + x * 4);
+            };
+            const float nan = std::numeric_limits<float>::quiet_NaN();
+            run({unsigned_view, SetScissor{whole()}, ClearColor{0, {44.75f, -1, nan, 255}, 0xF}});
+            finish();
+            expect(has_pixel(0, {44, 0, 0, 255}), "full unsigned clear truncates fractions and clamps negatives and NaN");
+
+            run({ClearColor{0, {0, 73, 0, 0}, 0x2}});
+            finish();
+            expect(has_pixel(0, {44, 73, 0, 255}), "masked unsigned clear uses the attachment view's numeric type");
+
+            run({signed_view, SetScissor{{0, 0, 4, 8}}, ClearColor{0, {-7.75f, 17, -127, 126}, 0xF}});
+            finish();
+            expect(has_pixel(0, {249, 17, 129, 126}) && has_pixel(5, {44, 73, 0, 255}),
+                   "a clipped signed clear changes the view type and preserves unscissored texels");
+
+            run({SetRenderTargets{{integer_cleared}, 0, {}}, SetScissor{whole()}, ClearColor{0, {1, 0, 1, 1}, 0xF}});
+            finish();
+            expect(has_pixel(0, {255, 0, 255, 255}) && has_pixel(5, {255, 0, 255, 255}),
+                   "restoring the ordinary view returns to normalized floating-point clears");
+            destroy_texture(integer_cleared);
+            finish();
+        }
+    }
 
     // 17. Textures in a CPU-visible pool: what the GPU drew goes back into their memory once the frame is done, in
     //     rows `stride` apart for a pitch texture and tiled for a block-linear one (a byte's GOB address).

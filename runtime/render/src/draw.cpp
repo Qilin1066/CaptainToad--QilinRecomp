@@ -2705,8 +2705,8 @@ void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) 
     pass_area_ = {{0, 0}, {at.width, at.height}};
     const VkRect2D rect = clear_rect();
     if (!rect.extent.width || !rect.extent.height) return;
-    const HostFormat format = host_format(at.nvn_format);
-    const Numeric numeric = at.format == format.vk ? format.numeric : Numeric::float_;
+    const Numeric numeric = numeric_of(at.format);
+    if (stats_on_) ++stats_[kClearFormatLookupsSkipped];
     barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
     note_target_write(*t, at.level, at.layer, 1);
     if (!at.level && !at.layer) mark_written(targets_.colors[index], *t);
