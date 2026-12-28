@@ -188,6 +188,7 @@ void set_pad_source(PadSource* source) {
     if (detail::g_source == source) return;
     detail::stop_vibration();
     detail::clear_npad_history();
+    detail::clear_touch_contact();
     detail::reset_motion_inputs();
     detail::g_recentre_held = {};
     detail::g_kept = {};

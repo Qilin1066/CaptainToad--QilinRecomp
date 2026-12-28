@@ -73,6 +73,7 @@ inline uint8_t style_index(uint32_t style) {
 uint64_t now_ns();
 void reset_npad();
 void clear_npad_history();
+void clear_touch_contact();
 bool npad_available(int slot);
 // The style an npad id slot is connected as now (0: none).
 uint32_t npad_style(int slot);

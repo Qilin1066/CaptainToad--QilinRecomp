@@ -759,6 +759,11 @@ void clear_npad_history() {
     g_first_player_buttons.store(0, std::memory_order_relaxed);
 }
 
+void clear_touch_contact() {
+    g_touch.input = TouchInput::None;
+    g_touch.last_ns = 0;
+}
+
 void reset_motion() {
     for (Motion& m : g_motion) m = Motion{};
     g_seven_sampling = 0;

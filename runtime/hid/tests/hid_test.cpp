@@ -577,6 +577,25 @@ void touch_tests(Fake& fake) {
     fake.finger = false;
     fake.focus = true;
 
+    fake.has_mouse = fake.left = true;
+    fake.mx = 0.0f;
+    hle(kTouch, addr(&t));
+    check(t.count == 1 && t.touches[0].attributes == kTouchStart, "a mouse contact is active before replacing the source");
+    const int64_t previous_sample = t.sampling_number;
+    Fake replacement;
+    replacement.has_mouse = replacement.left = true;
+    replacement.mx = 2.0f;
+    set_pad_source(&replacement);
+    hle(kTouch, addr(&t));
+    check(t.count == 0 && t.sampling_number == previous_sample + 1,
+          "a replacement mouse pressed outside the picture cannot extend the previous source's drag");
+    replacement.mx = -0.5f;
+    hle(kTouch, addr(&t));
+    check(t.count == 1 && t.touches[0].x == 320 && t.touches[0].attributes == kTouchStart && t.touches[0].delta_time == 0 &&
+              t.sampling_number == previous_sample + 2, "the replacement mouse starts its own contact without resetting sampling");
+    set_pad_source(&fake);
+    fake.has_mouse = fake.left = false;
+
     // The stick pointer: R3 turns it on, the right stick moves it, RB touches.
     const uint32_t handheld = kNpadHandheld;
     NpadState st{};
