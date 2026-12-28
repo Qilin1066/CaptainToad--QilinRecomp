@@ -757,14 +757,21 @@ VkDescriptorSet set_from(VkDevice device, VkDescriptorPool pool, VkDescriptorSet
 
 }  // namespace
 
-VkDescriptorPool Replayer::new_pool(uint32_t sets, std::span<const VkDescriptorPoolSize> sizes) {
+void Replayer::append_pool(std::vector<VkDescriptorPool>& pools, uint32_t sets, std::span<const VkDescriptorPoolSize> sizes) {
     auto ci = vk<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
     ci.maxSets = sets;
     ci.poolSizeCount = uint32_t(sizes.size());
     ci.pPoolSizes = sizes.data();
-    VkDescriptorPool pool = VK_NULL_HANDLE;
-    with_room([&] { return vkCreateDescriptorPool(gpu_.device, &ci, nullptr, &pool); }, "vkCreateDescriptorPool");
-    return pool;
+    // Allocate space for the handle before the driver creates a pool.
+    pools.push_back(VK_NULL_HANDLE);
+    try {
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        with_room([&] { return vkCreateDescriptorPool(gpu_.device, &ci, nullptr, &pool); }, "vkCreateDescriptorPool");
+        pools.back() = pool;
+    } catch (...) {
+        pools.pop_back();
+        throw;
+    }
 }
 
 // The sets that name something destroyed: out, and their places free for others.
@@ -788,13 +795,14 @@ void SetCache::sweep() {
 VkDescriptorSet Replayer::allocate_set(VkDescriptorSetLayout layout) {
     static constexpr VkDescriptorPoolSize kSizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8192},         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4096},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
         {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 512},    {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 512},
         {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 64}};
     Frame& f = *cur_;
     f.pool_used = true;
     for (int fresh = 0;; ++f.pool) {
-        if (f.pool == f.pools.size()) f.pools.push_back(new_pool(2048, kSizes)), ++fresh;
+        if (f.pool == f.pools.size()) append_pool(f.pools, 2048, kSizes), ++fresh;
         if (const VkDescriptorSet set = set_from(gpu_.device, f.pools[f.pool], layout)) return set;
         if (fresh == 1) make_room();
         else if (fresh > 2) check(VK_ERROR_OUT_OF_HOST_MEMORY, "vkAllocateDescriptorSets");  // (ends the game, saying so)
@@ -827,9 +835,13 @@ VkDescriptorSet Replayer::kept_set(VkDescriptorSetLayout layout, const std::vect
     }
     if (!e.set && !c.pools.empty()) e.set = set_from(gpu_.device, c.pools.back(), layout);
     if (!e.set) {
-        c.pools.push_back(new_pool(1024, kSizes));
+        append_pool(c.pools, 1024, kSizes);
         e.set = set_from(gpu_.device, c.pools.back(), layout);
-        if (!e.set) return allocate_set(layout);  // (more than a whole pool holds)
+        if (!e.set) {
+            const VkDescriptorSet transient = allocate_set(layout);
+            write_set(transient, bindings);
+            return transient;
+        }
     }
     e.layout = layout, e.bindings = bindings;
     write_set(e.set, bindings);

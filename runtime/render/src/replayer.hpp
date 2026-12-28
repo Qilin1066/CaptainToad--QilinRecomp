@@ -1099,7 +1099,7 @@ private:
     Texture* find_texture(const TexUse& u);
     void prepare_textures(const Program& program, std::vector<TexUse>& uses, bool compute);
     void bind_resources(Program& p, VkPipelineBindPoint point, const std::vector<TexUse>& uses, const Slice& support);
-    VkDescriptorPool new_pool(uint32_t sets, std::span<const VkDescriptorPoolSize> sizes);
+    void append_pool(std::vector<VkDescriptorPool>& pools, uint32_t sets, std::span<const VkDescriptorPoolSize> sizes);
     VkDescriptorSet allocate_set(VkDescriptorSetLayout layout);  // for this frame
     void bind_uniform(const BindUniformBuffer& b) {
         const size_t stage = std::min<size_t>(size_t(b.stage), 5);

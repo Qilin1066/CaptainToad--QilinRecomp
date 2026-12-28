@@ -206,6 +206,51 @@ void check_timing_device_loss(const qilin::host::Gpu& gpu) {
     vk_count::set_environment("TOAD_GPU_PASSES", "0");
 }
 
+void check_descriptor_fallback(const std::vector<Command>& draw) {
+    static PFN_vkCreateDescriptorPool create = nullptr;
+    static PFN_vkAllocateDescriptorSets allocate = nullptr;
+    static PFN_vkUpdateDescriptorSets update = nullptr;
+    static VkDescriptorSet transient = VK_NULL_HANDLE;
+    static unsigned requests = 0, writes = 0;
+    static bool dynamic_capacity = false;
+    transient = VK_NULL_HANDLE;
+    requests = writes = 0;
+    dynamic_capacity = false;
+    create = std::exchange(vkCreateDescriptorPool,
+        +[](VkDevice device, const VkDescriptorPoolCreateInfo* info, const VkAllocationCallbacks* callbacks, VkDescriptorPool* pool) {
+            if (info->maxSets == 2048)
+                dynamic_capacity = std::ranges::any_of(std::span(info->pPoolSizes, info->poolSizeCount), [](const auto& size) {
+                    return size.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC && size.descriptorCount != 0;
+                });
+            return create(device, info, callbacks, pool);
+        });
+    allocate = std::exchange(vkAllocateDescriptorSets,
+        +[](VkDevice device, const VkDescriptorSetAllocateInfo* info, VkDescriptorSet* set) {
+            if (++requests == 1) return VK_ERROR_OUT_OF_POOL_MEMORY;
+            const VkResult result = allocate(device, info, set);
+            if (requests == 2 && result == VK_SUCCESS) transient = *set;
+            return result;
+        });
+    update = std::exchange(vkUpdateDescriptorSets,
+        +[](VkDevice device, uint32_t count, const VkWriteDescriptorSet* entries, uint32_t copies, const VkCopyDescriptorSet* copy) {
+            for (uint32_t i = 0; i < count; ++i)
+                if (entries[i].dstSet == transient) ++writes;
+            update(device, count, entries, copies, copy);
+        });
+    // Observe descriptor writes without asking the driver to draw from a set
+    // that the old code left uninitialized.
+    const auto indexed = std::exchange(vkCmdDrawIndexed,
+        +[](VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {});
+    replayed(draw);
+    vkCmdDrawIndexed = indexed;
+    vkUpdateDescriptorSets = update;
+    vkAllocateDescriptorSets = allocate;
+    vkCreateDescriptorPool = create;
+    same("descriptor fallback", "frame pool can allocate dynamic uniform descriptors", dynamic_capacity, true);
+    same("descriptor fallback", "a transient set allocated", transient != VK_NULL_HANDLE, true);
+    expect(writes > 0, "descriptor fallback", "transient descriptor set was written", writes, 1);
+}
+
 void check(const char* scene, const vk_count::Counts& c, const Want& w) {
     const vk_count::Attachments t = c.all_targets();
     same(scene, "passes", c.passes, w.passes);
@@ -836,6 +881,7 @@ int main() {
         vkDestroyDescriptorPool = real_destroy;
         display.renew_device();
         attach(display);
+        check_descriptor_fallback(draw);
         replayed(draw);
     }
     detach();
