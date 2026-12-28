@@ -672,6 +672,109 @@ void test_virtual_pool_mapping_allocation_failure() {
     call("nvnMemoryPoolFinalize", {at(physical.object)});
 }
 
+void test_virtual_mapping_page_model() {
+    constexpr size_t pages = 32, page_size = 64;
+    Pool first(pages * page_size), second(pages * page_size);
+    const std::array backings{&first, &second};
+    const auto value_at = [](size_t pool, size_t page) { return uint32_t((pool + 1) * 100 + page); };
+    for (size_t pool = 0; pool < backings.size(); ++pool)
+        for (size_t page = 0; page < pages; ++page)
+            put(reinterpret_cast<uint64_t>(backings[pool]->memory.get()) + page * page_size, value_at(pool, page));
+
+    Opaque virtual_pool{};
+    PoolBuilder reservation{0, pages * page_size, 0x200};
+    check(call("nvnMemoryPoolInitialize", {at(virtual_pool), at(reservation)}) == 1, "virtual model: reserve the pool");
+    const uint64_t gpu = call("nvnMemoryPoolGetBufferAddress", {at(virtual_pool)});
+    std::array<Opaque, pages> textures{};
+    TextureBuilder builder;
+    builder.pool = at(virtual_pool);
+    builder.width = builder.height = 1;
+    builder.stride = 32;
+    for (size_t i = 0; i < pages; ++i) {
+        builder.offset = i * page_size;
+        check(call("nvnTextureInitialize", {at(textures[i]), at(builder)}) == 1, "virtual model: initialize an unmapped texture");
+    }
+
+    struct Binding {
+        size_t pool = 2, offset = 0;  // pool 2 denotes an unmapped page.
+        bool operator==(const Binding&) const = default;
+    };
+    std::array<Binding, pages> mapped{};
+    uint32_t seed = 0x592137abu;
+    const auto next = [&] {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+    const std::array<int32_t, 6> region{0, 0, 0, 1, 1, 1};
+    using Request = std::array<uint64_t, 5>;
+    bool agrees = true;
+    size_t rejections = 0;
+    for (size_t round = 0; round < 240 && agrees; ++round) {
+        auto wanted = mapped;
+        std::array<Request, 5> requests{};
+        size_t count = 1 + next() % 4;
+        for (size_t i = 0; i < count; ++i) {
+            const size_t length = 1 + next() % 6;
+            const size_t destination = next() % (pages - length + 1);
+            const size_t source = next() % (pages - length + 1);
+            const size_t pool = next() % 3;
+            requests[i] = {pool < backings.size() ? at(backings[pool]->object) : 0,
+                           source * page_size, destination * page_size, length * page_size, 0};
+            for (size_t j = 0; j < length; ++j)
+                wanted[destination + j] = pool < backings.size() ? Binding{pool, source + j} : Binding{};
+        }
+        size_t changed = 0;
+        bool retires_backing = false;
+        for (size_t i = 0; i < pages; ++i) {
+            if (mapped[i] == wanted[i]) continue;
+            ++changed;
+            retires_backing |= mapped[i].pool < backings.size();
+        }
+        const bool invalid = round % 17 == 0;
+        const bool refused = !invalid && changed && round % 13 == 0;
+        if (invalid) requests[count++] = {at(first.object), 0, pages * page_size, page_size, 0};
+        const size_t fences = g_finished_tickets;
+        g_rebound.clear();
+        g_leaving.clear();
+        g_refuse_texture_batch = refused;
+        const bool applied = call("nvnMemoryPoolMapVirtual", {at(virtual_pool), count, at(requests)}) == 1;
+        g_refuse_texture_batch = false;
+        agrees &= applied == (!invalid && !refused);
+        agrees &= g_rebound.size() == (applied ? changed : 0);
+        agrees &= g_finished_tickets == fences + (applied && retires_backing);
+        if (applied) mapped = wanted;
+        else ++rejections;
+
+        for (size_t page = 0; page < pages; ++page) {
+            const auto binding = mapped[page];
+            const bool backed = binding.pool < backings.size();
+            uint64_t memory = 0, span = 0;
+            uint32_t value = UINT32_MAX;
+            if (backed) {
+                memory = reinterpret_cast<uint64_t>(backings[binding.pool]->memory.get()) + binding.offset * page_size;
+                value = value_at(binding.pool, binding.offset);
+                size_t end = page + 1;
+                while (end < pages && mapped[end] == Binding{binding.pool, binding.offset + end - page}) ++end;
+                span = (end - page) * page_size;
+            }
+            uint64_t available = UINT64_MAX;
+            agrees &= nx::nvn::gpu_host(gpu + page * page_size, &available) == memory && available == span;
+            agrees &= nx::nvn::gpu_host(gpu + page * page_size, &available, 32) == memory &&
+                      available == std::min<uint64_t>(span, 32);
+            uint32_t actual = UINT32_MAX;
+            call("nvnTextureReadTexels", {at(textures[page]), 0, at(region), at(actual)});
+            agrees &= actual == value;
+        }
+        if (!agrees) std::printf("virtual model: mismatch in batch %zu\n", round);
+    }
+    check(agrees && rejections >= 20, "virtual model: CPU reads, GPU spans, renderer changes and rollback match 240 deterministic batches");
+    call("nvnMemoryPoolFinalize", {at(virtual_pool)});
+    call("nvnMemoryPoolFinalize", {at(first.object)});
+    call("nvnMemoryPoolFinalize", {at(second.object)});
+}
+
 void test_buffer_pool_storage() {
     Pool pool(4096);
     BufferBuilder builder{at(pool.object), 4096 - 64, 64};
@@ -1509,6 +1612,7 @@ int main() {
     test_virtual_pool_recycled_backing();
     test_virtual_mapping_coalescing();
     test_virtual_pool_mapping_allocation_failure();
+    test_virtual_mapping_page_model();
     test_state_left_out();
     test_addresses();
     test_address_range();
