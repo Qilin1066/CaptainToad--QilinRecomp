@@ -984,6 +984,45 @@ int main() {
         }
     }
 
+    // Native BC copies allow partial blocks only at both mip edges.
+    if (nx::render::detail::host_format(0x42).vk == VK_FORMAT_BC1_RGBA_UNORM_BLOCK) {
+        constexpr TextureId src = 0x22305, dst = 0x22306;
+        const std::array<uint8_t, 32> src_bytes{};
+        const std::array<uint8_t, 48> dst_bytes{};
+        TextureDesc desc;
+        desc.nvn_format = 0x42;  // BC1 RGBA
+        desc.width = desc.height = 6;
+        desc.memory = src_bytes.data();
+        desc.storage_size = src_bytes.size();
+        desc.stride = 16;
+        create_texture(src, desc);
+        desc.width = 10;
+        desc.memory = dst_bytes.data();
+        desc.storage_size = dst_bytes.size();
+        desc.stride = 24;
+        create_texture(dst, desc);
+        static PFN_vkCmdCopyImage copy = nullptr;
+        static std::vector<VkImageCopy> regions;
+        copy = std::exchange(vkCmdCopyImage, +[](VkCommandBuffer cmd, VkImage from, VkImageLayout in,
+                                               VkImage to, VkImageLayout out, uint32_t n, const VkImageCopy* copies) {
+            regions.insert(regions.end(), copies, copies + n);
+            copy(cmd, from, in, to, out, n, copies);
+        });
+        run({CopyTexture{src, dst, 0, 0, {0, 0, 4, 4}, {0, 0, 4, 4}},
+             CopyTexture{src, dst, 0, 0, {4, 4, 4, 4}, {8, 4, 4, 4}},  // clips to both mip edges
+             CopyTexture{src, dst, 0, 0, {1, 0, 4, 4}, {4, 0, 4, 4}},  // source offset inside a block
+             CopyTexture{src, dst, 0, 0, {0, 0, 4, 4}, {4, 1, 4, 4}},  // destination offset inside a block
+             CopyTexture{src, dst, 0, 0, {4, 4, 2, 2}, {4, 4, 2, 2}},  // destination width ends inside the mip
+             CopyTexture{src, dst, 0, 0, {0, 0, 4, 2}, {4, 4, 4, 2}}});  // source height ends inside the mip
+        finish();
+        vkCmdCopyImage = copy;
+        expect(regions.size() == 2 && regions[0].extent.width == 4 && regions[0].extent.height == 4 &&
+                   regions[1].srcOffset.x == 4 && regions[1].dstOffset.x == 8 &&
+                   regions[1].extent.width == 2 && regions[1].extent.height == 2,
+               "copy: native BC permits full and edge blocks and drops interior partial blocks");
+        destroy_texture(src), destroy_texture(dst);
+    }
+
     // Resolve a subrange of a multisampled array into an offset in a 3D image.
     {
         constexpr VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;

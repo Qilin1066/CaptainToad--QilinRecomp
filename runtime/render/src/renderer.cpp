@@ -2669,6 +2669,15 @@ bool clip(int32_t& x, int32_t& y, int64_t& w, int64_t& h, uint32_t lw, uint32_t 
     return w > 0 && h > 0;
 }
 bool ranges_meet(int64_t a, int64_t an, int64_t b, int64_t bn) { return a < b + bn && b < a + an; }
+
+bool block_aligned_copy(const Texture& t, int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t mip_w, uint32_t mip_h) {
+    const HostFormat& format = t.format;
+    if (format.decode || format.vk != t.gpu.format) return true;  // the host image has individual texels
+    const auto aligned = [](uint32_t offset, uint32_t size, uint32_t edge, uint32_t block) {
+        return offset % block == 0 && (size % block == 0 || offset + size == edge);
+    };
+    return aligned(uint32_t(x), w, mip_w, format.block_width) && aligned(uint32_t(y), h, mip_h, format.block_height);
+}
 }  // namespace
 
 void Replayer::copy(const CopyTexture& c) {
@@ -2695,8 +2704,9 @@ void Replayer::copy(const CopyTexture& c) {
     on_upscaled(c.src, sl, sx, sy, sw, sh);
     on_upscaled(c.dst, dl, dx, dy, dw, dh);
     const bool same_size = sw == dw && sh == dh;
+    const uint32_t src_width = std::max(si.width >> sl, 1u), src_height = std::max(si.height >> sl, 1u);
     const uint32_t dst_width = std::max(di.width >> dl, 1u), dst_height = std::max(di.height >> dl, 1u);
-    if (!clip(sx, sy, sw, sh, std::max(si.width >> sl, 1u), std::max(si.height >> sl, 1u)) ||
+    if (!clip(sx, sy, sw, sh, src_width, src_height) ||
         !clip(dx, dy, dw, dh, dst_width, dst_height))
         return;
     // The z ranges: layers of an array image, slices of a 3D one (at the level), as many as both have.
@@ -2741,6 +2751,13 @@ void Replayer::copy(const CopyTexture& c) {
     const VkImageLayout dlay = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     const auto copied_width = static_cast<uint32_t>(blit ? dw : std::min(sw, dw));
     const auto copied_height = static_cast<uint32_t>(blit ? dh : std::min(sh, dh));
+    if (direct && (s->format.block_width > 1 || s->format.block_height > 1 ||
+                   d->format.block_width > 1 || d->format.block_height > 1) &&
+        (!block_aligned_copy(*s, sx, sy, copied_width, copied_height, src_width, src_height) ||
+         !block_aligned_copy(*d, dx, dy, copied_width, copied_height, dst_width, dst_height))) {
+        note(failed, 10, "copy region does not align with the compressed texture's blocks: dropped");
+        return;
+    }
     const bool whole_level = !dx && !dy && copied_width == dst_width && copied_height == dst_height;
     const bool all = whole_level && di.levels == 1 && zn == d_count;
     const bool staged_blit = blit && !blit_layers;
