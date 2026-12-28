@@ -97,12 +97,13 @@ void set_hooks(Hooks hooks) {
 void apply_settings(const Settings& s, Apply when) {
     std::lock_guard lock(g_lock);
     const bool startup = when == Apply::startup || !g_started;
-    // The channel count and the language are the game's from its start: a change waits for the next one. The
-    // console's mode changes as the game runs (the game is told, as when a Switch is docked or undocked).
+    // The channel count, language and graphics device are chosen at startup. The console's mode changes as the
+    // game runs (the game is told, as when a Switch is docked or undocked).
     Settings now = s;
     if (!startup) {
         now.channels = g_applied.channels;
         now.language = g_applied.language;
+        now.gpu = g_applied.gpu;
     }
     if (!startup && now == g_applied) return;
     const bool mode_changed = now.mode != g_applied.mode;

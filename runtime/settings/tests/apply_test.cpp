@@ -101,6 +101,7 @@ int main() {
     s.volume = 70;
     s.stick_threshold = 30;
     s.language = "de";
+    s.gpu = "Integrated graphics";
     apply_settings(s, Apply::startup);
     check(languages.size() == 1 && languages[0] == "de", "the language goes out at the start");
 
@@ -142,6 +143,12 @@ int main() {
     apply_settings(startup_only, Apply::change);
     check(g_game_sets == 1 && g_hid_sets == 1 && host_calls == 1 && volumes.size() == 1,
           "a change limited to restart-only settings has no live side effects");
+    Settings next_gpu = s;
+    next_gpu.gpu = "Discrete graphics";
+    apply_settings(next_gpu, Apply::change);
+    check(g_game_sets == 1 && g_hid_sets == 1 && host_calls == 1 && applied().gpu == s.gpu &&
+              restart_needed(s, next_gpu) == std::vector<std::string>{"Graphics device"},
+          "a graphics device change waits for the next start without disturbing the live settings");
 
     // ---- a change: live settings go out (the mode too: the console undocked), the channels wait
     Settings c = s;
@@ -151,6 +158,7 @@ int main() {
     c.volume = 20;
     c.mute_unfocused = true;
     c.language = "ja";
+    c.gpu = next_gpu.gpu;
     c.hud = Hud::edges;
     c.sound_device = "Headphones";
     c.sound_latency_ms = 60;
@@ -159,6 +167,7 @@ int main() {
     check(outputs.size() == 1 && outputs[0].first == "Headphones" && outputs[0].second == 60u,
           "a change of sound device and latency goes out");
     check(languages.size() == 1 && applied().language == "de", "a change of language waits for the next start");
+    check(applied().gpu == s.gpu && host_seen.gpu == s.gpu, "live changes leave the startup graphics device in effect");
     check(g_game.frame_rate == kUnlockedFps, "a change of frame rate goes out");
     check(g_hid.handheld, "a change of mode goes out to the input library");
     check(modes == 2 && handheld, "the core is told of a mode change (it tells the game)");
@@ -166,7 +175,7 @@ int main() {
     check(applied().mode == Mode::handheld && applied().channels == Channels::surround, "applied() says what is in effect");
     check(volumes.back() == std::make_pair(20u, false), "the new volume, focused");
     const std::vector<std::string> later = restart_needed(s, c);
-    check(later.size() == 2 && later[0] == "Language" && later[1] == "Speakers", "the menu is told what waits");
+    check(later == std::vector<std::string>{"Language", "Graphics device", "Speakers"}, "the menu is told what waits");
     Settings v = s;
     v.aspect = Aspect::r32_9, v.internal_scale = 300, v.gpu = "Other";
     const std::vector<std::string> later2 = restart_needed(s, v);
@@ -279,6 +288,7 @@ int main() {
     check(modes == 4 && handheld && g_hid.handheld, "at a start the mode goes out");
     check(g_channels == 2, "at a start the channels go out");
     check(languages.size() == 2 && languages[1] == "ja", "at a start the language goes out");
+    check(applied().gpu == next_gpu.gpu && host_seen.gpu == next_gpu.gpu, "at a start the graphics device preference goes out");
 
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
