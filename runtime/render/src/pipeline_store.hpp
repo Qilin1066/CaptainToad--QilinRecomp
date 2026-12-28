@@ -48,12 +48,14 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "nx/render/pipelines.hpp"
@@ -179,7 +181,15 @@ public:
     CompileQueue(const CompileQueue&) = delete;
     CompileQueue& operator=(const CompileQueue&) = delete;
 
-    bool push(std::function<void()> job, Priority priority);  // false once stopped (the job is dropped)
+    // False if the queue stopped or could not allocate storage for this job.
+    template <class Job>
+    bool push(Job&& job, Priority priority) {
+        try {
+            return enqueue(std::function<void()>(std::forward<Job>(job)), priority);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
     void wait_idle();                                          // nothing queued and nothing running
     void stop();
     unsigned threads() const { return unsigned(threads_.size()); }
@@ -187,6 +197,7 @@ public:
     size_t queued() const;
 
 private:
+    bool enqueue(std::function<void()> job, Priority priority);
     void work();
     mutable std::mutex mutex_;
     std::condition_variable wake_, idle_;

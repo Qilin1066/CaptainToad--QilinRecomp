@@ -216,14 +216,20 @@ struct GraphicsBuild {
 
 CompileQueue::CompileQueue(unsigned threads) {
     threads = std::clamp(threads, 1u, 64u);
-    for (unsigned k = 0; k < threads; ++k) {
+    const auto run = [this] { work(); };
+    // The first worker must have an owner before it starts. Destroying an
+    // unclaimed, joinable std::thread on a vector allocation failure terminates.
+    threads_.emplace_back();
+    threads_.back() = qilin::host::needed_thread(run);
+    for (unsigned k = 1; k < threads; ++k) {
         try {
-            const auto run = [this] { work(); };
-            if (k == 0) threads_.push_back(qilin::host::needed_thread(run));  // (one there must be: waited for)
-            else threads_.emplace_back(run);
+            threads_.emplace_back(run);
         } catch (const std::exception& e) {
-            if (threads_.empty()) throw;
-            qilin::host::note("render: using %u pipeline workers: %s", k, e.what());
+            try {
+                qilin::host::note("render: using %u pipeline workers: %s", k, e.what());
+            } catch (const std::exception&) {
+                std::fprintf(stderr, "render: using %u pipeline workers: %s\n", k, e.what());
+            }
             break;
         }
     }
@@ -231,7 +237,7 @@ CompileQueue::CompileQueue(unsigned threads) {
 
 CompileQueue::~CompileQueue() { stop(); }
 
-bool CompileQueue::push(std::function<void()> job, Priority priority) {
+bool CompileQueue::enqueue(std::function<void()> job, Priority priority) {
     {
         std::lock_guard lock(mutex_);
         if (stopping_) return false;
@@ -264,7 +270,11 @@ void CompileQueue::work() {
         try {
             job();
         } catch (const std::exception& e) {  // (no memory for it: that job isn't done, the game goes on)
-            qilin::host::note("render: a pipeline worker's job stopped: %s", e.what());
+            try {
+                qilin::host::note("render: a pipeline worker's job stopped: %s", e.what());
+            } catch (const std::exception&) {
+                std::fprintf(stderr, "render: a pipeline worker's job stopped: %s\n", e.what());
+            }
         }
         done_.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard lock(mutex_);
@@ -733,13 +743,13 @@ void PipelineStore::announce(std::span<const ShaderStage> stages) {
     if (!recorded) {
         // A course's program that nothing built ahead: its shaders now, behind the loading screen.
         if (made || !course_ || !library_ || !options_.undrawn || course_asked_ >= kMostOfCourse) return;
-        ++course_asked_;
-        queue_->push(
+        const bool queued = queue_->push(
             [this, bindings = *infos, identity] {
                 const ProgramTemplate* const t = identity.retry ? program_from(bindings) : program_from(bindings, identity);
                 if (t->valid && drawable(*t) && build_parts(*t)) parts_ahead_.fetch_add(1, std::memory_order_relaxed);
             },
             CompileQueue::Priority::later);
+        if (queued) ++course_asked_;
         return;
     }
     // Built at once on a worker while the game loads (its draws come after the load, which waits for them: loading()).
@@ -766,15 +776,22 @@ bool PipelineStore::loading() const {
 
 PipelineStore::GraphicsEntry* PipelineStore::entry(const ProgramTemplate& t, const PipelineKey& key, bool& created) {
     std::lock_guard lock(mutex_);
-    auto& e = graphics_[key];
-    created = !e;
-    if (!e) {
-        e = std::make_unique<GraphicsEntry>();
-        e->key = key;
-        e->program = &t;
-        by_program_[t.content].push_back(e.get());
+    created = false;
+    if (const auto known = graphics_.find(key); known != graphics_.end()) return known->second.get();
+    auto e = std::make_unique<GraphicsEntry>();
+    e->key = key;
+    e->program = &t;
+    const auto slot = graphics_.emplace(key, std::move(e)).first;
+    try {
+        by_program_[t.content].push_back(slot->second.get());
+    } catch (...) {
+        const auto program = by_program_.find(t.content);
+        if (program != by_program_.end() && program->second.empty()) by_program_.erase(program);
+        graphics_.erase(slot);
+        throw;
     }
-    return e.get();
+    created = true;
+    return slot->second.get();
 }
 
 bool PipelineStore::ready(const ProgramTemplate& t, const PipelineKey& key) {
@@ -833,12 +850,15 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
         e->retrying = true;
         e->state.store(0, std::memory_order_release);
         e->queued = false;
-        queue_build(*e);
         ready = false;
     }
     // A published result stays ready unless this thread requeues it. Only poll again if a worker can still finish it.
     if (!ready) ready = e->state.load(std::memory_order_acquire) == 2;
     if (e->retrying && !must) {
+        if (!ready) {
+            queue_build(*e);  // try admission again if the queue previously ran out of memory
+            ready = e->state.load(std::memory_order_acquire) == 2;
+        }
         if (!ready) {  // (its draws were skipped until now: a moment longer)
             waiting = true;
             return VK_NULL_HANDLE;
@@ -905,8 +925,7 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
 // link-time optimization: such a pipeline costs NVIDIA's driver more at every bind.
 void PipelineStore::optimize_later(GraphicsEntry& e) {
     if (!e.linked || e.optimize_queued || !options_.optimize_linked) return;
-    e.optimize_queued = true;
-    queue_->push(
+    e.optimize_queued = queue_->push(
         [this, &e] {
             const auto t1 = Clock::now();
             if (VkPipeline o = build_plain(*e.program, e.key)) {
@@ -993,7 +1012,13 @@ void PipelineStore::build(GraphicsEntry& e) {
     } else {
         failed_.fetch_add(1, std::memory_order_relaxed);
         static std::atomic<int> told{0};
-        if (told.fetch_add(1) < 10) qilin::host::note("render: a graphics pipeline failed");
+        if (told.fetch_add(1) < 10) {
+            try {
+                qilin::host::note("render: a graphics pipeline failed");
+            } catch (const std::exception&) {
+                std::fputs("render: a graphics pipeline failed\n", stderr);
+            }
+        }
     }
     cache_dirty_.store(true, std::memory_order_relaxed);
     {

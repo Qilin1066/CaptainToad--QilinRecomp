@@ -246,6 +246,28 @@ void test_files() {
 
 void test_queue() {
     {
+        CompileQueue q(1);
+        struct Job {
+            Job() = default;
+            Job(const Job&) { throw std::bad_alloc{}; }
+            void operator()() const {}
+        } job;
+        bool declined = false;
+        try {
+            declined = !q.push(job, CompileQueue::Priority::now);
+        } catch (const std::bad_alloc&) {
+        }
+        expect(declined && q.queued() == 0 && q.done() == 0,
+               "queue: failure to store a callable declines it without publishing a job");
+        std::atomic<bool> ran = false;
+        qilin::host::set_log_handler(+[](const char*) { throw std::bad_alloc{}; });
+        expect(q.push([] { throw std::bad_alloc{}; }, CompileQueue::Priority::now), "queue: accepts the next job");
+        expect(q.push([&ran] { ran = true; }, CompileQueue::Priority::now), "queue: accepts work after an allocation failure");
+        q.wait_idle();
+        qilin::host::set_log_handler(nullptr);
+        expect(ran && q.done() == 2, "queue: the worker continues after an admitted job runs out of memory");
+    }
+    {
         CompileQueue q(UINT32_MAX);
         expect(q.threads() >= 1 && q.threads() <= 64, "queue: worker requests are bounded");
         std::atomic<bool> ran = false;
