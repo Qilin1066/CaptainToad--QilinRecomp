@@ -646,6 +646,50 @@ void test_store(const std::filesystem::path& folder) {
     {
         PipelineOptions options;
         options.disk_cache = false;
+        PipelineStore interrupted(dev.gpu, options, 0);
+        static unsigned requests = 0;
+        const auto create = std::exchange(vkCreateShaderModule,
+            +[](VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*, VkShaderModule*) -> VkResult {
+                ++requests;
+                return VK_ERROR_DEVICE_LOST;
+            });
+        const auto program = std::async(std::launch::async, [&] { return interrupted.program(stages); }).get();
+        const auto later = interrupted.program(stages);
+        vkCreateShaderModule = create;
+        expect(!program->valid && !later->valid && requests == 1 && interrupted.object_counts().modules == 0 &&
+                   device_loss_reported(interrupted, "vkCreateShaderModule"),
+               "shader device loss: report the failure without caching the missing module or building more stages");
+        interrupted.shutdown(false);
+    }
+    for (const bool descriptor : {true, false}) {
+        PipelineOptions options;
+        options.disk_cache = false;
+        PipelineStore interrupted(dev.gpu, options, 0);
+        const auto create_set = vkCreateDescriptorSetLayout;
+        const auto create_pipeline_layout = vkCreatePipelineLayout;
+        if (descriptor)
+            vkCreateDescriptorSetLayout =
+                +[](VkDevice, const VkDescriptorSetLayoutCreateInfo*, const VkAllocationCallbacks*, VkDescriptorSetLayout*) -> VkResult {
+                    return VK_ERROR_DEVICE_LOST;
+                };
+        else
+            vkCreatePipelineLayout =
+                +[](VkDevice, const VkPipelineLayoutCreateInfo*, const VkAllocationCallbacks*, VkPipelineLayout*) -> VkResult {
+                    return VK_ERROR_DEVICE_LOST;
+                };
+        const auto program = std::async(std::launch::async, [&] { return interrupted.program(stages); }).get();
+        vkCreateDescriptorSetLayout = create_set;
+        vkCreatePipelineLayout = create_pipeline_layout;
+        const auto later = interrupted.program(stages);
+        expect(!program->valid && !later->valid &&
+                   device_loss_reported(interrupted, descriptor ? "vkCreateDescriptorSetLayout" : "vkCreatePipelineLayout"),
+               descriptor ? "descriptor device loss: report the failure and suppress the next program build"
+                          : "layout device loss: report the failure and suppress the next program build");
+        interrupted.shutdown(false);
+    }
+    {
+        PipelineOptions options;
+        options.disk_cache = false;
         options.prewarm = true;
         PipelineStore interrupted(dev.gpu, options, 0);
         const ProgramTemplate* program = interrupted.program(stages);

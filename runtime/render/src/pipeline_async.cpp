@@ -459,6 +459,10 @@ VkShaderModule PipelineStore::module(const nx::gpu::ShaderInfo& info, const Hash
 bool PipelineStore::make_module(const nx::gpu::ShaderInfo& info, uint32_t uint_inputs, uint32_t sint_inputs, uint32_t float_inputs,
                                 uint32_t unwritten_inputs, bool late_tests, VkShaderModule& m, uint8_t& taken) {
     m = VK_NULL_HANDLE;
+    if (device_lost_.load(std::memory_order_relaxed)) {
+        t_refused = VK_ERROR_DEVICE_LOST;
+        return false;
+    }
     const CheckedCode given = checked_code(info);
     if (given.state == CheckedCode::State::unreadable) {
         t_refused = VK_ERROR_OUT_OF_HOST_MEMORY;  // (as without memory: not kept, the next that needs it tries again)
@@ -480,9 +484,9 @@ bool PipelineStore::make_module(const nx::gpu::ShaderInfo& info, uint32_t uint_i
     ci.codeSize = code.size() * 4;
     ci.pCode = code.data();
     if (const VkResult made = vkCreateShaderModule(gpu_.device, &ci, nullptr, &m); made != VK_SUCCESS) {
-        t_refused = made;
+        t_refused = report_creation(made, "vkCreateShaderModule");
         m = VK_NULL_HANDLE;
-        if (qilin::host::out_of_memory(made)) return false;  // (not kept: the next that needs it tries again)
+        if (qilin::host::out_of_memory(made) || made == VK_ERROR_DEVICE_LOST) return false;
     }
     return true;
 }
@@ -526,6 +530,8 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
 
 const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gpu::ShaderInfo*, 6>& infos,
                                                    const ProgramIdentity& identity, std::unique_ptr<ProgramTemplate>* passing) {
+    static const ProgramTemplate invalid;
+    if (device_lost_.load(std::memory_order_relaxed)) return passing ? nullptr : &invalid;
     const Hash128 content = identity.content;
     {
         std::lock_guard lock(mutex_);
@@ -565,6 +571,11 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
         } else {
             t->reach[s] = reach(info, t->stage_hashes[s]);
             t->modules[s] = module(info, t->stage_hashes[s], 0, 0, 0, fixed, false, &taken);
+        }
+        if (t_refused == VK_ERROR_DEVICE_LOST) {
+            if (!passing) return &invalid;
+            t->valid = false;
+            return (*passing = std::move(t)).get();  // the caller destroys the modules made so far
         }
         if (s == size_t(Stage::fragment)) t->alpha_tested = taken & 1, t->own_depth = taken & 2, t->discards = taken & 4, t->samples_only = taken & 8;
         if (!passing && !t->modules[s] && qilin::host::out_of_memory(t_refused)) return &no_memory;
@@ -624,7 +635,6 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
         failed_.fetch_add(1, std::memory_order_relaxed);
         static std::atomic<int> told{0};
         if (told.fetch_add(1) < 10) qilin::host::note("render: a program's layout failed (%d)", int(made));
-        static const ProgramTemplate invalid;
         return qilin::host::out_of_memory(made) ? &no_memory : &invalid;
     }
 
@@ -636,6 +646,7 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
 
 VkResult PipelineStore::layouts_for(ProgramTemplate& t) {
     std::lock_guard lock(mutex_);
+    if (device_lost_.load(std::memory_order_relaxed)) return VK_ERROR_DEVICE_LOST;
     for (size_t s = 0; s < 4; ++s) {
         const auto known = std::ranges::find(set_layouts_, t.sets[s], [](const auto& l) -> const auto& { return l.first; });
         if (known != set_layouts_.end()) {
@@ -650,7 +661,7 @@ VkResult PipelineStore::layouts_for(ProgramTemplate& t) {
         VkDescriptorSetLayout made = VK_NULL_HANDLE;
         const VkResult r = injected_failure() ? VK_ERROR_OUT_OF_DEVICE_MEMORY
                                               : vkCreateDescriptorSetLayout(gpu_.device, &ci, nullptr, &made);
-        if (r != VK_SUCCESS) return r;
+        if (r != VK_SUCCESS) return report_creation(r, "vkCreateDescriptorSetLayout");
         set_layouts_.emplace_back(t.sets[s], made);
         t.set_layouts[s] = made;
     }
@@ -665,7 +676,7 @@ VkResult PipelineStore::layouts_for(ProgramTemplate& t) {
     VkPipelineLayout made = VK_NULL_HANDLE;
     const VkResult r = injected_failure() ? VK_ERROR_OUT_OF_DEVICE_MEMORY
                                           : vkCreatePipelineLayout(gpu_.device, &li, nullptr, &made);
-    if (r != VK_SUCCESS) return r;
+    if (r != VK_SUCCESS) return report_creation(r, "vkCreatePipelineLayout");
     layouts_.emplace_back(t.set_layouts, made);
     t.layout = made;
     return VK_SUCCESS;
