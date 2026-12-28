@@ -142,7 +142,7 @@ int main(int argc, char** argv) {
         submit(lists);
         present(kWindow);
         pump();
-        finish_to(0);
+        finish();
         if (frame > kFrom && frame <= kFrom + kFrames) pictures = checksum(screenshot().rgba, pictures);
     }
     detach();

@@ -153,12 +153,12 @@ int main() {
             const std::shared_ptr<const CommandList> lists[] = {f.list};
             vk_count::reset();
             submit(lists);
-            if (what == 6) pump(), finish_to(0);  // (what was put off is done before the game is told so)
+            if (what == 6) pump(), finish();  // (what was put off is done before the game is told so)
             present(kWindow);
             pump();
             Shown s;
             s.passes = vk_count::counts().passes;
-            finish_to(0);
+            finish();
             s.window = display.read_back();
             s.shot = screenshot().rgba;
             all.push_back(std::move(s));

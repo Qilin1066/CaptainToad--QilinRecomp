@@ -731,6 +731,17 @@ void Replayer::wait_all() {
     }
 }
 
+void Replayer::finish_through(uint64_t ticket) {
+    if (cur_ticket_ < ticket) {
+        pump(false, ticket);
+        if (cur_ticket_ < ticket) flush();
+    }
+    for (size_t offset = 0; offset < frames_.size(); ++offset) {
+        const Frame& frame = frames_[(next_frame_ + offset) % frames_.size()];
+        if (frame.pending && frame.ticket >= ticket) return reap_finished(&frame);
+    }
+}
+
 void Replayer::log_stats(uint64_t presents) {
     static constexpr const char* kNames[kStatCount] = {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
@@ -840,7 +851,7 @@ void Replayer::keep_state(const SubmitWork& s) {
                        s.stretches[l][k]);
 }
 
-void Replayer::pump(bool may_hold) {
+void Replayer::pump(bool may_hold, uint64_t through) {
     pump_may_hold_ = may_hold;
     reap_finished();
     store_->tick();
@@ -856,10 +867,19 @@ void Replayer::pump(bool may_hold) {
     size_t k = 0;  // the item being replayed
     {
         std::lock_guard lock(in.mutex);
-        if (!in.work.empty()) {
+        if (!in.work.empty() && through >= in.queued) {
             replay_work_.swap(in.work);
             work.swap(replay_work_);
             last = in.queued;
+        } else if (!in.work.empty()) {
+            const uint64_t first = in.queued - in.work.size() + 1;
+            if (through >= first) {
+                const auto end = in.work.begin() + std::ptrdiff_t(through - first + 1);
+                work.swap(replay_work_);
+                work.assign(std::make_move_iterator(in.work.begin()), std::make_move_iterator(end));
+                in.work.erase(in.work.begin(), end);
+                last = through;
+            }
         }
     }
     if (!work.empty()) {
@@ -3269,6 +3289,13 @@ void finish_to(uint64_t point) {
     std::unique_lock lock(in.mutex);
     if (!in.attached) return;  // nothing can be replayed yet
     if (std::this_thread::get_id() == in.main_thread) {
+        const uint64_t target = std::min(point, in.queued);
+        if (point != UINT64_MAX) {
+            if (in.completed >= target) return;
+            lock.unlock();
+            g_replayer->finish_through(target);
+            return;
+        }
         lock.unlock();
         g_replayer->pump();
         g_replayer->flush();

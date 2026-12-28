@@ -776,13 +776,14 @@ class Replayer : KeptState {
 public:
     Replayer(qilin::host::Display& display, std::string_view timing);
     ~Replayer();
-    void pump(bool may_hold = false);  // `may_hold`: a picture before its time is kept for the next call
+    void pump(bool may_hold = false, uint64_t through = UINT64_MAX);  // `may_hold`: keep an early picture for the next call
     bool holds_present() const { return held_present_.has_value(); }
     void wait_for_present(uint32_t max_wait_us);  // the held picture's time, or that long
     void present_replayed(bool has_image);
     void device_lost() { lost_ = true; }  // before its destruction: nothing is asked of the device any more
     void flush();  // the open command buffer submitted
     void wait_all();
+    void finish_through(uint64_t ticket);
     void make_room(bool all = false);  // `all`: also what later draws will want again
     void with_room(const std::function<VkResult()>& make, const char* what);  // or the process dies
     Screenshot screenshot() const;

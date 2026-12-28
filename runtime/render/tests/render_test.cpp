@@ -2291,6 +2291,35 @@ int main() {
     }();
     const ShaderStage swap[] = {{&swap_cs, nullptr}};
     create_program(kSwap, swap);
+    {
+        alignas(16) float first[] = {1, 0, 0, 1}, second[] = {1, 0, 0, 1};
+        const auto dispatch_swap = [&](float* memory) {
+            run({BindProgram{kSwap}, BindStorageBuffer{nx::gpu::Stage::compute, 0, reinterpret_cast<uint8_t*>(memory), 4 * sizeof(float)},
+                 Dispatch{1, 1, 1}});
+        };
+        dispatch_swap(first);
+        const uint64_t first_ticket = fence();
+        dispatch_swap(second);
+        finish_to(0);
+        expect(first[0] == 1 && second[0] == 1, "finish to fence: ticket zero doesn't drain queued work");
+        finish_to(first_ticket);
+        expect(first[2] == 1 && second[0] == 1, "finish to fence: newer queued dispatch remains unsubmitted");
+        finish();
+        expect(second[2] == 1, "finish to fence: the later dispatch remains queued in order");
+
+        const auto fence_status = std::exchange(vkGetFenceStatus, hold_recovery_fence);
+        dispatch_swap(first);
+        present(kWindow);
+        const uint64_t submitted_ticket = fence();
+        dispatch_swap(second);
+        present(kWindow);
+        pump();
+        finish_to(submitted_ticket);
+        expect(first[0] == 1 && second[2] == 1, "finish to fence: newer submitted dispatch remains in flight");
+        vkGetFenceStatus = fence_status;
+        finish();
+        expect(second[0] == 1, "finish to fence: the later submission completes on the full wait");
+    }
     auto& storage_limit = display.gpu().properties.limits.maxStorageBufferRange;
     const uint32_t saved_storage_limit = std::exchange(storage_limit, uint32_t(4 * sizeof(float)));
     run({
