@@ -44,6 +44,27 @@ constexpr VkDeviceSize kCard = VkDeviceSize{2} << 20, kCardMost = 4096;
 constexpr uint32_t kDummyBinding = 16;  // vertex binding of the zero buffer: inputs no attribute feeds
 constexpr VkDeviceSize kMostFetched = VkDeviceSize{256} << 20;  // of vertices or indices made for one draw
 
+void expand_instance_stream(uint8_t* out, const uint8_t* source, uint64_t available, uint64_t stride,
+                            uint32_t first, uint64_t end, uint32_t divisor) {
+    const uint64_t have = available / stride, prefix = std::min<uint64_t>(first, have);
+    std::memcpy(out, source, prefix * stride);
+    uint64_t at = prefix;
+    if (prefix == first) {
+        for (uint64_t element = first; at < end && element < have; ++element) {
+            const uint64_t repeat = std::min<uint64_t>(divisor, end - at);
+            uint8_t* const run = out + at * stride;
+            std::memcpy(run, source + element * stride, stride);
+            for (uint64_t filled = 1; filled < repeat;) {
+                const uint64_t extra = std::min(filled, repeat - filled);
+                std::memcpy(run + filled * stride, run, extra * stride);
+                filled += extra;
+            }
+            at += repeat;
+        }
+    }
+    std::memset(out + at * stride, 0, (end - at) * stride);
+}
+
 VkCompareOp compare(uint32_t f) { return f >= 1 && f <= 8 ? VkCompareOp(f - 1) : VK_COMPARE_OP_ALWAYS; }
 
 VkStencilOp stencil_op(uint32_t op) {
@@ -307,9 +328,10 @@ void Replayer::state(const Command& c) {
     auto stage = [](Stage s) { return std::min<size_t>(size_t(s), 5); };
     // State a pipeline is made of: the next draw's key is another only if it has changed.
     const auto keyed = [this](uint32_t part, auto& held, const auto& set) {
-        if (held == set) return;
+        if (held == set) return false;
         held = set;
         key_part(part, state_hash(part, set));
+        return true;
     };
     std::visit(
         Overloaded{
@@ -355,7 +377,12 @@ void Replayer::state(const Command& c) {
                 if (b.index < 16) d.vertex_buffers[b.index].bind(b.memory, b.size);
             },
             [&](const Boxed<SetVertexAttribs>& a) { keyed(kPartAttribs, d.attribs, a->attribs); },
-            [&](const Boxed<SetVertexStreams>& s) { keyed(kPartStreams, d.streams, s->streams); },
+            [&](const Boxed<SetVertexStreams>& s) {
+                if (!keyed(kPartStreams, d.streams, s->streams)) return;
+                d.vertex_fetch_limits.fill(uint32_t(kMostFetched));
+                for (size_t i = 0; i < std::min(d.streams.size(), d.vertex_fetch_limits.size()); ++i)
+                    d.vertex_fetch_limits[i] = uint32_t(kMostFetched / std::max(d.streams[i].stride, 1u));
+            },
             [&](const SetBlend& b) {
                 if (b.target < 8) keyed(kPartBlend + b.target, d.blend[b.target], b);
             },
@@ -2277,17 +2304,14 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         // What the draw fetches of it (an indexed one: not known), where the game gave less: more than any stream holds
         // comes from a draw count that is no count.
         const uint64_t fetched = divisor ? instance_end : vertices;
-        // Check the count first, so multiplying by the 32-bit stride cannot overflow.
-        const bool sane = fetched <= kMostFetched && fetched * std::max<VkDeviceSize>(stride, 1) <= kMostFetched;
+        // The stride's limit was worked out when the stream was set.
+        const bool sane = fetched <= draw_.vertex_fetch_limits[s];
+        if (stats_on_) ++stats_[kVertexFetchLimitsReused];
         if (b.memory && b.size && divisor > 1 && stride && sane) {
             // Per n instances: the stream repeated, element first_instance + i / n at first_instance + i.
-            const uint64_t have = b.size / stride, total = instance_end;
-            sl = upload_memory(total * stride, 16);
-            for (uint64_t i = 0; i < total; ++i) {
-                const uint64_t from = i < first_instance ? i : first_instance + (i - first_instance) / divisor;
-                if (from < have) std::memcpy(sl.data + i * stride, b.memory + from * stride, stride);
-                else std::memset(sl.data + i * stride, 0, stride);
-            }
+            sl = upload_memory(instance_end * stride, 16);
+            expand_instance_stream(sl.data, b.memory, b.size, stride, first_instance, instance_end, divisor);
+            if (stats_on_) stats_[kInstanceDivisionsSkipped] += instances;
         } else if (b.memory && b.size) {
             const VkDeviceSize end = sane ? fetched * stride : 0;
             if (end > b.size) {

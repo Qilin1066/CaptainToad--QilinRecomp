@@ -260,7 +260,8 @@ enum Stat : uint32_t {
     kDrawStateChecks, kDrawStateChecksInInsertionOrder, kRepeatedShaderSets, kStencilCommandsMerged,
     kTextureBindingsReused, kSamplerOverrideReads, kSamplerPoolUses, kMixedBarrierEntriesSkipped,
     kTargetMapLookupsSkipped, kBaseTargetViews, kDepthStencilPlans, kTileProgramLookupsSkipped,
-    kViewportsReused, kPolygonPlans, kPaddedVertexUploadsReused, kCompactIndexBytesSaved, kPreviousIndexUploadsReused, kStatCount
+    kViewportsReused, kPolygonPlans, kPaddedVertexUploadsReused, kCompactIndexBytesSaved, kPreviousIndexUploadsReused,
+    kVertexFetchLimitsReused, kInstanceDivisionsSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -617,6 +618,7 @@ struct DrawState {
     std::array<CachedBuffer, 16> vertex_buffers{};
     std::vector<VertexAttrib> attribs;
     std::vector<VertexStream> streams;
+    std::array<uint32_t, 16> vertex_fetch_limits{};  // maximum safe vertex or instance count for each stream stride
     std::array<SetBlend, 8> blend{};
     SetColorState color;
     SetChannelMasks masks;

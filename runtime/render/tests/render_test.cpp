@@ -1823,6 +1823,19 @@ int main() {
         expect(is(img, 0, 5, 255, 0, 0) && is(img, 31, 25, 255, 0, 0), "divisor: instances 0 and 1 red");
         expect(is(img, 32, 5, 0, 0, 255) && is(img, 63, 25, 0, 0, 255), "divisor: instances 2 and 3 blue");
     }
+    run({
+        ClearColor{0, {0, 1, 0, 1}, 0xF},
+        Draw{7, 0, 4, 1, 3},
+    });
+    present(kWindow);
+    pump();
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 0, 255, 0) && is(img, 20, 5, 0, 0, 255) && is(img, 40, 5, 0, 0, 255) &&
+                   is(img, 56, 5, 0, 0, 0),
+               "divisor: a nonzero first instance starts at its own colour and exhausted data draws black");
+    }
 
     // 12. Buffer textures: a dispatch writes four texels into an image buffer (written back to its memory once the
     //     GPU is done), then a draw samples them as a buffer texture, a texel per 16 columns.
