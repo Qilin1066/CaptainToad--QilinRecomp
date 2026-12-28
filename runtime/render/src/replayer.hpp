@@ -274,7 +274,7 @@ enum Stat : uint32_t {
     kShaderConstantCopiesReused, kGeneratedUniformBytesSkipped, kStorageLocationsUsed, kReadOnlyStorageCopiesReused,
     kWriteBackIndexHits, kPendingWriteScansSkipped, kGuestCopyEntriesSkipped, kGuestCopySlotsClearedDirectly,
     kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kReadHintRangesReused, kTargetLocationsReused,
-    kFixedFeedbackLodsUsed, kStatCount
+    kFixedFeedbackLodsUsed, kFeedbackPoolSourcesReused, kSameDrawFeedbackCopiesReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -1212,21 +1212,16 @@ private:
     VkPipeline object_motion_pipeline_ = VK_NULL_HANDLE;
     bool object_motion_checked_ = false;
     std::unordered_map<TextureId, Texture> feedback_copies_;  // by target: what draws sampling their target read
-    Texture* feedback_copy(TextureId id);
+    Texture* feedback_copy(TextureId id, Texture& source);
     // A draw that samples its target, without a copy where that can be. A target of one level: the image it was drawn into
-    // is read and another drawn into (false: not to be done). What the draw leaves uncovered is owed to the new image
+    // is read and another drawn into. What the draw leaves uncovered is owed to the new image
     // (settle(), before the pass begins); after a triangle over all of it (drop_hidden_loads) nothing is.
-    bool turn_over(const TexUse& u);
+    Texture* turn_over(const TexUse& u, Texture& source);
     void settle();
     TextureId owed_ = 0;
     bool owed_shown_ = false;  // by the picture on the screen (lent_), not by the feedback copy
-    struct MipFeedback {
-        Texture& texture;
-        TextureView view;
-        uint32_t slot;
-    };
     // One of several levels, and the sampler reaches another one: those stay readable while one is drawn into.
-    std::optional<MipFeedback> other_levels(const TexUse& u, const Program& p, uint32_t slot);
+    std::optional<TextureView> other_levels(const TexUse& u, const Program& p, const Texture& source, uint32_t slot);
     uint32_t split_targets_ = 0;  // colour slots whose other mips are sampled by the draw
     struct SplitMip {
         VkImage image = VK_NULL_HANDLE;

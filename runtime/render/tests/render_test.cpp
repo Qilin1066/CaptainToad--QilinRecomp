@@ -3228,13 +3228,13 @@ int main() {
             ClearTexture{first_mips, 1, 0, 1, {0, 0, 8, 8}, 0, {0, one_bits, 0, one_bits}},
             duplicate_mips, SetViewport{0, 0, 4, 4}, BindProgram{both_mips}, SetTexturePool{3}, SetSamplerPool{3},
             BindTexture{nx::gpu::Stage::fragment, 0, 1 | 1u << 20},
-            BindTexture{nx::gpu::Stage::fragment, 1, 2 | 1u << 20}, Draw{7, 24, 4, 0, 1},
+            BindTexture{nx::gpu::Stage::fragment, 1, 1 | 1u << 20}, Draw{7, 24, 4, 0, 1},
         }));
         finish();
         watch_driver(false);
         vkCmdCopyImage = copy_image;
-        expect(feedback_copy_calls > 0 && driver.split_mip_transitions == duplicate_split_before,
-               "multiple attachments sharing a texture use a feedback copy");
+        expect(feedback_copy_calls == 1 && driver.split_mip_transitions == duplicate_split_before,
+               "both sampler bindings share one feedback copy of the aliased attachments");
 
         // Recreate both identities so their only reads before device loss are the two
         // feedback paths in this pass. The unmasked pass above also copied to the window.

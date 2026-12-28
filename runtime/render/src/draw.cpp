@@ -998,18 +998,16 @@ Texture* Replayer::find_texture(const TexUse& u) {
 
 // A draw sampling one of its own targets (the console reads the target's contents as they were before the draw):
 // a copy of the target made now, kept per target for the next such draw. Outside a pass.
-Texture* Replayer::feedback_copy(TextureId id) {
+Texture* Replayer::feedback_copy(TextureId id, Texture& source) {
     static int failed = 0;
-    Texture* t = use(id);
-    if (!t || !t->gpu) return nullptr;
-    GpuImage& src = t->gpu;
+    GpuImage& src = source.gpu;
     Texture& copy = feedback_copies_[id];
     GpuImage& dst = copy.gpu;
     bool made = false;
     if (!dst || dst.format != src.format || dst.width != src.width || dst.height != src.height ||
         dst.depth != src.depth || dst.layers != src.layers || dst.levels != src.levels || dst.samples != src.samples) {
         retire(dst);
-        const TextureDesc& d = t->desc;
+        const TextureDesc& d = source.desc;
         // (The image's own size, not the game's: FSR 3's upscaled scene stands in for a smaller one.)
         dst = make_image(src.format, src.aspect, d.dim, src.width, src.height, d.depth, src.levels, uint32_t(src.samples),
                          false, src.open);
@@ -1021,7 +1019,7 @@ Texture* Replayer::feedback_copy(TextureId id) {
         }
         made = true;
     }
-    copy.desc = t->desc, copy.format = t->format, copy.drawn = true, copy.used = recorded_;
+    copy.desc = source.desc, copy.format = source.format, copy.drawn = true, copy.used = recorded_;
     // Only the levels written since the last copy: a blur goes down and up a chain of levels, each read from the
     // others' picture, and copied all of them at every step.
     const uint32_t changed = made || copy.copied_from != src.serial ? ~0u : src.changed_levels;
@@ -1034,14 +1032,13 @@ Texture* Replayer::feedback_copy(TextureId id) {
 }
 
 // The caller has checked that this is a unique colour attachment.
-bool Replayer::turn_over(const TexUse& u) {
+Texture* Replayer::turn_over(const TexUse& u, Texture& source) {
     const TextureId id = u.id;
-    Texture* const t = use(id);
-    if (!t || !t->gpu || t->desc.window || (u.view.nvn_format && u.view.nvn_format != t->desc.nvn_format)) return false;
-    GpuImage& now = t->gpu;
+    if (source.desc.window || (u.view.nvn_format && u.view.nvn_format != source.desc.nvn_format)) return nullptr;
+    GpuImage& now = source.gpu;
     if (now.levels != 1 || now.layers != 1 || now.type != VK_IMAGE_TYPE_2D || now.samples != VK_SAMPLE_COUNT_1_BIT ||
         now.held.aspects || now.aspect != VK_IMAGE_ASPECT_COLOR_BIT)
-        return false;
+        return nullptr;
     Texture& other = feedback_copies_[id];
     const auto alike = [&] {
         const GpuImage& b = other.gpu;
@@ -1050,15 +1047,15 @@ bool Replayer::turn_over(const TexUse& u) {
     };
     if (!alike()) {
         retire(other.gpu);
-        other.gpu = make_image(now.format, now.aspect, t->desc.dim, now.width, now.height, t->desc.depth, 1, 1, true, now.open);
-        if (!alike()) return false;  // (feedback_copy() makes of it what it can)
+        other.gpu = make_image(now.format, now.aspect, source.desc.dim, now.width, now.height, source.desc.depth, 1, 1, true, now.open);
+        if (!alike()) return nullptr;  // (feedback_copy() makes of it what it can)
     }
-    other.desc = t->desc, other.format = t->format, other.drawn = true, other.used = recorded_;
+    other.desc = source.desc, other.format = source.format, other.drawn = true, other.used = recorded_;
     std::swap(now, other.gpu);
     now.changed_levels = other.gpu.changed_levels = ~0u;
     other.copied_from = 0;
     owed_ = id, owed_shown_ = false;
-    return true;
+    return &other;
 }
 
 void Replayer::settle() {
@@ -1075,13 +1072,11 @@ void Replayer::settle() {
     ++stats_[kCopies];
 }
 
-std::optional<Replayer::MipFeedback> Replayer::other_levels(const TexUse& u, const Program& p, uint32_t slot) {
+std::optional<TextureView> Replayer::other_levels(const TexUse& u, const Program& p, const Texture& source, uint32_t slot) {
     if (u.vertex || !u.sampler || !p.shared || !p.shared->samples_only) return std::nullopt;
-    Texture* const t = use(u.id);
-    if (!t || !t->gpu) return std::nullopt;
-    const GpuImage& img = t->gpu;
+    const GpuImage& img = source.gpu;
     if (img.levels < 2 || img.layers != 1 || img.type != VK_IMAGE_TYPE_2D || img.samples != VK_SAMPLE_COUNT_1_BIT || img.held.aspects ||
-        img.aspect != VK_IMAGE_ASPECT_COLOR_BIT || img.vertex_read || (u.view.nvn_format && u.view.nvn_format != t->desc.nvn_format))
+        img.aspect != VK_IMAGE_ASPECT_COLOR_BIT || img.vertex_read || (u.view.nvn_format && u.view.nvn_format != source.desc.nvn_format))
         return std::nullopt;
     if (stats_on_) ++stats_[kFeedbackSlotScansSkipped];
     const uint32_t drawn = targets_.views[slot].level;
@@ -1096,7 +1091,7 @@ std::optional<Replayer::MipFeedback> Replayer::other_levels(const TexUse& u, con
     TextureView v = u.view;
     if (read < drawn && v.base_level < drawn) v.levels = std::min(there, drawn - v.base_level);
     else if (read > drawn && v.base_level <= drawn) v.base_level = read, v.levels = 1;  // (a level beyond the last is the last)
-    return MipFeedback{*t, v, slot};
+    return v;
 }
 
 namespace {
@@ -1377,7 +1372,8 @@ void Replayer::draw_put_off() {
 void Replayer::prepare_textures(const Program& program, std::vector<TexUse>& uses, bool compute) {
     if (owed_) [[unlikely]] settle();
     split_targets_ = 0;
-    TextureId copied[9]{};  // this draw's targets copied (each once a draw)
+    struct CopiedTarget { TextureId id; Texture* copy; };
+    CopiedTarget copied[9];  // a target's copy is valid until this draw writes to it
     uint32_t ncopied = 0;
     bool depth_in_place = false;
     // An image made open for one use of it is another image: the views the draw's earlier uses have are of the old one.
@@ -1424,25 +1420,32 @@ void Replayer::prepare_textures(const Program& program, std::vector<TexUse>& use
         if (attachment != kNotTarget) {
             end_pass();
             if (stats_on_) ++stats_[kFeedbackProgramLookupsSkipped];
-            if (const auto mip = attachment >= 0 ? other_levels(u, program, uint32_t(attachment)) : std::nullopt) {
+            if (stats_on_ && u.entry && u.entry->found_at == textures_epoch_) ++stats_[kFeedbackPoolSourcesReused];
+            Texture* const source = use(u.id, find_texture(u));
+            if (!source || !source->gpu) {
+                u.id = 0;
+                continue;
+            }
+            if (const auto mip = attachment >= 0 ? other_levels(u, program, *source, uint32_t(attachment)) : std::nullopt) {
                 if (stats_on_) ++stats_[kFeedbackMipLookupsSkipped];
-                if (const VkImageView handle = sample_view(mip->texture, mip->view, u.sampler_type, false)) {
-                    mip->texture.note_gpu_read(presents_seen_ + 1);
+                if (const VkImageView handle = sample_view(*source, *mip, u.sampler_type, false)) {
+                    source->note_gpu_read(presents_seen_ + 1);
                     if (stats_on_) ++stats_[kFeedbackSlotScansSkipped];
-                    split_targets_ |= 1u << mip->slot;
+                    split_targets_ |= 1u << uint32_t(attachment);
                     u.view_handle = handle;
                     u.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                     continue;
                 }
             }
             Texture* c = nullptr;
-            if (std::find(copied, copied + ncopied, u.id) != copied + ncopied) {
-                c = &feedback_copies_[u.id];
-            } else if (attachment >= 0 && ncopied < 9 && !owed_ && turn_over(u)) {
-                c = &feedback_copies_[u.id];
-                copied[ncopied++] = u.id;
-            } else if ((c = feedback_copy(u.id)) && ncopied < 9) {
-                copied[ncopied++] = u.id;
+            const auto existing = std::ranges::find(copied, copied + ncopied, u.id, &CopiedTarget::id);
+            if (existing != copied + ncopied) {
+                c = existing->copy;
+                if (stats_on_) ++stats_[kSameDrawFeedbackCopiesReused];
+            } else {
+                if (attachment >= 0 && ncopied < std::size(copied) && !owed_) c = turn_over(u, *source);
+                if (!c) c = feedback_copy(u.id, *source);
+                if (c && ncopied < std::size(copied)) copied[ncopied++] = {u.id, c};
             }
             if (!c || !c->gpu) {
                 u.id = 0;
@@ -1458,8 +1461,7 @@ void Replayer::prepare_textures(const Program& program, std::vector<TexUse>& use
             if (c->gpu.layout != readable || (u.vertex && !c->gpu.vertex_reads))
                 queue_barrier(c->gpu, readable, u.vertex);
             u.view_handle = sample_view(*c, of_copy);
-            if (u.view_handle)
-                if (Texture* source = find_texture(u)) source->note_gpu_read(presents_seen_ + 1);
+            if (u.view_handle) source->note_gpu_read(presents_seen_ + 1);
             u.layout = readable;
             continue;
         }
