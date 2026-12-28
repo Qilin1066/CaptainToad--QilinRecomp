@@ -476,6 +476,37 @@ void test_texture_storage_bounds() {
     call("nvnMemoryPoolFinalize", {at(pool.object)});
 }
 
+void test_texture_pool_replacement() {
+    Pool pool(1 << 16), unrelated(1 << 16);
+    TextureBuilder builder;
+    builder.pool = at(pool.object);
+    Opaque original{}, other{};
+    call("nvnTextureInitialize", {at(original), at(builder)});
+    const uint64_t id = nx::nvn::object_id(at(original));
+    builder.pool = at(unrelated.object);
+    call("nvnTextureInitialize", {at(other), at(builder)});
+    const uint64_t other_id = nx::nvn::object_id(at(other));
+    const uint64_t gpu = pool.gpu();
+    const size_t destroyed = g_gone.size();
+    std::vector<uint8_t> replacement(pool.size);
+    PoolBuilder storage{reinterpret_cast<uint64_t>(replacement.data()), pool.size, 0};
+    check(call("nvnMemoryPoolInitialize", {at(pool.object), at(storage)}) == 1, "textures: replace a pool in place");
+    check(!nx::nvn::get<nx::nvn::Texture>(id) && g_gone.size() == destroyed + 1 && g_gone.back() == id,
+          "textures: replacing the pool retires its old renderer texture");
+    check(nx::nvn::get<nx::nvn::Texture>(other_id) != nullptr && pool.gpu() != gpu && !nx::nvn::gpu_host(gpu),
+          "textures: only the replaced pool loses its textures and addresses");
+    builder.pool = at(pool.object);
+    Opaque remade{};
+    const size_t created = g_made.size();
+    check(call("nvnTextureInitialize", {at(remade), at(builder)}) == 1 && g_made.size() == created + 1,
+          "textures: the same builder on the replacement pool must announce a fresh image");
+    const auto* texture = nx::nvn::get<nx::nvn::Texture>(nx::nvn::object_id(at(remade)));
+    check(texture && texture->memory == storage.memory && texture->gpu == pool.gpu(),
+          "textures: recreated textures use the replacement pool's CPU and GPU addresses");
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+    call("nvnMemoryPoolFinalize", {at(unrelated.object)});
+}
+
 void test_texture_pool_bounds() {
     Pool pool(1 << 16);
     TextureBuilder builder;
@@ -744,6 +775,7 @@ int main() {
     test_samplers();
     test_textures();
     test_texture_storage_bounds();
+    test_texture_pool_replacement();
     test_texture_pool_bounds();
     test_lists();
     test_counters();

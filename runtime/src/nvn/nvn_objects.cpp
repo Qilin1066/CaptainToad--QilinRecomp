@@ -260,6 +260,24 @@ namespace {
 
 const uint8_t* resolve_gpu(uint64_t gpu) { return reinterpret_cast<const uint8_t*>(gpu_host(gpu)); }
 
+// The texture registration lock is held until the old pool is removed or replaced.
+void retire_pool_textures(uint64_t pool) {
+    std::vector<uint64_t> textures;
+    {
+        std::shared_lock lk(objects_lock());
+        if (const auto* in_pool = pool_textures(pool))
+            for (const PoolTexture& t : *in_pool) textures.push_back(t.guest);
+    }
+    if (textures.empty()) return;
+    std::sort(textures.begin(), textures.end());
+    std::erase_if(g_texture_keys, [&](const auto& entry) { return entry.first[0] == pool; });
+    std::erase_if(g_texture_images, [&](const auto& entry) { return entry.first[0] == pool; });
+    for (uint64_t id : textures) {
+        render::destroy_texture(id);
+        destroy(id);
+    }
+}
+
 void MemoryPoolInitialize(CPU& c) {  // NVNboolean (NVNmemoryPool*, const NVNmemoryPoolBuilder*)
     static std::once_flag resolver;
     std::call_once(resolver, [] { render::set_address_resolver(resolve_gpu); });
@@ -281,8 +299,9 @@ void MemoryPoolInitialize(CPU& c) {  // NVNboolean (NVNmemoryPool*, const NVNmem
     }
     MemoryPool* pool = nullptr;
     {
-        // A pool initialized again without its Finalize: make() frees the old one, whose GPU range must go with it
-        // (it was left pointing at the freed pool, and a GPU address in it read freed memory).
+        const std::lock_guard texture_lock(g_texture_keys_lock);
+        // Reinitialization retires the old textures before new ones can see the replacement pool.
+        retire_pool_textures(guest);
         std::lock_guard lk(g_gpu_lock);
         if (const auto* old = get<MemoryPool>(guest)) {
             forget_command_memory(old->gpu, old->size);
@@ -300,22 +319,8 @@ void MemoryPoolInitialize(CPU& c) {  // NVNboolean (NVNmemoryPool*, const NVNmem
 }
 
 void MemoryPoolFinalize(CPU& c) {
-    std::vector<uint64_t> textures;  // the pool's textures go with it
-    {
-        std::shared_lock lk(objects_lock());
-        if (const auto* in_pool = pool_textures(c.x[0]))
-            for (const PoolTexture& t : *in_pool) textures.push_back(t.guest);
-    }
-    std::sort(textures.begin(), textures.end());  // (in the map's order, as a walk of every object had them)
-    {
-        std::lock_guard lk(g_texture_keys_lock);
-        std::erase_if(g_texture_keys, [&](const auto& entry) { return entry.first[0] == c.x[0]; });
-        std::erase_if(g_texture_images, [&](const auto& entry) { return entry.first[0] == c.x[0]; });
-    }
-    for (uint64_t id : textures) {
-        render::destroy_texture(id);
-        destroy(id);
-    }
+    const std::lock_guard texture_lock(g_texture_keys_lock);
+    retire_pool_textures(c.x[0]);
     if (auto* p = get<MemoryPool>(c.x[0])) {
         forget_command_memory(p->gpu, p->size);  // (first: its range may be another pool's right after)
         std::lock_guard lk(g_gpu_lock);
@@ -589,6 +594,31 @@ private:
     std::unique_ptr<std::array<Entry, Places>> entries_;
 };
 
+bool bind_texture_memory(Texture& t) {
+    if (!t.pool) return true;
+    std::shared_lock lk(objects_lock());
+    const auto* p = find_pool(t.pool);
+    if (!p || t.offset > p->size || t.layout.used_size > p->size - t.offset) {
+        static std::atomic<unsigned> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 8)
+            log("nvn: texture storage outside pool: pool %llx size %llu, offset %llu, texture bytes %llu (%u x %u x %u, format %x, flags %x)",
+                static_cast<unsigned long long>(t.pool), static_cast<unsigned long long>(p ? p->size : 0),
+                static_cast<unsigned long long>(t.offset), static_cast<unsigned long long>(t.layout.used_size),
+                t.layout.width, t.layout.height, t.layout.depth, t.layout.format, t.flags);
+        return false;
+    }
+    t.gpu = p->gpu + t.offset;
+    uint64_t available = 0;
+    const uint64_t memory = host_of(*p, t.offset, &available);
+    // A reserved virtual texture can exist without all its pages. Only expose
+    // a CPU pointer when the entire image is accessible through that pointer.
+    if (available >= t.layout.used_size) {
+        t.memory = memory;
+        t.backed_size = std::min(available, t.layout.size);
+    }
+    return true;
+}
+
 void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBuilder*)
     const uint64_t object = c.x[0], builder = c.x[1];
     // (a pool or a texture made or destroyed since: from the start)
@@ -611,29 +641,6 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
     t.flags = uint32_t(driver(c, "nvnTextureBuilderGetFlags", {builder}));
     t.pool = driver(c, "nvnTextureBuilderGetMemoryPool", {builder});
     t.offset = driver(c, "nvnTextureBuilderGetMemoryOffset", {builder});
-    if (t.pool) {
-        std::shared_lock lk(objects_lock());
-        const auto* p = find_pool(t.pool);
-        if (!p || t.offset > p->size || t.layout.used_size > p->size - t.offset) {
-            static std::atomic<unsigned> reported{0};
-            if (reported.fetch_add(1, std::memory_order_relaxed) < 8)
-                log("nvn: texture storage outside pool: pool %llx size %llu, offset %llu, texture bytes %llu (%u x %u x %u, format %x, flags %x)",
-                    static_cast<unsigned long long>(t.pool), static_cast<unsigned long long>(p ? p->size : 0),
-                    static_cast<unsigned long long>(t.offset), static_cast<unsigned long long>(t.layout.used_size),
-                    t.layout.width, t.layout.height, t.layout.depth, t.layout.format, t.flags);
-            c.x[0] = 0;
-            return;
-        }
-        t.gpu = p->gpu + t.offset;
-        uint64_t available = 0;
-        const uint64_t memory = host_of(*p, t.offset, &available);
-        // A reserved virtual texture can exist without all its pages. Only expose
-        // a CPU pointer when the entire image is accessible through that pointer.
-        if (available >= t.layout.used_size) {
-            t.memory = memory;
-            t.backed_size = std::min(available, t.layout.size);
-        }
-    }
     // Its id, which copies of the struct carry too: the same memory with the same shape is the same texture again
     // (the game re-initializes them often, in stack temporaries), so the objects stay bounded.
     // The channels it reads as, where it was built with others than its own (agl does so for formats that hold a grey
@@ -666,6 +673,10 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
             write_tag(object, it->second);
             remade.keep(last, it->second);
             c.x[0] = 1;
+            return;
+        }
+        if (!bind_texture_memory(t)) {
+            c.x[0] = 0;
             return;
         }
         guest = texture_id(key);
