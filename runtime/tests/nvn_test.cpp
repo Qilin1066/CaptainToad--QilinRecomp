@@ -937,6 +937,41 @@ void test_texture_copy_compressed_edges() {
     call("nvnMemoryPoolFinalize", {at(pool.object)});
 }
 
+void test_texture_copy_overlapping_memory() {
+    Pool pool(1 << 16);
+    for (const uint32_t stride : {8u, 0u}) {
+        TextureBuilder builder;
+        builder.pool = at(pool.object);
+        builder.offset = stride ? 0 : 4096;
+        builder.width = 2;
+        builder.height = 3;
+        builder.stride = stride;
+        Opaque texture{};
+        check(call("nvnTextureInitialize", {at(texture), at(builder)}) == 1, "overlapping texture copy: create texture");
+        const auto base = reinterpret_cast<uint64_t>(pool.memory.get() + builder.offset);
+        const std::array<uint32_t, 4> source{0x12345678, 0xFEDCBA98, 0xAABBCCDD, 0x55667788};
+        put(base, source);
+        const std::array<int32_t, 6> lower{0, 1, 0, 2, 2, 1}, upper{0, 0, 0, 2, 2, 1};
+        const auto before = nx::nvn::ld<std::array<uint8_t, 48>>(base);
+        g_written.clear();
+        fail_allocation_after = 0;
+        call("nvnTextureWriteTexels", {at(texture), 0, at(lower), base});
+        fail_allocation_after = -1;
+        check(g_written.empty() && nx::nvn::ld<std::array<uint8_t, 48>>(base) == before,
+              "overlapping texture copy: allocation failure preserves all original texels");
+        call("nvnTextureWriteTexels", {at(texture), 0, at(lower), base});
+        std::array<uint32_t, 4> result{};
+        call("nvnTextureReadTexels", {at(texture), 0, at(lower), at(result)});
+        check(result == source, "overlapping texture copy: a write snapshots all rows before changing the texture");
+
+        call("nvnTextureWriteTexels", {at(texture), 0, at(upper), at(source)});
+        call("nvnTextureReadTexels", {at(texture), 0, at(upper), base + 8});
+        std::memcpy(result.data(), reinterpret_cast<const void*>(base + 8), sizeof result);
+        check(result == source, "overlapping texture copy: a read preserves all source rows until the output is ready");
+    }
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+}
+
 void test_texture_pool_bounds() {
     Pool pool(1 << 16);
     TextureBuilder builder;
@@ -1215,6 +1250,7 @@ int main() {
     test_texture_layout_identity();
     test_texture_copy_view_layers();
     test_texture_copy_compressed_edges();
+    test_texture_copy_overlapping_memory();
     test_texture_pool_bounds();
     test_lists();
     test_counters();

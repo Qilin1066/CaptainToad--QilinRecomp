@@ -842,7 +842,7 @@ void TextureFinalize(CPU&) {}
 // linear rows and the texture's own memory, tiling them for a block-linear texture, as the driver does: the renderer
 // reads textures from that memory. NVNcopyRegion {x, y, z, width, height, depth} is in texels of the view's base
 // level; z is the slice of a 3D texture, or the layer (from the view's base layer) of an array or cube.
-bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride) {
+bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride) try {
     const auto* t = get<Texture>(object_id(c.x[0]));
     const uint64_t region = c.x[2], data = c.x[3];
     if (!t || !t->memory || !region || !data) return false;
@@ -879,6 +879,29 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
     }
     auto* mem = reinterpret_cast<uint8_t*>(t->memory);
     auto* lin = reinterpret_cast<uint8_t*>(data);
+    const uint64_t linear_size = (slices - 1) * slice_pitch + image_bytes;
+    if (data > UINT64_MAX - (linear_size - 1)) return false;
+    const bool aliases = t->memory <= data ? data - t->memory < t->backed_size : t->memory - data < linear_size;
+    const auto copy_rows = [&](uint8_t* dst, uint64_t dst_row, uint64_t dst_slice,
+                              const uint8_t* src, uint64_t src_row, uint64_t src_slice) {
+        for (uint32_t z = 0; z < slices; ++z)
+            for (uint32_t y = 0; y < eh; ++y)
+                std::memcpy(dst + z * dst_slice + y * dst_row, src + z * src_slice + y * src_row, row);
+    };
+    const auto transfer = [&](auto copy) {
+        if (!aliases) return copy(lin, row_pitch, slice_pitch);
+        // Rows or layers may overwrite later source bytes. Snapshot all input for a write or
+        // collect all output for a read before touching the overlapping allocation.
+        const uint64_t packed_slice = row * eh;
+        const uint64_t packed_size = packed_slice * slices;
+        std::vector<uint8_t> staging;
+        if (packed_size > staging.max_size()) return false;
+        staging.resize(static_cast<size_t>(packed_size));
+        if (write) copy_rows(staging.data(), row, packed_slice, lin, row_pitch, slice_pitch);
+        if (!copy(staging.data(), row, packed_slice)) return false;
+        if (!write) copy_rows(lin, row_pitch, slice_pitch, staging.data(), row, packed_slice);
+        return true;
+    };
     if (t->layout.stride) {  // pitch linear: one level, rows `stride` apart
         const uint64_t rows = (uint64_t(t->layout.height) + fb.height - 1) / fb.height;
         const uint32_t ex = uint32_t(r[0]) / fb.width, ey = uint32_t(r[1]) / fb.height;
@@ -888,14 +911,12 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
         if (col > stride || row > stride - col || col + row > t->backed_size) return false;
         const uint64_t last_row = (first_slice + slices - 1) * rows + ey + eh - 1;
         if (last_row > (t->backed_size - col - row) / stride) return false;
-        for (uint32_t z = 0; z < slices; z++)
-            for (uint32_t y = 0; y < eh; y++) {
-                const uint64_t at = ((first_slice + z) * rows + ey + y) * stride + col;
-                uint8_t* l = lin + z * slice_pitch + y * row_pitch;
-                if (write) std::memcpy(mem + at, l, row);
-                else std::memcpy(l, mem + at, row);
-            }
-        return true;
+        auto* box = mem + (first_slice * rows + ey) * stride + col;
+        return transfer([&](uint8_t* linear, uint64_t pitch, uint64_t image) {
+            if (write) copy_rows(box, stride, rows * stride, linear, pitch, image);
+            else copy_rows(linear, pitch, image, box, stride, rows * stride);
+            return true;
+        });
     }
 #if TOAD_GPU
     // The texture's layout as the renderer reads it (render/src/texture_data.cpp).
@@ -915,18 +936,23 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
     const uint64_t first_layer = is3d ? 0 : first_slice;
     const uint32_t layers = is3d ? 1 : slices;
     if (first_layer + layers > layout.layers) return false;
-    for (uint32_t k = 0; k < layers; k++) {
-        const uint64_t at = (first_layer + k) * layout.tiled_layer_stride + l.tiled_offset;
-        uint8_t* linear = lin + k * slice_pitch;
-        const bool ok = write ? gpu::swizzle_box({mem + at, size_t(l.tiled_size)}, l.surface, box, linear, row_pitch, slice_pitch)
-                              : gpu::deswizzle_box({mem + at, size_t(l.tiled_size)}, l.surface, box, linear, row_pitch, slice_pitch);
-        if (!ok) return false;
-    }
-    return true;
+    return transfer([&](uint8_t* linear, uint64_t pitch, uint64_t image) {
+        for (uint32_t k = 0; k < layers; ++k) {
+            const uint64_t at = (first_layer + k) * layout.tiled_layer_stride + l.tiled_offset;
+            const auto tiled = std::span(mem + at, size_t(l.tiled_size));
+            uint8_t* slice = linear + k * image;
+            const bool ok = write ? gpu::swizzle_box(tiled, l.surface, box, slice, pitch, image)
+                                  : gpu::deswizzle_box(tiled, l.surface, box, slice, pitch, image);
+            if (!ok) return false;
+        }
+        return true;
+    });
 #else
     (void)write, (void)mem, (void)lin, (void)row_pitch, (void)slice_pitch;
     return false;
 #endif
+} catch (const std::bad_alloc&) {
+    return false;
 }
 
 template <bool Strided>
