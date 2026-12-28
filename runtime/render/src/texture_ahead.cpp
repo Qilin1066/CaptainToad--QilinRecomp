@@ -33,14 +33,18 @@ TextureAhead& texture_ahead() {
 
 void TextureAhead::unlink_ready(Entry& e) {
     if (!e.ready) return;
-    bytes_ -= e.data.bytes.capacity();
     held_.erase(*e.ready);
     e.ready.reset();
 }
 
+LinearData TextureAhead::take_data(Entry& e) {
+    bytes_ -= e.data.bytes.capacity();
+    return std::exchange(e.data, {});
+}
+
 void TextureAhead::drop(Entry& e) {
     unlink_ready(e);
-    e.data = {};
+    (void)take_data(e);
 }
 
 TextureAhead::Entries::iterator TextureAhead::erase(Entries::iterator e) {
@@ -57,13 +61,11 @@ void TextureAhead::enqueue(TextureId id, Entry& e) {
     if (e.queued) {
         queue_.splice(queue_.end(), queue_, *e.queued);
     } else if (e.ready) {
-        // The updated image can reuse its ready-list node even when memory is short.
+        // Keep the node and output storage for the next decode. Clearing ready makes the old pixels unavailable.
         const auto node = *e.ready;
-        bytes_ -= e.data.bytes.capacity();
         queue_.splice(queue_.end(), held_, node);
         e.queued = node;
         e.ready.reset();
-        e.data = {};
     } else {
         e.queued = queue_.insert(queue_.end(), id);
     }
@@ -144,12 +146,12 @@ bool TextureAhead::take(TextureId id, const TextureDesc& desc, LinearData& out, 
         const bool ready = e.ready && same(e.desc, desc);
         if (ready) {
             unlink_ready(e);
-            decoded = std::move(e.data);
+            decoded = take_data(e);
             source = e.source;
         } else {
             ++counts_.late;
+            drop(e);
         }
-        drop(e);
         cancel(e);
         e.turn = ++turns_;  // discard any in-flight result; written() can queue a new decode
         if (!ready) return false;
@@ -219,6 +221,7 @@ void TextureAhead::work() {
         const auto node = queue_.begin();
         const TextureId id = *node;
         Entry& job = entries_.find(id)->second;
+        LinearData data = take_data(job);
         job.queued.reset();
         decoding_.splice(decoding_.end(), queue_, node);
         const uint64_t turn = job.turn;
@@ -227,7 +230,6 @@ void TextureAhead::work() {
         busy_ = true;
         reading_ = desc;
         lock.unlock();
-        LinearData data;
         data.scratch = std::move(scratch);
         TextureSourceCheck source;
         const bool decoded = [&] {

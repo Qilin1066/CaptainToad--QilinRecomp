@@ -22,7 +22,7 @@ namespace nx::render::detail {
 
 class TextureAhead {
 public:
-    static constexpr size_t kMostBytes = size_t{64} << 20;  // decoded and waiting for their draws
+    static constexpr size_t kMostBytes = size_t{64} << 20;  // retained output, ready or queued for reuse
     struct Counts {
         uint64_t decoded = 0, used = 0, changed = 0, late = 0;  // late: still to be decoded at the draw
         size_t ready = 0;
@@ -58,6 +58,7 @@ private:
     using Entries = std::unordered_map<TextureId, Entry>;
     void work();
     void unlink_ready(Entry& e);  // (locked)
+    LinearData take_data(Entry& e);
     void drop(Entry& e);
     Entries::iterator erase(Entries::iterator e);
     void enqueue(TextureId id, Entry& e);
@@ -72,7 +73,7 @@ private:
     Queue queue_;  // at most one job queued per texture
     Queue decoding_;  // the worker's one node until its decode finishes
     Queue held_;   // exactly the ready entries, the oldest first
-    size_t bytes_ = 0;
+    size_t bytes_ = 0;  // output storage still owned by entries
     uint64_t turns_ = 0;
     bool started_ = false, refused_ = false, busy_ = false;
     TextureDesc reading_;  // the worker's source until its snapshot is ready

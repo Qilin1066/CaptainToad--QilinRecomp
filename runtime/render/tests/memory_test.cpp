@@ -49,6 +49,18 @@ struct TextureAheadTest {
         const std::lock_guard lock(ahead.mutex_);
         return ahead.entries_.contains(id);
     }
+
+    static bool requeue_retains_output(TextureAhead& ahead, TextureId id) {
+        const std::lock_guard lock(ahead.mutex_);
+        const auto found = ahead.entries_.find(id);
+        if (found == ahead.entries_.end() || !found->second.ready || found->second.data.bytes.empty()) return false;
+        auto& entry = found->second;
+        const auto pixels = reinterpret_cast<uintptr_t>(entry.data.bytes.data());
+        const size_t retained = ahead.bytes_;
+        ahead.enqueue(id, entry);
+        return entry.queued && !entry.ready && reinterpret_cast<uintptr_t>(entry.data.bytes.data()) == pixels &&
+               ahead.bytes_ == retained;
+    }
 };
 
 }  // namespace nx::render::detail
@@ -918,6 +930,13 @@ void test_texture_ahead(const qilin::host::Gpu& gpu) {
                ahead.take(written_a, pitched, there) && here.bytes == there.bytes &&
                ahead.take(written_b, pitched, there) && here.bytes == there.bytes,
            "texture ahead: a batch refreshes every known image even with an unknown image between them");
+    ahead.written(written_a);
+    ahead.wait_idle();
+    expect(TextureAheadTest::requeue_retains_output(ahead, written_a),
+           "texture ahead: queueing a rewrite retains its output storage under the same budget");
+    ahead.wait_idle();
+    expect(ahead.take(written_a, pitched, there) && here.bytes == there.bytes,
+           "texture ahead: reused storage is replaced with a usable decoded image");
     ahead.forget(written_a);
     ahead.forget(written_b);
 }
