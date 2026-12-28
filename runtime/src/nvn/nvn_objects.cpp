@@ -263,19 +263,27 @@ const uint8_t* resolve_gpu(uint64_t gpu) { return reinterpret_cast<const uint8_t
 
 // The texture registration lock is held until the old pool is removed or replaced.
 void retire_pool_textures(uint64_t pool) {
-    std::vector<uint64_t> textures;
+    std::vector<PoolTexture> textures;
     {
-        std::shared_lock lk(objects_lock());
-        if (const auto* in_pool = pool_textures(pool))
-            for (const PoolTexture& t : *in_pool) textures.push_back(t.guest);
+        std::unique_lock lk(objects_lock());
+        auto& by_pool = textures_by_pool();
+        const auto it = by_pool.find(pool);
+        if (it == by_pool.end()) return;
+        // Detach the whole list so destroy() doesn't search it once per texture.
+        textures = std::move(it->second);
+        by_pool.erase(it);
     }
-    if (textures.empty()) return;
-    std::sort(textures.begin(), textures.end());
-    std::erase_if(g_texture_keys, [&](const auto& entry) { return entry.first[0] == pool; });
-    std::erase_if(g_texture_images, [&](const auto& entry) { return entry.first[0] == pool; });
-    for (uint64_t id : textures) {
-        render::destroy_texture(id);
-        destroy(id);
+    const TextureKey first{pool};
+    TextureKey last;
+    last.fill(UINT64_MAX);
+    last.front() = pool;
+    for (auto* index : {&g_texture_keys, &g_texture_images})
+        index->erase(index->lower_bound(first), index->upper_bound(last));
+
+    std::ranges::sort(textures, {}, &PoolTexture::guest);
+    for (const PoolTexture& texture : textures) {
+        render::destroy_texture(texture.guest);
+        destroy(texture.guest);
     }
 }
 

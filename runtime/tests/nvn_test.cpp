@@ -509,6 +509,13 @@ void test_texture_pool_replacement() {
     check(texture && texture->memory == storage.memory && texture->gpu == pool.gpu(),
           "textures: recreated textures use the replacement pool's CPU and GPU addresses");
     call("nvnMemoryPoolFinalize", {at(pool.object)});
+    const size_t kept = g_made.size();
+    builder.pool = at(unrelated.object);
+    builder.target = 4;  // The other pool's 2D array of one layer still uses its existing 2D image.
+    Opaque alias{};
+    check(call("nvnTextureInitialize", {at(alias), at(builder)}) == 1 &&
+              nx::nvn::render_texture(at(alias)) == other_id && g_made.size() == kept,
+          "textures: pool teardown preserves the other pool's shared image index");
     call("nvnMemoryPoolFinalize", {at(unrelated.object)});
 }
 
