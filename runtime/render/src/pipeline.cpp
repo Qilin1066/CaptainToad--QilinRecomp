@@ -121,6 +121,7 @@ void Replayer::make_program(Program& p) {
     p.buffer_places.clear();
     p.texture_uses.clear();
     p.sampled_images = false;
+    p.only_bound_handles = true;
     for (auto& places : p.uniform_places) places.clear();
     p.uniform_inputs = {};
     if (p.set_kinds[0] == SetKind::offsets) p.uniform_places[0].push_back({0, 0, Program::kSupport});
@@ -156,6 +157,7 @@ void Replayer::make_program(Program& p) {
             const bool buffer = (binding.sampler_type & nx::gpu::kSamplerDimMask) == nx::gpu::kSamplerBuffer;
             p.texture_uses.push_back({&binding, info.stage, std::max(binding.array_length, 1u), storage, buffer, vertex});
             p.sampled_images |= !storage && !buffer;
+            p.only_bound_handles &= binding.handle_bank == 2 || binding.handle_bank == UINT32_MAX;
         };
         for (const auto& binding : info.textures) add_texture(binding, false);
         for (const auto& binding : info.images) add_texture(binding, true);

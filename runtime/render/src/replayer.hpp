@@ -257,7 +257,8 @@ enum Stat : uint32_t {
     kPassKeysReused, kReadHintsSkipped, kReadHintLookupsReused, kEarlyHintsSkipped, kBarrierEntriesSkipped, kBarrierMerges,
     kHeldClearLookupsSkipped, kAttachmentWriteLookupsSkipped, kDepthClearLookupsSkipped, kHeldClearListsReused,
     kFeedbackSlotScansSkipped, kFeedbackMipLookupsSkipped, kProgramLookupsReused, kFeedbackProgramLookupsSkipped,
-    kDrawStateChecks, kDrawStateChecksInInsertionOrder, kRepeatedShaderSets, kStencilCommandsMerged, kStatCount
+    kDrawStateChecks, kDrawStateChecksInInsertionOrder, kRepeatedShaderSets, kStencilCommandsMerged,
+    kTextureBindingsReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -317,6 +318,7 @@ struct Program {
     };
     std::vector<TextureUse> texture_uses;  // declarations in the order draws bind them
     bool sampled_images = false;
+    bool only_bound_handles = true;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     std::shared_ptr<class PositionCode> position;  // of its vertex shader (cover.hpp), once asked for
     // A program that puts a texture on its target as it is (Replayer::put_off), once asked for.
@@ -1030,6 +1032,9 @@ private:
     bool pass_volume_ = false;  // the open pass draws into a 3D texture's slices (drawn once: its draws wait)
     // Scratch reused by draws and dispatches. The driver consumes these during descriptor updates.
     std::vector<TexUse> resolved_textures_;
+    // Before image preparation rewrites layouts or substitutes a feedback copy.
+    std::vector<TexUse> cached_texture_bindings_;
+    uint64_t texture_binding_program_ = 0;  // program generation with the current bound handles and pool entries
     std::vector<VkWriteDescriptorSet> descriptor_writes_;
     std::vector<VkDescriptorBufferInfo> descriptor_buffers_;
     std::vector<VkDescriptorImageInfo> descriptor_images_;

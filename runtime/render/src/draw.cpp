@@ -294,19 +294,25 @@ void Replayer::state(const Command& c) {
                 // Later draws copy again what overlaps the update (the rest stays as copied).
                 if (cur_->copied.forget(u.memory, u.memory + u.data.size())) ++copies_epoch_;
             },
-            [&](const SetTexturePool& p) { d.texture_pool = p.pool; },
-            [&](const SetSamplerPool& p) { d.sampler_pool = p.pool; },
+            [&](const SetTexturePool& p) {
+                if (std::exchange(d.texture_pool, p.pool) != p.pool) texture_binding_program_ = 0;
+            },
+            [&](const SetSamplerPool& p) {
+                if (std::exchange(d.sampler_pool, p.pool) != p.pool) texture_binding_program_ = 0;
+            },
             [&](const BindTexture& b) {
                 if (b.index >= 32) return;
                 const size_t s = stage(b.stage);
                 auto& bound = d.textures[s][b.index];
                 if (bound == b.handle) return;
                 bound = b.handle;
+                texture_binding_program_ = 0;
                 cur_->texture_uniforms[s] = {};
                 ++uniform_bindings_epoch_;
             },
             [&](const BindImage& b) {
-                if (b.index < 8) d.images[stage(b.stage)][b.index] = b.handle;
+                if (b.index < 8 && std::exchange(d.images[stage(b.stage)][b.index], b.handle) != b.handle)
+                    texture_binding_program_ = 0;
             },
             [&](const BindVertexBuffer& b) {
                 if (b.index < 16) d.vertex_buffers[b.index].bind(b.memory, b.size);
@@ -704,8 +710,22 @@ uint64_t Replayer::handle(Stage s, uint32_t bank, uint32_t word, uint32_t elemen
 }
 
 void Replayer::resolve_textures(const Program& p, std::vector<TexUse>& uses) {
+    if (p.texture_uses.empty()) {
+        uses.clear();
+        return;
+    }
+    const bool cacheable = p.only_bound_handles && p.generation != 0;
+    const bool same = cacheable && texture_binding_program_ == p.generation;
+    if (same && !cached_texture_bindings_.empty()) {
+        uses = cached_texture_bindings_;
+        if (stats_on_) stats_[kTextureBindingsReused] += uses.size();
+        return;
+    }
+    if (!same) {
+        cached_texture_bindings_.clear();
+        texture_binding_program_ = cacheable ? p.generation : 0;
+    }
     uses.clear();
-    if (p.texture_uses.empty()) return;
     const auto select = [&](auto& pools, auto& selected, uint64_t id) {
         const bool cached = selected.id == id;
         if (stats_on_) ++stats_[cached ? kPoolReused : kPoolLookups];
@@ -739,6 +759,8 @@ void Replayer::resolve_textures(const Program& p, std::vector<TexUse>& uses) {
             uses.push_back(u);
         }
     }
+    // Save only a recurring binding. One-off bindings do not pay for the snapshot.
+    if (same) cached_texture_bindings_ = uses;
 }
 
 bool Replayer::is_target(TextureId id) const {

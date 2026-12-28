@@ -721,7 +721,7 @@ void Replayer::log_stats(uint64_t presents) {
         "barrier-entries-skipped", "barrier-merges", "held-clear-lookups-skipped", "attachment-write-lookups-skipped",
         "depth-clear-lookups-skipped", "held-clear-lists-reused", "feedback-slot-scans-skipped", "feedback-mip-lookups-skipped",
         "program-lookups-reused", "feedback-program-lookups-skipped", "draw-state-checks", "draw-state-checks-in-insertion-order",
-        "shader-sets-repeated", "stencil-commands-merged"};
+        "shader-sets-repeated", "stencil-commands-merged", "texture-bindings-reused"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -1539,12 +1539,14 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                    },
                    [&](const DestroyProgramWork& d) { run(ProgramWork{d.id, {}}, ticket); },
                    [&](const TextureEntryWork& e) {
+                       if (e.pool == draw_.texture_pool) texture_binding_program_ = 0;
                        auto& pool = texture_pools_[e.pool];
                        if (e.index >= pool.size()) pool.resize(e.index + 1);
                        pool[e.index] = {e.texture, e.view};
                        selected_texture_pool_.registered(e.pool, pool);
                    },
                    [&](const SamplerEntryWork& e) {
+                       if (e.pool == draw_.sampler_pool) texture_binding_program_ = 0;
                        auto& pool = sampler_pools_[e.pool];
                        if (e.index >= pool.size()) pool.resize(e.index + 1);
                        pool[e.index] = {e.sampler};

@@ -3177,7 +3177,7 @@ int main() {
         create_program(kTextured, textured);
         run(with_setup({
             BindProgram{kTextured}, SetTexturePool{texture_pool}, SetSamplerPool{sampler_pool},
-            BindTexture{nx::gpu::Stage::fragment, 0, 5 | 3u << 20}, quad,
+            BindTexture{nx::gpu::Stage::fragment, 0, 5 | 3u << 20}, quad, quad, quad,
         }));
         finish();
 
@@ -3193,7 +3193,7 @@ int main() {
             register_sampler(other, 3, {});
         }
 
-        run({quad});
+        run({quad, quad, quad});
         present(kWindow);
         pump();
         finish();
@@ -3201,11 +3201,28 @@ int main() {
         expect(blend.r > 85 && blend.r < 170 && blend.g > 85 && blend.g < 170 && blend.b == 0,
                "registered texture and sampler pools are visible without rebinding");
 
-        run({SetSamplerPool{64}, quad});
+        run({SetSamplerPool{64}, quad, quad, quad});
         present(kWindow);
         pump();
         finish();
         expect(is(display.read_back(), 31, 5, 255, 0, 0), "switching pools uses the newly selected nearest sampler");
+        register_sampler(64, 3, linear);
+        run({quad, quad, quad});
+        present(kWindow);
+        pump();
+        finish();
+        const Pixel adjusted = at(display.read_back(), 31, 5);
+        expect(adjusted.r > 85 && adjusted.r < 170 && adjusted.g > 85 && adjusted.g < 170 && adjusted.b == 0,
+               "replacing a sampler refreshes cached bindings without a rebind");
+        TextureView blue_view = view;
+        std::swap(blue_view.swizzle[0], blue_view.swizzle[2]);
+        register_texture(texture_pool, 511, kQuadrants, view);
+        register_texture(texture_pool, 5, kQuadrants, blue_view);
+        run({quad});
+        present(kWindow);
+        pump();
+        finish();
+        expect(is(display.read_back(), 5, 5, 0, 0, 255), "growing the texture pool and replacing a view refreshes cached bindings");
         destroy_program(kTextured);
         destroy_texture(kQuadrants);
         destroy_texture(kWindow);
