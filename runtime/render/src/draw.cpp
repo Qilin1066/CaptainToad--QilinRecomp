@@ -866,8 +866,8 @@ std::optional<uint32_t> unique_color_slot(const SetRenderTargets& targets, Textu
 }
 }  // namespace
 
-std::optional<Replayer::MipFeedback> Replayer::other_levels(const TexUse& u, const Program* p) {
-    if (u.vertex || !u.sampler || !p || !p->shared || !p->shared->samples_only) return std::nullopt;
+std::optional<Replayer::MipFeedback> Replayer::other_levels(const TexUse& u, const Program& p) {
+    if (u.vertex || !u.sampler || !p.shared || !p.shared->samples_only) return std::nullopt;
     const auto slot = unique_color_slot(targets_, u.id);
     if (!slot) return std::nullopt;
     Texture* const t = use(u.id);
@@ -1156,7 +1156,7 @@ void Replayer::draw_put_off() {
 }
 
 // Textures made, uploaded and in the layout the draw reads them in: outside a pass, so this may end the begun one.
-void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
+void Replayer::prepare_textures(const Program& program, std::vector<TexUse>& uses, bool compute) {
     if (owed_) [[unlikely]] settle();
     split_targets_ = 0;
     TextureId copied[9]{};  // this draw's targets copied (each once a draw)
@@ -1206,8 +1206,8 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
         }
         if (target) {
             end_pass();
-            const auto drawing = programs_.find(draw_.program);
-            if (const auto mip = other_levels(u, drawing == programs_.end() ? nullptr : &drawing->second)) {
+            if (stats_on_) ++stats_[kFeedbackProgramLookupsSkipped];
+            if (const auto mip = other_levels(u, program)) {
                 TexUse of_level = u;
                 of_level.entry = nullptr, of_level.view = mip->view;
                 if (stats_on_) ++stats_[kFeedbackMipLookupsSkipped];
@@ -2008,7 +2008,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         p = in_place;  // (into the pass that is open, where nothing of what it leaves alone is written)
     } else {
         if ((pass_depth_read_ && writes_depth_stencil()) || (pass_kept_ && (pass_kept_ & used_by_draw()))) end_pass();
-        prepare_textures(uses, false);
+        prepare_textures(*p, uses, false);
         if (!begin_pass()) return (++stats_[kNoTargets], "NoTargets");
     }
 
@@ -2314,7 +2314,7 @@ void Replayer::dispatch(uint32_t x, uint32_t y, uint32_t z) {
     end_pass();
     auto& uses = resolved_textures_;
     resolve_textures(*p, uses);
-    prepare_textures(uses, true);
+    prepare_textures(*p, uses, true);
     flush_barriers();
     const VkPipeline pipeline = compute_pipeline(*p);
     if (!pipeline) return;

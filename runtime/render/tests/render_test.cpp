@@ -1101,6 +1101,27 @@ int main() {
         expect(is(img, 32, 16, 0, 51, 128) && is(img, 63, 31, 0, 51, 128), "draw: blended blue over dark green");
     }
 
+    {
+        constexpr ProgramId changing = 0xB100;
+        const auto draws = with_setup({
+            BindProgram{changing}, ClearColor{0, {0, 0, 1, 1}, 0xF}, Draw{7, 12, 4, 0, 1}, Draw{7, 12, 4, 0, 1},
+        });
+        const auto draw_and_read = [&] {
+            run(draws);
+            present(kWindow);
+            finish();
+            return display.read_back();
+        };
+        create_program(changing, flat);
+        expect(is(draw_and_read(), 5, 5, 255, 0, 0), "a repeated draw uses the registered program");
+        create_program(changing, fill);
+        expect(is(draw_and_read(), 5, 5, 0, 0, 255), "replacing a bound program with a compute stage stops it drawing");
+        create_program(changing, flat);
+        expect(is(draw_and_read(), 5, 5, 255, 0, 0), "the same program ID can be used for graphics again");
+        destroy_program(changing);
+        expect(is(draw_and_read(), 5, 5, 0, 0, 255), "destroying a bound program stops it drawing");
+    }
+
     run(with_setup({ClearColor{0, {0, 0, 0, 1}, 0xF}, Draw{2, 32, 4, 0, 1}}));
     present(kWindow);
     pump();

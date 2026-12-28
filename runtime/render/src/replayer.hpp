@@ -256,7 +256,7 @@ enum Stat : uint32_t {
     kDescriptorBindSkips, kDescriptorOffsetsReused, kUniformSetsReused, kScissorRectsReused, kPassKeysSkipped,
     kPassKeysReused, kReadHintsSkipped, kReadHintLookupsReused, kEarlyHintsSkipped, kBarrierEntriesSkipped, kBarrierMerges,
     kHeldClearLookupsSkipped, kAttachmentWriteLookupsSkipped, kDepthClearLookupsSkipped, kHeldClearListsReused,
-    kFeedbackSlotScansSkipped, kFeedbackMipLookupsSkipped, kStatCount
+    kFeedbackSlotScansSkipped, kFeedbackMipLookupsSkipped, kProgramLookupsReused, kFeedbackProgramLookupsSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -923,7 +923,7 @@ private:
     bool is_target(const TexUse& use);
     bool in_pass(TextureId id) const;  // a target of the open pass, or of the next
     Texture* find_texture(const TexUse& u);
-    void prepare_textures(std::vector<TexUse>& uses, bool compute);
+    void prepare_textures(const Program& program, std::vector<TexUse>& uses, bool compute);
     void bind_resources(Program& p, VkPipelineBindPoint point, const std::vector<TexUse>& uses, const Slice& support);
     VkDescriptorPool new_pool(uint32_t sets, std::span<const VkDescriptorPoolSize> sizes);
     VkDescriptorSet allocate_set(VkDescriptorSetLayout layout);  // for this frame
@@ -1080,7 +1080,7 @@ private:
         uint32_t slot;
     };
     // One of several levels, and the sampler reaches another one: those stay readable while one is drawn into.
-    std::optional<MipFeedback> other_levels(const TexUse& u, const Program* p);
+    std::optional<MipFeedback> other_levels(const TexUse& u, const Program& p);
     uint32_t split_targets_ = 0;  // colour slots whose other mips are sampled by the draw
     struct SplitMip {
         VkImage image = VK_NULL_HANDLE;
@@ -1172,6 +1172,8 @@ private:
     void keep_state(const SubmitWork& s);
     bool lost_ = false;
     std::unordered_map<ProgramId, Program> programs_;
+    ProgramId last_program_id_ = 0;
+    Program* last_program_ = nullptr;  // repeated draws, cleared when that entry is replaced
     uint64_t program_generation_ = 0;
     // Modules, layouts, pipelines and the disk cache (pipeline_store.hpp); the dynamic state the command buffer holds.
     std::unique_ptr<PipelineStore> store_;

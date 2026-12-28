@@ -79,11 +79,17 @@ void Program::set_stages(std::vector<ShaderStage> bindings) {
 // ---- programs ---------------------------------------------------------------------------------------------------
 
 Program* Replayer::program(ProgramId id) {
-    auto it = programs_.find(id);
-    if (it == programs_.end()) return nullptr;
-    Program& p = it->second;
-    if (!p.made && presents_seen_ >= p.retry_at) make_program(p);
-    return &p;
+    Program* p = last_program_;
+    if (p && id == last_program_id_) {
+        if (stats_on_) ++stats_[kProgramLookupsReused];
+    } else {
+        const auto it = programs_.find(id);
+        if (it == programs_.end()) return nullptr;
+        last_program_id_ = id;
+        p = last_program_ = &it->second;
+    }
+    if (!p->made && presents_seen_ >= p->retry_at) make_program(*p);
+    return p;
 }
 
 void Replayer::make_program(Program& p) {
@@ -572,6 +578,7 @@ void Replayer::destroy_pipeline_objects() {
     if (camera_motion_set_) vkDestroyDescriptorSetLayout(dev, camera_motion_set_, nullptr);
     destroy_image(camera_motion_);
     for (auto& [id, p] : programs_) destroy_program_objects(p);
+    last_program_ = nullptr;
     programs_.clear();
     for (auto& [k, pl] : clear_pipelines_)
         if (pl) vkDestroyPipeline(dev, pl, nullptr);
