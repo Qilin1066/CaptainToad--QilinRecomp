@@ -60,8 +60,8 @@ namespace {
 constexpr uint64_t kTagMagic = 0x6a626f2d6e766e54ull;   // "Tnvn-obj"
 constexpr uint64_t kIdBase = 0x7000000000000000ull;     // above any guest address
 std::atomic<uint64_t> g_next_id{1};
-// pool, offset, format, target, width, height, depth, levels, samples, flags, swizzle (less the usual one: 0)
-using TextureKey = std::array<uint64_t, 11>;
+// Pool, offset, shape, flags, swizzle and storage layout. Zero is the default for the last two fields.
+using TextureKey = std::array<uint64_t, 12>;
 std::mutex g_texture_keys_lock;
 std::map<TextureKey, uint64_t> g_texture_keys;  // -> the texture's id
 // The same memory seen as one shape (a 2D texture and a 2D array of one layer over it, say): -> the texture the
@@ -93,8 +93,9 @@ namespace {
 uint64_t texture_id(const TextureKey& key) {
     uint64_t h = 0xcbf29ce484222325ull;
     for (size_t k = 0; k < key.size(); ++k) {
-        if (k == 10 && !key[k]) break;  // (the ids of ordinary textures as they were before there was a swizzle)
-        h ^= key[k];
+        if (k >= 10 && !key[k]) continue;  // Keep existing IDs for default swizzles and layouts.
+        // Layout and swizzle can both be small integers, even when only one is present.
+        h ^= k == 11 ? key[k] | (uint64_t{1} << 63) : key[k];
         h *= 0x100000001b3ull;
         h ^= h >> 29;
     }
@@ -662,8 +663,10 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
             for (uint32_t k = 0; k < 4; ++k) swizzle_word |= uint64_t(set[k] ^ (2 + k)) << (8 * k);
         }
     }
+    // A pitch is at most 32 bits. Reserve the next bit for a nondefault GOB height.
+    const uint64_t storage = t.layout.custom_block_height ? (uint64_t{1} << 32) | t.layout.block_height_log2 : t.layout.stride;
     const TextureKey key{t.pool, t.offset, t.layout.format, t.layout.target, t.layout.width, t.layout.height,
-                         t.layout.depth, t.layout.levels, t.layout.samples, t.flags, swizzle_word};
+                         t.layout.depth, t.layout.levels, t.layout.samples, t.flags, swizzle_word, storage};
     // Looked up and made under one lock: two threads initializing the same texture for the first time would each
     // make it, and the second object would replace the first while the other thread still used it.
     uint64_t guest = 0;
@@ -843,7 +846,8 @@ void TextureCompare(CPU& c) {
     c.x[0] = a && b ? a->memory == b->memory && a->layout.format == b->layout.format &&
                           a->layout.target == b->layout.target && a->layout.width == b->layout.width &&
                           a->layout.height == b->layout.height && a->layout.depth == b->layout.depth &&
-                          a->layout.levels == b->layout.levels
+                          a->layout.levels == b->layout.levels && a->layout.stride == b->layout.stride &&
+                          a->layout.block_height_log2 == b->layout.block_height_log2
                     : a == b;
 }
 

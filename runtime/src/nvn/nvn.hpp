@@ -47,6 +47,7 @@ struct TextureLayout {
     uint32_t format = 0, target = 0, width = 1, height = 1, depth = 1, levels = 1, samples = 1;
     uint32_t stride = 0;             // linear textures: bytes per row; 0: block linear
     uint32_t block_height_log2 = 0;  // block linear, level 0: GOBs per block
+    bool custom_block_height = false;
     uint64_t size = 0, alignment = 512;
     uint64_t used_size = 0;  // Bytes through the last subresource, excluding final allocation padding.
 };

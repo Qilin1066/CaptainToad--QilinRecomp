@@ -149,6 +149,7 @@ TextureLayout texture_layout(CPU& c, uint64_t builder) {
     }
     const uint64_t block = 512ull * bh0;  // 64 bytes x 8 rows x the block height
     l.block_height_log2 = uint32_t(std::countr_zero(bh0));
+    l.custom_block_height = packaged && l.block_height_log2 != nx::gpu::default_block_height_log2(rows0);
     const uint64_t layer_stride = storage_product({div_up(layer, block), block});
     l.size = storage_product({layer_stride, l.depth, l.samples});
     if (!l.size) return {};

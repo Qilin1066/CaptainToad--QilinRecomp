@@ -67,7 +67,8 @@ constexpr const char* kGetters[] = {
     "nvnTextureBuilderGetTarget", "nvnTextureBuilderGetWidth", "nvnTextureBuilderGetHeight", "nvnTextureBuilderGetDepth",
     "nvnTextureBuilderGetLevels", "nvnTextureBuilderGetSamples", "nvnTextureBuilderGetStride", "nvnTextureBuilderGetFlags",
     "nvnTextureBuilderGetMemoryPool", "nvnTextureBuilderGetMemoryOffset", "nvnVertexAttribStateGetFormat",
-    "nvnVertexAttribStateGetStreamIndex", "nvnVertexStreamStateGetStride", "nvnVertexStreamStateGetDivisor"};
+    "nvnVertexAttribStateGetStreamIndex", "nvnVertexStreamStateGetStride", "nvnVertexStreamStateGetDivisor",
+    "nvnTextureBuilderGetPackagedTextureLayout"};
 uint64_t g_asked = 0;  // calls into the driver
 
 std::vector<nx::render::TextureId> g_made, g_gone;  // textures the renderer heard of
@@ -170,6 +171,10 @@ uint64_t guest_call(CPU& c, uint64_t fn, std::initializer_list<uint64_t> args) {
     }
     if (n.starts_with("nvnTextureBuilder")) {
         const auto& b = *reinterpret_cast<const TextureBuilder*>(a[0]);
+        if (n.ends_with("PackagedTextureLayout")) {
+            put(a[1], uint64_t{b.rest[1]});
+            return b.rest[0];
+        }
         return n.ends_with("Format")   ? b.format
                : n.ends_with("Target") ? b.target
                : n.ends_with("Width")  ? b.width
@@ -507,6 +512,36 @@ void test_texture_pool_replacement() {
     call("nvnMemoryPoolFinalize", {at(unrelated.object)});
 }
 
+void test_texture_layout_identity() {
+    Pool pool(1 << 20);
+    TextureBuilder builder;
+    builder.pool = at(pool.object);
+    Opaque tiled{}, narrow_pitch{}, wide_pitch{}, packaged{}, repeat{};
+    call("nvnTextureInitialize", {at(tiled), at(builder)});
+    builder.stride = 256;
+    call("nvnTextureInitialize", {at(narrow_pitch), at(builder)});
+    builder.stride = 512;
+    call("nvnTextureInitialize", {at(wide_pitch), at(builder)});
+    builder.stride = 0;
+    builder.rest[0] = 1;  // A packaged layout with one GOB per block, rather than eight.
+    call("nvnTextureInitialize", {at(packaged), at(builder)});
+    call("nvnTextureInitialize", {at(repeat), at(builder)});
+    const uint64_t tiled_id = nx::nvn::render_texture(at(tiled));
+    const uint64_t narrow_id = nx::nvn::render_texture(at(narrow_pitch));
+    const uint64_t wide_id = nx::nvn::render_texture(at(wide_pitch));
+    const uint64_t packaged_id = nx::nvn::render_texture(at(packaged));
+    check(tiled_id != narrow_id && narrow_id != wide_id &&
+              call("nvnTextureGetStride", {at(narrow_pitch)}) == 256 && call("nvnTextureGetStride", {at(wide_pitch)}) == 512,
+          "textures: different pitches keep separate images even at the same pool offset");
+    check(packaged_id != tiled_id && packaged_id == nx::nvn::render_texture(at(repeat)),
+          "textures: packaged block height selects its own image and identical layouts still share it");
+    check(call("nvnTextureCompare", {at(narrow_pitch), at(wide_pitch)}) == 0 &&
+              call("nvnTextureCompare", {at(tiled), at(packaged)}) == 0 &&
+              call("nvnTextureCompare", {at(packaged), at(repeat)}) == 1,
+          "textures: comparison includes storage layout");
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+}
+
 void test_texture_pool_bounds() {
     Pool pool(1 << 16);
     TextureBuilder builder;
@@ -776,6 +811,7 @@ int main() {
     test_textures();
     test_texture_storage_bounds();
     test_texture_pool_replacement();
+    test_texture_layout_identity();
     test_texture_pool_bounds();
     test_lists();
     test_counters();
