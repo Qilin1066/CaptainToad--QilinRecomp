@@ -161,7 +161,7 @@ void ise_decode(const Block& b, int pos, int count, int r, IseValue* out) {
     }
 }
 
-uint32_t replicate(uint32_t v, int from, int to) {
+constexpr uint32_t replicate(uint32_t v, int from, int to) {
     if (!from) return 0;
     uint32_t r = 0;
     for (int n = 0; n < to;) {
@@ -172,7 +172,7 @@ uint32_t replicate(uint32_t v, int from, int to) {
     return r;
 }
 
-uint8_t unquantize_color(const IseValue& v, int r) {
+constexpr uint8_t unquantize_color(const IseValue& v, int r) {
     const Range& q = kRanges[r];
     const int m = q.bits;
     if (!q.trits && !q.quints) return uint8_t(replicate(v.low, m, 8));
@@ -198,7 +198,7 @@ uint8_t unquantize_color(const IseValue& v, int r) {
     return uint8_t((a & 0x80) | (t >> 2));
 }
 
-uint8_t unquantize_weight(const IseValue& v, int r) {
+constexpr uint8_t unquantize_weight(const IseValue& v, int r) {
     const Range& q = kRanges[r];
     const int m = q.bits;
     uint32_t w;
@@ -223,6 +223,24 @@ uint8_t unquantize_weight(const IseValue& v, int r) {
     }
     return uint8_t(w > 32 ? w + 1 : w);
 }
+
+// A range's digit and low bits uniquely select its decoded value.
+template <int Ranges, size_t Levels>
+constexpr auto unquantization_table(uint8_t (*decode)(const IseValue&, int)) {
+    std::array<std::array<uint8_t, Levels>, Ranges> table{};
+    for (int r = 0; r < Ranges; ++r) {
+        const auto& q = kRanges[r];
+        const uint8_t digits = q.trits ? 3 : q.quints ? 5 : 1;
+        const uint32_t low_values = 1u << q.bits;
+        for (uint8_t digit = 0; digit < digits; ++digit)
+            for (uint32_t low = 0; low < low_values; ++low)
+                table[r][digit * low_values + low] = decode({digit, low}, r);
+    }
+    return table;
+}
+
+constexpr auto kColorValues = unquantization_table<21, 256>(unquantize_color);
+constexpr auto kWeightValues = unquantization_table<12, 32>(unquantize_weight);
 
 bool decode_mode(uint32_t mode, int& x, int& y, bool& dual, int& range) {
     uint32_t r = (mode >> 4) & 1, h = (mode >> 9) & 1, d = (mode >> 10) & 1, a = (mode >> 5) & 3;
@@ -427,7 +445,9 @@ bool decode_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, uint8
     uint8_t colors[18], ep[4][2][4];
     bool endpoint_ok[4] = {};
     bool whole_block_ok = true;
-    for (int k = 0; k < ncolors; k++) colors[k] = unquantize_color(cv[k], crange);
+    const auto& color_values = kColorValues[crange];
+    const unsigned color_bits = kRanges[crange].bits;
+    for (int k = 0; k < ncolors; k++) colors[k] = color_values[(uint32_t(cv[k].digit) << color_bits) | cv[k].low];
     for (int p = 0, at = 0; p < partitions; at += int((cem[p] >> 2) + 1) * 2, p++) {
         endpoint_ok[p] = endpoints(cem[p], colors + at, ep[p][0], ep[p][1]);
         whole_block_ok &= endpoint_ok[p];
@@ -437,7 +457,9 @@ bool decode_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, uint8
     IseValue wv[64];
     ise_decode(rev, 0, nweights, wrange, wv);
     uint8_t w[64];
-    for (int k = 0; k < nweights; k++) w[k] = unquantize_weight(wv[k], wrange);
+    const auto& weight_values = kWeightValues[wrange];
+    const unsigned weight_bits = kRanges[wrange].bits;
+    for (int k = 0; k < nweights; k++) w[k] = weight_values[(uint32_t(wv[k].digit) << weight_bits) | wv[k].low];
 
     const auto& horizontal = kWeightAxes[bw - 4][wx - 2];
     const auto& vertical = kWeightAxes[bh - 4][wy - 2];
