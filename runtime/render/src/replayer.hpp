@@ -247,7 +247,7 @@ struct Texture {
 enum Stat : uint32_t {
     kDraws, kDrawn, kNoProgram, kInvalidProgram, kUnsupportedStage, kNoVertexStage, kNoTargets, kEmptyViewport,
     kEmptyScissor, kNoPipeline, kPipelineBuilding, kPasses, kClears, kCopies, kDispatches, kUploads, kGuestWritesIgnored, kShownDirectly,
-    kSupportUploads, kSupportReused, kPoolLookups, kPoolReused, kQuadIndicesReused, kVertexCopiesReused, kStatCount
+    kSupportUploads, kSupportReused, kPoolLookups, kPoolReused, kQuadIndicesReused, kVertexCopiesReused, kIndexCopiesReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -505,6 +505,8 @@ struct Frame {
     std::array<BoundBuffer, 17> vertex_buffers{};  // 0..15 the streams, 16 the zero buffer
     BoundBuffer index_buffer;                      // (stride: the VkIndexType + 1)
     Slice quad_indices;                            // immutable sequential quad indices for this command buffer
+    Slice guest_indices;                           // last direct index upload, while its guest copy is current
+    uint64_t guest_indices_epoch = 0;
     struct Support {
         std::array<uint32_t, 3> key{};  // viewport dimensions and alpha test word
         Slice slice{};

@@ -716,7 +716,7 @@ void Replayer::log_stats(uint64_t presents) {
     static constexpr const char* kNames[kStatCount] = {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
         "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
-        "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused", "vertex-copies-reused"};
+        "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused", "vertex-copies-reused", "index-copies-reused"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -1382,14 +1382,15 @@ void Replayer::upload(TextureId id, Texture& t) {
     // every texel and block size (1 to 16 bytes, 3, 6 and 12 included) and of 4, as copies need: laid out right there,
     // or copied there once it is decoded.
     Slice staging{};
-    const auto before = std::chrono::steady_clock::now();
-    const bool ahead = t.format.decode && texture_ahead().take(id, t.desc, data);
+    const bool decode = t.format.decode != 0;
+    const auto before = decode ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool ahead = decode && texture_ahead().take(id, t.desc, data);
     const auto place = [&](size_t bytes) -> uint8_t* {
         bool host_cached = false;
-        staging = upload_memory(bytes, 192, t.format.decode ? &host_cached : nullptr);
+        staging = upload_memory(bytes, 192, decode ? &host_cached : nullptr);
         // Decoders scatter stores across each block's rows. Keep those writes in
         // cached memory and bulk-copy if the upload allocation is write-combined.
-        return !t.format.decode || host_cached ? staging.data : nullptr;
+        return !decode || host_cached ? staging.data : nullptr;
     };
     if (!ahead && !linear_data(t.desc, t.format, data, place)) {
         static int short_storage = 0;
@@ -1398,7 +1399,7 @@ void Replayer::upload(TextureId id, Texture& t) {
         if (t.gpu.layout == VK_IMAGE_LAYOUT_UNDEFINED) zero_image(t.gpu);  // (not what its memory held before)
         return;
     }
-    if (t.format.decode) decode_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();
+    if (decode) decode_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();
     std::erase_if(data.regions, [&](const VkBufferImageCopy& r) {
         return r.imageSubresource.mipLevel >= t.gpu.levels || r.imageSubresource.layerCount > t.gpu.layers;
     });

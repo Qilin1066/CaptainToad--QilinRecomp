@@ -480,10 +480,10 @@ VKAPI_ATTR void VKAPI_CALL count_recovery_copy(VkCommandBuffer cmd, VkImage imag
 }
 
 PFN_vkCmdBindIndexBuffer bind_test_index_buffer;
-std::vector<std::pair<VkBuffer, VkDeviceSize>> test_quad_binds;
+std::vector<std::pair<VkBuffer, VkDeviceSize>> test_u16_index_binds;
 
-VKAPI_ATTR void VKAPI_CALL capture_quad_binds(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
-    if (type == VK_INDEX_TYPE_UINT16) test_quad_binds.emplace_back(buffer, offset);
+VKAPI_ATTR void VKAPI_CALL capture_u16_index_binds(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
+    if (type == VK_INDEX_TYPE_UINT16) test_u16_index_binds.emplace_back(buffer, offset);
     bind_test_index_buffer(cmd, buffer, offset, type);
 }
 
@@ -1057,7 +1057,7 @@ int main() {
         return all;
     };
     bind_test_index_buffer = vkCmdBindIndexBuffer;
-    vkCmdBindIndexBuffer = capture_quad_binds;
+    vkCmdBindIndexBuffer = capture_u16_index_binds;
     run(with_setup({
         ClearColor{0, {0, 0.4f, 0, 1}, 0xF},
         Draw{7, 0, 4, 0, 1},
@@ -1072,7 +1072,7 @@ int main() {
     finish();
     {
         vkCmdBindIndexBuffer = bind_test_index_buffer;
-        expect(test_quad_binds.size() == 2 && test_quad_binds[0] == test_quad_binds[1],
+        expect(test_u16_index_binds.size() == 2 && test_u16_index_binds[0] == test_u16_index_binds[1],
                "draw: both sequential quads reuse one index upload across an intervening indexed draw");
         const auto img = display.read_back();
         expect(is(img, 5, 5, 255, 0, 0) && is(img, 31, 31, 255, 0, 0), "draw: red quad on the left half");
@@ -3012,6 +3012,46 @@ int main() {
         const auto img = display.read_back();
         expect(is(img, 5, 5, 255, 0, 0) && is(img, kW - 5, 5, 0, 255, 0),
                "draw: a vertex update replaces the input slice without a new bind");
+        destroy_program(kFlat);
+        destroy_texture(kWindow);
+        finish();
+    }
+    detach();
+
+    // A direct indexed draw can reuse its slice, then must see an inline rewrite
+    // at the same address. The earlier draw keeps its original indices.
+    attach(display);
+    {
+        Vertices mesh;
+        mesh.quad(-1, -1, 0, 1, 0, 1, 0, 0, 1);
+        mesh.quad(0, -1, 1, 1, 0, 0, 1, 0, 1);
+        uint16_t mesh_indices[]{0, 1, 2, 0, 2, 3};
+        const uint16_t right_indices[]{4, 5, 6, 4, 6, 7};
+        const auto* right_bytes = reinterpret_cast<const uint8_t*>(right_indices);
+        const std::vector<uint8_t> rewritten(right_bytes, right_bytes + sizeof right_indices);
+        auto* mesh_bytes = reinterpret_cast<uint8_t*>(mesh_indices);
+        const DrawIndexed draw_mesh{4, 1, sizeof mesh_indices, mesh_bytes, 0, 6, 0, 1};
+        const float mesh_tint[]{1, 1, 1, 1};
+        create_program(kFlat, flat);
+        create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
+        test_u16_index_binds.clear();
+        bind_test_index_buffer = vkCmdBindIndexBuffer;
+        vkCmdBindIndexBuffer = capture_u16_index_binds;
+        run(with_setup({
+            BindVertexBuffer{0, mesh.bytes(), mesh.size()},
+            BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(mesh_tint), sizeof mesh_tint},
+            draw_mesh, draw_mesh,
+            UpdateUniformBuffer{mesh_bytes, rewritten}, draw_mesh,
+        }));
+        present(kWindow);
+        pump();
+        finish();
+        vkCmdBindIndexBuffer = bind_test_index_buffer;
+        expect(test_u16_index_binds.size() == 2 && test_u16_index_binds[0] != test_u16_index_binds[1],
+               "draw: adjacent direct draws share an index bind until the guest indices change");
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 255, 0, 0) && is(img, kW - 5, 5, 0, 255, 0),
+               "draw: rewriting a direct index stream keeps the first draw and moves the last one");
         destroy_program(kFlat);
         destroy_texture(kWindow);
         finish();

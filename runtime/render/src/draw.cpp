@@ -2119,8 +2119,16 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         return "drawn";
     }
     if (indices && convert == Convert::none && isize != 1 && (!restart || draw_.restart.index == all_ones)) {
-        const Slice sl = copy_guest(indices, uint64_t(count) * isize);
-        bind_indices(sl, isize == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        const uint64_t bytes = uint64_t(count) * isize;
+        Slice& slice = cur_->guest_indices;
+        if (cur_->guest_indices_epoch != copies_epoch_ || slice.source != indices || slice.size < bytes) {
+            slice = copy_guest(indices, bytes);
+            cur_->guest_indices_epoch = copies_epoch_;
+        } else {
+            if (recorder_) [[unlikely]] reads_guest(indices, bytes);
+            ++stats_[kIndexCopiesReused];
+        }
+        bind_indices(slice, isize == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
         if (left_out(0, isize)) return "put off";
         start_draw();
         vkCmdDrawIndexed(cmd, count, instances, 0, base_vertex, first_instance);
