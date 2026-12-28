@@ -40,8 +40,9 @@ std::unordered_map<uint64_t, std::vector<PoolTexture>>& textures_by_pool() {
     static std::unordered_map<uint64_t, std::vector<PoolTexture>> map;
     return map;
 }
-// Only virtual-pool textures can depend on another pool's lifetime. Access under objects_lock.
-std::set<uint64_t> virtual_pool_textures;
+// (Physical pool lifetime, virtual-pool texture id). Keep unbacked textures at lifetime zero so remapping can
+// move their existing nodes without allocating after publishing the renderer updates. Access under objects_lock.
+std::set<std::pair<uint64_t, uint64_t>> virtual_textures_by_backing;
 }  // namespace
 
 const std::vector<PoolTexture>* pool_textures(uint64_t pool) {
@@ -51,7 +52,7 @@ const std::vector<PoolTexture>* pool_textures(uint64_t pool) {
 
 void objects_replaced(uint64_t guest, const Object* old, const Object* now) {
     if (const auto* t = as<Texture>(old)) {
-        if (t->virtual_pool) virtual_pool_textures.erase(guest);
+        if (t->virtual_pool) virtual_textures_by_backing.erase({t->backing_lifetime, guest});
         const auto it = textures_by_pool().find(t->pool);
         if (it != textures_by_pool().end()) {
             std::erase_if(it->second, [&](const PoolTexture& p) { return p.guest == guest; });
@@ -60,7 +61,7 @@ void objects_replaced(uint64_t guest, const Object* old, const Object* now) {
     }
     if (const auto* t = as<Texture>(now)) {
         textures_by_pool()[t->pool].push_back({guest, t->render, t->offset, t->layout.used_size, t->layout.size});
-        if (t->virtual_pool) virtual_pool_textures.insert(guest);
+        if (t->virtual_pool) virtual_textures_by_backing.emplace(t->backing_lifetime, guest);
     }
 }
 
@@ -836,11 +837,25 @@ uint64_t texture_memory(const MemoryPool& pool, const Texture& texture, uint64_t
     return bytes ? memory : 0;
 }
 
+// The caller holds objects_lock and has already queued the renderer's change.
+void set_virtual_backing(uint64_t id, Texture& texture, uint64_t memory, uint64_t bytes, uint64_t lifetime) {
+    if (texture.backing_lifetime != lifetime) {
+        auto node = virtual_textures_by_backing.extract({texture.backing_lifetime, id});
+        if (!node.empty()) {
+            node.value().first = lifetime;
+            virtual_textures_by_backing.insert(std::move(node));
+        }
+    }
+    texture.memory = memory;
+    texture.backed_size = bytes;
+    texture.backing_lifetime = lifetime;
+}
+
 void refresh_virtual_textures(uint64_t guest, const MemoryPool& pool, std::span<const render::MemoryRange> changed,
                               HostRanges& previous) {
     struct Changed {
         Texture* texture;
-        uint64_t memory, bytes, lifetime;
+        uint64_t id, memory, bytes, lifetime;
     };
     std::vector<Changed> changes;
     std::vector<render::TextureCreation> images;
@@ -854,7 +869,7 @@ void refresh_virtual_textures(uint64_t guest, const MemoryPool& pool, std::span<
         uint64_t bytes, lifetime;
         const uint64_t memory = texture_memory(pool, *t, bytes, &lifetime);
         if (memory == t->memory && bytes == t->backed_size && lifetime == t->backing_lifetime) continue;
-        changes.push_back({t, memory, bytes, lifetime});
+        changes.push_back({t, member.guest, memory, bytes, lifetime});
         if (member.guest == member.render || t->window) {
             if (t->memory) previous.push_back(render::MemoryRange::from_size(t->memory, t->backed_size));
             auto desc = texture_desc(*t, pool.flags);
@@ -864,11 +879,8 @@ void refresh_virtual_textures(uint64_t guest, const MemoryPool& pool, std::span<
         }
     }
     render::replace_texture_backings(images);
-    for (const auto& [texture, memory, bytes, lifetime] : changes) {
-        texture->memory = memory;
-        texture->backed_size = bytes;
-        texture->backing_lifetime = lifetime;
-    }
+    for (const auto& [texture, id, memory, bytes, lifetime] : changes)
+        set_virtual_backing(id, *texture, memory, bytes, lifetime);
 }
 
 bool retire_virtual_backings(const MemoryPool& physical) {
@@ -876,11 +888,13 @@ bool retire_virtual_backings(const MemoryPool& physical) {
     std::vector<render::TextureCreation> images;
     {
         const std::unique_lock lock(objects_lock());
-        std::vector<Texture*> affected;
-        for (uint64_t id : virtual_pool_textures) {
+        std::vector<std::pair<uint64_t, Texture*>> affected;
+        for (auto it = virtual_textures_by_backing.lower_bound({physical.lifetime, 0});
+             it != virtual_textures_by_backing.end() && it->first == physical.lifetime; ++it) {
+            const uint64_t id = it->second;
             auto* t = find_texture(id);
             if (!t || t->backing_lifetime != physical.lifetime) continue;
-            affected.push_back(t);
+            affected.emplace_back(id, t);
             if (id == t->render || t->window) {
                 const auto* virtual_pool = find_pool(t->pool);
                 auto desc = texture_desc(*t, virtual_pool ? virtual_pool->flags : 0);
@@ -890,7 +904,7 @@ bool retire_virtual_backings(const MemoryPool& physical) {
             }
         }
         render::replace_texture_backings(images);
-        for (auto* t : affected) t->memory = t->backed_size = t->backing_lifetime = 0;
+        for (const auto& [id, texture] : affected) set_virtual_backing(id, *texture, 0, 0, 0);
     }
     return !images.empty();
 }

@@ -710,8 +710,25 @@ void test_virtual_mapping_page_model() {
     const std::array<int32_t, 6> region{0, 0, 0, 1, 1, 1};
     using Request = std::array<uint64_t, 5>;
     bool agrees = true;
-    size_t rejections = 0;
+    size_t rejections = 0, replacements = 0;
     for (size_t round = 0; round < 240 && agrees; ++round) {
+        if (round && round % 29 == 0) {
+            const size_t owner = replacements++ % backings.size();
+            size_t retired = 0;
+            for (auto& binding : mapped) {
+                if (binding.pool != owner) continue;
+                binding = {};
+                ++retired;
+            }
+            const size_t fences = g_finished_tickets;
+            g_rebound.clear();
+            g_leaving.clear();
+            backings[owner]->make();
+            agrees &= g_rebound.size() == retired && g_finished_tickets == fences + (retired != 0);
+            agrees &= std::ranges::all_of(g_rebound, [](const auto& update) {
+                return !update.desc.memory && update.desc.storage_size == 0;
+            });
+        }
         auto wanted = mapped;
         std::array<Request, 5> requests{};
         size_t count = 1 + next() % 4;
@@ -769,7 +786,8 @@ void test_virtual_mapping_page_model() {
         }
         if (!agrees) std::printf("virtual model: mismatch in batch %zu\n", round);
     }
-    check(agrees && rejections >= 20, "virtual model: CPU reads, GPU spans, renderer changes and rollback match 240 deterministic batches");
+    check(agrees && rejections >= 20 && replacements == 8,
+          "virtual model: CPU reads, GPU spans, renderer changes and rollback match 240 batches and eight backing pool replacements");
     call("nvnMemoryPoolFinalize", {at(virtual_pool)});
     call("nvnMemoryPoolFinalize", {at(first.object)});
     call("nvnMemoryPoolFinalize", {at(second.object)});
