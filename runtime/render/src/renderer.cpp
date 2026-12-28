@@ -1149,25 +1149,25 @@ GpuImage Replayer::make_image(VkFormat format, VkImageAspectFlags aspect, Dim di
     img.levels = ici.mipLevels = std::min(img.levels, limits->maxMipLevels);
     with_room([&] { return vkCreateImage(gpu_.device, &ici, nullptr, &img.image); }, "vkCreateImage");
 
-    // (With no room made after a while, in the computer's memory: slower, but the game goes on.)
-    int tries = 0;
-    with_room([&] { return memory_->bind_image(img.image, img.usage, img.memory, tries++ > 1); }, "vkAllocateMemory (an image)");
+    try {
+        // (With no room made after a while, in the computer's memory: slower, but the game goes on.)
+        int tries = 0;
+        with_room([&] { return memory_->bind_image(img.image, img.usage, img.memory, tries++ > 1); }, "vkAllocateMemory (an image)");
+        if (!transfer_only) {
+            auto vci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+            vci.image = img.image;
+            vci.viewType = is3d ? VK_IMAGE_VIEW_TYPE_3D : is1d ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = format;
+            vci.subresourceRange = {aspect, 0, 1, 0, 1};
+            with_room([&] { return vkCreateImageView(gpu_.device, &vci, nullptr, &img.view); }, "vkCreateImageView");
+        }
+    } catch (...) {
+        destroy_image(img);  // the image has not been published to a texture or command buffer
+        throw;
+    }
     img.bytes = img.memory.size;
     img.heap = gpu_.memory.memoryTypes[img.memory.type].heapIndex;
     img.serial = ++image_serial_;
-    if (transfer_only) return img;
-
-    auto vci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
-    vci.image = img.image;
-    vci.viewType = is3d ? VK_IMAGE_VIEW_TYPE_3D : is1d ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D;
-    vci.format = format;
-    vci.subresourceRange = {aspect, 0, 1, 0, 1};
-    try {
-        with_room([&] { return vkCreateImageView(gpu_.device, &vci, nullptr, &img.view); }, "vkCreateImageView");
-    } catch (const qilin::host::DeviceLost&) {
-        vkDestroyImage(gpu_.device, img.image, nullptr);  // (nobody knows it yet)
-        throw;
-    }
     return img;
 }
 

@@ -640,6 +640,47 @@ int main() {
     for (size_t k = 0; k < early.size(); ++k)
         expect(g_alive[k] <= early[k], "240 more courses", kAlive[k], uint64_t(g_alive[k] - early[k]), 0);
     AliveMemory::unset(), AliveImages::unset(), AliveViews::unset(), AliveBuffers::unset(), AlivePools::unset(), AliveSamplers::unset();
+
+    finish();
+    for (const bool fail_bind : {true, false}) {
+        constexpr TextureId interrupted = 0xA200;
+        TextureDesc desc;
+        desc.nvn_format = 0x25;
+        desc.width = desc.height = 16;
+        desc.render_target = true;
+        create_texture(interrupted, desc);
+        ClearTexture clear_interrupted;
+        clear_interrupted.texture = interrupted;
+        clear_interrupted.rect = {0, 0, 16, 16};
+        const int64_t memory_before = g_alive[0], images_before = g_alive[1];
+        AliveMemory::set(), AliveImages::set();
+        const auto bind = vkBindImageMemory;
+        const auto view = vkCreateImageView;
+        if (fail_bind) vkBindImageMemory = +[](VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) { return VK_ERROR_DEVICE_LOST; };
+        else vkCreateImageView = +[](VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*, VkImageView*) {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        const bool was = qilin::host::throw_lost(true);
+        bool lost = false;
+        try {
+            replayed({clear_interrupted});
+        } catch (const qilin::host::DeviceLost& error) {
+            lost = error.result == VK_ERROR_DEVICE_LOST;
+        }
+        qilin::host::throw_lost(was);
+        vkBindImageMemory = bind;
+        vkCreateImageView = view;
+        const char* scene = fail_bind ? "image bind interrupted" : "image view interrupted";
+        same(scene, "device loss reported", lost, true);
+        same(scene, "unpublished images left alive", uint64_t(g_alive[1] - images_before), 0);
+        same(scene, "unpublished allocations left alive", uint64_t(g_alive[0] - memory_before), 0);
+        AliveMemory::unset(), AliveImages::unset();
+        detach(true);
+        display.renew_device();
+        attach(display);
+        destroy_texture(interrupted);
+        finish();
+    }
     detach();
     if (failures) return 1;
     std::puts("work_test: all passed");
