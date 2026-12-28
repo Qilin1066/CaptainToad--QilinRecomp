@@ -1667,6 +1667,7 @@ int main() {
         register_texture(1, 11, unseen, view);
         finish();
         const uint64_t shown = presented(), number = last_present().number;
+        expect(last_present().has_image, "a successful picture was reported before the device loss");
         run(quadrants_from(5));
         present(kWindow);
         create_texture(late, qd);  // from here on: made after the frame that is lost
@@ -1682,6 +1683,8 @@ int main() {
             lost = e.result == how && qilin::host::describe(e).find(qilin::host::result_name(how)) != std::string::npos;
         }
         expect(lost && presented() == shown, "a lost device: pump throws, nothing shown");
+        expect(last_present().number == number + 1 && !last_present().has_image,
+               "a lost device: the failed present doesn't report the previous picture");
         qilin::host::throw_lost(was);
         detach(true);
         filtered = presented();  // (the lost frame's was filtered, never shown)

@@ -142,6 +142,7 @@ struct Inbox {
     uint64_t take(std::vector<Work>& batch, uint64_t through);  // last ticket moved, or zero
     void requeue(std::span<Work> items);  // keep existing tickets, ahead of newer posts
     void disconnect();  // end the attachment and release its waiters
+    void complete_present(uint64_t ticket, bool has_image);
     size_t pending_work() const { return work_.size() - work_head_; }
     uint64_t queued = 0;     // work items handed over so far (each item's number is its place in this count)
     uint64_t completed = 0;  // the items up to this one are replayed and done on the GPU
@@ -176,6 +177,7 @@ private:
     void compact_work();
     std::vector<Work> work_;
     size_t work_head_ = 0;
+    uint64_t last_present_ticket_ = 0;
 };
 Inbox& inbox();
 void post(Work w);
@@ -793,7 +795,7 @@ public:
     void pump(bool may_hold = false, uint64_t through = UINT64_MAX);  // `may_hold`: keep an early picture for the next call
     bool holds_present() const { return held_present_.has_value(); }
     void wait_for_present(uint32_t max_wait_us);  // the held picture's time, or that long
-    void present_replayed(bool has_image);
+    void abandon_held_present();
     void device_lost() { lost_ = true; }  // before its destruction: nothing is asked of the device any more
     void flush();  // the open command buffer submitted
     void wait_all();
@@ -992,6 +994,7 @@ private:
         PresentFrame shown;
         float aspect = 1;
         uint64_t flip = 0, frame = 0, since = 0;  // flip: 0 where the picture isn't shown at the game's
+        uint64_t ticket = 0;
         GameTimes game;
         bool own_view = false;
         qilin::host::Enlarged enlarged;  // what the display is to make of it first
@@ -1000,6 +1003,7 @@ private:
     bool held_due(uint32_t wait_us);
     void show(const HeldPresent& p);
     void show_held();
+    void present_replayed(uint64_t ticket, bool has_image);
     bool pump_may_hold_ = false;
     VkImageView shown_as_it_is(GpuImage& img, const Rect& area);
     uint64_t flip_wait_ns_ = 0;  // the last present's wait for its flip (not counted as its work)
@@ -1365,7 +1369,7 @@ private:
     std::unique_ptr<PassTiming> passes_;   // TOAD_GPU_PASSES
 
     // pipeline.cpp's objects
-    void keep_unreplayed(std::vector<Work>& work, size_t at);
+    void keep_unreplayed(std::vector<Work>& work, size_t at, uint64_t ticket);
     void keep_state(const SubmitWork& s);
     bool lost_ = false;
     std::unordered_map<ProgramId, Program> programs_;

@@ -137,6 +137,15 @@ void check_mailbox_prefixes() {
     take(511, 511, 511);
     take(UINT64_MAX, 512, 513);
     same("mailbox", "pending after drain", inbox.pending_work(), 0);
+
+    inbox.complete_present(10, true);
+    inbox.complete_present(10, false);  // cleanup after successful replay
+    same("mailbox", "duplicate present is counted once", inbox.presents_replayed, 1);
+    same("mailbox", "duplicate cleanup keeps the shown image", inbox.last_present_has_image, true);
+    inbox.complete_present(12, false);
+    inbox.complete_present(10, true);
+    same("mailbox", "new failed present has its own count", inbox.presents_replayed, 2);
+    same("mailbox", "an old callback cannot replace a newer failed present", inbox.last_present_has_image, false);
 }
 
 }  // namespace

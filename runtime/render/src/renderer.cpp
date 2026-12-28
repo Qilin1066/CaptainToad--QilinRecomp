@@ -121,6 +121,14 @@ void Inbox::disconnect() {
     done.notify_all();
 }
 
+void Inbox::complete_present(uint64_t ticket, bool has_image) {
+    // Normal completion and error cleanup can both encounter the same present.
+    if (ticket <= last_present_ticket_) return;
+    last_present_ticket_ = ticket;
+    ++presents_replayed;
+    last_present_has_image = has_image;
+}
+
 void post(Work w) {
     Inbox& in = inbox();
     std::lock_guard lock(in.mutex);
@@ -851,11 +859,11 @@ void Replayer::wait_for_gpu(uint32_t max_wait_us) {
 // The device went while work[at] was replayed: its draws are lost, but the textures, programs and pool entries made
 // from there on must still be heard of, by the replayer on the next device. They go back to the front of the queue
 // (their numbers, counted from its end, stay).
-void Replayer::keep_unreplayed(std::vector<Work>& work, size_t at) {
+void Replayer::keep_unreplayed(std::vector<Work>& work, size_t at, uint64_t ticket) {
     Inbox& in = inbox();
     {
         std::lock_guard lock(in.mutex);
-        if (std::holds_alternative<PresentWork>(work[at])) ++in.presents_replayed;
+        if (std::holds_alternative<PresentWork>(work[at])) in.complete_present(ticket, false);
         // (Of a submission whose first command wasn't reached nothing is lost.)
         if (const auto* s = std::get_if<SubmitWork>(&work[at]); s && ahead_.work == s) keep_state(*s), ++at;
         else if (std::holds_alternative<PresentWork>(work[at])) ++at;
@@ -943,7 +951,7 @@ void Replayer::pump(bool may_hold, uint64_t through) {
             for (; k < work.size() && !held_present_; ++k) run(work[k], first + k);
         }
         } catch (...) {  // (the device, or no memory: std::bad_alloc)
-            keep_unreplayed(work, k);
+            keep_unreplayed(work, k, first + k);
             throw;
         }
         if (held_present_) {  // what came after it waits for it, at the front of the queue again
@@ -1656,19 +1664,18 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                    [&](const PresentWork& p) {
                        const bool has_image = present(p.id, ticket, p.flip, p.crop, pump_may_hold_);
                        if (held_present_) held_present_->game = p.game;  // (counted once it is shown)
-                       else present_replayed(has_image);
+                       else present_replayed(ticket, has_image);
                    },
                },
                w);
     if (recorder_) recorder_->after(*this, w);
 }
 
-void Replayer::present_replayed(bool has_image) {
+void Replayer::present_replayed(uint64_t ticket, bool has_image) {
     Inbox& in = inbox();
     {
         std::lock_guard lock(in.mutex);
-        ++in.presents_replayed;
-        in.last_present_has_image = has_image;
+        in.complete_present(ticket, has_image);
     }
     in.done.notify_all();
 }
@@ -3127,6 +3134,7 @@ bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop, 
     p.aspect = float(cw) / float(ch);  // (the frame's shape stays the game's: a filter may shrink each axis on its own)
     p.flip = at_flip ? flip : 0;
     p.frame = presents_seen_;
+    p.ticket = ticket;
     p.since = steady_ns();
     p.own_view = own_view != VK_NULL_HANDLE;
     if (direct) p.enlarged = {cw, ch, srgb};
@@ -3172,7 +3180,7 @@ void Replayer::show_held() {
     try {
         show(p);
     } catch (...) {
-        present_replayed(true);
+        present_replayed(p.ticket, false);
         throw;
     }
     if (timing_->on()) {
@@ -3180,7 +3188,13 @@ void Replayer::show_held() {
         timing_->add_present(p.frame, t1 - t0);
         timing_->presented(p.frame, t1, p.game);
     }
-    present_replayed(true);
+    present_replayed(p.ticket, true);
+}
+
+void Replayer::abandon_held_present() {
+    if (!held_present_) return;
+    present_replayed(held_present_->ticket, false);
+    held_present_.reset();
 }
 
 void Replayer::show(const HeldPresent& p) {
@@ -3433,7 +3447,7 @@ uint64_t kept_buffers() { return g_replayer ? g_replayer->kept_count() : 0; }
 
 void detach(bool lost) {
     if (!g_replayer) return;
-    if (g_replayer->holds_present()) g_replayer->present_replayed(false);  // (never shown now: nobody is to wait for it)
+    g_replayer->abandon_held_present();
     if (lost) g_replayer->device_lost();
     delete g_replayer;
     g_replayer = nullptr;
