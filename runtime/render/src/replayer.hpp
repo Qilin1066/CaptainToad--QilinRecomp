@@ -271,7 +271,7 @@ enum Stat : uint32_t {
     kPassFormatsReused, kEmptyHeldClearsSkipped, kAlphaTestPlans, kDepthBiasPlans, kDepthBiasPlansUsed, kReadySampledViews,
     kSamplerEntryHits, kInactiveDescriptorSlotsSkipped, kDescriptorBindSlotsSkipped,
     kTextureDescriptorPlansUsed, kTexelPlansReused, kTextureHandleRangesUsed, kUniformTextureHandlesRead,
-    kShaderConstantCopiesReused, kGeneratedUniformBytesSkipped, kStatCount
+    kShaderConstantCopiesReused, kGeneratedUniformBytesSkipped, kStorageLocationsUsed, kReadOnlyStorageCopiesReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -317,10 +317,18 @@ struct Program {
     std::array<std::vector<UniformPlace>, 4> uniform_places;
     enum UniformInput : uint8_t { kUniformCopies = 1, kUniformBindings = 2 };
     std::array<uint8_t, 4> uniform_inputs{};
+    struct StorageLocation {
+        enum Kind : uint8_t { missing, bound, uniform, indirect };
+        uint32_t offset = 0;  // the pointer's offset within the uniform, for indirect storage
+        uint8_t stage = 0, slot = 0;
+        Kind kind = missing;
+        bool writes = false;
+        static StorageLocation decode(Stage stage, bool compute, const nx::gpu::StorageBuffer& sb);
+    };
     struct BufferPlace {
         size_t stage;
         uint32_t set, binding, slot, reach;
-        const nx::gpu::StorageBuffer* storage = nullptr;
+        std::optional<StorageLocation> storage;
     };
     std::vector<BufferPlace> buffer_places;  // bindings outside the dynamic-offset sets
     struct HandleLocation {
@@ -652,7 +660,7 @@ struct DrawState {
         }
     };
     std::array<std::array<CachedBuffer, 18>, 6> uniforms{};  // c[3 + n] per stage
-    std::array<std::array<Buffer, 16>, 6> storage{};
+    std::array<std::array<CachedBuffer, 16>, 6> storage{};
     std::array<std::array<uint64_t, 32>, 6> textures{};  // handles, by binding n (c[2] word 8 + 2n)
     std::array<std::array<uint64_t, 8>, 6> images{};
     uint64_t texture_pool = 0, sampler_pool = 0;
@@ -981,7 +989,7 @@ private:
     Slice support_buffer(float w, float h, uint32_t alpha_test = 0);  // alpha_test: nx::gpu::alpha_test_word
     // `reach`: how much of it the shader can read (the rest needn't be copied).
     Slice uniform_slice(const Program& p, const ShaderStage& st, uint32_t slot, uint32_t reach = UINT32_MAX);
-    Slice storage_slice(const Program& p, const nx::gpu::ShaderInfo& info, const nx::gpu::StorageBuffer& sb);
+    Slice storage_slice(Program::StorageLocation location);
     struct TextureHandles {
         const uint64_t* bound = nullptr;
         const uint8_t* uniform = nullptr;

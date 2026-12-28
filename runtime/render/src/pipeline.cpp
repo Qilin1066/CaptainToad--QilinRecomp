@@ -147,11 +147,12 @@ void Replayer::make_program(Program& p) {
                 const auto& set = t->sets[u.set];
                 const auto b = std::ranges::find(set, u.binding, &SetBinding::binding);
                 const uint32_t extent = b != set.end() && std::has_single_bit(b->stages) ? reach : UINT32_MAX;
-                p.buffer_places.push_back({k, u.set, u.binding, u.slot, extent});
+                p.buffer_places.push_back({k, u.set, u.binding, u.slot, extent, std::nullopt});
             }
         }
         for (const auto& b : info.storage_buffers)
-            if (b.set < t->sets.size()) p.buffer_places.push_back({k, b.set, b.binding, 0, 0, &b});
+            if (b.set < t->sets.size())
+                p.buffer_places.push_back({k, b.set, b.binding, 0, 0, Program::StorageLocation::decode(info.stage, p.compute, b)});
         const bool vertex = info.stage != Stage::fragment && info.stage != Stage::compute;
         const auto add_texture = [&](const nx::gpu::TextureBinding& binding, bool storage) {
             const bool buffer = is_buffer_texture(binding.sampler_type);

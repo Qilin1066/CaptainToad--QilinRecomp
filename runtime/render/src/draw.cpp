@@ -347,8 +347,7 @@ void Replayer::state(const Command& c) {
                 if (b.index >= 16) return;
                 const size_t s = stage(b.stage);
                 auto& bound = d.storage[s][b.index];
-                if (bound.memory == b.memory && bound.size == b.size) return;
-                bound = {b.memory, b.size};
+                if (!bound.bind(b.memory, b.size)) return;
                 cur_->storage_uniforms[s] = {};
                 ++uniform_bindings_epoch_;
             },
@@ -1567,39 +1566,68 @@ Slice Replayer::uniform_slice(const Program& p, const ShaderStage& st, uint32_t 
     }
 }
 
-Slice Replayer::storage_slice(const Program& p, const nx::gpu::ShaderInfo& info, const nx::gpu::StorageBuffer& sb) {
-    static int unresolved = 0;
-    const size_t s = std::min<size_t>(size_t(info.stage), 5);
-    const uint8_t* memory = nullptr;
-    uint64_t size = 0;
+Program::StorageLocation Program::StorageLocation::decode(Stage stage, bool compute, const nx::gpu::StorageBuffer& sb) {
+    const auto s = uint8_t(std::min<size_t>(size_t(stage), 5));
+    const bool writes = (sb.flags & 1) != 0;
     if (sb.address_bank == 0) {
-        const uint32_t base = p.compute ? 0x310 : 0x110 + 0x100 * uint32_t(info.stage);
-        if (sb.address_offset >= base && (sb.address_offset - base) / 0x10 < 16) {
-            const DrawState::Buffer& b = draw_.storage[s][(sb.address_offset - base) / 0x10];
-            memory = b.memory, size = b.size;
-        } else if (p.compute && sb.address_offset >= 0x210 && sb.address_offset < 0x310) {
-            // A compute program reading memory through a uniform block's address: that block, as storage.
-            const uint32_t n = (sb.address_offset - 0x210) / 0x10;
-            if (n < 18) memory = draw_.uniforms[s][n].memory, size = draw_.uniforms[s][n].size;
-        }
+        const uint32_t base = compute ? 0x310 : 0x110 + 0x100 * uint32_t(stage);
+        if (sb.address_offset >= base && (sb.address_offset - base) / 0x10 < 16)
+            return {0, s, uint8_t((sb.address_offset - base) / 0x10), bound, writes};
+        // A compute program can read the bound uniform block itself as storage.
+        if (compute && sb.address_offset >= 0x210 && sb.address_offset < 0x310)
+            return {0, s, uint8_t((sb.address_offset - 0x210) / 0x10), uniform, writes};
     } else if (sb.address_bank >= 3 && sb.address_bank - 3 < 18) {
-        const DrawState::Buffer& u = draw_.uniforms[s][sb.address_bank - 3];
-        if (u.memory && uint64_t(sb.address_offset) + 12 <= u.size) {
-            if (recorder_) reads_guest(u.memory + sb.address_offset, 12);
-            const auto gpu_address = ld<uint64_t>(u.memory + sb.address_offset);
-            size = ld<uint32_t>(u.memory + sb.address_offset + 8);
+        return {sb.address_offset, s, uint8_t(sb.address_bank - 3), indirect, writes};
+    }
+    return {};
+}
+
+Slice Replayer::storage_slice(Program::StorageLocation location) {
+    using Location = Program::StorageLocation;
+    if (stats_on_) ++stats_[kStorageLocationsUsed];
+    const uint64_t limit = gpu_.properties.limits.maxStorageBufferRange;
+    DrawState::Buffer source;
+    DrawState::CachedBuffer* cache = nullptr;
+    switch (location.kind) {
+        case Location::missing: return zeros();
+        case Location::bound:
+            cache = &draw_.storage[location.stage][location.slot];
+            source = *cache;
+            break;
+        case Location::uniform:
+            source = draw_.uniforms[location.stage][location.slot];
+            break;
+        case Location::indirect: {
+            const auto& u = draw_.uniforms[location.stage][location.slot];
+            if (!u.memory || uint64_t(location.offset) + 12 > u.size) return zeros();
+            const uint8_t* const address = u.memory + location.offset;
+            if (recorder_) reads_guest(address, 12);
+            const auto gpu_address = ld<uint64_t>(address);
+            const auto size = ld<uint32_t>(address + 8);
             const auto resolve = inbox().resolve.load();
-            memory = resolve ? resolve(gpu_address) : nullptr;
-            if (recorder_) recorder_->resolved(gpu_address, memory);
-            if (!memory) note(unresolved, 5, "a storage buffer at GPU address %llx: not resolved",
-                              static_cast<unsigned long long>(gpu_address));
+            source = {resolve ? resolve(gpu_address) : nullptr, size};
+            if (recorder_) recorder_->resolved(gpu_address, source.memory);
+            if (!source.memory) {
+                static int unresolved = 0;
+                note(unresolved, 5, "a storage buffer at GPU address %llx: not resolved", static_cast<unsigned long long>(gpu_address));
+            }
+            break;
         }
     }
     // Only the part reachable through the Vulkan descriptor can be read or written by this dispatch or draw.
-    size = std::min<uint64_t>(size, gpu_.properties.limits.maxStorageBufferRange);
-    if (!memory || !size) return zeros();
-    const Slice copy = copy_guest(memory, size, sb.flags & 1, sb.flags & 1);
-    if (sb.flags & 1) write_back(copy);
+    const uint64_t size = std::min(source.size, limit);
+    if (!source.memory || !size) return zeros();
+    if (cache && !location.writes && !recorder_) {
+        if (cache->epoch == copies_epoch_ && cache->copy.size == size) {
+            if (stats_on_) ++stats_[kReadOnlyStorageCopiesReused];
+            return cache->copy;
+        }
+        cache->copy = copy_guest(source.memory, size);
+        cache->epoch = copies_epoch_;
+        return cache->copy;
+    }
+    const Slice copy = copy_guest(source.memory, size, location.writes, location.writes);
+    if (location.writes) write_back(copy);
     return copy;
 }
 
@@ -1684,7 +1712,7 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
     for (const Program::BufferPlace& at : p.buffer_places) {
         const ShaderStage& st = p.stages[at.stage];
         if (at.storage) {
-            write_buffer(at.set, at.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storage_slice(p, *st.info, *at.storage),
+            write_buffer(at.set, at.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storage_slice(*at.storage),
                          gpu_.properties.limits.maxStorageBufferRange);
         } else {
             write_buffer(at.set, at.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniform_slice(p, st, at.slot, at.reach), max_ubo);

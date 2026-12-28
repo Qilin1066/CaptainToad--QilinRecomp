@@ -1766,6 +1766,31 @@ int main() {
     create_texture(kImage, id);
     register_texture(1, 7, kImage, view);
     alignas(16) float magenta[4] = {1, 0, 1, 1};
+    const float green_storage[4] = {0, 1, 0, 1}, red_storage[4] = {1, 0, 0, 1};
+    const auto* const green_storage_bytes = reinterpret_cast<const uint8_t*>(green_storage);
+    static const nx::gpu::StorageBuffer indirect_colour[] = {{1, 0, 0, 3, 4, 0}};
+    static const nx::gpu::StorageBuffer uniform_colour[] = {{1, 0, 0, 0, 0x210, 0}};
+    static const nx::gpu::ShaderInfo indirect_fill_cs = [] {
+        auto i = fill_cs;
+        i.storage_buffers = indirect_colour;
+        return i;
+    }();
+    static const nx::gpu::ShaderInfo uniform_fill_cs = [] {
+        auto i = fill_cs;
+        i.storage_buffers = uniform_colour;
+        return i;
+    }();
+    constexpr ProgramId indirect_fill = 0x9003, uniform_fill = 0x9004;
+    const ShaderStage indirect_stage[] = {{&indirect_fill_cs, nullptr}};
+    const ShaderStage uniform_stage[] = {{&uniform_fill_cs, nullptr}};
+    create_program(indirect_fill, indirect_stage);
+    create_program(uniform_fill, uniform_stage);
+    std::array<uint8_t, 16> address{};
+    const uint64_t red_pointer = reinterpret_cast<uintptr_t>(red_storage);
+    const uint32_t colour_bytes = sizeof red_storage;
+    std::memcpy(address.data() + 4, &red_pointer, sizeof red_pointer);
+    std::memcpy(address.data() + 12, &colour_bytes, sizeof colour_bytes);
+    set_address_resolver([](uint64_t pointer) { return reinterpret_cast<const uint8_t*>(uintptr_t(pointer)); });
     run({
         SetRenderTargets{{kWindow}, 0, {}},
         SetScissor{whole()},
@@ -1776,20 +1801,39 @@ int main() {
         BindImage{nx::gpu::Stage::compute, 0, 7},
         BindStorageBuffer{nx::gpu::Stage::compute, 0, reinterpret_cast<uint8_t*>(magenta), sizeof magenta},
         Dispatch{2, 2, 1},
+        Dispatch{2, 2, 1},
         CopyTexture{kImage, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}, 0, 1, 0, 1, 0},
+        UpdateUniformBuffer{reinterpret_cast<uint8_t*>(magenta),
+                            std::vector<uint8_t>(green_storage_bytes, green_storage_bytes + sizeof green_storage)},
+        Dispatch{2, 2, 1},
+        CopyTexture{kImage, kWindow, 0, 0, {0, 0, 16, 16}, {32, 0, 16, 16}, 0, 1, 0, 1, 0},
+        BindProgram{indirect_fill}, BindUniformBuffer{nx::gpu::Stage::compute, 0, address.data(), address.size()},
+        Dispatch{2, 2, 1},
+        CopyTexture{kImage, kWindow, 0, 0, {0, 0, 16, 16}, {48, 0, 16, 16}, 0, 1, 0, 1, 0},
+        BindProgram{uniform_fill},
+        BindUniformBuffer{nx::gpu::Stage::compute, 0, green_storage_bytes, sizeof green_storage},
+        Dispatch{2, 2, 1},
+        CopyTexture{kImage, kWindow, 0, 0, {0, 0, 16, 16}, {16, 0, 16, 16}, 0, 1, 0, 1, 0},
+        BindUniformBuffer{nx::gpu::Stage::compute, 0, nullptr, 0},
     });
     present(kWindow);
     pump();
     finish();
+    set_address_resolver(nullptr);
     {
         const auto img = display.read_back();
         expect(is(img, 20, 20, 0, 255, 255) && is(img, 63, 0, 0, 255, 255), "masked clear: green only");
         expect(is(img, 0, 0, 255, 0, 255) && is(img, 7, 15, 255, 0, 255), "dispatch: storage buffer colour");
         expect(is(img, 8, 0, 0, 255, 255) && is(img, 15, 15, 0, 255, 255), "dispatch: right half");
+        expect(is(img, 32, 0, 0, 255, 0), "dispatch: an inline write replaces a reused read-only storage copy");
+        expect(is(img, 48, 0, 255, 0, 0), "dispatch: storage resolves an address stored at an unaligned uniform offset");
+        expect(is(img, 16, 0, 0, 255, 0), "dispatch: the compute uniform binding can be read directly as storage");
     }
     destroy_program(kFlat);
     destroy_program(kTextured);
     destroy_program(kFill);
+    destroy_program(indirect_fill);
+    destroy_program(uniform_fill);
     destroy_texture(kQuadrants);
     destroy_texture(kImage);
     pump();
