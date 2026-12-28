@@ -140,6 +140,72 @@ void check_interrupted_attach(qilin::host::Display& display) {
     }
 }
 
+void check_timing_device_loss(const qilin::host::Gpu& gpu) {
+    uint32_t count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu.physical, &count, nullptr);
+    std::vector<VkQueueFamilyProperties> families(count);
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu.physical, &count, families.data());
+    if (gpu.family >= count || !families[gpu.family].timestampValidBits) return;
+
+    using nx::render::detail::FrameTiming;
+    using nx::render::detail::PassTiming;
+    vk_count::set_environment("TOAD_GPU_PASSES", "1");
+    const auto reported = [](auto&& operation, std::string_view call) {
+        const bool was = qilin::host::throw_lost(true);
+        bool loss = false;
+        try {
+            operation();
+        } catch (const qilin::host::DeviceLost& error) {
+            loss = error.result == VK_ERROR_DEVICE_LOST && call == error.call;
+        }
+        qilin::host::throw_lost(was);
+        return loss;
+    };
+    const auto create = std::exchange(vkCreateQueryPool,
+        +[](VkDevice, const VkQueryPoolCreateInfo*, const VkAllocationCallbacks*, VkQueryPool*) {
+            return VK_ERROR_DEVICE_LOST;
+        });
+    same("frame timing", "creation reports device loss",
+         reported([&] { FrameTiming timing(gpu, 3, "1"); }, "vkCreateQueryPool"), true);
+    same("pass timing", "creation reports device loss",
+         reported([&] { PassTiming timing(gpu, 3); }, "vkCreateQueryPool"), true);
+    vkCreateQueryPool = create;
+
+    FrameTiming frame(gpu, 3, "1");
+    PassTiming passes(gpu, 3);
+    const auto reset = std::exchange(vkCmdResetQueryPool, +[](VkCommandBuffer, VkQueryPool, uint32_t, uint32_t) {});
+    const auto write = std::exchange(vkCmdWriteTimestamp2,
+        +[](VkCommandBuffer, VkPipelineStageFlags2, VkQueryPool, uint32_t) {});
+    frame.begin(VK_NULL_HANDLE, 0, 1);
+    frame.end(VK_NULL_HANDLE, 0);
+    passes.begin(VK_NULL_HANDLE, 0);
+    passes.end(VK_NULL_HANDLE, 0);
+    passes.begin(VK_NULL_HANDLE, 1);
+    passes.mark(VK_NULL_HANDLE, 1, "a draw");
+    passes.end(VK_NULL_HANDLE, 1);
+    vkCmdResetQueryPool = reset;
+    vkCmdWriteTimestamp2 = write;
+
+    static bool exact = false;
+    exact = false;
+    const auto read = std::exchange(vkGetQueryPoolResults,
+        +[](VkDevice, VkQueryPool, uint32_t, uint32_t queries, size_t bytes, void* out, VkDeviceSize stride, VkQueryResultFlags) {
+            exact = queries == 3 && bytes == 3 * sizeof(uint64_t) && stride == sizeof(uint64_t);
+            if (exact) std::fill_n(static_cast<uint64_t*>(out), queries, 100);
+            return VK_SUCCESS;
+        });
+    passes.reaped(1);
+    same("pass timing", "reads just the recorded marks", exact, true);
+    vkGetQueryPoolResults =
+        +[](VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void*, VkDeviceSize, VkQueryResultFlags) {
+            return VK_ERROR_DEVICE_LOST;
+        };
+    same("frame timing", "read reports device loss", reported([&] { frame.reaped(0); }, "vkGetQueryPoolResults"), true);
+    same("pass timing", "read reports device loss", reported([&] { passes.reaped(0); }, "vkGetQueryPoolResults"), true);
+    vkGetQueryPoolResults = read;
+    vk_count::set_environment("TOAD_GPU_PASSES", "0");
+}
+
 void check(const char* scene, const vk_count::Counts& c, const Want& w) {
     const vk_count::Attachments t = c.all_targets();
     same(scene, "passes", c.passes, w.passes);
@@ -207,6 +273,7 @@ int main() {
     options.width = options.height = kSize;
     qilin::host::Display display(options);
     check_interrupted_attach(display);
+    check_timing_device_loss(display.gpu());
     attach(display);
     set_window_origin(1), set_depth_mode(1);
     vk_count::watch(display.gpu().device);

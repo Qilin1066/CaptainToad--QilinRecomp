@@ -61,7 +61,12 @@ FrameTiming::FrameTiming(const qilin::host::Gpu& gpu, size_t slots, std::string_
                        csv_) < 0)
             close_csv(true);
     }
-    make_pool();
+    try {
+        make_pool();
+    } catch (...) {
+        close_csv();
+        throw;
+    }
 }
 
 void FrameTiming::set_live(bool on) {
@@ -97,6 +102,7 @@ void FrameTiming::make_pool() {
     ci.queryCount = uint32_t(2 * slots);
     if (const auto result = vkCreateQueryPool(device_, &ci, nullptr, &pool_); result != VK_SUCCESS) {
         pool_ = VK_NULL_HANDLE;
+        if (result == VK_ERROR_DEVICE_LOST) qilin::host::check(result, "vkCreateQueryPool");
         qilin::host::note("render timing: can't create the timestamp query pool (%d): no GPU times", int(result));
     }
 }
@@ -104,7 +110,7 @@ void FrameTiming::make_pool() {
 FrameTiming::~FrameTiming() {
     if (pool_) vkDestroyQueryPool(device_, pool_, nullptr);
     for (const auto& [frame, record] : recs_)
-        if (record.presented) finish(frame, record);
+        if (record.presented && !record.pending) finish(frame, record);
     if (!window_.empty()) summary();
     close_csv();
 }
@@ -134,8 +140,13 @@ void FrameTiming::reaped(size_t slot) {
     if (r.pending) --r.pending;
     if (pool_) {
         uint64_t t[2] = {};
-        if (vkGetQueryPoolResults(device_, pool_, uint32_t(2 * slot), 2, sizeof t, t, sizeof t[0],
-                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        const VkResult result = vkGetQueryPoolResults(device_, pool_, uint32_t(2 * slot), 2, sizeof t, t, sizeof t[0],
+                                                       VK_QUERY_RESULT_64_BIT);
+        if (result == VK_ERROR_DEVICE_LOST) {
+            recs_.erase(it);
+            qilin::host::check(result, "vkGetQueryPoolResults");
+        }
+        if (result == VK_SUCCESS) {
             const uint64_t d = ((t[1] & mask_) - (t[0] & mask_)) & mask_;
             const double ns = double(d) * period_ns_;
             const uint64_t room = std::numeric_limits<uint64_t>::max() - r.gpu_ns;
@@ -260,7 +271,8 @@ void FrameTiming::summary() {
 }
 
 PassTiming::PassTiming(const qilin::host::Gpu& gpu, size_t slots) {
-    if (!qilin::rt::env_switch("TOAD_GPU_PASSES") || !gpu.device || !gpu.physical || !slots) return;
+    if (!qilin::rt::env_switch("TOAD_GPU_PASSES") || !gpu.device || !gpu.physical || !slots ||
+        slots > std::numeric_limits<uint32_t>::max() / kMarks) return;
     uint32_t n = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(gpu.physical, &n, nullptr);
     std::vector<VkQueueFamilyProperties> families(n);
@@ -269,16 +281,18 @@ PassTiming::PassTiming(const qilin::host::Gpu& gpu, size_t slots) {
     if (!bits) return;
     mask_ = bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1;
     period_ns_ = double(gpu.properties.limits.timestampPeriod);
+    if (!std::isfinite(period_ns_) || period_ns_ <= 0) return;
+    marks_.resize(slots);
     VkQueryPoolCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
     ci.queryType = VK_QUERY_TYPE_TIMESTAMP;
     ci.queryCount = uint32_t(kMarks * slots);
-    if (vkCreateQueryPool(gpu.device, &ci, nullptr, &pool_) != VK_SUCCESS) {
+    if (const VkResult result = vkCreateQueryPool(gpu.device, &ci, nullptr, &pool_); result != VK_SUCCESS) {
         pool_ = VK_NULL_HANDLE;
+        if (result == VK_ERROR_DEVICE_LOST) qilin::host::check(result, "vkCreateQueryPool");
         return;
     }
     device_ = gpu.device;
-    marks_.resize(slots);
 }
 
 PassTiming::~PassTiming() {
@@ -303,10 +317,12 @@ void PassTiming::mark(VkCommandBuffer cmd, size_t slot, std::string what) {
 void PassTiming::reaped(size_t slot) {
     if (!on() || marks_[slot].size() < 2) return;
     const auto& marks = marks_[slot];
-    std::vector<uint64_t> t(marks.size());
-    if (vkGetQueryPoolResults(device_, pool_, uint32_t(kMarks * slot), uint32_t(t.size()), t.size() * sizeof t[0],
-                              t.data(), sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
-        for (size_t k = 0; k + 1 < t.size(); ++k) {
+    std::array<uint64_t, kMarks> t;
+    const VkResult result = vkGetQueryPoolResults(device_, pool_, uint32_t(kMarks * slot), uint32_t(marks.size()),
+                                                   marks.size() * sizeof t[0], t.data(), sizeof t[0], VK_QUERY_RESULT_64_BIT);
+    if (result == VK_ERROR_DEVICE_LOST) qilin::host::check(result, "vkGetQueryPoolResults");
+    if (result == VK_SUCCESS)
+        for (size_t k = 0; k + 1 < marks.size(); ++k) {
             Sum& s = sums_[marks[k]];
             s.ns += double(((t[k + 1] & mask_) - (t[k] & mask_)) & mask_) * period_ns_;
             ++s.times;

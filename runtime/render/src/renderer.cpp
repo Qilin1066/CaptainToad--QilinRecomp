@@ -707,8 +707,10 @@ void Replayer::submit_frame(uint64_t ticket) {
 void Replayer::reap(Frame& f) {
     if (const uint64_t flip = std::exchange(f.flip, 0)) pacing::frame_ready(flip, steady_ns());
     const auto slot = size_t(&f - frames_.data());
-    timing_->reaped(slot);
-    passes_->reaped(slot);
+    if (!lost_) {
+        timing_->reaped(slot);
+        passes_->reaped(slot);
+    }
     if (f.camera_motion_probe) report_camera_motion(f);
     // What the shaders wrote, into guest memory before anyone waiting on the frame goes on (in recorded order).
     for (const Frame::WriteBack& w : f.write_backs) std::memcpy(w.guest, w.data, w.size);
