@@ -852,6 +852,12 @@ void test_aux_rings() {
     f.update();
     f.frame();
     CHECK(f.at(7, 0) == 4000, "bypass: %d", f.at(7, 0));
+    const int8_t swapped[2] = {1, 0};
+    SetAuxInputOutput(&aux, io, swapped, 2);
+    f.update();
+    f.frame();
+    CHECK(f.at(7, 0) == 2000 && f.at(7, 1) == 4000 && f.at(239, 0) == 2000 && f.at(239, 1) == 4000,
+          "bypass swaps both original input channels: %d %d", f.at(7, 0), f.at(7, 1));
     CHECK(IsAuxRemovable(&aux), "removable");
     RemoveAux(&f.config, &aux, &f.final_mix);
     f.update();

@@ -617,6 +617,30 @@ void Renderer::apply_aux(Mix& m, const wire::EffectIn& e, AuxReturn& back) {
     for (unsigned c = 0; c < channels; c++)
         if (!in_range(a.inputs[c]) || !in_range(a.outputs[c])) return;
     if (!e.enabled) {  // passes through
+        uint32_t written = 0;
+        bool overlapping = false;
+        for (unsigned c = 0; c < channels; c++) {
+            if (written & (1u << a.inputs[c])) {
+                overlapping = true;
+                break;
+            }
+            if (a.inputs[c] != a.outputs[c]) written |= 1u << a.outputs[c];
+        }
+        if (overlapping) {
+            // A destination can also be a later input. Read a complete sample before replacing any channels.
+            const float* sources[wire::kMaxMixBuffers];
+            float* destinations[wire::kMaxMixBuffers];
+            for (unsigned c = 0; c < channels; ++c) {
+                sources[c] = buffer(m.offset + a.inputs[c]);
+                destinations[c] = buffer(m.offset + a.outputs[c]);
+            }
+            float samples[wire::kMaxMixBuffers];
+            for (uint32_t k = 0; k < frame; ++k) {
+                for (unsigned c = 0; c < channels; ++c) samples[c] = sources[c][k];
+                for (unsigned c = 0; c < channels; ++c) destinations[c][k] = samples[c];
+            }
+            return;
+        }
         for (unsigned c = 0; c < channels; c++)
             if (a.inputs[c] != a.outputs[c])
                 std::memcpy(buffer(m.offset + a.outputs[c]), buffer(m.offset + a.inputs[c]), frame * sizeof(float));
