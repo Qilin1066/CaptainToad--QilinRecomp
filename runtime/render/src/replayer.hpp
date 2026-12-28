@@ -168,7 +168,8 @@ struct GpuImage {
     uint32_t heap = 0;       // the memory heap that memory is in
     uint64_t serial = 0;     // this image's number: never another's, as a handle made again can be
     uint64_t barrier_batch = 0;
-    size_t barrier_index = 0;  // whole-image barrier while the batch still owns it
+    uint32_t barrier_index = 0;  // whole-image barrier if barrier_mips is zero
+    uint32_t barrier_mips = 0;   // queued partial transitions in barrier_batch
     bool vertex_reads = false;  // in SHADER_READ_ONLY: made visible to the stages before rasterization too
     bool vertex_read = false;   // vertices have read it: it is made visible to them each time from then on
     uint32_t changed_levels = ~0u;  // a bit a level: written since feedback_copy() last copied it
@@ -275,7 +276,7 @@ enum Stat : uint32_t {
     kWriteBackIndexHits, kPendingWriteScansSkipped, kGuestCopyEntriesSkipped, kGuestCopySlotsClearedDirectly,
     kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kReadHintRangesReused, kTargetLocationsReused,
     kFixedFeedbackLodsUsed, kFeedbackPoolSourcesReused, kSameDrawFeedbackCopiesReused,
-    kCleanCopyMipsSkipped, kJoinBarrierEntriesSkipped, kStatCount
+    kCleanCopyMipsSkipped, kJoinBarrierEntriesSkipped, kIndexedMipBarriers, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -1140,7 +1141,7 @@ private:
     VkImageAspectFlags pass_depth_aspect_ = 0;
     std::vector<VkImageMemoryBarrier2> barriers_;  // queue_barrier's
     uint64_t barrier_batch_ = 1;  // invalidates image indices when the batch is submitted
-    std::vector<VkImage> partial_barrier_images_;  // images with queued mip transitions in this batch
+    size_t partial_barrier_groups_ = 0;
     // Shaders have stored to memory since the last memory barrier: only then has the game's Barrier work to do.
     bool stores_pending_ = false;
     uint64_t image_serial_ = 0;
@@ -1233,6 +1234,7 @@ private:
     size_t pass_split_count_ = 0;
     void split_levels(GpuImage& img, uint32_t level, uint32_t slot);
     void join_levels();
+    void note_mip_barrier(GpuImage& img, uint32_t levels);
     std::vector<TextureId> watch_;  // TOAD_RENDER_WATCH
     std::vector<TextureId> mark_, marked_;  // TOAD_RENDER_MARK; those marked since the last present
     // TOAD_RENDER_PROFILE=<ms>: where the replay's time goes in a frame that takes longer than that, by kind of work

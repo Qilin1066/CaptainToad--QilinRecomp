@@ -561,6 +561,7 @@ struct Driver {
     uint32_t barriers = 0, passes = 0, graphics_compute_waits = 0, split_mip_transitions = 0;
     uint32_t shader_read_rebarriers = 0, attachment_reads = 0;
     uint32_t mixed_mip_batches = 0, overlapping_mip_batches = 0, opposing_mip_batches = 0;
+    uint32_t disjoint_mip_batches = 0;
     VkExtent2D last_render_extent{};
     uint32_t anisotropic_samplers = 0;
     int refuse_memory = 0, refuse_views = 0, refuse_samplers = 0;  // the next so many calls: out of memory
@@ -590,7 +591,7 @@ VKAPI_ATTR VkResult VKAPI_CALL watched_sampler(VkDevice device, const VkSamplerC
 }
 VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
     ++driver.barriers;
-    bool whole = false, partial = false, overlap = false, opposing = false;
+    bool whole = false, partial = false, overlap = false, opposing = false, disjoint = false;
     for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
         const auto& barrier = info->pImageMemoryBarriers[i];
         if (barrier.subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS) {
@@ -600,9 +601,13 @@ VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependen
             for (uint32_t j = 0; j < info->imageMemoryBarrierCount; ++j) {
                 const auto& other = info->pImageMemoryBarriers[j];
                 overlap |= other.image == barrier.image && other.subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS;
-                opposing |= j < i && other.image == barrier.image && barrier.subresourceRange.levelCount == 1 &&
-                            other.subresourceRange.levelCount == 1 && other.subresourceRange.baseMipLevel == barrier.subresourceRange.baseMipLevel &&
-                            other.oldLayout != other.newLayout && other.oldLayout == barrier.newLayout && other.newLayout == barrier.oldLayout;
+                if (j < i && other.image == barrier.image && barrier.subresourceRange.levelCount == 1 &&
+                    other.subresourceRange.levelCount == 1 && other.oldLayout != other.newLayout &&
+                    other.oldLayout == barrier.newLayout && other.newLayout == barrier.oldLayout) {
+                    const bool same_mip = other.subresourceRange.baseMipLevel == barrier.subresourceRange.baseMipLevel;
+                    opposing |= same_mip;
+                    disjoint |= !same_mip;
+                }
             }
         }
         if (barrier.oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
@@ -618,6 +623,7 @@ VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependen
     if (whole && partial) ++driver.mixed_mip_batches;
     if (overlap) ++driver.overlapping_mip_batches;
     if (opposing) ++driver.opposing_mip_batches;
+    if (disjoint) ++driver.disjoint_mip_batches;
     for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
         const auto& barrier = info->pMemoryBarriers[i];
         if (barrier.srcStageMask == VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT &&
@@ -3264,6 +3270,29 @@ int main() {
                "a clipped feedback draw queues mip transitions without starting dynamic rendering");
         expect(driver.opposing_mip_batches == opposing_before,
                "closing the clipped pass queues inverse transitions in a separate batch");
+
+        SamplerDesc lod_two = lod_one;
+        lod_two.min_lod = lod_two.max_lod = 2;
+        register_sampler(3, 3, lod_two);
+        SetRenderTargets clipped_lower{{first_mips}, 0, {}};
+        clipped_lower.views[0].level = 1;
+        const uint32_t disjoint_before = driver.disjoint_mip_batches;
+        const uint32_t overlap_before_copy = driver.overlapping_mip_batches;
+        watch_driver(true);
+        run(with_setup({
+            SetRenderTargets{{first_mips}, 0, {}}, SetViewport{0, 0, 16, 16}, SetScissor{{32, 32, 1, 1}},
+            BindProgram{both_mips}, SetTexturePool{3}, SetSamplerPool{3},
+            BindTexture{nx::gpu::Stage::fragment, 0, 1 | 3u << 20},
+            BindTexture{nx::gpu::Stage::fragment, 1, 1 | 3u << 20},
+            Draw{7, 24, 4, 0, 1}, clipped_lower, Draw{7, 24, 4, 0, 1},
+            CopyTexture{first_mips, kWindow, 0, 0, {0, 0, 16, 16}, {0, 0, 16, 16}},
+        }));
+        finish();
+        watch_driver(false);
+        expect(driver.disjoint_mip_batches > disjoint_before && driver.opposing_mip_batches == opposing_before,
+               "consecutive clipped draws batch disjoint mip transitions of the same texture");
+        expect(driver.overlapping_mip_batches == overlap_before_copy,
+               "a subsequent transfer waits for the same texture's partial transitions");
 
         // Recreate both identities so their only reads before device loss are the two
         // feedback paths in this pass. The unmasked pass above also copied to the window.
