@@ -273,9 +273,17 @@ namespace {
 
 const uint8_t* resolve_gpu(uint64_t gpu) { return reinterpret_cast<const uint8_t*>(gpu_host(gpu)); }
 bool retire_virtual_backings(const MemoryPool& physical);
+using HostRanges = std::vector<std::pair<uint64_t, uint64_t>>;
+
+void forget_texture_reads(HostRanges& ranges) {
+    if (ranges.empty()) return;
+    std::sort(ranges.begin(), ranges.end());
+    const auto end = std::unique(ranges.begin(), ranges.end());
+    for (auto it = ranges.begin(); it != end; ++it) render::memory_leaving(it->first, it->second);
+}
 
 // The texture registration lock is held until the old pool is removed or replaced.
-bool retire_pool_textures(uint64_t pool, std::vector<std::pair<uint64_t, uint64_t>>* virtual_ranges) {
+bool retire_pool_textures(uint64_t pool, HostRanges* virtual_ranges) {
     std::vector<PoolTexture> textures;
     {
         std::unique_lock lk(objects_lock());
@@ -310,15 +318,11 @@ bool retire_pool_textures(uint64_t pool, std::vector<std::pair<uint64_t, uint64_
 
 void retire_pool_backing(uint64_t guest, const MemoryPool* pool) {
     const bool dependents = pool && retire_virtual_backings(*pool);
-    std::vector<std::pair<uint64_t, uint64_t>> virtual_ranges;
+    HostRanges virtual_ranges;
     const bool direct = retire_pool_textures(guest, pool && !pool->memory ? &virtual_ranges : nullptr);
     const bool physical = pool && pool->memory && (direct || dependents);
     if (physical) render::memory_leaving(pool->memory, pool->size);
-    if (!virtual_ranges.empty()) {
-        std::sort(virtual_ranges.begin(), virtual_ranges.end());
-        const auto end = std::unique(virtual_ranges.begin(), virtual_ranges.end());
-        for (auto it = virtual_ranges.begin(); it != end; ++it) render::memory_leaving(it->first, it->second);
-    }
+    forget_texture_reads(virtual_ranges);
     // All invalidations and removals precede this ticket. Drain once per pool before its bytes can be reused.
     if (physical || !virtual_ranges.empty()) render::finish_to(render::fence());
 }
@@ -405,7 +409,7 @@ struct MappingUndo {
     decltype(MemoryPool::mappings)::node_type previous;  // Empty for a newly inserted node.
 };
 
-void refresh_virtual_textures(uint64_t guest, const MemoryPool& pool);  // objects_lock exclusively held
+void refresh_virtual_textures(uint64_t guest, const MemoryPool& pool, HostRanges& previous);  // objects_lock held exclusively
 
 // Update one interval while retaining the portions of existing mappings outside it.
 void replace_mapping(MemoryPool& pool, uint64_t start, const MemoryPool::Mapping& mapping,
@@ -452,27 +456,22 @@ void replace_mapping(MemoryPool& pool, uint64_t start, const MemoryPool::Mapping
     }
 }
 
-void MemoryPoolMapVirtual(CPU& c) try {
-    const uint64_t target = c.x[0], requests = c.x[2];
-    const int32_t count = int32_t(c.x[1]);
-    c.x[0] = 0;
-    if (count < 0 || (count && (!requests || uint64_t(count) > (UINT64_MAX - requests) / 0x28))) return;
-    const std::lock_guard texture_lock(g_texture_keys_lock);
+bool remap_virtual_pool(uint64_t target, int32_t count, uint64_t requests, HostRanges& previous) try {
     std::unique_lock lk(objects_lock());
     const auto entry = objects().find(target);
     auto* v = entry == objects().end() ? nullptr : as<MemoryPool>(entry->second.get());
-    if (!v || v->memory) return;
+    if (!v || v->memory) return false;
     std::vector<std::pair<uint64_t, MemoryPool::Mapping>> updates;
     for (int32_t k = 0; k < count; ++k) {
         const uint64_t r = requests + 0x28ull * uint32_t(k);
         const uint64_t physical = ld<uint64_t>(r), offset = ld<uint64_t>(r + 8);
         const uint64_t start = ld<uint64_t>(r + 16), size = ld<uint64_t>(r + 24);
-        if (start > v->size || size > v->size - start) return;
+        if (start > v->size || size > v->size - start) return false;
         if (!size) continue;
         uint64_t lifetime = 0;
         if (physical) {
             const auto* backing = find_pool(physical);
-            if (!backing || !backing->memory || offset > backing->size || size > backing->size - offset) return;
+            if (!backing || !backing->memory || offset > backing->size || size > backing->size - offset) return false;
             // Both the guest pool address and its GPU address can be reused.
             lifetime = backing->lifetime;
         }
@@ -483,18 +482,36 @@ void MemoryPoolMapVirtual(CPU& c) try {
     try {
         for (const auto& [start, mapping] : updates)
             replace_mapping(*v, start, mapping, refresh || updates.size() > 1 ? &undo : nullptr);
-        if (refresh) refresh_virtual_textures(target, *v);
+        if (refresh) refresh_virtual_textures(target, *v, previous);
     } catch (const std::bad_alloc&) {
         // Rewind overlapping requests in reverse order under the same lock.
         for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
             if (it->previous.empty()) v->mappings.erase(it->offset);
             else v->mappings.insert(std::move(it->previous));
         }
-        return;
+        return false;
     }
-    c.x[0] = 1;
+    return true;
 } catch (const std::bad_alloc&) {
     // Validation and staging of the request list have no mapping side effects.
+    return false;
+}
+
+void MemoryPoolMapVirtual(CPU& c) {
+    const uint64_t target = c.x[0], requests = c.x[2];
+    const int32_t count = int32_t(c.x[1]);
+    c.x[0] = 0;
+    if (count < 0 || (count && (!requests || uint64_t(count) > (UINT64_MAX - requests) / 0x28))) return;
+    const std::lock_guard texture_lock(g_texture_keys_lock);
+    HostRanges previous;
+    if (!remap_virtual_pool(target, count, requests, previous)) return;
+    if (!previous.empty()) {
+        // The replacement is queued and the object lock is free. Old texels can be returned to the
+        // game only after prefetch and queued draws have finished using the previous host ranges.
+        forget_texture_reads(previous);
+        render::finish_to(render::fence());
+    }
+    c.x[0] = 1;
 }
 
 // Guest memory is host memory: buffers need nothing on a flush. A flush over a texture means the CPU wrote its
@@ -774,7 +791,7 @@ uint64_t texture_memory(const MemoryPool& pool, const Texture& texture, uint64_t
     return bytes ? memory : 0;
 }
 
-void refresh_virtual_textures(uint64_t guest, const MemoryPool& pool) {
+void refresh_virtual_textures(uint64_t guest, const MemoryPool& pool, HostRanges& previous) {
     struct Changed {
         Texture* texture;
         uint64_t memory, bytes, lifetime;
@@ -789,6 +806,7 @@ void refresh_virtual_textures(uint64_t guest, const MemoryPool& pool) {
         if (memory == t->memory && bytes == t->backed_size && lifetime == t->backing_lifetime) continue;
         changes.push_back({t, memory, bytes, lifetime});
         if (member.guest == member.render || t->window) {
+            if (t->memory) previous.emplace_back(t->memory, t->backed_size);
             auto desc = texture_desc(*t, pool.flags);
             desc.memory = reinterpret_cast<const uint8_t*>(memory);
             desc.storage_size = bytes;

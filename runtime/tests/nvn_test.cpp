@@ -1030,17 +1030,23 @@ void test_texture_copy_tracks_virtual_backing() {
     put(b, uint32_t{22});
     check(read() == UINT32_MAX, "virtual texels: an unmapped texture cannot be read");
     g_rebound.clear();
+    g_leaving.clear();
+    const size_t before_mapping = g_finished_tickets;
     check(map(at(first.object)) && read() == 11, "virtual texels: a texture created before residency sees its first mapping");
     check(g_rebound.size() == 1 && g_rebound.front().id == image &&
               g_rebound.front().desc.memory == first.memory.get(),
           "virtual texels: first residency republishes only the affected shared renderer image");
     g_rebound.clear();
     check(map(at(first.object)) && g_rebound.empty(), "virtual texels: an identical mapping preserves its image");
+    check(g_leaving.empty() && g_finished_tickets == before_mapping,
+          "virtual texels: first and unchanged mappings have no previous renderer reads to drain");
     g_refuse_texture_batch = true;
     const bool refused = !map(at(second.object));
     g_refuse_texture_batch = false;
     check(refused && read() == 11 && g_rebound.empty(),
           "virtual texels: a refused renderer batch restores the previous CPU mapping");
+    check(g_leaving.empty() && g_finished_tickets == before_mapping,
+          "virtual texels: a refused remap leaves previous renderer work in place");
     write(33);
     check(nx::nvn::ld<uint32_t>(a) == 33, "virtual texels: a CPU write reaches the mapped page");
     Opaque resident{};
@@ -1051,14 +1057,21 @@ void test_texture_copy_tracks_virtual_backing() {
     check(g_rebound.size() == 2 && std::ranges::all_of(g_rebound, [&](const auto& updated) {
               return updated.desc.memory == second.memory.get();
           }), "virtual texels: remapping supplies the new pixels to each affected renderer image");
+    check(g_leaving == std::vector<std::pair<uint64_t, uint64_t>>{{a, builder.stride}} &&
+              g_finished_tickets == before_mapping + 1,
+          "virtual texels: replacing a mapping drains the old backing once even when two images share it");
     write(44);
     check(nx::nvn::ld<uint32_t>(a) == 33 && nx::nvn::ld<uint32_t>(b) == 44,
           "virtual texels: remapped writes avoid the old backing");
     g_rebound.clear();
+    g_leaving.clear();
     check(map(0) && read() == UINT32_MAX, "virtual texels: unmapping suppresses CPU reads");
     check(g_rebound.size() == 2 && std::ranges::all_of(g_rebound, [](const auto& updated) {
               return !updated.desc.memory && updated.desc.storage_size == 0;
           }), "virtual texels: unmapping withdraws old backing from the renderer");
+    check(g_leaving == std::vector<std::pair<uint64_t, uint64_t>>{{b, builder.stride}} &&
+              g_finished_tickets == before_mapping + 2,
+          "virtual texels: unmapping drains old reads before the backing can be reused");
     write(55);
     check(nx::nvn::ld<uint32_t>(b) == 44, "virtual texels: unmapping suppresses CPU writes");
     check(map(at(second.object)), "virtual texels: restore a mapping");
