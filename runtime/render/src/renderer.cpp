@@ -719,7 +719,7 @@ void Replayer::log_stats(uint64_t presents) {
         "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused", "vertex-copies-reused", "index-copies-reused",
         "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused", "uniform-sets-reused", "scissor-rects-reused", "pass-keys-skipped", "pass-keys-reused", "read-hints-skipped", "read-hint-lookups-reused", "early-hints-skipped",
         "barrier-entries-skipped", "barrier-merges", "held-clear-lookups-skipped", "attachment-write-lookups-skipped",
-        "depth-clear-lookups-skipped"};
+        "depth-clear-lookups-skipped", "held-clear-lists-reused"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -2291,6 +2291,7 @@ bool Replayer::hold_clears() {
             if (pass_depth_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) h.aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
             if (pass_stencil_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) h.aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
         }
+        if (stats_on_ && held_.empty() && held_.capacity()) ++stats_[kHeldClearListsReused];
         held_.push_back(k == 8 ? targets_.depth : targets_.colors[k]);
     }
     pass_clears_ = false;
@@ -2323,8 +2324,9 @@ void Replayer::clear_held(GpuImage& img) {
 }
 
 void Replayer::clear_all_held() {
-    for (const TextureId id : std::exchange(held_, {}))
+    for (const TextureId id : held_)
         if (const auto it = textures().find(id); it != textures().end() && it->second.gpu.held.aspects) clear_held(it->second.gpu);
+    held_.clear();
 }
 
 // A target again. Made readable ahead of a read that never came: the next time it is left as it was.
