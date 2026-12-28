@@ -906,10 +906,14 @@ void test_texture_ahead(const qilin::host::Gpu& gpu) {
     ahead.want(written_a, pitched);
     ahead.want(written_b, pitched);
     ahead.wait_idle();
+    const auto before_writes = ahead.counts();
     padding[0] ^= 0x40;
     const std::array<nx::render::TextureId, 3> writes{written_a, 9998, written_b};
     ahead.written(writes);
     ahead.wait_idle();
+    const auto after_writes = ahead.counts();
+    expect(after_writes.decoded == before_writes.decoded + 2 && after_writes.ready == before_writes.ready,
+           "texture ahead: rewriting ready images replaces their entries instead of adding new ones");
     expect(linear_data(pitched, host_format(pitched.nvn_format), here) &&
                ahead.take(written_a, pitched, there) && here.bytes == there.bytes &&
                ahead.take(written_b, pitched, there) && here.bytes == there.bytes,

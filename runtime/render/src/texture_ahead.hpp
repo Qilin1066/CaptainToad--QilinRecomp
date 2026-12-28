@@ -70,6 +70,7 @@ private:
     Entries entries_;
     std::atomic<bool> tracked_{false};  // empty tables let common native-texture operations bypass the mutex
     Queue queue_;  // at most one job queued per texture
+    Queue decoding_;  // the worker's one node until its decode finishes
     Queue held_;   // exactly the ready entries, the oldest first
     size_t bytes_ = 0;
     uint64_t turns_ = 0;

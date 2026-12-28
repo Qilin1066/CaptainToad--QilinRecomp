@@ -56,6 +56,14 @@ void TextureAhead::enqueue(TextureId id, Entry& e) {
     const bool wake = queue_.empty();
     if (e.queued) {
         queue_.splice(queue_.end(), queue_, *e.queued);
+    } else if (e.ready) {
+        // The updated image can reuse its ready-list node even when memory is short.
+        const auto node = *e.ready;
+        bytes_ -= e.data.bytes.capacity();
+        queue_.splice(queue_.end(), held_, node);
+        e.queued = node;
+        e.ready.reset();
+        e.data = {};
     } else {
         e.queued = queue_.insert(queue_.end(), id);
     }
@@ -104,7 +112,6 @@ void TextureAhead::written(std::span<const TextureId> ids) {
     for (TextureId id : ids) {
         const auto it = entries_.find(id);
         if (it == entries_.end()) continue;
-        drop(it->second);
         try {
             enqueue(id, it->second);
         } catch (const std::bad_alloc&) {
@@ -209,10 +216,11 @@ void TextureAhead::work() {
     std::unique_lock lock(mutex_);
     for (;;) {
         wake_.wait(lock, [&] { return !queue_.empty(); });
-        const TextureId id = queue_.front();
+        const auto node = queue_.begin();
+        const TextureId id = *node;
         Entry& job = entries_.find(id)->second;
         job.queued.reset();
-        queue_.pop_front();
+        decoding_.splice(decoding_.end(), queue_, node);
         const uint64_t turn = job.turn;
         const TextureDesc desc = job.desc;
         const HostFormat format = job.format;
@@ -234,15 +242,14 @@ void TextureAhead::work() {
         const auto now = entries_.find(id);
         if (decoded && now != entries_.end() && now->second.turn == turn) {
             Entry& e = now->second;
-            try {
-                e.ready = held_.insert(held_.end(), id);
-                e.data = std::move(data);
-                e.source = source;
-                bytes_ += e.data.bytes.capacity();
-                ++counts_.decoded;
-            } catch (const std::bad_alloc&) {
-                // The upload can decode this texture when it is needed.
-            }
+            held_.splice(held_.end(), decoding_, node);
+            e.ready = node;
+            e.data = std::move(data);
+            e.source = source;
+            bytes_ += e.data.bytes.capacity();
+            ++counts_.decoded;
+        } else {
+            decoding_.erase(node);
         }
         // The oldest that nothing has drawn make room.
         while (bytes_ > kMostBytes) drop(entries_.find(held_.front())->second);
