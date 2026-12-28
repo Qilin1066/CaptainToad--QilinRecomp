@@ -159,6 +159,18 @@ void order() {
     LoadOrder letters;  // (bytes that are no letters made no path on Windows, and that ended the reading ahead at every start)
     letters.read("last rom:StageData/\xFF\n[start]\nrom:\xFF\nrom:A\xC3\nrom:\xED\xA0\x80\nrom:\xC3\xA9\n");
     check(letters.ahead(LoadOrder::kStart) == std::vector<std::string>{"rom:\xC3\xA9"} && letters.last_course().empty(), "only names that are text");
+    {
+        LoadOrder capped;
+        std::string chain = "[start]\n";
+        for (size_t i = 0; i < LoadOrder::kMostFiles - 2; ++i)
+            chain += "rom:SystemData/Start" + std::to_string(i) + ".szs\n";
+        chain += stage + "\n[" + stage + "]\n" + stage + "\n";
+        for (size_t i = 0; i < 10; ++i) chain += "rom:ObjectData/Follow" + std::to_string(i) + ".szs\n";
+        capped.read(chain);
+        const auto start_files = capped.ahead(LoadOrder::kStart);
+        check(start_files.size() == LoadOrder::kMostFiles && start_files.back() == "rom:ObjectData/Follow0.szs",
+              "the read-ahead file limit also applies when following a course into its next group");
+    }
     int broken = 0;
     const std::string text = o.text();
     for (int k = 0; k < 2000; ++k) {

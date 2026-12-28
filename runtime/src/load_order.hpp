@@ -64,12 +64,15 @@ public:
         std::vector<std::string> out;
         std::unordered_set<std::string_view> seen, groups;
         std::string_view group = key;
-        while (out.size() < kMostFiles && groups.insert(group).second) {
+        while (groups.insert(group).second) {
             const auto at = groups_.find(group);
             if (at == groups_.end()) break;
             std::string_view next;
             for (const std::string& name : at->second) {
-                if (seen.insert(name).second) out.push_back(name);
+                if (seen.insert(name).second) {
+                    out.push_back(name);
+                    if (out.size() == kMostFiles) return out;
+                }
                 if (name != group && begins_a_course(name)) next = name;
             }
             if (next.empty()) break;
