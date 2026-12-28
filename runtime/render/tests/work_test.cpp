@@ -326,6 +326,7 @@ struct RendererWorkTest {
                 renderer.begin_frame();
                 check_upload_buffer_ownership(renderer);
                 check_in_place_retry(renderer);
+                check_position_stream_bounds(renderer);
                 check(renderer, layout, buffer.buffer);
                 check_writes(renderer, buffer.buffer);
                 check_texture_slots(renderer);
@@ -383,6 +384,36 @@ struct RendererWorkTest {
             same(scene, "the recovered variant is cached", renderer.in_place_variant(p, 3) == recovered && source.requests == 2, true);
         }
         renderer.presents_seen_ = presented;
+    }
+
+    static void check_position_stream_bounds(Replayer& renderer) {
+        nx::gpu::ShaderInfo shader;
+        shader.stage = Stage::vertex, shader.spirv = kPlaceVert;
+        Program p;
+        p.set_stages({{&shader, nullptr}});
+        DrawKeyResult state{};
+        auto& attr = state.made.key.attribs[0];
+        attr.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        alignas(16) static const std::array<float, 4> small{1, 2, 3, 1};
+        auto streams = std::exchange(renderer.draw_.streams, {{16, 0}});
+        auto& buffer = renderer.draw_.vertex_buffers[0];
+        const auto before = buffer;
+        buffer.bind(reinterpret_cast<const uint8_t*>(small.data()), sizeof small);
+        Replayer::PositionSource from;
+        same("position stream bounds", "a valid component refers to guest memory",
+             renderer.position_reader(p, state, 0, nullptr, 0, 0, from) && from.count && from.inputs[0].memory == buffer.memory,
+             true);
+        attr.offset = 256;
+        std::array<float, Replayer::PositionSource::kMost> values{};
+        same("position stream bounds", "direct draws beyond the stream use a constant zero",
+             renderer.position_reader(p, state, 0, nullptr, 0, 0, from) && !from.inputs[0].memory &&
+                 from.read(0, values) && values[0] == 0.0f,
+             true);
+        const uint16_t index = 0;
+        same("position stream bounds", "indexed draws beyond the stream cannot prove coverage",
+             !renderer.position_reader(p, state, 0, reinterpret_cast<const uint8_t*>(&index), sizeof index, 0, from), true);
+        buffer = before;
+        renderer.draw_.streams = std::move(streams);
     }
 
     static void check_upload_buffer_ownership(Replayer& renderer) {

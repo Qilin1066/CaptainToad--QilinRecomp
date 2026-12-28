@@ -1352,7 +1352,12 @@ bool Replayer::position_reader(Program& p, const DrawKeyResult& state, uint32_t 
         const DrawState::Buffer& b = draw_.vertex_buffers[a.binding];
         const uint64_t offset = a.offset + size_t{4} * in.component;
         if (!b.memory) return false;
-        to = {b.memory + offset, draw_.streams[a.binding].stride, b.size > offset ? b.size - offset : 0, 0};
+        if (offset >= b.size) {
+            if (indices) return false;
+            to = {};  // a direct draw uses zeros past the end of a stream
+            continue;
+        }
+        to = {b.memory + offset, draw_.streams[a.binding].stride, b.size - offset, 0};
     }
     r.first = first, r.indices = indices, r.index_size = index_size, r.base_vertex = base_vertex;
     return true;
