@@ -388,13 +388,20 @@ VKAPI_ATTR VkResult VKAPI_CALL count_large_recovery_buffers(VkDevice device, con
     if (info->usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT && info->size == 4u * 1024 * 1024) ++large_recovery_buffers;
     return create_recovery_buffer(device, info, allocator, buffer);
 }
-uint32_t recovery_copies = 0, recovery_array_mips = 0;
+uint32_t recovery_copies = 0, recovery_array_mips = 0, refreshed_recovery_mips = 0, pending_recovery_mips = 0;
+VKAPI_ATTR VkResult VKAPI_CALL hold_recovery_fence(VkDevice, VkFence) { return VK_NOT_READY; }
 VkImageAspectFlags recovery_depth_planes = 0;
 VKAPI_ATTR void VKAPI_CALL count_recovery_copy(VkCommandBuffer cmd, VkImage image, VkImageLayout layout,
                                                VkBuffer buffer, uint32_t count, const VkBufferImageCopy* regions) {
     for (uint32_t i = 0; i < count; ++i) {
         const auto extent = regions[i].imageExtent;
         const auto& subresource = regions[i].imageSubresource;
+        if (subresource.layerCount == 1 && subresource.mipLevel < 2) {
+            if (extent.width == (32u >> subresource.mipLevel) && extent.height == extent.width)
+                refreshed_recovery_mips |= 1u << subresource.mipLevel;
+            if (extent.width == (64u >> subresource.mipLevel) && extent.height == (16u >> subresource.mipLevel))
+                pending_recovery_mips |= 1u << subresource.mipLevel;
+        }
         if (extent.width == 1024 && extent.height == 1024 && subresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT)
             ++large_recovery_copies;
         if (extent.width == 8 && extent.height == 8 && extent.depth == 1 && subresource.layerCount == 1) {
@@ -2464,6 +2471,99 @@ int main() {
     destroy_texture(new_snapshot);
     destroy_texture(kWindow);
     finish();
+    detach();
+
+    // Snapshot mip chains at separate checkpoints. A later write can invalidate one
+    // captured mip, and a large base mip must not exclude its affordable lower mips.
+    attach(display);
+    {
+        constexpr TextureId retained_mips = 0xA870, large_mips = 0xA871, refreshed_mips = 0xA872, pending_mips = 0xA873;
+        auto retained_desc = target_desc(kRgba8, 8, 8, false);
+        retained_desc.levels = 2;
+        auto large_desc = target_desc(kRgba8, 1536, 1024, false);
+        large_desc.levels = 3;
+        auto refreshed_desc = target_desc(kRgba8, 32, 32, false);
+        refreshed_desc.levels = 2;
+        create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
+        create_texture(retained_mips, retained_desc);
+        create_texture(large_mips, large_desc);
+        const CopyTexture retained_base{retained_mips, kWindow, 0, 0, {0, 0, 4, 4}, {0, 0, 4, 4}};
+        const CopyTexture retained_lower{retained_mips, kWindow, 1, 0, {0, 0, 4, 4}, {4, 0, 4, 4}};
+        const CopyTexture large_base{large_mips, kWindow, 0, 0, {0, 0, 4, 4}, {8, 0, 4, 4}};
+        const CopyTexture large_lower{large_mips, kWindow, 1, 0, {0, 0, 4, 4}, {12, 0, 4, 4}};
+        const CopyTexture refreshed_base{refreshed_mips, kWindow, 0, 0, {0, 0, 4, 4}, {16, 0, 4, 4}};
+        const CopyTexture refreshed_lower{refreshed_mips, kWindow, 1, 0, {0, 0, 4, 4}, {20, 0, 4, 4}};
+        const CopyTexture pending_base{pending_mips, kWindow, 0, 0, {0, 0, 4, 4}, {24, 0, 4, 4}};
+        const CopyTexture pending_lower{pending_mips, kWindow, 1, 0, {0, 0, 4, 4}, {28, 0, 4, 4}};
+        const ClearTexture busy_base{large_mips, 0, 0, 1, {0, 0, 1536, 1024}, 0, {one_bits, 0, 0, one_bits}};
+        run({ClearTexture{retained_mips, 0, 0, 1, {0, 0, 8, 8}, 0, {0, one_bits, 0, one_bits}},
+             ClearTexture{retained_mips, 1, 0, 1, {0, 0, 4, 4}, 0, {0, 0, one_bits, one_bits}},
+             busy_base, ClearTexture{large_mips, 1, 0, 1, {0, 0, 768, 512}, 0, {one_bits, one_bits, 0, one_bits}},
+             retained_lower, large_lower});
+        for (int frame = 0; frame < 59; ++frame) present(kWindow);
+        run({busy_base});
+        for (int frame = 0; frame < 2; ++frame) present(kWindow);
+        finish();
+        create_texture(refreshed_mips, refreshed_desc);
+        run({ClearTexture{refreshed_mips, 0, 0, 1, {0, 0, 32, 32}, 0, {0, one_bits, 0, one_bits}},
+             ClearTexture{refreshed_mips, 1, 0, 1, {0, 0, 16, 16}, 0, {0, one_bits, one_bits, one_bits}}, refreshed_lower});
+        for (int frame = 0; frame < 30; ++frame) present(kWindow);
+        finish();
+        run({ClearTexture{refreshed_mips, 0, 0, 1, {0, 0, 32, 32}, 0, {one_bits, 0, one_bits, one_bits}}});
+        refreshed_recovery_mips = 0;
+        copy_image_to_buffer = std::exchange(vkCmdCopyImageToBuffer, count_recovery_copy);
+        for (int frame = 0; frame < 30; ++frame) present(kWindow);
+        finish();
+        vkCmdCopyImageToBuffer = copy_image_to_buffer;
+        expect(refreshed_recovery_mips == 1, "only the invalidated mip is copied again");
+        auto pending_desc = target_desc(kRgba8, 64, 16, false);
+        pending_desc.levels = 2;
+        create_texture(pending_mips, pending_desc);
+        run({ClearTexture{pending_mips, 0, 0, 1, {0, 0, 64, 16}, 0, {one_bits, 0, 0, one_bits}},
+             ClearTexture{pending_mips, 1, 0, 1, {0, 0, 32, 8}, 0, {one_bits, 0, one_bits, one_bits}}, pending_lower});
+        for (int frame = 0; frame < 28; ++frame) present(kWindow);
+        finish();
+        pending_recovery_mips = 0;
+        copy_image_to_buffer = std::exchange(vkCmdCopyImageToBuffer, count_recovery_copy);
+        const auto fence_status = std::exchange(vkGetFenceStatus, hold_recovery_fence);
+        present(kWindow);
+        pump();
+        expect(pending_recovery_mips == 3, "both mips are copied into the pending snapshot");
+        run({ClearTexture{pending_mips, 0, 0, 1, {0, 0, 64, 16}, 0, {0, one_bits, 0, one_bits}}});
+        pump();
+        vkGetFenceStatus = fence_status;
+        vkCmdCopyImageToBuffer = copy_image_to_buffer;
+        run({ClearTexture{retained_mips, 0, 0, 1, {0, 0, 8, 8}, 0, {one_bits, 0, 0, one_bits}}});
+        finish();
+        present(kWindow);
+        const bool partial_was_throwing = qilin::host::throw_lost(true);
+        qilin::host::lose_next_submit(VK_ERROR_DEVICE_LOST);
+        bool partial_lost = false;
+        try {
+            pump();
+        } catch (const qilin::host::DeviceLost& error) {
+            partial_lost = error.result == VK_ERROR_DEVICE_LOST;
+        }
+        qilin::host::throw_lost(partial_was_throwing);
+        expect(partial_lost, "partial mip snapshots: the device was lost");
+        detach(true);
+        display.renew_device();
+        attach(display);
+        run({retained_base, retained_lower, large_base, large_lower, refreshed_base, refreshed_lower, pending_base, pending_lower});
+        present(kWindow);
+        finish();
+        const auto mip_recovery = display.read_back();
+        expect(is(mip_recovery, 2, 2, 0, 0, 0), "a written base mip is not restored from an old snapshot");
+        expect(is(mip_recovery, 6, 2, 0, 0, 255), "an untouched mip survives a write to another mip");
+        expect(is(mip_recovery, 10, 2, 0, 0, 0) && is(mip_recovery, 14, 2, 255, 255, 0),
+               "a quiet mip can be captured even while the oversized base mip is written");
+        expect(is(mip_recovery, 18, 2, 255, 0, 255) && is(mip_recovery, 22, 2, 0, 255, 255),
+               "a newly captured mip joins the older valid mip in the cache");
+        expect(is(mip_recovery, 26, 2, 0, 0, 0) && is(mip_recovery, 30, 2, 255, 0, 255),
+               "a write during readback invalidates only its mip in the pending snapshot");
+        for (TextureId saved_target : {retained_mips, large_mips, refreshed_mips, pending_mips, kWindow}) destroy_texture(saved_target);
+        finish();
+    }
     detach();
 
     // Binding a texture as a target with every colour channel masked cannot overwrite it.

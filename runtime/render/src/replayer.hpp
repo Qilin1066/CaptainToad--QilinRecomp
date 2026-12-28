@@ -193,11 +193,21 @@ constexpr VkBufferUsageFlags kUploadUsage =
     VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
     VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
 
-struct RecoveryImage {
+struct RecoveryShape {
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent3D extent{};
     uint32_t levels = 0, layers = 0;
-    std::vector<uint8_t> bytes;
+    bool matches(const GpuImage& img) const {
+        return format == img.format && extent.width == img.width && extent.height == img.height &&
+               extent.depth == img.depth && levels == img.levels && layers == img.layers;
+    }
+};
+
+struct RecoveryImage {
+    RecoveryShape shape;
+    uint32_t valid_levels = 0;
+    size_t size = 0;  // bytes held in the mip payloads
+    std::vector<std::vector<uint8_t>> mips;
 };
 
 struct Texture {
@@ -211,8 +221,10 @@ struct Texture {
     bool readback_queued = false;
     bool readback_complete = false;  // the base image has a completed GPU copy in guest memory
     RecoveryImage recovery;
-    uint64_t recovery_write = 0;        // command buffer that last wrote the contents
     uint64_t recovery_write_present = 0, recovery_read_present = 0;
+    std::vector<uint64_t> recovery_level_writes;  // allocated when a GPU write reaches a mip chain
+    static constexpr size_t kNoRecoverySlot = ~size_t{0};
+    size_t recovery_copy_slot = kNoRecoverySlot;  // the frame holding the pending snapshot
     void note_gpu_read(uint64_t present) {
         if (drawn && !desc.window) recovery_read_present = present;
     }
@@ -505,10 +517,9 @@ struct Frame {
     std::vector<TargetBack> target_backs;
     struct RecoveryBack {
         TextureId id = 0;
-        uint64_t made = 0, write = 0;
-        VkFormat format = VK_FORMAT_UNDEFINED;
-        VkExtent3D extent{};
-        uint32_t levels = 0, layers = 0;
+        uint64_t made = 0;
+        RecoveryShape shape;
+        uint32_t copied_levels = 0, valid_levels = 0;
         size_t size = 0;
         PoolBuffer buffer;
     } recovery_back;
@@ -649,6 +660,7 @@ private:
     void queue_barrier(GpuImage& img, VkImageLayout to, bool vertex = true, bool discard = false);
     void flush_barriers();
     void zero_image(GpuImage& img);
+    void clear_image_ranges(GpuImage& img, std::span<const VkImageSubresourceRange> ranges);  // in transfer-destination layout
     Texture* use(TextureId id);  // made and uploaded: outside a pass only
     void upload(TextureId id, Texture& t);
 

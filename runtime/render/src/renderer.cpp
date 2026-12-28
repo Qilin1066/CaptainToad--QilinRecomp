@@ -364,11 +364,13 @@ Replayer::~Replayer() {
         destroy_image(t.ahead);
         t.readback_queued = false;
         if (!lost_) t.readback_complete = false, t.recovery = {};
-        t.recovery_read_present = t.recovery_write_present = t.recovery_write = 0;
+        t.recovery_read_present = t.recovery_write_present = 0;
+        t.recovery_level_writes.clear();
+        t.recovery_copy_slot = Texture::kNoRecoverySlot;
         // A completed readback can restore the whole image of a single-level target. Pending writes from the lost device
         // were dropped above, so guest memory still holds the last completed copy.
         const bool restore = t.readback_complete && t.desc.levels == 1 && !t.desc.window;
-        t.drawn = restore || !t.recovery.bytes.empty();
+        t.drawn = restore || t.recovery.valid_levels;
         t.dirty = t.desc.memory && !t.desc.window && (!t.desc.render_target || restore);
         t.image_unsupported = false;
     }
@@ -1305,12 +1307,17 @@ void Replayer::zero_image(GpuImage& img) {
     barrier(img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const VkImageSubresourceRange range{img.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
     img.changed_levels = ~0u;
-    if (depth) {
-        const VkClearDepthStencilValue zero{0.0f, 0};
-        vkCmdClearDepthStencilImage(cur_->cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
-    } else {
+    clear_image_ranges(img, {&range, 1});
+}
+
+void Replayer::clear_image_ranges(GpuImage& img, std::span<const VkImageSubresourceRange> ranges) {
+    const uint32_t count = uint32_t(ranges.size());
+    if (img.aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
         const VkClearColorValue zero{};
-        vkCmdClearColorImage(cur_->cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+        vkCmdClearColorImage(cur_->cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, count, ranges.data());
+    } else {
+        const VkClearDepthStencilValue zero{0.0f, 0};
+        vkCmdClearDepthStencilImage(cur_->cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, count, ranges.data());
     }
 }
 
