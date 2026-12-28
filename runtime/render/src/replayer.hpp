@@ -255,7 +255,8 @@ enum Stat : uint32_t {
     kTargetChecks, kTargetChecksReused, kTargetsRepeated, kTextureLookupsReused, kAttachmentViewsReused, kViewFitsSkipped,
     kDescriptorBindSkips, kDescriptorOffsetsReused, kUniformSetsReused, kScissorRectsReused, kPassKeysSkipped,
     kPassKeysReused, kReadHintsSkipped, kReadHintLookupsReused, kEarlyHintsSkipped, kBarrierEntriesSkipped, kBarrierMerges,
-    kHeldClearLookupsSkipped, kAttachmentWriteLookupsSkipped, kDepthClearLookupsSkipped, kHeldClearListsReused, kStatCount
+    kHeldClearLookupsSkipped, kAttachmentWriteLookupsSkipped, kDepthClearLookupsSkipped, kHeldClearListsReused,
+    kFeedbackSlotScansSkipped, kFeedbackMipLookupsSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -1073,9 +1074,13 @@ private:
     void settle();
     TextureId owed_ = 0;
     bool owed_shown_ = false;  // by the picture on the screen (lent_), not by the feedback copy
-    // One of several levels, and the sampler reaches another one: those stay readable while one is drawn into. The view to
-    // read; the pass that begins next, or the one begun, has the target so (0: none).
-    std::optional<TextureView> other_levels(const TexUse& u, const Program* p);
+    struct MipFeedback {
+        Texture& texture;
+        TextureView view;
+        uint32_t slot;
+    };
+    // One of several levels, and the sampler reaches another one: those stay readable while one is drawn into.
+    std::optional<MipFeedback> other_levels(const TexUse& u, const Program* p);
     uint32_t split_targets_ = 0;  // colour slots whose other mips are sampled by the draw
     struct SplitMip {
         VkImage image = VK_NULL_HANDLE;

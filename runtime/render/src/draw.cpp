@@ -855,16 +855,29 @@ void Replayer::settle() {
     ++stats_[kCopies];
 }
 
-std::optional<TextureView> Replayer::other_levels(const TexUse& u, const Program* p) {
+namespace {
+// A texture in two colour slots or also bound as depth needs the ordinary feedback path.
+std::optional<uint32_t> unique_color_slot(const SetRenderTargets& targets, TextureId id) {
+    if (!id || targets.depth == id) return std::nullopt;
+    const auto end = targets.colors.end();
+    const auto found = std::find(targets.colors.begin(), end, id);
+    if (found == end || std::find(found + 1, end, id) != end) return std::nullopt;
+    return uint32_t(found - targets.colors.begin());
+}
+}  // namespace
+
+std::optional<Replayer::MipFeedback> Replayer::other_levels(const TexUse& u, const Program* p) {
     if (u.vertex || !u.sampler || !p || !p->shared || !p->shared->samples_only) return std::nullopt;
-    if (targets_.depth == u.id || std::ranges::count(targets_.colors, u.id) != 1) return std::nullopt;
+    const auto slot = unique_color_slot(targets_, u.id);
+    if (!slot) return std::nullopt;
     Texture* const t = use(u.id);
     if (!t || !t->gpu) return std::nullopt;
     const GpuImage& img = t->gpu;
     if (img.levels < 2 || img.layers != 1 || img.type != VK_IMAGE_TYPE_2D || img.samples != VK_SAMPLE_COUNT_1_BIT || img.held.aspects ||
         img.aspect != VK_IMAGE_ASPECT_COLOR_BIT || img.vertex_read || (u.view.nvn_format && u.view.nvn_format != t->desc.nvn_format))
         return std::nullopt;
-    const uint32_t drawn = targets_.views[size_t(std::ranges::find(targets_.colors, u.id) - targets_.colors.begin())].level;
+    if (stats_on_) ++stats_[kFeedbackSlotScansSkipped];
+    const uint32_t drawn = targets_.views[*slot].level;
     // One level, whatever the shader asks for.
     const SamplerDesc& s = u.sampler->desc;
     if (s.min_filter < 2 || !(s.min_lod >= 0) || s.min_lod != s.max_lod || s.min_lod != std::floor(s.min_lod) || s.min_lod >= 32) return std::nullopt;
@@ -875,7 +888,7 @@ std::optional<TextureView> Replayer::other_levels(const TexUse& u, const Program
     TextureView v = u.view;
     if (read < drawn && v.base_level < drawn) v.levels = std::min(there, drawn - v.base_level);
     else if (read > drawn && v.base_level <= drawn) v.base_level = read, v.levels = 1;  // (a level beyond the last is the last)
-    return v;
+    return MipFeedback{*t, v, *slot};
 }
 
 namespace {
@@ -1194,14 +1207,14 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
         if (target) {
             end_pass();
             const auto drawing = programs_.find(draw_.program);
-            if (const auto view = other_levels(u, drawing == programs_.end() ? nullptr : &drawing->second)) {
+            if (const auto mip = other_levels(u, drawing == programs_.end() ? nullptr : &drawing->second)) {
                 TexUse of_level = u;
-                of_level.entry = nullptr, of_level.view = *view;
-                Texture& t = *use(u.id);
-                if (const VkImageView handle = sample_view(t, of_level)) {
-                    t.note_gpu_read(presents_seen_ + 1);
-                    const auto slot = std::ranges::find(targets_.colors, u.id) - targets_.colors.begin();
-                    split_targets_ |= 1u << slot;
+                of_level.entry = nullptr, of_level.view = mip->view;
+                if (stats_on_) ++stats_[kFeedbackMipLookupsSkipped];
+                if (const VkImageView handle = sample_view(mip->texture, of_level)) {
+                    mip->texture.note_gpu_read(presents_seen_ + 1);
+                    if (stats_on_) ++stats_[kFeedbackSlotScansSkipped];
+                    split_targets_ |= 1u << mip->slot;
                     u.view_handle = handle;
                     u.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                     continue;
@@ -1905,8 +1918,11 @@ Program* Replayer::reads_in_place(Program& p, std::vector<TexUse>& uses, VkPrimi
         return nullptr;
     // Its one texture another target of the pass, texel by texel.
     TexUse& u = uses[0];
-    if (!u.id || u.storage || u.buffer || u.vertex || !u.sampler || std::ranges::count(pass_targets_.colors, u.id) != 1 || u.id == pass_targets_.depth) return nullptr;
-    const auto slot = uint32_t(std::ranges::find(pass_targets_.colors, u.id) - pass_targets_.colors.begin());
+    if (u.storage || u.buffer || u.vertex || !u.sampler) return nullptr;
+    const auto found_slot = unique_color_slot(pass_targets_, u.id);
+    if (!found_slot) return nullptr;
+    if (stats_on_) ++stats_[kFeedbackSlotScansSkipped];
+    const uint32_t slot = *found_slot;
     if (!slot || slot >= 8 || !pass_has_[slot] || pass_targets_.views[slot] != TargetView{}) return nullptr;
     Texture* const t = find_texture(u);
     const SamplerDesc& s = u.sampler->desc;

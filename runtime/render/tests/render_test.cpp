@@ -2928,6 +2928,24 @@ int main() {
         finish();
         expect(is(display.read_back(), 4, 4, 255, 255, 0), "the two independently sampled mip colours reach the draw");
 
+        SetRenderTargets duplicate_mips{{first_mips, first_mips}, 0, {}};
+        duplicate_mips.views[1].level = 2;
+        const uint32_t duplicate_split_before = driver.split_mip_transitions;
+        copy_image = std::exchange(vkCmdCopyImage, count_feedback_copies);
+        feedback_copy_calls = 0;
+        watch_driver(true);
+        run(with_setup({
+            ClearTexture{first_mips, 1, 0, 1, {0, 0, 8, 8}, 0, {0, one_bits, 0, one_bits}},
+            duplicate_mips, SetViewport{0, 0, 4, 4}, BindProgram{both_mips}, SetTexturePool{3}, SetSamplerPool{3},
+            BindTexture{nx::gpu::Stage::fragment, 0, 1 | 1u << 20},
+            BindTexture{nx::gpu::Stage::fragment, 1, 2 | 1u << 20}, Draw{7, 24, 4, 0, 1},
+        }));
+        finish();
+        watch_driver(false);
+        vkCmdCopyImage = copy_image;
+        expect(feedback_copy_calls > 0 && driver.split_mip_transitions == duplicate_split_before,
+               "multiple attachments sharing a texture use a feedback copy");
+
         // Recreate both identities so their only reads before device loss are the two
         // feedback paths in this pass. The unmasked pass above also copied to the window.
         for (TextureId mip_target : {first_mips, second_mips}) {
