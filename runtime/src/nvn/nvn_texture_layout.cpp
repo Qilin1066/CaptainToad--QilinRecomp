@@ -8,6 +8,7 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <initializer_list>
 
 #include <nx/gpu/texture.hpp>
 
@@ -54,11 +55,20 @@ uint64_t format_table() {
     return table;
 }
 
-constexpr uint32_t div_up(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+constexpr uint64_t div_up(uint64_t a, uint64_t b) { return a / b + (a % b != 0); }
+
+uint64_t storage_product(std::initializer_list<uint64_t> factors) {
+    uint64_t size = 1;
+    for (const auto factor : factors) {
+        if (factor == 0 || size > UINT64_MAX / factor) return 0;
+        size *= factor;
+    }
+    return size;
+}
 
 // Block height in GOBs for a level `rows` block rows tall: the smallest power of two >= rows / 8, at most 16.
 constexpr uint32_t block_height_gobs(uint32_t rows) {
-    const uint32_t gobs = div_up(rows, 8);
+    const uint64_t gobs = div_up(rows, 8);
     uint32_t h = 1;
     while (h < gobs && h < 16) h <<= 1;
     return h;
@@ -88,9 +98,12 @@ TextureLayout texture_layout(CPU& c, uint64_t builder) {
     l.levels = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetLevels", {builder})));
     l.samples = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetSamples", {builder})));
     l.stride = uint32_t(driver(c, "nvnTextureBuilderGetStride", {builder}));
+    // Array layers don't shrink with mip level. Only a 3D texture has mipmapped depth.
+    const uint32_t largest = std::max({l.width, l.height, l.target == 2 ? l.depth : 1u});
+    if (l.levels > static_cast<uint32_t>(std::bit_width(largest))) return {};
     const FormatBlock f = format_block(l.format);
     if (l.stride) {  // linear (pitch)
-        l.size = uint64_t(l.stride) * div_up(l.height, f.height) * l.depth;
+        l.size = storage_product({l.stride, div_up(l.height, f.height), l.depth});
         l.alignment = 0x100;
         return l;
     }
@@ -106,7 +119,7 @@ TextureLayout texture_layout(CPU& c, uint64_t builder) {
         packaged_layout = ld<uint64_t>(out);
     }
     bool too_tall = false;
-    const uint32_t rows0 = div_up(l.height, f.height);
+    const uint32_t rows0 = static_cast<uint32_t>(div_up(l.height, f.height));
     const uint32_t bh0 = 1u << nx::gpu::level0_block_height_log2(rows0, packaged, packaged_layout, &too_tall);
     if (too_tall) {
         static std::atomic<bool> logged{false};
@@ -117,14 +130,17 @@ TextureLayout texture_layout(CPU& c, uint64_t builder) {
     }
     uint64_t layer = 0;
     for (uint32_t level = 0; level < l.levels; level++) {
-        const uint32_t cols = div_up(std::max(1u, l.width >> level), f.width);
-        const uint32_t rows = div_up(std::max(1u, l.height >> level), f.height);
+        const uint64_t cols = div_up(std::max(1u, l.width >> level), f.width);
+        const uint32_t rows = static_cast<uint32_t>(div_up(std::max(1u, l.height >> level), f.height));
         const uint64_t tall = 8ull * std::min(bh0, block_height_gobs(rows));
-        layer += ((uint64_t(cols) * f.bytes + 63) & ~63ull) * ((rows + tall - 1) / tall * tall);
+        const uint64_t row_bytes = (cols * f.bytes + 63) & ~uint64_t{63};
+        const uint64_t level_size = storage_product({row_bytes, div_up(rows, tall) * tall});
+        if (!level_size || level_size > UINT64_MAX - layer) return {};
+        layer += level_size;
     }
     const uint64_t block = 512ull * bh0;  // 64 bytes x 8 rows x the block height
     l.block_height_log2 = uint32_t(std::countr_zero(bh0));
-    l.size = (layer + block - 1) / block * block * l.depth * l.samples;
+    l.size = storage_product({div_up(layer, block), block, l.depth, l.samples});
     l.alignment = block;
     return l;
 }

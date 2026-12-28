@@ -604,6 +604,10 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
     }
     Texture t;
     t.layout = texture_layout(c, builder);
+    if (!t.layout.size) {
+        c.x[0] = 0;
+        return;
+    }
     t.flags = uint32_t(driver(c, "nvnTextureBuilderGetFlags", {builder}));
     t.pool = driver(c, "nvnTextureBuilderGetMemoryPool", {builder});
     t.offset = driver(c, "nvnTextureBuilderGetMemoryOffset", {builder});

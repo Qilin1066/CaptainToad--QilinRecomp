@@ -429,6 +429,52 @@ void test_textures() {
     call("nvnMemoryPoolFinalize", {at(pool.object)});
 }
 
+void test_texture_storage_bounds() {
+    TextureBuilder builder;
+    builder.target = 2;
+    builder.width = UINT32_MAX;
+    builder.height = 1;
+    builder.depth = 1;
+    check(call("nvnTextureBuilderGetStorageSize", {at(builder)}) == (uint64_t{1} << 37),
+          "textures: rounding a wide level to GOBs keeps its full width");
+    builder.width = UINT32_MAX - 1024;
+    builder.height = UINT32_MAX - 1024;
+    check(call("nvnTextureBuilderGetStorageSize", {at(builder)}) == 0,
+          "textures: reject block-linear storage whose level size overflows");
+    builder.height = 1'000'000'000;
+    builder.levels = 2;
+    check(call("nvnTextureBuilderGetStorageSize", {at(builder)}) == 0,
+          "textures: reject a mip chain that overflows even though its levels fit separately");
+    builder.height = UINT32_MAX - 1024;
+    builder.levels = 1;
+    builder.depth = 2;
+    builder.stride = UINT32_MAX;
+    check(call("nvnTextureBuilderGetStorageSize", {at(builder)}) == 0,
+          "textures: reject pitch-linear storage whose slice chain overflows");
+
+    Pool pool(1 << 16);
+    builder = {};
+    builder.pool = at(pool.object);
+    builder.levels = 8;  // A 64x64 texture stops at its seventh level, 1x1.
+    Opaque texture{};
+    check(call("nvnTextureBuilderGetStorageSize", {at(builder)}) == 0,
+          "textures: reject a mip chain extending below 1x1");
+    const size_t renderer_textures = g_made.size();
+    check(call("nvnTextureInitialize", {at(texture), at(builder)}) == 0 && g_made.size() == renderer_textures,
+          "textures: invalid storage cannot register a renderer texture");
+    builder.width = 1;
+    builder.height = 1;
+    builder.depth = 8;
+    builder.levels = 4;
+    builder.target = 2;
+    check(call("nvnTextureBuilderGetStorageSize", {at(builder)}) > 0,
+          "textures: a volume can mipmap along its depth");
+    builder.target = 4;
+    check(call("nvnTextureBuilderGetStorageSize", {at(builder)}) == 0,
+          "textures: array layers cannot extend the mip chain");
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+}
+
 struct Recorder {
     Opaque object{};
     explicit Recorder(uint64_t memory) {
@@ -644,6 +690,7 @@ int main() {
     test_buffers();
     test_samplers();
     test_textures();
+    test_texture_storage_bounds();
     test_lists();
     test_counters();
     test_vertex_layouts();
