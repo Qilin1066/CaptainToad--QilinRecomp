@@ -59,6 +59,28 @@ VkStencilOp stencil_op(uint32_t op) {
     }
 }
 
+uint32_t stencil_write_faces(const SetStencilValues& stencil) {
+    return uint32_t((stencil.front.write_mask & 0xFF) != 0) | uint32_t((stencil.back.write_mask & 0xFF) != 0) << 1;
+}
+
+void update_depth_stencil_plan(DrawState& draw) {
+    const auto& ds = draw.depth_stencil;
+    auto& plan = draw.depth_stencil_plan;
+    plan.depth_compare = compare(ds.depth_func);
+    bool stencil_writes = false;
+    for (unsigned f = 0; f < 2; ++f) {
+        const StencilFace& face = f ? ds.back : ds.front;
+        const uint32_t mask = f ? draw.stencil.back.write_mask : draw.stencil.front.write_mask;
+        auto& ops = plan.stencil_ops[f];
+        ops[0] = mask & 0xFF ? stencil_op(face.fail) : VK_STENCIL_OP_KEEP;
+        ops[1] = mask & 0xFF ? stencil_op(face.pass) : VK_STENCIL_OP_KEEP;
+        ops[2] = mask & 0xFF ? stencil_op(face.depth_fail) : VK_STENCIL_OP_KEEP;
+        ops[3] = compare(face.func);
+        stencil_writes |= ops[0] != VK_STENCIL_OP_KEEP || ops[1] != VK_STENCIL_OP_KEEP || ops[2] != VK_STENCIL_OP_KEEP;
+    }
+    plan.writes = (ds.depth_test && ds.depth_write) || (ds.stencil_test && stencil_writes);
+}
+
 VkCullModeFlags cull_mode(uint32_t c) {
     switch (c) {
         case 1: return VK_CULL_MODE_FRONT_BIT;
@@ -324,12 +346,24 @@ void Replayer::state(const Command& c) {
             },
             [&](const SetColorState& s) { keyed(kPartColor, d.color, s); },
             [&](const SetChannelMasks& m) { keyed(kPartMasks, d.masks, m); },
-            [&](const SetDepthStencil& s) { d.depth_stencil = s; },
+            [&](const SetDepthStencil& s) {
+                if (d.depth_stencil == s) return;
+                d.depth_stencil = s;
+                update_depth_stencil_plan(d);
+                if (stats_on_) ++stats_[kDepthStencilPlans];
+            },
             [&](const SetPolygon& s) { keyed(kPartPolygon, d.polygon, s); },
             [&](const SetMultisample& s) { keyed(kPartMultisample, d.multisample, s); },
             [&](const SetBlendColor& s) { d.blend_color = s; },
             [&](const SetDepthBias& s) { d.depth_bias = s; },
-            [&](const SetStencilValues& s) { d.stencil = s; },
+            [&](const SetStencilValues& s) {
+                const bool writes_changed = stencil_write_faces(d.stencil) != stencil_write_faces(s);
+                d.stencil = s;
+                if (writes_changed) {
+                    update_depth_stencil_plan(d);
+                    if (stats_on_) ++stats_[kDepthStencilPlans];
+                }
+            },
             [&](const SetLineWidth& s) { d.line_width = s.width; },
             [&](const SetPointSize& s) { d.point_size = s.size; },
             [&](const SetDepthRange& s) { d.depth_range = s; },
@@ -926,21 +960,19 @@ static bool writes_depth_stencil(const SetDepthStencil& ds, const SetStencilValu
            (ds.stencil_test && (writes_stencil(ds.front, stencil.front.write_mask) || writes_stencil(ds.back, stencil.back.write_mask)));
 }
 
-bool Replayer::writes_depth_stencil() const { return detail::writes_depth_stencil(draw_.depth_stencil, draw_.stencil); }
+bool Replayer::writes_depth_stencil() const { return draw_.depth_stencil_plan.writes; }
 
 const nx::gpu::ShaderInfo* Replayer::fragment_stage(ProgramId id) const {
     const auto it = programs_.find(id);
     return it == programs_.end() ? nullptr : it->second.stage(Stage::fragment);
 }
 
-static uint32_t used_targets(const nx::gpu::ShaderInfo* fs, const SetChannelMasks& masks, const SetDepthStencil& ds,
-                             const SetStencilValues& stencil, uint32_t depth_written, uint32_t depth_tested) {
-    return written_targets(masks.masks, fs ? fs->fragment_output_map : 0) |
-           (detail::writes_depth_stencil(ds, stencil) ? depth_written : 0) | (ds.depth_test || ds.stencil_test ? depth_tested : 0);
-}
-
-uint32_t Replayer::used_by_draw() const {
-    return used_targets(fragment_stage(draw_.program), draw_.masks, draw_.depth_stencil, draw_.stencil, kDepthWritten, kDepthTested);
+uint32_t Replayer::used_by_draw(const Program& program) {
+    if (stats_on_) ++stats_[kTileProgramLookupsSkipped];
+    const auto* fs = program.stage(Stage::fragment);
+    return written_targets(draw_.masks.masks, fs ? fs->fragment_output_map : 0) |
+           (writes_depth_stencil() ? kDepthWritten : 0) |
+           (draw_.depth_stencil.depth_test || draw_.depth_stencil.stencil_test ? kDepthTested : 0);
 }
 
 // What of `all` the pass about to begin uses: the submitted commands gone through from the one being replayed to the first
@@ -955,6 +987,10 @@ uint32_t Replayer::used_ahead(uint32_t all) const {
     SetChannelMasks masks = draw_.masks;
     ProgramId program = draw_.program;
     const nx::gpu::ShaderInfo* fs = fragment_stage(program);
+    uint32_t depth = (writes_depth_stencil() ? kDepthWritten : 0) | (ds.depth_test || ds.stencil_test ? kDepthTested : 0);
+    const auto update_depth = [&] {
+        depth = (detail::writes_depth_stencil(ds, stencil) ? kDepthWritten : 0) | (ds.depth_test || ds.stencil_test ? kDepthTested : 0);
+    };
     bool away = false;  // other targets are set
     bool between = false;  // the first one alone: what is drawn so reads another in place, and the pass goes on
     bool over = false;
@@ -964,11 +1000,19 @@ uint32_t Replayer::used_ahead(uint32_t all) const {
         if (away) over = true;
         else used |= what;
     };
-    const auto drawn = [&] { use(used_targets(fs, masks, ds, stencil, kDepthWritten, kDepthTested)); };
+    const auto drawn = [&] { use(written_targets(masks.masks, fs ? fs->fragment_output_map : 0) | depth); };
     const auto look = [&](const Command& c) {
         std::visit(Overloaded{
-                       [&](const SetDepthStencil& s) { ds = s; },
-                       [&](const SetStencilValues& s) { stencil = s; },
+                       [&](const SetDepthStencil& s) {
+                           if (ds == s) return;
+                           ds = s;
+                           update_depth();
+                       },
+                       [&](const SetStencilValues& s) {
+                           if (stencil_write_faces(stencil) == stencil_write_faces(s)) return;
+                           stencil = s;
+                           update_depth();
+                       },
                        [&](const SetChannelMasks& s) { masks = s; },
                        [&](const BindProgram& b) {
                            if (b.program != program) program = b.program, fs = fragment_stage(program);
@@ -2046,7 +2090,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     if (in_place) {
         p = in_place;  // (into the pass that is open, where nothing of what it leaves alone is written)
     } else {
-        if ((pass_depth_read_ && writes_depth_stencil()) || (pass_kept_ && (pass_kept_ & used_by_draw()))) end_pass();
+        if ((pass_depth_read_ && writes_depth_stencil()) || (pass_kept_ && (pass_kept_ & used_by_draw(*p)))) end_pass();
         prepare_textures(*p, uses, false);
         if (!begin_pass()) return (++stats_[kNoTargets], "NoTargets");
     }
@@ -2141,18 +2185,10 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     }
     dv.depth_test = depth && ds.depth_test;
     dv.depth_write = depth && ds.depth_test && ds.depth_write;
-    dv.depth_compare = compare(ds.depth_func);
+    dv.depth_compare = draw_.depth_stencil_plan.depth_compare;
     dv.bounds_test = VK_FALSE;
     dv.stencil_test = depth && ds.stencil_test;
-    for (int f = 0; f < 2; ++f) {
-        const StencilFace& face = f ? ds.back : ds.front;
-        // (Operations into no bits are none: what a pass that only reads the stencil has to be told.)
-        const bool writes = writes_stencil(face, f ? sb.write_mask : sf.write_mask);
-        dv.stencil_op[f][0] = writes ? stencil_op(face.fail) : VK_STENCIL_OP_KEEP;
-        dv.stencil_op[f][1] = writes ? stencil_op(face.pass) : VK_STENCIL_OP_KEEP;
-        dv.stencil_op[f][2] = writes ? stencil_op(face.depth_fail) : VK_STENCIL_OP_KEEP;
-        dv.stencil_op[f][3] = compare(face.func);
-    }
+    std::memcpy(dv.stencil_op, draw_.depth_stencil_plan.stencil_ops, sizeof dv.stencil_op);
     // NVN enables the offset per polygon mode (bit 0 point, 1 line, 2 fill): the one the polygons are drawn in.
     // Only the fill bit was read, so a line or point mode's offset was never applied (and a fill-only one was).
     const bool has_mode = draw_.polygon.mode == 0 ? gpu_.point_polygons : draw_.polygon.mode == 1 && gpu_.fill_mode_non_solid;

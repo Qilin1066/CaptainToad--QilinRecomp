@@ -217,6 +217,27 @@ int main() {
     check("depth tested against, then written", written, {3, 0, 4, 1, 5});
     same("depth tested against, then written", "passes that don't store it", written.unstored, 0);
 
+    // A mask change by itself can make a stencil-only draw start writing.
+    {
+        constexpr TextureId stencil_target = 0x768;
+        TextureDesc with_stencil = target;
+        with_stencil.nvn_format = 0x35;
+        with_stencil.levels = 1;
+        create_texture(stencil_target, with_stencil);
+        const Command on_stencil = kept.keep(SetRenderTargets{{kA}, stencil_target, {}});
+        SetDepthStencil stencil_test;
+        stencil_test.stencil_test = true;
+        stencil_test.front.pass = stencil_test.back.pass = 3;  // REPLACE
+        SetStencilValues masked;
+        masked.front.write_mask = masked.back.write_mask = 0;
+        const auto read_only = replayed({on_stencil, use_flat, stencil_test, masked, quad, quad, on_b, no_depth, quad});
+        same("stencil writes masked", "passes that don't store depth and stencil", read_only.unstored, 1);
+        const auto writes_stencil = replayed({on_stencil, use_flat, stencil_test, masked, quad, SetStencilValues{}, quad, on_b, no_depth, quad});
+        same("stencil mask starts writing", "passes that don't store depth and stencil", writes_stencil.unstored, 0);
+        same("stencil mask starts writing", "lost writes", writes_stencil.lost_writes, 0);
+        destroy_texture(stencil_target);
+    }
+
     // A target that is drawn into again before the pass that reads it midway is made ready for that one, not for the first.
     const std::vector<Command> read_after_more{on_a, use_flat, quad, on_b, quad, on_a, quad, on_c, quad, use_textured, read_a, quad};
     replayed(read_after_more);

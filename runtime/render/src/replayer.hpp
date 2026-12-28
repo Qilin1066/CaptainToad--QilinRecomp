@@ -259,7 +259,7 @@ enum Stat : uint32_t {
     kFeedbackSlotScansSkipped, kFeedbackMipLookupsSkipped, kProgramLookupsReused, kFeedbackProgramLookupsSkipped,
     kDrawStateChecks, kDrawStateChecksInInsertionOrder, kRepeatedShaderSets, kStencilCommandsMerged,
     kTextureBindingsReused, kSamplerOverrideReads, kSamplerPoolUses, kMixedBarrierEntriesSkipped,
-    kTargetMapLookupsSkipped, kBaseTargetViews, kStatCount
+    kTargetMapLookupsSkipped, kBaseTargetViews, kDepthStencilPlans, kTileProgramLookupsSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -619,6 +619,14 @@ struct DrawState {
     SetBlendColor blend_color;
     SetDepthBias depth_bias;
     SetStencilValues stencil;
+    struct DepthStencilPlan {
+        uint32_t depth_compare = VK_COMPARE_OP_LESS;
+        uint32_t stencil_ops[2][4] = {
+            {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS},
+            {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS},
+        };
+        bool writes = false;
+    } depth_stencil_plan;
     float line_width = 1, point_size = 1;
     SetDepthRange depth_range;
     SetPrimitiveRestart restart;
@@ -763,7 +771,7 @@ private:
     // What a pass does with its targets: a bit for each colour one written, then these two of the depth and stencil.
     static constexpr uint32_t kDepthWritten = 1u << 8, kDepthTested = 1u << 9;
     uint32_t used_ahead(uint32_t all) const;
-    uint32_t used_by_draw() const;
+    uint32_t used_by_draw(const Program& program);
     const nx::gpu::ShaderInfo* fragment_stage(ProgramId id) const;
     // The targets the draw about to begin the pass hides altogether, whatever they held, aren't loaded for it.
     // A draw into the pass's first target alone that samples another of its targets where it draws itself (the game's ground
