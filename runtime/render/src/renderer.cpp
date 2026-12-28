@@ -717,7 +717,8 @@ void Replayer::log_stats(uint64_t presents) {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
         "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
         "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused", "vertex-copies-reused", "index-copies-reused",
-        "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused", "uniform-sets-reused", "scissor-rects-reused", "pass-keys-skipped", "pass-keys-reused", "read-hints-skipped", "read-hint-lookups-reused", "early-hints-skipped", "barrier-entries-skipped", "barrier-merges"};
+        "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused", "uniform-sets-reused", "scissor-rects-reused", "pass-keys-skipped", "pass-keys-reused", "read-hints-skipped", "read-hint-lookups-reused", "early-hints-skipped",
+        "barrier-entries-skipped", "barrier-merges", "held-clear-lookups-skipped"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -2259,22 +2260,27 @@ bool Replayer::hold_clears() {
         if (k < 8) return pass_color_[k].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
         return pass_depth_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || pass_stencil_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
     };
-    const auto image = [&](size_t k) -> GpuImage* {
-        const auto it = textures().find(k == 8 ? targets_.depth : targets_.colors[k]);
-        return it == textures().end() || !it->second.gpu ? nullptr : &it->second.gpu;
-    };
+    std::array<GpuImage*, 9> images{};
     for (size_t k = 0; k < pass_has_.size(); ++k) {
         if (!cleared(k)) continue;
-        const GpuImage* const img = image(k);
-        for (size_t j = 0; j < k; ++j)
-            if (pass_has_[j] && image(j) == img) return false;  // (two slices of one: an image holds one clear)
-        if (!img || img->held.aspects || img->layout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ||
+        const TextureId id = k == 8 ? targets_.depth : targets_.colors[k];
+        const auto it = textures().find(id);
+        if (it == textures().end() || !it->second.gpu) return false;
+        auto& img = it->second.gpu;
+        if (img.held.aspects || img.layout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ||
             pass_extents_[k].width != pass_area_.extent.width || pass_extents_[k].height != pass_area_.extent.height)
             return false;
+        for (size_t j = 0; j < k; ++j) {
+            if (!pass_has_[j]) continue;
+            if (stats_on_) ++stats_[kHeldClearLookupsSkipped];
+            if (targets_.colors[j] == id) return false;  // two slices of one image cannot share a held clear
+        }
+        images[k] = &img;
     }
-    for (size_t k = 0; k < pass_has_.size(); ++k) {
-        if (!cleared(k)) continue;
-        GpuImage::Held& h = image(k)->held;
+    for (size_t k = 0; k < images.size(); ++k) {
+        if (!images[k]) continue;
+        if (stats_on_) ++stats_[kHeldClearLookupsSkipped];
+        GpuImage::Held& h = images[k]->held;
         h.extent = pass_extents_[k];
         if (k < 8) {
             h.aspects = VK_IMAGE_ASPECT_COLOR_BIT, h.view = pass_color_[k].imageView, h.color = pass_color_[k].clearValue;
