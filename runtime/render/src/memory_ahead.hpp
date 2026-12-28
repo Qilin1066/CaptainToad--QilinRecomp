@@ -5,11 +5,11 @@
 // A thread makes them while the textures arrive. What nothing takes is given back (release).
 #pragma once
 
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <thread>
-#include <vector>
 
 #include "memory_pool.hpp"
 #include "qilin/rt/options.hpp"
@@ -38,8 +38,9 @@ public:
 
     // How many chunks for so much: what is over half of one more than the frame's own.
     static size_t chunks_for(VkDeviceSize bytes, VkDeviceSize chunk) {
-        const VkDeviceSize n = (bytes + chunk / 2) / chunk;
-        return n < kMostChunks ? size_t(n) : kMostChunks;
+        const VkDeviceSize whole = bytes / chunk;
+        if (whole >= kMostChunks) return kMostChunks;
+        return size_t(whole) + (bytes % chunk >= chunk - chunk / 2);
     }
 
 private:
@@ -50,7 +51,8 @@ private:
     const VkBufferUsageFlags usage_;
     std::mutex mutex_;
     std::condition_variable wake_, idle_;
-    std::vector<PoolBuffer> ready_;
+    std::array<PoolBuffer, kMostChunks> ready_{};
+    size_t ready_count_ = 0;
     size_t wanted_ = 0;
     VkDeviceSize image_bytes_ = 0;
     bool blocks_ = false;  // blocks for images were made and not released since

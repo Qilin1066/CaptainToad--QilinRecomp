@@ -827,6 +827,9 @@ void test_memory_ahead(qilin::host::Gpu& gpu) {
     constexpr VkDeviceSize kMiB = VkDeviceSize{1} << 20;
     expect(MemoryAhead::chunks_for(3 * kMiB, 8 * kMiB) == 0 && MemoryAhead::chunks_for(20 * kMiB, 8 * kMiB) == 3 &&
                MemoryAhead::chunks_for(1000 * kMiB, 8 * kMiB) == MemoryAhead::kMostChunks, "ahead: how many chunks");
+    expect(MemoryAhead::chunks_for(UINT64_MAX, 8 * kMiB) == MemoryAhead::kMostChunks, "ahead: a saturated byte count caps the request");
+    expect(MemoryAhead::chunks_for(UINT64_MAX, UINT64_MAX) == 1, "ahead: a chunk as large as the byte count is one chunk");
+    expect(MemoryAhead::chunks_for(4, 9) == 0 && MemoryAhead::chunks_for(5, 9) == 1, "ahead: odd chunks round at the halfway point");
     MemoryPool pool(gpu, 16 * kMiB);
     VkImage images[2]{};
     Allocation at[2];
@@ -858,7 +861,10 @@ void test_memory_ahead(qilin::host::Gpu& gpu) {
         expect(!ahead.holds() && pool.counts().allocations <= held, "ahead: the others given back");
         expect(!b || pool.counts().allocations == (shared ? 2u : 1u) + (shared ? 0u : 1u), "ahead: not the one taken");
         pool.destroy(b);
-        ahead.want(6 * kMiB, false);  // (its end meanwhile gives them back too)
+        ahead.want(6 * kMiB, false);  // (its end gives them back too)
+        ahead.wait_idle();
+        if (std::thread::hardware_concurrency() >= 4)
+            expect(ahead.counts().made == 6 && ahead.holds(), "ahead: ready chunks refill after release");
     }
     if (shared) {
         const auto before = pool.counts().blocks;

@@ -12,7 +12,7 @@ MemoryAhead::~MemoryAhead() {
     }
     wake_.notify_one();
     if (thread_.joinable()) thread_.join();
-    for (PoolBuffer& b : ready_) pool_.destroy(b);
+    for (size_t i = 0; i < ready_count_; ++i) pool_.destroy(ready_[i]);
 }
 
 void MemoryAhead::want(VkDeviceSize bytes, bool images) {
@@ -20,12 +20,11 @@ void MemoryAhead::want(VkDeviceSize bytes, bool images) {
     if (off_ || refused_) return;
     wanted_ = chunks_for(bytes, chunk_);
     image_bytes_ = images && wanted_ ? bytes : 0;
-    if (wanted_ <= ready_.size() && !image_bytes_) return;
+    if (wanted_ <= ready_count_ && !image_bytes_) return;
     if (!thread_.joinable()) {
         // With two cores or three the renderer and the game have them all.
         refused_ = std::thread::hardware_concurrency() < 4;
         if (!refused_) try {
-            ready_.reserve(kMostChunks);
             thread_ = std::thread([this] { work(); });
         } catch (const std::exception&) {
             refused_ = true;
@@ -37,35 +36,36 @@ void MemoryAhead::want(VkDeviceSize bytes, bool images) {
 
 bool MemoryAhead::take(PoolBuffer& out) {
     const std::lock_guard lock(mutex_);
-    if (ready_.empty()) return false;
-    out = ready_.back();
-    ready_.pop_back();
+    if (!ready_count_) return false;
+    out = std::exchange(ready_[--ready_count_], {});
     if (wanted_) --wanted_;  // (what it is for is on its way out of the wish too)
     ++counts_.taken;
     return true;
 }
 
 void MemoryAhead::release() {
-    std::vector<PoolBuffer> gone;
+    decltype(ready_) gone;
+    size_t count;
     {
         std::unique_lock lock(mutex_);
         wanted_ = 0, image_bytes_ = 0;
         idle_.wait(lock, [&] { return !busy_; });
-        gone.swap(ready_);
+        gone = std::exchange(ready_, {});
+        count = std::exchange(ready_count_, 0);
         blocks_ = false;
     }
-    for (PoolBuffer& b : gone) pool_.destroy(b);
+    for (size_t i = 0; i < count; ++i) pool_.destroy(gone[i]);
     pool_.drop_empty();
 }
 
 bool MemoryAhead::holds() {
     const std::lock_guard lock(mutex_);
-    return !ready_.empty() || blocks_;
+    return ready_count_ || blocks_;
 }
 
 void MemoryAhead::wait_idle() {
     std::unique_lock lock(mutex_);
-    idle_.wait(lock, [&] { return !busy_ && (refused_ || !thread_.joinable() || (ready_.size() >= wanted_ && !image_bytes_)); });
+    idle_.wait(lock, [&] { return !busy_ && (refused_ || !thread_.joinable() || (ready_count_ >= wanted_ && !image_bytes_)); });
 }
 
 MemoryAhead::Counts MemoryAhead::counts() {
@@ -78,10 +78,10 @@ MemoryAhead::Counts MemoryAhead::counts() {
 void MemoryAhead::work() {
     std::unique_lock lock(mutex_);
     for (;;) {
-        wake_.wait(lock, [&] { return stop_ || ready_.size() < wanted_ || image_bytes_; });
+        wake_.wait(lock, [&] { return stop_ || ready_count_ < wanted_ || image_bytes_; });
         if (stop_) return;
         busy_ = true;
-        if (ready_.size() < wanted_) {
+        if (ready_count_ < wanted_) {
             lock.unlock();
             PoolBuffer b;
             const bool made = pool_.host_buffer(chunk_, usage_, false, b) == VK_SUCCESS && b.mapped;
@@ -90,7 +90,7 @@ void MemoryAhead::work() {
             else
                 pool_.destroy(b);
             lock.lock();
-            if (made) ready_.push_back(b), ++counts_.made;
+            if (made) ready_[ready_count_++] = b, ++counts_.made;
             else wanted_ = 0;  // (no memory just now: the draw asks for it itself, and says so)
         } else {
             const VkDeviceSize bytes = std::exchange(image_bytes_, 0);
