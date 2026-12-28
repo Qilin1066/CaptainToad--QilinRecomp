@@ -53,7 +53,7 @@ void objects_replaced(uint64_t guest, const Object* old, const Object* now) {
             if (it->second.empty()) textures_by_pool().erase(it);
         }
     }
-    if (const auto* t = as<Texture>(now)) textures_by_pool()[t->pool].push_back({guest, t->render, t->offset, t->layout.size});
+    if (const auto* t = as<Texture>(now)) textures_by_pool()[t->pool].push_back({guest, t->render, t->offset, t->layout.used_size});
 }
 
 namespace {
@@ -545,7 +545,7 @@ void announce(uint64_t guest, const Texture& t, bool window) {
     d.width = t.layout.width, d.height = t.layout.height, d.depth = t.layout.depth;
     d.levels = t.layout.levels, d.samples = t.layout.samples;
     d.memory = reinterpret_cast<const uint8_t*>(t.memory);
-    d.storage_size = t.layout.size;
+    d.storage_size = t.backed_size;
     d.stride = t.layout.stride;
     d.block_height_log2 = t.layout.block_height_log2;
     d.render_target = (t.flags & (kTextureFlagDisplay | kTextureFlagCompressible)) != 0;
@@ -611,8 +611,29 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
     t.flags = uint32_t(driver(c, "nvnTextureBuilderGetFlags", {builder}));
     t.pool = driver(c, "nvnTextureBuilderGetMemoryPool", {builder});
     t.offset = driver(c, "nvnTextureBuilderGetMemoryOffset", {builder});
-    t.memory = pool_host(t.pool, t.offset);
-    if (const auto* p = get<MemoryPool>(t.pool)) t.gpu = p->gpu + t.offset;
+    if (t.pool) {
+        std::shared_lock lk(objects_lock());
+        const auto* p = find_pool(t.pool);
+        if (!p || t.offset > p->size || t.layout.used_size > p->size - t.offset) {
+            static std::atomic<unsigned> reported{0};
+            if (reported.fetch_add(1, std::memory_order_relaxed) < 8)
+                log("nvn: texture storage outside pool: pool %llx size %llu, offset %llu, texture bytes %llu (%u x %u x %u, format %x, flags %x)",
+                    static_cast<unsigned long long>(t.pool), static_cast<unsigned long long>(p ? p->size : 0),
+                    static_cast<unsigned long long>(t.offset), static_cast<unsigned long long>(t.layout.used_size),
+                    t.layout.width, t.layout.height, t.layout.depth, t.layout.format, t.flags);
+            c.x[0] = 0;
+            return;
+        }
+        t.gpu = p->gpu + t.offset;
+        uint64_t available = 0;
+        const uint64_t memory = host_of(*p, t.offset, &available);
+        // A reserved virtual texture can exist without all its pages. Only expose
+        // a CPU pointer when the entire image is accessible through that pointer.
+        if (available >= t.layout.used_size) {
+            t.memory = memory;
+            t.backed_size = std::min(available, t.layout.size);
+        }
+    }
     // Its id, which copies of the struct carry too: the same memory with the same shape is the same texture again
     // (the game re-initializes them often, in stack temporaries), so the objects stay bounded.
     // The channels it reads as, where it was built with others than its own (agl does so for formats that hold a grey
@@ -719,9 +740,9 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
             uint64_t(r[2]) + slices > t->layout.depth) return false;
         const uint64_t col = uint64_t(ex) * fb.bytes;
         const uint64_t stride = t->layout.stride;
-        if (col > stride || row > stride - col || col + row > t->layout.size) return false;
+        if (col > stride || row > stride - col || col + row > t->backed_size) return false;
         const uint64_t last_row = (uint64_t(r[2]) + slices - 1) * rows + ey + eh - 1;
-        if (last_row > (t->layout.size - col - row) / stride) return false;
+        if (last_row > (t->backed_size - col - row) / stride) return false;
         for (uint32_t z = 0; z < slices; z++)
             for (uint32_t y = 0; y < eh; y++) {
                 const uint64_t at = ((uint64_t(r[2]) + z) * rows + ey + y) * stride + col;
@@ -744,7 +765,7 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
     d.block_width = fb.width, d.block_height = fb.height, d.bytes_per_element = fb.bytes;
     d.block_height_log2 = t->layout.block_height_log2;
     const gpu::TextureLayout layout = gpu::describe_texture(d);
-    if (level >= layout.levels.size() || layout.tiled_size > t->layout.size) return false;
+    if (level >= layout.levels.size() || layout.tiled_size > t->backed_size) return false;
     const gpu::LevelLayout& l = layout.levels[level];
     const gpu::Box box{uint32_t(r[0]) / fb.width, uint32_t(r[1]) / fb.height, is3d ? uint32_t(r[2]) : 0, ew, eh,
                        is3d ? uint32_t(r[5]) : 1};

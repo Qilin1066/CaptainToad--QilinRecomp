@@ -448,6 +448,7 @@ void test_texture_storage_bounds() {
     builder.height = UINT32_MAX - 1024;
     builder.levels = 1;
     builder.depth = 2;
+    builder.width = 64;
     builder.stride = UINT32_MAX;
     check(call("nvnTextureBuilderGetStorageSize", {at(builder)}) == 0,
           "textures: reject pitch-linear storage whose slice chain overflows");
@@ -472,6 +473,58 @@ void test_texture_storage_bounds() {
     builder.target = 4;
     check(call("nvnTextureBuilderGetStorageSize", {at(builder)}) == 0,
           "textures: array layers cannot extend the mip chain");
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+}
+
+void test_texture_pool_bounds() {
+    Pool pool(1 << 16);
+    TextureBuilder builder;
+    builder.pool = at(pool.object);
+    for (const uint32_t stride : {0u, 512u}) {
+        builder.stride = stride;
+        const uint64_t storage = call("nvnTextureBuilderGetStorageSize", {at(builder)});
+        const uint64_t last_row_padding = stride ? stride - 64 * 4 : 0;
+        const uint64_t used = storage - last_row_padding;
+        builder.offset = pool.size - used;
+        Opaque exact{}, too_short{}, past_end{};
+        check(call("nvnTextureInitialize", {at(exact), at(builder)}) == 1,
+              "textures: the last texels can end exactly at the pool boundary, without trailing row padding");
+        const auto* initialized = nx::nvn::get<nx::nvn::Texture>(nx::nvn::object_id(at(exact)));
+        check(initialized && initialized->backed_size == used,
+              "textures: expose only the bytes the pool really backs");
+        const size_t registered = g_made.size();
+        ++builder.offset;
+        check(call("nvnTextureInitialize", {at(too_short), at(builder)}) == 0 && g_made.size() == registered,
+              "textures: reject storage that runs beyond a pool by one byte");
+        builder.offset = pool.size;
+        check(call("nvnTextureInitialize", {at(past_end), at(builder)}) == 0 && g_made.size() == registered,
+              "textures: do not register an image pointing at the pool's end");
+    }
+    struct Mapping {
+        uint64_t pool, physical, offset, size, storage_class;
+    };
+    std::array<Opaque, 2> address_spaces{};
+    for (const bool adjacent : {false, true}) {
+        Opaque& virtual_pool = address_spaces[adjacent];
+        PoolBuilder reservation{0, pool.size, 0};
+        check(call("nvnMemoryPoolInitialize", {at(virtual_pool), at(reservation)}) == 1, "textures: reserve a virtual pool");
+        builder.pool = at(virtual_pool);
+        builder.offset = 0;
+        builder.stride = 0;
+        const uint64_t half = call("nvnTextureBuilderGetStorageSize", {at(builder)}) / 2;
+        std::array<Mapping, 2> mappings{{{at(pool.object), 0, 0, half, 0},
+                                        {at(pool.object), adjacent ? half : 2 * half, half, half, 0}}};
+        check(call("nvnMemoryPoolMapVirtual", {at(virtual_pool), mappings.size(), at(mappings)}) == 1,
+              "textures: map the virtual pool in two parts");
+        Opaque texture{};
+        check(call("nvnTextureInitialize", {at(texture), at(builder)}) == 1,
+              "textures: a virtual texture can be registered without linear host backing");
+        const auto* initialized = nx::nvn::get<nx::nvn::Texture>(nx::nvn::object_id(at(texture)));
+        const uint64_t expected = adjacent ? reinterpret_cast<uint64_t>(pool.memory.get()) : 0;
+        check(initialized && initialized->memory == expected,
+              "textures: only consecutive host mappings can supply a CPU pointer");
+        call("nvnMemoryPoolFinalize", {at(virtual_pool)});
+    }
     call("nvnMemoryPoolFinalize", {at(pool.object)});
 }
 
@@ -691,6 +744,7 @@ int main() {
     test_samplers();
     test_textures();
     test_texture_storage_bounds();
+    test_texture_pool_bounds();
     test_lists();
     test_counters();
     test_vertex_layouts();

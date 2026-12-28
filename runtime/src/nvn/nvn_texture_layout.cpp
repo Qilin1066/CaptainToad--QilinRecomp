@@ -103,7 +103,11 @@ TextureLayout texture_layout(CPU& c, uint64_t builder) {
     if (l.levels > static_cast<uint32_t>(std::bit_width(largest))) return {};
     const FormatBlock f = format_block(l.format);
     if (l.stride) {  // linear (pitch)
+        const uint64_t row_bytes = div_up(l.width, f.width) * f.bytes;
+        if (row_bytes > l.stride) return {};
         l.size = storage_product({l.stride, div_up(l.height, f.height), l.depth});
+        if (!l.size) return {};
+        l.used_size = l.size - l.stride + row_bytes;
         l.alignment = 0x100;
         return l;
     }
@@ -128,7 +132,7 @@ TextureLayout texture_layout(CPU& c, uint64_t builder) {
                 "the rule's used",
                 1u << (uint32_t(packaged_layout) & 7), rows0, block_height_gobs(rows0));
     }
-    uint64_t layer = 0;
+    uint64_t layer = 0, volume = 0;
     for (uint32_t level = 0; level < l.levels; level++) {
         const uint64_t cols = div_up(std::max(1u, l.width >> level), f.width);
         const uint32_t rows = static_cast<uint32_t>(div_up(std::max(1u, l.height >> level), f.height));
@@ -137,10 +141,18 @@ TextureLayout texture_layout(CPU& c, uint64_t builder) {
         const uint64_t level_size = storage_product({row_bytes, div_up(rows, tall) * tall});
         if (!level_size || level_size > UINT64_MAX - layer) return {};
         layer += level_size;
+        if (l.target == 2 && l.samples == 1) {
+            const uint64_t slices = storage_product({level_size, std::max(1u, l.depth >> level)});
+            if (!slices || slices > UINT64_MAX - volume) return {};
+            volume += slices;
+        }
     }
     const uint64_t block = 512ull * bh0;  // 64 bytes x 8 rows x the block height
     l.block_height_log2 = uint32_t(std::countr_zero(bh0));
-    l.size = storage_product({div_up(layer, block), block, l.depth, l.samples});
+    const uint64_t layer_stride = storage_product({div_up(layer, block), block});
+    l.size = storage_product({layer_stride, l.depth, l.samples});
+    if (!l.size) return {};
+    l.used_size = l.samples > 1 ? l.size : volume ? volume : l.size - layer_stride + layer;
     l.alignment = block;
     return l;
 }
