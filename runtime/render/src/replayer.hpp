@@ -273,7 +273,8 @@ enum Stat : uint32_t {
     kTextureDescriptorPlansUsed, kTexelPlansReused, kTextureHandleRangesUsed, kUniformTextureHandlesRead,
     kShaderConstantCopiesReused, kGeneratedUniformBytesSkipped, kStorageLocationsUsed, kReadOnlyStorageCopiesReused,
     kWriteBackIndexHits, kPendingWriteScansSkipped, kGuestCopyEntriesSkipped, kGuestCopySlotsClearedDirectly,
-    kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kReadHintRangesReused, kTargetLocationsReused, kStatCount
+    kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kReadHintRangesReused, kTargetLocationsReused,
+    kFixedFeedbackLodsUsed, kMipFeedbackViewsReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -457,11 +458,18 @@ struct SamplerEntry {
     static bool honors_override(const SamplerDesc& d) {
         return (d.min_filter == 3 || d.min_filter == 5) && d.mag_filter == 1 && d.compare_mode != 1;
     }
+    static int8_t fixed_feedback_lod(const SamplerDesc& d) {
+        const float lod = d.min_lod;
+        if (d.min_filter < 2 || !(lod >= 0.0f && lod < 32.0f) || lod != d.max_lod) return -1;
+        const auto level = static_cast<int8_t>(lod);
+        return lod == float(level) ? level : int8_t{-1};
+    }
     SamplerDesc desc;
     VkSampler made = VK_NULL_HANDLE;
     uint64_t stamp = 0;
     float override_used = 1.0f;
     bool can_override = honors_override(desc);
+    int8_t feedback_lod = fixed_feedback_lod(desc);
 };
 
 // Remember the vector object, whose address survives map rehashes and vector growth.
@@ -1219,6 +1227,13 @@ private:
     };
     // One of several levels, and the sampler reaches another one: those stay readable while one is drawn into.
     std::optional<MipFeedback> other_levels(const TexUse& u, const Program& p, uint32_t slot);
+    VkImageView mip_feedback_view(const MipFeedback& mip, uint32_t sampler_type);
+    struct MipFeedbackView {
+        PoolEntry::ImageView image_view;
+        TextureView view;
+    };
+    // Feedback narrows the registered pool view. These borrowed handles are valid only for the original image serial.
+    std::array<MipFeedbackView, 8> mip_feedback_views_{};
     uint32_t split_targets_ = 0;  // colour slots whose other mips are sampled by the draw
     struct SplitMip {
         VkImage image = VK_NULL_HANDLE;

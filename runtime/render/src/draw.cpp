@@ -1086,16 +1086,34 @@ std::optional<Replayer::MipFeedback> Replayer::other_levels(const TexUse& u, con
     if (stats_on_) ++stats_[kFeedbackSlotScansSkipped];
     const uint32_t drawn = targets_.views[slot].level;
     // One level, whatever the shader asks for.
-    const SamplerDesc& s = u.sampler->desc;
-    if (s.min_filter < 2 || !(s.min_lod >= 0) || s.min_lod != s.max_lod || s.min_lod != std::floor(s.min_lod) || s.min_lod >= 32) return std::nullopt;
+    const int8_t lod = u.sampler->feedback_lod;
+    if (lod < 0) return std::nullopt;
+    if (stats_on_) ++stats_[kFixedFeedbackLodsUsed];
     const uint32_t there = u.view.levels ? std::min(u.view.levels, img.levels - std::min(u.view.base_level, img.levels)) : img.levels - std::min(u.view.base_level, img.levels);
-    if (uint32_t(s.min_lod) >= there || drawn >= img.levels) return std::nullopt;
-    const uint32_t read = u.view.base_level + uint32_t(s.min_lod);
+    if (uint32_t(lod) >= there || drawn >= img.levels) return std::nullopt;
+    const uint32_t read = u.view.base_level + uint32_t(lod);
     if (read == drawn) return std::nullopt;
     TextureView v = u.view;
     if (read < drawn && v.base_level < drawn) v.levels = std::min(there, drawn - v.base_level);
     else if (read > drawn && v.base_level <= drawn) v.base_level = read, v.levels = 1;  // (a level beyond the last is the last)
     return MipFeedback{*t, v, slot};
+}
+
+VkImageView Replayer::mip_feedback_view(const MipFeedback& mip, uint32_t sampler_type) {
+    const uint64_t image = mip.texture.gpu.serial;
+    const TextureView& view = mip.view;
+    const uint64_t levels = (uint64_t(view.base_level) << 32) | view.levels;
+    auto& entry = mip_feedback_views_[mixed(image, levels) % mip_feedback_views_.size()];
+    const TextureView& previous = entry.view;
+    if (entry.image_view.made && entry.image_view.matches(image, sampler_type) &&
+        previous.nvn_format == view.nvn_format && previous.base_level == view.base_level && previous.levels == view.levels &&
+        previous.base_layer == view.base_layer && previous.layers == view.layers && std::ranges::equal(previous.swizzle, view.swizzle)) {
+        if (stats_on_) ++stats_[kMipFeedbackViewsReused];
+        return entry.image_view.made;
+    }
+    const VkImageView handle = sample_view(mip.texture, view, sampler_type, false);
+    if (handle) entry = {{image, handle, sampler_type & PoolEntry::ImageView::kShapeBits}, view};
+    return handle;
 }
 
 namespace {
@@ -1424,10 +1442,8 @@ void Replayer::prepare_textures(const Program& program, std::vector<TexUse>& use
             end_pass();
             if (stats_on_) ++stats_[kFeedbackProgramLookupsSkipped];
             if (const auto mip = attachment >= 0 ? other_levels(u, program, uint32_t(attachment)) : std::nullopt) {
-                TexUse of_level = u;
-                of_level.entry = nullptr, of_level.view = mip->view;
                 if (stats_on_) ++stats_[kFeedbackMipLookupsSkipped];
-                if (const VkImageView handle = sample_view(mip->texture, of_level)) {
+                if (const VkImageView handle = mip_feedback_view(*mip, u.sampler_type)) {
                     mip->texture.note_gpu_read(presents_seen_ + 1);
                     if (stats_on_) ++stats_[kFeedbackSlotScansSkipped];
                     split_targets_ |= 1u << mip->slot;

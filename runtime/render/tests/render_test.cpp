@@ -3142,11 +3142,13 @@ int main() {
         const uint32_t split_before = driver.split_mip_transitions;
         const uint32_t mixed_before = driver.mixed_mip_batches, overlap_before = driver.overlapping_mip_batches;
         watch_driver(true);
-        run(with_setup({SetRenderTargets{{first_mips, second_mips, kWindow}, 0, {}}, SetViewport{0, 0, 16, 16},
+        const auto fixed_feedback = with_setup({
+                        SetRenderTargets{{first_mips, second_mips, kWindow}, 0, {}}, SetViewport{0, 0, 16, 16},
                         BindProgram{both_mips}, SetTexturePool{3}, SetSamplerPool{3},
                         BindTexture{nx::gpu::Stage::fragment, 0, 1 | 1u << 20},
                         BindTexture{nx::gpu::Stage::fragment, 1, 2 | 1u << 20},
-                        Draw{7, 24, 4, 0, 1}}));
+                        Draw{7, 24, 4, 0, 1}});
+        run(fixed_feedback);
         finish();
         watch_driver(false);
         expect(driver.split_mip_transitions - split_before == 4,
@@ -3154,6 +3156,24 @@ int main() {
         expect(driver.mixed_mip_batches > mixed_before && driver.overlapping_mip_batches == overlap_before,
                "a whole-image barrier shares a batch with disjoint mip transitions");
         expect(feedback_copy_calls == 0, "two disjoint feedback mips can be sampled without any image copy");
+
+        watch_driver(true);
+        const uint32_t fixed_before = driver.split_mip_transitions;
+        SamplerDesc fractional = lod_one;
+        fractional.min_lod = fractional.max_lod = 1.5f;
+        register_sampler(3, 1, fractional);
+        run(fixed_feedback);
+        finish();
+        expect(driver.split_mip_transitions == fixed_before && feedback_copy_calls > 0,
+               "replacing the sampler with a fractional LOD uses a copy");
+        register_sampler(3, 1, lod_one);
+        feedback_copy_calls = 0;
+        run(fixed_feedback);
+        finish();
+        watch_driver(false);
+        // The preceding draw left both targets in attachment layout, so only the split's return transitions count.
+        expect(driver.split_mip_transitions == fixed_before + 2 && feedback_copy_calls == 0,
+               "restoring an integer LOD restores both split mip views");
 
         const auto masked_feedback = with_setup({
             SetRenderTargets{{first_mips}, 0, {}}, SetViewport{0, 0, 16, 16}, BindProgram{kTextured},
