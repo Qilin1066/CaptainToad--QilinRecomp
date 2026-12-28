@@ -11,6 +11,7 @@
 #include <iterator>
 #include <mutex>
 #include <random>
+#include <semaphore>
 #include <string>
 #include <thread>
 #include <vector>
@@ -319,6 +320,44 @@ void reading() {
     fs::remove_all(root, ec);
 }
 
+void packed_check_queue() {
+    const fs::path root = fs::temp_directory_path() / ("toad_read_ahead_queue_" + std::to_string(std::random_device{}()));
+    put(root / "Repeated.szs", packed_text("good"));
+    put(root / "Cut.szs", {'Y', 'a', 'z', '0'});
+    std::binary_semaphore entered(0), resume(0);
+    std::atomic<bool> warned{false};
+    nx::ReadAhead::Uses uses;
+    uses.order = root / "loading-order.txt";
+    uses.log = [](const std::string&) {};
+    uses.damaged = [&](const fs::path& file, const char*) { warned = file.filename() == "Cut.szs"; };
+    uses.find = [&](std::string_view name) -> std::optional<fs::path> {
+        if (name == "rom:Block.szs") {
+            entered.release();
+            resume.acquire();
+            return std::nullopt;
+        }
+        return root / qilin::native_path(name.substr(4));
+    };
+    {
+        const std::unique_ptr<nx::ReadAhead> game(nx::ReadAhead::start(uses));
+        check(game != nullptr, "packed check queue: worker starts");
+        if (game) {
+            game->opened("rom:Block.szs");
+            const bool blocked = entered.try_acquire_for(2s);
+            check(blocked, "packed check queue: worker entered the first lookup");
+            if (blocked) {
+                for (int i = 0; i < 4096; ++i) game->opened("rom:Repeated.szs");
+                game->opened("rom:Cut.szs");
+            }
+            resume.release();
+            check(comes_true([&] { return game->counts().idle; }) && game->counts().checked == 2 && warned,
+                  "duplicate opens leave room to detect a different damaged packed file");
+        }
+    }
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
 // The course after the one played is read while the game reads nothing, and only with memory to spare for it.
 void next_course() {
     const fs::path root = fs::temp_directory_path() / ("toad_read_ahead_next_" + std::to_string(std::random_device{}()));
@@ -426,6 +465,7 @@ int main() {
     packed_files();
     order();
     reading();
+    packed_check_queue();
     courses();
     next_course();
     if (failures) return 1;

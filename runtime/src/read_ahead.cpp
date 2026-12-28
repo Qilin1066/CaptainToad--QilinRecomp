@@ -50,7 +50,11 @@ struct ReadAhead::Work {
     std::deque<std::string> wanted;  // to read, in the order the game will ask
     std::deque<std::string> course;  // course data to look for names in
     std::deque<std::string> to_check;  // opened by the game without having been read here
-    std::unordered_map<std::string, Clock::time_point> met;  // read here or opened by the game, and when
+    struct RecentFile {
+        Clock::time_point when;
+        bool check_pending = false;
+    };
+    std::unordered_map<std::string, RecentFile> met;  // read here or opened by the game, and when
     std::unordered_set<std::string> fetched, checked;
     std::string here;   // the course begun last, until the one after it is looked for
     std::string title;  // the session's first: the title's own
@@ -76,7 +80,7 @@ struct ReadAhead::Work {
     // (lock held)
     bool lately(const std::string& name) const {
         const auto at = met.find(name);
-        return at != met.end() && now() - at->second < kStillThere;
+        return at != met.end() && now() - at->second.when < kStillThere;
     }
 
     // The next piece of a file. On a very slow drive (a network far away, a worn card) small ones: the game's own reads
@@ -215,7 +219,7 @@ struct ReadAhead::Work {
         }
         const std::lock_guard hold(lock);
         if (size < whole) return ++counts.begun, true;  // (the rest is still to be read when it is asked for)
-        met[name] = now();
+        met[name].when = now();
         fetched.insert(name);
         ++counts.spare;
         return true;
@@ -303,7 +307,7 @@ struct ReadAhead::Work {
                 const std::string name = std::move(wanted.front());
                 wanted.pop_front();
                 if (lately(name)) continue;  // (the game was faster, or it is still in memory)
-                met[name] = now();
+                met[name].when = now();
                 fetched.insert(name);
                 ++counts.files;
                 hold.unlock();
@@ -322,10 +326,12 @@ struct ReadAhead::Work {
             if (!to_check.empty()) {  // (at once: the game may stop over it any moment, and the log should say why)
                 const std::string name = std::move(to_check.front());
                 to_check.pop_front();
-                if (checked.contains(name)) continue;
-                hold.unlock();
-                take(name, false);
-                hold.lock();
+                if (!checked.contains(name)) {
+                    hold.unlock();
+                    take(name, false);
+                    hold.lock();
+                }
+                met.at(name).check_pending = false;
                 continue;
             }
             if (order.settle(now()) && !order.going_on()) {
@@ -418,9 +424,13 @@ void ReadAhead::opened(const std::string& name) try {
     Work& w = *work_;
     const std::lock_guard hold(w.lock);
     const auto now = w.now();
-    w.met[name] = w.last_opened = now;
+    auto& recent = w.met[name];
+    recent.when = w.last_opened = now;
     if (w.fetched.erase(name)) ++w.counts.used;
-    if (is_packed(name) && !w.checked.contains(name) && w.to_check.size() < 4096) w.to_check.push_back(name);
+    if (!recent.check_pending && w.to_check.size() < 4096 && is_packed(name) && !w.checked.contains(name)) {
+        w.to_check.push_back(name);
+        recent.check_pending = true;
+    }
     const bool begins = w.order.opened(name, now);
     if (begins) {
         w.wanted.clear();
