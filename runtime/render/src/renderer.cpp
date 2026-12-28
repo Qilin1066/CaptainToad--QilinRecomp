@@ -900,6 +900,7 @@ void Replayer::keep_state(const SubmitWork& s) {
 }
 
 void Replayer::pump(bool may_hold, uint64_t through) {
+    memory_ahead_->check_device();
     pump_may_hold_ = may_hold;
     reap_finished();
     store_->tick();

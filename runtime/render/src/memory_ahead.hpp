@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -30,6 +31,7 @@ public:
 
     // `bytes` of texels handed over and not drawn yet. `images`: room for as many images too.
     void want(VkDeviceSize bytes, bool images);
+    void check_device() const;  // renderer thread: report a loss from the worker
     bool take(PoolBuffer& out);  // a chunk made ahead, its pages there; false: none
     void release();              // all that nothing took, given back
     bool holds();                // is there something to release?
@@ -58,6 +60,7 @@ private:
     bool blocks_ = false;  // blocks for images were made and not released since
     const bool off_ = !qilin::rt::env_switch("TOAD_MEMORY_AHEAD", true);
     bool busy_ = false, stop_ = false, refused_ = false;
+    std::atomic<const char*> device_lost_{nullptr};
     Counts counts_;
     std::thread thread_;
 };

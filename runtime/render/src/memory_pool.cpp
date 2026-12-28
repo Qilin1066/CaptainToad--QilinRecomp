@@ -119,9 +119,9 @@ VkDeviceSize MemoryPool::next_block(uint32_t type, bool linear, VkDeviceSize siz
     return block;
 }
 
-uint64_t MemoryPool::reserve_images(VkDeviceSize bytes, VkDeviceSize least_heap) try {
-    uint64_t made = 0;
-    for (; made < 2; ++made) {
+MemoryPool::ImageReservation MemoryPool::reserve_images(VkDeviceSize bytes, VkDeviceSize least_heap) {
+    ImageReservation result;
+    for (; result.blocks < 2; ++result.blocks) try {
         uint32_t type;
         VkDeviceSize size;
         {
@@ -138,7 +138,11 @@ uint64_t MemoryPool::reserve_images(VkDeviceSize bytes, VkDeviceSize least_heap)
         // (The driver takes several ms: without the lock, or a picture would wait for a block it may not need.)
         auto block = std::make_unique<Block>(type, false, size);
         void* mapped = nullptr;
-        if (raw_allocate(size, type, VK_NULL_HANDLE, VK_NULL_HANDLE, block->memory, mapped) != VK_SUCCESS) break;
+        const VkResult allocated = raw_allocate(size, type, VK_NULL_HANDLE, VK_NULL_HANDLE, block->memory, mapped);
+        if (allocated != VK_SUCCESS) {
+            result.device_lost = allocated == VK_ERROR_DEVICE_LOST;
+            break;
+        }
         block->mapped = static_cast<uint8_t*>(mapped);
         const VkDeviceMemory memory = block->memory;
         const std::lock_guard lock(mutex_);
@@ -151,10 +155,10 @@ uint64_t MemoryPool::reserve_images(VkDeviceSize bytes, VkDeviceSize least_heap)
             break;
         }
         hold(size);
+    } catch (const std::bad_alloc&) {
+        break;
     }
-    return made;
-} catch (const std::bad_alloc&) {
-    return 0;
+    return result;
 }
 
 void MemoryPool::drop_empty() {

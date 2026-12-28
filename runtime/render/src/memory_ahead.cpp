@@ -17,7 +17,7 @@ MemoryAhead::~MemoryAhead() {
 
 void MemoryAhead::want(VkDeviceSize bytes, bool images) {
     const std::lock_guard lock(mutex_);
-    if (off_ || refused_) return;
+    if (off_ || refused_ || device_lost_.load(std::memory_order_relaxed)) return;
     wanted_ = chunks_for(bytes, chunk_);
     image_bytes_ = images && wanted_ ? bytes : 0;
     if (wanted_ <= ready_count_ && !image_bytes_) return;
@@ -34,8 +34,14 @@ void MemoryAhead::want(VkDeviceSize bytes, bool images) {
     wake_.notify_one();
 }
 
+void MemoryAhead::check_device() const {
+    if (const char* operation = device_lost_.load(std::memory_order_relaxed))
+        qilin::host::check(VK_ERROR_DEVICE_LOST, operation);
+}
+
 bool MemoryAhead::take(PoolBuffer& out) {
     const std::lock_guard lock(mutex_);
+    check_device();
     if (!ready_count_) return false;
     out = std::exchange(ready_[--ready_count_], {});
     if (wanted_) --wanted_;  // (what it is for is on its way out of the wish too)
@@ -81,10 +87,12 @@ void MemoryAhead::work() {
         wake_.wait(lock, [&] { return stop_ || ready_count_ < wanted_ || image_bytes_; });
         if (stop_) return;
         busy_ = true;
+        const char* lost = nullptr;
         if (ready_count_ < wanted_) {
             lock.unlock();
             PoolBuffer b;
-            const bool made = pool_.host_buffer(chunk_, usage_, false, b) == VK_SUCCESS && b.mapped;
+            const VkResult result = pool_.host_buffer(chunk_, usage_, false, b);
+            const bool made = result == VK_SUCCESS && b.mapped;
             if (made)
                 for (VkDeviceSize at = 0; at < chunk_; at += 4096) static_cast<volatile uint8_t*>(b.mapped)[at] = 0;
             else
@@ -92,13 +100,20 @@ void MemoryAhead::work() {
             lock.lock();
             if (made) ready_[ready_count_++] = b, ++counts_.made;
             else wanted_ = 0;  // (no memory just now: the draw asks for it itself, and says so)
+            if (result == VK_ERROR_DEVICE_LOST) lost = "prepare upload memory";
         } else {
             const VkDeviceSize bytes = std::exchange(image_bytes_, 0);
             lock.unlock();
-            const uint64_t made = pool_.reserve_images(bytes);
+            const auto reserved = pool_.reserve_images(bytes);
             lock.lock();
-            counts_.image_blocks += made;
-            blocks_ = blocks_ || made;
+            counts_.image_blocks += reserved.blocks;
+            blocks_ = blocks_ || reserved.blocks;
+            if (reserved.device_lost) lost = "prepare image memory";
+        }
+        if (lost) {
+            wanted_ = 0;
+            image_bytes_ = 0;
+            device_lost_.store(lost, std::memory_order_relaxed);
         }
         busy_ = false;
         idle_.notify_all();

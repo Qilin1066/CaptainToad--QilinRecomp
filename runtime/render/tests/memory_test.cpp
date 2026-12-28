@@ -376,6 +376,40 @@ void test_pool_device_loss(qilin::host::Gpu& gpu) {
     pool.destroy(buffer);
 }
 
+void test_memory_ahead_device_loss(qilin::host::Gpu& gpu) {
+    if (std::thread::hardware_concurrency() < 4) return;
+    constexpr VkDeviceSize chunk = VkDeviceSize{1} << 20;
+    MemoryPool pool(gpu, 4 * chunk);
+    MemoryAhead ahead(pool, chunk, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    static PFN_vkBindBufferMemory real_bind = nullptr;
+    static unsigned binds = 0;
+    binds = 0;
+    real_bind = std::exchange(vkBindBufferMemory, +[](VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
+                                                    VkDeviceSize offset) -> VkResult {
+        if (++binds == 2) return VK_ERROR_DEVICE_LOST;
+        return real_bind(device, buffer, memory, offset);
+    });
+    ahead.want(3 * chunk, true);
+    ahead.wait_idle();
+    ahead.want(3 * chunk, true);
+    ahead.wait_idle();
+    vkBindBufferMemory = real_bind;
+    expect(binds == 2 && ahead.counts().made == 1, "ahead: no more uploads are prepared after device loss");
+    bool reported = false;
+    PoolBuffer forbidden;
+    const bool was_throwing = qilin::host::throw_lost(true);
+    try {
+        ahead.take(forbidden);
+    } catch (const qilin::host::DeviceLost& error) {
+        reported = error.result == VK_ERROR_DEVICE_LOST && std::string_view(error.call) == "prepare upload memory";
+    }
+    qilin::host::throw_lost(was_throwing);
+    expect(reported && !forbidden, "ahead: the drawing thread sees the loss before using a prepared upload");
+    pool.destroy(forbidden);
+    ahead.release();
+    expect(pool.counts().allocations == 0, "ahead: prepared uploads are released after device loss");
+}
+
 void test_pool(qilin::host::Gpu& gpu) {
     constexpr VkDeviceSize kBlock = VkDeviceSize{4} << 20;
     std::vector<Placed> placed;
@@ -840,7 +874,7 @@ void test_memory_ahead(qilin::host::Gpu& gpu) {
         ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         return vkCreateImage(gpu.device, &ici, nullptr, &images[k]) == VK_SUCCESS && pool.bind_image(images[k], ici.usage, at[k]) == VK_SUCCESS;
     };
-    expect(pool.reserve_images(8 * kMiB, 1) == 0, "ahead: no block before it is known where images go");
+    expect(pool.reserve_images(8 * kMiB, 1).blocks == 0, "ahead: no block before it is known where images go");
     expect(image(0), "ahead: an image");
     const bool shared = at[0].block != Allocation::kDedicated;
     {
@@ -868,13 +902,26 @@ void test_memory_ahead(qilin::host::Gpu& gpu) {
     }
     if (shared) {
         const auto before = pool.counts().blocks;
-        const uint64_t made = pool.reserve_images(6 * kMiB, 1);
+        const uint64_t made = pool.reserve_images(6 * kMiB, 1).blocks;
         expect(made >= 1 && pool.counts().blocks == before + made, "ahead: room for images made");
-        expect(pool.reserve_images(6 * kMiB, 1) == 0, "ahead: there is room: none made");
-        expect(pool.reserve_images(1000 * kMiB, UINT64_MAX) == 0, "ahead: none on a small heap");
+        expect(pool.reserve_images(6 * kMiB, 1).blocks == 0, "ahead: there is room: none made");
+        expect(pool.reserve_images(1000 * kMiB, UINT64_MAX).blocks == 0, "ahead: none on a small heap");
         expect(image(1) && pool.counts().blocks == before + made, "ahead: the next image needs no block of its own");
         pool.drop_empty();
         expect(pool.counts().blocks < before + made || made == 1, "ahead: empty blocks given back");
+        static PFN_vkAllocateMemory real_allocate = nullptr;
+        static unsigned allocations = 0;
+        allocations = 0;
+        real_allocate = std::exchange(vkAllocateMemory, +[](VkDevice device, const VkMemoryAllocateInfo* info,
+                                                           const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) -> VkResult {
+            if (++allocations == 2) return VK_ERROR_DEVICE_LOST;
+            return real_allocate(device, info, callbacks, memory);
+        });
+        const auto before_loss = pool.counts().blocks;
+        const auto interrupted = pool.reserve_images(UINT64_MAX, 1);
+        vkAllocateMemory = real_allocate;
+        expect(interrupted.device_lost && interrupted.blocks == 1 && pool.counts().blocks == before_loss + 1,
+               "ahead: image reservation returns both the finished block and the loss");
     }
     for (int k = 0; k < 2; ++k) {
         if (images[k]) vkDestroyImage(gpu.device, images[k], nullptr);
@@ -948,6 +995,7 @@ int main() {
     test_texture_ahead(dev.gpu);
     test_pool(dev.gpu);
     test_pool_device_loss(dev.gpu);
+    test_memory_ahead_device_loss(dev.gpu);
     test_card_memory(&dev.gpu);
     test_memory_ahead(dev.gpu);
     test_drawn_into(dev.gpu);

@@ -104,7 +104,11 @@ public:
     // Blocks made ahead until images of `bytes` in all find room, two at most at a time; how many were made. (Of the memory
     // type images were last put in: none before the first. Not on a card, or a phone, of little memory.)
     static constexpr VkDeviceSize kReserveHeap = VkDeviceSize{3} << 30;
-    uint64_t reserve_images(VkDeviceSize bytes, VkDeviceSize least_heap = kReserveHeap);
+    struct ImageReservation {
+        uint64_t blocks = 0;
+        bool device_lost = false;
+    };
+    ImageReservation reserve_images(VkDeviceSize bytes, VkDeviceSize least_heap = kReserveHeap);
     void drop_empty();  // empty blocks, but for the one of its type and kind
 
     struct Counts {
