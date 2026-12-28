@@ -197,7 +197,7 @@ uint64_t host_of(const MemoryPool& p, uint64_t offset, uint64_t* available) {
     const uint64_t in = offset - it->first;
     if (in >= it->second.size) return 0;
     const MemoryPool* physical = find_pool(it->second.physical);
-    if (!physical || !physical->memory || physical->gpu != it->second.physical_gpu) return 0;
+    if (!physical || !physical->memory || physical->lifetime != it->second.physical_lifetime) return 0;
     const uint64_t at = it->second.physical_offset + in;
     if (at >= physical->size) return 0;
     if (available) {
@@ -205,7 +205,7 @@ uint64_t host_of(const MemoryPool& p, uint64_t offset, uint64_t* available) {
         for (auto next = std::next(it); next != p.mappings.end(); ++next) {
             const auto& adjacent = next->second;
             if (next->first != offset + length || adjacent.physical != it->second.physical ||
-                adjacent.physical_gpu != physical->gpu || adjacent.physical_offset != at + length) break;
+                adjacent.physical_lifetime != physical->lifetime || adjacent.physical_offset != at + length) break;
             length += adjacent.size;
         }
         *available = std::min(length, physical->size - at);
@@ -405,13 +405,14 @@ void MemoryPoolMapVirtual(CPU& c) {
         const uint64_t start = ld<uint64_t>(r + 16), size = ld<uint64_t>(r + 24);
         if (start > v->size || size > v->size - start) return;
         if (!size) continue;
-        uint64_t gpu = 0;
+        uint64_t lifetime = 0;
         if (physical) {
             const auto* backing = find_pool(physical);
             if (!backing || !backing->memory || offset > backing->size || size > backing->size - offset) return;
-            gpu = backing->gpu;
+            // Both the guest pool address and its GPU address can be reused.
+            lifetime = backing->lifetime;
         }
-        updates.emplace_back(start, MemoryPool::Mapping{physical, gpu, offset, size});
+        updates.emplace_back(start, MemoryPool::Mapping{physical, lifetime, offset, size});
     }
     for (const auto& [start, mapping] : updates) replace_mapping(*v, start, mapping);
     c.x[0] = 1;

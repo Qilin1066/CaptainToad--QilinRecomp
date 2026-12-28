@@ -462,6 +462,46 @@ void test_buffer_backing_lifetime() {
     call("nvnMemoryPoolFinalize", {at(pool.object)});
 }
 
+void test_virtual_pool_recycled_backing() {
+    using nx::nvn::GpuAddresses;
+    constexpr uint64_t page = GpuAddresses::kAlign, bytes = 3 * page, limit = uint64_t{1} << 40;
+    Pool physical(bytes);
+    Opaque virtual_pool{}, reservation{};
+    PoolBuilder virtual_storage{0, bytes, 0x200};
+    check(call("nvnMemoryPoolInitialize", {at(virtual_pool), at(virtual_storage)}) == 1,
+          "virtual backing: reserve a GPU range");
+    const uint64_t virtual_gpu = call("nvnMemoryPoolGetBufferAddress", {at(virtual_pool)});
+    // Reserve the remaining GPU address space without allocating host memory. The next physical
+    // pool must recycle the freed address, even though the original virtual mappings still exist.
+    PoolBuilder tail{0, limit - virtual_gpu - bytes - 2 * GpuAddresses::kGap, 0x200};
+    check(call("nvnMemoryPoolInitialize", {at(reservation), at(tail)}) == 1,
+          "virtual backing: reserve the address space above the two test pools");
+    const auto map_page = [&](uint64_t offset) {
+        const std::array<uint64_t, 5> request{at(physical.object), offset, offset, page, 0};
+        return call("nvnMemoryPoolMapVirtual", {at(virtual_pool), 1, at(request)}) == 1;
+    };
+    check(map_page(0) && map_page(page) && map_page(2 * page), "virtual backing: map three adjacent pages");
+    uint64_t available = 0;
+    check(nx::nvn::gpu_host(virtual_gpu, &available) && available == bytes,
+          "virtual backing: coalesce mappings of the same live physical pool");
+    const uint64_t original_gpu = physical.gpu();
+    call("nvnMemoryPoolFinalize", {at(physical.object)});
+    std::vector<uint8_t> replacement(bytes);
+    const uint64_t new_memory = reinterpret_cast<uint64_t>(replacement.data());
+    PoolBuilder new_storage{new_memory, bytes, 0};
+    check(call("nvnMemoryPoolInitialize", {at(physical.object), at(new_storage)}) == 1 && physical.gpu() == original_gpu,
+          "virtual backing: reuse the physical pool object and its GPU address");
+    check(nx::nvn::gpu_host(virtual_gpu, &available) == 0 && available == 0,
+          "virtual backing: recycled addresses cannot revive the old mapping");
+    check(map_page(0) && nx::nvn::gpu_host(virtual_gpu, &available) == new_memory && available == page,
+          "virtual backing: a refreshed page cannot extend into stale adjacent pages");
+    check(map_page(page) && nx::nvn::gpu_host(virtual_gpu, &available) == new_memory && available == 2 * page,
+          "virtual backing: adjacent refreshed pages can coalesce again");
+    call("nvnMemoryPoolFinalize", {at(reservation)});
+    call("nvnMemoryPoolFinalize", {at(virtual_pool)});
+    call("nvnMemoryPoolFinalize", {at(physical.object)});
+}
+
 void test_buffer_pool_storage() {
     Pool pool(4096);
     BufferBuilder builder{at(pool.object), 4096 - 64, 64};
@@ -988,6 +1028,7 @@ void test_state_left_out() {
 }  // namespace
 
 int main() {
+    test_virtual_pool_recycled_backing();
     test_state_left_out();
     test_addresses();
     test_address_range();
