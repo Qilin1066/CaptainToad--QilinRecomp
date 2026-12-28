@@ -35,13 +35,18 @@ bool valid(const Surface& s) { return s.width && s.height && s.depth && s.bytes_
 // One GOB (or its top-left `rows` x `bytes` part) between the tiled GOB and linear rows `pitch` apart.
 template <bool kToLinear>
 void copy_gob(uint8_t* gob, uint8_t* lin, uint64_t pitch, uint32_t rows, uint32_t bytes) {
+    const uint32_t pieces = bytes / 16;
+    const uint32_t tail = bytes % 16;
     for (uint32_t y = 0; y < rows; y++) {
         uint8_t* g = gob + row_start(y);
         uint8_t* l = lin + y * pitch;
-        for (uint32_t p = 0; p < 4 && p * 16 < bytes; p++) {
-            const uint32_t n = std::min<uint32_t>(16, bytes - p * 16);
-            if constexpr (kToLinear) std::memcpy(l + p * 16, g + kPiece[p], n);
-            else std::memcpy(g + kPiece[p], l + p * 16, n);
+        for (uint32_t p = 0; p < pieces; ++p) {
+            if constexpr (kToLinear) std::memcpy(l + p * 16, g + kPiece[p], 16);
+            else std::memcpy(g + kPiece[p], l + p * 16, 16);
+        }
+        if (tail) {
+            if constexpr (kToLinear) std::memcpy(l + pieces * 16, g + kPiece[pieces], tail);
+            else std::memcpy(g + kPiece[pieces], l + pieces * 16, tail);
         }
     }
 }
@@ -333,6 +338,15 @@ bool deswizzle_texture(const TextureLayout& layout, std::span<const uint8_t> til
             linear_end > layout.linear_size) return false;
     }
     for (const LevelLayout& l : layout.levels) {
+        constexpr uint64_t kWorthSharing = 1u << 20;  // (less is done before another thread is awake)
+        if (!share || l.linear_layer_size * layout.layers < kWorthSharing) {
+            const uint8_t* layer_input = tiled.data() + l.tiled_offset;
+            uint8_t* layer_output = linear.data() + l.linear_offset;
+            for (uint32_t layer = 0; layer < layout.layers; ++layer)
+                walk<true>(const_cast<uint8_t*>(layer_input + layer * layout.tiled_layer_stride),
+                           layer_output + layer * l.linear_layer_size, l.surface);
+            continue;
+        }
         // Every layer's rows of GOBs, counted through.
         const uint64_t gob_rows = div_up(l.surface.height, kGobHeight);
         const auto rows = [&](uint64_t first, uint64_t last) {
@@ -344,9 +358,7 @@ bool deswizzle_texture(const TextureLayout& layout, std::span<const uint8_t> til
                 first += end - row;
             }
         };
-        constexpr uint64_t kWorthSharing = 1u << 20;  // (less is done before another thread is awake)
-        if (share && l.linear_layer_size * layout.layers >= kWorthSharing) share(gob_rows * layout.layers, rows);
-        else rows(0, gob_rows * layout.layers);
+        share(gob_rows * layout.layers, rows);
     }
     return true;
 }
