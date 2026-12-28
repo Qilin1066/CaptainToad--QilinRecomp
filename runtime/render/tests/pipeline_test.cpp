@@ -455,6 +455,12 @@ struct Offscreen {
         v.scissor = {{0, 0}, {kW, kH / 2}};  // the top half only
         commands.push_back(dyn.apply(cmd, v));  // one
         vkCmdDraw(cmd, 6, 1, 12, 0);
+        v.reference[0] = 1, v.reference[1] = 2;
+        commands.push_back(dyn.apply(cmd, v));  // different faces need two calls
+        v.reference[0] = 2;
+        commands.push_back(dyn.apply(cmd, v));  // only the front changed
+        v.reference[0] = v.reference[1] = 3;
+        commands.push_back(dyn.apply(cmd, v));  // both changed to the same value
         vkCmdEndRendering(cmd);
         qilin::host::transition(cmd, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -608,8 +614,8 @@ void test_store(const std::filesystem::path& folder) {
         const VkPipeline whole = plain.graphics(*t, key, waiting, retired);
         expect(whole && !waiting && plain.graphics(*t, key, waiting, retired) == whole, "store: a whole pipeline, once");
         const auto reference = off.draw(*t, whole, dyn, commands);
-        expect(commands == std::vector<uint32_t>({DynamicStates::kCommands, 0, 1}),
-               "dynamic delta: the full set, then nothing, then the one change");
+        expect(commands == std::vector<uint32_t>({DynamicStates::kCommands - 4, 0, 1, 2, 1, 1}),
+               "dynamic delta: merge equal stencil faces while preserving separate changes");
         const uint8_t* px = reference.data();
         expect(px[0] > 200 && px[1] < 10 && px[(kW - 1) * 4 + 1] > 150, "store: the quads drawn");
         expect(plain.save_now(), "store: save the first key to a Unicode path");
@@ -903,8 +909,8 @@ void test_store(const std::filesystem::path& folder) {
         vkCreateGraphicsPipelines = create_graphics;
         expect(alpha_dynamic_entries.load() == 1, "dynamic: a complete pipeline lists alpha-to-coverage once");
         const auto px_a = off.draw(*dt, one, dyn, commands, &full_a);
-        expect(commands == std::vector<uint32_t>({caps.commands(), 0, 1}),
-               "dynamic delta: the full set with the device's states, then nothing, then the one change");
+        expect(commands == std::vector<uint32_t>({caps.commands() - 4, 0, 1, 2, 1, 1}),
+               "dynamic delta: stencil merging also works with optional device states");
         const auto px_b = off.draw(*dt, dyn_store.graphics(*dt, canonical(full_b, caps), waiting, retired), dyn,
                                    commands, &full_b);
         expect(px_a == ref_a && px_b == ref_b && ref_a != ref_b,

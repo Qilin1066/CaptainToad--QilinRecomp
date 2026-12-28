@@ -93,9 +93,9 @@ public:
     // Records what differs from the last call's values (all of it after invalidate()). Returns the commands recorded.
     // `key`: a number of the caller's for the values from color_count on, never given to others (0: none): the same one
     // again and they aren't compared.
-    uint32_t apply(VkCommandBuffer cmd, const DynamicValues& v, uint64_t key = 0);
-    uint32_t commands() const { return caps_.commands(); }  // a full set
-    static constexpr uint32_t kCommands = 24;               // a full set of Vulkan 1.3's
+    uint32_t apply(VkCommandBuffer cmd, const DynamicValues& v, uint64_t key = 0, uint64_t* stencil_merges = nullptr);
+    uint32_t commands() const { return caps_.commands(); }  // a full, unmerged set
+    static constexpr uint32_t kCommands = 24;               // maximum Vulkan 1.3 commands for a full set
 
 private:
     DynamicCaps caps_;

@@ -257,7 +257,7 @@ enum Stat : uint32_t {
     kPassKeysReused, kReadHintsSkipped, kReadHintLookupsReused, kEarlyHintsSkipped, kBarrierEntriesSkipped, kBarrierMerges,
     kHeldClearLookupsSkipped, kAttachmentWriteLookupsSkipped, kDepthClearLookupsSkipped, kHeldClearListsReused,
     kFeedbackSlotScansSkipped, kFeedbackMipLookupsSkipped, kProgramLookupsReused, kFeedbackProgramLookupsSkipped,
-    kDrawStateChecks, kDrawStateChecksInInsertionOrder, kRepeatedShaderSets, kStatCount
+    kDrawStateChecks, kDrawStateChecksInInsertionOrder, kRepeatedShaderSets, kStencilCommandsMerged, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------

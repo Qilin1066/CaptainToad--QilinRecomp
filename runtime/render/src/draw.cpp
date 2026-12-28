@@ -2090,8 +2090,9 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     // The constant in the console's depth steps, where its 24-bit depth is a float attachment here too
     // (depth_bias_units; forced UNORM steps where the device has VK_EXT_depth_bias_control).
     const bool float_depth = depth && (pass_formats_[8] == VK_FORMAT_D32_SFLOAT || pass_formats_[8] == VK_FORMAT_D32_SFLOAT_S8_UINT);
-    const uint32_t guest_bits = depth ? unorm_depth_bits(pass_nvn_[8]) : 0;
-    const DepthBiasUnits bias = depth_bias_units(draw_.depth_bias.units, guest_bits, float_depth, dyn_.caps().bias_unorm);
+    const uint32_t guest_bits = float_depth ? unorm_depth_bits(pass_nvn_[8]) : 0;
+    const DepthBiasUnits bias = guest_bits ? depth_bias_units(draw_.depth_bias.units, guest_bits, true, dyn_.caps().bias_unorm)
+                                          : DepthBiasUnits{draw_.depth_bias.units};
     if (float_depth && guest_bits && !dyn_.caps().bias_unorm && !bias_fallback_told_ && draw_.depth_bias.units != 0) {
         bias_fallback_told_ = true;
         qilin::host::note("render: the depth buffer is a float one here and the device has no "
@@ -2138,7 +2139,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     const uint32_t largest_index = !indices || index_type >= 2 ? UINT32_MAX : index_type == 1 ? 0xFFFFu : 0xFFu;
     const bool restart = draw_.restart.enable && is_strip(vt) && draw_.restart.index <= largest_index;
     dv.restart = restart;
-    const uint32_t recorded = dyn_.apply(cmd, dv, found->id);
+    const uint32_t recorded = dyn_.apply(cmd, dv, found->id, stats_on_ ? &stats_[kStencilCommandsMerged] : nullptr);
     store_->count_dynamic(recorded, dyn_.commands() - recorded);
 
     // Vertex buffers: those that changed, neighbours in one call.
