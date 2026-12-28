@@ -37,9 +37,18 @@ def spirv_words(path, name, validator=None, target=None):
     magic, _, _, bound, reserved = struct.unpack_from("<5I", data)
     if magic != 0x07230203 or not bound or reserved:
         raise ValueError(f"{name}: invalid SPIR-V header")
+    words = struct.unpack(f"<{len(data) // 4}I", data)
+    at = 5
+    if at == len(words):
+        raise ValueError(f"{name}: missing SPIR-V instructions")
+    while at < len(words):
+        count = words[at] >> 16
+        if not count or count > len(words) - at:
+            raise ValueError(f"{name}: invalid SPIR-V instruction at word {at}")
+        at += count
     if validator:
         run_tool([validator, "--target-env", target, path], f"validation of {name}")
-    return struct.unpack(f"<{len(data) // 4}I", data)
+    return words
 
 
 def word_lines(words):

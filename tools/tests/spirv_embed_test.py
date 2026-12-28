@@ -44,7 +44,12 @@ class ShaderEmbeds(unittest.TestCase):
             mode = source.read_text(encoding="utf-8")
             if mode == "error":
                 return subprocess.CompletedProcess(command, 1, "invalid expression in this shader")
-            destination.write_bytes(HEADER if mode == "normal" else b"corrupt")
+            destination.write_bytes({
+                "normal": HEADER,
+                "header-only": HEADER[:-4],
+                "zero-length-instruction": HEADER + struct.pack("<I", 0),
+                "truncated-instruction": HEADER + struct.pack("<I", 2 << 16 | 17),
+            }.get(mode, b"corrupt"))
         elif command[0] == "translator":
             Path(command[-1]).write_bytes(Path(command[-2]).read_bytes())
         elif command[0] == "bad-validator":
@@ -102,6 +107,20 @@ class ShaderEmbeds(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate generated array"):
             post_generator.compile_all("compiler", self.sources, include, "fixture")
         self.assertEqual(include.read_bytes(), old)
+
+    def test_word_aligned_truncation_preserves_includes_without_validator(self):
+        good = self.source("one.comp")
+        previous = self.folder / "one_spv.inc"
+        previous.write_bytes(b"previous")
+        for mode, expected in (("header-only", "missing SPIR-V instructions"),
+                               ("zero-length-instruction", "invalid SPIR-V instruction at word 6"),
+                               ("truncated-instruction", "invalid SPIR-V instruction at word 6")):
+            with self.subTest(mode=mode):
+                bad = self.source(f"{mode}.comp", mode)
+                with self.assertRaisesRegex(ValueError, expected):
+                    gen_spirv.generate("compiler", [good, bad], self.folder)
+                self.assertEqual(previous.read_bytes(), b"previous")
+                self.assertFalse((self.folder / f"{mode}_spv.inc").exists())
 
     def test_alpha_transform(self):
         self.source("alpha_test.vert")
