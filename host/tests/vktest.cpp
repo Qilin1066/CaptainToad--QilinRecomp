@@ -545,6 +545,14 @@ int main() {
             std::puts("vktest: the CRT look leaves the player's colours out");
             ++failures;
         }
+        d.set_picture(own);
+        d.present_again();
+        const auto restored = d.read_back();
+        const size_t middle = (18 * 64 + 32) * 4;
+        if (restored.size() <= middle + 2 || restored[middle] != 200 || restored[middle + 1] != 90 || restored[middle + 2] != 40) {
+            std::puts("vktest: resetting colours should update the picture without uploading it again");
+            ++failures;
+        }
     }
     // SMAA (from Billy Hatcher's test): a staircase edge (white where x > y) shown pixel for pixel.
     // Without it every pixel is black or white; with it the steps are blended and the flat areas are untouched.

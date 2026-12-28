@@ -342,6 +342,7 @@ struct Display::Impl {
 
     Options options;
     Picture picture;
+    Colours colours;  // computed from the normalized picture settings
     SDL_Window* window = nullptr;
     Gpu gpu;
     Post post;  // SMAA and FSR 1 before the look
@@ -813,7 +814,7 @@ struct Display::Impl {
         if (format == pipeline_format) return;
         destroy_pipelines();
         pipeline_format = format;
-        look_pipeline(picture.look == Look::crt, colours_of(picture).own);
+        look_pipeline(picture.look == Look::crt, colours.own);
     }
 
     VkPipeline look_pipeline(bool crt_enabled, bool own_colours, bool encode = false) {
@@ -1264,7 +1265,6 @@ struct Display::Impl {
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &whole);
         const bool crt_enabled = picture.look == Look::crt;
-        const Colours colours = colours_of(picture);
         encode = encode && !crt_enabled;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, look_pipeline(crt_enabled, colours.own, encode));
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
@@ -3167,6 +3167,7 @@ void Display::set_picture(const Picture& p) {
     impl_->picture.contrast = within(p.contrast, 0.5f, 1.5f, 1);
     impl_->picture.saturation = within(p.saturation, 0, 2, 1);
     impl_->picture.gamma = within(p.gamma, 0.5f, 2, 1);
+    impl_->colours = colours_of(impl_->picture);
 #if !defined(QILIN_IOS)
     if (refresh_policy_changed && fullscreen()) set_fullscreen(true);
 #endif
