@@ -486,7 +486,7 @@ void Replayer::make_room(bool all) {
     for (auto& [memory, k] : kept_.buffers) {
         // (Two presents ago: the count moves on while the frame that is being presented is still open.)
         if (!k.buffer.buffer || k.used + 2 > presents_seen_) continue;
-        set_cache_.forget(k.buffer.buffer);
+        set_cache_.forget(k.buffer.buffer, VK_OBJECT_TYPE_BUFFER);
         kept_.bytes -= k.buffer.size;
         --kept_.count;
         memory_->destroy(k.buffer);
@@ -495,11 +495,12 @@ void Replayer::make_room(bool all) {
     for (Frame& f : frames_) {
         if (&f == cur_) continue;  // (being recorded: its spares are small beside the rest)
         for (std::vector<PoolBuffer>* spare : {&f.staging_spare, &f.big_spare}) {
-            for (PoolBuffer& b : *spare) set_cache_.forget(b.buffer), memory_->destroy(b);
+            for (PoolBuffer& b : *spare) set_cache_.forget(b.buffer, VK_OBJECT_TYPE_BUFFER), memory_->destroy(b);
             spare->clear();
         }
         // The upload chunks a course's loading made: up to eleven of 8 MiB, of which a frame in play needs one.
-        for (; f.chunks.size() > 1; f.chunks.pop_back()) set_cache_.forget(f.chunks.back().buffer), memory_->destroy(f.chunks.back());
+        for (; f.chunks.size() > 1; f.chunks.pop_back())
+            set_cache_.forget(f.chunks.back().buffer, VK_OBJECT_TYPE_BUFFER), memory_->destroy(f.chunks.back());
     }
 }
 
@@ -763,17 +764,17 @@ void Replayer::reap(Frame& f) {
     f.retired_pipelines.clear();
     for (Program& p : f.retired_programs) destroy_program_objects(p);
     f.retired_programs.clear();
-    for (PoolBuffer& b : f.big_spare) set_cache_.forget(b.buffer), memory_->destroy(b);
+    for (PoolBuffer& b : f.big_spare) set_cache_.forget(b.buffer, VK_OBJECT_TYPE_BUFFER), memory_->destroy(b);
     f.big_spare = std::move(f.big);
     f.big.clear();
-    for (PoolBuffer& b : f.retired_buffers) set_cache_.forget(b.buffer), memory_->destroy(b);
+    for (PoolBuffer& b : f.retired_buffers) set_cache_.forget(b.buffer, VK_OBJECT_TYPE_BUFFER), memory_->destroy(b);
     f.retired_buffers.clear();
     for (VkSampler sm : f.retired_samplers) destroy_sampler(sm);
     f.retired_samplers.clear();
     // The upload chunks a spike made go once the slot's recent uses have needed fewer (bounded.hpp).
     const size_t used_chunks = std::min(f.chunks.size(), f.chunk + (f.chunk_used ? 1 : 0));
     for (const size_t keep = f.chunk_trim.keep(used_chunks, f.chunks.size()); f.chunks.size() > keep;) {
-        set_cache_.forget(f.chunks.back().buffer);
+        set_cache_.forget(f.chunks.back().buffer, VK_OBJECT_TYPE_BUFFER);
         memory_->destroy(f.chunks.back());
         f.chunks.pop_back();
     }
@@ -1296,8 +1297,16 @@ void Replayer::destroy_image(GpuImage& img) {
         vkDestroyImageView(gpu_.device, img.shown_view, nullptr);
     }
     if (img.image && last_shown_.image == img.image) last_shown_ = {};
-    for (auto& [key, v] : img.views) set_cache_.forget(v), vkDestroyImageView(gpu_.device, v, nullptr);
-    if (img.view) vkDestroyImageView(gpu_.device, img.view, nullptr);
+    for (auto& [key, v] : img.views) {
+        set_cache_.forget(v, VK_OBJECT_TYPE_IMAGE_VIEW);
+        vkDestroyImageView(gpu_.device, v, nullptr);
+    }
+    if (img.view) {
+        // A local read can put the attachment's base view in a kept set.
+        if (tiles_ && gpu_.local_read && (img.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+            set_cache_.forget(img.view, VK_OBJECT_TYPE_IMAGE_VIEW);
+        vkDestroyImageView(gpu_.device, img.view, nullptr);
+    }
     if (img.image) vkDestroyImage(gpu_.device, img.image, nullptr);
     memory_->free(img.memory);
     img = {};

@@ -584,11 +584,11 @@ struct SetCache {
     // Views, samplers and buffers destroyed since the last look: the sets that name one go before the next is looked up
     // (a handle can come again for another object), the rest stay. The GPU is done with what is destroyed, and so with
     // those sets: they are written anew for others of their layout.
-    std::vector<uint64_t> gone;
+    std::vector<std::pair<uint64_t, VkObjectType>> gone;
     std::unordered_map<VkDescriptorSetLayout, std::vector<VkDescriptorSet>> spare;
     template <class Handle>
-    void forget(Handle handle) {
-        if (handle) gone.push_back(std::bit_cast<uint64_t>(handle));
+    void forget(Handle handle, VkObjectType type) {
+        if (handle) gone.emplace_back(std::bit_cast<uint64_t>(handle), type);
     }
     void sweep();
 };

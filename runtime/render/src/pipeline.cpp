@@ -230,7 +230,7 @@ void Replayer::draw_progress(GpuImage& img) {
 void Replayer::destroy_sampler(VkSampler s) {
     custom_border_samplers_.erase(s);
     vkDestroySampler(gpu_.device, s, nullptr);
-    set_cache_.forget(s);
+    set_cache_.forget(s, VK_OBJECT_TYPE_SAMPLER);
 }
 
 VkSampler Replayer::sampler(const SamplerDesc& d, float forced) {

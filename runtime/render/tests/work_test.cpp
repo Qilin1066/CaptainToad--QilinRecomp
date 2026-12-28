@@ -326,6 +326,7 @@ struct RendererWorkTest {
                 check_writes(renderer, buffer.buffer);
                 check_texture_slots(renderer);
                 check_guest_image_trim(renderer);
+                check_descriptor_retirement(renderer);
             }
             renderer.memory_->destroy(buffer);
         }
@@ -534,6 +535,48 @@ struct RendererWorkTest {
             renderer.destroy_image(guest[id].gpu);
             guest.erase(id);
         }
+    }
+
+    static void check_descriptor_retirement(Replayer& renderer) {
+        SetCache types;
+        constexpr uint64_t handle = 0x12345678;
+        types.entries[1].bindings.push_back({0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 0, handle});
+        types.entries[2].bindings.push_back({0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 0, handle});
+        types.entries[3].bindings.push_back({0, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 0, handle, 9});
+        types.entries[4].bindings.push_back({0, 0, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 0, 0, handle});
+        types.forget(handle, VK_OBJECT_TYPE_IMAGE_VIEW);
+        types.sweep();
+        same("descriptor view retirement", "the matching image view is removed", types.entries.contains(4), false);
+        same("descriptor view retirement", "same-numbered objects of other types survive",
+             types.entries.contains(1) && types.entries.contains(2) && types.entries.contains(3), true);
+        types.forget(handle, VK_OBJECT_TYPE_BUFFER_VIEW);
+        types.sweep();
+        same("descriptor view retirement", "the matching texel view is removed", types.entries.contains(2), false);
+        same("descriptor view retirement", "retiring a texel view preserves a buffer and sampler with the same number",
+             types.entries.contains(1) && types.entries.contains(3), true);
+
+        auto& cache = renderer.set_cache_;
+        cache.sweep();
+        auto image = renderer.make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, 16, 16, 1, 1, 1, true);
+        const VkImageView view = image.view;
+        same("descriptor view retirement", "the color attachment has a base view", view != VK_NULL_HANDLE, true);
+        if (!view) {
+            renderer.destroy_image(image);
+            return;
+        }
+        uint64_t key = UINT64_MAX;
+        while (cache.entries.contains(key)) --key;
+        cache.entries[key].bindings.push_back({0, 0, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 0, 0, std::bit_cast<uint64_t>(view)});
+        // Exercise the lifetime of a local-read descriptor even on a device
+        // that cannot draw with the extension. No commands use this entry.
+        const bool local_read = std::exchange(renderer.gpu_.local_read, true);
+        const bool tiles = std::exchange(renderer.tiles_, true);
+        renderer.destroy_image(image);
+        renderer.gpu_.local_read = local_read;
+        renderer.tiles_ = tiles;
+        cache.sweep();
+        same("descriptor view retirement", "retiring a base attachment view invalidates its kept descriptor",
+             cache.entries.contains(key), false);
     }
 };
 

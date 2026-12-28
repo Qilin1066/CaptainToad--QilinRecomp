@@ -780,13 +780,24 @@ void Replayer::append_pool(std::vector<VkDescriptorPool>& pools, uint32_t sets, 
 void SetCache::sweep() {
     if (gone.empty()) return;
     std::ranges::sort(gone);
-    const auto is_gone = [&](uint64_t handle) { return handle && std::ranges::binary_search(gone, handle); };
+    const auto is_gone = [&](uint64_t handle, VkObjectType type) {
+        return handle && std::ranges::binary_search(gone, std::pair{handle, type});
+    };
     std::erase_if(entries, [&](const auto& item) {
         const Entry& e = item.second;
         const bool named = std::ranges::any_of(e.bindings, [&](const ResourceBinding& b) {
-            const bool image = b.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || b.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
-                               b.type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-            return is_gone(b.a) || (image && is_gone(b.b));
+            switch (b.type) {
+                case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                    return is_gone(b.a, VK_OBJECT_TYPE_SAMPLER) || is_gone(b.b, VK_OBJECT_TYPE_IMAGE_VIEW);
+                case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+                    return is_gone(b.b, VK_OBJECT_TYPE_IMAGE_VIEW);
+                case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+                case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+                    return is_gone(b.a, VK_OBJECT_TYPE_BUFFER_VIEW);
+                default:
+                    return is_gone(b.a, VK_OBJECT_TYPE_BUFFER);
+            }
         });
         if (named && e.set) spare[e.layout].push_back(e.set);
         return named;
