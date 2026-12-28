@@ -2356,15 +2356,27 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     }
     if (indices && convert == Convert::none && isize != 1 && (!restart || draw_.restart.index == all_ones)) {
         const uint64_t bytes = uint64_t(count) * isize;
-        Slice& slice = cur_->guest_indices;
-        if (cur_->guest_indices_epoch != copies_epoch_ || slice.source != indices || slice.size < bytes) {
-            slice = copy_guest(indices, bytes);
-            cur_->guest_indices_epoch = copies_epoch_;
+        auto& uploads = cur_->guest_indices;
+        auto& epoch = cur_->guest_indices_epoch;
+        if (epoch != copies_epoch_) uploads = {}, epoch = copies_epoch_;
+        const auto matches = [&](const Slice& slice) { return slice.source == indices && slice.size >= bytes; };
+        const Slice* slice = &uploads[0];
+        bool reused = matches(*slice);
+        if (!reused && matches(uploads[1])) {
+            slice = &uploads[1];
+            reused = true;
+            if (stats_on_) ++stats_[kPreviousIndexUploadsReused];
+        }
+        if (!reused) {
+            const Slice next = copy_guest(indices, bytes);
+            uploads[1] = epoch == copies_epoch_ ? uploads[0] : Slice{};
+            uploads[0] = next;
+            epoch = copies_epoch_;
         } else {
             if (recorder_) [[unlikely]] reads_guest(indices, bytes);
             ++stats_[kIndexCopiesReused];
         }
-        bind_indices(slice, isize == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        bind_indices(*slice, isize == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
         if (left_out(0, isize)) return "put off";
         start_draw();
         vkCmdDrawIndexed(cmd, count, instances, 0, base_vertex, first_instance);
@@ -2405,8 +2417,8 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         return "drawn";
     }
     if (recorder_ && indices) [[unlikely]] reads_guest(indices, uint64_t(count) * isize);
-    // Eight-bit source indices, including a translated restart marker, always fit in UINT16.
-    const bool compact = indices && isize == 1;
+    // Preserve a real 0xffff vertex when the game uses a different 16-bit restart marker.
+    const bool compact = indices && (isize == 1 || (isize == 2 && (!restart || draw_.restart.index == all_ones)));
     const uint32_t converted_size = compact ? sizeof(uint16_t) : sizeof(uint32_t);
     const Slice sl = upload_memory(converted * converted_size, converted_size);
     const auto index = [&](uint32_t k) -> uint32_t {

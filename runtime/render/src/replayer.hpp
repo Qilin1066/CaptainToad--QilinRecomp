@@ -260,7 +260,7 @@ enum Stat : uint32_t {
     kDrawStateChecks, kDrawStateChecksInInsertionOrder, kRepeatedShaderSets, kStencilCommandsMerged,
     kTextureBindingsReused, kSamplerOverrideReads, kSamplerPoolUses, kMixedBarrierEntriesSkipped,
     kTargetMapLookupsSkipped, kBaseTargetViews, kDepthStencilPlans, kTileProgramLookupsSkipped,
-    kViewportsReused, kPolygonPlans, kPaddedVertexUploadsReused, kCompactIndexBytesSaved, kStatCount
+    kViewportsReused, kPolygonPlans, kPaddedVertexUploadsReused, kCompactIndexBytesSaved, kPreviousIndexUploadsReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -537,7 +537,7 @@ struct Frame {
     std::array<BoundBuffer, 17> vertex_buffers{};  // 0..15 the streams, 16 the zero buffer
     BoundBuffer index_buffer;                      // (stride: the VkIndexType + 1)
     Slice quad_indices;                            // immutable sequential quad indices for this command buffer
-    Slice guest_indices;                           // last direct index upload, while its guest copy is current
+    std::array<Slice, 2> guest_indices{};           // last two lookups, while their guest copies are current
     uint64_t guest_indices_epoch = 0;
     struct PaddedVertices {
         std::array<uint8_t, 256> prefix{};  // a CPU-readable snapshot, even when the upload is write-combined

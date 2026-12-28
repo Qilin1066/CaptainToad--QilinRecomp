@@ -1127,6 +1127,38 @@ int main() {
     }
 
     const uint8_t strip_indices[] = {0, 1, 3, 2, 127, 4, 5, 7, 6};
+    const uint16_t indexed_quad[] = {4, 5, 6, 7};
+    test_u16_index_binds.clear();
+    vkCmdBindIndexBuffer = capture_u16_index_binds;
+    run(with_setup({
+        ClearColor{0, {0, 0, 0, 1}, 0xF},
+        DrawIndexed{7, 1, sizeof indexed_quad, reinterpret_cast<const uint8_t*>(indexed_quad), 0, 4, 0, 1},
+    }));
+    present(kWindow);
+    finish();
+    vkCmdBindIndexBuffer = bind_test_index_buffer;
+    expect(test_u16_index_binds.size() == 1 && is(display.read_back(), kW - 5, 5, 0, 255, 0),
+           "draw: a 16-bit indexed quad stays 16-bit after conversion");
+
+    uint16_t alternating_a[] = {0, 1, 2, 0, 2, 3};
+    const uint16_t alternating_b[] = {4, 5, 6, 4, 6, 7};
+    const uint16_t alternate_update[] = {8, 9, 10, 8, 10, 11};
+    const auto* const update_bytes = reinterpret_cast<const uint8_t*>(alternate_update);
+    const DrawIndexed draw_a{4, 1, sizeof alternating_a, reinterpret_cast<const uint8_t*>(alternating_a), 0, 6, 0, 1};
+    const DrawIndexed draw_b{4, 1, sizeof alternating_b, reinterpret_cast<const uint8_t*>(alternating_b), 0, 6, 0, 1};
+    run(with_setup({
+        ClearColor{0, {0, 0, 0, 1}, 0xF}, draw_a, draw_b, draw_a,
+        UpdateUniformBuffer{reinterpret_cast<uint8_t*>(alternating_a), std::vector<uint8_t>(update_bytes, update_bytes + sizeof alternate_update)},
+        draw_a,
+    }));
+    present(kWindow);
+    finish();
+    {
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 255, 0, 0) && is(img, kW - 5, 5, 0, 255, 0) && is(img, kW - 5, kH - 5, 0, 0, 255),
+               "draw: alternating index uploads are refreshed after a guest write to one of them");
+    }
+
     run(with_setup({
         ClearColor{0, {0, 0, 0, 1}, 0xF}, SetPrimitiveRestart{true, 127},
         DrawIndexed{5, 0, sizeof strip_indices, strip_indices, 0, uint32_t(sizeof strip_indices), 0, 1},
