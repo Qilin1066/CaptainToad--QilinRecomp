@@ -122,6 +122,7 @@ void Replayer::make_program(Program& p) {
     p.texture_uses.clear();
     p.sampled_images = false;
     for (auto& places : p.uniform_places) places.clear();
+    p.uniform_inputs = {};
     if (p.set_kinds[0] == SetKind::offsets) p.uniform_places[0].push_back({0, 0, Program::kSupport});
     const auto reach_of = [&](Stage stage, const nx::gpu::UniformBuffer& u) {
         const auto& all = t->reach[std::min<size_t>(size_t(stage), 5)];
@@ -135,6 +136,11 @@ void Replayer::make_program(Program& p) {
             const uint32_t reach = reach_of(info.stage, u);
             if (p.set_kinds[u.set] == SetKind::offsets) {
                 p.uniform_places[u.set].push_back({u.binding, u.slot, k, reach});
+                // The generated storage and texture banks follow bindings. Constants only
+                // follow guest copies. An application uniform depends on both.
+                if (u.slot == 0 || u.slot == 2) p.uniform_inputs[u.set] |= Program::kUniformBindings;
+                else if (u.slot == 1) p.uniform_inputs[u.set] |= Program::kUniformCopies;
+                else if (u.slot < 21) p.uniform_inputs[u.set] |= Program::kUniformCopies | Program::kUniformBindings;
             } else {
                 // A shared descriptor may be used farther into the buffer by another stage.
                 const auto& set = t->sets[u.set];

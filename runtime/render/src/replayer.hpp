@@ -301,6 +301,8 @@ struct Program {
     };
     static constexpr size_t kSupport = ~size_t{0};
     std::array<std::vector<UniformPlace>, 4> uniform_places;
+    enum UniformInput : uint8_t { kUniformCopies = 1, kUniformBindings = 2 };
+    std::array<uint8_t, 4> uniform_inputs{};
     struct BufferPlace {
         size_t stage;
         uint32_t set, binding, slot, reach;

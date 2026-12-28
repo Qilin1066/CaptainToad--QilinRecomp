@@ -1396,9 +1396,11 @@ bool Replayer::bind_uniform_set(Program& p, uint32_t set, const Slice& support, 
     auto& previous = batch.uniform_states[set];
     bool same = batch.sets[set] && batch.set_layouts[set] == p.set_layouts[set] && held.size() == places.size();
     const bool reusable = !recorder_ && p.generation != 0;
+    const uint8_t inputs = p.uniform_inputs[set];
     DescriptorBatch::UniformState current{};
     if (reusable) {
-        current = {p.generation, copies_epoch_, uniform_bindings_epoch_};
+        current = {p.generation, inputs & Program::kUniformCopies ? copies_epoch_ : 0,
+                   inputs & Program::kUniformBindings ? uniform_bindings_epoch_ : 0};
         if (set == 0) {
             current.support = support.buffer;
             current.support_offset = support.offset;
@@ -1413,12 +1415,12 @@ bool Replayer::bind_uniform_set(Program& p, uint32_t set, const Slice& support, 
     held.resize(places.size());
     offsets.resize(places.size());
     const VkDeviceSize max = gpu_.properties.limits.maxUniformBufferRange;
+    const VkDeviceSize common = std::min(kUniformRange, max);
     for (size_t k = 0; k < places.size(); ++k) {
         const Program::UniformPlace& at = places[k];
         const Slice sl = at.stage == Program::kSupport ? support : uniform_slice(p, p.stages[at.stage], at.slot, at.reach);
         // Where the shader can't read past the slice, the same range for all in a chunk: from draw to draw only the
         // offsets change. Else the slice's own, past which it reads nothing.
-        const VkDeviceSize common = std::min(kUniformRange, max);
         const bool within = sl.data && at.reach <= std::min(sl.size, common);
         const ResourceBinding now{at.binding, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 0,
                                   std::bit_cast<uint64_t>(sl.buffer), 0, within ? common : range_of(sl, max)};
@@ -1427,7 +1429,8 @@ bool Replayer::bind_uniform_set(Program& p, uint32_t set, const Slice& support, 
     }
     // Resolving a later uniform can replace an earlier guest slice in the table.
     // Only keep the stamp if the guest-copy generation stayed stable.
-    previous = reusable && current.copies == copies_epoch_ ? current : DescriptorBatch::UniformState{};
+    previous = reusable && (!(inputs & Program::kUniformCopies) || current.copies == copies_epoch_)
+                   ? current : DescriptorBatch::UniformState{};
     if (same) return moved;
     batch.sets[set] = kept_set(p.set_layouts[set], held);
     batch.set_layouts[set] = p.set_layouts[set];
