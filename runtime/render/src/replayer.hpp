@@ -823,6 +823,7 @@ private:
     void reads_guest(const void* memory, uint64_t size);  // told to it, ahead of a read
 
     // Frames (renderer.cpp)
+    void destroy_frame_commands();
     void begin_frame();
     void bind_pipeline(VkPipelineBindPoint point, VkPipeline pipeline);
     void submit_frame(uint64_t ticket);

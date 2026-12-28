@@ -332,10 +332,19 @@ Replayer::Replayer(qilin::host::Display& display, std::string_view timing)
         if (std::ranges::find(input_dumps_, r) == input_dumps_.end()) input_dumps_.push_back(r);
         return true;
     });
+    struct StartupCommands {
+        Replayer& renderer;
+        bool armed = true;
+        ~StartupCommands() {
+            if (armed) renderer.destroy_frame_commands();
+        }
+    } startup{*this};
     auto pci = vk<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pci.queueFamilyIndex = gpu_.family;
-    check(vkCreateCommandPool(gpu_.device, &pci, nullptr, &pool_), "vkCreateCommandPool");
+    VkCommandPool pool = VK_NULL_HANDLE;
+    check(vkCreateCommandPool(gpu_.device, &pci, nullptr, &pool), "vkCreateCommandPool");
+    pool_ = pool;
     for (Frame& f : frames_) {
         auto cai = vk<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
         cai.commandPool = pool_;
@@ -343,13 +352,14 @@ Replayer::Replayer(qilin::host::Display& display, std::string_view timing)
         cai.commandBufferCount = 1;
         check(vkAllocateCommandBuffers(gpu_.device, &cai, &f.cmd), "vkAllocateCommandBuffers");
         auto fci = vk<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
-        check(vkCreateFence(gpu_.device, &fci, nullptr, &f.fence), "vkCreateFence");
+        VkFence fence = VK_NULL_HANDLE;
+        check(vkCreateFence(gpu_.device, &fci, nullptr, &fence), "vkCreateFence");
+        f.fence = fence;
     }
     recorder_ = Recorder::asked();
     store_ = std::make_unique<PipelineStore>(gpu_, effective_pipeline_options());
     store_->on_missing([this] { look_ahead(); });
     dyn_.set_caps(store_->caps());
-    attach_store(store_.get());
     timing_ = std::make_unique<FrameTiming>(gpu_, frames_.size(), timing);
     passes_ = std::make_unique<PassTiming>(gpu_, frames_.size());
     // What the game made while an earlier replayer drew (one whose device was lost): it won't make it again.
@@ -374,6 +384,8 @@ Replayer::Replayer(qilin::host::Display& display, std::string_view timing)
         t.format = host_format(t.desc.nvn_format);  // another device may sample others
         t.texel = {};
     }
+    attach_store(store_.get());
+    startup.armed = false;
 }
 
 Replayer::~Replayer() {
@@ -449,11 +461,16 @@ Replayer::~Replayer() {
         for (VkSampler sm : f.retired_samplers) vkDestroySampler(gpu_.device, sm, nullptr);
         for (const auto* pools : {&f.pools, &f.retired_pools})
             for (VkDescriptorPool dp : *pools) vkDestroyDescriptorPool(gpu_.device, dp, nullptr);
-        vkDestroyFence(gpu_.device, f.fence, nullptr);
     }
     memory_->destroy(recovery_spare_);
     for (VkDescriptorPool dp : set_cache_.pools) vkDestroyDescriptorPool(gpu_.device, dp, nullptr);
-    vkDestroyCommandPool(gpu_.device, pool_, nullptr);
+    destroy_frame_commands();
+}
+
+void Replayer::destroy_frame_commands() {
+    for (Frame& f : frames_)
+        if (f.fence) vkDestroyFence(gpu_.device, f.fence, nullptr);
+    if (pool_) vkDestroyCommandPool(gpu_.device, pool_, nullptr);
 }
 
 // The frames before finished, and what only waits for reuse given back: images retired, spare buffers, and the images

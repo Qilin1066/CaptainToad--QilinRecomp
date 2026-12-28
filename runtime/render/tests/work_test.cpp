@@ -43,7 +43,7 @@ alignas(16) uint8_t g_texels[32 * 32 * 4];
 int failures = 0;
 
 // What is alive in the driver now, by the calls that make and end it.
-int64_t g_alive[6];
+int64_t g_alive[8];
 template <int Kind, auto Make, auto End>
 struct Alive {
     static inline std::remove_pointer_t<decltype(Make)> make = nullptr;
@@ -68,6 +68,8 @@ using AliveViews = Alive<2, &vkCreateImageView, &vkDestroyImageView>;
 using AliveBuffers = Alive<3, &vkCreateBuffer, &vkDestroyBuffer>;
 using AlivePools = Alive<4, &vkCreateDescriptorPool, &vkDestroyDescriptorPool>;
 using AliveSamplers = Alive<5, &vkCreateSampler, &vkDestroySampler>;
+using AliveCommandPools = Alive<6, &vkCreateCommandPool, &vkDestroyCommandPool>;
+using AliveFences = Alive<7, &vkCreateFence, &vkDestroyFence>;
 
 struct Want {
     uint64_t passes, empty_passes, loaded, cleared, stored;
@@ -100,6 +102,43 @@ void expect(bool ok, const char* scene, const char* what, uint64_t got, uint64_t
 }
 
 void same(const char* scene, const char* what, uint64_t got, uint64_t wanted) { expect(got == wanted, scene, what, got, wanted); }
+
+void check_interrupted_attach(qilin::host::Display& display) {
+    for (const bool command_buffers : {true, false}) {
+        const auto before_pools = g_alive[6], before_fences = g_alive[7];
+        const auto create_cache = vkCreatePipelineCache;
+        static PFN_vkAllocateCommandBuffers allocate_commands = nullptr;
+        static unsigned allocations = 0;
+        allocate_commands = vkAllocateCommandBuffers;
+        allocations = 0;
+        if (command_buffers)
+            vkAllocateCommandBuffers = +[](VkDevice device, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* out) {
+                return ++allocations == 2 ? VK_ERROR_DEVICE_LOST : allocate_commands(device, info, out);
+            };
+        else
+            vkCreatePipelineCache =
+                +[](VkDevice, const VkPipelineCacheCreateInfo*, const VkAllocationCallbacks*, VkPipelineCache*) {
+                    return VK_ERROR_DEVICE_LOST;
+                };
+        AliveCommandPools::set(), AliveFences::set();
+        bool lost = false;
+        const bool was = qilin::host::throw_lost(true);
+        try {
+            attach(display);
+        } catch (const qilin::host::DeviceLost& error) {
+            lost = error.result == VK_ERROR_DEVICE_LOST;
+        }
+        qilin::host::throw_lost(was);
+        vkAllocateCommandBuffers = allocate_commands;
+        vkCreatePipelineCache = create_cache;
+        const char* scene = command_buffers ? "attach command allocation interrupted" : "attach pipeline cache interrupted";
+        same(scene, "device loss reported", lost, true);
+        same(scene, "command pools left alive", uint64_t(g_alive[6] - before_pools), 0);
+        same(scene, "fences left alive", uint64_t(g_alive[7] - before_fences), 0);
+        detach(lost);
+        AliveCommandPools::unset(), AliveFences::unset();
+    }
+}
 
 void check(const char* scene, const vk_count::Counts& c, const Want& w) {
     const vk_count::Attachments t = c.all_targets();
@@ -167,6 +206,7 @@ int main() {
     options.headless = true;
     options.width = options.height = kSize;
     qilin::host::Display display(options);
+    check_interrupted_attach(display);
     attach(display);
     set_window_origin(1), set_depth_mode(1);
     vk_count::watch(display.gpu().device);
@@ -634,7 +674,7 @@ int main() {
                 play.push_back(c);
         for (int frame = 0; frame < 3; ++frame) replayed(play);
         for (uint32_t k = 0; k < 12; ++k) destroy_texture(id(k)), destroy_texture(id(0x40 + k));
-        if (course == 60) std::copy(std::begin(g_alive), std::end(g_alive), early.begin());
+        if (course == 60) std::copy_n(std::begin(g_alive), early.size(), early.begin());
     }
     constexpr const char* kAlive[] = {"graphics memory", "images", "views", "buffers", "descriptor pools", "samplers"};
     for (size_t k = 0; k < early.size(); ++k)
