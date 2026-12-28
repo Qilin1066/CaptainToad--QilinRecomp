@@ -218,11 +218,12 @@ float internal_scale_of(const Settings& s, float window_height) {
 PictureArea picture_area_of(const Settings& s, unsigned width, unsigned height) {
     PictureArea a;
     if (!width || !height) return a;
+    if (s.scaling == host::Scaling::stretch) return {width, height};
     const double window = double(width) / height;
     double aspect = display_aspect_of(s, static_cast<float>(window));
     // The game's own; a window narrower than that (4:3, 16:10) shows 16:9 too, with bars.
     constexpr double kOwn = 16.0 / 9.0;
-    if (!(aspect > 0.0) || (s.scaling != host::Scaling::stretch && aspect <= kOwn * 1.01)) aspect = kOwn;
+    if (!(aspect > kOwn * 1.01)) aspect = kOwn;
     a.width = width;
     a.height = height;
     if (std::fabs(aspect / window - 1.0) >= 0.001) {

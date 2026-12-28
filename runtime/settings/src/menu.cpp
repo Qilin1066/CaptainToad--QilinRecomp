@@ -1966,7 +1966,12 @@ void Menu::display_page() {
             int sw = 0, sh = 0;
             if (SDL_GetWindowSizeInPixels(shown, &sw, &sh) && sw > 0 && sh > 0) {
                 const PictureArea a = picture_area_of(last_applied_, unsigned(sw), unsigned(sh));
-                if (a.width && a.height) pw = a.width, ph = a.height;
+                pw = a.width, ph = a.height;
+                if (last_applied_.scaling == host::Scaling::stretch) {
+                    const float aspect = display_aspect_of(last_applied_, float(sw) / float(sh));
+                    const auto drawn = nx::game::plan_display(aspect, float(ph) / nx::game::kDockedHeight);
+                    pw = drawn.width, ph = drawn.height;
+                }
             }
         }
         for (size_t i = 0; i < std::size(kScales); ++i) {
@@ -2004,7 +2009,7 @@ void Menu::display_page() {
         const Settings& e = last_applied_;
         if (sized) {
             const PictureArea a = picture_area_of(e, unsigned(iw), unsigned(ih));
-            const float aspect = float(a.width) / float(a.height);
+            const float aspect = display_aspect_of(e, float(iw) / float(ih));
             const bool whole = e.scaling == host::Scaling::integer;
             const nx::game::ScalePick k = nx::game::pick_scale(aspect, a.height, internal_factor_of(e), whole,
                                                                nx::game::kMaxTexturePool,

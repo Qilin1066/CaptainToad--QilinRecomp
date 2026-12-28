@@ -259,6 +259,16 @@ int main() {
     check(near(g_game.display_aspect, 2560.0 / 1080.0), "21:9 on a 2560x1080 window: the window's own shape");
     set_window(1920, 1080);
     check(near(g_game.display_aspect, 21.0 / 9.0), "21:9 on a 16:9 window: the preset");
+    const Settings fit = w;
+    w.scaling = host::Scaling::stretch;
+    apply_settings(w, Apply::change);
+    check(near(g_game.display_aspect, 21.0 / 9.0) && g_game.picture_height == 1080 && !g_game.whole_factor,
+          "stretch uses the full window height without changing the selected camera aspect");
+    check(restart_needed(fit, w) == std::vector<std::string>{"Internal resolution"},
+          "switching to stretch can change the internal resolution on the next start");
+    set_window(2560, 1080);
+    check(restart_needed(fit, w).empty(), "switching to stretch at matching aspect keeps the same internal resolution");
+    w.scaling = host::Scaling::fit;
     w.aspect = Aspect::r32_9;
     apply_settings(w, Apply::change);
     set_window(5120, 1440);

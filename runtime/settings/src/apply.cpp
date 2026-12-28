@@ -184,14 +184,22 @@ std::vector<std::string> restart_needed(const Settings& started, const Settings&
     //   never makes them again;
     // - the graphics device: the window's Vulkan device is made once;
     // - the speakers: the game asks for the channel count once and mixes for it.
+    using qilin::host::Scaling;
+    const bool whole_factor_changed = (started.scaling == Scaling::integer) != (edited.scaling == Scaling::integer);
+    bool picture_height_changed = false;
+    if (!whole_factor_changed && (started.scaling == Scaling::stretch) != (edited.scaling == Scaling::stretch)) {
+        // As with the scale percentage, report a changed startup request before the engine applies its device and pool limits.
+        const std::lock_guard lock(g_lock);
+        picture_height_changed = picture_area_of(started, g_window_w, g_window_h).height !=
+                                 picture_area_of(edited, g_window_w, g_window_h).height;
+    }
     if (started.language != edited.language) r.push_back("Language");
     if (started.aspect != edited.aspect) r.push_back("Aspect ratio");
-    if (started.internal_scale != edited.internal_scale) r.push_back("Internal resolution");
+    if (started.internal_scale != edited.internal_scale || picture_height_changed) r.push_back("Internal resolution");
     if (started.fsr3_mode != edited.fsr3_mode || started.fsr3_frame_generation != edited.fsr3_frame_generation)
         r.push_back("FSR 3");
     // (Integer scaling sizes the frame buffers by whole factors of the picture: a change to or from it is theirs.)
-    if ((started.scaling == qilin::host::Scaling::integer) != (edited.scaling == qilin::host::Scaling::integer))
-        r.push_back("Scaling (the internal resolution's whole factor)");
+    if (whole_factor_changed) r.push_back("Scaling (the internal resolution's whole factor)");
     // (The pool the shadow maps are taken from is made at the start: larger ones than then only as far as it goes.)
     if (edited.shadow_resolution > started.shadow_resolution) r.push_back("Shadow resolution");
     if (started.prepare_all != edited.prepare_all) r.push_back("Prepare every effect at the start");

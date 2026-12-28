@@ -1027,6 +1027,13 @@ static void test_conversions() {
         check(pa.width == 2560 && pa.height == 1440, "area: 16:9 on 3440x1440 is 2560x1440");
         pa = picture_area_of(a, 1920, 1200);
         check(pa.width == 1920 && pa.height == 1080, "area: 16:9 on 1920x1200 is 1920x1080");
+        a.scaling = host::Scaling::stretch;
+        pa = picture_area_of(a, 1920, 1200);
+        check(pa.width == 1920 && pa.height == 1200, "area: stretch fills a taller window at a fixed aspect");
+        a.aspect = Aspect::r21_9;
+        pa = picture_area_of(a, 1920, 1080);
+        check(pa.width == 1920 && pa.height == 1080, "area: stretch fills a narrower window at a fixed aspect");
+        a.scaling = host::Scaling::fit;
         a.aspect = Aspect::window;  // (a frame buffer is never narrower than 16:9)
         pa = picture_area_of(a, 1280, 800);
         check(pa.width == 1280 && pa.height == 720, "area: the window's own shape on 1280x800 is 1280x720 as well");
