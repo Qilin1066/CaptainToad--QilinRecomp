@@ -175,8 +175,9 @@ private:
 };
 
 // The words in a course's data (its objects' names among them): runs of letters, digits and '_' of three and more.
-inline std::vector<std::string> words_in(std::string_view data) {
-    std::vector<std::string> out;
+// The returned views borrow the course data.
+inline std::vector<std::string_view> words_in(std::string_view data) {
+    std::vector<std::string_view> out;
     std::unordered_set<std::string_view> seen;
     const auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; };
     for (size_t at = 0; at < data.size();) {

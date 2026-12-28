@@ -164,12 +164,15 @@ struct ReadAhead::Work {
                         names.insert(qilin::utf8_path(it->path().filename()));
             }
         std::vector<std::string> found;
-        for (const std::string& word : words_in({reinterpret_cast<const char*>(data->data()), data->size()}))
+        std::string object_file;
+        for (const std::string_view word : words_in({reinterpret_cast<const char*>(data->data()), data->size()})) {
+            object_file.assign(word).append(".szs");
             for (const std::string& mount : mounts)
-                if (const auto at = objects[mount].find(word + ".szs"); at != objects[mount].end()) {
+                if (const auto at = objects[mount].find(object_file); at != objects[mount].end()) {
                     found.push_back(mount + "ObjectData/" + *at);
                     break;
                 }
+        }
         return found;
     }
     void guess(const std::string& name) {
