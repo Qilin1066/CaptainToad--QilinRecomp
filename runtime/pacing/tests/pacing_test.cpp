@@ -42,6 +42,15 @@ void test_ticker() {
     n.advance(60000);
     check(n.deadline() == 1001 * kSec, "59.94 Hz: 60000 periods are 1001 seconds");
 
+    pc::Ticker partial(Rate{7, 3}, 10);
+    partial.start(5);
+    uint64_t periods = 0;
+    for (const uint64_t count : {0, 3, 4, 6, 2, 17, 7, 1}) {
+        partial.advance(count);
+        periods += count;
+        check(partial.deadline() == 5 + periods * 30 / 7, "advancing across partial, single and multiple cycles stays exact");
+    }
+
     check(pc::reduced({120, 2}) == Rate{60, 1}, "rates in lowest terms");
     check(!pc::reduced({0, 1}).valid(), "a zero rate is none");
     check(pc::reduced({UINT32_MAX, 2}).num > 1'000'000, "rounding the largest numerator does not wrap it to zero");

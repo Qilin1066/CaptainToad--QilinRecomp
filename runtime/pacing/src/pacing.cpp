@@ -76,9 +76,19 @@ uint64_t Ticker::at(uint64_t k) const {
 
 void Ticker::advance(uint64_t n) {
     if (!rate_.valid() || !units_) return;
-    origin_ = bounded_add(origin_, bounded_multiply(n / rate_.num, cycle()));
-    index_ += n % rate_.num;
-    normalize();
+    const uint64_t left_in_cycle = rate_.num - index_;
+    if (n < left_in_cycle) {
+        index_ += n;
+        return;
+    }
+    n -= left_in_cycle;
+    if (n < rate_.num) {
+        origin_ = bounded_add(origin_, cycle());
+        index_ = n;
+        return;
+    }
+    origin_ = bounded_add(origin_, bounded_multiply(1 + n / rate_.num, cycle()));
+    index_ = n % rate_.num;
 }
 
 void Ticker::set_rate(Rate r) {
