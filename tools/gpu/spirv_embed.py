@@ -71,16 +71,19 @@ def write_outputs(outputs, check=False):
     if check and changed:
         raise ValueError("generated shader files need updating:\n" + "\n".join(str(path) for path in changed))
 
-    for path, (data, mode) in changed.items():
-        temporary = None
-        try:
+    staged = {}
+    try:
+        for path, (data, mode) in changed.items():
             with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as output:
                 temporary = Path(output.name)
+                staged[path] = temporary
                 output.write(data)
             if mode is not None and os.name != "nt":
                 temporary.chmod(mode)
+        # Finish writing all staged files before publishing any, so a full disk cannot leave mixed versions.
+        for path, temporary in staged.items():
             temporary.replace(path)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+    finally:
+        for temporary in staged.values():
+            temporary.unlink(missing_ok=True)
     return list(changed)

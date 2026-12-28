@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise generated shader publication with synthetic compiler output."""
+import errno
 import importlib.util
 from pathlib import Path
 import struct
@@ -121,6 +122,26 @@ class ShaderEmbeds(unittest.TestCase):
                     gen_spirv.generate("compiler", [good, bad], self.folder)
                 self.assertEqual(previous.read_bytes(), b"previous")
                 self.assertFalse((self.folder / f"{mode}_spv.inc").exists())
+
+    def test_full_disk_during_staging_preserves_all_shader_includes(self):
+        first = self.folder / "one.inc"
+        second = self.folder / "two.inc"
+        first.write_bytes(b"first")
+        second.write_bytes(b"second")
+        named_file = tempfile.NamedTemporaryFile
+
+        def limited_storage(*args, **kwargs):
+            if kwargs["prefix"].startswith(".two.inc."):
+                raise OSError(errno.ENOSPC, "fixture disk full")
+            return named_file(*args, **kwargs)
+
+        with patch.object(tempfile, "NamedTemporaryFile", side_effect=limited_storage):
+            with self.assertRaises(OSError) as error:
+                spirv_embed.write_outputs({first: "replacement one", second: "replacement two"})
+        self.assertEqual(error.exception.errno, errno.ENOSPC)
+        self.assertEqual(first.read_bytes(), b"first")
+        self.assertEqual(second.read_bytes(), b"second")
+        self.assertEqual(list(self.folder.glob(".*.inc.*")), [])
 
     def test_alpha_transform(self):
         self.source("alpha_test.vert")
