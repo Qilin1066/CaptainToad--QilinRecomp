@@ -41,6 +41,8 @@ public:
     Counts counts() const;
 
 private:
+    friend struct TextureAheadTest;
+    using Fingerprint = uint64_t (*)(const TextureSourceCheck&, const uint8_t*);
     using Queue = std::list<TextureId>;
     struct Entry {
         TextureDesc desc;
@@ -58,6 +60,7 @@ private:
     Entries::iterator erase(Entries::iterator e);
     void enqueue(TextureId id, Entry& e);
     void cancel(Entry& e);
+    bool take(TextureId id, const TextureDesc& desc, LinearData& out, Fingerprint fingerprint);
 
     mutable std::mutex mutex_;
     std::condition_variable wake_, idle_;
@@ -69,6 +72,7 @@ private:
     uint64_t turns_ = 0;
     bool started_ = false, refused_ = false, busy_ = false;
     TextureDesc reading_;  // while busy_: the one being decoded
+    const TextureDesc* checking_ = nullptr;  // the renderer's one in-progress fingerprint
     Counts counts_;
 };
 

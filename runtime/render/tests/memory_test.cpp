@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <random>
 #include <thread>
@@ -28,6 +29,29 @@
 #include "row_crew.hpp"
 #include "texture_ahead.hpp"
 #include "write_lines.hpp"
+
+namespace nx::render::detail {
+
+struct TextureAheadTest {
+    std::promise<void> entered, resume;
+
+    bool take(TextureAhead& ahead, TextureId id, const TextureDesc& desc, LinearData& out) {
+        static thread_local TextureAheadTest* active = nullptr;
+        active = this;
+        return ahead.take(id, desc, out, [](const TextureSourceCheck& source, const uint8_t* memory) {
+            active->entered.set_value();
+            active->resume.get_future().wait();
+            return source.fingerprint(memory);
+        });
+    }
+
+    static bool contains(TextureAhead& ahead, TextureId id) {
+        const std::lock_guard lock(ahead.mutex_);
+        return ahead.entries_.contains(id);
+    }
+};
+
+}  // namespace nx::render::detail
 
 namespace {
 
@@ -824,6 +848,34 @@ void test_texture_ahead(const qilin::host::Gpu& gpu) {
     expect(!linear_data(oversized, host_format(oversized.nvn_format), here, {}, false, TextureAhead::kMostBytes, &source) &&
                source.rows == 0,
            "texture ahead: a rejected output is not fingerprinted");
+
+    constexpr nx::render::TextureId checking = 71;
+    ahead.want(checking, pitched);
+    ahead.wait_idle();
+    TextureAheadTest gate;
+    auto entered = gate.entered.get_future();
+    auto validating = std::async(std::launch::async, [&] { return gate.take(ahead, checking, pitched, there); });
+    const auto wait = std::chrono::milliseconds(500);
+    const bool validating_source = entered.wait_for(wait) == std::future_status::ready;
+    expect(validating_source, "texture ahead: a ready texture reaches validation");
+    if (!validating_source) {
+        gate.resume.set_value();
+        return;
+    }
+    auto unrelated = std::async(std::launch::async, [&] { ahead.leave_memory(pitched.memory + pitched.storage_size, 1); });
+    expect(unrelated.wait_for(wait) == std::future_status::ready, "texture ahead: a disjoint retirement can finish during validation");
+    auto overlapping = std::async(std::launch::async, [&] { ahead.leave_memory(pitched.memory + 1, 1); });
+    const auto deadline = std::chrono::steady_clock::now() + wait;
+    while (TextureAheadTest::contains(ahead, checking) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    expect(!TextureAheadTest::contains(ahead, checking), "texture ahead: an overlapping retirement removes the entry");
+    expect(overlapping.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout,
+           "texture ahead: overlapping retirement waits for an in-progress fingerprint");
+    gate.resume.set_value();
+    expect(validating.get(), "texture ahead: the protected fingerprint finishes");
+    overlapping.get();
+    unrelated.get();
+    expect(!ahead.take(checking, pitched, there), "texture ahead: a retired entry stays removed after validation");
 }
 
 void test_row_crew() {

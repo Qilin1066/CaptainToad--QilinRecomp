@@ -110,6 +110,12 @@ void TextureAhead::forget(TextureId id) {
 }
 
 bool TextureAhead::take(TextureId id, const TextureDesc& desc, LinearData& out) {
+    return take(id, desc, out, [](const TextureSourceCheck& source, const uint8_t* memory) {
+        return source.fingerprint(memory);
+    });
+}
+
+bool TextureAhead::take(TextureId id, const TextureDesc& desc, LinearData& out, Fingerprint fingerprint) {
     if (!tracked_.load(std::memory_order_acquire)) return false;
     TextureSourceCheck source;
     LinearData decoded;
@@ -130,14 +136,17 @@ bool TextureAhead::take(TextureId id, const TextureDesc& desc, LinearData& out) 
         cancel(e);
         e.turn = ++turns_;  // discard any in-flight result; written() can queue a new decode
         if (!ready) return false;
+        checking_ = &desc;
     }
-    const bool unchanged = source.fingerprint(desc.memory) == source.hash;
+    const bool unchanged = fingerprint(source, desc.memory) == source.hash;
     if (unchanged) {
         out.bytes.swap(decoded.bytes);
         out.regions.swap(decoded.regions);
     }
     const std::lock_guard lock(mutex_);
+    checking_ = nullptr;
     ++(unchanged ? counts_.used : counts_.changed);
+    idle_.notify_all();
     return unchanged;
 }
 
@@ -153,7 +162,9 @@ void TextureAhead::leave_memory(const uint8_t* memory, uint64_t size) {
         else ++it;
     }
     idle_.notify_all();
-    idle_.wait(lock, [&] { return !busy_ || !lies_there(reading_); });
+    idle_.wait(lock, [&] {
+        return (!busy_ || !lies_there(reading_)) && (!checking_ || !lies_there(*checking_));
+    });
 }
 
 void TextureAhead::wait_idle() {
