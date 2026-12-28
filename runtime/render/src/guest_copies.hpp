@@ -106,10 +106,17 @@ public:
                 grow();
                 at = probe(copy.source);
             }
+            // Do not publish the slot until all three parallel arrays can describe it.
             copies_.push_back(copy);
-            occupied_slots_.push_back(uint32_t(at));
+            try {
+                occupied_slots_.push_back(uint32_t(at));
+                if (index % kBlockSize == 0) block_pages_.push_back(0);
+            } catch (...) {
+                occupied_slots_.resize(index);
+                copies_.pop_back();
+                throw;
+            }
             slots_[at] = uint32_t(copies_.size());
-            if (index % kBlockSize == 0) block_pages_.push_back(0);
         }
         block_pages_[index / kBlockSize] |= pages_.mark(address(copy.source), copy.size);
         return replaced;

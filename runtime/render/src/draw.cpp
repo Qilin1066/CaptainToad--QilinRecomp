@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
+#include <new>
 #include <span>
 #include <string>
 
@@ -728,11 +729,11 @@ void Replayer::wait_for_guest_writes(const uint8_t* memory, uint64_t size) {
 
 void Replayer::write_back(const Slice& copy) {
     if (!copy.source || !copy.data || !copy.size) return;
-    stores_pending_ = true;
     auto& frame = *cur_;
     auto& writes = frame.write_backs;
     auto& indices = frame.write_back_indices;
     const auto extend = [&](Frame::WriteBack& w) {
+        stores_pending_ = true;
         if (copy.size <= w.size) return;
         w.size = copy.size;
         frame.write_back_pages.mark(reinterpret_cast<uintptr_t>(w.guest), w.size);
@@ -741,16 +742,23 @@ void Replayer::write_back(const Slice& copy) {
     if (indices.empty()) {
         for (auto& w : writes)
             if (w.data == copy.data) return extend(w);
-        // Keep a linear list for small frames. The index stores positions without changing commit order.
-        if (writes.size() == 8)
-            for (size_t i = 0; i < writes.size(); ++i) indices.emplace(writes[i].data, i);
     } else if (const auto it = indices.find(copy.data); it != indices.end()) {
         if (stats_on_) ++stats_[kWriteBackIndexHits];
         return extend(writes[it->second]);
     }
-    if (!indices.empty()) indices.emplace(copy.data, writes.size());
+    const size_t index = writes.size();
     writes.push_back({const_cast<uint8_t*>(copy.source), copy.data, copy.size});
+    stores_pending_ = true;
     frame.write_back_pages.mark(reinterpret_cast<uintptr_t>(copy.source), copy.size);
+    // The list owns the writes in commit order. If its optional index cannot grow,
+    // keep scanning the list for the rest of this frame.
+    try {
+        if (!indices.empty()) indices.emplace(copy.data, index);
+        else if (index == 8)
+            for (size_t i = 0; i < writes.size(); ++i) indices.emplace(writes[i].data, i);
+    } catch (const std::bad_alloc&) {
+        indices.clear();
+    }
 }
 
 Slice Replayer::zeros() const { return {dummy_buffer_.buffer, 0, 0x10000, nullptr, nullptr}; }
