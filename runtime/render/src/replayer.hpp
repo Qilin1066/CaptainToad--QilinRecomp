@@ -250,7 +250,7 @@ enum Stat : uint32_t {
     kDraws, kDrawn, kNoProgram, kInvalidProgram, kUnsupportedStage, kNoVertexStage, kNoTargets, kEmptyViewport,
     kEmptyScissor, kNoPipeline, kPipelineBuilding, kPasses, kClears, kCopies, kDispatches, kUploads, kGuestWritesIgnored, kShownDirectly,
     kSupportUploads, kSupportReused, kPoolLookups, kPoolReused, kQuadIndicesReused, kVertexCopiesReused, kIndexCopiesReused,
-    kTargetChecks, kTargetChecksReused, kTargetsRepeated, kTextureLookupsReused, kAttachmentViewsReused, kStatCount
+    kTargetChecks, kTargetChecksReused, kTargetsRepeated, kTextureLookupsReused, kAttachmentViewsReused, kViewFitsSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -384,11 +384,13 @@ struct PoolEntry {
     TextureView view;
     Texture* found = nullptr;  // the texture, while `found_at` is Replayer::textures_epoch_
     uint64_t found_at = 0;
-    uint64_t image = 0;  // the GpuImage::serial `made` is a view of (0: none)
-    VkImageView made = VK_NULL_HANDLE;
+    struct ImageView {
+        uint64_t image = 0;  // the GpuImage::serial the view belongs to
+        VkImageView made = VK_NULL_HANDLE;
+        uint32_t sampler_type = 0;
+    };
+    std::array<ImageView, 2> image_views{};  // sampled and storage views carry different usage bits
     uint64_t target_epoch = 0;
-    uint32_t sampler_type = 0;
-    bool storage = false;
     bool is_target = false;
 };
 // A sampler pool's entry, and the sampler made of it (good while `stamp` is the renderer's).

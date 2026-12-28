@@ -320,13 +320,12 @@ VkImageViewType view_type(uint32_t sampler_type) {
 VkImageView Replayer::sample_view(Texture& t, const TexUse& u) {
     if (!u.entry || !t.gpu) return sample_view(t, u.view, u.sampler_type, u.storage);
     PoolEntry& e = *u.entry;
-    if (e.image != t.gpu.serial || e.sampler_type != u.sampler_type || e.storage != u.storage) {
-        e.made = sample_view(t, e.view, u.sampler_type, u.storage);
-        e.image = t.gpu.serial;
-        e.sampler_type = u.sampler_type;
-        e.storage = u.storage;
-    }
-    return e.made;
+    auto& cached = e.image_views[u.storage];
+    constexpr uint32_t view_bits = nx::gpu::kSamplerDimMask | nx::gpu::kSamplerArray | nx::gpu::kSamplerMultisample;
+    const uint32_t shape = u.sampler_type & view_bits;
+    if (cached.image != t.gpu.serial || cached.sampler_type != shape)
+        cached = {t.gpu.serial, sample_view(t, e.view, u.sampler_type, u.storage), shape};
+    return cached.made;
 }
 
 VkFormat Replayer::view_format(const Texture& t, const TextureView& view, bool storage, HostFormat& host) {
@@ -345,8 +344,6 @@ VkFormat Replayer::view_format(const Texture& t, const TextureView& view, bool s
 }
 
 void Replayer::fit_view(Texture& t, const TexUse& u) {
-    if (!t.gpu || t.gpu.open) return;
-    if (u.entry && u.entry->image == t.gpu.serial && u.entry->storage == u.storage) return;  // (as the last draw saw it)
     HostFormat host;
     const VkFormat format = view_format(t, u.view, u.storage, host);
     if (u.storage || (format != t.gpu.format && format != srgb_twin(t.gpu.format))) open_image(t);

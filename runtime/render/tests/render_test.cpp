@@ -2985,12 +2985,26 @@ int main() {
         expect(result == std::array<float, 8>{0, 1, 0, 1, 1, 0, 0, 1}, "read-only storage descriptors return both texels");
         expect(std::ranges::all_of(image_memory, [](uint8_t b) { return b == 0x6b; }), "read-only storage image leaves guest memory alone");
         expect(std::ranges::all_of(buffer_memory, [](uint8_t b) { return b == 0x6b; }), "read-only storage texel buffer leaves guest memory alone");
-        // A compute dispatch can access an image that is still bound for a later graphics draw.
+        // Alternate shader usage on the same pool entry after the image opens for storage.
+        create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
+        create_program(kTextured, textured);
+        register_sampler(7, 1, {});
+        const auto sample = with_setup({
+            BindProgram{kTextured}, SetTexturePool{7}, SetSamplerPool{7},
+            BindTexture{nx::gpu::Stage::fragment, 0, 6 | 1u << 20}, Draw{7, 12, 4, 0, 1},
+        });
         result = {};
-        run({SetRenderTargets{{read_image}, 0}, Dispatch{1, 1, 1}});
+        run(sample);
+        run({SetRenderTargets{{read_image}, 0}, BindProgram{load_images}, Dispatch{1, 1, 1}});
+        run(sample);
+        present(kWindow);
+        pump();
         finish();
         expect(result[0] == 0 && result[1] == 1 && result[2] == 0 && result[3] == 1,
                "compute reads the image with a graphics render target binding still set");
+        expect(is(display.read_back(), 5, 5, 0, 255, 0), "sampled and storage views of one pool entry both keep the image contents");
+        destroy_program(kTextured);
+        destroy_texture(kWindow);
         destroy_program(load_images);
         destroy_texture(read_image);
         destroy_texture(read_texels);

@@ -1132,7 +1132,12 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
     bool depth_in_place = false;
     // An image made open for one use of it is another image: the views the draw's earlier uses have are of the old one.
     const auto fit = [&](Texture& t, const TexUse& u, bool entries) {
+        if (!t.gpu) return;
         const uint64_t before = t.gpu.serial;
+        if (t.gpu.open || (u.entry && u.entry->image_views[u.storage].image == before)) {
+            if (stats_on_) ++stats_[kViewFitsSkipped];
+            return;
+        }
         fit_view(t, u);
         if (t.gpu.serial == before) return;
         for (TexUse& earlier : uses) {
