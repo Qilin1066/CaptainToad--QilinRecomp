@@ -235,9 +235,9 @@ void WavRecorder::push(const int16_t* pcm, size_t frames, bool wait) {
         {
             std::unique_lock lk(s.lock);
             if (!s.started || s.ending || s.failed) return;
-            if (wait) s.emptied.wait(lk, [&] { return s.queued < s.capacity || s.ending || s.failed; });
-            if (s.ending || s.failed) return;
             // (After frames left out, none until those are accounted for: the file's order stays the sound's.)
+            if (wait) s.emptied.wait(lk, [&] { return (!s.gap && s.queued < s.capacity) || s.ending || s.failed; });
+            if (s.ending || s.failed) return;
             const size_t room = s.gap ? 0 : s.capacity - s.queued;
             if (!room) {
                 s.gap += frames, s.left_out += frames;

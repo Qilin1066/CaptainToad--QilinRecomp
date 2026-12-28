@@ -1425,6 +1425,47 @@ void test_wav_recorder() {
         for (size_t k = 0; right && k < s.size() / 2; k++) right = s[2 * k] == int16_t(k % 30000 + 1);
         CHECK(right, "every sample there: %zu frames", s.size() / 2);
     }
+    {   // Switching to waiting while the writer still has a gap to record.
+        static std::atomic<unsigned> writes_taken{0}, writes_allowed{0};
+        writes_taken = 0;
+        writes_allowed = 0;
+        WavRecorder r(say);
+        r.set_write_hook([] {
+            const unsigned batch = ++writes_taken;
+            while (writes_allowed < batch) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        });
+        const auto wait_for_write = [](unsigned batch) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            while (writes_taken < batch && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return writes_taken >= batch;
+        };
+        const int16_t first[] = {1, 2, 3, 4}, queued[] = {5, 6, 7, 8, 9, 10, 11, 12};
+        const int16_t gap[] = {13, 14}, remaining[] = {15, 16};
+        CHECK(r.start(path, 8, 1, 1.0), "start a recorder with a queue of eight samples");
+        r.push(first, 4);
+        CHECK(wait_for_write(1), "pause the first write with an empty queue");
+        r.push(queued, 8);
+        r.push(gap, 2);
+        CHECK(r.left_out() == 2, "a full queue drops the two nonblocking samples");
+        writes_allowed = 1;
+        CHECK(wait_for_write(2), "the next write leaves room in the queue before the gap");
+
+        std::promise<void> started;
+        auto started_future = started.get_future();
+        auto push = std::async(std::launch::async, [&] { started.set_value(); r.push(remaining, 2, true); });
+        started_future.wait();
+        CHECK(push.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout,
+              "a blocking write waits for the earlier gap even when there is room in the queue");
+        writes_allowed = std::numeric_limits<unsigned>::max();
+        const bool resumed = push.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+        CHECK(resumed, "the blocking producer resumes after the gap clears");
+        if (!resumed) r.finish();
+        push.get();
+        CHECK(!r.finish() && r.left_out() == 2, "only the original nonblocking samples are lost");
+        CHECK(samples() == std::vector<int16_t>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0, 15, 16}),
+              "the blocking samples are written after silence for the original gap");
+    }
     {   // No such folder: said, and a waiting push isn't left hanging.
         WavRecorder r(say);
         CHECK(r.start(path / "missing" / "x.wav", 48000, 2, 0.02), "start");
