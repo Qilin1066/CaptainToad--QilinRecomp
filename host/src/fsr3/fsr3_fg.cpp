@@ -79,7 +79,7 @@ enum PassId : uint32_t {
     kPassCount
 };
 
-const PassCode kPasses[kPassCount] = {
+constexpr PassCode kPasses[kPassCount] = {
     FSR3_FG_PASS(of_prepare_luma),
     FSR3_FG_PASS(of_compute_luminance_pyramid),
     FSR3_FG_PASS(of_generate_scd_histogram),
@@ -100,6 +100,12 @@ const PassCode kPasses[kPassCount] = {
 };
 
 #undef FSR3_FG_PASS
+
+constexpr uint32_t kMaxBindings = [] {
+    uint32_t count = 0;
+    for (const PassCode& pass : kPasses) count = std::max(count, pass.count);
+    return count;
+}();
 
 constexpr const char* kEntry = "CS";  // the SDK's passes' entry point
 
@@ -559,9 +565,9 @@ void dispatch(PassId id, const Bindings& t, uint32_t x, uint32_t y, uint32_t z =
         g.failed = true;
         return;
     }
-    std::vector<VkWriteDescriptorSet> w(c.count);
-    std::vector<VkDescriptorImageInfo> images(c.count);
-    std::vector<VkDescriptorBufferInfo> buffers(c.count);
+    std::array<VkWriteDescriptorSet, kMaxBindings> w;
+    std::array<VkDescriptorImageInfo, kMaxBindings> images;
+    std::array<VkDescriptorBufferInfo, kMaxBindings> buffers;
     for (uint32_t i = 0; i < c.count; ++i) {
         const std::string_view name = c.names[i];
         const uint8_t kind = c.bindings[i].kind;
