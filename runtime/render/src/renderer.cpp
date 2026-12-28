@@ -525,25 +525,45 @@ void Replayer::with_room(const std::function<VkResult()>& make, const char* what
 // Images made of guest memory (or of another image) that no command buffer has used since the one numbered `since`: the
 // longest unused first, until `enough` bytes are given back. `now`: destroyed at once, the GPU being done with them.
 void Replayer::drop_unused(uint64_t since, VkDeviceSize enough, bool now) {
-    std::vector<Texture*> unused;
-    for (auto& [id, t] : textures())
-        // (What the GPU drew is nowhere else.)
-        if (t.gpu && t.used < since && t.uploadable && !t.drawn && t.desc.memory && !t.desc.render_target && !t.desc.window &&
-            !t.gpu.presented && !in_pass(id))
-            unused.push_back(&t);
-    std::ranges::sort(unused, {}, &Texture::used);
     VkDeviceSize given = 0;
     const auto drop = [&](GpuImage& img) {
-        given += img.bytes;
+        given += std::min(img.bytes, std::numeric_limits<VkDeviceSize>::max() - given);
         if (now) destroy_image(img);
         else retire(img);
     };
     for (auto& [id, copy] : feedback_copies_)
         if (copy.gpu && copy.used < since) drop(copy.gpu);
+    if (given >= enough) {
+        if (stats_on_) stats_[kGuestTrimEntriesSkipped] += textures().size();
+        return;
+    }
+
+    const auto eligible = [&](TextureId id, const Texture& t) {
+        // What the GPU drew is nowhere else.
+        return t.gpu && t.used < since && t.uploadable && !t.drawn && t.desc.memory && !t.desc.render_target &&
+               !t.desc.window && !t.gpu.presented && !in_pass(id);
+    };
+    const auto drop_guest = [&](Texture& t) {
+        drop(t.gpu);
+        t.dirty = true;
+    };
+    if (enough == std::numeric_limits<VkDeviceSize>::max()) {
+        // There is no byte budget to distribute by age.
+        for (auto& [id, t] : textures())
+            if (eligible(id, t)) {
+                drop_guest(t);
+                if (stats_on_) ++stats_[kGuestTrimSortEntriesSkipped];
+            }
+        return;
+    }
+
+    std::vector<Texture*> unused;
+    for (auto& [id, t] : textures())
+        if (eligible(id, t)) unused.push_back(&t);
+    std::ranges::sort(unused, {}, &Texture::used);
     for (Texture* t : unused) {
         if (given >= enough) break;
-        drop(t->gpu);
-        t->dirty = true;
+        drop_guest(*t);
     }
 }
 
@@ -851,7 +871,7 @@ void Replayer::log_stats(uint64_t presents) {
         "clear-format-lookups-skipped", "float-clear-colors-copied", "tile-load-slots-skipped", "tile-store-slots-skipped",
         "hidden-load-slots-skipped", "tile-color-plans-reused", "tile-color-plans-skipped", "baked-blend-slots-skipped", "dynamic-attrib-slots-skipped",
         "dynamic-vertex-compare-slots-skipped", "dynamic-blend-payload-slots-skipped", "draw-state-evictions", "copy-staging-reused",
-        "guest-copy-probes-reused"};
+        "guest-copy-probes-reused", "guest-trim-entries-skipped", "guest-trim-sort-entries-skipped"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);

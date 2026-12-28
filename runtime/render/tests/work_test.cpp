@@ -303,7 +303,7 @@ void check_mailbox_prefixes() {
 
 namespace nx::render::detail {
 
-struct DescriptorCacheTest {
+struct RendererWorkTest {
     static void run(qilin::host::Display& display) {
         auto& gpu = display.gpu();
         const VkDescriptorSetLayoutBinding uniform{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
@@ -325,6 +325,7 @@ struct DescriptorCacheTest {
                 check(renderer, layout, buffer.buffer);
                 check_writes(renderer, buffer.buffer);
                 check_texture_slots(renderer);
+                check_guest_image_trim(renderer);
             }
             renderer.memory_->destroy(buffer);
         }
@@ -484,6 +485,56 @@ struct DescriptorCacheTest {
         resolve();
         same("bound texture arrays", "a pool update refreshes cached entries", uses[5].id, 103);
     }
+
+    static void check_guest_image_trim(Replayer& renderer) {
+        constexpr TextureId oldest = 0xD100, newer = 0xD101, in_use = 0xD102, target = 0xD103;
+        const auto image = [&] {
+            return renderer.make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, 16, 16, 1, 1, 1, false);
+        };
+        auto& guest = textures();
+        for (const TextureId id : {oldest, newer, in_use, target}) {
+            auto& texture = guest[id];
+            texture.gpu = image();
+            texture.desc.memory = g_texels;
+            texture.desc.render_target = id == target;
+            texture.uploadable = true;
+            texture.used = id == in_use ? 100 : id - oldest + 1;
+        }
+        auto& feedback = renderer.feedback_copies_[oldest];
+        feedback.gpu = image();
+        feedback.used = 1;
+        renderer.stats_on_ = true;
+        const auto skipped = renderer.stats_[kGuestTrimEntriesSkipped];
+        renderer.drop_unused(50, 0, true);
+        same("guest image trim", "zero budget skips the guest table", renderer.stats_[kGuestTrimEntriesSkipped] - skipped, guest.size());
+        same("guest image trim", "zero budget still discards idle feedback", !feedback.gpu, true);
+        same("guest image trim", "zero budget keeps guest images", bool(guest[oldest].gpu) && bool(guest[newer].gpu), true);
+
+        feedback.gpu = image();
+        const auto bytes = feedback.gpu.bytes;
+        renderer.drop_unused(50, bytes, true);
+        same("guest image trim", "feedback alone can satisfy the budget", renderer.stats_[kGuestTrimEntriesSkipped] - skipped,
+             2 * guest.size());
+        same("guest image trim", "guest images survive a budget met by feedback",
+             !feedback.gpu && bool(guest[oldest].gpu) && bool(guest[newer].gpu), true);
+
+        const size_t retired = renderer.cur_->retired.size();
+        renderer.drop_unused(50, 1, false);
+        same("guest image trim", "limited budget retires only the oldest eligible image",
+             guest[oldest].dirty && !guest[oldest].gpu && bool(guest[newer].gpu) && renderer.cur_->retired.size() == retired + 1, true);
+        const auto unsorted = renderer.stats_[kGuestTrimSortEntriesSkipped];
+        renderer.drop_unused(50, UINT64_MAX, true);
+        same("guest image trim", "unbounded trim drops the remaining idle texture without sorting",
+             renderer.stats_[kGuestTrimSortEntriesSkipped] - unsorted, 1);
+        same("guest image trim", "unbounded trim preserves recent images and render targets",
+             guest[newer].dirty && !guest[newer].gpu && bool(guest[in_use].gpu) && bool(guest[target].gpu), true);
+        renderer.submit_frame(0);
+        renderer.wait_all();
+        for (const auto id : {oldest, newer, in_use, target}) {
+            renderer.destroy_image(guest[id].gpu);
+            guest.erase(id);
+        }
+    }
 };
 
 }  // namespace nx::render::detail
@@ -507,7 +558,7 @@ int main() {
     qilin::host::Display display(options);
     check_interrupted_attach(display);
     check_timing_device_loss(display.gpu());
-    nx::render::detail::DescriptorCacheTest::run(display);
+    nx::render::detail::RendererWorkTest::run(display);
     attach(display);
     set_window_origin(1), set_depth_mode(1);
     vk_count::watch(display.gpu().device);

@@ -319,7 +319,7 @@ enum Stat : uint32_t {
     kClearFormatLookupsSkipped, kFloatClearColorsCopied, kTileLoadSlotsSkipped, kTileStoreSlotsSkipped,
     kHiddenLoadSlotsSkipped, kTileColorPlansReused, kTileColorPlansSkipped, kBakedBlendSlotsSkipped, kDynamicAttribSlotsSkipped,
     kDynamicVertexCompareSlotsSkipped, kDynamicBlendPayloadSlotsSkipped, kDrawStateEvictions, kCopyStagingReused,
-    kGuestCopyProbesReused, kStatCount
+    kGuestCopyProbesReused, kGuestTrimEntriesSkipped, kGuestTrimSortEntriesSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -788,7 +788,7 @@ class Recorder;  // recording.hpp
 
 class Replayer : KeptState {
     friend class Recorder;
-    friend struct DescriptorCacheTest;
+    friend struct RendererWorkTest;
 
 public:
     Replayer(qilin::host::Display& display, std::string_view timing);
