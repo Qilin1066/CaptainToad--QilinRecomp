@@ -1,7 +1,9 @@
 #include "qilin/rt/game_priority.hpp"
 
+#include <algorithm>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -35,41 +37,54 @@ namespace {
 #if defined(_WIN32)
 using ThreadId = DWORD;
 ThreadId this_thread() noexcept { return GetCurrentThreadId(); }
+#else
+using ThreadId = id_t;
+ThreadId this_thread() noexcept { return static_cast<id_t>(::syscall(SYS_gettid)); }
+#endif
 
-void put(ThreadId id, bool ahead) noexcept {
-    const HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, FALSE, id);
+struct Thread {
+    ThreadId id;
+    bool sound = false;
+    std::optional<int> previous = std::nullopt;
+};
+
+#if defined(_WIN32)
+void put(Thread& t, bool ahead) noexcept {
+    if (!ahead && !t.previous) return;
+    const HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, FALSE, t.id);
     if (!thread) return;
-    // (One that has asked for more meanwhile, the sound's, keeps it.)
-    const int now = GetThreadPriority(thread), other = ahead ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_ABOVE_NORMAL;
-    if (now == other) SetThreadPriority(thread, ahead ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL);
+    const int now = GetThreadPriority(thread);
+    if (now != THREAD_PRIORITY_ERROR_RETURN) {
+        if (now != THREAD_PRIORITY_ABOVE_NORMAL) t.previous.reset();
+        if (ahead && now == THREAD_PRIORITY_NORMAL && SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL))
+            t.previous = now;
+        if (!ahead && t.previous && SetThreadPriority(thread, *t.previous)) t.previous.reset();
+    }
     CloseHandle(thread);
 }
 #else
 // (Android lets an app do it; elsewhere it takes a limit the system's owner set. -4 is Android's for what is shown; the
 // sound's threads ask for more.)
 constexpr int kNice = -4;
-using ThreadId = id_t;
-ThreadId this_thread() noexcept { return static_cast<id_t>(::syscall(SYS_gettid)); }
 
-void put(ThreadId id, bool ahead) noexcept {
+void put(Thread& t, bool ahead) noexcept {
+    if (!ahead && !t.previous) return;
     errno = 0;
-    const int now = getpriority(PRIO_PROCESS, id);
+    const int now = getpriority(PRIO_PROCESS, t.id);
     if (now == -1 && errno) return;
-    if (ahead ? now > kNice : now == kNice) (void)setpriority(PRIO_PROCESS, id, ahead ? kNice : 0);
+    if (now != kNice) t.previous.reset();
+    if (ahead && now > kNice && setpriority(PRIO_PROCESS, t.id, kNice) == 0) t.previous = now;
+    if (!ahead && t.previous && setpriority(PRIO_PROCESS, t.id, *t.previous) == 0) t.previous.reset();
 }
 #endif
 
-struct Thread {
-    ThreadId id;
-    bool sound = false;
-};
 struct Raised {
     std::mutex lock;
     std::vector<Thread> threads;
     bool resting = false, first = true;
     bool ahead(const Thread& t) const { return !resting && (first || t.sound); }
-    void put_all() const {
-        for (const Thread& t : threads) put(t.id, ahead(t));
+    void put_all() {
+        for (Thread& t : threads) put(t, ahead(t));
     }
 };
 Raised& raised() {
@@ -77,17 +92,20 @@ Raised& raised() {
     return r;
 }
 
-void leave() noexcept {
+void leave(bool restore) noexcept {
     Raised& r = raised();
     const std::lock_guard lock(r.lock);
-    std::erase_if(r.threads, [self = this_thread()](const Thread& t) { return t.id == self; });
+    const auto it = std::ranges::find(r.threads, this_thread(), &Thread::id);
+    if (it == r.threads.end()) return;
+    if (restore) put(*it, false);
+    r.threads.erase(it);
 }
 
 // Gone with its thread: the system gives its number to another.
 struct Mine {
     bool in = false, sound = false;
     ~Mine() {
-        if (in) leave();
+        if (in) leave(false);
     }
 };
 thread_local Mine t_mine;
@@ -106,17 +124,17 @@ void raise_game_thread() noexcept {
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #elif defined(_WIN32) || defined(__linux__)
+    if (t_mine.in) return;
     Raised& r = raised();
     const std::lock_guard lock(r.lock);
-    if (!t_mine.in) {
-        try {
-            r.threads.push_back({this_thread()});
-            t_mine.in = true;
-        } catch (const std::bad_alloc&) {
-            return;
-        }
+    try {
+        r.threads.push_back({this_thread()});
+    } catch (const std::bad_alloc&) {
+        return;
     }
-    if (r.ahead({this_thread(), t_mine.sound})) put(this_thread(), true);
+    t_mine.in = true;
+    Thread& t = r.threads.back();
+    if (r.ahead(t)) put(t, true);
 #endif
 }
 
@@ -125,9 +143,8 @@ void lower_game_thread() noexcept {
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
 #elif defined(_WIN32) || defined(__linux__)
-    if (std::exchange(t_mine.in, false)) leave();
+    if (std::exchange(t_mine.in, false)) leave(true);
     t_mine.sound = false;
-    put(this_thread(), false);
 #endif
 }
 
@@ -164,7 +181,7 @@ void sound_needs_this_thread() noexcept {
     for (Thread& t : r.threads)
         if (t.id == this_thread()) {
             t.sound = true;
-            if (r.ahead(t)) put(t.id, true);
+            if (r.ahead(t)) put(t, true);
         }
 #endif
 }

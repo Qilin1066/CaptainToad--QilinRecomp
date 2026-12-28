@@ -107,6 +107,19 @@ int main() {
     }
     lower_game_thread();
     expect(level(self()) == plain, "given back");
+#if defined(_WIN32)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    lower_game_thread();
+    expect(level(self()) == THREAD_PRIORITY_ABOVE_NORMAL, "lowering an unregistered thread preserves its own priority");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    raise_game_thread();
+    rest_game_threads(true);
+    expect(level(self()) == THREAD_PRIORITY_ABOVE_NORMAL, "resting preserves a registered thread's existing priority");
+    rest_game_threads(false);
+    lower_game_thread();
+    expect(level(self()) == THREAD_PRIORITY_ABOVE_NORMAL, "releasing a registered thread preserves its existing priority");
+    SetThreadPriority(GetCurrentThread(), plain);
+#endif
     put_game_first(false);
     put_game_first(true);
     expect(level(self()) == plain, "a thread given back stays there");
