@@ -227,7 +227,9 @@ VkResult MemoryPool::allocate(const VkMemoryRequirements& req, uint32_t type, bo
     auto slot = std::find(blocks_.begin(), blocks_.end(), nullptr);
     if (slot == blocks_.end()) slot = blocks_.insert(slot, nullptr);
     void* mapped = nullptr;
-    if (raw_allocate(block_size, type, VK_NULL_HANDLE, VK_NULL_HANDLE, block->memory, mapped) != VK_SUCCESS)
+    const VkResult r = raw_allocate(block_size, type, VK_NULL_HANDLE, VK_NULL_HANDLE, block->memory, mapped);
+    if (r == VK_ERROR_DEVICE_LOST) return r;  // the caller must recreate the device
+    if (r != VK_SUCCESS)
         return own();  // no room for a whole block: just this one, if that
     hold(block_size);
     block->mapped = static_cast<uint8_t*>(mapped);

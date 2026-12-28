@@ -355,6 +355,27 @@ struct Placed {
     bool linear;
 };
 
+void test_pool_device_loss(qilin::host::Gpu& gpu) {
+    MemoryPool pool(gpu, VkDeviceSize{4} << 20);
+    static PFN_vkMapMemory real_map = nullptr;
+    static unsigned maps = 0;
+    maps = 0;
+    real_map = std::exchange(vkMapMemory, +[](VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
+                                            VkDeviceSize size, VkMemoryMapFlags flags, void** data) -> VkResult {
+        if (++maps == 1) return VK_ERROR_DEVICE_LOST;
+        return real_map(device, memory, offset, size, flags, data);
+    });
+    PoolBuffer buffer;
+    const VkResult made = pool.host_buffer(256, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, buffer);
+    vkMapMemory = real_map;
+    expect(made == VK_ERROR_DEVICE_LOST && !buffer, "pool: device loss reaches the caller");
+    expect(maps == 1 && pool.counts().allocations == 0, "pool: no dedicated retry after device loss");
+    pool.destroy(buffer);
+    expect(pool.host_buffer(256, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, buffer) == VK_SUCCESS && buffer.mapped,
+           "pool: a fresh allocation works after the injected failure");
+    pool.destroy(buffer);
+}
+
 void test_pool(qilin::host::Gpu& gpu) {
     constexpr VkDeviceSize kBlock = VkDeviceSize{4} << 20;
     std::vector<Placed> placed;
@@ -920,6 +941,7 @@ int main() {
     test_narrow_bc(dev.gpu);
     test_texture_ahead(dev.gpu);
     test_pool(dev.gpu);
+    test_pool_device_loss(dev.gpu);
     test_card_memory(&dev.gpu);
     test_memory_ahead(dev.gpu);
     test_drawn_into(dev.gpu);
