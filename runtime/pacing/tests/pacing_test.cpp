@@ -189,6 +189,11 @@ void test_policies() {
     in.frame_rate = 120;
     in.display = {240, 1};
     check(pc::guest_rate(in) == Rate{120, 1}, "cap 120 on 240 Hz: every other refresh");
+    in.frame_rate = 30;
+    in.display = {9045, 100};
+    check(pc::guest_rate(in) == Rate{603, 20}, "cap 30 on 90.45 Hz: an exact half-percent match uses every third refresh");
+    in.display = {90451, 1000};
+    check(pc::guest_rate(in) == Rate{30, 1}, "a display just beyond the half-percent limit keeps the requested cap");
     in.frame_rate = 165;
     in.display = {144, 1};
     check(pc::guest_rate(in) == Rate{144, 1}, "cap 165 on 144 Hz: 144");

@@ -5,7 +5,6 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
-#include <cmath>
 #include <cstdlib>
 #include <mutex>
 #include <numeric>
@@ -371,6 +370,18 @@ uint32_t cap_of(const Inputs& in) {
     return uint32_t(std::min(in.frame_rate, kUnlockedFps));
 }
 
+Rate matched_display_rate(Rate display, uint32_t nominal) {
+    const uint64_t target_per_refresh = uint64_t(nominal) * display.den;
+    if (display.num == target_per_refresh) return display;
+    // Within half a percent of one through eight refreshes, only the nearest multiple can match.
+    const uint64_t multiple = (display.num + target_per_refresh / 2) / target_per_refresh;
+    if (!multiple || multiple > 8) return {0, 0};
+    const uint64_t target = multiple * target_per_refresh;
+    const uint64_t difference = display.num > target ? display.num - target : target - display.num;
+    if (difference * 200 > target) return {0, 0};
+    return multiple == 1 ? display : reduced({display.num, display.den * uint32_t(multiple)});
+}
+
 }  // namespace
 
 bool stepping(const Inputs& in) {
@@ -380,12 +391,8 @@ bool stepping(const Inputs& in) {
 Rate followed_rate(const Inputs& in) {
     const Rate own{kGuestHz, 1};
     if (!in.follow_display || !in.host_vsync || in.variable_refresh || !in.display.valid()) return own;
-    const Rate display = reduced(in.display);
-    for (uint32_t k = 1; k <= 8; ++k) {
-        const uint64_t want = uint64_t(kGuestHz) * display.den * k, is = display.num;
-        if ((is > want ? is - want : want - is) * 200 <= want) return reduced({display.num, display.den * k});
-    }
-    return own;
+    const Rate matched = matched_display_rate(reduced(in.display), kGuestHz);
+    return matched.valid() ? matched : own;
 }
 
 Rate guest_rate(const Inputs& in) {
@@ -398,14 +405,10 @@ Rate guest_rate(const Inputs& in) {
     if (cap >= uint32_t(kUnlockedFps)) return own;
     if (!in.host_vsync || in.variable_refresh || !in.display.valid()) return own;
     const Rate display = reduced(in.display);
-    const double hz = display.hz();
     // Above the display's refresh nothing more is shown: the display's rate.
-    if (double(cap) > hz * 1.005) return display;
-    for (uint32_t k = 1; k <= 8; ++k) {
-        const double each = hz / double(k);
-        if (std::fabs(each - double(cap)) <= double(cap) * 0.005) return reduced({display.num, display.den * k});
-    }
-    return own;
+    if (uint64_t(cap) * display.den * 200 > uint64_t(display.num) * 201) return display;
+    const Rate matched = matched_display_rate(display, cap);
+    return matched.valid() ? matched : own;
 }
 
 bool paced_presents(const Inputs& in) {
