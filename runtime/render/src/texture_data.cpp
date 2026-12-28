@@ -142,12 +142,24 @@ uint64_t TextureSourceCheck::fingerprint(const uint8_t* memory) const {
     return hasher.done().lo;
 }
 
+std::span<uint8_t> TextureScratch::for_write(size_t size) {
+    if (size > capacity()) {
+        data_ = std::make_unique_for_overwrite<uint8_t[]>(size);
+        capacity_ = size;
+    }
+    return {data_.get(), size};
+}
+
 bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& out,
                  const std::function<uint8_t*(size_t bytes)>& place, bool shared, size_t max_output,
                  TextureSourceCheck* source_check) try {
-    out.bytes.clear();
     out.regions.clear();
-    if (!format.upload || !desc.memory || format.bytes == 0) return false;
+    const auto fail = [&] {
+        out.bytes.clear();
+        out.regions.clear();
+        return false;
+    };
+    if (!format.upload || !desc.memory || format.bytes == 0) return fail();
     const bool is3d = desc.dim == Dim::D3;
     const bool arrayed = desc.dim == Dim::D1Array || desc.dim == Dim::D2Array || desc.dim == Dim::Cube ||
                          desc.dim == Dim::CubeArray;
@@ -160,10 +172,7 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
     t.bytes_per_element = format.bytes;
     t.block_height_log2 = desc.block_height_log2;
     const nx::gpu::TextureLayout layout = nx::gpu::describe_texture(t);
-    if (layout.levels.empty()) return false;
-
-    std::vector<uint8_t>& elements = out.elements;
-    if (layout.linear_size > elements.max_size()) return false;
+    if (layout.levels.empty() || layout.linear_size > out.bytes.max_size()) return fail();
 
     // Validate the guest storage before allocating the intermediate buffer.
     uint64_t row_bytes = 0, rows = 0;
@@ -173,9 +182,9 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
         rows = layout.linear_size / row_bytes;
         const uint64_t storage = std::min<uint64_t>(desc.storage_size, SIZE_MAX);
         if (desc.stride < row_bytes || row_bytes > storage || rows - 1 > (storage - row_bytes) / desc.stride)
-            return false;
+            return fail();
     } else if (layout.tiled_size > desc.storage_size || layout.tiled_size > SIZE_MAX) {
-        return false;
+        return fail();
     }
 
     const auto decode = nx::gpu::Decode(format.decode);
@@ -184,33 +193,27 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
         case nx::gpu::Decode::bc:
         case nx::gpu::Decode::bc6h:
             if (!bc_format(format.nvn, bc) || format.bytes != nx::gpu::bc_block_bytes(bc) ||
-                format.block_width != 4 || format.block_height != 4) return false;
+                format.block_width != 4 || format.block_height != 4) return fail();
             break;
         case nx::gpu::Decode::astc:
             if (format.bytes != 16 || format.block_width < 4 || format.block_width > 12 ||
-                format.block_height < 4 || format.block_height > 12) return false;
+                format.block_height < 4 || format.block_height > 12) return fail();
             break;
         case nx::gpu::Decode::none: break;
-        default: return false;
+        default: return fail();
     }
-    LinearData& result = out;
     // In pieces of an eighth of what each thread would get, for the threads that are held up.
     static const nx::gpu::ShareRows with_crew = [](uint64_t count, const std::function<void(uint64_t, uint64_t)>& part) {
         row_crew().run(count, std::max<uint64_t>(count / 32, 1), part);
     };
     static const nx::gpu::ShareRows alone;
     const nx::gpu::ShareRows& share = shared ? with_crew : alone;
-    const auto fail = [&] {
-        out.bytes.clear();
-        out.regions.clear();
-        return false;
-    };
-    result.regions.reserve(layout.levels.size());
+    out.regions.reserve(layout.levels.size());
     uint64_t decoded_end = 0;
     constexpr auto bc_output = nx::gpu::BcOutput::packed;
     const uint64_t decoded_texel = decode == nx::gpu::Decode::astc ? 4 : nx::gpu::bc_decoded_bytes(bc, bc_output);
-    const uint64_t max_bytes = std::min(max_output, result.bytes.max_size());
-    if (decode == nx::gpu::Decode::none && layout.linear_size > max_bytes) return false;
+    const uint64_t max_bytes = std::min(max_output, out.bytes.max_size());
+    if (decode == nx::gpu::Decode::none && layout.linear_size > max_bytes) return fail();
     for (uint32_t level = 0; level < layout.levels.size(); ++level) {
         const nx::gpu::LevelLayout& l = layout.levels[level];
         VkBufferImageCopy r{};
@@ -226,7 +229,7 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
             if (area > (max_bytes - r.bufferOffset) / slices / decoded_texel) return fail();
             decoded_end = r.bufferOffset + area * slices * decoded_texel;
         }
-        result.regions.push_back(r);
+        out.regions.push_back(r);
     }
 
     const size_t input_size = static_cast<size_t>(layout.linear_size);
@@ -249,7 +252,8 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
             auto* const staged = place(bytes);
             if (!staged) return fail();
             std::memcpy(staged, desc.memory, bytes);
-            result.regions.front().bufferRowLength = uint32_t(row_texels);
+            out.regions.front().bufferRowLength = uint32_t(row_texels);
+            out.bytes.clear();
             return true;
         }
     }
@@ -263,9 +267,12 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
             auto* const staged = place(input_size);
             if (!staged) return fail();
             into = {staged, input_size};
+        } else if (decode != nx::gpu::Decode::none) {
+            into = out.scratch.for_write(input_size);
         } else {
-            elements.resize(input_size);
-            into = elements;
+            out.bytes.clear();
+            out.bytes.resize(input_size);
+            into = out.bytes;
         }
         if (desc.stride) {
             for (uint64_t y = 0; y < rows; ++y)
@@ -282,23 +289,32 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
             if (!staged) return fail();
             std::memcpy(staged, input.data(), input_size);
         }
+        out.bytes.clear();
     } else if (decode == nx::gpu::Decode::none) {
-        if (tight) result.bytes.assign(input.begin(), input.end());
-        else result.bytes.swap(elements);
+        if (tight) out.bytes.assign(input.begin(), input.end());
     } else {
         const size_t output_size = static_cast<size_t>(decoded_end);
         uint8_t* destination = place ? place(output_size) : nullptr;
-        if (!destination) {
-            result.bytes.resize(output_size);
-            destination = result.bytes.data();
+        const bool buffered = !destination;
+        if (buffered) {
+            out.bytes.resize(output_size);
+            destination = out.bytes.data();
+        } else {
+            out.bytes.clear();
         }
         const std::span<uint8_t> output(destination, output_size);
+        size_t previous_end = 0;
         for (size_t level = 0; level < layout.levels.size(); ++level) {
             const nx::gpu::LevelLayout& l = layout.levels[level];
             const uint32_t slices = layout.layers * l.depth;
             const auto src = input.subspan(l.linear_offset, l.linear_layer_size * layout.layers);
             const size_t mip_size = size_t(l.width) * l.height * slices * size_t(decoded_texel);
-            const auto dst = output.subspan(result.regions[level].bufferOffset, mip_size);
+            const size_t offset = size_t(out.regions[level].bufferOffset);
+            // The decoder fills the texels. Only the alignment gaps need zeroing in the CPU copy.
+            if (buffered && offset > previous_end)
+                std::fill(output.begin() + previous_end, output.begin() + offset, uint8_t{0});
+            previous_end = offset + mip_size;
+            const auto dst = output.subspan(offset, mip_size);
             if (decode == nx::gpu::Decode::astc)
                 nx::gpu::decode_astc(src, l.width, l.height, slices, format.block_width, format.block_height, format.srgb,
                                      dst, share);

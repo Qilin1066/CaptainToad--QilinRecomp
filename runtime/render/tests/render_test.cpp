@@ -94,7 +94,8 @@ void check_texture_storage() {
     const std::vector<uint8_t> expected{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
     LinearData out;
     expect(linear_data(desc, format, out) && out.bytes == expected && out.regions.size() == 1 &&
-               out.regions[0].imageSubresource.layerCount == 2, "pitched upload contains all rows of both layers");
+               out.regions[0].imageSubresource.layerCount == 2 && out.scratch.capacity() == 0,
+           "native pitched upload contains all rows without decoder scratch");
     desc.storage_size -= 1;
     expect(!linear_data(desc, format, out) && out.bytes.empty() && out.regions.empty(),
            "short pitched storage leaves no partially prepared upload");
@@ -183,6 +184,38 @@ void check_texture_storage() {
            "software BC decoding writes both mips directly to the requested upload memory");
     expect(linear_data(desc, format, direct, refuse) && direct.bytes == out.bytes && direct.regions.size() == 2,
            "declined decoded placement falls back to ordinary CPU memory");
+
+    {
+        auto odd_shape = tiled_desc;
+        odd_shape.width = odd_shape.height = 5;
+        odd_shape.levels = 3;
+        const auto odd_layout = nx::gpu::describe_texture(odd_shape);
+        std::vector<uint8_t> blocks(odd_layout.tiled_size);
+        for (const auto& level : odd_layout.levels) {
+            std::vector<uint8_t> solid_red(level.linear_layer_size);
+            for (size_t i = 0; i < solid_red.size(); i += 8) solid_red[i + 1] = 0xf8;
+            expect(nx::gpu::swizzle(solid_red, std::span(blocks).subspan(level.tiled_offset, level.tiled_size), level.surface),
+                   "odd BC fixture fills its tiled mip");
+        }
+        auto odd = desc;
+        odd.width = odd.height = 5;
+        odd.levels = 3;
+        odd.memory = blocks.data();
+        odd.storage_size = blocks.size();
+        LinearData reused;
+        reused.bytes.resize(132, 0x93);
+        std::ranges::fill(reused.scratch.for_write(odd_layout.linear_size), uint8_t{0x93});
+        const auto red_texels = [](std::span<const uint8_t> bytes) {
+            for (size_t i = 0; i < bytes.size(); i += 4)
+                if (bytes[i] != 255 || bytes[i + 1] != 0 || bytes[i + 2] != 0 || bytes[i + 3] != 255) return false;
+            return true;
+        };
+        const std::span<const uint8_t> decoded = linear_data(odd, format, reused) ? std::span(reused.bytes) : std::span<uint8_t>{};
+        expect(decoded.size() == 132 && reused.regions.size() == 3 && reused.regions[1].bufferOffset == 112 &&
+                   red_texels(decoded.first(100)) && std::ranges::all_of(decoded.subspan(100, 12), [](uint8_t b) { return b == 0; }) &&
+                   red_texels(decoded.subspan(112)),
+               "reused decode buffers replace all mip texels and zero only the output alignment gap");
+    }
 
     // Tight BC1 data can be decoded straight from guest storage, including the last array layer.
     const std::array<uint8_t, 16> two_blocks{0, 0xF8, 0, 0, 0, 0, 0, 0, 0x1F, 0, 0, 0, 0, 0, 0, 0};

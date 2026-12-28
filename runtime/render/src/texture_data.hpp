@@ -7,6 +7,8 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <span>
 #include <vector>
 
 #include "nx/render/render.hpp"
@@ -48,10 +50,21 @@ struct TextureSourceCheck {
     uint64_t fingerprint(const uint8_t* memory) const;
 };
 
+// Repacking writes every byte a decoder reads. Alignment gaps between mips are never read.
+class TextureScratch {
+public:
+    std::span<uint8_t> for_write(size_t size);
+    size_t capacity() const { return data_ ? capacity_ : 0; }
+
+private:
+    std::unique_ptr<uint8_t[]> data_;
+    size_t capacity_ = 0;
+};
+
 struct LinearData {
     std::vector<uint8_t> bytes;
     std::vector<VkBufferImageCopy> regions;  // into the image, bufferOffset into bytes
-    std::vector<uint8_t> elements;           // linear_data's working memory
+    TextureScratch scratch;                // repacked input to software decoders
 };
 // Every level and layer of the texture's storage, deswizzled and decoded. False (and nothing) if the storage is missing or too
 // small for what the description says.

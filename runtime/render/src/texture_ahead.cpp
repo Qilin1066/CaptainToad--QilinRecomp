@@ -171,7 +171,7 @@ TextureAhead::Counts TextureAhead::counts() const {
 
 void TextureAhead::work() {
     lower_this_thread();
-    LinearData elements;  // (its working memory, kept from one to the next)
+    TextureScratch scratch;  // working memory kept from one decode to the next
     std::unique_lock lock(mutex_);
     for (;;) {
         wake_.wait(lock, [&] { return !queue_.empty(); });
@@ -186,14 +186,13 @@ void TextureAhead::work() {
         reading_ = desc;
         lock.unlock();
         LinearData data;
-        data.elements.swap(elements.elements);
+        data.scratch = std::move(scratch);
         TextureSourceCheck source;
         const bool decoded = [&] {
             const qilin::host::MayFail spare;  // (a head start isn't worth waiting for memory)
             return linear_data(desc, format, data, {}, false, kMostBytes, &source);
         }();
-        elements.elements.swap(data.elements);
-        data.elements = {};
+        scratch = std::move(data.scratch);
         lock.lock();
         busy_ = false;
         const auto now = entries_.find(id);
@@ -211,7 +210,7 @@ void TextureAhead::work() {
         }
         // The oldest that nothing has drawn make room.
         while (bytes_ > kMostBytes) drop(entries_.find(held_.front())->second);
-        if (elements.elements.capacity() > (size_t{16} << 20)) elements = {};
+        if (scratch.capacity() > (size_t{16} << 20)) scratch = {};
         idle_.notify_all();
     }
 }
