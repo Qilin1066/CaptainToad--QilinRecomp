@@ -3201,7 +3201,9 @@ bool Replayer::show(const HeldPresent& p) {
     const PresentFrame& shown = p.shown;
     const bool accepted = display_.present_image(shown.image, shown.view, shown.width, shown.height, p.aspect,
                                                  p.enlarged.height ? p.enlarged.height : shown.height, p.enlarged);
-    last_shown_ = shown, last_enlarged_ = p.enlarged;
+    // The rejected source may have no view, and the next replay can overwrite it.
+    last_shown_ = accepted ? shown : PresentFrame{};
+    last_enlarged_ = accepted ? p.enlarged : qilin::host::Enlarged{};
     store_->end_frame();
     if (accepted) {
         const uint64_t count = inbox().presents.fetch_add(1, std::memory_order_release) + 1;

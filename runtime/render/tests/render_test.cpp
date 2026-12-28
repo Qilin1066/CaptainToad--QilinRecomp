@@ -3325,11 +3325,13 @@ int main() {
     {
         const uint64_t shown = presented();
         const uint64_t sequence = last_present().number;
+        expect(!screenshot().rgba.empty(), "display rejection: the accepted picture can be captured");
         set_present_filter([](VkCommandBuffer, PresentFrame frame) { frame.view = VK_NULL_HANDLE; return frame; });
         present(kWindow);
         finish();
         expect(presented() == shown && last_present().number == sequence + 1 && !last_present().has_image,
                "display rejection: an immediate present retires without a shown picture");
+        expect(screenshot().rgba.empty(), "display rejection: an unshown image cannot be captured");
 
         set_present_at_flip(true);
         const uint64_t flip = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3346,6 +3348,7 @@ int main() {
         finish();
         expect(presented() == shown + 1 && last_present().number == sequence + 3 && last_present().has_image,
                "display rejection: the next accepted picture is shown and counted");
+        expect(!screenshot().rgba.empty(), "display rejection: capture works again after the next accepted picture");
     }
     destroy_program(kFlat);
     destroy_texture(kWindow);
