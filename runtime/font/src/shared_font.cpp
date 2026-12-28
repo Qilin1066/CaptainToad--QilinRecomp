@@ -159,13 +159,19 @@ std::vector<uint8_t> character_map(const Read& read, uint32_t face) {
     }
     const unsigned tables = be16(head + 4);
     uint64_t cmap = 0;
+    uint32_t cmap_size = 0;
     for (unsigned i = 0; i < tables && !cmap; ++i) {
         if (!read(at + 12 + uint64_t{16} * i, head)) return {};
-        if (be32(head) == 0x636D6170u) cmap = be32(head + 8);  // 'cmap'
+        if (be32(head) == 0x636D6170u) {  // 'cmap'
+            cmap = be32(head + 8);
+            cmap_size = be32(head + 12);
+        }
     }
-    if (!cmap || !read(cmap, std::span(head).first(4))) return {};
+    if (!cmap || cmap_size < 4 || !read(cmap, std::span(head).first(4))) return {};
     const unsigned maps = be16(head + 2);
-    uint64_t best = 0;
+    const uint32_t records_end = 4 + 8 * maps;
+    if (records_end > cmap_size) return {};
+    uint32_t best = 0;
     int best_rank = 0;
     for (unsigned i = 0; i < maps; ++i) {
         if (!read(cmap + 4 + uint64_t{8} * i, std::span(head).first(8))) return {};
@@ -175,15 +181,16 @@ std::vector<uint8_t> character_map(const Read& read, uint32_t face) {
                          : platform == 3 && encoding == 1                           ? 2
                          : platform == 0 && encoding < 4                            ? 1
                                                                                     : 0;
-        if (rank > best_rank) best_rank = rank, best = cmap + be32(head + 4);
+        if (rank > best_rank) best_rank = rank, best = be32(head + 4);
     }
-    if (!best || !read(best, std::span(head).first(8))) return {};
+    if (best < records_end || best > cmap_size || cmap_size - best < 8 || !read(cmap + best, std::span(head).first(8)))
+        return {};
     const unsigned format = be16(head);
     const uint32_t size = format == 4 ? be16(head + 2) : format == 12 ? be32(head + 4) : 0;
-    if (size < 16 || size > (4u << 20)) return {};
+    if (size < 16 || size > (4u << 20) || size > cmap_size - best) return {};
     std::vector<uint8_t> map(size);
     // (Some fonts' format 4 says more than the file holds.)
-    if (!read(best, map)) return {};
+    if (!read(cmap + best, map)) return {};
     return map;
 }
 

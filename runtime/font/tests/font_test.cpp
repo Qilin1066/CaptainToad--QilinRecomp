@@ -257,6 +257,12 @@ int main() {
             const auto one = font_with(1, korean, wide);
             check(is_sfnt(one) && font_has(one, 0xAC00) && font_has(one, 0xD55C) && !font_has(one, 0xAC01) &&
                       !font_has(one, 'A') && !font_has(one, 0x10FFFF), "a font's character map is read");
+            auto short_table = one;
+            --short_table[27];  // Shorten the cmap table directory entry, leaving the trailing file bytes intact.
+            check(is_sfnt(short_table) && !font_has(short_table, 0xD55C),
+                  "character maps cannot borrow bytes beyond the table's declared length");
+            short_table[27] = 4;  // Header only. The encoding record now sits outside the cmap table.
+            check(!font_has(short_table, 0xAC00), "encoding records must fit inside the cmap table");
             for (size_t cut = 0; cut < one.size(); ++cut) (void)font_has(std::span(one).first(cut), 0xD55C);
         }
         auto indexed = font_with(1, U"A", false);
