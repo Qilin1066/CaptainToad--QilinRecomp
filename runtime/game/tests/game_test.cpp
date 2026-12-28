@@ -51,6 +51,10 @@ nx::ModuleInfo g_info{};
 std::vector<nx::Fn> g_table;
 nx::LoadedModule g_main{};
 const GameVersion* g_v130 = nullptr;
+constexpr uint64_t kTestStarControl = 0x13f8c0, kTestStageAppear = 0x2499f0, kTestStageControl = 0x24a220;
+constexpr uint64_t kTestSceneIsGoal = 0x24bce0, kTestSetNerve = 0x361670, kTestPlayerPos = 0x371560, kTestSetTrans = 0x31f720;
+bool g_test_stage_goal = false;
+int g_test_stage_entries = 0, g_test_stage_wins = 0, g_test_star_moves = 0;
 }  // namespace
 
 namespace nx {
@@ -64,6 +68,16 @@ void log(const char* fmt, ...) {
 alignas(8) uint8_t g_vr_director[0x28]{};  // VRDirector: for the goggles (+0x20)
 uint64_t g_vr_instance_at = 0;
 uint64_t find_symbol(const char* name) {
+    if (g_test_stage_goal) {
+        static constexpr std::pair<const char*, uint64_t> symbols[] = {
+            {"_ZN8GoalItem7controlEv", kTestStarControl}, {"_ZN10StageScene6appearEv", kTestStageAppear},
+            {"_ZN10StageScene7controlEv", kTestStageControl}, {"_ZNK10StageScene6isGoalEv", kTestSceneIsGoal},
+            {"_ZN2al8setNerveEPNS_9IUseNerveEPKNS_5NerveE", kTestSetNerve},
+            {"_ZN2al12getPlayerPosEPKNS_9LiveActorEi", kTestPlayerPos}, {"_ZN2al8setTransEPNS_9LiveActorERKN4sead7Vector3IfEE", kTestSetTrans},
+        };
+        for (const auto& [symbol, offset] : symbols)
+            if (std::strcmp(name, symbol) == 0) return kModuleBase + offset;
+    }
     if (!std::strcmp(name, "_ZN10VRDirector9sInstanceE")) return reinterpret_cast<uint64_t>(&g_vr_instance_at);
     if (!g_v130) return 0;
     for (const HookSite& s : g_v130->sites)
@@ -72,9 +86,15 @@ uint64_t find_symbol(const char* name) {
 }
 const LoadedModule* module_at(uint64_t addr) { return addr == kModuleBase ? &g_main : nullptr; }
 void flush_log() {}
-// Only the registerSampler_ override calls game code by address, and nothing here runs it (it needs the game's
-// memory; TOAD_SAMPLER_HOOK=verify checks it against the game's own).
-void call(CPU&, uint64_t target) {
+void call(CPU& c, uint64_t target) {
+    if (g_test_stage_goal) {
+        switch (target - kModuleBase) {
+        case kTestSceneIsGoal: c.x[0] = 0; return;
+        case kTestSetNerve: ++g_test_stage_wins; return;
+        case kTestPlayerPos: c.x[0] = 0x8000; return;
+        case kTestSetTrans: ++g_test_star_moves; return;
+        }
+    }
     std::fprintf(stderr, "FAIL: nx::call(%#llx)\n", static_cast<unsigned long long>(target));
     std::abort();
 }
@@ -2027,6 +2047,55 @@ static void test_start_stage_request() {
     check(match_course(parse_stage_request("Nowhere"), rows, 3) == nullptr, "unknown: none");
 }
 
+static void test_start_stage_goal_reset() {
+    const char* const previous = std::getenv("TOAD_START_STAGE");
+    const std::string original = previous ? previous : "";
+#if defined(_WIN32)
+    _putenv_s("TOAD_START_STAGE", "+goal");
+#else
+    setenv("TOAD_START_STAGE", "+goal", 1);
+#endif
+    nx::ModuleInfo info{};
+    info.text = kTestStarControl;
+    info.text_size = kTestStageControl - info.text + 4;
+    std::vector<nx::Fn> table(info.text_size / 4);
+    const auto entry_at = [&](uint64_t offset) -> nx::Fn& { return table[(offset - info.text) / 4]; };
+    const nx::Fn own = +[](nx::CPU&) {};
+    entry_at(kTestStarControl) = entry_at(kTestStageControl) = own;
+    entry_at(kTestStageAppear) = +[](nx::CPU&) { ++g_test_stage_entries; };
+    nx::LoadedModule test_module{};
+    test_module.info = &info, test_module.base = nx::kModuleBase, test_module.table = table.data();
+    g_test_stage_goal = true;
+    install_start_stage(test_module);
+#if defined(_WIN32)
+    _putenv_s("TOAD_START_STAGE", original.c_str());
+#else
+    if (original.empty()) unsetenv("TOAD_START_STAGE");
+    else setenv("TOAD_START_STAGE", original.c_str(), 1);
+#endif
+    auto cpu = std::make_unique<nx::CPU>();
+    const auto run = [&](uint64_t offset, uint64_t object, int ticks) {
+        for (int i = 0; i < ticks; ++i) {
+            cpu->x[0] = object;
+            entry_at(offset)(*cpu);
+        }
+    };
+    constexpr uint64_t scene = 0x1000, star = 0x2000;
+    run(kTestStageAppear, scene, 1);
+    run(kTestStageControl, scene, 1499);
+    run(kTestStarControl, star, 299);
+    check(g_test_stage_wins == 0 && g_test_star_moves == 0, "+goal acts only after its delays");
+    run(kTestStageAppear, scene, 1);  // A retry can reuse both guest addresses.
+    run(kTestStageControl, scene, 1);
+    run(kTestStarControl, star, 1);
+    check(g_test_stage_wins == 0 && g_test_star_moves == 0, "+goal restarts both timers after a stage appears again");
+    run(kTestStageControl, scene, 1499);
+    run(kTestStarControl, star, 299);
+    check(g_test_stage_entries == 2 && g_test_stage_wins == 1 && g_test_star_moves == 1,
+          "+goal runs the original stage appearance and its full delays still end the retried stage");
+    g_test_stage_goal = false;
+}
+
 // The sampler list's order: what a shaker sort that swaps neighbours with the greater key first leaves (the game's
 // registerSampler_), on made-up lists and, with TOAD_SAMPLER_CASES (written by TOAD_SAMPLER_HOOK=verify), on the
 // lists the game sorted and the order it left them in.
@@ -2325,6 +2394,7 @@ int main() {
     test_display();
     test_overrides();
     test_course_card();
+    test_start_stage_goal_reset();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

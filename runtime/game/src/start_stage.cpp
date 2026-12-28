@@ -141,7 +141,9 @@ bool g_goal = false, g_best = false;  // "+goal", "+best"
 constexpr int kGoalComesAfter = 300;  // updates of the star: past the course's start scene
 constexpr int kWonAfter = 1500;       // updates of a course whose star didn't come
 constexpr uint64_t kSceneGoalNerve = 0x1004a98;  // StageScene's, which StageScene::isGoal asks for
-Fn g_goal_control = nullptr, g_scene_control = nullptr;
+Fn g_goal_control = nullptr, g_scene_appear = nullptr, g_scene_control = nullptr;
+int g_star_updates = 0, g_stage_updates = 0;
+uint64_t g_last_star = 0;
 uint64_t g_player_pos = 0, g_set_trans = 0, g_scene_goal = 0;
 uint64_t g_set_season = 0, g_entry_player = 0, g_start_stage = 0, g_title_load = 0;
 
@@ -311,16 +313,23 @@ void hook_stage_appear(CPU& c) {
         }
 }
 
+// The stage may be retried or retired before a goal, and the next scene and star may reuse the same addresses.
+void hook_scene_appear(CPU& c) {
+    g_star_updates = g_stage_updates = 0;
+    g_last_star = 0;
+    g_scene_appear(c);
+}
+
 // GoalItem::control(this in x0), the star that ends a course, each frame: some seconds into the course it goes to where
 // the player is, so a run without a player reaches what follows (the results, the next page, the endings).
 void hook_goal_control(CPU& c) {
     const uint64_t star = c.x[0];
     g_goal_control(c);
-    static int updates = 0;
-    static uint64_t last_star = 0;
-    if (star != last_star) last_star = star, updates = 0;  // (the next course's)
-    if (++updates < kGoalComesAfter) return;
-    if (updates == kGoalComesAfter) log("start-stage: the star comes to the player");
+    if (star != g_last_star) g_last_star = star, g_star_updates = 0;
+    if (g_star_updates < kGoalComesAfter) {
+        if (++g_star_updates < kGoalComesAfter) return;
+        log("start-stage: the star comes to the player");
+    }
     call_guest(c, g_player_pos, star, 0);
     if (const uint64_t at = c.x[0]; at) call_guest(c, g_set_trans, star, at);
 }
@@ -329,10 +338,9 @@ void hook_goal_control(CPU& c) {
 void hook_scene_control(CPU& c) {
     const uint64_t scene = c.x[0];
     g_scene_control(c);
-    static int updates = 0;
     call_guest(c, g_scene_goal, scene);
-    if (c.x[0] & 1) updates = 0;  // over: the next one counts from the start
-    else if (++updates == kWonAfter) {
+    if (c.x[0] & 1) g_stage_updates = 0;
+    else if (g_stage_updates < kWonAfter && ++g_stage_updates == kWonAfter) {
         log("start-stage: the course is taken as won");
         call_guest(c, g_set_nerve, scene, g_base + kSceneGoalNerve);
     }
@@ -376,6 +384,10 @@ int install_start_stage(const LoadedModule& m) {
         g_set_nerve = find_symbol("_ZN2al8setNerveEPNS_9IUseNerveEPKNS_5NerveE");
         Fn* play = scene ? table_entry(m, scene - m.base) : nullptr;
         if (play && *play && g_set_nerve && g_scene_goal == m.base + 0x24bce0) g_scene_control = *play, *play = &hook_scene_control;
+        const uint64_t appear = find_symbol("_ZN10StageScene6appearEv");
+        if (appear == m.base + 0x2499f0 && (g_goal_control || g_scene_control)) {
+            if (Fn* start = table_entry(m, appear - m.base); start && *start) g_scene_appear = *start, *start = &hook_scene_appear;
+        }
     }
     g_req = parse_stage_request(g_text);
     if (g_req.kind == StageRequest::None) return 0;  // (+goal alone: the game's own start)
