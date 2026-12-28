@@ -375,9 +375,18 @@ private:
     VkShaderModule vertex_module(const ProgramTemplate& t, const PipelineKey& key);
     bool make_module(const nx::gpu::ShaderInfo& info, uint32_t uint_inputs, uint32_t sint_inputs, uint32_t float_inputs,
                      uint32_t unwritten_inputs, bool late_tests, VkShaderModule& m, uint8_t& taken);
+    struct ProgramIdentity {
+        Hash128 content;
+        uint32_t stage_mask;
+        std::array<Hash128, 6> stages;
+        bool retry = false;
+    };
+    static ProgramIdentity identify(const std::array<const nx::gpu::ShaderInfo*, 6>& infos);
     // `passing`: made for the caller alone, its modules too (which the caller destroys), and null if the program is known.
     const ProgramTemplate* program_from(const std::array<const nx::gpu::ShaderInfo*, 6>& infos,
                                         std::unique_ptr<ProgramTemplate>* passing = nullptr);
+    const ProgramTemplate* program_from(const std::array<const nx::gpu::ShaderInfo*, 6>& infos,
+                                        const ProgramIdentity& identity, std::unique_ptr<ProgramTemplate>* passing = nullptr);
     GraphicsEntry* entry(const ProgramTemplate& t, const PipelineKey& key, bool& created);
     bool claim_and_build(GraphicsEntry& e);
     void build(GraphicsEntry& e);

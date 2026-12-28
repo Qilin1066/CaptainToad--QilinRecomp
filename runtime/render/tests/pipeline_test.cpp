@@ -785,6 +785,10 @@ void test_store(const std::filesystem::path& folder) {
         partial.prebuild_now(pack);
         expect(partial.stats().record_loaded == 2 && partial.stats().prebuild_jobs == 0,
                "partial shader pack: the journal is loaded but its fragment stage is missing");
+        const ShaderStage incomplete[] = {stages[0], stages[1], {}};
+        partial.announce(incomplete);
+        expect(partial.stats().programs_new == 0 && !partial.program(incomplete)->valid,
+               "an incomplete binding does not reserve the signature of its known stages");
         partial.announce(stages);
         partial.wait_idle();
         expect(partial.stats().built_at_load == 2 && partial.stats().graphics == 2,

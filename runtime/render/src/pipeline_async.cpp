@@ -491,40 +491,54 @@ bool PipelineStore::make_module(const nx::gpu::ShaderInfo& info, uint32_t uint_i
     return true;
 }
 
-const ProgramTemplate* PipelineStore::program(std::span<const ShaderStage> stages) {
+static std::optional<std::array<const nx::gpu::ShaderInfo*, 6>> program_infos(std::span<const ShaderStage> stages) {
+    if (stages.empty()) return std::nullopt;
     std::array<const nx::gpu::ShaderInfo*, 6> infos{};
-    bool complete = !stages.empty();
     for (const ShaderStage& st : stages) {
-        if (!st.info || size_t(st.info->stage) >= 6) {
-            complete = false;
-            break;
-        }
+        if (!st.info || size_t(st.info->stage) >= infos.size()) return std::nullopt;
         infos[size_t(st.info->stage)] = st.info;
     }
-    if (!complete) {
-        static const ProgramTemplate invalid;
-        return &invalid;
-    }
-    return program_from(infos);
+    return infos;
+}
+
+const ProgramTemplate* PipelineStore::program(std::span<const ShaderStage> stages) {
+    if (const auto infos = program_infos(stages)) return program_from(*infos);
+    static const ProgramTemplate invalid;
+    return &invalid;
+}
+
+PipelineStore::ProgramIdentity PipelineStore::identify(const std::array<const nx::gpu::ShaderInfo*, 6>& infos) {
+    KeyRecord r;
+    bool retry = false;
+    for (size_t s = 0; s < infos.size(); ++s)
+        if (infos[s]) {
+            r.stage_mask |= 1u << s;
+            auto& h = r.stages[s];
+            if (!infos[s]->kept_hash.get(h.lo, h.hi)) {
+                h = stage_hash(*infos[s]);
+                // A lazy stage whose code was unavailable may read successfully on a worker.
+                if (infos[s]->late && !infos[s]->kept_hash.get(h.lo, h.hi)) retry = true;
+            }
+        }
+    return {program_hash(r), r.stage_mask, r.stages, retry};
 }
 
 const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gpu::ShaderInfo*, 6>& infos,
                                                    std::unique_ptr<ProgramTemplate>* passing) {
-    KeyRecord r;
-    for (size_t s = 0; s < 6; ++s)
-        if (infos[s]) {
-            r.stage_mask |= 1u << s;
-            r.stages[s] = stage_hash(*infos[s]);
-        }
-    const Hash128 content = program_hash(r);
+    return program_from(infos, identify(infos), passing);
+}
+
+const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gpu::ShaderInfo*, 6>& infos,
+                                                   const ProgramIdentity& identity, std::unique_ptr<ProgramTemplate>* passing) {
+    const Hash128 content = identity.content;
     {
         std::lock_guard lock(mutex_);
         if (auto it = templates_.find(content); it != templates_.end()) return passing ? nullptr : it->second.get();
     }
     auto t = std::make_unique<ProgramTemplate>();
     t->content = content;
-    t->stage_mask = r.stage_mask;
-    t->stage_hashes = r.stages;
+    t->stage_mask = identity.stage_mask;
+    t->stage_hashes = identity.stages;
     t->infos = infos;
     if (const auto* const last = infos[size_t(Stage::fragment)])
         t->in_place = std::ranges::any_of(last->textures, [](const auto& x) { return (x.flags & kReadInPlace) != 0; });
@@ -670,16 +684,13 @@ VkResult PipelineStore::layouts_for(ProgramTemplate& t) {
 void PipelineStore::announce(std::span<const ShaderStage> stages) {
     if (shut_) return;
     programs_created_.fetch_add(1, std::memory_order_relaxed);
+    const auto infos = program_infos(stages);
+    if (!infos) return;
     // The game makes all of its programs as it boots (some 9,300, many of them the same stages again): only one whose
     // content wasn't made before is new, and only one this machine recorded states of has anything to build now. (Its
     // other states are built at their first draw, behind a loading screen: loading().)
-    KeyRecord r;
-    for (const ShaderStage& st : stages)
-        if (st.info && size_t(st.info->stage) < 6) {
-            r.stage_mask |= 1u << size_t(st.info->stage);
-            r.stages[size_t(st.info->stage)] = stage_hash(*st.info);
-        }
-    const Hash128 content = program_hash(r);
+    const ProgramIdentity identity = identify(*infos);
+    const Hash128 content = identity.content;
     if (!seen_programs_.insert(content).second) return;
     programs_new_.fetch_add(1, std::memory_order_relaxed);
     if (created_any_ && frames_ - last_created_frame_ >= kCourseFrames) course_ = true, course_asked_ = 0;
@@ -696,23 +707,22 @@ void PipelineStore::announce(std::span<const ShaderStage> stages) {
         if (made || !course_ || !library_ || !options_.undrawn || course_asked_ >= kMostOfCourse) return;
         ++course_asked_;
         queue_->push(
-            [this, copy = std::vector<ShaderStage>(stages.begin(), stages.end())] {
-                const ProgramTemplate* const t = program(copy);
+            [this, bindings = *infos, identity] {
+                const ProgramTemplate* const t = identity.retry ? program_from(bindings) : program_from(bindings, identity);
                 if (t->valid && drawable(*t) && build_parts(*t)) parts_ahead_.fetch_add(1, std::memory_order_relaxed);
             },
             CompileQueue::Priority::later);
         return;
     }
     // Built at once on a worker while the game loads (its draws come after the load, which waits for them: loading()).
-    std::vector<ShaderStage> owned(stages.begin(), stages.end());
     load_pending_.fetch_add(1, std::memory_order_acq_rel);
     const bool queued = queue_->push(
-        [this, copy = std::move(owned)] {
+        [this, bindings = *infos, identity] {
             struct Done {
                 std::atomic<int64_t>& n;
                 ~Done() { n.fetch_sub(1, std::memory_order_acq_rel); }
             } done{load_pending_};
-            const ProgramTemplate* t = program(copy);
+            const ProgramTemplate* t = identity.retry ? program_from(bindings) : program_from(bindings, identity);
             if (t->valid) build_for_load(*t);
         },
         CompileQueue::Priority::now);
