@@ -95,7 +95,7 @@ private:
     // False where the graphics memory for it can't be had: the picture is shown without that pass then.
     bool make_target(Target& target, Size size, VkFormat format, VkImageUsageFlags usage);
     void destroy_target(Target& t);
-    void drop_unused(unsigned& unused, bool used, Target Slot::* target);
+    bool can_retire(unsigned& unused, bool used, Target Slot::* target) const;
     VkDescriptorPool make_pool();
     Descriptor allocate_set(VkImageView view);
     void free_set(Descriptor& descriptor);

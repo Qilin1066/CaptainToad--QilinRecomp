@@ -336,11 +336,9 @@ void Post::draw(VkCommandBuffer cmd, Pass pass, VkDescriptorSet source, Size sou
 }
 
 // A pass turned off gives its images back once nothing shows them: the third frame without it.
-void Post::drop_unused(unsigned& unused, bool used, Target Slot::* target) {
-    unused = used ? 0 : std::min(unused + 1, 4u);
-    if (unused != 3 || (!(slots_[0].*target).image.image && !(slots_[1].*target).image.image)) return;
-    check(vkDeviceWaitIdle(gpu_.device), "vkDeviceWaitIdle");
-    for (Slot& slot : slots_) destroy_target(slot.*target);
+bool Post::can_retire(unsigned& unused, bool used, Target Slot::* target) const {
+    unused = used ? 0 : std::min(unused + 1, 3u);
+    return unused == 3 && ((slots_[0].*target).image.image || (slots_[1].*target).image.image);
 }
 
 Frame Post::process(VkCommandBuffer cmd, const Frame& src, Size shown, bool fxaa, bool downscale) {
@@ -348,16 +346,20 @@ Frame Post::process(VkCommandBuffer cmd, const Frame& src, Size shown, bool fxaa
     const Size size{src.width, src.height};
     const Size area = downscale ? area_size(size, shown) : size;
     const bool shrink = area.width != size.width || area.height != size.height;
-    drop_unused(fxaa_unused_, fxaa, &Slot::fxaa);
-    drop_unused(area_unused_, shrink, &Slot::area);
-    if (!fxaa && !shrink) return src;
+    const bool retire_fxaa = can_retire(fxaa_unused_, fxaa, &Slot::fxaa);
+    const bool retire_area = can_retire(area_unused_, shrink, &Slot::area);
     Slot& slot = slots_[next_];
-    next_ ^= 1;
-    const VkFormat format = output_format(src.format);
+    const VkFormat format = fxaa || shrink ? output_format(src.format) : VK_FORMAT_UNDEFINED;
     const bool replace_fxaa = fxaa && needs_target(slot.fxaa, size, format);
     const bool replace_area = shrink && needs_target(slot.area, area, format);
-    if ((replace_fxaa && slot.fxaa.image.image) || (replace_area && slot.area.image.image))
+    if (retire_fxaa || retire_area || (replace_fxaa && slot.fxaa.image.image) || (replace_area && slot.area.image.image))
         check(vkDeviceWaitIdle(gpu_.device), "vkDeviceWaitIdle");
+    for (Slot& retired : slots_) {
+        if (retire_fxaa) destroy_target(retired.fxaa);
+        if (retire_area) destroy_target(retired.area);
+    }
+    if (!fxaa && !shrink) return src;
+    next_ ^= 1;
     if (replace_fxaa && !make_target(slot.fxaa, size, format, kOutputUsage)) fxaa = false;
     const bool shrinks = shrink && (!replace_area || make_target(slot.area, area, format, kOutputUsage));
     if (!fxaa && !shrinks) return src;

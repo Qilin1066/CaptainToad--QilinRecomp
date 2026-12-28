@@ -488,6 +488,29 @@ int main() {
 
     test_recovery(g, display, fxaa_result);
 
+    // Both post passes can retire on the same frame after the user turns them off.
+    {
+        Post retiring(g.gpu);
+        const Frame large = g.upload(Picture(kOut * 2, kOut * 2));
+        g.run([&](VkCommandBuffer c) { retiring.process(c, large, shown_size, true, true); });
+        static PFN_vkDeviceWaitIdle wait_idle;
+        static unsigned waits;
+        waits = 0;
+        wait_idle = std::exchange(vkDeviceWaitIdle, +[](VkDevice device) {
+            ++waits;
+            return wait_idle(device);
+        });
+        for (int frame = 0; frame < 2; ++frame)
+            retiring.process(VK_NULL_HANDLE, large, shown_size, false, false);
+        const unsigned early_waits = waits;
+        retiring.process(VK_NULL_HANDLE, large, shown_size, false, false);
+        const unsigned retirement_waits = waits;
+        retiring.process(VK_NULL_HANDLE, large, shown_size, false, false);
+        vkDeviceWaitIdle = wait_idle;
+        expect(early_waits == 0 && retirement_waits == 1 && waits == 1,
+               "post passes retire together after one device-idle wait on the third unused frame");
+    }
+
     {
         std::vector<Frame> sources;
         Frame out;
