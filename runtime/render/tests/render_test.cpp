@@ -2359,6 +2359,39 @@ int main() {
         destroy_texture(recreated);
         destroy_texture(replaced);
     }
+    {
+        constexpr TextureId first = 0xA005, second = 0xA006, layered = 0xA007;
+        auto desc = target_desc(kRgba8, 8, 8, false);
+        create_texture(first, desc);
+        create_texture(second, desc);
+        desc.dim = Dim::D2Array, desc.depth = 2;
+        create_texture(layered, desc);
+        const SetRenderTargets sparse{{0, 0, first, 0, 0, 0, 0, second}, 0, {}};
+        SetRenderTargets aliased{{0, layered, 0, 0, 0, 0, layered}, 0, {}};
+        aliased.views[6].layer = 1;
+        driver.begin = std::exchange(vkCmdBeginRendering, watched_pass);
+        const uint32_t passes_before = driver.passes;
+        run({SetScissor{whole()}, sparse, ClearColor{2, {1, 0, 0, 1}, 0xF}, ClearColor{7, {0, 1, 0, 1}, 0xF},
+             SetRenderTargets{}});
+        finish();
+        expect(driver.passes == passes_before + 2, "two clears in sparse slots can both be deferred");
+        run({aliased, ClearColor{1, {0, 0, 1, 1}, 0xF}, ClearColor{6, {1, 1, 0, 1}, 0xF},
+             SetRenderTargets{}});
+        finish();
+        expect(driver.passes == passes_before + 3, "clears of two layers in sparse slots run together");
+        vkCmdBeginRendering = driver.begin;
+        const Rect small{0, 0, 8, 8};
+        run({CopyTexture{first, kWindow, 0, 0, small, small},
+             CopyTexture{second, kWindow, 0, 0, small, {8, 0, 8, 8}},
+             CopyTexture{layered, kWindow, 0, 0, small, {16, 0, 8, 8}},
+             CopyTexture{layered, kWindow, 0, 0, small, {24, 0, 8, 8}, 1, 1}});
+        present(kWindow);
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 3, 3, 255, 0, 0) && is(img, 11, 3, 0, 255, 0), "both deferred sparse clears reach the window");
+        expect(is(img, 19, 3, 0, 0, 255) && is(img, 27, 3, 255, 255, 0), "both layers of the aliased attachment are cleared");
+        for (TextureId texture : {first, second, layered}) destroy_texture(texture);
+    }
     destroy_texture(kCleared);
     pump();
     finish();

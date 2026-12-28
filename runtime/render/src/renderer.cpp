@@ -745,7 +745,7 @@ void Replayer::log_stats(uint64_t presents) {
         "uniform-sets-after-unrelated-bind", "uniform-places-kept-with-new-support", "read-hint-ranges-reused", "target-locations-reused",
         "fixed-feedback-lods-used", "feedback-pool-sources-reused", "same-draw-feedback-copies-reused",
         "clean-copy-mips-skipped", "join-barrier-entries-skipped", "indexed-mip-barriers", "overwritten-color-clears-skipped",
-        "held-drain-lookups-skipped", "held-queue-duplicates-skipped"};
+        "held-drain-lookups-skipped", "held-queue-duplicates-skipped", "held-uncleared-slots-skipped", "held-empty-alias-slots-skipped"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -2080,7 +2080,7 @@ bool Replayer::begin_pass() {
         return true;
     };
     pass_used_ = 0;
-    pass_clears_ = false;
+    pass_clear_slots_ = 0;
     pass_has_ = {};
     pass_write_pending_ = pass_base_readback_ = 0;
     pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
@@ -2170,11 +2170,11 @@ bool Replayer::begin_pass() {
         }
         const auto clear = [&](VkRenderingAttachmentInfo& a) {
             a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, a.clearValue = h.value;
-            pass_clears_ = true;
         };
         if (h.aspects & VK_IMAGE_ASPECT_COLOR_BIT) clear(pass_color_[k]);
         if (h.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) clear(pass_depth_);
         if (h.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) clear(pass_stencil_);
+        pass_clear_slots_ |= 1u << k;
     }
     // What was drawn into before this pass and is read during it, by the last frames' account.
     if (!read_later_.empty() && !pass_key) pass_key = targets_key();
@@ -2270,7 +2270,7 @@ void Replayer::start_pass() {
     vkCmdBeginRendering(cur_->cmd, &ri);
     ++stats_[kPasses];
     pass_begun_ = true;
-    pass_clears_ = false;
+    pass_clear_slots_ = 0;
 }
 
 void Replayer::split_levels(GpuImage& img, uint32_t level, uint32_t slot) {
@@ -2345,7 +2345,7 @@ void Replayer::end_pass() {
         pass_depth_read_ = false;
         return;
     }
-    if (pass_clears_ && !hold_clears()) start_pass();
+    if (pass_clear_slots_ && !hold_clears()) start_pass();
     if (pass_begun_) {
         vkCmdEndRendering(cur_->cmd);
         passes_->mark(cur_->cmd, size_t(cur_ - frames_.data()), "between passes");
@@ -2357,28 +2357,23 @@ void Replayer::end_pass() {
 }
 
 bool Replayer::hold_clears() {
-    const auto cleared = [&](size_t k) {
-        if (!pass_has_[k]) return false;
-        if (k < 8) return pass_color_[k].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
-        return pass_depth_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || pass_stencil_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
-    };
-    uint32_t deferred = 0;
-    for (size_t k = 0; k < pass_has_.size(); ++k) {
-        if (!cleared(k)) continue;
-        const TextureId id = k == 8 ? targets_.depth : targets_.colors[k];
-        const auto& img = pass_textures_[k]->gpu;
+    for (uint32_t pending = pass_clear_slots_; pending; pending &= pending - 1) {
+        const auto k = std::countr_zero(pending);
+        const Texture* const texture = pass_textures_[k];
+        const auto& img = texture->gpu;
         if (stats_on_) ++stats_[kHeldClearLookupsSkipped];
         if (!img || img.held.aspects || img.layout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ||
             pass_extents_[k].width != pass_area_.extent.width || pass_extents_[k].height != pass_area_.extent.height)
             return false;
-        for (size_t j = 0; j < k; ++j) {
-            if (!pass_has_[j]) continue;
+        const uint32_t earlier = pass_format_slots_ & ((1u << k) - 1);
+        for (uint32_t occupied = earlier; occupied; occupied &= occupied - 1) {
             if (stats_on_) ++stats_[kHeldClearLookupsSkipped];
-            if (targets_.colors[j] == id) return false;  // two slices of one image cannot share a held clear
+            if (pass_textures_[std::countr_zero(occupied)] == texture) return false;  // one held clear per image
         }
-        deferred |= 1u << k;
+        if (stats_on_) stats_[kHeldEmptyAliasSlotsSkipped] += k - std::popcount(earlier);
     }
-    for (; deferred; deferred &= deferred - 1) {
+    if (stats_on_) stats_[kHeldUnclearedSlotsSkipped] += pass_has_.size() - std::popcount(pass_clear_slots_);
+    for (uint32_t deferred = pass_clear_slots_; deferred; deferred &= deferred - 1) {
         const auto k = std::countr_zero(deferred);
         if (stats_on_) ++stats_[kHeldClearLookupsSkipped];
         Texture& texture = *pass_textures_[k];
@@ -2408,7 +2403,7 @@ bool Replayer::hold_clears() {
             ++stats_[kHeldQueueDuplicatesSkipped];
         }
     }
-    pass_clears_ = false;
+    pass_clear_slots_ = 0;
     return true;
 }
 
@@ -2578,7 +2573,7 @@ void Replayer::clear_color(const ClearColor& c) {
     if (!pass_begun_ && whole_pass(rect)) {  // nothing drawn yet: the target needn't be read first
         pass_color_[c.index].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         pass_color_[c.index].clearValue = a.clearValue;
-        pass_clears_ = true;
+        pass_clear_slots_ |= 1u << c.index;
         return;
     }
     start_pass();
@@ -2614,7 +2609,7 @@ void Replayer::clear_depth_stencil(const ClearDepthStencil& c) {
             attachment->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             attachment->clearValue = a.clearValue;
         }
-        pass_clears_ = true;
+        pass_clear_slots_ |= kDepthWritten;
         return;
     }
     start_pass();

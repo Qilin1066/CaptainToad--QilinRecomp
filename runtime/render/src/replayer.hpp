@@ -279,7 +279,7 @@ enum Stat : uint32_t {
     kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kReadHintRangesReused, kTargetLocationsReused,
     kFixedFeedbackLodsUsed, kFeedbackPoolSourcesReused, kSameDrawFeedbackCopiesReused,
     kCleanCopyMipsSkipped, kJoinBarrierEntriesSkipped, kIndexedMipBarriers, kOverwrittenColorClearsSkipped,
-    kHeldDrainLookupsSkipped, kHeldQueueDuplicatesSkipped, kStatCount
+    kHeldDrainLookupsSkipped, kHeldQueueDuplicatesSkipped, kHeldUnclearedSlotsSkipped, kHeldEmptyAliasSlotsSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -1131,7 +1131,7 @@ private:
     uint32_t pass_base_readback_ = 0;     // CPU-visible colour attachments bound at base mip and layer
     uint32_t pass_kept_ = 0;         // what it leaves alone and so neither loads nor stores (used_ahead()'s bits)
     bool pass_depth_read_ = false;   // its depth target is only read, by the depth test and by shaders
-    bool pass_clears_ = false;  // opened, not begun: a clear waits to be its load operation
+    uint32_t pass_clear_slots_ = 0;  // attachments waiting for a clear as their load operation
     std::array<VkRenderingAttachmentInfo, 8> pass_color_{};
     std::array<VkExtent2D, 9> pass_extents_{};  // of each target's view
     struct TargetLookup {
