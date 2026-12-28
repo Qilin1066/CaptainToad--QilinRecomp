@@ -94,6 +94,8 @@ uint64_t g_asked = 0;  // calls into the driver
 
 std::vector<nx::render::TextureId> g_made, g_gone;  // textures the renderer heard of
 std::vector<nx::render::TextureId> g_written;
+std::vector<nx::render::TextureCreation> g_rebound;
+bool g_refuse_texture_batch = false;
 std::vector<nx::render::Command> g_drawn;           // the commands submitted, in order
 
 template <class T>
@@ -257,6 +259,10 @@ uint64_t guest_call(CPU& c, uint64_t fn, std::initializer_list<uint64_t> args) {
 
 namespace render {
 void create_texture(TextureId id, const TextureDesc&) { g_made.push_back(id); }
+void replace_texture_backings(std::span<const TextureCreation> textures) {
+    if (!textures.empty() && g_refuse_texture_batch) throw std::bad_alloc{};
+    g_rebound.insert(g_rebound.end(), textures.begin(), textures.end());
+}
 void destroy_texture(TextureId id) { g_gone.push_back(id); }
 void texture_written(TextureId id) { g_written.push_back(id); }
 void register_texture(uint64_t, uint32_t, TextureId, const TextureView&) {}
@@ -976,13 +982,22 @@ void test_texture_copy_tracks_virtual_backing() {
     constexpr size_t page = nx::nvn::GpuAddresses::kAlign;
     Pool first(page), second(page);
     Opaque virtual_pool{}, texture{};
-    PoolBuilder reservation{0, page, 0x200};
+    PoolBuilder reservation{0, 2 * page, 0x200};
     call("nvnMemoryPoolInitialize", {at(virtual_pool), at(reservation)});
     TextureBuilder builder;
     builder.pool = at(virtual_pool);
     builder.width = builder.height = 1;
     builder.stride = 32;
     check(call("nvnTextureInitialize", {at(texture), at(builder)}) == 1, "virtual texels: create before mapping");
+    Opaque alias{}, unrelated{};
+    builder.target = 4;
+    call("nvnTextureInitialize", {at(alias), at(builder)});
+    builder.target = 1;
+    builder.offset = page;
+    call("nvnTextureInitialize", {at(unrelated), at(builder)});
+    builder.offset = 0;
+    const auto image = nx::nvn::render_texture(at(texture));
+    check(nx::nvn::render_texture(at(alias)) == image, "virtual texels: both views use the same renderer image");
     uint64_t active = at(texture);
     const std::array<int32_t, 6> region{0, 0, 0, 1, 1, 1};
     const auto map = [&](uint64_t backing) {
@@ -1002,7 +1017,18 @@ void test_texture_copy_tracks_virtual_backing() {
     put(a, uint32_t{11});
     put(b, uint32_t{22});
     check(read() == UINT32_MAX, "virtual texels: an unmapped texture cannot be read");
+    g_rebound.clear();
     check(map(at(first.object)) && read() == 11, "virtual texels: a texture created before residency sees its first mapping");
+    check(g_rebound.size() == 1 && g_rebound.front().id == image &&
+              g_rebound.front().desc.memory == first.memory.get(),
+          "virtual texels: first residency republishes only the affected shared renderer image");
+    g_rebound.clear();
+    check(map(at(first.object)) && g_rebound.empty(), "virtual texels: an identical mapping preserves its image");
+    g_refuse_texture_batch = true;
+    const bool refused = !map(at(second.object));
+    g_refuse_texture_batch = false;
+    check(refused && read() == 11 && g_rebound.empty(),
+          "virtual texels: a refused renderer batch restores the previous CPU mapping");
     write(33);
     check(nx::nvn::ld<uint32_t>(a) == 33, "virtual texels: a CPU write reaches the mapped page");
     Opaque resident{};
@@ -1010,10 +1036,17 @@ void test_texture_copy_tracks_virtual_backing() {
     check(call("nvnTextureInitialize", {at(resident), at(builder)}) == 1, "virtual texels: create after mapping");
     active = at(resident);
     check(map(at(second.object)) && read() == 22, "virtual texels: remapped reads see the replacement page");
+    check(g_rebound.size() == 2 && std::ranges::all_of(g_rebound, [&](const auto& updated) {
+              return updated.desc.memory == second.memory.get();
+          }), "virtual texels: remapping supplies the new pixels to each affected renderer image");
     write(44);
     check(nx::nvn::ld<uint32_t>(a) == 33 && nx::nvn::ld<uint32_t>(b) == 44,
           "virtual texels: remapped writes avoid the old backing");
+    g_rebound.clear();
     check(map(0) && read() == UINT32_MAX, "virtual texels: unmapping suppresses CPU reads");
+    check(g_rebound.size() == 2 && std::ranges::all_of(g_rebound, [](const auto& updated) {
+              return !updated.desc.memory && updated.desc.storage_size == 0;
+          }), "virtual texels: unmapping withdraws old backing from the renderer");
     write(55);
     check(nx::nvn::ld<uint32_t>(b) == 44, "virtual texels: unmapping suppresses CPU writes");
     check(map(at(second.object)), "virtual texels: restore a mapping");

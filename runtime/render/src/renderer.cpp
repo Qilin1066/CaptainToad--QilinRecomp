@@ -81,6 +81,14 @@ void Inbox::enqueue(Work&& item) {
     if (!pending) work_ready.notify_one();
 }
 
+void Inbox::reserve_work(size_t count) {
+    if (count <= work_.capacity() - work_.size()) return;
+    compact_work();
+    if (count <= work_.capacity() - work_.size()) return;
+    if (count > work_.max_size() - work_.size()) throw std::bad_alloc{};
+    work_.reserve(std::max(work_.size() + count, work_.capacity() + work_.capacity() / 2));
+}
+
 void Inbox::compact_work() {
     if (!work_head_) return;
     work_.erase(work_.begin(), work_.begin() + std::ptrdiff_t(work_head_));
@@ -3355,6 +3363,17 @@ using namespace detail;
 void create_texture(TextureId id, const TextureDesc& desc) {
     texture_ahead().want(id, desc);
     post(CreateWork{id, desc});
+}
+void replace_texture_backings(std::span<const TextureCreation> textures) {
+    if (textures.empty()) return;
+    Inbox& in = inbox();
+    const std::lock_guard lock(in.mutex);
+    in.reserve_work(2 * textures.size());
+    for (const auto& [id, desc] : textures) {
+        texture_ahead().want(id, desc);
+        in.enqueue(CreateWork{id, desc});
+        if (desc.memory && desc.render_target && !desc.window) in.enqueue(WrittenWork{id});
+    }
 }
 void destroy_texture(TextureId id) {
     texture_ahead().forget(id);

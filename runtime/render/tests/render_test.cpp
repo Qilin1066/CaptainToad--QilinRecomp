@@ -1215,6 +1215,31 @@ int main() {
         expect(is(img, 48, 0, 100, 100, 77) && is(img, 55, 3, 240, 220, 77), "texture_written: new texels");
     }
 
+    {
+        constexpr TextureId mapped_target = 0x4F22;
+        fill_pitch(30);
+        const auto replacement = pitch;
+        fill_pitch(100);  // The old backing remains different from the newly mapped pages.
+        TextureDesc mapped = pd;
+        mapped.memory = replacement.data();
+        TextureDesc mapped_render_target = mapped;
+        mapped_render_target.render_target = true;
+        const TextureCreation changed[]{{kPitch, mapped}, {mapped_target, mapped_render_target}};
+        replace_texture_backings(changed);
+        run({CopyTexture{kPitch, kWindow, 0, 0, {0, 0, 8, 4}, {48, 0, 8, 4}},
+             CopyTexture{mapped_target, kWindow, 0, 0, {0, 0, 8, 4}, {32, 0, 8, 4}}});
+        present(kWindow);
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 48, 0, 30, 30, 77) && is(img, 55, 3, 170, 150, 77),
+               "texture remap: sampling sees replacement texels");
+        expect(is(img, 32, 0, 30, 30, 77) && is(img, 39, 3, 170, 150, 77),
+               "texture remap: a render target acquires its replacement texels before use");
+        replace_texture_backings(std::array{TextureCreation{kPitch, pd}});
+        destroy_texture(mapped_target);
+        finish();
+    }
+
     // 5. The window texture announced again (replaced: its image is made anew at first use), then a game thread
     //    submits and presents ten frames, one ahead at most, and waits for them (finish) while the main thread pumps,
     //    sleeping in pump_wait while there's nothing to do.

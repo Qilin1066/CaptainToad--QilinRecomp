@@ -179,17 +179,24 @@ const MemoryPool* find_pool(uint64_t guest) {  // objects_lock held
     return it == objects().end() ? nullptr : as<MemoryPool>(it->second.get());
 }
 
+Texture* find_texture(uint64_t guest) {  // objects_lock held
+    const auto it = objects().find(guest);
+    return it == objects().end() ? nullptr : as<Texture>(it->second.get());
+}
+
 uint64_t cpu_mapping(const MemoryPool& pool) {
     constexpr uint32_t kCpuNoAccess = 0x1;
     return (pool.flags & kCpuNoAccess) ? 0 : pool.memory;
 }
 
 // objects_lock held. `available`: the bytes from there to the end of the pool or mapping.
-uint64_t host_of(const MemoryPool& p, uint64_t offset, uint64_t* available) {
+uint64_t host_of(const MemoryPool& p, uint64_t offset, uint64_t* available, uint64_t* lifetime = nullptr) {
     if (available) *available = 0;
+    if (lifetime) *lifetime = 0;
     if (offset >= p.size) return 0;
     if (p.memory) {
         if (available) *available = p.size - offset;
+        if (lifetime) *lifetime = p.lifetime;
         return p.memory + offset;
     }
     auto it = p.mappings.upper_bound(offset);
@@ -201,6 +208,7 @@ uint64_t host_of(const MemoryPool& p, uint64_t offset, uint64_t* available) {
     if (!physical || !physical->memory || physical->lifetime != it->second.physical_lifetime) return 0;
     const uint64_t at = it->second.physical_offset + in;
     if (at >= physical->size) return 0;
+    if (lifetime) *lifetime = physical->lifetime;
     if (available) {
         uint64_t length = it->second.size - in;
         for (auto next = std::next(it); next != p.mappings.end(); ++next) {
@@ -365,6 +373,8 @@ struct MappingUndo {
     decltype(MemoryPool::mappings)::node_type previous;  // Empty for a newly inserted node.
 };
 
+void refresh_virtual_textures(uint64_t guest, const MemoryPool& pool);  // objects_lock exclusively held
+
 // Update one interval while retaining the portions of existing mappings outside it.
 void replace_mapping(MemoryPool& pool, uint64_t start, const MemoryPool::Mapping& mapping,
                      std::vector<MappingUndo>* undo) {
@@ -415,6 +425,7 @@ void MemoryPoolMapVirtual(CPU& c) try {
     const int32_t count = int32_t(c.x[1]);
     c.x[0] = 0;
     if (count < 0 || (count && (!requests || uint64_t(count) > (UINT64_MAX - requests) / 0x28))) return;
+    const std::lock_guard texture_lock(g_texture_keys_lock);
     std::unique_lock lk(objects_lock());
     const auto entry = objects().find(target);
     auto* v = entry == objects().end() ? nullptr : as<MemoryPool>(entry->second.get());
@@ -436,9 +447,11 @@ void MemoryPoolMapVirtual(CPU& c) try {
         updates.emplace_back(start, MemoryPool::Mapping{physical, lifetime, offset, size});
     }
     std::vector<MappingUndo> undo;
+    const bool refresh = !updates.empty() && pool_textures(target);
     try {
         for (const auto& [start, mapping] : updates)
-            replace_mapping(*v, start, mapping, updates.size() > 1 ? &undo : nullptr);
+            replace_mapping(*v, start, mapping, refresh || updates.size() > 1 ? &undo : nullptr);
+        if (refresh) refresh_virtual_textures(target, *v);
     } catch (const std::bad_alloc&) {
         // Rewind overlapping requests in reverse order under the same lock.
         for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
@@ -668,7 +681,7 @@ uint64_t image_target(uint32_t target, uint32_t depth) {
     return target;
 }
 
-void announce(uint64_t guest, const Texture& t, bool window) {
+render::TextureDesc texture_desc(const Texture& t, uint32_t pool_flags) {
     render::TextureDesc d;
     d.nvn_format = t.layout.format;
     d.dim = dim_of(t.layout.target);
@@ -679,10 +692,10 @@ void announce(uint64_t guest, const Texture& t, bool window) {
     d.stride = t.layout.stride;
     d.block_height_log2 = t.layout.block_height_log2;
     d.render_target = (t.flags & (kTextureFlagDisplay | kTextureFlagCompressible)) != 0;
-    d.window = window;
+    d.window = t.window;
     // NVNmemoryPoolFlags CPU_UNCACHED 2, CPU_CACHED 4: the game can read what the GPU writes there.
-    if (const auto* pool = get<MemoryPool>(t.pool)) d.cpu_visible = !window && (pool->flags & 6) != 0;
-    render::create_texture(guest, d);
+    d.cpu_visible = !t.window && (pool_flags & 6) != 0;
+    return d;
 }
 
 // The game makes the same samplers and textures again in every frame (some 140 samplers), each from a builder asked
@@ -720,12 +733,42 @@ private:
 };
 
 // The caller holds objects_lock. Virtual backing may change between CPU transfers.
-uint64_t texture_memory(const MemoryPool& pool, const Texture& texture, uint64_t& bytes) {
+uint64_t texture_memory(const MemoryPool& pool, const Texture& texture, uint64_t& bytes, uint64_t* lifetime = nullptr) {
     uint64_t available = 0;
-    const uint64_t memory = host_of(pool, texture.offset, &available);
+    const uint64_t memory = host_of(pool, texture.offset, &available, lifetime);
     // Expose a CPU pointer only when the entire image is accessible through it.
     bytes = available >= texture.layout.used_size ? std::min(available, texture.layout.size) : 0;
+    if (!bytes && lifetime) *lifetime = 0;
     return bytes ? memory : 0;
+}
+
+void refresh_virtual_textures(uint64_t guest, const MemoryPool& pool) {
+    struct Changed {
+        Texture* texture;
+        uint64_t memory, bytes, lifetime;
+    };
+    std::vector<Changed> changes;
+    std::vector<render::TextureCreation> images;
+    for (const PoolTexture& member : *pool_textures(guest)) {
+        auto* t = find_texture(member.guest);
+        if (!t) continue;
+        uint64_t bytes, lifetime;
+        const uint64_t memory = texture_memory(pool, *t, bytes, &lifetime);
+        if (memory == t->memory && bytes == t->backed_size && lifetime == t->backing_lifetime) continue;
+        changes.push_back({t, memory, bytes, lifetime});
+        if (member.guest == member.render || t->window) {
+            auto desc = texture_desc(*t, pool.flags);
+            desc.memory = reinterpret_cast<const uint8_t*>(memory);
+            desc.storage_size = bytes;
+            images.push_back({member.guest, desc});
+        }
+    }
+    render::replace_texture_backings(images);
+    for (const auto& [texture, memory, bytes, lifetime] : changes) {
+        texture->memory = memory;
+        texture->backed_size = bytes;
+        texture->backing_lifetime = lifetime;
+    }
 }
 
 bool bind_texture_memory(Texture& t) {
@@ -742,7 +785,7 @@ bool bind_texture_memory(Texture& t) {
         return false;
     }
     t.gpu = p->gpu + t.offset;
-    t.memory = texture_memory(*p, t, t.backed_size);
+    t.memory = texture_memory(*p, t, t.backed_size, &t.backing_lifetime);
     return true;
 }
 
@@ -822,7 +865,8 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
         g_texture_keys[key] = guest;
         if (!other) {
             g_texture_images[image] = guest;
-            announce(guest, t, false);  // (before another thread can find it and record commands that use it)
+            const auto* pool = get<MemoryPool>(t.pool);
+            render::create_texture(guest, texture_desc(t, pool ? pool->flags : 0));
         }
     }
     write_tag(object, guest);
@@ -851,8 +895,7 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
     const render::TextureView view = read_view(c, c.x[1]);
     // Hold the mapping stable until the copy completes, including when a physical pool is retired.
     const std::shared_lock backing_lock(objects_lock());
-    const auto entry = objects().find(id);
-    const auto* t = entry == objects().end() ? nullptr : as<Texture>(entry->second.get());
+    const auto* t = find_texture(id);
     if (!t) return false;
     uint64_t memory = t->memory, backed = t->backed_size;
     if (const auto* pool = find_pool(t->pool); pool && !pool->memory)
@@ -1007,8 +1050,9 @@ void TextureGetSwizzle(CPU& c) {
 
 // NVNboolean (const NVNtexture*, const NVNtexture*)
 void TextureCompare(CPU& c) {
-    const auto* a = get<Texture>(object_id(c.x[0]));
-    const auto* b = get<Texture>(object_id(c.x[1]));
+    const std::shared_lock lock(objects_lock());
+    const auto* a = find_texture(object_id(c.x[0]));
+    const auto* b = find_texture(object_id(c.x[1]));
     c.x[0] = a && b ? a->memory == b->memory && a->layout.format == b->layout.format &&
                           a->layout.target == b->layout.target && a->layout.width == b->layout.width &&
                           a->layout.height == b->layout.height && a->layout.depth == b->layout.depth &&
@@ -1253,11 +1297,15 @@ render::TextureView read_view(CPU& c, uint64_t view, bool* swizzled) {
 }
 
 void window_textures(std::span<const uint64_t> textures) {
+    const std::lock_guard texture_lock(g_texture_keys_lock);
+    const std::unique_lock lock(objects_lock());
     for (uint64_t guest : textures)
-        if (const auto* t = get<Texture>(guest)) {
+        if (auto* t = find_texture(guest)) {
             log("nvn: window texture %llx: format %#x %ux%u flags %x", static_cast<unsigned long long>(guest),
                 t->layout.format, t->layout.width, t->layout.height, t->flags);
-            announce(guest, *t, true);
+            t->window = true;
+            const auto* pool = find_pool(t->pool);
+            render::create_texture(guest, texture_desc(*t, pool ? pool->flags : 0));
         }
 }
 

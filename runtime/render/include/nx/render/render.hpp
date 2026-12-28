@@ -58,6 +58,12 @@ inline constexpr uint64_t kCpuVisibleMaxBytes = 64u << 10;
 
 // Again for an id that exists: replaces that texture (a texture initialized again, a window's announced again).
 void create_texture(TextureId id, const TextureDesc& desc);
+struct TextureCreation {
+    TextureId id;
+    TextureDesc desc;
+};
+// Queue all changed virtual textures together. Allocation failure leaves the queue untouched.
+void replace_texture_backings(std::span<const TextureCreation> textures);
 void destroy_texture(TextureId id);
 // The game wrote texels into the texture's memory (nvnTextureWriteTexels, a copy into its pool): upload them before
 // the next replayed use.

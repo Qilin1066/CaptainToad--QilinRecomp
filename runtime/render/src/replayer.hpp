@@ -139,6 +139,7 @@ struct Inbox {
     std::condition_variable done;
     // The caller holds mutex for every mailbox operation.
     void enqueue(Work&& item);
+    void reserve_work(size_t count);
     uint64_t take(std::vector<Work>& batch, uint64_t through);  // last ticket moved, or zero
     void requeue(std::span<Work> items);  // keep existing tickets, ahead of newer posts
     void disconnect();  // end the attachment and release its waiters
