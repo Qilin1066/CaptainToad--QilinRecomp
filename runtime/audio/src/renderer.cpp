@@ -270,7 +270,8 @@ uint32_t Renderer::request_update(std::span<const uint8_t> in, std::span<uint8_t
         Sink& k = sinks_[i];
         if (!s.in_use || s.type != k.in.type ||
             (s.type == wire::SinkType::CircularBuffer &&
-             (s.circular.address != k.in.circular.address || s.circular.size != k.in.circular.size)))
+             (s.node_id != k.in.node_id || s.circular.address != k.in.circular.address ||
+              s.circular.size != k.in.circular.size)))
             k.write_offset = 0;
         k.in = s;
     }
@@ -736,10 +737,17 @@ void Renderer::write_circular(Sink& s) {
     uint32_t at = s.write_offset % size;
     for (uint32_t c = 0; c < p.input_count; c++) {
         const float* in = buffer(p.inputs[c]);
-        for (uint32_t k = 0; k < frame; k++) {
-            const int16_t v = dsp::mixed_pcm16(in[k]);
-            std::memcpy(data + at, &v, 2);
-            if ((at += 2) == size) at = 0;
+        for (uint32_t left = frame; left;) {
+            const uint32_t chunk = std::min(left, (size - at) / 2);
+            uint8_t* const to = data + at;
+            for (uint32_t k = 0; k < chunk; ++k) {
+                const int16_t v = dsp::mixed_pcm16(in[k]);
+                std::memcpy(to + 2 * k, &v, 2);
+            }
+            in += chunk;
+            left -= chunk;
+            at += 2 * chunk;
+            if (at == size) at = 0;
         }
     }
     s.write_offset = at;

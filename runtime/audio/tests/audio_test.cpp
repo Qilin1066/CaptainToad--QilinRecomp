@@ -860,6 +860,36 @@ void test_circular_sink() {
     CHECK(got[480] == 3000 && got[480 + 239] == 3000 && got[480 + 240] == -3000, "data %d %d %d", got[480], got[719],
           got[720]);
     CHECK(ReadCircularBufferSink(&cs, got.data(), got.size() * 2) == 0, "nothing new");
+    const uint32_t old_node = GetSinkNodeId(&cs);
+    RemoveCircularBufferSink(&f.config, &cs, &f.final_mix);
+    // Reuse exactly the same ring and slot before sending the next update.
+    std::fill(ring.begin(), ring.end(), uint8_t{0x7f});
+    CHECK(AddCircularBufferSink(&f.config, &cs, &f.final_mix, in, 2, ring.data(), ring.size(),
+                                int(wire::SampleFormat::PcmInt16)) == 0, "reattach the same ring");
+    CHECK(GetSinkNodeId(&cs) != old_node, "a new circular sink has its own node identity");
+    f.update();
+    CHECK(ReadCircularBufferSink(&cs, got.data(), 1) == 0, "reattaching does not make the old write position readable");
+    f.frame();
+    f.update();
+    const size_t fresh = ReadCircularBufferSink(&cs, got.data(), got.size() * 2);
+    CHECK(fresh == 2 * 240 * 2 && got[0] == 3000 && got[240] == -3000, "the new sink starts at the beginning with one fresh frame");
+    RemoveCircularBufferSink(&f.config, &cs, &f.final_mix);
+    f.update();
+    // The odd final byte is unused. The second write crosses the end in the
+    // middle of a channel and then writes the other channel after the wrap.
+    ring.assign(1101, uint8_t{0x7f});
+    CHECK(AddCircularBufferSink(&f.config, &cs, &f.final_mix, in, 2, ring.data(), ring.size(),
+                                int(wire::SampleFormat::PcmInt16)) == 0, "attach a wrapping ring");
+    f.update();
+    for (int frame = 0; frame < 2; ++frame) {
+        f.frame();
+        f.update();
+        CHECK(ReadCircularBufferSink(&cs, got.data(), got.size() * 2) == 960, "one complete frame across the wrap");
+        CHECK(std::all_of(got.begin(), got.begin() + 240, [](int16_t v) { return v == 3000; }) &&
+              std::all_of(got.begin() + 240, got.begin() + 480, [](int16_t v) { return v == -3000; }),
+              "circular samples retain their channel order across the wrap");
+    }
+    CHECK(ring.back() == 0x7f, "the spare byte in an odd-sized ring is untouched");
     RemoveCircularBufferSink(&f.config, &cs, &f.final_mix);
     f.update();
 }

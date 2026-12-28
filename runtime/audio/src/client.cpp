@@ -101,6 +101,7 @@ struct Config {
     std::vector<SinkRec> sinks;
     std::vector<PoolRec> pools;
     int32_t next_order = 0;
+    uint32_t next_circular_sink = 0;
     uint8_t* performance = nullptr;
     size_t performance_size = 0;
     std::vector<uint8_t> in, out, perf;
@@ -937,7 +938,9 @@ Result AddCircularBufferSink(AudioRendererConfig* config, CircularBufferSinkType
     s->id = id;
     s->in_use = true;
     s->in.type = wire::SinkType::CircularBuffer;
-    s->in.node_id = kNodeSink | id;
+    // Keep the slot in the low bits and change the identity on reattachment,
+    // even when the renderer never sees the slot unoccupied.
+    s->in.node_id = kNodeSink | ((c->next_circular_sink++ & 0xFFFu) << 16) | id;
     wire::CircularSinkIn& k = s->in.circular;
     k.address = addr(buffer);
     k.size = static_cast<uint32_t>(size);
