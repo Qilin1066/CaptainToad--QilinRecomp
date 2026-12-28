@@ -63,6 +63,24 @@ constexpr auto kColorRanges = [] {
     return table;
 }();
 
+// Weight infill depends only on the block extent and grid length along each axis.
+struct WeightAxis {
+    uint8_t low, high, fraction;
+};
+constexpr auto kWeightAxes = [] {
+    std::array<std::array<std::array<WeightAxis, 12>, 11>, 9> axes{};
+    for (int extent = 4; extent <= 12; ++extent) {
+        const int delta = (1024 + extent / 2) / (extent - 1);
+        for (int grid = 2; grid <= extent; ++grid)
+            for (int i = 0; i < extent; ++i) {
+                const int position = (delta * i * (grid - 1) + 32) >> 6;
+                const int low = std::min(position >> 4, grid - 1);
+                axes[extent - 4][grid - 2][i] = {uint8_t(low), uint8_t(std::min(low + 1, grid - 1)), uint8_t(position & 15)};
+            }
+    }
+    return axes;
+}();
+
 struct IseValue {
     uint8_t digit = 0;  // the trit or quint
     uint32_t low = 0;   // the plain bits below it
@@ -421,18 +439,8 @@ bool decode_block(const uint8_t* src, uint32_t bw, uint32_t bh, bool srgb, uint8
     uint8_t w[64];
     for (int k = 0; k < nweights; k++) w[k] = unquantize_weight(wv[k], wrange);
 
-    struct WeightAxis { int low, high, frac; };
-    const auto weight_axis = [](uint32_t extent, int grid) {
-        std::array<WeightAxis, 12> axis{};
-        const int delta = (1024 + int(extent) / 2) / int(extent - 1);
-        for (uint32_t i = 0; i < extent; ++i) {
-            const int position = (delta * int(i) * (grid - 1) + 32) >> 6;
-            const int low = std::min(position >> 4, grid - 1);
-            axis[i] = {low, std::min(low + 1, grid - 1), position & 15};
-        }
-        return axis;
-    };
-    const auto horizontal = weight_axis(bw, wx), vertical = weight_axis(bh, wy);
+    const auto& horizontal = kWeightAxes[bw - 4][wx - 2];
+    const auto& vertical = kWeightAxes[bh - 4][wy - 2];
     uint32_t expanded[4][2][4]{};
     for (int p = 0; p < partitions; ++p) {
         if (!endpoint_ok[p]) continue;
