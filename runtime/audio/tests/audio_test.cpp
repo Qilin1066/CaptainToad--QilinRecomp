@@ -735,6 +735,35 @@ void test_downmix() {
     CHECK(f.at(10, 0) == 5000, "mono: %d", f.at(10, 0));
 }
 
+void test_device_output() {
+    Fixture f(1, 1);
+    const auto pcm = constant_pcm(480, {-13000});
+    VoiceType v{};
+    CHECK(AcquireVoiceSlot(&f.config, &v, 48000, 1, int(wire::SampleFormat::PcmInt16), 0, nullptr, 0), "voice");
+    SetVoiceDestination(&f.config, &v, &f.final_mix);
+    SetVoiceMixVolume(&v, &f.final_mix, 1.0f, 0, 0);
+    const WaveBuffer b = wave(pcm.data(), pcm.size() * 2, 480, false, true);
+    CHECK(AppendWaveBuffer(&v, &b), "enqueue looping voice");
+    SetVoicePlayState(&v, PlayState_Start);
+    f.update();
+    f.frame(6);  // The voice ramps in on its first frame.
+    (void)f.renderer().take_stats();
+
+    const size_t samples = size_t(f.param.sample_count) * 6;
+    std::vector<int16_t> out(samples + 1, 1234);
+    f.renderer().render(out, 6);
+    bool routed = true;
+    for (size_t k = 0; k < samples; ++k) routed &= out[k] == (k % 6 < 2 ? -13000 : 0);
+    CHECK(routed && out.back() == 1234, "mono routes to both fronts, clears the other outputs, and preserves the padding");
+    CHECK(f.renderer().take_stats().peak == 13000, "peak is measured from the directly routed sample");
+
+    f.renderer().set_device_volume(0.5f);
+    f.frame(6);
+    CHECK(f.at(0, 0) == -13000 && f.at(120, 1) == -9750 && f.at(120, 2) == 0, "gain ramps on the routed channels");
+    f.frame(6);
+    CHECK(f.at(0, 0) == -6500 && f.renderer().take_stats().peak == 13000, "settled device gain and recorded peak");
+}
+
 void test_biquad() {
     // Impulse response of y = x/4 + 3/4 y1: 0.25, 0.1875, 0.140625.
     wire::BiquadIn q{};
@@ -1689,6 +1718,7 @@ const Test kTests[] = {
     {"mix_levels", test_mix_levels},
     {"submix", test_submix},
     {"downmix", test_downmix},
+    {"device_output", test_device_output},
     {"biquad", test_biquad},
     {"aux_rings", test_aux_rings},
     {"circular_sink", test_circular_sink},

@@ -823,14 +823,26 @@ void Renderer::render_locked(std::span<int16_t> out, int channels) {
                     c2 = d.downmix_enabled ? d.downmix[2] : 0.251f, c3 = d.downmix_enabled ? d.downmix[3] : 0.707f;
         const float gain = device_volume_;
         const float from_gain = device->previous_volume;
+        // At unity gain, directly routed channels already have all the samples needed for the device.
+        const bool direct = from_gain == 1.0f && gain == 1.0f && (channels == 6 || (channels == 2 && inputs < 6));
+        const auto write_pcm = [&](int c, std::span<const float> samples) {
+            stats_.peak = dsp::peak_of(samples, stats_.peak);
+            for (uint32_t k = 0; k < frame; k++) out[size_t{k} * size_t(channels) + size_t(c)] = dsp::mixed_pcm16(samples[k]);
+        };
         // One output channel after another, each step over the whole frame (voice_out_[0] is free by now).
         const std::span<float> line(voice_out_[0].data(), frame);
         const auto add = [&](uint32_t c, float volume) {
             if (c < inputs && ch[c]) dsp::mix_ramp(line, {ch[c], frame}, volume, volume);
         };
         for (int c = 0; c < channels; c++) {
-            std::fill(line.begin(), line.end(), 0.0f);
             const auto side = uint32_t(c);
+            if (direct) {
+                if (inputs == 6 || c < 2) {
+                    if (const float* samples = ch[inputs == 1 ? 0 : side]) write_pcm(c, {samples, frame});
+                }
+                continue;
+            }
+            std::fill(line.begin(), line.end(), 0.0f);
             if (channels == 6) {
                 if (inputs >= 6) add(side, 1.0f);
                 else if (c < 2) add(inputs >= 2 ? side : 0, 1.0f);
@@ -848,9 +860,7 @@ void Renderer::render_locked(std::span<int16_t> out, int channels) {
                 }
             }
             dsp::volume_ramp(line, from_gain, gain);
-            stats_.peak = dsp::peak_of(line, stats_.peak);
-            int16_t* to = out.data() + c;
-            for (uint32_t k = 0; k < frame; k++, to += channels) *to = dsp::mixed_pcm16(line[k]);
+            write_pcm(c, line);
         }
         device->previous_volume = gain;
     }
