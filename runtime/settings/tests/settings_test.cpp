@@ -614,7 +614,7 @@ static void test_files() {
     // A power cut can leave the file empty or full of zeros: the copy of the last one that read well is taken.
     {
         const auto last = std::filesystem::path(file).concat(".last");
-        write_text(file, "[display]\nframe_rate = 120\n[sound]\nvolume = 15\n");
+        write_text(file, "[display]\nframe_rate = 120\n[sound]\nvolume = 15\nsound_latency = 75\n");
         l = load_settings(sub);
         check(!l.restored && has_line(read_text(last), "volume = 15"), "a file that reads well is kept as .last");
         for (const std::string& lost : {std::string(), std::string(300, '\0'), std::string("\r\n \n")}) {
@@ -628,6 +628,7 @@ static void test_files() {
         {
             Settings mine = default_settings();
             mine.volume = 35, mine.stick_curve = 140, mine.frame_rate = FrameCap::fps30;
+            mine.sound_latency_ms = 120;
             const std::string whole = settings_text(mine), kept_last = read_text(last);
             const Settings theirs = l.settings;
             for (size_t cut = whole.find("\n") + 2; cut < whole.size(); cut += 1511) {
@@ -642,10 +643,25 @@ static void test_files() {
                     continue;
                 check(false, ("a file cut at byte " + std::to_string(cut) + " has its rest from the copy").c_str());
             }
+            const size_t last_value = whole.rfind("sound_latency = ") + std::string_view("sound_latency = ").size();
+            write_text(file, whole.substr(0, last_value + 2) + std::string(60, '\0'));
+            l = load_settings(sub);
+            check(l.restored && l.settings.sound_latency_ms == 75 && l.settings.volume == mine.volume &&
+                      read_text(file) == settings_text(l.settings) && read_text(last) == kept_last,
+                  "a zero-padded partial final setting comes from the last good copy");
+            write_text(file, whole + std::string(60, '\0'));
+            l = load_settings(sub);
+            check(l.restored && l.settings.sound_latency_ms == 120 && read_text(file) == whole && read_text(last) == kept_last,
+                  "zero padding after the last complete line preserves its value");
         }
         write_text(file, "[sound]\nvolume = loud\n");
         l = load_settings(sub);
         check(!l.restored && read_text(last).find("volume = 15") != std::string::npos, "a file with a mistake isn't kept as .last");
+        auto without_newline = settings_text(l.settings);
+        without_newline.pop_back();
+        write_text(file, without_newline);
+        l = load_settings(sub);
+        check(!l.restored && read_text(file) == without_newline, "an edit with no trailing newline remains readable");
         std::filesystem::remove(last, ec);
         write_text(file, "");
         l = load_settings(sub);

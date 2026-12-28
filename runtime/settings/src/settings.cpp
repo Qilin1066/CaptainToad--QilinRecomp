@@ -1305,8 +1305,8 @@ namespace {
 size_t broken_off(const std::string& text) {
     if (!text.starts_with("# Captain Toad: Treasure Tracker QilinRecomp settings.")) return text.npos;
     const size_t end = text.find_last_not_of('\0') + 1;
-    if (text[end - 1] == '\n' && end == text.size()) return text.npos;
-    if (text.find("\nsound_latency = ") < end) return text.npos;  // (the last setting there is)
+    // Editors may omit the final newline. A zero-filled tail can also cut the last setting in the middle of its value.
+    if (end == text.size() && (text.back() == '\n' || text.find("\nsound_latency = ") != text.npos)) return text.npos;
     return text.rfind('\n', end - 1) + 1;  // (0: not even one line)
 }
 // What the log says of a line that didn't read. (Of a setting set twice the first value stays.)
