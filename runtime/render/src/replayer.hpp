@@ -51,13 +51,12 @@ public:
         uint64_t state;
         VkPrimitiveTopology topology;
         bool minus_w, late_tests;
+        bool operator==(const Key&) const = default;
     };
-    struct Lookup {
-        DrawKeyResult* result = nullptr;
-        size_t checks = 0;
-        size_t insertion_checks = 0;
+    struct LookupCounts {
+        size_t checks = 0, insertion_checks = 0;
     };
-    Lookup find(const Key& key);
+    DrawKeyResult* find(const Key& key, LookupCounts* counts = nullptr);
     DrawKeyResult& insert(const Key& key, uint64_t* evictions);
     void clear() { entries_.clear(); }
 

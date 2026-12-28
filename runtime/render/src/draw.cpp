@@ -1281,7 +1281,7 @@ void Replayer::drop_hidden_loads(Program& p, const DrawKeyResult& state, uint32_
     const DynamicValues& v = state.values;
     const PipelineKey& key = state.made.key;
     if (v.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || v.discard || v.depth_test || v.stencil_test || key.alpha_to_coverage ||
-        key.logic_op_enable || key.polygon_mode != uint32_t(VK_POLYGON_MODE_FILL) || state.late_tests || p.shared->discards)
+        key.logic_op_enable || key.polygon_mode != uint32_t(VK_POLYGON_MODE_FILL) || state.cache_key.late_tests || p.shared->discards)
         return;
     if (v.scissor.offset.x || v.scissor.offset.y || v.scissor.extent.width < pass_area_.extent.width ||
         v.scissor.extent.height < pass_area_.extent.height)
@@ -1308,7 +1308,7 @@ void Replayer::drop_hidden_loads(Program& p, const DrawKeyResult& state, uint32_
         at[n] = p.position->run(inputs, from.uniforms);
     }
     if (!covers({at.data(), count - count % 3}, v.viewport, pass_area_.extent.width, pass_area_.extent.height,
-                state.minus_w, v.cull, VkFrontFace(v.front_face)))
+                state.cache_key.minus_w, v.cull, VkFrontFace(v.front_face)))
         return;
     if (stats_on_) stats_[kHiddenLoadSlotsSkipped] += pass_used_ - std::popcount(hidden);
     for (uint32_t remaining = hidden; remaining; remaining &= remaining - 1) {
@@ -2169,26 +2169,23 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
     qilin::host::note("%s", line.c_str());
 }
 
-DrawStateCache::Lookup DrawStateCache::find(const Key& key) {
-    const auto first = entries_.begin();
-    const auto match = std::find_if(first, entries_.end(), [&](const auto& d) {
-        return d->state == key.state && d->topology == key.topology &&
-               d->minus_w == key.minus_w && d->late_tests == uint16_t(key.late_tests);
-    });
-    if (match == entries_.end()) return {nullptr, entries_.size(), entries_.size()};
+DrawKeyResult* DrawStateCache::find(const Key& key, LookupCounts* counts) {
+    const auto first = entries_.begin(), end = entries_.end();
+    const auto match = std::find_if(first, end, [&](const auto& d) { return d->cache_key == key; });
+    if (match == end) {
+        if (counts) *counts = {entries_.size(), entries_.size()};
+        return nullptr;
+    }
     auto* const result = match->get();
-    const Lookup found{result, size_t(match - first) + 1, size_t(result->insertion_index) + 1};
+    if (counts) *counts = {size_t(match - first) + 1, size_t(result->insertion_index) + 1};
     if (match != first) std::iter_swap(first, match);
-    return found;
+    return result;
 }
 
 DrawKeyResult& DrawStateCache::insert(const Key& key, uint64_t* evictions) {
     auto fresh = std::make_shared<DrawKeyResult>();
     auto* const result = fresh.get();
-    result->state = key.state;
-    result->topology = key.topology;
-    result->minus_w = key.minus_w;
-    result->late_tests = key.late_tests;
+    result->cache_key = key;
     if (entries_.size() == kCapacity) {
         // Keep the front of the search order hot. Among the remaining states, prefer
         // the earliest insertion. Make the replacement in place so the old head
@@ -2216,12 +2213,15 @@ DrawKeyResult& DrawStateCache::insert(const Key& key, uint64_t* evictions) {
 DrawKeyResult& Replayer::drawn_state(Program& p, VkPrimitiveTopology vt, bool minus_w) {
     const bool late = draw_tests_late(*p.shared, draw_, uint32_t(pass_samples_));
     const DrawStateCache::Key cache_key{state_sum_, vt, minus_w, late};
-    const auto cached = p.drawn.find(cache_key);
     if (stats_on_) {
-        stats_[kDrawStateChecks] += cached.checks;
-        stats_[kDrawStateChecksInInsertionOrder] += cached.insertion_checks;
+        DrawStateCache::LookupCounts counts;
+        auto* const cached = p.drawn.find(cache_key, &counts);
+        stats_[kDrawStateChecks] += counts.checks;
+        stats_[kDrawStateChecksInInsertionOrder] += counts.insertion_checks;
+        if (cached) return *cached;
+    } else if (auto* cached = p.drawn.find(cache_key)) {
+        return *cached;
     }
-    if (cached.result) return *cached.result;
     static int attribs_missing = 0, modes = 0;
     PipelineDesc desc;
     std::copy_n(pass_nvn_.begin(), std::size(desc.color_nvn), desc.color_nvn);

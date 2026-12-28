@@ -1799,25 +1799,25 @@ void test_draw_state_cache() {
     uint64_t evictions = 0;
     auto* const original = &cache.insert(first, &evictions);
     for (size_t i = 1; i < DrawStateCache::kCapacity; ++i) cache.insert(key(i), &evictions);
-    const auto cold = cache.find(first);
-    expect(cold.result == original && cold.checks > 1 && cold.insertion_checks == 1,
+    DrawStateCache::LookupCounts counts;
+    expect(cache.find(first, &counts) == original && counts.checks > 1 && counts.insertion_checks == 1,
            "draw cache: entries survive growth and a hit moves to the front");
     for (uint64_t i = DrawStateCache::kCapacity; i < DrawStateCache::kCapacity + 4; ++i) {
         cache.insert(key(i), &evictions);
-        expect(cache.find(first).result == original, "draw cache: new states preserve recently used entries");
+        expect(cache.find(first) == original, "draw cache: new states preserve recently used entries");
     }
-    expect(evictions == 4 && !cache.find(key(4)).result && cache.find(first).checks == 1,
+    expect(evictions == 4 && !cache.find(key(4)) && cache.find(first, &counts) == original && counts.checks == 1,
            "draw cache: capacity pressure evicts individual older entries outside the protected prefix");
     for (auto distinct : {DrawStateCache::Key{0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, false, false},
                           DrawStateCache::Key{0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true, false},
                           DrawStateCache::Key{0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, true}}) {
-        expect(!cache.find(distinct).result, "draw cache: topology, clip mode and late tests qualify the state");
+        expect(!cache.find(distinct), "draw cache: topology, clip mode and late tests qualify the state");
         auto* const entry = &cache.insert(distinct, nullptr);
-        expect(cache.find(distinct).result == entry && cache.find(first).result == original,
+        expect(cache.find(distinct) == entry && cache.find(first) == original,
                "draw cache: entries with the same state hash and different modes are distinct");
     }
     cache.clear();
-    expect(!cache.find(first).result && cache.find(first).checks == 0, "draw cache: explicit invalidation removes all entries");
+    expect(!cache.find(first, &counts) && counts.checks == 0 && counts.insertion_checks == 0, "draw cache: explicit invalidation removes all entries");
 }
 
 void test_substitution_keys() {
