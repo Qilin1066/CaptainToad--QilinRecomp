@@ -953,17 +953,31 @@ bool Replayer::is_target(TextureId id) const {
     return std::find(targets_.colors.begin(), targets_.colors.end(), id) != targets_.colors.end();
 }
 
-bool Replayer::is_target(const TexUse& use) {
-    if (!use.entry) return is_target(use.id);
+namespace {
+int32_t attachment_location(const SetRenderTargets& targets, TextureId id) {
+    if (!id) return kNotTarget;
+    const auto end = targets.colors.end();
+    const auto colour = std::find(targets.colors.begin(), end, id);
+    if (colour == end) return targets.depth == id ? kDepthOnlyTarget : kNotTarget;
+    if (targets.depth == id || std::find(colour + 1, end, id) != end) return kAliasedTarget;
+    return int32_t(colour - targets.colors.begin());
+}
+}  // namespace
+
+int32_t Replayer::target_location(const TexUse& use) {
+    if (!use.entry) return attachment_location(targets_, use.id);
     PoolEntry& entry = *use.entry;
     if (entry.target_epoch == targets_epoch_) {
-        if (stats_on_) ++stats_[kTargetChecksReused];
+        if (stats_on_) {
+            ++stats_[kTargetChecksReused];
+            if (entry.target_location != kNotTarget) ++stats_[kTargetLocationsReused];
+        }
     } else {
         if (stats_on_) ++stats_[kTargetChecks];
-        entry.is_target = is_target(use.id);
+        entry.target_location = attachment_location(targets_, use.id);
         entry.target_epoch = targets_epoch_;
     }
-    return entry.is_target;
+    return entry.target_location;
 }
 
 bool Replayer::in_pass(TextureId id) const {
@@ -1019,9 +1033,9 @@ Texture* Replayer::feedback_copy(TextureId id) {
     return &copy;
 }
 
+// The caller has checked that this is a unique colour attachment.
 bool Replayer::turn_over(const TexUse& u) {
     const TextureId id = u.id;
-    if (targets_.depth == id || std::ranges::count(targets_.colors, id) != 1) return false;
     Texture* const t = use(id);
     if (!t || !t->gpu || t->desc.window || (u.view.nvn_format && u.view.nvn_format != t->desc.nvn_format)) return false;
     GpuImage& now = t->gpu;
@@ -1061,21 +1075,8 @@ void Replayer::settle() {
     ++stats_[kCopies];
 }
 
-namespace {
-// A texture in two colour slots or also bound as depth needs the ordinary feedback path.
-std::optional<uint32_t> unique_color_slot(const SetRenderTargets& targets, TextureId id) {
-    if (!id || targets.depth == id) return std::nullopt;
-    const auto end = targets.colors.end();
-    const auto found = std::find(targets.colors.begin(), end, id);
-    if (found == end || std::find(found + 1, end, id) != end) return std::nullopt;
-    return uint32_t(found - targets.colors.begin());
-}
-}  // namespace
-
-std::optional<Replayer::MipFeedback> Replayer::other_levels(const TexUse& u, const Program& p) {
+std::optional<Replayer::MipFeedback> Replayer::other_levels(const TexUse& u, const Program& p, uint32_t slot) {
     if (u.vertex || !u.sampler || !p.shared || !p.shared->samples_only) return std::nullopt;
-    const auto slot = unique_color_slot(targets_, u.id);
-    if (!slot) return std::nullopt;
     Texture* const t = use(u.id);
     if (!t || !t->gpu) return std::nullopt;
     const GpuImage& img = t->gpu;
@@ -1083,7 +1084,7 @@ std::optional<Replayer::MipFeedback> Replayer::other_levels(const TexUse& u, con
         img.aspect != VK_IMAGE_ASPECT_COLOR_BIT || img.vertex_read || (u.view.nvn_format && u.view.nvn_format != t->desc.nvn_format))
         return std::nullopt;
     if (stats_on_) ++stats_[kFeedbackSlotScansSkipped];
-    const uint32_t drawn = targets_.views[*slot].level;
+    const uint32_t drawn = targets_.views[slot].level;
     // One level, whatever the shader asks for.
     const SamplerDesc& s = u.sampler->desc;
     if (s.min_filter < 2 || !(s.min_lod >= 0) || s.min_lod != s.max_lod || s.min_lod != std::floor(s.min_lod) || s.min_lod >= 32) return std::nullopt;
@@ -1094,7 +1095,7 @@ std::optional<Replayer::MipFeedback> Replayer::other_levels(const TexUse& u, con
     TextureView v = u.view;
     if (read < drawn && v.base_level < drawn) v.levels = std::min(there, drawn - v.base_level);
     else if (read > drawn && v.base_level <= drawn) v.base_level = read, v.levels = 1;  // (a level beyond the last is the last)
-    return MipFeedback{*t, v, *slot};
+    return MipFeedback{*t, v, slot};
 }
 
 namespace {
@@ -1399,16 +1400,15 @@ void Replayer::prepare_textures(const Program& program, std::vector<TexUse>& use
     for (TexUse& u : uses) {
         if (!u.id || u.buffer) continue;
         // A dispatch runs outside graphics rendering. Its graphics target bindings are idle.
-        const bool target = !compute && is_target(u);
-        if (target && u.storage) {
+        const int32_t attachment = compute ? kNotTarget : target_location(u);
+        if (attachment != kNotTarget && u.storage) {
             static int feedback = 0;
             note(feedback, 5, "a draw binds one of its own render targets as a storage image: a stand-in instead");
             u.id = 0;
             continue;
         }
         // The depth it is tested against and doesn't write (soft particles, water): read in place.
-        if (target && u.id == targets_.depth && !writes_depth_stencil() &&
-            std::find(targets_.colors.begin(), targets_.colors.end(), u.id) == targets_.colors.end()) {
+        if (attachment == kDepthOnlyTarget && !writes_depth_stencil()) {
             if (!pass_open_ || pass_left_ || !pass_depth_read_) end_pass();
             Texture* t = use_target(u.id);
             if (t && t->gpu && (t->gpu.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
@@ -1420,10 +1420,10 @@ void Replayer::prepare_textures(const Program& program, std::vector<TexUse>& use
                 continue;
             }
         }
-        if (target) {
+        if (attachment != kNotTarget) {
             end_pass();
             if (stats_on_) ++stats_[kFeedbackProgramLookupsSkipped];
-            if (const auto mip = other_levels(u, program)) {
+            if (const auto mip = attachment >= 0 ? other_levels(u, program, uint32_t(attachment)) : std::nullopt) {
                 TexUse of_level = u;
                 of_level.entry = nullptr, of_level.view = mip->view;
                 if (stats_on_) ++stats_[kFeedbackMipLookupsSkipped];
@@ -1439,7 +1439,7 @@ void Replayer::prepare_textures(const Program& program, std::vector<TexUse>& use
             Texture* c = nullptr;
             if (std::find(copied, copied + ncopied, u.id) != copied + ncopied) {
                 c = &feedback_copies_[u.id];
-            } else if (ncopied < 9 && !owed_ && turn_over(u)) {
+            } else if (attachment >= 0 && ncopied < 9 && !owed_ && turn_over(u)) {
                 c = &feedback_copies_[u.id];
                 copied[ncopied++] = u.id;
             } else if ((c = feedback_copy(u.id)) && ncopied < 9) {
@@ -2253,11 +2253,11 @@ Program* Replayer::reads_in_place(Program& p, std::vector<TexUse>& uses, VkPrimi
     // Its one texture another target of the pass, texel by texel.
     TexUse& u = uses[0];
     if (u.storage || u.buffer || u.vertex || !u.sampler) return nullptr;
-    const auto found_slot = unique_color_slot(pass_targets_, u.id);
-    if (!found_slot) return nullptr;
+    const int32_t attachment = attachment_location(pass_targets_, u.id);
+    if (attachment <= 0) return nullptr;
     if (stats_on_) ++stats_[kFeedbackSlotScansSkipped];
-    const uint32_t slot = *found_slot;
-    if (!slot || slot >= 8 || !pass_has_[slot] || pass_targets_.views[slot] != TargetView{}) return nullptr;
+    const auto slot = uint32_t(attachment);
+    if (slot >= 8 || !pass_has_[slot] || pass_targets_.views[slot] != TargetView{}) return nullptr;
     Texture* const t = find_texture(u);
     const SamplerDesc& s = u.sampler->desc;
     if (!t || t->gpu.levels != 1 || t->gpu.layers != 1 || u.view.base_level || u.view.base_layer ||

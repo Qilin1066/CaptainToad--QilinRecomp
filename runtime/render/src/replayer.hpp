@@ -273,7 +273,7 @@ enum Stat : uint32_t {
     kTextureDescriptorPlansUsed, kTexelPlansReused, kTextureHandleRangesUsed, kUniformTextureHandlesRead,
     kShaderConstantCopiesReused, kGeneratedUniformBytesSkipped, kStorageLocationsUsed, kReadOnlyStorageCopiesReused,
     kWriteBackIndexHits, kPendingWriteScansSkipped, kGuestCopyEntriesSkipped, kGuestCopySlotsClearedDirectly,
-    kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kReadHintRangesReused, kStatCount
+    kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kReadHintRangesReused, kTargetLocationsReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -431,6 +431,9 @@ static_assert(std::has_unique_object_representations_v<PipelineKey>, "PipelineKe
 // ---- frames -----------------------------------------------------------------------------------------------------
 
 // A texture pool's entry, and the view last made of it: the same texture is sampled the same way by draw after draw.
+// Nonnegative locations name a unique colour attachment.
+enum : int32_t { kNotTarget = -1, kDepthOnlyTarget = -2, kAliasedTarget = -3 };
+
 struct PoolEntry {
     TextureId texture = 0;
     TextureView view;
@@ -447,7 +450,7 @@ struct PoolEntry {
     };
     std::array<ImageView, 2> image_views{};  // sampled and storage views carry different usage bits
     uint64_t target_epoch = 0;
-    bool is_target = false;
+    int32_t target_location = kNotTarget;
 };
 // A sampler pool's entry, and the sampler made of it (good while `stamp` is the renderer's).
 struct SamplerEntry {
@@ -1030,7 +1033,7 @@ private:
         targets_ = targets;
     }
     bool is_target(TextureId id) const;
-    bool is_target(const TexUse& use);
+    int32_t target_location(const TexUse& use);
     bool in_pass(TextureId id) const;  // a target of the open pass, or of the next
     Texture* find_texture(const TexUse& u);
     void prepare_textures(const Program& program, std::vector<TexUse>& uses, bool compute);
@@ -1215,7 +1218,7 @@ private:
         uint32_t slot;
     };
     // One of several levels, and the sampler reaches another one: those stay readable while one is drawn into.
-    std::optional<MipFeedback> other_levels(const TexUse& u, const Program& p);
+    std::optional<MipFeedback> other_levels(const TexUse& u, const Program& p, uint32_t slot);
     uint32_t split_targets_ = 0;  // colour slots whose other mips are sampled by the draw
     struct SplitMip {
         VkImage image = VK_NULL_HANDLE;
