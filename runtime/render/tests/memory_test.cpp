@@ -144,6 +144,21 @@ void test_guest_copies() {
     expect(pages.may_touch(0x3000, 1), "guest pages: a wrapped range cannot hide a pending write");
     pages.clear();
     expect(!pages.may_touch(0x2000, 1), "guest pages: frame retirement clears membership");
+    constexpr uintptr_t page = 4096, ring = page * 4096;
+    pages.mark(ring - 2 * page, 4 * page);
+    expect(!pages.may_touch(ring - 3 * page, page) && pages.may_touch(ring - 3 * page, 2 * page) &&
+               pages.may_touch(0, 1) && pages.may_touch(page, 1) && !pages.may_touch(2 * page, 64 * page),
+           "guest pages: a range wraps the table while leaving adjacent pages unmarked");
+    pages.clear();
+    pages.mark(65 * page, 129 * page);
+    expect(!pages.may_touch(64 * page, page) && pages.may_touch(65 * page, 1) && pages.may_touch(128 * page, 1) &&
+               pages.may_touch(193 * page, 1) && !pages.may_touch(194 * page, 65 * page),
+           "guest pages: word-sized spans include the middle and clip both endpoints");
+    expect(pages.may_touch(UINTPTR_MAX - 1, 4), "guest pages: wrapped queries consider every page");
+    pages.clear();
+    expect(!pages.may_touch(3 * page, ring), "guest pages: a full-ring query can still miss an empty table");
+    pages.mark(3 * page, ring);
+    expect(pages.may_touch(2 * page, 1), "guest pages: an exactly full ring covers every slot");
 
     std::mt19937 rng(11);
     std::vector<uint8_t> guest(1 << 20), upload(1);

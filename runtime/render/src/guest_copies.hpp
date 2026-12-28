@@ -4,8 +4,8 @@
 #include <volk.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
-#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -26,13 +26,14 @@ public:
     uint64_t mark(uintptr_t address, uint64_t size) {
         if (!size) return 0;
         if (size - 1 > UINTPTR_MAX - address) {
-            pages_.set();
+            words_.fill(UINT64_MAX);
             return UINT64_MAX;
         }
         const uintptr_t first = address >> kPageBits;
         const uintptr_t last = (address + size - 1) >> kPageBits;
-        if (last - first >= kPages) pages_.set();
-        else for (uintptr_t p = first; p <= last; ++p) pages_.set(p % kPages);
+        if (first == last) words_[word(first)] |= uint64_t{1} << (first % kWordBits);
+        else if (last - first >= kPages - 1) words_.fill(UINT64_MAX);
+        else visit(first, last, [&](size_t at, uint64_t mask) { words_[at] |= mask; return false; });
         return fold(first, last);
     }
 
@@ -41,24 +42,39 @@ public:
     }
     bool may_touch(uintptr_t address, uint64_t size) const {
         if (!size) return false;
-        if (size - 1 > UINTPTR_MAX - address) return pages_.any();
+        if (size - 1 > UINTPTR_MAX - address) return any();
         const uintptr_t first = address >> kPageBits;
         const uintptr_t last = (address + size - 1) >> kPageBits;
-        if (last - first >= kPages) return pages_.any();
-        for (uintptr_t p = first; p <= last; ++p)
-            if (pages_.test(p % kPages)) return true;
-        return false;
+        if (first == last) return words_[word(first)] & (uint64_t{1} << (first % kWordBits));
+        if (last - first >= kPages - 1) return any();
+        return visit(first, last, [&](size_t at, uint64_t mask) { return (words_[at] & mask) != 0; });
     }
 
-    void clear() { pages_.reset(); }
+    void clear() { words_.fill(0); }
 
 private:
     static uint64_t fold(uintptr_t first, uintptr_t last) {
         if (last - first >= 63) return UINT64_MAX;
         return std::rotl((uint64_t{1} << (last - first + 1)) - 1, int(first & 63u));
     }
-    static constexpr size_t kPages = 4096, kPageBits = 12;
-    std::bitset<kPages> pages_;
+    static constexpr size_t kPages = 4096, kPageBits = 12, kWordBits = 64, kWords = kPages / kWordBits;
+    static size_t word(uintptr_t page) { return (page / kWordBits) % kWords; }
+
+    // Intersect each word with the requested range before wrapping its index.
+    template <class Visit>
+    static bool visit(uintptr_t first, uintptr_t last, Visit&& action) {
+        const uintptr_t first_word = first / kWordBits, last_word = last / kWordBits;
+        const uint64_t low = UINT64_MAX << (first % kWordBits);
+        const uint64_t high = UINT64_MAX >> (kWordBits - 1 - last % kWordBits);
+        if (first_word == last_word) return action(first_word % kWords, low & high);
+        if (action(first_word % kWords, low)) return true;
+        for (uintptr_t at = first_word + 1; at < last_word; ++at)
+            if (action(at % kWords, UINT64_MAX)) return true;
+        return action(last_word % kWords, high);
+    }
+
+    bool any() const { return std::ranges::any_of(words_, [](uint64_t bits) { return bits != 0; }); }
+    std::array<uint64_t, kWords> words_{};
 };
 
 class GuestCopies {
