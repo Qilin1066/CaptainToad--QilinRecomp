@@ -3322,6 +3322,31 @@ int main() {
     vkUpdateDescriptorSets = update_descriptors;
     expect(static_tint_range == 4 * sizeof(float) && is(display.read_back(), kW / 2, kH / 2, 0, 0, 255),
            "static uniforms: the range ends at the shader's read and the draw uses its tint");
+    {
+        const uint64_t shown = presented();
+        const uint64_t sequence = last_present().number;
+        set_present_filter([](VkCommandBuffer, PresentFrame frame) { frame.view = VK_NULL_HANDLE; return frame; });
+        present(kWindow);
+        finish();
+        expect(presented() == shown && last_present().number == sequence + 1 && !last_present().has_image,
+               "display rejection: an immediate present retires without a shown picture");
+
+        set_present_at_flip(true);
+        const uint64_t flip = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()) + 250'000'000;
+        present(kWindow, flip);
+        pump_wait(0);
+        expect(last_present().number == sequence + 1, "display rejection: the delayed picture is held until its flip");
+        finish();
+        expect(presented() == shown && last_present().number == sequence + 2 && !last_present().has_image,
+               "display rejection: a held present retires without a shown picture");
+        set_present_at_flip(false);
+        set_present_filter({});
+        present(kWindow);
+        finish();
+        expect(presented() == shown + 1 && last_present().number == sequence + 3 && last_present().has_image,
+               "display rejection: the next accepted picture is shown and counted");
+    }
     destroy_program(kFlat);
     destroy_texture(kWindow);
     finish();

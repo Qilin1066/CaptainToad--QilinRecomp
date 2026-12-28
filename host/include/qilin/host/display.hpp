@@ -211,7 +211,8 @@ public:
     // `enlarged`: what the picture was to be enlarged to first, filtered (and its values written as an sRGB format writes
     // them): that one's place in the window. Where enlarges_itself() is true it is drawn there in one step, else by way of
     // such a picture.
-    void present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines,
+    // Returns true when the display accepted the picture for presentation.
+    bool present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines,
                        const Enlarged& enlarged = {});
     // Whether a picture of this size, itself an enlarged one, needs nothing on its way to the window but to be drawn there: no
     // anti-aliasing, upscaling or CRT, and no whole multiples of its pixels.

@@ -1001,7 +1001,7 @@ private:
     };
     std::optional<HeldPresent> held_present_;
     bool held_due(uint32_t wait_us);
-    void show(const HeldPresent& p);
+    bool show(const HeldPresent& p);
     void show_held();
     void present_replayed(uint64_t ticket, bool has_image);
     bool pump_may_hold_ = false;

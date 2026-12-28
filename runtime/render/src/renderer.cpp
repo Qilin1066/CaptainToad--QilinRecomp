@@ -3143,8 +3143,7 @@ bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop, 
     held_present_.reset();
     if (p.flip > steady_ns()) pacing::sleep_until(p.flip);
     flip_wait_ns_ = steady_ns() - p.since;
-    show(p);
-    return true;
+    return show(p);
 }
 
 // Whether the held picture's time has come, after waiting for that `wait_us` at most.
@@ -3177,8 +3176,9 @@ void Replayer::show_held() {
     const HeldPresent p = *held_present_;
     held_present_.reset();
     const uint64_t t0 = steady_ns();
+    bool shown;
     try {
-        show(p);
+        shown = show(p);
     } catch (...) {
         present_replayed(p.ticket, false);
         throw;
@@ -3188,7 +3188,7 @@ void Replayer::show_held() {
         timing_->add_present(p.frame, t1 - t0);
         timing_->presented(p.frame, t1, p.game);
     }
-    present_replayed(p.ticket, true);
+    present_replayed(p.ticket, shown);
 }
 
 void Replayer::abandon_held_present() {
@@ -3197,19 +3197,22 @@ void Replayer::abandon_held_present() {
     held_present_.reset();
 }
 
-void Replayer::show(const HeldPresent& p) {
+bool Replayer::show(const HeldPresent& p) {
     const PresentFrame& shown = p.shown;
-    display_.present_image(shown.image, shown.view, shown.width, shown.height, p.aspect, p.enlarged.height ? p.enlarged.height : shown.height,
-                           p.enlarged);
+    const bool accepted = display_.present_image(shown.image, shown.view, shown.width, shown.height, p.aspect,
+                                                 p.enlarged.height ? p.enlarged.height : shown.height, p.enlarged);
     last_shown_ = shown, last_enlarged_ = p.enlarged;
     store_->end_frame();
-    const uint64_t count = inbox().presents.fetch_add(1, std::memory_order_release) + 1;
-    if (stats_on_ && (count & (count - 1)) == 0) log_stats(count);
-    if (memstats_every_ && count % memstats_every_ == 0) log_memstats(count);
+    if (accepted) {
+        const uint64_t count = inbox().presents.fetch_add(1, std::memory_order_release) + 1;
+        if (stats_on_ && (count & (count - 1)) == 0) log_stats(count);
+        if (memstats_every_ && count % memstats_every_ == 0) log_memstats(count);
+    }
     if (!p.own_view) shown_next_ ^= 1;
     marked_.clear();
     inputs_dumped_.clear(), input_draws_ = 0;
     if (!pending_dumps_.empty()) write_dumps();
+    return accepted;
 }
 
 Screenshot Replayer::screenshot() const {
