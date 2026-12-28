@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -338,9 +339,37 @@ struct ShaderPack::State {
     mutable std::mutex file_mutex;  // (which file it is; not held while it is read)
     mutable std::shared_ptr<const OpenFile> file;
     mutable std::mutex loaded_mutex;
-    mutable std::unordered_map<size_t, std::unique_ptr<Loaded>> loaded;  // by index position
+    mutable std::condition_variable loaded_ready;
+    struct CachedRecord {
+        std::unique_ptr<Loaded> value;  // null after loading if malformed
+        bool loading = true;
+        bool waited = false;
+    };
+    mutable std::unordered_map<size_t, CachedRecord> loaded;  // by index position
 
     enum class Record { ok, malformed, unreadable };
+
+    const ShaderInfo* finish_record(size_t at, std::unique_ptr<Loaded> data, Record status) const {
+        bool waited;
+        const ShaderInfo* info = nullptr;
+        {
+            const std::lock_guard lock(loaded_mutex);
+            const auto it = loaded.find(at);
+            auto& cached = it->second;
+            waited = cached.waited;
+            if (status == Record::unreadable) {
+                loaded.erase(it);  // a later reader can try again
+            } else {
+                if (status == Record::ok) {
+                    cached.value = std::move(data);
+                    info = &cached.value->info;
+                }
+                cached.loading = false;
+            }
+        }
+        if (waited) loaded_ready.notify_all();
+        return info;
+    }
 
     bool read_at(uint64_t position, void* destination, size_t size) const {
         if (!whole.empty()) {
@@ -567,6 +596,13 @@ std::expected<Stage, ShaderError> ShaderPack::record_stage(const ShaderKey& key)
     const auto& index = state_->index;
     const auto it = std::ranges::lower_bound(index, key, {}, &IndexEntry::key);
     if (it == index.end() || it->key != key) return std::unexpected(ShaderError::not_in_pack);
+    if (!state_->kept.empty()) {
+        const auto& record = state_->kept[size_t(it - index.begin())];
+        if (record.words && record.words < it->bytes / sizeof(uint32_t)) {
+            const uint32_t stage = state_->kept_words[record.at];
+            if (stage <= uint32_t(Stage::compute)) return Stage(stage);
+        }
+    }
     uint32_t stage = 0;
     if (!state_->read_at(it->offset, &stage, sizeof stage) || stage > uint32_t(Stage::compute))
         return std::unexpected(ShaderError::bad_record);
@@ -586,29 +622,36 @@ bool ShaderPack::from_kept() const { return state_ && !state_->kept.empty(); }
 
 bool ShaderPack::keep() const try {
     if (!state_ || state_->kept_path.empty() || !state_->kept.empty() || state_->index.empty()) return false;
-    std::vector<uint8_t> out(kKeptHead + state_->index.size() * kKeptEntry);
-    size_t words = 0;
+    std::vector<const Loaded*> records;
     {
         const std::lock_guard lock(state_->loaded_mutex);
+        if (state_->loaded.size() != state_->index.size()) return false;
+        records.reserve(state_->index.size());
         for (size_t k = 0; k < state_->index.size(); ++k) {
             const auto found = state_->loaded.find(k);
-            if (found == state_->loaded.end()) return false;  // (never looked at, or not to be read just then)
-            uint64_t hash[2] = {};
-            uint32_t before = 0;
-            if (found->second) {
-                const ShaderInfo& i = found->second->info;
-                if (!i.kept_hash.get(hash[0], hash[1])) return false;
-                const std::vector<uint32_t>& held = found->second->words;
-                const uint32_t* words_at = held.data();
-                if (i.late) before = uint32_t(held.size());
-                else before = uint32_t(state_->index[k].bytes / sizeof(uint32_t) - i.spirv.size()), words_at = i.spirv.data() - before;
-                const auto* const from = reinterpret_cast<const uint8_t*>(words_at);
-                out.insert(out.end(), from, from + before * sizeof(uint32_t));
-            }
-            uint8_t* const e = out.data() + kKeptHead + k * kKeptEntry;
-            std::memcpy(e, hash, sizeof hash), std::memcpy(e + 16, &before, 4);
-            words += before;
+            if (found == state_->loaded.end() || found->second.loading) return false;
+            records.push_back(found->second.value.get());
         }
+    }
+    // Completed records stay alive until the pack is destroyed, so writing the sidecar needn't hold the lookup lock.
+    std::vector<uint8_t> out(kKeptHead + records.size() * kKeptEntry);
+    size_t words = 0;
+    for (size_t k = 0; k < records.size(); ++k) {
+        uint64_t hash[2] = {};
+        uint32_t before = 0;
+        if (const auto* record = records[k]) {
+            const ShaderInfo& i = record->info;
+            if (!i.kept_hash.get(hash[0], hash[1])) return false;
+            const std::vector<uint32_t>& held = record->words;
+            const uint32_t* words_at = held.data();
+            if (i.late) before = uint32_t(held.size());
+            else before = uint32_t(state_->index[k].bytes / sizeof(uint32_t) - i.spirv.size()), words_at = i.spirv.data() - before;
+            const auto* const from = reinterpret_cast<const uint8_t*>(words_at);
+            out.insert(out.end(), from, from + before * sizeof(uint32_t));
+        }
+        uint8_t* const e = out.data() + kKeptHead + k * kKeptEntry;
+        std::memcpy(e, hash, sizeof hash), std::memcpy(e + 16, &before, 4);
+        words += before;
     }
     const uint32_t counts[2] = {uint32_t(state_->index.size()), uint32_t(words)};
     std::memcpy(out.data(), kKeptMagic, 8);
@@ -714,21 +757,31 @@ std::expected<const ShaderInfo*, ShaderError> ShaderPack::find(const ShaderKey& 
     const auto it = std::ranges::lower_bound(index, key, {}, &IndexEntry::key);
     if (it == index.end() || it->key != key) return std::unexpected(ShaderError::not_in_pack);
     const size_t at = size_t(it - index.begin());
-    const auto result = [](const std::unique_ptr<Loaded>& record) -> std::expected<const ShaderInfo*, ShaderError> {
-        if (!record) return std::unexpected(ShaderError::bad_record);
-        return &record->info;
-    };
     {
-        const std::lock_guard lock(state_->loaded_mutex);
-        if (auto found = state_->loaded.find(at); found != state_->loaded.end()) return result(found->second);
+        std::unique_lock lock(state_->loaded_mutex);
+        for (;;) {
+            const auto [slot, first] = state_->loaded.try_emplace(at);
+            if (first) break;
+            auto& cached = slot->second;
+            if (!cached.loading) {
+                if (cached.value) return &cached.value->info;
+                return std::unexpected(ShaderError::bad_record);
+            }
+            cached.waited = true;
+            state_->loaded_ready.wait(lock);
+        }
     }
-    auto loaded = std::make_unique<Loaded>();
-    const auto status = state_->kept.empty() ? state_->read_record(*it, *loaded, state_->hash) : state_->kept_record(at, *loaded);
-    if (status == State::Record::unreadable) return std::unexpected(ShaderError::bad_record);
-    if (status == State::Record::malformed) loaded.reset();
-    const std::lock_guard lock(state_->loaded_mutex);
-    const auto found = state_->loaded.try_emplace(at, std::move(loaded)).first;
-    return result(found->second);
+    std::unique_ptr<Loaded> loaded;
+    State::Record status;
+    try {
+        loaded = std::make_unique<Loaded>();
+        status = state_->kept.empty() ? state_->read_record(*it, *loaded, state_->hash) : state_->kept_record(at, *loaded);
+    } catch (...) {
+        state_->finish_record(at, nullptr, State::Record::unreadable);
+        throw;
+    }
+    if (const auto* info = state_->finish_record(at, std::move(loaded), status)) return info;
+    return std::unexpected(ShaderError::bad_record);
 }
 
 ShaderKey shader_key(std::span<const uint8_t> code_block) {

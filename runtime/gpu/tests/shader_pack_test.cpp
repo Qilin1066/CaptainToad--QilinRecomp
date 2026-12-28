@@ -2,12 +2,14 @@
 // FIPS 180-4 examples, lookup through a control section and a code block, and refusal of damaged packs.
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -195,22 +197,70 @@ int main(int argc, char** argv) {
         file.write(reinterpret_cast<const char*>(encoded.data()), std::streamsize(encoded.size()));
     }
     {
-        auto file = ShaderPack::open(path);
+        static std::atomic<unsigned> last_hashes{0};
+        const auto hash = [](const ShaderInfo& info) {
+            if (info.spirv.back() != 2504) return;
+            last_hashes.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        };
+        auto file = ShaderPack::open(path, {}, hash);
         CHECK(file && file->size() == 2500);
         if (file) {
             const auto keys = file->keys();
             const ShaderKey last = keys.back();
             const ShaderInfo* lookup[8]{};
+            std::barrier same_record(std::ssize(lookup));
             std::vector<std::thread> readers;
             for (size_t i = 0; i < std::size(lookup); ++i)
                 readers.emplace_back([&, i] {
                     auto earlier = file->find(keys[i * 300]);
+                    same_record.arrive_and_wait();
                     auto latest = file->find(last);
                     if (earlier && latest) lookup[i] = *latest;
                 });
             for (auto& reader : readers) reader.join();
             for (const auto* info : lookup) CHECK(info && info == lookup[0] && info->spirv.back() == 2504);
+            CHECK(last_hashes == 1);
         }
+    }
+    {
+        static unsigned attempts = 0;
+        static std::atomic<bool> hashing{false}, release{false};
+        const auto hash = [](const ShaderInfo& info) {
+            if (++attempts == 1) throw std::runtime_error("injected shader load failure");
+            info.kept_hash.set(1, 2);
+            hashing.store(true);
+            hashing.notify_one();
+            release.wait(false);
+        };
+        const auto retry_path = directory / "retry.pack";
+        const auto retry_index = directory / "retry.index";
+        {
+            const auto one = pack({{key, record(100, 40)}});
+            std::ofstream file(retry_path, std::ios::binary);
+            file.write(reinterpret_cast<const char*>(one.data()), std::streamsize(one.size()));
+        }
+        {
+            auto retry = ShaderPack::open(retry_path, retry_index, hash);
+            CHECK(retry);
+            if (!retry) return 1;
+            bool threw = false;
+            try {
+                (void)retry->find(key);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            bool found = false;
+            std::thread reader([&] { found = retry->find(key).has_value(); });
+            hashing.wait(false);
+            CHECK(!retry->keep());
+            release.store(true);
+            release.notify_one();
+            reader.join();
+            CHECK(threw && found && attempts == 2 && retry->keep());
+        }
+        std::filesystem::remove(retry_index);
+        std::filesystem::remove(retry_path);
     }
     {
         // What is noted of a pack read whole (keep): the next start's shaders described without reading them.
@@ -260,9 +310,11 @@ int main(int argc, char** argv) {
                 if (!x || !y) { ++wrong; continue; }
                 const ShaderInfo &i = **x, &j = **y;
                 const auto words = j.code();
+                const auto kept_stage = b.record_stage(k);
                 wrong += !j.late || !j.spirv.empty() || !j.kept_hash.get(lo, hi) || std::pair(lo, hi) != note(k) || i.stage != j.stage ||
                          i.flags != j.flags || i.input_mask != j.input_mask || i.uniform_buffers.size() != j.uniform_buffers.size() ||
-                         i.textures.size() != j.textures.size() || !std::ranges::equal(i.spirv, words.words);
+                         i.textures.size() != j.textures.size() || !kept_stage || *kept_stage != i.stage ||
+                         !std::ranges::equal(i.spirv, words.words);
             }
             return wrong == 0;
         };
