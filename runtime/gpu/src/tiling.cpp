@@ -63,17 +63,19 @@ void copy_full_gob(uint8_t* gob, uint8_t* lin, uint64_t pitch) {
 
 // The rows of GOBs [first, last) of every slice (all of them without).
 template <bool kToLinear>
-void walk(uint8_t* tiled, uint8_t* lin, const Surface& s, uint64_t first = 0, uint64_t last = UINT64_MAX) {
+void walk(uint8_t* tiled, uint8_t* lin, const Surface& s, uint64_t first = 0, uint64_t last = UINT64_MAX,
+          uint64_t row_pitch = 0, uint64_t slice_pitch = 0) {
     const uint32_t bh = clamp_log2(s.block_height_log2), bd = clamp_log2(s.block_depth_log2);
     const uint32_t bh_mask = (1u << bh) - 1, bd_mask = (1u << bd) - 1;
-    const uint64_t pitch = uint64_t(s.width) * s.bytes_per_element;
-    const uint64_t full_gobs = pitch / kGobWidth;
-    const uint32_t tail = uint32_t(pitch % kGobWidth);
+    const uint64_t width_bytes = uint64_t(s.width) * s.bytes_per_element;
+    const uint64_t pitch = row_pitch ? row_pitch : width_bytes;
+    const uint64_t full_gobs = width_bytes / kGobWidth;
+    const uint32_t tail = uint32_t(width_bytes % kGobWidth);
     const uint64_t gobs_x = full_gobs + (tail != 0);
     const uint64_t block = uint64_t(kGobSize) << (bh + bd);                     // one block of GOBs
     const uint64_t block_row = block * gobs_x;                                   // a row of blocks
     const uint64_t slab = block_row * div_up(s.height, uint64_t(kGobHeight) << bh);  // a block's worth of slices
-    const uint64_t slice = pitch * s.height;
+    const uint64_t slice = row_pitch ? slice_pitch : pitch * s.height;
     const uint64_t y_end = last < div_up(s.height, kGobHeight) ? last * kGobHeight : s.height;
     for (uint32_t z = 0; z < s.depth; z++) {
         // GOB (gy, gz) inside a block is at (gz * 2^bh + gy) * 512.
@@ -170,10 +172,9 @@ BoxSizes box_sizes(const Surface& s, const Box& b, uint64_t row_pitch, uint64_t 
 // Interior GOB rows use the fixed-size copies from the whole-surface walk.
 template <bool kToLinear>
 void walk_box(uint8_t* tiled, const Surface& s, const Box& b, uint8_t* lin, uint64_t row_pitch, uint64_t slice_pitch) {
-    // A packed subresource can copy all rows of a GOB together, keeping its tiled bytes close in memory.
-    if (b.x == 0 && b.y == 0 && b.z == 0 && b.width == s.width && b.height == s.height && b.depth == s.depth &&
-        row_pitch == uint64_t(s.width) * s.bytes_per_element && (s.depth == 1 || slice_pitch == row_pitch * s.height)) {
-        walk<kToLinear>(tiled, lin, s);
+    // A whole subresource can copy all rows of a GOB together, even across padding in linear memory.
+    if (b.x == 0 && b.y == 0 && b.z == 0 && b.width == s.width && b.height == s.height && b.depth == s.depth) {
+        walk<kToLinear>(tiled, lin, s, 0, UINT64_MAX, row_pitch, slice_pitch);
         return;
     }
     const Addresser at(s);

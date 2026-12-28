@@ -266,6 +266,7 @@ int main() {
     }
     check_box(Surface{19, 13, 9, 4, 1, 2}, Box{2, 3, 4, 10, 7, 5}, rng);  // 3D slices
     check_box(Surface{19, 13, 9, 4, 1, 2}, Box{0, 0, 0, 19, 13, 9}, rng, false);
+    check_box(Surface{83, 13, 9, 3, 1, 2}, Box{0, 0, 0, 83, 13, 9}, rng);  // padded rows and slices
     check_layouts();
     check_packaged();
     check_invalid_geometry();
