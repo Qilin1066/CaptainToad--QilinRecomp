@@ -397,13 +397,15 @@ void PipelineStore::open_files() {
     auto ci = vk<VkPipelineCacheCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO);
     ci.initialDataSize = data.size();
     ci.pInitialData = data.empty() ? nullptr : data.data();
-    if (vkCreatePipelineCache(gpu_.device, &ci, nullptr, &cache_) != VK_SUCCESS) {
+    VkResult created = vkCreatePipelineCache(gpu_.device, &ci, nullptr, &cache_);
+    if (created != VK_SUCCESS && created != VK_ERROR_DEVICE_LOST && ci.initialDataSize) {
         ci.initialDataSize = 0, ci.pInitialData = nullptr;  // data the driver refuses after all: start empty
         cache_loaded_bytes_ = 0;
         cache_rejected_ = true;
         cache_dirty_ = true;
-        qilin::host::check(vkCreatePipelineCache(gpu_.device, &ci, nullptr, &cache_), "vkCreatePipelineCache");
+        created = vkCreatePipelineCache(gpu_.device, &ci, nullptr, &cache_);
     }
+    qilin::host::check(created, "vkCreatePipelineCache");
     if (options_.disk_cache) {
         try {
             saver_ = std::thread([this] { saver(); });
@@ -527,19 +529,23 @@ bool PipelineStore::write_files(bool final_save) {
 
     bool cache_ok = true;
     uint64_t bytes = 0;
-    if (cache_dirty_.exchange(false)) {  // (a pipeline made from here on marks it again)
+    if (cache_dirty_.exchange(false) && !device_lost_.load(std::memory_order_relaxed)) {
+        // A pipeline made from here on marks the cache dirty again.
         std::vector<uint8_t> data;
         cache_ok = false;
         for (unsigned attempt = 0; attempt < 3; ++attempt) {
             size_t size = 0;
-            if (vkGetPipelineCacheData(gpu_.device, cache_, &size, nullptr) != VK_SUCCESS ||
-                !size || size > data.max_size()) break;
+            const VkResult sized = report_creation(vkGetPipelineCacheData(gpu_.device, cache_, &size, nullptr),
+                                                   "vkGetPipelineCacheData");
+            if (sized != VK_SUCCESS || !size || size > data.max_size()) break;
             try {
                 data.resize(size);
             } catch (const std::bad_alloc&) {
                 break;
             }
-            const VkResult result = vkGetPipelineCacheData(gpu_.device, cache_, &size, data.data());
+            if (device_lost_.load(std::memory_order_relaxed)) break;
+            const VkResult result = report_creation(vkGetPipelineCacheData(gpu_.device, cache_, &size, data.data()),
+                                                    "vkGetPipelineCacheData");
             if (result == VK_INCOMPLETE) continue;
             if (result == VK_SUCCESS && size && size <= data.size()) {
                 data.resize(size);
@@ -563,7 +569,7 @@ bool PipelineStore::write_files(bool final_save) {
                 if (cache_ok) cache_on_disk_ = header.checksum, bytes = sizeof header + data.size();
             }
         }
-        if (!cache_ok) cache_dirty_ = true;
+        if (!cache_ok && !device_lost_.load(std::memory_order_relaxed)) cache_dirty_ = true;
     }
     const bool ok = keys_ok && drawn_ok && cache_ok;
     if (bytes) cache_saved_bytes_ = bytes;
@@ -572,7 +578,7 @@ bool PipelineStore::write_files(bool final_save) {
     bool gave_up = false;
     {
         std::lock_guard lock(mutex_);
-        gave_up = save_failures_.record(ok);
+        gave_up = save_failures_.record(keys_ok && drawn_ok && (cache_ok || device_lost_.load(std::memory_order_relaxed)));
     }
     if (gave_up)
         qilin::host::note("render: the pipeline cache can't be saved in %s: not tried again this session",

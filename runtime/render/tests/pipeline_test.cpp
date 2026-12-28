@@ -570,6 +570,70 @@ bool device_loss_reported(const PipelineStore& store, std::string_view call) {
     return reported;
 }
 
+void test_cache_device_loss(qilin::host::Gpu& gpu, const PipelineOptions& options, std::span<const ShaderStage> stages,
+                            const std::filesystem::path& cache, const std::vector<uint8_t>& saved) {
+    static PFN_vkCreatePipelineCache real_create = nullptr;
+    static unsigned creates = 0;
+    static VkResult refusal = VK_SUCCESS;
+    static bool had_data = false;
+    real_create = std::exchange(vkCreatePipelineCache,
+        +[](VkDevice device, const VkPipelineCacheCreateInfo* info, const VkAllocationCallbacks* callbacks,
+            VkPipelineCache* result) -> VkResult {
+            if (++creates != 1) return real_create(device, info, callbacks, result);
+            had_data = info->initialDataSize != 0;
+            return refusal;
+        });
+    creates = 0;
+    refusal = VK_ERROR_DEVICE_LOST;
+    bool reported = false;
+    const bool was_throwing = qilin::host::throw_lost(true);
+    try {
+        PipelineStore lost(gpu, options, 0);
+        lost.shutdown(false);
+    } catch (const qilin::host::DeviceLost& error) {
+        reported = error.result == VK_ERROR_DEVICE_LOST && std::string_view(error.call) == "vkCreatePipelineCache";
+    }
+    qilin::host::throw_lost(was_throwing);
+    expect(reported && had_data && creates == 1, "cache creation device loss: report the failure without retrying empty");
+    creates = 0;
+    refusal = VK_ERROR_INITIALIZATION_FAILED;
+    {
+        PipelineStore fallback(gpu, options, 0);
+        expect(had_data && creates == 2, "cache creation: refused initial data can still fall back to an empty cache");
+        fallback.shutdown(false);
+    }
+    vkCreatePipelineCache = real_create;
+
+    for (const bool size_query : {true, false}) {
+        PipelineStore saving(gpu, options, 0);
+        const ProgramTemplate* program = saving.program(stages);
+        bool waiting;
+        VkPipeline retired;
+        expect(program && program->valid && saving.graphics(*program, blended_key(*program), waiting, retired),
+               "cache save device loss: build a pipeline to mark the cache dirty");
+        static bool fail_on_size = false;
+        static unsigned queries = 0;
+        fail_on_size = size_query;
+        queries = 0;
+        const auto getter = std::exchange(vkGetPipelineCacheData,
+            +[](VkDevice, VkPipelineCache, size_t* size, void* output) -> VkResult {
+                ++queries;
+                if (fail_on_size || output) return VK_ERROR_DEVICE_LOST;
+                *size = 32;
+                return VK_SUCCESS;
+            });
+        const bool first = std::async(std::launch::async, [&] { return saving.save_now(); }).get();
+        saving.save_now();
+        vkGetPipelineCacheData = getter;
+        std::vector<uint8_t> unchanged;
+        expect(!first && queries == (size_query ? 1u : 2u) && read_file(cache, unchanged) && unchanged == saved &&
+                   device_loss_reported(saving, "vkGetPipelineCacheData"),
+               size_query ? "cache size query device loss: report loss and preserve the previous cache"
+                          : "cache data query device loss: report loss and preserve the previous cache");
+        saving.shutdown(false);
+    }
+}
+
 void test_store(const std::filesystem::path& folder) {
     toad_test::OwnDevice dev;
     if (!dev.create(true)) {
@@ -778,6 +842,7 @@ void test_store(const std::filesystem::path& folder) {
         expect(cache_info.kind == PipelineFileInfo::Kind::driver_cache && cache_info.status == PipelineFileInfo::Status::valid &&
                cache_info.payload_bytes > 0 && cache_info.stored_bytes == previous_cache.size() &&
                cache_info.vendor == dev.gpu.properties.vendorID, "store: inspect recorded driver cache without asking Vulkan");
+        test_cache_device_loss(dev.gpu, o, stages, cache, previous_cache);
         std::error_code removed;
         expect(std::filesystem::remove(keys, removed) && !removed, "store: remove the journal during the run");
         PipelineKey variant = key;
