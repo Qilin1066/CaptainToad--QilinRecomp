@@ -297,7 +297,7 @@ uint64_t LateStart::next(uint64_t flip, uint64_t period) {
     }
     uint64_t want = 0;
     if (count_ >= uint32_t(kFrames) && flip >= rest_until_) {
-        const uint64_t needed = *std::max_element(took_.begin(), took_.end()) + 2'000'000 + period / 16;
+        const uint64_t needed = took_[longest_] + 2'000'000 + period / 16;
         want = period > needed ? std::min(period - needed, period / 4 * 3) : 0;
         if (want < 500'000) want = 0;  // (not worth a second wait)
     }
@@ -316,7 +316,13 @@ void LateStart::ready(uint64_t flip, uint64_t now) {
     if (!flip || frame == under_way_.end()) return;
     const Frame f = std::exchange(*frame, Frame{});
     if (!f.start || now < f.start) return;
-    took_[count_++ % uint32_t(kFrames)] = now - f.start;
+    const uint32_t slot = count_++ % uint32_t(kFrames);
+    const uint64_t previous_max = took_[longest_];
+    took_[slot] = now - f.start;
+    // New maxima are known immediately. Only rescan if replacing the tracked
+    // maximum with a shorter sample, and prefer the newer one in a tie.
+    if (took_[slot] >= previous_max) longest_ = slot;
+    else if (slot == longest_) longest_ = uint32_t(std::max_element(took_.begin(), took_.end()) - took_.begin());
     if (count_ == 2 * uint32_t(kFrames)) count_ = uint32_t(kFrames);
     if (f.delay && now > due(f) + kJust) return missed(f, now);
     if (!good_since_ || !delay_) good_since_ = now;

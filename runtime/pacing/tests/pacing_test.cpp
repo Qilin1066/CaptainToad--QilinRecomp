@@ -640,6 +640,15 @@ void test_late_start() {
     LateFrames full;
     full.frames(600, [](int k) { return (k % 3 ? 14 : 15) * kMs; });
     check(!full.missed && full.late.delay_ns() == 0, "late start: no time to spare, no delay");
+    LateFrames peak;
+    peak.frames(405, [](int) { return 11 * kMs; });
+    const uint64_t held_delay = peak.late.delay_ns();
+    peak.frames(pc::LateStart::kFrames, [](int) { return kMs; });
+    check(held_delay > 0 && peak.late.delay_ns() == held_delay,
+          "late start: retains an equal maximum until the newest long sample expires");
+    peak.frames(1, [](int) { return kMs; });
+    check(!peak.missed && peak.late.delay_ns() == held_delay + kPeriod / 256,
+          "late start: resumes increasing delay once the last long sample leaves the window");
     // Uneven frames, now and then one much longer: never more than a few late in ten minutes.
     LateFrames uneven;
     uint32_t dice = 1;

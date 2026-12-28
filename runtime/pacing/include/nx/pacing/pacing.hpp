@@ -208,6 +208,7 @@ private:
     std::array<Frame, 8> under_way_{};
     std::array<uint64_t, kFrames> took_{};  // from its start to its end, of each of the last frames
     uint32_t handed_ = 0, count_ = 0;
+    uint32_t longest_ = 0;  // a maximum in took_
     uint64_t start_ = 0, delay_ = 0, period_ = 0;
     uint64_t rest_until_ = 0, rest_ = kRestNs, good_since_ = 0;
 };
