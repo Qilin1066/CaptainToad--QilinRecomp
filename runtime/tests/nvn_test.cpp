@@ -388,6 +388,40 @@ void test_buffers() {
     call("nvnMemoryPoolFinalize", {at(pool.object)});
 }
 
+void test_buffer_slot_lifetime() {
+    Pool pool(4096);
+    BufferBuilder builder{at(pool.object), 0, 16};
+    Opaque first{}, next{};
+    const auto start = nx::nvn::buffer_counts();
+    check(call("nvnBufferInitialize", {at(first), at(builder)}) == 1, "buffer slots: create a buffer");
+    Opaque alias = first;
+    check(call("nvnBufferGetSize", {at(alias)}) == 16, "buffer slots: a current copy resolves to its buffer");
+    call("nvnBufferFinalize", {at(first)});
+    builder.offset = 64;
+    builder.size = 32;
+    check(call("nvnBufferInitialize", {at(next), at(builder)}) == 1, "buffer slots: recycle the slot");
+    check(call("nvnBufferGetSize", {at(alias)}) == 0 && call("nvnBufferGetAddress", {at(alias)}) == 0 &&
+              call("nvnBufferMap", {at(alias)}) == 0 && call("nvnBufferGetMemoryPool", {at(alias)}) == 0,
+          "buffer slots: an old copy must not expose the recycled buffer or its old addresses");
+    call("nvnBufferFinalize", {at(alias)});
+    check(nx::nvn::buffer_counts().used == start.used + 1 &&
+              call("nvnBufferGetSize", {at(next)}) == 32,
+          "buffer slots: finalizing an old copy leaves the recycled slot live");
+
+    Opaque previous = next;
+    builder.offset = 128;
+    check(call("nvnBufferInitialize", {at(next), at(builder)}) == 1 &&
+              nx::nvn::buffer_counts().used == start.used + 1 && call("nvnBufferGetSize", {at(previous)}) == 0,
+          "buffer slots: reinitializing the handle retires exactly its previous lifetime");
+    builder.offset = pool.size;
+    check(call("nvnBufferInitialize", {at(next), at(builder)}) == 0 &&
+              call("nvnBufferGetAddress", {at(next)}) == pool.gpu() + 128,
+          "buffer slots: a failed replacement preserves the current handle");
+    call("nvnBufferFinalize", {at(next)});
+    check(nx::nvn::buffer_counts().used == start.used, "buffer slots: every lifetime is released exactly once");
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+}
+
 void test_buffer_pool_storage() {
     Pool pool(4096);
     BufferBuilder builder{at(pool.object), 4096 - 64, 64};
@@ -918,6 +952,7 @@ int main() {
     test_addresses();
     test_address_range();
     test_buffers();
+    test_buffer_slot_lifetime();
     test_buffer_pool_storage();
     test_samplers();
     test_textures();

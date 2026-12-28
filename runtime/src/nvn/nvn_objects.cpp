@@ -458,21 +458,47 @@ void MemoryPoolInvalidateMappedRange(CPU&) { render::finish(); }  // the CPU rea
 struct Buffer {
     uint64_t pool = 0, offset = 0, size = 0;
     uint64_t memory = 0, gpu = 0;
-    bool alive = false;
+};
+struct BufferSlot {
+    std::atomic<uint64_t> lifetime{0};
+    Buffer buffer;
 };
 // Asked for thousands of times a frame (each model's address, map and size), so not in the map of objects: the struct
 // (the game's to keep, ours to fill) names its place here in its second word, and a copy of the struct does too.
-// Places are given again and never freed. Its address and its memory, asked for the most, are in the struct as well (the
-// third and fourth word of its six): a place is seldom in the processor's cache by then.
+// A slot can be recycled, but a copied handle still carries its original lifetime. GPU address, CPU mapping and size
+// live in the guest handle so the common queries need only validate the lifetime before returning them.
 constexpr uint64_t kBufferMagic = 0x5265666675426E76ull;
 struct BufferPlaces {
     std::mutex lock;
-    std::deque<Buffer> all;
-    std::vector<Buffer*> free;
+    std::deque<BufferSlot> all;
+    std::vector<BufferSlot*> free;
+    uint64_t next_lifetime = 1;
 } g_buffers;
 
-Buffer* buffer_of(uint64_t guest) {
-    return guest && ld<uint64_t>(guest) == kBufferMagic ? reinterpret_cast<Buffer*>(ld<uint64_t>(guest + 8)) : nullptr;
+BufferSlot* buffer_slot(uint64_t guest) {
+    return guest && ld<uint64_t>(guest) == kBufferMagic ? reinterpret_cast<BufferSlot*>(ld<uint64_t>(guest + 8)) : nullptr;
+}
+
+bool live_buffer(uint64_t guest, const BufferSlot& slot) {
+    const uint64_t lifetime = slot.lifetime.load(std::memory_order_acquire);
+    return lifetime != 0 && lifetime == ld<uint64_t>(guest + 32);
+}
+
+// g_buffers.lock held. Copies of an older lifetime cannot release a subsequently reused slot.
+void retire_buffer(uint64_t guest) {
+    auto* slot = buffer_slot(guest);
+    if (!slot) return;
+    if (live_buffer(guest, *slot)) {
+        g_buffers.free.push_back(slot);
+        slot->lifetime.store(0, std::memory_order_release);
+    }
+    st<uint64_t>(guest, 0);
+}
+
+Buffer buffer_snapshot(uint64_t guest) {
+    const std::lock_guard lk(g_buffers.lock);
+    const auto* slot = buffer_slot(guest);
+    return slot && live_buffer(guest, *slot) ? slot->buffer : Buffer{};
 }
 
 void BufferInitialize(CPU& c) {  // NVNboolean (NVNbuffer*, const NVNbufferBuilder*)
@@ -491,21 +517,23 @@ void BufferInitialize(CPU& c) {  // NVNboolean (NVNbuffer*, const NVNbufferBuild
         b.gpu = p->gpu + b.offset;
         if (const uint64_t cpu = cpu_mapping(*p)) b.memory = cpu + b.offset;
     }
-    b.alive = true;
-    Buffer* place = nullptr;
-    {
-        std::lock_guard lk(g_buffers.lock);
-        if (g_buffers.free.empty()) {
-            place = &g_buffers.all.emplace_back();
-        } else {
-            place = g_buffers.free.back();
-            g_buffers.free.pop_back();
-        }
+    const std::lock_guard lk(g_buffers.lock);
+    retire_buffer(guest);
+    BufferSlot* place;
+    if (g_buffers.free.empty()) {
+        place = &g_buffers.all.emplace_back();
+    } else {
+        place = g_buffers.free.back();
+        g_buffers.free.pop_back();
     }
-    *place = b;
+    const uint64_t lifetime = g_buffers.next_lifetime++;
+    place->buffer = b;
+    place->lifetime.store(lifetime, std::memory_order_release);
     st<uint64_t>(guest + 8, reinterpret_cast<uintptr_t>(place));
     st<uint64_t>(guest + 16, b.gpu);
     st<uint64_t>(guest + 24, b.memory);
+    st<uint64_t>(guest + 32, lifetime);
+    st<uint64_t>(guest + 40, b.size);
     st<uint64_t>(guest, kBufferMagic);
     c.x[0] = 1;
 }
@@ -513,11 +541,9 @@ void BufferInitialize(CPU& c) {  // NVNboolean (NVNbuffer*, const NVNbufferBuild
 }  // namespace
 
 void forget_buffer(uint64_t guest) {
-    Buffer* const b = buffer_of(guest);
-    if (!b) return;
-    st<uint64_t>(guest, 0);
-    std::lock_guard lk(g_buffers.lock);
-    if (std::exchange(b->alive, false)) g_buffers.free.push_back(b);  // (once: a copy of the struct may be finalized too)
+    if (!buffer_slot(guest)) return;
+    const std::lock_guard lk(g_buffers.lock);
+    retire_buffer(guest);
 }
 
 BufferCounts buffer_counts() {
@@ -531,21 +557,21 @@ void BufferFinalize(CPU& c) { forget_buffer(c.x[0]); }
 
 template <uint64_t Buffer::* Field>
 void buffer_get(CPU& c) {
-    const Buffer* const b = buffer_of(c.x[0]);
-    c.x[0] = b ? b->*Field : 0;
+    c.x[0] = buffer_snapshot(c.x[0]).*Field;
 }
 
 template <uint64_t Word>
 void buffer_word(CPU& c) {
-    c.x[0] = buffer_of(c.x[0]) ? ld<uint64_t>(c.x[0] + 8 * Word) : 0;
+    const auto* slot = buffer_slot(c.x[0]);
+    c.x[0] = slot && live_buffer(c.x[0], *slot) ? ld<uint64_t>(c.x[0] + 8 * Word) : 0;
 }
 
 void BufferFlushMappedRange(CPU& c) {
-    const auto* b = buffer_of(c.x[0]);
+    const Buffer b = buffer_snapshot(c.x[0]);
     const uint64_t off = c.x[1], size = c.x[2];
-    if (!b || !b->memory || off > b->size || size > b->size - off) return;
+    if (!b.memory || off > b.size || size > b.size - off) return;
     // A buffer write can also change a texture backed by the same pool bytes.
-    flush_pool_textures(b->pool, b->offset + off, size, b->gpu - b->offset);
+    flush_pool_textures(b.pool, b.offset + off, size, b.gpu - b.offset);
 }
 void BufferInvalidateMappedRange(CPU&) { render::finish(); }
 
@@ -1142,7 +1168,7 @@ NX_HLE("nvnBufferInitialize", BufferInitialize);
 NX_HLE("nvnBufferFinalize", BufferFinalize);
 NX_HLE("nvnBufferMap", buffer_word<3>);
 NX_HLE("nvnBufferGetAddress", buffer_word<2>);
-NX_HLE("nvnBufferGetSize", buffer_get<&Buffer::size>);
+NX_HLE("nvnBufferGetSize", buffer_word<5>);
 NX_HLE("nvnBufferGetMemoryPool", buffer_get<&Buffer::pool>);
 NX_HLE("nvnBufferGetMemoryOffset", buffer_get<&Buffer::offset>);
 NX_HLE("nvnBufferFlushMappedRange", BufferFlushMappedRange);
