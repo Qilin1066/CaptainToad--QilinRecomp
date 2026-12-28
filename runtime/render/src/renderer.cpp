@@ -785,10 +785,13 @@ uint32_t Replayer::wait_for_work_us(uint32_t max_wait_us, bool waiting) const {
 
 void Replayer::wait_for_gpu(uint32_t max_wait_us) {
     for (size_t k = 0; k < frames_.size(); ++k) {
-        const Frame& f = frames_[(next_frame_ + k) % frames_.size()];
+        Frame& f = frames_[(next_frame_ + k) % frames_.size()];
         if (!f.pending) continue;
         const VkResult r = vkWaitForFences(gpu_.device, 1, &f.fence, VK_TRUE, uint64_t{max_wait_us} * 1000);
-        if (r != VK_TIMEOUT) check(r, "vkWaitForFences");
+        if (r != VK_TIMEOUT) {
+            check(r, "vkWaitForFences");
+            reap(f);  // a successful wait already confirmed this oldest frame is done
+        }
         return;
     }
 }

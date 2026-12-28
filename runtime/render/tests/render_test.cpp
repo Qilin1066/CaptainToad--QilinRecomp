@@ -1170,6 +1170,41 @@ int main() {
     pump();
     pending_game.join();
 
+    // Make the idle loop wait on a fence instead of noticing it in a status poll.
+    // A timeout must leave the frame in flight. A successful wait must retire it
+    // without querying the same fence again.
+    finish();
+    present(kWindow);
+    pump();
+    {
+        static PFN_vkWaitForFences wait_fence = nullptr;
+        static PFN_vkGetFenceStatus fence_status = nullptr;
+        static VkFence signalled = VK_NULL_HANDLE;
+        static unsigned waits = 0, redundant_polls = 0;
+        wait_fence = std::exchange(vkWaitForFences, +[](VkDevice device, uint32_t n, const VkFence* fences,
+                                                       VkBool32 all, uint64_t timeout) {
+            if (waits++ == 0) return VK_TIMEOUT;
+            const VkResult result = wait_fence(device, n, fences, all, timeout);
+            if (result == VK_SUCCESS && n == 1) signalled = fences[0];
+            return result;
+        });
+        fence_status = std::exchange(vkGetFenceStatus, +[](VkDevice device, VkFence queried) {
+            if (queried != signalled) return VK_NOT_READY;
+            ++redundant_polls;
+            return fence_status(device, queried);
+        });
+        game_done = false;
+        std::thread idle_waiter([&] { finish(); game_done = true; });
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!game_done && std::chrono::steady_clock::now() < limit) pump_wait(1000);
+        vkGetFenceStatus = fence_status;
+        vkWaitForFences = wait_fence;
+        expect(game_done && waits >= 2 && signalled && !redundant_polls,
+               "idle wait: timeout keeps the frame pending, success retires it without a fence poll");
+        if (!game_done) finish();
+        idle_waiter.join();
+    }
+
     // 6. A picture shown at the game's flip: pump_wait comes back before it (the main loop reads the controls meanwhile),
     //    the work after it waits its turn, pump() and finish() bring all of it to its end, and one given up lets the game go.
     {
