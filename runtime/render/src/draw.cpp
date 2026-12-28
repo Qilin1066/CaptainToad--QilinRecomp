@@ -190,7 +190,7 @@ static void describe_state(PipelineDesc& desc, const DrawState& s, VkPrimitiveTo
 // but for the write). A depth offset is in gl_FragCoord.z already, written or not.
 static bool draw_tests_late(const ProgramTemplate& t, const DrawState& s, uint32_t samples) {
     return (t.own_depth && samples > 1) ||
-           (t.alpha_tested && (nx::gpu::alpha_test_word(s.color.alpha_func, s.alpha_ref) & 7));
+           (t.alpha_tested && s.alpha_test);
 }
 
 // A draw found no pipeline and is about to wait for it. A new part of a course comes with several of them at once,
@@ -255,12 +255,12 @@ void Replayer::look_ahead() {
                        [&](const SetBlend& b) {
                            if (b.target < 8) d.blend[b.target] = b, changed = true;
                        },
-                       [&](const SetColorState& s) { d.color = s, changed = true; },
+                       [&](const SetColorState& s) { d.color = s, d.update_alpha_test(), changed = true; },
                        [&](const SetChannelMasks& m) { d.masks = m, changed = true; },
                        [&](const SetPolygon& s) { d.polygon = s, changed = true; },
                        [&](const SetMultisample& s) { d.multisample = s, changed = true; },
                        [&](const SetDepthClamp& s) { d.depth_clamp = s.enable, changed = true; },
-                       [&](const SetAlphaRef& s) { d.alpha_ref = s.ref, changed = true; },
+                       [&](const SetAlphaRef& s) { d.alpha_ref = s.ref, d.update_alpha_test(); },
                        [&](const Draw& dr) { draws(dr.topology); },
                        [&](const DrawIndexed& dr) { draws(dr.topology); },
                        [&](const DrawIndirect& dr) { draws(dr.topology); },
@@ -317,6 +317,12 @@ void Replayer::update_polygon_plan() {
     const unsigned offset_bit = has_mode ? p.mode : 2u;
     polygon_bias_ = (p.offset_enables >> offset_bit & 1) != 0;
     if (stats_on_) ++stats_[kPolygonPlans];
+}
+
+void Replayer::update_depth_bias_plan() {
+    depth_bias_plan_ = depth_bias_units(draw_.depth_bias.units, depth_bias_guest_bits_, depth_bias_guest_bits_ != 0,
+                                       dyn_.caps().bias_unorm);
+    if (stats_on_) ++stats_[kDepthBiasPlans];
 }
 
 void Replayer::update_line_width() {
@@ -387,7 +393,13 @@ void Replayer::state(const Command& c) {
             [&](const SetBlend& b) {
                 if (b.target < 8) keyed(kPartBlend + b.target, d.blend[b.target], b);
             },
-            [&](const SetColorState& s) { keyed(kPartColor, d.color, s); },
+            [&](const SetColorState& s) {
+                const bool test_changed = d.color.alpha_func != s.alpha_func;
+                keyed(kPartColor, d.color, s);
+                if (!test_changed) return;
+                d.update_alpha_test();
+                if (stats_on_) ++stats_[kAlphaTestPlans];
+            },
             [&](const SetChannelMasks& m) { keyed(kPartMasks, d.masks, m); },
             [&](const SetDepthStencil& s) {
                 if (d.depth_stencil == s) return;
@@ -402,7 +414,11 @@ void Replayer::state(const Command& c) {
             },
             [&](const SetMultisample& s) { keyed(kPartMultisample, d.multisample, s); },
             [&](const SetBlendColor& s) { d.blend_color = s; },
-            [&](const SetDepthBias& s) { d.depth_bias = s; },
+            [&](const SetDepthBias& s) {
+                const bool units_changed = std::bit_cast<uint32_t>(d.depth_bias.units) != std::bit_cast<uint32_t>(s.units);
+                d.depth_bias = s;
+                if (units_changed) update_depth_bias_plan();
+            },
             [&](const SetStencilValues& s) {
                 const bool writes_changed = stencil_write_faces(d.stencil) != stencil_write_faces(s);
                 d.stencil = s;
@@ -425,7 +441,12 @@ void Replayer::state(const Command& c) {
             [&](const SetPrimitiveRestart& s) { d.restart = s; },
             [&](const SetDepthClamp& s) { keyed(kPartClamp, d.depth_clamp, s.enable); },
             [&](const SetRasterizerDiscard& s) { d.rasterizer_discard = s.enable; },
-            [&](const SetAlphaRef& s) { d.alpha_ref = s.ref; },
+            [&](const SetAlphaRef& s) {
+                if (std::bit_cast<uint32_t>(d.alpha_ref) == std::bit_cast<uint32_t>(s.ref)) return;
+                d.alpha_ref = s.ref;
+                d.update_alpha_test();
+                if (stats_on_) ++stats_[kAlphaTestPlans];
+            },
             [&](const Draw& dr) {
                 draw(dr.topology, dr.count, dr.instances, dr.first, dr.first_instance, nullptr, 0, 0);
             },
@@ -1260,7 +1281,7 @@ bool Replayer::put_off(Program& p, const DrawKeyResult& state, const TexUse& u, 
             if (at->known()) p.copy->at = std::move(at);
         }
     }
-    if (!p.copy->at || nx::gpu::alpha_test_word(draw_.color.alpha_func, draw_.alpha_ref)) return false;
+    if (!p.copy->at || draw_.alpha_test) return false;
     // A picture of one level, all of it, its colours as they are, between its texels where it is enlarged.
     const auto it = textures().find(u.id);
     if (it == textures().end()) return false;
@@ -2308,8 +2329,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     const VkCommandBuffer cmd = cur_->cmd;
     bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     // The alpha test (the fragment programs that have it read the word; 0 is ALWAYS, no test).
-    const uint32_t alpha_test = nx::gpu::alpha_test_word(draw_.color.alpha_func, draw_.alpha_ref);
-    bind_resources(*p, VK_PIPELINE_BIND_POINT_GRAPHICS, uses, support_buffer(vp.width, vp_height, alpha_test));
+    bind_resources(*p, VK_PIPELINE_BIND_POINT_GRAPHICS, uses, support_buffer(vp.width, vp_height, draw_.alpha_test));
 
     // Dynamic state: only what changed since the last draw in this command buffer (dynamic_state.hpp).
     const StencilValues& sf = draw_.stencil.front;
@@ -2323,11 +2343,9 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     // (A clamp needs the device's depthBiasClamp: without it 0, no clamp, the only valid value.)
     // The constant in the console's depth steps, where its 24-bit depth is a float attachment here too
     // (depth_bias_units; forced UNORM steps where the device has VK_EXT_depth_bias_control).
-    const bool float_depth = depth && (pass_formats_[8] == VK_FORMAT_D32_SFLOAT || pass_formats_[8] == VK_FORMAT_D32_SFLOAT_S8_UINT);
-    const uint32_t guest_bits = float_depth ? unorm_depth_bits(pass_nvn_[8]) : 0;
-    const DepthBiasUnits bias = guest_bits ? depth_bias_units(draw_.depth_bias.units, guest_bits, true, dyn_.caps().bias_unorm)
-                                          : DepthBiasUnits{draw_.depth_bias.units};
-    if (float_depth && guest_bits && !dyn_.caps().bias_unorm && !bias_fallback_told_ && draw_.depth_bias.units != 0) {
+    const DepthBiasUnits bias = depth ? depth_bias_plan_ : DepthBiasUnits{draw_.depth_bias.units};
+    if (depth && stats_on_) ++stats_[kDepthBiasPlansUsed];
+    if (depth && depth_bias_guest_bits_ && !bias_fallback_told_ && !bias.force_unorm && draw_.depth_bias.units != 0) {
         bias_fallback_told_ = true;
         qilin::host::note("render: the depth buffer is a float one here and the device has no "
                              "VK_EXT_depth_bias_control: polygon offset is smaller than the console's nearer the camera");

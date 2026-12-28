@@ -1662,6 +1662,9 @@ int main() {
         greater,
         SetAlphaRef{0.5f},
         Draw{7, 12, 4, 0, 1},
+        SetAlphaRef{0.25f},
+        SetScissor{{0, int32_t(kH / 2), kW, kH / 2}},
+        Draw{7, 12, 4, 0, 1},
         SetColorState{},
     }));
     present(kWindow);
@@ -1671,6 +1674,8 @@ int main() {
         const auto img = display.read_back();
         expect(is(img, 0, 5, 0, 0, 0) && is(img, 4, 5, 0, 0, 0), "alpha test: alpha 0.5 and under discarded");
         expect(is(img, 5, 5, 255, 255, 255) && is(img, 40, 20, 255, 255, 255), "alpha test: greater than 0.5 kept");
+        expect(is(img, 2, kH - 5, 0, 0, 0) && is(img, 3, kH - 5, 255, 255, 255),
+               "alpha test: a new reference updates the next draw without rebinding colour state");
     }
     run(with_setup({
         ClearColor{0, {0, 0, 0, 1}, 0xF},

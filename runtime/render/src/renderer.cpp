@@ -318,6 +318,7 @@ Replayer::Replayer(qilin::host::Display& display, std::string_view timing)
         key_part(kPartTargets, 0);  // (the formats a pass has are the new device's: begin_pass() says them)
     }
     update_polygon_plan();
+    update_depth_bias_plan();
     update_line_width();
     kept = {};
     for (auto& [id, t] : textures()) t.format = host_format(t.desc.nvn_format);  // (another device may sample others)
@@ -729,7 +730,7 @@ void Replayer::log_stats(uint64_t presents) {
         "mixed-barrier-entries-skipped", "target-map-lookups-skipped", "base-target-views", "depth-stencil-plans",
         "tile-program-lookups-skipped", "viewports-reused", "polygon-plans", "padded-vertex-uploads-reused", "compact-index-bytes-saved",
         "previous-index-uploads-reused", "vertex-fetch-limits-reused", "instance-divisions-skipped", "vertex-setups-reused",
-        "pass-formats-reused", "empty-held-clears-skipped"};
+        "pass-formats-reused", "empty-held-clears-skipped", "alpha-test-plans", "depth-bias-plans", "depth-bias-plans-used"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -2181,6 +2182,12 @@ bool Replayer::begin_pass() {
         ++stats_[kPassFormatsReused];
     }
     pass_format_slots_ = format_slots;
+    const bool float_depth = pass_formats_[8] == VK_FORMAT_D32_SFLOAT || pass_formats_[8] == VK_FORMAT_D32_SFLOAT_S8_UINT;
+    const uint32_t guest_bits = float_depth ? unorm_depth_bits(pass_nvn_[8]) : 0;
+    if (depth_bias_guest_bits_ != guest_bits) {
+        depth_bias_guest_bits_ = guest_bits;
+        update_depth_bias_plan();
+    }
     if (!pass_used_ && !pass_has_[8]) return false;
     pass_area_ = {{0, 0}, {width, height}};
     pass_open_ = true;

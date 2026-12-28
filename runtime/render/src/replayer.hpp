@@ -262,7 +262,7 @@ enum Stat : uint32_t {
     kTargetMapLookupsSkipped, kBaseTargetViews, kDepthStencilPlans, kTileProgramLookupsSkipped,
     kViewportsReused, kPolygonPlans, kPaddedVertexUploadsReused, kCompactIndexBytesSaved, kPreviousIndexUploadsReused,
     kVertexFetchLimitsReused, kInstanceDivisionsSkipped, kVertexSetupsReused,
-    kPassFormatsReused, kEmptyHeldClearsSkipped, kStatCount
+    kPassFormatsReused, kEmptyHeldClearsSkipped, kAlphaTestPlans, kDepthBiasPlans, kDepthBiasPlansUsed, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -648,6 +648,8 @@ struct DrawState {
     SetPrimitiveRestart restart;
     bool depth_clamp = false, rasterizer_discard = false;
     float alpha_ref = 0;  // SetAlphaRef (the test itself: color.alpha_func)
+    uint32_t alpha_test = 0;
+    void update_alpha_test() { alpha_test = nx::gpu::alpha_test_word(color.alpha_func, alpha_ref); }
 };
 
 // What the commands replayed so far have set: goes on when the graphics device is lost (Replayer::keep_state()).
@@ -974,6 +976,7 @@ private:
     VkRect2D scissor_rect(bool lower_left);
     VkViewport draw_viewport(bool lower_left);
     void update_polygon_plan();
+    void update_depth_bias_plan();
     void update_line_width();
 
     // Programs, pipelines, samplers, views (pipeline.cpp)
@@ -1075,6 +1078,8 @@ private:
     std::array<uint32_t, 9> pass_nvn_{};  // the targets' NVN formats (the pipeline manifest's)
     bool point_size_told_ = false;     // the log told once: a point draw whose size isn't applied
     bool bias_fallback_told_ = false;  // the log told once: polygon offset on a float depth buffer without depth bias control
+    uint32_t depth_bias_guest_bits_ = 0;
+    DepthBiasUnits depth_bias_plan_{};
     VkSampleCountFlagBits pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
     bool pass_volume_ = false;  // the open pass draws into a 3D texture's slices (drawn once: its draws wait)
     // Scratch reused by draws and dispatches. The driver consumes these during descriptor updates.
