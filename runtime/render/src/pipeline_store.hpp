@@ -296,6 +296,7 @@ public:
 
     // Once a frame (main thread): the shader pack's prebuild when it is set, the periodic save.
     void tick();
+    void check_device() const;  // renderer thread: reports a loss observed by a compiler
     // A frame was presented (main thread): the frame counts.
     void end_frame();
     // Waits for every queued build and the prebuild (tests, benchmarks).
@@ -401,6 +402,7 @@ private:
     GraphicsEntry* entry(const ProgramTemplate& t, const PipelineKey& key, bool& created);
     bool claim_and_build(GraphicsEntry& e);
     void build(GraphicsEntry& e);
+    VkResult report_creation(VkResult result, const char* call);
     VkPipeline build_plain(const ProgramTemplate& t, const PipelineKey& key);
     VkPipeline build_linked(const ProgramTemplate& t, const PipelineKey& key);
     VkPipeline library_part(int part, const ProgramTemplate& t, const PipelineKey& key);
@@ -456,6 +458,7 @@ private:
     std::unique_ptr<CompileQueue> queue_;
     std::atomic<bool> shut_{false};
     std::atomic<int> fail_at_{0};  // fail_layout()
+    std::atomic<const char*> device_lost_{nullptr};
 
     // Objects, under mutex_ (built outside it; a lost race destroys its own copy).
     mutable std::mutex mutex_;

@@ -652,6 +652,7 @@ void Replayer::copy_back_targets() {
 }
 
 void Replayer::submit_frame(uint64_t ticket) {
+    store_->check_device();
     end_pass();
     clear_all_held();
     flush_barriers();
@@ -901,6 +902,7 @@ void Replayer::keep_state(const SubmitWork& s) {
 
 void Replayer::pump(bool may_hold, uint64_t through) {
     memory_ahead_->check_device();
+    store_->check_device();
     pump_may_hold_ = may_hold;
     reap_finished();
     store_->tick();

@@ -558,6 +558,18 @@ VKAPI_ATTR VkResult VKAPI_CALL incomplete_cache_data(VkDevice, VkPipelineCache, 
     return VK_INCOMPLETE;
 }
 
+bool device_loss_reported(const PipelineStore& store, std::string_view call) {
+    const bool was_throwing = qilin::host::throw_lost(true);
+    bool reported = false;
+    try {
+        store.check_device();
+    } catch (const qilin::host::DeviceLost& lost) {
+        reported = lost.result == VK_ERROR_DEVICE_LOST && call == lost.call;
+    }
+    qilin::host::throw_lost(was_throwing);
+    return reported;
+}
+
 void test_store(const std::filesystem::path& folder) {
     toad_test::OwnDevice dev;
     if (!dev.create(true)) {
@@ -602,6 +614,19 @@ void test_store(const std::filesystem::path& folder) {
             expect(before_release == std::future_status::timeout && built && used == built && store.stats().skipped == 0,
                    "compute: a dispatch waits for its prebuild even when graphics draws can be skipped");
         }
+        PipelineStore interrupted(dev.gpu, options, 0);
+        program = interrupted.program(stages);
+        expect(program && program->valid, "compute device loss: program is ready before the failure");
+        if (program && program->valid) {
+            const auto create = std::exchange(vkCreateComputePipelines,
+                +[](VkDevice, VkPipelineCache, uint32_t, const VkComputePipelineCreateInfo*,
+                    const VkAllocationCallbacks*, VkPipeline*) -> VkResult { return VK_ERROR_DEVICE_LOST; });
+            const auto pipeline = std::async(std::launch::async, [&] { return interrupted.compute(*program); }).get();
+            vkCreateComputePipelines = create;
+            expect(!pipeline && device_loss_reported(interrupted, "vkCreateComputePipelines"),
+                   "compute device loss: the worker reports the failure to the renderer");
+        }
+        interrupted.shutdown(false);
     }
     {
         PipelineOptions empty;
@@ -618,6 +643,35 @@ void test_store(const std::filesystem::path& folder) {
     vs.stage = nx::gpu::Stage::vertex, vs.spirv = kFlatVert, vs.input_mask = 3;
     fs.stage = nx::gpu::Stage::fragment, fs.spirv = kFlatFrag, fs.uniform_buffers = kTint;
     const ShaderStage stages[] = {{&vs, nullptr}, {&fs, nullptr}};
+    {
+        PipelineOptions options;
+        options.disk_cache = false;
+        options.prewarm = true;
+        PipelineStore interrupted(dev.gpu, options, 0);
+        const ProgramTemplate* program = interrupted.program(stages);
+        expect(program && program->valid, "graphics device loss: program is ready before the failure");
+        if (program && program->valid) {
+            static std::atomic<unsigned> requests{0};
+            const auto create = std::exchange(vkCreateGraphicsPipelines,
+                +[](VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo*,
+                    const VkAllocationCallbacks*, VkPipeline*) -> VkResult {
+                    requests.fetch_add(1, std::memory_order_relaxed);
+                    return VK_ERROR_DEVICE_LOST;
+                });
+            PipelineKey key = blended_key(*program);
+            interrupted.expect(*program, key);
+            interrupted.wait_idle();
+            expect(requests.load() == 1 && device_loss_reported(interrupted, "vkCreateGraphicsPipelines"),
+                   "graphics device loss: the worker reports the failure to the renderer");
+            key.color_formats[0] = VK_FORMAT_B8G8R8A8_UNORM;
+            bool waiting;
+            VkPipeline retired;
+            expect(!interrupted.graphics(*program, key, waiting, retired, true) && requests.load() == 1,
+                   "graphics device loss: later builds do not call the lost driver");
+            vkCreateGraphicsPipelines = create;
+        }
+        interrupted.shutdown(false);
+    }
     {
         // Code read only when it is wanted (ShaderInfo::late): compared with its hash first. Damaged, it never reaches the
         // driver; not to be read just now, it is tried again.

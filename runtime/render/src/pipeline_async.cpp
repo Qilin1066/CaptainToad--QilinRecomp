@@ -902,6 +902,19 @@ bool PipelineStore::injected_failure() {
     return n == 1;
 }
 
+VkResult PipelineStore::report_creation(VkResult result, const char* call) {
+    if (result == VK_ERROR_DEVICE_LOST) {
+        const char* unset = nullptr;
+        device_lost_.compare_exchange_strong(unset, call, std::memory_order_relaxed);
+    }
+    return result;
+}
+
+void PipelineStore::check_device() const {
+    if (const char* call = device_lost_.load(std::memory_order_relaxed))
+        qilin::host::check(VK_ERROR_DEVICE_LOST, call);
+}
+
 bool PipelineStore::claim_and_build(GraphicsEntry& e) {
     int free = 0;
     if (!e.state.compare_exchange_strong(free, 1)) return false;
@@ -966,6 +979,7 @@ VkShaderModule PipelineStore::fragment_module(const ProgramTemplate& t, const Pi
 }
 
 VkPipeline PipelineStore::build_plain(const ProgramTemplate& t, const PipelineKey& key) {
+    if (device_lost_.load(std::memory_order_relaxed)) return VK_NULL_HANDLE;
     const VkShaderModule vertex = vertex_module(t, key), fragment = fragment_module(t, key);
     if (!vertex || (t.infos[size_t(Stage::fragment)] && !fragment)) return VK_NULL_HANDLE;
     GraphicsBuild b(t, key, vertex, fragment);
@@ -984,7 +998,7 @@ VkPipeline PipelineStore::build_plain(const ProgramTemplate& t, const PipelineKe
     gi.pDynamicState = &b.dyn;
     gi.layout = t.layout;
     VkPipeline pl = VK_NULL_HANDLE;
-    t_refused = vkCreateGraphicsPipelines(gpu_.device, cache_, 1, &gi, nullptr, &pl);
+    t_refused = report_creation(vkCreateGraphicsPipelines(gpu_.device, cache_, 1, &gi, nullptr, &pl), "vkCreateGraphicsPipelines");
     if (t_refused != VK_SUCCESS) return VK_NULL_HANDLE;
     return pl;
 }
@@ -1070,6 +1084,7 @@ VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const
 
 VkPipeline PipelineStore::make_part(int part, const ProgramTemplate& t, const PipelineKey& key, VkShaderModule vertex,
                                     VkShaderModule fragment) {
+    if (device_lost_.load(std::memory_order_relaxed)) return VK_NULL_HANDLE;
     GraphicsBuild b(t, key, vertex, fragment);
     static constexpr VkGraphicsPipelineLibraryFlagsEXT kPart[4] = {
         VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT,
@@ -1112,7 +1127,7 @@ VkPipeline PipelineStore::make_part(int part, const ProgramTemplate& t, const Pi
     }
     gi.pDynamicState = &b.dyn;
     VkPipeline pl = VK_NULL_HANDLE;
-    t_refused = vkCreateGraphicsPipelines(gpu_.device, cache_, 1, &gi, nullptr, &pl);
+    t_refused = report_creation(vkCreateGraphicsPipelines(gpu_.device, cache_, 1, &gi, nullptr, &pl), "vkCreateGraphicsPipelines");
     return t_refused == VK_SUCCESS ? pl : VK_NULL_HANDLE;
 }
 
@@ -1120,6 +1135,7 @@ VkPipeline PipelineStore::build_linked(const ProgramTemplate& t, const PipelineK
     std::array<VkPipeline, 4> parts{};
     for (int k = 0; k < 4; ++k)
         if (!(parts[size_t(k)] = library_part(k, t, key))) return VK_NULL_HANDLE;
+    if (device_lost_.load(std::memory_order_relaxed)) return VK_NULL_HANDLE;
     const auto t0 = Clock::now();
     auto lib = vk<VkPipelineLibraryCreateInfoKHR>(VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR);
     lib.libraryCount = 4;
@@ -1130,7 +1146,7 @@ VkPipeline PipelineStore::build_linked(const ProgramTemplate& t, const PipelineK
     // A fast link (often on the draw thread) takes no pipeline cache: it gains nothing from one, and a driver may
     // hold the cache's lock through another thread's long compile with it.
     VkPipeline pl = VK_NULL_HANDLE;
-    t_refused = vkCreateGraphicsPipelines(gpu_.device, VK_NULL_HANDLE, 1, &gi, nullptr, &pl);
+    t_refused = report_creation(vkCreateGraphicsPipelines(gpu_.device, VK_NULL_HANDLE, 1, &gi, nullptr, &pl), "vkCreateGraphicsPipelines");
     if (t_refused != VK_SUCCESS) return VK_NULL_HANDLE;
     links_.add(ns_since(t0));
     return pl;
@@ -1139,6 +1155,7 @@ VkPipeline PipelineStore::build_linked(const ProgramTemplate& t, const PipelineK
 // ---- compute pipelines ------------------------------------------------------------------------------------------
 
 VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
+    if (device_lost_.load(std::memory_order_relaxed)) return VK_NULL_HANDLE;
     ComputeEntry* e = nullptr;
     bool created = false;
     {
@@ -1181,7 +1198,8 @@ VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
         ci.stage = st;
         ci.layout = t.layout;
         VkPipeline pl = VK_NULL_HANDLE;
-        const VkResult made = vkCreateComputePipelines(gpu_.device, cache_, 1, &ci, nullptr, &pl);
+        const VkResult made = report_creation(vkCreateComputePipelines(gpu_.device, cache_, 1, &ci, nullptr, &pl),
+                                              "vkCreateComputePipelines");
         e->no_memory = qilin::host::out_of_memory(made);
         if (made != VK_SUCCESS) {
             pl = VK_NULL_HANDLE;
