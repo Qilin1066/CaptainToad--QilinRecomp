@@ -1819,48 +1819,60 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
 // The state set now, for a draw of the program into the open pass: found among those it was drawn in, or worked out.
 DrawKeyResult& Replayer::drawn_state(Program& p, VkPrimitiveTopology vt, bool minus_w) {
     const auto late = uint16_t(draw_tests_late(*p.shared, draw_, uint32_t(pass_samples_)));
-    DrawKeyResult* found = nullptr;
-    for (const auto& d : p.drawn)
-        if (d->state == state_sum_ && d->topology == uint32_t(vt) && d->minus_w == uint32_t(minus_w) && d->late_tests == late) {
-            found = d.get();
-            break;
+    const auto first = p.drawn.begin();
+    const auto match = std::find_if(first, p.drawn.end(), [&](const auto& d) {
+        return d->state == state_sum_ && d->topology == uint32_t(vt) && d->minus_w == minus_w && d->late_tests == late;
+    });
+    if (match != p.drawn.end()) {
+        DrawKeyResult& found = **match;
+        if (stats_on_) {
+            stats_[kDrawStateChecks] += size_t(match - first) + 1;
+            stats_[kDrawStateChecksInInsertionOrder] += size_t(found.insertion_index) + 1;
         }
-    if (!found) [[unlikely]] {
-        static int attribs_missing = 0, modes = 0;
-        PipelineDesc desc;
-        for (uint32_t k = 0; k < 8; ++k) desc.color_nvn[k] = pass_has_[k] ? pass_nvn_[k] : 0;
-        desc.depth_nvn = pass_has_[8] ? pass_nvn_[8] : 0;
-        desc.samples = uint32_t(pass_samples_);
-        describe_state(desc, draw_, vt, minus_w);
-        desc.late_tests = late;
-        TargetFormats targets;
-        for (size_t k = 0; k < 9; ++k) targets.formats[k] = pass_formats_[k], targets.has[k] = pass_has_[k];
-        targets.samples = pass_samples_;
-        if (p.drawn.size() >= 64) p.drawn.clear();  // (a state that never comes again, over and over)
-        found = p.drawn.emplace_back(std::make_shared<DrawKeyResult>()).get();
-        found->state = state_sum_, found->topology = uint32_t(vt), found->minus_w = uint16_t(minus_w), found->late_tests = late;
-        found->id = ++draw_ids_;
-        const nx::gpu::ShaderInfo *const vs = p.stage(Stage::vertex), *const fs = p.stage(Stage::fragment);
-        found->made = make_key(desc, targets, p.shared->content.lo, p.shared->content.hi, vs ? vs->input_mask : 0, fs ? fs->fragment_output_map : 0, gpu_);
-        const KeyResult& made = found->made;
-        if (fs)
-            for (uint32_t k = 0; k < 8; ++k)
-                if (made.key.blend[k].mask) found->color_writes |= 1u << k;
-        if (made.filled) note(modes, 3, "point and line polygon modes on a device without them: drawn filled");
-        if (draw_.depth_clamp && !gpu_.depth_clamp) {
-            static int no_clamp = 0;
-            note(no_clamp, 1, "depth clamp: the device has none; those draws clip at near and far");
-        }
-        if (made.bad_format) note(attribs_missing, 10, "vertex attribute format 0x%x: the device can't read it", made.bad_format);
-        if (store_->recording()) store_->note_draw(*p.shared, desc);
-        found->key = canonical(made.key, dyn_.caps());
-        found->key.late_tests = late;
-        store_->note_drawn(*p.shared, desc, found->key);
-        // What of the dynamic state the key holds: the same until it changes (strides too: they are part of the state).
-        dynamic_from_key(made.key, found->values);
-        for (uint32_t s = 0; s < 16; ++s)
-            if (made.streams >> s & 1) found->values.strides[s] = s < draw_.streams.size() ? draw_.streams[s].stride : 0;
+        // The program commonly repeats this state. Move it forward without invalidating the object.
+        if (match != first) std::iter_swap(first, match);
+        return found;
     }
+    if (stats_on_) {
+        stats_[kDrawStateChecks] += p.drawn.size();
+        stats_[kDrawStateChecksInInsertionOrder] += p.drawn.size();
+    }
+    static int attribs_missing = 0, modes = 0;
+    PipelineDesc desc;
+    for (uint32_t k = 0; k < 8; ++k) desc.color_nvn[k] = pass_has_[k] ? pass_nvn_[k] : 0;
+    desc.depth_nvn = pass_has_[8] ? pass_nvn_[8] : 0;
+    desc.samples = uint32_t(pass_samples_);
+    describe_state(desc, draw_, vt, minus_w);
+    desc.late_tests = late;
+    TargetFormats targets;
+    for (size_t k = 0; k < 9; ++k) targets.formats[k] = pass_formats_[k], targets.has[k] = pass_has_[k];
+    targets.samples = pass_samples_;
+    if (p.drawn.size() >= 64) p.drawn.clear();  // (a state that never comes again, over and over)
+    auto* const found = p.drawn.emplace_back(std::make_shared<DrawKeyResult>()).get();
+    found->insertion_index = uint8_t(p.drawn.size() - 1);
+    if (p.drawn.size() > 1) std::swap(p.drawn.front(), p.drawn.back());
+    found->state = state_sum_, found->topology = uint32_t(vt), found->minus_w = minus_w, found->late_tests = late;
+    found->id = ++draw_ids_;
+    const nx::gpu::ShaderInfo *const vs = p.stage(Stage::vertex), *const fs = p.stage(Stage::fragment);
+    found->made = make_key(desc, targets, p.shared->content.lo, p.shared->content.hi, vs ? vs->input_mask : 0, fs ? fs->fragment_output_map : 0, gpu_);
+    const KeyResult& made = found->made;
+    if (fs)
+        for (uint32_t k = 0; k < 8; ++k)
+            if (made.key.blend[k].mask) found->color_writes |= 1u << k;
+    if (made.filled) note(modes, 3, "point and line polygon modes on a device without them: drawn filled");
+    if (draw_.depth_clamp && !gpu_.depth_clamp) {
+        static int no_clamp = 0;
+        note(no_clamp, 1, "depth clamp: the device has none; those draws clip at near and far");
+    }
+    if (made.bad_format) note(attribs_missing, 10, "vertex attribute format 0x%x: the device can't read it", made.bad_format);
+    if (store_->recording()) store_->note_draw(*p.shared, desc);
+    found->key = canonical(made.key, dyn_.caps());
+    found->key.late_tests = late;
+    store_->note_drawn(*p.shared, desc, found->key);
+    // What of the dynamic state the key holds: the same until it changes (strides too: they are part of the state).
+    dynamic_from_key(made.key, found->values);
+    for (uint32_t s = 0; s < 16; ++s)
+        if (made.streams >> s & 1) found->values.strides[s] = s < draw_.streams.size() ? draw_.streams[s].stride : 0;
     return *found;
 }
 
