@@ -1133,7 +1133,7 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
                 if (t->gpu.layout != VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL) queue_barrier(t->gpu, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL);
                 pass_depth_read_ = depth_in_place = true;
                 u.view_handle = sample_view(*t, u);
-                if (u.view_handle && t->drawn && !t->desc.window) t->recovery_read_present = presents_seen_ + 1;
+                if (u.view_handle) t->note_gpu_read(presents_seen_ + 1);
                 u.layout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
                 continue;
             }
@@ -1144,7 +1144,9 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
             if (const auto view = other_levels(u, drawing == programs_.end() ? nullptr : &drawing->second)) {
                 TexUse of_level = u;
                 of_level.entry = nullptr, of_level.view = *view;
-                if (const VkImageView handle = sample_view(*use(u.id), of_level)) {
+                Texture& t = *use(u.id);
+                if (const VkImageView handle = sample_view(t, of_level)) {
+                    t.note_gpu_read(presents_seen_ + 1);
                     const auto slot = std::ranges::find(targets_.colors, u.id) - targets_.colors.begin();
                     split_targets_ |= 1u << slot;
                     u.view_handle = handle;
@@ -1171,9 +1173,13 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
                 u.entry = nullptr;
                 fit(*c, u, false);
             }
-            queue_barrier(c->gpu, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            const auto readable = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            if (c->gpu.layout != readable || (u.vertex && !c->gpu.vertex_reads))
+                queue_barrier(c->gpu, readable, u.vertex);
             u.view_handle = sample_view(*c, of_copy);
-            u.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            if (u.view_handle)
+                if (Texture* source = find_texture(u)) source->note_gpu_read(presents_seen_ + 1);
+            u.layout = readable;
             continue;
         }
         const VkImageLayout want = u.storage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1207,8 +1213,8 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
                 note_target_write(*t, level);
                 if (!level) mark_written(u.id, *t);
                 stores_pending_ = true;
-            } else if (t->drawn && !t->desc.window) {
-                t->recovery_read_present = presents_seen_ + 1;
+            } else {
+                t->note_gpu_read(presents_seen_ + 1);
             }
         }
         u.layout = want;
@@ -1795,7 +1801,7 @@ Program* Replayer::reads_in_place(Program& p, std::vector<TexUse>& uses, VkPrimi
     if (!u.id || u.storage || u.buffer || u.vertex || !u.sampler || std::ranges::count(pass_targets_.colors, u.id) != 1 || u.id == pass_targets_.depth) return nullptr;
     const auto slot = uint32_t(std::ranges::find(pass_targets_.colors, u.id) - pass_targets_.colors.begin());
     if (!slot || slot >= 8 || !pass_has_[slot] || pass_targets_.views[slot] != TargetView{}) return nullptr;
-    const Texture* const t = find_texture(u);
+    Texture* const t = find_texture(u);
     const SamplerDesc& s = u.sampler->desc;
     if (!t || t->gpu.levels != 1 || t->gpu.layers != 1 || u.view.base_level || u.view.base_layer ||
         (u.view.nvn_format && u.view.nvn_format != t->desc.nvn_format) || s.mag_filter || (s.min_filter & 1) || s.compare_mode || s.reduction)
@@ -1830,6 +1836,7 @@ Program* Replayer::reads_in_place(Program& p, std::vector<TexUse>& uses, VkPrimi
     if (!state.entry && !store_->ready(*own.shared, state.key)) return nullptr;
     if (state.entry && (state.entry->state.load(std::memory_order_acquire) != 2 || !state.entry->pipeline)) return nullptr;
     if (!in_front(own, state, count, first, indices, index_type, base_vertex)) return nullptr;
+    t->note_gpu_read(presents_seen_ + 1);
     u.flags |= kReadInPlace;
     u.view_handle = pass_color_[slot].imageView;
     u.layout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;

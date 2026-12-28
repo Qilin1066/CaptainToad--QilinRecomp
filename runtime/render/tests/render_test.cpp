@@ -461,6 +461,7 @@ struct Driver {
     PFN_vkCmdBeginRendering begin;
     uint32_t closed = 0, open = 0;  // colour images made: of two formats at most and not for shaders to write, or of any
     uint32_t barriers = 0, passes = 0, graphics_compute_waits = 0, split_mip_transitions = 0;
+    uint32_t shader_read_rebarriers = 0;
     int refuse_memory = 0, refuse_views = 0, refuse_samplers = 0;  // the next so many calls: out of memory
     int unsupported_views = 0;
 } driver;
@@ -489,6 +490,9 @@ VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependen
     ++driver.barriers;
     for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
         const auto& barrier = info->pImageMemoryBarriers[i];
+        if (barrier.oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+            barrier.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            ++driver.shader_read_rebarriers;
         if (barrier.subresourceRange.levelCount == 1 && barrier.oldLayout != barrier.newLayout &&
             (barrier.oldLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL || barrier.newLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL))
             ++driver.split_mip_transitions;
@@ -2565,9 +2569,13 @@ int main() {
         run(masked_feedback);
         finish();
         feedback_copy_calls = feedback_copy_levels = 0;
+        const uint32_t rebarriers_before = driver.shader_read_rebarriers;
+        watch_driver(true);
         run(masked_feedback);
         finish();
+        watch_driver(false);
         expect(feedback_copy_calls == 0, "a masked-off feedback draw reuses the existing copy");
+        expect(driver.shader_read_rebarriers == rebarriers_before, "an unchanged feedback image stays readable without another barrier");
 
         run({ClearTexture{first_mips, 2, 0, 1, {0, 0, 4, 4}, 0, {0, 0, one_bits, one_bits}}});
         run(masked_feedback);
@@ -2595,6 +2603,43 @@ int main() {
         present(kWindow);
         finish();
         expect(is(display.read_back(), 4, 4, 255, 255, 0), "the two independently sampled mip colours reach the draw");
+
+        // Recreate both identities so their only reads before device loss are the two
+        // feedback paths in this pass. The unmasked pass above also copied to the window.
+        for (TextureId mip_target : {first_mips, second_mips}) {
+            destroy_texture(mip_target);
+            create_texture(mip_target, mip_desc);
+        }
+        run({ClearTexture{first_mips, 1, 0, 1, {0, 0, 8, 8}, 0, {0, one_bits, 0, one_bits}},
+             ClearTexture{second_mips, 0, 0, 1, {0, 0, 16, 16}, 0, {0, 0, one_bits, one_bits}}});
+        run(with_setup({SetRenderTargets{{first_mips, second_mips}, 0, {}}, SetViewport{0, 0, 16, 16},
+                        BindProgram{both_mips}, SetTexturePool{3}, SetSamplerPool{3}, SetChannelMasks{0},
+                        BindTexture{nx::gpu::Stage::fragment, 0, 1 | 1u << 20},
+                        BindTexture{nx::gpu::Stage::fragment, 1, 2 | 2u << 20},
+                        Draw{7, 24, 4, 0, 1}, SetChannelMasks{0xFFFFFFFF}}));
+        for (int frame = 0; frame < 61; ++frame) present(kWindow);
+        finish();
+        present(kWindow);
+        const bool feedback_was_throwing = qilin::host::throw_lost(true);
+        qilin::host::lose_next_submit(VK_ERROR_DEVICE_LOST);
+        bool feedback_lost = false;
+        try {
+            pump();
+        } catch (const qilin::host::DeviceLost& error) {
+            feedback_lost = error.result == VK_ERROR_DEVICE_LOST;
+        }
+        qilin::host::throw_lost(feedback_was_throwing);
+        expect(feedback_lost, "feedback-only sampled targets: the device was lost");
+        detach(true);
+        display.renew_device();
+        attach(display);
+        run({CopyTexture{first_mips, kWindow, 1, 0, {0, 0, 8, 8}, {0, 0, 8, 8}},
+             CopyTexture{second_mips, kWindow, 0, 0, {0, 0, 8, 8}, {8, 0, 8, 8}}});
+        present(kWindow);
+        finish();
+        const auto feedback_restored = display.read_back();
+        expect(is(feedback_restored, 3, 3, 0, 255, 0), "a target read through a split mip qualifies for recovery");
+        expect(is(feedback_restored, 11, 3, 0, 0, 255), "a target read through a feedback copy qualifies for recovery");
         for (TextureId mip_target : {first_mips, second_mips, kWindow}) destroy_texture(mip_target);
         destroy_program(both_mips);
         destroy_program(kTextured);

@@ -213,6 +213,9 @@ struct Texture {
     RecoveryImage recovery;
     uint64_t recovery_write = 0;        // command buffer that last wrote the contents
     uint64_t recovery_write_present = 0, recovery_read_present = 0;
+    void note_gpu_read(uint64_t present) {
+        if (drawn && !desc.window) recovery_read_present = present;
+    }
     uint64_t made = 0;        // which CreateWork it is of (Replayer::textures_epoch_ then)
     uint64_t copied_from = 0;  // of a feedback copy: the image (GpuImage::serial) it holds the levels of
     uint64_t draws = 0;       // TOAD_RENDER_TRACE: draws into it since it was last presented

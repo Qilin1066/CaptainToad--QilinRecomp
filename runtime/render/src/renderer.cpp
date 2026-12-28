@@ -2492,7 +2492,7 @@ void Replayer::copy(const CopyTexture& c) {
                             (optimal_features(gpu_, si.format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
         vkCmdBlitImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
-    if (s != d && s->drawn && !s->desc.window) s->recovery_read_present = presents_seen_ + 1;
+    if (s != d) s->note_gpu_read(presents_seen_ + 1);
     note_target_write(*d, dl);
     if (dl == 0) mark_written(c.dst, *d);
 }
