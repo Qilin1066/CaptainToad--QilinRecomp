@@ -72,6 +72,7 @@ constexpr const char* kGetters[] = {
 uint64_t g_asked = 0;  // calls into the driver
 
 std::vector<nx::render::TextureId> g_made, g_gone;  // textures the renderer heard of
+std::vector<nx::render::TextureId> g_written;
 std::vector<nx::render::Command> g_drawn;           // the commands submitted, in order
 
 template <class T>
@@ -200,7 +201,7 @@ uint64_t guest_call(CPU& c, uint64_t fn, std::initializer_list<uint64_t> args) {
 namespace render {
 void create_texture(TextureId id, const TextureDesc&) { g_made.push_back(id); }
 void destroy_texture(TextureId id) { g_gone.push_back(id); }
-void texture_written(TextureId) {}
+void texture_written(TextureId id) { g_written.push_back(id); }
 void register_texture(uint64_t, uint32_t, TextureId, const TextureView&) {}
 void register_sampler(uint64_t, uint32_t, const SamplerDesc&) {}
 void set_address_resolver(const uint8_t* (*)(uint64_t)) {}
@@ -519,6 +520,44 @@ void test_texture_pool_replacement() {
     call("nvnMemoryPoolFinalize", {at(unrelated.object)});
 }
 
+void test_texture_pool_flush() {
+    Pool pool(1 << 16), unrelated(1 << 16);
+    TextureBuilder builder;
+    builder.pool = at(pool.object);
+    builder.width = 1;
+    builder.height = 1;
+    Opaque first{}, alias{}, second{}, other{};
+    call("nvnTextureInitialize", {at(first), at(builder)});
+    builder.target = 4;
+    call("nvnTextureInitialize", {at(alias), at(builder)});
+    const uint64_t first_image = nx::nvn::render_texture(at(first));
+    check(first_image == nx::nvn::render_texture(at(alias)), "texture flush: the two views share an image");
+    builder.target = 1;
+    builder.offset = 1024;
+    call("nvnTextureInitialize", {at(second), at(builder)});
+    const uint64_t second_image = nx::nvn::render_texture(at(second));
+    builder.pool = at(unrelated.object);
+    builder.offset = 0;
+    call("nvnTextureInitialize", {at(other), at(builder)});
+    const auto flush = [&](uint64_t offset, uint64_t size) {
+        g_written.clear();
+        call("nvnMemoryPoolFlushMappedRange", {at(pool.object), offset, size});
+    };
+    flush(512, 512);
+    check(g_written.empty(), "texture flush: touching an endpoint does not dirty an image");
+    flush(0, 0);
+    check(g_written.empty(), "texture flush: an empty write does not dirty an image");
+    flush(511, 1);
+    check(g_written == std::vector<uint64_t>{first_image}, "texture flush: notify an aliased image once");
+    flush(1024, 1);
+    check(g_written == std::vector<uint64_t>{second_image}, "texture flush: notify just the later image");
+    flush(0, pool.size);
+    check(g_written == std::vector<uint64_t>{std::min(first_image, second_image), std::max(first_image, second_image)},
+          "texture flush: notify all distinct overlapping images without touching another pool");
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+    call("nvnMemoryPoolFinalize", {at(unrelated.object)});
+}
+
 void test_texture_layout_identity() {
     Pool pool(1 << 20);
     TextureBuilder builder;
@@ -818,6 +857,7 @@ int main() {
     test_textures();
     test_texture_storage_bounds();
     test_texture_pool_replacement();
+    test_texture_pool_flush();
     test_texture_layout_identity();
     test_texture_pool_bounds();
     test_lists();

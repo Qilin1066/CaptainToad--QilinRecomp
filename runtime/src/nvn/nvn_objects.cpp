@@ -424,6 +424,7 @@ void MemoryPoolMapVirtual(CPU& c) {
 void MemoryPoolFlushMappedRange(CPU& c) {  // (NVNmemoryPool*, ptrdiff_t offset, size_t size)
     const uint64_t pool = c.x[0], off = c.x[1], size = c.x[2];
     if (!size) return;
+    uint64_t first = 0;
     std::vector<uint64_t> written;
     {
         std::shared_lock lk(objects_lock());
@@ -431,9 +432,17 @@ void MemoryPoolFlushMappedRange(CPU& c) {  // (NVNmemoryPool*, ptrdiff_t offset,
             for (const PoolTexture& t : *in_pool) {
                 if (!t.size) continue;
                 const bool overlaps = t.offset < off ? off - t.offset < t.size : t.offset - off < size;
-                if (overlaps) written.push_back(t.render);
+                if (!overlaps || t.render == first) continue;
+                // Flushing one image, including through several alias views, needs no allocation.
+                if (!first) first = t.render;
+                else written.push_back(t.render);
             }
     }
+    if (written.empty()) {
+        if (first) render::texture_written(first);
+        return;
+    }
+    written.push_back(first);
     std::sort(written.begin(), written.end());
     written.erase(std::unique(written.begin(), written.end()), written.end());
     for (uint64_t id : written) render::texture_written(id);
