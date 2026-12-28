@@ -417,13 +417,16 @@ void MemoryPoolMapVirtual(CPU& c) {
 
 // Guest memory is host memory: buffers need nothing on a flush. A flush over a texture means the CPU wrote its
 // texels (a glyph cache does): the renderer uploads it again.
-void MemoryPoolFlushMappedRange(CPU& c) {  // (NVNmemoryPool*, ptrdiff_t offset, size_t size)
-    const uint64_t pool = c.x[0], off = c.x[1], size = c.x[2];
+void flush_pool_textures(uint64_t pool, uint64_t off, uint64_t size, uint64_t expected_gpu = 0) {
     if (!size) return;
     uint64_t first = 0;
     std::vector<uint64_t> written;
     {
         std::shared_lock lk(objects_lock());
+        if (expected_gpu) {
+            const auto* p = find_pool(pool);
+            if (!p || p->gpu != expected_gpu) return;
+        }
         if (const auto* in_pool = pool_textures(pool))
             for (const PoolTexture& t : *in_pool) {
                 if (!t.size) continue;
@@ -442,6 +445,10 @@ void MemoryPoolFlushMappedRange(CPU& c) {  // (NVNmemoryPool*, ptrdiff_t offset,
     std::sort(written.begin(), written.end());
     written.erase(std::unique(written.begin(), written.end()), written.end());
     for (uint64_t id : written) render::texture_written(id);
+}
+
+void MemoryPoolFlushMappedRange(CPU& c) {  // (NVNmemoryPool*, ptrdiff_t offset, size_t size)
+    flush_pool_textures(c.x[0], c.x[1], c.x[2]);
 }
 
 void MemoryPoolInvalidateMappedRange(CPU&) { render::finish(); }  // the CPU reads what the GPU wrote
@@ -533,7 +540,13 @@ void buffer_word(CPU& c) {
     c.x[0] = buffer_of(c.x[0]) ? ld<uint64_t>(c.x[0] + 8 * Word) : 0;
 }
 
-void BufferFlushMappedRange(CPU&) {}
+void BufferFlushMappedRange(CPU& c) {
+    const auto* b = buffer_of(c.x[0]);
+    const uint64_t off = c.x[1], size = c.x[2];
+    if (!b || !b->memory || off > b->size || size > b->size - off) return;
+    // A buffer write can also change a texture backed by the same pool bytes.
+    flush_pool_textures(b->pool, b->offset + off, size, b->gpu - b->offset);
+}
 void BufferInvalidateMappedRange(CPU&) { render::finish(); }
 
 // ---- textures ---------------------------------------------------------------------------------------------------

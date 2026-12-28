@@ -600,6 +600,25 @@ void test_texture_pool_flush() {
     flush(0, pool.size);
     check(g_written == std::vector<uint64_t>{std::min(first_image, second_image), std::max(first_image, second_image)},
           "texture flush: notify all distinct overlapping images without touching another pool");
+
+    Opaque buffer{};
+    BufferBuilder buffer_builder{at(pool.object), 768, 512};
+    check(call("nvnBufferInitialize", {at(buffer), at(buffer_builder)}) == 1, "buffer flush: make a shared buffer");
+    g_written.clear();
+    call("nvnBufferFlushMappedRange", {at(buffer), 256, 1});
+    check(g_written == std::vector<uint64_t>{second_image}, "buffer flush: use the buffer's offset within the pool");
+    g_written.clear();
+    call("nvnBufferFlushMappedRange", {at(buffer), 256, 257});
+    call("nvnBufferFlushMappedRange", {at(buffer), 256, 0});
+    check(g_written.empty(), "buffer flush: ignore empty or out-of-range writes");
+    pool.make();
+    builder.pool = at(pool.object);
+    builder.offset = 1024;
+    Opaque replacement{};
+    check(call("nvnTextureInitialize", {at(replacement), at(builder)}) == 1, "buffer flush: recreate the shared texture");
+    call("nvnBufferFlushMappedRange", {at(buffer), 256, 1});
+    check(g_written.empty(), "buffer flush: an old buffer cannot dirty an image in the replacement pool");
+    call("nvnBufferFinalize", {at(buffer)});
     call("nvnMemoryPoolFinalize", {at(pool.object)});
     call("nvnMemoryPoolFinalize", {at(unrelated.object)});
 }
