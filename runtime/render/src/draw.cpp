@@ -861,27 +861,42 @@ void Replayer::write_set(VkDescriptorSet set, const std::vector<ResourceBinding>
     descriptor_buffers_.reserve(bindings.size()), descriptor_images_.reserve(bindings.size());
     descriptor_views_.reserve(bindings.size());
     for (const ResourceBinding& b : bindings) {
-        auto w = vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-        w.dstSet = set;
-        w.dstBinding = b.binding;
-        w.dstArrayElement = b.element;
-        w.descriptorCount = 1;
-        w.descriptorType = b.type;
+        VkWriteDescriptorSet* start = nullptr;
+        VkWriteDescriptorSet* previous = descriptor_writes_.empty() ? nullptr : &descriptor_writes_.back();
+        // Keep gaps, rewrites of the same element, and changes of binding or type
+        // in order. Only a consecutive run in a single array shares a write.
+        if (previous && previous->dstBinding == b.binding && previous->descriptorType == b.type &&
+            uint64_t(previous->dstArrayElement) + previous->descriptorCount == b.element) {
+            ++previous->descriptorCount;
+        } else {
+            start = &descriptor_writes_.emplace_back(vk<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET));
+            start->dstSet = set;
+            start->dstBinding = b.binding;
+            start->dstArrayElement = b.element;
+            start->descriptorCount = 1;
+            start->descriptorType = b.type;
+        }
         switch (b.type) {
             case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
             case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
-            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-                w.pBufferInfo = &descriptor_buffers_.emplace_back(VkDescriptorBufferInfo{std::bit_cast<VkBuffer>(b.a), b.b, b.c});
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
+                const auto& info = descriptor_buffers_.emplace_back(VkDescriptorBufferInfo{std::bit_cast<VkBuffer>(b.a), b.b, b.c});
+                if (start) start->pBufferInfo = &info;
                 break;
+            }
             case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-                w.pTexelBufferView = &descriptor_views_.emplace_back(std::bit_cast<VkBufferView>(b.a));
+            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
+                const auto& view = descriptor_views_.emplace_back(std::bit_cast<VkBufferView>(b.a));
+                if (start) start->pTexelBufferView = &view;
                 break;
-            default:
-                w.pImageInfo = &descriptor_images_.emplace_back(VkDescriptorImageInfo{
+            }
+            default: {
+                const auto& info = descriptor_images_.emplace_back(VkDescriptorImageInfo{
                     std::bit_cast<VkSampler>(b.a), std::bit_cast<VkImageView>(b.b), VkImageLayout(b.c)});
+                if (start) start->pImageInfo = &info;
+                break;
+            }
         }
-        descriptor_writes_.push_back(w);
     }
     if (!descriptor_writes_.empty())
         vkUpdateDescriptorSets(gpu_.device, uint32_t(descriptor_writes_.size()), descriptor_writes_.data(), 0, nullptr);

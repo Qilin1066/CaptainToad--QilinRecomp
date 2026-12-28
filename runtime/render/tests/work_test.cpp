@@ -323,6 +323,7 @@ struct DescriptorCacheTest {
             if (allocated == VK_SUCCESS) {
                 renderer.begin_frame();
                 check(renderer, layout, buffer.buffer);
+                check_writes(renderer, buffer.buffer);
             }
             renderer.memory_->destroy(buffer);
         }
@@ -373,6 +374,57 @@ struct DescriptorCacheTest {
         same("descriptor cache capacity", "the previous pool is retired with the frame",
              retired.size() == 1 && retired.front() == old_pool, true);
         vkUpdateDescriptorSets = update;
+    }
+
+    static void check_writes(Replayer& renderer, VkBuffer buffer) {
+        // Synthetic bindings let the capture check payload pointers and ordering
+        // without submitting intentionally invalid array elements to Vulkan.
+        const uint64_t handle = std::bit_cast<uint64_t>(buffer);
+        const std::vector<ResourceBinding> bindings{
+            {0, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, handle, 0, 16},
+            {0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, handle, 16, 32},
+            {0, 3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, handle, 32, 48},
+            {0, 3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, handle, 48, 64},
+            {1, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 0, 17, 33, VK_IMAGE_LAYOUT_GENERAL},
+            {1, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 0, 24, 41, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {2, 3, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 0, 52},
+            {2, 4, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 0, 53},
+            {2, 5, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 0, 55},
+            {3, UINT32_MAX, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0, handle, 0, 64},
+            {3, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0, handle, 0, 32},
+        };
+        static std::vector<uint32_t> counts;
+        static std::vector<ResourceBinding> recorded;
+        counts.clear();
+        recorded.clear();
+        const auto update = std::exchange(vkUpdateDescriptorSets,
+            +[](VkDevice, uint32_t count, const VkWriteDescriptorSet* writes, uint32_t, const VkCopyDescriptorSet*) {
+                for (const auto& write : std::span(writes, count)) {
+                    counts.push_back(write.descriptorCount);
+                    for (uint32_t i = 0; i < write.descriptorCount; ++i) {
+                        ResourceBinding binding{write.dstBinding, write.dstArrayElement + i, write.descriptorType};
+                        if (write.pBufferInfo) {
+                            const auto& info = write.pBufferInfo[i];
+                            binding.a = std::bit_cast<uint64_t>(info.buffer);
+                            binding.b = info.offset;
+                            binding.c = info.range;
+                        } else if (write.pImageInfo) {
+                            const auto& info = write.pImageInfo[i];
+                            binding.a = std::bit_cast<uint64_t>(info.sampler);
+                            binding.b = std::bit_cast<uint64_t>(info.imageView);
+                            binding.c = uint64_t(info.imageLayout);
+                        } else if (write.pTexelBufferView) {
+                            binding.a = std::bit_cast<uint64_t>(write.pTexelBufferView[i]);
+                        }
+                        recorded.push_back(binding);
+                    }
+                }
+            });
+        renderer.write_set(VK_NULL_HANDLE, bindings);
+        vkUpdateDescriptorSets = update;
+        same("descriptor arrays", "only adjacent elements share a write",
+             counts == std::vector<uint32_t>({2, 1, 1, 2, 2, 1, 1, 1}), true);
+        same("descriptor arrays", "payloads and update order are preserved", recorded == bindings, true);
     }
 };
 
