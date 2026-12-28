@@ -287,6 +287,21 @@ uint64_t state_hash(uint32_t part, const std::vector<VertexStream>& streams) {
 
 }  // namespace
 
+void Replayer::update_polygon_plan() {
+    const SetPolygon& p = draw_.polygon;
+    polygon_cull_ = no_cull_ ? VkCullModeFlags(VK_CULL_MODE_NONE) : cull_mode(p.cull);
+    polygon_front_ = p.front_face == 1 ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+    // The offset bit follows the effective mode, including a fallback to filled polygons.
+    const bool has_mode = p.mode == 0 ? gpu_.point_polygons : p.mode == 1 && gpu_.fill_mode_non_solid;
+    const unsigned offset_bit = has_mode ? p.mode : 2u;
+    polygon_bias_ = (p.offset_enables >> offset_bit & 1) != 0;
+    if (stats_on_) ++stats_[kPolygonPlans];
+}
+
+void Replayer::update_line_width() {
+    device_line_width_ = gpu_.wide_lines ? std::clamp(draw_.line_width, 1.0f, gpu_.max_line_width) : 1.0f;
+}
+
 void Replayer::state(const Command& c) {
     DrawState& d = draw_;
     auto stage = [](Stage s) { return std::min<size_t>(size_t(s), 5); };
@@ -352,7 +367,11 @@ void Replayer::state(const Command& c) {
                 update_depth_stencil_plan(d);
                 if (stats_on_) ++stats_[kDepthStencilPlans];
             },
-            [&](const SetPolygon& s) { keyed(kPartPolygon, d.polygon, s); },
+            [&](const SetPolygon& s) {
+                if (d.polygon == s) return;
+                keyed(kPartPolygon, d.polygon, s);
+                update_polygon_plan();
+            },
             [&](const SetMultisample& s) { keyed(kPartMultisample, d.multisample, s); },
             [&](const SetBlendColor& s) { d.blend_color = s; },
             [&](const SetDepthBias& s) { d.depth_bias = s; },
@@ -364,9 +383,17 @@ void Replayer::state(const Command& c) {
                     if (stats_on_) ++stats_[kDepthStencilPlans];
                 }
             },
-            [&](const SetLineWidth& s) { d.line_width = s.width; },
+            [&](const SetLineWidth& s) {
+                if (std::bit_cast<uint32_t>(d.line_width) == std::bit_cast<uint32_t>(s.width)) return;
+                d.line_width = s.width;
+                update_line_width();
+            },
             [&](const SetPointSize& s) { d.point_size = s.size; },
-            [&](const SetDepthRange& s) { d.depth_range = s; },
+            [&](const SetDepthRange& s) {
+                if (std::memcmp(&d.depth_range, &s, sizeof s) == 0) return;
+                d.depth_range = s;
+                viewport_cache_.valid = false;
+            },
             [&](const SetPrimitiveRestart& s) { d.restart = s; },
             [&](const SetDepthClamp& s) { keyed(kPartClamp, d.depth_clamp, s.enable); },
             [&](const SetRasterizerDiscard& s) { d.rasterizer_discard = s.enable; },
@@ -430,7 +457,12 @@ void Replayer::state(const Command& c) {
             [&](const ClearDepthStencil& cd) { clear_depth_stencil(cd); },
             [&](const Boxed<SceneCapture>& s) { capture_scene(*s); },
             [&](const SceneDepth& s) { set_scene_depth(s.texture); },
-            [&](const SetViewport& v) { viewport_ = v, viewport_set_ = true; },
+            [&](const SetViewport& v) {
+                if (viewport_set_ && std::memcmp(&viewport_, &v, sizeof v) == 0) return;
+                viewport_ = v;
+                viewport_set_ = true;
+                viewport_cache_.valid = false;
+            },
             [&](const SetScissor& s) {
                 if (s.rect == scissor_) return;
                 scissor_ = s.rect;
@@ -487,6 +519,35 @@ VkRect2D Replayer::scissor_rect(bool lower_left) {
     if (x1 > x0c && y1 > y0c)
         cached.rect = {{int32_t(x0c), int32_t(y0c)}, {uint32_t(x1 - x0c), uint32_t(y1 - y0c)}};
     return cached.rect;
+}
+
+VkViewport Replayer::draw_viewport(bool lower_left) {
+    const VkExtent2D extent = pass_area_.extent;
+    const float width = float(extent.width), height = float(extent.height);
+    VkExtent2D source{};
+    if (fsr3_redirect_ && !targets_.colors.empty() && targets_.colors[0] == fsr3_redirect_ &&
+        (viewport_set_ ? viewport_.w : width) <= float(fsr3_original_.width) &&
+        (viewport_set_ ? viewport_.h : height) <= float(fsr3_original_.height))
+        source = {fsr3_original_.width, fsr3_original_.height};
+
+    auto& cached = viewport_cache_;
+    if (cached.valid && cached.lower_left == lower_left && cached.extent.width == extent.width &&
+        cached.extent.height == extent.height && cached.source.width == source.width && cached.source.height == source.height) {
+        if (stats_on_) ++stats_[kViewportsReused];
+        return cached.viewport;
+    }
+
+    SetViewport v = viewport_set_ ? viewport_ : SetViewport{0, 0, width, height};
+    if (source.width && source.height) {
+        const float sx = width / float(source.width), sy = height / float(source.height);
+        v = {v.x * sx, v.y * sy, v.w * sx, v.h * sy};
+    }
+    // Both NVN origins have +y up in clip space. The Vulkan viewport flips
+    // which edge its rectangle starts at without changing the game's winding.
+    const VkViewport viewport{v.x, lower_left ? height - v.y : v.y + v.h, v.w, -v.h,
+                              std::clamp(draw_.depth_range.near_z, 0.0f, 1.0f), std::clamp(draw_.depth_range.far_z, 0.0f, 1.0f)};
+    cached = {extent, source, viewport, lower_left, true};
+    return viewport;
 }
 
 // ---- upload memory and descriptor sets ----------------------------------------------------------------------------
@@ -2096,23 +2157,10 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     }
 
     // The viewport (whole targets when the game set none) and the scissor.
-    const float tw = float(pass_area_.extent.width), th = float(pass_area_.extent.height);
-    SetViewport v = viewport_set_ ? viewport_ : SetViewport{0, 0, tw, th};
-    if (fsr3_redirect_ && !targets_.colors.empty() && targets_.colors[0] == fsr3_redirect_ &&
-        v.w <= float(fsr3_original_.width) && v.h <= float(fsr3_original_.height)) {
-        const float sx = tw / float(fsr3_original_.width), sy = th / float(fsr3_original_.height);
-        v = {v.x * sx, v.y * sy, v.w * sx, v.h * sy};
-    }
-    if (v.w <= 0 || v.h <= 0) return (++stats_[kEmptyViewport], "EmptyViewport");
-    VkViewport vp{v.x, v.y, v.w, v.h, std::clamp(draw_.depth_range.near_z, 0.0f, 1.0f),
-                  std::clamp(draw_.depth_range.far_z, 0.0f, 1.0f)};
-    // NVN's clip space has +y up in both window origins: y = +1 is the top of the picture, which is row 0 of the
-    // texture (the display shows row 0 at the top). Vulkan's +y is down, so the viewport is flipped in both; a lower-
-    // left origin also measures the viewport's y from the bottom. (The flip keeps the facing as NVN's: front_face maps
-    // directly.)
     const bool lower_left = inbox().window_origin.load(std::memory_order_relaxed) == 0;
-    if (lower_left) vp.y = th - v.y, vp.height = -v.h;
-    else vp.y = v.y + v.h, vp.height = -v.h;
+    VkViewport vp = draw_viewport(lower_left);
+    const float vp_height = -vp.height;
+    if (vp.width <= 0 || vp_height <= 0) return (++stats_[kEmptyViewport], "EmptyViewport");
     if (jittered_depth_ && targets_.depth == jittered_depth_ && draw_.depth_stencil.depth_test) {
         vp.x += jitter_x_;
         vp.y += jitter_y_;
@@ -2143,7 +2191,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     // The alpha test (the fragment programs that have it read the word; 0 is ALWAYS, no test).
     const uint32_t alpha_test = nx::gpu::alpha_test_word(draw_.color.alpha_func, draw_.alpha_ref);
-    bind_resources(*p, VK_PIPELINE_BIND_POINT_GRAPHICS, uses, support_buffer(v.w, v.h, alpha_test));
+    bind_resources(*p, VK_PIPELINE_BIND_POINT_GRAPHICS, uses, support_buffer(vp.width, vp_height, alpha_test));
 
     // Dynamic state: only what changed since the last draw in this command buffer (dynamic_state.hpp).
     const StencilValues& sf = draw_.stencil.front;
@@ -2153,7 +2201,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     DynamicValues& dv = found->values;  // (every value the key doesn't hold is set here)
     dv.viewport = vp;
     dv.scissor = scissor;
-    dv.line_width = gpu_.wide_lines ? std::clamp(draw_.line_width, 1.0f, gpu_.max_line_width) : 1.0f;
+    dv.line_width = device_line_width_;
     // (A clamp needs the device's depthBiasClamp: without it 0, no clamp, the only valid value.)
     // The constant in the console's depth steps, where its 24-bit depth is a float attachment here too
     // (depth_bias_units; forced UNORM steps where the device has VK_EXT_depth_bias_control).
@@ -2173,8 +2221,8 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     dv.compare_mask[0] = sf.value_mask, dv.compare_mask[1] = sb.value_mask;
     dv.write_mask[0] = sf.write_mask, dv.write_mask[1] = sb.write_mask;
     dv.reference[0] = sf.ref, dv.reference[1] = sb.ref;
-    dv.cull = no_cull_ ? VkCullModeFlags(VK_CULL_MODE_NONE) : cull_mode(draw_.polygon.cull);
-    dv.front_face = draw_.polygon.front_face == 1 ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+    dv.cull = polygon_cull_;
+    dv.front_face = polygon_front_;
     dv.topology = vt;
     // Every translated vertex shader writes PointSize 1 (the shader pack's: built without the program point size),
     // so NVN's SetPointSize isn't applied: said once if the game draws points of another size.
@@ -2189,11 +2237,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     dv.bounds_test = VK_FALSE;
     dv.stencil_test = depth && ds.stencil_test;
     std::memcpy(dv.stencil_op, draw_.depth_stencil_plan.stencil_ops, sizeof dv.stencil_op);
-    // NVN enables the offset per polygon mode (bit 0 point, 1 line, 2 fill): the one the polygons are drawn in.
-    // Only the fill bit was read, so a line or point mode's offset was never applied (and a fill-only one was).
-    const bool has_mode = draw_.polygon.mode == 0 ? gpu_.point_polygons : draw_.polygon.mode == 1 && gpu_.fill_mode_non_solid;
-    const unsigned offset_bit = has_mode ? draw_.polygon.mode : 2u;
-    dv.bias_enable = (draw_.polygon.offset_enables >> offset_bit & 1) != 0;
+    dv.bias_enable = polygon_bias_;
     dv.discard = draw_.rasterizer_discard;
     // (An index no index of this size can be restarts nothing.)
     const uint32_t largest_index = !indices || index_type >= 2 ? UINT32_MAX : index_type == 1 ? 0xFFFFu : 0xFFu;

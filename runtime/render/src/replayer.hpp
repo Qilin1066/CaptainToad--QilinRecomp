@@ -259,7 +259,8 @@ enum Stat : uint32_t {
     kFeedbackSlotScansSkipped, kFeedbackMipLookupsSkipped, kProgramLookupsReused, kFeedbackProgramLookupsSkipped,
     kDrawStateChecks, kDrawStateChecksInInsertionOrder, kRepeatedShaderSets, kStencilCommandsMerged,
     kTextureBindingsReused, kSamplerOverrideReads, kSamplerPoolUses, kMixedBarrierEntriesSkipped,
-    kTargetMapLookupsSkipped, kBaseTargetViews, kDepthStencilPlans, kTileProgramLookupsSkipped, kStatCount
+    kTargetMapLookupsSkipped, kBaseTargetViews, kDepthStencilPlans, kTileProgramLookupsSkipped,
+    kViewportsReused, kPolygonPlans, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -955,6 +956,9 @@ private:
     VkDescriptorSet kept_set(VkDescriptorSetLayout layout, const std::vector<ResourceBinding>& bindings);
     void write_set(VkDescriptorSet set, const std::vector<ResourceBinding>& bindings);
     VkRect2D scissor_rect(bool lower_left);
+    VkViewport draw_viewport(bool lower_left);
+    void update_polygon_plan();
+    void update_line_width();
 
     // Programs, pipelines, samplers, views (pipeline.cpp)
     Program* program(ProgramId id);  // made: outside nothing (no commands recorded)
@@ -1043,6 +1047,11 @@ private:
         VkRect2D rect{};
         bool lower_left = false, valid = false;
     } scissor_cache_;
+    struct ViewportCache {
+        VkExtent2D extent{}, source{};
+        VkViewport viewport{};
+        bool lower_left = false, valid = false;
+    } viewport_cache_;
     std::array<bool, 9> pass_has_{};  // colour slots 0..7 and depth in the open pass
     std::array<VkFormat, 9> pass_formats_{};
     std::array<uint32_t, 9> pass_nvn_{};  // the targets' NVN formats (the pipeline manifest's)
@@ -1139,6 +1148,10 @@ private:
     void charge(uint64_t now);
     void log_profile();
     bool no_cull_ = false;                  // TOAD_RENDER_NO_CULL=1: every draw unculled (an experiment)
+    VkCullModeFlags polygon_cull_ = VK_CULL_MODE_NONE;
+    VkFrontFace polygon_front_ = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    bool polygon_bias_ = false;
+    float device_line_width_ = 1.0f;
     void mark_targets();
     uint64_t watch_present_ = 0, watch_lines_ = 0;
     std::filesystem::path trace_directory_;

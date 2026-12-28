@@ -494,6 +494,13 @@ bool capture_support_offsets = false;
 bool capture_split_offsets = false, split_offsets_bound = false;
 std::vector<uint32_t> support_offsets;
 VkDeviceSize static_tint_range = 0;
+PFN_vkCmdSetViewport set_test_viewport;
+VkViewport last_test_viewport{};
+
+VKAPI_ATTR void VKAPI_CALL capture_viewport(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkViewport* viewports) {
+    if (first == 0 && count) last_test_viewport = viewports[0];
+    set_test_viewport(cmd, first, count, viewports);
+}
 
 VKAPI_ATTR void VKAPI_CALL count_descriptor_binds(VkCommandBuffer cmd, VkPipelineBindPoint point,
                                                   VkPipelineLayout layout, uint32_t first, uint32_t count,
@@ -1850,6 +1857,25 @@ int main() {
                    is(img, 32, 5, 0, 255, 255) && is(img, 63, 25, 255, 0, 255),
                "buffer texture: four texels across");
     }
+    set_test_viewport = std::exchange(vkCmdSetViewport, capture_viewport);
+    const SetViewport inset{1, 4, float(kW - 2), float(kH - 10)};
+    const Draw viewport_quad{7, 12, 4, 0, 1};
+    run({inset, viewport_quad});
+    finish();
+    expect(last_test_viewport.y == inset.y + inset.h && last_test_viewport.height == -inset.h,
+           "upper-left window origin starts the viewport at its lower edge");
+    set_window_origin(0);
+    run({viewport_quad});
+    finish();
+    expect(last_test_viewport.y == float(kH) - inset.y && last_test_viewport.height == -inset.h,
+           "changing window origin updates the same cached viewport");
+    run({SetDepthRange{0.25f, 0.75f}, viewport_quad});
+    finish();
+    expect(last_test_viewport.minDepth == 0.25f && last_test_viewport.maxDepth == 0.75f,
+           "changing depth range updates the same cached viewport");
+    vkCmdSetViewport = set_test_viewport;
+    set_window_origin(1);
+    run({SetViewport{0, 0, float(kW), float(kH)}, SetDepthRange{}});
 
     // 13. A storage buffer the shader writes: red and blue swapped by a dispatch, in memory once finish() returns,
     //     then used as the flat program's tint over a white quad.

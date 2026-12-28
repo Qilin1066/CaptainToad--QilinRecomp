@@ -317,6 +317,8 @@ Replayer::Replayer(qilin::host::Display& display, std::string_view timing)
         static_cast<KeptState&>(*this) = std::move(*kept.state);
         key_part(kPartTargets, 0);  // (the formats a pass has are the new device's: begin_pass() says them)
     }
+    update_polygon_plan();
+    update_line_width();
     kept = {};
     for (auto& [id, t] : textures()) t.format = host_format(t.desc.nvn_format);  // (another device may sample others)
 }
@@ -723,7 +725,7 @@ void Replayer::log_stats(uint64_t presents) {
         "program-lookups-reused", "feedback-program-lookups-skipped", "draw-state-checks", "draw-state-checks-in-insertion-order",
         "shader-sets-repeated", "stencil-commands-merged", "texture-bindings-reused", "sampler-override-reads", "sampler-pool-uses",
         "mixed-barrier-entries-skipped", "target-map-lookups-skipped", "base-target-views", "depth-stencil-plans",
-        "tile-program-lookups-skipped"};
+        "tile-program-lookups-skipped", "viewports-reused", "polygon-plans"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
