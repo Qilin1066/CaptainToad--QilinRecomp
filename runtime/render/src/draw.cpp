@@ -2769,8 +2769,10 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         vkCmdDrawIndexed(cmd, count, instances, 0, base_vertex, first_instance);
         return "drawn";
     }
-    const uint64_t converted = convert == Convert::quads ? uint64_t(count / 4) * 6
-                                                         : uint64_t(count) + (convert == Convert::line_loop);
+    const bool split_loop = convert == Convert::line_loop && indices && restart;
+    // Each closed segment needs two or more indices, plus a restart between segments.
+    const uint64_t closures = split_loop ? (uint64_t(count) + 1) / 3 : uint64_t(convert == Convert::line_loop);
+    const uint64_t converted = convert == Convert::quads ? uint64_t(count / 4) * 6 : uint64_t(count) + closures;
     if (!converted || converted > kMostFetched / sizeof(uint32_t)) return "nothing";
     // A sequential quad draw can use a prefix of the same index data. The signed
     // base vertex restores firstVertex without changing the shader's vertex index.
@@ -2818,7 +2820,8 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     // Hidden-load detection can inspect a small indexed draw from cached CPU
     // memory. Other conversions need just the upload copy.
     const bool inspect = (tiles_ || owed_) && !pass_begun_ && indices && converted <= 6 && own();
-    uint8_t* out = inspect ? few.data() : sl.data;
+    uint8_t* const begin = inspect ? few.data() : sl.data;
+    uint8_t* out = begin;
     const auto rewrite = [&]<class Index>() {
         const auto emit = [&](uint32_t i) {
             const Index value = static_cast<Index>(i);
@@ -2830,6 +2833,19 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
                 const uint32_t a = index(4 * q), b = index(4 * q + 1), c = index(4 * q + 2), d = index(4 * q + 3);
                 emit(a), emit(b), emit(c), emit(a), emit(c), emit(d);
             }
+        } else if (split_loop) {
+            uint32_t head = 0, length = 0;
+            for (uint32_t k = 0; k < count; ++k) {
+                const uint32_t value = index(k);
+                if (value == UINT32_MAX) {
+                    if (length >= 2) emit(head);
+                    length = 0;
+                } else if (length++ == 0) {
+                    head = value;
+                }
+                emit(value);
+            }
+            if (length >= 2) emit(head);
         } else {
             for (uint32_t k = 0; k < count; ++k) emit(index(k));
             if (convert == Convert::line_loop) emit(index(0));
@@ -2837,17 +2853,18 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     };
     if (compact) {
         rewrite.operator()<uint16_t>();
-        if (stats_on_) stats_[kCompactIndexBytesSaved] += converted * sizeof(uint16_t);
     } else {
         rewrite.operator()<uint32_t>();
     }
+    const auto emitted = uint32_t((out - begin) / converted_size);
+    if (compact && stats_on_) stats_[kCompactIndexBytesSaved] += uint64_t(emitted) * sizeof(uint16_t);
     if (inspect) {
-        std::memcpy(sl.data, few.data(), size_t(converted) * converted_size);
-        drop_hidden_loads(*p, *found, uint32_t(converted), 0, few.data(), converted_size, base_vertex);
+        std::memcpy(sl.data, few.data(), size_t(emitted) * converted_size);
+        drop_hidden_loads(*p, *found, emitted, 0, few.data(), converted_size, base_vertex);
     }
     bind_indices(sl, compact ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
     start_draw();
-    vkCmdDrawIndexed(cmd, static_cast<uint32_t>(converted), instances, 0, indices ? base_vertex : 0, first_instance);
+    vkCmdDrawIndexed(cmd, emitted, instances, 0, indices ? base_vertex : 0, first_instance);
     return "drawn";
 }
 

@@ -1575,6 +1575,33 @@ int main() {
         expect(left_edge && is(img, 32, 16, 0, 0, 0), "draw: line loop closes its left edge without filling");
     }
 
+    // Restarting an indexed line loop must close each segment separately.
+    {
+        Vertices loops;
+        loops.quad(-0.8f, -0.5f, -0.2f, 0.5f, 0, 1, 1, 1, 1);
+        loops.quad(0.2f, -0.5f, 0.8f, 0.5f, 0, 1, 1, 1, 1);
+        const auto show_loops = [&](std::initializer_list<Command> draws) {
+            auto commands = with_setup({ClearColor{0, {0, 0, 0, 1}, 0xF}, BindVertexBuffer{0, loops.bytes(), loops.size()}});
+            commands.insert(commands.end(), draws.begin(), draws.end());
+            run(commands);
+            present(kWindow);
+            finish();
+            return display.read_back();
+        };
+        const auto reference = show_loops({Draw{2, 0, 4, 0, 1}, Draw{2, 4, 4, 0, 1}});
+        const uint8_t loop_indices8[] = {0, 1, 2, 3, 127, 4, 5, 6, 7};
+        expect(show_loops({SetPrimitiveRestart{true, 127},
+                           DrawIndexed{2, 0, sizeof loop_indices8, loop_indices8, 0, uint32_t(std::size(loop_indices8))},
+                           SetPrimitiveRestart{}}) == reference,
+               "draw: eight-bit line loops close at each restart without joining separate segments");
+        const uint16_t loop_indices16[] = {300, 0, 1, 2, 3, 300, 300, 0, 300, 4, 5, 6, 7, 300};
+        expect(show_loops({SetPrimitiveRestart{true, 300},
+                           DrawIndexed{2, 1, sizeof loop_indices16, reinterpret_cast<const uint8_t*>(loop_indices16),
+                                       0, uint32_t(std::size(loop_indices16))},
+                           SetPrimitiveRestart{}}) == reference,
+               "draw: sixteen-bit line loops ignore empty and singleton segments at custom restarts");
+    }
+
     // Give the generated uniform banks their own set, next to the support buffer.
     static constexpr auto split_banks = [] {
         auto words = std::to_array(kBanksFrag);
