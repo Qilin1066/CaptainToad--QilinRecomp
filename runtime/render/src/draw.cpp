@@ -2169,27 +2169,59 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
     qilin::host::note("%s", line.c_str());
 }
 
+DrawStateCache::Lookup DrawStateCache::find(const Key& key) {
+    const auto first = entries_.begin();
+    const auto match = std::find_if(first, entries_.end(), [&](const auto& d) {
+        return d->state == key.state && d->topology == key.topology &&
+               d->minus_w == key.minus_w && d->late_tests == uint16_t(key.late_tests);
+    });
+    if (match == entries_.end()) return {nullptr, entries_.size(), entries_.size()};
+    auto* const result = match->get();
+    const Lookup found{result, size_t(match - first) + 1, size_t(result->insertion_index) + 1};
+    if (match != first) std::iter_swap(first, match);
+    return found;
+}
+
+DrawKeyResult& DrawStateCache::insert(const Key& key, uint64_t* evictions) {
+    auto fresh = std::make_shared<DrawKeyResult>();
+    auto* const result = fresh.get();
+    result->state = key.state;
+    result->topology = key.topology;
+    result->minus_w = key.minus_w;
+    result->late_tests = key.late_tests;
+    if (entries_.size() == kCapacity) {
+        // Keep the front of the search order hot. Among the remaining states, prefer
+        // the earliest insertion. Make the replacement in place so the old head
+        // remains in the protected prefix after the new entry takes its place.
+        auto first_cold = entries_.begin() + 4;
+        const auto victim = std::min_element(first_cold, entries_.end(), [](const auto& a, const auto& b) {
+            return a->insertion_index < b->insertion_index;
+        });
+        const auto oldest = (*victim)->insertion_index;
+        for (const auto& entry : entries_)
+            entry->insertion_index -= uint8_t(entry->insertion_index > oldest);
+        result->insertion_index = uint8_t(kCapacity - 1);
+        std::move_backward(entries_.begin(), victim, victim + 1);
+        entries_.front() = std::move(fresh);
+        if (evictions) ++*evictions;
+    } else {
+        result->insertion_index = uint8_t(entries_.size());
+        entries_.push_back(std::move(fresh));
+        std::swap(entries_.front(), entries_.back());
+    }
+    return *result;
+}
+
 // The state set now, for a draw of the program into the open pass: found among those it was drawn in, or worked out.
 DrawKeyResult& Replayer::drawn_state(Program& p, VkPrimitiveTopology vt, bool minus_w) {
-    const auto late = uint16_t(draw_tests_late(*p.shared, draw_, uint32_t(pass_samples_)));
-    const auto first = p.drawn.begin();
-    const auto match = std::find_if(first, p.drawn.end(), [&](const auto& d) {
-        return d->state == state_sum_ && d->topology == uint32_t(vt) && d->minus_w == minus_w && d->late_tests == late;
-    });
-    if (match != p.drawn.end()) {
-        DrawKeyResult& found = **match;
-        if (stats_on_) {
-            stats_[kDrawStateChecks] += size_t(match - first) + 1;
-            stats_[kDrawStateChecksInInsertionOrder] += size_t(found.insertion_index) + 1;
-        }
-        // The program commonly repeats this state. Move it forward without invalidating the object.
-        if (match != first) std::iter_swap(first, match);
-        return found;
-    }
+    const bool late = draw_tests_late(*p.shared, draw_, uint32_t(pass_samples_));
+    const DrawStateCache::Key cache_key{state_sum_, vt, minus_w, late};
+    const auto cached = p.drawn.find(cache_key);
     if (stats_on_) {
-        stats_[kDrawStateChecks] += p.drawn.size();
-        stats_[kDrawStateChecksInInsertionOrder] += p.drawn.size();
+        stats_[kDrawStateChecks] += cached.checks;
+        stats_[kDrawStateChecksInInsertionOrder] += cached.insertion_checks;
     }
+    if (cached.result) return *cached.result;
     static int attribs_missing = 0, modes = 0;
     PipelineDesc desc;
     std::copy_n(pass_nvn_.begin(), std::size(desc.color_nvn), desc.color_nvn);
@@ -2198,11 +2230,7 @@ DrawKeyResult& Replayer::drawn_state(Program& p, VkPrimitiveTopology vt, bool mi
     describe_state(desc, draw_, vt, minus_w);
     desc.late_tests = late;
     const TargetFormats targets{pass_formats_, pass_format_slots_, pass_samples_};
-    if (p.drawn.size() >= 64) p.drawn.clear();  // (a state that never comes again, over and over)
-    auto* const found = p.drawn.emplace_back(std::make_shared<DrawKeyResult>()).get();
-    found->insertion_index = uint8_t(p.drawn.size() - 1);
-    if (p.drawn.size() > 1) std::swap(p.drawn.front(), p.drawn.back());
-    found->state = state_sum_, found->topology = uint32_t(vt), found->minus_w = minus_w, found->late_tests = late;
+    auto* const found = &p.drawn.insert(cache_key, stats_on_ ? &stats_[kDrawStateEvictions] : nullptr);
     found->id = ++draw_ids_;
     const nx::gpu::ShaderInfo *const vs = p.stage(Stage::vertex), *const fs = p.stage(Stage::fragment);
     const uint32_t vertex_inputs = vs ? vs->input_mask : 0;

@@ -595,9 +595,9 @@ const nx::gpu::ShaderPack* shader_pack();
 // each program every frame, and working the key out and looking it up cost more than the rest of the draw.
 struct DrawKeyResult {
     uint64_t state = 0;
-    uint32_t topology = 0;
-    bool minus_w = false;
-    uint8_t insertion_index = 0;  // original search order, for diagnosis
+    VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    bool minus_w = false;  // clip mode used by the CPU coverage test
+    uint8_t insertion_index = 0;  // order of insertion among live entries, for diagnosis
     uint16_t late_tests = 0;
     uint32_t color_writes = 0;  // the pipeline's effective color attachment masks
     uint64_t id = 0;  // of its own (DynamicStates::apply)

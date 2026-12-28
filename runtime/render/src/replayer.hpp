@@ -44,6 +44,27 @@ class PipelineStore;  // pipeline_store.hpp
 struct ProgramTemplate;
 struct DrawKeyResult;
 
+class DrawStateCache {
+public:
+    static constexpr size_t kCapacity = 64;
+    struct Key {
+        uint64_t state;
+        VkPrimitiveTopology topology;
+        bool minus_w, late_tests;
+    };
+    struct Lookup {
+        DrawKeyResult* result = nullptr;
+        size_t checks = 0;
+        size_t insertion_checks = 0;
+    };
+    Lookup find(const Key& key);
+    DrawKeyResult& insert(const Key& key, uint64_t* evictions);
+    void clear() { entries_.clear(); }
+
+private:
+    std::vector<std::shared_ptr<DrawKeyResult>> entries_;  // swap hits to the front
+};
+
 template <class T>
 T vk(VkStructureType type) {
     T v{};
@@ -282,7 +303,7 @@ enum Stat : uint32_t {
     kHeldDrainLookupsSkipped, kHeldQueueDuplicatesSkipped, kHeldUnclearedSlotsSkipped, kHeldEmptyAliasSlotsSkipped,
     kClearFormatLookupsSkipped, kFloatClearColorsCopied, kTileLoadSlotsSkipped, kTileStoreSlotsSkipped,
     kHiddenLoadSlotsSkipped, kTileColorPlansReused, kTileColorPlansSkipped, kBakedBlendSlotsSkipped, kDynamicAttribSlotsSkipped,
-    kDynamicVertexCompareSlotsSkipped, kDynamicBlendPayloadSlotsSkipped, kStatCount
+    kDynamicVertexCompareSlotsSkipped, kDynamicBlendPayloadSlotsSkipped, kDrawStateEvictions, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -377,7 +398,7 @@ struct Program {
         std::unique_ptr<PositionCode> at;  // its place in it, beside the position; null: another kind of program
     };
     std::shared_ptr<Copy> copy;
-    std::vector<std::shared_ptr<struct DrawKeyResult>> drawn;  // the states it was drawn in
+    DrawStateCache drawn;  // the states it was drawn in
     // Its variant that reads the target `attachment` of the pass in place (Replayer::in_place_variant), once asked for.
     struct InPlace {
         uint32_t attachment = 0;
