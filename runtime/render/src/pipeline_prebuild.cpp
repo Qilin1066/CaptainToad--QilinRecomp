@@ -331,13 +331,13 @@ void merge_manifest(Manifest& into, const Manifest& more) {
 CheckedCode checked_code(const nx::gpu::ShaderInfo& info) {
     using State = CheckedCode::State;
     CheckedCode out{State::good, info.code()};
+    if (!info.late) return out;
     Hash128 known;
-    if (!info.late || !info.kept_hash.get(known.lo, known.hi)) return out;
     static std::atomic<int> told{0};
     if (out.code.words.empty()) {
         out.state = State::unreadable;
         if (told.fetch_add(1) < 10) qilin::host::note("render: a shader can't be read from shaders.pack (its drive is gone?); tried again when it is needed");
-    } else if (!(stage_hash(info, out.code.words) == known)) {
+    } else if (info.kept_hash.get(known.lo, known.hi) && !(stage_hash(info, out.code.words) == known)) {
         out.state = State::damaged;
         if (told.fetch_add(1) < 10)
             qilin::host::note("render: a shader in shaders.pack is damaged and left out (it was whole when the pack was first read): "

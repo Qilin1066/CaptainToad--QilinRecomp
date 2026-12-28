@@ -900,6 +900,27 @@ void test_store(const std::filesystem::path& folder) {
         PipelineStore other(dev.gpu, plain, 0);
         t = other.program(again);
         expect(t && !t->valid && !t->again && checked_code(whole).state == CheckedCode::State::damaged, "late code: damaged, never made a module");
+
+        struct OnceMissing final : nx::gpu::ShaderCodeSource {
+            mutable unsigned reads = 0;
+            nx::gpu::ShaderCode read() const override {
+                return {reads++ ? std::span<const uint32_t>(kFlatFrag) : std::span<const uint32_t>{}, {}};
+            }
+        } initially_missing;
+        nx::gpu::ShaderInfo unhashed;
+        unhashed.stage = fs.stage, unhashed.uniform_buffers = fs.uniform_buffers, unhashed.late = &initially_missing;
+        expect(checked_code(unhashed).state == CheckedCode::State::unreadable,
+               "late code: a missing read is retryable even before a hash is known");
+        initially_missing.reads = 0;
+        const ShaderStage unresolved[] = {{&vs, nullptr}, {&unhashed, nullptr}};
+        PipelineStore restored(dev.gpu, plain, 0);
+        t = restored.program(unresolved);
+        expect(t && !t->valid && t->again && restored.object_counts().modules == 0 && initially_missing.reads == 1,
+               "late code: a failed identity read cannot publish under the empty shader hash");
+        t = restored.program(unresolved);
+        const ShaderStage present[] = {{&vs, nullptr}, {&fs, nullptr}};
+        expect(t && t->valid && t == restored.program(present) && restored.object_counts().modules == 2,
+               "late code: the recovered shader shares the identity of the same resident code");
     }
     PipelineOptions o;
     const auto store_folder = folder / std::filesystem::path(u8"store-\u00e9-\u4fdd");

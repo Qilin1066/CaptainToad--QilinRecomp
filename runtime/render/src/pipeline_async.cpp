@@ -552,6 +552,14 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
                                                    const ProgramIdentity& identity, std::unique_ptr<ProgramTemplate>* passing) {
     static const ProgramTemplate invalid;
     if (device_lost_.load(std::memory_order_relaxed)) return passing ? nullptr : &invalid;
+    static const ProgramTemplate no_memory = [] {
+        ProgramTemplate p;
+        p.again = true;
+        return p;
+    }();
+    // A failed code read leaves an identity hashed from an empty stage.
+    // A later successful read must publish under the real stage hash.
+    if (identity.retry) return passing ? nullptr : &no_memory;
     const Hash128 content = identity.content;
     {
         std::lock_guard lock(mutex_);
@@ -565,11 +573,6 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
     if (const auto* const last = infos[size_t(Stage::fragment)])
         t->in_place = std::ranges::any_of(last->textures, [](const auto& x) { return (x.flags & kReadInPlace) != 0; });
     t->valid = t->stage_mask != 0;
-    static const ProgramTemplate no_memory = [] {
-        ProgramTemplate p;
-        p.again = true;
-        return p;
-    }();
     t_refused = VK_SUCCESS;
     // What the fragment stage reads and the stage before it doesn't write.
     uint32_t& unwritten = t->unwritten_inputs;
