@@ -19,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <memory>
 #include <random>
@@ -57,7 +58,18 @@ using Clock = std::chrono::steady_clock;
 
 int failures = 0;
 PFN_vkCreateGraphicsPipelines create_graphics;
+PFN_vkCreateComputePipelines create_compute;
+std::atomic<bool> compute_build_entered{false}, finish_compute_build{false};
 std::atomic<uint32_t> alpha_dynamic_entries = 0;
+
+VKAPI_ATTR VkResult VKAPI_CALL hold_compute_build(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                 const VkComputePipelineCreateInfo* infos,
+                                                 const VkAllocationCallbacks* allocator, VkPipeline* out) {
+    compute_build_entered.store(true, std::memory_order_release);
+    compute_build_entered.notify_one();
+    finish_compute_build.wait(false, std::memory_order_acquire);
+    return create_compute(device, cache, count, infos, allocator, out);
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL count_alpha_dynamic(VkDevice device, VkPipelineCache cache, uint32_t count,
                                                    const VkGraphicsPipelineCreateInfo* infos,
@@ -495,6 +507,43 @@ void test_store(const std::filesystem::path& folder) {
     }
     std::printf("pipeline_test: own device %s, graphics pipeline library %s\n", dev.gpu.name.c_str(),
                 dev.library ? "yes" : "no");
+    {
+        const nx::gpu::StorageBuffer buffers[] = {{1, 0, 0, 0, 0x310, 0}};
+        const nx::gpu::TextureBinding images[] = {{3, 0, nx::gpu::kSampler2D, 0, 2, 8, 1, nx::gpu::kImageStore}};
+        nx::gpu::ShaderInfo shader;
+        shader.stage = nx::gpu::Stage::compute;
+        shader.spirv = kFillComp;
+        shader.storage_buffers = buffers;
+        shader.images = images;
+        shader.local_size = {8, 8, 1};
+        const ShaderStage stages[] = {{&shader, nullptr}};
+        PipelineOptions options;
+        options.disk_cache = false;
+        options.missing = MissingPipeline::skip;
+        PipelineStore store(dev.gpu, options, 0);
+        const ProgramTemplate* program = store.program(stages);
+        expect(program && program->valid, "compute: create the program used for the prebuild race");
+        if (program && program->valid) {
+            create_compute = std::exchange(vkCreateComputePipelines, hold_compute_build);
+            auto builder = std::async(std::launch::async, [&] { return store.compute(*program); });
+            compute_build_entered.wait(false, std::memory_order_acquire);
+            std::atomic<bool> dispatch_started{false};
+            auto dispatch = std::async(std::launch::async, [&] {
+                dispatch_started.store(true, std::memory_order_release);
+                dispatch_started.notify_one();
+                return store.compute(*program, true);
+            });
+            dispatch_started.wait(false, std::memory_order_acquire);
+            const auto before_release = dispatch.wait_for(std::chrono::milliseconds(40));
+            finish_compute_build.store(true, std::memory_order_release);
+            finish_compute_build.notify_one();
+            const VkPipeline built = builder.get();
+            const VkPipeline used = dispatch.get();
+            vkCreateComputePipelines = create_compute;
+            expect(before_release == std::future_status::timeout && built && used == built && store.stats().skipped == 0,
+                   "compute: a dispatch waits for its prebuild even when graphics draws can be skipped");
+        }
+    }
     {
         PipelineOptions empty;
         empty.prewarm = true;

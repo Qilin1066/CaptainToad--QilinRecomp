@@ -743,8 +743,9 @@ bool PipelineStore::ready(const ProgramTemplate& t, const PipelineKey& key) {
     if (const auto it = hot_.find(key); it != hot_.end()) return it->second->state.load(std::memory_order_acquire) == 2 && it->second->pipeline;
     bool created = false;
     GraphicsEntry* const e = entry(t, key, created);
-    if (e->state.load(std::memory_order_acquire) == 2) return e->pipeline != VK_NULL_HANDLE;
-    if (!e->queued) e->queued = true, queue_build(*e, CompileQueue::Priority::now);
+    const int state = e->state.load(std::memory_order_acquire);
+    if (state == 2) return e->pipeline != VK_NULL_HANDLE;
+    if (state == 0) queue_build(*e);
     return false;
 }
 
@@ -770,10 +771,7 @@ void PipelineStore::expect(const ProgramTemplate& t, const PipelineKey& key) {
     if (options_.missing == MissingPipeline::skip || hot_.contains(key)) return;
     bool created = false;
     GraphicsEntry* e = entry(t, key, created);
-    if (e->queued || e->state.load(std::memory_order_acquire) != 0) return;
-    e->queued = true;
-    ++expected_;
-    queue_build(*e, CompileQueue::Priority::now);
+    if (queue_build(*e)) ++expected_;
 }
 
 VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& key, bool& waiting,
@@ -796,7 +794,8 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
     if (ready && !e->pipeline && due_again(*e)) {
         e->retrying = true;
         e->state.store(0, std::memory_order_release);
-        queue_build(*e, CompileQueue::Priority::now);
+        e->queued = false;
+        queue_build(*e);
         ready = false;
     }
     // A published result stays ready unless this thread requeues it. Only poll again if a worker can still finish it.
@@ -828,10 +827,7 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
         // While the game loads, the draw waits (behind its loading screen) for the pipeline below. In play it's
         // built first in line, and meanwhile the closest one built stands in, or (skip) the draw is skipped.
         if (options_.missing == MissingPipeline::skip || in_play) {
-            if (!e->queued) {
-                e->queued = true;
-                queue_build(*e, CompileQueue::Priority::now);
-            }
+            queue_build(*e);
             if (e->state.load(std::memory_order_acquire) == 2) {  // a worker built it meanwhile: its own after all
                 optimize_later(*e);
                 return e->pipeline;
@@ -913,13 +909,11 @@ bool PipelineStore::claim_and_build(GraphicsEntry& e) {
     return true;
 }
 
-void PipelineStore::queue_build(GraphicsEntry& e, CompileQueue::Priority priority) {
-    const bool ahead = priority == CompileQueue::Priority::later;
-    queue_->push(
-        [this, &e, ahead] {
-            if (claim_and_build(e) && ahead) prewarmed_.fetch_add(1, std::memory_order_relaxed);
-        },
-        priority);
+bool PipelineStore::queue_build(GraphicsEntry& e) {
+    // Loading and prebuild workers can claim this entry independently of the draw thread's queue.
+    if (e.queued || e.state.load(std::memory_order_acquire) != 0) return false;
+    e.queued = queue_->push([this, &e] { claim_and_build(e); }, CompileQueue::Priority::now);
+    return e.queued;
 }
 
 void PipelineStore::build(GraphicsEntry& e) {
@@ -1152,6 +1146,9 @@ VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
         if (e->pipeline || !draw || !due_again(*e)) return e->pipeline;
         e->state.store(0, std::memory_order_release);
     }
+    int free = 0;
+    const bool build_here = e->state.compare_exchange_strong(free, 1);
+    if (!build_here && free == 2) return e->pipeline;
     // A dispatch can't be skipped or drawn with a stand-in: its pipeline is built (or waited for) here. Building ahead
     // does every compute program first, so this is only a dispatch in the first moments of a first start.
     const auto t_wait = Clock::now();
@@ -1167,8 +1164,7 @@ VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
             if (in_play) s.gameplay_waited_.add(ns);
         }
     } waited{*this, draw, draw && !loading(), t_wait};
-    int free = 0;
-    if (e->state.compare_exchange_strong(free, 1)) {
+    if (build_here) {
         const auto t0 = Clock::now();
         auto st = vk<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
         st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -1193,11 +1189,6 @@ VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
             e->state.store(2, std::memory_order_release);
         }
         built_.notify_all();
-    } else if (draw && options_.missing != MissingPipeline::wait) {
-        // Another thread builds it (the build ahead, at start): the dispatch is skipped meanwhile, as a draw is,
-        // rather than the main thread waiting out a whole compile.
-        skipped_.fetch_add(1, std::memory_order_relaxed);
-        return VK_NULL_HANDLE;
     } else {
         std::unique_lock lock(mutex_);
         built_.wait(lock, [&] { return e->state.load(std::memory_order_acquire) == 2; });

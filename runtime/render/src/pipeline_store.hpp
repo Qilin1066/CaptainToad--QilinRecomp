@@ -236,7 +236,7 @@ public:
         VkPipeline pipeline = VK_NULL_HANDLE;       // when done (null: failed); main thread after
         std::atomic<VkPipeline> optimized{VK_NULL_HANDLE};  // an optimized link waiting to replace it
         bool linked = false;                        // a fast link (an optimized one is to come)
-        bool queued = false;                        // a `now` job was pushed (main thread)
+        bool queued = false;                        // a `now` job was pushed for this attempt (main thread)
         bool optimize_queued = false;               // its optimized link was asked for (main thread)
         bool no_memory = false;                     // when done: failed only for want of memory
         bool retrying = false;                      // being built again: no draw waits for it (main thread)
@@ -391,7 +391,7 @@ private:
     bool shader_parts_built(const ProgramTemplate& t, const PipelineKey& key);
     // The built pipeline of the program nearest `key` (not `self`'s: that one is the draw's own, finished meanwhile).
     VkPipeline closest(const ProgramTemplate& t, const PipelineKey& key, const GraphicsEntry* self);
-    void queue_build(GraphicsEntry& e, CompileQueue::Priority priority);
+    bool queue_build(GraphicsEntry& e);
     void optimize_later(GraphicsEntry& e);
     // A program the game just created (announce) that this machine recorded states of: those built at once.
     void build_for_load(const ProgramTemplate& t);
