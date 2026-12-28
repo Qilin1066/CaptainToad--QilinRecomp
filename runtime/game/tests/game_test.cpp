@@ -1591,6 +1591,17 @@ static void test_overrides() {
     const ViewMatrix m = look_at_matrix({g_updater.cam.pos, g_updater.cam.at, g_updater.cam.up});
     check(near(m.m[0][3], g_updater.cam.matrix[0][3], 1e-2), "the written view matrix is the camera's");
 
+    g_now += 37'500'000;
+    call("procFrame", *c);
+    StepPlan late = last_step();
+    check(late.ticks > 1 && near(drawn_x, true_x - 10.0f * (1 - late.alpha), 0.01),
+          "120 fps: after catching up, the camera blends across the two newest logic steps");
+    g_now += 1'000'000;
+    call("procFrame", *c);
+    late = last_step();
+    check(late.ticks == 0 && near(drawn_x, true_x - 10.0f * (1 - late.alpha), 0.01),
+          "120 fps: a draw-only frame after catching up uses the same adjacent camera steps");
+
     // 120 fps without interpolation: still prepared once a frame (the frames between steps draw too).
     s.interpolate = false;
     set_settings(s);

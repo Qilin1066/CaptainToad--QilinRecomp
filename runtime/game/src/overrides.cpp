@@ -259,7 +259,7 @@ void cameras_reset(CPU& c) {
     g_cams = {};
 }
 
-// After the steps of a frame: the newest camera of each view becomes the one to interpolate towards.
+// At the end of a logic step: the newest camera of each view becomes the one to interpolate towards.
 void cameras_capture() {
     std::array<uint64_t, kMaxViews> cams{};
     const int n = g_director_step == g_model_step ? director_views(g_director, cams) : 0;
@@ -1148,8 +1148,8 @@ void hook_game_system_movement(CPU& c) {
     const uint64_t self = c.x[0];
     // One preparation per drawn frame, after its last step (and with the cameras between steps when interpolating),
     // as on the console, where each step is drawn: see hook_kit_pre_draw.
-    const bool interpolate = interpolating() && g_plan.alpha < 0.999f;
-    g_defer_pre_draw = interpolate || g_plan.ticks > 1;
+    const bool interpolate = interpolating();
+    g_defer_pre_draw = (interpolate && g_plan.alpha < 0.999f) || g_plan.ticks > 1;
     // The mouse's motion since the last frame that stepped is this frame's steps' in equal parts: the first one took it
     // all (what one step can turn is limited, the rest was lost: at 30 fps the mouse turned the camera about half as far).
     const auto [mouse_x, mouse_y] = take_mouse_motion();
@@ -1170,6 +1170,8 @@ void hook_game_system_movement(CPU& c) {
         g_ae_stepped.clear();  // the draw's are the last step's (an earlier step's scene may be gone)
         g_deferred_kits.clear();
         g_orig[kGameSystemMovement](c);
+        // Catch-up frames need the camera from the penultimate logic step, even though it was never drawn.
+        if (interpolate && t + 2 == g_plan.ticks) cameras_capture();
     }
     g_turn_once = false;
     {
@@ -1182,7 +1184,7 @@ void hook_game_system_movement(CPU& c) {
     ae_blends_for_steps(g_plan.ticks);
     // (Switched off: after the steps, which fill what they calculate themselves. Before them it was turned twice.)
     if (!g_models.empty() && !interpolating_models()) models_reset(c);
-    if (interpolating()) {
+    if (interpolate) {
         cameras_capture();
         cameras_apply(c, g_plan.alpha);
         if (interpolating_models()) models_apply(c, g_plan.alpha);
