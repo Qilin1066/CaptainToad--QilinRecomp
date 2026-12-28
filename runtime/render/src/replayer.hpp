@@ -272,7 +272,7 @@ enum Stat : uint32_t {
     kSamplerEntryHits, kInactiveDescriptorSlotsSkipped, kDescriptorBindSlotsSkipped,
     kTextureDescriptorPlansUsed, kTexelPlansReused, kTextureHandleRangesUsed, kUniformTextureHandlesRead,
     kShaderConstantCopiesReused, kGeneratedUniformBytesSkipped, kStorageLocationsUsed, kReadOnlyStorageCopiesReused,
-    kWriteBackIndexHits, kPendingWriteScansSkipped, kStatCount
+    kWriteBackIndexHits, kPendingWriteScansSkipped, kGuestCopyEntriesSkipped, kGuestCopySlotsClearedDirectly, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------

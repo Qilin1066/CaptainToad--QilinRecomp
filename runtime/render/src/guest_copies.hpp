@@ -4,6 +4,7 @@
 #include <volk.h>
 
 #include <algorithm>
+#include <bit>
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
@@ -22,15 +23,22 @@ struct Slice {
 // A conservative filter shared by guest uploads and deferred shader writes.
 class GuestPages {
 public:
-    void mark(uintptr_t address, uint64_t size) {
-        if (!size) return;
-        if (size - 1 > UINTPTR_MAX - address) return void(pages_.set());
+    uint64_t mark(uintptr_t address, uint64_t size) {
+        if (!size) return 0;
+        if (size - 1 > UINTPTR_MAX - address) {
+            pages_.set();
+            return UINT64_MAX;
+        }
         const uintptr_t first = address >> kPageBits;
         const uintptr_t last = (address + size - 1) >> kPageBits;
-        if (last - first >= kPages) return void(pages_.set());
-        for (uintptr_t p = first; p <= last; ++p) pages_.set(p % kPages);
+        if (last - first >= kPages) pages_.set();
+        else for (uintptr_t p = first; p <= last; ++p) pages_.set(p % kPages);
+        return fold(first, last);
     }
 
+    static uint64_t folded_range(uintptr_t from, uintptr_t to) {
+        return fold(from >> kPageBits, (to - 1) >> kPageBits);
+    }
     bool may_touch(uintptr_t address, uint64_t size) const {
         if (!size) return false;
         if (size - 1 > UINTPTR_MAX - address) return pages_.any();
@@ -45,6 +53,10 @@ public:
     void clear() { pages_.reset(); }
 
 private:
+    static uint64_t fold(uintptr_t first, uintptr_t last) {
+        if (last - first >= 63) return UINT64_MAX;
+        return std::rotl((uint64_t{1} << (last - first + 1)) - 1, int(first & 63u));
+    }
     static constexpr size_t kPages = 4096, kPageBits = 12;
     std::bitset<kPages> pages_;
 };
@@ -64,45 +76,58 @@ public:
         if (slots_.empty()) grow();
         size_t at = probe(copy.source);
         const bool replaced = slots_[at] != 0;
+        const size_t index = replaced ? slots_[at] - 1 : copies_.size();
         if (replaced) {
-            copies_[slots_[at] - 1] = copy;
+            copies_[index] = copy;
         } else {
             if ((copies_.size() + 1) * 2 > slots_.size()) {
                 grow();
                 at = probe(copy.source);
             }
             copies_.push_back(copy);
+            occupied_slots_.push_back(uint32_t(at));
             slots_[at] = uint32_t(copies_.size());
+            if (index % kBlockSize == 0) block_pages_.push_back(0);
         }
-        pages_.mark(address(copy.source), copy.size);
+        block_pages_[index / kBlockSize] |= pages_.mark(address(copy.source), copy.size);
         return replaced;
     }
 
     // Guest memory from `lo` to `hi` has changed: copies that overlap it are made again. Whether there was one.
-    bool forget(const uint8_t* lo, const uint8_t* hi) {
+    bool forget(const uint8_t* lo, const uint8_t* hi, uint64_t* skipped = nullptr) {
         const uintptr_t from = address(lo), to = address(hi);
         if (from >= to || !pages_.may_touch(from, to - from)) return false;
         // Kept with no size, which nobody finds, until add puts the next copy in its place: the table stays as it is.
+        const uint64_t mask = GuestPages::folded_range(from, to);
         bool any = false;
-        for (Slice& c : copies_) {
-            const uintptr_t start = address(c.source);
-            if (c.size && start < to && (from <= start || from - start < c.size)) c.size = 0, any = true;
+        for (size_t base = 0; base < copies_.size(); base += kBlockSize) {
+            const size_t end = std::min(base + kBlockSize, copies_.size());
+            // Replacements can add pages to a block. Old bits are harmless until the frame is cleared.
+            if (!(block_pages_[base / kBlockSize] & mask)) {
+                if (skipped) *skipped += end - base;
+                continue;
+            }
+            for (size_t k = base; k < end; ++k) {
+                Slice& c = copies_[k];
+                const uintptr_t start = address(c.source);
+                if (c.size && start < to && (from <= start || from - start < c.size)) c.size = 0, any = true;
+            }
         }
         return any;
     }
 
-    void clear() {
+    void clear(uint64_t* sparse_slots = nullptr) {
         if (copies_.empty()) return;
         // Few copies in a large table: only their slots, not the whole of it.
         if (copies_.size() * 8 < slots_.size()) {
-            // (Every slot is found before any is emptied: a gap would cut a later one's probe short.)
-            touched_.clear();
-            for (const Slice& c : copies_) touched_.push_back(uint32_t(probe(c.source)));
-            for (uint32_t s : touched_) slots_[s] = 0;
+            if (sparse_slots) *sparse_slots += occupied_slots_.size();
+            for (uint32_t s : occupied_slots_) slots_[s] = 0;
         } else {
             std::fill(slots_.begin(), slots_.end(), 0u);
         }
         copies_.clear();
+        occupied_slots_.clear();
+        block_pages_.clear();
         pages_.clear();
     }
 
@@ -111,6 +136,7 @@ public:
     }
 
 private:
+    static constexpr size_t kBlockSize = 32;
     static uintptr_t address(const uint8_t* p) { return reinterpret_cast<uintptr_t>(p); }
 
     size_t probe(const uint8_t* memory) const {
@@ -121,11 +147,17 @@ private:
     }
     void grow() {
         slots_.assign(std::max<size_t>(slots_.size() * 2, 1024), 0);
-        for (size_t k = 0; k < copies_.size(); ++k) slots_[probe(copies_[k].source)] = uint32_t(k + 1);
+        occupied_slots_.clear();
+        for (size_t k = 0; k < copies_.size(); ++k) {
+            const size_t at = probe(copies_[k].source);
+            slots_[at] = uint32_t(k + 1);
+            occupied_slots_.push_back(uint32_t(at));
+        }
     }
     std::vector<Slice> copies_;
     std::vector<uint32_t> slots_;  // 1 + the copy's place, 0: free; a power of two of them
-    std::vector<uint32_t> touched_;
+    std::vector<uint32_t> occupied_slots_;
+    std::vector<uint64_t> block_pages_;  // folded pages of each group of consecutive copies
     GuestPages pages_;
 };
 

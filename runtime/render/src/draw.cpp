@@ -356,7 +356,9 @@ void Replayer::state(const Command& c) {
                 if (!u.memory || u.data.empty()) return;
                 std::memcpy(u.memory, u.data.data(), u.data.size());
                 // Later draws copy again what overlaps the update (the rest stays as copied).
-                if (cur_->copied.forget(u.memory, u.memory + u.data.size())) ++copies_epoch_;
+                if (cur_->copied.forget(u.memory, u.memory + u.data.size(),
+                                        stats_on_ ? &stats_[kGuestCopyEntriesSkipped] : nullptr))
+                    ++copies_epoch_;
             },
             [&](const SetTexturePool& p) {
                 if (std::exchange(d.texture_pool, p.pool) != p.pool) texture_binding_program_ = 0;

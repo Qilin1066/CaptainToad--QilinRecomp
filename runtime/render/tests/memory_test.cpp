@@ -191,6 +191,40 @@ void test_guest_copies() {
     expect(copies.forget(guest.data(), guest.data() + 8), "guest copies: overlap invalidates a live copy");
     expect(!copies.forget(guest.data(), guest.data() + 8), "guest copies: an invalidated slot does not invalidate again");
     expect(copies.add(s) && copies.find(s.source, s.size), "guest copies: an invalidated slot can be used again");
+
+    copies.clear();
+    const size_t page_align = (uintptr_t{0} - reinterpret_cast<uintptr_t>(guest.data())) & 4095u;
+    const auto* const first_page = guest.data() + page_align;
+    for (size_t block = 0; block < 3; ++block) {
+        for (size_t k = 0; k < 32; ++k) {
+            s.source = first_page + block * 4096 + k * 16;
+            copies.add(s);
+        }
+    }
+    uint64_t skipped = 0;
+    const auto* const middle = first_page + 4096;
+    expect(copies.forget(middle, middle + 1, &skipped) && skipped == 64 && copies.size() == 95,
+           "guest copies: a small write checks only the blocks covering its page");
+    s.source = first_page + 512;
+    s.size = 4096;
+    copies.add(s);
+    expect(copies.forget(middle + 3, middle + 4) && !copies.find(s.source, 12),
+           "guest copies: a range crossing a page is invalidated from the next page");
+
+    for (size_t k = 0; k < 3000; ++k) {
+        s.source = first_page + 12288 + k * 16;
+        s.size = 12;
+        copies.add(s);
+    }
+    copies.clear();
+    for (size_t k = 0; k < 32; ++k) {
+        s.source = first_page + k * 16;
+        copies.add(s);
+    }
+    uint64_t cleared = 0;
+    copies.clear(&cleared);
+    expect(cleared == 32 && !copies.find(s.source, 12), "guest copies: sparse clear records occupied slots after a table grows");
+    expect(!copies.add(s) && copies.find(s.source, 12), "guest copies: a sparse-cleared slot is free for the next frame");
 }
 
 VkSampler fake(uintptr_t n) { return reinterpret_cast<VkSampler>(n); }
