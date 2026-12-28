@@ -324,9 +324,9 @@ Replayer::Replayer(qilin::host::Display& display, std::string_view timing)
 Replayer::~Replayer() {
     if (const TextureAhead::Counts c = texture_ahead().counts(); c.used + c.changed + c.late)
         qilin::host::note("render: textures the card can't sample: %llu decoded ahead of their draw, %llu at it (%llu "
-                     "changed since); the pictures waited %.1f ms in all",
+                     "changed since), %zu still ready; the pictures waited %.1f ms in all",
                      static_cast<unsigned long long>(c.used), static_cast<unsigned long long>(c.late + c.changed),
-                     static_cast<unsigned long long>(c.changed), decode_ms_);
+                     static_cast<unsigned long long>(c.changed), c.ready, decode_ms_);
     if (lost_) {
         // Nothing more comes of what the GPU was doing: what it held is given back as if it were done, without its results.
         vkDeviceWaitIdle(gpu_.device);

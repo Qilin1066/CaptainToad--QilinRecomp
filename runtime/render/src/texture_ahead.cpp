@@ -33,10 +33,24 @@ TextureAhead& texture_ahead() {
     return *ahead;
 }
 
+void TextureAhead::unlink_ready(Entry& e) {
+    if (!e.ready) return;
+    bytes_ -= e.data.bytes.capacity();
+    held_.erase(*e.ready);
+    e.ready.reset();
+}
+
 void TextureAhead::drop(Entry& e) {
-    if (e.ready) bytes_ -= e.data.bytes.capacity();
-    e.ready = false;
+    unlink_ready(e);
     e.data = {};
+}
+
+TextureAhead::Entries::iterator TextureAhead::erase(Entries::iterator e) {
+    cancel(e->second);
+    drop(e->second);
+    const auto next = entries_.erase(e);
+    if (entries_.empty()) tracked_.store(false, std::memory_order_release);
+    return next;
 }
 
 void TextureAhead::enqueue(TextureId id, Entry& e) {
@@ -58,14 +72,11 @@ void TextureAhead::cancel(Entry& e) {
 
 void TextureAhead::want(TextureId id, const TextureDesc& desc) try {
     const HostFormat format = host_format(desc.nvn_format);
+    const bool useful = worth_it(desc, format);
+    if (!useful && !tracked_.load(std::memory_order_acquire)) return;
     const std::lock_guard lock(mutex_);
-    const auto known = entries_.find(id);
-    if (known != entries_.end()) {  // (another texture at the same address)
-        cancel(known->second);
-        drop(known->second);
-        entries_.erase(known);
-    }
-    if (refused_ || !worth_it(desc, format)) return;
+    if (const auto known = entries_.find(id); known != entries_.end()) erase(known);
+    if (refused_ || !useful) return;
     if (!started_) {
         // With two cores or three the renderer and the game have them all.
         if (std::thread::hardware_concurrency() < 4) return void(refused_ = true);
@@ -78,12 +89,14 @@ void TextureAhead::want(TextureId id, const TextureDesc& desc) try {
         started_ = true;
     }
     Entry& e = entries_.try_emplace(id).first->second;
+    tracked_.store(true, std::memory_order_release);
     e.desc = desc, e.format = format;
     enqueue(id, e);
 } catch (const std::bad_alloc&) {  // (then it is decoded at its draw)
 }
 
 void TextureAhead::written(TextureId id) try {
+    if (!tracked_.load(std::memory_order_acquire)) return;
     const std::lock_guard lock(mutex_);
     const auto it = entries_.find(id);
     if (it == entries_.end()) return;
@@ -93,16 +106,15 @@ void TextureAhead::written(TextureId id) try {
 }
 
 void TextureAhead::forget(TextureId id) {
+    if (!tracked_.load(std::memory_order_acquire)) return;
     const std::lock_guard lock(mutex_);
-    const auto it = entries_.find(id);
-    if (it == entries_.end()) return;
-    cancel(it->second);
-    drop(it->second);
-    entries_.erase(it);
+    if (const auto it = entries_.find(id); it != entries_.end()) erase(it);
 }
 
 bool TextureAhead::take(TextureId id, const TextureDesc& desc, LinearData& out) {
+    if (!tracked_.load(std::memory_order_acquire)) return false;
     uint64_t hash = 0;
+    LinearData decoded;
     {
         const std::lock_guard lock(mutex_);
         const auto it = entries_.find(id);
@@ -110,20 +122,22 @@ bool TextureAhead::take(TextureId id, const TextureDesc& desc, LinearData& out) 
         Entry& e = it->second;
         const bool ready = e.ready && same(e.desc, desc);
         if (ready) {
-            bytes_ -= e.data.bytes.capacity();
-            out.bytes.swap(e.data.bytes);
-            out.regions.swap(e.data.regions);
+            unlink_ready(e);
+            decoded = std::move(e.data);
             hash = e.hash;
         } else {
             ++counts_.late;
         }
-        e.ready = false;
-        e.data = {};
+        drop(e);
         cancel(e);
         e.turn = ++turns_;  // discard any in-flight result; written() can queue a new decode
         if (!ready) return false;
     }
     const bool unchanged = memory_hash(desc) == hash;
+    if (unchanged) {
+        out.bytes.swap(decoded.bytes);
+        out.regions.swap(decoded.regions);
+    }
     const std::lock_guard lock(mutex_);
     ++(unchanged ? counts_.used : counts_.changed);
     return unchanged;
@@ -138,15 +152,9 @@ void TextureAhead::leave_memory(const uint8_t* memory, uint64_t size) {
     std::unique_lock lock(mutex_);
     // Remove ready and in-flight entries too, so an old decode or written() cannot revive them.
     for (auto it = entries_.begin(); it != entries_.end();) {
-        if (lies_there(it->second.desc)) {
-            cancel(it->second);
-            drop(it->second);
-            it = entries_.erase(it);
-        } else {
-            ++it;
-        }
+        if (lies_there(it->second.desc)) it = erase(it);
+        else ++it;
     }
-    std::erase_if(held_, [&](const auto& saved) { return !entries_.contains(saved.first); });
     idle_.notify_all();
     idle_.wait(lock, [&] { return !busy_ || !lies_there(reading_); });
 }
@@ -158,7 +166,9 @@ void TextureAhead::wait_idle() {
 
 TextureAhead::Counts TextureAhead::counts() const {
     const std::lock_guard lock(mutex_);
-    return counts_;
+    Counts c = counts_;
+    c.ready = held_.size();
+    return c;
 }
 
 void TextureAhead::work() {
@@ -192,28 +202,18 @@ void TextureAhead::work() {
         const auto now = entries_.find(id);
         if (decoded && now != entries_.end() && now->second.turn == turn) {
             Entry& e = now->second;
-            bool kept = true;
             try {
-                held_.emplace_back(id, turn);
-            } catch (const std::bad_alloc&) {
-                kept = false;
-            }
-            if (kept) {
+                e.ready = held_.insert(held_.end(), id);
                 e.data = std::move(data);
-                e.hash = hash, e.ready = true;
+                e.hash = hash;
                 bytes_ += e.data.bytes.capacity();
                 ++counts_.decoded;
+            } catch (const std::bad_alloc&) {
+                // The upload can decode this texture when it is needed.
             }
         }
         // The oldest that nothing has drawn make room.
-        while (!held_.empty()) {
-            const auto [old, old_turn] = held_.front();
-            const auto entry = entries_.find(old);
-            const bool there = entry != entries_.end() && entry->second.turn == old_turn && entry->second.ready;
-            if (there && bytes_ <= kMostBytes) break;
-            if (there) drop(entry->second);
-            held_.pop_front();
-        }
+        while (bytes_ > kMostBytes) drop(entries_.find(held_.front())->second);
         if (elements.elements.capacity() > (size_t{16} << 20)) elements = {};
         idle_.notify_all();
     }

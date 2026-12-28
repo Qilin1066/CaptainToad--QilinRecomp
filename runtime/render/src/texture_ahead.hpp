@@ -7,9 +7,9 @@
 // taken: laying one out costs about as much as making sure would.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <list>
 #include <mutex>
 #include <optional>
@@ -25,6 +25,7 @@ public:
     static constexpr size_t kMostBytes = size_t{64} << 20;  // decoded and waiting for their draws
     struct Counts {
         uint64_t decoded = 0, used = 0, changed = 0, late = 0;  // late: still to be decoded at the draw
+        size_t ready = 0;
     };
 
     // Any thread. A texture made, or written to anew: `desc` as create_texture's.
@@ -46,20 +47,24 @@ private:
         HostFormat format;
         std::optional<Queue::iterator> queued;
         uint64_t turn = 0;  // which wish for it this is: a later one makes the earlier's result nothing
-        bool ready = false;
+        std::optional<Queue::iterator> ready;
         uint64_t hash = 0;
         LinearData data;
     };
+    using Entries = std::unordered_map<TextureId, Entry>;
     void work();
-    void drop(Entry& e);  // (locked)
+    void unlink_ready(Entry& e);  // (locked)
+    void drop(Entry& e);
+    Entries::iterator erase(Entries::iterator e);
     void enqueue(TextureId id, Entry& e);
     void cancel(Entry& e);
 
     mutable std::mutex mutex_;
     std::condition_variable wake_, idle_;
-    std::unordered_map<TextureId, Entry> entries_;
+    Entries entries_;
+    std::atomic<bool> tracked_{false};  // empty tables let common native-texture operations bypass the mutex
     Queue queue_;  // at most one job queued per texture
-    std::deque<std::pair<TextureId, uint64_t>> held_;   // decoded, the oldest first
+    Queue held_;   // exactly the ready entries, the oldest first
     size_t bytes_ = 0;
     uint64_t turns_ = 0;
     bool started_ = false, refused_ = false, busy_ = false;

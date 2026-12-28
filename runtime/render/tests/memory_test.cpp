@@ -545,7 +545,11 @@ void test_texture_ahead(const qilin::host::Gpu& gpu) {
     ahead.want(2, d);
     ahead.wait_idle();
     memory[4711] ^= 1;
-    expect(!ahead.take(2, d, there), "texture ahead: memory changed since isn't taken for what was decoded");
+    const std::vector<uint8_t> scratch{17, 42};
+    there.bytes = scratch;
+    there.regions.clear();
+    expect(!ahead.take(2, d, there) && there.bytes == scratch && there.regions.empty(),
+           "texture ahead: rejected decoding preserves the caller's upload scratch");
     ahead.written(2);
     ahead.wait_idle();
     expect(ahead.take(2, d, there) && decoded_here() && here.bytes == there.bytes, "texture ahead: written, decoded anew");
@@ -580,6 +584,17 @@ void test_texture_ahead(const qilin::host::Gpu& gpu) {
     expect(ahead.take(7, d, there) && decoded_here() && here.bytes == there.bytes,
            "texture ahead: repeated writes still decode the latest requested contents");
     ahead.forget(7);
+    ahead.want(8, d);
+    ahead.wait_idle();
+    for (nx::render::TextureId id = 80; id < 88; ++id) {
+        ahead.want(id, d);
+        ahead.wait_idle();
+        expect(ahead.take(id, d, there), "texture ahead: consume a newer decode while the oldest stays ready");
+        ahead.forget(id);
+    }
+    expect(ahead.counts().ready == 1, "texture ahead: retired entries do not pile up behind an older ready texture");
+    ahead.want(8, plain);
+    expect(!ahead.take(8, d, there) && ahead.counts().ready == 0, "texture ahead: a native replacement retires an older decoded texture");
     // More than may wait at once: the oldest make room, the newest stay.
     std::vector<uint8_t> large(size_t{2048} * 2048);
     d.width = d.height = 2048, d.memory = large.data(), d.storage_size = large.size(), d.stride = 2048 * 4;

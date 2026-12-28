@@ -30,6 +30,7 @@
 #include "qilin/host/vulkan.hpp"
 #include "render_internal.hpp"
 #include "scene_motion.hpp"
+#include "texture_ahead.hpp"
 #include "texture_data.hpp"
 #include "timing.hpp"
 
@@ -53,6 +54,9 @@ using namespace nx::render;
 
 constexpr uint32_t kW = 64, kH = 32;
 constexpr uint32_t kRgba8 = 0x25, kDepth32f = 0x34;
+// LDR void-extent block with a constant green colour.
+constexpr std::array<uint8_t, 16> kGreenAstcBlock{0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                                 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff};
 constexpr TextureId kWindow = 0x1000, kTarget = 0x2000, kTiled = 0x3000, kPitch = 0x4000, kDepth = 0x5000, kOwnDepth = 0x5800;
 constexpr TextureId kQuadrants = 0x6000, kImage = 0x7000, kTexels = 0x8000, kBacked = 0x9000,
                     kCleared = 0xA000, kVisiblePitch = 0xB000, kVisibleTiled = 0xC000, kCubeArray = 0xD000,
@@ -195,14 +199,11 @@ void check_texture_storage() {
                out.regions.size() == 1 && out.regions[0].imageSubresource.layerCount == 2,
            "tight compressed storage decodes both layers directly");
 
-    // LDR void-extent block with a constant green colour.
-    const std::array<uint8_t, 16> astc_block{0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-                                               0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff};
     desc = {};
     desc.width = desc.height = 4;
     desc.stride = 16;
-    desc.memory = astc_block.data();
-    desc.storage_size = astc_block.size();
+    desc.memory = kGreenAstcBlock.data();
+    desc.storage_size = kGreenAstcBlock.size();
     format.bytes = 16;
     format.decode = uint8_t(nx::gpu::Decode::astc);
     placed.clear();
@@ -2928,6 +2929,41 @@ int main() {
         destroy_program(load_images);
         destroy_texture(read_image);
         destroy_texture(read_texels);
+        finish();
+    }
+    detach();
+
+    // Force the texture through the synchronous software fallback and sample the uploaded image.
+    attach(display);
+    {
+        constexpr TextureId astc = 0xA876;
+        detail::configure(display.gpu().physical, false, false);
+        TextureDesc desc;
+        desc.width = desc.height = 4;
+        desc.stride = 16;
+        desc.nvn_format = 0x79;  // ASTC 4x4
+        desc.memory = kGreenAstcBlock.data();
+        desc.storage_size = kGreenAstcBlock.size();
+        create_texture(astc, desc);
+        detail::texture_ahead().forget(astc);
+        create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
+        create_program(kTextured, textured);
+        register_texture(1, 5, astc, {});
+        register_sampler(2, 3, SamplerDesc{});
+        run(with_setup({
+            BindProgram{kTextured},
+            SetTexturePool{1},
+            SetSamplerPool{2},
+            BindTexture{nx::gpu::Stage::fragment, 0, 5 | 3u << 20},
+            Draw{7, 12, 4, 0, 1},
+        }));
+        present(kWindow);
+        pump();
+        finish();
+        expect(is(display.read_back(), 5, 5, 0, 255, 0), "sample software-decoded ASTC from a Vulkan texture");
+        destroy_program(kTextured);
+        destroy_texture(astc);
+        destroy_texture(kWindow);
         finish();
     }
     detach();
