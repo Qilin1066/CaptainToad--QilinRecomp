@@ -491,6 +491,7 @@ PFN_vkUpdateDescriptorSets update_descriptors;
 PFN_vkCmdBindDescriptorSets bind_descriptors;
 uint32_t descriptor_batches = 0, texel_writes = 0, descriptor_sets_bound = 0;
 bool capture_support_offsets = false;
+bool capture_split_offsets = false, split_offsets_bound = false;
 std::vector<uint32_t> support_offsets;
 VkDeviceSize static_tint_range = 0;
 
@@ -499,6 +500,8 @@ VKAPI_ATTR void VKAPI_CALL count_descriptor_binds(VkCommandBuffer cmd, VkPipelin
                                                   const VkDescriptorSet* sets, uint32_t offsets,
                                                   const uint32_t* dynamic_offsets) {
     descriptor_sets_bound += count;
+    if (capture_split_offsets && point == VK_PIPELINE_BIND_POINT_GRAPHICS && first == 0 && count == 2 && offsets == 3)
+        split_offsets_bound = true;
     if (capture_support_offsets && point == VK_PIPELINE_BIND_POINT_GRAPHICS && !first && offsets)
         support_offsets.push_back(dynamic_offsets[0]);
     bind_descriptors(cmd, point, layout, first, count, sets, offsets, dynamic_offsets);
@@ -1091,15 +1094,26 @@ int main() {
         expect(left_edge && is(img, 32, 16, 0, 0, 0), "draw: line loop closes its left edge without filling");
     }
 
-    static const nx::gpu::UniformBuffer kBanksUniforms[] = {{0, 19, 0, 0}, {0, 21, 2, 0}};
+    // Give the generated uniform banks their own set, next to the support buffer.
+    static constexpr auto split_banks = [] {
+        auto words = std::to_array(kBanksFrag);
+        for (size_t at = 5; at < words.size(); at += words[at] >> 16) {
+            constexpr uint32_t decorate = (4u << 16) | 71u;  // OpDecorate with one literal operand
+            if (words[at] == decorate && words[at + 2] == 34) words[at + 3] = 1;  // DescriptorSet
+        }
+        return words;
+    }();
+    static const nx::gpu::UniformBuffer kBanksUniforms[] = {{1, 19, 0, 0}, {1, 21, 2, 0}};
     static const nx::gpu::ShaderInfo banks_fs = [] {
-        auto i = info(nx::gpu::Stage::fragment, kBanksFrag);
+        auto i = info(nx::gpu::Stage::fragment, split_banks);
         i.uniform_buffers = kBanksUniforms;
         return i;
     }();
     const ShaderStage banks[] = {{&flat_vs, nullptr}, {&banks_fs, nullptr}};
     create_program(kBanks, banks);
     std::array<uint8_t, 128> storage{};
+    capture_split_offsets = true;
+    bind_descriptors = std::exchange(vkCmdBindDescriptorSets, count_descriptor_binds);
     run(with_setup({
         BindProgram{kBanks},
         BindStorageBuffer{nx::gpu::Stage::fragment, 0, storage.data(), 42},
@@ -1119,6 +1133,10 @@ int main() {
         expect(is(img, 8, 8, 42, 17, 0) && is(img, 48, 8, 98, 211, 0),
                "draw: changing a binding preserves each draw's generated uniform banks");
     }
+    vkCmdBindDescriptorSets = bind_descriptors;
+    capture_split_offsets = false;
+    descriptor_sets_bound = 0;
+    expect(split_offsets_bound, "draw: adjacent dynamic sets share a bind with offsets in set order");
     destroy_program(kBanks);
 
     // 8. A depth test (less, against 1.0): red at z 0.5 everywhere, green at 0.7 rejected, blue at 0.3 on the left.

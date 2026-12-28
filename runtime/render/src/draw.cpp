@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
+#include <span>
 #include <string>
 
 #include "cover.hpp"
@@ -1440,7 +1441,11 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
         to_bind |= 1u << s;
     }
     // Rebinding through the same pipeline layout leaves its other sets bound.
-    if (std::exchange(batch.layout, p.layout) != p.layout) to_bind = 0xF;
+    if (std::exchange(batch.layout, p.layout) != p.layout) to_bind = p.used_sets;
+    if (!to_bind) {
+        if (stats_on_) ++stats_[kDescriptorBindSkips];
+        return;
+    }
     const auto needs_bind = [&](uint32_t s) { return batch.sets[s] && (to_bind >> s & 1u); };
     for (uint32_t s = 0; s < 4;) {
         if (!needs_bind(s)) {
@@ -1448,11 +1453,26 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
             continue;
         }
         const uint32_t first = s;
-        auto& offsets = descriptor_offsets_;
-        offsets.clear();
-        for (; s < 4 && needs_bind(s); ++s)
-            if (p.set_kinds[s] == SetKind::offsets)
-                offsets.insert(offsets.end(), batch.offsets[s].begin(), batch.offsets[s].end());
+        // One dynamic set can pass its offsets directly. Only a bind spanning
+        // multiple dynamic sets needs an ordered copy of their offsets.
+        std::span<const uint32_t> offsets;
+        auto& combined_offsets = descriptor_offsets_;
+        bool combined = false;
+        for (; s < 4 && needs_bind(s); ++s) {
+            if (p.set_kinds[s] != SetKind::offsets || batch.offsets[s].empty()) continue;
+            const auto& next = batch.offsets[s];
+            if (offsets.empty()) {
+                offsets = next;
+                continue;
+            }
+            if (!combined) {
+                combined_offsets.assign(offsets.begin(), offsets.end());
+                combined = true;
+            }
+            combined_offsets.insert(combined_offsets.end(), next.begin(), next.end());
+        }
+        if (combined) offsets = combined_offsets;
+        else if (stats_on_) stats_[kDescriptorOffsetsReused] += offsets.size();
         vkCmdBindDescriptorSets(cur_->cmd, point, p.layout, first, s - first, &batch.sets[first], uint32_t(offsets.size()),
                                 offsets.data());
     }
