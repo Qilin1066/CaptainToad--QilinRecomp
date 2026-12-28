@@ -100,6 +100,7 @@ private:
     Descriptor allocate_set(VkImageView view);
     void free_set(Descriptor& descriptor);
     VkDescriptorSet target_set(Target& target);
+    void destroy_layouts();
     void draw(VkCommandBuffer cmd, Pass pass, VkDescriptorSet source, Size source_size, const Frame& out);
 
     const qilin::host::Gpu& gpu_;

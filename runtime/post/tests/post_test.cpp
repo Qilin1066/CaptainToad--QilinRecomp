@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <utility>
 #include <vector>
 
 #include "fsr3/fsr3_fg.hpp"
@@ -253,6 +254,79 @@ bool flat_around(const Picture& p, uint32_t x, uint32_t y) {
     return true;
 }
 
+void test_recovery(Gpu& g, qilin::host::Display& display, const Picture& filtered) {
+    const bool previous = qilin::host::throw_lost(true);
+    static PFN_vkDestroySampler destroy_sampler;
+    static PFN_vkDestroyDescriptorSetLayout destroy_set_layout;
+    static unsigned samplers = 0, set_layouts = 0;
+    destroy_sampler = std::exchange(vkDestroySampler, +[](VkDevice device, VkSampler sampler, const VkAllocationCallbacks* a) {
+        if (sampler) ++samplers;
+        destroy_sampler(device, sampler, a);
+    });
+    destroy_set_layout = std::exchange(vkDestroyDescriptorSetLayout,
+        +[](VkDevice device, VkDescriptorSetLayout layout, const VkAllocationCallbacks* a) {
+            if (layout) ++set_layouts;
+            destroy_set_layout(device, layout, a);
+        });
+    const auto make_layout = std::exchange(vkCreatePipelineLayout,
+        +[](VkDevice, const VkPipelineLayoutCreateInfo*, const VkAllocationCallbacks*, VkPipelineLayout*) {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        });
+    bool construction_failed = false;
+    try {
+        Post unfinished(g.gpu);
+    } catch (const qilin::host::DeviceLost& failure) {
+        construction_failed = failure.result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    vkCreatePipelineLayout = make_layout;
+    vkDestroyDescriptorSetLayout = destroy_set_layout;
+    vkDestroySampler = destroy_sampler;
+    expect(construction_failed && samplers == 1 && set_layouts == 1, "failed post setup releases its sampler and set layout");
+
+    Post recovering(g.gpu);
+    const Frame f = g.upload(staircase());
+    const Size shown_size{kOut, kOut};
+    Frame out;
+    const auto draw = [&](VkCommandBuffer cmd) { out = recovering.process(cmd, f, shown_size, true, false); };
+    static unsigned begins = 0, allocations = 0;
+    const auto begin_rendering = std::exchange(vkCmdBeginRendering, +[](VkCommandBuffer, const VkRenderingInfo*) {
+        ++begins;
+        throw qilin::host::DeviceLost{"unexpected vkCmdBeginRendering in failed pass"};
+    });
+    const auto allocate_sets = std::exchange(vkAllocateDescriptorSets,
+        +[](VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet*) {
+            ++allocations;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        });
+    const auto fails_with_oom = [&] {
+        try {
+            g.run(draw);
+        } catch (const qilin::host::DeviceLost& failure) {
+            return failure.result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        return false;
+    };
+    const bool first = fails_with_oom(), second = fails_with_oom();
+    vkAllocateDescriptorSets = allocate_sets;
+    expect(first && second && allocations == 2 && begins == 0, "a failed source descriptor is allocated again on retry");
+
+    begins = 0;
+    const auto make_pipeline = std::exchange(vkCreateGraphicsPipelines,
+        +[](VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline*) {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        });
+    const bool pipeline_failed = fails_with_oom();
+    vkCreateGraphicsPipelines = make_pipeline;
+    vkCmdBeginRendering = begin_rendering;
+    qilin::host::throw_lost(previous);
+    expect(pipeline_failed && begins == 0, "a post pass does not begin rendering until its pipeline exists");
+    // A baseline failure leaves a cached null descriptor. Avoid binding it on the real device.
+    if (first && second && allocations == 2) {
+        g.run(draw);
+        expect(out.image != f.image && same(shown(display, out), filtered), "post renders normally after a failed pipeline build");
+    }
+}
+
 void pure_checks() {
     expect(area_size({3840, 2160}, {1920, 1080}).width == 1920 && area_size({3840, 2160}, {1920, 1080}).height == 1080,
            "area_size: 4K to 1080p");
@@ -411,6 +485,8 @@ int main() {
         expect(only_edges, "fxaa: pixels away from edges are unchanged");
         expect(greys >= 8, "fxaa: the edge is smoothed");
     }
+
+    test_recovery(g, display, fxaa_result);
 
     {
         std::vector<Frame> sources;

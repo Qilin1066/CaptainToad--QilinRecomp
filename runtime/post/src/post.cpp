@@ -64,30 +64,41 @@ Size area_size(Size src, Size shown) {
 
 Post::Post(const qilin::host::Gpu& gpu) : gpu_(gpu) {
     const VkDevice dev = gpu_.device;
-    auto sci = vk<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
-    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
-    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sci.maxLod = 0.25f;
-    check(vkCreateSampler(dev, &sci, nullptr, &linear_), "vkCreateSampler");
+    try {
+        auto sci = vk<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
+        sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.maxLod = 0.25f;
+        VkSampler sampler = VK_NULL_HANDLE;
+        check(vkCreateSampler(dev, &sci, nullptr, &sampler), "vkCreateSampler");
+        linear_ = sampler;
 
-    VkDescriptorSetLayoutBinding b{};
-    b.binding = 0;
-    b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    b.descriptorCount = 1;
-    b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-    auto lci = vk<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
-    lci.bindingCount = 1;
-    lci.pBindings = &b;
-    check(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &set_layout_), "vkCreateDescriptorSetLayout");
+        VkDescriptorSetLayoutBinding b{};
+        b.binding = 0;
+        b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b.descriptorCount = 1;
+        b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        auto lci = vk<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+        lci.bindingCount = 1;
+        lci.pBindings = &b;
+        VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+        check(vkCreateDescriptorSetLayout(dev, &lci, nullptr, &set_layout), "vkCreateDescriptorSetLayout");
+        set_layout_ = set_layout;
 
-    VkPushConstantRange pr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
-    auto pci = vk<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
-    pci.setLayoutCount = 1;
-    pci.pSetLayouts = &set_layout_;
-    pci.pushConstantRangeCount = 1;
-    pci.pPushConstantRanges = &pr;
-    check(vkCreatePipelineLayout(dev, &pci, nullptr, &layout_), "vkCreatePipelineLayout");
+        VkPushConstantRange pr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
+        auto pci = vk<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+        pci.setLayoutCount = 1;
+        pci.pSetLayouts = &set_layout_;
+        pci.pushConstantRangeCount = 1;
+        pci.pPushConstantRanges = &pr;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        check(vkCreatePipelineLayout(dev, &pci, nullptr, &layout), "vkCreatePipelineLayout");
+        layout_ = layout;
+    } catch (...) {
+        destroy_layouts();
+        throw;
+    }
 }
 
 Post::~Post() {
@@ -98,6 +109,11 @@ Post::~Post() {
     vkDestroyShaderModule(dev, vert_, nullptr);
     for (VkShaderModule m : frag_) vkDestroyShaderModule(dev, m, nullptr);
     for (const Pool& pool : pools_) vkDestroyDescriptorPool(dev, pool.handle, nullptr);
+    destroy_layouts();
+}
+
+void Post::destroy_layouts() {
+    const VkDevice dev = gpu_.device;
     vkDestroyPipelineLayout(dev, layout_, nullptr);
     vkDestroyDescriptorSetLayout(dev, set_layout_, nullptr);
     vkDestroySampler(dev, linear_, nullptr);
@@ -133,7 +149,13 @@ Post::Descriptor Post::allocate_set(VkImageView view) {
         break;
     }
     if (!descriptor.set) {
-        pools_.push_back({make_pool(), 0});
+        pools_.emplace_back();
+        try {
+            pools_.back().handle = make_pool();
+        } catch (...) {
+            pools_.pop_back();
+            throw;
+        }
         ai.descriptorPool = pools_.back().handle;
         check(vkAllocateDescriptorSets(gpu_.device, &ai, &descriptor.set), "vkAllocateDescriptorSets");
     }
@@ -150,7 +172,14 @@ Post::Descriptor Post::allocate_set(VkImageView view) {
 
 VkDescriptorSet Post::source_set(VkImageView view) {
     const auto [it, inserted] = sources_.try_emplace(view);
-    if (inserted) it->second = allocate_set(view);
+    if (inserted) {
+        try {
+            it->second = allocate_set(view);
+        } catch (...) {
+            sources_.erase(it);
+            throw;
+        }
+    }
     return it->second.set;
 }
 
@@ -265,13 +294,18 @@ VkPipeline Post::pipeline(Pass pass, VkFormat format) {
     ci.pColorBlendState = &cb;
     ci.pDynamicState = &ds;
     ci.layout = layout_;
+    const auto slot = pipelines_.try_emplace(key, VK_NULL_HANDLE).first;
     VkPipeline p = VK_NULL_HANDLE;
-    check(vkCreateGraphicsPipelines(gpu_.device, VK_NULL_HANDLE, 1, &ci, nullptr, &p), "vkCreateGraphicsPipelines");
-    return pipelines_[key] = p;
+    const VkResult result = vkCreateGraphicsPipelines(gpu_.device, VK_NULL_HANDLE, 1, &ci, nullptr, &p);
+    if (result == VK_SUCCESS) return slot->second = p;
+    pipelines_.erase(slot);
+    check(result, "vkCreateGraphicsPipelines");
+    return VK_NULL_HANDLE;
 }
 
 // One pass: `source` (sampled, SHADER_READ_ONLY_OPTIMAL) drawn into `out` (COLOR_ATTACHMENT_OPTIMAL), all of it.
 void Post::draw(VkCommandBuffer cmd, Pass pass, VkDescriptorSet source, Size source_size, const Frame& out) {
+    const VkPipeline built = pipeline(pass, out.format);
     auto colour = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
     colour.imageView = out.view;
     colour.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -283,7 +317,7 @@ void Post::draw(VkCommandBuffer cmd, Pass pass, VkDescriptorSet source, Size sou
     ri.colorAttachmentCount = 1;
     ri.pColorAttachments = &colour;
     vkCmdBeginRendering(cmd, &ri);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline(pass, out.format));
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, built);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &source, 0, nullptr);
     const VkViewport vp{0, 0, float(out.width), float(out.height), 0, 1};
     vkCmdSetViewport(cmd, 0, 1, &vp);
