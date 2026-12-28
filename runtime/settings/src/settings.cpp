@@ -1238,8 +1238,10 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s) {
         if (edited_since(file, there)) {
             std::filesystem::path aside = file;
             aside += ".edited";
-            (void)qilin::rt::write_file_atomically(aside, there);
+            if (!qilin::rt::write_file_atomically(aside, there)) return false;
         }
+    } else if (!missing) {
+        return false;
     }
     if (!qilin::rt::write_file_atomically(file, text)) return false;
     seen_file(file, text);

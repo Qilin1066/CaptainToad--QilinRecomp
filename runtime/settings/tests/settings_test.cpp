@@ -675,6 +675,22 @@ static void test_files() {
         mine.volume = 20;
         check(save_settings(sub, mine) && read_text(beside) == by_hand && has_line(read_text(file), "volume = 20"),
               "an edit made while the game runs is kept as .edited");
+
+        std::filesystem::remove(beside, ec);
+        check(std::filesystem::create_directory(beside, ec), "block publication of the edit backup");
+        write_text(file, by_hand);
+        mine.volume = 25;
+        check(!save_settings(sub, mine) && read_text(file) == by_hand,
+              "a failed edit backup leaves the original settings intact");
+        std::filesystem::remove(beside, ec);
+        check(save_settings(sub, mine) && read_text(beside) == by_hand && has_line(read_text(file), "volume = 25"),
+              "retrying after the backup is available preserves the edit and saves the settings");
+
+        const std::string oversized = "#" + std::string(2 * 1024 * 1024, 'x');
+        write_text(file, oversized);
+        mine.volume = 35;
+        check(!save_settings(sub, mine) && read_text(file) == oversized,
+              "saving leaves an existing file over the read limit intact");
     }
 
     // A newer build's file is read and left as it is.
