@@ -215,6 +215,7 @@ void styles_or_assignment_changed() {
     }
     set_console_allowed((g_npad.supported_styles & kStyleHandheld) != 0);
     set_wanted(players_wanted());
+    stop_stale_vibration();
 }
 
 void SetSupportedNpadStyleSet(CPU& c) {
@@ -734,7 +735,6 @@ void IsSevenSixAxisSensorAtRest(CPU& c) {
 
 }  // namespace
 
-bool npad_available(int slot) { return style_of_slot(slot) != 0; }
 uint32_t npad_style(int slot) { return style_of_slot(slot); }
 
 void recentre(int player) {

@@ -74,13 +74,13 @@ uint64_t now_ns();
 void reset_npad();
 void clear_npad_history();
 void clear_touch_contact();
-bool npad_available(int slot);
 // The style an npad id slot is connected as now (0: none).
 uint32_t npad_style(int slot);
 void reset_motion();
 void reset_motion_inputs();
 void stop_vibration();
 void stop_player_vibration(int player);
+void stop_stale_vibration();
 void reset_vibration();
 void reset_nfp();
 

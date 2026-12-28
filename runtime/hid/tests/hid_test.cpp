@@ -975,6 +975,33 @@ void vibration_tests(Fake& fake) {
     hle("_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE", addr(&h[0]), addr(&invalid));
     check(near(fake.lo, 0.5f) && near(fake.hi, 1.0f), "invalid amplitude preserves the other motor and clamps the valid band");
     {
+        reset();
+        cfg.handheld = false;
+        set_config(cfg);
+        const uint32_t no1 = kNpadNo1;
+        uint32_t former{}, current{};
+        constexpr const char* send = "_ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE";
+        constexpr const char* set_styles = "_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE";
+        check(hle(get_handles, addr(&former), 1, addr(&no1), kStyleFullKey) == 1, "the original controller's vibration handle");
+        hle(send, addr(&former), addr(&v));
+        check(near(fake.lo, 0.5f), "the old controller style has an active vibration");
+        hle(set_styles, kStyleFullKey | kStyleJoyDual);
+        check(near(fake.lo, 0.5f), "changing the allowed styles without a reassignment keeps the current vibration");
+        hle(set_styles, kStyleJoyDual);
+        check(hle(kGetStyleSet, addr(&no1)) == kStyleJoyDual && near(fake.lo, 0) && near(fake.hi, 0),
+              "changing the style on an occupied slot stops its old vibration immediately");
+        check(hle(get_handles, addr(&current), 1, addr(&no1), kStyleJoyDual) == 1, "a vibration handle for the new style");
+        const VibrationValue softer{0.2f, 160, 0.1f, 320};
+        hle(send, addr(&current), addr(&softer));
+        const int sent = fake.rumbles;
+        hle(send, addr(&former), addr(&v));
+        check(fake.rumbles == sent && near(fake.lo, 0.2f) && near(fake.hi, 0.1f),
+              "a stale style handle cannot replace the new controller's vibration");
+        cfg.handheld = true;
+        set_config(cfg);
+        reset();
+    }
+    {
         // Player two's controller goes while it rumbles, and comes back: still.
         reset();
         cfg.handheld = false;

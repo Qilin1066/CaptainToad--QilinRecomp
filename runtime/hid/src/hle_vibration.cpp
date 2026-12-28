@@ -79,7 +79,7 @@ void vibrate(uint32_t handle, const VibrationValue& v) {
     if (!cfg().rumble) return;
     const DeviceHandle h = unpack(handle);
     if (h.style_index < kIndexFullKey || h.style_index > kIndexJoyRight || h.device > 1) return;
-    if (!npad_available(h.player)) return;
+    if (style_index(npad_style(h.player)) != h.style_index) return;
     const int player = player_of_slot(h.player);
     if (player < 0 || player >= kPlayers) return;
     auto& sides = g_graph.sides[size_t(player)];
@@ -554,6 +554,14 @@ void stop_player_vibration(int player) {
     g_graph.told_host[index] = -1;
     g_graph.told[index] = {};
     g_graph.sides[index] = {};
+}
+
+void stop_stale_vibration() {
+    for (int player = 0; player < kPlayers; ++player) {
+        const size_t index = size_t(player);
+        if (g_graph.told_host[index] >= 0 && g_graph.style[index] != style_index(npad_style(slot_of_player(player))))
+            stop_player_vibration(player);
+    }
 }
 
 void stop_vibration() {
