@@ -171,7 +171,8 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
     t.block_width = format.block_width, t.block_height = format.block_height;
     t.bytes_per_element = format.bytes;
     t.block_height_log2 = desc.block_height_log2;
-    const nx::gpu::TextureLayout layout = nx::gpu::describe_texture(t);
+    auto& layout = out.scratch.layout;
+    nx::gpu::describe_texture(t, layout);
     if (layout.levels.empty() || layout.linear_size > out.bytes.max_size()) return fail();
 
     // Validate the guest storage before allocating the intermediate buffer.

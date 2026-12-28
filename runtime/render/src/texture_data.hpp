@@ -11,6 +11,7 @@
 #include <span>
 #include <vector>
 
+#include "nx/gpu/texture.hpp"
 #include "nx/render/render.hpp"
 
 namespace nx::render::detail {
@@ -63,6 +64,7 @@ class TextureScratch {
 public:
     std::span<uint8_t> for_write(size_t size);
     size_t capacity() const { return data_ ? capacity_ : 0; }
+    nx::gpu::TextureLayout layout;
 
 private:
     std::unique_ptr<uint8_t[]> data_;
@@ -72,7 +74,7 @@ private:
 struct LinearData {
     std::vector<uint8_t> bytes;
     std::vector<VkBufferImageCopy> regions;  // into the image, bufferOffset into bytes
-    TextureScratch scratch;                // repacked input to software decoders
+    TextureScratch scratch;                // mip layout and repacked input to software decoders
 };
 // Every level and layer of the texture's storage, deswizzled and decoded. False (and nothing) if the storage is missing or too
 // small for what the description says.

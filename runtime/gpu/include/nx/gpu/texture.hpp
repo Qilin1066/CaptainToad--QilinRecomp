@@ -96,6 +96,8 @@ struct TextureLayout {
     uint64_t linear_size = 0;
 };
 TextureLayout describe_texture(const TextureDesc& t);
+// Reuses capacity in layout.levels, including when the descriptor is invalid.
+void describe_texture(const TextureDesc& t, TextureLayout& layout);
 // Every level of every layer of `tiled` into `linear` (sized by the layout). Invalid layouts leave the output alone.
 bool deswizzle_texture(const TextureLayout& layout, std::span<const uint8_t> tiled, std::span<uint8_t> linear,
                        const ShareRows& share = {});

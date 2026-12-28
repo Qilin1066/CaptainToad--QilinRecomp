@@ -256,11 +256,19 @@ uint32_t level0_block_height_log2(uint32_t rows, bool packaged, uint64_t package
 
 TextureLayout describe_texture(const TextureDesc& t) {
     TextureLayout out;
-    if (!t.width || !t.height || !t.block_width || !t.block_height || !t.bytes_per_element) return out;
+    describe_texture(t, out);
+    return out;
+}
+
+void describe_texture(const TextureDesc& t, TextureLayout& out) {
+    out.levels.clear();
+    out.layers = 1;
+    out.tiled_layer_stride = out.tiled_size = out.linear_size = 0;
+    if (!t.width || !t.height || !t.block_width || !t.block_height || !t.bytes_per_element) return;
     const uint32_t levels = std::max(1u, t.levels);
     const auto max_levels = static_cast<uint32_t>(std::bit_width(std::max({t.width, t.height, t.depth})));
-    if (levels > max_levels) return out;
-    out.layers = std::max(1u, t.layers);
+    if (levels > max_levels) return;
+    const uint32_t layers = std::max(1u, t.layers);
     const uint32_t bh0 = clamp_log2(t.block_height_log2), bd0 = clamp_log2(t.block_depth_log2);
     // A buffer-to-image copy wants its offset a multiple of the element size (and of 4 on some drivers): 16 and the
     // element size together (12 bytes for RGB32 makes 48) satisfy both.
@@ -284,16 +292,24 @@ TextureLayout describe_texture(const TextureDesc& t) {
         uint64_t linear_level = 0;
         if (!l.tiled_size || !l.linear_layer_size ||
             !multiply(div_up(linear, align), align, l.linear_offset) ||
-            !multiply(l.linear_layer_size, out.layers, linear_level) || !add(l.linear_offset, linear_level, linear) ||
-            !add(chain, l.tiled_size, chain)) return {};
+            !multiply(l.linear_layer_size, layers, linear_level) || !add(l.linear_offset, linear_level, linear) ||
+            !add(chain, l.tiled_size, chain)) {
+            out.levels.clear();
+            return;
+        }
         out.levels.push_back(l);
     }
     const uint64_t block = uint64_t(kGobSize) << (bh0 + bd0);
-    out.tiled_layer_stride = chain;
-    if ((out.layers > 1 && !multiply(div_up(chain, block), block, out.tiled_layer_stride)) ||
-        !multiply(out.tiled_layer_stride, out.layers - 1, out.tiled_size) || !add(out.tiled_size, chain, out.tiled_size)) return {};
+    uint64_t stride = chain, tiled_size = 0;
+    if ((layers > 1 && !multiply(div_up(chain, block), block, stride)) ||
+        !multiply(stride, layers - 1, tiled_size) || !add(tiled_size, chain, tiled_size)) {
+        out.levels.clear();
+        return;
+    }
+    out.layers = layers;
+    out.tiled_layer_stride = stride;
+    out.tiled_size = tiled_size;
     out.linear_size = linear;
-    return out;
 }
 
 bool deswizzle_texture(const TextureLayout& layout, std::span<const uint8_t> tiled, std::span<uint8_t> linear,

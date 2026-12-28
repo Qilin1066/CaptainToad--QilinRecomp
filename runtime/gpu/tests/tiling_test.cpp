@@ -196,6 +196,13 @@ void check_invalid_geometry() {
     CHECK(describe_texture(small).levels.empty());
     small.levels = 4;
     CHECK(describe_texture(small).levels.size() == 4);
+    TextureLayout reusable = describe_texture(small);
+    const size_t reserved = reusable.levels.capacity();
+    describe_texture(unreasonable, reusable);
+    CHECK(reusable.levels.empty() && reusable.levels.capacity() == reserved);
+    CHECK(reusable.layers == 1 && !reusable.tiled_layer_stride && !reusable.tiled_size && !reusable.linear_size);
+    describe_texture(small, reusable);
+    CHECK(reusable.levels.size() == 4 && reusable.levels.capacity() == reserved && reusable.linear_size > 64);
 
     const Surface simple{8, 2, 1, 4, 0, 0};
     std::vector<uint8_t> shared(block_linear_size(simple), 0x5A);
