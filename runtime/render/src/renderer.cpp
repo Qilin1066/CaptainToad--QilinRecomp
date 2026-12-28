@@ -717,7 +717,7 @@ void Replayer::log_stats(uint64_t presents) {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
         "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
         "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused", "vertex-copies-reused", "index-copies-reused",
-        "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused"};
+        "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused", "uniform-sets-reused"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -1487,8 +1487,7 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                            for (size_t k = 0; k < commands.size(); ++k) {
                                // The most frequent by far (seven a draw), without the ways to the others.
                                if (const auto* b = std::get_if<BindUniformBuffer>(&commands[k])) {
-                                   if (b->index < 18)
-                                       draw_.uniforms[std::min<size_t>(size_t(b->stage), 5)][b->index].bind(b->memory, b->size);
+                                   bind_uniform(*b);
                                    continue;
                                }
                                ahead_.command = k;

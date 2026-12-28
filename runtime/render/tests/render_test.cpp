@@ -1120,6 +1120,7 @@ int main() {
         BindTexture{nx::gpu::Stage::fragment, 0, 17},
         SetScissor{{0, 0, kW / 2, kH}},
         Draw{7, 24, 4, 0, 1},
+        Draw{7, 24, 4, 0, 1},
         BindStorageBuffer{nx::gpu::Stage::fragment, 0, storage.data(), 98},
         BindTexture{nx::gpu::Stage::fragment, 0, 211},
         SetScissor{{int32_t(kW / 2), 0, kW / 2, kH}},
@@ -3036,7 +3037,7 @@ int main() {
         Vertices red, green;
         red.quad(-1, -1, 1, 1, 0, 1, 0, 0, 1);
         green.quad(-1, -1, 1, 1, 0, 0, 1, 0, 1);
-        const float vertex_tint[]{1, 1, 1, 1};
+        const float vertex_tint[]{1, 1, 1, 1}, dim_vertex_tint[]{1, 0.5f, 1, 1};
         const std::vector<uint8_t> update(green.bytes(), green.bytes() + green.size());
         create_program(kFlat, flat);
         create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
@@ -3047,13 +3048,16 @@ int main() {
             Draw{7, 0, 4, 0, 1},
             UpdateUniformBuffer{reinterpret_cast<uint8_t*>(red.data.data()), update},
             SetScissor{{int32_t(kW / 2), 0, kW / 2, kH}}, Draw{7, 0, 4, 0, 1},
+            BindUniformBuffer{nx::gpu::Stage::fragment, 0, reinterpret_cast<const uint8_t*>(dim_vertex_tint), sizeof dim_vertex_tint},
+            SetScissor{{int32_t(3 * kW / 4), 0, kW / 4, kH}}, Draw{7, 0, 4, 0, 1},
         }));
         present(kWindow);
         pump();
         finish();
         const auto img = display.read_back();
-        expect(is(img, 5, 5, 255, 0, 0) && is(img, kW - 5, 5, 0, 255, 0),
+        expect(is(img, 5, 5, 255, 0, 0) && is(img, kW / 2 + 5, 5, 0, 255, 0),
                "draw: a vertex update replaces the input slice without a new bind");
+        expect(is(img, kW - 5, 5, 0, 128, 0), "draw: a fast uniform bind refreshes the descriptor set");
         destroy_program(kFlat);
         destroy_texture(kWindow);
         finish();

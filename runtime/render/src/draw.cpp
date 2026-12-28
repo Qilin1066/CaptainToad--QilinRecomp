@@ -277,9 +277,7 @@ void Replayer::state(const Command& c) {
     std::visit(
         Overloaded{
             [&](const BindProgram& b) { d.program = b.program; },
-            [&](const BindUniformBuffer& b) {
-                if (b.index < 18) d.uniforms[stage(b.stage)][b.index].bind(b.memory, b.size);
-            },
+            [&](const BindUniformBuffer& b) { bind_uniform(b); },
             [&](const BindStorageBuffer& b) {
                 if (b.index >= 16) return;
                 const size_t s = stage(b.stage);
@@ -287,6 +285,7 @@ void Replayer::state(const Command& c) {
                 if (bound.memory == b.memory && bound.size == b.size) return;
                 bound = {b.memory, b.size};
                 cur_->storage_uniforms[s] = {};
+                ++uniform_bindings_epoch_;
             },
             [&](const Boxed<UpdateUniformBuffer>& boxed) {
                 const UpdateUniformBuffer& u = *boxed;
@@ -304,6 +303,7 @@ void Replayer::state(const Command& c) {
                 if (bound == b.handle) return;
                 bound = b.handle;
                 cur_->texture_uniforms[s] = {};
+                ++uniform_bindings_epoch_;
             },
             [&](const BindImage& b) {
                 if (b.index < 8) d.images[stage(b.stage)][b.index] = b.handle;
@@ -1357,7 +1357,22 @@ bool Replayer::bind_uniform_set(Program& p, uint32_t set, const Slice& support, 
     const auto& places = p.uniform_places[set];
     auto& held = batch.bindings[set];
     auto& offsets = batch.offsets[set];
+    auto& previous = batch.uniform_states[set];
     bool same = batch.sets[set] && batch.set_layouts[set] == p.set_layouts[set] && held.size() == places.size();
+    const bool reusable = !recorder_ && p.generation != 0;
+    DescriptorBatch::UniformState current{};
+    if (reusable) {
+        current = {p.generation, copies_epoch_, uniform_bindings_epoch_};
+        if (set == 0) {
+            current.support = support.buffer;
+            current.support_offset = support.offset;
+            current.support_size = support.size;
+        }
+        if (same && previous == current) {
+            if (stats_on_) ++stats_[kUniformSetsReused];
+            return false;
+        }
+    }
     bool moved = !same;
     held.resize(places.size());
     offsets.resize(places.size());
@@ -1374,6 +1389,9 @@ bool Replayer::bind_uniform_set(Program& p, uint32_t set, const Slice& support, 
         if (!same || held[k] != now) held[k] = now, same = false;
         if (const auto offset = uint32_t(sl.offset); offsets[k] != offset) offsets[k] = offset, moved = true;
     }
+    // Resolving a later uniform can replace an earlier guest slice in the table.
+    // Only keep the stamp if the guest-copy generation stayed stable.
+    previous = reusable && current.copies == copies_epoch_ ? current : DescriptorBatch::UniformState{};
     if (same) return moved;
     batch.sets[set] = kept_set(p.set_layouts[set], held);
     batch.set_layouts[set] = p.set_layouts[set];
@@ -1438,6 +1456,7 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
         else batch.sets[s] = kept_set(p.set_layouts[s], now);
         batch.set_layouts[s] = p.set_layouts[s];
         batch.bindings[s].swap(now);
+        batch.uniform_states[s] = {};
         to_bind |= 1u << s;
     }
     // Rebinding through the same pipeline layout leaves its other sets bound.

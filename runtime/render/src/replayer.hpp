@@ -251,7 +251,7 @@ enum Stat : uint32_t {
     kEmptyScissor, kNoPipeline, kPipelineBuilding, kPasses, kClears, kCopies, kDispatches, kUploads, kGuestWritesIgnored, kShownDirectly,
     kSupportUploads, kSupportReused, kPoolLookups, kPoolReused, kQuadIndicesReused, kVertexCopiesReused, kIndexCopiesReused,
     kTargetChecks, kTargetChecksReused, kTargetsRepeated, kTextureLookupsReused, kAttachmentViewsReused, kViewFitsSkipped,
-    kDescriptorBindSkips, kDescriptorOffsetsReused, kStatCount
+    kDescriptorBindSkips, kDescriptorOffsetsReused, kUniformSetsReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -441,7 +441,14 @@ struct DescriptorBatch {
     std::array<VkDescriptorSetLayout, 4> set_layouts{};  // what `sets` and `bindings` belong to
     std::array<std::vector<ResourceBinding>, 4> bindings;
     std::array<std::vector<uint32_t>, 4> offsets;  // the dynamic ones, in the order of their bindings
-    void forget() { layout = VK_NULL_HANDLE, sets = {}, set_layouts = {}; }
+    struct UniformState {
+        uint64_t generation = 0, copies = 0, bindings = 0;
+        VkBuffer support = VK_NULL_HANDLE;
+        VkDeviceSize support_offset = 0, support_size = 0;
+        bool operator==(const UniformState&) const = default;
+    };
+    std::array<UniformState, 4> uniform_states{};
+    void forget() { layout = VK_NULL_HANDLE, sets = {}, set_layouts = {}, uniform_states = {}; }
 };
 
 // Descriptor sets that stay as they are for as long as what they name exists: the textures a material reads, and the
@@ -573,8 +580,10 @@ struct DrawState {
     struct CachedBuffer : Buffer {
         Slice copy;          // the copy its draws read, while `epoch` is Replayer::copies_epoch_
         uint64_t epoch = 0;
-        void bind(const uint8_t* at, uint64_t bytes) {
-            if (memory != at || size != bytes) memory = at, size = bytes, epoch = 0;
+        bool bind(const uint8_t* at, uint64_t bytes) {
+            if (memory == at && size == bytes) return false;
+            memory = at, size = bytes, epoch = 0;
+            return true;
         }
     };
     std::array<std::array<CachedBuffer, 18>, 6> uniforms{};  // c[3 + n] per stage
@@ -908,6 +917,10 @@ private:
     void bind_resources(Program& p, VkPipelineBindPoint point, const std::vector<TexUse>& uses, const Slice& support);
     VkDescriptorPool new_pool(uint32_t sets, std::span<const VkDescriptorPoolSize> sizes);
     VkDescriptorSet allocate_set(VkDescriptorSetLayout layout);  // for this frame
+    void bind_uniform(const BindUniformBuffer& b) {
+        if (b.index < 18 && draw_.uniforms[std::min<size_t>(size_t(b.stage), 5)][b.index].bind(b.memory, b.size))
+            ++uniform_bindings_epoch_;
+    }
     bool bind_uniform_set(Program& p, uint32_t set, const Slice& support, DescriptorBatch& batch);
     VkDescriptorSet kept_set(VkDescriptorSetLayout layout, const std::vector<ResourceBinding>& bindings);
     void write_set(VkDescriptorSet set, const std::vector<ResourceBinding>& bindings);
@@ -939,6 +952,7 @@ private:
     uint64_t trim_at_ = 0;         // the present at which unused images are next looked for
     uint64_t targets_epoch_ = 1;   // pool entries check target membership again when bindings change
     uint64_t textures_epoch_ = 1;  // another when a texture comes or goes (PoolEntry::found)
+    uint64_t uniform_bindings_epoch_ = 1;  // guest uniforms and the inputs to generated uniform banks
     uint64_t copies_epoch_ = 1;  // another whenever a guest copy found before may not be the one to read now
     using ImageLimitsKey = std::tuple<VkFormat, VkImageType, VkImageUsageFlags, VkImageCreateFlags>;
     std::map<ImageLimitsKey, std::optional<VkImageFormatProperties>> image_limits_;
