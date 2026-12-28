@@ -806,8 +806,39 @@ struct RendererWorkTest {
 
 }  // namespace nx::render::detail
 
+namespace {
+void check_detached_texture_ranges() {
+    using namespace nx::render::detail;
+    Inbox box;
+    box.disconnect();
+    const auto add = [](TextureId id, uint64_t start, uint64_t bytes) {
+        auto& desc = textures()[id].desc;
+        desc.memory = reinterpret_cast<const uint8_t*>(start);
+        desc.storage_size = bytes;
+    };
+    const auto missing = [](TextureId id) { return textures().at(id).desc.memory == nullptr; };
+    box.retire_detached_texture_memory(440, 60);
+    box.retire_detached_texture_memory(190, 10);  // Nested in the earlier-starting interval below.
+    box.retire_detached_texture_memory(100, 200);
+    box.retire_detached_texture_memory(420, 20);
+    box.retire_detached_texture_memory(UINT64_MAX - 7, 16);
+    add(1, 205, 4);
+    add(2, 300, 120);
+    add(3, 414, 10);
+    add(4, UINT64_MAX - 3, 2);
+    box.discard_retired_texture_backing();
+    expect(missing(1) && !missing(2) && missing(3) && missing(4),
+           "detached texture ranges", "matches nested, adjacent and final-byte ranges while preserving a gap", 0, 1);
+    add(1, 205, 4);
+    box.discard_retired_texture_backing();
+    expect(!missing(1), "detached texture ranges", "old reports are consumed at attachment", 0, 1);
+    textures().clear();
+}
+}  // namespace
+
 int main() {
     check_mailbox_prefixes();
+    check_detached_texture_ranges();
     if (failures) return 1;
     if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) {
         std::puts("work_test: no Vulkan 1.3 here, skipped");

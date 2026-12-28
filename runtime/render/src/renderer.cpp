@@ -149,6 +149,10 @@ std::unordered_map<TextureId, Texture>& textures() {
 }
 
 namespace {
+uint64_t last_address(uint64_t address, uint64_t size) {
+    return address + std::min(size - 1, UINT64_MAX - address);
+}
+
 void forget_texture_backing(TextureDesc& desc) {
     desc.memory = nullptr;
     desc.storage_size = 0;
@@ -158,7 +162,7 @@ void forget_texture_backing(TextureDesc& desc) {
 
 void Inbox::retire_detached_texture_memory(uint64_t address, uint64_t size) {
     if (attached || !size) return;
-    if (attachment_epoch) retired_texture_memory_.emplace_back(address, size);
+    if (attachment_epoch) retired_texture_memory_.emplace_back(address, last_address(address, size));
     // Queued creates can be followed by draws before the later destroy or replacement reaches the GPU.
     // Invalidate only snapshots already in the queue. A later create can legitimately use the same address.
     for (size_t i = work_head_; i < work_.size(); ++i)
@@ -169,11 +173,26 @@ void Inbox::retire_detached_texture_memory(uint64_t address, uint64_t size) {
 
 void Inbox::discard_retired_texture_backing() {
     if (retired_texture_memory_.empty()) return;
+    // Coalesce overlapping and adjacent retirements once, then look up each carried texture by address.
+    std::sort(retired_texture_memory_.begin(), retired_texture_memory_.end());
+    size_t merged = 0;
+    for (const auto range : retired_texture_memory_) {
+        if (merged) {
+            auto& previous = retired_texture_memory_[merged - 1];
+            if (range.first <= previous.second || range.first - previous.second == 1) {
+                previous.second = std::max(previous.second, range.second);
+                continue;
+            }
+        }
+        retired_texture_memory_[merged++] = range;
+    }
+    retired_texture_memory_.resize(merged);
     for (auto& [id, texture] : textures()) {
-        const auto overlaps = [&](const auto& range) {
-            return texture_memory_overlaps(texture.desc, range.first, range.second);
-        };
-        if (!std::ranges::any_of(retired_texture_memory_, overlaps)) continue;
+        if (!texture.desc.memory || !texture.desc.storage_size) continue;
+        const auto start = reinterpret_cast<uintptr_t>(texture.desc.memory);
+        const auto after = std::ranges::upper_bound(retired_texture_memory_, last_address(start, texture.desc.storage_size),
+                                                    {}, [](const auto& range) { return range.first; });
+        if (after == retired_texture_memory_.begin() || std::prev(after)->second < start) continue;
         forget_texture_backing(texture.desc);
         texture.dirty = texture.drawn = texture.readback_complete = false;
         texture.recovery = {};

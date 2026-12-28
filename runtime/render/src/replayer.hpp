@@ -179,7 +179,7 @@ struct Inbox {
 private:
     void compact_work();
     std::vector<Work> work_;
-    std::vector<std::pair<uint64_t, uint64_t>> retired_texture_memory_;
+    std::vector<std::pair<uint64_t, uint64_t>> retired_texture_memory_;  // Inclusive address ranges.
     size_t work_head_ = 0;
     uint64_t last_present_ticket_ = 0;
 };
