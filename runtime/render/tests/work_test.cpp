@@ -329,6 +329,7 @@ struct RendererWorkTest {
                 check_guest_image_trim(renderer);
                 check_descriptor_retirement(renderer);
                 check_cached_image_view_ownership(renderer);
+                check_texel_view_ownership(renderer);
             }
             renderer.memory_->destroy(buffer);
         }
@@ -633,6 +634,56 @@ struct RendererWorkTest {
         }
         vkCreateImageView = create;
         renderer.destroy_image(texture.gpu);
+    }
+
+    static void check_texel_view_ownership(Replayer& renderer) {
+        VkFormatProperties support{};
+        vkGetPhysicalDeviceFormatProperties(renderer.gpu_.physical, VK_FORMAT_R8G8B8A8_UNORM, &support);
+        if (!(support.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT)) return;
+        constexpr TextureId id = 0xD210;
+        std::array<uint8_t, 16> data{};
+        auto& texture = textures()[id];
+        texture.desc.nvn_format = 0x25;
+        texture.desc.dim = Dim::Buffer;
+        texture.desc.width = 4;
+        texture.desc.memory = data.data();
+        texture.desc.storage_size = data.size();
+        renderer.begin_frame();
+        auto& frame = *renderer.cur_;
+        TexUse binding;
+        binding.id = id;
+        binding.buffer = binding.storage = true;
+        binding.flags = nx::gpu::kImageStore;
+
+        // A failing driver call may have touched the output. It must never
+        // overwrite the cache slot or take ownership of another valid handle.
+        static VkBufferView poison = VK_NULL_HANDLE;
+        poison = renderer.dummy_storage_texel_;
+        const auto create = std::exchange(vkCreateBufferView,
+            +[](VkDevice, const VkBufferViewCreateInfo*, const VkAllocationCallbacks*, VkBufferView* out) {
+                *out = poison;
+                return VK_ERROR_DEVICE_LOST;
+            });
+        bool lost = false;
+        const bool was = qilin::host::throw_lost(true);
+        try {
+            renderer.texel_view(binding);
+        } catch (const qilin::host::DeviceLost& error) {
+            lost = error.result == VK_ERROR_DEVICE_LOST;
+        }
+        qilin::host::throw_lost(was);
+        vkCreateBufferView = create;
+        same("texel view creation", "driver failure propagates", lost, true);
+        same("texel view creation", "a failed view does not remain cached", frame.buffer_views.size(), 0);
+        same("texel view creation", "a failed view schedules no guest write-back", frame.write_backs.size(), 0);
+        const VkBufferView view = renderer.texel_view(binding);
+        same("texel view creation", "retry creates a real view", view && view != poison, true);
+        same("texel view creation", "successful storage binding schedules one write-back", frame.write_backs.size(), 1);
+        same("texel view creation", "the next binding reuses the view", renderer.texel_view(binding) == view, true);
+        std::erase_if(frame.buffer_views, [](const auto& entry) { return entry.second == poison; });
+        renderer.submit_frame(0);
+        renderer.wait_all();
+        textures().erase(id);
     }
 };
 

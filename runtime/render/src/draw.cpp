@@ -1973,16 +1973,25 @@ VkBufferView Replayer::texel_view(const TexUse& u) {
     if (!size) return stand_in;
     // Storage bindings share writable staging so a read-only binding can alias a writable one.
     const Slice s = copy_guest(d.memory, size, true, u.storage);
-    if (u.storage && (u.flags & nx::gpu::kImageStore)) write_back(s);
     const std::tuple<uintptr_t, uint64_t, VkFormat> key{reinterpret_cast<uintptr_t>(s.data), size, plan.format};
-    auto [view, inserted] = cur_->buffer_views.try_emplace(key, VK_NULL_HANDLE);
-    if (!inserted) return view->second;
-    auto ci = vk<VkBufferViewCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO);
-    ci.buffer = s.buffer;
-    ci.format = plan.format;
-    ci.offset = s.offset;
-    ci.range = size;
-    with_room([&] { return vkCreateBufferView(gpu_.device, &ci, nullptr, &view->second); }, "vkCreateBufferView");
+    auto& views = cur_->buffer_views;
+    auto [view, inserted] = views.try_emplace(key, VK_NULL_HANDLE);
+    if (inserted) {
+        auto ci = vk<VkBufferViewCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO);
+        ci.buffer = s.buffer;
+        ci.format = plan.format;
+        ci.offset = s.offset;
+        ci.range = size;
+        try {
+            VkBufferView made = VK_NULL_HANDLE;
+            with_room([&] { return vkCreateBufferView(gpu_.device, &ci, nullptr, &made); }, "vkCreateBufferView");
+            view->second = made;
+        } catch (...) {
+            views.erase(view);
+            throw;
+        }
+    }
+    if (u.storage && (u.flags & nx::gpu::kImageStore)) write_back(s);
     return view->second;
 }
 
