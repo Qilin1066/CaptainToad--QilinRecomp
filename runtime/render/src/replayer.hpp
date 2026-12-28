@@ -274,7 +274,7 @@ enum Stat : uint32_t {
     kShaderConstantCopiesReused, kGeneratedUniformBytesSkipped, kStorageLocationsUsed, kReadOnlyStorageCopiesReused,
     kWriteBackIndexHits, kPendingWriteScansSkipped, kGuestCopyEntriesSkipped, kGuestCopySlotsClearedDirectly,
     kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kReadHintRangesReused, kTargetLocationsReused,
-    kFixedFeedbackLodsUsed, kMipFeedbackViewsReused, kStatCount
+    kFixedFeedbackLodsUsed, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -1227,13 +1227,6 @@ private:
     };
     // One of several levels, and the sampler reaches another one: those stay readable while one is drawn into.
     std::optional<MipFeedback> other_levels(const TexUse& u, const Program& p, uint32_t slot);
-    VkImageView mip_feedback_view(const MipFeedback& mip, uint32_t sampler_type);
-    struct MipFeedbackView {
-        PoolEntry::ImageView image_view;
-        TextureView view;
-    };
-    // Feedback narrows the registered pool view. These borrowed handles are valid only for the original image serial.
-    std::array<MipFeedbackView, 8> mip_feedback_views_{};
     uint32_t split_targets_ = 0;  // colour slots whose other mips are sampled by the draw
     struct SplitMip {
         VkImage image = VK_NULL_HANDLE;

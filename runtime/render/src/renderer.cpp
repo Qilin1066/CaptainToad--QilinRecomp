@@ -742,7 +742,7 @@ void Replayer::log_stats(uint64_t presents) {
         "shader-constant-copies-reused", "generated-uniform-bytes-skipped", "storage-locations-used", "read-only-storage-copies-reused",
         "write-back-index-hits", "pending-write-scans-skipped", "guest-copy-entries-skipped", "guest-copy-slots-cleared-directly",
         "uniform-sets-after-unrelated-bind", "uniform-places-kept-with-new-support", "read-hint-ranges-reused", "target-locations-reused",
-        "fixed-feedback-lods-used", "mip-feedback-views-reused"};
+        "fixed-feedback-lods-used"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);

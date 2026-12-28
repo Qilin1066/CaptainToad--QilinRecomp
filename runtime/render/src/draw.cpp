@@ -1099,23 +1099,6 @@ std::optional<Replayer::MipFeedback> Replayer::other_levels(const TexUse& u, con
     return MipFeedback{*t, v, slot};
 }
 
-VkImageView Replayer::mip_feedback_view(const MipFeedback& mip, uint32_t sampler_type) {
-    const uint64_t image = mip.texture.gpu.serial;
-    const TextureView& view = mip.view;
-    const uint64_t levels = (uint64_t(view.base_level) << 32) | view.levels;
-    auto& entry = mip_feedback_views_[mixed(image, levels) % mip_feedback_views_.size()];
-    const TextureView& previous = entry.view;
-    if (entry.image_view.made && entry.image_view.matches(image, sampler_type) &&
-        previous.nvn_format == view.nvn_format && previous.base_level == view.base_level && previous.levels == view.levels &&
-        previous.base_layer == view.base_layer && previous.layers == view.layers && std::ranges::equal(previous.swizzle, view.swizzle)) {
-        if (stats_on_) ++stats_[kMipFeedbackViewsReused];
-        return entry.image_view.made;
-    }
-    const VkImageView handle = sample_view(mip.texture, view, sampler_type, false);
-    if (handle) entry = {{image, handle, sampler_type & PoolEntry::ImageView::kShapeBits}, view};
-    return handle;
-}
-
 namespace {
 // Whether a stencil face changes the stencil: an operation other than KEEP, into bits that are written.
 bool writes_stencil(const StencilFace& face, uint32_t write_mask) {
@@ -1443,7 +1426,7 @@ void Replayer::prepare_textures(const Program& program, std::vector<TexUse>& use
             if (stats_on_) ++stats_[kFeedbackProgramLookupsSkipped];
             if (const auto mip = attachment >= 0 ? other_levels(u, program, uint32_t(attachment)) : std::nullopt) {
                 if (stats_on_) ++stats_[kFeedbackMipLookupsSkipped];
-                if (const VkImageView handle = mip_feedback_view(*mip, u.sampler_type)) {
+                if (const VkImageView handle = sample_view(mip->texture, mip->view, u.sampler_type, false)) {
                     mip->texture.note_gpu_read(presents_seen_ + 1);
                     if (stats_on_) ++stats_[kFeedbackSlotScansSkipped];
                     split_targets_ |= 1u << mip->slot;
