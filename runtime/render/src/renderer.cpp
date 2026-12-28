@@ -1493,7 +1493,7 @@ Texture* Replayer::use(TextureId id, Texture* known) {
                 return nullptr;
             }
         }
-        if (!restore_recovery_image(t) && (!t.dirty || !t.uploadable)) zero_image(t.gpu);
+        if (!restore_recovery_image(t) && (!t.dirty || !t.uploadable)) zero_image(t);
     }
     if (t.dirty) upload(id, t);
     return &t;
@@ -1518,12 +1518,13 @@ Texture* Replayer::use_target(TextureId id, Texture* known) {
 // A new image holds whatever its memory held before (another image's texels: images share MemoryPool blocks), so
 // a target the game reads before drawing all of it (one an effect accumulates into, say) would read that, and
 // differ from run to run. Zeros instead, as fresh guest memory reads. Images with guest texels get theirs by an
-// upload; those that can't be drawn into (compressed formats) are only ever uploaded.
-void Replayer::zero_image(GpuImage& img) {
-    const bool depth = (img.aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
-    const VkFormatFeatureFlags attachment =
-        depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
-    if (!(optimal_features(gpu_, img.format) & attachment) || !(img.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return;
+// upload. A transfer clear works for sampled-only formats too, except native compressed images.
+void Replayer::zero_image(Texture& t) {
+    GpuImage& img = t.gpu;
+    const bool compressed = img.format == t.format.vk && !t.format.decode &&
+                            (t.format.block_width > 1 || t.format.block_height > 1);
+    if (compressed || !(img.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+        !(optimal_features(gpu_, img.format) & VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) return;
     outside_pass();
     barrier(img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const VkImageSubresourceRange range{img.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
@@ -1614,7 +1615,7 @@ void Replayer::upload(TextureId id, Texture& t) {
         static int short_storage = 0;
         note(short_storage, 10, "texture of NVN format 0x%x (%ux%u): its storage is missing or too small",
              t.desc.nvn_format, t.desc.width, t.desc.height);
-        if (t.gpu.layout == VK_IMAGE_LAYOUT_UNDEFINED) zero_image(t.gpu);  // (not what its memory held before)
+        if (t.gpu.layout == VK_IMAGE_LAYOUT_UNDEFINED) zero_image(t);  // (not what its memory held before)
         return;
     }
     if (decode) decode_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();

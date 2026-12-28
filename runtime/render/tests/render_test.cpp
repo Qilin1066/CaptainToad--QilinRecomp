@@ -431,6 +431,14 @@ struct Vertices {
 
 PFN_vkCreateBufferView create_buffer_view;
 uint32_t buffer_views_created = 0;
+PFN_vkCmdClearColorImage clear_color_image;
+uint32_t transfer_clears = 0;
+VKAPI_ATTR void VKAPI_CALL count_transfer_clears(VkCommandBuffer cmd, VkImage image, VkImageLayout layout,
+                                                const VkClearColorValue* color, uint32_t count,
+                                                const VkImageSubresourceRange* ranges) {
+    ++transfer_clears;
+    clear_color_image(cmd, image, layout, color, count, ranges);
+}
 PFN_vkCmdBindPipeline bind_pipeline;
 uint32_t pipelines_bound = 0;
 // Binds of the pipeline that is bound already. (Another one may follow for the same state: a fast link's optimized
@@ -2868,6 +2876,51 @@ int main() {
             finish();
         } else if (signed_packed) {
             std::puts("render_test: RGB10A2I attachment clears unsupported on this device");
+        }
+    }
+
+    // An unbacked sampled-only RGB9_E5 texture still needs a transfer clear before reading it.
+    {
+        constexpr uint32_t rgb9_e5 = 0x40;
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(display.gpu().physical, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, &properties);
+        constexpr auto required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                                  VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        const auto features = properties.optimalTilingFeatures;
+        if ((features & required) == required && !(features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+            constexpr TextureId missing = 0xA010, truncated = 0xA011, output = 0xA012;
+            std::array<std::array<uint8_t, 4>, 8 * 8> pixels{};
+            auto desc = target_desc(kRgba8, 8, 8, false);
+            desc.cpu_visible = true;
+            desc.memory = reinterpret_cast<const uint8_t*>(pixels.data());
+            desc.storage_size = sizeof pixels;
+            desc.stride = 8 * 4;
+            create_texture(output, desc);
+            run({SetRenderTargets{{output}, 0, {}}, SetScissor{whole()}, ClearColor{0, {1, 0, 0, 1}, 0xF}});
+            finish();
+
+            TextureDesc rgb9;
+            rgb9.nvn_format = rgb9_e5;
+            rgb9.width = rgb9.height = 4;
+            rgb9.stride = 4 * 4;
+            create_texture(missing, rgb9);
+            const uint8_t short_data = 0xFF;
+            rgb9.memory = &short_data;
+            rgb9.storage_size = sizeof short_data;
+            create_texture(truncated, rgb9);
+            transfer_clears = 0;
+            clear_color_image = vkCmdClearColorImage;
+            vkCmdClearColorImage = count_transfer_clears;
+            run({CopyTexture{missing, output, 0, 0, {0, 0, 4, 4}, {0, 0, 4, 4}},
+                 CopyTexture{truncated, output, 0, 0, {0, 0, 4, 4}, {4, 0, 4, 4}}});
+            finish();
+            vkCmdClearColorImage = clear_color_image;
+            expect(transfer_clears == 2, "sampled-only images are cleared when backing data is missing or short");
+            expect(std::ranges::all_of(std::span(pixels).first(16), [](const auto& pixel) {
+                       return pixel == std::array<uint8_t, 4>{0, 0, 0, 255};
+                   }), "copying unbacked sampled-only images gives black RGB and opaque alpha");
+            for (TextureId texture : {missing, truncated, output}) destroy_texture(texture);
+            finish();
         }
     }
 

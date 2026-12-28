@@ -867,7 +867,7 @@ private:
     // Recorded by the next flush_barriers(). `discard`: all of the image is overwritten, what it holds needn't be kept.
     void queue_barrier(GpuImage& img, VkImageLayout to, bool vertex = true, bool discard = false);
     void flush_barriers();
-    void zero_image(GpuImage& img);
+    void zero_image(Texture& t);
     void clear_image_ranges(GpuImage& img, std::span<const VkImageSubresourceRange> ranges);  // in transfer-destination layout
     Texture* use(TextureId id);  // made and uploaded: outside a pass only
     Texture* use(TextureId id, Texture* known);  // an already resolved texture, or null if it is missing
