@@ -2835,6 +2835,42 @@ int main() {
         }
     }
 
+    // The guest also has a signed packed 10:10:10:2 target. Its clears must use the integer paths.
+    {
+        constexpr uint32_t rgb10a2i = 0x6a;
+        const auto packed_format = detail::host_format(rgb10a2i);
+        const bool signed_packed = packed_format.vk == VK_FORMAT_A2B10G10R10_SINT_PACK32 &&
+                                   packed_format.numeric == detail::Numeric::sint;
+        expect(signed_packed, "packed RGB10A2I selects signed integer attachment operations");
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(display.gpu().physical, packed_format.vk, &properties);
+        if (signed_packed && (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+            constexpr TextureId target = 0xA009;
+            std::array<uint32_t, 8 * 8> pixels{};
+            auto desc = target_desc(rgb10a2i, 8, 8, false);
+            desc.cpu_visible = true;
+            desc.memory = reinterpret_cast<const uint8_t*>(pixels.data());
+            desc.storage_size = sizeof pixels;
+            desc.stride = 8 * 4;
+            create_texture(target, desc);
+            const auto packed = [](int r, int g, int b, int a) {
+                return (uint32_t(r) & 1023) | (uint32_t(g) & 1023) << 10 |
+                       (uint32_t(b) & 1023) << 20 | (uint32_t(a) & 3) << 30;
+            };
+            run({SetRenderTargets{{target}, 0, {}}, SetScissor{whole()}, ClearColor{0, {-7.75f, 17, -127, 1}, 0xF}});
+            finish();
+            expect(pixels[0] == packed(-7, 17, -127, 1), "packed RGB10A2I clears store signed component bits");
+            run({SetScissor{{0, 0, 4, 8}}, ClearColor{0, {0, -4.25f, 0, 0}, 0x2}});
+            finish();
+            expect(pixels[0] == packed(-7, -4, -127, 1) && pixels[4] == packed(-7, 17, -127, 1),
+                   "masked RGB10A2I clear preserves the other components and the unscissored texels");
+            destroy_texture(target);
+            finish();
+        } else if (signed_packed) {
+            std::puts("render_test: RGB10A2I attachment clears unsupported on this device");
+        }
+    }
+
     // 17. Textures in a CPU-visible pool: what the GPU drew goes back into their memory once the frame is done, in
     //     rows `stride` apart for a pitch texture and tiled for a block-linear one (a byte's GOB address).
     {
