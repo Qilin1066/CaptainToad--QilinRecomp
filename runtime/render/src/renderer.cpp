@@ -93,6 +93,12 @@ void Inbox::compact_work() {
     if (!work_head_) return;
     work_.erase(work_.begin(), work_.begin() + std::ptrdiff_t(work_head_));
     work_head_ = 0;
+    reset_texture_work_index();
+}
+
+void Inbox::reset_texture_work_index() {
+    queued_texture_creates_.clear();
+    indexed_texture_work_ = work_head_;
 }
 
 uint64_t Inbox::take(std::vector<Work>& batch, uint64_t through) {
@@ -101,6 +107,7 @@ uint64_t Inbox::take(std::vector<Work>& batch, uint64_t through) {
     if (through >= queued) {
         compact_work();
         batch.swap(work_);
+        reset_texture_work_index();
         return queued;
     }
     const auto first = work_.begin() + std::ptrdiff_t(work_head_);
@@ -118,10 +125,12 @@ void Inbox::requeue(std::span<Work> items) {
         compact_work();
         work_.insert(work_.begin(), std::make_move_iterator(items.begin()), std::make_move_iterator(items.end()));
     }
+    reset_texture_work_index();
 }
 
 void Inbox::disconnect() {
     attached = false;
+    reset_texture_work_index();
     ++attachment_epoch;
     wait_targets.clear();
     // Work already replayed is as done as it gets. Unreplayed work keeps its tickets.
@@ -163,12 +172,21 @@ void forget_texture_backing(TextureDesc& desc) {
 void Inbox::retire_detached_texture_memory(uint64_t address, uint64_t size) {
     if (attached || !size) return;
     if (attachment_epoch) retired_texture_memory_.emplace_back(address, last_address(address, size));
-    // Queued creates can be followed by draws before the later destroy or replacement reaches the GPU.
-    // Invalidate only snapshots already in the queue. A later create can legitimately use the same address.
-    for (size_t i = work_head_; i < work_.size(); ++i)
-        if (auto* create = std::get_if<CreateWork>(&work_[i]);
-            create && texture_memory_overlaps(create->desc, address, size))
-            forget_texture_backing(create->desc);
+    // Index only queued texture snapshots with backing memory. Normal posting and playback need no index.
+    indexed_texture_work_ = std::max(indexed_texture_work_, work_head_);
+    for (; indexed_texture_work_ < work_.size(); ++indexed_texture_work_) {
+        if (const auto* create = std::get_if<CreateWork>(&work_[indexed_texture_work_]);
+            create && create->desc.memory && create->desc.storage_size)
+            queued_texture_creates_.push_back(indexed_texture_work_);
+    }
+    // Invalidate snapshots already in the queue. A later create can legitimately use the same address.
+    std::erase_if(queued_texture_creates_, [&](size_t index) {
+        if (index < work_head_) return true;
+        auto& desc = std::get<CreateWork>(work_[index]).desc;
+        if (!texture_memory_overlaps(desc, address, size)) return false;
+        forget_texture_backing(desc);
+        return true;
+    });
 }
 
 void Inbox::discard_retired_texture_backing() {

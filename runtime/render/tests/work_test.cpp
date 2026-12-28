@@ -834,11 +834,58 @@ void check_detached_texture_ranges() {
     expect(!missing(1), "detached texture ranges", "old reports are consumed at attachment", 0, 1);
     textures().clear();
 }
+
+void check_detached_queued_creates() {
+    using namespace nx::render::detail;
+    Inbox box;
+    constexpr uint64_t memory = 0x10000;
+    TextureDesc desc;
+    desc.memory = reinterpret_cast<const uint8_t*>(memory);
+    desc.storage_size = 256;
+    box.enqueue(CreateWork{1, desc});
+    box.enqueue(DestroyWork{1});
+    box.enqueue(CreateWork{2, desc});
+    box.retire_detached_texture_memory(memory + 256, 8);  // Build the index without touching these images.
+    std::vector<Work> batch;
+    box.take(batch, 1);
+    box.retire_detached_texture_memory(memory, 16);
+    box.requeue(batch);  // A replayed prefix brings back its original descriptor.
+    box.enqueue(CreateWork{3, desc});
+    box.retire_detached_texture_memory(memory + 255, 1);
+    box.reserve_work(4096);  // Work storage may relocate without changing its tickets.
+    box.enqueue(CreateWork{4, desc});  // Reuse the address after the retirement event.
+    batch.clear();
+    const auto last = box.take(batch, UINT64_MAX);
+    const auto cleared = [&](size_t i) {
+        const auto* create = std::get_if<CreateWork>(&batch[i]);
+        return create && !create->desc.memory && create->desc.storage_size == 0;
+    };
+    const bool ordered = last == 5 && batch.size() == 5 && cleared(0) && cleared(2) && cleared(3) &&
+                         std::holds_alternative<DestroyWork>(batch[1]) && std::get<CreateWork>(batch[4]).desc.memory;
+    expect(ordered, "detached queued creates", "retire pending and requeued snapshots, preserving later address reuse", 0, 1);
+    box.enqueue(CreateWork{5, desc});
+    box.retire_detached_texture_memory(memory, 1);
+    batch.clear();
+    const auto drained = box.take(batch, UINT64_MAX);
+    expect(drained == last + 1 && batch.size() == 1 && cleared(0),
+           "detached queued creates", "a full drain resets the pending index", 0, 1);
+
+    box.enqueue(DestroyWork{5});
+    box.enqueue(CreateWork{6, desc});
+    box.retire_detached_texture_memory(memory + 256, 1);
+    box.take(batch, drained + 1);
+    box.reserve_work(8192);  // Drop the consumed prefix, moving the remaining create to index zero.
+    box.retire_detached_texture_memory(memory, 1);
+    batch.clear();
+    expect(box.take(batch, UINT64_MAX) == drained + 2 && batch.size() == 1 && cleared(0),
+           "detached queued creates", "compacting a consumed prefix refreshes the index", 0, 1);
+}
 }  // namespace
 
 int main() {
     check_mailbox_prefixes();
     check_detached_texture_ranges();
+    check_detached_queued_creates();
     if (failures) return 1;
     if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) {
         std::puts("work_test: no Vulkan 1.3 here, skipped");
