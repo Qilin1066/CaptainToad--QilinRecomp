@@ -261,7 +261,8 @@ enum Stat : uint32_t {
     kTextureBindingsReused, kSamplerOverrideReads, kSamplerPoolUses, kMixedBarrierEntriesSkipped,
     kTargetMapLookupsSkipped, kBaseTargetViews, kDepthStencilPlans, kTileProgramLookupsSkipped,
     kViewportsReused, kPolygonPlans, kPaddedVertexUploadsReused, kCompactIndexBytesSaved, kPreviousIndexUploadsReused,
-    kVertexFetchLimitsReused, kInstanceDivisionsSkipped, kVertexSetupsReused, kStatCount
+    kVertexFetchLimitsReused, kInstanceDivisionsSkipped, kVertexSetupsReused,
+    kPassFormatsReused, kEmptyHeldClearsSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -1069,6 +1070,7 @@ private:
         bool lower_left = false, valid = false;
     } viewport_cache_;
     std::array<bool, 9> pass_has_{};  // colour slots 0..7 and depth in the open pass
+    uint32_t pass_format_slots_ = 0;
     std::array<VkFormat, 9> pass_formats_{};
     std::array<uint32_t, 9> pass_nvn_{};  // the targets' NVN formats (the pipeline manifest's)
     bool point_size_told_ = false;     // the log told once: a point draw whose size isn't applied

@@ -728,7 +728,8 @@ void Replayer::log_stats(uint64_t presents) {
         "shader-sets-repeated", "stencil-commands-merged", "texture-bindings-reused", "sampler-override-reads", "sampler-pool-uses",
         "mixed-barrier-entries-skipped", "target-map-lookups-skipped", "base-target-views", "depth-stencil-plans",
         "tile-program-lookups-skipped", "viewports-reused", "polygon-plans", "padded-vertex-uploads-reused", "compact-index-bytes-saved",
-        "previous-index-uploads-reused", "vertex-fetch-limits-reused", "instance-divisions-skipped", "vertex-setups-reused"};
+        "previous-index-uploads-reused", "vertex-fetch-limits-reused", "instance-divisions-skipped", "vertex-setups-reused",
+        "pass-formats-reused", "empty-held-clears-skipped"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -2033,21 +2034,31 @@ bool Replayer::begin_pass() {
     for (size_t k = 0; k < count; ++k) colors[k] = use_slot(k, targets_.colors[k]);
     Texture* depth = use_slot(8, targets_.depth);
     uint32_t width = UINT32_MAX, height = UINT32_MAX;
-    const auto had = std::tuple(pass_has_, pass_formats_, pass_nvn_, pass_samples_);
-    std::array<GpuImage::Held, 9> held{};
+    const auto previous_samples = pass_samples_;
+    uint32_t format_slots = 0;
+    bool formats_changed = false;
+    const auto set_format = [&](size_t slot, VkFormat format, uint32_t nvn) {
+        format_slots |= 1u << slot;
+        pass_has_[slot] = true;
+        if (pass_formats_[slot] == format && pass_nvn_[slot] == nvn) return;
+        pass_formats_[slot] = format;
+        pass_nvn_[slot] = nvn;
+        formats_changed = true;
+    };
+    std::array<std::optional<GpuImage::Held>, 9> held;
+    uint32_t held_slots = 0;
     // A target's clear still to be done, if it is of the view drawn into now (else queue_barrier does it).
     const auto take = [&](size_t k, GpuImage& img, const TargetExtent& at) {
         pass_extents_[k] = {at.width, at.height};
         if (!img.held.aspects || img.held.view != at.view) return false;
-        held[k] = std::exchange(img.held, {});
+        held[k].emplace(std::exchange(img.held, {}));
+        held_slots |= 1u << k;
         return true;
     };
     pass_used_ = 0;
     pass_clears_ = false;
     pass_has_ = {};
     pass_write_pending_ = pass_base_readback_ = 0;
-    pass_formats_ = {};
-    pass_nvn_ = {};
     pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
     pass_volume_ = false;
     pass_local_ = kNoSlot;
@@ -2095,9 +2106,7 @@ bool Replayer::begin_pass() {
         ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         width = std::min(width, at.width), height = std::min(height, at.height);
         pass_used_ = static_cast<uint32_t>(k + 1);
-        pass_has_[k] = true;
-        pass_formats_[k] = at.format;
-        pass_nvn_[k] = at.nvn_format;
+        set_format(k, at.format, at.nvn_format);
         pass_samples_ = t->gpu.samples;
         pass_volume_ |= t->gpu.type == VK_IMAGE_TYPE_3D;
     }
@@ -2122,14 +2131,13 @@ bool Replayer::begin_pass() {
         pass_stencil_ = pass_depth_;
         pass_depth_aspect_ = depth->gpu.aspect;
         width = std::min(width, dat.width), height = std::min(height, dat.height);
-        pass_has_[8] = true;
-        pass_formats_[8] = depth->gpu.format;
-        pass_nvn_[8] = depth->desc.nvn_format;
+        set_format(8, depth->gpu.format, depth->desc.nvn_format);
         pass_samples_ = depth->gpu.samples;
     }
-    for (size_t k = 0; k < held.size(); ++k) {
-        const GpuImage::Held& h = held[k];
-        if (!h.aspects) continue;
+    if (stats_on_) stats_[kEmptyHeldClearsSkipped] += held.size() - std::popcount(held_slots);
+    for (uint32_t remaining = held_slots; remaining; remaining &= remaining - 1) {
+        const auto k = size_t(std::countr_zero(remaining));
+        const GpuImage::Held& h = *held[k];
         if (width != h.extent.width || height != h.extent.height) {  // (a smaller target beside it: this pass covers less)
             Texture& t = k == 8 ? *depth : *colors[k];
             t.gpu.held = h;
@@ -2158,12 +2166,21 @@ bool Replayer::begin_pass() {
         img.early = pass_key;
     }
     // (The barriers go with start_pass()'s, in one command: every one of them is a stop of the GPU.)
-    if (had != std::tuple(pass_has_, pass_formats_, pass_nvn_, pass_samples_)) {
+    const uint32_t removed = pass_format_slots_ & ~format_slots;
+    for (uint32_t remaining = removed; remaining; remaining &= remaining - 1) {
+        const auto k = size_t(std::countr_zero(remaining));
+        pass_formats_[k] = VK_FORMAT_UNDEFINED;
+        pass_nvn_[k] = 0;
+    }
+    if (formats_changed || format_slots != pass_format_slots_ || previous_samples != pass_samples_) {
         uint64_t h = uint64_t(pass_samples_);
         for (size_t k = 0; k < pass_has_.size(); ++k)
             h = mixed(h, pass_has_[k] ? uint64_t(pass_formats_[k]) << 32 | pass_nvn_[k] : ~uint64_t{0});
         key_part(kPartTargets, h);
+    } else if (stats_on_) {
+        ++stats_[kPassFormatsReused];
     }
+    pass_format_slots_ = format_slots;
     if (!pass_used_ && !pass_has_[8]) return false;
     pass_area_ = {{0, 0}, {width, height}};
     pass_open_ = true;
