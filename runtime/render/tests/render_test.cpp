@@ -3311,6 +3311,60 @@ int main() {
     }
     detach();
 
+    // The same uniform binding can name shader constants or one of the generated banks.
+    attach(display);
+    {
+        static const nx::gpu::UniformBuffer sources[] = {{0, 22, 1, 0}, {0, 22, 0, 0}, {0, 22, 2, 0}};
+        static const nx::gpu::TextureBinding mixed_set[] = {{0, 23, nx::gpu::kSampler2D, 0, 2, 8, 1, 0}};
+        static const auto shaders = [] {
+            std::array<nx::gpu::ShaderInfo, 3> result;
+            for (size_t k = 0; k < result.size(); ++k) {
+                result[k] = info(nx::gpu::Stage::fragment, kFlatFrag);
+                result[k].uniform_buffers = std::span(&sources[k], 1);
+                result[k].constant_size = k == 0 ? 16 : 0;
+                if (k != 0) result[k].textures = mixed_set;  // expose the generated bank's static descriptor range
+            }
+            return result;
+        }();
+        float constant[]{1, 0, 0, 1};
+        const float green[]{0, 1, 0, 1};
+        auto* const bytes = reinterpret_cast<uint8_t*>(constant);
+        const auto* const green_bytes = reinterpret_cast<const uint8_t*>(green);
+        Vertices bank_quad;
+        bank_quad.quad(-1, -1, 1, 1, 0, 1, 1, 1, 1);
+        for (size_t k = 0; k < shaders.size(); ++k) {
+            const ShaderStage stages[] = {{&flat_vs, nullptr}, {&shaders[k], k == 0 ? bytes : nullptr}};
+            create_program(kFlat + k, stages);
+        }
+        create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
+        static_tint_range = 0;
+        update_descriptors = std::exchange(vkUpdateDescriptorSets, count_descriptor_update);
+        const Draw quad{7, 0, 4, 0, 1};
+        run(with_setup({
+            BindVertexBuffer{0, bank_quad.bytes(), bank_quad.size()},
+            ClearColor{0, {0, 0, 1, 1}, 0xF},
+            SetScissor{{0, 0, kW / 2, kH}}, quad,
+            SetViewport{0, 0, float(kW), float(kH - 1)}, quad,
+            UpdateUniformBuffer{bytes, std::vector<uint8_t>(green_bytes, green_bytes + sizeof green)},
+            SetScissor{{int32_t(kW / 2), 0, kW / 2, kH}}, quad,
+            BindProgram{kFlat + 1}, SetScissor{{8, 8, 8, 8}}, quad,
+            BindProgram{kFlat + 2}, SetScissor{{24, 8, 8, 8}}, quad,
+        }));
+        present(kWindow);
+        pump();
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 4, 4, 255, 0, 0) && is(img, kW / 2 + 4, 4, 0, 255, 0),
+               "shader constants: reusing a copy still sees an inline update on the next draw");
+        expect(is(img, 10, 10, 0, 0, 0) && is(img, 26, 10, 0, 0, 0), "generated uniform banks keep their zero prefixes");
+        vkUpdateDescriptorSets = update_descriptors;
+        expect(static_tint_range == 16, "generated uniform bank: the descriptor covers only the first vector the shader reads");
+        for (size_t k = 0; k < shaders.size(); ++k) destroy_program(kFlat + k);
+        destroy_texture(kWindow);
+        finish();
+    }
+    detach();
+
     // A direct indexed draw can reuse its slice, then must see an inline rewrite
     // at the same address. The earlier draw keeps its original indices.
     attach(display);

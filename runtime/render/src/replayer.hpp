@@ -270,7 +270,8 @@ enum Stat : uint32_t {
     kVertexFetchLimitsReused, kInstanceDivisionsSkipped, kVertexSetupsReused,
     kPassFormatsReused, kEmptyHeldClearsSkipped, kAlphaTestPlans, kDepthBiasPlans, kDepthBiasPlansUsed, kReadySampledViews,
     kSamplerEntryHits, kInactiveDescriptorSlotsSkipped, kDescriptorBindSlotsSkipped,
-    kTextureDescriptorPlansUsed, kTexelPlansReused, kTextureHandleRangesUsed, kUniformTextureHandlesRead, kStatCount
+    kTextureDescriptorPlansUsed, kTexelPlansReused, kTextureHandleRangesUsed, kUniformTextureHandlesRead,
+    kShaderConstantCopiesReused, kGeneratedUniformBytesSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -592,6 +593,12 @@ struct Frame {
     };
     std::array<StorageUniform, 6> storage_uniforms{};
     std::array<Slice, 6> texture_uniforms{};
+    struct ShaderConstants {
+        const uint8_t* memory = nullptr;
+        uint64_t epoch = 0;
+        Slice slice;
+    };
+    std::array<ShaderConstants, 6> shader_constants{};
     // Copies the shaders write (storage buffers, image buffers): back into guest memory once the GPU is done.
     struct WriteBack {
         uint8_t* guest;

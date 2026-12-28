@@ -1505,34 +1505,51 @@ void Replayer::prepare_textures(const Program& program, std::vector<TexUse>& use
 Slice Replayer::uniform_slice(const Program& p, const ShaderStage& st, uint32_t slot, uint32_t reach) {
     const nx::gpu::ShaderInfo& info = *st.info;
     const size_t s = std::min<size_t>(size_t(info.stage), 5);
+    const auto prefix = [reach](uint32_t full) { return (std::clamp(reach, 16u, full) + 15) & ~15u; };
     switch (slot) {
         case 0: {  // the driver's bank: where the storage buffers' addresses would be
             const uint32_t base = p.compute ? 0x310 : 0x110 + 0x100 * uint32_t(info.stage);
             auto& cached = cur_->storage_uniforms[s];
-            if (cached.slice.buffer && cached.base == base) return cached.slice;
-            std::array<uint8_t, 0x800> bank{};
+            std::array<uint8_t, 0x800> bank;
+            const uint32_t size = prefix(uint32_t(bank.size()));
+            if (cached.slice.buffer && cached.base == base && cached.slice.size >= size) return cached.slice;
+            std::fill_n(bank.data(), size, uint8_t{0});
             for (uint32_t n = 0; n < 16; ++n) {
                 const uint32_t at = base + 0x10 * n;
-                if (at + 12 > 0x800) break;
+                if (at + 12 > size) break;
                 const auto addr = uint64_t(reinterpret_cast<uintptr_t>(draw_.storage[s][n].memory));
-                const auto size = uint32_t(draw_.storage[s][n].size);
+                const auto bytes = uint32_t(draw_.storage[s][n].size);
                 std::memcpy(bank.data() + at, &addr, 8);
-                std::memcpy(bank.data() + at + 8, &size, 4);
+                std::memcpy(bank.data() + at + 8, &bytes, 4);
             }
-            const Slice b = card_copy(bank.data(), bank.size(), gpu_.properties.limits.minUniformBufferOffsetAlignment);
+            const Slice b = card_copy(bank.data(), size, gpu_.properties.limits.minUniformBufferOffsetAlignment);
+            if (stats_on_) stats_[kGeneratedUniformBytesSkipped] += bank.size() - size;
             cached = {base, b};
             return b;
         }
-        case 1:  // the program's constant data
-            if (st.code && info.constant_size) return copy_guest(st.code + info.constant_offset, info.constant_size, true);
-            return zeros();
+        case 1: {  // the program's constant data
+            if (!st.code || !info.constant_size) return zeros();
+            const uint8_t* const memory = st.code + info.constant_offset;
+            auto& cached = cur_->shader_constants[s];
+            if (!recorder_ && cached.epoch == copies_epoch_ && cached.memory == memory && cached.slice.size == info.constant_size) {
+                if (stats_on_) ++stats_[kShaderConstantCopiesReused];
+                return cached.slice;
+            }
+            const Slice slice = copy_guest(memory, info.constant_size, true);
+            cached = {memory, copies_epoch_, slice};
+            return slice;
+        }
         case 2: {  // the bound texture handles
             Slice& cached = cur_->texture_uniforms[s];
-            if (cached.buffer) return cached;
-            std::array<uint8_t, 0x200> bank{};
+            std::array<uint8_t, 0x200> bank;
+            const uint32_t size = prefix(uint32_t(bank.size()));
+            if (cached.buffer && cached.size >= size) return cached;
+            std::fill_n(bank.data(), size, uint8_t{0});
+            constexpr uint32_t offset = 8 * sizeof(uint32_t);
             const auto& handles = draw_.textures[s];
-            std::memcpy(bank.data() + 8 * sizeof(uint32_t), handles.data(), handles.size() * sizeof(uint64_t));
-            cached = card_copy(bank.data(), bank.size(), gpu_.properties.limits.minUniformBufferOffsetAlignment);
+            if (size > offset) std::memcpy(bank.data() + offset, handles.data(), std::min<size_t>(size - offset, sizeof handles));
+            cached = card_copy(bank.data(), size, gpu_.properties.limits.minUniformBufferOffsetAlignment);
+            if (stats_on_) stats_[kGeneratedUniformBytesSkipped] += bank.size() - size;
             return cached;
         }
         default: {

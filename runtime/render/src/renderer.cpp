@@ -519,6 +519,7 @@ void Replayer::begin_frame() {
     f.support_last = f.support_next = 0;
     f.storage_uniforms = {};
     f.texture_uniforms = {};
+    f.shader_constants = {};
     cur_ = &f;
     ++recorded_;
     ++copies_epoch_;
@@ -735,7 +736,8 @@ void Replayer::log_stats(uint64_t presents) {
         "previous-index-uploads-reused", "vertex-fetch-limits-reused", "instance-divisions-skipped", "vertex-setups-reused",
         "pass-formats-reused", "empty-held-clears-skipped", "alpha-test-plans", "depth-bias-plans", "depth-bias-plans-used",
         "ready-sampled-views", "sampler-entry-hits", "inactive-descriptor-slots-skipped", "descriptor-bind-slots-skipped",
-        "texture-descriptor-plans-used", "texel-plans-reused", "texture-handle-ranges-used", "uniform-texture-handles-read"};
+        "texture-descriptor-plans-used", "texel-plans-reused", "texture-handle-ranges-used", "uniform-texture-handles-read",
+        "shader-constant-copies-reused", "generated-uniform-bytes-skipped"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
