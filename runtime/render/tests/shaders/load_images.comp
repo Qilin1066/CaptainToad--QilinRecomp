@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 3, binding = 0, rgba8) uniform readonly image2D source_image;
+layout(set = 3, binding = 32, rgba8) uniform readonly imageBuffer source_buffer;
+layout(set = 1, binding = 0, std430) writeonly buffer Result {
+    vec4 from_image;
+    vec4 from_buffer;
+};
+void main() {
+    from_image = imageLoad(source_image, ivec2(0));
+    from_buffer = imageLoad(source_buffer, 0);
+}

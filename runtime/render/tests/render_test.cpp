@@ -330,8 +330,8 @@ const nx::gpu::UniformBuffer kTint[] = {{0, 22, 3, 0}};  // fragment c[3]: 18 * 
 const nx::gpu::TextureBinding kTex[] = {{2, 256, nx::gpu::kSampler2D, 0, 0xFFFFFFFFu, 8, 1, 0}};  // bound (-1): c[2]
 const nx::gpu::TextureBinding kCubeTex[] = {{2, 256, nx::gpu::kSamplerCube, 0, 0xFFFFFFFFu, 8, 1, 0}};
 const nx::gpu::StorageBuffer kColour[] = {{1, 0, 0, 0, 0x310, 0}};  // compute storage binding 0: c[0] 0x310
-const nx::gpu::TextureBinding kImg[] = {{3, 0, nx::gpu::kSampler2D, 0, 2, 8, 1, 0}};
-const nx::gpu::TextureBinding kTexelImage[] = {{3, 32, nx::gpu::kSamplerBuffer, 0, 2, 8, 1, 1u << 10}};
+const nx::gpu::TextureBinding kImg[] = {{3, 0, nx::gpu::kSampler2D, 0, 2, 8, 1, nx::gpu::kImageStore}};
+const nx::gpu::TextureBinding kTexelImage[] = {{3, 32, nx::gpu::kSamplerBuffer, 0, 2, 8, 1, nx::gpu::kImageStore}};
 const nx::gpu::TextureBinding kTexelTexture[] = {{2, 384, nx::gpu::kSamplerBuffer, 0, 2, 8, 1, 0}};
 const nx::gpu::StorageBuffer kWritten[] = {{1, 0, 0, 0, 0x310, 1}};  // flags bit 0: the shader writes it
 
@@ -2372,6 +2372,69 @@ int main() {
            "the restored snapshot preserves different array layers and mip colours");
     for (TextureId snapshot_id : {stable, changed, snapshots_array, snapshots_depth, kWindow}) destroy_texture(snapshot_id);
     finish();
+    detach();
+    // Storage descriptors may be read-only. Guest writes after the reads have been recorded
+    // must survive, since the dispatch only writes its output SSBO.
+    attach(display);
+    {
+        constexpr TextureId read_image = 0xA854, read_texels = 0xA855;
+        constexpr ProgramId load_images = 0xA854;
+        std::array<uint8_t, 8 * 8 * 4> image_memory{};
+        std::array<uint8_t, 4> buffer_memory{255, 0, 0, 255};
+        auto image_desc = target_desc(kRgba8, 8, 8, false);
+        image_desc.memory = image_memory.data();
+        image_desc.storage_size = image_memory.size();
+        image_desc.stride = 32;
+        image_desc.cpu_visible = true;
+        TextureDesc buffer_desc;
+        buffer_desc.nvn_format = kRgba8;
+        buffer_desc.dim = Dim::Buffer;
+        buffer_desc.width = 1;
+        buffer_desc.memory = buffer_memory.data();
+        buffer_desc.storage_size = buffer_memory.size();
+        create_texture(read_image, image_desc);
+        create_texture(read_texels, buffer_desc);
+        register_texture(7, 6, read_image, {});
+        register_texture(7, 7, read_texels, {});
+        run({SetRenderTargets{{read_image}, 0}, SetScissor{whole()}, ClearColor{0, {0, 1, 0, 1}, 0xF}});
+        finish();
+
+        static const nx::gpu::TextureBinding read_bindings[] = {
+            {3, 0, nx::gpu::kSampler2D, 0, 2, 8, 1, 0},
+            {3, 32, nx::gpu::kSamplerBuffer, 0, 2, 10, 1, 0},
+        };
+        static const nx::gpu::ShaderInfo load_cs = [] {
+            auto i = info(nx::gpu::Stage::compute, kLoadImagesComp);
+            i.local_size = {1, 1, 1};
+            i.images = read_bindings;
+            i.storage_buffers = kWritten;
+            return i;
+        }();
+        const ShaderStage load_stages[] = {{&load_cs, nullptr}};
+        create_program(load_images, load_stages);
+        alignas(16) std::array<float, 8> result{};
+        run({SetRenderTargets{{}, 0}, BindProgram{load_images}, SetTexturePool{7},
+             BindImage{nx::gpu::Stage::compute, 0, 6}, BindImage{nx::gpu::Stage::compute, 1, 7},
+             BindStorageBuffer{nx::gpu::Stage::compute, 0, reinterpret_cast<uint8_t*>(result.data()), sizeof result},
+             Dispatch{1, 1, 1}});
+        pump();
+        image_memory.fill(0x6b);
+        buffer_memory.fill(0x6b);
+        finish();
+        expect(result == std::array<float, 8>{0, 1, 0, 1, 1, 0, 0, 1}, "read-only storage descriptors return both texels");
+        expect(std::ranges::all_of(image_memory, [](uint8_t b) { return b == 0x6b; }), "read-only storage image leaves guest memory alone");
+        expect(std::ranges::all_of(buffer_memory, [](uint8_t b) { return b == 0x6b; }), "read-only storage texel buffer leaves guest memory alone");
+        // A compute dispatch can access an image that is still bound for a later graphics draw.
+        result = {};
+        run({SetRenderTargets{{read_image}, 0}, Dispatch{1, 1, 1}});
+        finish();
+        expect(result[0] == 0 && result[1] == 1 && result[2] == 0 && result[3] == 1,
+               "compute reads the image with a graphics render target binding still set");
+        destroy_program(load_images);
+        destroy_texture(read_image);
+        destroy_texture(read_texels);
+        finish();
+    }
     detach();
     if (failures) {
         std::printf("render_test: %d failed\n", failures);

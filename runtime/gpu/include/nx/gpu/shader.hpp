@@ -67,6 +67,8 @@ struct UniformBuffer {
 struct StorageBuffer {
     uint32_t set, binding, slot, address_bank, address_offset, flags;  // address_offset in bytes; flags bit 0: written
 };
+inline constexpr uint32_t kImageStore = 1u << 10;  // TextureBinding::flags usage bit from the translator
+
 struct TextureBinding {
     uint32_t set, binding;
     uint32_t sampler_type;   // SamplerType

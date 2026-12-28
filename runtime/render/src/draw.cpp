@@ -1093,7 +1093,7 @@ void Replayer::draw_put_off() {
 }
 
 // Textures made, uploaded and in the layout the draw reads them in: outside a pass, so this may end the begun one.
-void Replayer::prepare_textures(std::vector<TexUse>& uses) {
+void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
     if (owed_) [[unlikely]] settle();
     split_ = 0;
     TextureId copied[9]{};  // this draw's targets copied (each once a draw)
@@ -1114,14 +1114,16 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses) {
     };
     for (TexUse& u : uses) {
         if (!u.id || u.buffer) continue;
-        if (is_target(u.id) && u.storage) {  // written and read as a target in one draw: not replayed
+        // A dispatch runs outside graphics rendering. Its graphics target bindings are idle.
+        const bool target = !compute && is_target(u.id);
+        if (target && u.storage) {
             static int feedback = 0;
-            note(feedback, 5, "a draw writes one of its own render targets as an image: a stand-in instead");
+            note(feedback, 5, "a draw binds one of its own render targets as a storage image: a stand-in instead");
             u.id = 0;
             continue;
         }
         // The depth it is tested against and doesn't write (soft particles, water): read in place.
-        if (u.id == targets_.depth && !writes_depth_stencil() &&
+        if (target && u.id == targets_.depth && !writes_depth_stencil() &&
             std::find(targets_.colors.begin(), targets_.colors.end(), u.id) == targets_.colors.end()) {
             if (!pass_open_ || pass_left_ || !pass_depth_read_) end_pass();
             Texture* t = use_target(u.id);
@@ -1134,7 +1136,7 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses) {
                 continue;
             }
         }
-        if (is_target(u.id)) {
+        if (target) {
             end_pass();
             const auto drawing = programs_.find(draw_.program);
             if (const auto view = other_levels(u, drawing == programs_.end() ? nullptr : &drawing->second)) {
@@ -1197,7 +1199,7 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses) {
         }
         u.view_handle = sample_view(*t, u);
         if (u.view_handle) {
-            if (u.storage) {
+            if (u.storage && (u.flags & nx::gpu::kImageStore)) {
                 note_target_write(*t);
                 if (!u.view.base_level) mark_written(u.id, *t);
                 stores_pending_ = true;
@@ -1411,7 +1413,7 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
 }
 
 // A buffer texture (Dim::Buffer: its texels at `memory`, `width` of them) as a view of its copy in the format the
-// pool entry gives (else its own). An image buffer is written back.
+// pool entry gives (else its own). Writes through an image buffer are copied back.
 VkBufferView Replayer::texel_view(const TexUse& u) {
     static int odd = 0;
     const VkBufferView stand_in = u.storage ? dummy_storage_texel_ : dummy_texel_;
@@ -1434,8 +1436,9 @@ VkBufferView Replayer::texel_view(const TexUse& u) {
     size = std::min<uint64_t>(size, uint64_t(gpu_.properties.limits.maxTexelBufferElements) * f.bytes);
     size -= size % f.bytes;
     if (!size) return stand_in;
+    // Storage bindings share writable staging so a read-only binding can alias a writable one.
     const Slice s = copy_guest(d.memory, size, true, u.storage);
-    if (u.storage) write_back(s);
+    if (u.storage && (u.flags & nx::gpu::kImageStore)) write_back(s);
     const std::tuple<uintptr_t, uint64_t, VkFormat> key{reinterpret_cast<uintptr_t>(s.data), size, f.vk};
     auto [view, inserted] = cur_->buffer_views.try_emplace(key, VK_NULL_HANDLE);
     if (!inserted) return view->second;
@@ -1851,7 +1854,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         if (fragment ? gpu_.fragment_stores : gpu_.vertex_stores) continue;
         bool stores = false;
         for (const auto& sb : st.info->storage_buffers) stores = stores || (sb.flags & 1);
-        for (const auto& im : st.info->images) stores = stores || (im.flags & (1u << 10));
+        for (const auto& im : st.info->images) stores = stores || (im.flags & nx::gpu::kImageStore);
         if (stores) {
             note(skipped, 10, "a draw whose shaders store to memory, on a device that can't outside compute: skipped");
             return (++stats_[kUnsupportedStage], "UnsupportedStage");
@@ -1877,7 +1880,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         p = in_place;  // (into the pass that is open, where nothing of what it leaves alone is written)
     } else {
         if ((pass_depth_read_ && writes_depth_stencil()) || (pass_kept_ && (pass_kept_ & used_by_draw()))) end_pass();
-        prepare_textures(uses);
+        prepare_textures(uses, false);
         if (!begin_pass()) return (++stats_[kNoTargets], "NoTargets");
     }
 
@@ -2134,7 +2137,7 @@ void Replayer::dispatch(uint32_t x, uint32_t y, uint32_t z) {
     end_pass();
     auto& uses = resolved_textures_;
     resolve_textures(*p, uses);
-    prepare_textures(uses);
+    prepare_textures(uses, true);
     flush_barriers();
     const VkPipeline pipeline = compute_pipeline(*p);
     if (!pipeline) return;

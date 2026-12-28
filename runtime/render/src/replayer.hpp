@@ -836,7 +836,7 @@ private:
     bool is_target(TextureId id) const;
     bool in_pass(TextureId id) const;  // a target of the open pass, or of the next
     Texture* find_texture(const TexUse& u);
-    void prepare_textures(std::vector<TexUse>& uses);
+    void prepare_textures(std::vector<TexUse>& uses, bool compute);
     void bind_resources(Program& p, VkPipelineBindPoint point, const std::vector<TexUse>& uses, const Slice& support);
     VkDescriptorPool new_pool(uint32_t sets, std::span<const VkDescriptorPoolSize> sizes);
     VkDescriptorSet allocate_set(VkDescriptorSetLayout layout);  // for this frame
