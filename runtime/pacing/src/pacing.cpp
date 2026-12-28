@@ -29,17 +29,22 @@ namespace nx::pacing {
 
 // ---- Rate --------------------------------------------------------------------------------------------------------
 
+namespace {
+constexpr uint64_t kMaxRateProduct = 100'000'000;
+// The products used to find a position within the cycle fit when units * num * den fits.
+constexpr uint64_t kMaxUnitsWithoutOverflow = UINT64_MAX / kMaxRateProduct;
+}  // namespace
+
 Rate reduced(Rate r) {
     if (!r.valid()) return {0, 0};
     // The schedules multiply a remainder below 6 * 10^10 * den (the Stepper's units) by num: num * den up to 10^8
     // keeps that in 64 bits. Every display rate in use is far below it (60000/1001, 143856/1000 is 17982/125).
-    constexpr uint64_t max_product = 100'000'000;
-    if ((r.den == 1 || r.num == 1) && uint64_t(r.num) * r.den <= max_product) return r;
+    if ((r.den == 1 || r.num == 1) && uint64_t(r.num) * r.den <= kMaxRateProduct) return r;
     for (;;) {
         const uint32_t g = std::gcd(r.num, r.den);
         r.num /= g;
         r.den /= g;
-        if (uint64_t(r.num) * r.den <= max_product) return r;
+        if (uint64_t(r.num) * r.den <= kMaxRateProduct) return r;
         r.num = std::max(1u, uint32_t((uint64_t(r.num) + 5) / 10));
         r.den = std::max(1u, uint32_t((uint64_t(r.den) + 5) / 10));
     }
@@ -101,11 +106,13 @@ void Ticker::set_rate(Rate r) {
 
 uint64_t Ticker::first_at_or_after(uint64_t t) const {
     if (t <= origin_) return 0;
-    const uint64_t d = t - origin_, c = cycle();
-    const bool wide_cycle = units_ > UINT64_MAX / rate_.den;
+    const uint64_t d = t - origin_;
+    const bool products_fit = units_ <= kMaxUnitsWithoutOverflow;
+    const bool wide_cycle = !products_fit && units_ > UINT64_MAX / rate_.den;
+    const uint64_t c = wide_cycle ? 0 : units_ * rate_.den;
     const uint64_t whole = wide_cycle ? 0 : bounded_multiply(d / c, rate_.num);
     const uint64_t r = wide_cycle ? d : d % c;
-    if (!wide_cycle && r <= UINT64_MAX / rate_.num) {
+    if (!wide_cycle && (products_fit || r <= UINT64_MAX / rate_.num)) {
         const uint64_t scaled = r * rate_.num;
         return bounded_add(whole, scaled / c + (scaled % c != 0));
     }

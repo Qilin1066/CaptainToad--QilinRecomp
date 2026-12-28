@@ -98,6 +98,12 @@ void test_ticker() {
           "a representable fractional deadline is exact even when a full cycle does not fit");
     wide.advance();
     check(wide.deadline() == UINT64_MAX, "the next unrepresentable fractional deadline saturates");
+    const uint64_t wide_units = UINT64_MAX / 3;
+    const uint64_t sixth = (wide_units / 7) * 12 + (wide_units % 7) * 12 / 7;
+    pc::Ticker wide_inverse(Rate{7, 2}, wide_units);
+    wide_inverse.start(0);
+    check(wide_inverse.skip_to(UINT64_MAX / 2) == 6 && wide_inverse.deadline() == sixth,
+          "the inverse and deadline stay exact when only the products within the cycle exceed the clock range");
     pc::Ticker dense(Rate{2, 1}, 1);
     dense.start(0);
     check(dense.skip_to(UINT64_MAX) == UINT64_MAX && dense.deadline() == UINT64_MAX / 2,
