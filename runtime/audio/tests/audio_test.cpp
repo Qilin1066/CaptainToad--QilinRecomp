@@ -232,6 +232,20 @@ void test_resample() {
     for (size_t k = 3; k < 240; k++) bad += out[k] != src[4 + k - 3];
     CHECK(bad == 0, "1:1 output differs at %d", bad);
 
+    const uint64_t double_step = one * 2;
+    std::vector<float> skipped(4 + out.size() * 2, std::numeric_limits<float>::quiet_NaN());
+    for (size_t k = 0; k < out.size(); ++k) skipped[1 + 2 * k] = float(k);
+    CHECK(dsp::resample(skipped, 0, double_step, out) == 0, "double-rate playback stays on whole source samples");
+    bad = 0;
+    for (size_t k = 0; k < out.size(); ++k) bad += out[k] != float(k);
+    CHECK(bad == 0, "skipped source samples do not affect the selected samples at double rate");
+
+    for (size_t k = 0; k < skipped.size(); ++k) skipped[k] = float(k);
+    const uint64_t half_sample = one / 2;
+    CHECK(dsp::resample(skipped, half_sample, double_step, out) == half_sample &&
+              out[0] == 1.5f && out[239] == 479.5f,
+          "an integer rate change preserves the previous fractional phase");
+
     // A line stays a line at any step (Catmull-Rom reproduces linear signals): 24 kHz to 48 kHz and 44.1 kHz.
     for (const double ratio : {0.5, 44100.0 / 48000.0, 1.7}) {
         const uint64_t step = uint64_t(std::llround(ratio * 4294967296.0));

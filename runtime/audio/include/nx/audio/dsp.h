@@ -211,8 +211,11 @@ constexpr uint64_t resample_need(uint64_t fraction, uint64_t step, uint32_t out_
 // `src` holds kResampleHistory carried samples, then resample_need(...) new ones. Writes `out`; returns the new
 // fraction. The last kResampleHistory samples of `src` are the next frame's history.
 inline uint64_t resample(std::span<const float> src, uint64_t fraction, uint64_t step, std::span<float> out) {
-    if (!fraction && step == uint64_t{1} << 32) {  // the output's own rate and pitch: the samples as they are
-        std::copy_n(src.begin() + 1, out.size(), out.begin());
+    if (!fraction && static_cast<uint32_t>(step) == 0) {
+        // At whole source positions the cubic would select its middle sample.
+        const size_t stride = static_cast<size_t>(step >> 32);
+        if (stride == 1) std::copy_n(src.begin() + 1, out.size(), out.begin());
+        else for (size_t k = 0; k < out.size(); ++k) out[k] = src[1 + k * stride];
         return 0;
     }
     uint64_t pos = fraction;
