@@ -89,14 +89,8 @@ Matrix world_to_image(const SceneCapture& scene, uint32_t width, uint32_t height
     return clip;
 }
 
-}  // namespace
-
-std::optional<Reprojection> scene_reprojection(const SceneCapture& current, const SceneCapture& previous,
-                                               uint32_t width, uint32_t height, bool minus_w) {
-    if (!width || !height || current.view != previous.view) return std::nullopt;
-    const auto image_to_world = inverse(world_to_image(current, width, height, minus_w));
-    if (!image_to_world) return std::nullopt;
-    const Matrix matrix = multiply(world_to_image(previous, width, height, minus_w), *image_to_world);
+std::optional<Reprojection> reproject(const Matrix& previous, const Matrix& image_to_world) {
+    const Matrix matrix = multiply(previous, image_to_world);
     Reprojection result{};
     for (size_t i = 0; i < 4; ++i)
         for (size_t j = 0; j < 4; ++j) {
@@ -107,17 +101,23 @@ std::optional<Reprojection> scene_reprojection(const SceneCapture& current, cons
     return result;
 }
 
+}  // namespace
+
 bool SceneHistory::observe(const SceneCapture& current, uint64_t current_frame, uint32_t depth_width, uint32_t depth_height,
                            bool current_minus_w, std::optional<Reprojection>& motion) {
     motion.reset();
     if (frame == current_frame) return false;
-    if (frame != 0 && frame + 1 == current_frame && width == depth_width && height == depth_height &&
-        minus_w == current_minus_w && scene.color == current.color && scene.depth == current.depth &&
+    const auto image_to_world = depth_width && depth_height
+                                    ? inverse(world_to_image(current, depth_width, depth_height, current_minus_w))
+                                    : std::nullopt;
+    if (image_to_world && frame != 0 && frame + 1 == current_frame && width == depth_width && height == depth_height &&
+        scene.view == current.view && minus_w == current_minus_w && scene.color == current.color && scene.depth == current.depth &&
         scene.output_width == current.output_width && scene.output_height == current.output_height &&
         std::abs(scene.fov_y - current.fov_y) <= 0.04f) {
-        motion = scene_reprojection(current, scene, width, height, minus_w);
+        motion = reproject(world_to_image(scene, width, height, minus_w), *image_to_world);
     }
-    *this = {current, current_frame, depth_width, depth_height, current_minus_w};
+    // Keep the frame number for duplicate captures even if its projection cannot seed the next frame's motion.
+    *this = {current, current_frame, image_to_world ? depth_width : 0, depth_height, current_minus_w};
     return true;
 }
 

@@ -727,28 +727,35 @@ void test_scene_reprojection() {
     current.camera = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     current.projection = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1.02f, -2.02f, 0, 0, -1, 0};
     auto previous = current;
+    const auto reproject = [](const nx::SceneCapture& now, const nx::SceneCapture& before, bool minus_w) {
+        detail::SceneHistory history;
+        std::optional<detail::Reprojection> result;
+        history.observe(before, 1, kW, kH, minus_w, result);
+        history.observe(now, 2, kW, kH, minus_w, result);
+        return result;
+    };
     const auto project = [&](const detail::Reprojection& m, float depth) {
         constexpr float x = kW / 2.0f, y = kH / 2.0f;
         const auto row = [&](int i) { return m[i] * x + m[i + 1] * y + m[i + 2] * depth + m[i + 3]; };
         return std::array{row(0) / row(12) - x, row(4) / row(12) - y};
     };
-    auto motion = detail::scene_reprojection(current, previous, kW, kH, true);
+    auto motion = reproject(current, previous, true);
     expect(motion && std::abs(project(*motion, 0.505f)[0]) < 0.01f &&
                std::abs(project(*motion, 0.505f)[1]) < 0.01f,
            "camera motion: a static camera has zero motion");
     previous.camera[3] = previous.camera[7] = 0.5f;
-    motion = detail::scene_reprojection(current, previous, kW, kH, true);
+    motion = reproject(current, previous, true);
     expect(motion && std::abs(project(*motion, 0.505f)[0] - 8) < 0.01f &&
                std::abs(project(*motion, 0.505f)[1] + 4) < 0.01f,
            "camera motion: the previous view's translation maps to pixels with Y down");
     current.projection[10] = previous.projection[10] = -1.01f;
     current.projection[11] = previous.projection[11] = -1.01f;
-    motion = detail::scene_reprojection(current, previous, kW, kH, false);
+    motion = reproject(current, previous, false);
     expect(motion && std::abs(project(*motion, 0.505f)[0] - 8) < 0.01f,
            "camera motion: NVN's zero-to-one clip depth reprojects the same position");
     auto scaled = current;
     for (float& part : scaled.projection) part *= 1e-20f;
-    motion = detail::scene_reprojection(scaled, scaled, kW, kH, false);
+    motion = reproject(scaled, scaled, false);
     expect(motion && std::abs(project(*motion, 0.505f)[0]) < 0.01f,
            "camera motion: homogeneous scaling does not make a valid projection singular");
 
@@ -764,8 +771,19 @@ void test_scene_reprojection() {
     current.depth = 5;
     expect(history.observe(current, 3, kW, kH, false, motion) && !motion, "replacing the depth texture resets camera history");
     expect(history.observe(current, 5, kW, kH, false, motion) && !motion, "a gap resets camera history");
-    current.projection = {};
-    expect(!detail::scene_reprojection(current, previous, kW, kH, true),
+
+    auto collapsed = current;
+    collapsed.projection[0] = 0;
+    expect(history.observe(collapsed, 6, kW, kH, false, motion) && !motion,
+           "camera history cannot use a current projection that collapses the horizontal axis");
+    expect(history.observe(current, 7, kW, kH, false, motion) && !motion,
+           "camera history resets when the previous projection collapsed an axis");
+    expect(history.observe(current, 8, kW, kH, false, motion) && motion,
+           "camera history rebuilds after two consecutive usable projections");
+
+    auto missing = current;
+    missing.projection = {};
+    expect(!reproject(missing, current, true),
            "camera motion: missing projection cannot use history");
 }
 
