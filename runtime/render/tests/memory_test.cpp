@@ -136,6 +136,15 @@ void test_upload_trim() {
 
 // The frame's copies of guest memory against a plain list of them: what is found, what an update takes away.
 void test_guest_copies() {
+    GuestPages pages;
+    pages.mark(0x1fff, 2);
+    expect(pages.may_touch(0x1000, 1) && pages.may_touch(0x2000, 1), "guest pages: a split write marks both pages");
+    expect(!pages.may_touch(0x3000, 4096) && !pages.may_touch(0x2000, 0), "guest pages: unrelated and empty ranges are rejected");
+    pages.mark(UINTPTR_MAX - 1, 4);
+    expect(pages.may_touch(0x3000, 1), "guest pages: a wrapped range cannot hide a pending write");
+    pages.clear();
+    expect(!pages.may_touch(0x2000, 1), "guest pages: frame retirement clears membership");
+
     std::mt19937 rng(11);
     std::vector<uint8_t> guest(1 << 20), upload(1);
     GuestCopies copies;

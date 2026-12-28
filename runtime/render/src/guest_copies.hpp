@@ -19,6 +19,36 @@ struct Slice {
     const uint8_t* source = nullptr;  // the guest memory copied (copy_guest's)
 };
 
+// A conservative filter shared by guest uploads and deferred shader writes.
+class GuestPages {
+public:
+    void mark(uintptr_t address, uint64_t size) {
+        if (!size) return;
+        if (size - 1 > UINTPTR_MAX - address) return void(pages_.set());
+        const uintptr_t first = address >> kPageBits;
+        const uintptr_t last = (address + size - 1) >> kPageBits;
+        if (last - first >= kPages) return void(pages_.set());
+        for (uintptr_t p = first; p <= last; ++p) pages_.set(p % kPages);
+    }
+
+    bool may_touch(uintptr_t address, uint64_t size) const {
+        if (!size) return false;
+        if (size - 1 > UINTPTR_MAX - address) return pages_.any();
+        const uintptr_t first = address >> kPageBits;
+        const uintptr_t last = (address + size - 1) >> kPageBits;
+        if (last - first >= kPages) return pages_.any();
+        for (uintptr_t p = first; p <= last; ++p)
+            if (pages_.test(p % kPages)) return true;
+        return false;
+    }
+
+    void clear() { pages_.reset(); }
+
+private:
+    static constexpr size_t kPages = 4096, kPageBits = 12;
+    std::bitset<kPages> pages_;
+};
+
 class GuestCopies {
 public:
     // The copy of `size` bytes at `memory`, if the frame has one at least that long (null: none).
@@ -44,14 +74,14 @@ public:
             copies_.push_back(copy);
             slots_[at] = uint32_t(copies_.size());
         }
-        mark(copy);
+        pages_.mark(address(copy.source), copy.size);
         return replaced;
     }
 
     // Guest memory from `lo` to `hi` has changed: copies that overlap it are made again. Whether there was one.
     bool forget(const uint8_t* lo, const uint8_t* hi) {
         const uintptr_t from = address(lo), to = address(hi);
-        if (from >= to || !may_touch(from, to)) return false;
+        if (from >= to || !pages_.may_touch(from, to - from)) return false;
         // Kept with no size, which nobody finds, until add puts the next copy in its place: the table stays as it is.
         bool any = false;
         for (Slice& c : copies_) {
@@ -73,7 +103,7 @@ public:
             std::fill(slots_.begin(), slots_.end(), 0u);
         }
         copies_.clear();
-        pages_.reset();
+        pages_.clear();
     }
 
     size_t size() const {
@@ -81,7 +111,6 @@ public:
     }
 
 private:
-    static constexpr size_t kPages = 4096, kPageBits = 12;
     static uintptr_t address(const uint8_t* p) { return reinterpret_cast<uintptr_t>(p); }
 
     size_t probe(const uint8_t* memory) const {
@@ -94,25 +123,10 @@ private:
         slots_.assign(std::max<size_t>(slots_.size() * 2, 1024), 0);
         for (size_t k = 0; k < copies_.size(); ++k) slots_[probe(copies_[k].source)] = uint32_t(k + 1);
     }
-    // The 4 KiB pages copied from (by number, folded): most updates touch none of them, and look at no copy then.
-    void mark(const Slice& c) {
-        if (!c.size) return;
-        const uintptr_t first = address(c.source) >> kPageBits, last = (address(c.source) + c.size - 1) >> kPageBits;
-        if (last - first >= kPages) return void(pages_.set());
-        for (uintptr_t p = first; p <= last; ++p) pages_.set(p % kPages);
-    }
-    bool may_touch(uintptr_t from, uintptr_t to) const {
-        const uintptr_t first = from >> kPageBits, last = (to - 1) >> kPageBits;
-        if (last - first >= kPages) return !copies_.empty();
-        for (uintptr_t p = first; p <= last; ++p)
-            if (pages_.test(p % kPages)) return true;
-        return false;
-    }
-
     std::vector<Slice> copies_;
     std::vector<uint32_t> slots_;  // 1 + the copy's place, 0: free; a power of two of them
     std::vector<uint32_t> touched_;
-    std::bitset<kPages> pages_;
+    GuestPages pages_;
 };
 
 }  // namespace nx::render::detail

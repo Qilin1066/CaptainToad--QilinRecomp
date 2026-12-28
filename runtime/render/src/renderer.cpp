@@ -337,7 +337,7 @@ Replayer::~Replayer() {
         // Nothing more comes of what the GPU was doing: what it held is given back as if it were done, without its results.
         vkDeviceWaitIdle(gpu_.device);
         for (Frame& f : frames_) {
-            f.write_backs.clear(), f.target_backs.clear(), f.readback.clear();
+            f.clear_write_backs(), f.target_backs.clear(), f.readback.clear();
             memory_->destroy(f.camera_motion_probe);
             reap(f);
         }
@@ -642,7 +642,7 @@ void Replayer::reap(Frame& f) {
     if (f.camera_motion_probe) report_camera_motion(f);
     // What the shaders wrote, into guest memory before anyone waiting on the frame goes on (in recorded order).
     for (const Frame::WriteBack& w : f.write_backs) std::memcpy(w.guest, w.data, w.size);
-    f.write_backs.clear();
+    f.clear_write_backs();
     pending_buffer_writes_ &= ~(1u << slot);
     for (const Frame::TargetBack& b : f.target_backs) {
         // Destroyed, made again or its memory moved since the copy: that memory may be something else's now.
@@ -739,7 +739,8 @@ void Replayer::log_stats(uint64_t presents) {
         "pass-formats-reused", "empty-held-clears-skipped", "alpha-test-plans", "depth-bias-plans", "depth-bias-plans-used",
         "ready-sampled-views", "sampler-entry-hits", "inactive-descriptor-slots-skipped", "descriptor-bind-slots-skipped",
         "texture-descriptor-plans-used", "texel-plans-reused", "texture-handle-ranges-used", "uniform-texture-handles-read",
-        "shader-constant-copies-reused", "generated-uniform-bytes-skipped", "storage-locations-used", "read-only-storage-copies-reused"};
+        "shader-constant-copies-reused", "generated-uniform-bytes-skipped", "storage-locations-used", "read-only-storage-copies-reused",
+        "write-back-index-hits", "pending-write-scans-skipped"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);

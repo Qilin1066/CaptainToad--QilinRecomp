@@ -271,7 +271,8 @@ enum Stat : uint32_t {
     kPassFormatsReused, kEmptyHeldClearsSkipped, kAlphaTestPlans, kDepthBiasPlans, kDepthBiasPlansUsed, kReadySampledViews,
     kSamplerEntryHits, kInactiveDescriptorSlotsSkipped, kDescriptorBindSlotsSkipped,
     kTextureDescriptorPlansUsed, kTexelPlansReused, kTextureHandleRangesUsed, kUniformTextureHandlesRead,
-    kShaderConstantCopiesReused, kGeneratedUniformBytesSkipped, kStorageLocationsUsed, kReadOnlyStorageCopiesReused, kStatCount
+    kShaderConstantCopiesReused, kGeneratedUniformBytesSkipped, kStorageLocationsUsed, kReadOnlyStorageCopiesReused,
+    kWriteBackIndexHits, kPendingWriteScansSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -614,6 +615,14 @@ struct Frame {
         uint64_t size;
     };
     std::vector<WriteBack> write_backs;
+    std::unordered_map<const uint8_t*, size_t> write_back_indices;
+    GuestPages write_back_pages;
+    void clear_write_backs() {
+        if (write_backs.empty()) return;
+        write_backs.clear();
+        write_back_indices.clear();
+        write_back_pages.clear();
+    }
     // CPU-visible textures the GPU wrote in this frame (TextureDesc::cpu_visible), and their level 0 copied out at
     // its end: into guest memory once the GPU is done, tiled again for a block-linear texture.
     std::vector<TextureId> readback;

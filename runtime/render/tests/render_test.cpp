@@ -2084,6 +2084,23 @@ int main() {
     expect(swapped[0] == 0 && swapped[1] == 0.5f && swapped[2] == 1 && swapped[3] == 1,
            "write-back: the storage buffer in memory");
     expect(swapped[4] == 7, "write-back: bytes outside the storage descriptor stay untouched");
+    {
+        std::array<std::array<float, 4>, 10> storage_colours;
+        storage_colours.fill({1, 0.5f, 0, 1});
+        std::vector<Command> writes{BindProgram{kSwap}};
+        const auto append_swap = [&](auto& colour) {
+            writes.emplace_back(BindStorageBuffer{nx::gpu::Stage::compute, 0, reinterpret_cast<uint8_t*>(colour.data()), sizeof colour});
+            writes.emplace_back(Dispatch{1, 1, 1});
+        };
+        for (auto& colour : storage_colours) append_swap(colour);
+        append_swap(storage_colours.front());  // revisit an earlier upload after the index has been built
+        writes.emplace_back(BindStorageBuffer{nx::gpu::Stage::compute, 0, reinterpret_cast<uint8_t*>(swapped), sizeof swapped});
+        run(writes);
+        finish();
+        expect(storage_colours.front() == std::array{1.0f, 0.5f, 0.0f, 1.0f} && std::ranges::all_of(
+                   std::span(storage_colours).subspan(1), [](const auto& c) { return c == std::array{0.0f, 0.5f, 1.0f, 1.0f}; }),
+               "write-back: revisiting the first of many uploads retains its final shader value");
+    }
     create_program(kFlat, flat);
     run({
         SetRenderTargets{{kWindow}, 0, {}},

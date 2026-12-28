@@ -671,9 +671,15 @@ Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size, bool ours, bool
     }
     // What shaders of an earlier frame wrote there comes into guest memory only once the GPU is done with that frame.
     for (uint32_t pending = pending_buffer_writes_; pending; pending &= pending - 1) {
-        const auto& writes = frames_[std::countr_zero(pending)].write_backs;
-        if (std::ranges::any_of(writes, [&](const Frame::WriteBack& w) {
-                return w.guest < memory + size && memory < w.guest + w.size;
+        const Frame& frame = frames_[std::countr_zero(pending)];
+        const auto start = reinterpret_cast<uintptr_t>(memory);
+        if (!frame.write_back_pages.may_touch(start, size)) {
+            if (stats_on_) stats_[kPendingWriteScansSkipped] += frame.write_backs.size();
+            continue;
+        }
+        if (std::ranges::any_of(frame.write_backs, [&](const Frame::WriteBack& w) {
+                const auto at = reinterpret_cast<uintptr_t>(w.guest);
+                return at <= start ? start - at < w.size : at - start < size;
             })) {
             wait_all();
             break;
@@ -694,11 +700,30 @@ Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size, bool ours, bool
 }
 
 void Replayer::write_back(const Slice& copy) {
-    if (!copy.source || !copy.data) return;
+    if (!copy.source || !copy.data || !copy.size) return;
     stores_pending_ = true;
-    for (Frame::WriteBack& w : cur_->write_backs)
-        if (w.data == copy.data) return void(w.size = std::max(w.size, uint64_t(copy.size)));
-    cur_->write_backs.push_back({const_cast<uint8_t*>(copy.source), copy.data, copy.size});  // (guest memory)
+    auto& frame = *cur_;
+    auto& writes = frame.write_backs;
+    auto& indices = frame.write_back_indices;
+    const auto extend = [&](Frame::WriteBack& w) {
+        if (copy.size <= w.size) return;
+        w.size = copy.size;
+        frame.write_back_pages.mark(reinterpret_cast<uintptr_t>(w.guest), w.size);
+    };
+    if (!writes.empty() && writes.back().data == copy.data) return extend(writes.back());
+    if (indices.empty()) {
+        for (auto& w : writes)
+            if (w.data == copy.data) return extend(w);
+        // Keep a linear list for small frames. The index stores positions without changing commit order.
+        if (writes.size() == 8)
+            for (size_t i = 0; i < writes.size(); ++i) indices.emplace(writes[i].data, i);
+    } else if (const auto it = indices.find(copy.data); it != indices.end()) {
+        if (stats_on_) ++stats_[kWriteBackIndexHits];
+        return extend(writes[it->second]);
+    }
+    if (!indices.empty()) indices.emplace(copy.data, writes.size());
+    writes.push_back({const_cast<uint8_t*>(copy.source), copy.data, copy.size});
+    frame.write_back_pages.mark(reinterpret_cast<uintptr_t>(copy.source), copy.size);
 }
 
 Slice Replayer::zeros() const { return {dummy_buffer_.buffer, 0, 0x10000, nullptr, nullptr}; }
