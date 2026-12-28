@@ -2566,6 +2566,96 @@ int main() {
     }
     detach();
 
+    // An array snapshot keeps independent layers even across word boundaries.
+    // One layer is busy at capture, and another is overwritten after capture.
+    attach(display);
+    {
+        constexpr TextureId recovery_array = 0xA874, large_recovery_array = 0xA875;
+        auto layers_desc = target_desc(kRgba8, 16, 16, false);
+        layers_desc.dim = Dim::D2Array;
+        layers_desc.depth = 70;
+        layers_desc.levels = 2;
+        create_texture(recovery_array, layers_desc);
+        create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
+        const CopyTexture saved_layer{recovery_array, kWindow, 1, 0, {0, 0, 8, 8}, {0, 0, 8, 8}, 63, 1};
+        const CopyTexture rewritten_layer{recovery_array, kWindow, 1, 0, {0, 0, 8, 8}, {8, 0, 8, 8}, 64, 1};
+        const CopyTexture busy_layer{recovery_array, kWindow, 1, 0, {0, 0, 8, 8}, {16, 0, 8, 8}, 65, 1};
+        const CopyTexture untouched_layer{recovery_array, kWindow, 1, 0, {0, 0, 8, 8}, {24, 0, 8, 8}, 66, 1};
+        const CopyTexture copied_layer{recovery_array, kWindow, 1, 0, {0, 0, 8, 8}, {32, 0, 8, 8}, 67, 1};
+        const CopyTexture storage_layer{recovery_array, kWindow, 1, 0, {0, 0, 8, 8}, {40, 0, 8, 8}, 68, 1};
+        const CopyTexture large_layer_fit{large_recovery_array, kWindow, 0, 0, {0, 0, 8, 8}, {48, 0, 8, 8}};
+        const CopyTexture large_layer_missing{large_recovery_array, kWindow, 0, 0, {0, 0, 8, 8}, {56, 0, 8, 8}, 1, 1};
+        const ClearTexture busy_layer_clear{recovery_array, 1, 65, 1, {0, 0, 8, 8}, 0, {one_bits, 0, one_bits, one_bits}};
+        run({ClearTexture{recovery_array, 1, 63, 1, {0, 0, 8, 8}, 0, {0, one_bits, 0, one_bits}},
+             ClearTexture{recovery_array, 1, 64, 1, {0, 0, 8, 8}, 0, {one_bits, 0, 0, one_bits}},
+             busy_layer_clear, ClearTexture{recovery_array, 1, 66, 3, {0, 0, 8, 8}, 0, {0, 0, one_bits, one_bits}},
+             saved_layer});
+        for (int frame = 0; frame < 29; ++frame) present(kWindow);
+        run({busy_layer_clear});
+        const auto array_fence_status = std::exchange(vkGetFenceStatus, hold_recovery_fence);
+        present(kWindow);
+        pump();
+        SetRenderTargets rewrite_array_layer{{recovery_array}, 0, {}};
+        rewrite_array_layer.views[0] = {1, 64, 0};
+        create_program(kFill, fill);
+        TextureView storage_slice;
+        storage_slice.base_level = 1;
+        storage_slice.base_layer = 68;
+        register_texture(9, 0, recovery_array, storage_slice);
+        run({rewrite_array_layer, SetScissor{whole()}, ClearColor{0, {1, 1, 0, 1}, 0xF},
+             CopyTexture{recovery_array, recovery_array, 1, 1, {0, 0, 8, 8}, {0, 0, 8, 8}, 63, 1, 67, 1},
+             BindProgram{kFill}, SetTexturePool{9}, BindImage{nx::gpu::Stage::compute, 0, 0},
+             BindStorageBuffer{nx::gpu::Stage::compute, 0, reinterpret_cast<uint8_t*>(tint), sizeof tint}, Dispatch{1, 1, 1}});
+        pump();
+        vkGetFenceStatus = array_fence_status;
+        finish();
+
+        // The pair of 3 MiB layers exceeds the 4 MiB texture budget. Keep
+        // the first one, and use the last read to give it this checkpoint.
+        auto large_array_desc = target_desc(kRgba8, 1024, 768, false);
+        large_array_desc.dim = Dim::D2Array;
+        large_array_desc.depth = 2;
+        create_texture(large_recovery_array, large_array_desc);
+        run({ClearTexture{large_recovery_array, 0, 0, 2, {0, 0, 1024, 768}, 0, {one_bits, one_bits, 0, one_bits}}});
+        for (int frame = 0; frame < 29; ++frame) present(kWindow);
+        run({large_layer_fit});
+        present(kWindow);
+        finish();
+        present(kWindow);
+        const bool array_was_throwing = qilin::host::throw_lost(true);
+        qilin::host::lose_next_submit(VK_ERROR_DEVICE_LOST);
+        bool array_lost = false;
+        try {
+            pump();
+        } catch (const qilin::host::DeviceLost& error) {
+            array_lost = error.result == VK_ERROR_DEVICE_LOST;
+        }
+        qilin::host::throw_lost(array_was_throwing);
+        expect(array_lost, "partial array snapshots: the device was lost");
+        detach(true);
+        display.renew_device();
+        attach(display);
+        run({saved_layer, rewritten_layer, busy_layer, untouched_layer, copied_layer, storage_layer,
+             large_layer_fit, large_layer_missing});
+        present(kWindow);
+        finish();
+        const auto array_recovery = display.read_back();
+        expect(is(array_recovery, 3, 3, 0, 255, 0) && is(array_recovery, 27, 3, 0, 0, 255),
+               "quiet array layers on both sides of a write recover independently");
+        expect(is(array_recovery, 11, 3, 0, 0, 0), "a later attachment write invalidates only its array layer");
+        expect(is(array_recovery, 19, 3, 0, 0, 0), "the layer written on the capture frame is initialized instead");
+        expect(is(array_recovery, 35, 3, 0, 0, 0), "a pending copy snapshot rejects an overwritten destination layer");
+        expect(is(array_recovery, 43, 3, 0, 0, 0), "a storage image view invalidates only its writable layer");
+        expect(is(array_recovery, 51, 3, 255, 255, 0) && is(array_recovery, 59, 3, 0, 0, 0),
+               "the recovery budget admits the array layers that fit");
+        destroy_texture(large_recovery_array);
+        destroy_program(kFill);
+        destroy_texture(recovery_array);
+        destroy_texture(kWindow);
+        finish();
+    }
+    detach();
+
     // Binding a texture as a target with every colour channel masked cannot overwrite it.
     // A guest-written texture remains uploadable, and the pass owes no readback.
     attach(display);

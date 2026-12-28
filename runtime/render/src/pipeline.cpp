@@ -352,6 +352,28 @@ void Replayer::fit_view(Texture& t, const TexUse& u) {
     if (u.storage || (format != t.gpu.format && format != srgb_twin(t.gpu.format))) open_image(t);
 }
 
+std::pair<uint32_t, uint32_t> Replayer::texture_view_layers(const GpuImage& img, const TextureView& view,
+                                                               uint32_t sampler_type) {
+    const VkImageViewType type = view_type(sampler_type);
+    uint32_t base_layer = std::min(view.base_layer, img.layers - 1);
+    uint32_t layers = view.layers ? std::min(view.layers, img.layers - base_layer) : img.layers - base_layer;
+    switch (type) {
+        case VK_IMAGE_VIEW_TYPE_1D:
+        case VK_IMAGE_VIEW_TYPE_2D:
+        case VK_IMAGE_VIEW_TYPE_3D: layers = 1; break;
+        case VK_IMAGE_VIEW_TYPE_CUBE:
+            if (img.layers - base_layer < 6) return {0, 0};
+            layers = 6;
+            break;
+        case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY:
+            layers -= layers % 6;
+            if (!layers) return {0, 0};
+            break;
+        default: break;
+    }
+    return {base_layer, layers};
+}
+
 VkImageView Replayer::sample_view(Texture& t, const TextureView& view, uint32_t sampler_type, bool storage) {
     GpuImage& img = t.gpu;
     if (!img) return VK_NULL_HANDLE;
@@ -385,22 +407,8 @@ VkImageView Replayer::sample_view(Texture& t, const TextureView& view, uint32_t 
     uint32_t base_level = std::min(view.base_level, img.levels - 1);
     uint32_t levels = view.levels ? std::min(view.levels, img.levels - base_level) : img.levels - base_level;
     if (storage) levels = 1;
-    uint32_t base_layer = std::min(view.base_layer, img.layers - 1);
-    uint32_t layers = view.layers ? std::min(view.layers, img.layers - base_layer) : img.layers - base_layer;
-    switch (type) {
-        case VK_IMAGE_VIEW_TYPE_1D:
-        case VK_IMAGE_VIEW_TYPE_2D:
-        case VK_IMAGE_VIEW_TYPE_3D: layers = 1; break;
-        case VK_IMAGE_VIEW_TYPE_CUBE:
-            if (img.layers - base_layer < 6) return VK_NULL_HANDLE;
-            layers = 6;
-            break;
-        case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY:
-            layers -= layers % 6;
-            if (!layers) return VK_NULL_HANDLE;
-            break;
-        default: break;
-    }
+    const auto [base_layer, layers] = texture_view_layers(img, view, sampler_type);
+    if (!layers) return VK_NULL_HANDLE;
     VkComponentMapping comps{};
     if (!storage) {
         comps = {nvn_swizzle(view.swizzle[0], VK_COMPONENT_SWIZZLE_R, vf.swizzle),

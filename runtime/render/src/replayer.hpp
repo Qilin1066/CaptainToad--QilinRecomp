@@ -205,9 +205,14 @@ struct RecoveryShape {
 
 struct RecoveryImage {
     RecoveryShape shape;
-    uint32_t valid_levels = 0;
-    size_t size = 0;  // bytes held in the mip payloads
-    std::vector<std::vector<uint8_t>> mips;
+    size_t size = 0;  // bytes held in the subresource payloads
+    std::vector<std::vector<uint8_t>> payloads;  // mip * shape.layers + layer, packed colour or depth then stencil
+};
+
+struct RecoveryRange {
+    std::array<VkBufferImageCopy, 2> planes;
+    std::array<size_t, 2> bytes_per_layer;
+    uint32_t plane_count = 0;
 };
 
 struct Texture {
@@ -222,7 +227,7 @@ struct Texture {
     bool readback_complete = false;  // the base image has a completed GPU copy in guest memory
     RecoveryImage recovery;
     uint64_t recovery_write_present = 0, recovery_read_present = 0;
-    std::vector<uint64_t> recovery_level_writes;  // allocated when a GPU write reaches a mip chain
+    std::vector<uint64_t> recovery_writes;  // per subresource, allocated only for images with several
     static constexpr size_t kNoRecoverySlot = ~size_t{0};
     size_t recovery_copy_slot = kNoRecoverySlot;  // the frame holding the pending snapshot
     void note_gpu_read(uint64_t present) {
@@ -519,7 +524,8 @@ struct Frame {
         TextureId id = 0;
         uint64_t made = 0;
         RecoveryShape shape;
-        uint32_t copied_levels = 0, valid_levels = 0;
+        std::vector<RecoveryRange> ranges;
+        std::vector<bool> overwritten;
         size_t size = 0;
         PoolBuffer buffer;
     } recovery_back;
@@ -630,7 +636,8 @@ private:
     void submit_frame(uint64_t ticket);
     void mark_written(TextureId id, Texture& t);  // a CPU-visible texture to copy back at the frame's end
     void copy_back_targets();
-    void note_target_write(Texture& t, uint32_t level);
+    void note_target_write(Texture& t, uint32_t level, uint32_t layer, uint32_t layers);
+    static std::pair<uint32_t, uint32_t> texture_view_layers(const GpuImage& img, const TextureView& view, uint32_t sampler_type);
     void note_attachment_writes(uint32_t mask);
     void copy_recovery_target(TextureId presented);
     void complete_recovery_copy(Frame& f);
@@ -924,7 +931,7 @@ private:
     bool pass_left_ = false;         // begun, and other targets are set since: pass_targets_ are the pass's
     SetRenderTargets pass_targets_;
     uint32_t pass_write_pending_ = 0;  // attachments whose first write has not been recorded
-    std::array<uint32_t, 9> pass_write_levels_{};  // actual mip attached at each slot
+    std::array<uint32_t, 9> pass_write_levels_{}, pass_write_layers_{};  // actual subresource at each slot
     uint32_t pass_base_readback_ = 0;     // CPU-visible colour attachments bound at base mip and layer
     uint32_t pass_kept_ = 0;         // what it leaves alone and so neither loads nor stores (used_ahead()'s bits)
     bool pass_depth_read_ = false;   // its depth target is only read, by the depth test and by shaders

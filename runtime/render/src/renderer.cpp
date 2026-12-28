@@ -365,12 +365,12 @@ Replayer::~Replayer() {
         t.readback_queued = false;
         if (!lost_) t.readback_complete = false, t.recovery = {};
         t.recovery_read_present = t.recovery_write_present = 0;
-        t.recovery_level_writes.clear();
+        t.recovery_writes.clear();
         t.recovery_copy_slot = Texture::kNoRecoverySlot;
         // A completed readback can restore the whole image of a single-level target. Pending writes from the lost device
         // were dropped above, so guest memory still holds the last completed copy.
         const bool restore = t.readback_complete && t.desc.levels == 1 && !t.desc.window;
-        t.drawn = restore || t.recovery.valid_levels;
+        t.drawn = restore || t.recovery.size;
         t.dirty = t.desc.memory && !t.desc.window && (!t.desc.render_target || restore);
         t.image_unsupported = false;
     }
@@ -2001,6 +2001,7 @@ bool Replayer::begin_pass() {
         }
         pass_write_pending_ |= 1u << k;
         pass_write_levels_[k] = at.level;
+        pass_write_layers_[k] = at.layer;
         if (t->desc.window) {
             t->drawn = true;
             if (!at.level && !at.layer) mark_written(targets_.colors[k], *t);
@@ -2029,6 +2030,7 @@ bool Replayer::begin_pass() {
             if (depth->desc.window) depth->drawn = true;
             pass_write_pending_ |= kDepthWritten;
             pass_write_levels_[8] = dat.level;
+            pass_write_layers_[8] = dat.layer;
         }
         pass_depth_ = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
         pass_depth_.imageView = dat.view;
@@ -2500,7 +2502,7 @@ void Replayer::copy(const CopyTexture& c) {
         vkCmdBlitImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     if (s != d) s->note_gpu_read(presents_seen_ + 1);
-    note_target_write(*d, dl);
+    note_target_write(*d, dl, c.dst_z, zn);
     if (dl == 0) mark_written(c.dst, *d);
 }
 
