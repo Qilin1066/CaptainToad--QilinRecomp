@@ -386,7 +386,8 @@ private:
     VkPipeline library_part(int part, const ProgramTemplate& t, const PipelineKey& key);
     VkPipeline make_part(int part, const ProgramTemplate& t, const PipelineKey& key, VkShaderModule vertex, VkShaderModule fragment);
     VkShaderModule fragment_module(const ProgramTemplate& t, const PipelineKey& key);
-    std::string library_id(int part, const ProgramTemplate& t, const PipelineKey& key) const;
+    using LibraryIdBuffer = std::array<char, sizeof(PipelineKey) + 1>;
+    static std::string_view library_id(LibraryIdBuffer& bytes, int part, const ProgramTemplate& t, const PipelineKey& key);
     bool shader_parts_built(const ProgramTemplate& t, const PipelineKey& key);
     // The built pipeline of the program nearest `key` (not `self`'s: that one is the draw's own, finished meanwhile).
     VkPipeline closest(const ProgramTemplate& t, const PipelineKey& key, const GraphicsEntry* self);
@@ -445,8 +446,13 @@ private:
     std::unordered_map<PipelineKey, std::unique_ptr<GraphicsEntry>, KeyBytesHash, KeyBytesEqual> graphics_;
     std::unordered_map<Hash128, std::vector<GraphicsEntry*>, Hash128Hasher> by_program_;  // graphics_ by program
     std::unordered_map<Hash128, std::unique_ptr<ComputeEntry>, Hash128Hasher> compute_;
-    std::unordered_map<std::string, VkPipeline> libraries_;  // by part and the bytes of what it's made from
-    std::unordered_set<std::string> making_;  // the parts being compiled now (built_ says when one is through)
+    struct LibraryIdHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view id) const noexcept { return std::hash<std::string_view>{}(id); }
+    };
+    std::unordered_map<std::string, VkPipeline, LibraryIdHash, std::equal_to<>> libraries_;
+    // Views into the compiling calls' storage, removed before each call returns.
+    std::unordered_set<std::string_view> making_;
     std::vector<std::pair<std::vector<SetBinding>, VkDescriptorSetLayout>> set_layouts_;  // (a few dozen)
     std::vector<std::pair<std::array<VkDescriptorSetLayout, 4>, VkPipelineLayout>> layouts_;
     VkResult layouts_for(ProgramTemplate& t);  // (locks)

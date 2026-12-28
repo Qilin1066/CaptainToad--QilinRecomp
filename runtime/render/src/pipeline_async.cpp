@@ -997,9 +997,15 @@ VkPipeline PipelineStore::build_plain(const ProgramTemplate& t, const PipelineKe
 
 // One of a pipeline's four library parts: 0 vertex input, 1 pre-rasterization shaders, 2 fragment shader, 3 fragment
 // output. Each is made once for what it depends on (the shader parts: the program and little else).
-std::string PipelineStore::library_id(int part, const ProgramTemplate& t, const PipelineKey& key) const {
-    std::string id(1, char(part));
-    auto take = [&](const auto& v) { id.append(reinterpret_cast<const char*>(&v), sizeof v); };
+std::string_view PipelineStore::library_id(LibraryIdBuffer& bytes, int part, const ProgramTemplate& t, const PipelineKey& key) {
+    // A part uses a subset of the key's fields, with the content hash in place of the two program words.
+    static_assert(sizeof t.content == sizeof key.program + sizeof key.program_hi);
+    bytes[0] = char(part);
+    size_t size = 1;
+    const auto take = [&](const auto& v) {
+        std::memcpy(bytes.data() + size, &v, sizeof v);
+        size += sizeof v;
+    };
     switch (part) {
         case 0: take(key.attribs), take(key.binding_rates), take(key.topology_class); break;
         case 1:
@@ -1012,19 +1018,22 @@ std::string PipelineStore::library_id(int part, const ProgramTemplate& t, const 
             take(key.logic_op_enable), take(key.logic_op), take(key.blend);
             break;
     }
-    return id;
+    return {bytes.data(), size};
 }
 
 // The parts with shaders in them (the ones that compile) are built for this key.
 bool PipelineStore::shader_parts_built(const ProgramTemplate& t, const PipelineKey& key) {
-    const std::string pre = library_id(1, t, key), frag = library_id(2, t, key);
+    LibraryIdBuffer bytes;
+    const auto pre = library_id(bytes, 1, t, key);
     std::lock_guard lock(mutex_);
-    auto a = libraries_.find(pre), b = libraries_.find(frag);
-    return a != libraries_.end() && a->second && b != libraries_.end() && b->second;
+    const auto a = libraries_.find(pre);
+    if (a == libraries_.end()) return false;
+    return libraries_.contains(library_id(bytes, 2, t, key));
 }
 
 VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const PipelineKey& key) {
-    const std::string id = library_id(part, t, key);
+    LibraryIdBuffer bytes;
+    const auto id = library_id(bytes, part, t, key);
     {
         // (One that another thread is at: waited for, not compiled twice. If it fails there, tried here.)
         std::unique_lock lock(mutex_);
@@ -1036,7 +1045,7 @@ VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const
     }
     struct Made {
         PipelineStore& s;
-        const std::string& id;
+        std::string_view id;
         ~Made() {
             {
                 std::lock_guard lock(s.mutex_);
@@ -1053,7 +1062,7 @@ VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const
     if (!pl) return VK_NULL_HANDLE;
     libraries_built_.add(ns_since(t0));
     std::lock_guard lock(mutex_);
-    const auto [it, fresh] = libraries_.emplace(id, pl);
+    const auto [it, fresh] = libraries_.try_emplace(std::string(id), pl);
     if (!fresh) vkDestroyPipeline(gpu_.device, pl, nullptr);  // another thread made it meanwhile
     return it->second;
 }
