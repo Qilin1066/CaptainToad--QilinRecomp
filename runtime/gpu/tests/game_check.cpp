@@ -99,7 +99,7 @@ int check_shaders(const fs::path& work) {
             bad++;
             continue;
         }
-        const auto r = translate_shader(*pack, ctrl.data(), code.data());
+        const auto r = translate_shader(*pack, ctrl, code);
         const auto st = status.find(key);
         const bool expected = st != status.end() && (st->second == "ok" || st->second == "ok-retry");
         if (!r) {

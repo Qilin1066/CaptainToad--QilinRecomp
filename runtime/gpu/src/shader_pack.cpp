@@ -814,11 +814,16 @@ const char* to_string(ShaderError e) {
     return "?";
 }
 
-std::expected<const ShaderInfo*, ShaderError> translate_shader(const ShaderPack& pack, const void* control,
-                                                               const void* code) {
-    const uint32_t size = code_block_size(control);
-    if (!size || size > (64u << 20) || !code) return std::unexpected(ShaderError::bad_control);
-    auto shader = pack.find(shader_key({static_cast<const uint8_t*>(code), size}));
+std::expected<const ShaderInfo*, ShaderError> translate_shader(const ShaderPack& pack, std::span<const uint8_t> control,
+                                                               std::span<const uint8_t> code,
+                                                               std::optional<ShaderKey>* key) {
+    if (key) key->reset();
+    if (control.size() < kControlSectionMin) return std::unexpected(ShaderError::bad_control);
+    const uint32_t size = code_block_size(control.data());
+    if (!size || size > (64u << 20) || size > code.size()) return std::unexpected(ShaderError::bad_control);
+    const ShaderKey lookup = shader_key(code.first(size));
+    if (key) *key = lookup;
+    auto shader = pack.find(lookup);
     if (shader && (*shader)->constant_size &&
         ((*shader)->constant_offset > size || (*shader)->constant_size > size - (*shader)->constant_offset))
         return std::unexpected(ShaderError::bad_record);

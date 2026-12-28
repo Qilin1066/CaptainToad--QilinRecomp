@@ -41,11 +41,10 @@ const gpu::ShaderPack* shader_pack() {
 }
 
 // A stage the pack does not have: logged once per key.
-void missing(uint64_t program, const void* control, const uint8_t* code, gpu::ShaderError error) {
+void missing(uint64_t program, const std::optional<gpu::ShaderKey>& lookup, gpu::ShaderError error) {
     static std::mutex lock;
     static std::set<std::string> seen;
-    const size_t size = gpu::code_block_size(control);
-    const std::string key = size ? gpu::to_hex(gpu::shader_key({code, size})) : std::string("(no code size)");
+    const std::string key = lookup ? gpu::to_hex(*lookup) : std::string("(no code key)");
     {
         std::lock_guard lk(lock);
         if (!seen.insert(key).second) return;
@@ -71,16 +70,18 @@ void set_shaders(CPU& c, uint64_t stride) {
     std::vector<render::ShaderStage> stages;
     for (uint32_t k = 0; k < uint32_t(c.x[1]) && c.x[2]; k++) {
         const uint64_t entry = c.x[2] + stride * k;
-        const auto* code = reinterpret_cast<const uint8_t*>(gpu_host(ld<uint64_t>(entry)));
-        [[maybe_unused]] const auto* control = reinterpret_cast<const void*>(ld<uint64_t>(entry + 8));
+        uint64_t available = 0;
+        const auto* code = reinterpret_cast<const uint8_t*>(gpu_host(ld<uint64_t>(entry), &available));
+        [[maybe_unused]] const auto* control = reinterpret_cast<const uint8_t*>(ld<uint64_t>(entry + 8));
         render::ShaderStage stage{nullptr, code};
 #if TOAD_GPU
         if (code && control)
             if (const gpu::ShaderPack* pack = shader_pack()) {
-                if (auto info = gpu::translate_shader(*pack, control, code))
+                std::optional<gpu::ShaderKey> key;
+                if (auto info = gpu::translate_shader(*pack, {control, gpu::kControlSectionMin}, {code, size_t(available)}, &key))
                     stage.info = *info;
                 else
-                    missing(program, control, code, info.error());
+                    missing(program, key, info.error());
             }
 #endif
         stages.push_back(stage);

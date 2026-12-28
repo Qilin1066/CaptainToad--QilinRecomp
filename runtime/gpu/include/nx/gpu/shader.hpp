@@ -29,6 +29,7 @@
 #include <expected>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -218,9 +219,10 @@ private:
 };
 
 // The program NVN was given, as SPIR-V: its key, looked up in the pack. A miss is ShaderError::not_in_pack (a
-// program the installer did not see; log the key, which names it).
-std::expected<const ShaderInfo*, ShaderError> translate_shader(const ShaderPack& pack, const void* control,
-                                                               const void* code);
+// program the installer did not see). When requested, key holds the validated code block's lookup key even on a miss.
+std::expected<const ShaderInfo*, ShaderError> translate_shader(const ShaderPack& pack, std::span<const uint8_t> control,
+                                                               std::span<const uint8_t> code,
+                                                               std::optional<ShaderKey>* key = nullptr);
 
 // The translator's support buffer (std140, set 0 binding 0, shared by all stages), with neutral values: alpha test
 // off, no BGRA targets, render scale 1 everywhere. viewport_inverse / viewport_size and the alpha test word are

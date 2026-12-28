@@ -129,8 +129,10 @@ int main(int argc, char** argv) {
         CHECK(p->size() == 21);
         const auto keys = p->keys();
         CHECK(keys.size() == 21 && std::is_sorted(keys.begin(), keys.end()));
-        auto r = translate_shader(*p, control.data(), code.data());
+        std::optional<ShaderKey> looked_up;
+        auto r = translate_shader(*p, control, code, &looked_up);
         CHECK(r.has_value());
+        CHECK(looked_up == key);
         if (r) {
             const ShaderInfo& i = **r;
             CHECK(i.stage == Stage::fragment && binding_slot(i.stage) == 1);
@@ -144,7 +146,7 @@ int main(int argc, char** argv) {
             CHECK(i.textures[1].handle_word == 10 && (i.textures[1].sampler_type & kSamplerShadow));
             CHECK(i.spirv.size() == 40 && i.spirv[0] == 0x07230203 && i.spirv[39] == 139);
             // The second lookup returns the same record.
-            CHECK(*translate_shader(*p, control.data(), code.data()) == *r);
+            CHECK(*translate_shader(*p, control, code) == *r);
         }
         ShaderKey other{};
         other[0] = 19;
@@ -156,9 +158,13 @@ int main(int argc, char** argv) {
         CHECK(!p->find(missing) && p->find(missing).error() == ShaderError::not_in_pack);
         std::vector<uint8_t> bad = control;
         bad[0] = 0;
-        CHECK(translate_shader(*p, bad.data(), code.data()).error() == ShaderError::bad_control);
+        CHECK(translate_shader(*p, bad, code).error() == ShaderError::bad_control);
+        const auto short_control = std::span(control).first(kControlSectionMin - 1);
+        CHECK(translate_shader(*p, short_control, code).error() == ShaderError::bad_control);
+        const auto short_code = std::span(code).first(code.size() - 1);
+        CHECK(translate_shader(*p, control, short_code, &looked_up).error() == ShaderError::bad_control && !looked_up);
         code[5] ^= 1;  // different code: a different key
-        CHECK(translate_shader(*p, control.data(), code.data()).error() == ShaderError::not_in_pack);
+        CHECK(translate_shader(*p, control, code, &looked_up).error() == ShaderError::not_in_pack && looked_up == shader_key(code));
         code[5] ^= 1;
     }
 
@@ -177,7 +183,7 @@ int main(int argc, char** argv) {
         auto f = ShaderPack::open(path);
         CHECK(f.has_value());
         if (f) {
-            auto r = translate_shader(*f, control.data(), code.data());
+            auto r = translate_shader(*f, control, code);
             CHECK(r && (*r)->spirv.size() == 40);
             ShaderPack moved = std::move(*f);
             CHECK(moved.size() == 21 && moved.find(key).has_value());
@@ -436,7 +442,7 @@ int main(int argc, char** argv) {
         auto invalid = bad_record(word, value);
         CHECK(invalid && invalid->find(key).has_value());
         if (invalid) {
-            auto result = translate_shader(*invalid, control.data(), code.data());
+            auto result = translate_shader(*invalid, control, code);
             CHECK(!result && result.error() == ShaderError::bad_record);
         }
     }

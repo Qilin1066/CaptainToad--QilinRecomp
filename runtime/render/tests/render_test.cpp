@@ -1114,6 +1114,10 @@ int main() {
         };
         create_program(changing, flat);
         expect(is(draw_and_read(), 5, 5, 255, 0, 0), "a repeated draw uses the registered program");
+        const auto announced = pipeline_stats().programs_created;
+        create_program(changing, flat);
+        expect(is(draw_and_read(), 5, 5, 255, 0, 0) && pipeline_stats().programs_created == announced,
+               "registering identical stages again keeps the working program");
         create_program(changing, fill);
         expect(is(draw_and_read(), 5, 5, 0, 0, 255), "replacing a bound program with a compute stage stops it drawing");
         create_program(changing, flat);

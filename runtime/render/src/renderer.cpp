@@ -720,7 +720,8 @@ void Replayer::log_stats(uint64_t presents) {
         "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused", "uniform-sets-reused", "scissor-rects-reused", "pass-keys-skipped", "pass-keys-reused", "read-hints-skipped", "read-hint-lookups-reused", "early-hints-skipped",
         "barrier-entries-skipped", "barrier-merges", "held-clear-lookups-skipped", "attachment-write-lookups-skipped",
         "depth-clear-lookups-skipped", "held-clear-lists-reused", "feedback-slot-scans-skipped", "feedback-mip-lookups-skipped",
-        "program-lookups-reused", "feedback-program-lookups-skipped", "draw-state-checks", "draw-state-checks-in-insertion-order"};
+        "program-lookups-reused", "feedback-program-lookups-skipped", "draw-state-checks", "draw-state-checks-in-insertion-order",
+        "shader-sets-repeated"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -1516,8 +1517,16 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                        ahead_ = {};
                    },
                    [&](const ProgramWork& p) {
-                       if (p.id == last_program_id_) last_program_ = nullptr;
                        auto it = programs_.find(p.id);
+                       // Only reuse a working program. An explicit replacement is also a chance to retry a failed build.
+                       if (!p.stages.empty() && it != programs_.end() && it->second.valid &&
+                           std::ranges::equal(it->second.stages, p.stages, [](const ShaderStage& a, const ShaderStage& b) {
+                               return a.info == b.info && a.code == b.code;
+                           })) {
+                           if (stats_on_) ++stats_[kRepeatedShaderSets];
+                           return;
+                       }
+                       if (p.id == last_program_id_) last_program_ = nullptr;
                        if (it != programs_.end()) {
                            cur_->retired_programs.push_back(std::move(it->second));
                            programs_.erase(it);
