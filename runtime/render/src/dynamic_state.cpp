@@ -38,7 +38,48 @@ void copy_words(DynamicValues& to_values, const DynamicValues& v) {
     std::memcpy(reinterpret_cast<char*>(&to_values) + from, reinterpret_cast<const char*>(&v) + from, to - from);
 }
 // The values' three parts: Vulkan 1.3's states, those of the pipeline's key, the vertex streams'.
-constexpr size_t kKeyPart = offsetof(DynamicValues, color_count), kVertexPart = offsetof(DynamicValues, attribs);
+constexpr size_t kKeyPart = offsetof(DynamicValues, color_count), kScalarPart = offsetof(DynamicValues, logic_enable),
+                 kVertexPart = offsetof(DynamicValues, attribs);
+
+uint32_t apply_blend(VkCommandBuffer cmd, const DynamicValues& current, DynamicValues& last, bool all,
+                     uint64_t* blend_slots_skipped) {
+    const uint32_t count = current.color_count;
+    const uint32_t common = all ? 0 : std::min(count, last.color_count);
+    // The prefix still has valid Vulkan state when the attachment count changes.
+    // Initialize newly exposed slots even if their bytes match an older pass's values.
+    const uint32_t new_slots = (1u << count) - (1u << common);
+    uint32_t enable = new_slots, equation = new_slots, mask = new_slots;
+    if (common && std::memcmp(current.blend, last.blend, common * sizeof(current.blend[0]))) {
+        for (uint32_t k = 0; k < common; ++k) {
+            const DynamicValues::Blend& b = current.blend[k];
+            const DynamicValues::Blend& p = last.blend[k];
+            enable |= uint32_t(b.enable != p.enable) << k;
+            equation |= uint32_t(b.src_rgb != p.src_rgb || b.dst_rgb != p.dst_rgb || b.op_rgb != p.op_rgb ||
+                                 b.src_a != p.src_a || b.dst_a != p.dst_a || b.op_a != p.op_a) << k;
+            mask |= uint32_t(b.mask != p.mask) << k;
+        }
+    }
+    last.color_count = count;
+    uint32_t commands = 0;
+    const auto send = [&](uint32_t slots, auto set, auto value) {
+        if (!slots) return;
+        const auto first = static_cast<uint32_t>(std::countr_zero(slots));
+        const uint32_t length = std::bit_width(slots) - first;
+        std::array<decltype(value(current.blend[0])), 8> values;
+        for (uint32_t k = 0; k < length; ++k) values[k] = value(current.blend[first + k]);
+        set(cmd, first, length, values.data());
+        if (blend_slots_skipped) *blend_slots_skipped += count - length;
+        ++commands;
+    };
+    send(enable, vkCmdSetColorBlendEnableEXT, [](const auto& b) { return b.enable; });
+    send(equation, vkCmdSetColorBlendEquationEXT, [](const auto& b) {
+        return VkColorBlendEquationEXT{VkBlendFactor(b.src_rgb), VkBlendFactor(b.dst_rgb), VkBlendOp(b.op_rgb),
+                                       VkBlendFactor(b.src_a), VkBlendFactor(b.dst_a), VkBlendOp(b.op_a)};
+    });
+    send(mask, vkCmdSetColorWriteMaskEXT, [](const auto& b) { return b.mask; });
+    if (commands) std::memcpy(last.blend, current.blend, count * sizeof(current.blend[0]));
+    return commands;
+}
 
 bool same_vertex_input(const DynamicValues& current, const DynamicValues& last) {
     if (current.attrib_slots != last.attrib_slots || current.bindings != last.bindings ||
@@ -100,7 +141,7 @@ DepthBiasUnits depth_bias_units(float units, uint32_t guest_bits, bool host_floa
 }
 
 uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v, uint64_t key, uint64_t* stencil_merges,
-                              uint64_t* vertex_slots_skipped) {
+                              uint64_t* vertex_slots_skipped, uint64_t* blend_slots_skipped) {
     const bool all = !valid_;
     const DynamicValues& o = last_;
     uint32_t n = 0;
@@ -173,30 +214,8 @@ uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v, uint6
     const bool same_key = key && key == last_key_;
     last_key_ = key;
     if (!all && same_key) return n;
-    if (pipeline_state_ && (all || !same_words<kKeyPart, kVertexPart>(v, o))) {
-        const uint32_t count = std::min(v.color_count, 8u);
-        if (caps_.blend && count) {
-            std::array<VkBool32, 8> enables{};
-            std::array<VkColorBlendEquationEXT, 8> equations{};
-            std::array<VkColorComponentFlags, 8> masks{};
-            const bool count_changed = all || v.color_count != o.color_count;
-            bool enable_changed = count_changed, equation_changed = count_changed, mask_changed = count_changed;
-            for (uint32_t k = 0; k < count; ++k) {
-                const DynamicValues::Blend& b = v.blend[k];
-                const DynamicValues::Blend& p = o.blend[k];
-                enables[k] = b.enable;
-                equations[k] = {VkBlendFactor(b.src_rgb), VkBlendFactor(b.dst_rgb), VkBlendOp(b.op_rgb),
-                                VkBlendFactor(b.src_a),   VkBlendFactor(b.dst_a),   VkBlendOp(b.op_a)};
-                masks[k] = b.mask;
-                enable_changed = enable_changed || b.enable != p.enable;
-                equation_changed = equation_changed || b.src_rgb != p.src_rgb || b.dst_rgb != p.dst_rgb ||
-                                   b.op_rgb != p.op_rgb || b.src_a != p.src_a || b.dst_a != p.dst_a || b.op_a != p.op_a;
-                mask_changed = mask_changed || b.mask != p.mask;
-            }
-            if (enable_changed) ++n, vkCmdSetColorBlendEnableEXT(cmd, 0, count, enables.data());
-            if (equation_changed) ++n, vkCmdSetColorBlendEquationEXT(cmd, 0, count, equations.data());
-            if (mask_changed) ++n, vkCmdSetColorWriteMaskEXT(cmd, 0, count, masks.data());
-        }
+    if (caps_.blend) n += apply_blend(cmd, v, last_, all, blend_slots_skipped);
+    if (pipeline_state_ && (all || !same_words<kScalarPart, kVertexPart>(v, o))) {
         if (caps_.logic) {
             if (changed(v.logic_enable, o.logic_enable)) vkCmdSetLogicOpEnableEXT(cmd, v.logic_enable);
             if (changed(v.logic_op, o.logic_op)) vkCmdSetLogicOpEXT(cmd, VkLogicOp(v.logic_op));
@@ -207,7 +226,7 @@ uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v, uint6
             vkCmdSetAlphaToCoverageEnableEXT(cmd, v.alpha_to_coverage);
         if (caps_.clip && changed(v.negative_one_to_one, o.negative_one_to_one))
             vkCmdSetDepthClipNegativeOneToOneEXT(cmd, v.negative_one_to_one);
-        copy_words<kKeyPart, kVertexPart>(last_, v);
+        copy_words<kScalarPart, kVertexPart>(last_, v);
     }
     if (!caps_.vertex_input) {
         valid_ = true;

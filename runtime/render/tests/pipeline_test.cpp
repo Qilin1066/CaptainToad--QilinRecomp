@@ -59,6 +59,14 @@ using Clock = std::chrono::steady_clock;
 int failures = 0;
 PFN_vkCreateGraphicsPipelines create_graphics;
 PFN_vkCreateComputePipelines create_compute;
+PFN_vkCmdSetColorWriteMaskEXT set_color_masks;
+std::vector<std::pair<uint32_t, std::vector<VkColorComponentFlags>>> color_mask_calls;
+
+VKAPI_ATTR void VKAPI_CALL track_color_masks(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+                                           const VkColorComponentFlags* masks) {
+    color_mask_calls.emplace_back(first, std::vector<VkColorComponentFlags>(masks, masks + count));
+    set_color_masks(cmd, first, count, masks);
+}
 std::atomic<bool> compute_build_entered{false}, finish_compute_build{false};
 std::atomic<uint32_t> alpha_dynamic_entries = 0;
 
@@ -477,6 +485,34 @@ struct Offscreen {
             v.attrib_slots = 3;
             expect(dyn.apply(cmd, v, 6) == 1 && dyn.apply(cmd, v, 7) == 0,
                    "dynamic delta: restoring an attribute refreshes the comparison");
+        }
+        if (full && dyn.caps().blend) {
+            color_mask_calls.clear();
+            set_color_masks = std::exchange(vkCmdSetColorWriteMaskEXT, track_color_masks);
+            v.color_count = 4;
+            for (uint32_t slot = 1; slot < v.color_count; ++slot) v.blend[slot] = v.blend[0];
+            expect(dyn.apply(cmd, v) == 3 && color_mask_calls.size() == 1 &&
+                   color_mask_calls.back() == std::pair{1u, std::vector<VkColorComponentFlags>(3, v.blend[0].mask)},
+                   "dynamic blend: growing the target count initializes only the new suffix");
+            color_mask_calls.clear();
+            v.blend[1].mask = 1;
+            v.blend[3].mask = 4;
+            expect(dyn.apply(cmd, v) == 1 && color_mask_calls.size() == 1 &&
+                   color_mask_calls.back() == std::pair{1u, std::vector<VkColorComponentFlags>{1, v.blend[2].mask, 4}},
+                   "dynamic blend: mask changes send one range with the current value for its hole");
+            color_mask_calls.clear();
+            v.blend[2].dst_rgb = VK_BLEND_FACTOR_SRC_ALPHA;
+            expect(dyn.apply(cmd, v) == 1 && color_mask_calls.empty(),
+                   "dynamic blend: an equation change leaves the color masks alone");
+            v.blend[2].enable ^= 1u;
+            expect(dyn.apply(cmd, v) == 1 && color_mask_calls.empty(),
+                   "dynamic blend: an enable change leaves the color masks alone");
+            v.color_count = 0;
+            expect(dyn.apply(cmd, v) == 0, "dynamic blend: a depth-only draw needs no color state");
+            v.color_count = 1;
+            expect(dyn.apply(cmd, v) == 3 && color_mask_calls.size() == 1 && color_mask_calls.back().first == 0,
+                   "dynamic blend: the first color target returns with its state after a depth-only draw");
+            vkCmdSetColorWriteMaskEXT = set_color_masks;
         }
         vkCmdEndRendering(cmd);
         qilin::host::transition(cmd, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,

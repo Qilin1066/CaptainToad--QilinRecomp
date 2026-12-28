@@ -748,7 +748,7 @@ void Replayer::log_stats(uint64_t presents) {
         "held-drain-lookups-skipped", "held-queue-duplicates-skipped", "held-uncleared-slots-skipped", "held-empty-alias-slots-skipped",
         "clear-format-lookups-skipped", "float-clear-colors-copied", "tile-load-slots-skipped", "tile-store-slots-skipped",
         "hidden-load-slots-skipped", "tile-color-plans-reused", "tile-color-plans-skipped", "baked-blend-slots-skipped", "dynamic-attrib-slots-skipped",
-        "dynamic-vertex-compare-slots-skipped"};
+        "dynamic-vertex-compare-slots-skipped", "dynamic-blend-payload-slots-skipped"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
