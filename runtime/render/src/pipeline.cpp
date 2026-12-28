@@ -296,15 +296,26 @@ VkSampler Replayer::sampler(const SamplerDesc& d, float forced) {
         custom.pNext = ci.pNext;
         ci.pNext = &custom;
     }
+    // What the cache evicts may be in this frame's descriptor sets (and those of frames before it): destroyed with
+    // the frame. Grow the retirement list before the cache can drop ownership of that handle.
+    if (cur_ && samplers_.size() == SamplerCache::kLimit) {
+        cur_->retired_samplers.emplace_back();
+        cur_->retired_samplers.pop_back();
+    }
     VkSampler s = VK_NULL_HANDLE;
     with_room([&] { return vkCreateSampler(gpu_.device, &ci, nullptr, &s); }, "vkCreateSampler");
-    if (is_custom) custom_border_samplers_.insert(s);
-    // What the cache evicts may be in this frame's descriptor sets (and those of frames before it): destroyed with
-    // the frame. Without a frame (the first samplers, before any work) there is nothing to evict.
-    if (const VkSampler e = samplers_.add(key, s, dummy_sampler_)) {
+    VkSampler evicted;
+    try {
+        if (is_custom) custom_border_samplers_.insert(s);
+        evicted = samplers_.add(key, s, dummy_sampler_);
+    } catch (...) {
+        destroy_sampler(s);
+        throw;
+    }
+    if (evicted) {
         ++sampler_stamp_;
-        if (cur_) cur_->retired_samplers.push_back(e);
-        else destroy_sampler(e);
+        if (cur_) cur_->retired_samplers.push_back(evicted);
+        else destroy_sampler(evicted);
     }
     return s;
 }
