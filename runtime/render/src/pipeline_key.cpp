@@ -135,10 +135,17 @@ TargetFormats predict_targets(const PipelineDesc& d, const qilin::host::Gpu& g) 
 }
 
 uint32_t written_targets(uint32_t masks, uint32_t outputs) {
-    uint32_t targets = 0;
-    for (uint32_t k = 0; k < 8; ++k)
-        if ((masks >> (4 * k) & 0xF) && (!outputs || (outputs >> (4 * k) & 0xF))) targets |= 1u << k;
-    return targets;
+    const auto any_channel = [](uint32_t nibbles) {
+        nibbles |= nibbles >> 2;
+        return (nibbles | (nibbles >> 1)) & 0x11111111u;
+    };
+    // A mask and an output only have to share a target. Their channel bits can differ.
+    uint32_t targets = any_channel(masks);
+    if (outputs) targets &= any_channel(outputs);
+    // Gather adjacent nibbles into pairs, then pairs into groups of four, then eight.
+    targets = (targets | (targets >> 3)) & 0x03030303u;
+    targets = (targets | (targets >> 6)) & 0x000F000Fu;
+    return (targets | (targets >> 12)) & 0xFFu;
 }
 
 uint32_t attachment_writes(uint32_t masks, uint32_t outputs, uint32_t slots, bool independent_blend) {
@@ -156,31 +163,30 @@ KeyResult make_key(const PipelineDesc& d, const TargetFormats& t, uint64_t progr
     PipelineKey& key = r.key;
     std::memset(static_cast<void*>(&key), 0, sizeof key);
     key.program = program_lo, key.program_hi = program_hi;
-    // Without independentBlend every target takes the first one's blend state and mask (Vulkan's rule).
-    const uint32_t written = g.independent_blend ? written_targets(d.masks, outputs) : 0xFF;
-    int first_target = -1;
-    for (uint32_t k = 0; k < 8; ++k) {
-        if (!(t.slots >> k & 1)) {
-            if (!g.independent_blend && first_target >= 0) key.blend[k] = key.blend[first_target];
-            continue;
-        }
-        const VkFormat f = t.formats[k];
-        key.color_formats[k] = uint32_t(f);
-        if (!g.independent_blend && first_target >= 0) {
-            key.blend[k] = key.blend[first_target];
-            continue;
-        }
-        // A target that doesn't blend has no factors or equations (whatever the game left set: no pipeline of its own).
+    const uint32_t colors = t.slots & 0xFFu;
+    const auto blend_at = [&](uint32_t k, uint32_t mask) -> PipelineKey::Blend {
+        // A target that doesn't blend has no factors or equations in its key.
+        if (!mask || !(d.blend_enable >> k & 1) ||
+            !(optimal_features(g, t.formats[k]) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT))
+            return {0, 0, 0, 0, 0, 0, 0, mask};
         const PipelineDesc::Blend& b = d.blend[k];
-        const uint32_t mask = written >> k & 1 ? d.masks >> (4 * k) & 0xF : 0;
-        if (mask && (d.blend_enable >> k & 1) && (optimal_features(g, f) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT))
-            key.blend[k] = {1, b.src_rgb, b.dst_rgb, b.src_a, b.dst_a, b.eq_rgb, b.eq_a, mask};
-        else
-            key.blend[k] = {0, 0, 0, 0, 0, 0, 0, mask};
-        if (first_target < 0) first_target = int(k);
+        return {1, b.src_rgb, b.dst_rgb, b.src_a, b.dst_a, b.eq_rgb, b.eq_a, mask};
+    };
+    for (uint32_t remaining = colors; remaining; remaining &= remaining - 1) {
+        const auto k = static_cast<uint32_t>(std::countr_zero(remaining));
+        key.color_formats[k] = uint32_t(t.formats[k]);
+        if (g.independent_blend) {
+            const uint32_t shift = 4 * k;
+            const uint32_t mask = !outputs || (outputs >> shift & 0xF) ? d.masks >> shift & 0xF : 0;
+            key.blend[k] = blend_at(k, mask);
+        }
     }
-    if (!g.independent_blend && first_target > 0)
-        for (int k = 0; k < first_target; ++k) key.blend[k] = key.blend[first_target];  // (the rule counts empty slots too)
+    if (!g.independent_blend && colors) {
+        // Vulkan requires the first occupied target's state in every slot, including holes.
+        const auto first = static_cast<uint32_t>(std::countr_zero(colors));
+        const auto shared = blend_at(first, d.masks >> (4 * first) & 0xF);
+        for (auto& blend : key.blend) blend = shared;
+    }
     key.depth_format = t.slots & (1u << 8) ? uint32_t(t.formats[8]) : 0;
     key.samples = uint32_t(t.samples);
     key.topology_class = uint32_t(topology_class(VkPrimitiveTopology(d.topology)));

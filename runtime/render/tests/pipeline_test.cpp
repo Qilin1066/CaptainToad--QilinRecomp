@@ -1694,6 +1694,24 @@ void test_one_blend() {
     }
 }
 
+void test_written_targets() {
+    const auto expand = [](uint32_t slots, uint32_t channel) {
+        uint32_t packed = 0;
+        for (uint32_t k = 0; k < 8; ++k)
+            if (slots >> k & 1) packed |= channel << (4 * k);
+        return packed;
+    };
+    for (uint32_t masks = 0; masks < 256; ++masks) {
+        for (uint32_t outputs = 0; outputs < 256; ++outputs) {
+            const uint32_t expected = outputs ? masks & outputs : masks;
+            if (written_targets(expand(masks, 8), expand(outputs, 1)) != expected) {
+                expect(false, "tile look-ahead: independent channel and output nibbles map to the right targets");
+                return;
+            }
+        }
+    }
+}
+
 void test_substitution_keys() {
     PipelineKey wanted;
     wanted.samples = VK_SAMPLE_COUNT_4_BIT;
@@ -1740,6 +1758,7 @@ int main() {
     catch_crashes();
     test_files();
     test_one_blend();
+    test_written_targets();
     test_substitution_keys();
     test_queue();
     if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) {
