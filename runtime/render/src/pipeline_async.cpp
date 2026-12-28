@@ -846,7 +846,7 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
         }
     }
     // Its fragment shader by a worker while the rest is compiled here: one after the other they add up in the frame.
-    if (library_ && e->state.load(std::memory_order_acquire) == 0 && !shader_parts_built(t, key))
+    if (library_ && e->state.load(std::memory_order_acquire) == 0 && fragment_part_needed(t, key))
         queue_->push([this, &program = *e->program, &k = e->key] { library_part(2, program, k); }, CompileQueue::Priority::now);
     if (on_missing_) on_missing_();  // (others the frame will want are built beside it)
     const auto t0 = Clock::now();
@@ -1023,6 +1023,13 @@ bool PipelineStore::shader_parts_built(const ProgramTemplate& t, const PipelineK
     const auto a = libraries_.find(pre);
     if (a == libraries_.end()) return false;
     return libraries_.contains(library_id(bytes, 2, t, key));
+}
+
+bool PipelineStore::fragment_part_needed(const ProgramTemplate& t, const PipelineKey& key) {
+    LibraryIdBuffer bytes;
+    const auto id = library_id(bytes, 2, t, key);
+    std::lock_guard lock(mutex_);
+    return !libraries_.contains(id) && !making_.contains(id);
 }
 
 VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const PipelineKey& key) {

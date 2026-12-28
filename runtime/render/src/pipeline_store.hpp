@@ -389,6 +389,7 @@ private:
     using LibraryIdBuffer = std::array<char, sizeof(PipelineKey) + 1>;
     static std::string_view library_id(LibraryIdBuffer& bytes, int part, const ProgramTemplate& t, const PipelineKey& key);
     bool shader_parts_built(const ProgramTemplate& t, const PipelineKey& key);
+    bool fragment_part_needed(const ProgramTemplate& t, const PipelineKey& key);
     // The built pipeline of the program nearest `key` (not `self`'s: that one is the draw's own, finished meanwhile).
     VkPipeline closest(const ProgramTemplate& t, const PipelineKey& key, const GraphicsEntry* self);
     bool queue_build(GraphicsEntry& e);
