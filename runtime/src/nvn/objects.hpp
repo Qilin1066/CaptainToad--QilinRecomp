@@ -171,8 +171,6 @@ struct MemoryPool : Object {
     std::map<uint64_t, Mapping> mappings;  // virtual pools: virtual offset -> mapping (under objects_lock)
 };
 
-// The host address of `offset` in a pool (through its mappings for a virtual pool); 0 when unmapped.
-uint64_t pool_host(uint64_t pool, uint64_t offset);
 // The pool holding GPU address `gpu`, and the offset in it.
 MemoryPool* pool_at_gpu(uint64_t gpu, uint64_t* offset);
 // The host address of GPU address `gpu` (0 when unmapped), and the bytes from there that are contiguous in host memory.

@@ -388,6 +388,52 @@ void test_buffers() {
     call("nvnMemoryPoolFinalize", {at(pool.object)});
 }
 
+void test_buffer_pool_storage() {
+    Pool pool(4096);
+    BufferBuilder builder{at(pool.object), 4096 - 64, 64};
+    Opaque exact{}, too_short{}, absent{}, empty{};
+    check(call("nvnBufferInitialize", {at(exact), at(builder)}) == 1 &&
+              call("nvnBufferGetAddress", {at(exact)}) == pool.gpu() + builder.offset,
+          "buffers: storage can end at the pool boundary");
+    ++builder.offset;
+    check(call("nvnBufferInitialize", {at(too_short), at(builder)}) == 0 &&
+              call("nvnBufferMap", {at(too_short)}) == 0,
+          "buffers: reject a range one byte beyond the memory pool");
+    builder.pool = 0;
+    check(call("nvnBufferInitialize", {at(absent), at(builder)}) == 0, "buffers: reject an absent pool");
+    builder = {at(pool.object), pool.size, 0};
+    check(call("nvnBufferInitialize", {at(empty), at(builder)}) == 1 &&
+              call("nvnBufferGetSize", {at(empty)}) == 0,
+          "buffers: an empty buffer can end at the pool boundary");
+    for (auto* buffer : {&exact, &too_short, &absent, &empty}) call("nvnBufferFinalize", {at(*buffer)});
+
+    Opaque gpu_only{}, virtual_pool{}, direct_buffer{}, virtual_buffer{};
+    const uint64_t host = reinterpret_cast<uint64_t>(pool.memory.get());
+    PoolBuilder gpu_only_storage{host, pool.size, 0x21};  // CPU_NO_ACCESS | GPU_CACHED
+    PoolBuilder reservation{0, pool.size, 0x200};
+    check(call("nvnMemoryPoolInitialize", {at(gpu_only), at(gpu_only_storage)}) == 1 &&
+              call("nvnMemoryPoolMap", {at(gpu_only)}) == 0,
+          "buffers: a GPU-only pool does not expose a guest CPU mapping");
+    builder = {at(gpu_only), 64, 128};
+    check(call("nvnBufferInitialize", {at(direct_buffer), at(builder)}) == 1 &&
+              call("nvnBufferMap", {at(direct_buffer)}) == 0 &&
+              nx::nvn::gpu_host(call("nvnBufferGetAddress", {at(direct_buffer)})) == host + 64,
+          "buffers: GPU-only buffers resolve for rendering without exposing host memory through Map");
+    check(call("nvnMemoryPoolInitialize", {at(virtual_pool), at(reservation)}) == 1, "buffers: reserve a virtual pool");
+    const std::array<uint64_t, 5> mapping{at(pool.object), 0, 0, pool.size, 0};
+    check(call("nvnMemoryPoolMapVirtual", {at(virtual_pool), 1, at(mapping)}) == 1, "buffers: back the virtual pool");
+    builder.pool = at(virtual_pool);
+    check(call("nvnBufferInitialize", {at(virtual_buffer), at(builder)}) == 1 &&
+              call("nvnBufferMap", {at(virtual_buffer)}) == 0 &&
+              nx::nvn::gpu_host(call("nvnBufferGetAddress", {at(virtual_buffer)})) == host + 64,
+          "buffers: virtual backing supplies a GPU address without exposing a guest CPU mapping");
+    call("nvnBufferFinalize", {at(direct_buffer)});
+    call("nvnBufferFinalize", {at(virtual_buffer)});
+    call("nvnMemoryPoolFinalize", {at(virtual_pool)});
+    call("nvnMemoryPoolFinalize", {at(gpu_only)});
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+}
+
 void test_samplers() {
     SamplerBuilder a, b;
     b.wrap[0] = 3, b.bias = 0.5f, b.border[2] = 1;
@@ -853,6 +899,7 @@ int main() {
     test_addresses();
     test_address_range();
     test_buffers();
+    test_buffer_pool_storage();
     test_samplers();
     test_textures();
     test_texture_storage_bounds();

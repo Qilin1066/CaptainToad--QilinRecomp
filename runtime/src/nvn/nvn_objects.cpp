@@ -178,6 +178,11 @@ const MemoryPool* find_pool(uint64_t guest) {  // objects_lock held
     return it == objects().end() ? nullptr : as<MemoryPool>(it->second.get());
 }
 
+uint64_t cpu_mapping(const MemoryPool& pool) {
+    constexpr uint32_t kCpuNoAccess = 0x1;
+    return (pool.flags & kCpuNoAccess) ? 0 : pool.memory;
+}
+
 // objects_lock held. `available`: the bytes from there to the end of the pool or mapping.
 uint64_t host_of(const MemoryPool& p, uint64_t offset, uint64_t* available) {
     if (available) *available = 0;
@@ -209,15 +214,6 @@ uint64_t host_of(const MemoryPool& p, uint64_t offset, uint64_t* available) {
 }
 
 }  // namespace
-
-uint64_t pool_host(uint64_t pool, uint64_t offset) {
-    std::shared_lock lk(objects_lock());
-    const MemoryPool* p = find_pool(pool);
-    if (!p) return 0;
-    // (past the pool's end: nothing, not a host address beyond its memory that uploads would read or write)
-    if (p->memory) return offset <= p->size ? p->memory + offset : 0;
-    return host_of(*p, offset, nullptr);
-}
 
 // g_gpu_lock, then objects_lock: a pool leaves g_pools_by_gpu before it is destroyed.
 // Thousands of buffers are bound a frame, out of a few pools: each thread remembers the ordinary pools it met last (a
@@ -340,7 +336,7 @@ void MemoryPoolFinalize(CPU& c) {
 
 void MemoryPoolMap(CPU& c) {  // void* (const NVNmemoryPool*)
     const auto* p = get<MemoryPool>(c.x[0]);
-    c.x[0] = p ? p->memory : 0;
+    c.x[0] = p ? cpu_mapping(*p) : 0;
 }
 
 void MemoryPoolGetBufferAddress(CPU& c) {  // NVNbufferAddress (const NVNmemoryPool*)
@@ -478,8 +474,16 @@ void BufferInitialize(CPU& c) {  // NVNboolean (NVNbuffer*, const NVNbufferBuild
     b.pool = driver(c, "nvnBufferBuilderGetMemoryPool", {builder});
     b.offset = driver(c, "nvnBufferBuilderGetMemoryOffset", {builder});
     b.size = driver(c, "nvnBufferBuilderGetSize", {builder});
-    b.memory = pool_host(b.pool, b.offset);
-    if (const auto* p = get<MemoryPool>(b.pool)) b.gpu = p->gpu + b.offset;
+    {
+        std::shared_lock lk(objects_lock());
+        const auto* p = find_pool(b.pool);
+        if (!p || b.offset > p->size || b.size > p->size - b.offset) {
+            c.x[0] = 0;
+            return;
+        }
+        b.gpu = p->gpu + b.offset;
+        if (const uint64_t cpu = cpu_mapping(*p)) b.memory = cpu + b.offset;
+    }
     b.alive = true;
     Buffer* place = nullptr;
     {
