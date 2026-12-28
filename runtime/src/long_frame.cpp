@@ -210,10 +210,12 @@ struct Watch {  // the picture thread's
 }  // namespace
 
 Waiting::Waiting(WaitFor what, const char* name) : name_(name), what_(what) {
-    if (t_mine.depth++ == 0) since_ = now_ns();
+    if (!limit_ns()) what_ = WaitFor::count;
+    if (what_ != WaitFor::count && t_mine.depth++ == 0) since_ = now_ns();
 }
 
 Waiting::~Waiting() {
+    if (what_ == WaitFor::count) return;
     --t_mine.depth;
     if (!since_) return;
     const uint64_t now = now_ns(), took = now - since_;
