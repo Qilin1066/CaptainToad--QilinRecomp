@@ -20,6 +20,7 @@
 #include "nx/render/render.hpp"
 #include "qilin/host/display.hpp"
 #include "replayer.hpp"
+#include "texture_data.hpp"
 #include "vk_count.hpp"
 
 namespace {
@@ -327,6 +328,7 @@ struct RendererWorkTest {
                 check_texture_slots(renderer);
                 check_guest_image_trim(renderer);
                 check_descriptor_retirement(renderer);
+                check_cached_image_view_ownership(renderer);
             }
             renderer.memory_->destroy(buffer);
         }
@@ -577,6 +579,60 @@ struct RendererWorkTest {
         cache.sweep();
         same("descriptor view retirement", "retiring a base attachment view invalidates its kept descriptor",
              cache.entries.contains(key), false);
+    }
+
+    static void check_cached_image_view_ownership(Replayer& renderer) {
+        Texture texture;
+        texture.desc.nvn_format = 0x25;
+        texture.format = host_format(texture.desc.nvn_format);
+        texture.gpu = renderer.make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, 16, 16, 1, 2, 1, true);
+        if (!texture.gpu) {
+            same("cached image view", "test image created", false, true);
+            return;
+        }
+        static PFN_vkCreateImageView create = nullptr;
+        static const GpuImage::Views* cache = nullptr;
+        static size_t previous_size = 0;
+        static bool observed_slot = false;
+        static VkResult injected = VK_SUCCESS;
+        create = std::exchange(vkCreateImageView,
+            +[](VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* callbacks, VkImageView* view) {
+                observed_slot = cache->size() == previous_size + 1 &&
+                                std::ranges::any_of(*cache, [](const auto& entry) { return !entry.second; });
+                const VkResult result = std::exchange(injected, VK_SUCCESS);
+                return result == VK_SUCCESS ? create(device, info, callbacks, view) : result;
+            });
+        for (const int kind : {0, 1, 2}) {
+            const char* scene = kind == 0 ? "sampled view ownership" : kind == 1 ? "attachment view ownership" : "dummy view ownership";
+            cache = kind == 2 ? &renderer.dummy_views_ : &texture.gpu.views;
+            const auto request = [&] {
+                if (kind == 0) return renderer.sample_view(texture, {}, nx::gpu::kSampler2D, false);
+                if (kind == 1) return renderer.level_view(texture.gpu, 1, 0);
+                return renderer.dummy_view(nx::gpu::kSampler2D, false);
+            };
+            previous_size = cache->size();
+            observed_slot = false;
+            injected = VK_ERROR_DEVICE_LOST;
+            bool lost = false;
+            const bool was = qilin::host::throw_lost(true);
+            try {
+                request();
+            } catch (const qilin::host::DeviceLost& error) {
+                lost = error.result == VK_ERROR_DEVICE_LOST;
+            }
+            qilin::host::throw_lost(was);
+            same(scene, "cache slot existed before creation", observed_slot, true);
+            same(scene, "device loss removed the unfinished entry", lost && cache->size() == previous_size, true);
+            if (kind == 1) {
+                injected = VK_ERROR_FORMAT_NOT_SUPPORTED;
+                same(scene, "a refused attachment can be requested again", !request() && cache->size() == previous_size, true);
+            }
+            const VkImageView retried = request();
+            same(scene, "retry produced and cached a live view", retried && cache->size() == previous_size + 1, true);
+            same(scene, "a cached lookup returns the same handle", request() == retried, true);
+        }
+        vkCreateImageView = create;
+        renderer.destroy_image(texture.gpu);
     }
 };
 

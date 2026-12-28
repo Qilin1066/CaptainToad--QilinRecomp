@@ -1239,6 +1239,21 @@ VkImageView Replayer::image_view(const VkImageViewCreateInfo& info) {
     return view;
 }
 
+VkImageView Replayer::create_cached_view(GpuImage::Views& views, GpuImage::Views::const_iterator hint, uint64_t key,
+                                        const VkImageViewCreateInfo& info, bool retry_refused) {
+    // The cache owns a slot before Vulkan can return a live object.
+    const auto entry = views.emplace_hint(hint, key, VK_NULL_HANDLE);
+    try {
+        entry->second = image_view(info);
+    } catch (...) {
+        views.erase(entry);
+        throw;
+    }
+    const VkImageView view = entry->second;
+    if (!view && retry_refused) views.erase(entry);
+    return view;
+}
+
 void Replayer::copy_levels(GpuImage& from, GpuImage& to, uint32_t levels) {
     const uint32_t all_levels = uint32_t((uint64_t{1} << from.levels) - 1);
     levels &= all_levels;

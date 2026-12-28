@@ -209,7 +209,8 @@ struct GpuImage {
     bool vertex_reads = false;  // in SHADER_READ_ONLY: made visible to the stages before rasterization too
     bool vertex_read = false;   // vertices have read it: it is made visible to them each time from then on
     uint32_t changed_levels = ~0u;  // a bit a level: written since feedback_copy() last copied it
-    std::map<uint64_t, VkImageView> views;  // by view_key()
+    using Views = std::map<uint64_t, VkImageView>;
+    Views views;  // by view_key()
     uint64_t last_attachment_key = 0;
     VkImageView last_attachment_view = VK_NULL_HANDLE;  // owned by views
     // Whether any format of its texels' size may view it, and shaders write it. Else only its own format and that one's
@@ -853,6 +854,8 @@ private:
     Texture* use_target(TextureId id, Texture* known);
     void copy_levels(GpuImage& from, GpuImage& to, uint32_t levels);  // a bit a level; the same size and format
     VkImageView image_view(const VkImageViewCreateInfo& info);  // null where the device refuses it
+    VkImageView create_cached_view(GpuImage::Views& views, GpuImage::Views::const_iterator hint, uint64_t key,
+                                   const VkImageViewCreateInfo& info, bool retry_refused = false);
     void drop_unused(uint64_t since, VkDeviceSize enough, bool now);  // images not used since command buffer `since`
     VkDeviceSize over_budget();  // the process holds that much more graphics memory than the system gives it (0: no more)
     void destroy_image(GpuImage& img);
@@ -1391,7 +1394,7 @@ private:
     PoolSelection<PoolEntry> selected_texture_pool_;
     PoolSelection<SamplerEntry> selected_sampler_pool_;
     GpuImage dummy_1d_, dummy_2d_, dummy_3d_;
-    std::map<uint32_t, VkImageView> dummy_views_;  // by sampler type and storage
+    GpuImage::Views dummy_views_;  // by sampler type and storage
     VkSampler dummy_sampler_ = VK_NULL_HANDLE;
     PoolBuffer dummy_buffer_;  // zeros: unbound buffers, missing vertex attributes
     VkBufferView dummy_texel_ = VK_NULL_HANDLE, dummy_storage_texel_ = VK_NULL_HANDLE;

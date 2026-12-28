@@ -423,7 +423,8 @@ VkImageView Replayer::sample_view(Texture& t, const TextureView& view, uint32_t 
     } k{uint32_t(type), uint32_t(format), aspect, base_level, levels, base_layer, layers, uint32_t(comps.r),
         uint32_t(comps.g), uint32_t(comps.b), uint32_t(comps.a), storage};
     const uint64_t key = hash_bytes(&k, sizeof k) & (UINT64_MAX >> 1);
-    if (auto it = img.views.find(key); it != img.views.end()) return it->second;
+    const auto hint = img.views.lower_bound(key);
+    if (hint != img.views.end() && hint->first == key) return hint->second;
     auto ci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
     auto usage = vk<VkImageViewUsageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);
     usage.usage = storage ? VK_IMAGE_USAGE_STORAGE_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -433,15 +434,14 @@ VkImageView Replayer::sample_view(Texture& t, const TextureView& view, uint32_t 
     ci.format = format;
     ci.components = comps;
     ci.subresourceRange = {aspect, base_level, levels, base_layer, layers};
-    const VkImageView v = image_view(ci);
-    img.views[key] = v;
-    return v;
+    return create_cached_view(img.views, hint, key, ci);
 }
 
 VkImageView Replayer::dummy_view(uint32_t sampler_type, bool storage) {
     const VkImageViewType type = view_type(sampler_type);
-    const uint32_t key = uint32_t(type) * 2 + (storage ? 1 : 0);
-    if (auto it = dummy_views_.find(key); it != dummy_views_.end()) return it->second;
+    const uint64_t key = uint64_t(type) * 2 + (storage ? 1 : 0);
+    const auto hint = dummy_views_.lower_bound(key);
+    if (hint != dummy_views_.end() && hint->first == key) return hint->second;
     GpuImage& img = type == VK_IMAGE_VIEW_TYPE_1D || type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ? dummy_1d_
                     : type == VK_IMAGE_VIEW_TYPE_3D                                      ? dummy_3d_
                                                                                          : dummy_2d_;
@@ -451,7 +451,7 @@ VkImageView Replayer::dummy_view(uint32_t sampler_type, bool storage) {
     ci.format = img.format;
     const uint32_t layers = type == VK_IMAGE_VIEW_TYPE_CUBE || type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ? 6 : 1;
     ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
-    return dummy_views_[key] = image_view(ci);
+    return create_cached_view(dummy_views_, hint, key, ci);
 }
 
 // ---- the renderer's own objects ---------------------------------------------------------------------------------

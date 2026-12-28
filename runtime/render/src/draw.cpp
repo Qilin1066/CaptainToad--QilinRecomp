@@ -2935,9 +2935,10 @@ VkImageView Replayer::level_view(GpuImage& img, uint32_t level, uint32_t layer, 
         if (stats_on_) ++stats_[kAttachmentViewsReused];
         return img.last_attachment_view;
     }
-    if (auto it = img.views.find(key); it != img.views.end()) {
+    const auto hint = img.views.lower_bound(key);
+    if (hint != img.views.end() && hint->first == key) {
         img.last_attachment_key = key;
-        return img.last_attachment_view = it->second;
+        return img.last_attachment_view = hint->second;
     }
     auto ci = vk<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
     auto usage = vk<VkImageViewUsageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);
@@ -2950,9 +2951,8 @@ VkImageView Replayer::level_view(GpuImage& img, uint32_t level, uint32_t layer, 
     ci.viewType = img.type == VK_IMAGE_TYPE_1D ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D;
     ci.format = format;
     ci.subresourceRange = {img.aspect, level, 1, layer, 1};  // (a depth target's: depth and stencil)
-    const VkImageView v = image_view(ci);
+    const VkImageView v = create_cached_view(img.views, hint, key, ci, true);
     if (!v) return VK_NULL_HANDLE;
-    img.views[key] = v;
     img.last_attachment_key = key;
     return img.last_attachment_view = v;
 }
