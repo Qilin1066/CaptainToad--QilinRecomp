@@ -574,6 +574,30 @@ void test_voice_lifecycle() {
     CHECK(appended == 4, "four slots: %d", appended);
     ReleaseVoiceSlot(&f.config, &v);
     CHECK(!IsVoiceValid(&v), "released");
+
+    Fixture sparse(2, 65);
+    VoiceType slots[65]{};
+    for (auto& slot : slots)
+        CHECK(AcquireVoiceSlot(&sparse.config, &slot, 48000, 1, int(wire::SampleFormat::PcmInt16), 0, nullptr, 0),
+              "acquire a slot in the sparse renderer");
+    for (size_t k = 1; k < 64; ++k) ReleaseVoiceSlot(&sparse.config, &slots[k]);
+    const WaveBuffer loop = wave(pcm.data(), pcm.size() * 2, 480, false, true);
+    for (int c = 0; c < 2; ++c) {
+        VoiceType& slot = slots[c * 64];
+        SetVoiceDestination(&sparse.config, &slot, &sparse.final_mix);
+        SetVoiceMixVolume(&slot, &sparse.final_mix, 1.0f, 0, c);
+        CHECK(AppendWaveBuffer(&slot, &loop), "queue samples in both voice groups");
+        SetVoicePlayState(&slot, PlayState_Start);
+    }
+    sparse.update();
+    sparse.frame();
+    sparse.frame();
+    CHECK(sparse.at(0, 0) == 1000 && sparse.at(0, 1) == 1000, "slots 0 and 64 both contribute to the output");
+    ReleaseVoiceSlot(&sparse.config, &slots[64]);
+    sparse.update();
+    sparse.frame();
+    sparse.frame();
+    CHECK(sparse.at(0, 0) == 1000 && sparse.at(0, 1) == 0, "releasing slot 64 leaves slot 0 playing");
 }
 
 // A voice cut off in mid-wave fades out within a frame, in every way it can be cut off; it never steps to silence.

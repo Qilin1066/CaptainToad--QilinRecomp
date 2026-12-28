@@ -150,6 +150,7 @@ private:
     int time_limit_ = 100;
     uint64_t behavior_flags_ = 0;
     std::vector<Voice> voices_;
+    std::vector<uint64_t> active_voice_slots_;  // bits for the voice allocations currently in use
     std::vector<wire::ChannelResourceIn> channels_;
     std::vector<std::array<float, wire::kMaxMixBuffers>> previous_channel_mix_;
     std::vector<Mix> mixes_;

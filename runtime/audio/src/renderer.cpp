@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <utility>
@@ -17,6 +18,7 @@ namespace {
 
 constexpr uint32_t kMaxSampleCount = 4800;
 constexpr uint64_t kMaxStep = uint64_t{8} << 32;  // source samples per output sample (pitch and rate together)
+constexpr unsigned kVoiceSlotsPerWord = 64;
 
 template <class T>
 T read(const uint8_t* p) {
@@ -64,6 +66,7 @@ size_t update_out_size(const RendererParams& p) {
 
 Renderer::Renderer(const RendererParams& p) : params_(p) {
     voices_.resize(size_t(std::max(p.voice_count, 0)));
+    active_voice_slots_.resize((voices_.size() + kVoiceSlotsPerWord - 1) / kVoiceSlotsPerWord);
     channels_.resize(channel_resource_count(p));
     update_channels_.resize(channels_.size());
     update_voices_.resize(voices_.size());
@@ -142,6 +145,12 @@ void Renderer::update_voice(const wire::VoiceIn& in) {
     if (!in.in_use && !v.in.in_use && !in.is_new) {  // a slot nobody uses, as most are: nothing of it to reset again
         v.in = in;
         return;
+    }
+    if (bool(in.in_use) != bool(v.in.in_use)) {
+        const uint64_t slot = uint64_t{1} << (in.id % kVoiceSlotsPerWord);
+        auto& slots = active_voice_slots_[in.id / kVoiceSlotsPerWord];
+        if (in.in_use) slots |= slot;
+        else slots &= ~slot;
     }
     if (in.is_new || !in.in_use) reset_voice(v);
     else if (v.sounding && std::memcmp(v.in.channel_ids, in.channel_ids, sizeof in.channel_ids) != 0) let_end(v);
@@ -790,12 +799,13 @@ void Renderer::render_locked(std::span<int16_t> out, int channels) {
     if (!started_ || out.size() < want || (channels != 1 && channels != 2 && channels != 6)) return;
     std::fill(mix_buffers_.begin(), mix_buffers_.end(), 0.0f);
 
-    for (uint32_t i = 0; i < voices_.size(); i++) {
-        Voice& v = voices_[i];
-        if (!v.in.in_use) continue;
-        prepare_voice(v);
-        if (v.state != Voice::State::Started || !v.in.sample_rate) continue;
-        render_voice(v);
+    for (size_t word = 0; word < active_voice_slots_.size(); ++word) {
+        for (uint64_t slots = active_voice_slots_[word]; slots; slots &= slots - 1) {
+            Voice& v = voices_[word * kVoiceSlotsPerWord + size_t(std::countr_zero(slots))];
+            prepare_voice(v);
+            if (v.state != Voice::State::Started || !v.in.sample_rate) continue;
+            render_voice(v);
+        }
     }
 
     for (int id : mix_order_) {
