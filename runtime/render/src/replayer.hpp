@@ -1009,7 +1009,7 @@ private:
     TargetExtent target_view(Texture& texture, TargetView where);  // what a pass draws into (renderer.cpp)
     // The clear triangle over `rect` of one attachment view, only `mask`'s channels written.
     void masked_stencil_clear(uint32_t value, uint32_t mask);
-    void draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBits samples, Numeric numeric,
+    bool draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBits samples, Numeric numeric,
                     VkExtent2D extent, VkRect2D rect, const float rgba[4], uint32_t mask);
     void memory_barrier();
     Slice upload_memory(VkDeviceSize size, VkDeviceSize align, bool* host_cached = nullptr);

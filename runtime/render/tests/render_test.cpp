@@ -2530,6 +2530,32 @@ int main() {
         expect(!driver.unsupported_views && std::ranges::all_of(vis_pitch, [](uint8_t byte) { return byte == 0x6b; }),
                "a partial clear without an attachment view does not publish a readback");
 
+        static PFN_vkCreateGraphicsPipelines create_clear_pipeline = nullptr;
+        static int refused_clear_pipelines = 0;
+        refused_clear_pipelines = 0;
+        create_clear_pipeline = std::exchange(vkCreateGraphicsPipelines,
+            +[](VkDevice device, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo* descriptions,
+                const VkAllocationCallbacks* allocator, VkPipeline* out) {
+                if (count == 1 && descriptions->pColorBlendState && descriptions->pColorBlendState->attachmentCount == 1 &&
+                    descriptions->pColorBlendState->pAttachments[0].colorWriteMask == 0xB) {
+                    ++refused_clear_pipelines;
+                    *out = VK_NULL_HANDLE;
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                return create_clear_pipeline(device, cache, count, descriptions, allocator, out);
+            });
+        dropped.mask = 0xB;
+        run({SetRenderTargets{{kVisiblePitch}, 0}, SetScissor{whole()},
+             ClearColor{0, {0, 1, 0, 1}, 0xB}, dropped});
+        finish();
+        vkCreateGraphicsPipelines = create_clear_pipeline;
+        expect(refused_clear_pipelines == 2 && std::ranges::all_of(vis_pitch, [](uint8_t byte) { return byte == 0x6b; }),
+               "refused masked clear pipelines do not publish a guest readback");
+        run({dropped});
+        finish();
+        expect(vis_pitch[0] == 0 && vis_pitch[1] == 0 && vis_pitch[3] == 0,
+               "a later partial clear can use a view that failed to open before");
+
         std::vector<uint8_t> replacement(vis_pitch.size(), 0x72);
         run({SetRenderTargets{{kVisiblePitch}, 0}, SetScissor{whole()}, ClearColor{0, {1, 0, 0, 1}, 0xF}});
         pv.memory = replacement.data();
@@ -2556,6 +2582,22 @@ int main() {
                "rendering or masking a clear on a lower attachment mip does not read back level zero");
         destroy_texture(kVisiblePitch);
         destroy_texture(kVisibleTiled);
+    }
+
+    // A masked clear writes only its channels and uses the area shared with the smaller depth target.
+    {
+        constexpr TextureId narrow_depth = 0x22173;
+        create_texture(narrow_depth, target_desc(kDepth32f, 16, 12, false));
+        SetRenderTargets base{{kWindow}, 0, {}}, together{{kWindow}, narrow_depth, {}};
+        run({base, SetScissor{whole()}, ClearColor{0, {0, 0, 1, 1}, 0xF},
+             together, ClearColor{0, {0, 1, 0, 1}, 0x2}});
+        present(kWindow);
+        pump();
+        finish();
+        const auto image = display.read_back();
+        expect(is(image, 15, 11, 0, 255, 255) && is(image, 16, 11, 0, 0, 255) &&
+               is(image, 15, 12, 0, 0, 255), "masked color clear uses the shared render area");
+        destroy_texture(narrow_depth);
     }
 
     // Invalid views must not redirect writes into mip zero or the first layer of the window image.

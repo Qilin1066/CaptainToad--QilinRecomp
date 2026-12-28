@@ -2768,22 +2768,25 @@ void Replayer::dispatch(uint32_t x, uint32_t y, uint32_t z) {
 // A colour clear of some channels only: a triangle over the target with that write mask, in a pass of its own.
 void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) {
     if (index >= targets_.colors.size() || index >= 8 || !targets_.colors[index]) return;
-    end_pass();
-    Texture* t = use_target(targets_.colors[index]);
-    if (!t || !(t->gpu.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return;
-    GpuImage& img = t->gpu;
-    const TargetExtent at = target_view(*t, targets_.views[index]);
-    if (!at.view) return;
-    pass_area_ = {{0, 0}, {at.width, at.height}};
+    if (!begin_pass() || !(pass_format_slots_ & (1u << index))) return;
+    // Like a full clear, clip against the whole attachment set before switching
+    // to the one-target pipeline that can write individual color channels.
     const VkRect2D rect = clear_rect();
     if (!rect.extent.width || !rect.extent.height) return;
-    const Numeric numeric = numeric_of(at.format);
+    const VkExtent2D extent = pass_area_.extent;
+    Texture& target = *pass_textures_[index];
+    const VkImageView view = pass_color_[index].imageView;
+    const VkFormat format = pass_formats_[index];
+    const Numeric numeric = pass_color_numeric_[index];
+    const uint32_t level = pass_write_levels_[index], layer = pass_write_layers_[index];
+    end_pass();
+    GpuImage& img = target.gpu;
     if (stats_on_) ++stats_[kClearFormatLookupsSkipped];
     barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
-    note_target_write(*t, at.level, at.layer, 1);
-    if (!at.level && !at.layer) mark_written(targets_.colors[index], *t);
+    if (!draw_clear(view, format, img.samples, numeric, extent, rect, rgba, mask)) return;
+    note_target_write(target, level, layer, 1);
+    if (!level && !layer) mark_written(targets_.colors[index], target);
     trace_event("masked clear", targets_.colors[index]);
-    draw_clear(at.view, at.format, img.samples, numeric, {at.width, at.height}, rect, rgba, mask);
 }
 
 // A clear of some of the stencil's bits: vkCmdClearAttachments knows no mask, so the triangle again, writing those.
@@ -2829,14 +2832,14 @@ void Replayer::masked_stencil_clear(uint32_t value, uint32_t mask) {
     vkCmdEndRendering(cmd);
 }
 
-void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBits samples, Numeric numeric,
+bool Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBits samples, Numeric numeric,
                           VkExtent2D extent, VkRect2D rect, const float rgba[4], uint32_t mask) {
     const std::array<uint32_t, 4> key{uint32_t(format), mask, uint32_t(samples), uint32_t(numeric)};
     VkPipeline& pipeline = clear_pipelines_[key];
     if (!pipeline)
         pipeline = clear_pipeline_for(gpu_, clear_layout_, clear_vs_, clear_fs_[size_t(numeric)], format, mask,
                                       samples, store_->cache());
-    if (!pipeline) return;
+    if (!pipeline) return false;
     auto ca = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
     ca.imageView = view;
     ca.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
@@ -2859,6 +2862,7 @@ void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBi
     vkCmdPushConstants(cmd, clear_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, rgba);
     vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRendering(cmd);
+    return true;
 }
 
 VkImageView Replayer::level_view(GpuImage& img, uint32_t level, uint32_t layer, VkFormat format) {
@@ -2885,6 +2889,7 @@ VkImageView Replayer::level_view(GpuImage& img, uint32_t level, uint32_t layer, 
     ci.format = format;
     ci.subresourceRange = {img.aspect, level, 1, layer, 1};  // (a depth target's: depth and stencil)
     const VkImageView v = image_view(ci);
+    if (!v) return VK_NULL_HANDLE;
     img.views[key] = v;
     img.last_attachment_key = key;
     return img.last_attachment_view = v;
@@ -2909,8 +2914,6 @@ void Replayer::clear_texture(const ClearTexture& c) {
     const bool whole = x0 == 0 && y0 == 0 && x1 == lw && y1 == lh && (c.mask & 0xF) == 0xF;
     const auto wrote = [&] {
         ++stats_[kClears];
-        note_target_write(*t, c.level, c.layer, layers);
-        if (!c.level && !c.layer) mark_written(c.texture, *t);
         trace_event("clear texture", c.texture);
     };
     if (whole) {
@@ -2925,6 +2928,8 @@ void Replayer::clear_texture(const ClearTexture& c) {
         flush_barriers();
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, c.level, 1, c.layer, layers};
         vkCmdClearColorImage(cur_->cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &range);
+        note_target_write(*t, c.level, c.layer, layers);
+        if (!c.level && !c.layer) mark_written(c.texture, *t);
         wrote();
         return;
     }
@@ -2943,10 +2948,12 @@ void Replayer::clear_texture(const ClearTexture& c) {
     barrier(img, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
     bool cleared = false;
     for (uint32_t l = 0; l < layers; ++l) {
-        if (const VkImageView view = level_view(img, c.level, c.layer + l)) {
-            draw_clear(view, img.format, img.samples, numeric, {lw, lh}, rect, rgba, c.mask & 0xF);
-            cleared = true;
-        }
+        const uint32_t layer = c.layer + l;
+        const VkImageView view = level_view(img, c.level, layer);
+        if (!view || !draw_clear(view, img.format, img.samples, numeric, {lw, lh}, rect, rgba, c.mask & 0xF)) continue;
+        note_target_write(*t, c.level, layer, 1);
+        if (!c.level && !layer) mark_written(c.texture, *t);
+        cleared = true;
     }
     if (cleared) wrote();
 }
