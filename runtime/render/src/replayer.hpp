@@ -167,6 +167,8 @@ struct GpuImage {
     VkDeviceSize bytes = 0;  // its memory (TOAD_VK_MEMSTATS)
     uint32_t heap = 0;       // the memory heap that memory is in
     uint64_t serial = 0;     // this image's number: never another's, as a handle made again can be
+    uint64_t barrier_batch = 0;
+    size_t barrier_index = 0;  // whole-image barrier while the batch still owns it
     bool vertex_reads = false;  // in SHADER_READ_ONLY: made visible to the stages before rasterization too
     bool vertex_read = false;   // vertices have read it: it is made visible to them each time from then on
     uint32_t changed_levels = ~0u;  // a bit a level: written since feedback_copy() last copied it
@@ -252,7 +254,7 @@ enum Stat : uint32_t {
     kSupportUploads, kSupportReused, kPoolLookups, kPoolReused, kQuadIndicesReused, kVertexCopiesReused, kIndexCopiesReused,
     kTargetChecks, kTargetChecksReused, kTargetsRepeated, kTextureLookupsReused, kAttachmentViewsReused, kViewFitsSkipped,
     kDescriptorBindSkips, kDescriptorOffsetsReused, kUniformSetsReused, kScissorRectsReused, kPassKeysSkipped,
-    kPassKeysReused, kReadHintsSkipped, kReadHintLookupsReused, kEarlyHintsSkipped, kStatCount
+    kPassKeysReused, kReadHintsSkipped, kReadHintLookupsReused, kEarlyHintsSkipped, kBarrierEntriesSkipped, kBarrierMerges, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -997,6 +999,8 @@ private:
     uint32_t pass_used_ = 0;  // colour attachments
     VkImageAspectFlags pass_depth_aspect_ = 0;
     std::vector<VkImageMemoryBarrier2> barriers_;  // queue_barrier's
+    uint64_t barrier_batch_ = 1;  // invalidates image indices when the batch is submitted
+    bool split_barriers_ = false;
     // Shaders have stored to memory since the last memory barrier: only then has the game's Barrier work to do.
     bool stores_pending_ = false;
     uint64_t image_serial_ = 0;

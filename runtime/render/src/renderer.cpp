@@ -717,7 +717,7 @@ void Replayer::log_stats(uint64_t presents) {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
         "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
         "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused", "vertex-copies-reused", "index-copies-reused",
-        "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused", "uniform-sets-reused", "scissor-rects-reused", "pass-keys-skipped", "pass-keys-reused", "read-hints-skipped", "read-hint-lookups-reused", "early-hints-skipped"};
+        "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused", "uniform-sets-reused", "scissor-rects-reused", "pass-keys-skipped", "pass-keys-reused", "read-hints-skipped", "read-hint-lookups-reused", "early-hints-skipped", "barrier-entries-skipped", "barrier-merges"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -1198,20 +1198,29 @@ void Replayer::queue_barrier(GpuImage& img, VkImageLayout to, bool vertex, bool 
     }
     // (Read by pixels first and by vertices some draws later, every frame: the second barrier would split a pass.)
     if (to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) vertex = img.vertex_read |= vertex;
-    // An image made readable for pixels alone and now read by vertices: whatever wrote it, once more, for them.
-    const bool widen = img.layout == to && to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    const Access from = access_of(widen ? VK_IMAGE_LAYOUT_GENERAL : img.layout, img.aspect, img.vertex_reads);
     const Access next = access_of(to, img.aspect, vertex);
-    // One barrier an image in a batch, whose barriers have no order among them: a texture read by pixels and by vertices
-    // of one draw, a target in two slots, get one for all their uses.
-    if (const auto queued = std::ranges::find(barriers_, img.image, &VkImageMemoryBarrier2::image); queued != barriers_.end()) {
+    // A regular batch has at most one barrier per image. Mip transitions can
+    // queue several, so keep the ordered search for any batch containing them.
+    auto queued = barriers_.end();
+    if (split_barriers_) {
+        queued = std::ranges::find(barriers_, img.image, &VkImageMemoryBarrier2::image);
+    } else if (img.barrier_batch == barrier_batch_) {
+        queued = barriers_.begin() + img.barrier_index;
+    } else if (stats_on_) {
+        stats_[kBarrierEntriesSkipped] += barriers_.size();
+    }
+    if (queued != barriers_.end()) {
         if (queued->newLayout == to && queued->subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS) {
             queued->dstStageMask |= next.stages, queued->dstAccessMask |= next.all;
             img.vertex_reads |= to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && vertex;
+            if (stats_on_) ++stats_[kBarrierMerges];
             return;
         }
         flush_barriers();
     }
+    // A read widening to the vertex stages still needs to wait for the earlier write.
+    const bool widen = img.layout == to && to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const Access from = access_of(widen ? VK_IMAGE_LAYOUT_GENERAL : img.layout, img.aspect, img.vertex_reads);
     auto b = vk<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
     b.srcStageMask = from.stages;
     b.srcAccessMask = from.writes;
@@ -1223,6 +1232,8 @@ void Replayer::queue_barrier(GpuImage& img, VkImageLayout to, bool vertex, bool 
     b.image = img.image;
     b.subresourceRange = {img.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
     barriers_.push_back(b);
+    img.barrier_index = barriers_.size() - 1;
+    img.barrier_batch = barrier_batch_;
     img.layout = to;
     img.vertex_reads = to == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && vertex;
 }
@@ -1234,6 +1245,8 @@ void Replayer::flush_barriers() {
     d.pImageMemoryBarriers = barriers_.data();
     vkCmdPipelineBarrier2(cur_->cmd, &d);
     barriers_.clear();
+    split_barriers_ = false;
+    ++barrier_batch_;
 }
 
 void Replayer::barrier(GpuImage& img, VkImageLayout to, bool vertex) {
@@ -2188,6 +2201,7 @@ void Replayer::split_levels(GpuImage& img, uint32_t level) {
         b.image = img.image;
         b.subresourceRange = {img.aspect, first, count, 0, VK_REMAINING_ARRAY_LAYERS};
         barriers_.push_back(b);
+        split_barriers_ = true;
     };
     turn(VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, level, 1);
     if (!readable) {
@@ -2217,6 +2231,7 @@ void Replayer::join_levels() {
         b.image = split.image;
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, split.level, 1, 0, VK_REMAINING_ARRAY_LAYERS};
         barriers_.push_back(b);
+        split_barriers_ = true;
     }
 }
 
