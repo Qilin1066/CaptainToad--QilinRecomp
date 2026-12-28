@@ -65,9 +65,10 @@ uint32_t attachment_writes(uint32_t masks, uint32_t outputs, uint32_t slots, boo
 PipelineKey canonical(const PipelineKey& full, const DynamicCaps& caps);
 // A temporary pipeline may differ in blend factors and equations. Both keys are canonical for the same device.
 std::optional<uint32_t> substitution_distance(const PipelineKey& built, const PipelineKey& wanted);
-// The DynamicCaps' values of a full key, into `v` (blend, logic op, polygon mode, coverage, clip, vertex input; the
-// strides are the draw's).
-void dynamic_from_key(const PipelineKey& full, DynamicValues& v);
+// Decode only the dynamic fields of a full key into a fresh draw state. The attachment and vertex-input masks
+// are the ones used to build the key. The draw supplies the vertex strides.
+void dynamic_from_key(const PipelineKey& full, const DynamicCaps& caps, uint32_t color_slots, uint32_t vertex_inputs,
+                      DynamicValues& v);
 
 VkPrimitiveTopology topology_class(VkPrimitiveTopology t);
 VkBlendFactor blend_factor(uint32_t nvn);

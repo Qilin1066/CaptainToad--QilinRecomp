@@ -279,31 +279,34 @@ std::optional<uint32_t> substitution_distance(const PipelineKey& built, const Pi
     return score;
 }
 
-void dynamic_from_key(const PipelineKey& full, DynamicValues& v) {
-    uint32_t count = 0;
-    for (uint32_t k = 0; k < 8; ++k)
-        if (full.color_formats[k]) count = k + 1;
-    v.color_count = count;
-    for (uint32_t k = 0; k < count; ++k) {
-        const PipelineKey::Blend& b = full.blend[k];
-        v.blend[k] = {b.enable,
-                      uint32_t(blend_factor(b.src_rgb)),
-                      uint32_t(blend_factor(b.dst_rgb)),
-                      uint32_t(blend_op(b.eq_rgb)),
-                      uint32_t(blend_factor(b.src_a)),
-                      uint32_t(blend_factor(b.dst_a)),
-                      uint32_t(blend_op(b.eq_a)),
-                      b.mask};
+void dynamic_from_key(const PipelineKey& full, const DynamicCaps& caps, uint32_t color_slots, uint32_t vertex_inputs,
+                      DynamicValues& v) {
+    if (caps.blend) {
+        v.color_count = std::bit_width(color_slots & 0xFFu);
+        // The Vulkan array includes holes. A shared blend state can fill those slots too.
+        for (uint32_t k = 0; k < v.color_count; ++k) {
+            const PipelineKey::Blend& b = full.blend[k];
+            v.blend[k] = {b.enable,
+                          uint32_t(blend_factor(b.src_rgb)),
+                          uint32_t(blend_factor(b.dst_rgb)),
+                          uint32_t(blend_op(b.eq_rgb)),
+                          uint32_t(blend_factor(b.src_a)),
+                          uint32_t(blend_factor(b.dst_a)),
+                          uint32_t(blend_op(b.eq_a)),
+                          b.mask};
+        }
     }
-    v.logic_enable = full.logic_op_enable, v.logic_op = full.logic_op;
-    v.polygon_mode = full.polygon_mode;
-    v.alpha_to_coverage = full.alpha_to_coverage;
-    v.negative_one_to_one = full.negative_one_to_one;
-    v.bindings = 0;
-    for (uint32_t l = 0; l < 32; ++l) {
+    if (caps.logic) v.logic_enable = full.logic_op_enable, v.logic_op = full.logic_op;
+    if (caps.polygon) v.polygon_mode = full.polygon_mode;
+    if (caps.alpha_to_coverage) v.alpha_to_coverage = full.alpha_to_coverage;
+    if (caps.clip) v.negative_one_to_one = full.negative_one_to_one;
+    if (!caps.vertex_input) return;
+    v.attrib_slots = vertex_inputs;
+    for (uint32_t remaining = vertex_inputs; remaining; remaining &= remaining - 1) {
+        const auto l = static_cast<uint32_t>(std::countr_zero(remaining));
         const PipelineKey::Attrib& a = full.attribs[l];
         v.attribs[l] = {a.format, a.binding, a.offset};
-        if (a.format && a.binding < 17) v.bindings |= 1u << a.binding;
+        if (a.binding < 17) v.bindings |= 1u << a.binding;
     }
     v.instanced = full.binding_rates;
 }

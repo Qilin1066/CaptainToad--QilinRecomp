@@ -80,6 +80,7 @@ struct DynamicValues {
     };
     Attrib attribs[32]{};
     uint32_t strides[17]{};    // by binding (16: the zero buffer's)
+    uint32_t attrib_slots = 0; // bit per attribute location used
     uint32_t bindings = 0;     // bit per binding used
     uint32_t instanced = 0;    // bit per binding read per instance
 };

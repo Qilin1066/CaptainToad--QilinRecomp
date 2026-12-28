@@ -208,9 +208,9 @@ uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v, uint6
         const VkVertexInputRate rate = (v.instanced >> b & 1) ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
         bindings[nb++] = {VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, nullptr, b, v.strides[b], rate, 1};
     }
-    for (uint32_t l = 0; l < 32; ++l) {
+    for (uint32_t remaining = v.attrib_slots; remaining; remaining &= remaining - 1) {
+        const auto l = static_cast<uint32_t>(std::countr_zero(remaining));
         const DynamicValues::Attrib& a = v.attribs[l];
-        if (!a.format) continue;
         attribs[na++] = {VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, nullptr, l, a.binding, VkFormat(a.format), a.offset};
     }
     vkCmdSetVertexInputEXT(cmd, nb, bindings.data(), na, attribs.data());

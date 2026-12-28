@@ -445,7 +445,7 @@ struct Offscreen {
         v.depth_compare = VK_COMPARE_OP_ALWAYS;
         for (auto& op : v.stencil_op) op[0] = op[1] = op[2] = VK_STENCIL_OP_KEEP, op[3] = VK_COMPARE_OP_ALWAYS;
         if (full) {
-            dynamic_from_key(*full, v);
+            dynamic_from_key(*full, dyn.caps(), 1, 3, v);
             v.strides[0] = 32;
         }
         commands.push_back(dyn.apply(cmd, v));
@@ -1712,6 +1712,33 @@ void test_written_targets() {
     }
 }
 
+void test_dynamic_key_values() {
+    constexpr uint32_t dummy_binding = 16;
+    PipelineKey full{};
+    full.blend[0].mask = 5;
+    full.blend[2].mask = 15;
+    full.attribs[31] = {VK_FORMAT_R32G32B32A32_SFLOAT, dummy_binding, 0};
+    full.attribs[7] = {VK_FORMAT_R32_SFLOAT, 3, 12};
+    full.binding_rates = 1u << 3;
+    constexpr uint32_t colors = 5, inputs = (1u << 31) | (1u << 7);
+    DynamicValues fixed;
+    dynamic_from_key(full, {}, colors, inputs, fixed);
+    expect(!fixed.color_count && !fixed.attrib_slots && !fixed.bindings && !fixed.instanced,
+           "dynamic state: fixed values need no draw metadata");
+
+    DynamicCaps caps;
+    caps.blend = caps.vertex_input = true;
+    DynamicValues dynamic;
+    dynamic_from_key(full, caps, colors, inputs, dynamic);
+    expect(dynamic.color_count == 3 && dynamic.blend[0].mask == 5 &&
+           dynamic.blend[1].mask == 0 && dynamic.blend[2].mask == 15,
+           "dynamic state: a color hole still occupies its Vulkan array location");
+    expect(dynamic.attrib_slots == inputs && dynamic.bindings == ((1u << dummy_binding) | (1u << 3)) &&
+           dynamic.attribs[31].binding == dummy_binding && dynamic.attribs[7].offset == 12 &&
+           dynamic.attribs[6].format == 0 && dynamic.instanced == full.binding_rates,
+           "dynamic state: sparse vertex input preserves high locations, the dummy binding and instancing");
+}
+
 void test_substitution_keys() {
     PipelineKey wanted;
     wanted.samples = VK_SAMPLE_COUNT_4_BIT;
@@ -1759,6 +1786,7 @@ int main() {
     test_files();
     test_one_blend();
     test_written_targets();
+    test_dynamic_key_values();
     test_substitution_keys();
     test_queue();
     if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) {

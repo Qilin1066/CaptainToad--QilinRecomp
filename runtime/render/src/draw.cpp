@@ -2205,7 +2205,8 @@ DrawKeyResult& Replayer::drawn_state(Program& p, VkPrimitiveTopology vt, bool mi
     found->state = state_sum_, found->topology = uint32_t(vt), found->minus_w = minus_w, found->late_tests = late;
     found->id = ++draw_ids_;
     const nx::gpu::ShaderInfo *const vs = p.stage(Stage::vertex), *const fs = p.stage(Stage::fragment);
-    found->made = make_key(desc, targets, p.shared->content.lo, p.shared->content.hi, vs ? vs->input_mask : 0, fs ? fs->fragment_output_map : 0, gpu_);
+    const uint32_t vertex_inputs = vs ? vs->input_mask : 0;
+    found->made = make_key(desc, targets, p.shared->content.lo, p.shared->content.hi, vertex_inputs, fs ? fs->fragment_output_map : 0, gpu_);
     const KeyResult& made = found->made;
     if (fs)
         for (uint32_t k = 0; k < 8; ++k)
@@ -2221,9 +2222,18 @@ DrawKeyResult& Replayer::drawn_state(Program& p, VkPrimitiveTopology vt, bool mi
     found->key.late_tests = late;
     store_->note_drawn(*p.shared, desc, found->key);
     // What of the dynamic state the key holds: the same until it changes (strides too: they are part of the state).
-    dynamic_from_key(made.key, found->values);
-    for (uint32_t s = 0; s < 16; ++s)
-        if (made.streams >> s & 1) found->values.strides[s] = s < draw_.streams.size() ? draw_.streams[s].stride : 0;
+    const DynamicCaps& caps = dyn_.caps();
+    dynamic_from_key(made.key, caps, targets.slots, vertex_inputs, found->values);
+    if (caps.vertex_input) {
+        for (uint32_t remaining = made.streams; remaining; remaining &= remaining - 1) {
+            const auto s = static_cast<uint32_t>(std::countr_zero(remaining));
+            if (s < draw_.streams.size()) found->values.strides[s] = draw_.streams[s].stride;
+        }
+    }
+    if (stats_on_) {
+        if (!caps.blend) stats_[kBakedBlendSlotsSkipped] += std::bit_width(targets.slots & 0xFFu);
+        stats_[kDynamicAttribSlotsSkipped] += 32 - (caps.vertex_input ? std::popcount(vertex_inputs) : 0);
+    }
     return *found;
 }
 
