@@ -126,7 +126,7 @@ TargetFormats predict_targets(const PipelineDesc& d, const qilin::host::Gpu& g) 
             color ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
         if (color == depth_slot || !(features & need)) return;
         t.formats[slot] = f;
-        t.has[slot] = true;
+        t.slots |= 1u << slot;
     };
     for (size_t k = 0; k < 8; ++k) pick(d.color_nvn[k], false, k);
     pick(d.depth_nvn, true, 8);
@@ -151,7 +151,7 @@ KeyResult make_key(const PipelineDesc& d, const TargetFormats& t, uint64_t progr
     const uint32_t written = g.independent_blend ? written_targets(d.masks, outputs) : 0xFF;
     int first_target = -1;
     for (uint32_t k = 0; k < 8; ++k) {
-        if (!t.has[k]) {
+        if (!(t.slots >> k & 1)) {
             if (!g.independent_blend && first_target >= 0) key.blend[k] = key.blend[first_target];
             continue;
         }
@@ -172,7 +172,7 @@ KeyResult make_key(const PipelineDesc& d, const TargetFormats& t, uint64_t progr
     }
     if (!g.independent_blend && first_target > 0)
         for (int k = 0; k < first_target; ++k) key.blend[k] = key.blend[first_target];  // (the rule counts empty slots too)
-    key.depth_format = t.has[8] ? uint32_t(t.formats[8]) : 0;
+    key.depth_format = t.slots & (1u << 8) ? uint32_t(t.formats[8]) : 0;
     key.samples = uint32_t(t.samples);
     key.topology_class = uint32_t(topology_class(VkPrimitiveTopology(d.topology)));
     VkPolygonMode mode = d.polygon_mode == 0   ? VK_POLYGON_MODE_POINT

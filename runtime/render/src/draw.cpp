@@ -1263,8 +1263,11 @@ void Replayer::drop_hidden_loads(Program& p, const DrawKeyResult& state, uint32_
     const nx::gpu::ShaderInfo *vs = p.stage(Stage::vertex), *fs = p.stage(Stage::fragment);
     if (!vs || !fs || p.stages.size() != 2 || vs->clip_distances) return;
     uint32_t hidden = 0;
-    for (uint32_t k = 0; k < pass_used_; ++k) {
-        if (!pass_has_[k] || pass_color_[k].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || key.blend[k].enable) continue;
+    const uint32_t occupied_colors = pass_format_slots_ & 0xFF;
+    if (stats_on_) stats_[kHiddenLoadSlotsSkipped] += pass_used_ - std::popcount(occupied_colors);
+    for (uint32_t remaining = occupied_colors; remaining; remaining &= remaining - 1) {
+        const auto k = static_cast<uint32_t>(std::countr_zero(remaining));
+        if (pass_color_[k].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || key.blend[k].enable) continue;
         const uint32_t channels = channels_of(pass_formats_[k]);
         if ((key.blend[k].mask & fs->fragment_output_map >> (4 * k) & channels) == channels) hidden |= 1u << k;
     }
@@ -1281,13 +1284,14 @@ void Replayer::drop_hidden_loads(Program& p, const DrawKeyResult& state, uint32_
     if (!covers({at.data(), count - count % 3}, v.viewport, pass_area_.extent.width, pass_area_.extent.height,
                 state.minus_w, v.cull, VkFrontFace(v.front_face)))
         return;
-    for (uint32_t k = 0; k < pass_used_; ++k)
-        if (hidden >> k & 1) {
-            pass_color_[k].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-            if (owed_ && k < targets_.colors.size() && targets_.colors[k] == owed_ && pass_extents_[k].width == pass_area_.extent.width &&
-                pass_extents_[k].height == pass_area_.extent.height)
-                owed_ = 0;
-        }
+    if (stats_on_) stats_[kHiddenLoadSlotsSkipped] += pass_used_ - std::popcount(hidden);
+    for (uint32_t remaining = hidden; remaining; remaining &= remaining - 1) {
+        const auto k = static_cast<uint32_t>(std::countr_zero(remaining));
+        pass_color_[k].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        if (owed_ && k < targets_.colors.size() && targets_.colors[k] == owed_ && pass_extents_[k].width == pass_area_.extent.width &&
+            pass_extents_[k].height == pass_area_.extent.height)
+            owed_ = 0;
+    }
 }
 
 // Whether the draw that is being replayed may be the last of the frame, which only puts a picture on the window texture: by
@@ -2104,7 +2108,7 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
     std::snprintf(buf, sizeof buf, "; masks %x blend %x targets", draw_.masks.masks, draw_.color.blend_enable);
     line += buf;
     for (uint32_t k = 0; k < 9; ++k)
-        if (pass_has_[k]) line += " " + std::to_string(k) + ":" + std::to_string(int(pass_formats_[k]));
+        if (pass_format_slots_ >> k & 1) line += " " + std::to_string(k) + ":" + std::to_string(int(pass_formats_[k]));
     std::snprintf(buf, sizeof buf, "; viewport %s%g,%g %gx%g scissor %d,%d %ux%u area %ux%u origin %u depth mode %u clip %d",
                   viewport_set_ ? "" : "(unset) ", double(viewport_.x), double(viewport_.y), double(viewport_.w),
                   double(viewport_.h), scissor_.x, scissor_.y, scissor_.w, scissor_.h, pass_area_.extent.width,
@@ -2162,14 +2166,12 @@ DrawKeyResult& Replayer::drawn_state(Program& p, VkPrimitiveTopology vt, bool mi
     }
     static int attribs_missing = 0, modes = 0;
     PipelineDesc desc;
-    for (uint32_t k = 0; k < 8; ++k) desc.color_nvn[k] = pass_has_[k] ? pass_nvn_[k] : 0;
-    desc.depth_nvn = pass_has_[8] ? pass_nvn_[8] : 0;
+    std::copy_n(pass_nvn_.begin(), std::size(desc.color_nvn), desc.color_nvn);
+    desc.depth_nvn = pass_nvn_[8];
     desc.samples = uint32_t(pass_samples_);
     describe_state(desc, draw_, vt, minus_w);
     desc.late_tests = late;
-    TargetFormats targets;
-    for (size_t k = 0; k < 9; ++k) targets.formats[k] = pass_formats_[k], targets.has[k] = pass_has_[k];
-    targets.samples = pass_samples_;
+    const TargetFormats targets{pass_formats_, pass_format_slots_, pass_samples_};
     if (p.drawn.size() >= 64) p.drawn.clear();  // (a state that never comes again, over and over)
     auto* const found = p.drawn.emplace_back(std::make_shared<DrawKeyResult>()).get();
     found->insertion_index = uint8_t(p.drawn.size() - 1);
@@ -2258,7 +2260,7 @@ Program* Replayer::reads_in_place(Program& p, std::vector<TexUse>& uses, VkPrimi
     if (attachment <= 0) return nullptr;
     if (stats_on_) ++stats_[kFeedbackSlotScansSkipped];
     const auto slot = uint32_t(attachment);
-    if (slot >= 8 || !pass_has_[slot] || pass_targets_.views[slot] != TargetView{}) return nullptr;
+    if (slot >= 8 || !(pass_format_slots_ >> slot & 1) || pass_targets_.views[slot] != TargetView{}) return nullptr;
     Texture* const t = find_texture(u);
     const SamplerDesc& s = u.sampler->desc;
     if (!t || t->gpu.levels != 1 || t->gpu.layers != 1 || u.view.base_level || u.view.base_layer ||
@@ -2289,7 +2291,11 @@ Program* Replayer::reads_in_place(Program& p, std::vector<TexUse>& uses, VkPrimi
     if (!own.made && presents_seen_ >= own.retry_at) make_program(own);
     if (!own.made || !own.valid || !own.shared) return nullptr;
     // (Its states are told apart by the targets set, and these are the pass's.)
-    if (variant->formats != pass_formats_ || variant->has != pass_has_) own.drawn.clear(), variant->formats = pass_formats_, variant->has = pass_has_;
+    if (variant->formats != pass_formats_ || variant->slots != pass_format_slots_) {
+        own.drawn.clear();
+        variant->formats = pass_formats_;
+        variant->slots = pass_format_slots_;
+    }
     const DrawKeyResult& state = drawn_state(own, vt, minus_w);
     if (!state.entry && !store_->ready(*own.shared, state.key)) return nullptr;
     if (state.entry && (state.entry->state.load(std::memory_order_acquire) != 2 || !state.entry->pipeline)) return nullptr;
@@ -2477,7 +2483,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     const StencilValues& sf = draw_.stencil.front;
     const StencilValues& sb = draw_.stencil.back;
     const SetDepthStencil& ds = draw_.depth_stencil;
-    const bool depth = pass_has_[8] && !in_place;  // (which has none of its own)
+    const bool depth = (pass_format_slots_ & kDepthWritten) && !in_place;  // (which has none of its own)
     DynamicValues& dv = found->values;  // (every value the key doesn't hold is set here)
     dv.viewport = vp;
     dv.scissor = scissor;

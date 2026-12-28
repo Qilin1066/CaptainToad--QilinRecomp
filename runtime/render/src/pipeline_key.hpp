@@ -39,7 +39,7 @@ static_assert(std::has_unique_object_representations_v<PipelineDesc>,
 // The formats of a pass on a draw's targets: 0..7 colour, 8 depth.
 struct TargetFormats {
     std::array<VkFormat, 9> formats{};
-    std::array<bool, 9> has{};
+    uint32_t slots = 0;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
 };
 // What the renderer makes of these NVN formats as render targets (its fallbacks included), for building ahead.

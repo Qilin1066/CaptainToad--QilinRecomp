@@ -280,7 +280,8 @@ enum Stat : uint32_t {
     kFixedFeedbackLodsUsed, kFeedbackPoolSourcesReused, kSameDrawFeedbackCopiesReused,
     kCleanCopyMipsSkipped, kJoinBarrierEntriesSkipped, kIndexedMipBarriers, kOverwrittenColorClearsSkipped,
     kHeldDrainLookupsSkipped, kHeldQueueDuplicatesSkipped, kHeldUnclearedSlotsSkipped, kHeldEmptyAliasSlotsSkipped,
-    kClearFormatLookupsSkipped, kFloatClearColorsCopied, kStatCount
+    kClearFormatLookupsSkipped, kFloatClearColorsCopied, kTileLoadSlotsSkipped, kTileStoreSlotsSkipped,
+    kHiddenLoadSlotsSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -384,7 +385,7 @@ struct Program {
         uint32_t offsets[2]{};
         uint32_t channels = 0;             // of the target, that it looks at
         std::array<VkFormat, 9> formats{};  // of the pass it was last drawn in
-        std::array<bool, 9> has{};
+        uint32_t slots = 0;
     };
     std::shared_ptr<InPlace> in_place;
     void set_stages(std::vector<ShaderStage> bindings);
@@ -1165,8 +1166,7 @@ private:
         VkViewport viewport{};
         bool lower_left = false, valid = false;
     } viewport_cache_;
-    std::array<bool, 9> pass_has_{};  // colour slots 0..7 and depth in the open pass
-    uint32_t pass_format_slots_ = 0;
+    uint32_t pass_format_slots_ = 0;  // occupied colour slots 0..7 and depth at 8
     std::array<VkFormat, 9> pass_formats_{};
     std::array<uint32_t, 9> pass_nvn_{};  // the targets' NVN formats (the pipeline manifest's)
     std::array<Numeric, 8> pass_color_numeric_{};  // the resolved Vulkan colour attachments' clear types

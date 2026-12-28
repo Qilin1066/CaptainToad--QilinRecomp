@@ -1664,7 +1664,9 @@ void catch_crashes() {}
 // Without independentBlend all of a pipeline's colour targets have one blend state, those it has no image for too.
 void test_one_blend() {
     TargetFormats targets;
-    for (const size_t k : {1, 3}) targets.has[k] = true, targets.formats[k] = VK_FORMAT_R8G8B8A8_UNORM;
+    for (const size_t k : {1, 3}) targets.slots |= 1u << k, targets.formats[k] = VK_FORMAT_R8G8B8A8_UNORM;
+    targets.formats[0] = targets.formats[2] = VK_FORMAT_R8G8B8A8_UNORM;
+    targets.formats[8] = VK_FORMAT_D32_SFLOAT;
     PipelineDesc desc;
     desc.masks = 0x00007350;
     qilin::host::Gpu gpu;
@@ -1673,7 +1675,12 @@ void test_one_blend() {
         const PipelineKey key = make_key(desc, targets, 1, 2, 0, 0, gpu).key;
         bool same = true;
         for (size_t k = 0; k < 4; ++k) same = same && std::memcmp(&key.blend[k], &key.blend[1], sizeof key.blend[1]) == 0;
-        expect(key.blend[1].mask == 5 && same == !each && !key.color_formats[0] && !key.color_formats[2], "key: one blend state for all targets, empty ones too");
+        expect(key.blend[1].mask == 5 && same == !each && !key.color_formats[0] && !key.color_formats[2] && !key.depth_format,
+               "key: one blend state for all targets, empty ones too");
+        auto with_depth = targets;
+        with_depth.slots |= 1u << 8;
+        expect(make_key(desc, with_depth, 1, 2, 0, 0, gpu).key.depth_format == VK_FORMAT_D32_SFLOAT,
+               "key: the occupied depth slot enables its resolved format");
     }
 }
 

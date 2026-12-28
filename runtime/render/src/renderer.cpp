@@ -746,7 +746,8 @@ void Replayer::log_stats(uint64_t presents) {
         "fixed-feedback-lods-used", "feedback-pool-sources-reused", "same-draw-feedback-copies-reused",
         "clean-copy-mips-skipped", "join-barrier-entries-skipped", "indexed-mip-barriers", "overwritten-color-clears-skipped",
         "held-drain-lookups-skipped", "held-queue-duplicates-skipped", "held-uncleared-slots-skipped", "held-empty-alias-slots-skipped",
-        "clear-format-lookups-skipped", "float-clear-colors-copied"};
+        "clear-format-lookups-skipped", "float-clear-colors-copied", "tile-load-slots-skipped", "tile-store-slots-skipped",
+        "hidden-load-slots-skipped"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -2063,7 +2064,6 @@ bool Replayer::begin_pass() {
     bool formats_changed = false;
     const auto set_format = [&](size_t slot, VkFormat format, uint32_t nvn) {
         format_slots |= 1u << slot;
-        pass_has_[slot] = true;
         const bool format_changed = pass_formats_[slot] != format;
         if (!format_changed && pass_nvn_[slot] == nvn) return;
         if (format_changed && slot < pass_color_numeric_.size()) pass_color_numeric_[slot] = numeric_of(format);
@@ -2084,7 +2084,6 @@ bool Replayer::begin_pass() {
     };
     pass_used_ = 0;
     pass_clear_slots_ = 0;
-    pass_has_ = {};
     pass_write_pending_ = pass_base_readback_ = 0;
     pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
     pass_volume_ = false;
@@ -2202,8 +2201,8 @@ bool Replayer::begin_pass() {
     }
     if (formats_changed || format_slots != pass_format_slots_ || previous_samples != pass_samples_) {
         uint64_t h = uint64_t(pass_samples_);
-        for (size_t k = 0; k < pass_has_.size(); ++k)
-            h = mixed(h, pass_has_[k] ? uint64_t(pass_formats_[k]) << 32 | pass_nvn_[k] : ~uint64_t{0});
+        for (size_t k = 0; k < pass_formats_.size(); ++k)
+            h = mixed(h, format_slots >> k & 1 ? uint64_t(pass_formats_[k]) << 32 | pass_nvn_[k] : ~uint64_t{0});
         key_part(kPartTargets, h);
     } else if (stats_on_) {
         ++stats_[kPassFormatsReused];
@@ -2215,7 +2214,7 @@ bool Replayer::begin_pass() {
         depth_bias_guest_bits_ = guest_bits;
         update_depth_bias_plan();
     }
-    if (!pass_used_ && !pass_has_[8]) return false;
+    if (!format_slots) return false;
     pass_area_ = {{0, 0}, {width, height}};
     pass_open_ = true;
     return true;
@@ -2225,16 +2224,22 @@ bool Replayer::begin_pass() {
 // in tiles moves all of a target each time.
 void Replayer::leave_alone() {
     uint32_t all = 0;
-    for (uint32_t k = 0; k < pass_used_; ++k)
-        if (pass_has_[k] && pass_color_[k].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) all |= 1u << k;
-    if (pass_has_[8] && !pass_depth_read_ && pass_depth_.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+    const uint32_t occupied_colors = pass_format_slots_ & 0xFF;
+    if (stats_on_) stats_[kTileLoadSlotsSkipped] += pass_used_ - std::popcount(occupied_colors);
+    for (uint32_t remaining = occupied_colors; remaining; remaining &= remaining - 1) {
+        const auto k = std::countr_zero(remaining);
+        if (pass_color_[k].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) all |= 1u << k;
+    }
+    if ((pass_format_slots_ & kDepthWritten) && !pass_depth_read_ && pass_depth_.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
         pass_stencil_.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
         all |= kDepthWritten | (gpu_.load_none ? kDepthTested : 0);
     if (pass_local_ != kNoSlot) all &= ~(1u | 1u << pass_local_);  // (what is drawn between reads the one and darkens the other)
     if (!all) return;
     pass_kept_ = all & ~used_ahead(all);
-    for (uint32_t k = 0; k < pass_used_; ++k) {
-        if (!(pass_kept_ >> k & 1)) continue;
+    const uint32_t kept_colors = pass_kept_ & 0xFF;
+    if (stats_on_) stats_[kTileStoreSlotsSkipped] += pass_used_ - std::popcount(kept_colors);
+    for (uint32_t remaining = kept_colors; remaining; remaining &= remaining - 1) {
+        const auto k = std::countr_zero(remaining);
         pass_color_[k].storeOp = VK_ATTACHMENT_STORE_OP_NONE;
         if (gpu_.load_none) pass_color_[k].loadOp = VK_ATTACHMENT_LOAD_OP_NONE_KHR;
     }
@@ -2253,15 +2258,15 @@ void Replayer::start_pass() {
     ri.layerCount = 1;
     ri.colorAttachmentCount = pass_used_;
     ri.pColorAttachments = pass_color_.data();
-    if (pass_has_[8]) {
+    if (pass_format_slots_ & kDepthWritten) {
         if (pass_depth_aspect_ & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &pass_depth_;
         if (pass_depth_aspect_ & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &pass_stencil_;
     }
     if (passes_->on()) {
         std::string what = std::to_string(pass_area_.extent.width) + "x" + std::to_string(pass_area_.extent.height);
         char part[64];
-        for (size_t k = 0; k < pass_has_.size(); ++k) {
-            if (!pass_has_[k]) continue;
+        for (uint32_t remaining = pass_format_slots_; remaining; remaining &= remaining - 1) {
+            const auto k = static_cast<uint32_t>(std::countr_zero(remaining));
             const VkAttachmentLoadOp load = k == 8 ? pass_depth_.loadOp : pass_color_[k].loadOp;
             std::snprintf(part, sizeof part, " %s%x:%llx%s", k == 8 ? "depth " : "", pass_nvn_[k],
                           static_cast<unsigned long long>(k == 8 ? targets_.depth : targets_.colors[k]),
@@ -2375,7 +2380,7 @@ bool Replayer::hold_clears() {
         }
         if (stats_on_) stats_[kHeldEmptyAliasSlotsSkipped] += k - std::popcount(earlier);
     }
-    if (stats_on_) stats_[kHeldUnclearedSlotsSkipped] += pass_has_.size() - std::popcount(pass_clear_slots_);
+    if (stats_on_) stats_[kHeldUnclearedSlotsSkipped] += pass_formats_.size() - std::popcount(pass_clear_slots_);
     for (uint32_t deferred = pass_clear_slots_; deferred; deferred &= deferred - 1) {
         const auto k = std::countr_zero(deferred);
         if (stats_on_) ++stats_[kHeldClearLookupsSkipped];
@@ -2556,7 +2561,7 @@ void Replayer::clear_color(const ClearColor& c) {
     if ((c.mask & 0xF) == 0 || c.index >= targets_.colors.size() || c.index >= 8 || !targets_.colors[c.index]) return;
     if ((c.mask & 0xF) != 0xF) return masked_clear(c.index, c.rgba, c.mask & 0xF);
     if (pass_kept_ >> c.index & 1) end_pass();
-    if (!begin_pass() || !pass_has_[c.index]) return;
+    if (!begin_pass() || !(pass_format_slots_ >> c.index & 1)) return;
     ++stats_[kClears];
     trace_event("clear colour", targets_.colors[c.index]);
     const VkRect2D rect = clear_rect();
@@ -2590,7 +2595,7 @@ void Replayer::clear_color(const ClearColor& c) {
 
 void Replayer::clear_depth_stencil(const ClearDepthStencil& c) {
     if (pass_depth_read_ || (pass_kept_ & (kDepthWritten | kDepthTested))) end_pass();
-    if (!targets_.depth || !begin_pass() || !pass_has_[8]) return;
+    if (!targets_.depth || !begin_pass() || !(pass_format_slots_ & kDepthWritten)) return;
     ++stats_[kClears];
     trace_event("clear depth", targets_.depth);
     if (stats_on_) ++stats_[kDepthClearLookupsSkipped];
@@ -2600,7 +2605,7 @@ void Replayer::clear_depth_stencil(const ClearDepthStencil& c) {
         aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
     } else if (bits && (pass_depth_aspect_ & VK_IMAGE_ASPECT_STENCIL_BIT)) {
         masked_stencil_clear(c.stencil & 0xFF, bits);
-        if (!c.clear_depth || !begin_pass() || !pass_has_[8]) return;
+        if (!c.clear_depth || !begin_pass() || !(pass_format_slots_ & kDepthWritten)) return;
     }
     aspect &= pass_depth_aspect_;
     const VkRect2D rect = clear_rect();
