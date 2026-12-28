@@ -60,6 +60,7 @@ private:
     Entries::iterator erase(Entries::iterator e);
     void enqueue(TextureId id, Entry& e);
     void cancel(Entry& e);
+    bool finish_read(TextureId id, uint64_t turn);
     bool take(TextureId id, const TextureDesc& desc, LinearData& out, Fingerprint fingerprint);
 
     mutable std::mutex mutex_;
@@ -71,7 +72,7 @@ private:
     size_t bytes_ = 0;
     uint64_t turns_ = 0;
     bool started_ = false, refused_ = false, busy_ = false;
-    TextureDesc reading_;  // while busy_: the one being decoded
+    TextureDesc reading_;  // the worker's source until its snapshot is ready
     const TextureDesc* checking_ = nullptr;  // the renderer's one in-progress fingerprint
     Counts counts_;
 };

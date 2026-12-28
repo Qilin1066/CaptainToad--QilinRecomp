@@ -80,8 +80,9 @@ struct LinearData {
 // The regions describe any source row padding retained in staging. `max_output` bounds all planned output bytes.
 // `shared`: with the row crew's help (the renderer's thread, which a picture waits for).
 // `source_check` hashes the same source snapshot used for decoding, for checking the result at first draw.
+// With a source check, `snapshot_ready` is called after the last guest read. Return false to discard the snapshot.
 bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& out,
                  const std::function<uint8_t*(size_t bytes)>& place = {}, bool shared = true, size_t max_output = SIZE_MAX,
-                 TextureSourceCheck* source_check = nullptr);
+                 TextureSourceCheck* source_check = nullptr, const std::function<bool()>& snapshot_ready = {});
 
 }  // namespace nx::render::detail

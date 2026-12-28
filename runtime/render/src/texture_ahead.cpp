@@ -163,8 +163,16 @@ void TextureAhead::leave_memory(const uint8_t* memory, uint64_t size) {
     }
     idle_.notify_all();
     idle_.wait(lock, [&] {
-        return (!busy_ || !lies_there(reading_)) && (!checking_ || !lies_there(*checking_));
+        return !lies_there(reading_) && (!checking_ || !lies_there(*checking_));
     });
+}
+
+bool TextureAhead::finish_read(TextureId id, uint64_t turn) {
+    const std::lock_guard lock(mutex_);
+    reading_ = {};
+    idle_.notify_all();
+    const auto current = entries_.find(id);
+    return current != entries_.end() && current->second.turn == turn;
 }
 
 void TextureAhead::wait_idle() {
@@ -200,11 +208,13 @@ void TextureAhead::work() {
         TextureSourceCheck source;
         const bool decoded = [&] {
             const qilin::host::MayFail spare;  // (a head start isn't worth waiting for memory)
-            return linear_data(desc, format, data, {}, false, kMostBytes, &source);
+            const auto snapshot_ready = [&] { return finish_read(id, turn); };
+            return linear_data(desc, format, data, {}, false, kMostBytes, &source, std::cref(snapshot_ready));
         }();
         scratch = std::move(data.scratch);
         lock.lock();
         busy_ = false;
+        reading_ = {};  // The layout or snapshot allocation may have failed before finish_read.
         const auto now = entries_.find(id);
         if (decoded && now != entries_.end() && now->second.turn == turn) {
             Entry& e = now->second;

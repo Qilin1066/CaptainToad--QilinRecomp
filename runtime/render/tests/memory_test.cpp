@@ -706,6 +706,25 @@ void test_texture_ahead(const qilin::host::Gpu& gpu) {
         expect(decoded && source.fingerprint(original.data()) == source.hash &&
                    source.fingerprint(block.data()) != source.hash && std::ranges::equal(output, expected.bytes),
                "texture ahead: a packed decode and its fingerprint use the same source snapshot");
+        block = original;
+        output.fill(0);
+        const bool copied = linear_data(packed, format, result, [&](size_t size) -> uint8_t* {
+            return size == output.size() ? output.data() : nullptr;
+        }, false, output.size(), &source, [&] {
+            block[0] = 0xe0;
+            block[1] = 0x07;
+            return true;
+        });
+        expect(copied && source.fingerprint(original.data()) == source.hash &&
+                   source.fingerprint(block.data()) != source.hash && std::ranges::equal(output, expected.bytes),
+               "texture ahead: the source can be reused as soon as the snapshot is ready");
+        bool placed = false;
+        const bool canceled = !linear_data(packed, format, result, [&](size_t) -> uint8_t* {
+            placed = true;
+            return output.data();
+        }, false, output.size(), &source, [] { return false; });
+        expect(canceled && !placed && result.bytes.empty() && result.regions.empty(),
+               "texture ahead: a canceled snapshot never starts decoding");
     }
     std::mt19937 rng(8001);
     constexpr uint32_t kSide = 512;

@@ -152,7 +152,7 @@ std::span<uint8_t> TextureScratch::for_write(size_t size) {
 
 bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& out,
                  const std::function<uint8_t*(size_t bytes)>& place, bool shared, size_t max_output,
-                 TextureSourceCheck* source_check) try {
+                 TextureSourceCheck* source_check, const std::function<bool()>& snapshot_ready) try {
     out.regions.clear();
     const auto fail = [&] {
         out.bytes.clear();
@@ -262,6 +262,7 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
         const auto frozen = scratch.last(tiled_size);
         std::memcpy(frozen.data(), storage, tiled_size);
         storage = frozen.data();
+        if (snapshot_ready && !snapshot_ready()) return fail();
     }
     std::span<const uint8_t> input;
     if (tight && !source_check) {
@@ -292,6 +293,7 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
     }
 
     if (source_check) {
+        if (desc.stride && snapshot_ready && !snapshot_ready()) return fail();
         if (desc.stride && !tight) {
             // Hash the packed rows in the same boundaries the later check uses for the pitched source.
             *source_check = {size_t(row_bytes), size_t(rows), desc.stride};
