@@ -56,7 +56,7 @@ public:
                      std::span<const std::string> shots, bool return_hash = true);
 
 private:
-    void write_pngs(std::span<const std::string> names, uint64_t frame, uint32_t width, uint32_t height,
+    void write_pngs(std::span<const std::string> names, bool numbered, uint64_t frame, uint32_t width, uint32_t height,
                     std::span<const uint8_t> rgba, uint64_t hash);
     void record_png(std::string_view stem, uint64_t frame, uint32_t width, uint32_t height, uint64_t hash, bool named,
                     size_t encoded_size, uint32_t encoded_crc);

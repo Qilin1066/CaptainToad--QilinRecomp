@@ -92,6 +92,25 @@ Capture::Capture(Options options, Log log) : options_(std::move(options)), log_(
         error_ = "a screenshot limit needs a screenshot folder";
         return;
     }
+    std::filesystem::path hashes;
+    if (!options_.hashes.empty() && options_.hashes != "1") {
+        try {
+            hashes = qilin::native_path(options_.hashes);
+        } catch (const std::runtime_error&) {
+            error_ = "invalid path for picture hashes";
+            return;
+        }
+        if (!qilin::rt::valid_file_path(hashes)) {
+            error_ = "invalid path for picture hashes";
+            return;
+        }
+        std::error_code ec;
+        const auto status = std::filesystem::status(hashes, ec);
+        if ((ec || !std::filesystem::is_regular_file(status)) && status.type() != std::filesystem::file_type::not_found) {
+            error_ = "cannot write the hash file " + options_.hashes;
+            return;
+        }
+    }
     if (!options_.shot_dir.empty()) {
         if (!qilin::rt::valid_file_path(options_.shot_dir)) {
             error_ = "invalid folder for pictures";
@@ -110,58 +129,45 @@ Capture::Capture(Options options, Log log) : options_(std::move(options)), log_(
             return;
         }
     }
+    const auto index_path = options_.shot_dir / "shots.csv";
+    const auto discard_new_index = [&] {
+        if (index_.is_open()) index_.close();
+        std::error_code ec;
+        std::filesystem::remove(index_path, ec);
+    };
     if (options_.shot_index) {
-        const auto path = options_.shot_dir / "shots.csv";
-        std::filesystem::path hashes;
-        if (!options_.hashes.empty() && options_.hashes != "1") {
-            try {
-                hashes = qilin::native_path(options_.hashes);
-            } catch (const std::runtime_error&) {
-                error_ = "invalid path for picture hashes";
-                return;
-            }
-            if (!qilin::rt::valid_file_path(hashes)) {
-                error_ = "invalid path for picture hashes";
-                return;
-            }
+        if (!hashes.empty()) {
             std::error_code hash_error, index_error;
             const auto hash_target = std::filesystem::weakly_canonical(hashes, hash_error);
-            const auto index = std::filesystem::weakly_canonical(path, index_error);
+            const auto index = std::filesystem::weakly_canonical(index_path, index_error);
             if (!hash_error && !index_error && hash_target == index) {
                 error_ = "picture hashes and the screenshot index need different files";
                 return;
             }
         }
         std::error_code ec;
-        if (!qilin::rt::write_new_file_atomically(path, "frame,file,width,height,hash,kind,bytes,crc32\n", &ec)) {
-            error_ = "cannot create the screenshot index " + qilin::utf8_path(path) + " (" + ec.message() + ")";
+        if (!qilin::rt::write_new_file_atomically(index_path, "frame,file,width,height,hash,kind,bytes,crc32\n", &ec)) {
+            error_ = "cannot create the screenshot index " + qilin::utf8_path(index_path) + " (" + ec.message() + ")";
             return;
         }
-        if (!hashes.empty() && std::filesystem::equivalent(hashes, path, ec)) {
-            std::filesystem::remove(path, ec);
+        if (!hashes.empty() && std::filesystem::equivalent(hashes, index_path, ec)) {
+            discard_new_index();
             error_ = "picture hashes and the screenshot index need different files";
             return;
         }
-        index_.open(path, std::ios::binary | std::ios::app);
+        index_.open(index_path, std::ios::binary | std::ios::app);
         if (!index_) {
-            error_ = "cannot append to the screenshot index " + qilin::utf8_path(path);
+            discard_new_index();
+            error_ = "cannot append to the screenshot index " + qilin::utf8_path(index_path);
             return;
         }
     }
-    if (!options_.hashes.empty() && options_.hashes != "1") {
-        try {
-            const auto path = qilin::native_path(options_.hashes);
-            if (qilin::rt::valid_file_path(path)) {
-                std::error_code ec;
-                const auto status = std::filesystem::status(path, ec);
-                if ((!ec && std::filesystem::is_regular_file(status)) || status.type() == std::filesystem::file_type::not_found)
-                    out_.open(path, std::ios::trunc);
-            }
-        } catch (const std::runtime_error&) {
-            error_ = "invalid path for picture hashes";
-            return;
+    if (!hashes.empty()) {
+        out_.open(hashes, std::ios::trunc);
+        if (!out_) {
+            if (options_.shot_index) discard_new_index();
+            error_ = "cannot write the hash file " + options_.hashes;
         }
-        if (!out_.is_open()) error_ = "cannot write the hash file " + options_.hashes;
     }
 }
 
@@ -199,22 +205,12 @@ uint64_t Capture::picture(uint64_t frame, uint32_t width, uint32_t height, std::
             log_("hash " + line);
         }
     }
-    if (capture_shots) {
-        if (by_frame && !shots.empty() && std::ranges::none_of(shots, &std::string::empty)) {
-            std::vector<std::string> names(shots.begin(), shots.end());
-            names.emplace_back();
-            write_pngs(names, frame, width, height, rgba, hash);
-        } else if (!shots.empty()) {
-            write_pngs(shots, frame, width, height, rgba, hash);
-        } else if (by_frame) {
-            const std::string unnamed;
-            write_pngs(std::span(&unnamed, 1), frame, width, height, rgba, hash);
-        }
-    }
+    if (capture_shots && (by_frame || !shots.empty()))
+        write_pngs(shots, by_frame, frame, width, height, rgba, hash);
     return saved_hash ? hash : 0;
 }
 
-void Capture::write_pngs(std::span<const std::string> names, uint64_t frame, uint32_t width, uint32_t height,
+void Capture::write_pngs(std::span<const std::string> names, bool numbered, uint64_t frame, uint32_t width, uint32_t height,
                          std::span<const uint8_t> rgba, uint64_t hash) {
     std::vector<uint8_t> png;
     uint32_t encoded_crc = 0;
@@ -226,14 +222,16 @@ void Capture::write_pngs(std::span<const std::string> names, uint64_t frame, uin
     char by_frame[32];
     std::snprintf(by_frame, sizeof by_frame, "frame_%08llu", static_cast<unsigned long long>(frame));
     std::set<std::string_view> written;
-    for (const auto& name : names) {
+    const size_t count = names.size() + (numbered && std::ranges::none_of(names, &std::string::empty) ? 1 : 0);
+    for (size_t i = 0; i < count; ++i) {
+        const std::string_view name = i < names.size() ? std::string_view(names[i]) : std::string_view{};
         if (!name.empty() && !valid_script_name(name)) {
             output_failed_ = true;
             log_("frame " + std::to_string(frame) + ": invalid screenshot name");
             continue;
         }
-        const std::string_view stem = name.empty() ? std::string_view(by_frame) : std::string_view(name);
-        if (names.size() > 1 && written.contains(stem)) continue;
+        const std::string_view stem = name.empty() ? std::string_view(by_frame) : name;
+        if (count > 1 && written.contains(stem)) continue;
         const bool reached_count = options_.shot_limit && shots_written_ == options_.shot_limit;
         const bool reached_bytes = options_.shot_byte_limit && projected_bytes > options_.shot_byte_limit - shot_bytes_written_;
         if (reached_count || reached_bytes) {
@@ -243,7 +241,7 @@ void Capture::write_pngs(std::span<const std::string> names, uint64_t frame, uin
             return;
         }
         const auto file = options_.shot_dir / (std::string(stem) + ".png");
-        if (names.size() == 1) {
+        if (count == 1) {
             qilin::host::PngChecksum encoded;
             if (!qilin::host::replace_capture(file, [&](std::FILE* staged) {
                     return qilin::host::write_rgb_png(staged, rgba, width, height, index_.is_open() ? &encoded : nullptr);

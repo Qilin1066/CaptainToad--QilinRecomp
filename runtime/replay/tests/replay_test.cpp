@@ -524,6 +524,25 @@ void capture_tests() {
     check(!rp::Capture(bad, nullptr).ok() && read_lines(dir / "hashes.txt") == lines,
           "an invalid screenshot folder preserves the previous hash log");
     {
+        rp::Capture::Options failed_start;
+        failed_start.shot_dir = dir / "retry-capture";
+        failed_start.shot_index = true;
+        failed_start.hashes = (dir / "missing-parent" / "hashes.txt").string();
+        check(!rp::Capture(failed_start, nullptr).ok() &&
+                  !std::filesystem::exists(failed_start.shot_dir / "shots.csv"),
+              "a hash file that fails to open leaves no screenshot index behind");
+        failed_start.hashes = (dir / "retry-capture-hashes.txt").string();
+        rp::parse_frames("9", failed_start.shot_frames, error);
+        rp::Capture retried(failed_start, nullptr);
+        const std::vector<std::string> names{"", "retry", ""};
+        retried.picture(9, 4, 2, pic, names);
+        check(retried.ok() && !retried.failed() &&
+                  read_lines(failed_start.shot_dir / "shots.csv").size() == 3 &&
+                  std::filesystem::is_regular_file(failed_start.shot_dir / "frame_00000009.png") &&
+                  std::filesystem::is_regular_file(failed_start.shot_dir / "retry.png"),
+              "retrying in the same folder can record one numbered and one named shot");
+    }
+    {
         rp::Capture::Options only_pictures;
         only_pictures.shot_dir = o.shot_dir;
         std::vector<std::string> messages;
