@@ -1201,23 +1201,14 @@ VkPipeline PipelineStore::build_linked(const ProgramTemplate& t, const PipelineK
 
 VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
     if (device_lost_.load(std::memory_order_relaxed)) return VK_NULL_HANDLE;
+    using State = ComputeEntry::State;
+    std::unique_lock lock(mutex_);
     ComputeEntry* e = nullptr;
-    bool created = false;
-    {
-        std::lock_guard lock(mutex_);
-        auto& slot = compute_[t.content];
-        created = !slot;
-        if (!slot) slot = std::make_unique<ComputeEntry>(), slot->program = &t;
-        e = slot.get();
-    }
-    if (created) record(t, nullptr);
-    if (e->state.load(std::memory_order_acquire) == 2) {
-        if (e->pipeline || !draw || !due_again(*e)) return e->pipeline;
-        e->state.store(0, std::memory_order_release);
-    }
-    int free = 0;
-    const bool build_here = e->state.compare_exchange_strong(free, 1);
-    if (!build_here && free == 2) return e->pipeline;
+    const auto known = compute_.find(t.content);
+    const bool created = known == compute_.end();
+    if (created) e = compute_.emplace(t.content, std::make_unique<ComputeEntry>()).first->second.get();
+    else e = known->second.get();
+    if (e->state == State::done && (e->pipeline || !draw || !due_again(*e))) return e->pipeline;
     // A dispatch can't be skipped or drawn with a stand-in: its pipeline is built (or waited for) here. Building ahead
     // does every compute program first, so this is only a dispatch in the first moments of a first start.
     const auto t_wait = Clock::now();
@@ -1233,37 +1224,48 @@ VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
             if (in_play) s.gameplay_waited_.add(ns);
         }
     } waited{*this, draw, draw && !loading(), t_wait};
-    if (build_here) {
-        const auto t0 = Clock::now();
-        auto st = vk<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
-        st.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        st.module = t.modules[size_t(Stage::compute)];
-        st.pName = "main";
-        auto ci = vk<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
-        ci.stage = st;
-        ci.layout = t.layout;
-        VkPipeline pl = VK_NULL_HANDLE;
-        const VkResult made = report_creation(vkCreateComputePipelines(gpu_.device, cache_, 1, &ci, nullptr, &pl),
-                                              "vkCreateComputePipelines");
-        e->no_memory = qilin::host::out_of_memory(made);
-        if (made != VK_SUCCESS) {
-            pl = VK_NULL_HANDLE;
-            failed_.fetch_add(1, std::memory_order_relaxed);
-        } else {
-            compute_built_.add(ns_since(t0));
-        }
-        cache_dirty_.store(true, std::memory_order_relaxed);
-        {
-            std::lock_guard lock(mutex_);
-            e->pipeline = pl;
-            e->state.store(2, std::memory_order_release);
-        }
-        built_.notify_all();
-    } else {
-        std::unique_lock lock(mutex_);
-        built_.wait(lock, [&] { return e->state.load(std::memory_order_acquire) == 2; });
+    if (e->state == State::building) {
+        built_.wait(lock, [&] { return e->state == State::done; });
+        return e->pipeline;
     }
-    return e->pipeline;
+    e->state = State::building;
+    lock.unlock();
+    if (created) {
+        try {
+            record(t, nullptr);
+        } catch (const std::exception&) {
+            // A cache journal entry is optional. The dispatch still needs its pipeline.
+        }
+    }
+    const auto t0 = Clock::now();
+    auto ci = vk<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
+    ci.stage = vk<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = t.modules[size_t(Stage::compute)];
+    ci.stage.pName = "main";
+    ci.layout = t.layout;
+    VkPipeline pl = VK_NULL_HANDLE;
+    VkResult made = VK_ERROR_OUT_OF_HOST_MEMORY;
+    try {
+        made = report_creation(vkCreateComputePipelines(gpu_.device, cache_, 1, &ci, nullptr, &pl),
+                               "vkCreateComputePipelines");
+    } catch (const std::exception&) {
+        // Publish failure so a dispatch waiting for this attempt can return.
+    }
+    if (made != VK_SUCCESS) {
+        pl = VK_NULL_HANDLE;
+        failed_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        compute_built_.add(ns_since(t0));
+    }
+    cache_dirty_.store(true, std::memory_order_relaxed);
+    lock.lock();
+    e->no_memory = qilin::host::out_of_memory(made);
+    e->pipeline = pl;
+    e->state = State::done;
+    lock.unlock();
+    built_.notify_all();
+    return pl;
 }
 
 // ---- building ahead ---------------------------------------------------------------------------------------------

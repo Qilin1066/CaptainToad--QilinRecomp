@@ -22,6 +22,7 @@
 #include <future>
 #include <map>
 #include <memory>
+#include <new>
 #include <random>
 #include <thread>
 #include <vector>
@@ -719,6 +720,45 @@ void test_store(const std::filesystem::path& folder) {
                    "compute device loss: the worker reports the failure to the renderer");
         }
         interrupted.shutdown(false);
+
+        PipelineStore retried(dev.gpu, options, 0);
+        program = retried.program(stages);
+        expect(program && program->valid, "compute retry: program is ready");
+        if (program && program->valid) {
+            const auto create = std::exchange(vkCreateComputePipelines,
+                +[](VkDevice, VkPipelineCache, uint32_t, const VkComputePipelineCreateInfo*,
+                    const VkAllocationCallbacks*, VkPipeline*) -> VkResult { throw std::bad_alloc{}; });
+            bool failed = false;
+            try {
+                failed = retried.compute(*program, true) == VK_NULL_HANDLE;
+            } catch (const std::bad_alloc&) {
+            }
+            vkCreateComputePipelines = create;
+            expect(failed && retried.stats().failed == 1, "compute retry: an interrupted build publishes a failed result");
+            if (failed) {
+                expect(!retried.compute(*program, true), "compute retry: memory failure is not retried immediately");
+                for (unsigned frame = 0; frame < 180; ++frame) retried.end_frame();
+                compute_build_entered.store(false);
+                finish_compute_build.store(false);
+                create_compute = std::exchange(vkCreateComputePipelines, hold_compute_build);
+                auto dispatch = std::async(std::launch::async, [&] { return retried.compute(*program, true); });
+                compute_build_entered.wait(false, std::memory_order_acquire);
+                std::atomic<bool> prebuild_started{false};
+                auto prebuild = std::async(std::launch::async, [&] {
+                    prebuild_started.store(true, std::memory_order_release);
+                    prebuild_started.notify_one();
+                    return retried.compute(*program);
+                });
+                prebuild_started.wait(false, std::memory_order_acquire);
+                const auto before_release = prebuild.wait_for(std::chrono::milliseconds(40));
+                finish_compute_build.store(true, std::memory_order_release);
+                finish_compute_build.notify_one();
+                const VkPipeline built = dispatch.get(), used = prebuild.get();
+                vkCreateComputePipelines = create;
+                expect(before_release == std::future_status::timeout && built && used == built && retried.stats().compute == 1,
+                       "compute retry: dispatch and prebuild share the recovered pipeline");
+            }
+        }
     }
     {
         PipelineOptions empty;

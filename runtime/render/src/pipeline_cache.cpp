@@ -214,8 +214,11 @@ CacheRead cache_payload(std::span<const uint8_t> file, const DeviceIds* ids, std
 }
 
 void append_record(std::string& bytes, const KeyRecord& r) {
-    put(bytes, r);
-    put(bytes, hash64(&r, sizeof r));
+    const uint64_t checksum = hash64(&r, sizeof r);
+    const size_t at = bytes.size();
+    bytes.resize(at + sizeof r + sizeof checksum);
+    std::memcpy(bytes.data() + at, &r, sizeof r);
+    std::memcpy(bytes.data() + at + sizeof r, &checksum, sizeof checksum);
 }
 
 }  // namespace
@@ -428,7 +431,13 @@ void PipelineStore::record(const ProgramTemplate& t, const PipelineKey* key) {
     } else if (!known_compute_.insert(t.content).second) {
         return;
     }
-    append_record(journal_new_, r);
+    try {
+        append_record(journal_new_, r);
+    } catch (...) {
+        if (key) known_.erase(*key);
+        else known_compute_.erase(t.content);
+        throw;
+    }
     recorded_count_.fetch_add(1, std::memory_order_relaxed);
 }
 

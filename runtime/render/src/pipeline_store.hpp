@@ -341,8 +341,8 @@ public:
 
 private:
     struct ComputeEntry {
-        const ProgramTemplate* program = nullptr;
-        std::atomic<int> state{0};
+        enum class State { idle, building, done };
+        State state = State::idle;  // all fields guarded by mutex_
         VkPipeline pipeline = VK_NULL_HANDLE;
         bool no_memory = false;    // when done: failed only for want of memory
         unsigned retries = 0;      // (main thread)
