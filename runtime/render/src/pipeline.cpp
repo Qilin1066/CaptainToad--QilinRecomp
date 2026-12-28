@@ -205,7 +205,8 @@ void Replayer::draw_progress(GpuImage& img) {
     if (!store_->options().progress_bar) return;
     const PipelinePrebuild p = store_->prebuild_progress();
     if (!p.running || !p.total) return;
-    if (img.format != VK_FORMAT_R8G8B8A8_UNORM && img.format != VK_FORMAT_B8G8R8A8_UNORM) return;
+    if (img.format != VK_FORMAT_R8G8B8A8_UNORM && img.format != VK_FORMAT_B8G8R8A8_UNORM &&
+        img.format != VK_FORMAT_R8G8B8A8_SRGB && img.format != VK_FORMAT_B8G8R8A8_SRGB) return;
     const uint32_t h = std::clamp(img.height / 90, 2u, 12u), w = img.width;
     if (img.height <= h) return;
     const uint32_t lit = uint32_t(uint64_t(w) * std::min(p.done, p.total) / p.total);

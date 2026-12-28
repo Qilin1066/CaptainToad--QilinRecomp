@@ -199,7 +199,7 @@ struct GpuImage {
     uint32_t width = 1, height = 1, depth = 1, layers = 1, levels = 1;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     bool presented = false;  // shown by the display: it and the view-retired hook hear of its end
-    VkImageView shown_view = VK_NULL_HANDLE;  // of a window texture shown itself: its stored values (UNORM)
+    VkImageView shown_view = VK_NULL_HANDLE;  // display view of the stored values (UNORM)
     VkDeviceSize bytes = 0;  // its memory (TOAD_VK_MEMSTATS)
     uint32_t heap = 0;       // the memory heap that memory is in
     uint64_t serial = 0;     // this image's number: never another's, as a handle made again can be
@@ -878,7 +878,7 @@ private:
     void capture_scene(const SceneCapture& scene);
     void set_scene_depth(TextureId depth);
     void apply_fsr3(const SceneCapture& scene, Texture& color, Texture& depth, bool reset);
-    bool generate_fsr3_frame(GpuImage& with_hud);
+    bool generate_fsr3_frame(GpuImage& with_hud, const PresentFrame& source);
     void restore_fsr3_target();
     bool init_camera_motion();
     bool init_object_motion();
@@ -1012,6 +1012,7 @@ private:
     void present_replayed(uint64_t ticket, bool has_image);
     bool pump_may_hold_ = false;
     VkImageView shown_as_it_is(GpuImage& img, const Rect& area);
+    VkImageView present_view(GpuImage& img, VkFormat format);
     uint64_t flip_wait_ns_ = 0;  // the last present's wait for its flip (not counted as its work)
     void draw_progress(GpuImage& img);  // the prebuild's bar over a picture (in TRANSFER_DST)
 

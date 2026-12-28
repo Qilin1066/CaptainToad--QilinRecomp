@@ -1091,6 +1091,62 @@ int main() {
         }
     }
 
+    // A multisampled sRGB window resolves in its storage format and presents through a view of its encoded bytes.
+    {
+        constexpr VkFormat srgb = VK_FORMAT_R8G8B8A8_SRGB;
+        constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        VkImageFormatProperties limits{};
+        if (vkGetPhysicalDeviceImageFormatProperties(display.gpu().physical, srgb, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                     usage, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, &limits) == VK_SUCCESS &&
+            (limits.sampleCounts & VK_SAMPLE_COUNT_4_BIT)) {
+            static std::map<VkImage, VkFormat> formats;
+            static PFN_vkCreateImage create;
+            static PFN_vkCmdResolveImage resolve;
+            static unsigned resolves, matching;
+            formats.clear();
+            resolves = matching = 0;
+            create = std::exchange(vkCreateImage, +[](VkDevice device, const VkImageCreateInfo* info,
+                                                      const VkAllocationCallbacks* callbacks, VkImage* out) -> VkResult {
+                const VkResult result = create(device, info, callbacks, out);
+                if (result == VK_SUCCESS) formats[*out] = info->format;
+                return result;
+            });
+            resolve = std::exchange(vkCmdResolveImage, +[](VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout,
+                                                          VkImage dst, VkImageLayout dst_layout, uint32_t count,
+                                                          const VkImageResolve* regions) {
+                ++resolves;
+                if (formats[src] == srgb && formats[dst] == srgb) {
+                    ++matching;
+                    resolve(cmd, src, src_layout, dst, dst_layout, count, regions);
+                }
+            });
+            constexpr TextureId plain = 0x22305, msaa = 0x22306;
+            TextureDesc desc = target_desc(0x38, 12, 8, true);
+            create_texture(plain, desc);
+            desc.dim = Dim::D2Multisample;
+            desc.samples = 4;
+            create_texture(msaa, desc);
+            const auto draw_window = [&](TextureId target) {
+                run({SetScissor{whole()}, SetRenderTargets{{target}, 0, {}}, ClearColor{0, {0.25f, 0.5f, 0.75f, 1}, 0xF}});
+                present(target, 0, {2, 2, 8, 4});
+                pump();
+                finish();
+                return screenshot();
+            };
+            const Screenshot reference = draw_window(plain), resolved = draw_window(msaa);
+            vkCreateImage = create;
+            vkCmdResolveImage = resolve;
+            expect(resolves == 1 && matching == 1, "present: multisampled sRGB uses matching resolve formats");
+            if (matching == 1)
+                expect(reference.width == 8 && reference.height == 4 && !reference.rgba.empty() &&
+                           resolved.width == reference.width && resolved.height == reference.height && resolved.rgba == reference.rgba,
+                       "present: resolved and single-sample sRGB crops expose the same encoded pixels");
+            destroy_texture(plain);
+            destroy_texture(msaa);
+        }
+    }
+
     // 3. Uploads: a 16x16 block-linear texture (blocks of 2 GOBs) and a pitch texture with padded rows, copied in.
     std::vector<uint8_t> tiled(2 * 512);  // 64 bytes (16 texels) wide, 16 rows: one block of 2 GOBs
     for (uint32_t y = 0; y < 16; ++y)

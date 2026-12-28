@@ -2018,9 +2018,9 @@ void Replayer::restore_fsr3_target() {
     fsr3_composite_ = std::exchange(target->second.gpu, std::exchange(fsr3_original_, {}));
 }
 
-bool Replayer::generate_fsr3_frame(GpuImage& with_hud) {
+bool Replayer::generate_fsr3_frame(GpuImage& with_hud, const PresentFrame& source) {
     using namespace qilin::host;
-    if (!fsr3_.generation || fsr3_frame_ != presents_seen_ || with_hud.format != VK_FORMAT_R8G8B8A8_UNORM) return false;
+    if (!fsr3_.generation || fsr3_frame_ != presents_seen_ || source.format != VK_FORMAT_R8G8B8A8_UNORM) return false;
     const auto found = textures().find(fsr3_scene_.depth);
     if (found == textures().end()) return false;
     Texture& depth = found->second;
@@ -2063,7 +2063,7 @@ bool Replayer::generate_fsr3_frame(GpuImage& with_hud) {
 
     const bool reset = fsr3_reset_ || fsr3_last_generated_ + 1 != presents_seen_;
     const Fsr3FgInput in{fsr3_hudless_.image, with_hud.image, fsr3_generated_.image,
-                         hudless_view, with_hud.view, fsr3_generated_.view, encoded, w, h, depth_view, camera_motion_.view,
+                         hudless_view, source.view, fsr3_generated_.view, encoded, w, h, depth_view, camera_motion_.view,
                          depth.gpu.width, depth.gpu.height, fsr3_dx_, fsr3_dy_, fsr3_scene_.near_plane,
                          fsr3_scene_.far_plane, fsr3_scene_.fov_y, fsr3_dt_ms_, reset, presents_seen_,
                          uint32_t(cur_ - frames_.data())};
@@ -3055,6 +3055,10 @@ VkImageView Replayer::shown_as_it_is(GpuImage& img, const Rect& area) {
         return VK_NULL_HANDLE;
     const VkFormat format = shown_format(img.format);
     if (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_B8G8R8A8_UNORM) return VK_NULL_HANDLE;
+    return present_view(img, format);
+}
+
+VkImageView Replayer::present_view(GpuImage& img, VkFormat format) {
     if (!img.shown_view) {
         auto usage = vk<VkImageViewUsageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);
         usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -3150,14 +3154,18 @@ bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop, 
     // kept inside the texture: what is shown. None, or nothing left of it: all of it.
     const auto [cx, cy, cw, ch] = scaled_present_crop(crop, t->desc.width, t->desc.height, src.width, src.height);
     const VkImageView own_view = direct ? VK_NULL_HANDLE : shown_as_it_is(src, {cx, cy, cw, ch});
+    VkImageView copied_view = dst.view;
     if (direct) {
         barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     } else if (own_view) {
         barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     } else {
-        if (!dst || dst.width != cw || dst.height != ch || dst.format != format) {
+        const bool resolve = src.samples != VK_SAMPLE_COUNT_1_BIT;
+        // Vulkan requires matching formats for a resolve. The display still samples the stored bytes through UNORM.
+        const VkFormat storage_format = resolve ? src.format : format;
+        if (!dst || dst.width != cw || dst.height != ch || dst.format != storage_format) {
             retire(dst);  // (not the one shown now: that's the other)
-            dst = make_image(format, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, cw, ch, 1, 1, 1, false, false);
+            dst = make_image(storage_format, VK_IMAGE_ASPECT_COLOR_BIT, Dim::D2, cw, ch, 1, 1, 1, false, false);
             dst.presented = true;
             if (!dst || !(dst.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
                 note(failed, 10, "present: the display can't sample VkFormat %d", int(format));
@@ -3166,6 +3174,11 @@ bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop, 
                 return false;
             }
         }
+        copied_view = dst.format == format ? dst.view : present_view(dst, format);
+        if (!copied_view) {
+            restore_fsr3_target();
+            return false;
+        }
         queue_barrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         queue_barrier(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true, true);
         flush_barriers();
@@ -3173,7 +3186,7 @@ bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop, 
         r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         r.srcOffset = {cx, cy, 0};
         r.extent = {cw, ch, 1};
-        if (src.samples == VK_SAMPLE_COUNT_1_BIT) {
+        if (!resolve) {
             vkCmdCopyImage(cur_->cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
         } else {
@@ -3189,13 +3202,13 @@ bool Replayer::present(TextureId id, uint64_t ticket, uint64_t flip, Rect crop, 
     }
     record_dumps(presents_seen_);  // (this present's number)
     PresentFrame shown = own_view ? PresentFrame{src.image, own_view, src.width, src.height, format}
-                                  : PresentFrame{dst.image, dst.view, dst.width, dst.height, format};
+                                  : PresentFrame{dst.image, copied_view, dst.width, dst.height, format};
     if (direct) shown.format = dst.format;
     PresentFrame generated{};
     const auto pace = pacing::inputs();
     const float refresh = fsr3_.generation ? display_.refresh_rate() : 0;
     const bool insert_frame = refresh > 0 && pace.frame_rate > 0 && refresh + 0.5f >= 2.0f * float(pace.frame_rate);
-    if ((insert_frame || (fsr3_.trace && !display_.sdl_window())) && generate_fsr3_frame(dst)) {
+    if ((insert_frame || (fsr3_.trace && !display_.sdl_window())) && generate_fsr3_frame(dst, shown)) {
         if (insert_frame) {
             const auto& pic = fsr3_generated_;
             generated = {pic.image, pic.view, pic.width, pic.height, pic.format};
