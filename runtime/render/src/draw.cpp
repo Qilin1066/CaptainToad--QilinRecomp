@@ -1340,7 +1340,7 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
     auto& bindings = descriptor_bindings_;
     for (auto& set : bindings) set.clear();
     auto write_buffer = [&](uint32_t set, uint32_t binding, VkDescriptorType type, const Slice& sl, VkDeviceSize max) {
-        if (set >= p.sets.size() || p.sets[set].empty()) return;
+        if (!p.uses_set(set)) return;
         bindings[set].push_back({binding, 0, type, 0, std::bit_cast<uint64_t>(sl.buffer), sl.offset, range_of(sl, max)});
     };
     const VkDeviceSize max_ubo = gpu_.properties.limits.maxUniformBufferRange;
@@ -1356,7 +1356,7 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
         }
     }
     for (const TexUse& u : uses) {
-        if (u.set >= p.sets.size() || p.sets[u.set].empty()) continue;
+        if (!p.uses_set(u.set)) continue;
         if (u.buffer) {
             const auto type = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
             bindings[u.set].push_back({u.binding, u.element, type, 0, std::bit_cast<uint64_t>(texel_view(u)), 0, 0});
@@ -1378,7 +1378,7 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
     uint32_t to_bind = 0;
     for (uint32_t s = 0; s < 4; ++s) {
         std::vector<ResourceBinding>& now = bindings[s];
-        if (p.sets[s].empty()) {
+        if (!p.uses_set(s)) {
             batch.sets[s] = VK_NULL_HANDLE, batch.set_layouts[s] = p.set_layouts[s];
             continue;
         }

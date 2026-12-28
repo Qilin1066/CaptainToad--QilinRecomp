@@ -107,8 +107,10 @@ void Replayer::make_program(Program& p) {
     p.compute = t->compute;
     p.modules = t->modules;
     p.set_layouts = t->set_layouts;
-    p.sets = t->sets;
     p.set_kinds = t->set_kinds;
+    p.used_sets = 0;
+    for (size_t s = 0; s < t->sets.size(); ++s)
+        if (!t->sets[s].empty()) p.used_sets |= 1u << s;
     p.layout = t->layout;
     p.buffer_places.clear();
     p.texture_uses.clear();
@@ -123,20 +125,20 @@ void Replayer::make_program(Program& p) {
     for (size_t k = 0; k < p.stages.size(); ++k) {
         const auto& info = *p.stages[k].info;
         for (const auto& u : info.uniform_buffers) {
-            if (u.set >= p.sets.size()) continue;
+            if (u.set >= t->sets.size()) continue;
             const uint32_t reach = reach_of(info.stage, u);
             if (p.set_kinds[u.set] == SetKind::offsets) {
                 p.uniform_places[u.set].push_back({u.binding, u.slot, k, reach});
             } else {
                 // A shared descriptor may be used farther into the buffer by another stage.
-                const auto& set = p.sets[u.set];
+                const auto& set = t->sets[u.set];
                 const auto b = std::ranges::find(set, u.binding, &SetBinding::binding);
                 const uint32_t extent = b != set.end() && std::has_single_bit(b->stages) ? reach : UINT32_MAX;
                 p.buffer_places.push_back({k, u.set, u.binding, u.slot, extent});
             }
         }
         for (const auto& b : info.storage_buffers)
-            if (b.set < p.sets.size()) p.buffer_places.push_back({k, b.set, b.binding, 0, 0, &b});
+            if (b.set < t->sets.size()) p.buffer_places.push_back({k, b.set, b.binding, 0, 0, &b});
         const bool vertex = info.stage != Stage::fragment && info.stage != Stage::compute;
         const auto add_texture = [&](const nx::gpu::TextureBinding& binding, bool storage) {
             const bool buffer = (binding.sampler_type & nx::gpu::kSamplerDimMask) == nx::gpu::kSamplerBuffer;

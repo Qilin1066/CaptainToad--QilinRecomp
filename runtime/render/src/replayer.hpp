@@ -259,8 +259,9 @@ struct Program {
     const ProgramTemplate* shared = nullptr;
     std::array<VkShaderModule, 6> modules{};
     std::array<VkDescriptorSetLayout, 4> set_layouts{};
-    std::array<std::vector<SetBinding>, 4> sets;
     std::array<SetKind, 4> set_kinds{};
+    uint32_t used_sets = 0;  // layout slots containing at least one descriptor
+    bool uses_set(uint32_t set) const { return set < set_layouts.size() && ((used_sets >> set) & 1u); }
     // What the sets of uniform buffers alone hold, by binding: a bank of a stage's, or the support buffer.
     struct UniformPlace {
         uint32_t binding = 0, slot = 0;

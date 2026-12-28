@@ -510,23 +510,24 @@ const ProgramTemplate* PipelineStore::program(std::span<const ShaderStage> stage
 
 const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gpu::ShaderInfo*, 6>& infos,
                                                    std::unique_ptr<ProgramTemplate>* passing) {
-    auto t = std::make_unique<ProgramTemplate>();
     KeyRecord r;
     for (size_t s = 0; s < 6; ++s)
         if (infos[s]) {
             r.stage_mask |= 1u << s;
             r.stages[s] = stage_hash(*infos[s]);
         }
-    t->content = program_hash(r);
+    const Hash128 content = program_hash(r);
+    {
+        std::lock_guard lock(mutex_);
+        if (auto it = templates_.find(content); it != templates_.end()) return passing ? nullptr : it->second.get();
+    }
+    auto t = std::make_unique<ProgramTemplate>();
+    t->content = content;
     t->stage_mask = r.stage_mask;
     t->stage_hashes = r.stages;
     t->infos = infos;
     if (const auto* const last = infos[size_t(Stage::fragment)])
         t->in_place = std::ranges::any_of(last->textures, [](const auto& x) { return (x.flags & kReadInPlace) != 0; });
-    {
-        std::lock_guard lock(mutex_);
-        if (auto it = templates_.find(t->content); it != templates_.end()) return passing ? nullptr : it->second.get();
-    }
     t->valid = t->stage_mask != 0;
     static const ProgramTemplate no_memory = [] {
         ProgramTemplate p;
@@ -625,7 +626,6 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
 
     if (passing) return (*passing = std::move(t)).get();
     std::lock_guard lock(mutex_);
-    const Hash128 content = t->content;
     const auto it = templates_.try_emplace(content, std::move(t)).first;  // (or another thread's, made meanwhile)
     return it->second.get();
 }
