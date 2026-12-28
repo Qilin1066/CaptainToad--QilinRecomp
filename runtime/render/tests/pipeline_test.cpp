@@ -777,6 +777,21 @@ void test_store(const std::filesystem::path& folder) {
     }
 
     {
+        PipelineOptions warm = o;
+        warm.prewarm = true;
+        warm.manifest = false;
+        PipelineStore partial(dev.gpu, warm, 0);
+        const PipelineStore::KeyedStage pack[] = {{nx::gpu::ShaderKey{1}, &vs}};
+        partial.prebuild_now(pack);
+        expect(partial.stats().record_loaded == 2 && partial.stats().prebuild_jobs == 0,
+               "partial shader pack: the journal is loaded but its fragment stage is missing");
+        partial.announce(stages);
+        partial.wait_idle();
+        expect(partial.stats().built_at_load == 2 && partial.stats().graphics == 2,
+               "partial shader pack: the game supplies the missing stage and both recorded states prewarm");
+    }
+
+    {
         const auto keys = only(store_folder, ".keys");
         std::vector<uint8_t> bytes;
         std::vector<KeyRecord> records;

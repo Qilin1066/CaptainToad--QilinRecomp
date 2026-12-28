@@ -394,6 +394,7 @@ private:
     VkPipeline closest(const ProgramTemplate& t, const PipelineKey& key, const GraphicsEntry* self);
     bool queue_build(GraphicsEntry& e);
     void optimize_later(GraphicsEntry& e);
+    std::vector<KeyRecord> take_recorded(Hash128 content);
     // A program the game just created (announce) that this machine recorded states of: those built at once.
     void build_for_load(const ProgramTemplate& t);
     // The game is loading (main thread): the build at start, or a program created lately or still being built for.

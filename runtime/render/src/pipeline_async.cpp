@@ -1205,17 +1205,15 @@ VkPipeline PipelineStore::compute(const ProgramTemplate& t, bool draw) {
 
 // ---- building ahead ---------------------------------------------------------------------------------------------
 
+std::vector<KeyRecord> PipelineStore::take_recorded(Hash128 content) {
+    std::lock_guard lock(mutex_);
+    auto node = recorded_.extract(content);
+    return node.empty() ? std::vector<KeyRecord>{} : std::move(node.mapped());
+}
+
 // A program the game just created, on a worker: this machine's recorded states of it.
 void PipelineStore::build_for_load(const ProgramTemplate& t) {
-    std::vector<KeyRecord> records;
-    {
-        std::lock_guard lock(mutex_);
-        if (auto it = recorded_.find(t.content); it != recorded_.end()) {
-            records = std::move(it->second);
-            recorded_.erase(it);
-        }
-    }
-    for (const KeyRecord& r : records) {
+    for (const KeyRecord& r : take_recorded(t.content)) {
         if (shut_) return;
         if (r.compute) {
             compute(t);

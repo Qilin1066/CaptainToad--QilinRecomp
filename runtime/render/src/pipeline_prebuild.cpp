@@ -493,7 +493,6 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages, const nx
         enum Kind : uint8_t { graphics_job, compute_job, unseen_job } kind = graphics_job;
         const ProgramTemplate* t = nullptr;
         GraphicsEntry* e = nullptr;
-        PipelineKey key{};
         size_t program = 0;  // (the manifest's, for unseen_job)
     };
     std::vector<Job> jobs;
@@ -501,7 +500,7 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages, const nx
     auto add_graphics = [&](const ProgramTemplate* t, const PipelineKey& key) {
         bool created = false;
         GraphicsEntry* e = entry(*t, key, created);
-        if (created) jobs.push_back({Job::graphics_job, t, e, key, 0});
+        if (created) jobs.push_back({Job::graphics_job, nullptr, e});
         return created;
     };
     Manifest m;
@@ -560,7 +559,7 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages, const nx
         std::array<const nx::gpu::ShaderInfo*, 6> infos{};
         infos[size_t(Stage::compute)] = info;
         const ProgramTemplate* t = program_from(infos);
-        if (t->valid && compute_seen.insert(t).second) jobs.push_back({Job::compute_job, t, nullptr, {}, 0}), ++computes;
+        if (t->valid && compute_seen.insert(t).second) jobs.push_back({Job::compute_job, t}), ++computes;
     }
 
     // The manifest's programs, those the pack has every stage of (and that are drawn here at all). Those nobody drew only
@@ -598,31 +597,39 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages, const nx
         manifest_known_ = true;
     }
 
-    // The journal's states (made under the same DynamicCaps), whose stages the pack has.
-    std::unordered_map<Hash128, std::vector<KeyRecord>, Hash128Hasher> records;
+    // Take journal states only after the pack provided a working program. The game can announce missing stages later.
+    struct JournalProgram {
+        Hash128 content;
+        std::array<const nx::gpu::ShaderInfo*, 6> infos{};
+    };
+    std::vector<JournalProgram> available;
     {
         std::lock_guard lock(mutex_);
-        records.swap(recorded_);  // (announce() has nothing left to do)
-    }
-    for (const auto& [content, recs] : records) {
-        if (recs.empty() || shut_) continue;
-        std::array<const nx::gpu::ShaderInfo*, 6> infos{};
-        bool all = true;
-        {
-            std::lock_guard lock(mutex_);
-            for (uint32_t s = 0; s < 6 && all; ++s) {
-                if (!(recs.front().stage_mask >> s & 1)) continue;
-                auto it = pack_index_.find(recs.front().stages[s]);
-                all = it != pack_index_.end();
-                if (all) infos[s] = it->second;
+        for (const auto& [content, recs] : recorded_) {
+            if (shut_) return;
+            if (recs.empty()) continue;
+            JournalProgram candidate{content};
+            const KeyRecord& first = recs.front();
+            bool all = true;
+            for (size_t s = 0; s < candidate.infos.size(); ++s) {
+                if (!(first.stage_mask >> s & 1)) continue;
+                const auto it = pack_index_.find(first.stages[s]);
+                if (it == pack_index_.end()) {
+                    all = false;
+                    break;
+                }
+                candidate.infos[s] = it->second;
             }
+            if (all) available.push_back(candidate);
         }
-        if (!all) continue;
-        const ProgramTemplate* t = program_from(infos);
+    }
+    for (const JournalProgram& candidate : available) {
+        if (shut_) return;
+        const ProgramTemplate* t = program_from(candidate.infos);
         if (!t->valid) continue;
-        for (const KeyRecord& r : recs) {
+        for (const KeyRecord& r : take_recorded(candidate.content)) {
             if (r.compute) {
-                if (compute_seen.insert(t).second) jobs.push_back({Job::compute_job, t, nullptr, {}, 0}), ++computes;
+                if (compute_seen.insert(t).second) jobs.push_back({Job::compute_job, t}), ++computes;
             } else if (drawable(*t)) {
                 from_record += add_graphics(t, r.key);
             }
@@ -684,7 +691,7 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages, const nx
     const size_t first_unseen = jobs.size();
     if (options_.unseen) {
         for (size_t k = 0; k < m.programs.size(); ++k)
-            if (!drawn[k]) jobs.push_back({Job::unseen_job, nullptr, nullptr, {}, k});
+            if (!drawn[k]) jobs.push_back({Job::unseen_job, nullptr, nullptr, k});
     }
     std::atomic<uint64_t> unseen{0};
     const auto build_unseen = [&](size_t k) {
