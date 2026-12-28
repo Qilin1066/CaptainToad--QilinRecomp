@@ -888,6 +888,7 @@ void Replayer::resolve_textures(const Program& p, std::vector<TexUse>& uses) {
             u.set = tb.set, u.binding = tb.binding, u.element = e;
             u.sampler_type = tb.sampler_type, u.storage = binding.storage, u.flags = tb.flags;
             u.vertex = binding.vertex, u.buffer = binding.buffer;
+            u.descriptor = binding.descriptor;
             const uint64_t h = handle(binding.stage, tb.handle_bank, tb.handle_word, e, binding.storage);
             const uint32_t ti = uint32_t(h & 0xFFFFF);
             if (pool && ti < pool->size()) {
@@ -1682,19 +1683,16 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
     };
     for (const TexUse& u : uses) {
         if (!p.uses_set(u.set)) continue;
+        const auto type = VkDescriptorType(u.descriptor);
+        if (stats_on_) ++stats_[kTextureDescriptorPlansUsed];
         if (u.buffer) {
-            const auto type = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
             bindings[u.set].push_back({u.binding, u.element, type, 0, std::bit_cast<uint64_t>(texel_view(u)), 0, 0});
         } else {
             VkImageView view = u.id ? u.view_handle : VK_NULL_HANDLE;
             VkImageLayout layout = u.layout;
             if (!view) view = dummy_view(u.sampler_type, u.storage), layout = VK_IMAGE_LAYOUT_GENERAL;
-            if (u.flags & kReadInPlace) {
-                bindings[u.set].push_back({u.binding, u.element, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 0, 0, std::bit_cast<uint64_t>(view), uint64_t(layout)});
-                continue;
-            }
-            const VkSampler samp = u.storage ? VK_NULL_HANDLE : (u.sampler ? sampler_for(*u.sampler) : dummy_sampler_);
-            const auto type = u.storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            const VkSampler samp = type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ? VK_NULL_HANDLE
+                                   : u.sampler ? sampler_for(*u.sampler) : dummy_sampler_;
             bindings[u.set].push_back({u.binding, u.element, type, 0, std::bit_cast<uint64_t>(samp), std::bit_cast<uint64_t>(view), uint64_t(layout)});
         }
     }
@@ -1758,34 +1756,45 @@ void Replayer::bind_resources(Program& p, VkPipelineBindPoint point, const std::
 VkBufferView Replayer::texel_view(const TexUse& u) {
     static int odd = 0;
     const VkBufferView stand_in = u.storage ? dummy_storage_texel_ : dummy_texel_;
-    auto it = u.id ? textures().find(u.id) : textures().end();
-    if (it == textures().end()) return stand_in;
-    const TextureDesc& d = it->second.desc;
+    Texture* const t = u.id ? find_texture(u) : nullptr;
+    if (!t) return stand_in;
+    const TextureDesc& d = t->desc;
     if (d.dim != Dim::Buffer || !d.memory) {
         note(odd, 5, "a buffer texture binding with a texture that isn't a buffer one: zeros bound");
         return stand_in;
     }
-    const HostFormat f = host_format(u.view.nvn_format ? u.view.nvn_format : d.nvn_format);
-    const VkFormatProperties& fp = format_properties(gpu_.physical, f.vk);
+    const uint32_t nvn = u.view.nvn_format ? u.view.nvn_format : d.nvn_format;
+    auto& plan = t->texel;
+    if (!plan.size || plan.nvn_format != nvn) {
+        const HostFormat f = host_format(nvn);
+        if (!f.vk || !f.bytes || f.block_width != 1) {
+            note(odd, 5, "buffer texture format 0x%x: the device can't read it as one", d.nvn_format);
+            return stand_in;
+        }
+        const auto features = format_properties(gpu_.physical, f.vk).bufferFeatures;
+        uint64_t size = std::min<uint64_t>(uint64_t(d.width) * f.bytes, d.storage_size ? d.storage_size : UINT64_MAX);
+        size = std::min<uint64_t>(size, uint64_t(gpu_.properties.limits.maxTexelBufferElements) * f.bytes);
+        plan = {size - size % f.bytes, nvn, f.vk, features};
+    } else if (stats_on_) {
+        ++stats_[kTexelPlansReused];
+    }
     const VkFormatFeatureFlags need =
         u.storage ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
-    if (!f.vk || !f.bytes || f.block_width != 1 || !(fp.bufferFeatures & need)) {
+    if (!(plan.features & need)) {
         note(odd, 5, "buffer texture format 0x%x: the device can't read it as one", d.nvn_format);
         return stand_in;
     }
-    uint64_t size = std::min<uint64_t>(uint64_t(d.width) * f.bytes, d.storage_size ? d.storage_size : UINT64_MAX);
-    size = std::min<uint64_t>(size, uint64_t(gpu_.properties.limits.maxTexelBufferElements) * f.bytes);
-    size -= size % f.bytes;
+    const uint64_t size = plan.size;
     if (!size) return stand_in;
     // Storage bindings share writable staging so a read-only binding can alias a writable one.
     const Slice s = copy_guest(d.memory, size, true, u.storage);
     if (u.storage && (u.flags & nx::gpu::kImageStore)) write_back(s);
-    const std::tuple<uintptr_t, uint64_t, VkFormat> key{reinterpret_cast<uintptr_t>(s.data), size, f.vk};
+    const std::tuple<uintptr_t, uint64_t, VkFormat> key{reinterpret_cast<uintptr_t>(s.data), size, plan.format};
     auto [view, inserted] = cur_->buffer_views.try_emplace(key, VK_NULL_HANDLE);
     if (!inserted) return view->second;
     auto ci = vk<VkBufferViewCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO);
     ci.buffer = s.buffer;
-    ci.format = f.vk;
+    ci.format = plan.format;
     ci.offset = s.offset;
     ci.range = size;
     with_room([&] { return vkCreateBufferView(gpu_.device, &ci, nullptr, &view->second); }, "vkCreateBufferView");
@@ -2192,7 +2201,7 @@ Program* Replayer::reads_in_place(Program& p, std::vector<TexUse>& uses, VkPrimi
     if (state.entry && (state.entry->state.load(std::memory_order_acquire) != 2 || !state.entry->pipeline)) return nullptr;
     if (!in_front(own, state, count, first, indices, index_type, base_vertex)) return nullptr;
     t->note_gpu_read(presents_seen_ + 1);
-    u.flags |= kReadInPlace;
+    u.descriptor = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
     u.view_handle = pass_color_[slot].imageView;
     u.layout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR;
     if (!pass_reading_) turn_local(true);

@@ -202,6 +202,17 @@ private:
 // TextureBinding::flags of a shader made by PipelineStore::in_place(): the texture is an input attachment.
 inline constexpr uint32_t kReadInPlace = 1u << 31;
 
+inline constexpr bool is_buffer_texture(uint32_t sampler_type) {
+    return (sampler_type & nx::gpu::kSamplerDimMask) == nx::gpu::kSamplerBuffer;
+}
+
+inline constexpr VkDescriptorType texture_descriptor_type(const nx::gpu::TextureBinding& binding, bool storage) {
+    if (is_buffer_texture(binding.sampler_type))
+        return storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+    if (storage) return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    return binding.flags & kReadInPlace ? VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+}
+
 // What a program's draws need from Vulkan: modules and layouts, shared by every program with the same code.
 struct ProgramTemplate {
     Hash128 content;

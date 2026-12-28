@@ -71,10 +71,6 @@ void add(std::vector<SetBinding>& set, uint32_t binding, VkDescriptorType type, 
     set.push_back({binding, type, std::max(count, 1u), st});
 }
 
-bool is_buffer_texture(uint32_t sampler_type) {
-    return (sampler_type & nx::gpu::kSamplerDimMask) == nx::gpu::kSamplerBuffer;
-}
-
 // The gpu library's depth remap (nx::gpu::kDepthRemapSpecId): a bool specialization constant in every stage that
 // writes gl_Position; true makes the stage end with z = (z + w) / 2, NVN's -1..1 clip depth as Vulkan's 0..1.
 using nx::gpu::kDepthRemapSpecId;
@@ -588,11 +584,7 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
         }
         for (const auto& x : info.textures)
             if (x.set < 4)
-                add(t->sets[x.set], x.binding,
-                    is_buffer_texture(x.sampler_type) ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
-                    : x.flags & kReadInPlace          ? VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
-                                                      : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                    x.array_length, bit);
+                add(t->sets[x.set], x.binding, texture_descriptor_type(x, false), x.array_length, bit);
         for (const auto& x : info.images) {
             const bool buffer = is_buffer_texture(x.sampler_type);
             if (x.flags & nx::gpu::kImageStore) {
@@ -600,9 +592,7 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
                 t->compute_writes_buffer |= buffer && info.stage == Stage::compute;
             }
             if (x.set < 4)
-                add(t->sets[x.set], x.binding,
-                    buffer ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                    x.array_length, bit);
+                add(t->sets[x.set], x.binding, texture_descriptor_type(x, true), x.array_length, bit);
         }
     }
     // A layout the driver refuses (out of memory, say) fails this program only, on whichever thread made it (often a

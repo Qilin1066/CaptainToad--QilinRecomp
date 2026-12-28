@@ -222,6 +222,12 @@ struct RecoveryRange {
 struct Texture {
     TextureDesc desc;
     HostFormat format;
+    struct TexelPlan {
+        uint64_t size = 0;
+        uint32_t nvn_format = 0;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        VkFormatFeatureFlags features = 0;
+    } texel;
     GpuImage gpu;
     bool dirty = false;       // guest texels newer than the image's
     bool uploadable = false;  // the image is in the format the guest data is in
@@ -263,7 +269,8 @@ enum Stat : uint32_t {
     kViewportsReused, kPolygonPlans, kPaddedVertexUploadsReused, kCompactIndexBytesSaved, kPreviousIndexUploadsReused,
     kVertexFetchLimitsReused, kInstanceDivisionsSkipped, kVertexSetupsReused,
     kPassFormatsReused, kEmptyHeldClearsSkipped, kAlphaTestPlans, kDepthBiasPlans, kDepthBiasPlansUsed, kReadySampledViews,
-    kSamplerEntryHits, kInactiveDescriptorSlotsSkipped, kDescriptorBindSlotsSkipped, kStatCount
+    kSamplerEntryHits, kInactiveDescriptorSlotsSkipped, kDescriptorBindSlotsSkipped,
+    kTextureDescriptorPlansUsed, kTexelPlansReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -320,6 +327,7 @@ struct Program {
         Stage stage;
         uint32_t elements;
         bool storage, buffer, vertex;
+        uint8_t descriptor;
     };
     std::vector<TextureUse> texture_uses;  // declarations in the order draws bind them
     bool sampled_images = false;
@@ -441,6 +449,7 @@ struct TexUse {
     uint32_t set = 0, binding = 0, element = 0, sampler_type = 0, flags = 0;
     bool storage = false, buffer = false;
     bool vertex = false;  // read before rasterization (a vertex or geometry shader)
+    uint8_t descriptor = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     TextureId id = 0;
     TextureView view;
     PoolEntry* entry = nullptr;

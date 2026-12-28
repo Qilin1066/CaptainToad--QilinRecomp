@@ -154,8 +154,9 @@ void Replayer::make_program(Program& p) {
             if (b.set < t->sets.size()) p.buffer_places.push_back({k, b.set, b.binding, 0, 0, &b});
         const bool vertex = info.stage != Stage::fragment && info.stage != Stage::compute;
         const auto add_texture = [&](const nx::gpu::TextureBinding& binding, bool storage) {
-            const bool buffer = (binding.sampler_type & nx::gpu::kSamplerDimMask) == nx::gpu::kSamplerBuffer;
-            p.texture_uses.push_back({&binding, info.stage, std::max(binding.array_length, 1u), storage, buffer, vertex});
+            const bool buffer = is_buffer_texture(binding.sampler_type);
+            p.texture_uses.push_back({&binding, info.stage, std::max(binding.array_length, 1u), storage, buffer, vertex,
+                                      uint8_t(texture_descriptor_type(binding, storage))});
             p.sampled_images |= !storage && !buffer;
             p.only_bound_handles &= binding.handle_bank == 2 || binding.handle_bank == UINT32_MAX;
         };

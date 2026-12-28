@@ -321,7 +321,10 @@ Replayer::Replayer(qilin::host::Display& display, std::string_view timing)
     update_depth_bias_plan();
     update_line_width();
     kept = {};
-    for (auto& [id, t] : textures()) t.format = host_format(t.desc.nvn_format);  // (another device may sample others)
+    for (auto& [id, t] : textures()) {
+        t.format = host_format(t.desc.nvn_format);  // another device may sample others
+        t.texel = {};
+    }
 }
 
 Replayer::~Replayer() {
@@ -731,7 +734,8 @@ void Replayer::log_stats(uint64_t presents) {
         "tile-program-lookups-skipped", "viewports-reused", "polygon-plans", "padded-vertex-uploads-reused", "compact-index-bytes-saved",
         "previous-index-uploads-reused", "vertex-fetch-limits-reused", "instance-divisions-skipped", "vertex-setups-reused",
         "pass-formats-reused", "empty-held-clears-skipped", "alpha-test-plans", "depth-bias-plans", "depth-bias-plans-used",
-        "ready-sampled-views", "sampler-entry-hits", "inactive-descriptor-slots-skipped", "descriptor-bind-slots-skipped"};
+        "ready-sampled-views", "sampler-entry-hits", "inactive-descriptor-slots-skipped", "descriptor-bind-slots-skipped",
+        "texture-descriptor-plans-used", "texel-plans-reused"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
