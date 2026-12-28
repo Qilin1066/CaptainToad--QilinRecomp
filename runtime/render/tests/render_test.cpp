@@ -439,9 +439,11 @@ VkPipeline last_bind = VK_NULL_HANDLE;
 PFN_vkCmdCopyImageToBuffer copy_image_to_buffer;
 PFN_vkCmdCopyImage copy_image;
 uint32_t feedback_copy_calls = 0, feedback_copy_levels = 0;
+uint32_t feedback_copy_regions = 0;
 VKAPI_ATTR void VKAPI_CALL count_feedback_copies(VkCommandBuffer cmd, VkImage src, VkImageLayout src_layout,
                                                 VkImage dst, VkImageLayout dst_layout, uint32_t count, const VkImageCopy* regions) {
     ++feedback_copy_calls;
+    feedback_copy_regions += count;
     for (uint32_t i = 0; i < count; ++i) feedback_copy_levels |= 1u << regions[i].srcSubresource.mipLevel;
     copy_image(cmd, src, src_layout, dst, dst_layout, count, regions);
 }
@@ -558,7 +560,7 @@ struct Driver {
     uint32_t closed = 0, open = 0;  // colour images made: of two formats at most and not for shaders to write, or of any
     uint32_t barriers = 0, passes = 0, graphics_compute_waits = 0, split_mip_transitions = 0;
     uint32_t shader_read_rebarriers = 0, attachment_reads = 0;
-    uint32_t mixed_mip_batches = 0, overlapping_mip_batches = 0;
+    uint32_t mixed_mip_batches = 0, overlapping_mip_batches = 0, opposing_mip_batches = 0;
     VkExtent2D last_render_extent{};
     uint32_t anisotropic_samplers = 0;
     int refuse_memory = 0, refuse_views = 0, refuse_samplers = 0;  // the next so many calls: out of memory
@@ -588,7 +590,7 @@ VKAPI_ATTR VkResult VKAPI_CALL watched_sampler(VkDevice device, const VkSamplerC
 }
 VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
     ++driver.barriers;
-    bool whole = false, partial = false, overlap = false;
+    bool whole = false, partial = false, overlap = false, opposing = false;
     for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
         const auto& barrier = info->pImageMemoryBarriers[i];
         if (barrier.subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS) {
@@ -598,6 +600,9 @@ VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependen
             for (uint32_t j = 0; j < info->imageMemoryBarrierCount; ++j) {
                 const auto& other = info->pImageMemoryBarriers[j];
                 overlap |= other.image == barrier.image && other.subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS;
+                opposing |= j < i && other.image == barrier.image && barrier.subresourceRange.levelCount == 1 &&
+                            other.subresourceRange.levelCount == 1 && other.subresourceRange.baseMipLevel == barrier.subresourceRange.baseMipLevel &&
+                            other.oldLayout != other.newLayout && other.oldLayout == barrier.newLayout && other.newLayout == barrier.oldLayout;
             }
         }
         if (barrier.oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
@@ -612,6 +617,7 @@ VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependen
     }
     if (whole && partial) ++driver.mixed_mip_batches;
     if (overlap) ++driver.overlapping_mip_batches;
+    if (opposing) ++driver.opposing_mip_batches;
     for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
         const auto& barrier = info->pMemoryBarriers[i];
         if (barrier.srcStageMask == VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT &&
@@ -3218,6 +3224,16 @@ int main() {
         finish();
         expect(is(display.read_back(), 4, 4, 255, 255, 0), "the two independently sampled mip colours reach the draw");
 
+        copy_image = std::exchange(vkCmdCopyImage, count_feedback_copies);
+        feedback_copy_calls = feedback_copy_levels = feedback_copy_regions = 0;
+        run({ClearTexture{first_mips, 0, 0, 1, {0, 0, 16, 16}, 0, {one_bits, 0, one_bits, one_bits}},
+             ClearTexture{first_mips, 2, 0, 1, {0, 0, 4, 4}, 0, {0, one_bits, one_bits, one_bits}}});
+        run(masked_feedback);
+        finish();
+        vkCmdCopyImage = copy_image;
+        expect(feedback_copy_calls == 1 && feedback_copy_regions == 2 && feedback_copy_levels == 0b101,
+               "a feedback copy visits both dirty mips and skips the clean mip between them");
+
         SetRenderTargets duplicate_mips{{first_mips, first_mips}, 0, {}};
         duplicate_mips.views[1].level = 2;
         const uint32_t duplicate_split_before = driver.split_mip_transitions;
@@ -3235,6 +3251,19 @@ int main() {
         vkCmdCopyImage = copy_image;
         expect(feedback_copy_calls == 1 && driver.split_mip_transitions == duplicate_split_before,
                "both sampler bindings share one feedback copy of the aliased attachments");
+
+        auto clipped_feedback = fixed_feedback;
+        clipped_feedback.insert(clipped_feedback.end() - 1, SetScissor{{32, 32, 1, 1}});
+        const uint32_t clipped_passes = driver.passes, clipped_transitions = driver.split_mip_transitions;
+        const uint32_t opposing_before = driver.opposing_mip_batches;
+        watch_driver(true);
+        run(clipped_feedback);
+        finish();
+        watch_driver(false);
+        expect(driver.passes == clipped_passes && driver.split_mip_transitions > clipped_transitions,
+               "a clipped feedback draw queues mip transitions without starting dynamic rendering");
+        expect(driver.opposing_mip_batches == opposing_before,
+               "closing the clipped pass queues inverse transitions in a separate batch");
 
         // Recreate both identities so their only reads before device loss are the two
         // feedback paths in this pass. The unmasked pass above also copied to the window.

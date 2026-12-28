@@ -274,7 +274,8 @@ enum Stat : uint32_t {
     kShaderConstantCopiesReused, kGeneratedUniformBytesSkipped, kStorageLocationsUsed, kReadOnlyStorageCopiesReused,
     kWriteBackIndexHits, kPendingWriteScansSkipped, kGuestCopyEntriesSkipped, kGuestCopySlotsClearedDirectly,
     kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kReadHintRangesReused, kTargetLocationsReused,
-    kFixedFeedbackLodsUsed, kFeedbackPoolSourcesReused, kSameDrawFeedbackCopiesReused, kStatCount
+    kFixedFeedbackLodsUsed, kFeedbackPoolSourcesReused, kSameDrawFeedbackCopiesReused,
+    kCleanCopyMipsSkipped, kJoinBarrierEntriesSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -1226,10 +1227,11 @@ private:
     struct SplitMip {
         VkImage image = VK_NULL_HANDLE;
         uint32_t level = 0;
+        uint32_t slot = 0;  // the image's entry in pass_textures_ until end_pass()
     };
     std::array<SplitMip, 8> pass_splits_{};
     size_t pass_split_count_ = 0;
-    void split_levels(GpuImage& img, uint32_t level);
+    void split_levels(GpuImage& img, uint32_t level, uint32_t slot);
     void join_levels();
     std::vector<TextureId> watch_;  // TOAD_RENDER_WATCH
     std::vector<TextureId> mark_, marked_;  // TOAD_RENDER_MARK; those marked since the last present
