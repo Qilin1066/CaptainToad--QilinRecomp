@@ -1220,7 +1220,7 @@ Access access_of(VkImageLayout layout, VkImageAspectFlags aspect, bool vertex) {
 // Every level and layer to `to`, after all earlier use of the image (and before all later) on the queue.
 void Replayer::queue_barrier(GpuImage& img, VkImageLayout to, bool vertex, bool discard) {
     if (img.held.aspects) [[unlikely]] {
-        if (discard) img.held = {};
+        if (discard) img.held.aspects = 0;
         else clear_held(img);
     }
     // (Read by pixels first and by vertices some draws later, every frame: the second barrier would split a pass.)
@@ -2069,7 +2069,8 @@ bool Replayer::begin_pass() {
     const auto take = [&](size_t k, GpuImage& img, const TargetExtent& at) {
         pass_extents_[k] = {at.width, at.height};
         if (!img.held.aspects || img.held.view != at.view) return false;
-        held[k].emplace(std::exchange(img.held, {}));
+        held[k].emplace(img.held);
+        img.held.aspects = 0;
         held_slots |= 1u << k;
         return true;
     };
@@ -2162,13 +2163,13 @@ bool Replayer::begin_pass() {
             queue_barrier(t.gpu, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
             continue;
         }
-        const auto clear = [&](VkRenderingAttachmentInfo& a, const VkClearValue& value) {
-            a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, a.clearValue = value;
+        const auto clear = [&](VkRenderingAttachmentInfo& a) {
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, a.clearValue = h.value;
             pass_clears_ = true;
         };
-        if (h.aspects & VK_IMAGE_ASPECT_COLOR_BIT) clear(pass_color_[k], h.color);
-        if (h.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) clear(pass_depth_, h.depth);
-        if (h.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) clear(pass_stencil_, h.stencil);
+        if (h.aspects & VK_IMAGE_ASPECT_COLOR_BIT) clear(pass_color_[k]);
+        if (h.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) clear(pass_depth_);
+        if (h.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) clear(pass_stencil_);
     }
     // What was drawn into before this pass and is read during it, by the last frames' account.
     if (!read_later_.empty() && !pass_key) pass_key = targets_key();
@@ -2378,12 +2379,20 @@ bool Replayer::hold_clears() {
         GpuImage::Held& h = pass_textures_[k]->gpu.held;
         h.extent = pass_extents_[k];
         if (k < 8) {
-            h.aspects = VK_IMAGE_ASPECT_COLOR_BIT, h.view = pass_color_[k].imageView, h.color = pass_color_[k].clearValue;
+            h.aspects = VK_IMAGE_ASPECT_COLOR_BIT, h.view = pass_color_[k].imageView, h.value = pass_color_[k].clearValue;
             h.level = pass_write_levels_[k], h.layer = pass_write_layers_[k];
         } else {
-            h.view = pass_depth_.imageView, h.depth = pass_depth_.clearValue, h.stencil = pass_stencil_.clearValue;
-            if (pass_depth_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) h.aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
-            if (pass_stencil_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) h.aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            h.view = pass_depth_.imageView;
+            h.aspects = 0;
+            h.value.depthStencil = {};
+            if (pass_depth_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                h.aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+                h.value.depthStencil.depth = pass_depth_.clearValue.depthStencil.depth;
+            }
+            if (pass_stencil_.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                h.aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+                h.value.depthStencil.stencil = pass_stencil_.clearValue.depthStencil.stencil;
+            }
         }
         if (stats_on_ && held_.empty() && held_.capacity()) ++stats_[kHeldClearListsReused];
         held_.push_back(k == 8 ? targets_.depth : targets_.colors[k]);
@@ -2397,27 +2406,27 @@ void Replayer::discard_held_color(GpuImage& img, uint32_t level, uint32_t layer,
     const auto& held = img.held;
     if (held.aspects != VK_IMAGE_ASPECT_COLOR_BIT || held.level != level || held.layer < layer || held.layer - layer >= layers)
         return;
-    img.held = {};
+    img.held.aspects = 0;
     if (stats_on_) ++stats_[kOverwrittenColorClearsSkipped];
 }
 
 void Replayer::clear_held(GpuImage& img) {
-    const GpuImage::Held h = std::exchange(img.held, {});
+    const GpuImage::Held h = img.held;
+    img.held.aspects = 0;
     flush_barriers();
-    auto color = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
-    color.imageView = h.view;
-    color.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
-    color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    auto depth = color, stencil = color;
-    color.clearValue = h.color, depth.clearValue = h.depth, stencil.clearValue = h.stencil;
+    auto attachment = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    attachment.imageView = h.view;
+    attachment.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachment.clearValue = h.value;
     // (Of one with depth and stencil the other part stays as it is: not named, not touched.)
     auto ri = vk<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
     ri.renderArea = {{0, 0}, h.extent};
     ri.layerCount = 1;
-    if (h.aspects & VK_IMAGE_ASPECT_COLOR_BIT) ri.colorAttachmentCount = 1, ri.pColorAttachments = &color;
-    if (h.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &depth;
-    if (h.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &stencil;
+    if (h.aspects & VK_IMAGE_ASPECT_COLOR_BIT) ri.colorAttachmentCount = 1, ri.pColorAttachments = &attachment;
+    if (h.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &attachment;
+    if (h.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &attachment;
     const size_t slot = size_t(cur_ - frames_.data());
     if (passes_->on()) passes_->mark(cur_->cmd, slot, "a clear by itself");
     vkCmdBeginRendering(cur_->cmd, &ri);

@@ -563,6 +563,8 @@ struct Driver {
     uint32_t mixed_mip_batches = 0, overlapping_mip_batches = 0, opposing_mip_batches = 0;
     uint32_t disjoint_mip_batches = 0;
     VkExtent2D last_render_extent{};
+    VkImageAspectFlags last_depth_clear_aspects = 0;
+    VkClearDepthStencilValue last_depth_clear{};
     uint32_t anisotropic_samplers = 0;
     int refuse_memory = 0, refuse_views = 0, refuse_samplers = 0;  // the next so many calls: out of memory
     int unsupported_views = 0;
@@ -635,6 +637,15 @@ VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependen
 VKAPI_ATTR void VKAPI_CALL watched_pass(VkCommandBuffer cmd, const VkRenderingInfo* info) {
     ++driver.passes;
     driver.last_render_extent = info->renderArea.extent;
+    driver.last_depth_clear_aspects = 0;
+    if (info->pDepthAttachment && info->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+        driver.last_depth_clear_aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        driver.last_depth_clear.depth = info->pDepthAttachment->clearValue.depthStencil.depth;
+    }
+    if (info->pStencilAttachment && info->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+        driver.last_depth_clear_aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        driver.last_depth_clear.stencil = info->pStencilAttachment->clearValue.depthStencil.stencil;
+    }
     driver.begin(cmd, info);
 }
 
@@ -2808,6 +2819,22 @@ int main() {
     create_program(kTextured, textured);
     register_texture(1, 2, snapshots_depth, {});
     register_sampler(1, 2, SamplerDesc{});
+    driver.begin = std::exchange(vkCmdBeginRendering, watched_pass);
+    run({SetRenderTargets{{}, snapshots_depth, {}}, SetScissor{whole()},
+         ClearDepthStencil{0.25f, true, 0, 0}, ClearDepthStencil{1.0f, false, 0xA7, 0xFF}});
+    finish();
+    expect(driver.last_depth_clear_aspects == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
+           driver.last_depth_clear.depth == 0.25f && driver.last_depth_clear.stencil == 0xA7,
+           "a standalone deferred clear retains independently set depth and stencil values");
+
+    run(with_setup({SetRenderTargets{{}, snapshots_depth, {}}, ClearDepthStencil{1.0f, false, 5, 0xFF},
+                    SetRenderTargets{{stable}, snapshots_depth, {}}, SetViewport{0, 0, 8, 8},
+                    Draw{7, 12, 4, 0, 1}}));
+    finish();
+    expect(driver.last_depth_clear_aspects == VK_IMAGE_ASPECT_STENCIL_BIT && driver.last_depth_clear.stencil == 5,
+           "taking the next held stencil clear does not reuse the previous depth clear");
+    vkCmdBeginRendering = driver.begin;
+
     const CopyTexture stable_sample{stable, kWindow, 0, 0, {0, 0, 8, 8}, {8, 0, 8, 8}};
     const CopyTexture changed_sample{changed, kWindow, 0, 0, {0, 0, 8, 8}, {16, 0, 8, 8}};
     const CopyTexture array_base{snapshots_array, kWindow, 0, 0, {0, 0, 8, 8}, {24, 0, 8, 8}};

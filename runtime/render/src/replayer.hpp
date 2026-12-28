@@ -186,7 +186,7 @@ struct GpuImage {
         VkImageView view = VK_NULL_HANDLE;
         VkExtent2D extent{};
         uint32_t level = 0, layer = 0;
-        VkClearValue color{}, depth{}, stencil{};
+        VkClearValue value{};  // colour, or independent depth and stencil values in the two fields
     } held;
     uint64_t early = 0;  // made readable ahead of being read, for the pass on these targets (Replayer::read_later_), and not read since
     explicit operator bool() const { return image != VK_NULL_HANDLE; }
