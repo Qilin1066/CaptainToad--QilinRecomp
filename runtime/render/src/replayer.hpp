@@ -251,7 +251,7 @@ enum Stat : uint32_t {
     kEmptyScissor, kNoPipeline, kPipelineBuilding, kPasses, kClears, kCopies, kDispatches, kUploads, kGuestWritesIgnored, kShownDirectly,
     kSupportUploads, kSupportReused, kPoolLookups, kPoolReused, kQuadIndicesReused, kVertexCopiesReused, kIndexCopiesReused,
     kTargetChecks, kTargetChecksReused, kTargetsRepeated, kTextureLookupsReused, kAttachmentViewsReused, kViewFitsSkipped,
-    kDescriptorBindSkips, kDescriptorOffsetsReused, kUniformSetsReused, kStatCount
+    kDescriptorBindSkips, kDescriptorOffsetsReused, kUniformSetsReused, kScissorRectsReused, kPassKeysSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -811,7 +811,7 @@ private:
     void drop_hidden_loads(Program& p, const struct DrawKeyResult& state, uint32_t count, uint32_t first, const uint8_t* indices,
                            uint32_t index_size, int32_t base_vertex);
     void outside_pass(); // for work on images that aren't its targets: an opened pass not yet begun stays open
-    VkRect2D clear_rect() const;
+    VkRect2D clear_rect();
     bool whole_pass(const VkRect2D& rect) const;  // the open pass's whole area
     void clear_color(const ClearColor& c);
     void clear_depth_stencil(const ClearDepthStencil& c);
@@ -924,7 +924,7 @@ private:
     bool bind_uniform_set(Program& p, uint32_t set, const Slice& support, DescriptorBatch& batch);
     VkDescriptorSet kept_set(VkDescriptorSetLayout layout, const std::vector<ResourceBinding>& bindings);
     void write_set(VkDescriptorSet set, const std::vector<ResourceBinding>& bindings);
-    VkRect2D target_rect(int32_t x, int32_t y, uint32_t w, uint32_t h) const;  // window origin applied
+    VkRect2D scissor_rect(bool lower_left);
 
     // Programs, pipelines, samplers, views (pipeline.cpp)
     Program* program(ProgramId id);  // made: outside nothing (no commands recorded)
@@ -999,6 +999,11 @@ private:
     double decode_ms_ = 0;    // the renderer's time for textures the card can't sample
     LinearData upload_data_;  // upload()'s, its memory kept for the next
     VkRect2D pass_area_{};
+    struct ScissorCache {
+        VkExtent2D extent{}, source{};
+        VkRect2D rect{};
+        bool lower_left = false, valid = false;
+    } scissor_cache_;
     std::array<bool, 9> pass_has_{};  // colour slots 0..7 and depth in the open pass
     std::array<VkFormat, 9> pass_formats_{};
     std::array<uint32_t, 9> pass_nvn_{};  // the targets' NVN formats (the pipeline manifest's)

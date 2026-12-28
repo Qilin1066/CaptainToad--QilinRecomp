@@ -717,7 +717,7 @@ void Replayer::log_stats(uint64_t presents) {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
         "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
         "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused", "vertex-copies-reused", "index-copies-reused",
-        "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused", "uniform-sets-reused"};
+        "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused", "uniform-sets-reused", "scissor-rects-reused", "pass-keys-skipped"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -1994,9 +1994,13 @@ bool Replayer::begin_pass() {
     pass_samples_ = VK_SAMPLE_COUNT_1_BIT;
     pass_volume_ = false;
     pass_local_ = kNoSlot;
+    uint64_t pass_key = 0;
     uint32_t local = kNoSlot;
-    if (!local_targets_.empty() && !pass_depth_read_ && inbox().read_in_place.load(std::memory_order_relaxed))
-        if (const auto it = std::ranges::find(local_targets_, targets_key(), &LocalTarget::pass); it != local_targets_.end()) local = it->slot;
+    if (!local_targets_.empty() && !pass_depth_read_ && inbox().read_in_place.load(std::memory_order_relaxed)) {
+        pass_key = targets_key();
+        if (const auto it = std::ranges::find(local_targets_, pass_key, &LocalTarget::pass); it != local_targets_.end())
+            local = it->slot;
+    }
     for (size_t k = 0; k < count; ++k) {
         auto& ca = pass_color_[k];
         ca = vk<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
@@ -2082,15 +2086,16 @@ bool Replayer::begin_pass() {
         if (h.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) clear(pass_stencil_, h.stencil);
     }
     // What was drawn into before this pass and is read during it, by the last frames' account.
-    const uint64_t key = targets_key();
+    if (!read_later_.empty() && !pass_key) pass_key = targets_key();
+    if (!pass_key && stats_on_) ++stats_[kPassKeysSkipped];
     for (const ReadLater& later : read_later_) {
-        if (later.pass != key) continue;
+        if (later.pass != pass_key) continue;
         const auto it = textures().find(later.id);
         if (it == textures().end() || is_target(later.id)) continue;
         GpuImage& img = it->second.gpu;
         if (!img || (img.layout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL && img.layout != VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR) || img.held.aspects) continue;
         queue_barrier(img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        img.early = key;
+        img.early = pass_key;
     }
     // (The barriers go with start_pass()'s, in one command: every one of them is a stop of the GPU.)
     if (had != std::tuple(pass_has_, pass_formats_, pass_nvn_, pass_samples_)) {
@@ -2331,7 +2336,7 @@ void Replayer::outside_pass() {
 }
 
 // The pass's area within the scissor (clears are scissored, as on the console's GPU).
-VkRect2D Replayer::clear_rect() const { return target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h); }
+VkRect2D Replayer::clear_rect() { return scissor_rect(inbox().window_origin.load(std::memory_order_relaxed) == 0); }
 
 bool Replayer::whole_pass(const VkRect2D& rect) const {
     return !rect.offset.x && !rect.offset.y && rect.extent.width == pass_area_.extent.width &&

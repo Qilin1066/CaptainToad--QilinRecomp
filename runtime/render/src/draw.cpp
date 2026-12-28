@@ -391,7 +391,11 @@ void Replayer::state(const Command& c) {
             [&](const Boxed<SceneCapture>& s) { capture_scene(*s); },
             [&](const SceneDepth& s) { set_scene_depth(s.texture); },
             [&](const SetViewport& v) { viewport_ = v, viewport_set_ = true; },
-            [&](const SetScissor& s) { scissor_ = s.rect; },
+            [&](const SetScissor& s) {
+                if (s.rect == scissor_) return;
+                scissor_ = s.rect;
+                scissor_cache_.valid = false;
+            },
             [&](const Boxed<CopyTexture>& cp) { copy(*cp); },
             [&](const Boxed<ClearTexture>& ct) { clear_texture(*ct); },
         },
@@ -412,11 +416,23 @@ void Replayer::memory_barrier() {
 
 // A rectangle of the current targets in the game's coordinates, as Vulkan's (flipped for a lower-left window origin),
 // within the targets.
-VkRect2D Replayer::target_rect(int32_t x, int32_t y, uint32_t w, uint32_t h) const {
-    const int64_t width = pass_area_.extent.width, height = pass_area_.extent.height;
+VkRect2D Replayer::scissor_rect(bool lower_left) {
+    const VkExtent2D extent = pass_area_.extent;
+    VkExtent2D source{};
     if (fsr3_redirect_ && !targets_.colors.empty() && targets_.colors[0] == fsr3_redirect_ &&
-        w <= fsr3_original_.width && h <= fsr3_original_.height) {
-        const int64_t source_w = fsr3_original_.width, source_h = fsr3_original_.height;
+        scissor_.w <= fsr3_original_.width && scissor_.h <= fsr3_original_.height)
+        source = {fsr3_original_.width, fsr3_original_.height};
+    const auto same_extent = [](VkExtent2D a, VkExtent2D b) { return a.width == b.width && a.height == b.height; };
+    auto& cached = scissor_cache_;
+    if (cached.valid && cached.lower_left == lower_left && same_extent(cached.extent, extent) && same_extent(cached.source, source)) {
+        if (stats_on_) ++stats_[kScissorRectsReused];
+        return cached.rect;
+    }
+
+    auto [x, y, w, h] = scissor_;
+    const int64_t width = extent.width, height = extent.height;
+    if (source.width && source.height) {
+        const int64_t source_w = source.width, source_h = source.height;
         const int64_t x1 = (int64_t(x) + w) * width / source_w, y1 = (int64_t(y) + h) * height / source_h;
         x = int32_t(int64_t(x) * width / source_w);
         y = int32_t(int64_t(y) * height / source_h);
@@ -424,11 +440,13 @@ VkRect2D Replayer::target_rect(int32_t x, int32_t y, uint32_t w, uint32_t h) con
         h = uint32_t(y1 - y);
     }
     int64_t y0 = y;
-    if (inbox().window_origin.load(std::memory_order_relaxed) == 0) y0 = height - (int64_t(y) + h);
+    if (lower_left) y0 = height - (int64_t(y) + h);
     const int64_t x0c = std::max<int64_t>(x, 0), y0c = std::max<int64_t>(y0, 0);
     const int64_t x1 = std::min<int64_t>(int64_t(x) + w, width), y1 = std::min<int64_t>(y0 + h, height);
-    if (x1 <= x0c || y1 <= y0c) return {};
-    return {{int32_t(x0c), int32_t(y0c)}, {uint32_t(x1 - x0c), uint32_t(y1 - y0c)}};
+    cached = {extent, source, {}, lower_left, true};
+    if (x1 > x0c && y1 > y0c)
+        cached.rect = {{int32_t(x0c), int32_t(y0c)}, {uint32_t(x1 - x0c), uint32_t(y1 - y0c)}};
+    return cached.rect;
 }
 
 // ---- upload memory and descriptor sets ----------------------------------------------------------------------------
@@ -1988,13 +2006,14 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     // texture (the display shows row 0 at the top). Vulkan's +y is down, so the viewport is flipped in both; a lower-
     // left origin also measures the viewport's y from the bottom. (The flip keeps the facing as NVN's: front_face maps
     // directly.)
-    if (inbox().window_origin.load(std::memory_order_relaxed) == 0) vp.y = th - v.y, vp.height = -v.h;
+    const bool lower_left = inbox().window_origin.load(std::memory_order_relaxed) == 0;
+    if (lower_left) vp.y = th - v.y, vp.height = -v.h;
     else vp.y = v.y + v.h, vp.height = -v.h;
     if (jittered_depth_ && targets_.depth == jittered_depth_ && draw_.depth_stencil.depth_test) {
         vp.x += jitter_x_;
         vp.y += jitter_y_;
     }
-    const VkRect2D scissor = target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
+    const VkRect2D scissor = scissor_rect(lower_left);
     if (!scissor.extent.width || !scissor.extent.height) return (++stats_[kEmptyScissor], "EmptyScissor");
 
     // The pipeline: the draw's state as the game set it (pipeline_key.hpp), as this device builds it, less what it
@@ -2305,7 +2324,7 @@ void Replayer::masked_clear(uint32_t index, const float rgba[4], uint32_t mask) 
     const TargetExtent at = target_view(*t, targets_.views[index]);
     if (!at.view) return;
     pass_area_ = {{0, 0}, {at.width, at.height}};
-    const VkRect2D rect = target_rect(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
+    const VkRect2D rect = clear_rect();
     if (!rect.extent.width || !rect.extent.height) return;
     const HostFormat format = host_format(at.nvn_format);
     const Numeric numeric = at.format == format.vk ? format.numeric : Numeric::float_;

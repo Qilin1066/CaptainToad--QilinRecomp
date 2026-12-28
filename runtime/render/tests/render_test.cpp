@@ -801,6 +801,21 @@ int main() {
                "clear: nothing outside the scissor");
     }
 
+    // Keep the exact scissor while changing the origin. The second clear goes to the bottom.
+    run({SetScissor{{4, 0, 4, 4}}, ClearColor{0, {0, 1, 0, 1}, 0xF}});
+    finish();
+    set_window_origin(0);
+    run({ClearColor{0, {0, 0, 1, 1}, 0xF}, SetScissor{whole()}});
+    present(kWindow);
+    pump();
+    finish();
+    set_window_origin(1);
+    {
+        const auto img = display.read_back();
+        expect(is(img, 5, 1, 0, 255, 0) && is(img, 5, kH - 2, 0, 0, 255),
+               "clear: changing window origin invalidates the unchanged scissor");
+    }
+
     // 2. Copies: a render target cleared blue with a yellow corner, copied at the same size and scaled (a blit).
     create_texture(kTarget, target_desc(kRgba8, 32, 16, false));
     run({
