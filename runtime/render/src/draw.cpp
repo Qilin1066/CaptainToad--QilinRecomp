@@ -835,22 +835,30 @@ void Replayer::write_set(VkDescriptorSet set, const std::vector<ResourceBinding>
 
 // ---- resources ----------------------------------------------------------------------------------------------------
 
-// The handle a texture or image binding reads: from the bound handles (c[2]) or the game's uniform buffer.
-uint64_t Replayer::handle(Stage s, uint32_t bank, uint32_t word, uint32_t element, bool image) const {
-    const size_t st = std::min<size_t>(size_t(s), 5);
-    if (bank == 0xFFFFFFFF) bank = 2;  // the translator's "bound texture" slot (-1): the bound handles, c[2]
-    if (bank == 2) {
-        const uint32_t n = (word >= 8 ? (word - 8) / 2 : 0) + element;
-        if (image) return n < 8 ? draw_.images[st][n] : 0;
-        return n < 32 ? draw_.textures[st][n] : 0;
+uint64_t Replayer::TextureHandles::read(uint32_t element) const {
+    if (element >= count) return 0;
+    return bound ? bound[element] : ld<uint32_t>(uniform + size_t(element) * sizeof(uint32_t));
+}
+
+// Select a binding's available handles once. Missing words, including a truncated array's tail, read as zero.
+Replayer::TextureHandles Replayer::texture_handles(Program::HandleLocation location, uint32_t elements, bool image) const {
+    if (location.kind == Program::HandleLocation::bound) {
+        const std::span<const uint64_t> all = image ? std::span<const uint64_t>(draw_.images[location.stage])
+                                                    : std::span<const uint64_t>(draw_.textures[location.stage]);
+        if (location.first >= all.size()) return {};
+        return {all.data() + location.first, nullptr, uint32_t(std::min<size_t>(elements, all.size() - location.first))};
     }
-    if (bank >= 3 && bank - 3 < 18) {
-        const DrawState::Buffer& b = draw_.uniforms[st][bank - 3];
-        const uint64_t at = (uint64_t(word) + element) * 4;
-        if (recorder_ && b.memory && at + 4 <= b.size) [[unlikely]] recorder_->reads(b.memory + at, 4);
-        if (b.memory && at + 4 <= b.size) return ld<uint32_t>(b.memory + at);
+    if (location.kind == Program::HandleLocation::uniform) {
+        const DrawState::Buffer& b = draw_.uniforms[location.stage][location.slot];
+        const uint64_t at = uint64_t(location.first) * sizeof(uint32_t);
+        if (!b.memory || at >= b.size) return {};
+        const auto count = uint32_t(std::min<uint64_t>(elements, (b.size - at) / sizeof(uint32_t)));
+        if (!count) return {};
+        const uint8_t* const first = b.memory + at;
+        if (recorder_) [[unlikely]] recorder_->reads(first, uint64_t(count) * sizeof(uint32_t));
+        return {nullptr, first, count};
     }
-    return 0;
+    return {};
 }
 
 void Replayer::resolve_textures(const Program& p, std::vector<TexUse>& uses) {
@@ -883,13 +891,18 @@ void Replayer::resolve_textures(const Program& p, std::vector<TexUse>& uses) {
     auto* const spool = p.sampled_images ? select(sampler_pools_, selected_sampler_pool_, draw_.sampler_pool) : nullptr;
     for (const Program::TextureUse& binding : p.texture_uses) {
         const auto& tb = *binding.binding;
+        const TextureHandles handles = texture_handles(binding.handle, binding.elements, binding.storage);
+        if (stats_on_) {
+            ++stats_[kTextureHandleRangesUsed];
+            if (handles.uniform) stats_[kUniformTextureHandlesRead] += handles.count;
+        }
         for (uint32_t e = 0; e < binding.elements; ++e) {
             TexUse u;
             u.set = tb.set, u.binding = tb.binding, u.element = e;
             u.sampler_type = tb.sampler_type, u.storage = binding.storage, u.flags = tb.flags;
             u.vertex = binding.vertex, u.buffer = binding.buffer;
             u.descriptor = binding.descriptor;
-            const uint64_t h = handle(binding.stage, tb.handle_bank, tb.handle_word, e, binding.storage);
+            const uint64_t h = handles.read(e);
             const uint32_t ti = uint32_t(h & 0xFFFFF);
             if (pool && ti < pool->size()) {
                 PoolEntry& entry = (*pool)[ti];
@@ -1951,7 +1964,8 @@ void Replayer::draw(uint32_t nvn_topology, uint32_t count, uint32_t instances, u
                     line += "]";
                 }
                 for (const auto& tb : in.textures) {
-                    const uint64_t h = handle(in.stage, tb.handle_bank, tb.handle_word, 0, false);
+                    const auto loc = Program::HandleLocation::decode(in.stage, tb.handle_bank, tb.handle_word);
+                    const uint64_t h = texture_handles(loc, 1, false).read(0);
                     const uint32_t ti = uint32_t(h & 0xFFFFF);
                     TextureId id = 0;
                     if (auto pool = texture_pools_.find(draw_.texture_pool);

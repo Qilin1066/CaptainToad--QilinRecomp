@@ -270,7 +270,7 @@ enum Stat : uint32_t {
     kVertexFetchLimitsReused, kInstanceDivisionsSkipped, kVertexSetupsReused,
     kPassFormatsReused, kEmptyHeldClearsSkipped, kAlphaTestPlans, kDepthBiasPlans, kDepthBiasPlansUsed, kReadySampledViews,
     kSamplerEntryHits, kInactiveDescriptorSlotsSkipped, kDescriptorBindSlotsSkipped,
-    kTextureDescriptorPlansUsed, kTexelPlansReused, kStatCount
+    kTextureDescriptorPlansUsed, kTexelPlansReused, kTextureHandleRangesUsed, kUniformTextureHandlesRead, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -322,9 +322,21 @@ struct Program {
         const nx::gpu::StorageBuffer* storage = nullptr;
     };
     std::vector<BufferPlace> buffer_places;  // bindings outside the dynamic-offset sets
+    struct HandleLocation {
+        enum Kind : uint8_t { missing, bound, uniform };
+        uint32_t first = 0;  // handle index for c[2], word offset for a uniform
+        uint8_t stage = 0, slot = 0;
+        Kind kind = missing;
+        static HandleLocation decode(nx::gpu::Stage stage, uint32_t bank, uint32_t word) {
+            const auto st = uint8_t(std::min<size_t>(size_t(stage), 5));
+            if (bank == 2 || bank == UINT32_MAX) return {word >= 8 ? (word - 8) / 2 : 0, st, 0, bound};
+            if (bank >= 3 && bank - 3 < 18) return {word, st, uint8_t(bank - 3), uniform};
+            return {};
+        }
+    };
     struct TextureUse {
         const nx::gpu::TextureBinding* binding;
-        Stage stage;
+        HandleLocation handle;
         uint32_t elements;
         bool storage, buffer, vertex;
         uint8_t descriptor;
@@ -963,7 +975,13 @@ private:
     // `reach`: how much of it the shader can read (the rest needn't be copied).
     Slice uniform_slice(const Program& p, const ShaderStage& st, uint32_t slot, uint32_t reach = UINT32_MAX);
     Slice storage_slice(const Program& p, const nx::gpu::ShaderInfo& info, const nx::gpu::StorageBuffer& sb);
-    uint64_t handle(Stage s, uint32_t bank, uint32_t word, uint32_t element, bool image) const;
+    struct TextureHandles {
+        const uint64_t* bound = nullptr;
+        const uint8_t* uniform = nullptr;
+        uint32_t count = 0;
+        uint64_t read(uint32_t element) const;
+    };
+    TextureHandles texture_handles(Program::HandleLocation location, uint32_t elements, bool image) const;
     void resolve_textures(const Program& p, std::vector<TexUse>& uses);
     void set_targets(const SetRenderTargets& targets) {
         // The pass key and pool membership describe the images, independent of the selected views.

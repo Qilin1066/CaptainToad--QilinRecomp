@@ -1958,6 +1958,43 @@ int main() {
     expect(set_ranges == std::vector<std::pair<uint32_t, uint32_t>>{{0, 1}, {2, 1}, {0, 1}, {0, 1}, {2, 1}},
            "draw: layout changes bind consecutive sets without crossing an empty slot");
     destroy_program(kFlat);
+    {
+        constexpr ProgramId uniform_handle_program = 0x801f;
+        constexpr TextureId green_texels = 0x8020;
+        std::array<uint8_t, 16> green_bytes{0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255};
+        auto green_desc = bd;
+        green_desc.memory = green_bytes.data();
+        create_texture(green_texels, green_desc);
+        register_texture(1, 10, green_texels, view);
+        static const nx::gpu::TextureBinding handles[] = {{2, 384, nx::gpu::kSamplerBuffer, 0, 3, 1, 1, 0}};
+        static const nx::gpu::ShaderInfo uniform_handle_fs = [] {
+            auto i = info(nx::gpu::Stage::fragment, kBufferFrag);
+            i.textures = handles;
+            return i;
+        }();
+        const ShaderStage stages[] = {{&flat_vs, nullptr}, {&uniform_handle_fs, nullptr}};
+        create_program(uniform_handle_program, stages);
+        std::array<uint8_t, 9> words{0, 0, 0, 0, 0, 9, 0, 0, 0};
+        const auto fragment = nx::gpu::Stage::fragment;
+        run({BindProgram{uniform_handle_program},
+             BindUniformBuffer{fragment, 0, words.data() + 1, 8},
+             SetScissor{{0, 0, kW / 2, kH}}, sparse_sets_quad,
+             UpdateUniformBuffer{words.data() + 5, {10, 0, 0, 0}},
+             SetScissor{{int32_t(kW / 2), 0, kW / 2, kH}}, sparse_sets_quad,
+             BindUniformBuffer{fragment, 0, words.data() + 1, 7},
+             SetScissor{{0, 0, kW, 1}}, sparse_sets_quad});
+        present(kWindow);
+        pump();
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 5, 5, 255, 0, 0) && is(img, 40, 5, 0, 255, 0),
+               "buffer texture: the next draw sees an inline update to an unaligned uniform handle");
+        expect(is(img, 5, 0, 0, 0, 0), "buffer texture: a truncated uniform handle reads as zero");
+        destroy_program(uniform_handle_program);
+        destroy_texture(green_texels);
+        run({BindProgram{kBuffer}, SetScissor{whole()},
+             BindUniformBuffer{fragment, 0, reinterpret_cast<const uint8_t*>(tint), sizeof tint}});
+    }
     set_test_viewport = std::exchange(vkCmdSetViewport, capture_viewport);
     const SetViewport inset{1, 4, float(kW - 2), float(kH - 10)};
     const Draw viewport_quad{7, 12, 4, 0, 1};

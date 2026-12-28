@@ -155,10 +155,11 @@ void Replayer::make_program(Program& p) {
         const bool vertex = info.stage != Stage::fragment && info.stage != Stage::compute;
         const auto add_texture = [&](const nx::gpu::TextureBinding& binding, bool storage) {
             const bool buffer = is_buffer_texture(binding.sampler_type);
-            p.texture_uses.push_back({&binding, info.stage, std::max(binding.array_length, 1u), storage, buffer, vertex,
+            const auto handle = Program::HandleLocation::decode(info.stage, binding.handle_bank, binding.handle_word);
+            p.texture_uses.push_back({&binding, handle, std::max(binding.array_length, 1u), storage, buffer, vertex,
                                       uint8_t(texture_descriptor_type(binding, storage))});
             p.sampled_images |= !storage && !buffer;
-            p.only_bound_handles &= binding.handle_bank == 2 || binding.handle_bank == UINT32_MAX;
+            p.only_bound_handles &= handle.kind == Program::HandleLocation::bound;
         };
         for (const auto& binding : info.textures) add_texture(binding, false);
         for (const auto& binding : info.images) add_texture(binding, true);
