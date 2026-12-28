@@ -271,7 +271,17 @@ int main(int argc, char** argv) {
             const auto second = ShaderPack::open(path, kept);
             CHECK(second && second->from_kept() && plain && same(*plain, *second) && !second->keep());
             const auto keys = plain->keys();
-            CHECK(second->read_ahead(keys, stop) >= 2500u * 26 * 4);
+            const uint64_t full_read = second->read_ahead(keys, stop);
+            CHECK(full_read >= 2500u * 26 * 4);
+            auto repeated = keys;
+            repeated.push_back(keys[keys.size() / 2]);
+            repeated.push_back(ShaderKey{0xEE});
+            std::ranges::sort(repeated);
+            CHECK(second->read_ahead(repeated, stop) == full_read);
+            std::ranges::reverse(repeated);
+            CHECK(second->read_ahead(repeated, stop) == full_read);
+            const std::atomic<bool> cancelled{true};
+            CHECK(second->read_ahead(keys, cancelled) == 0);
             CHECK(second->read_ahead({}, stop) == 0 && second->read_ahead(std::array<ShaderKey, 1>{ShaderKey{0xEE}}, stop) == 0);
         }
         // Damaged or cut short: as if it weren't there. Of a pack with another date: the same.

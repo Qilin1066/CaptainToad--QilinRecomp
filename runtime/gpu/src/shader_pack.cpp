@@ -636,12 +636,24 @@ bool ShaderPack::keep() const try {
 }
 
 uint64_t ShaderPack::read_ahead(std::span<const ShaderKey> keys, const std::atomic<bool>& stop) const {
-    if (!state_ || state_->path.empty()) return 0;
+    if (!state_ || state_->path.empty() || keys.empty() || stop.load(std::memory_order_relaxed)) return 0;
+    const auto& index = state_->index;
     std::vector<std::pair<uint64_t, uint64_t>> parts;
     parts.reserve(keys.size());
-    for (const ShaderKey& key : keys)
-        if (const auto it = std::ranges::lower_bound(state_->index, key, {}, &IndexEntry::key); it != state_->index.end() && it->key == key)
-            parts.emplace_back(it->offset, it->offset + it->bytes);
+    if (keys.size() >= index.size() && std::ranges::is_sorted(keys)) {
+        // The first load asks for the whole sorted index. Walk both lists once.
+        auto key = keys.begin();
+        for (const IndexEntry& entry : index) {
+            while (key != keys.end() && *key < entry.key) ++key;
+            if (key == keys.end()) break;
+            if (*key == entry.key) parts.emplace_back(entry.offset, entry.offset + entry.bytes);
+        }
+    } else {
+        for (const ShaderKey& key : keys)
+            if (const auto it = std::ranges::lower_bound(index, key, {}, &IndexEntry::key); it != index.end() && it->key == key)
+                parts.emplace_back(it->offset, it->offset + it->bytes);
+    }
+    if (parts.empty() || stop.load(std::memory_order_relaxed)) return 0;
     std::ranges::sort(parts);
     // Four requests under way at once, in the file's order: a solid-state drive answers them together, a hard disk picks
     // them up in one go. (On a USB drive, 30 MB in 1100 places: half the time of one after the other.)
@@ -652,13 +664,15 @@ uint64_t ShaderPack::read_ahead(std::span<const ShaderKey> keys, const std::atom
         for (++k; k < parts.size() && parts[k].first <= end + kNear; ++k) end = std::max(end, parts[k].second);
         for (; at < end; at += kPiece) pieces.emplace_back(at, size_t(std::min(kPiece, end - at)));
     }
-    if (pieces.empty()) return 0;
+    if (pieces.empty() || stop.load(std::memory_order_relaxed)) return 0;
     const auto in = OpenFile::open(state_->path);
+    if (!in) return 0;
     std::atomic<size_t> next{0};
     std::atomic<uint64_t> done{0};
     const auto read = [&]() noexcept {
+        if (stop.load(std::memory_order_relaxed)) return;
         const std::unique_ptr<uint8_t[]> room(new (std::nothrow) uint8_t[kPiece]);
-        for (size_t k; room && in && !stop && (k = next.fetch_add(1)) < pieces.size();) {
+        for (size_t k; room && !stop && (k = next.fetch_add(1)) < pieces.size();) {
             if (!in->read(pieces[k].first, room.get(), pieces[k].second)) return;
             done += pieces[k].second;
         }
