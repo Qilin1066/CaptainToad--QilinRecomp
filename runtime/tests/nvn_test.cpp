@@ -97,6 +97,7 @@ std::vector<nx::render::TextureId> g_written;
 std::vector<nx::render::TextureCreation> g_rebound;
 std::vector<std::pair<uint64_t, uint64_t>> g_leaving;
 size_t g_finished_tickets = 0;
+size_t g_destroyed_at_finish = 0;
 bool g_refuse_texture_batch = false;
 std::vector<nx::render::Command> g_drawn;           // the commands submitted, in order
 
@@ -285,7 +286,10 @@ void present(TextureId, uint64_t, Rect) {}
 void flipped(uint64_t) {}
 void finish() {}
 uint64_t fence() { return 0; }
-void finish_to(uint64_t) { ++g_finished_tickets; }
+void finish_to(uint64_t) {
+    ++g_finished_tickets;
+    g_destroyed_at_finish = g_gone.size();
+}
 }  // namespace render
 #if TOAD_REPLAY
 namespace replay {
@@ -696,8 +700,13 @@ void test_textures() {
               call("nvnTextureGetWidth", {at(other)}) == 128 && call("nvnTextureGetWidth", {at(first)}) == 64,
           "textures: another shape is another one");
     // They go with their pool; the same builder afterwards makes the texture anew.
+    g_leaving.clear();
+    const size_t finished = g_finished_tickets;
     call("nvnMemoryPoolFinalize", {at(pool.object)});
     check(g_gone.size() == 2, "textures: gone with their pool");
+    check(g_leaving == std::vector<std::pair<uint64_t, uint64_t>>{{reinterpret_cast<uint64_t>(pool.memory.get()), pool.size}} &&
+              g_finished_tickets == finished + 1 && g_destroyed_at_finish == g_gone.size(),
+          "textures: a physical pool drains prefetch and renderer work after queuing its texture removals");
     pool.make();
     call("nvnTextureInitialize", {at(other), at(b)});
     check(g_made.size() == 3 && call("nvnTextureGetWidth", {at(other)}) == 128, "textures: made anew in the pool made again");
@@ -1069,7 +1078,12 @@ void test_texture_copy_tracks_virtual_backing() {
     call("nvnMemoryPoolFinalize", {at(second.object)});
     check(g_rebound.size() == 2 && read() == UINT32_MAX,
           "virtual texels: finalizing a physical pool also withdraws renderer backing");
+    g_leaving.clear();
+    const size_t before_virtual_retirement = g_finished_tickets;
     call("nvnMemoryPoolFinalize", {at(virtual_pool)});
+    check(g_leaving == std::vector<std::pair<uint64_t, uint64_t>>{{a, builder.stride}} &&
+              g_finished_tickets == before_virtual_retirement + 1 && g_destroyed_at_finish == g_gone.size(),
+          "virtual texels: retiring the virtual pool drains the still-mapped backing range");
     call("nvnMemoryPoolFinalize", {at(first.object)});
 }
 
