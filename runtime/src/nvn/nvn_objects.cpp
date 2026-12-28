@@ -854,6 +854,10 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
     if (uint32_t(r[0]) % fb.width || uint32_t(r[1]) % fb.height) return false;  // compressed: whole blocks only
     const uint32_t level = view.base_level;
     if (level >= t->layout.levels) return false;
+    // Validate the texel coordinates before rounding to blocks. The final block can extend past the mip edge.
+    const uint32_t width = std::max(1u, t->layout.width >> level);
+    const uint32_t height = std::max(1u, t->layout.height >> level);
+    if (uint64_t(r[0]) + uint32_t(r[3]) > width || uint64_t(r[1]) + uint32_t(r[4]) > height) return false;
     const uint32_t target = t->layout.target;
     const bool is3d = target == 2;
     const uint32_t slices = uint32_t(r[5]);
@@ -877,10 +881,8 @@ bool copy_texels(CPU& c, bool write, uint64_t row_stride, uint64_t image_stride)
     auto* lin = reinterpret_cast<uint8_t*>(data);
     if (t->layout.stride) {  // pitch linear: one level, rows `stride` apart
         const uint64_t rows = (uint64_t(t->layout.height) + fb.height - 1) / fb.height;
-        const uint64_t cols = (uint64_t(t->layout.width) + fb.width - 1) / fb.width;
         const uint32_t ex = uint32_t(r[0]) / fb.width, ey = uint32_t(r[1]) / fb.height;
-        if (level || uint64_t(ex) + ew > cols || uint64_t(ey) + eh > rows || first_slice + slices > t->layout.depth)
-            return false;
+        if (level || first_slice + slices > t->layout.depth) return false;
         const uint64_t col = uint64_t(ex) * fb.bytes;
         const uint64_t stride = t->layout.stride;
         if (col > stride || row > stride - col || col + row > t->backed_size) return false;

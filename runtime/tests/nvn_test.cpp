@@ -135,8 +135,31 @@ void fatal(const char* format, ...) {
     va_end(list);
     std::exit(3);
 }
-uint64_t find_symbol(const char*) { return 0; }
-const LoadedModule* module_at(uint64_t) { return nullptr; }
+const LoadedModule& texture_format_module() {
+    static const auto formats = [] {
+        std::array<std::array<uint32_t, 12>, 0xd0> table{};
+        table[0][2] = 0x101; table[0][4] = 0x1000000;
+        table[1][2] = 0x80101; table[1][4] = 0x1000001;
+        table[0x25][2] = 0x8080101; table[0x25][4] = 0x1000004;
+        table[0x49][2] = 0x404; table[0x49][4] = 0x1000008;
+        table[0x87][2] = 0x404; table[0x87][4] = 0x1010010;
+        return table;
+    }();
+    static const ModuleInfo info = [] {
+        ModuleInfo metadata{};
+        metadata.data_size = sizeof formats;
+        return metadata;
+    }();
+    static const LoadedModule module{&info, reinterpret_cast<uint64_t>(formats.data()), sizeof formats, nullptr};
+    return module;
+}
+uint64_t find_symbol(const char* name) {
+    return std::string_view(name) == "nvnBootstrapLoader" ? texture_format_module().base : 0;
+}
+const LoadedModule* module_at(uint64_t address) {
+    const auto& module = texture_format_module();
+    return address == module.base ? &module : nullptr;
+}
 constinit thread_local KThread* t_self = nullptr;
 uint64_t system_tick() { return 1000; }
 uint64_t heap_size() { return 0; }
@@ -194,6 +217,13 @@ uint64_t guest_call(CPU& c, uint64_t fn, std::initializer_list<uint64_t> args) {
     if (n == "nvnTextureViewGetLayers") {
         put(a[1], ld<uint32_t>(a[0]));
         put(a[2], ld<uint32_t>(a[0] + 4));
+        return 1;
+    }
+    if (n == "nvnTextureViewGetLevels") {
+        const uint32_t count = ld<uint32_t>(a[0] + 12);
+        if (!count) return 0;
+        put(a[1], ld<uint32_t>(a[0] + 8));
+        put(a[2], count);
         return 1;
     }
     if (n.starts_with("nvnTextureView")) return 0;
@@ -871,6 +901,42 @@ void test_texture_copy_view_layers() {
     call("nvnMemoryPoolFinalize", {at(pool.object)});
 }
 
+void test_texture_copy_compressed_edges() {
+    Pool pool(1 << 16);
+    for (const uint32_t stride : {32u, 0u}) {
+        TextureBuilder builder;
+        builder.pool = at(pool.object);
+        builder.offset = stride ? 0 : 4096;
+        builder.width = stride ? 7 : 15;
+        builder.height = stride ? 5 : 11;
+        builder.levels = stride ? 1 : 4;
+        builder.format = 0x49;  // BC4, 4x4 texels and 8 bytes per block.
+        builder.stride = stride;
+        Opaque texture{};
+        check(call("nvnTextureInitialize", {at(texture), at(builder)}) == 1, "texture edges: create compressed texture");
+        const std::array<uint32_t, 8> view{0, 0, stride ? 0u : 1u, 1};  // A 7x5 level in both layouts.
+        const uint64_t pattern = 0x1122334455667788ull, replacement = ~pattern;
+        const std::array<int32_t, 6> edge{4, 4, 0, 3, 1, 1};
+        const std::array<int32_t, 6> too_wide{4, 4, 0, 4, 1, 1};
+        const std::array<int32_t, 6> too_tall{4, 4, 0, 3, 2, 1};
+        const auto read = [&](const auto& region) {
+            uint64_t block = 0;
+            call("nvnTextureReadTexels", {at(texture), at(view), at(region), at(block)});
+            return block;
+        };
+        call("nvnTextureWriteTexels", {at(texture), at(view), at(edge), at(pattern)});
+        check(read(edge) == pattern, "texture edges: transfer a valid partial block at the mip edge");
+        g_written.clear();
+        call("nvnTextureWriteTexels", {at(texture), at(view), at(too_wide), at(replacement)});
+        call("nvnTextureWriteTexels", {at(texture), at(view), at(too_tall), at(replacement)});
+        check(g_written.empty() && read(edge) == pattern,
+              "texture edges: reject writes beyond the texel extent even inside the final block");
+        check(read(too_wide) == 0 && read(too_tall) == 0,
+              "texture edges: reject reads beyond the texel extent even inside the final block");
+    }
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+}
+
 void test_texture_pool_bounds() {
     Pool pool(1 << 16);
     TextureBuilder builder;
@@ -1148,6 +1214,7 @@ int main() {
     test_texture_pool_flush();
     test_texture_layout_identity();
     test_texture_copy_view_layers();
+    test_texture_copy_compressed_edges();
     test_texture_pool_bounds();
     test_lists();
     test_counters();
