@@ -672,19 +672,26 @@ void Replayer::copy_back_targets() {
                                nx::gpu::Surface{d.width, d.height, 1, t.format.bytes, d.block_height_log2, 0}, d.stride};
         const uint64_t need = d.stride ? uint64_t(d.stride) * (d.height - 1) + row : nx::gpu::block_linear_size(back.surface);
         if (need > d.storage_size || (d.stride && d.stride < row)) continue;
-        PoolBuffer staging = spare_buffer(f.staging_spare, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+        // Give the frame ownership before recording commands that use the buffer.
+        PoolBuffer& staging = f.staging.emplace_back();
+        try {
+            staging = spare_buffer(f.staging_spare, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+        } catch (...) {
+            f.staging.pop_back();
+            throw;
+        }
         if (!staging.mapped) {
             memory_->destroy(staging);
+            f.staging.pop_back();
             continue;
         }
         barrier(t.gpu, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy region{};
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent = {d.width, d.height, 1};
-        vkCmdCopyImageToBuffer(f.cmd, t.gpu.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging.buffer, 1, &region);
         back.data = static_cast<const uint8_t*>(staging.mapped);
-        f.staging.push_back(staging);
         f.target_backs.push_back(back);
+        vkCmdCopyImageToBuffer(f.cmd, t.gpu.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging.buffer, 1, &region);
     }
     f.readback.clear();
 }

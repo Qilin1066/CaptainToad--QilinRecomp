@@ -610,19 +610,33 @@ Slice Replayer::upload_memory(VkDeviceSize size, VkDeviceSize align, bool* host_
         if (host_cached) *host_cached = (gpu_.memory.memoryTypes[buffer.memory.type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
         return Slice{buffer.buffer, offset, size, static_cast<uint8_t*>(buffer.mapped) + offset, nullptr};
     };
+    // Grow the owning vector before taking a spare or creating a Vulkan buffer.
+    const auto acquire = [](std::vector<PoolBuffer>& buffers, auto&& make) {
+        buffers.emplace_back();
+        try {
+            buffers.back() = make();
+        } catch (...) {
+            buffers.pop_back();
+            throw;
+        }
+    };
     // Whole 16-byte units: a descriptor's range is the slice's size rounded up to 16 (write_buffer), which must stay
     // within the buffer (VUID-VkDescriptorBufferInfo-range-00342) at a chunk's end or in a buffer of its own.
     size = std::max<VkDeviceSize>((size + 15) / 16 * 16, 16);
     if (size > kChunk / 2) {
-        PoolBuffer ready;
-        if (size <= kChunk && f.big_spare.empty() && memory_ahead_->take(ready)) f.big.push_back(ready);
-        else f.big.push_back(spare_buffer(f.big_spare, size, kUploadUsage));
+        acquire(f.big, [&] {
+            PoolBuffer ready;
+            if (size <= kChunk && f.big_spare.empty() && memory_ahead_->take(ready)) return ready;
+            return spare_buffer(f.big_spare, size, kUploadUsage);
+        });
         return slice(f.big.back(), 0);
     }
     for (;;) {
         if (f.chunk == f.chunks.size()) {
-            PoolBuffer ready;
-            f.chunks.push_back(memory_ahead_->take(ready) ? ready : host_buffer(kChunk, kUploadUsage));
+            acquire(f.chunks, [&] {
+                PoolBuffer ready;
+                return memory_ahead_->take(ready) ? ready : host_buffer(kChunk, kUploadUsage);
+            });
         }
         const VkDeviceSize next = f.chunk_used + align - 1;
         const VkDeviceSize at = std::has_single_bit(align) ? next & ~(align - 1) : next / align * align;

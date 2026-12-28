@@ -323,6 +323,7 @@ struct RendererWorkTest {
             same("descriptor cache", "test uniform buffer created", allocated == VK_SUCCESS, true);
             if (allocated == VK_SUCCESS) {
                 renderer.begin_frame();
+                check_upload_buffer_ownership(renderer);
                 check(renderer, layout, buffer.buffer);
                 check_writes(renderer, buffer.buffer);
                 check_texture_slots(renderer);
@@ -334,6 +335,43 @@ struct RendererWorkTest {
             renderer.memory_->destroy(buffer);
         }
         vkDestroyDescriptorSetLayout(gpu.device, layout, nullptr);
+    }
+
+    static void check_upload_buffer_ownership(Replayer& renderer) {
+        auto& frame = *renderer.cur_;
+        renderer.memory_ahead_->release();
+        frame.chunk = frame.chunks.size();
+        frame.chunk_used = 0;
+        for (const bool large : {false, true}) {
+            auto& buffers = large ? frame.big : frame.chunks;
+            const size_t before = buffers.size();
+            const VkDeviceSize bytes = large ? kChunk + 16 : 16;
+            static const std::vector<PoolBuffer>* owner = nullptr;
+            static size_t reserved = 0;
+            owner = &buffers;
+            reserved = 0;
+            const auto create = std::exchange(vkCreateBuffer,
+                +[](VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer*) {
+                    reserved = owner->size();
+                    return VK_ERROR_DEVICE_LOST;
+                });
+            const bool was = qilin::host::throw_lost(true);
+            bool lost = false;
+            try {
+                renderer.upload_memory(bytes, 16);
+            } catch (const qilin::host::DeviceLost& error) {
+                lost = error.result == VK_ERROR_DEVICE_LOST;
+            }
+            qilin::host::throw_lost(was);
+            vkCreateBuffer = create;
+            const char* scene = large ? "large upload allocation" : "upload chunk allocation";
+            same(scene, "driver failure propagates", lost, true);
+            same(scene, "the frame reserves ownership before asking the driver", reserved, before + 1);
+            same(scene, "failure removes the empty slot", buffers.size(), before);
+            const Slice slice = renderer.upload_memory(bytes, 16);
+            same(scene, "retry creates a mapped buffer owned by the frame",
+                 buffers.size() == before + 1 && slice.data && slice.buffer == buffers.back().buffer, true);
+        }
     }
 
     static void check(Replayer& renderer, VkDescriptorSetLayout layout, VkBuffer buffer) {
