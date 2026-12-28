@@ -70,8 +70,14 @@ struct RecoveryFolders {
     bool inspect(std::string& error) {
         if (!directory_state(committed, has_committed, error) || !directory_state(next, has_next, error) ||
             !directory_state(old, has_old, error) || !directory_state(temporary, has_temporary, error)) return false;
-        next_broken = has_next && (damaged_save(next) || check_save_file(next / kSaveFile).issue == SaveIssue::missing) &&
-                      ((has_committed && whole_save(committed)) || (has_old && whole_save(old)));
+        if (!has_next) return true;
+        const fs::path pending = next / kSaveFile;
+        const SaveIssue issue = check_save_file(pending).issue;
+        if (issue == SaveIssue::unreadable) {
+            error = "can't read " + utf8(pending);
+            return false;
+        }
+        next_broken = issue != SaveIssue::none && ((has_committed && whole_save(committed)) || (has_old && whole_save(old)));
         return true;
     }
     // save.old is the only whole save: the committed one came to harm (a power cut before the disk had all of it, a
@@ -414,10 +420,13 @@ bool write_unread(const fs::path& data, const Unread& now, std::string& error) {
 bool put_in_place(const fs::path& data, const StopAt& stop) {
     Unread now = unread(data);
     if (now.apart.empty()) return true;
+    const SaveIssue issue = check_save_file(now.apart / kSaveFile).issue;
+    // Keep the recovery marker if the newer save cannot be read yet.
+    if (issue == SaveIssue::unreadable) return false;
     const fs::path committed = save_folder(data);
     std::error_code ec;
     std::string error;
-    if (!whole_save(now.apart) && whole_save(committed)) {  // (the folder copied only in part, since)
+    if (issue != SaveIssue::none && whole_save(committed)) {  // (the folder copied only in part, since)
         now.apart.clear();
         return write_unread(data, now, error);
     }

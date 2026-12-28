@@ -921,6 +921,56 @@ void test_half_copied(const fs::path& root) {
           "a commit of half a save is refused, and told of");
 }
 
+#if defined(_WIN32)
+void test_held_recovery(const fs::path& root) {
+    const Bytes older = game_data(1, 2, 0x800C), newer = game_data(2, 2, 0x800C);
+    const auto hold = [](const fs::path& file) {
+        return CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    };
+    std::string error;
+    {
+        const fs::path data = root / "held-next";
+        const fs::path committed = save_folder(data) / kSaveFile;
+        const fs::path pending = data / "save.new" / kSaveFile;
+        write(committed, older);
+        write(pending, newer);
+        const HANDLE held = hold(pending);
+        check(held != INVALID_HANDLE_VALUE, "open the pending save without sharing reads");
+        if (held != INVALID_HANDLE_VALUE) {
+            const auto preview = preview_recovery(data);
+            check(preview.action == RecoveryPreview::Action::blocked && !preview.error.empty(),
+                  "preview blocks an unreadable pending save");
+            check(!recover(data, error) && !error.empty() && read(committed) == older && fs::exists(pending) &&
+                      !fs::exists(data / "save.old"),
+                  "unreadable pending save leaves the committed and pending folders in place");
+            CloseHandle(held);
+            check(recover(data, error) && read(committed) == newer && !fs::exists(pending),
+                  "recovery promotes the pending save after its file can be read");
+        }
+    }
+    {
+        const fs::path data = root / "held-apart";
+        const fs::path committed = save_folder(data) / kSaveFile;
+        const std::string apart_name = "save-backup-20000101-010101--new";
+        const fs::path apart = data / apart_name;
+        write(committed, older);
+        write(apart / kSaveFile, newer);
+        write_text(data / "save-unread.txt", "apart=" + apart_name + "\n");
+        const HANDLE held = hold(apart / kSaveFile);
+        check(held != INVALID_HANDLE_VALUE, "open the newer save kept apart without sharing reads");
+        if (held != INVALID_HANDLE_VALUE) {
+            check(recover(data, error) && unread(data).apart == apart && read(committed) == older,
+                  "an unreadable save kept apart keeps its recovery marker");
+            CloseHandle(held);
+            check(recover(data, error) && read(committed) == newer && unread(data).apart.empty() &&
+                      read(unread(data).aside / kSaveFile) == older,
+                  "recovery installs the newer save and keeps the older one as a backup after the hold ends");
+        }
+    }
+}
+#endif
+
 void test_first_start(const fs::path& root) {
 #if defined(_WIN32)
     {
@@ -1155,6 +1205,7 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
     // Again in folders past the 260 characters that Windows opens otherwise, named in the form without that limit.
     roots.push_back(fs::path(L"\\\\?\\" + fs::absolute(root).make_preferred().native()) / std::string(120, 'a') / std::string(120, 'b'));
+    test_held_recovery(root);
 #endif
     for (const fs::path& in : roots) {
         test_configs(in / "configs");
