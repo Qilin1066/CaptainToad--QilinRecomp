@@ -548,6 +548,7 @@ struct Driver {
     uint32_t closed = 0, open = 0;  // colour images made: of two formats at most and not for shaders to write, or of any
     uint32_t barriers = 0, passes = 0, graphics_compute_waits = 0, split_mip_transitions = 0;
     uint32_t shader_read_rebarriers = 0, attachment_reads = 0;
+    uint32_t mixed_mip_batches = 0, overlapping_mip_batches = 0;
     uint32_t anisotropic_samplers = 0;
     int refuse_memory = 0, refuse_views = 0, refuse_samplers = 0;  // the next so many calls: out of memory
     int unsupported_views = 0;
@@ -576,8 +577,18 @@ VKAPI_ATTR VkResult VKAPI_CALL watched_sampler(VkDevice device, const VkSamplerC
 }
 VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
     ++driver.barriers;
+    bool whole = false, partial = false, overlap = false;
     for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
         const auto& barrier = info->pImageMemoryBarriers[i];
+        if (barrier.subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS) {
+            whole = true;
+        } else {
+            partial = true;
+            for (uint32_t j = 0; j < info->imageMemoryBarrierCount; ++j) {
+                const auto& other = info->pImageMemoryBarriers[j];
+                overlap |= other.image == barrier.image && other.subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS;
+            }
+        }
         if (barrier.oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
             barrier.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             ++driver.shader_read_rebarriers;
@@ -588,6 +599,8 @@ VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependen
             (barrier.oldLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL || barrier.newLayout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL))
             ++driver.split_mip_transitions;
     }
+    if (whole && partial) ++driver.mixed_mip_batches;
+    if (overlap) ++driver.overlapping_mip_batches;
     for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
         const auto& barrier = info->pMemoryBarriers[i];
         if (barrier.srcStageMask == VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT &&
@@ -2900,8 +2913,9 @@ int main() {
         copy_image = std::exchange(vkCmdCopyImage, count_feedback_copies);
         feedback_copy_calls = feedback_copy_levels = 0;
         const uint32_t split_before = driver.split_mip_transitions;
+        const uint32_t mixed_before = driver.mixed_mip_batches, overlap_before = driver.overlapping_mip_batches;
         watch_driver(true);
-        run(with_setup({SetRenderTargets{{first_mips, second_mips}, 0, {}}, SetViewport{0, 0, 16, 16},
+        run(with_setup({SetRenderTargets{{first_mips, second_mips, kWindow}, 0, {}}, SetViewport{0, 0, 16, 16},
                         BindProgram{both_mips}, SetTexturePool{3}, SetSamplerPool{3},
                         BindTexture{nx::gpu::Stage::fragment, 0, 1 | 1u << 20},
                         BindTexture{nx::gpu::Stage::fragment, 1, 2 | 1u << 20},
@@ -2910,6 +2924,8 @@ int main() {
         watch_driver(false);
         expect(driver.split_mip_transitions - split_before == 4,
                "both feedback images transition their attachment mip in and out of the pass");
+        expect(driver.mixed_mip_batches > mixed_before && driver.overlapping_mip_batches == overlap_before,
+               "a whole-image barrier shares a batch with disjoint mip transitions");
         expect(feedback_copy_calls == 0, "two disjoint feedback mips can be sampled without any image copy");
 
         const auto masked_feedback = with_setup({

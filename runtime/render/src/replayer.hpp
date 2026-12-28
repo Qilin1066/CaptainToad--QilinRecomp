@@ -258,7 +258,7 @@ enum Stat : uint32_t {
     kHeldClearLookupsSkipped, kAttachmentWriteLookupsSkipped, kDepthClearLookupsSkipped, kHeldClearListsReused,
     kFeedbackSlotScansSkipped, kFeedbackMipLookupsSkipped, kProgramLookupsReused, kFeedbackProgramLookupsSkipped,
     kDrawStateChecks, kDrawStateChecksInInsertionOrder, kRepeatedShaderSets, kStencilCommandsMerged,
-    kTextureBindingsReused, kSamplerOverrideReads, kSamplerPoolUses, kStatCount
+    kTextureBindingsReused, kSamplerOverrideReads, kSamplerPoolUses, kMixedBarrierEntriesSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -1013,7 +1013,7 @@ private:
     VkImageAspectFlags pass_depth_aspect_ = 0;
     std::vector<VkImageMemoryBarrier2> barriers_;  // queue_barrier's
     uint64_t barrier_batch_ = 1;  // invalidates image indices when the batch is submitted
-    bool split_barriers_ = false;
+    std::vector<VkImage> partial_barrier_images_;  // images with queued mip transitions in this batch
     // Shaders have stored to memory since the last memory barrier: only then has the game's Barrier work to do.
     bool stores_pending_ = false;
     uint64_t image_serial_ = 0;
