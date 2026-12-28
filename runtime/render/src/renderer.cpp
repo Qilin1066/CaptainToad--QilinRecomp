@@ -717,7 +717,7 @@ void Replayer::log_stats(uint64_t presents) {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
         "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
         "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused", "vertex-copies-reused", "index-copies-reused",
-        "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused", "uniform-sets-reused", "scissor-rects-reused", "pass-keys-skipped"};
+        "target-checks", "target-checks-reused", "targets-repeated", "texture-lookups-reused", "attachment-views-reused", "view-fits-skipped", "descriptor-bind-skips", "descriptor-offsets-reused", "uniform-sets-reused", "scissor-rects-reused", "pass-keys-skipped", "pass-keys-reused", "read-hints-skipped"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -2088,8 +2088,9 @@ bool Replayer::begin_pass() {
     // What was drawn into before this pass and is read during it, by the last frames' account.
     if (!read_later_.empty() && !pass_key) pass_key = targets_key();
     if (!pass_key && stats_on_) ++stats_[kPassKeysSkipped];
-    for (const ReadLater& later : read_later_) {
-        if (later.pass != pass_key) continue;
+    const auto hints = std::ranges::equal_range(read_later_, pass_key, {}, &ReadLater::pass);
+    if (stats_on_) stats_[kReadHintsSkipped] += read_later_.size() - hints.size();
+    for (const ReadLater& later : hints) {
         const auto it = textures().find(later.id);
         if (it == textures().end() || is_target(later.id)) continue;
         GpuImage& img = it->second.gpu;
@@ -2308,6 +2309,15 @@ void Replayer::forget_early(Texture& t) {
         const auto it = textures().find(later.id);
         return it == textures().end() || (later.pass == pass && &it->second == &t);
     });
+}
+
+uint64_t Replayer::targets_key() {
+    if (current_targets_key_) {
+        if (stats_on_) ++stats_[kPassKeysReused];
+    } else {
+        current_targets_key_ = targets_key(targets_);
+    }
+    return current_targets_key_;
 }
 
 uint64_t Replayer::targets_key(const SetRenderTargets& t) {

@@ -251,7 +251,8 @@ enum Stat : uint32_t {
     kEmptyScissor, kNoPipeline, kPipelineBuilding, kPasses, kClears, kCopies, kDispatches, kUploads, kGuestWritesIgnored, kShownDirectly,
     kSupportUploads, kSupportReused, kPoolLookups, kPoolReused, kQuadIndicesReused, kVertexCopiesReused, kIndexCopiesReused,
     kTargetChecks, kTargetChecksReused, kTargetsRepeated, kTextureLookupsReused, kAttachmentViewsReused, kViewFitsSkipped,
-    kDescriptorBindSkips, kDescriptorOffsetsReused, kUniformSetsReused, kScissorRectsReused, kPassKeysSkipped, kStatCount
+    kDescriptorBindSkips, kDescriptorOffsetsReused, kUniformSetsReused, kScissorRectsReused, kPassKeysSkipped,
+    kPassKeysReused, kReadHintsSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -737,11 +738,10 @@ private:
     struct ReadLater {
         TextureId id = 0;
         uint64_t pass = 0;
-        bool operator==(const ReadLater&) const = default;
     };
-    std::vector<ReadLater> read_later_;
+    std::vector<ReadLater> read_later_;  // sorted by pass, in discovery order within each pass
     static uint64_t targets_key(const SetRenderTargets& t);  // never 0
-    uint64_t targets_key() const { return targets_key(targets_); }
+    uint64_t targets_key();
     // What a pass does with its targets: a bit for each colour one written, then these two of the depth and stencil.
     static constexpr uint32_t kDepthWritten = 1u << 8, kDepthTested = 1u << 9;
     uint32_t used_ahead(uint32_t all) const;
@@ -906,8 +906,12 @@ private:
     uint64_t handle(Stage s, uint32_t bank, uint32_t word, uint32_t element, bool image) const;
     void resolve_textures(const Program& p, std::vector<TexUse>& uses);
     void set_targets(const SetRenderTargets& targets) {
+        // The pass key and pool membership describe the images, independent of the selected views.
+        if (targets_.depth != targets.depth || targets_.colors != targets.colors) {
+            current_targets_key_ = 0;
+            ++targets_epoch_;
+        }
         targets_ = targets;
-        ++targets_epoch_;
     }
     bool is_target(TextureId id) const;
     bool is_target(const TexUse& use);
@@ -950,6 +954,7 @@ private:
     const VkDeviceSize guest_copy_alignment_;
     uint64_t recorded_ = 0;        // command buffers begun
     uint64_t trim_at_ = 0;         // the present at which unused images are next looked for
+    uint64_t current_targets_key_ = 0;
     uint64_t targets_epoch_ = 1;   // pool entries check target membership again when bindings change
     uint64_t textures_epoch_ = 1;  // another when a texture comes or goes (PoolEntry::found)
     uint64_t uniform_bindings_epoch_ = 1;  // guest uniforms and the inputs to generated uniform banks
