@@ -341,6 +341,23 @@ int main() {
         check(waited.source == second.source && waited.ttf == second.ttf, "a font held for a moment is waited for, not passed over");
 #endif
     }
+    {
+        const std::filesystem::path shared[] = {dir / "shared-collection"};
+        std::filesystem::create_directory(shared[0]);
+        for (const char* name : {"shared.ttf", "shared.otf", "shared_4.ttf", "shared_4.otf"}) {
+            const auto path = shared[0] / name;
+            write(path, collection);
+            const std::string first_face[] = {qilin::utf8_path(path)};
+            const FontFile korean = find_font(SharedFontType::Korean, shared, std::filesystem::path{}, false, false, first_face);
+            check(korean.ttf == tiny_font(12) && korean.source != first_face[0],
+                  "a shared collection named .ttf or .otf picks the script's face even if the first face is cached");
+            const std::string cached[] = {korean.source};
+            const FontFile reused = find_font(SharedFontType::Korean, shared, std::filesystem::path{}, false, false, cached);
+            check(!reused.source.empty() && reused.source == korean.source && reused.ttf.empty(),
+                  "the same shared collection face can be reused by its source name");
+            std::filesystem::remove(path);
+        }
+    }
     std::filesystem::remove_all(dir);
 
     check(std::strcmp(console_file_name(SharedFontType::Standard), "nintendo_udsg-r_std_003.bfttf") == 0,

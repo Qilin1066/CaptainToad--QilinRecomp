@@ -541,11 +541,11 @@ FontFile find_font(SharedFontType t, std::span<const std::filesystem::path> dirs
     };
     const std::string n = std::to_string(uint32_t(t));
     for (const std::filesystem::path& dir : dirs)
-        if (take(dir / ("shared_" + n + ".ttf")) || take(dir / ("shared_" + n + ".otf")) ||
+        if (take(dir / ("shared_" + n + ".ttf"), own_face) || take(dir / ("shared_" + n + ".otf"), own_face) ||
             take(dir / ("shared_" + n + ".ttc"), own_face) || take(dir / console_file_name(t)))
             return f;
     for (const std::filesystem::path& dir : dirs)
-        if (take(dir / "shared.ttf") || take(dir / "shared.otf") || take(dir / "shared.ttc", own_face)) return f;
+        if (take(dir / "shared.ttf", own_face) || take(dir / "shared.otf", own_face) || take(dir / "shared.ttc", own_face)) return f;
     if (!env_font.empty() && take(env_font, own_face)) return f;
     if (system) {
 #if defined(_WIN32)
