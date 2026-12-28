@@ -145,13 +145,21 @@ bool remove_player(const fs::path& data, int number, std::string& error) {
         error = number == 1 ? "the first player stays" : "there is no player " + std::to_string(number);
         return false;
     }
-    if (chosen_player(data) == number && !choose_player(data, 1, error)) return false;
+    const bool selected = chosen_player(data) == number;
+    const fs::path profile = own_folder(data, number);
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const std::string base = "removed-" + std::to_string(number) + "-" + std::to_string(now);
     fs::path kept = players_folder(data) / base;
     std::error_code ec;
     for (int again = 2; fs::exists(fs::symlink_status(kept, ec)); ++again) kept = players_folder(data) / (base + "-" + std::to_string(again));
-    return detail::move_folder(own_folder(data, number), kept, error);
+    // Clear the selection before freeing a slot that a new player may later reuse. If the folder could not move,
+    // put the selection back while the original profile is still there.
+    if (selected && !choose_player(data, 1, error)) return false;
+    if (detail::move_folder(profile, kept, error)) return true;
+    std::string selection_error;
+    if (selected && !choose_player(data, number, selection_error))
+        error += " (could not restore the selected player: " + selection_error + ")";
+    return false;
 }
 
 }  // namespace nx::save

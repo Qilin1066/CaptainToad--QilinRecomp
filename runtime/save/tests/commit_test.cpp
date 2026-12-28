@@ -696,6 +696,34 @@ int main() {
         letting_it_go.join();
     }
     {
+        const fs::path data = root / "failed-player-removal";
+        const fs::path profile = player_folder(data, 2);
+        std::string error;
+        check(add_player(data, error) == 2 && choose_player(data, 2, error), "choose the player to remove");
+        write_tree(save_folder(profile), kBefore);
+        const HANDLE held = CreateFileW((save_folder(profile) / "GameData.bin").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "hold the selected profile's save against renaming");
+        if (held != INVALID_HANDLE_VALUE) {
+            check(!remove_player(data, 2, error) && !error.empty() && chosen_player(data) == 2 &&
+                      read_tree(save_folder(profile)) == kBefore,
+                  "a failed profile rename preserves its selection and save");
+            CloseHandle(held);
+        }
+        check(choose_player(data, 2, error), "select the second player before trying a held selection file");
+        const HANDLE choice = CreateFileW((data / "players" / "chosen.txt").c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(choice != INVALID_HANDLE_VALUE, "hold the selection against replacement");
+        if (choice != INVALID_HANDLE_VALUE) {
+            check(!remove_player(data, 2, error) && !error.empty() && chosen_player(data) == 2 &&
+                      read_tree(save_folder(profile)) == kBefore,
+                  "failure to update the selection leaves the profile in its slot");
+            CloseHandle(choice);
+        }
+        check(remove_player(data, 2, error) && chosen_player(data) == 1 && !fs::exists(profile),
+              "removal can be retried and clears the selection once successful");
+    }
+    {
         const fs::path data = root / "failed-remount";
         write_tree(save_folder(data), kBefore);
         write_tree(working_folder(data), kAfter);
