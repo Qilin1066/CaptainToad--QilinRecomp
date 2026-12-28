@@ -66,6 +66,7 @@ std::map<uint64_t, std::unique_ptr<Object>>& objects();  // under objects_lock
 struct PoolTexture {
     uint64_t guest = 0, render = 0, offset = 0, size = 0;  // Texel bytes, for overlap with a write.
     uint64_t layout_size = 0;  // Including trailing padding that can affect the available backing size.
+    uint64_t last_in_prefix = 0;  // Furthest texel byte in the offset-sorted prefix.
 };
 const std::vector<PoolTexture>* pool_textures(uint64_t pool);
 // make and destroy (objects_lock held exclusively): `old` leaves the map at `guest`, `now` (or nothing) takes its place.

@@ -1033,6 +1033,49 @@ void test_texture_pool_flush() {
     call("nvnMemoryPoolFinalize", {at(unrelated.object)});
 }
 
+void test_indexed_texture_pool_flush() {
+    Pool pool(1 << 16);
+    TextureBuilder builder;
+    builder.pool = at(pool.object);
+    builder.width = builder.height = 64;
+    builder.stride = 256;
+    Opaque wide{};
+    check(call("nvnTextureInitialize", {at(wide), at(builder)}) == 1, "indexed flush: make one texture spanning many narrow textures");
+    const auto wide_image = nx::nvn::render_texture(at(wide));
+    builder.width = builder.height = 1;
+    builder.stride = 32;
+    std::array<Opaque, 96> narrow{};
+    for (size_t i = narrow.size(); i != 0; --i) {
+        builder.offset = i * 64;
+        check(call("nvnTextureInitialize", {at(narrow[i - 1]), at(builder)}) == 1, "indexed flush: register textures out of offset order");
+    }
+    const auto flush = [&](uint64_t offset, uint64_t size, std::vector<uint64_t> expected) {
+        g_written.clear();
+        call("nvnMemoryPoolFlushMappedRange", {at(pool.object), offset, size});
+        std::ranges::sort(expected);
+        return g_written == expected;
+    };
+    const auto middle_image = nx::nvn::render_texture(at(narrow[31]));
+    for (unsigned i = 0; i < 32; ++i)
+        check(flush(32 * 64 + 3, 1, {wide_image, middle_image}), "indexed flush: repeated writes preserve the set of images");
+    {
+        const std::shared_lock lock(nx::nvn::objects_lock());
+        const auto* entries = nx::nvn::pool_textures(at(pool.object));
+        check(entries && std::ranges::is_sorted(*entries, {}, &nx::nvn::PoolTexture::offset),
+              "indexed flush: repeated writes build the offset index");
+    }
+    check(flush(32 * 64 + 3, 1, {wide_image, middle_image}),
+          "indexed flush: find an overlapping texture that starts before the write");
+    check(flush(32 * 64 + 4, 1, {wide_image}), "indexed flush: do not dirty the narrow texture past its final texel");
+    Opaque late{};
+    builder.offset = 64 + 16;
+    check(call("nvnTextureInitialize", {at(late), at(builder)}) == 1, "indexed flush: append a texture inside the indexed range");
+    check(flush(builder.offset, 1, {wide_image, nx::nvn::render_texture(at(late))}),
+          "indexed flush: a newly registered texture is included in the first write");
+    check(flush(UINT64_MAX - 8, 64, {}), "indexed flush: an overflowing end does not wrap into the pool");
+    call("nvnMemoryPoolFinalize", {at(pool.object)});
+}
+
 void test_texture_layout_identity() {
     Pool pool(1 << 20);
     TextureBuilder builder;
@@ -1643,6 +1686,7 @@ int main() {
     test_texture_storage_bounds();
     test_texture_pool_replacement();
     test_texture_pool_flush();
+    test_indexed_texture_pool_flush();
     test_texture_layout_identity();
     test_texture_copy_view_layers();
     test_texture_copy_compressed_edges();

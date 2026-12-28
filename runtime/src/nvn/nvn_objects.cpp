@@ -36,9 +36,38 @@ std::map<uint64_t, std::unique_ptr<Object>>& objects() {
 }
 
 namespace {
-std::unordered_map<uint64_t, std::vector<PoolTexture>>& textures_by_pool() {
-    static std::unordered_map<uint64_t, std::vector<PoolTexture>> map;
+struct PoolTextures {
+    static constexpr size_t kIndexAt = 64;
+    static constexpr unsigned kScansBeforeIndex = 16;
+    std::vector<PoolTexture> entries;
+    mutable std::atomic<unsigned> unindexed_flushes{0};
+    bool indexed = true;
+};
+
+std::unordered_map<uint64_t, PoolTextures>& textures_by_pool() {
+    static std::unordered_map<uint64_t, PoolTextures> map;
     return map;
+}
+
+PoolTextures* pool_texture_list(uint64_t pool) {
+    const auto it = textures_by_pool().find(pool);
+    return it == textures_by_pool().end() ? nullptr : &it->second;
+}
+
+void index_pool_textures(PoolTextures& list) {
+    std::ranges::sort(list.entries, {}, &PoolTexture::offset);
+    uint64_t last = 0;
+    for (auto& entry : list.entries) {
+        last = std::max(last, render::MemoryRange::from_size(entry.offset, entry.size).last);
+        entry.last_in_prefix = last;
+    }
+    list.indexed = true;
+}
+
+void invalidate_pool_texture_index(PoolTextures& list) {
+    if (!list.indexed) return;
+    list.unindexed_flushes.store(0, std::memory_order_relaxed);
+    list.indexed = false;
 }
 // (Physical pool lifetime, virtual-pool texture id). Keep unbacked textures at lifetime zero so remapping can
 // move their existing nodes without allocating after publishing the renderer updates. Access under objects_lock.
@@ -46,8 +75,8 @@ std::set<std::pair<uint64_t, uint64_t>> virtual_textures_by_backing;
 }  // namespace
 
 const std::vector<PoolTexture>* pool_textures(uint64_t pool) {
-    const auto it = textures_by_pool().find(pool);
-    return it == textures_by_pool().end() ? nullptr : &it->second;
+    const auto* list = pool_texture_list(pool);
+    return list ? &list->entries : nullptr;
 }
 
 void objects_replaced(uint64_t guest, const Object* old, const Object* now) {
@@ -55,12 +84,21 @@ void objects_replaced(uint64_t guest, const Object* old, const Object* now) {
         if (t->virtual_pool) virtual_textures_by_backing.erase({t->backing_lifetime, guest});
         const auto it = textures_by_pool().find(t->pool);
         if (it != textures_by_pool().end()) {
-            std::erase_if(it->second, [&](const PoolTexture& p) { return p.guest == guest; });
-            if (it->second.empty()) textures_by_pool().erase(it);
+            std::erase_if(it->second.entries, [&](const PoolTexture& p) { return p.guest == guest; });
+            if (it->second.entries.empty()) textures_by_pool().erase(it);
+            else invalidate_pool_texture_index(it->second);
         }
     }
     if (const auto* t = as<Texture>(now)) {
-        textures_by_pool()[t->pool].push_back({guest, t->render, t->offset, t->layout.used_size, t->layout.size});
+        auto& list = textures_by_pool()[t->pool];
+        PoolTexture entry{guest, t->render, t->offset, t->layout.used_size, t->layout.size};
+        const bool ordered = list.indexed && (list.entries.empty() || list.entries.back().offset <= entry.offset);
+        if (ordered) {
+            const uint64_t previous = list.entries.empty() ? 0 : list.entries.back().last_in_prefix;
+            entry.last_in_prefix = std::max(previous, render::MemoryRange::from_size(entry.offset, entry.size).last);
+        }
+        list.entries.push_back(entry);
+        if (!ordered) invalidate_pool_texture_index(list);
         if (t->virtual_pool) virtual_textures_by_backing.emplace(t->backing_lifetime, guest);
     }
 }
@@ -287,14 +325,14 @@ bool retire_pool_textures(uint64_t pool, HostRanges* virtual_ranges) {
         const auto it = by_pool.find(pool);
         if (it == by_pool.end()) return false;
         if (virtual_ranges) {
-            for (const PoolTexture& member : it->second) {
+            for (const PoolTexture& member : it->second.entries) {
                 const auto* t = find_texture(member.guest);
                 if (t && t->memory && (member.guest == member.render || t->window))
                     virtual_ranges->push_back(render::MemoryRange::from_size(t->memory, t->backed_size));
             }
         }
         // Detach the whole list so destroy() doesn't search it once per texture.
-        textures = std::move(it->second);
+        textures = std::move(it->second.entries);
         by_pool.erase(it);
     }
     const TextureKey first{pool};
@@ -566,21 +604,44 @@ void flush_pool_textures(uint64_t pool, uint64_t off, uint64_t size, uint64_t ex
     if (!size) return;
     uint64_t first = 0;
     std::vector<uint64_t> written;
-    {
-        std::shared_lock lk(objects_lock());
+    const auto find_list = [&]() -> PoolTextures* {
         if (expected_lifetime) {
             const auto* p = find_pool(pool);
-            if (!p || p->lifetime != expected_lifetime) return;
+            if (!p || p->lifetime != expected_lifetime) return nullptr;
         }
-        if (const auto* in_pool = pool_textures(pool))
-            for (const PoolTexture& t : *in_pool) {
-                if (!t.size) continue;
-                const bool overlaps = t.offset < off ? off - t.offset < t.size : t.offset - off < size;
-                if (!overlaps || t.render == first) continue;
-                // Flushing one image, including through several alias views, needs no allocation.
-                if (!first) first = t.render;
-                else written.push_back(t.render);
+        return pool_texture_list(pool);
+    };
+    {
+        std::shared_lock lk(objects_lock());
+        const auto* list = find_list();
+        if (!list) return;
+        if (!list->indexed && list->entries.size() >= PoolTextures::kIndexAt &&
+            list->unindexed_flushes.fetch_add(1, std::memory_order_relaxed) == PoolTextures::kScansBeforeIndex) {
+            lk.unlock();
+            {
+                const std::unique_lock write_lock(objects_lock());
+                if (auto* current = find_list(); current && !current->indexed && current->entries.size() >= PoolTextures::kIndexAt)
+                    index_pool_textures(*current);
             }
+            lk.lock();
+            list = find_list();  // The pool or its texture list may have changed while the lock was released.
+            if (!list) return;
+        }
+        std::span<const PoolTexture> candidates = list->entries;
+        if (list->indexed && candidates.size() >= PoolTextures::kIndexAt) {
+            const auto begin = std::ranges::lower_bound(candidates, off, {}, &PoolTexture::last_in_prefix);
+            const uint64_t last = render::MemoryRange::from_size(off, size).last;
+            const auto end = std::ranges::upper_bound(std::span(begin, candidates.end()), last, {}, &PoolTexture::offset);
+            candidates = std::span(begin, end);
+        }
+        for (const PoolTexture& t : candidates) {
+            if (!t.size) continue;
+            const bool overlaps = t.offset < off ? off - t.offset < t.size : t.offset - off < size;
+            if (!overlaps || t.render == first) continue;
+            // Flushing one image, including through several alias views, needs no allocation.
+            if (!first) first = t.render;
+            else written.push_back(t.render);
+        }
     }
     if (written.empty()) {
         if (first) render::texture_written(first);
