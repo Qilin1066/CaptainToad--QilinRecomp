@@ -80,17 +80,23 @@ private:
 class GuestCopies {
 public:
     // The copy of `size` bytes at `memory`, if the frame has one at least that long (null: none).
-    const Slice* find(const uint8_t* memory, uint64_t size) const {
+    const Slice* find(const uint8_t* memory, uint64_t size) {
         if (slots_.empty()) return nullptr;
-        const uint32_t at = slots_[probe(memory)];
-        if (!at || !copies_[at - 1].size || copies_[at - 1].size < size) return nullptr;
-        return &copies_[at - 1];
+        const size_t slot = probe(memory);
+        const uint32_t at = slots_[slot];
+        if (at && copies_[at - 1].size && copies_[at - 1].size >= size) return &copies_[at - 1];
+        missed_ = {memory, slot};
+        return nullptr;
     }
 
     // The newest copy of what starts at `copy.source` (a shorter one before it is forgotten): whether it took one's place.
-    bool add(const Slice& copy) {
+    bool add(const Slice& copy, uint64_t* probes_reused = nullptr) {
         if (slots_.empty()) grow();
-        size_t at = probe(copy.source);
+        const bool reuse = missed_.slot != SIZE_MAX && missed_.source == copy.source;
+        size_t at = reuse ? missed_.slot : probe(copy.source);
+        // Any insertion can occupy a slot a previous miss saw as free.
+        missed_.slot = SIZE_MAX;
+        if (reuse && probes_reused) ++*probes_reused;
         const bool replaced = slots_[at] != 0;
         const size_t index = replaced ? slots_[at] - 1 : copies_.size();
         if (replaced) {
@@ -133,6 +139,7 @@ public:
     }
 
     void clear(uint64_t* sparse_slots = nullptr) {
+        missed_.slot = SIZE_MAX;
         if (copies_.empty()) return;
         // Few copies in a large table: only their slots, not the whole of it.
         if (copies_.size() * 8 < slots_.size()) {
@@ -175,6 +182,10 @@ private:
     std::vector<uint32_t> occupied_slots_;
     std::vector<uint64_t> block_pages_;  // folded pages of each group of consecutive copies
     GuestPages pages_;
+    struct {
+        const uint8_t* source = nullptr;
+        size_t slot = SIZE_MAX;
+    } missed_;
 };
 
 }  // namespace nx::render::detail

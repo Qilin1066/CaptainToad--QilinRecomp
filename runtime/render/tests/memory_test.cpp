@@ -207,6 +207,26 @@ void test_guest_copies() {
     expect(!copies.forget(guest.data(), guest.data() + 8), "guest copies: an invalidated slot does not invalidate again");
     expect(copies.add(s) && copies.find(s.source, s.size), "guest copies: an invalidated slot can be used again");
 
+    uint64_t probes_reused = 0;
+    expect(!copies.find(s.source, 24), "guest copies: shorter uploads cannot satisfy a larger request");
+    s.size = 24;
+    expect(copies.add(s, &probes_reused) && probes_reused == 1 && copies.find(s.source, 24),
+           "guest copies: a replacement uses the slot already found by the lookup");
+    s.source = guest.data() + 256;
+    expect(!copies.find(s.source, s.size) && !copies.add(s, &probes_reused) && probes_reused == 2,
+           "guest copies: insertion uses the free slot already found by the lookup");
+    s.source = guest.data() + 512;
+    expect(!copies.find(s.source, s.size), "guest copies: a fresh address first misses");
+    Slice unrelated = s;
+    unrelated.source = guest.data() + 768;
+    expect(!copies.add(unrelated) && !copies.add(s, &probes_reused) && probes_reused == 2,
+           "guest copies: an intervening insertion invalidates the remembered probe");
+    s.source = guest.data() + 1024;
+    expect(!copies.find(s.source, s.size), "guest copies: a probe can be pending at retirement");
+    copies.clear();
+    expect(!copies.add(s, &probes_reused) && probes_reused == 2 && copies.find(s.source, s.size),
+           "guest copies: retirement drops the remembered probe");
+
     copies.clear();
     const size_t page_align = (uintptr_t{0} - reinterpret_cast<uintptr_t>(guest.data())) & 4095u;
     const auto* const first_page = guest.data() + page_align;

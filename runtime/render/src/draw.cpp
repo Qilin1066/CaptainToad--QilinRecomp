@@ -665,9 +665,10 @@ Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size, bool ours, bool
         s.size = size;
         return s;
     }
+    auto* const probes_reused = stats_on_ ? &stats_[kGuestCopyProbesReused] : nullptr;
     if (!ours) {
         if (const Slice kept = kept_copy(memory, size); kept.buffer) {
-            if (cur_->copied.add(kept)) ++copies_epoch_;
+            if (cur_->copied.add(kept, probes_reused)) ++copies_epoch_;
             return kept;
         }
     }
@@ -697,7 +698,7 @@ Slice Replayer::copy_guest(const uint8_t* memory, uint64_t size, bool ours, bool
     s.size = size;
     s.source = memory;
     // A bind can hold the earlier slice. Revalidate it if the table now prefers another copy.
-    if (cur_->copied.add(s)) ++copies_epoch_;
+    if (cur_->copied.add(s, probes_reused)) ++copies_epoch_;
     return s;
 }
 
