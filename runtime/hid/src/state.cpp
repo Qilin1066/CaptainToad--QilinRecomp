@@ -88,15 +88,12 @@ void set_wanted(int players) { g_wanted = std::clamp(players, 1, kPlayers); }
 int wanted() { return g_wanted; }
 
 namespace {
-bool split_pads(qilin::host::PadState& keyboard, qilin::host::PadState& controller) {
-    return g_source && g_config.keyboard_player && g_wanted >= 2 && g_source->split(keyboard, controller);
+bool split_pad(int player, qilin::host::PadState* out) {
+    return g_source && g_config.keyboard_player && g_wanted >= 2 && g_source->split_pad(player, out);
 }
 }  // namespace
 
-bool split_on() {
-    qilin::host::PadState k, c;
-    return split_pads(k, c);
-}
+bool split_on() { return split_pad(0, nullptr); }
 
 int host_of(int player) {
     if (player < 0) return -1;
@@ -115,11 +112,7 @@ qilin::host::PadState poll_pad(int player) {
     PadState pad;
     const bool valid_player = player >= 0 && player < kPlayers;
     const bool focused = valid_player && g_source && g_source->focused();
-    if (focused) {
-        PadState keyboard, controller;
-        if (split_pads(keyboard, controller)) pad = player == 0 ? keyboard : player == 1 ? controller : PadState{};
-        else pad = g_source->pad(player);
-    }
+    if (focused && !split_pad(player, &pad)) pad = g_source->pad(player);
     pad.buttons &= ~uint32_t(kPadClick | kPadMouseRight | kPadMouseMiddle);  // the mouse is the touch screen
     // Background polls suppress input, but are not physical button releases for edge-triggered actions.
     if (focused) {

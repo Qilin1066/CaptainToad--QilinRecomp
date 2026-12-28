@@ -339,11 +339,13 @@ public:
         x = mouse_x_, y = mouse_y_, left = clicks & 1, right = clicks & 2;
         return has_mouse_;
     }
-    bool split(qilin::host::PadState& keyboard, qilin::host::PadState& controller) const override {
+    bool split_pad(int player, qilin::host::PadState* out) const override {
         std::lock_guard lk(lock_);
         if (!can_split_) return false;
-        keyboard = with_taps(taps_[kPlayers], keyboard_);
-        controller = with_taps(taps_[kPlayers + 1], controller_);
+        if (!out) return true;
+        if (player == 0) *out = with_taps(taps_[kPlayers], keyboard_);
+        else if (player == 1) *out = with_taps(taps_[kPlayers + 1], controller_);
+        else *out = {};
         return true;
     }
     bool focused() const override {

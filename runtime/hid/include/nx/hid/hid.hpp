@@ -37,6 +37,9 @@ struct PadSource {
     // The first player's input in two, for a second player when there's no second controller: the keyboard alone
     // and the first controller alone. False when that can't be (no controller, or a second one is there).
     virtual bool split(qilin::host::PadState& keyboard, qilin::host::PadState& controller) const;
+    // Read only one split player's input, or query split availability with a null output.
+    // Sources whose reads consume input override this directly. The default adapts split().
+    virtual bool split_pad(int player, qilin::host::PadState* out) const;
 };
 
 // A PadState bit beyond the host's PadButton ones: the player's motion sensor is recentred (the settings' recentre

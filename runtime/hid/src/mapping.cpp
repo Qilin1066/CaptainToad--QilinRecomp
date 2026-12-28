@@ -17,6 +17,12 @@ bool PadSource::connected(int player) const { return player == 0; }
 bool PadSource::mouse(float&, float&, bool&, bool&) const { return false; }
 bool PadSource::focused() const { return true; }
 bool PadSource::split(PadState&, PadState&) const { return false; }
+bool PadSource::split_pad(int player, PadState* out) const {
+    PadState keyboard, controller;
+    if (!split(keyboard, controller)) return false;
+    if (out) *out = player == 0 ? keyboard : player == 1 ? controller : PadState{};
+    return true;
+}
 
 int32_t stick_axis(float v) {
     if (std::isnan(v)) return 0;

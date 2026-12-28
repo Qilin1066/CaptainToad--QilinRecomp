@@ -11,6 +11,7 @@
 
 #include "nx/hid/hid.hpp"
 #include "nx/hid/vibration.hpp"
+#include "qilin/host/press_latch.hpp"
 #include "runtime_stub.hpp"
 
 using namespace nx::hid;
@@ -41,6 +42,8 @@ struct Fake : PadSource {
     float lo = -1, hi = -1;
     bool can_split = false;
     PadState keyboard{}, controller{};
+    mutable qilin::host::PressLatch keyboard_tap, controller_tap;
+    uint64_t tap_ms = 0;
 
     PadState pad(int player) const override { return player >= 0 && player < 4 ? pads[player] : PadState{}; }
     bool touch(float& x, float& y) const override {
@@ -58,7 +61,22 @@ struct Fake : PadSource {
     bool connected(int player) const override { return player >= 0 && player < 4 && present[player]; }
     bool split(PadState& k, PadState& c) const override {
         if (!can_split) return false;
-        k = keyboard, c = controller;
+        split_pad(0, &k);
+        split_pad(1, &c);
+        return true;
+    }
+    bool split_pad(int player, PadState* out) const override {
+        if (!can_split) return false;
+        if (!out) return true;
+        if (player == 0) {
+            *out = keyboard;
+            out->buttons |= keyboard_tap.read(tap_ms);
+        } else if (player == 1) {
+            *out = controller;
+            out->buttons |= controller_tap.read(tap_ms);
+        } else {
+            *out = {};
+        }
         return true;
     }
     bool focused() const override { return focus; }
@@ -1295,6 +1313,31 @@ void coop_tests(Fake& fake) {
     check(st[0].buttons == kNpadDown, "player one: the keyboard's A, on a sideways left Joy-Con, is its right button");
     hle("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", addr(st), 1, addr(&no2));
     check(st[0].buttons == kNpadA && st[0].right.x == 0, "player two: the controller's right button is A; its right stick isn't the Joy-Con's");
+    {
+        const PadState keyboard = fake.keyboard, controller = fake.controller;
+        fake.keyboard = fake.controller = {};
+        fake.keyboard_tap.sample(qilin::host::kPadB, 1);
+        fake.keyboard_tap.sample(0, 2);
+        fake.tap_ms = 2;
+        check(seating().keyboard_split && hle(kGetStyleSet, addr(&no1)) == kStyleJoyLeft &&
+                  hle(kGetStyleSet, addr(&no2)) == kStyleJoyRight,
+              "the split controllers are available before their input is read");
+
+        fake.tap_ms = 20;
+        fake.keyboard_tap.sample(0, fake.tap_ms);
+        fake.controller_tap.sample(qilin::host::kPadB, 19);
+        fake.controller_tap.sample(0, fake.tap_ms);
+        hle("_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj", addr(st), 1, addr(&no1));
+        check(st[0].buttons == kNpadDown, "asking about split availability does not consume the keyboard's tap");
+
+        fake.tap_ms = 40;
+        fake.controller_tap.sample(0, fake.tap_ms);
+        hle("_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj", addr(st), 1, addr(&no2));
+        check(st[0].buttons == kNpadA, "reading the keyboard does not consume the split controller's tap");
+        fake.keyboard_tap.clear();
+        fake.controller_tap.clear();
+        fake.keyboard = keyboard, fake.controller = controller;
+    }
     // Player two holds the Joy-Con upright, pointing at the screen, whatever the hold says.
     fake.controller.buttons = qilin::host::kPadRT | qilin::host::kPadStart;
     fake.controller.left_x = 1.0f;
