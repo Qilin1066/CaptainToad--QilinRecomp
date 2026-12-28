@@ -914,7 +914,7 @@ int main() {
             desc.dim = Dim::D1;
             create_texture(line, desc);
             desc.height = 8;
-            desc.depth = 2;
+            desc.depth = 3;
             desc.dim = Dim::D3;
             create_texture(volume, desc);
             desc.dim = Dim::D2Array;
@@ -922,25 +922,37 @@ int main() {
             ClearTexture red, blue, green;
             red.texture = line; red.rect = {0, 0, 8, 1}; red.value[0] = red.value[3] = std::bit_cast<uint32_t>(1.0f);
             blue.texture = volume; blue.rect = {0, 0, 8, 8}; blue.value[2] = blue.value[3] = std::bit_cast<uint32_t>(1.0f);
-            green.texture = layers; green.rect = blue.rect; green.layers = 2;
+            green.texture = layers; green.rect = blue.rect; green.layers = 3;
             green.value[1] = green.value[3] = std::bit_cast<uint32_t>(1.0f);
             run({red, blue, green,
                  SetRenderTargets{{kWindow}, 0, {}}, SetScissor{whole()}, ClearColor{0, {0, 0, 0, 1}, 0xF},
-                 CopyTexture{volume, layers, 0, 0, {0, 0, 4, 4}, {0, 0, 8, 8}, 0, 2, 0, 2},
+                 CopyTexture{layers, volume, 0, 0, {0, 0, 8, 8}, {0, 0, 8, 8}, 0, 1, 2, 1},
+                 CopyTexture{volume, layers, 0, 0, {0, 0, 4, 4}, {0, 0, 8, 8}, 1, 2, 1, 2},
                  CopyTexture{layers, kWindow, 0, 0, {0, 0, 8, 8}, {16, 0, 8, 8}, 1, 1},
+                 CopyTexture{layers, kWindow, 0, 0, {0, 0, 8, 8}, {24, 0, 8, 8}, 2, 1},
                  CopyTexture{line, kWindow, 0, 0, {0, 0, 8, 1}, {0, 0, 8, 1}},
-                 CopyTexture{volume, kWindow, 0, 0, {0, 0, 4, 4}, {24, 0, 8, 8}, 1, 1},
-                 CopyTexture{volume, layers, 0, 0, {0, 0, 8, 8}, {0, 0, 8, 8}, 0, 2, 0, 2},
-                 CopyTexture{layers, kWindow, 0, 0, {0, 0, 8, 8}, {32, 0, 8, 8}, 1, 1}});
+                 CopyTexture{volume, kWindow, 0, 0, {0, 0, 4, 4}, {32, 0, 8, 8}, 1, 1},
+                 CopyTexture{layers, volume, 0, 0, {0, 0, 8, 8}, {0, 0, 8, 8}, 0, 1, 1, 1},
+                 CopyTexture{layers, volume, 0, 0, {0, 0, 8, 8}, {2, 2, 4, 4}, 0, 2, 0, 2},
+                 CopyTexture{volume, kWindow, 0, 0, {0, 0, 8, 8}, {0, 8, 8, 8}, 0, 1},
+                 CopyTexture{volume, kWindow, 0, 0, {0, 0, 8, 8}, {8, 8, 8, 8}, 1, 1},
+                 CopyTexture{volume, kWindow, 0, 0, {0, 0, 8, 8}, {16, 8, 8, 8}, 2, 1},
+                 CopyTexture{volume, layers, 0, 0, {0, 0, 8, 8}, {0, 0, 8, 8}, 0, 2, 1, 2},
+                 CopyTexture{layers, kWindow, 0, 0, {0, 0, 8, 8}, {24, 8, 8, 8}, 1, 1}});
             present(kWindow);
             pump();
             finish();
             const auto img = display.read_back();
             expect(is(img, 7, 0, 255, 0, 0) && is(img, 7, 1, 0, 0, 0),
                    "copy: equally sized 1D and 2D regions use a blit");
-            expect(is(img, 19, 3, 0, 255, 0), "copy: an unsupported multislice blit leaves the array unchanged");
-            expect(is(img, 27, 3, 0, 0, 255) && is(img, 35, 3, 0, 0, 255),
-                   "copy: a single scaled volume slice and a direct multislice copy still work");
+            expect(is(img, 19, 3, 0, 0, 255) && is(img, 27, 3, 0, 255, 0),
+                   "copy: scaled volume slices reach the selected array layers");
+            expect(is(img, 35, 3, 0, 0, 255), "copy: a single scaled volume slice can still go directly to a base layer");
+            expect(is(img, 3, 11, 0, 255, 0) && is(img, 0, 8, 0, 0, 255) &&
+                   is(img, 11, 11, 0, 0, 255) && is(img, 8, 8, 0, 255, 0) && is(img, 19, 11, 0, 255, 0),
+                   "copy: scaled array layers update only the selected volume slices and rectangle");
+            expect(is(img, 27, 11, 0, 255, 0) && is(img, 24, 8, 0, 0, 255),
+                   "copy: a direct multislice copy preserves the staged blit's result");
             destroy_texture(line), destroy_texture(volume), destroy_texture(layers);
         }
     }

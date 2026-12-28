@@ -2721,7 +2721,7 @@ void Replayer::copy(const CopyTexture& c) {
     const bool direct = copy_types && si.format == di.format && si.samples == di.samples && same_size;
     // A blit involving a 3D image has one array layer, with baseArrayLayer zero, on both sides.
     const bool blit_layers = s3d == d3d || (zn == 1 && (s3d ? c.dst_z : c.src_z) == 0);
-    const bool blit = !resolve && !direct && blit_layers && si.samples == VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT &&
+    const bool blit = !resolve && !direct && si.samples == VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT &&
                       si.aspect == di.aspect && (si.aspect == VK_IMAGE_ASPECT_COLOR_BIT || si.format == di.format) &&
                       (si.format == di.format || numeric_of(si.format) == numeric_of(di.format)) &&
                       (optimal_features(gpu_, si.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
@@ -2739,17 +2739,22 @@ void Replayer::copy(const CopyTexture& c) {
     const auto copied_height = static_cast<uint32_t>(blit ? dh : std::min(sh, dh));
     const bool whole_level = !dx && !dy && copied_width == dst_width && copied_height == dst_height;
     const bool all = whole_level && di.levels == 1 && zn == d_count;
-    std::optional<GpuImage> resolved_layers;
-    if (resolve && d3d) {
-        // Some drivers fail to resolve directly into a volume. Resolve array
-        // layers to an ordinary 2D array, then copy those layers to the slices.
-        resolved_layers.emplace(make_image(di.format, di.aspect, Dim::D2Array, copied_width, copied_height, zn, 1, 1, false));
-        if (!*resolved_layers || resolved_layers->layers != zn) {
-            retire(*resolved_layers);
-            note(failed, 10, "could not allocate the array for a 3D multisample resolve");
+    const bool staged_blit = blit && !blit_layers;
+    const bool stage_source = staged_blit && s3d;
+    std::optional<GpuImage> staging;
+    if ((resolve && d3d) || staged_blit) {
+        // Blit or resolve between array layers. The direct copy then transfers
+        // between those layers and the volume slices (or in the opposite order).
+        const GpuImage& volume = stage_source ? si : di;
+        const uint32_t width = stage_source ? uint32_t(sw) : copied_width;
+        const uint32_t height = stage_source ? uint32_t(sh) : copied_height;
+        staging.emplace(make_image(volume.format, volume.aspect, Dim::D2Array, width, height, zn, 1, 1, false));
+        if (!*staging || staging->layers != zn) {
+            retire(*staging);
+            note(failed, 10, "could not allocate the array for a 3D texture transfer");
             return;
         }
-        queue_barrier(*resolved_layers, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        queue_barrier(*staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     }
     queue_barrier(si, slay);
     if (!same) {
@@ -2762,15 +2767,17 @@ void Replayer::copy(const CopyTexture& c) {
         ds{di.aspect, dl, d3d ? 0 : c.dst_z, d3d ? 1 : zn};
     const int32_t sz = s3d ? int32_t(c.src_z) : 0, dz = d3d ? int32_t(c.dst_z) : 0;
     const uint32_t ze = s3d || d3d ? zn : 1;
+    const auto copy_staging_to_volume = [&] {
+        barrier(*staging, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        const VkImageCopy slices{{staging->aspect, 0, 0, zn}, {}, ds, {dx, dy, dz}, {copied_width, copied_height, zn}};
+        vkCmdCopyImage(cur_->cmd, staging->image, staging->layout, di.image, dlay, 1, &slices);
+    };
     if (resolve) {
-        if (resolved_layers) {
-            const VkImageSubresourceLayers layers{di.aspect, 0, 0, zn};
-            const VkImageResolve region{ss, {sx, sy, 0}, layers, {}, {copied_width, copied_height, 1}};
-            vkCmdResolveImage(cur_->cmd, si.image, slay, resolved_layers->image, resolved_layers->layout, 1, &region);
-            barrier(*resolved_layers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            const VkImageCopy slices{layers, {}, ds, {dx, dy, dz}, {copied_width, copied_height, zn}};
-            vkCmdCopyImage(cur_->cmd, resolved_layers->image, resolved_layers->layout, di.image, dlay, 1, &slices);
-            retire(*resolved_layers);
+        // Some drivers fail to resolve directly into a volume.
+        if (staging) {
+            const VkImageResolve region{ss, {sx, sy, 0}, {staging->aspect, 0, 0, zn}, {}, {copied_width, copied_height, 1}};
+            vkCmdResolveImage(cur_->cmd, si.image, slay, staging->image, staging->layout, 1, &region);
+            copy_staging_to_volume();
         } else {
             const VkImageResolve region{ss, {sx, sy, 0}, ds, {dx, dy, 0}, {copied_width, copied_height, 1}};
             vkCmdResolveImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &region);
@@ -2789,8 +2796,25 @@ void Replayer::copy(const CopyTexture& c) {
         // NVN_COPY_FLAGS_LINEAR_FILTER_BIT: a scaled copy filtered (a downsample's), where the format can be.
         const bool linear = (c.flags & 1) && !same_size && si.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
                             (optimal_features(gpu_, si.format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
-        vkCmdBlitImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+        const VkFilter filter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        if (stage_source) {
+            const VkImageSubresourceLayers layers{staging->aspect, 0, 0, zn};
+            const VkImageCopy slices{ss, {sx, sy, sz}, layers, {}, {uint32_t(sw), uint32_t(sh), zn}};
+            vkCmdCopyImage(cur_->cmd, si.image, slay, staging->image, staging->layout, 1, &slices);
+            barrier(*staging, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            b.srcSubresource = layers;
+            b.srcOffsets[0] = {}, b.srcOffsets[1] = {int32_t(sw), int32_t(sh), 1};
+            vkCmdBlitImage(cur_->cmd, staging->image, staging->layout, di.image, dlay, 1, &b, filter);
+        } else if (staging) {
+            b.dstSubresource = {staging->aspect, 0, 0, zn};
+            b.dstOffsets[0] = {}, b.dstOffsets[1] = {int32_t(dw), int32_t(dh), 1};
+            vkCmdBlitImage(cur_->cmd, si.image, slay, staging->image, staging->layout, 1, &b, filter);
+            copy_staging_to_volume();
+        } else {
+            vkCmdBlitImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &b, filter);
+        }
     }
+    if (staging) retire(*staging);
     trace_event("copy", c.dst);
     ++stats_[kCopies];
     if (s != d) s->note_gpu_read(presents_seen_ + 1);
