@@ -49,7 +49,7 @@ VkFormat vertex_format(uint32_t nvn_format);
 // Depth formats the device may lack, and what stands in for them (VK_FORMAT_UNDEFINED: none).
 VkFormat fallback_format(VkFormat format);
 
-// Captures the source bytes used by a speculative decode before reading its texels.
+// Fingerprint of the snapshot used by a speculative decode, with the guest layout used to check it later.
 struct TextureSourceCheck {
     size_t row_bytes = 0, rows = 0, stride = 0;  // one span for tight or block-linear storage
     uint64_t hash = 0;
@@ -79,7 +79,7 @@ struct LinearData {
 // a software decode uses `out.bytes` so a renderer can keep scattered decoder stores out of uncached memory.
 // The regions describe any source row padding retained in staging. `max_output` bounds all planned output bytes.
 // `shared`: with the row crew's help (the renderer's thread, which a picture waits for).
-// `source_check` fingerprints the validated source before decoding, for checking the result at first draw.
+// `source_check` hashes the same source snapshot used for decoding, for checking the result at first draw.
 bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& out,
                  const std::function<uint8_t*(size_t bytes)>& place = {}, bool shared = true, size_t max_output = SIZE_MAX,
                  TextureSourceCheck* source_check = nullptr);

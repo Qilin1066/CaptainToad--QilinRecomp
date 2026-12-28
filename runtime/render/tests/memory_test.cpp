@@ -659,6 +659,30 @@ void test_texture_ahead(const qilin::host::Gpu& gpu) {
     using namespace nx::render::detail;
     using nx::render::TextureDesc;
     configure(gpu.physical, false, false);  // a card without BCn or ASTC
+    {
+        // Change the guest's packed input after the fingerprint is taken, while the destination is being allocated.
+        std::array<uint8_t, 8> block{0x00, 0xf8};  // BC1 red
+        const auto original = block;
+        TextureDesc packed;
+        packed.nvn_format = 0x41;
+        packed.width = packed.height = 4;
+        packed.memory = block.data();
+        packed.storage_size = block.size();
+        packed.stride = 8;
+        const HostFormat format = host_format(packed.nvn_format);
+        LinearData expected, result;
+        TextureSourceCheck source;
+        std::array<uint8_t, 64> output{};
+        const bool decoded = linear_data(packed, format, expected) &&
+                             linear_data(packed, format, result, [&](size_t size) -> uint8_t* {
+                                 block[0] = 0xe0;
+                                 block[1] = 0x07;  // BC1 green
+                                 return size == output.size() ? output.data() : nullptr;
+                             }, false, output.size(), &source);
+        expect(decoded && source.fingerprint(original.data()) == source.hash &&
+                   source.fingerprint(block.data()) != source.hash && std::ranges::equal(output, expected.bytes),
+               "texture ahead: a packed decode and its fingerprint use the same source snapshot");
+    }
     std::mt19937 rng(8001);
     constexpr uint32_t kSide = 512;
     std::vector<uint8_t> memory(size_t{kSide} * kSide);

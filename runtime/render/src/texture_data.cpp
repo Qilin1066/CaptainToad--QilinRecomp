@@ -234,15 +234,8 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
 
     const size_t input_size = static_cast<size_t>(layout.linear_size);
     const bool tight = desc.stride && desc.stride == row_bytes;
-    if (source_check) {
-        if (desc.stride && !tight)
-            *source_check = {size_t(row_bytes), size_t(rows), desc.stride};
-        else
-            *source_check = {tight ? input_size : size_t(layout.tiled_size), 1, 0};
-        source_check->hash = source_check->fingerprint(desc.memory);
-    }
     const bool placing = place && decode == nx::gpu::Decode::none;
-    if (placing && desc.stride && !tight && desc.stride - row_bytes <= row_bytes / 8 &&
+    if (!source_check && placing && desc.stride && !tight && desc.stride - row_bytes <= row_bytes / 8 &&
         (rows - 1) * desc.stride + row_bytes <= max_bytes &&
         desc.stride <= INT32_MAX && desc.stride % format.bytes == 0) {
         const uint64_t row_texels = uint64_t(desc.stride / format.bytes) * format.block_width;
@@ -257,8 +250,21 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
             return true;
         }
     }
+    const uint8_t* storage = desc.memory;
+    std::span<uint8_t> packed_scratch;
+    if (source_check && !desc.stride) {
+        // Freeze the tiled footprint for both the hash and the deswizzle. Keep the packed decoder input beside it.
+        const size_t tiled_size = size_t(layout.tiled_size);
+        const size_t packed_size = decode == nx::gpu::Decode::none ? 0 : input_size;
+        if (tiled_size > SIZE_MAX - packed_size) return fail();
+        const auto scratch = out.scratch.for_write(packed_size + tiled_size);
+        packed_scratch = scratch.first(packed_size);
+        const auto frozen = scratch.last(tiled_size);
+        std::memcpy(frozen.data(), storage, tiled_size);
+        storage = frozen.data();
+    }
     std::span<const uint8_t> input;
-    if (tight) {
+    if (tight && !source_check) {
         // All rows and layers are already packed. Software decoders can read them directly.
         input = {desc.memory, input_size};
     } else {
@@ -268,30 +274,44 @@ bool linear_data(const TextureDesc& desc, const HostFormat& format, LinearData& 
             if (!staged) return fail();
             into = {staged, input_size};
         } else if (decode != nx::gpu::Decode::none) {
-            into = out.scratch.for_write(input_size);
+            into = packed_scratch.empty() ? out.scratch.for_write(input_size) : packed_scratch;
         } else {
             out.bytes.clear();
             out.bytes.resize(input_size);
             into = out.bytes;
         }
-        if (desc.stride) {
+        if (tight) {
+            std::memcpy(into.data(), storage, input_size);
+        } else if (desc.stride) {
             for (uint64_t y = 0; y < rows; ++y)
-                std::memcpy(into.data() + y * row_bytes, desc.memory + y * desc.stride, static_cast<size_t>(row_bytes));
-        } else if (!nx::gpu::deswizzle_texture(layout, {desc.memory, size_t(layout.tiled_size)}, into, share)) {
+                std::memcpy(into.data() + y * row_bytes, storage + y * desc.stride, static_cast<size_t>(row_bytes));
+        } else if (!nx::gpu::deswizzle_texture(layout, {storage, size_t(layout.tiled_size)}, into, share)) {
             return fail();
         }
         input = into;
     }
 
+    if (source_check) {
+        if (desc.stride && !tight) {
+            // Hash the packed rows in the same boundaries the later check uses for the pitched source.
+            *source_check = {size_t(row_bytes), size_t(rows), desc.stride};
+            const TextureSourceCheck packed{size_t(row_bytes), size_t(rows), size_t(row_bytes)};
+            source_check->hash = packed.fingerprint(input.data());
+        } else {
+            *source_check = {tight ? input_size : size_t(layout.tiled_size), 1, 0};
+            source_check->hash = source_check->fingerprint(tight ? input.data() : storage);
+        }
+    }
+
     if (placing) {
-        if (tight) {
+        if (tight && !source_check) {
             auto* const staged = place(input_size);
             if (!staged) return fail();
             std::memcpy(staged, input.data(), input_size);
         }
         out.bytes.clear();
     } else if (decode == nx::gpu::Decode::none) {
-        if (tight) out.bytes.assign(input.begin(), input.end());
+        if (tight && !source_check) out.bytes.assign(input.begin(), input.end());
     } else {
         const size_t output_size = static_cast<size_t>(decoded_end);
         uint8_t* destination = place ? place(output_size) : nullptr;
