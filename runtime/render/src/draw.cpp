@@ -933,12 +933,12 @@ bool Replayer::PositionSource::read(uint32_t n, std::array<float, kMost>& to) co
 bool Replayer::position_reader(Program& p, const DrawKeyResult& state, uint32_t first, const uint8_t* indices, uint32_t index_size,
                                int32_t base_vertex, PositionSource& r, const PositionCode* other) {
     const PipelineKey& key = state.made.key;
-    const nx::gpu::ShaderInfo* const vs = p.stage(Stage::vertex);
-    if (!vs) return false;
+    const ShaderStage* const stage = p.stage_binding(Stage::vertex);
+    if (!stage) return false;
+    const nx::gpu::ShaderInfo* const vs = stage->info;
     if (!other && !p.position) p.position = std::make_shared<PositionCode>(vs->code().words);
     const PositionCode& code = other ? *other : *p.position;
     if (!code.known() || code.uniforms().size() > r.uniforms.size() || code.inputs().size() > r.inputs.size()) return false;
-    const auto stage = std::ranges::find_if(p.stages, [](const ShaderStage& s) { return s.info->stage == Stage::vertex; });
     for (size_t k = 0; k < code.uniforms().size(); ++k) {
         const PositionCode::Uniform& u = code.uniforms()[k];
         const auto b = std::ranges::find_if(vs->uniform_buffers, [&](const auto& x) { return x.set == u.set && x.binding == u.binding; });
@@ -1748,10 +1748,11 @@ Program::InPlace* Replayer::in_place_variant(Program& p, uint32_t attachment) {
     to.offset_slot = b->slot - 3;
     std::ranges::copy(variant->read.offsets, to.offsets);
     to.channels = variant->read.channels;
-    to.program = std::make_unique<Program>();
-    to.program->stages = p.stages;
-    for (ShaderStage& s : to.program->stages)
+    auto stages = p.stages;
+    for (ShaderStage& s : stages)
         if (s.info->stage == Stage::fragment) s.info = &variant->info;
+    to.program = std::make_unique<Program>();
+    to.program->set_stages(std::move(stages));
     return &to;
 }
 
@@ -1849,16 +1850,9 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
         return (++stats_[kUnsupportedStage], "UnsupportedStage");
     }
     // Shader stores outside compute need device features (pipelines with them are invalid otherwise).
-    for (const ShaderStage& st : p->stages) {
-        const bool fragment = st.info->stage == Stage::fragment;
-        if (fragment ? gpu_.fragment_stores : gpu_.vertex_stores) continue;
-        bool stores = false;
-        for (const auto& sb : st.info->storage_buffers) stores = stores || (sb.flags & 1);
-        for (const auto& im : st.info->images) stores = stores || (im.flags & nx::gpu::kImageStore);
-        if (stores) {
-            note(skipped, 10, "a draw whose shaders store to memory, on a device that can't outside compute: skipped");
-            return (++stats_[kUnsupportedStage], "UnsupportedStage");
-        }
+    if (p->shared->unsupported_graphics_stores) {
+        note(skipped, 10, "a draw whose shaders store to memory, on a device that can't outside compute: skipped");
+        return (++stats_[kUnsupportedStage], "UnsupportedStage");
     }
     const nx::gpu::ShaderInfo* vs = p->stage(Stage::vertex);
     if (!vs) return (++stats_[kNoVertexStage], "NoVertexStage");
@@ -2145,9 +2139,7 @@ void Replayer::dispatch(uint32_t x, uint32_t y, uint32_t z) {
     bind_resources(*p, VK_PIPELINE_BIND_POINT_COMPUTE, uses, support_buffer(1, 1));
     // The draws before it may read what it writes over (constants in the same copy of the game's memory): a card that draws in
     // tiles, or a software one, would come to them later. Images wait by their own barriers.
-    if (std::ranges::any_of(p->stages, [](const ShaderStage& st) {
-            return std::ranges::any_of(st.info->storage_buffers, [](const auto& b) { return (b.flags & 1) != 0; });
-        })) {
+    if (p->shared->compute_writes_buffer) {
         auto mb = vk<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
         mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         auto d = vk<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);

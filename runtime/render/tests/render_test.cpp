@@ -443,7 +443,7 @@ struct Driver {
     PFN_vkCmdPipelineBarrier2 barrier;
     PFN_vkCmdBeginRendering begin;
     uint32_t closed = 0, open = 0;  // colour images made: of two formats at most and not for shaders to write, or of any
-    uint32_t barriers = 0, passes = 0;
+    uint32_t barriers = 0, passes = 0, graphics_compute_waits = 0;
     int refuse_memory = 0, refuse_views = 0, refuse_samplers = 0;  // the next so many calls: out of memory
     int unsupported_views = 0;
 } driver;
@@ -470,6 +470,12 @@ VKAPI_ATTR VkResult VKAPI_CALL watched_sampler(VkDevice device, const VkSamplerC
 }
 VKAPI_ATTR void VKAPI_CALL watched_barrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
     ++driver.barriers;
+    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+        const auto& barrier = info->pMemoryBarriers[i];
+        if (barrier.srcStageMask == VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT &&
+            barrier.dstStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
+            ++driver.graphics_compute_waits;
+    }
     driver.barrier(cmd, info);
 }
 VKAPI_ATTR void VKAPI_CALL watched_pass(VkCommandBuffer cmd, const VkRenderingInfo* info) {
@@ -900,7 +906,8 @@ int main() {
         return i;
     }();
     const ShaderStage flat[] = {{&flat_vs, nullptr}, {&flat_fs, nullptr}};
-    const ShaderStage textured[] = {{&flat_vs, nullptr}, {&textured_fs, nullptr}};
+    // The lookup must use stage identity, even when the fragment stage was supplied first.
+    const ShaderStage textured[] = {{&textured_fs, nullptr}, {&flat_vs, nullptr}};
     const ShaderStage fill[] = {{&fill_cs, nullptr}};
     create_program(kFlat, flat);
     create_program(kTextured, textured);
@@ -1572,6 +1579,8 @@ int main() {
     vkUpdateDescriptorSets = count_descriptor_update;
     bind_descriptors = vkCmdBindDescriptorSets;
     vkCmdBindDescriptorSets = count_descriptor_binds;
+    const uint32_t waits_before = driver.graphics_compute_waits;
+    watch_driver(true);
     run({
         BindProgram{kFillBuffer},
         SetTexturePool{1},
@@ -1581,6 +1590,8 @@ int main() {
     });
     pump();
     finish();
+    watch_driver(false);
+    expect(driver.graphics_compute_waits - waits_before == 2, "storage texel writes wait for earlier graphics reads");
     expect(pipelines_bound == 1, "dispatch: both dispatches reuse one pipeline bind");
     // (The set of uniforms alone may be one kept from an earlier draw or dispatch: then it isn't written at all.)
     expect(descriptor_batches == 1 || descriptor_batches == 2, "dispatch: both dispatches reuse the first one's sets, each written once");

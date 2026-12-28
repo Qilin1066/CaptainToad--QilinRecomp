@@ -303,7 +303,19 @@ struct Program {
         std::array<bool, 9> has{};
     };
     std::shared_ptr<InPlace> in_place;
-    const nx::gpu::ShaderInfo* stage(Stage s) const;
+    void set_stages(std::vector<ShaderStage> bindings);
+    const ShaderStage* stage_binding(Stage s) const {
+        const size_t stage = size_t(s);
+        const size_t index = stage < stage_indexes.size() ? stage_indexes[stage] : 0;
+        return index ? &stages[index - 1] : nullptr;
+    }
+    const nx::gpu::ShaderInfo* stage(Stage s) const {
+        const auto* binding = stage_binding(s);
+        return binding ? binding->info : nullptr;
+    }
+
+private:
+    std::array<size_t, 6> stage_indexes{};  // one-based indexes in stages; zero is absent
 };
 
 // Everything a graphics pipeline is compiled from (dynamic state left out). Compared and hashed as bytes: no padding

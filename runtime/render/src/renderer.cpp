@@ -307,7 +307,7 @@ Replayer::Replayer(qilin::host::Display& display, std::string_view timing)
     Carried& kept = carried();
     for (auto& [id, stages] : kept.programs) {
         Program& p = programs_[id];
-        p.stages = std::move(stages);
+        p.set_stages(std::move(stages));
         p.generation = ++program_generation_;
         store_->announce(p.stages);
     }
@@ -1472,7 +1472,7 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                        }
                        if (p.stages.empty()) return;  // destroyed
                        Program& prog = programs_[p.id];
-                       prog.stages = p.stages;
+                       prog.set_stages(p.stages);
                        prog.generation = ++program_generation_;
                        store_->announce(prog.stages);  // its recorded pipelines built ahead (pipeline_store.hpp)
                    },

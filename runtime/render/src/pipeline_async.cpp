@@ -562,8 +562,15 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
         add(t->sets[0], 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, bit);  // the support buffer: one for every stage
         for (const auto& u : info.uniform_buffers)
             if (u.set < 4) add(t->sets[u.set], u.binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, bit);
-        for (const auto& b : info.storage_buffers)
+        const bool supports_stores = info.stage == Stage::compute ||
+                                     (info.stage == Stage::fragment ? gpu_.fragment_stores : gpu_.vertex_stores);
+        for (const auto& b : info.storage_buffers) {
+            if (b.flags & 1) {
+                t->unsupported_graphics_stores |= !supports_stores;
+                t->compute_writes_buffer |= info.stage == Stage::compute;
+            }
             if (b.set < 4) add(t->sets[b.set], b.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, bit);
+        }
         for (const auto& x : info.textures)
             if (x.set < 4)
                 add(t->sets[x.set], x.binding,
@@ -571,12 +578,17 @@ const ProgramTemplate* PipelineStore::program_from(const std::array<const nx::gp
                     : x.flags & kReadInPlace          ? VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
                                                       : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                     x.array_length, bit);
-        for (const auto& x : info.images)
+        for (const auto& x : info.images) {
+            const bool buffer = is_buffer_texture(x.sampler_type);
+            if (x.flags & nx::gpu::kImageStore) {
+                t->unsupported_graphics_stores |= !supports_stores;
+                t->compute_writes_buffer |= buffer && info.stage == Stage::compute;
+            }
             if (x.set < 4)
                 add(t->sets[x.set], x.binding,
-                    is_buffer_texture(x.sampler_type) ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
-                                                      : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    buffer ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                     x.array_length, bit);
+        }
     }
     // A layout the driver refuses (out of memory, say) fails this program only, on whichever thread made it (often a
     // worker building ahead): its draws are skipped, as a failed pipeline's are, and it is not kept, so the next

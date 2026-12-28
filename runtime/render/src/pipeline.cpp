@@ -66,10 +66,14 @@ uint64_t hash_bytes(const void* p, size_t n) {
 
 }  // namespace
 
-const nx::gpu::ShaderInfo* Program::stage(Stage s) const {
-    for (const ShaderStage& st : stages)
-        if (st.info && st.info->stage == s) return st.info;
-    return nullptr;
+void Program::set_stages(std::vector<ShaderStage> bindings) {
+    stages = std::move(bindings);
+    stage_indexes.fill(0);
+    for (size_t i = 0; i < stages.size(); ++i) {
+        if (!stages[i].info) continue;
+        const size_t stage = size_t(stages[i].info->stage);
+        if (stage < stage_indexes.size() && !stage_indexes[stage]) stage_indexes[stage] = i + 1;
+    }
 }
 
 // ---- programs ---------------------------------------------------------------------------------------------------

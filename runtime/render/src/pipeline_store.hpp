@@ -209,6 +209,8 @@ struct ProgramTemplate {
     std::array<Hash128, 6> stage_hashes{};
     std::array<const nx::gpu::ShaderInfo*, 6> infos{};
     bool valid = false, compute = false;
+    bool unsupported_graphics_stores = false;  // a graphics stage writes without the required device feature
+    bool compute_writes_buffer = false;        // SSBO or storage texel buffer
     bool discards = false;  // its fragment module, without the alpha test, may leave samples out all the same
     bool alpha_tested = false, own_depth = false;  // what its fragment module lacks (PipelineKey::late_tests: has)
     bool samples_only = false;  // its fragment stage reads textures by their samplers alone
