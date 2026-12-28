@@ -459,28 +459,33 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages, const nx
     } done{*this, t0};
 
     // Every stage of the pack: by stage hash (the journal's), by the game's key (the manifest's), and the way back.
-    std::vector<std::pair<Hash128, const nx::gpu::ShaderInfo*>> found;
+    struct IndexedStage {
+        const KeyedStage* source;
+        Hash128 hash;
+    };
+    std::vector<IndexedStage> found;
     std::unordered_map<nx::gpu::ShaderKey, const nx::gpu::ShaderInfo*, KeyHasher> by_key;
     found.reserve(stages.size());
     by_key.reserve(stages.size());
-    for (const auto& [k, info] : stages) {
+    for (const KeyedStage& stage : stages) {
         if (shut_ && !recording_) return;
+        const auto& [k, info] = stage;
         if (!info) continue;
-        found.emplace_back(stage_hash(*info), info);
+        found.push_back({&stage, stage_hash(*info)});
         by_key.emplace(k, info);
     }
     {
         std::lock_guard lock(mutex_);
-        for (const auto& [h, info] : found) pack_index_.emplace(h, info);
+        for (const auto& [source, hash] : found) pack_index_.emplace(hash, source->second);
         for (const auto& [k, info] : by_key) pack_keys_.emplace(info, k);
     }
     pack_indexed_.n += found.size();
     pack_indexed_.ns += ns_since(t0);
     if (options_.prewarm_modules) {
         const auto t1 = Clock::now();
-        for (const auto& [h, info] : found) {
+        for (const auto& [source, hash] : found) {
             if (shut_) return;
-            module(*info, h);
+            module(*source->second, hash);
         }
         modules_prewarmed_.n += found.size();
         modules_prewarmed_.ns += ns_since(t1);
@@ -541,8 +546,8 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages, const nx
                         if (recs.front().stage_mask >> s & 1) recorded.insert(recs.front().stages[s]);
         }
         std::vector<nx::gpu::ShaderKey> wanted;
-        for (const auto& [k, info] : stages)
-            if (info && (info->stage == Stage::compute || recorded.contains(stage_hash(*info)))) wanted.push_back(k);
+        for (const auto& [source, hash] : found)
+            if (source->second->stage == Stage::compute || recorded.contains(hash)) wanted.push_back(source->first);
         for (size_t p = 0; p < drawn.size(); ++p)
             if (drawn[p])
                 for (const nx::gpu::ShaderKey& k : m.programs[p])
@@ -554,7 +559,8 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages, const nx
     }
 
     std::unordered_set<const ProgramTemplate*> compute_seen;
-    for (const auto& [h, info] : found) {
+    for (const IndexedStage& stage : found) {
+        const auto* info = stage.source->second;
         if (info->stage != Stage::compute) continue;
         std::array<const nx::gpu::ShaderInfo*, 6> infos{};
         infos[size_t(Stage::compute)] = info;
@@ -564,17 +570,20 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages, const nx
 
     // The manifest's programs, those the pack has every stage of (and that are drawn here at all). Those nobody drew only
     // if they are to be built too, and then on the workers: they are two thirds of the pack's code.
-    const auto program_at = [&](size_t k) -> const ProgramTemplate* {
+    const auto manifest_infos = [&](size_t k) -> std::optional<std::array<const nx::gpu::ShaderInfo*, 6>> {
         std::array<const nx::gpu::ShaderInfo*, 6> infos{};
-        bool any = false;
         for (size_t s = 0; s < 5; ++s) {
             if (is_zero(m.programs[k][s])) continue;
             const auto it = by_key.find(m.programs[k][s]);
-            if (it == by_key.end()) return nullptr;
-            infos[s] = it->second, any = true;
+            if (it == by_key.end() || size_t(it->second->stage) != s) return std::nullopt;
+            infos[s] = it->second;
         }
-        if (!any) return nullptr;
-        const ProgramTemplate* t = program_from(infos);
+        return infos;
+    };
+    const auto program_at = [&](size_t k) -> const ProgramTemplate* {
+        const auto infos = manifest_infos(k);
+        if (!infos || !(*infos)[size_t(Stage::vertex)]) return nullptr;
+        const ProgramTemplate* t = program_from(*infos);
         return drawable(*t) ? t : nullptr;
     };
     std::vector<const ProgramTemplate*> programs(m.programs.size());
@@ -599,7 +608,7 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages, const nx
 
     // Take journal states only after the pack provided a working program. The game can announce missing stages later.
     struct JournalProgram {
-        Hash128 content;
+        ProgramIdentity identity;
         std::array<const nx::gpu::ShaderInfo*, 6> infos{};
     };
     std::vector<JournalProgram> available;
@@ -608,13 +617,13 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages, const nx
         for (const auto& [content, recs] : recorded_) {
             if (shut_) return;
             if (recs.empty()) continue;
-            JournalProgram candidate{content};
             const KeyRecord& first = recs.front();
+            JournalProgram candidate{{content, first.stage_mask, first.stages}};
             bool all = true;
             for (size_t s = 0; s < candidate.infos.size(); ++s) {
                 if (!(first.stage_mask >> s & 1)) continue;
                 const auto it = pack_index_.find(first.stages[s]);
-                if (it == pack_index_.end()) {
+                if (it == pack_index_.end() || size_t(it->second->stage) != s) {
                     all = false;
                     break;
                 }
@@ -625,9 +634,9 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages, const nx
     }
     for (const JournalProgram& candidate : available) {
         if (shut_) return;
-        const ProgramTemplate* t = program_from(candidate.infos);
+        const ProgramTemplate* t = program_from(candidate.infos, candidate.identity);
         if (!t->valid) continue;
-        for (const KeyRecord& r : take_recorded(candidate.content)) {
+        for (const KeyRecord& r : take_recorded(candidate.identity.content)) {
             if (r.compute) {
                 if (compute_seen.insert(t).second) jobs.push_back({Job::compute_job, t}), ++computes;
             } else if (drawable(*t)) {
@@ -675,15 +684,8 @@ void PipelineStore::prebuild_stages(std::span<const KeyedStage> stages, const nx
         std::vector<std::array<const nx::gpu::ShaderInfo*, 6>> left;
         for (size_t k = 0; k < m.programs.size(); ++k) {
             if (drawn[k]) continue;
-            std::array<const nx::gpu::ShaderInfo*, 6> infos{};
-            bool all = true;
-            for (size_t s = 0; s < 5 && all; ++s) {
-                if (is_zero(m.programs[k][s])) continue;
-                const auto it = by_key.find(m.programs[k][s]);
-                all = it != by_key.end();
-                if (all) infos[s] = it->second;
-            }
-            if (all && infos[size_t(Stage::vertex)]) left.push_back(infos);
+            const auto infos = manifest_infos(k);
+            if (infos && (*infos)[size_t(Stage::vertex)]) left.push_back(*infos);
         }
         std::lock_guard lock(mutex_);
         undrawn_ = std::move(left);
@@ -804,9 +806,9 @@ bool PipelineStore::build_parts(const ProgramTemplate& t) {
     return library_part(1, t, key) && library_part(2, t, key);
 }
 
-bool PipelineStore::warm(const std::array<const nx::gpu::ShaderInfo*, 6>& infos) {
+bool PipelineStore::warm(const std::array<const nx::gpu::ShaderInfo*, 6>& infos, const ProgramIdentity& identity) {
     std::unique_ptr<ProgramTemplate> t;
-    if (!program_from(infos, &t)) return false;  // (the game made it: built at its draws, or as its course loaded)
+    if (!program_from(infos, identity, &t)) return false;  // (the game made it: built at its draws, or as its course loaded)
     bool built = false;
     PipelineDesc d;
     bool known = false;
@@ -851,11 +853,9 @@ void PipelineStore::build_quietly(const std::unordered_set<Hash128, Hash128Hashe
         const auto t1 = Clock::now();
         // (The manifest pairs up more than the game makes: of 2,626 programs no run drew, 943 are made at every boot, a
         // course adds up to 41, and 1,616 were in none of four recorded courses.)
-        KeyRecord r;
-        for (size_t s = 0; s < infos.size(); ++s)
-            if (infos[s]) r.stage_mask |= 1u << s, r.stages[s] = stage_hash(*infos[s]);
-        if (!made.contains(program_hash(r))) continue;
-        if (warm(infos)) ++built, parts_ahead_.fetch_add(1, std::memory_order_relaxed);
+        const ProgramIdentity identity = identify(infos);
+        if (!made.contains(identity.content)) continue;
+        if (warm(infos, identity.retry ? identify(infos) : identity)) ++built, parts_ahead_.fetch_add(1, std::memory_order_relaxed);
         // As long a rest as the work took: half a core at most, and that only where the game leaves it.
         const auto took = std::chrono::nanoseconds(ns_since(t1));
         std::this_thread::sleep_for(std::min<std::chrono::nanoseconds>(took, std::chrono::milliseconds(100)));

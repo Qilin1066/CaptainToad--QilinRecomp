@@ -428,7 +428,7 @@ private:
     // for the driver's cache alone. Kept, their parts and modules would take some 700 MB; from the cache they come in about
     // a millisecond at the first draw.
     void build_quietly(const std::unordered_set<Hash128, Hash128Hasher>& made);
-    bool warm(const std::array<const nx::gpu::ShaderInfo*, 6>& infos);
+    bool warm(const std::array<const nx::gpu::ShaderInfo*, 6>& infos, const ProgramIdentity& identity);
     PipelineKey key_for(const ProgramTemplate& t, const PipelineDesc& d) const;
     std::unordered_map<uint64_t, PipelineDesc> likeliest_[2];
     PipelineDesc likeliest_any_;

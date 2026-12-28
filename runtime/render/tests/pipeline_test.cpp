@@ -796,6 +796,25 @@ void test_store(const std::filesystem::path& folder) {
     }
 
     {
+        PipelineOptions warm = o;
+        warm.folder = (folder / "misplaced-stage").string();
+        warm.prewarm = true;
+        PipelineStore store(dev.gpu, warm, 0);
+        const nx::gpu::ShaderKey vertex{1}, fragment{2};
+        const PipelineStore::KeyedStage pack[] = {{vertex, &vs}, {fragment, &fs}};
+        Manifest m;
+        m.programs.resize(1);
+        m.programs[0][size_t(nx::gpu::Stage::vertex)] = fragment;
+        m.programs[0][size_t(nx::gpu::Stage::fragment)] = vertex;
+        m.states.resize(1);
+        m.draws.emplace_back(0, 0);
+        store.use_manifest(std::move(m));
+        store.prebuild_now(pack);
+        expect(store.stats().manifest_resolved == 0 && store.stats().prebuild_jobs == 0,
+               "prebuild: matching shader keys in the wrong stage slots do not resolve a draw");
+    }
+
+    {
         const auto keys = only(store_folder, ".keys");
         std::vector<uint8_t> bytes;
         std::vector<KeyRecord> records;
