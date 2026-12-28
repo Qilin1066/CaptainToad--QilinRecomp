@@ -912,6 +912,11 @@ int main() {
         CopyTexture{kTarget, kWindow, 0, 0, {0, 0, 4, 4}, {24, 0, 4, 4}, 0, 0, 0, 1, 0},  // empty layer range
         CopyTexture{kTarget, kWindow, 9, 0, {0, 0, 4, 4}, {24, 4, 4, 4}},
         CopyTexture{kTarget, kWindow, 0, 9, {0, 0, 4, 4}, {28, 4, 4, 4}},
+        SetScissor{{62, 0, 2, 4}},
+        ClearColor{0, {1, 0, 0, 1}, 0xF},
+        SetScissor{whole()},
+        CopyTexture{kWindow, kWindow, 0, 0, {62, 0, 8, 4}, {56, 0, 8, 4}},
+        CopyTexture{kWindow, kWindow, 0, 0, {61, 0, 8, 4}, {62, 0, 8, 4}},
     });
     present(kWindow);
     pump();
@@ -929,6 +934,10 @@ int main() {
         expect(is(img, 25, 1, 0, 0, 0), "copy: a layer range with zero depth leaves the destination alone");
         expect(is(img, 25, 5, 0, 0, 0) && is(img, 29, 5, 0, 0, 0),
                "copy: an invalid source or destination mip leaves the destination alone");
+        expect(is(img, 56, 0, 255, 0, 0) && is(img, 57, 3, 255, 0, 0) && is(img, 58, 0, 0, 0, 0),
+               "copy: a clipped self-copy transfers the disjoint part of the image");
+        expect(is(img, 61, 0, 0, 0, 0) && is(img, 62, 0, 255, 0, 0) && is(img, 63, 3, 255, 0, 0),
+               "copy: a clipped self-copy with real overlap leaves the image alone");
     }
     {
         VkFormatProperties features{};

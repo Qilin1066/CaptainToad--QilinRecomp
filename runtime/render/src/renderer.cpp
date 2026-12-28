@@ -2877,11 +2877,6 @@ void Replayer::copy(const CopyTexture& c) {
     if (!zn) return;
     const bool s3d = si.type == VK_IMAGE_TYPE_3D, d3d = di.type == VK_IMAGE_TYPE_3D;
     const bool same = &si == &di;
-    if (same && sl == dl && ranges_meet(sx, sw, dx, dw) && ranges_meet(sy, sh, dy, dh) &&
-        ranges_meet(c.src_z, zn, c.dst_z, zn)) {
-        note(failed, 10, "an overlapping copy within one texture: dropped");
-        return;
-    }
     // A resolve is colour only. For blits, use the actual Vulkan formats in case
     // either image fell back to a different format at allocation time.
     const bool resolve = si.samples != VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT &&
@@ -2909,6 +2904,12 @@ void Replayer::copy(const CopyTexture& c) {
     const VkImageLayout dlay = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     const auto copied_width = static_cast<uint32_t>(blit ? dw : std::min(sw, dw));
     const auto copied_height = static_cast<uint32_t>(blit ? dh : std::min(sh, dh));
+    // An unscaled copy reads and writes the same clipped extent. A blit uses separate source and destination extents.
+    if (same && sl == dl && ranges_meet(sx, blit ? sw : copied_width, dx, copied_width) &&
+        ranges_meet(sy, blit ? sh : copied_height, dy, copied_height) && ranges_meet(c.src_z, zn, c.dst_z, zn)) {
+        note(failed, 10, "an overlapping copy within one texture: dropped");
+        return;
+    }
     if (direct && (s->format.block_width > 1 || s->format.block_height > 1 ||
                    d->format.block_width > 1 || d->format.block_height > 1) &&
         (!block_aligned_copy(*s, sx, sy, copied_width, copied_height, src_width, src_height) ||
