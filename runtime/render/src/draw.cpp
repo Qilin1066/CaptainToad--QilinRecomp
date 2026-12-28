@@ -1467,18 +1467,27 @@ VkBufferView Replayer::texel_view(const TexUse& u) {
 // The translator's support buffer for a viewport of w x h.
 Slice Replayer::support_buffer(float w, float h, uint32_t alpha_test) {
     const std::array key{std::bit_cast<uint32_t>(w), std::bit_cast<uint32_t>(h), alpha_test};
-    if (cur_->support.buffer && cur_->support_key == key) return cur_->support;
+    Frame& f = *cur_;
+    const auto match = [&](const Frame::Support& entry) { return entry.slice.buffer && entry.key == key; };
+    if (match(f.support[f.support_last])) return f.support[f.support_last].slice;
+    for (size_t i = 0; i < f.support.size(); ++i) {
+        if (!match(f.support[i])) continue;
+        f.support_last = i;
+        ++stats_[kSupportReused];
+        return f.support[i].slice;
+    }
 
     static const auto defaults = nx::gpu::support_buffer_defaults();
-    std::array<uint8_t, nx::gpu::kSupportBufferSize> bytes{};
-    std::memcpy(bytes.data(), defaults.data(), defaults.size());
+    auto bytes = defaults;
     std::memcpy(bytes.data() + nx::gpu::kSupportAlphaTest, &alpha_test, sizeof alpha_test);
     const float inverse[4] = {2.0f / w, 2.0f / h, 1.0f, 0.0f}, size[4] = {w, h, 1.0f, 0.0f};
     std::memcpy(bytes.data() + nx::gpu::kSupportViewportInverse, inverse, sizeof inverse);
     std::memcpy(bytes.data() + nx::gpu::kSupportViewportSize, size, sizeof size);
     const Slice s = card_copy(bytes.data(), bytes.size(), gpu_.properties.limits.minUniformBufferOffsetAlignment);
-    cur_->support_key = key;
-    cur_->support = s;
+    ++stats_[kSupportUploads];
+    f.support[f.support_next] = {key, s};
+    f.support_last = f.support_next;
+    f.support_next = (f.support_next + 1) % f.support.size();
     return s;
 }
 

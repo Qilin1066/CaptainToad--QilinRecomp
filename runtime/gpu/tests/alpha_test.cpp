@@ -387,7 +387,8 @@ std::vector<uint32_t> draw(const Device& d) {
 
 int main() {
     // The word itself: zero is no test, and the reference keeps all but its low 3 mantissa bits.
-    expect(nx::gpu::alpha_test_word(kAlways, 0.0f) == 0, "ALWAYS 0 is the zero word");
+    expect(nx::gpu::alpha_test_word(kAlways, 0.875f) == 0 && nx::gpu::alpha_test_word(0, kNaN) == 0,
+           "always-pass functions produce the same support word regardless of reference");
     expect((nx::gpu::alpha_test_word(kGreater, 0.5f) & 7) == ((kGreater - 1) ^ 7), "the function bits");
     expect((nx::gpu::alpha_test_word(kGreater, 0.5f) & ~7u) == std::bit_cast<uint32_t>(0.5f), "the reference bits");
 

@@ -506,6 +506,7 @@ void Replayer::begin_frame() {
     f.vertex_buffers = {};
     f.index_buffer = {};
     f.support = {};
+    f.support_last = f.support_next = 0;
     f.storage_uniforms = {};
     f.texture_uniforms = {};
     cur_ = &f;
@@ -713,7 +714,7 @@ void Replayer::log_stats(uint64_t presents) {
     static constexpr const char* kNames[kStatCount] = {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
         "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
-        "guest-writes-ignored", "shown-directly"};
+        "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);

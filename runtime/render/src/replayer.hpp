@@ -246,7 +246,8 @@ struct Texture {
 // TOAD_RENDER_STATS=1: what the replay did with the draws, logged at power-of-two presents (since the last log).
 enum Stat : uint32_t {
     kDraws, kDrawn, kNoProgram, kInvalidProgram, kUnsupportedStage, kNoVertexStage, kNoTargets, kEmptyViewport,
-    kEmptyScissor, kNoPipeline, kPipelineBuilding, kPasses, kClears, kCopies, kDispatches, kUploads, kGuestWritesIgnored, kShownDirectly, kStatCount
+    kEmptyScissor, kNoPipeline, kPipelineBuilding, kPasses, kClears, kCopies, kDispatches, kUploads, kGuestWritesIgnored, kShownDirectly,
+    kSupportUploads, kSupportReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -492,8 +493,12 @@ struct Frame {
     };
     std::array<BoundBuffer, 17> vertex_buffers{};  // 0..15 the streams, 16 the zero buffer
     BoundBuffer index_buffer;                      // (stride: the VkIndexType + 1)
-    std::array<uint32_t, 3> support_key{};  // viewport dimensions and alpha test word
-    Slice support;                         // the last immutable support buffer in this frame
+    struct Support {
+        std::array<uint32_t, 3> key{};  // viewport dimensions and alpha test word
+        Slice slice{};
+    };
+    std::array<Support, 4> support{};  // immutable upload slices often recur across passes
+    size_t support_last = 0, support_next = 0;
     struct StorageUniform {
         uint32_t base = 0;
         Slice slice;

@@ -482,6 +482,8 @@ VKAPI_ATTR void VKAPI_CALL count_recovery_copy(VkCommandBuffer cmd, VkImage imag
 PFN_vkUpdateDescriptorSets update_descriptors;
 PFN_vkCmdBindDescriptorSets bind_descriptors;
 uint32_t descriptor_batches = 0, texel_writes = 0, descriptor_sets_bound = 0;
+bool capture_support_offsets = false;
+std::vector<uint32_t> support_offsets;
 VkDeviceSize static_tint_range = 0;
 
 VKAPI_ATTR void VKAPI_CALL count_descriptor_binds(VkCommandBuffer cmd, VkPipelineBindPoint point,
@@ -489,6 +491,8 @@ VKAPI_ATTR void VKAPI_CALL count_descriptor_binds(VkCommandBuffer cmd, VkPipelin
                                                   const VkDescriptorSet* sets, uint32_t offsets,
                                                   const uint32_t* dynamic_offsets) {
     descriptor_sets_bound += count;
+    if (capture_support_offsets && point == VK_PIPELINE_BIND_POINT_GRAPHICS && !first && offsets)
+        support_offsets.push_back(dynamic_offsets[0]);
     bind_descriptors(cmd, point, layout, first, count, sets, offsets, dynamic_offsets);
 }
 
@@ -1702,6 +1706,7 @@ int main() {
     }
     create_buffer_view = vkCreateBufferView;
     vkCreateBufferView = count_buffer_view;
+    capture_support_offsets = true;
     run({
         SetRenderTargets{{kWindow}, 0, {}},
         SetScissor{whole()},
@@ -1716,8 +1721,10 @@ int main() {
         SetViewport{0, 0, float(kW), float(kH - 1)},
         Draw{7, 12, 4, 0, 1},
         SetViewport{0, 0, float(kW), float(kH)},
+        Draw{7, 12, 4, 0, 1},
     });
     pump();
+    capture_support_offsets = false;
     vkCreateBufferView = create_buffer_view;
     vkCmdBindPipeline = bind_pipeline;
     vkUpdateDescriptorSets = update_descriptors;
@@ -1728,7 +1735,9 @@ int main() {
            "draw: no draw binds the bound pipeline again (one more may replace a fast link)");
     expect(descriptor_batches >= 1 && descriptor_batches <= 2 && texel_writes == 1,
            "draw: changing the viewport updates the support buffer without rewriting the texture set");
-    expect(descriptor_sets_bound == 3, "draw: changing the support buffer does not rebind the texture set");
+    expect(descriptor_sets_bound == 4, "draw: changing the support buffer does not rebind the texture set");
+    expect(support_offsets.size() == 3 && support_offsets[0] != support_offsets[1] && support_offsets[0] == support_offsets[2],
+           "draw: returning to an earlier viewport reuses its support upload");
     expect(buffer_views_created == 1, "buffer texture: all draws reuse one view");
     present(kWindow);
     pump();

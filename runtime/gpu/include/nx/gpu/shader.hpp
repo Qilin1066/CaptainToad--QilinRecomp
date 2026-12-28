@@ -234,9 +234,10 @@ std::array<uint8_t, kSupportBufferSize> support_buffer_defaults();
 // pipeline does not depend on it. nvn_alpha_func is the colour state's NVNalphaFunc (NEVER 1 .. ALWAYS 8; anything
 // else is ALWAYS), reference the command buffer's SetAlphaRef value (its low 3 mantissa bits are dropped). The
 // word is (func - 1) ^ 7 in bits 0-2 (a VkCompareOp, inverted so that 0 is ALWAYS) and the reference's bits above.
+// ALWAYS ignores its reference, so its whole word is zero.
 constexpr uint32_t alpha_test_word(uint32_t nvn_alpha_func, float reference) {
     const uint32_t op = nvn_alpha_func >= 1 && nvn_alpha_func <= 8 ? nvn_alpha_func - 1 : 7;
-    return (std::bit_cast<uint32_t>(reference) & ~7u) | (op ^ 7);
+    return op == 7 ? 0 : (std::bit_cast<uint32_t>(reference) & ~7u) | (op ^ 7);
 }
 
 }  // namespace nx::gpu
