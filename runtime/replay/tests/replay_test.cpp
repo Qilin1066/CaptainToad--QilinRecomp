@@ -1,6 +1,7 @@
 // The replay library without the game: scripts (and the corpus replay_check.py checks too), the controllers a
 // script makes as nn::hid maps them, the clocks, the picture hash and files, and the program's side (lockstep,
 // hash conditions, the end) with a guest thread presenting synthetic pictures.
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <clocale>
@@ -656,8 +657,9 @@ void program_tests() {
     const uint64_t hash3 = rp::picture_hash(picture(w, h, 3));
     {
         std::ofstream script(dir / "script.txt");
-        char text[160];
-        std::snprintf(text, sizeof text, "hash:%016llX A for 2\n+0 shot three\n+1 end\n", static_cast<unsigned long long>(hash3));
+        char text[192];
+        std::snprintf(text, sizeof text, "hash:%016llX A for 2\n+0 control hide_hud for 1\n+0 mouse 4,-1.5 for 1\n+0 shot three\n+1 end\n",
+                      static_cast<unsigned long long>(hash3));
         script << text;
     }
     rp::set_log(+[](const char* line) { std::printf("  replay: %s\n", line); });
@@ -676,14 +678,23 @@ void program_tests() {
           "a new capture that cannot open its output keeps the current replay");
     hid::set_pad_source(rp::pad_source());
     rp::attach_display();
+    static bool hud_hidden = false;
+    static std::array<float, 2> mouse_delta{};
+    rp::set_control_sink([](std::string_view name, bool held) { if (name == "hide_hud") hud_hidden = held; });
+    rp::set_mouse_sink([](float x, float y) { mouse_delta[0] += x; mouse_delta[1] += y; });
 
     std::atomic<uint64_t> presented{0};
     std::vector<uint32_t> buttons_seen(8);
+    std::array<bool, 5> hud_seen{};
+    std::array<std::array<float, 2>, 5> mouse_seen{};
     std::thread guest([&] {
         for (uint64_t f = 1; f <= 4; ++f) {  // (the script ends at 4)
             presented = f;   // nx::render::present
             rp::on_present();  // (waits for the picture)
             buttons_seen[f] = rp::pad_source()->pad(0).buttons;  // the game's polls in that frame
+            hud_seen[f] = hud_hidden;
+            mouse_seen[f] = mouse_delta;
+            mouse_delta = {};
             const uint64_t t0 = rp::system_tick();
             check(t0 > f * rp::Clock::kTicksPerFrame && t0 < (f + 1) * rp::Clock::kTicksPerFrame, "the tick at frame " + std::to_string(f));
         }
@@ -699,11 +710,17 @@ void program_tests() {
     check(done && rp::frame() == 4, "the script's end reached");
     guest.join();
     rp::stop();
+    rp::set_control_sink(nullptr);
+    rp::set_mouse_sink(nullptr);
     hid::set_pad_source(nullptr);
 
     check(buttons_seen[3] == qilin::host::kPadB && buttons_seen[4] == qilin::host::kPadB && buttons_seen[2] == 0 &&
               buttons_seen[1] == 0,
           "A from the frame whose picture had the hash, for two frames");
+    check(hud_seen == std::array<bool, 5>{false, false, false, true, false},
+          "a one-frame program control runs at the frame whose picture matched");
+    check(mouse_seen == std::array<std::array<float, 2>, 5>{{{}, {}, {}, {4.0f, -1.5f}, {}}},
+          "a one-frame mouse move from a picture match is delivered once");
     const auto lines = read_lines(dir / "hashes.txt");
     bool each = lines.size() == 4;
     for (size_t i = 0; i < lines.size() && each; ++i)

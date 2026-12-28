@@ -109,6 +109,15 @@ std::optional<uint64_t> end_frame(const State& s) {
     return end;
 }
 
+void deliver_program_input(State& s) {
+    if (!s.player) return;
+    if (float dx, dy; s.mouse_sink && s.player->mouse_motion(dx, dy)) s.mouse_sink(dx, dy);
+    if (s.control_sink)
+        for (size_t i = 0; i < std::size(kControls); ++i)
+            if (const bool held = s.player->control_held(kControls[i]); held != s.controls[i])
+                s.control_sink(kControls[i], s.controls[i] = held);
+}
+
 void reset(State& s) {
     ++s.generation;
     s.settings = {};
@@ -394,14 +403,11 @@ void on_present() {
     const uint64_t f = last == UINT64_MAX ? last : last + 1;
     if (s.settings.active) s.clock.next_frame();
     if (s.player) s.player->on_present();
-    if (float dx, dy; s.player && s.mouse_sink && s.player->mouse_motion(dx, dy)) s.mouse_sink(dx, dy);
-    if (s.player && s.control_sink)
-        for (size_t i = 0; i < std::size(kControls); ++i)
-            if (const bool held = s.player->control_held(kControls[i]); held != s.controls[i])
-                s.control_sink(kControls[i], s.controls[i] = held);
+    const bool script_hash = s.player && s.player->wants_hashes();
+    const bool input_after_picture = s.attached && script_hash;
+    if (!input_after_picture) deliver_program_input(s);
     s.frames.store(f, std::memory_order_relaxed);
     if (!s.attached) return;
-    const bool script_hash = s.player && s.player->wants_hashes();
     if (!script_hash && !s.capture) return;
     const bool capture_frame = s.capture && s.capture->wants(f, s.player && s.player->has_shot(f));
     const auto end = end_frame(s);
@@ -412,6 +418,8 @@ void on_present() {
         if (s.cv.wait_for(l, std::chrono::seconds(10)) == std::cv_status::timeout)
             say("frame " + std::to_string(f) + ": waiting " + std::to_string(waited += 10) + " s for its picture");
     }
+    // The picture can start a control or mouse action for this frame, even if it only lasts one frame.
+    if (input_after_picture && s.generation == generation) deliver_program_input(s);
 }
 
 void mark(std::string_view name) {
