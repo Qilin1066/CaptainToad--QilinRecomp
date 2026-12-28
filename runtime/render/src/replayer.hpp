@@ -419,7 +419,8 @@ struct Program {
     // Its variant that reads the target `attachment` of the pass in place (Replayer::in_place_variant), once asked for.
     struct InPlace {
         uint32_t attachment = 0;
-        std::unique_ptr<Program> program;  // null: it can't
+        std::unique_ptr<Program> program;  // null: the variant is unavailable
+        uint64_t retry_at = 0;             // zero: this result is final
         uint32_t offset_slot = 0;          // the uniform buffer whose two floats at `offsets` have to be 0
         uint32_t offsets[2]{};
         uint32_t channels = 0;             // of the target, that it looks at

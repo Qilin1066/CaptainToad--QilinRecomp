@@ -19,6 +19,7 @@
 #include "nx/render/pipelines.hpp"
 #include "nx/render/render.hpp"
 #include "qilin/host/display.hpp"
+#include "pipeline_store.hpp"
 #include "replayer.hpp"
 #include "texture_data.hpp"
 #include "vk_count.hpp"
@@ -324,6 +325,7 @@ struct RendererWorkTest {
             if (allocated == VK_SUCCESS) {
                 renderer.begin_frame();
                 check_upload_buffer_ownership(renderer);
+                check_in_place_retry(renderer);
                 check(renderer, layout, buffer.buffer);
                 check_writes(renderer, buffer.buffer);
                 check_texture_slots(renderer);
@@ -335,6 +337,52 @@ struct RendererWorkTest {
             renderer.memory_->destroy(buffer);
         }
         vkDestroyDescriptorSetLayout(gpu.device, layout, nullptr);
+    }
+
+    static void check_in_place_retry(Replayer& renderer) {
+        struct Source final : nx::gpu::ShaderCodeSource {
+            std::span<const uint32_t> words;
+            bool no_memory = false;
+            mutable unsigned requests = 0;
+            nx::gpu::ShaderCode read() const override {
+                ++requests;
+                if (no_memory) throw std::bad_alloc{};
+                return {words, {}};
+            }
+        };
+        std::array<Source, 3> sources;
+        std::array<nx::gpu::ShaderInfo, 3> vertices, fragments;
+        const auto presented = renderer.presents_seen_;
+        for (size_t i = 0; i < sources.size(); ++i) {
+            auto& vs = vertices[i];
+            auto& fs = fragments[i];
+            vs.stage = nx::gpu::Stage::vertex, vs.spirv = kPlaceVert, vs.input_mask = 1;
+            fs.stage = nx::gpu::Stage::fragment, fs.spirv = kPlaceFrag, fs.uniform_buffers = kTint,
+                fs.textures = kTex, fs.fragment_output_map = 0xF;
+            auto& shader = i == 0 ? vs : fs;
+            auto& source = sources[i];
+            const auto words = shader.spirv;
+            const Hash128 key = stage_hash(shader);
+            shader.kept_hash.set(key.lo, key.hi);
+            shader.late = &source, shader.spirv = {};
+            source.no_memory = i == 2;
+            Program p;
+            p.set_stages({{&vs, nullptr}, {&fs, nullptr}});
+            const char* scene = i == 0 ? "late vertex feedback shader"
+                                : i == 1 ? "late fragment feedback shader" : "feedback shader allocation failure";
+            renderer.presents_seen_ = presented;
+            const auto* first = renderer.in_place_variant(p, 3);
+            same(scene, "temporarily uses the regular draw path", first && !first->program, true);
+            source.words = words, source.no_memory = false;
+            renderer.presents_seen_ = presented + 59;
+            renderer.in_place_variant(p, 3);
+            same(scene, "does not reread the pack before the retry window", source.requests, 1);
+            renderer.presents_seen_ = presented + 60;
+            const auto* recovered = renderer.in_place_variant(p, 3);
+            same(scene, "the same program recovers its in-place shader", recovered && recovered->program, true);
+            same(scene, "the recovered variant is cached", renderer.in_place_variant(p, 3) == recovered && source.requests == 2, true);
+        }
+        renderer.presents_seen_ = presented;
     }
 
     static void check_upload_buffer_ownership(Replayer& renderer) {

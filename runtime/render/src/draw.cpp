@@ -2359,24 +2359,40 @@ DrawKeyResult& Replayer::drawn_state(Program& p, VkPrimitiveTopology vt, bool mi
 }
 
 Program::InPlace* Replayer::in_place_variant(Program& p, uint32_t attachment) {
-    if (p.in_place && p.in_place->attachment == attachment) return p.in_place.get();
-    p.in_place = std::make_shared<Program::InPlace>();
+    if (p.in_place && p.in_place->attachment == attachment &&
+        (!p.in_place->retry_at || presents_seen_ < p.in_place->retry_at)) return p.in_place.get();
+    try {
+        p.in_place = std::make_shared<Program::InPlace>();
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
     Program::InPlace& to = *p.in_place;
     to.attachment = attachment;
     const nx::gpu::ShaderInfo *vs = p.stage(Stage::vertex), *fs = p.stage(Stage::fragment);
     if (p.stages.size() != 2 || !vs || !fs || !fs->fragment_output_map || fs->fragment_output_map > 0xF) return &to;
-    const PipelineStore::InPlace* const variant = store_->in_place(*fs, attachment);
-    if (!variant || !own_pixel(vs->code().words, variant->read.location)) return &to;
-    const auto b = std::ranges::find_if(fs->uniform_buffers, [&](const auto& x) { return x.set == variant->read.uniform_set && x.binding == variant->read.uniform_binding; });
-    if (b == fs->uniform_buffers.end() || b->slot < 3 || b->slot >= 21) return &to;
-    to.offset_slot = b->slot - 3;
-    std::ranges::copy(variant->read.offsets, to.offsets);
-    to.channels = variant->read.channels;
-    auto stages = p.stages;
-    for (ShaderStage& s : stages)
-        if (s.info->stage == Stage::fragment) s.info = &variant->info;
-    to.program = std::make_unique<Program>();
-    to.program->set_stages(std::move(stages));
+    constexpr uint64_t kRetryDelay = 60;  // avoid reopening an unavailable shader pack every draw
+    try {
+        bool retry = false;
+        const PipelineStore::InPlace* const variant = store_->in_place(*fs, attachment, retry);
+        if (retry) to.retry_at = presents_seen_ + kRetryDelay;
+        if (!variant) return &to;
+        const CheckedCode vertex = checked_code(*vs);
+        if (vertex.state == CheckedCode::State::unreadable) to.retry_at = presents_seen_ + kRetryDelay;
+        if (vertex.state != CheckedCode::State::good || !own_pixel(vertex.code.words, variant->read.location)) return &to;
+        const auto b = std::ranges::find_if(fs->uniform_buffers, [&](const auto& x) { return x.set == variant->read.uniform_set && x.binding == variant->read.uniform_binding; });
+        if (b == fs->uniform_buffers.end() || b->slot < 3 || b->slot >= 21) return &to;
+        to.offset_slot = b->slot - 3;
+        std::ranges::copy(variant->read.offsets, to.offsets);
+        to.channels = variant->read.channels;
+        auto stages = p.stages;
+        for (ShaderStage& s : stages)
+            if (s.info->stage == Stage::fragment) s.info = &variant->info;
+        auto program = std::make_unique<Program>();
+        program->set_stages(std::move(stages));
+        to.program = std::move(program);
+    } catch (const std::bad_alloc&) {
+        to.retry_at = presents_seen_ + kRetryDelay;
+    }
     return &to;
 }
 
@@ -2428,7 +2444,7 @@ Program* Replayer::reads_in_place(Program& p, std::vector<TexUse>& uses, VkPrimi
     if (viewport_set_ && (viewport_.x != 0 || viewport_.y != 0 || viewport_.w != float(pass_area_.extent.width) || viewport_.h != float(pass_area_.extent.height)))
         return nullptr;
     Program::InPlace* const variant = in_place_variant(p, slot);
-    if (!variant->program) return nullptr;
+    if (!variant || !variant->program) return nullptr;
     for (uint32_t k = 0; k < 4; ++k)
         if ((variant->channels >> k & 1) && u.view.swizzle[k] != 2 + k) return nullptr;  // (2: red)
     const DrawState::Buffer& moved = draw_.uniforms[size_t(Stage::fragment)][variant->offset_slot];

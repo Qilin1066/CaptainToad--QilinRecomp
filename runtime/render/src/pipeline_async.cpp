@@ -804,22 +804,33 @@ bool PipelineStore::ready(const ProgramTemplate& t, const PipelineKey& key) {
     return false;
 }
 
-const PipelineStore::InPlace* PipelineStore::in_place(const nx::gpu::ShaderInfo& fragment, uint32_t attachment) {
+const PipelineStore::InPlace* PipelineStore::in_place(const nx::gpu::ShaderInfo& fragment, uint32_t attachment, bool& retry) {
+    retry = false;
     const auto [it, fresh] = in_place_.try_emplace({&fragment, attachment});
     if (!fresh) return it->second.get();
     if (fragment.textures.size() != 1 || !fragment.images.empty() || !fragment.storage_buffers.empty()) return nullptr;
     const nx::gpu::TextureBinding& t = fragment.textures[0];
     if (t.array_length != 1 || t.sampler_type != nx::gpu::kSampler2D) return nullptr;
-    const CheckedCode given = checked_code(fragment);
-    if (given.state != CheckedCode::State::good) return nullptr;
-    auto made = std::make_unique<InPlace>();
-    made->read = read_in_place(given.code.words, t.set, t.binding, attachment);
-    if (made->read.words.empty()) return nullptr;
-    made->textures = {t};
-    made->textures[0].flags |= kReadInPlace;
-    made->info = fragment;
-    made->info.late = nullptr, made->info.spirv = made->read.words, made->info.textures = made->textures;
-    return (it->second = std::move(made)).get();
+    try {
+        const CheckedCode given = checked_code(fragment);
+        if (given.state == CheckedCode::State::unreadable) {
+            in_place_.erase(it);
+            retry = true;
+            return nullptr;
+        }
+        if (given.state == CheckedCode::State::damaged) return nullptr;
+        auto made = std::make_unique<InPlace>();
+        made->read = read_in_place(given.code.words, t.set, t.binding, attachment);
+        if (made->read.words.empty()) return nullptr;
+        made->textures = {t};
+        made->textures[0].flags |= kReadInPlace;
+        made->info = fragment;
+        made->info.late = nullptr, made->info.spirv = made->read.words, made->info.textures = made->textures;
+        return (it->second = std::move(made)).get();
+    } catch (...) {
+        in_place_.erase(it);
+        throw;
+    }
 }
 
 void PipelineStore::expect(const ProgramTemplate& t, const PipelineKey& key) {

@@ -280,13 +280,13 @@ public:
     // A program's objects for these stages (made once per content; null stages give an invalid one). Any thread.
     const ProgramTemplate* program(std::span<const ShaderStage> stages);
     // A fragment shader's variant that reads its one texture as the pass's target `attachment` (read_in_place()), for a
-    // program of its own. Null: it isn't of that kind. The store's (main thread).
+    // program of its own. A null result with retry set means the code is temporarily unavailable.
     struct InPlace {
         nx::gpu::ShaderInfo info;
         InPlaceRead read;
         std::vector<nx::gpu::TextureBinding> textures;
     };
-    const InPlace* in_place(const nx::gpu::ShaderInfo& fragment, uint32_t attachment);
+    const InPlace* in_place(const nx::gpu::ShaderInfo& fragment, uint32_t attachment, bool& retry);
     // Whether this pipeline is built; if not, a worker is asked to (main thread).
     bool ready(const ProgramTemplate& t, const PipelineKey& key);
     // The game created a program: the recorded states of its code are queued for building (without a shader pack).
