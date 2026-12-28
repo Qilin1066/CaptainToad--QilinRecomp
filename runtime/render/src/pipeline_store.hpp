@@ -464,9 +464,12 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable built_;  // a graphics or compute entry finished (under mutex_)
     std::unordered_map<Hash128, std::vector<UniformReach>, Hash128Hasher> reaches_;  // by stage hash
-    std::unordered_map<Hash128, VkShaderModule, Hash128Hasher> modules_;  // by stage hash (variants: module())
+    struct CachedModule {
+        VkShaderModule handle;
+        uint8_t taken;  // alpha test, own depth, discards, samples only
+    };
+    std::unordered_map<Hash128, CachedModule, Hash128Hasher> modules_;  // by stage hash (variants: module())
     std::map<std::pair<const nx::gpu::ShaderInfo*, uint32_t>, std::unique_ptr<InPlace>> in_place_;  // (main thread)
-    std::unordered_map<Hash128, uint8_t, Hash128Hasher> taken_;  // what was taken out of them: 4 it discards all the same; 8 samples_only(); 1 an alpha test, 2 a depth
     std::unordered_map<Hash128, std::unique_ptr<ProgramTemplate>, Hash128Hasher> templates_;
     std::unordered_map<PipelineKey, std::unique_ptr<GraphicsEntry>, KeyBytesHash, KeyBytesEqual> graphics_;
     std::unordered_map<Hash128, std::vector<GraphicsEntry*>, Hash128Hasher> by_program_;  // graphics_ by program

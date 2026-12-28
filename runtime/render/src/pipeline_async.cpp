@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <new>
 #include <type_traits>
 
 #include "pipeline_store.hpp"
@@ -394,9 +395,9 @@ void PipelineStore::shutdown(bool save) {
     for (const auto& [bindings, l] : set_layouts_) vkDestroyDescriptorSetLayout(dev, l, nullptr);
     set_layouts_.clear();
     templates_.clear();
-    for (auto& [h, m] : modules_)
-        if (m) vkDestroyShaderModule(dev, m, nullptr);
-    modules_.clear(), taken_.clear();
+    for (const auto& [h, m] : modules_)
+        if (m.handle) vkDestroyShaderModule(dev, m.handle, nullptr);
+    modules_.clear();
     if (cache_) vkDestroyPipelineCache(dev, cache_, nullptr);
     cache_ = VK_NULL_HANDLE;
 }
@@ -440,19 +441,28 @@ VkShaderModule PipelineStore::module(const nx::gpu::ShaderInfo& info, const Hash
     if (late_tests) hash.hi ^= 0x8ebc6af09c88c6e3ull;
     {
         std::lock_guard lock(mutex_);
-        if (taken)
-            if (auto it = taken_.find(hash); it != taken_.end()) *taken = it->second;
-        if (auto it = modules_.find(hash); it != modules_.end()) return it->second;
+        if (auto it = modules_.find(hash); it != modules_.end()) {
+            if (taken) *taken = it->second.taken;
+            return it->second.handle;
+        }
     }
     VkShaderModule m = VK_NULL_HANDLE;
     uint8_t out = 0;
     if (!make_module(info, uint_inputs, sint_inputs, float_inputs, unwritten_inputs, late_tests, m, out)) return VK_NULL_HANDLE;
-    if (taken) *taken = out;
-    std::lock_guard lock(mutex_);
-    if (out) taken_.emplace(hash, out);
-    const auto [it, fresh] = modules_.emplace(hash, m);
-    if (!fresh && m) vkDestroyShaderModule(gpu_.device, m, nullptr);  // another thread made it meanwhile
-    return it->second;
+    CachedModule stored{};
+    try {
+        std::lock_guard lock(mutex_);
+        const auto [it, fresh] = modules_.try_emplace(hash, CachedModule{m, out});
+        stored = it->second;
+        if (fresh) m = VK_NULL_HANDLE;  // ownership transferred to the cache
+    } catch (const std::bad_alloc&) {
+        if (m) vkDestroyShaderModule(gpu_.device, m, nullptr);
+        t_refused = VK_ERROR_OUT_OF_HOST_MEMORY;
+        return VK_NULL_HANDLE;
+    }
+    if (m) vkDestroyShaderModule(gpu_.device, m, nullptr);  // another thread won the insertion
+    if (taken) *taken = stored.taken;
+    return stored.handle;
 }
 
 // The module alone (null: the code is damaged or the driver refuses it for good). False: worth asking for again.
@@ -655,6 +665,13 @@ VkResult PipelineStore::layouts_for(ProgramTemplate& t) {
             continue;
         }
         std::vector<VkDescriptorSetLayoutBinding> b;
+        try {
+            b.reserve(t.sets[s].size());
+            // Copy the key and reserve ownership before asking the driver.
+            set_layouts_.emplace_back(t.sets[s], VK_NULL_HANDLE);
+        } catch (const std::bad_alloc&) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
         for (const SetBinding& sb : t.sets[s]) b.push_back({sb.binding, sb.type, sb.count, sb.stages, nullptr});
         auto ci = vk<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
         ci.bindingCount = uint32_t(b.size());
@@ -662,9 +679,11 @@ VkResult PipelineStore::layouts_for(ProgramTemplate& t) {
         VkDescriptorSetLayout made = VK_NULL_HANDLE;
         const VkResult r = injected_failure() ? VK_ERROR_OUT_OF_DEVICE_MEMORY
                                               : vkCreateDescriptorSetLayout(gpu_.device, &ci, nullptr, &made);
-        if (r != VK_SUCCESS) return report_creation(r, "vkCreateDescriptorSetLayout");
-        set_layouts_.emplace_back(t.sets[s], made);
-        t.set_layouts[s] = made;
+        if (r != VK_SUCCESS) {
+            set_layouts_.pop_back();
+            return report_creation(r, "vkCreateDescriptorSetLayout");
+        }
+        set_layouts_.back().second = t.set_layouts[s] = made;
     }
     const auto known = std::ranges::find(layouts_, t.set_layouts, [](const auto& l) -> const auto& { return l.first; });
     if (known != layouts_.end()) {
@@ -674,12 +693,19 @@ VkResult PipelineStore::layouts_for(ProgramTemplate& t) {
     auto li = vk<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
     li.setLayoutCount = 4;
     li.pSetLayouts = t.set_layouts.data();
+    try {
+        layouts_.emplace_back(t.set_layouts, VK_NULL_HANDLE);
+    } catch (const std::bad_alloc&) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     VkPipelineLayout made = VK_NULL_HANDLE;
     const VkResult r = injected_failure() ? VK_ERROR_OUT_OF_DEVICE_MEMORY
                                           : vkCreatePipelineLayout(gpu_.device, &li, nullptr, &made);
-    if (r != VK_SUCCESS) return report_creation(r, "vkCreatePipelineLayout");
-    layouts_.emplace_back(t.set_layouts, made);
-    t.layout = made;
+    if (r != VK_SUCCESS) {
+        layouts_.pop_back();
+        return report_creation(r, "vkCreatePipelineLayout");
+    }
+    layouts_.back().second = t.layout = made;
     return VK_SUCCESS;
 }
 
@@ -1088,10 +1114,17 @@ VkPipeline PipelineStore::library_part(int part, const ProgramTemplate& t, const
     const VkPipeline pl = whole ? make_part(part, t, key, vertex, fragment) : VK_NULL_HANDLE;
     if (!pl) return VK_NULL_HANDLE;
     libraries_built_.add(ns_since(t0));
-    std::lock_guard lock(mutex_);
-    const auto [it, fresh] = libraries_.try_emplace(std::string(id), pl);
-    if (!fresh) vkDestroyPipeline(gpu_.device, pl, nullptr);  // another thread made it meanwhile
-    return it->second;
+    VkPipeline cached = VK_NULL_HANDLE;
+    try {
+        std::lock_guard lock(mutex_);
+        const auto [it, fresh] = libraries_.try_emplace(std::string(id), pl);
+        if (fresh) return pl;
+        cached = it->second;
+    } catch (const std::bad_alloc&) {
+        t_refused = VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    vkDestroyPipeline(gpu_.device, pl, nullptr);
+    return cached;
 }
 
 VkPipeline PipelineStore::make_part(int part, const ProgramTemplate& t, const PipelineKey& key, VkShaderModule vertex,
