@@ -792,21 +792,23 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
         record(t, &key);
     }
     if (known) *known = e;
-    if (e->state.load(std::memory_order_acquire) == 2) {
-        if (!e->pipeline && due_again(*e)) {
-            e->retrying = true;
-            e->state.store(0, std::memory_order_release);
-            queue_build(*e, CompileQueue::Priority::now);
-        }
+    bool ready = e->state.load(std::memory_order_acquire) == 2;
+    if (ready && !e->pipeline && due_again(*e)) {
+        e->retrying = true;
+        e->state.store(0, std::memory_order_release);
+        queue_build(*e, CompileQueue::Priority::now);
+        ready = false;
     }
+    // A published result stays ready unless this thread requeues it. Only poll again if a worker can still finish it.
+    if (!ready) ready = e->state.load(std::memory_order_acquire) == 2;
     if (e->retrying && !must) {
-        if (e->state.load(std::memory_order_acquire) != 2) {  // (its draws were skipped until now: a moment longer)
+        if (!ready) {  // (its draws were skipped until now: a moment longer)
             waiting = true;
             return VK_NULL_HANDLE;
         }
         e->retrying = false;
     }
-    if (e->state.load(std::memory_order_acquire) == 2) {
+    if (ready) {
         if (e->optimized.load(std::memory_order_relaxed)) [[unlikely]]
             if (VkPipeline o = e->optimized.exchange(VK_NULL_HANDLE)) retired = e->pipeline, e->pipeline = o;
         optimize_later(*e);
