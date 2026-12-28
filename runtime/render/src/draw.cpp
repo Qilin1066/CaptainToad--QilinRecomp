@@ -376,10 +376,14 @@ void Replayer::state(const Command& c) {
             [&](const Boxed<SetRenderTargets>& t) {
                 // A pass under way ends with the first draw or clear into other targets, not before: the game often
                 // sets others and comes back without having drawn.
-                if (!pass_begun_ && pass_open_ && *t != targets_) end_pass();
+                if (*t == targets_) {
+                    ++stats_[kTargetsRepeated];
+                    return;
+                }
+                if (!pass_begun_ && pass_open_) end_pass();
                 if (pass_begun_ && !pass_left_) pass_targets_ = targets_;
                 pass_left_ = pass_begun_ && *t != pass_targets_;
-                targets_ = *t;
+                set_targets(*t);
             },
             [&](const ClearColor& cc) { clear_color(cc); },
             [&](const ClearDepthStencil& cd) { clear_depth_stencil(cd); },
@@ -722,6 +726,19 @@ bool Replayer::is_target(TextureId id) const {
     if (!id) return false;
     if (id == targets_.depth) return true;
     return std::find(targets_.colors.begin(), targets_.colors.end(), id) != targets_.colors.end();
+}
+
+bool Replayer::is_target(const TexUse& use) {
+    if (!use.entry) return is_target(use.id);
+    PoolEntry& entry = *use.entry;
+    if (entry.target_epoch == targets_epoch_) {
+        if (stats_on_) ++stats_[kTargetChecksReused];
+    } else {
+        if (stats_on_) ++stats_[kTargetChecks];
+        entry.is_target = is_target(use.id);
+        entry.target_epoch = targets_epoch_;
+    }
+    return entry.is_target;
 }
 
 bool Replayer::in_pass(TextureId id) const {
@@ -1129,7 +1146,7 @@ void Replayer::prepare_textures(std::vector<TexUse>& uses, bool compute) {
     for (TexUse& u : uses) {
         if (!u.id || u.buffer) continue;
         // A dispatch runs outside graphics rendering. Its graphics target bindings are idle.
-        const bool target = !compute && is_target(u.id);
+        const bool target = !compute && is_target(u);
         if (target && u.storage) {
             static int feedback = 0;
             note(feedback, 5, "a draw binds one of its own render targets as a storage image: a stand-in instead");

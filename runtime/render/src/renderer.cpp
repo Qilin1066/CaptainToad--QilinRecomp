@@ -716,7 +716,8 @@ void Replayer::log_stats(uint64_t presents) {
     static constexpr const char* kNames[kStatCount] = {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
         "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
-        "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused", "vertex-copies-reused", "index-copies-reused"};
+        "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused", "quad-indices-reused", "vertex-copies-reused", "index-copies-reused",
+        "target-checks", "target-checks-reused", "targets-repeated"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -778,7 +779,7 @@ void Replayer::keep_state(const SubmitWork& s) {
     for (size_t l = at.stretch; l < s.stretches.size(); ++l)
         for (size_t k = l == at.stretch ? at.command + 1 : 0; k < s.stretches[l].size(); ++k)
             std::visit(Overloaded{
-                           [&](const Boxed<SetRenderTargets>& t) { targets_ = *t; },
+                           [&](const Boxed<SetRenderTargets>& t) { set_targets(*t); },
                            [](const Draw&) {},
                            [](const DrawIndexed&) {},
                            [](const DrawIndirect&) {},

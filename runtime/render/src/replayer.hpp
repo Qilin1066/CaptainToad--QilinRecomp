@@ -247,7 +247,8 @@ struct Texture {
 enum Stat : uint32_t {
     kDraws, kDrawn, kNoProgram, kInvalidProgram, kUnsupportedStage, kNoVertexStage, kNoTargets, kEmptyViewport,
     kEmptyScissor, kNoPipeline, kPipelineBuilding, kPasses, kClears, kCopies, kDispatches, kUploads, kGuestWritesIgnored, kShownDirectly,
-    kSupportUploads, kSupportReused, kPoolLookups, kPoolReused, kQuadIndicesReused, kVertexCopiesReused, kIndexCopiesReused, kStatCount
+    kSupportUploads, kSupportReused, kPoolLookups, kPoolReused, kQuadIndicesReused, kVertexCopiesReused, kIndexCopiesReused,
+    kTargetChecks, kTargetChecksReused, kTargetsRepeated, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -383,8 +384,10 @@ struct PoolEntry {
     uint64_t found_at = 0;
     uint64_t image = 0;  // the GpuImage::serial `made` is a view of (0: none)
     VkImageView made = VK_NULL_HANDLE;
+    uint64_t target_epoch = 0;
     uint32_t sampler_type = 0;
     bool storage = false;
+    bool is_target = false;
 };
 // A sampler pool's entry, and the sampler made of it (good while `stamp` is the renderer's).
 struct SamplerEntry {
@@ -887,7 +890,12 @@ private:
     Slice storage_slice(const Program& p, const nx::gpu::ShaderInfo& info, const nx::gpu::StorageBuffer& sb);
     uint64_t handle(Stage s, uint32_t bank, uint32_t word, uint32_t element, bool image) const;
     void resolve_textures(const Program& p, std::vector<TexUse>& uses);
+    void set_targets(const SetRenderTargets& targets) {
+        targets_ = targets;
+        ++targets_epoch_;
+    }
     bool is_target(TextureId id) const;
+    bool is_target(const TexUse& use);
     bool in_pass(TextureId id) const;  // a target of the open pass, or of the next
     Texture* find_texture(const TexUse& u);
     void prepare_textures(std::vector<TexUse>& uses, bool compute);
@@ -923,6 +931,7 @@ private:
     const VkDeviceSize guest_copy_alignment_;
     uint64_t recorded_ = 0;        // command buffers begun
     uint64_t trim_at_ = 0;         // the present at which unused images are next looked for
+    uint64_t targets_epoch_ = 1;   // pool entries check target membership again when bindings change
     uint64_t textures_epoch_ = 1;  // another when a texture comes or goes (PoolEntry::found)
     uint64_t copies_epoch_ = 1;  // another whenever a guest copy found before may not be the one to read now
     using ImageLimitsKey = std::tuple<VkFormat, VkImageType, VkImageUsageFlags, VkImageCreateFlags>;

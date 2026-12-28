@@ -1186,17 +1186,27 @@ int main() {
     }
     // 9b. A draw sampling its own target (the window at pool index 6): it reads the window as it was (a copy), so
     //     the quadrants stay, rather than a stand-in's zeros.
+    constexpr TextureId feedback_sink = 0x10AB;
+    create_texture(feedback_sink, target_desc(kRgba8, kW, kH, false));
     register_texture(1, 6, kWindow, view);
     run(with_setup({
+        SetRenderTargets{{feedback_sink}, 0, {}},
         BindProgram{kTextured},
         SetTexturePool{1},
         SetSamplerPool{2},
         BindTexture{nx::gpu::Stage::fragment, 0, 6 | 3u << 20},
         Draw{7, 12, 4, 0, 1},
     }));
+    finish();
+    copy_image = std::exchange(vkCmdCopyImage, count_feedback_copies);
+    feedback_copy_calls = feedback_copy_levels = 0;
+    run({SetRenderTargets{{kWindow}, 0, {}}, SetRenderTargets{{kWindow}, 0, {}}, Draw{7, 12, 4, 0, 1}});
     present(kWindow);
     pump();
     finish();
+    vkCmdCopyImage = copy_image;
+    expect(feedback_copy_calls != 0, "feedback: changing targets rechecks the same pool entry");
+    destroy_texture(feedback_sink);
     {
         const auto img = display.read_back();
         expect(is(img, 5, 5, 255, 0, 0) && is(img, 40, 5, 0, 255, 0) && is(img, 5, 20, 0, 0, 255) &&
