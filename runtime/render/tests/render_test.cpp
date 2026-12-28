@@ -2975,6 +2975,53 @@ int main() {
     }
     detach();
 
+    // Select absent pools, then register them without rebinding. Grow those pools and
+    // add other pools before using the same draw state again.
+    attach(display);
+    {
+        constexpr uint64_t texture_pool = 41, sampler_pool = 42;
+        constexpr Draw quad{7, 12, 4, 0, 1};
+        create_texture(kWindow, target_desc(kRgba8, kW, kH, true));
+        create_texture(kQuadrants, qd);
+        create_program(kTextured, textured);
+        run(with_setup({
+            BindProgram{kTextured}, SetTexturePool{texture_pool}, SetSamplerPool{sampler_pool},
+            BindTexture{nx::gpu::Stage::fragment, 0, 5 | 3u << 20}, quad,
+        }));
+        finish();
+
+        SamplerDesc linear;
+        linear.min_filter = linear.mag_filter = 1;
+        linear.wrap_s = linear.wrap_t = 7;
+        register_texture(texture_pool, 5, kQuadrants, view);
+        register_sampler(sampler_pool, 3, linear);
+        register_texture(texture_pool, 127, kQuadrants, view);
+        register_sampler(sampler_pool, 127, linear);
+        for (uint64_t other = 64; other < 96; ++other) {
+            register_texture(other, 5, kQuadrants, view);
+            register_sampler(other, 3, {});
+        }
+
+        run({quad});
+        present(kWindow);
+        pump();
+        finish();
+        const Pixel blend = at(display.read_back(), 31, 5);
+        expect(blend.r > 85 && blend.r < 170 && blend.g > 85 && blend.g < 170 && blend.b == 0,
+               "registered texture and sampler pools are visible without rebinding");
+
+        run({SetSamplerPool{64}, quad});
+        present(kWindow);
+        pump();
+        finish();
+        expect(is(display.read_back(), 31, 5, 255, 0, 0), "switching pools uses the newly selected nearest sampler");
+        destroy_program(kTextured);
+        destroy_texture(kQuadrants);
+        destroy_texture(kWindow);
+        finish();
+    }
+    detach();
+
     // Force the texture through the synchronous software fallback and sample the uploaded image.
     attach(display);
     {

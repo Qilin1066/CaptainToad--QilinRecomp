@@ -683,8 +683,17 @@ uint64_t Replayer::handle(Stage s, uint32_t bank, uint32_t word, uint32_t elemen
 void Replayer::resolve_textures(const Program& p, std::vector<TexUse>& uses) {
     uses.clear();
     if (p.texture_uses.empty()) return;
-    const auto pool = texture_pools_.find(draw_.texture_pool);
-    const auto spool = p.sampled_images ? sampler_pools_.find(draw_.sampler_pool) : sampler_pools_.end();
+    const auto select = [&](auto& pools, auto& selected, uint64_t id) {
+        const bool cached = selected.id == id;
+        if (stats_on_) ++stats_[cached ? kPoolReused : kPoolLookups];
+        if (!cached) {
+            const auto pool = pools.find(id);
+            selected = {id, pool == pools.end() ? nullptr : &pool->second};
+        }
+        return selected.entries;
+    };
+    auto* const pool = select(texture_pools_, selected_texture_pool_, draw_.texture_pool);
+    auto* const spool = p.sampled_images ? select(sampler_pools_, selected_sampler_pool_, draw_.sampler_pool) : nullptr;
     for (const Program::TextureUse& binding : p.texture_uses) {
         const auto& tb = *binding.binding;
         for (uint32_t e = 0; e < binding.elements; ++e) {
@@ -694,14 +703,15 @@ void Replayer::resolve_textures(const Program& p, std::vector<TexUse>& uses) {
             u.vertex = binding.vertex, u.buffer = binding.buffer;
             const uint64_t h = handle(binding.stage, tb.handle_bank, tb.handle_word, e, binding.storage);
             const uint32_t ti = uint32_t(h & 0xFFFFF);
-            if (pool != texture_pools_.end() && ti < pool->second.size()) {
-                u.id = pool->second[ti].texture;
-                u.view = pool->second[ti].view;
-                u.entry = &pool->second[ti];
+            if (pool && ti < pool->size()) {
+                PoolEntry& entry = (*pool)[ti];
+                u.id = entry.texture;
+                u.view = entry.view;
+                u.entry = &entry;
             }
-            if (!binding.storage && !binding.buffer && spool != sampler_pools_.end()) {
+            if (!binding.storage && !binding.buffer && spool) {
                 const uint32_t si = uint32_t(h >> 20 & 0xFFF);
-                if (si < spool->second.size()) u.sampler = &spool->second[si];
+                if (si < spool->size()) u.sampler = &(*spool)[si];
             }
             uses.push_back(u);
         }

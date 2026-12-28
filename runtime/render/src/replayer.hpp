@@ -247,7 +247,7 @@ struct Texture {
 enum Stat : uint32_t {
     kDraws, kDrawn, kNoProgram, kInvalidProgram, kUnsupportedStage, kNoVertexStage, kNoTargets, kEmptyViewport,
     kEmptyScissor, kNoPipeline, kPipelineBuilding, kPasses, kClears, kCopies, kDispatches, kUploads, kGuestWritesIgnored, kShownDirectly,
-    kSupportUploads, kSupportReused, kStatCount
+    kSupportUploads, kSupportReused, kPoolLookups, kPoolReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -391,6 +391,17 @@ struct SamplerEntry {
     SamplerDesc desc;
     VkSampler made = VK_NULL_HANDLE;
     uint64_t stamp = 0;
+};
+
+// Remember the vector object, whose address survives map rehashes and vector growth.
+template <class Entry>
+struct PoolSelection {
+    std::optional<uint64_t> id;
+    std::vector<Entry>* entries = nullptr;
+
+    void registered(uint64_t pool, std::vector<Entry>& registered_entries) {
+        if (id == pool) entries = &registered_entries;
+    }
 };
 
 // A texture or image a draw binds: where, and what it resolved to.
@@ -1115,6 +1126,8 @@ private:
     std::set<VkSampler> custom_border_samplers_;
     std::unordered_map<uint64_t, std::vector<PoolEntry>> texture_pools_;
     std::unordered_map<uint64_t, std::vector<SamplerEntry>> sampler_pools_;
+    PoolSelection<PoolEntry> selected_texture_pool_;
+    PoolSelection<SamplerEntry> selected_sampler_pool_;
     GpuImage dummy_1d_, dummy_2d_, dummy_3d_;
     std::map<uint32_t, VkImageView> dummy_views_;  // by sampler type and storage
     VkSampler dummy_sampler_ = VK_NULL_HANDLE;

@@ -714,7 +714,7 @@ void Replayer::log_stats(uint64_t presents) {
     static constexpr const char* kNames[kStatCount] = {
         "draws", "drawn", "no-program", "invalid-program", "unsupported-stage", "no-vertex-stage", "no-targets",
         "empty-viewport", "empty-scissor", "no-pipeline", "pipeline-building", "passes", "clears", "copies", "dispatches", "uploads",
-        "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused"};
+        "guest-writes-ignored", "shown-directly", "support-uploads", "support-reused", "pool-lookups", "pool-reused"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -1504,11 +1504,13 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                        auto& pool = texture_pools_[e.pool];
                        if (e.index >= pool.size()) pool.resize(e.index + 1);
                        pool[e.index] = {e.texture, e.view};
+                       selected_texture_pool_.registered(e.pool, pool);
                    },
                    [&](const SamplerEntryWork& e) {
                        auto& pool = sampler_pools_[e.pool];
                        if (e.index >= pool.size()) pool.resize(e.index + 1);
                        pool[e.index] = {e.sampler};
+                       selected_sampler_pool_.registered(e.pool, pool);
                    },
                    [&](const PresentWork& p) {
                        const bool has_image = present(p.id, ticket, p.flip, p.crop, pump_may_hold_);

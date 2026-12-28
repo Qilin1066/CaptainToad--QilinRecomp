@@ -596,6 +596,8 @@ void Replayer::destroy_pipeline_objects() {
     store_->shutdown(!lost_);  // its pipelines, modules, layouts and cache (saved first)
     texture_pools_.clear();
     sampler_pools_.clear();
+    selected_texture_pool_ = {};
+    selected_sampler_pool_ = {};
 }
 
 // A pipeline drawing the clear's triangle into one attachment of `format` with only `mask`'s channels written.
