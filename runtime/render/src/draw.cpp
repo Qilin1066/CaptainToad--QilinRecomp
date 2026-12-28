@@ -1116,8 +1116,8 @@ const nx::gpu::ShaderInfo* Replayer::fragment_stage(ProgramId id) const {
 
 uint32_t Replayer::used_by_draw(const Program& program) {
     if (stats_on_) ++stats_[kTileProgramLookupsSkipped];
-    const auto* fs = program.stage(Stage::fragment);
-    return written_targets(draw_.masks.masks, fs ? fs->fragment_output_map : 0) |
+    const auto* fs = gpu_.independent_blend ? program.stage(Stage::fragment) : nullptr;
+    return attachment_writes(draw_.masks.masks, fs ? fs->fragment_output_map : 0, pass_format_slots_, gpu_.independent_blend) |
            (writes_depth_stencil() ? kDepthWritten : 0) |
            (draw_.depth_stencil.depth_test || draw_.depth_stencil.stencil_test ? kDepthTested : 0);
 }
@@ -1127,13 +1127,16 @@ uint32_t Replayer::used_by_draw(const Program& program) {
 // sky is drawn into one of the scene's four targets; a GPU that draws in tiles stored the others again each time.) Unknown,
 // as at the submission's end: all. What turns out used after all ends the pass before that draw or clear (draw(),
 // clear_color(), clear_depth_stencil()): a pass more, no more.
-uint32_t Replayer::used_ahead(uint32_t all) const {
+uint32_t Replayer::used_ahead(uint32_t all) {
     if (!ahead_.work) return all;
     SetDepthStencil ds = draw_.depth_stencil;
     SetStencilValues stencil = draw_.stencil;
-    SetChannelMasks masks = draw_.masks;
+    uint32_t masks = draw_.masks.masks;
     ProgramId program = draw_.program;
-    const nx::gpu::ShaderInfo* fs = fragment_stage(program);
+    std::optional<ProgramId> inspected_program;
+    uint32_t outputs = 0;
+    std::optional<uint32_t> color_writes;
+    const uint32_t colors = all & 0xFF;
     uint32_t depth = (writes_depth_stencil() ? kDepthWritten : 0) | (ds.depth_test || ds.stencil_test ? kDepthTested : 0);
     const auto update_depth = [&] {
         depth = (detail::writes_depth_stencil(ds, stencil) ? kDepthWritten : 0) | (ds.depth_test || ds.stencil_test ? kDepthTested : 0);
@@ -1147,7 +1150,24 @@ uint32_t Replayer::used_ahead(uint32_t all) const {
         if (away) over = true;
         else used |= what;
     };
-    const auto drawn = [&] { use(written_targets(masks.masks, fs ? fs->fragment_output_map : 0) | depth); };
+    const auto drawn = [&] {
+        if (between || away || !(colors & ~used)) {
+            if (stats_on_) ++stats_[kTileColorPlansSkipped];
+            use(depth);
+            return;
+        }
+        if (!color_writes) {
+            if (gpu_.independent_blend && inspected_program != program) {
+                const auto* fs = fragment_stage(program);
+                outputs = fs ? fs->fragment_output_map : 0;
+                inspected_program = program;
+            }
+            color_writes = attachment_writes(masks, outputs, pass_format_slots_, gpu_.independent_blend);
+        } else if (stats_on_) {
+            ++stats_[kTileColorPlansReused];
+        }
+        use(*color_writes | depth);
+    };
     const auto look = [&](const Command& c) {
         std::visit(Overloaded{
                        [&](const SetDepthStencil& s) {
@@ -1160,9 +1180,15 @@ uint32_t Replayer::used_ahead(uint32_t all) const {
                            stencil = s;
                            update_depth();
                        },
-                       [&](const SetChannelMasks& s) { masks = s; },
+                       [&](const SetChannelMasks& s) {
+                           if (s.masks == masks) return;
+                           masks = s.masks;
+                           color_writes.reset();
+                       },
                        [&](const BindProgram& b) {
-                           if (b.program != program) program = b.program, fs = fragment_stage(program);
+                           if (b.program == program) return;
+                           program = b.program;
+                           if (gpu_.independent_blend) color_writes.reset();
                        },
                        [&](const Boxed<SetRenderTargets>& t) {
                            away = *t != targets_;

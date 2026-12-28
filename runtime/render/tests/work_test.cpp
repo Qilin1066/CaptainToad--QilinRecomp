@@ -242,14 +242,22 @@ int main() {
     const std::vector<Command> read_after_more{on_a, use_flat, quad, on_b, quad, on_a, quad, on_c, quad, use_textured, read_a, quad};
     replayed(read_after_more);
     check("a target drawn into again, then read in the middle of a pass", replayed(read_after_more), {4, 0, 4, 0, 4});
-    // Of two targets the one the program has no output for is neither loaded nor stored: Vulkan leaves undefined what an open
-    // mask lets through there.
+    // Independent blend lets us close the mask of a target with no declared shader output.
+    // With a shared mask, Vulkan leaves the value written to that attachment undefined.
     SetColorState blended;
     blended.blend_enable = 3;
     const Command use_known = BindProgram{kKnown}, blending = blended, plain = SetColorState{}, adding = SetBlend{0, 2, 2, 2, 2, 1, 1}, copying = SetBlend{};
     const auto one_of_two = replayed({on_both, use_known, blending, adding, quad, plain, copying, use_flat, on_c, quad});
-    check("a target without an output", one_of_two, {2, 0, display.gpu().load_none ? 2u : 3u, 0, 2});
-    same("a target without an output", "colour targets not stored", one_of_two.unstored_colors, 1);
+    const bool separate_masks = display.gpu().independent_blend;
+    check("a target without an output", one_of_two, {2, 0, separate_masks && display.gpu().load_none ? 2u : 3u, 0, separate_masks ? 2u : 3u});
+    same("a target without an output", "colour targets not stored", one_of_two.unstored_colors, separate_masks ? 1u : 0u);
+    if (separate_masks) {
+        const Command first_only = SetChannelMasks{0xF}, all_channels = SetChannelMasks{};
+        const auto mask_changes = replayed({on_both, use_flat, first_only, quad, first_only, quad, all_channels, quad, on_c, quad});
+        same("a later mask enables the second target", "colour targets not stored", mask_changes.unstored_colors, 0);
+        const auto program_changes = replayed({on_both, use_known, quad, use_known, quad, use_flat, quad, on_c, quad});
+        same("a later program opens the second target", "colour targets not stored", program_changes.unstored_colors, 0);
+    }
     // What the first draw hides altogether isn't loaded for it; what it blends with, or leaves a part of, is.
     const auto covered = replayed({on_a, use_known, quad});
     check("a target hidden by its first draw", covered, {1, 0, 0, 0, 1});

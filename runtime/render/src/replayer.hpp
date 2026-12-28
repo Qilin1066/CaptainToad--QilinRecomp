@@ -281,7 +281,7 @@ enum Stat : uint32_t {
     kCleanCopyMipsSkipped, kJoinBarrierEntriesSkipped, kIndexedMipBarriers, kOverwrittenColorClearsSkipped,
     kHeldDrainLookupsSkipped, kHeldQueueDuplicatesSkipped, kHeldUnclearedSlotsSkipped, kHeldEmptyAliasSlotsSkipped,
     kClearFormatLookupsSkipped, kFloatClearColorsCopied, kTileLoadSlotsSkipped, kTileStoreSlotsSkipped,
-    kHiddenLoadSlotsSkipped, kStatCount
+    kHiddenLoadSlotsSkipped, kTileColorPlansReused, kTileColorPlansSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -872,7 +872,7 @@ private:
     uint64_t targets_key();
     // What a pass does with its targets: a bit for each colour one written, then these two of the depth and stencil.
     static constexpr uint32_t kDepthWritten = 1u << 8, kDepthTested = 1u << 9;
-    uint32_t used_ahead(uint32_t all) const;
+    uint32_t used_ahead(uint32_t all);
     uint32_t used_by_draw(const Program& program);
     const nx::gpu::ShaderInfo* fragment_stage(ProgramId id) const;
     // The targets the draw about to begin the pass hides altogether, whatever they held, aren't loaded for it.

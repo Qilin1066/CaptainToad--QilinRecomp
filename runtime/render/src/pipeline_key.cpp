@@ -141,6 +141,15 @@ uint32_t written_targets(uint32_t masks, uint32_t outputs) {
     return targets;
 }
 
+uint32_t attachment_writes(uint32_t masks, uint32_t outputs, uint32_t slots, bool independent_blend) {
+    const uint32_t colors = slots & 0xFF;
+    if (independent_blend) return written_targets(masks, outputs) & colors;
+    // The pipeline copies the first occupied target's write mask to every slot.
+    // An open mask can affect a target even when the shader doesn't declare that output.
+    if (!colors) return 0;
+    return (masks >> (4 * std::countr_zero(colors)) & 0xF) ? colors : 0;
+}
+
 KeyResult make_key(const PipelineDesc& d, const TargetFormats& t, uint64_t program_lo, uint64_t program_hi,
                    uint32_t vs_input_mask, uint32_t outputs, const qilin::host::Gpu& g) {
     KeyResult r;

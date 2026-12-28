@@ -59,6 +59,7 @@ KeyResult make_key(const PipelineDesc& d, const TargetFormats& targets, uint64_t
 // (`outputs`: ShaderInfo::fragment_output_map; 0: not known, all). On the console a target without an output stays as it
 // is; in Vulkan it takes an undefined value wherever the mask is open.
 uint32_t written_targets(uint32_t masks, uint32_t outputs);
+uint32_t attachment_writes(uint32_t masks, uint32_t outputs, uint32_t slots, bool independent_blend);
 
 // The key with what the device sets per draw taken out (left as in a default state).
 PipelineKey canonical(const PipelineKey& full, const DynamicCaps& caps);

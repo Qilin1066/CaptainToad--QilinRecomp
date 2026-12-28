@@ -1677,6 +1677,16 @@ void test_one_blend() {
         for (size_t k = 0; k < 4; ++k) same = same && std::memcmp(&key.blend[k], &key.blend[1], sizeof key.blend[1]) == 0;
         expect(key.blend[1].mask == 5 && same == !each && !key.color_formats[0] && !key.color_formats[2] && !key.depth_format,
                "key: one blend state for all targets, empty ones too");
+        for (const uint32_t masks : {0x70u, 0x7000u}) {
+            desc.masks = masks;
+            const PipelineKey single_output = make_key(desc, targets, 1, 2, 0, 0xF0, gpu).key;
+            uint32_t open_masks = 0;
+            for (const uint32_t slot : {1u, 3u})
+                if (single_output.blend[slot].mask) open_masks |= 1u << slot;
+            expect(attachment_writes(masks, 0xF0, targets.slots, each) == open_masks,
+                   "tile look-ahead: occupied attachments follow the pipeline's resolved write masks");
+        }
+        desc.masks = 0x00007350;
         auto with_depth = targets;
         with_depth.slots |= 1u << 8;
         expect(make_key(desc, with_depth, 1, 2, 0, 0, gpu).key.depth_format == VK_FORMAT_D32_SFLOAT,
