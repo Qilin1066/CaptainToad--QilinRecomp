@@ -374,11 +374,12 @@ void Replayer::state(const Command& c) {
                     texture_binding_program_ = 0;
             },
             [&](const BindVertexBuffer& b) {
-                if (b.index < 16) d.vertex_buffers[b.index].bind(b.memory, b.size);
+                if (b.index < 16 && d.vertex_buffers[b.index].bind(b.memory, b.size)) ++vertex_bindings_epoch_;
             },
             [&](const Boxed<SetVertexAttribs>& a) { keyed(kPartAttribs, d.attribs, a->attribs); },
             [&](const Boxed<SetVertexStreams>& s) {
                 if (!keyed(kPartStreams, d.streams, s->streams)) return;
+                ++vertex_bindings_epoch_;
                 d.vertex_fetch_limits.fill(uint32_t(kMostFetched));
                 for (size_t i = 0; i < std::min(d.streams.size(), d.vertex_fetch_limits.size()); ++i)
                     d.vertex_fetch_limits[i] = uint32_t(kMostFetched / std::max(d.streams[i].stride, 1u));
@@ -2138,6 +2139,96 @@ Program* Replayer::reads_in_place(Program& p, std::vector<TexUse>& uses, VkPrimi
     return &own;
 }
 
+void Replayer::bind_draw_vertices(uint32_t streams, bool dummy, uint64_t vertices, uint32_t first_instance,
+                                  uint32_t instances) {
+    const uint64_t instance_end = uint64_t(first_instance) + instances;
+    const Frame::VertexBindings bindings{vertex_bindings_epoch_, copies_epoch_, vertices, instance_end, streams, dummy};
+    bool reusable = !recorder_;
+    if (reusable && cur_->direct_vertices == bindings) {
+        if (stats_on_) ++stats_[kVertexSetupsReused];
+        return;
+    }
+    const VkCommandBuffer cmd = cur_->cmd;
+    // Vertex buffers: those that changed, neighbours in one call.
+    std::array<VkBuffer, 17> vb;
+    std::array<VkDeviceSize, 17> vb_offset, vb_stride, vb_size;
+    uint32_t vb_first = 0, vb_count = 0;
+    const auto bind_streams = [&] {
+        if (vb_count) vkCmdBindVertexBuffers2(cmd, vb_first, vb_count, vb.data(), vb_offset.data(), vb_size.data(), vb_stride.data());
+        vb_count = 0;
+    };
+    // (With its size: an index past a stream's end fetches nothing, not what lies next to the copy.)
+    const auto bind_stream = [&](uint32_t binding, const Slice& sl, VkDeviceSize stride) {
+        const Frame::BoundBuffer want{sl.buffer, sl.offset, stride, sl.size};
+        if (cur_->vertex_buffers[binding] == want) return;
+        cur_->vertex_buffers[binding] = want;
+        if (vb_count && vb_first + vb_count != binding) bind_streams();
+        if (!vb_count) vb_first = binding;
+        vb[vb_count] = sl.buffer, vb_offset[vb_count] = sl.offset, vb_stride[vb_count] = stride;
+        vb_size[vb_count] = sl.size;
+        ++vb_count;
+    };
+    for (uint32_t remaining = streams & 0xFFFFu; remaining; remaining &= remaining - 1) {
+        const auto s = uint32_t(std::countr_zero(remaining));
+        auto& b = draw_.vertex_buffers[s];
+        const VkDeviceSize stride = s < draw_.streams.size() ? draw_.streams[s].stride : 0;
+        const uint32_t divisor = s < draw_.streams.size() ? draw_.streams[s].divisor : 0;
+        Slice sl = zeros();
+        if (recorder_ && b.memory && b.size) [[unlikely]] reads_guest(b.memory, b.size);
+        // What the draw fetches of it (an indexed one: not known), where the game gave less: more than any stream holds
+        // comes from a draw count that is no count.
+        const uint64_t fetched = divisor ? instance_end : vertices;
+        // The stride's limit was worked out when the stream was set.
+        const bool sane = fetched <= draw_.vertex_fetch_limits[s];
+        if (stats_on_) ++stats_[kVertexFetchLimitsReused];
+        if (b.memory && b.size && divisor > 1 && stride && sane) {
+            reusable = false;
+            // Per n instances: the stream repeated, element first_instance + i / n at first_instance + i.
+            sl = upload_memory(instance_end * stride, 16);
+            expand_instance_stream(sl.data, b.memory, b.size, stride, first_instance, instance_end, divisor);
+            if (stats_on_) stats_[kInstanceDivisionsSkipped] += instances;
+        } else if (b.memory && b.size) {
+            const VkDeviceSize end = sane ? fetched * stride : 0;
+            if (end > b.size) {
+                reusable = false;
+                // The lighting quad requests 18 vertices from a six-vertex stream.
+                // Zero-fill the excess fetches so they cannot read the next upload.
+                auto& padded = cur_->padded_vertices;
+                if (padded.prefix_size == b.size && padded.end == end && std::memcmp(padded.prefix.data(), b.memory, b.size) == 0) {
+                    sl = padded.slice;
+                    if (stats_on_) ++stats_[kPaddedVertexUploadsReused];
+                } else {
+                    sl = upload_memory(end, 16);
+                    if (b.size <= padded.prefix.size()) {
+                        std::memcpy(padded.prefix.data(), b.memory, b.size);
+                        std::memcpy(sl.data, padded.prefix.data(), b.size);
+                        padded.prefix_size = size_t(b.size);
+                        padded.end = end;
+                        padded.slice = sl;
+                    } else {
+                        std::memcpy(sl.data, b.memory, b.size);
+                    }
+                    std::memset(sl.data + b.size, 0, end - b.size);
+                }
+            } else {
+                if (b.epoch != copies_epoch_) {
+                    b.copy = copy_guest(b.memory, b.size);
+                    b.epoch = copies_epoch_;
+                } else {
+                    ++stats_[kVertexCopiesReused];
+                }
+                sl = b.copy;
+            }
+        }
+        bind_stream(s, sl, stride);
+    }
+    if (dummy) bind_stream(kDummyBinding, zeros(), 0);
+    bind_streams();
+    // Expanded and padded streams read live guest bytes. A new guest copy can also
+    // supersede a stream visited earlier, in which case the next draw must revisit it.
+    cur_->direct_vertices = reusable && bindings.copies == copies_epoch_ ? bindings : Frame::VertexBindings{};
+}
+
 const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance,
                     const uint8_t* indices, uint32_t index_type, int32_t base_vertex) {
     static int skipped = 0;
@@ -2273,81 +2364,7 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     const uint32_t recorded = dyn_.apply(cmd, dv, found->id, stats_on_ ? &stats_[kStencilCommandsMerged] : nullptr);
     store_->count_dynamic(recorded, dyn_.commands() - recorded);
 
-    // Vertex buffers: those that changed, neighbours in one call.
-    std::array<VkBuffer, 17> vb;
-    std::array<VkDeviceSize, 17> vb_offset, vb_stride, vb_size;
-    uint32_t vb_first = 0, vb_count = 0;
-    const auto bind_streams = [&] {
-        if (vb_count) vkCmdBindVertexBuffers2(cmd, vb_first, vb_count, vb.data(), vb_offset.data(), vb_size.data(), vb_stride.data());
-        vb_count = 0;
-    };
-    // (With its size: an index past a stream's end fetches nothing, not what lies next to the copy.)
-    const auto bind_stream = [&](uint32_t binding, const Slice& sl, VkDeviceSize stride) {
-        const Frame::BoundBuffer want{sl.buffer, sl.offset, stride, sl.size};
-        if (cur_->vertex_buffers[binding] == want) return;
-        cur_->vertex_buffers[binding] = want;
-        if (vb_count && vb_first + vb_count != binding) bind_streams();
-        if (!vb_count) vb_first = binding;
-        vb[vb_count] = sl.buffer, vb_offset[vb_count] = sl.offset, vb_stride[vb_count] = stride;
-        vb_size[vb_count] = sl.size;
-        ++vb_count;
-    };
-    const uint64_t vertices = indices ? 0 : uint64_t(first) + count;
-    const uint64_t instance_end = uint64_t(first_instance) + instances;
-    for (uint32_t remaining = streams & 0xFFFFu; remaining; remaining &= remaining - 1) {
-        const auto s = uint32_t(std::countr_zero(remaining));
-        auto& b = draw_.vertex_buffers[s];
-        const VkDeviceSize stride = s < draw_.streams.size() ? draw_.streams[s].stride : 0;
-        const uint32_t divisor = s < draw_.streams.size() ? draw_.streams[s].divisor : 0;
-        Slice sl = zeros();
-        if (recorder_ && b.memory && b.size) [[unlikely]] reads_guest(b.memory, b.size);
-        // What the draw fetches of it (an indexed one: not known), where the game gave less: more than any stream holds
-        // comes from a draw count that is no count.
-        const uint64_t fetched = divisor ? instance_end : vertices;
-        // The stride's limit was worked out when the stream was set.
-        const bool sane = fetched <= draw_.vertex_fetch_limits[s];
-        if (stats_on_) ++stats_[kVertexFetchLimitsReused];
-        if (b.memory && b.size && divisor > 1 && stride && sane) {
-            // Per n instances: the stream repeated, element first_instance + i / n at first_instance + i.
-            sl = upload_memory(instance_end * stride, 16);
-            expand_instance_stream(sl.data, b.memory, b.size, stride, first_instance, instance_end, divisor);
-            if (stats_on_) stats_[kInstanceDivisionsSkipped] += instances;
-        } else if (b.memory && b.size) {
-            const VkDeviceSize end = sane ? fetched * stride : 0;
-            if (end > b.size) {
-                // The lighting quad requests 18 vertices from a six-vertex stream.
-                // Zero-fill the excess fetches so they cannot read the next upload.
-                auto& padded = cur_->padded_vertices;
-                if (padded.prefix_size == b.size && padded.end == end && std::memcmp(padded.prefix.data(), b.memory, b.size) == 0) {
-                    sl = padded.slice;
-                    if (stats_on_) ++stats_[kPaddedVertexUploadsReused];
-                } else {
-                    sl = upload_memory(end, 16);
-                    if (b.size <= padded.prefix.size()) {
-                        std::memcpy(padded.prefix.data(), b.memory, b.size);
-                        std::memcpy(sl.data, padded.prefix.data(), b.size);
-                        padded.prefix_size = size_t(b.size);
-                        padded.end = end;
-                        padded.slice = sl;
-                    } else {
-                        std::memcpy(sl.data, b.memory, b.size);
-                    }
-                    std::memset(sl.data + b.size, 0, end - b.size);
-                }
-            } else {
-                if (b.epoch != copies_epoch_) {
-                    b.copy = copy_guest(b.memory, b.size);
-                    b.epoch = copies_epoch_;
-                } else {
-                    ++stats_[kVertexCopiesReused];
-                }
-                sl = b.copy;
-            }
-        }
-        bind_stream(s, sl, stride);
-    }
-    if (dummy) bind_stream(kDummyBinding, zeros(), 0);
-    bind_streams();
+    bind_draw_vertices(streams, dummy, indices ? 0 : uint64_t(first) + count, first_instance, instances);
     const auto bind_indices = [&](const Slice& sl, VkIndexType type) {
         const Frame::BoundBuffer want{sl.buffer, sl.offset, VkDeviceSize(type) + 1, 0};
         if (cur_->index_buffer == want) return;
@@ -2567,6 +2584,7 @@ void Replayer::masked_stencil_clear(uint32_t value, uint32_t mask) {
     vkCmdBeginRendering(cmd, &ri);
     bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     dyn_.invalidate();
+    cur_->direct_vertices = {};
     cur_->vertex_buffers = {};
     const VkViewport vp{0, 0, float(area.extent.width), float(area.extent.height), 0, 1};
     vkCmdSetViewport(cmd, 0, 1, &vp);
@@ -2601,6 +2619,7 @@ void Replayer::draw_clear(VkImageView view, VkFormat format, VkSampleCountFlagBi
     vkCmdBeginRendering(cmd, &ri);
     bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     dyn_.invalidate();  // a pipeline with its own (fewer) dynamic states: the next draw sets them all
+    cur_->direct_vertices = {};
     cur_->vertex_buffers = {};  // (the strides are one of them)
     const VkViewport vp{0, 0, float(extent.width), float(extent.height), 0, 1};
     vkCmdSetViewport(cmd, 0, 1, &vp);

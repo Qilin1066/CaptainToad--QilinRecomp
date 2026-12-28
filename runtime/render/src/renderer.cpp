@@ -507,6 +507,7 @@ void Replayer::begin_frame() {
     f.graphics_descriptors.forget();
     f.compute_descriptors.forget();
     f.vertex_buffers = {};
+    f.direct_vertices = {};
     f.index_buffer = {};
     f.quad_indices = {};
     f.padded_vertices.prefix_size = 0;
@@ -727,7 +728,7 @@ void Replayer::log_stats(uint64_t presents) {
         "shader-sets-repeated", "stencil-commands-merged", "texture-bindings-reused", "sampler-override-reads", "sampler-pool-uses",
         "mixed-barrier-entries-skipped", "target-map-lookups-skipped", "base-target-views", "depth-stencil-plans",
         "tile-program-lookups-skipped", "viewports-reused", "polygon-plans", "padded-vertex-uploads-reused", "compact-index-bytes-saved",
-        "previous-index-uploads-reused", "vertex-fetch-limits-reused", "instance-divisions-skipped"};
+        "previous-index-uploads-reused", "vertex-fetch-limits-reused", "instance-divisions-skipped", "vertex-setups-reused"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);

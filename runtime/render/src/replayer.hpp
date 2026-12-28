@@ -261,7 +261,7 @@ enum Stat : uint32_t {
     kTextureBindingsReused, kSamplerOverrideReads, kSamplerPoolUses, kMixedBarrierEntriesSkipped,
     kTargetMapLookupsSkipped, kBaseTargetViews, kDepthStencilPlans, kTileProgramLookupsSkipped,
     kViewportsReused, kPolygonPlans, kPaddedVertexUploadsReused, kCompactIndexBytesSaved, kPreviousIndexUploadsReused,
-    kVertexFetchLimitsReused, kInstanceDivisionsSkipped, kStatCount
+    kVertexFetchLimitsReused, kInstanceDivisionsSkipped, kVertexSetupsReused, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -536,6 +536,12 @@ struct Frame {
         bool operator==(const BoundBuffer&) const = default;
     };
     std::array<BoundBuffer, 17> vertex_buffers{};  // 0..15 the streams, 16 the zero buffer
+    struct VertexBindings {
+        uint64_t bindings = 0, copies = 0, vertices = 0, instance_end = 0;
+        uint32_t streams = 0;
+        bool dummy = false;
+        bool operator==(const VertexBindings&) const = default;
+    } direct_vertices;
     BoundBuffer index_buffer;                      // (stride: the VkIndexType + 1)
     Slice quad_indices;                            // immutable sequential quad indices for this command buffer
     std::array<Slice, 2> guest_indices{};           // last two lookups, while their guest copies are current
@@ -878,6 +884,7 @@ private:
     void look_ahead();  // the pipelines the rest of the submitted commands want, built by the workers meanwhile
     void draw(uint32_t topology, uint32_t count, uint32_t instances, uint32_t first, uint32_t first_instance,
               const uint8_t* indices, uint32_t index_type, int32_t base_vertex);
+    void bind_draw_vertices(uint32_t streams, bool dummy, uint64_t vertices, uint32_t first_instance, uint32_t instances);
     const char* draw_body(uint32_t topology, uint32_t count, uint32_t instances, uint32_t first,
                           uint32_t first_instance, const uint8_t* indices, uint32_t index_type, int32_t base_vertex);
     void dispatch(uint32_t x, uint32_t y, uint32_t z);
@@ -996,6 +1003,7 @@ private:
     uint64_t targets_epoch_ = 1;   // pool entries check target membership again when bindings change
     uint64_t textures_epoch_ = 1;  // another when a texture comes or goes (PoolEntry::found)
     uint64_t uniform_bindings_epoch_ = 1;  // guest uniforms and the inputs to generated uniform banks
+    uint64_t vertex_bindings_epoch_ = 1;
     uint64_t copies_epoch_ = 1;  // another whenever a guest copy found before may not be the one to read now
     using ImageLimitsKey = std::tuple<VkFormat, VkImageType, VkImageUsageFlags, VkImageCreateFlags>;
     std::map<ImageLimitsKey, std::optional<VkImageFormatProperties>> image_limits_;
