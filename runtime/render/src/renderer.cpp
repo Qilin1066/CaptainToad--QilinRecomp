@@ -2672,12 +2672,11 @@ void Replayer::copy(const CopyTexture& c) {
     end_pass();
     Texture* s = use(c.src);
     Texture* d = use(c.dst);
-    trace_event("copy", c.dst);
-    ++stats_[kCopies];
     if (!s || !d) return;
     GpuImage& si = s->gpu;
     GpuImage& di = d->gpu;
-    const uint32_t sl = std::min(c.src_level, si.levels - 1), dl = std::min(c.dst_level, di.levels - 1);
+    const uint32_t sl = c.src_level, dl = c.dst_level;
+    if (sl >= si.levels || dl >= di.levels) return;
     int32_t sx = c.src_rect.x, sy = c.src_rect.y, dx = c.dst_rect.x, dy = c.dst_rect.y;
     int64_t sw = c.src_rect.w, sh = c.src_rect.h, dw = c.dst_rect.w, dh = c.dst_rect.h;
     // Where FSR 3's upscaled scene stands in for the game's smaller one: the same part of it (as target_rect).
@@ -2715,8 +2714,13 @@ void Replayer::copy(const CopyTexture& c) {
     // either image fell back to a different format at allocation time.
     const bool resolve = si.samples != VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT &&
                          si.format == di.format && same_size && si.aspect == VK_IMAGE_ASPECT_COLOR_BIT;
-    const bool direct = si.format == di.format && si.samples == di.samples && same_size;
-    const bool blit = !resolve && !direct && si.samples == VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT &&
+    // Core Vulkan allows a direct copy between different image types only for 2D layers and 3D slices.
+    const bool copy_types = si.type == di.type ||
+                            (s3d && di.type == VK_IMAGE_TYPE_2D) || (d3d && si.type == VK_IMAGE_TYPE_2D);
+    const bool direct = copy_types && si.format == di.format && si.samples == di.samples && same_size;
+    // A blit involving a 3D image has one array layer, with baseArrayLayer zero, on both sides.
+    const bool blit_layers = s3d == d3d || (zn == 1 && (s3d ? c.dst_z : c.src_z) == 0);
+    const bool blit = !resolve && !direct && blit_layers && si.samples == VK_SAMPLE_COUNT_1_BIT && di.samples == VK_SAMPLE_COUNT_1_BIT &&
                       si.aspect == di.aspect && (si.aspect == VK_IMAGE_ASPECT_COLOR_BIT || si.format == di.format) &&
                       (si.format == di.format || numeric_of(si.format) == numeric_of(di.format)) &&
                       (optimal_features(gpu_, si.format) & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
@@ -2767,9 +2771,11 @@ void Replayer::copy(const CopyTexture& c) {
                             (optimal_features(gpu_, si.format) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT);
         vkCmdBlitImage(cur_->cmd, si.image, slay, di.image, dlay, 1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
+    trace_event("copy", c.dst);
+    ++stats_[kCopies];
     if (s != d) s->note_gpu_read(presents_seen_ + 1);
     note_target_write(*d, dl, c.dst_z, zn);
-    if (dl == 0) mark_written(c.dst, *d);
+    if (!dl && !c.dst_z) mark_written(c.dst, *d);
 }
 
 // What a window texture is shown as: its stored values (an sRGB format's UNORM twin, which the display samples
