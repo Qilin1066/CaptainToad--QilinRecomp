@@ -57,12 +57,17 @@ inline std::string player_text(std::string_view raw) {
         return text;
     }
     if (raw.starts_with("\xEF\xBB\xBF")) raw.remove_prefix(3);
-    while (!raw.empty()) {
-        const size_t n = utf8_character(raw);
-        if (n) text += raw.substr(0, n);
-        else append_utf8(text, static_cast<unsigned char>(raw.front()));
-        raw.remove_prefix(n ? n : 1);
+    size_t start = 0;
+    for (size_t at = 0; at < raw.size();) {
+        if (const size_t n = utf8_character(raw.substr(at))) {
+            at += n;
+            continue;
+        }
+        text += raw.substr(start, at - start);
+        append_utf8(text, static_cast<unsigned char>(raw[at]));
+        start = ++at;
     }
+    text += raw.substr(start);
     return text;
 }
 
