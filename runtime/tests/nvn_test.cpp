@@ -560,6 +560,11 @@ void test_virtual_pool_recycled_backing() {
     uint64_t available = 0;
     check(nx::nvn::gpu_host(virtual_gpu, &available) && available == bytes,
           "virtual backing: coalesce mappings of the same live physical pool");
+    const auto original_memory = reinterpret_cast<uint64_t>(physical.memory.get());
+    check(nx::nvn::gpu_host(virtual_gpu, &available, page + 1) == original_memory && available == page + 1,
+          "virtual backing: a bound can end inside the next contiguous mapping");
+    check(nx::nvn::gpu_host(virtual_gpu + page, &available, 0) == original_memory + page && available == 0,
+          "virtual backing: a zero limit still resolves the address");
     const uint64_t original_gpu = physical.gpu();
     call("nvnMemoryPoolFinalize", {at(physical.object)});
     std::vector<uint8_t> replacement(bytes);
@@ -1230,6 +1235,46 @@ std::vector<uint32_t> submitted(uint64_t handle) {
     return order;
 }
 
+void test_bounded_virtual_draw_ranges() {
+    namespace render = nx::render;
+    Pool backing(256);
+    Opaque virtual_pool{};
+    PoolBuilder reserve{0, backing.size, 0x200};
+    check(call("nvnMemoryPoolInitialize", {at(virtual_pool), at(reserve)}) == 1, "draw ranges: reserve a virtual pool");
+    using Request = std::array<uint64_t, 5>;
+    const std::array map{Request{at(backing.object), 0, 0, 32, 0},
+                         Request{at(backing.object), 32, 32, 32, 0},
+                         Request{at(backing.object), 96, 64, 32, 0}};
+    check(call("nvnMemoryPoolMapVirtual", {at(virtual_pool), map.size(), at(map)}) == 1, "draw ranges: map contiguous bytes and a break");
+    const uint64_t gpu = call("nvnMemoryPoolGetBufferAddress", {at(virtual_pool)});
+    {
+        Recorder commands(backing.gpu());
+        const uint64_t cmd = at(commands.object);
+        call("nvnCommandBufferBindUniformBuffer", {cmd, 0, 0, gpu, 40});
+        call("nvnCommandBufferBindStorageBuffer", {cmd, 0, 0, gpu, 80});
+        call("nvnCommandBufferBindVertexBuffer", {cmd, 0, gpu, 16});
+        call("nvnCommandBufferDrawElements", {cmd, 4, 0, 64, gpu});
+        call("nvnCommandBufferDrawElements", {cmd, 4, 0, 65, gpu});
+        call("nvnCommandBufferDrawElementsIndirect", {cmd, 4, 0, gpu, backing.gpu()});
+        submitted(commands.end());
+        uint64_t uniform = 0, storage = 0, vertex = 0, indirect = 0;
+        std::vector<uint32_t> indices;
+        for (const auto& command : g_drawn) {
+            if (const auto* v = render::command_if<render::BindUniformBuffer>(&command)) uniform = v->size;
+            if (const auto* v = render::command_if<render::BindStorageBuffer>(&command)) storage = v->size;
+            if (const auto* v = render::command_if<render::BindVertexBuffer>(&command)) vertex = v->size;
+            if (const auto* v = render::command_if<render::DrawIndexed>(&command)) indices.push_back(v->size);
+            if (const auto* v = render::command_if<render::DrawIndexedIndirect>(&command)) indirect = v->size;
+        }
+        check(uniform == 40 && storage == 64 && vertex == 16,
+              "draw ranges: bindings stop at the requested size or the first break in backing");
+        check(indices == std::vector<uint32_t>{64} && indirect == 64,
+              "draw ranges: reject indices across the break and keep the whole range for indirect draws");
+    }
+    call("nvnMemoryPoolFinalize", {at(virtual_pool)});
+    call("nvnMemoryPoolFinalize", {at(backing.object)});
+}
+
 void test_lists() {
     // Lists called in place, one of them with a call of its own.
     Recorder inner(0x1000000), middle(0x3000000), outer(0x5000000);
@@ -1436,6 +1481,7 @@ int main() {
     test_texture_copy_tracks_virtual_backing();
     test_scattered_virtual_texture_remap();
     test_texture_pool_bounds();
+    test_bounded_virtual_draw_ranges();
     test_lists();
     test_counters();
     test_vertex_layouts();

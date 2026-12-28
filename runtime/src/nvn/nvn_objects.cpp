@@ -196,13 +196,13 @@ uint64_t cpu_mapping(const MemoryPool& pool) {
     return (pool.flags & kCpuNoAccess) ? 0 : pool.memory;
 }
 
-// objects_lock held. `available`: the bytes from there to the end of the pool or mapping.
-uint64_t host_of(const MemoryPool& p, uint64_t offset, uint64_t* available, uint64_t* lifetime = nullptr) {
+// objects_lock held. `available`: at most `limit` contiguous bytes in the pool or mappings.
+uint64_t host_of(const MemoryPool& p, uint64_t offset, uint64_t* available, uint64_t limit, uint64_t* lifetime = nullptr) {
     if (available) *available = 0;
     if (lifetime) *lifetime = 0;
     if (offset >= p.size) return 0;
     if (p.memory) {
-        if (available) *available = p.size - offset;
+        if (available) *available = std::min(limit, p.size - offset);
         if (lifetime) *lifetime = p.lifetime;
         return p.memory + offset;
     }
@@ -217,14 +217,16 @@ uint64_t host_of(const MemoryPool& p, uint64_t offset, uint64_t* available, uint
     if (at >= physical->size) return 0;
     if (lifetime) *lifetime = physical->lifetime;
     if (available) {
+        const uint64_t maximum = std::min(limit, physical->size - at);
         uint64_t length = it->second.size - in;
-        for (auto next = std::next(it); next != p.mappings.end(); ++next) {
+        auto next = it;
+        while (length < maximum && ++next != p.mappings.end()) {
             const auto& adjacent = next->second;
             if (next->first != offset + length || adjacent.physical != it->second.physical ||
                 adjacent.physical_lifetime != physical->lifetime || adjacent.physical_offset != at + length) break;
             length += adjacent.size;
         }
-        *available = std::min(length, physical->size - at);
+        *available = std::min(length, maximum);
     }
     return physical->memory + at;
 }
@@ -234,7 +236,7 @@ uint64_t host_of(const MemoryPool& p, uint64_t offset, uint64_t* available, uint
 // g_gpu_lock, then objects_lock: a pool leaves g_pools_by_gpu before it is destroyed.
 // Thousands of buffers are bound a frame, out of a few pools: each thread remembers the ordinary pools it met last (a
 // virtual one's mappings change), until a pool is made or destroyed, and takes no lock then.
-uint64_t gpu_host(uint64_t gpu, uint64_t* available) {
+uint64_t gpu_host(uint64_t gpu, uint64_t* available, uint64_t limit) {
     struct Known {
         uint64_t gpu = 0, size = 0, memory = 0;
     };
@@ -251,7 +253,7 @@ uint64_t gpu_host(uint64_t gpu, uint64_t* available) {
     }
     for (const Known& k : recent.pools)
         if (gpu - k.gpu < k.size) {
-            if (available) *available = k.size - (gpu - k.gpu);
+            if (available) *available = std::min(limit, k.size - (gpu - k.gpu));
             return k.memory + (gpu - k.gpu);
         }
     if (available) *available = 0;
@@ -264,7 +266,7 @@ uint64_t gpu_host(uint64_t gpu, uint64_t* available) {
     // (kept only if nothing was made or destroyed since the generation was read above)
     if (p->memory && made.load(std::memory_order_relaxed) == recent.generation)
         recent.pools[recent.next++ % recent.pools.size()] = {p->gpu, p->size, p->memory};
-    return host_of(*p, gpu - p->gpu, available);
+    return host_of(*p, gpu - p->gpu, available, limit);
 }
 
 namespace {
@@ -792,9 +794,9 @@ private:
 // The caller holds objects_lock. Virtual backing may change between CPU transfers.
 uint64_t texture_memory(const MemoryPool& pool, const Texture& texture, uint64_t& bytes, uint64_t* lifetime = nullptr) {
     uint64_t available = 0;
-    const uint64_t memory = host_of(pool, texture.offset, &available, lifetime);
+    const uint64_t memory = host_of(pool, texture.offset, &available, texture.layout.size, lifetime);
     // Expose a CPU pointer only when the entire image is accessible through it.
-    bytes = available >= texture.layout.used_size ? std::min(available, texture.layout.size) : 0;
+    bytes = available >= texture.layout.used_size ? available : 0;
     if (!bytes && lifetime) *lifetime = 0;
     return bytes ? memory : 0;
 }

@@ -175,8 +175,8 @@ struct MemoryPool : Object {
 
 // The pool holding GPU address `gpu`, and the offset in it.
 MemoryPool* pool_at_gpu(uint64_t gpu, uint64_t* offset);
-// The host address of GPU address `gpu` (0 when unmapped), and the bytes from there that are contiguous in host memory.
-uint64_t gpu_host(uint64_t gpu, uint64_t* available = nullptr);
+// The host address of GPU address `gpu` (0 when unmapped), and up to `limit` contiguous host bytes.
+uint64_t gpu_host(uint64_t gpu, uint64_t* available = nullptr, uint64_t limit = UINT64_MAX);
 
 struct Texture : Object {
     static constexpr uint64_t kLookups = 64;  // the render targets of every pass, and what samples them

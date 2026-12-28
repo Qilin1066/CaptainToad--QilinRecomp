@@ -45,8 +45,8 @@ uint64_t getter(CPU& c, const char* name, std::initializer_list<uint64_t> args, 
     return fn ? guest_call(c, fn, args) : fallback;
 }
 
-uint8_t* host(uint64_t gpu, uint64_t* available = nullptr) {
-    return gpu ? reinterpret_cast<uint8_t*>(gpu_host(gpu, available)) : nullptr;
+uint8_t* host(uint64_t gpu, uint64_t* available = nullptr, uint64_t limit = UINT64_MAX) {
+    return gpu ? reinterpret_cast<uint8_t*>(gpu_host(gpu, available, limit)) : nullptr;
 }
 
 // NVNshaderStage: VERTEX 0, FRAGMENT 1, GEOMETRY 2, TESS_CONTROL 3, TESS_EVALUATION 4, COMPUTE 5.
@@ -132,14 +132,14 @@ void BindProgram(CPU& c) { record(c.x[0], render::BindProgram{c.x[1]}); }
 
 void bind_uniform(uint64_t cmd, uint64_t stage, uint32_t index, uint64_t address, uint64_t size) {
     uint64_t available = 0;
-    const auto* memory = host(address, &available);
-    record(cmd, render::BindUniformBuffer{stage_of(stage), index, memory, std::min(size, available)});
+    const auto* memory = host(address, &available, size);
+    record(cmd, render::BindUniformBuffer{stage_of(stage), index, memory, available});
 }
 
 void bind_storage(uint64_t cmd, uint64_t stage, uint32_t index, uint64_t address, uint64_t size) {
     uint64_t available = 0;
-    auto* memory = host(address, &available);
-    record(cmd, render::BindStorageBuffer{stage_of(stage), index, memory, std::min(size, available)});
+    auto* memory = host(address, &available, size);
+    record(cmd, render::BindStorageBuffer{stage_of(stage), index, memory, available});
 }
 
 void BindUniformBuffer(CPU& c) { bind_uniform(c.x[0], c.x[1], uint32_t(c.x[2]), c.x[3], c.x[4]); }
@@ -161,7 +161,7 @@ void UpdateUniformBuffer(CPU& c) {
     if (!data || !size || offset >= buffer_size || size > buffer_size - offset) return;
     render::UpdateUniformBuffer u;
     uint64_t available = 0;
-    uint8_t* const backing = host(buffer, &available);
+    uint8_t* const backing = host(buffer, &available, offset + size);
     if (!backing || offset >= available || size > available - offset) return;
     u.memory = backing + offset;
     const auto* p = reinterpret_cast<const uint8_t*>(data);
@@ -186,8 +186,8 @@ void BindHandles(CPU& c) {
 
 void bind_vertex(uint64_t cmd, uint32_t index, uint64_t address, uint64_t size) {
     uint64_t available = 0;
-    const auto* memory = host(address, &available);
-    record(cmd, render::BindVertexBuffer{index, memory, std::min(size, available)});
+    const auto* memory = host(address, &available, size);
+    record(cmd, render::BindVertexBuffer{index, memory, available});
 }
 
 void BindVertexBuffer(CPU& c) {
@@ -392,9 +392,9 @@ void draw_elements(CPU& c, int32_t base_vertex, uint32_t first_instance, uint32_
     d.topology = uint16_t(std::min<uint32_t>(uint32_t(c.x[1]), 0xFFFF));
     d.index_type = uint16_t(std::min<uint32_t>(uint32_t(c.x[2]), 0xFFFF));
     d.count = uint32_t(c.x[3]);
-    uint64_t available = 0;
-    d.indices = host(c.x[4], &available);
     const uint64_t size = uint64_t(d.count) * index_bytes(c.x[2]);
+    uint64_t available = 0;
+    d.indices = host(c.x[4], &available, size);
     d.size = uint32_t(size);
     d.base_vertex = base_vertex, d.first_instance = first_instance, d.instances = instances;
     if (d.indices && size <= available && size == d.size) record(c.x[0], d);
@@ -406,7 +406,7 @@ void DrawElementsInstanced(CPU& c) { draw_elements(c, int32_t(c.x[5]), uint32_t(
 
 void DrawArraysIndirect(CPU& c) {
     uint64_t available = 0;
-    const uint8_t* args = host(c.x[2], &available);
+    const uint8_t* args = host(c.x[2], &available, 16);
     if (available >= 16) record(c.x[0], render::DrawIndirect{uint32_t(c.x[1]), args, 1, 16});
 }
 
@@ -415,7 +415,7 @@ void DrawElementsIndirect(CPU& c) {
     d.topology = uint32_t(c.x[1]), d.index_type = uint32_t(c.x[2]);
     d.indices = host(c.x[3], &d.size);
     uint64_t available = 0;
-    d.args = host(c.x[4], &available);
+    d.args = host(c.x[4], &available, 20);
     if (d.indices && available >= 20) record(c.x[0], d);
 }
 
@@ -425,7 +425,7 @@ void DispatchCompute(CPU& c) {
 
 void DispatchComputeIndirect(CPU& c) {
     uint64_t available = 0;
-    const uint8_t* args = host(c.x[1], &available);
+    const uint8_t* args = host(c.x[1], &available, 12);
     if (available >= 12) record(c.x[0], render::DispatchIndirect{args});
 }
 
@@ -443,7 +443,7 @@ void harmless(CPU&) {}
 // write_counters); before, nothing was written and sead's and agl's GPU meters read whatever the memory held.
 void ReportCounter(CPU& c) {
     uint64_t available = 0;
-    uint8_t* data = host(c.x[2], &available);
+    uint8_t* data = host(c.x[2], &available, 16);
     if (data && available >= 16) record_counter(c.x[0], render::CounterReport{uint32_t(c.x[1]), data});
 }
 
