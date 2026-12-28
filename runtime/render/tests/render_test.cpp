@@ -2327,6 +2327,38 @@ int main() {
         destroy_texture(mip_cleared);
         destroy_texture(clipped_dst);
     }
+    {
+        constexpr TextureId recreated = 0xA003, replaced = 0xA004;
+        const auto desc = target_desc(kRgba8, 8, 8, false);
+        const SetRenderTargets first{{recreated}, 0, {}}, second{{replaced}, 0, {}};
+        create_texture(recreated, desc);
+        create_texture(replaced, desc);
+        driver.begin = std::exchange(vkCmdBeginRendering, watched_pass);
+        const uint32_t passes_before = driver.passes;
+        run({SetScissor{whole()}, first, ClearColor{0, {1, 0, 0, 1}, 0xF},
+             second, ClearColor{0, {1, 0, 0, 1}, 0xF}, SetRenderTargets{}});
+        destroy_texture(recreated);
+        create_texture(recreated, desc);
+        create_texture(replaced, desc);
+        run({first, ClearColor{0, {0, 1, 0, 1}, 0xF}, second, ClearColor{0, {0, 0, 1, 1}, 0xF},
+             first, ClearColor{0, {1, 1, 0, 1}, 0xF}, SetRenderTargets{}});
+        finish();
+        expect(driver.passes == passes_before + 2, "only the newest pending clears survive destruction and replacement");
+        run({second, ClearColor{0, {0, 1, 1, 1}, 0xF}, SetRenderTargets{}});
+        finish();
+        expect(driver.passes == passes_before + 3, "a drained texture can queue a new clear on the next submission");
+        vkCmdBeginRendering = driver.begin;
+        const Rect small{0, 0, 8, 8};
+        run({CopyTexture{recreated, kWindow, 0, 0, small, small},
+             CopyTexture{replaced, kWindow, 0, 0, small, {8, 0, 8, 8}}});
+        present(kWindow);
+        finish();
+        const auto img = display.read_back();
+        expect(is(img, 3, 3, 255, 255, 0) && is(img, 11, 3, 0, 255, 255),
+               "reused deferred clear entries address the current textures");
+        destroy_texture(recreated);
+        destroy_texture(replaced);
+    }
     destroy_texture(kCleared);
     pump();
     finish();

@@ -248,6 +248,7 @@ struct Texture {
     uint64_t made = 0;        // which CreateWork it is of (Replayer::textures_epoch_ then)
     uint64_t copied_from = 0;  // of a feedback copy: the image (GpuImage::serial) it holds the levels of
     uint64_t draws = 0;       // TOAD_RENDER_TRACE: draws into it since it was last presented
+    size_t held_clear_slot = 0;  // index plus one in Replayer's deferred-clear list
     VkDeviceSize arriving = 0;  // its share of Replayer::arriving_, until it is first uploaded
     bool open = false;        // its image is made open (GpuImage::open): it was needed once
     bool target = false;      // its image can be drawn into: the game says so, or did it once (Replayer::use_target)
@@ -277,7 +278,8 @@ enum Stat : uint32_t {
     kWriteBackIndexHits, kPendingWriteScansSkipped, kGuestCopyEntriesSkipped, kGuestCopySlotsClearedDirectly,
     kUniformSetsAfterUnrelatedBind, kUniformPlacesKeptWithNewSupport, kReadHintRangesReused, kTargetLocationsReused,
     kFixedFeedbackLodsUsed, kFeedbackPoolSourcesReused, kSameDrawFeedbackCopiesReused,
-    kCleanCopyMipsSkipped, kJoinBarrierEntriesSkipped, kIndexedMipBarriers, kOverwrittenColorClearsSkipped, kStatCount
+    kCleanCopyMipsSkipped, kJoinBarrierEntriesSkipped, kIndexedMipBarriers, kOverwrittenColorClearsSkipped,
+    kHeldDrainLookupsSkipped, kHeldQueueDuplicatesSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------
@@ -847,7 +849,7 @@ private:
     void clear_all_held();
     void forget_early(Texture& t);
     void forget_read_hints(TextureId id);
-    std::vector<TextureId> held_;
+    std::vector<Texture*> held_;  // texture map nodes stay valid until DestroyWork removes their entries
     // Drawn into, then first read in the middle of another pass, which had to end for that: from then on made readable
     // before a pass on those targets (targets_key()) begins. By pass: a target may be drawn into again before another.
     struct ReadLater {

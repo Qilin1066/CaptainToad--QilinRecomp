@@ -376,6 +376,7 @@ Replayer::~Replayer() {
         t.recovery_read_present = t.recovery_write_present = 0;
         t.recovery_writes.clear();
         t.recovery_copy_slot = Texture::kNoRecoverySlot;
+        t.held_clear_slot = 0;
         // A completed readback can restore the whole image of a single-level target. Pending writes from the lost device
         // were dropped above, so guest memory still holds the last completed copy.
         const bool restore = t.readback_complete && t.desc.levels == 1 && !t.desc.window;
@@ -743,7 +744,8 @@ void Replayer::log_stats(uint64_t presents) {
         "write-back-index-hits", "pending-write-scans-skipped", "guest-copy-entries-skipped", "guest-copy-slots-cleared-directly",
         "uniform-sets-after-unrelated-bind", "uniform-places-kept-with-new-support", "read-hint-ranges-reused", "target-locations-reused",
         "fixed-feedback-lods-used", "feedback-pool-sources-reused", "same-draw-feedback-copies-reused",
-        "clean-copy-mips-skipped", "join-barrier-entries-skipped", "indexed-mip-barriers", "overwritten-color-clears-skipped"};
+        "clean-copy-mips-skipped", "join-barrier-entries-skipped", "indexed-mip-barriers", "overwritten-color-clears-skipped",
+        "held-drain-lookups-skipped", "held-queue-duplicates-skipped"};
     std::string line;
     for (uint32_t k = 0; k < kStatCount; ++k)
         if (stats_[k]) line += " " + std::string(kNames[k]) + "=" + std::to_string(stats_[k]);
@@ -1491,7 +1493,9 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                        }
                        arrived(t);
                        if (t.ahead) --targets_ahead_, destroy_image(t.ahead);
+                       const size_t held_clear_slot = t.held_clear_slot;
                        t = {};
+                       t.held_clear_slot = held_clear_slot;  // the queue still points at this map node
                        t.made = textures_epoch_;
                        t.desc = c.desc;
                        t.format = host_format(c.desc.nvn_format);
@@ -1514,6 +1518,7 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                        ++textures_epoch_;
                        if (d.id == lent_) lent_ = 0;
                        forget_read_hints(d.id);
+                       if (const size_t slot = it->second.held_clear_slot) held_[slot - 1] = nullptr;
                        textures().erase(it);
                        if (auto f = feedback_copies_.find(d.id); f != feedback_copies_.end()) {
                            retire(f->second.gpu);
@@ -2376,7 +2381,8 @@ bool Replayer::hold_clears() {
     for (; deferred; deferred &= deferred - 1) {
         const auto k = std::countr_zero(deferred);
         if (stats_on_) ++stats_[kHeldClearLookupsSkipped];
-        GpuImage::Held& h = pass_textures_[k]->gpu.held;
+        Texture& texture = *pass_textures_[k];
+        GpuImage::Held& h = texture.gpu.held;
         h.extent = pass_extents_[k];
         if (k < 8) {
             h.aspects = VK_IMAGE_ASPECT_COLOR_BIT, h.view = pass_color_[k].imageView, h.value = pass_color_[k].clearValue;
@@ -2394,8 +2400,13 @@ bool Replayer::hold_clears() {
                 h.value.depthStencil.stencil = pass_stencil_.clearValue.depthStencil.stencil;
             }
         }
-        if (stats_on_ && held_.empty() && held_.capacity()) ++stats_[kHeldClearListsReused];
-        held_.push_back(k == 8 ? targets_.depth : targets_.colors[k]);
+        if (!texture.held_clear_slot) {
+            if (stats_on_ && held_.empty() && held_.capacity()) ++stats_[kHeldClearListsReused];
+            held_.push_back(&texture);
+            texture.held_clear_slot = held_.size();
+        } else if (stats_on_) {
+            ++stats_[kHeldQueueDuplicatesSkipped];
+        }
     }
     pass_clears_ = false;
     return true;
@@ -2436,8 +2447,13 @@ void Replayer::clear_held(GpuImage& img) {
 }
 
 void Replayer::clear_all_held() {
-    for (const TextureId id : held_)
-        if (const auto it = textures().find(id); it != textures().end() && it->second.gpu.held.aspects) clear_held(it->second.gpu);
+    for (Texture*& entry : held_) {
+        Texture* const texture = std::exchange(entry, nullptr);
+        if (!texture) continue;
+        if (stats_on_) ++stats_[kHeldDrainLookupsSkipped];
+        texture->held_clear_slot = 0;
+        if (texture->gpu.held.aspects) clear_held(texture->gpu);
+    }
     held_.clear();
 }
 
