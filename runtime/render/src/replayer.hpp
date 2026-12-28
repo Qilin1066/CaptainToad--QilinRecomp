@@ -281,7 +281,8 @@ enum Stat : uint32_t {
     kCleanCopyMipsSkipped, kJoinBarrierEntriesSkipped, kIndexedMipBarriers, kOverwrittenColorClearsSkipped,
     kHeldDrainLookupsSkipped, kHeldQueueDuplicatesSkipped, kHeldUnclearedSlotsSkipped, kHeldEmptyAliasSlotsSkipped,
     kClearFormatLookupsSkipped, kFloatClearColorsCopied, kTileLoadSlotsSkipped, kTileStoreSlotsSkipped,
-    kHiddenLoadSlotsSkipped, kTileColorPlansReused, kTileColorPlansSkipped, kBakedBlendSlotsSkipped, kDynamicAttribSlotsSkipped, kStatCount
+    kHiddenLoadSlotsSkipped, kTileColorPlansReused, kTileColorPlansSkipped, kBakedBlendSlotsSkipped, kDynamicAttribSlotsSkipped,
+    kDynamicVertexCompareSlotsSkipped, kStatCount
 };
 
 // ---- programs and pipelines -------------------------------------------------------------------------------------

@@ -38,8 +38,22 @@ void copy_words(DynamicValues& to_values, const DynamicValues& v) {
     std::memcpy(reinterpret_cast<char*>(&to_values) + from, reinterpret_cast<const char*>(&v) + from, to - from);
 }
 // The values' three parts: Vulkan 1.3's states, those of the pipeline's key, the vertex streams'.
-constexpr size_t kKeyPart = offsetof(DynamicValues, color_count), kVertexPart = offsetof(DynamicValues, attribs),
-                 kEnd = sizeof(DynamicValues);
+constexpr size_t kKeyPart = offsetof(DynamicValues, color_count), kVertexPart = offsetof(DynamicValues, attribs);
+
+bool same_vertex_input(const DynamicValues& current, const DynamicValues& last) {
+    if (current.attrib_slots != last.attrib_slots || current.bindings != last.bindings ||
+        ((current.instanced ^ last.instanced) & current.bindings))
+        return false;
+    for (uint32_t remaining = current.attrib_slots; remaining; remaining &= remaining - 1) {
+        const auto slot = std::countr_zero(remaining);
+        if (differs(current.attribs[slot], last.attribs[slot])) return false;
+    }
+    for (uint32_t remaining = current.bindings; remaining; remaining &= remaining - 1) {
+        const auto binding = std::countr_zero(remaining);
+        if (current.strides[binding] != last.strides[binding]) return false;
+    }
+    return true;
+}
 
 }  // namespace
 
@@ -85,7 +99,8 @@ DepthBiasUnits depth_bias_units(float units, uint32_t guest_bits, bool host_floa
     return out;
 }
 
-uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v, uint64_t key, uint64_t* stencil_merges) {
+uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v, uint64_t key, uint64_t* stencil_merges,
+                              uint64_t* vertex_slots_skipped) {
     const bool all = !valid_;
     const DynamicValues& o = last_;
     uint32_t n = 0;
@@ -158,7 +173,7 @@ uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v, uint6
     const bool same_key = key && key == last_key_;
     last_key_ = key;
     if (!all && same_key) return n;
-    if (all || !same_words<kKeyPart, kVertexPart>(v, o)) {
+    if (pipeline_state_ && (all || !same_words<kKeyPart, kVertexPart>(v, o))) {
         const uint32_t count = std::min(v.color_count, 8u);
         if (caps_.blend && count) {
             std::array<VkBool32, 8> enables{};
@@ -198,23 +213,31 @@ uint32_t DynamicStates::apply(VkCommandBuffer cmd, const DynamicValues& v, uint6
         valid_ = true;
         return n;
     }
-    if (!all && same_words<kVertexPart, kEnd>(v, o)) return n;
+    if (!all) {
+        if (vertex_slots_skipped) *vertex_slots_skipped += 32 + 17 - std::popcount(v.attrib_slots) - std::popcount(v.bindings);
+        if (same_vertex_input(v, o)) return n;
+    }
     std::array<VkVertexInputBindingDescription2EXT, 17> bindings;
     std::array<VkVertexInputAttributeDescription2EXT, 32> attribs;
     uint32_t nb = 0, na = 0;
-    const uint32_t binding_mask = (1u << bindings.size()) - 1;
-    for (uint32_t remaining = v.bindings & binding_mask; remaining; remaining &= remaining - 1) {
+    for (uint32_t remaining = v.bindings; remaining; remaining &= remaining - 1) {
         const uint32_t b = std::countr_zero(remaining);
         const VkVertexInputRate rate = (v.instanced >> b & 1) ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
         bindings[nb++] = {VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT, nullptr, b, v.strides[b], rate, 1};
+        last_.strides[b] = v.strides[b];
     }
     for (uint32_t remaining = v.attrib_slots; remaining; remaining &= remaining - 1) {
         const auto l = static_cast<uint32_t>(std::countr_zero(remaining));
         const DynamicValues::Attrib& a = v.attribs[l];
         attribs[na++] = {VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT, nullptr, l, a.binding, VkFormat(a.format), a.offset};
+        last_.attribs[l] = a;
     }
     vkCmdSetVertexInputEXT(cmd, nb, bindings.data(), na, attribs.data());
-    copy_words<kVertexPart, kEnd>(last_, v);
+    // The masks make cached values in inactive slots immaterial. A newly active slot
+    // changes a mask and is always written before it is compared again.
+    last_.attrib_slots = v.attrib_slots;
+    last_.bindings = v.bindings;
+    last_.instanced = v.instanced;
     valid_ = true;
     return n + 1;
 }

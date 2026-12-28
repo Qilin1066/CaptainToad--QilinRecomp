@@ -461,6 +461,23 @@ struct Offscreen {
         commands.push_back(dyn.apply(cmd, v));  // only the front changed
         v.reference[0] = v.reference[1] = 3;
         commands.push_back(dyn.apply(cmd, v));  // both changed to the same value
+        if (full && dyn.caps().vertex_input) {
+            v.attribs[31].offset = 12;
+            v.strides[15] = 16;
+            v.instanced |= 1u << 15;
+            expect(dyn.apply(cmd, v, 1) == 0, "dynamic delta: inactive attributes, strides and rates leave vertex input alone");
+            v.attribs[1].offset = 0;
+            expect(dyn.apply(cmd, v, 2) == 1, "dynamic delta: changing a live attribute records vertex input");
+            v.strides[0] = 16;
+            expect(dyn.apply(cmd, v, 3) == 1, "dynamic delta: changing a live stride records vertex input");
+            v.instanced |= 1u;
+            expect(dyn.apply(cmd, v, 4) == 1, "dynamic delta: changing a live input rate records vertex input");
+            v.attrib_slots = 1;
+            expect(dyn.apply(cmd, v, 5) == 1, "dynamic delta: removing an attribute records vertex input");
+            v.attrib_slots = 3;
+            expect(dyn.apply(cmd, v, 6) == 1 && dyn.apply(cmd, v, 7) == 0,
+                   "dynamic delta: restoring an attribute refreshes the comparison");
+        }
         vkCmdEndRendering(cmd);
         qilin::host::transition(cmd, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);

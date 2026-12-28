@@ -87,20 +87,25 @@ struct DynamicValues {
 
 class DynamicStates {
 public:
-    explicit DynamicStates(DynamicCaps caps = {}) : caps_(caps) {}
-    void set_caps(DynamicCaps caps) { caps_ = caps, valid_ = false; }
+    explicit DynamicStates(DynamicCaps caps = {}) { set_caps(caps); }
+    void set_caps(DynamicCaps caps) {
+        caps_ = caps;
+        pipeline_state_ = caps.blend || caps.logic || caps.polygon || caps.alpha_to_coverage || caps.clip;
+        valid_ = false;
+    }
     const DynamicCaps& caps() const { return caps_; }
     void invalidate() { valid_ = false; }
     // Records what differs from the last call's values (all of it after invalidate()). Returns the commands recorded.
     // `key`: a number of the caller's for the values from color_count on, never given to others (0: none): the same one
     // again and they aren't compared.
-    uint32_t apply(VkCommandBuffer cmd, const DynamicValues& v, uint64_t key = 0, uint64_t* stencil_merges = nullptr);
+    uint32_t apply(VkCommandBuffer cmd, const DynamicValues& v, uint64_t key = 0, uint64_t* stencil_merges = nullptr,
+                   uint64_t* vertex_slots_skipped = nullptr);
     uint32_t commands() const { return caps_.commands(); }  // a full, unmerged set
     static constexpr uint32_t kCommands = 24;               // maximum Vulkan 1.3 commands for a full set
 
 private:
     DynamicCaps caps_;
-    bool valid_ = false;
+    bool valid_ = false, pipeline_state_ = false;
     uint64_t last_key_ = 0;
     DynamicValues last_{};
 };

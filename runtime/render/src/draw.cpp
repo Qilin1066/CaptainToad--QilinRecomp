@@ -2563,7 +2563,8 @@ const char* Replayer::draw_body(uint32_t nvn_topology, uint32_t count, uint32_t 
     const uint32_t largest_index = !indices || index_type >= 2 ? UINT32_MAX : index_type == 1 ? 0xFFFFu : 0xFFu;
     const bool restart = draw_.restart.enable && is_strip(vt) && draw_.restart.index <= largest_index;
     dv.restart = restart;
-    const uint32_t recorded = dyn_.apply(cmd, dv, found->id, stats_on_ ? &stats_[kStencilCommandsMerged] : nullptr);
+    const uint32_t recorded = dyn_.apply(cmd, dv, found->id, stats_on_ ? &stats_[kStencilCommandsMerged] : nullptr,
+                                        stats_on_ ? &stats_[kDynamicVertexCompareSlotsSkipped] : nullptr);
     store_->count_dynamic(recorded, dyn_.commands() - recorded);
 
     bind_draw_vertices(streams, dummy, indices ? 0 : uint64_t(first) + count, first_instance, instances);
