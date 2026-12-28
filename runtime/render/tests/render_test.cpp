@@ -1206,6 +1206,38 @@ int main() {
         idle_waiter.join();
     }
 
+    // Reattach before either waiter can reacquire the mailbox lock. The two
+    // presents stay queued, so completing work cannot release these waiters.
+    {
+        auto& inbox = nx::render::detail::inbox();
+        set_frames_ahead(1);
+        const uint64_t target = fence() + 2;
+        std::atomic<bool> present_returned{false}, finish_returned{false};
+        std::thread presenter([&] { present(kWindow); present(kWindow); present_returned = true; });
+        const auto wait_until = [](auto ready) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!ready() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+            return ready();
+        };
+        expect(wait_until([&] { return fence() >= target; }) && !present_returned,
+               "reattach: a present is waiting on the old renderer");
+        std::thread finisher([&] { finish_to(target); finish_returned = true; });
+        expect(wait_until([&] { const std::lock_guard lock(inbox.mutex); return inbox.held(); }),
+               "reattach: a fence is waiting on the old renderer");
+        {
+            const std::lock_guard lock(inbox.mutex);
+            inbox.disconnect();
+            inbox.attached = true;
+            expect(!inbox.held() && inbox.pending_work() == 2, "reattach: the new renderer keeps the work without the old fence target");
+        }
+        expect(wait_until([&] { return present_returned && finish_returned; }),
+               "reattach: old present and fence waiters return even if the renderer is already attached again");
+        set_frames_ahead(2);
+        presenter.join();
+        finish();
+        finisher.join();
+    }
+
     // 6. A picture shown at the game's flip: pump_wait comes back before it (the main loop reads the controls meanwhile),
     //    the work after it waits its turn, pump() and finish() bring all of it to its end, and one given up lets the game go.
     {

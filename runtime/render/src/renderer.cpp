@@ -112,6 +112,15 @@ void Inbox::requeue(std::span<Work> items) {
     }
 }
 
+void Inbox::disconnect() {
+    attached = false;
+    ++attachment_epoch;
+    wait_targets.clear();
+    // Work already replayed is as done as it gets. Unreplayed work keeps its tickets.
+    completed = std::max(completed, queued - pending_work());
+    done.notify_all();
+}
+
 void post(Work w) {
     Inbox& in = inbox();
     std::lock_guard lock(in.mutex);
@@ -3260,10 +3269,11 @@ void present(TextureId texture, uint64_t flip, Rect crop) {
     std::unique_lock lock(in.mutex);
     in.enqueue(PresentWork{texture, game, flip, crop});
     const uint64_t mine = ++in.presents_posted;
+    const uint64_t attachment = in.attachment_epoch;
     const uint32_t ahead = in.frames_ahead;
     if (std::this_thread::get_id() == in.main_thread) return;
     const auto ready = [&] {
-        return !in.attached || in.presents_replayed >= mine ||
+        return !in.attached || in.attachment_epoch != attachment || in.presents_replayed >= mine ||
                mine - in.presents_replayed <= std::max(ahead, in.frames_ahead);
     };
     if (ready()) return;
@@ -3329,10 +3339,12 @@ void finish_to(uint64_t point) {
     if (in.completed >= target) return;
     const uint64_t t0 = steady_ns();
     const qilin::rt::Waiting waiting(qilin::rt::WaitFor::gpu);
+    const uint64_t attachment = in.attachment_epoch;
     in.wait_targets.insert(std::ranges::lower_bound(in.wait_targets, target), target);
     in.work_ready.notify_one();
-    in.done.wait(lock, [&] { return in.completed >= target || !in.attached; });
-    in.wait_targets.erase(std::ranges::lower_bound(in.wait_targets, target));
+    in.done.wait(lock, [&] { return in.completed >= target || in.attachment_epoch != attachment; });
+    if (in.attachment_epoch == attachment)
+        in.wait_targets.erase(std::ranges::lower_bound(in.wait_targets, target));
     in.sync_ns.fetch_add(steady_ns() - t0, std::memory_order_relaxed);
 }
 
@@ -3426,12 +3438,8 @@ void detach(bool lost) {
     delete g_replayer;
     g_replayer = nullptr;
     Inbox& in = inbox();
-    {
-        std::lock_guard lock(in.mutex);
-        in.attached = false;
-        in.completed = std::max(in.completed, in.queued - in.pending_work());  // what was replayed is as done as it gets
-    }
-    in.done.notify_all();
+    std::lock_guard lock(in.mutex);
+    in.disconnect();
 }
 
 void release_unused() {

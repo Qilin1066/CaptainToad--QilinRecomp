@@ -141,6 +141,7 @@ struct Inbox {
     void enqueue(Work&& item);
     uint64_t take(std::vector<Work>& batch, uint64_t through);  // last ticket moved, or zero
     void requeue(std::span<Work> items);  // keep existing tickets, ahead of newer posts
+    void disconnect();  // end the attachment and release its waiters
     size_t pending_work() const { return work_.size() - work_head_; }
     uint64_t queued = 0;     // work items handed over so far (each item's number is its place in this count)
     uint64_t completed = 0;  // the items up to this one are replayed and done on the GPU
@@ -152,6 +153,7 @@ struct Inbox {
     }
     bool has_ready_work() const { return pending_work() && queued - pending_work() < next_wait(); }
     bool attached = false;
+    uint64_t attachment_epoch = 0;
     std::thread::id main_thread;
     std::atomic<uint64_t> presents{0};  // shown
     uint64_t presents_posted = 0;       // present() calls
