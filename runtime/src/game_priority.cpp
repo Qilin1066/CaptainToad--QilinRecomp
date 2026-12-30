@@ -88,9 +88,13 @@ std::optional<int> nice_of_this_thread() noexcept {
     return now;
 }
 
-// What threads had before any was raised: the first call comes ahead of the first put().
+// What threads had before any was raised: the first call comes ahead of the first put(). (SDL starts Android's game thread
+// at -4 itself: then what an ordinary thread has.)
 int own_nice() noexcept {
-    static const int nice = nice_of_this_thread().value_or(0);
+    static const int nice = [] {
+        const int now = nice_of_this_thread().value_or(0);
+        return now > kNice ? now : 0;
+    }();
     return nice;
 }
 
@@ -98,11 +102,11 @@ int own_nice() noexcept {
 // back to what the game started with.
 void note_inherited(Thread& t) noexcept {
     const int own = own_nice();
-    if (own > kNice && nice_of_this_thread() == kNice) t.previous = own;
+    if (nice_of_this_thread() == kNice) t.previous = own;
 }
 void lower_inherited() noexcept {
     const int own = own_nice();
-    if (own > kNice && nice_of_this_thread() == kNice) setpriority(PRIO_PROCESS, this_thread(), own);
+    if (nice_of_this_thread() == kNice) setpriority(PRIO_PROCESS, this_thread(), own);
 }
 #endif
 

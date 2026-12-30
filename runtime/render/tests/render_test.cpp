@@ -3969,7 +3969,7 @@ int main() {
     // A guest-written texture remains uploadable, and the pass owes no readback.
     attach(display);
     {
-        constexpr TextureId read_only_target = 0xA865;
+        constexpr TextureId read_only_target = 0xA865, kWrittenInPass = 0xA868;
         std::array<uint8_t, 8 * 8 * 4> guest_color{};
         for (size_t i = 0; i < guest_color.size(); i += 4) guest_color[i + 1] = guest_color[i + 3] = 255;
         TextureDesc cpu_target = target_desc(kRgba8, 8, 8, false);
@@ -4002,6 +4002,21 @@ int main() {
         present(kWindow);
         finish();
         expect(is(display.read_back(), 3, 3, 0, 0, 255), "guest writes still upload after a masked-off attachment draw");
+        // Written by the game while a pass on it is open that has drawn nothing into it: under what the pass draws next.
+        create_texture(kWrittenInPass, cpu_target);
+        run({SetRenderTargets{{kWrittenInPass}, 0, {}}, SetScissor{whole()}, SetChannelMasks{0}, Draw{7, 24, 4, 0, 1},
+             SetChannelMasks{0xFFFFFFFF}});
+        texture_written(kWrittenInPass);
+        run({SetScissor{{0, 0, 4, 8}}, ClearColor{0, {1, 0, 0, 1}, 0xF}, SetScissor{whole()},
+             CopyTexture{kWrittenInPass, kWindow, 0, 0, {0, 0, 8, 8}, {0, 0, 8, 8}}});
+        present(kWindow);
+        finish();
+        {
+            const auto img = display.read_back();
+            expect(is(img, 1, 3, 255, 0, 0) && is(img, 6, 3, 0, 0, 255),
+                   "guest texels written during an open pass go under what it draws");
+        }
+        destroy_texture(kWrittenInPass);
         destroy_texture(read_only_target);
         destroy_texture(kWindow);
         destroy_program(kFlat);
