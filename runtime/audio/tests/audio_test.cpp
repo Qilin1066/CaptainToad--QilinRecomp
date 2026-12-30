@@ -958,8 +958,8 @@ void test_circular_sink() {
         f.frame();
         f.update();
         CHECK(ReadCircularBufferSink(&cs, got.data(), got.size() * 2) == 960, "one complete frame across the wrap");
-        CHECK(std::all_of(got.begin(), got.begin() + 240, [](int16_t v) { return v == 3000; }) &&
-              std::all_of(got.begin() + 240, got.begin() + 480, [](int16_t v) { return v == -3000; }),
+        CHECK(std::all_of(got.begin(), got.begin() + 240, [](int16_t sample) { return sample == 3000; }) &&
+              std::all_of(got.begin() + 240, got.begin() + 480, [](int16_t sample) { return sample == -3000; }),
               "circular samples retain their channel order across the wrap");
     }
     CHECK(ring.back() == 0x7f, "the spare byte in an odd-sized ring is untouched");

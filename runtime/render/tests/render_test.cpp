@@ -1383,8 +1383,8 @@ int main() {
         std::atomic<bool> present_returned{false}, finish_returned{false};
         std::thread presenter([&] { present(kWindow); present(kWindow); present_returned = true; });
         const auto wait_until = [](auto ready) {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-            while (!ready() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!ready() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
             return ready();
         };
         expect(wait_until([&] { return fence() >= target; }) && !present_returned,
@@ -3292,8 +3292,8 @@ int main() {
                "kept: uniforms of an odd size are on the card");
         // Leave the earlier frame's shader write pending until the draw actually needs it.
         const auto fence_status = std::exchange(vkGetFenceStatus, hold_recovery_fence);
-        const auto swap_and_present = [&](uint8_t* address) {
-            run({BindProgram{kSwap}, BindStorageBuffer{nx::gpu::Stage::compute, 0, address, sizeof red_tint}, Dispatch{1, 1, 1}});
+        const auto swap_and_present = [&](uint8_t* memory) {
+            run({BindProgram{kSwap}, BindStorageBuffer{nx::gpu::Stage::compute, 0, memory, sizeof red_tint}, Dispatch{1, 1, 1}});
             present(kWindow);
         };
         alignas(16) float unrelated[] = {1, 0, 0, 1};
