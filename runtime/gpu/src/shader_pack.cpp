@@ -232,6 +232,54 @@ struct Loaded {
     ShaderInfo info;
 };
 
+// An image the code works on with atomics is written, whatever the translator's flag says: kImageStore for it. Looked for
+// once, where the code is at hand (keep() notes what was found). Where the code can't be followed, for every image.
+void mark_atomic_images(std::span<const uint32_t> spirv, std::vector<TextureBinding>& images) {
+    const auto stored = [](const TextureBinding& t) { return (t.flags & kImageStore) != 0; };
+    if (std::ranges::all_of(images, stored)) return;
+    constexpr uint32_t kImageTexelPointer = 60, kAccessChain = 65, kInBoundsAccessChain = 66, kDecorate = 71, kCopyObject = 83,
+                       kBinding = 33, kDescriptorSet = 34;
+    struct Place {
+        uint32_t set = UINT32_MAX, binding = UINT32_MAX;
+    };
+    std::unordered_map<uint32_t, Place> places;   // variable -> where it is bound
+    std::unordered_map<uint32_t, uint32_t> base;  // pointer -> what it points into
+    std::vector<uint32_t> touched;
+    bool followed = true;
+    for (size_t at = 5; at < spirv.size();) {
+        const uint32_t count = spirv[at] >> 16, op = spirv[at] & 0xFFFF;
+        if (!count || count > spirv.size() - at) {
+            followed = false;
+            break;
+        }
+        const uint32_t* const i = spirv.data() + at;
+        if (op == kDecorate && count == 4) {
+            if (i[2] == kBinding) places[i[1]].binding = i[3];
+            else if (i[2] == kDescriptorSet) places[i[1]].set = i[3];
+        } else if ((op == kAccessChain || op == kInBoundsAccessChain || op == kCopyObject) && count >= 4) {
+            base[i[2]] = i[3];
+        } else if (op == kImageTexelPointer && count >= 4) {
+            touched.push_back(i[3]);
+        }
+        at += count;
+    }
+    for (uint32_t id : touched) {
+        for (int steps = 0; steps < 16; ++steps) {
+            const auto from = base.find(id);
+            if (from == base.end()) break;
+            id = from->second;
+        }
+        const auto place = places.find(id);
+        const auto image = place == places.end() ? images.end() : std::ranges::find_if(images, [&](const TextureBinding& t) {
+            return t.set == place->second.set && t.binding == place->second.binding;
+        });
+        if (image == images.end()) followed = false;
+        else image->flags |= kImageStore;
+    }
+    if (!followed)
+        for (TextureBinding& t : images) t.flags |= kImageStore;
+}
+
 // A record's words into a ShaderInfo whose spans point into `out`, and its SPIR-V into the words. `total`: the words the
 // record has; `words` may end where its SPIR-V begins.
 bool parse_record(std::span<const uint32_t> words, size_t total, Loaded& out) {
@@ -300,6 +348,7 @@ bool parse_record(std::span<const uint32_t> words, size_t total, Loaded& out) {
     const bool with_code = words.size() == need;
     if (with_code && p[0] != kSpirvMagic) return false;
     const size_t spirv_at = size_t(p - w);
+    if (with_code) mark_atomic_images(words.subspan(spirv_at), out.images);
     i.uniform_buffers = out.uniforms;
     i.storage_buffers = out.storage;
     i.textures = out.textures;
@@ -311,8 +360,9 @@ bool parse_record(std::span<const uint32_t> words, size_t total, Loaded& out) {
 }  // namespace
 
 // What keep() writes: kKeptMagic, the pack's identity (32 bytes), u32 records, u32 words; for each record, in the index's
-// order, { u64 hash low, high, u32 words before its SPIR-V (0: a malformed record), u32 0 }; those words; SHA-256 of it all.
-constexpr char kKeptMagic[8] = {'T', 'O', 'A', 'D', 'K', 'P', 'T', '1'};
+// order, { u64 hash low, high, u32 words before its SPIR-V (0: a malformed record), u32 0 }; those words, the images' flags
+// as mark_atomic_images left them (not in version 1); SHA-256 of it all.
+constexpr char kKeptMagic[8] = {'T', 'O', 'A', 'D', 'K', 'P', 'T', '2'};
 constexpr size_t kKeptHead = 8 + 32 + 8, kKeptEntry = 24;
 struct KeptEntry {
     uint64_t lo = 0, hi = 0;
@@ -642,6 +692,9 @@ bool ShaderPack::keep() const try {
             else before = uint32_t(state_->index[k].bytes / sizeof(uint32_t) - i.spirv.size()), words_at = i.spirv.data() - before;
             const auto* const from = reinterpret_cast<const uint8_t*>(words_at);
             out.insert(out.end(), from, from + before * sizeof(uint32_t));
+            // (The images are the last of those words, eight each, the flags last.)
+            for (size_t n = i.images.size(), at = out.size(); n--; at -= 8 * sizeof(uint32_t))
+                std::memcpy(out.data() + at - sizeof(uint32_t), &i.images[n].flags, sizeof(uint32_t));
         }
         uint8_t* const e = out.data() + kKeptHead + k * kKeptEntry;
         std::memcpy(e, hash, sizeof hash), std::memcpy(e + 16, &before, 4);

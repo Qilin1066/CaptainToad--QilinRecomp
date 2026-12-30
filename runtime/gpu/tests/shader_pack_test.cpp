@@ -73,6 +73,73 @@ std::vector<uint8_t> pack(const std::map<ShaderKey, std::vector<uint32_t>>& reco
     return out;
 }
 
+// A compute program with four images at bindings 0..3, all without the translator's store flag but the last: an atomic on
+// the first, one on the second through an access chain (an array), a plain load's image and a stored one.
+std::vector<uint32_t> atomic_record(bool followed) {
+    const uint32_t first = binding_slot(Stage::compute) * kImageBindingsPerStage;
+    std::vector<uint32_t> spv = {0x07230203, 0x10500, 0, 40, 0};
+    const auto op = [&](uint32_t code, std::initializer_list<uint32_t> operands) {
+        spv.push_back(uint32_t(operands.size() + 1) << 16 | code);
+        spv.insert(spv.end(), operands);
+    };
+    for (uint32_t k = 0; k < 4; ++k) {
+        op(71, {10 + k, 34, kImageSet});              // OpDecorate DescriptorSet
+        if (k || followed) op(71, {10 + k, 33, first + k});  // OpDecorate Binding
+    }
+    op(60, {1, 20, 10, 30, 31});  // OpImageTexelPointer
+    op(65, {2, 21, 11, 32});      // OpAccessChain
+    op(60, {1, 22, 21, 30, 31});
+    std::vector<uint32_t> w(21);
+    w[0] = uint32_t(Stage::compute);
+    w[2] = w[3] = w[4] = 1;
+    w[19] = 4, w[20] = uint32_t(spv.size());
+    for (uint32_t k = 0; k < 4; ++k)
+        w.insert(w.end(), {kImageSet, first + k, kSampler2D, 0, 2, 8 + k, k == 1 ? 2u : 1u, k == 3 ? kImageStore : 1u << 11});
+    w.insert(w.end(), spv.begin(), spv.end());
+    return w;
+}
+
+void test_atomic_images() {
+    const ShaderKey known{1}, unknown{2};
+    const auto bytes = pack({{known, atomic_record(true)}, {unknown, atomic_record(false)}});
+    const auto right = [&](const ShaderPack& p) {
+        const auto a = p.find(known), b = p.find(unknown);
+        CHECK(a && b);
+        if (!a || !b) return;
+        const auto images = (*a)->images;
+        CHECK(images.size() == 4 && (images[0].flags & kImageStore) && (images[1].flags & kImageStore));
+        CHECK(images[2].flags == 1u << 11 && images[3].flags == kImageStore);  // (only read: still so)
+        CHECK(images[0].flags == (kImageStore | 1u << 11));
+        for (const auto& image : (*b)->images) CHECK(image.flags & kImageStore);  // (which one it is can't be told: all)
+    };
+    const auto whole = ShaderPack::from_bytes(bytes);
+    CHECK(whole.has_value());
+    if (whole) right(*whole);
+    // The next start doesn't read the code: it has to be told.
+    const auto directory = std::filesystem::temp_directory_path() / ("toad-atomic-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    CHECK(std::filesystem::create_directory(directory));
+    const auto path = directory / "shaders.pack", kept = directory / "kept";
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    {
+        const auto first = ShaderPack::open(path, kept, [](const ShaderInfo& i) { i.kept_hash.set(1, 1); });
+        CHECK(first.has_value());
+        if (first) {
+            right(*first);
+            CHECK(first->keep());
+        }
+        const auto second = ShaderPack::open(path, kept);
+        CHECK(second && second->from_kept());
+        if (second) {
+            right(*second);
+            CHECK((*second->find(known))->late);
+        }
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(kept);
+    std::filesystem::remove(directory);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -101,6 +168,8 @@ int main(int argc, char** argv) {
         b.back() = 2;
         CHECK(sha256(a) != sha256(b));
     }
+
+    test_atomic_images();
 
     // A code block and its control section: the key is SHA-256 of the code block, cut to 16 bytes.
     std::vector<uint8_t> code(0x200);
