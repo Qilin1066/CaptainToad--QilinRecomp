@@ -123,6 +123,7 @@ final class SaveArchive {
                     Path own = data.resolve(name).getParent().getParent(), queued = own.resolve("save-import");
                     clear(queued);
                     clear(own.resolve("save-import.previous"));
+                    Files.deleteIfExists(own.resolve("save-import.done"));
                     Files.createDirectories(queued);
                     move(staging.resolve(name), queued.resolve(SAVE));
                     save = true;

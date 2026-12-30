@@ -10,7 +10,8 @@ from pathlib import Path
 
 SAVE_ROOTS = frozenset({
     "save", "save.new", "save.old", "save.tmp", "save.work", "save.work.previous",
-    "save-import", "save-import.previous", "save-import.incoming", "save-import.txt", "captaintoad.ini",
+    "save-import", "save-import.previous", "save-import.incoming", "save-import.done", "save-import.txt",
+    "captaintoad.ini",
 })
 
 

@@ -15,6 +15,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - The common PNG texture formats use the shared decoder, and PNG files work in long Windows paths.
 - After a graphics driver update or crash while you play, the game waits until the card can be used again instead of ending with an error, and its window can be closed meanwhile.
 - After such a crash, pictures the game had drawn earlier and still shows can come back instead of staying black.
+- A save you imported is no longer put in place a second time, over what you played since, when its waiting copy couldn't be removed.
 
 ## [0.6.1] - 2026-12-27
 

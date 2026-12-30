@@ -387,6 +387,16 @@ fs::path asked_file(const fs::path& data) { return data / "save-import.txt"; }
 
 fs::path incoming_staged_folder(const fs::path& data) { return data / "save-import.incoming"; }
 
+// The queued save that is in place already though its folder couldn't be removed: another start would put it over
+// everything played since.
+fs::path imported_file(const fs::path& data) { return data / "save-import.done"; }
+
+std::string save_mark(const fs::path& folder) {
+    std::string bytes;
+    if (!qilin::rt::read_file(folder / kSaveFile, bytes, kSaveReadLimit)) return {};
+    return std::to_string(bytes.size()) + " " + std::to_string(crc32(bytes.data(), bytes.size()));
+}
+
 }  // namespace
 
 // ---- public ----------------------------------------------------------------------------------------------------
@@ -917,6 +927,7 @@ static Result enqueue_prepared_save(const fs::path& data, const fs::path& incomi
         return r;
     }
     fs::remove_all(previous, ec);
+    fs::remove(imported_file(data), ec);  // (chosen anew: it counts, whichever it is)
     r.ok = true;
     r.message = "the save from " + std::string(label) + " takes the place of this one at the next start";
     return r;
@@ -1038,7 +1049,14 @@ Result at_startup(const fs::path& data, const Environment& env, const Chooser& c
         std::string ignored;
         detail::remove_folder(incoming_staged_folder(data), ignored);
     }
-    const auto pending = inspect_import_queue(data);
+    auto pending = inspect_import_queue(data);
+    if (std::string done; pending.state == ImportQueue::ready && qilin::rt::read_file(imported_file(data), done, 64) &&
+                          !done.empty() && done == save_mark(pending.selected)) {
+        std::string error;
+        if (cancel_staged(data, error)) fs::remove(imported_file(data), ec);
+        else std::fprintf(stderr, "save: the import already in place still can't be cleared: %s\n", error.c_str());
+        pending = {};
+    }
     if (pending.state == ImportQueue::incomplete) {
         const std::string incomplete = "The queued import is incomplete. Open Settings > Console to clear it or choose a new save.";
         if (auto restored = restore_damaged(data)) {  // (told of first; the queue is still there at the next start)
@@ -1058,10 +1076,14 @@ Result at_startup(const fs::path& data, const Environment& env, const Chooser& c
         staged.valid = true;  // (ready: it was read and is whole)
         staged.modified = fs::last_write_time(staged.folder / kSaveFile, ec);
         if (ec) staged.modified = {};
+        const std::string mark = save_mark(staged.folder);
         r = import_save(staged, data);
         if (!r.ok) tell(Trouble::not_imported);
         std::string cleanup_error;
-        if (r.ok && !cancel_staged(data, cleanup_error)) r.message += "; couldn't clear the import queue: " + cleanup_error;
+        if (r.ok && !cancel_staged(data, cleanup_error)) {
+            r.message += "; couldn't clear the import queue: " + cleanup_error;
+            if (!qilin::rt::write_file_atomically(imported_file(data), mark, &ec)) r.message += "; couldn't note it as done: " + ec.message();
+        }
         return r;
     }
     if (auto restored = restore_damaged(data)) return *restored;

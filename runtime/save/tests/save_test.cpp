@@ -606,6 +606,23 @@ void test_selected_file(const fs::path& root) {
               read(import.backup / kSaveFile) == game_data(4) && read(picked) == game_data(5),
           "startup installs the queued file and retains the active save backup and selected source");
     check(import.message.find("damaged") == std::string::npos, "and doesn't call it damaged");
+    {
+        // Its folder couldn't be removed after the import: as that start leaves it, with some play since.
+        const fs::path stuck = root / "stuck";
+        const auto bytes = game_data(6);
+        const std::string mark = std::to_string(bytes.size()) + " " + std::to_string(crc32(bytes.data(), bytes.size()));
+        write(save_folder(stuck) / kSaveFile, game_data(8));
+        write(stuck / "save-import" / kSaveFile, bytes);
+        write_text(stuck / "save-import.done", mark);
+        check(at_startup(stuck, Environment{}, {}).ok && read(save_folder(stuck) / kSaveFile) == game_data(8) &&
+                  !import_staged(stuck) && !fs::exists(stuck / "save-import.done"),
+              "an import that is in place already isn't put over what was played since");
+        write_text(stuck / "save-import.done", mark);
+        write(root / "again.bin", bytes);
+        check(stage_save_file(root / "again.bin", stuck).ok && at_startup(stuck, Environment{}, {}).ok &&
+                  read(save_folder(stuck) / kSaveFile) == bytes,
+              "the same save chosen again is imported again");
+    }
     const auto selected = game_data(9);
     const std::string_view view(reinterpret_cast<const char*>(selected.data()), selected.size());
     check(stage_save_contents(view, "document provider", data).ok && read(queued) == selected,
