@@ -249,6 +249,7 @@ bool CompileQueue::enqueue(std::function<void()> job, Priority priority) {
 
 void CompileQueue::work() {
     bool raised = false;
+    qilin::rt::lower_game_thread();  // (Linux gives a thread the priority of the one that begins it)
     for (;;) {
         std::function<void()> job;
         bool urgent;
@@ -855,8 +856,8 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
     } else {
         bool created = false;
         e = entry(t, key, created);
-        hot_.emplace(key, e);
         record(t, &key);
+        hot_.emplace(key, e);
     }
     if (known) *known = e;
     bool ready = e->state.load(std::memory_order_acquire) == 2;
@@ -918,7 +919,7 @@ VkPipeline PipelineStore::graphics(const ProgramTemplate& t, const PipelineKey& 
         }
     }
     // Its fragment shader by a worker while the rest is compiled here: one after the other they add up in the frame.
-    if (library_ && e->state.load(std::memory_order_acquire) == 0 && fragment_part_needed(t, key))
+    if (library_ && !t.in_place && e->state.load(std::memory_order_acquire) == 0 && fragment_part_needed(t, key))
         queue_->push([this, &program = *e->program, &k = e->key] { library_part(2, program, k); }, CompileQueue::Priority::now);
     if (on_missing_) on_missing_();  // (others the frame will want are built beside it)
     const auto t0 = Clock::now();

@@ -104,6 +104,16 @@ int main() {
         expect(level(late_sound.id) == ahead, "the sound's begun later goes ahead");
         put_game_first(true);
         expect(level(late.id) == ahead, "and comes ahead when it changes");
+        // (On Linux one begun by a thread that is ahead is ahead already.)
+        Worker heir([] { raise_game_thread(); });
+        Worker lowered([] { lower_game_thread(); });
+        expect(level(heir.id) == ahead && level(lowered.id) == plain, "one begun by a thread ahead can be lowered at once");
+        rest_game_threads(true);
+        expect(level(heir.id) == plain, "one begun by a thread ahead rests too");
+        Worker resting([] { raise_game_thread(); });
+        expect(level(resting.id) == plain, "one begun during a rest rests");
+        rest_game_threads(false);
+        expect(level(heir.id) == ahead && level(resting.id) == ahead, "and both come back");
     }
     lower_game_thread();
     expect(level(self()) == plain, "given back");

@@ -2329,6 +2329,13 @@ DrawKeyResult& Replayer::drawn_state(Program& p, VkPrimitiveTopology vt, bool mi
     desc.late_tests = late;
     const TargetFormats targets{pass_formats_, pass_format_slots_, pass_samples_};
     auto* const found = &p.drawn.insert(cache_key, stats_on_ ? &stats_[kDrawStateEvictions] : nullptr);
+    // Without memory for the rest, no half-made state is found by the next draw.
+    struct Unfinished {
+        DrawStateCache* cache;
+        ~Unfinished() {
+            if (cache) cache->clear();
+        }
+    } unfinished{&p.drawn};
     found->id = ++draw_ids_;
     const nx::gpu::ShaderInfo *const vs = p.stage(Stage::vertex), *const fs = p.stage(Stage::fragment);
     const uint32_t vertex_inputs = vs ? vs->input_mask : 0;
@@ -2360,6 +2367,7 @@ DrawKeyResult& Replayer::drawn_state(Program& p, VkPrimitiveTopology vt, bool mi
         if (!caps.blend) stats_[kBakedBlendSlotsSkipped] += std::bit_width(targets.slots & 0xFFu);
         stats_[kDynamicAttribSlotsSkipped] += 32 - (caps.vertex_input ? std::popcount(vertex_inputs) : 0);
     }
+    unfinished.cache = nullptr;
     return *found;
 }
 

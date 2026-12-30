@@ -617,7 +617,7 @@ void flush_pool_textures(uint64_t pool, uint64_t off, uint64_t size, uint64_t ex
         const auto* list = find_list();
         if (!list) return;
         if (!list->indexed && list->entries.size() >= PoolTextures::kIndexAt &&
-            list->unindexed_flushes.fetch_add(1, std::memory_order_relaxed) == PoolTextures::kScansBeforeIndex) {
+            list->unindexed_flushes.fetch_add(1, std::memory_order_relaxed) >= PoolTextures::kScansBeforeIndex) {
             lk.unlock();
             {
                 const std::unique_lock write_lock(objects_lock());
@@ -755,7 +755,8 @@ void BufferInitialize(CPU& c) {  // NVNboolean (NVNbuffer*, const NVNbufferBuild
         if (const uint64_t cpu = cpu_mapping(*p)) b.memory = cpu + b.offset;
     }
     const std::lock_guard lk(g_buffers.lock);
-    retire_buffer(guest);
+    // Whatever buffer the struct held stays: the game may have copied it by value from this temporary, or the words may be
+    // an old copy's on the stack. Only a finalize ends one.
     BufferSlot* place;
     if (g_buffers.free.empty()) {
         place = &g_buffers.all.emplace_back();
@@ -780,9 +781,7 @@ void BufferInitialize(CPU& c) {  // NVNboolean (NVNbuffer*, const NVNbufferBuild
 }  // namespace
 
 void forget_buffer(uint64_t guest) {
-    if (!buffer_slot(guest)) return;
-    const std::lock_guard lk(g_buffers.lock);
-    retire_buffer(guest);
+    if (buffer_slot(guest)) st<uint64_t>(guest, 0);
 }
 
 BufferCounts buffer_counts() {
@@ -792,7 +791,11 @@ BufferCounts buffer_counts() {
 
 namespace {
 
-void BufferFinalize(CPU& c) { forget_buffer(c.x[0]); }
+void BufferFinalize(CPU& c) {
+    if (!buffer_slot(c.x[0])) return;
+    const std::lock_guard lk(g_buffers.lock);
+    retire_buffer(c.x[0]);
+}
 
 template <uint64_t Buffer::* Field>
 void buffer_get(CPU& c) {
@@ -1012,6 +1015,10 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
     Texture t;
     t.layout = texture_layout(c, builder);
     if (!t.layout.size) {
+        static std::atomic<unsigned> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 8)
+            log("nvn: texture refused, no layout for it: %u x %u x %u, format %x, target %x, levels %u, samples %u", t.layout.width,
+                t.layout.height, t.layout.depth, t.layout.format, t.layout.target, t.layout.levels, t.layout.samples);
         c.x[0] = 0;
         return;
     }

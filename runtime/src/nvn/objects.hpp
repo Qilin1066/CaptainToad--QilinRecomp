@@ -142,7 +142,7 @@ struct BufferCounts {
     size_t used = 0, places = 0;
 };
 BufferCounts buffer_counts();
-// Another object is made where a buffer's struct may have been left: that buffer is gone.
+// Another object is made where a buffer's struct may have been left: no buffer is found there any more (copies stay).
 void forget_buffer(uint64_t guest);
 uint64_t object_id(uint64_t guest);
 // A memory pool is gone: the command lists recorded into its memory go too (nvn_queue.cpp).

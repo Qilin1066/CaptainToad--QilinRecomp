@@ -492,13 +492,19 @@ void test_buffer_slot_lifetime() {
     Opaque previous = next;
     builder.offset = 128;
     check(call("nvnBufferInitialize", {at(next), at(builder)}) == 1 &&
-              nx::nvn::buffer_counts().used == start.used + 1 && call("nvnBufferGetSize", {at(previous)}) == 0,
-          "buffer slots: reinitializing the handle retires exactly its previous lifetime");
+              call("nvnBufferGetSize", {at(previous)}) == 32 && call("nvnBufferGetAddress", {at(previous)}) == pool.gpu() + 64 &&
+              call("nvnBufferGetAddress", {at(next)}) == pool.gpu() + 128,
+          "buffer slots: making another in the same struct leaves the copy of the one before alone");
+    Opaque temporary = previous;
+    call("nvnCommandBufferInitialize", {at(temporary), 0});
+    check(call("nvnBufferGetSize", {at(temporary)}) == 0 && call("nvnBufferGetSize", {at(previous)}) == 32,
+          "buffer slots: another object over one copy leaves the others alone");
     builder.offset = pool.size;
     check(call("nvnBufferInitialize", {at(next), at(builder)}) == 0 &&
               call("nvnBufferGetAddress", {at(next)}) == pool.gpu() + 128,
           "buffer slots: a failed replacement preserves the current handle");
     call("nvnBufferFinalize", {at(next)});
+    call("nvnBufferFinalize", {at(previous)});
     check(nx::nvn::buffer_counts().used == start.used, "buffer slots: every lifetime is released exactly once");
     call("nvnMemoryPoolFinalize", {at(pool.object)});
 }

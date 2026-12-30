@@ -62,6 +62,10 @@ void put(Thread& t, bool ahead) noexcept {
     }
     CloseHandle(thread);
 }
+
+// (A thread of Windows' starts at the normal priority, whoever begins it.)
+void note_inherited(Thread&) noexcept {}
+void lower_inherited() noexcept {}
 #else
 // (Android lets an app do it; elsewhere it takes a limit the system's owner set. -4 is Android's for what is shown; the
 // sound's threads ask for more.)
@@ -75,6 +79,30 @@ void put(Thread& t, bool ahead) noexcept {
     if (now != kNice) t.previous.reset();
     if (ahead && now > kNice && setpriority(PRIO_PROCESS, t.id, kNice) == 0) t.previous = now;
     if (!ahead && t.previous && setpriority(PRIO_PROCESS, t.id, *t.previous) == 0) t.previous.reset();
+}
+
+std::optional<int> nice_of_this_thread() noexcept {
+    errno = 0;
+    const int now = getpriority(PRIO_PROCESS, this_thread());
+    if (now == -1 && errno) return std::nullopt;
+    return now;
+}
+
+// What threads had before any was raised: the first call comes ahead of the first put().
+int own_nice() noexcept {
+    static const int nice = nice_of_this_thread().value_or(0);
+    return nice;
+}
+
+// A thread starts with the priority of the one that begins it: one begun by a raised thread is raised already, and goes
+// back to what the game started with.
+void note_inherited(Thread& t) noexcept {
+    const int own = own_nice();
+    if (own > kNice && nice_of_this_thread() == kNice) t.previous = own;
+}
+void lower_inherited() noexcept {
+    const int own = own_nice();
+    if (own > kNice && nice_of_this_thread() == kNice) setpriority(PRIO_PROCESS, this_thread(), own);
 }
 #endif
 
@@ -134,7 +162,8 @@ void raise_game_thread() noexcept {
     }
     t_mine.in = true;
     Thread& t = r.threads.back();
-    if (r.ahead(t)) put(t, true);
+    note_inherited(t);
+    put(t, r.ahead(t));
 #endif
 }
 
@@ -144,6 +173,7 @@ void lower_game_thread() noexcept {
     pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
 #elif defined(_WIN32) || defined(__linux__)
     if (std::exchange(t_mine.in, false)) leave(true);
+    else lower_inherited();
     t_mine.sound = false;
 #endif
 }
