@@ -11,11 +11,18 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
-- Load PNG images with short repeating patterns faster.
-- The common PNG texture formats use the shared decoder, and PNG files work in long Windows paths.
-- After a graphics driver update or crash while you play, the game waits until the card can be used again instead of ending with an error, and its window can be closed meanwhile.
-- After such a crash, pictures the game had drawn earlier and still shows can come back instead of staying black.
+- This update builds the whole game once more, which takes as long as the first time; your saves and settings stay as they are.
 - A save you imported is no longer put in place a second time, over what you played since, when its waiting copy couldn't be removed.
+- Copying a player takes the newest save along also when the last saving was interrupted.
+- A settings file you edited while the game ran is never written over when your version can't be kept beside the new one.
+- After a graphics driver update or crash while you play, the game waits until the card can be used again instead of ending with an error, and its window can be closed meanwhile. More of what the game had drawn before and still shows comes back then, instead of staying black.
+- The camera moves evenly at high frame rates also when the game has to catch up.
+- With the scaling "Stretch", the internal resolution follows the window's whole height, also in a window of another shape than the picture's.
+- Quick presses are no longer lost when keyboard and controller play as two players.
+- The button that stays pressed and the pointer's button, held while the window loses the focus, no longer count as pressed again when it is back.
+- A controller the game takes for another kind than before stops rumbling.
+- Less work for the processor in each picture, in many places.
+- PNG textures of a texture pack load faster, and work in very deep folders on Windows.
 
 ## [0.6.1] - 2026-12-27
 
