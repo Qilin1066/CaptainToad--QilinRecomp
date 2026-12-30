@@ -90,6 +90,8 @@ FormatBlock format_block(uint32_t format) {
 
 TextureLayout texture_layout(CPU& c, uint64_t builder) {
     TextureLayout l;
+    // No size, but still what was asked for: the log names it.
+    const auto refused = [&l] { return l.size = 0, l; };
     l.format = uint32_t(driver(c, "nvnTextureBuilderGetFormat", {builder}));
     l.target = uint32_t(driver(c, "nvnTextureBuilderGetTarget", {builder}));
     l.width = std::max<uint32_t>(1, uint32_t(driver(c, "nvnTextureBuilderGetWidth", {builder})));
@@ -100,13 +102,13 @@ TextureLayout texture_layout(CPU& c, uint64_t builder) {
     l.stride = uint32_t(driver(c, "nvnTextureBuilderGetStride", {builder}));
     // Array layers don't shrink with mip level. Only a 3D texture has mipmapped depth.
     const uint32_t largest = std::max({l.width, l.height, l.target == 2 ? l.depth : 1u});
-    if (l.levels > static_cast<uint32_t>(std::bit_width(largest))) return {};
+    if (l.levels > static_cast<uint32_t>(std::bit_width(largest))) return refused();
     const FormatBlock f = format_block(l.format);
     if (l.stride) {  // linear (pitch)
         const uint64_t row_bytes = div_up(l.width, f.width) * f.bytes;
-        if (row_bytes > l.stride) return {};
+        if (row_bytes > l.stride) return refused();
         l.size = storage_product({l.stride, div_up(l.height, f.height), l.depth});
-        if (!l.size) return {};
+        if (!l.size) return refused();
         l.used_size = l.size - l.stride + row_bytes;
         l.alignment = 0x100;
         return l;
@@ -139,11 +141,11 @@ TextureLayout texture_layout(CPU& c, uint64_t builder) {
         const uint64_t tall = 8ull * std::min(bh0, block_height_gobs(rows));
         const uint64_t row_bytes = (cols * f.bytes + 63) & ~uint64_t{63};
         const uint64_t level_size = storage_product({row_bytes, div_up(rows, tall) * tall});
-        if (!level_size || level_size > UINT64_MAX - layer) return {};
+        if (!level_size || level_size > UINT64_MAX - layer) return refused();
         layer += level_size;
         if (l.target == 2 && l.samples == 1) {
             const uint64_t slices = storage_product({level_size, std::max(1u, l.depth >> level)});
-            if (!slices || slices > UINT64_MAX - volume) return {};
+            if (!slices || slices > UINT64_MAX - volume) return refused();
             volume += slices;
         }
     }
@@ -152,7 +154,7 @@ TextureLayout texture_layout(CPU& c, uint64_t builder) {
     l.custom_block_height = packaged && l.block_height_log2 != nx::gpu::default_block_height_log2(rows0);
     const uint64_t layer_stride = storage_product({div_up(layer, block), block});
     l.size = storage_product({layer_stride, l.depth, l.samples});
-    if (!l.size) return {};
+    if (!l.size) return refused();
     l.used_size = l.samples > 1 ? l.size : volume ? volume : l.size - layer_stride + layer;
     l.alignment = block;
     return l;

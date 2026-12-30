@@ -10,6 +10,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <span>
 #include <string>
@@ -134,7 +135,15 @@ namespace nx {
 bool g_trace = false;
 std::atomic<uint64_t> g_frame{0};
 HleRegistrar::HleRegistrar(const char* name, HleFn fn) { functions()[name] = fn; }
-void log(const char*, ...) {}
+std::mutex g_log_lock;
+char g_last_log[512];  // (no allocation: some tests count them)
+void log(const char* format, ...) {
+    const std::lock_guard lock(g_log_lock);
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(g_last_log, sizeof g_last_log, format, args);
+    va_end(args);
+}
 void fatal(const char* format, ...) {
     va_list list;
     va_start(list, format);
@@ -936,6 +945,8 @@ void test_texture_storage_bounds() {
     const size_t renderer_textures = g_made.size();
     check(call("nvnTextureInitialize", {at(texture), at(builder)}) == 0 && g_made.size() == renderer_textures,
           "textures: invalid storage cannot register a renderer texture");
+    check(std::strstr(nx::g_last_log, "64 x 64 x 1, format 25, target 1, levels 8") != nullptr,
+          "textures: the log says what was refused");
     builder.width = 1;
     builder.height = 1;
     builder.depth = 8;
