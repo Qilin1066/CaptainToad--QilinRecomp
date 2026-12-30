@@ -1759,6 +1759,8 @@ void Replayer::run(const Work& w, uint64_t ticket) {
                        auto it = textures().find(wr.id);
                        if (it == textures().end()) return;
                        if (it->second.drawn) return void(++stats_[kGuestWritesIgnored]);
+                       // A target nothing was drawn into yet: its texels go up before the open pass draws, not over it.
+                       if (!it->second.dirty && in_pass(wr.id)) end_pass();
                        it->second.dirty = true;
                    },
                    [&](const SubmitWork& s) {
@@ -3067,6 +3069,7 @@ void Replayer::copy(const CopyTexture& c) {
             barrier(*staging, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             b.srcSubresource = layers;
             b.srcOffsets[0] = {}, b.srcOffsets[1] = {int32_t(sw), int32_t(sh), 1};
+            b.dstOffsets[0].z = 0, b.dstOffsets[1].z = 1;  // (the array's slices are its layers)
             vkCmdBlitImage(cur_->cmd, staging->image, staging->layout, di.image, dlay, 1, &b, filter);
         } else if (staging) {
             b.dstSubresource = {staging->aspect, 0, 0, zn};
