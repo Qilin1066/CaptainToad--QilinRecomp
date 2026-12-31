@@ -47,6 +47,7 @@ set_tests_properties(toad_order_test PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(toad_pipeline_test tests/pipeline_test.cpp)
 target_include_directories(toad_pipeline_test PRIVATE src tests)
 target_link_libraries(toad_pipeline_test PRIVATE toad_render qilin_host SDL3::SDL3-static qilin_warnings)
+qilin_tool(toad_pipeline_test)  # (std::atomic::wait: macOS 11)
 add_test(NAME toad_pipeline_test COMMAND toad_pipeline_test)
 set_tests_properties(toad_pipeline_test PROPERTIES SKIP_RETURN_CODE 77)
 

@@ -153,7 +153,7 @@ jobs:
           docker run --rm -v "$PWD:/src:ro" -e TARBALL="$TARBALL" -e GLIBC_FLOOR="$GLIBC_FLOOR" "$image" sh -euc '
             dnf -y -q install binutils diffutils findutils gawk gzip shadow-utils tar util-linux > /dev/null
             if command -v cc || [ -e /usr/include/stdio.h ]; then echo "this image has a compiler: the test needs one without"; exit 1; fi
-            ldd --version | head -1
+            rpm -q glibc
             mkdir -p /var/home && rmdir /home && ln -s var/home /home
             useradd -m -d /home/player player
             runuser -u player -- env HOME=/home/player TMPDIR=/home/player APPDIR=/tmp/.mount_QuiverX LD_LIBRARY_PATH=/tmp/.mount_QuiverX/usr/lib \

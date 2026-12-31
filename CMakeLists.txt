@@ -599,6 +599,7 @@ if(TOAD_CORE)
     add_executable(toad_read_ahead_test runtime/tests/read_ahead_test.cpp runtime/src/read_ahead.cpp runtime/src/platform.cpp)
     target_include_directories(toad_read_ahead_test PRIVATE runtime/src runtime/include)
     target_link_libraries(toad_read_ahead_test PRIVATE Threads::Threads qilin_paths qilin_rt qilin_warnings)
+    qilin_tool(toad_read_ahead_test)  # (std::counting_semaphore: macOS 11)
     add_test(NAME toad_read_ahead_test COMMAND toad_read_ahead_test)
 
     # The console's language from the player's locale, and the region that goes with it (runtime/src/language.hpp).
