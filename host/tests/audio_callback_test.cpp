@@ -299,6 +299,37 @@ int main() {
         }
         std::puts("the buffer-ahead: passed");
     }
+    {
+        // SDL opens a new default device with the old one held, for as long as that takes (a Bluetooth headset): the thread
+        // that feeds the sound mustn't wait for it, nor take the output for lost. (Here a second stream on the same device
+        // whose mix takes 1.8 s: SDL holds the device meanwhile.)
+        AudioOut out;
+        const std::vector<int16_t> silence(160 * 2, 0);
+        const auto play_for = [&](Uint64 ms) {  // the longest turn
+            Uint64 longest = 0;
+            for (const Uint64 end = SDL_GetTicks() + ms; SDL_GetTicks() < end; SDL_DelayPrecise(5'000'000)) {
+                const Uint64 from = SDL_GetTicks();
+                out.push(silence.data(), 160, 32000);
+                longest = std::max(longest, SDL_GetTicks() - from);
+            }
+            return longest;
+        };
+        play_for(400);
+        static std::atomic<bool> held{false};
+        SDL_AudioStream* other = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, nullptr, nullptr, nullptr);
+        const bool set = other && SDL_SetAudioPostmixCallback(SDL_GetAudioStreamDevice(other), [](void*, const SDL_AudioSpec*, float*, int) {
+            if (!held.exchange(true)) SDL_Delay(1800);
+        }, nullptr) && SDL_ResumeAudioStreamDevice(other);
+        const Uint64 longest = play_for(2100);
+        const std::string lost = out.take_stats().recoveries ? "opened again" : "";
+        SDL_DestroyAudioStream(other);
+        if (!set || !held.load() || longest > 700 || !lost.empty()) {
+            std::printf("FAIL a device held for 1.8 s: %sheld, the longest turn %d ms, \"%s\"\n", held.load() ? "" : "not ", static_cast<int>(longest),
+                        lost.c_str());
+            return 1;
+        }
+        std::printf("a device held for 1.8 s: the longest turn %d ms\n", static_cast<int>(longest));
+    }
     // What reaches the device, on SDL's driver that writes a file: a steady tone paused, resumed, at another volume and
     // closed never jumps by more than the ramps' steps. (A computer busy with something else can hold any of its threads
     // up for longer than the output keeps ready: one try of three has to be without a jump.)

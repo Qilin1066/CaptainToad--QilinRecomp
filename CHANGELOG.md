@@ -30,6 +30,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - When the graphics card stops answering, the log says why where the driver tells.
 - Less work for the processor in each picture, in many places.
 - PNG textures of a texture pack load faster, and work in very deep folders on Windows.
+- Sound: when the system changes to another playback device (a Bluetooth headset connecting), the game no longer stands still until that one is open.
+- Steam Deck: in game mode F11 leaves the game over the whole screen, and the screen's refresh rate is left to game mode.
 
 ## [0.6.1] - 2026-12-27
 

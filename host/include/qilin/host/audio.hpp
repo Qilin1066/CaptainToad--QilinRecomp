@@ -42,6 +42,8 @@
 #include <utility>
 #include <vector>
 
+#include "qilin/host/playing_device.hpp"
+
 struct SDL_AudioStream;
 
 namespace qilin::host {
@@ -603,6 +605,7 @@ private:
     // The device the stream plays on (SDL's id; 0 with none). A device chosen by name and unplugged goes on taking
     // the sound and dropping it (SDL's zombie device), so its callback never stops: SDL says so only by an event.
     std::atomic<uint32_t> stream_device_{0};
+    PlayingDevice playing_on_;  // its format, as its callbacks last had it (feed)
     uint32_t open_failures_ = 0, recoveries_ = 0;
     uint64_t outage_us_ = 0;
 

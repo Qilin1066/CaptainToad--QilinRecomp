@@ -1,11 +1,12 @@
 # Extend the pinned SDL Wii driver with the IR camera. SDL owns Bluetooth HID,
 # extension handshakes, MotionPlus, buttons and rumble. Four touchpad fingers
 # carry the camera's dots to the host layer, without opening the HID device twice.
+#
+# SDL's own file stays as it is: a source given with FETCHCONTENT_SOURCE_DIR_SDL3 may
+# be another project's too. The build takes a copy with the changes, in its own folder.
 set(wii_driver "${sdl3_SOURCE_DIR}/src/joystick/hidapi/SDL_hidapi_wii.c")
+set(wii_copy "${CMAKE_CURRENT_BINARY_DIR}/wii-remote/SDL_hidapi_wii.c")
 file(READ "${wii_driver}" wii_source)
-if(wii_source MATCHES "Qilin Wii IR support")
-    return()
-endif()
 
 function(wii_replace before after)
     string(FIND "${wii_source}" "${before}" found)
@@ -16,6 +17,7 @@ function(wii_replace before after)
     set(wii_source "${wii_source}" PARENT_SCOPE)
 endfunction()
 
+if(NOT wii_source MATCHES "Qilin Wii IR support")
 wii_replace("#include \"SDL_hidapi_nintendo.h\"" [=[
 #include "SDL_hidapi_nintendo.h"
 #include "qilin/host/wii_ir.h" // Qilin Wii IR support
@@ -66,4 +68,26 @@ wii_replace([=[        GetExtensionData(&data, ctx->m_rgucReadBuffer + 16, 6);]=
         GetAccelerometer(&data, ctx->m_rgucReadBuffer + 3);
         GetExtensionData(&data, ctx->m_rgucReadBuffer + 16, 6);
 ]=])
-file(WRITE "${wii_driver}" "${wii_source}")
+# (One changed in place, by a build from before the copy, is taken as it is.)
+endif()
+
+# Written only where it changed, so that configuring again compiles nothing again.
+set(wii_before "")
+if(EXISTS "${wii_copy}")
+    file(READ "${wii_copy}" wii_before)
+endif()
+if(NOT wii_before STREQUAL wii_source)
+    file(WRITE "${wii_copy}" "${wii_source}")
+endif()
+
+# The copy in the place of SDL's own file. (Without HIDAPI, on iPadOS, SDL compiles neither.)
+get_target_property(wii_sources SDL3-static SOURCES)
+string(REGEX REPLACE "[^;]*/joystick/hidapi/SDL_hidapi_wii\\.c" "${wii_copy}" wii_with_copy "${wii_sources}")
+if(NOT wii_with_copy STREQUAL wii_sources)
+    set_property(TARGET SDL3-static PROPERTY SOURCES "${wii_with_copy}")
+    # (It names SDL's headers from where the original lies.)
+    set_property(SOURCE "${wii_copy}" TARGET_DIRECTORY SDL3-static
+                 PROPERTY INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/src/joystick/hidapi")
+elseif(SDL_HIDAPI)
+    message(FATAL_ERROR "SDL no longer compiles SDL_hidapi_wii.c: review the IR camera patch")
+endif()

@@ -7,6 +7,7 @@
 // a time (the fence is waited for before the next is recorded), so the one
 // descriptor set is rewritten for each.
 #include "qilin/host/display.hpp"
+#include "qilin/host/game_mode.hpp"
 #include "qilin/host/display_names.hpp"
 #include "qilin/host/refresh_meter.hpp"
 #include "qilin/host/refresh_rate.hpp"
@@ -1849,7 +1850,7 @@ bool Display::poll() {
             e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || e.type == SDL_EVENT_WINDOW_RESTORED || fullscreen_event ||
             (display_event && e.display.displayID == SDL_GetDisplayForWindow(d.window)))
             d.need_rebuild = true, d.suboptimal_rebuilds = 0;
-        if (fullscreen_event) d.fullscreen_changed = true;
+        if (fullscreen_event && !steam_game_mode()) d.fullscreen_changed = true;  // (there it isn't the player's choice, to be kept)
         if (e.type == SDL_EVENT_WINDOW_MOVED || e.type == SDL_EVENT_WINDOW_RESIZED || e.type == SDL_EVENT_WINDOW_MAXIMIZED ||
             e.type == SDL_EVENT_WINDOW_RESTORED)
             d.note_place();
@@ -3262,6 +3263,8 @@ void Display::set_fullscreen(bool on) {
     (void)on;
     return;  // the whole screen, always: no modes to choose
 #else
+    // (In Steam's game mode over the whole screen whatever is asked: a smaller window would be blurred up to it.)
+    on = on || steam_game_mode();
     fullscreen_on(on, SDL_GetDisplayForWindow(impl_->window));
 #endif
 }
@@ -3292,7 +3295,8 @@ void Display::fullscreen_on(bool on, uint32_t display) {
     }
 
     stay_beside_other_windows();
-    const auto mode = even_mode(display, impl_->picture, note);
+    // (Steam's game mode has the screen itself and only pretends to change its mode.)
+    const auto mode = steam_game_mode() ? std::nullopt : even_mode(display, impl_->picture, note);
     if (!SDL_SetWindowFullscreenMode(window, mode ? &*mode : nullptr)) {
         const std::string error = SDL_GetError();
         if (!mode || !SDL_SetWindowFullscreenMode(window, nullptr)) {
