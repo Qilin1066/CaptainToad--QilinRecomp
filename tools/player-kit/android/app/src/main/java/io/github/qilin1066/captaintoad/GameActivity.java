@@ -11,7 +11,9 @@ import android.media.AudioManager;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.view.Display;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import org.libsdl.app.SDLActivity;
@@ -92,7 +94,16 @@ public final class GameActivity extends SDLActivity {
         audio.addOnModeChangedListener(getMainExecutor(), calls);
         getSystemService(DisplayManager.class).registerDisplayListener(screens, null);
         if (mSurface != null) mSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override public void surfaceCreated(SurfaceHolder holder) { askPictureRate(); }  // (a new one after each time away)
+            // A new one after each time away, SDL's window on it already (its callback was there first). SDL's own events
+            // don't say it for sure: a pause and its end within one of the game's frames cancel each other out.
+            @Override public void surfaceCreated(SurfaceHolder holder) {
+                askPictureRate();
+                try {
+                    nativeSurface();
+                } catch (UnsatisfiedLinkError e) {
+                    android.util.Log.w("captaintoad", "the game isn't told of a new surface: it was built by an older app");
+                }
+            }
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
             @Override public void surfaceDestroyed(SurfaceHolder holder) {}
         });
@@ -119,6 +130,52 @@ public final class GameActivity extends SDLActivity {
 
     @Override protected String[] getArguments() {
         return new String[] { "--game", DeviceBuild.gameDirectory(this).toString() };
+    }
+
+    // Played while another window has the focus (Focus): a touch, a press, or a stick or the cross pad pushed well over (a
+    // resting stick's drift isn't play).
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) playedHere();
+        return super.dispatchTouchEvent(event);
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) playedHere();
+        return super.dispatchKeyEvent(event);
+    }
+
+    private static final int[] STICK_AXES = { MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y };
+
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_MOVE && (event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK)
+            for (int axis : STICK_AXES)
+                if (Math.abs(event.getAxisValue(axis)) > 0.5f) { playedHere(); break; }
+        return super.dispatchGenericMotionEvent(event);
+    }
+
+    private static native void nativeSurface();  // the window has another surface to draw on
+    private final Focus focus = new Focus();
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        focus.system(hasFocus);
+    }
+    private void playedHere() {
+        if (!resumed || !focus.input()) return;
+        android.util.Log.i("captaintoad", "played while another window has the focus: the game goes on");
+        nativeFocusChanged(true);
+    }
+
+    private boolean resumed;
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = !stale && !mBrokenLibraries;
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        super.onPause();
     }
 
     @Override protected void onDestroy() {
