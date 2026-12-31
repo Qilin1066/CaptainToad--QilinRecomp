@@ -357,8 +357,10 @@ bool question_open(const char* title, float width = 0.0f) {
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), vp->WorkSize);
     if (width > 0.0f) ImGui::SetNextWindowSize(ImVec2(std::min(width, vp->WorkSize.x), 0));
-    return ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
-                                                      (width > 0.0f ? ImGuiWindowFlags_None : ImGuiWindowFlags_AlwaysAutoResize));
+    if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+                                                    (width > 0.0f ? ImGuiWindowFlags_None : ImGuiWindowFlags_AlwaysAutoResize))) return false;
+    ImGui::SetNavCursorVisible(true);  // (the first answer is highlighted whatever opened it: a hidden highlight takes no key and no button)
+    return true;
 }
 // The next button of a question goes beside the last where the window has room for it.
 void beside_in_question(const char* shown) {
@@ -853,7 +855,10 @@ bool Menu::handle(const void* event) {
     }
     // ImGui's SDL side opens the controllers it reads when one comes or goes: one plugged in while the menu was
     // closed couldn't work it otherwise.
-    if (!sync_backend && (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED))
+    // (A key held since before the menu or a question came up only repeats: ImGui would take that for a new press, and
+    // answer. It makes its own repeats of the keys it has seen pressed.)
+    const bool repeated = e.type == SDL_EVENT_KEY_DOWN && e.key.repeat;
+    if (!repeated && !sync_backend && (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED))
         ImGui_ImplSDL3_ProcessEvent(&e);
     if (!shown) return false;
     switch (e.type) {  // the game doesn't see input while the menu is up
@@ -1398,7 +1403,10 @@ void Menu::draw_menu() {
     // close() clears ImGui's focus, and ImGui focuses a window by itself only when it is new or missed a frame:
     // with no frames between visits the window would open unfocused, and a controller or the keyboard can't move in it
     // (ToyCommander issue 11). So it is focused at the first frame of every visit.
-    if (std::exchange(focus_next_, false)) ImGui::SetNextWindowFocus();
+    if (std::exchange(focus_next_, false)) {
+        ImGui::SetNextWindowFocus();
+        ImGui::SetNavCursorVisible(true);  // (the first press of a controller's A or Enter counts: a hidden highlight takes none)
+    }
     ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     ImGui::PushTextWrapPos(0.0f);
     const bool paused = game_.parked && game_.parked();

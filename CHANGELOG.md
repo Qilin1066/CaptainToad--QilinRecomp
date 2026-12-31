@@ -41,6 +41,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - "This download is incomplete" is said only when a file is gone. A file that an antivirus holds for a moment is waited for.
 - The launcher starts faster from FAT and exFAT drives (many USB sticks and cards): the game's files are no longer read whole each time.
 - Files that Finder or Explorer leave in the download's folder no longer have the game built again.
+- The first press of Enter, or of a controller's A, does what the menu's highlighted button says, in its questions too, and a key held since the game answers nothing. It did nothing where a mouse or the program itself had opened the question.
 
 ## [0.6.1] - 2026-12-27
 

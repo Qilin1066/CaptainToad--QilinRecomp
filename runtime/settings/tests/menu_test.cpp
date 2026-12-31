@@ -889,6 +889,40 @@ void test_worked() {
     }
 }
 
+// The menu, just opened, and its question answer the first press, the question with its first answer, whatever the mouse
+// did before; a key held since the game presses nothing.
+void test_first_press() {
+    SDL_SetWindowSize(g_window, 1280, 720);
+    SDL_SyncWindow(g_window);
+    Bench b(g_folder / "first_press", [](Settings& s) { s.language = "en-US"; });
+    const auto held = [&](bool down, bool repeat) {
+        SDL_Event e{};
+        e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP, e.key.windowID = SDL_GetWindowID(g_window);
+        e.key.scancode = SDL_SCANCODE_RETURN, e.key.key = SDLK_RETURN, e.key.down = down, e.key.repeat = repeat;
+        b.send(e);
+    };
+    const auto click = [&](float x, float y) {
+        b.mouse(x, y), b.frame(2);
+        b.button(x, y, true), b.frame(2), b.button(x, y, false), b.frame(3);
+    };
+    b.open();
+    check(GImGui->NavCursorVisible && GImGui->NavId, "the menu opens with something highlighted");
+    for (const int way : {0, 1, 2}) {
+        const auto quit = place("Quitthegame");
+        if (!quit) return check(false, "Quit the game is there");
+        click(quit->x, quit->y);
+        check(GImGui->OpenPopupStack.Size == 1, "a click opens the question");
+        if (way == 1) b.mouse(200, 600), b.frame(2), b.mouse(220, 610), b.frame(2);
+        if (way == 2) click(5, 715);
+        for (int i = 0; i < 40; ++i) held(true, true), b.frame();
+        check(GImGui->OpenPopupStack.Size == 1, "Enter held since the game answers nothing");
+        held(false, false), b.frame(2);
+        b.tap(SDL_SCANCODE_RETURN), b.frame(2);
+        check(GImGui->OpenPopupStack.Size == 0 && b.menu->is_open(), "the first press of Enter keeps playing, way " + std::to_string(way));
+    }
+    b.menu->finish();
+}
+
 // Keys, clicks, drags and window sizes at random: whatever a player does, the settings stay ones the file can hold and
 // the menu lives on. (Not pressed: what opens a folder or a file dialog of the system's.)
 void test_at_random() {
@@ -1177,6 +1211,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> all;
         for (const char* code : {"en-US", "de", "fr", "es", "it", "nl", "pt-BR", "ru", "ja", "ko", "zh-Hans", "zh-Hant"}) all.emplace_back(code);
         test_worked();
+        test_first_press();
         test_told_without_mouse();
         test_idle();
         test_warnings();
