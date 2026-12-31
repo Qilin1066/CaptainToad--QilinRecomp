@@ -76,7 +76,7 @@ jobs:
       matrix:
         game: ${{ fromJSON(needs.games.outputs.games) }}
     name: ${{ matrix.game }} package
-    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && 'macos-26' || 'macos-15' }} # Apple silicon
+    runs-on: macos-26 # Apple silicon
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v5
