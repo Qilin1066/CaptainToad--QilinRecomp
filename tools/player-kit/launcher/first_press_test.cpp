@@ -65,6 +65,10 @@ struct Launcher {
                     t->SetTexID(ImTextureID(1)), t->SetStatus(ImTextureStatus_OK);
         }
     }
+    // As main.cpp's loop does while nothing happens: a frame, then as long a wait as it may.
+    void still(std::uint64_t ms) {
+        for (const std::uint64_t end = now + ms; now < end;) frames(1), now += static_cast<std::uint64_t>(first.wait(500)) - 16;
+    }
     void key(SDL_Scancode code, SDL_Keycode name, bool down, bool repeat = false) {
         SDL_Event e{};
         e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
@@ -102,6 +106,10 @@ void keyboard() {
     check(l.played == 2, "Enter held since the game plays nothing");
     l.enter(true), l.frames(2), l.enter(false), l.frames(2);
     check(l.played == 3, "let go and pressed, it does");
+    l.first.came(l.now), l.still(400);
+    l.enter(true), l.frames(2), l.enter(false), l.frames(2);
+    check(l.played == 4, "and so does the first press soon after a still window came up");
+    check(l.first.wait(500) == 500 && l.first.wait(16) == 16, "a still window is drawn seldom again");
 }
 
 void controller() {
@@ -127,6 +135,16 @@ void controller() {
         check(l.played == 2, "nor when it is told a moment late");
         a(true), l.frames(3), a(false), l.frames(3);
         check(l.played == 3, "let go and pressed, it does");
+        // A controller that says for ever that its A is held: the keyboard still answers.
+        l.first.came(l.now), a(true), l.frames(60);
+        l.enter(true), l.frames(2), l.enter(false), l.frames(2);
+        check(l.played == 4, "Enter plays while a controller's A is stuck");
+        a(false), l.frames(3);
+        // One switched on by its A.
+        l.first.controller_came(l.now), a(true), l.frames(60), a(false), l.frames(3);
+        check(l.played == 4, "the A that switched a controller on plays nothing");
+        l.first.controller_came(l.now), l.enter(true), l.frames(2), l.enter(false), l.frames(2);
+        check(l.played == 5, "and the keyboard doesn't wait for it");
     }
     SDL_CloseJoystick(pad);
     SDL_DetachVirtualJoystick(id);

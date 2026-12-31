@@ -3519,10 +3519,12 @@ int main(int argc, char** argv) {
         // window in the background drawing sixty times a second.)
         const bool focused = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
         const bool poll_gamepad = focused && !app.playing() && gamepad_enabled && SDL_HasGamepad();
-        const int wait_ms = poll_gamepad ? 16 : (app.busy() || app.counting_down() || g_reading.on() ? 100 : 500);
+        const int most_ms = poll_gamepad ? 16 : (app.busy() || app.counting_down() || g_reading.on() ? 100 : 500);
+        const int wait_ms = app.playing() ? most_ms : first_press.wait(most_ms);
         if (SDL_WaitEventTimeout(&event, wait_ms)) {
             do {
                 if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) first_press.came(SDL_GetTicks());
+                if (event.type == SDL_EVENT_GAMEPAD_ADDED) first_press.controller_came(SDL_GetTicks());
                 if (first_press.passes(event)) ImGui_ImplSDL3_ProcessEvent(&event);
                 if (event.type == SDL_EVENT_QUIT ||
                     (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)))
@@ -3552,9 +3554,10 @@ int main(int argc, char** argv) {
                 }
             } while (SDL_PollEvent(&event));
         }
+        const bool was_playing = app.playing();
         app.frame();
         if (app.want_quit()) running = false;
-        if (app.playing()) first_press.came(SDL_GetTicks());
+        if (was_playing || app.playing()) first_press.came(SDL_GetTicks());
         if (!running || app.playing()) continue;
         if (const Look look = look_now(); look.scale != shown.scale || look.text_percent != shown.text_percent || look.contrast != shown.contrast) {
             apply_look(look);
