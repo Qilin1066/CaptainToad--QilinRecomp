@@ -54,6 +54,8 @@ struct Settings {
     float music_gain = 1.0f, effects_gain = 1.0f;  // 0 to 1, on the game's own levels. Any time.
 };
 void set_settings(const Settings& s);  // any thread, any time
+// The effect textures' pool as made (its heap and bytes; 0, 0: the game's own), without the game's heaps: for the test.
+void set_texture_pool(uint64_t heap, uint64_t bytes);
 void set_scene_share(float share);     // the 3D scene drawn smaller by this (view.h: SceneShare), 1: as it is
 void set_fast_forward(bool on);        // that one alone (a key held)
 // The HUD and every other layout of the screen's shape not drawn while on (a key held, for a picture without them).

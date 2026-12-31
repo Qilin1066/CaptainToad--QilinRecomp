@@ -239,6 +239,9 @@ inline constexpr uint64_t kGameTextureUse = 66ull << 20;
 // 2047 MiB: agl takes the pool's size as a signed 32-bit int (DynamicTextureAllocator::initialize sign-extends it;
 // 2 GiB or more is a huge request and the game halts).
 inline constexpr uint64_t kMaxTexturePool = 0x7FF00000;
+// The pool there is: the one made for the settings at the start, or the game's own where that couldn't be made (or
+// wasn't needed). What is drawn must fit it, whatever the window became since.
+constexpr uint64_t usable_pool(bool own_heap, uint64_t bytes) { return own_heap ? bytes : kGameTexturePool; }
 inline constexpr double kGameArea = 1920.0 * 1080.0;
 
 // The pool a docked frame buffer of w x h needs: the game's use scaled by the area, never less than the game's own

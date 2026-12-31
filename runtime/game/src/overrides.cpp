@@ -1362,10 +1362,11 @@ void hook_dta_initialize(CPU& c) {
     g_orig[kDtaInit](c);
 }
 
-// The plan for the frame buffers: the settings' scale, limited to what the pool was made for (or, when the pool
-// could not be grown, to kMaxTexturePool's: the game's own behaviour otherwise). Said once when it is limited.
+// The plan for the frame buffers: the settings' scale, limited to the pool there is (usable_pool). With the game's own
+// pool it was planned as for the largest: a window that grew while the game loaded, or a heap refused, ended the game
+// in a texture that couldn't be had. Said once when it is limited.
 DisplayPlan display_plan(const Settings& s) {
-    const uint64_t pool = g_pool_heap ? g_pool_bytes : kMaxTexturePool;
+    const uint64_t pool = usable_pool(g_pool_heap != 0, g_pool_bytes);
     const ScalePick k = pick_scale(s.display_aspect, s.picture_height, s.render_scale, s.whole_factor, pool, s.largest_image);
     const DisplayPlan plan = plan_display(s.display_aspect, k.scale);
     static bool said = false;
@@ -1484,7 +1485,7 @@ void hook_shadow_set_size(CPU& c) {
     int32_t size[2];
     std::memcpy(size, reinterpret_cast<const void*>(c.x[1]), sizeof size);
     const int scale = g_frame_settings.shadow_scale;
-    int room = shadow_room(g_pool_heap ? g_pool_bytes : kGameTexturePool, g_display.width, g_display.height);
+    int room = shadow_room(usable_pool(g_pool_heap != 0, g_pool_bytes), g_display.width, g_display.height);
     if (g_frame_settings.largest_image) room = int(std::min(uint32_t(room), g_frame_settings.largest_image));
     const int32_t asked = size[0];
     size[0] = shadow_size(size[0], scale, room);
@@ -2309,6 +2310,8 @@ bool option_works(Option o) { return !(g_dead_options.load(std::memory_order_rel
 
 void set_scene_capture(SceneCaptureFn capture) { g_scene_capture = capture; }
 void set_viewport_fit(ViewportFitFn fit) { g_viewport_fit = fit; }
+
+void set_texture_pool(uint64_t heap, uint64_t bytes) { g_pool_heap = heap, g_pool_bytes = bytes; }
 
 void set_settings(const Settings& s) {
     std::lock_guard lk(g_settings_lock);

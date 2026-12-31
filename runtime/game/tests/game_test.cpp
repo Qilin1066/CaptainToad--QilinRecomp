@@ -1279,6 +1279,23 @@ static void test_display() {
         const float own = scale_for_pool(0.0f, 2.0f, kGameTexturePool);
         check(own > 1.2f && own < 1.25f, "pool: the game's pool alone holds about 123%");
     }
+    // The window grown after the pool was made (or the pool refused: the game's own): the plan fits what there is.
+    check(usable_pool(false, 0) == kGameTexturePool && usable_pool(false, 300ull << 20) == kGameTexturePool && usable_pool(true, 300ull << 20) == 300ull << 20,
+          "pool: the game's own where there is no other");
+    {
+        const DisplayPlan before = plan_display(0.0f, pick_scale(0.0f, 1440, 1.0f, false, kMaxTexturePool).scale);
+        const uint64_t made = texture_pool_for(before.width, before.height);
+        bool fit = true;
+        for (const uint64_t pool : {usable_pool(false, 0), usable_pool(true, made)})
+            for (const uint32_t height : {720u, 1080u, 1440u, 2160u, 2880u, 4320u})
+                for (const float aspect : {0.0f, 1.6f, 21.0f / 9.0f, 32.0f / 9.0f})
+                    for (const float factor : {0.5f, 1.0f, 2.0f, 4.0f})
+                        for (const bool whole : {false, true}) {
+                            const DisplayPlan fitted = plan_display(aspect, pick_scale(aspect, height, factor, whole, pool).scale);
+                            fit = fit && fitted.width && fitted.height && texture_pool_for(fitted.width, fitted.height) <= pool;
+                        }
+        check(fit, "pool: every window's plan fits the pool there is");
+    }
     check(near(scale_for_pool(0.0f, 0.5f, kGameTexturePool), 0.5f), "pool: below the game's scale, as asked");
     const float capped = scale_for_pool(0.0f, 1.0f, kGameTexturePool, 1000);
     const DisplayPlan cap_plan = plan_display(0.0f, capped);
@@ -1722,6 +1739,12 @@ static void test_overrides() {
     set_settings(s);
     c->x[4] = 1920, c->x[5] = 1080, c->x[6] = 1280, c->x[7] = 720;
     call("initAgl", *c);
+    check(agl_w > 1920 && agl_h > 1080 && texture_pool_for(uint32_t(agl_w), uint32_t(agl_h)) <= kGameTexturePool,
+          "initAgl: scale 2 asked with the game's own pool: what fits it");
+    set_texture_pool(1, texture_pool_for(3840, 2160));
+    c->x[4] = 1920, c->x[5] = 1080, c->x[6] = 1280, c->x[7] = 720;
+    call("initAgl", *c);
+    --n_agl;
     check(n_agl == 2 && agl_w == 3840 && agl_h == 2160, "initAgl: docked at scale 2");
     check(agl_hw == 2560 && agl_hh == 1440, "initAgl: handheld at scale 2");
     // The glow and the depth of field as wide on the screen as on the console, for the call and in their view only.
@@ -1790,6 +1813,7 @@ static void test_overrides() {
     set_settings(s);
     c->x[4] = 1920, c->x[5] = 1080, c->x[6] = 1280, c->x[7] = 720;
     call("initAgl", *c);  // (the 21:9 plan again, for the projection below)
+    set_texture_pool(0, 0);
     c->v[0].f32[0] = 10.0f, c->v[1].f32[0] = 50000.0f, c->v[2].f32[0] = 0.7f, c->v[3].f32[0] = kAspect169;
     g_now += 16'666'667;
     call("procFrame", *c);  // takes the settings
