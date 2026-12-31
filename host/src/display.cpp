@@ -414,6 +414,7 @@ struct Display::Impl {
     // otherwise cost a rebuild, with a wait for the GPU, every frame).
     unsigned suboptimal_rebuilds = 0;
     FailingFor swapchain_refused;  // (build_swapchain)
+    bool drawn_before = false;     // the window had a pixel format once, on this device or one before it
     unsigned surfaces_lost = 0;  // in a row, each within five seconds of the last
     std::chrono::steady_clock::time_point losing_since{};    // the first of them
     std::chrono::steady_clock::time_point surface_made{};    // the last time it was made again
@@ -991,7 +992,7 @@ struct Display::Impl {
     // being changed) this picture isn't shown and the next asks again, for ten seconds of asking, as for images
     // refused; it ended the game at the first.
     bool nothing_offered(const char* what) {
-        if (swap_format == VK_FORMAT_UNDEFINED) die("%s", what);
+        if (!drawn_before) die("%s", what);
         if (swapchain_refused.failed(std::chrono::steady_clock::now()) > std::chrono::seconds(10)) give_up_drawing("the window's surface", "%s", what);
         std::this_thread::sleep_for(std::chrono::milliseconds(16));  // (nothing else paces the pictures meanwhile)
         return false;
@@ -1058,7 +1059,7 @@ struct Display::Impl {
                 }
             }
         }
-        swap_format = chosen.format;
+        swap_format = chosen.format, drawn_before = true;
         need_format(gpu, swap_format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "the window's pixel format");
         extent = surface_extent(caps);
 #if defined(QILIN_ANDROID)
@@ -1562,8 +1563,11 @@ void Display::Impl::make_device() {
     present_fences = window && gpu.present_fences;
     if (window) {
         // An overlay still needs a format when there is no drawable extent.
-        for (int attempt = 0; attempt < 3 && swap_format == VK_FORMAT_UNDEFINED; ++attempt)
+        const auto from = std::chrono::steady_clock::now();
+        for (int asked = 0; swap_format == VK_FORMAT_UNDEFINED && ask_format_again(drawn_before, asked, std::chrono::steady_clock::now() - from); ++asked) {
+            if (asked) std::this_thread::sleep_for(std::chrono::milliseconds(16));
             build_swapchain();
+        }
         if (swap_format == VK_FORMAT_UNDEFINED) die("the window's surface did not provide a pixel format");
     }
     else set_pipeline_format(kFrameFormat);
@@ -1630,6 +1634,7 @@ void Display::Impl::drop_device(bool lost) {
     last_image = VK_NULL_HANDLE, last_view = VK_NULL_HANDLE;
     shown_any = counting = upload_pending = headless_pixels_ready = readback_current = acquire_stuck = need_rebuild = false;
     suboptimal_rebuilds = surfaces_lost = 0;
+    swapchain_refused.worked();  // (the next surface has its own ten seconds)
 }
 
 Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {

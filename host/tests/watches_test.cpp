@@ -387,5 +387,9 @@ int main() {
         check(wait_for_memory(), "memory refused: tried again");
         check(take_short() && !take_short(), "... and told once");
     }
+    // A window that offers no pixel format for a moment, as the device is made anew after the driver changed.
+    check(ask_format_again(false, 2, {}) && !ask_format_again(false, 3, {}), "no pixel format at the start: three times");
+    check(ask_format_again(true, 600, std::chrono::seconds(9)), "drawn in before: asked for ten seconds");
+    check(!ask_format_again(true, 600, std::chrono::seconds(10)), "... and no longer");
     return failures ? 1 : 0;
 }

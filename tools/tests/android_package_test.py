@@ -102,6 +102,7 @@ class AndroidPackageTest(unittest.TestCase):
      1: 0000000000000000     0 FUNC    GLOBAL DEFAULT   UND malloc
      2: 0000000000001000    16 FUNC    GLOBAL DEFAULT    12 SDL_main
      3: 0000000000002000    16 FUNC    GLOBAL DEFAULT    12 JNI_OnLoad
+     4: 0000000000003000    16 FUNC    GLOBAL DEFAULT    12 Java_io_github_qilin1066_captaintoad_GameActivity_nativeSurface
 """
         self.assertEqual(libraries.problems(good, "AArch64"), [])
         for old, new, problem in (
@@ -109,6 +110,7 @@ class AndroidPackageTest(unittest.TestCase):
                 ("RW  0x4000", "RW  0x1000", "not laid out for 16 KB pages"),
                 ("[libc.so]", "[libc++_shared.so]", "needs libc++_shared.so, which the app doesn't have"),
                 ("    12 SDL_main", "   UND SDL_main", "has no SDL_main"),
+                ("nativeSurface", "nativeOther", "has no Java_io_github_qilin1066_captaintoad_GameActivity_nativeSurface"),
                 (" 0x0000000000000001 (NEEDED)", " 0x16 (TEXTREL) 0x0\n 0x1 (NEEDED)", "its code would have to be changed as it loads, which Android refuses")):
             self.assertIn(old, good)
             self.assertEqual(libraries.problems(good.replace(old, new), "AArch64"), [problem])

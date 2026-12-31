@@ -35,7 +35,7 @@ def problems(text, machine):
     # Num, value, size, type, bind, visibility, section, name.
     symbols = [words[7] for line in text.splitlines()
                if len(words := line.split()) == 8 and re.fullmatch(r"\d+:", words[0]) and words[6] != "UND"]
-    for name in ("SDL_main", "JNI_OnLoad"):
+    for name in ("SDL_main", "JNI_OnLoad", "Java_io_github_qilin1066_captaintoad_GameActivity_nativeSurface"):
         want(name in symbols, f"has no {name}")
     return found
 

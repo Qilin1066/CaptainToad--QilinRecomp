@@ -109,4 +109,10 @@ private:
     Time last_{};
 };
 
+// Whether a window whose surface offers no pixel format is asked once more: three times at the start of a program; for
+// ten seconds where pictures were shown in it before and the device was made anew (a driver being changed).
+inline bool ask_format_again(bool drawn_before, int asked, std::chrono::steady_clock::duration trying) {
+    return asked < 3 || (drawn_before && trying < std::chrono::seconds(10));
+}
+
 }  // namespace qilin::host
