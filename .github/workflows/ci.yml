@@ -68,7 +68,7 @@ jobs:
           # What SDL3 (fetched by CMake) builds against on Linux: without X11 or Wayland it refuses to configure.
           sudo apt-get install -y -qq libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
-            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libusb-1.0-0-dev
           sudo apt-get install -y -qq xvfb xauth libvulkan1 mesa-vulkan-drivers
       # Compiled files kept between runs: a push compiles only what it changed.
       - name: Cache compiled files
@@ -166,7 +166,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq g++-14 libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
-            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev xvfb xauth libvulkan1 mesa-vulkan-drivers llvm-18
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libusb-1.0-0-dev xvfb xauth libvulkan1 mesa-vulkan-drivers llvm-18
       - name: Configure
         run: |
           # The tests that draw preload lavapipe (after the ASan runtime, which must come first): the Vulkan

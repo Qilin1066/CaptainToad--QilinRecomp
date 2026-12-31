@@ -83,7 +83,9 @@ jobs:
           # What SDL3 builds against (it loads them at run time): without X11 or Wayland it refuses to configure.
           sudo apt-get install -y -qq libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
             libxtst-dev libxfixes-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl-dev libdrm-dev libgbm-dev \
-            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
+            libasound2-dev libpulse-dev libudev-dev libdbus-1-dev \
+            libusb-1.0-0-dev
+          # (The last one: the Switch 2 controllers, which SDL3 only reads through it.)
           # CMake 3.25 or later (22.04's own is 3.22), the same on both processors.
           python3 -m pip install --retries 8 --user --quiet cmake==3.31.6
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
@@ -141,6 +143,21 @@ jobs:
         run: |
           if [ "$QILIN_ARM64_BASELINE_TEST" = 1 ]; then sudo apt-get install -y -qq qemu-user; fi
           tools/player-kit/smoke-linux.sh "$TARBALL" "$GLIBC_FLOOR"
+      # The same on Fedora's newest, as Bazzite and Silverblue have it: a much newer glibc than
+      # the one the download was built on, no compiler and no headers of the system's, /home a
+      # link to /var/home, an account of its own, and a frontend's AppImage around it.
+      - name: Smoke test on Fedora (no compiler, /home a link)
+        run: |
+          image=registry.fedoraproject.org/fedora:latest
+          tools/player-kit/try-again.sh docker pull --quiet "$image"
+          docker run --rm -v "$PWD:/src:ro" -e TARBALL="$TARBALL" -e GLIBC_FLOOR="$GLIBC_FLOOR" "$image" sh -euc '
+            dnf -y -q install binutils diffutils findutils gawk gzip shadow-utils tar util-linux > /dev/null
+            if command -v cc || [ -e /usr/include/stdio.h ]; then echo "this image has a compiler: the test needs one without"; exit 1; fi
+            ldd --version | head -1
+            mkdir -p /var/home && rmdir /home && ln -s var/home /home
+            useradd -m -d /home/player player
+            runuser -u player -- env HOME=/home/player TMPDIR=/home/player APPDIR=/tmp/.mount_QuiverX LD_LIBRARY_PATH=/tmp/.mount_QuiverX/usr/lib \
+              /src/tools/player-kit/smoke-linux.sh "/src/$TARBALL" "$GLIBC_FLOOR"'
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-linux-${{ matrix.target.arch }}

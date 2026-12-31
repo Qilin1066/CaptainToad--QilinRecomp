@@ -116,6 +116,19 @@ function(qilin_player_kit game)
         else()
             set(kit_native "native = -march=native\n")
         endif()
+        # The system the game is compiled for, named: the C library this kit was built on, not the player's. Left
+        # out, zig looks at the player's system (/usr/bin/env, its libc, /usr/include) at each call, and the game
+        # asks for that C library's newest parts: it then stops starting where another one is in place (a Flatpak's
+        # or Steam's container, Bazzite and Silverblue gone back to an earlier image).
+        if(CMAKE_CXX_COMPILER MATCHES "zig")
+            execute_process(COMMAND getconf GNU_LIBC_VERSION OUTPUT_VARIABLE kit_glibc ERROR_QUIET)
+            if(NOT kit_glibc MATCHES "^glibc ([0-9]+\\.[0-9]+)")
+                message(FATAL_ERROR "getconf names no glibc version (${kit_glibc}): the player kit's compiler needs it")
+            endif()
+            string(REPLACE arm64 aarch64 kit_target "-target ${CMAKE_SYSTEM_PROCESSOR}-linux-gnu.${CMAKE_MATCH_1}")
+            string(PREPEND lifted_text "${kit_target} ")
+            string(PREPEND kit_ldflags "${kit_target} ")
+        endif()
     else()
         message(FATAL_ERROR "no player kit for ${CMAKE_SYSTEM_NAME} yet")
     endif()

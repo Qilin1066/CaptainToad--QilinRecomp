@@ -110,6 +110,10 @@ libs=$(flag libs)
 # program with a main of its own links against the rest (the kit itself is linked below, with link_check.cpp).
 sys_libs=$(printf '%s\n' "$libs" | sed 's/-Wl,--whole-archive [^ ]* -Wl,--no-whole-archive//')
 [ -n "$native" ] || fail "build-flags.txt has no native line"
+# The target named, for compiling and linking: not this system's own, whatever it is (player-kit.cmake).
+for f in "$cxxflags" "$ldflags"; do
+    case $f in *"-target $(uname -m)-linux-gnu.$floor "*) ;; *) fail "build-flags.txt doesn't name the target (glibc $floor): $f" ;; esac
+done
 echo "native: $native"
 
 cat > "$scratch/hello.cpp" <<'EOF'
@@ -160,6 +164,8 @@ set +e
 code=$?
 set -e
 [ "$code" -eq "$USAGE_EXIT" ] && grep -q '^usage: ' run.txt || { cat run.txt; fail "the stand-in game ended with $code, not its usage"; }
+# SDL3 is built without a word when libusb's headers aren't there, and then reads no Switch 2 controller.
+grep -aq 'libusb-1\.0\.so' "$exe" || fail "SDL3 in $exe was built without libusb (Switch 2 controllers)"
 echo "kit link: ok ($(du -h "$exe" | cut -f1))"
 
 if [ "${QILIN_ARM64_BASELINE_TEST:-0}" = 1 ]; then
@@ -188,6 +194,12 @@ EOF
     [ "$code" -eq "$USAGE_EXIT" ] && grep -q '^usage: ' baseline-run.txt || { cat baseline-run.txt; fail "baseline ARM64 game startup ended with $code, not its usage"; }
     echo "baseline ARM64: compiled C++ and linked runtime run without SVE/LSE"
 fi
+
+# The launcher starts, inside a frontend's AppImage too, and says what it can do (no window).
+"$top/Play $title" --help | grep -q -e '--setup' || fail "the launcher doesn't start"
+APPDIR=/tmp/.mount_smoke LD_LIBRARY_PATH=/tmp/.mount_smoke/usr/lib "$top/Play $title" --help | grep -q -e '--setup' ||
+    fail "the launcher doesn't start from an AppImage"
+echo "launcher: starts"
 
 # qilin starts; the kit's Python runs and has what the lifter imports.
 "$kit/qilin" --version
