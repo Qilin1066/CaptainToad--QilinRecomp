@@ -15,6 +15,7 @@
 #include "qilin/host/controller_history.hpp"
 #include "qilin/host/analog.hpp"
 #include <array>
+#include <atomic>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -121,8 +122,11 @@ bool accepts_event(const SDL_Event& event, SDL_WindowID window) {
 
 constexpr VkFormat kFrameFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
+std::atomic<bool> g_surface_replaced{false};
+
 #if !defined(QILIN_IOS)
 VkSurfaceKHR make_sdl_surface(VkInstance instance, void* window) {
+    g_surface_replaced.store(false);  // (the one it is made on)
     VkSurfaceKHR s = VK_NULL_HANDLE;
     if (!SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(window), instance, nullptr, &s))
         die("cannot create a Vulkan surface for the window: %s. Install the newest graphics driver and start the computer again",
@@ -132,6 +136,7 @@ VkSurfaceKHR make_sdl_surface(VkInstance instance, void* window) {
 // The same for a window whose surface was lost: null where it has none to give just now (Android takes the window away
 // as the app goes to the background, often before SDL has said so, and gives another on the way back).
 VkSurfaceKHR try_sdl_surface(VkInstance instance, SDL_Window* window) {
+    g_surface_replaced.store(false);  // (the one it is made on)
     VkSurfaceKHR s = VK_NULL_HANDLE;
     return SDL_Vulkan_CreateSurface(window, instance, nullptr, &s) ? s : VK_NULL_HANDLE;
 }
@@ -940,8 +945,16 @@ struct Display::Impl {
         }
 #endif
         VkBool32 can = VK_FALSE;
-        check(vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, surface, &can),
-              "vkGetPhysicalDeviceSurfaceSupportKHR");
+        const VkResult supports = vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, surface, &can);
+        if (supports == VK_ERROR_SURFACE_LOST_KHR) {  // (gone again already, as when an app is left while it comes back: asked for at the next picture)
+            vkDestroySurfaceKHR(gpu.instance, surface, nullptr);
+            surface = VK_NULL_HANDLE;
+            if (now - surface_asked > std::chrono::seconds(1)) surface_gone_since = now;
+            surface_asked = now;
+            if (now - surface_gone_since > std::chrono::seconds(10)) give_up_drawing("the window's surface", "the window's Vulkan surface is lost again as soon as it is made");
+            return;
+        }
+        check(supports, "vkGetPhysicalDeviceSurfaceSupportKHR");
         if (!can)
             give_up_drawing("the window's surface", "%s can't show the window any more (it is on a display another graphics adapter drives?)",
                             gpu.name.c_str());
@@ -972,6 +985,16 @@ struct Display::Impl {
         }
         check(result, operation);
         return true;
+    }
+
+    // The surface offers nothing to draw with. For a window that was drawn in before (its display unplugged, the driver
+    // being changed) this picture isn't shown and the next asks again, for ten seconds of asking, as for images
+    // refused; it ended the game at the first.
+    bool nothing_offered(const char* what) {
+        if (swap_format == VK_FORMAT_UNDEFINED) die("%s", what);
+        if (swapchain_refused.failed(std::chrono::steady_clock::now()) > std::chrono::seconds(10)) give_up_drawing("the window's surface", "%s", what);
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));  // (nothing else paces the pictures meanwhile)
+        return false;
     }
 
     VkExtent2D surface_extent(const VkSurfaceCapabilitiesKHR& caps) const {
@@ -1012,13 +1035,13 @@ struct Display::Impl {
         VkSurfaceCapabilitiesKHR caps;
         if (!surface_ready(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical, surface, &caps),
                            "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) return false;
-        if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) die("the window's surface can't be drawn into");
+        if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return nothing_offered("the window's surface can't be drawn into");
         uint32_t n = 0;
         if (!surface_ready(vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, nullptr), "vkGetPhysicalDeviceSurfaceFormatsKHR")) return false;
-        if (!n) die("the window's surface offers no pixel format");
+        if (!n) return nothing_offered("the window's surface offers no pixel format");
         std::vector<VkSurfaceFormatKHR> formats(n);
         if (!surface_ready(vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, formats.data()), "vkGetPhysicalDeviceSurfaceFormatsKHR")) return false;
-        if (!n) die("the window's surface offers no pixel format");
+        if (!n) return nothing_offered("the window's surface offers no pixel format");
         formats.resize(n);
         VkSurfaceFormatKHR chosen = choose_surface_format(formats);
         // Keep the overlay format when available to avoid rebuilding its pipeline.
@@ -1044,10 +1067,10 @@ struct Display::Impl {
         if (!extent.width || !extent.height) return false;  // minimised
         uint32_t mn = 0;
         if (!surface_ready(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, surface, &mn, nullptr), "vkGetPhysicalDeviceSurfacePresentModesKHR")) return false;
-        if (!mn) die("the window's surface offers no present mode");
+        if (!mn) return nothing_offered("the window's surface offers no present mode");
         std::vector<VkPresentModeKHR> modes(mn);
         if (!surface_ready(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, surface, &mn, modes.data()), "vkGetPhysicalDeviceSurfacePresentModesKHR")) return false;
-        if (!mn) die("the window's surface offers no present mode");
+        if (!mn) return nothing_offered("the window's surface offers no present mode");
         modes.resize(mn);
         const VkPresentModeKHR free_mode = present_mode(modes, false, picture.variable_refresh);
         const VkPresentModeKHR mode = present_mode(modes, picture.vsync, picture.variable_refresh);
@@ -2412,6 +2435,7 @@ bool Display::focused() const {
 bool Display::focus_interrupted() const { return impl_->focus_interrupted; }
 bool Display::in_background() const { return impl_->background; }
 bool Display::keyboard_in_hand() const { return impl_->hands.keyboard(); }
+void surface_replaced() { g_surface_replaced.store(true); }
 bool Display::take_low_memory() { return std::exchange(impl_->low_memory, false); }
 void Display::set_picture_rate([[maybe_unused]] int rate) {
 #if defined(QILIN_ANDROID)
@@ -2780,6 +2804,7 @@ bool Display::Impl::show(VkImage src, VkImageView view, uint32_t sw, uint32_t sh
             return false;
         }
 #if defined(QILIN_ANDROID)
+        if (g_surface_replaced.exchange(false)) d.surface_left = true;
         if (d.surface_left) d.recreate_surface();
         if (!d.need_rebuild && d.surface_suboptimal && !d.check_suboptimal_surface()) {
             d.wait_hidden();

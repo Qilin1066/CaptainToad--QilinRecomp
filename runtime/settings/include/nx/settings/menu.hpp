@@ -101,6 +101,8 @@ public:
     bool take_controls_changed();
     // Said in the hint's place for a while, and in the menu (the settings file's mistakes at start).
     void notify(const std::string& text, uint64_t ms = 20000);
+    // Why the game stands still, beside what else is said, until the next call; "": it goes on.
+    void pause_note(const std::string& why) { pause_note_ = why; }
     // The same for what the player must not miss (a save that failed, a folder that can't be written): it stays its time
     // whatever is said meanwhile, above it. A later one about the same takes its place: a save that failed, then worked.
     enum class About : uint8_t { itself, saving };
@@ -217,6 +219,7 @@ private:
     bool saying() const;
     std::string banner_;
     uint64_t banner_until_ = 0;
+    std::string pause_note_;  // (apart, so that a pause and its end take no other word away)
     std::vector<Said> warnings_;  // the oldest first
     // Setting a control by pressing it.
     int capture_ = -1;  // the Control being set, or -1

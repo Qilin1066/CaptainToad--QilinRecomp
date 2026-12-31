@@ -31,6 +31,7 @@
 #include <qilin/fill.hpp>
 #include <qilin/host/capture.hpp>
 #include <qilin/host/display.hpp>
+#include <qilin/host/game_mode.hpp>
 #include <qilin/host/heat.hpp>
 #include <qilin/host/image.hpp>
 #include <qilin/host/paths.hpp>
@@ -48,6 +49,7 @@
 #include <qilin/rt/options.hpp>
 
 #if defined(__ANDROID__)
+#include <jni.h>
 #include <malloc.h>
 #endif
 #include <SDL3/SDL_cpuinfo.h>
@@ -70,6 +72,7 @@
 #include <SDL3/SDL_hints.h>
 #endif
 #if TOAD_SETTINGS_APPLY
+#include <SDL3/SDL_events.h>
 #include <SDL3/SDL_video.h>
 
 #include <nx/settings/apply.hpp>
@@ -427,13 +430,9 @@ void host_loop(const HostOptions& options) {
     for (const std::string& said : overrides.said) log("settings: this run: %s", said.c_str());
     const settings::Settings started = [&] {
         settings::Settings s = settings::effective(base, overrides);
-#if defined(__linux__) && !defined(__ANDROID__)
-        // Steam's game mode (gamescope) shows every window over the whole screen: a smaller one was drawn small and
-        // enlarged, blurred. The game starts full screen there.
-        const char* const desktop = std::getenv("XDG_CURRENT_DESKTOP");
-        const char* const gamescope = std::getenv("GAMESCOPE_WAYLAND_DISPLAY");
-        if (!replaying && ((desktop && std::string_view(desktop) == "gamescope") || (gamescope && *gamescope))) s.fullscreen = true;
-#endif
+        // Steam's game mode shows every window over the whole screen: a smaller one was drawn small and enlarged,
+        // blurred. The game starts full screen there.
+        if (!replaying && qilin::host::steam_game_mode()) s.fullscreen = true;
         return s;
     }();
     set_language(started.language);  // (which fonts the game will ask for)
@@ -566,6 +565,9 @@ void host_loop(const HostOptions& options) {
     bool pause_for_menu = false;
     [[maybe_unused]] bool card_asked = false;  // the graphics card's time is wanted (CardTooSlow)
     bool pause_when_unfocused = false;
+#if TOAD_SETTINGS_MENU && TOAD_GAME
+    bool unfocused_said = false;  // the banner says that another window is in front
+#endif
     bool pause_requested = false;
 #endif
 #if TOAD_AUDIO
@@ -899,6 +901,11 @@ void host_loop(const HostOptions& options) {
     start_times.done("saves");
     nvn::preload_shaders();
     start_times.done("the shader pack");
+#if TOAD_SETTINGS_APPLY
+    // The window may have grown since (F11 while the shaders loaded): the game's pictures are planned for it as it is.
+    SDL_PumpEvents();
+    if (unsigned w = 0, h = 0; window_size(w, h) && (w != window_w || h != window_h)) settings::set_window(window_w = w, window_h = h);
+#endif
     if (options.start) options.start();
     bool first_picture = false;
     const auto memory_line = [] {
@@ -1115,7 +1122,7 @@ void host_loop(const HostOptions& options) {
             break;
         }
         if (render::presented()) {
-            qilin::host::start_done();
+            qilin::host::start_shows(std::chrono::steady_clock::now());
             if (!std::exchange(first_picture, true))
                 log("start: the first picture after %s; %s", start_times.line("the game itself").c_str(), memory_line().c_str());
         }
@@ -1200,8 +1207,19 @@ void host_loop(const HostOptions& options) {
 #endif
 #endif
 #if TOAD_GAME
+        // (Not before the first picture: it would stand on a black screen, with nothing to say why.)
+        const bool unfocused = pause_when_unfocused && !display.focused() && render::presented() != 0;
+#if TOAD_SETTINGS_MENU
+        if (unfocused != std::exchange(unfocused_said, unfocused) && menu && menu->ok()) {  // (said on the picture)
+#if defined(__ANDROID__)
+            menu->pause_note(unfocused ? settings::tr("Paused: another app is in front. Touch the picture to go on.") : "");
+#else
+            menu->pause_note(unfocused ? settings::tr("Paused: another window is in front.") : "");
+#endif
+        }
+#endif
         const bool should_pause = !replaying && !o.headless &&
-                                  (pause_for_menu || display.in_background() || (pause_when_unfocused && !display.focused()));
+                                  (pause_for_menu || display.in_background() || unfocused);
         if (should_pause != pause_requested) {
             pause_requested = should_pause;
             game::pause_frames(should_pause);
@@ -1336,7 +1354,13 @@ void host_loop(const HostOptions& options) {
 #endif
 #if TOAD_SETTINGS_MENU
         // (And while the game waits for its files' drive: the banner that says so, over the last picture.)
-        if (menu && ((menu_open && menu->is_open()) || fs_files_awaited())) {
+        // (And while another window is in front: why the picture stands still.)
+#if TOAD_GAME
+        const bool note_only = unfocused_said && !display.in_background() && !(menu_open && menu && menu->is_open());
+#else
+        constexpr bool note_only = false;
+#endif
+        if (menu && ((menu_open && menu->is_open()) || fs_files_awaited() || note_only)) {
             const auto now = std::chrono::steady_clock::now();
             const uint64_t picture = render::presented();
             if (picture != last_game_picture) {
@@ -1349,7 +1373,7 @@ void host_loop(const HostOptions& options) {
             constexpr bool menu_parked = false;
 #endif
             if (now >= next_menu_present && (menu_parked || now - last_game_present >= std::chrono::milliseconds(100))) {
-                next_menu_present = now + std::chrono::milliseconds(16);
+                next_menu_present = now + std::chrono::milliseconds(note_only ? 250 : 16);
                 display.present_again();
             }
         }
@@ -1379,7 +1403,10 @@ void host_loop(const HostOptions& options) {
         log("host: of it %llu MB the game's own memory, %llu MB programs and files, %llu MB this program's and the graphics driver's",
             static_cast<unsigned long long>(kinds.within >> 20), static_cast<unsigned long long>(kinds.files >> 20),
             static_cast<unsigned long long>(kinds.rest >> 20));
-    qilin::host::start_done();  // (closed by the player: not a start that failed)
+#if TOAD_SETTINGS_MENU
+    // (A window closed at once may have been black: only the menu's own Quit says that the player saw it.)
+    if (menu && menu->quit_requested()) qilin::host::start_done();
+#endif
 #if TOAD_SETTINGS_APPLY
     // The window as it is left, for the next start. (--window-size: this run's alone.)
     if (!o.headless && !replaying && writable && !(options.width && options.height)) {
@@ -1427,3 +1454,9 @@ void host_loop(const HostOptions& options) {
 }
 
 }  // namespace nx
+
+#if defined(__ANDROID__)
+extern "C" JNIEXPORT void JNICALL Java_io_github_qilin1066_captaintoad_GameActivity_nativeSurface(JNIEnv*, jclass) {
+    qilin::host::surface_replaced();
+}
+#endif

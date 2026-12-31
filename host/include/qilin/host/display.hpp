@@ -324,6 +324,10 @@ bool use_controller_db(const char* folder);
 // are (UNORM: the picture is gamma-encoded already, and an _SRGB format would encode it again) in
 // sRGB's colour space; 8 bits a channel where offered, else 10 or 16 (a display offering only those);
 // failing those, the first in sRGB's colour space, else the first. UNDEFINED if none is offered.
+// Android gave the window another surface to draw on: the next picture shown makes its images for that. Any thread
+// (GameActivity's surfaceCreated calls it; SDL's events don't say it for sure).
+void surface_replaced();
+
 VkSurfaceFormatKHR choose_surface_format(const std::vector<VkSurfaceFormatKHR>& formats);
 
 // The present mode, of those the surface offers: with vsync FIFO; without, on a variable-refresh

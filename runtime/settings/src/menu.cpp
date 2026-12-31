@@ -31,6 +31,7 @@
 #include "nx/settings/apply.hpp"
 #include "nx/settings/needs.hpp"
 #include "qilin/host/audio.hpp"
+#include "qilin/host/game_mode.hpp"
 #include "qilin/host/screen_dark.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/path.hpp"
@@ -625,7 +626,7 @@ void Menu::warn(const std::string& text, uint64_t ms, About about) {
 
 bool Menu::saying() const {
     const uint64_t now = SDL_GetTicks();
-    return now < banner_until_ || std::ranges::any_of(warnings_, [&](const Said& w) { return now < w.until; });
+    return now < banner_until_ || !pause_note_.empty() || std::ranges::any_of(warnings_, [&](const Said& w) { return now < w.until; });
 }
 
 std::string Menu::said_now() const {
@@ -636,6 +637,7 @@ std::string Menu::said_now() const {
     };
     for (const Said& w : warnings_) add(w.text, w.until);
     add(banner_, banner_until_);
+    add(pause_note_, UINT64_MAX);
     return all;
 }
 
@@ -716,7 +718,8 @@ void Menu::apply_if_changed() {
     // Full screen is pushed to the window only when the setting itself changed: the window's own state (F11 with
     // --fullscreen or --windowed given, which the setting doesn't follow) isn't undone by another change.
     Settings applied = now;
-    if (now.fullscreen == last_applied_.fullscreen) applied.fullscreen = display_.fullscreen();
+    // (Steam's game mode is always full screen: a choice made there is for the desktop.)
+    if (now.fullscreen == last_applied_.fullscreen || host::steam_game_mode()) applied.fullscreen = display_.fullscreen();
     if (now.monitor != last_applied_.monitor) display_.move_to(now.monitor);
     last_applied_ = now;
     restart_notice_.clear();
@@ -1110,7 +1113,7 @@ void Menu::tick() {
     if (save_action_.valid() && save_action_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
         finish_import();
     // The window's full screen (F11, Alt+Enter, the window manager) is the setting's.
-    if (display_.take_fullscreen_changed() && !overridden(overrides_, "fullscreen") &&
+    if (display_.take_fullscreen_changed() && !host::steam_game_mode() && !overridden(overrides_, "fullscreen") &&
         s_.fullscreen != display_.fullscreen()) {  // (the start's own switch to full screen rewrites nothing)
         s_.fullscreen = display_.fullscreen();
         last_applied_.fullscreen = s_.fullscreen;  // (already so: not applied again)

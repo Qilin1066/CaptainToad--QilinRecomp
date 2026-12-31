@@ -177,7 +177,14 @@ int main(int argc, char** argv) {
         const auto mark = want / (std::string(qilin::g_program_name) + ".starting");
         check(qilin::host::begin_start(want).empty() && fs::is_regular_file(mark), "a start is marked while it is under way");
         qilin::host::start_done();
-        check(!fs::exists(mark), "its first picture takes the mark away");
+        check(!fs::exists(mark), "the player's own Quit takes the mark away");
+        const auto first = std::chrono::steady_clock::time_point{} + std::chrono::hours(1);
+        (void)qilin::host::begin_start(want);
+        qilin::host::start_shows(first);
+        qilin::host::start_shows(first + std::chrono::seconds(59));
+        check(fs::is_regular_file(mark), "a window closed within a minute may have been black: its mark stays");
+        qilin::host::start_shows(first + std::chrono::seconds(60));
+        check(!fs::exists(mark), "pictures for a minute take it away");
         check(qilin::host::begin_start(want).empty(), "the start after a good one leaves nothing out");
         check(!qilin::host::begin_start(want).empty(), "the one after a start cut short leaves other programs' overlays out");
         qilin::host::start_done();

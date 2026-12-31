@@ -617,6 +617,10 @@ void test_warnings() {
     b.menu->warn("Short.", 1, Menu::About::saving), SDL_Delay(5);
     b.frame(2);
     check(!shown("Short.") && shown("The disk is full."), "warnings: each its own time");
+    b.menu->pause_note("Paused here."), b.frame(3);
+    check(shown("Paused here.") && shown("Volume: 45%"), "why the game stands still is said beside another word");
+    b.menu->pause_note({}), b.frame(3);
+    check(!shown("Paused here.") && shown("Volume: 45%"), "and its end takes only itself away");
     b.menu->finish();
 }
 

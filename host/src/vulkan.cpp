@@ -1,5 +1,6 @@
 // Vulkan 1.3 device setup (vulkan.hpp).
 #include "qilin/host/vulkan.hpp"
+#include "qilin/host/device_fault.hpp"
 #include "qilin/host/display_names.hpp"
 #include "qilin/host/paths.hpp"
 
@@ -123,6 +124,8 @@ void lose_next_submit(VkResult result) { g_lose_submit = result; }
 
 void check(VkResult r, const char* what) {
     if (r == VK_SUCCESS) return;
+    if (r == VK_ERROR_DEVICE_LOST)
+        if (const std::string why = device_fault::report(); !why.empty()) note("Vulkan: the device was lost (%s): %s", what, why.c_str());
     const DeviceLost lost{what, r};
     if (t_throw_lost) throw lost;
     die_of(lost);
@@ -875,6 +878,14 @@ VkResult open_device(Gpu& g, const std::vector<VkExtensionProperties>& selected_
             f13.pNext = &fborder;
         }
     }
+    // Optional: the driver's reason for a lost device, for the log (device_fault.hpp).
+    VkPhysicalDeviceFaultFeaturesEXT ffault;
+    const bool tells_faults = has_extension(selected_extensions, VK_EXT_DEVICE_FAULT_EXTENSION_NAME) && device_fault::offered(g.physical, ffault);
+    if (tells_faults) {
+        dext.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        ffault.pNext = f13.pNext;
+        f13.pNext = &ffault;
+    }
 #if defined(__APPLE__)
     // (Its structure type's name is only there with every beta extension on, which changes volk's tables.)
     VkPhysicalDevicePortabilitySubsetFeaturesKHR fsubset{static_cast<VkStructureType>(1000163000)};
@@ -898,12 +909,14 @@ VkResult open_device(Gpu& g, const std::vector<VkExtensionProperties>& selected_
         return r;
     }
     volkLoadDevice(g.device);
+    if (tells_faults) device_fault::watch(g.device);
     vkGetDeviceQueue(g.device, g.family, 0, &g.queue);
     return VK_SUCCESS;
 }
 }  // namespace
 
 void Gpu::destroy() {
+    device_fault::forget(device);
     if (device) vkDestroyDevice(device, nullptr);
     if (instance) vkDestroyInstance(instance, nullptr);
     device = VK_NULL_HANDLE;
