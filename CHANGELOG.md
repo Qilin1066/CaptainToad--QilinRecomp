@@ -22,6 +22,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - The button that stays pressed and the pointer's button, held while the window loses the focus, no longer count as pressed again when it is back.
 - A controller the game takes for another kind than before stops rumbling.
 - Android: when another app's window (a floating panel, a chat bubble, the other half of a split screen) keeps the focus, a touch on the picture goes on with the game, and the picture says why it stands still.
+- Android: after a quick switch to another app and back, the picture goes to the new surface the system gives the game.
 - The window made larger while the game loads (F11, for example) no longer ends the game for want of texture memory.
 - A window whose picture stays black: closed within a minute, the next start leaves other programs' overlays and recorders out of the game.
 - A display that is unplugged or a graphics driver being changed, so that the window can't be drawn into for a moment, no longer ends the game.
